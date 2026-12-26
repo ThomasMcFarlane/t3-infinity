@@ -1,0 +1,675 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { describe, test } from "node:test";
+
+import {
+  STORAGE_KEY_OPEN,
+  readDrawerOpenPreference,
+  writeDrawerOpenPreference,
+  isLocalEnvironmentEntry,
+  isEnvironmentEnabled,
+  getEnvironmentConnectionStatus,
+  extractHostnameNodeCandidates,
+  normalizeNodeTelemetry,
+  extractEnvironmentTelemetryMap,
+  lookupEnvironmentTelemetry,
+  getMetricBarTone,
+  formatMetricPercent,
+  getSeverePressureKinds,
+  formatPressureKindLabel,
+  filterPersistentEnvironments,
+  summarizeEnvironments,
+  createDrawerStateController,
+  createEnvironmentsDrawerComponents,
+} from "../src/environments-drawer.mjs";
+import { normalizeRuntimeVersionsPayload } from "../src/runtime-versions.mjs";
+
+function makeMemoryStorage(initial = {}) {
+  const map = new Map(Object.entries(initial));
+  return {
+    getItem(key) {
+      return map.has(key) ? map.get(key) : null;
+    },
+    setItem(key, value) {
+      map.set(key, String(value));
+    },
+    removeItem(key) {
+      map.delete(key);
+    },
+    dump() {
+      return Object.fromEntries(map.entries());
+    },
+  };
+}
+
+function makeFakeReact() {
+  const slots = [];
+  let cursor = 0;
+  return {
+    reset() {
+      cursor = 0;
+    },
+    React: {
+      useState(init) {
+        const idx = cursor++;
+        if (!(idx in slots)) {
+          slots[idx] = typeof init === "function" ? init() : init;
+        }
+        const setState = (next) => {
+          slots[idx] = typeof next === "function" ? next(slots[idx]) : next;
+        };
+        return [slots[idx], setState];
+      },
+      useMemo(fn) {
+        return fn();
+      },
+      useCallback(fn) {
+        return fn;
+      },
+      useEffect() {},
+      useId() {
+        return "t3i-test-panel-id";
+      },
+    },
+    jsx(type, props, key) {
+      return { type, props: props ?? {}, key };
+    },
+    jsxs(type, props, key) {
+      return { type, props: props ?? {}, key };
+    },
+  };
+}
+
+function findAll(node, predicate, acc = []) {
+  if (node == null || typeof node !== "object") return acc;
+  if (Array.isArray(node)) {
+    for (const child of node) findAll(child, predicate, acc);
+    return acc;
+  }
+  if (predicate(node)) acc.push(node);
+  if (node.props && node.props.children !== undefined) {
+    findAll(node.props.children, predicate, acc);
+  }
+  return acc;
+}
+
+describe("persistence helpers", () => {
+  test("reads and writes open preference across simulated reloads", () => {
+    const storage = makeMemoryStorage();
+    assert.equal(readDrawerOpenPreference(storage, STORAGE_KEY_OPEN, false), false);
+    assert.equal(writeDrawerOpenPreference(true, storage, STORAGE_KEY_OPEN), true);
+    assert.equal(readDrawerOpenPreference(storage, STORAGE_KEY_OPEN, false), true);
+
+    // Simulate reload with a fresh controller reading the same storage.
+    const reloaded = createDrawerStateController(storage, STORAGE_KEY_OPEN);
+    assert.equal(reloaded.getOpen(), true);
+
+    reloaded.toggle();
+    assert.equal(reloaded.getOpen(), false);
+    assert.equal(storage.getItem(STORAGE_KEY_OPEN), "false");
+  });
+
+  test("handles missing or invalid storage values safely", () => {
+    assert.equal(readDrawerOpenPreference(null, STORAGE_KEY_OPEN, true), true);
+    assert.equal(writeDrawerOpenPreference(true, null, STORAGE_KEY_OPEN), false);
+    const bad = makeMemoryStorage({ [STORAGE_KEY_OPEN]: "garbage" });
+    assert.equal(readDrawerOpenPreference(bad, STORAGE_KEY_OPEN, false), false);
+    assert.equal(readDrawerOpenPreference(bad, STORAGE_KEY_OPEN, true), true);
+  });
+
+  test("controller notifies subscribers on toggle and stays open", () => {
+    const storage = makeMemoryStorage();
+    const ctrl = createDrawerStateController(storage, STORAGE_KEY_OPEN);
+    const seen = [];
+    const unsub = ctrl.subscribe((val) => seen.push(val));
+
+    ctrl.toggle();
+    ctrl.setOpen(true); // no-op when already true
+    ctrl.toggle();
+    unsub();
+    ctrl.toggle();
+
+    assert.deepEqual(seen, [true, false]);
+    assert.equal(ctrl.getOpen(), true);
+  });
+});
+
+describe("strict filtering (enabled + remote-only)", () => {
+  test("isEnvironmentEnabled excludes disabled or unspecified entries", () => {
+    assert.equal(isEnvironmentEnabled({ entry: { enabled: true } }), true);
+    assert.equal(isEnvironmentEnabled({ entry: { enabled: false } }), false);
+    assert.equal(isEnvironmentEnabled({ entry: {} }), false);
+    assert.equal(isEnvironmentEnabled({ isEnabled: true }), true);
+    assert.equal(isEnvironmentEnabled({ isEnabled: false }), false);
+    assert.equal(isEnvironmentEnabled({ enabled: true }), true);
+    assert.equal(isEnvironmentEnabled({ enabled: false }), false);
+    assert.equal(isEnvironmentEnabled({}), false);
+    assert.equal(isEnvironmentEnabled(null), false);
+  });
+
+  test("isLocalEnvironmentEntry excludes Primary, local: bearer, flags, and primaryEnvironmentId", () => {
+    assert.equal(
+      isLocalEnvironmentEntry({
+        environmentId: "env-1",
+        entry: { target: { _tag: "PrimaryConnectionTarget" } },
+      }),
+      true,
+    );
+    assert.equal(
+      isLocalEnvironmentEntry({
+        environmentId: "env-2",
+        entry: { target: { _tag: "BearerConnectionTarget", connectionId: "local:macbook" } },
+      }),
+      true,
+    );
+    assert.equal(isLocalEnvironmentEntry({ environmentId: "env-3", isLocal: true }), true);
+    assert.equal(isLocalEnvironmentEntry({ environmentId: "env-4", isPrimary: true }), true);
+    assert.equal(isLocalEnvironmentEntry({ environmentId: "env-5" }, "env-5"), true);
+    assert.equal(
+      isLocalEnvironmentEntry({
+        environmentId: "env-remote",
+        entry: { target: { _tag: "BearerConnectionTarget", connectionId: "remote:alpha" } },
+      }, "env-primary"),
+      false,
+    );
+  });
+
+  test("getEnvironmentConnectionStatus maps live phases accurately", () => {
+    assert.deepEqual(getEnvironmentConnectionStatus({ connection: { phase: "connected" } }), {
+      connected: true,
+      state: "connected",
+      label: "Connected",
+      detail: "Connected",
+    });
+    assert.equal(getEnvironmentConnectionStatus({ connection: { phase: "connecting" } }).connected, false);
+    assert.equal(getEnvironmentConnectionStatus({ connection: { phase: "connecting" } }).state, "connecting");
+    assert.equal(getEnvironmentConnectionStatus({ connection: { phase: "reconnecting" } }).state, "reconnecting");
+    assert.equal(getEnvironmentConnectionStatus({ connection: { phase: "backoff" } }).state, "reconnecting");
+    assert.equal(getEnvironmentConnectionStatus({ connection: { phase: "offline" } }).state, "disconnected");
+    assert.equal(getEnvironmentConnectionStatus({ connectionState: "connected" }).connected, true);
+  });
+});
+
+describe("runtime-versions nodes telemetry wiring", () => {
+  test("normalizeRuntimeVersionsPayload preserves valid additive nodes map and stays fail-open", () => {
+    const withNodes = normalizeRuntimeVersionsPayload({
+      latest: null,
+      threads: {},
+      nodes: {
+        "node-a": {
+          cpuPercent: 42.5,
+          cpuUsedMillicores: 51000,
+          cpuLimitMillicores: 120000,
+          memoryPercent: 81.2,
+          memoryUsedBytes: 123456,
+          memoryLimitBytes: 152000,
+          updatedAt: "2026-12-26T20:20:00Z",
+        },
+        invalid: "skip-me",
+      },
+    });
+    assert.ok(withNodes.nodes);
+    assert.equal(withNodes.nodes["node-a"].cpuPercent, 42.5);
+    assert.equal(withNodes.nodes["node-a"].memoryPercent, 81.2);
+    assert.equal(withNodes.nodes.invalid, undefined);
+
+    const withoutNodes = normalizeRuntimeVersionsPayload({ latest: null, threads: {} });
+    assert.equal("nodes" in withoutNodes, false);
+  });
+
+  test("extractHostnameNodeCandidates parses generic service/host prefixes without hardcoding names", () => {
+    assert.deepEqual(
+      extractHostnameNodeCandidates("https://t3.alpha.example.com"),
+      ["t3.alpha.example.com", "alpha", "t3"],
+    );
+    assert.deepEqual(
+      extractHostnameNodeCandidates("https://beta.example.com:8443/path"),
+      ["beta.example.com", "beta"],
+    );
+  });
+
+  test("lookupEnvironmentTelemetry matches by ID, normalized label, or hostname prefix", () => {
+    const map = extractEnvironmentTelemetryMap({
+      nodes: {
+        alpha: { cpuPercent: 30, memoryPercent: 55 },
+        beta: { cpuUsedMillicores: 4500, cpuLimitMillicores: 5000, memoryUsedBytes: 82, memoryLimitBytes: 100 },
+      },
+    });
+    assert.deepEqual(lookupEnvironmentTelemetry(map, "env-1", "Alpha", ""), {
+      cpuPercent: 30,
+      memoryPercent: 55,
+    });
+    assert.deepEqual(lookupEnvironmentTelemetry(map, "env-2", "Remote Box", "https://t3.beta.example.com"), {
+      cpuPercent: 90,
+      memoryPercent: 82,
+    });
+    assert.equal(lookupEnvironmentTelemetry(map, "env-3", "Unknown", "https://gamma.example.com"), null);
+  });
+
+  test("getMetricBarTone reuses runtime-versions thresholds (>=80 warning, >=90 critical)", () => {
+    assert.equal(getMetricBarTone(45), "normal");
+    assert.equal(getMetricBarTone(79.9), "normal");
+    assert.equal(getMetricBarTone(80), "warning");
+    assert.equal(getMetricBarTone(89.9), "warning");
+    assert.equal(getMetricBarTone(90), "critical");
+    assert.equal(getMetricBarTone(null), "unknown");
+    assert.equal(formatMetricPercent(42.4), "42%");
+    assert.equal(formatMetricPercent(null), "—");
+  });
+
+  test("normalizeNodeTelemetry handles malformed payloads safely", () => {
+    assert.equal(normalizeNodeTelemetry(null), null);
+    assert.equal(normalizeNodeTelemetry({}), null);
+    assert.deepEqual(normalizeNodeTelemetry({ cpuPercent: 140, memoryPercent: 12 }), {
+      cpuPercent: 100,
+      memoryPercent: 12,
+    });
+  });
+});
+
+describe("filterPersistentEnvironments & summarizeEnvironments", () => {
+  test("keeps only enabled remote environments, sorts overloaded first, attaches live status & telemetry", () => {
+    const telemetryMap = extractEnvironmentTelemetryMap({
+      nodes: {
+        zeta: { cpuPercent: 94, memoryPercent: 82 },
+        alpha: { cpuPercent: 20, memoryPercent: 35 },
+      },
+    });
+    const pressureByEnv = new Map([
+      ["env-zeta", { cpu: "severe", memory: "none", io: "none", disk: "none", severeSince: { cpu: 1000 }, heaviestAgents: [] }],
+    ]);
+    const raw = [
+      {
+        environmentId: "env-local",
+        label: "This Laptop",
+        entry: { enabled: true, target: { _tag: "PrimaryConnectionTarget", label: "This Laptop" } },
+        connection: { phase: "connected" },
+      },
+      {
+        environmentId: "env-local-bearer",
+        label: "Local Tunnel",
+        entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "local:abc", label: "Local Tunnel" } },
+        connection: { phase: "connected" },
+      },
+      {
+        environmentId: "env-disabled",
+        label: "Disabled Remote",
+        entry: { enabled: false, target: { _tag: "BearerConnectionTarget", connectionId: "remote:off", label: "Disabled Remote" } },
+        connection: { phase: "connected" },
+      },
+      {
+        environmentId: "env-alpha",
+        label: "Alpha",
+        displayUrl: "https://t3.alpha.example.com",
+        entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:a", label: "Alpha" } },
+        connection: { phase: "connected" },
+      },
+      {
+        environmentId: "env-beta",
+        label: "Beta",
+        displayUrl: "https://t3.beta.example.com",
+        entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:b", label: "Beta" } },
+        connection: { phase: "offline" },
+      },
+      {
+        environmentId: "env-zeta",
+        label: "Zeta",
+        displayUrl: "https://t3.zeta.example.com",
+        entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:z", label: "Zeta" } },
+        connection: { phase: "connected" },
+      },
+    ];
+
+    const filtered = filterPersistentEnvironments(raw, {
+      primaryEnvironmentId: "env-local",
+      telemetryMap,
+      pressureByEnv,
+    });
+
+    assert.deepEqual(filtered.map((e) => e.environmentId), ["env-zeta", "env-alpha", "env-beta"]);
+    assert.equal(filtered[0].overloaded, true);
+    assert.deepEqual(filtered[0].pressureKinds, ["cpu"]);
+    assert.equal(filtered[0].canDismissUntilClear, true);
+    assert.deepEqual(filtered[0].telemetry, { cpuPercent: 94, memoryPercent: 82 });
+    assert.equal(filtered[1].connected, true);
+    assert.equal(filtered[2].connected, false);
+    assert.equal(filtered[2].telemetry, null);
+
+    const summary = summarizeEnvironments(filtered);
+    assert.deepEqual(summary, {
+      total: 3,
+      connected: 2,
+      disconnected: 1,
+      overloaded: 1,
+      badgeText: "2/3",
+      ariaLabel: "2 of 3 remote environments connected, 1 disconnected, 1 overloaded",
+    });
+  });
+
+  test("returns empty state when no enabled remote environments exist", () => {
+    const filtered = filterPersistentEnvironments([
+      {
+        environmentId: "env-local",
+        label: "Local",
+        entry: { enabled: true, target: { _tag: "PrimaryConnectionTarget" } },
+        connection: { phase: "connected" },
+      },
+      {
+        environmentId: "env-off",
+        label: "Off",
+        entry: { enabled: false, target: { _tag: "BearerConnectionTarget", connectionId: "remote:x" } },
+        connection: { phase: "connected" },
+      },
+    ]);
+    assert.deepEqual(filtered, []);
+    assert.equal(summarizeEnvironments(filtered).ariaLabel, "No enabled remote environments");
+  });
+
+  test("pressure helpers extract and label severe kinds", () => {
+    assert.deepEqual(
+      getSeverePressureKinds({ cpu: "severe", memory: "elevated", disk: "severe", io: "none" }),
+      ["disk", "cpu"],
+    );
+    assert.equal(formatPressureKindLabel("cpu"), "Overloaded");
+    assert.equal(formatPressureKindLabel("memory"), "Low memory");
+  });
+});
+
+describe("createEnvironmentsDrawerComponents UI & overload relieve action", () => {
+  test("toggle button shows overload badge, panel renders CPU/RAM & invokes real dismiss action", () => {
+    const storage = makeMemoryStorage({ [STORAGE_KEY_OPEN]: "true" });
+    const controller = createDrawerStateController(storage, STORAGE_KEY_OPEN);
+    const fakeReact = makeFakeReact();
+
+    let dismissalCalls = 0;
+    let lastDismissed = null;
+    const telemetryStore = {
+      getSnapshot: () =>
+        extractEnvironmentTelemetryMap({
+          nodes: {
+            alpha: { cpuPercent: 92, memoryPercent: 84 },
+          },
+        }),
+      subscribe: () => () => {},
+    };
+
+    const { EnvironmentsFooterToggle, PersistentEnvironmentsPanel } =
+      createEnvironmentsDrawerComponents({
+        React: fakeReact.React,
+        jsx: fakeReact.jsx,
+        jsxs: fakeReact.jsxs,
+        controller,
+        telemetryStore,
+        useEnvironments: () => ({
+          environments: [
+            {
+              environmentId: "env-alpha",
+              label: "Alpha",
+              displayUrl: "https://t3.alpha.example.com",
+              entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:alpha", label: "Alpha" } },
+              connection: { phase: "connected" },
+            },
+            {
+              environmentId: "env-local",
+              label: "Local",
+              entry: { enabled: true, target: { _tag: "PrimaryConnectionTarget", label: "Local" } },
+              connection: { phase: "connected" },
+            },
+          ],
+        }),
+        usePrimaryEnvironmentId: () => "env-local",
+        useHostPressureMap: () =>
+          new Map([
+            [
+              "env-alpha",
+              {
+                cpu: "severe",
+                memory: "none",
+                disk: "none",
+                io: "none",
+                severeSince: { cpu: 12345 },
+                heaviestAgents: [],
+              },
+            ],
+          ]),
+        useDismissals: () => [
+          [],
+          (updater) => {
+            dismissalCalls += 1;
+            lastDismissed = updater([]);
+          },
+        ],
+        filterDismissed: (_d, item) => getSeverePressureKinds(item.pressure),
+        applyDismissal: (prev, strained, mode) => [
+          ...prev,
+          { environmentId: strained[0].environmentId, mode, kinds: strained[0].kinds },
+        ],
+      });
+
+    fakeReact.reset();
+    const toggleTree = EnvironmentsFooterToggle();
+    const badges = findAll(toggleTree, (n) => n.props["data-t3i-env-overload-badge"] === "true");
+    assert.equal(badges.length, 1);
+    assert.equal(badges[0].props.children, "1");
+
+    fakeReact.reset();
+    const panelTree = PersistentEnvironmentsPanel();
+    const rows = findAll(panelTree, (n) => n.props["data-t3i-env-row"] !== undefined);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].props["data-t3i-env-row"], "env-alpha");
+
+    const metrics = findAll(panelTree, (n) => n.props["data-t3i-env-metric"] !== undefined);
+    assert.equal(metrics.length, 2);
+
+    const clearButtons = findAll(
+      panelTree,
+      (n) => n.props["data-t3i-env-clear"] === "env-alpha" && n.props["data-clear-mode"] === "untilClear",
+    );
+    assert.equal(clearButtons.length, 1);
+    clearButtons[0].props.onClick();
+
+    assert.equal(dismissalCalls, 1);
+    assert.deepEqual(lastDismissed, [
+      { environmentId: "env-alpha", mode: "untilClear", kinds: ["cpu"] },
+    ]);
+  });
+
+  test("omits CPU/RAM meters gracefully when nodes telemetry is absent", () => {
+    const storage = makeMemoryStorage({ [STORAGE_KEY_OPEN]: "true" });
+    const controller = createDrawerStateController(storage, STORAGE_KEY_OPEN);
+    const fakeReact = makeFakeReact();
+    const telemetryStore = {
+      getSnapshot: () => new Map(),
+      subscribe: () => () => {},
+    };
+
+    const { PersistentEnvironmentsPanel } = createEnvironmentsDrawerComponents({
+      React: fakeReact.React,
+      jsx: fakeReact.jsx,
+      jsxs: fakeReact.jsxs,
+      controller,
+      telemetryStore,
+      useEnvironments: () => ({
+        environments: [
+          {
+            environmentId: "env-beta",
+            label: "Beta",
+            displayUrl: "https://t3.beta.example.com",
+            entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:beta", label: "Beta" } },
+            connection: { phase: "offline" },
+          },
+        ],
+      }),
+      usePrimaryEnvironmentId: () => null,
+    });
+
+    fakeReact.reset();
+    const panelTree = PersistentEnvironmentsPanel();
+    const metrics = findAll(panelTree, (n) => n.props["data-t3i-env-metric"] !== undefined);
+    assert.equal(metrics.length, 0);
+    const rows = findAll(panelTree, (n) => n.props["data-t3i-env-row"] === "env-beta");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].props["data-connected"], "false");
+  });
+
+  test("environments-drawer.css enforces overflow clipping, light/dark themes, and mobile styles", () => {
+    const css = readFileSync(new URL("../src/environments-drawer.css", import.meta.url), "utf8");
+    assert.match(css, /overflow-x:\s*clip/);
+    assert.match(css, /min-width:\s*0/);
+    assert.match(css, /\.dark\s+\.t3i-env-drawer/);
+    assert.match(css, /@media\s*\(max-width:\s*640px\)/);
+  });
+
+  test("mo-cfarms R1: real runtime-versions store notify() updates telemetry, remote window-origin primary and overloaded local alerts are preserved, and Until tomorrow + error/unsupported statuses work", async () => {
+    const { createRuntimeVersionsStore } = await import("../src/runtime-versions.mjs");
+    const { createRuntimeVersionsTelemetryAdapter } = await import("../src/environments-drawer.mjs");
+
+    // 1. Production adapter wrapping real runtime-versions store (which calls listener() with NO arguments).
+    let fetchCount = 0;
+    const realRtStore = createRuntimeVersionsStore({
+      fetchImpl: async () => {
+        fetchCount += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            latest: null,
+            threads: {},
+            nodes: {
+              "node-a": { cpuPercent: 42, memoryPercent: 81 },
+            },
+          }),
+        };
+      },
+      pollIntervalMs: 0,
+      win: {
+        location: {
+          protocol: "https:",
+          hostname: "t3.node-a.example.com",
+          host: "t3.node-a.example.com",
+          origin: "https://t3.node-a.example.com",
+          href: "https://t3.node-a.example.com/",
+        },
+      },
+    });
+    const adapter = createRuntimeVersionsTelemetryAdapter(realRtStore);
+    const received = [];
+    const unsub = adapter.subscribe((map) => {
+      received.push(map);
+    });
+    await realRtStore.refresh();
+    unsub();
+    assert.equal(fetchCount >= 1, true);
+    assert.equal(received.length >= 1, true);
+    const lastMap = received[received.length - 1];
+    assert.deepEqual(lastMap.get("node-a"), { cpuPercent: 42, memoryPercent: 81 });
+
+    // 2. Real upstream PrimaryConnectionTarget shape (no invented kind field):
+    //    remote httpBaseUrl/displayUrl is NOT local; loopback primary IS local unless overloaded.
+    const remotePrimary = {
+      environmentId: "env-remote-primary",
+      label: "Node A",
+      displayUrl: "https://t3.node-a.example.com",
+      entry: {
+        enabled: true,
+        target: {
+          _tag: "PrimaryConnectionTarget",
+          environmentId: "env-remote-primary",
+          label: "Node A",
+          httpBaseUrl: "https://t3.node-a.example.com/",
+          wsBaseUrl: "wss://t3.node-a.example.com/",
+        },
+      },
+      connection: { phase: "connected" },
+    };
+    const remotePrimaryViaHttpBase = {
+      environmentId: "env-remote-primary-2",
+      label: "Node B",
+      entry: {
+        enabled: true,
+        target: {
+          _tag: "PrimaryConnectionTarget",
+          environmentId: "env-remote-primary-2",
+          label: "Node B",
+          httpBaseUrl: "https://t3.node-b.example.com/",
+          wsBaseUrl: "wss://t3.node-b.example.com/",
+        },
+      },
+      connection: { phase: "connected" },
+    };
+    const localPrimaryHealthy = {
+      environmentId: "env-local-healthy",
+      label: "Local Mac",
+      displayUrl: "http://127.0.0.1:3773",
+      entry: {
+        enabled: true,
+        target: {
+          _tag: "PrimaryConnectionTarget",
+          environmentId: "env-local-healthy",
+          label: "Local Mac",
+          httpBaseUrl: "http://127.0.0.1:3773",
+          wsBaseUrl: "ws://127.0.0.1:3773",
+        },
+      },
+      connection: { phase: "connected" },
+    };
+    const localPrimaryOverloaded = {
+      environmentId: "env-local-hot",
+      label: "Local Hot",
+      displayUrl: "http://localhost:3773",
+      entry: {
+        enabled: true,
+        target: {
+          _tag: "PrimaryConnectionTarget",
+          environmentId: "env-local-hot",
+          label: "Local Hot",
+          httpBaseUrl: "http://localhost:3773",
+          wsBaseUrl: "ws://localhost:3773",
+        },
+      },
+      connection: { phase: "connected" },
+    };
+    const filtered = filterPersistentEnvironments(
+      [remotePrimary, remotePrimaryViaHttpBase, localPrimaryHealthy, localPrimaryOverloaded],
+      {
+        primaryEnvironmentId: "env-remote-primary",
+        pressureByEnv: new Map([
+          ["env-local-hot", { cpu: "severe", memory: "normal", io: "normal", disk: "normal", severeSince: 1000 }],
+        ]),
+      },
+    );
+    assert.equal(filtered.some((e) => e.environmentId === "env-remote-primary"), true, "remote primary with displayUrl is shown");
+    assert.equal(filtered.some((e) => e.environmentId === "env-remote-primary-2"), true, "remote primary with httpBaseUrl is shown");
+    assert.equal(filtered.some((e) => e.environmentId === "env-local-healthy"), false, "healthy loopback local primary is hidden");
+    assert.equal(filtered.some((e) => e.environmentId === "env-local-hot" && e.overloaded && e.isLocalAlert), true, "overloaded local primary alert is preserved");
+
+    // 3. Distinct status details for error and unsupported.
+    assert.equal(getEnvironmentConnectionStatus({ connection: { phase: "error" } }).detail, "Disconnected (error)");
+    assert.equal(getEnvironmentConnectionStatus({ connection: { phase: "unsupported" } }).detail, "Disconnected (unsupported)");
+
+    // 4. Until tomorrow mute button renders and invokes applyDismissal("tomorrow").
+    const storage = makeMemoryStorage({ [STORAGE_KEY_OPEN]: "true" });
+    const controller = createDrawerStateController(storage, STORAGE_KEY_OPEN);
+    const fakeReact = makeFakeReact();
+    let lastMode = null;
+    const { PersistentEnvironmentsPanel } = createEnvironmentsDrawerComponents({
+      React: fakeReact.React,
+      jsx: fakeReact.jsx,
+      jsxs: fakeReact.jsxs,
+      controller,
+      telemetryStore: { getSnapshot: () => new Map(), subscribe: () => () => {} },
+      useEnvironments: () => ({ environments: [localPrimaryOverloaded] }),
+      usePrimaryEnvironmentId: () => "env-local-hot",
+      useHostPressureMap: () => new Map([["env-local-hot", { cpu: "severe", severeSince: 1000 }]]),
+      useDismissals: () => [[], (updater) => { updater([]); }],
+      filterDismissed: () => ["cpu"],
+      applyDismissal: (_prev, _strained, mode) => { lastMode = mode; return []; },
+    });
+    fakeReact.reset();
+    const panelTree = PersistentEnvironmentsPanel();
+    const tomorrowBtn = findAll(panelTree, (n) => n.props["data-clear-mode"] === "tomorrow");
+    assert.equal(tomorrowBtn.length, 1);
+    tomorrowBtn[0].props.onClick();
+    assert.equal(lastMode, "tomorrow");
+  });
+});
