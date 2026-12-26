@@ -3885,3 +3885,135 @@ test("mo-pqkcym R1 fixes: hook order stable across hidden<->visible, real Moment
   assert.equal(micIdle.props["aria-pressed"], "false", "phase: idle clears mic button active state");
   voiceHost.cleanup();
 });
+
+test("NativeBottomPill voice stop works against real createVoiceDockStore and preserves transcript delivery", async () => {
+  const { createVoiceDockStore } = await import("../src/voice-dock.mjs");
+  const realVoiceStore = createVoiceDockStore();
+  const chatKey = "hq0:t-real-voice";
+  let phase = "idle";
+  let startCalls = 0;
+  let stopCalls = 0;
+  realVoiceStore.registerVoiceController(chatKey, {
+    getPhase: () => phase,
+    start() {
+      startCalls += 1;
+      phase = "recording";
+      realVoiceStore.notifyVoiceSessionState(chatKey, { phase: "recording" });
+    },
+    stop() {
+      stopCalls += 1;
+      phase = "transcribing";
+      realVoiceStore.notifyVoiceSessionState(chatKey, { phase: "transcribing" });
+    },
+    cancel() {
+      phase = "idle";
+      realVoiceStore.notifyVoiceSessionState(chatKey, { phase: "idle" });
+    },
+  });
+
+  const host = makeStatefulReact();
+  const fakeClient = {
+    listQuestions: async () => [],
+    listPinnedFeed: async () => ({}),
+    listAttentionFeed: async () => ({}),
+    subscribeEvents: () => () => {},
+  };
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example",
+      apiClient: fakeClient,
+      voiceDockStore: realVoiceStore,
+      widgetId: "native-pill-real-voice",
+      context: { chatKey, threadId: "t-real-voice", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+      initialQuestions: [{
+        id: "moq-rv1",
+        title: "Real voice question",
+        status: "open",
+        thread_key: chatKey,
+        prompts: [{ id: "p-rv1", prompt: "Speak reply", options: [], allow_free_text: true }],
+      }],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  const micStart = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic"] === "true");
+  assert.ok(micStart, "mic button rendered");
+  assert.equal(micStart.props["aria-pressed"], "false", "starts idle");
+
+  // 1st click: start recording
+  micStart.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  assert.equal(startCalls, 1, "first click starts real voice controller");
+  assert.equal(stopCalls, 0, "stop not called yet");
+  const micRecording = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic"] === "true");
+  assert.equal(micRecording.props["aria-pressed"], "true", "mic button active while recording");
+
+  // 2nd click: stop recording (must actually stop controller and keep session target for transcript)
+  micRecording.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  assert.equal(stopCalls, 1, "second click stops real voice controller");
+  const micStopped = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic"] === "true");
+  assert.equal(micStopped.props["aria-pressed"], "false", "mic button returns to idle once stop accepted");
+
+  // Transcript arrives after stop: must still route into the question free-text input
+  const routed = realVoiceStore.routeTranscript("ship the fix", { chatKey, final: true });
+  assert.equal(routed, true, "post-stop transcript still routes to active native voice target");
+  tree = render();
+  const textarea = findOne(tree, (n) => n.type === "textarea");
+  assert.ok(textarea, "question free-text textarea rendered");
+  assert.equal(textarea.props.value, "ship the fix", "post-stop transcript inserted into question reply");
+
+  // Failed stop must NOT falsely clear mic active state
+  const rejectHost = makeStatefulReact();
+  const rejectStore = {
+    requestNativeVoice({ action }) {
+      if (action === "toggle") return { handled: true, ok: true, action };
+      return { handled: true, ok: false, error: "Stop rejected" };
+    },
+  };
+  const renderReject = () => {
+    rejectHost.reset();
+    const out = NativeBottomPill({
+      React: rejectHost.React,
+      jsx,
+      momentoOrigin: "https://momento.example",
+      apiClient: fakeClient,
+      voiceDockStore: rejectStore,
+      widgetId: "native-pill-reject-voice",
+      context: { chatKey, threadId: "t-real-voice", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+      initialQuestions: [{
+        id: "moq-rv2",
+        title: "Reject stop question",
+        status: "open",
+        thread_key: chatKey,
+        prompts: [{ id: "p-rv2", prompt: "Speak reply", options: [], allow_free_text: true }],
+      }],
+      disableLiveUpdates: true,
+    });
+    rejectHost.flush();
+    return out;
+  };
+  let rTree = renderReject();
+  findOne(rTree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic"] === "true")
+    .props.onClick({ preventDefault() {}, stopPropagation() {} });
+  rTree = renderReject();
+  const rMicActive = findOne(rTree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic"] === "true");
+  assert.equal(rMicActive.props["aria-pressed"], "true");
+  rMicActive.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  rTree = renderReject();
+  const rMicStillActive = findOne(rTree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic"] === "true");
+  assert.equal(rMicStillActive.props["aria-pressed"], "true", "rejected stop keeps mic active");
+
+  host.cleanup();
+  rejectHost.cleanup();
+});

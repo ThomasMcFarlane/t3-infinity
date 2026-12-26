@@ -3386,62 +3386,73 @@ export function NativeBottomPill({
     stopEvent(event);
     if (!question?.id || !prompt?.id) return;
     const targetId = `native-question:${question.id}:${prompt.id}`;
+    const onTranscript = (spokenPayload) => {
+      const rawSpoken = typeof spokenPayload === "string"
+        ? spokenPayload
+        : (typeof spokenPayload?.text === "string" ? spokenPayload.text : "");
+      const clean = rawSpoken.trim();
+      if (!clean) return;
+      setDraftsByQuestionId((prev) => {
+        const existing = prev[question.id] ?? createInitialDrafts(question);
+        const prevPromptDraft = existing[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
+        const cur = prevPromptDraft.freeText ?? "";
+        const sep = cur && !/\s$/.test(cur) ? " " : "";
+        return {
+          ...prev,
+          [question.id]: {
+            ...existing,
+            [prompt.id]: {
+              ...prevPromptDraft,
+              freeText: `${cur}${sep}${clean}`,
+            },
+          },
+        };
+      });
+    };
+    const onState = (statePayload) => {
+      const phase = typeof statePayload?.phase === "string" ? statePayload.phase.toLowerCase() : "";
+      const isActiveRecording =
+        phase === "recording"
+        || phase === "listening"
+        || phase === "starting"
+        || Boolean(statePayload?.active && statePayload?.recording);
+      if (!isActiveRecording) {
+        setVoiceRecordingTargetId((cur) => (cur === targetId ? null : cur));
+      }
+    };
     if (voiceRecordingTargetId === targetId) {
-      effectiveVoiceDockStore?.requestNativeVoice?.({
+      const stopResult = effectiveVoiceDockStore?.requestNativeVoice?.({
         targetId,
         action: "stop",
         label: question.title || "Question reply",
         chatKey,
         widgetId,
+        onTranscript,
+        onState,
       });
-      effectiveVoiceDockStore?.clearNativeVoiceTarget?.(targetId, { reason: "user-stop" });
-      voiceTargetIdRef.current = null;
-      setVoiceRecordingTargetId(null);
+      const accepted = stopResult === true || stopResult?.ok === true;
+      if (accepted) {
+        setVoiceRecordingTargetId((cur) => (cur === targetId ? null : cur));
+      }
       return;
     }
     voiceTargetIdRef.current = targetId;
     setVoiceRecordingTargetId(targetId);
-    effectiveVoiceDockStore?.requestNativeVoice?.({
+    const startResult = effectiveVoiceDockStore?.requestNativeVoice?.({
       targetId,
       action: "toggle",
       label: question.title || "Question reply",
       chatKey,
       widgetId,
-      onTranscript: (spokenPayload) => {
-        const rawSpoken = typeof spokenPayload === "string"
-          ? spokenPayload
-          : (typeof spokenPayload?.text === "string" ? spokenPayload.text : "");
-        const clean = rawSpoken.trim();
-        if (!clean) return;
-        setDraftsByQuestionId((prev) => {
-          const existing = prev[question.id] ?? createInitialDrafts(question);
-          const prevPromptDraft = existing[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
-          const cur = prevPromptDraft.freeText ?? "";
-          const sep = cur && !/\s$/.test(cur) ? " " : "";
-          return {
-            ...prev,
-            [question.id]: {
-              ...existing,
-              [prompt.id]: {
-                ...prevPromptDraft,
-                freeText: `${cur}${sep}${clean}`,
-              },
-            },
-          };
-        });
-      },
-      onState: (statePayload) => {
-        const phase = typeof statePayload?.phase === "string" ? statePayload.phase.toLowerCase() : "";
-        const isActiveRecording =
-          phase === "recording"
-          || phase === "listening"
-          || phase === "starting"
-          || Boolean(statePayload?.active && statePayload?.recording);
-        if (!isActiveRecording) {
-          setVoiceRecordingTargetId((cur) => (cur === targetId ? null : cur));
-        }
-      },
+      onTranscript,
+      onState,
     });
+    if (startResult === false || startResult?.ok === false) {
+      if (voiceTargetIdRef.current === targetId) {
+        voiceTargetIdRef.current = null;
+      }
+      setVoiceRecordingTargetId((cur) => (cur === targetId ? null : cur));
+    }
   }, [voiceRecordingTargetId, effectiveVoiceDockStore, chatKey, widgetId]);
 
   const handleSubmitQuestion = useCallback(async (question, event) => {
