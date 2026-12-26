@@ -1,4 +1,5 @@
 import { getHostOpenThreadHandler, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
+import { openRightPanelDeepLink } from "./right-panel-slot.mjs";
 
 const T3_THREAD_SCHEME_PREFIX = "t3-thread://";
 const BRIDGE_MARKER = "__t3ThreadLinkBridgeInstalled";
@@ -482,7 +483,30 @@ export function handleHtmlRenderOpenLinkMessage(
   if (!isPlainObject(params)) return false;
 
   const rawUrl = params.url;
-  if (!isT3ThreadSchemeHref(rawUrl)) return false;
+  if (!isT3ThreadSchemeHref(rawUrl)) {
+    if (
+      typeof rawUrl === "string"
+      && !params.metaKey
+      && !params.ctrlKey
+    ) {
+      const paneEl = typeof frame.closest === "function" ? frame.closest("[data-t3-split-chat]") : null;
+      const chatKey = paneEl?.dataset?.t3SplitChat
+        ?? (typeof paneEl?.getAttribute === "function" ? paneEl.getAttribute("data-t3-split-chat") : null)
+        ?? null;
+      const handledByRightPanel = openRightPanelDeepLink({ chatKey, href: rawUrl.trim() });
+      if (handledByRightPanel) {
+        if (typeof ackFn === "function" && typeof contentWindow.postMessage === "function") {
+          try {
+            contentWindow.postMessage(ackFn(id), "*");
+          } catch {
+            // Ignore postMessage errors during iframe teardown.
+          }
+        }
+        return true;
+      }
+    }
+    return false;
+  }
 
   const trimmed = rawUrl.trim();
   const normalised = `${T3_THREAD_SCHEME_PREFIX}${trimmed.slice(T3_THREAD_SCHEME_PREFIX.length)}`;

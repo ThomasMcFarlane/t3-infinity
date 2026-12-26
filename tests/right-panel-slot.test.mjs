@@ -1790,3 +1790,176 @@ test("mo-1bru8n R1 security & stability: store listener skips embed-origin frame
   });
   assert.strictEqual(pinnedSnap1, pinnedSnap2, "getPinnedSnapshot must return a stable reference when chatKey is null");
 });
+
+test("mo-41xl1c: navigationMode 'direct' validates, matches safe paths, and navigates iframe directly", async () => {
+  const {
+    handleRightPanelDocumentClick,
+    matchRightPanelDeepLink,
+    openRightPanelDeepLink,
+    registerRightPanelOpener,
+    resetRightPanelDeepLinksForTests,
+  } = await import("../src/right-panel-slot.mjs");
+
+  const validDirect = validateRightPanelEntry({
+    id: "artifacts-panel",
+    title: "Artifacts",
+    url: "https://artifacts.example.com/",
+    navigationMode: "direct",
+    scopes: ["inbox", "project", "thread"],
+  });
+  assert.deepEqual(validDirect, {
+    id: "artifacts-panel",
+    title: "Artifacts",
+    url: "https://artifacts.example.com/",
+    navigationMode: "direct",
+    scopes: ["inbox", "project", "thread"],
+  });
+  assert.equal(
+    validateRightPanelEntry({
+      id: "bad-mode",
+      title: "Bad",
+      url: "https://artifacts.example.com/",
+      navigationMode: "unknown",
+    }),
+    null,
+  );
+
+  const panels = [
+    {
+      id: "momento-panel",
+      title: "Momento",
+      url: "https://tasks.example.com/embed/panel?scope={scope}",
+    },
+    validDirect,
+  ];
+
+  // Direct-mode panel accepts root, report pages, nested paths, query + hash
+  const matchRoot = matchRightPanelDeepLink("https://artifacts.example.com/", panels);
+  assert.equal(matchRoot?.panel?.id, "artifacts-panel");
+  assert.equal(matchRoot?.path, "/");
+  assert.equal(matchRoot?.url, "https://artifacts.example.com/");
+
+  const matchReport = matchRightPanelDeepLink("https://artifacts.example.com/reports/demo-audit/?tab=1#summary", panels);
+  assert.equal(matchReport?.panel?.id, "artifacts-panel");
+  assert.equal(matchReport?.path, "/reports/demo-audit/?tab=1#summary");
+  assert.equal(matchReport?.url, "https://artifacts.example.com/reports/demo-audit/?tab=1#summary");
+
+  // Traversal, protocol-relative, backslash, wrong origin, and javascript: are rejected
+  assert.equal(matchRightPanelDeepLink("https://artifacts.example.com/../secret", panels), null);
+  assert.equal(matchRightPanelDeepLink("https://artifacts.example.com/%2e%2e/secret", panels), null);
+  assert.equal(matchRightPanelDeepLink("https://artifacts.example.com//evil.example/x", panels), null);
+  assert.equal(matchRightPanelDeepLink("https://artifacts.example.com/\\evil.example/x", panels), null);
+  assert.equal(matchRightPanelDeepLink("https://artifacts.example.com.evil.test/reports/a", panels), null);
+  assert.equal(matchRightPanelDeepLink("javascript:alert(1)", panels), null);
+
+  // Widget-mode panel still rejects arbitrary paths
+  assert.equal(matchRightPanelDeepLink("https://tasks.example.com/reports/demo", panels), null);
+  assert.equal(matchRightPanelDeepLink("https://tasks.example.com/issues/mo-123", panels)?.panel?.id, "momento-panel");
+
+  // resolveRightPanelUrl in direct mode does NOT append parentOrigin or deep_link,
+  // and swaps to directUrl only when same-origin
+  const resolvedBase = resolveRightPanelUrl(validDirect, { origin: "https://app.example.com" });
+  assert.equal(resolvedBase?.url, "https://artifacts.example.com/");
+  const resolvedDirect = resolveRightPanelUrl(validDirect, {
+    origin: "https://app.example.com",
+    directUrl: "https://artifacts.example.com/reports/demo-audit/",
+  });
+  assert.equal(resolvedDirect?.url, "https://artifacts.example.com/reports/demo-audit/");
+  const resolvedCrossOrigin = resolveRightPanelUrl(validDirect, {
+    origin: "https://app.example.com",
+    directUrl: "https://evil.example.com/reports/demo-audit/",
+  });
+  assert.equal(resolvedCrossOrigin?.url, "https://artifacts.example.com/");
+
+  // Click interception + live frame navigation
+  resetRightPanelDeepLinksForTests();
+  try {
+    const openedPanels = [];
+    registerRightPanelOpener("chat-1", (panel) => {
+      openedPanels.push(panel.id);
+      return true;
+    }, { documentImpl: null });
+
+    let prevented = false;
+    let stopped = false;
+    const anchor = {
+      href: "https://artifacts.example.com/reports/demo-audit/",
+      hasAttribute: () => false,
+      closest: (sel) => {
+        if (sel === "a[href]") return anchor;
+        if (sel === "[data-t3-split-chat]") return { dataset: { t3SplitChat: "chat-1" } };
+        return null;
+      },
+    };
+    const handled = handleRightPanelDocumentClick(
+      {
+        defaultPrevented: false,
+        button: 0,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        target: anchor,
+        preventDefault: () => { prevented = true; },
+        stopPropagation: () => { stopped = true; },
+      },
+      { panels },
+    );
+    assert.equal(handled, true);
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+    assert.deepEqual(openedPanels, ["artifacts-panel"]);
+
+    // Mounting RightPanelSurfaceFrame consumes the pending direct URL and renders direct bar + iframe
+    let directState = null;
+    const effects = [];
+    const mockReact = {
+      useRef: (init) => ({ current: init }),
+      useCallback: (fn) => fn,
+      useMemo: (fn) => fn(),
+      useState: (init) => [directState ?? init, (v) => { directState = v; }],
+      useEffect: (fn) => { effects.push(fn); },
+      useSyncExternalStore: (_sub, getSnap) => getSnap(),
+    };
+    const renderTree = () => RightPanelSurfaceFrame({
+      React: mockReact,
+      jsx: (type, props) => ({ type, props }),
+      surface: { id: "custom-panel:artifacts-panel", kind: "custom-panel", panelId: "artifacts-panel", title: "Artifacts" },
+      panels,
+      panelsLoaded: true,
+      chatKey: "chat-1",
+    });
+
+    const tree1 = renderTree();
+    assert.equal(tree1.props["data-t3-right-panel-mode"], "direct");
+    const iframe1 = tree1.props.children[1];
+    assert.equal(iframe1.type, "iframe");
+    assert.equal(iframe1.props.src, "https://artifacts.example.com/reports/demo-audit/");
+
+    // Running effects registers the warm frame's navigate() callback
+    for (const eff of effects) eff();
+    assert.equal(directState?.url, "https://artifacts.example.com/reports/demo-audit/");
+
+    // Clicking a second artifact link while panel is warm updates directState immediately
+    const secondOk = openRightPanelDeepLink({
+      chatKey: "chat-1",
+      href: "https://artifacts.example.com/audits/second-report/",
+      panels,
+    });
+    assert.equal(secondOk, true);
+    assert.equal(directState?.url, "https://artifacts.example.com/audits/second-report/");
+
+    const tree2 = renderTree();
+    const iframe2 = tree2.props.children[1];
+    assert.equal(iframe2.props.src, "https://artifacts.example.com/audits/second-report/");
+
+    // Clicking Home button navigates back to base URL
+    const barChildren = tree2.props.children[0].props.children;
+    const homeBtn = barChildren[0];
+    assert.equal(homeBtn.props.disabled, false);
+    homeBtn.props.onClick();
+    assert.equal(directState?.url, "https://artifacts.example.com/");
+  } finally {
+    resetRightPanelDeepLinksForTests();
+  }
+});
