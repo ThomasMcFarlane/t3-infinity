@@ -343,3 +343,58 @@ test("mo-r1frg7 5: build-assets.py keeps persisted collapse state untouched acro
   const resetMatches = buildAssets.match(/setTrialSearchCollapsed\(prev=>prev\.size===0\?prev:new Set\);/g) ?? [];
   assert.equal(resetMatches.length, 2, "expected both 0.1.17 and 0.1.19 to reset only ephemeral search collapse state");
 });
+
+test("mo-r1frg7 6 (R1): quota-full localStorage, malformed customGroups, and malformed storage events never reopen or wipe collapsed groups", () => {
+  withMemoryStorage((storage) => {
+    const custom = createCustomGroup("Ops");
+    const orch1 = { environmentId: "hq0", id: "o-1", title: "Alpha Orchestrator", updatedAt: 1000 };
+    autoSeedOrchestratorThreads([orch1]);
+
+    // Simulate quota-full localStorage when user collapses Orchestrators via toggleCustomGroupExpanded.
+    const realSetItem = storage.setItem.bind(storage);
+    let quotaFull = true;
+    storage.setItem = (key, value) => {
+      if (quotaFull) throw new Error("QuotaExceededError");
+      return realSetItem(key, value);
+    };
+
+    toggleCustomGroupExpanded(ORCHESTRATORS_GROUP_ID);
+    assert.equal(getGroupExpanded(ORCHESTRATORS_GROUP_ID), false);
+
+    // Reconnect brings a new orchestrator thread while storage is still full:
+    // autoSeedOrchestratorThreads must NOT re-read stale localStorage and reopen Orchestrators.
+    const orch2 = { environmentId: "hq0", id: "o-2", title: "Beta Orchestrator", updatedAt: 2000 };
+    autoSeedOrchestratorThreads([orch1, orch2]);
+    assert.equal(getGroupExpanded(ORCHESTRATORS_GROUP_ID), false);
+
+    // Once quota recovers, a subsequent write persists the collapsed state cleanly.
+    quotaFull = false;
+    toggleCustomGroupExpanded(custom.id);
+    assert.equal(getGroupExpanded(ORCHESTRATORS_GROUP_ID), false);
+    assert.equal(getGroupExpanded(custom.id), false);
+    const saved = JSON.parse(storage.getItem(customGroupsKey));
+    assert.equal(saved.groups.find((g) => g.id === ORCHESTRATORS_GROUP_ID).expanded, false);
+    assert.equal(saved.groups.find((g) => g.id === custom.id).expanded, false);
+
+    // Malformed customGroupsKey in storage ({} or {"groups":{}}) must NOT prevent toggling in-memory groups.
+    storage.setItem(customGroupsKey, "{}");
+    toggleCustomGroupExpanded(ORCHESTRATORS_GROUP_ID);
+    assert.equal(getGroupExpanded(ORCHESTRATORS_GROUP_ID), true);
+    storage.setItem(customGroupsKey, JSON.stringify({ groups: {} }));
+    toggleCustomGroupExpanded(ORCHESTRATORS_GROUP_ID);
+    assert.equal(getGroupExpanded(ORCHESTRATORS_GROUP_ID), false);
+
+    // Malformed cross-tab storage events (null, [], {}, {"groups":{}}) must NOT wipe custom groups or expanded state.
+    for (const badPayload of ["null", "[]", "{}", JSON.stringify({ groups: {} })]) {
+      dispatchStorageEvent(customGroupsKey, badPayload);
+      assert.equal(getGroupExpanded(ORCHESTRATORS_GROUP_ID), false);
+      assert.equal(getGroupExpanded(custom.id), false);
+    }
+    toggleSection("pending");
+    assert.equal(getSidebarState().expanded.pending, false);
+    for (const badPayload of ["null", "[]"]) {
+      dispatchStorageEvent(expandedKey, badPayload);
+      assert.equal(getSidebarState().expanded.pending, false);
+    }
+  });
+});

@@ -155,7 +155,10 @@ function sectionIdFromHeaderKey(key) {
   return groupId ? customSectionId(groupId) : null;
 }
 
+const unsavedKeys = new Set();
+
 function readStoredJson(key) {
+  if (unsavedKeys.has(key)) return { status: "error", value: null };
   try {
     const raw = localStorage.getItem(key);
     if (raw === null) return { status: "missing", value: null };
@@ -172,7 +175,13 @@ function readJson(key) {
 
 function readCustomGroupsBase() {
   const stored = readStoredJson(customGroupsKey);
-  if (stored.status === "ok" && stored.value && typeof stored.value === "object" && !Array.isArray(stored.value)) {
+  if (
+    stored.status === "ok"
+    && stored.value
+    && typeof stored.value === "object"
+    && !Array.isArray(stored.value)
+    && Array.isArray(stored.value.groups)
+  ) {
     const parsed = normaliseCustomGroups(stored.value);
     return { groups: parsed.groups, assignments: { ...parsed.assignments }, fromStorage: true };
   }
@@ -186,7 +195,9 @@ function readCustomGroupsBase() {
 function writeJson(key, value) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
+    unsavedKeys.delete(key);
   } catch {
+    unsavedKeys.add(key);
     // A storage restriction affects persistence only.
   }
 }
@@ -591,8 +602,12 @@ export function handleStorageEvent(event) {
   }
   const next = {};
   if (event.key === expandedKey) {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
     next.expanded = normaliseSectionExpanded(parsed);
   } else if (event.key === customGroupsKey) {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.groups)) {
+      return;
+    }
     const customGroups = normaliseCustomGroups(parsed);
     const customGroupIcons = normaliseCustomGroupIcons(readJson(customGroupIconsKey), customGroups.groups);
     const groupsWithIcons = customGroups.groups.map((g) => ({
@@ -603,8 +618,10 @@ export function handleStorageEvent(event) {
     next.customGroupIcons = customGroupIcons;
     next.order = normaliseOrder(readJson(orderKey) ?? state.order, groupsWithIcons);
   } else if (event.key === orchestratorGroupsKey) {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
     next.orchestratorExpanded = normaliseOrchestratorExpanded(parsed);
   } else if (event.key === subagentsExpandedKey) {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
     next.subagentsExpanded = normaliseOrchestratorExpanded(parsed);
   } else if (event.key === orderKey) {
     next.order = normaliseOrder(parsed, state.customGroups.groups);
@@ -621,6 +638,7 @@ export function handleStorageEvent(event) {
   } else {
     return;
   }
+  unsavedKeys.delete(event.key);
   state = { ...state, ...next };
   for (const listener of listeners) listener();
 }
@@ -660,6 +678,7 @@ export function getSidebarState() {
 }
 
 export function reloadSidebarState() {
+  unsavedKeys.clear();
   state = loadInitialState();
   lastThreadSectionByKey.clear();
   knownOrchestratorKeys.clear();
