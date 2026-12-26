@@ -170,6 +170,84 @@ export function isEnvironmentEnabled(env) {
 }
 
 /**
+ * Extract the raw error string from a T3 environment / connection object,
+ * using upstream's `formatConnectionError(connection)` when available.
+ */
+export function extractEnvironmentDisconnectError(env, formatConnectionError = null) {
+  if (!env || typeof env !== "object") return "";
+  const conn = env.connection && typeof env.connection === "object" ? env.connection : null;
+
+  if (conn && typeof formatConnectionError === "function") {
+    try {
+      const formatted = formatConnectionError(conn);
+      if (typeof formatted === "string" && formatted.trim()) {
+        return formatted.trim();
+      }
+    } catch {
+      // Fall through to raw field inspection.
+    }
+  }
+
+  const candidates = [
+    conn?.error,
+    conn?.lastError,
+    conn?.errorMessage,
+    conn?.reason,
+    env.error,
+    env.lastError,
+    env.errorMessage,
+    env.entry?.unsupportedReason,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+    if (candidate && typeof candidate === "object" && typeof candidate.message === "string" && candidate.message.trim()) {
+      return candidate.message.trim();
+    }
+  }
+  return "";
+}
+
+/**
+ * Build the human-readable disconnect/error tooltip message for a disconnected
+ * environment row, matching upstream T3's connection status copy.
+ */
+export function getEnvironmentDisconnectMessage(env, status, formatConnectionError = null) {
+  const errText = extractEnvironmentDisconnectError(env, formatConnectionError);
+  const conn = env?.connection && typeof env.connection === "object" ? env.connection : null;
+  const rawPhase = String(
+    conn?.phase ?? env?.connectionState ?? env?.phase ?? "",
+  )
+    .trim()
+    .toLowerCase();
+
+  if (rawPhase === "reconnecting" || rawPhase === "backoff") {
+    if (conn?.awaitingApproval) {
+      return errText || "Waiting for approval on the host";
+    }
+    return errText ? `Reconnecting: ${errText}` : "Reconnecting…";
+  }
+  if (rawPhase === "error") {
+    return errText ? `Connection failed: ${errText}` : "Connection failed";
+  }
+  if (rawPhase === "connecting") {
+    return errText ? `Connecting… (${errText})` : "Connecting…";
+  }
+  if (rawPhase === "unsupported") {
+    return errText ? `Client not supported: ${errText}` : "Client not supported";
+  }
+  if (rawPhase === "offline") {
+    return errText ? `Offline: ${errText}` : "Offline";
+  }
+  if (rawPhase === "available") {
+    return errText ? `Not connected: ${errText}` : "Not connected";
+  }
+  if (errText) return errText;
+  return status?.detail || "Disconnected";
+}
+
+/**
  * Derives live connected/disconnected status from T3's connection state.
  */
 export function getEnvironmentConnectionStatus(env) {
@@ -438,6 +516,7 @@ export function filterPersistentEnvironments(environments, options = {}) {
     dismissals = [],
     nowMs = Date.now(),
     filterDismissed = null,
+    formatConnectionError = null,
   } = options;
   if (!Array.isArray(environments)) return [];
 
@@ -483,6 +562,14 @@ export function filterPersistentEnvironments(environments, options = {}) {
     const pinned = Boolean(env.pinned ?? env.isPinned ?? env.entry?.pinned);
     const telemetry = lookupEnvironmentTelemetry(telemetryMap, envId, label, displayUrl);
     const canDismissUntilClear = Boolean(overloaded && pressure?.severeSince !== undefined);
+    const disconnectError = status.connected
+      ? ""
+      : extractEnvironmentDisconnectError(env, formatConnectionError);
+    const disconnectMessage = status.connected
+      ? ""
+      : getEnvironmentDisconnectMessage(env, status, formatConnectionError);
+    const signInMissing = Boolean(env?.connection?.signInMissing);
+    const canRetry = !status.connected && status.state !== "unsupported";
 
     result.push({
       environmentId: envId,
@@ -493,6 +580,10 @@ export function filterPersistentEnvironments(environments, options = {}) {
       state: status.state,
       statusLabel: status.label,
       statusDetail: status.detail,
+      disconnectError,
+      disconnectMessage,
+      signInMissing,
+      canRetry,
       telemetry,
       pressure,
       pressureKinds: overloaded ? pressureKinds : [],
@@ -767,6 +858,8 @@ export function createEnvironmentsDrawerComponents({
   useDismissals = null,
   filterDismissed = null,
   applyDismissal = null,
+  useRetryConnection = null,
+  formatConnectionError = null,
   HeaviestAgentsComp = null,
   FooterButtonComp = null,
   controller = null,
@@ -792,6 +885,8 @@ export function createEnvironmentsDrawerComponents({
     const dismissals = Array.isArray(dismissalState?.[0]) ? dismissalState[0] : [];
     const setDismissals =
       typeof dismissalState?.[1] === "function" ? dismissalState[1] : null;
+    const retryNowFn =
+      typeof useRetryConnection === "function" ? useRetryConnection() : null;
     const telemetryMap = useSharedTelemetry(React, resolvedTelemetry);
     const [clockTick, setClockTick] = React.useState(() => Date.now());
     React.useEffect(() => {
@@ -810,11 +905,28 @@ export function createEnvironmentsDrawerComponents({
           dismissals,
           nowMs: Math.max(clockTick, Date.now()),
           filterDismissed,
+          formatConnectionError,
         }),
       [rawEnvironments, primaryEnvironmentId, telemetryMap, pressureByEnv, dismissals, clockTick],
     );
 
     const summary = React.useMemo(() => summarizeEnvironments(items), [items]);
+
+    const retryEnvironment = React.useCallback(
+      (item) => {
+        if (!item || !item.canRetry || item.state === "connecting") return;
+        if (item.signInMissing) {
+          if (typeof window !== "undefined" && window.location && typeof window.location.reload === "function") {
+            window.location.reload();
+          }
+          return;
+        }
+        if (typeof retryNowFn === "function") {
+          void retryNowFn(item.environmentId);
+        }
+      },
+      [retryNowFn],
+    );
 
     const dismissOverload = React.useCallback(
       (item, mode) => {
@@ -834,7 +946,14 @@ export function createEnvironmentsDrawerComponents({
       [setDismissals],
     );
 
-    return { items, summary, dismissOverload, hasDismissAction: Boolean(setDismissals && applyDismissal) };
+    return {
+      items,
+      summary,
+      dismissOverload,
+      hasDismissAction: Boolean(setDismissals && applyDismissal),
+      retryEnvironment,
+      hasRetryAction: typeof retryNowFn === "function",
+    };
   }
 
   function renderServerIcon() {
@@ -1003,33 +1122,46 @@ export function createEnvironmentsDrawerComponents({
     });
   }
 
-  function renderDisconnectedIcon() {
-    return jsxs("svg", {
-      viewBox: "0 0 24 24",
-      fill: "none",
-      stroke: "currentColor",
-      strokeWidth: 2,
-      strokeLinecap: "round",
-      strokeLinejoin: "round",
-      width: 13,
-      height: 13,
+  function renderDisconnectedIcon(tooltipText) {
+    const title = typeof tooltipText === "string" && tooltipText.trim()
+      ? tooltipText.trim()
+      : "Disconnected";
+    return jsx("span", {
       className: "t3i-env-drawer__disconnected-icon",
       "data-t3i-env-disconnected-icon": "true",
-      "aria-hidden": "true",
-      children: [
-        jsx("path", { d: "m19 5 3-3" }),
-        jsx("path", { d: "m2 22 3-3" }),
-        jsx("path", { d: "M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z" }),
-        jsx("path", { d: "M7.5 13.5 10 11" }),
-        jsx("path", { d: "M10.5 16.5 13 14" }),
-        jsx("path", { d: "m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" }),
-      ],
+      title,
+      "aria-label": title,
+      children: jsxs("svg", {
+        viewBox: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        strokeWidth: 2,
+        strokeLinecap: "round",
+        strokeLinejoin: "round",
+        width: 13,
+        height: 13,
+        "aria-hidden": "true",
+        children: [
+          jsx("path", { d: "m19 5 3-3" }),
+          jsx("path", { d: "m2 22 3-3" }),
+          jsx("path", { d: "M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z" }),
+          jsx("path", { d: "M7.5 13.5 10 11" }),
+          jsx("path", { d: "M10.5 16.5 13 14" }),
+          jsx("path", { d: "m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" }),
+        ],
+      }),
     });
   }
 
   function PersistentEnvironmentsPanel() {
     const open = useSharedDrawerOpen(React, resolvedController);
-    const { items, summary, dismissOverload, hasDismissAction } = useDrawerData();
+    const {
+      items,
+      dismissOverload,
+      hasDismissAction,
+      retryEnvironment,
+      hasRetryAction,
+    } = useDrawerData();
     const panelId = React.useId();
 
     const closePanel = React.useCallback(() => {
@@ -1081,10 +1213,17 @@ export function createEnvironmentsDrawerComponents({
                       : item.overloaded
                         ? "Overloaded"
                         : "";
+                    const disconnectTooltip = !item.connected
+                      ? (item.disconnectMessage || item.statusDetail || "Disconnected")
+                      : "";
+                    const effectiveStatus = !item.connected ? disconnectTooltip : item.statusDetail;
                     const baseRowTitle = item.displayUrl
-                      ? `${item.label} (${item.displayUrl}) — ${item.statusDetail}`
-                      : `${item.label} — ${item.statusDetail}`;
+                      ? `${item.label} (${item.displayUrl}) — ${effectiveStatus}`
+                      : `${item.label} — ${effectiveStatus}`;
                     const rowTitle = warningDetail ? `${baseRowTitle} (${warningDetail})` : baseRowTitle;
+                    const showRetryLink =
+                      !item.connected && item.canRetry && (hasRetryAction || item.signInMissing);
+                    const retryDisabled = item.state === "connecting";
                     return jsxs(
                       "li",
                       {
@@ -1093,13 +1232,13 @@ export function createEnvironmentsDrawerComponents({
                         "data-connection-state": item.state,
                         "data-connected": item.connected ? "true" : "false",
                         "data-overloaded": item.overloaded ? "true" : "false",
-                        "aria-label": `${item.label}: ${item.statusDetail}${warningDetail ? `, ${warningDetail}` : ""}`,
+                        "aria-label": `${item.label}: ${effectiveStatus}${warningDetail ? `, ${warningDetail}` : ""}`,
                         children: [
                           jsxs("div", {
                             className: "t3i-env-drawer__row",
                             title: rowTitle,
                             children: [
-                              !item.connected ? renderDisconnectedIcon() : null,
+                              !item.connected ? renderDisconnectedIcon(disconnectTooltip) : null,
                               item.overloaded
                                 ? renderWarningTriangleIcon({
                                     size: 13,
@@ -1112,6 +1251,18 @@ export function createEnvironmentsDrawerComponents({
                                 className: "t3i-env-drawer__label",
                                 children: item.label,
                               }),
+                              showRetryLink
+                                ? jsx("button", {
+                                    type: "button",
+                                    className: "t3i-env-drawer__retry-link",
+                                    "data-t3i-env-retry": item.environmentId,
+                                    disabled: retryDisabled,
+                                    "aria-disabled": retryDisabled ? "true" : undefined,
+                                    title: retryDisabled ? "Connecting…" : `Retry connection to ${item.label}`,
+                                    onClick: () => retryEnvironment(item),
+                                    children: "Retry connection",
+                                  })
+                                : null,
                             ],
                           }),
                           item.connected && item.telemetry
