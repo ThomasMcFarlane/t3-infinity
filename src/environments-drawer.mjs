@@ -113,18 +113,19 @@ export function isLocalEnvironmentEntry(env, primaryEnvironmentId = null) {
   if (env.isLocal === true) return true;
 
   const target = env.entry?.target ?? env.target ?? null;
-  const displayUrl = typeof env.displayUrl === "string"
+  const candidateUrl = typeof env.displayUrl === "string" && env.displayUrl.trim()
     ? env.displayUrl
-    : typeof target?.url === "string"
-      ? target.url
-      : "";
-  const isRemoteWindowOrigin =
+    : typeof target?.httpBaseUrl === "string" && target.httpBaseUrl.trim()
+      ? target.httpBaseUrl
+      : typeof target?.url === "string" && target.url.trim()
+        ? target.url
+        : "";
+  const isRemotePrimary =
     target && typeof target === "object"
     && target._tag === "PrimaryConnectionTarget"
-    && target.kind === "window-origin"
-    && !isLoopbackOrEmptyUrl(displayUrl);
+    && !isLoopbackOrEmptyUrl(candidateUrl);
 
-  if (isRemoteWindowOrigin) return false;
+  if (isRemotePrimary) return false;
 
   if (env.isPrimary === true) return true;
 
@@ -700,19 +701,22 @@ function getSharedController() {
   return sharedController;
 }
 
+export function createRuntimeVersionsTelemetryAdapter(rtStore = getRuntimeVersionsStore()) {
+  return {
+    getSnapshot() {
+      return extractEnvironmentTelemetryMap(rtStore.getSnapshot());
+    },
+    subscribe(listener) {
+      return rtStore.subscribe(() => {
+        listener(extractEnvironmentTelemetryMap(rtStore.getSnapshot()));
+      });
+    },
+  };
+}
+
 function getSharedTelemetryStore() {
   if (!sharedTelemetryStore) {
-    const rtStore = getRuntimeVersionsStore();
-    sharedTelemetryStore = {
-      getSnapshot() {
-        return extractEnvironmentTelemetryMap(rtStore.getSnapshot());
-      },
-      subscribe(listener) {
-        return rtStore.subscribe(() => {
-          listener(extractEnvironmentTelemetryMap(rtStore.getSnapshot()));
-        });
-      },
-    };
+    sharedTelemetryStore = createRuntimeVersionsTelemetryAdapter(getRuntimeVersionsStore());
   }
   return sharedTelemetryStore;
 }

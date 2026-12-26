@@ -522,8 +522,9 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
 
   test("mo-cfarms R1: real runtime-versions store notify() updates telemetry, remote window-origin primary and overloaded local alerts are preserved, and Until tomorrow + error/unsupported statuses work", async () => {
     const { createRuntimeVersionsStore } = await import("../src/runtime-versions.mjs");
+    const { createRuntimeVersionsTelemetryAdapter } = await import("../src/environments-drawer.mjs");
 
-    // 1. Real runtime-versions store calls listener() with NO arguments -> subscriber must read getSnapshot().
+    // 1. Production adapter wrapping real runtime-versions store (which calls listener() with NO arguments).
     let fetchCount = 0;
     const realRtStore = createRuntimeVersionsStore({
       fetchImpl: async () => {
@@ -551,9 +552,10 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
         },
       },
     });
+    const adapter = createRuntimeVersionsTelemetryAdapter(realRtStore);
     const received = [];
-    const unsub = realRtStore.subscribe(() => {
-      received.push(extractEnvironmentTelemetryMap(realRtStore.getSnapshot()));
+    const unsub = adapter.subscribe((map) => {
+      received.push(map);
     });
     await realRtStore.refresh();
     unsub();
@@ -562,30 +564,73 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
     const lastMap = received[received.length - 1];
     assert.deepEqual(lastMap.get("node-a"), { cpuPercent: 42, memoryPercent: 81 });
 
-    // 2. Remote window-origin primary is NOT local; loopback primary IS local unless overloaded.
+    // 2. Real upstream PrimaryConnectionTarget shape (no invented kind field):
+    //    remote httpBaseUrl/displayUrl is NOT local; loopback primary IS local unless overloaded.
     const remotePrimary = {
       environmentId: "env-remote-primary",
       label: "Node A",
       displayUrl: "https://t3.node-a.example.com",
-      entry: { enabled: true, target: { _tag: "PrimaryConnectionTarget", kind: "window-origin" } },
+      entry: {
+        enabled: true,
+        target: {
+          _tag: "PrimaryConnectionTarget",
+          environmentId: "env-remote-primary",
+          label: "Node A",
+          httpBaseUrl: "https://t3.node-a.example.com/",
+          wsBaseUrl: "wss://t3.node-a.example.com/",
+        },
+      },
+      connection: { phase: "connected" },
+    };
+    const remotePrimaryViaHttpBase = {
+      environmentId: "env-remote-primary-2",
+      label: "Node B",
+      entry: {
+        enabled: true,
+        target: {
+          _tag: "PrimaryConnectionTarget",
+          environmentId: "env-remote-primary-2",
+          label: "Node B",
+          httpBaseUrl: "https://t3.node-b.example.com/",
+          wsBaseUrl: "wss://t3.node-b.example.com/",
+        },
+      },
       connection: { phase: "connected" },
     };
     const localPrimaryHealthy = {
       environmentId: "env-local-healthy",
       label: "Local Mac",
       displayUrl: "http://127.0.0.1:3773",
-      entry: { enabled: true, target: { _tag: "PrimaryConnectionTarget", kind: "window-origin" } },
+      entry: {
+        enabled: true,
+        target: {
+          _tag: "PrimaryConnectionTarget",
+          environmentId: "env-local-healthy",
+          label: "Local Mac",
+          httpBaseUrl: "http://127.0.0.1:3773",
+          wsBaseUrl: "ws://127.0.0.1:3773",
+        },
+      },
       connection: { phase: "connected" },
     };
     const localPrimaryOverloaded = {
       environmentId: "env-local-hot",
       label: "Local Hot",
       displayUrl: "http://localhost:3773",
-      entry: { enabled: true, target: { _tag: "PrimaryConnectionTarget", kind: "window-origin" } },
+      entry: {
+        enabled: true,
+        target: {
+          _tag: "PrimaryConnectionTarget",
+          environmentId: "env-local-hot",
+          label: "Local Hot",
+          httpBaseUrl: "http://localhost:3773",
+          wsBaseUrl: "ws://localhost:3773",
+        },
+      },
       connection: { phase: "connected" },
     };
     const filtered = filterPersistentEnvironments(
-      [remotePrimary, localPrimaryHealthy, localPrimaryOverloaded],
+      [remotePrimary, remotePrimaryViaHttpBase, localPrimaryHealthy, localPrimaryOverloaded],
       {
         primaryEnvironmentId: "env-remote-primary",
         pressureByEnv: new Map([
@@ -593,7 +638,8 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
         ]),
       },
     );
-    assert.equal(filtered.some((e) => e.environmentId === "env-remote-primary"), true, "remote window-origin primary is shown");
+    assert.equal(filtered.some((e) => e.environmentId === "env-remote-primary"), true, "remote primary with displayUrl is shown");
+    assert.equal(filtered.some((e) => e.environmentId === "env-remote-primary-2"), true, "remote primary with httpBaseUrl is shown");
     assert.equal(filtered.some((e) => e.environmentId === "env-local-healthy"), false, "healthy loopback local primary is hidden");
     assert.equal(filtered.some((e) => e.environmentId === "env-local-hot" && e.overloaded && e.isLocalAlert), true, "overloaded local primary alert is preserved");
 
