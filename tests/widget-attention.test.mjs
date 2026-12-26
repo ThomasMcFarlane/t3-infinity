@@ -2541,3 +2541,241 @@ test("mo-6do47f: pending atom preserves shell hasPendingUserInput/hasPendingAppr
   assert.equal(third.some((r) => r.threadKey === "hq0:mcp:launch:g-settled-flag"), false, "settled thread gets no synthetic entry");
   pendingAtom.dispose?.();
 });
+
+test("mo-rks9me: open Momento questions with project and external/Inbox thread badge the project orchestrator without double-counting or leaking across projects", () => {
+  const atoms = new Map();
+  const makeAtom = (initial) => (typeof initial === "function" ? { read: initial } : { value: initial });
+  const get = (atom) => (atom.read ? atom.read(get) : atoms.has(atom) ? atoms.get(atom) : atom.value);
+  const registry = { set(atom, value) { atoms.set(atom, value); } };
+
+  const projects = [
+    {
+      id: "proj-inbox",
+      environmentId: "hq0",
+      name: "Inbox",
+      workspaceRoot: "/home/Storage/Projects/repositories/.worktrees/Inbox",
+    },
+    {
+      id: "proj-aiswitcher",
+      environmentId: "hq0",
+      name: "AiSwitcher",
+      slug: "aiswitcher",
+      workspaceRoot: "/home/Storage/Projects/repositories/DynacomSolutions/AiSwitcher",
+    },
+    {
+      id: "proj-other-org-aiswitcher",
+      environmentId: "hq1",
+      name: "AiSwitcher",
+      slug: "aiswitcher",
+      workspaceRoot: "/home/Storage/Projects/repositories/OtherOrg/AiSwitcher",
+    },
+    {
+      id: "proj-bts",
+      environmentId: "hq0",
+      name: "BeyondTheSkyline",
+      workspaceRoot: "/home/Storage/Projects/repositories/DynacomSolutions/BeyondTheSkyline",
+    },
+  ];
+
+  const inboxThread = {
+    environmentId: "hq0",
+    id: "mcp:launch:inbox-main",
+    title: "Inbox",
+    projectId: "proj-inbox",
+    settledOverride: null,
+    updatedAt: "2026-12-27T03:00:00Z",
+    source: { archivedAt: null },
+  };
+  const aiswitcherOrch = {
+    environmentId: "hq0",
+    id: "mcp:launch:aiswitcher-orch",
+    title: "AiSwitcher Orchestrator",
+    projectId: "proj-aiswitcher",
+    settledOverride: null,
+    updatedAt: "2026-12-27T03:10:00Z",
+    source: { archivedAt: null },
+  };
+  const aiswitcherWorker = {
+    environmentId: "hq0",
+    id: "mcp:launch:aiswitcher-worker",
+    title: "AiSwitcher worker task",
+    projectId: "proj-aiswitcher",
+    settledOverride: null,
+    updatedAt: "2026-12-27T03:05:00Z",
+    source: { archivedAt: null },
+  };
+  const otherOrgAiSwitcherOrch = {
+    environmentId: "hq1",
+    id: "mcp:launch:other-org-aiswitcher-orch",
+    title: "AiSwitcher Orchestrator",
+    projectId: "proj-other-org-aiswitcher",
+    settledOverride: null,
+    updatedAt: "2026-12-27T03:15:00Z",
+    source: { archivedAt: null },
+  };
+  const btsOrch = {
+    environmentId: "hq0",
+    id: "mcp:launch:bts-orch",
+    title: "BeyondTheSkyline Orchestrator",
+    projectId: "proj-bts",
+    settledOverride: null,
+    updatedAt: "2026-12-27T03:12:00Z",
+    source: { archivedAt: null },
+  };
+
+  const shellsAtom = makeAtom([inboxThread, aiswitcherOrch, aiswitcherWorker, otherOrgAiSwitcherOrch, btsOrch]);
+  const connectedIdsAtom = makeAtom(new Set(["hq0", "hq1"]));
+  const detailAtom = makeAtom(new Map());
+  const knownIdsAtom = makeAtom(new Set(["hq0", "hq1"]));
+  const projectsAtom = makeAtom(projects);
+  const store = createWidgetAttentionStore({ storage: makeMemoryStorage() });
+
+  const pendingAtom = createTrialPendingAtom(
+    makeAtom,
+    registry,
+    shellsAtom,
+    connectedIdsAtom,
+    detailAtom,
+    knownIdsAtom,
+    store,
+    projectsAtom,
+  );
+
+  // Case 1: Question logged against project "DynacomSolutions/AiSwitcher" with live Inbox thread.
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        environmentId: "hq0",
+        threadId: inboxThread.id,
+        project: "DynacomSolutions/AiSwitcher",
+        state: "needs_input",
+        count: 3,
+        label: "AIS Console audit follow-ups (Helium pricing & F...",
+      },
+    ],
+  });
+
+  const case1 = get(pendingAtom);
+  const inboxReq1 = case1.filter((r) => r.threadKey === `hq0:${inboxThread.id}` && r.kind === "widget_attention");
+  const aisReq1 = case1.filter((r) => r.threadKey === `hq0:${aiswitcherOrch.id}` && r.kind === "widget_attention");
+  assert.equal(inboxReq1.length, 1, "Inbox thread retains its attention request");
+  assert.equal(inboxReq1[0].count, 3);
+  assert.equal(aisReq1.length, 1, "AiSwitcher orchestrator row receives the attention badge");
+  assert.equal(aisReq1[0].count, 3, "count is preserved without double-counting");
+  assert.equal(aisReq1[0].label, "AIS Console audit follow-ups (Helium pricing & F...");
+  assert.equal(case1.some((r) => r.threadKey === `hq1:${otherOrgAiSwitcherOrch.id}`), false, "different org AiSwitcher must not be badged");
+  assert.equal(case1.some((r) => r.threadKey === `hq0:${btsOrch.id}`), false, "unrelated project must not be badged");
+  assert.equal(case1.some((r) => r.threadKey === `hq0:${aiswitcherWorker.id}`), false, "unrelated worker in project must not be badged");
+
+  // Verify sidebar partitioning places AiSwitcher orchestrator in Pending with open question.
+  const case1PendingKeys = new Set(case1.map((r) => r.threadKey));
+  const part1 = partitionSidebarThreads({
+    active: [inboxThread, aiswitcherOrch, btsOrch],
+    allThreads: [inboxThread, aiswitcherOrch, aiswitcherWorker, otherOrgAiSwitcherOrch, btsOrch],
+    projects,
+    connectedEnvironmentIds: ["hq0", "hq1"],
+    pendingKeys: case1PendingKeys,
+    openQuestionKeys: case1PendingKeys,
+    sectionOrder: ["pending", "everything", "working", "snoozed", "settled"],
+  });
+  assert.equal(part1.pendingKeys.has(`hq0:${aiswitcherOrch.id}`), true);
+  assert.equal(part1.pendingKeys.has(`hq0:${btsOrch.id}`), false);
+
+  // Case 2: Clearing the question immediately clears both Inbox and AiSwitcher badges.
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [],
+  });
+  const case2 = get(pendingAtom);
+  assert.equal(case2.length, 0, "clearing question removes both Inbox and AiSwitcher badges");
+
+  // Case 3: Question with literal unresolvable threadId "Inbox" + project badges AiSwitcher once.
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        threadId: "Inbox",
+        project: "DynacomSolutions/AiSwitcher",
+        state: "needs_input",
+        count: 3,
+        label: "Literal Inbox question",
+      },
+    ],
+  });
+  const case3 = get(pendingAtom);
+  assert.equal(case3.length, 1);
+  assert.equal(case3[0].threadKey, `hq0:${aiswitcherOrch.id}`);
+  assert.equal(case3[0].count, 3);
+
+  // Case 4: Question targeting a live worker INSIDE AiSwitcher does NOT duplicate onto AiSwitcher orchestrator
+  // (preserving mo-r5sfg6 subthread/top-level input toggle behaviour).
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        environmentId: "hq0",
+        threadId: aiswitcherWorker.id,
+        project: "DynacomSolutions/AiSwitcher",
+        state: "needs_input",
+        count: 2,
+        label: "Worker-scoped question",
+      },
+    ],
+  });
+  const case4 = get(pendingAtom);
+  assert.equal(case4.filter((r) => r.threadKey === `hq0:${aiswitcherWorker.id}`).length, 1);
+  assert.equal(case4.some((r) => r.threadKey === `hq0:${aiswitcherOrch.id}`), false, "must not duplicate same-project worker question onto orchestrator");
+
+  // Case 5: Question targeting the AiSwitcher orchestrator directly emits ONCE (no double-counting).
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        environmentId: "hq0",
+        threadId: aiswitcherOrch.id,
+        project: "DynacomSolutions/AiSwitcher",
+        state: "needs_input",
+        count: 4,
+        label: "Direct orchestrator question",
+      },
+    ],
+  });
+  const case5 = get(pendingAtom);
+  const orchReq5 = case5.filter((r) => r.threadKey === `hq0:${aiswitcherOrch.id}`);
+  assert.equal(orchReq5.length, 1);
+  assert.equal(orchReq5[0].count, 4, "must not double-count direct orchestrator match");
+
+  // Case 6: Cross-project thread (BeyondTheSkyline) with project AiSwitcher badges both without affecting OtherOrg.
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        environmentId: "hq0",
+        threadId: btsOrch.id,
+        project: "DynacomSolutions/AiSwitcher",
+        state: "needs_input",
+        count: 1,
+        label: "Cross-project question",
+      },
+    ],
+  });
+  const case6 = get(pendingAtom);
+  assert.equal(case6.some((r) => r.threadKey === `hq0:${btsOrch.id}`), true);
+  assert.equal(case6.some((r) => r.threadKey === `hq0:${aiswitcherOrch.id}`), true);
+  assert.equal(case6.some((r) => r.threadKey === `hq1:${otherOrgAiSwitcherOrch.id}`), false);
+
+  pendingAtom.dispose?.();
+});

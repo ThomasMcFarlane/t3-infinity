@@ -788,6 +788,35 @@ export function createTrialPendingAtom(
       return null;
     };
 
+    const shellMatchesProject = (shell, shellKey, projectString) => {
+      if (!shell || typeof projectString !== "string" || !projectString.trim()) return false;
+      const queryTokens = new Set();
+      addProjectTokensFromString(projectString, queryTokens);
+      if (queryTokens.size === 0) return false;
+      const shellTokens = collectShellProjectTokens(shell, projectById, metadataMap.get(shellKey));
+      if (shellTokens.size === 0) return false;
+      const queryOrgRepos = [];
+      const queryBare = [];
+      for (const token of queryTokens) {
+        if (token.includes("/")) queryOrgRepos.push(token);
+        else queryBare.push(token);
+      }
+      const shellOrgRepos = [];
+      const shellBare = [];
+      for (const token of shellTokens) {
+        if (token.includes("/")) shellOrgRepos.push(token);
+        else shellBare.push(token);
+      }
+      // If either side has an org/repo identity, require org/repo to match (never leak across orgs).
+      if (queryOrgRepos.length > 0 || shellOrgRepos.length > 0) {
+        if (queryOrgRepos.length === 0 || shellOrgRepos.length === 0) return false;
+        const shellOrgRepoSet = new Set(shellOrgRepos);
+        return queryOrgRepos.some((token) => shellOrgRepoSet.has(token));
+      }
+      const shellBareSet = new Set(shellBare);
+      return queryBare.some((token) => shellBareSet.has(token));
+    };
+
     const findLiveProjectTarget = (projectString, fallbackProjectId = null, extraTokens = null) => {
       if (fallbackProjectId !== null && fallbackProjectId !== undefined && String(fallbackProjectId)) {
         const pidStr = String(fallbackProjectId);
@@ -902,38 +931,60 @@ export function createTrialPendingAtom(
         }
       }
 
-      if (!targetShell && entry.project) {
+      const emitTargets = [];
+      const seenTargetKeys = new Set();
+      const pushTarget = (shell, tRef) => {
+        if (!shell || !tRef) return;
+        const tk = keyFor(tRef);
+        if (seenTargetKeys.has(tk)) return;
+        if (
+          archived.has(tk)
+          || (shell.source?.archivedAt ?? shell.archivedAt ?? null) !== null
+        ) return;
+        seenTargetKeys.add(tk);
+        emitTargets.push({ shell, ref: tRef, key: tk });
+      };
+
+      pushTarget(targetShell, targetRef);
+
+      // When a question specifies a project (e.g. "DynacomSolutions/AiSwitcher") alongside
+      // an external thread such as Inbox or a thread in another project, also surface the
+      // attention badge on that project's live orchestrator row without double-counting
+      // threads that already belong to the same project (preserving subthread input toggles).
+      if (entry.project) {
         const projectTarget = findLiveProjectTarget(entry.project, null);
         if (projectTarget) {
-          targetShell = projectTarget;
-          targetRef = { environmentId: projectTarget.environmentId, threadId: projectTarget.id };
+          const projRef = { environmentId: projectTarget.environmentId, threadId: projectTarget.id };
+          const alreadySameProject = targetShell && targetRef
+            && shellMatchesProject(targetShell, keyFor(targetRef), entry.project);
+          if (!alreadySameProject) {
+            pushTarget(projectTarget, projRef);
+          }
         }
       }
 
-      if (!targetShell || !targetRef) continue;
-      const targetKey = keyFor(targetRef);
-      if (
-        archived.has(targetKey)
-        || (targetShell.source?.archivedAt ?? targetShell.archivedAt ?? null) !== null
-      ) continue;
-      const title = targetShell.title ?? metadataMap.get(targetKey)?.title ?? targetRef.threadId;
-      const scoped = scopedRequest({
-        id: `widget-attention:${entry.sourceId}`,
-        kind: "widget_attention",
-        label: entry.label ?? null,
-        count: entry.count ?? 1,
-        createdAt: entry.updatedAt || 0,
-      }, targetRef, title);
-      const existing = requests.get(scoped.key);
-      if (existing && existing.kind === "widget_attention") {
-        requests.set(scoped.key, {
-          ...existing,
-          count: (existing.count ?? 1) + (scoped.count ?? 1),
-          createdAt: Math.max(existing.createdAt || 0, scoped.createdAt || 0),
-          label: existing.label ?? scoped.label,
-        });
-      } else {
-        requests.set(scoped.key, scoped);
+      if (emitTargets.length === 0) continue;
+
+      for (const target of emitTargets) {
+        const title = target.shell.title ?? metadataMap.get(target.key)?.title ?? target.ref.threadId;
+        const scoped = scopedRequest({
+          id: `widget-attention:${entry.sourceId}`,
+          kind: "widget_attention",
+          label: entry.label ?? null,
+          count: entry.count ?? 1,
+          createdAt: entry.updatedAt || 0,
+        }, target.ref, title);
+        const existing = requests.get(scoped.key);
+        if (existing && existing.kind === "widget_attention") {
+          requests.set(scoped.key, {
+            ...existing,
+            count: (existing.count ?? 1) + (scoped.count ?? 1),
+            createdAt: Math.max(existing.createdAt || 0, scoped.createdAt || 0),
+            label: existing.label ?? scoped.label,
+          });
+        } else {
+          requests.set(scoped.key, scoped);
+        }
       }
     }
     const next = [...requests.values()].sort(sortRequests);
