@@ -38,8 +38,13 @@ class EnvironmentsDrawerPatcherTests(unittest.TestCase):
                 self.assertIn(panel_sym, patched, f"{label} missing persistent panel")
                 self.assertIn("TRIAL_ENV_POPOVER_OPEN_KEY", patched, f"{label} missing popover persistence")
                 self.assertNotIn(removed_overload, patched, f"{label} still mounts standalone overload button")
+                if label == "0.1.17":
+                    self.assertIn("useRetryConnection:()=>Od(Ui.retryNow)", patched, "0.1.17 must bind Od(Ui.retryNow)")
+                    self.assertIn("formatConnectionError:bd", patched, "0.1.17 must bind bd connection error formatter")
                 if label == "0.1.19":
                     self.assertIn("usePrimaryEnvironmentId:bf", patched, "0.1.19 must bind bf primary hook")
+                    self.assertIn("useRetryConnection:()=>Xs(we.retryNow)", patched, "0.1.19 must bind Xs(we.retryNow)")
+                    self.assertIn("formatConnectionError:mn", patched, "0.1.19 must bind mn connection error formatter")
 
     def test_patch_environments_drawer_registers_modules(self):
         calls = []

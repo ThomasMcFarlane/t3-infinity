@@ -9,6 +9,8 @@ import {
   isLocalEnvironmentEntry,
   isEnvironmentEnabled,
   getEnvironmentConnectionStatus,
+  extractEnvironmentDisconnectError,
+  getEnvironmentDisconnectMessage,
   extractHostnameNodeCandidates,
   normalizeNodeTelemetry,
   extractEnvironmentTelemetryMap,
@@ -752,5 +754,141 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
     assert.doesNotMatch(css, /t3i-env-drawer__overload-pill/);
     assert.doesNotMatch(css, /t3i-env-drawer__header-overload/);
     assert.doesNotMatch(css, /#fef3c7|#451a03|#78350f/);
+  });
+
+  test("mo-29rtz5: disconnected rows render link-styled Retry connection on far right, trigger real retryNow, and expose real error in disconnect icon tooltip", () => {
+    // 1. Error extraction & formatting helpers
+    assert.equal(
+      extractEnvironmentDisconnectError({ connection: { phase: "error", error: "ECONNREFUSED 10.0.0.5:3773" } }),
+      "ECONNREFUSED 10.0.0.5:3773",
+    );
+    assert.equal(
+      extractEnvironmentDisconnectError(
+        { connection: { phase: "reconnecting", error: "raw", i18nError: { key: "timeout" } } },
+        (conn) => (conn.i18nError?.key === "timeout" ? "Connection timed out" : conn.error),
+      ),
+      "Connection timed out",
+    );
+    assert.equal(
+      getEnvironmentDisconnectMessage(
+        { connection: { phase: "error", error: "TLS handshake failed" } },
+        { detail: "Disconnected (error)" },
+      ),
+      "Connection failed: TLS handshake failed",
+    );
+    assert.equal(
+      getEnvironmentDisconnectMessage(
+        { connection: { phase: "reconnecting", error: "WebSocket closed (1006)" } },
+        { detail: "Disconnected (reconnecting)" },
+      ),
+      "Reconnecting: WebSocket closed (1006)",
+    );
+    assert.equal(
+      getEnvironmentDisconnectMessage(
+        { connection: { phase: "reconnecting", awaitingApproval: true } },
+        { detail: "Disconnected (reconnecting)" },
+      ),
+      "Waiting for approval on the host",
+    );
+    assert.equal(
+      getEnvironmentDisconnectMessage(
+        { connection: { phase: "offline" } },
+        { detail: "Disconnected" },
+      ),
+      "Offline",
+    );
+
+    // 2. UI rendering & click wiring
+    const storage = makeMemoryStorage({ [STORAGE_KEY_OPEN]: "true" });
+    const controller = createDrawerStateController(storage, STORAGE_KEY_OPEN);
+    const fakeReact = makeFakeReact();
+    const retriedIds = [];
+
+    const { PersistentEnvironmentsPanel } = createEnvironmentsDrawerComponents({
+      React: fakeReact.React,
+      jsx: fakeReact.jsx,
+      jsxs: fakeReact.jsxs,
+      controller,
+      telemetryStore: { getSnapshot: () => new Map(), subscribe: () => () => {} },
+      useRetryConnection: () => (envId) => {
+        retriedIds.push(envId);
+      },
+      formatConnectionError: (conn) => conn?.formattedError ?? conn?.error ?? null,
+      useEnvironments: () => ({
+        environments: [
+          {
+            environmentId: "env-ok",
+            label: "Alpha",
+            displayUrl: "https://t3.alpha.example.com",
+            entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:alpha" } },
+            connection: { phase: "connected" },
+          },
+          {
+            environmentId: "env-err",
+            label: "Beta",
+            displayUrl: "https://t3.beta.example.com",
+            entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:beta" } },
+            connection: { phase: "error", error: "502 Bad Gateway" },
+          },
+          {
+            environmentId: "env-connecting",
+            label: "Gamma",
+            displayUrl: "https://t3.gamma.example.com",
+            entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:gamma" } },
+            connection: { phase: "connecting", error: "Dialing host" },
+          },
+          {
+            environmentId: "env-unsupported",
+            label: "Delta",
+            displayUrl: "https://t3.delta.example.com",
+            entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:delta" } },
+            connection: { phase: "unsupported", error: "Upgrade required" },
+          },
+        ],
+      }),
+      usePrimaryEnvironmentId: () => null,
+    });
+
+    fakeReact.reset();
+    const panelTree = PersistentEnvironmentsPanel();
+
+    // Connected row: no retry link, no disconnect icon
+    const okRow = findAll(panelTree, (n) => n.props["data-t3i-env-row"] === "env-ok")[0];
+    assert.equal(findAll(okRow, (n) => n.props["data-t3i-env-retry"] !== undefined).length, 0);
+    assert.equal(findAll(okRow, (n) => n.props["data-t3i-env-disconnected-icon"] === "true").length, 0);
+
+    // Error row: disconnect icon carries real error tooltip; Retry connection link on far right triggers retryNow
+    const errRow = findAll(panelTree, (n) => n.props["data-t3i-env-row"] === "env-err")[0];
+    const errIcon = findAll(errRow, (n) => n.props["data-t3i-env-disconnected-icon"] === "true")[0];
+    assert.ok(errIcon);
+    assert.equal(errIcon.props.title, "Connection failed: 502 Bad Gateway");
+    const errRetry = findAll(errRow, (n) => n.props["data-t3i-env-retry"] === "env-err")[0];
+    assert.ok(errRetry);
+    assert.equal(errRetry.props.children, "Retry connection");
+    assert.equal(errRetry.props.className, "t3i-env-drawer__retry-link");
+    assert.equal(errRetry.props.disabled, false);
+    errRetry.props.onClick();
+    assert.deepEqual(retriedIds, ["env-err"]);
+
+    // Connecting row: Retry connection link is disabled and does not fire retryNow
+    const connRow = findAll(panelTree, (n) => n.props["data-t3i-env-row"] === "env-connecting")[0];
+    const connRetry = findAll(connRow, (n) => n.props["data-t3i-env-retry"] === "env-connecting")[0];
+    assert.ok(connRetry);
+    assert.equal(connRetry.props.disabled, true);
+    connRetry.props.onClick();
+    assert.deepEqual(retriedIds, ["env-err"]);
+
+    // Unsupported row: disconnect icon shows unsupported reason, no Retry connection link
+    const unsupRow = findAll(panelTree, (n) => n.props["data-t3i-env-row"] === "env-unsupported")[0];
+    const unsupIcon = findAll(unsupRow, (n) => n.props["data-t3i-env-disconnected-icon"] === "true")[0];
+    assert.equal(unsupIcon.props.title, "Client not supported: Upgrade required");
+    assert.equal(findAll(unsupRow, (n) => n.props["data-t3i-env-retry"] !== undefined).length, 0);
+
+    // CSS uses link style (transparent background, no border, underline, margin-left: auto)
+    const css = readFileSync(new URL("../src/environments-drawer.css", import.meta.url), "utf8");
+    assert.match(css, /\.t3i-env-drawer__retry-link\s*\{[^}]*margin-left:\s*auto/);
+    assert.match(css, /\.t3i-env-drawer__retry-link\s*\{[^}]*border:\s*0/);
+    assert.match(css, /\.t3i-env-drawer__retry-link\s*\{[^}]*background:\s*transparent/);
+    assert.match(css, /\.t3i-env-drawer__retry-link\s*\{[^}]*text-decoration:\s*underline/);
   });
 });
