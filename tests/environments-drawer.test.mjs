@@ -672,4 +672,74 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
     tomorrowBtn[0].props.onClick();
     assert.equal(lastMode, "tomorrow");
   });
+
+  test("mo-u2bd7y: no count pill or green connected pills, disconnected row shows left icon and hides CPU/RAM even with stale telemetry", () => {
+    const storage = makeMemoryStorage({ [STORAGE_KEY_OPEN]: "true" });
+    const controller = createDrawerStateController(storage, STORAGE_KEY_OPEN);
+    const fakeReact = makeFakeReact();
+    const telemetryStore = {
+      getSnapshot: () =>
+        extractEnvironmentTelemetryMap({
+          nodes: {
+            alpha: { cpuPercent: 41, memoryPercent: 62 },
+            beta: { cpuPercent: 88, memoryPercent: 77 },
+          },
+        }),
+      subscribe: () => () => {},
+    };
+
+    const { PersistentEnvironmentsPanel } = createEnvironmentsDrawerComponents({
+      React: fakeReact.React,
+      jsx: fakeReact.jsx,
+      jsxs: fakeReact.jsxs,
+      controller,
+      telemetryStore,
+      useEnvironments: () => ({
+        environments: [
+          {
+            environmentId: "env-alpha",
+            label: "Alpha",
+            displayUrl: "https://t3.alpha.example.com",
+            entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:alpha", label: "Alpha" } },
+            connection: { phase: "connected" },
+          },
+          {
+            environmentId: "env-beta",
+            label: "Beta",
+            displayUrl: "https://t3.beta.example.com",
+            entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:beta", label: "Beta" } },
+            connection: { phase: "offline" },
+          },
+        ],
+      }),
+      usePrimaryEnvironmentId: () => null,
+    });
+
+    fakeReact.reset();
+    const panelTree = PersistentEnvironmentsPanel();
+
+    // No count pill (3/3), no summary dot, no Connected/Disconnected text pills.
+    assert.equal(findAll(panelTree, (n) => String(n.props.className || "").includes("t3i-env-drawer__count")).length, 0);
+    assert.equal(findAll(panelTree, (n) => String(n.props.className || "").includes("t3i-env-drawer__dot-summary")).length, 0);
+    assert.equal(findAll(panelTree, (n) => String(n.props.className || "").includes("t3i-env-drawer__badge")).length, 0);
+    assert.equal(findAll(panelTree, (n) => String(n.props.className || "").includes("t3i-env-drawer__status-dot")).length, 0);
+
+    // Connected row: no disconnected icon, shows CPU + RAM.
+    const alphaRow = findAll(panelTree, (n) => n.props["data-t3i-env-row"] === "env-alpha")[0];
+    assert.ok(alphaRow);
+    assert.equal(findAll(alphaRow, (n) => n.props["data-t3i-env-disconnected-icon"] === "true").length, 0);
+    assert.equal(findAll(alphaRow, (n) => n.props["data-t3i-env-metric"] !== undefined).length, 2);
+
+    // Disconnected row: shows disconnected icon to the left of label, hides CPU + RAM even with stale telemetry.
+    const betaRow = findAll(panelTree, (n) => n.props["data-t3i-env-row"] === "env-beta")[0];
+    assert.ok(betaRow);
+    assert.equal(findAll(betaRow, (n) => n.props["data-t3i-env-disconnected-icon"] === "true").length, 1);
+    assert.equal(findAll(betaRow, (n) => n.props["data-t3i-env-metric"] !== undefined).length, 0);
+
+    // CSS has ONLY the single top border on .t3i-env-drawer and no nested card/header borders.
+    const css = readFileSync(new URL("../src/environments-drawer.css", import.meta.url), "utf8");
+    assert.match(css, /\.t3i-env-drawer\s*\{[^}]*border-top:\s*1px solid/);
+    assert.doesNotMatch(css, /border-bottom:/);
+    assert.doesNotMatch(css, /\.t3i-env-drawer__card\s*\{[^}]*border:\s*1px/);
+  });
 });

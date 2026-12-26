@@ -962,6 +962,30 @@ export function createEnvironmentsDrawerComponents({
     });
   }
 
+  function renderDisconnectedIcon() {
+    return jsxs("svg", {
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      strokeWidth: 2,
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+      width: 13,
+      height: 13,
+      className: "t3i-env-drawer__disconnected-icon",
+      "data-t3i-env-disconnected-icon": "true",
+      "aria-hidden": "true",
+      children: [
+        jsx("path", { d: "m19 5 3-3" }),
+        jsx("path", { d: "m2 22 3-3" }),
+        jsx("path", { d: "M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z" }),
+        jsx("path", { d: "M7.5 13.5 10 11" }),
+        jsx("path", { d: "M10.5 16.5 13 14" }),
+        jsx("path", { d: "m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" }),
+      ],
+    });
+  }
+
   function PersistentEnvironmentsPanel() {
     const open = useSharedDrawerOpen(React, resolvedController);
     const { items, summary, dismissOverload, hasDismissAction } = useDrawerData();
@@ -972,13 +996,6 @@ export function createEnvironmentsDrawerComponents({
     }, []);
 
     if (!open) return null;
-
-    const countToneClass =
-      summary.total === 0
-        ? "t3i-env-drawer__count--empty"
-        : summary.overloaded > 0 || summary.disconnected > 0
-          ? "t3i-env-drawer__count--degraded"
-          : "t3i-env-drawer__count--ok";
 
     return jsxs("section", {
       id: panelId,
@@ -992,18 +1009,6 @@ export function createEnvironmentsDrawerComponents({
           className: "t3i-env-drawer__header",
           children: [
             jsx("span", {
-              className: "t3i-env-drawer__dot-summary",
-              "aria-hidden": "true",
-              "data-tone":
-                summary.total === 0
-                  ? "empty"
-                  : summary.overloaded > 0
-                    ? "overloaded"
-                    : summary.connected === summary.total
-                      ? "connected"
-                      : "disconnected",
-            }),
-            jsx("span", {
               className: "t3i-env-drawer__title",
               children: "Environments",
             }),
@@ -1014,12 +1019,6 @@ export function createEnvironmentsDrawerComponents({
                   children: `${summary.overloaded} overloaded`,
                 })
               : null,
-            jsx("span", {
-              className: `t3i-env-drawer__count ${countToneClass}`,
-              "aria-label": summary.ariaLabel,
-              title: summary.ariaLabel,
-              children: summary.badgeText,
-            }),
             jsx("button", {
               type: "button",
               className: "t3i-env-drawer__close",
@@ -1059,21 +1058,14 @@ export function createEnvironmentsDrawerComponents({
                               ? `${item.label} (${item.displayUrl}) — ${item.statusDetail}`
                               : `${item.label} — ${item.statusDetail}`,
                             children: [
-                              jsx("span", {
-                                className: `t3i-env-drawer__status-dot t3i-env-drawer__status-dot--${item.connected ? "connected" : "disconnected"}`,
-                                "aria-hidden": "true",
-                              }),
+                              !item.connected ? renderDisconnectedIcon() : null,
                               jsx("span", {
                                 className: "t3i-env-drawer__label",
                                 children: item.label,
                               }),
-                              jsx("span", {
-                                className: `t3i-env-drawer__badge t3i-env-drawer__badge--${item.connected ? "connected" : "disconnected"}`,
-                                children: item.statusLabel,
-                              }),
                             ],
                           }),
-                          item.telemetry
+                          item.connected && item.telemetry
                             ? jsxs("div", {
                                 className: "t3i-env-drawer__metrics",
                                 children: [
