@@ -1723,7 +1723,7 @@ export function createMomentoApiClient({
     return raceWithSignal(inFlightTokenPromise, signal);
   }
 
-  async function authedFetch(path, { method = "GET", body, rawBody, signal, accept = "application/json", extraHeaders = {} } = {}) {
+  async function authedFetch(path, { method = "GET", body, rawBody, signal, accept = "application/json", extraHeaders = {}, keepalive = false } = {}) {
     if (typeof fetchImpl !== "function") {
       throw new Error("Fetch API is unavailable.");
     }
@@ -1744,6 +1744,7 @@ export function createMomentoApiClient({
         cache: "no-store",
         headers,
         signal,
+        ...(keepalive ? { keepalive: true } : {}),
       };
       if (rawBody !== undefined) {
         init.body = rawBody;
@@ -1866,7 +1867,7 @@ export function createMomentoApiClient({
     });
   }
 
-  async function saveQuestionDraft(id, draftAnswers, { merge = true, signal } = {}) {
+  async function saveQuestionDraft(id, draftAnswers, { merge = true, keepalive = false, signal } = {}) {
     if (typeof id !== "string" || !id.trim()) {
       throw new Error("Question ID is required.");
     }
@@ -1876,6 +1877,7 @@ export function createMomentoApiClient({
         draft_answers: draftAnswers,
         merge: Boolean(merge),
       },
+      keepalive: Boolean(keepalive),
       signal,
     });
     if (response.status === 409) {

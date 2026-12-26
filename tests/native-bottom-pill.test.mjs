@@ -4305,3 +4305,178 @@ test("mo-5kqpo9: NativeBottomPill hydrates Q1 draft on reload, persists option c
 
   host.cleanup();
 });
+
+test("NativeBottomPill: serialized draft queue, stale refresh guard, failed submit recovery, Enter focus handoff, and metadata-only SSE clear (mo-5kqpo9 R1)", async () => {
+  let sseOnEvent = null;
+  let serverDraftAnswers = {
+    q1: { selected_option_ids: ["q1-a"], selected_labels: ["Option A"], free_text: "" },
+  };
+  const saveLog = [];
+  let inFlightSaves = 0;
+  let maxConcurrentSaves = 0;
+  let failNextSave = false;
+  let failNextSubmit = false;
+  let delayedListResolve = null;
+
+  const baseQuestion = {
+    id: "moq-r1-races",
+    title: "Race safety test",
+    status: "open",
+    project: "ThomasMcFarlane/t3-custom-frontend",
+    thread_key: "hq0:t-r1",
+    prompts: [
+      {
+        id: "q1",
+        prompt: "Step 1",
+        multi_select: true,
+        allow_free_text: true,
+        options: [
+          { id: "q1-a", label: "Option A" },
+          { id: "q1-b", label: "Option B" },
+          { id: "q1-c", label: "Option C" },
+        ],
+      },
+      {
+        id: "q2",
+        prompt: "Step 2",
+        multi_select: false,
+        allow_free_text: true,
+        options: [
+          { id: "q2-a", label: "Choice A" },
+        ],
+      },
+    ],
+  };
+
+  let holdListOnce = false;
+  const fakeClient = {
+    async listQuestionsForThread() {
+      const snapshot = JSON.parse(JSON.stringify(serverDraftAnswers));
+      if (holdListOnce) {
+        holdListOnce = false;
+        await new Promise((resolve) => { delayedListResolve = resolve; });
+      }
+      return [{ ...baseQuestion, draft_answers: snapshot }];
+    },
+    async listIssues() { return []; },
+    async saveQuestionDraft(id, draftAnswers, opts) {
+      inFlightSaves += 1;
+      maxConcurrentSaves = Math.max(maxConcurrentSaves, inFlightSaves);
+      saveLog.push({ id, draftAnswers: JSON.parse(JSON.stringify(draftAnswers)), opts });
+      await new Promise((r) => setTimeout(r, 25));
+      inFlightSaves -= 1;
+      if (failNextSave) {
+        failNextSave = false;
+        const err = new Error("HTTP 500");
+        err.status = 500;
+        throw err;
+      }
+      if (opts?.merge) {
+        const next = { ...(serverDraftAnswers ?? {}) };
+        for (const [k, v] of Object.entries(draftAnswers ?? {})) {
+          if (v === null) delete next[k];
+          else next[k] = v;
+        }
+        serverDraftAnswers = Object.keys(next).length > 0 ? next : null;
+      } else {
+        serverDraftAnswers = draftAnswers;
+      }
+      return { ...baseQuestion, draft_answers: serverDraftAnswers };
+    },
+    async answerQuestion() {
+      if (failNextSubmit) {
+        failNextSubmit = false;
+        throw new Error("HTTP 500 submit failed");
+      }
+      return { ok: true };
+    },
+    async dismissQuestion() { return { ok: true }; },
+    startLiveUpdates({ onEvent }) {
+      sseOnEvent = onEvent;
+      return () => {};
+    },
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example",
+      apiClient: fakeClient,
+      widgetId: "native-pill-r1-test",
+      context: { chatKey: "hq0:t-r1", threadId: "t-r1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+    });
+    host.flush();
+    return out;
+  };
+
+  render();
+  await new Promise((r) => setTimeout(r, 15));
+  let tree = render();
+
+  // 1 & 2. Rapid multi-select toggles (B then C) while a stale refresh is in flight.
+  holdListOnce = true;
+  sseOnEvent({ kind: "question.draft_updated", question_id: "moq-r1-races" }); // metadata-only SSE triggers refresh
+  await new Promise((r) => setTimeout(r, 5));
+  const optB = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b");
+  optB.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  const optC = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-c");
+  optC.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(maxConcurrentSaves, 1, "at most one draft PUT in flight per question (serialized queue)");
+  // Resolve stale refresh that started before B & C saves completed.
+  delayedListResolve?.();
+  await new Promise((r) => setTimeout(r, 15));
+  tree = render();
+  assert.deepEqual(serverDraftAnswers?.q1?.selected_option_ids, ["q1-a", "q1-b", "q1-c"], "all three options preserved on server");
+  assert.equal(findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b").props["aria-checked"], "true", "stale refresh did not overwrite B");
+  assert.equal(findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-c").props["aria-checked"], "true", "stale refresh did not overwrite C");
+
+  // 4. Enter-advance from Q1 to Q2 preserves focus protection on Q2.
+  const q1Ta = findOne(tree, (n) => n.type === "textarea");
+  q1Ta.props.onFocus();
+  q1Ta.props.onKeyDown({ key: "Enter", shiftKey: false, isComposing: false, preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  const q2Ta = findOne(tree, (n) => n.type === "textarea");
+  assert.equal(q2Ta.props["data-t3-pill-prompt-id"], "q2", "textarea now targets q2");
+  q2Ta.props.onChange({ target: { value: "hello " } });
+  // Simulate server returning trimmed "hello" via SSE while user is still typing Q2.
+  serverDraftAnswers = { ...serverDraftAnswers, q2: { selected_option_ids: [], selected_labels: [], free_text: "hello" } };
+  sseOnEvent({ kind: "question.draft_updated", question_id: "moq-r1-races" });
+  await new Promise((r) => setTimeout(r, 15));
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.type === "textarea").props.value, "hello ", "focused Q2 text with trailing space is not clobbered");
+
+  // 3. Failed submit (500) before debounce fires must restore dirty protection and persist draft.
+  failNextSubmit = true;
+  const form = findOne(tree, (n) => n.type === "form");
+  await form.props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 50));
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.type === "textarea").props.value, "hello ", "failed submit kept typed Q2 text");
+  assert.equal(serverDraftAnswers?.q2?.free_text, "hello", "failed submit re-persisted Q2 draft to server");
+  findOne(tree, (n) => n.type === "textarea").props.onBlur();
+
+  // 5. Metadata-only SSE question.draft_updated clears local draft when server has draft_answers: null.
+  serverDraftAnswers = null;
+  sseOnEvent({ kind: "question.draft_updated", question_id: "moq-r1-races" });
+  await new Promise((r) => setTimeout(r, 20));
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.type === "textarea").props.value, "", "metadata-only SSE clear wiped clean unfocused Q2 draft");
+
+  // 6. Failed save (500) automatically retries and succeeds.
+  failNextSave = true;
+  const beforeRetryCount = saveLog.length;
+  const q2OptA = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q2-a");
+  q2OptA.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 650));
+  assert.ok(saveLog.length >= beforeRetryCount + 2, "failed 500 draft save automatically retried");
+  assert.deepEqual(serverDraftAnswers?.q2?.selected_option_ids, ["q2-a"], "retried draft save landed on server");
+
+  host.cleanup();
+});

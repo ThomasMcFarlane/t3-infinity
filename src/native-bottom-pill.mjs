@@ -2330,6 +2330,9 @@ export function NativeBottomPill({
   const fetchedIconAttemptedRef = useRef(new Set());
   const voiceTargetIdRef = useRef(null);
   const draftSaveTimersRef = useRef(new Map());
+  const draftRetryTimersRef = useRef(new Map());
+  const draftSaveQueueByQuestionRef = useRef(new Map());
+  const pendingDraftMetaByPromptRef = useRef(new Map());
   const activeFocusedPromptRef = useRef(null);
   const dirtyPromptsRef = useRef(new Set());
   const draftMutationSeqRef = useRef(0);
@@ -2342,6 +2345,12 @@ export function NativeBottomPill({
       clearTimeout(timerId);
     }
     draftSaveTimersRef.current.clear();
+    for (const timerId of draftRetryTimersRef.current.values()) {
+      clearTimeout(timerId);
+    }
+    draftRetryTimersRef.current.clear();
+    draftSaveQueueByQuestionRef.current.clear();
+    pendingDraftMetaByPromptRef.current.clear();
   }, []);
 
   const cancelDraftTimersForQuestion = useCallback((questionId) => {
@@ -2351,6 +2360,17 @@ export function NativeBottomPill({
       if (key.startsWith(prefix)) {
         clearTimeout(timerId);
         draftSaveTimersRef.current.delete(key);
+      }
+    }
+    const retryTimer = draftRetryTimersRef.current.get(questionId);
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      draftRetryTimersRef.current.delete(questionId);
+    }
+    draftSaveQueueByQuestionRef.current.delete(questionId);
+    for (const key of [...pendingDraftMetaByPromptRef.current.keys()]) {
+      if (key.startsWith(prefix)) {
+        pendingDraftMetaByPromptRef.current.delete(key);
       }
     }
     for (const key of [...dirtyPromptsRef.current]) {
@@ -2365,6 +2385,48 @@ export function NativeBottomPill({
     }
   }, []);
 
+  const pauseDraftTimersForQuestion = useCallback((questionId) => {
+    if (!questionId) return [];
+    const prefix = `${questionId}:`;
+    const paused = [];
+    const seenPromptIds = new Set();
+    for (const [key, timerId] of draftSaveTimersRef.current.entries()) {
+      if (key.startsWith(prefix)) {
+        clearTimeout(timerId);
+        draftSaveTimersRef.current.delete(key);
+        const meta = pendingDraftMetaByPromptRef.current.get(key);
+        if (meta && !seenPromptIds.has(meta.prompt.id)) {
+          seenPromptIds.add(meta.prompt.id);
+          paused.push(meta);
+        }
+      }
+    }
+    const retryTimer = draftRetryTimersRef.current.get(questionId);
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      draftRetryTimersRef.current.delete(questionId);
+    }
+    const queueEntry = draftSaveQueueByQuestionRef.current.get(questionId);
+    if (queueEntry) {
+      for (const [promptId, item] of queueEntry.pendingPrompts.entries()) {
+        if (!seenPromptIds.has(promptId)) {
+          seenPromptIds.add(promptId);
+          paused.push({ question: item.question, prompt: item.prompt });
+        }
+      }
+      queueEntry.pendingPrompts.clear();
+    }
+    for (const key of dirtyPromptsRef.current) {
+      if (!key.startsWith(prefix)) continue;
+      const meta = pendingDraftMetaByPromptRef.current.get(key);
+      if (meta && !seenPromptIds.has(meta.prompt.id)) {
+        seenPromptIds.add(meta.prompt.id);
+        paused.push(meta);
+      }
+    }
+    return paused;
+  }, []);
+
   const mergeServerDraftsIntoState = useCallback((questionsList, { forceClear = false, minPromptSeq = null } = {}) => {
     if (!Array.isArray(questionsList) || questionsList.length === 0) return;
     const sameStringArray = (a, b) => {
@@ -2374,6 +2436,14 @@ export function NativeBottomPill({
       }
       return true;
     };
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const activeTa = composerTextareaRef.current;
+    const domFocusedQuestionId = activeEl && activeTa && activeEl === activeTa
+      ? (activeEl.getAttribute?.("data-t3-pill-question-id") ?? activeEl.dataset?.t3PillQuestionId ?? null)
+      : null;
+    const domFocusedPromptId = activeEl && activeTa && activeEl === activeTa
+      ? (activeEl.getAttribute?.("data-t3-pill-prompt-id") ?? activeEl.dataset?.t3PillPromptId ?? null)
+      : null;
     setDraftsByQuestionId((prev) => {
       let next = null;
       for (const question of questionsList) {
@@ -2398,7 +2468,10 @@ export function NativeBottomPill({
           if (!prompt || typeof prompt.id !== "string") continue;
           const promptKey = `${question.id}:${prompt.id}`;
           const focused = activeFocusedPromptRef.current;
-          if (focused && focused.questionId === question.id && focused.promptId === prompt.id) {
+          if (
+            (focused && focused.questionId === question.id && focused.promptId === prompt.id)
+            || (domFocusedQuestionId === question.id && domFocusedPromptId === prompt.id)
+          ) {
             continue;
           }
           if (dirtyPromptsRef.current.has(promptKey)) {
@@ -2433,30 +2506,153 @@ export function NativeBottomPill({
     });
   }, []);
 
-  const persistPromptDraft = useCallback((question, prompt, promptDraft) => {
+  const drainQuestionDraftQueue = useCallback((questionId) => {
+    if (!client || typeof client.saveQuestionDraft !== "function") return;
+    if (!questionId || inFlightSubmitIdsRef.current.has(questionId)) return;
+    const entry = draftSaveQueueByQuestionRef.current.get(questionId);
+    if (!entry || entry.inFlight || entry.pendingPrompts.size === 0) return;
+
+    const existingRetry = draftRetryTimersRef.current.get(questionId);
+    if (existingRetry) {
+      clearTimeout(existingRetry);
+      draftRetryTimersRef.current.delete(questionId);
+    }
+
+    const batchItems = [];
+    const batchPayload = {};
+    for (const [promptId, item] of entry.pendingPrompts.entries()) {
+      const promptKey = `${questionId}:${promptId}`;
+      const latestDraft = draftsByQuestionIdRef.current[questionId]?.[promptId]
+        ?? item.fallbackDraft
+        ?? { selectedOptionIds: [], freeText: "" };
+      const latestSeq = lastLocalDraftSeqByPromptRef.current.get(promptKey) ?? item.seq;
+      batchItems.push({
+        promptId,
+        promptKey,
+        question: item.question,
+        prompt: item.prompt,
+        seq: latestSeq,
+        fallbackDraft: latestDraft,
+      });
+      batchPayload[promptId] = buildPromptDraftPayload(item.prompt, latestDraft);
+    }
+    entry.pendingPrompts.clear();
+
+    const serializedSize = JSON.stringify({ draft_answers: batchPayload, merge: true }).length;
+    if (serializedSize > 32768) {
+      setErrorByQuestionId((prev) => ({
+        ...prev,
+        [questionId]: "Draft is too large to save (32 KiB limit). Shorten your reply.",
+      }));
+      return;
+    }
+
+    entry.inFlight = true;
+    const useKeepalive = Boolean(entry.keepalive);
+    entry.keepalive = false;
+    Promise.resolve(client.saveQuestionDraft(questionId, batchPayload, { merge: true, ...(useKeepalive ? { keepalive: true } : {}) }))
+      .then((updatedQuestion) => {
+        entry.retryAttempts = 0;
+        const currentEntry = draftSaveQueueByQuestionRef.current.get(questionId);
+        if (currentEntry !== entry) return;
+        draftMutationSeqRef.current += 1;
+        const completionSeq = draftMutationSeqRef.current;
+        for (const item of batchItems) {
+          const currentLocalSeq = lastLocalDraftSeqByPromptRef.current.get(item.promptKey) ?? 0;
+          if (
+            currentLocalSeq === item.seq
+            && !draftSaveTimersRef.current.has(item.promptKey)
+            && !entry.pendingPrompts.has(item.promptId)
+          ) {
+            dirtyPromptsRef.current.delete(item.promptKey);
+            lastLocalDraftSeqByPromptRef.current.set(item.promptKey, completionSeq);
+            pendingDraftMetaByPromptRef.current.delete(item.promptKey);
+          }
+        }
+        if (updatedQuestion && typeof updatedQuestion === "object" && updatedQuestion.id === questionId) {
+          const nextDrafts = updatedQuestion.draft_answers ?? null;
+          rawQuestionsRef.current = rawQuestionsRef.current.map((q) => (
+            q?.id === questionId ? { ...q, draft_answers: nextDrafts } : q
+          ));
+        }
+      })
+      .catch((err) => {
+        const currentEntry = draftSaveQueueByQuestionRef.current.get(questionId);
+        if (currentEntry !== entry) return;
+        const status = typeof err?.status === "number" ? err.status : null;
+        if (status === 413 || status === 400) {
+          const msg = err instanceof Error && err.message
+            ? err.message
+            : "Draft could not be saved (32 KiB limit).";
+          setErrorByQuestionId((prev) => ({ ...prev, [questionId]: msg }));
+          return;
+        }
+        // Re-queue failed prompts that do not have a newer queued edit and retry with backoff.
+        for (const item of batchItems) {
+          if (!entry.pendingPrompts.has(item.promptId)) {
+            entry.pendingPrompts.set(item.promptId, {
+              question: item.question,
+              prompt: item.prompt,
+              seq: item.seq,
+              fallbackDraft: item.fallbackDraft,
+            });
+          }
+        }
+        if (entry.retryAttempts < 4 && !inFlightSubmitIdsRef.current.has(questionId)) {
+          entry.retryAttempts += 1;
+          const delayMs = Math.min(4000, 500 * (2 ** (entry.retryAttempts - 1)));
+          const retryId = setTimeout(() => {
+            draftRetryTimersRef.current.delete(questionId);
+            drainQuestionDraftQueue(questionId);
+          }, delayMs);
+          retryId?.unref?.();
+          draftRetryTimersRef.current.set(questionId, retryId);
+        }
+      })
+      .finally(() => {
+        entry.inFlight = false;
+        const currentEntry = draftSaveQueueByQuestionRef.current.get(questionId);
+        if (
+          currentEntry === entry
+          && entry.pendingPrompts.size > 0
+          && !draftRetryTimersRef.current.has(questionId)
+          && !inFlightSubmitIdsRef.current.has(questionId)
+        ) {
+          drainQuestionDraftQueue(questionId);
+        }
+      });
+  }, [client]);
+
+  const persistPromptDraft = useCallback((question, prompt, promptDraft = undefined, { keepalive = false } = {}) => {
     if (!client || typeof client.saveQuestionDraft !== "function") return;
     if (!question?.id || !prompt?.id || inFlightSubmitIdsRef.current.has(question.id)) return;
     const promptKey = `${question.id}:${prompt.id}`;
     draftMutationSeqRef.current += 1;
-    lastLocalDraftSeqByPromptRef.current.set(promptKey, draftMutationSeqRef.current);
+    const seq = draftMutationSeqRef.current;
+    lastLocalDraftSeqByPromptRef.current.set(promptKey, seq);
     dirtyPromptsRef.current.add(promptKey);
-    const payload = buildPromptDraftPayload(prompt, promptDraft);
-    Promise.resolve(client.saveQuestionDraft(question.id, { [prompt.id]: payload }, { merge: true }))
-      .then((updatedQuestion) => {
-        if (!draftSaveTimersRef.current.has(promptKey)) {
-          dirtyPromptsRef.current.delete(promptKey);
-        }
-        if (updatedQuestion && typeof updatedQuestion === "object" && updatedQuestion.id === question.id) {
-          const nextDrafts = updatedQuestion.draft_answers ?? null;
-          rawQuestionsRef.current = rawQuestionsRef.current.map((item) => (
-            item?.id === question.id ? { ...item, draft_answers: nextDrafts } : item
-          ));
-        }
-      })
-      .catch(() => {
-        // Best-effort server draft save; keep local state intact.
-      });
-  }, [client]);
+    pendingDraftMetaByPromptRef.current.set(promptKey, { question, prompt });
+
+    let entry = draftSaveQueueByQuestionRef.current.get(question.id);
+    if (!entry) {
+      entry = { inFlight: false, pendingPrompts: new Map(), retryAttempts: 0, keepalive: false };
+      draftSaveQueueByQuestionRef.current.set(question.id, entry);
+    }
+    if (keepalive) entry.keepalive = true;
+    entry.retryAttempts = 0;
+    const existingRetry = draftRetryTimersRef.current.get(question.id);
+    if (existingRetry) {
+      clearTimeout(existingRetry);
+      draftRetryTimersRef.current.delete(question.id);
+    }
+    entry.pendingPrompts.set(prompt.id, {
+      question,
+      prompt,
+      seq,
+      fallbackDraft: promptDraft,
+    });
+    drainQuestionDraftQueue(question.id);
+  }, [client, drainQuestionDraftQueue]);
 
   const schedulePromptDraftSave = useCallback((question, prompt, promptDraft) => {
     if (!question?.id || !prompt?.id || inFlightSubmitIdsRef.current.has(question.id)) return;
@@ -2466,7 +2662,10 @@ export function NativeBottomPill({
     if (existingTimer) {
       clearTimeout(existingTimer);
     }
+    draftMutationSeqRef.current += 1;
+    lastLocalDraftSeqByPromptRef.current.set(promptKey, draftMutationSeqRef.current);
     dirtyPromptsRef.current.add(promptKey);
+    pendingDraftMetaByPromptRef.current.set(promptKey, { question, prompt });
     const timerId = setTimeout(() => {
       draftSaveTimersRef.current.delete(promptKey);
       const latestDraft = draftsByQuestionIdRef.current[question.id]?.[prompt.id] ?? promptDraft;
@@ -2488,6 +2687,26 @@ export function NativeBottomPill({
       ? promptDraftOverride
       : (draftsByQuestionIdRef.current[question.id]?.[prompt.id] ?? { selectedOptionIds: [], freeText: "" });
     persistPromptDraft(question, prompt, draftToSave);
+  }, [persistPromptDraft]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return undefined;
+    const flushAllPendingOnUnload = () => {
+      for (const [promptKey, timerId] of [...draftSaveTimersRef.current.entries()]) {
+        clearTimeout(timerId);
+        draftSaveTimersRef.current.delete(promptKey);
+        const meta = pendingDraftMetaByPromptRef.current.get(promptKey);
+        if (meta) {
+          persistPromptDraft(meta.question, meta.prompt, undefined, { keepalive: true });
+        }
+      }
+    };
+    window.addEventListener("pagehide", flushAllPendingOnUnload);
+    window.addEventListener("beforeunload", flushAllPendingOnUnload);
+    return () => {
+      window.removeEventListener("pagehide", flushAllPendingOnUnload);
+      window.removeEventListener("beforeunload", flushAllPendingOnUnload);
+    };
   }, [persistPromptDraft]);
 
   const handleProjectIconError = useCallback((url) => {
@@ -2845,7 +3064,10 @@ export function NativeBottomPill({
     if (qOk) {
       const filteredQuestions = filterOutSettledQuestions(qResult.value);
       setRawQuestions(filteredQuestions);
-      mergeServerDraftsIntoState(filteredQuestions, { minPromptSeq: refreshDraftSeq });
+      mergeServerDraftsIntoState(filteredQuestions, {
+        forceClear: typeof client.saveQuestionDraft === "function",
+        minPromptSeq: refreshDraftSeq,
+      });
     } else if (qResult.status === "rejected") {
       firstErr = qResult.reason;
     }
@@ -3718,6 +3940,7 @@ export function NativeBottomPill({
       delete next[question.id];
       return next;
     });
+    let pausedDrafts = [];
     try {
       const answers = buildStructuredAnswers(question, drafts);
       const body = {
@@ -3726,8 +3949,9 @@ export function NativeBottomPill({
         ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
       };
       // ONLY call Momento's answer endpoint; NEVER send a duplicate user chat message.
-      cancelDraftTimersForQuestion(question.id);
+      pausedDrafts = pauseDraftTimersForQuestion(question.id);
       await client.answerQuestion(question.id, body);
+      cancelDraftTimersForQuestion(question.id);
       recordSettledQuestion(question.id);
       if (voiceTargetIdRef.current && voiceTargetIdRef.current.startsWith(`native-question:${question.id}:`)) {
         effectiveVoiceDockStore?.clearNativeVoiceTarget?.(voiceTargetIdRef.current, { reason: "question-submitted" });
@@ -3768,6 +3992,10 @@ export function NativeBottomPill({
         return next;
       });
     } catch (err) {
+      inFlightSubmitIdsRef.current.delete(question.id);
+      for (const item of pausedDrafts) {
+        persistPromptDraft(item.question, item.prompt);
+      }
       if (activeChatKeyRef.current === opChatKey) {
         const msg = err instanceof Error ? err.message : "Failed to submit answer.";
         setErrorByQuestionId((prev) => ({ ...prev, [question.id]: msg }));
@@ -3780,7 +4008,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, draftsByQuestionId, attachmentsByQuestionId, recordSettledQuestion, cancelDraftTimersForQuestion, effectiveVoiceDockStore, syncQuestionRemovalToAttention]);
+  }, [client, chatKey, threadId, widgetId, draftsByQuestionId, attachmentsByQuestionId, recordSettledQuestion, pauseDraftTimersForQuestion, cancelDraftTimersForQuestion, persistPromptDraft, effectiveVoiceDockStore, syncQuestionRemovalToAttention]);
 
   const handleDismissQuestion = useCallback(async (question, event) => {
     stopEvent(event);
@@ -3795,9 +4023,11 @@ export function NativeBottomPill({
       delete next[question.id];
       return next;
     });
+    let pausedDrafts = [];
     try {
-      cancelDraftTimersForQuestion(question.id);
+      pausedDrafts = pauseDraftTimersForQuestion(question.id);
       await client.dismissQuestion(question.id);
+      cancelDraftTimersForQuestion(question.id);
       recordSettledQuestion(question.id);
       setDraftsByQuestionId((prev) => {
         if (!(question.id in prev)) return prev;
@@ -3821,6 +4051,10 @@ export function NativeBottomPill({
         senderId: instanceIdRef.current,
       });
     } catch (err) {
+      inFlightSubmitIdsRef.current.delete(question.id);
+      for (const item of pausedDrafts) {
+        persistPromptDraft(item.question, item.prompt);
+      }
       if (activeChatKeyRef.current === opChatKey) {
         const msg = err instanceof Error ? err.message : "Failed to dismiss question.";
         setErrorByQuestionId((prev) => ({ ...prev, [question.id]: msg }));
@@ -3833,7 +4067,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, recordSettledQuestion, cancelDraftTimersForQuestion, syncQuestionRemovalToAttention]);
+  }, [client, chatKey, threadId, widgetId, recordSettledQuestion, pauseDraftTimersForQuestion, cancelDraftTimersForQuestion, persistPromptDraft, syncQuestionRemovalToAttention]);
 
   const handleHostApprovalClick = useCallback(async (approval, decision, event) => {
     stopEvent(event);
@@ -4414,12 +4648,15 @@ export function NativeBottomPill({
                           ref: composerTextareaRef,
                           className: "mo-composer-input",
                           "data-t3-pill-free-text": "true",
+                          "data-t3-pill-question-id": question.id,
+                          "data-t3-pill-prompt-id": activePrompt.id,
                           rows: 1,
                           disabled: isSubmitting,
                           "aria-label": activePrompt.prompt ? `Reply for ${activePrompt.prompt}` : "Reply",
                           placeholder: composerPlaceholder,
                           value: promptDraft.freeText,
                           onChange: (event) => {
+                            activeFocusedPromptRef.current = { questionId: question.id, promptId: activePrompt.id };
                             const el = event?.target;
                             handleFreeTextChange(question, activePrompt, el?.value ?? "");
                             if (el && el.style) {
@@ -4455,6 +4692,10 @@ export function NativeBottomPill({
                               if (!isLastStep) {
                                 if (currentPromptValid) {
                                   flushPromptDraftSave(question, activePrompt);
+                                  const nextPrompt = qPrompts[stepIndex + 1];
+                                  if (nextPrompt?.id) {
+                                    activeFocusedPromptRef.current = { questionId: question.id, promptId: nextPrompt.id };
+                                  }
                                   setStepIndexByQuestionId((prev) => ({ ...prev, [question.id]: stepIndex + 1 }));
                                 }
                               } else if (canSubmit && !isSubmitting && !uploadingAttachments) {
