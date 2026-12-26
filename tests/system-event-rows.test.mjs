@@ -169,9 +169,18 @@ test("parseSystemEventMessage handles leading whitespace and generic [momento-br
     MCP_OPTS,
   );
   assert.ok(genericMomentoColon);
-  assert.equal(genericMomentoColon.kind, "momento-bridge");
+  assert.equal(genericMomentoColon.kind, "momento-question-answered");
   assert.equal(genericMomentoColon.badge, "Momento");
-  assert.equal(genericMomentoColon.summary, "question.answered");
+  assert.equal(genericMomentoColon.questionId, "moq-7");
+
+  const genericMomentoColonNote = parseSystemEventMessage(
+    "[momento-bridge: automated delivery, do not reply]\nBoard sync complete",
+    MCP_OPTS,
+  );
+  assert.ok(genericMomentoColonNote);
+  assert.equal(genericMomentoColonNote.kind, "momento-bridge");
+  assert.equal(genericMomentoColonNote.badge, "Momento");
+  assert.equal(genericMomentoColonNote.summary, "Board sync complete");
 
   const genericSystem = parseSystemEventMessage("[system-event] ci.completed\nstatus: green", MCP_OPTS);
   assert.ok(genericSystem);
@@ -302,6 +311,64 @@ test("SystemEventRow renders compact single-line summary and toggles expanded de
   React.reset();
   const reCollapsed = SystemEventRow({ React, jsx, parsed, note: null });
   assert.equal(collectByClass(reCollapsed, "t3-system-event-details").length, 0);
+});
+
+test("mo-l5zkts: [momento-bridge: automated delivery, ...] unwraps nested [momento-bridge] question.answered regardless of creationSource", () => {
+  const doubleWrapped = [
+    "[momento-bridge: automated delivery, not typed directly by the user]",
+    "[momento-bridge] question.answered",
+    "question_id: moq-zzb2uczo",
+    "title: Stop T3 Desktop force-reloading on t3-infinity deploys (mo-nfr1m4)",
+    "answered_by: owner@example.com (human)",
+    "answers:",
+    JSON.stringify({
+      desktop_reload_strategy: {
+        selected_labels: ["Keep non-blocking state"],
+        free_text: "No proxy needed",
+      },
+    }),
+  ].join("\n");
+
+  for (const opts of [
+    {},
+    { message: { creationSource: "web", createdBy: "user" } },
+    { message: { creationSource: "server", createdBy: "agent" } },
+    { message: { creationSource: "mcp", createdBy: "user" } },
+  ]) {
+    const parsed = parseSystemEventMessage(doubleWrapped, opts);
+    assert.ok(parsed, `expected automated delivery envelope to parse for ${JSON.stringify(opts)}`);
+    assert.equal(parsed.kind, "momento-question-answered");
+    assert.equal(parsed.badge, "Momento");
+    assert.equal(parsed.questionId, "moq-zzb2uczo");
+    assert.equal(parsed.title, "Stop T3 Desktop force-reloading on t3-infinity deploys (mo-nfr1m4)");
+    assert.equal(parsed.answeredBy, "owner@example.com (human)");
+    assert.equal(
+      parsed.answerSummary,
+      "desktop_reload_strategy: Keep non-blocking state · No proxy needed",
+    );
+  }
+
+  // Generic automated delivery without question.answered still collapses cleanly on web creationSource
+  const genericAuto = [
+    "[momento-bridge: automated delivery, not typed directly by the user]",
+    "title: New board comment",
+    "Check PR #133",
+  ].join("\n");
+  const parsedGeneric = parseSystemEventMessage(genericAuto, {
+    message: { creationSource: "web", createdBy: "user" },
+  });
+  assert.ok(parsedGeneric);
+  assert.equal(parsedGeneric.kind, "momento-bridge");
+  assert.equal(parsedGeneric.badge, "Momento");
+  assert.equal(parsedGeneric.summary, "New board comment");
+
+  // Unrelated [momento-bridge: custom] without "automated delivery" still requires creationSource === "mcp"
+  assert.equal(
+    parseSystemEventMessage("[momento-bridge: custom]\nhello", {
+      message: { creationSource: "web", createdBy: "user" },
+    }),
+    null,
+  );
 });
 
 test("summariseAnswers handles arrays, empty objects, primitives, and truncation", () => {

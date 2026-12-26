@@ -2,6 +2,8 @@
 
 const MOMENTO_BRIDGE_PREFIX = "[momento-bridge]";
 const MOMENTO_BRIDGE_COLON_PREFIX = "[momento-bridge:";
+const MOMENTO_AUTOMATED_DELIVERY_RE = /^\[momento-bridge:\s*automated delivery\b[^\]]*\]/i;
+const BARE_EVENT_TYPE_RE = /^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+$/i;
 const SYSTEM_EVENT_PREFIX = "[system-event]";
 
 const MAX_SUMMARY_LENGTH = 180;
@@ -109,7 +111,9 @@ export function getMessageOriginMeta(message, projectedItem = null) {
 
 /**
  * Parse a user timeline message string as a system/event delivery.
- * Requires creationSource === "mcp" so human or optimistic messages can never be spoofed.
+ * Bare `[momento-bridge]` and `[system-event]` messages require `creationSource === "mcp"`;
+ * explicit `[momento-bridge: automated delivery, ...]` bridge envelopes are also accepted
+ * because T3 Server / Momento Bridge can deliver them without `creationSource: "mcp"`.
  * Returns null if the message should render as a normal user chat bubble.
  */
 export function parseSystemEventMessage(text, options = {}) {
@@ -124,12 +128,13 @@ export function parseSystemEventMessage(text, options = {}) {
   if (!isMomento && !isSystem) return null;
 
   const meta = getMessageOriginMeta(options.message ?? null, options.projectedItem ?? null);
-  if (meta.creationSource !== "mcp") {
+  const lines = trimmed.split(/\r?\n/);
+  const firstLine = lines[0] ?? "";
+  const isAutomatedDeliveryEnvelope = isMomentoColon && MOMENTO_AUTOMATED_DELIVERY_RE.test(firstLine);
+  if (!isAutomatedDeliveryEnvelope && meta.creationSource !== "mcp") {
     return null;
   }
 
-  const lines = trimmed.split(/\r?\n/);
-  const firstLine = lines[0] ?? "";
   let prefix = SYSTEM_EVENT_PREFIX;
   let restHeader = "";
   if (isMomentoBracket) {
@@ -148,8 +153,24 @@ export function parseSystemEventMessage(text, options = {}) {
     prefix = SYSTEM_EVENT_PREFIX;
     restHeader = firstLine.slice(prefix.length).trim();
   }
+
+  let bodyLines = lines.slice(1);
+  if (isMomentoColon && !restHeader && bodyLines.length > 0) {
+    let firstBodyIdx = 0;
+    while (firstBodyIdx < bodyLines.length && bodyLines[firstBodyIdx].trim() === "") {
+      firstBodyIdx += 1;
+    }
+    const candidate = (bodyLines[firstBodyIdx] ?? "").trim();
+    if (candidate.startsWith(MOMENTO_BRIDGE_PREFIX)) {
+      restHeader = candidate.slice(MOMENTO_BRIDGE_PREFIX.length).trim();
+      bodyLines = bodyLines.slice(firstBodyIdx + 1);
+    } else if (BARE_EVENT_TYPE_RE.test(candidate)) {
+      restHeader = candidate;
+      bodyLines = bodyLines.slice(firstBodyIdx + 1);
+    }
+  }
+
   const eventType = restHeader ? restHeader.split(/\s+/, 1)[0] : "";
-  const bodyLines = lines.slice(1);
 
   const fields = {};
   let answersStartIndex = -1;
@@ -296,7 +317,37 @@ export function SystemEventRow({
     : "";
   const answerSummary = isQuestionAnswered ? parsed.answerSummary : "";
 
+  const iconNode = jsxsFn("svg", {
+    className: "t3-system-event-icon",
+    viewBox: "0 0 16 16",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: "1.6",
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    "aria-hidden": true,
+    children: [
+      jsxFn("rect", { x: "2", y: "3", width: "12", height: "10", rx: "2" }),
+      jsxFn("path", { d: "M5 6.5h6M5 9.5h4" }),
+    ],
+  });
+
+  const chevronNode = jsxFn("svg", {
+    className: expanded
+      ? "t3-system-event-chevron t3-system-event-chevron--expanded"
+      : "t3-system-event-chevron",
+    viewBox: "0 0 16 16",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: "1.8",
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    "aria-hidden": true,
+    children: jsxFn("path", { d: "M4 6l4 4 4-4" }),
+  });
+
   const headerChildren = [
+    iconNode,
     jsxFn("span", {
       className: "t3-system-event-badge",
       children: parsed.badge,
@@ -327,13 +378,7 @@ export function SystemEventRow({
     );
   }
 
-  headerChildren.push(
-    jsxFn("span", {
-      className: "t3-system-event-chevron",
-      "aria-hidden": true,
-      children: expanded ? "▾" : "▸",
-    }),
-  );
+  headerChildren.push(chevronNode);
 
   const detailsChildren = [];
   if (isQuestionAnswered) {
@@ -376,7 +421,7 @@ export function SystemEventRow({
     );
   }
 
-  const children = [
+  const pillChildren = [
     jsxsFn("button", {
       type: "button",
       className: "t3-system-event-toggle",
@@ -388,7 +433,7 @@ export function SystemEventRow({
   ];
 
   if (expanded) {
-    children.push(
+    pillChildren.push(
       jsxsFn("div", {
         className: "t3-system-event-details",
         "data-thread-find-text": "true",
@@ -396,6 +441,15 @@ export function SystemEventRow({
       }),
     );
   }
+
+  const children = [
+    jsxsFn("div", {
+      className: expanded
+        ? "t3-system-event-pill t3-system-event-pill--expanded"
+        : "t3-system-event-pill",
+      children: pillChildren,
+    }),
+  ];
 
   if (note) {
     children.push(
