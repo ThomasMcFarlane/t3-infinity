@@ -18,7 +18,7 @@
   max-width: 80%;
   box-sizing: border-box;
   border-radius: 1rem;
-  background: var(--message, color-mix(in srgb, var(--muted, transparent) 60%, transparent));
+  background: var(--message-surface, color-mix(in srgb, var(--muted, transparent) 60%, transparent));
   color: var(--message-foreground, var(--foreground, inherit));
   overflow-x: clip;
 }
@@ -72,8 +72,8 @@
 }
 
 .t3-system-event-summary {
-  flex: 1 2 auto;
-  min-width: 3rem;
+  flex: 1 1 auto;
+  min-width: 5rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -91,7 +91,12 @@
   color: var(--muted-foreground, inherit);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.75rem;
-  opacity: 0.8;
+}
+
+@media (max-width: 640px) {
+  .t3-system-event-id {
+    display: none;
+  }
 }
 
 .t3-system-event-answer {
@@ -159,7 +164,7 @@
   flex: 0 0 auto;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.6875rem;
-  opacity: 0.75;
+  color: var(--muted-foreground, inherit);
 }
 
 .t3-system-event-meta-value {

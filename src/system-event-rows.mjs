@@ -111,7 +111,9 @@ export function getMessageOriginMeta(message, projectedItem = null) {
 
 /**
  * Parse a user timeline message string as a system/event delivery.
- * Requires creationSource === "mcp" so human or optimistic messages can never be spoofed.
+ * Bare `[momento-bridge]` and `[system-event]` messages require `creationSource === "mcp"`;
+ * explicit `[momento-bridge: automated delivery, ...]` bridge envelopes are also accepted
+ * because T3 Server / Momento Bridge can deliver them without `creationSource: "mcp"`.
  * Returns null if the message should render as a normal user chat bubble.
  */
 export function parseSystemEventMessage(text, options = {}) {
