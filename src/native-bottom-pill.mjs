@@ -3387,6 +3387,9 @@ export function NativeBottomPill({
     if (!question?.id || !prompt?.id) return;
     const targetId = `native-question:${question.id}:${prompt.id}`;
     const onTranscript = (spokenPayload) => {
+      if (spokenPayload && typeof spokenPayload === "object" && spokenPayload.final === false) {
+        return;
+      }
       const rawSpoken = typeof spokenPayload === "string"
         ? spokenPayload
         : (typeof spokenPayload?.text === "string" ? spokenPayload.text : "");

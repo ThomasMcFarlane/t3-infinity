@@ -3956,6 +3956,13 @@ test("NativeBottomPill voice stop works against real createVoiceDockStore and pr
   const micRecording = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic"] === "true");
   assert.equal(micRecording.props["aria-pressed"], "true", "mic button active while recording");
 
+  // Streaming partials (final: false) must NOT duplicate into the textarea
+  realVoiceStore.routeTranscript("ship", { chatKey, final: false });
+  realVoiceStore.routeTranscript("ship the", { chatKey, final: false });
+  tree = render();
+  const textareaDuringPartials = findOne(tree, (n) => n.type === "textarea");
+  assert.equal(textareaDuringPartials.props.value, "", "non-final streaming partials are not appended into answer");
+
   // 2nd click: stop recording (must actually stop controller and keep session target for transcript)
   micRecording.props.onClick({ preventDefault() {}, stopPropagation() {} });
   tree = render();
@@ -3963,13 +3970,13 @@ test("NativeBottomPill voice stop works against real createVoiceDockStore and pr
   const micStopped = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic"] === "true");
   assert.equal(micStopped.props["aria-pressed"], "false", "mic button returns to idle once stop accepted");
 
-  // Transcript arrives after stop: must still route into the question free-text input
+  // Final transcript arrives after stop: must land cleanly without partial duplication
   const routed = realVoiceStore.routeTranscript("ship the fix", { chatKey, final: true });
   assert.equal(routed, true, "post-stop transcript still routes to active native voice target");
   tree = render();
   const textarea = findOne(tree, (n) => n.type === "textarea");
   assert.ok(textarea, "question free-text textarea rendered");
-  assert.equal(textarea.props.value, "ship the fix", "post-stop transcript inserted into question reply");
+  assert.equal(textarea.props.value, "ship the fix", "post-stop final transcript inserted once without partial duplication");
 
   // Failed stop must NOT falsely clear mic active state
   const rejectHost = makeStatefulReact();
