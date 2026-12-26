@@ -276,9 +276,13 @@ export function matchRightPanelDeepLink(href, panels = null) {
   } catch {
     return null;
   }
-  const rawAfterOrigin = trimmedHref.startsWith(linkUrl.origin)
+  const hasCredentials = Boolean(linkUrl.username || linkUrl.password);
+  const rawAfterOrigin = trimmedHref.slice(0, linkUrl.origin.length).toLowerCase() === linkUrl.origin.toLowerCase()
     ? trimmedHref.slice(linkUrl.origin.length)
-    : "";
+    : null;
+  if (rawAfterOrigin === null) {
+    return null;
+  }
   const rawPathEnd = rawAfterOrigin.search(/[?#]/);
   const rawPathname = rawPathEnd >= 0 ? rawAfterOrigin.slice(0, rawPathEnd) : (rawAfterOrigin || "/");
   const canonicalPath = `${linkUrl.pathname}${linkUrl.search}${linkUrl.hash}`;
@@ -295,6 +299,7 @@ export function matchRightPanelDeepLink(href, panels = null) {
     if (panelParsed.origin !== parsed.origin) continue;
     const isDirect = panel.navigationMode === "direct";
     if (isDirect) {
+      if (hasCredentials) continue;
       if (directPathValid === null) {
         directPathValid = isSafeDirectDeepLinkPathname(rawPathname);
       }
@@ -1007,6 +1012,16 @@ export function RightPanelSurfaceFrame({
   const activeDirectUrl = isDirectMode && directNavState && directNavState.frameKey === currentFrameKey
     ? directNavState.url
     : null;
+  const activeDirectNonce = isDirectMode && directNavState && directNavState.frameKey === currentFrameKey
+    ? (directNavState.nonce ?? 0)
+    : 0;
+  const [directNavCount, setDirectNavCount] = typeof React.useState === "function"
+    ? React.useState(0)
+    : [0, () => {}];
+  const directLoadCountRef = React.useRef(0);
+  const [directInFrameNavigated, setDirectInFrameNavigated] = typeof React.useState === "function"
+    ? React.useState(false)
+    : [false, () => {}];
 
   const scope = deriveWidgetScope({ threadTitle });
   const effectiveProjectKey = deriveProjectKey(projectKey, workspacePath) ?? projectName ?? null;
@@ -1103,7 +1118,14 @@ export function RightPanelSurfaceFrame({
           if (typeof nextUrl !== "string" || !nextUrl.trim()) return;
           const parsedNext = parseAllowedWidgetUrl(nextUrl.trim());
           if (!parsedNext || parsedNext.origin !== activeOriginRef.current) return;
-          setDirectNavState({ frameKey: key, url: parsedNext.url });
+          directLoadCountRef.current = 0;
+          setDirectInFrameNavigated(false);
+          setDirectNavState((prev) => ({
+            frameKey: key,
+            url: parsedNext.url,
+            nonce: (prev?.nonce ?? 0) + 1,
+          }));
+          setDirectNavCount((c) => c + 1);
         }
         : null,
     };
@@ -1112,7 +1134,13 @@ export function RightPanelSurfaceFrame({
       const pending = pendingRightPanelDeepLinks.get(key) ?? null;
       if (pending && pending.origin === activeOriginRef.current) {
         pendingRightPanelDeepLinks.delete(key);
-        setDirectNavState({ frameKey: key, url: pending.url });
+        directLoadCountRef.current = 0;
+        setDirectInFrameNavigated(false);
+        setDirectNavState((prev) => ({
+          frameKey: key,
+          url: pending.url,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
       }
     }
     return () => {
@@ -1172,13 +1200,12 @@ export function RightPanelSurfaceFrame({
     });
   }
 
-  const iframeEl = jsx("iframe", {
-    key: activePanel.id,
+  const iframeProps = {
+    key: isDirectMode ? `${activePanel.id}:${activeDirectNonce}:${directNavCount}` : activePanel.id,
     ref: setIframeEl,
     className: "t3-right-panel-frame",
     src: resolvedPanel.url,
     title: activePanel.title,
-    "data-t3-composer-embed-origin": resolvedPanel.origin,
     sandbox: "allow-scripts allow-same-origin allow-forms allow-popups",
     style: {
       colorScheme: effectiveTheme,
@@ -1186,10 +1213,17 @@ export function RightPanelSurfaceFrame({
     },
     onLoad: () => {
       frameLoadedRef.current = true;
+      if (isDirectMode) {
+        directLoadCountRef.current += 1;
+        if (directLoadCountRef.current > 1) {
+          setDirectInFrameNavigated(true);
+        }
+        return;
+      }
       const frame = iframeRef.current;
       if (frame?.contentWindow) {
         iframeWindowRef.current = frame.contentWindow;
-        if (!isDirectMode && activeOriginRef.current) {
+        if (activeOriginRef.current) {
           postToPanel(frame.contentWindow, activeOriginRef.current, currentContext);
           if (chatKey && activePanel?.id) {
             const key = panelFrameKey(chatKey, activePanel.id);
@@ -1207,7 +1241,11 @@ export function RightPanelSurfaceFrame({
         }
       }
     },
-  });
+  };
+  if (!isDirectMode) {
+    iframeProps["data-t3-composer-embed-origin"] = resolvedPanel.origin;
+  }
+  const iframeEl = jsx("iframe", iframeProps);
 
   if (isDirectMode) {
     let displayPath = "/";
@@ -1218,7 +1256,7 @@ export function RightPanelSurfaceFrame({
       displayPath = resolvedPanel.url;
     }
     const baseUrl = resolvedPanel.baseUrl ?? resolvedPanel.url;
-    const isAtBase = resolvedPanel.url === baseUrl;
+    const barPathText = directInFrameNavigated ? `Opened: ${displayPath}` : displayPath;
     return jsx("div", {
       className: "t3-right-panel-surface t3-right-panel-surface--direct",
       "data-t3-right-panel-surface": activePanel.id,
@@ -1233,12 +1271,18 @@ export function RightPanelSurfaceFrame({
               key: "home",
               type: "button",
               className: "t3-right-panel-direct-btn",
-              disabled: isAtBase,
               title: `Back to ${activePanel.title} home`,
               "aria-label": `Back to ${activePanel.title} home`,
               onClick: () => {
                 if (currentFrameKey) {
-                  setDirectNavState({ frameKey: currentFrameKey, url: baseUrl });
+                  directLoadCountRef.current = 0;
+                  setDirectInFrameNavigated(false);
+                  setDirectNavState((prev) => ({
+                    frameKey: currentFrameKey,
+                    url: baseUrl,
+                    nonce: (prev?.nonce ?? 0) + 1,
+                  }));
+                  setDirectNavCount((c) => c + 1);
                 }
               },
               children: "Home",
@@ -1246,8 +1290,8 @@ export function RightPanelSurfaceFrame({
             jsx("span", {
               key: "path",
               className: "t3-right-panel-direct-path",
-              title: resolvedPanel.url,
-              children: displayPath,
+              title: directInFrameNavigated ? `Originally opened: ${resolvedPanel.url}` : resolvedPanel.url,
+              children: barPathText,
             }),
             jsx("a", {
               key: "open",
@@ -1255,8 +1299,8 @@ export function RightPanelSurfaceFrame({
               href: resolvedPanel.url,
               target: "_blank",
               rel: "noopener noreferrer",
-              title: "Open in new tab",
-              "aria-label": "Open in new tab",
+              title: directInFrameNavigated ? "Open initial link in new tab" : "Open in new tab",
+              "aria-label": directInFrameNavigated ? "Open initial link in new tab" : "Open in new tab",
               children: "Open",
             }),
           ],

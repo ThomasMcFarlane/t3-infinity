@@ -1844,9 +1844,11 @@ test("mo-41xl1c: navigationMode 'direct' validates, matches safe paths, and navi
   assert.equal(matchReport?.path, "/reports/demo-audit/?tab=1#summary");
   assert.equal(matchReport?.url, "https://artifacts.example.com/reports/demo-audit/?tab=1#summary");
 
-  // Traversal, protocol-relative, backslash, wrong origin, and javascript: are rejected
+  // Traversal, protocol-relative, backslash, wrong origin, non-canonical traversal, credentials, and javascript: are rejected
   assert.equal(matchRightPanelDeepLink("https://artifacts.example.com/../secret", panels), null);
   assert.equal(matchRightPanelDeepLink("https://artifacts.example.com/%2e%2e/secret", panels), null);
+  assert.equal(matchRightPanelDeepLink("HTTPS://artifacts.example.com/%2e%2e/secret", panels), null);
+  assert.equal(matchRightPanelDeepLink("https://user:pw@artifacts.example.com/reports/a", panels), null);
   assert.equal(matchRightPanelDeepLink("https://artifacts.example.com//evil.example/x", panels), null);
   assert.equal(matchRightPanelDeepLink("https://artifacts.example.com/\\evil.example/x", panels), null);
   assert.equal(matchRightPanelDeepLink("https://artifacts.example.com.evil.test/reports/a", panels), null);
@@ -1911,54 +1913,97 @@ test("mo-41xl1c: navigationMode 'direct' validates, matches safe paths, and navi
     assert.deepEqual(openedPanels, ["artifacts-panel"]);
 
     // Mounting RightPanelSurfaceFrame consumes the pending direct URL and renders direct bar + iframe
-    let directState = null;
+    const stateSlots = [];
+    const refSlots = [];
+    let stateIdx = 0;
+    let refIdx = 0;
     const effects = [];
     const mockReact = {
-      useRef: (init) => ({ current: init }),
+      useRef: (init) => {
+        const idx = refIdx++;
+        if (!(idx in refSlots)) refSlots[idx] = { current: init };
+        return refSlots[idx];
+      },
       useCallback: (fn) => fn,
       useMemo: (fn) => fn(),
-      useState: (init) => [directState ?? init, (v) => { directState = v; }],
+      useState: (init) => {
+        const idx = stateIdx++;
+        if (!(idx in stateSlots)) stateSlots[idx] = typeof init === "function" ? init() : init;
+        return [
+          stateSlots[idx],
+          (next) => {
+            stateSlots[idx] = typeof next === "function" ? next(stateSlots[idx]) : next;
+          },
+        ];
+      },
       useEffect: (fn) => { effects.push(fn); },
       useSyncExternalStore: (_sub, getSnap) => getSnap(),
     };
-    const renderTree = () => RightPanelSurfaceFrame({
-      React: mockReact,
-      jsx: (type, props) => ({ type, props }),
-      surface: { id: "custom-panel:artifacts-panel", kind: "custom-panel", panelId: "artifacts-panel", title: "Artifacts" },
-      panels,
-      panelsLoaded: true,
-      chatKey: "chat-1",
-    });
+    const renderTree = () => {
+      stateIdx = 0;
+      refIdx = 0;
+      effects.length = 0;
+      return RightPanelSurfaceFrame({
+        React: mockReact,
+        jsx: (type, props) => ({ type, props }),
+        surface: { id: "custom-panel:artifacts-panel", kind: "custom-panel", panelId: "artifacts-panel", title: "Artifacts" },
+        panels,
+        panelsLoaded: true,
+        chatKey: "chat-1",
+      });
+    };
 
     const tree1 = renderTree();
     assert.equal(tree1.props["data-t3-right-panel-mode"], "direct");
     const iframe1 = tree1.props.children[1];
     assert.equal(iframe1.type, "iframe");
     assert.equal(iframe1.props.src, "https://artifacts.example.com/reports/demo-audit/");
+    // High security regression (R1): direct-mode iframe must NEVER carry data-t3-composer-embed-origin
+    assert.equal(iframe1.props["data-t3-composer-embed-origin"], undefined);
 
     // Running effects registers the warm frame's navigate() callback
     for (const eff of effects) eff();
-    assert.equal(directState?.url, "https://artifacts.example.com/reports/demo-audit/");
 
-    // Clicking a second artifact link while panel is warm updates directState immediately
+    // Simulate initial load then in-frame navigation (second onLoad)
+    iframe1.props.onLoad();
+    iframe1.props.onLoad();
+    const treeAfterInFrame = renderTree();
+    const barAfterInFrame = treeAfterInFrame.props.children[0].props.children;
+    assert.equal(barAfterInFrame[0].props.disabled, undefined, "Home stays enabled even after in-frame nav");
+    assert.match(barAfterInFrame[1].props.children, /^Opened: /);
+
+    // Clicking the SAME report link again forces a fresh iframe key/nonce so the frame reloads it
+    const keyBeforeRepeat = treeAfterInFrame.props.children[1].props.key;
+    const repeatOk = openRightPanelDeepLink({
+      chatKey: "chat-1",
+      href: "https://artifacts.example.com/reports/demo-audit/",
+      panels,
+    });
+    assert.equal(repeatOk, true);
+    const treeAfterRepeat = renderTree();
+    assert.notEqual(treeAfterRepeat.props.children[1].props.key, keyBeforeRepeat);
+    assert.equal(treeAfterRepeat.props.children[1].props.src, "https://artifacts.example.com/reports/demo-audit/");
+
+    // Clicking a second artifact link while panel is warm updates iframe src immediately
     const secondOk = openRightPanelDeepLink({
       chatKey: "chat-1",
       href: "https://artifacts.example.com/audits/second-report/",
       panels,
     });
     assert.equal(secondOk, true);
-    assert.equal(directState?.url, "https://artifacts.example.com/audits/second-report/");
-
     const tree2 = renderTree();
     const iframe2 = tree2.props.children[1];
     assert.equal(iframe2.props.src, "https://artifacts.example.com/audits/second-report/");
 
-    // Clicking Home button navigates back to base URL
+    // Clicking Home button navigates back to base URL and forces a new key
+    const keyBeforeHome = iframe2.props.key;
     const barChildren = tree2.props.children[0].props.children;
     const homeBtn = barChildren[0];
-    assert.equal(homeBtn.props.disabled, false);
+    assert.equal(homeBtn.props.disabled, undefined);
     homeBtn.props.onClick();
-    assert.equal(directState?.url, "https://artifacts.example.com/");
+    const treeHome = renderTree();
+    assert.equal(treeHome.props.children[1].props.src, "https://artifacts.example.com/");
+    assert.notEqual(treeHome.props.children[1].props.key, keyBeforeHome);
   } finally {
     resetRightPanelDeepLinksForTests();
   }
