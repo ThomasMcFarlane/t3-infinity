@@ -4922,6 +4922,7 @@ export function ComposerWidgetSlot({
         momentoOrigin: extractMomentoOriginFromWidget(widget),
         context,
         hostApprovalsStore,
+        voiceDockStore,
         openThread,
         voiceDockActive: isPrimaryNative ? voiceDockActive : false,
         voiceDockRef: isPrimaryNative ? voiceDockRef : null,
