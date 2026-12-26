@@ -13,6 +13,7 @@ import {
   isT3ThreadSchemeHref,
 } from "../src/html-render-thread-links.mjs";
 import { createMomentoBridge } from "../src/momento-bridge.mjs";
+import { registerRightPanelOpener, resetRightPanelDeepLinksForTests } from "../src/right-panel-slot.mjs";
 
 function extractInlineScriptSource(tag) {
   const match = /^<script>([\s\S]*)<\/script>$/.exec(tag);
@@ -861,6 +862,76 @@ test("handleHtmlRenderOpenLinkMessage verifies source, origin, scheme, and paylo
     );
   }
   assert.equal(opened.length, 2);
+
+  // Direct-mode right-panel links are intercepted unless metaKey/ctrlKey is held.
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    __T3_INFINITY_CONFIG__: {
+      rightPanels: [
+        {
+          id: "artifacts-panel",
+          title: "Artifacts",
+          url: "https://artifacts.example.com/",
+          navigationMode: "direct",
+        },
+      ],
+    },
+  };
+  resetRightPanelDeepLinksForTests();
+  try {
+    const openedPanels = [];
+    registerRightPanelOpener("chat-html-render", (panel) => {
+      openedPanels.push(panel.id);
+      return true;
+    }, { documentImpl: null });
+    const frameWithPane = {
+      ...frame,
+      closest: (sel) => (sel === "[data-t3-split-chat]" ? { dataset: { t3SplitChat: "chat-html-render" } } : null),
+    };
+    const beforeAck = posted.length;
+    assert.equal(
+      handleHtmlRenderOpenLinkMessage(
+        {
+          source: contentWindow,
+          origin: "null",
+          data: {
+            jsonrpc: "2.0",
+            id: "art-1",
+            method: "ui/open-link",
+            params: { url: "https://artifacts.example.com/reports/demo/" },
+          },
+        },
+        frameWithPane,
+        { openThread, ackFn },
+      ),
+      true,
+    );
+    assert.deepEqual(openedPanels, ["artifacts-panel"]);
+    assert.equal(posted.length, beforeAck + 1);
+
+    // Modifier clicks fall through to browser/new-tab handling.
+    assert.equal(
+      handleHtmlRenderOpenLinkMessage(
+        {
+          source: contentWindow,
+          origin: "null",
+          data: {
+            jsonrpc: "2.0",
+            id: "art-2",
+            method: "ui/open-link",
+            params: { url: "https://artifacts.example.com/reports/demo/", metaKey: true },
+          },
+        },
+        frameWithPane,
+        { openThread, ackFn },
+      ),
+      false,
+    );
+  } finally {
+    resetRightPanelDeepLinksForTests();
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
 
   // Malformed t3-thread:// URLs are consumed (return true) without calling openThread, and still acked.
   for (const badUrl of [
