@@ -74,7 +74,16 @@ function isOptimisticOrAnchored(entry) {
  * Returns true if `candidate` is an entry that violates one of the timeline
  * ordering invariants when positioned ahead of `userEntry`.
  */
-function shouldMoveBefore(userEntry, userTs, userRunId, userIsSteer, userIsFloating, candidate, candidateTs) {
+function shouldMoveBefore(
+  userTs,
+  userRunId,
+  userIsSteer,
+  userIsFloating,
+  userIsFirstForRun,
+  candidate,
+  candidateTs,
+  candidateRunId,
+) {
   // Rule 1: Equal createdAt tie-break — user strictly precedes assistant.
   if (
     isAssistantMessage(candidate) &&
@@ -99,11 +108,14 @@ function shouldMoveBefore(userEntry, userTs, userRunId, userIsSteer, userIsFloat
     return true;
   }
 
-  const candidateRunId = getRunId(candidate);
   if (userRunId !== null && candidateRunId === userRunId) {
     // Rule 3: Same-runId initial (non-steer) prompt must precede the first
     // assistant message and same-runId work entry of that run, even with clock skew.
-    if (!userIsSteer && (isAssistantMessage(candidate) || candidate?.kind === "work")) {
+    if (
+      !userIsSteer &&
+      userIsFirstForRun &&
+      (isAssistantMessage(candidate) || candidate?.kind === "work")
+    ) {
       return true;
     }
 
@@ -127,85 +139,69 @@ function shouldMoveBefore(userEntry, userTs, userRunId, userIsSteer, userIsFloat
 /**
  * Find the earliest index `<= idx` before which `userEntry` must be placed.
  *
- * For equal-timestamp tie-breaks we check the contiguous cluster of entries
- * sharing the exact same timestamp (and tolerate intervening non-assistant
- * entries within that cluster).
- *
- * For floating (optimistic/anchored) and same-runId rules, we scan backward
- * to find the earliest violating entry while respecting the hard boundary
- * that a steer message never jumps past an earlier assistant message whose
- * createdAt < steer.createdAt.
+ * Bounded backward scan: stops at any earlier user message, at any earlier
+ * assistant message with `createdAt < user.createdAt` (for steer/floating),
+ * or once outside the current run / equal-timestamp cluster. This keeps
+ * already-ordered timelines strictly O(N).
  */
-function findInsertionIndex(result, idx, userEntry, userTs, userRunId, userIsSteer, userIsFloating) {
+function findInsertionIndex(
+  result,
+  idx,
+  userTs,
+  userRunId,
+  userIsSteer,
+  userIsFloating,
+  userIsFirstForRun,
+) {
   let target = idx;
 
-  // First check whether any earlier entry violates Rules 2, 3, or 4.
   for (let i = idx - 1; i >= 0; i -= 1) {
     const candidate = result[i];
+
+    // Hard barrier: never reorder a user message ahead of an earlier user message.
+    if (isUserMessage(candidate)) {
+      break;
+    }
+
     const candidateTs = getEntryTimestampMs(candidate);
+    const candidateRunId = getRunId(candidate);
 
     if (
+      (userIsSteer || userIsFloating) &&
       isAssistantMessage(candidate) &&
-      userIsSteer &&
       userTs !== null &&
       candidateTs !== null &&
       candidateTs < userTs
     ) {
-      // Mid-run steer barrier: never jump before an earlier assistant message.
+      // Mid-run steer / floating barrier: never jump before an earlier assistant message.
       break;
-    }
-
-    if (
-      isAssistantMessage(candidate) &&
-      userIsFloating &&
-      userTs !== null &&
-      candidateTs !== null &&
-      candidateTs < userTs
-    ) {
-      // Optimistic/anchored user message barrier: never jump before an earlier
-      // assistant message with a strictly smaller timestamp.
-      break;
-    }
-
-    if (
-      !userIsSteer &&
-      userRunId !== null &&
-      getRunId(candidate) === userRunId &&
-      (isAssistantMessage(candidate) || candidate?.kind === "work")
-    ) {
-      target = i;
-      continue;
     }
 
     if (
       shouldMoveBefore(
-        userEntry,
         userTs,
         userRunId,
         userIsSteer,
         userIsFloating,
+        userIsFirstForRun,
         candidate,
         candidateTs,
+        candidateRunId,
       )
     ) {
       target = i;
       continue;
     }
 
-    // For non-matching entries: stop the equal-timestamp cluster scan once
-    // timestamps differ unless a same-runId initial prompt rule is still active.
-    if (
-      userRunId === null ||
-      userIsSteer
-    ) {
-      if (candidateTs !== null && userTs !== null && candidateTs !== userTs) {
-        if (!userIsFloating && !userIsSteer) {
-          break;
-        }
-      }
-      // Keep scanning across work/event entries when a steer or floating user
-      // message could still sit after a later assistant message.
-      if (!userIsFloating && !userIsSteer && candidateTs !== userTs) {
+    // Stop scanning once outside the active run / equal-timestamp cluster so
+    // normal timelines do O(1) work per user message instead of scanning to 0.
+    const sameEqualTs = userTs !== null && candidateTs !== null && candidateTs === userTs;
+    if (sameEqualTs) {
+      continue;
+    }
+
+    if (!userIsFloating) {
+      if (userRunId === null || candidateRunId !== userRunId) {
         break;
       }
     }
@@ -227,6 +223,14 @@ export function normalizeTimelineEntries(entries) {
 
   let result = null;
   const len = entries.length;
+  const seenUserRunIds = new Set();
+
+  if (isUserMessage(entries[0])) {
+    const firstRunId = getRunId(entries[0]);
+    if (firstRunId !== null) {
+      seenUserRunIds.add(firstRunId);
+    }
+  }
 
   for (let i = 1; i < len; i += 1) {
     const active = result ?? entries;
@@ -237,15 +241,19 @@ export function normalizeTimelineEntries(entries) {
     const userRunId = getRunId(entry);
     const userIsSteer = isSteerMessage(entry);
     const userIsFloating = isOptimisticOrAnchored(entry);
+    const userIsFirstForRun = userRunId !== null && !seenUserRunIds.has(userRunId);
+    if (userRunId !== null) {
+      seenUserRunIds.add(userRunId);
+    }
 
     const target = findInsertionIndex(
       active,
       i,
-      entry,
       userTs,
       userRunId,
       userIsSteer,
       userIsFloating,
+      userIsFirstForRun,
     );
 
     if (target < i) {

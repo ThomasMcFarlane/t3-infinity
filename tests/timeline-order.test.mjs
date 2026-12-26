@@ -199,3 +199,35 @@ test("ignores missing or unparseable timestamps without scrambling order", () =>
   assert.equal(normalized, entries);
   assert.deepEqual(ids(normalized), ["a1", "u1", "a2", "u2"]);
 });
+
+test("never reorders a later user message ahead of an earlier user message or earlier assistant in same run", () => {
+  const entries = [
+    makeMsg({ id: "u1", role: "user", createdAt: "2026-12-26T10:00:00.000Z", runId: "r1" }),
+    makeMsg({ id: "a1", role: "assistant", createdAt: "2026-12-26T10:00:01.000Z", runId: "r1" }),
+    makeMsg({ id: "u2", role: "user", createdAt: "2026-12-26T10:00:02.000Z", runId: "r1" }),
+    makeMsg({ id: "a2", role: "assistant", createdAt: "2026-12-26T10:00:03.000Z", runId: "r1" }),
+  ];
+
+  const normalized = normalizeTimelineEntries(entries);
+  assert.equal(normalized, entries);
+  assert.deepEqual(ids(normalized), ["u1", "a1", "u2", "a2"]);
+});
+
+test("scales linearly on a 2000-entry ordered timeline and preserves referential identity", () => {
+  const entries = [];
+  const base = Date.parse("2026-12-26T10:00:00.000Z");
+  for (let i = 0; i < 500; i += 1) {
+    const runId = `r-${i}`;
+    entries.push(
+      makeMsg({ id: `u-${i}`, role: "user", createdAt: base + i * 4000, runId }),
+      makeWork({ id: `w-${i}`, createdAt: base + i * 4000 + 1000, runId }),
+      makeWork({ id: `w2-${i}`, createdAt: base + i * 4000 + 2000, runId }),
+      makeMsg({ id: `a-${i}`, role: "assistant", createdAt: base + i * 4000 + 3000, runId }),
+    );
+  }
+  const t0 = performance.now();
+  const normalized = normalizeTimelineEntries(entries);
+  const elapsedMs = performance.now() - t0;
+  assert.equal(normalized, entries);
+  assert.ok(elapsedMs < 100, `expected linear scan <100ms, got ${elapsedMs.toFixed(2)}ms`);
+});
