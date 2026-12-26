@@ -54,6 +54,10 @@ function getRunId(entry) {
     runId = entry.message?.runId ?? null;
   } else if (entry.kind === "work") {
     runId = entry.entry?.runId ?? entry.entry?.structuredPayload?.runId ?? null;
+  } else if (entry.kind === "event") {
+    runId = entry.projectedItem?.item?.runId ?? null;
+  } else if (entry.kind === "proposed-plan") {
+    runId = entry.proposedPlan?.runId ?? null;
   } else if (entry.runId !== undefined) {
     runId = entry.runId;
   }
@@ -61,7 +65,8 @@ function getRunId(entry) {
 }
 
 function isSteerMessage(entry) {
-  return isUserMessage(entry) && entry.message?.inputIntent === "steer";
+  const intent = entry?.message?.inputIntent;
+  return isUserMessage(entry) && (intent === "steer" || intent === "promoted_queued_to_steer");
 }
 
 function isOptimisticOrAnchored(entry) {
@@ -85,11 +90,14 @@ function shouldMoveBefore(
   candidateRunId,
 ) {
   // Rule 1: Equal createdAt tie-break — user strictly precedes assistant.
+  // For projected messages, scope to matching or missing runId so imported
+  // multi-run histories with identical timestamps do not collapse across runs.
   if (
     isAssistantMessage(candidate) &&
     userTs !== null &&
     candidateTs !== null &&
-    candidateTs === userTs
+    candidateTs === userTs &&
+    (userIsFloating || userRunId === null || candidateRunId === null || candidateRunId === userRunId)
   ) {
     return true;
   }

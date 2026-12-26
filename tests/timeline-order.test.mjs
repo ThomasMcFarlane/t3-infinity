@@ -76,7 +76,7 @@ test("handles empty and single-element arrays without cloning", () => {
 test("equal createdAt tie-break places user message strictly before assistant message", () => {
   const ts = "2026-12-26T10:00:00.000Z";
   const a1 = makeMsg({ id: "a1", role: "assistant", createdAt: ts, runId: "r1" });
-  const u1 = makeMsg({ id: "u1", role: "user", createdAt: ts, runId: "r2" });
+  const u1 = makeMsg({ id: "u1", role: "user", createdAt: ts, runId: "r1" });
   const entries = [a1, u1];
 
   const normalized = normalizeTimelineEntries(entries);
@@ -90,8 +90,8 @@ test("equal createdAt tie-break places user message strictly before assistant me
 test("equal createdAt tie-break works across numeric ms and ISO strings", () => {
   const ms = Date.parse("2026-12-26T10:00:00.500Z");
   const entries = [
-    makeMsg({ id: "a1", role: "assistant", createdAt: ms, runId: "r1" }),
-    makeMsg({ id: "u1", role: "user", createdAt: "2026-12-26T10:00:00.500Z", runId: "r2" }),
+    makeMsg({ id: "a1", role: "assistant", createdAt: ms, runId: null }),
+    makeMsg({ id: "u1", role: "user", createdAt: "2026-12-26T10:00:00.500Z", runId: null }),
   ];
 
   const normalized = normalizeTimelineEntries(entries);
@@ -230,4 +230,77 @@ test("scales linearly on a 2000-entry ordered timeline and preserves referential
   const elapsedMs = performance.now() - t0;
   assert.equal(normalized, entries);
   assert.ok(elapsedMs < 100, `expected linear scan <100ms, got ${elapsedMs.toFixed(2)}ms`);
+});
+
+test("promoted_queued_to_steer moves above later post-steer reply and never jumps above earlier replies when run start is unloaded", () => {
+  // Case 1: promoted steer (t=5) arrived after post-steer reply (t=6)
+  const reordered = normalizeTimelineEntries([
+    makeMsg({ id: "u", role: "user", createdAt: "2026-12-26T10:00:00.000Z", runId: "r1", inputIntent: "turn_start" }),
+    makeMsg({ id: "pre", role: "assistant", createdAt: "2026-12-26T10:00:02.000Z", runId: "r1" }),
+    makeMsg({ id: "post", role: "assistant", createdAt: "2026-12-26T10:00:06.000Z", runId: "r1" }),
+    makeMsg({ id: "promoted", role: "user", createdAt: "2026-12-26T10:00:05.000Z", runId: "r1", inputIntent: "promoted_queued_to_steer" }),
+  ]);
+  assert.deepEqual(ids(reordered), ["u", "pre", "promoted", "post"]);
+
+  // Case 2: start of run not loaded (no initial user message in slice); promoted steer must stay after pre1/cmd/pre2
+  const unloaded = [
+    makeMsg({ id: "pre1", role: "assistant", createdAt: "2026-12-26T10:00:01.000Z", runId: "r1" }),
+    makeWork({ id: "cmd", createdAt: "2026-12-26T10:00:02.000Z", runId: "r1" }),
+    makeMsg({ id: "pre2", role: "assistant", createdAt: "2026-12-26T10:00:03.000Z", runId: "r1" }),
+    makeMsg({ id: "promoted", role: "user", createdAt: "2026-12-26T10:00:05.000Z", runId: "r1", inputIntent: "promoted_queued_to_steer" }),
+    makeMsg({ id: "post", role: "assistant", createdAt: "2026-12-26T10:00:06.000Z", runId: "r1" }),
+  ];
+  const checked = normalizeTimelineEntries(unloaded);
+  assert.equal(checked, unloaded);
+  assert.deepEqual(ids(checked), ["pre1", "cmd", "pre2", "promoted", "post"]);
+});
+
+test("event and proposed-plan rows carry runId so steer and initial-prompt scans cross them cleanly", () => {
+  const subagentEvent = {
+    id: "subagent",
+    kind: "event",
+    createdAt: "2026-12-26T10:00:04.000Z",
+    projectedItem: { item: { id: "subagent", type: "subagent", runId: "r1" } },
+  };
+  const planEntry = {
+    id: "plan",
+    kind: "proposed-plan",
+    createdAt: "2026-12-26T10:00:04.500Z",
+    proposedPlan: { id: "plan", runId: "r1", planMarkdown: "# Plan" },
+  };
+
+  // Steer after post-steer reply + event + proposed-plan
+  const steerEntries = [
+    makeMsg({ id: "u", role: "user", createdAt: "2026-12-26T10:00:00.000Z", runId: "r1", inputIntent: "turn_start" }),
+    makeMsg({ id: "pre", role: "assistant", createdAt: "2026-12-26T10:00:02.000Z", runId: "r1" }),
+    makeMsg({ id: "post", role: "assistant", createdAt: "2026-12-26T10:00:06.000Z", runId: "r1" }),
+    subagentEvent,
+    planEntry,
+    makeMsg({ id: "steer", role: "user", createdAt: "2026-12-26T10:00:05.000Z", runId: "r1", inputIntent: "steer" }),
+  ];
+  assert.deepEqual(ids(normalizeTimelineEntries(steerEntries)), ["u", "pre", "steer", "post", "subagent", "plan"]);
+
+  // Initial prompt after work + event + assistant in same run
+  const initEntries = [
+    makeWork({ id: "cmd", createdAt: "2026-12-26T10:00:01.000Z", runId: "r1" }),
+    subagentEvent,
+    makeMsg({ id: "a", role: "assistant", createdAt: "2026-12-26T10:00:02.000Z", runId: "r1" }),
+    makeMsg({ id: "u", role: "user", createdAt: "2026-12-26T10:00:03.000Z", runId: "r1", inputIntent: "turn_start" }),
+  ];
+  assert.deepEqual(ids(normalizeTimelineEntries(initEntries)), ["u", "cmd", "subagent", "a"]);
+});
+
+test("equal-timestamp projected messages from distinct runs do not collapse across runs", () => {
+  const ts = "2026-12-26T10:00:00.000Z";
+  const entries = [
+    makeMsg({ id: "u1", role: "user", createdAt: ts, runId: "r1" }),
+    makeMsg({ id: "a1", role: "assistant", createdAt: ts, runId: "r1" }),
+    makeMsg({ id: "u2", role: "user", createdAt: ts, runId: "r2" }),
+    makeMsg({ id: "a2", role: "assistant", createdAt: ts, runId: "r2" }),
+    makeMsg({ id: "u3", role: "user", createdAt: ts, runId: "r3" }),
+    makeMsg({ id: "a3", role: "assistant", createdAt: ts, runId: "r3" }),
+  ];
+  const normalized = normalizeTimelineEntries(entries);
+  assert.equal(normalized, entries);
+  assert.deepEqual(ids(normalized), ["u1", "a1", "u2", "a2", "u3", "a3"]);
 });
