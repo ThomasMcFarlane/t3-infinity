@@ -155,12 +155,32 @@ function sectionIdFromHeaderKey(key) {
   return groupId ? customSectionId(groupId) : null;
 }
 
-function readJson(key) {
+function readStoredJson(key) {
   try {
-    return JSON.parse(localStorage.getItem(key));
+    const raw = localStorage.getItem(key);
+    if (raw === null) return { status: "missing", value: null };
+    return { status: "ok", value: JSON.parse(raw) };
   } catch {
-    return null;
+    return { status: "error", value: null };
   }
+}
+
+function readJson(key) {
+  const res = readStoredJson(key);
+  return res.status === "ok" ? res.value : null;
+}
+
+function readCustomGroupsBase() {
+  const stored = readStoredJson(customGroupsKey);
+  if (stored.status === "ok" && stored.value && typeof stored.value === "object" && !Array.isArray(stored.value)) {
+    const parsed = normaliseCustomGroups(stored.value);
+    return { groups: parsed.groups, assignments: { ...parsed.assignments }, fromStorage: true };
+  }
+  return {
+    groups: state.customGroups.groups.map((g) => ({ ...g })),
+    assignments: { ...state.customGroups.assignments },
+    fromStorage: false,
+  };
 }
 
 function writeJson(key, value) {
@@ -280,6 +300,19 @@ function normaliseOrchestratorExpanded(saved) {
   const result = {};
   for (const [key, value] of Object.entries(saved)) {
     if (typeof key === "string" && key && typeof value === "boolean") {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
+function normaliseSectionExpanded(saved) {
+  const result = { pending: true, everything: true };
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) return result;
+  for (const [rawKey, value] of Object.entries(saved)) {
+    if (typeof value !== "boolean") continue;
+    const key = normaliseSectionId(rawKey);
+    if (key && !isCustomSectionId(key)) {
       result[key] = value;
     }
   }
@@ -407,7 +440,8 @@ export function getEffectiveSectionOrder(order, pinnedGroups = [], customGroups 
 }
 
 function loadInitialState() {
-  const customGroups = normaliseCustomGroups(readJson(customGroupsKey));
+  const storedCustomGroups = readStoredJson(customGroupsKey);
+  const customGroups = normaliseCustomGroups(storedCustomGroups.status === "ok" ? storedCustomGroups.value : null);
   const orchestratorsSeeded = readJson(orchestratorsSeededKey) === true;
   if (!orchestratorsSeeded) {
     if (!customGroups.groups.some((g) => g.id === ORCHESTRATORS_GROUP_ID)) {
@@ -423,8 +457,10 @@ function loadInitialState() {
         ...customGroups.groups,
       ];
     }
-    writeJson(customGroupsKey, customGroups);
-    writeJson(orchestratorsSeededKey, true);
+    if (storedCustomGroups.status !== "error") {
+      writeJson(customGroupsKey, customGroups);
+      writeJson(orchestratorsSeededKey, true);
+    }
   }
   const customGroupIcons = normaliseCustomGroupIcons(readJson(customGroupIconsKey), customGroups.groups);
   // Sync normalised icon ids back onto customGroups.groups entries for convenient reads.
@@ -436,7 +472,7 @@ function loadInitialState() {
   return {
     open: new Set(globalThis.__t3OpenChats ?? []),
     order: normaliseOrder(readJson(orderKey), mergedCustomGroups.groups),
-    expanded: { pending: true, everything: true, ...readJson(expandedKey) },
+    expanded: normaliseSectionExpanded(readJson(expandedKey)),
     pinnedGroups: normalisePinnedGroups(readJson(pinnedGroupsKey), mergedCustomGroups.groups),
     pinnedThreads: normalisePinnedThreads(readJson(pinnedThreadsKey), mergedCustomGroups.groups),
     customGroups: mergedCustomGroups,
@@ -543,6 +579,54 @@ globalThis.addEventListener?.("t3-open-chats", () => {
   update({ open: new Set(globalThis.__t3OpenChats ?? []) }, { userAction: false });
 });
 
+// Keep sidebar collapse and group state consistent across tabs/windows without
+// letting transient storage clears (newValue === null) wipe user-collapsed groups.
+export function handleStorageEvent(event) {
+  if (!event || typeof event.key !== "string" || event.newValue === null) return;
+  let parsed;
+  try {
+    parsed = JSON.parse(event.newValue);
+  } catch {
+    return;
+  }
+  const next = {};
+  if (event.key === expandedKey) {
+    next.expanded = normaliseSectionExpanded(parsed);
+  } else if (event.key === customGroupsKey) {
+    const customGroups = normaliseCustomGroups(parsed);
+    const customGroupIcons = normaliseCustomGroupIcons(readJson(customGroupIconsKey), customGroups.groups);
+    const groupsWithIcons = customGroups.groups.map((g) => ({
+      ...g,
+      icon: customGroupIcons[g.id] ?? g.icon ?? DEFAULT_CUSTOM_GROUP_ICON,
+    }));
+    next.customGroups = { groups: groupsWithIcons, assignments: customGroups.assignments };
+    next.customGroupIcons = customGroupIcons;
+    next.order = normaliseOrder(readJson(orderKey) ?? state.order, groupsWithIcons);
+  } else if (event.key === orchestratorGroupsKey) {
+    next.orchestratorExpanded = normaliseOrchestratorExpanded(parsed);
+  } else if (event.key === subagentsExpandedKey) {
+    next.subagentsExpanded = normaliseOrchestratorExpanded(parsed);
+  } else if (event.key === orderKey) {
+    next.order = normaliseOrder(parsed, state.customGroups.groups);
+  } else if (event.key === pinnedGroupsKey) {
+    next.pinnedGroups = normalisePinnedGroups(parsed, state.customGroups.groups);
+  } else if (event.key === hideWhenEmptyKey) {
+    next.hideWhenEmpty = normaliseHideWhenEmpty(parsed);
+  } else if (event.key === compactSectionsKey) {
+    next.compactSections = normaliseCompactSections(parsed);
+  } else if (event.key === hideOrchestratorSuffixKey) {
+    next.hideOrchestratorSuffix = normaliseHideOrchestratorSuffix(parsed);
+  } else if (event.key === sectionInputLevelKey) {
+    next.sectionInputLevels = normaliseSectionInputLevels(parsed);
+  } else {
+    return;
+  }
+  state = { ...state, ...next };
+  for (const listener of listeners) listener();
+}
+
+globalThis.addEventListener?.("storage", handleStorageEvent);
+
 function update(next, { userAction = true } = {}) {
   if (userAction) {
     notifySidebarUserAction();
@@ -596,12 +680,19 @@ export function useSidebarSections(React) {
 }
 
 export function toggleSection(id) {
-  const customId = parseCustomGroupId(id);
+  const key = normaliseSectionId(id);
+  if (!key) return;
+  const customId = parseCustomGroupId(key);
   if (customId) {
     toggleCustomGroupExpanded(customId);
     return;
   }
-  update({ expanded: { ...state.expanded, [id]: state.expanded[id] === false } });
+  const nextExpanded = state.expanded[key] === false;
+  const stored = readStoredJson(expandedKey);
+  const baseExpanded = stored.status === "ok"
+    ? normaliseSectionExpanded(stored.value)
+    : normaliseSectionExpanded(state.expanded);
+  update({ expanded: { ...baseExpanded, [key]: nextExpanded } });
 }
 
 export function isGroupPinned(id) {
@@ -667,9 +758,13 @@ export function isSubagentsExpanded(parentKey, map = state.subagentsExpanded) {
 export function toggleSubagentsExpanded(parentKey) {
   if (!parentKey) return false;
   const next = state.subagentsExpanded[parentKey] !== true;
+  const stored = readStoredJson(subagentsExpandedKey);
+  const base = stored.status === "ok"
+    ? normaliseOrchestratorExpanded(stored.value)
+    : normaliseOrchestratorExpanded(state.subagentsExpanded);
   update({
     subagentsExpanded: {
-      ...state.subagentsExpanded,
+      ...base,
       [parentKey]: next,
     },
   });
@@ -842,18 +937,23 @@ export function getGroupIconId(sectionId, customGroups = state.customGroups.grou
 }
 
 export function setCustomGroupIcon(groupId, iconId) {
-  if (typeof groupId !== "string" || !state.customGroups.groups.some((g) => g.id === groupId)) {
+  if (typeof groupId !== "string") return false;
+  const { groups: baseGroups, assignments } = readCustomGroupsBase();
+  if (!baseGroups.some((g) => g.id === groupId)) {
     return false;
   }
   const resolved = normaliseCustomIconId(iconId);
-  const groups = state.customGroups.groups.map((g) =>
-    g.id === groupId ? { ...g, icon: resolved } : g);
+  const storedIcons = normaliseCustomGroupIcons(readJson(customGroupIconsKey), baseGroups);
+  const groups = baseGroups.map((g) => ({
+    ...g,
+    icon: g.id === groupId ? resolved : (storedIcons[g.id] ?? g.icon ?? DEFAULT_CUSTOM_GROUP_ICON),
+  }));
   const customGroupIcons = {
-    ...state.customGroupIcons,
+    ...storedIcons,
     [groupId]: resolved,
   };
   update({
-    customGroups: { ...state.customGroups, groups },
+    customGroups: { groups, assignments },
     customGroupIcons,
   });
   return true;
@@ -1216,8 +1316,8 @@ export function unpinThreadsInGroups(threadKeys) {
 export function assignThreadsToCustomGroup(threadKeys, groupId) {
   const keys = normaliseThreadKeyList(threadKeys);
   if (keys.length === 0) return false;
-  if (!state.customGroups.groups.some((g) => g.id === groupId)) return false;
-  const assignments = { ...state.customGroups.assignments };
+  const { groups: baseGroups, assignments } = readCustomGroupsBase();
+  if (!baseGroups.some((g) => g.id === groupId)) return false;
   const targetSecId = customSectionId(groupId);
   const next = {};
   let seenUpdated = null;
@@ -1248,7 +1348,7 @@ export function assignThreadsToCustomGroup(threadKeys, groupId) {
       }
     }
   }
-  next.customGroups = { ...state.customGroups, assignments };
+  next.customGroups = { groups: baseGroups, assignments };
   if (seenUpdated) next.seenOrchestrators = seenUpdated;
   update(next);
   return true;
@@ -1257,7 +1357,7 @@ export function assignThreadsToCustomGroup(threadKeys, groupId) {
 export function unassignThreadsFromCustomGroup(threadKeys) {
   const keys = normaliseThreadKeyList(threadKeys);
   if (keys.length === 0) return false;
-  const assignments = { ...state.customGroups.assignments };
+  const { groups: baseGroups, assignments } = readCustomGroupsBase();
   const next = {};
   let seenUpdated = null;
   let changed = false;
@@ -1280,7 +1380,7 @@ export function unassignThreadsFromCustomGroup(threadKeys) {
     }
   }
   if (!changed) return false;
-  next.customGroups = { ...state.customGroups, assignments };
+  next.customGroups = { groups: baseGroups, assignments };
   if (seenUpdated) next.seenOrchestrators = seenUpdated;
   update(next);
   return true;
@@ -1777,16 +1877,21 @@ export function createCustomGroup(name, options = {}) {
   const icon = normaliseCustomIconId(options?.icon);
   const keepPendingInGroup = Boolean(options?.keepPendingInGroup);
   const group = { id, name: trimmed, expanded: true, icon, keepPendingInGroup };
+  const { groups: baseGroups, assignments } = readCustomGroupsBase();
+  const storedIcons = normaliseCustomGroupIcons(readJson(customGroupIconsKey), baseGroups);
   const customGroups = {
-    groups: [...state.customGroups.groups, group],
-    assignments: { ...state.customGroups.assignments },
+    groups: [
+      ...baseGroups.map((g) => ({ ...g, icon: storedIcons[g.id] ?? g.icon ?? DEFAULT_CUSTOM_GROUP_ICON })),
+      group,
+    ],
+    assignments,
   };
   const customGroupIcons = {
-    ...state.customGroupIcons,
+    ...storedIcons,
     [id]: icon,
   };
   const secId = customSectionId(id);
-  const order = normaliseOrder([...state.order, secId], customGroups.groups);
+  const order = normaliseOrder([...(readJson(orderKey) ?? state.order), secId], customGroups.groups);
   const compact = Boolean(options?.compact);
   const next = { customGroups, customGroupIcons, order };
   if (compact || typeof options?.compact === "boolean") {
@@ -1799,23 +1904,25 @@ export function createCustomGroup(name, options = {}) {
 export function renameCustomGroup(groupId, newName) {
   const trimmed = typeof newName === "string" ? newName.trim() : "";
   if (!trimmed) return false;
-  const index = state.customGroups.groups.findIndex((g) => g.id === groupId);
+  const { groups: baseGroups, assignments } = readCustomGroupsBase();
+  const index = baseGroups.findIndex((g) => g.id === groupId);
   if (index < 0) return false;
-  const groups = state.customGroups.groups.map((g) =>
+  const groups = baseGroups.map((g) =>
     g.id === groupId ? { ...g, name: trimmed } : g);
-  update({ customGroups: { ...state.customGroups, groups } });
+  update({ customGroups: { groups, assignments } });
   return true;
 }
 
 export function deleteCustomGroup(groupId) {
-  if (!state.customGroups.groups.some((g) => g.id === groupId)) return false;
-  const groups = state.customGroups.groups.filter((g) => g.id !== groupId);
+  const { groups: baseGroups, assignments: baseAssignments } = readCustomGroupsBase();
+  if (!baseGroups.some((g) => g.id === groupId)) return false;
+  const groups = baseGroups.filter((g) => g.id !== groupId);
   const assignments = {};
-  for (const [threadKey, assignedId] of Object.entries(state.customGroups.assignments)) {
+  for (const [threadKey, assignedId] of Object.entries(baseAssignments)) {
     if (assignedId !== groupId) assignments[threadKey] = assignedId;
   }
   const secId = customSectionId(groupId);
-  const order = state.order.filter((id) => id !== secId);
+  const order = (readJson(orderKey) ?? state.order).filter((id) => id !== secId);
   const pinnedGroups = state.pinnedGroups.filter((id) => id !== secId);
   const next = {
     customGroups: { groups, assignments },
@@ -1860,19 +1967,24 @@ export function deleteCustomGroup(groupId) {
 }
 
 export function toggleCustomGroupExpanded(groupId) {
-  if (!state.customGroups.groups.some((g) => g.id === groupId)) return false;
-  const groups = state.customGroups.groups.map((g) =>
-    g.id === groupId ? { ...g, expanded: g.expanded === false } : g);
-  update({ customGroups: { ...state.customGroups, groups } });
+  const displayed = state.customGroups.groups.find((g) => g.id === groupId);
+  if (!displayed) return false;
+  const nextExpanded = displayed.expanded === false;
+  const { groups: baseGroups, assignments } = readCustomGroupsBase();
+  if (!baseGroups.some((g) => g.id === groupId)) return false;
+  const groups = baseGroups.map((g) =>
+    g.id === groupId ? { ...g, expanded: nextExpanded } : g);
+  update({ customGroups: { groups, assignments } });
   return true;
 }
 
 export function assignThreadToCustomGroup(threadKey, groupId) {
   if (typeof threadKey !== "string" || !threadKey) return false;
-  if (!state.customGroups.groups.some((g) => g.id === groupId)) return false;
-  const prevGroupId = state.customGroups.assignments[threadKey];
-  const assignments = { ...state.customGroups.assignments, [threadKey]: groupId };
-  const next = { customGroups: { ...state.customGroups, assignments } };
+  const { groups: baseGroups, assignments: baseAssignments } = readCustomGroupsBase();
+  if (!baseGroups.some((g) => g.id === groupId)) return false;
+  const prevGroupId = baseAssignments[threadKey];
+  const assignments = { ...baseAssignments, [threadKey]: groupId };
+  const next = { customGroups: { groups: baseGroups, assignments } };
   if (!state.seenOrchestrators[threadKey]) {
     next.seenOrchestrators = {
       ...normaliseSeenOrchestrators(readJson(seenOrchestratorsKey)),
@@ -1900,11 +2012,12 @@ export function assignThreadToCustomGroup(threadKey, groupId) {
 }
 
 export function unassignThreadFromCustomGroup(threadKey) {
-  if (typeof threadKey !== "string" || !(threadKey in state.customGroups.assignments)) return false;
-  const prevGroupId = state.customGroups.assignments[threadKey];
-  const assignments = { ...state.customGroups.assignments };
+  if (typeof threadKey !== "string") return false;
+  const { groups: baseGroups, assignments } = readCustomGroupsBase();
+  if (!(threadKey in assignments)) return false;
+  const prevGroupId = assignments[threadKey];
   delete assignments[threadKey];
-  const next = { customGroups: { ...state.customGroups, assignments } };
+  const next = { customGroups: { groups: baseGroups, assignments } };
   if (!state.seenOrchestrators[threadKey]) {
     next.seenOrchestrators = {
       ...normaliseSeenOrchestrators(readJson(seenOrchestratorsKey)),
@@ -2231,9 +2344,13 @@ export function toggleOrchestratorGroup(orchestratorKey, defaultExpanded = false
     ? state.orchestratorExpanded[orchestratorKey]
     : Boolean(defaultExpanded);
   const nextExpanded = !current;
+  const stored = readStoredJson(orchestratorGroupsKey);
+  const base = stored.status === "ok"
+    ? normaliseOrchestratorExpanded(stored.value)
+    : normaliseOrchestratorExpanded(state.orchestratorExpanded);
   update({
     orchestratorExpanded: {
-      ...state.orchestratorExpanded,
+      ...base,
       [orchestratorKey]: nextExpanded,
     },
   });
