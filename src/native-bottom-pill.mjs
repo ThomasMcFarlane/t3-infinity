@@ -2145,9 +2145,10 @@ function resolveQuestionAttentionTargetFields(question) {
 
 function questionAttentionGroupKey(fields) {
   if (!fields) return null;
-  if (fields.chatKey) return `chat:${fields.chatKey}`;
-  if (fields.threadKey) return `thread:${fields.threadKey}`;
-  if (fields.href) return `href:${fields.href}`;
+  const projectSuffix = fields.project ? `|project:${fields.project.toLowerCase()}` : "";
+  if (fields.chatKey) return `chat:${fields.chatKey}${projectSuffix}`;
+  if (fields.threadKey) return `thread:${fields.threadKey}${projectSuffix}`;
+  if (fields.href) return `href:${fields.href}${projectSuffix}`;
   if (fields.project) return `project:${fields.project.toLowerCase()}`;
   return null;
 }
@@ -2693,8 +2694,12 @@ export function NativeBottomPill({
           scopedItems: Array.isArray(feed.scopedItems) ? feed.scopedItems : EMPTY_LIST,
           activeTasks: Array.isArray(feed.activeTasks) ? feed.activeTasks : EMPTY_LIST,
           waitingTasks: Array.isArray(feed.waitingTasks) ? feed.waitingTasks : EMPTY_LIST,
-          treeThreadKeys: feed.treeThreadKeys instanceof Set ? feed.treeThreadKeys : null,
-          activeTreeIssueIds: feed.activeTreeIssueIds instanceof Set ? feed.activeTreeIssueIds : null,
+          treeThreadKeys: Array.isArray(feed.treeThreadKeys)
+            ? feed.treeThreadKeys
+            : (feed.treeThreadKeys instanceof Set ? [...feed.treeThreadKeys] : null),
+          activeTreeIssueIds: Array.isArray(feed.activeTreeIssueIds)
+            ? feed.activeTreeIssueIds
+            : (feed.activeTreeIssueIds instanceof Set ? [...feed.activeTreeIssueIds] : null),
         });
         if (feed.projectIconUrls && typeof feed.projectIconUrls === "object") {
           setServerProjectIcons((prev) => {
@@ -2736,18 +2741,49 @@ export function NativeBottomPill({
       },
       onEvent: (evt, _id, eventName) => {
         if (ac.signal.aborted) return;
-        const rawType = typeof evt?.type === "string" && evt.type.trim()
-          ? evt.type.trim()
-          : (typeof eventName === "string" ? eventName.trim() : "");
+        const rawType = (typeof evt?.kind === "string" && evt.kind.trim())
+          || (typeof evt?.type === "string" && evt.type.trim())
+          || (typeof eventName === "string" ? eventName.trim() : "");
         const evtType = rawType.toLowerCase();
         if (!evtType.startsWith("question.")) return;
 
-        const payloadQuestion = evt?.question && typeof evt.question === "object" ? evt.question : null;
+        const afterObj = evt?.after && typeof evt.after === "object" ? evt.after : null;
+        const beforeObj = evt?.before && typeof evt.before === "object" ? evt.before : null;
+        const payloadQuestion = (evt?.question && typeof evt.question === "object" ? evt.question : null)
+          ?? afterObj
+          ?? beforeObj;
         const qId = (typeof evt?.question_id === "string" && evt.question_id.trim())
           || (typeof evt?.questionId === "string" && evt.questionId.trim())
+          || (typeof afterObj?.question_id === "string" && afterObj.question_id.trim())
+          || (typeof afterObj?.id === "string" && afterObj.id.trim())
+          || (typeof beforeObj?.question_id === "string" && beforeObj.question_id.trim())
+          || (typeof beforeObj?.id === "string" && beforeObj.id.trim())
           || (typeof payloadQuestion?.id === "string" && payloadQuestion.id.trim())
+          || (typeof evt?.entity_id === "string" && evt.entity_id.trim())
           || (typeof evt?.id === "string" && evt.id.trim())
           || null;
+
+        const mergedTarget = {
+          ...(beforeObj ?? {}),
+          ...(afterObj ?? {}),
+          ...(evt?.question && typeof evt.question === "object" ? evt.question : {}),
+          ...(qId ? { id: qId } : {}),
+          ...(typeof evt?.project === "string" && evt.project.trim() && !(afterObj?.project || beforeObj?.project || evt?.question?.project)
+            ? { project: evt.project.trim() }
+            : {}),
+          ...(typeof evt?.thread_key === "string" && evt.thread_key.trim() && !(afterObj?.thread_key || beforeObj?.thread_key || evt?.question?.thread_key)
+            ? { thread_key: evt.thread_key.trim() }
+            : {}),
+          ...(typeof evt?.thread_link === "string" && evt.thread_link.trim() && !(afterObj?.thread_link || beforeObj?.thread_link || evt?.question?.thread_link)
+            ? { thread_link: evt.thread_link.trim() }
+            : {}),
+          ...(typeof evt?.chat_key === "string" && evt.chat_key.trim() && !(afterObj?.chat_key || beforeObj?.chat_key || evt?.question?.chat_key)
+            ? { chat_key: evt.chat_key.trim() }
+            : {}),
+          ...(typeof evt?.title === "string" && evt.title.trim() && !(afterObj?.title || beforeObj?.title || evt?.question?.title)
+            ? { title: evt.title.trim() }
+            : {}),
+        };
 
         if (
           evtType === "question.answered"
@@ -2757,7 +2793,7 @@ export function NativeBottomPill({
           if (qId) {
             recordSettledQuestion(qId);
             const prevList = rawQuestionsRef.current;
-            const removed = prevList.find((item) => item?.id === qId) ?? payloadQuestion ?? evt;
+            const removed = prevList.find((item) => item?.id === qId) ?? mergedTarget;
             const nextList = prevList.filter((item) => item?.id !== qId);
             rawQuestionsRef.current = nextList;
             setRawQuestions(nextList);
@@ -2773,18 +2809,22 @@ export function NativeBottomPill({
         if (evtType === "question.opened" || evtType === "question.created") {
           if (qId) {
             settledQuestionIdsRef.current.delete(qId);
-          }
-          if (payloadQuestion && payloadQuestion.id) {
+            const syntheticQuestion = {
+              status: "open",
+              prompts: [],
+              ...mergedTarget,
+              id: qId,
+            };
             const prevList = rawQuestionsRef.current;
-            const exists = prevList.some((item) => item?.id === payloadQuestion.id);
-            const nextList = exists ? prevList : [payloadQuestion, ...prevList];
+            const exists = prevList.some((item) => item?.id === qId);
+            const nextList = exists ? prevList : [syntheticQuestion, ...prevList];
             if (!exists) {
               rawQuestionsRef.current = nextList;
               setRawQuestions(nextList);
             }
-            syncQuestionOpenedToAttention(payloadQuestion, nextList);
-          } else if (evt && (evt.thread_key || evt.thread_link || evt.chat_key || evt.project)) {
-            syncQuestionOpenedToAttention(evt, rawQuestionsRef.current);
+            syncQuestionOpenedToAttention(syntheticQuestion, nextList);
+          } else if (mergedTarget.thread_key || mergedTarget.thread_link || mergedTarget.chat_key || mergedTarget.project) {
+            syncQuestionOpenedToAttention(mergedTarget, rawQuestionsRef.current);
           }
           void refreshData(ac.signal);
         }
@@ -3391,7 +3431,13 @@ export function NativeBottomPill({
         });
       },
       onState: (statePayload) => {
-        if (!statePayload?.active || !statePayload?.recording) {
+        const phase = typeof statePayload?.phase === "string" ? statePayload.phase.toLowerCase() : "";
+        const isActiveRecording =
+          phase === "recording"
+          || phase === "listening"
+          || phase === "starting"
+          || Boolean(statePayload?.active && statePayload?.recording);
+        if (!isActiveRecording) {
           setVoiceRecordingTargetId((cur) => (cur === targetId ? null : cur));
         }
       },
@@ -3716,6 +3762,11 @@ export function NativeBottomPill({
     event?.stopPropagation?.();
   }, []);
 
+  const currentThreadActiveTask = useMemoHook(() => {
+    if (activeTasks.length === 0) return null;
+    return activeTasks.find((task) => doesTaskMatchThread(task, { threadId, chatKey, environmentId })) ?? null;
+  }, [activeTasks, threadId, chatKey, environmentId]);
+
   if (!isVisible) {
     return null;
   }
@@ -3740,11 +3791,6 @@ export function NativeBottomPill({
     lastOpenTabRef.current = effectiveTab;
     lastOpenIsWideRef.current = isWideTab;
   }
-
-  const currentThreadActiveTask = useMemoHook(() => {
-    if (activeTasks.length === 0) return null;
-    return activeTasks.find((task) => doesTaskMatchThread(task, { threadId, chatKey, environmentId })) ?? null;
-  }, [activeTasks, threadId, chatKey, environmentId]);
 
   const isCurrentThreadActive = typeof context.isThreadRunning === "boolean"
     ? context.isThreadRunning

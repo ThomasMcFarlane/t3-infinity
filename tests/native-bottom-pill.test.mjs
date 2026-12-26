@@ -3649,3 +3649,239 @@ test("mo-pqkcym Req 10: cross-frame and legacy-iframe sync immediately updates N
   unsub();
   host.cleanup();
 });
+
+test("mo-pqkcym R1 fixes: hook order stable across hidden<->visible, real Momento SSE kind/after frames, multi-project Inbox attention clear, array tree keys, and voice phase state", async () => {
+  const origin = "https://momento.example.com";
+
+  // 1. Hook-count stability across hidden -> visible -> hidden (catches React #310)
+  let hookCount = 0;
+  const strictHost = makeStatefulReact();
+  const baseReact = strictHost.React;
+  const countingReact = {
+    ...baseReact,
+    useState(...args) { hookCount += 1; return baseReact.useState(...args); },
+    useRef(...args) { hookCount += 1; return baseReact.useRef(...args); },
+    useMemo(...args) { hookCount += 1; return baseReact.useMemo(...args); },
+    useCallback(...args) { hookCount += 1; return baseReact.useCallback(...args); },
+    useEffect(...args) { hookCount += 1; return baseReact.useEffect(...args); },
+    useLayoutEffect(...args) { hookCount += 1; return baseReact.useLayoutEffect(...args); },
+    useSyncExternalStore(...args) { hookCount += 1; return baseReact.useSyncExternalStore(...args); },
+  };
+
+  let capturedOnEvent = null;
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  let delayedQuestions = [];
+  const fakeClient = {
+    async listQuestions() { return delayedQuestions; },
+    async loadPinnedFeedData() {
+      return {
+        project: "acme/widgets",
+        projectThreadLink: null,
+        hasCompleteCounts: true,
+        scopedItems: [],
+        activeTasks: [],
+        waitingTasks: [],
+        treeThreadKeys: ["hq0:child-1"],
+        activeTreeIssueIds: ["mo-child1"],
+      };
+    },
+    async listIssues() { return []; },
+    async answerQuestion() { return { ok: true }; },
+    startLiveUpdates({ onEvent }) {
+      capturedOnEvent = onEvent;
+      return () => {};
+    },
+  };
+
+  const renderStrict = (extraProps = {}) => {
+    hookCount = 0;
+    strictHost.reset();
+    const tree = NativeBottomPill({
+      React: countingReact,
+      jsx,
+      momentoOrigin: origin,
+      apiClient: fakeClient,
+      attentionStore,
+      widgetId: "native-pill-r1",
+      context: { chatKey: "hq0:inbox", threadId: "inbox", environmentId: "hq0", scope: "inbox" },
+      ...extraProps,
+    });
+    strictHost.flush();
+    return { tree, hooks: hookCount };
+  };
+
+  // Initial render: hidden (0 items)
+  const rHidden1 = renderStrict();
+  assert.equal(rHidden1.tree, null, "pill starts hidden with 0 items");
+  assert.ok(typeof capturedOnEvent === "function", "live SSE subscriber registered");
+
+  // 2. Real Momento SSE frame (kind + after.question_id, NO eventName) updates pill & sidebar attention immediately
+  capturedOnEvent({
+    kind: "question.opened",
+    project: "acme/widgets",
+    after: {
+      question_id: "moq-sse-1",
+      title: "Widgets deploy?",
+      thread_key: "hq0:inbox",
+    },
+  }, "evt-1", null);
+
+  const rVisible = renderStrict();
+  assert.notEqual(rVisible.tree, null, "pill becomes visible immediately on real Momento question.opened SSE");
+  assert.equal(
+    rVisible.hooks,
+    rHidden1.hooks,
+    `hook count MUST stay identical across hidden (${rHidden1.hooks}) -> visible (${rVisible.hooks})`,
+  );
+  assert.equal(
+    attentionStore.getSnapshot().some((e) => e.chatKey === "hq0:inbox" && e.project === "acme/widgets" && e.state === "needs_input"),
+    true,
+    "real Momento question.opened SSE updates sidebar attention immediately",
+  );
+
+  // 3. Multi-project same-thread (Inbox): open a second project on the same thread, then answer acme/widgets
+  capturedOnEvent({
+    kind: "question.opened",
+    project: "acme/other",
+    after: {
+      question_id: "moq-sse-2",
+      title: "Other repo?",
+      thread_key: "hq0:inbox",
+    },
+  }, "evt-2", null);
+  renderStrict();
+
+  capturedOnEvent({
+    kind: "question.answered",
+    project: "acme/widgets",
+    before: { question_id: "moq-sse-1", thread_key: "hq0:inbox", project: "acme/widgets" },
+    after: { question_id: "moq-sse-1", status: "answered" },
+  }, "evt-3", null);
+  renderStrict();
+
+  const afterWidgetAnswer = attentionStore.getSnapshot();
+  assert.equal(
+    afterWidgetAnswer.some((e) => e.project === "acme/widgets" && e.state === "needs_input"),
+    false,
+    "answering acme/widgets clears acme/widgets attention even while acme/other remains open on same thread",
+  );
+  assert.equal(
+    afterWidgetAnswer.some((e) => e.project === "acme/other" && e.state === "needs_input"),
+    true,
+    "acme/other remains badged on same thread",
+  );
+
+  // Answer remaining question -> transitions back to hidden with identical hook count
+  capturedOnEvent({
+    kind: "question.answered",
+    project: "acme/other",
+    before: { question_id: "moq-sse-2", thread_key: "hq0:inbox", project: "acme/other" },
+    after: { question_id: "moq-sse-2", status: "answered" },
+  }, "evt-4", null);
+  const rHidden2 = renderStrict();
+  assert.equal(rHidden2.tree, null, "pill hides again after last question answered");
+  assert.equal(rHidden2.hooks, rHidden1.hooks, "hook count stays identical on visible -> hidden");
+
+  strictHost.cleanup();
+
+  // 4. Array treeThreadKeys/activeTreeIssueIds from listPinnedFeed include child-task questions in parent thread
+  const treeHost = makeStatefulReact();
+  const childQuestion = {
+    id: "moq-child-1",
+    issue_id: "mo-child1",
+    title: "Child worker question",
+    status: "open",
+    thread_key: "hq0:child-1",
+    prompts: [{ id: "p-c1", prompt: "Proceed?", options: [{ id: "yes", label: "Yes" }], allow_free_text: true }],
+  };
+  const treeClient = {
+    async listQuestions() { return [childQuestion]; },
+    async loadPinnedFeedData() {
+      return {
+        project: "acme/widgets",
+        projectThreadLink: null,
+        hasCompleteCounts: true,
+        scopedItems: [],
+        activeTasks: [],
+        waitingTasks: [],
+        treeThreadKeys: ["hq0:child-1"],
+        activeTreeIssueIds: ["mo-child1"],
+      };
+    },
+    startLiveUpdates() { return () => {}; },
+  };
+  const renderTree = () => {
+    treeHost.reset();
+    const out = NativeBottomPill({
+      React: treeHost.React,
+      jsx,
+      momentoOrigin: origin,
+      apiClient: treeClient,
+      widgetId: "native-pill-tree",
+      context: { chatKey: "hq0:parent-1", threadId: "parent-1", environmentId: "hq0", projectKey: "acme/widgets", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+    });
+    treeHost.flush();
+    return out;
+  };
+  renderTree();
+  await new Promise((r) => setTimeout(r, 15));
+  const treeOut = renderTree();
+  assert.ok(
+    findOne(treeOut, (n) => n.props?.["data-t3-pill-question-id"] === "moq-child-1"),
+    "child question matched via array treeThreadKeys from listPinnedFeed",
+  );
+  treeHost.cleanup();
+
+  // 5. Voice store { phase: "recording" } keeps mic button active; { phase: "idle" } clears it
+  const voiceHost = makeStatefulReact();
+  let capturedVoiceOnState = null;
+  const fakeVoiceStore = {
+    requestNativeVoice({ onState }) {
+      if (typeof onState === "function") capturedVoiceOnState = onState;
+      return true;
+    },
+  };
+  const renderVoice = () => {
+    voiceHost.reset();
+    const out = NativeBottomPill({
+      React: voiceHost.React,
+      jsx,
+      momentoOrigin: origin,
+      apiClient: fakeClient,
+      voiceDockStore: fakeVoiceStore,
+      widgetId: "native-pill-voice",
+      context: { chatKey: "hq0:t-v", threadId: "t-v", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+      initialQuestions: [{
+        id: "moq-v1",
+        title: "Voice question",
+        status: "open",
+        thread_key: "hq0:t-v",
+        prompts: [{ id: "p-v1", prompt: "Say something", options: [], allow_free_text: true }],
+      }],
+      disableLiveUpdates: true,
+    });
+    voiceHost.flush();
+    return out;
+  };
+  let vTree = renderVoice();
+  const micBtn = findOne(vTree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic"] === "true");
+  assert.ok(micBtn, "voice mic button rendered");
+  micBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  vTree = renderVoice();
+  assert.ok(typeof capturedVoiceOnState === "function", "voice onState registered");
+
+  capturedVoiceOnState({ phase: "recording" });
+  vTree = renderVoice();
+  const micActive = findOne(vTree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic"] === "true");
+  assert.equal(micActive.props["aria-pressed"], "true", "phase: recording keeps mic button active");
+
+  capturedVoiceOnState({ phase: "idle" });
+  vTree = renderVoice();
+  const micIdle = findOne(vTree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic"] === "true");
+  assert.equal(micIdle.props["aria-pressed"], "false", "phase: idle clears mic button active state");
+  voiceHost.cleanup();
+});

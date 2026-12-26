@@ -1956,6 +1956,7 @@ export function resolveCurrentThreadRunning(threadShells, { chatKey = null, thre
 }
 
 const lastEmbedNeedsInputByKey = new Map();
+const MAX_EMBED_NEEDS_INPUT_ENTRIES = 256;
 
 export function handleEmbedWidgetMessage(event, {
   iframeWindow,
@@ -1998,7 +1999,12 @@ export function handleEmbedWidgetMessage(event, {
     if (typeof data.needsInputCount === "number" && Number.isFinite(data.needsInputCount)) {
       const stateKey = `${chatKey ?? ""}\0${widgetId ?? ""}`;
       const prevCount = lastEmbedNeedsInputByKey.get(stateKey);
+      lastEmbedNeedsInputByKey.delete(stateKey);
       lastEmbedNeedsInputByKey.set(stateKey, data.needsInputCount);
+      if (lastEmbedNeedsInputByKey.size > MAX_EMBED_NEEDS_INPUT_ENTRIES) {
+        const oldestKey = lastEmbedNeedsInputByKey.keys().next().value;
+        if (oldestKey !== undefined) lastEmbedNeedsInputByKey.delete(oldestKey);
+      }
       if (prevCount !== undefined && prevCount !== data.needsInputCount) {
         publishHostQuestionSync({
           kind: "state",

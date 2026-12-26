@@ -397,7 +397,7 @@ export function filterQuestionsByScope(questions, {
   // Thread scope (fail closed)
   const directThreads = collectThreadIdentifiers({ threadId, chatKey, environmentId });
   const descendantThreads = new Set();
-  if (Array.isArray(subtaskThreadKeys)) {
+  if (Array.isArray(subtaskThreadKeys) || subtaskThreadKeys instanceof Set) {
     for (const sub of subtaskThreadKeys) {
       if (typeof sub === "string" && sub.trim() && !directThreads.has(sub.trim())) {
         descendantThreads.add(sub.trim());
@@ -405,7 +405,7 @@ export function filterQuestionsByScope(questions, {
     }
   }
   const allowedIssues = new Set();
-  if (Array.isArray(issueIds)) {
+  if (Array.isArray(issueIds) || issueIds instanceof Set) {
     for (const id of issueIds) {
       if (typeof id === "string" && id.trim()) allowedIssues.add(id.trim());
     }
