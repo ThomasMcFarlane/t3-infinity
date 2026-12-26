@@ -6,11 +6,13 @@ import { fileURLToPath } from "node:url";
 
 import {
   buildApprovalAnswerBody,
+  buildPromptDraftPayload,
   buildStructuredAnswers,
   computeTaskDurationMs,
   createMomentoApiClient,
   filterIssuesByScope,
   filterQuestionsByScope,
+  hydrateDraftsFromQuestion,
   isApprovalQuestion,
   isMomentoBottomPillWidget,
   parseSseChunk,
@@ -4023,4 +4025,283 @@ test("NativeBottomPill voice stop works against real createVoiceDockStore and pr
 
   host.cleanup();
   rejectHost.cleanup();
+});
+
+test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize and filter drafts", () => {
+  const question = {
+    id: "moq-draft-1",
+    prompts: [
+      {
+        id: "p1",
+        prompt: "Pick one",
+        multi_select: false,
+        allow_free_text: true,
+        options: [
+          { id: "opt-a", label: "Alpha" },
+          { id: "opt-b", label: "Beta" },
+        ],
+      },
+      {
+        id: "p2",
+        prompt: "Pick many",
+        multi_select: true,
+        allow_free_text: false,
+        options: [
+          { id: "opt-x", label: "X" },
+          { id: "opt-y", label: "Y" },
+        ],
+      },
+    ],
+    draft_answers: {
+      p1: {
+        selected_option_ids: ["opt-a", "opt-b", "stale-opt"],
+        selected_labels: ["Alpha", "Beta"],
+        free_text: "hello world",
+      },
+      p2: {
+        selected_option_ids: ["opt-x", "opt-y", "opt-x", "unknown"],
+        free_text: "should be ignored",
+      },
+    },
+  };
+
+  const hydrated = hydrateDraftsFromQuestion(question);
+  assert.deepEqual(hydrated, {
+    p1: { selectedOptionIds: ["opt-a"], freeText: "hello world" },
+    p2: { selectedOptionIds: ["opt-x", "opt-y"], freeText: "" },
+  });
+
+  assert.deepEqual(buildPromptDraftPayload(question.prompts[0], hydrated.p1), {
+    selected_option_ids: ["opt-a"],
+    selected_labels: ["Alpha"],
+    free_text: "hello world",
+  });
+  assert.deepEqual(buildPromptDraftPayload(question.prompts[1], { selectedOptionIds: ["opt-y"], freeText: "ignored" }), {
+    selected_option_ids: ["opt-y"],
+    selected_labels: ["Y"],
+  });
+  assert.equal(buildPromptDraftPayload(question.prompts[0], { selectedOptionIds: [], freeText: "   " }), null);
+});
+
+test("mo-5kqpo9: saveQuestionDraft sends PUT with bearer auth, merge flag, and handles 409 cleanly", async () => {
+  const requests = [];
+  let nextStatus = 200;
+  let nextBody = {
+    id: "moq-draft-api",
+    draft_answers: {
+      p1: { selected_option_ids: ["opt-a"], selected_labels: ["Alpha"] },
+    },
+  };
+
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "motw_test_token", ttl_seconds: 3600 }),
+    fetchImpl: async (url, init) => {
+      requests.push({ url, init });
+      return new Response(JSON.stringify(nextBody), {
+        status: nextStatus,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  const saved = await client.saveQuestionDraft(
+    "moq-draft-api",
+    { p1: { selected_option_ids: ["opt-a"], selected_labels: ["Alpha"] } },
+    { merge: true },
+  );
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, "https://momento.example/api/v1/questions/moq-draft-api/draft");
+  assert.equal(requests[0].init.method, "PUT");
+  assert.equal(requests[0].init.headers.Authorization, "Bearer motw_test_token");
+  assert.deepEqual(JSON.parse(requests[0].init.body), {
+    draft_answers: {
+      p1: { selected_option_ids: ["opt-a"], selected_labels: ["Alpha"] },
+    },
+    merge: true,
+  });
+  assert.deepEqual(saved, nextBody);
+
+  // 409 Conflict (terminal question) resolves to null without throwing.
+  nextStatus = 409;
+  nextBody = { error: "Question is already answered." };
+  const terminalResult = await client.saveQuestionDraft("moq-draft-api", { p1: null }, { merge: true });
+  assert.equal(terminalResult, null);
+
+  // Non-409 failure throws with HTTP status attached.
+  nextStatus = 500;
+  nextBody = { error: "Internal server error" };
+  await assert.rejects(
+    () => client.saveQuestionDraft("moq-draft-api", { p1: null }, { merge: true }),
+    (err) => err.status === 500 && /Internal server error/.test(err.message),
+  );
+});
+
+test("mo-5kqpo9: NativeBottomPill hydrates Q1 draft on reload, persists option clicks, syncs SSE draft updates, and submits full answer", async () => {
+  const savedDraftCalls = [];
+  const answeredCalls = [];
+  let sseOnEvent = null;
+  let listCalls = 0;
+
+  const baseQuestion = {
+    id: "moq-multi-draft",
+    title: "Multi-step draft test",
+    status: "open",
+    thread_key: "hq0:t-draft",
+    prompts: [
+      {
+        id: "q1",
+        prompt: "First step",
+        multi_select: false,
+        allow_free_text: true,
+        options: [
+          { id: "q1-a", label: "Option A" },
+          { id: "q1-b", label: "Option B" },
+        ],
+      },
+      {
+        id: "q2",
+        prompt: "Second step",
+        multi_select: false,
+        allow_free_text: true,
+        options: [
+          { id: "q2-a", label: "Choice A" },
+          { id: "q2-b", label: "Choice B" },
+        ],
+      },
+    ],
+  };
+
+  let serverDraftAnswers = {
+    q1: {
+      selected_option_ids: ["q1-a"],
+      selected_labels: ["Option A"],
+      free_text: "persisted note",
+    },
+  };
+
+  const fakeClient = {
+    async listQuestionsForThread() {
+      listCalls += 1;
+      return [{
+        ...baseQuestion,
+        draft_answers: serverDraftAnswers,
+      }];
+    },
+    async listIssues() { return []; },
+    async saveQuestionDraft(id, draftAnswers, opts) {
+      savedDraftCalls.push({ id, draftAnswers, opts });
+      serverDraftAnswers = opts?.merge ? { ...serverDraftAnswers, ...draftAnswers } : draftAnswers;
+      return {
+        ...baseQuestion,
+        draft_answers: serverDraftAnswers,
+      };
+    },
+    async answerQuestion(id, body) {
+      answeredCalls.push({ id, body });
+      return { ok: true };
+    },
+    async dismissQuestion() { return { ok: true }; },
+    startLiveUpdates({ onEvent }) {
+      sseOnEvent = onEvent;
+      return () => {};
+    },
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example",
+      apiClient: fakeClient,
+      widgetId: "native-pill-draft-test",
+      context: { chatKey: "hq0:t-draft", threadId: "t-draft", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+    });
+    host.flush();
+    return out;
+  };
+
+  render();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(listCalls >= 1, "initial refresh loads questions from server");
+  let tree = render();
+
+  // Q1 should be hydrated from server draft_answers.
+  const q1OptA = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a");
+  assert.ok(q1OptA, "Q1 option A rendered");
+  assert.equal(q1OptA.props["aria-checked"], "true", "Q1 option A hydrated as checked");
+  const q1Ta = findOne(tree, (n) => n.type === "textarea");
+  assert.equal(q1Ta.props.value, "persisted note", "Q1 free text hydrated from server draft");
+
+  // Toggle Q1 option B -> should persist immediately via saveQuestionDraft with merge: true.
+  const q1OptB = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b");
+  q1OptB.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(savedDraftCalls.length, 1, "option click saves draft immediately");
+  assert.equal(savedDraftCalls[0].id, "moq-multi-draft");
+  assert.equal(savedDraftCalls[0].opts.merge, true);
+  assert.deepEqual(savedDraftCalls[0].draftAnswers, {
+    q1: {
+      selected_option_ids: ["q1-b"],
+      selected_labels: ["Option B"],
+      free_text: "persisted note",
+    },
+  });
+
+  // SSE question.draft_updated arrives from another tab: updates Q2 draft while preserving focused Q1 typing.
+  tree = render();
+  const activeTa = findOne(tree, (n) => n.type === "textarea");
+  activeTa.props.onFocus();
+  assert.equal(typeof sseOnEvent, "function", "SSE onEvent wired");
+  sseOnEvent({
+    kind: "question.draft_updated",
+    question_id: "moq-multi-draft",
+    draft_answers: {
+      q1: { selected_option_ids: ["q1-a"], selected_labels: ["Option A"], free_text: "remote overwrite" },
+      q2: { selected_option_ids: ["q2-b"], selected_labels: ["Choice B"], free_text: "from other tab" },
+    },
+  });
+  activeTa.props.onBlur();
+  tree = render();
+
+  // Q1 keeps local value (was focused when SSE arrived).
+  const q1OptBAfterSse = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b");
+  assert.equal(q1OptBAfterSse.props["aria-checked"], "true", "focused Q1 selection was not clobbered by SSE");
+  assert.equal(findOne(tree, (n) => n.type === "textarea").props.value, "persisted note", "focused Q1 text was not clobbered by SSE");
+
+  // Advance to Q2 -> should have remote SSE draft hydrated and submit full multi-question answer.
+  const nextBtn = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-action"] === "next-step");
+  assert.ok(nextBtn, "Next button rendered on Q1");
+  nextBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+
+  const q2OptB = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q2-b");
+  assert.ok(q2OptB, "Q2 option B rendered");
+  assert.equal(q2OptB.props["aria-checked"], "true", "Q2 option B hydrated via SSE draft_updated");
+  assert.equal(findOne(tree, (n) => n.type === "textarea").props.value, "from other tab", "Q2 text hydrated via SSE draft_updated");
+
+  // Submit full multi-question answer.
+  const form = findOne(tree, (n) => n.type === "form");
+  assert.ok(form, "question form rendered");
+  await form.props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(answeredCalls.length, 1, "answerQuestion called once");
+  assert.deepEqual(answeredCalls[0].body.answers, {
+    q1: {
+      selected_option_ids: ["q1-b"],
+      selected_labels: ["Option B"],
+      free_text: "persisted note",
+    },
+    q2: {
+      selected_option_ids: ["q2-b"],
+      selected_labels: ["Choice B"],
+      free_text: "from other tab",
+    },
+  });
+
+  host.cleanup();
 });
