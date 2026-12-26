@@ -46,6 +46,14 @@ const ALLOWED_ICON_MEDIA_TYPES = new Set([
   "image/avif",
 ]);
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif|svg\+xml|x-icon|vnd\.microsoft\.icon|avif);base64,[A-Za-z0-9+/=]+$/i;
+
+export const MAX_MEDIA_DATA_URI_BYTES = 256 * 1024;
+export const MAX_PROMPT_MEDIA_ITEMS = 8;
+export const MAX_QUESTION_MEDIA_ITEMS = 16;
+
+const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+const MOMENTO_ATTACHMENT_PATH_RE = /^\/api\/v1\/projects\/[^/?#\s]+\/[^/?#\s]+\/attachments\/[^/?#\s]+$/;
+const ASPECT_RATIO_RE = /^(\d{1,4}(?:\.\d{1,3})?)\s*\/\s*(\d{1,4}(?:\.\d{1,3})?)$/;
 const GENERIC_AGENT_SESSION_RE = /^momento[\s_-]+agent[\s_-]+session$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const OPAQUE_HEX_RE = /^[0-9a-f]{16,}$/i;
@@ -644,6 +652,162 @@ export function sanitizeProjectIconUrl(value, allowedOrigin = null) {
     }
   }
   return null;
+}
+
+/**
+ * Estimate decoded byte size of a base64 `data:` URI payload.
+ */
+function estimateBase64DecodedBytes(dataUri) {
+  const commaIdx = dataUri.indexOf(",");
+  if (commaIdx < 0) return Number.POSITIVE_INFINITY;
+  const payload = dataUri.slice(commaIdx + 1);
+  if (!payload) return 0;
+  let padding = 0;
+  if (payload.endsWith("==")) padding = 2;
+  else if (payload.endsWith("=")) padding = 1;
+  return Math.max(0, Math.floor((payload.length * 3) / 4) - padding);
+}
+
+/**
+ * Validate a CSS aspect ratio string like `"16/9"` or `"4 / 3"`.
+ * Returns a normalized `"w / h"` string or `null` if invalid or non-positive.
+ */
+export function sanitizeAspectRatio(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || hasControlOrBackslash(trimmed)) return null;
+  const match = ASPECT_RATIO_RE.exec(trimmed);
+  if (!match) return null;
+  const w = Number(match[1]);
+  const h = Number(match[2]);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
+  return `${match[1]} / ${match[2]}`;
+}
+
+/**
+ * Check whether a URL points to a same-origin Momento project attachment endpoint:
+ * `/api/v1/projects/{org}/{repo}/attachments/{attachment_id}`
+ * or `https://<momento-origin>/api/v1/projects/{org}/{repo}/attachments/{attachment_id}`.
+ */
+export function isMomentoAttachmentUrl(value, allowedOrigin = null) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed || hasControlOrBackslash(trimmed) || /\s/.test(trimmed)) return false;
+
+  if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//")) return false;
+    const pathOnly = trimmed.split("?")[0].split("#")[0];
+    return MOMENTO_ATTACHMENT_PATH_RE.test(pathOnly);
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (!allowedOrigin || (!lower.startsWith("https://") && !lower.startsWith("http://"))) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password) return false;
+    if (!matchesAllowedOrigin(parsed.origin, allowedOrigin)) return false;
+    return MOMENTO_ATTACHMENT_PATH_RE.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Strictly validate an inline media URL for Momento question prompts and option previews.
+ * - Accepts same-origin Momento project attachment URLs (relative or matching `allowedOrigin`).
+ * - When `allowDataImage` is true (images/posters only), also accepts raster base64
+ *   `data:image/{png,jpeg,webp,gif};base64,...` URIs up to 256 KiB decoded.
+ * - Rejects `javascript:`, `vbscript:`, `data:text/html`, `data:image/svg+xml`,
+ *   protocol-relative `//...`, credentialed URLs, and cross-origin URLs.
+ */
+export function sanitizeMediaUrl(value, { allowedOrigin = null, allowDataImage = false } = {}) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || hasControlOrBackslash(trimmed)) return null;
+
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("javascript:") || lower.startsWith("vbscript:") || lower.startsWith("blob:")) {
+    return null;
+  }
+
+  if (lower.startsWith("data:")) {
+    if (!allowDataImage) return null;
+    if (!SAFE_RASTER_DATA_IMAGE_RE.test(trimmed)) return null;
+    if (estimateBase64DecodedBytes(trimmed) > MAX_MEDIA_DATA_URI_BYTES) return null;
+    return trimmed;
+  }
+
+  if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//") || /\s/.test(trimmed)) return null;
+    const pathOnly = trimmed.split("?")[0].split("#")[0];
+    return MOMENTO_ATTACHMENT_PATH_RE.test(pathOnly) ? trimmed : null;
+  }
+
+  if (allowedOrigin && (lower.startsWith("https://") || lower.startsWith("http://"))) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.username || parsed.password) return null;
+      if (!matchesAllowedOrigin(parsed.origin, allowedOrigin)) return null;
+      if (!MOMENTO_ATTACHMENT_PATH_RE.test(parsed.pathname)) return null;
+      return parsed.href;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Collect unique authenticated Momento attachment URLs referenced by a question's
+ * prompt-level `media` arrays (max 8/prompt, 16/question) and option `preview` objects.
+ */
+export function collectAuthorizedMediaUrls(question, allowedOrigin = null) {
+  if (!question || typeof question !== "object") return [];
+  const prompts = Array.isArray(question.prompts) ? question.prompts : [];
+  const urls = [];
+  const seen = new Set();
+  const pushIfAuthed = (raw, allowDataImage) => {
+    const safe = sanitizeMediaUrl(raw, { allowedOrigin, allowDataImage });
+    if (!safe || safe.toLowerCase().startsWith("data:")) return;
+    if (seen.has(safe)) return;
+    seen.add(safe);
+    urls.push(safe);
+  };
+
+  let promptMediaCount = 0;
+  for (const prompt of prompts) {
+    if (!prompt || typeof prompt !== "object") continue;
+    if (Array.isArray(prompt.media) && promptMediaCount < MAX_QUESTION_MEDIA_ITEMS) {
+      const perPromptLimit = Math.min(MAX_PROMPT_MEDIA_ITEMS, MAX_QUESTION_MEDIA_ITEMS - promptMediaCount);
+      const slice = prompt.media.slice(0, perPromptLimit);
+      for (const item of slice) {
+        if (!item || typeof item !== "object") continue;
+        if (item.kind === "image") {
+          pushIfAuthed(item.url, true);
+          promptMediaCount += 1;
+        } else if (item.kind === "video") {
+          pushIfAuthed(item.url, false);
+          if (item.poster_url) pushIfAuthed(item.poster_url, true);
+          promptMediaCount += 1;
+        }
+        if (promptMediaCount >= MAX_QUESTION_MEDIA_ITEMS) break;
+      }
+    }
+    const options = Array.isArray(prompt.options) ? prompt.options : [];
+    for (const opt of options) {
+      const preview = opt?.preview;
+      if (!preview || typeof preview !== "object") continue;
+      if (preview.video_url) {
+        pushIfAuthed(preview.video_url, false);
+        if (preview.poster_url) pushIfAuthed(preview.poster_url, true);
+      } else if (preview.image_url) {
+        pushIfAuthed(preview.image_url, true);
+      }
+    }
+  }
+  return urls;
 }
 
 /**
@@ -1966,6 +2130,26 @@ export function createMomentoApiClient({
     return raceWithSignal(promise, signal);
   }
 
+  async function fetchAttachmentBlob(rawUrl, signal = undefined) {
+    // Strictly validate same-origin Momento attachment path before calling authedFetch
+    // so bearer tokens can never leak to cross-origin or unsafe URLs.
+    const safeUrl = sanitizeMediaUrl(rawUrl, { allowedOrigin: validOrigin, allowDataImage: false });
+    if (!safeUrl) return null;
+    try {
+      const response = await authedFetch(safeUrl, {
+        method: "GET",
+        accept: "image/*,video/*,*/*;q=0.5",
+        signal,
+      });
+      if (!response.ok || typeof response.blob !== "function") {
+        return null;
+      }
+      return await response.blob();
+    } catch {
+      return null;
+    }
+  }
+
   async function loadPinnedFeedData({
     scope = "thread",
     projectKey = null,
@@ -2286,6 +2470,7 @@ export function createMomentoApiClient({
     getOrchestratorStatus,
     listProjectLinks,
     fetchProjectIconDataUri,
+    fetchAttachmentBlob,
     loadPinnedFeedData,
     startLiveUpdates,
   };

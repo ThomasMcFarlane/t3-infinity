@@ -1207,6 +1207,8 @@ export function RightPanelSurfaceFrame({
     src: resolvedPanel.url,
     title: activePanel.title,
     sandbox: "allow-scripts allow-same-origin allow-forms allow-popups",
+    allow: "fullscreen",
+    allowFullScreen: true,
     style: {
       colorScheme: effectiveTheme,
       backgroundColor: "transparent",

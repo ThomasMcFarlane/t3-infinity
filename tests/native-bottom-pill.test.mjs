@@ -5,18 +5,23 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  MAX_MEDIA_DATA_URI_BYTES,
   buildApprovalAnswerBody,
   buildStructuredAnswers,
+  collectAuthorizedMediaUrls,
   computeTaskDurationMs,
   createMomentoApiClient,
   filterIssuesByScope,
   filterQuestionsByScope,
   isApprovalQuestion,
+  isMomentoAttachmentUrl,
   isMomentoBottomPillWidget,
   parseSseChunk,
   partitionScopedIssues,
   publishHostQuestionSync,
   resolveApprovalOptions,
+  sanitizeAspectRatio,
+  sanitizeMediaUrl,
   subscribeHostQuestionSync,
   validateMomentoOrigin,
   validateQuestionDrafts,
@@ -4023,4 +4028,188 @@ test("NativeBottomPill voice stop works against real createVoiceDockStore and pr
 
   host.cleanup();
   rejectHost.cleanup();
+});
+
+test("inline media URL validation enforces Momento attachment and raster data URI rules (mo-uecpqq)", () => {
+  const origin = "https://momento.example";
+  const relAtt = "/api/v1/projects/org/repo/attachments/att-123";
+  const absAtt = `${origin}/api/v1/projects/org/repo/attachments/att-123`;
+  const crossAtt = "https://evil.example/api/v1/projects/org/repo/attachments/att-123";
+  const smallPng = "data:image/png;base64,iVBORw0KGgo=";
+  const svgUri = "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=";
+  const htmlUri = "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==";
+  const oversizedB64 = `data:image/png;base64,${"A".repeat(Math.ceil((MAX_MEDIA_DATA_URI_BYTES + 16) * 4 / 3))}`;
+
+  assert.equal(isMomentoAttachmentUrl(relAtt, origin), true);
+  assert.equal(isMomentoAttachmentUrl(absAtt, origin), true);
+  assert.equal(isMomentoAttachmentUrl(crossAtt, origin), false);
+  assert.equal(isMomentoAttachmentUrl("/api/v1/other", origin), false);
+
+  assert.equal(sanitizeMediaUrl(relAtt, { allowedOrigin: origin, allowDataImage: true }), relAtt);
+  assert.equal(sanitizeMediaUrl(absAtt, { allowedOrigin: origin, allowDataImage: false }), absAtt);
+  assert.equal(sanitizeMediaUrl(smallPng, { allowedOrigin: origin, allowDataImage: true }), smallPng);
+  assert.equal(sanitizeMediaUrl(smallPng, { allowedOrigin: origin, allowDataImage: false }), null);
+
+  assert.equal(sanitizeMediaUrl(svgUri, { allowedOrigin: origin, allowDataImage: true }), null);
+  assert.equal(sanitizeMediaUrl(htmlUri, { allowedOrigin: origin, allowDataImage: true }), null);
+  assert.equal(sanitizeMediaUrl(oversizedB64, { allowedOrigin: origin, allowDataImage: true }), null);
+  assert.equal(sanitizeMediaUrl("javascript:alert(1)", { allowedOrigin: origin, allowDataImage: true }), null);
+  assert.equal(sanitizeMediaUrl("vbscript:msgbox(1)", { allowedOrigin: origin, allowDataImage: true }), null);
+  assert.equal(sanitizeMediaUrl(crossAtt, { allowedOrigin: origin, allowDataImage: true }), null);
+
+  assert.equal(sanitizeAspectRatio("16/9"), "16 / 9");
+  assert.equal(sanitizeAspectRatio("4 / 3"), "4 / 3");
+  assert.equal(sanitizeAspectRatio("0/9"), null);
+  assert.equal(sanitizeAspectRatio("16/9; color:red"), null);
+});
+
+test("NativeBottomPill renders inline prompt image, playable video, and option video preview with blob cleanup (mo-uecpqq)", async () => {
+  const origin = "https://momento.example";
+  const imgAtt = "/api/v1/projects/org/repo/attachments/img-1";
+  const vidAtt = `${origin}/api/v1/projects/org/repo/attachments/vid-1`;
+  const optVidAtt = "/api/v1/projects/org/repo/attachments/opt-vid-1";
+  const posterUri = "data:image/png;base64,iVBORw0KGgo=";
+  const crossOrigin = "https://evil.example/api/v1/projects/org/repo/attachments/secret";
+
+  const created = [];
+  const revoked = [];
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = (blob) => {
+    const u = `blob:test/${created.length + 1}`;
+    created.push({ u, blob });
+    return u;
+  };
+  URL.revokeObjectURL = (u) => {
+    revoked.push(u);
+  };
+
+  try {
+    const fetchedUrls = [];
+    const fakeClient = {
+      origin,
+      async fetchAttachmentBlob(url) {
+        fetchedUrls.push(url);
+        return new Blob(["media-bytes"], { type: "application/octet-stream" });
+      },
+      async loadPinnedFeedData() { return { questions: [], issues: [], projects: [] }; },
+      startLiveUpdates() { return () => {}; },
+    };
+
+    const collected = collectAuthorizedMediaUrls({
+      prompts: [{
+        id: "p1",
+        media: [
+          { kind: "image", url: imgAtt, alt: "Chart", caption: "Before" },
+          { kind: "video", url: vidAtt, poster_url: posterUri, caption: "Demo clip", aspect_ratio: "16/9" },
+          { kind: "image", url: crossOrigin },
+          { kind: "image", url: "javascript:alert(1)" },
+        ],
+        options: [{
+          id: "o1",
+          label: "Option A",
+          preview: { video_url: optVidAtt, poster_url: posterUri, caption: "Hover clip" },
+        }],
+      }],
+    }, origin);
+    assert.deepEqual(collected, [imgAtt, vidAtt, optVidAtt]);
+
+    const host = makeStatefulReact();
+    const chatKey = "hq0:t-media";
+    const question = {
+      id: "moq-media-1",
+      title: "Review clip",
+      status: "open",
+      thread_key: chatKey,
+      prompts: [{
+        id: "p-media-1",
+        prompt: "Does the animation look right?",
+        options: [
+          {
+            id: "opt-yes",
+            label: "Yes",
+            preview: { video_url: optVidAtt, poster_url: posterUri, caption: "Option preview" },
+          },
+          { id: "opt-no", label: "No" },
+        ],
+        media: [
+          { kind: "image", url: imgAtt, alt: "Frame 1", caption: "Snapshot" },
+          { kind: "video", url: vidAtt, poster_url: posterUri, caption: "Walkthrough", aspect_ratio: "16/9" },
+          { kind: "image", url: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", alt: "Blocked SVG" },
+        ],
+      }],
+    };
+
+    const renderPill = (questions = [question]) => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: fakeClient,
+        widgetId: "native-pill-media-test",
+        context: { chatKey, threadId: "t-media", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+        initialQuestions: questions,
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    renderPill();
+    await new Promise((r) => setTimeout(r, 20));
+    const tree = renderPill();
+
+    assert.deepEqual(fetchedUrls.sort(), [imgAtt, optVidAtt, vidAtt].sort());
+    assert.equal(created.length, 3);
+
+    const imgNode = findOne(tree, (n) => n.type === "img" && n.props?.className === "ast-qmedia-img");
+    assert.ok(imgNode, "prompt image should render");
+    assert.equal(imgNode.props.alt, "Frame 1");
+    assert.equal(imgNode.props.loading, "lazy");
+    assert.match(imgNode.props.src, /^blob:test\//);
+
+    const vidNode = findOne(tree, (n) => n.type === "video" && n.props?.className === "ast-qmedia-video");
+    assert.ok(vidNode, "prompt video should render");
+    assert.equal(vidNode.props.controls, true);
+    assert.equal(vidNode.props.playsInline, true);
+    assert.equal(vidNode.props.preload, "metadata");
+    assert.equal(vidNode.props.poster, posterUri);
+    assert.equal(vidNode.props.style?.aspectRatio, "16 / 9");
+    assert.match(vidNode.props.src, /^blob:test\//);
+
+    const optVidNode = findOne(tree, (n) => n.type === "video" && n.props?.className === "ast-qopt-preview-video");
+    assert.ok(optVidNode, "option preview video should render");
+    assert.equal(optVidNode.props.controls, true);
+    assert.equal(optVidNode.props.playsInline, true);
+    assert.equal(optVidNode.props.preload, "metadata");
+    assert.match(optVidNode.props.src, /^blob:test\//);
+
+    const captions = findNodes(tree, (n) => n.type === "figcaption").map((n) => n.props.children);
+    assert.deepEqual(captions, ["Snapshot", "Walkthrough"]);
+
+    // Unmount must revoke every created object URL
+    host.cleanup();
+    assert.equal(revoked.length, 3);
+    assert.deepEqual(revoked.sort(), created.map((c) => c.u).sort());
+  } finally {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  }
+});
+
+test("fetchAttachmentBlob refuses cross-origin URLs without calling fetch (mo-uecpqq)", async () => {
+  let fetchCalled = 0;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    fetchImpl: async () => {
+      fetchCalled += 1;
+      return new Response("ok", { status: 200 });
+    },
+  });
+  const res = await client.fetchAttachmentBlob("https://evil.example/api/v1/projects/o/r/attachments/1");
+  assert.equal(res, null);
+  assert.equal(fetchCalled, 0);
 });
