@@ -2195,6 +2195,26 @@
 
 .t3-native-bottom-pill .ast-ring.is-paused .ast-ring-arc {
   display: none;
+  animation: none;
+}
+
+/* Static (non-spinning) ring for fleet-active state when current thread is idle */
+.t3-native-bottom-pill .ast-ring.is-static .ast-ring-track {
+  stroke: var(--ast-hair-strong);
+}
+
+.t3-native-bottom-pill .ast-ring.is-static .ast-ring-arc {
+  display: none;
+  animation: none;
+}
+
+.t3-native-bottom-pill .ast-tab.is-own.is-fleet-static {
+  color: var(--ast-muted);
+}
+
+.t3-native-bottom-pill .ast-tab.is-own.is-fleet-static b {
+  color: var(--ast-text);
+  font-variant-numeric: tabular-nums;
 }
 
 .t3-native-bottom-pill .ast-ring-mark {

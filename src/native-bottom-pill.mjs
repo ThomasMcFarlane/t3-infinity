@@ -20,6 +20,7 @@ import {
   RUNNING_TASK_STATUSES,
   buildApprovalAnswerBody,
   buildStructuredAnswers,
+  collectThreadIdentifiers,
   computeTaskDurationMs,
   createMomentoApiClient,
   extractHostChatKey,
@@ -30,11 +31,13 @@ import {
   isApprovalQuestion,
   isOpaqueThreadId,
   partitionScopedIssues,
+  publishHostQuestionSync,
   resolveAgentDisplayLabel,
   resolveApprovalOptions,
   resolveContextProjectIconUrl,
   resolveDurationControlSpec,
   sanitizeProjectIconUrl,
+  subscribeHostQuestionSync,
   validateQuestionDrafts,
 } from "./momento-api-client.mjs";
 import {
@@ -48,6 +51,11 @@ import {
 import {
   getVoiceDockStore,
 } from "./voice-dock.mjs";
+import {
+  WIDGET_PROTOCOL,
+  getHostThreadIdResolver,
+  getWidgetAttentionStore,
+} from "./widget-attention.mjs";
 
 export { DEFAULT_DURATION_STOPS_SECS, resolveDurationControlSpec };
 
@@ -1038,9 +1046,14 @@ function renderT3Icon(jsx, key = "t3-ico") {
   }, key);
 }
 
-function renderActiveAgentRing(jsx, { model, provider, paused = false } = {}, key = "ring") {
+function renderActiveAgentRing(jsx, { model, provider, paused = false, staticFleet = false } = {}, key = "ring") {
+  const ringClass = staticFleet
+    ? "ast-ring is-static"
+    : paused
+      ? "ast-ring is-paused"
+      : "ast-ring";
   return jsx("span", {
-    className: paused ? "ast-ring is-paused" : "ast-ring",
+    className: ringClass,
     "aria-hidden": "true",
     children: [
       jsx("svg", {
@@ -1050,16 +1063,18 @@ function renderActiveAgentRing(jsx, { model, provider, paused = false } = {}, ke
         height: "22",
         children: [
           jsx("circle", { className: "ast-ring-track", cx: "11", cy: "11", r: "10", fill: "none", strokeWidth: "1.5" }, "tr"),
-          jsx("circle", {
-            className: "ast-ring-arc",
-            cx: "11",
-            cy: "11",
-            r: "10",
-            fill: "none",
-            strokeWidth: "1.5",
-            strokeLinecap: "round",
-            strokeDasharray: "16 48",
-          }, "arc"),
+          ...(!staticFleet && !paused
+            ? [jsx("circle", {
+              className: "ast-ring-arc",
+              cx: "11",
+              cy: "11",
+              r: "10",
+              fill: "none",
+              strokeWidth: "1.5",
+              strokeLinecap: "round",
+              strokeDasharray: "16 48",
+            }, "arc")]
+            : []),
         ],
       }, "svg"),
       jsx("span", {
@@ -1166,12 +1181,13 @@ function renderMicIcon(jsx, key = "mic-ico") {
 function renderProjectIcon(jsx, {
   projectKey,
   iconUrl = null,
+  allowedIconOrigins = null,
   onIconError = null,
   size = "xs",
   className = "ast-project-icon",
 } = {}, key = "proj-ico") {
   const cleanKey = typeof projectKey === "string" ? projectKey.trim() : "";
-  const safeUrl = sanitizeProjectIconUrl(iconUrl);
+  const safeUrl = sanitizeProjectIconUrl(iconUrl, allowedIconOrigins);
   const shortName = formatShortProject(cleanKey) || cleanKey;
   const hue = deterministicHue(`project:${cleanKey}`);
   return jsx("span", {
@@ -1193,6 +1209,7 @@ function renderMetaProjectLine(jsx, {
   projectKey,
   projectName = null,
   iconUrl = null,
+  allowedIconOrigins = null,
   onIconError = null,
   threadTitle = null,
   extraMeta = null,
@@ -1232,7 +1249,7 @@ function renderMetaProjectLine(jsx, {
         ? [jsx("span", {
           className: "ast-meta-project",
           children: [
-            renderProjectIcon(jsx, { projectKey: cleanProject ?? fullProjectLabel ?? "", iconUrl, onIconError }, "pico"),
+            renderProjectIcon(jsx, { projectKey: cleanProject ?? fullProjectLabel ?? "", iconUrl, allowedIconOrigins, onIconError }, "pico"),
             ...(projectLabelContent
               ? [jsx("span", { className: "ast-meta-project-name", title: projectTooltip, children: projectLabelContent }, "pname")]
               : []),
@@ -1595,28 +1612,12 @@ function extractApprovalDetails(approval, askedBy = null) {
   return rows;
 }
 
-function extractHostApprovalDetails(approval) {
-  if (!approval || typeof approval !== "object") return EMPTY_LIST;
-  const rows = [];
-  const pushRow = (label, value, mono = false) => {
-    const formatted = formatApprovalFieldValue(value);
-    if (formatted) rows.push({ label, value: formatted, ...(mono ? { mono: true } : {}) });
-  };
-  if (approval.appName && approval.appName !== approval.title) {
-    pushRow("App", approval.appName);
-  }
-  if (approval.fullAccessOverride) {
-    pushRow("Access", "Full-access override");
-  }
-  return rows;
-}
-
 const DEFAULT_HOST_DECISION_META = Object.freeze({
-  accept: { label: "Approve", variant: "primary", order: 0 },
-  acceptForSession: { label: "This session", variant: "secondary", order: 1 },
-  acceptAlways: { label: "Always", variant: "secondary", order: 2 },
-  decline: { label: "Deny", variant: "danger", order: 3 },
-  cancel: { label: "Cancel", variant: "danger", order: 4 },
+  cancel: { label: "Cancel", busyLabel: "Cancelling...", variant: "danger", order: 0 },
+  decline: { label: "Deny", busyLabel: "Denying...", variant: "danger", order: 1 },
+  acceptForSession: { label: "Always allow", busyLabel: "Allowing...", variant: "secondary", order: 2 },
+  acceptAlways: { label: "Always allow (global)", busyLabel: "Allowing...", variant: "secondary", order: 3 },
+  accept: { label: "Approve", busyLabel: "Approving...", variant: "primary", order: 4 },
 });
 
 function resolveHostApprovalActions(item) {
@@ -1625,11 +1626,16 @@ function resolveHostApprovalActions(item) {
       .filter((opt) => opt && typeof opt.decision === "string" && opt.decision.trim())
       .map((opt) => {
         const decision = opt.decision.trim();
-        const meta = DEFAULT_HOST_DECISION_META[decision] ?? { label: decision, variant: "secondary", order: 9 };
+        const meta = DEFAULT_HOST_DECISION_META[decision] ?? {
+          label: decision,
+          busyLabel: "Submitting...",
+          variant: "secondary",
+          order: 9,
+        };
         const label = typeof opt.label === "string" && opt.label.trim() ? opt.label.trim() : meta.label;
         const scope = typeof opt.scope === "string" && opt.scope.trim() ? opt.scope.trim() : null;
         const warning = typeof opt.warning === "string" && opt.warning.trim() ? opt.warning.trim() : null;
-        return { decision, label, variant: meta.variant, order: meta.order, scope, warning };
+        return { decision, label, busyLabel: meta.busyLabel, variant: meta.variant, order: meta.order, scope, warning };
       })
     : [];
 
@@ -1639,7 +1645,7 @@ function resolveHostApprovalActions(item) {
 
   const rawDecisions = Array.isArray(item?.decisions) && item.decisions.length > 0
     ? item.decisions
-    : ["accept", ...(item?.allowSession ? ["acceptForSession"] : []), "decline"];
+    : ["decline", ...(item?.allowSession ? ["acceptForSession"] : []), "accept"];
 
   const seen = new Set();
   const resolved = [];
@@ -1648,19 +1654,32 @@ function resolveHostApprovalActions(item) {
     const decision = raw.trim();
     if (!decision || seen.has(decision)) continue;
     seen.add(decision);
-    const meta = DEFAULT_HOST_DECISION_META[decision] ?? { label: decision, variant: "secondary", order: 9 };
-    resolved.push({ decision, label: meta.label, variant: meta.variant, order: meta.order, scope: null, warning: null });
+    const meta = DEFAULT_HOST_DECISION_META[decision] ?? {
+      label: decision,
+      busyLabel: "Submitting...",
+      variant: "secondary",
+      order: 9,
+    };
+    resolved.push({
+      decision,
+      label: meta.label,
+      busyLabel: meta.busyLabel,
+      variant: meta.variant,
+      order: meta.order,
+      scope: null,
+      warning: null,
+    });
   }
   return resolved.sort((a, b) => a.order - b.order);
 }
 
-function formatHostApprovalKindBadge(requestKind) {
+function formatHostApprovalKindTitle(requestKind) {
   const labels = {
-    command: "Command Approval",
-    "file-change": "File Approval",
-    "file-read": "Read Approval",
-    permission: "Permission Approval",
-    "mcp-elicitation": "App Approval",
+    command: "Command approval",
+    "file-change": "File change approval",
+    "file-read": "File read approval",
+    permission: "Permission approval",
+    "mcp-elicitation": "App approval",
   };
   return labels[requestKind] ?? "Host approval";
 }
@@ -1965,6 +1984,202 @@ function stopEvent(event) {
 /**
  * Pure helper to compute the next default tab when expanding or when counts change.
  */
+/**
+ * Check whether an active Momento task directly belongs to the current thread.
+ * Used to ensure the bottom pill spinner only spins when THIS thread is active.
+ */
+export function doesTaskMatchThread(task, { threadId = null, chatKey = null, environmentId = null } = {}) {
+  if (!task || typeof task !== "object") return false;
+  const directThreads = collectThreadIdentifiers({ threadId, chatKey, environmentId });
+  if (directThreads.size === 0) return false;
+  const rawFields = [
+    task.chat_key,
+    task.chatKey,
+    task.thread_key,
+    task.threadKey,
+    task.thread_id,
+    task.threadId,
+    task.agentSessionId,
+    task.agent_session_id,
+    task.lease_thread_link,
+    task.leaseThreadLink,
+    task.thread_link,
+    task.threadLink,
+  ];
+  for (const raw of rawFields) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (directThreads.has(trimmed)) return true;
+    const extracted = extractHostChatKey({ thread_link: trimmed, thread_key: trimmed });
+    if (extracted && directThreads.has(extracted)) return true;
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
+      const bare = trimmed.slice(colonIdx + 1);
+      if (directThreads.has(bare)) return true;
+    }
+    const threadPathMatch = trimmed.match(/\/threads\/([^/?#]+)/);
+    if (threadPathMatch && directThreads.has(decodeURIComponent(threadPathMatch[1]))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Enrich host approval items with project icon, project name, and human thread title
+ * from host context (`threadProjectMeta`, `threadTitles`, `projectIcons`), matching
+ * `enrichHostApprovalsWithContext` so NativeBottomPill matches Momento's HostApprovalCard 1:1.
+ */
+export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconOrigins = null) {
+  if (!Array.isArray(approvals) || approvals.length === 0) return EMPTY_LIST;
+  const threadTitles = context?.threadTitles && typeof context.threadTitles === "object" ? context.threadTitles : null;
+  const projectIcons = context?.projectIcons && typeof context.projectIcons === "object" ? context.projectIcons : null;
+  const threadProjectMeta = context?.threadProjectMeta instanceof Map ? context.threadProjectMeta : null;
+  const activeChatKey = typeof context?.chatKey === "string" && context.chatKey.trim() ? context.chatKey.trim() : null;
+  const activeThreadId = typeof context?.threadId === "string" && context.threadId.trim() ? context.threadId.trim() : null;
+  const activeThreadTitle = typeof context?.threadTitle === "string" && context.threadTitle.trim() && !isOpaqueThreadId(context.threadTitle)
+    ? context.threadTitle.trim()
+    : null;
+  const activeProjectKey = typeof context?.projectKey === "string" && context.projectKey.trim()
+    ? context.projectKey.trim()
+    : null;
+  const activeProjectName = typeof context?.projectName === "string" && context.projectName.trim()
+    ? context.projectName.trim()
+    : null;
+  const activeProjectIconUrl = sanitizeProjectIconUrl(context?.projectIconUrl, allowedIconOrigins);
+
+  const lookupMapIcon = (key) => {
+    if (!key || !projectIcons) return null;
+    const direct = sanitizeProjectIconUrl(projectIcons[key], allowedIconOrigins);
+    if (direct) return direct;
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(projectIcons)) {
+      if (k.toLowerCase() === lower) {
+        const safe = sanitizeProjectIconUrl(v, allowedIconOrigins);
+        if (safe) return safe;
+      }
+    }
+    const short = formatShortProject(key);
+    if (short && short.toLowerCase() !== lower) {
+      for (const [k, v] of Object.entries(projectIcons)) {
+        if (k.toLowerCase() === short.toLowerCase()) {
+          const safe = sanitizeProjectIconUrl(v, allowedIconOrigins);
+          if (safe) return safe;
+        }
+      }
+    }
+    return null;
+  };
+
+  const cleanTitle = (value) => {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    if (!trimmed || isOpaqueThreadId(trimmed)) return null;
+    return trimmed;
+  };
+
+  return approvals.map((item) => {
+    if (!item || typeof item !== "object") return item;
+    const itemChatKey = typeof item.chatKey === "string" && item.chatKey.trim() ? item.chatKey.trim() : null;
+    const itemThreadId = typeof item.threadId === "string" && item.threadId.trim() ? item.threadId.trim() : null;
+    const isSameChat = Boolean(
+      (activeChatKey && itemChatKey && itemChatKey === activeChatKey)
+      || (!itemChatKey && activeThreadId && itemThreadId && itemThreadId === activeThreadId)
+      || (!itemChatKey && !itemThreadId),
+    );
+
+    const threadProj =
+      (itemChatKey ? threadProjectMeta?.get(itemChatKey) : null)
+      ?? (itemThreadId ? threadProjectMeta?.get(itemThreadId) : null)
+      ?? null;
+
+    const resolvedTitle =
+      cleanTitle(item.threadTitle)
+      ?? (itemChatKey && threadTitles ? cleanTitle(threadTitles[itemChatKey]) : null)
+      ?? (itemThreadId && threadTitles ? cleanTitle(threadTitles[itemThreadId]) : null)
+      ?? (isSameChat ? activeThreadTitle : null);
+
+    const resolvedProjectKey =
+      (typeof item.projectKey === "string" && item.projectKey.trim() ? item.projectKey.trim() : null)
+      ?? threadProj?.projectKey
+      ?? (isSameChat ? activeProjectKey : null);
+
+    const resolvedProjectName =
+      (typeof item.projectName === "string" && item.projectName.trim() ? item.projectName.trim() : null)
+      ?? threadProj?.projectName
+      ?? (isSameChat ? activeProjectName : null);
+
+    const resolvedProjectIconUrl =
+      sanitizeProjectIconUrl(item.projectIconUrl, allowedIconOrigins)
+      ?? sanitizeProjectIconUrl(threadProj?.projectIconUrl, allowedIconOrigins)
+      ?? lookupMapIcon(resolvedProjectKey)
+      ?? lookupMapIcon(resolvedProjectName)
+      ?? (isSameChat ? activeProjectIconUrl : null);
+
+    return {
+      ...item,
+      threadTitle: resolvedTitle,
+      projectKey: resolvedProjectKey,
+      projectName: resolvedProjectName,
+      projectIconUrl: resolvedProjectIconUrl,
+      _isSameChat: isSameChat,
+    };
+  });
+}
+
+function resolveQuestionAttentionTargetFields(question) {
+  if (!question || typeof question !== "object") return null;
+  const target = resolveQuestionThreadTarget(question);
+  const project = typeof question.project === "string" && question.project.trim()
+    ? question.project.trim()
+    : null;
+  if (!target && !project) return null;
+  const fields = {};
+  if (target?.chatKey) fields.chatKey = target.chatKey;
+  if (target?.threadKey) fields.threadKey = target.threadKey;
+  if (target?.href) fields.href = target.href;
+  if (project) fields.project = project;
+  return fields;
+}
+
+function questionAttentionGroupKey(fields) {
+  if (!fields) return null;
+  if (fields.chatKey) return `chat:${fields.chatKey}`;
+  if (fields.threadKey) return `thread:${fields.threadKey}`;
+  if (fields.href) return `href:${fields.href}`;
+  if (fields.project) return `project:${fields.project.toLowerCase()}`;
+  return null;
+}
+
+/**
+ * Group open questions into `t3:widget_attention` items matching Momento's `buildAttentionItems`.
+ */
+export function buildQuestionAttentionItems(questions) {
+  if (!Array.isArray(questions) || questions.length === 0) return [];
+  const groups = new Map();
+  for (const question of questions) {
+    if (!question || typeof question !== "object") continue;
+    if (question.status && question.status !== "open") continue;
+    const fields = resolveQuestionAttentionTargetFields(question);
+    const gKey = questionAttentionGroupKey(fields);
+    if (!gKey) continue;
+    const existing = groups.get(gKey);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      const title = typeof question.title === "string" && question.title.trim() ? question.title.trim() : null;
+      groups.set(gKey, {
+        ...fields,
+        state: "needs_input",
+        count: 1,
+        ...(title ? { label: title } : {}),
+      });
+    }
+  }
+  return [...groups.values()];
+}
+
 export function selectDefaultPillTab({
   currentTab = null,
   approvalCount = 0,
@@ -1998,6 +2213,8 @@ export function NativeBottomPill({
   apiClient: explicitClient = null,
   hostApprovalsStore = getHostApprovalsStore(),
   voiceDockStore: explicitVoiceDockStore = null,
+  attentionStore: explicitAttentionStore = null,
+  resolveThreadId = undefined,
   rightPanelBridge: explicitRightPanelBridge = null,
   onOpenRightPanel = null,
   onApprovalDecision = null,
@@ -2025,7 +2242,27 @@ export function NativeBottomPill({
   const threadTitles = context.threadTitles ?? {};
 
   const effectiveVoiceDockStore = explicitVoiceDockStore ?? getVoiceDockStore();
+  const effectiveAttentionStore = explicitAttentionStore ?? getWidgetAttentionStore();
   const effectiveRightPanelBridge = explicitRightPanelBridge ?? getHostRightPanelBridge();
+
+  const hostOrigin = typeof globalThis.window?.location?.origin === "string"
+    && globalThis.window.location.origin !== "null"
+    ? globalThis.window.location.origin
+    : null;
+  const allowedIconOrigins = useMemoHook(() => {
+    const origins = [];
+    if (typeof momentoOrigin === "string" && momentoOrigin.trim()) {
+      try {
+        origins.push(new URL(momentoOrigin).origin);
+      } catch {
+        // Ignore malformed momentoOrigin.
+      }
+    }
+    if (hostOrigin && !origins.includes(hostOrigin)) {
+      origins.push(hostOrigin);
+    }
+    return origins.length > 0 ? origins : null;
+  }, [momentoOrigin, hostOrigin]);
 
   const client = useMemoHook(() => {
     if (explicitClient) return explicitClient;
@@ -2075,6 +2312,7 @@ export function NativeBottomPill({
   const [durationInputById, setDurationInputById] = useState(() => ({}));
   const [durationErrorById, setDurationErrorById] = useState(() => ({}));
   const [submittingById, setSubmittingById] = useState(() => ({}));
+  const [submittingHostDecisionById, setSubmittingHostDecisionById] = useState(() => ({}));
   const [errorMessage, setErrorMessage] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [retrying, setRetrying] = useState(false);
@@ -2114,8 +2352,8 @@ export function NativeBottomPill({
     const serverIcon = cleanKey
       ? (serverProjectIcons[cleanKey] ?? serverProjectIcons[formatProjectShortName(cleanKey) ?? ""] ?? null)
       : null;
-    return resolveContextProjectIconUrl(cleanKey, context, serverIcon, momentoOrigin);
-  }, [context, serverProjectIcons, momentoOrigin]);
+    return resolveContextProjectIconUrl(cleanKey, context, serverIcon, allowedIconOrigins);
+  }, [context, serverProjectIcons, allowedIconOrigins]);
 
   const resolveProjectIconUrl = useCallback((projKey) => {
     const rawUrl = resolveRawProjectIconUrl(projKey);
@@ -2135,6 +2373,10 @@ export function NativeBottomPill({
   // Synchronous in-flight submission guard so rapid double-clicks or Enter+click
   // can NEVER fire duplicate POST /api/v1/questions/{id}/answer requests.
   const inFlightSubmitIdsRef = useRef(new Set());
+  const rawQuestionsRef = useRef(rawQuestions);
+  rawQuestionsRef.current = rawQuestions;
+  const instanceIdRef = useRef(`native-pill:${widgetId}:${Math.random().toString(36).slice(2, 10)}`);
+  const selfUpdatingAttentionRef = useRef(false);
   const refreshSeqRef = useRef(0);
   const lastAppliedSeqRef = useRef(0);
   const lastSettledSeqRef = useRef(0);
@@ -2288,6 +2530,82 @@ export function NativeBottomPill({
     };
   }, [hostApprovalsStore, chatKey]);
 
+  const publishAttentionPatch = useCallback((items) => {
+    if (!effectiveAttentionStore || !Array.isArray(items) || items.length === 0) return;
+    const message = {
+      protocol: WIDGET_PROTOCOL,
+      type: "t3:widget_attention",
+      mode: "patch",
+      items,
+    };
+    const resolver = resolveThreadId ?? getHostThreadIdResolver();
+    selfUpdatingAttentionRef.current = true;
+    try {
+      if (typeof effectiveAttentionStore.patchTargetAcrossSources === "function") {
+        effectiveAttentionStore.patchTargetAcrossSources(message, {
+          defaultChatKey: chatKey,
+          resolveThreadId: resolver,
+          fallbackSourceId: widgetId,
+        });
+      } else if (typeof effectiveAttentionStore.applyMessage === "function") {
+        effectiveAttentionStore.applyMessage(widgetId, message, {
+          defaultChatKey: chatKey,
+          resolveThreadId: resolver,
+        });
+      }
+    } finally {
+      selfUpdatingAttentionRef.current = false;
+    }
+  }, [effectiveAttentionStore, resolveThreadId, chatKey, widgetId]);
+
+  const syncQuestionRemovalToAttention = useCallback((removedQuestion, remainingQuestions) => {
+    const targetFields = resolveQuestionAttentionTargetFields(removedQuestion);
+    const targetKey = questionAttentionGroupKey(targetFields);
+    if (!targetKey) return;
+    const remainingForTarget = (Array.isArray(remainingQuestions) ? remainingQuestions : EMPTY_LIST).filter((q) => {
+      if (!q || (q.status && q.status !== "open")) return false;
+      const fields = resolveQuestionAttentionTargetFields(q);
+      return questionAttentionGroupKey(fields) === targetKey;
+    });
+    if (remainingForTarget.length > 0) {
+      const firstTitle = typeof remainingForTarget[0]?.title === "string" && remainingForTarget[0].title.trim()
+        ? remainingForTarget[0].title.trim()
+        : null;
+      publishAttentionPatch([{
+        ...targetFields,
+        state: "needs_input",
+        count: remainingForTarget.length,
+        ...(firstTitle ? { label: firstTitle } : {}),
+      }]);
+    } else {
+      publishAttentionPatch([{
+        ...targetFields,
+        state: "none",
+      }]);
+    }
+  }, [publishAttentionPatch]);
+
+  const syncQuestionOpenedToAttention = useCallback((openedQuestion, currentQuestions) => {
+    const targetFields = resolveQuestionAttentionTargetFields(openedQuestion);
+    const targetKey = questionAttentionGroupKey(targetFields);
+    if (!targetKey) return;
+    const matching = (Array.isArray(currentQuestions) ? currentQuestions : EMPTY_LIST).filter((q) => {
+      if (!q || (q.status && q.status !== "open")) return false;
+      const fields = resolveQuestionAttentionTargetFields(q);
+      return questionAttentionGroupKey(fields) === targetKey;
+    });
+    const count = Math.max(1, matching.length);
+    const firstTitle = typeof openedQuestion?.title === "string" && openedQuestion.title.trim()
+      ? openedQuestion.title.trim()
+      : (typeof matching[0]?.title === "string" && matching[0].title.trim() ? matching[0].title.trim() : null);
+    publishAttentionPatch([{
+      ...targetFields,
+      state: "needs_input",
+      count,
+      ...(firstTitle ? { label: firstTitle } : {}),
+    }]);
+  }, [publishAttentionPatch]);
+
   const subscribeApprovals = useCallback(
     (listener) => (hostApprovalsStore?.subscribeApprovals ? hostApprovalsStore.subscribeApprovals(listener) : () => {}),
     [hostApprovalsStore],
@@ -2305,6 +2623,10 @@ export function NativeBottomPill({
     return next;
   }, [hostApprovalsStore, chatKey, scope]);
   const hostApprovals = useSyncExternalStore(subscribeApprovals, getApprovalsSnapshot, getApprovalsSnapshot);
+  const enrichedHostApprovals = useMemoHook(
+    () => enrichHostApprovalsForPill(hostApprovals, context, allowedIconOrigins),
+    [hostApprovals, context, allowedIconOrigins],
+  );
 
   // Fetch questions and pinned-feed task data from Momento API (1:1 parity with /embed/pinned-feed).
   const refreshData = useCallback(async (signal) => {
@@ -2412,12 +2734,112 @@ export function NativeBottomPill({
       onRefresh: () => {
         void refreshData(ac.signal);
       },
+      onEvent: (evt, _id, eventName) => {
+        if (ac.signal.aborted) return;
+        const rawType = typeof evt?.type === "string" && evt.type.trim()
+          ? evt.type.trim()
+          : (typeof eventName === "string" ? eventName.trim() : "");
+        const evtType = rawType.toLowerCase();
+        if (!evtType.startsWith("question.")) return;
+
+        const payloadQuestion = evt?.question && typeof evt.question === "object" ? evt.question : null;
+        const qId = (typeof evt?.question_id === "string" && evt.question_id.trim())
+          || (typeof evt?.questionId === "string" && evt.questionId.trim())
+          || (typeof payloadQuestion?.id === "string" && payloadQuestion.id.trim())
+          || (typeof evt?.id === "string" && evt.id.trim())
+          || null;
+
+        if (
+          evtType === "question.answered"
+          || evtType === "question.cancelled"
+          || evtType === "question.dismissed"
+        ) {
+          if (qId) {
+            recordSettledQuestion(qId);
+            const prevList = rawQuestionsRef.current;
+            const removed = prevList.find((item) => item?.id === qId) ?? payloadQuestion ?? evt;
+            const nextList = prevList.filter((item) => item?.id !== qId);
+            rawQuestionsRef.current = nextList;
+            setRawQuestions(nextList);
+            setExpandedInputId((cur) => (cur === qId ? null : cur));
+            if (removed && typeof removed === "object") {
+              syncQuestionRemovalToAttention(removed, nextList);
+            }
+          }
+          void refreshData(ac.signal);
+          return;
+        }
+
+        if (evtType === "question.opened" || evtType === "question.created") {
+          if (qId) {
+            settledQuestionIdsRef.current.delete(qId);
+          }
+          if (payloadQuestion && payloadQuestion.id) {
+            const prevList = rawQuestionsRef.current;
+            const exists = prevList.some((item) => item?.id === payloadQuestion.id);
+            const nextList = exists ? prevList : [payloadQuestion, ...prevList];
+            if (!exists) {
+              rawQuestionsRef.current = nextList;
+              setRawQuestions(nextList);
+            }
+            syncQuestionOpenedToAttention(payloadQuestion, nextList);
+          } else if (evt && (evt.thread_key || evt.thread_link || evt.chat_key || evt.project)) {
+            syncQuestionOpenedToAttention(evt, rawQuestionsRef.current);
+          }
+          void refreshData(ac.signal);
+        }
+      },
     });
     return () => {
       ac.abort();
       stopLive?.();
     };
-  }, [client, refreshData, disableLiveUpdates]);
+  }, [client, refreshData, disableLiveUpdates, recordSettledQuestion, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention]);
+
+  // Instant cross-pill sync: react immediately when another pill (legacy Momento iframe,
+  // another split pane, or same-origin BroadcastChannel) answers, dismisses, or opens a question.
+  useEffect(() => {
+    const ac = new AbortController();
+    const unsubBus = subscribeHostQuestionSync((event) => {
+      if (ac.signal.aborted) return;
+      if (event.senderId && event.senderId === instanceIdRef.current) return;
+      if (
+        (event.kind === "answered" || event.kind === "dismissed" || event.kind === "cancelled")
+        && event.questionId
+      ) {
+        recordSettledQuestion(event.questionId);
+        const prevList = rawQuestionsRef.current;
+        const nextList = prevList.filter((item) => item?.id !== event.questionId);
+        if (nextList.length !== prevList.length) {
+          rawQuestionsRef.current = nextList;
+          setRawQuestions(nextList);
+          setExpandedInputId((cur) => (cur === event.questionId ? null : cur));
+        }
+      }
+      if (client) {
+        void refreshData(ac.signal);
+      }
+    });
+
+    let lastAttentionSnapshot = effectiveAttentionStore?.getSnapshot?.() ?? null;
+    const unsubAttention = typeof effectiveAttentionStore?.subscribe === "function"
+      ? effectiveAttentionStore.subscribe(() => {
+        if (ac.signal.aborted || selfUpdatingAttentionRef.current) return;
+        const nextSnapshot = effectiveAttentionStore.getSnapshot?.() ?? null;
+        if (nextSnapshot === lastAttentionSnapshot) return;
+        lastAttentionSnapshot = nextSnapshot;
+        if (client && !disableLiveUpdates) {
+          void refreshData(ac.signal);
+        }
+      })
+      : null;
+
+    return () => {
+      ac.abort();
+      unsubBus?.();
+      unsubAttention?.();
+    };
+  }, [client, refreshData, disableLiveUpdates, recordSettledQuestion, effectiveAttentionStore]);
 
   // Apply fail-closed scoping to questions and issues.
   const effectiveProjectKey = feedState.loaded ? (feedState.project ?? projectKey) : projectKey;
@@ -2470,6 +2892,7 @@ export function NativeBottomPill({
     collectProject(projectKey);
     collectProject(feedState.project);
     for (const q of scopedQuestionsAll) collectProject(q?.project ?? projectKey);
+    for (const h of enrichedHostApprovals) collectProject(h?.projectKey);
     for (const t of activeTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
     for (const t of waitingTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
     if (needed.size === 0) return undefined;
@@ -3029,7 +3452,20 @@ export function NativeBottomPill({
         voiceTargetIdRef.current = null;
         setVoiceRecordingTargetId(null);
       }
-      setRawQuestions((prev) => prev.filter((item) => item?.id !== question.id));
+      const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
+      rawQuestionsRef.current = nextQuestions;
+      setRawQuestions(nextQuestions);
+      syncQuestionRemovalToAttention(question, nextQuestions);
+      const qTarget = resolveQuestionThreadTarget(question);
+      publishHostQuestionSync({
+        kind: "answered",
+        questionId: question.id,
+        chatKey: qTarget?.chatKey ?? chatKey,
+        threadId: qTarget?.threadKey ?? threadId,
+        widgetId,
+        source: "native-pill",
+        senderId: instanceIdRef.current,
+      });
       setExpandedInputId((cur) => (cur === question.id ? null : cur));
       setDraftsByQuestionId((prev) => {
         const next = { ...prev };
@@ -3061,7 +3497,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, draftsByQuestionId, attachmentsByQuestionId, recordSettledQuestion, effectiveVoiceDockStore]);
+  }, [client, chatKey, threadId, widgetId, draftsByQuestionId, attachmentsByQuestionId, recordSettledQuestion, effectiveVoiceDockStore, syncQuestionRemovalToAttention]);
 
   const handleDismissQuestion = useCallback(async (question, event) => {
     stopEvent(event);
@@ -3079,7 +3515,20 @@ export function NativeBottomPill({
     try {
       await client.dismissQuestion(question.id);
       recordSettledQuestion(question.id);
-      setRawQuestions((prev) => prev.filter((item) => item?.id !== question.id));
+      const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
+      rawQuestionsRef.current = nextQuestions;
+      setRawQuestions(nextQuestions);
+      syncQuestionRemovalToAttention(question, nextQuestions);
+      const qTarget = resolveQuestionThreadTarget(question);
+      publishHostQuestionSync({
+        kind: "dismissed",
+        questionId: question.id,
+        chatKey: qTarget?.chatKey ?? chatKey,
+        threadId: qTarget?.threadKey ?? threadId,
+        widgetId,
+        source: "native-pill",
+        senderId: instanceIdRef.current,
+      });
     } catch (err) {
       if (activeChatKeyRef.current === opChatKey) {
         const msg = err instanceof Error ? err.message : "Failed to dismiss question.";
@@ -3093,7 +3542,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, recordSettledQuestion]);
+  }, [client, chatKey, threadId, widgetId, recordSettledQuestion, syncQuestionRemovalToAttention]);
 
   const handleHostApprovalClick = useCallback(async (approval, decision, event) => {
     stopEvent(event);
@@ -3103,12 +3552,10 @@ export function NativeBottomPill({
     const opChatKey = chatKey;
     inFlightSubmitIdsRef.current.add(key);
     setSubmittingById((prev) => ({ ...prev, [key]: true }));
+    setSubmittingHostDecisionById((prev) => ({ ...prev, [key]: decision }));
     setErrorMessage(null);
     try {
       const targetChatKey = approval.chatKey ?? chatKey;
-      const rawFeedback = approvalReasonsById[key] ?? "";
-      const trimmedFeedback = typeof rawFeedback === "string" ? rawFeedback.trim() : "";
-      const feedbackToSend = decision === "decline" && trimmedFeedback ? trimmedFeedback : undefined;
       const payload = {
         owningChatKey: chatKey,
         owningScope: scope,
@@ -3116,7 +3563,6 @@ export function NativeBottomPill({
         requestId: approval.requestId,
         decision,
         chatKey: targetChatKey,
-        ...(feedbackToSend ? { feedback: feedbackToSend } : {}),
       };
       if (typeof onApprovalDecision === "function") {
         await onApprovalDecision(payload);
@@ -3127,16 +3573,9 @@ export function NativeBottomPill({
           targetChatKey,
           requestId: approval.requestId,
           decision,
-          ...(feedbackToSend ? { feedback: feedbackToSend } : {}),
         });
         if (result && result.ok === false && result.error && activeChatKeyRef.current === opChatKey) {
           setErrorMessage(result.error);
-        } else if (feedbackToSend) {
-          setApprovalReasonsById((prev) => {
-            const next = { ...prev };
-            delete next[key];
-            return next;
-          });
         }
       }
     } catch (err) {
@@ -3150,8 +3589,14 @@ export function NativeBottomPill({
         delete next[key];
         return next;
       });
+      setSubmittingHostDecisionById((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
     }
-  }, [chatKey, scope, onApprovalDecision, hostApprovalsStore, approvalReasonsById]);
+  }, [chatKey, scope, onApprovalDecision, hostApprovalsStore]);
 
   const handleMomentoApprovalClick = useCallback(async (question, decision, event) => {
     stopEvent(event);
@@ -3192,7 +3637,20 @@ export function NativeBottomPill({
       });
       await client.answerQuestion(question.id, body);
       recordSettledQuestion(question.id);
-      setRawQuestions((prev) => prev.filter((item) => item?.id !== question.id));
+      const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
+      rawQuestionsRef.current = nextQuestions;
+      setRawQuestions(nextQuestions);
+      syncQuestionRemovalToAttention(question, nextQuestions);
+      const qTarget = resolveQuestionThreadTarget(question);
+      publishHostQuestionSync({
+        kind: "answered",
+        questionId: question.id,
+        chatKey: qTarget?.chatKey ?? chatKey,
+        threadId: qTarget?.threadKey ?? threadId,
+        widgetId,
+        source: "native-pill",
+        senderId: instanceIdRef.current,
+      });
       setApprovalReasonsById((prev) => {
         const next = { ...prev };
         delete next[question.id];
@@ -3228,7 +3686,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, approvalReasonsById, durationSecsById, durationErrorById, recordSettledQuestion]);
+  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, recordSettledQuestion, syncQuestionRemovalToAttention]);
 
   const handleRetryLoad = useCallback(async (event) => {
     stopEvent(event);
@@ -3283,7 +3741,16 @@ export function NativeBottomPill({
     lastOpenIsWideRef.current = isWideTab;
   }
 
-  const primaryTask = activeTasks[0] ?? null;
+  const currentThreadActiveTask = useMemoHook(() => {
+    if (activeTasks.length === 0) return null;
+    return activeTasks.find((task) => doesTaskMatchThread(task, { threadId, chatKey, environmentId })) ?? null;
+  }, [activeTasks, threadId, chatKey, environmentId]);
+
+  const isCurrentThreadActive = typeof context.isThreadRunning === "boolean"
+    ? context.isThreadRunning
+    : Boolean(currentThreadActiveTask);
+
+  const primaryTask = currentThreadActiveTask ?? activeTasks[0] ?? null;
   const primaryDurationMs = primaryTask ? computeTaskDurationMs(primaryTask, nowMs) : null;
   const primaryElapsed = primaryDurationMs !== null ? formatElapsedDurationMs(primaryDurationMs) : null;
   const ownLabel = primaryTask?.title || "Running";
@@ -3377,6 +3844,7 @@ export function NativeBottomPill({
                       renderMetaProjectLine(jsx, {
                         projectKey: qProject,
                         iconUrl: resolveProjectIconUrl(qProject),
+                        allowedIconOrigins,
                         onIconError: handleProjectIconError,
                         threadTitle: threadLabel,
                         extraMeta: question.issue_id || null,
@@ -3503,6 +3971,7 @@ export function NativeBottomPill({
                   renderMetaProjectLine(jsx, {
                     projectKey: qProject,
                     iconUrl: resolveProjectIconUrl(qProject),
+                    allowedIconOrigins,
                     onIconError: handleProjectIconError,
                     threadTitle: threadLabel,
                     extraMeta: question.issue_id || null,
@@ -3808,7 +4277,7 @@ export function NativeBottomPill({
         ];
       }
     } else if (renderTab === "approval") {
-      const hostItems = Array.isArray(hostApprovals) ? hostApprovals : EMPTY_LIST;
+      const hostItems = enrichedHostApprovals;
       if (hostItems.length === 0 && momentoApprovals.length === 0) {
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
@@ -3829,14 +4298,12 @@ export function NativeBottomPill({
                   className: "mo-host-ap-list",
                   children: hostItems.map((item) => {
                     const key = `host:${item.requestId}`;
+                    const localBusyDecision = submittingHostDecisionById[key] ?? null;
                     const busy = Boolean(submittingById[key]) || Boolean(item.isResponding);
                     const unavailable = item.canRespond === false;
                     const controlsDisabled = busy || unavailable;
                     const actions = resolveHostApprovalActions(item);
-                    const showDenyReasonInput = Boolean(item.supportsFeedback) && !unavailable;
-                    const reasonVal = approvalReasonsById[key] ?? "";
-                    const details = extractHostApprovalDetails(item);
-                    const itemProject = item.projectKey ?? projectKey ?? null;
+                    const itemProject = item.projectKey ?? null;
                     const rawProjectName = typeof item.projectName === "string" && item.projectName.trim()
                       ? item.projectName.trim()
                       : null;
@@ -3844,7 +4311,7 @@ export function NativeBottomPill({
                     const displayProjectLabel = rawProjectName && rawProjectName !== itemProject
                       ? rawProjectName
                       : formatShortProject(itemProject ?? rawProjectName);
-                    const rawThreadTitle = item.threadTitle ?? (item.chatKey ? threadTitles?.[item.chatKey] : null) ?? null;
+                    const rawThreadTitle = item.threadTitle ?? null;
                     const itemThreadTitle = typeof rawThreadTitle === "string" && rawThreadTitle.trim() && !isOpaqueThreadId(rawThreadTitle)
                       ? rawThreadTitle.trim()
                       : null;
@@ -3855,11 +4322,9 @@ export function NativeBottomPill({
                     const isDuplicateDetail = Boolean(
                       item.detail && item.command && String(item.detail).trim() === String(item.command).trim(),
                     );
-                    const kindBadge = formatHostApprovalKindBadge(item.requestKind);
                     const rawTitle = typeof item.title === "string" ? item.title.trim() : "";
-                    const isGenericTitle = !rawTitle || rawTitle.toLowerCase() === kindBadge.toLowerCase();
-                    const visibleTitleText = !isGenericTitle ? rawTitle : "";
-                    const titleScan = visibleTitleText ? scanHiddenChars(visibleTitleText) : null;
+                    const visibleTitleText = rawTitle || formatHostApprovalKindTitle(item.requestKind);
+                    const titleScan = scanHiddenChars(visibleTitleText);
                     const appNameScan = item.appName ? scanHiddenChars(item.appName) : null;
                     const projectNameScan = displayProjectLabel ? scanHiddenChars(displayProjectLabel) : null;
                     const projectTooltipScan = fullProjectLabel ? scanHiddenChars(fullProjectLabel) : null;
@@ -3868,10 +4333,7 @@ export function NativeBottomPill({
                     const reasonScan = item.reason ? scanHiddenChars(item.reason) : null;
                     const commandScan = item.command ? scanHiddenChars(item.command) : null;
                     const renderedActions = actions.map((act) => {
-                      const displayLabel = act.scope && !act.label.toLowerCase().includes(act.scope.toLowerCase())
-                        ? `${act.label} (${act.scope})`
-                        : act.label;
-                      const labelScan = scanHiddenChars(displayLabel);
+                      const labelScan = scanHiddenChars(act.label);
                       const rawBtnTitle = act.scope && act.warning
                         ? `Scope: ${act.scope} - ${act.warning}`
                         : act.scope
@@ -3911,12 +4373,12 @@ export function NativeBottomPill({
                               children: [
                                 jsx("span", {
                                   className: "ast-qmeta-title",
-                                  title: titleScan ? scannedTextToPlainString(titleScan) : kindBadge,
+                                  title: scannedTextToPlainString(titleScan),
                                   children: [
                                     jsx("span", {
                                       className: "mo-ap-badge is-action",
                                       "data-t3-approval-kind-badge": "true",
-                                      children: kindBadge,
+                                      children: "Host approval",
                                     }, "kind"),
                                     ...(appNameScan
                                       ? [jsx("span", {
@@ -3943,6 +4405,7 @@ export function NativeBottomPill({
                               projectKey: itemProject,
                               projectName: rawProjectName,
                               iconUrl: item.projectIconUrl ?? resolveProjectIconUrl(itemProject),
+                              allowedIconOrigins,
                               onIconError: handleProjectIconError,
                               threadTitle: itemThreadTitle,
                               projectNameScan,
@@ -3955,50 +4418,33 @@ export function NativeBottomPill({
                         jsx("div", {
                           className: "ast-qbody mo-ap-body",
                           children: [
-                            ...(titleScan || detailScan || reasonScan
-                              ? [jsx("div", {
-                                className: "mo-ap-heading",
-                                children: [
-                                  ...(titleScan
-                                    ? [jsx("div", {
-                                      className: "mo-ap-title mo-host-ap-title",
-                                      children: renderScannedText(jsx, titleScan),
-                                    }, "t")]
-                                    : []),
-                                  ...(detailScan
-                                    ? [jsx("div", {
-                                      className: "mo-ap-summary mo-host-ap-detail",
-                                      children: renderScannedText(jsx, detailScan),
-                                    }, "d")]
-                                    : []),
-                                  ...(reasonScan
-                                    ? [jsx("div", {
-                                      className: "mo-ap-reason mo-host-ap-reason",
-                                      children: renderScannedText(jsx, reasonScan),
-                                    }, "r")]
-                                    : []),
-                                ],
-                              }, "head")]
-                              : []),
+                            jsx("div", {
+                              className: "mo-ap-heading",
+                              children: [
+                                jsx("div", {
+                                  className: "mo-ap-title mo-host-ap-title",
+                                  children: renderScannedText(jsx, titleScan),
+                                }, "t"),
+                                ...(detailScan
+                                  ? [jsx("div", {
+                                    className: "mo-ap-summary mo-host-ap-detail",
+                                    children: renderScannedText(jsx, detailScan),
+                                  }, "d")]
+                                  : []),
+                                ...(reasonScan
+                                  ? [jsx("div", {
+                                    className: "mo-ap-reason mo-host-ap-reason",
+                                    children: renderScannedText(jsx, reasonScan),
+                                  }, "r")]
+                                  : []),
+                              ],
+                            }, "head"),
                             ...(commandScan
                               ? [jsx("pre", {
                                 className: "ast-code mo-host-ap-command",
                                 "data-t3-host-approval-command": "true",
                                 children: jsx("code", { children: renderScannedText(jsx, commandScan) }, "c"),
                               }, "cmd")]
-                              : []),
-                            ...(details.length > 0
-                              ? [jsx("dl", {
-                                className: "mo-ap-meta-grid",
-                                "data-t3-approval-details": "true",
-                                children: details.map((row) => jsx("div", {
-                                  className: "mo-ap-meta-item",
-                                  children: [
-                                    jsx("dt", { children: row.label }, "dt"),
-                                    jsx("dd", { children: row.value }, "dd"),
-                                  ],
-                                }, row.label)),
-                              }, "details")]
                               : []),
                             ...(hasHiddenChars
                               ? [jsx("div", {
@@ -4024,24 +4470,6 @@ export function NativeBottomPill({
                                 children,
                               }, `warn-${decision}`);
                             }),
-                            ...(showDenyReasonInput
-                              ? [jsx("div", {
-                                className: "mo-ap-note-wrap",
-                                children: jsx("input", {
-                                  type: "text",
-                                  className: "mo-ap-input",
-                                  "data-t3-approval-reason": item.requestId,
-                                  disabled: controlsDisabled,
-                                  placeholder: "Reason if you deny...",
-                                  value: reasonVal,
-                                  onChange: (event) => {
-                                    const val = event?.target?.value ?? "";
-                                    setApprovalReasonsById((prev) => ({ ...prev, [key]: val }));
-                                  },
-                                  onKeyDown: (event) => { event?.stopPropagation?.(); },
-                                }, "reason"),
-                              }, "note-wrap")]
-                              : []),
                           ],
                         }, "body"),
                         jsx("div", {
@@ -4062,6 +4490,12 @@ export function NativeBottomPill({
                                   : act.variant === "danger"
                                     ? "ast-btn is-danger"
                                     : "ast-btn";
+                                const isThisSubmitting = localBusyDecision === act.decision;
+                                const btnChildren = isThisSubmitting
+                                  ? act.busyLabel
+                                  : item.isResponding && !localBusyDecision
+                                    ? "Pending..."
+                                    : renderScannedText(jsx, labelScan);
                                 return jsx("button", {
                                   type: "button",
                                   className: btnClass,
@@ -4070,7 +4504,7 @@ export function NativeBottomPill({
                                   title: btnTitleScan ? scannedTextToPlainString(btnTitleScan) : undefined,
                                   disabled: controlsDisabled,
                                   onClick: (event) => void handleHostApprovalClick(item, act.decision, event),
-                                  children: renderScannedText(jsx, labelScan),
+                                  children: btnChildren,
                                 }, act.decision);
                               }),
                             }, "btns"),
@@ -4161,6 +4595,7 @@ export function NativeBottomPill({
                         renderMetaProjectLine(jsx, {
                           projectKey: qProject,
                           iconUrl: resolveProjectIconUrl(qProject),
+                          allowedIconOrigins,
                           onIconError: handleProjectIconError,
                           threadTitle: qThreadTitle,
                           className: "mo-ap-meta-line",
@@ -4484,6 +4919,7 @@ export function NativeBottomPill({
                             renderMetaProjectLine(jsx, {
                               projectKey: issueProj,
                               iconUrl: resolveProjectIconUrl(issueProj),
+                              allowedIconOrigins,
                               onIconError: handleProjectIconError,
                               threadTitle: issueThreadTitle,
                               className: "ast-step-meta-line",
@@ -4587,6 +5023,7 @@ export function NativeBottomPill({
                       renderMetaProjectLine(jsx, {
                         projectKey: issueProj,
                         iconUrl: resolveProjectIconUrl(issueProj),
+                        allowedIconOrigins,
                         onIconError: handleProjectIconError,
                         threadTitle: issueThreadTitle,
                         extraMeta: issue.ref && issue.ref !== issue.id ? issue.ref : null,
@@ -4640,29 +5077,55 @@ export function NativeBottomPill({
 
   const tabItems = [];
   if (hasRunning) {
+    const isFleetStatic = !isCurrentThreadActive;
+    const ownAriaLabel = isFleetStatic
+      ? `${activeCount} active across fleet`
+      : visuallyClosed
+        ? (primaryElapsed ? `${ownLabel} ${primaryElapsed}, expand agent status` : `${ownLabel}, expand agent status`)
+        : (primaryElapsed ? `${ownLabel} ${primaryElapsed}` : ownLabel);
     tabItems.push(
       jsx("div", {
-        className: `ast-tab-group is-own${renderTab === "own" ? " is-selected" : ""}`,
+        className: `ast-tab-group is-own${isFleetStatic ? " is-fleet-static" : ""}${renderTab === "own" ? " is-selected" : ""}`,
         children: jsx("button", {
           type: "button",
-          className: `ast-tab is-own${renderTab === "own" ? " is-selected" : ""}`,
+          className: `ast-tab is-own${isFleetStatic ? " is-fleet-static" : ""}${renderTab === "own" ? " is-selected" : ""}`,
           "data-t": "own",
           "data-segment": "active",
           "data-t3-pill-tab": "own",
+          "data-t3-pill-spinning": isFleetStatic ? "false" : "true",
+          "data-t3-pill-active-state": isFleetStatic ? "fleet-active" : "thread-running",
+          "data-t3-pill-fleet-count": isFleetStatic ? String(activeCount) : undefined,
           role: "tab",
           "aria-selected": renderTab === "own" ? "true" : "false",
-          "aria-label": visuallyClosed
-            ? (primaryElapsed ? `${ownLabel} ${primaryElapsed}, expand agent status` : `${ownLabel}, expand agent status`)
-            : (primaryElapsed ? `${ownLabel} ${primaryElapsed}` : ownLabel),
+          "aria-label": ownAriaLabel,
+          title: isFleetStatic ? `${activeCount} active across fleet` : ownLabel,
           onClick: (event) => handleSelectTab("own", event),
-          children: [
-            renderActiveAgentRing(jsx, { model: primaryTask?.model, provider: primaryTask?.provider, paused: false }, "ring"),
-            renderRunIcon(jsx, "c-green", "run"),
-            ...(!visuallyClosed
-              ? [jsx("span", { className: "lbl", title: ownLabel, children: ownLabel }, "lbl")]
-              : []),
-            ...(primaryElapsed ? [jsx("time", { children: primaryElapsed }, "time")] : []),
-          ],
+          children: isFleetStatic
+            ? [
+              renderActiveAgentRing(jsx, {
+                model: primaryTask?.model,
+                provider: primaryTask?.provider,
+                staticFleet: true,
+              }, "ring"),
+              renderRunIcon(jsx, "ico", "run"),
+              jsx("b", { children: String(activeCount) }, "cnt"),
+              ...(!visuallyClosed
+                ? [jsx("span", { className: "lbl", title: `${activeCount} active`, children: "Active" }, "lbl")]
+                : []),
+            ]
+            : [
+              renderActiveAgentRing(jsx, {
+                model: primaryTask?.model,
+                provider: primaryTask?.provider,
+                paused: false,
+                staticFleet: false,
+              }, "ring"),
+              renderRunIcon(jsx, "c-green", "run"),
+              ...(!visuallyClosed
+                ? [jsx("span", { className: "lbl", title: ownLabel, children: ownLabel }, "lbl")]
+                : []),
+              ...(primaryElapsed ? [jsx("time", { children: primaryElapsed }, "time")] : []),
+            ],
         }, "btn-own"),
       }, "tab-own"),
     );

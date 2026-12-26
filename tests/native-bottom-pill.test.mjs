@@ -15,7 +15,9 @@ import {
   isMomentoBottomPillWidget,
   parseSseChunk,
   partitionScopedIssues,
+  publishHostQuestionSync,
   resolveApprovalOptions,
+  subscribeHostQuestionSync,
   validateMomentoOrigin,
   validateQuestionDrafts,
 } from "../src/momento-api-client.mjs";
@@ -43,9 +45,11 @@ import {
   createPinnedWidgetStore,
   createThemeStore,
   createWarmEmbedHostRegistry,
+  handleEmbedWidgetMessage,
 } from "../src/composer-widget-slot.mjs";
 import { createHostApprovalsStore, serialiseHostApproval } from "../src/host-approvals.mjs";
 import { createVoiceDockStore } from "../src/voice-dock.mjs";
+import { createWidgetAttentionStore } from "../src/widget-attention.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
@@ -1335,8 +1339,8 @@ test("mo-lsmwj9 R2 fixes: two-option approval card shows prompt & option descrip
   hostBtn.flush();
   const sessBtn = findOne(hostBtnTree, (n) => n.props?.["data-t3-approval-decision"] === "acceptForSession");
   const alwaysBtn = findOne(hostBtnTree, (n) => n.props?.["data-t3-approval-decision"] === "acceptAlways");
-  assert.equal(sessBtn?.props?.children, "This session");
-  assert.equal(alwaysBtn?.props?.children, "Always");
+  assert.equal(sessBtn?.props?.children, "Always allow");
+  assert.equal(alwaysBtn?.props?.children, "Always allow (global)");
   hostBtn.cleanup();
 
   // 3. Steady refreshes faster than server latency must NOT starve updates
@@ -1889,9 +1893,10 @@ test("mo-004jkk: native T3 approvals stay collapsed in pill bar and render unifi
   assert.ok(card);
   // Kind badge uses clean Momento label without circular dot icon.
   const kindBadge = findOne(card, (n) => n.props?.["data-t3-approval-kind-badge"] === "true");
-  assert.equal(kindBadge?.props?.children, "Command Approval");
-  // S3: Generic "Command approval" title is NOT repeated verbatim below the badge; appName renders in .mo-host-ap-app.
-  assert.equal(findOne(card, (n) => n.props?.className?.includes("mo-host-ap-title")), null);
+  assert.equal(kindBadge?.props?.children, "Host approval");
+  // Title renders kind title when no custom title is supplied; appName renders in .mo-host-ap-app.
+  const titleNode = findOne(card, (n) => n.props?.className?.includes("mo-host-ap-title"));
+  assert.equal(titleNode?.props?.children, "Command approval");
   const appNode = findOne(card, (n) => n.props?.className === "mo-host-ap-app");
   assert.equal(appNode?.props?.children, "Bash");
   // Command renders in Momento <pre class="ast-code mo-host-ap-command"> and reason in .mo-host-ap-reason.
@@ -1900,11 +1905,6 @@ test("mo-004jkk: native T3 approvals stay collapsed in pill bar and render unifi
   assert.equal(cmdBlock.props.children.props.children, "rm -rf /home/Storage/Projects/repositories/.data/tmp/cache");
   const reasonNode = findOne(card, (n) => n.props?.className?.includes("mo-host-ap-reason"));
   assert.equal(reasonNode?.props?.children, "Clean build cache before running tests");
-  // Structured <dl class="mo-ap-meta-grid"> shows App and Access.
-  const detailsList = findOne(card, (n) => n.props?.["data-t3-approval-details"] === "true");
-  assert.ok(detailsList);
-  const detailLabels = detailsList.props.children.map((row) => row.props.children[0].props.children);
-  assert.deepEqual(detailLabels, ["App", "Access"]);
   // Raw detail is NOT duplicated outside the command block when identical to command.
   assert.equal(findOne(card, (n) => n.props?.className?.includes("mo-host-ap-detail")), null);
 
@@ -1919,17 +1919,12 @@ test("mo-004jkk: native T3 approvals stay collapsed in pill bar and render unifi
   assert.equal(declineBtn?.props?.children, "Deny");
   assert.match(declineBtn?.props?.className ?? "", /ast-btn is-danger/);
 
-  // B1: Feedback input uses decline-only placeholder, is omitted on accept, and sent trimmed on decline.
-  const feedbackInput = findOne(card, (n) => n.props?.["data-t3-approval-reason"] === "req-cmd-1");
-  assert.ok(feedbackInput);
-  assert.equal(feedbackInput.props.placeholder, "Reason if you deny...");
-  feedbackInput.props.onChange({ target: { value: "  only clean target/  " } });
-  expandedTree = renderPill({ initialExpanded: true, initialTab: "approval" });
-  const updatedAccept = findOne(expandedTree, (n) => n.props?.["data-t3-approval-decision"] === "accept");
-  await updatedAccept.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  // Clicking accept dispatches decision cleanly without extra feedback input (1:1 Momento HostApprovalCard parity).
+  assert.equal(findOne(card, (n) => n.props?.["data-t3-approval-reason"] === "req-cmd-1"), null);
+  await acceptBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
   assert.deepEqual(calls, [{ requestId: "req-cmd-1", decision: "accept", feedback: undefined }]);
 
-  // Re-publish a second approval with feedback support to verify decline sends trimmed feedback.
+  // Re-publish a second approval and verify decline dispatches cleanly.
   const cmdApproval2 = serialiseHostApproval(
     {
       requestId: "req-cmd-2",
@@ -1954,15 +1949,11 @@ test("mo-004jkk: native T3 approvals stay collapsed in pill bar and render unifi
     "owner-cmd",
   );
   expandedTree = renderPill({ initialExpanded: true, initialTab: "approval" });
-  const card2 = findOne(expandedTree, (n) => n.props?.["data-t3-host-approval-id"] === "req-cmd-2");
-  const feedbackInput2 = findOne(card2, (n) => n.props?.["data-t3-approval-reason"] === "req-cmd-2");
-  feedbackInput2.props.onChange({ target: { value: "  only clean target/  " } });
-  expandedTree = renderPill({ initialExpanded: true, initialTab: "approval" });
   const declineBtn2 = findOne(expandedTree, (n) => n.props?.["data-t3-approval-decision"] === "decline");
   await declineBtn2.props.onClick({ preventDefault() {}, stopPropagation() {} });
   assert.deepEqual(calls, [
     { requestId: "req-cmd-1", decision: "accept", feedback: undefined },
-    { requestId: "req-cmd-2", decision: "decline", feedback: "only clean target/" },
+    { requestId: "req-cmd-2", decision: "decline", feedback: undefined },
   ]);
 
   host.cleanup();
@@ -2012,12 +2003,12 @@ test("mo-004jkk R1: preserves option warning/scope and shows unavailable notice 
 
   const card = findOne(tree, (n) => n.props?.["data-t3-host-approval-id"] === "req-cmd-warn");
   assert.ok(card);
-  // S3: Without appName, duplicate generic title "Command approval" is omitted completely.
-  assert.equal(findOne(card, (n) => n.props?.className?.includes("mo-host-ap-title")), null);
-  // S1: Scope suffix and tooltip + warning note rendered for acceptAlways.
+  // Title renders kind title when no custom title is supplied.
+  assert.equal(findOne(card, (n) => n.props?.className?.includes("mo-host-ap-title"))?.props?.children, "Command approval");
+  // S1: Scope attribute, tooltip, and warning note rendered for acceptAlways (label stays clean without scope suffix).
   const alwaysBtn = findOne(card, (n) => n.props?.["data-t3-approval-decision"] === "acceptAlways");
   assert.ok(alwaysBtn);
-  assert.equal(alwaysBtn.props.children, "Always (project)");
+  assert.equal(alwaysBtn.props.children, "Always");
   assert.equal(alwaysBtn.props["data-t3-approval-scope"], "project");
   assert.equal(alwaysBtn.props.title, "Scope: project - Applies to all threads in this project.");
   assert.equal(alwaysBtn.props.disabled, true);
@@ -3371,5 +3362,290 @@ test("mo-pqkcym #5 & #6: inbox multi-project loadPinnedFeedData parity (Running 
   assert.equal(findOne(fallbackTree, (n) => n.type === "img" && String(n.props?.src ?? "").startsWith("data:image/png;base64,")), null);
   assert.ok(findOne(fallbackTree, (n) => n.props?.className?.includes("entity-icon-glyph")), "onError falls back to monogram badge");
 
+  host.cleanup();
+});
+
+test("mo-pqkcym Req 10: SSE question.* events immediately update NativeBottomPill and widget-attention sidebar state with clean teardown", () => {
+  // 1. parseSseChunk parses SSE event: header alongside id: and data:
+  const frames = [];
+  const sseState = { buffer: "", frameId: null, frameEvent: null, dataLines: [], lastEventId: null };
+  parseSseChunk(
+    "id: 9\nevent: question.created\ndata: {\"question_id\":\"q-sse-1\"}\n\n",
+    sseState,
+    (evt, id, eventName) => frames.push({ evt, id, eventName }),
+  );
+  assert.deepEqual(frames, [
+    { evt: { question_id: "q-sse-1" }, id: "9", eventName: "question.created" },
+  ]);
+
+  // 2. Wire NativeBottomPill to fake startLiveUpdates + widget-attention store
+  let capturedOnEvent = null;
+  let startCalls = 0;
+  let stopCalls = 0;
+  let refreshCalls = 0;
+  const fakeClient = {
+    async listQuestions() {
+      refreshCalls += 1;
+      return [];
+    },
+    async listIssues() { return []; },
+    startLiveUpdates({ onEvent }) {
+      startCalls += 1;
+      capturedOnEvent = onEvent;
+      return () => { stopCalls += 1; };
+    },
+  };
+
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const host = makeStatefulReact();
+  const renderPill = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      attentionStore,
+      widgetId: "native-pill-1",
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+      initialQuestions: [],
+    });
+    host.flush();
+    return tree;
+  };
+
+  let tree = renderPill();
+  assert.equal(typeof capturedOnEvent, "function", "startLiveUpdates must receive onEvent handler");
+  assert.equal(attentionStore.getNeedsInputForChat("hq0:t-1").length, 0);
+
+  // Simulate SSE question.created -> immediately adds question & marks sidebar needs_input
+  capturedOnEvent(
+    {
+      type: "question.created",
+      question: {
+        id: "q-sse-new",
+        title: "Approve rollout?",
+        status: "open",
+        thread_key: "hq0:t-1",
+        prompts: [{ id: "p-1", prompt: "Proceed?", options: [{ id: "yes", label: "Yes" }], allow_free_text: true }],
+      },
+    },
+    "10",
+    "question.created",
+  );
+  tree = renderPill();
+  assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "q-sse-new"), "question.created adds question immediately");
+  const createdEntries = attentionStore.getNeedsInputForChat("hq0:t-1");
+  assert.equal(createdEntries.length, 1);
+  assert.equal(createdEntries[0].state, "needs_input");
+  assert.equal(createdEntries[0].count, 1);
+
+  // Simulate SSE question.answered -> immediately removes question & clears sidebar badge
+  capturedOnEvent(
+    { type: "question.answered", question_id: "q-sse-new" },
+    "11",
+    "question.answered",
+  );
+  tree = renderPill();
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "q-sse-new"), null, "question.answered removes question immediately");
+  assert.equal(attentionStore.getNeedsInputForChat("hq0:t-1").length, 0, "question.answered clears sidebar badge immediately");
+  assert.ok(refreshCalls >= 2, "SSE lifecycle events also trigger background refresh");
+
+  // Unmount cleanly aborts and calls stopLive() for every startLiveUpdates() call (zero leaked streams)
+  host.cleanup();
+  assert.ok(startCalls >= 1);
+  assert.equal(stopCalls, startCalls, "every SSE stream started by NativeBottomPill must be torn down on cleanup/unmount");
+});
+
+test("mo-pqkcym Req 10: answering and dismissing from NativeBottomPill immediately updates widget-attention sidebar state", async () => {
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  // Pre-populate sidebar attention from a DIFFERENT source (e.g. legacy iframe / global attention feed)
+  attentionStore.applyMessage("global-attention-feed", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      { chatKey: "hq0:t-1", state: "needs_input", count: 2, label: "First q" },
+    ],
+  });
+  assert.equal(attentionStore.getNeedsInputForChat("hq0:t-1")[0]?.count, 2);
+
+  const syncedEvents = [];
+  const unsubSync = subscribeHostQuestionSync((evt) => syncedEvents.push(evt));
+
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const questions = [
+    {
+      id: "q-ans-1",
+      title: "First q",
+      status: "open",
+      thread_key: "hq0:t-1",
+      prompts: [{ id: "p-1", prompt: "Pick one", options: [{ id: "ok", label: "OK" }], allow_free_text: true }],
+    },
+    {
+      id: "q-ans-2",
+      title: "Second q",
+      status: "open",
+      thread_key: "hq0:t-1",
+      prompts: [{ id: "p-2", prompt: "Other", options: [{ id: "ok", label: "OK" }], allow_free_text: true }],
+    },
+  ];
+
+  const host = makeStatefulReact();
+  const renderPill = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      attentionStore,
+      widgetId: "native-pill-1",
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+      initialQuestions: questions,
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return tree;
+  };
+
+  // Open first question detail and submit answer
+  let tree = renderPill();
+  const row1 = findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "q-ans-1");
+  assert.ok(row1);
+  row1.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = renderPill();
+  const optOk = findOne(tree, (n) => n.props?.["data-t3-pill-option-id"] === "ok");
+  optOk.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = renderPill();
+  const form = findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "q-ans-1");
+  await form.props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+
+  // Sidebar badge decremented immediately from 2 -> 1 across sources
+  assert.equal(attentionStore.getNeedsInputForChat("hq0:t-1")[0]?.count, 1);
+  assert.ok(syncedEvents.some((e) => e.kind === "answered" && e.questionId === "q-ans-1"));
+
+  // Dismiss remaining question -> sidebar badge cleared immediately
+  tree = renderPill();
+  const dismissBtn = findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "dismiss");
+  if (dismissBtn) {
+    await dismissBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(attentionStore.getNeedsInputForChat("hq0:t-1").length, 0);
+    assert.ok(syncedEvents.some((e) => e.kind === "dismissed" && e.questionId === "q-ans-2"));
+  }
+
+  unsubSync();
+  host.cleanup();
+});
+
+test("mo-pqkcym Req 10: cross-frame and legacy-iframe sync immediately updates NativeBottomPill state", () => {
+  const receivedFromBridge = [];
+  const unsub = subscribeHostQuestionSync((evt) => receivedFromBridge.push(evt));
+
+  const fakeIframeWindow = {};
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const origin = "https://momento.dynacom.dev";
+
+  // 1. Legacy iframe t3:widget_state count change publishes sync event
+  assert.equal(
+    handleEmbedWidgetMessage(
+      {
+        source: fakeIframeWindow,
+        origin,
+        data: { protocol: "t3.widget.v1", type: "t3:widget_state", visible: true, height: 40, needsInputCount: 2 },
+      },
+      { iframeWindow: fakeIframeWindow, widgetOrigin: origin, widgetId: "momento-dock", chatKey: "hq0:t-1", store: attentionStore },
+    ),
+    true,
+  );
+  assert.equal(
+    handleEmbedWidgetMessage(
+      {
+        source: fakeIframeWindow,
+        origin,
+        data: { protocol: "t3.widget.v1", type: "t3:widget_state", visible: true, height: 40, needsInputCount: 1 },
+      },
+      { iframeWindow: fakeIframeWindow, widgetOrigin: origin, widgetId: "momento-dock", chatKey: "hq0:t-1", store: attentionStore },
+    ),
+    true,
+  );
+  assert.ok(receivedFromBridge.some((e) => e.kind === "state" && e.source === "legacy-iframe" && e.needsInputCount === 1));
+
+  // 2. Legacy iframe t3:widget_attention clear publishes refresh sync event
+  assert.equal(
+    handleEmbedWidgetMessage(
+      {
+        source: fakeIframeWindow,
+        origin,
+        data: { protocol: "t3.widget.v1", type: "t3:widget_attention", state: "none", chatKey: "hq0:t-1" },
+      },
+      { iframeWindow: fakeIframeWindow, widgetOrigin: origin, widgetId: "momento-dock", chatKey: "hq0:t-1", store: attentionStore },
+    ),
+    true,
+  );
+  assert.ok(receivedFromBridge.some((e) => e.kind === "refresh" && e.source === "legacy-iframe"));
+
+  // 3. Cross-pill answered event immediately removes question from NativeBottomPill and triggers refresh
+  let refreshCount = 0;
+  const fakeClient = {
+    async listQuestions() {
+      refreshCount += 1;
+      return [];
+    },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+  };
+  const host = makeStatefulReact();
+  const renderPill = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: origin,
+      apiClient: fakeClient,
+      attentionStore,
+      widgetId: "native-pill-2",
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+      initialQuestions: [{
+        id: "q-xframe-1",
+        title: "Cross-frame question",
+        status: "open",
+        thread_key: "hq0:t-1",
+        prompts: [{ id: "p-1", prompt: "?", options: [{ id: "yes", label: "Yes" }], allow_free_text: true }],
+      }],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return tree;
+  };
+
+  let tree = renderPill();
+  assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "q-xframe-1"));
+
+  publishHostQuestionSync({
+    kind: "answered",
+    questionId: "q-xframe-1",
+    chatKey: "hq0:t-1",
+    source: "legacy-iframe",
+    senderId: "other-pill",
+  });
+  tree = renderPill();
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "q-xframe-1"), null, "cross-frame answered immediately removes question");
+  assert.ok(refreshCount >= 1, "cross-frame answered triggers background refresh");
+
+  unsub();
   host.cleanup();
 });

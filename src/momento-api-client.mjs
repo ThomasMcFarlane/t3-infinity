@@ -16,7 +16,9 @@ import {
 } from "./momento-bridge.mjs";
 
 export const DEFAULT_POLL_INTERVAL_MS = 15_000;
-export const DEFAULT_SSE_DEBOUNCE_MS = 250;
+export const DEFAULT_SSE_DEBOUNCE_MS = 150;
+export const HOST_QUESTION_SYNC_CHANNEL = "t3-momento-question-sync";
+export const MOMENTO_QUESTION_SYNC_CHANNEL = "momento-question-sync";
 export const RETRY_BASE_MS = 2_000;
 export const RETRY_MAX_MS = 60_000;
 export const MIN_TOKEN_REFRESH_MS = 15_000;
@@ -596,10 +598,25 @@ function hasControlOrBackslash(value) {
   return false;
 }
 
+function matchesAllowedOrigin(candidateOrigin, allowedOrigin) {
+  if (!candidateOrigin || !allowedOrigin) return false;
+  if (typeof allowedOrigin === "string") {
+    return candidateOrigin === allowedOrigin;
+  }
+  if (Array.isArray(allowedOrigin) || allowedOrigin instanceof Set) {
+    for (const origin of allowedOrigin) {
+      if (typeof origin === "string" && origin && candidateOrigin === origin) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Strictly validate a project icon URL or data URI.
  * Allows relative `/...` paths (excluding `//...`), safe base64 `data:image/...` URIs,
- * and optional same-origin Momento HTTP(S) URLs when `allowedOrigin` is provided.
+ * and optional same-origin HTTP(S) URLs when `allowedOrigin` (string or iterable of origins) is provided.
  */
 export function sanitizeProjectIconUrl(value, allowedOrigin = null) {
   if (typeof value !== "string") return null;
@@ -619,7 +636,7 @@ export function sanitizeProjectIconUrl(value, allowedOrigin = null) {
   if (allowedOrigin && (lower.startsWith("https://") || lower.startsWith("http://"))) {
     try {
       const parsed = new URL(trimmed);
-      if (parsed.origin === allowedOrigin && !parsed.username && !parsed.password) {
+      if (matchesAllowedOrigin(parsed.origin, allowedOrigin) && !parsed.username && !parsed.password) {
         return parsed.href;
       }
     } catch {
@@ -1473,6 +1490,8 @@ export function parseSseChunk(chunk, state, onEvent) {
   state.buffer = lines.pop() ?? "";
   for (const line of lines) {
     if (line === "") {
+      const frameEvent = state.frameEvent ?? null;
+      state.frameEvent = null;
       if (state.dataLines.length > 0) {
         const rawData = state.dataLines.join("\n").trim();
         state.dataLines = [];
@@ -1483,7 +1502,7 @@ export function parseSseChunk(chunk, state, onEvent) {
         if (rawData) {
           try {
             const parsed = JSON.parse(rawData);
-            onEvent?.(parsed, state.lastEventId);
+            onEvent?.(parsed, state.lastEventId, frameEvent);
           } catch {
             // Ignore non-JSON keepalive or malformed event payloads.
           }
@@ -1499,6 +1518,8 @@ export function parseSseChunk(chunk, state, onEvent) {
     const value = colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, "");
     if (field === "id") {
       state.frameId = value || null;
+    } else if (field === "event") {
+      state.frameEvent = value || null;
     } else if (field === "data") {
       state.dataLines.push(value);
     }
@@ -2111,7 +2132,14 @@ export function createMomentoApiClient({
     };
   }
 
-  function startLiveUpdates({ onRefresh, onError, intervalMs = pollIntervalMs } = {}) {
+  function startLiveUpdates({
+    onRefresh,
+    onEvent,
+    onOpen,
+    onError,
+    intervalMs = pollIntervalMs,
+    eventTypes = null,
+  } = {}) {
     let stopped = false;
     let sseAbort = null;
     let sseFailures = 0;
@@ -2119,6 +2147,7 @@ export function createMomentoApiClient({
     let debounceTimer = null;
     let pollTimer = null;
     let lastEventId = null;
+    let connectedOnce = false;
 
     const triggerDebouncedRefresh = () => {
       if (stopped || typeof onRefresh !== "function") return;
@@ -2130,11 +2159,23 @@ export function createMomentoApiClient({
       debounceTimer?.unref?.();
     };
 
+    const streamPath = (() => {
+      if (Array.isArray(eventTypes) && eventTypes.length > 0) {
+        const clean = eventTypes.map((t) => String(t ?? "").trim()).filter(Boolean);
+        if (clean.length > 0) {
+          return `/api/v1/events/stream?types=${encodeURIComponent(clean.join(","))}`;
+        }
+      } else if (typeof eventTypes === "string" && eventTypes.trim()) {
+        return `/api/v1/events/stream?types=${encodeURIComponent(eventTypes.trim())}`;
+      }
+      return "/api/v1/events/stream";
+    })();
+
     const connectSse = async () => {
       if (stopped) return;
       sseAbort = new AbortController();
       try {
-        const response = await authedFetch("/api/v1/events/stream", {
+        const response = await authedFetch(streamPath, {
           method: "GET",
           accept: "text/event-stream",
           signal: sseAbort.signal,
@@ -2144,9 +2185,20 @@ export function createMomentoApiClient({
           throw new Error(`SSE HTTP ${response.status}`);
         }
         sseFailures = 0;
-        const sseState = { buffer: "", frameId: null, dataLines: [], lastEventId };
-        const handleEvent = (_evt, id) => {
+        const wasReconnect = connectedOnce;
+        connectedOnce = true;
+        onOpen?.(lastEventId);
+        if (wasReconnect) {
+          triggerDebouncedRefresh();
+        }
+        const sseState = { buffer: "", frameId: null, frameEvent: null, dataLines: [], lastEventId };
+        const handleEvent = (evt, id, eventName) => {
           if (id) lastEventId = id;
+          try {
+            onEvent?.(evt, id ?? lastEventId, eventName ?? null);
+          } catch {
+            // Do not break SSE stream consumption on consumer handler errors.
+          }
           triggerDebouncedRefresh();
         };
         if (response.body && typeof response.body.getReader === "function") {
@@ -2158,6 +2210,10 @@ export function createMomentoApiClient({
             if (value) {
               parseSseChunk(decoder.decode(value, { stream: true }), sseState, handleEvent);
             }
+          }
+          if (!stopped) {
+            const trailing = decoder.decode();
+            if (trailing) parseSseChunk(trailing, sseState, handleEvent);
           }
         } else if (typeof response.text === "function") {
           const text = await response.text();
@@ -2232,5 +2288,161 @@ export function createMomentoApiClient({
     fetchProjectIconDataUri,
     loadPinnedFeedData,
     startLiveUpdates,
+  };
+}
+
+const hostQuestionSyncListeners = new Set();
+let hostBroadcastChannel = null;
+let momentoBroadcastChannel = null;
+
+function normaliseQuestionSyncEvent(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const kind = typeof raw.kind === "string" ? raw.kind.trim() : "";
+  if (
+    kind !== "answered"
+    && kind !== "dismissed"
+    && kind !== "cancelled"
+    && kind !== "opened"
+    && kind !== "refresh"
+    && kind !== "state"
+  ) {
+    return null;
+  }
+  const questionId = typeof raw.questionId === "string" && raw.questionId.trim()
+    ? raw.questionId.trim()
+    : null;
+  return {
+    kind,
+    questionId,
+    chatKey: typeof raw.chatKey === "string" && raw.chatKey.trim() ? raw.chatKey.trim() : null,
+    threadId: typeof raw.threadId === "string" && raw.threadId.trim() ? raw.threadId.trim() : null,
+    widgetId: typeof raw.widgetId === "string" && raw.widgetId.trim() ? raw.widgetId.trim() : null,
+    source: typeof raw.source === "string" && raw.source.trim() ? raw.source.trim() : "unknown",
+    senderId: typeof raw.senderId === "string" && raw.senderId.trim() ? raw.senderId.trim() : null,
+    needsInputCount: typeof raw.needsInputCount === "number" && Number.isFinite(raw.needsInputCount)
+      ? raw.needsInputCount
+      : null,
+    attentionData: raw.attentionData && typeof raw.attentionData === "object" ? raw.attentionData : null,
+  };
+}
+
+function dispatchHostQuestionSync(event) {
+  for (const listener of [...hostQuestionSyncListeners]) {
+    try {
+      listener(event);
+    } catch {
+      // Ignore individual listener errors.
+    }
+  }
+}
+
+function ensureQuestionSyncChannels() {
+  if (typeof globalThis.BroadcastChannel !== "function") return;
+  if (!hostBroadcastChannel) {
+    try {
+      hostBroadcastChannel = new globalThis.BroadcastChannel(HOST_QUESTION_SYNC_CHANNEL);
+      hostBroadcastChannel.unref?.();
+      hostBroadcastChannel.onmessage = (msgEvent) => {
+        const parsed = normaliseQuestionSyncEvent(msgEvent?.data);
+        if (parsed) dispatchHostQuestionSync(parsed);
+      };
+    } catch {
+      hostBroadcastChannel = null;
+    }
+  }
+  if (!momentoBroadcastChannel) {
+    try {
+      momentoBroadcastChannel = new globalThis.BroadcastChannel(MOMENTO_QUESTION_SYNC_CHANNEL);
+      momentoBroadcastChannel.unref?.();
+      momentoBroadcastChannel.onmessage = (msgEvent) => {
+        const raw = msgEvent?.data;
+        if (!raw || typeof raw !== "object") return;
+        const parsed = normaliseQuestionSyncEvent({
+          kind: raw.kind,
+          questionId: raw.questionId,
+          source: "broadcast-channel",
+        });
+        if (parsed) dispatchHostQuestionSync(parsed);
+      };
+    } catch {
+      momentoBroadcastChannel = null;
+    }
+  }
+}
+
+function teardownQuestionSyncChannelsIfIdle() {
+  if (hostQuestionSyncListeners.size > 0) return;
+  if (hostBroadcastChannel) {
+    try {
+      hostBroadcastChannel.close();
+    } catch {
+      // Ignore close errors.
+    }
+    hostBroadcastChannel = null;
+  }
+  if (momentoBroadcastChannel) {
+    try {
+      momentoBroadcastChannel.close();
+    } catch {
+      // Ignore close errors.
+    }
+    momentoBroadcastChannel = null;
+  }
+}
+
+/**
+ * Broadcast an immediate question lifecycle or cross-pill refresh event to all
+ * mounted NativeBottomPill instances in this window and across same-origin tabs.
+ */
+export function publishHostQuestionSync(rawEvent) {
+  const event = normaliseQuestionSyncEvent(rawEvent);
+  if (!event) return false;
+  dispatchHostQuestionSync(event);
+
+  if (typeof globalThis.BroadcastChannel === "function") {
+    try {
+      const ch = hostBroadcastChannel ?? new globalThis.BroadcastChannel(HOST_QUESTION_SYNC_CHANNEL);
+      ch.unref?.();
+      ch.postMessage({
+        kind: event.kind,
+        questionId: event.questionId,
+        chatKey: event.chatKey,
+        threadId: event.threadId,
+        widgetId: event.widgetId,
+        source: event.source,
+        senderId: event.senderId,
+        needsInputCount: event.needsInputCount,
+      });
+      if (ch !== hostBroadcastChannel) ch.close();
+    } catch {
+      // BroadcastChannel unavailable in restricted runtimes.
+    }
+    if (
+      event.questionId
+      && (event.kind === "answered" || event.kind === "dismissed" || event.kind === "cancelled" || event.kind === "opened")
+    ) {
+      try {
+        const ch = momentoBroadcastChannel ?? new globalThis.BroadcastChannel(MOMENTO_QUESTION_SYNC_CHANNEL);
+        ch.unref?.();
+        ch.postMessage({ kind: event.kind, questionId: event.questionId });
+        if (ch !== momentoBroadcastChannel) ch.close();
+      } catch {
+        // Ignore cross-tab BroadcastChannel errors.
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Subscribe to instant question lifecycle and cross-pill sync events.
+ */
+export function subscribeHostQuestionSync(listener) {
+  if (typeof listener !== "function") return () => {};
+  hostQuestionSyncListeners.add(listener);
+  ensureQuestionSyncChannels();
+  return () => {
+    hostQuestionSyncListeners.delete(listener);
+    teardownQuestionSyncChannelsIfIdle();
   };
 }

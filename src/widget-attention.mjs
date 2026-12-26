@@ -559,6 +559,82 @@ export function createWidgetAttentionStore({
     return changed;
   }
 
+  function patchTargetAcrossSources(
+    data,
+    {
+      defaultChatKey = null,
+      resolveThreadId: overrideResolver = null,
+      fallbackSourceId = null,
+      sourceIds = null,
+    } = {},
+  ) {
+    const parsed = parseWidgetAttentionMessage(data, {
+      defaultChatKey,
+      resolveThreadId: activeResolver(overrideResolver),
+    });
+    if (!parsed) return false;
+    const items = parsed.kind === "single" ? [parsed.item] : parsed.items;
+    if (items.length === 0) return false;
+
+    const allowedSources = sourceIds
+      ? new Set(
+        [...sourceIds]
+          .map((id) => normaliseAttentionSourceId(id))
+          .filter(Boolean),
+      )
+      : null;
+    const primaryFallback = normaliseAttentionSourceId(fallbackSourceId);
+
+    let changed = false;
+    for (const item of items) {
+      if (item.state === "none") {
+        const candidateSourceIds = allowedSources
+          ? [...allowedSources]
+          : [...entriesBySource.keys()];
+        for (const sid of candidateSourceIds) {
+          if (applySingleItem(sid, item)) {
+            changed = true;
+          }
+        }
+        continue;
+      }
+
+      // state === "needs_input": update any existing source tracking this target,
+      // and ensure the fallback source records it if none currently track it.
+      let matchedExisting = false;
+      const candidateSourceIds = allowedSources
+        ? [...allowedSources]
+        : [...entriesBySource.keys()];
+      for (const sid of candidateSourceIds) {
+        const sourceMap = entriesBySource.get(sid);
+        if (!sourceMap) continue;
+        const tKey = entryTargetKey(item);
+        const hasTarget = Boolean(
+          (tKey && sourceMap.has(tKey))
+          || (item.threadId && sourceMap.has(`thread:${item.threadId}`))
+          || (item.rawThreadId && sourceMap.has(`thread:${item.rawThreadId}`)),
+        );
+        if (hasTarget) {
+          matchedExisting = true;
+          if (applySingleItem(sid, item)) {
+            changed = true;
+          }
+        }
+      }
+      if (!matchedExisting && primaryFallback) {
+        if (applySingleItem(primaryFallback, item)) {
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      persist();
+      notify();
+    }
+    return changed;
+  }
+
   function clearSource(rawSourceId) {
     const sourceId = normaliseAttentionSourceId(rawSourceId);
     if (!sourceId || !entriesBySource.has(sourceId)) return false;
@@ -608,6 +684,7 @@ export function createWidgetAttentionStore({
 
   return {
     applyMessage,
+    patchTargetAcrossSources,
     clearSource,
     clearSourceForChat,
     getSnapshot,
