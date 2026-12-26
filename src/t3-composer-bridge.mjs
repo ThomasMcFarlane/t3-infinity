@@ -3,6 +3,7 @@ export const RUNTIME_CONFIG_PATH = "/t3-infinity-config.json";
 export const DEFAULT_WIDGETS_STORAGE_KEY = "t3-infinity.defaultWidgets";
 export const RIGHT_PANELS_STORAGE_KEY = "t3-infinity.rightPanels";
 export const ALLOWED_WIDGET_SCOPES = Object.freeze(["inbox", "project", "thread"]);
+export const ALLOWED_RIGHT_PANEL_NAVIGATION_MODES = Object.freeze(["widget", "direct"]);
 export const TIMELINE_MARKER_MESSAGE_TYPES = Object.freeze(["timeline_marker", "t3:timeline_marker"]);
 export const MAX_COMPOSER_TEXT_LENGTH = 65536;
 export const ALLOWED_COMPOSER_MODES = Object.freeze(["replace", "append"]);
@@ -245,6 +246,14 @@ export function validateRightPanelEntry(rawEntry) {
     scopes = Object.freeze(validScopes);
   }
 
+  let navigationMode;
+  if (rawEntry.navigationMode !== undefined && rawEntry.navigationMode !== null) {
+    if (typeof rawEntry.navigationMode !== "string") return null;
+    const trimmedMode = rawEntry.navigationMode.trim();
+    if (!ALLOWED_RIGHT_PANEL_NAVIGATION_MODES.includes(trimmedMode)) return null;
+    navigationMode = trimmedMode;
+  }
+
   const entry = {
     id: rawId,
     title,
@@ -253,6 +262,7 @@ export function validateRightPanelEntry(rawEntry) {
   if (icon !== undefined) entry.icon = icon;
   if (iconUrl !== undefined) entry.iconUrl = iconUrl;
   if (scopes !== undefined) entry.scopes = scopes;
+  if (navigationMode !== undefined) entry.navigationMode = navigationMode;
   return Object.freeze(entry);
 }
 

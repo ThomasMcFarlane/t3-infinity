@@ -568,6 +568,50 @@ function normalizeThreadEntry(raw) {
   };
 }
 
+function normalizeNodes(raw) {
+  if (!isPlainObject(raw)) return null;
+  const nodes = Object.create(null);
+  let count = 0;
+  for (const key of Object.keys(raw)) {
+    const trimmedKey = nonEmptyString(key);
+    if (!trimmedKey) continue;
+    const entry = raw[key];
+    if (!isPlainObject(entry)) continue;
+    const cpuUsedMillicores = toNonNegativeNumber(entry.cpuUsedMillicores);
+    const cpuLimitMillicores = toNonNegativeNumber(entry.cpuLimitMillicores);
+    const hasCpuLimits = cpuLimitMillicores !== null && cpuLimitMillicores > 0;
+    const cpuPercent =
+      toNonNegativeNumber(entry.cpuPercent) !== null
+        ? clampPercent(toNonNegativeNumber(entry.cpuPercent))
+        : hasCpuLimits && cpuUsedMillicores !== null
+          ? clampPercent((cpuUsedMillicores / cpuLimitMillicores) * 100)
+          : null;
+
+    const memoryUsedBytes = toNonNegativeNumber(entry.memoryUsedBytes);
+    const memoryLimitBytes = toNonNegativeNumber(entry.memoryLimitBytes);
+    const hasMemLimits = memoryLimitBytes !== null && memoryLimitBytes > 0;
+    const memoryPercent =
+      toNonNegativeNumber(entry.memoryPercent) !== null
+        ? clampPercent(toNonNegativeNumber(entry.memoryPercent))
+        : hasMemLimits && memoryUsedBytes !== null
+          ? clampPercent((memoryUsedBytes / memoryLimitBytes) * 100)
+          : null;
+
+    if (cpuPercent === null && memoryPercent === null) continue;
+    nodes[trimmedKey] = {
+      cpuPercent,
+      cpuUsedMillicores: hasCpuLimits ? cpuUsedMillicores : null,
+      cpuLimitMillicores: hasCpuLimits ? cpuLimitMillicores : null,
+      memoryPercent,
+      memoryUsedBytes: hasMemLimits ? memoryUsedBytes : null,
+      memoryLimitBytes: hasMemLimits ? memoryLimitBytes : null,
+      updatedAt: nonEmptyString(entry.updatedAt),
+    };
+    count += 1;
+  }
+  return count > 0 ? nodes : null;
+}
+
 /**
  * Normalize and strictly type-validate raw API JSON.
  * Returns null if the top-level payload or threads map is invalid.
@@ -582,10 +626,17 @@ export function normalizeRuntimeVersionsPayload(raw) {
       threads[threadId] = normalized;
     }
   }
-  return {
-    latest: normalizeLatest(raw.latest),
-    threads,
-  };
+  const nodes = normalizeNodes(raw.nodes);
+  return nodes
+    ? {
+        latest: normalizeLatest(raw.latest),
+        threads,
+        nodes,
+      }
+    : {
+        latest: normalizeLatest(raw.latest),
+        threads,
+      };
 }
 
 /**

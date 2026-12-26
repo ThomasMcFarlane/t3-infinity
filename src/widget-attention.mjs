@@ -103,11 +103,22 @@ export function normaliseAttentionCount(rawCount, state) {
   return Math.floor(numeric);
 }
 
+function projectKeySuffix(project) {
+  return project ? `::project:${project.toLowerCase()}` : "";
+}
+
 function entryTargetKey(target) {
-  if (target.chatKey) return `chat:${target.chatKey}`;
-  if (target.threadId) return `thread:${target.threadId}`;
+  const projSuffix = projectKeySuffix(target.project);
+  if (target.chatKey) return `chat:${target.chatKey}${projSuffix}`;
+  if (target.threadId) return `thread:${target.threadId}${projSuffix}`;
   if (target.project) return `project:${target.project.toLowerCase()}`;
   return null;
+}
+
+function matchesProjectForClear(targetProject, existingProject) {
+  if (!targetProject) return true;
+  if (!existingProject) return false;
+  return existingProject.toLowerCase() === targetProject.toLowerCase();
 }
 
 function resolveTarget(rawTarget, { defaultChatKey = null, resolveThreadId = null } = {}) {
@@ -418,17 +429,24 @@ export function createWidgetAttentionStore({
     const aliasIds = new Set();
     if (target.threadId) aliasIds.add(target.threadId);
     if (target.rawThreadId) aliasIds.add(target.rawThreadId);
+    const projSuffix = projectKeySuffix(target.project);
     // Also clear any previously unresolved bare-threadId entry, alias entry, or resolved chatKey entry matching this target.
     for (const id of aliasIds) {
-      const bareKey = `thread:${id}`;
+      const bareKey = `thread:${id}${projSuffix}`;
       if (bareKey !== tKey && sourceMap.delete(bareKey)) removed = true;
     }
     for (const [k, existing] of sourceMap.entries()) {
-      if (
+      const matchesThread =
         (target.chatKey && existing.chatKey === target.chatKey) ||
         (existing.rawThreadId && aliasIds.has(existing.rawThreadId)) ||
-        (!target.chatKey && target.threadId && existing.threadId === target.threadId) ||
-        (!target.chatKey && !target.threadId && target.project && !existing.chatKey && !existing.threadId && existing.project && existing.project.toLowerCase() === target.project.toLowerCase())
+        (!target.chatKey && target.threadId && existing.threadId === target.threadId);
+      const matchesProjectOnly =
+        !target.chatKey && !target.threadId && target.project &&
+        !existing.chatKey && !existing.threadId &&
+        existing.project && existing.project.toLowerCase() === target.project.toLowerCase();
+      if (
+        (matchesThread && matchesProjectForClear(target.project, existing.project)) ||
+        matchesProjectOnly
       ) {
         sourceMap.delete(k);
         removed = true;
@@ -456,11 +474,12 @@ export function createWidgetAttentionStore({
     }
 
     // If we previously stored an unresolved bare threadId (or alias slug) and now have a full chatKey, migrate it.
+    const projSuffix = projectKeySuffix(item.project);
     if (item.chatKey && item.threadId) {
-      sourceMap.delete(`thread:${item.threadId}`);
+      sourceMap.delete(`thread:${item.threadId}${projSuffix}`);
     }
     if (item.chatKey && item.rawThreadId) {
-      sourceMap.delete(`thread:${item.rawThreadId}`);
+      sourceMap.delete(`thread:${item.rawThreadId}${projSuffix}`);
     }
 
     const prev = sourceMap.get(tKey);
