@@ -450,13 +450,20 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
     const toggleTree = EnvironmentsFooterToggle();
     const badges = findAll(toggleTree, (n) => n.props["data-t3i-env-overload-badge"] === "true");
     assert.equal(badges.length, 1);
-    assert.equal(badges[0].props.children, "1");
+    assert.equal(String(badges[0].props.className || "").includes("t3i-env-toggle__warn-badge"), true);
 
     fakeReact.reset();
     const panelTree = PersistentEnvironmentsPanel();
     const rows = findAll(panelTree, (n) => n.props["data-t3i-env-row"] !== undefined);
     assert.equal(rows.length, 1);
     assert.equal(rows[0].props["data-t3i-env-row"], "env-alpha");
+
+    // Warning triangle icon to the left of the overloaded row with hover title, and NO amber pill spam.
+    const warnIcons = findAll(rows[0], (n) => n.props["data-t3i-env-warning-icon"] === "true");
+    assert.equal(warnIcons.length, 1);
+    assert.equal(warnIcons[0].props.title, "Overloaded");
+    assert.equal(findAll(panelTree, (n) => String(n.props.className || "").includes("t3i-env-drawer__header-overload")).length, 0);
+    assert.equal(findAll(panelTree, (n) => String(n.props.className || "").includes("t3i-env-drawer__overload-pill")).length, 0);
 
     const metrics = findAll(panelTree, (n) => n.props["data-t3i-env-metric"] !== undefined);
     assert.equal(metrics.length, 2);
@@ -736,10 +743,14 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
     assert.equal(findAll(betaRow, (n) => n.props["data-t3i-env-disconnected-icon"] === "true").length, 1);
     assert.equal(findAll(betaRow, (n) => n.props["data-t3i-env-metric"] !== undefined).length, 0);
 
-    // CSS has ONLY the single top border on .t3i-env-drawer and no nested card/header borders.
+    // CSS has ONLY the single top border on .t3i-env-drawer, no nested card/header borders, and no amber/yellow card/button fills.
     const css = readFileSync(new URL("../src/environments-drawer.css", import.meta.url), "utf8");
     assert.match(css, /\.t3i-env-drawer\s*\{[^}]*border-top:\s*1px solid/);
     assert.doesNotMatch(css, /border-bottom:/);
     assert.doesNotMatch(css, /\.t3i-env-drawer__card\s*\{[^}]*border:\s*1px/);
+    assert.doesNotMatch(css, /t3i-env-drawer__card--overloaded/);
+    assert.doesNotMatch(css, /t3i-env-drawer__overload-pill/);
+    assert.doesNotMatch(css, /t3i-env-drawer__header-overload/);
+    assert.doesNotMatch(css, /#fef3c7|#451a03|#78350f/);
   });
 });

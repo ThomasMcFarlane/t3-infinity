@@ -858,6 +858,48 @@ export function createEnvironmentsDrawerComponents({
     });
   }
 
+  function renderWarningTriangleIcon({
+    size = 13,
+    className = "t3i-env-drawer__warning-icon",
+    dataAttr = "data-t3i-env-warning-icon",
+    title = undefined,
+  } = {}) {
+    return jsxs("span", {
+      className,
+      [dataAttr]: "true",
+      title,
+      "aria-hidden": title ? undefined : "true",
+      children: [
+        jsxs("svg", {
+          viewBox: "0 0 24 24",
+          fill: "currentColor",
+          stroke: "none",
+          width: size,
+          height: size,
+          "aria-hidden": "true",
+          children: [
+            jsx("path", {
+              d: "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z",
+            }),
+            jsx("path", {
+              d: "M12 9v4.5",
+              stroke: "var(--sidebar, #0b0d12)",
+              strokeWidth: 2.2,
+              strokeLinecap: "round",
+              fill: "none",
+            }),
+            jsx("circle", {
+              cx: 12,
+              cy: 17,
+              r: 1.2,
+              fill: "var(--sidebar, #0b0d12)",
+            }),
+          ],
+        }),
+      ],
+    });
+  }
+
   function EnvironmentsFooterToggle() {
     const open = useSharedDrawerOpen(React, resolvedController);
     const { summary } = useDrawerData();
@@ -873,11 +915,10 @@ export function createEnvironmentsDrawerComponents({
       children: [
         renderServerIcon(),
         summary.overloaded > 0
-          ? jsx("span", {
-              className: "t3i-env-toggle__badge",
-              "data-t3i-env-overload-badge": "true",
-              "aria-hidden": "true",
-              children: summary.overloaded > 9 ? "9+" : String(summary.overloaded),
+          ? renderWarningTriangleIcon({
+              size: 11,
+              className: "t3i-env-toggle__warn-badge",
+              dataAttr: "data-t3i-env-overload-badge",
             })
           : null,
       ],
@@ -1012,13 +1053,6 @@ export function createEnvironmentsDrawerComponents({
               className: "t3i-env-drawer__title",
               children: "Environments",
             }),
-            summary.overloaded > 0
-              ? jsx("span", {
-                  className: "t3i-env-drawer__header-overload",
-                  "data-t3i-env-header-overload": "true",
-                  children: `${summary.overloaded} overloaded`,
-                })
-              : null,
             jsx("button", {
               type: "button",
               className: "t3i-env-drawer__close",
@@ -1041,8 +1075,17 @@ export function createEnvironmentsDrawerComponents({
                 })
               : jsx("ul", {
                   className: "t3i-env-drawer__list",
-                  children: items.map((item) =>
-                    jsxs(
+                  children: items.map((item) => {
+                    const warningDetail = item.overloaded && item.pressureKinds.length > 0
+                      ? item.pressureKinds.map(formatPressureKindLabel).join(", ")
+                      : item.overloaded
+                        ? "Overloaded"
+                        : "";
+                    const baseRowTitle = item.displayUrl
+                      ? `${item.label} (${item.displayUrl}) — ${item.statusDetail}`
+                      : `${item.label} — ${item.statusDetail}`;
+                    const rowTitle = warningDetail ? `${baseRowTitle} (${warningDetail})` : baseRowTitle;
+                    return jsxs(
                       "li",
                       {
                         className: `t3i-env-drawer__card t3i-env-drawer__card--${item.connected ? "connected" : "disconnected"}${item.overloaded ? " t3i-env-drawer__card--overloaded" : ""}`,
@@ -1050,15 +1093,21 @@ export function createEnvironmentsDrawerComponents({
                         "data-connection-state": item.state,
                         "data-connected": item.connected ? "true" : "false",
                         "data-overloaded": item.overloaded ? "true" : "false",
-                        "aria-label": `${item.label}: ${item.statusDetail}${item.overloaded ? ", overloaded" : ""}`,
+                        "aria-label": `${item.label}: ${item.statusDetail}${warningDetail ? `, ${warningDetail}` : ""}`,
                         children: [
                           jsxs("div", {
                             className: "t3i-env-drawer__row",
-                            title: item.displayUrl
-                              ? `${item.label} (${item.displayUrl}) — ${item.statusDetail}`
-                              : `${item.label} — ${item.statusDetail}`,
+                            title: rowTitle,
                             children: [
                               !item.connected ? renderDisconnectedIcon() : null,
+                              item.overloaded
+                                ? renderWarningTriangleIcon({
+                                    size: 13,
+                                    className: "t3i-env-drawer__warning-icon",
+                                    dataAttr: "data-t3i-env-warning-icon",
+                                    title: warningDetail,
+                                  })
+                                : null,
                               jsx("span", {
                                 className: "t3i-env-drawer__label",
                                 children: item.label,
@@ -1074,62 +1123,44 @@ export function createEnvironmentsDrawerComponents({
                                 ],
                               })
                             : null,
-                          item.overloaded
+                          item.overloaded && (hasDismissAction || (HeaviestAgentsComp && item.pressure))
                             ? jsxs("div", {
                                 className: "t3i-env-drawer__overload",
                                 "data-t3i-env-overload": item.environmentId,
                                 children: [
-                                  jsxs("div", {
-                                    className: "t3i-env-drawer__overload-top",
-                                    children: [
-                                      jsx("div", {
-                                        className: "t3i-env-drawer__overload-kinds",
-                                        children: item.pressureKinds.map((kind) =>
-                                          jsx(
-                                            "span",
-                                            {
-                                              className: "t3i-env-drawer__overload-pill",
-                                              children: formatPressureKindLabel(kind),
-                                            },
-                                            kind,
-                                          ),
-                                        ),
-                                      }),
-                                      hasDismissAction
-                                        ? jsxs("div", {
-                                            className: "t3i-env-drawer__overload-actions",
-                                            children: [
-                                              item.canDismissUntilClear
-                                                ? jsx("button", {
-                                                    type: "button",
-                                                    className: "t3i-env-drawer__action-btn",
-                                                    "data-t3i-env-clear": item.environmentId,
-                                                    "data-clear-mode": "untilClear",
-                                                    onClick: () => dismissOverload(item, "untilClear"),
-                                                    children: "Clear",
-                                                  })
-                                                : null,
-                                              jsx("button", {
+                                  hasDismissAction
+                                    ? jsxs("div", {
+                                        className: "t3i-env-drawer__overload-actions",
+                                        children: [
+                                          item.canDismissUntilClear
+                                            ? jsx("button", {
                                                 type: "button",
                                                 className: "t3i-env-drawer__action-btn",
                                                 "data-t3i-env-clear": item.environmentId,
-                                                "data-clear-mode": "hour",
-                                                onClick: () => dismissOverload(item, "hour"),
-                                                children: "Mute 1h",
-                                              }),
-                                              jsx("button", {
-                                                type: "button",
-                                                className: "t3i-env-drawer__action-btn",
-                                                "data-t3i-env-clear": item.environmentId,
-                                                "data-clear-mode": "tomorrow",
-                                                onClick: () => dismissOverload(item, "tomorrow"),
-                                                children: "Until tomorrow",
-                                              }),
-                                            ],
-                                          })
-                                        : null,
-                                    ],
-                                  }),
+                                                "data-clear-mode": "untilClear",
+                                                onClick: () => dismissOverload(item, "untilClear"),
+                                                children: "Clear",
+                                              })
+                                            : null,
+                                          jsx("button", {
+                                            type: "button",
+                                            className: "t3i-env-drawer__action-btn",
+                                            "data-t3i-env-clear": item.environmentId,
+                                            "data-clear-mode": "hour",
+                                            onClick: () => dismissOverload(item, "hour"),
+                                            children: "Mute 1h",
+                                          }),
+                                          jsx("button", {
+                                            type: "button",
+                                            className: "t3i-env-drawer__action-btn",
+                                            "data-t3i-env-clear": item.environmentId,
+                                            "data-clear-mode": "tomorrow",
+                                            onClick: () => dismissOverload(item, "tomorrow"),
+                                            children: "Until tomorrow",
+                                          }),
+                                        ],
+                                      })
+                                    : null,
                                   HeaviestAgentsComp && item.pressure
                                     ? jsx("div", {
                                         className: "t3i-env-drawer__heaviest",
@@ -1145,8 +1176,8 @@ export function createEnvironmentsDrawerComponents({
                         ],
                       },
                       item.environmentId,
-                    ),
-                  ),
+                    );
+                  }),
                 }),
         }),
       ],
