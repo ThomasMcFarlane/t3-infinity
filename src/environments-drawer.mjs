@@ -80,19 +80,53 @@ export function writeDrawerOpenPreference(
   }
 }
 
+function isLoopbackOrEmptyUrl(urlStr) {
+  if (typeof urlStr !== "string" || !urlStr.trim()) return true;
+  let host = "";
+  try {
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(urlStr.trim())
+      ? urlStr.trim()
+      : `https://${urlStr.trim()}`;
+    host = new URL(withScheme).hostname.toLowerCase();
+  } catch {
+    return true;
+  }
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (host === "::1" || host === "[::1]" || host === "0.0.0.0") return true;
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  return false;
+}
+
 /**
  * Returns true if the given environment entry represents a local machine
  * rather than a root/remote environment.
  *
  * Matches upstream T3 0.1.17 & 0.1.19 predicates:
- * - target._tag === "PrimaryConnectionTarget"
+ * - target._tag === "PrimaryConnectionTarget" (unless backed by a non-loopback remote web origin)
  * - target._tag === "BearerConnectionTarget" && target.connectionId.startsWith("local:")
  * - env.isLocal === true || env.isPrimary === true
  * - primaryEnvironmentId != null && env.environmentId === primaryEnvironmentId
  */
 export function isLocalEnvironmentEntry(env, primaryEnvironmentId = null) {
   if (!env || typeof env !== "object") return true;
-  if (env.isLocal === true || env.isPrimary === true) return true;
+  if (env.isLocal === true) return true;
+
+  const target = env.entry?.target ?? env.target ?? null;
+  const displayUrl = typeof env.displayUrl === "string"
+    ? env.displayUrl
+    : typeof target?.url === "string"
+      ? target.url
+      : "";
+  const isRemoteWindowOrigin =
+    target && typeof target === "object"
+    && target._tag === "PrimaryConnectionTarget"
+    && target.kind === "window-origin"
+    && !isLoopbackOrEmptyUrl(displayUrl);
+
+  if (isRemoteWindowOrigin) return false;
+
+  if (env.isPrimary === true) return true;
 
   const envId = typeof env.environmentId === "string" ? env.environmentId : null;
   if (
@@ -103,7 +137,6 @@ export function isLocalEnvironmentEntry(env, primaryEnvironmentId = null) {
     return true;
   }
 
-  const target = env.entry?.target ?? env.target ?? null;
   if (target && typeof target === "object") {
     if (target._tag === "PrimaryConnectionTarget") return true;
     if (
@@ -169,6 +202,22 @@ export function getEnvironmentConnectionStatus(env) {
       detail: "Disconnected (reconnecting)",
     };
   }
+  if (rawPhase === "error") {
+    return {
+      connected: false,
+      state: "error",
+      label: "Disconnected",
+      detail: "Disconnected (error)",
+    };
+  }
+  if (rawPhase === "unsupported") {
+    return {
+      connected: false,
+      state: "unsupported",
+      label: "Disconnected",
+      detail: "Disconnected (unsupported)",
+    };
+  }
   return {
     connected: false,
     state: "disconnected",
@@ -230,7 +279,7 @@ export function normalizeNodeTelemetry(raw) {
 
 /**
  * Extract candidate node key(s) from a displayUrl/hostname without hardcoding names.
- * Example: "https://t3.hq0.dynacom.dev" -> ["t3.hq0.dynacom.dev", "hq0"]
+ * Example: "https://t3.node-a.example.com" -> ["t3.node-a.example.com", "node-a"]
  * Example: "https://worker-a.example.com:8443" -> ["worker-a.example.com", "worker-a"]
  */
 export function extractHostnameNodeCandidates(displayUrl) {
@@ -401,18 +450,9 @@ export function filterPersistentEnvironments(environments, options = {}) {
     if (!envId || seen.has(envId)) continue;
 
     if (!isEnvironmentEnabled(env)) continue;
-    if (isLocalEnvironmentEntry(env, primaryEnvironmentId)) continue;
+    const isLocal = isLocalEnvironmentEntry(env, primaryEnvironmentId);
 
-    seen.add(envId);
-
-    const rawLabel =
-      env.label ?? env.environmentLabel ?? env.entry?.target?.label ?? envId;
-    const label = String(rawLabel || envId).trim() || envId;
     const status = getEnvironmentConnectionStatus(env);
-    const displayUrl = typeof env.displayUrl === "string" ? env.displayUrl : "";
-    const pinned = Boolean(env.pinned ?? env.isPinned ?? env.entry?.pinned);
-    const telemetry = lookupEnvironmentTelemetry(telemetryMap, envId, label, displayUrl);
-
     let pressure = null;
     if (pressureByEnv instanceof Map) {
       pressure = pressureByEnv.get(envId) ?? null;
@@ -430,6 +470,17 @@ export function filterPersistentEnvironments(environments, options = {}) {
     }
 
     const overloaded = Array.isArray(pressureKinds) && pressureKinds.length > 0;
+    // Exclude local machines unless they are actively overloaded (never drop overload alerts).
+    if (isLocal && !overloaded) continue;
+
+    seen.add(envId);
+
+    const rawLabel =
+      env.label ?? env.environmentLabel ?? env.entry?.target?.label ?? envId;
+    const label = String(rawLabel || envId).trim() || envId;
+    const displayUrl = typeof env.displayUrl === "string" ? env.displayUrl : "";
+    const pinned = Boolean(env.pinned ?? env.isPinned ?? env.entry?.pinned);
+    const telemetry = lookupEnvironmentTelemetry(telemetryMap, envId, label, displayUrl);
     const canDismissUntilClear = Boolean(overloaded && pressure?.severeSince !== undefined);
 
     result.push({
@@ -445,6 +496,7 @@ export function filterPersistentEnvironments(environments, options = {}) {
       pressure,
       pressureKinds: overloaded ? pressureKinds : [],
       overloaded,
+      isLocalAlert: isLocal && overloaded,
       canDismissUntilClear,
     });
   }
@@ -656,8 +708,8 @@ function getSharedTelemetryStore() {
         return extractEnvironmentTelemetryMap(rtStore.getSnapshot());
       },
       subscribe(listener) {
-        return rtStore.subscribe((snapshot) => {
-          listener(extractEnvironmentTelemetryMap(snapshot));
+        return rtStore.subscribe(() => {
+          listener(extractEnvironmentTelemetryMap(rtStore.getSnapshot()));
         });
       },
     };
@@ -737,6 +789,13 @@ export function createEnvironmentsDrawerComponents({
     const setDismissals =
       typeof dismissalState?.[1] === "function" ? dismissalState[1] : null;
     const telemetryMap = useSharedTelemetry(React, resolvedTelemetry);
+    const [clockTick, setClockTick] = React.useState(() => Date.now());
+    React.useEffect(() => {
+      const id = setInterval(() => {
+        setClockTick(Date.now());
+      }, 60_000);
+      return () => clearInterval(id);
+    }, []);
 
     const items = React.useMemo(
       () =>
@@ -745,10 +804,10 @@ export function createEnvironmentsDrawerComponents({
           telemetryMap,
           pressureByEnv,
           dismissals,
-          nowMs: Date.now(),
+          nowMs: Math.max(clockTick, Date.now()),
           filterDismissed,
         }),
-      [rawEnvironments, primaryEnvironmentId, telemetryMap, pressureByEnv, dismissals],
+      [rawEnvironments, primaryEnvironmentId, telemetryMap, pressureByEnv, dismissals, clockTick],
     );
 
     const summary = React.useMemo(() => summarizeEnvironments(items), [items]);
@@ -824,14 +883,36 @@ export function createEnvironmentsDrawerComponents({
       resolvedController.toggle();
     }, []);
 
+    const hostRef = React.useRef ? React.useRef(null) : { current: null };
+    const hostPressureAttr = summary.overloaded > 0 ? "overloaded" : undefined;
+
+    React.useEffect(() => {
+      const host = hostRef.current;
+      const btn = host && typeof host.querySelector === "function" ? host.querySelector("button") : null;
+      if (!btn || typeof btn.setAttribute !== "function") return;
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+      btn.setAttribute("aria-pressed", open ? "true" : "false");
+      if (hostPressureAttr) {
+        btn.setAttribute("data-host-pressure", hostPressureAttr);
+      } else if (typeof btn.removeAttribute === "function") {
+        btn.removeAttribute("data-host-pressure");
+      }
+    }, [open, hostPressureAttr]);
+
     if (FooterButtonComp) {
-      return jsx(FooterButtonComp, {
-        icon: iconNode,
-        label,
-        onClick,
-        "aria-pressed": open,
-        "aria-expanded": open,
-        "data-host-pressure": summary.overloaded > 0 ? "overloaded" : undefined,
+      return jsx("span", {
+        ref: hostRef,
+        className: "t3i-env-toggle-host",
+        "data-open": open ? "true" : "false",
+        "data-host-pressure": hostPressureAttr,
+        children: jsx(FooterButtonComp, {
+          icon: iconNode,
+          label,
+          onClick,
+          "aria-pressed": open,
+          "aria-expanded": open,
+          "data-host-pressure": hostPressureAttr,
+        }),
       });
     }
 
@@ -1039,6 +1120,14 @@ export function createEnvironmentsDrawerComponents({
                                                 "data-clear-mode": "hour",
                                                 onClick: () => dismissOverload(item, "hour"),
                                                 children: "Mute 1h",
+                                              }),
+                                              jsx("button", {
+                                                type: "button",
+                                                className: "t3i-env-drawer__action-btn",
+                                                "data-t3i-env-clear": item.environmentId,
+                                                "data-clear-mode": "tomorrow",
+                                                onClick: () => dismissOverload(item, "tomorrow"),
+                                                children: "Until tomorrow",
                                               }),
                                             ],
                                           })

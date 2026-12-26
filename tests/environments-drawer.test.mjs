@@ -519,4 +519,111 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
     assert.match(css, /\.dark\s+\.t3i-env-drawer/);
     assert.match(css, /@media\s*\(max-width:\s*640px\)/);
   });
+
+  test("mo-cfarms R1: real runtime-versions store notify() updates telemetry, remote window-origin primary and overloaded local alerts are preserved, and Until tomorrow + error/unsupported statuses work", async () => {
+    const { createRuntimeVersionsStore } = await import("../src/runtime-versions.mjs");
+
+    // 1. Real runtime-versions store calls listener() with NO arguments -> subscriber must read getSnapshot().
+    let fetchCount = 0;
+    const realRtStore = createRuntimeVersionsStore({
+      fetchImpl: async () => {
+        fetchCount += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            latest: null,
+            threads: {},
+            nodes: {
+              "node-a": { cpuPercent: 42, memoryPercent: 81 },
+            },
+          }),
+        };
+      },
+      pollIntervalMs: 0,
+      win: {
+        location: {
+          protocol: "https:",
+          hostname: "t3.node-a.example.com",
+          host: "t3.node-a.example.com",
+          origin: "https://t3.node-a.example.com",
+          href: "https://t3.node-a.example.com/",
+        },
+      },
+    });
+    const received = [];
+    const unsub = realRtStore.subscribe(() => {
+      received.push(extractEnvironmentTelemetryMap(realRtStore.getSnapshot()));
+    });
+    await realRtStore.refresh();
+    unsub();
+    assert.equal(fetchCount >= 1, true);
+    assert.equal(received.length >= 1, true);
+    const lastMap = received[received.length - 1];
+    assert.deepEqual(lastMap.get("node-a"), { cpuPercent: 42, memoryPercent: 81 });
+
+    // 2. Remote window-origin primary is NOT local; loopback primary IS local unless overloaded.
+    const remotePrimary = {
+      environmentId: "env-remote-primary",
+      label: "Node A",
+      displayUrl: "https://t3.node-a.example.com",
+      entry: { enabled: true, target: { _tag: "PrimaryConnectionTarget", kind: "window-origin" } },
+      connection: { phase: "connected" },
+    };
+    const localPrimaryHealthy = {
+      environmentId: "env-local-healthy",
+      label: "Local Mac",
+      displayUrl: "http://127.0.0.1:3773",
+      entry: { enabled: true, target: { _tag: "PrimaryConnectionTarget", kind: "window-origin" } },
+      connection: { phase: "connected" },
+    };
+    const localPrimaryOverloaded = {
+      environmentId: "env-local-hot",
+      label: "Local Hot",
+      displayUrl: "http://localhost:3773",
+      entry: { enabled: true, target: { _tag: "PrimaryConnectionTarget", kind: "window-origin" } },
+      connection: { phase: "connected" },
+    };
+    const filtered = filterPersistentEnvironments(
+      [remotePrimary, localPrimaryHealthy, localPrimaryOverloaded],
+      {
+        primaryEnvironmentId: "env-remote-primary",
+        pressureByEnv: new Map([
+          ["env-local-hot", { cpu: "severe", memory: "normal", io: "normal", disk: "normal", severeSince: 1000 }],
+        ]),
+      },
+    );
+    assert.equal(filtered.some((e) => e.environmentId === "env-remote-primary"), true, "remote window-origin primary is shown");
+    assert.equal(filtered.some((e) => e.environmentId === "env-local-healthy"), false, "healthy loopback local primary is hidden");
+    assert.equal(filtered.some((e) => e.environmentId === "env-local-hot" && e.overloaded && e.isLocalAlert), true, "overloaded local primary alert is preserved");
+
+    // 3. Distinct status details for error and unsupported.
+    assert.equal(getEnvironmentConnectionStatus({ connection: { phase: "error" } }).detail, "Disconnected (error)");
+    assert.equal(getEnvironmentConnectionStatus({ connection: { phase: "unsupported" } }).detail, "Disconnected (unsupported)");
+
+    // 4. Until tomorrow mute button renders and invokes applyDismissal("tomorrow").
+    const storage = makeMemoryStorage({ [STORAGE_KEY_OPEN]: "true" });
+    const controller = createDrawerStateController(storage, STORAGE_KEY_OPEN);
+    const fakeReact = makeFakeReact();
+    let lastMode = null;
+    const { PersistentEnvironmentsPanel } = createEnvironmentsDrawerComponents({
+      React: fakeReact.React,
+      jsx: fakeReact.jsx,
+      jsxs: fakeReact.jsxs,
+      controller,
+      telemetryStore: { getSnapshot: () => new Map(), subscribe: () => () => {} },
+      useEnvironments: () => ({ environments: [localPrimaryOverloaded] }),
+      usePrimaryEnvironmentId: () => "env-local-hot",
+      useHostPressureMap: () => new Map([["env-local-hot", { cpu: "severe", severeSince: 1000 }]]),
+      useDismissals: () => [[], (updater) => { updater([]); }],
+      filterDismissed: () => ["cpu"],
+      applyDismissal: (_prev, _strained, mode) => { lastMode = mode; return []; },
+    });
+    fakeReact.reset();
+    const panelTree = PersistentEnvironmentsPanel();
+    const tomorrowBtn = findAll(panelTree, (n) => n.props["data-clear-mode"] === "tomorrow");
+    assert.equal(tomorrowBtn.length, 1);
+    tomorrowBtn[0].props.onClick();
+    assert.equal(lastMode, "tomorrow");
+  });
 });

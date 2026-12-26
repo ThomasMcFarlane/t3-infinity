@@ -52,7 +52,7 @@ V0119_POPOVER_DEF = (
 V0119_POPOVER_NEW = (
     "const trialEnvDrawer=trialCreateEnvironmentsDrawerComponents({"
     "React:Z,jsx:Q.jsx,jsxs:Q.jsxs,"
-    "useEnvironments:rf,usePrimaryEnvironmentId:Zn,"
+    "useEnvironments:rf,usePrimaryEnvironmentId:bf,"
     "useHostPressureMap:()=>oi(ke),"
     "useDismissals:()=>W(YW,[],HW),"
     "filterDismissed:GW,applyDismissal:JW,"

@@ -1,34 +1,42 @@
 /* Unified Persistent Environments Toggle & Bottom-Left Panel (mo-cfarms) */
-.t3i-env-toggle__icon-wrap {
-  position: relative;
+.t3i-env-toggle-host {
   display: inline-flex;
   align-items: center;
   justify-content: center;
 }
 
+.t3i-env-toggle__icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+}
+
 .t3i-env-toggle__svg {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
   display: block;
 }
 
 .t3i-env-toggle__badge {
   position: absolute;
-  top: -6px;
-  right: -7px;
-  min-width: 14px;
-  height: 14px;
+  top: 0;
+  right: 0;
+  min-width: 13px;
+  height: 13px;
   padding: 0 3px;
   border-radius: 9999px;
   font-size: 9px;
   font-weight: 700;
-  line-height: 14px;
+  line-height: 13px;
   text-align: center;
   font-variant-numeric: tabular-nums;
   /* Light & dark safe high-contrast alert badge (WCAG AA >= 4.5:1) */
   background: #b91c1c;
   color: #ffffff;
-  box-shadow: 0 0 0 1.5px var(--sidebar, #ffffff);
+  box-shadow: 0 0 0 1px var(--sidebar, #ffffff);
   pointer-events: none;
 }
 
@@ -494,6 +502,32 @@
   min-width: 0;
   overflow-x: clip;
   font-size: 11px;
+  color: #1e293b;
+}
+
+.t3i-env-drawer__heaviest .text-muted-foreground,
+.t3i-env-drawer__heaviest [class*="text-muted"],
+.t3i-env-drawer__heaviest .opacity-70,
+.t3i-env-drawer__heaviest .opacity-75 {
+  color: #334155 !important;
+  opacity: 1 !important;
+}
+
+.dark .t3i-env-drawer__heaviest,
+[data-theme="dark"] .t3i-env-drawer__heaviest {
+  color: #e2e8f0;
+}
+
+.dark .t3i-env-drawer__heaviest .text-muted-foreground,
+[data-theme="dark"] .t3i-env-drawer__heaviest .text-muted-foreground,
+.dark .t3i-env-drawer__heaviest [class*="text-muted"],
+[data-theme="dark"] .t3i-env-drawer__heaviest [class*="text-muted"],
+.dark .t3i-env-drawer__heaviest .opacity-70,
+[data-theme="dark"] .t3i-env-drawer__heaviest .opacity-70,
+.dark .t3i-env-drawer__heaviest .opacity-75,
+[data-theme="dark"] .t3i-env-drawer__heaviest .opacity-75 {
+  color: #cbd5e1 !important;
+  opacity: 1 !important;
 }
 
 .t3i-env-drawer__empty {
