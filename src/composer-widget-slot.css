@@ -172,7 +172,10 @@
 .t3-composer-widget-slot[data-voice-dock-active="true"][data-voice-join-mode="inset"] .t3-composer-voice-dock [data-slot="voice-input-pill"],
 .t3-composer-voice-dock[data-voice-dock-hosted="true"][data-voice-join-mode="inset"] [data-chat-composer-dictation-pill="true"] > div,
 .t3-composer-voice-dock[data-voice-dock-hosted="true"][data-voice-join-mode="inset"] [data-t3-voice-status-docked="true"] > div,
-.t3-composer-voice-dock[data-voice-dock-hosted="true"][data-voice-join-mode="inset"] [data-slot="voice-input-pill"] {
+.t3-composer-voice-dock[data-voice-dock-hosted="true"][data-voice-join-mode="inset"] [data-slot="voice-input-pill"],
+.t3-composer-voice-dock[data-t3-native-voice-dock="true"] [data-chat-composer-dictation-pill="true"] > div,
+.t3-composer-voice-dock[data-t3-native-voice-dock="true"] [data-t3-voice-status-docked="true"] > div,
+.t3-composer-voice-dock[data-t3-native-voice-dock="true"] [data-slot="voice-input-pill"] {
   background: transparent !important;
   border: 0 !important;
   border-radius: 0 !important;

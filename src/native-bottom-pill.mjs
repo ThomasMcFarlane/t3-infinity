@@ -17,25 +17,45 @@
 
 import {
   DEFAULT_DURATION_STOPS_SECS,
+  RUNNING_TASK_STATUSES,
   buildApprovalAnswerBody,
   buildStructuredAnswers,
+  collectThreadIdentifiers,
+  computeTaskDurationMs,
   createMomentoApiClient,
   extractHostChatKey,
   filterIssuesByScope,
   filterQuestionsByScope,
+  formatElapsedDurationMs,
+  formatProjectShortName,
   isApprovalQuestion,
+  isOpaqueThreadId,
   partitionScopedIssues,
+  publishHostQuestionSync,
+  resolveAgentDisplayLabel,
   resolveApprovalOptions,
+  resolveContextProjectIconUrl,
   resolveDurationControlSpec,
+  sanitizeProjectIconUrl,
+  subscribeHostQuestionSync,
   validateQuestionDrafts,
 } from "./momento-api-client.mjs";
 import {
   executeOpenThreadRequest,
   getHostOpenThreadHandler,
+  getHostRightPanelBridge,
 } from "./t3-composer-bridge.mjs";
 import {
   getHostApprovalsStore,
 } from "./host-approvals.mjs";
+import {
+  getVoiceDockStore,
+} from "./voice-dock.mjs";
+import {
+  WIDGET_PROTOCOL,
+  getHostThreadIdResolver,
+  getWidgetAttentionStore,
+} from "./widget-attention.mjs";
 
 export { DEFAULT_DURATION_STOPS_SECS, resolveDurationControlSpec };
 
@@ -153,14 +173,419 @@ function buildMonogram(name) {
   return (parts[0] ?? clean).slice(0, 2).toUpperCase();
 }
 
-function sanitizeProjectIconUrl(url) {
-  if (typeof url !== "string") return null;
-  const trimmed = url.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith("https://") || trimmed.startsWith("http://") || trimmed.startsWith("/") || trimmed.startsWith("data:image/")) {
-    return trimmed;
+/* ---- Safe React-only Question Markdown renderer (zero innerHTML / XSS-safe) ---- */
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+
+export function safeQuestionLinkHref(rawHref) {
+  if (typeof rawHref !== "string") return null;
+  const trimmed = rawHref.trim();
+  if (!trimmed || trimmed.startsWith("//") || CONTROL_CHAR_RE.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto === "https:" || proto === "http:") {
+      if (parsed.username || parsed.password) return null;
+      return parsed.href;
+    }
+    if (proto === "mailto:") {
+      return parsed.href;
+    }
+  } catch {
+    return null;
   }
   return null;
+}
+
+function renderInlineMarkdown(jsx, source, { stopLinkPropagation = false, keyPrefix = "in" } = {}) {
+  const text = typeof source === "string" ? source : "";
+  if (!text) return null;
+  const nodes = [];
+  let cursor = 0;
+  let tokIdx = 0;
+
+  const pushText = (str) => {
+    if (!str) return;
+    if (nodes.length > 0 && typeof nodes[nodes.length - 1] === "string") {
+      nodes[nodes.length - 1] += str;
+    } else {
+      nodes.push(str);
+    }
+  };
+
+  while (cursor < text.length) {
+    // Escaped punctuation
+    if (text[cursor] === "\\" && cursor + 1 < text.length && /[\\`*_{}[\]()#+\-.!~|>]/.test(text[cursor + 1])) {
+      pushText(text[cursor + 1]);
+      cursor += 2;
+      continue;
+    }
+
+    // Inline code span: `...` or ``...``
+    if (text[cursor] === "`") {
+      let tickEnd = cursor;
+      while (tickEnd < text.length && text[tickEnd] === "`") tickEnd += 1;
+      const fence = text.slice(cursor, tickEnd);
+      const closeIdx = text.indexOf(fence, tickEnd);
+      if (closeIdx !== -1) {
+        let codeContent = text.slice(tickEnd, closeIdx);
+        if (codeContent.length >= 2 && codeContent.startsWith(" ") && codeContent.endsWith(" ") && /[^ ]/.test(codeContent)) {
+          codeContent = codeContent.slice(1, -1);
+        }
+        nodes.push(jsx("code", { children: codeContent }, `${keyPrefix}-c-${tokIdx++}`));
+        cursor = closeIdx + fence.length;
+        continue;
+      }
+      pushText(fence);
+      cursor = tickEnd;
+      continue;
+    }
+
+    // Markdown link: [label](href)
+    if (text[cursor] === "[") {
+      const closeBracket = text.indexOf("]", cursor + 1);
+      if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
+        const closeParen = text.indexOf(")", closeBracket + 2);
+        if (closeParen !== -1) {
+          const label = text.slice(cursor + 1, closeBracket);
+          const rawHref = text.slice(closeBracket + 2, closeParen).trim();
+          const safeHref = safeQuestionLinkHref(rawHref);
+          const labelChildren = renderInlineMarkdown(jsx, label, {
+            stopLinkPropagation,
+            keyPrefix: `${keyPrefix}-l${tokIdx}`,
+          });
+          if (safeHref) {
+            nodes.push(
+              jsx("a", {
+                href: safeHref,
+                target: "_blank",
+                rel: "noopener noreferrer",
+                onClick: stopLinkPropagation ? (e) => { e?.stopPropagation?.(); } : undefined,
+                children: labelChildren ?? label,
+              }, `${keyPrefix}-a-${tokIdx++}`),
+            );
+          } else {
+            pushText(label);
+          }
+          cursor = closeParen + 1;
+          continue;
+        }
+      }
+    }
+
+    // Bold: **text** or __text__
+    if (
+      (text.startsWith("**", cursor) || text.startsWith("__", cursor))
+      && cursor + 2 < text.length
+      && text[cursor + 2] !== " "
+    ) {
+      const delim = text.slice(cursor, cursor + 2);
+      const closeIdx = text.indexOf(delim, cursor + 2);
+      if (closeIdx !== -1 && closeIdx > cursor + 2) {
+        const inner = text.slice(cursor + 2, closeIdx);
+        nodes.push(
+          jsx("strong", {
+            children: renderInlineMarkdown(jsx, inner, {
+              stopLinkPropagation,
+              keyPrefix: `${keyPrefix}-b${tokIdx}`,
+            }),
+          }, `${keyPrefix}-b-${tokIdx++}`),
+        );
+        cursor = closeIdx + 2;
+        continue;
+      }
+    }
+
+    // Strikethrough: ~~text~~
+    if (text.startsWith("~~", cursor) && cursor + 2 < text.length && text[cursor + 2] !== " ") {
+      const closeIdx = text.indexOf("~~", cursor + 2);
+      if (closeIdx !== -1 && closeIdx > cursor + 2) {
+        const inner = text.slice(cursor + 2, closeIdx);
+        nodes.push(
+          jsx("del", {
+            children: renderInlineMarkdown(jsx, inner, {
+              stopLinkPropagation,
+              keyPrefix: `${keyPrefix}-d${tokIdx}`,
+            }),
+          }, `${keyPrefix}-d-${tokIdx++}`),
+        );
+        cursor = closeIdx + 2;
+        continue;
+      }
+    }
+
+    // Italic: *text* or _text_ (underscore only on word boundary so snake_case is preserved)
+    if (
+      (text[cursor] === "*" || text[cursor] === "_")
+      && text[cursor + 1] !== text[cursor]
+      && text[cursor + 1] !== " "
+      && (text[cursor] === "*" || cursor === 0 || !/[A-Za-z0-9]/.test(text[cursor - 1]))
+    ) {
+      const delim = text[cursor];
+      let closeIdx = text.indexOf(delim, cursor + 1);
+      while (closeIdx !== -1 && delim === "_" && closeIdx + 1 < text.length && /[A-Za-z0-9]/.test(text[closeIdx + 1])) {
+        closeIdx = text.indexOf(delim, closeIdx + 1);
+      }
+      if (closeIdx !== -1 && closeIdx > cursor + 1 && text[closeIdx - 1] !== " ") {
+        const inner = text.slice(cursor + 1, closeIdx);
+        nodes.push(
+          jsx("em", {
+            children: renderInlineMarkdown(jsx, inner, {
+              stopLinkPropagation,
+              keyPrefix: `${keyPrefix}-i${tokIdx}`,
+            }),
+          }, `${keyPrefix}-i-${tokIdx++}`),
+        );
+        cursor = closeIdx + 1;
+        continue;
+      }
+    }
+
+    // Line break
+    if (text[cursor] === "\n") {
+      nodes.push(jsx("br", {}, `${keyPrefix}-br-${tokIdx++}`));
+      cursor += 1;
+      continue;
+    }
+
+    pushText(text[cursor]);
+    cursor += 1;
+  }
+
+  return nodes.length === 1 ? nodes[0] : nodes;
+}
+
+function isTableSeparatorLine(line) {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return false;
+  const cells = trimmed.replace(/^\|/, "").replace(/\|$/, "").split("|");
+  return cells.length >= 2 && cells.every((cell) => /^\s*:?-{3,}:?\s*$/.test(cell));
+}
+
+function splitTableRow(line) {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+}
+
+export function renderQuestionMarkdown(jsx, text, { inline = false, stopLinkPropagation = false } = {}, key = "md") {
+  const raw = typeof text === "string" ? text.replace(/\r\n?/g, "\n") : "";
+  if (!raw) return null;
+
+  if (inline) {
+    return jsx("span", {
+      className: "question-markdown is-inline",
+      "data-t3-pill-markdown": "inline",
+      children: renderInlineMarkdown(jsx, raw, { stopLinkPropagation, keyPrefix: `${key}-il` }),
+    }, key);
+  }
+
+  const lines = raw.split("\n");
+  const blocks = [];
+  let i = 0;
+  let bIdx = 0;
+
+  const isBlockStart = (idx) => {
+    const line = lines[idx] ?? "";
+    const trimmed = line.trim();
+    if (!trimmed) return true;
+    if (/^(?:```|~~~)/.test(trimmed)) return true;
+    if (/^#{1,6}\s+/.test(trimmed)) return true;
+    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) return true;
+    if (/^>\s?/.test(trimmed)) return true;
+    if (/^[-*+]\s+/.test(line.trimStart())) return true;
+    if (/^\d+\.\s+/.test(line.trimStart())) return true;
+    if (line.includes("|") && idx + 1 < lines.length && isTableSeparatorLine(lines[idx + 1])) return true;
+    return false;
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block
+    const fenceMatch = trimmed.match(/^(```|~~~)\s*([A-Za-z0-9_+#.-]*)/);
+    if (fenceMatch) {
+      const fence = fenceMatch[1];
+      const lang = fenceMatch[2] || "";
+      i += 1;
+      const codeLines = [];
+      while (i < lines.length && !lines[i].trim().startsWith(fence)) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      const codeText = codeLines.join("\n");
+      blocks.push(
+        jsx("div", {
+          className: "qm-code-block",
+          children: [
+            jsx("div", {
+              className: "qm-code-header",
+              children: [
+                jsx("span", {
+                  className: `qm-code-lang${lang ? "" : " is-empty"}`,
+                  children: lang || "text",
+                }, "lang"),
+                jsx("button", {
+                  type: "button",
+                  className: "qm-code-copy",
+                  "aria-label": "Copy code",
+                  onClick: (event) => {
+                    event?.stopPropagation?.();
+                    try {
+                      void globalThis?.navigator?.clipboard?.writeText?.(codeText);
+                    } catch {
+                      // Best-effort clipboard write.
+                    }
+                  },
+                  children: "Copy",
+                }, "copy"),
+              ],
+            }, "hdr"),
+            jsx("pre", {
+              children: jsx("code", { children: codeText }, "code"),
+            }, "pre"),
+          ],
+        }, `${key}-cb-${bIdx++}`),
+      );
+      continue;
+    }
+
+    // Heading
+    const headingMatch = trimmed.match(/^(#{1,6})\s+(.*)$/);
+    if (headingMatch) {
+      const level = Math.min(6, Math.max(1, headingMatch[1].length));
+      const tag = `h${level}`;
+      blocks.push(
+        jsx(tag, {
+          children: renderInlineMarkdown(jsx, headingMatch[2], { stopLinkPropagation, keyPrefix: `${key}-h${bIdx}` }),
+        }, `${key}-h-${bIdx++}`),
+      );
+      i += 1;
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      blocks.push(jsx("hr", {}, `${key}-hr-${bIdx++}`));
+      i += 1;
+      continue;
+    }
+
+    // Blockquote
+    if (/^>\s?/.test(trimmed)) {
+      const quoteLines = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, ""));
+        i += 1;
+      }
+      blocks.push(
+        jsx("blockquote", {
+          children: jsx("p", {
+            children: renderInlineMarkdown(jsx, quoteLines.join("\n"), { stopLinkPropagation, keyPrefix: `${key}-q${bIdx}` }),
+          }, "p"),
+        }, `${key}-bq-${bIdx++}`),
+      );
+      continue;
+    }
+
+    // GFM Table
+    if (line.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        bodyRows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      blocks.push(
+        jsx("table", {
+          children: [
+            jsx("thead", {
+              children: jsx("tr", {
+                children: headers.map((cell, ci) =>
+                  jsx("th", {
+                    children: renderInlineMarkdown(jsx, cell, { stopLinkPropagation, keyPrefix: `${key}-th${bIdx}-${ci}` }),
+                  }, `th-${ci}`),
+                ),
+              }, "tr"),
+            }, "thead"),
+            jsx("tbody", {
+              children: bodyRows.map((row, ri) =>
+                jsx("tr", {
+                  children: headers.map((_, ci) =>
+                    jsx("td", {
+                      children: renderInlineMarkdown(jsx, row[ci] ?? "", { stopLinkPropagation, keyPrefix: `${key}-td${bIdx}-${ri}-${ci}` }),
+                    }, `td-${ci}`),
+                  ),
+                }, `tr-${ri}`),
+              ),
+            }, "tbody"),
+          ],
+        }, `${key}-tbl-${bIdx++}`),
+      );
+      continue;
+    }
+
+    // Unordered list
+    if (/^[-*+]\s+/.test(line.trimStart())) {
+      const items = [];
+      while (i < lines.length && /^[-*+]\s+/.test(lines[i].trimStart())) {
+        items.push(lines[i].trimStart().replace(/^[-*+]\s+/, ""));
+        i += 1;
+      }
+      blocks.push(
+        jsx("ul", {
+          children: items.map((itemText, li) =>
+            jsx("li", {
+              children: renderInlineMarkdown(jsx, itemText, { stopLinkPropagation, keyPrefix: `${key}-ul${bIdx}-${li}` }),
+            }, `li-${li}`),
+          ),
+        }, `${key}-ul-${bIdx++}`),
+      );
+      continue;
+    }
+
+    // Ordered list
+    if (/^\d+\.\s+/.test(line.trimStart())) {
+      const items = [];
+      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trimStart())) {
+        items.push(lines[i].trimStart().replace(/^\d+\.\s+/, ""));
+        i += 1;
+      }
+      blocks.push(
+        jsx("ol", {
+          children: items.map((itemText, li) =>
+            jsx("li", {
+              children: renderInlineMarkdown(jsx, itemText, { stopLinkPropagation, keyPrefix: `${key}-ol${bIdx}-${li}` }),
+            }, `li-${li}`),
+          ),
+        }, `${key}-ol-${bIdx++}`),
+      );
+      continue;
+    }
+
+    // Paragraph
+    const paraLines = [line];
+    i += 1;
+    while (i < lines.length && !isBlockStart(i)) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    blocks.push(
+      jsx("p", {
+        children: renderInlineMarkdown(jsx, paraLines.join("\n"), { stopLinkPropagation, keyPrefix: `${key}-p${bIdx}` }),
+      }, `${key}-p-${bIdx++}`),
+    );
+  }
+
+  return jsx("div", {
+    className: "question-markdown",
+    "data-t3-pill-markdown": "block",
+    children: blocks,
+  }, key);
 }
 
 /* ---- Hidden / control character scanner (verbatim from Momento HostApprovalCard.tsx) ---- */
@@ -621,9 +1046,14 @@ function renderT3Icon(jsx, key = "t3-ico") {
   }, key);
 }
 
-function renderActiveAgentRing(jsx, { model, provider, paused = false } = {}, key = "ring") {
+function renderActiveAgentRing(jsx, { model, provider, paused = false, staticFleet = false } = {}, key = "ring") {
+  const ringClass = staticFleet
+    ? "ast-ring is-static"
+    : paused
+      ? "ast-ring is-paused"
+      : "ast-ring";
   return jsx("span", {
-    className: paused ? "ast-ring is-paused" : "ast-ring",
+    className: ringClass,
     "aria-hidden": "true",
     children: [
       jsx("svg", {
@@ -633,16 +1063,18 @@ function renderActiveAgentRing(jsx, { model, provider, paused = false } = {}, ke
         height: "22",
         children: [
           jsx("circle", { className: "ast-ring-track", cx: "11", cy: "11", r: "10", fill: "none", strokeWidth: "1.5" }, "tr"),
-          jsx("circle", {
-            className: "ast-ring-arc",
-            cx: "11",
-            cy: "11",
-            r: "10",
-            fill: "none",
-            strokeWidth: "1.5",
-            strokeLinecap: "round",
-            strokeDasharray: "16 48",
-          }, "arc"),
+          ...(!staticFleet && !paused
+            ? [jsx("circle", {
+              className: "ast-ring-arc",
+              cx: "11",
+              cy: "11",
+              r: "10",
+              fill: "none",
+              strokeWidth: "1.5",
+              strokeLinecap: "round",
+              strokeDasharray: "16 48",
+            }, "arc")]
+            : []),
         ],
       }, "svg"),
       jsx("span", {
@@ -653,9 +1085,109 @@ function renderActiveAgentRing(jsx, { model, provider, paused = false } = {}, ke
   }, key);
 }
 
-function renderProjectIcon(jsx, { projectKey, iconUrl = null, size = "xs", className = "ast-project-icon" } = {}, key = "proj-ico") {
+function renderBackChevIcon(jsx, key = "back-chev") {
+  return jsx("svg", {
+    viewBox: "0 0 12 12",
+    width: "12",
+    height: "12",
+    "aria-hidden": "true",
+    focusable: "false",
+    children: jsx("path", {
+      d: "M7.5 2.5L4 6l3.5 3.5",
+      fill: "none",
+      stroke: "currentColor",
+      strokeWidth: "1.5",
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+    }, "p"),
+  }, key);
+}
+
+function renderRightPanelIcon(jsx, key = "rp-ico") {
+  return jsx("svg", {
+    viewBox: "0 0 16 16",
+    width: "13",
+    height: "13",
+    "aria-hidden": "true",
+    focusable: "false",
+    children: [
+      jsx("rect", {
+        x: "2",
+        y: "2.5",
+        width: "12",
+        height: "11",
+        rx: "2",
+        fill: "none",
+        stroke: "currentColor",
+        strokeWidth: "1.4",
+      }, "r"),
+      jsx("path", {
+        d: "M9.75 2.5v11",
+        fill: "none",
+        stroke: "currentColor",
+        strokeWidth: "1.4",
+      }, "l"),
+    ],
+  }, key);
+}
+
+function renderPaperclipIcon(jsx, key = "clip-ico") {
+  return jsx("svg", {
+    viewBox: "0 0 16 16",
+    width: "15",
+    height: "15",
+    "aria-hidden": "true",
+    focusable: "false",
+    children: jsx("path", {
+      d: "M11.6 4.6 6.4 9.8a1.5 1.5 0 0 0 2.12 2.12l5.2-5.2a3 3 0 1 0-4.24-4.24L3.9 8.06a4.5 4.5 0 0 0 6.36 6.36l4.6-4.6",
+      fill: "none",
+      stroke: "currentColor",
+      strokeWidth: "1.35",
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+    }, "p"),
+  }, key);
+}
+
+function renderMicIcon(jsx, key = "mic-ico") {
+  return jsx("svg", {
+    viewBox: "0 0 16 16",
+    width: "15",
+    height: "15",
+    "aria-hidden": "true",
+    focusable: "false",
+    children: [
+      jsx("rect", {
+        x: "5.75",
+        y: "2",
+        width: "4.5",
+        height: "7.5",
+        rx: "2.25",
+        fill: "none",
+        stroke: "currentColor",
+        strokeWidth: "1.4",
+      }, "r"),
+      jsx("path", {
+        d: "M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.25M5.75 14.25h4.5",
+        fill: "none",
+        stroke: "currentColor",
+        strokeWidth: "1.4",
+        strokeLinecap: "round",
+      }, "p"),
+    ],
+  }, key);
+}
+
+function renderProjectIcon(jsx, {
+  projectKey,
+  iconUrl = null,
+  allowedIconOrigins = null,
+  onIconError = null,
+  size = "xs",
+  className = "ast-project-icon",
+} = {}, key = "proj-ico") {
   const cleanKey = typeof projectKey === "string" ? projectKey.trim() : "";
-  const safeUrl = sanitizeProjectIconUrl(iconUrl);
+  const safeUrl = sanitizeProjectIconUrl(iconUrl, allowedIconOrigins);
   const shortName = formatShortProject(cleanKey) || cleanKey;
   const hue = deterministicHue(`project:${cleanKey}`);
   return jsx("span", {
@@ -663,7 +1195,12 @@ function renderProjectIcon(jsx, { projectKey, iconUrl = null, size = "xs", class
     style: safeUrl ? undefined : { "--badge-hue": String(hue) },
     "aria-hidden": "true",
     children: safeUrl
-      ? jsx("img", { src: safeUrl, alt: "", loading: "lazy" }, "img")
+      ? jsx("img", {
+        src: safeUrl,
+        alt: "",
+        loading: "lazy",
+        onError: onIconError ? () => onIconError(safeUrl) : undefined,
+      }, "img")
       : jsx("span", { className: "entity-icon-glyph", children: buildMonogram(shortName) }, "glyph"),
   }, key);
 }
@@ -672,6 +1209,8 @@ function renderMetaProjectLine(jsx, {
   projectKey,
   projectName = null,
   iconUrl = null,
+  allowedIconOrigins = null,
+  onIconError = null,
   threadTitle = null,
   extraMeta = null,
   className = "",
@@ -710,7 +1249,7 @@ function renderMetaProjectLine(jsx, {
         ? [jsx("span", {
           className: "ast-meta-project",
           children: [
-            renderProjectIcon(jsx, { projectKey: cleanProject ?? fullProjectLabel ?? "", iconUrl }, "pico"),
+            renderProjectIcon(jsx, { projectKey: cleanProject ?? fullProjectLabel ?? "", iconUrl, allowedIconOrigins, onIconError }, "pico"),
             ...(projectLabelContent
               ? [jsx("span", { className: "ast-meta-project-name", title: projectTooltip, children: projectLabelContent }, "pname")]
               : []),
@@ -955,15 +1494,6 @@ function formatCpuLabel(milli) {
   return `${Math.round(milli)}m`;
 }
 
-function isOpaqueThreadId(val) {
-  if (typeof val !== "string") return false;
-  const trimmed = val.trim();
-  if (!trimmed) return false;
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed)
-    || /^(?:hq\d*|eu\d*):[0-9a-f-]{16,}$/i.test(trimmed)
-    || /^mcp:launch:[0-9a-f]{16,}$/i.test(trimmed);
-}
-
 function formatDetailKey(key) {
   const cleaned = String(key ?? "").replace(/[_-]+/g, " ").trim();
   if (!cleaned) return "";
@@ -1082,28 +1612,12 @@ function extractApprovalDetails(approval, askedBy = null) {
   return rows;
 }
 
-function extractHostApprovalDetails(approval) {
-  if (!approval || typeof approval !== "object") return EMPTY_LIST;
-  const rows = [];
-  const pushRow = (label, value, mono = false) => {
-    const formatted = formatApprovalFieldValue(value);
-    if (formatted) rows.push({ label, value: formatted, ...(mono ? { mono: true } : {}) });
-  };
-  if (approval.appName && approval.appName !== approval.title) {
-    pushRow("App", approval.appName);
-  }
-  if (approval.fullAccessOverride) {
-    pushRow("Access", "Full-access override");
-  }
-  return rows;
-}
-
 const DEFAULT_HOST_DECISION_META = Object.freeze({
-  accept: { label: "Approve", variant: "primary", order: 0 },
-  acceptForSession: { label: "This session", variant: "secondary", order: 1 },
-  acceptAlways: { label: "Always", variant: "secondary", order: 2 },
-  decline: { label: "Deny", variant: "danger", order: 3 },
-  cancel: { label: "Cancel", variant: "danger", order: 4 },
+  cancel: { label: "Cancel", busyLabel: "Cancelling...", variant: "danger", order: 0 },
+  decline: { label: "Deny", busyLabel: "Denying...", variant: "danger", order: 1 },
+  acceptForSession: { label: "Always allow", busyLabel: "Allowing...", variant: "secondary", order: 2 },
+  acceptAlways: { label: "Always allow (global)", busyLabel: "Allowing...", variant: "secondary", order: 3 },
+  accept: { label: "Approve", busyLabel: "Approving...", variant: "primary", order: 4 },
 });
 
 function resolveHostApprovalActions(item) {
@@ -1112,11 +1626,16 @@ function resolveHostApprovalActions(item) {
       .filter((opt) => opt && typeof opt.decision === "string" && opt.decision.trim())
       .map((opt) => {
         const decision = opt.decision.trim();
-        const meta = DEFAULT_HOST_DECISION_META[decision] ?? { label: decision, variant: "secondary", order: 9 };
+        const meta = DEFAULT_HOST_DECISION_META[decision] ?? {
+          label: decision,
+          busyLabel: "Submitting...",
+          variant: "secondary",
+          order: 9,
+        };
         const label = typeof opt.label === "string" && opt.label.trim() ? opt.label.trim() : meta.label;
         const scope = typeof opt.scope === "string" && opt.scope.trim() ? opt.scope.trim() : null;
         const warning = typeof opt.warning === "string" && opt.warning.trim() ? opt.warning.trim() : null;
-        return { decision, label, variant: meta.variant, order: meta.order, scope, warning };
+        return { decision, label, busyLabel: meta.busyLabel, variant: meta.variant, order: meta.order, scope, warning };
       })
     : [];
 
@@ -1126,7 +1645,7 @@ function resolveHostApprovalActions(item) {
 
   const rawDecisions = Array.isArray(item?.decisions) && item.decisions.length > 0
     ? item.decisions
-    : ["accept", ...(item?.allowSession ? ["acceptForSession"] : []), "decline"];
+    : ["decline", ...(item?.allowSession ? ["acceptForSession"] : []), "accept"];
 
   const seen = new Set();
   const resolved = [];
@@ -1135,19 +1654,32 @@ function resolveHostApprovalActions(item) {
     const decision = raw.trim();
     if (!decision || seen.has(decision)) continue;
     seen.add(decision);
-    const meta = DEFAULT_HOST_DECISION_META[decision] ?? { label: decision, variant: "secondary", order: 9 };
-    resolved.push({ decision, label: meta.label, variant: meta.variant, order: meta.order, scope: null, warning: null });
+    const meta = DEFAULT_HOST_DECISION_META[decision] ?? {
+      label: decision,
+      busyLabel: "Submitting...",
+      variant: "secondary",
+      order: 9,
+    };
+    resolved.push({
+      decision,
+      label: meta.label,
+      busyLabel: meta.busyLabel,
+      variant: meta.variant,
+      order: meta.order,
+      scope: null,
+      warning: null,
+    });
   }
   return resolved.sort((a, b) => a.order - b.order);
 }
 
-function formatHostApprovalKindBadge(requestKind) {
+function formatHostApprovalKindTitle(requestKind) {
   const labels = {
-    command: "Command Approval",
-    "file-change": "File Approval",
-    "file-read": "Read Approval",
-    permission: "Permission Approval",
-    "mcp-elicitation": "App Approval",
+    command: "Command approval",
+    "file-change": "File change approval",
+    "file-read": "File read approval",
+    permission: "Permission approval",
+    "mcp-elicitation": "App approval",
   };
   return labels[requestKind] ?? "Host approval";
 }
@@ -1452,6 +1984,203 @@ function stopEvent(event) {
 /**
  * Pure helper to compute the next default tab when expanding or when counts change.
  */
+/**
+ * Check whether an active Momento task directly belongs to the current thread.
+ * Used to ensure the bottom pill spinner only spins when THIS thread is active.
+ */
+export function doesTaskMatchThread(task, { threadId = null, chatKey = null, environmentId = null } = {}) {
+  if (!task || typeof task !== "object") return false;
+  const directThreads = collectThreadIdentifiers({ threadId, chatKey, environmentId });
+  if (directThreads.size === 0) return false;
+  const rawFields = [
+    task.chat_key,
+    task.chatKey,
+    task.thread_key,
+    task.threadKey,
+    task.thread_id,
+    task.threadId,
+    task.agentSessionId,
+    task.agent_session_id,
+    task.lease_thread_link,
+    task.leaseThreadLink,
+    task.thread_link,
+    task.threadLink,
+  ];
+  for (const raw of rawFields) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (directThreads.has(trimmed)) return true;
+    const extracted = extractHostChatKey({ thread_link: trimmed, thread_key: trimmed });
+    if (extracted && directThreads.has(extracted)) return true;
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
+      const bare = trimmed.slice(colonIdx + 1);
+      if (directThreads.has(bare)) return true;
+    }
+    const threadPathMatch = trimmed.match(/\/threads\/([^/?#]+)/);
+    if (threadPathMatch && directThreads.has(decodeURIComponent(threadPathMatch[1]))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Enrich host approval items with project icon, project name, and human thread title
+ * from host context (`threadProjectMeta`, `threadTitles`, `projectIcons`), matching
+ * `enrichHostApprovalsWithContext` so NativeBottomPill matches Momento's HostApprovalCard 1:1.
+ */
+export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconOrigins = null) {
+  if (!Array.isArray(approvals) || approvals.length === 0) return EMPTY_LIST;
+  const threadTitles = context?.threadTitles && typeof context.threadTitles === "object" ? context.threadTitles : null;
+  const projectIcons = context?.projectIcons && typeof context.projectIcons === "object" ? context.projectIcons : null;
+  const threadProjectMeta = context?.threadProjectMeta instanceof Map ? context.threadProjectMeta : null;
+  const activeChatKey = typeof context?.chatKey === "string" && context.chatKey.trim() ? context.chatKey.trim() : null;
+  const activeThreadId = typeof context?.threadId === "string" && context.threadId.trim() ? context.threadId.trim() : null;
+  const activeThreadTitle = typeof context?.threadTitle === "string" && context.threadTitle.trim() && !isOpaqueThreadId(context.threadTitle)
+    ? context.threadTitle.trim()
+    : null;
+  const activeProjectKey = typeof context?.projectKey === "string" && context.projectKey.trim()
+    ? context.projectKey.trim()
+    : null;
+  const activeProjectName = typeof context?.projectName === "string" && context.projectName.trim()
+    ? context.projectName.trim()
+    : null;
+  const activeProjectIconUrl = sanitizeProjectIconUrl(context?.projectIconUrl, allowedIconOrigins);
+
+  const lookupMapIcon = (key) => {
+    if (!key || !projectIcons) return null;
+    const direct = sanitizeProjectIconUrl(projectIcons[key], allowedIconOrigins);
+    if (direct) return direct;
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(projectIcons)) {
+      if (k.toLowerCase() === lower) {
+        const safe = sanitizeProjectIconUrl(v, allowedIconOrigins);
+        if (safe) return safe;
+      }
+    }
+    const short = formatShortProject(key);
+    if (short && short.toLowerCase() !== lower) {
+      for (const [k, v] of Object.entries(projectIcons)) {
+        if (k.toLowerCase() === short.toLowerCase()) {
+          const safe = sanitizeProjectIconUrl(v, allowedIconOrigins);
+          if (safe) return safe;
+        }
+      }
+    }
+    return null;
+  };
+
+  const cleanTitle = (value) => {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    if (!trimmed || isOpaqueThreadId(trimmed)) return null;
+    return trimmed;
+  };
+
+  return approvals.map((item) => {
+    if (!item || typeof item !== "object") return item;
+    const itemChatKey = typeof item.chatKey === "string" && item.chatKey.trim() ? item.chatKey.trim() : null;
+    const itemThreadId = typeof item.threadId === "string" && item.threadId.trim() ? item.threadId.trim() : null;
+    const isSameChat = Boolean(
+      (activeChatKey && itemChatKey && itemChatKey === activeChatKey)
+      || (!itemChatKey && activeThreadId && itemThreadId && itemThreadId === activeThreadId)
+      || (!itemChatKey && !itemThreadId),
+    );
+
+    const threadProj =
+      (itemChatKey ? threadProjectMeta?.get(itemChatKey) : null)
+      ?? (itemThreadId ? threadProjectMeta?.get(itemThreadId) : null)
+      ?? null;
+
+    const resolvedTitle =
+      cleanTitle(item.threadTitle)
+      ?? (itemChatKey && threadTitles ? cleanTitle(threadTitles[itemChatKey]) : null)
+      ?? (itemThreadId && threadTitles ? cleanTitle(threadTitles[itemThreadId]) : null)
+      ?? (isSameChat ? activeThreadTitle : null);
+
+    const resolvedProjectKey =
+      (typeof item.projectKey === "string" && item.projectKey.trim() ? item.projectKey.trim() : null)
+      ?? threadProj?.projectKey
+      ?? (isSameChat ? activeProjectKey : null);
+
+    const resolvedProjectName =
+      (typeof item.projectName === "string" && item.projectName.trim() ? item.projectName.trim() : null)
+      ?? threadProj?.projectName
+      ?? (isSameChat ? activeProjectName : null);
+
+    const resolvedProjectIconUrl =
+      sanitizeProjectIconUrl(item.projectIconUrl, allowedIconOrigins)
+      ?? sanitizeProjectIconUrl(threadProj?.projectIconUrl, allowedIconOrigins)
+      ?? lookupMapIcon(resolvedProjectKey)
+      ?? lookupMapIcon(resolvedProjectName)
+      ?? (isSameChat ? activeProjectIconUrl : null);
+
+    return {
+      ...item,
+      threadTitle: resolvedTitle,
+      projectKey: resolvedProjectKey,
+      projectName: resolvedProjectName,
+      projectIconUrl: resolvedProjectIconUrl,
+      _isSameChat: isSameChat,
+    };
+  });
+}
+
+function resolveQuestionAttentionTargetFields(question) {
+  if (!question || typeof question !== "object") return null;
+  const target = resolveQuestionThreadTarget(question);
+  const project = typeof question.project === "string" && question.project.trim()
+    ? question.project.trim()
+    : null;
+  if (!target && !project) return null;
+  const fields = {};
+  if (target?.chatKey) fields.chatKey = target.chatKey;
+  if (target?.threadKey) fields.threadKey = target.threadKey;
+  if (target?.href) fields.href = target.href;
+  if (project) fields.project = project;
+  return fields;
+}
+
+function questionAttentionGroupKey(fields) {
+  if (!fields) return null;
+  const projectSuffix = fields.project ? `|project:${fields.project.toLowerCase()}` : "";
+  if (fields.chatKey) return `chat:${fields.chatKey}${projectSuffix}`;
+  if (fields.threadKey) return `thread:${fields.threadKey}${projectSuffix}`;
+  if (fields.href) return `href:${fields.href}${projectSuffix}`;
+  if (fields.project) return `project:${fields.project.toLowerCase()}`;
+  return null;
+}
+
+/**
+ * Group open questions into `t3:widget_attention` items matching Momento's `buildAttentionItems`.
+ */
+export function buildQuestionAttentionItems(questions) {
+  if (!Array.isArray(questions) || questions.length === 0) return [];
+  const groups = new Map();
+  for (const question of questions) {
+    if (!question || typeof question !== "object") continue;
+    if (question.status && question.status !== "open") continue;
+    const fields = resolveQuestionAttentionTargetFields(question);
+    const gKey = questionAttentionGroupKey(fields);
+    if (!gKey) continue;
+    const existing = groups.get(gKey);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      const title = typeof question.title === "string" && question.title.trim() ? question.title.trim() : null;
+      groups.set(gKey, {
+        ...fields,
+        state: "needs_input",
+        count: 1,
+        ...(title ? { label: title } : {}),
+      });
+    }
+  }
+  return [...groups.values()];
+}
+
 export function selectDefaultPillTab({
   currentTab = null,
   approvalCount = 0,
@@ -1484,6 +2213,11 @@ export function NativeBottomPill({
   context = {},
   apiClient: explicitClient = null,
   hostApprovalsStore = getHostApprovalsStore(),
+  voiceDockStore: explicitVoiceDockStore = null,
+  attentionStore: explicitAttentionStore = null,
+  resolveThreadId = undefined,
+  rightPanelBridge: explicitRightPanelBridge = null,
+  onOpenRightPanel = null,
   onApprovalDecision = null,
   openThread = undefined,
   voiceDockActive = false,
@@ -1507,18 +2241,29 @@ export function NativeBottomPill({
   const threadId = context.threadId ?? null;
   const environmentId = context.environmentId ?? null;
   const threadTitles = context.threadTitles ?? {};
-  const projectIconUrls = context.projectIconUrls ?? {};
-  const defaultProjectIconUrl = context.projectIconUrl ?? null;
 
-  const resolveProjectIconUrl = (projKey) => {
-    if (projKey && projectIconUrls && typeof projectIconUrls[projKey] === "string") {
-      return projectIconUrls[projKey];
+  const effectiveVoiceDockStore = explicitVoiceDockStore ?? getVoiceDockStore();
+  const effectiveAttentionStore = explicitAttentionStore ?? getWidgetAttentionStore();
+  const effectiveRightPanelBridge = explicitRightPanelBridge ?? getHostRightPanelBridge();
+
+  const hostOrigin = typeof globalThis.window?.location?.origin === "string"
+    && globalThis.window.location.origin !== "null"
+    ? globalThis.window.location.origin
+    : null;
+  const allowedIconOrigins = useMemoHook(() => {
+    const origins = [];
+    if (typeof momentoOrigin === "string" && momentoOrigin.trim()) {
+      try {
+        origins.push(new URL(momentoOrigin).origin);
+      } catch {
+        // Ignore malformed momentoOrigin.
+      }
     }
-    if (projKey && projKey === projectKey && defaultProjectIconUrl) {
-      return defaultProjectIconUrl;
+    if (hostOrigin && !origins.includes(hostOrigin)) {
+      origins.push(hostOrigin);
     }
-    return null;
-  };
+    return origins.length > 0 ? origins : null;
+  }, [momentoOrigin, hostOrigin]);
 
   const client = useMemoHook(() => {
     if (explicitClient) return explicitClient;
@@ -1534,6 +2279,33 @@ export function NativeBottomPill({
   const [activeTab, setActiveTab] = useState(initialTab);
   const [rawQuestions, setRawQuestions] = useState(() => (Array.isArray(initialQuestions) ? initialQuestions : EMPTY_LIST));
   const [rawIssues, setRawIssues] = useState(() => (Array.isArray(initialIssues) ? initialIssues : EMPTY_LIST));
+  const [feedState, setFeedState] = useState(() => ({
+    loaded: false,
+    project: null,
+    projectThreadLink: null,
+    hasCompleteCounts: false,
+    scopedItems: EMPTY_LIST,
+    activeTasks: EMPTY_LIST,
+    waitingTasks: EMPTY_LIST,
+    treeThreadKeys: null,
+    activeTreeIssueIds: null,
+  }));
+  const [serverProjectIcons, setServerProjectIcons] = useState(() => ({}));
+  const [resolvedIconDataUris, setResolvedIconDataUris] = useState(() => ({}));
+  const [failedIconUrls, setFailedIconUrls] = useState(() => new Set());
+  const [expandedInputId, setExpandedInputId] = useState(null);
+  const [stepIndexByQuestionId, setStepIndexByQuestionId] = useState(() => ({}));
+  const [attachmentsByQuestionId, setAttachmentsByQuestionId] = useState(() => ({}));
+  const [dragActiveQuestionId, setDragActiveQuestionId] = useState(null);
+  const [voiceRecordingTargetId, setVoiceRecordingTargetId] = useState(null);
+  const [rightPanelAvailable, setRightPanelAvailable] = useState(() => {
+    if (typeof onOpenRightPanel === "function") return true;
+    try {
+      return Boolean(effectiveRightPanelBridge?.isAvailable?.({ chatKey, origin: momentoOrigin }));
+    } catch {
+      return false;
+    }
+  });
   const [draftsByQuestionId, setDraftsByQuestionId] = useState(() => ({}));
   const [errorByQuestionId, setErrorByQuestionId] = useState(() => ({}));
   const [approvalReasonsById, setApprovalReasonsById] = useState(() => ({}));
@@ -1541,6 +2313,7 @@ export function NativeBottomPill({
   const [durationInputById, setDurationInputById] = useState(() => ({}));
   const [durationErrorById, setDurationErrorById] = useState(() => ({}));
   const [submittingById, setSubmittingById] = useState(() => ({}));
+  const [submittingHostDecisionById, setSubmittingHostDecisionById] = useState(() => ({}));
   const [errorMessage, setErrorMessage] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [retrying, setRetrying] = useState(false);
@@ -1548,9 +2321,63 @@ export function NativeBottomPill({
   const [isHeightAnim, setIsHeightAnim] = useState(false);
   const [isCollapsing, setIsCollapsing] = useState(false);
 
+  const fileInputRef = useRef(null);
+  const composerTextareaRef = useRef(null);
+  const attachmentLocalSeqRef = useRef(0);
+  const fetchedIconAttemptedRef = useRef(new Set());
+  const voiceTargetIdRef = useRef(null);
+
+  const handleProjectIconError = useCallback((url) => {
+    if (!url) return;
+    setFailedIconUrls((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
+  }, []);
+
+  const isMomentoApiIconUrl = useCallback((url) => {
+    if (typeof url !== "string" || !url.trim()) return false;
+    const trimmed = url.trim();
+    if (trimmed.startsWith("/api/")) return true;
+    if (momentoOrigin) {
+      const originBase = String(momentoOrigin).replace(/\/+$/, "");
+      if (trimmed.startsWith(`${originBase}/api/`)) return true;
+    }
+    return false;
+  }, [momentoOrigin]);
+
+  const resolveRawProjectIconUrl = useCallback((projKey) => {
+    const cleanKey = typeof projKey === "string" ? projKey.trim() : "";
+    const serverIcon = cleanKey
+      ? (serverProjectIcons[cleanKey] ?? serverProjectIcons[formatProjectShortName(cleanKey) ?? ""] ?? null)
+      : null;
+    return resolveContextProjectIconUrl(cleanKey, context, serverIcon, allowedIconOrigins);
+  }, [context, serverProjectIcons, allowedIconOrigins]);
+
+  const resolveProjectIconUrl = useCallback((projKey) => {
+    const rawUrl = resolveRawProjectIconUrl(projKey);
+    if (!rawUrl) return null;
+    if (failedIconUrls.has(rawUrl)) return null;
+    if (isMomentoApiIconUrl(rawUrl) && typeof client?.fetchProjectIconDataUri === "function") {
+      if (Object.prototype.hasOwnProperty.call(resolvedIconDataUris, rawUrl)) {
+        const cached = resolvedIconDataUris[rawUrl];
+        if (!cached || failedIconUrls.has(cached)) return null;
+        return cached;
+      }
+      return null;
+    }
+    return rawUrl;
+  }, [resolveRawProjectIconUrl, failedIconUrls, isMomentoApiIconUrl, client, resolvedIconDataUris]);
+
   // Synchronous in-flight submission guard so rapid double-clicks or Enter+click
   // can NEVER fire duplicate POST /api/v1/questions/{id}/answer requests.
   const inFlightSubmitIdsRef = useRef(new Set());
+  const rawQuestionsRef = useRef(rawQuestions);
+  rawQuestionsRef.current = rawQuestions;
+  const instanceIdRef = useRef(`native-pill:${widgetId}:${Math.random().toString(36).slice(2, 10)}`);
+  const selfUpdatingAttentionRef = useRef(false);
   const refreshSeqRef = useRef(0);
   const lastAppliedSeqRef = useRef(0);
   const lastSettledSeqRef = useRef(0);
@@ -1630,7 +2457,7 @@ export function NativeBottomPill({
     return questions.filter((q) => !q?.id || !map.has(q.id));
   }, []);
 
-  // Reset popover expansion and errors on thread switch.
+  // Reset popover expansion, selected question, and errors on thread switch.
   useEffect(() => {
     if (prevChatKeyRef.current !== chatKey) {
       prevChatKeyRef.current = chatKey;
@@ -1643,12 +2470,51 @@ export function NativeBottomPill({
       lastRenderedShellHeightRef.current = 0;
       cancelHeightTransition();
       setExpanded(false);
+      setExpandedInputId(null);
+      setStepIndexByQuestionId({});
       setErrorByQuestionId({});
       setErrorMessage(null);
       setLoadError(null);
       setRetrying(false);
+      setFeedState({
+        loaded: false,
+        project: null,
+        projectThreadLink: null,
+        hasCompleteCounts: false,
+        scopedItems: EMPTY_LIST,
+        activeTasks: EMPTY_LIST,
+        waitingTasks: EMPTY_LIST,
+        treeThreadKeys: null,
+        activeTreeIssueIds: null,
+      });
     }
   }, [chatKey, cancelHeightTransition]);
+
+  // Keep right-panel bridge availability reactive (matching Momento EmbedWidgetFrame).
+  useEffect(() => {
+    const syncAvailability = () => {
+      if (typeof onOpenRightPanel === "function") {
+        setRightPanelAvailable(true);
+        return;
+      }
+      try {
+        setRightPanelAvailable(Boolean(effectiveRightPanelBridge?.isAvailable?.({ chatKey, origin: momentoOrigin })));
+      } catch {
+        setRightPanelAvailable(false);
+      }
+    };
+    syncAvailability();
+    if (typeof effectiveRightPanelBridge?.subscribe !== "function") return undefined;
+    return effectiveRightPanelBridge.subscribe(syncAvailability);
+  }, [effectiveRightPanelBridge, onOpenRightPanel, chatKey, momentoOrigin]);
+
+  // Clear active native voice target on unmount.
+  useEffect(() => () => {
+    if (voiceTargetIdRef.current) {
+      effectiveVoiceDockStore?.clearNativeVoiceTarget?.(voiceTargetIdRef.current, { reason: "unmount" });
+      voiceTargetIdRef.current = null;
+    }
+  }, [effectiveVoiceDockStore]);
 
   // Register with hostApprovalsStore so T3's native approval drawer knows this
   // native pill handles host approvals for the current chatKey.
@@ -1664,6 +2530,82 @@ export function NativeBottomPill({
       hostApprovalsStore?.removeFrame?.(frameId);
     };
   }, [hostApprovalsStore, chatKey]);
+
+  const publishAttentionPatch = useCallback((items) => {
+    if (!effectiveAttentionStore || !Array.isArray(items) || items.length === 0) return;
+    const message = {
+      protocol: WIDGET_PROTOCOL,
+      type: "t3:widget_attention",
+      mode: "patch",
+      items,
+    };
+    const resolver = resolveThreadId ?? getHostThreadIdResolver();
+    selfUpdatingAttentionRef.current = true;
+    try {
+      if (typeof effectiveAttentionStore.patchTargetAcrossSources === "function") {
+        effectiveAttentionStore.patchTargetAcrossSources(message, {
+          defaultChatKey: chatKey,
+          resolveThreadId: resolver,
+          fallbackSourceId: widgetId,
+        });
+      } else if (typeof effectiveAttentionStore.applyMessage === "function") {
+        effectiveAttentionStore.applyMessage(widgetId, message, {
+          defaultChatKey: chatKey,
+          resolveThreadId: resolver,
+        });
+      }
+    } finally {
+      selfUpdatingAttentionRef.current = false;
+    }
+  }, [effectiveAttentionStore, resolveThreadId, chatKey, widgetId]);
+
+  const syncQuestionRemovalToAttention = useCallback((removedQuestion, remainingQuestions) => {
+    const targetFields = resolveQuestionAttentionTargetFields(removedQuestion);
+    const targetKey = questionAttentionGroupKey(targetFields);
+    if (!targetKey) return;
+    const remainingForTarget = (Array.isArray(remainingQuestions) ? remainingQuestions : EMPTY_LIST).filter((q) => {
+      if (!q || (q.status && q.status !== "open")) return false;
+      const fields = resolveQuestionAttentionTargetFields(q);
+      return questionAttentionGroupKey(fields) === targetKey;
+    });
+    if (remainingForTarget.length > 0) {
+      const firstTitle = typeof remainingForTarget[0]?.title === "string" && remainingForTarget[0].title.trim()
+        ? remainingForTarget[0].title.trim()
+        : null;
+      publishAttentionPatch([{
+        ...targetFields,
+        state: "needs_input",
+        count: remainingForTarget.length,
+        ...(firstTitle ? { label: firstTitle } : {}),
+      }]);
+    } else {
+      publishAttentionPatch([{
+        ...targetFields,
+        state: "none",
+      }]);
+    }
+  }, [publishAttentionPatch]);
+
+  const syncQuestionOpenedToAttention = useCallback((openedQuestion, currentQuestions) => {
+    const targetFields = resolveQuestionAttentionTargetFields(openedQuestion);
+    const targetKey = questionAttentionGroupKey(targetFields);
+    if (!targetKey) return;
+    const matching = (Array.isArray(currentQuestions) ? currentQuestions : EMPTY_LIST).filter((q) => {
+      if (!q || (q.status && q.status !== "open")) return false;
+      const fields = resolveQuestionAttentionTargetFields(q);
+      return questionAttentionGroupKey(fields) === targetKey;
+    });
+    const count = Math.max(1, matching.length);
+    const firstTitle = typeof openedQuestion?.title === "string" && openedQuestion.title.trim()
+      ? openedQuestion.title.trim()
+      : (typeof matching[0]?.title === "string" && matching[0].title.trim() ? matching[0].title.trim() : null);
+    publishAttentionPatch([{
+      ...targetFields,
+      state: "needs_input",
+      count,
+      ...(firstTitle ? { label: firstTitle } : {}),
+    }]);
+  }, [publishAttentionPatch]);
 
   const subscribeApprovals = useCallback(
     (listener) => (hostApprovalsStore?.subscribeApprovals ? hostApprovalsStore.subscribeApprovals(listener) : () => {}),
@@ -1682,8 +2624,12 @@ export function NativeBottomPill({
     return next;
   }, [hostApprovalsStore, chatKey, scope]);
   const hostApprovals = useSyncExternalStore(subscribeApprovals, getApprovalsSnapshot, getApprovalsSnapshot);
+  const enrichedHostApprovals = useMemoHook(
+    () => enrichHostApprovalsForPill(hostApprovals, context, allowedIconOrigins),
+    [hostApprovals, context, allowedIconOrigins],
+  );
 
-  // Fetch questions and issues from Momento API.
+  // Fetch questions and pinned-feed task data from Momento API (1:1 parity with /embed/pinned-feed).
   const refreshData = useCallback(async (signal) => {
     if (!client) return;
     const seq = ++refreshSeqRef.current;
@@ -1694,11 +2640,23 @@ export function NativeBottomPill({
       ? (chatKey || (environmentId && threadId ? `${environmentId}:${threadId}` : threadId) || null)
       : null;
 
-    const issuesPromise = typeof client.listActiveAndWaitingIssues === "function"
-      ? client.listActiveAndWaitingIssues({ project: issueProject }, signal)
-      : (typeof client.listIssues === "function"
-        ? client.listIssues({ project: issueProject }, signal)
-        : Promise.resolve(EMPTY_LIST));
+    const usePinnedFeed = typeof client.loadPinnedFeedData === "function";
+    const feedPromise = usePinnedFeed
+      ? client.loadPinnedFeedData({
+        scope,
+        projectKey,
+        projectName: context.projectName ?? null,
+        workspacePath: context.workspacePath ?? null,
+        chatKey,
+        threadId,
+        environmentId,
+        orchestratorThreadLink: context.orchestratorThreadLink ?? null,
+      }, signal)
+      : (typeof client.listActiveAndWaitingIssues === "function"
+        ? client.listActiveAndWaitingIssues({ project: issueProject }, signal)
+        : (typeof client.listIssues === "function"
+          ? client.listIssues({ project: issueProject }, signal)
+          : Promise.resolve(EMPTY_LIST)));
 
     const questionsPromise = scope === "thread" && typeof client.listQuestionsForThread === "function"
       ? client.listQuestionsForThread({ status: "open", project: null, chatKey, threadId, environmentId }, signal)
@@ -1706,7 +2664,7 @@ export function NativeBottomPill({
         ? client.listQuestions({ status: "open", project: queryProject, threadKey: queryThreadKey }, signal)
         : Promise.resolve(EMPTY_LIST));
 
-    const [qResult, iResult] = await Promise.allSettled([questionsPromise, issuesPromise]);
+    const [qResult, iResult] = await Promise.allSettled([questionsPromise, feedPromise]);
     if (
       signal?.aborted
       || activeChatKeyRef.current !== opChatKey
@@ -1718,7 +2676,7 @@ export function NativeBottomPill({
     lastAppliedSeqRef.current = seq;
 
     const qOk = qResult.status === "fulfilled" && Array.isArray(qResult.value);
-    const iOk = iResult.status === "fulfilled" && Array.isArray(iResult.value);
+    const iOk = iResult.status === "fulfilled" && (usePinnedFeed ? Boolean(iResult.value && typeof iResult.value === "object") : Array.isArray(iResult.value));
     let firstErr = null;
     if (qOk) {
       setRawQuestions(filterOutSettledQuestions(qResult.value));
@@ -1726,7 +2684,39 @@ export function NativeBottomPill({
       firstErr = qResult.reason;
     }
     if (iOk) {
-      setRawIssues(iResult.value);
+      if (usePinnedFeed) {
+        const feed = iResult.value;
+        setFeedState({
+          loaded: true,
+          project: feed.project ?? null,
+          projectThreadLink: feed.projectThreadLink ?? null,
+          hasCompleteCounts: Boolean(feed.hasCompleteCounts),
+          scopedItems: Array.isArray(feed.scopedItems) ? feed.scopedItems : EMPTY_LIST,
+          activeTasks: Array.isArray(feed.activeTasks) ? feed.activeTasks : EMPTY_LIST,
+          waitingTasks: Array.isArray(feed.waitingTasks) ? feed.waitingTasks : EMPTY_LIST,
+          treeThreadKeys: Array.isArray(feed.treeThreadKeys)
+            ? feed.treeThreadKeys
+            : (feed.treeThreadKeys instanceof Set ? [...feed.treeThreadKeys] : null),
+          activeTreeIssueIds: Array.isArray(feed.activeTreeIssueIds)
+            ? feed.activeTreeIssueIds
+            : (feed.activeTreeIssueIds instanceof Set ? [...feed.activeTreeIssueIds] : null),
+        });
+        if (feed.projectIconUrls && typeof feed.projectIconUrls === "object") {
+          setServerProjectIcons((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            for (const [k, v] of Object.entries(feed.projectIconUrls)) {
+              if (k && typeof v === "string" && v && next[k] !== v) {
+                next[k] = v;
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+        }
+      } else {
+        setRawIssues(iResult.value);
+      }
     } else if (iResult.status === "rejected" && !firstErr) {
       firstErr = iResult.reason;
     }
@@ -1739,7 +2729,7 @@ export function NativeBottomPill({
         : "Unable to load Momento updates.";
       setLoadError(msg);
     }
-  }, [client, scope, projectKey, chatKey, threadId, environmentId, filterOutSettledQuestions]);
+  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, filterOutSettledQuestions]);
 
   useEffect(() => {
     if (!client || disableLiveUpdates) return undefined;
@@ -1749,18 +2739,161 @@ export function NativeBottomPill({
       onRefresh: () => {
         void refreshData(ac.signal);
       },
+      onEvent: (evt, _id, eventName) => {
+        if (ac.signal.aborted) return;
+        const rawType = (typeof evt?.kind === "string" && evt.kind.trim())
+          || (typeof evt?.type === "string" && evt.type.trim())
+          || (typeof eventName === "string" ? eventName.trim() : "");
+        const evtType = rawType.toLowerCase();
+        if (!evtType.startsWith("question.")) return;
+
+        const afterObj = evt?.after && typeof evt.after === "object" ? evt.after : null;
+        const beforeObj = evt?.before && typeof evt.before === "object" ? evt.before : null;
+        const payloadQuestion = (evt?.question && typeof evt.question === "object" ? evt.question : null)
+          ?? afterObj
+          ?? beforeObj;
+        const qId = (typeof evt?.question_id === "string" && evt.question_id.trim())
+          || (typeof evt?.questionId === "string" && evt.questionId.trim())
+          || (typeof afterObj?.question_id === "string" && afterObj.question_id.trim())
+          || (typeof afterObj?.id === "string" && afterObj.id.trim())
+          || (typeof beforeObj?.question_id === "string" && beforeObj.question_id.trim())
+          || (typeof beforeObj?.id === "string" && beforeObj.id.trim())
+          || (typeof payloadQuestion?.id === "string" && payloadQuestion.id.trim())
+          || (typeof evt?.entity_id === "string" && evt.entity_id.trim())
+          || (typeof evt?.id === "string" && evt.id.trim())
+          || null;
+
+        const mergedTarget = {
+          ...(beforeObj ?? {}),
+          ...(afterObj ?? {}),
+          ...(evt?.question && typeof evt.question === "object" ? evt.question : {}),
+          ...(qId ? { id: qId } : {}),
+          ...(typeof evt?.project === "string" && evt.project.trim() && !(afterObj?.project || beforeObj?.project || evt?.question?.project)
+            ? { project: evt.project.trim() }
+            : {}),
+          ...(typeof evt?.thread_key === "string" && evt.thread_key.trim() && !(afterObj?.thread_key || beforeObj?.thread_key || evt?.question?.thread_key)
+            ? { thread_key: evt.thread_key.trim() }
+            : {}),
+          ...(typeof evt?.thread_link === "string" && evt.thread_link.trim() && !(afterObj?.thread_link || beforeObj?.thread_link || evt?.question?.thread_link)
+            ? { thread_link: evt.thread_link.trim() }
+            : {}),
+          ...(typeof evt?.chat_key === "string" && evt.chat_key.trim() && !(afterObj?.chat_key || beforeObj?.chat_key || evt?.question?.chat_key)
+            ? { chat_key: evt.chat_key.trim() }
+            : {}),
+          ...(typeof evt?.title === "string" && evt.title.trim() && !(afterObj?.title || beforeObj?.title || evt?.question?.title)
+            ? { title: evt.title.trim() }
+            : {}),
+        };
+
+        if (
+          evtType === "question.answered"
+          || evtType === "question.cancelled"
+          || evtType === "question.dismissed"
+        ) {
+          if (qId) {
+            recordSettledQuestion(qId);
+            const prevList = rawQuestionsRef.current;
+            const removed = prevList.find((item) => item?.id === qId) ?? mergedTarget;
+            const nextList = prevList.filter((item) => item?.id !== qId);
+            rawQuestionsRef.current = nextList;
+            setRawQuestions(nextList);
+            setExpandedInputId((cur) => (cur === qId ? null : cur));
+            if (removed && typeof removed === "object") {
+              syncQuestionRemovalToAttention(removed, nextList);
+            }
+          }
+          void refreshData(ac.signal);
+          return;
+        }
+
+        if (evtType === "question.opened" || evtType === "question.created") {
+          if (qId) {
+            settledQuestionIdsRef.current.delete(qId);
+            const syntheticQuestion = {
+              status: "open",
+              prompts: [],
+              ...mergedTarget,
+              id: qId,
+            };
+            const prevList = rawQuestionsRef.current;
+            const exists = prevList.some((item) => item?.id === qId);
+            const nextList = exists ? prevList : [syntheticQuestion, ...prevList];
+            if (!exists) {
+              rawQuestionsRef.current = nextList;
+              setRawQuestions(nextList);
+            }
+            syncQuestionOpenedToAttention(syntheticQuestion, nextList);
+          } else if (mergedTarget.thread_key || mergedTarget.thread_link || mergedTarget.chat_key || mergedTarget.project) {
+            syncQuestionOpenedToAttention(mergedTarget, rawQuestionsRef.current);
+          }
+          void refreshData(ac.signal);
+        }
+      },
     });
     return () => {
       ac.abort();
       stopLive?.();
     };
-  }, [client, refreshData, disableLiveUpdates]);
+  }, [client, refreshData, disableLiveUpdates, recordSettledQuestion, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention]);
+
+  // Instant cross-pill sync: react immediately when another pill (legacy Momento iframe,
+  // another split pane, or same-origin BroadcastChannel) answers, dismisses, or opens a question.
+  useEffect(() => {
+    const ac = new AbortController();
+    const unsubBus = subscribeHostQuestionSync((event) => {
+      if (ac.signal.aborted) return;
+      if (event.senderId && event.senderId === instanceIdRef.current) return;
+      if (
+        (event.kind === "answered" || event.kind === "dismissed" || event.kind === "cancelled")
+        && event.questionId
+      ) {
+        recordSettledQuestion(event.questionId);
+        const prevList = rawQuestionsRef.current;
+        const nextList = prevList.filter((item) => item?.id !== event.questionId);
+        if (nextList.length !== prevList.length) {
+          rawQuestionsRef.current = nextList;
+          setRawQuestions(nextList);
+          setExpandedInputId((cur) => (cur === event.questionId ? null : cur));
+        }
+      }
+      if (client) {
+        void refreshData(ac.signal);
+      }
+    });
+
+    let lastAttentionSnapshot = effectiveAttentionStore?.getSnapshot?.() ?? null;
+    const unsubAttention = typeof effectiveAttentionStore?.subscribe === "function"
+      ? effectiveAttentionStore.subscribe(() => {
+        if (ac.signal.aborted || selfUpdatingAttentionRef.current) return;
+        const nextSnapshot = effectiveAttentionStore.getSnapshot?.() ?? null;
+        if (nextSnapshot === lastAttentionSnapshot) return;
+        lastAttentionSnapshot = nextSnapshot;
+        if (client && !disableLiveUpdates) {
+          void refreshData(ac.signal);
+        }
+      })
+      : null;
+
+    return () => {
+      ac.abort();
+      unsubBus?.();
+      unsubAttention?.();
+    };
+  }, [client, refreshData, disableLiveUpdates, recordSettledQuestion, effectiveAttentionStore]);
 
   // Apply fail-closed scoping to questions and issues.
+  const effectiveProjectKey = feedState.loaded ? (feedState.project ?? projectKey) : projectKey;
   const scopedQuestionsAll = useMemoHook(
-    () => filterQuestionsByScope(rawQuestions, { scope, projectKey, threadId, chatKey, environmentId })
-      .filter((q) => !q?.status || q.status === "open"),
-    [rawQuestions, scope, projectKey, threadId, chatKey, environmentId],
+    () => filterQuestionsByScope(rawQuestions, {
+      scope,
+      projectKey: effectiveProjectKey,
+      threadId,
+      chatKey,
+      environmentId,
+      subtaskThreadKeys: scope === "thread" ? feedState.treeThreadKeys : undefined,
+      issueIds: scope === "thread" ? feedState.activeTreeIssueIds : undefined,
+    }).filter((q) => !q?.status || q.status === "open"),
+    [rawQuestions, scope, effectiveProjectKey, threadId, chatKey, environmentId, feedState.treeThreadKeys, feedState.activeTreeIssueIds],
   );
 
   const regularQuestions = useMemoHook(
@@ -1774,14 +2907,79 @@ export function NativeBottomPill({
   );
 
   const scopedIssues = useMemoHook(
-    () => filterIssuesByScope(rawIssues, { scope, projectKey, threadId, chatKey, environmentId }),
-    [rawIssues, scope, projectKey, threadId, chatKey, environmentId],
+    () => (feedState.loaded ? feedState.scopedItems : filterIssuesByScope(rawIssues, { scope, projectKey, threadId, chatKey, environmentId })),
+    [feedState.loaded, feedState.scopedItems, rawIssues, scope, projectKey, threadId, chatKey, environmentId],
   );
 
   const { active: activeTasks, waiting: waitingTasks } = useMemoHook(
-    () => partitionScopedIssues(scopedIssues),
-    [scopedIssues],
+    () => (feedState.loaded
+      ? { active: feedState.activeTasks, waiting: feedState.waitingTasks }
+      : partitionScopedIssues(scopedIssues)),
+    [feedState.loaded, feedState.activeTasks, feedState.waitingTasks, scopedIssues],
   );
+
+  // Resolve Bearer-authenticated Momento API project icons into cached data URIs.
+  useEffect(() => {
+    if (!client || typeof client.fetchProjectIconDataUri !== "function") return undefined;
+    const needed = new Set();
+    const collectProject = (projKey) => {
+      if (!projKey) return;
+      const rawUrl = resolveRawProjectIconUrl(projKey);
+      if (!rawUrl || !isMomentoApiIconUrl(rawUrl)) return;
+      if (fetchedIconAttemptedRef.current.has(rawUrl)) return;
+      needed.add(rawUrl);
+    };
+    collectProject(projectKey);
+    collectProject(feedState.project);
+    for (const q of scopedQuestionsAll) collectProject(q?.project ?? projectKey);
+    for (const h of enrichedHostApprovals) collectProject(h?.projectKey);
+    for (const t of activeTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
+    for (const t of waitingTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
+    if (needed.size === 0) return undefined;
+
+    const ac = new AbortController();
+    const startedUrls = [];
+    for (const url of needed) {
+      fetchedIconAttemptedRef.current.add(url);
+      startedUrls.push(url);
+      void client.fetchProjectIconDataUri(url, ac.signal).then((dataUri) => {
+        if (ac.signal.aborted) {
+          fetchedIconAttemptedRef.current.delete(url);
+          return;
+        }
+        setResolvedIconDataUris((prev) => {
+          if (prev[url] === dataUri) return prev;
+          return { ...prev, [url]: dataUri };
+        });
+      }).catch(() => {
+        if (ac.signal.aborted) {
+          fetchedIconAttemptedRef.current.delete(url);
+          return;
+        }
+        setResolvedIconDataUris((prev) => ({ ...prev, [url]: null }));
+      });
+    }
+    return () => {
+      ac.abort();
+      for (const url of startedUrls) {
+        if (!(url in resolvedIconDataUris)) {
+          fetchedIconAttemptedRef.current.delete(url);
+        }
+      }
+    };
+  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
+
+  // Pin active single question so arriving questions never unmount an in-progress reply,
+  // and clear expandedInputId when the selected question resolves.
+  useEffect(() => {
+    if (expandedInputId && !regularQuestions.some((q) => q?.id === expandedInputId)) {
+      setExpandedInputId(null);
+      return;
+    }
+    if (!expandedInputId && regularQuestions.length === 1 && regularQuestions[0]?.id) {
+      setExpandedInputId(regularQuestions[0].id);
+    }
+  }, [expandedInputId, regularQuestions]);
 
   const hostApprovalCount = Array.isArray(hostApprovals) ? hostApprovals.length : 0;
   const questionCount = regularQuestions.length;
@@ -2076,14 +3274,216 @@ export function NativeBottomPill({
     });
   }, []);
 
+  const handleOpenQuestionInRightPanel = useCallback((question, event) => {
+    stopEvent(event);
+    if (!question?.id) return;
+    const href = buildCanonicalQuestionUrl(momentoOrigin, question.id);
+    if (!href) return;
+    if (typeof onOpenRightPanel === "function") {
+      void onOpenRightPanel({ chatKey, href, questionId: question.id });
+      return;
+    }
+    try {
+      effectiveRightPanelBridge?.open?.({ chatKey, href });
+    } catch {
+      // Best-effort host right-panel open.
+    }
+  }, [momentoOrigin, onOpenRightPanel, effectiveRightPanelBridge, chatKey]);
+
+  const uploadSingleAttachment = useCallback(async (questionId, localId, file) => {
+    if (!questionId || !file || !client || typeof client.uploadQuestionAttachment !== "function") {
+      setAttachmentsByQuestionId((prev) => ({
+        ...prev,
+        [questionId]: (prev[questionId] ?? EMPTY_LIST).map((item) =>
+          item.localId === localId ? { ...item, status: "error", error: "Attachments unavailable." } : item,
+        ),
+      }));
+      return;
+    }
+    setAttachmentsByQuestionId((prev) => ({
+      ...prev,
+      [questionId]: (prev[questionId] ?? EMPTY_LIST).map((item) =>
+        item.localId === localId ? { ...item, status: "uploading", error: null } : item,
+      ),
+    }));
+    try {
+      const uploaded = await client.uploadQuestionAttachment(questionId, file, file.name);
+      setAttachmentsByQuestionId((prev) => ({
+        ...prev,
+        [questionId]: (prev[questionId] ?? EMPTY_LIST).map((item) =>
+          item.localId === localId
+            ? {
+              ...item,
+              status: "ready",
+              error: null,
+              attachmentId: uploaded?.id ?? uploaded?.attachment_id ?? item.attachmentId,
+              filename: uploaded?.filename ?? item.filename,
+              contentType: uploaded?.content_type ?? item.contentType,
+              sizeBytes: uploaded?.size_bytes ?? item.sizeBytes,
+              meta: uploaded ?? null,
+            }
+            : item,
+        ),
+      }));
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : "Upload failed.";
+      setAttachmentsByQuestionId((prev) => ({
+        ...prev,
+        [questionId]: (prev[questionId] ?? EMPTY_LIST).map((item) =>
+          item.localId === localId ? { ...item, status: "error", error: msg } : item,
+        ),
+      }));
+    }
+  }, [client]);
+
+  const handleAttachFiles = useCallback((questionId, fileList) => {
+    if (!questionId || !fileList) return;
+    const files = Array.from(fileList).filter(Boolean);
+    if (files.length === 0) return;
+    const entries = files.map((file) => {
+      const localId = `att-${++attachmentLocalSeqRef.current}`;
+      return {
+        localId,
+        attachmentId: null,
+        filename: file?.name || "attachment",
+        contentType: file?.type || "application/octet-stream",
+        sizeBytes: typeof file?.size === "number" ? file.size : 0,
+        status: "uploading",
+        error: null,
+        file,
+        meta: null,
+      };
+    });
+    setAttachmentsByQuestionId((prev) => ({
+      ...prev,
+      [questionId]: [...(prev[questionId] ?? EMPTY_LIST), ...entries],
+    }));
+    for (const entry of entries) {
+      void uploadSingleAttachment(questionId, entry.localId, entry.file);
+    }
+  }, [uploadSingleAttachment]);
+
+  const handleRemoveAttachment = useCallback((questionId, localId, event) => {
+    stopEvent(event);
+    if (!questionId || !localId) return;
+    const list = attachmentsByQuestionId[questionId] ?? EMPTY_LIST;
+    const target = list.find((item) => item.localId === localId);
+    setAttachmentsByQuestionId((prev) => {
+      const nextList = (prev[questionId] ?? EMPTY_LIST).filter((item) => item.localId !== localId);
+      if (nextList.length === 0) {
+        const next = { ...prev };
+        delete next[questionId];
+        return next;
+      }
+      return { ...prev, [questionId]: nextList };
+    });
+    if (target?.attachmentId && typeof client?.deleteQuestionAttachment === "function") {
+      void client.deleteQuestionAttachment(questionId, target.attachmentId).catch(() => {});
+    }
+  }, [attachmentsByQuestionId, client]);
+
+  const handleToggleComposerVoice = useCallback((question, prompt, event) => {
+    stopEvent(event);
+    if (!question?.id || !prompt?.id) return;
+    const targetId = `native-question:${question.id}:${prompt.id}`;
+    const onTranscript = (spokenPayload) => {
+      if (spokenPayload && typeof spokenPayload === "object" && spokenPayload.final === false) {
+        return;
+      }
+      const rawSpoken = typeof spokenPayload === "string"
+        ? spokenPayload
+        : (typeof spokenPayload?.text === "string" ? spokenPayload.text : "");
+      const clean = rawSpoken.trim();
+      if (!clean) return;
+      setDraftsByQuestionId((prev) => {
+        const existing = prev[question.id] ?? createInitialDrafts(question);
+        const prevPromptDraft = existing[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
+        const cur = prevPromptDraft.freeText ?? "";
+        const sep = cur && !/\s$/.test(cur) ? " " : "";
+        return {
+          ...prev,
+          [question.id]: {
+            ...existing,
+            [prompt.id]: {
+              ...prevPromptDraft,
+              freeText: `${cur}${sep}${clean}`,
+            },
+          },
+        };
+      });
+    };
+    const onState = (statePayload) => {
+      const phase = typeof statePayload?.phase === "string" ? statePayload.phase.toLowerCase() : "";
+      const isActiveRecording =
+        phase === "recording"
+        || phase === "listening"
+        || phase === "starting"
+        || Boolean(statePayload?.active && statePayload?.recording);
+      if (!isActiveRecording) {
+        setVoiceRecordingTargetId((cur) => (cur === targetId ? null : cur));
+      }
+    };
+    if (voiceRecordingTargetId === targetId) {
+      const stopResult = effectiveVoiceDockStore?.requestNativeVoice?.({
+        targetId,
+        action: "stop",
+        label: question.title || "Question reply",
+        chatKey,
+        widgetId,
+        onTranscript,
+        onState,
+      });
+      const accepted = stopResult === true || stopResult?.ok === true;
+      if (accepted) {
+        setVoiceRecordingTargetId((cur) => (cur === targetId ? null : cur));
+      }
+      return;
+    }
+    voiceTargetIdRef.current = targetId;
+    setVoiceRecordingTargetId(targetId);
+    const startResult = effectiveVoiceDockStore?.requestNativeVoice?.({
+      targetId,
+      action: "toggle",
+      label: question.title || "Question reply",
+      chatKey,
+      widgetId,
+      onTranscript,
+      onState,
+    });
+    if (startResult === false || startResult?.ok === false) {
+      if (voiceTargetIdRef.current === targetId) {
+        voiceTargetIdRef.current = null;
+      }
+      setVoiceRecordingTargetId((cur) => (cur === targetId ? null : cur));
+    }
+  }, [voiceRecordingTargetId, effectiveVoiceDockStore, chatKey, widgetId]);
+
   const handleSubmitQuestion = useCallback(async (question, event) => {
     stopEvent(event);
     if (!question?.id || !client) return;
     if (inFlightSubmitIdsRef.current.has(question.id)) return;
 
     const drafts = getDraftForQuestion(question);
+    const qAttachments = attachmentsByQuestionId[question.id] ?? EMPTY_LIST;
+    if (qAttachments.some((item) => item.status === "uploading")) {
+      setErrorByQuestionId((prev) => ({ ...prev, [question.id]: "Wait for attachments to finish uploading." }));
+      return;
+    }
+    const readyAttachments = qAttachments
+      .filter((item) => item.status === "ready" && item.attachmentId)
+      .map((item) => item.meta ?? {
+        id: item.attachmentId,
+        filename: item.filename,
+        content_type: item.contentType,
+        size_bytes: item.sizeBytes,
+      });
+
     const validation = validateQuestionDrafts(question, drafts);
-    if (!validation.valid) {
+    const promptsList = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
+    const attachmentSatisfiesFreeText = readyAttachments.length > 0
+      && promptsList.length === 1
+      && promptsList[0]?.allow_free_text !== false;
+    if (!validation.valid && !attachmentSatisfiesFreeText) {
       setErrorByQuestionId((prev) => ({ ...prev, [question.id]: validation.error }));
       return;
     }
@@ -2099,11 +3499,47 @@ export function NativeBottomPill({
     });
     try {
       const answers = buildStructuredAnswers(question, drafts);
+      const body = {
+        answers,
+        answer_source: null,
+        ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
+      };
       // ONLY call Momento's answer endpoint; NEVER send a duplicate user chat message.
-      await client.answerQuestion(question.id, { answers, answer_source: null });
+      await client.answerQuestion(question.id, body);
       recordSettledQuestion(question.id);
-      setRawQuestions((prev) => prev.filter((item) => item?.id !== question.id));
+      if (voiceTargetIdRef.current && voiceTargetIdRef.current.startsWith(`native-question:${question.id}:`)) {
+        effectiveVoiceDockStore?.clearNativeVoiceTarget?.(voiceTargetIdRef.current, { reason: "question-submitted" });
+        voiceTargetIdRef.current = null;
+        setVoiceRecordingTargetId(null);
+      }
+      const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
+      rawQuestionsRef.current = nextQuestions;
+      setRawQuestions(nextQuestions);
+      syncQuestionRemovalToAttention(question, nextQuestions);
+      const qTarget = resolveQuestionThreadTarget(question);
+      publishHostQuestionSync({
+        kind: "answered",
+        questionId: question.id,
+        chatKey: qTarget?.chatKey ?? chatKey,
+        threadId: qTarget?.threadKey ?? threadId,
+        widgetId,
+        source: "native-pill",
+        senderId: instanceIdRef.current,
+      });
+      setExpandedInputId((cur) => (cur === question.id ? null : cur));
       setDraftsByQuestionId((prev) => {
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
+      setAttachmentsByQuestionId((prev) => {
+        if (!(question.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
+      setStepIndexByQuestionId((prev) => {
+        if (!(question.id in prev)) return prev;
         const next = { ...prev };
         delete next[question.id];
         return next;
@@ -2121,7 +3557,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, draftsByQuestionId, recordSettledQuestion]);
+  }, [client, chatKey, threadId, widgetId, draftsByQuestionId, attachmentsByQuestionId, recordSettledQuestion, effectiveVoiceDockStore, syncQuestionRemovalToAttention]);
 
   const handleDismissQuestion = useCallback(async (question, event) => {
     stopEvent(event);
@@ -2139,7 +3575,20 @@ export function NativeBottomPill({
     try {
       await client.dismissQuestion(question.id);
       recordSettledQuestion(question.id);
-      setRawQuestions((prev) => prev.filter((item) => item?.id !== question.id));
+      const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
+      rawQuestionsRef.current = nextQuestions;
+      setRawQuestions(nextQuestions);
+      syncQuestionRemovalToAttention(question, nextQuestions);
+      const qTarget = resolveQuestionThreadTarget(question);
+      publishHostQuestionSync({
+        kind: "dismissed",
+        questionId: question.id,
+        chatKey: qTarget?.chatKey ?? chatKey,
+        threadId: qTarget?.threadKey ?? threadId,
+        widgetId,
+        source: "native-pill",
+        senderId: instanceIdRef.current,
+      });
     } catch (err) {
       if (activeChatKeyRef.current === opChatKey) {
         const msg = err instanceof Error ? err.message : "Failed to dismiss question.";
@@ -2153,7 +3602,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, recordSettledQuestion]);
+  }, [client, chatKey, threadId, widgetId, recordSettledQuestion, syncQuestionRemovalToAttention]);
 
   const handleHostApprovalClick = useCallback(async (approval, decision, event) => {
     stopEvent(event);
@@ -2163,12 +3612,10 @@ export function NativeBottomPill({
     const opChatKey = chatKey;
     inFlightSubmitIdsRef.current.add(key);
     setSubmittingById((prev) => ({ ...prev, [key]: true }));
+    setSubmittingHostDecisionById((prev) => ({ ...prev, [key]: decision }));
     setErrorMessage(null);
     try {
       const targetChatKey = approval.chatKey ?? chatKey;
-      const rawFeedback = approvalReasonsById[key] ?? "";
-      const trimmedFeedback = typeof rawFeedback === "string" ? rawFeedback.trim() : "";
-      const feedbackToSend = decision === "decline" && trimmedFeedback ? trimmedFeedback : undefined;
       const payload = {
         owningChatKey: chatKey,
         owningScope: scope,
@@ -2176,7 +3623,6 @@ export function NativeBottomPill({
         requestId: approval.requestId,
         decision,
         chatKey: targetChatKey,
-        ...(feedbackToSend ? { feedback: feedbackToSend } : {}),
       };
       if (typeof onApprovalDecision === "function") {
         await onApprovalDecision(payload);
@@ -2187,16 +3633,9 @@ export function NativeBottomPill({
           targetChatKey,
           requestId: approval.requestId,
           decision,
-          ...(feedbackToSend ? { feedback: feedbackToSend } : {}),
         });
         if (result && result.ok === false && result.error && activeChatKeyRef.current === opChatKey) {
           setErrorMessage(result.error);
-        } else if (feedbackToSend) {
-          setApprovalReasonsById((prev) => {
-            const next = { ...prev };
-            delete next[key];
-            return next;
-          });
         }
       }
     } catch (err) {
@@ -2210,8 +3649,14 @@ export function NativeBottomPill({
         delete next[key];
         return next;
       });
+      setSubmittingHostDecisionById((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
     }
-  }, [chatKey, scope, onApprovalDecision, hostApprovalsStore, approvalReasonsById]);
+  }, [chatKey, scope, onApprovalDecision, hostApprovalsStore]);
 
   const handleMomentoApprovalClick = useCallback(async (question, decision, event) => {
     stopEvent(event);
@@ -2252,7 +3697,20 @@ export function NativeBottomPill({
       });
       await client.answerQuestion(question.id, body);
       recordSettledQuestion(question.id);
-      setRawQuestions((prev) => prev.filter((item) => item?.id !== question.id));
+      const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
+      rawQuestionsRef.current = nextQuestions;
+      setRawQuestions(nextQuestions);
+      syncQuestionRemovalToAttention(question, nextQuestions);
+      const qTarget = resolveQuestionThreadTarget(question);
+      publishHostQuestionSync({
+        kind: "answered",
+        questionId: question.id,
+        chatKey: qTarget?.chatKey ?? chatKey,
+        threadId: qTarget?.threadKey ?? threadId,
+        widgetId,
+        source: "native-pill",
+        senderId: instanceIdRef.current,
+      });
       setApprovalReasonsById((prev) => {
         const next = { ...prev };
         delete next[question.id];
@@ -2288,7 +3746,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, approvalReasonsById, durationSecsById, durationErrorById, recordSettledQuestion]);
+  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, recordSettledQuestion, syncQuestionRemovalToAttention]);
 
   const handleRetryLoad = useCallback(async (event) => {
     stopEvent(event);
@@ -2318,11 +3776,21 @@ export function NativeBottomPill({
     event?.stopPropagation?.();
   }, []);
 
+  const currentThreadActiveTask = useMemoHook(() => {
+    if (activeTasks.length === 0) return null;
+    return activeTasks.find((task) => doesTaskMatchThread(task, { threadId, chatKey, environmentId })) ?? null;
+  }, [activeTasks, threadId, chatKey, environmentId]);
+
   if (!isVisible) {
     return null;
   }
 
-  const isWideTab = effectiveTab === "input" || effectiveTab === "approval";
+  const selectedInputQuestion = expandedInputId
+    ? (regularQuestions.find((q) => q?.id === expandedInputId) ?? null)
+    : (regularQuestions.length === 1 ? regularQuestions[0] : null);
+
+  const isWideTab = (effectiveTab === "input" && selectedInputQuestion !== null)
+    || effectiveTab === "approval";
   const holdOpen = isCollapsing || (
     !effectiveExpanded
     && prevExpandedRef.current === true
@@ -2338,10 +3806,24 @@ export function NativeBottomPill({
     lastOpenIsWideRef.current = isWideTab;
   }
 
-  const primaryTask = activeTasks[0] ?? null;
-  const primaryElapsed = primaryTask ? formatElapsedClock(primaryTask.started_at ?? primaryTask.updated_at, nowMs) : null;
+  const isCurrentThreadActive = typeof context.isThreadRunning === "boolean"
+    ? context.isThreadRunning
+    : Boolean(currentThreadActiveTask);
+
+  const primaryTask = currentThreadActiveTask ?? activeTasks[0] ?? null;
+  const primaryDurationMs = primaryTask ? computeTaskDurationMs(primaryTask, nowMs) : null;
+  const primaryElapsed = primaryDurationMs !== null ? formatElapsedDurationMs(primaryDurationMs) : null;
   const ownLabel = primaryTask?.title || "Running";
-  const headAgentLabel = primaryTask?.model || primaryTask?.provider || primaryTask?.title || "Running";
+  const primaryProjectKey = (scope === "inbox" || scope === "all")
+    ? (feedState.project ?? null)
+    : (feedState.project ?? primaryTask?.project ?? primaryTask?.project_key ?? projectKey ?? null);
+  const headAgentLabel = resolveAgentDisplayLabel(
+    primaryTask?.model,
+    primaryTask?.runtimeLabel,
+    primaryTask?.leasePrincipal,
+    primaryTask?.provider,
+    primaryProjectKey,
+  ) ?? "Running";
 
   const panelAriaLabel = renderTab === "own"
     ? "Active agent"
@@ -2375,169 +3857,431 @@ export function NativeBottomPill({
   if (!visuallyClosed) {
 
     if (renderTab === "input") {
-      /* FULL SCROLLABLE LIST OF ALL OPEN QUESTIONS (no one-at-a-time stepper) */
       if (regularQuestions.length === 0) {
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
           jsx("div", { className: "ast-empty", children: "No open questions in this scope." }, "q-empty"),
         ];
-      } else {
+      } else if (!selectedInputQuestion) {
+        /* COMPACT QUESTION LIST FIRST (1:1 Momento /embed/pinned-feed parity) */
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
           jsx("div", {
-            className: "ast-qlist mo-questions-section",
+            className: "ast-list",
             "data-t3-pill-questions-list": "true",
             children: regularQuestions.map((question) => {
-              const qDrafts = getDraftForQuestion(question);
               const qPrompts = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
-              const isSubmitting = Boolean(submittingById[question.id]);
-              const qError = errorByQuestionId[question.id] ?? null;
+              const promptCount = Math.max(1, qPrompts.length);
               const threadTarget = resolveQuestionThreadTarget(question);
               const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
               const qProject = question.project ?? projectKey ?? null;
               const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
-              const validation = validateQuestionDrafts(question, qDrafts);
-
-              return jsx("form", {
-                className: "ast-qview mo-question-card",
+              const openDetail = (event) => {
+                stopEvent(event);
+                setExpandedInputId(question.id);
+              };
+              return jsx("div", {
+                className: "ast-row",
+                role: "button",
+                tabIndex: 0,
+                "data-qa-open": question.id,
+                "data-t3-pill-question-row": question.id,
                 "data-t3-pill-question-id": question.id,
-                onSubmit: (event) => void handleSubmitQuestion(question, event),
+                onClick: openDetail,
+                onKeyDown: (event) => {
+                  if (event?.key === "Enter" || event?.key === " ") {
+                    openDetail(event);
+                  }
+                },
                 children: [
-                  jsx("div", {
-                    className: "ast-qmeta",
+                  jsx("span", {
+                    className: "ast-row-main",
                     children: [
-                      jsx("div", {
-                        className: "ast-qmeta-row",
-                        children: [
-                          jsx("span", {
-                            className: "ast-qmeta-title",
-                            title: question.title || "Question",
-                            children: question.title || "Question",
-                          }, "title"),
-                          jsx("span", {
-                            className: "ast-qmeta-links",
-                            children: renderRowIconLinks(jsx, {
-                              momentoHref: qMomentoHref,
-                              momentoLabel: "Open question in Momento",
-                              threadTarget,
-                              t3Label: "Open thread in T3",
-                              onOpenThread: handleOpenThread,
-                            }, "links"),
-                          }, "qlinks"),
-                        ],
-                      }, "row"),
+                      jsx("b", {
+                        title: question.title || "Question",
+                        children: question.title || "Question",
+                      }, "b"),
                       renderMetaProjectLine(jsx, {
                         projectKey: qProject,
                         iconUrl: resolveProjectIconUrl(qProject),
+                        allowedIconOrigins,
+                        onIconError: handleProjectIconError,
                         threadTitle: threadLabel,
-                        className: "ast-qmeta-sub",
-                      }, "sub"),
+                        extraMeta: question.issue_id || null,
+                      }, "meta"),
                     ],
-                  }, "meta"),
+                  }, "main"),
+                  jsx("span", {
+                    className: "ast-row-meta",
+                    children: promptCount === 1 ? "1 question" : `${promptCount} questions`,
+                  }, "cnt"),
+                ],
+              }, question.id);
+            }),
+          }, "q-compact-list"),
+        ];
+      } else {
+        /* SINGLE QUESTION DETAIL VIEW (1:1 Momento parity with < All (N), Right panel, Markdown, multi-line composer) */
+        const question = selectedInputQuestion;
+        const qDrafts = getDraftForQuestion(question);
+        const qPrompts = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
+        const rawStep = stepIndexByQuestionId[question.id] ?? 0;
+        const stepIndex = qPrompts.length > 0 ? Math.max(0, Math.min(qPrompts.length - 1, rawStep)) : 0;
+        const activePrompt = qPrompts[stepIndex] ?? null;
+        const isLastStep = qPrompts.length <= 1 || stepIndex >= qPrompts.length - 1;
+        const promptDraft = activePrompt ? (qDrafts[activePrompt.id] ?? { selectedOptionIds: [], freeText: "" }) : { selectedOptionIds: [], freeText: "" };
+        const options = Array.isArray(activePrompt?.options) ? activePrompt.options : EMPTY_LIST;
+        const allowFreeText = activePrompt ? activePrompt.allow_free_text !== false : false;
+        const isSubmitting = Boolean(submittingById[question.id]);
+        const qError = errorByQuestionId[question.id] ?? null;
+        const threadTarget = resolveQuestionThreadTarget(question);
+        const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
+        const qProject = question.project ?? projectKey ?? null;
+        const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
+        const validation = validateQuestionDrafts(question, qDrafts);
+        const qAttachments = attachmentsByQuestionId[question.id] ?? EMPTY_LIST;
+        const uploadingAttachments = qAttachments.some((a) => a.status === "uploading");
+        const readyAttachmentsCount = qAttachments.filter((a) => a.status === "ready").length;
+        const attachmentSatisfiesFreeText = readyAttachmentsCount > 0 && qPrompts.length === 1 && allowFreeText;
+        const canSubmit = validation.valid || attachmentSatisfiesFreeText;
+        const currentPromptValid = !activePrompt
+          || activePrompt.required === false
+          || (promptDraft.selectedOptionIds?.length ?? 0) > 0
+          || Boolean(promptDraft.freeText?.trim())
+          || (allowFreeText && readyAttachmentsCount > 0);
+        const voiceTargetId = activePrompt ? `native-question:${question.id}:${activePrompt.id}` : null;
+        const isMicListening = Boolean(voiceTargetId && voiceRecordingTargetId === voiceTargetId);
+        const canOpenRightPanel = Boolean(qMomentoHref && (rightPanelAvailable || typeof onOpenRightPanel === "function"));
+        const isDragActive = dragActiveQuestionId === question.id;
+
+        const composerPlaceholder = options.length === 0
+          ? "Type a reply... (Shift+Enter for new line)"
+          : activePrompt?.multi_select
+            ? "Add another... (Shift+Enter for new line)"
+            : "Other... (Shift+Enter for new line)";
+
+        panelChildren = [
+          ...(staleBanner ? [staleBanner] : []),
+          jsx("form", {
+            className: "ast-qview mo-question-card",
+            "data-t3-pill-question-detail": "true",
+            "data-t3-pill-question-id": question.id,
+            onSubmit: (event) => void handleSubmitQuestion(question, event),
+            children: [
+              jsx("div", {
+                className: "ast-qmeta",
+                children: [
                   jsx("div", {
-                    className: "ast-qbody",
+                    className: "ast-qmeta-row",
                     children: [
-                      ...(question.context
-                        ? [jsx("div", { className: "ast-qcontext", children: String(question.context) }, "ctx")]
-                        : []),
-                      ...qPrompts.map((prompt) => {
-                        const promptDraft = qDrafts[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
-                        const options = Array.isArray(prompt.options) ? prompt.options : EMPTY_LIST;
-                        const allowFreeText = prompt.allow_free_text !== false;
-                        return jsx("div", {
-                          className: "ast-qprompt",
-                          "data-t3-pill-prompt-id": prompt.id,
+                      ...(regularQuestions.length > 1
+                        ? [jsx("button", {
+                          type: "button",
+                          className: "ast-qmeta-back",
+                          "data-qa-back-list": "1",
+                          "data-t3-pill-back-list": "true",
+                          onClick: (event) => {
+                            stopEvent(event);
+                            setExpandedInputId(null);
+                          },
                           children: [
-                            jsx("div", {
-                              className: "ast-qtitle is-plain",
-                              children: prompt.prompt || "",
-                            }, "pt"),
-                            ...(prompt.multi_select
-                              ? [jsx("div", { className: "ast-qsub", children: "Select all that apply." }, "psub")]
-                              : []),
-                            ...(options.length > 0
-                              ? [jsx("div", {
-                                className: "ast-qopts",
-                                role: prompt.multi_select ? "group" : "radiogroup",
-                                "aria-label": prompt.prompt || undefined,
-                                children: options.map((opt) => {
-                                  const picked = promptDraft.selectedOptionIds.includes(opt.id);
-                                  return jsx("button", {
-                                    type: "button",
-                                    role: prompt.multi_select ? "checkbox" : "radio",
-                                    "aria-checked": picked ? "true" : "false",
-                                    className: `ast-qopt${picked ? " is-picked" : ""}`,
-                                    "data-t3-pill-option-id": opt.id,
-                                    disabled: isSubmitting,
-                                    onClick: (event) => handleOptionToggle(question, prompt, opt.id, event),
-                                    children: jsx("span", {
-                                      className: "ast-qopt-main",
+                            renderBackChevIcon(jsx, "bc"),
+                            `All (${regularQuestions.length})`,
+                          ],
+                        }, "back")]
+                        : [jsx("span", {
+                          className: "ast-qmeta-title",
+                          title: question.title || "Question",
+                          children: question.title || "Question",
+                        }, "title")]),
+                      ...(qPrompts.length > 1
+                        ? [
+                          jsx("span", { className: "ast-qmeta-sep", "aria-hidden": "true", children: "·" }, "sep"),
+                          jsx("span", { className: "ast-qmeta-count", children: `Question ${stepIndex + 1} of ${qPrompts.length}` }, "step"),
+                        ]
+                        : []),
+                      jsx("span", {
+                        className: "ast-qmeta-links",
+                        children: [
+                          ...(canOpenRightPanel
+                            ? [jsx("button", {
+                              type: "button",
+                              className: "ast-right-panel-btn",
+                              "data-t3-pill-right-panel": "true",
+                              "aria-label": "Open question in right panel",
+                              title: "Open question in right panel",
+                              onClick: (event) => handleOpenQuestionInRightPanel(question, event),
+                              children: [
+                                renderRightPanelIcon(jsx, "rp"),
+                                jsx("span", { className: "ast-right-panel-label", children: "Right panel" }, "rplbl"),
+                              ],
+                            }, "rp-btn")]
+                            : []),
+                          renderRowIconLinks(jsx, {
+                            momentoHref: qMomentoHref,
+                            momentoLabel: "Open question in Momento",
+                            threadTarget,
+                            t3Label: "Open thread in T3",
+                            onOpenThread: handleOpenThread,
+                          }, "links"),
+                        ],
+                      }, "qlinks"),
+                    ],
+                  }, "row"),
+                  renderMetaProjectLine(jsx, {
+                    projectKey: qProject,
+                    iconUrl: resolveProjectIconUrl(qProject),
+                    allowedIconOrigins,
+                    onIconError: handleProjectIconError,
+                    threadTitle: threadLabel,
+                    extraMeta: question.issue_id || null,
+                    className: "ast-qmeta-sub",
+                  }, "sub"),
+                ],
+              }, "meta"),
+              jsx("div", {
+                className: "ast-qbody",
+                children: [
+                  ...(question.context
+                    ? [jsx("div", {
+                      className: "ast-qcontext",
+                      children: renderQuestionMarkdown(jsx, String(question.context), { inline: false }, "ctx-md"),
+                    }, "ctx")]
+                    : []),
+                  ...(activePrompt
+                    ? [jsx("div", {
+                      className: "ast-qprompt",
+                      "data-t3-pill-prompt-id": activePrompt.id,
+                      children: [
+                        jsx("div", {
+                          className: "ast-qtitle",
+                          children: renderQuestionMarkdown(jsx, activePrompt.prompt || "", { inline: false }, "pt-md"),
+                        }, "pt"),
+                        ...(activePrompt.multi_select
+                          ? [jsx("div", { className: "ast-qsub", children: "Select all that apply." }, "psub")]
+                          : []),
+                        ...(options.length > 0
+                          ? [jsx("div", {
+                            className: "ast-qopts",
+                            role: activePrompt.multi_select ? "group" : "radiogroup",
+                            "aria-label": activePrompt.prompt || undefined,
+                            children: options.map((opt) => {
+                              const picked = promptDraft.selectedOptionIds.includes(opt.id);
+                              return jsx("button", {
+                                type: "button",
+                                role: activePrompt.multi_select ? "checkbox" : "radio",
+                                "aria-checked": picked ? "true" : "false",
+                                className: `ast-qopt${picked ? " is-picked" : ""}`,
+                                "data-t3-pill-option-id": opt.id,
+                                disabled: isSubmitting,
+                                onClick: (event) => handleOptionToggle(question, activePrompt, opt.id, event),
+                                children: jsx("span", {
+                                  className: "ast-qopt-main",
+                                  children: [
+                                    jsx("span", {
+                                      className: `ast-qind${activePrompt.multi_select ? " is-box" : ""}`,
+                                      "aria-hidden": "true",
+                                      children: picked ? renderCheckIcon(jsx, "chk") : null,
+                                    }, "ind"),
+                                    jsx("span", {
+                                      className: "ast-qopt-text",
                                       children: [
                                         jsx("span", {
-                                          className: `ast-qind${prompt.multi_select ? " is-box" : ""}`,
-                                          "aria-hidden": "true",
-                                          children: picked ? renderCheckIcon(jsx, "chk") : null,
-                                        }, "ind"),
-                                        jsx("span", {
-                                          className: "ast-qopt-text",
-                                          children: [
-                                            jsx("span", {
-                                              className: "ast-qopt-label",
-                                              children: opt.description
-                                                ? [
-                                                  opt.label,
-                                                  jsx("span", { className: "ast-qopt-desc is-plain", children: opt.description }, "desc"),
-                                                ]
-                                                : opt.label,
-                                            }, "lbl"),
-                                            ...(opt.recommended
-                                              ? [jsx("span", { className: "ast-qopt-rec", children: "Recommended" }, "rec")]
-                                              : []),
-                                          ],
-                                        }, "txt"),
+                                          className: "ast-qopt-label",
+                                          children: opt.description
+                                            ? [
+                                              renderQuestionMarkdown(jsx, opt.label || "", { inline: true, stopLinkPropagation: true }, `lbl-md-${opt.id}`),
+                                              jsx("span", {
+                                                className: "ast-qopt-desc",
+                                                children: renderQuestionMarkdown(jsx, opt.description, { inline: true, stopLinkPropagation: true }, `desc-md-${opt.id}`),
+                                              }, "desc"),
+                                            ]
+                                            : renderQuestionMarkdown(jsx, opt.label || "", { inline: true, stopLinkPropagation: true }, `lbl-md-${opt.id}`),
+                                        }, "lbl"),
+                                        ...(opt.recommended
+                                          ? [jsx("span", { className: "ast-qopt-rec", children: "Recommended" }, "rec")]
+                                          : []),
                                       ],
-                                    }, "main"),
-                                  }, opt.id);
-                                }),
-                              }, "opts")]
-                              : []),
-                            ...(allowFreeText
-                              ? [jsx("div", {
-                                className: "mo-composer",
-                                children: [
-                                  jsx("textarea", {
-                                    className: "mo-composer-input",
-                                    "data-t3-pill-free-text": "true",
-                                    rows: 1,
-                                    disabled: isSubmitting,
-                                    "aria-label": prompt.prompt ? `Reply for ${prompt.prompt}` : "Reply",
-                                    placeholder: options.length === 0
-                                      ? "Type a reply... (Ctrl/Cmd+Enter to submit)"
-                                      : prompt.multi_select
-                                        ? "Add another... (Ctrl/Cmd+Enter to submit)"
-                                        : "Other... (Ctrl/Cmd+Enter to submit)",
-                                    value: promptDraft.freeText,
-                                    onChange: (event) => handleFreeTextChange(question, prompt, event?.target?.value ?? ""),
-                                    onKeyDown: (event) => {
-                                      event?.stopPropagation?.();
-                                      if (event?.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-                                        void handleSubmitQuestion(question, event);
-                                      }
+                                    }, "txt"),
+                                  ],
+                                }, "main"),
+                              }, opt.id);
+                            }),
+                          }, "opts")]
+                          : []),
+                      ],
+                    }, activePrompt.id)]
+                    : []),
+                ],
+              }, "body"),
+              ...(qError
+                ? [jsx("div", { className: "ast-qerror", role: "alert", children: qError }, "err")]
+                : []),
+              jsx("div", {
+                className: "ast-qfoot",
+                "data-composer": allowFreeText ? "true" : undefined,
+                children: [
+                  ...(allowFreeText && activePrompt
+                    ? [jsx("div", {
+                      className: `mo-composer${isDragActive ? " is-drag-active" : ""}`,
+                      "data-t3-pill-composer": "true",
+                      onDragOver: (event) => {
+                        event?.preventDefault?.();
+                        if (dragActiveQuestionId !== question.id) setDragActiveQuestionId(question.id);
+                      },
+                      onDragLeave: () => {
+                        if (dragActiveQuestionId === question.id) setDragActiveQuestionId(null);
+                      },
+                      onDrop: (event) => {
+                        event?.preventDefault?.();
+                        event?.stopPropagation?.();
+                        setDragActiveQuestionId(null);
+                        if (event?.dataTransfer?.files?.length) {
+                          handleAttachFiles(question.id, event.dataTransfer.files);
+                        }
+                      },
+                      children: [
+                        ...(qAttachments.length > 0
+                          ? [jsx("div", {
+                            className: "mo-composer-chips",
+                            "data-t3-pill-attachments": "true",
+                            children: qAttachments.map((att) => jsx("span", {
+                              className: `mo-composer-chip${att.status === "error" ? " is-error" : ""}`,
+                              "data-attachment-status": att.status,
+                              children: [
+                                jsx("span", {
+                                  className: "mo-composer-chip-name",
+                                  title: att.error ? `${att.filename}: ${att.error}` : att.filename,
+                                  children: att.status === "uploading" ? `${att.filename}…` : att.filename,
+                                }, "name"),
+                                ...(att.status === "error" && att.file
+                                  ? [jsx("button", {
+                                    type: "button",
+                                    className: "mo-composer-chip-btn",
+                                    "aria-label": `Retry upload ${att.filename}`,
+                                    title: "Retry upload",
+                                    onClick: (event) => {
+                                      stopEvent(event);
+                                      void uploadSingleAttachment(question.id, att.localId, att.file);
                                     },
-                                  }, "ta"),
-                                ],
-                              }, "composer")]
-                              : []),
+                                    children: "↻",
+                                  }, "retry")]
+                                  : []),
+                                jsx("button", {
+                                  type: "button",
+                                  className: "mo-composer-chip-btn",
+                                  "aria-label": `Remove ${att.filename}`,
+                                  title: "Remove attachment",
+                                  onClick: (event) => handleRemoveAttachment(question.id, att.localId, event),
+                                  children: "×",
+                                }, "rm"),
+                              ],
+                            }, att.localId)),
+                          }, "chips")]
+                          : []),
+                        jsx("textarea", {
+                          ref: composerTextareaRef,
+                          className: "mo-composer-input",
+                          "data-t3-pill-free-text": "true",
+                          rows: 1,
+                          disabled: isSubmitting,
+                          "aria-label": activePrompt.prompt ? `Reply for ${activePrompt.prompt}` : "Reply",
+                          placeholder: composerPlaceholder,
+                          value: promptDraft.freeText,
+                          onChange: (event) => {
+                            const el = event?.target;
+                            handleFreeTextChange(question, activePrompt, el?.value ?? "");
+                            if (el && el.style) {
+                              el.style.height = "auto";
+                              if (typeof el.scrollHeight === "number" && el.scrollHeight > 0) {
+                                el.style.height = `${Math.min(152, el.scrollHeight)}px`;
+                              }
+                            }
+                          },
+                          onPaste: (event) => {
+                            const files = event?.clipboardData?.files;
+                            if (files && files.length > 0) {
+                              handleAttachFiles(question.id, files);
+                            }
+                          },
+                          onKeyDown: (event) => {
+                            event?.stopPropagation?.();
+                            if (event?.key === "Enter" && !event.shiftKey && !event.isComposing) {
+                              event?.preventDefault?.();
+                              if (!isLastStep) {
+                                if (currentPromptValid) {
+                                  setStepIndexByQuestionId((prev) => ({ ...prev, [question.id]: stepIndex + 1 }));
+                                }
+                              } else if (canSubmit && !isSubmitting && !uploadingAttachments) {
+                                void handleSubmitQuestion(question, event);
+                              }
+                            }
+                          },
+                        }, "ta"),
+                        jsx("div", {
+                          className: "mo-composer-toolbar",
+                          children: [
+                            jsx("div", {
+                              className: "mo-composer-tools-left",
+                              children: [
+                                jsx("input", {
+                                  ref: fileInputRef,
+                                  type: "file",
+                                  multiple: true,
+                                  className: "mo-composer-file-input",
+                                  "data-t3-pill-file-input": "true",
+                                  disabled: isSubmitting,
+                                  onChange: (event) => {
+                                    const files = event?.target?.files;
+                                    if (files && files.length > 0) {
+                                      handleAttachFiles(question.id, files);
+                                    }
+                                    if (event?.target) {
+                                      event.target.value = "";
+                                    }
+                                  },
+                                }, "file"),
+                                jsx("button", {
+                                  type: "button",
+                                  className: `mo-composer-icon-btn mo-composer-attach-btn${uploadingAttachments ? " is-uploading" : ""}`,
+                                  "data-t3-pill-attach": "true",
+                                  "aria-label": "Attach files",
+                                  title: "Attach files",
+                                  disabled: isSubmitting,
+                                  onClick: (event) => {
+                                    stopEvent(event);
+                                    fileInputRef.current?.click?.();
+                                  },
+                                  children: [
+                                    renderPaperclipIcon(jsx, "clip"),
+                                    ...(readyAttachmentsCount > 0
+                                      ? [jsx("span", { className: "mo-composer-attach-count", children: String(readyAttachmentsCount) }, "acnt")]
+                                      : []),
+                                  ],
+                                }, "attach"),
+                              ],
+                            }, "tl"),
+                            jsx("div", {
+                              className: "mo-composer-tools-right",
+                              children: jsx("button", {
+                                type: "button",
+                                className: `mo-composer-icon-btn mo-composer-voice-btn${isMicListening ? " is-listening" : ""}`,
+                                "data-t3-pill-mic": "true",
+                                "aria-label": isMicListening ? "Stop dictation" : "Dictate reply",
+                                "aria-pressed": isMicListening ? "true" : "false",
+                                title: isMicListening ? "Stop dictation" : "Dictate reply",
+                                disabled: isSubmitting,
+                                onClick: (event) => handleToggleComposerVoice(question, activePrompt, event),
+                                children: renderMicIcon(jsx, "mic"),
+                              }, "mic"),
+                            }, "tr"),
                           ],
-                        }, prompt.id);
-                      }),
-                    ],
-                  }, "body"),
-                  ...(qError
-                    ? [jsx("div", { className: "ast-qerror", role: "alert", children: qError }, "err")]
+                        }, "tb"),
+                      ],
+                    }, "composer")]
                     : []),
                   jsx("div", {
-                    className: "ast-qfoot",
+                    className: "ast-qfoot-meta-row",
                     children: [
                       jsx("button", {
                         type: "button",
@@ -2549,24 +4293,51 @@ export function NativeBottomPill({
                       }, "dismiss"),
                       jsx("div", {
                         className: "ast-qfoot-btns",
-                        children: jsx("button", {
-                          type: "submit",
-                          className: "ast-btn is-primary",
-                          "data-t3-pill-action": "submit",
-                          disabled: isSubmitting || !validation.valid,
-                          children: isSubmitting ? "Submitting…" : "Submit",
-                        }, "submit"),
+                        children: [
+                          ...(qPrompts.length > 1 && stepIndex > 0
+                            ? [jsx("button", {
+                              type: "button",
+                              className: "ast-btn",
+                              "data-t3-pill-action": "prev-step",
+                              disabled: isSubmitting,
+                              onClick: (event) => {
+                                stopEvent(event);
+                                setStepIndexByQuestionId((prev) => ({ ...prev, [question.id]: Math.max(0, stepIndex - 1) }));
+                              },
+                              children: "Back",
+                            }, "prev")]
+                            : []),
+                          ...(!isLastStep
+                            ? [jsx("button", {
+                              type: "button",
+                              className: "ast-btn is-primary",
+                              "data-t3-pill-action": "next-step",
+                              disabled: isSubmitting || !currentPromptValid,
+                              onClick: (event) => {
+                                stopEvent(event);
+                                setStepIndexByQuestionId((prev) => ({ ...prev, [question.id]: Math.min(qPrompts.length - 1, stepIndex + 1) }));
+                              },
+                              children: "Next",
+                            }, "next")]
+                            : [jsx("button", {
+                              type: "submit",
+                              className: "ast-btn is-primary",
+                              "data-t3-pill-action": "submit",
+                              disabled: isSubmitting || uploadingAttachments || !canSubmit,
+                              children: isSubmitting ? "Submitting…" : "Submit",
+                            }, "submit")]),
+                        ],
                       }, "btns"),
                     ],
-                  }, "foot"),
+                  }, "meta-row"),
                 ],
-              }, `q-form-${question.id}`);
-            }),
-          }, "qlist"),
+              }, "foot"),
+            ],
+          }, `q-form-${question.id}`),
         ];
       }
     } else if (renderTab === "approval") {
-      const hostItems = Array.isArray(hostApprovals) ? hostApprovals : EMPTY_LIST;
+      const hostItems = enrichedHostApprovals;
       if (hostItems.length === 0 && momentoApprovals.length === 0) {
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
@@ -2587,14 +4358,12 @@ export function NativeBottomPill({
                   className: "mo-host-ap-list",
                   children: hostItems.map((item) => {
                     const key = `host:${item.requestId}`;
+                    const localBusyDecision = submittingHostDecisionById[key] ?? null;
                     const busy = Boolean(submittingById[key]) || Boolean(item.isResponding);
                     const unavailable = item.canRespond === false;
                     const controlsDisabled = busy || unavailable;
                     const actions = resolveHostApprovalActions(item);
-                    const showDenyReasonInput = Boolean(item.supportsFeedback) && !unavailable;
-                    const reasonVal = approvalReasonsById[key] ?? "";
-                    const details = extractHostApprovalDetails(item);
-                    const itemProject = item.projectKey ?? projectKey ?? null;
+                    const itemProject = item.projectKey ?? null;
                     const rawProjectName = typeof item.projectName === "string" && item.projectName.trim()
                       ? item.projectName.trim()
                       : null;
@@ -2602,7 +4371,7 @@ export function NativeBottomPill({
                     const displayProjectLabel = rawProjectName && rawProjectName !== itemProject
                       ? rawProjectName
                       : formatShortProject(itemProject ?? rawProjectName);
-                    const rawThreadTitle = item.threadTitle ?? (item.chatKey ? threadTitles?.[item.chatKey] : null) ?? null;
+                    const rawThreadTitle = item.threadTitle ?? null;
                     const itemThreadTitle = typeof rawThreadTitle === "string" && rawThreadTitle.trim() && !isOpaqueThreadId(rawThreadTitle)
                       ? rawThreadTitle.trim()
                       : null;
@@ -2613,11 +4382,9 @@ export function NativeBottomPill({
                     const isDuplicateDetail = Boolean(
                       item.detail && item.command && String(item.detail).trim() === String(item.command).trim(),
                     );
-                    const kindBadge = formatHostApprovalKindBadge(item.requestKind);
                     const rawTitle = typeof item.title === "string" ? item.title.trim() : "";
-                    const isGenericTitle = !rawTitle || rawTitle.toLowerCase() === kindBadge.toLowerCase();
-                    const visibleTitleText = !isGenericTitle ? rawTitle : "";
-                    const titleScan = visibleTitleText ? scanHiddenChars(visibleTitleText) : null;
+                    const visibleTitleText = rawTitle || formatHostApprovalKindTitle(item.requestKind);
+                    const titleScan = scanHiddenChars(visibleTitleText);
                     const appNameScan = item.appName ? scanHiddenChars(item.appName) : null;
                     const projectNameScan = displayProjectLabel ? scanHiddenChars(displayProjectLabel) : null;
                     const projectTooltipScan = fullProjectLabel ? scanHiddenChars(fullProjectLabel) : null;
@@ -2626,10 +4393,7 @@ export function NativeBottomPill({
                     const reasonScan = item.reason ? scanHiddenChars(item.reason) : null;
                     const commandScan = item.command ? scanHiddenChars(item.command) : null;
                     const renderedActions = actions.map((act) => {
-                      const displayLabel = act.scope && !act.label.toLowerCase().includes(act.scope.toLowerCase())
-                        ? `${act.label} (${act.scope})`
-                        : act.label;
-                      const labelScan = scanHiddenChars(displayLabel);
+                      const labelScan = scanHiddenChars(act.label);
                       const rawBtnTitle = act.scope && act.warning
                         ? `Scope: ${act.scope} - ${act.warning}`
                         : act.scope
@@ -2669,12 +4433,12 @@ export function NativeBottomPill({
                               children: [
                                 jsx("span", {
                                   className: "ast-qmeta-title",
-                                  title: titleScan ? scannedTextToPlainString(titleScan) : kindBadge,
+                                  title: scannedTextToPlainString(titleScan),
                                   children: [
                                     jsx("span", {
                                       className: "mo-ap-badge is-action",
                                       "data-t3-approval-kind-badge": "true",
-                                      children: kindBadge,
+                                      children: "Host approval",
                                     }, "kind"),
                                     ...(appNameScan
                                       ? [jsx("span", {
@@ -2701,6 +4465,8 @@ export function NativeBottomPill({
                               projectKey: itemProject,
                               projectName: rawProjectName,
                               iconUrl: item.projectIconUrl ?? resolveProjectIconUrl(itemProject),
+                              allowedIconOrigins,
+                              onIconError: handleProjectIconError,
                               threadTitle: itemThreadTitle,
                               projectNameScan,
                               projectTooltipScan,
@@ -2712,50 +4478,33 @@ export function NativeBottomPill({
                         jsx("div", {
                           className: "ast-qbody mo-ap-body",
                           children: [
-                            ...(titleScan || detailScan || reasonScan
-                              ? [jsx("div", {
-                                className: "mo-ap-heading",
-                                children: [
-                                  ...(titleScan
-                                    ? [jsx("div", {
-                                      className: "mo-ap-title mo-host-ap-title",
-                                      children: renderScannedText(jsx, titleScan),
-                                    }, "t")]
-                                    : []),
-                                  ...(detailScan
-                                    ? [jsx("div", {
-                                      className: "mo-ap-summary mo-host-ap-detail",
-                                      children: renderScannedText(jsx, detailScan),
-                                    }, "d")]
-                                    : []),
-                                  ...(reasonScan
-                                    ? [jsx("div", {
-                                      className: "mo-ap-reason mo-host-ap-reason",
-                                      children: renderScannedText(jsx, reasonScan),
-                                    }, "r")]
-                                    : []),
-                                ],
-                              }, "head")]
-                              : []),
+                            jsx("div", {
+                              className: "mo-ap-heading",
+                              children: [
+                                jsx("div", {
+                                  className: "mo-ap-title mo-host-ap-title",
+                                  children: renderScannedText(jsx, titleScan),
+                                }, "t"),
+                                ...(detailScan
+                                  ? [jsx("div", {
+                                    className: "mo-ap-summary mo-host-ap-detail",
+                                    children: renderScannedText(jsx, detailScan),
+                                  }, "d")]
+                                  : []),
+                                ...(reasonScan
+                                  ? [jsx("div", {
+                                    className: "mo-ap-reason mo-host-ap-reason",
+                                    children: renderScannedText(jsx, reasonScan),
+                                  }, "r")]
+                                  : []),
+                              ],
+                            }, "head"),
                             ...(commandScan
                               ? [jsx("pre", {
                                 className: "ast-code mo-host-ap-command",
                                 "data-t3-host-approval-command": "true",
                                 children: jsx("code", { children: renderScannedText(jsx, commandScan) }, "c"),
                               }, "cmd")]
-                              : []),
-                            ...(details.length > 0
-                              ? [jsx("dl", {
-                                className: "mo-ap-meta-grid",
-                                "data-t3-approval-details": "true",
-                                children: details.map((row) => jsx("div", {
-                                  className: "mo-ap-meta-item",
-                                  children: [
-                                    jsx("dt", { children: row.label }, "dt"),
-                                    jsx("dd", { children: row.value }, "dd"),
-                                  ],
-                                }, row.label)),
-                              }, "details")]
                               : []),
                             ...(hasHiddenChars
                               ? [jsx("div", {
@@ -2781,24 +4530,6 @@ export function NativeBottomPill({
                                 children,
                               }, `warn-${decision}`);
                             }),
-                            ...(showDenyReasonInput
-                              ? [jsx("div", {
-                                className: "mo-ap-note-wrap",
-                                children: jsx("input", {
-                                  type: "text",
-                                  className: "mo-ap-input",
-                                  "data-t3-approval-reason": item.requestId,
-                                  disabled: controlsDisabled,
-                                  placeholder: "Reason if you deny...",
-                                  value: reasonVal,
-                                  onChange: (event) => {
-                                    const val = event?.target?.value ?? "";
-                                    setApprovalReasonsById((prev) => ({ ...prev, [key]: val }));
-                                  },
-                                  onKeyDown: (event) => { event?.stopPropagation?.(); },
-                                }, "reason"),
-                              }, "note-wrap")]
-                              : []),
                           ],
                         }, "body"),
                         jsx("div", {
@@ -2819,6 +4550,12 @@ export function NativeBottomPill({
                                   : act.variant === "danger"
                                     ? "ast-btn is-danger"
                                     : "ast-btn";
+                                const isThisSubmitting = localBusyDecision === act.decision;
+                                const btnChildren = isThisSubmitting
+                                  ? act.busyLabel
+                                  : item.isResponding && !localBusyDecision
+                                    ? "Pending..."
+                                    : renderScannedText(jsx, labelScan);
                                 return jsx("button", {
                                   type: "button",
                                   className: btnClass,
@@ -2827,7 +4564,7 @@ export function NativeBottomPill({
                                   title: btnTitleScan ? scannedTextToPlainString(btnTitleScan) : undefined,
                                   disabled: controlsDisabled,
                                   onClick: (event) => void handleHostApprovalClick(item, act.decision, event),
-                                  children: renderScannedText(jsx, labelScan),
+                                  children: btnChildren,
                                 }, act.decision);
                               }),
                             }, "btns"),
@@ -2918,6 +4655,8 @@ export function NativeBottomPill({
                         renderMetaProjectLine(jsx, {
                           projectKey: qProject,
                           iconUrl: resolveProjectIconUrl(qProject),
+                          allowedIconOrigins,
+                          onIconError: handleProjectIconError,
                           threadTitle: qThreadTitle,
                           className: "mo-ap-meta-line",
                         }, "meta-line"),
@@ -3144,11 +4883,27 @@ export function NativeBottomPill({
           jsx("div", { className: "ast-empty", children: "No active tasks in this scope." }, "own-empty"),
         ];
       } else {
-        const doneCount = activeTasks.filter((t) => t?.status === "done").length;
-        const segments = buildPlanSegments(doneCount, activeTasks.length, primaryTask?.progress);
-        const primaryProj = primaryTask?.project_key ?? primaryTask?.project ?? projectKey ?? null;
-        const headerMomentoHref = buildCanonicalIssueUrl(momentoOrigin, primaryProj, primaryTask?.id);
-        const headerThreadTarget = resolveIssueThreadTarget(primaryTask, context);
+        const trackedItems = scopedIssues.filter(
+          (t) => t?.status !== "dropped" && t?.status !== "superseded" && t?.status !== "deferred",
+        );
+        const doneCount = trackedItems.filter((t) => t?.status === "done").length;
+        const planSummaryLabel = feedState.hasCompleteCounts && trackedItems.length > 1
+          ? `Plan ${doneCount} of ${trackedItems.length}`
+          : doneCount > 0
+            ? `Plan ${doneCount} of ${doneCount + activeTasks.length}`
+            : (activeTasks.length === 1 ? "1 active" : `${activeTasks.length} active`);
+        const segments = feedState.hasCompleteCounts && trackedItems.length > 1
+          ? buildPlanSegments(doneCount, trackedItems.length, primaryTask?.progress)
+          : doneCount > 0
+            ? buildPlanSegments(doneCount, doneCount + activeTasks.length, primaryTask?.progress)
+            : buildPlanSegments(0, 0, primaryTask?.progress);
+        const primaryProj = primaryProjectKey;
+        const headerMomentoHref = primaryProj && momentoOrigin
+          ? `${String(momentoOrigin).replace(/\/+$/, "")}/p/${encodeURIComponent(primaryProj)}`
+          : buildCanonicalIssueUrl(momentoOrigin, primaryTask?.project_key ?? primaryTask?.project, primaryTask?.id);
+        const headerThreadTarget = feedState.projectThreadLink
+          ? { href: feedState.projectThreadLink }
+          : resolveIssueThreadTarget(primaryTask, context);
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
           jsx("div", {
@@ -3156,13 +4911,13 @@ export function NativeBottomPill({
             children: [
               renderModelIcon(jsx, { model: primaryTask?.model, provider: primaryTask?.provider, size: 14, className: "ast-head-ico" }, "ico"),
               jsx("span", { className: "ast-head-title", title: headAgentLabel, children: headAgentLabel }, "title"),
-              jsx("span", { className: "n", children: `${activeTasks.length} active` }, "n"),
+              jsx("span", { className: "n", children: planSummaryLabel }, "n"),
               ...(headerMomentoHref || headerThreadTarget
                 ? [jsx("span", {
                   className: "ast-qmeta-links",
                   children: renderRowIconLinks(jsx, {
                     momentoHref: headerMomentoHref,
-                    momentoLabel: "Open in Momento",
+                    momentoLabel: primaryProj ? `Open ${primaryProj} in Momento` : "Open in Momento",
                     threadTarget: headerThreadTarget,
                     t3Label: "Open thread in T3",
                     onOpenThread: handleOpenThread,
@@ -3180,15 +4935,18 @@ export function NativeBottomPill({
             className: "ast-steps",
             "data-t3-pill-tasks-list": "own",
             children: activeTasks.map((issue, idx) => {
-              const isLive = issue.status === "in_progress" || issue.status === "running" || issue.status === "working" || idx === 0;
+              const isLive = RUNNING_TASK_STATUSES.has(String(issue.status ?? "").toLowerCase()) || idx === 0;
               const isDone = issue.status === "done";
               const isFirst = idx === 0;
               const isLast = idx === activeTasks.length - 1;
-              const issueProj = issue.project_key ?? issue.project ?? projectKey ?? null;
-              const elapsed = formatElapsedClock(issue.started_at ?? issue.updated_at, nowMs);
-              const issueHref = buildCanonicalIssueUrl(momentoOrigin, issueProj, issue.id);
+              const issueProj = issue.project_key ?? issue.project ?? (scope === "inbox" || scope === "all" ? null : projectKey) ?? null;
+              const stepDurationMs = computeTaskDurationMs(issue, nowMs);
+              const elapsed = stepDurationMs !== null ? formatElapsedDurationMs(stepDurationMs) : null;
+              const issueHref = issueProj && !String(issue.id ?? "").startsWith("worker-")
+                ? buildCanonicalIssueUrl(momentoOrigin, issueProj, issue.id)
+                : null;
               const issueThreadTarget = resolveIssueThreadTarget(issue, context);
-              const issueThreadTitle = resolveIssueThreadLabel(issue, threadTitles, context.threadTitle);
+              const issueThreadTitle = resolveIssueThreadLabel(issue, threadTitles, null);
               return jsx("li", {
                 className: "ast-step-item",
                 "data-t3-pill-issue-id": issue.id,
@@ -3221,6 +4979,8 @@ export function NativeBottomPill({
                             renderMetaProjectLine(jsx, {
                               projectKey: issueProj,
                               iconUrl: resolveProjectIconUrl(issueProj),
+                              allowedIconOrigins,
+                              onIconError: handleProjectIconError,
                               threadTitle: issueThreadTitle,
                               className: "ast-step-meta-line",
                             }, "meta"),
@@ -3298,11 +5058,15 @@ export function NativeBottomPill({
             className: "ast-list",
             "data-t3-pill-tasks-list": "waiting",
             children: waitingTasks.map((issue) => {
-              const issueProj = issue.project_key ?? issue.project ?? projectKey ?? null;
+              const issueProj = issue.project_key ?? issue.project ?? (scope === "inbox" || scope === "all" ? null : projectKey) ?? null;
               const bars = waitingBarsForProgress(issue.progress);
-              const issueHref = buildCanonicalIssueUrl(momentoOrigin, issueProj, issue.id);
+              const issueHref = issueProj && !String(issue.id ?? "").startsWith("worker-")
+                ? buildCanonicalIssueUrl(momentoOrigin, issueProj, issue.id)
+                : null;
               const issueThreadTarget = resolveIssueThreadTarget(issue, context);
-              const issueThreadTitle = resolveIssueThreadLabel(issue, threadTitles, context.threadTitle);
+              const issueThreadTitle = resolveIssueThreadLabel(issue, threadTitles, null);
+              const waitDurationMs = computeTaskDurationMs(issue, nowMs);
+              const waitElapsed = waitDurationMs !== null ? formatElapsedDurationMs(waitDurationMs) : null;
               return jsx("div", {
                 className: "ast-row",
                 "data-t3-pill-issue-id": issue.id,
@@ -3319,7 +5083,10 @@ export function NativeBottomPill({
                       renderMetaProjectLine(jsx, {
                         projectKey: issueProj,
                         iconUrl: resolveProjectIconUrl(issueProj),
+                        allowedIconOrigins,
+                        onIconError: handleProjectIconError,
                         threadTitle: issueThreadTitle,
+                        extraMeta: issue.ref && issue.ref !== issue.id ? issue.ref : null,
                       }, "meta"),
                     ],
                   }, "main"),
@@ -3328,6 +5095,7 @@ export function NativeBottomPill({
                     "aria-hidden": "true",
                     children: bars.map((on, idx) => jsx("i", { className: on ? "on" : undefined }, `b-${idx}`)),
                   }, "bars"),
+                  ...(waitElapsed ? [jsx("time", { children: waitElapsed }, "time")] : []),
                   ...(issueHref || issueThreadTarget
                     ? [renderRowIconLinks(jsx, {
                       momentoHref: issueHref,
@@ -3369,29 +5137,55 @@ export function NativeBottomPill({
 
   const tabItems = [];
   if (hasRunning) {
+    const isFleetStatic = !isCurrentThreadActive;
+    const ownAriaLabel = isFleetStatic
+      ? `${activeCount} active across fleet`
+      : visuallyClosed
+        ? (primaryElapsed ? `${ownLabel} ${primaryElapsed}, expand agent status` : `${ownLabel}, expand agent status`)
+        : (primaryElapsed ? `${ownLabel} ${primaryElapsed}` : ownLabel);
     tabItems.push(
       jsx("div", {
-        className: `ast-tab-group is-own${renderTab === "own" ? " is-selected" : ""}`,
+        className: `ast-tab-group is-own${isFleetStatic ? " is-fleet-static" : ""}${renderTab === "own" ? " is-selected" : ""}`,
         children: jsx("button", {
           type: "button",
-          className: `ast-tab is-own${renderTab === "own" ? " is-selected" : ""}`,
+          className: `ast-tab is-own${isFleetStatic ? " is-fleet-static" : ""}${renderTab === "own" ? " is-selected" : ""}`,
           "data-t": "own",
           "data-segment": "active",
           "data-t3-pill-tab": "own",
+          "data-t3-pill-spinning": isFleetStatic ? "false" : "true",
+          "data-t3-pill-active-state": isFleetStatic ? "fleet-active" : "thread-running",
+          "data-t3-pill-fleet-count": isFleetStatic ? String(activeCount) : undefined,
           role: "tab",
           "aria-selected": renderTab === "own" ? "true" : "false",
-          "aria-label": visuallyClosed
-            ? (primaryElapsed ? `${ownLabel} ${primaryElapsed}, expand agent status` : `${ownLabel}, expand agent status`)
-            : (primaryElapsed ? `${ownLabel} ${primaryElapsed}` : ownLabel),
+          "aria-label": ownAriaLabel,
+          title: isFleetStatic ? `${activeCount} active across fleet` : ownLabel,
           onClick: (event) => handleSelectTab("own", event),
-          children: [
-            renderActiveAgentRing(jsx, { model: primaryTask?.model, provider: primaryTask?.provider, paused: false }, "ring"),
-            renderRunIcon(jsx, "c-green", "run"),
-            ...(!visuallyClosed
-              ? [jsx("span", { className: "lbl", title: ownLabel, children: ownLabel }, "lbl")]
-              : []),
-            ...(primaryElapsed ? [jsx("time", { children: primaryElapsed }, "time")] : []),
-          ],
+          children: isFleetStatic
+            ? [
+              renderActiveAgentRing(jsx, {
+                model: primaryTask?.model,
+                provider: primaryTask?.provider,
+                staticFleet: true,
+              }, "ring"),
+              renderRunIcon(jsx, "ico", "run"),
+              jsx("b", { children: String(activeCount) }, "cnt"),
+              ...(!visuallyClosed
+                ? [jsx("span", { className: "lbl", title: `${activeCount} active`, children: "Active" }, "lbl")]
+                : []),
+            ]
+            : [
+              renderActiveAgentRing(jsx, {
+                model: primaryTask?.model,
+                provider: primaryTask?.provider,
+                paused: false,
+                staticFleet: false,
+              }, "ring"),
+              renderRunIcon(jsx, "c-green", "run"),
+              ...(!visuallyClosed
+                ? [jsx("span", { className: "lbl", title: ownLabel, children: ownLabel }, "lbl")]
+                : []),
+              ...(primaryElapsed ? [jsx("time", { children: primaryElapsed }, "time")] : []),
+            ],
         }, "btn-own"),
       }, "tab-own"),
     );

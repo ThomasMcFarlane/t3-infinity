@@ -16,7 +16,9 @@ import {
 } from "./momento-bridge.mjs";
 
 export const DEFAULT_POLL_INTERVAL_MS = 15_000;
-export const DEFAULT_SSE_DEBOUNCE_MS = 250;
+export const DEFAULT_SSE_DEBOUNCE_MS = 150;
+export const HOST_QUESTION_SYNC_CHANNEL = "t3-momento-question-sync";
+export const MOMENTO_QUESTION_SYNC_CHANNEL = "momento-question-sync";
 export const RETRY_BASE_MS = 2_000;
 export const RETRY_MAX_MS = 60_000;
 export const MIN_TOKEN_REFRESH_MS = 15_000;
@@ -28,6 +30,28 @@ export const ACTIVE_AND_WAITING_QUERY_STATUSES = Object.freeze([
   "blocked",
   "blocked_on_owner",
 ]);
+export const RUNNING_TASK_STATUSES = new Set(["in_progress", "running", "working"]);
+export const INACTIVE_TASK_STATUSES = new Set(["done", "dropped", "superseded", "deferred", "parked"]);
+export const INBOX_PROJECT_CONCURRENCY = 4;
+export const ISSUE_LIST_LIMIT = 200;
+
+const ALLOWED_ICON_MEDIA_TYPES = new Set([
+  "image/png",
+  "image/x-icon",
+  "image/vnd.microsoft.icon",
+  "image/svg+xml",
+  "image/webp",
+  "image/jpeg",
+  "image/gif",
+  "image/avif",
+]);
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif|svg\+xml|x-icon|vnd\.microsoft\.icon|avif);base64,[A-Za-z0-9+/=]+$/i;
+const GENERIC_AGENT_SESSION_RE = /^momento[\s_-]+agent[\s_-]+session$/i;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const OPAQUE_HEX_RE = /^[0-9a-f]{16,}$/i;
+const OPAQUE_MCP_OR_THREAD_RE = /^(?:mcp|thread):[a-z0-9:%._-]+$/i;
+const OPAQUE_PREFIXED_ID_RE = /^(?:t3|thread|session|run|task)-[0-9a-f]{8,}(?:-[0-9a-f]{4,})*$/i;
+const OPAQUE_DASH_HEX_RE = /^[a-z0-9]+-[0-9a-f]{12,}$/i;
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
@@ -373,7 +397,7 @@ export function filterQuestionsByScope(questions, {
   // Thread scope (fail closed)
   const directThreads = collectThreadIdentifiers({ threadId, chatKey, environmentId });
   const descendantThreads = new Set();
-  if (Array.isArray(subtaskThreadKeys)) {
+  if (Array.isArray(subtaskThreadKeys) || subtaskThreadKeys instanceof Set) {
     for (const sub of subtaskThreadKeys) {
       if (typeof sub === "string" && sub.trim() && !directThreads.has(sub.trim())) {
         descendantThreads.add(sub.trim());
@@ -381,7 +405,7 @@ export function filterQuestionsByScope(questions, {
     }
   }
   const allowedIssues = new Set();
-  if (Array.isArray(issueIds)) {
+  if (Array.isArray(issueIds) || issueIds instanceof Set) {
     for (const id of issueIds) {
       if (typeof id === "string" && id.trim()) allowedIssues.add(id.trim());
     }
@@ -491,6 +515,708 @@ export function partitionScopedIssues(issues) {
     }
   }
   return { active, waiting };
+}
+
+/** Encode a Momento project key as a single path segment (matching Momento's `projectSegment`). */
+export function projectSegment(key) {
+  const str = String(key ?? "");
+  return str === "." || str === ".." ? `~${str}` : encodeURIComponent(str);
+}
+
+/** Encode a Momento `owner/repo` project path with a literal slash (matching Momento's `attachmentProjectPath`). */
+export function attachmentProjectPath(project) {
+  const str = String(project ?? "");
+  const slash = str.indexOf("/");
+  if (slash === -1) return encodeURIComponent(str);
+  return `${encodeURIComponent(str.slice(0, slash))}/${encodeURIComponent(str.slice(slash + 1))}`;
+}
+
+export function isGenericAgentSessionLabel(value) {
+  if (typeof value !== "string") return false;
+  return GENERIC_AGENT_SESSION_RE.test(value.trim());
+}
+
+export function isOpaqueThreadId(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (
+    OPAQUE_MCP_OR_THREAD_RE.test(trimmed)
+    || UUID_RE.test(trimmed)
+    || OPAQUE_HEX_RE.test(trimmed)
+    || OPAQUE_PREFIXED_ID_RE.test(trimmed)
+    || OPAQUE_DASH_HEX_RE.test(trimmed)
+  ) {
+    return true;
+  }
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
+    const afterColon = trimmed.slice(colonIdx + 1).trim();
+    if (
+      OPAQUE_MCP_OR_THREAD_RE.test(afterColon)
+      || UUID_RE.test(afterColon)
+      || OPAQUE_HEX_RE.test(afterColon)
+      || OPAQUE_PREFIXED_ID_RE.test(afterColon)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function sanitizeAgentLabel(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || isGenericAgentSessionLabel(trimmed) || isOpaqueThreadId(trimmed)) return null;
+  return trimmed;
+}
+
+export function resolveAgentDisplayLabel(...candidates) {
+  for (const candidate of candidates) {
+    const clean = sanitizeAgentLabel(candidate);
+    if (clean) return clean;
+  }
+  return null;
+}
+
+export function formatProjectShortName(projectKey) {
+  if (typeof projectKey !== "string") return null;
+  const trimmed = projectKey.trim();
+  if (!trimmed) return null;
+  const slash = trimmed.lastIndexOf("/");
+  if (slash >= 0 && slash < trimmed.length - 1) {
+    return trimmed.slice(slash + 1);
+  }
+  return trimmed;
+}
+
+function hasControlOrBackslash(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code === 0x5c) return true;
+  }
+  return false;
+}
+
+function matchesAllowedOrigin(candidateOrigin, allowedOrigin) {
+  if (!candidateOrigin || !allowedOrigin) return false;
+  if (typeof allowedOrigin === "string") {
+    return candidateOrigin === allowedOrigin;
+  }
+  if (Array.isArray(allowedOrigin) || allowedOrigin instanceof Set) {
+    for (const origin of allowedOrigin) {
+      if (typeof origin === "string" && origin && candidateOrigin === origin) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Strictly validate a project icon URL or data URI.
+ * Allows relative `/...` paths (excluding `//...`), safe base64 `data:image/...` URIs,
+ * and optional same-origin HTTP(S) URLs when `allowedOrigin` (string or iterable of origins) is provided.
+ */
+export function sanitizeProjectIconUrl(value, allowedOrigin = null) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || hasControlOrBackslash(trimmed)) return null;
+
+  if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//") || /\s/.test(trimmed)) return null;
+    return trimmed;
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("data:")) {
+    return SAFE_DATA_IMAGE_RE.test(trimmed) ? trimmed : null;
+  }
+
+  if (allowedOrigin && (lower.startsWith("https://") || lower.startsWith("http://"))) {
+    try {
+      const parsed = new URL(trimmed);
+      if (matchesAllowedOrigin(parsed.origin, allowedOrigin) && !parsed.username && !parsed.password) {
+        return parsed.href;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve the best validated project icon URL for a given project key, matching
+ * Momento's `resolveContextProjectIconUrl` (checking server icons, `context.projectIcons`,
+ * legacy `context.projectIconUrls`, and `context.projectIconUrl`).
+ */
+export function resolveContextProjectIconUrl(projectKey, context, serverIconUrl = null, allowedOrigin = null) {
+  const safeServer = sanitizeProjectIconUrl(serverIconUrl, allowedOrigin);
+  if (safeServer) return safeServer;
+  if (!context || typeof context !== "object") return null;
+
+  const trimmedKey = typeof projectKey === "string" && projectKey.trim() ? projectKey.trim() : null;
+  const iconMaps = [context.projectIcons, context.projectIconUrls].filter(
+    (m) => m && typeof m === "object" && !Array.isArray(m),
+  );
+
+  for (const icons of iconMaps) {
+    if (trimmedKey) {
+      const exact = sanitizeProjectIconUrl(icons[trimmedKey], allowedOrigin);
+      if (exact) return exact;
+
+      const lower = trimmedKey.toLowerCase();
+      for (const [k, v] of Object.entries(icons)) {
+        if (k.toLowerCase() === lower) {
+          const safe = sanitizeProjectIconUrl(v, allowedOrigin);
+          if (safe) return safe;
+        }
+      }
+
+      const slashIdx = trimmedKey.indexOf("/");
+      if (slashIdx > 0 && slashIdx < trimmedKey.length - 1) {
+        const shortName = trimmedKey.slice(slashIdx + 1).toLowerCase();
+        for (const [k, v] of Object.entries(icons)) {
+          if (k.toLowerCase() === shortName) {
+            const safe = sanitizeProjectIconUrl(v, allowedOrigin);
+            if (safe) return safe;
+          }
+        }
+      }
+    }
+
+    if (context.projectName) {
+      const byContextName = sanitizeProjectIconUrl(icons[context.projectName], allowedOrigin);
+      if (
+        byContextName
+        && (!trimmedKey || trimmedKey === context.projectKey || trimmedKey === context.projectName)
+      ) {
+        return byContextName;
+      }
+    }
+  }
+
+  const single = sanitizeProjectIconUrl(context.projectIconUrl, allowedOrigin);
+  if (single) {
+    if (
+      !trimmedKey
+      || (context.projectKey && trimmedKey.toLowerCase() === String(context.projectKey).toLowerCase())
+      || (context.projectName && trimmedKey.toLowerCase() === String(context.projectName).toLowerCase())
+    ) {
+      return single;
+    }
+  }
+
+  return null;
+}
+
+/** Extract `<org>/<repo>` from `.worktrees/<org>/<task>/<repo>` or `repositories/<org>/<repo>`. */
+export function extractProjectFromWorkspace(workspacePath) {
+  if (typeof workspacePath !== "string") return null;
+  const normalised = workspacePath.trim().replaceAll("\\", "/");
+  if (!normalised) return null;
+
+  const worktreeMatch = /(?:^|\/)\.worktrees\/([^/]+)\/[^/]+\/([^/]+)(?:\/|$)/.exec(normalised);
+  if (worktreeMatch?.[1] && worktreeMatch[2]) {
+    const org = worktreeMatch[1];
+    const repo = worktreeMatch[2].replace(/\.git$/i, "");
+    if (!org.startsWith(".") && repo) return `${org}/${repo}`;
+  }
+
+  const repoMatch = /(?:^|\/)repositories\/([^/]+)\/([^/]+)(?:\/|$)/.exec(normalised);
+  if (repoMatch?.[1] && repoMatch[2]) {
+    const org = repoMatch[1];
+    const repo = repoMatch[2].replace(/\.git$/i, "");
+    if (!org.startsWith(".") && repo) return `${org}/${repo}`;
+  }
+
+  return null;
+}
+
+function isOwnerRepo(value) {
+  if (typeof value !== "string") return false;
+  const parts = value.split("/");
+  return parts.length === 2 && Boolean(parts[0]) && Boolean(parts[1]);
+}
+
+/** Resolve the Momento project key from host context and optional project list. */
+export function resolveProjectKey(context = {}, knownProjects = null) {
+  const candidates = [
+    context.projectKey,
+    isOwnerRepo(context.projectName) ? context.projectName : null,
+    extractProjectFromWorkspace(context.workspacePath),
+    context.projectName,
+  ].filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim());
+
+  if (Array.isArray(knownProjects) && knownProjects.length > 0) {
+    for (const candidate of candidates) {
+      const exact = knownProjects.find((p) => p?.key === candidate);
+      if (exact) return exact.key;
+
+      const lower = candidate.toLowerCase();
+      const ci = knownProjects.find((p) => typeof p?.key === "string" && p.key.toLowerCase() === lower);
+      if (ci) return ci.key;
+
+      if (!candidate.includes("/")) {
+        const suffix = `/${lower}`;
+        const byRepo = knownProjects.find((p) => typeof p?.key === "string" && p.key.toLowerCase().endsWith(suffix));
+        if (byRepo) return byRepo.key;
+      }
+    }
+    return null;
+  }
+
+  if (isOwnerRepo(context.projectKey)) return context.projectKey.trim();
+  if (isOwnerRepo(context.projectName)) return context.projectName.trim();
+  const fromWorkspace = extractProjectFromWorkspace(context.workspacePath);
+  if (fromWorkspace) return fromWorkspace;
+  if (typeof context.projectKey === "string" && context.projectKey.trim()) return context.projectKey.trim();
+  return null;
+}
+
+function safeThreadUrl(value) {
+  if (typeof value !== "string") return null;
+  try {
+    const trimmed = value.trim();
+    const target = trimmed.startsWith("<t3-thread://") && trimmed.endsWith(">")
+      ? trimmed.slice(1, -1)
+      : trimmed;
+    const url = new URL(target);
+    if (url.protocol === "https:" || url.protocol === "http:") return url.href;
+    if (url.protocol !== "t3-thread:" || url.host !== "v2" || url.username || url.password) return null;
+    return /^\/[^/]+\/[^/]+$/.test(url.pathname) ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveProjectThreadLink({ projectLinks = null, workers = null, contextThreadLink = null } = {}) {
+  if (Array.isArray(projectLinks) && projectLinks.length > 0) {
+    const threadLinks = projectLinks.filter((l) => l && l.kind === "t3_thread");
+    for (const link of threadLinks) {
+      if (link.label && /orchestrator|coordinator/i.test(link.label)) {
+        const href = safeThreadUrl(link.url) ?? safeThreadUrl(link.ref);
+        if (href) return href;
+      }
+    }
+    for (const link of threadLinks) {
+      const href = safeThreadUrl(link.url) ?? safeThreadUrl(link.ref);
+      if (href) return href;
+    }
+  }
+  for (const worker of Array.isArray(workers) ? workers : []) {
+    if (worker?.issue_id) continue;
+    const href = safeThreadUrl(worker?.t3_thread_link);
+    if (href) return href;
+  }
+  return safeThreadUrl(contextThreadLink);
+}
+
+function priorityRank(priority) {
+  if (typeof priority === "number" && Number.isFinite(priority)) return priority;
+  const raw = typeof priority === "string" ? priority.trim() : "";
+  const match = /^p(\d)$/i.exec(raw);
+  if (match?.[1]) return Number(match[1]);
+  switch (raw.toLowerCase()) {
+    case "critical":
+    case "urgent":
+      return 0;
+    case "high":
+      return 1;
+    case "medium":
+    case "normal":
+      return 2;
+    case "low":
+      return 3;
+    default:
+      return 4;
+  }
+}
+
+/** True only for genuinely running tasks or active agent leases (matching Momento's `isRunningTask`). */
+export function isRunningTask(item) {
+  if (!item || typeof item !== "object") return false;
+  const status = typeof item.status === "string" ? item.status.trim().toLowerCase() : "";
+  if (INACTIVE_TASK_STATUSES.has(status)) return false;
+  return RUNNING_TASK_STATUSES.has(status) || item.hasActiveLease === true;
+}
+
+/**
+ * Merge orchestrator issues, optional full issue records, and workers into normalised
+ * TaskFeedItems matching Momento's `buildFeedItems` 1:1.
+ */
+export function buildFeedItems(orchestratorIssues = [], fullIssues = undefined, workers = undefined, project = null) {
+  const byId = new Map();
+  for (const issue of Array.isArray(fullIssues) ? fullIssues : []) {
+    if (issue?.id) byId.set(issue.id, issue);
+  }
+
+  const workerByIssueId = new Map();
+  for (const worker of Array.isArray(workers) ? workers : []) {
+    if (worker?.issue_id && !workerByIssueId.has(worker.issue_id)) {
+      workerByIssueId.set(worker.issue_id, worker);
+    }
+  }
+
+  const seen = new Set();
+  const items = [];
+
+  for (const item of Array.isArray(orchestratorIssues) ? orchestratorIssues : []) {
+    if (!item?.issue_id) continue;
+    const full = byId.get(item.issue_id);
+    const worker = workerByIssueId.get(item.issue_id);
+    seen.add(item.issue_id);
+    const workerActive = Boolean(worker && !worker.staleness?.is_stale);
+    items.push({
+      id: item.issue_id,
+      ref: item.ref ?? full?.ref ?? item.issue_id,
+      parentId: item.parent_id ?? full?.parent_id ?? null,
+      title: item.title ?? full?.title ?? item.issue_id,
+      status: item.status ?? full?.status ?? "open",
+      priority: item.priority ?? full?.priority ?? "p2",
+      updatedAt: item.updated_at ?? full?.updated_at ?? "",
+      startedAt: full?.started_at ?? null,
+      finishedAt: full?.finished_at ?? full?.closed_at ?? null,
+      eta: item.eta ?? full?.eta ?? null,
+      owner: item.owner ?? full?.owner ?? null,
+      assignee: item.assignee ?? full?.assignee ?? null,
+      blockedReason: full?.blocked_reason ?? null,
+      branch: full?.branch ?? null,
+      description: full?.description || null,
+      leasePrincipal: item.lease?.principal ?? worker?.principal ?? null,
+      leaseThreadLink: item.lease?.t3_thread_link ?? worker?.t3_thread_link ?? null,
+      leaseId: item.lease?.lease_id ?? null,
+      progress: item.progress ?? worker?.progress ?? null,
+      project: full?.project ?? project ?? null,
+      project_key: full?.project ?? project ?? null,
+      model: worker?.model ?? null,
+      provider: worker?.provider ?? null,
+      runtimeLabel: worker?.runtime_label ?? null,
+      hasActiveLease: Boolean(item.lease) || workerActive,
+      leaseHeartbeatAt: item.lease?.heartbeat_at ?? worker?.last_heartbeat_at ?? null,
+      agentSessionId: item.lease?.agent_session_id ?? worker?.agent_session_id ?? null,
+      started_at: full?.started_at ?? item.started_at ?? null,
+      updated_at: item.updated_at ?? full?.updated_at ?? "",
+    });
+  }
+
+  for (const full of Array.isArray(fullIssues) ? fullIssues : []) {
+    if (!full?.id || seen.has(full.id)) continue;
+    seen.add(full.id);
+    const worker = workerByIssueId.get(full.id);
+    const workerActive = Boolean(worker && !worker.staleness?.is_stale);
+    items.push({
+      id: full.id,
+      ref: full.ref ?? full.id,
+      parentId: full.parent_id ?? null,
+      title: full.title ?? full.id,
+      status: full.status ?? "open",
+      priority: full.priority ?? "p2",
+      updatedAt: full.updated_at ?? "",
+      startedAt: full.started_at ?? null,
+      finishedAt: full.finished_at ?? full.closed_at ?? null,
+      eta: full.eta ?? null,
+      owner: full.owner ?? null,
+      assignee: full.assignee ?? null,
+      blockedReason: full.blocked_reason ?? null,
+      branch: full.branch ?? null,
+      description: full.description || null,
+      leasePrincipal: worker?.principal ?? null,
+      leaseThreadLink: worker?.t3_thread_link ?? null,
+      leaseId: null,
+      progress: full.progress ?? worker?.progress ?? null,
+      project: full.project || project || null,
+      project_key: full.project || project || null,
+      model: worker?.model ?? null,
+      provider: worker?.provider ?? null,
+      runtimeLabel: worker?.runtime_label ?? null,
+      hasActiveLease: workerActive,
+      leaseHeartbeatAt: worker?.last_heartbeat_at ?? null,
+      agentSessionId: worker?.agent_session_id ?? null,
+      started_at: full.started_at ?? null,
+      updated_at: full.updated_at ?? "",
+    });
+  }
+
+  for (const worker of Array.isArray(workers) ? workers : []) {
+    if (!worker || worker.staleness?.is_stale) continue;
+    if (worker.issue_id && seen.has(worker.issue_id)) continue;
+    const workerId = worker.issue_id ?? `worker-${worker.agent_session_id ?? worker.principal}`;
+    if (seen.has(workerId)) continue;
+    seen.add(workerId);
+    const cleanSessionRef =
+      worker.agent_session_id && !isOpaqueThreadId(worker.agent_session_id)
+        ? worker.agent_session_id
+        : null;
+    const cleanWorkerRef =
+      worker.issue_ref
+      ?? sanitizeAgentLabel(worker.principal)
+      ?? cleanSessionRef
+      ?? (!workerId.startsWith("worker-") && !isOpaqueThreadId(workerId) ? workerId : "");
+    items.push({
+      id: workerId,
+      ref: cleanWorkerRef,
+      parentId: null,
+      title:
+        worker.issue_title?.trim()
+        || resolveAgentDisplayLabel(worker.runtime_label, worker.principal, worker.model, worker.provider)
+        || project
+        || "Running session",
+      status: worker.issue_status ?? "in_progress",
+      priority: "p1",
+      updatedAt: "",
+      startedAt: null,
+      finishedAt: null,
+      eta: null,
+      owner: worker.principal ?? null,
+      assignee: worker.principal ?? null,
+      blockedReason: null,
+      branch: null,
+      description: null,
+      leasePrincipal: worker.principal ?? null,
+      leaseThreadLink: worker.t3_thread_link ?? null,
+      leaseId: null,
+      progress: worker.progress ?? null,
+      project: project ?? null,
+      project_key: project ?? null,
+      model: worker.model ?? null,
+      provider: worker.provider ?? null,
+      runtimeLabel: worker.runtime_label ?? null,
+      hasActiveLease: true,
+      leaseHeartbeatAt: worker.last_heartbeat_at ?? null,
+      agentSessionId: worker.agent_session_id ?? null,
+      started_at: null,
+      updated_at: "",
+    });
+  }
+
+  return items;
+}
+
+/**
+ * Select only genuinely running tasks or active agent leases, sorted identically
+ * to Momento's `selectFeedTasks`.
+ */
+export function selectFeedTasks(items = []) {
+  const running = (Array.isArray(items) ? items : []).filter((item) => isRunningTask(item));
+  return [...running].sort((a, b) => {
+    const aRunning = RUNNING_TASK_STATUSES.has(String(a.status ?? "").toLowerCase()) ? 0 : 1;
+    const bRunning = RUNNING_TASK_STATUSES.has(String(b.status ?? "").toLowerCase()) ? 0 : 1;
+    if (aRunning !== bRunning) return aRunning - bRunning;
+    const prioDiff = priorityRank(a.priority) - priorityRank(b.priority);
+    if (prioDiff !== 0) return prioDiff;
+    const updatedDiff = String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? ""));
+    if (updatedDiff !== 0) return updatedDiff;
+    const sessionDiff = String(a.agentSessionId ?? a.id ?? "").localeCompare(String(b.agentSessionId ?? b.id ?? ""));
+    if (sessionDiff !== 0) return sessionDiff;
+    return String(a.id ?? "").localeCompare(String(b.id ?? ""));
+  });
+}
+
+function normalizeLinkThreadSegment(rawSegment) {
+  const value = rawSegment.includes(":") ? rawSegment : decodeURIComponent(rawSegment);
+  const trimmed = value.trim();
+  return trimmed || null;
+}
+
+function extractCanonicalThreadIdFromLink(href) {
+  const safe = safeThreadUrl(href);
+  if (!safe) return null;
+  try {
+    const parsed = new URL(safe);
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (parsed.protocol === "t3-thread:") {
+      if (segments.length < 2 || !segments[1]) return null;
+      return normalizeLinkThreadSegment(segments[1]);
+    }
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      const idx = segments.findIndex((seg) => seg === "threads" || seg === "thread" || seg === "t");
+      const candidate = idx >= 0 ? segments[idx + 1] : null;
+      if (!candidate) return null;
+      return normalizeLinkThreadSegment(candidate);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Filter project items strictly to the current thread and its descendant task tree,
+ * matching Momento's `scopeItemsToThreadTree`.
+ */
+export function scopeItemsToThreadTree(items = [], { threadId = null, chatKey = null, environmentId = null } = {}) {
+  const seedThreads = collectThreadIdentifiers({ threadId, chatKey, environmentId });
+  if (seedThreads.size === 0) {
+    return { items: [], treeIssueIds: [], activeTreeIssueIds: [], treeThreadKeys: [] };
+  }
+
+  const matchedIds = new Set();
+  const matchedProjectsById = new Map();
+  const matchedRefsByProject = new Map();
+  const treeThreads = new Set(seedThreads);
+
+  const normProj = (p) => (typeof p === "string" ? p.trim().toLowerCase() : "");
+
+  const addItem = (item) => {
+    if (matchedIds.has(item.id)) return false;
+    matchedIds.add(item.id);
+    const pKey = normProj(item.project ?? item.project_key);
+    matchedProjectsById.set(item.id, pKey);
+    const trimmedRef = typeof item.ref === "string" ? item.ref.trim() : "";
+    if (trimmedRef) {
+      let refs = matchedRefsByProject.get(pKey);
+      if (!refs) {
+        refs = new Set();
+        matchedRefsByProject.set(pKey, refs);
+      }
+      refs.add(trimmedRef);
+    }
+    const linkThreadId = extractCanonicalThreadIdFromLink(item.leaseThreadLink);
+    if (linkThreadId) treeThreads.add(linkThreadId);
+    const safeLink = safeThreadUrl(item.leaseThreadLink);
+    if (safeLink) treeThreads.add(safeLink);
+    if (typeof item.agentSessionId === "string" && item.agentSessionId.trim()) {
+      treeThreads.add(item.agentSessionId.trim());
+    }
+    return true;
+  };
+
+  for (const item of items) {
+    if (!item?.id) continue;
+    const linkThreadId = extractCanonicalThreadIdFromLink(item.leaseThreadLink);
+    const safeLink = safeThreadUrl(item.leaseThreadLink);
+    const sessionId = typeof item.agentSessionId === "string" ? item.agentSessionId.trim() : null;
+    const directMatch =
+      (linkThreadId !== null && seedThreads.has(linkThreadId))
+      || (safeLink !== null && seedThreads.has(safeLink))
+      || (sessionId !== null && seedThreads.has(sessionId));
+    if (directMatch) {
+      addItem(item);
+    }
+  }
+
+  let expanded = true;
+  while (expanded) {
+    expanded = false;
+    for (const item of items) {
+      if (!item?.id || matchedIds.has(item.id)) continue;
+      const itemProject = normProj(item.project ?? item.project_key);
+      let matchesParentId = false;
+      if (item.parentId && matchedIds.has(item.parentId)) {
+        const parentProject = matchedProjectsById.get(item.parentId) ?? "";
+        matchesParentId = !itemProject || !parentProject || itemProject === parentProject;
+      }
+      let matchesParentRef = false;
+      const ref = typeof item.ref === "string" ? item.ref.trim() : "";
+      if (!matchesParentId && ref) {
+        const projectRefs = matchedRefsByProject.get(itemProject);
+        if (projectRefs) {
+          for (const parentRef of projectRefs) {
+            if (ref.startsWith(`${parentRef}.`)) {
+              matchesParentRef = true;
+              break;
+            }
+          }
+        }
+      }
+      if (matchesParentId || matchesParentRef) {
+        if (addItem(item)) expanded = true;
+      }
+    }
+  }
+
+  const scoped = items.filter((item) => item?.id && matchedIds.has(item.id));
+  const activeTreeIssueIds = scoped
+    .filter((item) => !INACTIVE_TASK_STATUSES.has(String(item.status ?? "").toLowerCase()))
+    .map((item) => item.id);
+
+  return {
+    items: scoped,
+    treeIssueIds: Array.from(matchedIds),
+    activeTreeIssueIds,
+    treeThreadKeys: Array.from(treeThreads),
+  };
+}
+
+/**
+ * Compute task duration in milliseconds without falling back to `updated_at`
+ * (matching Momento's `computeTaskDurationMs` so non-started/inbox items omit elapsed time).
+ */
+export function computeTaskDurationMs(item, nowMs = Date.now()) {
+  if (!item || typeof item !== "object") return null;
+  const status = typeof item.status === "string" ? item.status.trim().toLowerCase() : "";
+  const startRaw = item.startedAt ?? item.started_at ?? null;
+  const finishRaw = item.finishedAt ?? item.finished_at ?? item.closed_at ?? null;
+  const parseTs = (ts) => {
+    if (typeof ts !== "string" || !ts.trim()) return null;
+    const ms = Date.parse(ts);
+    return Number.isFinite(ms) ? ms : null;
+  };
+  if (INACTIVE_TASK_STATUSES.has(status)) {
+    const startMs = parseTs(startRaw);
+    const finishMs = parseTs(finishRaw);
+    if (startMs === null || finishMs === null || finishMs < startMs) return null;
+    return finishMs - startMs;
+  }
+  if (RUNNING_TASK_STATUSES.has(status)) {
+    const startMs = parseTs(startRaw);
+    if (startMs === null) return null;
+    return Math.max(0, nowMs - startMs);
+  }
+  return null;
+}
+
+/** Format a duration in milliseconds using Momento's compact 1 to 2 unit notation. */
+export function formatElapsedDurationMs(spanMs) {
+  if (!Number.isFinite(spanMs) || spanMs < 0) return null;
+  const totalSeconds = Math.floor(spanMs / 1000);
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  if (totalSeconds < 3_600) {
+    const m = Math.floor(totalSeconds / 60);
+    const s = totalSeconds % 60;
+    return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  }
+  if (totalSeconds < 86_400) {
+    const h = Math.floor(totalSeconds / 3_600);
+    const m = Math.floor((totalSeconds % 3_600) / 60);
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  if (totalSeconds < 604_800) {
+    const d = Math.floor(totalSeconds / 86_400);
+    const h = Math.floor((totalSeconds % 86_400) / 3_600);
+    return h > 0 ? `${d}d ${h}h` : `${d}d`;
+  }
+  if (totalSeconds < 2_592_000) {
+    const w = Math.floor(totalSeconds / 604_800);
+    const d = Math.floor((totalSeconds % 604_800) / 86_400);
+    return d > 0 ? `${w}w ${d}d` : `${w}w`;
+  }
+  if (totalSeconds < 31_536_000) {
+    const rawMonths = Math.floor(totalSeconds / 2_592_000);
+    if (rawMonths >= 12) return "11mo 4w";
+    const w = Math.floor((totalSeconds % 2_592_000) / 604_800);
+    return w > 0 ? `${rawMonths}mo ${w}w` : `${rawMonths}mo`;
+  }
+  const y = Math.floor(totalSeconds / 31_536_000);
+  const mo = Math.min(11, Math.floor((totalSeconds % 31_536_000) / 2_592_000));
+  return mo > 0 ? `${y}y ${mo}mo` : `${y}y`;
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
 }
 
 /**
@@ -764,6 +1490,8 @@ export function parseSseChunk(chunk, state, onEvent) {
   state.buffer = lines.pop() ?? "";
   for (const line of lines) {
     if (line === "") {
+      const frameEvent = state.frameEvent ?? null;
+      state.frameEvent = null;
       if (state.dataLines.length > 0) {
         const rawData = state.dataLines.join("\n").trim();
         state.dataLines = [];
@@ -774,7 +1502,7 @@ export function parseSseChunk(chunk, state, onEvent) {
         if (rawData) {
           try {
             const parsed = JSON.parse(rawData);
-            onEvent?.(parsed, state.lastEventId);
+            onEvent?.(parsed, state.lastEventId, frameEvent);
           } catch {
             // Ignore non-JSON keepalive or malformed event payloads.
           }
@@ -790,6 +1518,8 @@ export function parseSseChunk(chunk, state, onEvent) {
     const value = colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, "");
     if (field === "id") {
       state.frameId = value || null;
+    } else if (field === "event") {
+      state.frameEvent = value || null;
     } else if (field === "data") {
       state.dataLines.push(value);
     }
@@ -901,10 +1631,13 @@ export function createMomentoApiClient({
     return raceWithSignal(inFlightTokenPromise, signal);
   }
 
-  async function authedFetch(path, { method = "GET", body, signal, accept = "application/json", extraHeaders = {} } = {}) {
+  async function authedFetch(path, { method = "GET", body, rawBody, signal, accept = "application/json", extraHeaders = {} } = {}) {
     if (typeof fetchImpl !== "function") {
       throw new Error("Fetch API is unavailable.");
     }
+    const resolvedUrl = path.startsWith("http://") || path.startsWith("https://")
+      ? path
+      : `${validOrigin}${path}`;
     const execute = async (token) => {
       const headers = {
         Accept: accept,
@@ -920,11 +1653,13 @@ export function createMomentoApiClient({
         headers,
         signal,
       };
-      if (body !== undefined) {
+      if (rawBody !== undefined) {
+        init.body = rawBody;
+      } else if (body !== undefined) {
         headers["Content-Type"] = "application/json";
         init.body = JSON.stringify(body);
       }
-      return fetchImpl(`${validOrigin}${path}`, init);
+      return fetchImpl(resolvedUrl, init);
     };
 
     let token = await ensureToken({ signal });
@@ -1064,7 +1799,347 @@ export function createMomentoApiClient({
     return Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
   }
 
-  function startLiveUpdates({ onRefresh, onError, intervalMs = pollIntervalMs } = {}) {
+  async function getQuestion(id, signal) {
+    if (typeof id !== "string" || !id.trim()) {
+      throw new Error("Question ID is required.");
+    }
+    return authedJson(`/api/v1/questions/${encodeURIComponent(id.trim())}`, { method: "GET", signal });
+  }
+
+  async function uploadQuestionAttachment(id, file, filename = undefined, signal = undefined) {
+    if (typeof id !== "string" || !id.trim()) {
+      throw new Error("Question ID is required.");
+    }
+    if (!file) {
+      throw new Error("Attachment file is required.");
+    }
+    const form = new FormData();
+    form.append("file", file, filename ?? file.name ?? "attachment");
+    const response = await authedFetch(`/api/v1/questions/${encodeURIComponent(id.trim())}/attachments`, {
+      method: "POST",
+      rawBody: form,
+      accept: "application/json",
+      signal,
+    });
+    const raw = await response.text();
+    let parsed = null;
+    if (raw) {
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!response.ok) {
+      const fallback = response.status === 503
+        ? "Object storage is not configured on this server."
+        : `Upload failed with status ${response.status}.`;
+      const message = parsed?.error?.message
+        ?? (typeof parsed?.error === "string" ? parsed.error : null)
+        ?? parsed?.message
+        ?? fallback;
+      const err = new Error(message);
+      err.status = response.status;
+      throw err;
+    }
+    return parsed ?? {};
+  }
+
+  async function deleteQuestionAttachment(id, attachmentId, signal = undefined) {
+    if (typeof id !== "string" || !id.trim() || typeof attachmentId !== "string" || !attachmentId.trim()) {
+      throw new Error("Question ID and attachment ID are required.");
+    }
+    const response = await authedFetch(
+      `/api/v1/questions/${encodeURIComponent(id.trim())}/attachments/${encodeURIComponent(attachmentId.trim())}`,
+      {
+        method: "DELETE",
+        accept: "application/json",
+        signal,
+      },
+    );
+    if (!response.ok && response.status !== 404) {
+      const raw = await response.text().catch(() => "");
+      let parsed = null;
+      try {
+        parsed = raw ? JSON.parse(raw) : null;
+      } catch {
+        parsed = null;
+      }
+      const err = new Error(parsed?.error?.message ?? `Delete failed with status ${response.status}.`);
+      err.status = response.status;
+      throw err;
+    }
+  }
+
+  async function getOrchestratorStatus(project, query = undefined, signal = undefined) {
+    if (typeof project !== "string" || !project.trim()) {
+      throw new Error("Project key is required.");
+    }
+    const params = new URLSearchParams();
+    if (query && typeof query === "object") {
+      for (const [k, v] of Object.entries(query)) {
+        if (v !== undefined && v !== null && v !== "") params.set(k, String(v));
+      }
+    }
+    const qs = params.toString();
+    return authedJson(
+      `/api/v1/projects/${attachmentProjectPath(project.trim())}/orchestrator-status${qs ? `?${qs}` : ""}`,
+      { method: "GET", signal },
+    );
+  }
+
+  async function listProjectLinks(project, signal = undefined) {
+    if (typeof project !== "string" || !project.trim()) return [];
+    const data = await authedJson(`/api/v1/projects/${projectSegment(project.trim())}/links`, {
+      method: "GET",
+      signal,
+    });
+    return Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+  }
+
+  const iconDataUriCache = new Map();
+  const iconFetchInFlight = new Map();
+
+  async function fetchProjectIconDataUri(rawUrl, signal = undefined) {
+    const safeUrl = sanitizeProjectIconUrl(rawUrl, validOrigin);
+    if (!safeUrl) return null;
+    if (safeUrl.toLowerCase().startsWith("data:")) return safeUrl;
+    if (iconDataUriCache.has(safeUrl)) {
+      return iconDataUriCache.get(safeUrl);
+    }
+    let promise = iconFetchInFlight.get(safeUrl);
+    if (!promise) {
+      const fetchPath = safeUrl.startsWith("/") ? safeUrl : safeUrl;
+      promise = (async () => {
+        try {
+          const response = await authedFetch(fetchPath, {
+            method: "GET",
+            accept: "image/png,image/webp,image/svg+xml,image/x-icon,image/*;q=0.8",
+          });
+          if (!response.ok) {
+            iconDataUriCache.set(safeUrl, null);
+            return null;
+          }
+          const rawCt = response.headers?.get?.("content-type")
+            ?? response.headers?.get?.("Content-Type")
+            ?? "";
+          const mediaType = rawCt.split(";")[0]?.trim().toLowerCase() ?? "";
+          if (!ALLOWED_ICON_MEDIA_TYPES.has(mediaType)) {
+            iconDataUriCache.set(safeUrl, null);
+            return null;
+          }
+          let dataUri = null;
+          if (typeof FileReader === "function" && typeof response.blob === "function") {
+            const blob = await response.blob();
+            dataUri = await new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => {
+                if (typeof reader.result === "string") resolve(reader.result);
+                else reject(new Error("Icon could not be read."));
+              };
+              reader.onerror = () => reject(reader.error ?? new Error("Icon could not be read."));
+              reader.readAsDataURL(blob);
+            });
+          } else if (typeof response.arrayBuffer === "function") {
+            const buf = await response.arrayBuffer();
+            const bytes = new Uint8Array(buf);
+            let b64 = "";
+            if (typeof Buffer !== "undefined") {
+              b64 = Buffer.from(bytes).toString("base64");
+            } else if (typeof btoa === "function") {
+              let bin = "";
+              for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+              b64 = btoa(bin);
+            }
+            if (b64) dataUri = `data:${mediaType};base64,${b64}`;
+          }
+          iconDataUriCache.set(safeUrl, dataUri);
+          return dataUri;
+        } catch {
+          return null;
+        } finally {
+          iconFetchInFlight.delete(safeUrl);
+        }
+      })();
+      iconFetchInFlight.set(safeUrl, promise);
+    }
+    return raceWithSignal(promise, signal);
+  }
+
+  async function loadPinnedFeedData({
+    scope = "thread",
+    projectKey = null,
+    projectName = null,
+    workspacePath = null,
+    chatKey = null,
+    threadId = null,
+    environmentId = null,
+    orchestratorThreadLink = null,
+  } = {}, signal = undefined) {
+    const normScope = typeof scope === "string" ? scope.trim().toLowerCase() : "thread";
+    const discoveredIcons = {};
+
+    if (normScope === "inbox" || normScope === "all") {
+      const projects = await listProjects(signal);
+      for (const proj of projects) {
+        if (proj?.key && proj?.icon_url) {
+          discoveredIcons[proj.key] = proj.icon_url;
+        }
+      }
+      if (projects.length === 0) {
+        return {
+          project: null,
+          projectThreadLink: null,
+          allItems: [],
+          scopedItems: [],
+          runningTasks: [],
+          activeTasks: [],
+          waitingTasks: [],
+          projectIconUrls: discoveredIcons,
+          treeIssueIds: undefined,
+          activeTreeIssueIds: undefined,
+          treeThreadKeys: [],
+          hasCompleteCounts: false,
+        };
+      }
+      const chunks = await mapWithConcurrency(projects, INBOX_PROJECT_CONCURRENCY, async (proj) => {
+        if (!proj?.key) return [];
+        try {
+          const status = await getOrchestratorStatus(proj.key, undefined, signal);
+          if (status?.icon_url) {
+            discoveredIcons[status.project ?? proj.key] = status.icon_url;
+          }
+          return buildFeedItems(status?.issues, undefined, status?.workers, status?.project ?? proj.key);
+        } catch (err) {
+          if (err?.status === 401) throw err;
+          return [];
+        }
+      });
+      const allItems = chunks.flat();
+      const runningTasks = selectFeedTasks(allItems);
+      const activeTasks = runningTasks.filter((i) => RUNNING_TASK_STATUSES.has(String(i.status ?? "").toLowerCase()));
+      const waitingTasks = runningTasks.filter((i) => !RUNNING_TASK_STATUSES.has(String(i.status ?? "").toLowerCase()));
+      return {
+        project: null,
+        projectThreadLink: null,
+        allItems,
+        scopedItems: allItems,
+        runningTasks,
+        activeTasks,
+        waitingTasks,
+        projectIconUrls: discoveredIcons,
+        treeIssueIds: undefined,
+        activeTreeIssueIds: undefined,
+        treeThreadKeys: [],
+        hasCompleteCounts: false,
+      };
+    }
+
+    // Project or Thread scope
+    const ctxObj = { projectKey, projectName, workspacePath };
+    let resolvedProject = resolveProjectKey(ctxObj);
+    if (!resolvedProject && (projectName || projectKey)) {
+      try {
+        const projects = await listProjects(signal);
+        for (const proj of projects) {
+          if (proj?.key && proj?.icon_url) {
+            discoveredIcons[proj.key] = proj.icon_url;
+          }
+        }
+        resolvedProject = resolveProjectKey(ctxObj, projects);
+      } catch (err) {
+        if (err?.status === 401) throw err;
+        resolvedProject = null;
+      }
+    }
+
+    if (!resolvedProject) {
+      return {
+        project: null,
+        projectThreadLink: null,
+        allItems: [],
+        scopedItems: [],
+        runningTasks: [],
+        activeTasks: [],
+        waitingTasks: [],
+        projectIconUrls: discoveredIcons,
+        treeIssueIds: normScope === "thread" ? [] : undefined,
+        activeTreeIssueIds: normScope === "thread" ? [] : undefined,
+        treeThreadKeys: [],
+        hasCompleteCounts: false,
+      };
+    }
+
+    const status = await getOrchestratorStatus(resolvedProject, undefined, signal);
+    const canonicalProject = status?.project ?? resolvedProject;
+    if (status?.icon_url) {
+      discoveredIcons[canonicalProject] = status.icon_url;
+    }
+
+    let fullIssues;
+    let hasCompleteCounts = false;
+    try {
+      const listed = await listIssues({ project: canonicalProject, limit: ISSUE_LIST_LIMIT }, signal);
+      fullIssues = listed;
+      hasCompleteCounts = listed.length < ISSUE_LIST_LIMIT;
+    } catch (err) {
+      if (err?.status === 401) throw err;
+    }
+
+    let projectLinks;
+    try {
+      projectLinks = await listProjectLinks(canonicalProject, signal);
+    } catch (err) {
+      if (err?.status === 401) throw err;
+    }
+
+    const allItems = buildFeedItems(status?.issues, fullIssues, status?.workers, canonicalProject);
+    const projectThreadLink = resolveProjectThreadLink({
+      projectLinks,
+      workers: status?.workers,
+      contextThreadLink: orchestratorThreadLink,
+    });
+
+    let scopedItems = allItems;
+    let treeIssueIds;
+    let activeTreeIssueIds;
+    let treeThreadKeys = [];
+    if (normScope === "thread") {
+      const tree = scopeItemsToThreadTree(allItems, { threadId, chatKey, environmentId });
+      scopedItems = tree.items;
+      treeIssueIds = tree.treeIssueIds;
+      activeTreeIssueIds = tree.activeTreeIssueIds;
+      treeThreadKeys = tree.treeThreadKeys;
+    }
+
+    const runningTasks = selectFeedTasks(scopedItems);
+    const activeTasks = runningTasks.filter((i) => RUNNING_TASK_STATUSES.has(String(i.status ?? "").toLowerCase()));
+    const waitingTasks = runningTasks.filter((i) => !RUNNING_TASK_STATUSES.has(String(i.status ?? "").toLowerCase()));
+
+    return {
+      project: canonicalProject,
+      projectThreadLink,
+      allItems,
+      scopedItems,
+      runningTasks,
+      activeTasks,
+      waitingTasks,
+      projectIconUrls: discoveredIcons,
+      treeIssueIds,
+      activeTreeIssueIds,
+      treeThreadKeys,
+      hasCompleteCounts,
+    };
+  }
+
+  function startLiveUpdates({
+    onRefresh,
+    onEvent,
+    onOpen,
+    onError,
+    intervalMs = pollIntervalMs,
+    eventTypes = null,
+  } = {}) {
     let stopped = false;
     let sseAbort = null;
     let sseFailures = 0;
@@ -1072,6 +2147,7 @@ export function createMomentoApiClient({
     let debounceTimer = null;
     let pollTimer = null;
     let lastEventId = null;
+    let connectedOnce = false;
 
     const triggerDebouncedRefresh = () => {
       if (stopped || typeof onRefresh !== "function") return;
@@ -1083,11 +2159,23 @@ export function createMomentoApiClient({
       debounceTimer?.unref?.();
     };
 
+    const streamPath = (() => {
+      if (Array.isArray(eventTypes) && eventTypes.length > 0) {
+        const clean = eventTypes.map((t) => String(t ?? "").trim()).filter(Boolean);
+        if (clean.length > 0) {
+          return `/api/v1/events/stream?types=${encodeURIComponent(clean.join(","))}`;
+        }
+      } else if (typeof eventTypes === "string" && eventTypes.trim()) {
+        return `/api/v1/events/stream?types=${encodeURIComponent(eventTypes.trim())}`;
+      }
+      return "/api/v1/events/stream";
+    })();
+
     const connectSse = async () => {
       if (stopped) return;
       sseAbort = new AbortController();
       try {
-        const response = await authedFetch("/api/v1/events/stream", {
+        const response = await authedFetch(streamPath, {
           method: "GET",
           accept: "text/event-stream",
           signal: sseAbort.signal,
@@ -1097,9 +2185,20 @@ export function createMomentoApiClient({
           throw new Error(`SSE HTTP ${response.status}`);
         }
         sseFailures = 0;
-        const sseState = { buffer: "", frameId: null, dataLines: [], lastEventId };
-        const handleEvent = (_evt, id) => {
+        const wasReconnect = connectedOnce;
+        connectedOnce = true;
+        onOpen?.(lastEventId);
+        if (wasReconnect) {
+          triggerDebouncedRefresh();
+        }
+        const sseState = { buffer: "", frameId: null, frameEvent: null, dataLines: [], lastEventId };
+        const handleEvent = (evt, id, eventName) => {
           if (id) lastEventId = id;
+          try {
+            onEvent?.(evt, id ?? lastEventId, eventName ?? null);
+          } catch {
+            // Do not break SSE stream consumption on consumer handler errors.
+          }
           triggerDebouncedRefresh();
         };
         if (response.body && typeof response.body.getReader === "function") {
@@ -1111,6 +2210,10 @@ export function createMomentoApiClient({
             if (value) {
               parseSseChunk(decoder.decode(value, { stream: true }), sseState, handleEvent);
             }
+          }
+          if (!stopped) {
+            const trailing = decoder.decode();
+            if (trailing) parseSseChunk(trailing, sseState, handleEvent);
           }
         } else if (typeof response.text === "function") {
           const text = await response.text();
@@ -1172,11 +2275,174 @@ export function createMomentoApiClient({
     }),
     listQuestions,
     listQuestionsForThread,
+    getQuestion,
     answerQuestion,
     dismissQuestion,
+    uploadQuestionAttachment,
+    deleteQuestionAttachment,
     listIssues,
     listActiveAndWaitingIssues,
     listProjects,
+    getOrchestratorStatus,
+    listProjectLinks,
+    fetchProjectIconDataUri,
+    loadPinnedFeedData,
     startLiveUpdates,
+  };
+}
+
+const hostQuestionSyncListeners = new Set();
+let hostBroadcastChannel = null;
+let momentoBroadcastChannel = null;
+
+function normaliseQuestionSyncEvent(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const kind = typeof raw.kind === "string" ? raw.kind.trim() : "";
+  if (
+    kind !== "answered"
+    && kind !== "dismissed"
+    && kind !== "cancelled"
+    && kind !== "opened"
+    && kind !== "refresh"
+    && kind !== "state"
+  ) {
+    return null;
+  }
+  const questionId = typeof raw.questionId === "string" && raw.questionId.trim()
+    ? raw.questionId.trim()
+    : null;
+  return {
+    kind,
+    questionId,
+    chatKey: typeof raw.chatKey === "string" && raw.chatKey.trim() ? raw.chatKey.trim() : null,
+    threadId: typeof raw.threadId === "string" && raw.threadId.trim() ? raw.threadId.trim() : null,
+    widgetId: typeof raw.widgetId === "string" && raw.widgetId.trim() ? raw.widgetId.trim() : null,
+    source: typeof raw.source === "string" && raw.source.trim() ? raw.source.trim() : "unknown",
+    senderId: typeof raw.senderId === "string" && raw.senderId.trim() ? raw.senderId.trim() : null,
+    needsInputCount: typeof raw.needsInputCount === "number" && Number.isFinite(raw.needsInputCount)
+      ? raw.needsInputCount
+      : null,
+    attentionData: raw.attentionData && typeof raw.attentionData === "object" ? raw.attentionData : null,
+  };
+}
+
+function dispatchHostQuestionSync(event) {
+  for (const listener of [...hostQuestionSyncListeners]) {
+    try {
+      listener(event);
+    } catch {
+      // Ignore individual listener errors.
+    }
+  }
+}
+
+function ensureQuestionSyncChannels() {
+  if (typeof globalThis.BroadcastChannel !== "function") return;
+  if (!hostBroadcastChannel) {
+    try {
+      hostBroadcastChannel = new globalThis.BroadcastChannel(HOST_QUESTION_SYNC_CHANNEL);
+      hostBroadcastChannel.unref?.();
+      hostBroadcastChannel.onmessage = (msgEvent) => {
+        const parsed = normaliseQuestionSyncEvent(msgEvent?.data);
+        if (parsed) dispatchHostQuestionSync(parsed);
+      };
+    } catch {
+      hostBroadcastChannel = null;
+    }
+  }
+  if (!momentoBroadcastChannel) {
+    try {
+      momentoBroadcastChannel = new globalThis.BroadcastChannel(MOMENTO_QUESTION_SYNC_CHANNEL);
+      momentoBroadcastChannel.unref?.();
+      momentoBroadcastChannel.onmessage = (msgEvent) => {
+        const raw = msgEvent?.data;
+        if (!raw || typeof raw !== "object") return;
+        const parsed = normaliseQuestionSyncEvent({
+          kind: raw.kind,
+          questionId: raw.questionId,
+          source: "broadcast-channel",
+        });
+        if (parsed) dispatchHostQuestionSync(parsed);
+      };
+    } catch {
+      momentoBroadcastChannel = null;
+    }
+  }
+}
+
+function teardownQuestionSyncChannelsIfIdle() {
+  if (hostQuestionSyncListeners.size > 0) return;
+  if (hostBroadcastChannel) {
+    try {
+      hostBroadcastChannel.close();
+    } catch {
+      // Ignore close errors.
+    }
+    hostBroadcastChannel = null;
+  }
+  if (momentoBroadcastChannel) {
+    try {
+      momentoBroadcastChannel.close();
+    } catch {
+      // Ignore close errors.
+    }
+    momentoBroadcastChannel = null;
+  }
+}
+
+/**
+ * Broadcast an immediate question lifecycle or cross-pill refresh event to all
+ * mounted NativeBottomPill instances in this window and across same-origin tabs.
+ */
+export function publishHostQuestionSync(rawEvent) {
+  const event = normaliseQuestionSyncEvent(rawEvent);
+  if (!event) return false;
+  dispatchHostQuestionSync(event);
+
+  if (typeof globalThis.BroadcastChannel === "function") {
+    try {
+      const ch = hostBroadcastChannel ?? new globalThis.BroadcastChannel(HOST_QUESTION_SYNC_CHANNEL);
+      ch.unref?.();
+      ch.postMessage({
+        kind: event.kind,
+        questionId: event.questionId,
+        chatKey: event.chatKey,
+        threadId: event.threadId,
+        widgetId: event.widgetId,
+        source: event.source,
+        senderId: event.senderId,
+        needsInputCount: event.needsInputCount,
+      });
+      if (ch !== hostBroadcastChannel) ch.close();
+    } catch {
+      // BroadcastChannel unavailable in restricted runtimes.
+    }
+    if (
+      event.questionId
+      && (event.kind === "answered" || event.kind === "dismissed" || event.kind === "cancelled" || event.kind === "opened")
+    ) {
+      try {
+        const ch = momentoBroadcastChannel ?? new globalThis.BroadcastChannel(MOMENTO_QUESTION_SYNC_CHANNEL);
+        ch.unref?.();
+        ch.postMessage({ kind: event.kind, questionId: event.questionId });
+        if (ch !== momentoBroadcastChannel) ch.close();
+      } catch {
+        // Ignore cross-tab BroadcastChannel errors.
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Subscribe to instant question lifecycle and cross-pill sync events.
+ */
+export function subscribeHostQuestionSync(listener) {
+  if (typeof listener !== "function") return () => {};
+  hostQuestionSyncListeners.add(listener);
+  ensureQuestionSyncChannels();
+  return () => {
+    hostQuestionSyncListeners.delete(listener);
+    teardownQuestionSyncChannelsIfIdle();
   };
 }

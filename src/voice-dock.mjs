@@ -514,26 +514,35 @@ export function createVoiceDockStore({
   }
 
   function setActiveVoiceTarget({
-    iframeWindow,
-    origin,
+    iframeWindow = null,
+    origin = null,
     targetId,
     label = null,
     chatKey = null,
     panelId = null,
     widgetId = null,
     surface = "composer-embed",
+    onTranscript = null,
+    onState = null,
   } = {}) {
-    if (!iframeWindow || iframeWindow.closed || typeof iframeWindow.postMessage !== "function") {
-      return false;
+    const isNative = surface === "native-pill" && typeof onTranscript === "function";
+    if (!isNative) {
+      if (!iframeWindow || iframeWindow.closed || typeof iframeWindow.postMessage !== "function") {
+        return false;
+      }
+      if (!isSafeOrigin(origin)) return false;
     }
-    if (!isSafeOrigin(origin)) return false;
     const cleanTargetId = normaliseNonEmptyString(targetId);
     if (!cleanTargetId) return false;
     const cleanLabel = normaliseOptionalLabel(label);
+    const resolvedSurface = isNative
+      ? "native-pill"
+      : (surface === "right-panel" ? "right-panel" : "composer-embed");
     const sameTarget = activeTarget
-      && activeTarget.iframeWindow === iframeWindow
-      && activeTarget.origin === origin
-      && activeTarget.targetId === cleanTargetId;
+      && Boolean(activeTarget.isNative) === isNative
+      && (isNative
+        ? (activeTarget.targetId === cleanTargetId && activeTarget.onTranscript === onTranscript)
+        : (activeTarget.iframeWindow === iframeWindow && activeTarget.origin === origin && activeTarget.targetId === cleanTargetId));
     const effectiveLabel = cleanLabel ?? (sameTarget ? activeTarget.label : null);
 
     if (
@@ -542,20 +551,24 @@ export function createVoiceDockStore({
       && activeTarget.chatKey === (chatKey ?? null)
       && activeTarget.panelId === (panelId ?? null)
       && activeTarget.widgetId === (widgetId ?? null)
-      && activeTarget.surface === surface
+      && activeTarget.surface === resolvedSurface
+      && activeTarget.onState === (typeof onState === "function" ? onState : null)
     ) {
       return true;
     }
 
     activeTarget = Object.freeze({
-      iframeWindow,
-      origin,
+      isNative,
+      iframeWindow: isNative ? null : iframeWindow,
+      origin: isNative ? null : origin,
+      onTranscript: isNative ? onTranscript : null,
+      onState: isNative && typeof onState === "function" ? onState : null,
       targetId: cleanTargetId,
       label: effectiveLabel,
       chatKey: typeof chatKey === "string" && chatKey ? chatKey : null,
       panelId: typeof panelId === "string" && panelId ? panelId : null,
       widgetId: typeof widgetId === "string" && widgetId ? widgetId : null,
-      surface: surface === "right-panel" ? "right-panel" : "composer-embed",
+      surface: resolvedSurface,
     });
     recentlyBlurredTarget = null;
     syncFocusGuard();
@@ -577,7 +590,23 @@ export function createVoiceDockStore({
     errorCode = null,
     error = null,
   } = {}) {
-    if (!target || !target.iframeWindow || target.iframeWindow.closed) return false;
+    if (!target) return false;
+    if (target.isNative) {
+      if (typeof target.onState !== "function") return true;
+      try {
+        target.onState({
+          targetId: target.targetId,
+          phase,
+          reason,
+          errorCode,
+          error,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (!target.iframeWindow || target.iframeWindow.closed) return false;
     const payload = buildVoiceStateMessage({
       targetId: target.targetId,
       phase,
@@ -592,6 +621,39 @@ export function createVoiceDockStore({
     } catch {
       return false;
     }
+  }
+
+  function clearNativeVoiceTarget(targetId = null, { reason = "blur" } = {}) {
+    const isBlur = reason === "blur";
+    let cleared = false;
+    const matches = (target) => (
+      Boolean(target?.isNative) && (!targetId || target.targetId === targetId)
+    );
+    if (!isBlur) {
+      for (const [sessionChatKey, bound] of sessionTargetByChat.entries()) {
+        if (matches(bound)) {
+          sessionTargetByChat.set(sessionChatKey, null);
+          sessionPhaseByChat.delete(sessionChatKey);
+          cleared = true;
+        }
+      }
+      for (const [pendingChatKey, pending] of pendingRequestTargetByChat.entries()) {
+        if (matches(pending?.target)) {
+          pendingRequestTargetByChat.delete(pendingChatKey);
+          cleared = true;
+        }
+      }
+      if (clearRecentlyBlurred(matches)) {
+        cleared = true;
+      }
+    }
+    if (matches(activeTarget)) {
+      if (isBlur && effectiveBlurGraceMs > 0) {
+        recentlyBlurredTarget = { target: activeTarget, blurredAt: now() };
+      }
+      return clearActiveVoiceTarget(reason) || cleared;
+    }
+    return cleared;
   }
 
   function clearTargetForIframe(iframeWindow, { targetId = null, reason = "blur" } = {}) {
@@ -640,9 +702,10 @@ export function createVoiceDockStore({
   }
 
   function clearBottomPillTargetForThreadSwitch(nextChatKey, iframeWindow = null) {
+    const isPillSurface = (s) => s === "composer-embed" || s === "native-pill";
     let cleared = false;
     for (const [sessionChatKey, bound] of sessionTargetByChat.entries()) {
-      if (!bound || bound.surface !== "composer-embed") continue;
+      if (!bound || !isPillSurface(bound.surface)) continue;
       if (iframeWindow && bound.iframeWindow !== iframeWindow) continue;
       if (bound.chatKey && nextChatKey && bound.chatKey === nextChatKey) continue;
       postVoiceStateToTarget(bound, {
@@ -655,14 +718,14 @@ export function createVoiceDockStore({
     }
     for (const [pendingChatKey, pending] of pendingRequestTargetByChat.entries()) {
       const bound = pending?.target;
-      if (!bound || bound.surface !== "composer-embed") continue;
+      if (!bound || !isPillSurface(bound.surface)) continue;
       if (iframeWindow && bound.iframeWindow !== iframeWindow) continue;
       if (bound.chatKey && nextChatKey && bound.chatKey === nextChatKey) continue;
       pendingRequestTargetByChat.delete(pendingChatKey);
       cleared = true;
     }
     if (clearRecentlyBlurred((target) => (
-      target.surface === "composer-embed"
+      isPillSurface(target.surface)
       && (!iframeWindow || target.iframeWindow === iframeWindow)
       && !(target.chatKey && nextChatKey && target.chatKey === nextChatKey)
     ))) {
@@ -670,7 +733,7 @@ export function createVoiceDockStore({
     }
     if (
       activeTarget
-      && activeTarget.surface === "composer-embed"
+      && isPillSurface(activeTarget.surface)
       && (!iframeWindow || activeTarget.iframeWindow === iframeWindow)
       && !(activeTarget.chatKey && nextChatKey && activeTarget.chatKey === nextChatKey)
     ) {
@@ -886,6 +949,74 @@ export function createVoiceDockStore({
     }
   }
 
+  function requestNativeVoice({
+    targetId,
+    action = "toggle",
+    label = null,
+    chatKey = null,
+    widgetId = null,
+    onTranscript = null,
+    onState = null,
+  } = {}) {
+    if (!ALLOWED_VOICE_REQUEST_ACTIONS.includes(action)) {
+      return { handled: false, ok: false, error: "Invalid voice action" };
+    }
+    const resolvedChatKey = resolveChatKey(chatKey);
+    const controller = resolvedChatKey ? controllerByChat.get(resolvedChatKey) ?? null : null;
+    if (!controller) {
+      return { handled: true, ok: false, error: "Voice controller unavailable for this chat" };
+    }
+    const targetOk = setActiveVoiceTarget({
+      targetId,
+      label,
+      chatKey: resolvedChatKey,
+      widgetId,
+      surface: "native-pill",
+      onTranscript,
+      onState,
+    });
+    if (!targetOk) {
+      return { handled: true, ok: false, error: "Invalid native voice target" };
+    }
+    const phase = typeof controller.getPhase === "function" ? controller.getPhase() : "idle";
+    try {
+      if (action === "start") {
+        if (phase === "idle" || phase === "error") {
+          const requestedTarget = getActiveVoiceTarget();
+          beginVoiceSession(resolvedChatKey);
+          if (requestedTarget) {
+            pendingRequestTargetByChat.set(resolvedChatKey, { target: requestedTarget, requestedAt: now() });
+            syncFocusGuard();
+          }
+          void controller.start?.();
+        }
+      } else if (action === "stop") {
+        if (phase === "recording") {
+          void controller.stop?.();
+        } else if (phase === "preparing") {
+          controller.cancel?.();
+        }
+      } else if (action === "toggle") {
+        if (phase === "recording") {
+          void controller.stop?.();
+        } else if (phase === "preparing") {
+          controller.cancel?.();
+        } else if (phase === "idle" || phase === "error") {
+          const requestedTarget = getActiveVoiceTarget();
+          beginVoiceSession(resolvedChatKey);
+          if (requestedTarget) {
+            pendingRequestTargetByChat.set(resolvedChatKey, { target: requestedTarget, requestedAt: now() });
+            syncFocusGuard();
+          }
+          void controller.start?.();
+        }
+      }
+      return { handled: true, ok: true, action, targetId };
+    } catch (err) {
+      return { handled: true, ok: false, error: err?.message || "Voice request failed" };
+    }
+  }
+
   function routeTranscript(text, { chatKey = null, final = true } = {}) {
     const resolvedChatKey = resolveChatKey(chatKey);
     if (!resolvedChatKey) return false;
@@ -893,7 +1024,7 @@ export function createVoiceDockStore({
     let target = null;
     if (sessionTargetByChat.has(resolvedChatKey)) {
       target = sessionTargetByChat.get(resolvedChatKey);
-      if (target && target.iframeWindow?.closed) {
+      if (target && !target.isNative && target.iframeWindow?.closed) {
         sessionTargetByChat.set(resolvedChatKey, null);
         target = null;
       }
@@ -908,6 +1039,21 @@ export function createVoiceDockStore({
     if (typeof resolvedText !== "string") return false;
     const trimmed = final ? resolvedText.trim() : resolvedText;
     if (!trimmed) return false;
+
+    if (target.isNative) {
+      try {
+        target.onTranscript?.({
+          targetId: target.targetId,
+          text: trimmed,
+          mode: "insert",
+          final: Boolean(final),
+        });
+        return true;
+      } catch {
+        clearNativeVoiceTarget(target.targetId, { reason: "callback-error" });
+        return false;
+      }
+    }
 
     const payload = buildVoiceTranscriptMessage({
       targetId: target.targetId,
@@ -1147,6 +1293,8 @@ export function createVoiceDockStore({
     resolveChatKey,
     setActiveVoiceTarget,
     clearActiveVoiceTarget,
+    clearNativeVoiceTarget,
+    requestNativeVoice,
     clearTargetForIframe,
     clearBottomPillTargetForThreadSwitch,
     getActiveVoiceTarget,

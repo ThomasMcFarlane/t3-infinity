@@ -39,6 +39,7 @@ import {
 import {
   extractMomentoOriginFromWidget,
   isMomentoBottomPillWidget,
+  publishHostQuestionSync,
 } from "./momento-api-client.mjs";
 import {
   NativeBottomPill,
@@ -1906,6 +1907,57 @@ function safePostToEmbed(iframeWindow, widgetOrigin, message) {
   }
 }
 
+const ACTIVE_THREAD_RUN_STATUSES = new Set(["running", "working", "in_progress"]);
+
+export function isThreadShellActive(thread) {
+  if (!thread || typeof thread !== "object") return false;
+  if ((thread.activeRunId ?? thread.runtime?.activeRunId) != null) return true;
+  if (thread.isWorking === true || thread.runtime?.isWorking === true) return true;
+  const statuses = [
+    thread.latestRun?.status,
+    thread.runtime?.latestRun?.status,
+    thread.status,
+    thread.runtime?.status,
+    thread.session?.status,
+  ];
+  for (const raw of statuses) {
+    if (typeof raw === "string" && ACTIVE_THREAD_RUN_STATUSES.has(raw.trim().toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveCurrentThreadRunning(threadShells, { chatKey = null, threadId = null, environmentId = null } = {}) {
+  if (!Array.isArray(threadShells) || threadShells.length === 0) return null;
+  const cleanChatKey = typeof chatKey === "string" && chatKey.trim() ? chatKey.trim() : null;
+  const cleanThreadId = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
+  const cleanEnvId = typeof environmentId === "string" && environmentId.trim() ? environmentId.trim() : null;
+  if (!cleanChatKey && !cleanThreadId) return null;
+
+  let matched = null;
+  for (const thread of threadShells) {
+    if (!thread || typeof thread !== "object") continue;
+    const tid = typeof (thread.id ?? thread.threadId) === "string"
+      ? (thread.id ?? thread.threadId).trim()
+      : "";
+    if (!tid) continue;
+    const env = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
+    const candidateChatKey = env ? `${env}:${tid}` : null;
+    if (cleanChatKey && candidateChatKey && candidateChatKey === cleanChatKey) {
+      matched = thread;
+      break;
+    }
+    if (cleanThreadId && tid === cleanThreadId && (!cleanEnvId || !env || env === cleanEnvId)) {
+      matched = thread;
+    }
+  }
+  return matched ? isThreadShellActive(matched) : null;
+}
+
+const lastEmbedNeedsInputByKey = new Map();
+const MAX_EMBED_NEEDS_INPUT_ENTRIES = 256;
+
 export function handleEmbedWidgetMessage(event, {
   iframeWindow,
   widgetOrigin,
@@ -1944,6 +1996,25 @@ export function handleEmbedWidgetMessage(event, {
   }
 
   if (data.type === "t3:widget_state") {
+    if (typeof data.needsInputCount === "number" && Number.isFinite(data.needsInputCount)) {
+      const stateKey = `${chatKey ?? ""}\0${widgetId ?? ""}`;
+      const prevCount = lastEmbedNeedsInputByKey.get(stateKey);
+      lastEmbedNeedsInputByKey.delete(stateKey);
+      lastEmbedNeedsInputByKey.set(stateKey, data.needsInputCount);
+      if (lastEmbedNeedsInputByKey.size > MAX_EMBED_NEEDS_INPUT_ENTRIES) {
+        const oldestKey = lastEmbedNeedsInputByKey.keys().next().value;
+        if (oldestKey !== undefined) lastEmbedNeedsInputByKey.delete(oldestKey);
+      }
+      if (prevCount !== undefined && prevCount !== data.needsInputCount) {
+        publishHostQuestionSync({
+          kind: "state",
+          source: "legacy-iframe",
+          widgetId,
+          chatKey,
+          needsInputCount: data.needsInputCount,
+        });
+      }
+    }
     onState?.(data);
     return true;
   }
@@ -1985,6 +2056,13 @@ export function handleEmbedWidgetMessage(event, {
             resolveThreadId: activeResolve,
           });
         }
+        publishHostQuestionSync({
+          kind: "refresh",
+          source: "legacy-iframe",
+          widgetId,
+          chatKey,
+          attentionData: data,
+        });
         return true;
       }
       if (data.state === "none") {
@@ -1993,11 +2071,25 @@ export function handleEmbedWidgetMessage(event, {
           resolveThreadId: activeResolve,
         });
       }
+      publishHostQuestionSync({
+        kind: "refresh",
+        source: "legacy-iframe",
+        widgetId,
+        chatKey,
+        attentionData: data,
+      });
       return true;
     }
     store?.applyMessage?.(sourceId, data, {
       defaultChatKey: chatKey,
       resolveThreadId: activeResolve,
+    });
+    publishHostQuestionSync({
+      kind: "refresh",
+      source: "legacy-iframe",
+      widgetId,
+      chatKey,
+      attentionData: data,
     });
     return true;
   }
@@ -4304,7 +4396,9 @@ export function ComposerWidgetSlot({
   warmEmbedRegistry = getWarmEmbedHostRegistry(),
   voiceDockStore = getVoiceDockStore(),
   hostApprovalsStore = getHostApprovalsStore(),
+  attentionStore = getWidgetAttentionStore(),
   viewportJoinStore = getViewportJoinStore(),
+  isThreadRunning = undefined,
   openThread = undefined,
   now = () => Date.now(),
   untaggedStateGraceMs = DEFAULT_UNTAGGED_STATE_GRACE_MS,
@@ -4687,6 +4781,10 @@ export function ComposerWidgetSlot({
     };
   }, [threadShells, projectMetaById]);
 
+  const resolvedIsThreadRunning = typeof isThreadRunning === "boolean"
+    ? isThreadRunning
+    : resolveCurrentThreadRunning(threadShells, { chatKey, threadId, environmentId });
+
   const baseContext = {
     chatKey,
     threadId,
@@ -4702,6 +4800,7 @@ export function ComposerWidgetSlot({
     projectIconsSignature,
     threadProjectMeta,
     threadProjectMetaSignature,
+    isThreadRunning: resolvedIsThreadRunning,
     scope,
     theme,
     voiceDockActive,
@@ -4922,6 +5021,8 @@ export function ComposerWidgetSlot({
         momentoOrigin: extractMomentoOriginFromWidget(widget),
         context,
         hostApprovalsStore,
+        voiceDockStore,
+        attentionStore,
         openThread,
         voiceDockActive: isPrimaryNative ? voiceDockActive : false,
         voiceDockRef: isPrimaryNative ? voiceDockRef : null,

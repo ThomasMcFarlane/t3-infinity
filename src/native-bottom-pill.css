@@ -764,6 +764,82 @@
   white-space: nowrap;
 }
 
+.t3-native-bottom-pill .ast-qmeta-sep {
+  opacity: 0.45;
+  flex: none;
+}
+
+.t3-native-bottom-pill .ast-qmeta-count {
+  font-size: 11.5px;
+  color: var(--ast-sec);
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex: none;
+}
+
+.t3-native-bottom-pill .ast-qmeta-back {
+  border: 0;
+  background: transparent;
+  color: var(--ast-sec);
+  font: inherit;
+  font-size: 11.5px;
+  padding: 3px 7px 3px 3px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.t3-native-bottom-pill .ast-qmeta-back:hover {
+  background: var(--ast-fill);
+  color: var(--ast-text);
+}
+
+.t3-native-bottom-pill .ast-right-panel-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ast-hair-strong);
+  background: var(--ast-soft);
+  color: var(--ast-text);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: none;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.t3-native-bottom-pill .ast-right-panel-btn:hover {
+  background: var(--ast-fill);
+  color: var(--ast-text);
+  border-color: var(--ast-text);
+}
+
+.t3-native-bottom-pill .ast-right-panel-btn:focus-visible,
+.t3-native-bottom-pill .ast-qmeta-back:focus-visible {
+  outline: 2px solid var(--ast-blue);
+  outline-offset: 1px;
+}
+
+@media (max-width: 420px) {
+  .t3-native-bottom-pill .ast-right-panel-label {
+    display: none;
+  }
+
+  .t3-native-bottom-pill .ast-right-panel-btn {
+    padding: 4px 6px;
+  }
+}
+
 .t3-native-bottom-pill .ast-qmeta-links {
   margin-left: auto;
   display: inline-flex;
@@ -833,11 +909,221 @@
   white-space: pre-wrap;
 }
 
+/* ---- Safe Question Markdown (Momento QuestionMarkdown.css parity) ---- */
+.t3-native-bottom-pill .question-markdown {
+  display: block;
+  font-weight: 450;
+  line-height: 1.48;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  --qm-border: var(--ast-hair);
+  --qm-surface: var(--ast-soft);
+  --qm-code-header-bg: color-mix(in srgb, var(--ast-soft) 74%, var(--ast-hair) 26%);
+  --qm-muted: var(--ast-muted);
+  --qm-link: var(--ast-text);
+  --qm-link-hover: var(--ast-text);
+  --qm-ok: var(--ast-green);
+  --qm-danger: var(--ast-red);
+  --qm-mono: var(--ast-mono);
+}
+
+.t3-native-bottom-pill .question-markdown strong {
+  font-weight: 700;
+}
+
+.t3-native-bottom-pill .question-markdown.is-inline {
+  display: inline;
+}
+
+.t3-native-bottom-pill .question-markdown > * {
+  margin-block: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.t3-native-bottom-pill .question-markdown > * + * {
+  margin-block-start: 0.35rem;
+}
+
+.t3-native-bottom-pill .question-markdown p,
+.t3-native-bottom-pill .question-markdown ul,
+.t3-native-bottom-pill .question-markdown ol,
+.t3-native-bottom-pill .question-markdown li,
+.t3-native-bottom-pill .question-markdown blockquote,
+.t3-native-bottom-pill .question-markdown pre,
+.t3-native-bottom-pill .question-markdown code,
+.t3-native-bottom-pill .question-markdown a {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.t3-native-bottom-pill .question-markdown ul {
+  list-style: disc;
+  padding-inline-start: 1.25rem;
+}
+
+.t3-native-bottom-pill .question-markdown ol {
+  list-style: decimal;
+  padding-inline-start: 1.35rem;
+}
+
+.t3-native-bottom-pill .question-markdown li + li {
+  margin-block-start: 0.16rem;
+}
+
+.t3-native-bottom-pill .question-markdown :is(h1, h2, h3, h4, h5, h6) {
+  margin-block: 0;
+  font-weight: 650;
+  line-height: 1.3;
+  font-size: 1em;
+}
+
+.t3-native-bottom-pill .question-markdown :not(pre) > code {
+  padding: 0.08rem 0.3rem;
+  border: 1px solid var(--qm-border);
+  border-radius: 4px;
+  background: var(--qm-surface);
+  font-family: var(--qm-mono);
+  font-size: 0.85em;
+  font-weight: 450;
+}
+
+.t3-native-bottom-pill .question-markdown.is-inline code {
+  padding: 0.02rem 0.22rem;
+  font-size: 0.9em;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-code-block {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--qm-border);
+  border-radius: 6px;
+  background: var(--qm-surface);
+  overflow: hidden;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-width: 0;
+  padding: 0.22rem 0.4rem 0.22rem 0.6rem;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--qm-code-header-bg);
+  font-size: 0.72rem;
+  line-height: 1.2;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-code-lang {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--qm-mono);
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: color-mix(in srgb, var(--qm-muted) 72%, currentColor 28%);
+}
+
+.t3-native-bottom-pill .question-markdown .qm-code-copy {
+  flex: none;
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.14rem 0.48rem;
+  border: 1px solid var(--qm-border);
+  border-radius: 4px;
+  background: transparent;
+  color: color-mix(in srgb, var(--qm-muted) 72%, currentColor 28%);
+  font-family: inherit;
+  font-size: 0.72rem;
+  font-weight: 550;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-code-copy:hover {
+  background: var(--ast-fill);
+  color: var(--ast-text);
+}
+
+.t3-native-bottom-pill .question-markdown .qm-code-copy.is-copied {
+  color: var(--qm-ok);
+  border-color: color-mix(in srgb, var(--qm-ok) 48%, var(--qm-border));
+}
+
+.t3-native-bottom-pill .question-markdown pre {
+  margin-block: 0;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid var(--qm-border);
+  border-radius: 6px;
+  background: var(--qm-surface);
+  font: 0.84em/1.5 var(--qm-mono);
+  white-space: pre;
+  overflow-x: auto;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-code-block > pre {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.t3-native-bottom-pill .question-markdown pre code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  white-space: pre;
+}
+
+.t3-native-bottom-pill .question-markdown blockquote {
+  margin-inline: 0;
+  padding: 0.22rem 0.55rem;
+  border: 1px solid var(--hairline);
+  border-radius: 4px;
+  background: var(--qm-surface);
+  color: var(--qm-muted);
+}
+
+.t3-native-bottom-pill .question-markdown hr {
+  border: 0;
+  border-top: 1px solid var(--hairline);
+}
+
+.t3-native-bottom-pill .question-markdown a {
+  color: var(--qm-link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.t3-native-bottom-pill .question-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9em;
+}
+
+.t3-native-bottom-pill .question-markdown th,
+.t3-native-bottom-pill .question-markdown td {
+  padding: 0.25rem 0.45rem;
+  border: 1px solid var(--qm-border);
+  text-align: left;
+}
+
 .t3-native-bottom-pill .ast-qcontext {
   font-size: 12px;
   color: var(--ast-muted);
   line-height: 1.42;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
@@ -1074,10 +1360,104 @@
   cursor: not-allowed;
 }
 
-.t3-native-bottom-pill .mo-composer-attach-btn svg {
+.t3-native-bottom-pill .mo-composer.is-drag-active {
+  border-color: var(--mc-focus);
+  border-style: dashed;
+}
+
+.t3-native-bottom-pill .mo-composer-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 6.5rem;
+  overflow-y: auto;
+  overflow-x: clip;
+  padding-bottom: 2px;
+}
+
+.t3-native-bottom-pill .mo-composer-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 3px 6px 3px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--ast-hair-strong);
+  background: var(--ast-card);
+  color: var(--ast-text);
+  font-size: 11px;
+  line-height: 1.25;
+}
+
+.t3-native-bottom-pill .mo-composer-chip.is-error {
+  border-color: color-mix(in srgb, var(--ast-red) 55%, transparent);
+  color: var(--ast-red);
+}
+
+.t3-native-bottom-pill .mo-composer-chip-name {
+  min-width: 0;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.t3-native-bottom-pill .mo-composer-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ast-muted);
+  cursor: pointer;
+  flex: none;
+}
+
+.t3-native-bottom-pill .mo-composer-chip-btn:hover {
+  background: var(--ast-fill);
+  color: var(--ast-text);
+}
+
+.t3-native-bottom-pill .mo-composer-attach-btn svg,
+.t3-native-bottom-pill .mo-composer-voice-btn svg {
   width: 15px;
   height: 15px;
   flex-shrink: 0;
+}
+
+.t3-native-bottom-pill .mo-composer-attach-btn.is-uploading {
+  color: var(--mc-focus);
+}
+
+.t3-native-bottom-pill .mo-composer-attach-count {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--mc-focus);
+  color: var(--mc-card);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 13px;
+  text-align: center;
+}
+
+.t3-native-bottom-pill .mo-composer-voice-btn.is-listening {
+  border-color: var(--mc-focus);
+  background: color-mix(in srgb, var(--mc-focus) 16%, transparent);
+  color: var(--mc-focus);
+}
+
+.t3-native-bottom-pill .mo-composer-file-input {
+  display: none;
 }
 
 .t3-native-bottom-pill .ast-qfoot[data-composer="true"] {
@@ -1612,10 +1992,16 @@
   gap: 4px;
   padding: 4px 5px;
   min-height: 36px;
+  overflow: hidden;
+}
+
+.t3-native-bottom-pill[data-voice-dock-active="true"] .ast-tabs {
+  width: min(100%, 520px);
 }
 
 .t3-native-bottom-pill .ast-shell.is-closed .ast-tabs {
   width: auto;
+  max-width: 100%;
   padding: 4px 8px 4px 5px;
   gap: 6px;
 }
@@ -1629,12 +2015,21 @@
   transition: background-color 0.14s ease;
 }
 
+.t3-native-bottom-pill .ast-tab-group.is-own {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
 .t3-native-bottom-pill .ast-shell:not(.is-closed) .ast-tab-group {
   border-radius: 8px;
 }
 
 .t3-native-bottom-pill .ast-shell:not(.is-closed) .ast-tab-group.is-own {
-  flex: 1 1 auto;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .t3-native-bottom-pill .ast-tab-group.is-selected {
@@ -1642,7 +2037,10 @@
 }
 
 .t3-native-bottom-pill .ast-tab-group > .ast-tab.is-own {
-  flex: 1 1 auto;
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .t3-native-bottom-pill .ast-tab-group.is-selected > .ast-tab.is-selected {
@@ -1682,10 +2080,13 @@
   padding-left: 4px;
   padding-right: 7px;
   color: var(--ast-text);
+  overflow: hidden;
 }
 
 .t3-native-bottom-pill .ast-shell:not(.is-closed) .ast-tab.is-own {
-  flex: 1 1 auto;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .t3-native-bottom-pill .ast-tab.is-selected {
@@ -1734,7 +2135,7 @@
 }
 
 .t3-native-bottom-pill .ast-tab .lbl {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1794,6 +2195,26 @@
 
 .t3-native-bottom-pill .ast-ring.is-paused .ast-ring-arc {
   display: none;
+  animation: none;
+}
+
+/* Static (non-spinning) ring for fleet-active state when current thread is idle */
+.t3-native-bottom-pill .ast-ring.is-static .ast-ring-track {
+  stroke: var(--ast-hair-strong);
+}
+
+.t3-native-bottom-pill .ast-ring.is-static .ast-ring-arc {
+  display: none;
+  animation: none;
+}
+
+.t3-native-bottom-pill .ast-tab.is-own.is-fleet-static {
+  color: var(--ast-muted);
+}
+
+.t3-native-bottom-pill .ast-tab.is-own.is-fleet-static b {
+  color: var(--ast-text);
+  font-variant-numeric: tabular-nums;
 }
 
 .t3-native-bottom-pill .ast-ring-mark {
@@ -1845,20 +2266,34 @@
   color: var(--ast-text);
 }
 
-/* Inline native voice dock placed right of Approvals and left of collapse chevron */
+/* Inline native voice dock placed right of Approvals and left of collapse chevron.
+ * No outer pill border/fill so T3's portaled voice capsule never forms clipped
+ * crescent-moon double borders at the left and right ends. */
 .t3-native-bottom-pill .t3-np-voice-dock {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
   min-width: 0;
-  height: 26px;
+  height: 28px;
   border-radius: 999px;
-  padding: 0 6px;
+  padding: 0 2px;
   color: var(--ast-sec);
-  background: var(--ast-soft);
-  border: 1px solid var(--ast-hair);
-  transition: background-color 0.12s ease, border-color 0.12s ease;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  overflow: visible;
+  transition: background-color 0.12s ease;
+}
+
+.t3-native-bottom-pill .t3-np-voice-dock [data-chat-composer-dictation-pill="true"] > div,
+.t3-native-bottom-pill .t3-np-voice-dock [data-t3-voice-status-docked="true"] > div,
+.t3-native-bottom-pill .t3-np-voice-dock [data-slot="voice-input-pill"] {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  --tw-ring-shadow: 0 0 #0000 !important;
 }
 
 .t3-native-bottom-pill .t3-np-voice-dock[data-voice-dock-active="false"] {
