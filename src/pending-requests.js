@@ -719,19 +719,12 @@ export function createTrialPendingAtom(
     scheduleGlobalApprovalsPublish(globalApprovalEntries);
     const metadataMap = getThreadMetadataMap();
     const projectById = buildProjectMap(projectsAtom ? get(projectsAtom) : null);
-    const liveOrchestratorsByProjectId = new Map();
-    const liveOrchestratorsByOrgRepo = new Map();
-    const liveOrchestratorsByBareNoOrg = new Map();
-    const liveShellsNewestFirst = [];
-    for (const [k, shell] of shellByKey.entries()) {
-      const isArchived = archived.has(k) || (shell.source?.archivedAt ?? null) !== null;
-      const envKnownOrConnected = known.has(shell.environmentId) || connected.has(shell.environmentId);
-      if (isArchived || !envKnownOrConnected || isShellSettled(shell)) continue;
-      liveShellsNewestFirst.push({ key: k, shell, ts: shellTimestamp(shell) });
-    }
-    liveShellsNewestFirst.sort((a, b) => b.ts - a.ts || a.key.localeCompare(b.key));
-    for (const { key: k, shell } of liveShellsNewestFirst) {
-      if (!isShellOrchestrator(shell)) continue;
+    const createProjectTargetIndex = () => ({
+      byProjectId: new Map(),
+      byOrgRepo: new Map(),
+      byBareNoOrg: new Map(),
+    });
+    const registerShellInProjectIndex = (index, shell, key) => {
       const pid = shell?.projectId ?? shell?.source?.projectId ?? null;
       const pidStr = pid !== null && pid !== undefined && String(pid) ? String(pid) : null;
       const proj = pidStr
@@ -739,26 +732,90 @@ export function createTrialPendingAtom(
           ?? projectById.get(pidStr)
           ?? null)
         : null;
-      if (proj?.isScratch === true) continue;
-      const tokens = collectShellProjectTokens(shell, projectById, metadataMap.get(k));
+      if (proj?.isScratch === true) return;
+      const tokens = collectShellProjectTokens(shell, projectById, metadataMap.get(key));
       const orgRepoTokens = [];
       const bareTokens = [];
       for (const token of tokens) {
         if (token.includes("/")) orgRepoTokens.push(token);
         else bareTokens.push(token);
       }
-      if (pidStr && !liveOrchestratorsByProjectId.has(pidStr)) {
-        liveOrchestratorsByProjectId.set(pidStr, shell);
+      if (pidStr && !index.byProjectId.has(pidStr)) {
+        index.byProjectId.set(pidStr, shell);
       }
       for (const token of orgRepoTokens) {
-        if (!liveOrchestratorsByOrgRepo.has(token)) liveOrchestratorsByOrgRepo.set(token, shell);
+        if (!index.byOrgRepo.has(token)) index.byOrgRepo.set(token, shell);
       }
-      // Only register bare repo names for orchestrators that have no org/repo identity so
-      // an OrgB/repo question can never match an OrgA/repo orchestrator.
+      // Only register bare repo names for targets that have no org/repo identity so
+      // an OrgB/repo question can never match an OrgA/repo target.
       if (orgRepoTokens.length === 0) {
         for (const token of bareTokens) {
-          if (!liveOrchestratorsByBareNoOrg.has(token)) liveOrchestratorsByBareNoOrg.set(token, shell);
+          if (!index.byBareNoOrg.has(token)) index.byBareNoOrg.set(token, shell);
         }
+      }
+    };
+    const lookupProjectIndex = (index, projectString, fallbackProjectId = null, extraTokens = null) => {
+      if (fallbackProjectId !== null && fallbackProjectId !== undefined && String(fallbackProjectId)) {
+        const pidStr = String(fallbackProjectId);
+        const byPid = index.byProjectId.get(pidStr);
+        if (byPid) return byPid;
+      }
+      const queryTokens = new Set();
+      if (typeof projectString === "string" && projectString.trim()) {
+        addProjectTokensFromString(projectString, queryTokens);
+      }
+      if (extraTokens) {
+        for (const t of extraTokens) queryTokens.add(t);
+      }
+      if (queryTokens.size > 0) {
+        const queryOrgRepos = [];
+        const queryBare = [];
+        for (const token of queryTokens) {
+          if (token.includes("/")) queryOrgRepos.push(token);
+          else queryBare.push(token);
+        }
+        // If either side has an org/repo identity, require org/repo to match.
+        // Fall back to bare repo name only when neither side has an organisation.
+        if (queryOrgRepos.length > 0) {
+          for (const token of queryOrgRepos) {
+            const match = index.byOrgRepo.get(token);
+            if (match) return match;
+          }
+          return null;
+        }
+        for (const token of queryBare) {
+          const match = index.byBareNoOrg.get(token);
+          if (match) return match;
+        }
+      }
+      return null;
+    };
+
+    const liveOrchestratorIndex = createProjectTargetIndex();
+    const settledOrchestratorIndex = createProjectTargetIndex();
+    const liveThreadIndex = createProjectTargetIndex();
+    const activeShellsNewestFirst = [];
+    for (const [k, shell] of shellByKey.entries()) {
+      const isArchived = archived.has(k) || (shell.source?.archivedAt ?? null) !== null;
+      const envKnownOrConnected = known.has(shell.environmentId) || connected.has(shell.environmentId);
+      if (isArchived || !envKnownOrConnected) continue;
+      activeShellsNewestFirst.push({
+        key: k,
+        shell,
+        settled: isShellSettled(shell),
+        ts: shellTimestamp(shell),
+      });
+    }
+    activeShellsNewestFirst.sort((a, b) => b.ts - a.ts || a.key.localeCompare(b.key));
+    for (const { key: k, shell, settled } of activeShellsNewestFirst) {
+      if (isShellOrchestrator(shell)) {
+        if (settled) {
+          registerShellInProjectIndex(settledOrchestratorIndex, shell, k);
+        } else {
+          registerShellInProjectIndex(liveOrchestratorIndex, shell, k);
+        }
+      } else if (!settled) {
+        registerShellInProjectIndex(liveThreadIndex, shell, k);
       }
     }
 
@@ -817,42 +874,13 @@ export function createTrialPendingAtom(
       return queryBare.some((token) => shellBareSet.has(token));
     };
 
-    const findLiveProjectTarget = (projectString, fallbackProjectId = null, extraTokens = null) => {
-      if (fallbackProjectId !== null && fallbackProjectId !== undefined && String(fallbackProjectId)) {
-        const pidStr = String(fallbackProjectId);
-        const byPidOrch = liveOrchestratorsByProjectId.get(pidStr);
-        if (byPidOrch) return byPidOrch;
-      }
-      const queryTokens = new Set();
-      if (typeof projectString === "string" && projectString.trim()) {
-        addProjectTokensFromString(projectString, queryTokens);
-      }
-      if (extraTokens) {
-        for (const t of extraTokens) queryTokens.add(t);
-      }
-      if (queryTokens.size > 0) {
-        const queryOrgRepos = [];
-        const queryBare = [];
-        for (const token of queryTokens) {
-          if (token.includes("/")) queryOrgRepos.push(token);
-          else queryBare.push(token);
-        }
-        // If either side has an org/repo identity, require org/repo to match.
-        // Fall back to bare repo name only when neither side has an organisation.
-        if (queryOrgRepos.length > 0) {
-          for (const token of queryOrgRepos) {
-            const orch = liveOrchestratorsByOrgRepo.get(token);
-            if (orch) return orch;
-          }
-          return null;
-        }
-        for (const token of queryBare) {
-          const orch = liveOrchestratorsByBareNoOrg.get(token);
-          if (orch) return orch;
-        }
-      }
-      return null;
-    };
+    const findLiveProjectTarget = (projectString, fallbackProjectId = null, extraTokens = null) =>
+      lookupProjectIndex(liveOrchestratorIndex, projectString, fallbackProjectId, extraTokens);
+
+    const findProjectAttentionTarget = (projectString, fallbackProjectId = null, extraTokens = null) =>
+      lookupProjectIndex(liveOrchestratorIndex, projectString, fallbackProjectId, extraTokens)
+      ?? lookupProjectIndex(settledOrchestratorIndex, projectString, fallbackProjectId, extraTokens)
+      ?? lookupProjectIndex(liveThreadIndex, projectString, fallbackProjectId, extraTokens);
 
     for (const entry of attentionEntries) {
       if (!entry || entry.state !== "needs_input") continue;
@@ -949,10 +977,11 @@ export function createTrialPendingAtom(
 
       // When a question specifies a project (e.g. "DynacomSolutions/AiSwitcher") alongside
       // an external thread such as Inbox or a thread in another project, also surface the
-      // attention badge on that project's live orchestrator row without double-counting
-      // threads that already belong to the same project (preserving subthread input toggles).
+      // attention badge on that project's sidebar row (live orchestrator -> settled unarchived
+      // orchestrator -> deterministic live thread) without double-counting threads that already
+      // belong to the same project (preserving subthread input toggles).
       if (entry.project) {
-        const projectTarget = findLiveProjectTarget(entry.project, null);
+        const projectTarget = findProjectAttentionTarget(entry.project, null);
         if (projectTarget) {
           const projRef = { environmentId: projectTarget.environmentId, threadId: projectTarget.id };
           const alreadySameProject = targetShell && targetRef

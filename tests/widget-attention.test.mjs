@@ -2779,3 +2779,225 @@ test("mo-rks9me: open Momento questions with project and external/Inbox thread b
 
   pendingAtom.dispose?.();
 });
+
+test("mo-rks9me R1: multiple projects on the same thread (Inbox) preserve distinct project badges in both orders and replace/patch modes, plus targeted clear and orchestrator fallbacks", () => {
+  const atoms = new Map();
+  const makeAtom = (initial) => (typeof initial === "function" ? { read: initial } : { value: initial });
+  const get = (atom) => (atom.read ? atom.read(get) : atoms.has(atom) ? atoms.get(atom) : atom.value);
+  const registry = { set(atom, value) { atoms.set(atom, value); } };
+
+  const projects = [
+    {
+      id: "proj-inbox",
+      environmentId: "hq0",
+      name: "Inbox",
+      workspaceRoot: "/home/Storage/Projects/repositories/.worktrees/Inbox",
+    },
+    {
+      id: "proj-aiswitcher",
+      environmentId: "hq0",
+      name: "AiSwitcher",
+      workspaceRoot: "/home/Storage/Projects/repositories/DynacomSolutions/AiSwitcher",
+    },
+    {
+      id: "proj-t3cf",
+      environmentId: "hq0",
+      name: "t3-infinity",
+      workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-custom-frontend",
+    },
+    {
+      id: "proj-ergon",
+      environmentId: "hq0",
+      name: "Ergon",
+      workspaceRoot: "/home/Storage/Projects/repositories/DynacomSolutions/Ergon",
+    },
+    {
+      id: "proj-waltai",
+      environmentId: "hq0",
+      name: "WaltAi",
+      workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/WaltAi",
+    },
+  ];
+
+  const inboxThread = {
+    environmentId: "hq0",
+    id: "mcp:launch:inbox-main",
+    title: "Inbox",
+    projectId: "proj-inbox",
+    settledOverride: null,
+    updatedAt: "2026-12-27T03:00:00Z",
+    source: { archivedAt: null },
+  };
+  const aiswitcherOrch = {
+    environmentId: "hq0",
+    id: "mcp:launch:aiswitcher-orch",
+    title: "AiSwitcher Orchestrator",
+    projectId: "proj-aiswitcher",
+    settledOverride: null,
+    updatedAt: "2026-12-27T03:10:00Z",
+    source: { archivedAt: null },
+  };
+  const t3cfOrch = {
+    environmentId: "hq0",
+    id: "mcp:launch:t3cf-orch",
+    title: "t3-custom-frontend Orchestrator",
+    projectId: "proj-t3cf",
+    settledOverride: null,
+    updatedAt: "2026-12-27T03:12:00Z",
+    source: { archivedAt: null },
+  };
+  const ergonSettledOrch = {
+    environmentId: "hq0",
+    id: "mcp:launch:ergon-orch",
+    title: "Ergon Orchestrator",
+    projectId: "proj-ergon",
+    settledOverride: "settled",
+    updatedAt: "2026-12-27T03:05:00Z",
+    source: { archivedAt: null, settledOverride: "settled" },
+  };
+  const waltLiveWorker = {
+    environmentId: "hq0",
+    id: "mcp:launch:walt-worker",
+    title: "WaltAi build worker",
+    projectId: "proj-waltai",
+    settledOverride: null,
+    updatedAt: "2026-12-27T03:06:00Z",
+    source: { archivedAt: null },
+  };
+
+  const shellsAtom = makeAtom([inboxThread, aiswitcherOrch, t3cfOrch, ergonSettledOrch, waltLiveWorker]);
+  const connectedAtom = makeAtom(["hq0"]);
+  const knownAtom = makeAtom(["hq0"]);
+  const projectsAtom = makeAtom(projects);
+  const detailAtom = () => makeAtom(null);
+  const store = createWidgetAttentionStore({ storage: null });
+
+  const pendingAtom = createTrialPendingAtom(
+    makeAtom,
+    registry,
+    shellsAtom,
+    connectedAtom,
+    detailAtom,
+    knownAtom,
+    store,
+    projectsAtom,
+  );
+
+  const itemAis = {
+    environmentId: "hq0",
+    threadId: inboxThread.id,
+    project: "DynacomSolutions/AiSwitcher",
+    state: "needs_input",
+    count: 3,
+    label: "AIS Console audit follow-ups",
+  };
+  const itemT3 = {
+    environmentId: "hq0",
+    threadId: inboxThread.id,
+    project: "ThomasMcFarlane/t3-custom-frontend",
+    state: "needs_input",
+    count: 2,
+    label: "Stop T3 Desktop force-reloading",
+  };
+
+  // Replace mode: order A then B
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [itemAis, itemT3],
+  });
+  let pending = get(pendingAtom);
+  assert.equal(pending.find((r) => r.threadKey === `hq0:${aiswitcherOrch.id}`)?.count, 3);
+  assert.equal(pending.find((r) => r.threadKey === `hq0:${t3cfOrch.id}`)?.count, 2);
+  assert.equal(pending.find((r) => r.threadKey === `hq0:${inboxThread.id}`)?.count, 5);
+
+  // Replace mode: reverse order B then A
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [itemT3, itemAis],
+  });
+  pending = get(pendingAtom);
+  assert.equal(pending.find((r) => r.threadKey === `hq0:${aiswitcherOrch.id}`)?.count, 3);
+  assert.equal(pending.find((r) => r.threadKey === `hq0:${t3cfOrch.id}`)?.count, 2);
+  assert.equal(pending.find((r) => r.threadKey === `hq0:${inboxThread.id}`)?.count, 5);
+
+  // Patch mode: clearing one project on Inbox must NOT remove the other project's entry
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "patch",
+    items: [
+      {
+        environmentId: "hq0",
+        threadId: inboxThread.id,
+        project: "DynacomSolutions/AiSwitcher",
+        state: "none",
+      },
+    ],
+  });
+  pending = get(pendingAtom);
+  assert.equal(pending.some((r) => r.threadKey === `hq0:${aiswitcherOrch.id}`), false, "cleared project badge removed");
+  assert.equal(pending.find((r) => r.threadKey === `hq0:${t3cfOrch.id}`)?.count, 2, "other project badge preserved");
+  assert.equal(pending.find((r) => r.threadKey === `hq0:${inboxThread.id}`)?.count, 2, "Inbox count reflects remaining project");
+
+  // Patch mode: adding AiSwitcher back alongside t3-custom-frontend
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "patch",
+    items: [itemAis],
+  });
+  pending = get(pendingAtom);
+  assert.equal(pending.find((r) => r.threadKey === `hq0:${aiswitcherOrch.id}`)?.count, 3);
+  assert.equal(pending.find((r) => r.threadKey === `hq0:${t3cfOrch.id}`)?.count, 2);
+  assert.equal(pending.find((r) => r.threadKey === `hq0:${inboxThread.id}`)?.count, 5);
+
+  // Patch mode: clearing whole thread without project clears all projects on that thread
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "patch",
+    items: [
+      {
+        environmentId: "hq0",
+        threadId: inboxThread.id,
+        state: "none",
+      },
+    ],
+  });
+  pending = get(pendingAtom);
+  assert.equal(pending.length, 0);
+
+  // Fallback when project has NO live orchestrator:
+  // 1) Settled unarchived orchestrator (Ergon)
+  // 2) Deterministic live worker thread (WaltAi, no orchestrator at all)
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        threadId: "Inbox",
+        project: "DynacomSolutions/Ergon",
+        state: "needs_input",
+        count: 1,
+        label: "Ergon question",
+      },
+      {
+        threadId: "Inbox",
+        project: "ThomasMcFarlane/WaltAi",
+        state: "needs_input",
+        count: 2,
+        label: "WaltAi question",
+      },
+    ],
+  });
+  pending = get(pendingAtom);
+  assert.equal(pending.find((r) => r.threadKey === `hq0:${ergonSettledOrch.id}`)?.count, 1, "falls back to settled unarchived orchestrator");
+  assert.equal(pending.find((r) => r.threadKey === `hq0:${waltLiveWorker.id}`)?.count, 2, "falls back to live thread when no orchestrator exists");
+
+  pendingAtom.dispose?.();
+});
