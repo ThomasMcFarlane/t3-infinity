@@ -2199,22 +2199,23 @@ console.log("ok");
 
         # Both 0.1.17 (In/Ee/C/bY/_Y) and 0.1.19 (Bn/Te/S/tK/QG) wire dual icons via native _Y/QG + icon-only labels + native status slot marker
         self.assertIn(
-            'In=N?(0,Q.jsx)(nY,{}):(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):Ee?(0,Q.jsx)(bY,{topStatus:e.trialRowIcon===null&&(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null}:Ee,status:we,thread:C}):null',
+            'In=N?(0,Q.jsx)(nY,{}):(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):Ee?(0,Q.jsx)(bY,{topStatus:(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null,tooltip:Ee.label}:Ee,status:we,thread:C}):null',
             build_assets,
         )
         self.assertIn(
-            'Bn=N?(0,Q.jsx)(SG,{}):(Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):Te?(0,Q.jsx)(tK,{topStatus:e.trialRowIcon===null&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)?{...Te,label:null}:Te,status:Ce,thread:S}):null',
+            'Bn=N?(0,Q.jsx)(SG,{}):(Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):Te?(0,Q.jsx)(tK,{topStatus:(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)?{...Te,label:null,tooltip:Te.label}:Te,status:Ce,thread:S}):null',
             build_assets,
         )
         self.assertIn(
-            'r||e.trialRowIcon===null?null:Ee.label',
+            'r||e.trialRowIcon===null||Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`?null:Ee.label',
             build_assets,
         )
         self.assertIn(
-            'r||e.trialRowIcon===null?null:Te.label',
+            'r||e.trialRowIcon===null||Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`?null:Te.label',
             build_assets,
         )
         self.assertEqual(build_assets.count('"data-t3-native-status-slot":`true`'), 2)
+        self.assertEqual(build_assets.count('title:n.tooltip||void 0,"aria-label":n.tooltip||void 0'), 2)
         # Ensure 0.1.17 li patch uses ...Vt,...gr (not 0.1.19's ...Ut,...Er)
         self.assertIn("...Vt,...gr,className:yr,style:xr,children:Vr", build_assets)
 
@@ -2246,36 +2247,48 @@ const QG = _Y;
 
 function eval0117Card(e, C, Ee) {
   const N = false, we = "waiting";
-  return N?(0,Q.jsx)(nY,{}):(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):Ee?(0,Q.jsx)(bY,{topStatus:e.trialRowIcon===null&&(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null}:Ee,status:we,thread:C}):null;
+  return N?(0,Q.jsx)(nY,{}):(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):Ee?(0,Q.jsx)(bY,{topStatus:(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null,tooltip:Ee.label}:Ee,status:we,thread:C}):null;
 }
 
-function eval0119Slim(e, S, Te) {
-  const o = false, De = true, r = false;
-  return (Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):(o||De||(e.trialRowIcon===null&&Te&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)))&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),children:[(0,Q.jsx)(QG,{icon:Te.icon}),r||e.trialRowIcon===null?null:Te.label]}):null;
+function eval0119Slim(e, S, Te, { o = false, De = false, r = false } = {}) {
+  return (Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):(o||De||(Te&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)))&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),title:Te.label||void 0,"aria-label":Te.label||void 0,children:[(0,Q.jsx)(QG,{icon:Te.icon}),r||e.trialRowIcon===null||Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`?null:Te.label]}):null;
 }
 
 const apprStatus = { icon: "approval", label: "Approval", className: "text-warning-foreground" };
 const inputStatus = { icon: "input", label: "Input", className: "text-indigo-600 dark:text-indigo-300" };
+const workingStatus = { icon: "working", label: "Working", className: "text-info-foreground" };
 
-// (a) Ordinary thread: approval-only -> native approval badge (not dual)
+// (a) Ordinary thread: approval-only -> icon-only native approval badge with tooltip in both card and slim (even when o=false, De=false)
 const ordApprCard = eval0117Card({ trialNeedsApproval: true, trialNeedsInput: false }, { hasPendingApprovals: true, hasPendingUserInput: false }, apprStatus);
 assert.equal(ordApprCard.type, bY);
 assert.equal(ordApprCard.props.topStatus.icon, "approval");
-assert.equal(ordApprCard.props.topStatus.label, "Approval");
+assert.equal(ordApprCard.props.topStatus.label, null);
+assert.equal(ordApprCard.props.topStatus.tooltip, "Approval");
 
 const ordApprSlim = eval0119Slim({ trialNeedsApproval: true, trialNeedsInput: false }, { hasPendingApprovals: true, hasPendingUserInput: false }, apprStatus);
 assert.equal(ordApprSlim.props.children[0].props.icon, "approval");
-assert.equal(ordApprSlim.props.children[1], "Approval");
+assert.equal(ordApprSlim.props.children[1], null);
+assert.equal(ordApprSlim.props.title, "Approval");
+assert.equal(ordApprSlim.props["aria-label"], "Approval");
 
-// (b) Ordinary thread: input-only -> native input badge (not dual)
+// (b) Ordinary thread: input-only -> icon-only native input badge with tooltip in both card and slim (even when o=false, De=false)
 const ordInputCard = eval0117Card({ trialNeedsApproval: false, trialNeedsInput: true }, { hasPendingApprovals: false, hasPendingUserInput: true }, inputStatus);
 assert.equal(ordInputCard.type, bY);
 assert.equal(ordInputCard.props.topStatus.icon, "input");
-assert.equal(ordInputCard.props.topStatus.label, "Input");
+assert.equal(ordInputCard.props.topStatus.label, null);
+assert.equal(ordInputCard.props.topStatus.tooltip, "Input");
 
 const ordInputSlim = eval0119Slim({ trialNeedsApproval: false, trialNeedsInput: true }, { hasPendingApprovals: false, hasPendingUserInput: true }, inputStatus);
 assert.equal(ordInputSlim.props.children[0].props.icon, "input");
-assert.equal(ordInputSlim.props.children[1], "Input");
+assert.equal(ordInputSlim.props.children[1], null);
+assert.equal(ordInputSlim.props.title, "Input");
+assert.equal(ordInputSlim.props["aria-label"], "Input");
+
+// Non-attention status (e.g. Working) keeps its label on top-level rows
+const ordWorkingCard = eval0117Card({ trialNeedsApproval: false, trialNeedsInput: false }, { hasPendingApprovals: false, hasPendingUserInput: false }, workingStatus);
+assert.equal(ordWorkingCard.props.topStatus.label, "Working");
+const ordWorkingSlim = eval0119Slim({ trialNeedsApproval: false, trialNeedsInput: false }, { hasPendingApprovals: false, hasPendingUserInput: false }, workingStatus, { o: true });
+assert.equal(ordWorkingSlim.props.children[1], "Working");
 
 // (c) Ordinary thread: BOTH approval + input -> stacked dual native icons (_Y / QG) in both card and slim
 const ordBothCard = eval0117Card({ trialNeedsApproval: true, trialNeedsInput: true }, { hasPendingApprovals: true, hasPendingUserInput: true }, apprStatus);
