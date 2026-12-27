@@ -366,7 +366,10 @@ export function detectTranscriptCard(rawText, options = {}) {
 
   const decisionFieldMatch = DECISION_FIELD_RE.exec(combined);
   const statusFieldMatch = STATUS_FIELD_RE.exec(combined);
-  const statusText = explicitStatus ?? decisionFieldMatch?.[1] ?? jsonMeta?.status ?? (
+  const knownExplicitStatus = explicitStatus && Object.prototype.hasOwnProperty.call(STATUS_MAP, explicitStatus.toLowerCase())
+    ? explicitStatus
+    : null;
+  const inferredStatus = decisionFieldMatch?.[1] ?? jsonMeta?.status ?? (
     APPROVED_EVENT_RE.test(combined)
       ? "approved"
       : DECLINED_EVENT_RE.test(combined)
@@ -378,9 +381,18 @@ export function detectTranscriptCard(rawText, options = {}) {
             : statusFieldMatch?.[1] ?? (
               ANSWERED_EVENT_RE.test(combined)
                 ? "answered"
-                : "open"
+                : null
             )
   );
+  const explicitLabel = knownExplicitStatus ? normaliseStatusLabel(knownExplicitStatus, "Open") : null;
+  const inferredLabel = inferredStatus ? normaliseStatusLabel(inferredStatus, "Open") : null;
+  const statusText = (
+    knownExplicitStatus && (
+      TERMINAL_STATUS_LABELS.has(explicitLabel) || !inferredLabel || !TERMINAL_STATUS_LABELS.has(inferredLabel)
+    )
+  )
+    ? knownExplicitStatus
+    : (inferredStatus ?? "open");
   const status = normaliseStatusLabel(statusText, "Open");
   const entryKey = kind === "approval" && id
     ? (id.startsWith("host:") || id.startsWith("momento:") ? id : (id.startsWith("moq-") || id.startsWith("moa-") ? `momento:${id}` : `host:${id}`))
@@ -1433,6 +1445,35 @@ const FIBER_PRIORITY_KEYS = [
   "approval",
 ];
 
+const FIBER_RESULT_KEYS = [
+  "result",
+  "output",
+  "data",
+  "structuredContent",
+  "structured_content",
+  "content",
+];
+
+function mergeFiberStatus(out, rawStatus) {
+  const st = normaliseKeyPart(rawStatus);
+  if (!st) return;
+  const key = st.toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(STATUS_MAP, key)) return;
+  const nextLabel = STATUS_MAP[key];
+  if (!out.status) {
+    out.status = st;
+    return;
+  }
+  const curLabel = normaliseStatusLabel(out.status, "");
+  if (!TERMINAL_STATUS_LABELS.has(curLabel) && TERMINAL_STATUS_LABELS.has(nextLabel)) {
+    out.status = st;
+  }
+}
+
+function hasTerminalFiberStatus(out) {
+  return Boolean(out.status && TERMINAL_STATUS_LABELS.has(normaliseStatusLabel(out.status, "")));
+}
+
 function inspectFiberStringForIdAndStatus(str, out) {
   if (typeof str !== "string" || str.length === 0 || str.length > 20_000) return;
   if (str.includes("{")) {
@@ -1441,16 +1482,108 @@ function inspectFiberStringForIdAndStatus(str, out) {
       if (!out.id && jsonMeta.id && isVerifiedMomentoOrApprovalId(jsonMeta.id)) {
         out.id = jsonMeta.id;
       }
-      if (!out.status && jsonMeta.status) {
-        out.status = jsonMeta.status;
+      if (jsonMeta.isApproval) out.isApproval = true;
+      if (jsonMeta.status) {
+        mergeFiberStatus(out, jsonMeta.status);
       }
     }
   }
+  const decMatch = DECISION_FIELD_RE.exec(str);
+  if (decMatch?.[1]) mergeFiberStatus(out, decMatch[1]);
+  const stMatch = STATUS_FIELD_RE.exec(str);
+  if (stMatch?.[1]) mergeFiberStatus(out, stMatch[1]);
   if (!out.id) {
     const qm = QUESTION_ID_RE.exec(str);
     const am = APPROVAL_ID_RE.exec(str);
     const fm = REQUEST_ID_FIELD_RE.exec(str);
     out.id = am?.[1] ?? qm?.[1] ?? (fm?.[1] && isVerifiedMomentoOrApprovalId(fm[1]) ? fm[1] : null);
+  }
+}
+
+function inspectEligibleToolResult(val, depth, seen, out) {
+  if (val == null || depth > 5 || out.isToolDiscovery) return;
+  if (typeof val === "string") {
+    inspectFiberStringForIdAndStatus(val, out);
+    return;
+  }
+  if (typeof val !== "object") return;
+  if (seen.has(val)) return;
+  if (val.nodeType || typeof val.getAttribute === "function" || val === globalThis.window || val === globalThis.document) {
+    return;
+  }
+  seen.add(val);
+
+  if (Array.isArray(val)) {
+    // Allow MCP content-block arrays like [{ type: "text", text: "{\"question_id\":...}" }]
+    // without ever scanning arbitrary list_files/list_events/items arrays.
+    if (val.length > 0 && val.length <= 4 && val.every((item) => item && typeof item === "object" && !Array.isArray(item) && typeof item.text === "string")) {
+      for (const block of val) {
+        inspectFiberStringForIdAndStatus(block.text, out);
+      }
+    }
+    return;
+  }
+
+  if (isToolSchemaDescriptor(val)) return;
+  const directToolName = normaliseKeyPart(val.tool_name ?? val.toolName ?? val.tool);
+  if (directToolName && !isCardEligibleToolName(directToolName)) {
+    out.isToolDiscovery = true;
+    return;
+  }
+
+  // Never recurse into list/collection payloads from non-card tools even if unnamed.
+  for (const listKey of ["files", "events", "items", "entries", "tools", "toolCalls", "rows", "workEntries", "matches", "records"]) {
+    if (Array.isArray(val[listKey])) return;
+  }
+
+  const explicitFieldId = normaliseKeyPart(
+    val.question_id
+    ?? val.questionId
+    ?? val.approval_id
+    ?? val.approvalId,
+  );
+  const requestFieldId = normaliseKeyPart(val.request_id ?? val.requestId);
+  if (!out.id && explicitFieldId && isVerifiedMomentoOrApprovalId(explicitFieldId)) {
+    out.id = explicitFieldId;
+  } else if (!out.id && requestFieldId && isVerifiedMomentoOrApprovalId(requestFieldId)) {
+    out.id = requestFieldId;
+  } else if (!out.id && typeof val.id === "string") {
+    const trimmedId = val.id.trim();
+    if (QUESTION_ID_RE.test(trimmedId) || APPROVAL_ID_RE.test(trimmedId)) {
+      out.id = trimmedId;
+    }
+  }
+
+  const rawKind = String(
+    val.kind
+    ?? val.type
+    ?? val.category
+    ?? val.request_kind
+    ?? val.requestKind
+    ?? "",
+  ).trim().toLowerCase();
+  if (
+    rawKind === "approval"
+    || rawKind === "secret_request"
+    || rawKind === "approval_request"
+    || val.is_approval === true
+    || val.isApproval === true
+    || (val.approval != null && typeof val.approval === "object")
+    || val.approval_spec != null
+    || val.approvalSpec != null
+  ) {
+    out.isApproval = true;
+  }
+
+  mergeFiberStatus(out, val.decision);
+  mergeFiberStatus(out, val.status);
+  mergeFiberStatus(out, val.state);
+
+  for (const key of ["question", "approval", "result", "output", "data", "structuredContent", "structured_content", "content", "text"]) {
+    if (Object.prototype.hasOwnProperty.call(val, key)) {
+      inspectEligibleToolResult(val[key], depth + 1, seen, out);
+      if (out.isToolDiscovery) return;
+    }
   }
 }
 
@@ -1471,9 +1604,13 @@ function inspectFiberValue(val, depth, seen, out) {
             out.toolName = jsonMeta.toolName;
           }
         }
-        if (!out.status && jsonMeta.status) out.status = jsonMeta.status;
+        if (jsonMeta.status) mergeFiberStatus(out, jsonMeta.status);
       }
     }
+    const decMatch = DECISION_FIELD_RE.exec(val);
+    if (decMatch?.[1]) mergeFiberStatus(out, decMatch[1]);
+    const stMatch = STATUS_FIELD_RE.exec(val);
+    if (stMatch?.[1]) mergeFiberStatus(out, stMatch[1]);
     if (!out.id) {
       const qm = QUESTION_ID_RE.exec(val);
       const am = APPROVAL_ID_RE.exec(val);
@@ -1564,30 +1701,30 @@ function inspectFiberValue(val, depth, seen, out) {
     out.isApproval = true;
   }
 
-  if (!out.status) {
-    const st = normaliseKeyPart(val.decision ?? val.status ?? val.state);
-    if (st) out.status = st;
-  }
-
-  // Extract verified ID / status from a direct string output/result on the tool object
-  // itself, without ever recursing into nested objects/arrays inside tool payloads.
-  if (typeof val.output === "string") {
-    inspectFiberStringForIdAndStatus(val.output, out);
-  }
-  if (typeof val.result === "string") {
-    inspectFiberStringForIdAndStatus(val.result, out);
-  }
-
-  if (out.id && out.status && out.toolName) return;
+  mergeFiberStatus(out, val.decision);
+  mergeFiberStatus(out, val.status);
+  mergeFiberStatus(out, val.state);
 
   const visitedKeys = new Set();
   for (const key of FIBER_PRIORITY_KEYS) {
     if (Object.prototype.hasOwnProperty.call(val, key)) {
       visitedKeys.add(key);
       inspectFiberValue(val[key], depth + 1, seen, out);
-      if (out.isToolDiscovery || (out.id && out.status && out.toolName)) return;
+      if (out.isToolDiscovery) return;
     }
   }
+
+  // Inspect genuine tool result/output/data/content fields AFTER priority keys
+  // (so non-eligible tool names in `tool`/`toolCall`/`item` already aborted above).
+  for (const key of FIBER_RESULT_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(val, key)) {
+      visitedKeys.add(key);
+      inspectEligibleToolResult(val[key], depth + 1, seen, out);
+      if (out.isToolDiscovery) return;
+    }
+  }
+
+  if (out.id && hasTerminalFiberStatus(out) && out.toolName) return;
 
   let scanned = 0;
   for (const key of Object.keys(val)) {
@@ -1597,7 +1734,7 @@ function inspectFiberValue(val, depth, seen, out) {
     const childVal = val[key];
     if (typeof childVal === "function") continue;
     inspectFiberValue(childVal, depth + 1, seen, out);
-    if (out.isToolDiscovery || (out.id && out.status && out.toolName)) return;
+    if (out.isToolDiscovery || (out.id && hasTerminalFiberStatus(out) && out.toolName)) return;
   }
 }
 

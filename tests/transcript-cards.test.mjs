@@ -2528,3 +2528,105 @@ test("mo-v9mt61 R6 #3: answered/resolved/closed/expired question cards are non-o
   assert.equal(opened[0].kind, "question");
   assert.equal(opened[0].id, "moq-still-open");
 });
+
+test("mo-v9mt61 R7 #1 & #2: genuine structured tool results preserve IDs and terminal request status beats outer tool lifecycle status", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 1. Genuine ask_user_question with structured object result + outer lifecycle status="completed"
+  const qRow = doc.createElement("div");
+  qRow.setAttribute("data-timeline-row-id", "row-r7-q-open");
+  const qBtn = doc.createElement("button");
+  qBtn.setAttribute("aria-expanded", "false");
+  qBtn.textContent = "momento__ask_user_question · Choose deployment plan";
+  qBtn.__reactProps$test = {
+    item: {
+      toolName: "momento__ask_user_question",
+      status: "completed",
+      result: { question_id: "moq-plans02", status: "open" },
+    },
+  };
+  qRow.appendChild(qBtn);
+  root.appendChild(qRow);
+
+  // 2. Genuine secret_request with structured object output + outer status="completed"
+  const sRow = doc.createElement("div");
+  sRow.setAttribute("data-timeline-row-id", "row-r7-secret-open");
+  const sBtn = doc.createElement("button");
+  sBtn.setAttribute("aria-expanded", "false");
+  sBtn.textContent = "secret_request · AWS_TOKEN";
+  sBtn.__reactProps$test = {
+    toolCall: {
+      name: "secret_request",
+      status: "completed",
+      output: { approval_id: "apr-sec01", status: "open" },
+    },
+  };
+  sRow.appendChild(sBtn);
+  root.appendChild(sRow);
+
+  // 3. Genuine request_approval with MCP content-block array result + outer status="completed" and inner status="expired"
+  const aRow = doc.createElement("div");
+  aRow.setAttribute("data-timeline-row-id", "row-r7-approval-expired");
+  const aBtn = doc.createElement("button");
+  aBtn.setAttribute("aria-expanded", "false");
+  aBtn.textContent = "request_approval · Production deploy";
+  aBtn.__reactProps$test = {
+    toolCall: {
+      name: "momento__request_approval",
+      status: "completed",
+      result: {
+        content: [{ type: "text", text: JSON.stringify({ approval_id: "apr-exp09", status: "expired" }) }],
+      },
+    },
+  };
+  aRow.appendChild(aBtn);
+  root.appendChild(aRow);
+
+  // 4. Answered question with outer lifecycle status="completed" and serialised inner status="answered"
+  const ansRow = doc.createElement("div");
+  ansRow.setAttribute("data-timeline-row-id", "row-r7-q-answered");
+  const ansBtn = doc.createElement("button");
+  ansBtn.setAttribute("aria-expanded", "false");
+  ansBtn.textContent = "momento__ask_user_question · Pick region";
+  ansBtn.__reactProps$test = {
+    item: {
+      toolName: "momento__ask_user_question",
+      status: "completed",
+      output: JSON.stringify({ question_id: "moq-closed10", status: "answered" }),
+    },
+  };
+  ansRow.appendChild(ansBtn);
+  root.appendChild(ansRow);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r7" });
+  assert.equal(count, 4);
+
+  const qCard = qRow.querySelector("[data-t3-transcript-card]");
+  assert.ok(qCard, "expected question card");
+  assert.equal(qCard.getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(qCard.getAttribute("data-t3-card-id"), "moq-plans02");
+  assert.equal(qCard.getAttribute("data-t3-card-status"), "Open");
+  assert.equal(qCard.getAttribute("data-t3-card-openable"), "true");
+
+  const sCard = sRow.querySelector("[data-t3-transcript-card]");
+  assert.ok(sCard, "expected secret_request approval card");
+  assert.equal(sCard.getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(sCard.getAttribute("data-t3-card-id"), "apr-sec01");
+  assert.equal(sCard.getAttribute("data-t3-card-status"), "Open");
+  assert.equal(sCard.getAttribute("data-t3-card-openable"), "true");
+
+  const aCard = aRow.querySelector("[data-t3-transcript-card]");
+  assert.ok(aCard, "expected expired approval card");
+  assert.equal(aCard.getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(aCard.getAttribute("data-t3-card-id"), "apr-exp09");
+  assert.equal(aCard.getAttribute("data-t3-card-status"), "Expired");
+  assert.equal(aCard.getAttribute("data-t3-card-openable"), "false");
+
+  const ansCard = ansRow.querySelector("[data-t3-transcript-card]");
+  assert.ok(ansCard, "expected answered question card");
+  assert.equal(ansCard.getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(ansCard.getAttribute("data-t3-card-id"), "moq-closed10");
+  assert.equal(ansCard.getAttribute("data-t3-card-status"), "Answered");
+  assert.equal(ansCard.getAttribute("data-t3-card-openable"), "false");
+});
