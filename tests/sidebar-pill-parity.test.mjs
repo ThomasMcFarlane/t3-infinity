@@ -3361,3 +3361,311 @@ test("mo-8dwwz6 R6 #5: project reconciliation clearing either env-scoped or envl
   // Direction B: clear envless (null), keep env-scoped (hq0).
   await runDirection(qEnv, "hq0", "clear envless -> keep env-scoped");
 });
+
+test("mo-8dwwz6 R7 #1: settled remote child approval rolled up onto local orchestrator stays in parity across repeated refreshes and clears cleanly", async () => {
+  clearSharedMomentoApiClients();
+  const projects = [
+    {
+      id: "proj-t3-hq0",
+      environmentId: "hq0",
+      title: "t3-infinity",
+      workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity",
+      repositoryIdentity: { owner: "ThomasMcFarlane", name: "t3-infinity" },
+    },
+    {
+      id: "proj-t3-hq1",
+      environmentId: "hq1",
+      title: "t3-infinity",
+      workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity",
+      repositoryIdentity: { owner: "ThomasMcFarlane", name: "t3-infinity" },
+    },
+  ];
+  const shells = [
+    {
+      id: "orch-hq0",
+      environmentId: "hq0",
+      projectId: "proj-t3-hq0",
+      title: "Orchestrator",
+      archivedAt: null,
+      settledAt: null,
+    },
+    {
+      id: "child-hq1",
+      environmentId: "hq1",
+      projectId: "proj-t3-hq1",
+      title: "Remote Worker",
+      archivedAt: null,
+      settledOverride: "settled",
+      delegatedBy: "hq0:orch-hq0",
+    },
+  ];
+
+  // Test both with project set and with project: null (pure approval thread rollup).
+  for (const projectValue of ["ThomasMcFarlane/t3-infinity", null]) {
+    const label = projectValue ? "with project" : "project=null";
+    const attentionStore = createWidgetAttentionStore();
+    const approvalQuestion = {
+      id: "q-r7-remote-approval",
+      kind: "approval",
+      status: "open",
+      project: projectValue,
+      title: "Approve remote child deploy",
+      prompt: "Proceed with rollout?",
+      thread_key: "hq1:child-hq1",
+      approval: {
+        id: "ap-r7-1",
+        status: "pending",
+        subject: { thread: "hq1:child-hq1" },
+      },
+      options: [{ id: "yes", label: "Approve" }],
+    };
+
+    attentionStore.applyMessage("momento-dock", {
+      protocol: "t3.widget.v1",
+      type: "t3:widget_attention",
+      mode: "replace",
+      items: [
+        {
+          chatKey: "hq1:child-hq1",
+          threadId: "child-hq1",
+          environmentId: "hq1",
+          project: projectValue,
+          state: "needs_input",
+          count: 1,
+          label: approvalQuestion.title,
+        },
+      ],
+    });
+
+    const harness = makePendingHarness({ shells, projects, attentionStore });
+    const initialPending = harness.readPending();
+    assert.equal(initialPending.length, 1, `${label}: sidebar rolls up settled remote child onto local orchestrator`);
+    assert.equal(initialPending[0].ref.environmentId, "hq0", `${label}: rolled up to local hq0`);
+    assert.equal(initialPending[0].ref.threadId, "orch-hq0", `${label}: rolled up to orch-hq0`);
+    const routed = attentionStore.getRoutedTargetsForChat("hq0:orch-hq0");
+    assert.equal(routed.length, 1, `${label}: routed target recorded for hq0:orch-hq0`);
+    assert.equal(routed[0].chatKey, "hq1:child-hq1", `${label}: routed target preserves scoped chatKey`);
+
+    let openQuestions = [approvalQuestion];
+    let refreshCb = null;
+    const queriedThreadKeys = [];
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: {
+          async listIssues() { return []; },
+          async listQuestions() {
+            const list = [...openQuestions];
+            Object.defineProperty(list, "__fetchMeta", {
+              value: Object.freeze({
+                complete: true,
+                globalComplete: true,
+                directComplete: true,
+                truncated: false,
+                failedCount: 0,
+                completedProjects: new Set(["thomasmcfarlane/t3-infinity"]),
+              }),
+              enumerable: false,
+              configurable: true,
+            });
+            return list;
+          },
+          async listQuestionsForThread({ chatKey, threadId, routedTargets = [] }) {
+            queriedThreadKeys.push({ chatKey, threadId, routedCount: routedTargets.length });
+            return this.listQuestions();
+          },
+          startLiveUpdates({ onRefresh }) {
+            refreshCb = onRefresh;
+            return () => {};
+          },
+        },
+        attentionStore,
+        context: {
+          chatKey: "hq0:orch-hq0",
+          threadId: "orch-hq0",
+          environmentId: "hq0",
+          projectKey: "ThomasMcFarlane/t3-infinity",
+          scope: "thread",
+        },
+        initialQuestions: [approvalQuestion],
+        initialIssues: [],
+        disableLiveUpdates: false,
+        initialExpanded: false,
+      });
+      host.flush();
+      return tree;
+    };
+
+    // Initial render + two repeated open refreshes: pill and sidebar stay in parity.
+    const t0 = render();
+    assert.ok(findOne(t0, (n) => n.props?.["aria-label"] === "1 needs approval"), `${label}: initial pill shows 1 approval`);
+    assert.equal(harness.readPending().length, 1, `${label}: initial sidebar shows 1`);
+
+    for (let i = 1; i <= 2; i += 1) {
+      refreshCb?.();
+      await new Promise((r) => setTimeout(r, 25));
+      const tRefresh = render();
+      assert.ok(findOne(tRefresh, (n) => n.props?.["aria-label"] === "1 needs approval"), `${label}: refresh #${i} pill still shows 1 approval`);
+      assert.equal(harness.readPending().length, 1, `${label}: refresh #${i} sidebar still shows 1`);
+    }
+    assert.ok(queriedThreadKeys.some((q) => q.routedCount === 1), `${label}: listQuestionsForThread received routedTargets`);
+
+    // Refresh #3: approval is settled/closed -> BOTH pill and sidebar clear to 0 (no orphaned badge).
+    openQuestions = [];
+    refreshCb?.();
+    await new Promise((r) => setTimeout(r, 30));
+    const tCleared = render();
+    assert.equal(
+      findOne(tCleared, (n) => String(n.props?.["aria-label"] ?? "").includes("needs approval")),
+      null,
+      `${label}: pill clears after approval settles`,
+    );
+    assert.equal(attentionStore.getSnapshot().length, 0, `${label}: attentionStore evicts settled remote child entry`);
+    assert.equal(harness.readPending().length, 0, `${label}: sidebar badge clears with zero orphan`);
+
+    host.cleanup();
+    harness.dispose();
+  }
+});
+
+test("mo-8dwwz6 R7 #2: mixed-key cancellation evicts both pill item and sidebar attention entry while sparing foreign env", async () => {
+  clearSharedMomentoApiClients();
+  const projects = [
+    {
+      id: "proj-t3-hq0",
+      environmentId: "hq0",
+      title: "t3-infinity",
+      workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity",
+      repositoryIdentity: { owner: "ThomasMcFarlane", name: "t3-infinity" },
+    },
+    {
+      id: "proj-t3-hq1",
+      environmentId: "hq1",
+      title: "t3-infinity",
+      workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity",
+      repositoryIdentity: { owner: "ThomasMcFarlane", name: "t3-infinity" },
+    },
+  ];
+  const shells = [
+    { id: "worker-mix", environmentId: "hq0", projectId: "proj-t3-hq0", title: "Worker hq0", archivedAt: null, settledAt: null },
+    { id: "worker-mix", environmentId: "hq1", projectId: "proj-t3-hq1", title: "Worker hq1", archivedAt: null, settledAt: null },
+  ];
+
+  // Store holds bare key (no chatKey/env) for local worker plus scoped foreign hq1 worker.
+  const attentionStore = createWidgetAttentionStore();
+  attentionStore.applyMessage("momento-dock", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        threadId: "worker-mix",
+        project: "ThomasMcFarlane/t3-infinity",
+        state: "needs_input",
+        count: 1,
+        label: "Local worker question",
+      },
+      {
+        chatKey: "hq1:worker-mix",
+        threadId: "worker-mix",
+        environmentId: "hq1",
+        project: "ThomasMcFarlane/t3-infinity",
+        state: "needs_input",
+        count: 1,
+        label: "Foreign worker question",
+      },
+    ],
+  });
+
+  const qLocal = {
+    id: "q-mix-hq0",
+    status: "open",
+    project: "ThomasMcFarlane/t3-infinity",
+    title: "Local worker question",
+    chat_key: "hq0:worker-mix",
+    options: [{ id: "ok", label: "OK" }],
+  };
+
+  let openQuestions = [qLocal];
+  let refreshCb = null;
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        async listIssues() { return []; },
+        async listQuestions() {
+          const list = [...openQuestions];
+          Object.defineProperty(list, "__fetchMeta", {
+            value: Object.freeze({
+              complete: true,
+              globalComplete: false,
+              directComplete: true,
+              truncated: false,
+              failedCount: 0,
+              completedProjects: new Set(),
+            }),
+            enumerable: false,
+            configurable: true,
+          });
+          return list;
+        },
+        async listQuestionsForThread() {
+          return this.listQuestions();
+        },
+        startLiveUpdates({ onRefresh }) {
+          refreshCb = onRefresh;
+          return () => {};
+        },
+      },
+      attentionStore,
+      context: {
+        chatKey: "hq0:worker-mix",
+        threadId: "worker-mix",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [qLocal],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const t0 = render();
+  assert.ok(findOne(t0, (n) => n.props?.["aria-label"] === "1 needs you"), "pill starts with 1 question");
+
+  // Cancel qLocal via refresh on scoped hq0:worker-mix -> must evict bare threadId:"worker-mix" entry
+  // from attentionStore while sparing foreign hq1:worker-mix.
+  openQuestions = [];
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 30));
+  const t1 = render();
+  assert.equal(
+    findOne(t1, (n) => String(n.props?.["aria-label"] ?? "").includes("needs you")),
+    null,
+    "pill clears cancelled mixed-key question",
+  );
+  const snap = attentionStore.getSnapshot();
+  assert.equal(snap.length, 1, "only foreign hq1:worker-mix entry remains in attentionStore");
+  assert.equal(snap[0].chatKey, "hq1:worker-mix", "foreign hq1 entry is preserved");
+  assert.equal(snap[0].environmentId, "hq1");
+
+  const harness = makePendingHarness({ shells, projects, attentionStore });
+  const pending = harness.readPending();
+  assert.equal(pending.length, 1, "sidebar shows only foreign hq1 worker badge");
+  assert.equal(pending[0].ref.environmentId, "hq1", "local hq0 worker has no orphaned sidebar badge");
+
+  host.cleanup();
+  harness.dispose();
+});

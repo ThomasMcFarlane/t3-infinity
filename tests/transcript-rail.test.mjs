@@ -1949,3 +1949,138 @@ test("mo-ihpa18 R1: B1 fromState filter, B2 explicit needs attention guard, S4 s
 
   view.destroy();
 });
+
+test("mo-8dwwz6 R7 #3: createTranscriptRailView defers ResizeObserver DOM writes via requestAnimationFrame and cancels on destroy", () => {
+  const createdObservers = [];
+  class FakeResizeObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.observed = [];
+      this.disconnected = false;
+      createdObservers.push(this);
+    }
+    observe(target) {
+      this.observed.push(target);
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+    trigger(entries) {
+      this.cb(entries, this);
+    }
+  }
+
+  let nextRafId = 1;
+  const scheduledRafs = new Map();
+  const cancelledRafs = [];
+  const fakeWin = {
+    ResizeObserver: FakeResizeObserver,
+    requestAnimationFrame(cb) {
+      const id = nextRafId++;
+      scheduledRafs.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      cancelledRafs.push(id);
+      scheduledRafs.delete(id);
+    },
+  };
+
+  function createFakeEl(tag) {
+    const attrs = new Map();
+    const classes = new Set();
+    const props = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      hidden: false,
+      tabIndex: 0,
+      textContent: "",
+      innerHTML: "",
+      dataset: {},
+      children: [],
+      parentElement: null,
+      style: {
+        top: "",
+        setProperty(k, v) { props.set(k, v); },
+        getPropertyValue(k) { return props.get(k) ?? ""; },
+      },
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, force) { if (force) classes.add(c); else classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      removeAttribute(k) { attrs.delete(k); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      append(...nodes) {
+        for (const node of nodes) {
+          if (!node) continue;
+          node.parentElement = el;
+          el.children.push(node);
+        }
+      },
+      contains(target) {
+        return target === el || el.children.some((c) => c.contains?.(target));
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      matches() { return true; },
+      remove() {},
+      getBoundingClientRect() {
+        return { width: el._width ?? 0, height: el._height ?? 0, top: 0, bottom: el._height ?? 0 };
+      },
+      get firstElementChild() { return el.children[0] ?? null; },
+    };
+    return el;
+  }
+
+  const fakeDoc = {
+    activeElement: null,
+    defaultView: fakeWin,
+    createElement: (tag) => createFakeEl(tag),
+  };
+  const container = createFakeEl("div");
+  container._width = 960;
+  container.ownerDocument = fakeDoc;
+
+  const view = createTranscriptRailView({
+    container,
+    documentImpl: fakeDoc,
+    windowImpl: fakeWin,
+    renderIcon: () => createFakeEl("svg"),
+  });
+  view.marks._height = 200;
+  view.setModel(buildRailModel([
+    { id: "r0", rowIndex: 0, role: "anchor", source: { sourceId: "alpha", label: "Alpha", state: "seen", summary: "First" } },
+    { id: "r1", rowIndex: 1, role: "user", text: "Middle" },
+    { id: "r2", rowIndex: 2, role: "anchor", source: { sourceId: "beta", label: "Beta", state: "needs", summary: "Latest" } },
+  ]));
+
+  const icons = view.marks.children.filter((c) => c.className === "tl-src");
+  assert.equal(icons[1].style.top, "200px");
+  assert.equal(createdObservers.length, 1);
+
+  // Resize marks height to 300 and trigger ResizeObserver: must NOT write DOM synchronously.
+  view.marks._height = 300;
+  createdObservers[0].trigger([{ target: view.marks }]);
+  assert.equal(icons[1].style.top, "200px", "ResizeObserver callback must not write layout synchronously");
+  assert.equal(scheduledRafs.size, 1, "ResizeObserver schedules a single requestAnimationFrame");
+
+  // Flush rAF -> DOM update applies cleanly.
+  for (const [id, cb] of [...scheduledRafs.entries()]) {
+    scheduledRafs.delete(id);
+    cb();
+  }
+  assert.equal(icons[1].style.top, "300px", "rAF flush updates icon positions");
+
+  // Pending rAF is cancelled on destroy().
+  view.marks._height = 400;
+  createdObservers[0].trigger([{ target: view.marks }, { target: container }]);
+  assert.equal(scheduledRafs.size, 1);
+  const pendingId = [...scheduledRafs.keys()][0];
+  view.destroy();
+  assert.ok(cancelledRafs.includes(pendingId), "destroy() cancels pending ResizeObserver rAF");
+  assert.equal(createdObservers[0].disconnected, true, "destroy() disconnects ResizeObserver");
+});

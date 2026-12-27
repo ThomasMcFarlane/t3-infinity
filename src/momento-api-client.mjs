@@ -3290,6 +3290,7 @@ export function createMomentoApiClient({
     status = "open",
     project = null,
     routedProjects = [],
+    routedTargets = [],
     chatKey = null,
     threadId = null,
     environmentId = null,
@@ -3298,7 +3299,7 @@ export function createMomentoApiClient({
     // Momento's `thread_key` filter is exact match and stores bare `threadId`
     // as well as `host_context.chat_key` (`<env>:<threadId>`). Match Momento's
     // `task-feed-embed.tsx` loadQuestions pattern: query each distinct key,
-    // explicit routed projects (so >100 global open questions never drop live
+    // explicit routed projects/targets (so >100 global open questions never drop live
     // routed questions), and an unfiltered open questions fetch, deduplicating by `question.id`.
     const threadKeys = new Set();
     const cleanChatKey = typeof chatKey === "string" ? chatKey.trim() : "";
@@ -3307,6 +3308,17 @@ export function createMomentoApiClient({
     if (cleanChatKey) threadKeys.add(cleanChatKey);
     if (cleanEnvId && cleanThreadId) threadKeys.add(`${cleanEnvId}:${cleanThreadId}`);
     if (cleanThreadId) threadKeys.add(cleanThreadId);
+    if (Array.isArray(routedTargets) || routedTargets instanceof Set) {
+      for (const rt of routedTargets) {
+        if (!rt || typeof rt !== "object") continue;
+        const rtChat = typeof rt.chatKey === "string" ? rt.chatKey.trim() : "";
+        const rtThread = typeof rt.threadId === "string" ? rt.threadId.trim() : "";
+        const rtEnv = typeof rt.environmentId === "string" ? rt.environmentId.trim() : "";
+        if (rtChat) threadKeys.add(rtChat);
+        if (rtEnv && rtThread) threadKeys.add(`${rtEnv}:${rtThread}`);
+        if (rtThread) threadKeys.add(rtThread);
+      }
+    }
 
     const projectQueries = [];
     const seenProjects = new Set();

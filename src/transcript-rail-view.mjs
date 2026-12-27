@@ -399,16 +399,53 @@ export function createTranscriptRailView({
   marks.addEventListener("wheel", handleWheel, { passive: false });
 
   let resizeObserver = null;
+  let resizeRafId = null;
+  let pendingContainerResize = false;
+  let pendingMarksResize = false;
+  let pendingPaneWidth = null;
+  const rafImpl = typeof windowImpl?.requestAnimationFrame === "function"
+    ? (cb) => windowImpl.requestAnimationFrame(cb)
+    : (typeof globalThis.requestAnimationFrame === "function" ? (cb) => globalThis.requestAnimationFrame(cb) : null);
+  const cafImpl = typeof windowImpl?.cancelAnimationFrame === "function"
+    ? (id) => windowImpl.cancelAnimationFrame(id)
+    : (typeof globalThis.cancelAnimationFrame === "function" ? (id) => globalThis.cancelAnimationFrame(id) : null);
+  const flushResizeWork = () => {
+    resizeRafId = null;
+    if (destroyed) return;
+    const doContainer = pendingContainerResize;
+    const doMarks = pendingMarksResize;
+    const nextWidth = pendingPaneWidth;
+    pendingContainerResize = false;
+    pendingMarksResize = false;
+    pendingPaneWidth = null;
+    if (doContainer) {
+      paneWidth = nextWidth ?? container.getBoundingClientRect().width;
+      updateVisibility();
+    }
+    if (doMarks) {
+      placeSrcIcons();
+    }
+  };
   const ResizeObserverCtor = windowImpl?.ResizeObserver ?? globalThis.ResizeObserver;
   if (typeof ResizeObserverCtor === "function") {
     resizeObserver = new ResizeObserverCtor((entries) => {
       for (const entry of entries) {
         if (entry.target === container) {
-          paneWidth = entry.contentRect?.width ?? container.getBoundingClientRect().width;
-          updateVisibility();
+          pendingContainerResize = true;
+          if (typeof entry.contentRect?.width === "number") {
+            pendingPaneWidth = entry.contentRect.width;
+          }
         } else if (entry.target === marks) {
-          placeSrcIcons();
+          pendingMarksResize = true;
         }
+      }
+      if (!pendingContainerResize && !pendingMarksResize) return;
+      if (!rafImpl) {
+        flushResizeWork();
+        return;
+      }
+      if (resizeRafId === null) {
+        resizeRafId = rafImpl(flushResizeWork);
       }
     });
     resizeObserver.observe(container);
@@ -709,6 +746,10 @@ export function createTranscriptRailView({
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    if (resizeRafId !== null && cafImpl) {
+      cafImpl(resizeRafId);
+    }
+    resizeRafId = null;
     resizeObserver?.disconnect?.();
     resizeObserver = null;
     marks.removeEventListener("mousedown", handleMouseDown);

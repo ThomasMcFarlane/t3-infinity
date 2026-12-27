@@ -131,6 +131,10 @@ function getShellDirectParentKeys(thread) {
     thread?.source?.metadata?.delegatedFrom,
     thread?.lineage?.delegatedFrom,
     thread?.source?.lineage?.delegatedFrom,
+    thread?.delegatedBy,
+    thread?.source?.delegatedBy,
+    thread?.metadata?.delegatedBy,
+    thread?.source?.metadata?.delegatedBy,
   ];
   let delegatedEnvFallback = null;
   for (const candidate of delegatedCandidates) {
@@ -1096,9 +1100,9 @@ export function createTrialPendingAtom(
           }
           recordRoutedTarget(target.key, {
             project: entry.project ?? null,
-            chatKey: entry.chatKey ?? null,
-            threadId: entry.threadId ?? null,
-            environmentId: entry.environmentId ?? null,
+            chatKey: entry.chatKey ?? (ref ? keyFor(ref) : null),
+            threadId: entry.threadId ?? ref?.threadId ?? null,
+            environmentId: entry.environmentId ?? ref?.environmentId ?? null,
           });
         }
         const title = target.shell.title ?? metadataMap.get(target.key)?.title ?? target.ref.threadId;

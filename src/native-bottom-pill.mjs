@@ -3830,28 +3830,45 @@ function resolveQuestionThreadTarget(question) {
   if (!question || typeof question !== "object") return null;
   const hostChatKey = extractHostChatKey(question);
   const subjectTarget = extractSubjectThreadTarget(question);
-  const effectiveHostChatKey = hostChatKey ?? subjectTarget?.chatKey ?? null;
-  const threadKey = (typeof question.thread_key === "string" && question.thread_key.trim()
-    ? question.thread_key.trim()
-    : null) ?? subjectTarget?.threadKey ?? null;
-  const href = (typeof question.thread_link === "string" && question.thread_link.trim()
-    ? question.thread_link.trim()
-    : null) ?? subjectTarget?.href ?? null;
+  const pickStr = (...vals) => {
+    for (const v of vals) {
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return null;
+  };
+  const topChatKey = pickStr(question.chat_key, question.chatKey);
+  const effectiveHostChatKey = hostChatKey ?? topChatKey ?? subjectTarget?.chatKey ?? null;
+  const threadKey = pickStr(
+    question.thread_key,
+    question.threadKey,
+    question.thread_id,
+    question.threadId,
+  ) ?? subjectTarget?.threadKey ?? null;
+  const href = pickStr(question.thread_link, question.threadLink) ?? subjectTarget?.href ?? null;
   if (!effectiveHostChatKey && !threadKey && !href) return null;
   const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(question));
   const declaredEnvs = extractQuestionDeclaredEnvs(question, candRefs);
   const parsedHostChat = effectiveHostChatKey ? parseScopedThreadId(effectiveHostChatKey) : null;
   const parsedThreadKey = threadKey ? parseScopedThreadId(threadKey) : null;
+  const parsedHref = href ? parseScopedThreadId(href) : null;
   if (parsedHostChat?.envId) declaredEnvs.add(parsedHostChat.envId);
   if (parsedThreadKey?.envId) declaredEnvs.add(parsedThreadKey.envId);
+  if (parsedHref?.envId) declaredEnvs.add(parsedHref.envId);
   if (declaredEnvs.size > 1) return null;
   const explicitEnv = declaredEnvs.size === 1 ? [...declaredEnvs][0] : null;
   let chatKey = effectiveHostChatKey;
+  if (!chatKey && parsedThreadKey?.envId && parsedThreadKey?.threadId) {
+    chatKey = `${parsedThreadKey.envId}:${parsedThreadKey.threadId}`;
+  } else if (!chatKey && parsedHref?.envId && parsedHref?.threadId) {
+    chatKey = `${parsedHref.envId}:${parsedHref.threadId}`;
+  }
   if (explicitEnv) {
     if (chatKey && !parseScopedThreadId(chatKey)?.envId) {
       chatKey = `${explicitEnv}:${chatKey}`;
     } else if (!chatKey && threadKey && !parsedThreadKey?.envId) {
       chatKey = `${explicitEnv}:${threadKey}`;
+    } else if (!chatKey && parsedHref?.threadId && !parsedHref?.envId) {
+      chatKey = `${explicitEnv}:${parsedHref.threadId}`;
     }
   }
   return {
@@ -4170,13 +4187,18 @@ function resolveQuestionAttentionTargetFields(question) {
   if (!question || typeof question !== "object") return null;
   const hostChatKey = extractHostChatKey(question);
   const subjectTarget = extractSubjectThreadTarget(question);
-  const threadKey = typeof question.thread_key === "string" && question.thread_key.trim()
-    ? question.thread_key.trim()
-    : null;
-  const href = typeof question.thread_link === "string" && question.thread_link.trim()
-    ? question.thread_link.trim()
-    : null;
-  const hasThreadTarget = Boolean(hostChatKey || threadKey || href || subjectTarget);
+  const topChatKey = (typeof question.chat_key === "string" && question.chat_key.trim())
+    || (typeof question.chatKey === "string" && question.chatKey.trim())
+    || null;
+  const threadKey = (typeof question.thread_key === "string" && question.thread_key.trim())
+    || (typeof question.threadKey === "string" && question.threadKey.trim())
+    || (typeof question.thread_id === "string" && question.thread_id.trim())
+    || (typeof question.threadId === "string" && question.threadId.trim())
+    || null;
+  const href = (typeof question.thread_link === "string" && question.thread_link.trim())
+    || (typeof question.threadLink === "string" && question.threadLink.trim())
+    || null;
+  const hasThreadTarget = Boolean(hostChatKey || topChatKey || threadKey || href || subjectTarget);
   const target = resolveQuestionThreadTarget(question);
   const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(question));
   const declaredEnvs = extractQuestionDeclaredEnvs(question, candRefs);
@@ -5838,6 +5860,7 @@ export function NativeBottomPill({
     if (Array.isArray(context?.routedProjects)) {
       for (const p of context.routedProjects) addRoutedProjectForFetch(p);
     }
+    const routedTargetsForFetch = effectiveAttentionStore?.getRoutedTargetsForChat?.(chatKey) ?? EMPTY_LIST;
 
     const fetchListQuestionsWithRouting = async () => {
       const primary = await client.listQuestions(
@@ -5960,6 +5983,7 @@ export function NativeBottomPill({
         status: "open",
         project: null,
         routedProjects: routedProjectsForFetch,
+        routedTargets: routedTargetsForFetch,
         chatKey,
         threadId,
         environmentId,
@@ -6150,16 +6174,51 @@ export function NativeBottomPill({
         const reconcilePatches = [];
         const seenPatchKeys = new Set();
         const snapshotEntries = effectiveAttentionStore.getSnapshot() ?? EMPTY_LIST;
+        const routedTargetsForChat = effectiveAttentionStore.getRoutedTargetsForChat?.(chatKey) ?? EMPTY_LIST;
+        const cleanActiveEnv = typeof environmentId === "string" && environmentId.trim()
+          ? environmentId.trim()
+          : (typeof chatKey === "string" && chatKey.trim() ? parseScopedThreadId(chatKey)?.envId ?? null : null);
+        const effectiveActiveThreadId = (typeof threadId === "string" && threadId.trim() ? threadId.trim() : null)
+          ?? (typeof chatKey === "string" && chatKey.trim() ? parseScopedThreadId(chatKey)?.threadId ?? null : null);
+        const directChatKeys = new Set(directQueriedKeys);
+        if (typeof chatKey === "string" && chatKey.trim()) directChatKeys.add(chatKey.trim());
+        if (cleanActiveEnv && effectiveActiveThreadId) {
+          directChatKeys.add(`${cleanActiveEnv}:${effectiveActiveThreadId}`);
+        }
         for (const entry of snapshotEntries) {
           if (!entry || entry.state === "none") continue;
+          const entryEnvClean = typeof entry.environmentId === "string" && entry.environmentId.trim()
+            ? entry.environmentId.trim()
+            : (entry.chatKey ? parseScopedThreadId(entry.chatKey)?.envId ?? null : null);
+          const directEnvCompatible = !cleanActiveEnv || !entryEnvClean || entryEnvClean === cleanActiveEnv;
           const isDirectChat = Boolean(
-            (chatKey && entry.chatKey === chatKey)
-            || (entry.chatKey && directQueriedKeys.has(entry.chatKey))
-            || (!entry.chatKey && threadId && entry.threadId === threadId),
+            directEnvCompatible && (
+              (entry.chatKey && directChatKeys.has(entry.chatKey))
+              || (entry.threadId && (
+                (effectiveActiveThreadId && entry.threadId === effectiveActiveThreadId)
+                || directQueriedKeys.has(entry.threadId)
+              ))
+              || (entry.rawThreadId && (
+                (effectiveActiveThreadId && entry.rawThreadId === effectiveActiveThreadId)
+                || directQueriedKeys.has(entry.rawThreadId)
+              ))
+            ),
           );
           const entryProjLower = typeof entry.project === "string" ? entry.project.trim().toLowerCase() : "";
           const isRoutedProject = Boolean(entryProjLower && routedForChat.has(entryProjLower));
-          if (!isDirectChat && !isRoutedProject) continue;
+          const isRoutedTarget = routedTargetsForChat.some((rt) => {
+            if (!rt || typeof rt !== "object") return false;
+            const rtProjLower = typeof rt.project === "string" ? rt.project.trim().toLowerCase() : "";
+            if (rtProjLower !== entryProjLower) return false;
+            const rtEnv = typeof rt.environmentId === "string" && rt.environmentId.trim()
+              ? rt.environmentId.trim()
+              : (rt.chatKey ? parseScopedThreadId(rt.chatKey)?.envId ?? null : null);
+            if (rtEnv && entryEnvClean && rtEnv !== entryEnvClean) return false;
+            if (rt.chatKey && entry.chatKey && rt.chatKey === entry.chatKey) return true;
+            if (rt.threadId && (entry.threadId === rt.threadId || entry.rawThreadId === rt.threadId)) return true;
+            return false;
+          });
+          if (!isDirectChat && !isRoutedProject && !isRoutedTarget) continue;
           if (!canEvictForRefresh(isDirectChat, entryProjLower)) continue;
 
           const matchingQuestions = activeOpenQuestions.filter((q) => {
@@ -6189,6 +6248,10 @@ export function NativeBottomPill({
             if (qEnvs.size > 1) return false;
             const envConflicts = Boolean(entryEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === entryEnv));
             if (envConflicts) return false;
+            const fieldsParsedChat = fields.chatKey ? parseScopedThreadId(fields.chatKey) : null;
+            if (fieldsParsedChat?.threadId && entry.threadId && fieldsParsedChat.threadId === entry.threadId) {
+              return true;
+            }
             if (fields.threadKey && (fields.threadKey === entry.threadId || fields.threadKey === entry.chatKey)) return true;
             if (fields.href && entry.threadId) {
               const parsedHref = parseScopedThreadId(fields.href);
@@ -6201,12 +6264,17 @@ export function NativeBottomPill({
             ...(entry.environmentId && !entry.chatKey ? { environmentId: entry.environmentId } : {}),
             ...(entry.project ? { project: entry.project } : { project: null, exactProject: true }),
           };
-          const pKey = `${baseTarget.chatKey ?? ""}|${baseTarget.threadId ?? ""}|${baseTarget.environmentId ?? ""}|${baseTarget.project ?? ""}`;
+          const clearTarget = (
+            isDirectChat && !entry.chatKey && !entry.environmentId && entry.threadId && cleanActiveEnv
+          )
+            ? { ...baseTarget, environmentId: cleanActiveEnv }
+            : baseTarget;
+          const pKey = `${clearTarget.chatKey ?? ""}|${clearTarget.threadId ?? ""}|${clearTarget.environmentId ?? ""}|${clearTarget.project ?? ""}`;
           if (matchingQuestions.length === 0) {
             if (!seenPatchKeys.has(pKey)) {
               seenPatchKeys.add(pKey);
               reconcilePatches.push({
-                ...baseTarget,
+                ...clearTarget,
                 state: "none",
               });
             }
@@ -6305,6 +6373,8 @@ export function NativeBottomPill({
           {
           scope,
           projectKey: resolvedProjectKey,
+          routedProjects: routedProjectsForFetch,
+          routedTargets: routedTargetsForFetch,
           threadId,
           chatKey,
           environmentId,

@@ -761,10 +761,14 @@ export function createWidgetAttentionStore({
       if (bareKey !== tKey && sourceMap.delete(bareKey)) removed = true;
     }
     for (const [k, existing] of sourceMap.entries()) {
-      const matchesThread =
+      const targetEnv = target.environmentId ?? null;
+      const existingEnv = existing.environmentId ?? null;
+      const envCompatible = !targetEnv || !existingEnv || targetEnv === existingEnv;
+      const matchesThread = envCompatible && (
         (target.chatKey && existing.chatKey === target.chatKey) ||
         (existing.rawThreadId && aliasIds.has(existing.rawThreadId)) ||
-        (!target.chatKey && target.threadId && existing.threadId === target.threadId);
+        (existing.threadId && aliasIds.has(existing.threadId))
+      );
       const matchesProjectOnly =
         !target.chatKey && !target.threadId && target.project &&
         !existing.chatKey && !existing.threadId &&
