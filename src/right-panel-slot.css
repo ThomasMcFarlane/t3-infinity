@@ -53,6 +53,8 @@
 
 .t3-right-panel-frame.is-loading {
   opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .t3-right-panel-empty {

@@ -1015,7 +1015,9 @@ export function RightPanelSurfaceFrame({
       title: surface.title ?? panelId ?? "Panel",
       url: surface.url,
       iconUrl: surface.iconUrl,
-      navigationMode: surface.navigationMode,
+      // Unconfigured/restored fallback surfaces must never receive widget-protocol
+      // privileges (no embed origin, no t3:context, no message bridge).
+      navigationMode: "direct",
     })
     : null;
   const activePanel = matchedPanel ?? fallbackSurfacePanel;

@@ -87,7 +87,7 @@ def patch_main(code: str) -> str:
     code = replace_once(
         code,
         'case`workflow-run`:return!1;default:n.open(r,i.kind)',
-        'case`workflow-run`:return!1;case`custom-panel`:n.openCustomPanel(r,{id:i.panelId,title:i.title});break;default:n.open(r,i.kind)',
+        'case`workflow-run`:return!1;case`custom-panel`:n.openCustomPanel(r,{id:i.panelId,title:i.title,...(typeof i.iconUrl==`string`&&i.iconUrl?{iconUrl:i.iconUrl}:{}),...(typeof i.url==`string`&&i.url?{url:i.url}:{}),...(i.navigationMode===`direct`||i.navigationMode===`widget`?{navigationMode:i.navigationMode}:{})});break;default:n.open(r,i.kind)',
     )
     # Scope offcanvas sidebar close focus restore (wie) to the active split pane
     # so closing the sidebar does not steal focus back to the top-left pane.
@@ -170,7 +170,7 @@ def patch_right_panel_store(code: str) -> str:
         'if(e.kind!==`terminal`)return[e];',
         'if(e.kind===`custom-panel`){'
         'if(typeof e.panelId!=`string`||!e.panelId||typeof e.title!=`string`||!e.title)return[];'
-        'return[{id:`custom-panel:${e.panelId}`,kind:`custom-panel`,panelId:e.panelId,title:e.title,...(typeof e.iconUrl==`string`&&e.iconUrl?{iconUrl:e.iconUrl}:{}),...(typeof e.url==`string`&&e.url?{url:e.url}:{})}]'
+        'return[{id:`custom-panel:${e.panelId}`,kind:`custom-panel`,panelId:e.panelId,title:e.title,...(typeof e.iconUrl==`string`&&e.iconUrl?{iconUrl:e.iconUrl}:{}),...(typeof e.url==`string`&&e.url?{url:e.url}:{}),...(e.navigationMode===`direct`||e.navigationMode===`widget`?{navigationMode:e.navigationMode}:{})}]'
         '}'
         'if(e.kind!==`terminal`)return[e];',
     )
@@ -180,7 +180,7 @@ def patch_right_panel_store(code: str) -> str:
             'openThread:(t,n)=>e(e=>m_(t).threadId===n?e:h_(e,W(t),e=>s_(e,Rg(n)))),',
             'openThread:(t,n)=>e(e=>m_(t).threadId===n?e:h_(e,W(t),e=>s_(e,Rg(n)))),'
             'openCustomPanel:(t,n)=>e(e=>!n||typeof n.id!=`string`||!n.id?e:'
-            'h_(e,W(t),e=>s_(e,{id:`custom-panel:${n.id}`,kind:`custom-panel`,panelId:n.id,title:n.title||n.id,...(typeof n.iconUrl==`string`&&n.iconUrl?{iconUrl:n.iconUrl}:{}),...(typeof n.url==`string`&&n.url?{url:n.url}:{})}))),'
+            'h_(e,W(t),e=>s_(e,{id:`custom-panel:${n.id}`,kind:`custom-panel`,panelId:n.id,title:n.title||n.id,...(typeof n.iconUrl==`string`&&n.iconUrl?{iconUrl:n.iconUrl}:{}),...(typeof n.url==`string`&&n.url?{url:n.url}:{}),...(n.navigationMode===`direct`||n.navigationMode===`widget`?{navigationMode:n.navigationMode}:{})}))),'
         )
         # Bind the active widget target (if any) to the voice session at start, force
         # transcription instead of raw-audio attachment when a widget target is bound,
@@ -257,7 +257,7 @@ def patch_right_panel_store(code: str) -> str:
             'openThread:(t,n)=>e(e=>G0(t).threadId===n?e:$0(e,B(t),e=>R0(e,h0(n)))),',
             'openThread:(t,n)=>e(e=>G0(t).threadId===n?e:$0(e,B(t),e=>R0(e,h0(n)))),'
             'openCustomPanel:(t,n)=>e(e=>!n||typeof n.id!=`string`||!n.id?e:'
-            '$0(e,B(t),e=>R0(e,{id:`custom-panel:${n.id}`,kind:`custom-panel`,panelId:n.id,title:n.title||n.id,...(typeof n.iconUrl==`string`&&n.iconUrl?{iconUrl:n.iconUrl}:{}),...(typeof n.url==`string`&&n.url?{url:n.url}:{})}))),'
+            '$0(e,B(t),e=>R0(e,{id:`custom-panel:${n.id}`,kind:`custom-panel`,panelId:n.id,title:n.title||n.id,...(typeof n.iconUrl==`string`&&n.iconUrl?{iconUrl:n.iconUrl}:{}),...(typeof n.url==`string`&&n.url?{url:n.url}:{}),...(n.navigationMode===`direct`||n.navigationMode===`widget`?{navigationMode:n.navigationMode}:{})}))),'
         )
         code = replace_once(
             code,

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
 import {
   RIGHT_PANELS_STORAGE_KEY,
@@ -2481,7 +2482,12 @@ test("mo-ra0rim: openRightPanelDeepLink seeds pending deep link before synchrono
       panels: [],
       panelsLoaded: true,
     });
-    assert.equal(fallbackUrlTree.props.children.type, "iframe", "valid surface.url must render iframe even when panels list lacks panelId");
+    const fallbackChildren = Array.isArray(fallbackUrlTree.props.children)
+      ? fallbackUrlTree.props.children
+      : [fallbackUrlTree.props.children];
+    const fallbackIframe = fallbackChildren.find((child) => child?.type === "iframe");
+    assert.ok(fallbackIframe, "valid surface.url must render iframe even when panels list lacks panelId");
+    assert.equal(fallbackIframe.props["data-t3-composer-embed-origin"], undefined, "unconfigured fallback surface must stay in direct mode without embed origin");
 
     // 3. While !panelsLoaded and no title/url, renders "Loading panel…" (never "Panel unavailable")
     const loadingNoTitleTree = RightPanelSurfaceFrame({
@@ -2909,4 +2915,204 @@ test("mo-ra0rim R1-1: 15s stall timeout and iframe onError show dedicated Retry 
     timers.restore();
     globalThis.window = origWindow;
   }
+});
+
+test("validateRightPanelEntry preserves widgetProtocol boolean and rejects non-booleans (mo-ra0rim)", () => {
+  const withTrue = validateRightPanelEntry({
+    id: "custom-widget",
+    title: "Custom Widget",
+    url: "https://widgets.example.com/embed/panel",
+    widgetProtocol: true,
+  });
+  assert.equal(withTrue?.widgetProtocol, true);
+
+  const withFalse = validateRightPanelEntry({
+    id: "custom-ext",
+    title: "Custom External",
+    url: "https://widgets.example.com/embed/panel",
+    widgetProtocol: false,
+  });
+  assert.equal(withFalse?.widgetProtocol, false);
+
+  const omitted = validateRightPanelEntry({
+    id: "custom-default",
+    title: "Custom Default",
+    url: "https://widgets.example.com/embed/panel",
+  });
+  assert.equal("widgetProtocol" in omitted, false);
+
+  assert.equal(
+    validateRightPanelEntry({
+      id: "custom-bad",
+      title: "Bad",
+      url: "https://widgets.example.com/embed/panel",
+      widgetProtocol: "true",
+    }),
+    null,
+  );
+});
+
+test("configured widgetProtocol: true panel loaded from globals stays masked until t3:widget_ready (mo-ra0rim)", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+  const loadedPanels = loadRightPanelsFromGlobals({
+    windowImpl: {
+      __T3_INFINITY_CONFIG__: {
+        rightPanels: [
+          {
+            id: "custom-widget",
+            title: "Custom Widget",
+            url: "https://widgets.example.com/embed/panel",
+            widgetProtocol: true,
+          },
+        ],
+      },
+    },
+    storageImpl: null,
+  });
+  assert.equal(loadedPanels.length, 1);
+  assert.equal(loadedPanels[0].widgetProtocol, true);
+
+  const harness = createStatefulFrameHarness(loadedPanels[0], { chatKey: "hq0:t-r3-widget-proto" });
+  try {
+    globalThis.window = harness.fakeWindow;
+    timers.install();
+
+    const t0 = harness.render();
+    assert.equal(t0.props["data-t3-right-panel-loading"], "true");
+    assert.match(t0.props.children.props.className, /\bis-loading\b/);
+
+    const posted = [];
+    const fakeIframeWin = { postMessage(msg, target) { posted.push({ msg, target }); } };
+    t0.props.children.props.ref({ contentWindow: fakeIframeWin });
+    t0.props.children.props.onLoad();
+
+    // Must remain masked well past the non-widget external reveal delay (350ms).
+    timers.advanceBy(2000);
+    const stillMasked = harness.render();
+    assert.equal(stillMasked.props["data-t3-right-panel-loading"], "true");
+    assert.match(stillMasked.props.children.props.className, /\bis-loading\b/);
+
+    // Revealing occurs after t3:widget_ready + settle window.
+    harness.fakeWindow.dispatchMessage({
+      origin: "https://widgets.example.com",
+      source: fakeIframeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_ready", widgetId: "custom-widget" },
+    });
+    timers.advanceBy(120);
+    const revealed = harness.render();
+    assert.equal(revealed.props["data-t3-right-panel-loading"], undefined);
+    assert.equal(revealed.props.children.props.className, "t3-right-panel-frame");
+
+    harness.cleanup();
+  } finally {
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+});
+
+test("restored/unconfigured fallback surface never gets embed origin or widget-protocol privileges (mo-ra0rim)", () => {
+  const origWindow = globalThis.window;
+  const listeners = new Map();
+  const fakeWindow = {
+    location: { origin: "https://t3.dynacom.dev" },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatchMessage(event) {
+      for (const fn of [...(listeners.get("message") ?? [])]) fn(event);
+    },
+  };
+  const posted = [];
+  const fakeIframeWin = { postMessage(msg, target) { posted.push({ msg, target }); } };
+
+  try {
+    globalThis.window = fakeWindow;
+    const renderFallback = (surface) => {
+      const refs = [];
+      let refIdx = 0;
+      const effects = [];
+      const mockReact = {
+        useRef(init) {
+          const i = refIdx++;
+          if (!refs[i]) refs[i] = { current: init };
+          return refs[i];
+        },
+        useState(init) {
+          return [typeof init === "function" ? init() : init, () => {}];
+        },
+        useCallback(fn) { return fn; },
+        useMemo(fn) { return fn(); },
+        useSyncExternalStore(_sub, getSnap) { return getSnap(); },
+        useEffect(fn) { effects.push(fn); },
+      };
+      const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+      const tree = RightPanelSurfaceFrame({
+        React: mockReact,
+        jsx,
+        surface,
+        visible: true,
+        chatKey: "hq0:t-r3-fallback",
+        panels: [],
+        panelsLoaded: true,
+      });
+      const cleanups = effects.map((fn) => fn()).filter((c) => typeof c === "function");
+      return { tree, cleanups };
+    };
+
+    // Case A: restored direct panel with navigationMode: "direct"
+    const directRes = renderFallback({
+      id: "custom-panel:artifacts",
+      kind: "custom-panel",
+      panelId: "artifacts",
+      title: "Artifacts",
+      url: "https://artifacts.dynacom.dev/reports/demo.html",
+      navigationMode: "direct",
+    });
+    const findIframe = (tree) => {
+      const children = Array.isArray(tree.props.children) ? tree.props.children : [tree.props.children];
+      return children.find((child) => child?.type === "iframe");
+    };
+    const directIframe = findIframe(directRes.tree);
+    assert.ok(directIframe, "expected iframe for restored direct surface");
+    assert.equal(directRes.tree.props["data-t3-right-panel-mode"], "direct");
+    assert.equal(directIframe.props["data-t3-composer-embed-origin"], undefined);
+    directIframe.props.ref({ contentWindow: fakeIframeWin });
+    directIframe.props.onLoad();
+    assert.equal(posted.length, 0, "restored direct surface must not receive t3:context");
+    directRes.cleanups.forEach((c) => c());
+
+    // Case B: unconfigured/removed surface omitting navigationMode, even on a momento URL
+    const legacyRes = renderFallback({
+      id: "custom-panel:momento",
+      kind: "custom-panel",
+      panelId: "momento",
+      title: "Momento",
+      url: "https://momento.dynacom.dev/embed/panel",
+    });
+    const legacyIframe = findIframe(legacyRes.tree);
+    assert.ok(legacyIframe, "expected iframe for unconfigured fallback surface");
+    assert.equal(legacyRes.tree.props["data-t3-right-panel-mode"], "direct");
+    assert.equal(legacyIframe.props["data-t3-composer-embed-origin"], undefined);
+    legacyIframe.props.ref({ contentWindow: fakeIframeWin });
+    legacyIframe.props.onLoad();
+    assert.equal(posted.length, 0, "unconfigured fallback surface must not receive widget context");
+    legacyRes.cleanups.forEach((c) => c());
+  } finally {
+    globalThis.window = origWindow;
+  }
+});
+
+test("loading right-panel iframe disables pointer events and visibility (mo-ra0rim)", () => {
+  const css = fs.readFileSync(new URL("../src/right-panel-slot.css", import.meta.url), "utf8");
+  const match = css.match(/\.t3-right-panel-frame\.is-loading\s*\{([^}]*)\}/);
+  assert.ok(match, "expected .t3-right-panel-frame.is-loading rule in src/right-panel-slot.css");
+  const block = match[1];
+  assert.match(block, /\bopacity\s*:\s*0\b/);
+  assert.match(block, /\bpointer-events\s*:\s*none\b/);
+  assert.match(block, /\bvisibility\s*:\s*hidden\b/);
 });
