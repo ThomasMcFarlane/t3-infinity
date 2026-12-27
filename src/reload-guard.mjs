@@ -846,6 +846,7 @@ export function createReloadGuard({
   let dismissedReasons = new Set();
   let dismissListeners = new Set();
   let pendingDeferredErrors = new Set();
+  const rollbackClearedErrors = new WeakSet();
   let versionCheckInFlight = false;
   let lastVersionCheckAt = -Infinity;
   let lastDesktopBlockedUnloadAt = -Infinity;
@@ -1362,19 +1363,27 @@ export function createReloadGuard({
       const entry = {
         error,
         reason,
-        settle() {
+        settle(detail = null) {
           if (!pendingDeferredErrors.delete(entry)) return;
           unsubscribe();
+          if (detail?.cleared && error && (typeof error === "object" || typeof error === "function")) {
+            rollbackClearedErrors.add(error);
+          }
           reject(error);
         },
       };
-      const unsubscribe = onBannerDismiss(() => {
-        entry.settle();
+      const unsubscribe = onBannerDismiss((detail) => {
+        entry.settle(detail);
       });
       pendingDeferredErrors.add(entry);
     });
     deferred.catch(() => {});
     return deferred;
+  }
+
+  function consumeRollbackClearedError(error) {
+    if (!error || (typeof error !== "object" && typeof error !== "function")) return false;
+    return rollbackClearedErrors.delete(error);
   }
 
   function rejectDeferredErrors(reason = null, targetError = undefined) {
@@ -1713,6 +1722,7 @@ export function createReloadGuard({
     isDismissed: (reason) => (reason ? dismissedReasons.has(reason) : Boolean(pendingReload?.dismissed || dismissedReasons.size > 0)),
     onBannerDismiss,
     createDeferredErrorPromise,
+    consumeRollbackClearedError,
     rejectDeferredErrors,
     waitForBannerDismiss,
     checkIdleNow: () => scheduleIdleCheck(),

@@ -2487,3 +2487,60 @@ test("mo-vavexl R4: thread titled 'Preview build' keeps composer protected while
   assert.equal(hasUnsentChatComposerText(appearanceDom.documentImpl), false);
   assert.equal(hasUnsentComposerText(appearanceDom.documentImpl), false);
 });
+
+test("mo-vavexl R5: version rollback marks deferred preload errors for silent router retry while manual dismiss does not", async () => {
+  const { documentImpl, windowImpl } = makeFakeDom();
+  let serverVersion = "v1-baseline";
+  const fetchImpl = async () => ({
+    ok: true,
+    json: async () => ({ version: serverVersion }),
+  });
+
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    fetchImpl,
+    enableVersionCheck: true,
+    isVoiceActive: () => false,
+  });
+  guard.install();
+  try {
+    // Establish baseline v1, then observe v2 rollout.
+    await guard.checkForNewVersion({ force: true });
+    serverVersion = "v2-rollout";
+    await guard.checkForNewVersion({ force: true });
+
+    // Trigger vite:preloadError while v2 is active.
+    guard.requestReload(() => true, { reason: "vite:preloadError", autoReload: false });
+    const rollbackErr = new TypeError("error loading dynamically imported module: _chat.settings.js");
+    const deferred = guard.createDeferredErrorPromise(rollbackErr, "vite:preloadError");
+    let caught = null;
+    const settled = deferred.catch((err) => {
+      caught = err;
+    });
+
+    // Server rolls back to v1-baseline -> banner clears and error is marked rollback-cleared.
+    serverVersion = "v1-baseline";
+    const res = await guard.checkForNewVersion({ force: true });
+    assert.equal(res.cleared, true);
+    await settled;
+    assert.equal(caught, rollbackErr);
+    assert.equal(guard.consumeRollbackClearedError(rollbackErr), true, "rollback-cleared error must be consumable once");
+    assert.equal(guard.consumeRollbackClearedError(rollbackErr), false, "second consume must return false to prevent loops");
+
+    // Manual dismiss must NOT mark the error as rollback-cleared.
+    guard.requestReload(() => true, { reason: "vite:preloadError", autoReload: false });
+    const manualErr = new TypeError("error loading dynamically imported module: _chat.other.js");
+    const manualDeferred = guard.createDeferredErrorPromise(manualErr, "vite:preloadError");
+    let manualCaught = null;
+    const manualSettled = manualDeferred.catch((err) => {
+      manualCaught = err;
+    });
+    guard.dismissPendingReload();
+    await manualSettled;
+    assert.equal(manualCaught, manualErr);
+    assert.equal(guard.consumeRollbackClearedError(manualErr), false, "manual dismiss must not mark error as rollback-cleared");
+  } finally {
+    guard.uninstall();
+  }
+});

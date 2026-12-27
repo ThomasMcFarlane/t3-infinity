@@ -50,12 +50,14 @@ PRELOAD_ERROR_DISPATCH_RE = re.compile(
 )
 
 # main-*.js (TanStack Router lazy route reload):
-# let e=`tanstack_router_reload:${i.message}`;sessionStorage.getItem(e)||(sessionStorage.setItem(e,`1`),a=!0)}}),n),s=function(e){if(a)throw window.location.reload(),new Promise(()=>{});
+# function Q3(e,t){let n,r,i,a,o=()=>(n||=e().then(e=>{n=void 0,r=e[t??`default`]}).catch(e=>{if(i=e,Io(i)&&i instanceof Error&&typeof window<`u`&&typeof sessionStorage<`u`){let e=`tanstack_router_reload:${i.message}`;sessionStorage.getItem(e)||(sessionStorage.setItem(e,`1`),a=!0)}}),n),s=function(e){if(a)throw window.location.reload(),new Promise(()=>{});
 ROUTER_RELOAD_RE = re.compile(
-    rf"let ({IDENT})=`tanstack_router_reload:\$\{{({IDENT})\.message\}}`;"
-    rf"sessionStorage\.getItem\(\1\)\|\|\(sessionStorage\.setItem\(\1,`1`\),({IDENT})=!0\)\}}\}}\),({IDENT})\),"
+    rf"({IDENT})=\(\)=>\(({IDENT})\|\|=({IDENT})\(\)\.then\(({IDENT})=>\{{\2=void 0,({IDENT})=\4\[({IDENT})\?\?`default`\]\}}\)\.catch\(({IDENT})=>\{{"
+    rf"if\(({IDENT})=\7,({IDENT})\(\8\)&&\8 instanceof Error&&typeof window<`u`&&typeof sessionStorage<`u`\)\{{"
+    rf"let ({IDENT})=`tanstack_router_reload:\$\{{\8\.message\}}`;"
+    rf"sessionStorage\.getItem\(\10\)\|\|\(sessionStorage\.setItem\(\10,`1`\),({IDENT})=!0\)\}}\}}\),\2\),"
     rf"({IDENT})=function\(({IDENT})\)\{{"
-    rf"if\(\3\)throw window\.location\.reload\(\),new Promise\(\(\)=>\{{}}\);"
+    rf"if\(\11\)throw window\.location\.reload\(\),new Promise\(\(\)=>\{{}}\);"
 )
 
 # guest-*.js (hashchange auto-reload):
@@ -134,8 +136,27 @@ def patch_preload_helper_reload(code: str) -> str:
 def patch_router_lazy_reload(code: str) -> str:
     """Guard TanStack Router lazy-route chunk reload during voice input or unsent drafts."""
     match = _match_once(ROUTER_RELOAD_RE, code, "TanStack Router lazy-route reload")
-    key_var, err_var, should_reload_var, promise_var, comp_var, props_var = match.groups()
+    (
+        load_fn,
+        promise_var,
+        importer_var,
+        mod_var,
+        comp_cache_var,
+        export_name_var,
+        catch_arg,
+        err_var,
+        is_chunk_err_fn,
+        key_var,
+        should_reload_var,
+        comp_var,
+        props_var,
+    ) = match.groups()
     replacement = (
+        f"{load_fn}=()=>({promise_var}||={importer_var}().then({mod_var}=>{{{promise_var}=void 0,{comp_cache_var}={mod_var}[{export_name_var}??`default`]}})"
+        f".catch({catch_arg}=>{{"
+        f"const trialGuard=trialGetSharedReloadGuard?.();"
+        f"if(trialGuard?.consumeRollbackClearedError?.({catch_arg})){{{promise_var}=void 0,{err_var}=void 0,{should_reload_var}=!1;return {load_fn}()}}"
+        f"if({err_var}={catch_arg},{is_chunk_err_fn}({err_var})&&{err_var} instanceof Error&&typeof window<`u`&&typeof sessionStorage<`u`){{"
         f"let {key_var}=`tanstack_router_reload:${{{err_var}.message}}`;"
         f"sessionStorage.getItem({key_var})||(sessionStorage.setItem({key_var},`1`),{should_reload_var}=!0)}}}}),{promise_var}),"
         f"{comp_var}=function({props_var}){{"
