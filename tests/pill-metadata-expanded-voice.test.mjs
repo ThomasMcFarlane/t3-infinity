@@ -1471,6 +1471,93 @@ test("mo-1j2mzu R3: inline fallback VoiceTranscriptPopover anchors above voiceDo
   }
 });
 
+test("mo-1j2mzu: VoiceTranscriptPopover never overlaps voiceDockEl in constrained draft pane (availableAbove < 96)", () => {
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    innerWidth: 420,
+    innerHeight: 600,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  try {
+    const voiceDockStore = createVoiceDockStore();
+    voiceDockStore.setVoiceDockActive("hq0:constrained", true);
+    voiceDockStore.setVoiceStatus("hq0:constrained", {
+      active: true,
+      phase: "recording",
+      transcript: "Testing constrained draft pane transcript placement",
+    });
+
+    const renderConstrained = ({ paneRect, slotRect, dockRect }) => {
+      const paneEl = {
+        getBoundingClientRect: () => paneRect,
+      };
+      const slotEl = {
+        closest: (selector) => (selector.includes("[data-t3-split-chat]") ? paneEl : null),
+        getBoundingClientRect: () => slotRect,
+      };
+      const dockEl = {
+        closest: (selector) => (selector.includes("[data-t3-split-chat]") ? paneEl : null),
+        getBoundingClientRect: () => dockRect,
+      };
+      const popReact = makeFakeReact();
+      const renderOnce = () => {
+        popReact.resetRender();
+        return VoiceTranscriptPopover({
+          React: popReact.React,
+          jsx,
+          chatKey: "hq0:constrained",
+          voiceDockStore,
+          anchorEl: slotEl,
+          voiceDockEl: dockEl,
+        });
+      };
+      renderOnce();
+      const tree = renderOnce();
+      popReact.cleanup();
+      return tree;
+    };
+
+    // Case A: availableAbove = (80 - 8) - (0 + 8) = 64 (< 96), availableBelow = (160 - 8) - (120 + 8) = 24.
+    // Must stay strictly above voiceDockEl (bottom edge <= dockTop - 8), never overlapping it.
+    const abovePane = { left: 0, top: 0, right: 390, bottom: 160, width: 390, height: 160 };
+    const aboveSlot = { left: 10, top: 80, right: 380, bottom: 120, width: 370, height: 40 };
+    const aboveDock = { left: 10, top: 80, right: 210, bottom: 112, width: 200, height: 32 };
+    const aboveTree = renderConstrained({ paneRect: abovePane, slotRect: aboveSlot, dockRect: aboveDock });
+    assert.equal(aboveTree.props.style.top, "auto");
+    assert.equal(aboveTree.props.style.bottom, "48px", "120 - 80 + 8 = 48px clears voiceDockEl.top by 8px");
+    assert.equal(aboveTree.props.style.maxHeight, "64px");
+    const aboveBottomY = aboveSlot.bottom - Number.parseFloat(aboveTree.props.style.bottom);
+    assert.ok(aboveBottomY <= aboveDock.top - 8, `popover bottom ${aboveBottomY} must clear dock top ${aboveDock.top}`);
+
+    // Case B: availableAbove = (50 - 8) - (0 + 8) = 34 (< 96), availableBelow = (300 - 8) - (90 + 8) = 194.
+    // More room below -> place strictly below anchorBottom/voiceDockEl.bottom (top >= dockBottom + 8).
+    const belowPane = { left: 0, top: 0, right: 390, bottom: 300, width: 390, height: 300 };
+    const belowSlot = { left: 10, top: 50, right: 380, bottom: 90, width: 370, height: 40 };
+    const belowDock = { left: 10, top: 50, right: 210, bottom: 82, width: 200, height: 32 };
+    const belowTree = renderConstrained({ paneRect: belowPane, slotRect: belowSlot, dockRect: belowDock });
+    assert.equal(belowTree.props.style.bottom, "auto");
+    assert.equal(belowTree.props.style.top, "48px", "90 - 50 + 8 = 48px clears anchorBottom by 8px");
+    assert.equal(belowTree.props.style.maxHeight, "194px");
+    const belowTopY = belowSlot.top + Number.parseFloat(belowTree.props.style.top);
+    assert.ok(belowTopY >= belowDock.bottom + 8, `popover top ${belowTopY} must clear dock bottom ${belowDock.bottom}`);
+
+    // Case C: extremely short pane (availableAbove = 10, availableBelow = 0) still clears voiceDockEl above
+    // with maxHeight floored at 40px.
+    const tinyPane = { left: 0, top: 0, right: 390, bottom: 72, width: 390, height: 72 };
+    const tinySlot = { left: 10, top: 26, right: 380, bottom: 66, width: 370, height: 40 };
+    const tinyDock = { left: 10, top: 26, right: 210, bottom: 58, width: 200, height: 32 };
+    const tinyTree = renderConstrained({ paneRect: tinyPane, slotRect: tinySlot, dockRect: tinyDock });
+    assert.equal(tinyTree.props.style.top, "auto");
+    assert.equal(tinyTree.props.style.bottom, "48px");
+    assert.equal(tinyTree.props.style.maxHeight, "40px");
+    const tinyBottomY = tinySlot.bottom - Number.parseFloat(tinyTree.props.style.bottom);
+    assert.ok(tinyBottomY <= tinyDock.top - 8, `popover bottom ${tinyBottomY} must clear dock top ${tinyDock.top}`);
+  } finally {
+    globalThis.window = prevWin;
+  }
+});
+
 test("mo-sgieg3: voiceSlotRect parsing, computeInsetVoiceDockStyle, unregisterDockHost, and compact inset CSS", () => {
   // 1. normaliseVoiceSlotRect validates strict finite numbers and rejects coerced types/invalid bounds.
   assert.deepEqual(

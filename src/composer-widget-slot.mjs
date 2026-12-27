@@ -4088,11 +4088,15 @@ export function VoiceTranscriptPopover({
             : null));
 
       let anchorTop = Number.POSITIVE_INFINITY;
+      let anchorBottom = Number.NEGATIVE_INFINITY;
       let anchorRect = null;
       if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
         const aRect = anchorEl.getBoundingClientRect();
         if (aRect.height > 0 && Number.isFinite(aRect.top)) {
           anchorTop = Math.min(anchorTop, aRect.top);
+        }
+        if (aRect.height > 0 && Number.isFinite(aRect.bottom)) {
+          anchorBottom = Math.max(anchorBottom, aRect.bottom);
         }
         if (aRect.width > 0 && Number.isFinite(aRect.left)) {
           anchorRect = aRect;
@@ -4102,6 +4106,9 @@ export function VoiceTranscriptPopover({
         const vRect = voiceDockEl.getBoundingClientRect();
         if (vRect.height > 0 && Number.isFinite(vRect.top)) {
           anchorTop = Math.min(anchorTop, vRect.top);
+        }
+        if (vRect.height > 0 && Number.isFinite(vRect.bottom)) {
+          anchorBottom = Math.max(anchorBottom, vRect.bottom);
         }
         if (!anchorRect && vRect.width > 0 && Number.isFinite(vRect.left)) {
           anchorRect = vRect;
@@ -4116,9 +4123,15 @@ export function VoiceTranscriptPopover({
         if (oRect.height > 0 && Number.isFinite(oRect.top)) {
           anchorTop = Math.min(anchorTop, oRect.top);
         }
+        if (oRect.height > 0 && Number.isFinite(oRect.bottom)) {
+          anchorBottom = Math.max(anchorBottom, oRect.bottom);
+        }
       }
       if (!Number.isFinite(anchorTop)) {
         anchorTop = hRect ? hRect.bottom - 56 : lRect.top;
+      }
+      if (!Number.isFinite(anchorBottom)) {
+        anchorBottom = hRect ? hRect.bottom : lRect.bottom;
       }
 
       const paneLeft = hRect ? Math.round((hRect.left - lRect.left) * 100) / 100 : 0;
@@ -4133,6 +4146,9 @@ export function VoiceTranscriptPopover({
       const availableAbove = hRect
         ? Math.floor((anchorTop - gap) - (hRect.top + topMargin))
         : 220;
+      const availableBelow = hRect && Number.isFinite(anchorBottom)
+        ? Math.floor((hRect.bottom - topMargin) - (anchorBottom + gap))
+        : 0;
 
       let next;
       if (availableAbove >= 96) {
@@ -4144,15 +4160,23 @@ export function VoiceTranscriptPopover({
           maxWidth: `${maxWidth}px`,
           maxHeight: `${Math.min(220, availableAbove)}px`,
         };
-      } else {
-        const top = Math.max(topMargin, Math.round((hRect.top - lRect.top + topMargin) * 100) / 100);
-        const clampedMaxHeight = Math.min(220, Math.max(96, Math.floor(hRect.height * 0.45)));
+      } else if (availableBelow > availableAbove && availableBelow > 0) {
+        const top = Math.round((anchorBottom - lRect.top + gap) * 100) / 100;
         next = {
           left: `${centerX}px`,
           top: `${top}px`,
           bottom: "auto",
           maxWidth: `${maxWidth}px`,
-          maxHeight: `${clampedMaxHeight}px`,
+          maxHeight: `${Math.min(220, Math.max(40, availableBelow))}px`,
+        };
+      } else {
+        const bottom = Math.max(gap, Math.round((lRect.bottom - anchorTop + gap) * 100) / 100);
+        next = {
+          left: `${centerX}px`,
+          bottom: `${bottom}px`,
+          top: "auto",
+          maxWidth: `${maxWidth}px`,
+          maxHeight: `${Math.max(40, availableAbove)}px`,
         };
       }
       setOverlayStyle((prev) => (
