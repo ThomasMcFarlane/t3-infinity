@@ -7,6 +7,11 @@ IMPORTS = (
     'from "./trial-system-event-rows.mjs";\n'
 )
 
+CHAT_IMPORTS = (
+    'import {renderQueuedSystemEventOrBubble} '
+    'from "./trial-system-event-rows.mjs";\n'
+)
+
 USER_MESSAGE_DISPATCH_RE = re.compile(
     r"(?P<attr_fn>[A-Za-z_$][\w$]*)\((?P<row_var>[A-Za-z_$][\w$]*)\.message\)\.attribution==="
     r"(?P<q>[`'\"])automation(?P=q)\?"
@@ -16,7 +21,21 @@ USER_MESSAGE_DISPATCH_RE = re.compile(
     r"\{row:(?P=row_var),note:(?P=note_var)\}\)"
 )
 
+QUEUED_MESSAGE_RETURN_RE = re.compile(
+    r"return (?P<cache>[A-Za-z_$][\w$]*)\[(?P<i1>\d+)\]!==(?P<bubble>[A-Za-z_$][\w$]*)"
+    r"\|\|(?P=cache)\[(?P<i2>\d+)\]!==(?P<actions>[A-Za-z_$][\w$]*)"
+    r"\|\|(?P=cache)\[(?P<i3>\d+)\]!==(?P<lead1>[A-Za-z_$][\w$]*)"
+    r"\|\|(?P=cache)\[(?P<i4>\d+)\]!==(?P<lead2>[A-Za-z_$][\w$]*)"
+    r"\?\((?P<out>[A-Za-z_$][\w$]*)=\(0,(?P<jsx>[A-Za-z_$][\w$]*)\.jsxs\)\((?P=jsx)\.Fragment,"
+    r"\{children:\[(?P=lead1),(?P=lead2),(?P=bubble),(?P=actions)\]\}\),"
+    r"(?P=cache)\[(?P=i1)\]=(?P=bubble),(?P=cache)\[(?P=i2)\]=(?P=actions),"
+    r"(?P=cache)\[(?P=i3)\]=(?P=lead1),(?P=cache)\[(?P=i4)\]=(?P=lead2),"
+    r"(?P=cache)\[(?P<i5>\d+)\]=(?P=out)\):(?P=out)=(?P=cache)\[(?P=i5)\],(?P=out)"
+)
+
 REACT_USE_RE = re.compile(r"\(0,([A-Za-z_$][\w$]*)\.use\)\(")
+REACT_USESTATE_RE = re.compile(r"\(0,([A-Za-z_$][\w$]*)\.useState\)\(")
+ENCLOSING_FN_RE = re.compile(r"function [A-Za-z_$][\w$]*\(([A-Za-z_$][\w$]*)\)\{")
 
 
 def transform_system_event_rows(code: str) -> str:
@@ -56,6 +75,46 @@ def transform_system_event_rows(code: str) -> str:
     return code[: match.start()] + replacement + code[match.end() :]
 
 
+def transform_queued_system_event_rows(code: str) -> str:
+    """Wrap the queued/optimistic message bubble return in ChatView."""
+    matches = list(QUEUED_MESSAGE_RETURN_RE.finditer(code))
+    if len(matches) != 1:
+        raise ValueError(
+            f"Expected one queued message bubble return anchor in ChatView, found {len(matches)}"
+        )
+    match = matches[0]
+    fn_matches = list(ENCLOSING_FN_RE.finditer(code, max(0, match.start() - 6000), match.start()))
+    if not fn_matches:
+        raise ValueError(
+            "Could not locate enclosing queued message component function in ChatView"
+        )
+    fn_match = fn_matches[-1]
+    props_var = fn_match.group(1)
+    state_matches = list(REACT_USESTATE_RE.finditer(code, fn_match.start(), match.start()))
+    if not state_matches:
+        raise ValueError(
+            "Could not locate React namespace via useState() inside queued message component"
+        )
+    react_var = state_matches[-1].group(1)
+
+    jsx_var = match.group("jsx")
+    actions_var = match.group("actions")
+    original_expr = match.group(0)[len("return ") :]
+
+    replacement = (
+        f"return renderQueuedSystemEventOrBubble({{"
+        f"React:{react_var},"
+        f"jsx:{jsx_var},"
+        f"message:{props_var}.message,"
+        f"previewText:{props_var}.previewText,"
+        f"isEditing:{props_var}.isEditing,"
+        f"renderBubble:()=>({original_expr}),"
+        f"renderActions:()=>{actions_var}"
+        f"}})"
+    )
+    return code[: match.start()] + replacement + code[match.end() :]
+
+
 def patch_system_event_rows(patch, add_module):
     add_module("system-event-rows.mjs", "trial-system-event-rows.mjs")
     add_module("system-event-rows.css", "system-event-rows.css")
@@ -63,4 +122,9 @@ def patch_system_event_rows(patch, add_module):
         "ReadOnlyThreadTimeline",
         [transform_system_event_rows],
         prefix=IMPORTS,
+    )
+    patch(
+        "ChatView",
+        [transform_queued_system_event_rows],
+        prefix=CHAT_IMPORTS,
     )

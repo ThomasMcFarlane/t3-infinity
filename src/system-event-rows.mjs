@@ -2,7 +2,12 @@
 
 const MOMENTO_BRIDGE_PREFIX = "[momento-bridge]";
 const MOMENTO_BRIDGE_COLON_PREFIX = "[momento-bridge:";
+const MOMENTO_BRIDGE_BRACKET_RE = /^\[momento-bridge\]/i;
+const MOMENTO_BRIDGE_COLON_RE = /^\[momento-bridge:/i;
 const MOMENTO_AUTOMATED_DELIVERY_RE = /^\[momento-bridge:\s*automated delivery\b[^\]]*\]/i;
+const MOMENTO_KNOWN_ENVELOPE_RE = /^\[momento-bridge:\s*(?:automated delivery|alert|escalation|question|approval|decision|notification|bridge|event|delivery|status|reminder|digest|update|board|task|momento)\b[^\]]*\]/i;
+const MOMENTO_KNOWN_HEADER_WORD_RE = /^(?:automated|alert|escalation|question|approval|decision|notification|bridge|event|delivery|status|reminder|digest|update|board|task|momento)\b/i;
+const T3_RELAY_WRAPPER_RE = /^\[T3 Code:[^\]]*\]\s*/i;
 const BARE_EVENT_TYPE_RE = /^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+$/i;
 const SYSTEM_EVENT_PREFIX = "[system-event]";
 
@@ -109,11 +114,34 @@ export function getMessageOriginMeta(message, projectedItem = null) {
   };
 }
 
+function stripLeadingRelayWrappers(text) {
+  let rest = text;
+  // Unwrap leading `[T3 Code: ...]` relay envelopes (at most 3) before bridge detection.
+  for (let i = 0; i < 3; i += 1) {
+    const match = T3_RELAY_WRAPPER_RE.exec(rest);
+    if (!match) break;
+    rest = rest.slice(match[0].length).replace(/^\s+/, "");
+  }
+  return rest;
+}
+
+function hasLeadingStructuredHeader(bodyLines) {
+  for (let i = 0; i < bodyLines.length; i += 1) {
+    const line = bodyLines[i];
+    if (line.trim() === "") continue;
+    return parseHeaderLine(line) !== null;
+  }
+  return false;
+}
+
 /**
- * Parse a user timeline message string as a system/event delivery.
- * Bare `[momento-bridge]` and `[system-event]` messages require `creationSource === "mcp"`;
- * explicit `[momento-bridge: automated delivery, ...]` bridge envelopes are also accepted
- * because T3 Server / Momento Bridge can deliver them without `creationSource: "mcp"`.
+ * Parse a user timeline or queued message string as a system/event delivery.
+ * `[system-event]` and unrecognized `[momento-bridge: <custom>]` headers require
+ * `creationSource === "mcp"`. Known `[momento-bridge]` / `[momento-bridge: ...]`
+ * automated bridge envelopes (including alerts, escalations, questions, approvals,
+ * and messages wrapped in leading `[T3 Code: ...]` relay lines) are accepted without
+ * `creationSource === "mcp"` because queued, optimistic, promoted-steer, and
+ * rehydrated deliveries frequently omit MCP origin metadata.
  * Returns null if the message should render as a normal user chat bubble.
  */
 export function parseSystemEventMessage(text, options = {}) {
@@ -121,24 +149,25 @@ export function parseSystemEventMessage(text, options = {}) {
   const trimmed = text.trim();
   if (!trimmed) return null;
 
-  const isMomentoBracket = trimmed.startsWith(MOMENTO_BRIDGE_PREFIX);
-  const isMomentoColon = !isMomentoBracket && trimmed.startsWith(MOMENTO_BRIDGE_COLON_PREFIX);
+  const unwrapped = stripLeadingRelayWrappers(trimmed);
+  if (!unwrapped) return null;
+
+  const isMomentoBracket = MOMENTO_BRIDGE_BRACKET_RE.test(unwrapped);
+  const isMomentoColon = !isMomentoBracket && MOMENTO_BRIDGE_COLON_RE.test(unwrapped);
   const isMomento = isMomentoBracket || isMomentoColon;
-  const isSystem = trimmed.startsWith(SYSTEM_EVENT_PREFIX);
+  const isSystem = unwrapped.startsWith(SYSTEM_EVENT_PREFIX);
   if (!isMomento && !isSystem) return null;
 
   const meta = getMessageOriginMeta(options.message ?? null, options.projectedItem ?? null);
-  const lines = trimmed.split(/\r?\n/);
+  const lines = unwrapped.split(/\r?\n/);
   const firstLine = lines[0] ?? "";
   const isAutomatedDeliveryEnvelope = isMomentoColon && MOMENTO_AUTOMATED_DELIVERY_RE.test(firstLine);
-  if (!isAutomatedDeliveryEnvelope && meta.creationSource !== "mcp") {
-    return null;
-  }
+  const isKnownColonEnvelope = isMomentoColon && MOMENTO_KNOWN_ENVELOPE_RE.test(firstLine);
 
   let prefix = SYSTEM_EVENT_PREFIX;
   let restHeader = "";
   if (isMomentoBracket) {
-    prefix = MOMENTO_BRIDGE_PREFIX;
+    prefix = firstLine.slice(0, MOMENTO_BRIDGE_PREFIX.length);
     restHeader = firstLine.slice(prefix.length).trim();
   } else if (isMomentoColon) {
     const closeBracketIdx = firstLine.indexOf("]");
@@ -146,7 +175,7 @@ export function parseSystemEventMessage(text, options = {}) {
       prefix = firstLine.slice(0, closeBracketIdx + 1);
       restHeader = firstLine.slice(closeBracketIdx + 1).trim();
     } else {
-      prefix = MOMENTO_BRIDGE_COLON_PREFIX;
+      prefix = firstLine.slice(0, MOMENTO_BRIDGE_COLON_PREFIX.length);
       restHeader = firstLine.slice(prefix.length).trim();
     }
   } else {
@@ -161,7 +190,7 @@ export function parseSystemEventMessage(text, options = {}) {
       firstBodyIdx += 1;
     }
     const candidate = (bodyLines[firstBodyIdx] ?? "").trim();
-    if (candidate.startsWith(MOMENTO_BRIDGE_PREFIX)) {
+    if (MOMENTO_BRIDGE_BRACKET_RE.test(candidate)) {
       restHeader = candidate.slice(MOMENTO_BRIDGE_PREFIX.length).trim();
       bodyLines = bodyLines.slice(firstBodyIdx + 1);
     } else if (BARE_EVENT_TYPE_RE.test(candidate)) {
@@ -171,6 +200,15 @@ export function parseSystemEventMessage(text, options = {}) {
   }
 
   const eventType = restHeader ? restHeader.split(/\s+/, 1)[0] : "";
+  const isStructuredMomentoBracket = isMomentoBracket && (
+    BARE_EVENT_TYPE_RE.test(eventType) ||
+    MOMENTO_KNOWN_HEADER_WORD_RE.test(restHeader) ||
+    hasLeadingStructuredHeader(bodyLines)
+  );
+  const allowWithoutMcp = isAutomatedDeliveryEnvelope || isKnownColonEnvelope || isStructuredMomentoBracket;
+  if (!allowWithoutMcp && meta.creationSource !== "mcp") {
+    return null;
+  }
 
   const fields = {};
   let answersStartIndex = -1;
@@ -304,6 +342,7 @@ export function SystemEventRow({
   jsx,
   parsed,
   note = null,
+  state = null,
   defaultExpanded = false,
 }) {
   const [expanded, setExpanded] = React.useState(Boolean(defaultExpanded));
@@ -346,18 +385,36 @@ export function SystemEventRow({
     children: jsxFn("path", { d: "M4 6l4 4 4-4" }),
   });
 
+  const stateLabel = state === "queued"
+    ? "Queued"
+    : state === "steer" || state === "promoted_queued_to_steer"
+      ? "Steer"
+      : "";
+
   const headerChildren = [
     iconNode,
     jsxFn("span", {
       className: "t3-system-event-badge",
       children: parsed.badge,
     }),
+  ];
+
+  if (stateLabel) {
+    headerChildren.push(
+      jsxFn("span", {
+        className: "t3-system-event-state",
+        children: stateLabel,
+      }),
+    );
+  }
+
+  headerChildren.push(
     jsxFn("span", {
       className: "t3-system-event-summary",
       title: primarySummary,
       children: primarySummary,
     }),
-  ];
+  );
 
   if (secondaryId) {
     headerChildren.push(
@@ -463,11 +520,18 @@ export function SystemEventRow({
   return jsxsFn("div", {
     className: "t3-system-event-row",
     "data-t3-system-event": parsed.kind,
+    ...(state ? { "data-t3-system-event-state": state } : {}),
     ...(parsed.questionId ? { "data-question-id": parsed.questionId } : {}),
     ...(parsed.decision ? { "data-decision": parsed.decision } : {}),
     "data-user-message-attribution": "system-event",
     children,
   });
+}
+
+function getSteerState(message, projectedItem = null) {
+  const intent = message?.inputIntent ?? projectedItem?.item?.inputIntent ?? null;
+  if (intent === "steer" || intent === "promoted_queued_to_steer") return intent;
+  return null;
 }
 
 /**
@@ -484,10 +548,10 @@ export function renderSystemEventOrUserRow({
   renderUser,
 }) {
   const message = row?.message ?? null;
-  const text = typeof parsedMessage?.text === "string"
-    ? parsedMessage.text
-    : typeof message?.text === "string"
-      ? message.text
+  const text = typeof message?.text === "string" && message.text.trim()
+    ? message.text
+    : typeof parsedMessage?.text === "string"
+      ? parsedMessage.text
       : "";
   const parsed = parseSystemEventMessage(text, {
     message,
@@ -500,6 +564,7 @@ export function renderSystemEventOrUserRow({
       jsx,
       parsed,
       note,
+      state: getSteerState(message, row?.projectedItem ?? null),
     });
   }
 
@@ -507,4 +572,41 @@ export function renderSystemEventOrUserRow({
     return renderAutomation();
   }
   return renderUser();
+}
+
+/**
+ * Dispatcher called from ChatView's queued/optimistic message bubble component.
+ * Keeps queued `[momento-bridge]` and `[system-event]` deliveries collapsed in compact
+ * pills while preserving queued action controls (Send now, Edit, Cancel, Reorder).
+ */
+export function renderQueuedSystemEventOrBubble({
+  React,
+  jsx,
+  message = null,
+  previewText = "",
+  isEditing = false,
+  renderBubble,
+  renderActions = null,
+}) {
+  if (isEditing) return renderBubble();
+  const text = typeof message?.text === "string" && message.text.trim()
+    ? message.text
+    : typeof previewText === "string"
+      ? previewText
+      : "";
+  const parsed = parseSystemEventMessage(text, { message });
+  if (!parsed) return renderBubble();
+
+  const jsxsFn = jsx.jsxs ?? jsx.jsx;
+  const children = [
+    jsx.jsx(SystemEventRow, {
+      React,
+      jsx,
+      parsed,
+      state: "queued",
+    }),
+  ];
+  const actions = renderActions ? renderActions() : null;
+  if (actions) children.push(actions);
+  return jsxsFn(React.Fragment, { children });
 }

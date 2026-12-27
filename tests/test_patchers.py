@@ -1936,12 +1936,54 @@ store.reset();
                 ("system-event-rows.css", "system-event-rows.css"),
             ],
         )
-        self.assertEqual(len(bundles), 1)
+        self.assertEqual(len(bundles), 2)
         bundle_name, replacements, prefix = bundles[0]
         self.assertEqual(bundle_name, "ReadOnlyThreadTimeline")
         self.assertIn("renderSystemEventOrUserRow", prefix)
         self.assertIn("./trial-system-event-rows.mjs", prefix)
         self.assertEqual(len(replacements), 1)
+
+        chat_bundle_name, chat_replacements, chat_prefix = bundles[1]
+        self.assertEqual(chat_bundle_name, "ChatView")
+        self.assertIn("renderQueuedSystemEventOrBubble", chat_prefix)
+        self.assertIn("./trial-system-event-rows.mjs", chat_prefix)
+        self.assertEqual(len(chat_replacements), 1)
+
+        queued_transform = ns["transform_queued_system_event_rows"]
+        sample_dl = (
+            "function DL(e){let t=(0,Q.c)(49),n=mu(),[u,d]=(0,Z.useState)(!1),"
+            "b=null,x=null,O=null,A=null,j;"
+            "return t[44]!==O||t[45]!==A||t[46]!==b||t[47]!==x?"
+            "(j=(0,$.jsxs)($.Fragment,{children:[b,x,O,A]}),"
+            "t[44]=O,t[45]=A,t[46]=b,t[47]=x,t[48]=j):j=t[48],j}"
+        )
+        patched_dl = queued_transform(sample_dl)
+        self.assertIn(
+            "return renderQueuedSystemEventOrBubble({React:Z,jsx:$,message:e.message,"
+            "previewText:e.previewText,isEditing:e.isEditing,"
+            "renderBubble:()=>(t[44]!==O||t[45]!==A||t[46]!==b||t[47]!==x?"
+            "(j=(0,$.jsxs)($.Fragment,{children:[b,x,O,A]}),"
+            "t[44]=O,t[45]=A,t[46]=b,t[47]=x,t[48]=j):j=t[48],j),"
+            "renderActions:()=>A})",
+            patched_dl,
+        )
+
+        # 0.1.19 minified variable names (w$)
+        sample_w = (
+            "function w$(p){let t=(0,Q.c)(44),[u,d]=(0,R.useState)(!1),"
+            "_=null,v=null,T=null,D=null,O;"
+            "return t[39]!==T||t[40]!==D||t[41]!==_||t[42]!==v?"
+            "(O=(0,J.jsxs)(J.Fragment,{children:[_,v,T,D]}),"
+            "t[39]=T,t[40]=D,t[41]=_,t[42]=v,t[43]=O):O=t[43],O}"
+        )
+        patched_w = queued_transform(sample_w)
+        self.assertIn("React:R,jsx:J,message:p.message,previewText:p.previewText,isEditing:p.isEditing", patched_w)
+        self.assertIn("renderActions:()=>D", patched_w)
+
+        with self.assertRaises(ValueError):
+            queued_transform("function DL(){return null}")
+        with self.assertRaises(ValueError):
+            queued_transform(sample_dl + sample_dl)
 
         transform = ns["transform_system_event_rows"]
         sample_ry = (
