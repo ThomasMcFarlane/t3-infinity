@@ -2470,7 +2470,7 @@ export function validateQuestionDrafts(question, drafts = {}) {
     const allowFreeText = prompt.allow_free_text !== false;
     const hasFreeText = allowFreeText && typeof draft?.freeText === "string" && draft.freeText.trim().length > 0;
     const hasReview = hasMarkdownReviewDraftContent(prompt, draft);
-    if (!hasSelection && !hasFreeText && !hasReview) {
+    if (prompt.required !== false && !hasSelection && !hasFreeText && !hasReview) {
       return {
         valid: false,
         error: "Select an option or enter a reply for each prompt before submitting.",
@@ -2761,8 +2761,55 @@ export function createMomentoApiClient({
   let nextTokenRetryAtMs = 0;
   let lastTokenError = null;
 
+  // Split panes share a client. Share identical reads too, but abort the transport
+  // only when the last subscriber leaves. Never cache question responses.
+  const reads = new Map();
+  const lastTasks = new Map();
+  let inboxSnapshot = null;
+  function sharedRead(key, signal, read, onEarlyError = null) {
+    if (signal?.aborted) return Promise.reject(createAbortError(signal));
+    let entry = reads.get(key);
+    if (!entry) {
+      const controller = new AbortController();
+      entry = { controller, readers: 0, earlyErrorListeners: new Set() };
+      reads.set(key, entry);
+      const notifyEarlyError = (err) => {
+        for (const listener of entry.earlyErrorListeners) {
+          try { listener(err); } catch { /* ignore listener errors */ }
+        }
+      };
+      entry.promise = read(controller.signal, notifyEarlyError).finally(() => {
+        if (reads.get(key) === entry) reads.delete(key);
+      });
+    }
+    entry.readers++;
+    if (typeof onEarlyError === "function") {
+      entry.earlyErrorListeners.add(onEarlyError);
+    }
+    return new Promise((resolve, reject) => {
+      let active = true;
+      const release = () => {
+        if (!active) return;
+        active = false;
+        signal?.removeEventListener("abort", abort);
+        if (typeof onEarlyError === "function") {
+          entry.earlyErrorListeners.delete(onEarlyError);
+        }
+        if (--entry.readers === 0 && reads.get(key) === entry) {
+          reads.delete(key);
+          entry.controller.abort();
+        }
+      };
+      const abort = () => { release(); reject(createAbortError(signal)); };
+      signal?.addEventListener("abort", abort, { once: true });
+      entry.promise.then(resolve, reject).finally(release);
+    });
+  }
+
   function invalidateToken(expectedToken) {
     if (expectedToken === undefined || cachedToken === expectedToken) {
+      inboxSnapshot = null;
+      lastTasks.clear();
       cachedToken = null;
       expiresAtMs = 0;
     }
@@ -2913,8 +2960,23 @@ export function createMomentoApiClient({
     if (typeof threadKey === "string" && threadKey.trim()) params.set("thread_key", threadKey.trim());
     if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) params.set("limit", String(Math.floor(limit)));
     const qs = params.toString();
-    const data = await authedJson(`/api/v1/questions${qs ? `?${qs}` : ""}`, { method: "GET", signal });
-    return Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+    const path = `/api/v1/questions${qs ? `?${qs}` : ""}`;
+    return sharedRead(path, signal, async (transport) => {
+      const items = [];
+      const seen = new Set();
+      let cursor;
+      do {
+        if (cursor) params.set("cursor", cursor);
+        const page = await authedJson(`/api/v1/questions?${params}`, { method: "GET", signal: transport });
+        if (Array.isArray(page)) return page;
+        if (!Array.isArray(page?.items)) throw new Error("Invalid question list.");
+        items.push(...page.items);
+        cursor = page.next_cursor;
+        if (cursor && seen.has(cursor)) throw new Error("Repeated question list cursor.");
+        seen.add(cursor);
+      } while (cursor);
+      return items;
+    });
   }
 
   async function listQuestionsForThread({
@@ -3080,12 +3142,13 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return parsed ?? {};
   }
 
-  async function listIssues({ status = null, project = null, threadKey = null, limit = 100 } = {}, signal) {
+  async function listIssues({ status = null, project = null, threadKey = null, limit = 100, sort = null } = {}, signal) {
     const params = new URLSearchParams();
     if (typeof status === "string" && status.trim()) params.set("status", status.trim());
     if (typeof project === "string" && project.trim()) params.set("project", project.trim());
     if (typeof threadKey === "string" && threadKey.trim()) params.set("thread_key", threadKey.trim());
     if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) params.set("limit", String(Math.floor(limit)));
+    if (sort) params.set("sort", sort);
     const qs = params.toString();
     const data = await authedJson(`/api/v1/issues${qs ? `?${qs}` : ""}`, { method: "GET", signal });
     return Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
@@ -3223,7 +3286,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             accept: "image/png,image/webp,image/svg+xml,image/x-icon,image/*;q=0.8",
           });
           if (!response.ok) {
-            iconDataUriCache.set(safeUrl, null);
+            if (response.status === 404) iconDataUriCache.set(safeUrl, null);
             return null;
           }
           const rawCt = response.headers?.get?.("content-type")
@@ -3317,6 +3380,93 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return blob;
   }
 
+  async function loadInbox(signal, onEarlyError = null) {
+    const projects = await listProjects(signal);
+    const visible = new Set(projects.map((project) => project.key));
+    for (const key of lastTasks.keys()) if (!visible.has(key)) lastTasks.delete(key);
+    const discoveredIcons = {};
+    let unavailable = 0;
+    for (const proj of projects) {
+      if (proj?.key && proj?.icon_url) {
+        discoveredIcons[proj.key] = proj.icon_url;
+      }
+    }
+    if (projects.length === 0) {
+      return {
+        project: null,
+        projectThreadLink: null,
+        allItems: [],
+        scopedItems: [],
+        runningTasks: [],
+        activeTasks: [],
+        waitingTasks: [],
+        projectIconUrls: discoveredIcons,
+        treeIssueIds: undefined,
+        activeTreeIssueIds: undefined,
+        treeThreadKeys: [],
+        hasCompleteCounts: false,
+      };
+    }
+    const errors = [];
+    let succeededCount = 0;
+    const chunks = await mapWithConcurrency(projects, INBOX_PROJECT_CONCURRENCY, async (proj) => {
+      if (!proj?.key) return [];
+      try {
+        const status = await getOrchestratorStatus(proj.key, undefined, signal);
+        succeededCount += 1;
+        if (status?.icon_url) {
+          discoveredIcons[status.project ?? proj.key] = status.icon_url;
+        }
+        const items = buildFeedItems(status?.issues, undefined, status?.workers, status?.project ?? proj.key);
+        if (!signal.aborted) lastTasks.set(proj.key, items);
+        return items;
+      } catch (err) {
+        if (signal.aborted) throw err;
+        errors.push(err);
+        if (typeof onEarlyError === "function" && err && err?.name !== "AbortError") {
+          onEarlyError(err);
+        }
+        unavailable++;
+        if (err?.status === 404 || isMomentoAuthError(err)) {
+          lastTasks.delete(proj.key);
+          if (isMomentoAuthError(err)) inboxSnapshot = null;
+          return [];
+        }
+        return lastTasks.get(proj.key) ?? [];
+      }
+    });
+    const prioritizedErr = pickHighestSeverityMomentoError(errors);
+    if (prioritizedErr && (isMomentoAuthError(prioritizedErr) || !isTransientMomentoSyncError(prioritizedErr))) {
+      if (isMomentoAuthError(prioritizedErr)) {
+        lastTasks.clear();
+        inboxSnapshot = null;
+      }
+      throw prioritizedErr;
+    }
+    if (succeededCount === 0 && prioritizedErr) {
+      throw prioritizedErr;
+    }
+    const allItems = chunks.flat();
+    const runningTasks = selectFeedTasks(allItems);
+    const activeTasks = runningTasks.filter((i) => RUNNING_TASK_STATUSES.has(String(i.status ?? "").toLowerCase()));
+    const waitingTasks = runningTasks.filter((i) => !RUNNING_TASK_STATUSES.has(String(i.status ?? "").toLowerCase()));
+    return {
+      project: null,
+      projectThreadLink: null,
+      unavailable,
+      allItems,
+      scopedItems: allItems,
+      runningTasks,
+      activeTasks,
+      waitingTasks,
+      projectIconUrls: discoveredIcons,
+      treeIssueIds: undefined,
+      activeTreeIssueIds: undefined,
+      treeThreadKeys: [],
+      hasCompleteCounts: false,
+    };
+  }
+
   async function loadPinnedFeedData({
     scope = "thread",
     projectKey = null,
@@ -3327,78 +3477,29 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     environmentId = null,
     subtaskThreadKeys = [],
     orchestratorThreadLink = null,
+    reuseInbox = false,
     onEarlyError = null,
   } = {}, signal = undefined) {
     const normScope = typeof scope === "string" ? scope.trim().toLowerCase() : "thread";
     const discoveredIcons = {};
 
     if (normScope === "inbox" || normScope === "all") {
-      const projects = await listProjects(signal);
-      for (const proj of projects) {
-        if (proj?.key && proj?.icon_url) {
-          discoveredIcons[proj.key] = proj.icon_url;
-        }
+      if (reuseInbox && inboxSnapshot && now() - inboxSnapshot.at < (pollIntervalMs || DEFAULT_POLL_INTERVAL_MS)) {
+        return inboxSnapshot.data;
       }
-      if (projects.length === 0) {
-        return {
-          project: null,
-          projectThreadLink: null,
-          allItems: [],
-          scopedItems: [],
-          runningTasks: [],
-          activeTasks: [],
-          waitingTasks: [],
-          projectIconUrls: discoveredIcons,
-          treeIssueIds: undefined,
-          activeTreeIssueIds: undefined,
-          treeThreadKeys: [],
-          hasCompleteCounts: false,
-        };
-      }
-      const errors = [];
-      let succeededCount = 0;
-      const chunks = await mapWithConcurrency(projects, INBOX_PROJECT_CONCURRENCY, async (proj) => {
-        if (!proj?.key) return [];
+      return sharedRead("inbox", signal, async (transport, notifyEarlyError) => {
         try {
-          const status = await getOrchestratorStatus(proj.key, undefined, signal);
-          succeededCount += 1;
-          if (status?.icon_url) {
-            discoveredIcons[status.project ?? proj.key] = status.icon_url;
-          }
-          return buildFeedItems(status?.issues, undefined, status?.workers, status?.project ?? proj.key);
+          const data = await loadInbox(transport, notifyEarlyError);
+          if (!transport.aborted) inboxSnapshot = data.unavailable ? null : { at: now(), data };
+          return data;
         } catch (err) {
-          errors.push(err);
-          if (typeof onEarlyError === "function" && err && err?.name !== "AbortError") {
-            onEarlyError(err);
+          if (!transport.aborted && isMomentoAuthError(err)) {
+            lastTasks.clear();
+            inboxSnapshot = null;
           }
-          return [];
+          throw err;
         }
-      });
-      const prioritizedErr = pickHighestSeverityMomentoError(errors);
-      if (prioritizedErr && (isMomentoAuthError(prioritizedErr) || !isTransientMomentoSyncError(prioritizedErr))) {
-        throw prioritizedErr;
-      }
-      if (succeededCount === 0 && prioritizedErr) {
-        throw prioritizedErr;
-      }
-      const allItems = chunks.flat();
-      const runningTasks = selectFeedTasks(allItems);
-      const activeTasks = runningTasks.filter((i) => RUNNING_TASK_STATUSES.has(String(i.status ?? "").toLowerCase()));
-      const waitingTasks = runningTasks.filter((i) => !RUNNING_TASK_STATUSES.has(String(i.status ?? "").toLowerCase()));
-      return {
-        project: null,
-        projectThreadLink: null,
-        allItems,
-        scopedItems: allItems,
-        runningTasks,
-        activeTasks,
-        waitingTasks,
-        projectIconUrls: discoveredIcons,
-        treeIssueIds: undefined,
-        activeTreeIssueIds: undefined,
-        treeThreadKeys: [],
-        hasCompleteCounts: false,
-      };
+      }, onEarlyError);
     }
 
     // Project or Thread scope
@@ -3440,7 +3541,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     let fullIssues;
     let hasCompleteCounts = false;
     try {
-      const listed = await listIssues({ project: canonicalProject, limit: ISSUE_LIST_LIMIT }, signal);
+      const listed = await listIssues({ project: canonicalProject, limit: ISSUE_LIST_LIMIT, sort: "updated" }, signal);
       fullIssues = listed;
       hasCompleteCounts = listed.length < ISSUE_LIST_LIMIT;
     } catch (err) {
@@ -3493,7 +3594,48 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     };
   }
 
-  function startLiveUpdates({
+  // Panes with the same subscription share the stream and fallback poll.
+  // Closing a pane removes only its callbacks, even during reconnect.
+  const subscriptions = new Map();
+  function startLiveUpdates(options = {}) {
+    const { eventTypes = null, intervalMs = pollIntervalMs } = options;
+    const key = JSON.stringify([eventTypes, intervalMs]);
+    let group = subscriptions.get(key);
+    const listener = { ...options };
+    if (!group) {
+      const listeners = new Set();
+      const notify = (name, ...args) => {
+        let handled = true;
+        for (const subscriber of [...listeners]) {
+          try {
+            if (subscriber[name]?.(...args) !== true) handled = false;
+          } catch {
+            // A failed pane must not prevent delivery to the next pane.
+            handled = false;
+          }
+        }
+        return handled;
+      };
+      const stop = connectLiveUpdates({
+        eventTypes, intervalMs,
+        onEvent: (...args) => notify("onEvent", ...args),
+        onOpen: (...args) => notify("onOpen", ...args),
+        onRefresh: () => notify("onRefresh"),
+        onError: (error) => notify("onError", error),
+      });
+      group = { listeners, stop };
+      subscriptions.set(key, group);
+    }
+    group.listeners.add(listener);
+    return () => {
+      if (group.listeners.delete(listener) && !group.listeners.size) {
+        subscriptions.delete(key);
+        group.stop();
+      }
+    };
+  }
+
+  function connectLiveUpdates({
     onRefresh,
     onEvent,
     onOpen,
@@ -3516,7 +3658,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
 
     const triggerDebouncedRefresh = () => {
       if (stopped || typeof onRefresh !== "function") return;
-      if (debounceTimer) clearTimeout(debounceTimer);
+      if (debounceTimer) return; // A steady stream must not postpone updates indefinitely.
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
         if (!stopped) onRefresh();
@@ -3578,13 +3720,16 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         }
         const sseState = { buffer: "", frameId: null, frameEvent: null, dataLines: [], lastEventId };
         const handleEvent = (evt, id, eventName) => {
+          sseFailures = 0; // A 200 followed by immediate EOF is still a failed stream.
           if (id) lastEventId = id;
+          const kind = String(evt?.kind || evt?.type || eventName || "").toLowerCase();
           try {
-            onEvent?.(evt, id ?? lastEventId, eventName ?? null);
+            const handled = onEvent?.(evt, id ?? lastEventId, eventName ?? null);
+            if (handled === true) return;
           } catch {
             // Do not break SSE stream consumption on consumer handler errors.
           }
-          triggerDebouncedRefresh();
+          if (kind !== "lease.heartbeat") triggerDebouncedRefresh();
         };
         if (response.body && typeof response.body.getReader === "function") {
           const reader = response.body.getReader();
@@ -3699,6 +3844,7 @@ function normaliseQuestionSyncEvent(raw) {
     kind !== "answered"
     && kind !== "dismissed"
     && kind !== "cancelled"
+    && kind !== "expired"
     && kind !== "opened"
     && kind !== "refresh"
     && kind !== "state"
@@ -3711,6 +3857,7 @@ function normaliseQuestionSyncEvent(raw) {
   return {
     kind,
     questionId,
+    decision: typeof raw.decision === "string" ? raw.decision : null,
     chatKey: typeof raw.chatKey === "string" && raw.chatKey.trim() ? raw.chatKey.trim() : null,
     threadId: typeof raw.threadId === "string" && raw.threadId.trim() ? raw.threadId.trim() : null,
     widgetId: typeof raw.widgetId === "string" && raw.widgetId.trim() ? raw.widgetId.trim() : null,
@@ -3757,6 +3904,7 @@ function ensureQuestionSyncChannels() {
         const parsed = normaliseQuestionSyncEvent({
           kind: raw.kind,
           questionId: raw.questionId,
+          decision: raw.decision,
           source: "broadcast-channel",
         });
         if (parsed) dispatchHostQuestionSync(parsed);
@@ -3803,6 +3951,7 @@ export function publishHostQuestionSync(rawEvent) {
       ch.postMessage({
         kind: event.kind,
         questionId: event.questionId,
+        decision: event.decision,
         chatKey: event.chatKey,
         threadId: event.threadId,
         widgetId: event.widgetId,
@@ -3821,7 +3970,7 @@ export function publishHostQuestionSync(rawEvent) {
       try {
         const ch = momentoBroadcastChannel ?? new globalThis.BroadcastChannel(MOMENTO_QUESTION_SYNC_CHANNEL);
         ch.unref?.();
-        ch.postMessage({ kind: event.kind, questionId: event.questionId });
+        ch.postMessage({ kind: event.kind, questionId: event.questionId, decision: event.decision });
         if (ch !== momentoBroadcastChannel) ch.close();
       } catch {
         // Ignore cross-tab BroadcastChannel errors.

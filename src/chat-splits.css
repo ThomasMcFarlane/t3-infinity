@@ -1214,3 +1214,23 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 .electron .t3-split-chrome, .electron .t3-split-divider { -webkit-app-region: no-drag !important; }
 .t3-split-breadcrumb-handle { touch-action: none; }
 [data-t3-split-dragging], [data-t3-split-dragging] * { cursor: grabbing !important; user-select: none !important; }
+
+/* Keep intrinsic widths of pasted paths, URLs and logs local to their pane.
+   Existing horizontal scroll regions (tables, editors, terminal) stay usable. */
+:where(html, body, #root, [data-slot="sidebar-inset"], .t3-split-chat) {
+  min-width: 0;
+  overflow-x: clip;
+}
+:where([data-timeline-row-id], [data-message-role], [data-t3-system-event],
+       [data-thread-item], [data-t3-right-panel], [data-t3-composer-widget-slot]) {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+:where([data-timeline-row-id], [data-message-role], [data-t3-system-event], [data-thread-item])
+  :where(div, p, span, a, button, code, pre) { min-width: 0; }
+:where([data-timeline-row-id], [data-message-role], [data-t3-system-event]) :where(pre, code) {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
