@@ -55,8 +55,8 @@ V0117_OW_ROOT_OLD = (
 )
 V0117_OW_ROOT_NEW = (
     '"data-position":n,"data-t3-toast-root":`true`,'
-    'onPointerEnter:()=>trialSetToastHoverPaused(t.id,!0),'
-    'onPointerLeave:()=>trialSetToastHoverPaused(t.id,!1),'
+    'onPointerEnter:t.data?.t3NotificationToast?()=>trialSetToastHoverPaused(t.id,!0):void 0,'
+    'onPointerLeave:t.data?.t3NotificationToast?()=>trialSetToastHoverPaused(t.id,!1):void 0,'
     'onKeyDown:t.transitionStatus===`ending`?void 0:q9n,'
 )
 V0117_OW_TIMER_OLD = (
@@ -107,8 +107,8 @@ V0119_OW_ROOT_OLD = (
 )
 V0119_OW_ROOT_NEW = (
     '"data-position":n,"data-t3-toast-root":`true`,'
-    'onPointerEnter:()=>trialSetToastHoverPaused(t.id,!0),'
-    'onPointerLeave:()=>trialSetToastHoverPaused(t.id,!1),'
+    'onPointerEnter:t.data?.t3NotificationToast?()=>trialSetToastHoverPaused(t.id,!0):void 0,'
+    'onPointerLeave:t.data?.t3NotificationToast?()=>trialSetToastHoverPaused(t.id,!1):void 0,'
     'onKeyDown:t.transitionStatus===`ending`?void 0:vIn,'
 )
 V0119_OW_TIMER_OLD = (

@@ -47,7 +47,11 @@ class TestToastUpgradePatcher(unittest.TestCase):
             self.assertIn("trialClearToastPauseState(t.id)", ow_patched, f"{label} ownerWindow must clear pause state on manual close")
             self.assertIn("trialToastSplitActionButton", ow_patched, f"{label} ownerWindow must mount split button")
             self.assertIn('aria-label":`Close notification`', ow_patched, f"{label} ownerWindow must label close button")
-            self.assertIn("trialSetToastHoverPaused", ow_patched, f"{label} ownerWindow must wire hover pause")
+            self.assertIn(
+                "onPointerEnter:t.data?.t3NotificationToast?()=>trialSetToastHoverPaused(t.id,!0):void 0",
+                ow_patched,
+                f"{label} ownerWindow must guard hover pause on notification toasts only",
+            )
             self.assertIn("trialToastDurationSettingsRow", sp_patched, f"{label} SettingsPanels must render duration row")
 
             with tempfile.TemporaryDirectory() as tmp:
@@ -102,6 +106,11 @@ class TestToastUpgradePatcher(unittest.TestCase):
             self.assertIn("trialToastCountdownBar", ow_out, label)
             self.assertIn("followConfiguredDuration:!0", ow_out, label)
             self.assertIn("trialClearToastPauseState(t.id)", ow_out, label)
+            self.assertIn(
+                "onPointerEnter:t.data?.t3NotificationToast?()=>trialSetToastHoverPaused(t.id,!0):void 0",
+                ow_out,
+                label,
+            )
             self.assertIn("trialToastSplitActionButton", ow_out, label)
             self.assertIn('aria-label":`Close notification`', ow_out, label)
             self.assertIn("trialToastDurationSettingsRow", sp_out, label)
