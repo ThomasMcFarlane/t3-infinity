@@ -574,7 +574,7 @@ function findNthVisibleOccurrence(haystack, needle, occurrenceIndex, hiddenSpans
       if (visibleCount === occurrenceIndex) return idx;
       visibleCount += 1;
     }
-    searchFrom = idx + Math.max(1, needle.length);
+    searchFrom = idx + 1;
   }
   return -1;
 }
@@ -775,7 +775,7 @@ function normalizeTextForAnchorContext(text, isMarkdownSource = false, atStartOf
     s = s
       .replace(/(^|\n)[ \t]*(?:---+|\*\*\*+|___+)[ \t]*(?=\n|$)/g, "$1")
       .replace(/(^|\n)[ \t]*\|?[\s:-]+(?:\|[\s:-]+)+\|?[ \t]*(?=\n|$)/g, "$1")
-      .replace(/(^|\n)[ \t]*(?:#+[ \t]+|>[ \t]*|(?:[-*+]|\d+[.)])[ \t]+)/g, "$1")
+      .replace(/(^|\n)[ \t]*(?:#+[ \t]+|>[ \t]*|(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)/g, "$1")
       .replace(/&amp;/g, "&")
       .replace(/&lt;/g, "<")
       .replace(/&gt;/g, ">")
@@ -830,6 +830,22 @@ function doesMarkdownCandidateMatchRenderedContext(
   if (rPre.length === 0 && rPost.length === 0) {
     return sPre.length === 0 && sPost.length === 0;
   }
+
+  // If the local comparison window did not reach both document boundaries, verify the
+  // full normalized document prefix and suffix so repeated sections longer than the
+  // local window can never map a formatted or shifted selection onto another section.
+  if (!rPreAtStart || !sPreInfo.atStart) {
+    const rPreFull = normalizeTextForAnchorContext(renderedText.slice(0, renderedIdx), false);
+    const sPreFullInfo = extractVisibleMarkdownBefore(src, mdIdx, src.length, hiddenSpans);
+    const sPreFull = normalizeTextForAnchorContext(sPreFullInfo.text, true, sPreFullInfo.atLineStart);
+    if (rPreFull !== sPreFull) return false;
+  }
+  if (!rPostAtEnd || !sPostInfo.atEnd) {
+    const rPostFull = normalizeTextForAnchorContext(renderedText.slice(renderedIdx + quoteLen), false);
+    const sPostFullInfo = extractVisibleMarkdownAfter(src, mdIdx + quoteLen, src.length, hiddenSpans);
+    const sPostFull = normalizeTextForAnchorContext(sPostFullInfo.text, true, sPostFullInfo.atLineStart);
+    if (rPostFull !== sPostFull) return false;
+  }
   return true;
 }
 
@@ -845,7 +861,7 @@ function findAllVisibleOccurrences(haystack, needle, hiddenSpans = null) {
     if (!isRangeOverlappingSpans(idx, end, spans)) {
       matches.push(idx);
     }
-    searchFrom = idx + Math.max(1, needle.length);
+    searchFrom = idx + 1;
   }
   return matches;
 }
@@ -883,24 +899,48 @@ function captureMarkdownReviewSelection(container, sourceMarkdown) {
     : -1;
 
   // Determine which occurrence of `quote` was actually selected in the rendered DOM.
+  // Advance by +1 so overlapping occurrences (e.g. second `api/api` in `api/api/api`)
+  // are counted accurately, and prefer an exact match at `renderedStart` over an earlier
+  // overlapping occurrence that merely contains `renderedStart`.
   let occurrenceIndex = 0;
   let renderedIdx = -1;
   if (renderedStart >= 0 && renderedText) {
     let searchFrom = 0;
     let count = 0;
+    let containingIdx = -1;
+    let containingCount = 0;
     while (searchFrom <= renderedText.length) {
       const idx = renderedText.indexOf(quote, searchFrom);
       if (idx < 0) break;
-      if (idx >= renderedStart || (idx <= renderedStart && idx + quote.length > renderedStart)) {
+      if (idx === renderedStart) {
         occurrenceIndex = count;
         renderedIdx = idx;
         break;
       }
+      if (idx > renderedStart) {
+        if (containingIdx >= 0) {
+          occurrenceIndex = containingCount;
+          renderedIdx = containingIdx;
+        } else {
+          occurrenceIndex = count;
+          renderedIdx = idx;
+        }
+        break;
+      }
+      if (idx < renderedStart && idx + quote.length > renderedStart) {
+        containingIdx = idx;
+        containingCount = count;
+      }
       count += 1;
-      searchFrom = idx + Math.max(1, quote.length);
+      searchFrom = idx + 1;
     }
     if (renderedIdx < 0) {
-      renderedIdx = renderedStart;
+      if (containingIdx >= 0) {
+        occurrenceIndex = containingCount;
+        renderedIdx = containingIdx;
+      } else {
+        renderedIdx = renderedStart;
+      }
     }
   } else {
     renderedIdx = renderedText.indexOf(quote);

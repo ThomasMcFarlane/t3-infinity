@@ -11204,6 +11204,306 @@ test("markdown_review R5 fix: selecting formatted Friday **api**/v1 never maps t
   }
 });
 
+test("markdown_review R6 fix 1: long repeated checklist with formatted Friday **api**/v1 never maps to Sunday raw offsets", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+
+  const source = [
+    "Monday api/v1 is deferred.",
+    "",
+    "### Friday",
+    "",
+    "Before the release starts, verify the migration plan, review the deployment checklist with the on-call engineer, and confirm that the previous version remains available for a rollback.",
+    "",
+    "Check **api**/v1 before deployment.",
+    "",
+    "After the release, compare request latency against the baseline, confirm that the error rate is acceptable and record the result in the release log before leaving the maintenance window.",
+    "",
+    "### Sunday",
+    "",
+    "Before the release starts, verify the migration plan, review the deployment checklist with the on-call engineer, and confirm that the previous version remains available for a rollback.",
+    "",
+    "Check api/v1 before deployment.",
+    "",
+    "After the release, compare request latency against the baseline, confirm that the error rate is acceptable and record the result in the release log before leaving the maintenance window.",
+  ].join("\n");
+  const rendered = [
+    "Monday api/v1 is deferred.",
+    "Friday",
+    "Before the release starts, verify the migration plan, review the deployment checklist with the on-call engineer, and confirm that the previous version remains available for a rollback.",
+    "Check api/v1 before deployment.",
+    "After the release, compare request latency against the baseline, confirm that the error rate is acceptable and record the result in the release log before leaving the maintenance window.",
+    "Sunday",
+    "Before the release starts, verify the migration plan, review the deployment checklist with the on-call engineer, and confirm that the previous version remains available for a rollback.",
+    "Check api/v1 before deployment.",
+    "After the release, compare request latency against the baseline, confirm that the error rate is acceptable and record the result in the release log before leaving the maintenance window.",
+  ].join("");
+
+  const mondayRenderedStart = rendered.indexOf("Monday api/v1") + "Monday ".length;
+  const fridayRenderedStart = rendered.indexOf("Check api/v1") + "Check ".length;
+  const sundayRenderedStart = rendered.lastIndexOf("Check api/v1") + "Check ".length;
+  const expectedMondayRawStart = source.indexOf("Monday api/v1") + "Monday ".length;
+  const expectedSundayRawStart = source.indexOf("Check api/v1") + "Check ".length;
+  assert.equal(expectedSundayRawStart, 655, "fixture should match R6 Sunday raw offset 655");
+
+  const runSelectionCase = async (caseName, renderedOffset, noteText) => {
+    const textNode = { nodeType: 3, textContent: rendered };
+    const fakeContainer = {
+      textContent: rendered,
+      childNodes: [textNode],
+      contains: (node) => node === fakeContainer || node === textNode,
+    };
+    globalThis.window = {
+      getSelection: () => ({
+        isCollapsed: false,
+        rangeCount: 1,
+        toString: () => "api/v1",
+        getRangeAt: () => ({
+          startContainer: textNode,
+          startOffset: renderedOffset,
+          endContainer: textNode,
+          endOffset: renderedOffset + "api/v1".length,
+        }),
+        removeAllRanges: () => {},
+      }),
+    };
+    const savedDrafts = [];
+    const answerCalls = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async (id, body) => {
+        answerCalls.push({ id, body });
+        return { status: "answered" };
+      },
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: `moq-mdr-r6-repeat-${caseName}`,
+      status: "open",
+      title: `R6 repeated checklist ${caseName}`,
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: `t-mdr-r6-repeat-${caseName}`,
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Review checklist.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: { content: source, allow_edit: true, allow_comments: true },
+        },
+      ],
+    };
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: `native-pill-mdr-r6-repeat-${caseName}`,
+        context: {
+          chatKey: `hq0:t-mdr-r6-repeat-${caseName}`,
+          threadId: `t-mdr-r6-repeat-${caseName}`,
+          environmentId: "hq0",
+          scope: "inbox",
+        },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === question.id).props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: noteText } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+    await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+    const putComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    const postComment = answerCalls[0].body.answers.doc.markdown_review.comments[0];
+    host.cleanup();
+    return { putComment, postComment };
+  };
+
+  try {
+    // 1. Formatted Friday **api**/v1 inside long repeated checklist must omit offsets and keep rendered context on both PUT and POST.
+    const friday = await runSelectionCase("friday", fridayRenderedStart, "Review this Friday occurrence");
+    for (const [label, comment] of [["PUT", friday.putComment], ["POST", friday.postComment]]) {
+      assert.equal(comment.quote, "api/v1", `Friday ${label} quote`);
+      assert.equal(comment.start_offset, undefined, `Friday ${label} must omit unproven start_offset`);
+      assert.equal(comment.end_offset, undefined, `Friday ${label} must omit unproven end_offset`);
+      assert.equal(
+        comment.prefix,
+        rendered.slice(fridayRenderedStart - 120, fridayRenderedStart),
+        `Friday ${label} must retain Friday rendered prefix (not Sunday raw prefix with newlines)`,
+      );
+      assert.equal(
+        comment.suffix,
+        rendered.slice(fridayRenderedStart + "api/v1".length, fridayRenderedStart + "api/v1".length + 120),
+        `Friday ${label} must retain Friday rendered suffix`,
+      );
+    }
+
+    // 2. Plain Sunday api/v1 in the same repeated checklist still anchors to Sunday's raw [655, 661).
+    const sunday = await runSelectionCase("sunday", sundayRenderedStart, "Review this Sunday occurrence");
+    assert.equal(sunday.putComment.start_offset, expectedSundayRawStart, "Sunday PUT start_offset");
+    assert.equal(sunday.putComment.end_offset, expectedSundayRawStart + "api/v1".length, "Sunday PUT end_offset");
+    assert.equal(sunday.postComment.start_offset, expectedSundayRawStart, "Sunday POST start_offset");
+    assert.equal(sunday.postComment.end_offset, expectedSundayRawStart + "api/v1".length, "Sunday POST end_offset");
+
+    // 3. Plain Monday api/v1 still anchors to Monday's raw [7, 13).
+    const monday = await runSelectionCase("monday", mondayRenderedStart, "Review this Monday occurrence");
+    assert.equal(monday.putComment.start_offset, expectedMondayRawStart, "Monday PUT start_offset");
+    assert.equal(monday.putComment.end_offset, expectedMondayRawStart + "api/v1".length, "Monday PUT end_offset");
+    assert.equal(monday.postComment.start_offset, expectedMondayRawStart, "Monday POST start_offset");
+    assert.equal(monday.postComment.end_offset, expectedMondayRawStart + "api/v1".length, "Monday POST end_offset");
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R6 fix 2: selecting second overlapping api/api in Friday api/api/api anchors to [11, 18)", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const source = "Friday api/api/api is scheduled.";
+  const rendered = source;
+
+  const runOverlapCase = async (caseName, startOffset) => {
+    const textNode = { nodeType: 3, textContent: rendered };
+    const fakeContainer = {
+      textContent: rendered,
+      childNodes: [textNode],
+      contains: (node) => node === fakeContainer || node === textNode,
+    };
+    globalThis.window = {
+      getSelection: () => ({
+        isCollapsed: false,
+        rangeCount: 1,
+        toString: () => "api/api",
+        getRangeAt: () => ({
+          startContainer: textNode,
+          startOffset,
+          endContainer: textNode,
+          endOffset: startOffset + "api/api".length,
+        }),
+        removeAllRanges: () => {},
+      }),
+    };
+    const savedDrafts = [];
+    const answerCalls = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async (id, body) => {
+        answerCalls.push({ id, body });
+        return { status: "answered" };
+      },
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: `moq-mdr-r6-overlap-${caseName}`,
+      status: "open",
+      title: `R6 overlap ${caseName}`,
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: `t-mdr-r6-overlap-${caseName}`,
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Review overlap.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: { content: source, allow_edit: true, allow_comments: true },
+        },
+      ],
+    };
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: `native-pill-mdr-r6-overlap-${caseName}`,
+        context: {
+          chatKey: `hq0:t-mdr-r6-overlap-${caseName}`,
+          threadId: `t-mdr-r6-overlap-${caseName}`,
+          environmentId: "hq0",
+          scope: "inbox",
+        },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === question.id).props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Review this Friday occurrence" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+    await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+    const putComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    const postComment = answerCalls[0].body.answers.doc.markdown_review.comments[0];
+    host.cleanup();
+    return { putComment, postComment };
+  };
+
+  try {
+    // Second overlapping occurrence: [11, 18) with prefix "Friday api/" and suffix " is scheduled."
+    const second = await runOverlapCase("second", 11);
+    for (const [label, comment] of [["PUT", second.putComment], ["POST", second.postComment]]) {
+      assert.equal(comment.quote, "api/api", `second ${label} quote`);
+      assert.equal(comment.start_offset, 11, `second ${label} start_offset must be 11`);
+      assert.equal(comment.end_offset, 18, `second ${label} end_offset must be 18`);
+      assert.equal(comment.prefix, "Friday api/", `second ${label} prefix`);
+      assert.equal(comment.suffix, " is scheduled.", `second ${label} suffix`);
+    }
+
+    // First overlapping occurrence: [7, 14) with prefix "Friday " and suffix "/api is scheduled."
+    const first = await runOverlapCase("first", 7);
+    for (const [label, comment] of [["PUT", first.putComment], ["POST", first.postComment]]) {
+      assert.equal(comment.quote, "api/api", `first ${label} quote`);
+      assert.equal(comment.start_offset, 7, `first ${label} start_offset must be 7`);
+      assert.equal(comment.end_offset, 14, `first ${label} end_offset must be 14`);
+      assert.equal(comment.prefix, "Friday ", `first ${label} prefix`);
+      assert.equal(comment.suffix, "/api is scheduled.", `first ${label} suffix`);
+    }
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
 test("mo-eij00q: resolveActivityIconKind maps live tool/activity metadata across all categories and defaults to idle", () => {
   assert.equal(resolveActivityIconKind(null), "idle");
   assert.equal(resolveActivityIconKind({ title: "General status" }), "idle");
