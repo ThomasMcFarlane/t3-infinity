@@ -863,7 +863,8 @@ test("handleHtmlRenderOpenLinkMessage verifies source, origin, scheme, and paylo
   }
   assert.equal(opened.length, 2);
 
-  // Direct-mode right-panel links are intercepted unless metaKey/ctrlKey is held.
+  // mo-n9qezf: Direct-mode right-panel links (e.g. artifacts.dynacom.dev) are NOT intercepted
+  // into the right panel — they fall through to normal browser/new-tab handling.
   const prevWin = globalThis.window;
   globalThis.window = {
     __T3_INFINITY_CONFIG__: {
@@ -871,8 +872,13 @@ test("handleHtmlRenderOpenLinkMessage verifies source, origin, scheme, and paylo
         {
           id: "artifacts-panel",
           title: "Artifacts",
-          url: "https://artifacts.example.com/",
+          url: "https://artifacts.dynacom.dev/",
           navigationMode: "direct",
+        },
+        {
+          id: "momento-panel",
+          title: "Momento",
+          url: "https://momento.dynacom.dev/embed/panel",
         },
       ],
     },
@@ -898,7 +904,28 @@ test("handleHtmlRenderOpenLinkMessage verifies source, origin, scheme, and paylo
             jsonrpc: "2.0",
             id: "art-1",
             method: "ui/open-link",
-            params: { url: "https://artifacts.example.com/reports/demo/" },
+            params: { url: "https://artifacts.dynacom.dev/reports/demo/" },
+          },
+        },
+        frameWithPane,
+        { openThread, ackFn },
+      ),
+      false,
+    );
+    assert.deepEqual(openedPanels, []);
+    assert.equal(posted.length, beforeAck);
+
+    // Widget-mode Momento deep links still open in the right panel unless metaKey/ctrlKey is held.
+    assert.equal(
+      handleHtmlRenderOpenLinkMessage(
+        {
+          source: contentWindow,
+          origin: "null",
+          data: {
+            jsonrpc: "2.0",
+            id: "mom-1",
+            method: "ui/open-link",
+            params: { url: "https://momento.dynacom.dev/issues/mo-123" },
           },
         },
         frameWithPane,
@@ -906,7 +933,7 @@ test("handleHtmlRenderOpenLinkMessage verifies source, origin, scheme, and paylo
       ),
       true,
     );
-    assert.deepEqual(openedPanels, ["artifacts-panel"]);
+    assert.deepEqual(openedPanels, ["momento-panel"]);
     assert.equal(posted.length, beforeAck + 1);
 
     // Modifier clicks fall through to browser/new-tab handling.
@@ -917,9 +944,9 @@ test("handleHtmlRenderOpenLinkMessage verifies source, origin, scheme, and paylo
           origin: "null",
           data: {
             jsonrpc: "2.0",
-            id: "art-2",
+            id: "mom-2",
             method: "ui/open-link",
-            params: { url: "https://artifacts.example.com/reports/demo/", metaKey: true },
+            params: { url: "https://momento.dynacom.dev/issues/mo-123", metaKey: true },
           },
         },
         frameWithPane,
