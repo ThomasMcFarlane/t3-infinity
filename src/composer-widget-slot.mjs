@@ -3478,8 +3478,12 @@ function WarmEmbedOverlayItem({
 
     let rafId = null;
     const win = globalThis.window;
-    const raf = win?.requestAnimationFrame ?? globalThis.requestAnimationFrame;
-    const caf = win?.cancelAnimationFrame ?? globalThis.cancelAnimationFrame;
+    const raf = typeof win?.requestAnimationFrame === "function"
+      ? (cb) => win.requestAnimationFrame(cb)
+      : (typeof globalThis.requestAnimationFrame === "function" ? (cb) => globalThis.requestAnimationFrame(cb) : null);
+    const caf = typeof win?.cancelAnimationFrame === "function"
+      ? (id) => win.cancelAnimationFrame(id)
+      : (typeof globalThis.cancelAnimationFrame === "function" ? (id) => globalThis.cancelAnimationFrame(id) : null);
     const scheduleMeasure = () => {
       if (typeof raf !== "function") {
         measureRect();
@@ -4150,8 +4154,12 @@ export function VoiceTranscriptPopover({
 
     let rafId = null;
     const win = globalThis.window;
-    const raf = win?.requestAnimationFrame ?? globalThis.requestAnimationFrame;
-    const caf = win?.cancelAnimationFrame ?? globalThis.cancelAnimationFrame;
+    const raf = typeof win?.requestAnimationFrame === "function"
+      ? (cb) => win.requestAnimationFrame(cb)
+      : (typeof globalThis.requestAnimationFrame === "function" ? (cb) => globalThis.requestAnimationFrame(cb) : null);
+    const caf = typeof win?.cancelAnimationFrame === "function"
+      ? (id) => win.cancelAnimationFrame(id)
+      : (typeof globalThis.cancelAnimationFrame === "function" ? (id) => globalThis.cancelAnimationFrame(id) : null);
     const scheduleMeasure = () => {
       if (typeof raf !== "function") {
         measure();
@@ -4499,8 +4507,12 @@ function HostedInsetVoiceDock({
 
     let rafId = null;
     const win = globalThis.window;
-    const raf = win?.requestAnimationFrame ?? globalThis.requestAnimationFrame;
-    const caf = win?.cancelAnimationFrame ?? globalThis.cancelAnimationFrame;
+    const raf = typeof win?.requestAnimationFrame === "function"
+      ? (cb) => win.requestAnimationFrame(cb)
+      : (typeof globalThis.requestAnimationFrame === "function" ? (cb) => globalThis.requestAnimationFrame(cb) : null);
+    const caf = typeof win?.cancelAnimationFrame === "function"
+      ? (id) => win.cancelAnimationFrame(id)
+      : (typeof globalThis.cancelAnimationFrame === "function" ? (id) => globalThis.cancelAnimationFrame(id) : null);
     const scheduleMeasure = () => {
       if (typeof raf !== "function") {
         measure();

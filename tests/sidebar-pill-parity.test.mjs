@@ -3669,3 +3669,261 @@ test("mo-8dwwz6 R7 #2: mixed-key cancellation evicts both pill item and sidebar 
   host.cleanup();
   harness.dispose();
 });
+
+test("mo-8dwwz6 R8 #1: unscoped project question in routedTargets never leaks unrelated foreign-environment approval in project or thread scope", () => {
+  const unscopedProjectQuestion = {
+    id: "q-unscoped-proj",
+    status: "open",
+    project: "ThomasMcFarlane/t3-infinity",
+    title: "Unscoped project question",
+    options: [{ id: "yes", label: "Yes" }],
+  };
+  const foreignProjectApproval = {
+    id: "appr-foreign-hq1",
+    status: "open",
+    project: "ThomasMcFarlane/t3-infinity",
+    environment_id: "hq1",
+    title: "Foreign hq1 approval",
+    approval: {
+      kind: "resource_raise",
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+    },
+  };
+  const localProjectApproval = {
+    id: "appr-local-hq0",
+    status: "open",
+    project: "ThomasMcFarlane/t3-infinity",
+    environment_id: "hq0",
+    title: "Local hq0 approval",
+    approval: {
+      kind: "resource_raise",
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+    },
+  };
+  const routedTargets = [
+    {
+      project: "ThomasMcFarlane/t3-infinity",
+      chatKey: null,
+      threadId: null,
+      environmentId: null,
+    },
+  ];
+
+  // Project scope on hq0: must include unscoped question + local approval, reject foreign hq1 approval.
+  const projectFiltered = filterQuestionsByScope(
+    [unscopedProjectQuestion, foreignProjectApproval, localProjectApproval],
+    {
+      scope: "project",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      chatKey: "hq0:proj-orch",
+      threadId: "proj-orch",
+      environmentId: "hq0",
+      routedProjects: ["ThomasMcFarlane/t3-infinity"],
+      routedTargets,
+    },
+  );
+  assert.deepEqual(
+    projectFiltered.map((q) => q.id),
+    ["q-unscoped-proj", "appr-local-hq0"],
+    "project scope must reject unrelated foreign-environment approval even when an unscoped project question is routed",
+  );
+
+  // Thread scope on hq0: same fail-closed isolation.
+  const threadFiltered = filterQuestionsByScope(
+    [unscopedProjectQuestion, foreignProjectApproval, localProjectApproval],
+    {
+      scope: "thread",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      chatKey: "hq0:local-worker",
+      threadId: "local-worker",
+      environmentId: "hq0",
+      routedProjects: ["ThomasMcFarlane/t3-infinity"],
+      routedTargets,
+    },
+  );
+  assert.deepEqual(
+    threadFiltered.map((q) => q.id),
+    ["q-unscoped-proj", "appr-local-hq0"],
+    "thread scope must reject unrelated foreign-environment approval even when an unscoped project question is routed",
+  );
+});
+
+test("mo-8dwwz6 R8 #2: projectless remote child approval is cleared after complete empty child queries even when global response is truncated", async () => {
+  const remoteChildApproval = {
+    id: "appr-remote-child-projectless",
+    status: "open",
+    project: null,
+    title: "Approve remote child command",
+    chat_key: "hq1:remote-child-1",
+    thread_key: "remote-child-1",
+    environment_id: "hq1",
+    approval: {
+      kind: "tool_approval",
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+    },
+  };
+
+  const attentionStore = createWidgetAttentionStore();
+  attentionStore.applyMessage("momento-dock", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        chatKey: "hq1:remote-child-1",
+        threadId: "remote-child-1",
+        environmentId: "hq1",
+        project: null,
+        state: "needs_approval",
+        count: 1,
+        label: "Approve remote child command",
+      },
+    ],
+  });
+  attentionStore.setRoutedTargets(new Map([
+    [
+      "hq0:parent-1",
+      [
+        {
+          project: null,
+          chatKey: "hq1:remote-child-1",
+          threadId: "remote-child-1",
+          environmentId: "hq1",
+        },
+      ],
+    ],
+  ]));
+
+  // Build a truncated 100-item global page (unrelated items) while direct child queries return [].
+  const truncatedGlobalPage = Array.from({ length: 100 }, (_, i) => ({
+    id: `q-other-${i}`,
+    status: "open",
+    project: "other/repo",
+    chat_key: `hq2:other-${i}`,
+    title: `Other ${i}`,
+  }));
+
+  const queriedThreadKeys = [];
+  const client = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({
+      token: "tok-r8-2",
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    }),
+    fetchImpl: async (url) => {
+      const parsed = new URL(String(url));
+      if (parsed.pathname === "/api/v1/questions") {
+        const tk = parsed.searchParams.get("thread_key");
+        if (tk) {
+          queriedThreadKeys.push(tk);
+          return new Response(JSON.stringify({ questions: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ items: truncatedGlobalPage, questions: truncatedGlobalPage, has_more: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ issues: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  // Verify listQuestionsForThread exposes completedThreadKeys for the remote child even though global is truncated.
+  const directCheck = await client.listQuestionsForThread({
+    status: "open",
+    project: null,
+    chatKey: "hq0:parent-1",
+    threadId: "parent-1",
+    environmentId: "hq0",
+    routedTargets: attentionStore.getRoutedTargetsForChat("hq0:parent-1"),
+  });
+  assert.equal(directCheck.__fetchMeta.globalComplete, false, "global query is truncated");
+  assert.equal(directCheck.__fetchMeta.truncated, true, "merged fetch is marked truncated");
+  assert.equal(directCheck.__fetchMeta.directComplete, true, "all direct child queries completed cleanly");
+  assert.ok(
+    directCheck.__fetchMeta.completedThreadKeys.has("hq1:remote-child-1"),
+    "completedThreadKeys includes remote child scoped chatKey",
+  );
+
+  let refreshCb = null;
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        listIssues: async () => [],
+        listQuestions: client.listQuestions,
+        listQuestionsForThread: client.listQuestionsForThread,
+        startLiveUpdates({ onRefresh }) {
+          refreshCb = onRefresh;
+          return () => {};
+        },
+      },
+      attentionStore,
+      context: {
+        chatKey: "hq0:parent-1",
+        threadId: "parent-1",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [remoteChildApproval],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const t0 = render();
+  assert.ok(
+    findOne(t0, (n) => n.props?.["aria-label"] === "1 needs approval"),
+    "pill starts with cached projectless remote child approval",
+  );
+
+  // Trigger live refresh: child queries return complete empty [], global returns truncated 100 items.
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 40));
+  const t1 = render();
+  assert.equal(
+    findOne(t1, (n) => String(n.props?.["aria-label"] ?? "").includes("approval")),
+    null,
+    "cancelled projectless remote child approval must be cleared after complete empty child queries despite truncated global page",
+  );
+  assert.equal(
+    attentionStore.getSnapshot().length,
+    0,
+    "sidebar attention entry for cancelled projectless remote child approval must also be reconciled out",
+  );
+  assert.ok(queriedThreadKeys.includes("hq1:remote-child-1"), "remote child chatKey was directly queried");
+
+  host.cleanup();
+});
+
+test("mo-8dwwz6 R8 #3: composer-widget-slot binds window.requestAnimationFrame/cancelAnimationFrame for all ResizeObserver callbacks", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const slotSrc = fs.readFileSync(
+    path.resolve(path.dirname(new URL(import.meta.url).pathname), "../src/composer-widget-slot.mjs"),
+    "utf8",
+  );
+  assert.equal(
+    slotSrc.includes("const raf = win?.requestAnimationFrame ?? globalThis.requestAnimationFrame;"),
+    false,
+    "ResizeObserver scheduleMeasure must bind win.requestAnimationFrame so Firefox never throws Window interface TypeError",
+  );
+  assert.equal(
+    slotSrc.includes("const caf = win?.cancelAnimationFrame ?? globalThis.cancelAnimationFrame;"),
+    false,
+    "ResizeObserver cleanup must bind win.cancelAnimationFrame",
+  );
+});

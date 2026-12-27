@@ -997,6 +997,9 @@ export function filterQuestionsByScope(questions, {
       const qEnvs = extractQuestionDeclaredEnvs(q, candRefs);
       if (qEnvs.size > 1) return false;
       const qProj = typeof q.project === "string" ? q.project.trim().toLowerCase() : "";
+      const hasEnvConflict = Boolean(
+        directEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === directEnv),
+      );
       if (normalizedRoutedTargets.length > 0) {
         for (const rt of normalizedRoutedTargets) {
           if (rt.projectSet && !projectMatchesSet(qProj, rt.projectSet)) continue;
@@ -1004,15 +1007,12 @@ export function filterQuestionsByScope(questions, {
             rt.env && qEnvs.size > 0 && ![...qEnvs].every((e) => e === rt.env),
           );
           if (rt.refs.length > 0) {
-            if (!rtEnvConflict && anyThreadRefsMatch(rt.refs, candRefs)) return true;
-          } else if (candRefs.length === 0 && !rtEnvConflict) {
+            if (!rtEnvConflict && (rt.env || !hasEnvConflict) && anyThreadRefsMatch(rt.refs, candRefs)) return true;
+          } else if (candRefs.length === 0 && !rtEnvConflict && !hasEnvConflict) {
             return true;
           }
         }
       }
-      const hasEnvConflict = Boolean(
-        directEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === directEnv),
-      );
       if (hasEnvConflict) return false;
       if (projectMatchesSet(qProj, targetProjects)) {
         return true;
@@ -1077,7 +1077,7 @@ export function filterQuestionsByScope(questions, {
           qEnvs.size > 1 || (rt.env && qEnvs.size > 0 && ![...qEnvs].every((e) => e === rt.env)),
         );
         if (rt.refs.length > 0) {
-          if (!rtEnvConflict && anyThreadRefsMatch(rt.refs, candRefs)) return true;
+          if (!rtEnvConflict && (rt.env || !hasConflictingEnv) && anyThreadRefsMatch(rt.refs, candRefs)) return true;
         } else if (candRefs.length === 0 && !rtEnvConflict && !hasConflictingEnv) {
           return true;
         }
@@ -3358,6 +3358,7 @@ export function createMomentoApiClient({
     let directComplete = true;
     let anyTruncated = false;
     const completedProjects = new Set();
+    const completedThreadKeys = new Set();
 
     for (let i = 0; i < results.length; i += 1) {
       const res = results[i];
@@ -3369,8 +3370,12 @@ export function createMomentoApiClient({
         if (isTruncated) anyTruncated = true;
         if (desc.kind === "global") {
           globalComplete = !isTruncated;
-        } else if (desc.kind === "direct" && isTruncated) {
-          directComplete = false;
+        } else if (desc.kind === "direct") {
+          if (isTruncated) {
+            directComplete = false;
+          } else if (desc.threadKey) {
+            completedThreadKeys.add(desc.threadKey);
+          }
         } else if (desc.kind === "project" && !isTruncated && desc.project) {
           completedProjects.add(desc.project.toLowerCase());
         }
@@ -3402,6 +3407,7 @@ export function createMomentoApiClient({
         directComplete: failedCount === 0 && directComplete,
         truncated: anyTruncated,
         completedProjects,
+        completedThreadKeys,
         failedCount,
       }),
       enumerable: false,
