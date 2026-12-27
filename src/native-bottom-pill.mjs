@@ -4187,6 +4187,7 @@ export function selectDefaultPillTab({
   activeCount = 0,
   waitingCount = 0,
   currentThreadRunning = false,
+  hasOpenDetail = false,
 } = {}) {
   const effectiveActiveCount = activeCount > 0 ? activeCount : (currentThreadRunning ? 1 : 0);
   const counts = {
@@ -4195,7 +4196,7 @@ export function selectDefaultPillTab({
     own: effectiveActiveCount,
     waiting: waitingCount,
   };
-  if (currentTab && counts[currentTab] > 0) return currentTab;
+  if (currentTab && (hasOpenDetail || counts[currentTab] > 0)) return currentTab;
   if (approvalCount > 0) return "approval";
   if (questionCount > 0) return "input";
   if (effectiveActiveCount > 0) return "own";
@@ -4304,6 +4305,7 @@ export function NativeBottomPill({
     (Array.isArray(initialQuestions) && initialQuestions.length > 0) || Boolean(disableLiveUpdates)
   ));
   const pendingOpenTargetRef = useRef(null);
+  const lockedOpenTabRef = useRef(null);
   const [stepIndexByQuestionId, setStepIndexByQuestionId] = useState(() => ({}));
   const [attachmentsByQuestionId, setAttachmentsByQuestionId] = useState(() => ({}));
   const [dragActiveQuestionId, setDragActiveQuestionId] = useState(null);
@@ -5374,6 +5376,7 @@ export function NativeBottomPill({
       hasCachedMomentoItemsForScopeRef.current = false;
       skipNextTransitionRef.current = true;
       pendingFromHeightRef.current = null;
+      lockedOpenTabRef.current = null;
       lastOpenTabRef.current = null;
       lastOpenIsWideRef.current = false;
       lastRenderedShellHeightRef.current = 0;
@@ -6352,14 +6355,40 @@ export function NativeBottomPill({
     }
   }, [isDegradedOnly, expanded]);
 
+  // Never let incoming approvals or new questions steal focus/tab away from an
+  // already-open popover tab or open question/approval detail (mo-58bvcr).
+  const hasOpenQuestionDetail = Boolean(
+    expandedInputId && regularQuestions.some((q) => q?.id === expandedInputId),
+  );
+  const hasOpenApprovalDetail = Boolean(
+    expandedApprovalKey && (
+      enrichedHostApprovals.some((item) => `host:${item.requestId}` === expandedApprovalKey)
+      || momentoApprovals.some((q) => `momento:${q.id}` === expandedApprovalKey)
+    ),
+  );
+  const detailPinnedTab = hasOpenQuestionDetail
+    ? "input"
+    : (hasOpenApprovalDetail ? "approval" : null);
+  if (!effectiveExpanded) {
+    lockedOpenTabRef.current = null;
+  } else if (detailPinnedTab) {
+    lockedOpenTabRef.current = detailPinnedTab;
+  } else if (activeTab) {
+    lockedOpenTabRef.current = activeTab;
+  }
+  const currentTabForSelection = detailPinnedTab ?? activeTab ?? (effectiveExpanded ? lockedOpenTabRef.current : null);
   const effectiveTab = selectDefaultPillTab({
-    currentTab: activeTab,
+    currentTab: currentTabForSelection,
     approvalCount,
     questionCount,
     activeCount,
     waitingCount,
     currentThreadRunning: Boolean(isCurrentThreadActive),
+    hasOpenDetail: Boolean(detailPinnedTab),
   });
+  if (effectiveExpanded && !lockedOpenTabRef.current && effectiveTab) {
+    lockedOpenTabRef.current = effectiveTab;
+  }
 
   // Lazily resolve Bearer-authenticated Momento attachment images only when the pill is
   // expanded on the input tab with an explicitly selected question (list-first rule).
@@ -6980,6 +7009,7 @@ export function NativeBottomPill({
       // rather than blindly selecting the first unrelated pending item.
       const finalKey = (matchedHost || matchedMomento || !questionsLoaded) ? resolvedKey : null;
       setExpandedInputId(null);
+      lockedOpenTabRef.current = "approval";
       setActiveTab("approval");
       setExpandedApprovalKey(finalKey);
       setExpanded(true);
@@ -7000,6 +7030,7 @@ export function NativeBottomPill({
       // If no specific ID matched (e.g. collapsed card without ID), open the Input list view
       // rather than blindly selecting an unrelated pending item or jumping to Approvals.
       setExpandedApprovalKey(null);
+      lockedOpenTabRef.current = "input";
       setActiveTab("input");
       setExpandedInputId(resolvedInputId);
       setExpanded(true);
@@ -7029,6 +7060,7 @@ export function NativeBottomPill({
       pendingOpenTargetRef.current = null;
       const key = matchedHost ? `host:${matchedHost.requestId}` : `momento:${matchedMomento.id}`;
       setExpandedInputId(null);
+      lockedOpenTabRef.current = "approval";
       setActiveTab("approval");
       setExpandedApprovalKey(key);
       setExpanded(true);
@@ -7037,6 +7069,7 @@ export function NativeBottomPill({
     if (matchedQuestion) {
       pendingOpenTargetRef.current = null;
       setExpandedApprovalKey(null);
+      lockedOpenTabRef.current = "input";
       setActiveTab("input");
       setExpandedInputId(matchedQuestion.id);
       setExpanded(true);
@@ -7162,6 +7195,7 @@ export function NativeBottomPill({
       pendingOpenTargetRef.current = null;
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
+      lockedOpenTabRef.current = tab;
       setActiveTab(tab);
       setExpanded(true);
     }
@@ -7171,15 +7205,16 @@ export function NativeBottomPill({
     stopEvent(event);
     setErrorMessage(null);
     captureLiveShellHeight();
-    setExpanded((prev) => {
-      const next = !prev;
-      if (next) {
-        setExpandedInputId(null);
-        setExpandedApprovalKey(null);
-      }
-      return next;
-    });
-  }, [captureLiveShellHeight]);
+    if (!effectiveExpanded) {
+      lockedOpenTabRef.current = effectiveTab;
+      setActiveTab(effectiveTab);
+      setExpandedInputId(null);
+      setExpandedApprovalKey(null);
+      setExpanded(true);
+    } else {
+      setExpanded(false);
+    }
+  }, [effectiveExpanded, effectiveTab, captureLiveShellHeight]);
 
   const getDraftForQuestion = (question) => {
     if (!question?.id) return {};
@@ -8078,6 +8113,8 @@ export function NativeBottomPill({
               const openDetail = (event) => {
                 stopEvent(event);
                 captureLiveShellHeight();
+                lockedOpenTabRef.current = "input";
+                setActiveTab("input");
                 setExpandedInputId(question.id);
               };
               return jsx("div", {
@@ -8967,6 +9004,8 @@ export function NativeBottomPill({
           const openDetail = (event) => {
             stopEvent(event);
             captureLiveShellHeight();
+            lockedOpenTabRef.current = "approval";
+            setActiveTab("approval");
             setExpandedApprovalKey(entryKey);
           };
           return jsx("div", {
@@ -9025,6 +9064,8 @@ export function NativeBottomPill({
           const openDetail = (event) => {
             stopEvent(event);
             captureLiveShellHeight();
+            lockedOpenTabRef.current = "approval";
+            setActiveTab("approval");
             setExpandedApprovalKey(entryKey);
           };
           return jsx("div", {
