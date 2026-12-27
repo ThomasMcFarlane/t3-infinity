@@ -3345,14 +3345,29 @@ function validateMarkdownReviewPayloadSize(answersMap) {
           hasCompleteCounts: false,
         };
       }
+      const errors = [];
+      let succeededCount = 0;
       const chunks = await mapWithConcurrency(projects, INBOX_PROJECT_CONCURRENCY, async (proj) => {
         if (!proj?.key) return [];
-        const status = await getOrchestratorStatus(proj.key, undefined, signal);
-        if (status?.icon_url) {
-          discoveredIcons[status.project ?? proj.key] = status.icon_url;
+        try {
+          const status = await getOrchestratorStatus(proj.key, undefined, signal);
+          succeededCount += 1;
+          if (status?.icon_url) {
+            discoveredIcons[status.project ?? proj.key] = status.icon_url;
+          }
+          return buildFeedItems(status?.issues, undefined, status?.workers, status?.project ?? proj.key);
+        } catch (err) {
+          errors.push(err);
+          return [];
         }
-        return buildFeedItems(status?.issues, undefined, status?.workers, status?.project ?? proj.key);
       });
+      const prioritizedErr = pickHighestSeverityMomentoError(errors);
+      if (prioritizedErr && (isMomentoAuthError(prioritizedErr) || !isTransientMomentoSyncError(prioritizedErr))) {
+        throw prioritizedErr;
+      }
+      if (succeededCount === 0 && prioritizedErr) {
+        throw prioritizedErr;
+      }
       const allItems = chunks.flat();
       const runningTasks = selectFeedTasks(allItems);
       const activeTasks = runningTasks.filter((i) => RUNNING_TASK_STATUSES.has(String(i.status ?? "").toLowerCase()));
@@ -3416,14 +3431,14 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       fullIssues = listed;
       hasCompleteCounts = listed.length < ISSUE_LIST_LIMIT;
     } catch (err) {
-      if (err?.status === 401) throw err;
+      if (isMomentoAuthError(err)) throw err;
     }
 
     let projectLinks;
     try {
       projectLinks = await listProjectLinks(canonicalProject, signal);
     } catch (err) {
-      if (err?.status === 401) throw err;
+      if (isMomentoAuthError(err)) throw err;
     }
 
     const allItems = buildFeedItems(status?.issues, fullIssues, status?.workers, canonicalProject);

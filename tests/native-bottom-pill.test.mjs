@@ -14706,17 +14706,15 @@ test("mo-ajjo9e R3-1: grace-period timing ignores unrelated SSE onRefresh during
     renderB();
     await flushMicrotasks();
     shouldFailB = true;
-    onRefreshB(); // 1st slow failure (+5.5s, elapsed=0 at outageStartMsRef)
+    onRefreshB(); // 1st slow failure (started t=0, fails t=5.5s => elapsed=5.5s < 9.5s ceiling, deadline armed at +4s)
     await flushMicrotasks();
     assert.equal(findOne(renderB(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
-    assert.ok(await advanceToNextTimer()); // 2nd slow failure (+5.5s => elapsed=5.75s)
-    assert.equal(findOne(renderB(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
-    assert.ok(await advanceToNextTimer()); // 3rd slow failure (+5.5s => elapsed=11.75s >= 10s max grace)
+    assert.ok(await advanceToNextTimer()); // 2nd slow failure (started t=5.75s, fails t=11.25s >= 9.5s ceiling)
     assert.ok(
       findOne(renderB(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
-      "slow responses past 10s wall-clock must surface warning even before all 6 retry attempts exhaust",
+      "slow responses past hard grace ceiling must surface warning immediately from request start",
     );
-    assert.equal(slowCallsB, 3, `expected warning after 3 slow attempts (elapsed > 10s), got ${slowCallsB}`);
+    assert.equal(slowCallsB, 2, `expected warning after 2 slow attempts (elapsed from start >= 9.5s), got ${slowCallsB}`);
     hostB.cleanup();
   } finally {
     Date.now = realNow;
@@ -15428,5 +15426,353 @@ test("mo-58bvcr: collapsed pill stays collapsed when approval arrives (badge upd
   assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-panel"] === "true"), null, "must stay collapsed");
   assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "approval"), "approval tab badge appears on collapsed pill");
 
+  host.cleanup();
+});
+
+test("mo-ajjo9e R4-1: hard grace deadline timer surfaces warning at <=9.5s despite frequent SSE events and hanging slow requests", async () => {
+  const realNow = Date.now;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let fakeNow = 2_000_000;
+  let nextTimerId = 1;
+  const timers = new Map();
+
+  Date.now = () => fakeNow;
+  globalThis.setTimeout = (fn, ms = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, runAt: fakeNow + Math.max(0, Number(ms) || 0) });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    timers.delete(id);
+  };
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  };
+
+  const runNextTimer = async () => {
+    let bestId = null;
+    let bestRunAt = Infinity;
+    for (const [id, entry] of timers.entries()) {
+      if (entry.runAt < bestRunAt) {
+        bestRunAt = entry.runAt;
+        bestId = id;
+      }
+    }
+    if (bestId === null) return null;
+    const entry = timers.get(bestId);
+    timers.delete(bestId);
+    fakeNow = entry.runAt;
+    entry.fn();
+    await flushMicrotasks();
+    return entry.runAt;
+  };
+
+  try {
+    const makeMemoStatefulReact = () => {
+      const host = makeStatefulReact();
+      const cbSlots = [];
+      let cbIdx = 0;
+      const origReset = host.reset;
+      host.reset = () => {
+        cbIdx = 0;
+        origReset();
+      };
+      host.React.useCallback = (fn, deps) => {
+        const i = cbIdx++;
+        const prev = cbSlots[i];
+        if (prev && Array.isArray(deps) && Array.isArray(prev.deps)
+          && deps.length === prev.deps.length
+          && deps.every((d, j) => Object.is(d, prev.deps[j]))) {
+          return prev.fn;
+        }
+        cbSlots[i] = { fn, deps };
+        return fn;
+      };
+      return host;
+    };
+    const host = makeMemoStatefulReact();
+    let onRefresh;
+    let onEvent;
+    let shouldFail = false;
+    let hangForever = false;
+    let failCalls = 0;
+
+    const client = {
+      resetAuthBackoff() {},
+      listQuestions() {
+        if (hangForever) {
+          failCalls += 1;
+          return new Promise(() => {}); // Simulate slow hanging HTTP response past grace ceiling
+        }
+        if (shouldFail) {
+          failCalls += 1;
+          const err = new Error("HTTP 503");
+          err.status = 503;
+          return Promise.reject(err);
+        }
+        return Promise.resolve([{
+          id: "q-r4-1",
+          title: "Open question",
+          status: "open",
+          thread_key: "hq0:t-r4-1",
+          prompts: [{ id: "p-1", prompt: "Ok?", options: [{ id: "yes", label: "Yes" }] }],
+        }]);
+      },
+      listIssues() {
+        return Promise.resolve([]);
+      },
+      startLiveUpdates(opts) {
+        onRefresh = opts.onRefresh;
+        onEvent = opts.onEvent;
+        return () => {};
+      },
+    };
+
+    const fixedRandom = () => 0;
+    const renderPill = () => {
+      host.reset();
+      const t = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: client,
+        hostApprovalsStore: null,
+        context: { chatKey: "hq0:t-r4-1", threadId: "t-r4-1", environmentId: "hq0", scope: "thread" },
+        silentRetryRandom: fixedRandom,
+      });
+      host.flush();
+      return t;
+    };
+
+    renderPill();
+    await flushMicrotasks();
+    const outageStart = fakeNow;
+    shouldFail = true;
+    onRefresh(); // 1st failure starts outage window at outageStart
+    await flushMicrotasks();
+    assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+
+    // Next retry hangs indefinitely while frequent SSE events keep arriving.
+    hangForever = true;
+    const retryAt = await runNextTimer();
+    assert.ok(retryAt !== null);
+    for (let i = 0; i < 10; i += 1) {
+      fakeNow += 1200;
+      onRefresh();
+      onEvent({ kind: "question.created", question_id: `noise-${i}` }, `evt-${i}`, "question.created");
+      await flushMicrotasks();
+      if (findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true")) break;
+    }
+
+    // Fire deadline timer if not yet fired.
+    while (!findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true")) {
+      const firedAt = await runNextTimer();
+      assert.ok(firedAt !== null, "hard grace deadline timer must be scheduled and surface warning");
+    }
+
+    const elapsedMs = fakeNow - outageStart;
+    assert.ok(elapsedMs <= 10_000, `warning must surface within 10s (got ${elapsedMs}ms)`);
+    assert.equal(failCalls, 2, "SSE bursts must not interrupt active grace window or trigger extra failing requests");
+    host.cleanup();
+  } finally {
+    Date.now = realNow;
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  }
+});
+
+test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 503 and prioritizes 401/403 over 503", async () => {
+  // Case A: project A returns 503, project B returns healthy task -> preserve project B's task.
+  {
+    const client = createMomentoApiClient({
+      origin: "https://momento.dynacom.dev",
+      tokenExchangeImpl: async () => ({
+        token: "tok-test",
+        expiresAt: Date.now() + 60_000,
+      }),
+      fetchImpl: async (url) => {
+        const parsed = new URL(url);
+        if (parsed.pathname === "/api/v1/projects") {
+          return new Response(JSON.stringify({
+            items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+          }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
+          return new Response(JSON.stringify({ error: "Service unavailable" }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (parsed.pathname === "/api/v1/projects/proj-b/orchestrator-status") {
+          return new Response(JSON.stringify({
+            project: "proj-b",
+            issues: [{ id: "mo-beta1", title: "Beta task", status: "in_progress", project: "proj-b" }],
+            workers: [{ issue_id: "mo-beta1", status: "running", thread_key: "hq0:t-beta1" }],
+          }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ items: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const feed = await client.loadPinnedFeedData({ scope: "inbox" });
+    assert.ok(
+      feed.activeTasks.some((item) => item.id === "mo-beta1" || item.issue_id === "mo-beta1" || item.title === "Beta task"),
+      "healthy project B tasks must be preserved when project A returns 503",
+    );
+  }
+
+  // Case B: project A returns 503, project B returns 401/403 -> auth error must surface (never masked by 503).
+  for (const authStatus of [401, 403]) {
+    const client = createMomentoApiClient({
+      origin: "https://momento.dynacom.dev",
+      tokenExchangeImpl: async () => ({
+        token: "tok-test",
+        expiresAt: Date.now() + 60_000,
+      }),
+      fetchImpl: async (url) => {
+        const parsed = new URL(url);
+        if (parsed.pathname === "/api/v1/projects") {
+          return new Response(JSON.stringify({
+            items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+          }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
+          return new Response(JSON.stringify({ error: "Service unavailable" }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (parsed.pathname === "/api/v1/projects/proj-b/orchestrator-status") {
+          return new Response(JSON.stringify({ error: `HTTP ${authStatus}` }), {
+            status: authStatus,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ items: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await assert.rejects(
+      () => client.loadPinnedFeedData({ scope: "inbox" }),
+      (err) => err?.status === authStatus,
+      `inbox loadPinnedFeedData must prioritize HTTP ${authStatus} over HTTP 503`,
+    );
+  }
+
+  // Case C: all projects fail with 503 -> throw 503.
+  {
+    const client = createMomentoApiClient({
+      origin: "https://momento.dynacom.dev",
+      tokenExchangeImpl: async () => ({
+        token: "tok-test",
+        expiresAt: Date.now() + 60_000,
+      }),
+      fetchImpl: async (url) => {
+        const parsed = new URL(url);
+        if (parsed.pathname === "/api/v1/projects") {
+          return new Response(JSON.stringify({
+            items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+          }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ error: "Service unavailable" }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await assert.rejects(
+      () => client.loadPinnedFeedData({ scope: "inbox" }),
+      (err) => err?.status === 503,
+      "inbox loadPinnedFeedData must throw 503 when all projects fail with 503",
+    );
+  }
+});
+
+test("mo-ajjo9e R4-3: fixed workspaceRoot with changed workspacePath clears Alpha's cached items during Beta failure", async () => {
+  const host = makeStatefulReact();
+  let failOutage = false;
+  let activeContext = {
+    scope: "project",
+    workspaceRoot: "/work/shared-root",
+    workspacePath: "/work/shared-root/alpha",
+  };
+
+  const client = {
+    resetAuthBackoff() {},
+    async listQuestions() {
+      if (failOutage) {
+        const err = new Error("HTTP 503");
+        err.status = 503;
+        throw err;
+      }
+      return [{
+        id: "q-r4-alpha",
+        title: "Alpha question",
+        status: "open",
+        prompts: [{ id: "p-1", prompt: "Ship?", options: [{ id: "yes", label: "Yes" }] }],
+      }];
+    },
+    async loadPinnedFeedData() {
+      if (failOutage) {
+        const err = new Error("HTTP 503");
+        err.status = 503;
+        throw err;
+      }
+      return {
+        project: "alpha",
+        hasCompleteCounts: true,
+        scopedItems: [],
+        activeTasks: [{ id: "t-r4-alpha", title: "Alpha task", status: "in_progress", project: "alpha" }],
+        waitingTasks: [],
+      };
+    },
+    startLiveUpdates: () => () => {},
+  };
+
+  const renderPill = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: client,
+      hostApprovalsStore: null,
+      context: activeContext,
+    });
+    host.flush();
+    return t;
+  };
+
+  renderPill();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(
+    renderPill(),
+    "Alpha's cached items load initially under shared workspaceRoot",
+  );
+
+  // Keep workspaceRoot fixed, switch workspacePath to beta while backend returns 503.
+  failOutage = true;
+  activeContext = {
+    scope: "project",
+    workspaceRoot: "/work/shared-root",
+    workspacePath: "/work/shared-root/beta",
+  };
+  assert.equal(
+    renderPill(),
+    null,
+    "Alpha's cached items must clear immediately when workspacePath changes even with fixed workspaceRoot",
+  );
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(
+    renderPill(),
+    null,
+    "Alpha's cached items must NOT reappear while beta requests fail",
+  );
   host.cleanup();
 });

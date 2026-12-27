@@ -114,6 +114,7 @@ const SETTLED_QUESTION_TTL_MS = 60_000;
 export const REFRESH_SILENT_RETRY_DELAYS_MS = Object.freeze([250, 500, 1000, 1500, 2000, 2500]);
 export const REFRESH_SILENT_RETRY_JITTER_MS = 250;
 export const REFRESH_SILENT_RETRY_MIN_GRACE_MS = 8000;
+export const REFRESH_SILENT_RETRY_HARD_CEILING_MS = 9500;
 export const REFRESH_SILENT_RETRY_MAX_GRACE_MS = 10000;
 
 export function computeSilentRetryDelayMs(attempt, {
@@ -5266,7 +5267,19 @@ export function NativeBottomPill({
   const approvalsSnapshotRef = useRef(EMPTY_LIST);
   const activeChatKeyRef = useRef(chatKey);
   activeChatKeyRef.current = chatKey;
-  const refreshScopeKey = `${scope ?? ""}\0${chatKey ?? ""}\0${threadId ?? ""}\0${environmentId ?? ""}\0${projectKey ?? ""}\0${context?.projectId ?? ""}\0${context?.projectName ?? ""}\0${context?.workspaceRoot ?? context?.workspacePath ?? context?.projectCwd ?? context?.cwd ?? ""}`;
+  const refreshScopeKey = [
+    scope ?? "",
+    chatKey ?? "",
+    threadId ?? "",
+    environmentId ?? "",
+    projectKey ?? "",
+    context?.projectId ?? "",
+    context?.projectName ?? "",
+    context?.workspaceRoot ?? "",
+    context?.workspacePath ?? "",
+    context?.projectCwd ?? "",
+    context?.cwd ?? "",
+  ].join("\0");
   const activeScopeKeyRef = useRef(refreshScopeKey);
   activeScopeKeyRef.current = refreshScopeKey;
   const prevScopeKeyRef = useRef(refreshScopeKey);
@@ -5275,8 +5288,14 @@ export function NativeBottomPill({
   const retryGenRef = useRef(0);
   const refreshRetryTimerRef = useRef(null);
   const refreshRetryAbortCleanupRef = useRef(null);
+  const outageDeadlineTimerRef = useRef(null);
+  const outageDeadlineAbortCleanupRef = useRef(null);
   const refreshRetryAttemptRef = useRef(0);
   const outageStartMsRef = useRef(null);
+  const outageSurfacedRef = useRef(false);
+  const lastTransientErrorMsgRef = useRef(null);
+  const refreshInFlightRef = useRef(false);
+  const pendingSseRefreshRef = useRef(false);
   const isMountedRef = useRef(true);
   const hasMomentoItemsRef = useRef(false);
   const cachedMomentoScopeKeyRef = useRef(null);
@@ -5293,15 +5312,34 @@ export function NativeBottomPill({
     }
   }, []);
 
+  const cancelOutageDeadlineTimer = useCallback(() => {
+    if (outageDeadlineAbortCleanupRef.current) {
+      outageDeadlineAbortCleanupRef.current();
+      outageDeadlineAbortCleanupRef.current = null;
+    }
+    if (outageDeadlineTimerRef.current !== null && typeof clearTimeout === "function") {
+      clearTimeout(outageDeadlineTimerRef.current);
+      outageDeadlineTimerRef.current = null;
+    }
+  }, []);
+
+  const resetOutageGraceState = useCallback(() => {
+    cancelRefreshRetryTimer();
+    cancelOutageDeadlineTimer();
+    refreshRetryAttemptRef.current = 0;
+    outageStartMsRef.current = null;
+    outageSurfacedRef.current = false;
+    lastTransientErrorMsgRef.current = null;
+    pendingSseRefreshRef.current = false;
+  }, [cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      cancelRefreshRetryTimer();
-      refreshRetryAttemptRef.current = 0;
-      outageStartMsRef.current = null;
+      resetOutageGraceState();
     };
-  }, [cancelRefreshRetryTimer]);
+  }, [resetOutageGraceState]);
 
   // Height expand/collapse animation refs (ported verbatim from Momento task-feed-embed.tsx).
   const shellRef = useRef(null);
@@ -5396,8 +5434,13 @@ export function NativeBottomPill({
       lastSettledSeqRef.current = ++refreshSeqRef.current;
       retryGenRef.current += 1;
       cancelRefreshRetryTimer();
+      cancelOutageDeadlineTimer();
       refreshRetryAttemptRef.current = 0;
       outageStartMsRef.current = null;
+      outageSurfacedRef.current = false;
+      lastTransientErrorMsgRef.current = null;
+      refreshInFlightRef.current = false;
+      pendingSseRefreshRef.current = false;
       cachedMomentoScopeKeyRef.current = null;
       hasCachedMomentoItemsForScopeRef.current = false;
       skipNextTransitionRef.current = true;
@@ -5421,7 +5464,7 @@ export function NativeBottomPill({
       setRetrying(false);
       setFeedState(EMPTY_FEED_STATE);
     }
-  }, [chatKey, cancelHeightTransition, cancelRefreshRetryTimer]);
+  }, [chatKey, cancelHeightTransition, cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
 
   useEffect(() => {
     if (prevScopeKeyRef.current !== refreshScopeKey) {
@@ -5430,8 +5473,13 @@ export function NativeBottomPill({
       hasCachedMomentoItemsForScopeRef.current = false;
       lastSettledSeqRef.current = ++refreshSeqRef.current;
       cancelRefreshRetryTimer();
+      cancelOutageDeadlineTimer();
       refreshRetryAttemptRef.current = 0;
       outageStartMsRef.current = null;
+      outageSurfacedRef.current = false;
+      lastTransientErrorMsgRef.current = null;
+      refreshInFlightRef.current = false;
+      pendingSseRefreshRef.current = false;
       rawQuestionsRef.current = EMPTY_LIST;
       setRawQuestions(EMPTY_LIST);
       setRawIssues(EMPTY_LIST);
@@ -5446,7 +5494,7 @@ export function NativeBottomPill({
       setRetrying(false);
       setFeedState(EMPTY_FEED_STATE);
     }
-  }, [refreshScopeKey, disableLiveUpdates, cancelRefreshRetryTimer]);
+  }, [refreshScopeKey, disableLiveUpdates, cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
 
   // Keep right-panel bridge availability reactive (matching Momento EmbedWidgetFrame).
   useEffect(() => {
@@ -5671,10 +5719,11 @@ export function NativeBottomPill({
     if (!client) return;
     cancelRefreshRetryTimer();
     if (opts?.skipSilentRetry) {
-      refreshRetryAttemptRef.current = 0;
-      outageStartMsRef.current = null;
+      resetOutageGraceState();
     }
+    const requestStartedAtMs = Date.now();
     const seq = ++refreshSeqRef.current;
+    refreshInFlightRef.current = true;
     const refreshDraftSeq = draftMutationSeqRef.current;
     const opChatKey = chatKey;
     const opScopeKey = refreshScopeKey;
@@ -5716,12 +5765,18 @@ export function NativeBottomPill({
         ? client.listQuestions({ status: "open", project: questionsQueryProject, threadKey: queryThreadKey }, signal)
         : Promise.resolve(EMPTY_LIST));
 
-    const [qResult, iResult] = await Promise.allSettled([questionsPromise, feedPromise]);
+    let qResult;
+    let iResult;
+    try {
+      [qResult, iResult] = await Promise.allSettled([questionsPromise, feedPromise]);
+    } finally {
+      if (seq === refreshSeqRef.current) {
+        refreshInFlightRef.current = false;
+      }
+    }
     if (signal?.aborted) {
       if (seq === refreshSeqRef.current) {
-        cancelRefreshRetryTimer();
-        refreshRetryAttemptRef.current = 0;
-        outageStartMsRef.current = null;
+        resetOutageGraceState();
       }
       return;
     }
@@ -5856,9 +5911,7 @@ export function NativeBottomPill({
     }
 
     if (authErr) {
-      cancelRefreshRetryTimer();
-      refreshRetryAttemptRef.current = 0;
-      outageStartMsRef.current = null;
+      resetOutageGraceState();
       const msg = authErr instanceof Error && authErr.message
         ? authErr.message
         : "Unable to load Momento updates.";
@@ -5883,10 +5936,19 @@ export function NativeBottomPill({
     }
 
     if (qOk && iOk) {
-      cancelRefreshRetryTimer();
-      refreshRetryAttemptRef.current = 0;
-      outageStartMsRef.current = null;
+      const shouldRunPending = pendingSseRefreshRef.current;
+      resetOutageGraceState();
       setLoadError(null);
+      if (
+        shouldRunPending
+        && isMountedRef.current
+        && !signal?.aborted
+        && activeChatKeyRef.current === opChatKey
+        && activeScopeKeyRef.current === opScopeKey
+        && seq === refreshSeqRef.current
+      ) {
+        void refreshData(signal);
+      }
     } else if (firstErr) {
       const msg = firstErr instanceof Error && firstErr.message
         ? firstErr.message
@@ -5906,24 +5968,59 @@ export function NativeBottomPill({
         : 0;
       const minGraceMs = isDefaultDelays ? REFRESH_SILENT_RETRY_MIN_GRACE_MS : configuredDelaySum;
       const maxGraceMs = isDefaultDelays
-        ? REFRESH_SILENT_RETRY_MAX_GRACE_MS
+        ? REFRESH_SILENT_RETRY_HARD_CEILING_MS
         : configuredDelaySum + maxTotalJitter;
       const nowMsForRetry = Date.now();
       const canSilentRetry = !opts?.skipSilentRetry
+        && !outageSurfacedRef.current
         && allErrorsTransient
         && !signal?.aborted
         && isMountedRef.current
         && activeScopeKeyRef.current === opScopeKey
         && seq === refreshSeqRef.current;
       if (canSilentRetry) {
+        pendingSseRefreshRef.current = false;
+        lastTransientErrorMsgRef.current = msg;
         if (outageStartMsRef.current === null) {
-          outageStartMsRef.current = nowMsForRetry;
+          outageStartMsRef.current = Math.min(requestStartedAtMs, nowMsForRetry);
         }
         const elapsedMs = Math.max(0, nowMsForRetry - outageStartMsRef.current);
+        const remainingGraceMs = Math.max(0, maxGraceMs - elapsedMs);
         const retryAttempt = refreshRetryAttemptRef.current;
         const attemptsExhausted = retryAttempt >= retryDelays.length;
         const shouldContinueRetrying = elapsedMs < maxGraceMs && (!attemptsExhausted || elapsedMs < minGraceMs);
-        if (shouldContinueRetrying) {
+        if (shouldContinueRetrying && remainingGraceMs > 0) {
+          if (isDefaultDelays && outageDeadlineTimerRef.current === null && typeof setTimeout === "function") {
+            const onDeadlineAbort = () => {
+              cancelOutageDeadlineTimer();
+            };
+            if (signal && typeof signal.addEventListener === "function") {
+              signal.addEventListener("abort", onDeadlineAbort, { once: true });
+              outageDeadlineAbortCleanupRef.current = () => {
+                signal.removeEventListener?.("abort", onDeadlineAbort);
+              };
+            }
+            outageDeadlineTimerRef.current = setTimeout(() => {
+              cancelOutageDeadlineTimer();
+              if (
+                !isMountedRef.current
+                || signal?.aborted
+                || activeChatKeyRef.current !== opChatKey
+                || activeScopeKeyRef.current !== opScopeKey
+                || outageStartMsRef.current === null
+              ) {
+                return;
+              }
+              cancelRefreshRetryTimer();
+              refreshRetryAttemptRef.current = 0;
+              outageStartMsRef.current = null;
+              outageSurfacedRef.current = true;
+              const surfacedMsg = lastTransientErrorMsgRef.current || msg;
+              lastTransientErrorMsgRef.current = null;
+              pendingSseRefreshRef.current = false;
+              setLoadError(surfacedMsg);
+            }, remainingGraceMs);
+          }
           const baseDelayMs = attemptsExhausted
             ? Math.max(0, minGraceMs - elapsedMs)
             : computeSilentRetryDelayMs(retryAttempt, {
@@ -5932,13 +6029,11 @@ export function NativeBottomPill({
               random: silentRetryRandom,
             });
           if (baseDelayMs !== null) {
-            const delayMs = Math.max(0, Math.min(baseDelayMs, maxGraceMs - elapsedMs));
+            const delayMs = Math.max(0, Math.min(baseDelayMs, remainingGraceMs));
             refreshRetryAttemptRef.current = retryAttempt + 1;
             cancelRefreshRetryTimer();
             const onAbort = () => {
-              cancelRefreshRetryTimer();
-              refreshRetryAttemptRef.current = 0;
-              outageStartMsRef.current = null;
+              resetOutageGraceState();
             };
             if (signal && typeof signal.addEventListener === "function") {
               signal.addEventListener("abort", onAbort, { once: true });
@@ -5956,8 +6051,7 @@ export function NativeBottomPill({
                 || seq !== refreshSeqRef.current
               ) {
                 if (signal?.aborted) {
-                  refreshRetryAttemptRef.current = 0;
-                  outageStartMsRef.current = null;
+                  resetOutageGraceState();
                 }
                 return;
               }
@@ -5968,11 +6062,29 @@ export function NativeBottomPill({
         }
       }
       cancelRefreshRetryTimer();
+      cancelOutageDeadlineTimer();
       refreshRetryAttemptRef.current = 0;
       outageStartMsRef.current = null;
+      outageSurfacedRef.current = allErrorsTransient && !opts?.skipSilentRetry;
+      lastTransientErrorMsgRef.current = null;
+      pendingSseRefreshRef.current = false;
       setLoadError(msg);
     }
-  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer, silentRetryDelays, silentRetryJitterMs, silentRetryRandom]);
+  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer, cancelOutageDeadlineTimer, resetOutageGraceState, silentRetryDelays, silentRetryJitterMs, silentRetryRandom]);
+
+  const requestLiveRefresh = useCallback((signal) => {
+    if (!client) return;
+    // Never let SSE/sync/attention bursts abort, reset, or delay an active
+    // silent-retry outage grace window.
+    if (
+      refreshRetryTimerRef.current !== null
+      || outageStartMsRef.current !== null
+      || outageDeadlineTimerRef.current !== null
+    ) {
+      return;
+    }
+    void refreshData(signal);
+  }, [client, refreshData]);
 
   useEffect(() => {
     if (!client || disableLiveUpdates) return undefined;
@@ -5984,18 +6096,14 @@ export function NativeBottomPill({
         setStreamError(null);
       },
       onRefresh: () => {
-        // Do not let unrelated SSE events interrupt or reset an active silent-retry backoff window.
-        if (refreshRetryTimerRef.current !== null || outageStartMsRef.current !== null) return;
-        void refreshData(ac.signal);
+        requestLiveRefresh(ac.signal);
       },
       onError: (err) => {
         if (ac.signal.aborted || !isMountedRef.current || !err) return;
         const status = typeof err?.status === "number" ? err.status : null;
         const isTerminal4xx = status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
         if (isMomentoAuthError(err) || isTerminal4xx) {
-          cancelRefreshRetryTimer();
-          refreshRetryAttemptRef.current = 0;
-          outageStartMsRef.current = null;
+          resetOutageGraceState();
           const msg = err instanceof Error && err.message
             ? err.message
             : "Unable to load Momento updates.";
@@ -6105,7 +6213,7 @@ export function NativeBottomPill({
               syncQuestionRemovalToAttention(removed, nextList);
             }
           }
-          void refreshData(ac.signal);
+          requestLiveRefresh(ac.signal);
           return;
         }
 
@@ -6133,7 +6241,7 @@ export function NativeBottomPill({
                 mergeServerDraftsIntoState([updatedQuestion], { forceClear: true });
               }
             } else {
-              void refreshData(ac.signal);
+              requestLiveRefresh(ac.signal);
             }
           }
           return;
@@ -6159,17 +6267,16 @@ export function NativeBottomPill({
           } else if (mergedTarget.thread_key || mergedTarget.thread_link || mergedTarget.chat_key || mergedTarget.project) {
             syncQuestionOpenedToAttention(mergedTarget, rawQuestionsRef.current);
           }
-          void refreshData(ac.signal);
+          requestLiveRefresh(ac.signal);
         }
       },
     });
     return () => {
       ac.abort();
-      cancelRefreshRetryTimer();
-      refreshRetryAttemptRef.current = 0;
+      resetOutageGraceState();
       stopLive?.();
     };
-  }, [client, refreshData, disableLiveUpdates, recordSettledQuestion, cancelDraftTimersForQuestion, mergeServerDraftsIntoState, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention, cancelRefreshRetryTimer]);
+  }, [client, refreshData, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, cancelDraftTimersForQuestion, mergeServerDraftsIntoState, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention, resetOutageGraceState]);
 
   // Instant cross-pill sync: react immediately when another pill (legacy Momento iframe,
   // another split pane, or same-origin BroadcastChannel) answers, dismisses, or opens a question.
@@ -6210,7 +6317,7 @@ export function NativeBottomPill({
         });
       }
       if (client) {
-        void refreshData(ac.signal);
+        requestLiveRefresh(ac.signal);
       }
     });
 
@@ -6222,7 +6329,7 @@ export function NativeBottomPill({
         if (nextSnapshot === lastAttentionSnapshot) return;
         lastAttentionSnapshot = nextSnapshot;
         if (client && !disableLiveUpdates) {
-          void refreshData(ac.signal);
+          requestLiveRefresh(ac.signal);
         }
       })
       : null;
@@ -6232,7 +6339,7 @@ export function NativeBottomPill({
       unsubBus?.();
       unsubAttention?.();
     };
-  }, [client, refreshData, disableLiveUpdates, recordSettledQuestion, effectiveAttentionStore]);
+  }, [client, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, effectiveAttentionStore]);
 
   // Apply fail-closed scoping to questions and issues.
   // Never display cached items from a previous scope/project during a scope switch.
