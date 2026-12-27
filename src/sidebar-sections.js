@@ -5489,13 +5489,10 @@ export function orchestratorParentRow(jsx, orchestratorKey, child, {
   const count = Number(childCount) > 0 ? Number(childCount) : 0;
   const hasChildren = count > 0;
   const attentionKind = classifySidebarAttention({ hasApproval, hasInput });
-  const attentionIcons = attentionKind === "both"
-    ? renderSidebarAttentionIcons(jsx, { hasApproval, hasInput })
-    : null;
   const mainNode = jsx("div", {
     className: "t3-orchestrator-main",
     title: originalTitle || undefined,
-    children: attentionIcons ? [child, attentionIcons] : child,
+    children: child,
   }, "main");
   const toggleBtn = hasChildren
     ? orchestratorToggleButton(jsx, orchestratorKey, expanded, count)
@@ -5553,55 +5550,88 @@ export function classifySidebarAttention({ hasApproval = false, hasInput = false
   return "none";
 }
 
+let sidebarAttentionMaskCounter = 0;
+
+function renderNativeCutoutAttentionIcon(jsx, kind) {
+  const maskId = `t3-attn-mask-${++sidebarAttentionMaskCounter}`;
+  const isApproval = kind === "approval";
+  const shape = isApproval
+    ? jsx("path", {
+        d: "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z",
+      }, "shape")
+    : jsx("circle", { cx: "12", cy: "12", r: "10" }, "shape");
+  const glyph = isApproval
+    ? "M12 8v4M12 16h.01"
+    : "M9.1 9a3 3 0 0 1 5.82 1c0 2-2.91 3-2.91 3M12 17h.01";
+  return jsx("svg", {
+    viewBox: "0 0 24 24",
+    fill: "currentColor",
+    "aria-hidden": true,
+    className: "size-3.5 shrink-0 -translate-y-[0.5px]",
+    children: [
+      jsx("mask", {
+        id: maskId,
+        children: [
+          jsx("rect", { width: "24", height: "24", fill: "white" }, "bg"),
+          jsx("path", {
+            d: glyph,
+            fill: "none",
+            stroke: "black",
+            strokeWidth: "2.5",
+            strokeLinecap: "round",
+            strokeLinejoin: "round",
+          }, "glyph"),
+        ],
+      }, "mask"),
+      jsx("g", {
+        stroke: "currentColor",
+        strokeWidth: "2",
+        strokeLinecap: "round",
+        strokeLinejoin: "round",
+        children: jsx("g", {
+          mask: `url(#${maskId})`,
+          children: shape,
+        }, "masked"),
+      }, "group"),
+    ],
+  }, `icon-${kind}`);
+}
+
 export function renderSidebarAttentionIcons(jsx, {
   hasApproval = false,
   hasInput = false,
-  size = 14,
+  renderIcon = null,
 } = {}) {
   const kind = classifySidebarAttention({ hasApproval, hasInput });
   if (kind === "none") return null;
+  const makeIcon = (iconName) => (
+    typeof renderIcon === "function"
+      ? renderIcon(iconName)
+      : renderNativeCutoutAttentionIcon(jsx, iconName)
+  );
   const icons = [];
   if (hasApproval) {
     icons.push(jsx("span", {
-      className: "t3-attention-icon t3-attention-icon-approval",
+      className: "t3-attention-icon t3-attention-icon-approval inline-flex items-center text-warning-foreground",
       "data-t3-attention-icon": "approval",
       role: "img",
       title: "Pending approval",
       "aria-label": "Pending approval",
-      children: renderLineArtIcon(jsx, "shield", {
-        size,
-        className: "t3-attention-svg",
-      }),
+      children: makeIcon("approval"),
     }, "attention-approval"));
   }
   if (hasInput) {
     icons.push(jsx("span", {
-      className: "t3-attention-icon t3-attention-icon-input",
+      className: "t3-attention-icon t3-attention-icon-input inline-flex items-center text-indigo-600 dark:text-indigo-300",
       "data-t3-attention-icon": "input",
       role: "img",
       title: "Needs input",
       "aria-label": "Needs input",
-      children: jsx("svg", {
-        className: "t3-attention-svg",
-        viewBox: "0 0 24 24",
-        width: size,
-        height: size,
-        fill: "none",
-        stroke: "currentColor",
-        strokeWidth: 1.75,
-        strokeLinecap: "round",
-        strokeLinejoin: "round",
-        "aria-hidden": true,
-        children: [
-          jsx("circle", { cx: 12, cy: 12, r: 10 }, "c"),
-          jsx("path", { d: "M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" }, "q"),
-          jsx("path", { d: "M12 17h.01" }, "d"),
-        ],
-      }, "icon-question"),
+      children: makeIcon("input"),
     }, "attention-input"));
   }
   return jsx("span", {
-    className: "t3-attention-icons",
+    className: "t3-attention-icons inline-flex items-center gap-1",
     "data-t3-attention-kind": kind,
     "aria-label": kind === "both"
       ? "Pending approval and needs input"
@@ -5628,10 +5658,7 @@ export function orchestratorChildRow(jsx, orchestratorKey, childKey, child, {
   const count = Number(childCount) > 0 ? Number(childCount) : 0;
   const hasChildren = count > 0;
   const attentionKind = classifySidebarAttention({ hasApproval, hasInput });
-  const attentionIcons = attentionKind !== "none"
-    ? renderSidebarAttentionIcons(jsx, { hasApproval, hasInput })
-    : null;
-  const baseContent = hasChildren
+  const content = hasChildren
     ? [
         orchestratorToggleButton(jsx, childKey, expanded, count, true),
         jsx("div", {
@@ -5641,9 +5668,6 @@ export function orchestratorChildRow(jsx, orchestratorKey, childKey, child, {
         }, "main"),
       ]
     : child;
-  const content = attentionIcons
-    ? (Array.isArray(baseContent) ? [...baseContent, attentionIcons] : [baseContent, attentionIcons])
-    : baseContent;
   const rowClasses = [
     "list-none",
     "t3-orchestrator-child",
