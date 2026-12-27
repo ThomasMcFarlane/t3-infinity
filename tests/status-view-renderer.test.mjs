@@ -120,9 +120,38 @@ class StubElement extends StubNode {
   removeAttribute(name) {
     this.attributes.delete(name);
   }
-  addEventListener(type, fn) {
+  contains(other) {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  focus() {
+    if (this.ownerDocument) {
+      this.ownerDocument.activeElement = this;
+    }
+  }
+  get isConnected() {
+    let cur = this;
+    while (cur) {
+      if (this.ownerDocument && cur === this.ownerDocument.body) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  addEventListener(type, fn, opts) {
     if (!this._listeners.has(type)) this._listeners.set(type, []);
     this._listeners.get(type).push(fn);
+    if (opts?.signal) {
+      opts.signal.addEventListener("abort", () => {
+        const arr = this._listeners.get(type);
+        if (!arr) return;
+        const idx = arr.indexOf(fn);
+        if (idx !== -1) arr.splice(idx, 1);
+      }, { once: true });
+    }
   }
   click() {
     const fns = this._listeners.get("click") ?? [];
@@ -174,6 +203,7 @@ function matchesSimpleSelector(el, selector) {
 
 function createStubDocument() {
   const doc = {
+    activeElement: null,
     createElement(tag) {
       const el = new StubElement(tag);
       el.ownerDocument = doc;
@@ -345,14 +375,54 @@ function makeDashboardSpec(overrides = {}) {
   };
 }
 
-test("validates parity vectors from agent-surfaces status-view.v1 contract", () => {
-  const vectorPath = "/home/Storage/Projects/repositories/.data/ThomasMcFarlane/t3-custom-frontend/scratch/mo-dfiasy/status-view.json";
-  if (!fs.existsSync(vectorPath)) return;
-  const fixture = JSON.parse(fs.readFileSync(vectorPath, "utf8"));
-  assert.equal(fixture.schema, STATUS_VIEW_SCHEMA_ID);
-  for (const tc of fixture.cases) {
+test("validates embedded parity vectors for agent-surfaces status-view.v1 contract", () => {
+  const validSpec = makeDashboardSpec();
+  const cases = [
+    { name: "full valid dashboard", input: validSpec, expect_ok: true },
+    { name: "minimal valid spec", input: { schema: STATUS_VIEW_SCHEMA_ID, surface_id: "s-1", title: "Status", sections: [] }, expect_ok: true },
+    { name: "wrong schema", input: { ...validSpec, schema: "agent-surfaces.other.v1" }, expect_ok: false },
+    { name: "missing surface_id", input: { schema: STATUS_VIEW_SCHEMA_ID, title: "Status", sections: [] }, expect_ok: false },
+    { name: "missing title", input: { schema: STATUS_VIEW_SCHEMA_ID, surface_id: "s-1", sections: [] }, expect_ok: false },
+    { name: "non-array sections", input: { schema: STATUS_VIEW_SCHEMA_ID, surface_id: "s-1", title: "Status", sections: {} }, expect_ok: false },
+    { name: "invalid section kind", input: { schema: STATUS_VIEW_SCHEMA_ID, surface_id: "s-1", title: "Status", sections: [{ id: "x", kind: "unknown" }] }, expect_ok: false },
+    {
+      name: "unsafe javascript href rejected",
+      input: makeDashboardSpec({
+        sections: [{ kind: "table", id: "t1", columns: [{ id: "a", label: "A" }], rows: [{ id: "r1", cells: { a: { kind: "link", label: "Bad", href: "javascript:alert(1)" } } }] }],
+      }),
+      expect_ok: false,
+    },
+    {
+      name: "unsafe data icon_url rejected",
+      input: makeDashboardSpec({
+        sections: [{ kind: "table", id: "t1", columns: [{ id: "a", label: "A" }], rows: [{ id: "r1", icon_url: "data:image/svg+xml,<svg/>", cells: { a: "ok" } }] }],
+      }),
+      expect_ok: false,
+    },
+    {
+      name: "t3-thread in href rejected",
+      input: makeDashboardSpec({
+        sections: [{ kind: "table", id: "t1", columns: [{ id: "a", label: "A" }], rows: [{ id: "r1", href: "t3-thread://v2/hq1/t1", cells: { a: "ok" } }] }],
+      }),
+      expect_ok: false,
+    },
+  ];
+  assert.ok(cases.length >= 10, "must test a non-empty embedded parity vector suite");
+  for (const tc of cases) {
     const res = validateStatusViewSpecV1(tc.input);
     assert.equal(res.ok, tc.expect_ok, `vector case "${tc.name}" expected ok=${tc.expect_ok}, got ${res.ok}`);
+  }
+
+  // If external fixture is also present, validate it too (never skip silently as the only check).
+  const vectorPath = "/home/Storage/Projects/repositories/.data/ThomasMcFarlane/t3-custom-frontend/scratch/mo-dfiasy/status-view.json";
+  if (fs.existsSync(vectorPath)) {
+    const fixture = JSON.parse(fs.readFileSync(vectorPath, "utf8"));
+    assert.equal(fixture.schema, STATUS_VIEW_SCHEMA_ID);
+    assert.ok(Array.isArray(fixture.cases) && fixture.cases.length > 0);
+    for (const tc of fixture.cases) {
+      const res = validateStatusViewSpecV1(tc.input);
+      assert.equal(res.ok, tc.expect_ok, `external vector case "${tc.name}" expected ok=${tc.expect_ok}, got ${res.ok}`);
+    }
   }
 });
 
@@ -580,14 +650,146 @@ test("installStatusViewObserver enhances existing nodes and cleans up cleanly", 
   doc.body.appendChild(pre);
 
   let disconnected = false;
+  let observerCb = null;
   class FakeMO {
-    constructor(_cb) {}
+    constructor(cb) { observerCb = cb; }
     observe() {}
     disconnect() { disconnected = true; }
   }
 
-  const dispose = installStatusViewObserver({ document: doc, window: { MutationObserver: FakeMO } });
+  const dispose = installStatusViewObserver({
+    document: doc,
+    window: { MutationObserver: FakeMO, requestAnimationFrame: (cb) => cb() },
+  });
   assert.equal(doc.body.querySelectorAll(".t3-sv-mount").length, 1);
+
+  // Removing a mounted node and triggering mutation prunes its controller safely.
+  const mount = doc.body.querySelector(".t3-sv-mount");
+  doc.body.removeChild(mount);
+  observerCb?.();
+  assert.equal(doc.body.querySelectorAll(".t3-sv-mount").length, 0);
+
   dispose();
   assert.equal(disconnected, true);
+});
+
+test("donut chart aggregates slices and totals across all series", () => {
+  const doc = createStubDocument();
+  const renderer = createStatusViewRenderer({ document: doc });
+  renderer.update(makeDashboardSpec({
+    sections: [
+      {
+        kind: "chart",
+        id: "sec-multi-donut",
+        title: "Multi-series Distribution",
+        chart_type: "donut",
+        unit: "issues",
+        series: [
+          {
+            id: "s1",
+            label: "Backend",
+            tone: "success",
+            points: [
+              { label: "Done", value: 5 },
+              { label: "Active", value: 2 },
+            ],
+          },
+          {
+            id: "s2",
+            label: "Frontend",
+            tone: "progress",
+            points: [
+              { label: "Done", value: 3 },
+              { label: "Blocked", value: 2, tone: "danger" },
+            ],
+          },
+        ],
+      },
+    ],
+  }));
+
+  const svg = renderer.element.querySelector("svg");
+  assert.ok(svg);
+  const circles = svg.querySelectorAll("circle");
+  assert.equal(circles.length, 4);
+  const centerText = svg.querySelector("text");
+  assert.equal(centerText?.textContent, "12");
+  const legendItems = renderer.element.querySelectorAll(".t3-sv-chart-legend-item");
+  assert.equal(legendItems.length, 4);
+  assert.ok(legendItems.some((item) => item.textContent.includes("Backend · Done: 5 issues")));
+  assert.ok(legendItems.some((item) => item.textContent.includes("Frontend · Blocked: 2 issues")));
+});
+
+test("enhanceStatusViewElements extracts structuredContent alongside plain-text fallback", () => {
+  const doc = createStubDocument();
+  const pre = doc.createElement("pre");
+  pre.textContent = "Plain text fallback summary (no JSON here)";
+  pre.setAttribute(
+    "data-structured-content",
+    JSON.stringify({ structuredContent: makeDashboardSpec() }),
+  );
+  doc.body.appendChild(pre);
+
+  const mounted = enhanceStatusViewElements(doc.body, { document: doc });
+  assert.equal(mounted.length, 1);
+  assert.equal(doc.body.querySelectorAll(".t3-sv-mount").length, 1);
+  assert.equal(doc.body.querySelector(".t3-sv-mount").getAttribute("data-t3-surface-id"), "status-projects-001");
+
+  // Also test React props containing structuredContent alongside plain-text fallback.
+  const preReact = doc.createElement("pre");
+  preReact.textContent = "Plain text fallback from MCP tool";
+  preReact.__reactProps$test = {
+    toolResult: {
+      content: [{ type: "text", text: "Plain text fallback from MCP tool" }],
+      structuredContent: makeDashboardSpec({ surface_id: "status-react-002" }),
+    },
+  };
+  doc.body.appendChild(preReact);
+
+  const mountedReact = enhanceStatusViewElements(doc.body, { document: doc });
+  assert.equal(mountedReact.length, 1);
+  const reactMount = doc.body.querySelector('[data-t3-surface-id="status-react-002"]');
+  assert.ok(reactMount);
+});
+
+test("preserves keyboard focus across sort and tree toggle re-renders", () => {
+  const doc = createStubDocument();
+  const renderer = createStatusViewRenderer({ document: doc });
+  renderer.update(makeDashboardSpec());
+
+  const sortBtn = renderer.element.querySelector('[data-focus-key="sort:sec-table:status"]');
+  assert.ok(sortBtn);
+  sortBtn.focus();
+  assert.equal(doc.activeElement, sortBtn);
+  sortBtn.click();
+  assert.equal(doc.activeElement?.getAttribute("data-focus-key"), "sort:sec-table:status");
+
+  const treeToggle = renderer.element.querySelector('[data-focus-key="tree-toggle:sec-tree:proj-1"]');
+  assert.ok(treeToggle);
+  treeToggle.focus();
+  assert.equal(doc.activeElement, treeToggle);
+  treeToggle.click();
+  assert.equal(doc.activeElement?.getAttribute("data-focus-key"), "tree-toggle:sec-tree:proj-1");
+});
+
+test("status-view CSS keeps tables scrollable on mobile and prevents single-letter status wrapping", () => {
+  const cssPath = path.resolve(import.meta.dirname, "../src/status-view-renderer.css");
+  const css = fs.readFileSync(cssPath, "utf8");
+  assert.match(css, /\.t3-sv-table-wrap\s*\{[^}]*overflow-x:\s*auto/s);
+  assert.match(css, /\.t3-sv-table-wrap\s*\{[^}]*max-width:\s*100%/s);
+  assert.match(css, /\.t3-sv-table-wrap\s*\{[^}]*min-width:\s*0/s);
+  assert.match(css, /\.t3-sv-table\s*\{[^}]*min-width:\s*max-content/s);
+  assert.match(css, /\.t3-sv-badge,\s*\.t3-sv-status\s*\{[^}]*white-space:\s*nowrap/s);
+  assert.doesNotMatch(css, /\.t3-sv-table\s+th,\s*\.t3-sv-table\s+td\s*\{[^}]*overflow-wrap:\s*anywhere/s);
+});
+
+test("chat-splits wires parsed thread navigation and onAction handler for status views", () => {
+  const chatSplitsPath = path.resolve(import.meta.dirname, "../src/chat-splits.mjs");
+  const source = fs.readFileSync(chatSplitsPath, "utf8");
+  assert.match(source, /parseT3ThreadHref/);
+  assert.match(source, /parseOpenThreadTarget/);
+  assert.match(source, /openStatusViewThread/);
+  assert.match(source, /onOpenThread:\s*openStatusViewThread/);
+  assert.match(source, /onAction:\s*handleStatusViewAction/);
+  assert.match(source, /t3-status-view-action/);
 });

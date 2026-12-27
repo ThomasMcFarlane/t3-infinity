@@ -190,12 +190,14 @@
 .t3-sv-table-wrap {
   width: 100%;
   max-width: 100%;
+  min-width: 0;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
 }
 
 .t3-sv-table {
   width: 100%;
+  min-width: max-content;
   border-collapse: collapse;
   font-size: 0.78125rem;
 }
@@ -206,7 +208,8 @@
   border-bottom: 1px solid var(--t3-sv-border-subtle);
   text-align: left;
   vertical-align: middle;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .t3-sv-table th {
@@ -250,7 +253,8 @@
   background: var(--t3-sv-subtle);
   color: var(--t3-sv-fg);
   max-width: 100%;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .t3-sv-status-dot {

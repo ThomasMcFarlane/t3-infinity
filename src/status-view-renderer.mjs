@@ -1400,9 +1400,21 @@ export function createStatusViewRenderer(initialOptions = {}) {
     const unitSuffix = section.unit ? ` ${section.unit}` : "";
 
     if (section.chart_type === "donut") {
-      const firstSeries = section.series[0];
-      const points = firstSeries?.points ?? [];
-      const total = points.reduce((acc, p) => acc + p.value, 0);
+      const slices = [];
+      for (const series of section.series) {
+        const seriesTone = series?.tone;
+        for (const pt of series?.points ?? []) {
+          slices.push({
+            label:
+              section.series.length > 1 && series?.label
+                ? `${series.label} · ${pt.label}`
+                : pt.label,
+            value: pt.value,
+            tone: pt.tone ?? seriesTone,
+          });
+        }
+      }
+      const total = slices.reduce((acc, s) => acc + s.value, 0);
       const wrap = doc.createElement("div");
       wrap.className = "t3-sv-chart-donut-wrap";
 
@@ -1419,16 +1431,16 @@ export function createStatusViewRenderer(initialOptions = {}) {
       let offset = 0;
 
       if (total > 0) {
-        for (const pt of points) {
-          if (pt.value <= 0) continue;
-          const frac = pt.value / total;
+        for (const slice of slices) {
+          if (slice.value <= 0) continue;
+          const frac = slice.value / total;
           const dash = frac * circumference;
           const circle = doc.createElementNS(SVG_NS, "circle");
           circle.setAttribute("cx", "60");
           circle.setAttribute("cy", "60");
           circle.setAttribute("r", String(r));
           circle.setAttribute("fill", "none");
-          circle.setAttribute("stroke", getToneCssVar(safeTone(pt.tone ?? firstSeries?.tone)));
+          circle.setAttribute("stroke", getToneCssVar(safeTone(slice.tone)));
           circle.setAttribute("stroke-width", "16");
           circle.setAttribute("stroke-dasharray", `${dash} ${circumference - dash}`);
           circle.setAttribute("stroke-dashoffset", String(-offset));
@@ -1450,15 +1462,15 @@ export function createStatusViewRenderer(initialOptions = {}) {
 
       const legend = doc.createElement("div");
       legend.className = "t3-sv-chart-legend";
-      for (const pt of points) {
+      for (const slice of slices) {
         const item = doc.createElement("div");
         item.className = "t3-sv-chart-legend-item";
         const dot = doc.createElement("span");
         dot.className = "t3-sv-status-dot";
-        dot.style.background = getToneCssVar(safeTone(pt.tone ?? firstSeries?.tone));
+        dot.style.background = getToneCssVar(safeTone(slice.tone));
         dot.setAttribute("aria-hidden", "true");
         const txt = doc.createElement("span");
-        txt.textContent = `${pt.label}: ${pt.value}${unitSuffix}`;
+        txt.textContent = `${slice.label}: ${slice.value}${unitSuffix}`;
         item.appendChild(dot);
         item.appendChild(txt);
         legend.appendChild(item);
@@ -1560,6 +1572,14 @@ export function createStatusViewRenderer(initialOptions = {}) {
   }
 
   function render() {
+    const activeEl = doc.activeElement;
+    const focusKey =
+      activeEl &&
+      typeof activeEl.getAttribute === "function" &&
+      (typeof root.contains === "function" ? root.contains(activeEl) : true)
+        ? activeEl.getAttribute("data-focus-key")
+        : null;
+
     renderAbort?.abort();
     renderAbort = typeof AbortController === "function" ? new AbortController() : null;
 
@@ -1677,6 +1697,13 @@ export function createStatusViewRenderer(initialOptions = {}) {
           break;
       }
     }
+
+    if (focusKey && typeof root.querySelector === "function") {
+      const target = root.querySelector(`[data-focus-key="${focusKey}"]`);
+      if (target && typeof target.focus === "function") {
+        target.focus();
+      }
+    }
   }
 
   function update(spec, nextOptions) {
@@ -1732,31 +1759,89 @@ export function createStatusViewRenderer(initialOptions = {}) {
   };
 }
 
+function extractSpecFromElementPayload(el) {
+  if (!el) return null;
+
+  // Check explicit data attribute carrying serialized structuredContent/spec.
+  const structuredAttr = el.getAttribute?.("data-structured-content")
+    ?? el.getAttribute?.("data-t3-status-view");
+  if (typeof structuredAttr === "string" && structuredAttr.includes(STATUS_VIEW_SCHEMA_ID)) {
+    const spec = extractStatusViewSpecV1(structuredAttr);
+    if (spec) return spec;
+  }
+
+  // Check React Fiber props on the element (tool result structuredContent alongside plain-text fallback).
+  if (typeof el === "object") {
+    for (const key of Object.keys(el)) {
+      if (!key.startsWith("__reactProps$") && !key.startsWith("__reactFiber$")) continue;
+      let cur = el[key];
+      let depth = 0;
+      while (cur && typeof cur === "object" && depth < 6) {
+        const props = cur.memoizedProps ?? cur.pendingProps ?? cur;
+        if (props && typeof props === "object") {
+          for (const candidate of [
+            props.structuredContent,
+            props.result?.structuredContent,
+            props.toolResult?.structuredContent,
+            props.output?.structuredContent,
+            props.result,
+            props.toolResult,
+            props.output,
+            props.payload,
+          ]) {
+            if (candidate === undefined || candidate === null) continue;
+            const spec = extractStatusViewSpecV1(candidate);
+            if (spec) return spec;
+          }
+        }
+        cur = key.startsWith("__reactFiber$") ? cur.return : null;
+        depth += 1;
+      }
+    }
+  }
+
+  // Fallback to raw textContent (JSON mirror in <pre>/<code>).
+  const rawText = el.textContent ?? "";
+  if (rawText.includes(STATUS_VIEW_SCHEMA_ID)) {
+    return extractStatusViewSpecV1(rawText);
+  }
+  return null;
+}
+
 /**
- * Idempotently scan a DOM root for `<pre><code>` blocks containing a valid
+ * Idempotently scan a DOM root for `<pre><code>` blocks or elements with
+ * `structuredContent` (attribute or React props) containing a valid
  * `agent-surfaces.status-view.v1` JSON payload and mount a native status-view
  * card directly before the raw block (wrapping the raw block in a collapsed
- * `<details>` toggle so the underlying JSON remains accessible).
+ * `<details>` toggle so the underlying JSON/fallback remains accessible).
  */
 export function enhanceStatusViewElements(rootNode, options = {}) {
   const doc = options.document ?? rootNode?.ownerDocument ?? globalThis.document;
   if (!rootNode || !doc || typeof rootNode.querySelectorAll !== "function") {
     return [];
   }
-  const codeNodes = rootNode.querySelectorAll("pre");
+  const seen = new Set();
+  const candidates = [];
+  for (const selector of ["pre", "[data-structured-content]", "[data-t3-status-view]"]) {
+    const found = rootNode.querySelectorAll(selector);
+    if (!found) continue;
+    for (const node of found) {
+      if (!node || seen.has(node)) continue;
+      seen.add(node);
+      candidates.push(node);
+    }
+  }
   const mounted = [];
 
-  for (const pre of codeNodes) {
-    if (!pre || pre.getAttribute?.(ENHANCED_ATTR) === "true") continue;
-    if (pre.closest?.(`.${MOUNT_CLASS}`)) continue;
-    const rawText = pre.textContent ?? "";
-    if (!rawText.includes(STATUS_VIEW_SCHEMA_ID)) continue;
+  for (const node of candidates) {
+    if (!node || node.getAttribute?.(ENHANCED_ATTR) === "true") continue;
+    if (node.closest?.(`.${MOUNT_CLASS}`)) continue;
 
-    const spec = extractStatusViewSpecV1(rawText);
+    const spec = extractSpecFromElementPayload(node);
     if (!spec) continue;
 
-    pre.setAttribute(ENHANCED_ATTR, "true");
-    const parent = pre.parentNode;
+    node.setAttribute(ENHANCED_ATTR, "true");
+    const parent = node.parentNode;
     if (!parent) continue;
 
     const mount = doc.createElement("div");
@@ -1773,9 +1858,9 @@ export function enhanceStatusViewElements(rootNode, options = {}) {
     summary.textContent = "Raw status-view JSON";
     details.appendChild(summary);
 
-    parent.insertBefore(mount, pre);
-    parent.removeChild(pre);
-    details.appendChild(pre);
+    parent.insertBefore(mount, node);
+    parent.removeChild(node);
+    details.appendChild(node);
     mount.appendChild(details);
 
     mounted.push(controller);
@@ -1795,7 +1880,21 @@ export function installStatusViewObserver(options = {}) {
   if (!doc || !target) return () => {};
 
   const controllers = new Set();
+  const pruneDetached = () => {
+    for (const ctrl of controllers) {
+      const el = ctrl.element;
+      const connected =
+        typeof el?.isConnected === "boolean"
+          ? el.isConnected
+          : (typeof target.contains === "function" ? target.contains(el) : true);
+      if (!connected) {
+        ctrl.destroy();
+        controllers.delete(ctrl);
+      }
+    }
+  };
   const scan = (node) => {
+    pruneDetached();
     const created = enhanceStatusViewElements(node, options);
     for (const ctrl of created) controllers.add(ctrl);
   };
@@ -1810,19 +1909,22 @@ export function installStatusViewObserver(options = {}) {
     };
   }
 
+  let disposed = false;
   let scheduled = false;
   const observer = new MO(() => {
-    if (scheduled) return;
+    if (disposed || scheduled) return;
     scheduled = true;
     const raf = win?.requestAnimationFrame ?? ((cb) => setTimeout(cb, 16));
     raf(() => {
       scheduled = false;
+      if (disposed) return;
       scan(target);
     });
   });
   observer.observe(target, { childList: true, subtree: true });
 
   return () => {
+    disposed = true;
     observer.disconnect();
     for (const ctrl of controllers) ctrl.destroy();
     controllers.clear();
