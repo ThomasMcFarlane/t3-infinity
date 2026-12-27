@@ -4301,3 +4301,656 @@ test("mo-8dwwz6 R10 #2: bare-thread projectless approval resolved to env-scoped 
 
   host.cleanup();
 });
+
+test("mo-8dwwz6 R11 #1a: replacement approval (scoped -> bare) updates sourceThreadKey and clears BOTH pill and sidebar on empty bare query + truncated scoped query", async () => {
+  const host = makeStatefulReact();
+  const attentionStore = createWidgetAttentionStore({
+    storage: null,
+    resolveThreadId: (id) => (id === "parent-r11-s2b" ? "hq0:parent-r11-s2b" : null),
+  });
+  const scopedApproval = {
+    id: "q-r11-scoped-old",
+    title: "Old scoped approval",
+    status: "open",
+    type: "approval",
+    kind: "approval",
+    approval: { action: "deploy", title: "Old scoped approval" },
+    project: null,
+    thread_key: "hq0:parent-r11-s2b",
+    prompts: [{ id: "decision", label: "Decision", options: [{ value: "approve", label: "Approve" }] }],
+  };
+  const bareReplacement = {
+    id: "q-r11-bare-new",
+    title: "New bare approval",
+    status: "open",
+    type: "approval",
+    kind: "approval",
+    approval: { action: "deploy", title: "New bare approval" },
+    project: null,
+    thread_key: "parent-r11-s2b",
+    prompts: [{ id: "decision", label: "Decision", options: [{ value: "approve", label: "Approve" }] }],
+  };
+
+  attentionStore.applyMessage("momento-dock", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "patch",
+    items: [
+      {
+        chatKey: "hq0:parent-r11-s2b",
+        project: null,
+        approvalId: "q-r11-scoped-old",
+        questionId: "q-r11-scoped-old",
+        itemId: "q-r11-scoped-old",
+        itemKind: "approval",
+        state: "needs_approval",
+        count: 1,
+        label: "Old scoped approval",
+      },
+    ],
+  });
+  assert.equal(attentionStore.getSnapshot()[0].sourceThreadKey, null);
+
+  let phase = 0;
+  let refreshCb = null;
+  const fakeClient = {
+    async listIssues() { return []; },
+    async listQuestionsForThread({ threadId }) {
+      if (phase === 0) {
+        const merged = [scopedApproval];
+        Object.defineProperty(merged, "__fetchMeta", {
+          value: Object.freeze({
+            complete: true,
+            globalComplete: true,
+            directComplete: true,
+            truncated: false,
+            completedProjects: new Set(),
+            completedThreadKeys: new Set(["hq0:parent-r11-s2b", threadId]),
+            failedCount: 0,
+          }),
+          enumerable: false,
+          configurable: true,
+        });
+        return merged;
+      }
+      if (phase === 1) {
+        // First refresh replaces the old scoped approval with a bare approval.
+        const merged = [bareReplacement];
+        Object.defineProperty(merged, "__fetchMeta", {
+          value: Object.freeze({
+            complete: true,
+            globalComplete: true,
+            directComplete: true,
+            truncated: false,
+            completedProjects: new Set(),
+            completedThreadKeys: new Set(["hq0:parent-r11-s2b", threadId]),
+            failedCount: 0,
+          }),
+          enumerable: false,
+          configurable: true,
+        });
+        return merged;
+      }
+      // Second refresh: bare query completed empty, scoped & global truncated.
+      const merged = [];
+      Object.defineProperty(merged, "__fetchMeta", {
+        value: Object.freeze({
+          complete: false,
+          globalComplete: false,
+          directComplete: false,
+          truncated: true,
+          completedProjects: new Set(),
+          completedThreadKeys: new Set([threadId]),
+          failedCount: 0,
+        }),
+        enumerable: false,
+        configurable: true,
+      });
+      return merged;
+    },
+    startLiveUpdates({ onRefresh }) {
+      refreshCb = onRefresh;
+      return () => {};
+    },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      attentionStore,
+      context: {
+        chatKey: "hq0:parent-r11-s2b",
+        threadId: "parent-r11-s2b",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [scopedApproval],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  render();
+  // Step 1: replace scoped -> bare
+  phase = 1;
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 40));
+  const t1 = render();
+  assert.ok(findOne(t1, (n) => n.props?.["aria-label"] === "1 needs approval"), "pill has replacement bare approval");
+  assert.equal(attentionStore.getSnapshot()[0].sourceThreadKey, "parent-r11-s2b", "sidebar replaced sourceThreadKey with bare key");
+  assert.deepEqual(attentionStore.getSnapshot()[0].itemSourceThreadKeys, { "q-r11-bare-new": "parent-r11-s2b" });
+
+  // Step 2: empty bare + truncated scoped must clear BOTH pill and sidebar
+  phase = 2;
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 40));
+  const t2 = render();
+  assert.equal(findOne(t2, (n) => String(n.props?.["aria-label"] ?? "").includes("approval")), null, "pill cleared replacement bare approval");
+  assert.equal(attentionStore.getSnapshot().length, 0, "sidebar cleared replacement bare approval");
+
+  host.cleanup();
+});
+
+test("mo-8dwwz6 R11 #1b: replacement approval (bare -> scoped) drops bare sourceThreadKey and retains BOTH pill and sidebar on empty bare query + truncated scoped query", async () => {
+  const host = makeStatefulReact();
+  const attentionStore = createWidgetAttentionStore({
+    storage: null,
+    resolveThreadId: (id) => (id === "parent-r11-b2s" ? "hq0:parent-r11-b2s" : null),
+  });
+  const bareApproval = {
+    id: "q-r11-bare-old",
+    title: "Old bare approval",
+    status: "open",
+    type: "approval",
+    kind: "approval",
+    approval: { action: "deploy", title: "Old bare approval" },
+    project: null,
+    thread_key: "parent-r11-b2s",
+    prompts: [{ id: "decision", label: "Decision", options: [{ value: "approve", label: "Approve" }] }],
+  };
+  const scopedReplacement = {
+    id: "q-r11-scoped-new",
+    title: "New scoped approval",
+    status: "open",
+    type: "approval",
+    kind: "approval",
+    approval: { action: "deploy", title: "New scoped approval" },
+    project: null,
+    thread_key: "hq0:parent-r11-b2s",
+    prompts: [{ id: "decision", label: "Decision", options: [{ value: "approve", label: "Approve" }] }],
+  };
+
+  attentionStore.applyMessage("momento-dock", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "patch",
+    items: [
+      {
+        threadId: "parent-r11-b2s",
+        project: null,
+        approvalId: "q-r11-bare-old",
+        questionId: "q-r11-bare-old",
+        itemId: "q-r11-bare-old",
+        itemKind: "approval",
+        state: "needs_approval",
+        count: 1,
+        label: "Old bare approval",
+      },
+    ],
+  });
+  assert.equal(attentionStore.getSnapshot()[0].sourceThreadKey, "parent-r11-b2s");
+
+  let phase = 0;
+  let refreshCb = null;
+  const fakeClient = {
+    async listIssues() { return []; },
+    async listQuestionsForThread({ threadId }) {
+      if (phase === 0) {
+        const merged = [bareApproval];
+        Object.defineProperty(merged, "__fetchMeta", {
+          value: Object.freeze({
+            complete: true,
+            globalComplete: true,
+            directComplete: true,
+            truncated: false,
+            completedProjects: new Set(),
+            completedThreadKeys: new Set(["hq0:parent-r11-b2s", threadId]),
+            failedCount: 0,
+          }),
+          enumerable: false,
+          configurable: true,
+        });
+        return merged;
+      }
+      if (phase === 1) {
+        // First refresh replaces the old bare approval with an env-scoped approval.
+        const merged = [scopedReplacement];
+        Object.defineProperty(merged, "__fetchMeta", {
+          value: Object.freeze({
+            complete: true,
+            globalComplete: true,
+            directComplete: true,
+            truncated: false,
+            completedProjects: new Set(),
+            completedThreadKeys: new Set(["hq0:parent-r11-b2s", threadId]),
+            failedCount: 0,
+          }),
+          enumerable: false,
+          configurable: true,
+        });
+        return merged;
+      }
+      // Second refresh: bare query completed empty, scoped & global truncated.
+      const merged = [];
+      Object.defineProperty(merged, "__fetchMeta", {
+        value: Object.freeze({
+          complete: false,
+          globalComplete: false,
+          directComplete: false,
+          truncated: true,
+          completedProjects: new Set(),
+          completedThreadKeys: new Set([threadId]),
+          failedCount: 0,
+        }),
+        enumerable: false,
+        configurable: true,
+      });
+      return merged;
+    },
+    startLiveUpdates({ onRefresh }) {
+      refreshCb = onRefresh;
+      return () => {};
+    },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      attentionStore,
+      context: {
+        chatKey: "hq0:parent-r11-b2s",
+        threadId: "parent-r11-b2s",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [bareApproval],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  render();
+  // Step 1: replace bare -> scoped
+  phase = 1;
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 40));
+  const t1 = render();
+  assert.ok(findOne(t1, (n) => n.props?.["aria-label"] === "1 needs approval"), "pill has replacement scoped approval");
+  assert.equal(attentionStore.getSnapshot()[0].sourceThreadKey, null, "sidebar dropped bare sourceThreadKey on scoped replacement");
+  assert.deepEqual(attentionStore.getSnapshot()[0].itemSourceThreadKeys, { "q-r11-scoped-new": null });
+
+  // Step 2: empty bare + truncated scoped must retain BOTH pill and sidebar
+  phase = 2;
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 40));
+  const t2 = render();
+  assert.ok(findOne(t2, (n) => n.props?.["aria-label"] === "1 needs approval"), "pill retained replacement scoped approval");
+  assert.equal(attentionStore.getSnapshot().length, 1, "sidebar retained replacement scoped approval");
+  assert.equal(attentionStore.getSnapshot()[0].count, 1);
+
+  host.cleanup();
+});
+
+test("mo-8dwwz6 R11 #2a: mixed bare + scoped approvals on same thread retain BOTH pill=1 and sidebar=1 on empty bare + truncated scoped", async () => {
+  const host = makeStatefulReact();
+  const attentionStore = createWidgetAttentionStore({
+    storage: null,
+    resolveThreadId: (id) => (id === "parent-r11-mix-a" ? "hq0:parent-r11-mix-a" : null),
+  });
+  const bareApproval = {
+    id: "q-r11-mix-a-bare",
+    title: "Bare approval",
+    status: "open",
+    type: "approval",
+    kind: "approval",
+    approval: { action: "deploy", title: "Bare approval" },
+    project: null,
+    thread_key: "parent-r11-mix-a",
+    prompts: [{ id: "decision", label: "Decision", options: [{ value: "approve", label: "Approve" }] }],
+  };
+  const scopedApproval = {
+    id: "q-r11-mix-a-scoped",
+    title: "Scoped approval",
+    status: "open",
+    type: "approval",
+    kind: "approval",
+    approval: { action: "deploy", title: "Scoped approval" },
+    project: null,
+    thread_key: "hq0:parent-r11-mix-a",
+    prompts: [{ id: "decision", label: "Decision", options: [{ value: "approve", label: "Approve" }] }],
+  };
+
+  attentionStore.applyMessage("momento-dock", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        threadId: "parent-r11-mix-a",
+        project: null,
+        approvalId: "q-r11-mix-a-bare",
+        questionId: "q-r11-mix-a-bare",
+        itemId: "q-r11-mix-a-bare",
+        itemKind: "approval",
+        state: "needs_approval",
+        count: 1,
+        label: "Bare approval",
+      },
+      {
+        chatKey: "hq0:parent-r11-mix-a",
+        project: null,
+        approvalId: "q-r11-mix-a-scoped",
+        questionId: "q-r11-mix-a-scoped",
+        itemId: "q-r11-mix-a-scoped",
+        itemKind: "approval",
+        state: "needs_approval",
+        count: 1,
+        label: "Scoped approval",
+      },
+    ],
+  });
+  assert.equal(attentionStore.getSnapshot()[0].count, 2);
+  assert.equal(attentionStore.getSnapshot()[0].sourceThreadKey, null);
+  assert.deepEqual(attentionStore.getSnapshot()[0].itemSourceThreadKeys, {
+    "q-r11-mix-a-bare": "parent-r11-mix-a",
+    "q-r11-mix-a-scoped": null,
+  });
+
+  let refreshCb = null;
+  const fakeClient = {
+    async listIssues() { return []; },
+    async listQuestionsForThread({ threadId }) {
+      // Bare completed empty; scoped and global truncated.
+      const merged = [];
+      Object.defineProperty(merged, "__fetchMeta", {
+        value: Object.freeze({
+          complete: false,
+          globalComplete: false,
+          directComplete: false,
+          truncated: true,
+          completedProjects: new Set(),
+          completedThreadKeys: new Set([threadId]),
+          failedCount: 0,
+        }),
+        enumerable: false,
+        configurable: true,
+      });
+      return merged;
+    },
+    startLiveUpdates({ onRefresh }) {
+      refreshCb = onRefresh;
+      return () => {};
+    },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      attentionStore,
+      context: {
+        chatKey: "hq0:parent-r11-mix-a",
+        threadId: "parent-r11-mix-a",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [bareApproval, scopedApproval],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const t0 = render();
+  assert.ok(findOne(t0, (n) => n.props?.["aria-label"] === "2 needs approval"));
+
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 40));
+  const t1 = render();
+  assert.ok(findOne(t1, (n) => n.props?.["aria-label"] === "1 needs approval"), "pill must evict bare and retain scoped (count 1)");
+  assert.equal(attentionStore.getSnapshot().length, 1, "sidebar must remain present with scoped approval");
+  assert.equal(attentionStore.getSnapshot()[0].count, 1, "sidebar must evict bare and retain scoped (count 1)");
+  assert.deepEqual(attentionStore.getSnapshot()[0].itemSourceThreadKeys, {
+    "q-r11-mix-a-scoped": null,
+  });
+
+  host.cleanup();
+});
+
+test("mo-8dwwz6 R11 #2b: mixed bare + scoped approvals on same thread retain BOTH pill=1 and sidebar=1 on truncated bare + empty scoped", async () => {
+  const host = makeStatefulReact();
+  const attentionStore = createWidgetAttentionStore({
+    storage: null,
+    resolveThreadId: (id) => (id === "parent-r11-mix-b" ? "hq0:parent-r11-mix-b" : null),
+  });
+  const bareApproval = {
+    id: "q-r11-mix-b-bare",
+    title: "Bare approval",
+    status: "open",
+    type: "approval",
+    kind: "approval",
+    approval: { action: "deploy", title: "Bare approval" },
+    project: null,
+    thread_key: "parent-r11-mix-b",
+    prompts: [{ id: "decision", label: "Decision", options: [{ value: "approve", label: "Approve" }] }],
+  };
+  const scopedApproval = {
+    id: "q-r11-mix-b-scoped",
+    title: "Scoped approval",
+    status: "open",
+    type: "approval",
+    kind: "approval",
+    approval: { action: "deploy", title: "Scoped approval" },
+    project: null,
+    thread_key: "hq0:parent-r11-mix-b",
+    prompts: [{ id: "decision", label: "Decision", options: [{ value: "approve", label: "Approve" }] }],
+  };
+
+  attentionStore.applyMessage("momento-dock", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        chatKey: "hq0:parent-r11-mix-b",
+        project: null,
+        approvalId: "q-r11-mix-b-scoped",
+        questionId: "q-r11-mix-b-scoped",
+        itemId: "q-r11-mix-b-scoped",
+        itemKind: "approval",
+        state: "needs_approval",
+        count: 1,
+        label: "Scoped approval",
+      },
+      {
+        threadId: "parent-r11-mix-b",
+        project: null,
+        approvalId: "q-r11-mix-b-bare",
+        questionId: "q-r11-mix-b-bare",
+        itemId: "q-r11-mix-b-bare",
+        itemKind: "approval",
+        state: "needs_approval",
+        count: 1,
+        label: "Bare approval",
+      },
+    ],
+  });
+  assert.equal(attentionStore.getSnapshot()[0].count, 2);
+  assert.equal(attentionStore.getSnapshot()[0].sourceThreadKey, null);
+  assert.deepEqual(attentionStore.getSnapshot()[0].itemSourceThreadKeys, {
+    "q-r11-mix-b-bare": "parent-r11-mix-b",
+    "q-r11-mix-b-scoped": null,
+  });
+
+  let refreshCb = null;
+  const fakeClient = {
+    async listIssues() { return []; },
+    async listQuestionsForThread({ chatKey }) {
+      // Scoped completed empty; bare and global truncated.
+      const merged = [];
+      Object.defineProperty(merged, "__fetchMeta", {
+        value: Object.freeze({
+          complete: false,
+          globalComplete: false,
+          directComplete: false,
+          truncated: true,
+          completedProjects: new Set(),
+          completedThreadKeys: new Set([chatKey]),
+          failedCount: 0,
+        }),
+        enumerable: false,
+        configurable: true,
+      });
+      return merged;
+    },
+    startLiveUpdates({ onRefresh }) {
+      refreshCb = onRefresh;
+      return () => {};
+    },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      attentionStore,
+      context: {
+        chatKey: "hq0:parent-r11-mix-b",
+        threadId: "parent-r11-mix-b",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [bareApproval, scopedApproval],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const t0 = render();
+  assert.ok(findOne(t0, (n) => n.props?.["aria-label"] === "2 needs approval"));
+
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 40));
+  const t1 = render();
+  assert.ok(findOne(t1, (n) => n.props?.["aria-label"] === "1 needs approval"), "pill must evict scoped and retain bare (count 1)");
+  assert.equal(attentionStore.getSnapshot().length, 1, "sidebar must remain present with bare approval");
+  assert.equal(attentionStore.getSnapshot()[0].count, 1, "sidebar must evict scoped and retain bare (count 1)");
+  assert.equal(attentionStore.getSnapshot()[0].sourceThreadKey, "parent-r11-mix-b");
+  assert.deepEqual(attentionStore.getSnapshot()[0].itemSourceThreadKeys, {
+    "q-r11-mix-b-bare": "parent-r11-mix-b",
+  });
+
+  host.cleanup();
+});
+
+test("mo-8dwwz6 R11 #3: widget-attention persists and hydrates itemSourceThreadKeys without leaking replaced sourceThreadKey", () => {
+  const backing = new Map();
+  const storage = {
+    getItem(k) { return backing.has(k) ? backing.get(k) : null; },
+    setItem(k, v) { backing.set(k, String(v)); },
+    removeItem(k) { backing.delete(k); },
+  };
+  const resolver = (id) => (id === "parent-r11-persist" ? "hq0:parent-r11-persist" : null);
+
+  const store1 = createWidgetAttentionStore({ storage, resolveThreadId: resolver });
+  store1.applyMessage("momento-dock", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        threadId: "parent-r11-persist",
+        project: null,
+        approvalId: "a-bare",
+        itemId: "a-bare",
+        itemKind: "approval",
+        state: "needs_approval",
+        count: 1,
+      },
+      {
+        chatKey: "hq0:parent-r11-persist",
+        project: null,
+        approvalId: "a-scoped",
+        itemId: "a-scoped",
+        itemKind: "approval",
+        state: "needs_approval",
+        count: 1,
+      },
+    ],
+  });
+
+  const store2 = createWidgetAttentionStore({ storage, resolveThreadId: resolver });
+  const hydrated = store2.getSnapshot();
+  assert.equal(hydrated.length, 1);
+  assert.equal(hydrated[0].sourceThreadKey, null);
+  assert.deepEqual(hydrated[0].itemSourceThreadKeys, {
+    "a-bare": "parent-r11-persist",
+    "a-scoped": null,
+  });
+
+  // Replace with single scoped approval via patch: must not leak a-bare's key.
+  store2.applyMessage("momento-dock", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    chatKey: "hq0:parent-r11-persist",
+    project: null,
+    approvalId: "a-scoped-2",
+    itemId: "a-scoped-2",
+    itemKind: "approval",
+    state: "needs_approval",
+    count: 1,
+  });
+  const afterReplace = store2.getSnapshot();
+  assert.equal(afterReplace.length, 1);
+  assert.equal(afterReplace[0].sourceThreadKey, null);
+  assert.deepEqual(afterReplace[0].itemSourceThreadKeys, {
+    "a-scoped-2": null,
+  });
+});

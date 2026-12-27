@@ -4329,6 +4329,55 @@ function questionAttentionGroupKey(fields) {
   return null;
 }
 
+function resolveQuestionSourceThreadKey(question) {
+  if (!question || typeof question !== "object") return null;
+  const fields = resolveQuestionAttentionTargetFields(question);
+  const itemChatKey = fields?.chatKey ?? extractHostChatKey(question) ?? null;
+  const itemThreadKey = fields?.threadKey
+    ?? (typeof question.thread_key === "string" && question.thread_key.trim() ? question.thread_key.trim() : null);
+  const itemHref = fields?.href
+    ?? (typeof question.thread_link === "string" && question.thread_link.trim() ? question.thread_link.trim() : null)
+    ?? (typeof question.threadLink === "string" && question.threadLink.trim() ? question.threadLink.trim() : null);
+  const parsedItemChat = itemChatKey ? parseScopedThreadId(itemChatKey) : null;
+  const parsedHref = itemHref ? parseScopedThreadId(itemHref) : null;
+  const itemEnv = fields?.environmentId ?? parsedItemChat?.envId ?? parsedHref?.envId ?? null;
+  const itemBareThreadId = parsedItemChat?.threadId
+    ?? parsedHref?.threadId
+    ?? (itemThreadKey ? (parseScopedThreadId(itemThreadKey)?.threadId ?? itemThreadKey) : null);
+  if (itemEnv) return null;
+  return itemThreadKey ?? itemBareThreadId ?? null;
+}
+
+function deriveGroupSourceThreadKey(itemSourceThreadKeys, fallback = null) {
+  if (itemSourceThreadKeys && typeof itemSourceThreadKeys === "object" && !Array.isArray(itemSourceThreadKeys)) {
+    const vals = Object.values(itemSourceThreadKeys);
+    if (vals.length > 0) {
+      const distinct = new Set(vals.map((v) => (typeof v === "string" && v.trim() ? v.trim() : null)));
+      if (distinct.size === 1) {
+        const [only] = distinct;
+        return only ?? null;
+      }
+      return null;
+    }
+  }
+  return typeof fallback === "string" && fallback.trim() ? fallback.trim() : null;
+}
+
+function itemSourceThreadKeysMatch(a, b) {
+  const mapA = a && typeof a === "object" && !Array.isArray(a) ? a : null;
+  const mapB = b && typeof b === "object" && !Array.isArray(b) ? b : null;
+  if (mapA === mapB) return true;
+  if (!mapA || !mapB) return false;
+  const keysA = Object.keys(mapA);
+  const keysB = Object.keys(mapB);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(mapB, k)) return false;
+    if ((mapA[k] ?? null) !== (mapB[k] ?? null)) return false;
+  }
+  return true;
+}
+
 /**
  * Group open questions into `t3:widget_attention` items matching Momento's `buildAttentionItems`.
  * Skips non-open questions and expired approvals so sidebar badges never stay lit for dead items.
@@ -4349,6 +4398,7 @@ export function buildQuestionAttentionItems(questions, nowMs = Date.now()) {
     const itemExpiresAt = Number.isFinite(expiryMs) && expiryMs > 0 ? Math.round(expiryMs) : null;
     const title = typeof question.title === "string" && question.title.trim() ? question.title.trim() : null;
     const itemId = typeof question.id === "string" && question.id.trim() ? question.id.trim() : null;
+    const itemSourceThreadKey = resolveQuestionSourceThreadKey(question);
     const itemMeta = itemId
       ? (isApproval
         ? { approvalId: itemId, questionId: itemId, itemId, itemKind: "approval" }
@@ -4360,6 +4410,7 @@ export function buildQuestionAttentionItems(questions, nowMs = Date.now()) {
       count: 1,
       ...(title ? { label: title } : {}),
       ...itemMeta,
+      sourceThreadKey: itemSourceThreadKey,
     };
     const existing = groups.get(gKey);
     if (existing) {
@@ -4375,6 +4426,7 @@ export function buildQuestionAttentionItems(questions, nowMs = Date.now()) {
         ? Math.max(existing.expiresAt, itemExpiresAt)
         : null;
       existing.members.push(member);
+      if (itemId) existing.itemSourceThreadKeys[itemId] = itemSourceThreadKey;
     } else {
       groups.set(gKey, {
         ...fields,
@@ -4384,15 +4436,24 @@ export function buildQuestionAttentionItems(questions, nowMs = Date.now()) {
         count: 1,
         expiresAt: itemExpiresAt,
         members: [member],
+        itemSourceThreadKeys: itemId ? { [itemId]: itemSourceThreadKey } : {},
         ...(title ? { label: title } : {}),
         ...(itemId ? (isApproval ? { approvalId: itemId, questionId: itemId, itemKind: "approval" } : { questionId: itemId, itemKind: "question" }) : {}),
       });
     }
   }
-  return [...groups.values()].map(({ hasInput, hasApproval, expiresAt, members, ...rest }) => {
-    const hasGroupedExpiries = members.length > 1 && members.some((m) => m.expiresAt !== null);
+  return [...groups.values()].map(({ hasInput, hasApproval, expiresAt, members, itemSourceThreadKeys, ...rest }) => {
+    const distinctSourceKeys = new Set(members.map((m) => m.sourceThreadKey ?? null));
+    const hasGroupedExpiries = members.length > 1 && (members.some((m) => m.expiresAt !== null) || distinctSourceKeys.size > 1);
+    const hasItemSourceKeys = itemSourceThreadKeys && Object.keys(itemSourceThreadKeys).length > 0;
+    const derivedSourceThreadKey = deriveGroupSourceThreadKey(
+      hasItemSourceKeys ? itemSourceThreadKeys : null,
+      members[0]?.sourceThreadKey ?? null,
+    );
     return {
       ...rest,
+      sourceThreadKey: derivedSourceThreadKey,
+      ...(hasItemSourceKeys ? { itemSourceThreadKeys } : {}),
       ...(expiresAt !== null ? { expiresAt } : {}),
       ...(hasGroupedExpiries ? { members } : {}),
     };
@@ -4409,6 +4470,7 @@ function buildQuestionAttentionItemForTarget(questions, baseTarget, nowMs = Date
   let label = null;
   let primaryMeta = {};
   const members = [];
+  const itemSourceThreadKeys = {};
   for (const question of questions) {
     if (!question || typeof question !== "object") continue;
     if (question.status && question.status !== "open") continue;
@@ -4419,6 +4481,7 @@ function buildQuestionAttentionItemForTarget(questions, baseTarget, nowMs = Date
     const itemExpiresAt = Number.isFinite(expiryMs) && expiryMs > 0 ? Math.round(expiryMs) : null;
     const title = typeof question.title === "string" && question.title.trim() ? question.title.trim() : null;
     const itemId = typeof question.id === "string" && question.id.trim() ? question.id.trim() : null;
+    const itemSourceThreadKey = resolveQuestionSourceThreadKey(question);
     const itemMeta = itemId
       ? (isApproval
         ? { approvalId: itemId, questionId: itemId, itemId, itemKind: "approval" }
@@ -4437,19 +4500,29 @@ function buildQuestionAttentionItemForTarget(questions, baseTarget, nowMs = Date
         ? Math.max(expiresAt, itemExpiresAt)
         : null;
     }
+    if (itemId) itemSourceThreadKeys[itemId] = itemSourceThreadKey;
     members.push({
       state: itemState,
       expiresAt: itemExpiresAt,
       count: 1,
       ...(title ? { label: title } : {}),
       ...itemMeta,
+      sourceThreadKey: itemSourceThreadKey,
     });
   }
   if (count === 0) return null;
   const state = hasInput && hasApproval ? "both" : hasApproval ? "needs_approval" : "needs_input";
-  const hasGroupedExpiries = members.length > 1 && members.some((m) => m.expiresAt !== null);
+  const distinctSourceKeys = new Set(members.map((m) => m.sourceThreadKey ?? null));
+  const hasGroupedExpiries = members.length > 1 && (members.some((m) => m.expiresAt !== null) || distinctSourceKeys.size > 1);
+  const hasItemSourceKeys = Object.keys(itemSourceThreadKeys).length > 0;
+  const derivedSourceThreadKey = deriveGroupSourceThreadKey(
+    hasItemSourceKeys ? itemSourceThreadKeys : null,
+    members[0]?.sourceThreadKey ?? null,
+  );
   return {
     ...baseTarget,
+    sourceThreadKey: derivedSourceThreadKey,
+    ...(hasItemSourceKeys ? { itemSourceThreadKeys } : {}),
     state,
     count,
     ...(expiresAt !== null ? { expiresAt } : {}),
@@ -6556,31 +6629,70 @@ export function NativeBottomPill({
             if (rt.threadId && (entry.threadId === rt.threadId || entry.rawThreadId === rt.threadId)) return true;
             return false;
           });
-          const entrySourceThreadKey = typeof entry.sourceThreadKey === "string" && entry.sourceThreadKey.trim()
-            ? entry.sourceThreadKey.trim()
+          const isSourceKeyCompleted = (rawSourceThreadKey) => {
+            if (completedDirectKeys.size === 0) return false;
+            const cleanSourceKey = typeof rawSourceThreadKey === "string" && rawSourceThreadKey.trim()
+              ? rawSourceThreadKey.trim()
+              : null;
+            const isBareSourceThreadKey = Boolean(
+              cleanSourceKey && !parseScopedThreadId(cleanSourceKey)?.envId,
+            );
+            if (isBareSourceThreadKey) {
+              return completedDirectKeys.has(cleanSourceKey);
+            }
+            if (entryEnvClean) {
+              return Boolean(
+                (entry.chatKey && parseScopedThreadId(entry.chatKey)?.envId && completedDirectKeys.has(entry.chatKey))
+                || (entry.threadId && completedDirectKeys.has(`${entryEnvClean}:${entry.threadId}`))
+                || (entry.rawThreadId && completedDirectKeys.has(`${entryEnvClean}:${entry.rawThreadId}`))
+              );
+            }
+            return Boolean(
+              (entry.threadId && completedDirectKeys.has(entry.threadId))
+              || (entry.rawThreadId && completedDirectKeys.has(entry.rawThreadId))
+            );
+          };
+          const entryItemSourceMap = entry.itemSourceThreadKeys && typeof entry.itemSourceThreadKeys === "object" && !Array.isArray(entry.itemSourceThreadKeys)
+            ? entry.itemSourceThreadKeys
             : null;
-          const isBareSourceThreadKey = Boolean(
-            entrySourceThreadKey && !parseScopedThreadId(entrySourceThreadKey)?.envId,
+          const entryMembers = Array.isArray(entry.members) && entry.members.length > 0 ? entry.members : null;
+          const hasPerItemSourceKeys = Boolean(
+            (entryItemSourceMap && Object.keys(entryItemSourceMap).length > 1)
+            || (entryMembers && entryMembers.length > 1),
           );
-          const isDirectlyQueriedCompleted = Boolean(
-            completedDirectKeys.size > 0
-            && (
-              isBareSourceThreadKey
-                ? completedDirectKeys.has(entrySourceThreadKey)
-                : entryEnvClean
-                  ? (
-                    (entry.chatKey && parseScopedThreadId(entry.chatKey)?.envId && completedDirectKeys.has(entry.chatKey))
-                    || (entry.threadId && completedDirectKeys.has(`${entryEnvClean}:${entry.threadId}`))
-                    || (entry.rawThreadId && completedDirectKeys.has(`${entryEnvClean}:${entry.rawThreadId}`))
-                  )
-                  : (
-                    (entry.threadId && completedDirectKeys.has(entry.threadId))
-                    || (entry.rawThreadId && completedDirectKeys.has(entry.rawThreadId))
-                  )
-            ),
-          );
+          const getMemberSourceKey = (m) => {
+            if (m && Object.prototype.hasOwnProperty.call(m, "sourceThreadKey")) {
+              return m.sourceThreadKey;
+            }
+            const mId = m?.itemId ?? m?.approvalId ?? m?.questionId ?? null;
+            if (mId && entryItemSourceMap && Object.prototype.hasOwnProperty.call(entryItemSourceMap, mId)) {
+              return entryItemSourceMap[mId];
+            }
+            return entry.sourceThreadKey ?? null;
+          };
+          const isDirectlyQueriedCompleted = isSourceKeyCompleted(entry.sourceThreadKey);
+          const retainedMixedItems = (() => {
+            if (!hasPerItemSourceKeys) return null;
+            if (entryMembers) {
+              const kept = entryMembers.filter((m) => !canEvictForRefresh(isDirectChat, isSourceKeyCompleted(getMemberSourceKey(m)), entryProjLower));
+              const evictedCount = entryMembers.length - kept.length;
+              if (evictedCount > 0 && kept.length > 0) {
+                return { kind: "members", kept };
+              }
+              return null;
+            }
+            if (entryItemSourceMap) {
+              const entries = Object.entries(entryItemSourceMap);
+              const keptEntries = entries.filter(([, sk]) => !canEvictForRefresh(isDirectChat, isSourceKeyCompleted(sk), entryProjLower));
+              const evictedCount = entries.length - keptEntries.length;
+              if (evictedCount > 0 && keptEntries.length > 0) {
+                return { kind: "map", keptEntries };
+              }
+            }
+            return null;
+          })();
           if (!isDirectChat && !isRoutedProject && !isRoutedTarget) continue;
-          if (!canEvictForRefresh(isDirectChat, isDirectlyQueriedCompleted, entryProjLower)) continue;
+          if (!retainedMixedItems && !canEvictForRefresh(isDirectChat, isDirectlyQueriedCompleted, entryProjLower)) continue;
 
           const matchingQuestions = activeOpenQuestions.filter((q) => {
             const fields = resolveQuestionAttentionTargetFields(q);
@@ -6634,10 +6746,63 @@ export function NativeBottomPill({
           if (matchingQuestions.length === 0) {
             if (!seenPatchKeys.has(pKey)) {
               seenPatchKeys.add(pKey);
-              reconcilePatches.push({
-                ...clearTarget,
-                state: "none",
-              });
+              if (retainedMixedItems) {
+                if (retainedMixedItems.kind === "members") {
+                  const kept = retainedMixedItems.kept;
+                  const keptHasInput = kept.some((m) => m.state === "needs_input");
+                  const keptHasApproval = kept.some((m) => m.state === "needs_approval");
+                  const keptState = keptHasInput && keptHasApproval ? "both" : keptHasApproval ? "needs_approval" : "needs_input";
+                  const keptCount = kept.reduce((sum, m) => sum + (m.count ?? 1), 0);
+                  const allExpire = kept.every((m) => m.expiresAt !== null && m.expiresAt !== undefined);
+                  const keptExpiresAt = allExpire ? Math.max(...kept.map((m) => m.expiresAt)) : null;
+                  const keptMap = {};
+                  for (const m of kept) {
+                    const mId = m.itemId ?? m.approvalId ?? m.questionId ?? null;
+                    if (mId) keptMap[mId] = getMemberSourceKey(m);
+                  }
+                  const hasKeptMap = Object.keys(keptMap).length > 0;
+                  const primary = kept[0];
+                  const primaryKind = primary?.itemKind ?? (primary?.approvalId ? "approval" : primary?.questionId ? "question" : null);
+                  const primaryApprovalId = primaryKind === "approval" ? (primary?.approvalId ?? null) : null;
+                  const primaryQuestionId = primary?.questionId ?? null;
+                  const primaryItemId = primary?.itemId ?? primaryApprovalId ?? primaryQuestionId ?? null;
+                  const distinctKeptKeys = new Set(kept.map((m) => getMemberSourceKey(m) ?? null));
+                  const keepMembers = kept.length > 1 && (kept.some((m) => m.expiresAt !== null && m.expiresAt !== undefined) || distinctKeptKeys.size > 1);
+                  reconcilePatches.push({
+                    ...baseTarget,
+                    sourceThreadKey: deriveGroupSourceThreadKey(hasKeptMap ? keptMap : null, getMemberSourceKey(primary)),
+                    ...(hasKeptMap ? { itemSourceThreadKeys: keptMap } : {}),
+                    state: keptState,
+                    count: keptCount,
+                    ...(keptExpiresAt !== null ? { expiresAt: keptExpiresAt } : {}),
+                    ...(keepMembers ? { members: kept } : {}),
+                    ...(primary?.label ? { label: primary.label } : {}),
+                    ...(primaryQuestionId ? { questionId: primaryQuestionId } : {}),
+                    ...(primaryApprovalId ? { approvalId: primaryApprovalId } : {}),
+                    ...(primaryItemId ? { itemId: primaryItemId } : {}),
+                    ...(primaryKind ? { itemKind: primaryKind } : {}),
+                  });
+                } else {
+                  const keptEntries = retainedMixedItems.keptEntries;
+                  const keptMap = Object.fromEntries(keptEntries);
+                  const [firstId] = keptEntries[0];
+                  reconcilePatches.push({
+                    ...baseTarget,
+                    sourceThreadKey: deriveGroupSourceThreadKey(keptMap, null),
+                    itemSourceThreadKeys: keptMap,
+                    state: entry.state,
+                    count: keptEntries.length,
+                    ...(entry.expiresAt ? { expiresAt: entry.expiresAt } : {}),
+                    ...(entry.label ? { label: entry.label } : {}),
+                    ...(firstId ? (entry.itemKind === "question" ? { questionId: firstId, itemId: firstId, itemKind: "question" } : { approvalId: firstId, questionId: firstId, itemId: firstId, itemKind: entry.itemKind ?? "approval" }) : {}),
+                  });
+                }
+              } else {
+                reconcilePatches.push({
+                  ...clearTarget,
+                  state: "none",
+                });
+              }
             }
           } else {
             const rebuilt = buildQuestionAttentionItemForTarget(matchingQuestions, baseTarget, nowMsVal);
@@ -6651,6 +6816,8 @@ export function NativeBottomPill({
                 || (entry.questionId ?? null) !== (rebuilt.questionId ?? null)
                 || (entry.itemId ?? null) !== (rebuilt.itemId ?? null)
                 || (entry.label ?? null) !== (rebuilt.label ?? null)
+                || (entry.sourceThreadKey ?? null) !== (rebuilt.sourceThreadKey ?? null)
+                || !itemSourceThreadKeysMatch(entry.itemSourceThreadKeys, rebuilt.itemSourceThreadKeys)
                 || (Array.isArray(entry.members) ? entry.members.length : 0) !== (Array.isArray(rebuilt.members) ? rebuilt.members.length : 0)
               );
               if (needsUpdate) {

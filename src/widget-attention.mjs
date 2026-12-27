@@ -113,6 +113,69 @@ export function isAttentionEntryExpired(entry, nowMs = Date.now()) {
   return expiresMs <= nowMs;
 }
 
+function normaliseSourceThreadKeyValue(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed || null;
+}
+
+function normaliseItemSourceThreadKeys(rawMap) {
+  if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) return null;
+  const entries = [];
+  for (const [rawKey, rawVal] of Object.entries(rawMap)) {
+    const key = normaliseAttentionItemId(rawKey);
+    if (!key) continue;
+    entries.push([key, normaliseSourceThreadKeyValue(rawVal)]);
+  }
+  if (entries.length === 0) return null;
+  entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const out = {};
+  for (const [k, v] of entries) {
+    out[k] = v;
+  }
+  return Object.freeze(out);
+}
+
+function itemSourceThreadKeysEqual(a, b) {
+  const mapA = a && typeof a === "object" && !Array.isArray(a) ? a : null;
+  const mapB = b && typeof b === "object" && !Array.isArray(b) ? b : null;
+  if (mapA === mapB) return true;
+  if (!mapA || !mapB) return false;
+  const keysA = Object.keys(mapA);
+  const keysB = Object.keys(mapB);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(mapB, k)) return false;
+    if ((mapA[k] ?? null) !== (mapB[k] ?? null)) return false;
+  }
+  return true;
+}
+
+function deriveSourceThreadKeyFromItemMap(itemSourceThreadKeys, fallback = null) {
+  if (itemSourceThreadKeys && typeof itemSourceThreadKeys === "object" && !Array.isArray(itemSourceThreadKeys)) {
+    const values = Object.values(itemSourceThreadKeys);
+    if (values.length > 0) {
+      const distinct = new Set(values.map((v) => normaliseSourceThreadKeyValue(v)));
+      if (distinct.size === 1) {
+        const [only] = distinct;
+        return only ?? null;
+      }
+      return null;
+    }
+  }
+  return normaliseSourceThreadKeyValue(fallback);
+}
+
+function hasDistinctSourceThreadKeys(members) {
+  if (!Array.isArray(members) || members.length < 2) return false;
+  const distinct = new Set();
+  for (const m of members) {
+    distinct.add(normaliseSourceThreadKeyValue(m?.sourceThreadKey));
+    if (distinct.size > 1) return true;
+  }
+  return false;
+}
+
 function normaliseAttentionMembers(rawMembers) {
   if (!Array.isArray(rawMembers) || rawMembers.length === 0) return null;
   const out = [];
@@ -124,12 +187,14 @@ function normaliseAttentionMembers(rawMembers) {
     const count = normaliseAttentionCount(m.count, rawState);
     const label = normaliseAttentionLabel(m.label);
     const meta = extractAttentionItemMeta(m);
+    const hasSourceThreadKey = Object.prototype.hasOwnProperty.call(m, "sourceThreadKey");
     out.push(Object.freeze({
       state: rawState,
       expiresAt,
       count,
       ...(label ? { label } : {}),
       ...meta,
+      ...(hasSourceThreadKey ? { sourceThreadKey: normaliseSourceThreadKeyValue(m.sourceThreadKey) } : {}),
     }));
   }
   return out.length > 0 ? Object.freeze(out) : null;
@@ -150,6 +215,7 @@ function membersEqual(a, b) {
       || (listA[i].approvalId ?? null) !== (listB[i].approvalId ?? null)
       || (listA[i].itemId ?? null) !== (listB[i].itemId ?? null)
       || (listA[i].itemKind ?? null) !== (listB[i].itemKind ?? null)
+      || (listA[i].sourceThreadKey ?? null) !== (listB[i].sourceThreadKey ?? null)
     ) {
       return false;
     }
@@ -185,7 +251,9 @@ function deriveEntryFromMembers(entry, nowMs) {
   const nextCount = live.reduce((sum, m) => sum + (m.count ?? 1), 0);
   const allExpire = live.every((m) => m.expiresAt !== null);
   const nextExpiresAt = allExpire ? Math.max(...live.map((m) => m.expiresAt)) : null;
-  const nextMembers = live.length > 1 && live.some((m) => m.expiresAt !== null) ? Object.freeze(live) : null;
+  const nextMembers = live.length > 1 && (live.some((m) => m.expiresAt !== null) || hasDistinctSourceThreadKeys(live))
+    ? Object.freeze(live)
+    : null;
   const primary = live[0] ?? null;
   const nextItemKind = primary?.itemKind
     ?? (primary?.approvalId ? "approval" : primary?.questionId ? "question" : null);
@@ -193,6 +261,26 @@ function deriveEntryFromMembers(entry, nowMs) {
   const nextQuestionId = primary?.questionId ?? null;
   const nextItemId = primary?.itemId ?? nextApprovalId ?? nextQuestionId ?? null;
   const nextLabel = primary?.label ?? null;
+  const liveSourceMap = {};
+  let hasLiveSourceEntries = false;
+  for (const m of live) {
+    const mId = m.itemId ?? m.approvalId ?? m.questionId ?? null;
+    if (!mId) continue;
+    const mHasKey = Object.prototype.hasOwnProperty.call(m, "sourceThreadKey");
+    const mKey = mHasKey
+      ? normaliseSourceThreadKeyValue(m.sourceThreadKey)
+      : (entry.itemSourceThreadKeys && Object.prototype.hasOwnProperty.call(entry.itemSourceThreadKeys, mId)
+        ? normaliseSourceThreadKeyValue(entry.itemSourceThreadKeys[mId])
+        : normaliseSourceThreadKeyValue(entry.sourceThreadKey));
+    liveSourceMap[mId] = mKey;
+    hasLiveSourceEntries = true;
+  }
+  const nextItemSourceThreadKeys = hasLiveSourceEntries ? normaliseItemSourceThreadKeys(liveSourceMap) : null;
+  const nextSourceThreadKey = nextItemSourceThreadKeys
+    ? deriveSourceThreadKeyFromItemMap(nextItemSourceThreadKeys, null)
+    : (primary && Object.prototype.hasOwnProperty.call(primary, "sourceThreadKey")
+      ? normaliseSourceThreadKeyValue(primary.sourceThreadKey)
+      : normaliseSourceThreadKeyValue(entry.sourceThreadKey));
   return Object.freeze({
     ...entry,
     state: nextState,
@@ -204,6 +292,8 @@ function deriveEntryFromMembers(entry, nowMs) {
     approvalId: nextApprovalId,
     itemId: nextItemId,
     itemKind: nextItemKind,
+    sourceThreadKey: nextSourceThreadKey,
+    itemSourceThreadKeys: nextItemSourceThreadKeys,
   });
 }
 
@@ -213,15 +303,20 @@ function expandItemToMembers(itemState, itemCount, itemExpiresAt, explicitMember
   }
   const label = normaliseAttentionLabel(itemMeta?.label);
   const meta = itemMeta ? extractAttentionItemMeta(itemMeta) : {};
+  const hasSourceThreadKey = Boolean(itemMeta && Object.prototype.hasOwnProperty.call(itemMeta, "sourceThreadKey"));
+  const sourceThreadKeyProp = hasSourceThreadKey
+    ? { sourceThreadKey: normaliseSourceThreadKeyValue(itemMeta.sourceThreadKey) }
+    : {};
   if (itemState === "both") {
     return [
-      Object.freeze({ state: "needs_input", expiresAt: null, count: 1 }),
+      Object.freeze({ state: "needs_input", expiresAt: null, count: 1, ...sourceThreadKeyProp }),
       Object.freeze({
         state: "needs_approval",
         expiresAt: itemExpiresAt,
         count: Math.max(1, (itemCount ?? 2) - 1),
         ...(label ? { label } : {}),
         ...meta,
+        ...sourceThreadKeyProp,
       }),
     ];
   }
@@ -231,6 +326,7 @@ function expandItemToMembers(itemState, itemCount, itemExpiresAt, explicitMember
     count: itemCount ?? 1,
     ...(label ? { label } : {}),
     ...meta,
+    ...sourceThreadKeyProp,
   })];
 }
 
@@ -471,8 +567,14 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
         rawItem.exactProject === true
         || (Object.prototype.hasOwnProperty.call(rawItem, "project") && rawItem.project === null)
         || (Object.prototype.hasOwnProperty.call(rawItem, "projectKey") && rawItem.projectKey === null);
+      const explicitSourceThreadKey = Object.prototype.hasOwnProperty.call(rawItem, "sourceThreadKey")
+        ? { sourceThreadKey: normaliseSourceThreadKeyValue(rawItem.sourceThreadKey) }
+        : {};
+      const itemSourceThreadKeys = normaliseItemSourceThreadKeys(rawItem.itemSourceThreadKeys);
       items.push({
         ...target,
+        ...explicitSourceThreadKey,
+        ...(itemSourceThreadKeys ? { itemSourceThreadKeys } : {}),
         exactProject: hasExplicitNullProject,
         ...extractAttentionItemMeta(rawItem),
         state: nextState,
@@ -494,10 +596,16 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
     data.exactProject === true
     || (Object.prototype.hasOwnProperty.call(data, "project") && data.project === null)
     || (Object.prototype.hasOwnProperty.call(data, "projectKey") && data.projectKey === null);
+  const explicitSourceThreadKey = Object.prototype.hasOwnProperty.call(data, "sourceThreadKey")
+    ? { sourceThreadKey: normaliseSourceThreadKeyValue(data.sourceThreadKey) }
+    : {};
+  const itemSourceThreadKeys = normaliseItemSourceThreadKeys(data.itemSourceThreadKeys);
   return {
     kind: "single",
     item: {
       ...target,
+      ...explicitSourceThreadKey,
+      ...(itemSourceThreadKeys ? { itemSourceThreadKeys } : {}),
       exactProject: hasExplicitNullProject,
       ...extractAttentionItemMeta(data),
       state: data.state,
@@ -646,6 +754,7 @@ export function createWidgetAttentionStore({
           threadId: entry.threadId,
           ...(entry.rawThreadId ? { rawThreadId: entry.rawThreadId } : {}),
           ...(entry.sourceThreadKey ? { sourceThreadKey: entry.sourceThreadKey } : {}),
+          ...(entry.itemSourceThreadKeys ? { itemSourceThreadKeys: entry.itemSourceThreadKeys } : {}),
           ...(entry.project ? { project: entry.project } : {}),
           ...(entry.expiresAt ? { expiresAt: entry.expiresAt } : {}),
           ...(Array.isArray(entry.members) && entry.members.length > 0 ? { members: entry.members } : {}),
@@ -704,15 +813,18 @@ export function createWidgetAttentionStore({
       const persistedSourceThreadKey = typeof item.sourceThreadKey === "string" && item.sourceThreadKey.trim()
         ? item.sourceThreadKey.trim()
         : null;
+      const persistedItemSourceThreadKeys = normaliseItemSourceThreadKeys(item.itemSourceThreadKeys);
       const itemMeta = extractAttentionItemMeta(item);
       const storedState = normalizeStoredAttentionState(item.state);
+      const resolvedSourceFallback = target.sourceThreadKey ?? persistedSourceThreadKey ?? null;
       const rawEntry = Object.freeze({
         sourceId,
         chatKey: target.chatKey,
         environmentId: target.environmentId,
         threadId: target.threadId,
         rawThreadId: target.rawThreadId ?? persistedAlias ?? null,
-        sourceThreadKey: target.sourceThreadKey ?? persistedSourceThreadKey ?? null,
+        sourceThreadKey: deriveSourceThreadKeyFromItemMap(persistedItemSourceThreadKeys, resolvedSourceFallback),
+        itemSourceThreadKeys: persistedItemSourceThreadKeys,
         project: target.project ?? null,
         expiresAt,
         members: normaliseAttentionMembers(item.members),
@@ -745,6 +857,7 @@ export function createWidgetAttentionStore({
       && a.threadId === b.threadId
       && (a.rawThreadId ?? null) === (b.rawThreadId ?? null)
       && (a.sourceThreadKey ?? null) === (b.sourceThreadKey ?? null)
+      && itemSourceThreadKeysEqual(a.itemSourceThreadKeys, b.itemSourceThreadKeys)
       && (a.project ?? null) === (b.project ?? null)
       && (a.expiresAt ?? null) === (b.expiresAt ?? null)
       && membersEqual(a.members, b.members)
@@ -825,7 +938,6 @@ export function createWidgetAttentionStore({
 
     const prev = sourceMap.get(tKey);
     const rawThreadId = item.rawThreadId ?? prev?.rawThreadId ?? null;
-    const sourceThreadKey = item.sourceThreadKey ?? prev?.sourceThreadKey ?? null;
     const project = item.project ?? prev?.project ?? null;
     const incomingKind = item.itemKind ?? (item.approvalId ? "approval" : item.questionId ? "question" : null);
     const prevKind = prev?.itemKind ?? (prev?.approvalId ? "approval" : prev?.questionId ? "question" : null);
@@ -846,6 +958,13 @@ export function createWidgetAttentionStore({
     const itemId = item.itemId
       ?? (itemKind === "question" ? questionId : (approvalId ?? questionId))
       ?? (!kindChanged ? (prev?.itemId ?? null) : null);
+    const incomingSourceThreadKey = item.sourceThreadKey !== undefined
+      ? normaliseSourceThreadKeyValue(item.sourceThreadKey)
+      : (prev?.sourceThreadKey ?? null);
+    const itemSourceThreadKeys = item.itemSourceThreadKeys
+      ? normaliseItemSourceThreadKeys(item.itemSourceThreadKeys)
+      : (itemId ? normaliseItemSourceThreadKeys({ [itemId]: incomingSourceThreadKey }) : null);
+    const sourceThreadKey = deriveSourceThreadKeyFromItemMap(itemSourceThreadKeys, incomingSourceThreadKey);
     const storedState = normalizeStoredAttentionState(item.state);
     const itemMembers = normaliseAttentionMembers(item.members);
     const rawNext = Object.freeze({
@@ -855,6 +974,7 @@ export function createWidgetAttentionStore({
       threadId: item.threadId,
       rawThreadId,
       sourceThreadKey,
+      itemSourceThreadKeys,
       project,
       expiresAt: itemExpiresAt,
       members: itemMembers,
@@ -865,7 +985,7 @@ export function createWidgetAttentionStore({
       state: storedState,
       count: item.count,
       label: item.label,
-      updatedAt: prev && entriesEqual(prev, { ...item, state: storedState, rawThreadId, sourceThreadKey, project, expiresAt: itemExpiresAt, members: itemMembers, questionId, approvalId, itemId, itemKind, sourceId }) ? prev.updatedAt : now(),
+      updatedAt: prev && entriesEqual(prev, { ...item, state: storedState, rawThreadId, sourceThreadKey, itemSourceThreadKeys, project, expiresAt: itemExpiresAt, members: itemMembers, questionId, approvalId, itemId, itemKind, sourceId }) ? prev.updatedAt : now(),
     });
     const next = deriveEntryFromMembers(rawNext, now());
     if (!next) {
@@ -908,14 +1028,22 @@ export function createWidgetAttentionStore({
         const prev = prevMap.get(tKey);
         const existingInBatch = nextMap.get(tKey);
         const rawThreadId = item.rawThreadId ?? existingInBatch?.rawThreadId ?? prev?.rawThreadId ?? null;
-        const sourceThreadKey = item.sourceThreadKey ?? existingInBatch?.sourceThreadKey ?? null;
+        const currentSourceKey = normaliseSourceThreadKeyValue(item.sourceThreadKey);
         const project = item.project ?? existingInBatch?.project ?? null;
         const isProjectOnly = !item.chatKey && !item.threadId;
         const itemState = normalizeStoredAttentionState(item.state);
         const mergedState = existingInBatch
           ? mergeAttentionStates(existingInBatch.state, itemState)
           : itemState;
-        const count = existingInBatch && isProjectOnly
+        const incomingKind = item.itemKind ?? (item.approvalId ? "approval" : item.questionId ? "question" : null);
+        const currentItemId = item.itemId
+          ?? (incomingKind === "question" ? (item.questionId ?? null) : (item.approvalId ?? item.questionId ?? null));
+        const isDistinctThreadItem = Boolean(
+          currentItemId
+          && existingInBatch?.itemSourceThreadKeys
+          && !Object.prototype.hasOwnProperty.call(existingInBatch.itemSourceThreadKeys, currentItemId),
+        );
+        const count = existingInBatch && (isProjectOnly || isDistinctThreadItem)
           ? (existingInBatch.count ?? 1) + (item.count ?? 1)
           : item.count;
         const label = existingInBatch && isProjectOnly ? (existingInBatch.label ?? item.label) : item.label;
@@ -923,10 +1051,11 @@ export function createWidgetAttentionStore({
         const mergedMembersList = existingInBatch
           ? [
             ...expandItemToMembers(existingInBatch.state, existingInBatch.count, existingInBatch.expiresAt, existingInBatch.members, existingInBatch),
-            ...expandItemToMembers(itemState, item.count, itemExpiresAt, itemMembers, item),
+            ...expandItemToMembers(itemState, item.count, itemExpiresAt, itemMembers, { ...item, sourceThreadKey: currentSourceKey }),
           ]
           : itemMembers;
-        const mergedMembers = Array.isArray(mergedMembersList) && mergedMembersList.length > 1 && mergedMembersList.some((m) => m.expiresAt !== null)
+        const mergedMembers = Array.isArray(mergedMembersList) && mergedMembersList.length > 1
+          && (mergedMembersList.some((m) => m.expiresAt !== null) || hasDistinctSourceThreadKeys(mergedMembersList))
           ? Object.freeze(mergedMembersList)
           : null;
         const mergedExpiresAt = existingInBatch
@@ -934,7 +1063,6 @@ export function createWidgetAttentionStore({
             ? Math.max(existingInBatch.expiresAt, itemExpiresAt)
             : null)
           : itemExpiresAt;
-        const incomingKind = item.itemKind ?? (item.approvalId ? "approval" : item.questionId ? "question" : null);
         const batchKind = existingInBatch?.itemKind ?? (existingInBatch?.approvalId ? "approval" : existingInBatch?.questionId ? "question" : null);
         const batchKindChanged = Boolean(incomingKind && batchKind && incomingKind !== batchKind);
         const itemKind = incomingKind ?? batchKind ?? null;
@@ -953,6 +1081,19 @@ export function createWidgetAttentionStore({
         const itemId = item.itemId
           ?? (itemKind === "question" ? questionId : (approvalId ?? questionId))
           ?? (!batchKindChanged ? (existingInBatch?.itemId ?? null) : null);
+        const mergedSourceMapObj = {
+          ...(existingInBatch?.itemSourceThreadKeys ?? {}),
+          ...(item.itemSourceThreadKeys ?? {}),
+          ...(currentItemId ? { [currentItemId]: currentSourceKey } : {}),
+        };
+        const itemSourceThreadKeys = Object.keys(mergedSourceMapObj).length > 0
+          ? normaliseItemSourceThreadKeys(mergedSourceMapObj)
+          : null;
+        const sourceThreadKey = itemSourceThreadKeys
+          ? deriveSourceThreadKeyFromItemMap(itemSourceThreadKeys, null)
+          : existingInBatch
+            ? ((existingInBatch.sourceThreadKey ?? null) === currentSourceKey ? currentSourceKey : null)
+            : currentSourceKey;
         const rawCandidate = Object.freeze({
           sourceId,
           chatKey: item.chatKey,
@@ -960,6 +1101,7 @@ export function createWidgetAttentionStore({
           threadId: item.threadId,
           rawThreadId,
           sourceThreadKey,
+          itemSourceThreadKeys,
           project,
           expiresAt: mergedExpiresAt,
           members: mergedMembers,
@@ -970,7 +1112,7 @@ export function createWidgetAttentionStore({
           state: mergedState,
           count,
           label,
-          updatedAt: prev && entriesEqual(prev, { ...item, state: mergedState, count, label, rawThreadId, sourceThreadKey, project, expiresAt: mergedExpiresAt, members: mergedMembers, questionId, approvalId, itemId, itemKind, sourceId }) ? prev.updatedAt : now(),
+          updatedAt: prev && entriesEqual(prev, { ...item, state: mergedState, count, label, rawThreadId, sourceThreadKey, itemSourceThreadKeys, project, expiresAt: mergedExpiresAt, members: mergedMembers, questionId, approvalId, itemId, itemKind, sourceId }) ? prev.updatedAt : now(),
         });
         const candidate = deriveEntryFromMembers(rawCandidate, now());
         if (!candidate) continue;
