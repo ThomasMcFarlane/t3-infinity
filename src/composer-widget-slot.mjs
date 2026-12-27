@@ -4041,21 +4041,53 @@ export function VoiceTranscriptPopover({
 
   const bodyRef = useRef(null);
   const stickToBottomRef = useRef(true);
+  const lastBodyMetricsRef = useRef(null);
   const [overlayStyle, setOverlayStyle] = useState(null);
+
+  const syncBodyScroll = () => {
+    const el = bodyRef.current;
+    if (!el) return;
+    if (stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+    lastBodyMetricsRef.current = {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    };
+  };
 
   const handleBodyScroll = useCallback(() => {
     const el = bodyRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = distanceFromBottom <= 12;
+    const prev = lastBodyMetricsRef.current;
+    const geometryChanged = prev !== null
+      && (el.scrollHeight !== prev.scrollHeight || el.clientHeight !== prev.clientHeight);
+    const clampedToBottom = distanceFromBottom <= 12;
+    const userScrolledUp = !clampedToBottom
+      && (!geometryChanged || (prev !== null && el.scrollTop < prev.scrollTop));
+    if (clampedToBottom) {
+      stickToBottomRef.current = true;
+    } else if (userScrolledUp) {
+      stickToBottomRef.current = false;
+    }
+    lastBodyMetricsRef.current = {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    };
   }, []);
 
   useLayoutEffectHook(() => {
-    const el = bodyRef.current;
-    if (el && stickToBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [display.text]);
+    syncBodyScroll();
+  }, [
+    display.text,
+    overlayStyle?.maxHeight,
+    overlayStyle?.maxWidth,
+    overlayStyle?.top,
+    overlayStyle?.bottom,
+  ]);
 
   useLayoutEffectHook(() => {
     if (!layerRef && !anchorEl && !voiceDockEl) {
@@ -4189,6 +4221,7 @@ export function VoiceTranscriptPopover({
           ? prev
           : next
       ));
+      syncBodyScroll();
     };
 
     measure();
@@ -4240,6 +4273,9 @@ export function VoiceTranscriptPopover({
       observeWithAncestors(anchorEl);
       if (voiceDockEl && voiceDockEl !== anchorEl) {
         observeWithAncestors(voiceDockEl);
+      }
+      if (bodyRef.current) {
+        ro.observe(bodyRef.current);
       }
       if (layerEl && typeof layerEl.querySelectorAll === "function") {
         for (const itemEl of layerEl.querySelectorAll(".t3-warm-embed-item")) {

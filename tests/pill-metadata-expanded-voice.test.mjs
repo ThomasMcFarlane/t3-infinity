@@ -1558,6 +1558,150 @@ test("mo-1j2mzu: VoiceTranscriptPopover never overlaps voiceDockEl in constraine
   }
 });
 
+test("mo-1j2mzu R5: VoiceTranscriptPopover keeps auto-scroll pinned across popover resizes while preserving manual upward scroll", () => {
+  const prevWin = globalThis.window;
+  let resizeCallback = null;
+  let resizeListeners = [];
+  class FakeRO {
+    constructor(cb) {
+      resizeCallback = cb;
+      this.observed = [];
+    }
+    observe(el) {
+      this.observed.push(el);
+    }
+    disconnect() {}
+  }
+  globalThis.window = {
+    innerWidth: 390,
+    innerHeight: 600,
+    ResizeObserver: FakeRO,
+    addEventListener(type, fn) {
+      if (type === "resize") resizeListeners.push(fn);
+    },
+    removeEventListener(type, fn) {
+      if (type === "resize") resizeListeners = resizeListeners.filter((item) => item !== fn);
+    },
+  };
+  try {
+    const runScenario = ({ name, initialPane, resizedPane, slotRect, dockRect }) => {
+      const chatKey = `hq0:r5-${name}`;
+      const voiceDockStore = createVoiceDockStore();
+      voiceDockStore.setVoiceDockActive(chatKey, true);
+      voiceDockStore.setVoiceStatus(chatKey, {
+        active: true,
+        phase: "recording",
+        transcript: "Initial words spoken into the microphone while popover opens",
+      });
+
+      let currentPane = initialPane;
+      const paneEl = { getBoundingClientRect: () => currentPane };
+      const slotEl = {
+        closest: (selector) => (selector.includes("[data-t3-split-chat]") ? paneEl : null),
+        getBoundingClientRect: () => slotRect,
+      };
+      const dockEl = {
+        closest: (selector) => (selector.includes("[data-t3-split-chat]") ? paneEl : null),
+        getBoundingClientRect: () => dockRect,
+      };
+      const fakeBodyEl = { scrollHeight: 400, clientHeight: 160, scrollTop: 240 };
+      const popReact = makeFakeReact();
+      const renderPopover = () => {
+        popReact.resetRender();
+        const tree = VoiceTranscriptPopover({
+          React: popReact.React,
+          jsx,
+          chatKey,
+          voiceDockStore,
+          anchorEl: slotEl,
+          voiceDockEl: dockEl,
+        });
+        if (tree?.props?.children?.[1]?.props?.ref) {
+          tree.props.children[1].props.ref.current = fakeBodyEl;
+        }
+        return tree;
+      };
+
+      // Initial render and commit effect with bodyRef attached.
+      let tree = renderPopover();
+      tree.props.children[1].props.onScroll();
+      assert.equal(fakeBodyEl.scrollTop, 240);
+
+      // 1. Popover shrinks (e.g. mobile keyboard / constrained draft pane resize):
+      // clientHeight drops so distanceFromBottom suddenly exceeds 12px without user scrolling up.
+      currentPane = resizedPane;
+      fakeBodyEl.clientHeight = 64;
+      tree.props.children[1].props.onScroll();
+      assert.ok(typeof resizeCallback === "function", `${name}: ResizeObserver registered`);
+      resizeCallback();
+      tree = renderPopover();
+      assert.equal(fakeBodyEl.scrollTop, 400, `${name}: resize keeps live transcript pinned to bottom`);
+
+      // 2. New speech arrives after resize — must still follow to bottom.
+      fakeBodyEl.scrollHeight = 560;
+      voiceDockStore.setVoiceStatus(chatKey, {
+        active: true,
+        phase: "recording",
+        transcript: "Initial words spoken into the microphone while popover opens and many more words arrive after resize",
+      });
+      tree = renderPopover();
+      assert.equal(fakeBodyEl.scrollTop, 560, `${name}: new speech continues auto-scrolling after resize`);
+
+      // 3. Deliberate upward scroll by the user must be respected across both new speech and resizes.
+      fakeBodyEl.scrollTop = 60;
+      tree.props.children[1].props.onScroll();
+      fakeBodyEl.scrollHeight = 640;
+      voiceDockStore.setVoiceStatus(chatKey, {
+        active: true,
+        phase: "recording",
+        transcript: "Initial words spoken into the microphone while popover opens and even more words arrive while scrolled up",
+      });
+      tree = renderPopover();
+      assert.equal(fakeBodyEl.scrollTop, 60, `${name}: preserves deliberate upward scroll on new speech`);
+
+      currentPane = initialPane;
+      fakeBodyEl.clientHeight = 120;
+      resizeCallback();
+      tree = renderPopover();
+      assert.equal(fakeBodyEl.scrollTop, 60, `${name}: preserves deliberate upward scroll across resize`);
+
+      // 4. Scrolling back to the bottom re-enables auto-follow.
+      fakeBodyEl.scrollTop = 520;
+      tree.props.children[1].props.onScroll();
+      fakeBodyEl.scrollHeight = 720;
+      voiceDockStore.setVoiceStatus(chatKey, {
+        active: true,
+        phase: "recording",
+        transcript: "User returned to bottom and more speech arrives",
+      });
+      tree = renderPopover();
+      assert.equal(fakeBodyEl.scrollTop, 720, `${name}: resumes auto-scroll once back at bottom`);
+
+      popReact.cleanup();
+    };
+
+    // Normal inline mobile pane shrink.
+    runScenario({
+      name: "inline-mobile",
+      initialPane: { left: 0, top: 0, right: 390, bottom: 520, width: 390, height: 520 },
+      resizedPane: { left: 0, top: 0, right: 390, bottom: 320, width: 390, height: 320 },
+      slotRect: { left: 10, top: 240, right: 380, bottom: 280, width: 370, height: 40 },
+      dockRect: { left: 10, top: 240, right: 210, bottom: 272, width: 200, height: 32 },
+    });
+
+    // Constrained draft pane shrink (availableAbove < 96).
+    runScenario({
+      name: "constrained-draft",
+      initialPane: { left: 0, top: 0, right: 390, bottom: 260, width: 390, height: 260 },
+      resizedPane: { left: 0, top: 0, right: 390, bottom: 160, width: 390, height: 160 },
+      slotRect: { left: 10, top: 80, right: 380, bottom: 120, width: 370, height: 40 },
+      dockRect: { left: 10, top: 80, right: 210, bottom: 112, width: 200, height: 32 },
+    });
+  } finally {
+    globalThis.window = prevWin;
+  }
+});
+
 test("mo-sgieg3: voiceSlotRect parsing, computeInsetVoiceDockStyle, unregisterDockHost, and compact inset CSS", () => {
   // 1. normaliseVoiceSlotRect validates strict finite numbers and rejects coerced types/invalid bounds.
   assert.deepEqual(
