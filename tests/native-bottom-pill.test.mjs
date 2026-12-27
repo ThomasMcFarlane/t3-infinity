@@ -5,10 +5,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  MAX_MARKDOWN_REVIEW_COMMENT_CHARS,
+  MAX_MARKDOWN_REVIEW_CONTENT_BYTES,
   MAX_MEDIA_DATA_URI_BYTES,
   MAX_PROMPT_MEDIA_ITEMS,
   MAX_QUESTION_MEDIA_ITEMS,
   buildApprovalAnswerBody,
+  buildMarkdownReviewPayload,
   buildPromptDraftPayload,
   buildStructuredAnswers,
   collectAuthorizedMediaEntries,
@@ -17,6 +20,7 @@ import {
   createMomentoApiClient,
   filterIssuesByScope,
   filterQuestionsByScope,
+  hasMarkdownReviewDraftContent,
   hydrateDraftsFromQuestion,
   isAllowedAttachmentMimeType,
   isApprovalQuestion,
@@ -25,12 +29,18 @@ import {
   isMomentoBottomPillWidget,
   parseSseChunk,
   partitionScopedIssues,
+  promptHasMarkdownReview,
   publishHostQuestionSync,
+  questionHasMarkdownReview,
   resolveApprovalOptions,
   sanitizeAspectRatio,
+  sanitizeMarkdownReviewCommentOffsets,
   sanitizeMediaUrl,
   scopeItemsToThreadTree,
+  sliceUnicodeChars,
   subscribeHostQuestionSync,
+  unicodeCharCount,
+  utf8ByteLength,
   validateMomentoOrigin,
   validateQuestionDrafts,
 } from "../src/momento-api-client.mjs";
@@ -8271,6 +8281,341 @@ test("NativeBottomPill R5: option-based approval with top-level expiry shows cou
   }
 });
 
+test("markdown_review (ADR 0041): schema helpers, payload building, draft hydration and validation", () => {
+  const original = "# Plan\n\nStep one.\nStep two.\n";
+  const edited = "# Plan\n\nStep one (updated).\nStep two.\n";
+  const question = {
+    id: "moq-mdr-1",
+    status: "open",
+    title: "Review deployment plan",
+    prompts: [
+      {
+        id: "review-doc",
+        prompt: "Please review this plan.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: {
+          title: "Deploy plan",
+          filename: "docs/deploy.md",
+          content: original,
+          allow_edit: true,
+          allow_comments: true,
+        },
+      },
+    ],
+  };
+
+  assert.equal(promptHasMarkdownReview(question.prompts[0]), true);
+  assert.equal(questionHasMarkdownReview(question), true);
+  assert.equal(promptHasMarkdownReview({ id: "plain", options: [] }), false);
+
+  // Empty draft fails validation even when options is empty.
+  const emptyDrafts = hydrateDraftsFromQuestion(question);
+  assert.equal(validateQuestionDrafts(question, emptyDrafts).valid, false);
+  assert.equal(buildPromptDraftPayload(question.prompts[0], emptyDrafts["review-doc"]), null);
+  assert.equal(hasMarkdownReviewDraftContent(question.prompts[0], emptyDrafts["review-doc"]), false);
+
+  // Inline comment alone satisfies validation (options may be empty and free_text empty).
+  const commentItem = {
+    id: "c-1",
+    quote: "Step one.",
+    comment: "Add rollback check.",
+    prefix: "# Plan\n\n",
+    suffix: "\nStep two.\n",
+    start_offset: original.indexOf("Step one."),
+    end_offset: original.indexOf("Step one.") + "Step one.".length,
+  };
+  const commentDrafts = {
+    "review-doc": {
+      selectedOptionIds: [],
+      freeText: "",
+      markdownReview: { comments: [commentItem] },
+    },
+  };
+  assert.equal(validateQuestionDrafts(question, commentDrafts).valid, true);
+  const draftPatch = buildPromptDraftPayload(question.prompts[0], commentDrafts["review-doc"]);
+  assert.deepEqual(draftPatch, {
+    selected_option_ids: [],
+    selected_labels: [],
+    markdown_review: { comments: [commentItem] },
+  });
+
+  // Edited content + comment + overall free_text builds exact ADR 0041 wire payload.
+  const fullDrafts = {
+    "review-doc": {
+      selectedOptionIds: [],
+      freeText: "Looks good with one tweak.",
+      markdownReview: {
+        editedContent: edited,
+        comments: [commentItem],
+      },
+    },
+  };
+  assert.deepEqual(buildStructuredAnswers(question, fullDrafts), {
+    "review-doc": {
+      selected_option_ids: [],
+      selected_labels: [],
+      free_text: "Looks good with one tweak.",
+      markdown_review: {
+        edited_content: edited,
+        comments: [commentItem],
+      },
+    },
+  });
+
+  // Round-trip hydration from server draft_answers preserves edited_content and comments.
+  const hydrated = hydrateDraftsFromQuestion({
+    ...question,
+    draft_answers: {
+      "review-doc": {
+        selected_option_ids: [],
+        selected_labels: [],
+        free_text: "Saved note",
+        markdown_review: {
+          edited_content: edited,
+          comments: [commentItem],
+        },
+      },
+    },
+  });
+  assert.equal(hydrated["review-doc"].freeText, "Saved note");
+  assert.equal(hydrated["review-doc"].markdownReview.editedContent, edited);
+  assert.deepEqual(hydrated["review-doc"].markdownReview.comments, [commentItem]);
+
+  // Out-of-bounds offsets are stripped cleanly while preserving quote/comment/context.
+  const sanitized = sanitizeMarkdownReviewCommentOffsets(
+    [{ ...commentItem, start_offset: 9999, end_offset: 10010 }],
+    original.length,
+  );
+  assert.equal(sanitized[0].start_offset, undefined);
+  assert.equal(sanitized[0].end_offset, undefined);
+  assert.equal(sanitized[0].quote, "Step one.");
+  assert.equal(sanitized[0].prefix, commentItem.prefix);
+  assert.equal(sanitized[0].suffix, commentItem.suffix);
+
+  // Disallowed edit/comment flags suppress disallowed fields in wire payload.
+  const readOnlyPrompt = {
+    ...question.prompts[0],
+    markdown_review: { ...question.prompts[0].markdown_review, allow_edit: false, allow_comments: false },
+  };
+  assert.equal(
+    buildMarkdownReviewPayload(readOnlyPrompt, fullDrafts["review-doc"]),
+    undefined,
+  );
+});
+
+test("markdown_review (ADR 0041): NativeBottomPill renders Review/Edit/Diff, adds/removes comments, saves draft and submits", async () => {
+  const original = "# ADR Draft\n\nKeep this line.\nChange this line.\n";
+  const edited = "# ADR Draft\n\nKeep this line.\nUpdated line.\n";
+  const savedDrafts = [];
+  const answerCalls = [];
+  const fakeClient = {
+    listQuestions: async () => [],
+    saveQuestionDraft: async (id, patch) => {
+      savedDrafts.push({ id, patch });
+      return { id, status: "open", draft_answers: patch };
+    },
+    answerQuestion: async (id, body) => {
+      answerCalls.push({ id, body });
+      return { status: "answered" };
+    },
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+
+  const qMdr = {
+    id: "moq-mdr-ui",
+    status: "open",
+    title: "Review ADR draft",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-ui",
+    prompts: [
+      {
+        id: "doc",
+        prompt: "Review the Markdown document.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: {
+          title: "ADR 0041 draft",
+          filename: "docs/adr/0041.md",
+          content: original,
+          allow_edit: true,
+          allow_comments: true,
+        },
+      },
+    ],
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-ui",
+      context: { chatKey: "hq0:t-mdr-ui", threadId: "t-mdr-ui", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [qMdr],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  // Universal list-first rule: pill opens on the Questions list, then drills into detail.
+  let tree = render();
+  const listRow = findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-ui");
+  assert.ok(listRow, "markdown_review question must render in list view first");
+  listRow.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-mdr"] === "true"), "mdr root rendered");
+  assert.match(collectText(tree), /ADR 0041 draft/);
+  assert.match(collectText(tree), /docs\/adr\/0041\.md/);
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "diff"), null, "Diff tab hidden before edits");
+
+  // Add a comment via "Add comment" flow.
+  const addCommentBtn = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-add-comment"] === "true");
+  assert.ok(addCommentBtn, "Add comment button visible");
+  addCommentBtn.props.onClick();
+  tree = render();
+
+  const quoteInput = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-quote-input"] === "true");
+  const commentInput = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true");
+  assert.ok(quoteInput && commentInput, "comment composer rendered");
+  quoteInput.props.onChange({ target: { value: "Change this line." } });
+  commentInput.props.onChange({ target: { value: "Please clarify wording." } });
+  tree = render();
+
+  const saveCommentBtn = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true");
+  saveCommentBtn.props.onClick();
+  tree = render();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(savedDrafts.length >= 1, true, "adding comment triggers immediate draft save");
+  const commentDraft = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments;
+  assert.equal(commentDraft.length, 1);
+  assert.equal(commentDraft[0].quote, "Change this line.");
+  assert.equal(commentDraft[0].comment, "Please clarify wording.");
+  assert.match(collectText(tree), /1 comment/);
+
+  // Switch to Edit tab and modify markdown.
+  const editTab = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit");
+  assert.ok(editTab, "Edit tab visible when allow_edit is true");
+  editTab.props.onClick();
+  tree = render();
+
+  const editor = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true");
+  assert.ok(editor, "Markdown editor textarea rendered");
+  editor.props.onChange({ target: { value: edited } });
+  tree = render();
+
+  assert.match(collectText(tree), /Modified/);
+  const diffTab = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "diff");
+  assert.ok(diffTab, "Diff tab appears after edits");
+  diffTab.props.onClick();
+  tree = render();
+  assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-diff"] === "true"), "Diff panel rendered");
+  assert.match(collectText(tree), /Updated line\./);
+
+  // Submit question and confirm answer payload matches ADR 0041.
+  const form = findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true");
+  await form.props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(answerCalls.length, 1, "form submitted once");
+  assert.equal(answerCalls[0].id, "moq-mdr-ui");
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.edited_content, edited);
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments.length, 1);
+
+  host.cleanup();
+});
+
+test("markdown_review (ADR 0041): comment removal clears draft and hides Edit tab when allow_edit=false", async () => {
+  const original = "# Read-only\n\nSingle line.\n";
+  const savedDrafts = [];
+  const fakeClient = {
+    listQuestions: async () => [],
+    saveQuestionDraft: async (id, patch) => {
+      savedDrafts.push({ id, patch });
+      return { id, status: "open", draft_answers: patch };
+    },
+    answerQuestion: async () => ({ status: "answered" }),
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+  const qReadOnly = {
+    id: "moq-mdr-ro",
+    status: "open",
+    title: "Comment-only doc",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-ro",
+    draft_answers: {
+      doc: {
+        selected_option_ids: [],
+        selected_labels: [],
+        markdown_review: {
+          comments: [{ id: "c-rm", quote: "Single line.", comment: "Initial note" }],
+        },
+      },
+    },
+    prompts: [
+      {
+        id: "doc",
+        prompt: "Add comments only.",
+        options: [],
+        allow_free_text: false,
+        markdown_review: {
+          content: original,
+          allow_edit: false,
+          allow_comments: true,
+        },
+      },
+    ],
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-ro",
+      context: { chatKey: "hq0:t-mdr-ro", threadId: "t-mdr-ro", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [qReadOnly],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  const listRow = findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-ro");
+  listRow.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit"), null, "Edit tab hidden when allow_edit=false");
+  const removeBtn = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-delete"] === "c-rm");
+  assert.ok(removeBtn, "Remove button rendered for hydrated comment");
+  removeBtn.props.onClick();
+  tree = render();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-id"] === "c-rm"), null, "comment removed from DOM");
+  assert.equal(savedDrafts[savedDrafts.length - 1].patch.doc, null, "empty draft sends null patch to clear server draft");
+
+  host.cleanup();
+});
+
 test("mo-plsitt: optional note input renders on single-choice and multi-choice prompts regardless of allow_free_text, enforces validation, and persists/submits free_text alongside selected_option_ids", async () => {
   const host = makeStatefulReact();
   const submittedPayloads = [];
@@ -8980,6 +9325,2631 @@ test("mo-ehbysv R3 #6: expired Momento approval in pill updates transcript card 
     host.cleanup();
     globalThis.document = prevDoc;
     globalThis.MutationObserver = prevMO;
+  }
+});
+
+test("markdown_review R1 fix 1: 40 KiB draft survives pagehide unload handler", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const listeners = new Map();
+  const fakeWindow = {
+    addEventListener: (name, fn) => {
+      const list = listeners.get(name) ?? [];
+      list.push(fn);
+      listeners.set(name, list);
+    },
+    removeEventListener: (name, fn) => {
+      const list = listeners.get(name) ?? [];
+      listeners.set(name, list.filter((f) => f !== fn));
+    },
+    getSelection: () => null,
+  };
+  const fakeDocument = {
+    visibilityState: "visible",
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  globalThis.window = fakeWindow;
+  globalThis.document = fakeDocument;
+  try {
+    const original = "# Big Doc\n\nInitial content.\n";
+    const bigEdit = `# Big Doc\n\n${"x".repeat(40 * 1024)}\n`;
+    const savedDrafts = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch, opts) => {
+        savedDrafts.push({ id, patch, opts });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-40k",
+      status: "open",
+      title: "Large markdown edit",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-40k",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Review large doc.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: {
+            content: original,
+            allow_edit: true,
+            allow_comments: true,
+          },
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-40k",
+        context: { chatKey: "hq0:t-mdr-40k", threadId: "t-mdr-40k", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    const row = findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-40k");
+    row.props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit").props.onClick();
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true").props.onChange({ target: { value: bigEdit } });
+    tree = render();
+
+    // Fire pagehide immediately while the debounced draft save is still pending.
+    const pageHideHandlers = listeners.get("pagehide") ?? [];
+    assert.ok(pageHideHandlers.length > 0, "pagehide listener registered");
+    for (const fn of pageHideHandlers) fn();
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(savedDrafts.length, 1, "40 KiB markdown_review draft must be flushed on pagehide");
+    assert.equal(savedDrafts[0].opts.keepalive, true);
+    assert.equal(savedDrafts[0].patch.doc.markdown_review.edited_content.length, bigEdit.length);
+    host.cleanup();
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R1 fix 2: selecting the second occurrence anchors at its true offset", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const source = "Intro section to confirm totals before shipping. Summary step to confirm totals after review.";
+  const firstIdx = source.indexOf("confirm totals");
+  const secondIdx = source.indexOf("confirm totals", firstIdx + 1);
+  assert.ok(firstIdx >= 0 && secondIdx > firstIdx);
+
+  const textNode = { nodeType: 3, textContent: source };
+  const fakeContainer = {
+    textContent: source,
+    childNodes: [textNode],
+    contains: (node) => node === fakeContainer || node === textNode,
+  };
+  globalThis.document = {
+    createRange: () => ({
+      startOffset: 0,
+      selectNodeContents: () => {},
+      setEnd: (_node, off) => {
+        globalThis.__lastRangeEnd = off;
+      },
+      toString: () => source.slice(0, globalThis.__lastRangeEnd),
+    }),
+  };
+  globalThis.window = {
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => "confirm totals",
+      getRangeAt: () => ({
+        startContainer: textNode,
+        startOffset: secondIdx,
+        endContainer: textNode,
+        endOffset: secondIdx + "confirm totals".length,
+      }),
+      removeAllRanges: () => {},
+    }),
+  };
+
+  try {
+    const savedDrafts = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-dup",
+      status: "open",
+      title: "Duplicate selection test",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-dup",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Select repeated phrase.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: {
+            content: source,
+            allow_edit: true,
+            allow_comments: true,
+          },
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-dup",
+        context: { chatKey: "hq0:t-mdr-dup", threadId: "t-mdr-dup", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-dup").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    const docDiv = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true");
+    docDiv.props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Second occurrence note" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const savedComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    assert.equal(savedComment.quote, "confirm totals");
+    assert.equal(savedComment.start_offset, secondIdx, "must anchor at the second occurrence start offset");
+    assert.equal(savedComment.end_offset, secondIdx + "confirm totals".length, "must anchor at the second occurrence end offset");
+    host.cleanup();
+  } finally {
+    delete globalThis.__lastRangeEnd;
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R1 fix 3: submitting with overall note auto-commits open unsaved inline comment draft", async () => {
+  const original = "# Plan\n\nCheck totals.\n";
+  const answerCalls = [];
+  const fakeClient = {
+    listQuestions: async () => [],
+    saveQuestionDraft: async (id, patch) => ({ id, status: "open", draft_answers: patch }),
+    answerQuestion: async (id, body) => {
+      answerCalls.push({ id, body });
+      return { status: "answered" };
+    },
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+  const question = {
+    id: "moq-mdr-unsaved",
+    status: "open",
+    title: "Unsaved inline comment test",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-unsaved",
+    prompts: [
+      {
+        id: "doc",
+        prompt: "Review doc.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: {
+          content: original,
+          allow_edit: true,
+          allow_comments: true,
+        },
+      },
+    ],
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-unsaved",
+      context: { chatKey: "hq0:t-mdr-unsaved", threadId: "t-mdr-unsaved", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [question],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-unsaved").props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  // Type an overall note so Submit becomes enabled.
+  findOne(tree, (n) => n.props?.["data-t3-pill-free-text"] === "true").props.onChange({ target: { value: "Overall LGTM" } });
+  tree = render();
+
+  // Open an inline comment draft and type text WITHOUT clicking Save comment.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-add-comment"] === "true").props.onClick();
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-quote-input"] === "true").props.onChange({ target: { value: "Check totals." } });
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Double check tax row" } });
+  tree = render();
+
+  // Submit directly; the open inline comment draft must be included.
+  const form = findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true");
+  await form.props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(answerCalls.length, 1);
+  assert.equal(answerCalls[0].body.answers.doc.free_text, "Overall LGTM");
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments.length, 1);
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments[0].quote, "Check totals.");
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments[0].comment, "Double check tax row");
+  host.cleanup();
+});
+
+test("markdown_review R1 fix 4: comment limit counts Unicode scalar values (emoji surrogate pairs)", () => {
+  const commentWithEmoji = `${"a".repeat(3999)}🚀`;
+  assert.equal(commentWithEmoji.length, 4001, "UTF-16 length is 4001");
+  assert.equal(unicodeCharCount(commentWithEmoji), MAX_MARKDOWN_REVIEW_COMMENT_CHARS, "Unicode scalar count is 4000");
+  assert.equal(sliceUnicodeChars(commentWithEmoji, MAX_MARKDOWN_REVIEW_COMMENT_CHARS), commentWithEmoji, "must preserve final emoji");
+
+  const overLimit = `${"a".repeat(3999)}🚀🚀`;
+  const clamped = sliceUnicodeChars(overLimit, MAX_MARKDOWN_REVIEW_COMMENT_CHARS);
+  assert.equal(unicodeCharCount(clamped), MAX_MARKDOWN_REVIEW_COMMENT_CHARS);
+  assert.equal(clamped.endsWith("🚀"), true, "must not split surrogate pair");
+});
+
+test("markdown_review R1 fix 5: validates 65,536-byte limit and rejects 65,538-byte edited_content in UI and API client", async () => {
+  const original = "# Size check\n";
+  const exact65536 = "a".repeat(MAX_MARKDOWN_REVIEW_CONTENT_BYTES);
+  const over65538 = "a".repeat(MAX_MARKDOWN_REVIEW_CONTENT_BYTES + 2);
+  assert.equal(utf8ByteLength(exact65536), 65536);
+  assert.equal(utf8ByteLength(over65538), 65538);
+
+  const question = {
+    id: "moq-mdr-size",
+    status: "open",
+    title: "Size validation test",
+    prompts: [
+      {
+        id: "doc",
+        prompt: "Check size limit.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: {
+          content: original,
+          allow_edit: true,
+          allow_comments: true,
+        },
+      },
+    ],
+  };
+
+  assert.equal(
+    validateQuestionDrafts(question, {
+      doc: { selectedOptionIds: [], freeText: "", markdownReview: { editedContent: exact65536, comments: [] } },
+    }).valid,
+    true,
+    "65,536 bytes must pass validation",
+  );
+  const overRes = validateQuestionDrafts(question, {
+    doc: { selectedOptionIds: [], freeText: "", markdownReview: { editedContent: over65538, comments: [] } },
+  });
+  assert.equal(overRes.valid, false, "65,538 bytes must fail validation");
+  assert.match(overRes.error, /65,536/);
+
+  let fetchCalls = 0;
+  const apiClient = createMomentoApiClient({
+    origin: "https://momento.example.test",
+    fetchImpl: async (url) => {
+      if (String(url).includes("widget-token") || String(url).includes("/auth/")) {
+        return new Response(JSON.stringify({ token: "tok", expires_at: new Date(Date.now() + 300_000).toISOString() }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ id: "moq-mdr-size", status: "open" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  await apiClient.saveQuestionDraft("moq-mdr-size", {
+    doc: { selected_option_ids: [], selected_labels: [], markdown_review: { edited_content: exact65536 } },
+  });
+  assert.equal(fetchCalls, 1, "65,536-byte draft passes API client");
+
+  await assert.rejects(
+    () => apiClient.saveQuestionDraft("moq-mdr-size", {
+      doc: { selected_option_ids: [], selected_labels: [], markdown_review: { edited_content: over65538 } },
+    }),
+    (err) => err?.code === "MARKDOWN_REVIEW_CONTENT_TOO_LARGE",
+  );
+  await assert.rejects(
+    () => apiClient.answerQuestion("moq-mdr-size", {
+      answers: {
+        doc: { selected_option_ids: [], selected_labels: [], markdown_review: { edited_content: over65538 } },
+      },
+    }),
+    (err) => err?.code === "MARKDOWN_REVIEW_CONTENT_TOO_LARGE",
+  );
+  assert.equal(fetchCalls, 1, "oversized payloads must be rejected client-side before fetch");
+});
+
+test("markdown_review R1 fix 6: CSS wraps long fenced code lines inside markdown review preview", () => {
+  const cssPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/native-bottom-pill.css");
+  const css = fs.readFileSync(cssPath, "utf8");
+  assert.match(
+    css,
+    /\.t3-native-bottom-pill\s+\.mo-mdr-doc\s+\.question-markdown\s+pre[\s\S]*?white-space:\s*pre-wrap;[\s\S]*?overflow-wrap:\s*anywhere;[\s\S]*?word-break:\s*break-word;/,
+  );
+});
+
+test("markdown_review R2 fix 1: 65,536-byte draft drops keepalive (>64 KiB body) and survives unload + reload via storage fallback", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const storageMap = new Map();
+  const fakeStorage = {
+    get length() {
+      return storageMap.size;
+    },
+    key: (idx) => [...storageMap.keys()][idx] ?? null,
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => {
+      storageMap.set(String(k), String(v));
+    },
+    removeItem: (k) => {
+      storageMap.delete(String(k));
+    },
+  };
+  const listeners = new Map();
+  globalThis.window = {
+    sessionStorage: fakeStorage,
+    addEventListener: (name, fn) => {
+      const list = listeners.get(name) ?? [];
+      list.push(fn);
+      listeners.set(name, list);
+    },
+    removeEventListener: (name, fn) => {
+      const list = listeners.get(name) ?? [];
+      listeners.set(name, list.filter((f) => f !== fn));
+    },
+    getSelection: () => null,
+  };
+  globalThis.document = {
+    visibilityState: "visible",
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+
+  try {
+    // 1. Verify API client never passes keepalive: true when serialized JSON body > 65,536 bytes.
+    const exact65536 = "b".repeat(MAX_MARKDOWN_REVIEW_CONTENT_BYTES);
+    const seenKeepalives = [];
+    const apiClient = createMomentoApiClient({
+      origin: "https://momento.example.test",
+      fetchImpl: async (url, init) => {
+        if (String(url).includes("widget-token") || String(url).includes("/auth/")) {
+          return new Response(JSON.stringify({ token: "tok", expires_at: new Date(Date.now() + 300_000).toISOString() }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        seenKeepalives.push({ keepalive: Boolean(init?.keepalive), bytes: utf8ByteLength(String(init?.body ?? "")) });
+        return new Response(JSON.stringify({ id: "moq-mdr-64k", status: "open" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await apiClient.saveQuestionDraft(
+      "moq-mdr-64k",
+      { doc: { selected_option_ids: [], selected_labels: [], markdown_review: { edited_content: exact65536 } } },
+      { keepalive: true },
+    );
+    assert.equal(seenKeepalives.length, 1);
+    assert.ok(seenKeepalives[0].bytes > 65536, "serialized JSON envelope exceeds 65,536 bytes");
+    assert.equal(seenKeepalives[0].keepalive, false, "must NOT pass keepalive: true when body > 65,536 bytes");
+
+    // 2. Verify NativeBottomPill pagehide writes fallback to sessionStorage and reloads cleanly.
+    const original = "# Full 64 KiB Doc\n";
+    const unloadCalls = [];
+    const question = {
+      id: "moq-mdr-64k-reload",
+      status: "open",
+      title: "64 KiB reload test",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-64k",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Edit full 64 KiB doc.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: {
+            content: original,
+            allow_edit: true,
+            allow_comments: true,
+          },
+        },
+      ],
+    };
+    const unloadClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch, opts) => {
+        unloadCalls.push({ id, patch, opts });
+        // Simulate browser aborting non-keepalive fetch during page navigation.
+        return new Promise(() => {});
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+
+    const host1 = makeStatefulReact();
+    const render1 = () => {
+      host1.reset();
+      const out = NativeBottomPill({
+        React: host1.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: unloadClient,
+        widgetId: "native-pill-mdr-64k-1",
+        context: { chatKey: "hq0:t-mdr-64k", threadId: "t-mdr-64k", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host1.flush();
+      return out;
+    };
+
+    let tree1 = render1();
+    findOne(tree1, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-64k-reload").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree1 = render1();
+    findOne(tree1, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit").props.onClick();
+    tree1 = render1();
+    findOne(tree1, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true").props.onChange({ target: { value: exact65536 } });
+    tree1 = render1();
+
+    for (const fn of listeners.get("pagehide") ?? []) fn();
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(unloadCalls.length, 1, "pagehide must still attempt non-keepalive save");
+    assert.equal(unloadCalls[0].opts.keepalive, false, "pagehide must not set keepalive: true for >64 KiB body");
+    assert.equal(storageMap.size, 1, "local fallback must be persisted in sessionStorage for >64 KiB unload");
+    host1.cleanup();
+
+    // 3. Simulate reload with empty server draft_answers; pill must restore from fallback, flush to server, and clear fallback.
+    const reloadSaves = [];
+    const reloadClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch, opts) => {
+        reloadSaves.push({ id, patch, opts });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const host2 = makeStatefulReact();
+    const render2 = () => {
+      host2.reset();
+      const out = NativeBottomPill({
+        React: host2.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: reloadClient,
+        widgetId: "native-pill-mdr-64k-2",
+        context: { chatKey: "hq0:t-mdr-64k", threadId: "t-mdr-64k", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host2.flush();
+      return out;
+    };
+
+    let tree2 = render2();
+    await new Promise((r) => setTimeout(r, 15));
+    tree2 = render2();
+    findOne(tree2, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-64k-reload").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree2 = render2();
+    findOne(tree2, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit").props.onClick();
+    tree2 = render2();
+    const restoredEditor = findOne(tree2, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true");
+    assert.equal(restoredEditor.props.value.length, exact65536.length, "65,536-byte draft must be restored after reload");
+    assert.equal(reloadSaves.length, 1, "restored local fallback must be flushed to server");
+    assert.equal(reloadSaves[0].patch.doc.markdown_review.edited_content.length, exact65536.length);
+    assert.equal(storageMap.size, 0, "local fallback must be cleared once server save succeeds");
+    host2.cleanup();
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R2 fix 2: repeated text after link destination [label](https://example.com/totals) anchors at exact second visible occurrence", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const source = "[see docs](https://example.com/totals)\n\nMonday totals\n\nFriday totals";
+  const rendered = "see docs\n\nMonday totals\n\nFriday totals";
+  const expectedStart = source.indexOf("Friday totals") + "Friday ".length;
+  const expectedEnd = expectedStart + "totals".length;
+  const renderedFridayTotalsStart = rendered.indexOf("Friday totals") + "Friday ".length;
+
+  const textNode = { nodeType: 3, textContent: rendered };
+  const fakeContainer = {
+    textContent: rendered,
+    childNodes: [textNode],
+    contains: (node) => node === fakeContainer || node === textNode,
+  };
+  globalThis.document = {
+    createRange: () => ({
+      selectNodeContents: () => {},
+      setEnd: (_node, off) => {
+        globalThis.__lastR2RangeEnd = off;
+      },
+      toString: () => rendered.slice(0, globalThis.__lastR2RangeEnd),
+    }),
+  };
+  globalThis.window = {
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => "totals",
+      getRangeAt: () => ({
+        startContainer: textNode,
+        startOffset: renderedFridayTotalsStart,
+        endContainer: textNode,
+        endOffset: renderedFridayTotalsStart + "totals".length,
+      }),
+      removeAllRanges: () => {},
+    }),
+  };
+
+  try {
+    const savedDrafts = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-link-url",
+      status: "open",
+      title: "Link destination anchor test",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-link",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Select Friday totals.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: {
+            content: source,
+            allow_edit: true,
+            allow_comments: true,
+          },
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-link",
+        context: { chatKey: "hq0:t-mdr-link", threadId: "t-mdr-link", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-link-url").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Friday note" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const savedComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    assert.equal(savedComment.quote, "totals");
+    assert.equal(savedComment.start_offset, expectedStart, "must anchor at Friday's totals, not Monday's");
+    assert.equal(savedComment.end_offset, expectedEnd);
+    host.cleanup();
+  } finally {
+    delete globalThis.__lastR2RangeEnd;
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R2 fix 3: context slicing around surrogate-pair emojis never produces unpaired surrogates", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  // Place emoji 🚀 (2 UTF-16 code units) so mdIdx - 120 lands on the low surrogate
+  // and end_offset + 120 lands right between the high and low surrogate.
+  const preLead = `prefix 🚀${"x".repeat(119)}`;
+  const quote = "target phrase";
+  const postTail = `${"y".repeat(119)}🚀 suffix`;
+  const source = `${preLead}${quote}${postTail}`;
+  const quoteStart = source.indexOf(quote);
+  // Sanity check that naive slice WOULD split surrogates:
+  assert.equal(source.charCodeAt(quoteStart - 120) >= 0xdc00 && source.charCodeAt(quoteStart - 120) <= 0xdfff, true);
+  assert.equal(source.charCodeAt(quoteStart + quote.length + 120 - 1) >= 0xd800 && source.charCodeAt(quoteStart + quote.length + 120 - 1) <= 0xdbff, true);
+
+  const textNode = { nodeType: 3, textContent: source };
+  const fakeContainer = {
+    textContent: source,
+    childNodes: [textNode],
+    contains: (node) => node === fakeContainer || node === textNode,
+  };
+  globalThis.document = {
+    createRange: () => ({
+      selectNodeContents: () => {},
+      setEnd: (_node, off) => {
+        globalThis.__lastR2SurrEnd = off;
+      },
+      toString: () => source.slice(0, globalThis.__lastR2SurrEnd),
+    }),
+  };
+  globalThis.window = {
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => quote,
+      getRangeAt: () => ({
+        startContainer: textNode,
+        startOffset: quoteStart,
+        endContainer: textNode,
+        endOffset: quoteStart + quote.length,
+      }),
+      removeAllRanges: () => {},
+    }),
+  };
+
+  const hasLoneSurrogate = (s) => {
+    for (let i = 0; i < s.length; i += 1) {
+      const code = s.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+        if (next < 0xdc00 || next > 0xdfff) return true;
+        i += 1;
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  try {
+    const savedDrafts = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-surr",
+      status: "open",
+      title: "Surrogate context test",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-surr",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Select target phrase.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: {
+            content: source,
+            allow_edit: true,
+            allow_comments: true,
+          },
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-surr",
+        context: { chatKey: "hq0:t-mdr-surr", threadId: "t-mdr-surr", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-surr").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Emoji safe" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const savedComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    assert.equal(hasLoneSurrogate(savedComment.prefix), false, "prefix must contain zero unpaired surrogates");
+    assert.equal(hasLoneSurrogate(savedComment.suffix), false, "suffix must contain zero unpaired surrogates");
+    assert.doesNotMatch(JSON.stringify(savedComment), /\\ud[89a-f][0-9a-f]{2}/i, "serialized JSON must not contain lone surrogate escapes");
+    host.cleanup();
+  } finally {
+    delete globalThis.__lastR2SurrEnd;
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R2 fix 4: 4,001-character comment shows validation error and blocks save/submit without silent truncation", async () => {
+  const original = "# Comment length check\n\nBody text.\n";
+  const over4001 = "c".repeat(MAX_MARKDOWN_REVIEW_COMMENT_CHARS + 1);
+  const exact4000 = `${"c".repeat(MAX_MARKDOWN_REVIEW_COMMENT_CHARS - 1)}🚀`;
+  assert.equal(unicodeCharCount(over4001), 4001);
+  assert.equal(unicodeCharCount(exact4000), 4000);
+
+  const savedDrafts = [];
+  const answerCalls = [];
+  const fakeClient = {
+    listQuestions: async () => [],
+    saveQuestionDraft: async (id, patch) => {
+      savedDrafts.push({ id, patch });
+      return { id, status: "open", draft_answers: patch };
+    },
+    answerQuestion: async (id, body) => {
+      answerCalls.push({ id, body });
+      return { status: "answered" };
+    },
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+  const question = {
+    id: "moq-mdr-4001",
+    status: "open",
+    title: "Comment length validation",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-4001",
+    prompts: [
+      {
+        id: "doc",
+        prompt: "Review doc.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: {
+          content: original,
+          allow_edit: true,
+          allow_comments: true,
+        },
+      },
+    ],
+  };
+
+  // Validate helper & API client guard directly.
+  const overValidation = validateQuestionDrafts(question, {
+    doc: {
+      selectedOptionIds: [],
+      freeText: "",
+      markdownReview: {
+        comments: [{ id: "c-1", quote: "Body text.", comment: over4001 }],
+      },
+    },
+  });
+  assert.equal(overValidation.valid, false);
+  assert.match(overValidation.error, /4,000/);
+
+  const exactValidation = validateQuestionDrafts(question, {
+    doc: {
+      selectedOptionIds: [],
+      freeText: "",
+      markdownReview: {
+        comments: [{ id: "c-1", quote: "Body text.", comment: exact4000 }],
+      },
+    },
+  });
+  assert.equal(exactValidation.valid, true);
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-4001",
+      context: { chatKey: "hq0:t-mdr-4001", threadId: "t-mdr-4001", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [question],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-4001").props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  // Open general comment composer and enter 4,001 characters.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-add-comment"] === "true").props.onClick();
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: over4001 } });
+  tree = render();
+
+  const errNode = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-error"] === "true");
+  assert.ok(errNode, "inline validation error must render for 4,001-char comment");
+  assert.match(String(errNode.props.children), /4,000/);
+
+  const saveBtn = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true");
+  assert.equal(saveBtn.props.disabled, true, "Save comment button must be disabled when over 4,000 chars");
+  saveBtn.props.onClick();
+  tree = render();
+  assert.equal(savedDrafts.length, 0, "oversized comment must not be saved or silently truncated");
+
+  // Also test submitting the form directly with the 4,001-char open draft.
+  const form = findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true");
+  await form.props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  assert.equal(answerCalls.length, 0, "form submit must block 4,001-char comment without silent truncation");
+  const formErr = findOne(tree, (n) => n.props?.className === "ast-qerror");
+  assert.ok(formErr, "form error must be displayed when blocking oversized comment");
+  assert.match(String(formErr.props.children), /4,000/);
+
+  // Shortening to exact 4,000 chars (including emoji) clears the error and submits cleanly.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: exact4000 } });
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-error"] === "true"), null);
+  await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(answerCalls.length, 1);
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments[0].comment, exact4000);
+  host.cleanup();
+});
+
+test("markdown_review R3 fix 1: re-selecting the same passage preserves unsaved comment text; selecting a different passage clears it", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const source = "Monday totals\n\nFriday totals";
+  const textNode = { nodeType: 3, textContent: source };
+  const fakeContainer = {
+    textContent: source,
+    childNodes: [textNode],
+    contains: (node) => node === fakeContainer || node === textNode,
+  };
+  let activeQuote = "Friday totals";
+  let activeStart = source.indexOf("Friday totals");
+
+  globalThis.window = {
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => activeQuote,
+      getRangeAt: () => ({
+        startContainer: textNode,
+        startOffset: activeStart,
+        endContainer: textNode,
+        endOffset: activeStart + activeQuote.length,
+      }),
+      removeAllRanges: () => {},
+    }),
+  };
+
+  try {
+    const answerCalls = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => ({ id, status: "open", draft_answers: patch }),
+      answerQuestion: async (id, body) => {
+        answerCalls.push({ id, body });
+        return { status: "answered" };
+      },
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-r3-reselect",
+      status: "open",
+      title: "Re-select preservation",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-r3-1",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Review doc.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: { content: source, allow_edit: true, allow_comments: true },
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-r3-1",
+        context: { chatKey: "hq0:t-mdr-r3-1", threadId: "t-mdr-r3-1", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-r3-reselect").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+
+    // Select Friday totals and type an unsaved comment.
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Verify Friday numbers" } });
+    tree = render();
+
+    // Trigger selection capture again on the exact same passage.
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    assert.equal(
+      findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.value,
+      "Verify Friday numbers",
+      "re-selecting the same passage must preserve the unsaved comment text",
+    );
+
+    // Selecting a different passage clears the previous unsaved comment.
+    activeQuote = "Monday totals";
+    activeStart = source.indexOf("Monday totals");
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    assert.equal(
+      findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.value,
+      "",
+      "selecting a different passage should reset the comment composer input",
+    );
+
+    // Re-type on Monday totals, re-select Monday totals, and submit directly.
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Check Monday too" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(answerCalls.length, 1);
+    assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments.length, 1);
+    assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments[0].comment, "Check Monday too");
+    host.cleanup();
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R3 fix 2: formatted api/v1 on Friday never anchors inside an earlier link or image URL", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  // Formatted `**api**/v1` does not appear literally in raw markdown outside the earlier link URL.
+  const source = "[see reference](https://example.com/api/v1)\n\n![badge](https://img.example.com/api/v1.png)\n\nFriday **api**/v1";
+  const rendered = "see reference\n\n\n\nFriday api/v1";
+  const renderedApiStart = rendered.indexOf("Friday api/v1") + "Friday ".length;
+  const linkUrlApiStart = source.indexOf("https://example.com/api/v1") + "https://example.com/".length;
+  assert.equal(linkUrlApiStart, 36);
+
+  const textNode = { nodeType: 3, textContent: rendered };
+  const fakeContainer = {
+    textContent: rendered,
+    childNodes: [textNode],
+    contains: (node) => node === fakeContainer || node === textNode,
+  };
+  globalThis.window = {
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => "api/v1",
+      getRangeAt: () => ({
+        startContainer: textNode,
+        startOffset: renderedApiStart,
+        endContainer: textNode,
+        endOffset: renderedApiStart + "api/v1".length,
+      }),
+      removeAllRanges: () => {},
+    }),
+  };
+
+  try {
+    const savedDrafts = [];
+    const answerCalls = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async (id, body) => {
+        answerCalls.push({ id, body });
+        return { status: "answered" };
+      },
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-r3-url-anchor",
+      status: "open",
+      title: "Formatted api/v1 anchor test",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-r3-2",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Select Friday api/v1.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: { content: source, allow_edit: true, allow_comments: true },
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-r3-2",
+        context: { chatKey: "hq0:t-mdr-r3-2", threadId: "t-mdr-r3-2", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-r3-url-anchor").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Check endpoint" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const draftComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    assert.equal(draftComment.quote, "api/v1");
+    assert.equal(draftComment.start_offset, undefined, "PUT draft must never anchor inside hidden link/image URL");
+    assert.equal(draftComment.end_offset, undefined);
+    assert.match(draftComment.prefix, /Friday $/);
+
+    await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+    const postComment = answerCalls[0].body.answers.doc.markdown_review.comments[0];
+    assert.equal(postComment.start_offset, undefined, "POST answer must never anchor inside hidden link/image URL");
+    assert.equal(postComment.end_offset, undefined);
+    host.cleanup();
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R3 fix 3: preceding ```json fence and rendered code header do not shift Friday json anchor to Monday", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const source = "```json\n{\"env\": \"prod\"}\n```\n\nMonday uses json for config.\n\nFriday uses json for logs.";
+  const expectedStart = source.indexOf("Friday uses json") + "Friday uses ".length;
+  const expectedEnd = expectedStart + "json".length;
+
+  // Build a realistic DOM tree mirroring renderQuestionMarkdown's .qm-code-header chrome.
+  const langTextNode = { nodeType: 3, textContent: "json" };
+  const copyTextNode = { nodeType: 3, textContent: "Copy" };
+  const codeHeader = {
+    nodeType: 1,
+    className: "qm-code-header",
+    getAttribute: (name) => (name === "data-t3-pill-md-chrome" ? "true" : null),
+    childNodes: [
+      { nodeType: 1, className: "qm-code-lang", childNodes: [langTextNode] },
+      { nodeType: 1, className: "qm-code-copy", childNodes: [copyTextNode] },
+    ],
+  };
+  langTextNode.parentNode = codeHeader.childNodes[0];
+  codeHeader.childNodes[0].parentNode = codeHeader;
+  copyTextNode.parentNode = codeHeader.childNodes[1];
+  codeHeader.childNodes[1].parentNode = codeHeader;
+
+  const codeBodyTextNode = { nodeType: 3, textContent: "{\"env\": \"prod\"}" };
+  const codeBlock = {
+    nodeType: 1,
+    className: "qm-code-block",
+    childNodes: [
+      codeHeader,
+      { nodeType: 1, className: "", childNodes: [codeBodyTextNode] },
+    ],
+  };
+  codeHeader.parentNode = codeBlock;
+  codeBodyTextNode.parentNode = codeBlock.childNodes[1];
+  codeBlock.childNodes[1].parentNode = codeBlock;
+
+  const mondayTextNode = { nodeType: 3, textContent: "Monday uses json for config." };
+  const fridayTextNode = { nodeType: 3, textContent: "Friday uses json for logs." };
+  const fakeContainer = {
+    nodeType: 1,
+    textContent: "jsonCopy{\"env\": \"prod\"}Monday uses json for config.Friday uses json for logs.",
+    childNodes: [codeBlock, mondayTextNode, fridayTextNode],
+    contains: (node) => node === fakeContainer || node === fridayTextNode || node === mondayTextNode || node === codeBodyTextNode || node === langTextNode,
+  };
+  codeBlock.parentNode = fakeContainer;
+  mondayTextNode.parentNode = fakeContainer;
+  fridayTextNode.parentNode = fakeContainer;
+
+  const fridayJsonOffset = fridayTextNode.textContent.indexOf("json");
+  globalThis.window = {
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => "json",
+      getRangeAt: () => ({
+        startContainer: fridayTextNode,
+        startOffset: fridayJsonOffset,
+        endContainer: fridayTextNode,
+        endOffset: fridayJsonOffset + "json".length,
+      }),
+      removeAllRanges: () => {},
+    }),
+  };
+
+  try {
+    const savedDrafts = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-r3-fence-json",
+      status: "open",
+      title: "Code fence info-string anchor test",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-r3-3",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Select Friday json.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: { content: source, allow_edit: true, allow_comments: true },
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-r3-3",
+        context: { chatKey: "hq0:t-mdr-r3-3", threadId: "t-mdr-r3-3", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-r3-fence-json").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Use NDJSON on Friday" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const savedComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    assert.equal(savedComment.quote, "json");
+    assert.equal(savedComment.start_offset, expectedStart, "must anchor at Friday's json, not Monday's");
+    assert.equal(savedComment.end_offset, expectedEnd);
+    host.cleanup();
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R3 fix 4: valid pending comment alone enables Submit; oversized pending comment keeps Submit disabled", async () => {
+  const answerCalls = [];
+  const fakeClient = {
+    listQuestions: async () => [],
+    saveQuestionDraft: async (id, patch) => ({ id, status: "open", draft_answers: patch }),
+    answerQuestion: async (id, body) => {
+      answerCalls.push({ id, body });
+      return { status: "answered" };
+    },
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+  const question = {
+    id: "moq-mdr-r3-pending-submit",
+    status: "open",
+    title: "Pending comment enables submit",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-r3-4",
+    prompts: [
+      {
+        id: "doc",
+        prompt: "Review doc.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: { content: "# Plan\n\nShip Friday.", allow_edit: true, allow_comments: true },
+      },
+    ],
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-r3-4",
+      context: { chatKey: "hq0:t-mdr-r3-4", threadId: "t-mdr-r3-4", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [question],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-r3-pending-submit").props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  // Initially Submit is disabled (no saved comment, no edit, no overall note).
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit").props.disabled, true);
+
+  // Open general comment composer and type an oversized (4,001-char) comment -> Submit stays disabled.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-add-comment"] === "true").props.onClick();
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({
+    target: { value: "x".repeat(MAX_MARKDOWN_REVIEW_COMMENT_CHARS + 1) },
+  });
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit").props.disabled, true);
+
+  // Type a valid pending comment without clicking Save -> Submit must be enabled.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({
+    target: { value: "Move release to Monday" },
+  });
+  tree = render();
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit").props.disabled,
+    false,
+    "valid pending comment alone must enable Submit button",
+  );
+
+  // Submitting auto-commits and sends the pending comment.
+  await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(answerCalls.length, 1);
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments.length, 1);
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments[0].comment, "Move release to Monday");
+  host.cleanup();
+});
+
+test("markdown_review R3 fix 5: 4,001-char submission warning clears when comment is shortened or composer is cancelled", async () => {
+  const over4001 = "z".repeat(MAX_MARKDOWN_REVIEW_COMMENT_CHARS + 1);
+  const fakeClient = {
+    listQuestions: async () => [],
+    saveQuestionDraft: async (id, patch) => ({ id, status: "open", draft_answers: patch }),
+    answerQuestion: async () => ({ status: "answered" }),
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+  const question = {
+    id: "moq-mdr-r3-clear-err",
+    status: "open",
+    title: "Clear 4001 submission warning",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-r3-5",
+    prompts: [
+      {
+        id: "doc",
+        prompt: "Review doc.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: { content: "# Notes\n\nBody.", allow_edit: true, allow_comments: true },
+      },
+    ],
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-r3-5",
+      context: { chatKey: "hq0:t-mdr-r3-5", threadId: "t-mdr-r3-5", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [question],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-r3-clear-err").props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  // Case A: Trigger 4,001-char submission error, then shorten into valid range -> .ast-qerror clears.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-add-comment"] === "true").props.onClick();
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: over4001 } });
+  tree = render();
+  await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  assert.ok(findOne(tree, (n) => n.props?.className === "ast-qerror"), "submission warning should appear");
+
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Short valid comment" } });
+  tree = render();
+  assert.equal(
+    findOne(tree, (n) => n.props?.className === "ast-qerror"),
+    null,
+    "submission warning must clear when comment is shortened into valid range",
+  );
+
+  // Case B: Trigger 4,001-char submission error again, then cancel composer -> .ast-qerror clears.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: over4001 } });
+  tree = render();
+  await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  assert.ok(findOne(tree, (n) => n.props?.className === "ast-qerror"), "submission warning should appear again");
+
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-cancel"] === "true").props.onClick();
+  tree = render();
+  assert.equal(
+    findOne(tree, (n) => n.props?.className === "ast-qerror"),
+    null,
+    "submission warning must clear when comment composer is cancelled",
+  );
+  host.cleanup();
+});
+
+test("markdown_review R4 fix 1: image and link quoted titles containing '(' still mask destination URLs and omit unproven offsets", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+
+  const cases = [
+    {
+      name: "imageTitle",
+      source: '![badge](https://img.example.invalid/api/v1.png "Badge (preview")\n\nFriday **api**/v1',
+      rendered: "\n\nFriday api/v1",
+    },
+    {
+      name: "linkTitle",
+      source: '[link](https://example.invalid/api/v1 "Title (preview")\n\nFriday **api**/v1',
+      rendered: "link\n\nFriday api/v1",
+    },
+  ];
+
+  try {
+    for (const tc of cases) {
+      const renderedApiStart = tc.rendered.indexOf("Friday api/v1") + "Friday ".length;
+      const textNode = { nodeType: 3, textContent: tc.rendered };
+      const fakeContainer = {
+        textContent: tc.rendered,
+        childNodes: [textNode],
+        contains: (node) => node === fakeContainer || node === textNode,
+      };
+      globalThis.window = {
+        getSelection: () => ({
+          isCollapsed: false,
+          rangeCount: 1,
+          toString: () => "api/v1",
+          getRangeAt: () => ({
+            startContainer: textNode,
+            startOffset: renderedApiStart,
+            endContainer: textNode,
+            endOffset: renderedApiStart + "api/v1".length,
+          }),
+          removeAllRanges: () => {},
+        }),
+      };
+
+      const savedDrafts = [];
+      const answerCalls = [];
+      const fakeClient = {
+        listQuestions: async () => [],
+        saveQuestionDraft: async (id, patch) => {
+          savedDrafts.push({ id, patch });
+          return { id, status: "open", draft_answers: patch };
+        },
+        answerQuestion: async (id, body) => {
+          answerCalls.push({ id, body });
+          return { status: "answered" };
+        },
+        dismissQuestion: async () => ({ status: "dismissed" }),
+        openStream: () => () => {},
+        getToken: async () => "tok",
+        resetBackoff: () => {},
+      };
+      const question = {
+        id: `moq-mdr-r4-${tc.name}`,
+        status: "open",
+        title: `Quoted title paren ${tc.name}`,
+        project: "ThomasMcFarlane/t3-infinity",
+        thread_id: `t-mdr-r4-${tc.name}`,
+        prompts: [
+          {
+            id: "doc",
+            prompt: "Review doc.",
+            options: [],
+            allow_free_text: true,
+            markdown_review: { content: tc.source, allow_edit: true, allow_comments: true },
+          },
+        ],
+      };
+
+      const host = makeStatefulReact();
+      const render = () => {
+        host.reset();
+        const out = NativeBottomPill({
+          React: host.React,
+          jsx,
+          momentoOrigin: "https://momento.example.test",
+          apiClient: fakeClient,
+          widgetId: `native-pill-mdr-r4-${tc.name}`,
+          context: { chatKey: `hq0:t-mdr-r4-${tc.name}`, threadId: `t-mdr-r4-${tc.name}`, environmentId: "hq0", scope: "inbox" },
+          initialExpanded: true,
+          initialTab: "question",
+          initialQuestions: [question],
+          disableLiveUpdates: true,
+        });
+        host.flush();
+        return out;
+      };
+
+      let tree = render();
+      findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === question.id).props.onClick({ stopPropagation() {}, preventDefault() {} });
+      tree = render();
+      findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+      tree = render();
+      findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Friday note" } });
+      tree = render();
+      findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+      tree = render();
+      await new Promise((r) => setTimeout(r, 10));
+
+      const draftComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+      assert.equal(draftComment.quote, "api/v1", `${tc.name}: PUT quote`);
+      assert.equal(draftComment.start_offset, undefined, `${tc.name}: PUT must omit unproven start_offset inside URL`);
+      assert.equal(draftComment.end_offset, undefined, `${tc.name}: PUT must omit unproven end_offset inside URL`);
+      assert.match(draftComment.prefix, /Friday $/, `${tc.name}: PUT must preserve rendered prefix`);
+
+      await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+      const postComment = answerCalls[0].body.answers.doc.markdown_review.comments[0];
+      assert.equal(postComment.quote, "api/v1", `${tc.name}: POST quote`);
+      assert.equal(postComment.start_offset, undefined, `${tc.name}: POST must omit unproven start_offset inside URL`);
+      assert.equal(postComment.end_offset, undefined, `${tc.name}: POST must omit unproven end_offset inside URL`);
+      assert.match(postComment.prefix, /Friday $/, `${tc.name}: POST must preserve rendered prefix`);
+      host.cleanup();
+    }
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R4 fix 2: selecting Monday api/v1 then Friday **api**/v1 resets composer and omits Monday offsets", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const source = "Intro section.\n\nMonday api/v1 rollout.\n\nFriday **api**/v1 cutover.";
+  const rendered = "Intro section.\n\nMonday api/v1 rollout.\n\nFriday api/v1 cutover.";
+  const mondayStart = rendered.indexOf("Monday api/v1") + "Monday ".length;
+  const fridayStart = rendered.indexOf("Friday api/v1") + "Friday ".length;
+
+  const textNode = { nodeType: 3, textContent: rendered };
+  const fakeContainer = {
+    textContent: rendered,
+    childNodes: [textNode],
+    contains: (node) => node === fakeContainer || node === textNode,
+  };
+  let activeStart = mondayStart;
+  globalThis.window = {
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => "api/v1",
+      getRangeAt: () => ({
+        startContainer: textNode,
+        startOffset: activeStart,
+        endContainer: textNode,
+        endOffset: activeStart + "api/v1".length,
+      }),
+      removeAllRanges: () => {},
+    }),
+  };
+
+  try {
+    const savedDrafts = [];
+    const answerCalls = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async (id, body) => {
+        answerCalls.push({ id, body });
+        return { status: "answered" };
+      },
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-r4-mixed",
+      status: "open",
+      title: "Mixed plain and formatted api/v1",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-r4-mixed",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Review doc.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: { content: source, allow_edit: true, allow_comments: true },
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-r4-mixed",
+        context: { chatKey: "hq0:t-mdr-r4-mixed", threadId: "t-mdr-r4-mixed", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-r4-mixed").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+
+    // Select plain Monday api/v1 and type an unsaved note.
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Monday unsaved note" } });
+    tree = render();
+
+    // Now select formatted Friday **api**/v1 -> composer must reset because it is a distinct rendered selection.
+    activeStart = fridayStart;
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    assert.equal(
+      findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.value,
+      "",
+      "selecting Friday **api**/v1 after Monday api/v1 must reset composer input",
+    );
+
+    // Save Friday note and submit; neither PUT nor POST may reuse Monday's offsets.
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Friday cutover note" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const draftComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    assert.equal(draftComment.quote, "api/v1");
+    assert.equal(draftComment.comment, "Friday cutover note");
+    assert.equal(draftComment.start_offset, undefined, "PUT must not fall back to Monday offsets");
+    assert.equal(draftComment.end_offset, undefined, "PUT must not fall back to Monday offsets");
+    assert.match(draftComment.prefix, /Friday $/);
+    assert.match(draftComment.suffix, /^ cutover\./);
+
+    await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+    const postComment = answerCalls[0].body.answers.doc.markdown_review.comments[0];
+    assert.equal(postComment.start_offset, undefined, "POST must not fall back to Monday offsets");
+    assert.equal(postComment.end_offset, undefined, "POST must not fall back to Monday offsets");
+    assert.match(postComment.prefix, /Friday $/);
+    assert.match(postComment.suffix, /^ cutover\./);
+    host.cleanup();
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R4 fix 3: 4,001-char new or edited comment disables Next and Submit even with overall note or saved comment", async () => {
+  const over4001 = "x".repeat(MAX_MARKDOWN_REVIEW_COMMENT_CHARS + 1);
+  const exact4000 = "x".repeat(MAX_MARKDOWN_REVIEW_COMMENT_CHARS);
+  const fakeClient = {
+    listQuestions: async () => [],
+    saveQuestionDraft: async (id, patch) => ({ id, status: "open", draft_answers: patch }),
+    answerQuestion: async () => ({ status: "answered" }),
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+
+  // Multi-prompt question to verify BOTH Next (prompt 1) and Submit (single-prompt & final step).
+  const multiQuestion = {
+    id: "moq-mdr-r4-multi-4001",
+    status: "open",
+    title: "Multi-prompt 4001 gating",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-r4-4001",
+    prompts: [
+      {
+        id: "doc1",
+        prompt: "Review doc 1.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: { content: "# Doc 1\n\nBody 1.", allow_edit: true, allow_comments: true },
+      },
+      {
+        id: "doc2",
+        prompt: "Review doc 2.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: { content: "# Doc 2\n\nBody 2.", allow_edit: true, allow_comments: true },
+      },
+    ],
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-r4-4001",
+      context: { chatKey: "hq0:t-mdr-r4-4001", threadId: "t-mdr-r4-4001", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [multiQuestion],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-r4-multi-4001").props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  // Add an overall note on prompt 1 so prompt 1 already has valid draft content -> Next is enabled.
+  findOne(tree, (n) => n.type === "textarea" && String(n.props?.placeholder ?? "").includes("Overall review note")).props.onChange({ target: { value: "Overall note present" } });
+  tree = render();
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "next-step").props.disabled,
+    false,
+    "Next should be enabled with valid overall note",
+  );
+
+  // Type a 4,001-char new pending comment on prompt 1 -> Next must be disabled despite the overall note.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-add-comment"] === "true").props.onClick();
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: over4001 } });
+  tree = render();
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "next-step").props.disabled,
+    true,
+    "Next must be disabled when new pending comment exceeds 4,000 chars even with overall note",
+  );
+
+  // Shorten to 4,000 chars and save the comment -> Next re-enables.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: exact4000 } });
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+  tree = render();
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "next-step").props.disabled,
+    false,
+    "Next should re-enable once comment is valid and saved",
+  );
+
+  // Edit the saved comment to 4,001 chars -> Next must be disabled despite overall note + saved comment.
+  const editBtn = findOne(tree, (n) => Boolean(n.props?.["data-t3-pill-mdr-comment-edit"]));
+  const savedCommentId = editBtn.props["data-t3-pill-mdr-comment-edit"];
+  editBtn.props.onClick();
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-edit-input"] === savedCommentId).props.onChange({ target: { value: over4001 } });
+  tree = render();
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "next-step").props.disabled,
+    true,
+    "Next must be disabled when edited comment exceeds 4,000 chars even with overall note and saved comment",
+  );
+
+  // Restore edited comment to valid text and advance to prompt 2.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-edit-input"] === savedCommentId).props.onChange({ target: { value: "Valid edited comment" } });
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-edit-save"] === savedCommentId).props.onClick();
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "next-step").props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  // On prompt 2 (last step), add an overall note -> Submit is enabled.
+  findOne(tree, (n) => n.type === "textarea" && String(n.props?.placeholder ?? "").includes("Overall review note")).props.onChange({ target: { value: "Prompt 2 note" } });
+  tree = render();
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit").props.disabled,
+    false,
+    "Submit should be enabled when both prompts have valid content",
+  );
+
+  // Type a 4,001-char new comment on prompt 2 -> Submit must be disabled despite overall note.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-add-comment"] === "true").props.onClick();
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: over4001 } });
+  tree = render();
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit").props.disabled,
+    true,
+    "Submit must be disabled when new pending comment exceeds 4,000 chars even with overall note",
+  );
+
+  // Save a valid comment on prompt 2, then edit it to 4,001 chars -> Submit must be disabled.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Prompt 2 saved" } });
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+  tree = render();
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit").props.disabled,
+    false,
+    "Submit should re-enable after saving valid comment",
+  );
+
+  const editBtn2 = findOne(tree, (n) => Boolean(n.props?.["data-t3-pill-mdr-comment-edit"]));
+  const savedCommentId2 = editBtn2.props["data-t3-pill-mdr-comment-edit"];
+  editBtn2.props.onClick();
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-edit-input"] === savedCommentId2).props.onChange({ target: { value: over4001 } });
+  tree = render();
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit").props.disabled,
+    true,
+    "Submit must be disabled when edited comment exceeds 4,000 chars even with overall note and saved comment",
+  );
+  host.cleanup();
+});
+
+test("mo-c00mpg R2-1: automatic/project scope with thread context fetches unfiltered questions so project:null lineage approvals surface", async () => {
+  const host = makeStatefulReact();
+  const listQuestionsCalls = [];
+  const orchId = "mcp:launch:borderbreak-orch";
+  const childId = "thread:delegated-task:bb-worker";
+  const nullProjectApproval = {
+    id: "moq-broker-appr-1",
+    title: "Allow pod memory raise",
+    status: "open",
+    project: null,
+    approval: {
+      title: "Allow pod memory raise",
+      action: "resource_raise",
+      subject: {
+        thread: childId,
+        lineage: [`hq0:${orchId}`],
+      },
+    },
+  };
+  const unrelatedNullProjectApproval = {
+    id: "moq-other-broker-appr",
+    title: "Unrelated approval",
+    status: "open",
+    project: null,
+    approval: {
+      title: "Unrelated approval",
+      action: "resource_raise",
+      subject: {
+        thread: "thread:delegated-task:other-worker",
+        lineage: ["hq0:mcp:launch:other-orch"],
+      },
+    },
+  };
+  const allServerQuestions = [nullProjectApproval, unrelatedNullProjectApproval];
+
+  const fakeClient = {
+    async listQuestions(params = {}) {
+      listQuestionsCalls.push(params);
+      // Simulate real Momento API behavior: passing a `project` filter drops `project: null` rows!
+      if (params.project) {
+        return allServerQuestions.filter((q) => q.project === params.project);
+      }
+      return allServerQuestions;
+    },
+    async loadPinnedFeedData() {
+      return {
+        project: "PsychoZone/Borderbreak",
+        hasCompleteCounts: true,
+        scopedItems: [],
+        activeTasks: [],
+        waitingTasks: [],
+        treeThreadKeys: [],
+        activeTreeIssueIds: [],
+      };
+    },
+    startLiveUpdates() { return () => {}; },
+  };
+
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: {
+        scope: "project",
+        projectKey: "PsychoZone/Borderbreak",
+        chatKey: `hq0:${orchId}`,
+        threadId: orchId,
+        environmentId: "hq0",
+      },
+      initialExpanded: true,
+      initialTab: "approvals",
+      disableLiveUpdates: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  let tree = render();
+  await new Promise((r) => setTimeout(r, 10));
+  tree = render();
+
+  assert.ok(listQuestionsCalls.length >= 1, "listQuestions must be called");
+  assert.equal(listQuestionsCalls[0].project, null, "project scope with thread context must omit server-side project filter so project:null approvals reach lineage matching");
+
+  const approvalRow = findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-broker-appr-1");
+  assert.ok(approvalRow, "project:null approval matching approval.subject.lineage must surface in automatic/project scope");
+  const unrelatedRow = findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-other-broker-appr");
+  assert.equal(unrelatedRow, null, "unrelated project:null approval must stay filtered out");
+
+  host.cleanup();
+});
+
+test("mo-c00mpg R2-4b: updating thread-chain keys causes subsequent refreshes to use the latest keys", async () => {
+  const host = makeStatefulReact();
+  const pinnedFeedCalls = [];
+  let triggerLiveRefresh = null;
+
+  const fakeClient = {
+    async listQuestionsForThread() { return []; },
+    async listQuestions() { return []; },
+    async loadPinnedFeedData(params) {
+      pinnedFeedCalls.push(params);
+      return {
+        project: "Org/Repo",
+        hasCompleteCounts: true,
+        scopedItems: [],
+        activeTasks: [],
+        waitingTasks: [],
+        treeThreadKeys: [],
+        activeTreeIssueIds: [],
+      };
+    },
+    startLiveUpdates({ onRefresh }) {
+      triggerLiveRefresh = onRefresh;
+      return () => {};
+    },
+  };
+
+  let currentContext = {
+    scope: "thread",
+    projectKey: "Org/Repo",
+    chatKey: "hq0:mcp:launch:root",
+    threadId: "mcp:launch:root",
+    environmentId: "hq0",
+    threadChainKeys: ["hq0:child-1"],
+  };
+
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: currentContext,
+      disableLiveUpdates: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  render();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(pinnedFeedCalls.length, 1);
+  assert.deepEqual(pinnedFeedCalls[0].subtaskThreadKeys, ["hq0:child-1"]);
+
+  // Update context with newly discovered sibling/descendant/ancestor keys
+  currentContext = {
+    ...currentContext,
+    threadChainKeys: ["hq0:child-1", "hq0:child-2"],
+    ancestorThreadKeys: ["hq0:grandparent-0"],
+    siblingThreadKeys: ["hq0:sibling-3"],
+  };
+  render();
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Trigger a live refresh and verify it carries the updated thread-chain keys (not stale ["hq0:child-1"])
+  assert.equal(typeof triggerLiveRefresh, "function");
+  triggerLiveRefresh();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const latestCall = pinnedFeedCalls[pinnedFeedCalls.length - 1];
+  assert.deepEqual(
+    [...latestCall.subtaskThreadKeys].sort(),
+    ["hq0:child-1", "hq0:child-2", "hq0:grandparent-0", "hq0:sibling-3"],
+  );
+  host.cleanup();
+});
+
+test("markdown_review R5 fix: selecting formatted Friday **api**/v1 never maps to later Sunday or Monday plain api/v1", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+
+  const cases = [
+    {
+      name: "triple-monday-friday-sunday",
+      source: "Monday api/v1 is deferred.\n\nFriday **api**/v1 is scheduled.\n\nSunday api/v1 is cancelled.",
+      rendered: "Monday api/v1 is deferred.Friday api/v1 is scheduled.Sunday api/v1 is cancelled.",
+      expectedSuffix: /^ is scheduled\./,
+      forbiddenContext: /Sunday/,
+    },
+    {
+      name: "reversed-friday-monday",
+      source: "Friday **api**/v1 is scheduled.\n\nMonday api/v1 is deferred.",
+      rendered: "Friday api/v1 is scheduled.Monday api/v1 is deferred.",
+      expectedSuffix: /^ is scheduled\./,
+      forbiddenContext: /Monday/,
+    },
+  ];
+
+  try {
+    for (const tc of cases) {
+      const fridayStart = tc.rendered.indexOf("Friday api/v1") + "Friday ".length;
+      const textNode = { nodeType: 3, textContent: tc.rendered };
+      const fakeContainer = {
+        textContent: tc.rendered,
+        childNodes: [textNode],
+        contains: (node) => node === fakeContainer || node === textNode,
+      };
+      globalThis.window = {
+        getSelection: () => ({
+          isCollapsed: false,
+          rangeCount: 1,
+          toString: () => "api/v1",
+          getRangeAt: () => ({
+            startContainer: textNode,
+            startOffset: fridayStart,
+            endContainer: textNode,
+            endOffset: fridayStart + "api/v1".length,
+          }),
+          removeAllRanges: () => {},
+        }),
+      };
+
+      const savedDrafts = [];
+      const answerCalls = [];
+      const fakeClient = {
+        listQuestions: async () => [],
+        saveQuestionDraft: async (id, patch) => {
+          savedDrafts.push({ id, patch });
+          return { id, status: "open", draft_answers: patch };
+        },
+        answerQuestion: async (id, body) => {
+          answerCalls.push({ id, body });
+          return { status: "answered" };
+        },
+        dismissQuestion: async () => ({ status: "dismissed" }),
+        openStream: () => () => {},
+        getToken: async () => "tok",
+        resetBackoff: () => {},
+      };
+      const question = {
+        id: `moq-mdr-r5-${tc.name}`,
+        status: "open",
+        title: `R5 selection anchor ${tc.name}`,
+        project: "ThomasMcFarlane/t3-infinity",
+        thread_id: `t-mdr-r5-${tc.name}`,
+        prompts: [
+          {
+            id: "doc",
+            prompt: "Review doc.",
+            options: [],
+            allow_free_text: true,
+            markdown_review: { content: tc.source, allow_edit: true, allow_comments: true },
+          },
+        ],
+      };
+
+      const host = makeStatefulReact();
+      const render = () => {
+        host.reset();
+        const out = NativeBottomPill({
+          React: host.React,
+          jsx,
+          momentoOrigin: "https://momento.example.test",
+          apiClient: fakeClient,
+          widgetId: `native-pill-mdr-r5-${tc.name}`,
+          context: { chatKey: `hq0:t-mdr-r5-${tc.name}`, threadId: `t-mdr-r5-${tc.name}`, environmentId: "hq0", scope: "inbox" },
+          initialExpanded: true,
+          initialTab: "question",
+          initialQuestions: [question],
+          disableLiveUpdates: true,
+        });
+        host.flush();
+        return out;
+      };
+
+      let tree = render();
+      findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === question.id).props.onClick({ stopPropagation() {}, preventDefault() {} });
+      tree = render();
+      findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+      tree = render();
+      findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Friday note" } });
+      tree = render();
+      findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+      tree = render();
+      await new Promise((r) => setTimeout(r, 10));
+
+      const draftComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+      assert.equal(draftComment.quote, "api/v1", `${tc.name}: PUT quote`);
+      assert.equal(draftComment.start_offset, undefined, `${tc.name}: PUT must omit unproven start_offset`);
+      assert.equal(draftComment.end_offset, undefined, `${tc.name}: PUT must omit unproven end_offset`);
+      assert.match(draftComment.prefix, /Friday $/, `${tc.name}: PUT must preserve Friday rendered prefix`);
+      assert.doesNotMatch(draftComment.prefix, tc.forbiddenContext, `${tc.name}: PUT prefix must not end in later plain occurrence`);
+      assert.match(draftComment.suffix, tc.expectedSuffix, `${tc.name}: PUT must preserve Friday rendered suffix`);
+
+      await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+      const postComment = answerCalls[0].body.answers.doc.markdown_review.comments[0];
+      assert.equal(postComment.quote, "api/v1", `${tc.name}: POST quote`);
+      assert.equal(postComment.start_offset, undefined, `${tc.name}: POST must omit unproven start_offset`);
+      assert.equal(postComment.end_offset, undefined, `${tc.name}: POST must omit unproven end_offset`);
+      assert.match(postComment.prefix, /Friday $/, `${tc.name}: POST must preserve Friday rendered prefix`);
+      assert.doesNotMatch(postComment.prefix, tc.forbiddenContext, `${tc.name}: POST prefix must not end in later plain occurrence`);
+      assert.match(postComment.suffix, tc.expectedSuffix, `${tc.name}: POST must preserve Friday rendered suffix`);
+      host.cleanup();
+    }
+
+    // Also verify selecting plain Sunday api/v1 after formatted Friday **api**/v1 still anchors to Sunday's exact raw offset.
+    const tripleSource = "Monday api/v1 is deferred.\n\nFriday **api**/v1 is scheduled.\n\nSunday api/v1 is cancelled.";
+    const tripleRendered = "Monday api/v1 is deferred.Friday api/v1 is scheduled.Sunday api/v1 is cancelled.";
+    const sundayRenderedStart = tripleRendered.indexOf("Sunday api/v1") + "Sunday ".length;
+    const expectedSundayRawStart = tripleSource.indexOf("Sunday api/v1") + "Sunday ".length;
+    const textNode = { nodeType: 3, textContent: tripleRendered };
+    const fakeContainer = {
+      textContent: tripleRendered,
+      childNodes: [textNode],
+      contains: (node) => node === fakeContainer || node === textNode,
+    };
+    globalThis.window = {
+      getSelection: () => ({
+        isCollapsed: false,
+        rangeCount: 1,
+        toString: () => "api/v1",
+        getRangeAt: () => ({
+          startContainer: textNode,
+          startOffset: sundayRenderedStart,
+          endContainer: textNode,
+          endOffset: sundayRenderedStart + "api/v1".length,
+        }),
+        removeAllRanges: () => {},
+      }),
+    };
+    const savedDrafts = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-r5-sunday-exact",
+      status: "open",
+      title: "R5 Sunday exact anchor",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-r5-sunday",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Review doc.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: { content: tripleSource, allow_edit: true, allow_comments: true },
+        },
+      ],
+    };
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-r5-sunday",
+        context: { chatKey: "hq0:t-mdr-r5-sunday", threadId: "t-mdr-r5-sunday", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === question.id).props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Sunday note" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const sundayComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    assert.equal(sundayComment.start_offset, expectedSundayRawStart, "plain Sunday api/v1 after formatted Friday must still anchor to Sunday's raw offset");
+    assert.equal(sundayComment.end_offset, expectedSundayRawStart + "api/v1".length);
+    assert.match(sundayComment.prefix, /Sunday $/);
+    assert.match(sundayComment.suffix, /^ is cancelled\./);
+    host.cleanup();
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R6 fix 1: long repeated checklist with formatted Friday **api**/v1 never maps to Sunday raw offsets", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+
+  const source = [
+    "Monday api/v1 is deferred.",
+    "",
+    "### Friday",
+    "",
+    "Before the release starts, verify the migration plan, review the deployment checklist with the on-call engineer, and confirm that the previous version remains available for a rollback.",
+    "",
+    "Check **api**/v1 before deployment.",
+    "",
+    "After the release, compare request latency against the baseline, confirm that the error rate is acceptable and record the result in the release log before leaving the maintenance window.",
+    "",
+    "### Sunday",
+    "",
+    "Before the release starts, verify the migration plan, review the deployment checklist with the on-call engineer, and confirm that the previous version remains available for a rollback.",
+    "",
+    "Check api/v1 before deployment.",
+    "",
+    "After the release, compare request latency against the baseline, confirm that the error rate is acceptable and record the result in the release log before leaving the maintenance window.",
+  ].join("\n");
+  const rendered = [
+    "Monday api/v1 is deferred.",
+    "Friday",
+    "Before the release starts, verify the migration plan, review the deployment checklist with the on-call engineer, and confirm that the previous version remains available for a rollback.",
+    "Check api/v1 before deployment.",
+    "After the release, compare request latency against the baseline, confirm that the error rate is acceptable and record the result in the release log before leaving the maintenance window.",
+    "Sunday",
+    "Before the release starts, verify the migration plan, review the deployment checklist with the on-call engineer, and confirm that the previous version remains available for a rollback.",
+    "Check api/v1 before deployment.",
+    "After the release, compare request latency against the baseline, confirm that the error rate is acceptable and record the result in the release log before leaving the maintenance window.",
+  ].join("");
+
+  const mondayRenderedStart = rendered.indexOf("Monday api/v1") + "Monday ".length;
+  const fridayRenderedStart = rendered.indexOf("Check api/v1") + "Check ".length;
+  const sundayRenderedStart = rendered.lastIndexOf("Check api/v1") + "Check ".length;
+  const expectedMondayRawStart = source.indexOf("Monday api/v1") + "Monday ".length;
+  const expectedSundayRawStart = source.indexOf("Check api/v1") + "Check ".length;
+  assert.equal(expectedSundayRawStart, 655, "fixture should match R6 Sunday raw offset 655");
+
+  const runSelectionCase = async (caseName, renderedOffset, noteText) => {
+    const textNode = { nodeType: 3, textContent: rendered };
+    const fakeContainer = {
+      textContent: rendered,
+      childNodes: [textNode],
+      contains: (node) => node === fakeContainer || node === textNode,
+    };
+    globalThis.window = {
+      getSelection: () => ({
+        isCollapsed: false,
+        rangeCount: 1,
+        toString: () => "api/v1",
+        getRangeAt: () => ({
+          startContainer: textNode,
+          startOffset: renderedOffset,
+          endContainer: textNode,
+          endOffset: renderedOffset + "api/v1".length,
+        }),
+        removeAllRanges: () => {},
+      }),
+    };
+    const savedDrafts = [];
+    const answerCalls = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async (id, body) => {
+        answerCalls.push({ id, body });
+        return { status: "answered" };
+      },
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: `moq-mdr-r6-repeat-${caseName}`,
+      status: "open",
+      title: `R6 repeated checklist ${caseName}`,
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: `t-mdr-r6-repeat-${caseName}`,
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Review checklist.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: { content: source, allow_edit: true, allow_comments: true },
+        },
+      ],
+    };
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: `native-pill-mdr-r6-repeat-${caseName}`,
+        context: {
+          chatKey: `hq0:t-mdr-r6-repeat-${caseName}`,
+          threadId: `t-mdr-r6-repeat-${caseName}`,
+          environmentId: "hq0",
+          scope: "inbox",
+        },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === question.id).props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: noteText } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+    await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+    const putComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    const postComment = answerCalls[0].body.answers.doc.markdown_review.comments[0];
+    host.cleanup();
+    return { putComment, postComment };
+  };
+
+  try {
+    // 1. Formatted Friday **api**/v1 inside long repeated checklist must omit offsets and keep rendered context on both PUT and POST.
+    const friday = await runSelectionCase("friday", fridayRenderedStart, "Review this Friday occurrence");
+    for (const [label, comment] of [["PUT", friday.putComment], ["POST", friday.postComment]]) {
+      assert.equal(comment.quote, "api/v1", `Friday ${label} quote`);
+      assert.equal(comment.start_offset, undefined, `Friday ${label} must omit unproven start_offset`);
+      assert.equal(comment.end_offset, undefined, `Friday ${label} must omit unproven end_offset`);
+      assert.equal(
+        comment.prefix,
+        rendered.slice(fridayRenderedStart - 120, fridayRenderedStart),
+        `Friday ${label} must retain Friday rendered prefix (not Sunday raw prefix with newlines)`,
+      );
+      assert.equal(
+        comment.suffix,
+        rendered.slice(fridayRenderedStart + "api/v1".length, fridayRenderedStart + "api/v1".length + 120),
+        `Friday ${label} must retain Friday rendered suffix`,
+      );
+    }
+
+    // 2. Plain Sunday api/v1 in the same repeated checklist still anchors to Sunday's raw [655, 661).
+    const sunday = await runSelectionCase("sunday", sundayRenderedStart, "Review this Sunday occurrence");
+    assert.equal(sunday.putComment.start_offset, expectedSundayRawStart, "Sunday PUT start_offset");
+    assert.equal(sunday.putComment.end_offset, expectedSundayRawStart + "api/v1".length, "Sunday PUT end_offset");
+    assert.equal(sunday.postComment.start_offset, expectedSundayRawStart, "Sunday POST start_offset");
+    assert.equal(sunday.postComment.end_offset, expectedSundayRawStart + "api/v1".length, "Sunday POST end_offset");
+
+    // 3. Plain Monday api/v1 still anchors to Monday's raw [7, 13).
+    const monday = await runSelectionCase("monday", mondayRenderedStart, "Review this Monday occurrence");
+    assert.equal(monday.putComment.start_offset, expectedMondayRawStart, "Monday PUT start_offset");
+    assert.equal(monday.putComment.end_offset, expectedMondayRawStart + "api/v1".length, "Monday PUT end_offset");
+    assert.equal(monday.postComment.start_offset, expectedMondayRawStart, "Monday POST start_offset");
+    assert.equal(monday.postComment.end_offset, expectedMondayRawStart + "api/v1".length, "Monday POST end_offset");
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R6 fix 2: selecting second overlapping api/api in Friday api/api/api anchors to [11, 18)", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const source = "Friday api/api/api is scheduled.";
+  const rendered = source;
+
+  const runOverlapCase = async (caseName, startOffset) => {
+    const textNode = { nodeType: 3, textContent: rendered };
+    const fakeContainer = {
+      textContent: rendered,
+      childNodes: [textNode],
+      contains: (node) => node === fakeContainer || node === textNode,
+    };
+    globalThis.window = {
+      getSelection: () => ({
+        isCollapsed: false,
+        rangeCount: 1,
+        toString: () => "api/api",
+        getRangeAt: () => ({
+          startContainer: textNode,
+          startOffset,
+          endContainer: textNode,
+          endOffset: startOffset + "api/api".length,
+        }),
+        removeAllRanges: () => {},
+      }),
+    };
+    const savedDrafts = [];
+    const answerCalls = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async (id, body) => {
+        answerCalls.push({ id, body });
+        return { status: "answered" };
+      },
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: `moq-mdr-r6-overlap-${caseName}`,
+      status: "open",
+      title: `R6 overlap ${caseName}`,
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: `t-mdr-r6-overlap-${caseName}`,
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Review overlap.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: { content: source, allow_edit: true, allow_comments: true },
+        },
+      ],
+    };
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: `native-pill-mdr-r6-overlap-${caseName}`,
+        context: {
+          chatKey: `hq0:t-mdr-r6-overlap-${caseName}`,
+          threadId: `t-mdr-r6-overlap-${caseName}`,
+          environmentId: "hq0",
+          scope: "inbox",
+        },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === question.id).props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Review this Friday occurrence" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+    await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+    const putComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    const postComment = answerCalls[0].body.answers.doc.markdown_review.comments[0];
+    host.cleanup();
+    return { putComment, postComment };
+  };
+
+  try {
+    // Second overlapping occurrence: [11, 18) with prefix "Friday api/" and suffix " is scheduled."
+    const second = await runOverlapCase("second", 11);
+    for (const [label, comment] of [["PUT", second.putComment], ["POST", second.postComment]]) {
+      assert.equal(comment.quote, "api/api", `second ${label} quote`);
+      assert.equal(comment.start_offset, 11, `second ${label} start_offset must be 11`);
+      assert.equal(comment.end_offset, 18, `second ${label} end_offset must be 18`);
+      assert.equal(comment.prefix, "Friday api/", `second ${label} prefix`);
+      assert.equal(comment.suffix, " is scheduled.", `second ${label} suffix`);
+    }
+
+    // First overlapping occurrence: [7, 14) with prefix "Friday " and suffix "/api is scheduled."
+    const first = await runOverlapCase("first", 7);
+    for (const [label, comment] of [["PUT", first.putComment], ["POST", first.postComment]]) {
+      assert.equal(comment.quote, "api/api", `first ${label} quote`);
+      assert.equal(comment.start_offset, 7, `first ${label} start_offset must be 7`);
+      assert.equal(comment.end_offset, 14, `first ${label} end_offset must be 14`);
+      assert.equal(comment.prefix, "Friday ", `first ${label} prefix`);
+      assert.equal(comment.suffix, "/api is scheduled.", `first ${label} suffix`);
+    }
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
   }
 });
 
@@ -9874,175 +12844,3 @@ test("mo-eij00q R4: conflicting envs, HTTPS thread links, foreign descendants, a
   hostDelegated.cleanup();
 });
 
-test("mo-c00mpg R2-1: automatic/project scope with thread context fetches unfiltered questions so project:null lineage approvals surface", async () => {
-  const host = makeStatefulReact();
-  const listQuestionsCalls = [];
-  const orchId = "mcp:launch:borderbreak-orch";
-  const childId = "thread:delegated-task:bb-worker";
-  const nullProjectApproval = {
-    id: "moq-broker-appr-1",
-    title: "Allow pod memory raise",
-    status: "open",
-    project: null,
-    approval: {
-      title: "Allow pod memory raise",
-      action: "resource_raise",
-      subject: {
-        thread: childId,
-        lineage: [`hq0:${orchId}`],
-      },
-    },
-  };
-  const unrelatedNullProjectApproval = {
-    id: "moq-other-broker-appr",
-    title: "Unrelated approval",
-    status: "open",
-    project: null,
-    approval: {
-      title: "Unrelated approval",
-      action: "resource_raise",
-      subject: {
-        thread: "thread:delegated-task:other-worker",
-        lineage: ["hq0:mcp:launch:other-orch"],
-      },
-    },
-  };
-  const allServerQuestions = [nullProjectApproval, unrelatedNullProjectApproval];
-
-  const fakeClient = {
-    async listQuestions(params = {}) {
-      listQuestionsCalls.push(params);
-      // Simulate real Momento API behavior: passing a `project` filter drops `project: null` rows!
-      if (params.project) {
-        return allServerQuestions.filter((q) => q.project === params.project);
-      }
-      return allServerQuestions;
-    },
-    async loadPinnedFeedData() {
-      return {
-        project: "PsychoZone/Borderbreak",
-        hasCompleteCounts: true,
-        scopedItems: [],
-        activeTasks: [],
-        waitingTasks: [],
-        treeThreadKeys: [],
-        activeTreeIssueIds: [],
-      };
-    },
-    startLiveUpdates() { return () => {}; },
-  };
-
-  const render = () => {
-    host.reset();
-    const tree = NativeBottomPill({
-      React: host.React,
-      jsx,
-      momentoOrigin: "https://momento.dynacom.dev",
-      apiClient: fakeClient,
-      context: {
-        scope: "project",
-        projectKey: "PsychoZone/Borderbreak",
-        chatKey: `hq0:${orchId}`,
-        threadId: orchId,
-        environmentId: "hq0",
-      },
-      initialExpanded: true,
-      initialTab: "approvals",
-      disableLiveUpdates: false,
-    });
-    host.flush();
-    return tree;
-  };
-
-  let tree = render();
-  await new Promise((r) => setTimeout(r, 10));
-  tree = render();
-
-  assert.ok(listQuestionsCalls.length >= 1, "listQuestions must be called");
-  assert.equal(listQuestionsCalls[0].project, null, "project scope with thread context must omit server-side project filter so project:null approvals reach lineage matching");
-
-  const approvalRow = findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-broker-appr-1");
-  assert.ok(approvalRow, "project:null approval matching approval.subject.lineage must surface in automatic/project scope");
-  const unrelatedRow = findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-other-broker-appr");
-  assert.equal(unrelatedRow, null, "unrelated project:null approval must stay filtered out");
-
-  host.cleanup();
-});
-
-test("mo-c00mpg R2-4b: updating thread-chain keys causes subsequent refreshes to use the latest keys", async () => {
-  const host = makeStatefulReact();
-  const pinnedFeedCalls = [];
-  let triggerLiveRefresh = null;
-
-  const fakeClient = {
-    async listQuestionsForThread() { return []; },
-    async listQuestions() { return []; },
-    async loadPinnedFeedData(params) {
-      pinnedFeedCalls.push(params);
-      return {
-        project: "Org/Repo",
-        hasCompleteCounts: true,
-        scopedItems: [],
-        activeTasks: [],
-        waitingTasks: [],
-        treeThreadKeys: [],
-        activeTreeIssueIds: [],
-      };
-    },
-    startLiveUpdates({ onRefresh }) {
-      triggerLiveRefresh = onRefresh;
-      return () => {};
-    },
-  };
-
-  let currentContext = {
-    scope: "thread",
-    projectKey: "Org/Repo",
-    chatKey: "hq0:mcp:launch:root",
-    threadId: "mcp:launch:root",
-    environmentId: "hq0",
-    threadChainKeys: ["hq0:child-1"],
-  };
-
-  const render = () => {
-    host.reset();
-    const tree = NativeBottomPill({
-      React: host.React,
-      jsx,
-      momentoOrigin: "https://momento.dynacom.dev",
-      apiClient: fakeClient,
-      context: currentContext,
-      disableLiveUpdates: false,
-    });
-    host.flush();
-    return tree;
-  };
-
-  render();
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(pinnedFeedCalls.length, 1);
-  assert.deepEqual(pinnedFeedCalls[0].subtaskThreadKeys, ["hq0:child-1"]);
-
-  // Update context with newly discovered sibling/descendant/ancestor keys
-  currentContext = {
-    ...currentContext,
-    threadChainKeys: ["hq0:child-1", "hq0:child-2"],
-    ancestorThreadKeys: ["hq0:grandparent-0"],
-    siblingThreadKeys: ["hq0:sibling-3"],
-  };
-  render();
-  await new Promise((r) => setTimeout(r, 10));
-
-  // Trigger a live refresh and verify it carries the updated thread-chain keys (not stale ["hq0:child-1"])
-  assert.equal(typeof triggerLiveRefresh, "function");
-  triggerLiveRefresh();
-  await new Promise((r) => setTimeout(r, 10));
-
-  const latestCall = pinnedFeedCalls[pinnedFeedCalls.length - 1];
-  assert.deepEqual(
-    [...latestCall.subtaskThreadKeys].sort(),
-    ["hq0:child-1", "hq0:child-2", "hq0:grandparent-0", "hq0:sibling-3"],
-  );
-
-  host.cleanup();
-});

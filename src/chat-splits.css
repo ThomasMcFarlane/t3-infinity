@@ -527,6 +527,11 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 .t3-thread-drag > * {
   min-width: 0;
 }
+.t3-thread-drag > [data-thread-item] {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+}
 .t3-thread-drag-host {
   min-width: 0;
   overflow-x: clip;
@@ -971,14 +976,14 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   font-size: 0;
   line-height: 0;
 }
-.t3-compact-row .group\/sidebar-status-slot > :first-child > span,
+.t3-compact-row .group\/sidebar-status-slot > :first-child > span:not(.t3-attention-icons),
 .t3-compact-row .group\/sidebar-status-slot > :first-child > button {
   gap: 0;
   font-size: 0;
   line-height: 0;
 }
-.t3-compact-row .group\/sidebar-status-slot > :first-child > span > span:not(.rounded-full),
-.t3-compact-row .group\/sidebar-status-slot > :first-child > button > span:not(.rounded-full) {
+.t3-compact-row .group\/sidebar-status-slot > :first-child > span > span:not(.rounded-full):not(.t3-attention-icon):not(.t3-attention-icons),
+.t3-compact-row .group\/sidebar-status-slot > :first-child > button > span:not(.rounded-full):not(.t3-attention-icon):not(.t3-attention-icons) {
   display: none;
 }
 .t3-compact-row .group\/sidebar-status-slot > :first-child svg {
@@ -1043,12 +1048,12 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   font-size: 0 !important;
   line-height: 0 !important;
 }
-.t3-orchestrator-child .group\/sidebar-status-slot > :first-child > span,
+.t3-orchestrator-child .group\/sidebar-status-slot > :first-child > span:not(.t3-attention-icons),
 .t3-orchestrator-child .group\/sidebar-status-slot > :first-child > button,
-.t3-orchestrator-child [data-t3-native-status-slot="true"] > :first-child > span,
+.t3-orchestrator-child [data-t3-native-status-slot="true"] > :first-child > span:not(.t3-attention-icons),
 .t3-orchestrator-child [data-t3-native-status-slot="true"] > :first-child > button,
-[data-t3-icon-only-status="true"] .group\/sidebar-status-slot > :first-child > span,
-[data-t3-icon-only-status="true"] [data-t3-native-status-slot="true"] > :first-child > span,
+[data-t3-icon-only-status="true"] .group\/sidebar-status-slot > :first-child > span:not(.t3-attention-icons),
+[data-t3-icon-only-status="true"] [data-t3-native-status-slot="true"] > :first-child > span:not(.t3-attention-icons),
 .t3-orchestrator-child .group\/sidebar-status-slot [data-status-pill],
 .t3-orchestrator-child [data-t3-status-pill="true"] {
   gap: 0;
@@ -1068,13 +1073,6 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   font-size: 0 !important;
   line-height: 0 !important;
 }
-/* When orchestratorChildRow or orchestratorParentRow renders stacked attention icons outside the inner row, hide duplicate native status icons/labels in both card and slim layouts. */
-.t3-orchestrator-child[data-t3-attention-kind] .group\/sidebar-status-slot > :first-child,
-.t3-orchestrator-child[data-t3-attention-kind] [data-t3-native-status-slot="true"] > :first-child,
-.t3-orchestrator-row[data-t3-attention-kind="both"] .group\/sidebar-status-slot > :first-child,
-.t3-orchestrator-row[data-t3-attention-kind="both"] [data-t3-native-status-slot="true"] > :first-child {
-  display: none !important;
-}
 .t3-orchestrator-child .group\/sidebar-status-slot > :first-child svg,
 .t3-orchestrator-child [data-t3-native-status-slot="true"] > :first-child svg,
 .t3-orchestrator-child .t3-attention-icons svg,
@@ -1084,34 +1082,20 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   height: 14px;
   flex-shrink: 0;
 }
-/* Stacked attention icons (amber approval shield + blue question icon side-by-side). */
+/* Dual attention icons rendered inside the native status slot (exact native shield + question icons side-by-side). */
 .t3-attention-icons {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   flex-shrink: 0;
   min-width: 0;
-}
-.t3-orchestrator-child > .t3-attention-icons,
-.t3-orchestrator-child .t3-thread-drag-wrap > .t3-attention-icons,
-.t3-orchestrator-row .t3-orchestrator-main > .t3-attention-icons {
-  margin-left: auto;
-  padding-right: 6px;
 }
 .t3-attention-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 14px;
-  height: 14px;
   flex-shrink: 0;
   line-height: 0;
-}
-.t3-attention-icon-approval {
-  color: #f59e0b;
-}
-.t3-attention-icon-input {
-  color: #3b82f6;
 }
 .t3-orchestrator-child[data-t3-active="true"] {
   border-radius: 6px;

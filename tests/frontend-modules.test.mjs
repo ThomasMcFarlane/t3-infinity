@@ -5091,7 +5091,8 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
   assert.match(buildAssetsSrc, /trialSuppressSubagentPending&&x\.pendingSubagentRequest/);
   assert.match(buildAssetsSrc, /shouldSuppressSubagentPending\(child,trialAllPendingKeys\)/);
   assert.match(buildAssetsSrc, /f=o\|\|e\.trialRowIcon===null\?null:/);
-  assert.match(buildAssetsSrc, /e\.trialRowIcon===null&&Ee&&\(Ee\.icon===`approval`\|\|Ee\.icon===`input`\|\|Ee\.icon===`action`\)/);
+  assert.match(buildAssetsSrc, /\(o\|\|Oe\|\|\(Ee&&\(Ee\.icon===`approval`\|\|Ee\.icon===`input`\|\|Ee\.icon===`action`\)\)\)&&Ee\?/);
+  assert.match(buildAssetsSrc, /\(o\|\|De\|\|\(Te&&\(Te\.icon===`approval`\|\|Te\.icon===`input`\|\|Te\.icon===`action`\)\)\)&&Te\?/);
   const cssSrc = readFileSync(new URL("../src/chat-splits.css", import.meta.url), "utf8");
   assert.doesNotMatch(cssSrc, /\.t3-pending-indicator/);
 });
