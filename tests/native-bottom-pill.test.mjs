@@ -16650,3 +16650,32 @@ test("mo-ajjo9e R5-2: slow 12s sibling requests do not delay 503 grace ceiling o
     }
   }
 });
+
+test("Android tabs always open lists and a feed refresh never selects a new detail", async () => {
+  const { selectTab, reconcile } = await import("../mobile/overlay/apps/mobile/src/features/infinity/attention.ts");
+  for (const tab of ["own", "waiting", "input", "approval"]) {
+    for (const count of [1, 3]) {
+      const rows = Array.from({ length: count }, (_, i) => ({ id: String(i), tab }));
+      const list = selectTab(null, tab);
+      assert.deepEqual(list, { tab });
+      assert.equal(reconcile(list, rows), list);
+      const detail = { tab, selected: "0" };
+      assert.deepEqual(selectTab(detail, tab), { tab });
+      assert.equal(selectTab(list, tab), null);
+      const other = tab === "waiting" ? "input" : "waiting";
+      assert.deepEqual(selectTab(detail, other), { tab: other });
+      assert.equal(reconcile(detail, [{ tab, id: "late" }, ...rows]), detail);
+      assert.equal(reconcile(detail, [{ tab, id: "late" }]).selected, undefined);
+      assert.equal(reconcile(detail, []), null);
+    }
+  }
+});
+
+test("Android counter tabs render only the icon and number, with labels for screen readers", () => {
+  const bar = fs.readFileSync(new URL("../mobile/overlay/apps/mobile/src/features/infinity/PillBar.tsx", import.meta.url), "utf8");
+  const counters = bar.slice(bar.indexOf("{segments.map"));
+  assert.match(counters, /accessibilityLabel=.*titles\[tab\]/);
+  assert.match(counters, /<SymbolIcon tab=\{tab\}/);
+  assert.deepEqual([...counters.matchAll(/<Text\b[^>]*>(.*?)<\/Text>/gs)].map(m => m[1]), ["{counts[tab]}"]);
+  assert.match(bar, /activity \|\| "Working"/);
+});

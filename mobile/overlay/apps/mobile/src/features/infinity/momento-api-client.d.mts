@@ -1,0 +1,140 @@
+// Native boundary for the byte-identical modules copied from src/.
+export interface Prompt {
+  id: string;
+  prompt?: string;
+  header?: string;
+  multi_select?: boolean;
+  allow_free_text?: boolean;
+  options?: Array<{
+    id: string;
+    label: string;
+    description?: string;
+    warning?: string;
+    recommended?: boolean;
+  }>;
+  markdown_review?: { content: string; allow_edit?: boolean; allow_comments?: boolean };
+}
+export interface Draft {
+  selectedOptionIds: string[];
+  freeText: string;
+  markdownReview?: {
+    editedContent?: string;
+    comments?: Array<{ id: string; quote: string; comment: string }>;
+  };
+}
+export type Drafts = Record<string, Draft>;
+export interface Task {
+  id: string;
+  title: string;
+  status?: string;
+  project?: string;
+  thread_key?: string;
+  leaseThreadLink?: string;
+  activityLabel?: string;
+  thread_link?: string;
+  environment_id?: string;
+  agent_status?: string;
+  created_at?: string;
+  updated_at?: string;
+  lease?: { t3_thread_link?: string };
+  priority?: number;
+  description?: string;
+}
+export type Media = { url: string; kind: "image" | "video" };
+export type Uploaded = { id: string; filename: string; content_type: string; size_bytes: number };
+export function collectAuthorizedMediaEntries(
+  q: Question,
+  origin: string,
+  options: { promptIndex: number },
+): Media[];
+export interface Question extends Task {
+  expiresAt?: string;
+  prompts?: Prompt[];
+  host_context?: { kind?: string; chat_key?: string };
+  approval?: {
+    expires_at?: string;
+    expiry?: string;
+    controls?: Array<{ type: string }>;
+    action?: string;
+    requested?: Record<string, unknown>;
+  };
+  severity?: string;
+  context?: string;
+  expires_at?: string;
+  expiry?: string;
+}
+export interface Feed {
+  waitingTasks: Task[];
+  activeTasks: Task[];
+  treeThreadKeys: string[];
+  activeTreeIssueIds?: string[];
+}
+export interface Context {
+  scope: "inbox" | "thread";
+  environmentId?: string;
+  threadId?: string;
+  workspacePath?: string | null;
+  chatKey?: string;
+  projectKey?: string | null;
+}
+export function createMomentoApiClient(options: { origin: string; fetchImpl: unknown }): {
+  origin: string;
+  fetchAttachmentBlob(
+    url: string,
+    options: { kind: Media["kind"]; signal: AbortSignal },
+  ): Promise<Blob | null>;
+  uploadQuestionAttachment(
+    id: string,
+    file: Blob,
+    name: string,
+  ): Promise<Partial<Uploaded> & { attachment_id?: string }>;
+  deleteQuestionAttachment(id: string, attachment: string): Promise<void>;
+  listQuestionsForThread(context: Context, signal: AbortSignal): Promise<Question[]>;
+  loadPinnedFeedData(context: Context, signal: AbortSignal): Promise<Feed>;
+  startLiveUpdates(options: { onRefresh(): void; onOpen(): void }): () => void;
+  answerQuestion(id: string, body: unknown): Promise<unknown>;
+  dismissQuestion(id: string): Promise<unknown>;
+  saveQuestionDraft(id: string, body: unknown): Promise<unknown>;
+  resetAuthBackoff(): void;
+};
+export function resolveProjectKey(context: Context): string | null;
+export function parseThreadRef(
+  value?: string,
+  env?: string,
+): { env: string | null; bare: string } | null;
+export function extractThreadIdFromLink(link: string): string | null;
+export function filterQuestionsByScope(
+  questions: Question[],
+  options: Context & { subtaskThreadKeys?: string[]; issueIds?: string[] },
+): Question[];
+export function isApprovalQuestion(question: Question): boolean;
+export function isTransientMomentoSyncError(error: unknown): boolean;
+export function isMomentoAuthError(error: unknown): boolean;
+export function pickHighestSeverityMomentoError(errors: unknown[]): unknown;
+export function hydrateDraftsFromQuestion(question: Question): Drafts;
+export function validateQuestionDrafts(
+  question: Question,
+  drafts: Drafts,
+): { valid: boolean; error?: string };
+export function buildPromptDraftPayload(prompt: Prompt, draft: Draft): unknown;
+export function buildStructuredAnswers(question: Question, drafts: Drafts): unknown;
+export function resolveDurationControlSpec(control: unknown): {
+  label: string;
+  requestedSecs: number;
+  minSecs: number;
+  maxSecs: number | null;
+  allowCustom: boolean;
+  stops: number[];
+} | null;
+export function buildApprovalAnswerBody(
+  question: Question,
+  options: {
+    decision: "approved" | "denied";
+    reason: string;
+    grantedOverrides?: { duration_seconds: number };
+  },
+): unknown;
+export const DEFAULT_DRAFT_SAVE_DEBOUNCE_MS: number;
+export function resolveApprovalOptions(
+  question: Question,
+): { approveOption: { label: string }; denyOption: { label: string } } | null;
