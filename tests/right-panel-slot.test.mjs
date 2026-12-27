@@ -1835,16 +1835,12 @@ test("mo-41xl1c: navigationMode 'direct' validates, matches safe paths, and navi
     validDirect,
   ];
 
-  // Direct-mode panel accepts root, report pages, nested paths, query + hash
-  const matchRoot = matchRightPanelDeepLink("https://artifacts.example.com/", panels);
-  assert.equal(matchRoot?.panel?.id, "artifacts-panel");
-  assert.equal(matchRoot?.path, "/");
-  assert.equal(matchRoot?.url, "https://artifacts.example.com/");
-
-  const matchReport = matchRightPanelDeepLink("https://artifacts.example.com/reports/demo-audit/?tab=1#summary", panels);
-  assert.equal(matchReport?.panel?.id, "artifacts-panel");
-  assert.equal(matchReport?.path, "/reports/demo-audit/?tab=1#summary");
-  assert.equal(matchReport?.url, "https://artifacts.example.com/reports/demo-audit/?tab=1#summary");
+  // mo-n9qezf: direct-mode panel links are NOT intercepted into the right panel.
+  assert.equal(matchRightPanelDeepLink("https://artifacts.example.com/", panels), null);
+  assert.equal(matchRightPanelDeepLink("https://artifacts.example.com/reports/demo-audit/?tab=1#summary", panels), null);
+  assert.equal(matchRightPanelDeepLink("https://artifacts.dynacom.dev/reports/demo-audit/", [
+    { id: "artifacts-panel", title: "Artifacts", url: "https://artifacts.dynacom.dev/", navigationMode: "direct" },
+  ]), null);
 
   // Traversal, protocol-relative, backslash, wrong origin, non-canonical traversal, credentials, and javascript: are rejected
   assert.equal(matchRightPanelDeepLink("https://artifacts.example.com/../secret", panels), null);
@@ -1875,7 +1871,7 @@ test("mo-41xl1c: navigationMode 'direct' validates, matches safe paths, and navi
   });
   assert.equal(resolvedCrossOrigin?.url, "https://artifacts.example.com/");
 
-  // Click interception + live frame navigation
+  // mo-n9qezf: clicking an artifacts/direct-mode link is NOT intercepted (defaultPrevented === false, right panel stays closed)
   resetRightPanelDeepLinksForTests();
   try {
     const openedPanels = [];
@@ -1895,26 +1891,25 @@ test("mo-41xl1c: navigationMode 'direct' validates, matches safe paths, and navi
         return null;
       },
     };
-    const handled = handleRightPanelDocumentClick(
-      {
-        defaultPrevented: false,
-        button: 0,
-        metaKey: false,
-        ctrlKey: false,
-        shiftKey: false,
-        altKey: false,
-        target: anchor,
-        preventDefault: () => { prevented = true; },
-        stopPropagation: () => { stopped = true; },
-      },
-      { panels },
-    );
-    assert.equal(handled, true);
-    assert.equal(prevented, true);
-    assert.equal(stopped, true);
-    assert.deepEqual(openedPanels, ["artifacts-panel"]);
+    const clickEv = {
+      defaultPrevented: false,
+      button: 0,
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      target: anchor,
+      preventDefault: () => { prevented = true; clickEv.defaultPrevented = true; },
+      stopPropagation: () => { stopped = true; },
+    };
+    const handled = handleRightPanelDocumentClick(clickEv, { panels });
+    assert.equal(handled, false);
+    assert.equal(prevented, false);
+    assert.equal(clickEv.defaultPrevented, false);
+    assert.equal(stopped, false);
+    assert.deepEqual(openedPanels, []);
 
-    // Mounting RightPanelSurfaceFrame consumes the pending direct URL and renders direct bar + iframe
+    // Mounting RightPanelSurfaceFrame directly (e.g. opened from panel menu) still works with directUrl
     const stateSlots = [];
     const refSlots = [];
     let stateIdx = 0;
@@ -1959,53 +1954,29 @@ test("mo-41xl1c: navigationMode 'direct' validates, matches safe paths, and navi
     assert.equal(tree1.props["data-t3-right-panel-mode"], "direct");
     const iframe1 = tree1.props.children[1];
     assert.equal(iframe1.type, "iframe");
-    assert.equal(iframe1.props.src, "https://artifacts.example.com/reports/demo-audit/");
+    assert.equal(iframe1.props.src, "https://artifacts.example.com/");
     // High security regression (R1): direct-mode iframe must NEVER carry data-t3-composer-embed-origin
     assert.equal(iframe1.props["data-t3-composer-embed-origin"], undefined);
 
     // Running effects registers the warm frame's navigate() callback
     for (const eff of effects) eff();
 
-    // Simulate initial load then in-frame navigation (second onLoad)
-    iframe1.props.onLoad();
-    iframe1.props.onLoad();
-    const treeAfterInFrame = renderTree();
-    const barAfterInFrame = treeAfterInFrame.props.children[0].props.children;
-    assert.equal(barAfterInFrame[0].props.disabled, undefined, "Home stays enabled even after in-frame nav");
-    assert.match(barAfterInFrame[1].props.children, /^Opened: /);
-
-    // Clicking the SAME report link again forces a fresh iframe key/nonce so the frame reloads it
-    const keyBeforeRepeat = treeAfterInFrame.props.children[1].props.key;
-    const repeatOk = openRightPanelDeepLink({
-      chatKey: "chat-1",
-      href: "https://artifacts.example.com/reports/demo-audit/",
-      panels,
-    });
-    assert.equal(repeatOk, true);
-    const treeAfterRepeat = renderTree();
-    assert.notEqual(treeAfterRepeat.props.children[1].props.key, keyBeforeRepeat);
-    assert.equal(treeAfterRepeat.props.children[1].props.src, "https://artifacts.example.com/reports/demo-audit/");
-
-    // Clicking a second artifact link while panel is warm updates iframe src immediately
-    const secondOk = openRightPanelDeepLink({
-      chatKey: "chat-1",
-      href: "https://artifacts.example.com/audits/second-report/",
-      panels,
-    });
-    assert.equal(secondOk, true);
-    const tree2 = renderTree();
-    const iframe2 = tree2.props.children[1];
-    assert.equal(iframe2.props.src, "https://artifacts.example.com/audits/second-report/");
-
-    // Clicking Home button navigates back to base URL and forces a new key
-    const keyBeforeHome = iframe2.props.key;
-    const barChildren = tree2.props.children[0].props.children;
+    // Clicking Home button stays enabled and keeps base URL
+    const barChildren = tree1.props.children[0].props.children;
     const homeBtn = barChildren[0];
     assert.equal(homeBtn.props.disabled, undefined);
     homeBtn.props.onClick();
     const treeHome = renderTree();
     assert.equal(treeHome.props.children[1].props.src, "https://artifacts.example.com/");
-    assert.notEqual(treeHome.props.children[1].props.key, keyBeforeHome);
+    // Deep link open for direct-mode panel returns false (mo-n9qezf)
+    assert.equal(
+      openRightPanelDeepLink({
+        chatKey: "chat-1",
+        href: "https://artifacts.example.com/audits/second-report/",
+        panels,
+      }),
+      false,
+    );
   } finally {
     resetRightPanelDeepLinksForTests();
   }
@@ -2055,7 +2026,7 @@ test("mo-o34vkp: direct-mode sandbox escapes popups, Reload preserves deep link,
   const validDirect = validateRightPanelEntry({
     id: "artifacts-panel",
     title: "Artifacts",
-    url: "https://artifacts.example.com/",
+    url: "https://artifacts.example.com/reports/auth-audit/",
     navigationMode: "direct",
     scopes: ["inbox", "project", "thread"],
   });
@@ -2103,13 +2074,14 @@ test("mo-o34vkp: direct-mode sandbox escapes popups, Reload preserves deep link,
 
   try {
     registerRightPanelOpener("chat-auth", () => true, { documentImpl: null });
+    // mo-n9qezf: direct-mode deep links are no longer intercepted into the right panel.
     assert.equal(
       openRightPanelDeepLink({
         chatKey: "chat-auth",
         href: "https://artifacts.example.com/reports/auth-audit/",
         panels,
       }),
-      true,
+      false,
     );
 
     const stateSlots = [];

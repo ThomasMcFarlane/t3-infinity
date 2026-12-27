@@ -239,20 +239,6 @@ function isSupportedPanelDeepLinkPathname(rawPathname) {
   return false;
 }
 
-function isSafeDirectDeepLinkPathname(rawPathname) {
-  if (!isSafeDeepLinkPath(rawPathname)) return false;
-  const rawParts = rawPathname.split("/");
-  for (let i = 1; i < rawParts.length; i += 1) {
-    const seg = rawParts[i];
-    if (!seg) continue;
-    if (seg === "." || seg === "..") return false;
-    const decoded = safeDecodeDeepLinkSegment(seg);
-    if (!decoded) return false;
-    if (decoded.split("/").some((part) => part === "." || part === "..")) return false;
-  }
-  return true;
-}
-
 export function buildWidgetNavigateMessage({ path, url = null } = {}) {
   if (!isSafeDeepLinkPath(path)) return null;
   const payload = {
@@ -293,25 +279,19 @@ export function matchRightPanelDeepLink(href, panels = null) {
     ? panels
     : mergeRightPanelLists(cachedRemotePanels ?? [], loadRightPanelsFromGlobals());
   let widgetPathValid = null;
-  let directPathValid = null;
   for (const panel of panelList) {
     if (!panel || typeof panel.url !== "string") continue;
     const panelParsed = parseAllowedWidgetUrl(panel.url);
     if (!panelParsed) continue;
     if (panelParsed.origin !== parsed.origin) continue;
-    const isDirect = panel.navigationMode === "direct";
-    if (isDirect) {
-      if (hasCredentials) continue;
-      if (directPathValid === null) {
-        directPathValid = isSafeDirectDeepLinkPathname(rawPathname);
-      }
-      if (!directPathValid) continue;
-    } else {
-      if (widgetPathValid === null) {
-        widgetPathValid = isSupportedPanelDeepLinkPathname(rawPathname);
-      }
-      if (!widgetPathValid) continue;
+    // mo-n9qezf: never intercept direct-mode web/artifact links into the right panel;
+    // let them open normally in the browser. Widget-mode panels (e.g. Momento) remain intact.
+    if (panel.navigationMode === "direct") continue;
+    if (hasCredentials) continue;
+    if (widgetPathValid === null) {
+      widgetPathValid = isSupportedPanelDeepLinkPathname(rawPathname);
     }
+    if (!widgetPathValid) continue;
     return {
       panel,
       path: canonicalPath,
