@@ -24,8 +24,9 @@ const APPROVAL_PHRASE_RE = /\bapproval\s+(?:requested|required|pending|granted|a
 const TITLE_FIELD_RE = /["']?(?:title|question|summary|prompt|reason|label)["']?\s*[:=]\s*["']([^"'\n]{3,160})["']/i;
 const PLAIN_TITLE_LINE_RE = /^(?:title|question|summary|reason|label)\s*:\s*(.{3,160})$/im;
 const REQUEST_ID_FIELD_RE = /["']?(?:question_id|questionId|request_id|requestId|approval_id|approvalId)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]{3,120})["']?/i;
-const DECISION_FIELD_RE = /(?:^|[\n{,]\s*)["']?decision["']?\s*[:=]\s*["']?(approved|granted|denied|declined|rejected|expired|timed_out|timed-out|cancelled|canceled|dismissed)["']?/i;
-const STATUS_FIELD_RE = /(?:^|[\n{,]\s*)["']?(?:status|state|decision)["']?\s*[:=]\s*["']?(open|pending|waiting|answered|approved|granted|denied|declined|rejected|expired|timed_out|timed-out|closed|cancelled|canceled|resolved)["']?/i;
+const LINE_REQUEST_ID_FIELD_RE = /(?:^|\n)\s*["']?(?:question_id|questionId|request_id|requestId|approval_id|approvalId)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]{3,120})["']?\s*(?:[,}]|$)/im;
+const DECISION_FIELD_RE = /(?:^|\n)\s*["']?decision["']?\s*[:=]\s*["']?(approved|granted|denied|declined|rejected|expired|timed_out|timed-out|cancelled|canceled|dismissed)["']?(?:\s*[,}]|\s*$)/im;
+const STATUS_FIELD_RE = /(?:^|\n)\s*["']?(?:status|state|decision)["']?\s*[:=]\s*["']?(open|pending|waiting|answered|approved|granted|denied|declined|rejected|expired|timed_out|timed-out|closed|cancelled|canceled|resolved)["']?(?:\s*[,}]|\s*$)/im;
 
 const MAX_TITLE_LENGTH = 110;
 const DEFAULT_JUMP_TTL_MS = 12_000;
@@ -58,10 +59,10 @@ const STATUS_MAP = Object.freeze({
 const TERMINAL_STATUS_LABELS = new Set(["Answered", "Approved", "Declined", "Denied", "Expired", "Closed"]);
 
 const APPROVAL_PAYLOAD_FIELD_RE = /["']?(?:kind|type|category|request_kind|requestKind)["']?\s*[:=]\s*["']?approval["']?|["']?(?:approval_spec|approvalSpec|grant_scope|duration_select|is_approval|isApproval)["']?\s*[:=]/i;
-const ANSWERED_EVENT_RE = /(?:^|[\n{,]\s*)status\s*[:=]\s*["']?answered["']?\b|\bquestion[._-]answered\b/i;
+const ANSWERED_EVENT_RE = /(?:^|\n)\s*["']?status["']?\s*[:=]\s*["']?answered["']?(?:\s*[,}]|\s*$)|\bquestion[._-]answered\b/im;
 const CANCELLED_EVENT_RE = /\b(?:question[._-](?:cancelled|canceled|dismissed)|approval[._-](?:cancelled|canceled|dismissed))\b/i;
-const APPROVED_EVENT_RE = /\b(?:approval\s+(?:approved|granted)|approval[._-](?:approved|granted|resolved)|decision\s*[:=]\s*["']?(?:approved|granted)["']?|approved(?=\s*(?:·|$|\n|\)|\])))/i;
-const DECLINED_EVENT_RE = /\b(?:approval\s+(?:denied|declined|rejected)|approval[._-](?:denied|declined|rejected)|decision\s*[:=]\s*["']?(?:denied|declined|rejected)["']?|(?:declined|denied|rejected)(?=\s*(?:·|$|\n|\)|\])))/i;
+const APPROVED_EVENT_RE = /(?:^|\n|·\s*)\s*(?:approval\s+(?:approved|granted)|approval[._-](?:approved|granted|resolved)|approved(?=\s*(?:·|$|\n|\)|\])))|(?:^|\n)\s*["']?decision["']?\s*[:=]\s*["']?(?:approved|granted)["']?(?:\s*[,}]|\s*$)/im;
+const DECLINED_EVENT_RE = /(?:^|\n|·\s*)\s*(?:approval\s+(?:denied|declined|rejected)|approval[._-](?:denied|declined|rejected)|(?:declined|denied|rejected)(?=\s*(?:·|$|\n|\)|\])))|(?:^|\n)\s*["']?decision["']?\s*[:=]\s*["']?(?:denied|declined|rejected)["']?(?:\s*[,}]|\s*$)/im;
 const EXPIRED_EVENT_RE = /\b(?:approval\s+(?:expired|timed[_\s-]?out)|approval[._-](?:expired|timed[._-]?out))\b/i;
 const CHAT_KEY_ATTRS = ["data-t3-split-chat", "data-t3-chat-key", "data-chat-key", "data-thread-key", "data-t3-pill-chat-key"];
 
@@ -359,10 +360,11 @@ export function detectTranscriptCard(rawText, options = {}) {
   const kind = hasAnyApprovalSignal ? "approval" : "question";
 
   const id = explicitId
-    ?? jsonMeta?.id
-    ?? (kind === "approval" ? (approvalIdMatch?.[1] ?? questionIdMatch?.[1]) : questionIdMatch?.[1])
-    ?? fieldIdMatch?.[1]
-    ?? null;
+    ?? (jsonMeta
+      ? jsonMeta.id ?? null
+      : (kind === "approval" ? (approvalIdMatch?.[1] ?? questionIdMatch?.[1]) : questionIdMatch?.[1])
+        ?? fieldIdMatch?.[1]
+        ?? null);
 
   let rawTitle = jsonMeta?.title ?? null;
   if (!rawTitle) {
@@ -401,10 +403,10 @@ export function detectTranscriptCard(rawText, options = {}) {
   mergeFiberStatus(statusHolder, explicitStatus);
   mergeFiberStatus(statusHolder, jsonMeta?.status);
   if (!jsonMeta) {
-    for (const m of combined.matchAll(new RegExp(DECISION_FIELD_RE.source, "gi"))) {
+    for (const m of combined.matchAll(new RegExp(DECISION_FIELD_RE.source, "gim"))) {
       if (m[1]) mergeFiberStatus(statusHolder, m[1]);
     }
-    for (const m of combined.matchAll(new RegExp(STATUS_FIELD_RE.source, "gi"))) {
+    for (const m of combined.matchAll(new RegExp(STATUS_FIELD_RE.source, "gim"))) {
       if (m[1]) mergeFiberStatus(statusHolder, m[1]);
     }
     if (APPROVED_EVENT_RE.test(combined)) mergeFiberStatus(statusHolder, "approved");
@@ -476,7 +478,7 @@ export function resolveCardStatus(card, liveState = null) {
     if (card.id && settledQuestionIds && typeof settledQuestionIds.has === "function" && settledQuestionIds.has(card.id)) {
       return "Answered";
     }
-    if (!card.id && !card.entryKey && liveState.questionsLoaded === true && !liveState.hasLoadError) {
+    if (liveState.questionsLoaded === true && !liveState.hasLoadError) {
       const current = normaliseStatusLabel(card.status, "Open");
       return current !== "Open" ? current : "Closed";
     }
@@ -1399,15 +1401,6 @@ function isNodeConnected(node, root = null) {
   return false;
 }
 
-function normaliseMatchTitle(value) {
-  if (typeof value !== "string") return "";
-  return value
-    .replace(/^(?:momento__)?(?:ask_user_question|secret_request|agent[-_]resource(?:\s+raise)?|request_approval|approval_request)\s*[·:–-]\s*/i, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase();
-}
-
 const FIBER_SKIP_KEYS = new Set([
   "_owner",
   "_store",
@@ -1498,6 +1491,17 @@ function hasTerminalFiberStatus(out) {
   return Boolean(out.status && TERMINAL_STATUS_LABELS.has(normaliseStatusLabel(out.status, "")));
 }
 
+function extractStructuredEnvelopeId(str) {
+  const trimmed = str.trim();
+  const qm = QUESTION_ID_RE.exec(trimmed);
+  if (qm && trimmed === qm[1]) return qm[1];
+  const am = APPROVAL_ID_RE.exec(trimmed);
+  if (am && trimmed === am[1]) return am[1];
+  const fm = LINE_REQUEST_ID_FIELD_RE.exec(str);
+  if (fm?.[1] && isVerifiedMomentoOrApprovalId(fm[1])) return fm[1];
+  return null;
+}
+
 function inspectFiberStringForIdAndStatus(str, out) {
   if (typeof str !== "string" || str.length === 0 || str.length > 20_000) return;
   if (str.includes("{")) {
@@ -1510,19 +1514,18 @@ function inspectFiberStringForIdAndStatus(str, out) {
       if (jsonMeta.status) {
         mergeFiberStatus(out, jsonMeta.status);
       }
+      // Structured JSON is authoritative: do not scan prose/title/reason fields with regexes.
+      return;
     }
   }
-  for (const m of str.matchAll(new RegExp(DECISION_FIELD_RE.source, "gi"))) {
+  for (const m of str.matchAll(new RegExp(DECISION_FIELD_RE.source, "gim"))) {
     if (m[1]) mergeFiberStatus(out, m[1]);
   }
-  for (const m of str.matchAll(new RegExp(STATUS_FIELD_RE.source, "gi"))) {
+  for (const m of str.matchAll(new RegExp(STATUS_FIELD_RE.source, "gim"))) {
     if (m[1]) mergeFiberStatus(out, m[1]);
   }
   if (!out.id) {
-    const qm = QUESTION_ID_RE.exec(str);
-    const am = APPROVAL_ID_RE.exec(str);
-    const fm = REQUEST_ID_FIELD_RE.exec(str);
-    out.id = am?.[1] ?? qm?.[1] ?? (fm?.[1] && isVerifiedMomentoOrApprovalId(fm[1]) ? fm[1] : null);
+    out.id = extractStructuredEnvelopeId(str);
   }
 }
 
@@ -1546,9 +1549,28 @@ function inspectEligibleToolResult(val, depth, seen, out) {
       val.length > 0
       && val.every((item) => item && typeof item === "object" && !Array.isArray(item) && (typeof item.text === "string" || typeof item.type === "string"))
     ) {
+      const jsonBlocks = [];
       for (const block of val) {
-        if (typeof block.text === "string") {
-          inspectFiberStringForIdAndStatus(block.text, out);
+        if (typeof block.text === "string" && block.text.includes("{")) {
+          const jsonMeta = tryExtractTitleFromJson(block.text);
+          if (jsonMeta) jsonBlocks.push(jsonMeta);
+        }
+      }
+      if (jsonBlocks.length > 0) {
+        // When structured JSON blocks are present, extract strictly from those blocks
+        // so prose mentions in companion text blocks cannot override or supply IDs.
+        for (const jsonMeta of jsonBlocks) {
+          if (!out.id && jsonMeta.id && isVerifiedMomentoOrApprovalId(jsonMeta.id)) {
+            out.id = jsonMeta.id;
+          }
+          if (jsonMeta.isApproval) out.isApproval = true;
+          if (jsonMeta.status) mergeFiberStatus(out, jsonMeta.status);
+        }
+      } else {
+        for (const block of val) {
+          if (typeof block.text === "string") {
+            inspectFiberStringForIdAndStatus(block.text, out);
+          }
         }
       }
     }
@@ -1636,19 +1658,17 @@ function inspectFiberValue(val, depth, seen, out) {
           }
         }
         if (jsonMeta.status) mergeFiberStatus(out, jsonMeta.status);
+        return;
       }
     }
-    for (const m of val.matchAll(new RegExp(DECISION_FIELD_RE.source, "gi"))) {
+    for (const m of val.matchAll(new RegExp(DECISION_FIELD_RE.source, "gim"))) {
       if (m[1]) mergeFiberStatus(out, m[1]);
     }
-    for (const m of val.matchAll(new RegExp(STATUS_FIELD_RE.source, "gi"))) {
+    for (const m of val.matchAll(new RegExp(STATUS_FIELD_RE.source, "gim"))) {
       if (m[1]) mergeFiberStatus(out, m[1]);
     }
     if (!out.id) {
-      const qm = QUESTION_ID_RE.exec(val);
-      const am = APPROVAL_ID_RE.exec(val);
-      const fm = REQUEST_ID_FIELD_RE.exec(val);
-      out.id = am?.[1] ?? qm?.[1] ?? (fm?.[1] && isVerifiedMomentoOrApprovalId(fm[1]) ? fm[1] : null);
+      out.id = extractStructuredEnvelopeId(val);
     }
     return;
   }
@@ -1892,47 +1912,27 @@ function extractExplicitIdFromNodeAndAncestors(node, root = null) {
 
 function resolveCardIdentityFromLiveState(card, liveState) {
   if (!card || !liveState || typeof liveState !== "object" || card.id) return card;
-  const targetTitle = normaliseMatchTitle(card.title);
-  if (!targetTitle || targetTitle === "needs your input" || targetTitle === "pending review") {
-    return card;
-  }
-  const matches = [];
-  const { regularQuestions = [], momentoApprovals = [], hostApprovals = [] } = liveState;
-  // Strictly filter title fallback lookups by card.kind so a question never cross-matches
-  // an unrelated approval sharing the same title (and vice versa).
-  if (card.kind === "question") {
-    if (Array.isArray(regularQuestions)) {
-      for (const q of regularQuestions) {
-        if (q?.id && normaliseMatchTitle(q.title) === targetTitle) {
-          matches.push({ kind: "question", id: q.id, entryKey: null });
-        }
-      }
-    }
-  } else if (card.kind === "approval") {
+  // Never match/bind transcript cards by title/prompt text; only exact entryKey or ID
+  // is safe so historical decisions cannot open unrelated live requests.
+  if (!card.entryKey) return card;
+  const { momentoApprovals = [], hostApprovals = [] } = liveState;
+  if (card.kind === "approval") {
     if (Array.isArray(momentoApprovals)) {
       for (const q of momentoApprovals) {
-        if (q?.id && normaliseMatchTitle(q.title) === targetTitle) {
-          matches.push({ kind: "approval", id: q.id, entryKey: `momento:${q.id}` });
+        if (q?.id && `momento:${q.id}` === card.entryKey) {
+          return { ...card, id: q.id, entryKey: card.entryKey };
         }
       }
     }
     if (Array.isArray(hostApprovals)) {
       for (const h of hostApprovals) {
-        const hTitle = h?.title ?? h?.summary ?? h?.reason ?? "";
-        if (h?.requestId && normaliseMatchTitle(hTitle) === targetTitle) {
-          matches.push({ kind: "approval", id: h.requestId, entryKey: `host:${h.requestId}` });
+        if (h?.requestId && `host:${h.requestId}` === card.entryKey) {
+          return { ...card, id: h.requestId, entryKey: card.entryKey };
         }
       }
     }
   }
-  if (matches.length !== 1) return card;
-  const exact = matches[0];
-  return {
-    ...card,
-    kind: card.kind,
-    id: exact.id,
-    entryKey: exact.entryKey,
-  };
+  return card;
 }
 
 function isToolToggleElement(el) {

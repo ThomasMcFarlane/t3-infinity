@@ -1072,7 +1072,7 @@ test("mo-ehbysv R3 #8: updateTranscriptCardStatus updates aria-label alongside t
   );
 });
 
-test("mo-ehbysv R3 #1: collapsed card resolves exact ID from liveState when title uniquely matches", () => {
+test("mo-ehbysv R3 #1 / mo-v9mt61 R10: collapsed ID-less card never binds to liveState purely by title", () => {
   const doc = makeFakeDoc();
   const root = doc.createElement("div");
 
@@ -1099,7 +1099,8 @@ test("mo-ehbysv R3 #1: collapsed card resolves exact ID from liveState when titl
 
   const card = root.querySelector("[data-t3-transcript-card]");
   assert.ok(card);
-  assert.equal(card.getAttribute("data-t3-card-id"), "moq-exact-42");
+  assert.equal(card.getAttribute("data-t3-card-id"), null);
+  assert.equal(card.getAttribute("data-t3-card-openable"), "false");
   assert.equal(card.getAttribute("data-t3-transcript-card"), "question");
 });
 
@@ -1185,10 +1186,10 @@ test("mo-ehbysv R4 #1: collapsed question row extracts real ID from React Fiber 
   const card2 = rowSharedBoth.querySelector("[data-t3-transcript-card]");
   assert.ok(card2);
   assert.equal(card2.getAttribute("data-t3-transcript-card"), "question");
-  assert.equal(card2.getAttribute("data-t3-card-id"), "moq-q-cutover");
+  assert.equal(card2.getAttribute("data-t3-card-id"), null, "ID-less card must never bind to a live question by title alone");
+  assert.equal(card2.getAttribute("data-t3-card-openable"), "false");
   card2.dispatch("click");
-  assert.equal(opened[1].kind, "question");
-  assert.equal(opened[1].id, "moq-q-cutover");
+  assert.equal(opened.length, 1);
 
   const card3 = rowSharedApprovalOnly.querySelector("[data-t3-transcript-card]");
   assert.ok(card3);
@@ -1196,7 +1197,7 @@ test("mo-ehbysv R4 #1: collapsed question row extracts real ID from React Fiber 
   assert.equal(card3.getAttribute("data-t3-card-id"), null);
   assert.equal(card3.getAttribute("data-t3-card-openable"), "false", "ID-less question card must not be openable");
   card3.dispatch("click");
-  assert.equal(opened.length, 2, "clicking ID-less question card must not dispatch a null target or open an unrelated list");
+  assert.equal(opened.length, 1, "clicking ID-less question card must not dispatch a null target or open an unrelated list");
 
   const card4 = rowApprSharedQOnly.querySelector("[data-t3-transcript-card]");
   assert.ok(card4);
@@ -2839,4 +2840,193 @@ test("mo-v9mt61 R9: ID-less questions, deferred missing approvals, terminal Appr
   c4.dispatch("click");
 
   assert.equal(opened.length, 0, "none of ID-less, missing, approved, or declined cards may dispatch open events");
+});
+
+test("mo-v9mt61 R10: structured results ignore prose IDs, no title fallback matching, missing questions close after load, and comma prose never triggers terminal status", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  // 1. P0: Structured JSON result that intentionally omits ID must NOT pick up moq-/apr- from prose fields.
+  const r1 = doc.createElement("div");
+  r1.setAttribute("data-timeline-row-id", "row-r10-json-no-id");
+  const b1 = doc.createElement("button");
+  b1.setAttribute("aria-expanded", "false");
+  b1.textContent = "momento__ask_user_question · Follow up";
+  b1.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: JSON.stringify({
+        title: "Follow up on moq-old123 and apr-old456, status: answered",
+        status: "open",
+      }),
+    },
+  };
+  r1.appendChild(b1);
+  root.appendChild(r1);
+
+  // 2. P0: Companion prose MCP text block mentioning old ID must NOT override or supply ID when JSON block omits or has its own ID.
+  const r2 = doc.createElement("div");
+  r2.setAttribute("data-timeline-row-id", "row-r10-mcp-prose-before-json");
+  const b2 = doc.createElement("button");
+  b2.setAttribute("aria-expanded", "false");
+  b2.textContent = "momento__request_approval · Deploy release";
+  b2.__reactProps$test = {
+    toolCall: {
+      name: "momento__request_approval",
+      result: {
+        content: [
+          { type: "text", text: "Retrying after apr-stale01 failed earlier" },
+          { type: "text", text: JSON.stringify({ approval_id: "apr-real02", status: "open" }) },
+        ],
+      },
+    },
+  };
+  r2.appendChild(b2);
+  root.appendChild(r2);
+
+  const r3 = doc.createElement("div");
+  r3.setAttribute("data-timeline-row-id", "row-r10-mcp-prose-json-no-id");
+  const b3 = doc.createElement("button");
+  b3.setAttribute("aria-expanded", "false");
+  b3.textContent = "momento__ask_user_question · Retry choice";
+  b3.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      result: {
+        content: [
+          { type: "text", text: "Related to previous moq-stale99" },
+          { type: "text", text: JSON.stringify({ title: "Pick option", status: "open" }) },
+        ],
+      },
+    },
+  };
+  r3.appendChild(b3);
+  root.appendChild(r3);
+
+  // 3. P0: Historical card without matching ID must NOT bind to live question/approval sharing the exact same title.
+  const r4 = doc.createElement("div");
+  r4.setAttribute("data-timeline-row-id", "row-r10-title-collision");
+  const b4 = doc.createElement("button");
+  b4.setAttribute("aria-expanded", "false");
+  b4.textContent = "momento__ask_user_question · Confirm production deploy";
+  r4.appendChild(b4);
+  root.appendChild(r4);
+
+  // 4. P1: Missing question with a real ID stays Open while loading or on error, and closes once loaded without error.
+  const r5 = doc.createElement("div");
+  r5.setAttribute("data-timeline-row-id", "row-r10-missing-q");
+  const b5 = doc.createElement("button");
+  b5.setAttribute("aria-expanded", "false");
+  b5.textContent = "momento__ask_user_question · Missing question";
+  b5.__reactProps$test = {
+    item: {
+      toolName: "momento__ask_user_question",
+      output: JSON.stringify({ question_id: "moq-missing-77", status: "open" }),
+    },
+  };
+  r5.appendChild(b5);
+  root.appendChild(r5);
+
+  // Verify before questionsLoaded: missing question remains Open.
+  assert.equal(
+    resolveCardStatus(
+      { kind: "question", id: "moq-missing-77", status: "Open" },
+      { regularQuestions: [], questionsLoaded: false, hasLoadError: false },
+    ),
+    "Open",
+  );
+  assert.equal(
+    resolveCardStatus(
+      { kind: "question", id: "moq-missing-77", status: "Open" },
+      { regularQuestions: [], questionsLoaded: true, hasLoadError: true },
+    ),
+    "Open",
+  );
+  assert.equal(
+    resolveCardStatus(
+      { kind: "question", id: "moq-missing-77", status: "Open" },
+      { regularQuestions: [], questionsLoaded: true, hasLoadError: false },
+    ),
+    "Closed",
+  );
+
+  // 5. P1: Comma-delimited prose inside title/reason must NOT trigger terminal status.
+  const commaQ = detectTranscriptCard(
+    "momento__ask_user_question\nquestion_id: moq-comma-1\ntitle: Deploy service, status: answered",
+  );
+  assert.ok(commaQ);
+  assert.equal(commaQ.status, "Open");
+
+  const commaAppr = detectTranscriptCard(
+    "request_approval\napproval_id: apr-comma-2\nreason: Check rollback, decision: approved",
+  );
+  assert.ok(commaAppr);
+  assert.equal(commaAppr.status, "Open");
+
+  const commaDecline = detectTranscriptCard(
+    "request_approval\napproval_id: apr-comma-3\nreason: Review diff, decision: declined",
+  );
+  assert.ok(commaDecline);
+  assert.equal(commaDecline.status, "Open");
+
+  // Genuine start-of-line key-value field still triggers terminal status.
+  const realLineStatus = detectTranscriptCard(
+    "momento__ask_user_question\nquestion_id: moq-line-1\ntitle: Deploy service\nstatus: answered",
+  );
+  assert.ok(realLineStatus);
+  assert.equal(realLineStatus.status, "Answered");
+
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r10",
+    onOpenItem: (item) => opened.push(item),
+    liveState: {
+      regularQuestions: [
+        { id: "moq-unrelated-live", title: "Confirm production deploy", status: "open" },
+      ],
+      momentoApprovals: [
+        { id: "apr-real02", title: "Deploy release", status: "open" },
+      ],
+      hostApprovals: [],
+      questionsLoaded: true,
+      hasLoadError: false,
+    },
+  });
+  assert.equal(count, 5);
+
+  const c1 = r1.querySelector("[data-t3-transcript-card]");
+  assert.equal(c1.getAttribute("data-t3-card-id"), null);
+  assert.equal(c1.getAttribute("data-t3-card-status"), "Closed");
+  assert.equal(c1.getAttribute("data-t3-card-openable"), "false");
+
+  const c2 = r2.querySelector("[data-t3-transcript-card]");
+  assert.equal(c2.getAttribute("data-t3-card-id"), "apr-real02");
+  assert.equal(c2.getAttribute("data-t3-card-status"), "Open");
+  assert.equal(c2.getAttribute("data-t3-card-openable"), "true");
+
+  const c3 = r3.querySelector("[data-t3-transcript-card]");
+  assert.equal(c3.getAttribute("data-t3-card-id"), null);
+  assert.equal(c3.getAttribute("data-t3-card-status"), "Closed");
+  assert.equal(c3.getAttribute("data-t3-card-openable"), "false");
+
+  const c4 = r4.querySelector("[data-t3-transcript-card]");
+  assert.equal(c4.getAttribute("data-t3-card-id"), null);
+  assert.equal(c4.getAttribute("data-t3-card-status"), "Closed");
+  assert.equal(c4.getAttribute("data-t3-card-openable"), "false");
+
+  const c5 = r5.querySelector("[data-t3-transcript-card]");
+  assert.equal(c5.getAttribute("data-t3-card-id"), "moq-missing-77");
+  assert.equal(c5.getAttribute("data-t3-card-status"), "Closed");
+  assert.equal(c5.getAttribute("data-t3-card-openable"), "false");
+
+  c1.dispatch("click");
+  c3.dispatch("click");
+  c4.dispatch("click");
+  c5.dispatch("click");
+  assert.equal(opened.length, 0);
+
+  c2.dispatch("click");
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].id, "apr-real02");
 });
