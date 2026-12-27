@@ -6568,7 +6568,10 @@ export function NativeBottomPill({
         && typeof effectiveAttentionStore.getSnapshot === "function"
       ) {
         const nowMsVal = Date.now();
-        const activeOpenQuestions = filteredQuestions.filter(
+        const sidebarQuestionSource = Array.isArray(rawQuestionsRef.current)
+          ? rawQuestionsRef.current
+          : filteredQuestions;
+        const activeOpenQuestions = sidebarQuestionSource.filter(
           (q) => q && (!q.status || q.status === "open") && !(isApprovalQuestion(q) && isApprovalExpired(q, nowMsVal)),
         );
         const routedForChat = new Set(

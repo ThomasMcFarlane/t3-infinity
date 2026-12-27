@@ -4954,3 +4954,133 @@ test("mo-8dwwz6 R11 #3: widget-attention persists and hydrates itemSourceThreadK
     "a-scoped-2": null,
   });
 });
+
+test("mo-8dwwz6 R12: partial refresh returning 1 live approval while sibling query is truncated keeps pill and sidebar in parity (2/2), then 1/1 on complete refresh", async () => {
+  clearSharedMomentoApiClients();
+  const host = makeStatefulReact();
+  const attentionStore = createWidgetAttentionStore({
+    resolveThreadId: (id) => (id === "parent-r12-live" ? "hq0:parent-r12-live" : null),
+  });
+
+  const bareApproval = {
+    id: "q-r12-bare",
+    title: "Bare approval",
+    project: null,
+    status: "open",
+    thread_key: "parent-r12-live",
+    approval: {
+      action: "host_ssh",
+      title: "Bare approval",
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+    },
+  };
+  const scopedApproval = {
+    id: "q-r12-scoped",
+    title: "Scoped approval",
+    project: null,
+    status: "open",
+    thread_key: "hq0:parent-r12-live",
+    approval: {
+      action: "host_ssh",
+      title: "Scoped approval",
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+    },
+  };
+
+  attentionStore.applyMessage("momento-dock", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: buildQuestionAttentionItems([bareApproval, scopedApproval]),
+  });
+  assert.equal(attentionStore.getSnapshot()[0].count, 2);
+
+  let refreshCb = null;
+  let completeRefresh = false;
+  const fakeClient = {
+    async listIssues() { return []; },
+    async listQuestionsForThread({ chatKey }) {
+      const merged = [scopedApproval];
+      Object.defineProperty(merged, "__fetchMeta", {
+        value: Object.freeze(
+          completeRefresh
+            ? {
+                complete: true,
+                globalComplete: true,
+                directComplete: true,
+                truncated: false,
+                completedProjects: new Set(),
+                completedThreadKeys: new Set([chatKey, "parent-r12-live"]),
+                failedCount: 0,
+              }
+            : {
+                complete: false,
+                globalComplete: false,
+                directComplete: false,
+                truncated: true,
+                completedProjects: new Set(),
+                completedThreadKeys: new Set([chatKey]),
+                failedCount: 0,
+              },
+        ),
+        enumerable: false,
+        configurable: true,
+      });
+      return merged;
+    },
+    startLiveUpdates({ onRefresh }) {
+      refreshCb = onRefresh;
+      return () => {};
+    },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      attentionStore,
+      context: {
+        chatKey: "hq0:parent-r12-live",
+        threadId: "parent-r12-live",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [bareApproval, scopedApproval],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const t0 = render();
+  assert.ok(findOne(t0, (n) => n.props?.["aria-label"] === "2 needs approval"));
+
+  // Repeated partial refreshes: scoped returns 1 live approval while bare is truncated.
+  // Both pill and sidebar MUST stay at 2 (never pill=2 / sidebar=1).
+  for (let i = 0; i < 2; i += 1) {
+    refreshCb?.();
+    await new Promise((r) => setTimeout(r, 40));
+    const tPartial = render();
+    assert.ok(findOne(tPartial, (n) => n.props?.["aria-label"] === "2 needs approval"), `partial refresh #${i + 1}: pill stays at 2`);
+    assert.equal(attentionStore.getSnapshot().length, 1, `partial refresh #${i + 1}: sidebar entry stays present`);
+    assert.equal(attentionStore.getSnapshot()[0].count, 2, `partial refresh #${i + 1}: sidebar count stays at 2`);
+  }
+
+  // Complete refresh returning only scopedApproval drops both pill and sidebar to 1.
+  completeRefresh = true;
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 40));
+  const tComplete = render();
+  assert.ok(findOne(tComplete, (n) => n.props?.["aria-label"] === "1 needs approval"), "complete refresh: pill drops to 1");
+  assert.equal(attentionStore.getSnapshot()[0].count, 1, "complete refresh: sidebar drops to 1");
+
+  host.cleanup();
+});
