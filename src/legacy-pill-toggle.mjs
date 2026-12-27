@@ -76,16 +76,9 @@ export function createLegacyMomentoPillStore({ storage, windowObj } = {}) {
   const listeners = new Set();
   const hasExplicitStorage = storage !== undefined;
   const hasExplicitWindow = windowObj !== undefined;
-  let cachedValue = readShowLegacyMomentoPill(hasExplicitStorage ? storage : undefined);
+  let lastNotifiedValue = readShowLegacyMomentoPill(hasExplicitStorage ? storage : undefined);
 
-  const syncFromStorage = () => {
-    const next = readShowLegacyMomentoPill(hasExplicitStorage ? storage : undefined);
-    if (next !== cachedValue) {
-      cachedValue = next;
-      return true;
-    }
-    return false;
-  };
+  const readCurrent = () => readShowLegacyMomentoPill(hasExplicitStorage ? storage : undefined);
 
   const notify = () => {
     for (const listener of [...listeners]) {
@@ -99,7 +92,11 @@ export function createLegacyMomentoPillStore({ storage, windowObj } = {}) {
 
   const onStorage = (event) => {
     if (!event || event.key === null || event.key === LEGACY_MOMENTO_PILL_STORAGE_KEY) {
-      if (syncFromStorage()) notify();
+      const next = readCurrent();
+      lastNotifiedValue = next;
+      // Always notify on matching storage events so useSyncExternalStore re-checks
+      // even if a pane read getSnapshot() before the browser delivered the event.
+      notify();
     }
   };
 
@@ -107,9 +104,9 @@ export function createLegacyMomentoPillStore({ storage, windowObj } = {}) {
     const detailShow = event?.detail?.show;
     const next = typeof detailShow === "boolean"
       ? detailShow
-      : readShowLegacyMomentoPill(hasExplicitStorage ? storage : undefined);
-    if (next !== cachedValue) {
-      cachedValue = next;
+      : readCurrent();
+    if (next !== lastNotifiedValue) {
+      lastNotifiedValue = next;
       notify();
     }
   };
@@ -135,8 +132,9 @@ export function createLegacyMomentoPillStore({ storage, windowObj } = {}) {
 
   return {
     getSnapshot() {
-      syncFromStorage();
-      return cachedValue;
+      // Pure read: never mutate lastNotifiedValue here so pending cross-tab storage
+      // events cannot be swallowed as a no-op.
+      return readCurrent();
     },
     setEnabled(next) {
       const value = writeShowLegacyMomentoPill(
@@ -144,8 +142,8 @@ export function createLegacyMomentoPillStore({ storage, windowObj } = {}) {
         hasExplicitStorage ? storage : undefined,
         hasExplicitWindow ? windowObj : undefined,
       );
-      if (value !== cachedValue) {
-        cachedValue = value;
+      if (value !== lastNotifiedValue) {
+        lastNotifiedValue = value;
         notify();
       }
       return value;

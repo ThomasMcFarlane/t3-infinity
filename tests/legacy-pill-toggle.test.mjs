@@ -477,3 +477,30 @@ test("mo-6qitfr: non-hosted ComposerWidgetSlot mounts only NativeBottomPill by d
 
   host.cleanup();
 });
+
+test("mo-6qitfr R1: getSnapshot() before cross-tab storage event never swallows subscriber notification", () => {
+  const storage = makeMemoryStorage({ [LEGACY_MOMENTO_PILL_STORAGE_KEY]: "1" });
+  const win = makeEventTargetWindow();
+  const store = createLegacyMomentoPillStore({ storage, windowObj: win });
+
+  assert.equal(store.getSnapshot(), true);
+  let notifications = 0;
+  const unsub = store.subscribe(() => {
+    notifications += 1;
+  });
+
+  // Simulate another tab toggling OFF in localStorage BEFORE the storage event arrives.
+  storage.setItem(LEGACY_MOMENTO_PILL_STORAGE_KEY, "0");
+
+  // A pane reads getSnapshot() before the browser delivers the storage event.
+  assert.equal(store.getSnapshot(), false);
+  assert.equal(notifications, 0);
+
+  // Now the browser delivers the storage event: subscriber MUST still be notified so
+  // useSyncExternalStore tears down mounted legacy iframe pills.
+  win.dispatchEvent({ type: "storage", key: LEGACY_MOMENTO_PILL_STORAGE_KEY, newValue: "0" });
+  assert.equal(notifications, 1);
+  assert.equal(store.getSnapshot(), false);
+
+  unsub();
+});
