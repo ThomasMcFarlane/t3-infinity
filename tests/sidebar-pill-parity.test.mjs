@@ -7,6 +7,7 @@ import {
   createWidgetAttentionStore,
   isAttentionEntryExpired,
   parseWidgetAttentionMessage,
+  setHostThreadIdResolver,
 } from "../src/widget-attention.mjs";
 import {
   createMomentoApiClient,
@@ -5287,4 +5288,243 @@ test("mo-8dwwz6 R13 #2: expiring bare approval while scoped approval survives ke
   assert.equal(attentionStore.getSnapshot()[0].approvalId, "q-r13-exp-scoped");
 
   host.cleanup();
+});
+
+test("mo-8dwwz6 R14 #1: project-scoped pill cancelling either bare or scoped approval for another thread keeps survivor at 1/1 in pill and sidebar", async () => {
+  clearSharedMomentoApiClients();
+  const prevResolver = setHostThreadIdResolver((id) => (id === "worker-other-r14" ? "hq0:worker-other-r14" : null));
+  try {
+    for (const cancelKind of ["scoped", "bare"]) {
+      const host = makeStatefulReact();
+      const attentionStore = createWidgetAttentionStore({ storage: null });
+      const bareApproval = {
+        id: "q-r14-bare",
+        title: "Check the bare report",
+        project: "ThomasMcFarlane/t3-infinity",
+        status: "open",
+        thread_key: "worker-other-r14",
+        approval: {
+          action: "host_ssh",
+          title: "Check the bare report",
+          expires_at: new Date(Date.now() + 600_000).toISOString(),
+        },
+      };
+      const scopedApproval = {
+        id: "q-r14-scoped",
+        title: "Check the scoped report",
+        project: "ThomasMcFarlane/t3-infinity",
+        status: "open",
+        thread_key: "hq0:worker-other-r14",
+        approval: {
+          action: "host_ssh",
+          title: "Check the scoped report",
+          expires_at: new Date(Date.now() + 600_000).toISOString(),
+        },
+      };
+
+      attentionStore.applyMessage("momento-dock", {
+        protocol: WIDGET_PROTOCOL,
+        type: "t3:widget_attention",
+        mode: "replace",
+        items: [
+          {
+            threadId: "worker-other-r14",
+            project: "ThomasMcFarlane/t3-infinity",
+            approvalId: "q-r14-bare",
+            itemId: "q-r14-bare",
+            itemKind: "approval",
+            state: "needs_approval",
+            count: 1,
+          },
+          {
+            chatKey: "hq0:worker-other-r14",
+            project: "ThomasMcFarlane/t3-infinity",
+            approvalId: "q-r14-scoped",
+            itemId: "q-r14-scoped",
+            itemKind: "approval",
+            state: "needs_approval",
+            count: 1,
+          },
+        ],
+      });
+      assert.equal(attentionStore.getSnapshot().length, 1);
+      assert.equal(attentionStore.getSnapshot()[0].count, 2);
+
+      let eventCb = null;
+      const survivor = cancelKind === "scoped" ? bareApproval : scopedApproval;
+      const fakeClient = {
+        async listIssues() { return []; },
+        async listQuestions() {
+          const arr = [survivor];
+          Object.defineProperty(arr, "__fetchMeta", {
+            value: Object.freeze({ complete: true, truncated: false, failedCount: 0 }),
+          });
+          return arr;
+        },
+        startLiveUpdates({ onEvent }) {
+          eventCb = onEvent;
+          return () => {};
+        },
+        async answerQuestion() { return { ok: true }; },
+        async dismissQuestion() { return { ok: true }; },
+      };
+
+      const render = () => {
+        host.reset();
+        const tree = NativeBottomPill({
+          React: host.React,
+          jsx,
+          momentoOrigin: "https://momento.dynacom.dev",
+          apiClient: fakeClient,
+          attentionStore,
+          context: {
+            chatKey: "hq0:orch-r14",
+            threadId: "orch-r14",
+            environmentId: "hq0",
+            projectKey: "ThomasMcFarlane/t3-infinity",
+            scope: "project",
+          },
+          initialQuestions: [bareApproval, scopedApproval],
+          initialIssues: [],
+          disableLiveUpdates: false,
+          initialExpanded: false,
+        });
+        host.flush();
+        return tree;
+      };
+
+      render();
+      eventCb?.({
+        type: "question.cancelled",
+        question_id: cancelKind === "scoped" ? "q-r14-scoped" : "q-r14-bare",
+      });
+      const afterCancel = render();
+      assert.ok(
+        findOne(afterCancel, (n) => n.props?.["aria-label"] === "1 needs approval"),
+        `pill retains survivor after cancelling ${cancelKind}`,
+      );
+      assert.equal(
+        attentionStore.getSnapshot().length,
+        1,
+        `sidebar retains target entry after cancelling ${cancelKind} on another thread`,
+      );
+      assert.equal(attentionStore.getSnapshot()[0].count, 1);
+      assert.equal(attentionStore.getSnapshot()[0].approvalId, survivor.id);
+      host.cleanup();
+    }
+  } finally {
+    setHostThreadIdResolver(prevResolver);
+  }
+});
+
+test("mo-8dwwz6 R14 #2: bare approval on shared threadId never duplicates onto foreign environment during refresh reconciliation", async () => {
+  clearSharedMomentoApiClients();
+  const prevResolver = setHostThreadIdResolver((id) => (id === "shared-worker-r14" ? "hq0:shared-worker-r14" : null));
+  try {
+    const host = makeStatefulReact();
+    const attentionStore = createWidgetAttentionStore({ storage: null });
+    const hq0Bare = {
+      id: "q-r14-hq0-bare",
+      title: "Bare approval for hq0",
+      project: "ThomasMcFarlane/t3-infinity",
+      status: "open",
+      thread_key: "shared-worker-r14",
+      approval: {
+        action: "host_ssh",
+        title: "Bare approval for hq0",
+        expires_at: new Date(Date.now() + 600_000).toISOString(),
+      },
+    };
+    const hq1Scoped = {
+      id: "q-r14-hq1-scoped",
+      title: "Scoped approval for hq1",
+      project: "ThomasMcFarlane/t3-infinity",
+      status: "open",
+      thread_key: "hq1:shared-worker-r14",
+      approval: {
+        action: "host_ssh",
+        title: "Scoped approval for hq1",
+        expires_at: new Date(Date.now() + 600_000).toISOString(),
+      },
+    };
+
+    attentionStore.applyMessage("momento-dock", {
+      protocol: WIDGET_PROTOCOL,
+      type: "t3:widget_attention",
+      mode: "replace",
+      items: [
+        {
+          threadId: "shared-worker-r14",
+          project: "ThomasMcFarlane/t3-infinity",
+          approvalId: "q-r14-hq0-bare",
+          itemId: "q-r14-hq0-bare",
+          itemKind: "approval",
+          state: "needs_approval",
+          count: 1,
+        },
+        {
+          chatKey: "hq1:shared-worker-r14",
+          project: "ThomasMcFarlane/t3-infinity",
+          approvalId: "q-r14-hq1-scoped",
+          itemId: "q-r14-hq1-scoped",
+          itemKind: "approval",
+          state: "needs_approval",
+          count: 1,
+        },
+      ],
+    });
+
+    const fakeClient = {
+      async listIssues() { return []; },
+      async listQuestions() {
+        const arr = [hq0Bare, hq1Scoped];
+        Object.defineProperty(arr, "__fetchMeta", {
+          value: Object.freeze({ complete: true, truncated: false, failedCount: 0 }),
+        });
+        return arr;
+      },
+      startLiveUpdates() { return () => {}; },
+      async answerQuestion() { return { ok: true }; },
+      async dismissQuestion() { return { ok: true }; },
+    };
+
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: fakeClient,
+        attentionStore,
+        context: {
+          chatKey: "hq0:orch-shared-r14",
+          threadId: "orch-shared-r14",
+          environmentId: "hq0",
+          projectKey: "ThomasMcFarlane/t3-infinity",
+          scope: "project",
+        },
+        initialQuestions: [hq0Bare, hq1Scoped],
+        initialIssues: [],
+        disableLiveUpdates: true,
+        initialExpanded: false,
+      });
+      host.flush();
+      return tree;
+    };
+
+    render();
+    await new Promise((r) => setTimeout(r, 25));
+    render();
+
+    const snap = attentionStore.getSnapshot();
+    const hq0Entry = snap.find((e) => e.chatKey === "hq0:shared-worker-r14");
+    const hq1Entry = snap.find((e) => e.chatKey === "hq1:shared-worker-r14");
+    assert.ok(hq0Entry, "hq0 entry present");
+    assert.ok(hq1Entry, "hq1 entry present");
+    assert.equal(hq0Entry.count, 1, "hq0 entry count stays 1");
+    assert.equal(hq1Entry.count, 1, "hq1 entry count must NOT duplicate bare hq0 approval onto hq1");
+    host.cleanup();
+  } finally {
+    setHostThreadIdResolver(prevResolver);
+  }
 });

@@ -1410,6 +1410,7 @@ export function createWidgetAttentionStore({
     setRoutedTargets,
     getRoutedTargetsForChat,
     subscribeRoutedProjects,
+    getResolveThreadId: () => activeResolver(null),
     subscribe,
   };
 }

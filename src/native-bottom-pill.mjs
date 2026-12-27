@@ -5930,7 +5930,11 @@ export function NativeBottomPill({
       mode: "patch",
       items,
     };
-    const resolver = resolveThreadId ?? getHostThreadIdResolver();
+    const resolver = typeof resolveThreadId === "function"
+      ? resolveThreadId
+      : (typeof effectiveAttentionStore?.getResolveThreadId === "function"
+        ? effectiveAttentionStore.getResolveThreadId()
+        : getHostThreadIdResolver());
     selfUpdatingAttentionRef.current = true;
     try {
       if (typeof effectiveAttentionStore.patchTargetAcrossSources === "function") {
@@ -5956,7 +5960,35 @@ export function NativeBottomPill({
       ? resolveThreadId
       : (typeof effectiveAttentionStore?.getResolveThreadId === "function"
         ? effectiveAttentionStore.getResolveThreadId()
-        : null);
+        : getHostThreadIdResolver());
+    const resolveBareThreadKey = (bareId) => {
+      if (typeof bareId !== "string" || !bareId.trim()) return null;
+      const cleanBare = bareId.trim();
+      if (typeof resolver === "function") {
+        try {
+          const r = resolver(cleanBare);
+          if (typeof r === "string" && r.trim()) {
+            const parsedR = parseScopedThreadId(r.trim());
+            if (parsedR?.envId && parsedR?.threadId) return `${parsedR.envId}:${parsedR.threadId}`;
+          } else if (
+            r && typeof r === "object"
+            && typeof r.environmentId === "string" && r.environmentId.trim()
+            && typeof r.threadId === "string" && r.threadId.trim()
+          ) {
+            return `${r.environmentId.trim()}:${r.threadId.trim()}`;
+          }
+        } catch {
+          // ignore resolver errors
+        }
+      }
+      if (
+        typeof threadId === "string" && threadId.trim() && cleanBare === threadId.trim()
+        && typeof chatKey === "string" && chatKey.trim()
+      ) {
+        return chatKey.trim();
+      }
+      return null;
+    };
     let resolvedChatKey = fields.chatKey ?? null;
     if (!resolvedChatKey && fields.threadKey) {
       const parsedTk = parseScopedThreadId(fields.threadKey);
@@ -5965,21 +5997,7 @@ export function NativeBottomPill({
       } else if (fields.environmentId) {
         resolvedChatKey = `${fields.environmentId}:${fields.threadKey}`;
       } else {
-        if (typeof resolver === "function") {
-          try {
-            const r = resolver(fields.threadKey);
-            if (typeof r === "string" && r.trim()) resolvedChatKey = r.trim();
-          } catch {
-            // ignore resolver errors
-          }
-        }
-        if (
-          !resolvedChatKey
-          && typeof threadId === "string" && threadId.trim() && fields.threadKey === threadId.trim()
-          && typeof chatKey === "string" && chatKey.trim()
-        ) {
-          resolvedChatKey = chatKey.trim();
-        }
+        resolvedChatKey = resolveBareThreadKey(fields.threadKey);
       }
     }
     if (!resolvedChatKey && fields.href) {
@@ -5987,21 +6005,7 @@ export function NativeBottomPill({
       if (parsedHref?.envId && parsedHref?.threadId) {
         resolvedChatKey = `${parsedHref.envId}:${parsedHref.threadId}`;
       } else if (parsedHref?.threadId) {
-        if (typeof resolver === "function") {
-          try {
-            const r = resolver(parsedHref.threadId);
-            if (typeof r === "string" && r.trim()) resolvedChatKey = r.trim();
-          } catch {
-            // ignore resolver errors
-          }
-        }
-        if (
-          !resolvedChatKey
-          && typeof threadId === "string" && threadId.trim() && parsedHref.threadId === threadId.trim()
-          && typeof chatKey === "string" && chatKey.trim()
-        ) {
-          resolvedChatKey = chatKey.trim();
-        }
+        resolvedChatKey = resolveBareThreadKey(parsedHref.threadId);
       }
     }
     if (resolvedChatKey) {
@@ -6798,16 +6802,39 @@ export function NativeBottomPill({
             if (qEnvs.size > 1) return false;
             const envConflicts = Boolean(entryEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === entryEnv));
             if (envConflicts) return false;
-            const fieldsParsedChat = fields.chatKey ? parseScopedThreadId(fields.chatKey) : null;
-            if (fieldsParsedChat?.threadId && entry.threadId && fieldsParsedChat.threadId === entry.threadId) {
-              return true;
+            const qCanonical = resolveCanonicalAttentionTarget(fields);
+            const qResolvedChatKey = qCanonical?.baseTarget?.chatKey ?? null;
+            if (qResolvedChatKey) {
+              if (entry.chatKey) {
+                return qResolvedChatKey === entry.chatKey;
+              }
+              if (entryEnv && entry.threadId) {
+                return qResolvedChatKey === `${entryEnv}:${entry.threadId}`;
+              }
+              if (entry.threadId) {
+                const entryCanonical = resolveCanonicalAttentionTarget({
+                  threadKey: entry.threadId,
+                  project: entry.project ?? null,
+                });
+                if (entryCanonical?.baseTarget?.chatKey) {
+                  return qResolvedChatKey === entryCanonical.baseTarget.chatKey;
+                }
+                const parsedQResolved = parseScopedThreadId(qResolvedChatKey);
+                return Boolean(isDirectChat && parsedQResolved?.threadId === entry.threadId);
+              }
+              return false;
             }
-            if (fields.threadKey && (fields.threadKey === entry.threadId || fields.threadKey === entry.chatKey)) return true;
-            if (fields.href && entry.threadId) {
-              const parsedHref = parseScopedThreadId(fields.href);
-              if (parsedHref?.threadId === entry.threadId) return true;
+            const parsedHref = fields.href ? parseScopedThreadId(fields.href) : null;
+            const bareQThreadId = fields.threadKey || parsedHref?.threadId || null;
+            if (!bareQThreadId) return false;
+            if (entry.chatKey || entryEnv) {
+              if (entry.sourceThreadKey && entry.sourceThreadKey === bareQThreadId) return true;
+              if (entryItemSourceMap && q?.id && Object.prototype.hasOwnProperty.call(entryItemSourceMap, q.id)) {
+                return true;
+              }
+              return false;
             }
-            return false;
+            return Boolean(entry.threadId && (bareQThreadId === entry.threadId || bareQThreadId === entry.rawThreadId));
           });
           const baseTarget = {
             ...(entry.chatKey ? { chatKey: entry.chatKey } : entry.threadId ? { threadId: entry.threadId } : {}),
