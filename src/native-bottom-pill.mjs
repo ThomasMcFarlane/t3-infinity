@@ -100,7 +100,22 @@ export { DEFAULT_DURATION_STOPS_SECS, resolveDurationControlSpec };
 const EMPTY_LIST = Object.freeze([]);
 const MAX_SETTLED_QUESTION_IDS = 200;
 const SETTLED_QUESTION_TTL_MS = 60_000;
-const REFRESH_SILENT_RETRY_DELAYS_MS = Object.freeze([500, 1000]);
+export const REFRESH_SILENT_RETRY_DELAYS_MS = Object.freeze([250, 500, 1000, 1500, 2000, 2500]);
+export const REFRESH_SILENT_RETRY_JITTER_MS = 250;
+
+export function computeSilentRetryDelayMs(attempt, {
+  delays = REFRESH_SILENT_RETRY_DELAYS_MS,
+  jitterMs = REFRESH_SILENT_RETRY_JITTER_MS,
+  random = Math.random,
+} = {}) {
+  if (!Array.isArray(delays) || attempt < 0 || attempt >= delays.length) return null;
+  const base = delays[attempt];
+  if (!Number.isFinite(base) || base < 0) return null;
+  const maxJitter = Number.isFinite(jitterMs) && jitterMs > 0 ? jitterMs : 0;
+  const r = typeof random === "function" ? random() : 0;
+  const clampedRandom = Number.isFinite(r) ? Math.max(0, Math.min(1, r)) : 0;
+  return Math.round(base + clampedRandom * maxJitter);
+}
 const LOCAL_DRAFT_FALLBACK_STORAGE_PREFIX = "t3.pill.draftFallback.v1:";
 
 function getDraftFallbackStorage() {
@@ -4232,6 +4247,9 @@ export function NativeBottomPill({
   initialQuestions = null,
   initialIssues = null,
   disableLiveUpdates = false,
+  silentRetryDelays = REFRESH_SILENT_RETRY_DELAYS_MS,
+  silentRetryJitterMs = REFRESH_SILENT_RETRY_JITTER_MS,
+  silentRetryRandom = Math.random,
 }) {
   const { useCallback, useEffect, useRef, useState, useSyncExternalStore } = React;
   const useMemoHook = typeof React.useMemo === "function" ? React.useMemo : (factory) => factory();
@@ -5702,9 +5720,6 @@ export function NativeBottomPill({
       return;
     }
 
-    const hadScopedCachedItems = cachedMomentoScopeKeyRef.current === opScopeKey
-      && hasCachedMomentoItemsForScopeRef.current;
-
     const qOk = qResult.status === "fulfilled" && Array.isArray(qResult.value);
     const iOk = iResult.status === "fulfilled" && (usePinnedFeed ? Boolean(iResult.value && typeof iResult.value === "object") : Array.isArray(iResult.value));
     const qErr = qResult.status === "rejected" ? qResult.reason : null;
@@ -5858,51 +5873,59 @@ export function NativeBottomPill({
         : "Unable to load Momento updates.";
       const allErrorsTransient = (!qErr || isTransientMomentoSyncError(qErr))
         && (!iErr || isTransientMomentoSyncError(iErr));
+      const retryDelays = Array.isArray(silentRetryDelays)
+        ? silentRetryDelays
+        : REFRESH_SILENT_RETRY_DELAYS_MS;
       const canSilentRetry = !opts?.skipSilentRetry
-        && hadScopedCachedItems
         && allErrorsTransient
         && !signal?.aborted
         && isMountedRef.current
         && activeScopeKeyRef.current === opScopeKey
         && seq === refreshSeqRef.current;
       const retryAttempt = refreshRetryAttemptRef.current;
-      if (canSilentRetry && retryAttempt < REFRESH_SILENT_RETRY_DELAYS_MS.length) {
-        const delayMs = REFRESH_SILENT_RETRY_DELAYS_MS[retryAttempt];
-        refreshRetryAttemptRef.current = retryAttempt + 1;
-        cancelRefreshRetryTimer();
-        const onAbort = () => {
+      if (canSilentRetry && retryAttempt < retryDelays.length) {
+        const delayMs = computeSilentRetryDelayMs(retryAttempt, {
+          delays: retryDelays,
+          jitterMs: silentRetryJitterMs,
+          random: silentRetryRandom,
+        });
+        if (delayMs !== null) {
+          refreshRetryAttemptRef.current = retryAttempt + 1;
           cancelRefreshRetryTimer();
-          refreshRetryAttemptRef.current = 0;
-        };
-        if (signal && typeof signal.addEventListener === "function") {
-          signal.addEventListener("abort", onAbort, { once: true });
-          refreshRetryAbortCleanupRef.current = () => {
-            signal.removeEventListener?.("abort", onAbort);
+          const onAbort = () => {
+            cancelRefreshRetryTimer();
+            refreshRetryAttemptRef.current = 0;
           };
-        }
-        refreshRetryTimerRef.current = setTimeout(() => {
-          cancelRefreshRetryTimer();
-          if (
-            !isMountedRef.current
-            || signal?.aborted
-            || activeChatKeyRef.current !== opChatKey
-            || activeScopeKeyRef.current !== opScopeKey
-            || seq !== refreshSeqRef.current
-          ) {
-            if (signal?.aborted) {
-              refreshRetryAttemptRef.current = 0;
-            }
-            return;
+          if (signal && typeof signal.addEventListener === "function") {
+            signal.addEventListener("abort", onAbort, { once: true });
+            refreshRetryAbortCleanupRef.current = () => {
+              signal.removeEventListener?.("abort", onAbort);
+            };
           }
-          void refreshData(signal, { isSilentRetry: true });
-        }, delayMs);
-        return;
+          refreshRetryTimerRef.current = setTimeout(() => {
+            cancelRefreshRetryTimer();
+            if (
+              !isMountedRef.current
+              || signal?.aborted
+              || activeChatKeyRef.current !== opChatKey
+              || activeScopeKeyRef.current !== opScopeKey
+              || seq !== refreshSeqRef.current
+            ) {
+              if (signal?.aborted) {
+                refreshRetryAttemptRef.current = 0;
+              }
+              return;
+            }
+            void refreshData(signal, { isSilentRetry: true });
+          }, delayMs);
+          return;
+        }
       }
       cancelRefreshRetryTimer();
       refreshRetryAttemptRef.current = 0;
       setLoadError(msg);
     }
-  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer]);
+  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer, silentRetryDelays, silentRetryJitterMs, silentRetryRandom]);
 
   useEffect(() => {
     if (!client || disableLiveUpdates) return undefined;
@@ -5914,6 +5937,9 @@ export function NativeBottomPill({
       },
       onEvent: (evt, _id, eventName) => {
         if (ac.signal.aborted) return;
+        cancelRefreshRetryTimer();
+        refreshRetryAttemptRef.current = 0;
+        setLoadError(null);
         const rawType = (typeof evt?.kind === "string" && evt.kind.trim())
           || (typeof evt?.type === "string" && evt.type.trim())
           || (typeof eventName === "string" ? eventName.trim() : "");

@@ -2,10 +2,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  RETRY_BASE_MS,
+  RETRY_MAX_MS,
+  SSE_RETRY_BASE_MS,
+  SSE_RETRY_JITTER_MS,
+  SSE_RETRY_MAX_MS,
   buildFeedItems,
+  createMomentoApiClient,
   extractThreadIdFromLink,
   parseScopedThreadId,
+  retryDelayMs,
   scopeItemsToThreadTree,
+  sseRetryDelayMs,
 } from "../src/momento-api-client.mjs";
 
 test("mo-eij00q R4 #1: buildFeedItems preserves conflicting environments across lease, worker, and issue", () => {
@@ -249,4 +257,76 @@ test("mo-eij00q R4 #4: opaque delegated thread IDs with embedded %3A are never c
     },
   );
   assert.deepEqual(scoped.items.map((i) => i.id), ["mo-delegated-live"]);
+});
+
+test("mo-ajjo9e: sseRetryDelayMs uses fast jittered exponential backoff without shrinking auth retryDelayMs", () => {
+  assert.equal(RETRY_BASE_MS, 2_000);
+  assert.equal(RETRY_MAX_MS, 60_000);
+  assert.equal(retryDelayMs(0), 2_000);
+
+  assert.equal(SSE_RETRY_BASE_MS, 250);
+  assert.equal(SSE_RETRY_JITTER_MS, 250);
+  assert.equal(SSE_RETRY_MAX_MS, 30_000);
+
+  assert.equal(sseRetryDelayMs(0, { random: () => 0 }), 250);
+  assert.equal(sseRetryDelayMs(0, { random: () => 1 }), 500);
+  assert.equal(sseRetryDelayMs(1, { random: () => 0 }), 500);
+  assert.equal(sseRetryDelayMs(1, { random: () => 0.5 }), 625);
+  assert.equal(sseRetryDelayMs(2, { random: () => 0 }), 1000);
+  assert.equal(sseRetryDelayMs(3, { random: () => 0 }), 2000);
+  assert.equal(sseRetryDelayMs(12, { random: () => 1 }), 30_000);
+});
+
+test("mo-ajjo9e: startLiveUpdates reconnects quickly with jittered backoff after transient SSE 503", async () => {
+  let streamCalls = 0;
+  let openCount = 0;
+  let refreshCount = 0;
+  const origSetTimeout = globalThis.setTimeout;
+  const reconnectDelays = [];
+
+  const client = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    sseDebounceMs: 10,
+    sseReconnectRandom: () => 0.2,
+    tokenExchangeImpl: async () => ({ token: "tok-test", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url) => {
+      if (String(url).includes("/api/v1/events/stream")) {
+        streamCalls += 1;
+        if (streamCalls === 1) {
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        return new Response("", {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return new Response("[]", { status: 200 });
+    },
+  });
+
+  try {
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms >= 250 && ms <= 500) {
+        reconnectDelays.push(ms);
+        return origSetTimeout(fn, 15, ...args);
+      }
+      return origSetTimeout(fn, ms, ...args);
+    };
+
+    const stop = client.startLiveUpdates({
+      intervalMs: 0,
+      onOpen: () => { openCount += 1; },
+      onRefresh: () => { refreshCount += 1; },
+    });
+
+    await new Promise((r) => origSetTimeout(r, 80));
+    stop();
+
+    assert.ok(streamCalls >= 2, `expected reconnect attempt after 503, got ${streamCalls}`);
+    assert.ok(openCount >= 1, "expected stream to reopen after transient 503");
+    assert.equal(reconnectDelays[0], 300, "expected 250ms base + 0.2 * 250ms jitter = 300ms");
+    assert.ok(refreshCount <= 1, "at most one refresh on stream reopen");
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
 });

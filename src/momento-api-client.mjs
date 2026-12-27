@@ -56,6 +56,9 @@ export const HOST_QUESTION_SYNC_CHANNEL = "t3-momento-question-sync";
 export const MOMENTO_QUESTION_SYNC_CHANNEL = "momento-question-sync";
 export const RETRY_BASE_MS = 2_000;
 export const RETRY_MAX_MS = 60_000;
+export const SSE_RETRY_BASE_MS = 250;
+export const SSE_RETRY_MAX_MS = 30_000;
+export const SSE_RETRY_JITTER_MS = 250;
 export const MIN_TOKEN_REFRESH_MS = 15_000;
 export const DEFAULT_TOKEN_REFRESH_MS = 20 * 60_000;
 export const DEFAULT_TOKEN_EXCHANGE_TIMEOUT_MS = 15_000;
@@ -161,6 +164,18 @@ const WAITING_ISSUE_STATUSES = new Set([
 export function retryDelayMs(failures) {
   const safeFailures = Math.max(0, Math.min(Number.isFinite(failures) ? Math.floor(failures) : 0, 16));
   return Math.min(RETRY_MAX_MS, RETRY_BASE_MS * (2 ** safeFailures));
+}
+
+/**
+ * Fast bounded exponential backoff with jitter for SSE reconnects during rolling
+ * pod handoffs and transient stream drops.
+ */
+export function sseRetryDelayMs(failures, { random = Math.random } = {}) {
+  const safeFailures = Math.max(0, Math.min(Number.isFinite(failures) ? Math.floor(failures) : 0, 16));
+  const base = Math.min(SSE_RETRY_MAX_MS, SSE_RETRY_BASE_MS * (2 ** safeFailures));
+  const r = typeof random === "function" ? random() : 0;
+  const clampedRandom = Number.isFinite(r) ? Math.max(0, Math.min(1, r)) : 0;
+  return Math.min(SSE_RETRY_MAX_MS, Math.round(base + clampedRandom * SSE_RETRY_JITTER_MS));
 }
 
 function isPrivateLanIpv4(hostname) {
@@ -2729,6 +2744,7 @@ export function createMomentoApiClient({
   tokenExchangeImpl = fetchTailscaleWidgetToken,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
   sseDebounceMs = DEFAULT_SSE_DEBOUNCE_MS,
+  sseReconnectRandom = Math.random,
   tokenExchangeTimeoutMs = DEFAULT_TOKEN_EXCHANGE_TIMEOUT_MS,
 } = {}) {
   const validOrigin = validateMomentoOrigin(origin);
@@ -3549,7 +3565,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         onError?.(err);
       }
       if (!stopped) {
-        const delay = retryDelayMs(sseFailures);
+        const delay = sseRetryDelayMs(sseFailures, { random: sseReconnectRandom });
         sseFailures += 1;
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
