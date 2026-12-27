@@ -2008,3 +2008,42 @@ test("mo-41xl1c: navigationMode 'direct' validates, matches safe paths, and navi
     resetRightPanelDeepLinksForTests();
   }
 });
+
+test("RightPanelSurfaceFrame sets allow=\"fullscreen\" and allowFullScreen on iframe (mo-uecpqq)", () => {
+  const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+  const fakeReact = {
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+    useRef: (init) => ({ current: init }),
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+    useEffect: () => {},
+    useSyncExternalStore: (_sub, getSnap) => getSnap(),
+  };
+  const tree = RightPanelSurfaceFrame({
+    React: fakeReact,
+    jsx,
+    surface: { id: "custom-panel:momento", kind: "custom-panel", panelId: "momento", title: "Momento" },
+    panels: [{ id: "momento", title: "Momento", url: "https://momento.example/embed/panel", scopes: ["thread"] }],
+    panelsLoaded: true,
+    theme: "dark",
+    context: { scope: "thread", threadId: "t-1", chatKey: "hq0:t-1" },
+  });
+  const findIframe = (node) => {
+    if (!node || typeof node !== "object") return null;
+    if (node.type === "iframe") return node;
+    const ch = node.props?.children;
+    if (Array.isArray(ch)) {
+      for (const c of ch) {
+        const found = findIframe(c);
+        if (found) return found;
+      }
+      return null;
+    }
+    return findIframe(ch);
+  };
+  const iframe = findIframe(tree);
+  assert.ok(iframe, "iframe should render");
+  assert.equal(iframe.props.allow, "fullscreen");
+  assert.equal(iframe.props.allowFullScreen, true);
+  assert.equal(iframe.props.sandbox, "allow-scripts allow-same-origin allow-forms allow-popups");
+});
