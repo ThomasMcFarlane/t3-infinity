@@ -9,6 +9,7 @@ import {
   MAX_PROMPT_MEDIA_ITEMS,
   MAX_QUESTION_MEDIA_ITEMS,
   buildApprovalAnswerBody,
+  buildPromptDraftPayload,
   buildStructuredAnswers,
   collectAuthorizedMediaEntries,
   collectAuthorizedMediaUrls,
@@ -16,6 +17,7 @@ import {
   createMomentoApiClient,
   filterIssuesByScope,
   filterQuestionsByScope,
+  hydrateDraftsFromQuestion,
   isAllowedAttachmentMimeType,
   isApprovalQuestion,
   isMomentoAttachmentUrl,
@@ -4778,7 +4780,7 @@ test("NativeBottomPill keys media cache by kind:url across same prompt and quest
     renderSeq();
     await new Promise((r) => setTimeout(r, 25));
     const treeVid = renderSeq();
-    assert.equal(fetchCalls.length, 2, "transition from image to video must refetch with video kind check");
+    assert.equal(fetchCalls.filter((u) => u.includes("/attachments/")).length, 2, "transition from image to video must refetch with video kind check");
     assert.equal(findOne(treeVid, (n) => n.type === "video" && n.props?.className === "ast-qmedia-video"), null);
     const errFig2 = findOne(
       treeVid,
@@ -5765,4 +5767,1464 @@ test("mo-ug8ly5: approval list single vs multi-card scroll layout & GPU-composit
   const multiList = findOne(multiTree, (n) => n.props?.["data-t3-pill-approvals-list"] === "true");
   assert.ok(multiList, "multi approval list should render");
   assert.doesNotMatch(multiList.props.className, /\bis-single\b/, "multi approval stack must not set .is-single");
+});
+
+test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize and filter drafts", () => {
+  const question = {
+    id: "moq-draft-1",
+    prompts: [
+      {
+        id: "p1",
+        prompt: "Pick one",
+        multi_select: false,
+        allow_free_text: true,
+        options: [
+          { id: "opt-a", label: "Alpha" },
+          { id: "opt-b", label: "Beta" },
+        ],
+      },
+      {
+        id: "p2",
+        prompt: "Pick many",
+        multi_select: true,
+        allow_free_text: false,
+        options: [
+          { id: "opt-x", label: "X" },
+          { id: "opt-y", label: "Y" },
+        ],
+      },
+    ],
+    draft_answers: {
+      p1: {
+        selected_option_ids: ["opt-a", "opt-b", "stale-opt"],
+        selected_labels: ["Alpha", "Beta"],
+        free_text: "hello world",
+      },
+      p2: {
+        selected_option_ids: ["opt-x", "opt-y", "opt-x", "unknown"],
+        free_text: "should be ignored",
+      },
+    },
+  };
+
+  const hydrated = hydrateDraftsFromQuestion(question);
+  assert.deepEqual(hydrated, {
+    p1: { selectedOptionIds: ["opt-a"], freeText: "hello world" },
+    p2: { selectedOptionIds: ["opt-x", "opt-y"], freeText: "" },
+  });
+
+  assert.deepEqual(buildPromptDraftPayload(question.prompts[0], hydrated.p1), {
+    selected_option_ids: ["opt-a"],
+    selected_labels: ["Alpha"],
+    free_text: "hello world",
+  });
+  assert.deepEqual(buildPromptDraftPayload(question.prompts[1], { selectedOptionIds: ["opt-y"], freeText: "ignored" }), {
+    selected_option_ids: ["opt-y"],
+    selected_labels: ["Y"],
+  });
+  assert.equal(buildPromptDraftPayload(question.prompts[0], { selectedOptionIds: [], freeText: "   " }), null);
+});
+
+test("mo-5kqpo9: saveQuestionDraft sends PUT with bearer auth, merge flag, and handles 409 cleanly", async () => {
+  const requests = [];
+  let nextStatus = 200;
+  let nextBody = {
+    id: "moq-draft-api",
+    draft_answers: {
+      p1: { selected_option_ids: ["opt-a"], selected_labels: ["Alpha"] },
+    },
+  };
+
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "motw_test_token", ttl_seconds: 3600 }),
+    fetchImpl: async (url, init) => {
+      requests.push({ url, init });
+      return new Response(JSON.stringify(nextBody), {
+        status: nextStatus,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  const saved = await client.saveQuestionDraft(
+    "moq-draft-api",
+    { p1: { selected_option_ids: ["opt-a"], selected_labels: ["Alpha"] } },
+    { merge: true },
+  );
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, "https://momento.example/api/v1/questions/moq-draft-api/draft");
+  assert.equal(requests[0].init.method, "PUT");
+  assert.equal(requests[0].init.headers.Authorization, "Bearer motw_test_token");
+  assert.deepEqual(JSON.parse(requests[0].init.body), {
+    draft_answers: {
+      p1: { selected_option_ids: ["opt-a"], selected_labels: ["Alpha"] },
+    },
+    merge: true,
+  });
+  assert.deepEqual(saved, nextBody);
+
+  // 409 Conflict (terminal question) resolves to null without throwing.
+  nextStatus = 409;
+  nextBody = { error: "Question is already answered." };
+  const terminalResult = await client.saveQuestionDraft("moq-draft-api", { p1: null }, { merge: true });
+  assert.equal(terminalResult, null);
+
+  // Non-409 failure throws with HTTP status attached.
+  nextStatus = 500;
+  nextBody = { error: "Internal server error" };
+  await assert.rejects(
+    () => client.saveQuestionDraft("moq-draft-api", { p1: null }, { merge: true }),
+    (err) => err.status === 500 && /Internal server error/.test(err.message),
+  );
+});
+
+test("mo-5kqpo9: NativeBottomPill hydrates Q1 draft on reload, persists option clicks, syncs SSE draft updates, and submits full answer", async () => {
+  const savedDraftCalls = [];
+  const answeredCalls = [];
+  let sseOnEvent = null;
+  let listCalls = 0;
+
+  const baseQuestion = {
+    id: "moq-multi-draft",
+    title: "Multi-step draft test",
+    status: "open",
+    thread_key: "hq0:t-draft",
+    prompts: [
+      {
+        id: "q1",
+        prompt: "First step",
+        multi_select: false,
+        allow_free_text: true,
+        options: [
+          { id: "q1-a", label: "Option A" },
+          { id: "q1-b", label: "Option B" },
+        ],
+      },
+      {
+        id: "q2",
+        prompt: "Second step",
+        multi_select: false,
+        allow_free_text: true,
+        options: [
+          { id: "q2-a", label: "Choice A" },
+          { id: "q2-b", label: "Choice B" },
+        ],
+      },
+    ],
+  };
+
+  let serverDraftAnswers = {
+    q1: {
+      selected_option_ids: ["q1-a"],
+      selected_labels: ["Option A"],
+      free_text: "persisted note",
+    },
+  };
+
+  const fakeClient = {
+    async listQuestionsForThread() {
+      listCalls += 1;
+      return [{
+        ...baseQuestion,
+        draft_answers: serverDraftAnswers,
+      }];
+    },
+    async listIssues() { return []; },
+    async saveQuestionDraft(id, draftAnswers, opts) {
+      savedDraftCalls.push({ id, draftAnswers, opts });
+      serverDraftAnswers = opts?.merge ? { ...serverDraftAnswers, ...draftAnswers } : draftAnswers;
+      return {
+        ...baseQuestion,
+        draft_answers: serverDraftAnswers,
+      };
+    },
+    async answerQuestion(id, body) {
+      answeredCalls.push({ id, body });
+      return { ok: true };
+    },
+    async dismissQuestion() { return { ok: true }; },
+    startLiveUpdates({ onEvent }) {
+      sseOnEvent = onEvent;
+      return () => {};
+    },
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example",
+      apiClient: fakeClient,
+      widgetId: "native-pill-draft-test",
+      context: { chatKey: "hq0:t-draft", threadId: "t-draft", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+    });
+    host.flush();
+    return out;
+  };
+
+  render();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(listCalls >= 1, "initial refresh loads questions from server");
+  let tree = render();
+
+  // Q1 should be hydrated from server draft_answers.
+  const q1OptA = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a");
+  assert.ok(q1OptA, "Q1 option A rendered");
+  assert.equal(q1OptA.props["aria-checked"], "true", "Q1 option A hydrated as checked");
+  const q1Ta = findOne(tree, (n) => n.type === "textarea");
+  assert.equal(q1Ta.props.value, "persisted note", "Q1 free text hydrated from server draft");
+
+  // Toggle Q1 option B -> should persist immediately via saveQuestionDraft with merge: true.
+  const q1OptB = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b");
+  q1OptB.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(savedDraftCalls.length, 1, "option click saves draft immediately");
+  assert.equal(savedDraftCalls[0].id, "moq-multi-draft");
+  assert.equal(savedDraftCalls[0].opts.merge, true);
+  assert.deepEqual(savedDraftCalls[0].draftAnswers, {
+    q1: {
+      selected_option_ids: ["q1-b"],
+      selected_labels: ["Option B"],
+      free_text: "persisted note",
+    },
+  });
+
+  // SSE question.draft_updated arrives from another tab: updates Q2 draft while preserving focused Q1 typing.
+  tree = render();
+  const activeTa = findOne(tree, (n) => n.type === "textarea");
+  activeTa.props.onFocus();
+  assert.equal(typeof sseOnEvent, "function", "SSE onEvent wired");
+  sseOnEvent({
+    kind: "question.draft_updated",
+    question_id: "moq-multi-draft",
+    draft_answers: {
+      q1: { selected_option_ids: ["q1-a"], selected_labels: ["Option A"], free_text: "remote overwrite" },
+      q2: { selected_option_ids: ["q2-b"], selected_labels: ["Choice B"], free_text: "from other tab" },
+    },
+  });
+  activeTa.props.onBlur();
+  tree = render();
+
+  // Q1 keeps local value (was focused when SSE arrived).
+  const q1OptBAfterSse = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b");
+  assert.equal(q1OptBAfterSse.props["aria-checked"], "true", "focused Q1 selection was not clobbered by SSE");
+  assert.equal(findOne(tree, (n) => n.type === "textarea").props.value, "persisted note", "focused Q1 text was not clobbered by SSE");
+
+  // Advance to Q2 -> should have remote SSE draft hydrated and submit full multi-question answer.
+  const nextBtn = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-action"] === "next-step");
+  assert.ok(nextBtn, "Next button rendered on Q1");
+  nextBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+
+  const q2OptB = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q2-b");
+  assert.ok(q2OptB, "Q2 option B rendered");
+  assert.equal(q2OptB.props["aria-checked"], "true", "Q2 option B hydrated via SSE draft_updated");
+  assert.equal(findOne(tree, (n) => n.type === "textarea").props.value, "from other tab", "Q2 text hydrated via SSE draft_updated");
+
+  // Submit full multi-question answer.
+  const form = findOne(tree, (n) => n.type === "form");
+  assert.ok(form, "question form rendered");
+  await form.props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(answeredCalls.length, 1, "answerQuestion called once");
+  assert.deepEqual(answeredCalls[0].body.answers, {
+    q1: {
+      selected_option_ids: ["q1-b"],
+      selected_labels: ["Option B"],
+      free_text: "persisted note",
+    },
+    q2: {
+      selected_option_ids: ["q2-b"],
+      selected_labels: ["Choice B"],
+      free_text: "from other tab",
+    },
+  });
+
+  host.cleanup();
+});
+
+test("NativeBottomPill: serialized draft queue, stale refresh guard, failed submit recovery, Enter focus handoff, and metadata-only SSE clear (mo-5kqpo9 R1)", async () => {
+  let sseOnEvent = null;
+  let serverDraftAnswers = {
+    q1: { selected_option_ids: ["q1-a"], selected_labels: ["Option A"], free_text: "" },
+  };
+  const saveLog = [];
+  let inFlightSaves = 0;
+  let maxConcurrentSaves = 0;
+  let failNextSave = false;
+  let failNextSubmit = false;
+  let delayedListResolve = null;
+
+  const baseQuestion = {
+    id: "moq-r1-races",
+    title: "Race safety test",
+    status: "open",
+    project: "ThomasMcFarlane/t3-custom-frontend",
+    thread_key: "hq0:t-r1",
+    prompts: [
+      {
+        id: "q1",
+        prompt: "Step 1",
+        multi_select: true,
+        allow_free_text: true,
+        options: [
+          { id: "q1-a", label: "Option A" },
+          { id: "q1-b", label: "Option B" },
+          { id: "q1-c", label: "Option C" },
+        ],
+      },
+      {
+        id: "q2",
+        prompt: "Step 2",
+        multi_select: false,
+        allow_free_text: true,
+        options: [
+          { id: "q2-a", label: "Choice A" },
+        ],
+      },
+    ],
+  };
+
+  let holdListOnce = false;
+  const fakeClient = {
+    async listQuestionsForThread() {
+      const snapshot = JSON.parse(JSON.stringify(serverDraftAnswers));
+      if (holdListOnce) {
+        holdListOnce = false;
+        await new Promise((resolve) => { delayedListResolve = resolve; });
+      }
+      return [{ ...baseQuestion, draft_answers: snapshot }];
+    },
+    async listIssues() { return []; },
+    async saveQuestionDraft(id, draftAnswers, opts) {
+      inFlightSaves += 1;
+      maxConcurrentSaves = Math.max(maxConcurrentSaves, inFlightSaves);
+      saveLog.push({ id, draftAnswers: JSON.parse(JSON.stringify(draftAnswers)), opts });
+      await new Promise((r) => setTimeout(r, 25));
+      inFlightSaves -= 1;
+      if (failNextSave) {
+        failNextSave = false;
+        const err = new Error("HTTP 500");
+        err.status = 500;
+        throw err;
+      }
+      if (opts?.merge) {
+        const next = { ...(serverDraftAnswers ?? {}) };
+        for (const [k, v] of Object.entries(draftAnswers ?? {})) {
+          if (v === null) delete next[k];
+          else next[k] = v;
+        }
+        serverDraftAnswers = Object.keys(next).length > 0 ? next : null;
+      } else {
+        serverDraftAnswers = draftAnswers;
+      }
+      return { ...baseQuestion, draft_answers: serverDraftAnswers };
+    },
+    async answerQuestion() {
+      if (failNextSubmit) {
+        failNextSubmit = false;
+        throw new Error("HTTP 500 submit failed");
+      }
+      return { ok: true };
+    },
+    async dismissQuestion() { return { ok: true }; },
+    startLiveUpdates({ onEvent }) {
+      sseOnEvent = onEvent;
+      return () => {};
+    },
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example",
+      apiClient: fakeClient,
+      widgetId: "native-pill-r1-test",
+      context: { chatKey: "hq0:t-r1", threadId: "t-r1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+    });
+    host.flush();
+    return out;
+  };
+
+  render();
+  await new Promise((r) => setTimeout(r, 15));
+  let tree = render();
+
+  // 1 & 2. Rapid multi-select toggles (B then C) while a stale refresh is in flight.
+  holdListOnce = true;
+  sseOnEvent({ kind: "question.draft_updated", question_id: "moq-r1-races" }); // metadata-only SSE triggers refresh
+  await new Promise((r) => setTimeout(r, 5));
+  const optB = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b");
+  optB.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  const optC = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-c");
+  optC.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(maxConcurrentSaves, 1, "at most one draft PUT in flight per question (serialized queue)");
+  // Resolve stale refresh that started before B & C saves completed.
+  delayedListResolve?.();
+  await new Promise((r) => setTimeout(r, 15));
+  tree = render();
+  assert.deepEqual(serverDraftAnswers?.q1?.selected_option_ids, ["q1-a", "q1-b", "q1-c"], "all three options preserved on server");
+  assert.equal(findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b").props["aria-checked"], "true", "stale refresh did not overwrite B");
+  assert.equal(findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-c").props["aria-checked"], "true", "stale refresh did not overwrite C");
+
+  // 4. Enter-advance from Q1 to Q2 preserves focus protection on Q2.
+  const q1Ta = findOne(tree, (n) => n.type === "textarea");
+  q1Ta.props.onFocus();
+  q1Ta.props.onKeyDown({ key: "Enter", shiftKey: false, isComposing: false, preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  const q2Ta = findOne(tree, (n) => n.type === "textarea");
+  assert.equal(q2Ta.props["data-t3-pill-prompt-id"], "q2", "textarea now targets q2");
+  q2Ta.props.onChange({ target: { value: "hello " } });
+  // Simulate server returning trimmed "hello" via SSE while user is still typing Q2.
+  serverDraftAnswers = { ...serverDraftAnswers, q2: { selected_option_ids: [], selected_labels: [], free_text: "hello" } };
+  sseOnEvent({ kind: "question.draft_updated", question_id: "moq-r1-races" });
+  await new Promise((r) => setTimeout(r, 15));
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.type === "textarea").props.value, "hello ", "focused Q2 text with trailing space is not clobbered");
+
+  // 3. Failed submit (500) before debounce fires must restore dirty protection and persist draft.
+  failNextSubmit = true;
+  const form = findOne(tree, (n) => n.type === "form");
+  await form.props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 50));
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.type === "textarea").props.value, "hello ", "failed submit kept typed Q2 text");
+  assert.equal(serverDraftAnswers?.q2?.free_text, "hello", "failed submit re-persisted Q2 draft to server");
+  findOne(tree, (n) => n.type === "textarea").props.onBlur();
+
+  // 5. Metadata-only SSE question.draft_updated clears local draft when server has draft_answers: null.
+  serverDraftAnswers = null;
+  sseOnEvent({ kind: "question.draft_updated", question_id: "moq-r1-races" });
+  await new Promise((r) => setTimeout(r, 20));
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.type === "textarea").props.value, "", "metadata-only SSE clear wiped clean unfocused Q2 draft");
+
+  // 6. Failed save (500) automatically retries and succeeds.
+  failNextSave = true;
+  const beforeRetryCount = saveLog.length;
+  const q2OptA = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q2-a");
+  q2OptA.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 650));
+  assert.ok(saveLog.length >= beforeRetryCount + 2, "failed 500 draft save automatically retried");
+  assert.deepEqual(serverDraftAnswers?.q2?.selected_option_ids, ["q2-a"], "retried draft save landed on server");
+
+  host.cleanup();
+});
+
+test("NativeBottomPill: bounded draft retries (no tight loop on permanent/repeated errors) and keepalive unload flush behind in-flight save (mo-5kqpo9 R2)", async () => {
+  const baseQuestion = {
+    id: "moq-r2-retry-cap",
+    title: "Retry cap test",
+    status: "open",
+    project: "ThomasMcFarlane/t3-custom-frontend",
+    thread_key: "hq0:t-r2",
+    prompts: [
+      {
+        id: "q1",
+        prompt: "Step 1",
+        multi_select: true,
+        allow_free_text: true,
+        options: [
+          { id: "q1-a", label: "Option A" },
+          { id: "q1-b", label: "Option B" },
+        ],
+      },
+    ],
+  };
+
+  // Case 1: Permanent 404/405 must NOT retry at all (1 PUT only).
+  let permCalls = 0;
+  const permClient = {
+    async listQuestionsForThread() { return [baseQuestion]; },
+    async listIssues() { return []; },
+    async saveQuestionDraft() {
+      permCalls += 1;
+      const err = new Error("HTTP 404");
+      err.status = 404;
+      throw err;
+    },
+    startLiveUpdates() { return () => {}; },
+  };
+  const host1 = makeStatefulReact();
+  const render1 = () => {
+    host1.reset();
+    const out = NativeBottomPill({
+      React: host1.React,
+      jsx,
+      momentoOrigin: "https://momento.example",
+      apiClient: permClient,
+      widgetId: "native-pill-r2-perm",
+      context: { chatKey: "hq0:t-r2", threadId: "t-r2", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+    });
+    host1.flush();
+    return out;
+  };
+  render1();
+  await new Promise((r) => setTimeout(r, 15));
+  let tree1 = render1();
+  findOne(tree1, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+    .props.onClick({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 650));
+  assert.equal(permCalls, 1, "permanent 404 stops after 1 attempt with zero retries");
+  host1.cleanup();
+
+  // Case 2: Immediate auth_backoff rejection must NOT spin in a tight microtask loop.
+  let authCalls = 0;
+  const authClient = {
+    async listQuestionsForThread() { return [baseQuestion]; },
+    async listIssues() { return []; },
+    saveQuestionDraft() {
+      authCalls += 1;
+      const err = new Error("auth_backoff");
+      err.code = "auth_backoff";
+      err.retryAfterMs = 2000;
+      return Promise.reject(err);
+    },
+    startLiveUpdates() { return () => {}; },
+  };
+  const host2 = makeStatefulReact();
+  const render2 = () => {
+    host2.reset();
+    const out = NativeBottomPill({
+      React: host2.React,
+      jsx,
+      momentoOrigin: "https://momento.example",
+      apiClient: authClient,
+      widgetId: "native-pill-r2-auth",
+      context: { chatKey: "hq0:t-r2", threadId: "t-r2", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+    });
+    host2.flush();
+    return out;
+  };
+  render2();
+  await new Promise((r) => setTimeout(r, 15));
+  let tree2 = render2();
+  findOne(tree2, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+    .props.onClick({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(authCalls, 1, "immediate auth_backoff rejection waits for backoff timer instead of spinning");
+  host2.cleanup();
+
+  // Case 3: Unload (pagehide) flushes pendingPrompts queued behind an in-flight save with keepalive: true.
+  const unloadCalls = [];
+  let releaseFirstSave = null;
+  const unloadClient = {
+    async listQuestionsForThread() { return [baseQuestion]; },
+    async listIssues() { return []; },
+    saveQuestionDraft(id, draftAnswers, opts) {
+      unloadCalls.push({ id, draftAnswers: JSON.parse(JSON.stringify(draftAnswers)), opts });
+      if (unloadCalls.length === 1) {
+        return new Promise((resolve) => { releaseFirstSave = resolve; });
+      }
+      return Promise.resolve({ ...baseQuestion, draft_answers: draftAnswers });
+    },
+    startLiveUpdates() { return () => {}; },
+  };
+  const listeners = new Map();
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    addEventListener(name, fn) { listeners.set(name, fn); },
+    removeEventListener(name) { listeners.delete(name); },
+  };
+  try {
+    const host3 = makeStatefulReact();
+    const render3 = () => {
+      host3.reset();
+      const out = NativeBottomPill({
+        React: host3.React,
+        jsx,
+        momentoOrigin: "https://momento.example",
+        apiClient: unloadClient,
+        widgetId: "native-pill-r2-unload",
+        context: { chatKey: "hq0:t-r2", threadId: "t-r2", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+      });
+      host3.flush();
+      return out;
+    };
+    render3();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree3 = render3();
+    // First click starts slow in-flight save.
+    findOne(tree3, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree3 = render3();
+    // Second click queues behind in-flight save.
+    findOne(tree3, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(unloadCalls.length, 1, "second click queued behind in-flight save");
+    // Fire pagehide while first save is still in flight.
+    listeners.get("pagehide")?.();
+    assert.equal(unloadCalls.length, 2, "pagehide immediately flushed queued pendingPrompts");
+    assert.equal(unloadCalls[1].opts?.keepalive, true, "unload flush used keepalive: true");
+    assert.deepEqual(unloadCalls[1].draftAnswers?.q1?.selected_option_ids, ["q1-a", "q1-b"], "unload flush sent latest combined selection");
+    releaseFirstSave?.({ ...baseQuestion, draft_answers: null });
+    host3.cleanup();
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
+
+test("NativeBottomPill: R3 review fixes — abort on unload, newer edit survives 4xx, no auth_backoff retry timer, visibilitychange flush, terminal 409 halt (mo-5kqpo9 R3)", async () => {
+  const baseQuestion = {
+    id: "moq-r3-fixes",
+    title: "R3 draft persistence fixes",
+    status: "open",
+    project: "ThomasMcFarlane/t3-custom-frontend",
+    thread_key: "hq0:t-r3",
+    prompts: [
+      {
+        id: "q1",
+        prompt: "Step 1",
+        multi_select: true,
+        allow_free_text: true,
+        options: [
+          { id: "q1-a", label: "Option A" },
+          { id: "q1-b", label: "Option B" },
+        ],
+      },
+      {
+        id: "q2",
+        prompt: "Step 2",
+        multi_select: false,
+        allow_free_text: true,
+        options: [{ id: "q2-a", label: "Two A" }],
+      },
+    ],
+  };
+
+  const mountPill = (apiClient, widgetId) => {
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example",
+        apiClient,
+        widgetId,
+        context: { chatKey: "hq0:t-r3", threadId: "t-r3", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+      });
+      host.flush();
+      return out;
+    };
+    return { host, render };
+  };
+
+  // 1. Unload flush aborts an in-flight draft PUT before sending the keepalive: true PUT.
+  {
+    const calls = [];
+    const windowListeners = new Map();
+    const prevWindow = globalThis.window;
+    globalThis.window = {
+      addEventListener(name, fn) { windowListeners.set(name, fn); },
+      removeEventListener(name) { windowListeners.delete(name); },
+    };
+    try {
+      const client = {
+        async listQuestionsForThread() { return [baseQuestion]; },
+        async listIssues() { return []; },
+        saveQuestionDraft(id, draftAnswers, opts) {
+          const entry = {
+            id,
+            draftAnswers: JSON.parse(JSON.stringify(draftAnswers)),
+            opts,
+            abortedBeforeNext: false,
+          };
+          calls.push(entry);
+          if (calls.length === 1) {
+            return new Promise((_resolve, reject) => {
+              opts?.signal?.addEventListener?.("abort", () => {
+                const err = new Error("Aborted");
+                err.name = "AbortError";
+                reject(err);
+              });
+            });
+          }
+          entry.abortedBeforeNext = Boolean(calls[0].opts?.signal?.aborted);
+          return Promise.resolve({ ...baseQuestion, draft_answers: draftAnswers });
+        },
+        startLiveUpdates() { return () => {}; },
+      };
+      const { host, render } = mountPill(client, "native-pill-r3-abort");
+      render();
+      await new Promise((r) => setTimeout(r, 15));
+      let tree = render();
+      findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+        .props.onClick({ preventDefault() {}, stopPropagation() {} });
+      tree = render();
+      findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+        .props.onClick({ preventDefault() {}, stopPropagation() {} });
+      assert.equal(calls.length, 1, "second click queued behind in-flight save");
+      assert.equal(calls[0].opts?.signal?.aborted, false, "in-flight save not aborted before pagehide");
+      windowListeners.get("pagehide")?.();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(calls.length, 2, "pagehide sent keepalive PUT");
+      assert.equal(calls[0].opts?.signal?.aborted, true, "pagehide aborted the older in-flight PUT");
+      assert.equal(calls[1].abortedBeforeNext, true, "older PUT was aborted before keepalive PUT was called");
+      assert.equal(calls[1].opts?.keepalive, true, "unload PUT used keepalive: true");
+      host.cleanup();
+    } finally {
+      globalThis.window = prevWindow;
+    }
+  }
+
+  // 2. Delayed 400/422 does not prevent a newer queued edit from saving.
+  {
+    const calls = [];
+    let rejectFirst = null;
+    const client = {
+      async listQuestionsForThread() { return [baseQuestion]; },
+      async listIssues() { return []; },
+      saveQuestionDraft(id, draftAnswers, opts) {
+        calls.push({ id, draftAnswers: JSON.parse(JSON.stringify(draftAnswers)), opts });
+        if (calls.length === 1) {
+          return new Promise((_resolve, reject) => { rejectFirst = reject; });
+        }
+        return Promise.resolve({ ...baseQuestion, draft_answers: draftAnswers });
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const { host, render } = mountPill(client, "native-pill-r3-422");
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(calls.length, 1, "newer edit queued behind first request");
+    const err422 = new Error("Unprocessable Entity");
+    err422.status = 422;
+    rejectFirst?.(err422);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(calls.length, 2, "newer queued edit still saved after delayed 422");
+    assert.deepEqual(calls[1].draftAnswers?.q1?.selected_option_ids, ["q1-a", "q1-b"]);
+    host.cleanup();
+  }
+
+  // 3. auth_backoff does not schedule an automatic retry timer without new input.
+  {
+    let calls = 0;
+    const client = {
+      async listQuestionsForThread() { return [baseQuestion]; },
+      async listIssues() { return []; },
+      saveQuestionDraft() {
+        calls += 1;
+        const err = new Error("auth_backoff");
+        err.code = "auth_backoff";
+        err.retryAfterMs = 20;
+        return Promise.reject(err);
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const { host, render } = mountPill(client, "native-pill-r3-auth-no-retry");
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 650));
+    assert.equal(calls, 1, "auth_backoff does not auto-retry without new user input");
+    // New user input triggers a fresh save attempt.
+    tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(calls, 2, "new user input resumes saving after auth_backoff");
+    host.cleanup();
+  }
+
+  // 4. document visibilitychange (hidden) flushes both debounced and queued edits with keepalive: true.
+  {
+    const calls = [];
+    let releaseFirst = null;
+    const docListeners = new Map();
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    globalThis.window = {
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    globalThis.document = {
+      visibilityState: "visible",
+      addEventListener(name, fn) { docListeners.set(name, fn); },
+      removeEventListener(name) { docListeners.delete(name); },
+    };
+    try {
+      const client = {
+        async listQuestionsForThread() { return [baseQuestion]; },
+        async listIssues() { return []; },
+        saveQuestionDraft(id, draftAnswers, opts) {
+          calls.push({ id, draftAnswers: JSON.parse(JSON.stringify(draftAnswers)), opts });
+          if (calls.length === 1) {
+            return new Promise((resolve) => { releaseFirst = resolve; });
+          }
+          return Promise.resolve({ ...baseQuestion, draft_answers: draftAnswers });
+        },
+        startLiveUpdates() { return () => {}; },
+      };
+      const { host, render } = mountPill(client, "native-pill-r3-visibility");
+      render();
+      await new Promise((r) => setTimeout(r, 15));
+      let tree = render();
+      // Start in-flight save on q1.
+      findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+        .props.onClick({ preventDefault() {}, stopPropagation() {} });
+      tree = render();
+      // Queue another option edit on q1.
+      findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+        .props.onClick({ preventDefault() {}, stopPropagation() {} });
+      tree = render();
+      // Schedule a debounced free-text edit on q1.
+      const ta = findOne(tree, (n) => n.type === "textarea");
+      ta.props.onChange({ target: { value: "unsaved typing" } });
+      assert.equal(calls.length, 1, "queued edit and debounced typing not flushed yet");
+      // Visible visibilitychange does not flush.
+      globalThis.document.visibilityState = "visible";
+      docListeners.get("visibilitychange")?.();
+      assert.equal(calls.length, 1, "visibilitychange while visible does not flush");
+      // Hidden visibilitychange moves debounced edits into the serialized queue without aborting an in-flight PUT.
+      globalThis.document.visibilityState = "hidden";
+      docListeners.get("visibilitychange")?.();
+      assert.equal(calls.length, 1, "visibilitychange does not race an already in-flight PUT");
+      assert.equal(calls[0].opts?.signal?.aborted, false, "visibilitychange keeps in-flight PUT serialized");
+      // Completing the first PUT immediately drains the queued + debounced edits with keepalive: true.
+      releaseFirst?.({ ...baseQuestion, draft_answers: null });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(calls.length, 2, "serialized queue drained hidden-tab edits after in-flight PUT settled");
+      assert.equal(calls[1].opts?.keepalive, true, "visibilitychange flush used keepalive: true");
+      assert.deepEqual(calls[1].draftAnswers?.q1?.selected_option_ids, ["q1-a", "q1-b"]);
+      assert.equal(calls[1].draftAnswers?.q1?.free_text, "unsaved typing");
+      host.cleanup();
+    } finally {
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+    }
+  }
+
+  // 5. Terminal 409 Conflict clears queued edits and blocks further PUTs for that question.
+  {
+    let calls = 0;
+    let resolveFirst = null;
+    const client = {
+      async listQuestionsForThread() { return [baseQuestion]; },
+      async listIssues() { return []; },
+      saveQuestionDraft() {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise((resolve) => { resolveFirst = resolve; });
+        }
+        return Promise.resolve({ ...baseQuestion, draft_answers: null });
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const { host, render } = mountPill(client, "native-pill-r3-409");
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    // Queue a second edit while the first is in flight.
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(calls, 1, "second edit queued behind first request");
+    // Resolve first request with null (momento-api-client return value for HTTP 409 Conflict).
+    resolveFirst?.(null);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(calls, 1, "409 Conflict cleared queued edit without sending a second PUT");
+    // Further user edits must NOT send any more draft PUTs for the terminal question.
+    tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(calls, 1, "subsequent edits blocked after terminal 409 Conflict");
+    host.cleanup();
+  }
+});
+
+test("NativeBottomPill R4: auth_backoff recovery drains unsaved edits, hidden keepalive clears dirty state, and success clears stale 400 error", async () => {
+  const baseQuestion = {
+    id: "moq-r4-test",
+    title: "R4 draft recovery & cleanup",
+    status: "open",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:t-r4",
+    prompts: [
+      {
+        id: "q1",
+        prompt: "Pick options",
+        multi_select: true,
+        allow_free_text: true,
+        options: [
+          { id: "q1-a", label: "Alpha" },
+          { id: "q1-b", label: "Beta" },
+        ],
+      },
+    ],
+  };
+
+  const mountPill = (apiClient, widgetId) => {
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example",
+        apiClient,
+        widgetId,
+        context: { chatKey: "hq0:t-r4", threadId: "t-r4", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+      });
+      host.flush();
+      return out;
+    };
+    return { host, render };
+  };
+
+  // 1. Edit during auth_backoff is preserved and flushed automatically when refreshData recovers.
+  {
+    const saved = [];
+    let failWithBackoff = true;
+    let triggerRefresh = null;
+    const client = {
+      async listQuestionsForThread() { return [baseQuestion]; },
+      async listIssues() { return []; },
+      saveQuestionDraft(id, draftAnswers) {
+        saved.push({ id, draftAnswers: JSON.parse(JSON.stringify(draftAnswers)) });
+        if (failWithBackoff) {
+          const err = new Error("Auth backoff active");
+          err.code = "auth_backoff";
+          return Promise.reject(err);
+        }
+        return Promise.resolve({ ...baseQuestion, draft_answers: draftAnswers });
+      },
+      startLiveUpdates({ onRefresh }) {
+        triggerRefresh = onRefresh;
+        return () => {};
+      },
+    };
+    const { host, render } = mountPill(client, "native-pill-r4-auth-recover");
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(saved.length, 1, "first attempt hit auth_backoff");
+    // Auth recovers and a refresh completes -> queued edit drains automatically without needing a third click.
+    failWithBackoff = false;
+    triggerRefresh?.();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(saved.length, 2, "auth_backoff queued edit drained automatically on refresh recovery");
+    assert.deepEqual(saved[1].draftAnswers?.q1?.selected_option_ids, ["q1-a"]);
+    host.cleanup();
+  }
+
+  // 2. Successful hidden-tab keepalive clears dirty state so subsequent remote updates apply.
+  {
+    const docListeners = new Map();
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+    globalThis.document = {
+      visibilityState: "visible",
+      addEventListener(name, fn) { docListeners.set(name, fn); },
+      removeEventListener(name) { docListeners.delete(name); },
+    };
+    try {
+      let currentQuestion = { ...baseQuestion };
+      let triggerRefresh = null;
+      const client = {
+        async listQuestionsForThread() { return [currentQuestion]; },
+        async listIssues() { return []; },
+        saveQuestionDraft(_id, draftAnswers) {
+          return Promise.resolve({ ...currentQuestion, draft_answers: draftAnswers });
+        },
+        startLiveUpdates({ onRefresh }) {
+          triggerRefresh = onRefresh;
+          return () => {};
+        },
+      };
+      const { host, render } = mountPill(client, "native-pill-r4-hidden-dirty");
+      render();
+      await new Promise((r) => setTimeout(r, 15));
+      let tree = render();
+      const ta = findOne(tree, (n) => n.type === "textarea");
+      ta.props.onChange({ target: { value: "local hidden draft" } });
+      globalThis.document.visibilityState = "hidden";
+      docListeners.get("visibilitychange")?.();
+      ta.props.onBlur();
+      await new Promise((r) => setTimeout(r, 30));
+      // Now a remote update changes the server draft -> must be visible immediately without reload.
+      currentQuestion = {
+        ...baseQuestion,
+        draft_answers: { q1: { selected_option_ids: ["q1-b"], free_text: "remote update" } },
+      };
+      triggerRefresh?.();
+      await new Promise((r) => setTimeout(r, 30));
+      render();
+      tree = render();
+      const taAfter = findOne(tree, (n) => n.type === "textarea");
+      assert.equal(taAfter.props.value, "remote update", "dirty state cleared after hidden keepalive so remote update rendered");
+      host.cleanup();
+    } finally {
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+    }
+  }
+
+  // 3. Delayed 400 error is cleared once the newer queued edit saves successfully.
+  {
+    let rejectFirst = null;
+    let callCount = 0;
+    const client = {
+      async listQuestionsForThread() { return [baseQuestion]; },
+      async listIssues() { return []; },
+      saveQuestionDraft(_id, draftAnswers) {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise((_resolve, reject) => { rejectFirst = reject; });
+        }
+        return Promise.resolve({ ...baseQuestion, draft_answers: draftAnswers });
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const { host, render } = mountPill(client, "native-pill-r4-clear-400");
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    const err400 = new Error("Bad draft payload");
+    err400.status = 400;
+    rejectFirst?.(err400);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(callCount, 2, "newer queued edit drained after delayed 400");
+    tree = render();
+    const errNode = findOne(tree, (n) => String(n.props?.className ?? "").includes("ast-qerr"));
+    assert.equal(errNode, null, "stale 400 error cleared after newer queued edit succeeded");
+    host.cleanup();
+  }
+});
+
+test("NativeBottomPill & MomentoApiClient: sends stable client_id and strictly monotonic client_seq across queued and pagehide keepalive draft PUTs (mo-5kqpo9 / mo-kl1hjh)", async () => {
+  // 1. Client serialization & validation of client_id / client_seq.
+  const bodies = [];
+  const apiClient = createMomentoApiClient({
+    origin: "https://momento.example",
+    fetchImpl: async (url, init) => {
+      if (String(url).includes("/api/v1/auth/tailscale-widget-token")) {
+        return new Response(JSON.stringify({ token: "tok", expires_in: 3600 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      bodies.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(JSON.stringify({ id: "moq-seq", status: "open" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  await apiClient.saveQuestionDraft("moq-seq", { q1: { free_text: "a" } }, { merge: true });
+  await apiClient.saveQuestionDraft("moq-seq", { q1: { free_text: "b" } }, { merge: true, clientId: "tab-1", clientSeq: 1 });
+  assert.equal("client_id" in bodies[0], false, "omits client_id when not provided");
+  assert.equal("client_seq" in bodies[0], false, "omits client_seq when not provided");
+  assert.equal(bodies[1].client_id, "tab-1");
+  assert.equal(bodies[1].client_seq, 1);
+
+  await apiClient.saveQuestionDraft("moq-seq", { q1: { free_text: "bad1" } }, { clientId: "tab-1" });
+  await apiClient.saveQuestionDraft("moq-seq", { q1: { free_text: "bad2" } }, { clientId: "tab-1", clientSeq: 0 });
+  assert.equal("client_id" in bodies[2], false, "omits client_id when clientSeq is missing");
+  assert.equal("client_seq" in bodies[2], false, "omits client_seq when clientSeq is missing");
+  assert.equal("client_id" in bodies[3], false, "omits client_id when clientSeq is invalid (0)");
+  assert.equal("client_seq" in bodies[3], false, "omits client_seq when clientSeq is invalid (0)");
+
+  // 2. NativeBottomPill sends a stable valid clientId and strictly increasing clientSeq including pagehide abort -> keepalive flush.
+  const winListeners = new Map();
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  globalThis.window = {
+    addEventListener(name, fn) { winListeners.set(name, fn); },
+    removeEventListener(name) { winListeners.delete(name); },
+  };
+  globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} };
+  try {
+    const calls = [];
+    const baseQuestion = {
+      id: "moq-seq-pill",
+      title: "Monotonic seq test",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_key: "hq0:t-seq",
+      prompts: [
+        {
+          id: "q1",
+          prompt: "Pick options",
+          multi_select: true,
+          options: [
+            { id: "q1-a", label: "Alpha" },
+            { id: "q1-b", label: "Beta" },
+          ],
+        },
+      ],
+    };
+    const fakeClient = {
+      async listQuestionsForThread() { return [baseQuestion]; },
+      async listIssues() { return []; },
+      saveQuestionDraft(id, draftAnswers, opts) {
+        calls.push({ id, draftAnswers: JSON.parse(JSON.stringify(draftAnswers)), opts });
+        if (calls.length === 1) {
+          return new Promise(() => {});
+        }
+        return Promise.resolve({ ...baseQuestion, draft_answers: draftAnswers });
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example",
+        apiClient: fakeClient,
+        widgetId: "native-pill-seq-test",
+        context: { chatKey: "hq0:t-seq", threadId: "t-seq", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+      });
+      host.flush();
+      return out;
+    };
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(calls.length, 1);
+    winListeners.get("pagehide")?.();
+    assert.equal(calls.length, 2, "pagehide flushed newer queued edit with keepalive");
+    assert.equal(calls[0].opts?.signal?.aborted, true, "older in-flight request aborted");
+    assert.equal(calls[1].opts?.keepalive, true, "pagehide flush used keepalive");
+    assert.match(String(calls[0].opts?.clientId ?? ""), /^[A-Za-z0-9._:-]{1,128}$/);
+    assert.equal(calls[1].opts?.clientId, calls[0].opts?.clientId, "clientId stays stable across requests");
+    assert.equal(typeof calls[0].opts?.clientSeq, "number");
+    assert.equal(typeof calls[1].opts?.clientSeq, "number");
+    assert.ok(calls[1].opts.clientSeq > calls[0].opts.clientSeq, "keepalive PUT carries strictly higher clientSeq than aborted in-flight PUT");
+    host.cleanup();
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+  }
+});
+
+test("NativeBottomPill R5: multi-prompt pagehide keeps in-flight Q1, UTF-8 byte cap blocks >32KiB Unicode, and draft success preserves action errors (mo-5kqpo9)", async () => {
+  const twoPromptQuestion = {
+    id: "moq-r5-multi",
+    title: "Multi-prompt R5",
+    status: "open",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:t-r5",
+    prompts: [
+      {
+        id: "q1",
+        prompt: "First question",
+        multi_select: false,
+        allow_free_text: true,
+        options: [{ id: "q1-a", label: "Choice 1" }],
+      },
+      {
+        id: "q2",
+        prompt: "Second question",
+        multi_select: false,
+        allow_free_text: true,
+        options: [{ id: "q2-a", label: "Choice 2" }],
+      },
+    ],
+  };
+
+  // 1. Multi-prompt reload: Q1 is in-flight, user moves to Q2 and types, pagehide sends BOTH q1 and q2.
+  {
+    const winListeners = new Map();
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    globalThis.window = {
+      addEventListener(name, fn) { winListeners.set(name, fn); },
+      removeEventListener(name) { winListeners.delete(name); },
+    };
+    globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} };
+    try {
+      const calls = [];
+      const client = {
+        async listQuestionsForThread() { return [twoPromptQuestion]; },
+        async listIssues() { return []; },
+        saveQuestionDraft(id, draftAnswers, opts) {
+          calls.push({ id, draftAnswers: JSON.parse(JSON.stringify(draftAnswers)), opts });
+          if (calls.length === 1) return new Promise(() => {});
+          return Promise.resolve({ ...twoPromptQuestion, draft_answers: draftAnswers });
+        },
+        startLiveUpdates() { return () => {}; },
+      };
+      const host = makeStatefulReact();
+      const render = () => {
+        host.reset();
+        const out = NativeBottomPill({
+          React: host.React,
+          jsx,
+          momentoOrigin: "https://momento.example",
+          apiClient: client,
+          widgetId: "native-pill-r5-multi",
+          context: { chatKey: "hq0:t-r5", threadId: "t-r5", environmentId: "hq0", scope: "thread" },
+          initialExpanded: true,
+          initialTab: "input",
+        });
+        host.flush();
+        return out;
+      };
+      render();
+      await new Promise((r) => setTimeout(r, 15));
+      let tree = render();
+      // Select Q1 option -> starts in-flight PUT for q1.
+      findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+        .props.onClick({ preventDefault() {}, stopPropagation() {} });
+      tree = render();
+      assert.equal(calls.length, 1, "Q1 PUT is in flight");
+      // Advance to Q2 and type free text (debounced).
+      const nextBtn = findOne(tree, (n) => n.type === "button" && n.props?.children === "Next");
+      assert.ok(nextBtn, "Next button should render");
+      nextBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+      tree = render();
+      const ta2 = findOne(tree, (n) => n.type === "textarea");
+      assert.ok(ta2, "Q2 textarea should render");
+      ta2.props.onChange({ target: { value: "Q2 text before reload" } });
+      // Trigger pagehide while Q1 PUT is still in flight.
+      winListeners.get("pagehide")?.();
+      assert.equal(calls.length, 2, "pagehide sent replacement keepalive PUT");
+      assert.equal(calls[0].opts?.signal?.aborted, true, "older Q1 PUT aborted");
+      assert.equal(calls[1].opts?.keepalive, true, "replacement PUT used keepalive");
+      assert.ok(calls[1].opts.clientSeq > calls[0].opts.clientSeq, "replacement PUT has higher clientSeq");
+      assert.deepEqual(calls[1].draftAnswers?.q1?.selected_option_ids, ["q1-a"], "replacement PUT includes unacknowledged Q1");
+      assert.equal(calls[1].draftAnswers?.q2?.free_text, "Q2 text before reload", "replacement PUT includes new Q2");
+      host.cleanup();
+    } finally {
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+    }
+  }
+
+  // 2. UTF-8 byte length check blocks multi-byte Unicode > 32 KiB in both normal and keepalive paths.
+  {
+    const winListeners = new Map();
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    globalThis.window = {
+      addEventListener(name, fn) { winListeners.set(name, fn); },
+      removeEventListener(name) { winListeners.delete(name); },
+    };
+    globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} };
+    try {
+      const calls = [];
+      const client = {
+        async listQuestionsForThread() { return [twoPromptQuestion]; },
+        async listIssues() { return []; },
+        saveQuestionDraft(id, draftAnswers, opts) {
+          calls.push({ id, draftAnswers, opts });
+          return Promise.resolve({ ...twoPromptQuestion, draft_answers: draftAnswers });
+        },
+        startLiveUpdates() { return () => {}; },
+      };
+      const host = makeStatefulReact();
+      const render = () => {
+        host.reset();
+        const out = NativeBottomPill({
+          React: host.React,
+          jsx,
+          momentoOrigin: "https://momento.example",
+          apiClient: client,
+          widgetId: "native-pill-r5-utf8",
+          context: { chatKey: "hq0:t-r5", threadId: "t-r5", environmentId: "hq0", scope: "thread" },
+          initialExpanded: true,
+          initialTab: "input",
+        });
+        host.flush();
+        return out;
+      };
+      render();
+      await new Promise((r) => setTimeout(r, 15));
+      let tree = render();
+      // 11,500 "é" (2-byte UTF-8) or 11,500 "€" (3-byte UTF-8 = 34,500 bytes, only 11,500 UTF-16 code units!)
+      const unicodeOver32k = "€".repeat(11500);
+      assert.ok(unicodeOver32k.length < 32768, "UTF-16 length is under 32 KiB");
+      assert.ok(Buffer.byteLength(unicodeOver32k, "utf8") > 32768, "UTF-8 byte length exceeds 32 KiB");
+      const ta = findOne(tree, (n) => n.type === "textarea");
+      ta.props.onChange({ target: { value: unicodeOver32k } });
+      tree = render();
+      // Test keepalive path first (while debounced).
+      winListeners.get("pagehide")?.();
+      assert.equal(calls.length, 0, "keepalive path blocked >32 KiB UTF-8 Unicode payload");
+      // Test normal blur flush path (fresh edit -> pending debounce timer -> onBlur flushes).
+      const taAfter = findOne(tree, (n) => n.type === "textarea");
+      taAfter.props.onChange({ target: { value: `${unicodeOver32k}€` } });
+      tree = render();
+      findOne(tree, (n) => n.type === "textarea").props.onBlur();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(calls.length, 0, "normal path blocked >32 KiB UTF-8 Unicode payload");
+      tree = render();
+      const errNode = findOne(tree, (n) => String(n.props?.className ?? "").includes("ast-qerr"));
+      assert.ok(errNode, "32 KiB error banner shown for oversized Unicode draft");
+      host.cleanup();
+    } finally {
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+    }
+  }
+
+  // 3. Background draft save completion preserves a failed Dismiss/Submit action error.
+  {
+    let resolveDraft = null;
+    const client = {
+      async listQuestionsForThread() { return [twoPromptQuestion]; },
+      async listIssues() { return []; },
+      async dismissQuestion() { throw new Error("Dismiss rejected by server"); },
+      saveQuestionDraft(_id, draftAnswers) {
+        return new Promise((resolve) => {
+          resolveDraft = () => resolve({ ...twoPromptQuestion, draft_answers: draftAnswers });
+        });
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example",
+        apiClient: client,
+        widgetId: "native-pill-r5-action-err",
+        context: { chatKey: "hq0:t-r5", threadId: "t-r5", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+      });
+      host.flush();
+      return out;
+    };
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    // Start an in-flight draft save first.
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(typeof resolveDraft, "function", "draft PUT is in flight");
+    // Now Dismiss fails and shows an action error.
+    const dismissBtn = findOne(tree, (n) => n.type === "button" && n.props?.children === "Dismiss");
+    assert.ok(dismissBtn, "Dismiss button should render");
+    dismissBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 20));
+    tree = render();
+    let errNode = findOne(tree, (n) => String(n.props?.className ?? "").includes("ast-qerr"));
+    assert.match(collectText(errNode), /Dismiss rejected by server/);
+    // Now the background draft save resolves -> must NOT wipe out the Dismiss error.
+    resolveDraft();
+    await new Promise((r) => setTimeout(r, 25));
+    tree = render();
+    errNode = findOne(tree, (n) => String(n.props?.className ?? "").includes("ast-qerr"));
+    assert.match(collectText(errNode), /Dismiss rejected by server/, "background draft save completion preserved failed Dismiss error");
+    host.cleanup();
+  }
+
+  // 4. R6: delayed draft 400 followed by successful draft retry NEVER overwrites or clears a failed Dismiss action error.
+  {
+    let rejectFirstDraft = null;
+    let draftCall = 0;
+    const client = {
+      async listQuestionsForThread() { return [twoPromptQuestion]; },
+      async listIssues() { return []; },
+      async dismissQuestion() { throw new Error("Dismiss failed permanently"); },
+      saveQuestionDraft(_id, draftAnswers) {
+        draftCall += 1;
+        if (draftCall === 1) {
+          return new Promise((_resolve, reject) => { rejectFirstDraft = reject; });
+        }
+        return Promise.resolve({ ...twoPromptQuestion, draft_answers: draftAnswers });
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example",
+        apiClient: client,
+        widgetId: "native-pill-r6-delayed-400-action-err",
+        context: { chatKey: "hq0:t-r5", threadId: "t-r5", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+      });
+      host.flush();
+      return out;
+    };
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    // Queue two draft edits so the first is in flight and the second is queued.
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    findOne(tree, (n) => n.type === "textarea").props.onChange({ target: { value: "queued draft" } });
+    tree = render();
+    findOne(tree, (n) => n.type === "textarea").props.onBlur();
+    // Now Dismiss fails and sets the action error.
+    findOne(tree, (n) => n.type === "button" && n.props?.children === "Dismiss")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 20));
+    tree = render();
+    let errNode = findOne(tree, (n) => String(n.props?.className ?? "").includes("ast-qerr"));
+    assert.match(collectText(errNode), /Dismiss failed permanently/);
+    // Now the first draft PUT rejects with 400, and the queued second draft PUT immediately succeeds!
+    const err400 = new Error("Delayed draft 400");
+    err400.status = 400;
+    rejectFirstDraft?.(err400);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(draftCall, 2, "queued draft retried and succeeded after delayed 400");
+    tree = render();
+    errNode = findOne(tree, (n) => String(n.props?.className ?? "").includes("ast-qerr"));
+    assert.match(collectText(errNode), /Dismiss failed permanently/, "action error preserved through delayed draft 400 and subsequent draft success");
+    host.cleanup();
+  }
 });

@@ -17,6 +17,7 @@ import {
 
 export const DEFAULT_POLL_INTERVAL_MS = 15_000;
 export const DEFAULT_SSE_DEBOUNCE_MS = 150;
+export const DEFAULT_DRAFT_SAVE_DEBOUNCE_MS = 400;
 export const HOST_QUESTION_SYNC_CHANNEL = "t3-momento-question-sync";
 export const MOMENTO_QUESTION_SYNC_CHANNEL = "momento-question-sync";
 export const RETRY_BASE_MS = 2_000;
@@ -1505,6 +1506,97 @@ export function buildStructuredAnswers(question, drafts = {}) {
 }
 
 /**
+ * Build a single prompt's server-side draft payload for `PUT /api/v1/questions/{id}/draft`.
+ * Returns `null` when the prompt has neither selected options nor non-empty free text so
+ * `merge: true` deletes that prompt's draft on the server.
+ */
+export function buildPromptDraftPayload(prompt, promptDraft) {
+  if (!prompt || typeof prompt.id !== "string") return null;
+  const rawSelected = Array.isArray(promptDraft?.selectedOptionIds)
+    ? promptDraft.selectedOptionIds
+    : [];
+  const seen = new Set();
+  const selectedIds = [];
+  for (const id of rawSelected) {
+    if (typeof id === "string" && id.trim() && !seen.has(id)) {
+      seen.add(id);
+      selectedIds.push(id);
+    }
+  }
+  const allowFreeText = prompt.allow_free_text !== false;
+  const trimmedText = allowFreeText && typeof promptDraft?.freeText === "string"
+    ? promptDraft.freeText.trim()
+    : "";
+  if (selectedIds.length === 0 && !trimmedText) {
+    return null;
+  }
+  const optionsById = new Map(
+    (Array.isArray(prompt.options) ? prompt.options : []).map((opt) => [opt.id, opt.label]),
+  );
+  const payload = {
+    selected_option_ids: selectedIds,
+    selected_labels: selectedIds.map((id) => optionsById.get(id) ?? id),
+  };
+  if (trimmedText) {
+    payload.free_text = trimmedText;
+  }
+  return payload;
+}
+
+/**
+ * Hydrate local per-prompt draft state from a Momento question's `draft_answers` map.
+ * Unknown/stale option IDs are filtered out when `prompt.options` is provided, and
+ * single-select prompts are clamped to at most one selected option.
+ */
+export function hydrateDraftsFromQuestion(question) {
+  const drafts = {};
+  const prompts = Array.isArray(question?.prompts) ? question.prompts : [];
+  const serverDrafts = (
+    question?.draft_answers
+    && typeof question.draft_answers === "object"
+    && !Array.isArray(question.draft_answers)
+  )
+    ? question.draft_answers
+    : null;
+
+  for (const prompt of prompts) {
+    if (!prompt || typeof prompt.id !== "string") continue;
+    const raw = serverDrafts ? serverDrafts[prompt.id] : null;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      drafts[prompt.id] = { selectedOptionIds: [], freeText: "" };
+      continue;
+    }
+    const rawIds = Array.isArray(raw.selected_option_ids)
+      ? raw.selected_option_ids
+      : (Array.isArray(raw.selectedOptionIds) ? raw.selectedOptionIds : []);
+    const options = Array.isArray(prompt.options) ? prompt.options : [];
+    const validOptionIds = options.length > 0
+      ? new Set(options.map((opt) => opt?.id).filter((id) => typeof id === "string"))
+      : null;
+    const seen = new Set();
+    let selectedOptionIds = [];
+    for (const id of rawIds) {
+      if (typeof id !== "string" || !id.trim() || seen.has(id)) continue;
+      if (validOptionIds && !validOptionIds.has(id)) continue;
+      seen.add(id);
+      selectedOptionIds.push(id);
+    }
+    if (!prompt.multi_select && selectedOptionIds.length > 1) {
+      selectedOptionIds = selectedOptionIds.slice(0, 1);
+    }
+    const allowFreeText = prompt.allow_free_text !== false;
+    const rawFreeText = typeof raw.free_text === "string"
+      ? raw.free_text
+      : (typeof raw.freeText === "string" ? raw.freeText : "");
+    drafts[prompt.id] = {
+      selectedOptionIds,
+      freeText: allowFreeText ? rawFreeText : "",
+    };
+  }
+  return drafts;
+}
+
+/**
  * Validate that every prompt in a question has at least one option selected or non-empty free text.
  */
 export function validateQuestionDrafts(question, drafts = {}) {
@@ -1886,7 +1978,7 @@ export function createMomentoApiClient({
     return raceWithSignal(inFlightTokenPromise, signal);
   }
 
-  async function authedFetch(path, { method = "GET", body, rawBody, signal, accept = "application/json", extraHeaders = {} } = {}) {
+  async function authedFetch(path, { method = "GET", body, rawBody, signal, accept = "application/json", extraHeaders = {}, keepalive = false } = {}) {
     if (typeof fetchImpl !== "function") {
       throw new Error("Fetch API is unavailable.");
     }
@@ -1907,6 +1999,7 @@ export function createMomentoApiClient({
         cache: "no-store",
         headers,
         signal,
+        ...(keepalive ? { keepalive: true } : {}),
       };
       if (rawBody !== undefined) {
         init.body = rawBody;
@@ -2027,6 +2120,54 @@ export function createMomentoApiClient({
       method: "POST",
       signal,
     });
+  }
+
+  async function saveQuestionDraft(id, draftAnswers, { merge = true, keepalive = false, signal, clientId = null, clientSeq = null } = {}) {
+    if (typeof id !== "string" || !id.trim()) {
+      throw new Error("Question ID is required.");
+    }
+    const body = {
+      draft_answers: draftAnswers,
+      merge: Boolean(merge),
+    };
+    const validClientId = typeof clientId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(clientId)
+      ? clientId
+      : null;
+    const validClientSeq = Number.isSafeInteger(clientSeq) && clientSeq >= 1
+      ? clientSeq
+      : null;
+    if (validClientId && validClientSeq !== null) {
+      body.client_id = validClientId;
+      body.client_seq = validClientSeq;
+    }
+    const response = await authedFetch(`/api/v1/questions/${encodeURIComponent(id.trim())}/draft`, {
+      method: "PUT",
+      body,
+      keepalive: Boolean(keepalive),
+      signal,
+    });
+    if (response.status === 409) {
+      return null;
+    }
+    const raw = await response.text();
+    let parsed = null;
+    if (raw) {
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!response.ok) {
+      const message = parsed?.error?.message
+        ?? (typeof parsed?.error === "string" ? parsed.error : null)
+        ?? parsed?.message
+        ?? `HTTP ${response.status}`;
+      const err = new Error(message);
+      err.status = response.status;
+      throw err;
+    }
+    return parsed ?? {};
   }
 
   async function listIssues({ status = null, project = null, threadKey = null, limit = 100 } = {}, signal) {
@@ -2578,6 +2719,7 @@ export function createMomentoApiClient({
     getQuestion,
     answerQuestion,
     dismissQuestion,
+    saveQuestionDraft,
     uploadQuestionAttachment,
     deleteQuestionAttachment,
     listIssues,
