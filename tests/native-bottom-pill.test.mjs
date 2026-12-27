@@ -12142,21 +12142,27 @@ test("mo-eij00q & mo-1j2mzu: voice-active CSS keeps open pill shell and working 
     /\.t3-native-bottom-pill\s+\.ast-tab\.is-own\.is-fleet-static[\s\S]*?flex:\s*0\s+0\s+auto;/,
     "idle fleet-only static icon stays compact",
   );
-  // Mobile responsive voice-active rules: shrinkable/wrappable voice dock so Running & collapse chevron remain visible.
+  // Dedicated full-width voice dock row on all viewports (desktop & mobile) so the
+  // Working/Running tab never collapses or clips in 3-tab or 4-tab layouts (mo-1j2mzu).
   assert.match(
     nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.t3-np-voice-dock\s*\{[^}]*flex:\s*0\s+1\s+auto;[^}]*width:\s*auto;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow-x:\s*clip;/s,
-    "voice dock can shrink with width: auto and min-width: 0 when active (mo-1j2mzu)",
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*flex-wrap:\s*wrap;[^}]*overflow-x:\s*clip;/s,
+    "voice-active tab bar wraps cleanly on all viewports (mo-1j2mzu)",
   );
   assert.match(
     nativeCss,
-    /@media\s*\(max-width:\s*640px\)[\s\S]*?\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*flex-wrap:\s*wrap;/s,
-    "voice-active tab bar wraps cleanly on narrow viewports",
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.t3-np-voice-dock\s*\{[^}]*order:\s*-1;[^}]*flex:\s*1\s+0\s+100%;[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow-x:\s*clip;/s,
+    "voice dock uses its own dedicated full-width row on all viewports (mo-1j2mzu)",
   );
   assert.match(
     nativeCss,
-    /@media\s*\(max-width:\s*640px\)[\s\S]*?\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.t3-np-voice-dock\s*\{[^}]*order:\s*-1;[^}]*flex:\s*1\s+0\s+100%;/s,
-    "voice dock wraps onto its own full-width row on narrow viewports",
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tab-group\.is-own\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*min-width:\s*72px;[^}]*max-width:\s*240px;/s,
+    "working tab group keeps readable width and 240px cap when voice dock is active (mo-1j2mzu)",
+  );
+  assert.match(
+    nativeCss,
+    /@media\s*\(max-width:\s*640px\)[\s\S]*?\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell\.is-closed\s+\.ast-tabs\s*\{[^}]*width:\s*100%;/s,
+    "collapsed voice-active tab bar fills narrow mobile viewports cleanly",
   );
 });
 
