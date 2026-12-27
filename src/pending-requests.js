@@ -1062,8 +1062,13 @@ export function createTrialPendingAtom(
       // orchestrator -> deterministic live thread) without double-counting threads that already
       // belong to the same project (preserving subthread input toggles).
       if (entry.project) {
-        const projectTarget = findProjectAttentionTarget(entry.project, null, null, entry.environmentId ?? null);
-        if (projectTarget) {
+        const entryEnv = (typeof entry.environmentId === "string" && entry.environmentId.trim()
+          ? entry.environmentId.trim()
+          : null)
+          ?? targetRef?.environmentId
+          ?? null;
+        const projectTarget = findProjectAttentionTarget(entry.project, null, null, entryEnv);
+        if (projectTarget && (!entryEnv || projectTarget.environmentId === entryEnv)) {
           const projRef = { environmentId: projectTarget.environmentId, threadId: projectTarget.id };
           const alreadySameProject = targetShell && targetRef
             && shellMatchesProject(targetShell, keyFor(targetRef), entry.project);

@@ -780,22 +780,31 @@ export function extractQuestionDeclaredEnvs(q, candRefs = null) {
   const add = (val) => {
     if (typeof val === "string" && val.trim()) envs.add(val.trim());
   };
-  add(q?.environment_id);
-  add(q?.environmentId);
-  add(q?.env_id);
-  add(q?.envId);
-  add(q?.host_context?.environment_id);
-  add(q?.host_context?.environmentId);
-  add(q?.host_context?.env_id);
-  add(q?.host_context?.envId);
-  add(q?.approval?.subject?.environment_id);
-  add(q?.approval?.subject?.environmentId);
-  add(q?.approval?.subject?.env_id);
-  add(q?.approval?.subject?.envId);
-  add(q?.subject?.environment_id);
-  add(q?.subject?.environmentId);
-  add(q?.subject?.env_id);
-  add(q?.subject?.envId);
+  const addFromObj = (obj) => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+    add(obj.environment_id);
+    add(obj.environmentId);
+    add(obj.env_id);
+    add(obj.envId);
+  };
+  const addFromLineage = (lineage) => {
+    if (Array.isArray(lineage)) {
+      for (const item of lineage) addFromObj(item);
+    } else if (lineage && typeof lineage === "object") {
+      addFromObj(lineage);
+      if (Array.isArray(lineage.ancestors)) {
+        for (const item of lineage.ancestors) addFromObj(item);
+      }
+    }
+  };
+  addFromObj(q);
+  addFromObj(q?.host_context);
+  addFromLineage(q?.host_context?.lineage);
+  addFromObj(q?.approval);
+  addFromObj(q?.approval?.subject);
+  addFromLineage(q?.approval?.subject?.lineage);
+  addFromObj(q?.subject);
+  addFromLineage(q?.subject?.lineage);
   const refs = Array.isArray(candRefs)
     ? candRefs
     : collectParsedThreadRefs(extractQuestionThreadCandidates(q));
@@ -803,6 +812,11 @@ export function extractQuestionDeclaredEnvs(q, candRefs = null) {
     if (ref?.env) envs.add(ref.env);
   }
   return envs;
+}
+
+export function hasConflictingQuestionEnvs(q, candRefs = null) {
+  if (!q || typeof q !== "object") return false;
+  return extractQuestionDeclaredEnvs(q, candRefs).size > 1;
 }
 
 /**
@@ -827,7 +841,10 @@ export function filterQuestionsByScope(questions, {
   if (!Array.isArray(questions) || questions.length === 0) return [];
   const normScope = typeof scope === "string" ? scope.trim().toLowerCase() : "thread";
   if (normScope === "inbox" || normScope === "all") {
-    return [...questions];
+    return questions.filter((q) => {
+      if (!q || typeof q !== "object") return false;
+      return !hasConflictingQuestionEnvs(q);
+    });
   }
   const collectProjectKeys = (values) => {
     const out = new Set();
@@ -885,15 +902,16 @@ export function filterQuestionsByScope(questions, {
     const hasThreadContext = directRefs.length > 0 || descendantRefs.length > 0;
     return questions.filter((q) => {
       if (!q || typeof q !== "object") return false;
+      const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(q));
+      const qEnvs = extractQuestionDeclaredEnvs(q, candRefs);
+      if (qEnvs.size > 1) return false;
       const qProj = typeof q.project === "string" ? q.project.trim().toLowerCase() : "";
       if (projectMatchesSet(qProj, targetProjects)) {
         return true;
       }
       if (hasThreadContext) {
-        const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(q));
-        const qEnvs = extractQuestionDeclaredEnvs(q, candRefs);
         const hasEnvConflict = Boolean(
-          qEnvs.size > 1 || (directEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === directEnv)),
+          directEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === directEnv),
         );
         if (!hasEnvConflict && (anyThreadRefsMatch(directRefs, candRefs) || anyThreadRefsMatch(descendantRefs, candRefs))) {
           return true;
@@ -952,8 +970,9 @@ export function filterQuestionsByScope(questions, {
     if (!q || typeof q !== "object") return false;
     const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(q));
     const qEnvs = extractQuestionDeclaredEnvs(q, candRefs);
+    if (qEnvs.size > 1) return false;
     const hasConflictingEnv = Boolean(
-      qEnvs.size > 1 || (directEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === directEnv)),
+      directEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === directEnv),
     );
     if (!hasConflictingEnv && anyThreadRefsMatch(directRefs, candRefs)) return true;
     const qIssueId = typeof q.issue_id === "string" ? q.issue_id.trim() : "";

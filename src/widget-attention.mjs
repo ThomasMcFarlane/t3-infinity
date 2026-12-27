@@ -271,8 +271,9 @@ function projectKeySuffix(project) {
 function entryTargetKey(target) {
   const projSuffix = projectKeySuffix(target.project);
   if (target.chatKey) return `chat:${target.chatKey}${projSuffix}`;
-  if (target.threadId) return `thread:${target.threadId}${projSuffix}`;
-  if (target.project) return `project:${target.project.toLowerCase()}`;
+  const envPrefix = target.environmentId ? `env:${target.environmentId}::` : "";
+  if (target.threadId) return `${envPrefix}thread:${target.threadId}${projSuffix}`;
+  if (target.project) return `${envPrefix}project:${target.project.toLowerCase()}`;
   return null;
 }
 
@@ -284,10 +285,19 @@ function matchesProjectForClear(targetProject, existingProject, exactProject = f
 
 function resolveTarget(rawTarget, { defaultChatKey = null, resolveThreadId = null } = {}) {
   const project = normaliseAttentionProject(rawTarget?.project ?? rawTarget?.projectKey);
+  const rawEnv = typeof rawTarget?.environmentId === "string" && rawTarget.environmentId.trim()
+    ? rawTarget.environmentId.trim()
+    : (typeof rawTarget?.environment_id === "string" && rawTarget.environment_id.trim()
+      ? rawTarget.environment_id.trim()
+      : (typeof rawTarget?.envId === "string" && rawTarget.envId.trim()
+        ? rawTarget.envId.trim()
+        : (typeof rawTarget?.env_id === "string" && rawTarget.env_id.trim()
+          ? rawTarget.env_id.trim()
+          : null)));
   const hasExplicit = rawTarget && typeof rawTarget === "object" && (
     (typeof rawTarget.chatKey === "string" && rawTarget.chatKey.trim().length > 0) ||
     (typeof rawTarget.threadKey === "string" && rawTarget.threadKey.trim().length > 0) ||
-    (typeof rawTarget.environmentId === "string" && rawTarget.environmentId.trim().length > 0) ||
+    rawEnv !== null ||
     (typeof rawTarget.threadId === "string" && rawTarget.threadId.trim().length > 0) ||
     (typeof rawTarget.href === "string" && rawTarget.href.trim().length > 0) ||
     (typeof rawTarget.threadLink === "string" && rawTarget.threadLink.trim().length > 0)
@@ -322,7 +332,7 @@ function resolveTarget(rawTarget, { defaultChatKey = null, resolveThreadId = nul
     if (project) {
       return {
         chatKey: null,
-        environmentId: null,
+        environmentId: rawEnv,
         threadId: null,
         rawThreadId: null,
         project,
@@ -385,7 +395,7 @@ function resolveTarget(rawTarget, { defaultChatKey = null, resolveThreadId = nul
   if (project) {
     return {
       chatKey: null,
-      environmentId: null,
+      environmentId: rawEnv,
       threadId: null,
       rawThreadId: null,
       project,
@@ -758,7 +768,8 @@ export function createWidgetAttentionStore({
       const matchesProjectOnly =
         !target.chatKey && !target.threadId && target.project &&
         !existing.chatKey && !existing.threadId &&
-        existing.project && existing.project.toLowerCase() === target.project.toLowerCase();
+        existing.project && existing.project.toLowerCase() === target.project.toLowerCase() &&
+        (!target.environmentId || !existing.environmentId || existing.environmentId === target.environmentId);
       if (
         (matchesThread && matchesProjectForClear(target.project, existing.project, Boolean(target.exactProject))) ||
         matchesProjectOnly

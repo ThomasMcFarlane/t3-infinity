@@ -2024,3 +2024,274 @@ test("mo-8dwwz6 R3 #7: exact full single terminal page (100 items, total 100, ha
   assert.equal(incItems.__fetchMeta?.complete, false);
   assert.equal(incItems.__fetchMeta?.truncated, true);
 });
+
+test("mo-8dwwz6 R4 #1: contradictory subject references are rejected in Thread, Project, and Inbox scopes as well as sidebar", () => {
+  const conflictingApprovalSubject = {
+    id: "r4-conflict-approval-subject",
+    title: "Conflicting approval subject",
+    project: "ThomasMcFarlane/t3-infinity",
+    status: "open",
+    thread_key: "hq0:worker",
+    approval: {
+      action: "host_ssh",
+      subject: { thread: "hq1:worker" },
+    },
+  };
+  const conflictingLineageEnv = {
+    id: "r4-conflict-lineage-env",
+    title: "Conflicting lineage env",
+    project: "ThomasMcFarlane/t3-infinity",
+    status: "open",
+    environment_id: "hq0",
+    approval: {
+      action: "host_ssh",
+      subject: { lineage: [{ environment_id: "hq1", thread_id: "parent" }] },
+    },
+  };
+  const validApproval = {
+    id: "r4-valid-approval",
+    title: "Valid hq0 approval",
+    project: "ThomasMcFarlane/t3-infinity",
+    status: "open",
+    thread_key: "hq0:worker",
+    approval: {
+      action: "host_ssh",
+      subject: { thread: "hq0:worker" },
+    },
+  };
+  const allItems = [conflictingApprovalSubject, conflictingLineageEnv, validApproval];
+
+  const threadFiltered = filterQuestionsByScope(allItems, {
+    scope: "thread",
+    chatKey: "hq0:worker",
+    threadId: "worker",
+    environmentId: "hq0",
+  });
+  assert.deepEqual(threadFiltered.map((q) => q.id), ["r4-valid-approval"], "Thread scope drops contradictory approvals");
+
+  const projectFiltered = filterQuestionsByScope(allItems, {
+    scope: "project",
+    projectKey: "ThomasMcFarlane/t3-infinity",
+    chatKey: "hq0:orch",
+    threadId: "orch",
+    environmentId: "hq0",
+  });
+  assert.deepEqual(projectFiltered.map((q) => q.id), ["r4-valid-approval"], "Project scope drops contradictory approvals");
+
+  const inboxFiltered = filterQuestionsByScope(allItems, { scope: "inbox" });
+  assert.deepEqual(inboxFiltered.map((q) => q.id), ["r4-valid-approval"], "Inbox scope drops contradictory approvals");
+
+  const allScopeFiltered = filterQuestionsByScope(allItems, { scope: "all" });
+  assert.deepEqual(allScopeFiltered.map((q) => q.id), ["r4-valid-approval"], "All scope drops contradictory approvals");
+
+  const sidebarItems = buildQuestionAttentionItems(allItems);
+  assert.equal(sidebarItems.length, 1, "Sidebar aggregation also keeps only the non-contradictory approval");
+  assert.equal(sidebarItems[0].approvalId, "r4-valid-approval");
+});
+
+test("mo-8dwwz6 R4 #2: foreign hq1 project-only item with no thread key never leaks onto local hq0:worker sidebar row", () => {
+  const foreignProjectOnlyQuestion = {
+    id: "r4-hq1-proj-only",
+    title: "HQ1 project-only question",
+    project: "ThomasMcFarlane/t3-infinity",
+    environment_id: "hq1",
+    status: "open",
+  };
+  const built = buildQuestionAttentionItems([foreignProjectOnlyQuestion]);
+  assert.equal(built.length, 1);
+  assert.equal(built[0].environmentId, "hq1", "buildQuestionAttentionItems preserves environmentId on project-only items");
+  assert.equal(built[0].project, "ThomasMcFarlane/t3-infinity");
+
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: built,
+  });
+  const snap = attentionStore.getSnapshot();
+  assert.equal(snap.length, 1);
+  assert.equal(snap[0].environmentId, "hq1", "attentionStore preserves environmentId on project-only entries");
+
+  // Only local hq0 shell exists for this project -> foreign hq1 item must NOT route to hq0:worker.
+  const hq0Project = {
+    id: "proj-hq0",
+    environmentId: "hq0",
+    slug: "ThomasMcFarlane/t3-infinity",
+    workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity",
+  };
+  const hq0Worker = {
+    id: "worker",
+    environmentId: "hq0",
+    projectId: "proj-hq0",
+    title: "Worker",
+    ref: { environmentId: "hq0", threadId: "worker" },
+    source: { updatedAt: "2026-12-27T15:05:00Z" },
+  };
+  const harnessLocalOnly = makePendingHarness({
+    shells: [hq0Worker],
+    projects: [hq0Project],
+    attentionStore,
+  });
+  assert.deepEqual(
+    harnessLocalOnly.readPending(),
+    [],
+    "foreign hq1 project-only item must not create an hq0:worker sidebar row",
+  );
+  harnessLocalOnly.dispose();
+
+  // When a matching hq1 shell exists for the project, it routes exclusively to hq1.
+  const hq1Project = {
+    id: "proj-hq1",
+    environmentId: "hq1",
+    slug: "ThomasMcFarlane/t3-infinity",
+    workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity",
+  };
+  const hq1Worker = {
+    id: "worker",
+    environmentId: "hq1",
+    projectId: "proj-hq1",
+    title: "HQ1 Worker",
+    ref: { environmentId: "hq1", threadId: "worker" },
+    source: { updatedAt: "2026-12-27T15:06:00Z" },
+  };
+  const harnessBoth = makePendingHarness({
+    shells: [hq0Worker, hq1Worker],
+    projects: [hq0Project, hq1Project],
+    attentionStore,
+  });
+  const pendingBoth = harnessBoth.readPending();
+  assert.equal(pendingBoth.length, 1);
+  assert.equal(pendingBoth[0].threadKey, "hq1:worker", "project-only hq1 item routes only to matching hq1 shell");
+  harnessBoth.dispose();
+});
+
+test("mo-8dwwz6 R4 #3: complete empty project refresh clears all pill counters in lockstep with sidebar rows even when global list is truncated", async () => {
+  clearSharedMomentoApiClients();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const projects = [
+    { id: "proj-1", environmentId: "hq0", name: "t3-infinity", workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity" },
+  ];
+  const shells = [
+    {
+      id: "orch",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Orchestrator",
+      ref: { environmentId: "hq0", threadId: "orch" },
+      source: { updatedAt: "2026-12-27T15:05:00Z" },
+    },
+  ];
+  const initialQ = {
+    id: "r4-q-1",
+    title: "Stale project question",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:orch",
+    status: "open",
+  };
+  const initialApproval = {
+    id: "r4-ap-1",
+    title: "Stale project approval",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:orch",
+    status: "open",
+    approval: {
+      action: "host_ssh",
+      title: "Stale project approval",
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+    },
+  };
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: buildQuestionAttentionItems([initialQ, initialApproval]),
+  });
+  const harness = makePendingHarness({ shells, projects, attentionStore });
+  assert.ok(harness.readPending().length > 0, "sidebar starts with pending rows");
+
+  // Global list is truncated (100 other-project items), while the targeted project query
+  // returns a complete empty [] response.
+  const truncatedGlobal = Array.from({ length: 100 }, (_, i) => ({
+    id: `other-global-${i}`,
+    title: `Other global ${i}`,
+    project: "OtherOrg/other-repo",
+    status: "open",
+  }));
+  Object.defineProperty(truncatedGlobal, "__fetchMeta", {
+    value: Object.freeze({ complete: false, truncated: true, failedCount: 0 }),
+    enumerable: false,
+    configurable: true,
+  });
+  const completeEmptyProject = [];
+  Object.defineProperty(completeEmptyProject, "__fetchMeta", {
+    value: Object.freeze({ complete: true, truncated: false, failedCount: 0 }),
+    enumerable: false,
+    configurable: true,
+  });
+
+  let refreshCb = null;
+  let returnEmptyProject = false;
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        async listIssues() { return []; },
+        async listQuestions(params) {
+          if (params?.project) {
+            return returnEmptyProject ? completeEmptyProject : [initialQ, initialApproval];
+          }
+          return truncatedGlobal;
+        },
+        startLiveUpdates({ onRefresh }) {
+          refreshCb = onRefresh;
+          return () => {};
+        },
+      },
+      attentionStore,
+      context: {
+        chatKey: "hq0:orch",
+        threadId: "orch",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "project",
+      },
+      initialQuestions: [initialQ, initialApproval],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return t;
+  };
+
+  // Initial render has both question (1 needs you) and approval (1 needs approval) counters.
+  const beforeTree = render();
+  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 needs you"), "starts with 1 question counter");
+  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 needs approval"), "starts with 1 approval counter");
+
+  // Trigger a complete empty project refresh while global list remains truncated.
+  returnEmptyProject = true;
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 30));
+  const afterTree = render();
+
+  assert.equal(attentionStore.getSnapshot().length, 0, "sidebar attention entries cleared");
+  assert.equal(harness.readPending().length, 0, "sidebar pending rows cleared");
+  assert.equal(
+    findOne(afterTree, (n) => String(n.props?.["aria-label"] ?? "").includes("needs you")),
+    null,
+    "question pill counter cleared to 0",
+  );
+  assert.equal(
+    findOne(afterTree, (n) => String(n.props?.["aria-label"] ?? "").includes("approval")),
+    null,
+    "approval pill counter cleared to 0",
+  );
+  host.cleanup();
+  harness.dispose();
+});
