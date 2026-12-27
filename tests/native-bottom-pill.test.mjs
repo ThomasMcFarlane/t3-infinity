@@ -9843,3 +9843,547 @@ test("markdown_review R2 fix 4: 4,001-character comment shows validation error a
   assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments[0].comment, exact4000);
   host.cleanup();
 });
+
+test("markdown_review R3 fix 1: re-selecting the same passage preserves unsaved comment text; selecting a different passage clears it", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const source = "Monday totals\n\nFriday totals";
+  const textNode = { nodeType: 3, textContent: source };
+  const fakeContainer = {
+    textContent: source,
+    childNodes: [textNode],
+    contains: (node) => node === fakeContainer || node === textNode,
+  };
+  let activeQuote = "Friday totals";
+  let activeStart = source.indexOf("Friday totals");
+
+  globalThis.window = {
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => activeQuote,
+      getRangeAt: () => ({
+        startContainer: textNode,
+        startOffset: activeStart,
+        endContainer: textNode,
+        endOffset: activeStart + activeQuote.length,
+      }),
+      removeAllRanges: () => {},
+    }),
+  };
+
+  try {
+    const answerCalls = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => ({ id, status: "open", draft_answers: patch }),
+      answerQuestion: async (id, body) => {
+        answerCalls.push({ id, body });
+        return { status: "answered" };
+      },
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-r3-reselect",
+      status: "open",
+      title: "Re-select preservation",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-r3-1",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Review doc.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: { content: source, allow_edit: true, allow_comments: true },
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-r3-1",
+        context: { chatKey: "hq0:t-mdr-r3-1", threadId: "t-mdr-r3-1", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-r3-reselect").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+
+    // Select Friday totals and type an unsaved comment.
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Verify Friday numbers" } });
+    tree = render();
+
+    // Trigger selection capture again on the exact same passage.
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    assert.equal(
+      findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.value,
+      "Verify Friday numbers",
+      "re-selecting the same passage must preserve the unsaved comment text",
+    );
+
+    // Selecting a different passage clears the previous unsaved comment.
+    activeQuote = "Monday totals";
+    activeStart = source.indexOf("Monday totals");
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    assert.equal(
+      findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.value,
+      "",
+      "selecting a different passage should reset the comment composer input",
+    );
+
+    // Re-type on Monday totals, re-select Monday totals, and submit directly.
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Check Monday too" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(answerCalls.length, 1);
+    assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments.length, 1);
+    assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments[0].comment, "Check Monday too");
+    host.cleanup();
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R3 fix 2: formatted api/v1 on Friday never anchors inside an earlier link or image URL", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  // Formatted `**api**/v1` does not appear literally in raw markdown outside the earlier link URL.
+  const source = "[see reference](https://example.com/api/v1)\n\n![badge](https://img.example.com/api/v1.png)\n\nFriday **api**/v1";
+  const rendered = "see reference\n\n\n\nFriday api/v1";
+  const renderedApiStart = rendered.indexOf("Friday api/v1") + "Friday ".length;
+  const linkUrlApiStart = source.indexOf("https://example.com/api/v1") + "https://example.com/".length;
+  assert.equal(linkUrlApiStart, 36);
+
+  const textNode = { nodeType: 3, textContent: rendered };
+  const fakeContainer = {
+    textContent: rendered,
+    childNodes: [textNode],
+    contains: (node) => node === fakeContainer || node === textNode,
+  };
+  globalThis.window = {
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => "api/v1",
+      getRangeAt: () => ({
+        startContainer: textNode,
+        startOffset: renderedApiStart,
+        endContainer: textNode,
+        endOffset: renderedApiStart + "api/v1".length,
+      }),
+      removeAllRanges: () => {},
+    }),
+  };
+
+  try {
+    const savedDrafts = [];
+    const answerCalls = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async (id, body) => {
+        answerCalls.push({ id, body });
+        return { status: "answered" };
+      },
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-r3-url-anchor",
+      status: "open",
+      title: "Formatted api/v1 anchor test",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-r3-2",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Select Friday api/v1.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: { content: source, allow_edit: true, allow_comments: true },
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-r3-2",
+        context: { chatKey: "hq0:t-mdr-r3-2", threadId: "t-mdr-r3-2", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-r3-url-anchor").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Check endpoint" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const draftComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    assert.equal(draftComment.quote, "api/v1");
+    assert.equal(draftComment.start_offset, undefined, "PUT draft must never anchor inside hidden link/image URL");
+    assert.equal(draftComment.end_offset, undefined);
+    assert.match(draftComment.prefix, /Friday $/);
+
+    await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+    const postComment = answerCalls[0].body.answers.doc.markdown_review.comments[0];
+    assert.equal(postComment.start_offset, undefined, "POST answer must never anchor inside hidden link/image URL");
+    assert.equal(postComment.end_offset, undefined);
+    host.cleanup();
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R3 fix 3: preceding ```json fence and rendered code header do not shift Friday json anchor to Monday", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const source = "```json\n{\"env\": \"prod\"}\n```\n\nMonday uses json for config.\n\nFriday uses json for logs.";
+  const expectedStart = source.indexOf("Friday uses json") + "Friday uses ".length;
+  const expectedEnd = expectedStart + "json".length;
+
+  // Build a realistic DOM tree mirroring renderQuestionMarkdown's .qm-code-header chrome.
+  const langTextNode = { nodeType: 3, textContent: "json" };
+  const copyTextNode = { nodeType: 3, textContent: "Copy" };
+  const codeHeader = {
+    nodeType: 1,
+    className: "qm-code-header",
+    getAttribute: (name) => (name === "data-t3-pill-md-chrome" ? "true" : null),
+    childNodes: [
+      { nodeType: 1, className: "qm-code-lang", childNodes: [langTextNode] },
+      { nodeType: 1, className: "qm-code-copy", childNodes: [copyTextNode] },
+    ],
+  };
+  langTextNode.parentNode = codeHeader.childNodes[0];
+  codeHeader.childNodes[0].parentNode = codeHeader;
+  copyTextNode.parentNode = codeHeader.childNodes[1];
+  codeHeader.childNodes[1].parentNode = codeHeader;
+
+  const codeBodyTextNode = { nodeType: 3, textContent: "{\"env\": \"prod\"}" };
+  const codeBlock = {
+    nodeType: 1,
+    className: "qm-code-block",
+    childNodes: [
+      codeHeader,
+      { nodeType: 1, className: "", childNodes: [codeBodyTextNode] },
+    ],
+  };
+  codeHeader.parentNode = codeBlock;
+  codeBodyTextNode.parentNode = codeBlock.childNodes[1];
+  codeBlock.childNodes[1].parentNode = codeBlock;
+
+  const mondayTextNode = { nodeType: 3, textContent: "Monday uses json for config." };
+  const fridayTextNode = { nodeType: 3, textContent: "Friday uses json for logs." };
+  const fakeContainer = {
+    nodeType: 1,
+    textContent: "jsonCopy{\"env\": \"prod\"}Monday uses json for config.Friday uses json for logs.",
+    childNodes: [codeBlock, mondayTextNode, fridayTextNode],
+    contains: (node) => node === fakeContainer || node === fridayTextNode || node === mondayTextNode || node === codeBodyTextNode || node === langTextNode,
+  };
+  codeBlock.parentNode = fakeContainer;
+  mondayTextNode.parentNode = fakeContainer;
+  fridayTextNode.parentNode = fakeContainer;
+
+  const fridayJsonOffset = fridayTextNode.textContent.indexOf("json");
+  globalThis.window = {
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => "json",
+      getRangeAt: () => ({
+        startContainer: fridayTextNode,
+        startOffset: fridayJsonOffset,
+        endContainer: fridayTextNode,
+        endOffset: fridayJsonOffset + "json".length,
+      }),
+      removeAllRanges: () => {},
+    }),
+  };
+
+  try {
+    const savedDrafts = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-r3-fence-json",
+      status: "open",
+      title: "Code fence info-string anchor test",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-r3-3",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Select Friday json.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: { content: source, allow_edit: true, allow_comments: true },
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-r3-3",
+        context: { chatKey: "hq0:t-mdr-r3-3", threadId: "t-mdr-r3-3", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-r3-fence-json").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Use NDJSON on Friday" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const savedComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    assert.equal(savedComment.quote, "json");
+    assert.equal(savedComment.start_offset, expectedStart, "must anchor at Friday's json, not Monday's");
+    assert.equal(savedComment.end_offset, expectedEnd);
+    host.cleanup();
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R3 fix 4: valid pending comment alone enables Submit; oversized pending comment keeps Submit disabled", async () => {
+  const answerCalls = [];
+  const fakeClient = {
+    listQuestions: async () => [],
+    saveQuestionDraft: async (id, patch) => ({ id, status: "open", draft_answers: patch }),
+    answerQuestion: async (id, body) => {
+      answerCalls.push({ id, body });
+      return { status: "answered" };
+    },
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+  const question = {
+    id: "moq-mdr-r3-pending-submit",
+    status: "open",
+    title: "Pending comment enables submit",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-r3-4",
+    prompts: [
+      {
+        id: "doc",
+        prompt: "Review doc.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: { content: "# Plan\n\nShip Friday.", allow_edit: true, allow_comments: true },
+      },
+    ],
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-r3-4",
+      context: { chatKey: "hq0:t-mdr-r3-4", threadId: "t-mdr-r3-4", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [question],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-r3-pending-submit").props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  // Initially Submit is disabled (no saved comment, no edit, no overall note).
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit").props.disabled, true);
+
+  // Open general comment composer and type an oversized (4,001-char) comment -> Submit stays disabled.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-add-comment"] === "true").props.onClick();
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({
+    target: { value: "x".repeat(MAX_MARKDOWN_REVIEW_COMMENT_CHARS + 1) },
+  });
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit").props.disabled, true);
+
+  // Type a valid pending comment without clicking Save -> Submit must be enabled.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({
+    target: { value: "Move release to Monday" },
+  });
+  tree = render();
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit").props.disabled,
+    false,
+    "valid pending comment alone must enable Submit button",
+  );
+
+  // Submitting auto-commits and sends the pending comment.
+  await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(answerCalls.length, 1);
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments.length, 1);
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments[0].comment, "Move release to Monday");
+  host.cleanup();
+});
+
+test("markdown_review R3 fix 5: 4,001-char submission warning clears when comment is shortened or composer is cancelled", async () => {
+  const over4001 = "z".repeat(MAX_MARKDOWN_REVIEW_COMMENT_CHARS + 1);
+  const fakeClient = {
+    listQuestions: async () => [],
+    saveQuestionDraft: async (id, patch) => ({ id, status: "open", draft_answers: patch }),
+    answerQuestion: async () => ({ status: "answered" }),
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+  const question = {
+    id: "moq-mdr-r3-clear-err",
+    status: "open",
+    title: "Clear 4001 submission warning",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-r3-5",
+    prompts: [
+      {
+        id: "doc",
+        prompt: "Review doc.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: { content: "# Notes\n\nBody.", allow_edit: true, allow_comments: true },
+      },
+    ],
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-r3-5",
+      context: { chatKey: "hq0:t-mdr-r3-5", threadId: "t-mdr-r3-5", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [question],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-r3-clear-err").props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  // Case A: Trigger 4,001-char submission error, then shorten into valid range -> .ast-qerror clears.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-add-comment"] === "true").props.onClick();
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: over4001 } });
+  tree = render();
+  await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  assert.ok(findOne(tree, (n) => n.props?.className === "ast-qerror"), "submission warning should appear");
+
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Short valid comment" } });
+  tree = render();
+  assert.equal(
+    findOne(tree, (n) => n.props?.className === "ast-qerror"),
+    null,
+    "submission warning must clear when comment is shortened into valid range",
+  );
+
+  // Case B: Trigger 4,001-char submission error again, then cancel composer -> .ast-qerror clears.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: over4001 } });
+  tree = render();
+  await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  assert.ok(findOne(tree, (n) => n.props?.className === "ast-qerror"), "submission warning should appear again");
+
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-cancel"] === "true").props.onClick();
+  tree = render();
+  assert.equal(
+    findOne(tree, (n) => n.props?.className === "ast-qerror"),
+    null,
+    "submission warning must clear when comment composer is cancelled",
+  );
+  host.cleanup();
+});

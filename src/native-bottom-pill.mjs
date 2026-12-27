@@ -560,6 +560,85 @@ function getRenderedSelectionStartOffset(container, range) {
   return -1;
 }
 
+function isMarkdownReviewChromeNode(node) {
+  if (!node || node.nodeType !== 1) return false;
+  if (typeof node.getAttribute === "function" && node.getAttribute("data-t3-pill-md-chrome") === "true") {
+    return true;
+  }
+  const cls = typeof node.className === "string" ? node.className : "";
+  return /\bqm-code-header\b/.test(cls);
+}
+
+function isNodeInsideMarkdownReviewChrome(node, container) {
+  let cur = node;
+  while (cur && cur !== container) {
+    if (isMarkdownReviewChromeNode(cur)) return true;
+    cur = cur.parentNode ?? null;
+  }
+  return false;
+}
+
+function collectRenderedDocumentTextAndOffset(container, range) {
+  if (!container) return { renderedText: "", renderedStart: -1 };
+  const hasChildNodes = Boolean(container.childNodes && container.childNodes.length > 0);
+  if (!hasChildNodes) {
+    return {
+      renderedText: typeof container.textContent === "string" ? container.textContent : "",
+      renderedStart: getRenderedSelectionStartOffset(container, range),
+    };
+  }
+  let renderedText = "";
+  let renderedStart = -1;
+  const startContainer = range?.startContainer ?? null;
+  const startOffsetRaw = Math.max(0, Number(range?.startOffset) || 0);
+
+  const visit = (node) => {
+    if (!node) return;
+    if (isMarkdownReviewChromeNode(node)) return;
+    if (node.nodeType === 3) {
+      const txt = typeof node.textContent === "string" ? node.textContent : "";
+      if (node === startContainer && renderedStart < 0) {
+        renderedStart = renderedText.length + Math.min(txt.length, startOffsetRaw);
+      }
+      renderedText += txt;
+      return;
+    }
+    const children = node.childNodes;
+    const childLen = children ? children.length : 0;
+    if (node === startContainer && renderedStart < 0) {
+      for (let i = 0; i < childLen; i += 1) {
+        if (i === startOffsetRaw && renderedStart < 0) {
+          renderedStart = renderedText.length;
+        }
+        visit(children[i]);
+      }
+      if (renderedStart < 0) {
+        renderedStart = renderedText.length;
+      }
+      return;
+    }
+    for (let i = 0; i < childLen; i += 1) {
+      visit(children[i]);
+    }
+  };
+
+  visit(container);
+  if (renderedStart < 0 && range) {
+    renderedStart = getRenderedSelectionStartOffset(container, range);
+  }
+  return { renderedText, renderedStart };
+}
+
+function isSameMarkdownReviewSelection(a, b) {
+  if (!a || !b) return false;
+  if (a.mode !== "selection" || b.mode !== "selection") return false;
+  if (a.quote !== b.quote) return false;
+  if (typeof a.start_offset === "number" || typeof b.start_offset === "number") {
+    return a.start_offset === b.start_offset && a.end_offset === b.end_offset;
+  }
+  return (a.prefix ?? "") === (b.prefix ?? "") && (a.suffix ?? "") === (b.suffix ?? "");
+}
+
 function captureMarkdownReviewSelection(container, sourceMarkdown) {
   if (!container || typeof window === "undefined" || typeof window.getSelection !== "function") {
     return null;
@@ -573,16 +652,21 @@ function captureMarkdownReviewSelection(container, sourceMarkdown) {
   ) {
     return null;
   }
+  if (
+    isNodeInsideMarkdownReviewChrome(range.startContainer, container)
+    || isNodeInsideMarkdownReviewChrome(range.endContainer, container)
+  ) {
+    return null;
+  }
   const rawSelectionText = String(selection.toString() ?? "");
   const rawQuote = rawSelectionText.trim();
   if (!rawQuote) return null;
   const leadingTrim = rawSelectionText.indexOf(rawQuote);
   const quote = sliceUnicodeChars(rawQuote, MAX_MARKDOWN_REVIEW_QUOTE_CHARS);
   const src = typeof sourceMarkdown === "string" ? sourceMarkdown : "";
-  const renderedText = typeof container.textContent === "string" ? container.textContent : "";
+  const { renderedText, renderedStart: rawRenderedStart } = collectRenderedDocumentTextAndOffset(container, range);
   const result = { quote };
 
-  const rawRenderedStart = getRenderedSelectionStartOffset(container, range);
   const renderedStart = rawRenderedStart >= 0
     ? rawRenderedStart + Math.max(0, leadingTrim)
     : -1;
@@ -651,9 +735,6 @@ function captureMarkdownReviewSelection(container, sourceMarkdown) {
   }
   if (mdIdx < 0) {
     mdIdx = findNthVisibleOccurrence(src, quote, 0, hiddenSpans);
-  }
-  if (mdIdx < 0) {
-    mdIdx = src.indexOf(quote);
   }
 
   if (mdIdx >= 0) {
@@ -869,7 +950,11 @@ function renderMarkdownReviewSection(jsx, {
     const container = event?.currentTarget ?? null;
     const captured = captureMarkdownReviewSelection(container, currentText);
     if (captured) {
-      setPendingSelection({ ...captured, mode: "selection" });
+      const nextSelection = { ...captured, mode: "selection" };
+      if (isSameMarkdownReviewSelection(pendingSelection, nextSelection)) {
+        return;
+      }
+      setPendingSelection(nextSelection);
       setCommentInput("");
     }
   };
@@ -1773,6 +1858,7 @@ export function renderQuestionMarkdown(jsx, text, {
           children: [
             jsx("div", {
               className: "qm-code-header",
+              "data-t3-pill-md-chrome": "true",
               children: [
                 jsx("span", {
                   className: `qm-code-lang${lang ? "" : " is-empty"}`,
@@ -6885,7 +6971,34 @@ export function NativeBottomPill({
         const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
         const qProject = question.project ?? projectKey ?? null;
         const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
-        const validation = validateQuestionDrafts(question, qDrafts);
+        const effectiveQDrafts = { ...qDrafts };
+        for (const p of qPrompts) {
+          if (!promptHasMarkdownReview(p) || p.markdown_review.allow_comments === false) continue;
+          const mdrKey = `${question.id}:${p.id}`;
+          const pendingSel = mdrPendingByPromptKey[mdrKey] ?? null;
+          const pendingText = String(mdrCommentInputByPromptKey[mdrKey] ?? "").trim();
+          if (!pendingSel || !pendingText) continue;
+          if (unicodeCharCount(pendingText) > MAX_MARKDOWN_REVIEW_COMMENT_CHARS) continue;
+          const baseDraft = effectiveQDrafts[p.id] ?? { selectedOptionIds: [], freeText: "" };
+          const baseReview = baseDraft.markdownReview ?? { comments: [] };
+          const existingComments = Array.isArray(baseReview.comments) ? baseReview.comments : EMPTY_LIST;
+          if (existingComments.length >= MAX_MARKDOWN_REVIEW_COMMENTS) continue;
+          const isGeneral = pendingSel.mode === "general";
+          const generalQuoteVal = mdrGeneralQuoteByPromptKey[mdrKey] ?? "";
+          const quote = isGeneral
+            ? sliceUnicodeChars(String(generalQuoteVal).trim() || GENERAL_COMMENT_QUOTE, MAX_MARKDOWN_REVIEW_QUOTE_CHARS)
+            : sliceUnicodeChars(String(pendingSel.quote ?? ""), MAX_MARKDOWN_REVIEW_QUOTE_CHARS);
+          if (!quote) continue;
+          effectiveQDrafts[p.id] = {
+            ...baseDraft,
+            markdownReview: {
+              ...baseReview,
+              comments: [...existingComments, { id: "pending", quote, comment: pendingText }],
+            },
+          };
+        }
+        const effectivePromptDraft = activePrompt ? (effectiveQDrafts[activePrompt.id] ?? promptDraft) : promptDraft;
+        const validation = validateQuestionDrafts(question, effectiveQDrafts);
         const qAttachments = attachmentsByQuestionId[question.id] ?? EMPTY_LIST;
         const uploadingAttachments = qAttachments.some((a) => a.status === "uploading");
         const readyAttachmentsCount = qAttachments.filter((a) => a.status === "ready").length;
@@ -6895,7 +7008,7 @@ export function NativeBottomPill({
           || activePrompt.required === false
           || (promptDraft.selectedOptionIds?.length ?? 0) > 0
           || Boolean(promptDraft.freeText?.trim())
-          || hasMarkdownReviewDraftContent(activePrompt, promptDraft)
+          || hasMarkdownReviewDraftContent(activePrompt, effectivePromptDraft)
           || (allowFreeText && readyAttachmentsCount > 0);
         const voiceTargetId = activePrompt ? `native-question:${question.id}:${activePrompt.id}` : null;
         const isMicListening = Boolean(voiceTargetId && voiceRecordingTargetId === voiceTargetId);
@@ -7146,6 +7259,15 @@ export function NativeBottomPill({
                         ...(promptHasMarkdownReview(activePrompt)
                           ? (() => {
                             const mdrKey = `${question.id}:${activePrompt.id}`;
+                            const clearQuestionSubmitError = () => {
+                              setErrorMessage(null);
+                              setErrorByQuestionId((prev) => {
+                                if (!(question.id in prev)) return prev;
+                                const next = { ...prev };
+                                delete next[question.id];
+                                return next;
+                              });
+                            };
                             return [renderMarkdownReviewSection(jsx, {
                               question,
                               prompt: activePrompt,
@@ -7157,13 +7279,26 @@ export function NativeBottomPill({
                               mode: mdrModeByPromptKey[mdrKey] ?? "review",
                               setMode: (nextMode) => setMdrModeByPromptKey((prev) => ({ ...prev, [mdrKey]: nextMode })),
                               pendingSelection: mdrPendingByPromptKey[mdrKey] ?? null,
-                              setPendingSelection: (nextSel) => setMdrPendingByPromptKey((prev) => ({ ...prev, [mdrKey]: nextSel })),
+                              setPendingSelection: (nextSel) => {
+                                setMdrPendingByPromptKey((prev) => ({ ...prev, [mdrKey]: nextSel }));
+                                clearQuestionSubmitError();
+                              },
                               commentInput: mdrCommentInputByPromptKey[mdrKey] ?? "",
-                              setCommentInput: (nextVal) => setMdrCommentInputByPromptKey((prev) => ({ ...prev, [mdrKey]: nextVal })),
+                              setCommentInput: (nextVal) => {
+                                setMdrCommentInputByPromptKey((prev) => ({ ...prev, [mdrKey]: nextVal }));
+                                if (unicodeCharCount(String(nextVal ?? "").trim()) <= MAX_MARKDOWN_REVIEW_COMMENT_CHARS) {
+                                  clearQuestionSubmitError();
+                                }
+                              },
                               generalQuote: mdrGeneralQuoteByPromptKey[mdrKey] ?? "",
                               setGeneralQuote: (nextVal) => setMdrGeneralQuoteByPromptKey((prev) => ({ ...prev, [mdrKey]: nextVal })),
                               editingComment: mdrEditingCommentByPromptKey[mdrKey] ?? null,
-                              setEditingComment: (nextVal) => setMdrEditingCommentByPromptKey((prev) => ({ ...prev, [mdrKey]: nextVal })),
+                              setEditingComment: (nextVal) => {
+                                setMdrEditingCommentByPromptKey((prev) => ({ ...prev, [mdrKey]: nextVal }));
+                                if (!nextVal || unicodeCharCount(String(nextVal.text ?? "").trim()) <= MAX_MARKDOWN_REVIEW_COMMENT_CHARS) {
+                                  clearQuestionSubmitError();
+                                }
+                              },
                               activeCommentId: mdrActiveCommentByPromptKey[mdrKey] ?? null,
                               setActiveCommentId: (nextVal) => setMdrActiveCommentByPromptKey((prev) => ({ ...prev, [mdrKey]: nextVal })),
                               onReviewChange: handleMarkdownReviewChange,
