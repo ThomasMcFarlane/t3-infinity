@@ -3347,16 +3347,11 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       }
       const chunks = await mapWithConcurrency(projects, INBOX_PROJECT_CONCURRENCY, async (proj) => {
         if (!proj?.key) return [];
-        try {
-          const status = await getOrchestratorStatus(proj.key, undefined, signal);
-          if (status?.icon_url) {
-            discoveredIcons[status.project ?? proj.key] = status.icon_url;
-          }
-          return buildFeedItems(status?.issues, undefined, status?.workers, status?.project ?? proj.key);
-        } catch (err) {
-          if (err?.status === 401) throw err;
-          return [];
+        const status = await getOrchestratorStatus(proj.key, undefined, signal);
+        if (status?.icon_url) {
+          discoveredIcons[status.project ?? proj.key] = status.icon_url;
         }
+        return buildFeedItems(status?.issues, undefined, status?.workers, status?.project ?? proj.key);
       });
       const allItems = chunks.flat();
       const runningTasks = selectFeedTasks(allItems);
@@ -3382,18 +3377,13 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     const ctxObj = { projectKey, projectName, workspacePath };
     let resolvedProject = resolveProjectKey(ctxObj);
     if (!resolvedProject && (projectName || projectKey)) {
-      try {
-        const projects = await listProjects(signal);
-        for (const proj of projects) {
-          if (proj?.key && proj?.icon_url) {
-            discoveredIcons[proj.key] = proj.icon_url;
-          }
+      const projects = await listProjects(signal);
+      for (const proj of projects) {
+        if (proj?.key && proj?.icon_url) {
+          discoveredIcons[proj.key] = proj.icon_url;
         }
-        resolvedProject = resolveProjectKey(ctxObj, projects);
-      } catch (err) {
-        if (err?.status === 401) throw err;
-        resolvedProject = null;
       }
+      resolvedProject = resolveProjectKey(ctxObj, projects);
     }
 
     if (!resolvedProject) {

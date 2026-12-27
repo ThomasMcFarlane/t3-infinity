@@ -113,6 +113,8 @@ const MAX_SETTLED_QUESTION_IDS = 200;
 const SETTLED_QUESTION_TTL_MS = 60_000;
 export const REFRESH_SILENT_RETRY_DELAYS_MS = Object.freeze([250, 500, 1000, 1500, 2000, 2500]);
 export const REFRESH_SILENT_RETRY_JITTER_MS = 250;
+export const REFRESH_SILENT_RETRY_MIN_GRACE_MS = 8000;
+export const REFRESH_SILENT_RETRY_MAX_GRACE_MS = 10000;
 
 export function computeSilentRetryDelayMs(attempt, {
   delays = REFRESH_SILENT_RETRY_DELAYS_MS,
@@ -5264,7 +5266,7 @@ export function NativeBottomPill({
   const approvalsSnapshotRef = useRef(EMPTY_LIST);
   const activeChatKeyRef = useRef(chatKey);
   activeChatKeyRef.current = chatKey;
-  const refreshScopeKey = `${scope ?? ""}\0${chatKey ?? ""}\0${threadId ?? ""}\0${environmentId ?? ""}\0${projectKey ?? ""}\0${context?.projectName ?? ""}`;
+  const refreshScopeKey = `${scope ?? ""}\0${chatKey ?? ""}\0${threadId ?? ""}\0${environmentId ?? ""}\0${projectKey ?? ""}\0${context?.projectId ?? ""}\0${context?.projectName ?? ""}\0${context?.workspaceRoot ?? context?.workspacePath ?? context?.projectCwd ?? context?.cwd ?? ""}`;
   const activeScopeKeyRef = useRef(refreshScopeKey);
   activeScopeKeyRef.current = refreshScopeKey;
   const prevScopeKeyRef = useRef(refreshScopeKey);
@@ -5274,6 +5276,7 @@ export function NativeBottomPill({
   const refreshRetryTimerRef = useRef(null);
   const refreshRetryAbortCleanupRef = useRef(null);
   const refreshRetryAttemptRef = useRef(0);
+  const outageStartMsRef = useRef(null);
   const isMountedRef = useRef(true);
   const hasMomentoItemsRef = useRef(false);
   const cachedMomentoScopeKeyRef = useRef(null);
@@ -5296,6 +5299,7 @@ export function NativeBottomPill({
       isMountedRef.current = false;
       cancelRefreshRetryTimer();
       refreshRetryAttemptRef.current = 0;
+      outageStartMsRef.current = null;
     };
   }, [cancelRefreshRetryTimer]);
 
@@ -5393,6 +5397,7 @@ export function NativeBottomPill({
       retryGenRef.current += 1;
       cancelRefreshRetryTimer();
       refreshRetryAttemptRef.current = 0;
+      outageStartMsRef.current = null;
       cachedMomentoScopeKeyRef.current = null;
       hasCachedMomentoItemsForScopeRef.current = false;
       skipNextTransitionRef.current = true;
@@ -5426,6 +5431,7 @@ export function NativeBottomPill({
       lastSettledSeqRef.current = ++refreshSeqRef.current;
       cancelRefreshRetryTimer();
       refreshRetryAttemptRef.current = 0;
+      outageStartMsRef.current = null;
       rawQuestionsRef.current = EMPTY_LIST;
       setRawQuestions(EMPTY_LIST);
       setRawIssues(EMPTY_LIST);
@@ -5666,6 +5672,7 @@ export function NativeBottomPill({
     cancelRefreshRetryTimer();
     if (opts?.skipSilentRetry) {
       refreshRetryAttemptRef.current = 0;
+      outageStartMsRef.current = null;
     }
     const seq = ++refreshSeqRef.current;
     const refreshDraftSeq = draftMutationSeqRef.current;
@@ -5714,6 +5721,7 @@ export function NativeBottomPill({
       if (seq === refreshSeqRef.current) {
         cancelRefreshRetryTimer();
         refreshRetryAttemptRef.current = 0;
+        outageStartMsRef.current = null;
       }
       return;
     }
@@ -5850,6 +5858,7 @@ export function NativeBottomPill({
     if (authErr) {
       cancelRefreshRetryTimer();
       refreshRetryAttemptRef.current = 0;
+      outageStartMsRef.current = null;
       const msg = authErr instanceof Error && authErr.message
         ? authErr.message
         : "Unable to load Momento updates.";
@@ -5876,6 +5885,7 @@ export function NativeBottomPill({
     if (qOk && iOk) {
       cancelRefreshRetryTimer();
       refreshRetryAttemptRef.current = 0;
+      outageStartMsRef.current = null;
       setLoadError(null);
     } else if (firstErr) {
       const msg = firstErr instanceof Error && firstErr.message
@@ -5886,53 +5896,80 @@ export function NativeBottomPill({
       const retryDelays = Array.isArray(silentRetryDelays)
         ? silentRetryDelays
         : REFRESH_SILENT_RETRY_DELAYS_MS;
+      const isDefaultDelays = retryDelays === REFRESH_SILENT_RETRY_DELAYS_MS;
+      const configuredDelaySum = retryDelays.reduce(
+        (sum, d) => sum + (Number.isFinite(d) && d > 0 ? d : 0),
+        0,
+      );
+      const maxTotalJitter = Number.isFinite(silentRetryJitterMs) && silentRetryJitterMs > 0
+        ? silentRetryJitterMs * retryDelays.length
+        : 0;
+      const minGraceMs = isDefaultDelays ? REFRESH_SILENT_RETRY_MIN_GRACE_MS : configuredDelaySum;
+      const maxGraceMs = isDefaultDelays
+        ? REFRESH_SILENT_RETRY_MAX_GRACE_MS
+        : configuredDelaySum + maxTotalJitter;
+      const nowMsForRetry = Date.now();
       const canSilentRetry = !opts?.skipSilentRetry
         && allErrorsTransient
         && !signal?.aborted
         && isMountedRef.current
         && activeScopeKeyRef.current === opScopeKey
         && seq === refreshSeqRef.current;
-      const retryAttempt = refreshRetryAttemptRef.current;
-      if (canSilentRetry && retryAttempt < retryDelays.length) {
-        const delayMs = computeSilentRetryDelayMs(retryAttempt, {
-          delays: retryDelays,
-          jitterMs: silentRetryJitterMs,
-          random: silentRetryRandom,
-        });
-        if (delayMs !== null) {
-          refreshRetryAttemptRef.current = retryAttempt + 1;
-          cancelRefreshRetryTimer();
-          const onAbort = () => {
+      if (canSilentRetry) {
+        if (outageStartMsRef.current === null) {
+          outageStartMsRef.current = nowMsForRetry;
+        }
+        const elapsedMs = Math.max(0, nowMsForRetry - outageStartMsRef.current);
+        const retryAttempt = refreshRetryAttemptRef.current;
+        const attemptsExhausted = retryAttempt >= retryDelays.length;
+        const shouldContinueRetrying = elapsedMs < maxGraceMs && (!attemptsExhausted || elapsedMs < minGraceMs);
+        if (shouldContinueRetrying) {
+          const baseDelayMs = attemptsExhausted
+            ? Math.max(0, minGraceMs - elapsedMs)
+            : computeSilentRetryDelayMs(retryAttempt, {
+              delays: retryDelays,
+              jitterMs: silentRetryJitterMs,
+              random: silentRetryRandom,
+            });
+          if (baseDelayMs !== null) {
+            const delayMs = Math.max(0, Math.min(baseDelayMs, maxGraceMs - elapsedMs));
+            refreshRetryAttemptRef.current = retryAttempt + 1;
             cancelRefreshRetryTimer();
-            refreshRetryAttemptRef.current = 0;
-          };
-          if (signal && typeof signal.addEventListener === "function") {
-            signal.addEventListener("abort", onAbort, { once: true });
-            refreshRetryAbortCleanupRef.current = () => {
-              signal.removeEventListener?.("abort", onAbort);
+            const onAbort = () => {
+              cancelRefreshRetryTimer();
+              refreshRetryAttemptRef.current = 0;
+              outageStartMsRef.current = null;
             };
-          }
-          refreshRetryTimerRef.current = setTimeout(() => {
-            cancelRefreshRetryTimer();
-            if (
-              !isMountedRef.current
-              || signal?.aborted
-              || activeChatKeyRef.current !== opChatKey
-              || activeScopeKeyRef.current !== opScopeKey
-              || seq !== refreshSeqRef.current
-            ) {
-              if (signal?.aborted) {
-                refreshRetryAttemptRef.current = 0;
-              }
-              return;
+            if (signal && typeof signal.addEventListener === "function") {
+              signal.addEventListener("abort", onAbort, { once: true });
+              refreshRetryAbortCleanupRef.current = () => {
+                signal.removeEventListener?.("abort", onAbort);
+              };
             }
-            void refreshData(signal, { isSilentRetry: true });
-          }, delayMs);
-          return;
+            refreshRetryTimerRef.current = setTimeout(() => {
+              cancelRefreshRetryTimer();
+              if (
+                !isMountedRef.current
+                || signal?.aborted
+                || activeChatKeyRef.current !== opChatKey
+                || activeScopeKeyRef.current !== opScopeKey
+                || seq !== refreshSeqRef.current
+              ) {
+                if (signal?.aborted) {
+                  refreshRetryAttemptRef.current = 0;
+                  outageStartMsRef.current = null;
+                }
+                return;
+              }
+              void refreshData(signal, { isSilentRetry: true });
+            }, delayMs);
+            return;
+          }
         }
       }
       cancelRefreshRetryTimer();
       refreshRetryAttemptRef.current = 0;
+      outageStartMsRef.current = null;
       setLoadError(msg);
     }
   }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer, silentRetryDelays, silentRetryJitterMs, silentRetryRandom]);
@@ -5948,15 +5985,17 @@ export function NativeBottomPill({
       },
       onRefresh: () => {
         // Do not let unrelated SSE events interrupt or reset an active silent-retry backoff window.
-        if (refreshRetryTimerRef.current !== null) return;
+        if (refreshRetryTimerRef.current !== null || outageStartMsRef.current !== null) return;
         void refreshData(ac.signal);
       },
       onError: (err) => {
         if (ac.signal.aborted || !isMountedRef.current || !err) return;
         const status = typeof err?.status === "number" ? err.status : null;
-        if (isMomentoAuthError(err) || status === 400 || status === 404 || status === 422) {
+        const isTerminal4xx = status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
+        if (isMomentoAuthError(err) || isTerminal4xx) {
           cancelRefreshRetryTimer();
           refreshRetryAttemptRef.current = 0;
+          outageStartMsRef.current = null;
           const msg = err instanceof Error && err.message
             ? err.message
             : "Unable to load Momento updates.";
