@@ -1386,6 +1386,14 @@ function inspectFiberValue(val, depth, seen, out) {
       if (jsonMeta) {
         if (!out.id && jsonMeta.id) out.id = jsonMeta.id;
         if (jsonMeta.isApproval) out.isApproval = true;
+        if (jsonMeta.toolName) {
+          if (APPROVAL_TOOL_RE.test(jsonMeta.toolName)) {
+            if (!out.toolName) out.toolName = jsonMeta.toolName;
+            out.isApproval = true;
+          } else if (QUESTION_TOOL_RE.test(jsonMeta.toolName) && !out.toolName) {
+            out.toolName = jsonMeta.toolName;
+          }
+        }
         if (!out.status && jsonMeta.status) out.status = jsonMeta.status;
       }
     }
@@ -1451,19 +1459,34 @@ function inspectFiberValue(val, depth, seen, out) {
     out.isApproval = true;
   }
 
+  const directToolName = normaliseKeyPart(
+    val.tool_name
+    ?? val.toolName
+    ?? val.tool
+    ?? val.name,
+  );
+  if (directToolName) {
+    if (APPROVAL_TOOL_RE.test(directToolName)) {
+      if (!out.toolName) out.toolName = directToolName;
+      out.isApproval = true;
+    } else if (QUESTION_TOOL_RE.test(directToolName) && !out.toolName) {
+      out.toolName = directToolName;
+    }
+  }
+
   if (!out.status) {
     const st = normaliseKeyPart(val.decision ?? val.status ?? val.state);
     if (st) out.status = st;
   }
 
-  if (out.id && out.status) return;
+  if (out.id && out.status && out.toolName) return;
 
   const visitedKeys = new Set();
   for (const key of FIBER_PRIORITY_KEYS) {
     if (Object.prototype.hasOwnProperty.call(val, key)) {
       visitedKeys.add(key);
       inspectFiberValue(val[key], depth + 1, seen, out);
-      if (out.id && out.status) return;
+      if (out.id && out.status && out.toolName) return;
     }
   }
 
@@ -1475,7 +1498,7 @@ function inspectFiberValue(val, depth, seen, out) {
     const childVal = val[key];
     if (typeof childVal === "function") continue;
     inspectFiberValue(childVal, depth + 1, seen, out);
-    if (out.id && out.status) return;
+    if (out.id && out.status && out.toolName) return;
   }
 }
 
@@ -1488,7 +1511,7 @@ function isGroupedListProps(props) {
 }
 
 function extractReactFiberMetadata(node) {
-  const out = { id: null, isApproval: false, status: null };
+  const out = { id: null, isApproval: false, status: null, toolName: null };
   if (!node || typeof node !== "object") return out;
   const seen = new WeakSet();
   const ownKeys = Object.keys(node);
@@ -1498,19 +1521,19 @@ function extractReactFiberMetadata(node) {
       inspectFiberValue(node[key], 0, seen, out);
     }
   }
-  if (out.id) return out;
+  if (out.id && out.toolName) return out;
 
   for (const key of ownKeys) {
     if (/^__react(?:Fiber|InternalInstance)(?:\$|$)/.test(key)) {
       let fiber = node[key];
       let hops = 0;
-      while (fiber && typeof fiber === "object" && hops < 12 && !out.id) {
+      while (fiber && typeof fiber === "object" && hops < 12 && (!out.id || !out.toolName)) {
         const props = fiber.memoizedProps;
         if (isGroupedListProps(props)) break;
         if (props && typeof props === "object") {
           inspectFiberValue(props, 0, seen, out);
         }
-        if (!out.id && fiber.pendingProps && fiber.pendingProps !== props && !isGroupedListProps(fiber.pendingProps)) {
+        if ((!out.id || !out.toolName) && fiber.pendingProps && fiber.pendingProps !== props && !isGroupedListProps(fiber.pendingProps)) {
           inspectFiberValue(fiber.pendingProps, 0, seen, out);
         }
         fiber = fiber.return ?? null;
@@ -1519,6 +1542,34 @@ function extractReactFiberMetadata(node) {
     }
   }
   return out;
+}
+
+function extractToolNameFromNodeAndAncestors(node, root = null) {
+  let cur = node;
+  let depth = 0;
+  while (cur && cur !== root && depth < 4) {
+    const direct = normaliseKeyPart(
+      cur.getAttribute?.("data-tool-name")
+      ?? cur.getAttribute?.("data-tool-title"),
+    );
+    if (direct) return direct;
+    const callAttr = normaliseKeyPart(cur.getAttribute?.("data-tool-call"));
+    if (callAttr && (QUESTION_TOOL_RE.test(callAttr) || APPROVAL_TOOL_RE.test(callAttr))) {
+      return callAttr;
+    }
+    if (cur.getAttribute?.("data-timeline-row-id") !== null) break;
+    const nextParent = cur.parentNode ?? null;
+    if (!nextParent || nextParent === root) break;
+    if (typeof nextParent.querySelectorAll === "function") {
+      const toggles = [...nextParent.querySelectorAll("button[aria-expanded], [role='button'][aria-expanded]")].filter(
+        (btn) => !btn.closest?.("[data-t3-card-host]"),
+      );
+      if (toggles.length > 1) break;
+    }
+    cur = nextParent;
+    depth += 1;
+  }
+  return "";
 }
 
 function extractExplicitIdFromNodeAndAncestors(node, root = null) {
@@ -1843,10 +1894,10 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
       continue;
     }
 
-    const toolName = node.getAttribute?.("data-tool-name")
-      ?? node.getAttribute?.("data-tool-title")
-      ?? "";
     const fiberMeta = extractReactFiberMetadata(node);
+    const toolName = extractToolNameFromNodeAndAncestors(node, root)
+      || fiberMeta.toolName
+      || "";
     const explicitId = extractExplicitIdFromNodeAndAncestors(node, root)
       ?? fiberMeta.id
       ?? null;
@@ -1871,6 +1922,7 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
       && (nodeTag === "BUTTON" || node.getAttribute?.("role") === "button" || nodeTag === "SUMMARY")
       && !TOOL_LABEL_PREFIX_RE.test(cleanText)
       && !TOOL_LABEL_PREFIX_RE.test(ariaLabel)
+      && !toolName
       && !fiberMeta.id
       && !fiberMeta.isApproval
     ) {

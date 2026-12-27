@@ -2011,3 +2011,99 @@ test("mo-v9mt61 R3: structured JSON secret_request tool_name classifies as appro
 
   assert.equal(opened.length, 0);
 });
+
+test("mo-v9mt61 R4: collapsed secret_request timeline work rows preserve tool metadata and classify as approval, never question", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  // 1. Collapsed button inside [data-tool-row][data-tool-name="secret_request"] wrapper
+  //    whose own button text has no `secret_request` prefix.
+  const row1 = doc.createElement("div");
+  row1.setAttribute("data-timeline-row-id", "row-r4-wrapper");
+  const wrap1 = doc.createElement("div");
+  wrap1.setAttribute("data-tool-row", "true");
+  wrap1.setAttribute("data-tool-name", "secret_request");
+  const btn1 = doc.createElement("button");
+  btn1.setAttribute("aria-expanded", "false");
+  btn1.textContent = "Rotate staging API key";
+  wrap1.appendChild(btn1);
+  row1.appendChild(wrap1);
+  root.appendChild(row1);
+
+  // 2. Collapsed button with React Fiber toolCall.name = "secret_request" and moq-prefixed ID
+  //    (plus status = "expired" -> non-openable approval, never opens Questions list).
+  const row2 = doc.createElement("div");
+  row2.setAttribute("data-timeline-row-id", "row-r4-fiber-expired");
+  const btn2 = doc.createElement("button");
+  btn2.setAttribute("aria-expanded", "false");
+  btn2.textContent = "Rotate production token";
+  btn2.__reactFiber$test = {
+    memoizedProps: {
+      toolCall: {
+        name: "secret_request",
+        output: JSON.stringify({ request_id: "moq-fiber-appr-exp", status: "expired" }),
+      },
+    },
+    return: null,
+  };
+  row2.appendChild(btn2);
+  root.appendChild(row2);
+
+  // 3. Collapsed button whose own fiber only has output JSON with moq- ID,
+  //    while the parent fiber frame holds tool_name = "secret_request".
+  const row3 = doc.createElement("div");
+  row3.setAttribute("data-timeline-row-id", "row-r4-fiber-parent-tool");
+  const btn3 = doc.createElement("button");
+  btn3.setAttribute("aria-expanded", "false");
+  btn3.textContent = "Grant deploy secret";
+  btn3.__reactFiber$test = {
+    memoizedProps: {
+      output: JSON.stringify({ request_id: "moq-fiber-appr-open", status: "open" }),
+    },
+    return: {
+      memoizedProps: {
+        tool_name: "secret_request",
+      },
+      return: null,
+    },
+  };
+  row3.appendChild(btn3);
+  root.appendChild(row3);
+
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r4-collapsed",
+    onOpenItem: (payload) => opened.push(payload),
+  });
+  assert.equal(count, 3);
+
+  const card1 = row1.querySelector("[data-t3-transcript-card]");
+  assert.ok(card1);
+  assert.equal(card1.getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(card1.getAttribute("data-t3-card-openable"), "false");
+  card1.dispatch("click");
+
+  const card2 = row2.querySelector("[data-t3-transcript-card]");
+  assert.ok(card2);
+  assert.equal(card2.getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(card2.getAttribute("data-t3-card-id"), "moq-fiber-appr-exp");
+  assert.equal(card2.getAttribute("data-t3-card-status"), "Expired");
+  assert.equal(card2.getAttribute("data-t3-card-openable"), "false");
+  card2.dispatch("click");
+
+  const card3 = row3.querySelector("[data-t3-transcript-card]");
+  assert.ok(card3);
+  assert.equal(card3.getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(card3.getAttribute("data-t3-card-id"), "moq-fiber-appr-open");
+  assert.equal(card3.getAttribute("data-t3-card-entry-key"), "momento:moq-fiber-appr-open");
+  assert.equal(card3.getAttribute("data-t3-card-openable"), "true");
+  card3.dispatch("click");
+
+  // Only the genuinely open, ID-backed approval emits an open event — strictly kind="approval",
+  // never kind="question" / Questions list.
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].kind, "approval");
+  assert.equal(opened[0].id, "moq-fiber-appr-open");
+  assert.equal(opened[0].entryKey, "momento:moq-fiber-appr-open");
+});
