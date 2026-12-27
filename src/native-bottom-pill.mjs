@@ -2676,6 +2676,7 @@ export function NativeBottomPill({
   const draftRetryTimersRef = useRef(new Map());
   const draftSaveQueueByQuestionRef = useRef(new Map());
   const terminalDraftQuestionIdsRef = useRef(new Set());
+  const draftErrorMsgByQuestionIdRef = useRef(new Map());
   const pendingDraftMetaByPromptRef = useRef(new Map());
   const activeFocusedPromptRef = useRef(null);
   const dirtyPromptsRef = useRef(new Set());
@@ -2862,6 +2863,16 @@ export function NativeBottomPill({
     });
   }, []);
 
+  const utf8ByteLength = (str) => {
+    if (typeof TextEncoder === "function") {
+      return new TextEncoder().encode(str).byteLength;
+    }
+    if (typeof Buffer !== "undefined" && typeof Buffer.byteLength === "function") {
+      return Buffer.byteLength(str, "utf8");
+    }
+    return str.length;
+  };
+
   const drainQuestionDraftQueue = useCallback((questionId) => {
     if (!client || typeof client.saveQuestionDraft !== "function") return;
     if (!questionId || inFlightSubmitIdsRef.current.has(questionId) || terminalDraftQuestionIdsRef.current.has(questionId)) return;
@@ -2896,16 +2907,18 @@ export function NativeBottomPill({
 
     const clientId = draftClientIdRef.current;
     const clientSeq = draftRequestSeqRef.current + 1;
-    const serializedSize = JSON.stringify({
+    const serializedSize = utf8ByteLength(JSON.stringify({
       draft_answers: batchPayload,
       merge: true,
       client_id: clientId,
       client_seq: clientSeq,
-    }).length;
+    }));
     if (serializedSize > 32768) {
+      const limitMsg = "Draft is too large to save (32 KiB limit). Shorten your reply.";
+      draftErrorMsgByQuestionIdRef.current.set(questionId, limitMsg);
       setErrorByQuestionId((prev) => ({
         ...prev,
-        [questionId]: "Draft is too large to save (32 KiB limit). Shorten your reply.",
+        [questionId]: limitMsg,
       }));
       return;
     }
@@ -2914,6 +2927,7 @@ export function NativeBottomPill({
     entry.inFlight = true;
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     entry.inFlightController = controller;
+    entry.inFlightBatch = batchItems;
     const useKeepalive = Boolean(entry.keepalive);
     entry.keepalive = false;
     Promise.resolve(client.saveQuestionDraft(questionId, batchPayload, {
@@ -2954,12 +2968,16 @@ export function NativeBottomPill({
             q?.id === questionId ? { ...q, draft_answers: nextDrafts } : q
           ));
         }
-        setErrorByQuestionId((prev) => {
-          if (!prev[questionId]) return prev;
-          const next = { ...prev };
-          delete next[questionId];
-          return next;
-        });
+        const draftErr = draftErrorMsgByQuestionIdRef.current.get(questionId);
+        if (draftErr !== undefined) {
+          draftErrorMsgByQuestionIdRef.current.delete(questionId);
+          setErrorByQuestionId((prev) => {
+            if (prev[questionId] !== draftErr) return prev;
+            const next = { ...prev };
+            delete next[questionId];
+            return next;
+          });
+        }
       })
       .catch((err) => {
         if (controller?.signal?.aborted || err?.name === "AbortError") return;
@@ -3002,6 +3020,7 @@ export function NativeBottomPill({
             const msg = err instanceof Error && err.message
               ? err.message
               : "Draft could not be saved (32 KiB limit).";
+            draftErrorMsgByQuestionIdRef.current.set(questionId, msg);
             setErrorByQuestionId((prev) => ({ ...prev, [questionId]: msg }));
           }
           return;
@@ -3038,6 +3057,7 @@ export function NativeBottomPill({
       .finally(() => {
         if (entry.inFlightController === controller) {
           entry.inFlightController = null;
+          entry.inFlightBatch = null;
         }
         entry.inFlight = false;
         const currentEntry = draftSaveQueueByQuestionRef.current.get(questionId);
@@ -3183,23 +3203,32 @@ export function NativeBottomPill({
         }
       }
       for (const [questionId, entry] of draftSaveQueueByQuestionRef.current.entries()) {
-        if (!entry || entry.pendingPrompts.size === 0 || entry.authBlocked) continue;
-        for (const item of entry.pendingPrompts.values()) {
-          if (item?.prompt) {
-            addPromptPayload(questionId, item.prompt, item.seq);
+        if (!entry || entry.authBlocked) continue;
+        if (Array.isArray(entry.inFlightBatch) && entry.inFlightBatch.length > 0) {
+          for (const item of entry.inFlightBatch) {
+            if (item?.prompt) {
+              addPromptPayload(questionId, item.prompt, item.seq);
+            }
           }
         }
-        entry.pendingPrompts.clear();
+        if (entry.pendingPrompts.size > 0) {
+          for (const item of entry.pendingPrompts.values()) {
+            if (item?.prompt) {
+              addPromptPayload(questionId, item.prompt, item.seq);
+            }
+          }
+          entry.pendingPrompts.clear();
+        }
       }
       for (const [questionId, batchPayload] of payloadsByQuestion.entries()) {
         const clientId = draftClientIdRef.current;
         const clientSeq = draftRequestSeqRef.current + 1;
-        const serializedSize = JSON.stringify({
+        const serializedSize = utf8ByteLength(JSON.stringify({
           draft_answers: batchPayload,
           merge: true,
           client_id: clientId,
           client_seq: clientSeq,
-        }).length;
+        }));
         if (serializedSize > 32768) continue;
         draftRequestSeqRef.current = clientSeq;
         const batchItems = [...(batchItemsByQuestion.get(questionId)?.values() ?? [])];
@@ -3207,6 +3236,7 @@ export function NativeBottomPill({
         if (entry?.inFlightController) {
           entry.inFlightController.abort();
           entry.inFlightController = null;
+          entry.inFlightBatch = null;
         }
         Promise.resolve(client.saveQuestionDraft(questionId, batchPayload, {
           merge: true,
@@ -3241,12 +3271,16 @@ export function NativeBottomPill({
                 q?.id === questionId ? { ...q, draft_answers: nextDrafts } : q
               ));
             }
-            setErrorByQuestionId((prev) => {
-              if (!prev[questionId]) return prev;
-              const next = { ...prev };
-              delete next[questionId];
-              return next;
-            });
+            const draftErr = draftErrorMsgByQuestionIdRef.current.get(questionId);
+            if (draftErr !== undefined) {
+              draftErrorMsgByQuestionIdRef.current.delete(questionId);
+              setErrorByQuestionId((prev) => {
+                if (prev[questionId] !== draftErr) return prev;
+                const next = { ...prev };
+                delete next[questionId];
+                return next;
+              });
+            }
           })
           .catch((err) => {
             if (err?.status === 409) {

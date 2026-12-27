@@ -6865,3 +6865,220 @@ test("NativeBottomPill & MomentoApiClient: sends stable client_id and strictly m
     globalThis.document = prevDocument;
   }
 });
+
+test("NativeBottomPill R5: multi-prompt pagehide keeps in-flight Q1, UTF-8 byte cap blocks >32KiB Unicode, and draft success preserves action errors (mo-5kqpo9)", async () => {
+  const twoPromptQuestion = {
+    id: "moq-r5-multi",
+    title: "Multi-prompt R5",
+    status: "open",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:t-r5",
+    prompts: [
+      {
+        id: "q1",
+        prompt: "First question",
+        multi_select: false,
+        allow_free_text: true,
+        options: [{ id: "q1-a", label: "Choice 1" }],
+      },
+      {
+        id: "q2",
+        prompt: "Second question",
+        multi_select: false,
+        allow_free_text: true,
+        options: [{ id: "q2-a", label: "Choice 2" }],
+      },
+    ],
+  };
+
+  // 1. Multi-prompt reload: Q1 is in-flight, user moves to Q2 and types, pagehide sends BOTH q1 and q2.
+  {
+    const winListeners = new Map();
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    globalThis.window = {
+      addEventListener(name, fn) { winListeners.set(name, fn); },
+      removeEventListener(name) { winListeners.delete(name); },
+    };
+    globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} };
+    try {
+      const calls = [];
+      const client = {
+        async listQuestionsForThread() { return [twoPromptQuestion]; },
+        async listIssues() { return []; },
+        saveQuestionDraft(id, draftAnswers, opts) {
+          calls.push({ id, draftAnswers: JSON.parse(JSON.stringify(draftAnswers)), opts });
+          if (calls.length === 1) return new Promise(() => {});
+          return Promise.resolve({ ...twoPromptQuestion, draft_answers: draftAnswers });
+        },
+        startLiveUpdates() { return () => {}; },
+      };
+      const host = makeStatefulReact();
+      const render = () => {
+        host.reset();
+        const out = NativeBottomPill({
+          React: host.React,
+          jsx,
+          momentoOrigin: "https://momento.example",
+          apiClient: client,
+          widgetId: "native-pill-r5-multi",
+          context: { chatKey: "hq0:t-r5", threadId: "t-r5", environmentId: "hq0", scope: "thread" },
+          initialExpanded: true,
+          initialTab: "input",
+        });
+        host.flush();
+        return out;
+      };
+      render();
+      await new Promise((r) => setTimeout(r, 15));
+      let tree = render();
+      // Select Q1 option -> starts in-flight PUT for q1.
+      findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+        .props.onClick({ preventDefault() {}, stopPropagation() {} });
+      tree = render();
+      assert.equal(calls.length, 1, "Q1 PUT is in flight");
+      // Advance to Q2 and type free text (debounced).
+      const nextBtn = findOne(tree, (n) => n.type === "button" && n.props?.children === "Next");
+      assert.ok(nextBtn, "Next button should render");
+      nextBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+      tree = render();
+      const ta2 = findOne(tree, (n) => n.type === "textarea");
+      assert.ok(ta2, "Q2 textarea should render");
+      ta2.props.onChange({ target: { value: "Q2 text before reload" } });
+      // Trigger pagehide while Q1 PUT is still in flight.
+      winListeners.get("pagehide")?.();
+      assert.equal(calls.length, 2, "pagehide sent replacement keepalive PUT");
+      assert.equal(calls[0].opts?.signal?.aborted, true, "older Q1 PUT aborted");
+      assert.equal(calls[1].opts?.keepalive, true, "replacement PUT used keepalive");
+      assert.ok(calls[1].opts.clientSeq > calls[0].opts.clientSeq, "replacement PUT has higher clientSeq");
+      assert.deepEqual(calls[1].draftAnswers?.q1?.selected_option_ids, ["q1-a"], "replacement PUT includes unacknowledged Q1");
+      assert.equal(calls[1].draftAnswers?.q2?.free_text, "Q2 text before reload", "replacement PUT includes new Q2");
+      host.cleanup();
+    } finally {
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+    }
+  }
+
+  // 2. UTF-8 byte length check blocks multi-byte Unicode > 32 KiB in both normal and keepalive paths.
+  {
+    const winListeners = new Map();
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    globalThis.window = {
+      addEventListener(name, fn) { winListeners.set(name, fn); },
+      removeEventListener(name) { winListeners.delete(name); },
+    };
+    globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} };
+    try {
+      const calls = [];
+      const client = {
+        async listQuestionsForThread() { return [twoPromptQuestion]; },
+        async listIssues() { return []; },
+        saveQuestionDraft(id, draftAnswers, opts) {
+          calls.push({ id, draftAnswers, opts });
+          return Promise.resolve({ ...twoPromptQuestion, draft_answers: draftAnswers });
+        },
+        startLiveUpdates() { return () => {}; },
+      };
+      const host = makeStatefulReact();
+      const render = () => {
+        host.reset();
+        const out = NativeBottomPill({
+          React: host.React,
+          jsx,
+          momentoOrigin: "https://momento.example",
+          apiClient: client,
+          widgetId: "native-pill-r5-utf8",
+          context: { chatKey: "hq0:t-r5", threadId: "t-r5", environmentId: "hq0", scope: "thread" },
+          initialExpanded: true,
+          initialTab: "input",
+        });
+        host.flush();
+        return out;
+      };
+      render();
+      await new Promise((r) => setTimeout(r, 15));
+      let tree = render();
+      // 11,500 "é" (2-byte UTF-8) or 11,500 "€" (3-byte UTF-8 = 34,500 bytes, only 11,500 UTF-16 code units!)
+      const unicodeOver32k = "€".repeat(11500);
+      assert.ok(unicodeOver32k.length < 32768, "UTF-16 length is under 32 KiB");
+      assert.ok(Buffer.byteLength(unicodeOver32k, "utf8") > 32768, "UTF-8 byte length exceeds 32 KiB");
+      const ta = findOne(tree, (n) => n.type === "textarea");
+      ta.props.onChange({ target: { value: unicodeOver32k } });
+      tree = render();
+      // Test keepalive path first (while debounced).
+      winListeners.get("pagehide")?.();
+      assert.equal(calls.length, 0, "keepalive path blocked >32 KiB UTF-8 Unicode payload");
+      // Test normal blur flush path (fresh edit -> pending debounce timer -> onBlur flushes).
+      const taAfter = findOne(tree, (n) => n.type === "textarea");
+      taAfter.props.onChange({ target: { value: `${unicodeOver32k}€` } });
+      tree = render();
+      findOne(tree, (n) => n.type === "textarea").props.onBlur();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(calls.length, 0, "normal path blocked >32 KiB UTF-8 Unicode payload");
+      tree = render();
+      const errNode = findOne(tree, (n) => String(n.props?.className ?? "").includes("ast-qerr"));
+      assert.ok(errNode, "32 KiB error banner shown for oversized Unicode draft");
+      host.cleanup();
+    } finally {
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+    }
+  }
+
+  // 3. Background draft save completion preserves a failed Dismiss/Submit action error.
+  {
+    let resolveDraft = null;
+    const client = {
+      async listQuestionsForThread() { return [twoPromptQuestion]; },
+      async listIssues() { return []; },
+      async dismissQuestion() { throw new Error("Dismiss rejected by server"); },
+      saveQuestionDraft(_id, draftAnswers) {
+        return new Promise((resolve) => {
+          resolveDraft = () => resolve({ ...twoPromptQuestion, draft_answers: draftAnswers });
+        });
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example",
+        apiClient: client,
+        widgetId: "native-pill-r5-action-err",
+        context: { chatKey: "hq0:t-r5", threadId: "t-r5", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+      });
+      host.flush();
+      return out;
+    };
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    // Start an in-flight draft save first.
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(typeof resolveDraft, "function", "draft PUT is in flight");
+    // Now Dismiss fails and shows an action error.
+    const dismissBtn = findOne(tree, (n) => n.type === "button" && n.props?.children === "Dismiss");
+    assert.ok(dismissBtn, "Dismiss button should render");
+    dismissBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 20));
+    tree = render();
+    let errNode = findOne(tree, (n) => String(n.props?.className ?? "").includes("ast-qerr"));
+    assert.match(collectText(errNode), /Dismiss rejected by server/);
+    // Now the background draft save resolves -> must NOT wipe out the Dismiss error.
+    resolveDraft();
+    await new Promise((r) => setTimeout(r, 25));
+    tree = render();
+    errNode = findOne(tree, (n) => String(n.props?.className ?? "").includes("ast-qerr"));
+    assert.match(collectText(errNode), /Dismiss rejected by server/, "background draft save completion preserved failed Dismiss error");
+    host.cleanup();
+  }
+});
