@@ -3617,7 +3617,23 @@ function summariseApprovalTarget(target, { requesterProject = null } = {}) {
   push("hosts", "Hosts");
   push("node", "Node");
   push("service", "Service");
-  push("resource", "Resource");
+  if (target.resource && typeof target.resource === "object" && !Array.isArray(target.resource)) {
+    used.add("resource");
+    for (const [k, v] of Object.entries(target.resource)) {
+      if (
+        APPROVAL_META_ONLY_KEYS.has(k)
+        || APPROVAL_TECHNICAL_KEYS.has(k)
+        || ALL_PAIRED_RESOURCE_KEYS.has(k)
+        || APPROVAL_TARGET_PROJECT_KEYS.includes(k)
+      ) {
+        continue;
+      }
+      const formatted = formatResourceFieldByKey(k, v);
+      if (formatted) rows.push({ label: formatDetailKey(k), value: formatted });
+    }
+  } else {
+    push("resource", "Resource");
+  }
   push("secret_name", "Secret");
   push("secret", "Secret");
   push("scope", "Scope");
@@ -3645,7 +3661,16 @@ function extractTechnicalApprovalDetails(approval, question = null) {
 
   const sources = [
     approval?.subject && typeof approval.subject === "object" ? approval.subject : null,
+    approval?.subject?.resource && typeof approval.subject.resource === "object" && !Array.isArray(approval.subject.resource)
+      ? approval.subject.resource
+      : null,
     approval?.target && typeof approval.target === "object" ? approval.target : null,
+    approval?.target?.resource && typeof approval.target.resource === "object" && !Array.isArray(approval.target.resource)
+      ? approval.target.resource
+      : null,
+    approval?.resource && typeof approval.resource === "object" && !Array.isArray(approval.resource)
+      ? approval.resource
+      : null,
     approval && typeof approval === "object" ? approval : null,
   ].filter(Boolean);
 
@@ -3840,6 +3865,9 @@ function isSameThreadIdentifier(a, b) {
 function normalizeThreadNavigationTarget(rawId, safeHref) {
   const cleanId = typeof rawId === "string" && rawId.trim() ? rawId.trim() : null;
   if (!safeHref && !cleanId) return null;
+  if (!cleanId && !(typeof safeHref === "string" && safeHref.startsWith("t3-thread://"))) {
+    return null;
+  }
   const parsed = cleanId ? parseScopedThreadId(cleanId) : null;
   const parsedEnv = parsed?.envId ? String(parsed.envId).trim() : null;
   const parsedThread = parsed?.threadId ? String(parsed.threadId).trim() : null;
@@ -4181,7 +4209,16 @@ export function extractApprovalDetails(approval, askedBy = null) {
   }
   const resourceSources = [
     approval.target && typeof approval.target === "object" ? approval.target : null,
+    approval.target?.resource && typeof approval.target.resource === "object" && !Array.isArray(approval.target.resource)
+      ? approval.target.resource
+      : null,
     approval.subject && typeof approval.subject === "object" ? approval.subject : null,
+    approval.subject?.resource && typeof approval.subject.resource === "object" && !Array.isArray(approval.subject.resource)
+      ? approval.subject.resource
+      : null,
+    approval.resource && typeof approval.resource === "object" && !Array.isArray(approval.resource)
+      ? approval.resource
+      : null,
     approval,
   ].filter(Boolean);
   const representedResourceValues = new Map();
@@ -4209,28 +4246,52 @@ export function extractApprovalDetails(approval, askedBy = null) {
     if (!token) return false;
     return Boolean(representedResourceValues.get(label.toLowerCase())?.has(token));
   };
+  const formatSpecSubLabel = (prefix, label) => (
+    /^[A-Z0-9]+$/.test(label) ? `${prefix} ${label}` : `${prefix} ${label.toLowerCase()}`
+  );
+  const areSameResourceValues = (aRaw, bRaw, aFmt, bFmt) => {
+    if (aRaw === null || bRaw === null) return false;
+    const aNum = parseNumericField(aRaw);
+    const bNum = parseNumericField(bRaw);
+    if (aNum !== null && bNum !== null) return aNum === bNum;
+    return Boolean(aFmt && bFmt && aFmt === bFmt);
+  };
   for (const spec of APPROVAL_PAIRED_RESOURCE_SPECS) {
     const currentRaw = pickFirstResourceValue(resourceSources, spec.currentKeys);
     const requestedRaw = pickFirstResourceValue(resourceSources, spec.requestedKeys);
     const singleRaw = pickFirstResourceValue(resourceSources, spec.singleKeys);
     const targetRaw = requestedRaw !== null ? requestedRaw : singleRaw;
-    const currentNum = currentRaw !== null ? parseNumericField(currentRaw) : null;
-    const targetNum = targetRaw !== null ? parseNumericField(targetRaw) : null;
     const currentFmt = currentRaw !== null ? spec.format(currentRaw) : null;
+    const requestedFmt = requestedRaw !== null ? spec.format(requestedRaw) : null;
+    const singleFmt = singleRaw !== null ? spec.format(singleRaw) : null;
     const targetFmt = targetRaw !== null ? spec.format(targetRaw) : null;
+    const hasDistinctSingleAndRequested = Boolean(
+      requestedFmt
+      && singleFmt
+      && !areSameResourceValues(requestedRaw, singleRaw, requestedFmt, singleFmt),
+    );
     if (currentFmt && targetFmt) {
-      if (requestedRaw !== null || currentNum === null || targetNum === null || currentNum !== targetNum) {
+      if (requestedRaw !== null || !areSameResourceValues(currentRaw, targetRaw, currentFmt, targetFmt)) {
         pushRow(spec.label, `${currentFmt} -> ${targetFmt}`);
         recordRepresentedResource(spec.label, targetRaw);
+        if (hasDistinctSingleAndRequested && !areSameResourceValues(currentRaw, singleRaw, currentFmt, singleFmt)) {
+          pushRow(formatSpecSubLabel("Target", spec.label), singleFmt);
+          recordRepresentedResource(spec.label, singleRaw);
+        }
       } else {
-        pushRow(`Current ${spec.label.toLowerCase()}`, currentFmt);
+        pushRow(formatSpecSubLabel("Current", spec.label), currentFmt);
         recordRepresentedResource(spec.label, currentRaw);
       }
+    } else if (hasDistinctSingleAndRequested) {
+      pushRow(spec.label, singleFmt);
+      recordRepresentedResource(spec.label, singleRaw);
+      pushRow(formatSpecSubLabel("Requested", spec.label), requestedFmt);
+      recordRepresentedResource(spec.label, requestedRaw);
     } else if (targetFmt) {
       pushRow(spec.label, targetFmt);
       recordRepresentedResource(spec.label, targetRaw);
     } else if (currentFmt) {
-      pushRow(`Current ${spec.label.toLowerCase()}`, currentFmt);
+      pushRow(formatSpecSubLabel("Current", spec.label), currentFmt);
     }
   }
   if (Array.isArray(approval.controls)) {
@@ -7939,7 +8000,11 @@ export function NativeBottomPill({
     const handler = typeof openThread === "function" ? openThread : getHostOpenThreadHandler();
     const resolver = resolveThreadId ?? getHostThreadIdResolver();
     if (typeof handler === "function") {
-      void executeOpenThreadRequest(target, handler, resolver ? { resolveThreadId: resolver } : undefined);
+      void executeOpenThreadRequest(
+        target,
+        handler,
+        resolver ? { resolveThreadId: resolver, strictEnvironment: true } : { strictEnvironment: true },
+      );
     }
   }, [openThread, resolveThreadId]);
 
@@ -10160,8 +10225,16 @@ export function NativeBottomPill({
                       "data-t3-approval-thread-link": "true",
                       title: titleAttr,
                       onClick: (event) => {
-                        if (entry.href.startsWith("t3-thread://") || entry.target) {
-                          handleOpenThread(entry.target ?? { href: entry.href }, event);
+                        const target = entry.target ?? null;
+                        const hasJsTarget = Boolean(
+                          entry.href.startsWith("t3-thread://")
+                          || target?.threadId
+                          || target?.chatKey
+                          || (target?.environmentId && target?.threadId)
+                          || (typeof target?.href === "string" && target.href.startsWith("t3-thread://")),
+                        );
+                        if (hasJsTarget) {
+                          handleOpenThread(target ?? { href: entry.href }, event);
                         } else {
                           event?.stopPropagation?.();
                         }

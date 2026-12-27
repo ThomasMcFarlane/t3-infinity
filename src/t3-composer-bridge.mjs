@@ -743,7 +743,7 @@ export function buildOpenThreadResultMessage({ requestId = null, ok, error = nul
 export function executeOpenThreadRequest(
   data,
   openThread = getHostOpenThreadHandler(),
-  { resolveThreadId = null } = {},
+  { resolveThreadId = null, strictEnvironment = false } = {},
 ) {
   const requestId = normaliseRequestId(data?.requestId);
   let parsed = parseOpenThreadTarget(data);
@@ -775,7 +775,20 @@ export function executeOpenThreadRequest(
   }
   if (parsed.ok && typeof resolveThreadId === "function") {
     const exactMatch = resolveThreadId(`${parsed.environmentId}:${parsed.threadId}`);
-    if (!exactMatch) {
+    if (exactMatch) {
+      const parsedExact = typeof exactMatch === "string"
+        ? parseChatKey(exactMatch)
+        : exactMatch && typeof exactMatch === "object"
+          ? parseChatKey(`${exactMatch.environmentId}:${exactMatch.threadId}`)
+          : null;
+      if (parsedExact && (!strictEnvironment || parsedExact.environmentId === parsed.environmentId)) {
+        parsed = {
+          ok: true,
+          environmentId: parsedExact.environmentId,
+          threadId: parsedExact.threadId,
+        };
+      }
+    } else if (!strictEnvironment) {
       const resolvedByThread = resolveThreadId(parsed.threadId);
       const parsedResolved = typeof resolvedByThread === "string"
         ? parseChatKey(resolvedByThread)

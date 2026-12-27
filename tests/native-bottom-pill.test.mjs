@@ -14894,3 +14894,188 @@ test("mo-xhe8u7 R3-5: both approval headers filter opaque thread_title values", 
   assert.match(headerText, /Approve billing access/);
   assert.doesNotMatch(headerText, new RegExp(opaqueId));
 });
+
+test("mo-xhe8u7 R4-1: explicit hq0 thread target never falls back to loaded hq1 parent with same local ID", async () => {
+  const { executeOpenThreadRequest } = await import("../src/t3-composer-bridge.mjs");
+  const sharedLocalId = "mcp:launch:5555aaaa6666bbbb7777cccc8888dddd";
+  const opened = [];
+  const res = executeOpenThreadRequest(
+    {
+      environmentId: "hq0",
+      threadId: sharedLocalId,
+      chatKey: `hq0:${sharedLocalId}`,
+    },
+    (payload) => {
+      opened.push(payload);
+      return { ok: true };
+    },
+    {
+      strictEnvironment: true,
+      // Only the hq1 parent is loaded locally.
+      resolveThreadId: (id) => {
+        if (id === `hq1:${sharedLocalId}` || id === sharedLocalId) {
+          return `hq1:${sharedLocalId}`;
+        }
+        return null;
+      },
+    },
+  );
+  assert.equal(res.ok, true);
+  assert.deepEqual(opened, [{ environmentId: "hq0", threadId: sharedLocalId }]);
+});
+
+test("mo-xhe8u7 R4-2: distinct requested values never conceal target values", () => {
+  const withoutCurrent = extractApprovalDetails({
+    target: {
+      memory_bytes: 16 * 1024 ** 3,
+      cpu_milli: 4000,
+      requested_memory_bytes: 8 * 1024 ** 3,
+      requested_cpu_milli: 2000,
+    },
+  });
+  assert.deepEqual(withoutCurrent, [
+    { label: "Memory", value: "16 GiB" },
+    { label: "Requested memory", value: "8 GiB" },
+    { label: "CPU", value: "4 CPU" },
+    { label: "Requested CPU", value: "2 CPU" },
+  ]);
+
+  const withCurrent = extractApprovalDetails({
+    subject: {
+      current_memory_bytes: 4 * 1024 ** 3,
+      current_cpu_milli: 1000,
+    },
+    target: {
+      memory_bytes: 16 * 1024 ** 3,
+      cpu_milli: 4000,
+      requested_memory_bytes: 8 * 1024 ** 3,
+      requested_cpu_milli: 2000,
+    },
+  });
+  assert.deepEqual(withCurrent, [
+    { label: "Memory", value: "4 GiB -> 8 GiB" },
+    { label: "Target memory", value: "16 GiB" },
+    { label: "CPU", value: "1 CPU -> 2 CPU" },
+    { label: "Target CPU", value: "4 CPU" },
+  ]);
+});
+
+test("mo-xhe8u7 R4-3: nested target.resource excludes _questions, routes pod/session IDs to Technical details, and formats bytes/millicores", () => {
+  const qNested = {
+    id: "q-nested-resource",
+    title: "Scale worker pool",
+    approval: {
+      action: "resource_raise",
+      title: "Scale worker pool",
+      subject: {
+        project_key: "org/requester",
+      },
+      target: {
+        resource: {
+          project: "_questions",
+          name: "worker-pool",
+          pod_uid: "pod-uid-9999",
+          session_id: "sess-abcdef",
+          memory_bytes: 16 * 1024 ** 3,
+          cpu_milli: 4000,
+          cache_bytes: 512 * 1024 ** 2,
+          burst_milli: 1500,
+        },
+        requested_memory_bytes: 8 * 1024 ** 3,
+        requested_cpu_milli: 2000,
+      },
+    },
+  };
+
+  const details = extractApprovalDetails(qNested.approval);
+  const inlineText = details.map((r) => `${r.label}: ${r.value}`).join("\n");
+  assert.doesNotMatch(inlineText, /_questions/);
+  assert.doesNotMatch(inlineText, /pod-uid-9999/);
+  assert.doesNotMatch(inlineText, /sess-abcdef/);
+  assert.doesNotMatch(inlineText, /17179869184/);
+  assert.doesNotMatch(inlineText, /536870912/);
+  assert.deepEqual(details, [
+    { label: "Name", value: "worker-pool" },
+    { label: "Cache bytes", value: "512 MiB" },
+    { label: "Burst milli", value: "1.5 CPU" },
+    { label: "Memory", value: "16 GiB" },
+    { label: "Requested memory", value: "8 GiB" },
+    { label: "CPU", value: "4 CPU" },
+    { label: "Requested CPU", value: "2 CPU" },
+  ]);
+
+  const meta = resolveApprovalMetadata(qNested);
+  const techText = meta.technicalDetails.map((r) => `${r.label}: ${r.value}`).join("\n");
+  assert.match(techText, /pod-uid-9999/);
+  assert.match(techText, /sess-abcdef/);
+});
+
+test("mo-xhe8u7 R4-4: relative lineage link without separate thread ID preserves browser navigation", () => {
+  const qRelLineage = {
+    id: "q-rel-lineage",
+    title: "Approve deploy",
+    approval: {
+      action: "deploy",
+      title: "Approve deploy",
+      subject: {
+        lineage_entries: [
+          { title: "Parent review", href: "/threads/hq1/parent-review" },
+        ],
+      },
+    },
+  };
+
+  const meta = resolveApprovalMetadata(qRelLineage);
+  assert.equal(meta.lineage.length, 1);
+  assert.equal(meta.lineage[0].href, "/threads/hq1/parent-review");
+  assert.equal(meta.lineage[0].target, null);
+
+  const opened = [];
+  const localHost = makeStatefulReact();
+  const fakeClient = {
+    async listIssues() { return []; },
+    async listQuestions() { return [qRelLineage]; },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+  const renderCard = () => {
+    localHost.reset();
+    const t = NativeBottomPill({
+      React: localHost.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      openThread: (target) => opened.push(target),
+      context: {
+        chatKey: "hq0:active-thread",
+        threadId: "active-thread",
+        environmentId: "hq0",
+        scope: "inbox",
+      },
+      initialIssues: [],
+      initialQuestions: [qRelLineage],
+      disableLiveUpdates: true,
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    localHost.flush();
+    return t;
+  };
+
+  const listTree = renderCard();
+  const detailTree = openApprovalRow(listTree, renderCard, "momento:q-rel-lineage");
+  const lineageLink = findOne(
+    detailTree,
+    (n) => n.type === "a" && n.props?.href === "/threads/hq1/parent-review",
+  );
+  assert.ok(lineageLink, "expected relative lineage anchor to render");
+  let prevented = false;
+  let stopped = false;
+  lineageLink.props.onClick({
+    preventDefault() { prevented = true; },
+    stopPropagation() { stopped = true; },
+  });
+  assert.equal(prevented, false, "relative lineage link without thread ID must not cancel browser navigation");
+  assert.equal(stopped, true, "click should still stop propagation inside the card");
+  assert.equal(opened.length, 0, "openThread must not be called for relative href without thread ID");
+});
