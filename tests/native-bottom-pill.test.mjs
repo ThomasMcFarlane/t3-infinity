@@ -4862,15 +4862,18 @@ test("NativeBottomPill: R3 review fixes — abort on unload, newer edit survives
       globalThis.document.visibilityState = "visible";
       docListeners.get("visibilitychange")?.();
       assert.equal(calls.length, 1, "visibilitychange while visible does not flush");
-      // Hidden visibilitychange flushes both queued and debounced edits with keepalive: true.
+      // Hidden visibilitychange moves debounced edits into the serialized queue without aborting an in-flight PUT.
       globalThis.document.visibilityState = "hidden";
       docListeners.get("visibilitychange")?.();
-      assert.equal(calls.length, 2, "document visibilitychange (hidden) flushed pending edits");
-      assert.equal(calls[0].opts?.signal?.aborted, true, "visibilitychange aborted older in-flight save");
+      assert.equal(calls.length, 1, "visibilitychange does not race an already in-flight PUT");
+      assert.equal(calls[0].opts?.signal?.aborted, false, "visibilitychange keeps in-flight PUT serialized");
+      // Completing the first PUT immediately drains the queued + debounced edits with keepalive: true.
+      releaseFirst?.({ ...baseQuestion, draft_answers: null });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(calls.length, 2, "serialized queue drained hidden-tab edits after in-flight PUT settled");
       assert.equal(calls[1].opts?.keepalive, true, "visibilitychange flush used keepalive: true");
       assert.deepEqual(calls[1].draftAnswers?.q1?.selected_option_ids, ["q1-a", "q1-b"]);
       assert.equal(calls[1].draftAnswers?.q1?.free_text, "unsaved typing");
-      releaseFirst?.({ ...baseQuestion, draft_answers: null });
       host.cleanup();
     } finally {
       globalThis.window = prevWindow;
@@ -4915,6 +4918,176 @@ test("NativeBottomPill: R3 review fixes — abort on unload, newer edit survives
       .props.onClick({ preventDefault() {}, stopPropagation() {} });
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(calls, 1, "subsequent edits blocked after terminal 409 Conflict");
+    host.cleanup();
+  }
+});
+
+test("NativeBottomPill R4: auth_backoff recovery drains unsaved edits, hidden keepalive clears dirty state, and success clears stale 400 error", async () => {
+  const baseQuestion = {
+    id: "moq-r4-test",
+    title: "R4 draft recovery & cleanup",
+    status: "open",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:t-r4",
+    prompts: [
+      {
+        id: "q1",
+        prompt: "Pick options",
+        multi_select: true,
+        allow_free_text: true,
+        options: [
+          { id: "q1-a", label: "Alpha" },
+          { id: "q1-b", label: "Beta" },
+        ],
+      },
+    ],
+  };
+
+  const mountPill = (apiClient, widgetId) => {
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example",
+        apiClient,
+        widgetId,
+        context: { chatKey: "hq0:t-r4", threadId: "t-r4", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+      });
+      host.flush();
+      return out;
+    };
+    return { host, render };
+  };
+
+  // 1. Edit during auth_backoff is preserved and flushed automatically when refreshData recovers.
+  {
+    const saved = [];
+    let failWithBackoff = true;
+    let triggerRefresh = null;
+    const client = {
+      async listQuestionsForThread() { return [baseQuestion]; },
+      async listIssues() { return []; },
+      saveQuestionDraft(id, draftAnswers) {
+        saved.push({ id, draftAnswers: JSON.parse(JSON.stringify(draftAnswers)) });
+        if (failWithBackoff) {
+          const err = new Error("Auth backoff active");
+          err.code = "auth_backoff";
+          return Promise.reject(err);
+        }
+        return Promise.resolve({ ...baseQuestion, draft_answers: draftAnswers });
+      },
+      startLiveUpdates({ onRefresh }) {
+        triggerRefresh = onRefresh;
+        return () => {};
+      },
+    };
+    const { host, render } = mountPill(client, "native-pill-r4-auth-recover");
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(saved.length, 1, "first attempt hit auth_backoff");
+    // Auth recovers and a refresh completes -> queued edit drains automatically without needing a third click.
+    failWithBackoff = false;
+    triggerRefresh?.();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(saved.length, 2, "auth_backoff queued edit drained automatically on refresh recovery");
+    assert.deepEqual(saved[1].draftAnswers?.q1?.selected_option_ids, ["q1-a"]);
+    host.cleanup();
+  }
+
+  // 2. Successful hidden-tab keepalive clears dirty state so subsequent remote updates apply.
+  {
+    const docListeners = new Map();
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+    globalThis.document = {
+      visibilityState: "visible",
+      addEventListener(name, fn) { docListeners.set(name, fn); },
+      removeEventListener(name) { docListeners.delete(name); },
+    };
+    try {
+      let currentQuestion = { ...baseQuestion };
+      let triggerRefresh = null;
+      const client = {
+        async listQuestionsForThread() { return [currentQuestion]; },
+        async listIssues() { return []; },
+        saveQuestionDraft(_id, draftAnswers) {
+          return Promise.resolve({ ...currentQuestion, draft_answers: draftAnswers });
+        },
+        startLiveUpdates({ onRefresh }) {
+          triggerRefresh = onRefresh;
+          return () => {};
+        },
+      };
+      const { host, render } = mountPill(client, "native-pill-r4-hidden-dirty");
+      render();
+      await new Promise((r) => setTimeout(r, 15));
+      let tree = render();
+      const ta = findOne(tree, (n) => n.type === "textarea");
+      ta.props.onChange({ target: { value: "local hidden draft" } });
+      globalThis.document.visibilityState = "hidden";
+      docListeners.get("visibilitychange")?.();
+      ta.props.onBlur();
+      await new Promise((r) => setTimeout(r, 30));
+      // Now a remote update changes the server draft -> must be visible immediately without reload.
+      currentQuestion = {
+        ...baseQuestion,
+        draft_answers: { q1: { selected_option_ids: ["q1-b"], free_text: "remote update" } },
+      };
+      triggerRefresh?.();
+      await new Promise((r) => setTimeout(r, 30));
+      render();
+      tree = render();
+      const taAfter = findOne(tree, (n) => n.type === "textarea");
+      assert.equal(taAfter.props.value, "remote update", "dirty state cleared after hidden keepalive so remote update rendered");
+      host.cleanup();
+    } finally {
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+    }
+  }
+
+  // 3. Delayed 400 error is cleared once the newer queued edit saves successfully.
+  {
+    let rejectFirst = null;
+    let callCount = 0;
+    const client = {
+      async listQuestionsForThread() { return [baseQuestion]; },
+      async listIssues() { return []; },
+      saveQuestionDraft(_id, draftAnswers) {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise((_resolve, reject) => { rejectFirst = reject; });
+        }
+        return Promise.resolve({ ...baseQuestion, draft_answers: draftAnswers });
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const { host, render } = mountPill(client, "native-pill-r4-clear-400");
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    const err400 = new Error("Bad draft payload");
+    err400.status = 400;
+    rejectFirst?.(err400);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(callCount, 2, "newer queued edit drained after delayed 400");
+    tree = render();
+    const errNode = findOne(tree, (n) => String(n.props?.className ?? "").includes("ast-qerr"));
+    assert.equal(errNode, null, "stale 400 error cleared after newer queued edit succeeded");
     host.cleanup();
   }
 });

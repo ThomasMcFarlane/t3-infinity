@@ -2595,6 +2595,12 @@ export function NativeBottomPill({
             q?.id === questionId ? { ...q, draft_answers: nextDrafts } : q
           ));
         }
+        setErrorByQuestionId((prev) => {
+          if (!prev[questionId]) return prev;
+          const next = { ...prev };
+          delete next[questionId];
+          return next;
+        });
       })
       .catch((err) => {
         if (controller?.signal?.aborted || err?.name === "AbortError") return;
@@ -2607,8 +2613,21 @@ export function NativeBottomPill({
           return;
         }
         if (err?.code === "auth_backoff" || status === 401 || status === 403) {
-          // Do not schedule automatic retries without new user input.
+          // Do not schedule automatic retries while auth is backing off,
+          // but preserve the unsaved prompts so they drain automatically once auth recovers.
+          for (const item of batchItems) {
+            const queued = entry.pendingPrompts.get(item.promptId);
+            if (!queued || queued.seq < item.seq) {
+              entry.pendingPrompts.set(item.promptId, {
+                question: item.question,
+                prompt: item.prompt,
+                seq: item.seq,
+                fallbackDraft: item.fallbackDraft,
+              });
+            }
+          }
           entry.retriesExhausted = true;
+          entry.authBlocked = true;
           return;
         }
         if (status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429) {
@@ -2688,12 +2707,13 @@ export function NativeBottomPill({
 
     let entry = draftSaveQueueByQuestionRef.current.get(question.id);
     if (!entry) {
-      entry = { inFlight: false, inFlightController: null, pendingPrompts: new Map(), retryAttempts: 0, retriesExhausted: false, keepalive: false };
+      entry = { inFlight: false, inFlightController: null, pendingPrompts: new Map(), retryAttempts: 0, retriesExhausted: false, authBlocked: false, keepalive: false };
       draftSaveQueueByQuestionRef.current.set(question.id, entry);
     }
     if (keepalive) entry.keepalive = true;
     entry.retryAttempts = 0;
     entry.retriesExhausted = false;
+    entry.authBlocked = false;
     const existingRetry = draftRetryTimersRef.current.get(question.id);
     if (existingRetry) {
       clearTimeout(existingRetry);
@@ -2747,19 +2767,53 @@ export function NativeBottomPill({
     const hasWindow = typeof window !== "undefined" && typeof window.addEventListener === "function";
     const hasDocument = typeof document !== "undefined" && typeof document.addEventListener === "function";
     if (!hasWindow && !hasDocument) return undefined;
-    const flushPendingDrafts = ({ keepalive = true } = {}) => {
+    const flushPendingDrafts = ({ keepalive = true, abortInFlight = false } = {}) => {
       if (!client || typeof client.saveQuestionDraft !== "function") return;
+      if (!abortInFlight) {
+        // Non-unloading lifecycle flush (e.g. visibilitychange -> hidden):
+        // move debounced timers into the serialized queue so we never race an in-flight PUT,
+        // and let drainQuestionDraftQueue handle completion bookkeeping cleanly.
+        const touchedQuestions = new Set();
+        for (const [promptKey, timerId] of [...draftSaveTimersRef.current.entries()]) {
+          clearTimeout(timerId);
+          draftSaveTimersRef.current.delete(promptKey);
+          const meta = pendingDraftMetaByPromptRef.current.get(promptKey);
+          if (meta?.question?.id && meta?.prompt?.id) {
+            const latestDraft = draftsByQuestionIdRef.current[meta.question.id]?.[meta.prompt.id]
+              ?? { selectedOptionIds: [], freeText: "" };
+            persistPromptDraft(meta.question, meta.prompt, latestDraft, { keepalive: Boolean(keepalive) });
+            touchedQuestions.add(meta.question.id);
+          }
+        }
+        for (const [questionId, entry] of draftSaveQueueByQuestionRef.current.entries()) {
+          if (!entry || entry.pendingPrompts.size === 0 || touchedQuestions.has(questionId)) continue;
+          if (entry.authBlocked) continue;
+          if (keepalive) entry.keepalive = true;
+          entry.retriesExhausted = false;
+          drainQuestionDraftQueue(questionId);
+        }
+        return;
+      }
       const payloadsByQuestion = new Map();
-      const addPromptPayload = (questionId, prompt) => {
+      const batchItemsByQuestion = new Map();
+      const addPromptPayload = (questionId, prompt, fallbackSeq = null) => {
         if (!questionId || !prompt?.id || inFlightSubmitIdsRef.current.has(questionId) || terminalDraftQuestionIdsRef.current.has(questionId)) return;
+        const promptKey = `${questionId}:${prompt.id}`;
         const latestDraft = draftsByQuestionIdRef.current[questionId]?.[prompt.id]
           ?? { selectedOptionIds: [], freeText: "" };
+        const latestSeq = lastLocalDraftSeqByPromptRef.current.get(promptKey) ?? fallbackSeq ?? draftMutationSeqRef.current;
         let map = payloadsByQuestion.get(questionId);
         if (!map) {
           map = {};
           payloadsByQuestion.set(questionId, map);
         }
         map[prompt.id] = buildPromptDraftPayload(prompt, latestDraft);
+        let items = batchItemsByQuestion.get(questionId);
+        if (!items) {
+          items = new Map();
+          batchItemsByQuestion.set(questionId, items);
+        }
+        items.set(prompt.id, { promptId: prompt.id, promptKey, seq: latestSeq });
       };
       for (const [promptKey, timerId] of [...draftSaveTimersRef.current.entries()]) {
         clearTimeout(timerId);
@@ -2770,10 +2824,10 @@ export function NativeBottomPill({
         }
       }
       for (const [questionId, entry] of draftSaveQueueByQuestionRef.current.entries()) {
-        if (!entry || entry.pendingPrompts.size === 0) continue;
+        if (!entry || entry.pendingPrompts.size === 0 || entry.authBlocked) continue;
         for (const item of entry.pendingPrompts.values()) {
           if (item?.prompt) {
-            addPromptPayload(questionId, item.prompt);
+            addPromptPayload(questionId, item.prompt, item.seq);
           }
         }
         entry.pendingPrompts.clear();
@@ -2781,6 +2835,7 @@ export function NativeBottomPill({
       for (const [questionId, batchPayload] of payloadsByQuestion.entries()) {
         const serializedSize = JSON.stringify({ draft_answers: batchPayload, merge: true }).length;
         if (serializedSize > 32768) continue;
+        const batchItems = [...(batchItemsByQuestion.get(questionId)?.values() ?? [])];
         const entry = draftSaveQueueByQuestionRef.current.get(questionId);
         if (entry?.inFlightController) {
           entry.inFlightController.abort();
@@ -2791,7 +2846,35 @@ export function NativeBottomPill({
             if (updatedQuestion === null) {
               terminalDraftQuestionIdsRef.current.add(questionId);
               cancelDraftTimersForQuestion(questionId);
+              return;
             }
+            draftMutationSeqRef.current += 1;
+            const completionSeq = draftMutationSeqRef.current;
+            const currentEntry = draftSaveQueueByQuestionRef.current.get(questionId);
+            for (const item of batchItems) {
+              const currentLocalSeq = lastLocalDraftSeqByPromptRef.current.get(item.promptKey) ?? 0;
+              if (
+                currentLocalSeq === item.seq
+                && !draftSaveTimersRef.current.has(item.promptKey)
+                && !currentEntry?.pendingPrompts?.has(item.promptId)
+              ) {
+                dirtyPromptsRef.current.delete(item.promptKey);
+                lastLocalDraftSeqByPromptRef.current.set(item.promptKey, completionSeq);
+                pendingDraftMetaByPromptRef.current.delete(item.promptKey);
+              }
+            }
+            if (updatedQuestion && typeof updatedQuestion === "object" && updatedQuestion.id === questionId) {
+              const nextDrafts = updatedQuestion.draft_answers ?? null;
+              rawQuestionsRef.current = rawQuestionsRef.current.map((q) => (
+                q?.id === questionId ? { ...q, draft_answers: nextDrafts } : q
+              ));
+            }
+            setErrorByQuestionId((prev) => {
+              if (!prev[questionId]) return prev;
+              const next = { ...prev };
+              delete next[questionId];
+              return next;
+            });
           })
           .catch((err) => {
             if (err?.status === 409) {
@@ -2801,10 +2884,10 @@ export function NativeBottomPill({
           });
       }
     };
-    const handlePageHide = () => flushPendingDrafts({ keepalive: true });
+    const handlePageHide = () => flushPendingDrafts({ keepalive: true, abortInFlight: true });
     const handleVisibilityChange = () => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-        flushPendingDrafts({ keepalive: true });
+        flushPendingDrafts({ keepalive: true, abortInFlight: false });
       }
     };
     if (hasWindow) {
@@ -2823,7 +2906,7 @@ export function NativeBottomPill({
         document.removeEventListener("visibilitychange", handleVisibilityChange);
       }
     };
-  }, [cancelDraftTimersForQuestion, client]);
+  }, [cancelDraftTimersForQuestion, client, drainQuestionDraftQueue, persistPromptDraft]);
 
   const handleProjectIconError = useCallback((url) => {
     if (!url) return;
@@ -3227,13 +3310,26 @@ export function NativeBottomPill({
 
     if (qOk) {
       setLoadError(null);
+      for (const [questionId, entry] of draftSaveQueueByQuestionRef.current.entries()) {
+        if (
+          entry?.authBlocked
+          && entry.pendingPrompts.size > 0
+          && !terminalDraftQuestionIdsRef.current.has(questionId)
+          && !inFlightSubmitIdsRef.current.has(questionId)
+        ) {
+          entry.authBlocked = false;
+          entry.retriesExhausted = false;
+          entry.retryAttempts = 0;
+          drainQuestionDraftQueue(questionId);
+        }
+      }
     } else if (firstErr) {
       const msg = firstErr instanceof Error && firstErr.message
         ? firstErr.message
         : "Unable to load Momento updates.";
       setLoadError(msg);
     }
-  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, filterOutSettledQuestions, mergeServerDraftsIntoState]);
+  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, filterOutSettledQuestions, mergeServerDraftsIntoState, drainQuestionDraftQueue]);
 
   useEffect(() => {
     if (!client || disableLiveUpdates) return undefined;
