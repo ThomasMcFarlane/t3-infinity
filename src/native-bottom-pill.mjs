@@ -29,7 +29,6 @@ import {
   computeTaskDurationMs,
   createMomentoApiClient,
   extractHostChatKey,
-  extractThreadIdFromLink,
   filterIssuesByScope,
   filterQuestionsByScope,
   formatElapsedDurationMs,
@@ -37,6 +36,7 @@ import {
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
   isOpaqueThreadId,
+  parseScopedThreadId,
   partitionScopedIssues,
   publishHostQuestionSync,
   resolveAgentDisplayLabel,
@@ -2542,79 +2542,6 @@ function stopEvent(event) {
 }
 
 /**
- * Pure helper to compute the next default tab when expanding or when counts change.
- */
-const OPAQUE_THREAD_ID_PREFIX_RE = /^(mcp|thread|node|subagent|session|t3):/i;
-
-function parseScopedThreadIdentifier(raw) {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-
-  // Canonical t3-thread:// link (e.g. t3-thread://v2/<envId>/<threadId> or t3-thread://<threadId>)
-  if (/^t3-thread:/i.test(trimmed)) {
-    try {
-      const parsed = new URL(trimmed);
-      const segments = parsed.pathname.split("/").filter(Boolean).map((s) => decodeURIComponent(s));
-      const parts = [parsed.hostname, ...segments].filter(Boolean);
-      const startIdx = parts[0] === "v2" ? 1 : 0;
-      const rest = parts.slice(startIdx);
-      if (rest.length >= 2) {
-        const envId = rest[0].trim() || null;
-        const threadId = rest.slice(1).join("/").trim();
-        return threadId ? { envId, threadId } : null;
-      }
-      if (rest.length === 1) {
-        const only = rest[0].trim();
-        return only ? { envId: null, threadId: only } : null;
-      }
-    } catch {
-      // fall through
-    }
-    const extracted = extractThreadIdFromLink(trimmed);
-    if (!extracted) return null;
-    return parseScopedThreadIdentifier(extracted);
-  }
-
-  // HTTP(S) URLs with /threads/<threadId> or /<envId>/threads/<threadId> or /<envId>/<threadId>
-  if (/^https?:\/\//i.test(trimmed)) {
-    try {
-      const parsed = new URL(trimmed);
-      const segments = parsed.pathname.split("/").filter(Boolean).map((s) => decodeURIComponent(s));
-      const threadsIdx = segments.findIndex((seg) => seg === "threads" || seg === "thread" || seg === "t");
-      if (threadsIdx >= 0 && threadsIdx + 1 < segments.length) {
-        const tid = segments[threadsIdx + 1].trim();
-        const maybeEnv = threadsIdx > 0 ? segments[threadsIdx - 1].trim() : "";
-        const envId = (maybeEnv && maybeEnv !== "v2" && maybeEnv !== "app") ? maybeEnv : null;
-        return tid ? { envId, threadId: tid } : null;
-      }
-      const extracted = extractThreadIdFromLink(trimmed);
-      if (extracted) return parseScopedThreadIdentifier(extracted);
-    } catch {
-      // fall through
-    }
-    return null;
-  }
-
-  // Known host prefixes like "mcp:launch:<id>" or "thread:delegated-task:<id>" are opaque thread IDs, not env:thread pairs.
-  if (OPAQUE_THREAD_ID_PREFIX_RE.test(trimmed)) {
-    return { envId: null, threadId: trimmed };
-  }
-
-  // Environment-scoped chatKey: "<envId>:<threadId>"
-  const colonIdx = trimmed.indexOf(":");
-  if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
-    const envId = trimmed.slice(0, colonIdx).trim();
-    const threadId = trimmed.slice(colonIdx + 1).trim();
-    if (envId && threadId) {
-      return { envId, threadId };
-    }
-  }
-
-  return { envId: null, threadId: trimmed };
-}
-
-/**
  * Check whether an active Momento task directly belongs to the current thread.
  * Used to ensure the bottom pill spinner only spins when THIS thread is active.
  * Enforces environment scoping: if both current context and task carry an
@@ -2622,11 +2549,12 @@ function parseScopedThreadIdentifier(raw) {
  */
 export function doesTaskMatchThread(task, { threadId = null, chatKey = null, environmentId = null } = {}) {
   if (!task || typeof task !== "object") return false;
+  if (task.hasConflictingEnvs === true || task.environmentConflict === true) return false;
 
   const cleanEnv = typeof environmentId === "string" && environmentId.trim() ? environmentId.trim() : null;
   const cleanThread = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
-  const parsedChat = parseScopedThreadIdentifier(chatKey);
-  const parsedThread = parseScopedThreadIdentifier(cleanThread);
+  const parsedChat = parseScopedThreadId(chatKey);
+  const parsedThread = parseScopedThreadId(cleanThread);
 
   const ctxEnv = cleanEnv ?? parsedChat?.envId ?? parsedThread?.envId ?? null;
   const ctxBareIds = new Set();
@@ -2638,6 +2566,17 @@ export function doesTaskMatchThread(task, { threadId = null, chatKey = null, env
   if (ctxBareIds.size === 0) return false;
 
   const taskDeclaredEnvs = new Set();
+  const addDeclaredEnv = (v) => {
+    if (typeof v === "string" && v.trim()) {
+      taskDeclaredEnvs.add(v.trim());
+    }
+  };
+  if (Array.isArray(task.declaredEnvs)) {
+    for (const v of task.declaredEnvs) addDeclaredEnv(v);
+  }
+  if (Array.isArray(task.declared_envs)) {
+    for (const v of task.declared_envs) addDeclaredEnv(v);
+  }
   for (const v of [
     task.environment_id,
     task.environmentId,
@@ -2646,9 +2585,7 @@ export function doesTaskMatchThread(task, { threadId = null, chatKey = null, env
     task.lease?.environment_id,
     task.lease?.environmentId,
   ]) {
-    if (typeof v === "string" && v.trim()) {
-      taskDeclaredEnvs.add(v.trim());
-    }
+    addDeclaredEnv(v);
   }
 
   const rawFields = [
@@ -2673,7 +2610,7 @@ export function doesTaskMatchThread(task, { threadId = null, chatKey = null, env
   // Collect all parsed identifiers and all declared environments across fields.
   const parsedCandidates = [];
   for (const raw of rawFields) {
-    const parsed = parseScopedThreadIdentifier(raw);
+    const parsed = parseScopedThreadId(raw);
     if (!parsed) continue;
     parsedCandidates.push(parsed);
     if (parsed.envId) {

@@ -9237,3 +9237,190 @@ test("mo-eij00q R3: buildFeedItems preserves environmentId, doesTaskMatchThread 
     "foreign-env delegated thread link must still be rejected",
   );
 });
+
+test("mo-eij00q R4: conflicting envs, HTTPS thread links, foreign descendants, and unencoded delegated IDs in NativeBottomPill", () => {
+  const fakeClient = {
+    getOrigin: () => "https://momento.example.test",
+    subscribe: () => () => {},
+    loadPinnedFeedData: async () => ({
+      activeTasks: [],
+      waitingTasks: [],
+      questions: [],
+      hasCompleteCounts: true,
+    }),
+  };
+
+  // 1. Conflicting environments (hq1 lease + hq0 worker/issue) never attribute hq0 task title/icon/duration to hq1
+  const conflictingMerged = buildFeedItems(
+    [
+      {
+        issue_id: "mo-r4-conflict",
+        title: "HQ0 Secret Deploy",
+        status: "in_progress",
+        priority: "p0",
+        lease: {
+          principal: "codex-hq1",
+          environment_id: "hq1",
+          t3_thread_link: "t3-thread://v2/hq1/t-shared",
+          agent_session_id: "t-shared",
+        },
+      },
+    ],
+    [
+      {
+        id: "mo-r4-conflict",
+        title: "HQ0 Secret Deploy",
+        status: "in_progress",
+        environment_id: "hq0",
+        started_at: new Date(Date.now() - 95_000).toISOString(),
+        tool_name: "exec_command",
+      },
+    ],
+    [
+      {
+        issue_id: "mo-r4-conflict",
+        principal: "codex-hq0",
+        environment_id: "hq0",
+        t3_thread_link: "t3-thread://v2/hq0/t-shared",
+      },
+    ],
+    "ThomasMcFarlane/t3-infinity",
+  );
+  assert.equal(
+    doesTaskMatchThread(conflictingMerged[0], {
+      environmentId: "hq1",
+      threadId: "t-shared",
+      chatKey: "hq1:t-shared",
+    }),
+    false,
+    "conflicting hq1-lease/hq0-issue task must not match hq1",
+  );
+
+  const hostConflict = makeStatefulReact();
+  hostConflict.reset();
+  const conflictTree = NativeBottomPill({
+    React: hostConflict.React,
+    jsx,
+    momentoOrigin: "https://momento.example.test",
+    apiClient: fakeClient,
+    widgetId: "native-pill-r4-conflict",
+    context: {
+      chatKey: "hq1:t-shared",
+      threadId: "t-shared",
+      environmentId: "hq1",
+      scope: "inbox",
+      isThreadRunning: true,
+    },
+    initialIssues: conflictingMerged,
+    disableLiveUpdates: true,
+  });
+  hostConflict.flush();
+  const conflictOwnTab = findOne(conflictTree, (n) => n.props?.["data-t"] === "own");
+  assert.ok(conflictOwnTab, "own tab should render for running hq1 thread");
+  assert.doesNotMatch(collectText(conflictOwnTab), /HQ0 Secret Deploy/, "hq0 task title must never leak onto hq1");
+  assert.equal(findOne(conflictOwnTab, (n) => n.type === "time"), null, "hq0 task duration must never leak onto hq1");
+  assert.equal(
+    findOne(conflictOwnTab, (n) => n.props?.["data-t3-activity-icon"] === "terminal"),
+    null,
+    "hq0 task activity icon must never leak onto hq1",
+  );
+  hostConflict.cleanup();
+
+  // 2. Supported HTTPS thread links preserve environmentId in doesTaskMatchThread
+  for (const foreignHttpsLink of [
+    "https://t3.dynacom.dev/t3/hq0/t-https",
+    "https://t3.dynacom.dev/v2/hq0/t-https",
+    "https://t3.dynacom.dev/hq0/t-https",
+    "https://t3.hq0.dynacom.dev/t-https",
+    "https://t3.hq0.dynacom.dev/threads/t-https",
+  ]) {
+    assert.equal(
+      doesTaskMatchThread(
+        { id: "mo-https-foreign", leaseThreadLink: foreignHttpsLink },
+        { environmentId: "hq1", threadId: "t-https", chatKey: "hq1:t-https" },
+      ),
+      false,
+      `foreign HTTPS link ${foreignHttpsLink} must be rejected on hq1`,
+    );
+    assert.equal(
+      doesTaskMatchThread(
+        { id: "mo-https-local", leaseThreadLink: foreignHttpsLink },
+        { environmentId: "hq0", threadId: "t-https", chatKey: "hq0:t-https" },
+      ),
+      true,
+      `matching HTTPS link ${foreignHttpsLink} must match on hq0`,
+    );
+  }
+
+  // 3. Unencoded opaque delegated thread IDs containing %3A preserve exact ID and render live activity (not "Working...")
+  const delegatedTid = "thread:delegated-task:command%3Amcp%3A123%3Adelegate-task%3Aabc";
+  const [delegatedTask] = buildFeedItems(
+    [
+      {
+        issue_id: "mo-r4-delegated",
+        title: "Run unit tests in delegated worker",
+        status: "in_progress",
+        priority: "p1",
+        lease: {
+          principal: "codex-hq0",
+          t3_thread_link: `t3-thread://v2/hq0/${delegatedTid}`,
+        },
+      },
+    ],
+    [
+      {
+        id: "mo-r4-delegated",
+        title: "Run unit tests in delegated worker",
+        status: "in_progress",
+        tool_name: "exec_command",
+        started_at: new Date(Date.now() - 42_000).toISOString(),
+      },
+    ],
+    [],
+    "ThomasMcFarlane/t3-infinity",
+  );
+  assert.equal(
+    doesTaskMatchThread(delegatedTask, {
+      environmentId: "hq0",
+      threadId: delegatedTid,
+      chatKey: `hq0:${delegatedTid}`,
+    }),
+    true,
+    "unencoded delegated thread ID with embedded %3A must match in doesTaskMatchThread",
+  );
+
+  const hostDelegated = makeStatefulReact();
+  hostDelegated.reset();
+  const delegatedTree = NativeBottomPill({
+    React: hostDelegated.React,
+    jsx,
+    momentoOrigin: "https://momento.example.test",
+    apiClient: fakeClient,
+    widgetId: "native-pill-r4-delegated",
+    context: {
+      chatKey: `hq0:${delegatedTid}`,
+      threadId: delegatedTid,
+      environmentId: "hq0",
+      scope: "inbox",
+      isThreadRunning: true,
+    },
+    initialIssues: [delegatedTask],
+    disableLiveUpdates: true,
+  });
+  hostDelegated.flush();
+  const delegatedOwnTab = findOne(delegatedTree, (n) => n.props?.["data-t"] === "own");
+  assert.ok(delegatedOwnTab, "own tab should render for delegated thread");
+  const delegatedLbl = findOne(delegatedOwnTab, (n) => n.props?.className === "lbl");
+  assert.ok(delegatedLbl, "activity label should render");
+  assert.match(
+    collectText(delegatedLbl),
+    /Run unit tests in delegated worker/,
+    "delegated thread must show live task title instead of falling back to Working...",
+  );
+  assert.equal(
+    findOne(delegatedOwnTab, (n) => n.props?.["data-t3-activity-icon"] !== undefined)?.props?.["data-t3-activity-icon"],
+    "terminal",
+    "delegated thread must show live activity icon",
+  );
+  hostDelegated.cleanup();
+});
