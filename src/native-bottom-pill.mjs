@@ -71,6 +71,19 @@ export { DEFAULT_DURATION_STOPS_SECS, resolveDurationControlSpec };
 const EMPTY_LIST = Object.freeze([]);
 const MAX_SETTLED_QUESTION_IDS = 200;
 const SETTLED_QUESTION_TTL_MS = 60_000;
+const REFRESH_SILENT_RETRY_DELAYS_MS = Object.freeze([500, 1000]);
+
+function isMomentoAuthError(err) {
+  const status = typeof err?.status === "number" ? err.status : null;
+  return err?.code === "auth_backoff" || status === 401 || status === 403;
+}
+
+function isTransientMomentoSyncError(err) {
+  if (!err || isMomentoAuthError(err) || err?.name === "AbortError") return false;
+  const status = typeof err?.status === "number" ? err.status : null;
+  if (status === null) return true;
+  return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
+}
 
 export const PILL_TABS = Object.freeze(["own", "waiting", "input", "approval"]);
 
@@ -3751,6 +3764,25 @@ export function NativeBottomPill({
   const approvalFrameIdRef = useRef(`native-bottom-pill:${widgetId}:${chatKey ?? "global"}`);
   const prevChatKeyRef = useRef(chatKey);
   const retryGenRef = useRef(0);
+  const refreshRetryTimerRef = useRef(null);
+  const refreshRetryAttemptRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const hasMomentoItemsRef = useRef(false);
+
+  const cancelRefreshRetryTimer = useCallback(() => {
+    if (refreshRetryTimerRef.current !== null && typeof clearTimeout === "function") {
+      clearTimeout(refreshRetryTimerRef.current);
+      refreshRetryTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      cancelRefreshRetryTimer();
+    };
+  }, [cancelRefreshRetryTimer]);
 
   // Height expand/collapse animation refs (ported verbatim from Momento task-feed-embed.tsx).
   const shellRef = useRef(null);
@@ -3828,6 +3860,8 @@ export function NativeBottomPill({
       prevChatKeyRef.current = chatKey;
       lastSettledSeqRef.current = ++refreshSeqRef.current;
       retryGenRef.current += 1;
+      cancelRefreshRetryTimer();
+      refreshRetryAttemptRef.current = 0;
       skipNextTransitionRef.current = true;
       pendingFromHeightRef.current = null;
       lastOpenTabRef.current = null;
@@ -4056,8 +4090,11 @@ export function NativeBottomPill({
   );
 
   // Fetch questions and pinned-feed task data from Momento API (1:1 parity with /embed/pinned-feed).
-  const refreshData = useCallback(async (signal) => {
+  const refreshData = useCallback(async (signal, opts = null) => {
     if (!client) return;
+    if (!opts?.isSilentRetry) {
+      cancelRefreshRetryTimer();
+    }
     const seq = ++refreshSeqRef.current;
     const refreshDraftSeq = draftMutationSeqRef.current;
     const opChatKey = chatKey;
@@ -4101,7 +4138,8 @@ export function NativeBottomPill({
 
     const [qResult, iResult] = await Promise.allSettled([questionsPromise, feedPromise]);
     if (
-      signal?.aborted
+      !isMountedRef.current
+      || signal?.aborted
       || activeChatKeyRef.current !== opChatKey
       || seq <= lastSettledSeqRef.current
       || seq <= lastAppliedSeqRef.current
@@ -4115,6 +4153,7 @@ export function NativeBottomPill({
     let firstErr = null;
     if (qOk) {
       const filteredQuestions = filterOutSettledQuestions(qResult.value);
+      rawQuestionsRef.current = filteredQuestions;
       setRawQuestions(filteredQuestions);
       mergeServerDraftsIntoState(filteredQuestions, {
         forceClear: typeof client.saveQuestionDraft === "function",
@@ -4162,6 +4201,8 @@ export function NativeBottomPill({
     }
 
     if (qOk) {
+      cancelRefreshRetryTimer();
+      refreshRetryAttemptRef.current = 0;
       setLoadError(null);
       for (const [questionId, entry] of draftSaveQueueByQuestionRef.current.entries()) {
         if (
@@ -4180,9 +4221,30 @@ export function NativeBottomPill({
       const msg = firstErr instanceof Error && firstErr.message
         ? firstErr.message
         : "Unable to load Momento updates.";
+      const canSilentRetry = !opts?.skipSilentRetry
+        && (hasMomentoItemsRef.current || rawQuestionsRef.current.length > 0)
+        && isTransientMomentoSyncError(firstErr)
+        && !signal?.aborted
+        && isMountedRef.current;
+      const retryAttempt = refreshRetryAttemptRef.current;
+      if (canSilentRetry && retryAttempt < REFRESH_SILENT_RETRY_DELAYS_MS.length) {
+        const delayMs = REFRESH_SILENT_RETRY_DELAYS_MS[retryAttempt];
+        refreshRetryAttemptRef.current = retryAttempt + 1;
+        cancelRefreshRetryTimer();
+        refreshRetryTimerRef.current = setTimeout(() => {
+          refreshRetryTimerRef.current = null;
+          if (!isMountedRef.current || signal?.aborted || activeChatKeyRef.current !== opChatKey) {
+            return;
+          }
+          void refreshData(signal, { isSilentRetry: true });
+        }, delayMs);
+        return;
+      }
+      cancelRefreshRetryTimer();
+      refreshRetryAttemptRef.current = 0;
       setLoadError(msg);
     }
-  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, hostDescendantThreadKeys, filterOutSettledQuestions, mergeServerDraftsIntoState, drainQuestionDraftQueue]);
+  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, hostDescendantThreadKeys, filterOutSettledQuestions, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer]);
 
   useEffect(() => {
     if (!client || disableLiveUpdates) return undefined;
@@ -4522,6 +4584,7 @@ export function NativeBottomPill({
   const waitingCount = waitingTasks.length;
   const totalCount = questionCount + approvalCount + activeCount + waitingCount;
   const hasMomentoItems = questionCount > 0 || momentoApprovals.length > 0 || activeCount > 0 || waitingCount > 0;
+  hasMomentoItemsRef.current = hasMomentoItems;
   const isMomentoUnavailable = Boolean(loadError) && !hasMomentoItems;
   const isDegradedOnly = isMomentoUnavailable && hostApprovalCount === 0 && !isCurrentThreadActive;
   const isVisible = totalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(loadError);
@@ -5732,7 +5795,7 @@ export function NativeBottomPill({
     setRetrying(true);
     client.resetAuthBackoff?.();
     try {
-      await refreshData();
+      await refreshData(undefined, { skipSilentRetry: true });
     } finally {
       if (retryGenRef.current === gen) {
         setRetrying(false);
