@@ -383,6 +383,19 @@ export function resolveCardStatus(card, liveState = null) {
         const matchStatus = hostMatch.status ?? hostMatch.decision ?? null;
         return matchStatus ? normaliseStatusLabel(matchStatus, "Open") : "Open";
       }
+      const expiredApprovals = liveState.expiredApprovals ?? null;
+      if (expiredApprovals) {
+        const isExpiredMatch = expiredApprovals instanceof Set
+          ? (expiredApprovals.has(card.id) || (card.entryKey && expiredApprovals.has(card.entryKey)))
+          : Array.isArray(expiredApprovals)
+            && expiredApprovals.some((item) => {
+              if (typeof item === "string") return item === card.id || item === card.entryKey;
+              return item?.id === card.id
+                || item?.requestId === card.id
+                || (card.entryKey && (item?.entryKey === card.entryKey || `momento:${item?.id}` === card.entryKey || `host:${item?.requestId}` === card.entryKey));
+            });
+        if (isExpiredMatch) return "Expired";
+      }
       if (settledQuestionIds && typeof settledQuestionIds.has === "function" && settledQuestionIds.has(card.id)) {
         const current = normaliseStatusLabel(card.status, "Open");
         return current !== "Open" ? current : "Closed";
@@ -536,6 +549,21 @@ export function updateTranscriptCardStatus(el, status) {
   if (badge) {
     badge.textContent = label;
     badge.className = `t3-transcript-card-status t3-transcript-card-status--${tone}`;
+  }
+  const titleEl = typeof el.querySelector === "function"
+    ? el.querySelector(".t3-transcript-card-title")
+    : null;
+  const titleText = typeof titleEl?.textContent === "string" ? titleEl.textContent.trim() : "";
+  if (titleText) {
+    el.setAttribute("aria-label", `${titleText} (${label})`);
+  } else {
+    const existingAria = typeof el.getAttribute === "function" ? el.getAttribute("aria-label") : null;
+    if (typeof existingAria === "string" && existingAria.trim()) {
+      const nextAria = /\([^)]*\)\s*$/.test(existingAria)
+        ? existingAria.replace(/\([^)]*\)\s*$/, `(${label})`)
+        : `${existingAria.trim()} (${label})`;
+      el.setAttribute("aria-label", nextAria);
+    }
   }
 }
 
@@ -710,7 +738,9 @@ export function highlightAndScrollCard(el, { durationMs = DEFAULT_HIGHLIGHT_DURA
   if (!el) return () => {};
   try {
     if (typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      // Align near the top (`block: "start"`) so the expanded bottom pill cannot obscure
+      // the highlighted card on narrow/mobile viewports (360px+).
+      el.scrollIntoView({ behavior: "smooth", block: "start", inline: "nearest" });
     }
   } catch {
     // Ignore scrollIntoView errors in headless/stub DOMs.
@@ -848,26 +878,36 @@ function shouldCollapseRawNode(node) {
   return false;
 }
 
+const rawToggleTargets = new WeakMap();
+
+function bindRawJsonTarget(rawToggle, node) {
+  const isExpanded = rawToggle.getAttribute?.("aria-expanded") === "true";
+  node.setAttribute?.("data-t3-card-raw-hidden", isExpanded ? "false" : "true");
+  node.hidden = !isExpanded;
+  rawToggleTargets.set(rawToggle, node);
+}
+
 function attachRawJsonToggle(doc, host, node) {
-  node.setAttribute?.("data-t3-card-raw-hidden", "true");
-  node.hidden = true;
   const rawToggle = doc.createElement("button");
   rawToggle.type = "button";
   rawToggle.className = "t3-transcript-card-raw-toggle";
   rawToggle.setAttribute("data-t3-card-raw-toggle", "true");
   rawToggle.setAttribute("aria-expanded", "false");
   rawToggle.textContent = "Show raw JSON";
+  bindRawJsonTarget(rawToggle, node);
   const onToggleRaw = (event) => {
     event?.stopPropagation?.();
-    const isHidden = node.getAttribute?.("data-t3-card-raw-hidden") !== "false";
+    const targetNode = rawToggleTargets.get(rawToggle) ?? node;
+    if (!targetNode) return;
+    const isHidden = targetNode.getAttribute?.("data-t3-card-raw-hidden") !== "false";
     if (isHidden) {
-      node.setAttribute?.("data-t3-card-raw-hidden", "false");
-      node.hidden = false;
+      targetNode.setAttribute?.("data-t3-card-raw-hidden", "false");
+      targetNode.hidden = false;
       rawToggle.setAttribute("aria-expanded", "true");
       rawToggle.textContent = "Hide raw JSON";
     } else {
-      node.setAttribute?.("data-t3-card-raw-hidden", "true");
-      node.hidden = true;
+      targetNode.setAttribute?.("data-t3-card-raw-hidden", "true");
+      targetNode.hidden = true;
       rawToggle.setAttribute("aria-expanded", "false");
       rawToggle.textContent = "Show raw JSON";
     }
@@ -879,6 +919,121 @@ function attachRawJsonToggle(doc, host, node) {
   }
   host.appendChild(rawToggle);
   return rawToggle;
+}
+
+function isNodeConnected(node, root = null) {
+  if (!node) return false;
+  if (typeof node.isConnected === "boolean" && !node.isConnected) return false;
+  if (root && typeof root.contains === "function") {
+    return root.contains(node);
+  }
+  let cur = node;
+  while (cur) {
+    if (root && cur === root) return true;
+    if (!cur.parentNode) return false;
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+function normaliseMatchTitle(value) {
+  if (typeof value !== "string") return "";
+  return value
+    .replace(/^(?:momento__)?(?:ask_user_question|secret_request|agent[-_]resource(?:\s+raise)?|request_approval|approval_request)\s*[·:–-]\s*/i, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function resolveCardIdentityFromLiveState(card, liveState) {
+  if (!card || !liveState || typeof liveState !== "object" || card.id) return card;
+  const targetTitle = normaliseMatchTitle(card.title);
+  if (!targetTitle || targetTitle === "needs your input" || targetTitle === "pending review") {
+    return card;
+  }
+  const matches = [];
+  const { regularQuestions = [], momentoApprovals = [], hostApprovals = [] } = liveState;
+  if (Array.isArray(regularQuestions)) {
+    for (const q of regularQuestions) {
+      if (q?.id && normaliseMatchTitle(q.title) === targetTitle) {
+        matches.push({ kind: "question", id: q.id, entryKey: null });
+      }
+    }
+  }
+  if (Array.isArray(momentoApprovals)) {
+    for (const q of momentoApprovals) {
+      if (q?.id && normaliseMatchTitle(q.title) === targetTitle) {
+        matches.push({ kind: "approval", id: q.id, entryKey: `momento:${q.id}` });
+      }
+    }
+  }
+  if (Array.isArray(hostApprovals)) {
+    for (const h of hostApprovals) {
+      const hTitle = h?.title ?? h?.summary ?? h?.reason ?? "";
+      if (h?.requestId && normaliseMatchTitle(hTitle) === targetTitle) {
+        matches.push({ kind: "approval", id: h.requestId, entryKey: `host:${h.requestId}` });
+      }
+    }
+  }
+  if (matches.length !== 1) return card;
+  const exact = matches[0];
+  return {
+    ...card,
+    kind: exact.kind,
+    id: exact.id,
+    entryKey: exact.entryKey,
+  };
+}
+
+function findMatchingExistingCardHostForRawNode(node, detected, root = null) {
+  if (!shouldCollapseRawNode(node) || !node) return null;
+  const hostMatches = (host) => {
+    if (!host || typeof host.querySelector !== "function") return false;
+    const card = host.querySelector("[data-t3-transcript-card]");
+    if (!card) return false;
+    const existingKind = card.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : "question";
+    if (existingKind !== detected.kind) return false;
+    const existingId = normaliseKeyPart(card.getAttribute?.("data-t3-card-id"));
+    if (existingId && detected.id && existingId !== detected.id) return false;
+    // Never steal a host whose raw JSON toggle is still bound to a different live mounted node.
+    const existingToggle = host.querySelector("[data-t3-card-raw-toggle]");
+    if (existingToggle) {
+      const boundTarget = rawToggleTargets.get(existingToggle);
+      if (boundTarget && boundTarget !== node && isNodeConnected(boundTarget, root)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // 1. Walk backwards from `node` inside its immediate parent to match the closest preceding
+  // card host for this tool item (never jumping across to a sibling tool's card host).
+  const parent = node.parentNode;
+  if (parent) {
+    const childList = [...(parent.children ?? parent.childNodes ?? [])];
+    const idx = childList.indexOf(node);
+    const startIdx = idx > 0 ? idx - 1 : childList.length - 1;
+    for (let i = startIdx; i >= 0; i -= 1) {
+      const sibling = childList[i];
+      if (!sibling || sibling === node) continue;
+      if (sibling.getAttribute?.("data-t3-card-host") === "true") {
+        return hostMatches(sibling) ? sibling : null;
+      }
+    }
+  }
+
+  // 2. Fallback to the enclosing timeline row ONLY when it represents a single tool item
+  // (i.e. at most one card host and no multiple sibling tool items / toggle buttons).
+  const enclosingRow = node.closest?.("[data-timeline-row-id]") ?? null;
+  if (!enclosingRow || typeof enclosingRow.querySelectorAll !== "function") return null;
+  const rowHosts = [...enclosingRow.querySelectorAll("[data-t3-card-host]")];
+  if (rowHosts.length !== 1) return null;
+  const rowToggleButtons = [...enclosingRow.querySelectorAll("button[aria-expanded], [role='button'][aria-expanded]")].filter(
+    (btn) => !btn.closest?.("[data-t3-card-host]"),
+  );
+  if (rowToggleButtons.length > 1) return null;
+  const candidateHost = rowHosts[0];
+  return hostMatches(candidateHost) ? candidateHost : null;
 }
 
 function enrichExistingRowCard(cardEl, detected) {
@@ -1000,14 +1155,15 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
       : cleanText;
     const nodeChatKey = resolveCardChatKey(node, chatKey);
 
-    const detected = detectTranscriptCard(text, {
+    const detectedRaw = detectTranscriptCard(text, {
       toolName,
       explicitId,
       explicitStatus,
       eventType,
       chatKey: nodeChatKey,
     });
-    if (!detected) continue;
+    if (!detectedRaw) continue;
+    const detected = resolveCardIdentityFromLiveState(detectedRaw, liveState);
 
     // Reconcile terminal statuses discovered in later transcript events back onto earlier cards.
     if (detected.id && TERMINAL_STATUS_LABELS.has(detected.status)) {
@@ -1024,13 +1180,11 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
     detected.status = resolveCardStatus(detected, liveState);
     detected.statusTone = STATUS_TONE_MAP[detected.status] ?? "open";
 
-    // If a collapsed native tool row in the same timeline row already mounted a card
-    // and now its expanded raw JSON node appeared, hide the raw JSON behind a toggle
-    // and enrich the existing card instead of mounting a duplicate card.
-    const enclosingTimelineRow = shouldCollapseRawNode(node)
-      ? (node.closest?.("[data-timeline-row-id]") ?? null)
-      : null;
-    const existingRowHost = enclosingTimelineRow?.querySelector?.("[data-t3-card-host]") ?? null;
+    // If a collapsed native tool item already mounted its own card and now its expanded
+    // raw JSON node appeared (or re-mounted after collapse/re-expand), bind/re-bind the
+    // live raw JSON node to that tool item's toggle and enrich its card — never crossing
+    // into a sibling tool item in a grouped timeline row.
+    const existingRowHost = findMatchingExistingCardHostForRawNode(node, detected, root);
     if (existingRowHost) {
       const existingRowCard = existingRowHost.querySelector?.("[data-t3-transcript-card]") ?? null;
       enrichExistingRowCard(existingRowCard, detected);
@@ -1040,11 +1194,11 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
           cardsById.get(detected.id).push(existingRowCard);
         }
       }
-      if (!existingRowHost.querySelector?.("[data-t3-card-raw-toggle]")) {
+      const existingToggle = existingRowHost.querySelector?.("[data-t3-card-raw-toggle]") ?? null;
+      if (!existingToggle) {
         attachRawJsonToggle(doc, existingRowHost, node);
       } else {
-        node.setAttribute?.("data-t3-card-raw-hidden", "true");
-        node.hidden = true;
+        bindRawJsonTarget(existingToggle, node);
       }
       node.setAttribute?.("data-t3-card-enhanced", "true");
       enhancedCount += 1;

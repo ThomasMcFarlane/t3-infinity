@@ -341,7 +341,7 @@ test("startTranscriptJumpObserver waits for async card mount, scrolls, highlight
   assert.equal(clearedTimeout, true);
   assert.equal(card.getAttribute("data-t3-card-highlighted"), "true");
   assert.equal(card.classList.contains("t3-transcript-card--highlight"), true);
-  assert.deepEqual(card._scrolledIntoView, { behavior: "smooth", block: "center" });
+  assert.deepEqual(card._scrolledIntoView, { behavior: "smooth", block: "start", inline: "nearest" });
 
   cancel();
   assert.equal(card.getAttribute("data-t3-card-highlighted"), null);
@@ -854,4 +854,246 @@ test("mo-ehbysv R2: sidebar handlers forward real questionId/approvalId instead 
     pendingAtom.dispose?.();
     cancelTranscriptJump();
   }
+});
+
+test("mo-ehbysv R3 #2: grouped tools inside one timeline row keep distinct cards, titles, and raw JSON toggles", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const timelineRow = doc.createElement("div");
+  timelineRow.setAttribute("data-timeline-row-id", "row-grouped-tools");
+
+  const item1 = doc.createElement("div");
+  item1.setAttribute("data-tool-item", "1");
+  const btn1 = doc.createElement("button");
+  btn1.setAttribute("aria-expanded", "false");
+  btn1.textContent = "momento__ask_user_question · First question title";
+  item1.appendChild(btn1);
+
+  const item2 = doc.createElement("div");
+  item2.setAttribute("data-tool-item", "2");
+  const btn2 = doc.createElement("button");
+  btn2.setAttribute("aria-expanded", "false");
+  btn2.textContent = "momento__ask_user_question · Second question title";
+  item2.appendChild(btn2);
+
+  timelineRow.appendChild(item1);
+  timelineRow.appendChild(item2);
+  root.appendChild(timelineRow);
+
+  // Initial scan mounts two separate collapsed cards.
+  enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-grouped" });
+  let cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 2);
+  assert.match(cards[0].querySelector(".t3-transcript-card-title").textContent, /First question title/);
+  assert.match(cards[1].querySelector(".t3-transcript-card-title").textContent, /Second question title/);
+
+  // Expand both tools so their raw JSON <pre> nodes mount inside their respective items.
+  const pre1 = doc.createElement("pre");
+  pre1.textContent = JSON.stringify({ question_id: "moq-grp-1", title: "First question title", status: "open" });
+  item1.appendChild(pre1);
+
+  const pre2 = doc.createElement("pre");
+  pre2.textContent = JSON.stringify({ question_id: "moq-grp-2", title: "Second question title", status: "open" });
+  item2.appendChild(pre2);
+
+  enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-grouped" });
+
+  cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 2, "must still have 2 distinct cards, never merged into first");
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-grp-1");
+  assert.match(cards[0].querySelector(".t3-transcript-card-title").textContent, /First question title/);
+  assert.equal(cards[1].getAttribute("data-t3-card-id"), "moq-grp-2");
+  assert.match(cards[1].querySelector(".t3-transcript-card-title").textContent, /Second question title/);
+
+  const toggle1 = item1.querySelector("[data-t3-card-raw-toggle]");
+  const toggle2 = item2.querySelector("[data-t3-card-raw-toggle]");
+  assert.ok(toggle1);
+  assert.ok(toggle2);
+  assert.notEqual(toggle1, toggle2);
+
+  // Toggling item 2 must only reveal pre2, leaving pre1 hidden.
+  toggle2.dispatch("click");
+  assert.equal(pre2.hidden, false);
+  assert.equal(pre1.hidden, true);
+  toggle1.dispatch("click");
+  assert.equal(pre1.hidden, false);
+  assert.equal(pre2.hidden, false);
+});
+
+test("mo-ehbysv R3 #3: re-expanding a tool re-binds raw JSON toggle to the newly mounted live <pre> node", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const timelineRow = doc.createElement("div");
+  timelineRow.setAttribute("data-timeline-row-id", "row-reexpand");
+  const collapsedBtn = doc.createElement("button");
+  collapsedBtn.setAttribute("aria-expanded", "false");
+  collapsedBtn.textContent = "momento__ask_user_question · Re-expand test";
+  timelineRow.appendChild(collapsedBtn);
+  root.appendChild(timelineRow);
+
+  enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-reexp" });
+
+  // First expand: mount preA.
+  const preA = doc.createElement("pre");
+  preA.textContent = JSON.stringify({ question_id: "moq-reexp-1", title: "Re-expand test", status: "open" });
+  timelineRow.appendChild(preA);
+  enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-reexp" });
+
+  const toggle = timelineRow.querySelector("[data-t3-card-raw-toggle]");
+  assert.ok(toggle);
+  assert.equal(preA.hidden, true);
+  toggle.dispatch("click");
+  assert.equal(preA.hidden, false);
+  assert.equal(toggle.textContent, "Hide raw JSON");
+
+  // User collapses and re-expands: React unmounts preA and mounts a brand-new preB.
+  const idxA = timelineRow.children.indexOf(preA);
+  if (idxA >= 0) timelineRow.children.splice(idxA, 1);
+  preA.parentNode = null;
+  preA.isConnected = false;
+
+  // Also collapse toggle back to closed state before re-expanding.
+  toggle.dispatch("click");
+  assert.equal(toggle.textContent, "Show raw JSON");
+
+  const preB = doc.createElement("pre");
+  preB.textContent = JSON.stringify({ question_id: "moq-reexp-1", title: "Re-expand test", status: "open" });
+  timelineRow.appendChild(preB);
+  enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-reexp" });
+
+  assert.equal(preB.hidden, true, "re-mounted raw JSON node must start hidden when toggle is collapsed");
+  toggle.dispatch("click");
+  assert.equal(preB.hidden, false, "clicking Show raw JSON must toggle the newly mounted live <pre> node");
+  assert.equal(preB.getAttribute("data-t3-card-raw-hidden"), "false");
+  assert.equal(toggle.textContent, "Hide raw JSON");
+  toggle.dispatch("click");
+  assert.equal(preB.hidden, true);
+  assert.equal(toggle.textContent, "Show raw JSON");
+});
+
+test("mo-ehbysv R3 #5: widget-attention clears stale approvalId when updated as a question (and vice versa)", () => {
+  const store = createWidgetAttentionStore({ storage: null });
+
+  // First record an approval on thread-switch.
+  store.applyMessage("momento-feed", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "patch",
+    items: [{
+      chatKey: "hq0:thr-switch",
+      state: "needs_input",
+      count: 1,
+      label: "Approve prod deploy",
+      approvalId: "moq-appr-1",
+      questionId: "moq-appr-1",
+      itemKind: "approval",
+    }],
+  });
+  let snap = store.getSnapshot();
+  assert.equal(snap.length, 1);
+  assert.equal(snap[0].itemKind, "approval");
+  assert.equal(snap[0].approvalId, "moq-appr-1");
+
+  // Approval resolves and a regular question remains -> patch updates the same thread as a question.
+  store.applyMessage("momento-feed", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "patch",
+    items: [{
+      chatKey: "hq0:thr-switch",
+      state: "needs_input",
+      count: 1,
+      label: "Choose colour",
+      questionId: "moq-q-2",
+      itemKind: "question",
+    }],
+  });
+  snap = store.getSnapshot();
+  assert.equal(snap.length, 1);
+  assert.equal(snap[0].itemKind, "question");
+  assert.equal(snap[0].questionId, "moq-q-2");
+  assert.equal(snap[0].approvalId, null, "stale approvalId must be cleared when updated as a question");
+  assert.equal(snap[0].itemId, "moq-q-2");
+});
+
+test("mo-ehbysv R3 #6: expired approvals reconcile to Expired status badge via expiredApprovals live state", () => {
+  const card = {
+    kind: "approval",
+    id: "moq-exp-1",
+    entryKey: "momento:moq-exp-1",
+    status: "Open",
+  };
+  assert.equal(
+    resolveCardStatus(card, { expiredApprovals: new Set(["moq-exp-1", "momento:moq-exp-1"]) }),
+    "Expired",
+  );
+  const hostCard = {
+    kind: "approval",
+    id: "req_exp_9",
+    entryKey: "host:req_exp_9",
+    status: "Open",
+  };
+  assert.equal(
+    resolveCardStatus(hostCard, { expiredApprovals: new Set(["req_exp_9", "host:req_exp_9"]) }),
+    "Expired",
+  );
+});
+
+test("mo-ehbysv R3 #8: updateTranscriptCardStatus updates aria-label alongside the visible status badge", () => {
+  const doc = makeFakeDoc();
+  const cardEl = buildTranscriptCardElement(doc, {
+    kind: "question",
+    id: "moq-aria-1",
+    title: "Confirm migration window",
+    status: "Open",
+  });
+  assert.equal(cardEl.getAttribute("aria-label"), "Momento question: Confirm migration window (Open)");
+
+  updateTranscriptCardStatus(cardEl, "Answered");
+  assert.equal(cardEl.getAttribute("data-t3-card-status"), "Answered");
+  assert.equal(cardEl.querySelector("[data-t3-card-status-badge]").textContent, "Answered");
+  assert.equal(
+    cardEl.getAttribute("aria-label"),
+    "Momento question: Confirm migration window (Answered)",
+    "aria-label must update when status badge transitions",
+  );
+
+  updateTranscriptCardStatus(cardEl, "Expired");
+  assert.equal(
+    cardEl.getAttribute("aria-label"),
+    "Momento question: Confirm migration window (Expired)",
+  );
+});
+
+test("mo-ehbysv R3 #1: collapsed card resolves exact ID from liveState when title uniquely matches", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const timelineRow = doc.createElement("div");
+  timelineRow.setAttribute("data-timeline-row-id", "row-collapsed-live");
+  const collapsedBtn = doc.createElement("button");
+  collapsedBtn.setAttribute("aria-expanded", "false");
+  collapsedBtn.textContent = "momento__ask_user_question · Pick release channel";
+  timelineRow.appendChild(collapsedBtn);
+  root.appendChild(timelineRow);
+
+  enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-live-id",
+    liveState: {
+      regularQuestions: [
+        { id: "moq-exact-42", title: "Pick release channel", status: "open" },
+      ],
+      momentoApprovals: [
+        { id: "moq-unrelated-appr", title: "Approve prod deploy", status: "open" },
+      ],
+    },
+  });
+
+  const card = root.querySelector("[data-t3-transcript-card]");
+  assert.ok(card);
+  assert.equal(card.getAttribute("data-t3-card-id"), "moq-exact-42");
+  assert.equal(card.getAttribute("data-t3-transcript-card"), "question");
 });

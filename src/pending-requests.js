@@ -1202,6 +1202,7 @@ function resolvePendingJumpItemId(request) {
 
 function resolvePendingJumpKind(request) {
   if (!request || typeof request !== "object") return "question";
+  if (request.itemKind === "question") return "question";
   if (
     request.itemKind === "approval"
     || request.kind === "approval"

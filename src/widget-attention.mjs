@@ -536,10 +536,25 @@ export function createWidgetAttentionStore({
     const prev = sourceMap.get(tKey);
     const rawThreadId = item.rawThreadId ?? prev?.rawThreadId ?? null;
     const project = item.project ?? prev?.project ?? null;
-    const questionId = item.questionId ?? prev?.questionId ?? null;
-    const approvalId = item.approvalId ?? prev?.approvalId ?? null;
-    const itemId = item.itemId ?? approvalId ?? questionId ?? prev?.itemId ?? null;
-    const itemKind = item.itemKind ?? prev?.itemKind ?? null;
+    const incomingKind = item.itemKind ?? (item.approvalId ? "approval" : item.questionId ? "question" : null);
+    const prevKind = prev?.itemKind ?? (prev?.approvalId ? "approval" : prev?.questionId ? "question" : null);
+    const kindChanged = Boolean(incomingKind && prevKind && incomingKind !== prevKind);
+    const itemKind = incomingKind ?? prevKind ?? null;
+    let questionId = null;
+    let approvalId = null;
+    if (itemKind === "approval") {
+      approvalId = item.approvalId ?? (!kindChanged ? (prev?.approvalId ?? null) : null);
+      questionId = item.questionId ?? (!kindChanged ? (prev?.questionId ?? null) : null);
+    } else if (itemKind === "question") {
+      questionId = item.questionId ?? (!kindChanged ? (prev?.questionId ?? null) : null);
+      approvalId = null;
+    } else {
+      questionId = item.questionId ?? prev?.questionId ?? null;
+      approvalId = item.approvalId ?? prev?.approvalId ?? null;
+    }
+    const itemId = item.itemId
+      ?? (itemKind === "question" ? questionId : (approvalId ?? questionId))
+      ?? (!kindChanged ? (prev?.itemId ?? null) : null);
     const next = Object.freeze({
       sourceId,
       chatKey: item.chatKey,
@@ -595,10 +610,25 @@ export function createWidgetAttentionStore({
           ? (existingInBatch.count ?? 1) + (item.count ?? 1)
           : item.count;
         const label = existingInBatch && isProjectOnly ? (existingInBatch.label ?? item.label) : item.label;
-        const questionId = item.questionId ?? existingInBatch?.questionId ?? null;
-        const approvalId = item.approvalId ?? existingInBatch?.approvalId ?? null;
-        const itemId = item.itemId ?? approvalId ?? questionId ?? existingInBatch?.itemId ?? null;
-        const itemKind = item.itemKind ?? existingInBatch?.itemKind ?? null;
+        const incomingKind = item.itemKind ?? (item.approvalId ? "approval" : item.questionId ? "question" : null);
+        const batchKind = existingInBatch?.itemKind ?? (existingInBatch?.approvalId ? "approval" : existingInBatch?.questionId ? "question" : null);
+        const batchKindChanged = Boolean(incomingKind && batchKind && incomingKind !== batchKind);
+        const itemKind = incomingKind ?? batchKind ?? null;
+        let questionId = null;
+        let approvalId = null;
+        if (itemKind === "approval") {
+          approvalId = item.approvalId ?? (!batchKindChanged ? (existingInBatch?.approvalId ?? null) : null);
+          questionId = item.questionId ?? (!batchKindChanged ? (existingInBatch?.questionId ?? null) : null);
+        } else if (itemKind === "question") {
+          questionId = item.questionId ?? (!batchKindChanged ? (existingInBatch?.questionId ?? null) : null);
+          approvalId = null;
+        } else {
+          questionId = item.questionId ?? existingInBatch?.questionId ?? null;
+          approvalId = item.approvalId ?? existingInBatch?.approvalId ?? null;
+        }
+        const itemId = item.itemId
+          ?? (itemKind === "question" ? questionId : (approvalId ?? questionId))
+          ?? (!batchKindChanged ? (existingInBatch?.itemId ?? null) : null);
         const candidate = Object.freeze({
           sourceId,
           chatKey: item.chatKey,

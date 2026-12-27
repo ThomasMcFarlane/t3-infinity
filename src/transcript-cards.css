@@ -49,6 +49,8 @@
   max-width: 100%;
   box-sizing: border-box;
   padding: 0.5625rem 0.75rem;
+  scroll-margin-top: 1rem;
+  scroll-margin-bottom: 18rem;
   border: 1px solid var(--border, rgba(128, 128, 128, 0.28));
   border-radius: 0.75rem;
   background: var(--card, var(--muted, rgba(128, 128, 128, 0.08)));
