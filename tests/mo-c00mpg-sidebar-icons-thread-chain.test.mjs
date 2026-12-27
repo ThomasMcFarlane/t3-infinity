@@ -192,7 +192,7 @@ test("mo-c00mpg: pending atom emits widget_approval (never widget_attention) for
   pendingAtom.dispose?.();
 });
 
-test("mo-c00mpg: sidebar attention icons render shield for approval, question for input, and both stacked", () => {
+test("mo-c00mpg / mo-m3t8oc: sidebar attention icons use exact native cutout SVGs + theme classes and support native renderIcon", () => {
   assert.equal(classifySidebarAttention({ hasApproval: true, hasInput: false }), "approval");
   assert.equal(classifySidebarAttention({ hasApproval: false, hasInput: true }), "input");
   assert.equal(classifySidebarAttention({ hasApproval: true, hasInput: true }), "both");
@@ -202,29 +202,50 @@ test("mo-c00mpg: sidebar attention icons render shield for approval, question fo
   assert.equal(approvalNode.props["data-t3-attention-kind"], "approval");
   assert.equal(approvalNode.props.children.length, 1);
   assert.equal(approvalNode.props.children[0].props["data-t3-attention-icon"], "approval");
+  assert.ok(approvalNode.props.children[0].props.className.includes("text-warning-foreground"));
+  assert.equal(approvalNode.props.children[0].props.children.props.fill, "currentColor");
+  assert.ok(approvalNode.props.children[0].props.children.props.className.includes("size-3.5"));
 
   const inputNode = renderSidebarAttentionIcons(jsx, { hasApproval: false, hasInput: true });
   assert.equal(inputNode.props["data-t3-attention-kind"], "input");
   assert.equal(inputNode.props.children.length, 1);
   assert.equal(inputNode.props.children[0].props["data-t3-attention-icon"], "input");
+  assert.ok(inputNode.props.children[0].props.className.includes("text-indigo-600"));
+  assert.ok(inputNode.props.children[0].props.className.includes("dark:text-indigo-300"));
+  assert.equal(inputNode.props.children[0].props.children.props.fill, "currentColor");
+  assert.ok(inputNode.props.children[0].props.children.props.className.includes("size-3.5"));
 
-  const bothNode = renderSidebarAttentionIcons(jsx, { hasApproval: true, hasInput: true });
+  const bothNode = renderSidebarAttentionIcons(jsx, {
+    hasApproval: true,
+    hasInput: true,
+    renderIcon: (icon) => jsx("native-icon", { icon }, icon),
+  });
   assert.equal(bothNode.props["data-t3-attention-kind"], "both");
   assert.equal(bothNode.props.children.length, 2);
   assert.equal(bothNode.props.children[0].props["data-t3-attention-icon"], "approval");
+  assert.equal(bothNode.props.children[0].props.children.type, "native-icon");
+  assert.equal(bothNode.props.children[0].props.children.props.icon, "approval");
   assert.equal(bothNode.props.children[1].props["data-t3-attention-icon"], "input");
+  assert.equal(bothNode.props.children[1].props.children.type, "native-icon");
+  assert.equal(bothNode.props.children[1].props.children.props.icon, "input");
 });
 
-test("mo-c00mpg: sub-thread orchestratorChildRow sets icon-only attribute and never renders 'Input' text label", () => {
-  const row = orchestratorChildRow(jsx, "hq0:orch-1", "hq0:child-1", jsx("span", { children: "Worker" }, "w"), {
+test("mo-m3t8oc: sub-thread orchestratorChildRow never renders sibling attention icons outside the inner item", () => {
+  const innerItem = jsx("li", { "data-thread-item": "hq0:child-1", children: "Worker" }, "w");
+  const row = orchestratorChildRow(jsx, "hq0:orch-1", "hq0:child-1", innerItem, {
     isPending: true,
     hasApproval: true,
     hasInput: true,
   });
   assert.equal(row.props["data-t3-icon-only-status"], "true");
   assert.equal(row.props["data-t3-attention-kind"], "both");
+  // The drag wrapper inside orchestratorChildRow must contain ONLY the inner item (no sibling .t3-attention-icons outside it).
+  const dragWrap = row.props.children;
+  assert.equal(dragWrap.props.children, innerItem);
   const serialized = JSON.stringify(row);
   assert.equal(serialized.includes('"Input"'), false);
+  assert.equal(serialized.includes('"Approval"'), false);
+  assert.equal(serialized.includes('"t3-attention-icons"'), false);
 });
 
 test("mo-c00mpg: thread-chain matching handles approval.subject.thread, lineage, %3A, t3-thread://v2, and isolates unrelated threads", () => {
@@ -392,11 +413,12 @@ test("mo-c00mpg R1-1: project-scoped orchestrator matches project:null approval 
   assert.deepEqual(withOrchThread.map((q) => q.id).sort(), ["moq-null-proj-appr", "moq-proj-match"]);
 });
 
-test("mo-c00mpg R1-2 & R1-3: orchestratorParentRow and renderOrchestratorTree render both stacked icons and pass hasApproval/hasInput to children", () => {
+test("mo-c00mpg / mo-m3t8oc: orchestratorParentRow and renderOrchestratorTree keep attention icons inside inner row items (never as outside siblings)", () => {
+  const parentChild = jsx("li", { "data-thread-item": "hq0:orch-1", children: "Borderbreak Orchestrator" }, "label");
   const parent = orchestratorParentRow(
     jsx,
     "hq0:orch-1",
-    jsx("span", { children: "Borderbreak Orchestrator" }, "label"),
+    parentChild,
     {
       expanded: true,
       childCount: 1,
@@ -406,8 +428,8 @@ test("mo-c00mpg R1-2 & R1-3: orchestratorParentRow and renderOrchestratorTree re
   );
   assert.equal(parent.props["data-t3-attention-kind"], "both");
   const parentSerialized = JSON.stringify(parent);
-  assert.ok(parentSerialized.includes('"data-t3-attention-icon":"approval"'));
-  assert.ok(parentSerialized.includes('"data-t3-attention-icon":"input"'));
+  // Dual icons are rendered inside the native status slot of parentChild, never appended outside as a sibling.
+  assert.equal(parentSerialized.includes('"t3-attention-icons"'), false);
 
   const node = {
     key: "hq0:orch-1",
@@ -428,7 +450,7 @@ test("mo-c00mpg R1-2 & R1-3: orchestratorParentRow and renderOrchestratorTree re
     jsx,
     "hq0:orch-1",
     node,
-    (child) => jsx("span", { children: child.thread.title }, child.key),
+    (child) => jsx("li", { "data-thread-item": child.key, children: child.thread.title }, child.key),
     {
       pendingKeys: new Set(["hq0:child-both", "hq0:child-appr"]),
       approvalKeys: new Set(["hq0:child-both", "hq0:child-appr"]),
@@ -440,13 +462,13 @@ test("mo-c00mpg R1-2 & R1-3: orchestratorParentRow and renderOrchestratorTree re
   assert.equal(children[0].props["data-t3-icon-only-status"], "true");
   assert.equal(children[0].props["data-t3-attention-kind"], "both");
   const child0Str = JSON.stringify(children[0]);
-  assert.ok(child0Str.includes('"data-t3-attention-icon":"approval"'));
-  assert.ok(child0Str.includes('"data-t3-attention-icon":"input"'));
+  assert.equal(child0Str.includes('"t3-attention-icons"'), false);
   assert.equal(child0Str.includes('"Input"'), false);
   assert.equal(child0Str.includes('"Approval"'), false);
 
   assert.equal(children[1].props["data-t3-icon-only-status"], "true");
   assert.equal(children[1].props["data-t3-attention-kind"], "approval");
+  assert.equal(JSON.stringify(children[1]).includes('"t3-attention-icons"'), false);
 });
 
 test("mo-c00mpg R1-4: collectThreadChainKeys gathers ancestors, descendants, and siblings while respecting env boundaries", () => {

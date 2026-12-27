@@ -18,6 +18,15 @@
 import {
   DEFAULT_DRAFT_SAVE_DEBOUNCE_MS,
   DEFAULT_DURATION_STOPS_SECS,
+  FETCH_KEEPALIVE_MAX_BYTES,
+  GENERAL_COMMENT_QUOTE,
+  MAX_ANSWERS_BYTES_DEFAULT,
+  MAX_ANSWERS_BYTES_MARKDOWN_REVIEW,
+  MAX_MARKDOWN_REVIEW_COMMENTS,
+  MAX_MARKDOWN_REVIEW_COMMENT_CHARS,
+  MAX_MARKDOWN_REVIEW_CONTENT_BYTES,
+  MAX_MARKDOWN_REVIEW_CONTEXT_CHARS,
+  MAX_MARKDOWN_REVIEW_QUOTE_CHARS,
   MAX_PROMPT_MEDIA_ITEMS,
   MAX_QUESTION_MEDIA_ITEMS,
   RUNNING_TASK_STATUSES,
@@ -33,6 +42,7 @@ import {
   filterQuestionsByScope,
   formatElapsedDurationMs,
   formatProjectShortName,
+  hasMarkdownReviewDraftContent,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
   isMomentoAuthError,
@@ -41,15 +51,21 @@ import {
   parseScopedThreadId,
   partitionScopedIssues,
   pickHighestSeverityMomentoError,
+  promptHasMarkdownReview,
   publishHostQuestionSync,
+  questionHasMarkdownReview,
   resolveAgentDisplayLabel,
   resolveApprovalOptions,
   resolveContextProjectIconUrl,
   resolveDurationControlSpec,
   sanitizeAspectRatio,
+  sanitizeMarkdownReviewCommentOffsets,
   sanitizeMediaUrl,
   sanitizeProjectIconUrl,
+  sliceUnicodeChars,
   subscribeHostQuestionSync,
+  unicodeCharCount,
+  utf8ByteLength as sharedUtf8ByteLength,
   validateQuestionDrafts,
 } from "./momento-api-client.mjs";
 import {
@@ -75,6 +91,116 @@ const EMPTY_LIST = Object.freeze([]);
 const MAX_SETTLED_QUESTION_IDS = 200;
 const SETTLED_QUESTION_TTL_MS = 60_000;
 const REFRESH_SILENT_RETRY_DELAYS_MS = Object.freeze([500, 1000]);
+const LOCAL_DRAFT_FALLBACK_STORAGE_PREFIX = "t3.pill.draftFallback.v1:";
+
+function getDraftFallbackStorage() {
+  try {
+    if (typeof window !== "undefined" && window.sessionStorage) return window.sessionStorage;
+  } catch {
+    // Ignore restricted sessionStorage access.
+  }
+  try {
+    if (typeof window !== "undefined" && window.localStorage) return window.localStorage;
+  } catch {
+    // Ignore restricted localStorage access.
+  }
+  return null;
+}
+
+function makeLocalDraftFallbackKey(questionId, promptId) {
+  return `${LOCAL_DRAFT_FALLBACK_STORAGE_PREFIX}${questionId}:${promptId}`;
+}
+
+function writeLocalDraftFallback(questionId, promptId, promptDraft, savedAtMs = Date.now()) {
+  if (!questionId || !promptId) return false;
+  const storage = getDraftFallbackStorage();
+  if (!storage || typeof storage.setItem !== "function") return false;
+  try {
+    storage.setItem(
+      makeLocalDraftFallbackKey(questionId, promptId),
+      JSON.stringify({
+        questionId,
+        promptId,
+        savedAtMs: typeof savedAtMs === "number" && Number.isFinite(savedAtMs) ? savedAtMs : Date.now(),
+        draft: promptDraft,
+      }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readLocalDraftFallback(questionId, promptId) {
+  if (!questionId || !promptId) return null;
+  const storage = getDraftFallbackStorage();
+  if (!storage || typeof storage.getItem !== "function") return null;
+  try {
+    const raw = storage.getItem(makeLocalDraftFallbackKey(questionId, promptId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || !parsed.draft || typeof parsed.draft !== "object") {
+      return null;
+    }
+    const savedAtMs = typeof parsed.savedAtMs === "number" && Number.isFinite(parsed.savedAtMs)
+      ? parsed.savedAtMs
+      : 0;
+    return { savedAtMs, draft: parsed.draft };
+  } catch {
+    return null;
+  }
+}
+
+function clearLocalDraftFallback(questionId, promptId = null) {
+  if (!questionId) return;
+  const storage = getDraftFallbackStorage();
+  if (!storage || typeof storage.removeItem !== "function") return;
+  if (promptId) {
+    try {
+      storage.removeItem(makeLocalDraftFallbackKey(questionId, promptId));
+    } catch {
+      // Ignore storage cleanup errors.
+    }
+    return;
+  }
+  const prefix = `${LOCAL_DRAFT_FALLBACK_STORAGE_PREFIX}${questionId}:`;
+  try {
+    const keysToDelete = [];
+    const len = typeof storage.length === "number" ? storage.length : 0;
+    if (typeof storage.key === "function") {
+      for (let i = 0; i < len; i += 1) {
+        const k = storage.key(i);
+        if (typeof k === "string" && k.startsWith(prefix)) keysToDelete.push(k);
+      }
+    } else if (typeof Object.keys === "function") {
+      for (const k of Object.keys(storage)) {
+        if (k.startsWith(prefix)) keysToDelete.push(k);
+      }
+    }
+    for (const k of keysToDelete) {
+      storage.removeItem(k);
+    }
+  } catch {
+    // Ignore storage enumeration errors.
+  }
+}
+
+function parseServerDraftTimestampMs(question) {
+  const candidates = [
+    question?.draft_updated_at,
+    question?.draftUpdatedAt,
+    question?.updated_at,
+    question?.updatedAt,
+  ];
+  for (const val of candidates) {
+    if (typeof val === "number" && Number.isFinite(val) && val > 0) return val;
+    if (typeof val === "string" && val.trim()) {
+      const parsed = Date.parse(val);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  return 0;
+}
 
 export const PILL_TABS = Object.freeze(["own", "waiting", "input", "approval"]);
 
@@ -214,6 +340,1216 @@ export function safeQuestionLinkHref(rawHref) {
   return null;
 }
 
+function makeMarkdownReviewCommentId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `c-${crypto.randomUUID().slice(0, 12)}`;
+  }
+  return `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function sliceUtf16Safe(str, start, end) {
+  const text = typeof str === "string" ? str : "";
+  if (!text) return "";
+  let s = Math.max(0, Math.min(text.length, Math.floor(start)));
+  let e = Math.max(s, Math.min(text.length, Math.floor(end)));
+  if (s > 0 && s < text.length) {
+    const code = text.charCodeAt(s);
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      s += 1;
+    }
+  }
+  if (e > s && e < text.length) {
+    const prev = text.charCodeAt(e - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) {
+      e -= 1;
+    }
+  }
+  return e > s ? text.slice(s, e) : "";
+}
+
+/**
+ * Compute non-visible source character ranges in Markdown that are NOT rendered as
+ * visible text in the DOM (link destinations `](...)`, image syntax `![...](...)`,
+ * fenced code delimiters, inline HTML tags, reference link definitions).
+ * Used to avoid counting matches inside URLs or syntax as rendered text occurrences.
+ */
+function scanMarkdownLinkDestinationCloseParen(src, openParenIdx) {
+  const len = src.length;
+  if (openParenIdx < 0 || openParenIdx >= len || src[openParenIdx] !== "(") return -1;
+  let p = openParenIdx + 1;
+  while (p < len && (src[p] === " " || src[p] === "\t")) p += 1;
+
+  // Destination: either `<...>` angle-bracketed or bare URL with balanced parens.
+  if (p < len && src[p] === "<") {
+    p += 1;
+    while (p < len && src[p] !== "\n") {
+      if (src[p] === "\\" && p + 1 < len) {
+        p += 2;
+        continue;
+      }
+      if (src[p] === ">") {
+        p += 1;
+        break;
+      }
+      p += 1;
+    }
+  } else {
+    let destDepth = 0;
+    while (p < len && src[p] !== "\n" && src[p] !== " " && src[p] !== "\t") {
+      if (src[p] === "\\" && p + 1 < len) {
+        p += 2;
+        continue;
+      }
+      if (src[p] === "(") {
+        destDepth += 1;
+      } else if (src[p] === ")") {
+        if (destDepth === 0) return p;
+        destDepth -= 1;
+      }
+      p += 1;
+    }
+  }
+
+  while (p < len && (src[p] === " " || src[p] === "\t")) p += 1;
+  if (p < len && src[p] === ")") return p;
+
+  // Optional title: `"..."`, `'...'`, or `(...)` with escaped delimiters and unescaped parens inside quotes.
+  if (p < len && (src[p] === '"' || src[p] === "'" || src[p] === "(")) {
+    const openQuote = src[p];
+    const closeQuote = openQuote === "(" ? ")" : openQuote;
+    p += 1;
+    let closedTitle = false;
+    while (p < len && src[p] !== "\n") {
+      if (src[p] === "\\" && p + 1 < len) {
+        p += 2;
+        continue;
+      }
+      if (src[p] === closeQuote) {
+        p += 1;
+        closedTitle = true;
+        break;
+      }
+      p += 1;
+    }
+    if (!closedTitle) return -1;
+    while (p < len && (src[p] === " " || src[p] === "\t")) p += 1;
+    if (p < len && src[p] === ")") return p;
+  }
+
+  return -1;
+}
+
+function findHiddenMarkdownSpans(src) {
+  const spans = [];
+  if (typeof src !== "string" || !src) return spans;
+  let i = 0;
+  const len = src.length;
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  while (i < len) {
+    const atLineStart = i === 0 || src[i - 1] === "\n";
+    if (atLineStart) {
+      let ws = i;
+      while (ws < len && (src[ws] === " " || src[ws] === "\t")) ws += 1;
+      if (!inFence && (src[ws] === "`" || src[ws] === "~")) {
+        const ch = src[ws];
+        let run = ws;
+        while (run < len && src[run] === ch) run += 1;
+        if (run - ws >= 3) {
+          inFence = true;
+          fenceChar = ch;
+          fenceLen = run - ws;
+          let lineEnd = src.indexOf("\n", run);
+          if (lineEnd < 0) lineEnd = len;
+          spans.push([i, lineEnd]);
+          i = lineEnd + 1;
+          continue;
+        }
+      } else if (inFence && src[ws] === fenceChar) {
+        let run = ws;
+        while (run < len && src[run] === fenceChar) run += 1;
+        if (run - ws >= fenceLen) {
+          let lineEnd = src.indexOf("\n", run);
+          if (lineEnd < 0) lineEnd = len;
+          const tail = src.slice(run, lineEnd).trim();
+          if (!tail) {
+            inFence = false;
+            spans.push([i, lineEnd]);
+            i = lineEnd + 1;
+            continue;
+          }
+        }
+      }
+      // Reference link definition: `[id]: https://...`
+      if (!inFence && src[ws] === "[") {
+        const closeB = src.indexOf("]:", ws + 1);
+        const lineEnd = src.indexOf("\n", ws);
+        const effectiveEnd = lineEnd < 0 ? len : lineEnd;
+        if (closeB > ws + 1 && closeB < effectiveEnd) {
+          spans.push([ws, effectiveEnd]);
+          i = effectiveEnd + 1;
+          continue;
+        }
+      }
+    }
+
+    if (inFence) {
+      i += 1;
+      continue;
+    }
+
+    // Inline code span: `...` — rendered literally, do not treat `](...)` inside as a link.
+    if (src[i] === "`") {
+      let tickEnd = i;
+      while (tickEnd < len && src[tickEnd] === "`") tickEnd += 1;
+      const fence = src.slice(i, tickEnd);
+      const closeIdx = src.indexOf(fence, tickEnd);
+      if (closeIdx !== -1) {
+        i = closeIdx + fence.length;
+        continue;
+      }
+      i = tickEnd;
+      continue;
+    }
+
+    // Escaped character
+    if (src[i] === "\\" && i + 1 < len) {
+      i += 2;
+      continue;
+    }
+
+    // Image `![alt](url)` or Link `[label](url)`: hide the `](...)` destination span (and `!` / brackets for images).
+    if ((src[i] === "!" && src[i + 1] === "[") || src[i] === "[") {
+      const isImg = src[i] === "!";
+      const labelStart = isImg ? i + 2 : i + 1;
+      const closeBracket = src.indexOf("]", labelStart);
+      if (closeBracket !== -1 && src[closeBracket + 1] === "(") {
+        const closeParen = scanMarkdownLinkDestinationCloseParen(src, closeBracket + 1);
+        if (closeParen !== -1) {
+          if (isImg) {
+            // Entire image syntax is non-text in rendered DOM (except fallback alt, which is rare).
+            spans.push([i, closeParen + 1]);
+          } else {
+            // Link destination `](href)` is never rendered as text; link label remains visible.
+            spans.push([closeBracket, closeParen + 1]);
+          }
+          i = closeParen + 1;
+          continue;
+        }
+      }
+    }
+
+    // Inline HTML tag `<tag ...>` or `</tag>`
+    if (src[i] === "<" && i + 1 < len && /[A-Za-z/!]/.test(src[i + 1])) {
+      const closeAngle = src.indexOf(">", i + 1);
+      if (closeAngle !== -1 && closeAngle - i <= 512) {
+        spans.push([i, closeAngle + 1]);
+        i = closeAngle + 1;
+        continue;
+      }
+    }
+
+    i += 1;
+  }
+  return spans;
+}
+
+function isRangeOverlappingSpans(start, end, spans) {
+  for (let i = 0; i < spans.length; i += 1) {
+    const [s, e] = spans[i];
+    if (s >= end) break;
+    if (start < e && end > s) return true;
+  }
+  return false;
+}
+
+function findNthVisibleOccurrence(haystack, needle, occurrenceIndex, hiddenSpans = null) {
+  if (!needle) return -1;
+  const spans = hiddenSpans ?? findHiddenMarkdownSpans(haystack);
+  let searchFrom = 0;
+  let visibleCount = 0;
+  while (searchFrom <= haystack.length) {
+    const idx = haystack.indexOf(needle, searchFrom);
+    if (idx < 0) return -1;
+    const end = idx + needle.length;
+    if (!isRangeOverlappingSpans(idx, end, spans)) {
+      if (visibleCount === occurrenceIndex) return idx;
+      visibleCount += 1;
+    }
+    searchFrom = idx + 1;
+  }
+  return -1;
+}
+
+function getRenderedSelectionStartOffset(container, range) {
+  if (!container || !range) return -1;
+  try {
+    if (typeof document !== "undefined" && typeof document.createRange === "function") {
+      const preRange = document.createRange();
+      preRange.selectNodeContents(container);
+      preRange.setEnd(range.startContainer, range.startOffset);
+      return preRange.toString().length;
+    }
+  } catch {
+    // Fall back to direct text-node traversal below.
+  }
+  if (range.startContainer?.nodeType === 3 && typeof range.startContainer.textContent === "string") {
+    let offset = 0;
+    const visit = (node) => {
+      if (!node) return false;
+      if (node === range.startContainer) {
+        offset += Math.max(0, Number(range.startOffset) || 0);
+        return true;
+      }
+      if (node.nodeType === 3 && typeof node.textContent === "string") {
+        offset += node.textContent.length;
+        return false;
+      }
+      const children = node.childNodes;
+      if (children) {
+        for (let i = 0; i < children.length; i += 1) {
+          if (visit(children[i])) return true;
+        }
+      }
+      return false;
+    };
+    if (visit(container)) return offset;
+  }
+  return -1;
+}
+
+function isMarkdownReviewChromeNode(node) {
+  if (!node || node.nodeType !== 1) return false;
+  if (typeof node.getAttribute === "function" && node.getAttribute("data-t3-pill-md-chrome") === "true") {
+    return true;
+  }
+  const cls = typeof node.className === "string" ? node.className : "";
+  return /\bqm-code-header\b/.test(cls);
+}
+
+function isNodeInsideMarkdownReviewChrome(node, container) {
+  let cur = node;
+  while (cur && cur !== container) {
+    if (isMarkdownReviewChromeNode(cur)) return true;
+    cur = cur.parentNode ?? null;
+  }
+  return false;
+}
+
+function collectRenderedDocumentTextAndOffset(container, range) {
+  if (!container) return { renderedText: "", renderedStart: -1 };
+  const hasChildNodes = Boolean(container.childNodes && container.childNodes.length > 0);
+  if (!hasChildNodes) {
+    return {
+      renderedText: typeof container.textContent === "string" ? container.textContent : "",
+      renderedStart: getRenderedSelectionStartOffset(container, range),
+    };
+  }
+  let renderedText = "";
+  let renderedStart = -1;
+  const startContainer = range?.startContainer ?? null;
+  const startOffsetRaw = Math.max(0, Number(range?.startOffset) || 0);
+
+  const visit = (node) => {
+    if (!node) return;
+    if (isMarkdownReviewChromeNode(node)) return;
+    if (node.nodeType === 3) {
+      const txt = typeof node.textContent === "string" ? node.textContent : "";
+      if (node === startContainer && renderedStart < 0) {
+        renderedStart = renderedText.length + Math.min(txt.length, startOffsetRaw);
+      }
+      renderedText += txt;
+      return;
+    }
+    const children = node.childNodes;
+    const childLen = children ? children.length : 0;
+    if (node === startContainer && renderedStart < 0) {
+      for (let i = 0; i < childLen; i += 1) {
+        if (i === startOffsetRaw && renderedStart < 0) {
+          renderedStart = renderedText.length;
+        }
+        visit(children[i]);
+      }
+      if (renderedStart < 0) {
+        renderedStart = renderedText.length;
+      }
+      return;
+    }
+    for (let i = 0; i < childLen; i += 1) {
+      visit(children[i]);
+    }
+  };
+
+  visit(container);
+  if (renderedStart < 0 && range) {
+    renderedStart = getRenderedSelectionStartOffset(container, range);
+  }
+  return { renderedText, renderedStart };
+}
+
+function isSameMarkdownReviewSelection(a, b) {
+  if (!a || !b) return false;
+  if (a.mode !== "selection" || b.mode !== "selection") return false;
+  if (a.quote !== b.quote) return false;
+  if (
+    typeof a.renderedStart === "number" && a.renderedStart >= 0
+    && typeof b.renderedStart === "number" && b.renderedStart >= 0
+  ) {
+    return a.renderedStart === b.renderedStart && a.renderedEnd === b.renderedEnd;
+  }
+  if (typeof a.start_offset === "number" || typeof b.start_offset === "number") {
+    return a.start_offset === b.start_offset && a.end_offset === b.end_offset;
+  }
+  return (a.prefix ?? "") === (b.prefix ?? "") && (a.suffix ?? "") === (b.suffix ?? "");
+}
+
+const MARKDOWN_REVIEW_ANCHOR_COMPARE_WINDOW = 160;
+
+function extractVisibleMarkdownBefore(src, endIdx, maxVisibleChars, hiddenSpans) {
+  if (!src || endIdx <= 0) return { text: "", atStart: true, atLineStart: true };
+  const chunks = [];
+  let collected = 0;
+  let cursor = endIdx;
+  let spanIdx = hiddenSpans ? hiddenSpans.length - 1 : -1;
+  while (spanIdx >= 0 && hiddenSpans[spanIdx][0] >= endIdx) {
+    spanIdx -= 1;
+  }
+  while (cursor > 0 && collected < maxVisibleChars) {
+    if (spanIdx >= 0 && hiddenSpans[spanIdx][1] >= cursor) {
+      cursor = Math.min(cursor, hiddenSpans[spanIdx][0]);
+      spanIdx -= 1;
+      continue;
+    }
+    const segStart = spanIdx >= 0 ? hiddenSpans[spanIdx][1] : 0;
+    const avail = cursor - segStart;
+    const take = Math.min(avail, maxVisibleChars - collected);
+    const sliceStart = cursor - take;
+    chunks.push(src.slice(sliceStart, cursor));
+    collected += take;
+    cursor = sliceStart;
+  }
+  while (spanIdx >= 0 && hiddenSpans[spanIdx][1] >= cursor) {
+    cursor = Math.min(cursor, hiddenSpans[spanIdx][0]);
+    spanIdx -= 1;
+  }
+  chunks.reverse();
+  const atStart = cursor <= 0;
+  const atLineStart = atStart || src[cursor - 1] === "\n";
+  return { text: chunks.join(""), atStart, atLineStart };
+}
+
+function extractVisibleMarkdownAfter(src, startIdx, maxVisibleChars, hiddenSpans) {
+  const atLineStart = startIdx <= 0 || src[startIdx - 1] === "\n";
+  if (!src || startIdx >= src.length) return { text: "", atEnd: true, atLineStart };
+  const chunks = [];
+  let collected = 0;
+  let cursor = startIdx;
+  let spanIdx = 0;
+  const spanLen = hiddenSpans ? hiddenSpans.length : 0;
+  while (spanIdx < spanLen && hiddenSpans[spanIdx][1] <= startIdx) {
+    spanIdx += 1;
+  }
+  while (cursor < src.length && collected < maxVisibleChars) {
+    if (spanIdx < spanLen && hiddenSpans[spanIdx][0] <= cursor) {
+      cursor = Math.max(cursor, hiddenSpans[spanIdx][1]);
+      spanIdx += 1;
+      continue;
+    }
+    const segEnd = spanIdx < spanLen ? hiddenSpans[spanIdx][0] : src.length;
+    const avail = segEnd - cursor;
+    const take = Math.min(avail, maxVisibleChars - collected);
+    chunks.push(src.slice(cursor, cursor + take));
+    collected += take;
+    cursor += take;
+  }
+  while (spanIdx < spanLen && hiddenSpans[spanIdx][0] <= cursor) {
+    cursor = Math.max(cursor, hiddenSpans[spanIdx][1]);
+    spanIdx += 1;
+  }
+  const atEnd = cursor >= src.length;
+  return { text: chunks.join(""), atEnd, atLineStart };
+}
+
+function normalizeTextForAnchorContext(text, isMarkdownSource = false, atStartOfLine = true) {
+  let s = String(text ?? "");
+  if (isMarkdownSource) {
+    if (!atStartOfLine) s = `\x00${s}`;
+    s = s
+      .replace(/(^|\n)[ \t]*(?:---+|\*\*\*+|___+)[ \t]*(?=\n|$)/g, "$1")
+      .replace(/(^|\n)[ \t]*\|?[\s:-]+(?:\|[\s:-]+)+\|?[ \t]*(?=\n|$)/g, "$1")
+      .replace(/(^|\n)[ \t]*(?:#+[ \t]+|>[ \t]*|(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)/g, "$1")
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, "\"")
+      .replace(/&#39;/g, "'");
+    if (!atStartOfLine && s.startsWith("\x00")) s = s.slice(1);
+  }
+  return s.replace(/[\s*_~`[\]\\#>|]+/g, "");
+}
+
+function doesMarkdownCandidateMatchRenderedContext(
+  src,
+  mdIdx,
+  quoteLen,
+  hiddenSpans,
+  renderedText,
+  renderedIdx,
+) {
+  const win = MARKDOWN_REVIEW_ANCHOR_COMPARE_WINDOW;
+  const rPreStart = Math.max(0, renderedIdx - win);
+  const rPostEnd = Math.min(renderedText.length, renderedIdx + quoteLen + win);
+  const rPreAtStart = rPreStart === 0;
+  const rPostAtEnd = rPostEnd === renderedText.length;
+
+  const rPre = normalizeTextForAnchorContext(renderedText.slice(rPreStart, renderedIdx), false);
+  const rPost = normalizeTextForAnchorContext(renderedText.slice(renderedIdx + quoteLen, rPostEnd), false);
+
+  const sPreInfo = extractVisibleMarkdownBefore(src, mdIdx, win, hiddenSpans);
+  const sPostInfo = extractVisibleMarkdownAfter(src, mdIdx + quoteLen, win, hiddenSpans);
+  const sPre = normalizeTextForAnchorContext(sPreInfo.text, true, sPreInfo.atLineStart);
+  const sPost = normalizeTextForAnchorContext(sPostInfo.text, true, sPostInfo.atLineStart);
+
+  const preMatches = (() => {
+    if (rPreAtStart && sPreInfo.atStart) return rPre === sPre;
+    if (rPreAtStart) return sPre.length <= rPre.length && (sPre.length > 0 || rPre.length === 0) && rPre.endsWith(sPre);
+    if (sPreInfo.atStart) return rPre.length <= sPre.length && (rPre.length > 0 || sPre.length === 0) && sPre.endsWith(rPre);
+    const n = Math.min(rPre.length, sPre.length);
+    if (n === 0) return rPre.length === 0 && sPre.length === 0;
+    return rPre.slice(rPre.length - n) === sPre.slice(sPre.length - n);
+  })();
+
+  const postMatches = (() => {
+    if (rPostAtEnd && sPostInfo.atEnd) return rPost === sPost;
+    if (rPostAtEnd) return sPost.length <= rPost.length && (sPost.length > 0 || rPost.length === 0) && rPost.startsWith(sPost);
+    if (sPostInfo.atEnd) return rPost.length <= sPost.length && (rPost.length > 0 || sPost.length === 0) && sPost.startsWith(rPost);
+    const n = Math.min(rPost.length, sPost.length);
+    if (n === 0) return rPost.length === 0 && sPost.length === 0;
+    return rPost.slice(0, n) === sPost.slice(0, n);
+  })();
+
+  if (!preMatches || !postMatches) return false;
+  if (rPre.length === 0 && rPost.length === 0) {
+    return sPre.length === 0 && sPost.length === 0;
+  }
+
+  // If the local comparison window did not reach both document boundaries, verify the
+  // full normalized document prefix and suffix so repeated sections longer than the
+  // local window can never map a formatted or shifted selection onto another section.
+  if (!rPreAtStart || !sPreInfo.atStart) {
+    const rPreFull = normalizeTextForAnchorContext(renderedText.slice(0, renderedIdx), false);
+    const sPreFullInfo = extractVisibleMarkdownBefore(src, mdIdx, src.length, hiddenSpans);
+    const sPreFull = normalizeTextForAnchorContext(sPreFullInfo.text, true, sPreFullInfo.atLineStart);
+    if (rPreFull !== sPreFull) return false;
+  }
+  if (!rPostAtEnd || !sPostInfo.atEnd) {
+    const rPostFull = normalizeTextForAnchorContext(renderedText.slice(renderedIdx + quoteLen), false);
+    const sPostFullInfo = extractVisibleMarkdownAfter(src, mdIdx + quoteLen, src.length, hiddenSpans);
+    const sPostFull = normalizeTextForAnchorContext(sPostFullInfo.text, true, sPostFullInfo.atLineStart);
+    if (rPostFull !== sPostFull) return false;
+  }
+  return true;
+}
+
+function findAllVisibleOccurrences(haystack, needle, hiddenSpans = null) {
+  if (!needle) return [];
+  const spans = hiddenSpans ?? findHiddenMarkdownSpans(haystack);
+  const matches = [];
+  let searchFrom = 0;
+  while (searchFrom <= haystack.length) {
+    const idx = haystack.indexOf(needle, searchFrom);
+    if (idx < 0) break;
+    const end = idx + needle.length;
+    if (!isRangeOverlappingSpans(idx, end, spans)) {
+      matches.push(idx);
+    }
+    searchFrom = idx + 1;
+  }
+  return matches;
+}
+
+function captureMarkdownReviewSelection(container, sourceMarkdown) {
+  if (!container || typeof window === "undefined" || typeof window.getSelection !== "function") {
+    return null;
+  }
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed || !selection.rangeCount) return null;
+  const range = selection.getRangeAt(0);
+  if (
+    typeof container.contains === "function"
+    && (!container.contains(range.startContainer) || !container.contains(range.endContainer))
+  ) {
+    return null;
+  }
+  if (
+    isNodeInsideMarkdownReviewChrome(range.startContainer, container)
+    || isNodeInsideMarkdownReviewChrome(range.endContainer, container)
+  ) {
+    return null;
+  }
+  const rawSelectionText = String(selection.toString() ?? "");
+  const rawQuote = rawSelectionText.trim();
+  if (!rawQuote) return null;
+  const leadingTrim = rawSelectionText.indexOf(rawQuote);
+  const quote = sliceUnicodeChars(rawQuote, MAX_MARKDOWN_REVIEW_QUOTE_CHARS);
+  const src = typeof sourceMarkdown === "string" ? sourceMarkdown : "";
+  const { renderedText, renderedStart: rawRenderedStart } = collectRenderedDocumentTextAndOffset(container, range);
+  const result = { quote };
+
+  const renderedStart = rawRenderedStart >= 0
+    ? rawRenderedStart + Math.max(0, leadingTrim)
+    : -1;
+
+  // Determine which occurrence of `quote` was actually selected in the rendered DOM.
+  // Advance by +1 so overlapping occurrences (e.g. second `api/api` in `api/api/api`)
+  // are counted accurately, and prefer an exact match at `renderedStart` over an earlier
+  // overlapping occurrence that merely contains `renderedStart`.
+  let occurrenceIndex = 0;
+  let renderedIdx = -1;
+  if (renderedStart >= 0 && renderedText) {
+    let searchFrom = 0;
+    let count = 0;
+    let containingIdx = -1;
+    let containingCount = 0;
+    while (searchFrom <= renderedText.length) {
+      const idx = renderedText.indexOf(quote, searchFrom);
+      if (idx < 0) break;
+      if (idx === renderedStart) {
+        occurrenceIndex = count;
+        renderedIdx = idx;
+        break;
+      }
+      if (idx > renderedStart) {
+        if (containingIdx >= 0) {
+          occurrenceIndex = containingCount;
+          renderedIdx = containingIdx;
+        } else {
+          occurrenceIndex = count;
+          renderedIdx = idx;
+        }
+        break;
+      }
+      if (idx < renderedStart && idx + quote.length > renderedStart) {
+        containingIdx = idx;
+        containingCount = count;
+      }
+      count += 1;
+      searchFrom = idx + 1;
+    }
+    if (renderedIdx < 0) {
+      if (containingIdx >= 0) {
+        occurrenceIndex = containingCount;
+        renderedIdx = containingIdx;
+      } else {
+        renderedIdx = renderedStart;
+      }
+    }
+  } else {
+    renderedIdx = renderedText.indexOf(quote);
+  }
+
+  if (renderedIdx >= 0) {
+    result.renderedStart = renderedIdx;
+    result.renderedEnd = renderedIdx + quote.length;
+  } else if (renderedStart >= 0) {
+    result.renderedStart = renderedStart;
+    result.renderedEnd = renderedStart + quote.length;
+  }
+
+  const hiddenSpans = findHiddenMarkdownSpans(src);
+  let mdIdx = -1;
+  if (renderedIdx >= 0 && renderedText) {
+    // Require positive rendered-context agreement before accepting any raw offset so an
+    // inline-formatted occurrence (e.g. `**api**/v1`) can never fall onto an earlier or
+    // later plain occurrence with different surrounding context.
+    const nthCandidate = findNthVisibleOccurrence(src, quote, occurrenceIndex, hiddenSpans);
+    if (
+      nthCandidate >= 0
+      && doesMarkdownCandidateMatchRenderedContext(src, nthCandidate, quote.length, hiddenSpans, renderedText, renderedIdx)
+    ) {
+      mdIdx = nthCandidate;
+    } else {
+      const visibleCandidates = findAllVisibleOccurrences(src, quote, hiddenSpans);
+      const contextMatches = visibleCandidates.filter((cand) => (
+        doesMarkdownCandidateMatchRenderedContext(src, cand, quote.length, hiddenSpans, renderedText, renderedIdx)
+      ));
+      if (contextMatches.length === 1) {
+        mdIdx = contextMatches[0];
+      }
+    }
+  }
+
+  if (mdIdx >= 0) {
+    result.start_offset = mdIdx;
+    result.end_offset = mdIdx + quote.length;
+    const pre = sliceUtf16Safe(src, Math.max(0, mdIdx - MAX_MARKDOWN_REVIEW_CONTEXT_CHARS), mdIdx);
+    const post = sliceUtf16Safe(src, result.end_offset, result.end_offset + MAX_MARKDOWN_REVIEW_CONTEXT_CHARS);
+    if (pre) result.prefix = pre;
+    if (post) result.suffix = post;
+  } else if (renderedIdx >= 0) {
+    const pre = sliceUtf16Safe(renderedText, Math.max(0, renderedIdx - MAX_MARKDOWN_REVIEW_CONTEXT_CHARS), renderedIdx);
+    const post = sliceUtf16Safe(
+      renderedText,
+      renderedIdx + quote.length,
+      renderedIdx + quote.length + MAX_MARKDOWN_REVIEW_CONTEXT_CHARS,
+    );
+    if (pre) result.prefix = pre;
+    if (post) result.suffix = post;
+  }
+  return result;
+}
+
+function computeMarkdownReviewDiffLines(original, edited) {
+  const aLines = String(original ?? "").split("\n");
+  const bLines = String(edited ?? "").split("\n");
+  const m = aLines.length;
+  const n = bLines.length;
+  if (m === 0 && n === 0) return [];
+  // Compact LCS DP for line-level diff; fall back to simple remove/add on huge docs.
+  if (m * n > 250000) {
+    const out = [];
+    for (const line of aLines) out.push({ kind: "removed", text: line });
+    for (const line of bLines) out.push({ kind: "added", text: line });
+    return out;
+  }
+  const dp = new Array(m + 1);
+  for (let i = 0; i <= m; i += 1) {
+    dp[i] = new Int32Array(n + 1);
+  }
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (aLines[i] === bLines[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+      }
+    }
+  }
+  const out = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (aLines[i] === bLines[j]) {
+      out.push({ kind: "context", text: aLines[i] });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push({ kind: "removed", text: aLines[i] });
+      i += 1;
+    } else {
+      out.push({ kind: "added", text: bLines[j] });
+      j += 1;
+    }
+  }
+  while (i < m) {
+    out.push({ kind: "removed", text: aLines[i] });
+    i += 1;
+  }
+  while (j < n) {
+    out.push({ kind: "added", text: bLines[j] });
+    j += 1;
+  }
+  return out;
+}
+
+function renderMarkdownReviewSection(jsx, {
+  question,
+  prompt,
+  promptDraft,
+  disabled,
+  momentoOrigin,
+  resolveImageSrc,
+  onZoomImage,
+  mode,
+  setMode,
+  pendingSelection,
+  setPendingSelection,
+  commentInput,
+  setCommentInput,
+  generalQuote,
+  setGeneralQuote,
+  editingComment,
+  setEditingComment,
+  activeCommentId,
+  setActiveCommentId,
+  onReviewChange,
+  keyPrefix,
+}) {
+  const spec = prompt.markdown_review;
+  const allowEdit = spec.allow_edit !== false;
+  const allowComments = spec.allow_comments !== false;
+  const reviewValue = promptDraft?.markdownReview ?? { comments: [] };
+  const comments = Array.isArray(reviewValue.comments) ? reviewValue.comments : [];
+  const hasEditedContent = typeof reviewValue.editedContent === "string";
+  const currentText = hasEditedContent ? reviewValue.editedContent : spec.content;
+  const isModified = hasEditedContent && reviewValue.editedContent !== spec.content;
+  const effectiveMode = mode === "edit" && !allowEdit
+    ? "review"
+    : mode === "diff" && !isModified
+      ? "review"
+      : (mode || "review");
+  const headerTitle = typeof spec.title === "string" && spec.title.trim()
+    ? spec.title.trim()
+    : "Markdown review";
+  const filename = typeof spec.filename === "string" && spec.filename.trim()
+    ? spec.filename.trim()
+    : null;
+  const commentCountLabel = comments.length === 1 ? "1 comment" : `${comments.length} comments`;
+
+  const maxContentBytes = typeof spec.max_content_bytes === "number" && Number.isFinite(spec.max_content_bytes) && spec.max_content_bytes > 0
+    ? Math.floor(spec.max_content_bytes)
+    : MAX_MARKDOWN_REVIEW_CONTENT_BYTES;
+  const currentTextBytes = isModified ? sharedUtf8ByteLength(currentText) : 0;
+  const isContentTooLarge = isModified && currentTextBytes > maxContentBytes;
+
+  const trimmedCommentInput = String(commentInput ?? "").trim();
+  const commentInputCharCount = unicodeCharCount(trimmedCommentInput);
+  const isCommentTooLong = commentInputCharCount > MAX_MARKDOWN_REVIEW_COMMENT_CHARS;
+  const commentLengthError = isCommentTooLong
+    ? `Comment exceeds the ${MAX_MARKDOWN_REVIEW_COMMENT_CHARS.toLocaleString("en-US")}-character limit (${commentInputCharCount.toLocaleString("en-US")} characters). Shorten the comment before saving.`
+    : null;
+
+  const trimmedEditCommentText = editingComment ? String(editingComment.text ?? "").trim() : "";
+  const editCommentCharCount = editingComment ? unicodeCharCount(trimmedEditCommentText) : 0;
+  const isEditCommentTooLong = editCommentCharCount > MAX_MARKDOWN_REVIEW_COMMENT_CHARS;
+  const editCommentLengthError = isEditCommentTooLong
+    ? `Comment exceeds the ${MAX_MARKDOWN_REVIEW_COMMENT_CHARS.toLocaleString("en-US")}-character limit (${editCommentCharCount.toLocaleString("en-US")} characters). Shorten the comment before saving.`
+    : null;
+
+  const saveNewComment = () => {
+    const trimmed = String(commentInput ?? "").trim();
+    if (!trimmed || !allowComments || disabled || !pendingSelection) return;
+    if (unicodeCharCount(trimmed) > MAX_MARKDOWN_REVIEW_COMMENT_CHARS) return;
+    if (comments.length >= MAX_MARKDOWN_REVIEW_COMMENTS) return;
+    const isGeneral = pendingSelection.mode === "general";
+    const quote = isGeneral
+      ? sliceUnicodeChars(String(generalQuote ?? "").trim() || GENERAL_COMMENT_QUOTE, MAX_MARKDOWN_REVIEW_QUOTE_CHARS)
+      : sliceUnicodeChars(String(pendingSelection.quote ?? ""), MAX_MARKDOWN_REVIEW_QUOTE_CHARS);
+    if (!quote) return;
+    const item = {
+      id: makeMarkdownReviewCommentId(),
+      quote,
+      comment: trimmed,
+    };
+    if (!isGeneral) {
+      if (pendingSelection.prefix) item.prefix = pendingSelection.prefix;
+      if (pendingSelection.suffix) item.suffix = pendingSelection.suffix;
+      if (typeof pendingSelection.start_offset === "number") item.start_offset = pendingSelection.start_offset;
+      if (typeof pendingSelection.end_offset === "number") item.end_offset = pendingSelection.end_offset;
+    }
+    const nextComments = sanitizeMarkdownReviewCommentOffsets(
+      [...comments, item],
+      Math.max(spec.content.length, currentText.length),
+    );
+    onReviewChange(question, prompt, {
+      ...(hasEditedContent ? { editedContent: reviewValue.editedContent } : {}),
+      comments: nextComments,
+    }, { immediate: true });
+    setPendingSelection(null);
+    setCommentInput("");
+    setGeneralQuote("");
+    setActiveCommentId(item.id);
+    if (typeof window !== "undefined" && typeof window.getSelection === "function") {
+      try {
+        window.getSelection()?.removeAllRanges?.();
+      } catch {
+        // Ignore selection clear errors in test environments.
+      }
+    }
+  };
+
+  const deleteComment = (commentId) => {
+    if (disabled || !allowComments) return;
+    const nextComments = comments.filter((c) => c.id !== commentId);
+    onReviewChange(question, prompt, {
+      ...(hasEditedContent ? { editedContent: reviewValue.editedContent } : {}),
+      comments: nextComments,
+    }, { immediate: true });
+    if (activeCommentId === commentId) setActiveCommentId(null);
+    if (editingComment?.id === commentId) setEditingComment(null);
+  };
+
+  const saveEditedComment = (commentId) => {
+    if (disabled || !allowComments || !editingComment) return;
+    const trimmed = String(editingComment.text ?? "").trim();
+    if (!trimmed) return;
+    if (unicodeCharCount(trimmed) > MAX_MARKDOWN_REVIEW_COMMENT_CHARS) return;
+    const nextComments = comments.map((c) => (
+      c.id === commentId
+        ? { ...c, comment: trimmed }
+        : c
+    ));
+    onReviewChange(question, prompt, {
+      ...(hasEditedContent ? { editedContent: reviewValue.editedContent } : {}),
+      comments: nextComments,
+    }, { immediate: true });
+    setEditingComment(null);
+  };
+
+  const handleCaptureSelection = (event) => {
+    if (!allowComments || disabled) return;
+    if (comments.length >= MAX_MARKDOWN_REVIEW_COMMENTS) return;
+    const container = event?.currentTarget ?? null;
+    const captured = captureMarkdownReviewSelection(container, currentText);
+    if (captured) {
+      const nextSelection = { ...captured, mode: "selection" };
+      if (isSameMarkdownReviewSelection(pendingSelection, nextSelection)) {
+        return;
+      }
+      setPendingSelection(nextSelection);
+      setCommentInput("");
+    }
+  };
+
+  const diffLines = effectiveMode === "diff"
+    ? computeMarkdownReviewDiffLines(spec.content, currentText)
+    : [];
+
+  return jsx("div", {
+    className: "mo-mdr",
+    "data-markdown-review": "true",
+    "data-t3-pill-mdr": "true",
+    "data-t3-pill-mdr-mode": effectiveMode,
+    children: [
+      jsx("div", {
+        className: "mo-mdr-head",
+        children: [
+          jsx("div", {
+            className: "mo-mdr-meta",
+            children: [
+              jsx("span", { className: "mo-mdr-title", children: headerTitle }, "t"),
+              ...(filename
+                ? [jsx("code", { className: "mo-mdr-filename", children: filename }, "fn")]
+                : []),
+              ...(isModified
+                ? [jsx("span", { className: "mo-mdr-badge is-modified", children: "Modified" }, "mod")]
+                : []),
+              ...(allowComments || comments.length > 0
+                ? [jsx("span", {
+                  className: "mo-mdr-badge",
+                  "data-t3-pill-mdr-comment-count": String(comments.length),
+                  children: commentCountLabel,
+                }, "cnt")]
+                : []),
+            ],
+          }, "meta"),
+          jsx("div", {
+            className: "mo-mdr-tabs",
+            role: "tablist",
+            "aria-label": "Markdown review modes",
+            children: [
+              jsx("button", {
+                type: "button",
+                role: "tab",
+                "aria-selected": effectiveMode === "review" ? "true" : "false",
+                className: `mo-mdr-tab${effectiveMode === "review" ? " is-active" : ""}`,
+                "data-t3-pill-mdr-tab": "review",
+                onClick: () => setMode("review"),
+                children: "Review",
+              }, "tab-review"),
+              ...(allowEdit
+                ? [jsx("button", {
+                  type: "button",
+                  role: "tab",
+                  "aria-selected": effectiveMode === "edit" ? "true" : "false",
+                  className: `mo-mdr-tab${effectiveMode === "edit" ? " is-active" : ""}`,
+                  "data-t3-pill-mdr-tab": "edit",
+                  onClick: () => setMode("edit"),
+                  children: "Edit",
+                }, "tab-edit")]
+                : []),
+              ...(isModified
+                ? [jsx("button", {
+                  type: "button",
+                  role: "tab",
+                  "aria-selected": effectiveMode === "diff" ? "true" : "false",
+                  className: `mo-mdr-tab${effectiveMode === "diff" ? " is-active" : ""}`,
+                  "data-t3-pill-mdr-tab": "diff",
+                  onClick: () => setMode("diff"),
+                  children: "Diff",
+                }, "tab-diff")]
+                : []),
+            ],
+          }, "tabs"),
+        ],
+      }, "head"),
+      ...(effectiveMode === "review"
+        ? [
+          jsx("div", {
+            className: "mo-mdr-doc",
+            "data-t3-pill-mdr-doc": "true",
+            onMouseUp: handleCaptureSelection,
+            onKeyUp: handleCaptureSelection,
+            onTouchEnd: handleCaptureSelection,
+            children: renderQuestionMarkdown(jsx, currentText, {
+              inline: false,
+              momentoOrigin,
+              resolveImageSrc,
+              onZoomImage,
+            }, `${keyPrefix}-doc-md`),
+          }, "doc"),
+          ...(allowComments && !disabled && !pendingSelection
+            ? [jsx("div", {
+              className: "mo-mdr-actions",
+              children: [
+                jsx("span", {
+                  className: "mo-mdr-hint",
+                  children: "Select text above to comment on a passage.",
+                }, "hint"),
+                jsx("button", {
+                  type: "button",
+                  className: "mo-mdr-btn",
+                  "data-t3-pill-mdr-add-comment": "true",
+                  disabled: comments.length >= MAX_MARKDOWN_REVIEW_COMMENTS,
+                  onClick: () => {
+                    setPendingSelection({ mode: "general", quote: GENERAL_COMMENT_QUOTE });
+                    setGeneralQuote("");
+                    setCommentInput("");
+                  },
+                  children: "Add comment",
+                }, "add"),
+              ],
+            }, "actions")]
+            : []),
+        ]
+        : []),
+      ...(effectiveMode === "edit" && allowEdit
+        ? [
+          jsx("div", {
+            className: "mo-mdr-edit-wrap",
+            children: [
+              jsx("textarea", {
+                className: "mo-mdr-editor",
+                "data-t3-pill-mdr-editor": "true",
+                "aria-label": `Edit ${headerTitle}`,
+                rows: 6,
+                disabled,
+                value: currentText,
+                onChange: (event) => {
+                  const nextText = typeof event?.target?.value === "string" ? event.target.value : "";
+                  onReviewChange(question, prompt, {
+                    editedContent: nextText === spec.content ? undefined : nextText,
+                    comments: sanitizeMarkdownReviewCommentOffsets(
+                      comments,
+                      Math.max(spec.content.length, nextText.length),
+                    ),
+                  }, { immediate: false });
+                },
+              }, "editor"),
+              ...(isContentTooLarge
+                ? [jsx("div", {
+                  className: "mo-mdr-error",
+                  role: "alert",
+                  "data-t3-pill-mdr-size-error": "true",
+                  children: `Edited markdown exceeds the ${maxContentBytes.toLocaleString("en-US")}-byte limit (${currentTextBytes.toLocaleString("en-US")} bytes). Shorten the document before saving or submitting.`,
+                }, "size-err")]
+                : []),
+              ...(isModified && !disabled
+                ? [jsx("div", {
+                  className: "mo-mdr-actions",
+                  children: [
+                    jsx("span", { className: "mo-mdr-hint", children: "Document edited from original." }, "ehint"),
+                    jsx("button", {
+                      type: "button",
+                      className: "mo-mdr-btn",
+                      "data-t3-pill-mdr-reset": "true",
+                      onClick: () => {
+                        onReviewChange(question, prompt, {
+                          comments: sanitizeMarkdownReviewCommentOffsets(comments, spec.content.length),
+                        }, { immediate: true });
+                      },
+                      children: "Reset edits",
+                    }, "reset"),
+                  ],
+                }, "edit-actions")]
+                : []),
+            ],
+          }, "edit"),
+        ]
+        : []),
+      ...(effectiveMode === "diff" && isModified
+        ? [
+          jsx("div", {
+            className: "mo-mdr-diff",
+            role: "region",
+            "aria-label": "Markdown line diff",
+            "data-t3-pill-mdr-diff": "true",
+            children: diffLines.length === 0
+              ? jsx("div", { className: "mo-mdr-diff-line", children: "No differences." }, "empty")
+              : diffLines.map((line, idx) => jsx("div", {
+                className: `mo-mdr-diff-line${line.kind === "added" ? " is-added" : line.kind === "removed" ? " is-removed" : ""}`,
+                children: [
+                  jsx("span", {
+                    className: "mo-mdr-diff-sigil",
+                    "aria-hidden": "true",
+                    children: line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " ",
+                  }, "sig"),
+                  jsx("span", {
+                    className: "mo-mdr-diff-text",
+                    children: line.text || " ",
+                  }, "txt"),
+                ],
+              }, `dl-${idx}`)),
+          }, "diff"),
+        ]
+        : []),
+      ...(allowComments && !disabled && pendingSelection
+        ? [jsx("div", {
+          className: "mo-mdr-composer",
+          "data-t3-pill-mdr-comment-composer": "true",
+          children: [
+            pendingSelection.mode === "general"
+              ? jsx("input", {
+                type: "text",
+                className: "mo-mdr-quote-input",
+                "data-t3-pill-mdr-quote-input": "true",
+                "aria-label": "Quoted passage (optional)",
+                placeholder: "Quoted passage (optional)",
+                value: generalQuote,
+                onChange: (event) => setGeneralQuote(event?.target?.value ?? ""),
+              }, "qin")
+              : jsx("blockquote", {
+                className: "mo-mdr-quote",
+                children: pendingSelection.quote,
+              }, "qblk"),
+            jsx("textarea", {
+              className: "mo-mdr-comment-input",
+              "data-t3-pill-mdr-comment-input": "true",
+              rows: 2,
+              "aria-label": "Inline review comment",
+              "aria-invalid": isCommentTooLong ? "true" : undefined,
+              placeholder: "Write a comment on this passage...",
+              value: commentInput,
+              onChange: (event) => setCommentInput(event?.target?.value ?? ""),
+            }, "cin"),
+            ...(commentLengthError
+              ? [jsx("div", {
+                className: "mo-mdr-error",
+                role: "alert",
+                "data-t3-pill-mdr-comment-error": "true",
+                children: commentLengthError,
+              }, "cerr")]
+              : []),
+            jsx("div", {
+              className: "mo-mdr-composer-actions",
+              children: [
+                jsx("button", {
+                  type: "button",
+                  className: "mo-mdr-btn",
+                  "data-t3-pill-mdr-comment-cancel": "true",
+                  onClick: () => {
+                    setPendingSelection(null);
+                    setCommentInput("");
+                    setGeneralQuote("");
+                  },
+                  children: "Cancel",
+                }, "cancel"),
+                jsx("button", {
+                  type: "button",
+                  className: "mo-mdr-btn is-primary",
+                  "data-t3-pill-mdr-comment-save": "true",
+                  disabled: !trimmedCommentInput || isCommentTooLong,
+                  onClick: saveNewComment,
+                  children: "Save comment",
+                }, "save"),
+              ],
+            }, "cact"),
+          ],
+        }, "composer")]
+        : []),
+      ...(comments.length > 0
+        ? [jsx("div", {
+          className: "mo-mdr-comments",
+          "data-t3-pill-mdr-comments": "true",
+          children: comments.map((item) => {
+            const isActive = activeCommentId === item.id;
+            const isEditing = editingComment?.id === item.id;
+            return jsx("div", {
+              className: `mo-mdr-comment${isActive ? " is-active" : ""}`,
+              "data-t3-pill-mdr-comment-id": item.id,
+              children: [
+                jsx("div", {
+                  className: "mo-mdr-comment-quote",
+                  onClick: () => setActiveCommentId(item.id),
+                  children: item.quote,
+                }, "q"),
+                isEditing
+                  ? jsx("div", {
+                    className: "mo-mdr-comment-edit",
+                    children: [
+                      jsx("textarea", {
+                        className: "mo-mdr-comment-input",
+                        "data-t3-pill-mdr-comment-edit-input": item.id,
+                        "aria-invalid": isEditCommentTooLong ? "true" : undefined,
+                        rows: 2,
+                        value: editingComment.text,
+                        onChange: (event) => setEditingComment({ id: item.id, text: event?.target?.value ?? "" }),
+                      }, "ein"),
+                      ...(editCommentLengthError
+                        ? [jsx("div", {
+                          className: "mo-mdr-error",
+                          role: "alert",
+                          "data-t3-pill-mdr-comment-edit-error": item.id,
+                          children: editCommentLengthError,
+                        }, "eerr")]
+                        : []),
+                      jsx("div", {
+                        className: "mo-mdr-composer-actions",
+                        children: [
+                          jsx("button", {
+                            type: "button",
+                            className: "mo-mdr-btn",
+                            onClick: () => setEditingComment(null),
+                            children: "Cancel",
+                          }, "ecancel"),
+                          jsx("button", {
+                            type: "button",
+                            className: "mo-mdr-btn is-primary",
+                            "data-t3-pill-mdr-comment-edit-save": item.id,
+                            disabled: !trimmedEditCommentText || isEditCommentTooLong,
+                            onClick: () => saveEditedComment(item.id),
+                            children: "Save",
+                          }, "esave"),
+                        ],
+                      }, "eact"),
+                    ],
+                  }, "edit")
+                  : jsx("div", {
+                    className: "mo-mdr-comment-body",
+                    children: item.comment,
+                  }, "body"),
+                ...(allowComments && !disabled && !isEditing
+                  ? [jsx("div", {
+                    className: "mo-mdr-comment-actions",
+                    children: [
+                      jsx("button", {
+                        type: "button",
+                        className: "mo-mdr-btn-link",
+                        "data-t3-pill-mdr-comment-edit": item.id,
+                        onClick: () => setEditingComment({ id: item.id, text: item.comment }),
+                        children: "Edit",
+                      }, "edit-btn"),
+                      jsx("button", {
+                        type: "button",
+                        className: "mo-mdr-btn-link is-danger",
+                        "data-t3-pill-mdr-comment-delete": item.id,
+                        onClick: () => deleteComment(item.id),
+                        children: "Remove",
+                      }, "del-btn"),
+                    ],
+                  }, "acts")]
+                  : []),
+              ],
+            }, item.id);
+          }),
+        }, "comments")]
+        : []),
+    ],
+  }, keyPrefix);
+}
+
 /**
  * Validate a question image URL (option preview or inline Markdown image).
  * Allows:
@@ -312,7 +1648,12 @@ export function extractOptionPreview(option) {
 function stripMarkdownImageTitle(rawTarget) {
   if (typeof rawTarget !== "string") return "";
   const trimmed = rawTarget.trim();
-  const titleMatch = trimmed.match(/^(\S+)\s+"[^"]*"$/);
+  if (!trimmed) return "";
+  if (trimmed.startsWith("<")) {
+    const closeAngle = trimmed.indexOf(">", 1);
+    if (closeAngle !== -1) return trimmed.slice(1, closeAngle).trim();
+  }
+  const titleMatch = trimmed.match(/^(\S+)\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\))$/);
   return titleMatch ? titleMatch[1] : trimmed;
 }
 
@@ -457,7 +1798,7 @@ function renderInlineMarkdown(jsx, source, {
     if (text[cursor] === "!" && text[cursor + 1] === "[") {
       const closeBracket = text.indexOf("]", cursor + 2);
       if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
-        const closeParen = text.indexOf(")", closeBracket + 2);
+        const closeParen = scanMarkdownLinkDestinationCloseParen(text, closeBracket + 1);
         if (closeParen !== -1) {
           const alt = text.slice(cursor + 2, closeBracket);
           const rawUrl = stripMarkdownImageTitle(text.slice(closeBracket + 2, closeParen));
@@ -485,10 +1826,10 @@ function renderInlineMarkdown(jsx, source, {
     if (text[cursor] === "[") {
       const closeBracket = text.indexOf("]", cursor + 1);
       if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
-        const closeParen = text.indexOf(")", closeBracket + 2);
+        const closeParen = scanMarkdownLinkDestinationCloseParen(text, closeBracket + 1);
         if (closeParen !== -1) {
           const label = text.slice(cursor + 1, closeBracket);
-          const rawHref = text.slice(closeBracket + 2, closeParen).trim();
+          const rawHref = stripMarkdownImageTitle(text.slice(closeBracket + 2, closeParen));
           const safeHref = safeQuestionLinkHref(rawHref);
           const labelChildren = renderInlineMarkdown(jsx, label, {
             stopLinkPropagation,
@@ -766,6 +2107,7 @@ export function renderQuestionMarkdown(jsx, text, {
           children: [
             jsx("div", {
               className: "qm-code-header",
+              "data-t3-pill-md-chrome": "true",
               children: [
                 jsx("span", {
                   className: `qm-code-lang${lang ? "" : " is-empty"}`,
@@ -2409,14 +3751,27 @@ export function clearSharedMomentoApiClients() {
 }
 
 function createInitialDrafts(question) {
-  const drafts = {};
-  const prompts = Array.isArray(question?.prompts) ? question.prompts : [];
+  const hydrated = hydrateDraftsFromQuestion(question);
+  if (!question?.id) return hydrated;
+  const prompts = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
+  const serverTs = parseServerDraftTimestampMs(question);
   for (const prompt of prompts) {
-    if (prompt && typeof prompt.id === "string") {
-      drafts[prompt.id] = { selectedOptionIds: [], freeText: "" };
+    if (!prompt || typeof prompt.id !== "string") continue;
+    const fallback = readLocalDraftFallback(question.id, prompt.id);
+    if (!fallback) continue;
+    const hasServerForPrompt = Boolean(
+      question.draft_answers
+      && typeof question.draft_answers === "object"
+      && !Array.isArray(question.draft_answers)
+      && question.draft_answers[prompt.id],
+    );
+    if (!hasServerForPrompt || (fallback.savedAtMs > 0 && (serverTs === 0 || fallback.savedAtMs > serverTs))) {
+      hydrated[prompt.id] = fallback.draft;
+    } else if (serverTs > 0 && fallback.savedAtMs <= serverTs) {
+      clearLocalDraftFallback(question.id, prompt.id);
     }
   }
-  return drafts;
+  return hydrated;
 }
 
 function formatShortProject(projectKey) {
@@ -2945,6 +4300,12 @@ export function NativeBottomPill({
     }
   });
   const [draftsByQuestionId, setDraftsByQuestionId] = useState(() => ({}));
+  const [mdrModeByPromptKey, setMdrModeByPromptKey] = useState(() => ({}));
+  const [mdrPendingByPromptKey, setMdrPendingByPromptKey] = useState(() => ({}));
+  const [mdrCommentInputByPromptKey, setMdrCommentInputByPromptKey] = useState(() => ({}));
+  const [mdrGeneralQuoteByPromptKey, setMdrGeneralQuoteByPromptKey] = useState(() => ({}));
+  const [mdrEditingCommentByPromptKey, setMdrEditingCommentByPromptKey] = useState(() => ({}));
+  const [mdrActiveCommentByPromptKey, setMdrActiveCommentByPromptKey] = useState(() => ({}));
   const [errorByQuestionId, setErrorByQuestionId] = useState(() => ({}));
   const [draftErrorByQuestionId, setDraftErrorByQuestionId] = useState(() => ({}));
   const [approvalReasonsById, setApprovalReasonsById] = useState(() => ({}));
@@ -2990,6 +4351,7 @@ export function NativeBottomPill({
       : `t3-pill-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
   );
   const lastLocalDraftSeqByPromptRef = useRef(new Map());
+  const persistPromptDraftRef = useRef(null);
   const draftsByQuestionIdRef = useRef(draftsByQuestionId);
   draftsByQuestionIdRef.current = draftsByQuestionId;
 
@@ -3103,6 +4465,44 @@ export function NativeBottomPill({
     const domFocusedPromptId = activeEl && activeTa && activeEl === activeTa
       ? (activeEl.getAttribute?.("data-t3-pill-prompt-id") ?? activeEl.dataset?.t3PillPromptId ?? null)
       : null;
+    const fallbackMapsByQuestion = new Map();
+    const toRehydrateFlush = [];
+    for (const question of questionsList) {
+      if (!question?.id || inFlightSubmitIdsRef.current.has(question.id)) continue;
+      const prompts = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
+      if (prompts.length === 0) continue;
+      const hasServerDraftMap = Boolean(
+        question.draft_answers
+        && typeof question.draft_answers === "object"
+        && !Array.isArray(question.draft_answers)
+        && Object.keys(question.draft_answers).length > 0,
+      );
+      const serverTs = parseServerDraftTimestampMs(question);
+      const fallbackByPrompt = new Map();
+      for (const prompt of prompts) {
+        if (!prompt || typeof prompt.id !== "string") continue;
+        const promptKey = `${question.id}:${prompt.id}`;
+        const fb = readLocalDraftFallback(question.id, prompt.id);
+        if (!fb) continue;
+        const hasServerForPrompt = hasServerDraftMap && Boolean(question.draft_answers[prompt.id]);
+        if (!hasServerForPrompt || (fb.savedAtMs > 0 && (serverTs === 0 || fb.savedAtMs > serverTs))) {
+          fallbackByPrompt.set(prompt.id, fb.draft);
+          const focused = activeFocusedPromptRef.current;
+          const isFocused = (focused && focused.questionId === question.id && focused.promptId === prompt.id)
+            || (domFocusedQuestionId === question.id && domFocusedPromptId === prompt.id);
+          const localSeq = lastLocalDraftSeqByPromptRef.current.get(promptKey) ?? 0;
+          const blockedByMinSeq = typeof minPromptSeq === "number" && localSeq > minPromptSeq;
+          if (!isFocused && !dirtyPromptsRef.current.has(promptKey) && !blockedByMinSeq) {
+            toRehydrateFlush.push({ question, prompt, draft: fb.draft });
+          }
+        } else if (serverTs > 0 && fb.savedAtMs <= serverTs) {
+          clearLocalDraftFallback(question.id, prompt.id);
+        }
+      }
+      if (fallbackByPrompt.size > 0) {
+        fallbackMapsByQuestion.set(question.id, fallbackByPrompt);
+      }
+    }
     setDraftsByQuestionId((prev) => {
       let next = null;
       for (const question of questionsList) {
@@ -3115,12 +4515,14 @@ export function NativeBottomPill({
           && !Array.isArray(question.draft_answers)
           && Object.keys(question.draft_answers).length > 0,
         );
+        const fallbackByPrompt = fallbackMapsByQuestion.get(question.id) ?? null;
+        const hasFallbackForQuestion = Boolean(fallbackByPrompt && fallbackByPrompt.size > 0);
         const hasLocalEntry = Object.prototype.hasOwnProperty.call(prev, question.id);
-        if (!hasServerDraftMap && !(forceClear && hasLocalEntry)) continue;
+        if (!hasServerDraftMap && !hasFallbackForQuestion && !(forceClear && hasLocalEntry)) continue;
 
         const hydrated = hydrateDraftsFromQuestion(question);
         const baseQDraft = prev[question.id] ?? createInitialDrafts(question);
-        let qChanged = !hasLocalEntry && hasServerDraftMap;
+        let qChanged = !hasLocalEntry && (hasServerDraftMap || hasFallbackForQuestion);
         let nextQDraft = qChanged ? { ...baseQDraft } : null;
 
         for (const prompt of prompts) {
@@ -3142,10 +4544,14 @@ export function NativeBottomPill({
               continue;
             }
           }
-          const incoming = hydrated[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
+          const hasFallback = Boolean(fallbackByPrompt?.has(prompt.id));
+          const incoming = hasFallback
+            ? fallbackByPrompt.get(prompt.id)
+            : (hydrated[prompt.id] ?? { selectedOptionIds: [], freeText: "" });
           const current = baseQDraft[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
           const changed = !sameStringArray(current.selectedOptionIds ?? [], incoming.selectedOptionIds ?? [])
-            || (current.freeText ?? "") !== (incoming.freeText ?? "");
+            || (current.freeText ?? "") !== (incoming.freeText ?? "")
+            || JSON.stringify(current.markdownReview ?? null) !== JSON.stringify(incoming.markdownReview ?? null);
           if (changed) {
             if (!nextQDraft) nextQDraft = { ...baseQDraft };
             nextQDraft[prompt.id] = incoming;
@@ -3163,6 +4569,11 @@ export function NativeBottomPill({
       }
       return prev;
     });
+    if (toRehydrateFlush.length > 0 && typeof persistPromptDraftRef.current === "function") {
+      for (const item of toRehydrateFlush) {
+        persistPromptDraftRef.current(item.question, item.prompt, item.draft);
+      }
+    }
   }, []);
 
   const utf8ByteLength = (str) => {
@@ -3209,14 +4620,34 @@ export function NativeBottomPill({
 
     const clientId = draftClientIdRef.current;
     const clientSeq = draftRequestSeqRef.current + 1;
+    const hasMarkdownReview = batchItems.some((item) => questionHasMarkdownReview(item.question) || promptHasMarkdownReview(item.prompt));
+    const maxDraftBytes = hasMarkdownReview ? MAX_ANSWERS_BYTES_MARKDOWN_REVIEW : MAX_ANSWERS_BYTES_DEFAULT;
+    for (const item of batchItems) {
+      const edited = batchPayload[item.promptId]?.markdown_review?.edited_content;
+      if (typeof edited !== "string") continue;
+      const maxContentBytes = typeof item?.prompt?.markdown_review?.max_content_bytes === "number"
+        && Number.isFinite(item.prompt.markdown_review.max_content_bytes)
+        && item.prompt.markdown_review.max_content_bytes > 0
+        ? Math.floor(item.prompt.markdown_review.max_content_bytes)
+        : MAX_MARKDOWN_REVIEW_CONTENT_BYTES;
+      const actualBytes = utf8ByteLength(edited);
+      if (actualBytes > maxContentBytes) {
+        setDraftErrorByQuestionId((prev) => ({
+          ...prev,
+          [questionId]: `Edited markdown exceeds the ${maxContentBytes.toLocaleString("en-US")}-byte limit (${actualBytes.toLocaleString("en-US")} bytes). Shorten the document before saving or submitting.`,
+        }));
+        return;
+      }
+    }
     const serializedSize = utf8ByteLength(JSON.stringify({
       draft_answers: batchPayload,
       merge: true,
       client_id: clientId,
       client_seq: clientSeq,
     }));
-    if (serializedSize > 32768) {
-      const limitMsg = "Draft is too large to save (32 KiB limit). Shorten your reply.";
+    if (serializedSize > maxDraftBytes) {
+      const limitLabel = hasMarkdownReview ? "192 KiB" : "32 KiB";
+      const limitMsg = `Draft is too large to save (${limitLabel} limit). Shorten your reply.`;
       setDraftErrorByQuestionId((prev) => ({
         ...prev,
         [questionId]: limitMsg,
@@ -3229,7 +4660,13 @@ export function NativeBottomPill({
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     entry.inFlightController = controller;
     entry.inFlightBatch = batchItems;
-    const useKeepalive = Boolean(entry.keepalive);
+    const useKeepalive = Boolean(entry.keepalive) && serializedSize <= FETCH_KEEPALIVE_MAX_BYTES;
+    if (entry.keepalive && serializedSize > FETCH_KEEPALIVE_MAX_BYTES) {
+      const savedAtMs = Date.now();
+      for (const item of batchItems) {
+        writeLocalDraftFallback(questionId, item.promptId, item.fallbackDraft, savedAtMs);
+      }
+    }
     entry.keepalive = false;
     Promise.resolve(client.saveQuestionDraft(questionId, batchPayload, {
       merge: true,
@@ -3245,6 +4682,7 @@ export function NativeBottomPill({
         // 409 Conflict: saveQuestionDraft resolves to null when the question is terminal.
         if (updatedQuestion === null) {
           terminalDraftQuestionIdsRef.current.add(questionId);
+          clearLocalDraftFallback(questionId);
           cancelDraftTimersForQuestion(questionId);
           return;
         }
@@ -3261,6 +4699,7 @@ export function NativeBottomPill({
             dirtyPromptsRef.current.delete(item.promptKey);
             lastLocalDraftSeqByPromptRef.current.set(item.promptKey, completionSeq);
             pendingDraftMetaByPromptRef.current.delete(item.promptKey);
+            clearLocalDraftFallback(questionId, item.promptId);
           }
         }
         if (updatedQuestion && typeof updatedQuestion === "object" && updatedQuestion.id === questionId) {
@@ -3402,6 +4841,7 @@ export function NativeBottomPill({
     });
     drainQuestionDraftQueue(question.id);
   }, [client, drainQuestionDraftQueue]);
+  persistPromptDraftRef.current = persistPromptDraft;
 
   const schedulePromptDraftSave = useCallback((question, prompt, promptDraft) => {
     if (!question?.id || !prompt?.id || inFlightSubmitIdsRef.current.has(question.id) || terminalDraftQuestionIdsRef.current.has(question.id)) return;
@@ -3488,7 +4928,7 @@ export function NativeBottomPill({
           items = new Map();
           batchItemsByQuestion.set(questionId, items);
         }
-        items.set(prompt.id, { promptId: prompt.id, promptKey, seq: latestSeq });
+        items.set(prompt.id, { promptId: prompt.id, promptKey, prompt, seq: latestSeq });
       };
       for (const [promptKey, timerId] of [...draftSaveTimersRef.current.entries()]) {
         clearTimeout(timerId);
@@ -3519,30 +4959,53 @@ export function NativeBottomPill({
       for (const [questionId, batchPayload] of payloadsByQuestion.entries()) {
         const clientId = draftClientIdRef.current;
         const clientSeq = draftRequestSeqRef.current + 1;
+        const batchItems = [...(batchItemsByQuestion.get(questionId)?.values() ?? [])];
+        const hasMarkdownReview = batchItems.some((item) => promptHasMarkdownReview(item?.prompt));
+        const maxDraftBytes = hasMarkdownReview ? MAX_ANSWERS_BYTES_MARKDOWN_REVIEW : MAX_ANSWERS_BYTES_DEFAULT;
+        const hasOversizeEditedContent = batchItems.some((item) => {
+          const edited = batchPayload[item.promptId]?.markdown_review?.edited_content;
+          if (typeof edited !== "string") return false;
+          const maxContentBytes = typeof item?.prompt?.markdown_review?.max_content_bytes === "number"
+            && Number.isFinite(item.prompt.markdown_review.max_content_bytes)
+            && item.prompt.markdown_review.max_content_bytes > 0
+            ? Math.floor(item.prompt.markdown_review.max_content_bytes)
+            : MAX_MARKDOWN_REVIEW_CONTENT_BYTES;
+          return utf8ByteLength(edited) > maxContentBytes;
+        });
+        if (hasOversizeEditedContent) continue;
         const serializedSize = utf8ByteLength(JSON.stringify({
           draft_answers: batchPayload,
           merge: true,
           client_id: clientId,
           client_seq: clientSeq,
         }));
-        if (serializedSize > 32768) continue;
+        if (serializedSize > maxDraftBytes) continue;
         draftRequestSeqRef.current = clientSeq;
-        const batchItems = [...(batchItemsByQuestion.get(questionId)?.values() ?? [])];
         const entry = draftSaveQueueByQuestionRef.current.get(questionId);
         if (entry?.inFlightController) {
           entry.inFlightController.abort();
           entry.inFlightController = null;
           entry.inFlightBatch = null;
         }
+        const canUseKeepalive = Boolean(keepalive) && serializedSize <= FETCH_KEEPALIVE_MAX_BYTES;
+        if (serializedSize > FETCH_KEEPALIVE_MAX_BYTES) {
+          const savedAtMs = Date.now();
+          for (const item of batchItems) {
+            const latestDraft = draftsByQuestionIdRef.current[questionId]?.[item.promptId]
+              ?? { selectedOptionIds: [], freeText: "" };
+            writeLocalDraftFallback(questionId, item.promptId, latestDraft, savedAtMs);
+          }
+        }
         Promise.resolve(client.saveQuestionDraft(questionId, batchPayload, {
           merge: true,
-          keepalive: Boolean(keepalive),
+          keepalive: canUseKeepalive,
           clientId,
           clientSeq,
         }))
           .then((updatedQuestion) => {
             if (updatedQuestion === null) {
               terminalDraftQuestionIdsRef.current.add(questionId);
+              clearLocalDraftFallback(questionId);
               cancelDraftTimersForQuestion(questionId);
               return;
             }
@@ -3559,6 +5022,7 @@ export function NativeBottomPill({
                 dirtyPromptsRef.current.delete(item.promptKey);
                 lastLocalDraftSeqByPromptRef.current.set(item.promptKey, completionSeq);
                 pendingDraftMetaByPromptRef.current.delete(item.promptKey);
+                clearLocalDraftFallback(questionId, item.promptId);
               }
             }
             if (updatedQuestion && typeof updatedQuestion === "object" && updatedQuestion.id === questionId) {
@@ -3605,6 +5069,11 @@ export function NativeBottomPill({
       }
     };
   }, [cancelDraftTimersForQuestion, client, drainQuestionDraftQueue, persistPromptDraft]);
+
+  useEffect(() => {
+    if (!Array.isArray(initialQuestions) || initialQuestions.length === 0) return;
+    mergeServerDraftsIntoState(initialQuestions, { forceClear: false });
+  }, []);
 
   const handleProjectIconError = useCallback((url) => {
     if (!url) return;
@@ -4443,7 +5912,7 @@ export function NativeBottomPill({
             rawQuestionsRef.current = nextList;
             setRawQuestions(nextList);
             setExpandedInputId((cur) => (cur === qId ? null : cur));
-            setDraftsByQuestionId((prev) => {
+      setDraftsByQuestionId((prev) => {
               if (!(qId in prev)) return prev;
               const next = { ...prev };
               delete next[qId];
@@ -4540,7 +6009,7 @@ export function NativeBottomPill({
           setRawQuestions(nextList);
           setExpandedInputId((cur) => (cur === event.questionId ? null : cur));
         }
-        setDraftsByQuestionId((prev) => {
+      setDraftsByQuestionId((prev) => {
           if (!(event.questionId in prev)) return prev;
           const next = { ...prev };
           delete next[event.questionId];
@@ -5418,6 +6887,41 @@ export function NativeBottomPill({
     schedulePromptDraftSave(question, prompt, nextPromptDraft);
   }, [schedulePromptDraftSave]);
 
+  const handleMarkdownReviewChange = useCallback((question, prompt, nextReviewValue, { immediate = false } = {}) => {
+    if (!question?.id || !prompt?.id || inFlightSubmitIdsRef.current.has(question.id)) return;
+    setErrorMessage(null);
+    setErrorByQuestionId((prev) => {
+      if (!(question.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[question.id];
+      return next;
+    });
+    const prevAll = draftsByQuestionIdRef.current;
+    const existing = prevAll[question.id] ?? createInitialDrafts(question);
+    const prevPromptDraft = existing[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
+    const nextPromptDraft = {
+      ...prevPromptDraft,
+      markdownReview: nextReviewValue,
+    };
+    const nextAll = {
+      ...prevAll,
+      [question.id]: {
+        ...existing,
+        [prompt.id]: nextPromptDraft,
+      },
+    };
+    draftsByQuestionIdRef.current = nextAll;
+    setDraftsByQuestionId(nextAll);
+    if (immediate) {
+      flushPromptDraftSave(question, prompt, nextPromptDraft);
+    } else {
+      schedulePromptDraftSave(question, prompt, nextPromptDraft);
+    }
+    if (!hasMarkdownReviewDraftContent(prompt, nextPromptDraft)) {
+      clearLocalDraftFallback(question.id, prompt.id);
+    }
+  }, [flushPromptDraftSave, schedulePromptDraftSave]);
+
   const handleOpenQuestionInRightPanel = useCallback((question, event) => {
     stopEvent(event);
     if (!question?.id) return;
@@ -5610,7 +7114,91 @@ export function NativeBottomPill({
     if (!question?.id || !client) return;
     if (inFlightSubmitIdsRef.current.has(question.id)) return;
 
-    const drafts = getDraftForQuestion(question);
+    const rawDrafts = getDraftForQuestion(question);
+    const promptsList = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
+    // Auto-commit any non-empty open inline comment draft or edit so Submit never discards user input.
+    let drafts = rawDrafts;
+    const committedMdrKeys = [];
+    const committedEditMdrKeys = [];
+    for (const prompt of promptsList) {
+      if (!promptHasMarkdownReview(prompt)) continue;
+      const spec = prompt.markdown_review;
+      if (spec.allow_comments === false) continue;
+      const mdrKey = `${question.id}:${prompt.id}`;
+      const pendingSel = mdrPendingByPromptKey[mdrKey] ?? null;
+      const pendingText = String(mdrCommentInputByPromptKey[mdrKey] ?? "").trim();
+      const editingItem = mdrEditingCommentByPromptKey[mdrKey] ?? null;
+      const editingText = editingItem ? String(editingItem.text ?? "").trim() : "";
+      if (!((pendingSel && pendingText) || (editingItem?.id && editingText))) continue;
+
+      const baseDraft = drafts[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
+      const baseReview = baseDraft.markdownReview ?? { comments: [] };
+      const hasEditedContent = typeof baseReview.editedContent === "string";
+      const currentText = hasEditedContent ? baseReview.editedContent : spec.content;
+      let nextComments = Array.isArray(baseReview.comments) ? [...baseReview.comments] : [];
+
+      if (editingItem?.id && editingText) {
+        const editChars = unicodeCharCount(editingText);
+        if (editChars > MAX_MARKDOWN_REVIEW_COMMENT_CHARS) {
+          setErrorByQuestionId((prev) => ({
+            ...prev,
+            [question.id]: `Comment exceeds the ${MAX_MARKDOWN_REVIEW_COMMENT_CHARS.toLocaleString("en-US")}-character limit (${editChars.toLocaleString("en-US")} characters). Shorten the comment before submitting.`,
+          }));
+          return;
+        }
+        nextComments = nextComments.map((c) => (
+          c.id === editingItem.id
+            ? { ...c, comment: editingText }
+            : c
+        ));
+        committedEditMdrKeys.push(mdrKey);
+      }
+
+      if (pendingSel && pendingText && nextComments.length < MAX_MARKDOWN_REVIEW_COMMENTS) {
+        const pendingChars = unicodeCharCount(pendingText);
+        if (pendingChars > MAX_MARKDOWN_REVIEW_COMMENT_CHARS) {
+          setErrorByQuestionId((prev) => ({
+            ...prev,
+            [question.id]: `Comment exceeds the ${MAX_MARKDOWN_REVIEW_COMMENT_CHARS.toLocaleString("en-US")}-character limit (${pendingChars.toLocaleString("en-US")} characters). Shorten the comment before submitting.`,
+          }));
+          return;
+        }
+        const isGeneral = pendingSel.mode === "general";
+        const generalQuoteVal = mdrGeneralQuoteByPromptKey[mdrKey] ?? "";
+        const quote = isGeneral
+          ? sliceUnicodeChars(String(generalQuoteVal).trim() || GENERAL_COMMENT_QUOTE, MAX_MARKDOWN_REVIEW_QUOTE_CHARS)
+          : sliceUnicodeChars(String(pendingSel.quote ?? ""), MAX_MARKDOWN_REVIEW_QUOTE_CHARS);
+        if (quote) {
+          const item = {
+            id: makeMarkdownReviewCommentId(),
+            quote,
+            comment: pendingText,
+          };
+          if (!isGeneral) {
+            if (pendingSel.prefix) item.prefix = pendingSel.prefix;
+            if (pendingSel.suffix) item.suffix = pendingSel.suffix;
+            if (typeof pendingSel.start_offset === "number") item.start_offset = pendingSel.start_offset;
+            if (typeof pendingSel.end_offset === "number") item.end_offset = pendingSel.end_offset;
+          }
+          nextComments = sanitizeMarkdownReviewCommentOffsets(
+            [...nextComments, item],
+            Math.max(spec.content.length, currentText.length),
+          );
+          committedMdrKeys.push(mdrKey);
+        }
+      }
+
+      drafts = {
+        ...drafts,
+        [prompt.id]: {
+          ...baseDraft,
+          markdownReview: {
+            ...(hasEditedContent ? { editedContent: baseReview.editedContent } : {}),
+            comments: nextComments,
+          },
+        },
+      };
+    }
     const qAttachments = attachmentsByQuestionId[question.id] ?? EMPTY_LIST;
     if (qAttachments.some((item) => item.status === "uploading")) {
       setErrorByQuestionId((prev) => ({ ...prev, [question.id]: "Wait for attachments to finish uploading." }));
@@ -5626,7 +7214,6 @@ export function NativeBottomPill({
       });
 
     const validation = validateQuestionDrafts(question, drafts);
-    const promptsList = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
     const attachmentSatisfiesFreeText = readyAttachments.length > 0
       && promptsList.length === 1
       && promptsList[0]?.allow_free_text !== false;
@@ -5655,6 +7242,7 @@ export function NativeBottomPill({
       // ONLY call Momento's answer endpoint; NEVER send a duplicate user chat message.
       pausedDrafts = pauseDraftTimersForQuestion(question.id);
       await client.answerQuestion(question.id, body);
+      clearLocalDraftFallback(question.id);
       cancelDraftTimersForQuestion(question.id);
       recordSettledQuestion(question.id);
       if (voiceTargetIdRef.current && voiceTargetIdRef.current.startsWith(`native-question:${question.id}:`)) {
@@ -5677,6 +7265,30 @@ export function NativeBottomPill({
         senderId: instanceIdRef.current,
       });
       setExpandedInputId((cur) => (cur === question.id ? null : cur));
+      if (committedMdrKeys.length > 0) {
+        setMdrPendingByPromptKey((prev) => {
+          const next = { ...prev };
+          for (const key of committedMdrKeys) delete next[key];
+          return next;
+        });
+        setMdrCommentInputByPromptKey((prev) => {
+          const next = { ...prev };
+          for (const key of committedMdrKeys) delete next[key];
+          return next;
+        });
+        setMdrGeneralQuoteByPromptKey((prev) => {
+          const next = { ...prev };
+          for (const key of committedMdrKeys) delete next[key];
+          return next;
+        });
+      }
+      if (committedEditMdrKeys.length > 0) {
+        setMdrEditingCommentByPromptKey((prev) => {
+          const next = { ...prev };
+          for (const key of committedEditMdrKeys) delete next[key];
+          return next;
+        });
+      }
       setDraftsByQuestionId((prev) => {
         const next = { ...prev };
         delete next[question.id];
@@ -5712,7 +7324,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, draftsByQuestionId, attachmentsByQuestionId, recordSettledQuestion, pauseDraftTimersForQuestion, cancelDraftTimersForQuestion, persistPromptDraft, effectiveVoiceDockStore, syncQuestionRemovalToAttention]);
+  }, [client, chatKey, threadId, widgetId, draftsByQuestionId, attachmentsByQuestionId, mdrPendingByPromptKey, mdrCommentInputByPromptKey, mdrGeneralQuoteByPromptKey, mdrEditingCommentByPromptKey, recordSettledQuestion, pauseDraftTimersForQuestion, cancelDraftTimersForQuestion, persistPromptDraft, effectiveVoiceDockStore, syncQuestionRemovalToAttention]);
 
   const handleDismissQuestion = useCallback(async (question, event) => {
     stopEvent(event);
@@ -5731,6 +7343,7 @@ export function NativeBottomPill({
     try {
       pausedDrafts = pauseDraftTimersForQuestion(question.id);
       await client.dismissQuestion(question.id);
+      clearLocalDraftFallback(question.id);
       cancelDraftTimersForQuestion(question.id);
       recordSettledQuestion(question.id);
       setDraftsByQuestionId((prev) => {
@@ -6143,24 +7756,71 @@ export function NativeBottomPill({
         const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
         const qProject = question.project ?? projectKey ?? null;
         const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
-        const validation = validateQuestionDrafts(question, qDrafts);
+        const effectiveQDrafts = { ...qDrafts };
+        let hasOverLimitMarkdownCommentAny = false;
+        let hasOverLimitMarkdownCommentCurrent = false;
+        for (const p of qPrompts) {
+          if (!promptHasMarkdownReview(p) || p.markdown_review.allow_comments === false) continue;
+          const mdrKey = `${question.id}:${p.id}`;
+          const pendingSel = mdrPendingByPromptKey[mdrKey] ?? null;
+          const pendingText = String(mdrCommentInputByPromptKey[mdrKey] ?? "").trim();
+          const editingItem = mdrEditingCommentByPromptKey[mdrKey] ?? null;
+          const editingText = editingItem ? String(editingItem.text ?? "").trim() : "";
+          const pendingOverLimit = Boolean(
+            pendingSel && pendingText && unicodeCharCount(pendingText) > MAX_MARKDOWN_REVIEW_COMMENT_CHARS,
+          );
+          const editOverLimit = Boolean(
+            editingItem?.id && editingText && unicodeCharCount(editingText) > MAX_MARKDOWN_REVIEW_COMMENT_CHARS,
+          );
+          if (pendingOverLimit || editOverLimit) {
+            hasOverLimitMarkdownCommentAny = true;
+            if (activePrompt && p.id === activePrompt.id) {
+              hasOverLimitMarkdownCommentCurrent = true;
+            }
+          }
+          if (!pendingSel || !pendingText || pendingOverLimit) continue;
+          const baseDraft = effectiveQDrafts[p.id] ?? { selectedOptionIds: [], freeText: "" };
+          const baseReview = baseDraft.markdownReview ?? { comments: [] };
+          const existingComments = Array.isArray(baseReview.comments) ? baseReview.comments : EMPTY_LIST;
+          if (existingComments.length >= MAX_MARKDOWN_REVIEW_COMMENTS) continue;
+          const isGeneral = pendingSel.mode === "general";
+          const generalQuoteVal = mdrGeneralQuoteByPromptKey[mdrKey] ?? "";
+          const quote = isGeneral
+            ? sliceUnicodeChars(String(generalQuoteVal).trim() || GENERAL_COMMENT_QUOTE, MAX_MARKDOWN_REVIEW_QUOTE_CHARS)
+            : sliceUnicodeChars(String(pendingSel.quote ?? ""), MAX_MARKDOWN_REVIEW_QUOTE_CHARS);
+          if (!quote) continue;
+          effectiveQDrafts[p.id] = {
+            ...baseDraft,
+            markdownReview: {
+              ...baseReview,
+              comments: [...existingComments, { id: "pending", quote, comment: pendingText }],
+            },
+          };
+        }
+        const effectivePromptDraft = activePrompt ? (effectiveQDrafts[activePrompt.id] ?? promptDraft) : promptDraft;
+        const validation = validateQuestionDrafts(question, effectiveQDrafts);
         const qAttachments = attachmentsByQuestionId[question.id] ?? EMPTY_LIST;
         const uploadingAttachments = qAttachments.some((a) => a.status === "uploading");
         const readyAttachmentsCount = qAttachments.filter((a) => a.status === "ready").length;
         const attachmentSatisfiesFreeText = readyAttachmentsCount > 0 && qPrompts.length === 1 && allowFreeText;
-        const canSubmit = validation.valid || attachmentSatisfiesFreeText;
-        const currentPromptValid = !activePrompt
+        const canSubmit = !hasOverLimitMarkdownCommentAny && (validation.valid || attachmentSatisfiesFreeText);
+        const currentPromptValid = !hasOverLimitMarkdownCommentCurrent && (
+          !activePrompt
           || activePrompt.required === false
           || (promptDraft.selectedOptionIds?.length ?? 0) > 0
-          || (allowFreeText && Boolean(promptDraft.freeText?.trim()))
-          || (allowFreeText && readyAttachmentsCount > 0);
+          || Boolean(promptDraft.freeText?.trim())
+          || hasMarkdownReviewDraftContent(activePrompt, effectivePromptDraft)
+          || (allowFreeText && readyAttachmentsCount > 0)
+        );
         const voiceTargetId = activePrompt ? `native-question:${question.id}:${activePrompt.id}` : null;
         const isMicListening = Boolean(voiceTargetId && voiceRecordingTargetId === voiceTargetId);
         const canOpenRightPanel = Boolean(qMomentoHref && (rightPanelAvailable || typeof onOpenRightPanel === "function"));
         const isDragActive = dragActiveQuestionId === question.id;
 
         const composerPlaceholder = options.length === 0
-          ? "Type a reply... (Shift+Enter for new line)"
+          ? (promptHasMarkdownReview(activePrompt)
+            ? "Overall review note... (Shift+Enter for new line)"
+            : "Type a reply... (Shift+Enter for new line)")
           : allowFreeText
             ? "Add a note or custom answer…"
             : "Optional note (sent with your selection)…";
@@ -6396,6 +8056,56 @@ export function NativeBottomPill({
                                 children: mediaNodes,
                               }, "pmedia")]
                               : [];
+                          })()
+                          : []),
+                        ...(promptHasMarkdownReview(activePrompt)
+                          ? (() => {
+                            const mdrKey = `${question.id}:${activePrompt.id}`;
+                            const clearQuestionSubmitError = () => {
+                              setErrorMessage(null);
+                              setErrorByQuestionId((prev) => {
+                                if (!(question.id in prev)) return prev;
+                                const next = { ...prev };
+                                delete next[question.id];
+                                return next;
+                              });
+                            };
+                            return [renderMarkdownReviewSection(jsx, {
+                              question,
+                              prompt: activePrompt,
+                              promptDraft,
+                              disabled: isSubmitting,
+                              momentoOrigin,
+                              resolveImageSrc: resolveQuestionImageSrc,
+                              onZoomImage: setLightbox,
+                              mode: mdrModeByPromptKey[mdrKey] ?? "review",
+                              setMode: (nextMode) => setMdrModeByPromptKey((prev) => ({ ...prev, [mdrKey]: nextMode })),
+                              pendingSelection: mdrPendingByPromptKey[mdrKey] ?? null,
+                              setPendingSelection: (nextSel) => {
+                                setMdrPendingByPromptKey((prev) => ({ ...prev, [mdrKey]: nextSel }));
+                                clearQuestionSubmitError();
+                              },
+                              commentInput: mdrCommentInputByPromptKey[mdrKey] ?? "",
+                              setCommentInput: (nextVal) => {
+                                setMdrCommentInputByPromptKey((prev) => ({ ...prev, [mdrKey]: nextVal }));
+                                if (unicodeCharCount(String(nextVal ?? "").trim()) <= MAX_MARKDOWN_REVIEW_COMMENT_CHARS) {
+                                  clearQuestionSubmitError();
+                                }
+                              },
+                              generalQuote: mdrGeneralQuoteByPromptKey[mdrKey] ?? "",
+                              setGeneralQuote: (nextVal) => setMdrGeneralQuoteByPromptKey((prev) => ({ ...prev, [mdrKey]: nextVal })),
+                              editingComment: mdrEditingCommentByPromptKey[mdrKey] ?? null,
+                              setEditingComment: (nextVal) => {
+                                setMdrEditingCommentByPromptKey((prev) => ({ ...prev, [mdrKey]: nextVal }));
+                                if (!nextVal || unicodeCharCount(String(nextVal.text ?? "").trim()) <= MAX_MARKDOWN_REVIEW_COMMENT_CHARS) {
+                                  clearQuestionSubmitError();
+                                }
+                              },
+                              activeCommentId: mdrActiveCommentByPromptKey[mdrKey] ?? null,
+                              setActiveCommentId: (nextVal) => setMdrActiveCommentByPromptKey((prev) => ({ ...prev, [mdrKey]: nextVal })),
+                              onReviewChange: handleMarkdownReviewChange,
+                              keyPrefix: `mdr-${activePrompt.id}`,
+                            })];
                           })()
                           : []),
                         ...(activePrompt.multi_select
