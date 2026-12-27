@@ -1095,7 +1095,7 @@ test("mo-8dwwz6 R1 #5: refresh race where older empty response arrives after new
   assert.equal(callCount, 1);
 
   // While Refresh #1 is still in flight, a new question badge arrives in attentionStore,
-  // triggering Refresh #2 (which will return [newQ]).
+  // queuing coalesced Refresh #2 (which will return [newQ] once Refresh #1 settles).
   attentionStore.applyMessage("feed:momento", {
     protocol: WIDGET_PROTOCOL,
     type: "t3:widget_attention",
@@ -1104,12 +1104,12 @@ test("mo-8dwwz6 R1 #5: refresh race where older empty response arrives after new
       { chatKey: "hq0:worker", project: "ThomasMcFarlane/t3-infinity", state: "needs_input", count: 1, label: "Freshly opened question" },
     ],
   });
-  assert.equal(callCount, 2, "attentionStore update triggers Refresh #2");
 
   // Older Refresh #1 resolves FIRST with empty []!
   resolveFirst([]);
   await new Promise((r) => setTimeout(r, 15));
 
+  assert.equal(callCount, 2, "attentionStore update triggers coalesced Refresh #2");
   assert.equal(
     attentionStore.getNeedsInputForChat("hq0:worker").length,
     1,
@@ -2272,7 +2272,7 @@ test("mo-8dwwz6 R4 #3: complete empty project refresh clears all pill counters i
 
   // Initial render has both question (1 needs you) and approval (1 needs approval) counters.
   const beforeTree = render();
-  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 needs you"), "starts with 1 question counter");
+  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 question"), "starts with 1 question counter");
   assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 needs approval"), "starts with 1 approval counter");
 
   // Trigger a complete empty project refresh while global list remains truncated.
@@ -2284,7 +2284,7 @@ test("mo-8dwwz6 R4 #3: complete empty project refresh clears all pill counters i
   assert.equal(attentionStore.getSnapshot().length, 0, "sidebar attention entries cleared");
   assert.equal(harness.readPending().length, 0, "sidebar pending rows cleared");
   assert.equal(
-    findOne(afterTree, (n) => String(n.props?.["aria-label"] ?? "").includes("needs you")),
+    findOne(afterTree, (n) => String(n.props?.["aria-label"] ?? "").includes("question")),
     null,
     "question pill counter cleared to 0",
   );
@@ -2563,7 +2563,7 @@ test("mo-8dwwz6 R5 #3: complete refresh returning only a question evicts stale a
   };
 
   const beforeTree = render();
-  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 needs you"), "starts with 1 question in pill");
+  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 question"), "starts with 1 question in pill");
   assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 needs approval"), "starts with 1 approval in pill");
 
   approvalRemoved = true;
@@ -2588,7 +2588,7 @@ test("mo-8dwwz6 R5 #3: complete refresh returning only a question evicts stale a
     "sidebar pending rows no longer include widget_approval",
   );
 
-  assert.ok(findOne(afterTree, (n) => n.props?.["aria-label"] === "1 needs you"), "pill still shows 1 question");
+  assert.ok(findOne(afterTree, (n) => n.props?.["aria-label"] === "1 question"), "pill still shows 1 question");
   assert.equal(
     findOne(afterTree, (n) => String(n.props?.["aria-label"] ?? "").includes("approval")),
     null,
@@ -2696,7 +2696,7 @@ test("mo-8dwwz6 R5 #4: sibling thread question never preserves a removed project
   };
 
   const beforeTree = render();
-  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 needs you"), "Worker A pill starts with 1 routed project-only question");
+  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 question"), "Worker A pill starts with 1 routed project-only question");
 
   projectOnlyRemoved = true;
   refreshCb?.();
@@ -2715,7 +2715,7 @@ test("mo-8dwwz6 R5 #4: sibling thread question never preserves a removed project
     "sibling Worker B badge remains intact",
   );
   assert.equal(
-    findOne(afterTree, (n) => String(n.props?.["aria-label"] ?? "").includes("needs you")),
+    findOne(afterTree, (n) => String(n.props?.["aria-label"] ?? "").includes("question")),
     null,
     "Worker A pill shows 0 questions in lockstep with sidebar",
   );
@@ -2816,7 +2816,7 @@ test("mo-8dwwz6 R5 #5: partial refresh evicts host_context.chat_key-only questio
   };
 
   const beforeTree = render();
-  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 needs you"), "pill starts with 1 host_context.chat_key question");
+  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 question"), "pill starts with 1 host_context.chat_key question");
 
   partialCleared = true;
   refreshCb?.();
@@ -2826,7 +2826,7 @@ test("mo-8dwwz6 R5 #5: partial refresh evicts host_context.chat_key-only questio
   assert.equal(attentionStore.getSnapshot().length, 0, "sidebar badge cleared on partial refresh with complete direct thread query");
   assert.equal(harness.readPending().length, 0, "sidebar pending rows cleared");
   assert.equal(
-    findOne(afterTree, (n) => String(n.props?.["aria-label"] ?? "").includes("needs you")),
+    findOne(afterTree, (n) => String(n.props?.["aria-label"] ?? "").includes("question")),
     null,
     "pill also evicts host_context.chat_key-only question on partial refresh (strict parity)",
   );
@@ -3009,7 +3009,7 @@ test("mo-8dwwz6 R6 #2: settled remote hq1 child rolled up to local hq0 orchestra
   });
   host.flush();
   assert.ok(
-    findOne(tree, (n) => n.props?.["aria-label"] === "1 needs you"),
+    findOne(tree, (n) => n.props?.["aria-label"] === "1 question"),
     "local hq0 orchestrator pill renders 1 question matching its sidebar badge (never empty pill)",
   );
   host.cleanup();
@@ -3093,7 +3093,7 @@ test("mo-8dwwz6 R6 #3: subject-only approval (approval.subject.thread) routes on
   });
   hostA.flush();
   assert.equal(
-    findOne(treeA, (n) => String(n.props?.["aria-label"] ?? "").includes("needs you") || String(n.props?.["aria-label"] ?? "").includes("approval")),
+    findOne(treeA, (n) => String(n.props?.["aria-label"] ?? "").includes("question") || String(n.props?.["aria-label"] ?? "").includes("approval")),
     null,
     "sibling worker A pill shows 0 approvals in lockstep with sidebar",
   );
@@ -3223,7 +3223,7 @@ test("mo-8dwwz6 R6 #4: partial refresh evicts thread_link-only question identica
   };
 
   const beforeTree = render();
-  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 needs you"), "pill starts with 1 thread_link-only question");
+  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 question"), "pill starts with 1 thread_link-only question");
 
   partialCleared = true;
   refreshCb?.();
@@ -3233,7 +3233,7 @@ test("mo-8dwwz6 R6 #4: partial refresh evicts thread_link-only question identica
   assert.equal(attentionStore.getSnapshot().length, 0, "sidebar badge cleared on partial refresh");
   assert.equal(harness.readPending().length, 0, "sidebar pending rows cleared");
   assert.equal(
-    findOne(afterTree, (n) => String(n.props?.["aria-label"] ?? "").includes("needs you")),
+    findOne(afterTree, (n) => String(n.props?.["aria-label"] ?? "").includes("question")),
     null,
     "pill also evicts thread_link-only question on partial refresh (strict parity)",
   );
@@ -3336,7 +3336,7 @@ test("mo-8dwwz6 R6 #5: project reconciliation clearing either env-scoped or envl
     };
 
     const beforeTree = render();
-    assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "2 needs you"), `${label}: pill starts with 2 questions`);
+    assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "2 questions"), `${label}: pill starts with 2 questions`);
 
     clearedOne = true;
     refreshCb?.();
@@ -3350,7 +3350,7 @@ test("mo-8dwwz6 R6 #5: project reconciliation clearing either env-scoped or envl
     assert.equal(afterPending.length, 1, `${label}: sidebar badge stays lit for surviving project question`);
     assert.equal(afterPending[0].count, 1, `${label}: sidebar badge count updates to 1`);
     assert.ok(
-      findOne(afterTree, (n) => n.props?.["aria-label"] === "1 needs you"),
+      findOne(afterTree, (n) => n.props?.["aria-label"] === "1 question"),
       `${label}: pill shows 1 surviving question in lockstep with sidebar`,
     );
     host.cleanup();
@@ -3644,7 +3644,7 @@ test("mo-8dwwz6 R7 #2: mixed-key cancellation evicts both pill item and sidebar 
   };
 
   const t0 = render();
-  assert.ok(findOne(t0, (n) => n.props?.["aria-label"] === "1 needs you"), "pill starts with 1 question");
+  assert.ok(findOne(t0, (n) => n.props?.["aria-label"] === "1 question"), "pill starts with 1 question");
 
   // Cancel qLocal via refresh on scoped hq0:worker-mix -> must evict bare threadId:"worker-mix" entry
   // from attentionStore while sparing foreign hq1:worker-mix.
@@ -3653,7 +3653,7 @@ test("mo-8dwwz6 R7 #2: mixed-key cancellation evicts both pill item and sidebar 
   await new Promise((r) => setTimeout(r, 30));
   const t1 = render();
   assert.equal(
-    findOne(t1, (n) => String(n.props?.["aria-label"] ?? "").includes("needs you")),
+    findOne(t1, (n) => String(n.props?.["aria-label"] ?? "").includes("question")),
     null,
     "pill clears cancelled mixed-key question",
   );

@@ -126,14 +126,14 @@ def main(argv=None):
         function trialPendingInputThreadKeys(requests) {
           return new Set(
             requests
-              .filter(item => item?.kind === "question" || item?.kind === "widget_attention" || item?.kind === "input")
+              .filter(item => item?.kind === "question" || item?.kind === "widget_attention" || item?.kind === "input" || ["link_request","feedback_request","handoff_request"].includes(item?.kind))
               .map(({ ref }) => lc(Nd(ref.environmentId, ref.threadId))),
           );
         }
         function trialOpenQuestionThreadKeys(requests) {
           return new Set(
             requests
-              .filter(item => !item?.synthetic && !String(item?.id ?? "").startsWith("shell-pending:") && (item?.kind === "widget_attention" || item?.kind === "question"))
+              .filter(item => !item?.synthetic && !String(item?.id ?? "").startsWith("shell-pending:") && (item?.kind === "widget_attention" || item?.kind === "widget_approval" || item?.kind === "question"))
               .map(({ ref }) => lc(Nd(ref.environmentId, ref.threadId))),
           );
         }
@@ -308,7 +308,7 @@ def main(argv=None):
         replace_once('onThreadClick:ea,onThreadActivate:Ii,onStartRename:Ji,',
                      'onThreadClick:(...x)=>{if(inTrialShelf!=="inbox"&&isMultiSelectMode()){x[0]?.preventDefault?.();toggleThreadSelected(i);return;}if(inTrialShelf==="pending"||inTrialShelf==="inbox"||trialAllPendingKeys.has(i))selectPendingThread(t);if(Yt){const ev=x[0];if(!ev||(!ev.metaKey&&!ev.ctrlKey&&!ev.shiftKey&&!ev.altKey)){Gi(t);return;}TJ.getState().remember(Ke);}return ea(...x);},'
                      'onThreadActivate:(...x)=>{if(inTrialShelf!=="inbox"&&isMultiSelectMode()){toggleThreadSelected(i);return;}if(inTrialShelf==="pending"||inTrialShelf==="inbox"||trialAllPendingKeys.has(i))selectPendingThread(t);if(Yt){Gi(t);return;}return Ii(...x);},'
-                     'onStartRename:(ref,_title)=>Ji(ref,t.title),')
+                     'onStartRename:(ref,_title)=>Ji(ref,t.trialRenameTitle??t.title),')
         replace_once('onSettle:ia,onActionSweepStart:Ka,onUnsettle:ma,onSnooze:Xo,onUnsnooze:ga,onUnpin:Xa,',
                      'onSettle:(...x)=>{if(hasOpenPendingQuestion(x[0]??t)){q.add(C_({type:`error`,title:`Cannot settle thread with open question`,description:`Answer or close the open question before settling this thread.`}));return;}notifySidebarUserAction();return ia(...x);},'
                      'onActionSweepStart:Ka,'
@@ -373,7 +373,7 @@ def main(argv=None):
             trialToggleSearchSec=id=>setTrialSearchCollapsed(prev=>{const next=new Set(prev);next.has(id)?next.delete(id):next.add(id);return next;}),
             trialAllPendingKeys=trialPendingThreadKeys(trialPending),
             trialPendingApprovalKeys=new Set(trialPending.filter(item=>item?.kind==="approval"||item?.kind==="widget_approval"||item?.kind==="secret_request").map(({ref})=>lc(Nd(ref.environmentId,ref.threadId)))),
-            trialPendingInputKeys=new Set(trialPending.filter(item=>item?.kind==="question"||item?.kind==="widget_attention"||item?.kind==="input").map(({ref})=>lc(Nd(ref.environmentId,ref.threadId)))),
+            trialPendingInputKeys=new Set(trialPending.filter(item=>item?.kind==="question"||item?.kind==="widget_attention"||item?.kind==="input"||["link_request","feedback_request","handoff_request"].includes(item?.kind)).map(({ref})=>lc(Nd(ref.environmentId,ref.threadId)))),
             hasDescendantKey=(node,keySet)=>{if(!node||!keySet||!Array.isArray(node.children))return!1;for(const c of node.children){if(keySet.has(c.key)||hasDescendantKey(c,keySet))return!0;}return!1;},
             trialThreadByKey=new Map([...trialAllThreads,...$t].map(e=>[RX(e),e])),
             trialPendingDisplayGroups=buildPendingDisplayGroups(
@@ -497,8 +497,9 @@ def main(argv=None):
                   if(Ph(thread,{now:er}))ga(ref);
                 }
               });
-              return ()=>{setNativeThreadDropHandler(null);setSidebarHoverFrozen(false);};
+              return ()=>setNativeThreadDropHandler(null);
             });
+            (0,Z.useEffect)(()=>()=>setSidebarHoverFrozen(false),[]);
             let Fs=(Zt||Yt)?''',
         )
         replace_once('},`draft-sessions`)];for(let e of mo)', '''},`draft-sessions`)];
@@ -519,7 +520,7 @@ def main(argv=None):
                 if(!parent)break;
                 root=parent;
               }
-              return root===thread?thread:{...thread,title:root.title+" / "+thread.title};
+              return root===thread?thread:{...thread,trialRenameTitle:thread.title,title:root.title+" / "+thread.title};
             };
             if(trialInboxThread&&trialInboxKey&&(!trialActiveMatchKeys||trialActiveMatchKeys.has(trialInboxKey))){
               if(trialSearchActive)trialSearchRenderedActive+=1;
@@ -677,14 +678,14 @@ def main(argv=None):
     function trialPendingInputThreadKeys(requests) {
       return new Set(
         requests
-          .filter(item => item?.kind === "question" || item?.kind === "widget_attention" || item?.kind === "input")
+          .filter(item => item?.kind === "question" || item?.kind === "widget_attention" || item?.kind === "input" || ["link_request","feedback_request","handoff_request"].includes(item?.kind))
           .map(({ ref }) => Hn(C(ref.environmentId, ref.threadId))),
       );
     }
     function trialOpenQuestionThreadKeys(requests) {
       return new Set(
         requests
-          .filter(item => !item?.synthetic && !String(item?.id ?? "").startsWith("shell-pending:") && (item?.kind === "widget_attention" || item?.kind === "question"))
+          .filter(item => !item?.synthetic && !String(item?.id ?? "").startsWith("shell-pending:") && (item?.kind === "widget_attention" || item?.kind === "widget_approval" || item?.kind === "question"))
           .map(({ ref }) => Hn(C(ref.environmentId, ref.threadId))),
       );
     }
@@ -846,7 +847,7 @@ def main(argv=None):
         replace_once('onThreadClick:ya,onThreadActivate:ta,onStartRename:pa,',
                      'onThreadClick:(...x)=>{if(inTrialShelf!=="inbox"&&isMultiSelectMode()){x[0]?.preventDefault?.();toggleThreadSelected(i);return;}if(inTrialShelf==="pending"||inTrialShelf==="inbox"||trialAllPendingKeys.has(i))selectPendingThread(t);if($t){const ev=x[0];if(!ev||(!ev.metaKey&&!ev.ctrlKey&&!ev.shiftKey&&!ev.altKey)){ua(t);return;}FU.getState().remember(Ze);}return ya(...x);},'
                      'onThreadActivate:(...x)=>{if(inTrialShelf!=="inbox"&&isMultiSelectMode()){toggleThreadSelected(i);return;}if(inTrialShelf==="pending"||inTrialShelf==="inbox"||trialAllPendingKeys.has(i))selectPendingThread(t);if($t){ua(t);return;}return ta(...x);},'
-                     'onStartRename:(ref,_title)=>pa(ref,t.title),')
+                     'onStartRename:(ref,_title)=>pa(ref,t.trialRenameTitle??t.title),')
         replace_once('onSettle:Sa,onActionSweepStart:so,onUnsettle:Aa,onSnooze:cs,onUnsnooze:Ma,onUnpin:fo,',
                      'onSettle:(...x)=>{if(hasOpenPendingQuestion(x[0]??t)){J.add(g1({type:`error`,title:`Cannot settle thread with open question`,description:`Answer or close the open question before settling this thread.`}));return;}notifySidebarUserAction();return Sa(...x);},'
                      'onActionSweepStart:so,'
@@ -906,7 +907,7 @@ def main(argv=None):
             trialToggleSearchSec=id=>setTrialSearchCollapsed(prev=>{const next=new Set(prev);next.has(id)?next.delete(id):next.add(id);return next;}),
             trialAllPendingKeys=trialPendingThreadKeys(trialPending),
             trialPendingApprovalKeys=new Set(trialPending.filter(item=>item?.kind==="approval"||item?.kind==="widget_approval"||item?.kind==="secret_request").map(({ref})=>Hn(C(ref.environmentId,ref.threadId)))),
-            trialPendingInputKeys=new Set(trialPending.filter(item=>item?.kind==="question"||item?.kind==="widget_attention"||item?.kind==="input").map(({ref})=>Hn(C(ref.environmentId,ref.threadId)))),
+            trialPendingInputKeys=new Set(trialPending.filter(item=>item?.kind==="question"||item?.kind==="widget_attention"||item?.kind==="input"||["link_request","feedback_request","handoff_request"].includes(item?.kind)).map(({ref})=>Hn(C(ref.environmentId,ref.threadId)))),
             hasDescendantKey=(node,keySet)=>{if(!node||!keySet||!Array.isArray(node.children))return!1;for(const c of node.children){if(keySet.has(c.key)||hasDescendantKey(c,keySet))return!0;}return!1;},
             trialThreadByKey=new Map([...trialAllThreads,...an].map(e=>[$Z(e),e])),
             trialPendingDisplayGroups=buildPendingDisplayGroups(
@@ -1020,8 +1021,14 @@ def main(argv=None):
                   if(qc(thread,{now:dr}))Ma(ref);
                 }
               });
-              return ()=>{setNativeThreadDropHandler(null);setSidebarHoverFrozen(false);};
+              return ()=>setNativeThreadDropHandler(null);
             });
+            (0,Z.useEffect)(()=>()=>setSidebarHoverFrozen(false),[]);
+            const trialSearchKey=Ri(et,s=>s.key);
+            (0,Z.useEffect)(()=>{
+              if(trialSearchActive&&trialSearchKey&&et.getState().scrollIntoView)
+                document.querySelector('[data-t3-search-highlighted="true"]')?.scrollIntoView({block:"nearest"});
+            },[trialSearchActive,trialSearchKey]);
             let Rs=!1&&$t?Ei.length>0?''',
         )
         replace_once(
@@ -1049,7 +1056,7 @@ def main(argv=None):
             if(!parent)break;
             root=parent;
           }
-          return root===thread?thread:{...thread,title:root.title+" / "+thread.title};
+          return root===thread?thread:{...thread,trialRenameTitle:thread.title,title:root.title+" / "+thread.title};
         };
         if(trialInboxThread&&trialInboxKey&&(!trialActiveMatchKeys||trialActiveMatchKeys.has(trialInboxKey))){
           if(trialSearchActive)trialSearchRenderedActive+=1;

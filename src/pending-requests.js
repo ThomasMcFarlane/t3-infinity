@@ -1356,7 +1356,7 @@ export function hasOpenPendingQuestion(refOrKey) {
   const isRealQuestion = (item) => (
     !item?.synthetic
     && !String(item?.id ?? "").startsWith("shell-pending:")
-    && (item.kind === "widget_attention" || item.kind === "question")
+    && (item.kind === "widget_attention" || item.kind === "widget_approval" || item.kind === "question")
   );
   if (typeof refOrKey === "object") {
     const envId = refOrKey.environmentId;

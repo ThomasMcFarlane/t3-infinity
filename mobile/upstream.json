@@ -1,0 +1,20 @@
+{
+  "repository": "https://github.com/pingdotgg/t3code.git",
+  "tag": "v0.1.19-nightly.20261227.6885",
+  "commit": "8f88ab7b7c497713360bb7b6cd888e9d49809b8a",
+  "sparse": [
+    ".github/actions",
+    "apps/mobile",
+    "apps/server/src/device",
+    "apps/web/public/.well-known",
+    "apps/web/src/components/files/office",
+    "third-party-licenses",
+    "assets",
+    "native/libghostty-vt",
+    "native/apple-speech",
+    "oxlint-plugin-t3code",
+    "packages",
+    "patches",
+    "scripts"
+  ]
+}

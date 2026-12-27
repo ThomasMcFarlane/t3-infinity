@@ -358,6 +358,7 @@ export function createVoiceDockStore({
   const controllerByChat = new Map();
   const chatKeyByOwner = new Map();
   const sessionTargetByChat = new Map();
+  const retryTargetByChat = new Map();
   const sessionPhaseByChat = new Map();
   const pendingRequestTargetByChat = new Map();
   let activeTarget = null;
@@ -630,6 +631,9 @@ export function createVoiceDockStore({
       Boolean(target?.isNative) && (!targetId || target.targetId === targetId)
     );
     if (!isBlur) {
+      for (const [key, target] of retryTargetByChat) {
+        if (matches(target)) retryTargetByChat.delete(key);
+      }
       for (const [sessionChatKey, bound] of sessionTargetByChat.entries()) {
         if (matches(bound)) {
           sessionTargetByChat.set(sessionChatKey, null);
@@ -776,10 +780,17 @@ export function createVoiceDockStore({
     });
   }
 
-  function beginVoiceSession(chatOrOwnerKey) {
+  function beginVoiceSession(chatOrOwnerKey, retryId = null) {
     const resolvedChatKey = resolveChatKey(chatOrOwnerKey);
     if (!resolvedChatKey) return false;
     let target = getActiveVoiceTarget();
+    const retry = retryTargetByChat.get(resolvedChatKey);
+    retryTargetByChat.delete(resolvedChatKey);
+    if (!target && retry && retry.targetId === retryId) {
+      setActiveVoiceTarget(retry);
+      target = getActiveVoiceTarget();
+      postVoiceStateToTarget(target, { phase: "transcribing", reason: "retry" });
+    }
     if (!target || !target.chatKey || target.chatKey !== resolvedChatKey) {
       const blurred = getGraceBlurredTarget(resolvedChatKey);
       if (blurred) {
@@ -873,6 +884,13 @@ export function createVoiceDockStore({
     const bound = sessionTargetByChat.get(resolvedChatKey);
     sessionTargetByChat.delete(resolvedChatKey);
     sessionPhaseByChat.delete(resolvedChatKey);
+    if (bound?.isNative && reason === "error" && errorCode === "transcription-failed") {
+      retryTargetByChat.set(resolvedChatKey, bound);
+    }
+    // Native question targets belong to one recording, unlike focused iframe
+    // editors. The next composer recording must start with a clean destination.
+    if (bound?.isNative && activeTarget?.isNative && bound.chatKey === activeTarget.chatKey
+        && bound.targetId === activeTarget.targetId) clearActiveVoiceTarget("completed");
     return postVoiceStateToTarget(bound, {
       phase,
       reason,
@@ -966,6 +984,27 @@ export function createVoiceDockStore({
     if (!controller) {
       return { handled: true, ok: false, error: "Voice controller unavailable for this chat" };
     }
+    const phase = typeof controller.getPhase === "function" ? controller.getPhase() : "idle";
+    if (action === "start" && phase !== "idle" && phase !== "error") {
+      return { handled: true, ok: false, error: "Wait for dictation to finish." };
+    }
+    const start = () => {
+      const target = getActiveVoiceTarget();
+      beginVoiceSession(resolvedChatKey);
+      pendingRequestTargetByChat.set(resolvedChatKey, { target, requestedAt: now() });
+      syncFocusGuard();
+      const result = controller.start?.();
+      // A different pane can own the global recorder. In that case upstream
+      // resolves start() without a phase change or an end notification.
+      if (result?.then) {
+        const reset = () => {
+          if (sessionTargetByChat.get(resolvedChatKey) === target && controller.getPhase?.() === "idle") {
+            endVoiceSession(resolvedChatKey, { phase: "idle", reason: "start-declined" });
+          }
+        };
+        result.then(reset, reset);
+      }
+    };
     const targetOk = setActiveVoiceTarget({
       targetId,
       label,
@@ -978,17 +1017,10 @@ export function createVoiceDockStore({
     if (!targetOk) {
       return { handled: true, ok: false, error: "Invalid native voice target" };
     }
-    const phase = typeof controller.getPhase === "function" ? controller.getPhase() : "idle";
     try {
       if (action === "start") {
         if (phase === "idle" || phase === "error") {
-          const requestedTarget = getActiveVoiceTarget();
-          beginVoiceSession(resolvedChatKey);
-          if (requestedTarget) {
-            pendingRequestTargetByChat.set(resolvedChatKey, { target: requestedTarget, requestedAt: now() });
-            syncFocusGuard();
-          }
-          void controller.start?.();
+          start();
         }
       } else if (action === "stop") {
         if (phase === "recording") {
@@ -1002,13 +1034,7 @@ export function createVoiceDockStore({
         } else if (phase === "preparing") {
           controller.cancel?.();
         } else if (phase === "idle" || phase === "error") {
-          const requestedTarget = getActiveVoiceTarget();
-          beginVoiceSession(resolvedChatKey);
-          if (requestedTarget) {
-            pendingRequestTargetByChat.set(resolvedChatKey, { target: requestedTarget, requestedAt: now() });
-            syncFocusGuard();
-          }
-          void controller.start?.();
+          start();
         }
       }
       return { handled: true, ok: true, action, targetId };
@@ -1266,6 +1292,7 @@ export function createVoiceDockStore({
     inlineVoiceFrames.clear();
     controllerByChat.clear();
     chatKeyByOwner.clear();
+    retryTargetByChat.clear();
     sessionTargetByChat.clear();
     sessionPhaseByChat.clear();
     pendingRequestTargetByChat.clear();
@@ -1321,8 +1348,21 @@ export function getVoiceDockStore() {
   return sharedVoiceDockStore;
 }
 
-export function beginActiveVoiceSession(chatOrOwnerKey) {
-  return getVoiceDockStore().beginVoiceSession(chatOrOwnerKey);
+export function beginActiveVoiceSession(chatOrOwnerKey, controller = null) {
+  const store = getVoiceDockStore();
+  const bound = store.beginVoiceSession(chatOrOwnerKey,
+    controller?.retryRecording ? controller.pillDestination : null);
+  if (controller) {
+    const target = bound ? store.getActiveVoiceTarget() : null;
+    // Only retry an owned recording in the same native question or composer.
+    const destination = target?.isNative ? target.targetId : bound ? Symbol() : null;
+    if (controller.retryRecording && (controller.pillDestination ?? null) !== destination) {
+      controller.retryRecording = null;
+      controller.deleteOwnedRecordings();
+    }
+    controller.pillDestination = destination;
+  }
+  return bound;
 }
 
 export function notifyActiveVoiceSessionState(chatOrOwnerKey, options = {}) {

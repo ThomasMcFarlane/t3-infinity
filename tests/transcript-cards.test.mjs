@@ -86,6 +86,19 @@ function makeFakeDoc() {
       dispatch(type, event = {}) {
         for (const fn of listeners.get(type) ?? []) fn(event);
       },
+      remove() {
+        if (!el.parentNode?.children) return;
+        const idx = el.parentNode.children.indexOf(el);
+        if (idx >= 0) el.parentNode.children.splice(idx, 1);
+        el.parentNode = null;
+      },
+      contains(target) {
+        if (target === el) return true;
+        return children.some((c) => c.contains?.(target));
+      },
+      click() {
+        el.dispatch("click", { preventDefault() {}, stopPropagation() {} });
+      },
       scrollIntoView(opts) {
         el._scrolledIntoView = opts;
       },
@@ -1672,4 +1685,621 @@ test("mo-ehbysv R6: collapsing to a requirement within baseline CSS paddingBotto
   stopHighlight();
   assert.equal(scrollContainer.style.paddingBottom, "");
   assert.equal(scrollContainer.getAttribute("data-t3-highlight-clearance"), null);
+});
+
+test("mo-io70lm: nested question payloads keep the complete ID, title and terminal decision", () => {
+  const card = detectTranscriptCard(JSON.stringify({
+    question: { id: "moq-qa-region-1", title: "Which region?", status: "answered" },
+  }), { toolName: "ask_user_question" });
+  assert.equal(card.id, "moq-qa-region-1");
+  assert.equal(card.title, "Which region?");
+  assert.equal(card.status, "Answered");
+});
+
+test("mo-io70lm R1: reusing a DOM row for a different question updates identity and click target on the first pass", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  // 1. Non-button <pre> row enhanced for question 1.
+  const pre = doc.createElement("pre");
+  pre.setAttribute("data-tool-result", "true");
+  pre.setAttribute("data-tool-name", "ask_user_question");
+  pre.textContent = JSON.stringify({
+    question: { id: "moq-reuse-1", title: "First question?", status: "open" },
+  });
+  root.appendChild(pre);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  let cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-reuse-1");
+
+  // React reuses the exact same <pre> node for question 2.
+  pre.textContent = JSON.stringify({
+    question: { id: "moq-reuse-2", title: "Second question?", status: "open" },
+  });
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1, "old card host is retired and replaced on the first pass");
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-reuse-2");
+  cards[0].click();
+  assert.equal(opened.at(-1)?.id, "moq-reuse-2", "click opens the new question, never the previous one");
+
+  // 2. Button row keeps identical summary text while React changes its explicit ID attribute.
+  const btn = doc.createElement("button");
+  btn.setAttribute("data-tool-name", "ask_user_question");
+  btn.setAttribute("data-question-id", "moq-btn-1");
+  btn.textContent = "ask_user_question";
+  root.appendChild(btn);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  let btnCard = root.querySelectorAll("[data-t3-transcript-card]").find((el) => el.getAttribute("data-t3-card-id") === "moq-btn-1");
+  assert.ok(btnCard, "initial button card mounted for moq-btn-1");
+
+  btn.setAttribute("data-question-id", "moq-btn-2");
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  assert.equal(
+    root.querySelectorAll("[data-t3-transcript-card]").some((el) => el.getAttribute("data-t3-card-id") === "moq-btn-1"),
+    false,
+    "stale moq-btn-1 card must be retired immediately",
+  );
+  btnCard = root.querySelectorAll("[data-t3-transcript-card]").find((el) => el.getAttribute("data-t3-card-id") === "moq-btn-2");
+  assert.ok(btnCard, "new moq-btn-2 card mounted on the first pass");
+  btnCard.click();
+  assert.equal(opened.at(-1)?.id, "moq-btn-2", "click opens moq-btn-2, never moq-btn-1");
+});
+
+test("mo-io70lm R2: retiring a card on a reused row restores raw visibility for ordinary output", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 1. Raw <pre> row initially renders an interactive question payload and is collapsed.
+  const pre = doc.createElement("pre");
+  pre.setAttribute("data-tool-result", "true");
+  pre.setAttribute("data-tool-name", "ask_user_question");
+  pre.textContent = JSON.stringify({
+    question: { id: "moq-retire-vis-1", title: "Deploy now?", status: "open" },
+  });
+  root.appendChild(pre);
+
+  enhanceTranscriptContainer(root, { doc });
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 1);
+  assert.equal(pre.hidden, true, "raw JSON node is hidden while interactive card is mounted");
+  assert.equal(pre.getAttribute("data-t3-card-raw-hidden"), "true");
+
+  // 2. React reuses the exact same <pre> row for ordinary non-interactive tool output.
+  pre.setAttribute("data-tool-name", "read_file");
+  pre.textContent = "Ordinary file contents that must remain visible.";
+  enhanceTranscriptContainer(root, { doc });
+
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0, "interactive card host is retired");
+  assert.equal(pre.hidden, false, "reused row must not remain hidden after card retirement");
+  assert.equal(pre.getAttribute("data-t3-card-raw-hidden"), null, "data-t3-card-raw-hidden must be cleared");
+  assert.equal(pre.getAttribute("data-t3-card-enhanced"), null, "data-t3-card-enhanced must be cleared");
+});
+
+test("mo-io70lm R3-2: changing a bound payload under an unchanged header retires the old question and keeps ordinary output visible", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  const row = doc.createElement("div");
+  row.setAttribute("data-timeline-row-id", "row-bound-1");
+  const headerBtn = doc.createElement("button");
+  headerBtn.setAttribute("aria-expanded", "true");
+  headerBtn.setAttribute("data-tool-name", "ask_user_question");
+  headerBtn.textContent = "ask_user_question";
+  const pre = doc.createElement("pre");
+  pre.setAttribute("data-tool-result", "true");
+  pre.setAttribute("data-tool-name", "ask_user_question");
+  pre.textContent = JSON.stringify({
+    question: { id: "moq-bound-1", title: "Old bound question?", status: "open" },
+  });
+  row.appendChild(headerBtn);
+  row.appendChild(pre);
+  root.appendChild(row);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  let cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-bound-1");
+  assert.equal(pre.hidden, true, "bound raw payload is hidden initially");
+
+  // React replaces the bound payload with a different question while header text stays unchanged.
+  pre.textContent = JSON.stringify({
+    question: { id: "moq-bound-2", title: "New bound question?", status: "open" },
+  });
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-bound-2");
+  cards[0].click();
+  assert.equal(opened.at(-1)?.id, "moq-bound-2", "click opens the updated bound question");
+
+  // React replaces the bound payload with ordinary non-interactive output while header text stays unchanged.
+  pre.setAttribute("data-tool-name", "read_file");
+  pre.textContent = "Ordinary replacement output that must stay visible.";
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  assert.equal(
+    root.querySelectorAll("[data-t3-card-id='moq-bound-2']").length,
+    0,
+    "old bound question card must be retired",
+  );
+  assert.equal(pre.hidden, false, "ordinary replacement output must be visible");
+  assert.equal(pre.getAttribute("data-t3-card-raw-hidden"), null, "raw-hidden attr must be cleared");
+});
+
+test("mo-io70lm R3-3: retiring a card preserves original host-hidden state on raw nodes", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // Host originally hid this <pre> before enhancement.
+  const pre = doc.createElement("pre");
+  pre.setAttribute("data-tool-result", "true");
+  pre.setAttribute("data-tool-name", "ask_user_question");
+  pre.hidden = true;
+  pre.setAttribute("hidden", "");
+  pre.textContent = JSON.stringify({
+    question: { id: "moq-host-hidden-1", title: "Hidden source?", status: "open" },
+  });
+  root.appendChild(pre);
+
+  enhanceTranscriptContainer(root, { doc });
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 1);
+  assert.equal(pre.hidden, true);
+  assert.equal(pre.getAttribute("data-t3-card-raw-hidden"), "true");
+
+  // Reuse as ordinary output: card retires, but host-hidden state MUST be preserved.
+  pre.setAttribute("data-tool-name", "read_file");
+  pre.textContent = "Host-hidden ordinary output.";
+  enhanceTranscriptContainer(root, { doc });
+
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
+  assert.equal(pre.hidden, true, "must not unhide a row that the host originally hid");
+  assert.equal(pre.getAttribute("hidden"), "", "must restore original hidden attribute");
+  assert.equal(pre.getAttribute("data-t3-card-raw-hidden"), null, "must clear our own marker attr");
+});
+
+test("mo-io70lm R3-4: startTranscriptCardObserver observes identity-only attribute changes", async () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+  let observedOptions = null;
+  let observerCb = null;
+
+  class AttrFakeMO {
+    constructor(cb) {
+      observerCb = cb;
+    }
+    observe(_target, options) {
+      observedOptions = options;
+    }
+    disconnect() {}
+  }
+
+  const btn = doc.createElement("button");
+  btn.setAttribute("data-tool-name", "ask_user_question");
+  btn.setAttribute("data-question-id", "moq-attr-1");
+  btn.textContent = "ask_user_question";
+  root.appendChild(btn);
+
+  const stop = startTranscriptCardObserver({
+    root,
+    doc,
+    onOpenItem: (item) => opened.push(item),
+    MutationObserverImpl: AttrFakeMO,
+  });
+
+  assert.equal(observedOptions?.attributes, true, "observer must watch attribute mutations");
+  assert.ok(observedOptions?.attributeFilter?.includes("data-question-id"));
+  assert.ok(observedOptions?.attributeFilter?.includes("data-approval-id"));
+  assert.ok(observedOptions?.attributeFilter?.includes("data-request-id"));
+  assert.ok(observedOptions?.attributeFilter?.includes("data-tool-name"));
+
+  // Mutate only data-question-id (no childList or characterData change).
+  btn.setAttribute("data-question-id", "moq-attr-2");
+  observerCb([{ type: "attributes", target: btn, attributeName: "data-question-id" }]);
+  await new Promise((r) => queueMicrotask(r));
+
+  const cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-attr-2");
+  cards[0].click();
+  assert.equal(opened.at(-1)?.id, "moq-attr-2", "click must target the updated identity");
+
+  stop();
+});
+
+test("mo-io70lm R4-1: replacing a bound payload node under an unchanged header retires moq-old-1 and mounts a single card for moq-new-2", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  const row = doc.createElement("div");
+  row.setAttribute("data-timeline-row-id", "row-replace-bound");
+  const headerBtn = doc.createElement("button");
+  headerBtn.setAttribute("aria-expanded", "true");
+  headerBtn.setAttribute("data-tool-name", "ask_user_question");
+  headerBtn.textContent = "ask_user_question";
+  const preOld = doc.createElement("pre");
+  preOld.setAttribute("data-tool-result", "true");
+  preOld.setAttribute("data-tool-name", "ask_user_question");
+  preOld.textContent = JSON.stringify({
+    question: { id: "moq-old-1", title: "Old question?", status: "open" },
+  });
+  row.appendChild(headerBtn);
+  row.appendChild(preOld);
+  root.appendChild(row);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  let cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-old-1");
+  const staleCard = cards[0];
+
+  // Replace the bound payload DOM node completely under the unchanged header.
+  preOld.remove();
+  preOld.isConnected = false;
+  const preNew = doc.createElement("pre");
+  preNew.setAttribute("data-tool-result", "true");
+  preNew.setAttribute("data-tool-name", "ask_user_question");
+  preNew.textContent = JSON.stringify({
+    question: { id: "moq-new-2", title: "New question?", status: "open" },
+  });
+  row.appendChild(preNew);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1, "must retire moq-old-1 and mount exactly one card for moq-new-2");
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-new-2");
+  assert.equal(root.querySelectorAll("[data-t3-card-id='moq-old-1']").length, 0);
+
+  cards[0].click();
+  assert.equal(opened.at(-1)?.id, "moq-new-2", "clicking the fresh card must open moq-new-2");
+
+  // Even if a click handler fires on the retired stale card, it must never open moq-old-1.
+  staleCard.click();
+  assert.equal(
+    opened.some((item) => item?.id === "moq-old-1"),
+    false,
+    "retired stale card must never dispatch moq-old-1",
+  );
+  assert.equal(opened.at(-1)?.id, "moq-new-2", "retired stale card redirects to the live moq-new-2 card");
+});
+
+test("mo-io70lm R4-2: React-only __reactProps$/__reactFiber$ identity change updates card display and click target", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  const row = doc.createElement("div");
+  row.setAttribute("data-timeline-row-id", "row-react-only");
+  const btn = doc.createElement("button");
+  btn.setAttribute("aria-expanded", "false");
+  btn.textContent = "momento__ask_user_question · Confirm action";
+  btn.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: JSON.stringify({ question_id: "moq-old-1", title: "Confirm action", status: "open" }),
+    },
+  };
+  btn.__reactFiber$test = {
+    memoizedProps: btn.__reactProps$test,
+    return: null,
+  };
+  row.appendChild(btn);
+  root.appendChild(row);
+
+  class InertFakeMO {
+    observe() {}
+    disconnect() {}
+  }
+
+  const stop = startTranscriptCardObserver({
+    root,
+    doc,
+    onOpenItem: (item) => opened.push(item),
+    MutationObserverImpl: InertFakeMO,
+  });
+
+  let cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-old-1");
+  const oldCard = cards[0];
+
+  // Mutate ONLY React props/fiber (no DOM attribute, childList, or text mutation).
+  btn.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: JSON.stringify({ question_id: "moq-new-2", title: "Confirm action", status: "open" }),
+    },
+  };
+  btn.__reactFiber$test = {
+    memoizedProps: btn.__reactProps$test,
+    return: null,
+  };
+
+  // Clicking the old card directly (even before any MutationObserver fires) must
+  // reconcile the React-only change, retire moq-old-1, mount moq-new-2, and open moq-new-2.
+  oldCard.click();
+  cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1, "must keep exactly one card after React-only identity update");
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-new-2", "displayed card id must update to moq-new-2");
+  assert.equal(opened.at(-1)?.id, "moq-new-2", "click must open moq-new-2, never moq-old-1");
+
+  // Also verify capture-phase root interaction (pointerdown/focusin/click) reconciles React-only fiber updates.
+  btn.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: JSON.stringify({ question_id: "moq-new-3", title: "Confirm action", status: "open" }),
+    },
+  };
+  btn.__reactFiber$test = {
+    memoizedProps: btn.__reactProps$test,
+    return: null,
+  };
+  root.dispatch("pointerdown", {});
+  cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-new-3", "pointerdown capture must retire stale card before click");
+  cards[0].click();
+  assert.equal(opened.at(-1)?.id, "moq-new-3");
+
+  stop();
+});
+
+test("mo-io70lm R5-1: pointerdown and focusin on a card with React-only identity change keep the card attached so the FIRST click opens moq-new-2", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  const row = doc.createElement("div");
+  row.setAttribute("data-timeline-row-id", "row-r5-pointer");
+  const btn = doc.createElement("button");
+  btn.setAttribute("aria-expanded", "false");
+  btn.textContent = "momento__ask_user_question · Confirm action";
+  btn.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: JSON.stringify({ question_id: "moq-old-1", title: "Confirm action", status: "open" }),
+    },
+  };
+  btn.__reactFiber$test = {
+    memoizedProps: btn.__reactProps$test,
+    return: null,
+  };
+  row.appendChild(btn);
+  root.appendChild(row);
+
+  class InertFakeMO {
+    observe() {}
+    disconnect() {}
+  }
+
+  const stop = startTranscriptCardObserver({
+    root,
+    doc,
+    onOpenItem: (item) => opened.push(item),
+    MutationObserverImpl: InertFakeMO,
+  });
+
+  const oldCard = root.querySelector("[data-t3-transcript-card]");
+  assert.ok(oldCard);
+  assert.equal(oldCard.getAttribute("data-t3-card-id"), "moq-old-1");
+
+  // Mutate ONLY React fiber/props.
+  btn.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: JSON.stringify({ question_id: "moq-new-2", title: "Confirm action", status: "open" }),
+    },
+  };
+  btn.__reactFiber$test = {
+    memoizedProps: btn.__reactProps$test,
+    return: null,
+  };
+
+  // Simulate real pointer interaction sequence: pointerdown -> focusin -> capture click -> card click.
+  root.dispatch("pointerdown", { target: oldCard });
+  assert.equal(root.contains(oldCard), true, "pointerdown on card must NOT detach it before mouseup/click");
+  root.dispatch("focusin", { target: oldCard });
+  assert.equal(root.contains(oldCard), true, "focusin on card must NOT detach it and drop keyboard focus");
+  root.dispatch("click", { target: oldCard });
+  assert.equal(root.contains(oldCard), true, "capture-phase click on card must NOT detach it before bubble click");
+  oldCard.click();
+
+  assert.equal(opened.length, 1, "first pointer click must dispatch exactly once");
+  assert.equal(opened[0]?.id, "moq-new-2", "first click must open moq-new-2");
+  const currentCards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(currentCards.length, 1);
+  assert.equal(currentCards[0].getAttribute("data-t3-card-id"), "moq-new-2");
+
+  stop();
+});
+
+test("mo-io70lm R5-3: status-only change from Open to Approved updates badge and marks card non-openable", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // Case A: React fiber status-only change (same id and text).
+  const rowA = doc.createElement("div");
+  rowA.setAttribute("data-timeline-row-id", "row-r5-status-fiber");
+  const btnA = doc.createElement("button");
+  btnA.setAttribute("aria-expanded", "false");
+  btnA.setAttribute("data-tool-name", "approval_request");
+  btnA.textContent = "approval_request · Deploy production";
+  btnA.__reactProps$test = {
+    toolCall: {
+      name: "approval_request",
+      output: JSON.stringify({ approval_id: "moa-status-1", title: "Deploy production", status: "open" }),
+    },
+  };
+  btnA.__reactFiber$test = { memoizedProps: btnA.__reactProps$test, return: null };
+  rowA.appendChild(btnA);
+  root.appendChild(rowA);
+
+  enhanceTranscriptContainer(root, { doc });
+  let cardA = rowA.querySelector("[data-t3-transcript-card]");
+  assert.equal(cardA.getAttribute("data-t3-card-status"), "Open");
+
+  btnA.__reactProps$test = {
+    toolCall: {
+      name: "approval_request",
+      output: JSON.stringify({ approval_id: "moa-status-1", title: "Deploy production", status: "approved" }),
+    },
+  };
+  btnA.__reactFiber$test = { memoizedProps: btnA.__reactProps$test, return: null };
+
+  enhanceTranscriptContainer(root, { doc });
+  cardA = rowA.querySelector("[data-t3-transcript-card]");
+  assert.equal(cardA.getAttribute("data-t3-card-status"), "Approved");
+  assert.equal(cardA.getAttribute("data-t3-card-openable"), "false");
+  assert.equal(cardA.querySelector("[data-t3-card-status-badge]").textContent, "Approved");
+
+  // Case B: liveState status-only change on an unchanged-key card marks it non-openable.
+  const cardB = root.querySelector("[data-t3-transcript-card]");
+  enhanceTranscriptContainer(root, {
+    doc,
+    liveState: { resolvedStatuses: new Map([["moa-status-1", "Declined"]]) },
+  });
+  assert.equal(cardB.getAttribute("data-t3-card-status"), "Declined");
+  assert.equal(cardB.getAttribute("data-t3-card-openable"), "false");
+
+  // Case C: Bound payload node data-decision attribute change updates status badge.
+  const rowC = doc.createElement("div");
+  rowC.setAttribute("data-timeline-row-id", "row-r5-status-attr");
+  const headerC = doc.createElement("button");
+  headerC.setAttribute("aria-expanded", "true");
+  headerC.setAttribute("data-tool-name", "approval_request");
+  headerC.textContent = "approval_request";
+  const preC = doc.createElement("pre");
+  preC.setAttribute("data-tool-result", "true");
+  preC.setAttribute("data-approval-id", "moa-attr-2");
+  preC.setAttribute("data-decision", "open");
+  preC.textContent = JSON.stringify({ approval_id: "moa-attr-2", title: "Scale cluster" });
+  rowC.appendChild(headerC);
+  rowC.appendChild(preC);
+  root.appendChild(rowC);
+
+  enhanceTranscriptContainer(root, { doc });
+  let cardC = rowC.querySelector("[data-t3-transcript-card]");
+  assert.equal(cardC.getAttribute("data-t3-card-status"), "Open");
+
+  preC.setAttribute("data-decision", "approved");
+  enhanceTranscriptContainer(root, { doc });
+  cardC = rowC.querySelector("[data-t3-transcript-card]");
+  assert.equal(cardC.getAttribute("data-t3-card-status"), "Approved");
+  assert.equal(cardC.getAttribute("data-t3-card-openable"), "false");
+  assert.equal(cardC.querySelector("[data-t3-card-status-badge]").textContent, "Approved");
+});
+
+test("mo-io70lm R5-4: ordinary output under an unchanged question header retires card and restores raw visibility without mounting ID-less Open card", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const row = doc.createElement("div");
+  row.setAttribute("data-timeline-row-id", "row-r5-ordinary");
+  const headerBtn = doc.createElement("button");
+  headerBtn.setAttribute("aria-expanded", "true");
+  headerBtn.setAttribute("data-tool-name", "ask_user_question");
+  headerBtn.textContent = "ask_user_question";
+  const preOld = doc.createElement("pre");
+  preOld.setAttribute("data-tool-result", "true");
+  preOld.setAttribute("data-tool-name", "ask_user_question");
+  preOld.textContent = JSON.stringify({
+    question: { id: "moq-old-1", title: "Old question?", status: "open" },
+  });
+  row.appendChild(headerBtn);
+  row.appendChild(preOld);
+  root.appendChild(row);
+
+  enhanceTranscriptContainer(root, { doc });
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 1);
+  assert.equal(preOld.getAttribute("data-t3-card-raw-hidden"), "true");
+  assert.equal(preOld.hidden, true);
+
+  // Replace the bound payload with ordinary non-card output under the unchanged header.
+  preOld.remove();
+  preOld.isConnected = false;
+  const preOrdinary = doc.createElement("pre");
+  preOrdinary.setAttribute("data-tool-result", "true");
+  preOrdinary.textContent = JSON.stringify({ result: "ok", count: 3 });
+  row.appendChild(preOrdinary);
+
+  enhanceTranscriptContainer(root, { doc });
+  assert.equal(
+    root.querySelectorAll("[data-t3-transcript-card]").length,
+    0,
+    "must NOT mount an actionable ID-less Open card when bound payload is replaced by ordinary output",
+  );
+  assert.equal(preOld.getAttribute("data-t3-card-raw-hidden"), null);
+  assert.equal(preOld.hidden, false);
+  assert.equal(Boolean(preOrdinary.hidden), false);
+  assert.equal(preOrdinary.getAttribute("data-t3-card-raw-hidden"), null);
+});
+
+test("mo-io70lm R6: terminal cards (Approved/Declined/Answered) never dispatch open payloads on click or React-only transition", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  // Case 1: Card mounted directly as Approved must not dispatch on click.
+  const rowA = doc.createElement("div");
+  const preA = doc.createElement("pre");
+  preA.setAttribute("data-tool-result", "true");
+  preA.setAttribute("data-tool-name", "request_approval");
+  preA.textContent = JSON.stringify({ approval_id: "moa-term-1", title: "Deploy prod", status: "approved" });
+  rowA.appendChild(preA);
+  root.appendChild(rowA);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (p) => opened.push(p) });
+  const cardA = rowA.querySelector("[data-t3-transcript-card]");
+  assert.equal(cardA.getAttribute("data-t3-card-status"), "Approved");
+  assert.equal(cardA.getAttribute("data-t3-card-openable"), "false");
+  cardA.click();
+  assert.equal(opened.length, 0, "directly-mounted Approved card must not dispatch on click");
+
+  // Case 2: Card updated via updateTranscriptCardStatus to Approved must not dispatch on click.
+  const rowB = doc.createElement("div");
+  const preB = doc.createElement("pre");
+  preB.setAttribute("data-tool-result", "true");
+  preB.setAttribute("data-tool-name", "request_approval");
+  preB.textContent = JSON.stringify({ approval_id: "moa-term-2", title: "Scale nodes", status: "pending" });
+  rowB.appendChild(preB);
+  root.appendChild(rowB);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (p) => opened.push(p) });
+  const cardB = rowB.querySelector("[data-t3-transcript-card]");
+  assert.equal(cardB.getAttribute("data-t3-card-status"), "Open");
+  updateTranscriptCardStatus(cardB, "Approved");
+  assert.equal(cardB.getAttribute("data-t3-card-openable"), "false");
+  cardB.click();
+  assert.equal(opened.length, 0, "status-updated Approved card must not dispatch on click");
+
+  // Case 3: Card transitioning from Open -> Approved via React-only fiber change must not dispatch on first click.
+  const rowC = doc.createElement("div");
+  const preC = doc.createElement("pre");
+  preC.setAttribute("data-tool-result", "true");
+  preC.setAttribute("data-tool-name", "request_approval");
+  preC.__reactProps$r6 = {
+    toolName: "request_approval",
+    result: { approval_id: "moa-term-3", title: "Rotate secret", status: "pending" },
+  };
+  preC.textContent = "approval";
+  rowC.appendChild(preC);
+  root.appendChild(rowC);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (p) => opened.push(p) });
+  const cardC = rowC.querySelector("[data-t3-transcript-card]");
+  assert.equal(cardC.getAttribute("data-t3-card-status"), "Open");
+  preC.__reactProps$r6 = {
+    toolName: "request_approval",
+    result: { approval_id: "moa-term-3", title: "Rotate secret", status: "approved" },
+  };
+  cardC.click();
+  assert.equal(opened.length, 0, "React-only transition to Approved must not dispatch on click");
+  const updatedCardC = rowC.querySelector("[data-t3-transcript-card]");
+  assert.equal(updatedCardC.getAttribute("data-t3-card-status"), "Approved");
+  assert.equal(updatedCardC.getAttribute("data-t3-card-openable"), "false");
 });
