@@ -3013,7 +3013,7 @@ test("configured widgetProtocol: true panel loaded from globals stays masked unt
   }
 });
 
-test("warm deep-link navigation on widgetProtocol: true panel stays masked until t3:widget_ready or timeout (mo-ra0rim)", () => {
+test("warm deep-link navigation distinguishes cold vs ready widgetProtocol: true panels (mo-ra0rim)", () => {
   const timers = createFakeTimerScheduler();
   const origWindow = globalThis.window;
   const panel = {
@@ -3023,7 +3023,7 @@ test("warm deep-link navigation on widgetProtocol: true panel stays masked until
     widgetProtocol: true,
     deepLinkOrigins: ["https://widgets.example.com"],
   };
-  const chatKey = "hq0:t-r4-warm-nav";
+  const chatKey = "hq0:t-r5-warm-nav";
   const harness = createStatefulFrameHarness(panel, { chatKey });
   let unregister = () => {};
   try {
@@ -3031,12 +3031,38 @@ test("warm deep-link navigation on widgetProtocol: true panel stays masked until
     timers.install();
     unregister = registerRightPanelOpener(chatKey, () => true);
 
+    // 1. Cold widget + warm deep-link before first t3:widget_ready stays masked until t3:widget_ready.
     const t0 = harness.render();
     const posted = [];
     const fakeIframeWin = { postMessage(msg, target) { posted.push({ msg, target }); } };
     t0.props.children.props.ref({ contentWindow: fakeIframeWin });
     t0.props.children.props.onLoad();
 
+    assert.equal(
+      openRightPanelDeepLink({
+        chatKey,
+        href: "https://widgets.example.com/questions/mo-ra0rim-cold",
+        panels: [panel],
+      }),
+      true,
+    );
+    assert.ok(posted.some((item) => item.msg?.type === "t3:widget_navigate"));
+
+    const maskedAt180Cold = harness.render();
+    timers.advanceBy(180);
+    const coldAfter180 = harness.render();
+    assert.equal(maskedAt180Cold.props["data-t3-right-panel-loading"], "true");
+    assert.equal(coldAfter180.props["data-t3-right-panel-loading"], "true");
+    assert.match(coldAfter180.props.children.props.className, /\bis-loading\b/);
+    assert.equal(coldAfter180.props["data-t3-right-panel-timeout"], undefined);
+
+    timers.advanceBy(2000);
+    const coldAfter2180 = harness.render();
+    assert.equal(coldAfter2180.props["data-t3-right-panel-loading"], "true");
+    assert.match(coldAfter2180.props.children.props.className, /\bis-loading\b/);
+    assert.equal(coldAfter2180.props["data-t3-right-panel-timeout"], undefined);
+
+    // Once the first t3:widget_ready arrives, the widget reveals cleanly after the 120ms settle window.
     harness.fakeWindow.dispatchMessage({
       origin: "https://widgets.example.com",
       source: fakeIframeWin,
@@ -3047,42 +3073,72 @@ test("warm deep-link navigation on widgetProtocol: true panel stays masked until
     assert.equal(revealed.props["data-t3-right-panel-loading"], undefined);
     assert.equal(revealed.props.children.props.className, "t3-right-panel-frame");
 
-    // Warm deep-link navigation must re-mask and stay masked past 180ms/2000ms until t3:widget_ready.
-    const opened = openRightPanelDeepLink({
-      chatKey,
-      href: "https://widgets.example.com/questions/mo-ra0rim",
-      panels: [panel],
-    });
-    assert.equal(opened, true);
-    assert.ok(posted.some((item) => item.msg?.type === "t3:widget_navigate"));
-
-    const maskedImmediately = harness.render();
-    assert.equal(maskedImmediately.props["data-t3-right-panel-loading"], "true");
-    assert.match(maskedImmediately.props.children.props.className, /\bis-loading\b/);
+    // 2. Already-ready widget + warm deep-link (no second t3:widget_ready) unmasks promptly at 180ms.
+    assert.equal(
+      openRightPanelDeepLink({
+        chatKey,
+        href: "https://widgets.example.com/questions/mo-ra0rim-warm",
+        panels: [panel],
+      }),
+      true,
+    );
+    const maskedImmediatelyWarm = harness.render();
+    assert.equal(maskedImmediatelyWarm.props["data-t3-right-panel-loading"], "true");
+    assert.match(maskedImmediatelyWarm.props.children.props.className, /\bis-loading\b/);
 
     timers.advanceBy(180);
-    const maskedAt180 = harness.render();
-    assert.equal(maskedAt180.props["data-t3-right-panel-loading"], "true");
-    assert.match(maskedAt180.props.children.props.className, /\bis-loading\b/);
-    assert.equal(maskedAt180.props["data-t3-right-panel-timeout"], undefined);
+    const revealedWarm = harness.render();
+    assert.equal(revealedWarm.props["data-t3-right-panel-loading"], undefined);
+    assert.equal(revealedWarm.props["data-t3-right-panel-timeout"], undefined);
+    assert.equal(revealedWarm.props.children.props.className, "t3-right-panel-frame");
+  } finally {
+    unregister();
+    harness.cleanup();
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+});
 
-    timers.advanceBy(2000);
-    const stillMasked = harness.render();
-    assert.equal(stillMasked.props["data-t3-right-panel-loading"], "true");
-    assert.match(stillMasked.props.children.props.className, /\bis-loading\b/);
-    assert.equal(stillMasked.props["data-t3-right-panel-timeout"], undefined);
+test("retry after timeout on a second deep-link reloads the second question URL (mo-ra0rim)", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+  const panel = {
+    id: "custom-widget",
+    title: "Custom Widget",
+    url: "https://widgets.example.com/embed/panel",
+    widgetProtocol: true,
+    deepLinkOrigins: ["https://widgets.example.com"],
+  };
+  const chatKey = "hq0:t-r5-retry-url";
+  const harness = createStatefulFrameHarness(panel, { chatKey });
+  let unregister = () => {};
+  try {
+    globalThis.window = harness.fakeWindow;
+    timers.install();
+    unregister = registerRightPanelOpener(chatKey, () => true);
 
-    harness.fakeWindow.dispatchMessage({
-      origin: "https://widgets.example.com",
-      source: fakeIframeWin,
-      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_ready", widgetId: "custom-widget" },
-    });
-    timers.advanceBy(120);
-    const revealedAfterWarmNav = harness.render();
-    assert.equal(revealedAfterWarmNav.props["data-t3-right-panel-loading"], undefined);
-    assert.equal(revealedAfterWarmNav.props.children.props.className, "t3-right-panel-frame");
+    // Mount with initial deep-link for question 1.
+    assert.equal(
+      openRightPanelDeepLink({
+        chatKey,
+        href: "https://widgets.example.com/questions/mo-ra0rim-1",
+        panels: [panel],
+      }),
+      true,
+    );
+    const t0 = harness.render();
+    const initialSrc = t0.props.children.props.src;
+    assert.equal(
+      new URL(initialSrc).searchParams.get("deep_link"),
+      "/questions/mo-ra0rim-1",
+    );
 
-    // If t3:widget_ready never arrives after warm nav, the safety timeout shows fallback while keeping iframe masked.
+    const posted = [];
+    const fakeIframeWin = { postMessage(msg, target) { posted.push({ msg, target }); } };
+    t0.props.children.props.ref({ contentWindow: fakeIframeWin });
+    t0.props.children.props.onLoad();
+
+    // Before t3:widget_ready, a warm deep-link arrives for question 2.
     assert.equal(
       openRightPanelDeepLink({
         chatKey,
@@ -3091,10 +3147,33 @@ test("warm deep-link navigation on widgetProtocol: true panel stays masked until
       }),
       true,
     );
+    assert.ok(
+      posted.some((item) => item.msg?.type === "t3:widget_navigate" && item.msg?.path === "/questions/mo-ra0rim-2"),
+      "expected warm t3:widget_navigate for question 2",
+    );
+
+    // Cold widget never emits t3:widget_ready and times out.
     timers.advanceBy(WIDGET_BOOTSTRAP_TIMEOUT_MS);
     const timedOut = harness.render();
     assert.equal(timedOut.props["data-t3-right-panel-timeout"], "timeout");
     assert.match(timedOut.props.children[0].props.className, /\bis-loading\b/);
+
+    // Click Retry: iframe must remount with question 2's deep_link, not question 1's.
+    const overlay = timedOut.props.children[1];
+    const actionsNode = overlay.props.children.props.children[2];
+    const retryBtn = actionsNode?.props?.children;
+    assert.ok(retryBtn?.type === "button" && typeof retryBtn.props.onClick === "function", "expected Retry button");
+    retryBtn.props.onClick();
+
+    const retried = harness.render();
+    const retriedIframe = Array.isArray(retried.props.children) ? retried.props.children[0] : retried.props.children;
+    assert.equal(retried.props["data-t3-right-panel-timeout"], undefined);
+    assert.equal(retried.props["data-t3-right-panel-loading"], "true");
+    assert.equal(
+      new URL(retriedIframe.props.src).searchParams.get("deep_link"),
+      "/questions/mo-ra0rim-2",
+    );
+    assert.notEqual(retriedIframe.props.key, t0.props.children.props.key);
   } finally {
     unregister();
     harness.cleanup();

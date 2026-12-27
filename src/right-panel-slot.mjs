@@ -474,7 +474,7 @@ export function openRightPanelDeepLink({
     pendingRightPanelDeepLinks.delete(key);
     if (typeof frameEntry.notifyNavigateStart === "function") {
       try {
-        frameEntry.notifyNavigateStart();
+        frameEntry.notifyNavigateStart(match);
       } catch {
         // Best-effort loading shield before warm navigation.
       }
@@ -1071,6 +1071,8 @@ export function RightPanelSurfaceFrame({
   const mountUrlRef = React.useRef(new Map());
   const activeOriginRef = React.useRef(null);
   const frameLoadedRef = React.useRef(false);
+  const widgetReadyRef = React.useRef(false);
+  const lastWidgetDeepLinkRef = React.useRef(null);
   const isDirectMode = activePanel?.navigationMode === "direct";
   const isWidgetProtocolPanel = isWidgetProtocolRightPanel(activePanel, null);
   const currentFrameKey = activePanel ? panelFrameKey(chatKey, activePanel.id) : null;
@@ -1142,11 +1144,29 @@ export function RightPanelSurfaceFrame({
   const retryWidgetFrame = typeof React.useCallback === "function"
     ? React.useCallback(() => {
       frameLoadedRef.current = false;
+      widgetReadyRef.current = false;
+      const lastNav = lastWidgetDeepLinkRef.current;
+      if (
+        activePanel
+        && currentFrameKey
+        && lastNav
+        && lastNav.frameKey === currentFrameKey
+        && lastNav.origin === activeOriginRef.current
+      ) {
+        const cacheKey = `${activePanel.id}\0${activePanel.url}`;
+        mountUrlRef.current.delete(cacheKey);
+        pendingRightPanelDeepLinks.set(currentFrameKey, {
+          path: lastNav.path,
+          url: lastNav.url,
+          origin: lastNav.origin,
+          appliedToSrc: false,
+        });
+      }
       setFrameBootstrapTimedOut(false);
       setFrameLoadError(false);
       setFrameBootstrapping(true);
       setWidgetReloadNonce((n) => n + 1);
-    }, [])
+    }, [activePanel?.id, activePanel?.url, currentFrameKey])
     : () => {};
   const [directNavState, setDirectNavState] = typeof React.useState === "function"
     ? React.useState(null)
@@ -1246,7 +1266,7 @@ export function RightPanelSurfaceFrame({
       url: mountUrlRef.current.get(cacheKey),
       origin: parsed.origin,
     };
-  }, [activePanel?.id, activePanel?.url, isDirectMode, activeDirectUrl, chatKey]);
+  }, [activePanel?.id, activePanel?.url, isDirectMode, activeDirectUrl, chatKey, widgetReloadNonce]);
 
   activeOriginRef.current = resolvedPanel?.origin ?? null;
 
@@ -1269,11 +1289,24 @@ export function RightPanelSurfaceFrame({
       getOrigin: () => activeOriginRef.current,
       isLoaded: () => frameLoadedRef.current,
       notifyNavigateStart: !isDirectMode
-        ? () => {
+        ? (navTarget = null) => {
+          if (navTarget && typeof navTarget.path === "string" && navTarget.origin === activeOriginRef.current) {
+            lastWidgetDeepLinkRef.current = {
+              frameKey: key,
+              path: navTarget.path,
+              url: navTarget.url,
+              origin: navTarget.origin,
+            };
+          }
           // Shield warm widget navigation (e.g. Momento panel switching deep link)
           // against a transient frame-0 unavailable flash while the embed fetches
           // the newly navigated question details.
-          if (isWidgetProtocolPanel) {
+          // Before the first t3:widget_ready (cold boot), keep the mask active until
+          // t3:widget_ready (or the 15s safety timeout). Once t3:widget_ready has
+          // already been received for this mounted iframe, cached widgets render the
+          // next question without emitting a second t3:widget_ready, so clear the
+          // brief transition mask after the short settle window.
+          if (isWidgetProtocolPanel && !widgetReadyRef.current) {
             startFrameBootstrap(WIDGET_BOOTSTRAP_TIMEOUT_MS, { timeoutAsError: true });
             return;
           }
@@ -1317,6 +1350,10 @@ export function RightPanelSurfaceFrame({
       }
       pendingRightPanelDeepLinks.delete(key);
       frameLoadedRef.current = false;
+      widgetReadyRef.current = false;
+      if (lastWidgetDeepLinkRef.current?.frameKey === key) {
+        lastWidgetDeepLinkRef.current = null;
+      }
     };
   }, [chatKey, activePanel?.id, isDirectMode, isWidgetProtocolPanel]);
 
@@ -1341,6 +1378,7 @@ export function RightPanelSurfaceFrame({
         chatKey,
         getContext: () => currentContext,
         onReady: () => {
+          widgetReadyRef.current = true;
           // Give the embedded panel one settle window (~120ms) after t3:widget_ready
           // so its initial deep-link fetch transitions out of frame-0 render before
           // revealing the iframe.
@@ -1584,6 +1622,12 @@ export function RightPanelSurfaceFrame({
               if (!pending.appliedToSrc && pending.origin === activeOriginRef.current) {
                 const navPayload = buildWidgetNavigateMessage({ path: pending.path, url: pending.url });
                 if (navPayload) {
+                  lastWidgetDeepLinkRef.current = {
+                    frameKey: key,
+                    path: pending.path,
+                    url: pending.url,
+                    origin: pending.origin,
+                  };
                   postToPanel(frame.contentWindow, activeOriginRef.current, navPayload);
                 }
               }
