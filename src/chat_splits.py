@@ -997,6 +997,8 @@ def apply_splits(dist: Path, write_changed) -> None:
         "t3-composer-bridge.mjs",
         "widget-attention.mjs",
         "voice-dock.mjs",
+        "status-view-renderer.mjs",
+        "status-view-renderer.css",
     ):
         shutil.copyfile(Path(__file__).with_name(name), assets / name)
     index = dist / "index.html"
@@ -1013,5 +1015,6 @@ def apply_splits(dist: Path, write_changed) -> None:
         '    <link rel="stylesheet" href="/assets/system-event-rows.css">\n'
         '    <link rel="stylesheet" href="/assets/runtime-versions.css">\n'
         '    <link rel="stylesheet" href="/assets/environments-drawer.css">\n'
+        '    <link rel="stylesheet" href="/assets/status-view-renderer.css">\n'
         '  </head>',
     ))

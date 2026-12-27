@@ -1,4 +1,5 @@
 import { installMomentoBridge } from "./momento-bridge.mjs";
+import { installStatusViewObserver } from "./status-view-renderer.mjs";
 import { getSharedComposerBridge, installComposerBridge, setHostOpenThreadHandler } from "./t3-composer-bridge.mjs";
 import {
   AttentionFeedHost,
@@ -964,12 +965,16 @@ export function createSplitWorkspace({
         handleTopLevelComposer: false,
         openThread,
       });
+      const disposeStatusViews = installStatusViewObserver({
+        onOpenThread: (threadLink) => openThread(threadLink),
+      });
       return () => {
         warmEmbedRegistry?.syncPanes?.([]);
         feedRegistry.stop();
         disposeOpenThread();
         disposeComposer();
         disposeMomento();
+        disposeStatusViews();
       };
     }, []);
 
