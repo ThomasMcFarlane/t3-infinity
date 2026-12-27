@@ -188,11 +188,11 @@ test("buildSplitThreadKey and dispatchOpenThreadSplit emit t3-split-add-chat", (
   assert.equal(dispatchOpenThreadSplit({ environmentId: "env-1", threadId: "thr-2" }, "left", win), true);
   assert.equal(win.dispatched.length, 1);
   assert.equal(win.dispatched[0].type, SPLIT_ADD_CHAT_EVENT);
-  assert.deepEqual(win.dispatched[0].detail, { key: "env-1:thr-2", zone: "left" });
+  assert.deepEqual(win.dispatched[0].detail, { key: "env-1:thr-2", zone: "left", allowFromModal: true });
 
   // Invalid zone falls back cleanly to right
   assert.equal(dispatchOpenThreadSplit({ environmentId: "env-1", threadId: "thr-2" }, "diagonal", win), true);
-  assert.deepEqual(win.dispatched[1].detail, { key: "env-1:thr-2", zone: "right" });
+  assert.deepEqual(win.dispatched[1].detail, { key: "env-1:thr-2", zone: "right", allowFromModal: true });
 
   assert.equal(dispatchOpenThreadSplit(null, "top", win), false);
   assert.equal(getSplitMenuOptionId("t1", "bottom"), "t3-toast-split-t1-bottom");

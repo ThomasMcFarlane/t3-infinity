@@ -355,7 +355,7 @@ export function dispatchOpenThreadSplit(
     return false;
   }
   targetWindow.dispatchEvent(new CustomEvent(SPLIT_ADD_CHAT_EVENT, {
-    detail: { key, zone: validZone },
+    detail: { key, zone: validZone, allowFromModal: true },
   }));
   return true;
 }
@@ -873,7 +873,7 @@ export function ToastDurationSettingsRow({ React, jsx, jsxs }) {
                 jsx("option", { key: preset.id, value: preset.id, children: preset.label }),
               ),
               jsx("option", { value: "custom", children: "Custom" }),
-              jsx("option", { value: "permanent", children: "Permanent (until manually closed)" }),
+              jsx("option", { value: "permanent", children: "Permanent" }),
             ],
           }),
           activeSelect === "custom"
