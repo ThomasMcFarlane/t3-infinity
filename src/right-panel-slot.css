@@ -3,6 +3,7 @@
  */
 
 .t3-right-panel-surface {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
@@ -18,6 +19,21 @@
   box-sizing: border-box;
 }
 
+.t3-right-panel-surface[data-t3-right-panel-loading="true"]::after {
+  content: "Loading\2026";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  font-size: 13px;
+  color: var(--muted-foreground, rgba(160, 164, 174, 0.9));
+  background: var(--background, transparent);
+  pointer-events: none;
+}
+
 .t3-right-panel-frame {
   display: block;
   flex: 1 1 auto;
@@ -31,6 +47,14 @@
   color-scheme: inherit;
   overflow-x: clip;
   overflow-y: auto;
+  opacity: 1;
+  transition: opacity 110ms ease-out;
+}
+
+.t3-right-panel-frame.is-loading {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .t3-right-panel-empty {
@@ -46,6 +70,18 @@
   align-items: center;
   justify-content: center;
   padding: 24px;
+}
+
+.t3-right-panel-timeout-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--background, transparent);
+  box-sizing: border-box;
 }
 
 .t3-right-panel-error-card {

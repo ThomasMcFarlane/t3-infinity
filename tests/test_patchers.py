@@ -1356,7 +1356,7 @@ class PatcherTests(unittest.TestCase):
         )
         patched_main = chat_splits.patch_main(sample_main)
         self.assertIn(
-            'case`workflow-run`:return!1;case`custom-panel`:n.openCustomPanel(r,{id:i.panelId,title:i.title});break;default:n.open(r,i.kind)',
+            'case`workflow-run`:return!1;case`custom-panel`:n.openCustomPanel(r,{id:i.panelId,title:i.title,...(typeof i.iconUrl==`string`&&i.iconUrl?{iconUrl:i.iconUrl}:{}),...(typeof i.url==`string`&&i.url?{url:i.url}:{}),...(i.navigationMode===`direct`||i.navigationMode===`widget`?{navigationMode:i.navigationMode}:{})});break;default:n.open(r,i.kind)',
             patched_main,
         )
         self.assertIn('findSplitFocusPane(document)', patched_main)
@@ -1387,6 +1387,7 @@ class PatcherTests(unittest.TestCase):
         self.assertIn('`custom-panel`', patched_store)
         self.assertIn('openCustomPanel:(t,n)=>', patched_store)
         self.assertIn('if(e.kind===`custom-panel`){', patched_store)
+        self.assertIn('navigationMode', patched_store)
         self.assertIn('iconUrl', patched_store)
         self.assertIn(
             'import {beginActiveVoiceSession,endActiveVoiceSession,hasActiveVoiceSessionTarget,notifyActiveVoiceSessionState,routeActiveVoiceTranscript,updateActiveVoiceActivity} from "./voice-dock.mjs";',
@@ -1936,12 +1937,57 @@ store.reset();
                 ("system-event-rows.css", "system-event-rows.css"),
             ],
         )
-        self.assertEqual(len(bundles), 1)
+        self.assertEqual(len(bundles), 2)
         bundle_name, replacements, prefix = bundles[0]
         self.assertEqual(bundle_name, "ReadOnlyThreadTimeline")
         self.assertIn("renderSystemEventOrUserRow", prefix)
         self.assertIn("./trial-system-event-rows.mjs", prefix)
         self.assertEqual(len(replacements), 1)
+
+        chat_bundle_name, chat_replacements, chat_prefix = bundles[1]
+        self.assertEqual(chat_bundle_name, "ChatView")
+        self.assertIn("renderQueuedSystemEventOrBubble", chat_prefix)
+        self.assertIn("./trial-system-event-rows.mjs", chat_prefix)
+        self.assertEqual(len(chat_replacements), 1)
+
+        queued_transform = ns["transform_queued_system_event_rows"]
+        sample_dl = (
+            "function DL(e){let t=(0,Q.c)(49),n=mu(),[u,d]=(0,Z.useState)(!1),"
+            "b=null,x=null,O=null,A=null,j;"
+            "return t[44]!==O||t[45]!==A||t[46]!==b||t[47]!==x?"
+            "(j=(0,$.jsxs)($.Fragment,{children:[b,x,O,A]}),"
+            "t[44]=O,t[45]=A,t[46]=b,t[47]=x,t[48]=j):j=t[48],j}"
+        )
+        patched_dl = queued_transform(sample_dl)
+        self.assertIn(
+            "return renderQueuedSystemEventOrBubble({React:Z,jsx:$,message:e.message,"
+            "previewText:e.previewText,thumbnails:e.thumbnails,isEditing:e.isEditing,"
+            "renderBubble:()=>(t[44]!==O||t[45]!==A||t[46]!==b||t[47]!==x?"
+            "(j=(0,$.jsxs)($.Fragment,{children:[b,x,O,A]}),"
+            "t[44]=O,t[45]=A,t[46]=b,t[47]=x,t[48]=j):j=t[48],j),"
+            "renderActions:()=>A})",
+            patched_dl,
+        )
+
+        # 0.1.19 minified variable names (w$)
+        sample_w = (
+            "function w$(p){let t=(0,Q.c)(44),[u,d]=(0,R.useState)(!1),"
+            "_=null,v=null,T=null,D=null,O;"
+            "return t[39]!==T||t[40]!==D||t[41]!==_||t[42]!==v?"
+            "(O=(0,J.jsxs)(J.Fragment,{children:[_,v,T,D]}),"
+            "t[39]=T,t[40]=D,t[41]=_,t[42]=v,t[43]=O):O=t[43],O}"
+        )
+        patched_w = queued_transform(sample_w)
+        self.assertIn(
+            "React:R,jsx:J,message:p.message,previewText:p.previewText,thumbnails:p.thumbnails,isEditing:p.isEditing",
+            patched_w,
+        )
+        self.assertIn("renderActions:()=>D", patched_w)
+
+        with self.assertRaises(ValueError):
+            queued_transform("function DL(){return null}")
+        with self.assertRaises(ValueError):
+            queued_transform(sample_dl + sample_dl)
 
         transform = ns["transform_system_event_rows"]
         sample_ry = (
@@ -2325,6 +2371,20 @@ console.log("ok");
         )
         self.assertEqual(proc.returncode, 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
         self.assertEqual(proc.stdout.strip(), "ok")
+
+    def test_window_focus_guard_preserves_pill_and_lightbox_focus(self):
+        """mo-ra0rim R9: window-focus composer refocus must not steal focus from the native bottom pill or preview lightbox."""
+        src_text = (SRC / "chat_splits.py").read_text(encoding="utf-8")
+        self.assertEqual(
+            src_text.count("t.querySelector(`[data-mcp-app-fullscreen],[data-t3-pill-lightbox]`)!==null||"),
+            2,
+            "Both 0.1.17 and 0.1.19 ChatView window-focus handlers must guard [data-t3-pill-lightbox]",
+        )
+        self.assertEqual(
+            src_text.count("t.activeElement?.closest?.(`[data-t3-native-bottom-pill],[data-t3-pill-lightbox]`)!=null"),
+            2,
+            "Both 0.1.17 and 0.1.19 ChatView window-focus handlers must preserve focus inside [data-t3-native-bottom-pill]",
+        )
 
 
 if __name__ == "__main__":
