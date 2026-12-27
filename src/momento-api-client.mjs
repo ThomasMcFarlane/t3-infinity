@@ -1485,6 +1485,46 @@ export const MAX_MARKDOWN_REVIEW_CONTEXT_CHARS = 120;
 export const MAX_MARKDOWN_REVIEW_ID_CHARS = 64;
 export const GENERAL_COMMENT_QUOTE = "General comment";
 
+const SHARED_TEXT_ENCODER = typeof TextEncoder === "function" ? new TextEncoder() : null;
+
+/**
+ * Count UTF-8 encoded byte length of a string.
+ */
+export function utf8ByteLength(value) {
+  const str = typeof value === "string" ? value : String(value ?? "");
+  if (SHARED_TEXT_ENCODER) return SHARED_TEXT_ENCODER.encode(str).length;
+  let bytes = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.codePointAt(i);
+    if (code <= 0x7f) bytes += 1;
+    else if (code <= 0x7ff) bytes += 2;
+    else if (code <= 0xffff) bytes += 3;
+    else {
+      bytes += 4;
+      i += 1;
+    }
+  }
+  return bytes;
+}
+
+/**
+ * Count Unicode scalar values (code points), matching Rust `str::chars().count()`.
+ */
+export function unicodeCharCount(value) {
+  return Array.from(typeof value === "string" ? value : String(value ?? "")).length;
+}
+
+/**
+ * Clamp a string to at most `maxChars` Unicode scalar values without splitting surrogate pairs.
+ */
+export function sliceUnicodeChars(value, maxChars) {
+  const str = typeof value === "string" ? value : String(value ?? "");
+  const limit = Math.max(0, typeof maxChars === "number" && Number.isFinite(maxChars) ? Math.floor(maxChars) : 0);
+  if (limit === 0 || !str) return "";
+  const chars = Array.from(str);
+  return chars.length <= limit ? str : chars.slice(0, limit).join("");
+}
+
 function isValidMarkdownReviewOffsetPair(startOffset, endOffset, maxOffset) {
   const hasStart = typeof startOffset === "number";
   const hasEnd = typeof endOffset === "number";
@@ -1638,7 +1678,9 @@ export function buildStructuredAnswers(question, drafts = {}) {
       selected_labels: selectedIds.map((id) => optionsById.get(id) ?? id),
     };
     const allowFreeText = prompt.allow_free_text !== false;
-    const trimmedText = allowFreeText && typeof draft.freeText === "string" ? draft.freeText.trim() : "";
+    const hasOptions = Array.isArray(prompt.options) && prompt.options.length > 0;
+    const allowNote = allowFreeText || hasOptions;
+    const trimmedText = allowNote && typeof draft.freeText === "string" ? draft.freeText.trim() : "";
     if (trimmedText) {
       entry.free_text = trimmedText;
     }
@@ -1670,7 +1712,9 @@ export function buildPromptDraftPayload(prompt, promptDraft) {
     }
   }
   const allowFreeText = prompt.allow_free_text !== false;
-  const trimmedText = allowFreeText && typeof promptDraft?.freeText === "string"
+  const hasOptions = Array.isArray(prompt.options) && prompt.options.length > 0;
+  const allowNote = allowFreeText || hasOptions;
+  const trimmedText = allowNote && typeof promptDraft?.freeText === "string"
     ? promptDraft.freeText.trim()
     : "";
   const markdownReview = buildMarkdownReviewPayload(prompt, promptDraft);
@@ -1735,13 +1779,15 @@ export function hydrateDraftsFromQuestion(question) {
       selectedOptionIds = selectedOptionIds.slice(0, 1);
     }
     const allowFreeText = prompt.allow_free_text !== false;
+    const hasOptions = options.length > 0;
+    const allowNote = allowFreeText || hasOptions;
     const rawFreeText = typeof raw.free_text === "string"
       ? raw.free_text
       : (typeof raw.freeText === "string" ? raw.freeText : "");
     const markdownReview = parseSavedMarkdownReview(raw.markdown_review);
     const entry = {
       selectedOptionIds,
-      freeText: allowFreeText ? rawFreeText : "",
+      freeText: allowNote ? rawFreeText : "",
     };
     if (markdownReview) {
       entry.markdownReview = markdownReview;
@@ -1751,9 +1797,27 @@ export function hydrateDraftsFromQuestion(question) {
   return drafts;
 }
 
+function validateMarkdownReviewEditedContent(prompt, promptDraft) {
+  if (!promptHasMarkdownReview(prompt)) return null;
+  const spec = prompt.markdown_review;
+  const allowEdit = spec.allow_edit !== false;
+  if (!allowEdit) return null;
+  const editedContent = promptDraft?.markdownReview?.editedContent;
+  if (typeof editedContent !== "string" || editedContent === spec.content) return null;
+  const maxBytes = typeof spec.max_content_bytes === "number" && Number.isFinite(spec.max_content_bytes) && spec.max_content_bytes > 0
+    ? Math.floor(spec.max_content_bytes)
+    : MAX_MARKDOWN_REVIEW_CONTENT_BYTES;
+  const actualBytes = utf8ByteLength(editedContent);
+  if (actualBytes > maxBytes) {
+    return `Edited markdown exceeds the ${maxBytes.toLocaleString("en-US")}-byte limit (${actualBytes.toLocaleString("en-US")} bytes). Shorten the document before saving or submitting.`;
+  }
+  return null;
+}
+
 /**
  * Validate that every prompt in a question has at least one option selected,
- * non-empty free text, or a markdown review edit / inline comment (ADR 0041).
+ * non-empty free text, or a markdown review edit / inline comment (ADR 0041),
+ * and that edited markdown content does not exceed the UTF-8 byte limit.
  */
 export function validateQuestionDrafts(question, drafts = {}) {
   const prompts = Array.isArray(question?.prompts) ? question.prompts : [];
@@ -1762,6 +1826,10 @@ export function validateQuestionDrafts(question, drafts = {}) {
   }
   for (const prompt of prompts) {
     const draft = drafts[prompt.id];
+    const sizeError = validateMarkdownReviewEditedContent(prompt, draft);
+    if (sizeError) {
+      return { valid: false, error: sizeError };
+    }
     const hasSelection = Array.isArray(draft?.selectedOptionIds) && draft.selectedOptionIds.length > 0;
     const allowFreeText = prompt.allow_free_text !== false;
     const hasFreeText = allowFreeText && typeof draft?.freeText === "string" && draft.freeText.trim().length > 0;
@@ -2258,10 +2326,28 @@ export function createMomentoApiClient({
     return merged;
   }
 
+function validateMarkdownReviewPayloadSize(answersMap) {
+  if (!answersMap || typeof answersMap !== "object") return;
+  for (const entry of Object.values(answersMap)) {
+    const edited = entry?.markdown_review?.edited_content;
+    if (typeof edited === "string") {
+      const actualBytes = utf8ByteLength(edited);
+      if (actualBytes > MAX_MARKDOWN_REVIEW_CONTENT_BYTES) {
+        const err = new Error(
+          `Edited markdown exceeds the ${MAX_MARKDOWN_REVIEW_CONTENT_BYTES.toLocaleString("en-US")}-byte limit (${actualBytes.toLocaleString("en-US")} bytes).`,
+        );
+        err.code = "MARKDOWN_REVIEW_CONTENT_TOO_LARGE";
+        throw err;
+      }
+    }
+  }
+}
+
   async function answerQuestion(id, body, signal) {
     if (typeof id !== "string" || !id.trim()) {
       throw new Error("Question ID is required.");
     }
+    validateMarkdownReviewPayloadSize(body?.answers);
     return authedJson(`/api/v1/questions/${encodeURIComponent(id.trim())}/answer`, {
       method: "POST",
       body,
@@ -2283,6 +2369,7 @@ export function createMomentoApiClient({
     if (typeof id !== "string" || !id.trim()) {
       throw new Error("Question ID is required.");
     }
+    validateMarkdownReviewPayloadSize(draftAnswers);
     const body = {
       draft_answers: draftAnswers,
       merge: Boolean(merge),

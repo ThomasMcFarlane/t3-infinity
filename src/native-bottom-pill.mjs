@@ -23,6 +23,7 @@ import {
   MAX_ANSWERS_BYTES_MARKDOWN_REVIEW,
   MAX_MARKDOWN_REVIEW_COMMENTS,
   MAX_MARKDOWN_REVIEW_COMMENT_CHARS,
+  MAX_MARKDOWN_REVIEW_CONTENT_BYTES,
   MAX_MARKDOWN_REVIEW_CONTEXT_CHARS,
   MAX_MARKDOWN_REVIEW_QUOTE_CHARS,
   MAX_PROMPT_MEDIA_ITEMS,
@@ -56,7 +57,10 @@ import {
   sanitizeMarkdownReviewCommentOffsets,
   sanitizeMediaUrl,
   sanitizeProjectIconUrl,
+  sliceUnicodeChars,
   subscribeHostQuestionSync,
+  unicodeCharCount,
+  utf8ByteLength as sharedUtf8ByteLength,
   validateQuestionDrafts,
 } from "./momento-api-client.mjs";
 import {
@@ -227,6 +231,56 @@ function makeMarkdownReviewCommentId() {
   return `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function findNthOccurrence(haystack, needle, occurrenceIndex) {
+  if (!needle) return -1;
+  let searchFrom = 0;
+  let found = -1;
+  for (let i = 0; i <= occurrenceIndex; i += 1) {
+    const idx = haystack.indexOf(needle, searchFrom);
+    if (idx < 0) return -1;
+    found = idx;
+    searchFrom = idx + Math.max(1, needle.length);
+  }
+  return found;
+}
+
+function getRenderedSelectionStartOffset(container, range) {
+  if (!container || !range) return -1;
+  try {
+    if (typeof document !== "undefined" && typeof document.createRange === "function") {
+      const preRange = document.createRange();
+      preRange.selectNodeContents(container);
+      preRange.setEnd(range.startContainer, range.startOffset);
+      return preRange.toString().length;
+    }
+  } catch {
+    // Fall back to direct text-node traversal below.
+  }
+  if (range.startContainer?.nodeType === 3 && typeof range.startContainer.textContent === "string") {
+    let offset = 0;
+    const visit = (node) => {
+      if (!node) return false;
+      if (node === range.startContainer) {
+        offset += Math.max(0, Number(range.startOffset) || 0);
+        return true;
+      }
+      if (node.nodeType === 3 && typeof node.textContent === "string") {
+        offset += node.textContent.length;
+        return false;
+      }
+      const children = node.childNodes;
+      if (children) {
+        for (let i = 0; i < children.length; i += 1) {
+          if (visit(children[i])) return true;
+        }
+      }
+      return false;
+    };
+    if (visit(container)) return offset;
+  }
+  return -1;
+}
+
 function captureMarkdownReviewSelection(container, sourceMarkdown) {
   if (!container || typeof window === "undefined" || typeof window.getSelection !== "function") {
     return null;
@@ -240,13 +294,81 @@ function captureMarkdownReviewSelection(container, sourceMarkdown) {
   ) {
     return null;
   }
-  const rawQuote = String(selection.toString() ?? "").trim();
+  const rawSelectionText = String(selection.toString() ?? "");
+  const rawQuote = rawSelectionText.trim();
   if (!rawQuote) return null;
-  const quote = rawQuote.slice(0, MAX_MARKDOWN_REVIEW_QUOTE_CHARS);
+  const leadingTrim = rawSelectionText.indexOf(rawQuote);
+  const quote = sliceUnicodeChars(rawQuote, MAX_MARKDOWN_REVIEW_QUOTE_CHARS);
   const src = typeof sourceMarkdown === "string" ? sourceMarkdown : "";
   const renderedText = typeof container.textContent === "string" ? container.textContent : "";
   const result = { quote };
-  const mdIdx = src.indexOf(quote);
+
+  const rawRenderedStart = getRenderedSelectionStartOffset(container, range);
+  const renderedStart = rawRenderedStart >= 0
+    ? rawRenderedStart + Math.max(0, leadingTrim)
+    : -1;
+
+  // Determine which occurrence of `quote` was actually selected in the rendered DOM.
+  let occurrenceIndex = 0;
+  let renderedIdx = -1;
+  if (renderedStart >= 0 && renderedText) {
+    let searchFrom = 0;
+    let count = 0;
+    while (searchFrom <= renderedText.length) {
+      const idx = renderedText.indexOf(quote, searchFrom);
+      if (idx < 0) break;
+      if (idx >= renderedStart || (idx <= renderedStart && idx + quote.length > renderedStart)) {
+        occurrenceIndex = count;
+        renderedIdx = idx;
+        break;
+      }
+      count += 1;
+      searchFrom = idx + Math.max(1, quote.length);
+    }
+    if (renderedIdx < 0) {
+      renderedIdx = renderedStart;
+    }
+  } else {
+    renderedIdx = renderedText.indexOf(quote);
+  }
+
+  let mdIdx = findNthOccurrence(src, quote, occurrenceIndex);
+  if (mdIdx < 0 && occurrenceIndex > 0 && renderedIdx >= 0 && renderedText) {
+    // Fallback when markdown syntax changed occurrence counts: match using surrounding context.
+    const rPre = renderedText.slice(Math.max(0, renderedIdx - MAX_MARKDOWN_REVIEW_CONTEXT_CHARS), renderedIdx);
+    const rPost = renderedText.slice(
+      renderedIdx + quote.length,
+      renderedIdx + quote.length + MAX_MARKDOWN_REVIEW_CONTEXT_CHARS,
+    );
+    let bestScore = -1;
+    let searchFrom = 0;
+    while (searchFrom <= src.length) {
+      const idx = src.indexOf(quote, searchFrom);
+      if (idx < 0) break;
+      const sPre = src.slice(Math.max(0, idx - MAX_MARKDOWN_REVIEW_CONTEXT_CHARS), idx);
+      const sPost = src.slice(idx + quote.length, idx + quote.length + MAX_MARKDOWN_REVIEW_CONTEXT_CHARS);
+      let score = 0;
+      const preLen = Math.min(rPre.length, sPre.length);
+      for (let i = 1; i <= preLen; i += 1) {
+        if (rPre[rPre.length - i] === sPre[sPre.length - i]) score += 1;
+        else break;
+      }
+      const postLen = Math.min(rPost.length, sPost.length);
+      for (let i = 0; i < postLen; i += 1) {
+        if (rPost[i] === sPost[i]) score += 1;
+        else break;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        mdIdx = idx;
+      }
+      searchFrom = idx + Math.max(1, quote.length);
+    }
+  }
+  if (mdIdx < 0) {
+    mdIdx = src.indexOf(quote);
+  }
+
   if (mdIdx >= 0) {
     result.start_offset = mdIdx;
     result.end_offset = mdIdx + quote.length;
@@ -254,17 +376,14 @@ function captureMarkdownReviewSelection(container, sourceMarkdown) {
     const post = src.slice(result.end_offset, result.end_offset + MAX_MARKDOWN_REVIEW_CONTEXT_CHARS);
     if (pre) result.prefix = pre;
     if (post) result.suffix = post;
-  } else {
-    const renderedIdx = renderedText.indexOf(quote);
-    if (renderedIdx >= 0) {
-      const pre = renderedText.slice(Math.max(0, renderedIdx - MAX_MARKDOWN_REVIEW_CONTEXT_CHARS), renderedIdx);
-      const post = renderedText.slice(
-        renderedIdx + quote.length,
-        renderedIdx + quote.length + MAX_MARKDOWN_REVIEW_CONTEXT_CHARS,
-      );
-      if (pre) result.prefix = pre;
-      if (post) result.suffix = post;
-    }
+  } else if (renderedIdx >= 0) {
+    const pre = renderedText.slice(Math.max(0, renderedIdx - MAX_MARKDOWN_REVIEW_CONTEXT_CHARS), renderedIdx);
+    const post = renderedText.slice(
+      renderedIdx + quote.length,
+      renderedIdx + quote.length + MAX_MARKDOWN_REVIEW_CONTEXT_CHARS,
+    );
+    if (pre) result.prefix = pre;
+    if (post) result.suffix = post;
   }
   return result;
 }
@@ -366,19 +485,25 @@ function renderMarkdownReviewSection(jsx, {
     : null;
   const commentCountLabel = comments.length === 1 ? "1 comment" : `${comments.length} comments`;
 
+  const maxContentBytes = typeof spec.max_content_bytes === "number" && Number.isFinite(spec.max_content_bytes) && spec.max_content_bytes > 0
+    ? Math.floor(spec.max_content_bytes)
+    : MAX_MARKDOWN_REVIEW_CONTENT_BYTES;
+  const currentTextBytes = isModified ? sharedUtf8ByteLength(currentText) : 0;
+  const isContentTooLarge = isModified && currentTextBytes > maxContentBytes;
+
   const saveNewComment = () => {
     const trimmed = String(commentInput ?? "").trim();
     if (!trimmed || !allowComments || disabled || !pendingSelection) return;
     if (comments.length >= MAX_MARKDOWN_REVIEW_COMMENTS) return;
     const isGeneral = pendingSelection.mode === "general";
     const quote = isGeneral
-      ? (String(generalQuote ?? "").trim() || GENERAL_COMMENT_QUOTE).slice(0, MAX_MARKDOWN_REVIEW_QUOTE_CHARS)
-      : String(pendingSelection.quote ?? "").slice(0, MAX_MARKDOWN_REVIEW_QUOTE_CHARS);
+      ? sliceUnicodeChars(String(generalQuote ?? "").trim() || GENERAL_COMMENT_QUOTE, MAX_MARKDOWN_REVIEW_QUOTE_CHARS)
+      : sliceUnicodeChars(String(pendingSelection.quote ?? ""), MAX_MARKDOWN_REVIEW_QUOTE_CHARS);
     if (!quote) return;
     const item = {
       id: makeMarkdownReviewCommentId(),
       quote,
-      comment: trimmed.slice(0, MAX_MARKDOWN_REVIEW_COMMENT_CHARS),
+      comment: sliceUnicodeChars(trimmed, MAX_MARKDOWN_REVIEW_COMMENT_CHARS),
     };
     if (!isGeneral) {
       if (pendingSelection.prefix) item.prefix = pendingSelection.prefix;
@@ -424,7 +549,7 @@ function renderMarkdownReviewSection(jsx, {
     if (!trimmed) return;
     const nextComments = comments.map((c) => (
       c.id === commentId
-        ? { ...c, comment: trimmed.slice(0, MAX_MARKDOWN_REVIEW_COMMENT_CHARS) }
+        ? { ...c, comment: sliceUnicodeChars(trimmed, MAX_MARKDOWN_REVIEW_COMMENT_CHARS) }
         : c
     ));
     onReviewChange(question, prompt, {
@@ -580,6 +705,14 @@ function renderMarkdownReviewSection(jsx, {
                   }, { immediate: false });
                 },
               }, "editor"),
+              ...(isContentTooLarge
+                ? [jsx("div", {
+                  className: "mo-mdr-error",
+                  role: "alert",
+                  "data-t3-pill-mdr-size-error": "true",
+                  children: `Edited markdown exceeds the ${maxContentBytes.toLocaleString("en-US")}-byte limit (${currentTextBytes.toLocaleString("en-US")} bytes). Shorten the document before saving or submitting.`,
+                }, "size-err")]
+                : []),
               ...(isModified && !disabled
                 ? [jsx("div", {
                   className: "mo-mdr-actions",
@@ -3485,6 +3618,23 @@ export function NativeBottomPill({
     const clientSeq = draftRequestSeqRef.current + 1;
     const hasMarkdownReview = batchItems.some((item) => questionHasMarkdownReview(item.question) || promptHasMarkdownReview(item.prompt));
     const maxDraftBytes = hasMarkdownReview ? MAX_ANSWERS_BYTES_MARKDOWN_REVIEW : MAX_ANSWERS_BYTES_DEFAULT;
+    for (const item of batchItems) {
+      const edited = batchPayload[item.promptId]?.markdown_review?.edited_content;
+      if (typeof edited !== "string") continue;
+      const maxContentBytes = typeof item?.prompt?.markdown_review?.max_content_bytes === "number"
+        && Number.isFinite(item.prompt.markdown_review.max_content_bytes)
+        && item.prompt.markdown_review.max_content_bytes > 0
+        ? Math.floor(item.prompt.markdown_review.max_content_bytes)
+        : MAX_MARKDOWN_REVIEW_CONTENT_BYTES;
+      const actualBytes = utf8ByteLength(edited);
+      if (actualBytes > maxContentBytes) {
+        setDraftErrorByQuestionId((prev) => ({
+          ...prev,
+          [questionId]: `Edited markdown exceeds the ${maxContentBytes.toLocaleString("en-US")}-byte limit (${actualBytes.toLocaleString("en-US")} bytes). Shorten the document before saving or submitting.`,
+        }));
+        return;
+      }
+    }
     const serializedSize = utf8ByteLength(JSON.stringify({
       draft_answers: batchPayload,
       merge: true,
@@ -3765,7 +3915,7 @@ export function NativeBottomPill({
           items = new Map();
           batchItemsByQuestion.set(questionId, items);
         }
-        items.set(prompt.id, { promptId: prompt.id, promptKey, seq: latestSeq });
+        items.set(prompt.id, { promptId: prompt.id, promptKey, prompt, seq: latestSeq });
       };
       for (const [promptKey, timerId] of [...draftSaveTimersRef.current.entries()]) {
         clearTimeout(timerId);
@@ -3799,6 +3949,17 @@ export function NativeBottomPill({
         const batchItems = [...(batchItemsByQuestion.get(questionId)?.values() ?? [])];
         const hasMarkdownReview = batchItems.some((item) => promptHasMarkdownReview(item?.prompt));
         const maxDraftBytes = hasMarkdownReview ? MAX_ANSWERS_BYTES_MARKDOWN_REVIEW : MAX_ANSWERS_BYTES_DEFAULT;
+        const hasOversizeEditedContent = batchItems.some((item) => {
+          const edited = batchPayload[item.promptId]?.markdown_review?.edited_content;
+          if (typeof edited !== "string") return false;
+          const maxContentBytes = typeof item?.prompt?.markdown_review?.max_content_bytes === "number"
+            && Number.isFinite(item.prompt.markdown_review.max_content_bytes)
+            && item.prompt.markdown_review.max_content_bytes > 0
+            ? Math.floor(item.prompt.markdown_review.max_content_bytes)
+            : MAX_MARKDOWN_REVIEW_CONTENT_BYTES;
+          return utf8ByteLength(edited) > maxContentBytes;
+        });
+        if (hasOversizeEditedContent) continue;
         const serializedSize = utf8ByteLength(JSON.stringify({
           draft_answers: batchPayload,
           merge: true,
@@ -4494,7 +4655,7 @@ export function NativeBottomPill({
             rawQuestionsRef.current = nextList;
             setRawQuestions(nextList);
             setExpandedInputId((cur) => (cur === qId ? null : cur));
-            setDraftsByQuestionId((prev) => {
+      setDraftsByQuestionId((prev) => {
               if (!(qId in prev)) return prev;
               const next = { ...prev };
               delete next[qId];
@@ -4589,7 +4750,7 @@ export function NativeBottomPill({
           setRawQuestions(nextList);
           setExpandedInputId((cur) => (cur === event.questionId ? null : cur));
         }
-        setDraftsByQuestionId((prev) => {
+      setDraftsByQuestionId((prev) => {
           if (!(event.questionId in prev)) return prev;
           const next = { ...prev };
           delete next[event.questionId];
@@ -5658,7 +5819,75 @@ export function NativeBottomPill({
     if (!question?.id || !client) return;
     if (inFlightSubmitIdsRef.current.has(question.id)) return;
 
-    const drafts = getDraftForQuestion(question);
+    const rawDrafts = getDraftForQuestion(question);
+    const promptsList = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
+    // Auto-commit any non-empty open inline comment draft or edit so Submit never discards user input.
+    let drafts = rawDrafts;
+    const committedMdrKeys = [];
+    const committedEditMdrKeys = [];
+    for (const prompt of promptsList) {
+      if (!promptHasMarkdownReview(prompt)) continue;
+      const spec = prompt.markdown_review;
+      if (spec.allow_comments === false) continue;
+      const mdrKey = `${question.id}:${prompt.id}`;
+      const pendingSel = mdrPendingByPromptKey[mdrKey] ?? null;
+      const pendingText = String(mdrCommentInputByPromptKey[mdrKey] ?? "").trim();
+      const editingItem = mdrEditingCommentByPromptKey[mdrKey] ?? null;
+      const editingText = editingItem ? String(editingItem.text ?? "").trim() : "";
+      if (!((pendingSel && pendingText) || (editingItem?.id && editingText))) continue;
+
+      const baseDraft = drafts[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
+      const baseReview = baseDraft.markdownReview ?? { comments: [] };
+      const hasEditedContent = typeof baseReview.editedContent === "string";
+      const currentText = hasEditedContent ? baseReview.editedContent : spec.content;
+      let nextComments = Array.isArray(baseReview.comments) ? [...baseReview.comments] : [];
+
+      if (editingItem?.id && editingText) {
+        nextComments = nextComments.map((c) => (
+          c.id === editingItem.id
+            ? { ...c, comment: sliceUnicodeChars(editingText, MAX_MARKDOWN_REVIEW_COMMENT_CHARS) }
+            : c
+        ));
+        committedEditMdrKeys.push(mdrKey);
+      }
+
+      if (pendingSel && pendingText && nextComments.length < MAX_MARKDOWN_REVIEW_COMMENTS) {
+        const isGeneral = pendingSel.mode === "general";
+        const generalQuoteVal = mdrGeneralQuoteByPromptKey[mdrKey] ?? "";
+        const quote = isGeneral
+          ? sliceUnicodeChars(String(generalQuoteVal).trim() || GENERAL_COMMENT_QUOTE, MAX_MARKDOWN_REVIEW_QUOTE_CHARS)
+          : sliceUnicodeChars(String(pendingSel.quote ?? ""), MAX_MARKDOWN_REVIEW_QUOTE_CHARS);
+        if (quote) {
+          const item = {
+            id: makeMarkdownReviewCommentId(),
+            quote,
+            comment: sliceUnicodeChars(pendingText, MAX_MARKDOWN_REVIEW_COMMENT_CHARS),
+          };
+          if (!isGeneral) {
+            if (pendingSel.prefix) item.prefix = pendingSel.prefix;
+            if (pendingSel.suffix) item.suffix = pendingSel.suffix;
+            if (typeof pendingSel.start_offset === "number") item.start_offset = pendingSel.start_offset;
+            if (typeof pendingSel.end_offset === "number") item.end_offset = pendingSel.end_offset;
+          }
+          nextComments = sanitizeMarkdownReviewCommentOffsets(
+            [...nextComments, item],
+            Math.max(spec.content.length, currentText.length),
+          );
+          committedMdrKeys.push(mdrKey);
+        }
+      }
+
+      drafts = {
+        ...drafts,
+        [prompt.id]: {
+          ...baseDraft,
+          markdownReview: {
+            ...(hasEditedContent ? { editedContent: baseReview.editedContent } : {}),
+            comments: nextComments,
+          },
+        },
+      };
+    }
     const qAttachments = attachmentsByQuestionId[question.id] ?? EMPTY_LIST;
     if (qAttachments.some((item) => item.status === "uploading")) {
       setErrorByQuestionId((prev) => ({ ...prev, [question.id]: "Wait for attachments to finish uploading." }));
@@ -5674,7 +5903,6 @@ export function NativeBottomPill({
       });
 
     const validation = validateQuestionDrafts(question, drafts);
-    const promptsList = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
     const attachmentSatisfiesFreeText = readyAttachments.length > 0
       && promptsList.length === 1
       && promptsList[0]?.allow_free_text !== false;
@@ -5725,6 +5953,30 @@ export function NativeBottomPill({
         senderId: instanceIdRef.current,
       });
       setExpandedInputId((cur) => (cur === question.id ? null : cur));
+      if (committedMdrKeys.length > 0) {
+        setMdrPendingByPromptKey((prev) => {
+          const next = { ...prev };
+          for (const key of committedMdrKeys) delete next[key];
+          return next;
+        });
+        setMdrCommentInputByPromptKey((prev) => {
+          const next = { ...prev };
+          for (const key of committedMdrKeys) delete next[key];
+          return next;
+        });
+        setMdrGeneralQuoteByPromptKey((prev) => {
+          const next = { ...prev };
+          for (const key of committedMdrKeys) delete next[key];
+          return next;
+        });
+      }
+      if (committedEditMdrKeys.length > 0) {
+        setMdrEditingCommentByPromptKey((prev) => {
+          const next = { ...prev };
+          for (const key of committedEditMdrKeys) delete next[key];
+          return next;
+        });
+      }
       setDraftsByQuestionId((prev) => {
         const next = { ...prev };
         delete next[question.id];
@@ -5760,7 +6012,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, draftsByQuestionId, attachmentsByQuestionId, recordSettledQuestion, pauseDraftTimersForQuestion, cancelDraftTimersForQuestion, persistPromptDraft, effectiveVoiceDockStore, syncQuestionRemovalToAttention]);
+  }, [client, chatKey, threadId, widgetId, draftsByQuestionId, attachmentsByQuestionId, mdrPendingByPromptKey, mdrCommentInputByPromptKey, mdrGeneralQuoteByPromptKey, mdrEditingCommentByPromptKey, recordSettledQuestion, pauseDraftTimersForQuestion, cancelDraftTimersForQuestion, persistPromptDraft, effectiveVoiceDockStore, syncQuestionRemovalToAttention]);
 
   const handleDismissQuestion = useCallback(async (question, event) => {
     stopEvent(event);
@@ -6189,6 +6441,7 @@ export function NativeBottomPill({
         const promptDraft = activePrompt ? (qDrafts[activePrompt.id] ?? { selectedOptionIds: [], freeText: "" }) : { selectedOptionIds: [], freeText: "" };
         const options = Array.isArray(activePrompt?.options) ? activePrompt.options : EMPTY_LIST;
         const allowFreeText = activePrompt ? activePrompt.allow_free_text !== false : false;
+        const showNoteComposer = Boolean(activePrompt && (allowFreeText || options.length > 0));
         const isSubmitting = Boolean(submittingById[question.id]);
         const qError = errorByQuestionId[question.id] ?? draftErrorByQuestionId[question.id] ?? null;
         const threadTarget = resolveQuestionThreadTarget(question);
@@ -6216,9 +6469,9 @@ export function NativeBottomPill({
           ? (promptHasMarkdownReview(activePrompt)
             ? "Overall review note... (Shift+Enter for new line)"
             : "Type a reply... (Shift+Enter for new line)")
-          : activePrompt?.multi_select
-            ? "Add another... (Shift+Enter for new line)"
-            : "Other... (Shift+Enter for new line)";
+          : allowFreeText
+            ? "Add a note or custom answer…"
+            : "Optional note (sent with your selection)…";
 
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
@@ -6680,12 +6933,13 @@ export function NativeBottomPill({
                 : []),
               jsx("div", {
                 className: "ast-qfoot",
-                "data-composer": allowFreeText ? "true" : undefined,
+                "data-composer": showNoteComposer ? "true" : undefined,
                 children: [
-                  ...(allowFreeText && activePrompt
+                  ...(showNoteComposer && activePrompt
                     ? [jsx("div", {
-                      className: `mo-composer${isDragActive ? " is-drag-active" : ""}`,
+                      className: `mo-composer${isDragActive ? " is-drag-active" : ""}${!allowFreeText ? " is-note-only" : ""}`,
                       "data-t3-pill-composer": "true",
+                      "data-t3-pill-note-mode": allowFreeText ? "free-text-or-note" : "note-only",
                       onDragOver: (event) => {
                         event?.preventDefault?.();
                         if (dragActiveQuestionId !== question.id) setDragActiveQuestionId(question.id);
@@ -6748,7 +7002,9 @@ export function NativeBottomPill({
                           "data-t3-pill-prompt-id": activePrompt.id,
                           rows: 1,
                           disabled: isSubmitting,
-                          "aria-label": activePrompt.prompt ? `Reply for ${activePrompt.prompt}` : "Reply",
+                          "aria-label": activePrompt.prompt
+                            ? (allowFreeText ? `Reply for ${activePrompt.prompt}` : `Optional note for ${activePrompt.prompt}`)
+                            : (allowFreeText ? "Reply" : "Optional note"),
                           placeholder: composerPlaceholder,
                           value: promptDraft.freeText,
                           onChange: (event) => {

@@ -5,6 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  MAX_MARKDOWN_REVIEW_COMMENT_CHARS,
+  MAX_MARKDOWN_REVIEW_CONTENT_BYTES,
   MAX_MEDIA_DATA_URI_BYTES,
   MAX_PROMPT_MEDIA_ITEMS,
   MAX_QUESTION_MEDIA_ITEMS,
@@ -33,7 +35,10 @@ import {
   sanitizeAspectRatio,
   sanitizeMarkdownReviewCommentOffsets,
   sanitizeMediaUrl,
+  sliceUnicodeChars,
   subscribeHostQuestionSync,
+  unicodeCharCount,
+  utf8ByteLength,
   validateMomentoOrigin,
   validateQuestionDrafts,
 } from "../src/momento-api-client.mjs";
@@ -3252,7 +3257,7 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
   // 4. Multi-line .mo-composer textarea + Paperclip attach + Microphone dictation + Submit
   const ta = findOne(detailForm, (n) => n.props?.["data-t3-pill-free-text"] === "true");
   assert.equal(ta?.type, "textarea");
-  assert.equal(ta?.props?.placeholder, "Other... (Shift+Enter for new line)");
+  assert.equal(ta?.props?.placeholder, "Add a note or custom answer…");
   const fileInput = findOne(detailForm, (n) => n.props?.["data-t3-pill-file-input"] === "true");
   assert.ok(fileInput, "hidden file input renders for Paperclip button");
   assert.ok(findOne(detailForm, (n) => n.props?.["data-t3-pill-attach"] === "true"), "Paperclip attach button renders");
@@ -5921,6 +5926,13 @@ test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize
           { id: "opt-y", label: "Y" },
         ],
       },
+      {
+        id: "p3",
+        prompt: "No free text and no options",
+        multi_select: false,
+        allow_free_text: false,
+        options: [],
+      },
     ],
     draft_answers: {
       p1: {
@@ -5930,6 +5942,10 @@ test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize
       },
       p2: {
         selected_option_ids: ["opt-x", "opt-y", "opt-x", "unknown"],
+        free_text: "keep choice note",
+      },
+      p3: {
+        selected_option_ids: [],
         free_text: "should be ignored",
       },
     },
@@ -5938,7 +5954,8 @@ test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize
   const hydrated = hydrateDraftsFromQuestion(question);
   assert.deepEqual(hydrated, {
     p1: { selectedOptionIds: ["opt-a"], freeText: "hello world" },
-    p2: { selectedOptionIds: ["opt-x", "opt-y"], freeText: "" },
+    p2: { selectedOptionIds: ["opt-x", "opt-y"], freeText: "keep choice note" },
+    p3: { selectedOptionIds: [], freeText: "" },
   });
 
   assert.deepEqual(buildPromptDraftPayload(question.prompts[0], hydrated.p1), {
@@ -5946,10 +5963,12 @@ test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize
     selected_labels: ["Alpha"],
     free_text: "hello world",
   });
-  assert.deepEqual(buildPromptDraftPayload(question.prompts[1], { selectedOptionIds: ["opt-y"], freeText: "ignored" }), {
+  assert.deepEqual(buildPromptDraftPayload(question.prompts[1], { selectedOptionIds: ["opt-y"], freeText: "keep choice note" }), {
     selected_option_ids: ["opt-y"],
     selected_labels: ["Y"],
+    free_text: "keep choice note",
   });
+  assert.equal(buildPromptDraftPayload(question.prompts[2], { selectedOptionIds: [], freeText: "ignored" }), null);
   assert.equal(buildPromptDraftPayload(question.prompts[0], { selectedOptionIds: [], freeText: "   " }), null);
 });
 
@@ -7357,6 +7376,70 @@ test("NativeBottomPill R5: multi-prompt pagehide keeps in-flight Q1, UTF-8 byte 
   }
 });
 
+test("mo-tda0su: expanded native bottom pill opens out of document flow as an upward overlay with reserved collapsed height and no vertical clipping", () => {
+  const pillCss = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
+  const slotCss = fs.readFileSync(path.join(__dirname, "../src/composer-widget-slot.css"), "utf8");
+
+  // 1. .t3-native-bottom-pill reserves only the collapsed pill footprint and never clips vertically.
+  const rootMatch = pillCss.match(/\.t3-native-bottom-pill\s*\{([^}]*)\}/);
+  assert.ok(rootMatch, ".t3-native-bottom-pill rule must exist");
+  const rootBody = rootMatch[1];
+  assert.match(rootBody, /--t3-np-collapsed-h:\s*38px/);
+  assert.match(rootBody, /--t3-np-pad-top:\s*6px/);
+  assert.match(rootBody, /--t3-np-pad-bottom:\s*8px/);
+  assert.match(rootBody, /min-height:\s*calc\(var\(--t3-np-collapsed-h\)\s*\+\s*var\(--t3-np-pad-top\)\s*\+\s*var\(--t3-np-pad-bottom\)\)/);
+  assert.match(rootBody, /overflow-x:\s*clip/);
+  assert.match(rootBody, /overflow-y:\s*visible/);
+
+  // 2. Expanded / animating .ast-shell opens out of document flow anchored to bottom of pill footprint.
+  const openShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell:not\(\.is-closed\)\s*\{([^}]*)\}/);
+  assert.ok(openShellMatch, ".ast-shell:not(.is-closed) overlay rule must exist");
+  const openShellBody = openShellMatch[1];
+  assert.match(openShellBody, /position:\s*absolute/);
+  assert.match(openShellBody, /bottom:\s*var\(--t3-np-pad-bottom\)/);
+  assert.match(openShellBody, /z-index:\s*30/);
+  assert.match(openShellBody, /left:\s*0/);
+  assert.match(openShellBody, /right:\s*0/);
+  assert.match(openShellBody, /margin-inline:\s*auto/);
+  assert.match(openShellBody, /max-height:\s*min\(72vh,\s*calc\(100dvh\s*-\s*180px\)\)/);
+  assert.doesNotMatch(openShellBody, /max-height:\s*100%/);
+
+  // 3. Animating shell keeps viewport-bounded max-height instead of collapsing to 100% of reserved slot.
+  const animShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-height-anim\s*\{([^}]*)\}/);
+  assert.ok(animShellMatch, ".ast-shell.is-height-anim rule must exist");
+  assert.match(animShellMatch[1], /max-height:\s*min\(72vh,\s*calc\(100dvh\s*-\s*180px\)\)/);
+  assert.doesNotMatch(animShellMatch[1], /max-height:\s*100%/);
+
+  // 4. Collapsed .ast-shell stays in normal flow so stale banners still fit cleanly.
+  const closedShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-closed\s*\{([^}]*)\}/);
+  assert.ok(closedShellMatch, ".ast-shell.is-closed rule must exist");
+  assert.match(closedShellMatch[1], /position:\s*relative/);
+
+  // 5. Lightbox remains above the expanded overlay.
+  const lightboxMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.mo-preview-lightbox\s*\{([^}]*)\}/);
+  assert.ok(lightboxMatch, ".mo-preview-lightbox rule must exist");
+  assert.match(lightboxMatch[1], /position:\s*fixed/);
+  assert.match(lightboxMatch[1], /z-index:\s*9999/);
+
+  // 6. Ancestors do not clip vertically.
+  const stackMatch = slotCss.match(/\[data-chat-composer-stack="true"\]\s*\{([^}]*)\}/);
+  assert.ok(stackMatch, "[data-chat-composer-stack=\"true\"] rule must exist");
+  assert.match(stackMatch[1], /overflow-y:\s*visible/);
+
+  const slotMatch = slotCss.match(/\.t3-composer-widget-slot\s*\{([^}]*)\}/);
+  assert.ok(slotMatch, ".t3-composer-widget-slot rule must exist");
+  assert.match(slotMatch[1], /overflow-x:\s*clip/);
+  assert.match(slotMatch[1], /overflow-y:\s*visible/);
+
+  const widgetsMatch = slotCss.match(/\.t3-composer-pill-widgets\s*\{([^}]*)\}/);
+  assert.ok(widgetsMatch, ".t3-composer-pill-widgets rule must exist");
+  assert.match(widgetsMatch[1], /overflow-x:\s*clip/);
+  assert.match(widgetsMatch[1], /overflow-y:\s*visible/);
+
+  // 7. Mobile (<=400px) updates padding variables consistently so overlay bottom stays locked.
+  assert.match(pillCss, /@media\s*\(max-width:\s*400px\)\s*\{[\s\S]*?--t3-np-pad-top:\s*4px;[\s\S]*?--t3-np-pad-x:\s*4px;[\s\S]*?--t3-np-pad-bottom:\s*6px;/);
+});
+
 test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input, own, waiting) for 1 item and 2+ items, Back-to-list, and tab-switch reset", () => {
   const fakeClient = {
     async listQuestions() { return []; },
@@ -8519,4 +8602,676 @@ test("markdown_review (ADR 0041): comment removal clears draft and hides Edit ta
   assert.equal(savedDrafts[savedDrafts.length - 1].patch.doc, null, "empty draft sends null patch to clear server draft");
 
   host.cleanup();
+});
+
+test("mo-plsitt: optional note input renders on single-choice and multi-choice prompts regardless of allow_free_text, enforces validation, and persists/submits free_text alongside selected_option_ids", async () => {
+  const host = makeStatefulReact();
+  const submittedPayloads = [];
+  const draftCalls = [];
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+    async saveQuestionDraft(id, draftAnswers, options) {
+      draftCalls.push({ id, draftAnswers, options });
+      return { id, draft_answers: draftAnswers };
+    },
+    async answerQuestion(id, body) {
+      submittedPayloads.push({ id, body });
+      return { ok: true };
+    },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  // Case 1: single-choice with allow_free_text: false
+  const singleNoFree = {
+    id: "moq-plsitt-1",
+    title: "Choose deployment target",
+    status: "open",
+    thread_key: "hq0:t-1",
+    prompts: [
+      {
+        id: "p-single",
+        prompt: "Where should we deploy?",
+        multi_select: false,
+        allow_free_text: false,
+        options: [
+          { id: "staging", label: "Staging" },
+          { id: "prod", label: "Production" },
+        ],
+      },
+    ],
+  };
+
+  // Case 2: multi-choice with allow_free_text: false + restored draft
+  const multiNoFreeRestored = {
+    id: "moq-plsitt-2",
+    title: "Select checks",
+    status: "open",
+    thread_key: "hq0:t-1",
+    prompts: [
+      {
+        id: "p-multi",
+        prompt: "Which checks to run?",
+        multi_select: true,
+        allow_free_text: false,
+        options: [
+          { id: "lint", label: "Lint" },
+          { id: "unit", label: "Unit tests" },
+          { id: "e2e", label: "E2E" },
+        ],
+      },
+    ],
+    draft_answers: {
+      "p-multi": {
+        selected_option_ids: ["lint", "unit"],
+        selected_labels: ["Lint", "Unit tests"],
+        free_text: "restored multi note",
+      },
+    },
+  };
+
+  // Case 3: single-choice with allow_free_text: true
+  const singleWithFree = {
+    id: "moq-plsitt-3",
+    title: "Pick strategy",
+    status: "open",
+    thread_key: "hq0:t-1",
+    prompts: [
+      {
+        id: "p-free",
+        prompt: "Rollout strategy?",
+        multi_select: false,
+        allow_free_text: true,
+        options: [
+          { id: "canary", label: "Canary" },
+          { id: "blue-green", label: "Blue/Green" },
+        ],
+      },
+    ],
+  };
+
+  const makeRenderer = (questions) => () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+      initialQuestions: questions,
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return tree;
+  };
+
+  // --- Test Case 1: single-choice, allow_free_text: false ---
+  const render1 = makeRenderer([singleNoFree]);
+  let tree = render1();
+  tree = openQuestionRow(tree, render1, "moq-plsitt-1");
+  let noteInput = findOne(tree, (n) => n.props?.["data-t3-pill-free-text"] === "true");
+  assert.ok(noteInput, "note textarea must render even when allow_free_text is false");
+  assert.equal(noteInput.props.placeholder, "Optional note (sent with your selection)…");
+  let composer = findOne(tree, (n) => n.props?.["data-t3-pill-composer"] === "true");
+  assert.equal(composer.props["data-t3-pill-note-mode"], "note-only");
+
+  // Type a note WITHOUT selecting any option -> submit MUST remain disabled and validation invalid
+  noteInput.props.onChange({ target: { value: "deploy after QA" } });
+  tree = render1();
+  let submitBtn = findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit");
+  assert.equal(submitBtn.props.disabled, true, "note-only submit must be blocked when allow_free_text is false");
+  assert.equal(validateQuestionDrafts(singleNoFree, { "p-single": { selectedOptionIds: [], freeText: "deploy after QA" } }).valid, false);
+
+  // Select an option -> note MUST NOT be wiped, submit becomes enabled
+  const stagingBtn = findOne(tree, (n) => n.props?.["data-t3-pill-option-id"] === "staging");
+  stagingBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render1();
+  noteInput = findOne(tree, (n) => n.props?.["data-t3-pill-free-text"] === "true");
+  assert.equal(noteInput.props.value, "deploy after QA", "selecting an option must not wipe the typed note");
+  submitBtn = findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit");
+  assert.equal(submitBtn.props.disabled, false, "submit enabled once option is selected");
+
+  // Draft save on option toggle persisted BOTH selected_option_ids and free_text
+  await new Promise((r) => setTimeout(r, 0));
+  const lastDraft1 = draftCalls.at(-1);
+  assert.ok(lastDraft1, "expected PUT draft call after selecting option");
+  assert.deepEqual(lastDraft1.draftAnswers["p-single"], {
+    selected_option_ids: ["staging"],
+    selected_labels: ["Staging"],
+    free_text: "deploy after QA",
+  });
+
+  // Switch option from staging to prod -> note stays intact
+  findOne(tree, (n) => n.props?.["data-t3-pill-option-id"] === "prod").props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render1();
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-free-text"] === "true").props.value, "deploy after QA");
+
+  // Edit note -> selected option stays intact
+  findOne(tree, (n) => n.props?.["data-t3-pill-free-text"] === "true").props.onChange({ target: { value: "prod after freeze" } });
+  tree = render1();
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-option-id"] === "prod").props["aria-checked"],
+    "true",
+    "typing a note must not clear selected option",
+  );
+
+  // Submit sends BOTH selected_option_ids and free_text
+  const form1 = findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-plsitt-1");
+  form1.props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(submittedPayloads.length, 1);
+  assert.deepEqual(submittedPayloads[0], {
+    id: "moq-plsitt-1",
+    body: {
+      answers: {
+        "p-single": {
+          selected_option_ids: ["prod"],
+          selected_labels: ["Production"],
+          free_text: "prod after freeze",
+        },
+      },
+      answer_source: null,
+    },
+  });
+  host.cleanup();
+
+  // --- Test Case 2: multi-choice, allow_free_text: false, draft restored from server ---
+  const host2 = makeStatefulReact();
+  const fakeClient2 = {
+    ...fakeClient,
+    async listQuestionsForThread() { return [multiNoFreeRestored]; },
+  };
+  const render2 = () => {
+    host2.reset();
+    const t = NativeBottomPill({
+      React: host2.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient2,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+    });
+    host2.flush();
+    return t;
+  };
+  render2();
+  await new Promise((r) => setTimeout(r, 15));
+  let tree2 = openQuestionRow(render2(), render2, "moq-plsitt-2");
+  assert.equal(findOne(tree2, (n) => n.props?.["data-t3-pill-free-text"] === "true").props.value, "restored multi note");
+  assert.equal(findOne(tree2, (n) => n.props?.["data-t3-pill-option-id"] === "lint").props["aria-checked"], "true");
+  assert.equal(findOne(tree2, (n) => n.props?.["data-t3-pill-option-id"] === "unit").props["aria-checked"], "true");
+
+  // Toggle E2E on -> note preserved, submit sends all three options + note
+  findOne(tree2, (n) => n.props?.["data-t3-pill-option-id"] === "e2e").props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree2 = render2();
+  assert.equal(findOne(tree2, (n) => n.props?.["data-t3-pill-free-text"] === "true").props.value, "restored multi note");
+  findOne(tree2, (n) => n.props?.["data-t3-pill-question-id"] === "moq-plsitt-2").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(submittedPayloads[1], {
+    id: "moq-plsitt-2",
+    body: {
+      answers: {
+        "p-multi": {
+          selected_option_ids: ["lint", "unit", "e2e"],
+          selected_labels: ["Lint", "Unit tests", "E2E"],
+          free_text: "restored multi note",
+        },
+      },
+      answer_source: null,
+    },
+  });
+  host2.cleanup();
+
+  // --- Test Case 3: single-choice, allow_free_text: true (placeholder + note-only OR option+note) ---
+  const host3 = makeStatefulReact();
+  const render3 = () => {
+    host3.reset();
+    const t = NativeBottomPill({
+      React: host3.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+      initialQuestions: [singleWithFree],
+      disableLiveUpdates: true,
+    });
+    host3.flush();
+    return t;
+  };
+  let tree3 = render3();
+  tree3 = openQuestionRow(tree3, render3, "moq-plsitt-3");
+  const ta3 = findOne(tree3, (n) => n.props?.["data-t3-pill-free-text"] === "true");
+  assert.equal(ta3.props.placeholder, "Add a note or custom answer…");
+  assert.equal(findOne(tree3, (n) => n.props?.["data-t3-pill-composer"] === "true").props["data-t3-pill-note-mode"], "free-text-or-note");
+  ta3.props.onChange({ target: { value: "custom answer alone" } });
+  tree3 = render3();
+  assert.equal(findOne(tree3, (n) => n.props?.["data-t3-pill-action"] === "submit").props.disabled, false, "free_text alone allowed when allow_free_text is true");
+  // Now also select Canary -> both sent together
+  findOne(tree3, (n) => n.props?.["data-t3-pill-option-id"] === "canary").props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree3 = render3();
+  findOne(tree3, (n) => n.props?.["data-t3-pill-question-id"] === "moq-plsitt-3").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(submittedPayloads[2], {
+    id: "moq-plsitt-3",
+    body: {
+      answers: {
+        "p-free": {
+          selected_option_ids: ["canary"],
+          selected_labels: ["Canary"],
+          free_text: "custom answer alone",
+        },
+      },
+      answer_source: null,
+    },
+  });
+  host3.cleanup();
+});
+
+test("markdown_review R1 fix 1: 40 KiB draft survives pagehide unload handler", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const listeners = new Map();
+  const fakeWindow = {
+    addEventListener: (name, fn) => {
+      const list = listeners.get(name) ?? [];
+      list.push(fn);
+      listeners.set(name, list);
+    },
+    removeEventListener: (name, fn) => {
+      const list = listeners.get(name) ?? [];
+      listeners.set(name, list.filter((f) => f !== fn));
+    },
+    getSelection: () => null,
+  };
+  const fakeDocument = {
+    visibilityState: "visible",
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  globalThis.window = fakeWindow;
+  globalThis.document = fakeDocument;
+  try {
+    const original = "# Big Doc\n\nInitial content.\n";
+    const bigEdit = `# Big Doc\n\n${"x".repeat(40 * 1024)}\n`;
+    const savedDrafts = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch, opts) => {
+        savedDrafts.push({ id, patch, opts });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-40k",
+      status: "open",
+      title: "Large markdown edit",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-40k",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Review large doc.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: {
+            content: original,
+            allow_edit: true,
+            allow_comments: true,
+          },
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-40k",
+        context: { chatKey: "hq0:t-mdr-40k", threadId: "t-mdr-40k", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    const row = findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-40k");
+    row.props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit").props.onClick();
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true").props.onChange({ target: { value: bigEdit } });
+    tree = render();
+
+    // Fire pagehide immediately while the debounced draft save is still pending.
+    const pageHideHandlers = listeners.get("pagehide") ?? [];
+    assert.ok(pageHideHandlers.length > 0, "pagehide listener registered");
+    for (const fn of pageHideHandlers) fn();
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(savedDrafts.length, 1, "40 KiB markdown_review draft must be flushed on pagehide");
+    assert.equal(savedDrafts[0].opts.keepalive, true);
+    assert.equal(savedDrafts[0].patch.doc.markdown_review.edited_content.length, bigEdit.length);
+    host.cleanup();
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R1 fix 2: selecting the second occurrence anchors at its true offset", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const source = "Intro section to confirm totals before shipping. Summary step to confirm totals after review.";
+  const firstIdx = source.indexOf("confirm totals");
+  const secondIdx = source.indexOf("confirm totals", firstIdx + 1);
+  assert.ok(firstIdx >= 0 && secondIdx > firstIdx);
+
+  const textNode = { nodeType: 3, textContent: source };
+  const fakeContainer = {
+    textContent: source,
+    childNodes: [textNode],
+    contains: (node) => node === fakeContainer || node === textNode,
+  };
+  globalThis.document = {
+    createRange: () => ({
+      startOffset: 0,
+      selectNodeContents: () => {},
+      setEnd: (_node, off) => {
+        globalThis.__lastRangeEnd = off;
+      },
+      toString: () => source.slice(0, globalThis.__lastRangeEnd),
+    }),
+  };
+  globalThis.window = {
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => "confirm totals",
+      getRangeAt: () => ({
+        startContainer: textNode,
+        startOffset: secondIdx,
+        endContainer: textNode,
+        endOffset: secondIdx + "confirm totals".length,
+      }),
+      removeAllRanges: () => {},
+    }),
+  };
+
+  try {
+    const savedDrafts = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-dup",
+      status: "open",
+      title: "Duplicate selection test",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-dup",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Select repeated phrase.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: {
+            content: source,
+            allow_edit: true,
+            allow_comments: true,
+          },
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-dup",
+        context: { chatKey: "hq0:t-mdr-dup", threadId: "t-mdr-dup", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-dup").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    const docDiv = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true");
+    docDiv.props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Second occurrence note" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const savedComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    assert.equal(savedComment.quote, "confirm totals");
+    assert.equal(savedComment.start_offset, secondIdx, "must anchor at the second occurrence start offset");
+    assert.equal(savedComment.end_offset, secondIdx + "confirm totals".length, "must anchor at the second occurrence end offset");
+    host.cleanup();
+  } finally {
+    delete globalThis.__lastRangeEnd;
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R1 fix 3: submitting with overall note auto-commits open unsaved inline comment draft", async () => {
+  const original = "# Plan\n\nCheck totals.\n";
+  const answerCalls = [];
+  const fakeClient = {
+    listQuestions: async () => [],
+    saveQuestionDraft: async (id, patch) => ({ id, status: "open", draft_answers: patch }),
+    answerQuestion: async (id, body) => {
+      answerCalls.push({ id, body });
+      return { status: "answered" };
+    },
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+  const question = {
+    id: "moq-mdr-unsaved",
+    status: "open",
+    title: "Unsaved inline comment test",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-unsaved",
+    prompts: [
+      {
+        id: "doc",
+        prompt: "Review doc.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: {
+          content: original,
+          allow_edit: true,
+          allow_comments: true,
+        },
+      },
+    ],
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-unsaved",
+      context: { chatKey: "hq0:t-mdr-unsaved", threadId: "t-mdr-unsaved", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [question],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-unsaved").props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  // Type an overall note so Submit becomes enabled.
+  findOne(tree, (n) => n.props?.["data-t3-pill-free-text"] === "true").props.onChange({ target: { value: "Overall LGTM" } });
+  tree = render();
+
+  // Open an inline comment draft and type text WITHOUT clicking Save comment.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-add-comment"] === "true").props.onClick();
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-quote-input"] === "true").props.onChange({ target: { value: "Check totals." } });
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Double check tax row" } });
+  tree = render();
+
+  // Submit directly; the open inline comment draft must be included.
+  const form = findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true");
+  await form.props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(answerCalls.length, 1);
+  assert.equal(answerCalls[0].body.answers.doc.free_text, "Overall LGTM");
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments.length, 1);
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments[0].quote, "Check totals.");
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments[0].comment, "Double check tax row");
+  host.cleanup();
+});
+
+test("markdown_review R1 fix 4: comment limit counts Unicode scalar values (emoji surrogate pairs)", () => {
+  const commentWithEmoji = `${"a".repeat(3999)}🚀`;
+  assert.equal(commentWithEmoji.length, 4001, "UTF-16 length is 4001");
+  assert.equal(unicodeCharCount(commentWithEmoji), MAX_MARKDOWN_REVIEW_COMMENT_CHARS, "Unicode scalar count is 4000");
+  assert.equal(sliceUnicodeChars(commentWithEmoji, MAX_MARKDOWN_REVIEW_COMMENT_CHARS), commentWithEmoji, "must preserve final emoji");
+
+  const overLimit = `${"a".repeat(3999)}🚀🚀`;
+  const clamped = sliceUnicodeChars(overLimit, MAX_MARKDOWN_REVIEW_COMMENT_CHARS);
+  assert.equal(unicodeCharCount(clamped), MAX_MARKDOWN_REVIEW_COMMENT_CHARS);
+  assert.equal(clamped.endsWith("🚀"), true, "must not split surrogate pair");
+});
+
+test("markdown_review R1 fix 5: validates 65,536-byte limit and rejects 65,538-byte edited_content in UI and API client", async () => {
+  const original = "# Size check\n";
+  const exact65536 = "a".repeat(MAX_MARKDOWN_REVIEW_CONTENT_BYTES);
+  const over65538 = "a".repeat(MAX_MARKDOWN_REVIEW_CONTENT_BYTES + 2);
+  assert.equal(utf8ByteLength(exact65536), 65536);
+  assert.equal(utf8ByteLength(over65538), 65538);
+
+  const question = {
+    id: "moq-mdr-size",
+    status: "open",
+    title: "Size validation test",
+    prompts: [
+      {
+        id: "doc",
+        prompt: "Check size limit.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: {
+          content: original,
+          allow_edit: true,
+          allow_comments: true,
+        },
+      },
+    ],
+  };
+
+  assert.equal(
+    validateQuestionDrafts(question, {
+      doc: { selectedOptionIds: [], freeText: "", markdownReview: { editedContent: exact65536, comments: [] } },
+    }).valid,
+    true,
+    "65,536 bytes must pass validation",
+  );
+  const overRes = validateQuestionDrafts(question, {
+    doc: { selectedOptionIds: [], freeText: "", markdownReview: { editedContent: over65538, comments: [] } },
+  });
+  assert.equal(overRes.valid, false, "65,538 bytes must fail validation");
+  assert.match(overRes.error, /65,536/);
+
+  let fetchCalls = 0;
+  const apiClient = createMomentoApiClient({
+    origin: "https://momento.example.test",
+    fetchImpl: async (url) => {
+      if (String(url).includes("widget-token") || String(url).includes("/auth/")) {
+        return new Response(JSON.stringify({ token: "tok", expires_at: new Date(Date.now() + 300_000).toISOString() }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ id: "moq-mdr-size", status: "open" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  await apiClient.saveQuestionDraft("moq-mdr-size", {
+    doc: { selected_option_ids: [], selected_labels: [], markdown_review: { edited_content: exact65536 } },
+  });
+  assert.equal(fetchCalls, 1, "65,536-byte draft passes API client");
+
+  await assert.rejects(
+    () => apiClient.saveQuestionDraft("moq-mdr-size", {
+      doc: { selected_option_ids: [], selected_labels: [], markdown_review: { edited_content: over65538 } },
+    }),
+    (err) => err?.code === "MARKDOWN_REVIEW_CONTENT_TOO_LARGE",
+  );
+  await assert.rejects(
+    () => apiClient.answerQuestion("moq-mdr-size", {
+      answers: {
+        doc: { selected_option_ids: [], selected_labels: [], markdown_review: { edited_content: over65538 } },
+      },
+    }),
+    (err) => err?.code === "MARKDOWN_REVIEW_CONTENT_TOO_LARGE",
+  );
+  assert.equal(fetchCalls, 1, "oversized payloads must be rejected client-side before fetch");
+});
+
+test("markdown_review R1 fix 6: CSS wraps long fenced code lines inside markdown review preview", () => {
+  const cssPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/native-bottom-pill.css");
+  const css = fs.readFileSync(cssPath, "utf8");
+  assert.match(
+    css,
+    /\.t3-native-bottom-pill\s+\.mo-mdr-doc\s+\.question-markdown\s+pre[\s\S]*?white-space:\s*pre-wrap;[\s\S]*?overflow-wrap:\s*anywhere;[\s\S]*?word-break:\s*break-word;/,
+  );
 });
