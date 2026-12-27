@@ -26,6 +26,8 @@ import {
   NativeBottomPill,
   buildCanonicalIssueUrl,
   clearSharedMomentoApiClients,
+  collectMarkdownImageUrls,
+  extractOptionPreview,
   formatActionBadge,
   formatDurationInput,
   formatDurationLabel,
@@ -34,7 +36,9 @@ import {
   formatGrantScope,
   nearestStopIndex,
   parseCustomDurationInput,
+  renderQuestionMarkdown,
   resolveDurationControlSpec,
+  safeQuestionImageUrl,
   scanHiddenChars,
   selectDefaultPillTab,
   validateDurationValue,
@@ -4023,4 +4027,293 @@ test("NativeBottomPill voice stop works against real createVoiceDockStore and pr
 
   host.cleanup();
   rejectHost.cleanup();
+});
+
+function collectText(node) {
+  if (node == null || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(collectText).join("");
+  if (typeof node === "object" && node.props) return collectText(node.props.children);
+  return "";
+}
+
+test("mo-ftoz84: safeQuestionImageUrl validates attachment/https/raster data URLs and blocks unsafe schemes and cross-origin auth", async () => {
+  const origin = "https://momento.example";
+
+  // Allowed relative Momento attachment path (needsAuth: true)
+  const rel = safeQuestionImageUrl("/api/v1/projects/ThomasMcFarlane/Kinetta/attachments/a2c14020", origin);
+  assert.deepEqual(rel, {
+    url: "/api/v1/projects/ThomasMcFarlane/Kinetta/attachments/a2c14020",
+    needsAuth: true,
+    kind: "attachment",
+  });
+
+  // Allowed same-origin Momento attachment URL (needsAuth: true)
+  const sameOrigin = safeQuestionImageUrl(`${origin}/api/v1/projects/org/repo/attachments/att-1`, origin);
+  assert.equal(sameOrigin?.needsAuth, true);
+  assert.equal(sameOrigin?.kind, "attachment");
+
+  // Cross-origin https URL is allowed for display, NEVER needsAuth (no bearer token leak)
+  const crossOrigin = safeQuestionImageUrl("https://cdn.other.example/api/v1/projects/org/repo/attachments/att-1", origin);
+  assert.equal(crossOrigin?.needsAuth, false);
+  assert.equal(crossOrigin?.kind, "external");
+
+  // Raster data URIs allowed within 256 KiB
+  const pngData = "data:image/png;base64,iVBORw0KGgo=";
+  assert.deepEqual(safeQuestionImageUrl(pngData, origin), { url: pngData, needsAuth: false, kind: "data" });
+
+  // Rejected unsafe schemes, SVG data URIs, traversal, credentials, oversized data URIs
+  assert.equal(safeQuestionImageUrl("javascript:alert(1)", origin), null);
+  assert.equal(safeQuestionImageUrl("vbscript:msgbox(1)", origin), null);
+  assert.equal(safeQuestionImageUrl("data:text/html,<script>alert(1)</script>", origin), null);
+  assert.equal(safeQuestionImageUrl("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", origin), null);
+  assert.equal(safeQuestionImageUrl("https://user:pass@example.com/a.png", origin), null);
+  assert.equal(safeQuestionImageUrl("/api/v1/projects/org/repo/attachments/../secret", origin), null);
+  assert.equal(safeQuestionImageUrl("//evil.example/a.png", origin), null);
+  assert.equal(safeQuestionImageUrl(`data:image/png;base64,${"A".repeat(270_000)}`, origin), null);
+
+  // extractOptionPreview supports both option.preview and top-level fallbacks
+  assert.deepEqual(
+    extractOptionPreview({
+      id: "o1",
+      label: "Approve",
+      preview: { image_url: "/api/v1/projects/o/r/attachments/1", caption: "Grid preview", alt: "Grid alt" },
+    }),
+    {
+      imageUrl: "/api/v1/projects/o/r/attachments/1",
+      caption: "Grid preview",
+      alt: "Grid alt",
+      aspectRatio: null,
+    },
+  );
+  assert.equal(extractOptionPreview({ id: "o2", label: "No preview" }), null);
+
+  // collectMarkdownImageUrls only returns auth-needed Momento attachment paths
+  assert.deepEqual(
+    collectMarkdownImageUrls("Look:\n![A](/api/v1/projects/o/r/attachments/a1)\n![B](https://cdn.example/b.png)", origin),
+    ["/api/v1/projects/o/r/attachments/a1"],
+  );
+
+  // fetchAttachmentBlob attaches Bearer token ONLY to same-origin Momento URLs
+  const fetchCalls = [];
+  const client = createMomentoApiClient({
+    origin,
+    tokenExchangeImpl: async () => ({
+      token: "motw_test_token",
+      expires_in_secs: 60,
+    }),
+    fetchImpl: async (url, init) => {
+      fetchCalls.push({ url: String(url), headers: init?.headers ?? {} });
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (String(k).toLowerCase() === "content-type" ? "image/png" : "") },
+        blob: async () => ({ type: "image/png", size: 4 }),
+      };
+    },
+  });
+
+  // Cross-origin URL must be rejected without issuing any fetch
+  const rejectedCross = await client.fetchAttachmentBlob("https://evil.example/api/v1/projects/o/r/attachments/x");
+  assert.equal(rejectedCross, null);
+  assert.equal(fetchCalls.length, 0, "must never send request or Bearer auth to cross-origin URL");
+
+  // Same-origin relative attachment URL fetches with Bearer auth
+  const blob = await client.fetchAttachmentBlob("/api/v1/projects/o/r/attachments/ok-1");
+  assert.ok(blob);
+  const attCall = fetchCalls.find((c) => c.url.includes("/attachments/ok-1"));
+  assert.ok(attCall);
+  assert.equal(attCall.headers.Authorization, "Bearer motw_test_token");
+});
+
+test("mo-ftoz84: Markdown renders block & inline images (never raw !alt) and nested lists", () => {
+  const origin = "https://momento.example";
+  const md = [
+    "Intro text",
+    "![Contact Sheet](/api/v1/projects/ThomasMcFarlane/Kinetta/attachments/a2c14020)",
+    "Inline ![Mini](https://cdn.example/mini.png) here",
+    "- **Key fixes:**",
+    "  - Scene 1: Crawl toward Mjolnir",
+    "  - Scene 2: Unmasked lift",
+    "- Next top bullet",
+  ].join("\n");
+
+  const zoomEvents = [];
+  const tree = renderQuestionMarkdown(jsx, md, {
+    inline: false,
+    momentoOrigin: origin,
+    resolveImageSrc: (u) => (u.startsWith("/api/v1/") ? `blob:${u}` : u),
+    onZoomImage: (payload) => zoomEvents.push(payload),
+  });
+
+  // Must NOT contain raw "!Contact Sheet" or "!Mini" text anywhere
+  const texts = collectText(tree);
+  assert.ok(!texts.includes("!Contact Sheet"), `must not render raw !alt text: ${texts}`);
+  assert.ok(!texts.includes("!Mini"), `must not render raw inline !alt text: ${texts}`);
+
+  // Both block and inline images render as <img>
+  const imgs = findNodes(tree, (n) => n.type === "img");
+  assert.equal(imgs.length, 2, "expected 2 rendered <img> elements");
+  assert.equal(imgs[0].props.src, "blob:/api/v1/projects/ThomasMcFarlane/Kinetta/attachments/a2c14020");
+  assert.equal(imgs[0].props.alt, "Contact Sheet");
+  assert.equal(imgs[1].props.src, "https://cdn.example/mini.png");
+  assert.equal(imgs[1].props.alt, "Mini");
+
+  // Zoom button on Markdown image opens lightbox payload
+  const zoomBtns = findNodes(tree, (n) => n.type === "button" && n.props?.className === "mo-preview-zoom-btn");
+  assert.equal(zoomBtns.length, 2);
+  let stopped = false;
+  zoomBtns[0].props.onClick({ stopPropagation() { stopped = true; }, preventDefault() {} });
+  assert.equal(stopped, true);
+  assert.equal(zoomEvents.length, 1);
+  assert.equal(zoomEvents[0].src, "blob:/api/v1/projects/ThomasMcFarlane/Kinetta/attachments/a2c14020");
+
+  // Nested unordered list: top-level <ul> contains <li> with a nested <ul> for Scene 1 & Scene 2
+  const topUl = findOne(tree, (n) => n.type === "ul");
+  assert.ok(topUl, "expected top-level <ul>");
+  const nestedUl = findOne(topUl.props.children, (n) => n.type === "ul");
+  assert.ok(nestedUl, "expected nested <ul> inside parent <li>");
+  const nestedItems = findNodes(nestedUl, (n) => n.type === "li");
+  assert.equal(nestedItems.length, 2, "expected 2 nested sub-bullet <li> items");
+  assert.match(collectText(nestedItems[0]), /Scene 1/);
+  assert.match(collectText(nestedItems[1]), /Scene 2/);
+});
+
+test("mo-ftoz84: option preview image, caption, and zoom lightbox work without toggling selection and revoke blob URLs on unmount", async () => {
+  const origin = "https://momento.example";
+  const createdUrls = [];
+  const revokedUrls = [];
+  const origCreateObjectURL = globalThis.URL.createObjectURL;
+  const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+  globalThis.URL.createObjectURL = (blob) => {
+    const id = `blob:mock-${createdUrls.length + 1}-${blob?.size ?? 0}`;
+    createdUrls.push(id);
+    return id;
+  };
+  globalThis.URL.revokeObjectURL = (url) => {
+    revokedUrls.push(url);
+  };
+
+  try {
+    const fetchedUrls = [];
+    const fakeClient = {
+      origin,
+      fetchAttachmentBlob: async (url) => {
+        fetchedUrls.push(url);
+        return { type: "image/png", size: 42 };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+    };
+
+    const question = {
+      id: "moq-preview-1",
+      title: "We Are Never Alone (v5)",
+      context: "![Contact Sheet](/api/v1/projects/ThomasMcFarlane/Kinetta/attachments/ctx-1)\n- Parent\n  - Child",
+      status: "open",
+      thread_key: "t3:preview",
+      prompts: [
+        {
+          id: "p-prev",
+          prompt: "How does the 3D blocking look?",
+          multi_select: false,
+          options: [
+            {
+              id: "opt-approve",
+              label: "Approve Shooting Screenplay",
+              description: "Lock all 8 scenes.",
+              recommended: true,
+              preview: {
+                image_url: "/api/v1/projects/ThomasMcFarlane/Kinetta/attachments/opt-1",
+                caption: "Full 8-scene articulated 3D mannequin previs grid",
+                alt: "8-scene previs grid",
+              },
+            },
+            {
+              id: "opt-revise",
+              label: "Revise Act I-IV",
+              description: "Need tweaks.",
+            },
+          ],
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: fakeClient,
+        widgetId: "native-pill-preview-test",
+        context: { chatKey: "t3:preview", threadId: "t-prev", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    // Wait for async fetchAttachmentBlob promises to resolve
+    await new Promise((r) => setTimeout(r, 10));
+    tree = render();
+
+    assert.ok(fetchedUrls.includes("/api/v1/projects/ThomasMcFarlane/Kinetta/attachments/ctx-1"));
+    assert.ok(fetchedUrls.includes("/api/v1/projects/ThomasMcFarlane/Kinetta/attachments/opt-1"));
+    assert.equal(createdUrls.length, 2, "created blob object URLs for both markdown and option preview images");
+
+    // Option preview image & caption rendered
+    const previewWrap = findOne(tree, (n) => n.props?.["data-t3-pill-option-preview"] === "opt-approve");
+    assert.ok(previewWrap, "expected option preview wrapper");
+    const previewImg = findOne(previewWrap, (n) => n.type === "img" && n.props?.className === "ast-qopt-preview-img");
+    assert.ok(previewImg, "expected option preview <img>");
+    assert.ok(previewImg.props.src.startsWith("blob:mock-"));
+    assert.match(collectText(previewWrap), /Full 8-scene articulated 3D mannequin previs grid/);
+
+    // Clicking zoom opens lightbox and MUST NOT toggle option selection
+    const zoomBtn = findOne(previewWrap, (n) => n.type === "button" && n.props?.className === "mo-preview-zoom-btn");
+    assert.ok(zoomBtn, "expected zoom overlay button");
+    let zoomStopped = false;
+    zoomBtn.props.onClick({ stopPropagation() { zoomStopped = true; }, preventDefault() {} });
+    assert.equal(zoomStopped, true);
+
+    tree = render();
+    const lightbox = findOne(tree, (n) => n.props?.["data-t3-pill-lightbox"] === "true");
+    assert.ok(lightbox, "expected lightbox dialog to open");
+    const optBtn = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "opt-approve");
+    assert.equal(optBtn.props["aria-checked"], "false", "clicking zoom must NOT select the option");
+
+    // Clicking close button closes lightbox
+    const closeBtn = findOne(lightbox, (n) => n.type === "button" && n.props?.className === "mo-preview-lightbox-close");
+    closeBtn.props.onClick({ stopPropagation() {} });
+    tree = render();
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-lightbox"] === "true"), null);
+
+    // Reopen and close via Escape key on pill container
+    const zoomBtn2 = findOne(
+      findOne(tree, (n) => n.props?.["data-t3-pill-option-preview"] === "opt-approve"),
+      (n) => n.type === "button" && n.props?.className === "mo-preview-zoom-btn",
+    );
+    zoomBtn2.props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-lightbox"] === "true"));
+    tree.props.onKeyDown({ key: "Escape", stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-lightbox"] === "true"), null);
+
+    // Unmount revokes all created blob object URLs
+    host.cleanup();
+    assert.equal(revokedUrls.length, 2, "unmount must revoke all created blob object URLs");
+    for (const url of createdUrls) {
+      assert.ok(revokedUrls.includes(url), `expected revoked URL ${url}`);
+    }
+  } finally {
+    globalThis.URL.createObjectURL = origCreateObjectURL;
+    globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+  }
 });

@@ -1897,6 +1897,61 @@ export function createMomentoApiClient({
     return Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
   }
 
+  const ALLOWED_ATTACHMENT_IMAGE_TYPES = new Set([
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/webp",
+    "image/gif",
+  ]);
+
+  function sanitizeSameOriginAttachmentUrl(rawUrl) {
+    if (typeof rawUrl !== "string") return null;
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.startsWith("//") || /[\u0000-\u001F\u007F]/.test(trimmed)) return null;
+    if (trimmed.startsWith("/api/v1/")) {
+      if (trimmed.includes("..")) return null;
+      return trimmed;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.username || parsed.password) return null;
+      if (parsed.origin !== validOrigin) return null;
+      if (!parsed.pathname.startsWith("/api/v1/") || parsed.pathname.includes("..")) return null;
+      return parsed.href;
+    } catch {
+      return null;
+    }
+  }
+
+  async function fetchAttachmentBlob(rawUrl, signal = undefined) {
+    const safeUrl = sanitizeSameOriginAttachmentUrl(rawUrl);
+    if (!safeUrl) return null;
+    try {
+      const response = await authedFetch(safeUrl, {
+        method: "GET",
+        accept: "image/png,image/jpeg,image/webp,image/gif",
+        signal,
+      });
+      if (!response.ok) return null;
+      const rawCt = response.headers?.get?.("content-type")
+        ?? response.headers?.get?.("Content-Type")
+        ?? "";
+      const mediaType = rawCt.split(";")[0]?.trim().toLowerCase() ?? "";
+      if (!ALLOWED_ATTACHMENT_IMAGE_TYPES.has(mediaType)) return null;
+      if (typeof response.blob === "function") {
+        return await response.blob();
+      }
+      if (typeof response.arrayBuffer === "function" && typeof Blob === "function") {
+        const buf = await response.arrayBuffer();
+        return new Blob([buf], { type: mediaType });
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   const iconDataUriCache = new Map();
   const iconFetchInFlight = new Map();
 
@@ -2286,6 +2341,7 @@ export function createMomentoApiClient({
     getOrchestratorStatus,
     listProjectLinks,
     fetchProjectIconDataUri,
+    fetchAttachmentBlob,
     loadPinnedFeedData,
     startLiveUpdates,
   };
