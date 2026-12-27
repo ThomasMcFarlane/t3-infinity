@@ -3352,9 +3352,12 @@ test("mo-pqkcym #3 & #4: voice capsule crescent CSS removed, bottom-bar ticker p
   assert.match(nativeCss, /\.t3-np-voice-dock\s+\[data-slot="voice-input-pill"\]/);
   assert.match(slotCss, /\.t3-composer-voice-dock\[data-t3-native-voice-dock="true"\]\s+\[data-slot="voice-input-pill"\]/);
 
-  // When expanded and voice is active, let the pill shell expand spaciously
-  // while keeping tabs clipped with min-width: 0 (no 520px squeeze).
-  assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*720px/s);
+  // When expanded and voice is active, keep the pill shell strictly bounded to
+  // its normal width (420px standard / 580px wide) — never expand to 720px —
+  // while keeping tabs clipped with min-width: 0 (mo-1j2mzu).
+  assert.doesNotMatch(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*720px/s);
+  assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*min\(100%,\s*420px\)/s);
+  assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell\.is-wide:not\(\.is-closed\)\s*\{[^}]*min\(100%,\s*580px\)/s);
   assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*overflow-x:\s*clip;/s);
   assert.doesNotMatch(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*520px/s);
   assert.match(nativeCss, /\.t3-native-bottom-pill\s+\.ast-shell:not\(\.is-closed\)\s+\.ast-tab\.is-own\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/s);
@@ -12087,17 +12090,47 @@ test("mo-eij00q: Running tab NEVER shows active count (collapsed or expanded) an
   }
 });
 
-test("mo-eij00q: voice-active CSS avoids 520px squeeze and keeps pill bar/popup spacious with overflow-x clip", () => {
+test("mo-eij00q & mo-1j2mzu: voice-active CSS keeps open pill shell and working tab strictly bounded with overflow-x clip", () => {
   const nativeCss = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
   assert.doesNotMatch(
     nativeCss,
     /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*520px/s,
     "must not squeeze .ast-tabs to min(100%, 520px) when voice dock is active",
   );
+  assert.doesNotMatch(
+    nativeCss,
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*720px/s,
+    "must not expand open pill shell to 720px when voice dock is active (mo-1j2mzu)",
+  );
   assert.match(
     nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*min\(100%,\s*720px\)/s,
-    "expanded pill shell widens gracefully when voice dock is active",
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*width:\s*min\(100%,\s*420px\);[^}]*max-width:\s*calc\(100%\s*-\s*\(var\(--t3-np-pad-x\)\s*\*\s*2\)\);/s,
+    "expanded pill shell keeps bounded 420px width when voice dock is active (mo-1j2mzu)",
+  );
+  assert.match(
+    nativeCss,
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell\.is-wide:not\(\.is-closed\)\s*\{[^}]*width:\s*min\(100%,\s*580px\);[^}]*max-width:\s*calc\(100%\s*-\s*\(var\(--t3-np-pad-x\)\s*\*\s*2\)\);/s,
+    "wide expanded pill shell keeps bounded 580px width when voice dock is active (mo-1j2mzu)",
+  );
+  assert.match(
+    nativeCss,
+    /\.t3-native-bottom-pill\s+\.ast-tab-group\.is-own:not\(\.is-fleet-static\)\s*\{[^}]*max-width:\s*240px;/s,
+    "active working tab group stays capped at 240px (mo-1j2mzu)",
+  );
+  assert.match(
+    nativeCss,
+    /\.t3-native-bottom-pill\s+\.ast-shell:not\(\.is-closed\)\s+\.ast-tab\.is-own:not\(\.is-fleet-static\)\s*\{[^}]*max-width:\s*240px;/s,
+    "active working tab button stays capped at 240px when pill is open (mo-1j2mzu)",
+  );
+  assert.doesNotMatch(
+    nativeCss,
+    /\.t3-native-bottom-pill\s+\.ast-shell:not\(\.is-closed\)\s+\.ast-tab\.is-own:not\(\.is-fleet-static\)\s*\{[^}]*max-width:\s*none;/s,
+    "open pill must not remove max-width cap on active working tab (mo-1j2mzu)",
+  );
+  assert.match(
+    nativeCss,
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell\.is-closed\s+\.ast-tabs\s*\{[^}]*width:\s*auto;[^}]*max-width:\s*100%;[^}]*min-width:\s*0;[^}]*overflow-x:\s*clip;/s,
+    "collapsed voice-active tabs stay bounded with overflow-x: clip (mo-1j2mzu)",
   );
   assert.match(
     nativeCss,
@@ -12109,21 +12142,32 @@ test("mo-eij00q: voice-active CSS avoids 520px squeeze and keeps pill bar/popup 
     /\.t3-native-bottom-pill\s+\.ast-tab\.is-own\.is-fleet-static[\s\S]*?flex:\s*0\s+0\s+auto;/,
     "idle fleet-only static icon stays compact",
   );
-  // Mobile responsive voice-active rules: shrinkable/wrappable voice dock so Running & collapse chevron remain visible.
+  // Dedicated full-width voice dock row on all viewports (desktop & mobile) so the
+  // Working/Running tab never collapses or clips in 3-tab or 4-tab layouts (mo-1j2mzu).
   assert.match(
     nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.t3-np-voice-dock\s*\{[^}]*flex:\s*0\s+1\s+auto;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/s,
-    "voice dock can shrink with min-width: 0 when active",
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*flex-wrap:\s*wrap;[^}]*overflow-x:\s*clip;/s,
+    "voice-active tab bar wraps cleanly on all viewports (mo-1j2mzu)",
   );
   assert.match(
     nativeCss,
-    /@media\s*\(max-width:\s*640px\)[\s\S]*?\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*flex-wrap:\s*wrap;/s,
-    "voice-active tab bar wraps cleanly on narrow viewports",
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.t3-np-voice-dock\s*\{[^}]*order:\s*-1;[^}]*flex:\s*1\s+0\s+100%;[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow-x:\s*clip;/s,
+    "voice dock uses its own dedicated full-width row on all viewports (mo-1j2mzu)",
   );
   assert.match(
     nativeCss,
-    /@media\s*\(max-width:\s*640px\)[\s\S]*?\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.t3-np-voice-dock\s*\{[^}]*order:\s*-1;[^}]*flex:\s*1\s+0\s+100%;/s,
-    "voice dock wraps onto its own full-width row on narrow viewports",
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s+\.ast-tab-group\.is-own,\s*\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tab-group\.is-own\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*min-width:\s*72px;[^}]*max-width:\s*240px;/s,
+    "open voice-active working tab group selector outranks base min-width: 0 rule (mo-1j2mzu R2)",
+  );
+  assert.match(
+    nativeCss,
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tab-group\.is-own\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*min-width:\s*72px;[^}]*max-width:\s*240px;/s,
+    "working tab group keeps readable width and 240px cap when voice dock is active (mo-1j2mzu)",
+  );
+  assert.match(
+    nativeCss,
+    /@media\s*\(max-width:\s*640px\)[\s\S]*?\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell\.is-closed\s+\.ast-tabs\s*\{[^}]*width:\s*100%;/s,
+    "collapsed voice-active tab bar fills narrow mobile viewports cleanly",
   );
 });
 
