@@ -60,7 +60,54 @@ class TestToastUpgradePatcher(unittest.TestCase):
                     self.assertEqual(res.returncode, 0, f"{name} failed node --check: {res.stderr}")
             checked += 1
 
-        self.assertGreater(checked, 0, "Expected at least one cached upstream bundle (0.1.17 or 0.1.19)")
+        if checked == 0:
+            self.skipTest("No cached upstream 0.1.17/0.1.19 bundles available on this host")
+
+    def test_synthetic_transforms_0117_and_0119(self):
+        patcher = load_patcher()
+        for label, main_old, ow_parts, sp_old in (
+            (
+                "0.1.17",
+                patcher.V0117_MAIN_TOAST_OLD,
+                (
+                    patcher.V0117_OW_ROOT_OLD,
+                    patcher.V0117_OW_TIMER_OLD,
+                    patcher.V0117_OW_CLOSE_OLD,
+                    patcher.V0117_OW_W9N_CALL_OLD,
+                    patcher.V0117_OW_W9N_SIG_OLD,
+                    patcher.V0117_OW_ACTION_OLD,
+                ),
+                patcher.V0117_SP_OLD,
+            ),
+            (
+                "0.1.19",
+                patcher.V0119_MAIN_TOAST_OLD,
+                (
+                    patcher.V0119_OW_ROOT_OLD,
+                    patcher.V0119_OW_TIMER_OLD,
+                    patcher.V0119_OW_CLOSE_OLD,
+                    patcher.V0119_OW_HIN_CALL_OLD,
+                    patcher.V0119_OW_HIN_SIG_OLD,
+                    patcher.V0119_OW_ACTION_OLD,
+                ),
+                patcher.V0119_SP_OLD,
+            ),
+        ):
+            main_out = patcher.transform_main(main_old)
+            ow_out = patcher.transform_owner_window(" ".join(ow_parts))
+            sp_out = patcher.transform_settings_panels(sp_old)
+            self.assertIn("t3NotificationToast:!0", main_out, label)
+            self.assertIn("trialToastCountdownBar", ow_out, label)
+            self.assertIn("trialToastSplitActionButton", ow_out, label)
+            self.assertIn('aria-label":`Close notification`', ow_out, label)
+            self.assertIn("trialToastDurationSettingsRow", sp_out, label)
+
+        with self.assertRaises(ValueError):
+            patcher.transform_main("no anchor here")
+        with self.assertRaises(ValueError):
+            patcher.transform_owner_window("no anchor here")
+        with self.assertRaises(ValueError):
+            patcher.transform_settings_panels("no anchor here")
 
     def test_css_injected_in_chat_splits(self):
         chat_splits = (ROOT / "src" / "chat_splits.py").read_text()
