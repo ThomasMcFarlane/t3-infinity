@@ -2832,3 +2832,532 @@ test("mo-8dwwz6 R5 #5: partial refresh evicts host_context.chat_key-only questio
   host.cleanup();
   harness.dispose();
 });
+
+test("mo-8dwwz6 R6 #1: conflicting host_context thread keys are rejected across thread, project, inbox scopes and sidebar aggregation", () => {
+  const conflictingChatAndThread = {
+    id: "r6-host-conflict-1",
+    title: "Conflicting host chat_key vs thread_key approval",
+    project: "ThomasMcFarlane/t3-infinity",
+    status: "open",
+    host_context: { chat_key: "hq0:worker", thread_key: "hq1:worker" },
+    approval: { id: "ap-r6-1", action: "host_ssh" },
+  };
+  const conflictingCamelAndId = {
+    id: "r6-host-conflict-2",
+    title: "Conflicting host chatKey vs thread_id approval",
+    project: "ThomasMcFarlane/t3-infinity",
+    status: "open",
+    host_context: { chatKey: "hq0:worker", thread_id: "hq1:worker" },
+    approval: { id: "ap-r6-2", action: "host_ssh" },
+  };
+  const conflictingChatAndEnv = {
+    id: "r6-host-conflict-3",
+    title: "Conflicting host chat_key vs environment_id approval",
+    project: "ThomasMcFarlane/t3-infinity",
+    status: "open",
+    host_context: { chat_key: "hq0:worker", environment_id: "hq1", thread_id: "worker" },
+    approval: { id: "ap-r6-3", action: "host_ssh" },
+  };
+  const allConflicting = [conflictingChatAndThread, conflictingCamelAndId, conflictingChatAndEnv];
+
+  assert.deepEqual(
+    filterQuestionsByScope(allConflicting, {
+      scope: "thread",
+      chatKey: "hq0:worker",
+      threadId: "worker",
+      environmentId: "hq0",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+    }),
+    [],
+    "thread scope rejects approvals with conflicting host_context thread keys",
+  );
+  assert.deepEqual(
+    filterQuestionsByScope(allConflicting, {
+      scope: "project",
+      chatKey: "hq0:orch",
+      threadId: "orch",
+      environmentId: "hq0",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+    }),
+    [],
+    "project scope rejects approvals with conflicting host_context thread keys",
+  );
+  assert.deepEqual(
+    filterQuestionsByScope(allConflicting, { scope: "inbox" }),
+    [],
+    "inbox scope rejects approvals with conflicting host_context thread keys",
+  );
+  assert.deepEqual(
+    buildQuestionAttentionItems(allConflicting),
+    [],
+    "sidebar aggregation drops approvals with conflicting host_context thread keys",
+  );
+});
+
+test("mo-8dwwz6 R6 #2: settled remote hq1 child rolled up to local hq0 orchestrator renders in hq0 project pill while unrouted hq1 sibling stays excluded", () => {
+  clearSharedMomentoApiClients();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const projects = [
+    { id: "proj-hq0", environmentId: "hq0", slug: "ThomasMcFarlane/t3-infinity", workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity" },
+    { id: "proj-hq1", environmentId: "hq1", slug: "ThomasMcFarlane/t3-infinity", workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity" },
+  ];
+  const hq0Orch = {
+    id: "orch-hq0",
+    environmentId: "hq0",
+    projectId: "proj-hq0",
+    title: "Orchestrator",
+    ref: { environmentId: "hq0", threadId: "orch-hq0" },
+    source: { updatedAt: "2026-12-28T01:00:00Z" },
+  };
+  const hq1SettledChild = {
+    id: "child-hq1",
+    environmentId: "hq1",
+    projectId: "proj-hq1",
+    title: "Remote Worker",
+    settledOverride: "settled",
+    ref: { environmentId: "hq1", threadId: "child-hq1" },
+    source: {
+      updatedAt: "2026-12-28T01:05:00Z",
+      settledOverride: "settled",
+      delegatedBy: "hq0:orch-hq0",
+    },
+  };
+  const hq1LiveSibling = {
+    id: "live-hq1",
+    environmentId: "hq1",
+    projectId: "proj-hq1",
+    title: "Live Remote Sibling",
+    ref: { environmentId: "hq1", threadId: "live-hq1" },
+    source: { updatedAt: "2026-12-28T01:06:00Z" },
+  };
+  const remoteChildQuestion = {
+    id: "r6-remote-settled-child",
+    title: "Remote settled child question",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq1:child-hq1",
+    status: "open",
+  };
+  const remoteLiveSiblingQuestion = {
+    id: "r6-remote-live-sibling",
+    title: "Unrouted live remote sibling question",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq1:live-hq1",
+    status: "open",
+  };
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: buildQuestionAttentionItems([remoteChildQuestion, remoteLiveSiblingQuestion]),
+  });
+
+  const harness = makePendingHarness({
+    shells: [hq0Orch, hq1SettledChild, hq1LiveSibling],
+    projects,
+    attentionStore,
+  });
+  const pending = harness.readPending();
+  assert.equal(
+    pending.some((r) => r.threadKey === "hq0:orch-hq0"),
+    true,
+    "settled remote hq1 child rolls up onto local hq0 orchestrator sidebar row",
+  );
+  assert.equal(
+    pending.some((r) => r.threadKey === "hq1:live-hq1"),
+    true,
+    "live remote hq1 sibling stays on its own hq1 sidebar row",
+  );
+
+  const routedTargets = attentionStore.getRoutedTargetsForChat("hq0:orch-hq0");
+  const scoped = filterQuestionsByScope([remoteChildQuestion, remoteLiveSiblingQuestion], {
+    scope: "project",
+    chatKey: "hq0:orch-hq0",
+    threadId: "orch-hq0",
+    environmentId: "hq0",
+    projectKey: "ThomasMcFarlane/t3-infinity",
+    routedTargets,
+  });
+  assert.deepEqual(
+    scoped.map((q) => q.id),
+    ["r6-remote-settled-child"],
+    "local hq0 project scope surfaces the rolled-up hq1 child question while excluding unrouted hq1 live sibling",
+  );
+
+  const host = makeStatefulReact();
+  host.reset();
+  const tree = NativeBottomPill({
+    React: host.React,
+    jsx,
+    momentoOrigin: "https://momento.dynacom.dev",
+    apiClient: {
+      async listIssues() { return []; },
+      async listQuestionsForThread() { return [remoteChildQuestion, remoteLiveSiblingQuestion]; },
+    },
+    attentionStore,
+    context: {
+      chatKey: "hq0:orch-hq0",
+      threadId: "orch-hq0",
+      environmentId: "hq0",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      scope: "project",
+    },
+    initialQuestions: [remoteChildQuestion, remoteLiveSiblingQuestion],
+    initialIssues: [],
+    disableLiveUpdates: true,
+    initialExpanded: false,
+  });
+  host.flush();
+  assert.ok(
+    findOne(tree, (n) => n.props?.["aria-label"] === "1 needs you"),
+    "local hq0 orchestrator pill renders 1 question matching its sidebar badge (never empty pill)",
+  );
+  host.cleanup();
+  harness.dispose();
+});
+
+test("mo-8dwwz6 R6 #3: subject-only approval (approval.subject.thread) routes only to the named worker, never a sibling worker", async () => {
+  clearSharedMomentoApiClients();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const projects = [
+    { id: "proj-1", environmentId: "hq0", slug: "ThomasMcFarlane/t3-infinity", workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity" },
+  ];
+  const workerA = {
+    id: "worker-a",
+    environmentId: "hq0",
+    projectId: "proj-1",
+    title: "Worker A",
+    ref: { environmentId: "hq0", threadId: "worker-a" },
+    source: { updatedAt: "2026-12-28T01:10:00Z" },
+  };
+  const workerB = {
+    id: "worker-b",
+    environmentId: "hq0",
+    projectId: "proj-1",
+    title: "Worker B",
+    ref: { environmentId: "hq0", threadId: "worker-b" },
+    source: { updatedAt: "2026-12-28T01:00:00Z" },
+  };
+  const subjectOnlyApproval = {
+    id: "r6-subj-approval",
+    title: "Subject-only worker B approval",
+    project: "ThomasMcFarlane/t3-infinity",
+    status: "open",
+    approval: {
+      id: "ap-r6-subj",
+      action: "host_ssh",
+      subject: { thread: "hq0:worker-b" },
+    },
+  };
+
+  const built = buildQuestionAttentionItems([subjectOnlyApproval]);
+  assert.equal(built.length, 1);
+  assert.equal(built[0].chatKey, "hq0:worker-b", "buildQuestionAttentionItems preserves approval.subject.thread as chatKey");
+  assert.equal(built[0].state, "needs_approval");
+
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: built,
+  });
+  const harness = makePendingHarness({ shells: [workerA, workerB], projects, attentionStore });
+  const pending = harness.readPending();
+  assert.equal(pending.length, 1, "only one worker receives the approval shield badge");
+  assert.equal(pending[0].threadKey, "hq0:worker-b", "named worker B receives the shield badge");
+  assert.equal(pending.some((r) => r.threadKey === "hq0:worker-a"), false, "sibling worker A receives no shield badge");
+
+  // Worker A pill shows 0 approvals (parity with 0 badge).
+  const hostA = makeStatefulReact();
+  hostA.reset();
+  const treeA = NativeBottomPill({
+    React: hostA.React,
+    jsx,
+    momentoOrigin: "https://momento.dynacom.dev",
+    apiClient: {
+      async listIssues() { return []; },
+      async listQuestionsForThread() { return [subjectOnlyApproval]; },
+    },
+    attentionStore,
+    context: {
+      chatKey: "hq0:worker-a",
+      threadId: "worker-a",
+      environmentId: "hq0",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      scope: "thread",
+    },
+    initialQuestions: [subjectOnlyApproval],
+    initialIssues: [],
+    disableLiveUpdates: true,
+    initialExpanded: false,
+  });
+  hostA.flush();
+  assert.equal(
+    findOne(treeA, (n) => String(n.props?.["aria-label"] ?? "").includes("needs you") || String(n.props?.["aria-label"] ?? "").includes("approval")),
+    null,
+    "sibling worker A pill shows 0 approvals in lockstep with sidebar",
+  );
+  hostA.cleanup();
+
+  // Worker B pill shows 1 approval (parity with 1 shield badge).
+  const hostB = makeStatefulReact();
+  hostB.reset();
+  const treeB = NativeBottomPill({
+    React: hostB.React,
+    jsx,
+    momentoOrigin: "https://momento.dynacom.dev",
+    apiClient: {
+      async listIssues() { return []; },
+      async listQuestionsForThread() { return [subjectOnlyApproval]; },
+    },
+    attentionStore,
+    context: {
+      chatKey: "hq0:worker-b",
+      threadId: "worker-b",
+      environmentId: "hq0",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      scope: "thread",
+    },
+    initialQuestions: [subjectOnlyApproval],
+    initialIssues: [],
+    disableLiveUpdates: true,
+    initialExpanded: false,
+  });
+  hostB.flush();
+  assert.ok(
+    findOne(treeB, (n) => n.props?.["aria-label"] === "1 needs approval"),
+    "named worker B pill shows 1 approval in lockstep with sidebar",
+  );
+  hostB.cleanup();
+  harness.dispose();
+});
+
+test("mo-8dwwz6 R6 #4: partial refresh evicts thread_link-only question identically from pill and sidebar", async () => {
+  clearSharedMomentoApiClients();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const projects = [
+    { id: "proj-1", environmentId: "hq0", slug: "ThomasMcFarlane/t3-infinity", workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity" },
+  ];
+  const shells = [
+    {
+      id: "worker",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Worker",
+      ref: { environmentId: "hq0", threadId: "worker" },
+      source: { updatedAt: "2026-12-28T01:05:00Z" },
+    },
+  ];
+  const threadLinkOnlyQuestion = {
+    id: "r6-thread-link-only",
+    title: "Thread-link only question",
+    project: "ThomasMcFarlane/t3-infinity",
+    status: "open",
+    thread_link: "t3-thread://v2/hq0/worker",
+  };
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: buildQuestionAttentionItems([threadLinkOnlyQuestion]),
+  });
+  const harness = makePendingHarness({ shells, projects, attentionStore });
+  assert.equal(harness.readPending().length, 1, "sidebar starts with 1 pending row for thread_link-only question");
+
+  let refreshCb = null;
+  let partialCleared = false;
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        async listIssues() { return []; },
+        async listQuestionsForThread() {
+          if (!partialCleared) {
+            const init = [threadLinkOnlyQuestion];
+            Object.defineProperty(init, "__fetchMeta", {
+              value: Object.freeze({ complete: true, globalComplete: true, directComplete: true, truncated: false, failedCount: 0, completedProjects: new Set() }),
+              enumerable: false,
+              configurable: true,
+            });
+            return init;
+          }
+          const partial = [];
+          Object.defineProperty(partial, "__fetchMeta", {
+            value: Object.freeze({
+              complete: false,
+              globalComplete: false,
+              directComplete: true,
+              truncated: true,
+              failedCount: 0,
+              completedProjects: new Set(),
+            }),
+            enumerable: false,
+            configurable: true,
+          });
+          return partial;
+        },
+        startLiveUpdates({ onRefresh }) {
+          refreshCb = onRefresh;
+          return () => {};
+        },
+      },
+      attentionStore,
+      context: {
+        chatKey: "hq0:worker",
+        threadId: "worker",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [threadLinkOnlyQuestion],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return t;
+  };
+
+  const beforeTree = render();
+  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 needs you"), "pill starts with 1 thread_link-only question");
+
+  partialCleared = true;
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 30));
+  const afterTree = render();
+
+  assert.equal(attentionStore.getSnapshot().length, 0, "sidebar badge cleared on partial refresh");
+  assert.equal(harness.readPending().length, 0, "sidebar pending rows cleared");
+  assert.equal(
+    findOne(afterTree, (n) => String(n.props?.["aria-label"] ?? "").includes("needs you")),
+    null,
+    "pill also evicts thread_link-only question on partial refresh (strict parity)",
+  );
+  host.cleanup();
+  harness.dispose();
+});
+
+test("mo-8dwwz6 R6 #5: project reconciliation clearing either env-scoped or envless project question preserves the other badge (both directions)", async () => {
+  const qEnv = {
+    id: "r6-proj-env",
+    title: "Env-scoped project question",
+    project: "ThomasMcFarlane/t3-infinity",
+    environment_id: "hq0",
+    status: "open",
+  };
+  const qBare = {
+    id: "r6-proj-bare",
+    title: "Envless project question",
+    project: "ThomasMcFarlane/t3-infinity",
+    status: "open",
+  };
+
+  const runDirection = async (remainingQuestion, expectedRemainingEnv, label) => {
+    clearSharedMomentoApiClients();
+    const attentionStore = createWidgetAttentionStore({ storage: null });
+    const projects = [
+      { id: "proj-1", environmentId: "hq0", slug: "ThomasMcFarlane/t3-infinity", workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity" },
+    ];
+    const shells = [
+      {
+        id: "orch",
+        environmentId: "hq0",
+        projectId: "proj-1",
+        title: "Orchestrator",
+        ref: { environmentId: "hq0", threadId: "orch" },
+        source: { updatedAt: "2026-12-28T01:05:00Z" },
+      },
+    ];
+    attentionStore.applyMessage("feed:momento", {
+      protocol: WIDGET_PROTOCOL,
+      type: "t3:widget_attention",
+      mode: "replace",
+      items: buildQuestionAttentionItems([qEnv, qBare]),
+    });
+    assert.equal(attentionStore.getSnapshot().length, 2, `${label}: store starts with both project entries (hq0 and null)`);
+
+    const harness = makePendingHarness({ shells, projects, attentionStore });
+    assert.equal(harness.readPending().length, 1, `${label}: sidebar starts badged`);
+
+    let refreshCb = null;
+    let clearedOne = false;
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const t = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: {
+          async listIssues() { return []; },
+          async listQuestions() {
+            const list = clearedOne ? [remainingQuestion] : [qEnv, qBare];
+            Object.defineProperty(list, "__fetchMeta", {
+              value: Object.freeze({
+                complete: true,
+                globalComplete: true,
+                directComplete: true,
+                truncated: false,
+                failedCount: 0,
+                completedProjects: new Set(["thomasmcfarlane/t3-infinity"]),
+              }),
+              enumerable: false,
+              configurable: true,
+            });
+            return list;
+          },
+          async listQuestionsForThread() {
+            return this.listQuestions();
+          },
+          startLiveUpdates({ onRefresh }) {
+            refreshCb = onRefresh;
+            return () => {};
+          },
+        },
+        attentionStore,
+        context: {
+          chatKey: "hq0:orch",
+          threadId: "orch",
+          environmentId: "hq0",
+          projectKey: "ThomasMcFarlane/t3-infinity",
+          scope: "project",
+        },
+        initialQuestions: [qEnv, qBare],
+        initialIssues: [],
+        disableLiveUpdates: false,
+        initialExpanded: false,
+      });
+      host.flush();
+      return t;
+    };
+
+    const beforeTree = render();
+    assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "2 needs you"), `${label}: pill starts with 2 questions`);
+
+    clearedOne = true;
+    refreshCb?.();
+    await new Promise((r) => setTimeout(r, 30));
+    const afterTree = render();
+
+    const snap = attentionStore.getSnapshot();
+    assert.equal(snap.length, 1, `${label}: exactly 1 project attention entry survives reconciliation`);
+    assert.equal(snap[0].environmentId ?? null, expectedRemainingEnv, `${label}: surviving entry has expected environmentId`);
+    const afterPending = harness.readPending();
+    assert.equal(afterPending.length, 1, `${label}: sidebar badge stays lit for surviving project question`);
+    assert.equal(afterPending[0].count, 1, `${label}: sidebar badge count updates to 1`);
+    assert.ok(
+      findOne(afterTree, (n) => n.props?.["aria-label"] === "1 needs you"),
+      `${label}: pill shows 1 surviving question in lockstep with sidebar`,
+    );
+    host.cleanup();
+    harness.dispose();
+  };
+
+  // Direction A: clear env-scoped (hq0), keep envless (null).
+  await runDirection(qBare, null, "clear env-scoped -> keep envless");
+  // Direction B: clear envless (null), keep env-scoped (hq0).
+  await runDirection(qEnv, "hq0", "clear envless -> keep env-scoped");
+});

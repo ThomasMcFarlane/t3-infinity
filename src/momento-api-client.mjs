@@ -348,6 +348,21 @@ export function isApprovalQuestion(question) {
 export function extractHostChatKey(question) {
   const ctx = question?.host_context;
   if (!ctx || typeof ctx !== "object" || Array.isArray(ctx)) return null;
+  const hostEnvs = new Set();
+  const addEnv = (val) => {
+    if (typeof val === "string" && val.trim()) hostEnvs.add(val.trim());
+  };
+  addEnv(ctx.environment_id);
+  addEnv(ctx.environmentId);
+  addEnv(ctx.env_id);
+  addEnv(ctx.envId);
+  for (const key of ["chat_key", "chatKey", "thread_key", "threadKey", "thread_id", "threadId", "thread", "thread_link", "threadLink"]) {
+    const val = ctx[key];
+    if (typeof val !== "string" || !val.trim()) continue;
+    const parsed = parseScopedThreadId(val);
+    if (parsed?.envId) hostEnvs.add(parsed.envId);
+  }
+  if (hostEnvs.size > 1) return null;
   for (const key of ["chat_key", "chatKey", "thread_key", "threadKey"]) {
     const val = ctx[key];
     if (typeof val === "string" && val.trim()) return val.trim();
@@ -610,6 +625,13 @@ export function extractQuestionThreadCandidates(question) {
 
   const ctx = question.host_context;
   if (ctx && typeof ctx === "object" && !Array.isArray(ctx)) {
+    push(ctx.chat_key);
+    push(ctx.chatKey);
+    push(ctx.thread_key);
+    push(ctx.threadKey);
+    push(ctx.thread_id);
+    push(ctx.threadId);
+    push(ctx.thread);
     push(ctx.parent_thread_id);
     push(ctx.parentThreadId);
     push(ctx.parent_thread_key);
@@ -936,6 +958,23 @@ export function filterQuestionsByScope(questions, {
     return false;
   };
   const routedProjectSet = collectProjectKeys(routedProjects);
+  const normalizedRoutedTargets = [];
+  if (Array.isArray(routedTargets) || routedTargets instanceof Set) {
+    for (const rt of routedTargets) {
+      if (!rt || typeof rt !== "object") continue;
+      const rtProj = typeof rt.project === "string" && rt.project.trim() ? rt.project.trim().toLowerCase() : null;
+      const rtRefs = collectParsedThreadRefs([rt.chatKey, rt.threadId], rt.environmentId ?? null);
+      const rtEnv = (typeof rt.environmentId === "string" && rt.environmentId.trim() ? rt.environmentId.trim() : null)
+        ?? rtRefs.find((r) => r.env)?.env
+        ?? null;
+      if (!rtProj && rtRefs.length === 0) continue;
+      normalizedRoutedTargets.push({
+        projectSet: rtProj ? new Set([rtProj]) : null,
+        refs: rtRefs,
+        env: rtEnv,
+      });
+    }
+  }
   if (normScope === "project") {
     const targetProjects = collectProjectKeys([projectKey, ...(Array.isArray(projectAliases) || projectAliases instanceof Set ? [...projectAliases] : []), ...routedProjectSet]);
     const directRefs = collectParsedThreadRefs([threadId, chatKey], environmentId);
@@ -943,18 +982,38 @@ export function filterQuestionsByScope(questions, {
       ?? directRefs.find((r) => r.env)?.env
       ?? null;
     const descendantRefs = collectParsedThreadRefs(subtaskThreadKeys, environmentId);
-    if (targetProjects.size === 0 && directRefs.length === 0 && descendantRefs.length === 0) return [];
+    if (
+      targetProjects.size === 0
+      && directRefs.length === 0
+      && descendantRefs.length === 0
+      && normalizedRoutedTargets.length === 0
+    ) {
+      return [];
+    }
     const hasThreadContext = directRefs.length > 0 || descendantRefs.length > 0;
     return questions.filter((q) => {
       if (!q || typeof q !== "object") return false;
       const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(q));
       const qEnvs = extractQuestionDeclaredEnvs(q, candRefs);
       if (qEnvs.size > 1) return false;
+      const qProj = typeof q.project === "string" ? q.project.trim().toLowerCase() : "";
+      if (normalizedRoutedTargets.length > 0) {
+        for (const rt of normalizedRoutedTargets) {
+          if (rt.projectSet && !projectMatchesSet(qProj, rt.projectSet)) continue;
+          const rtEnvConflict = Boolean(
+            rt.env && qEnvs.size > 0 && ![...qEnvs].every((e) => e === rt.env),
+          );
+          if (rt.refs.length > 0) {
+            if (!rtEnvConflict && anyThreadRefsMatch(rt.refs, candRefs)) return true;
+          } else if (candRefs.length === 0 && !rtEnvConflict) {
+            return true;
+          }
+        }
+      }
       const hasEnvConflict = Boolean(
         directEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === directEnv),
       );
       if (hasEnvConflict) return false;
-      const qProj = typeof q.project === "string" ? q.project.trim().toLowerCase() : "";
       if (projectMatchesSet(qProj, targetProjects)) {
         return true;
       }
@@ -976,23 +1035,6 @@ export function filterQuestionsByScope(questions, {
       if (!directRefs.some((d) => d.env === ref.env && d.bare === ref.bare)) {
         descendantRefs.push(ref);
       }
-    }
-  }
-  const normalizedRoutedTargets = [];
-  if (Array.isArray(routedTargets) || routedTargets instanceof Set) {
-    for (const rt of routedTargets) {
-      if (!rt || typeof rt !== "object") continue;
-      const rtProj = typeof rt.project === "string" && rt.project.trim() ? rt.project.trim().toLowerCase() : null;
-      const rtRefs = collectParsedThreadRefs([rt.chatKey, rt.threadId], rt.environmentId ?? null);
-      const rtEnv = (typeof rt.environmentId === "string" && rt.environmentId.trim() ? rt.environmentId.trim() : null)
-        ?? rtRefs.find((r) => r.env)?.env
-        ?? null;
-      if (!rtProj && rtRefs.length === 0) continue;
-      normalizedRoutedTargets.push({
-        projectSet: rtProj ? new Set([rtProj]) : null,
-        refs: rtRefs,
-        env: rtEnv,
-      });
     }
   }
   const allowedIssues = new Set();

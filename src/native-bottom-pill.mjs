@@ -3794,25 +3794,59 @@ function formatShortProject(projectKey) {
   return slash >= 0 && slash < trimmed.length - 1 ? trimmed.slice(slash + 1) : trimmed;
 }
 
+function extractSubjectThreadTarget(question) {
+  const subjects = [question?.approval?.subject, question?.subject].filter(
+    (s, idx, arr) => s && typeof s === "object" && !Array.isArray(s) && arr.indexOf(s) === idx,
+  );
+  let chatKey = null;
+  let threadKey = null;
+  let href = null;
+  for (const subject of subjects) {
+    for (const key of ["chat_key", "chatKey", "thread_key", "threadKey", "thread", "thread_id", "threadId", "thread_link", "threadLink"]) {
+      const raw = subject[key];
+      if (typeof raw !== "string" || !raw.trim()) continue;
+      const trimmed = raw.trim();
+      if (/^(t3-thread|https?):\/\//i.test(trimmed)) {
+        if (!href) href = trimmed;
+        const parsedLink = parseScopedThreadId(trimmed);
+        if (parsedLink?.envId && parsedLink?.threadId && !chatKey) {
+          chatKey = `${parsedLink.envId}:${parsedLink.threadId}`;
+        }
+        continue;
+      }
+      const parsed = parseScopedThreadId(trimmed);
+      if (parsed?.envId && parsed?.threadId) {
+        if (!chatKey) chatKey = `${parsed.envId}:${parsed.threadId}`;
+      } else if (!threadKey) {
+        threadKey = trimmed;
+      }
+    }
+  }
+  if (!chatKey && !threadKey && !href) return null;
+  return { chatKey, threadKey, href };
+}
+
 function resolveQuestionThreadTarget(question) {
   if (!question || typeof question !== "object") return null;
   const hostChatKey = extractHostChatKey(question);
-  const threadKey = typeof question.thread_key === "string" && question.thread_key.trim()
+  const subjectTarget = extractSubjectThreadTarget(question);
+  const effectiveHostChatKey = hostChatKey ?? subjectTarget?.chatKey ?? null;
+  const threadKey = (typeof question.thread_key === "string" && question.thread_key.trim()
     ? question.thread_key.trim()
-    : null;
-  const href = typeof question.thread_link === "string" && question.thread_link.trim()
+    : null) ?? subjectTarget?.threadKey ?? null;
+  const href = (typeof question.thread_link === "string" && question.thread_link.trim()
     ? question.thread_link.trim()
-    : null;
-  if (!hostChatKey && !threadKey && !href) return null;
+    : null) ?? subjectTarget?.href ?? null;
+  if (!effectiveHostChatKey && !threadKey && !href) return null;
   const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(question));
   const declaredEnvs = extractQuestionDeclaredEnvs(question, candRefs);
-  const parsedHostChat = hostChatKey ? parseScopedThreadId(hostChatKey) : null;
+  const parsedHostChat = effectiveHostChatKey ? parseScopedThreadId(effectiveHostChatKey) : null;
   const parsedThreadKey = threadKey ? parseScopedThreadId(threadKey) : null;
   if (parsedHostChat?.envId) declaredEnvs.add(parsedHostChat.envId);
   if (parsedThreadKey?.envId) declaredEnvs.add(parsedThreadKey.envId);
   if (declaredEnvs.size > 1) return null;
   const explicitEnv = declaredEnvs.size === 1 ? [...declaredEnvs][0] : null;
-  let chatKey = hostChatKey;
+  let chatKey = effectiveHostChatKey;
   if (explicitEnv) {
     if (chatKey && !parseScopedThreadId(chatKey)?.envId) {
       chatKey = `${explicitEnv}:${chatKey}`;
@@ -4135,13 +4169,14 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
 function resolveQuestionAttentionTargetFields(question) {
   if (!question || typeof question !== "object") return null;
   const hostChatKey = extractHostChatKey(question);
+  const subjectTarget = extractSubjectThreadTarget(question);
   const threadKey = typeof question.thread_key === "string" && question.thread_key.trim()
     ? question.thread_key.trim()
     : null;
   const href = typeof question.thread_link === "string" && question.thread_link.trim()
     ? question.thread_link.trim()
     : null;
-  const hasThreadTarget = Boolean(hostChatKey || threadKey || href);
+  const hasThreadTarget = Boolean(hostChatKey || threadKey || href || subjectTarget);
   const target = resolveQuestionThreadTarget(question);
   const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(question));
   const declaredEnvs = extractQuestionDeclaredEnvs(question, candRefs);
@@ -6011,10 +6046,28 @@ export function NativeBottomPill({
         const itemChatKey = fields?.chatKey ?? extractHostChatKey(item) ?? null;
         const itemThreadKey = fields?.threadKey
           ?? (typeof item.thread_key === "string" && item.thread_key.trim() ? item.thread_key.trim() : null);
+        const itemHref = fields?.href
+          ?? (typeof item.thread_link === "string" && item.thread_link.trim() ? item.thread_link.trim() : null)
+          ?? (typeof item.threadLink === "string" && item.threadLink.trim() ? item.threadLink.trim() : null);
+        const cleanEnv = typeof environmentId === "string" && environmentId.trim() ? environmentId.trim() : null;
+        const itemEnv = fields?.environmentId ?? null;
+        if (cleanEnv && itemEnv && itemEnv !== cleanEnv) return false;
         if (chatKey && itemChatKey === chatKey) return true;
         if (itemChatKey && directQueriedKeys.has(itemChatKey)) return true;
         if (itemThreadKey && directQueriedKeys.has(itemThreadKey)) return true;
         if (!itemChatKey && threadId && itemThreadKey === threadId) return true;
+        if (itemHref) {
+          const parsedHref = parseScopedThreadId(itemHref);
+          if (parsedHref?.threadId) {
+            if (cleanEnv && parsedHref.envId && parsedHref.envId !== cleanEnv) return false;
+            if (parsedHref.envId) {
+              const hrefChatKey = `${parsedHref.envId}:${parsedHref.threadId}`;
+              if ((chatKey && hrefChatKey === chatKey) || directQueriedKeys.has(hrefChatKey)) return true;
+            } else if ((threadId && parsedHref.threadId === threadId) || directQueriedKeys.has(parsedHref.threadId)) {
+              return true;
+            }
+          }
+        }
         return false;
       };
       if (fetchIncomplete || !isLatestRefresh) {

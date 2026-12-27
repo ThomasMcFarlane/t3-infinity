@@ -769,7 +769,7 @@ export function createWidgetAttentionStore({
         !target.chatKey && !target.threadId && target.project &&
         !existing.chatKey && !existing.threadId &&
         existing.project && existing.project.toLowerCase() === target.project.toLowerCase() &&
-        (!target.environmentId || !existing.environmentId || existing.environmentId === target.environmentId);
+        (existing.environmentId ?? null) === (target.environmentId ?? null);
       if (
         (matchesThread && matchesProjectForClear(target.project, existing.project, Boolean(target.exactProject))) ||
         matchesProjectOnly
