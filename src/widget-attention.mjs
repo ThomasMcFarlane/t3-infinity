@@ -122,7 +122,15 @@ function normaliseAttentionMembers(rawMembers) {
     if (rawState !== "needs_input" && rawState !== "needs_approval") continue;
     const expiresAt = normaliseAttentionExpiresAt(m.expiresAt ?? m.expires_at ?? m.expiry);
     const count = normaliseAttentionCount(m.count, rawState);
-    out.push(Object.freeze({ state: rawState, expiresAt, count }));
+    const label = normaliseAttentionLabel(m.label);
+    const meta = extractAttentionItemMeta(m);
+    out.push(Object.freeze({
+      state: rawState,
+      expiresAt,
+      count,
+      ...(label ? { label } : {}),
+      ...meta,
+    }));
   }
   return out.length > 0 ? Object.freeze(out) : null;
 }
@@ -137,6 +145,11 @@ function membersEqual(a, b) {
       listA[i].state !== listB[i].state
       || (listA[i].expiresAt ?? null) !== (listB[i].expiresAt ?? null)
       || (listA[i].count ?? 1) !== (listB[i].count ?? 1)
+      || (listA[i].label ?? null) !== (listB[i].label ?? null)
+      || (listA[i].questionId ?? null) !== (listB[i].questionId ?? null)
+      || (listA[i].approvalId ?? null) !== (listB[i].approvalId ?? null)
+      || (listA[i].itemId ?? null) !== (listB[i].itemId ?? null)
+      || (listA[i].itemKind ?? null) !== (listB[i].itemKind ?? null)
     ) {
       return false;
     }
@@ -173,26 +186,52 @@ function deriveEntryFromMembers(entry, nowMs) {
   const allExpire = live.every((m) => m.expiresAt !== null);
   const nextExpiresAt = allExpire ? Math.max(...live.map((m) => m.expiresAt)) : null;
   const nextMembers = live.length > 1 && live.some((m) => m.expiresAt !== null) ? Object.freeze(live) : null;
+  const primary = live[0] ?? null;
+  const nextItemKind = primary?.itemKind
+    ?? (primary?.approvalId ? "approval" : primary?.questionId ? "question" : null);
+  const nextApprovalId = nextItemKind === "approval" ? (primary?.approvalId ?? null) : null;
+  const nextQuestionId = primary?.questionId ?? null;
+  const nextItemId = primary?.itemId ?? nextApprovalId ?? nextQuestionId ?? null;
+  const nextLabel = primary?.label ?? null;
   return Object.freeze({
     ...entry,
     state: nextState,
     count: nextCount,
     expiresAt: nextExpiresAt,
     members: nextMembers,
+    label: nextLabel,
+    questionId: nextQuestionId,
+    approvalId: nextApprovalId,
+    itemId: nextItemId,
+    itemKind: nextItemKind,
   });
 }
 
-function expandItemToMembers(itemState, itemCount, itemExpiresAt, explicitMembers) {
+function expandItemToMembers(itemState, itemCount, itemExpiresAt, explicitMembers, itemMeta = null) {
   if (Array.isArray(explicitMembers) && explicitMembers.length > 0) {
     return [...explicitMembers];
   }
+  const label = normaliseAttentionLabel(itemMeta?.label);
+  const meta = itemMeta ? extractAttentionItemMeta(itemMeta) : {};
   if (itemState === "both") {
     return [
       Object.freeze({ state: "needs_input", expiresAt: null, count: 1 }),
-      Object.freeze({ state: "needs_approval", expiresAt: itemExpiresAt, count: Math.max(1, (itemCount ?? 2) - 1) }),
+      Object.freeze({
+        state: "needs_approval",
+        expiresAt: itemExpiresAt,
+        count: Math.max(1, (itemCount ?? 2) - 1),
+        ...(label ? { label } : {}),
+        ...meta,
+      }),
     ];
   }
-  return [Object.freeze({ state: itemState, expiresAt: itemExpiresAt, count: itemCount ?? 1 })];
+  return [Object.freeze({
+    state: itemState,
+    expiresAt: itemExpiresAt,
+    count: itemCount ?? 1,
+    ...(label ? { label } : {}),
+    ...meta,
+  })];
 }
 
 function isActiveAttentionState(state) {
@@ -855,8 +894,8 @@ export function createWidgetAttentionStore({
         const itemMembers = normaliseAttentionMembers(item.members);
         const mergedMembersList = existingInBatch
           ? [
-            ...expandItemToMembers(existingInBatch.state, existingInBatch.count, existingInBatch.expiresAt, existingInBatch.members),
-            ...expandItemToMembers(itemState, item.count, itemExpiresAt, itemMembers),
+            ...expandItemToMembers(existingInBatch.state, existingInBatch.count, existingInBatch.expiresAt, existingInBatch.members, existingInBatch),
+            ...expandItemToMembers(itemState, item.count, itemExpiresAt, itemMembers, item),
           ]
           : itemMembers;
         const mergedMembers = Array.isArray(mergedMembersList) && mergedMembersList.length > 1 && mergedMembersList.some((m) => m.expiresAt !== null)

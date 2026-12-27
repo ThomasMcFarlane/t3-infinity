@@ -509,21 +509,41 @@ export function createTrialPendingAtom(
   let nonArchivedLaunchShells = [];
   const worktreeSlugMatches = new Map();
 
-  const resolveShellKey = (threadId, { allowWorktreeSlugs = false } = {}) => {
+  const resolveShellKey = (threadId, { allowWorktreeSlugs = false, environmentId = null } = {}) => {
     if (typeof threadId !== "string" || !threadId.trim()) return null;
     const trimmed = threadId.trim();
-    if (latestShellKeys.has(trimmed)) return trimmed;
-    const direct = latestShellKeyByThreadId.get(trimmed);
-    if (direct) return direct;
-    if (trimmed.includes("%")) {
-      try {
-        const decoded = decodeURIComponent(trimmed);
-        if (decoded !== trimmed) {
-          const decodedHit = latestShellKeyByThreadId.get(decoded);
-          if (decodedHit) return decodedHit;
+    const requiredEnv = typeof environmentId === "string" && environmentId.trim()
+      ? environmentId.trim()
+      : null;
+    const matchesEnv = (candidateKey) => !requiredEnv || candidateKey.startsWith(`${requiredEnv}:`);
+    if (latestShellKeys.has(trimmed) && matchesEnv(trimmed)) return trimmed;
+    if (requiredEnv) {
+      const scopedExact = `${requiredEnv}:${trimmed}`;
+      if (latestShellKeys.has(scopedExact)) return scopedExact;
+      if (trimmed.includes("%")) {
+        try {
+          const decoded = decodeURIComponent(trimmed);
+          if (decoded !== trimmed) {
+            const scopedDecoded = `${requiredEnv}:${decoded}`;
+            if (latestShellKeys.has(scopedDecoded)) return scopedDecoded;
+          }
+        } catch {
+          // Ignore malformed percent-encoding.
         }
-      } catch {
-        // Ignore malformed percent-encoding.
+      }
+    } else {
+      const direct = latestShellKeyByThreadId.get(trimmed);
+      if (direct) return direct;
+      if (trimmed.includes("%")) {
+        try {
+          const decoded = decodeURIComponent(trimmed);
+          if (decoded !== trimmed) {
+            const decodedHit = latestShellKeyByThreadId.get(decoded);
+            if (decodedHit) return decodedHit;
+          }
+        } catch {
+          // Ignore malformed percent-encoding.
+        }
       }
     }
     const shortMatch = T3_SHORT_SLUG_RE.exec(trimmed);
@@ -532,6 +552,7 @@ export function createTrialPendingAtom(
       let matchedKey = null;
       let matchCount = 0;
       for (const candidate of nonArchivedLaunchShells) {
+        if (!matchesEnv(candidate.key)) continue;
         if (candidate.hex.startsWith(prefix)) {
           matchedKey = candidate.key;
           matchCount += 1;
@@ -542,8 +563,9 @@ export function createTrialPendingAtom(
     }
     if (allowWorktreeSlugs) {
       const slugKeys = worktreeSlugMatches.get(trimmed.toLowerCase());
-      if (slugKeys && slugKeys.size === 1) {
-        return slugKeys.values().next().value;
+      if (slugKeys) {
+        const filtered = [...slugKeys].filter(matchesEnv);
+        if (filtered.length === 1) return filtered[0];
       }
     }
     return null;
@@ -748,24 +770,40 @@ export function createTrialPendingAtom(
         if (token.includes("/")) orgRepoTokens.push(token);
         else bareTokens.push(token);
       }
-      if (pidStr && !index.byProjectId.has(pidStr)) {
-        index.byProjectId.set(pidStr, shell);
+      const pushIndexEntry = (map, mapKey) => {
+        let list = map.get(mapKey);
+        if (!list) {
+          list = [];
+          map.set(mapKey, list);
+        }
+        list.push(shell);
+      };
+      if (pidStr) {
+        pushIndexEntry(index.byProjectId, pidStr);
       }
       for (const token of orgRepoTokens) {
-        if (!index.byOrgRepo.has(token)) index.byOrgRepo.set(token, shell);
+        pushIndexEntry(index.byOrgRepo, token);
       }
       // Only register bare repo names for targets that have no org/repo identity so
       // an OrgB/repo question can never match an OrgA/repo target.
       if (orgRepoTokens.length === 0) {
         for (const token of bareTokens) {
-          if (!index.byBareNoOrg.has(token)) index.byBareNoOrg.set(token, shell);
+          pushIndexEntry(index.byBareNoOrg, token);
         }
       }
     };
-    const lookupProjectIndex = (index, projectString, fallbackProjectId = null, extraTokens = null) => {
+    const lookupProjectIndex = (index, projectString, fallbackProjectId = null, extraTokens = null, requiredEnvironmentId = null) => {
+      const cleanReqEnv = typeof requiredEnvironmentId === "string" && requiredEnvironmentId.trim()
+        ? requiredEnvironmentId.trim()
+        : null;
+      const pickFirst = (list) => {
+        if (!Array.isArray(list) || list.length === 0) return null;
+        if (!cleanReqEnv) return list[0];
+        return list.find((s) => s.environmentId === cleanReqEnv) ?? null;
+      };
       if (fallbackProjectId !== null && fallbackProjectId !== undefined && String(fallbackProjectId)) {
         const pidStr = String(fallbackProjectId);
-        const byPid = index.byProjectId.get(pidStr);
+        const byPid = pickFirst(index.byProjectId.get(pidStr));
         if (byPid) return byPid;
       }
       const queryTokens = new Set();
@@ -786,13 +824,13 @@ export function createTrialPendingAtom(
         // Fall back to bare repo name only when neither side has an organisation.
         if (queryOrgRepos.length > 0) {
           for (const token of queryOrgRepos) {
-            const match = index.byOrgRepo.get(token);
+            const match = pickFirst(index.byOrgRepo.get(token));
             if (match) return match;
           }
           return null;
         }
         for (const token of queryBare) {
-          const match = index.byBareNoOrg.get(token);
+          const match = pickFirst(index.byBareNoOrg.get(token));
           if (match) return match;
         }
       }
@@ -882,13 +920,13 @@ export function createTrialPendingAtom(
       return queryBare.some((token) => shellBareSet.has(token));
     };
 
-    const findLiveProjectTarget = (projectString, fallbackProjectId = null, extraTokens = null) =>
-      lookupProjectIndex(liveOrchestratorIndex, projectString, fallbackProjectId, extraTokens);
+    const findLiveProjectTarget = (projectString, fallbackProjectId = null, extraTokens = null, requiredEnvironmentId = null) =>
+      lookupProjectIndex(liveOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId);
 
-    const findProjectAttentionTarget = (projectString, fallbackProjectId = null, extraTokens = null) =>
-      lookupProjectIndex(liveOrchestratorIndex, projectString, fallbackProjectId, extraTokens)
-      ?? lookupProjectIndex(settledOrchestratorIndex, projectString, fallbackProjectId, extraTokens)
-      ?? lookupProjectIndex(liveThreadIndex, projectString, fallbackProjectId, extraTokens);
+    const findProjectAttentionTarget = (projectString, fallbackProjectId = null, extraTokens = null, requiredEnvironmentId = null) =>
+      lookupProjectIndex(liveOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId)
+      ?? lookupProjectIndex(settledOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId)
+      ?? lookupProjectIndex(liveThreadIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId);
 
     const routedProjectsByThreadKey = new Map();
     const recordRoutedProject = (threadKey, projectString) => {
@@ -931,14 +969,20 @@ export function createTrialPendingAtom(
           }
         }
         if (!ref) {
-          const fallbackKey = resolveShellKey(entry.threadId, { allowWorktreeSlugs: false });
+          const fallbackKey = resolveShellKey(entry.threadId, {
+            allowWorktreeSlugs: false,
+            environmentId: entry.environmentId,
+          });
           if (fallbackKey) {
             const sep = fallbackKey.indexOf(":");
             if (sep > 0 && sep < fallbackKey.length - 1) {
-              ref = {
-                environmentId: fallbackKey.slice(0, sep),
-                threadId: fallbackKey.slice(sep + 1),
-              };
+              const resolvedEnv = fallbackKey.slice(0, sep);
+              if (resolvedEnv === entry.environmentId) {
+                ref = {
+                  environmentId: resolvedEnv,
+                  threadId: fallbackKey.slice(sep + 1),
+                };
+              }
             }
           }
         }
@@ -979,7 +1023,11 @@ export function createTrialPendingAtom(
             // else keep non-archived settled thread visible in Pending while its environment is known.
             const directTokens = collectShellProjectTokens(directShell, projectById, metadataMap.get(directKey));
             const rolledUp = findLiveLineageAncestor(directShell)
-              ?? findLiveProjectTarget(entry.project, directShell.projectId ?? directShell.source?.projectId, directTokens);
+              ?? findLiveProjectTarget(
+                entry.project,
+                directShell.projectId ?? directShell.source?.projectId,
+                directTokens,
+              );
             if (rolledUp) {
               targetShell = rolledUp;
               targetRef = { environmentId: rolledUp.environmentId, threadId: rolledUp.id };
@@ -1014,7 +1062,7 @@ export function createTrialPendingAtom(
       // orchestrator -> deterministic live thread) without double-counting threads that already
       // belong to the same project (preserving subthread input toggles).
       if (entry.project) {
-        const projectTarget = findProjectAttentionTarget(entry.project, null);
+        const projectTarget = findProjectAttentionTarget(entry.project, null, null, entry.environmentId ?? null);
         if (projectTarget) {
           const projRef = { environmentId: projectTarget.environmentId, threadId: projectTarget.id };
           const alreadySameProject = targetShell && targetRef

@@ -1430,7 +1430,7 @@ test("mo-apx9sr: scoped EmbedWidgetFrame replace snapshots never wipe global Att
   assert.equal(store.getSnapshot().length, 0);
 });
 
-test("moq-e0zqpn8y: createTrialPendingAtom resolves delegated sub-thread attention via resolveShellKey when environmentId differs", () => {
+test("moq-e0zqpn8y + mo-8dwwz6: createTrialPendingAtom isolates mismatched explicit environmentId and resolves bare delegated sub-thread via resolveShellKey", () => {
   const atoms = new Map();
   const makeAtom = (initial) => {
     const atom = typeof initial === "function" ? { compute: initial } : { value: initial };
@@ -1461,6 +1461,7 @@ test("moq-e0zqpn8y: createTrialPendingAtom resolves delegated sub-thread attenti
   const knownIdsAtom = makeAtom(new Set(["hq1:thread:delegated-task:inix-audit-1"]));
 
   const store = createWidgetAttentionStore();
+  // Explicit mismatched environmentId must NOT cross-bind to hq1 (mo-8dwwz6 strict env isolation).
   store.applyMessage("momento-attention", {
     protocol: WIDGET_PROTOCOL,
     type: "t3:widget_attention",
@@ -1485,6 +1486,22 @@ test("moq-e0zqpn8y: createTrialPendingAtom resolves delegated sub-thread attenti
     knownIdsAtom,
     store,
   );
+  assert.equal(get(pendingAtom).length, 0);
+
+  // Bare delegated threadId (no explicit environmentId) resolves via resolveShellKey to hq1.
+  store.applyMessage("momento-attention", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        threadId: "thread:delegated-task:inix-audit-1",
+        state: "needs_input",
+        count: 1,
+        label: "iNIX Audit Triage",
+      },
+    ],
+  });
   const pending = get(pendingAtom);
   assert.equal(pending.length, 1);
   assert.equal(pending[0].ref.environmentId, "hq1");

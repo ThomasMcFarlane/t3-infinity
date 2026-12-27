@@ -1519,3 +1519,508 @@ test("mo-8dwwz6 R2 #2: listQuestions paginates beyond 20 pages cleanly and guard
   assert.equal(dupItems.__fetchMeta?.complete, false);
   assert.equal(dupItems.__fetchMeta?.truncated, true);
 });
+
+test("mo-8dwwz6 R3 #1: foreign-bare with missing hq1 shell never leaks to hq0 direct or project fallback sidebar rows", () => {
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const foreignBare = {
+    id: "foreign-bare",
+    title: "Foreign bare thread",
+    status: "open",
+    thread_key: "worker",
+    environment_id: "hq1",
+    project: "ThomasMcFarlane/t3-infinity",
+  };
+
+  // Pill rejects foreign-bare for hq0:worker.
+  assert.deepEqual(
+    filterQuestionsByScope([foreignBare], {
+      scope: "thread",
+      chatKey: "hq0:worker",
+      threadId: "worker",
+      environmentId: "hq0",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+    }),
+    [],
+  );
+
+  // Build sidebar attention items and apply to store.
+  const items = buildQuestionAttentionItems([foreignBare]);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].chatKey, "hq1:worker");
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items,
+  });
+
+  // Only hq0 shells loaded (missing hq1 shell): neither direct nor project fallback may badge hq0!
+  const hq0Projects = [{
+    id: "proj-1",
+    environmentId: "hq0",
+    name: "t3-infinity",
+    workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity",
+  }];
+  const hq0Shells = [
+    {
+      id: "worker",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Local Worker",
+      ref: { environmentId: "hq0", threadId: "worker" },
+      source: { updatedAt: "2026-12-27T15:05:00Z" },
+    },
+    {
+      id: "orch",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Orchestrator",
+      ref: { environmentId: "hq0", threadId: "orch" },
+      source: { updatedAt: "2026-12-27T15:06:00Z" },
+    },
+  ];
+  const harnessMissing = makePendingHarness({ shells: hq0Shells, projects: hq0Projects, attentionStore });
+  const pendingMissing = harnessMissing.readPending();
+  assert.equal(
+    pendingMissing.length,
+    0,
+    "missing hq1 shell must NOT fall back to hq0:worker or hq0 project orchestrator",
+  );
+  harnessMissing.dispose();
+
+  // When both hq0:worker and hq1:worker shells are loaded, ONLY hq1:worker is badged.
+  const bothShells = [
+    ...hq0Shells,
+    {
+      id: "worker",
+      environmentId: "hq1",
+      projectId: "proj-1-hq1",
+      title: "Remote Worker",
+      ref: { environmentId: "hq1", threadId: "worker" },
+      source: { updatedAt: "2026-12-27T15:07:00Z" },
+    },
+  ];
+  const harnessBoth = makePendingHarness({
+    shells: bothShells,
+    projects: [
+      ...hq0Projects,
+      {
+        id: "proj-1-hq1",
+        environmentId: "hq1",
+        name: "t3-infinity",
+        workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity",
+      },
+    ],
+    attentionStore,
+  });
+  const pendingBoth = harnessBoth.readPending();
+  assert.equal(pendingBoth.length, 1);
+  assert.equal(pendingBoth[0].threadKey, "hq1:worker");
+  assert.equal(pendingBoth[0].ref.environmentId, "hq1");
+  harnessBoth.dispose();
+});
+
+test("mo-8dwwz6 R3 #2: contradictory approval.subject and subject thread references are dropped by sidebar and pill", () => {
+  const conflictingApprovalSubject = {
+    id: "conflict-approval-subject",
+    title: "Conflicting approval subject",
+    status: "open",
+    thread_key: "hq0:worker",
+    approval: {
+      action: "host_ssh",
+      subject: { thread: "hq1:worker" },
+    },
+  };
+  const conflictingTopSubject = {
+    id: "conflict-top-subject",
+    title: "Conflicting top-level subject",
+    status: "open",
+    thread_key: "hq0:worker",
+    subject: { thread_key: "hq1:worker" },
+  };
+  const ctx = {
+    scope: "thread",
+    chatKey: "hq0:worker",
+    threadId: "worker",
+    environmentId: "hq0",
+  };
+  assert.deepEqual(
+    filterQuestionsByScope([conflictingApprovalSubject, conflictingTopSubject], ctx),
+    [],
+    "pill rejects contradictory approval.subject and subject thread references",
+  );
+  assert.deepEqual(
+    buildQuestionAttentionItems([conflictingApprovalSubject, conflictingTopSubject]),
+    [],
+    "sidebar attention builder also rejects contradictory approval.subject and subject thread references",
+  );
+});
+
+test("mo-8dwwz6 R3 #3: complete empty project refresh clears both direct Orchestrator and routed Inbox badges", async () => {
+  clearSharedMomentoApiClients();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const projects = [
+    { id: "proj-inbox", environmentId: "hq0", name: "Inbox", workspaceRoot: "/home/Storage/Inbox" },
+    { id: "proj-1", environmentId: "hq0", name: "t3-infinity", workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity" },
+  ];
+  const shells = [
+    {
+      id: "inbox",
+      environmentId: "hq0",
+      projectId: "proj-inbox",
+      title: "Inbox",
+      ref: { environmentId: "hq0", threadId: "inbox" },
+      source: { updatedAt: "2026-12-27T15:00:00Z" },
+    },
+    {
+      id: "orch",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Orchestrator",
+      ref: { environmentId: "hq0", threadId: "orch" },
+      source: { updatedAt: "2026-12-27T15:05:00Z" },
+    },
+  ];
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      { chatKey: "hq0:orch", project: "ThomasMcFarlane/t3-infinity", state: "needs_input", count: 1, label: "Direct Orch Q" },
+      { chatKey: "hq0:inbox", project: "ThomasMcFarlane/t3-infinity", state: "needs_input", count: 1, label: "Routed Inbox Q" },
+    ],
+  });
+  const harness = makePendingHarness({ shells, projects, attentionStore });
+  assert.ok(harness.readPending().some((r) => r.threadKey === "hq0:orch"), "initial badges present on orch");
+
+  // Simulate real client.listQuestions returning an empty array with listQuestions's __fetchMeta shape
+  // (complete: true, truncated: false, failedCount: 0, without globalComplete/directComplete).
+  const emptyComplete = [];
+  Object.defineProperty(emptyComplete, "__fetchMeta", {
+    value: Object.freeze({ complete: true, truncated: false, failedCount: 0 }),
+    enumerable: false,
+    configurable: true,
+  });
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    return NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        async listIssues() { return []; },
+        async listQuestions() { return emptyComplete; },
+        startLiveUpdates() { return () => {}; },
+      },
+      attentionStore,
+      context: {
+        chatKey: "hq0:orch",
+        threadId: "orch",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "project",
+      },
+      disableLiveUpdates: false,
+      initialExpanded: true,
+      initialTab: "questions",
+    });
+  };
+  render();
+  host.flush();
+  await new Promise((r) => setTimeout(r, 25));
+  render();
+
+  assert.equal(
+    attentionStore.getSnapshot().length,
+    0,
+    "complete empty project refresh must clear both direct Orchestrator and routed Inbox badges",
+  );
+  assert.equal(harness.readPending().length, 0);
+  host.cleanup();
+  harness.dispose();
+});
+
+test("mo-8dwwz6 R3 #4: truncated refresh (truncated: true, failedCount: 0) preserves cached open questions in pill", async () => {
+  clearSharedMomentoApiClients();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const projects = [
+    { id: "proj-inbox", environmentId: "hq0", name: "Inbox", workspaceRoot: "/home/Storage/Inbox" },
+    { id: "proj-1", environmentId: "hq0", name: "t3-infinity", workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity" },
+  ];
+  const shells = [
+    {
+      id: "inbox",
+      environmentId: "hq0",
+      projectId: "proj-inbox",
+      title: "Inbox",
+      ref: { environmentId: "hq0", threadId: "inbox" },
+      source: { updatedAt: "2026-12-27T15:00:00Z" },
+    },
+    {
+      id: "worker",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Worker",
+      ref: { environmentId: "hq0", threadId: "worker" },
+      source: { updatedAt: "2026-12-27T15:05:00Z" },
+    },
+  ];
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      { chatKey: "hq0:inbox", project: "ThomasMcFarlane/t3-infinity", state: "needs_input", count: 1, label: "Cached Inbox Question" },
+    ],
+  });
+  const harness = makePendingHarness({ shells, projects, attentionStore });
+  assert.ok(harness.readPending().some((r) => r.threadKey === "hq0:worker"));
+
+  const cachedQ = {
+    id: "q-cached-inbox",
+    title: "Cached Inbox Question",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:inbox",
+    status: "open",
+  };
+
+  const truncatedEmpty = [];
+  Object.defineProperty(truncatedEmpty, "__fetchMeta", {
+    value: Object.freeze({
+      complete: false,
+      globalComplete: false,
+      directComplete: true,
+      truncated: true,
+      completedProjects: new Set(),
+      failedCount: 0,
+    }),
+    enumerable: false,
+    configurable: true,
+  });
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    return NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        async listIssues() { return []; },
+        async listQuestionsForThread() { return truncatedEmpty; },
+        startLiveUpdates() { return () => {}; },
+      },
+      attentionStore,
+      context: {
+        chatKey: "hq0:worker",
+        threadId: "worker",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [cachedQ],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: true,
+      initialTab: "questions",
+    });
+  };
+  render();
+  host.flush();
+  await new Promise((r) => setTimeout(r, 25));
+  const afterTree = render();
+  assert.ok(
+    findOne(afterTree, (n) => String(n.props?.children ?? "").includes("Cached Inbox Question")),
+    "truncated refresh with failedCount === 0 must preserve cached open question instead of wiping to empty",
+  );
+  assert.equal(attentionStore.getSnapshot().length, 1, "sidebar badge also stays intact on truncated refresh");
+  host.cleanup();
+  harness.dispose();
+});
+
+test("mo-8dwwz6 R3 #5: extra project read 403/401 auth errors propagate and surface sync paused error", async () => {
+  clearSharedMomentoApiClients();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const truncatedPrimary = Array.from({ length: 100 }, (_, i) => ({
+    id: `other-${i}`,
+    title: `Other ${i}`,
+    project: "Other/Repo",
+    status: "open",
+  }));
+  Object.defineProperty(truncatedPrimary, "__fetchMeta", {
+    value: Object.freeze({ complete: false, truncated: true, failedCount: 0 }),
+    enumerable: false,
+    configurable: true,
+  });
+  const cachedProjectQ = {
+    id: "q-cached-proj",
+    title: "Cached project question",
+    project: "ThomasMcFarlane/t3-infinity",
+    status: "open",
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    return NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        async listIssues() { return []; },
+        async listQuestions(params) {
+          if (params?.project) {
+            const err = new Error("Momento sync paused — sign in again (HTTP 403)");
+            err.status = 403;
+            throw err;
+          }
+          return truncatedPrimary;
+        },
+        startLiveUpdates() { return () => {}; },
+      },
+      attentionStore,
+      context: {
+        chatKey: "hq0:orch",
+        threadId: "orch",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "project",
+      },
+      initialQuestions: [cachedProjectQ],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: true,
+      initialTab: "questions",
+    });
+  };
+  render();
+  host.flush();
+  await new Promise((r) => setTimeout(r, 25));
+  const afterTree = render();
+  assert.ok(
+    findOne(afterTree, (n) => String(n.props?.children ?? "").includes("Momento sync paused")),
+    "403 auth error from extra project read must surface Momento sync paused instead of being swallowed",
+  );
+  host.cleanup();
+});
+
+test("mo-8dwwz6 R3 #6: expiring first member of mixed group updates label and jump metadata to surviving member", () => {
+  let fakeNow = 1_700_000_000_000;
+  const attentionStore = createWidgetAttentionStore({ storage: null, now: () => fakeNow });
+  const expiringApproval = {
+    id: "expiring",
+    title: "Expiring approval",
+    status: "open",
+    thread_key: "hq0:worker",
+    approval: {
+      action: "host_ssh",
+      expires_at: new Date(fakeNow + 10_000).toISOString(),
+    },
+  };
+  const plainQuestion = {
+    id: "plain",
+    title: "Plain question",
+    status: "open",
+    thread_key: "hq0:worker",
+  };
+  const items = buildQuestionAttentionItems([expiringApproval, plainQuestion], fakeNow);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].count, 2);
+  assert.equal(items[0].state, "both");
+  assert.equal(items[0].approvalId, "expiring");
+  assert.equal(items[0].members.length, 2);
+  assert.equal(items[0].members[1].questionId, "plain");
+  assert.equal(items[0].members[1].label, "Plain question");
+
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items,
+  });
+
+  // Advance clock past approval expiry and prune.
+  fakeNow += 20_000;
+  attentionStore.pruneExpired();
+
+  const snap = attentionStore.getSnapshot();
+  assert.equal(snap.length, 1);
+  assert.equal(snap[0].count, 1);
+  assert.equal(snap[0].state, "needs_input");
+  assert.equal(snap[0].label, "Plain question");
+  assert.equal(snap[0].questionId, "plain");
+  assert.equal(snap[0].itemId, "plain");
+  assert.equal(snap[0].itemKind, "question");
+  assert.equal(snap[0].approvalId, null);
+
+  // Verify pending atom also exposes the surviving question's jump metadata.
+  const harness = makePendingHarness({
+    shells: [{
+      id: "worker",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Worker",
+      ref: { environmentId: "hq0", threadId: "worker" },
+      source: { updatedAt: "2026-12-27T15:05:00Z" },
+    }],
+    projects: [{ id: "proj-1", environmentId: "hq0", name: "t3-infinity" }],
+    attentionStore,
+  });
+  const pending = harness.readPending();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].kind, "widget_attention");
+  assert.equal(pending[0].itemId, "plain");
+  assert.equal(pending[0].itemKind, "question");
+  assert.equal(pending[0].label, "Plain question");
+  assert.equal(pending[0].approvalId, undefined);
+  harness.dispose();
+});
+
+test("mo-8dwwz6 R3 #7: exact full single terminal page (100 items, total 100, has_more false) is complete and not truncated", async () => {
+  let calls = 0;
+  const clientExact = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-exact", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async () => {
+      calls += 1;
+      const items = Array.from({ length: 100 }, (_, i) => ({
+        id: `exact-${i}`,
+        title: `Exact ${i}`,
+        status: "open",
+      }));
+      return new Response(
+        JSON.stringify({ items, total: 100, has_more: false, next_cursor: null }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const exactItems = await clientExact.listQuestions({ status: "open", limit: 100 });
+  assert.equal(calls, 1);
+  assert.equal(exactItems.length, 100);
+  assert.equal(exactItems.__fetchMeta?.complete, true);
+  assert.equal(exactItems.__fetchMeta?.truncated, false);
+  assert.equal(exactItems.__fetchMeta?.failedCount, 0);
+
+  // Inconclusive 100-item page (no has_more, no total, no next_cursor) still falls back to truncated: true.
+  const clientInconclusive = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-inc", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async () => {
+      const items = Array.from({ length: 100 }, (_, i) => ({
+        id: `inc-${i}`,
+        title: `Inc ${i}`,
+        status: "open",
+      }));
+      return new Response(
+        JSON.stringify({ items }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const incItems = await clientInconclusive.listQuestions({ status: "open", limit: 100 });
+  assert.equal(incItems.length, 100);
+  assert.equal(incItems.__fetchMeta?.complete, false);
+  assert.equal(incItems.__fetchMeta?.truncated, true);
+});

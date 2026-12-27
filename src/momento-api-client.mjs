@@ -599,8 +599,8 @@ export function extractQuestionThreadCandidates(question) {
     }
   }
 
-  const subject = question.approval?.subject;
-  if (subject && typeof subject === "object" && !Array.isArray(subject)) {
+  const pushSubject = (subject) => {
+    if (!subject || typeof subject !== "object" || Array.isArray(subject)) return;
     push(subject.thread);
     push(subject.thread_key);
     push(subject.threadKey);
@@ -616,6 +616,10 @@ export function extractQuestionThreadCandidates(question) {
       push(subject.lineage.parent_thread_id);
       pushArray(subject.lineage.ancestors);
     }
+  };
+  pushSubject(question.approval?.subject);
+  if (question.subject && question.subject !== question.approval?.subject) {
+    pushSubject(question.subject);
   }
 
   return [...candidates];
@@ -771,7 +775,7 @@ export function collectThreadIdentifiers({ threadId = null, chatKey = null, envi
  * Extract all explicit environment identifiers declared on a question/approval record
  * and its parsed thread references.
  */
-export function extractQuestionDeclaredEnvs(q, candRefs = []) {
+export function extractQuestionDeclaredEnvs(q, candRefs = null) {
   const envs = new Set();
   const add = (val) => {
     if (typeof val === "string" && val.trim()) envs.add(val.trim());
@@ -792,7 +796,10 @@ export function extractQuestionDeclaredEnvs(q, candRefs = []) {
   add(q?.subject?.environmentId);
   add(q?.subject?.env_id);
   add(q?.subject?.envId);
-  for (const ref of candRefs) {
+  const refs = Array.isArray(candRefs)
+    ? candRefs
+    : collectParsedThreadRefs(extractQuestionThreadCandidates(q));
+  for (const ref of refs) {
     if (ref?.env) envs.add(ref.env);
   }
   return envs;
@@ -3125,10 +3132,19 @@ export function createMomentoApiClient({
       const nextCursor = typeof data?.next_cursor === "string" && data.next_cursor.trim()
         ? data.next_cursor.trim()
         : (typeof data?.nextCursor === "string" && data.nextCursor.trim() ? data.nextCursor.trim() : null);
+      const hasExplicitTotal = typeof data?.total === "number" && Number.isFinite(data.total) && data.total >= 0;
       const serverIndicatesMore = Boolean(
         data?.has_more === true
         || data?.hasMore === true
-        || (typeof data?.total === "number" && Number.isFinite(data.total) && collected.length < data.total),
+        || (hasExplicitTotal && collected.length < data.total),
+      );
+      const serverExplicitlyDone = Boolean(
+        !serverIndicatesMore
+        && (
+          data?.has_more === false
+          || data?.hasMore === false
+          || (hasExplicitTotal && collected.length >= data.total)
+        ),
       );
       if (pageItems.length === 0) {
         if (nextCursor || serverIndicatesMore) {
@@ -3147,7 +3163,7 @@ export function createMomentoApiClient({
       }
       if (
         serverIndicatesMore
-        || (page === 0 && !nextCursor && pageItems.length >= effectiveLimit)
+        || (!serverExplicitlyDone && page === 0 && !nextCursor && pageItems.length >= effectiveLimit)
       ) {
         truncated = true;
       }
@@ -3255,9 +3271,9 @@ export function createMomentoApiClient({
         }
       }
     }
-    const authErr = errors.find((err) => isMomentoAuthError(err)) ?? null;
-    if (authErr) {
-      throw authErr;
+    const authErrors = errors.filter((err) => isMomentoAuthError(err));
+    if (authErrors.length > 0) {
+      throw pickHighestSeverityMomentoError(authErrors);
     }
     if (succeeded === 0 && errors.length > 0) {
       throw pickHighestSeverityMomentoError(errors);
