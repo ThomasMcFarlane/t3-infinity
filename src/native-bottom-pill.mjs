@@ -3760,6 +3760,33 @@ export function NativeBottomPill({
     [hostApprovals, context, allowedIconOrigins, effectiveNowMs],
   );
 
+  // Collect all thread-chain keys supplied by the host context (ancestors, siblings,
+  // descendants, child/subtask keys) and stabilize by content signature so refreshes
+  // always use the latest thread-chain keys without spurious refetches.
+  const hostThreadChainKeyList = [];
+  const hostThreadChainKeySeen = new Set();
+  for (const list of [
+    context?.descendantThreadKeys,
+    context?.threadChainKeys,
+    context?.childThreadKeys,
+    context?.subtaskThreadKeys,
+    context?.ancestorThreadKeys,
+    context?.siblingThreadKeys,
+  ]) {
+    if (!Array.isArray(list)) continue;
+    for (const k of list) {
+      if (typeof k === "string" && k.trim() && !hostThreadChainKeySeen.has(k.trim())) {
+        hostThreadChainKeySeen.add(k.trim());
+        hostThreadChainKeyList.push(k.trim());
+      }
+    }
+  }
+  const hostDescendantThreadKeysSig = hostThreadChainKeyList.join("\0");
+  const hostDescendantThreadKeys = useMemoHook(
+    () => (hostDescendantThreadKeysSig ? hostDescendantThreadKeysSig.split("\0") : EMPTY_LIST),
+    [hostDescendantThreadKeysSig],
+  );
+
   // Fetch questions and pinned-feed task data from Momento API (1:1 parity with /embed/pinned-feed).
   const refreshData = useCallback(async (signal) => {
     if (!client) return;
@@ -3772,13 +3799,12 @@ export function NativeBottomPill({
       ? (chatKey || (environmentId && threadId ? `${environmentId}:${threadId}` : threadId) || null)
       : null;
 
-    const rawSubtaskKeys = [
-      ...(Array.isArray(context?.descendantThreadKeys) ? context.descendantThreadKeys : []),
-      ...(Array.isArray(context?.threadChainKeys) ? context.threadChainKeys : []),
-      ...(Array.isArray(context?.childThreadKeys) ? context.childThreadKeys : []),
-      ...(Array.isArray(context?.subtaskThreadKeys) ? context.subtaskThreadKeys : []),
-    ];
-    const subtaskThreadKeys = [...new Set(rawSubtaskKeys.filter((k) => typeof k === "string" && k.trim()).map((k) => k.trim()))];
+    const subtaskThreadKeys = hostDescendantThreadKeys;
+    const hasThreadContext = Boolean(chatKey || threadId || subtaskThreadKeys.length > 0);
+    // When project/automatic scope has thread context, omit the server-side `project`
+    // filter on `listQuestions` so `project: null` approvals (e.g. agent-resource-broker
+    // approvals matching `approval.subject.lineage`) reach client-side `filterQuestionsByScope`.
+    const questionsQueryProject = scope === "project" && !hasThreadContext ? queryProject : null;
 
     const usePinnedFeed = typeof client.loadPinnedFeedData === "function";
     const feedPromise = usePinnedFeed
@@ -3802,7 +3828,7 @@ export function NativeBottomPill({
     const questionsPromise = scope === "thread" && typeof client.listQuestionsForThread === "function"
       ? client.listQuestionsForThread({ status: "open", project: null, chatKey, threadId, environmentId }, signal)
       : (typeof client.listQuestions === "function"
-        ? client.listQuestions({ status: "open", project: queryProject, threadKey: queryThreadKey }, signal)
+        ? client.listQuestions({ status: "open", project: questionsQueryProject, threadKey: queryThreadKey }, signal)
         : Promise.resolve(EMPTY_LIST));
 
     const [qResult, iResult] = await Promise.allSettled([questionsPromise, feedPromise]);
@@ -3888,7 +3914,7 @@ export function NativeBottomPill({
         : "Unable to load Momento updates.";
       setLoadError(msg);
     }
-  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, filterOutSettledQuestions, mergeServerDraftsIntoState, drainQuestionDraftQueue]);
+  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, hostDescendantThreadKeys, filterOutSettledQuestions, mergeServerDraftsIntoState, drainQuestionDraftQueue]);
 
   useEffect(() => {
     if (!client || disableLiveUpdates) return undefined;
@@ -4088,23 +4114,6 @@ export function NativeBottomPill({
 
   // Apply fail-closed scoping to questions and issues.
   const effectiveProjectKey = feedState.loaded ? (feedState.project ?? projectKey) : projectKey;
-  const hostDescendantThreadKeys = useMemoHook(() => {
-    const out = [];
-    const seen = new Set();
-    const rawKeys = [
-      ...(Array.isArray(context?.descendantThreadKeys) ? context.descendantThreadKeys : []),
-      ...(Array.isArray(context?.threadChainKeys) ? context.threadChainKeys : []),
-      ...(Array.isArray(context?.childThreadKeys) ? context.childThreadKeys : []),
-      ...(Array.isArray(context?.subtaskThreadKeys) ? context.subtaskThreadKeys : []),
-    ];
-    for (const k of rawKeys) {
-      if (typeof k === "string" && k.trim() && !seen.has(k.trim())) {
-        seen.add(k.trim());
-        out.push(k.trim());
-      }
-    }
-    return out;
-  }, [context?.descendantThreadKeys, context?.threadChainKeys, context?.childThreadKeys, context?.subtaskThreadKeys]);
 
   const combinedSubtaskThreadKeys = useMemoHook(() => {
     const out = new Set();

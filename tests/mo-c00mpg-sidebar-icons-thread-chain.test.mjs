@@ -286,13 +286,13 @@ test("mo-c00mpg: thread-chain matching handles approval.subject.thread, lineage,
   const matchedIds = matched.map((q) => q.id).sort();
   assert.deepEqual(matchedIds, ["moq-55ufy48q", "moq-encoded", "moq-host-ctx"]);
 
-  // When issueIds is provided (tree constraint), approvals in descendant thread chains still match,
-  // while non-approval questions outside active issue IDs remain fail-closed unless linked by issue_id.
+  // R1-4a: When issueIds is provided (tree constraint), BOTH questions and approvals
+  // matching the thread chain (ancestor, sibling, descendant) remain visible inclusively.
   const matchedWithIssueConstraint = filterQuestionsByScope(
     [
       approvalWithLineage,
       { ...questionWithEncodedLink, issue_id: "mo-abc123" },
-      { ...questionWithEncodedLink, id: "moq-stale-child-q", issue_id: "mo-closed-999" },
+      { ...questionWithEncodedLink, id: "moq-descendant-other-issue", issue_id: "mo-other-999" },
       unrelatedQuestion,
     ],
     {
@@ -304,7 +304,10 @@ test("mo-c00mpg: thread-chain matching handles approval.subject.thread, lineage,
       issueIds: ["mo-abc123"],
     },
   );
-  assert.deepEqual(matchedWithIssueConstraint.map((q) => q.id).sort(), ["moq-55ufy48q", "moq-encoded"]);
+  assert.deepEqual(
+    matchedWithIssueConstraint.map((q) => q.id).sort(),
+    ["moq-55ufy48q", "moq-descendant-other-issue", "moq-encoded"],
+  );
 
   const issues = [
     { id: "mo-run-1", status: "in_progress", thread_link: `t3-thread://v2/hq0/${encodeURIComponent(childId)}` },
@@ -549,4 +552,140 @@ test("mo-c00mpg R1-5: environment isolation never matches envA:thread1 against e
     chatKey: `envA:${sharedId}`,
   });
   assert.deepEqual(scopedIssues.map((i) => i.id).sort(), ["iss-bare", "iss-enva"]);
+});
+
+test("mo-c00mpg R2-4a: ancestor, sibling, and descendant questions stay visible when issueIds are supplied", () => {
+  const rootId = "mcp:launch:orch-root";
+  const siblingId = "thread:delegated-task:sibling-1";
+  const selfId = "thread:delegated-task:worker-self";
+  const descendantId = "thread:delegated-task:grandchild-1";
+  const unrelatedId = "thread:delegated-task:unrelated-99";
+
+  const ancestorQ = {
+    id: "moq-ancestor",
+    status: "open",
+    project: "Org/Repo",
+    thread_key: `hq0:${rootId}`,
+    prompts: [{ id: "p1", prompt: "Ancestor?", options: [{ id: "a", label: "A" }] }],
+  };
+  const siblingQ = {
+    id: "moq-sibling",
+    status: "open",
+    project: "Org/Repo",
+    thread_key: `hq0:${siblingId}`,
+    prompts: [{ id: "p1", prompt: "Sibling?", options: [{ id: "a", label: "A" }] }],
+  };
+  const descendantQ = {
+    id: "moq-descendant",
+    status: "open",
+    project: "Org/Repo",
+    thread_key: `hq0:${descendantId}`,
+    prompts: [{ id: "p1", prompt: "Descendant?", options: [{ id: "a", label: "A" }] }],
+  };
+  const unrelatedQ = {
+    id: "moq-unrelated",
+    status: "open",
+    project: "Org/Repo",
+    thread_key: `hq0:${unrelatedId}`,
+    prompts: [{ id: "p1", prompt: "Unrelated?", options: [{ id: "a", label: "A" }] }],
+  };
+
+  // Even when issueIds is non-empty (or empty array from activeTreeIssueIds), all three
+  // ancestor, sibling, and descendant questions match inclusively via subtaskThreadKeys.
+  const matchedNonEmpty = filterQuestionsByScope(
+    [ancestorQ, siblingQ, descendantQ, unrelatedQ],
+    {
+      scope: "thread",
+      environmentId: "hq0",
+      threadId: selfId,
+      chatKey: `hq0:${selfId}`,
+      subtaskThreadKeys: [`hq0:${rootId}`, `hq0:${siblingId}`, `hq0:${descendantId}`],
+      issueIds: ["mo-active-1"],
+    },
+  );
+  assert.deepEqual(
+    matchedNonEmpty.map((q) => q.id).sort(),
+    ["moq-ancestor", "moq-descendant", "moq-sibling"],
+  );
+
+  const matchedEmptyIssueIds = filterQuestionsByScope(
+    [ancestorQ, siblingQ, descendantQ, unrelatedQ],
+    {
+      scope: "thread",
+      environmentId: "hq0",
+      threadId: selfId,
+      chatKey: `hq0:${selfId}`,
+      subtaskThreadKeys: [`hq0:${rootId}`, `hq0:${siblingId}`, `hq0:${descendantId}`],
+      issueIds: [],
+    },
+  );
+  assert.deepEqual(
+    matchedEmptyIssueIds.map((q) => q.id).sort(),
+    ["moq-ancestor", "moq-descendant", "moq-sibling"],
+  );
+});
+
+test("mo-c00mpg R2-5: scopeItemsToThreadTree never leaks environment B active/waiting tasks into environment A via bare-ID fallback", () => {
+  const sharedTid = "mcp:launch:same-thread-id";
+  const encodedTid = encodeURIComponent(sharedTid);
+
+  const envAActive = {
+    id: "task-envA-active",
+    project: "Org/Repo",
+    status: "in_progress",
+    leaseThreadLink: `t3-thread://v2/envA/${encodedTid}`,
+    agentSessionId: sharedTid,
+  };
+  const envBActiveViaLink = {
+    id: "task-envB-active-link",
+    project: "Org/Repo",
+    status: "in_progress",
+    leaseThreadLink: `t3-thread://v2/envB/${encodedTid}`,
+  };
+  const envBWaitingViaLinkAndBareSession = {
+    id: "task-envB-waiting-mixed",
+    project: "Org/Repo",
+    status: "blocked",
+    leaseThreadLink: `t3-thread://v2/envB/${encodedTid}`,
+    agentSessionId: sharedTid,
+  };
+  const envBWaitingViaEnvField = {
+    id: "task-envB-waiting-envfield",
+    project: "Org/Repo",
+    status: "blocked",
+    environmentId: "envB",
+    agentSessionId: sharedTid,
+  };
+  const envBActiveHttpLink = {
+    id: "task-envB-active-http",
+    project: "Org/Repo",
+    status: "in_progress",
+    leaseThreadLink: `https://t3.example.test/threads/envB/${encodedTid}`,
+  };
+  const bareOnlyTask = {
+    id: "task-bare-only",
+    project: "Org/Repo",
+    status: "blocked",
+    agentSessionId: sharedTid,
+  };
+
+  const tree = scopeItemsToThreadTree(
+    [
+      envAActive,
+      envBActiveViaLink,
+      envBWaitingViaLinkAndBareSession,
+      envBWaitingViaEnvField,
+      envBActiveHttpLink,
+      bareOnlyTask,
+    ],
+    {
+      environmentId: "envA",
+      threadId: sharedTid,
+      chatKey: `envA:${sharedTid}`,
+    },
+  );
+  assert.deepEqual(
+    tree.items.map((item) => item.id).sort(),
+    ["task-bare-only", "task-envA-active"],
+  );
 });

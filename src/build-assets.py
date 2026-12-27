@@ -260,16 +260,24 @@ def main(argv=None):
             'f=o||e.trialRowIcon===null?null:(0,Q.jsx)(`span`,{className:K(`flex shrink-0 items-center transition-opacity`,(!e.isActive||T===`unsettle`)&&sY),children:e.trialRowIcon!==void 0?e.trialRowIcon:e.project?(0,Q.jsx)(Zf,{project:e.project,fallbackProjects:He,className:`size-4`}):null})',
         )
         replace_once(
-            '(o||Oe)&&Ee',
-            '(o||Oe||(e.trialRowIcon===null&&Ee&&(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)))&&Ee',
+            'In=N?(0,Q.jsx)(nY,{}):Ee?(0,Q.jsx)(bY,{topStatus:Ee,status:we,thread:C}):null',
+            'In=N?(0,Q.jsx)(nY,{}):(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0}):Ee?(0,Q.jsx)(bY,{topStatus:e.trialRowIcon===null&&(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null}:Ee,status:we,thread:C}):null',
+        )
+        replace_once(
+            'className:K(`relative ml-auto flex h-6 shrink-0 items-center justify-end`,!r&&`min-w-8`,e.sweepAction!==null&&`hidden`,Ft&&`grid justify-items-end [&>*]:col-start-1 [&>*]:row-start-1 [&>:not([data-jump-hint])]:invisible`),children:[(0,Q.jsx)(`span`,{className:K(`inline-flex justify-end tabular-nums text-secondary-label transition-opacity`',
+            '"data-t3-native-status-slot":`true`,className:K(`relative ml-auto flex h-6 shrink-0 items-center justify-end`,!r&&`min-w-8`,e.sweepAction!==null&&`hidden`,Ft&&`grid justify-items-end [&>*]:col-start-1 [&>*]:row-start-1 [&>:not([data-jump-hint])]:invisible`),children:[(0,Q.jsx)(`span`,{className:K(`inline-flex justify-end tabular-nums text-secondary-label transition-opacity`',
+        )
+        replace_once(
+            '(o||Oe)&&Ee?(0,Q.jsxs)(`span`,{className:K(`inline-flex items-center gap-1 text-xs font-medium`,Ee.className),children:[(0,Q.jsx)(_Y,{icon:Ee.icon}),r?null:Ee.label]})',
+            '(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0}):(o||Oe||(e.trialRowIcon===null&&Ee&&(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)))&&Ee?(0,Q.jsxs)(`span`,{className:K(`inline-flex items-center gap-1 text-xs font-medium`,Ee.className),children:[(0,Q.jsx)(_Y,{icon:Ee.icon}),r||e.trialRowIcon===null?null:Ee.label]})',
         )
         replace_once(
             '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,',
-            '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":e.trialNeedsApproval&&e.trialNeedsInput?`both`:e.trialNeedsApproval?`approval`:e.trialNeedsInput?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,',
+            '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":(e.trialNeedsApproval||C.hasPendingApprovals)&&(e.trialNeedsInput||C.hasPendingUserInput)?`both`:(e.trialNeedsApproval||C.hasPendingApprovals)?`approval`:(e.trialNeedsInput||C.hasPendingUserInput)?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,',
         )
         replace_once(
             'return t[339]!==e.section||t[340]!==Vt||t[341]!==gr||t[342]!==yr||t[343]!==xr||t[344]!==Vr||t[345]!==O?(Ur=(0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":hr,...Vt,...gr,className:yr,style:xr,children:Vr}),t[339]=e.section,t[340]=Vt,t[341]=gr,t[342]=yr,t[343]=xr,t[344]=Vr,t[345]=O,t[346]=Ur):Ur=t[346],Ur',
-            'return (0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":hr,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":e.trialNeedsApproval&&e.trialNeedsInput?`both`:e.trialNeedsApproval?`approval`:e.trialNeedsInput?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,...Ut,...Er,className:yr,style:xr,children:Vr})',
+            'return (0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":hr,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":(e.trialNeedsApproval||C.hasPendingApprovals)&&(e.trialNeedsInput||C.hasPendingUserInput)?`both`:(e.trialNeedsApproval||C.hasPendingApprovals)?`approval`:(e.trialNeedsInput||C.hasPendingUserInput)?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,...Vt,...gr,className:yr,style:xr,children:Vr})',
         )
         replace_once('t=(t,n,r)=>{let i=lc(Nd(t.environmentId,t.id)),a=n===`active`', 'trialBaseRow=(t,n,r,inTrialShelf=false,trialLayout=void 0,trialHideSuffix=false,trialSuppressSubagentPending=false,trialForceNeedsInput=false,trialForceNeedsApproval=false)=>{let i=lc(Nd(t.environmentId,t.id)),a=n===`active`')
         replace_once('isActive:nn===i,revealRef:nn===i?pn:void 0,isRouteThread:Vt===i,', 'isActive:trialActiveKey===i,revealRef:trialActiveKey===i?pn:void 0,isRouteThread:Vt===i,')
@@ -792,16 +800,24 @@ def main(argv=None):
             'f=o||e.trialRowIcon===null||!wr(`projectIcon`)?null:(0,Q.jsx)(`span`,{className:Y(`flex shrink-0 items-center transition-opacity`,(!e.isActive||T===`unsettle`)&&AG),children:e.trialRowIcon!==void 0?e.trialRowIcon:e.project?(0,Q.jsx)(rp,{project:e.project,fallbackProjects:Ve,className:`size-4`}):null})',
         )
         replace_once(
-            '(o||De)&&Te',
-            '(o||De||(e.trialRowIcon===null&&Te&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)))&&Te',
+            'Bn=N?(0,Q.jsx)(SG,{}):Te?(0,Q.jsx)(tK,{topStatus:Te,status:Ce,thread:S}):null',
+            'Bn=N?(0,Q.jsx)(SG,{}):(Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0}):Te?(0,Q.jsx)(tK,{topStatus:e.trialRowIcon===null&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)?{...Te,label:null}:Te,status:Ce,thread:S}):null',
+        )
+        replace_once(
+            'className:Y(`relative flex h-6 shrink-0 items-center justify-end`,r?`-ml-2.5 *:not-empty:ml-2.5`:`ml-auto min-w-8`,e.sweepAction!==null&&`hidden`,It&&`grid justify-items-end [&>*]:col-start-1 [&>*]:row-start-1 [&>:not([data-jump-hint])]:invisible`),children:[(0,Q.jsx)(`span`,{className:Y(`inline-flex justify-end tabular-nums text-secondary-label transition-opacity`',
+            '"data-t3-native-status-slot":`true`,className:Y(`relative flex h-6 shrink-0 items-center justify-end`,r?`-ml-2.5 *:not-empty:ml-2.5`:`ml-auto min-w-8`,e.sweepAction!==null&&`hidden`,It&&`grid justify-items-end [&>*]:col-start-1 [&>*]:row-start-1 [&>:not([data-jump-hint])]:invisible`),children:[(0,Q.jsx)(`span`,{className:Y(`inline-flex justify-end tabular-nums text-secondary-label transition-opacity`',
+        )
+        replace_once(
+            '(o||De)&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),children:[(0,Q.jsx)(QG,{icon:Te.icon}),r?null:Te.label]})',
+            '(Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0}):(o||De||(e.trialRowIcon===null&&Te&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)))&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),children:[(0,Q.jsx)(QG,{icon:Te.icon}),r||e.trialRowIcon===null?null:Te.label]})',
         )
         replace_once(
             '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,',
-            '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":e.trialNeedsApproval&&e.trialNeedsInput?`both`:e.trialNeedsApproval?`approval`:e.trialNeedsInput?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,',
+            '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":(e.trialNeedsApproval||S.hasPendingApprovals)&&(e.trialNeedsInput||S.hasPendingUserInput)?`both`:(e.trialNeedsApproval||S.hasPendingApprovals)?`approval`:(e.trialNeedsInput||S.hasPendingUserInput)?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,',
         )
         replace_once(
             'return t[356]!==e.section||t[357]!==Ut||t[358]!==Er||t[359]!==kr||t[360]!==jr||t[361]!==Qr||t[362]!==O?($r=(0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":Tr,...Ut,...Er,className:kr,style:jr,children:Qr}),t[356]=e.section,t[357]=Ut,t[358]=Er,t[359]=kr,t[360]=jr,t[361]=Qr,t[362]=O,t[363]=$r):$r=t[363],$r',
-            'return (0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":Tr,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":e.trialNeedsApproval&&e.trialNeedsInput?`both`:e.trialNeedsApproval?`approval`:e.trialNeedsInput?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,...Ut,...Er,className:kr,style:jr,children:Qr})',
+            'return (0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":Tr,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":(e.trialNeedsApproval||S.hasPendingApprovals)&&(e.trialNeedsInput||S.hasPendingUserInput)?`both`:(e.trialNeedsApproval||S.hasPendingApprovals)?`approval`:(e.trialNeedsInput||S.hasPendingUserInput)?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,...Ut,...Er,className:kr,style:jr,children:Qr})',
         )
         replace_once('t=(t,n,r)=>{let i=Hn(C(t.environmentId,t.id)),a=n===`active`', 'trialBaseRow=(t,n,r,inTrialShelf=false,trialLayout=void 0,trialHideSuffix=false,trialSuppressSubagentPending=false,trialForceNeedsInput=false,trialForceNeedsApproval=false)=>{let i=Hn(C(t.environmentId,t.id)),a=n===`active`')
         replace_once('isActive:ln===i,revealRef:ln===i?Sn:void 0,isRouteThread:Ht===i,', 'isActive:trialActiveKey===i,revealRef:trialActiveKey===i?Sn:void 0,isRouteThread:Ht===i,')

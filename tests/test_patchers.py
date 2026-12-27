@@ -1911,6 +1911,126 @@ console.log("ok");
         self.assertEqual(proc.returncode, 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
         self.assertEqual(proc.stdout.strip(), "ok")
 
+    def test_mo_c00mpg_r2_ordinary_thread_dual_icons_and_subthread_icon_only_0117_and_0119(self):
+        """Regression test for mo-c00mpg R2-2 & R2-3 across both 0.1.17 and 0.1.19:
+        1. Ordinary (non-orchestrator) threads with (a) approval-only, (b) input-only,
+           and (c) BOTH approval + input render single native icon for (a)/(b) and
+           stacked dual icons (renderSidebarAttentionIcons) for (c) in both card and slim rows.
+        2. Nested sub-thread rows (trialRowIcon === null) strip 'Approval'/'Input' text
+           labels in both 0.1.17 and 0.1.19 JS patches and hide duplicate native status
+           slots in src/chat-splits.css."""
+        build_assets = (SRC / "build-assets.py").read_text()
+        patch_pending = (SRC / "patch-pending.py").read_text()
+        css = (SRC / "chat-splits.css").read_text()
+
+        # patch-pending imports renderSidebarAttentionIcons into main bundle
+        self.assertIn("renderSidebarAttentionIcons", patch_pending)
+
+        # Both 0.1.17 (In/Ee/C/bY/_Y) and 0.1.19 (Bn/Te/S/tK/QG) wire dual icons + icon-only labels + native status slot marker
+        self.assertIn(
+            'In=N?(0,Q.jsx)(nY,{}):(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0}):Ee?(0,Q.jsx)(bY,{topStatus:e.trialRowIcon===null&&(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null}:Ee,status:we,thread:C}):null',
+            build_assets,
+        )
+        self.assertIn(
+            'Bn=N?(0,Q.jsx)(SG,{}):(Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0}):Te?(0,Q.jsx)(tK,{topStatus:e.trialRowIcon===null&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)?{...Te,label:null}:Te,status:Ce,thread:S}):null',
+            build_assets,
+        )
+        self.assertIn(
+            'r||e.trialRowIcon===null?null:Ee.label',
+            build_assets,
+        )
+        self.assertIn(
+            'r||e.trialRowIcon===null?null:Te.label',
+            build_assets,
+        )
+        self.assertEqual(build_assets.count('"data-t3-native-status-slot":`true`'), 2)
+        # Ensure 0.1.17 li patch uses ...Vt,...gr (not 0.1.19's ...Ut,...Er)
+        self.assertIn("...Vt,...gr,className:yr,style:xr,children:Vr", build_assets)
+
+        # CSS hides text labels with !important and hides duplicate native status slots in both card & slim layouts
+        self.assertIn('[data-t3-native-status-slot="true"] > :first-child', css)
+        self.assertIn(".t3-orchestrator-child[data-t3-attention-kind] .group\\/sidebar-status-slot > :first-child,", css)
+        self.assertIn('.t3-orchestrator-child[data-t3-attention-kind] [data-t3-native-status-slot="true"] > :first-child,', css)
+        self.assertIn("display: none !important;", css)
+        self.assertIn("font-size: 0 !important;", css)
+
+        # Execute the exact 0.1.17 and 0.1.19 card & slim expressions in Node for:
+        # (a) ordinary approval-only, (b) ordinary input-only, (c) ordinary both, (d) sub-thread icon-only
+        harness = """
+import assert from "node:assert/strict";
+import { renderSidebarAttentionIcons } from "./src/sidebar-sections.js";
+
+const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+const Q = { jsx, jsxs: jsx };
+const K = (...a) => a.filter(Boolean).join(" ");
+const Y = K;
+const nY = () => "spinner";
+const SG = () => "spinner";
+const bY = ({ topStatus }) => ({ badge: true, icon: topStatus.icon, label: topStatus.label });
+const tK = bY;
+const _Y = ({ icon }) => ({ nativeIcon: icon });
+const QG = _Y;
+
+function eval0117Card(e, C, Ee) {
+  const N = false, we = "waiting";
+  return N?(0,Q.jsx)(nY,{}):(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0}):Ee?(0,Q.jsx)(bY,{topStatus:e.trialRowIcon===null&&(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null}:Ee,status:we,thread:C}):null;
+}
+
+function eval0119Slim(e, S, Te) {
+  const o = false, De = true, r = false;
+  return (Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0}):(o||De||(e.trialRowIcon===null&&Te&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)))&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),children:[(0,Q.jsx)(QG,{icon:Te.icon}),r||e.trialRowIcon===null?null:Te.label]}):null;
+}
+
+const apprStatus = { icon: "approval", label: "Approval", className: "text-amber-500" };
+const inputStatus = { icon: "input", label: "Input", className: "text-blue-500" };
+
+// (a) Ordinary thread: approval-only -> native approval badge (not dual)
+const ordApprCard = eval0117Card({ trialNeedsApproval: true, trialNeedsInput: false }, { hasPendingApprovals: true, hasPendingUserInput: false }, apprStatus);
+assert.equal(ordApprCard.type, bY);
+assert.equal(ordApprCard.props.topStatus.icon, "approval");
+assert.equal(ordApprCard.props.topStatus.label, "Approval");
+
+const ordApprSlim = eval0119Slim({ trialNeedsApproval: true, trialNeedsInput: false }, { hasPendingApprovals: true, hasPendingUserInput: false }, apprStatus);
+assert.equal(ordApprSlim.props.children[0].props.icon, "approval");
+assert.equal(ordApprSlim.props.children[1], "Approval");
+
+// (b) Ordinary thread: input-only -> native input badge (not dual)
+const ordInputCard = eval0117Card({ trialNeedsApproval: false, trialNeedsInput: true }, { hasPendingApprovals: false, hasPendingUserInput: true }, inputStatus);
+assert.equal(ordInputCard.type, bY);
+assert.equal(ordInputCard.props.topStatus.icon, "input");
+assert.equal(ordInputCard.props.topStatus.label, "Input");
+
+const ordInputSlim = eval0119Slim({ trialNeedsApproval: false, trialNeedsInput: true }, { hasPendingApprovals: false, hasPendingUserInput: true }, inputStatus);
+assert.equal(ordInputSlim.props.children[0].props.icon, "input");
+assert.equal(ordInputSlim.props.children[1], "Input");
+
+// (c) Ordinary thread: BOTH approval + input -> stacked dual icons (shield + question) in both card and slim
+const ordBothCard = eval0117Card({ trialNeedsApproval: true, trialNeedsInput: true }, { hasPendingApprovals: true, hasPendingUserInput: true }, apprStatus);
+assert.equal(ordBothCard.props["data-t3-attention-kind"], "both");
+assert.deepEqual(ordBothCard.props.children.map((c) => c.props["data-t3-attention-icon"]), ["approval", "input"]);
+
+const ordBothSlim = eval0119Slim({ trialNeedsApproval: false, trialNeedsInput: false }, { hasPendingApprovals: true, hasPendingUserInput: true }, apprStatus);
+assert.equal(ordBothSlim.props["data-t3-attention-kind"], "both");
+assert.deepEqual(ordBothSlim.props.children.map((c) => c.props["data-t3-attention-icon"]), ["approval", "input"]);
+
+// (d) Sub-thread (trialRowIcon === null): strips "Approval" / "Input" text labels in both 0.1.17 card and 0.1.19 slim
+const subApprCard = eval0117Card({ trialRowIcon: null, trialNeedsApproval: true, trialNeedsInput: false }, { hasPendingApprovals: true, hasPendingUserInput: false }, apprStatus);
+assert.equal(subApprCard.props.topStatus.label, null);
+
+const subInputSlim = eval0119Slim({ trialRowIcon: null, trialNeedsApproval: false, trialNeedsInput: true }, { hasPendingApprovals: false, hasPendingUserInput: true }, inputStatus);
+assert.equal(subInputSlim.props.children[1], null);
+
+console.log("ok");
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", harness],
+            cwd=str(SRC.parent),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+        self.assertEqual(proc.stdout.strip(), "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

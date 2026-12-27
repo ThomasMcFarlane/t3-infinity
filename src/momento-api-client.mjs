@@ -655,7 +655,6 @@ export function filterQuestionsByScope(questions, {
   if (directRefs.length === 0 && descendantRefs.length === 0 && allowedIssues.size === 0) {
     return [];
   }
-  const hasIssueTreeConstraint = issueIds !== undefined;
   return questions.filter((q) => {
     if (!q || typeof q !== "object") return false;
     const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(q));
@@ -664,8 +663,8 @@ export function filterQuestionsByScope(questions, {
     if (qIssueId && allowedIssues.has(qIssueId)) {
       return true;
     }
-    if (!hasIssueTreeConstraint || isApprovalQuestion(q)) {
-      if (anyThreadRefsMatch(descendantRefs, candRefs)) return true;
+    if (anyThreadRefsMatch(descendantRefs, candRefs)) {
+      return true;
     }
     return false;
   });
@@ -1492,7 +1491,8 @@ export function selectFeedTasks(items = []) {
 }
 
 function normalizeLinkThreadSegment(rawSegment) {
-  const value = rawSegment.includes(":") ? rawSegment : decodeURIComponent(rawSegment);
+  if (typeof rawSegment !== "string") return null;
+  const value = rawSegment.includes(":") ? rawSegment : safeDecodeThreadId(rawSegment);
   const trimmed = value.trim();
   return trimmed || null;
 }
@@ -1504,14 +1504,29 @@ function extractCanonicalThreadIdFromLink(href) {
     const parsed = new URL(safe);
     const segments = parsed.pathname.split("/").filter(Boolean);
     if (parsed.protocol === "t3-thread:") {
-      if (segments.length < 2 || !segments[1]) return null;
-      return normalizeLinkThreadSegment(segments[1]);
+      const parts = [parsed.hostname, ...segments].filter(Boolean);
+      const startIdx = parts[0] === "v2" ? 1 : 0;
+      const rest = parts.slice(startIdx);
+      if (rest.length >= 2) {
+        const envSeg = normalizeLinkThreadSegment(rest[0]);
+        const tidSeg = normalizeLinkThreadSegment(rest[1]);
+        if (envSeg && tidSeg) return `${envSeg}:${tidSeg}`;
+        return tidSeg || null;
+      }
+      if (rest.length === 1) return normalizeLinkThreadSegment(rest[0]);
+      return null;
     }
     if (parsed.protocol === "http:" || parsed.protocol === "https:") {
       const idx = segments.findIndex((seg) => seg === "threads" || seg === "thread" || seg === "t");
-      const candidate = idx >= 0 ? segments[idx + 1] : null;
-      if (!candidate) return null;
-      return normalizeLinkThreadSegment(candidate);
+      const first = idx >= 0 ? segments[idx + 1] : null;
+      const second = idx >= 0 ? segments[idx + 2] : null;
+      if (!first) return null;
+      if (second) {
+        const envSeg = normalizeLinkThreadSegment(first);
+        const tidSeg = normalizeLinkThreadSegment(second);
+        if (envSeg && tidSeg) return `${envSeg}:${tidSeg}`;
+      }
+      return normalizeLinkThreadSegment(first);
     }
     return null;
   } catch {
@@ -1583,7 +1598,12 @@ export function scopeItemsToThreadTree(items = [], {
     if (typeof item.agentSessionId === "string" && item.agentSessionId.trim()) {
       rawItemThreads.push(item.agentSessionId.trim());
     }
-    const itemRefs = collectParsedThreadRefs(rawItemThreads);
+    const explicitItemEnv =
+      (typeof item.environmentId === "string" && item.environmentId.trim())
+      || (typeof item.environment_id === "string" && item.environment_id.trim())
+      || collectParsedThreadRefs(rawItemThreads).find((ref) => ref.env)?.env
+      || null;
+    const itemRefs = collectParsedThreadRefs(rawItemThreads, explicitItemEnv);
     if (anyThreadRefsMatch(seedRefs, itemRefs)) {
       addItem(item);
     }
