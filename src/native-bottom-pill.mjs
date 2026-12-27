@@ -1192,8 +1192,70 @@ function renderModelIcon(jsx, { model, provider, size = 12, className = "" } = {
   }, key);
 }
 
-function renderRunIcon(jsx, className = "c-green", key = "run-ico") {
-  return jsx("svg", {
+const ACTIVITY_ICON_RULES = [
+  {
+    kind: "subagent",
+    pattern: /\b(subagent|sub-agent|delegate|delegating|spawn_agent|invoke_subagent|worker|orchestrat|handoff)\b/i,
+  },
+  {
+    kind: "web",
+    pattern: /\b(web|browser|browse|fetch|search_web|webfetch|websearch|http|curl|navigate|screenshot|playwright|preview_)\b/i,
+  },
+  {
+    kind: "terminal",
+    pattern: /\b(bash|shell|terminal|command|cmd|exec|run_command|run\b|build|compile|install|deploy|git\b|npm\b|cargo\b|docker\b|kubectl\b|ssh\b)\b/i,
+  },
+  {
+    kind: "review",
+    pattern: /\b(review|audit|pr\b|pull request|diff|lint|verify|inspect|check-ci|ci\b|test|tests|testing|unittest|jest|vitest|pytest)\b/i,
+  },
+  {
+    kind: "edit",
+    pattern: /\b(edit|write|patch|create|update|modify|refactor|replace|apply_patch|edit_file|write_file|delete|remove|rename|commit|push|merge)\b/i,
+  },
+  {
+    kind: "read",
+    pattern: /\b(read|grep|glob|find|search|lookup|list|explore|scan|view|open|read_file|rg\b|ls\b)\b/i,
+  },
+];
+
+export function resolveActivityIconKind(taskOrMeta) {
+  if (!taskOrMeta) return "idle";
+  const raw = typeof taskOrMeta === "string"
+    ? { title: taskOrMeta }
+    : (typeof taskOrMeta === "object" ? taskOrMeta : null);
+  if (!raw) return "idle";
+  const directCandidates = [
+    raw.activityKind,
+    raw.activity_kind,
+    raw.toolName,
+    raw.tool_name,
+    raw.tool,
+    raw.activity,
+    raw.currentActivity,
+    raw.current_activity,
+    raw.action,
+    raw.category,
+    raw.kind,
+    raw.phase,
+    raw.title,
+    raw.label,
+    raw.summary,
+  ];
+  for (const cand of directCandidates) {
+    if (typeof cand !== "string") continue;
+    const trimmed = cand.trim();
+    if (!trimmed) continue;
+    for (const rule of ACTIVITY_ICON_RULES) {
+      if (rule.pattern.test(trimmed)) return rule.kind;
+    }
+  }
+  return "idle";
+}
+
+function renderRunIcon(jsx, className = "c-green", key = "run-ico", activity = null) {
+  const kind = resolveActivityIconKind(activity);
+  const svgProps = {
     className,
     width: "13",
     height: "13",
@@ -1202,9 +1264,71 @@ function renderRunIcon(jsx, className = "c-green", key = "run-ico") {
     stroke: "currentColor",
     strokeWidth: "2",
     strokeLinecap: "round",
+    strokeLinejoin: "round",
     "aria-hidden": "true",
     focusable: "false",
-    children: jsx("path", { d: "M5 8l4 4-4 4M12 16h7" }, "p"),
+    "data-t3-activity-icon": kind,
+  };
+  if (kind === "terminal") {
+    return jsx("svg", {
+      ...svgProps,
+      children: jsx("path", { d: "M5 8l4 4-4 4M12 16h7" }, "p"),
+    }, key);
+  }
+  if (kind === "edit") {
+    return jsx("svg", {
+      ...svgProps,
+      children: [
+        jsx("path", { d: "M12 20h9" }, "p1"),
+        jsx("path", { d: "M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" }, "p2"),
+      ],
+    }, key);
+  }
+  if (kind === "read") {
+    return jsx("svg", {
+      ...svgProps,
+      children: [
+        jsx("circle", { cx: "11", cy: "11", r: "6.5" }, "c"),
+        jsx("path", { d: "m20 20-3.8-3.8" }, "p"),
+      ],
+    }, key);
+  }
+  if (kind === "review") {
+    return jsx("svg", {
+      ...svgProps,
+      children: [
+        jsx("circle", { cx: "12", cy: "12", r: "8.5" }, "c"),
+        jsx("path", { d: "m8.5 12.5 2.4 2.4 4.8-5" }, "p"),
+      ],
+    }, key);
+  }
+  if (kind === "subagent") {
+    return jsx("svg", {
+      ...svgProps,
+      children: [
+        jsx("circle", { cx: "6", cy: "6", r: "2.5" }, "c1"),
+        jsx("circle", { cx: "18", cy: "12", r: "2.5" }, "c2"),
+        jsx("circle", { cx: "6", cy: "18", r: "2.5" }, "c3"),
+        jsx("path", { d: "M8.5 6h3a2 2 0 0 1 2 2v4a2 2 0 0 0 2 2M8.5 18h3a2 2 0 0 0 2-2" }, "p"),
+      ],
+    }, key);
+  }
+  if (kind === "web") {
+    return jsx("svg", {
+      ...svgProps,
+      children: [
+        jsx("circle", { cx: "12", cy: "12", r: "9" }, "c"),
+        jsx("path", { d: "M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" }, "p"),
+      ],
+    }, key);
+  }
+  // Quiet/default activity icon (never hardcoded `>_` terminal SVG)
+  return jsx("svg", {
+    ...svgProps,
+    children: [
+      jsx("circle", { cx: "12", cy: "12", r: "8.5" }, "c"),
+      jsx("circle", { cx: "12", cy: "12", r: "2", fill: "currentColor", stroke: "none" }, "dot"),
+    ],
   }, key);
 }
 
@@ -7088,7 +7212,7 @@ export function NativeBottomPill({
                               children: isDone
                                 ? renderStepDoneIcon(jsx, "d")
                                 : isLive
-                                  ? renderRunIcon(jsx, "c-green", "r")
+                                  ? renderRunIcon(jsx, "c-green", "r", issue)
                                   : renderStepPlanIcon(jsx, "p"),
                             }, "ico"),
                             jsx("span", { className: `ast-step-line${isLast ? " is-hidden" : ""}${isDone ? " is-done" : ""}` }, "bot"),
@@ -7261,7 +7385,7 @@ export function NativeBottomPill({
   if (hasRunning) {
     const isFleetStatic = !isCurrentThreadActive;
     const ownAriaLabel = isFleetStatic
-      ? `${activeCount} active across fleet`
+      ? "Fleet active, expand agent status"
       : visuallyClosed
         ? (primaryElapsed ? `${ownLabel} ${primaryElapsed}, expand agent status` : `${ownLabel}, expand agent status`)
         : (primaryElapsed ? `${ownLabel} ${primaryElapsed}` : ownLabel);
@@ -7276,11 +7400,10 @@ export function NativeBottomPill({
           "data-t3-pill-tab": "own",
           "data-t3-pill-spinning": isFleetStatic ? "false" : "true",
           "data-t3-pill-active-state": isFleetStatic ? "fleet-active" : "thread-running",
-          "data-t3-pill-fleet-count": isFleetStatic ? String(activeCount) : undefined,
           role: "tab",
           "aria-selected": renderTab === "own" ? "true" : "false",
           "aria-label": ownAriaLabel,
-          title: isFleetStatic ? `${activeCount} active across fleet` : ownLabel,
+          title: isFleetStatic ? "Fleet active" : ownLabel,
           onClick: (event) => handleSelectTab("own", event),
           children: isFleetStatic
             ? [
@@ -7289,11 +7412,6 @@ export function NativeBottomPill({
                 provider: primaryTask?.provider,
                 staticFleet: true,
               }, "ring"),
-              renderRunIcon(jsx, "ico", "run"),
-              jsx("b", { children: String(activeCount) }, "cnt"),
-              ...(!visuallyClosed
-                ? [jsx("span", { className: "lbl", title: `${activeCount} active`, children: "Active" }, "lbl")]
-                : []),
             ]
             : [
               renderActiveAgentRing(jsx, {
@@ -7302,10 +7420,8 @@ export function NativeBottomPill({
                 paused: false,
                 staticFleet: false,
               }, "ring"),
-              renderRunIcon(jsx, "c-green", "run"),
-              ...(!visuallyClosed
-                ? [jsx("span", { className: "lbl", title: ownLabel, children: ownLabel }, "lbl")]
-                : []),
+              renderRunIcon(jsx, "c-green", "run", primaryTask),
+              jsx("span", { className: "lbl", title: ownLabel, children: ownLabel }, "lbl"),
               ...(primaryElapsed ? [jsx("time", { children: primaryElapsed }, "time")] : []),
             ],
         }, "btn-own"),

@@ -48,6 +48,7 @@ import {
   nearestStopIndex,
   parseCustomDurationInput,
   renderQuestionMarkdown,
+  resolveActivityIconKind,
   resolveDurationControlSpec,
   safeQuestionImageUrl,
   scanHiddenChars,
@@ -3323,9 +3324,11 @@ test("mo-pqkcym #3 & #4: voice capsule crescent CSS removed, bottom-bar ticker p
   assert.match(nativeCss, /\.t3-np-voice-dock\s+\[data-slot="voice-input-pill"\]/);
   assert.match(slotCss, /\.t3-composer-voice-dock\[data-t3-native-voice-dock="true"\]\s+\[data-slot="voice-input-pill"\]/);
 
-  // Fix #4: .ast-tabs overflow hidden + widens when voice active, and .ast-tab.is-own shrinks with min-width: 0; overflow: hidden
-  assert.match(nativeCss, /\.t3-native-bottom-pill\s+\.ast-tabs\s*\{[^}]*overflow:\s*hidden;/s);
-  assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*520px/s);
+  // When expanded and voice is active, let the pill shell expand spaciously
+  // while keeping tabs clipped with min-width: 0 (no 520px squeeze).
+  assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*720px/s);
+  assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*overflow-x:\s*clip;/s);
+  assert.doesNotMatch(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*520px/s);
   assert.match(nativeCss, /\.t3-native-bottom-pill\s+\.ast-shell:not\(\.is-closed\)\s+\.ast-tab\.is-own\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/s);
 
   // Fix #4: computeTaskDurationMs returns null when started_at/leaseStartedAt is missing (never falls back to updated_at!)
@@ -8179,4 +8182,153 @@ test("NativeBottomPill R5: option-based approval with top-level expiry shows cou
   } finally {
     Date.now = origDateNow;
   }
+});
+
+test("mo-eij00q: resolveActivityIconKind maps live tool/activity metadata across all categories and defaults to idle", () => {
+  assert.equal(resolveActivityIconKind(null), "idle");
+  assert.equal(resolveActivityIconKind({ title: "General status" }), "idle");
+  assert.equal(resolveActivityIconKind({ toolName: "run_command", title: "Running something" }), "terminal");
+  assert.equal(resolveActivityIconKind({ title: "npm test" }), "terminal");
+  assert.equal(resolveActivityIconKind({ toolName: "edit_file", title: "Fix CSS" }), "edit");
+  assert.equal(resolveActivityIconKind({ action: "write_file" }), "edit");
+  assert.equal(resolveActivityIconKind({ toolName: "read_file", title: "Inspect header" }), "read");
+  assert.equal(resolveActivityIconKind({ activity: "grep codebase" }), "read");
+  assert.equal(resolveActivityIconKind({ title: "Review PR #142" }), "review");
+  assert.equal(resolveActivityIconKind({ phase: "audit" }), "review");
+  assert.equal(resolveActivityIconKind({ toolName: "invoke_subagent", title: "Helper" }), "subagent");
+  assert.equal(resolveActivityIconKind({ activity: "Delegating worker task" }), "subagent");
+  assert.equal(resolveActivityIconKind({ toolName: "search_web", title: "Check docs" }), "web");
+  assert.equal(resolveActivityIconKind({ activity: "browser screenshot check" }), "web");
+});
+
+test("mo-eij00q: Running tab NEVER shows active count (collapsed or expanded) and distinguishes thread-active vs fleet-only states", () => {
+  const issues = [
+    {
+      id: "mo-fleet-1",
+      title: "Fix deploy script",
+      status: "in_progress",
+      thread_id: "t-other-1",
+      project_key: "DynacomSolutions/foo",
+      started_at: new Date(Date.now() - 45_000).toISOString(),
+    },
+    {
+      id: "mo-fleet-2",
+      title: "Edit CSS layout",
+      status: "in_progress",
+      thread_id: "t-other-2",
+      project_key: "DynacomSolutions/bar",
+      started_at: new Date(Date.now() - 20_000).toISOString(),
+    },
+  ];
+  const fakeClient = {
+    getOrigin: () => "https://momento.example.test",
+    subscribe: () => () => {},
+    loadPinnedFeedData: async () => ({
+      activeTasks: issues,
+      waitingTasks: [],
+      questions: [],
+      hasCompleteCounts: true,
+    }),
+  };
+
+  // Case 1: Idle current thread with fleet-only active tasks (collapsed AND expanded)
+  for (const expanded of [false, true]) {
+    const hostIdle = makeStatefulReact();
+    hostIdle.reset();
+    const tree = NativeBottomPill({
+      React: hostIdle.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: `native-pill-idle-fleet-${expanded}`,
+      context: { chatKey: "hq1:t-idle", threadId: "t-idle", environmentId: "hq1", scope: "inbox", isThreadRunning: false },
+      initialExpanded: expanded,
+      initialTab: "own",
+      initialIssues: issues,
+      disableLiveUpdates: true,
+    });
+    hostIdle.flush();
+    const ownTab = findOne(tree, (n) => n.props?.["data-t"] === "own");
+    assert.ok(ownTab, `own tab must render when expanded=${expanded}`);
+    assert.equal(ownTab.props["data-t3-pill-spinning"], "false", "idle fleet-only tab must NOT spin");
+    assert.equal(ownTab.props["data-t3-pill-active-state"], "fleet-active");
+    assert.equal(ownTab.props["data-t3-pill-fleet-count"], undefined, "fleet count data attribute removed");
+    assert.equal(collectText(ownTab).trim(), "", "idle fleet-only tab must show ONLY quiet icon with no count or text");
+    assert.equal(findOne(ownTab, (n) => n.type === "b"), null, "Running tab must never render <b> count");
+    assert.equal(findOne(ownTab, (n) => n.props?.["data-t3-activity-icon"] !== undefined), null, "idle fleet-only tab must NOT render bash/activity icon");
+    assert.equal(findOne(ownTab, (n) => n.props?.className === "ast-ring is-static") !== null, true, "quiet static ring must render");
+    assert.equal(findOne(ownTab, (n) => n.props?.className === "ast-ring-arc"), null, "spinning arc must NOT render when idle");
+    if (expanded) {
+      assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-tasks-list"] === "own"), "expanded panel still shows fleet list");
+      assert.match(collectText(tree), /Fix deploy script/, "expanded panel shows fleet item title");
+    }
+    hostIdle.cleanup();
+  }
+
+  // Case 2: Active current thread (collapsed AND expanded) shows spinning ring + dynamic activity icon + truncated label, NO count
+  const activeIssues = [
+    {
+      id: "mo-cur-1",
+      title: "Edit native pill CSS layout",
+      status: "in_progress",
+      thread_id: "t-cur",
+      project_key: "ThomasMcFarlane/t3-infinity",
+      started_at: new Date(Date.now() - 30_000).toISOString(),
+    },
+    ...issues,
+  ];
+  for (const expanded of [false, true]) {
+    const hostActive = makeStatefulReact();
+    hostActive.reset();
+    const tree = NativeBottomPill({
+      React: hostActive.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: `native-pill-active-thread-${expanded}`,
+      context: { chatKey: "hq1:t-cur", threadId: "t-cur", environmentId: "hq1", scope: "inbox", isThreadRunning: true },
+      initialExpanded: expanded,
+      initialTab: "own",
+      initialIssues: activeIssues,
+      disableLiveUpdates: true,
+    });
+    hostActive.flush();
+    const ownTab = findOne(tree, (n) => n.props?.["data-t"] === "own");
+    assert.ok(ownTab, `own tab must render when expanded=${expanded}`);
+    assert.equal(ownTab.props["data-t3-pill-spinning"], "true", "active thread tab must spin");
+    assert.equal(ownTab.props["data-t3-pill-active-state"], "thread-running");
+    assert.equal(findOne(ownTab, (n) => n.type === "b"), null, "active thread tab must NEVER render count");
+    assert.equal(findOne(ownTab, (n) => n.props?.className === "ast-ring-arc") !== null, true, "spinning arc must render");
+    const actIco = findOne(ownTab, (n) => n.props?.["data-t3-activity-icon"] !== undefined);
+    assert.ok(actIco, "dynamic activity icon must render");
+    assert.equal(actIco.props["data-t3-activity-icon"], "edit", "icon matches edit activity (not hardcoded bash >_)");
+    const lbl = findOne(ownTab, (n) => n.props?.className === "lbl");
+    assert.ok(lbl, `truncated activity label must render when expanded=${expanded}`);
+    assert.match(collectText(lbl), /Edit native pill CSS layout/);
+    hostActive.cleanup();
+  }
+});
+
+test("mo-eij00q: voice-active CSS avoids 520px squeeze and keeps pill bar/popup spacious with overflow-x clip", () => {
+  const nativeCss = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
+  assert.doesNotMatch(
+    nativeCss,
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*520px/s,
+    "must not squeeze .ast-tabs to min(100%, 520px) when voice dock is active",
+  );
+  assert.match(
+    nativeCss,
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*min\(100%,\s*720px\)/s,
+    "expanded pill shell widens gracefully when voice dock is active",
+  );
+  assert.match(
+    nativeCss,
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*overflow-x:\s*clip;/s,
+    "voice-active tabs keep full width with min-width: 0 and overflow-x: clip",
+  );
+  assert.match(
+    nativeCss,
+    /\.t3-native-bottom-pill\s+\.ast-tab\.is-own\.is-fleet-static[\s\S]*?flex:\s*0\s+0\s+auto;/,
+    "idle fleet-only static icon stays compact",
+  );
 });
