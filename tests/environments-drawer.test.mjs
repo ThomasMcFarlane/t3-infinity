@@ -527,6 +527,21 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
     assert.match(css, /min-width:\s*0/);
     assert.match(css, /\.dark\s+\.t3i-env-drawer/);
     assert.match(css, /@media\s*\(max-width:\s*640px\)/);
+    assert.match(css, /\.t3i-env-toggle-host\s*\{[^}]*flex-shrink:\s*0;/);
+  });
+
+  test("mo-0ohpnn: footer new-group and visibility icons stay right-aligned when Environments toggle has data-host-pressure", () => {
+    const chatCss = readFileSync(new URL("../src/chat-splits.css", import.meta.url), "utf8");
+    assert.match(chatCss, /\.t3-footer-new-group-item\s*\{[^}]*order:\s*999;[^}]*margin-left:\s*auto;/);
+    assert.match(chatCss, /\.t3-footer-visibility-item\s*\{[^}]*order:\s*1000;[^}]*margin-left:\s*0;/);
+    assert.match(
+      chatCss,
+      /:has\(\[data-sidebar-update\],\s*\[data-host-pressure\]:not\(\.t3i-env-toggle-host\):not\(\.t3i-env-toggle-host \*\):not\(\[data-t3i-env-toggle\]\)\)\s*>\s*\.t3-footer-new-group-item\s*\{[^}]*margin-left:\s*0;/,
+    );
+    assert.doesNotMatch(
+      chatCss,
+      /:has\(\[data-sidebar-update\],\s*\[data-host-pressure\]\)\s*>\s*\.t3-footer-new-group-item/,
+    );
   });
 
   test("mo-cfarms R1: real runtime-versions store notify() updates telemetry, remote window-origin primary and overloaded local alerts are preserved, and Until tomorrow + error/unsupported statuses work", async () => {

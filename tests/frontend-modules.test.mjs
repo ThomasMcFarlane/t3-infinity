@@ -2660,7 +2660,8 @@ test("mo-mwk1xe req 6 & 7: 4+ pinned groups including Snoozed stack cleanly with
     assert.match(css, /\.t3-section-pinned\s*\{[^}]*z-index:\s*calc\(20 \+ var\(--t3-pinned-header-count, 0\) - var\(--t3-sticky-top-index, 0\)\);/);
     assert.match(css, /\.t3-section-flow-sticky\s*\{[^}]*top:\s*calc\(var\(--t3-inbox-offset, 0px\) \+ var\(--t3-multiselect-offset, 0px\) \+ var\(--t3-pinned-header-count, 0\) \* var\(--t3-section-header-h, 2rem\)\);[^}]*z-index:\s*10;/);
     assert.match(css, /\.t3-footer-new-group-item\s*\{[^}]*order:\s*999;[^}]*margin-left:\s*auto;/);
-    assert.match(css, /:has\(\[data-sidebar-update\], \[data-host-pressure\]\)\s*>\s*\.t3-footer-new-group-item\s*\{[^}]*margin-left:\s*0;/);
+    assert.match(css, /:has\(\[data-sidebar-update\],\s*\[data-host-pressure\]:not\(\.t3i-env-toggle-host\):not\(\.t3i-env-toggle-host \*\):not\(\[data-t3i-env-toggle\]\)\)\s*>\s*\.t3-footer-new-group-item\s*\{[^}]*margin-left:\s*0;/);
+    assert.match(css, /\.t3-footer-visibility-item\s*\{[^}]*order:\s*1000;[^}]*margin-left:\s*0;/);
   });
 });
 
