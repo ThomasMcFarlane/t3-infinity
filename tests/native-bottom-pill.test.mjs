@@ -9871,3 +9871,430 @@ test("mo-waz2ge/mo-rr0n3q: unmount cancels pending silent retry timer cleanly", 
   await new Promise((r) => setTimeout(r, 700));
   assert.equal(calls, 2, "unmount must cancel pending silent retry timer");
 });
+
+test("mo-rr0n3q R1-1: feed auth failure (401/403/auth_backoff) is never masked by questions 503 or 200 (auto or manual retry)", async () => {
+  // Case A: questions 503 + feed 403 -> immediate banner, no silent retry.
+  {
+    const host = makeStatefulReact();
+    let onRefresh;
+    let qCalls = 0;
+    let failMode = "ok";
+    const cachedQuestion = {
+      id: "q-r1-1a",
+      title: "Cached question",
+      status: "open",
+      thread_key: "hq0:t-1",
+      prompts: [{ id: "p-1", prompt: "Keep?", options: [{ id: "yes", label: "Yes" }] }],
+    };
+    const client = {
+      resetAuthBackoff() {},
+      async listQuestions() {
+        qCalls += 1;
+        if (failMode === "q503_f403") {
+          const err = new Error("Questions HTTP 503");
+          err.status = 503;
+          throw err;
+        }
+        return [cachedQuestion];
+      },
+      async listIssues() {
+        if (failMode === "q503_f403") {
+          const err = new Error("Feed HTTP 403");
+          err.status = 403;
+          throw err;
+        }
+        return [];
+      },
+      startLiveUpdates(opts) {
+        onRefresh = opts.onRefresh;
+        return () => {};
+      },
+    };
+    const renderPill = () => {
+      host.reset();
+      const t = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: client,
+        hostApprovalsStore: null,
+        context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      });
+      host.flush();
+      return t;
+    };
+
+    renderPill();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(qCalls, 1);
+
+    failMode = "q503_f403";
+    onRefresh();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(qCalls, 2);
+    const tree = renderPill();
+    const errBar = findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
+    assert.ok(errBar, "questions 503 + feed 403 must immediately surface auth banner");
+    assert.equal(
+      findOne(errBar, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.title,
+      "Feed HTTP 403",
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const callsAfterRender = qCalls;
+    await new Promise((r) => setTimeout(r, 650));
+    assert.equal(qCalls, callsAfterRender, "auth error on feed must not schedule silent retry");
+    host.cleanup();
+  }
+
+  // Case B: questions 200 + feed 401 (auto) and questions 200 + feed 403 (manual Retry) -> immediate banner.
+  {
+    const host = makeStatefulReact();
+    let onRefresh;
+    let feedErr = null;
+    const cachedQuestion = {
+      id: "q-r1-1b",
+      title: "Cached question",
+      status: "open",
+      thread_key: "hq0:t-1",
+      prompts: [{ id: "p-1", prompt: "Keep?", options: [{ id: "yes", label: "Yes" }] }],
+    };
+    const client = {
+      resetAuthBackoff() {},
+      async listQuestions() {
+        return [cachedQuestion];
+      },
+      async listIssues() {
+        if (feedErr) throw feedErr;
+        return [];
+      },
+      startLiveUpdates(opts) {
+        onRefresh = opts.onRefresh;
+        return () => {};
+      },
+    };
+    const renderPill = () => {
+      host.reset();
+      const t = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: client,
+        hostApprovalsStore: null,
+        context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      });
+      host.flush();
+      return t;
+    };
+
+    renderPill();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const err401 = new Error("Feed HTTP 401");
+    err401.status = 401;
+    feedErr = err401;
+    onRefresh();
+    await new Promise((r) => setTimeout(r, 20));
+    const tree401 = renderPill();
+    const errBar401 = findOne(tree401, (n) => n.props?.["data-t3-pill-load-error"] === "true");
+    assert.ok(errBar401, "questions 200 + feed 401 must surface auth banner");
+    assert.equal(
+      findOne(errBar401, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.title,
+      "Feed HTTP 401",
+    );
+
+    // Click manual Retry while feed returns 403 and questions returns 200.
+    const err403 = new Error("Feed HTTP 403");
+    err403.status = 403;
+    feedErr = err403;
+    const retryBtn = findOne(errBar401, (n) => n.type === "button" && typeof n.props?.onClick === "function");
+    assert.ok(retryBtn, "retry button must be present");
+    await retryBtn.props.onClick({ stopPropagation() {}, preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 20));
+    const tree403 = renderPill();
+    const errBar403 = findOne(tree403, (n) => n.props?.["data-t3-pill-load-error"] === "true");
+    assert.ok(errBar403, "manual Retry with questions 200 + feed 403 must keep auth banner visible");
+    assert.equal(
+      findOne(errBar403, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.title,
+      "Feed HTTP 403",
+    );
+    // Also verify feed auth_backoff with questions 200 surfaces immediately.
+    const errBackoff = new Error("auth_backoff");
+    errBackoff.code = "auth_backoff";
+    feedErr = errBackoff;
+    onRefresh();
+    await new Promise((r) => setTimeout(r, 20));
+    const treeBackoff = renderPill();
+    const errBarBackoff = findOne(treeBackoff, (n) => n.props?.["data-t3-pill-load-error"] === "true");
+    assert.ok(errBarBackoff, "questions 200 + feed auth_backoff must surface auth banner immediately");
+    assert.equal(
+      findOne(errBarBackoff, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.title,
+      "auth_backoff",
+    );
+    host.cleanup();
+  }
+});
+
+test("mo-rr0n3q R1-2: overlapping refresh race where older 503 finishes before slow newer 403 never spawns a retry that masks 403", async () => {
+  const host = makeStatefulReact();
+  let onRefresh;
+  let calls = 0;
+  let resolveSlow403 = null;
+  const cachedQuestion = {
+    id: "q-r1-2",
+    title: "Cached question",
+    status: "open",
+    thread_key: "hq0:t-1",
+    prompts: [{ id: "p-1", prompt: "Keep?", options: [{ id: "yes", label: "Yes" }] }],
+  };
+  const client = {
+    resetAuthBackoff() {},
+    async listQuestions() {
+      calls += 1;
+      if (calls === 1) return [cachedQuestion];
+      if (calls === 2) {
+        // Older 503 finishes quickly while call 3 is already in flight.
+        await new Promise((r) => setTimeout(r, 10));
+        const err = new Error("Questions HTTP 503");
+        err.status = 503;
+        throw err;
+      }
+      if (calls === 3) {
+        // Newer 403 finishes slowly (~650ms later, past the 500ms retry window).
+        await new Promise((r) => {
+          resolveSlow403 = r;
+        });
+        const err = new Error("Questions HTTP 403");
+        err.status = 403;
+        throw err;
+      }
+      // If a stale retry were spawned, it would return 200 and mask the 403!
+      return [cachedQuestion];
+    },
+    async listIssues() {
+      return [];
+    },
+    startLiveUpdates(opts) {
+      onRefresh = opts.onRefresh;
+      return () => {};
+    },
+  };
+
+  const renderPill = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: client,
+      hostApprovalsStore: null,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+    });
+    host.flush();
+    return t;
+  };
+
+  renderPill();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(calls, 1);
+
+  // Start older 503 refresh, then immediately start newer slow 403 refresh.
+  onRefresh();
+  onRefresh();
+  assert.equal(calls, 3);
+
+  // Wait past the 500ms silent retry window so any leaked retry from call 2 would have fired.
+  await new Promise((r) => setTimeout(r, 600));
+  assert.equal(calls, 3, "older 503 must be ignored and must not spawn a 3rd retry refresh");
+
+  // Complete the newer 403 refresh.
+  resolveSlow403();
+  await new Promise((r) => setTimeout(r, 20));
+  const tree = renderPill();
+  const errBar = findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
+  assert.ok(errBar, "newer 403 must surface Momento sync paused banner");
+  assert.equal(
+    findOne(errBar, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.title,
+    "Questions HTTP 403",
+  );
+  host.cleanup();
+});
+
+test("mo-rr0n3q R1-3: aborting a pending silent retry cancels timer immediately and resets retry delay to 500ms", async () => {
+  const host = makeStatefulReact();
+  let onRefresh;
+  let calls = 0;
+  let shouldFail = false;
+  let liveDisabled = false;
+  const scheduledDelays = [];
+  const clearedIds = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const cachedQuestion = {
+    id: "q-r1-3",
+    title: "Cached question",
+    status: "open",
+    thread_key: "hq0:t-1",
+    prompts: [{ id: "p-1", prompt: "Keep?", options: [{ id: "yes", label: "Yes" }] }],
+  };
+  const client = {
+    resetAuthBackoff() {},
+    async listQuestions() {
+      calls += 1;
+      if (shouldFail) {
+        const err = new Error("Questions HTTP 503");
+        err.status = 503;
+        throw err;
+      }
+      return [cachedQuestion];
+    },
+    async listIssues() {
+      return [];
+    },
+    startLiveUpdates(opts) {
+      onRefresh = opts.onRefresh;
+      return () => {};
+    },
+  };
+
+  const renderPill = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: client,
+      hostApprovalsStore: null,
+      disableLiveUpdates: liveDisabled,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+    });
+    host.flush();
+    return t;
+  };
+
+  try {
+    renderPill();
+    await new Promise((r) => origSetTimeout(r, 15));
+    assert.equal(calls, 1);
+
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      const id = origSetTimeout(fn, ms, ...args);
+      if (ms === 500 || ms === 1000) {
+        scheduledDelays.push({ id, ms });
+      }
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      clearedIds.push(id);
+      return origClearTimeout(id);
+    };
+
+    // Trigger 503 -> schedules 500ms silent retry.
+    shouldFail = true;
+    onRefresh();
+    await new Promise((r) => origSetTimeout(r, 20));
+    assert.equal(scheduledDelays.length, 1);
+    assert.equal(scheduledDelays[0].ms, 500);
+
+    // Abort the live-update effect (simulating live updates teardown / abort).
+    liveDisabled = true;
+    renderPill();
+    assert.ok(
+      clearedIds.includes(scheduledDelays[0].id),
+      "aborting must cancel the pending 500ms retry timer immediately",
+    );
+
+    // Re-enable live updates while still failing -> must restart at 500ms, not 1000ms.
+    liveDisabled = false;
+    renderPill();
+    await new Promise((r) => origSetTimeout(r, 20));
+    assert.equal(scheduledDelays.length, 2);
+    assert.equal(
+      scheduledDelays[1].ms,
+      500,
+      "retry delay after abort must reset to 500ms rather than inheriting 1000ms",
+    );
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    host.cleanup();
+  }
+});
+
+test("mo-rr0n3q R1-4: cached items from Thread A do not enable silent retry in uncached Thread B", async () => {
+  const host = makeStatefulReact();
+  let calls = 0;
+  let currentThread = "t-A";
+  const threadAQuestion = {
+    id: "q-thread-a",
+    title: "Thread A question",
+    status: "open",
+    thread_key: "hq0:t-A",
+    prompts: [{ id: "p-a", prompt: "Keep?", options: [{ id: "yes", label: "Yes" }] }],
+  };
+  const client = {
+    resetAuthBackoff() {},
+    async listQuestions() {
+      calls += 1;
+      if (currentThread === "t-A") {
+        return [threadAQuestion];
+      }
+      const err = new Error("Questions HTTP 503");
+      err.status = 503;
+      throw err;
+    },
+    async listIssues() {
+      return [];
+    },
+    startLiveUpdates() {
+      return () => {};
+    },
+  };
+
+  const renderPill = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: client,
+      hostApprovalsStore: null,
+      context: {
+        chatKey: `hq0:${currentThread}`,
+        threadId: currentThread,
+        environmentId: "hq0",
+        scope: "thread",
+      },
+    });
+    host.flush();
+    return t;
+  };
+
+  // Warm cache on Thread A.
+  renderPill();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls, 1);
+  const treeA = renderPill();
+  assert.equal(findNodes(treeA, (n) => Boolean(n.props?.["data-t3-pill-tab"])).length, 1);
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Switch to uncached Thread B whose initial refresh returns 503.
+  // Must show Momento unavailable immediately with no silent retry, identical to a cold mount.
+  currentThread = "t-B";
+  renderPill();
+  await new Promise((r) => setTimeout(r, 25));
+  const callsBeforeBRead = calls;
+  const treeB = renderPill();
+  const errBar = findOne(treeB, (n) => n.props?.["data-t3-pill-load-error"] === "true");
+  assert.ok(errBar, "uncached Thread B must surface Momento unavailable immediately on 503");
+  assert.equal(
+    findOne(errBar, (n) => n.props?.className?.includes("t3-np-degraded-label"))?.props?.children,
+    "Momento unavailable",
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  const callsAfterB = calls;
+  assert.ok(callsAfterB >= callsBeforeBRead);
+  await new Promise((r) => setTimeout(r, 650));
+  assert.equal(calls, callsAfterB, "uncached Thread B must not schedule silent retry using Thread A's cache");
+
+  host.cleanup();
+});
