@@ -2,6 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  buildQuestionAttentionItems,
+} from "../src/native-bottom-pill.mjs";
+import {
+  createTrialPendingAtom,
+  pendingFallbackRow,
+  selectPendingThread,
+} from "../src/pending-requests.js";
+import { createWidgetAttentionStore } from "../src/widget-attention.mjs";
+import {
   buildTranscriptCardElement,
   cancelTranscriptJump,
   consumeTranscriptJump,
@@ -12,10 +21,12 @@ import {
   getPendingTranscriptJump,
   highlightAndScrollCard,
   matchesJumpThread,
+  notifyTranscriptCardsLiveStateChanged,
   requestOpenPillItem,
   requestTranscriptJump,
   resolveCardChatKey,
   resolveCardStatus,
+  startTranscriptCardObserver,
   startTranscriptJumpObserver,
   subscribeOpenPillItem,
   subscribeTranscriptJump,
@@ -90,6 +101,18 @@ function makeFakeDoc() {
       matches(selector) {
         return selector.split(",").some((raw) => {
           const part = raw.trim();
+          const tagAndAttrVal = /^([a-z0-9-]+)\[([a-z0-9-]+)=['"]?([^'"\]]+)['"]?\]$/i.exec(part);
+          if (tagAndAttrVal) {
+            return el.tagName === tagAndAttrVal[1].toUpperCase() && el.getAttribute(tagAndAttrVal[2]) === tagAndAttrVal[3];
+          }
+          const tagAndAttrOnly = /^([a-z0-9-]+)\[([a-z0-9-]+)\]$/i.exec(part);
+          if (tagAndAttrOnly) {
+            return el.tagName === tagAndAttrOnly[1].toUpperCase() && el.getAttribute(tagAndAttrOnly[2]) !== null;
+          }
+          const attrValAndAttrOnly = /^\[([a-z0-9-]+)=['"]?([^'"\]]+)['"]?\]\[([a-z0-9-]+)\]$/i.exec(part);
+          if (attrValAndAttrOnly) {
+            return el.getAttribute(attrValAndAttrOnly[1]) === attrValAndAttrOnly[2] && el.getAttribute(attrValAndAttrOnly[3]) !== null;
+          }
           const attrVal = /^\[([a-z0-9-]+)=['"]?([^'"\]]+)['"]?\]$/i.exec(part);
           if (attrVal) return el.getAttribute(attrVal[1]) === attrVal[2];
           const attrOnly = /^\[([a-z0-9-]+)\]$/i.exec(part);
@@ -154,7 +177,7 @@ test("detectTranscriptCard recognises approval requests and statuses", () => {
   const denied = detectTranscriptCard("Approval denied for agent-resource raise to 16GiB");
   assert.ok(denied);
   assert.equal(denied.kind, "approval");
-  assert.equal(denied.status, "Denied");
+  assert.equal(denied.status, "Declined");
 
   assert.equal(detectTranscriptCard("Normal shell command ls -la"), null);
 });
@@ -366,12 +389,12 @@ test("mo-ehbysv R1: collapsed tool rows show card with raw JSON hidden behind to
   assert.equal(toolPre.getAttribute("data-t3-card-raw-hidden"), "true");
   const toggleBtn = root.querySelector("[data-t3-card-raw-toggle]");
   assert.ok(toggleBtn);
-  assert.equal(toggleBtn.textContent, "Show raw");
+  assert.equal(toggleBtn.textContent, "Show raw JSON");
   assert.equal(toggleBtn.getAttribute("aria-expanded"), "false");
   toggleBtn.dispatch("click");
   assert.equal(toolPre.hidden, false);
   assert.equal(toolPre.getAttribute("data-t3-card-raw-hidden"), "false");
-  assert.equal(toggleBtn.textContent, "Hide raw");
+  assert.equal(toggleBtn.textContent, "Hide raw JSON");
   assert.equal(toggleBtn.getAttribute("aria-expanded"), "true");
   toggleBtn.dispatch("click");
   assert.equal(toolPre.hidden, true);
@@ -527,7 +550,7 @@ test("mo-ehbysv R1: answered/resolved event IDs do not corrupt and reconcile ear
   );
   assert.equal(
     resolveCardStatus(approvalCard, { resolvedStatuses: new Map([["moq-appr-done", "Denied"]]) }),
-    "Denied",
+    "Declined",
   );
   assert.equal(
     resolveCardStatus(approvalCard, { settledQuestionIds: new Set(["moq-appr-done"]) }),
@@ -552,6 +575,283 @@ test("mo-ehbysv R1: subscribeTranscriptJump notifies listeners immediately on re
     assert.equal(seen[0].id, "moq-jump-appr");
   } finally {
     unsub();
+    cancelTranscriptJump();
+  }
+});
+
+test("mo-ehbysv R2: collapsed native tool row mounts card immediately and expanding hides raw JSON behind toggle", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // Simulate a native collapsed tool row (`data-timeline-row-id` + `button[aria-expanded="false"]`)
+  // without any expanded <pre> raw JSON yet.
+  const timelineRow = doc.createElement("div");
+  timelineRow.setAttribute("data-timeline-row-id", "row-tool-1");
+  const collapsedBtn = doc.createElement("button");
+  collapsedBtn.setAttribute("aria-expanded", "false");
+  collapsedBtn.textContent = "momento__ask_user_question · Choose deployment region";
+  timelineRow.appendChild(collapsedBtn);
+  root.appendChild(timelineRow);
+
+  const firstCount = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-collapsed" });
+  assert.equal(firstCount, 1);
+  const cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1, "collapsed native tool row must render a compact card before expanding");
+  assert.equal(cards[0].getAttribute("data-t3-transcript-card"), "question");
+
+  // User expands the native tool row -> raw JSON <pre> mounts inside the same timeline row.
+  collapsedBtn.setAttribute("aria-expanded", "true");
+  const rawPre = doc.createElement("pre");
+  rawPre.textContent = JSON.stringify({
+    question_id: "moq-exp99",
+    title: "Choose deployment region",
+    status: "open",
+  });
+  timelineRow.appendChild(rawPre);
+
+  const secondCount = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-collapsed" });
+  assert.equal(secondCount, 1);
+  // Still only ONE card (enriched with moq-exp99), and raw JSON is hidden by default behind "Show raw JSON".
+  const cardsAfter = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cardsAfter.length, 1);
+  assert.equal(cardsAfter[0].getAttribute("data-t3-card-id"), "moq-exp99");
+  assert.equal(rawPre.hidden, true);
+  assert.equal(rawPre.getAttribute("data-t3-card-raw-hidden"), "true");
+  const toggleBtn = timelineRow.querySelector("[data-t3-card-raw-toggle]");
+  assert.ok(toggleBtn);
+  assert.equal(toggleBtn.textContent, "Show raw JSON");
+  toggleBtn.dispatch("click");
+  assert.equal(rawPre.hidden, false);
+  assert.equal(toggleBtn.textContent, "Hide raw JSON");
+});
+
+test("mo-ehbysv R2: split-pane data-t3-split-chat attribution overrides fallback and targets right pane", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const leftPane = doc.createElement("section");
+  leftPane.setAttribute("data-t3-split-chat", "hq0:left-thread");
+  const rightPane = doc.createElement("section");
+  rightPane.setAttribute("data-t3-split-chat", "hq0:right-thread");
+
+  const rightPre = doc.createElement("pre");
+  rightPre.setAttribute("data-tool-name", "momento__ask_user_question");
+  rightPre.textContent = JSON.stringify({
+    question_id: "moq-right1",
+    title: "Right pane question",
+    status: "open",
+  });
+  rightPane.appendChild(rightPre);
+  root.appendChild(leftPane);
+  root.appendChild(rightPane);
+
+  // Even if an observer passes a left-pane fallback chatKey, data-t3-split-chat on rightPane must win.
+  enhanceTranscriptContainer(root, { doc, chatKey: "hq0:left-thread" });
+  const rightCard = rightPane.querySelector("[data-t3-transcript-card]");
+  assert.ok(rightCard);
+  assert.equal(resolveCardChatKey(rightCard, "hq0:left-thread"), "hq0:right-thread");
+
+  const opened = [];
+  const unsub = subscribeOpenPillItem((p) => opened.push(p));
+  try {
+    rightCard.dispatch("click");
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].chatKey, "hq0:right-thread");
+    assert.equal(opened[0].id, "moq-right1");
+  } finally {
+    unsub();
+  }
+});
+
+test("mo-ehbysv R2: live status reconciliation updates immediately without DOM mutations and distinguishes Approved vs Declined vs Answered", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const apprPre = doc.createElement("pre");
+  apprPre.setAttribute("data-tool-name", "secret_request");
+  apprPre.textContent = JSON.stringify({
+    question_id: "moq-appr-live",
+    kind: "approval",
+    title: "Grant prod key",
+    status: "open",
+  });
+  const declPre = doc.createElement("pre");
+  declPre.setAttribute("data-tool-name", "secret_request");
+  declPre.textContent = JSON.stringify({
+    question_id: "moq-decl-live",
+    kind: "approval",
+    title: "Grant staging key",
+    status: "open",
+  });
+  root.appendChild(apprPre);
+  root.appendChild(declPre);
+
+  // System events with decision: approved vs decision: declined must NOT both say Answered.
+  const approvedSys = detectTranscriptCard(
+    "[momento-bridge] question.answered\nquestion_id: moq-sys-appr\ndecision: approved\ntitle: Approve prod",
+    { eventType: "momento-question-answered" },
+  );
+  assert.equal(approvedSys.status, "Approved");
+
+  const declinedSys = detectTranscriptCard(
+    "[momento-bridge] question.answered\nquestion_id: moq-sys-decl\ndecision: declined\ntitle: Decline staging",
+    { eventType: "momento-question-answered" },
+  );
+  assert.equal(declinedSys.status, "Declined");
+
+  const answeredSys = detectTranscriptCard(
+    "[momento-bridge] question.answered\nquestion_id: moq-sys-ans\ntitle: Pick region",
+    { eventType: "momento-question-answered" },
+  );
+  assert.equal(answeredSys.status, "Answered");
+
+  const resolvedStatuses = new Map();
+  const stop = startTranscriptCardObserver({
+    root,
+    doc,
+    getLiveState: () => ({ resolvedStatuses }),
+    MutationObserverImpl: null,
+  });
+  try {
+    const cards = root.querySelectorAll("[data-t3-transcript-card]");
+    assert.equal(cards.length, 2);
+    assert.equal(cards[0].getAttribute("data-t3-card-status"), "Open");
+    assert.equal(cards[1].getAttribute("data-t3-card-status"), "Open");
+
+    // Trigger live state notification with NO DOM mutation -> badges must update immediately.
+    resolvedStatuses.set("moq-appr-live", "Approved");
+    resolvedStatuses.set("moq-decl-live", "declined");
+    notifyTranscriptCardsLiveStateChanged();
+
+    assert.equal(cards[0].getAttribute("data-t3-card-status"), "Approved");
+    assert.equal(cards[0].querySelector("[data-t3-card-status-badge]").textContent, "Approved");
+    assert.equal(cards[1].getAttribute("data-t3-card-status"), "Declined");
+    assert.equal(cards[1].querySelector("[data-t3-card-status-badge]").textContent, "Declined");
+  } finally {
+    stop();
+  }
+});
+
+test("mo-ehbysv R2: sidebar handlers forward real questionId/approvalId instead of widget-attention:momento-feed", () => {
+  cancelTranscriptJump();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const items = buildQuestionAttentionItems([
+    {
+      id: "moq-real-777",
+      status: "open",
+      title: "Approve release window",
+      chat_key: "hq0:thr-sidebar",
+      thread_key: "hq0:thr-sidebar",
+      approval: { action: "deploy_prod" },
+      prompts: [],
+    },
+  ]);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].approvalId, "moq-real-777");
+  assert.equal(items[0].itemKind, "approval");
+
+  attentionStore.applyMessage("momento-feed", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "replace",
+    items,
+  });
+
+  // Minimal Jotai-like atom factory to evaluate createTrialPendingAtom.
+  const atomValues = new Map();
+  const makeAtom = (initial) => {
+    const a = typeof initial === "function" ? { read: initial } : { _initial: initial };
+    if (typeof initial !== "function") atomValues.set(a, initial);
+    return a;
+  };
+  const registry = {
+    get: (a) => (typeof a.read === "function" ? a.read((x) => registry.get(x)) : atomValues.get(a)),
+    set: (a, v) => atomValues.set(a, v),
+  };
+  const shellsAtom = makeAtom([
+    {
+      id: "thr-sidebar",
+      environmentId: "hq0",
+      title: "Release thread",
+      updatedAt: 1000,
+    },
+  ]);
+  const connectedIdsAtom = makeAtom(new Set(["hq0"]));
+  const detailAtom = makeAtom(new Map());
+  const knownIdsAtom = makeAtom(new Set(["hq0"]));
+  const pendingAtom = createTrialPendingAtom(
+    makeAtom,
+    registry,
+    shellsAtom,
+    connectedIdsAtom,
+    detailAtom,
+    knownIdsAtom,
+    attentionStore,
+  );
+  const requests = registry.get(pendingAtom);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].id, "widget-attention:momento-feed");
+  assert.equal(requests[0].approvalId, "moq-real-777");
+  assert.equal(requests[0].itemId, "moq-real-777");
+
+  const jumps = [];
+  const unsub = subscribeTranscriptJump((j) => jumps.push(j));
+  try {
+    // 1. Regular sidebar thread click (`selectPendingThread`)
+    selectPendingThread({ environmentId: "hq0", id: "thr-sidebar" });
+    assert.equal(jumps.length, 1);
+    assert.equal(jumps[0].id, "moq-real-777");
+    assert.equal(jumps[0].kind, "approval");
+    assert.notEqual(jumps[0].id, "widget-attention:momento-feed");
+
+    // 2. Fallback pending row click (`pendingFallbackRow`)
+    const rowEl = pendingFallbackRow({
+      jsx: {
+        jsx: (type, props, key) => ({ type, props, key }),
+        jsxs: (type, props, key) => ({ type, props, key }),
+      },
+      group: {
+        ref: { environmentId: "hq0", threadId: "thr-sidebar" },
+        title: "Release thread",
+        requests,
+      },
+      labelsById: new Map([["hq0", "hq0"]]),
+      navigate: () => {},
+      current: true,
+    });
+    rowEl.props.children.props.onClick();
+    assert.equal(jumps.length, 2);
+    assert.equal(jumps[1].id, "moq-real-777");
+    assert.equal(jumps[1].kind, "approval");
+    assert.notEqual(jumps[1].id, "widget-attention:momento-feed");
+
+    // 3. Even when an attention item has NO questionId/approvalId, never leak widget-attention:<feedId>
+    const bareRowEl = pendingFallbackRow({
+      jsx: {
+        jsx: (type, props, key) => ({ type, props, key }),
+        jsxs: (type, props, key) => ({ type, props, key }),
+      },
+      group: {
+        ref: { environmentId: "hq0", threadId: "thr-sidebar" },
+        title: "Release thread",
+        requests: [{
+          id: "widget-attention:momento-feed",
+          kind: "widget_attention",
+          threadKey: "hq0:thr-sidebar",
+          ref: { environmentId: "hq0", threadId: "thr-sidebar" },
+          label: "Legacy attention",
+        }],
+      },
+      labelsById: new Map([["hq0", "hq0"]]),
+      navigate: () => {},
+      current: true,
+    });
+    bareRowEl.props.children.props.onClick();
+    assert.equal(jumps.length, 3);
+    assert.equal(jumps[2].id, null, "must never forward synthetic widget-attention: feed ID");
+  } finally {
+    unsub();
+    pendingAtom.dispose?.();
     cancelTranscriptJump();
   }
 });

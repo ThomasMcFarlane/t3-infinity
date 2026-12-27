@@ -999,9 +999,14 @@ export function createTrialPendingAtom(
 
       for (const target of emitTargets) {
         const title = target.shell.title ?? metadataMap.get(target.key)?.title ?? target.ref.threadId;
+        const itemId = entry.itemId ?? entry.questionId ?? entry.approvalId ?? null;
         const scoped = scopedRequest({
           id: `widget-attention:${entry.sourceId}`,
           kind: "widget_attention",
+          ...(entry.questionId ? { questionId: entry.questionId } : {}),
+          ...(entry.approvalId ? { approvalId: entry.approvalId } : {}),
+          ...(itemId ? { itemId } : {}),
+          ...(entry.itemKind ? { itemKind: entry.itemKind } : {}),
           label: entry.label ?? null,
           count: entry.count ?? 1,
           createdAt: entry.updatedAt || 0,
@@ -1013,6 +1018,10 @@ export function createTrialPendingAtom(
             count: (existing.count ?? 1) + (scoped.count ?? 1),
             createdAt: Math.max(existing.createdAt || 0, scoped.createdAt || 0),
             label: existing.label ?? scoped.label,
+            ...(existing.questionId || scoped.questionId ? { questionId: existing.questionId ?? scoped.questionId } : {}),
+            ...(existing.approvalId || scoped.approvalId ? { approvalId: existing.approvalId ?? scoped.approvalId } : {}),
+            ...(existing.itemId || scoped.itemId ? { itemId: existing.itemId ?? scoped.itemId } : {}),
+            ...(existing.itemKind || scoped.itemKind ? { itemKind: existing.itemKind ?? scoped.itemKind } : {}),
           });
         } else {
           requests.set(scoped.key, scoped);
@@ -1026,7 +1035,9 @@ export function createTrialPendingAtom(
         && old.title === request.title
         && old.kind === request.kind
         && old.label === request.label
-        && old.count === request.count;
+        && old.count === request.count
+        && (old.itemId ?? null) === (request.itemId ?? null)
+        && (old.itemKind ?? null) === (request.itemKind ?? null);
     })) return previous;
     previous = next;
     latestRequests = next;
@@ -1164,28 +1175,58 @@ export function pendingThreadGroups(requests) {
   return [...groups.values()];
 }
 
+function isSyntheticPendingId(id) {
+  if (typeof id !== "string") return true;
+  const trimmed = id.trim();
+  if (!trimmed) return true;
+  return trimmed.startsWith("shell-pending:")
+    || trimmed.startsWith("widget-attention:");
+}
+
+function resolvePendingJumpItemId(request) {
+  if (!request || typeof request !== "object") return null;
+  const candidates = [
+    request.questionId,
+    request.approvalId,
+    request.itemId,
+    request.requestId,
+    request.id,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim() && !isSyntheticPendingId(candidate)) {
+      return candidate.trim();
+    }
+  }
+  return null;
+}
+
+function resolvePendingJumpKind(request) {
+  if (!request || typeof request !== "object") return "question";
+  if (
+    request.itemKind === "approval"
+    || request.kind === "approval"
+    || request.kind === "secret_request"
+    || request.category === "approval"
+    || request.isApproval === true
+    || (typeof request.approvalId === "string" && request.approvalId.trim().length > 0)
+  ) {
+    return "approval";
+  }
+  return "question";
+}
+
 // Opening a thread from Pending focuses its newest request and jumps to its transcript card.
 export function selectPendingThread(thread) {
   const request = latestRequests.find((item) =>
     item.ref.environmentId === thread.environmentId && item.ref.threadId === thread.id);
   if (request) {
     selectRequest(request);
-    const kind = (
-      request.kind === "approval"
-      || request.kind === "secret_request"
-      || request.category === "approval"
-      || request.isApproval === true
-    )
-      ? "approval"
-      : "question";
     requestTranscriptJump({
       environmentId: request.ref.environmentId,
       threadId: request.ref.threadId,
       chatKey: request.threadKey,
-      kind,
-      id: typeof request.id === "string" && !request.id.startsWith("shell-pending:")
-        ? request.id
-        : null,
+      kind: resolvePendingJumpKind(request),
+      id: resolvePendingJumpItemId(request),
       label: request.label ?? null,
     });
   }
@@ -1244,22 +1285,12 @@ export function pendingFallbackRow({ jsx, group, labelsById, navigate, current }
       onClick: () => {
         selectRequest(group.requests[0]);
         const first = group.requests[0];
-        const kind = (
-          first?.kind === "approval"
-          || first?.kind === "secret_request"
-          || first?.category === "approval"
-          || first?.isApproval === true
-        )
-          ? "approval"
-          : "question";
         requestTranscriptJump({
           environmentId: group.ref.environmentId,
           threadId: group.ref.threadId,
           chatKey: first?.threadKey ?? null,
-          kind,
-          id: typeof first?.id === "string" && !first.id.startsWith("shell-pending:")
-            ? first.id
-            : null,
+          kind: resolvePendingJumpKind(first),
+          id: resolvePendingJumpItemId(first),
           label: first?.label ?? null,
         });
         void navigate(group.ref);

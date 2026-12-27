@@ -8662,12 +8662,41 @@ test("mo-ehbysv R1: moq- approval opens Approvals tab detail view even if event 
   host.cleanup();
 });
 
-test("mo-ehbysv R1: current-thread sidebar jump consumes immediately and opens item detail with Back control", () => {
+test("mo-ehbysv R1/R2: current-thread sidebar jump opens item detail, waits for late-mount highlight, and persists highlight across re-renders", () => {
   cancelTranscriptJump();
   const prevDoc = globalThis.document;
+  const prevMO = globalThis.MutationObserver;
+  let observerCb = null;
+  class FakeMO {
+    constructor(cb) { observerCb = cb; }
+    observe() {}
+    disconnect() {}
+  }
+  const mountedCards = [];
+  const fakeCard = {
+    _attrs: new Map([
+      ["data-t3-transcript-card", "question"],
+      ["data-t3-card-id", "moq-curr-jump"],
+      ["data-t3-card-status", "Open"],
+    ]),
+    _classes: new Set(),
+    getAttribute(k) { return this._attrs.get(k) ?? null; },
+    setAttribute(k, v) { this._attrs.set(k, String(v)); },
+    removeAttribute(k) { this._attrs.delete(k); },
+    classList: {
+      add(c) { fakeCard._classes.add(c); },
+      remove(c) { fakeCard._classes.delete(c); },
+      contains(c) { return fakeCard._classes.has(c); },
+    },
+    scrollIntoView(opts) { fakeCard._scrolled = opts; },
+  };
+  globalThis.MutationObserver = FakeMO;
   globalThis.document = {
     body: {
-      querySelectorAll() { return []; },
+      querySelectorAll(sel) {
+        if (sel === "[data-t3-transcript-card]") return mountedCards;
+        return [];
+      },
     },
   };
   const host = makeStatefulReact();
@@ -8704,7 +8733,7 @@ test("mo-ehbysv R1: current-thread sidebar jump consumes immediately and opens i
     let tree = render();
     assert.equal(tree.props["data-expanded"], "false");
 
-    // Trigger jump targeting the CURRENT thread (chatKey and threadId do not change).
+    // Trigger jump targeting the CURRENT thread BEFORE its transcript card mounts.
     requestTranscriptJump({
       environmentId: "hq0",
       threadId: "thread-curr",
@@ -8714,16 +8743,35 @@ test("mo-ehbysv R1: current-thread sidebar jump consumes immediately and opens i
       label: "Current thread jump item",
     });
 
-    assert.equal(getPendingTranscriptJump(), null, "current-thread jump must be consumed immediately");
+    // Pending jump must NOT be cleared before the target card mounts and receives highlight.
+    assert.ok(getPendingTranscriptJump(), "pending jump must remain until late-mounted card is highlighted");
+
+    // Re-rendering the pill (e.g. expanding) must NOT tear down the running jump observer!
     tree = render();
     assert.equal(tree.props["data-expanded"], "true");
     const popover = findOne(tree, (n) => n.props?.["data-t3-pill-popover"] === "true");
     assert.equal(popover.props["data-t3-pill-active-tab"], "input");
     const backBtn = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
     assert.ok(backBtn, "opened detail view must preserve Back-to-list control");
+
+    // Now mount the target card late and fire the MutationObserver callback.
+    mountedCards.push(fakeCard);
+    assert.equal(typeof observerCb, "function", "jump observer must stay active after pill re-render");
+    observerCb();
+
+    assert.equal(fakeCard.getAttribute("data-t3-card-highlighted"), "true");
+    assert.equal(fakeCard.classList.contains("t3-transcript-card--highlight"), true);
+    assert.deepEqual(fakeCard._scrolled, { behavior: "smooth", block: "center" });
+    assert.equal(getPendingTranscriptJump(), null, "pending jump must clear AFTER highlight is applied");
+
+    // Subsequent re-renders must NOT clear the active highlight early.
+    tree = render();
+    assert.equal(fakeCard.getAttribute("data-t3-card-highlighted"), "true");
+    assert.equal(fakeCard.classList.contains("t3-transcript-card--highlight"), true);
   } finally {
     host.cleanup();
     cancelTranscriptJump();
     globalThis.document = prevDoc;
+    globalThis.MutationObserver = prevMO;
   }
 });

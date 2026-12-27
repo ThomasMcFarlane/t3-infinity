@@ -15,11 +15,12 @@ const QUESTION_ID_RE = /\b(moq-[A-Za-z0-9_-]{3,})\b/;
 const APPROVAL_ID_RE = /\b((?:moa|apr)-[A-Za-z0-9_-]{3,}|req_[A-Za-z0-9_-]{3,})\b/;
 const QUESTION_TOOL_RE = /\b(?:momento__)?ask_user_question\b/i;
 const APPROVAL_TOOL_RE = /\b(?:secret_request|agent[-_]resource(?:\s+raise)?|momento__request_approval|approval_request)\b/i;
-const APPROVAL_PHRASE_RE = /\bapproval\s+(?:requested|required|pending|granted|approved|denied|expired|needed)\b/i;
+const APPROVAL_PHRASE_RE = /\bapproval\s+(?:requested|required|pending|granted|approved|denied|declined|rejected|expired|needed)\b/i;
 const TITLE_FIELD_RE = /["']?(?:title|question|summary|prompt|reason|label)["']?\s*[:=]\s*["']([^"'\n]{3,160})["']/i;
 const PLAIN_TITLE_LINE_RE = /^(?:title|question|summary|reason|label)\s*:\s*(.{3,160})$/im;
 const REQUEST_ID_FIELD_RE = /["']?(?:question_id|questionId|request_id|requestId|approval_id|approvalId)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]{3,120})["']?/i;
-const STATUS_FIELD_RE = /["']?(?:status|state|decision)["']?\s*[:=]\s*["']?(open|pending|waiting|answered|approved|granted|denied|rejected|expired|closed|cancelled|canceled|resolved)["']?/i;
+const DECISION_FIELD_RE = /["']?decision["']?\s*[:=]\s*["']?(approved|granted|denied|declined|rejected|expired|timed_out|timed-out|cancelled|canceled|dismissed)["']?/i;
+const STATUS_FIELD_RE = /["']?(?:status|state|decision)["']?\s*[:=]\s*["']?(open|pending|waiting|answered|approved|granted|denied|declined|rejected|expired|timed_out|timed-out|closed|cancelled|canceled|resolved)["']?/i;
 
 const MAX_TITLE_LENGTH = 110;
 const DEFAULT_JUMP_TTL_MS = 12_000;
@@ -35,30 +36,33 @@ const STATUS_MAP = Object.freeze({
   resolved: "Answered",
   approved: "Approved",
   granted: "Approved",
-  denied: "Denied",
-  declined: "Denied",
-  rejected: "Denied",
+  denied: "Declined",
+  declined: "Declined",
+  rejected: "Declined",
   expired: "Expired",
+  timed_out: "Expired",
+  "timed-out": "Expired",
   closed: "Closed",
   cancelled: "Closed",
   canceled: "Closed",
   dismissed: "Closed",
 });
 
-const TERMINAL_STATUS_LABELS = new Set(["Answered", "Approved", "Denied", "Expired", "Closed"]);
+const TERMINAL_STATUS_LABELS = new Set(["Answered", "Approved", "Declined", "Denied", "Expired", "Closed"]);
 
 const APPROVAL_PAYLOAD_FIELD_RE = /["']?(?:kind|type|category|request_kind|requestKind)["']?\s*[:=]\s*["']?approval["']?|["']?(?:approval_spec|approvalSpec|grant_scope|duration_select|is_approval|isApproval)["']?\s*[:=]/i;
 const ANSWERED_EVENT_RE = /\b(?:question[._-]answered|status\s*[:=]\s*["']?answered["']?)\b/i;
 const CANCELLED_EVENT_RE = /\b(?:question[._-](?:cancelled|canceled|dismissed)|approval[._-](?:cancelled|canceled|dismissed))\b/i;
-const APPROVED_EVENT_RE = /\b(?:approval\s+(?:approved|granted)|approval[._-](?:approved|granted|resolved))\b/i;
-const DENIED_EVENT_RE = /\b(?:approval\s+(?:denied|declined|rejected)|approval[._-](?:denied|declined|rejected))\b/i;
-const EXPIRED_EVENT_RE = /\b(?:approval\s+expired|approval[._-]expired)\b/i;
-const CHAT_KEY_ATTRS = ["data-t3-chat-key", "data-chat-key", "data-thread-key", "data-t3-pill-chat-key"];
+const APPROVED_EVENT_RE = /\b(?:approval\s+(?:approved|granted)|approval[._-](?:approved|granted|resolved)|decision\s*[:=]\s*["']?(?:approved|granted)["']?|approved(?=\s*(?:·|$|\n|\)|\])))/i;
+const DECLINED_EVENT_RE = /\b(?:approval\s+(?:denied|declined|rejected)|approval[._-](?:denied|declined|rejected)|decision\s*[:=]\s*["']?(?:denied|declined|rejected)["']?|(?:declined|denied|rejected)(?=\s*(?:·|$|\n|\)|\])))/i;
+const EXPIRED_EVENT_RE = /\b(?:approval\s+(?:expired|timed[_\s-]?out)|approval[._-](?:expired|timed[._-]?out))\b/i;
+const CHAT_KEY_ATTRS = ["data-t3-split-chat", "data-t3-chat-key", "data-chat-key", "data-thread-key", "data-t3-pill-chat-key"];
 
 const STATUS_TONE_MAP = Object.freeze({
   Open: "open",
   Answered: "done",
   Approved: "done",
+  Declined: "denied",
   Denied: "denied",
   Expired: "expired",
   Closed: "closed",
@@ -66,6 +70,7 @@ const STATUS_TONE_MAP = Object.freeze({
 
 const openPillListeners = new Set();
 const transcriptJumpListeners = new Set();
+const liveStatusListeners = new Set();
 let pendingJump = null;
 let jumpGeneration = 0;
 
@@ -109,7 +114,7 @@ function tryExtractTitleFromJson(text) {
       ?? parsed.approval_id
       ?? parsed.approvalId
       ?? (typeof parsed.id === "string" && (QUESTION_ID_RE.test(parsed.id) || APPROVAL_ID_RE.test(parsed.id)) ? parsed.id : null);
-    const status = parsed.status ?? parsed.state ?? parsed.decision ?? null;
+    const status = parsed.decision ?? parsed.status ?? parsed.state ?? null;
     const rawKind = String(
       parsed.kind
       ?? parsed.type
@@ -177,7 +182,15 @@ function extractCleanNodeText(node) {
  * Walk DOM ancestors to find the owning split-pane chatKey, falling back to `fallback`.
  */
 export function resolveCardChatKey(el, fallback = null) {
+  // First walk ancestors for the enclosing split-pane container so a real
+  // `data-t3-split-chat` always wins over any fallback attribute stamped on a card.
   let cur = el;
+  while (cur) {
+    const splitVal = normaliseKeyPart(cur?.getAttribute?.("data-t3-split-chat") ?? cur?.dataset?.t3SplitChat);
+    if (splitVal) return splitVal;
+    cur = cur.parentNode ?? null;
+  }
+  cur = el;
   while (cur) {
     if (typeof cur.getAttribute === "function") {
       for (const attr of CHAT_KEY_ATTRS) {
@@ -224,7 +237,7 @@ export function detectTranscriptCard(rawText, options = {}) {
     || Boolean(approvalIdMatch)
     || hasApprovalPhrase
     || APPROVED_EVENT_RE.test(combined)
-    || DENIED_EVENT_RE.test(combined)
+    || DECLINED_EVENT_RE.test(combined)
     || EXPIRED_EVENT_RE.test(combined);
 
   const kind = hasAnyApprovalSignal ? "approval" : "question";
@@ -269,19 +282,22 @@ export function detectTranscriptCard(rawText, options = {}) {
       : "Pending review";
   const title = truncateText(rawTitle || fallbackTitle);
 
+  const decisionFieldMatch = DECISION_FIELD_RE.exec(combined);
   const statusFieldMatch = STATUS_FIELD_RE.exec(combined);
-  const statusText = explicitStatus ?? jsonMeta?.status ?? statusFieldMatch?.[1] ?? (
-    ANSWERED_EVENT_RE.test(combined)
-      ? "answered"
-      : APPROVED_EVENT_RE.test(combined)
-        ? "approved"
-        : DENIED_EVENT_RE.test(combined)
-          ? "denied"
-          : EXPIRED_EVENT_RE.test(combined)
-            ? "expired"
-            : CANCELLED_EVENT_RE.test(combined)
-              ? "closed"
-              : "open"
+  const statusText = explicitStatus ?? decisionFieldMatch?.[1] ?? jsonMeta?.status ?? (
+    APPROVED_EVENT_RE.test(combined)
+      ? "approved"
+      : DECLINED_EVENT_RE.test(combined)
+        ? "declined"
+        : EXPIRED_EVENT_RE.test(combined)
+          ? "expired"
+          : CANCELLED_EVENT_RE.test(combined)
+            ? "closed"
+            : statusFieldMatch?.[1] ?? (
+              ANSWERED_EVENT_RE.test(combined)
+                ? "answered"
+                : "open"
+            )
   );
   const status = normaliseStatusLabel(statusText, "Open");
   const entryKey = kind === "approval" && id
@@ -480,10 +496,13 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
   const handleClick = (event) => {
     event?.stopPropagation?.();
     const resolvedChatKey = resolveCardChatKey(button, initialChatKey);
+    const liveKind = button.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : kind;
+    const liveId = normaliseKeyPart(button.getAttribute?.("data-t3-card-id")) ?? card.id ?? null;
+    const liveEntryKey = normaliseKeyPart(button.getAttribute?.("data-t3-card-entry-key")) ?? card.entryKey ?? null;
     const payload = {
-      kind,
-      id: card.id ?? null,
-      entryKey: card.entryKey ?? null,
+      kind: liveKind,
+      id: liveId,
+      entryKey: liveEntryKey,
       chatKey: resolvedChatKey,
       title: card.title ?? "",
     };
@@ -517,6 +536,24 @@ export function updateTranscriptCardStatus(el, status) {
   if (badge) {
     badge.textContent = label;
     badge.className = `t3-transcript-card-status t3-transcript-card-status--${tone}`;
+  }
+}
+
+export function subscribeTranscriptCardsLiveState(listener) {
+  if (typeof listener !== "function") return () => {};
+  liveStatusListeners.add(listener);
+  return () => {
+    liveStatusListeners.delete(listener);
+  };
+}
+
+export function notifyTranscriptCardsLiveStateChanged() {
+  for (const listener of liveStatusListeners) {
+    try {
+      listener();
+    } catch {
+      // Isolate listener errors.
+    }
   }
 }
 
@@ -620,9 +657,12 @@ export function matchesJumpThread(jump, { chatKey = null, threadId = null } = {}
   return false;
 }
 
-export function consumeTranscriptJump(currentTarget = {}, { now = Date.now() } = {}) {
+export function consumeTranscriptJump(currentTarget = {}, { now = Date.now(), generation = null } = {}) {
   const current = getPendingTranscriptJump(now);
   if (!current) return null;
+  if (generation !== null && current.generation !== generation) {
+    return null;
+  }
   if (currentTarget && !matchesJumpThread(current, currentTarget)) {
     return null;
   }
@@ -755,7 +795,12 @@ export function startTranscriptJumpObserver({
     observer = new MutationObserverImpl(() => {
       tryMatch();
     });
-    observer.observe(root, { childList: true, subtree: true });
+    observer.observe(root, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["data-t3-card-id", "data-t3-card-entry-key", "data-t3-transcript-card"],
+    });
   }
 
   if (typeof setTimeoutImpl === "function" && timeoutMs > 0) {
@@ -778,6 +823,9 @@ const CANDIDATE_SELECTOR = [
   "[data-t3-system-event]",
   "[data-message-role='tool']",
   "[data-message-role='assistant']",
+  "[data-timeline-row-id]",
+  "button[aria-expanded]",
+  "[role='button'][aria-expanded]",
   "summary",
   "pre",
 ].join(", ");
@@ -798,6 +846,74 @@ function shouldCollapseRawNode(node) {
     }
   }
   return false;
+}
+
+function attachRawJsonToggle(doc, host, node) {
+  node.setAttribute?.("data-t3-card-raw-hidden", "true");
+  node.hidden = true;
+  const rawToggle = doc.createElement("button");
+  rawToggle.type = "button";
+  rawToggle.className = "t3-transcript-card-raw-toggle";
+  rawToggle.setAttribute("data-t3-card-raw-toggle", "true");
+  rawToggle.setAttribute("aria-expanded", "false");
+  rawToggle.textContent = "Show raw JSON";
+  const onToggleRaw = (event) => {
+    event?.stopPropagation?.();
+    const isHidden = node.getAttribute?.("data-t3-card-raw-hidden") !== "false";
+    if (isHidden) {
+      node.setAttribute?.("data-t3-card-raw-hidden", "false");
+      node.hidden = false;
+      rawToggle.setAttribute("aria-expanded", "true");
+      rawToggle.textContent = "Hide raw JSON";
+    } else {
+      node.setAttribute?.("data-t3-card-raw-hidden", "true");
+      node.hidden = true;
+      rawToggle.setAttribute("aria-expanded", "false");
+      rawToggle.textContent = "Show raw JSON";
+    }
+  };
+  if (typeof rawToggle.addEventListener === "function") {
+    rawToggle.addEventListener("click", onToggleRaw);
+  } else {
+    rawToggle.onclick = onToggleRaw;
+  }
+  host.appendChild(rawToggle);
+  return rawToggle;
+}
+
+function enrichExistingRowCard(cardEl, detected) {
+  if (!cardEl || !detected) return;
+  const existingId = cardEl.getAttribute?.("data-t3-card-id");
+  if (!existingId && detected.id) {
+    cardEl.setAttribute("data-t3-card-id", detected.id);
+    if (typeof cardEl.querySelector === "function" && !cardEl.querySelector(".t3-transcript-card-id")) {
+      const bodyEl = cardEl.querySelector(".t3-transcript-card-body");
+      const ownerDoc = cardEl.ownerDocument ?? globalThis.document;
+      if (bodyEl && ownerDoc && typeof ownerDoc.createElement === "function") {
+        const idEl = ownerDoc.createElement("span");
+        idEl.className = "t3-transcript-card-id";
+        idEl.textContent = detected.id;
+        bodyEl.appendChild(idEl);
+      }
+    }
+  }
+  if (!cardEl.getAttribute?.("data-t3-card-entry-key") && detected.entryKey) {
+    cardEl.setAttribute("data-t3-card-entry-key", detected.entryKey);
+  }
+  if (detected.title && typeof cardEl.querySelector === "function") {
+    const titleEl = cardEl.querySelector(".t3-transcript-card-title");
+    const nextLabel = formatCardLabel(detected);
+    if (titleEl && nextLabel && titleEl.textContent !== nextLabel) {
+      titleEl.textContent = nextLabel;
+      titleEl.setAttribute?.("title", nextLabel);
+      const status = cardEl.getAttribute?.("data-t3-card-status") || detected.status || "Open";
+      cardEl.setAttribute?.("aria-label", `${nextLabel} (${status})`);
+    }
+  }
+  const currentStatus = cardEl.getAttribute?.("data-t3-card-status") || "Open";
+  if (detected.status && detected.status !== currentStatus && (currentStatus === "Open" || TERMINAL_STATUS_LABELS.has(detected.status))) {
+    updateTranscriptCardStatus(cardEl, detected.status);
+  }
 }
 
 /**
@@ -829,18 +945,33 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
   const candidates = root.querySelectorAll(CANDIDATE_SELECTOR);
   for (const node of candidates) {
     if (!node || node.getAttribute?.("data-t3-card-enhanced") === "true") continue;
-    if (node.closest?.("[data-t3-transcript-card]") || node.closest?.("[data-t3-card-host]")) continue;
-    if (node.querySelector?.("[data-t3-transcript-card]")) continue;
-    // Skip outer assistant message wrappers that already contain specific tool/pre nodes.
     if (
-      node.getAttribute?.("data-message-role") === "assistant"
-      && node.querySelector?.("pre, [data-tool-call], [data-tool-result], [data-tool-name], [data-tool-row]")
+      node.closest?.("[data-t3-transcript-card]")
+      || node.closest?.("[data-t3-card-host]")
+      || node.closest?.("[data-t3-native-bottom-pill]")
+      || node.closest?.("[data-sidebar-row]")
+    ) {
+      continue;
+    }
+    if (node.querySelector?.("[data-t3-transcript-card]")) continue;
+    const nodeTag = String(node.tagName ?? "").toUpperCase();
+    // Skip interactive toggles inside system-event rows (the system-event row itself is the candidate).
+    if (
+      (nodeTag === "BUTTON" || node.getAttribute?.("role") === "button")
+      && node.closest?.("[data-t3-system-event]")
+    ) {
+      continue;
+    }
+    // Skip outer assistant message or timeline row wrappers that already contain specific tool/pre/button nodes.
+    if (
+      (node.getAttribute?.("data-message-role") === "assistant" || node.getAttribute?.("data-timeline-row-id") !== null)
+      && node.querySelector?.("pre, button[aria-expanded], [role='button'][aria-expanded], [data-tool-call], [data-tool-result], [data-tool-name], [data-tool-row], [data-t3-system-event]")
     ) {
       continue;
     }
     // Skip <summary> inside a <details> whose body already has a detectable tool/pre card.
     if (
-      String(node.tagName ?? "").toUpperCase() === "SUMMARY"
+      nodeTag === "SUMMARY"
       && node.parentNode
       && String(node.parentNode.tagName ?? "").toUpperCase() === "DETAILS"
       && node.parentNode.querySelector?.("[data-t3-transcript-card], pre[data-tool-result], pre[data-tool-call], pre[data-tool-name], [data-tool-result], [data-tool-call]")
@@ -856,8 +987,8 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
       ?? node.getAttribute?.("data-request-id")
       ?? node.getAttribute?.("data-card-id")
       ?? null;
-    const explicitStatus = node.getAttribute?.("data-status")
-      ?? node.getAttribute?.("data-decision")
+    const explicitStatus = node.getAttribute?.("data-decision")
+      ?? node.getAttribute?.("data-status")
       ?? null;
     const eventType = node.getAttribute?.("data-event-type")
       ?? node.getAttribute?.("data-t3-system-event")
@@ -893,6 +1024,33 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
     detected.status = resolveCardStatus(detected, liveState);
     detected.statusTone = STATUS_TONE_MAP[detected.status] ?? "open";
 
+    // If a collapsed native tool row in the same timeline row already mounted a card
+    // and now its expanded raw JSON node appeared, hide the raw JSON behind a toggle
+    // and enrich the existing card instead of mounting a duplicate card.
+    const enclosingTimelineRow = shouldCollapseRawNode(node)
+      ? (node.closest?.("[data-timeline-row-id]") ?? null)
+      : null;
+    const existingRowHost = enclosingTimelineRow?.querySelector?.("[data-t3-card-host]") ?? null;
+    if (existingRowHost) {
+      const existingRowCard = existingRowHost.querySelector?.("[data-t3-transcript-card]") ?? null;
+      enrichExistingRowCard(existingRowCard, detected);
+      if (existingRowCard && detected.id) {
+        if (!cardsById.has(detected.id)) cardsById.set(detected.id, []);
+        if (!cardsById.get(detected.id).includes(existingRowCard)) {
+          cardsById.get(detected.id).push(existingRowCard);
+        }
+      }
+      if (!existingRowHost.querySelector?.("[data-t3-card-raw-toggle]")) {
+        attachRawJsonToggle(doc, existingRowHost, node);
+      } else {
+        node.setAttribute?.("data-t3-card-raw-hidden", "true");
+        node.hidden = true;
+      }
+      node.setAttribute?.("data-t3-card-enhanced", "true");
+      enhancedCount += 1;
+      continue;
+    }
+
     const cardEl = buildTranscriptCardElement(doc, detected, { onOpenItem, chatKey: nodeChatKey });
     if (!cardEl) continue;
 
@@ -906,35 +1064,7 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
 
     // Hide full raw JSON / tool payload by default with an explicit expandable toggle.
     if (shouldCollapseRawNode(node)) {
-      node.setAttribute?.("data-t3-card-raw-hidden", "true");
-      node.hidden = true;
-      const rawToggle = doc.createElement("button");
-      rawToggle.type = "button";
-      rawToggle.className = "t3-transcript-card-raw-toggle";
-      rawToggle.setAttribute("data-t3-card-raw-toggle", "true");
-      rawToggle.setAttribute("aria-expanded", "false");
-      rawToggle.textContent = "Show raw";
-      const onToggleRaw = (event) => {
-        event?.stopPropagation?.();
-        const isHidden = node.getAttribute?.("data-t3-card-raw-hidden") !== "false";
-        if (isHidden) {
-          node.setAttribute?.("data-t3-card-raw-hidden", "false");
-          node.hidden = false;
-          rawToggle.setAttribute("aria-expanded", "true");
-          rawToggle.textContent = "Hide raw";
-        } else {
-          node.setAttribute?.("data-t3-card-raw-hidden", "true");
-          node.hidden = true;
-          rawToggle.setAttribute("aria-expanded", "false");
-          rawToggle.textContent = "Show raw";
-        }
-      };
-      if (typeof rawToggle.addEventListener === "function") {
-        rawToggle.addEventListener("click", onToggleRaw);
-      } else {
-        rawToggle.onclick = onToggleRaw;
-      }
-      host.appendChild(rawToggle);
+      attachRawJsonToggle(doc, host, node);
     }
 
     // If the candidate lives inside a collapsed <details>, mount the card host before
@@ -987,8 +1117,12 @@ export function startTranscriptCardObserver({
 
   runScan();
 
+  const unsubLive = subscribeTranscriptCardsLiveState(runScan);
+
   if (typeof MutationObserverImpl !== "function") {
-    return () => {};
+    return () => {
+      unsubLive();
+    };
   }
 
   let scheduled = false;
@@ -1003,6 +1137,7 @@ export function startTranscriptCardObserver({
   observer.observe(root, { childList: true, subtree: true });
 
   return () => {
+    unsubLive();
     observer.disconnect();
   };
 }

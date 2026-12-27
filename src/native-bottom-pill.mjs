@@ -68,6 +68,7 @@ import {
   consumeTranscriptJump,
   getPendingTranscriptJump,
   matchesJumpThread,
+  notifyTranscriptCardsLiveStateChanged,
   startTranscriptCardObserver,
   startTranscriptJumpObserver,
   subscribeOpenPillItem,
@@ -2529,11 +2530,14 @@ export function buildQuestionAttentionItems(questions) {
       existing.count += 1;
     } else {
       const title = typeof question.title === "string" && question.title.trim() ? question.title.trim() : null;
+      const itemId = typeof question.id === "string" && question.id.trim() ? question.id.trim() : null;
+      const isApproval = isApprovalQuestion(question);
       groups.set(gKey, {
         ...fields,
         state: "needs_input",
         count: 1,
         ...(title ? { label: title } : {}),
+        ...(itemId ? (isApproval ? { approvalId: itemId, questionId: itemId, itemKind: "approval" } : { questionId: itemId, itemKind: "question" }) : {}),
       });
     }
   }
@@ -3539,6 +3543,7 @@ export function NativeBottomPill({
       if (oldestKey === undefined) break;
       map.delete(oldestKey);
     }
+    notifyTranscriptCardsLiveStateChanged();
   }, []);
 
   const recordSettledQuestion = useCallback((questionId) => {
@@ -3706,14 +3711,20 @@ export function NativeBottomPill({
       return questionAttentionGroupKey(fields) === targetKey;
     });
     if (remainingForTarget.length > 0) {
-      const firstTitle = typeof remainingForTarget[0]?.title === "string" && remainingForTarget[0].title.trim()
-        ? remainingForTarget[0].title.trim()
+      const firstRemaining = remainingForTarget[0];
+      const firstTitle = typeof firstRemaining?.title === "string" && firstRemaining.title.trim()
+        ? firstRemaining.title.trim()
         : null;
+      const firstId = typeof firstRemaining?.id === "string" && firstRemaining.id.trim()
+        ? firstRemaining.id.trim()
+        : null;
+      const firstIsApproval = isApprovalQuestion(firstRemaining);
       publishAttentionPatch([{
         ...targetFields,
         state: "needs_input",
         count: remainingForTarget.length,
         ...(firstTitle ? { label: firstTitle } : {}),
+        ...(firstId ? (firstIsApproval ? { approvalId: firstId, questionId: firstId, itemKind: "approval" } : { questionId: firstId, itemKind: "question" }) : {}),
       }]);
     } else {
       publishAttentionPatch([{
@@ -3736,11 +3747,17 @@ export function NativeBottomPill({
     const firstTitle = typeof openedQuestion?.title === "string" && openedQuestion.title.trim()
       ? openedQuestion.title.trim()
       : (typeof matching[0]?.title === "string" && matching[0].title.trim() ? matching[0].title.trim() : null);
+    const leadQuestion = (typeof openedQuestion?.id === "string" && openedQuestion.id.trim())
+      ? openedQuestion
+      : matching[0];
+    const leadId = typeof leadQuestion?.id === "string" && leadQuestion.id.trim() ? leadQuestion.id.trim() : null;
+    const leadIsApproval = isApprovalQuestion(leadQuestion);
     publishAttentionPatch([{
       ...targetFields,
       state: "needs_input",
       count,
       ...(firstTitle ? { label: firstTitle } : {}),
+      ...(leadId ? (leadIsApproval ? { approvalId: leadId, questionId: leadId, itemKind: "approval" } : { questionId: leadId, itemKind: "question" }) : {}),
     }]);
   }, [publishAttentionPatch]);
 
@@ -3968,7 +3985,7 @@ export function NativeBottomPill({
             const resolvedLabel = rawDecision === "approved" || rawDecision === "granted"
               ? "Approved"
               : rawDecision === "denied" || rawDecision === "declined" || rawDecision === "rejected"
-                ? "Denied"
+                ? "Declined"
                 : evtType === "question.answered"
                   ? "Answered"
                   : "Closed";
@@ -4068,7 +4085,7 @@ export function NativeBottomPill({
         const syncStatus = event.decision === "approved"
           ? "Approved"
           : (event.decision === "declined" || event.decision === "denied")
-            ? "Denied"
+            ? "Declined"
             : event.kind === "answered"
               ? "Answered"
               : "Closed";
@@ -4831,7 +4848,8 @@ export function NativeBottomPill({
       : null;
     const treatAsApproval = payload.kind === "approval"
       || Boolean(matchedHost)
-      || Boolean(matchedMomento);
+      || Boolean(matchedMomento)
+      || (!payload.id && regularQuestions.length === 0 && (enrichedHostApprovals.length > 0 || momentoApprovals.length > 0));
     if (treatAsApproval) {
       let resolvedKey = payload.entryKey ?? null;
       if (!resolvedKey && payload.id) {
@@ -4844,19 +4862,25 @@ export function NativeBottomPill({
             ? `momento:${payload.id}`
             : `host:${payload.id}`;
         }
+      } else if (!resolvedKey) {
+        const firstHost = enrichedHostApprovals[0] ?? null;
+        const firstMomento = momentoApprovals[0] ?? null;
+        if (firstHost?.requestId) resolvedKey = `host:${firstHost.requestId}`;
+        else if (firstMomento?.id) resolvedKey = `momento:${firstMomento.id}`;
       }
       setExpandedInputId(null);
       setActiveTab("approval");
       setExpandedApprovalKey(resolvedKey);
       setExpanded(true);
     } else {
+      const resolvedInputId = payload.id ?? regularQuestions[0]?.id ?? null;
       setExpandedApprovalKey(null);
       setActiveTab("input");
-      setExpandedInputId(payload.id ?? null);
+      setExpandedInputId(resolvedInputId);
       setExpanded(true);
     }
     return true;
-  }, [chatKey, captureLiveShellHeight, enrichedHostApprovals, momentoApprovals]);
+  }, [chatKey, captureLiveShellHeight, enrichedHostApprovals, momentoApprovals, regularQuestions]);
 
   useEffect(() => {
     return subscribeOpenPillItem((payload) => {
@@ -4874,40 +4898,66 @@ export function NativeBottomPill({
     resolvedStatuses: resolvedCardStatusesRef.current,
   };
   useEffect(() => {
-    const doc = globalThis.document;
-    if (!doc) return undefined;
-    const paneRoot = shellRef.current?.closest?.(
-      "[data-t3-chat-key], [data-chat-key], [data-pane-id], [data-split-pane]",
-    ) ?? null;
-    const root = paneRoot ?? doc.body ?? null;
-    if (!root) return undefined;
-    return startTranscriptCardObserver({
-      root,
-      doc,
-      chatKey,
-      getLiveState: () => transcriptLiveStateRef.current,
-    });
-  }, [chatKey]);
+    notifyTranscriptCardsLiveStateChanged();
+  }, [regularQuestions, momentoApprovals, enrichedHostApprovals]);
 
   useEffect(() => {
     const doc = globalThis.document;
-    const root = doc?.body ?? null;
+    if (!doc) return undefined;
+    // Scope to the enclosing split pane (`data-t3-split-chat`) — NEVER match the pill's
+    // own `data-t3-chat-key` wrapper, which contains no transcript rows!
+    const paneRoot = shellRef.current?.closest?.(
+      "[data-t3-split-chat], [data-pane-id], [data-split-pane]",
+    ) ?? null;
+    const root = paneRoot ?? doc.body ?? null;
     if (!root) return undefined;
+    const effectiveChatKey = paneRoot?.getAttribute?.("data-t3-split-chat")
+      ?? paneRoot?.dataset?.t3SplitChat
+      ?? chatKey;
+    return startTranscriptCardObserver({
+      root,
+      doc,
+      chatKey: effectiveChatKey,
+      getLiveState: () => transcriptLiveStateRef.current,
+    });
+  }, [chatKey, isVisible]);
+
+  const openPillItemRef = useRef(openPillItem);
+  openPillItemRef.current = openPillItem;
+  const activeJumpGenRef = useRef(null);
+
+  useEffect(() => {
+    const doc = globalThis.document;
+    if (!doc) return undefined;
     let stopObserver = () => {};
+
+    const resolveJumpRoot = () => (
+      shellRef.current?.closest?.("[data-t3-split-chat], [data-pane-id], [data-split-pane]")
+      ?? doc.body
+      ?? null
+    );
 
     const handleJump = (candidate) => {
       if (!candidate || !matchesJumpThread(candidate, { chatKey, threadId })) return;
-      const consumed = consumeTranscriptJump({ chatKey, threadId });
-      if (!consumed) return;
+      if (activeJumpGenRef.current === candidate.generation) return;
+      const jumpRoot = resolveJumpRoot();
+      if (!jumpRoot) return;
+      activeJumpGenRef.current = candidate.generation;
       stopObserver();
-      openPillItem({
-        kind: consumed.kind,
-        id: consumed.id,
-        entryKey: consumed.entryKey ?? null,
-        chatKey: consumed.chatKey ?? chatKey ?? null,
-        title: consumed.label ?? "",
+      openPillItemRef.current({
+        kind: candidate.kind,
+        id: candidate.id,
+        entryKey: candidate.entryKey ?? null,
+        chatKey: candidate.chatKey ?? chatKey ?? null,
+        title: candidate.label ?? "",
       });
-      stopObserver = startTranscriptJumpObserver({ root, target: consumed });
+      stopObserver = startTranscriptJumpObserver({
+        root: jumpRoot,
+        target: candidate,
+        onFound: () => {
+          consumeTranscriptJump({ chatKey, threadId }, { generation: candidate.generation });
+        },
+      });
     };
 
     handleJump(getPendingTranscriptJump());
@@ -4917,8 +4967,9 @@ export function NativeBottomPill({
     return () => {
       unsubJump();
       stopObserver();
+      activeJumpGenRef.current = null;
     };
-  }, [chatKey, threadId, openPillItem]);
+  }, [chatKey, threadId]);
 
   const handleOpenThread = useCallback((target, event) => {
     stopEvent(event);
@@ -5417,7 +5468,7 @@ export function NativeBottomPill({
         await onApprovalDecision(payload);
         recordResolvedCardStatus(
           approval.requestId,
-          isDecline ? "Denied" : "Approved",
+          isDecline ? "Declined" : "Approved",
           key,
         );
       } else if (typeof hostApprovalsStore?.submitApprovalDecision === "function") {
@@ -5433,7 +5484,7 @@ export function NativeBottomPill({
         } else if (!result || result.ok !== false) {
           recordResolvedCardStatus(
             approval.requestId,
-            isDecline ? "Denied" : "Approved",
+            isDecline ? "Declined" : "Approved",
             key,
           );
         }
@@ -5499,7 +5550,7 @@ export function NativeBottomPill({
       recordSettledQuestion(question.id);
       recordResolvedCardStatus(
         question.id,
-        decision === "approved" ? "Approved" : "Denied",
+        decision === "approved" ? "Approved" : "Declined",
         `momento:${question.id}`,
       );
       const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
@@ -5509,6 +5560,7 @@ export function NativeBottomPill({
       const qTarget = resolveQuestionThreadTarget(question);
       publishHostQuestionSync({
         kind: "answered",
+        decision,
         questionId: question.id,
         chatKey: qTarget?.chatKey ?? chatKey,
         threadId: qTarget?.threadKey ?? threadId,
