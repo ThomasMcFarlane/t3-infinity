@@ -3839,6 +3839,7 @@ export function WarmComposerEmbedLayer({
           onClose: slot.onCloseTranscript,
           layerRef,
           anchorEl: slot.slotEl ?? slot.voiceDockEl ?? null,
+          voiceDockEl: slot.voiceDockEl ?? null,
           overlayVersion: getCacheVersion(),
           box,
         }, "voice-transcript-popover")
@@ -4020,6 +4021,7 @@ export function VoiceTranscriptPopover({
   onClose,
   layerRef = null,
   anchorEl = null,
+  voiceDockEl = null,
   overlayVersion = 0,
   box = null,
 }) {
@@ -4086,6 +4088,15 @@ export function VoiceTranscriptPopover({
         }
         if (aRect.width > 0 && Number.isFinite(aRect.left)) {
           anchorRect = aRect;
+        }
+      }
+      if (voiceDockEl && voiceDockEl !== anchorEl && typeof voiceDockEl.getBoundingClientRect === "function") {
+        const vRect = voiceDockEl.getBoundingClientRect();
+        if (vRect.height > 0 && Number.isFinite(vRect.top)) {
+          anchorTop = Math.min(anchorTop, vRect.top);
+        }
+        if (!anchorRect && vRect.width > 0 && Number.isFinite(vRect.left)) {
+          anchorRect = vRect;
         }
       }
       const visibleOverlays = typeof layerEl.querySelectorAll === "function"
@@ -4171,20 +4182,28 @@ export function VoiceTranscriptPopover({
       const layerEl = layerRef.current;
       const containerEl = layerEl?.closest?.(".t3-split-root") ?? layerEl;
       if (containerEl) ro.observe(containerEl);
-      if (anchorEl) {
-        ro.observe(anchorEl);
+      const observedForResize = new Set();
+      const observeWithAncestors = (targetEl) => {
+        if (!targetEl || observedForResize.has(targetEl)) return;
+        observedForResize.add(targetEl);
+        ro.observe(targetEl);
         // Observe ancestors up to the pane root so composer growth (which moves
-        // the slot vertically without changing the slot's own dimensions) repositions
-        // the popover immediately.
-        let anc = anchorEl.parentElement ?? anchorEl.parentNode ?? null;
+        // the slot or voice dock vertically without changing its own dimensions)
+        // repositions the popover immediately.
+        let anc = targetEl.parentElement ?? targetEl.parentNode ?? null;
         let depth = 0;
         while (anc && anc !== containerEl && depth < 12) {
-          if (anc.nodeType === 1 || typeof anc.getBoundingClientRect === "function") {
+          if (!observedForResize.has(anc) && (anc.nodeType === 1 || typeof anc.getBoundingClientRect === "function")) {
+            observedForResize.add(anc);
             ro.observe(anc);
           }
           anc = anc.parentElement ?? anc.parentNode ?? null;
           depth += 1;
         }
+      };
+      observeWithAncestors(anchorEl);
+      if (voiceDockEl && voiceDockEl !== anchorEl) {
+        observeWithAncestors(voiceDockEl);
       }
       if (typeof layerEl?.querySelectorAll === "function") {
         for (const itemEl of layerEl.querySelectorAll(".t3-warm-embed-item")) {
@@ -4230,7 +4249,7 @@ export function VoiceTranscriptPopover({
       mo?.disconnect();
       win?.removeEventListener?.("resize", scheduleMeasure);
     };
-  }, [layerRef, anchorEl, overlayVersion, box]);
+  }, [layerRef, anchorEl, voiceDockEl, overlayVersion, box]);
 
   // Register with the module-level capture Escape interceptor only while the
   // popover is actually mounted and visible (so an open modal receives Escape

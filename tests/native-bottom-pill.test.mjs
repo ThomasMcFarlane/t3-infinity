@@ -12156,6 +12156,11 @@ test("mo-eij00q & mo-1j2mzu: voice-active CSS keeps open pill shell and working 
   );
   assert.match(
     nativeCss,
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s+\.ast-tab-group\.is-own,\s*\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tab-group\.is-own\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*min-width:\s*72px;[^}]*max-width:\s*240px;/s,
+    "open voice-active working tab group selector outranks base min-width: 0 rule (mo-1j2mzu R2)",
+  );
+  assert.match(
+    nativeCss,
     /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tab-group\.is-own\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*min-width:\s*72px;[^}]*max-width:\s*240px;/s,
     "working tab group keeps readable width and 240px cap when voice dock is active (mo-1j2mzu)",
   );

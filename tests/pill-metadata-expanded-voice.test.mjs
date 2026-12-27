@@ -1220,6 +1220,137 @@ test("mo-g5vc42 R3: hosted VoiceTranscriptPopover tracks warm-overlay style muta
   }
 });
 
+test("mo-1j2mzu R2: hosted VoiceTranscriptPopover anchors above voiceDockEl when it sits above slotEl", () => {
+  const voiceDockStore = createVoiceDockStore();
+  const chatKey = "hq0:thread-mo-1j2mzu-r2";
+  voiceDockStore.setVoiceDockActive(chatKey, true);
+  voiceDockStore.setVoiceStatus(chatKey, {
+    active: true,
+    phase: "recording",
+    transcript: "waveform click toggle check",
+  });
+
+  const roObserved = new Set();
+  let roCallback = null;
+  class FakeRO {
+    constructor(cb) { roCallback = cb; }
+    observe(el) { roObserved.add(el); }
+    disconnect() { roObserved.clear(); }
+  }
+
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    ResizeObserver: FakeRO,
+    requestAnimationFrame: (cb) => { cb(); return 1; },
+    cancelAnimationFrame() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    const paneEl = {
+      nodeType: 1,
+      getBoundingClientRect: () => ({ left: 0, right: 1280, top: 0, bottom: 760, width: 1280, height: 760 }),
+    };
+    const pillShell = {
+      nodeType: 1,
+      parentElement: paneEl,
+      getBoundingClientRect: () => ({ left: 430, right: 850, top: 610, bottom: 720, width: 420, height: 110 }),
+    };
+    // Simulate dedicated voice row positioned above composer slotEl.
+    let dockTop = 620;
+    const voiceDockEl = {
+      nodeType: 1,
+      parentElement: pillShell,
+      getBoundingClientRect: () => ({ left: 430, right: 850, top: dockTop, bottom: dockTop + 28, width: 420, height: 28 }),
+    };
+    const slotEl = {
+      nodeType: 1,
+      parentElement: paneEl,
+      getBoundingClientRect: () => ({ left: 430, right: 850, top: 680, bottom: 716, width: 420, height: 36 }),
+    };
+    const layerEl = {
+      nodeType: 1,
+      closest: (sel) => (sel === ".t3-split-root" ? paneEl : null),
+      getBoundingClientRect: () => ({ left: 0, right: 1280, top: 0, bottom: 760, width: 1280, height: 760 }),
+      querySelectorAll: () => [],
+    };
+
+    // 1. WarmComposerEmbedLayer forwards voiceDockEl separately from anchorEl (slotEl).
+    const warmEmbedRegistry = createWarmEmbedHostRegistry();
+    warmEmbedRegistry.syncPanes([{ paneId: "pane-r2", chatKeys: [chatKey] }]);
+    warmEmbedRegistry.flushPaneMapping();
+    warmEmbedRegistry.registerSlot("pane-r2", {
+      chatKey,
+      context: { chatKey, threadId: "thread-mo-1j2mzu-r2", environmentId: "hq0", scope: "thread" },
+      widgets: [],
+      placeholders: new Map(),
+      transcriptOpen: true,
+      onCloseTranscript: () => {},
+      slotEl,
+      voiceDockEl,
+      insetVoiceDock: null,
+    });
+    const runtimeConfigStore = { subscribe: () => () => {}, getSnapshot: () => ({ momentoOrigin: "https://momento.invalid" }) };
+    const themeStore = { subscribe: () => () => {}, getSnapshot: () => "dark" };
+    const embedStateCache = { getVersion: () => 1 };
+    const layerReact = makeFakeReact();
+    layerReact.resetRender();
+    const layerTree = WarmComposerEmbedLayer({
+      React: layerReact.React,
+      jsx,
+      paneId: "pane-r2",
+      chatKey,
+      paneVisible: true,
+      modalOpen: false,
+      warmEmbedRegistry,
+      runtimeConfigStore,
+      themeStore,
+      embedStateCache,
+      voiceDockStore,
+    });
+    const popEl = layerTree.props.children.filter(Boolean).find((child) => child.type === VoiceTranscriptPopover);
+    assert.ok(popEl, "WarmComposerEmbedLayer renders VoiceTranscriptPopover");
+    assert.equal(popEl.props.anchorEl, slotEl, "anchorEl keeps slotEl for column centering");
+    assert.equal(popEl.props.voiceDockEl, voiceDockEl, "voiceDockEl is forwarded even when slotEl is present");
+    layerReact.cleanup();
+
+    // 2. VoiceTranscriptPopover positions 8px above voiceDockEl (top=620 => bottom=760-620+8=148px).
+    const popReact = makeFakeReact();
+    const renderPop = () => {
+      popReact.resetRender();
+      return VoiceTranscriptPopover({
+        React: popReact.React,
+        jsx,
+        chatKey,
+        voiceDockStore,
+        onClose: () => {},
+        layerRef: { current: layerEl },
+        anchorEl: slotEl,
+        voiceDockEl,
+        overlayVersion: 1,
+        box: null,
+      });
+    };
+    renderPop();
+    let popTree = renderPop();
+    assert.equal(popTree.props.style.left, "640px", "keeps centering on slotEl column");
+    assert.equal(popTree.props.style.bottom, "148px", "clears voiceDockEl top (620) by 8px gap");
+    assert.ok(roObserved.has(voiceDockEl), "ResizeObserver observes voiceDockEl");
+    assert.ok(roObserved.has(pillShell), "ResizeObserver observes voiceDockEl ancestors");
+
+    // 3. Repositions when voiceDockEl moves higher (e.g., mobile wrap / expanded row).
+    dockTop = 590;
+    roCallback?.();
+    popTree = renderPop();
+    assert.equal(popTree.props.style.bottom, "178px", "tracks upward movement of voiceDockEl with 8px gap");
+
+    popReact.cleanup();
+  } finally {
+    globalThis.window = prevWin;
+  }
+});
+
 test("mo-sgieg3: voiceSlotRect parsing, computeInsetVoiceDockStyle, unregisterDockHost, and compact inset CSS", () => {
   // 1. normaliseVoiceSlotRect validates strict finite numbers and rejects coerced types/invalid bounds.
   assert.deepEqual(
