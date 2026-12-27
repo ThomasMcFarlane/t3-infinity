@@ -1944,6 +1944,200 @@ export function isThreadShellActive(thread) {
   return false;
 }
 
+/**
+ * Collect the full thread chain (current thread + ancestors + descendants +
+ * siblings sharing the same parent/root) from the host thread shells list,
+ * preserving explicit environment IDs to isolate `envA:tid` from `envB:tid`.
+ */
+export function collectThreadChainKeys(threadShells, {
+  chatKey = null,
+  threadId = null,
+  environmentId = null,
+} = {}) {
+  if (!Array.isArray(threadShells) || threadShells.length === 0) return [];
+
+  const nonEnvPrefix = (val) => (
+    val.startsWith("mcp:")
+    || val.startsWith("thread:")
+    || val.startsWith("t3-thread:")
+    || val.startsWith("http:")
+    || val.startsWith("https:")
+  );
+  const parseRef = (raw, fallbackEnv = null) => {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx > 0 && colonIdx < trimmed.length - 1 && !nonEnvPrefix(trimmed)) {
+      const env = trimmed.slice(0, colonIdx).trim();
+      const bare = trimmed.slice(colonIdx + 1).trim();
+      if (env && bare) return { env, bare, full: `${env}:${bare}` };
+    }
+    const cleanEnv = typeof fallbackEnv === "string" && fallbackEnv.trim() ? fallbackEnv.trim() : null;
+    return {
+      env: cleanEnv,
+      bare: trimmed,
+      full: cleanEnv ? `${cleanEnv}:${trimmed}` : trimmed,
+    };
+  };
+  const keyOf = (thread) => {
+    const id = typeof thread?.id === "string"
+      ? thread.id.trim()
+      : (typeof thread?.source?.id === "string" ? thread.source.id.trim() : "");
+    if (!id) return null;
+    const env = typeof thread?.environmentId === "string" && thread.environmentId.trim()
+      ? thread.environmentId.trim()
+      : (typeof thread?.source?.environmentId === "string" && thread.source.environmentId.trim()
+        ? thread.source.environmentId.trim()
+        : null);
+    return parseRef(id, env);
+  };
+  const extractParentRefs = (thread, childEnv) => {
+    const out = [];
+    const seen = new Set();
+    const push = (val, envHint = childEnv) => {
+      const ref = parseRef(val, envHint);
+      if (!ref) return;
+      const k = `${ref.env ?? ""}\0${ref.bare}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push(ref);
+    };
+    const delegatedCandidates = [
+      thread?.delegatedFrom,
+      thread?.source?.delegatedFrom,
+      thread?.metadata?.delegatedFrom,
+      thread?.source?.metadata?.delegatedFrom,
+    ];
+    for (const del of delegatedCandidates) {
+      if (typeof del === "string") {
+        push(del, childEnv);
+      } else if (del && typeof del === "object") {
+        const parentEnv = del.environmentId ?? del.parentEnvironmentId ?? childEnv;
+        const parentId = del.threadId ?? del.parentThreadId ?? del.id;
+        if (typeof parentId === "string") push(parentId, parentEnv);
+      }
+    }
+    const directParents = [
+      thread?.parentThreadId,
+      thread?.parent_thread_id,
+      thread?.source?.parentThreadId,
+      thread?.source?.parent_thread_id,
+    ];
+    for (const p of directParents) {
+      if (typeof p === "string") push(p, childEnv);
+    }
+    const lineageCandidates = [
+      thread?.lineage,
+      thread?.source?.lineage,
+      thread?.metadata?.lineage,
+      thread?.source?.metadata?.lineage,
+    ];
+    for (const lin of lineageCandidates) {
+      if (!lin || typeof lin !== "object" || Array.isArray(lin)) continue;
+      const parentEnv = lin.parentEnvironmentId ?? childEnv;
+      if (typeof lin.parentThreadId === "string") push(lin.parentThreadId, parentEnv);
+      if (typeof lin.parent_thread_id === "string") push(lin.parent_thread_id, parentEnv);
+    }
+    return out;
+  };
+
+  const refsByFull = new Map();
+  const refsByBare = new Map();
+  const parentsByFull = new Map();
+  const childrenByFull = new Map();
+
+  const addEdge = (parentFull, childFull) => {
+    if (!parentFull || !childFull || parentFull === childFull) return;
+    if (!parentsByFull.has(childFull)) parentsByFull.set(childFull, new Set());
+    parentsByFull.get(childFull).add(parentFull);
+    if (!childrenByFull.has(parentFull)) childrenByFull.set(parentFull, new Set());
+    childrenByFull.get(parentFull).add(childFull);
+  };
+
+  const threadRefs = [];
+  for (const thread of threadShells) {
+    const ref = keyOf(thread);
+    if (!ref) continue;
+    refsByFull.set(ref.full, ref);
+    if (!refsByBare.has(ref.bare)) refsByBare.set(ref.bare, []);
+    refsByBare.get(ref.bare).push(ref);
+    threadRefs.push({ thread, ref });
+  }
+
+  for (const { thread, ref } of threadRefs) {
+    const parentRefs = extractParentRefs(thread, ref.env);
+    for (const pRef of parentRefs) {
+      if (refsByFull.has(pRef.full)) {
+        addEdge(pRef.full, ref.full);
+        continue;
+      }
+      // Match bare parent ref only within the same environment or when one side lacks an env.
+      const candidates = refsByBare.get(pRef.bare) ?? [];
+      for (const cand of candidates) {
+        if (!pRef.env || !cand.env || pRef.env === cand.env) {
+          addEdge(cand.full, ref.full);
+        }
+      }
+      // Keep virtual parent key so siblings sharing an unloaded parent still link.
+      if (candidates.length === 0) {
+        addEdge(pRef.full, ref.full);
+      }
+    }
+  }
+
+  const activeInputRefs = [
+    parseRef(chatKey, environmentId),
+    parseRef(threadId, environmentId),
+  ].filter(Boolean);
+  if (activeInputRefs.length === 0) return [];
+
+  const seeds = new Set();
+  for (const input of activeInputRefs) {
+    seeds.add(input.full);
+    const matches = refsByBare.get(input.bare) ?? [];
+    for (const cand of matches) {
+      if (!input.env || !cand.env || input.env === cand.env) {
+        seeds.add(cand.full);
+      }
+    }
+  }
+
+  // BFS up to collect ancestors (and virtual shared parents), then down to collect
+  // all descendants and siblings sharing any ancestor/parent/root.
+  const ancestors = new Set(seeds);
+  const upQueue = [...seeds];
+  while (upQueue.length > 0) {
+    const current = upQueue.shift();
+    const parents = parentsByFull.get(current);
+    if (!parents) continue;
+    for (const p of parents) {
+      if (!ancestors.has(p)) {
+        ancestors.add(p);
+        upQueue.push(p);
+      }
+    }
+  }
+
+  const chain = new Set(ancestors);
+  const downQueue = [...ancestors];
+  while (downQueue.length > 0) {
+    const current = downQueue.shift();
+    const children = childrenByFull.get(current);
+    if (!children) continue;
+    for (const c of children) {
+      if (!chain.has(c)) {
+        chain.add(c);
+        downQueue.push(c);
+      }
+    }
+  }
+
+  // Remove pure active seed keys? Keeping them in chain is harmless and ensures
+  // callers always have the complete chain; filter empty strings only.
+  return [...chain].filter(Boolean);
+}
+
 export function resolveCurrentThreadRunning(threadShells, { chatKey = null, threadId = null, environmentId = null } = {}) {
   if (!Array.isArray(threadShells) || threadShells.length === 0) return null;
   const cleanChatKey = typeof chatKey === "string" && chatKey.trim() ? chatKey.trim() : null;
@@ -4809,6 +5003,11 @@ export function ComposerWidgetSlot({
     ? isThreadRunning
     : resolveCurrentThreadRunning(threadShells, { chatKey, threadId, environmentId });
 
+  const threadChainKeys = useMemoHook(
+    () => collectThreadChainKeys(threadShells, { chatKey, threadId, environmentId }),
+    [threadShells, chatKey, threadId, environmentId],
+  );
+
   const baseContext = {
     chatKey,
     threadId,
@@ -4825,6 +5024,8 @@ export function ComposerWidgetSlot({
     threadProjectMeta,
     threadProjectMetaSignature,
     isThreadRunning: resolvedIsThreadRunning,
+    descendantThreadKeys: threadChainKeys,
+    threadChainKeys,
     scope,
     theme,
     voiceDockActive,

@@ -18,7 +18,9 @@ import {
   createReloadGuard,
   findLeftSidebarAnchor,
   hasActiveVoiceDomIndicator,
+  hasUnsentChatComposerText,
   hasUnsentComposerText,
+  isChatComposerElement,
   isDesktopApp,
   isExplicitReloadOrCloseShortcut,
   readEditorText,
@@ -285,13 +287,15 @@ test("reload guard never auto-reloads by default even when idle and shows popup"
   guard.uninstall();
 });
 
-test("reload guard still supports explicit autoReload opt-in", () => {
+test("mo-vavexl: reload guard ignores autoReload: true and only reloads on explicit Reload click", () => {
   const { documentImpl, windowImpl, body } = makeFakeDom();
   const clock = makeFakeClock();
   const guard = createReloadGuard({
     windowImpl,
     documentImpl,
     isVoiceActive: () => false,
+    idleReloadDelayMs: 1000,
+    pollIntervalMs: 500,
     ...clock,
   });
   guard.install();
@@ -301,14 +305,27 @@ test("reload guard still supports explicit autoReload opt-in", () => {
     ran += 1;
     return true;
   }, { autoReload: true });
-  assert.equal(res.reloaded, true);
-  assert.equal(res.deferred, false);
+  assert.equal(res.reloaded, false);
+  assert.equal(res.deferred, true);
+  assert.equal(res.blockReason, null);
+  assert.equal(ran, 0);
+  assert.equal(body.children.length, 1);
+  assert.equal(body.children[0].id, RELOAD_BANNER_ID);
+  assert.equal(body.children[0].children[0].children[0].textContent, "New version available");
+  assert.equal(body.children[0].children[1].children[0].textContent, "Reload");
+
+  clock.advance(60_000);
+  assert.equal(ran, 0);
+  assert.equal(body.children.length, 1);
+
+  // Explicit user click on Reload runs immediately.
+  body.children[0].children[1].children[0].click();
   assert.equal(ran, 1);
   assert.equal(body.children.length, 0);
   guard.uninstall();
 });
 
-test("reload guard defers reload while voice input is active and reloads after quiet grace period when autoReload is enabled", () => {
+test("mo-vavexl: reload guard stays deferred after voice input ends even when autoReload: true is passed", () => {
   const { documentImpl, windowImpl, body } = makeFakeDom();
   const clock = makeFakeClock();
   let voiceActive = true;
@@ -338,17 +355,21 @@ test("reload guard defers reload while voice input is active and reloads after q
   clock.advance(5000);
   assert.equal(ran, 0);
 
-  // Voice ends -> poll notices idle -> 2s grace period elapses -> reload fires.
+  // Voice ends -> banner updates to idle copy, still NEVER auto-reloads.
   voiceActive = false;
-  clock.advance(1000);
+  clock.advance(60_000);
   assert.equal(ran, 0);
-  clock.advance(2000);
+  assert.equal(body.children.length, 1);
+  assert.equal(body.children[0].children[0].children[1].textContent, "Reload to load the latest version.");
+
+  // Explicit click reloads.
+  body.children[0].children[1].children[0].click();
   assert.equal(ran, 1);
   assert.equal(body.children.length, 0);
   guard.uninstall();
 });
 
-test("reload guard defers reload when composer has unsent text and cancels grace timer if typing resumes when autoReload is enabled", () => {
+test("mo-vavexl: reload guard tracks composer draft/typing and never auto-reloads even when autoReload: true is passed", () => {
   const composer = makeFakeElement({
     tagName: "DIV",
     isContentEditable: true,
@@ -381,19 +402,23 @@ test("reload guard defers reload when composer has unsent text and cancels grace
   assert.equal(res.blockReason, "draft");
   assert.equal(ran, 0);
 
-  // User clears composer -> grace period starts on next poll.
+  // User clears composer and resumes typing -> blockReason tracks typing.
   composer.textContent = "";
   clock.advance(1000);
   assert.equal(ran, 0);
-
-  // User starts typing again before the 2s grace period finishes -> timer cancelled!
   documentImpl.dispatch("keydown", { target: composer, key: "a" });
   clock.advance(2500);
   assert.equal(ran, 0);
   assert.equal(guard.getBlockReason(), "typing");
 
-  // After typing grace (10s) expires + poll + 2s idle grace -> reload fires.
-  clock.advance(10_500);
+  // Even after typing grace expires, NO auto-reload occurs.
+  clock.advance(60_000);
+  assert.equal(ran, 0);
+  assert.equal(guard.getBlockReason(), null);
+  assert.equal(body.children.length, 1);
+
+  // Only manual Reload click runs it.
+  body.children[0].children[1].children[0].click();
   assert.equal(ran, 1);
   assert.equal(body.children.length, 0);
   guard.uninstall();
@@ -562,8 +587,10 @@ test("xterm helper textarea and non-composer controls inside split panes never t
     ran += 1;
     return true;
   }, { autoReload: true });
-  assert.equal(res.reloaded, true);
-  assert.equal(ran, 1);
+  assert.equal(res.reloaded, false);
+  assert.equal(res.deferred, true);
+  assert.equal(res.blockReason, null);
+  assert.equal(ran, 0);
   guard.uninstall();
 });
 
@@ -1998,4 +2025,522 @@ test("mo-59dmk5 R3: repeated updateBannerPosition while yielded writes aria-hidd
   assert.equal(ariaHiddenRemovals, 0);
 
   guard.uninstall();
+});
+
+test("mo-vavexl: native bottom pill inputs, textareas, and contenteditable trigger beforeunload protection while buttons/checkboxes do not", () => {
+  const pillInput = makeFakeElement({
+    tagName: "INPUT",
+    value: "",
+    attrs: { type: "text" },
+    closestMatches: { "t3-native-bottom-pill": true },
+  });
+  const pillTextarea = makeFakeElement({
+    tagName: "TEXTAREA",
+    value: "",
+    closestMatches: { "t3-native-bottom-pill": true },
+  });
+  const pillEditable = makeFakeElement({
+    tagName: "DIV",
+    isContentEditable: true,
+    textContent: "",
+    attrs: { contenteditable: "true" },
+    closestMatches: { "t3-native-bottom-pill": true },
+  });
+  const pillCheckbox = makeFakeElement({
+    tagName: "INPUT",
+    value: "on",
+    attrs: { type: "checkbox" },
+    closestMatches: { "t3-native-bottom-pill": true },
+  });
+  const pillButton = makeFakeElement({
+    tagName: "BUTTON",
+    closestMatches: { "t3-native-bottom-pill": true },
+  });
+  const { documentImpl, windowImpl } = makeFakeDom({
+    editors: [pillInput, pillTextarea, pillEditable, pillCheckbox],
+    activeElement: null,
+  });
+  const clock = makeFakeClock(10_000);
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+    typingGraceMs: 10_000,
+    ...clock,
+  });
+  guard.install();
+
+  // Checkbox/button inside pill must NOT trigger typing/draft protection.
+  documentImpl.activeElement = pillCheckbox;
+  documentImpl.dispatch("keydown", { target: pillCheckbox, key: " " });
+  assert.equal(guard.getBlockReason(), null);
+  const checkboxEvent = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", checkboxEvent);
+  assert.equal(checkboxEvent.defaultPrevented, false);
+
+  documentImpl.activeElement = pillButton;
+  documentImpl.dispatch("keydown", { target: pillButton, key: "Enter" });
+  assert.equal(guard.getBlockReason(), null);
+
+  // Typing in pill text input triggers typing protection and blocks beforeunload.
+  documentImpl.activeElement = pillInput;
+  documentImpl.dispatch("keydown", { target: pillInput, key: "h" });
+  assert.equal(guard.getBlockReason(), "typing");
+  const typingEvent = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", typingEvent);
+  assert.equal(typingEvent.defaultPrevented, true);
+  assert.equal(typingEvent.returnValue, "");
+
+  // Typing grace expires -> idle again.
+  clock.advance(10_001);
+  assert.equal(guard.getBlockReason(), null);
+
+  // Draft text in pill textarea blocks beforeunload even when unfocused.
+  documentImpl.activeElement = null;
+  pillTextarea.value = "Approval note";
+  assert.equal(guard.getBlockReason(), "draft");
+  const textareaEvent = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", textareaEvent);
+  assert.equal(textareaEvent.defaultPrevented, true);
+
+  // Draft text in pill contenteditable blocks beforeunload.
+  pillTextarea.value = "";
+  pillEditable.textContent = "Markdown review note";
+  assert.equal(guard.getBlockReason(), "draft");
+  const editableEvent = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", editableEvent);
+  assert.equal(editableEvent.defaultPrevented, true);
+
+  guard.uninstall();
+});
+
+test("mo-vavexl: active update popup blocks second beforeunload within doubleUnloadWindowMs, idle timer, and preloadError until Reload click", () => {
+  const { documentImpl, windowImpl, body } = makeFakeDom();
+  windowImpl.location.protocol = "t3code:";
+  const clock = makeFakeClock(50_000);
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+    idleReloadDelayMs: 500,
+    pollIntervalMs: 250,
+    ...clock,
+  });
+  guard.install();
+
+  // First desktop beforeunload shows the "New version available" popup.
+  const first = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", first);
+  assert.equal(first.defaultPrevented, true);
+  assert.equal(body.children.length, 1);
+  assert.equal(guard.hasPendingReload(), true);
+  assert.equal(windowImpl.reloadCount, 0);
+
+  // Second beforeunload immediately within doubleUnloadWindowMs MUST stay blocked
+  // while the update popup is visible (never silently restart after showing popup).
+  clock.advance(500);
+  const second = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", second);
+  assert.equal(second.defaultPrevented, true);
+  assert.equal(second.returnValue, "");
+  assert.equal(body.children.length, 1);
+  assert.equal(windowImpl.reloadCount, 0);
+
+  // A subsequent vite:preloadError request (even with autoReload: true) stays deferred.
+  let preloadRan = 0;
+  const preloadRes = guard.requestReload(() => {
+    preloadRan += 1;
+    return true;
+  }, { reason: "vite:preloadError", autoReload: true });
+  assert.equal(preloadRes.reloaded, false);
+  assert.equal(preloadRes.deferred, true);
+  assert.equal(preloadRan, 0);
+
+  // Advancing idle/poll timers long past idleReloadDelayMs never reloads.
+  clock.advance(60_000);
+  assert.equal(preloadRan, 0);
+  assert.equal(windowImpl.reloadCount, 0);
+  assert.equal(body.children.length, 1);
+
+  // Another beforeunload within doubleUnloadWindowMs is STILL blocked.
+  const third = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", third);
+  assert.equal(third.defaultPrevented, true);
+  assert.equal(windowImpl.reloadCount, 0);
+
+  // Only explicit user click on Reload executes the reload.
+  body.children[0].children[1].children[0].click();
+  assert.equal(preloadRan, 1);
+  assert.equal(body.children.length, 0);
+  guard.uninstall();
+});
+
+test("mo-vavexl: typing in sidebar Search does not claim draft is saved in composer", () => {
+  const { documentImpl, windowImpl, body } = makeFakeDom();
+  const sidebarSearch = makeFakeElement({
+    tagName: "INPUT",
+    value: "my search query",
+    attrs: {
+      type: "search",
+      placeholder: "Search threads...",
+    },
+    closest: (selector) => (selector.includes("sidebar") ? {} : null),
+  });
+  documentImpl.activeElement = sidebarSearch;
+  const baseQueryAll = documentImpl.querySelectorAll.bind(documentImpl);
+  documentImpl.querySelectorAll = (selector) => {
+    if (selector.includes("textarea") || selector.includes("input")) return [sidebarSearch];
+    return baseQueryAll(selector);
+  };
+
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+  });
+  guard.install();
+  documentImpl.dispatch("keydown", { target: sidebarSearch, key: "y" });
+  guard.requestReload(() => true, { reason: "new-version" });
+
+  assert.equal(body.children.length, 1);
+  const msg = body.children[0].children[0].children[1].textContent;
+  assert.equal(msg.includes("Draft saved in composer"), false, `unexpected misleading message: ${msg}`);
+  assert.equal(msg, "Finish what you're typing, then reload when ready.");
+  guard.uninstall();
+});
+
+test("mo-vavexl: non-composer textarea (e.g. Settings Theme JSON editor) does not claim draft saved in composer, while real chat composer does", () => {
+  const themeJsonTextarea = makeFakeElement({
+    tagName: "TEXTAREA",
+    value: '{"primary":"#3b82f6"}',
+    attrs: {
+      "aria-label": "Theme JSON",
+      placeholder: "Paste theme JSON...",
+    },
+  });
+  const { documentImpl: settingsDoc, windowImpl: settingsWin, body: settingsBody } = makeFakeDom({
+    editors: [themeJsonTextarea],
+    activeElement: themeJsonTextarea,
+  });
+  const settingsGuard = createReloadGuard({
+    windowImpl: settingsWin,
+    documentImpl: settingsDoc,
+    isVoiceActive: () => false,
+  });
+  settingsGuard.install();
+  settingsDoc.dispatch("keydown", { target: themeJsonTextarea, key: "}" });
+  settingsGuard.requestReload(() => true, { reason: "new-version" });
+
+  assert.equal(settingsBody.children.length, 1);
+  const settingsMsg = settingsBody.children[0].children[0].children[1].textContent;
+  assert.equal(settingsMsg.includes("Draft saved in composer"), false, `unexpected misleading message for Settings textarea: ${settingsMsg}`);
+  assert.equal(settingsMsg, "Finish what you're typing, then reload when ready.");
+  settingsGuard.uninstall();
+
+  // Real chat composer inside [data-chat-composer-stack="true"] DOES claim "Draft saved in composer."
+  const chatComposerTextarea = makeFakeElement({
+    tagName: "TEXTAREA",
+    value: "Hello from real chat composer",
+    closestMatches: { "data-chat-composer-stack": {} },
+  });
+  const { documentImpl: chatDoc, windowImpl: chatWin, body: chatBody } = makeFakeDom({
+    editors: [chatComposerTextarea],
+    activeElement: chatComposerTextarea,
+  });
+  const chatGuard = createReloadGuard({
+    windowImpl: chatWin,
+    documentImpl: chatDoc,
+    isVoiceActive: () => false,
+  });
+  chatGuard.install();
+  chatGuard.requestReload(() => true, { reason: "new-version" });
+
+  assert.equal(chatBody.children.length, 1);
+  const chatMsg = chatBody.children[0].children[0].children[1].textContent;
+  assert.equal(chatMsg, "Draft saved in composer. Reload when ready.");
+  chatGuard.uninstall();
+});
+
+test("mo-vavexl: dismissing update banner rejects deferred preload promises and resolves Suspense dismiss waiters for error-boundary recovery", async () => {
+  const { documentImpl, windowImpl, body } = makeFakeDom();
+  const dispatchedEvents = [];
+  windowImpl.dispatchEvent = (ev) => {
+    dispatchedEvents.push(ev);
+    return true;
+  };
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+  });
+  guard.install();
+
+  const dismissCallbacks = [];
+  guard.onBannerDismiss((detail) => dismissCallbacks.push(detail));
+
+  guard.requestReload(() => true, { reason: "vite:preloadError", autoReload: false });
+  assert.equal(body.children.length, 1);
+  assert.equal(guard.isDismissed("vite:preloadError"), false);
+
+  const startupErr = new Error("Failed to fetch dynamically imported module: startup.js");
+  const deferredPromise = guard.createDeferredErrorPromise(startupErr, "vite:preloadError");
+  const suspenseWaiter = guard.waitForBannerDismiss("vite:preloadError");
+
+  let settled = false;
+  let caughtErr = null;
+  let suspenseResolved = false;
+  const checkDeferred = deferredPromise.catch((err) => {
+    settled = true;
+    caughtErr = err;
+  });
+  const checkSuspense = suspenseWaiter.then(() => {
+    suspenseResolved = true;
+  });
+
+  // While banner is visible, promises stay pending so no unhandled rejection or premature crash occurs.
+  await Promise.resolve();
+  assert.equal(settled, false);
+  assert.equal(suspenseResolved, false);
+
+  // Clicking dismiss (x) rejects deferred preload promise with the exact original error
+  // and resolves the Suspense waiter so error boundaries can render Reload recovery UI.
+  const dismissBtn = body.children[0].children[1].children[1];
+  dismissBtn.click();
+  await Promise.all([checkDeferred, checkSuspense]);
+
+  assert.equal(guard.isDismissed("vite:preloadError"), true);
+  assert.equal(settled, true);
+  assert.equal(caughtErr, startupErr);
+  assert.equal(suspenseResolved, true);
+  assert.equal(dismissCallbacks.length, 1);
+  assert.equal(dismissCallbacks[0].reason, "vite:preloadError");
+  assert.ok(dispatchedEvents.some((ev) => ev?.type === "t3-reload-guard:dismissed"));
+
+  // Subsequent deferred promises while already dismissed reject immediately.
+  const secondErr = new Error("Failed to fetch dynamically imported module: settings.js");
+  await assert.rejects(
+    guard.createDeferredErrorPromise(secondErr, "vite:preloadError"),
+    (err) => err === secondErr,
+  );
+  // Subsequent waitForBannerDismiss while already dismissed resolves immediately.
+  await guard.waitForBannerDismiss("vite:preloadError");
+
+  guard.uninstall();
+});
+
+test("mo-vavexl R3: Appearance Prompt font preview with data-testid=composer-editor is not treated as a chat composer draft", () => {
+  const fontPreview = makeFakeElement({
+    tagName: "DIV",
+    isContentEditable: true,
+    textContent: "The quick brown fox jumps over the lazy dog",
+    attrs: {
+      "data-testid": "composer-editor",
+      "aria-label": "Prompt font preview",
+      contenteditable: "true",
+    },
+    closestMatches: { "data-testid": {} },
+  });
+  const themeJsonTextarea = makeFakeElement({
+    tagName: "TEXTAREA",
+    value: '{"primary":"#3b82f6"}',
+    attrs: {
+      "aria-label": "Theme JSON",
+    },
+  });
+  const { documentImpl, windowImpl, body } = makeFakeDom({
+    editors: [fontPreview, themeJsonTextarea],
+    activeElement: themeJsonTextarea,
+  });
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+  });
+  guard.install();
+  documentImpl.dispatch("keydown", { target: themeJsonTextarea, key: "}" });
+  guard.requestReload(() => true, { reason: "new-version", version: "v2" });
+
+  assert.equal(body.children.length, 1);
+  const msg = body.children[0].children[0].children[1].textContent;
+  assert.equal(msg, "Finish what you're typing, then reload when ready.");
+  guard.uninstall();
+});
+
+test("mo-vavexl R3: version rollback in checkForNewVersion settles pending deferred preload errors and Suspense waiters", async () => {
+  const { documentImpl, windowImpl, body } = makeFakeDom();
+  let serverVersion = "v2";
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+    initialVersion: "v1",
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({ version: serverVersion }),
+    }),
+  });
+  guard.install();
+
+  // First poll sees v2 -> shows banner with version "v2".
+  const firstPoll = await guard.checkForNewVersion({ force: true });
+  assert.equal(firstPoll.changed, true);
+  assert.equal(body.children.length, 1);
+
+  // While v2 banner is active, a deferred preload error and Suspense waiter are registered.
+  const err = new Error("Failed to fetch dynamically imported module: chunk.js");
+  const deferredPromise = guard.createDeferredErrorPromise(err, "vite:preloadError");
+  const suspenseWaiter = guard.waitForBannerDismiss("tanstack-router-reload");
+
+  let caughtErr = null;
+  let suspenseResolved = false;
+  const checkDeferred = deferredPromise.catch((e) => {
+    caughtErr = e;
+  });
+  const checkSuspense = suspenseWaiter.then(() => {
+    suspenseResolved = true;
+  });
+
+  // Server rolls back to baseline "v1" -> banner is cleared AND deferred waiters settle immediately.
+  serverVersion = "v1";
+  const rollbackPoll = await guard.checkForNewVersion({ force: true });
+  assert.equal(rollbackPoll.cleared, true);
+  assert.equal(body.children.length, 0);
+
+  await Promise.all([checkDeferred, checkSuspense]);
+  assert.equal(caughtErr, err);
+  assert.equal(suspenseResolved, true);
+  guard.uninstall();
+});
+
+test("mo-vavexl R4: discarded deferred preload promises (CSS dependency loop) do not emit unhandledRejection while awaiting callers still receive the error", async () => {
+  const { documentImpl, windowImpl } = makeFakeDom();
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+  });
+  guard.install();
+  guard.requestReload(() => true, { reason: "vite:preloadError", autoReload: false });
+
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const cssErr = new Error("Unable to preload CSS for settings.css");
+    // Fire-and-forget CSS error call (return value discarded).
+    guard.createDeferredErrorPromise(cssErr, "vite:preloadError");
+
+    const jsErr = new Error("Failed to fetch dynamically imported module: settings.js");
+    const awaitedPromise = guard.createDeferredErrorPromise(jsErr, "vite:preloadError");
+    let caught = null;
+    const settled = awaitedPromise.catch((e) => {
+      caught = e;
+    });
+
+    guard.dismissPendingReload();
+    await settled;
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(caught, jsErr);
+    assert.equal(unhandled.length, 0, "discarded deferred CSS promise must not emit unhandledRejection");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    guard.uninstall();
+  }
+});
+
+test("mo-vavexl R4: thread titled 'Preview build' keeps composer protected while untouched Appearance sample text does not activate draft protection", () => {
+  // 1. Thread titled "Preview build" wraps a genuine chat composer.
+  const genuineComposer = makeFakeElement({
+    tagName: "DIV",
+    isContentEditable: true,
+    textContent: "Hello from Preview build thread",
+    attrs: {
+      "data-testid": "composer-editor",
+      "aria-label": "Message input",
+      contenteditable: "true",
+    },
+    closestMatches: {
+      "data-testid": {},
+      'aria-label*="preview"': {},
+    },
+  });
+  assert.equal(isChatComposerElement(genuineComposer), true);
+  const threadDom = makeFakeDom({ editors: [genuineComposer] });
+  assert.equal(hasUnsentChatComposerText(threadDom.documentImpl), true);
+  assert.equal(hasUnsentComposerText(threadDom.documentImpl), true);
+
+  // 2. Untouched Appearance Prompt font preview sample text must NOT activate draft protection.
+  const untouchedPreview = makeFakeElement({
+    tagName: "DIV",
+    isContentEditable: true,
+    textContent: "The quick brown fox jumps over the lazy dog",
+    attrs: {
+      "data-testid": "composer-editor",
+      "aria-label": "Prompt font preview",
+      contenteditable: "true",
+    },
+    closestMatches: { "data-testid": {} },
+  });
+  assert.equal(isChatComposerElement(untouchedPreview), false);
+  const appearanceDom = makeFakeDom({ editors: [untouchedPreview] });
+  assert.equal(hasUnsentChatComposerText(appearanceDom.documentImpl), false);
+  assert.equal(hasUnsentComposerText(appearanceDom.documentImpl), false);
+});
+
+test("mo-vavexl R5: version rollback marks deferred preload errors for silent router retry while manual dismiss does not", async () => {
+  const { documentImpl, windowImpl } = makeFakeDom();
+  let serverVersion = "v1-baseline";
+  const fetchImpl = async () => ({
+    ok: true,
+    json: async () => ({ version: serverVersion }),
+  });
+
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    fetchImpl,
+    enableVersionCheck: true,
+    isVoiceActive: () => false,
+  });
+  guard.install();
+  try {
+    // Establish baseline v1, then observe v2 rollout.
+    await guard.checkForNewVersion({ force: true });
+    serverVersion = "v2-rollout";
+    await guard.checkForNewVersion({ force: true });
+
+    // Trigger vite:preloadError while v2 is active.
+    guard.requestReload(() => true, { reason: "vite:preloadError", autoReload: false });
+    const rollbackErr = new TypeError("error loading dynamically imported module: _chat.settings.js");
+    const deferred = guard.createDeferredErrorPromise(rollbackErr, "vite:preloadError");
+    let caught = null;
+    const settled = deferred.catch((err) => {
+      caught = err;
+    });
+
+    // Server rolls back to v1-baseline -> banner clears and error is marked rollback-cleared.
+    serverVersion = "v1-baseline";
+    const res = await guard.checkForNewVersion({ force: true });
+    assert.equal(res.cleared, true);
+    await settled;
+    assert.equal(caught, rollbackErr);
+    assert.equal(guard.consumeRollbackClearedError(rollbackErr), true, "rollback-cleared error must be consumable once");
+    assert.equal(guard.consumeRollbackClearedError(rollbackErr), false, "second consume must return false to prevent loops");
+
+    // Manual dismiss must NOT mark the error as rollback-cleared.
+    guard.requestReload(() => true, { reason: "vite:preloadError", autoReload: false });
+    const manualErr = new TypeError("error loading dynamically imported module: _chat.other.js");
+    const manualDeferred = guard.createDeferredErrorPromise(manualErr, "vite:preloadError");
+    let manualCaught = null;
+    const manualSettled = manualDeferred.catch((err) => {
+      manualCaught = err;
+    });
+    guard.dismissPendingReload();
+    await manualSettled;
+    assert.equal(manualCaught, manualErr);
+    assert.equal(guard.consumeRollbackClearedError(manualErr), false, "manual dismiss must not mark error as rollback-cleared");
+  } finally {
+    guard.uninstall();
+  }
 });

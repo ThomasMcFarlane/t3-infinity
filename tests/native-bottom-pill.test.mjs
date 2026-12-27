@@ -9424,3 +9424,176 @@ test("mo-eij00q R4: conflicting envs, HTTPS thread links, foreign descendants, a
   );
   hostDelegated.cleanup();
 });
+
+test("mo-c00mpg R2-1: automatic/project scope with thread context fetches unfiltered questions so project:null lineage approvals surface", async () => {
+  const host = makeStatefulReact();
+  const listQuestionsCalls = [];
+  const orchId = "mcp:launch:borderbreak-orch";
+  const childId = "thread:delegated-task:bb-worker";
+  const nullProjectApproval = {
+    id: "moq-broker-appr-1",
+    title: "Allow pod memory raise",
+    status: "open",
+    project: null,
+    approval: {
+      title: "Allow pod memory raise",
+      action: "resource_raise",
+      subject: {
+        thread: childId,
+        lineage: [`hq0:${orchId}`],
+      },
+    },
+  };
+  const unrelatedNullProjectApproval = {
+    id: "moq-other-broker-appr",
+    title: "Unrelated approval",
+    status: "open",
+    project: null,
+    approval: {
+      title: "Unrelated approval",
+      action: "resource_raise",
+      subject: {
+        thread: "thread:delegated-task:other-worker",
+        lineage: ["hq0:mcp:launch:other-orch"],
+      },
+    },
+  };
+  const allServerQuestions = [nullProjectApproval, unrelatedNullProjectApproval];
+
+  const fakeClient = {
+    async listQuestions(params = {}) {
+      listQuestionsCalls.push(params);
+      // Simulate real Momento API behavior: passing a `project` filter drops `project: null` rows!
+      if (params.project) {
+        return allServerQuestions.filter((q) => q.project === params.project);
+      }
+      return allServerQuestions;
+    },
+    async loadPinnedFeedData() {
+      return {
+        project: "PsychoZone/Borderbreak",
+        hasCompleteCounts: true,
+        scopedItems: [],
+        activeTasks: [],
+        waitingTasks: [],
+        treeThreadKeys: [],
+        activeTreeIssueIds: [],
+      };
+    },
+    startLiveUpdates() { return () => {}; },
+  };
+
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: {
+        scope: "project",
+        projectKey: "PsychoZone/Borderbreak",
+        chatKey: `hq0:${orchId}`,
+        threadId: orchId,
+        environmentId: "hq0",
+      },
+      initialExpanded: true,
+      initialTab: "approvals",
+      disableLiveUpdates: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  let tree = render();
+  await new Promise((r) => setTimeout(r, 10));
+  tree = render();
+
+  assert.ok(listQuestionsCalls.length >= 1, "listQuestions must be called");
+  assert.equal(listQuestionsCalls[0].project, null, "project scope with thread context must omit server-side project filter so project:null approvals reach lineage matching");
+
+  const approvalRow = findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-broker-appr-1");
+  assert.ok(approvalRow, "project:null approval matching approval.subject.lineage must surface in automatic/project scope");
+  const unrelatedRow = findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-other-broker-appr");
+  assert.equal(unrelatedRow, null, "unrelated project:null approval must stay filtered out");
+
+  host.cleanup();
+});
+
+test("mo-c00mpg R2-4b: updating thread-chain keys causes subsequent refreshes to use the latest keys", async () => {
+  const host = makeStatefulReact();
+  const pinnedFeedCalls = [];
+  let triggerLiveRefresh = null;
+
+  const fakeClient = {
+    async listQuestionsForThread() { return []; },
+    async listQuestions() { return []; },
+    async loadPinnedFeedData(params) {
+      pinnedFeedCalls.push(params);
+      return {
+        project: "Org/Repo",
+        hasCompleteCounts: true,
+        scopedItems: [],
+        activeTasks: [],
+        waitingTasks: [],
+        treeThreadKeys: [],
+        activeTreeIssueIds: [],
+      };
+    },
+    startLiveUpdates({ onRefresh }) {
+      triggerLiveRefresh = onRefresh;
+      return () => {};
+    },
+  };
+
+  let currentContext = {
+    scope: "thread",
+    projectKey: "Org/Repo",
+    chatKey: "hq0:mcp:launch:root",
+    threadId: "mcp:launch:root",
+    environmentId: "hq0",
+    threadChainKeys: ["hq0:child-1"],
+  };
+
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: currentContext,
+      disableLiveUpdates: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  render();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(pinnedFeedCalls.length, 1);
+  assert.deepEqual(pinnedFeedCalls[0].subtaskThreadKeys, ["hq0:child-1"]);
+
+  // Update context with newly discovered sibling/descendant/ancestor keys
+  currentContext = {
+    ...currentContext,
+    threadChainKeys: ["hq0:child-1", "hq0:child-2"],
+    ancestorThreadKeys: ["hq0:grandparent-0"],
+    siblingThreadKeys: ["hq0:sibling-3"],
+  };
+  render();
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Trigger a live refresh and verify it carries the updated thread-chain keys (not stale ["hq0:child-1"])
+  assert.equal(typeof triggerLiveRefresh, "function");
+  triggerLiveRefresh();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const latestCall = pinnedFeedCalls[pinnedFeedCalls.length - 1];
+  assert.deepEqual(
+    [...latestCall.subtaskThreadKeys].sort(),
+    ["hq0:child-1", "hq0:child-2", "hq0:grandparent-0", "hq0:sibling-3"],
+  );
+
+  host.cleanup();
+});

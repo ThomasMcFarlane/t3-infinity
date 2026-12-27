@@ -831,15 +831,36 @@ export function createSplitWorkspace({
     }, []);
 
     useEffect(() => {
-      if (modalOpen) return;
       const add = ({ detail }) => {
         const key = typeof detail === "string" ? detail : detail?.key;
         const zone = edges.includes(detail?.zone) ? detail.zone : "centre";
         if (!parsePaneKey(key)) return;
-        if (!routeKey || !layout.tree) go(key);
-        else if (findLeaf(layout.tree, key)) activate(key);
-        else place(key, layout.active, zone);
+        if (modalOpen && !detail?.allowFromModal) return;
+        if (!layout.tree || (!routeKey && !modalOpen)) {
+          go(key);
+        } else if (findLeaf(layout.tree, key)) {
+          setLayout((current) => ({ ...current, active: key, tree: selectChat(current.tree, key) }));
+          go(key, !modalOpen);
+        } else {
+          const targetKey = layout.active ?? firstLeaf(layout.tree)?.selected ?? null;
+          if (!targetKey) {
+            go(key);
+            return;
+          }
+          const tree = placeChat(layout.tree, key, targetKey, zone);
+          if (!findLeaf(tree, key)) return;
+          setLayout((current) => ({ ...current, active: key, tree: selectChat(tree, key) }));
+          if (modalOpen || key !== layout.active) go(key, !modalOpen);
+        }
       };
+      window.addEventListener("t3-split-add-chat", add);
+      return () => {
+        window.removeEventListener("t3-split-add-chat", add);
+      };
+    }, [layout, routeKey, modalOpen, navigate]);
+
+    useEffect(() => {
+      if (modalOpen) return;
       const command = ({ detail }) => {
         if (!findLeaf(layout.tree, detail?.key)) return;
         if (detail.action === "close") close(detail.key);
@@ -870,7 +891,6 @@ export function createSplitWorkspace({
         if (target) place(detail.key, target, zone);
       };
       window.addEventListener("t3-split-pointer-drag", pointerDrag);
-      window.addEventListener("t3-split-add-chat", add);
       window.addEventListener("t3-split-pane-command", command);
       let iframeFocusTimer = null;
       const clearIframeFocusTimer = () => {
@@ -910,7 +930,6 @@ export function createSplitWorkspace({
         window.removeEventListener("blur", onWindowBlur);
         window.removeEventListener("focus", onWindowFocus);
         window.removeEventListener("t3-split-pointer-drag", pointerDrag);
-        window.removeEventListener("t3-split-add-chat", add);
         window.removeEventListener("t3-split-pane-command", command);
       };
     }, [layout, routeKey, modalOpen, navigate]);

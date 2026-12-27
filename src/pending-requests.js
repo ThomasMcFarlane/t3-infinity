@@ -17,6 +17,7 @@ const labels = {
   feedback_request: "Feedback request",
   handoff_request: "Move request",
   widget_attention: "Needs input",
+  widget_approval: "Approval",
 };
 
 const internalKinds = new Set(["auth_refresh", "dynamic_tool_call"]);
@@ -575,7 +576,7 @@ export function createTrialPendingAtom(
     const requests = new Map();
     const watched = new Map();
     for (const request of previous) {
-      if (request.kind === "widget_attention") continue;
+      if (request.kind === "widget_attention" || request.kind === "widget_approval") continue;
       const { ref, title, threadKey } = request;
       // A reconnecting environment keeps its last known requests until its data returns.
       if (!connected.has(ref.environmentId)) {
@@ -648,6 +649,7 @@ export function createTrialPendingAtom(
     const previousByThread = Map.groupBy(
       previous.filter((request) => (
         request.kind !== "widget_attention"
+        && request.kind !== "widget_approval"
         && !request.synthetic
         && !String(request.id ?? "").startsWith("shell-pending:")
       )),
@@ -883,7 +885,7 @@ export function createTrialPendingAtom(
       ?? lookupProjectIndex(liveThreadIndex, projectString, fallbackProjectId, extraTokens);
 
     for (const entry of attentionEntries) {
-      if (!entry || entry.state !== "needs_input") continue;
+      if (!entry || (entry.state !== "needs_input" && entry.state !== "needs_approval" && entry.state !== "both")) continue;
       let ref = null;
       if (entry.environmentId && entry.threadId) {
         const candidateRef = { environmentId: entry.environmentId, threadId: entry.threadId };
@@ -994,25 +996,36 @@ export function createTrialPendingAtom(
 
       if (emitTargets.length === 0) continue;
 
+      const emitKinds = entry.state === "both"
+        ? [
+            { id: `widget-attention:${entry.sourceId}`, kind: "widget_attention" },
+            { id: `widget-approval:${entry.sourceId}`, kind: "widget_approval" },
+          ]
+        : entry.state === "needs_approval"
+          ? [{ id: `widget-approval:${entry.sourceId}`, kind: "widget_approval" }]
+          : [{ id: `widget-attention:${entry.sourceId}`, kind: "widget_attention" }];
+
       for (const target of emitTargets) {
         const title = target.shell.title ?? metadataMap.get(target.key)?.title ?? target.ref.threadId;
-        const scoped = scopedRequest({
-          id: `widget-attention:${entry.sourceId}`,
-          kind: "widget_attention",
-          label: entry.label ?? null,
-          count: entry.count ?? 1,
-          createdAt: entry.updatedAt || 0,
-        }, target.ref, title);
-        const existing = requests.get(scoped.key);
-        if (existing && existing.kind === "widget_attention") {
-          requests.set(scoped.key, {
-            ...existing,
-            count: (existing.count ?? 1) + (scoped.count ?? 1),
-            createdAt: Math.max(existing.createdAt || 0, scoped.createdAt || 0),
-            label: existing.label ?? scoped.label,
-          });
-        } else {
-          requests.set(scoped.key, scoped);
+        for (const emit of emitKinds) {
+          const scoped = scopedRequest({
+            id: emit.id,
+            kind: emit.kind,
+            label: entry.label ?? null,
+            count: entry.count ?? 1,
+            createdAt: entry.updatedAt || 0,
+          }, target.ref, title);
+          const existing = requests.get(scoped.key);
+          if (existing && existing.kind === scoped.kind) {
+            requests.set(scoped.key, {
+              ...existing,
+              count: (existing.count ?? 1) + (scoped.count ?? 1),
+              createdAt: Math.max(existing.createdAt || 0, scoped.createdAt || 0),
+              label: existing.label ?? scoped.label,
+            });
+          } else {
+            requests.set(scoped.key, scoped);
+          }
         }
       }
     }
@@ -1105,7 +1118,7 @@ function entryMatches(entry, request) {
 
 export function revealTrialTimelineRequest(React, request, threadKey, rows, hasFallback, listRef, viewportRef, toggleGroup) {
   const revealed = React.useRef(null);
-  const index = request && request.kind !== "question" && request.kind !== "widget_attention" ? rows.findIndex(row =>
+  const index = request && request.kind !== "question" && request.kind !== "widget_attention" && request.kind !== "widget_approval" ? rows.findIndex(row =>
     row.projectedItem?.item.id === request.id ||
     (row.kind === "work" && row.groupedEntries.some(entry => entryMatches(entry, request))) ||
     (row.kind === "work-live" && entryMatches(row.entry, request))) : -1;
@@ -1115,7 +1128,7 @@ export function revealTrialTimelineRequest(React, request, threadKey, rows, hasF
         row.groupedEntries.some(entry => entryMatches(entry, request)))
     : undefined;
   React.useEffect(() => {
-    if (!request || request.kind === "widget_attention" || revealed.current === request || (index < 0 && !hasFallback && !group)) return;
+    if (!request || request.kind === "widget_attention" || request.kind === "widget_approval" || revealed.current === request || (index < 0 && !hasFallback && !group)) return;
     if (group) {
       if (typeof toggleGroup === "function") toggleGroup(group.groupId, group.id);
       return;
@@ -1191,13 +1204,14 @@ export function hasOpenPendingQuestion(refOrKey) {
 }
 
 function requestSummary(requests) {
-  if (requests.length === 1 && requests[0].kind === "widget_attention") {
+  if (requests.length === 1 && (requests[0].kind === "widget_attention" || requests[0].kind === "widget_approval")) {
     const req = requests[0];
+    const defaultLabel = labels[req.kind] ?? labels.widget_attention;
     if (req.label) return req.label;
-    return req.count > 1 ? `${labels.widget_attention} (${req.count})` : labels.widget_attention;
+    return req.count > 1 ? `${defaultLabel} (${req.count})` : defaultLabel;
   }
   const kinds = [...new Set(requests.map((request) =>
-    (request.kind === "widget_attention" && request.label)
+    ((request.kind === "widget_attention" || request.kind === "widget_approval") && request.label)
       ? request.label
       : (labels[request.kind] ?? "Input request")))];
   return requests.length > 1 ? `${requests.length} requests` : kinds[0];
