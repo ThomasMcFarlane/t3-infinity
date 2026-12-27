@@ -16745,6 +16745,89 @@ test("mo-xhe8u7 R6-1 (v2Env): t3-thread://v2/hq0, host_context, thread_key, and 
   }
 });
 
+test("mo-xhe8u7 R7: hq0 approval never inherits hq1 parent project from lineage with matching bare thread ID", () => {
+  const sharedId = "shared-r7-parent";
+  const contextOnlyHq1 = {
+    scope: "inbox",
+    environmentId: "hq1",
+    projectKey: "DynacomSolutions/hq1-parent-proj",
+    projectName: "HQ1 Parent Project",
+    threadTitles: {
+      [`hq1:${sharedId}`]: "HQ1 Parent Title",
+      [sharedId]: "HQ1 Parent Title",
+    },
+    threadProjectMeta: new Map([
+      [`hq1:${sharedId}`, { projectKey: "DynacomSolutions/hq1-parent-proj", projectName: "HQ1 Parent Project" }],
+      [sharedId, { projectKey: "DynacomSolutions/hq1-parent-proj", projectName: "HQ1 Parent Project" }],
+    ]),
+  };
+
+  const cases = [
+    {
+      name: "v2Parent",
+      question: {
+        id: "q-r7-v2-parent",
+        title: "Approve hq0 leaf with v2 hq1 parent",
+        environment_id: "hq0",
+        thread_key: "hq0:leaf-thread-1",
+        approval: {
+          action: "deploy",
+          title: "Approve hq0 leaf",
+          subject: {
+            thread_id: "hq0:leaf-thread-1",
+            lineage_entries: [
+              { id: `t3-thread://v2/hq1/${sharedId}`, title: "HQ1 Parent Title" },
+              { id: "hq0:leaf-thread-1", title: "HQ0 Leaf" },
+            ],
+          },
+        },
+      },
+    },
+    {
+      name: "v2Leaf",
+      question: {
+        id: "q-r7-v2-leaf",
+        title: "Approve v2 hq0 leaf with hq1 parent",
+        thread_link: "t3-thread://v2/hq0/leaf-thread-2",
+        approval: {
+          action: "deploy",
+          title: "Approve v2 hq0 leaf",
+          subject: {
+            thread_id: "leaf-thread-2",
+            lineage_entries: [
+              { id: sharedId, link: `t3-thread://v2/hq1/${sharedId}` },
+              { id: "t3-thread://v2/hq0/leaf-thread-2" },
+            ],
+          },
+        },
+      },
+    },
+    {
+      name: "distinctEnvParent",
+      question: {
+        id: "q-r7-distinct-env-parent",
+        title: "Approve hq0 task with explicit hq1 parent",
+        environment_id: "hq0",
+        approval: {
+          action: "deploy",
+          title: "Approve hq0 task",
+          subject: {
+            thread_id: sharedId,
+            lineage: [sharedId],
+            lineage_links: { [sharedId]: `t3-thread://v2/hq1/${sharedId}` },
+          },
+        },
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    const meta = resolveApprovalMetadata(tc.question, contextOnlyHq1);
+    assert.equal(meta.project, null, `${tc.name}: hq0 approval must not inherit hq1 parent project`);
+    assert.equal(meta.thread?.target?.environmentId, "hq0", `${tc.name}: navigation must still target hq0`);
+  }
+});
+
 test("mo-xhe8u7 R6-2 (extra): explicit hq0 env and relative lineage links never open hq1 when only hq1 bare ID is loaded", () => {
   const sharedId = "shared-r6-nav";
   const qHq0Nav = {

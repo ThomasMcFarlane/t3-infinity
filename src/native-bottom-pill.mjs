@@ -4151,7 +4151,7 @@ export function resolveApprovalMetadata(question, context = {}) {
 
   const lookupThreadProjectMeta = (id, fallbackEnvId = null) => {
     if (!id || !threadProjectMeta) return null;
-    const identity = parseCanonicalThreadIdentity(id);
+    const identity = parseThreadRefIdentity(id);
     const requiredEnvId = identity?.envId ?? (typeof fallbackEnvId === "string" && fallbackEnvId.trim() ? fallbackEnvId.trim() : null);
     if (requiredEnvId) {
       const scopedCandidates = [];
@@ -4192,7 +4192,8 @@ export function resolveApprovalMetadata(question, context = {}) {
 
   let threadProjMeta = lookupThreadProjectMeta(rawThreadId, approvalExplicitEnvId);
   if (!threadProjMeta) {
-    for (const entry of rawLineageEntries) {
+    for (let idx = 0; idx < rawLineageEntries.length; idx += 1) {
+      const entry = rawLineageEntries[idx];
       const entryId = typeof entry === "string"
         ? entry.trim()
         : (entry && typeof entry === "object"
@@ -4202,19 +4203,24 @@ export function resolveApprovalMetadata(question, context = {}) {
             || (typeof entry.chat_key === "string" && entry.chat_key.trim())
             || null)
           : null);
-      const entryHref = entry && typeof entry === "object"
+      const entryHref = (entry && typeof entry === "object"
         ? [entry.link, entry.thread_link, entry.href, entry.url]
           .find((v) => typeof v === "string" && v.trim())
           ?.trim() ?? null
-        : null;
-      const entryEnvId = parseThreadRefIdentity(entryId)?.envId
+        : null)
+        ?? (entryId ? resolveLineageLookupValue(lineageLinksMap, entryId, idx) : null);
+      const entryExplicitEnvId = parseThreadRefIdentity(entryId)?.envId
         ?? parseThreadRefIdentity(entryHref)?.envId
         ?? (entry && typeof entry === "object"
           ? [entry.environment_id, entry.environmentId]
             .find((v) => typeof v === "string" && v.trim())
             ?.trim() ?? null
           : null)
-        ?? approvalExplicitEnvId;
+        ?? null;
+      if (approvalExplicitEnvId && entryExplicitEnvId && entryExplicitEnvId !== approvalExplicitEnvId) {
+        continue;
+      }
+      const entryEnvId = entryExplicitEnvId ?? approvalExplicitEnvId;
       const hit = lookupThreadProjectMeta(entryId, entryEnvId);
       if (hit) {
         threadProjMeta = hit;
