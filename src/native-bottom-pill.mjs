@@ -2544,11 +2544,11 @@ export function NativeBottomPill({
     mediaLoadStateRef.current.clear();
   }, []);
 
-  const resolveRenderableMediaSrc = useCallback((rawUrl, { allowDataImage = false } = {}) => {
+  const resolveRenderableMediaSrc = useCallback((rawUrl, { kind = "image", allowDataImage = false } = {}) => {
     const safe = sanitizeMediaUrl(rawUrl, { allowedOrigin: momentoOrigin, allowDataImage });
     if (!safe) return null;
     if (safe.toLowerCase().startsWith("data:")) return safe;
-    return mediaObjectUrls[safe] ?? null;
+    return mediaObjectUrls[`${kind}:${safe}`] ?? null;
   }, [momentoOrigin, mediaObjectUrls]);
 
   // Register with hostApprovalsStore so T3's native approval drawer knows this
@@ -3034,17 +3034,26 @@ export function NativeBottomPill({
     }
   }, [isDegradedOnly, expanded]);
 
+  const effectiveTab = selectDefaultPillTab({
+    currentTab: activeTab,
+    approvalCount,
+    questionCount,
+    activeCount,
+    waitingCount,
+  });
+
   const activeMediaQuestion = useMemoHook(() => {
-    if (!effectiveExpanded) return null;
+    if (!effectiveExpanded || effectiveTab !== "input") return null;
     if (expandedInputId) {
       return regularQuestions.find((q) => q?.id === expandedInputId) ?? null;
     }
     return regularQuestions.length === 1 ? regularQuestions[0] : null;
-  }, [effectiveExpanded, expandedInputId, regularQuestions]);
+  }, [effectiveExpanded, effectiveTab, expandedInputId, regularQuestions]);
 
   // Fetch authenticated Momento attachment URLs ONLY for the expanded question's
-  // active prompt (skip all fetches while collapsed), using one AbortController per URL
-  // so arriving questions never cancel still-wanted fetches.
+  // active prompt while on the input tab (skip all fetches while collapsed or on
+  // another tab), using one AbortController per kind:url key so arriving questions
+  // never cancel still-wanted fetches.
   const activeMediaEntriesKey = useMemoHook(() => {
     if (!activeMediaQuestion) return "";
     const qPrompts = Array.isArray(activeMediaQuestion.prompts) ? activeMediaQuestion.prompts : EMPTY_LIST;
@@ -3052,17 +3061,17 @@ export function NativeBottomPill({
     const rawStep = stepIndexByQuestionId[activeMediaQuestion.id] ?? 0;
     const stepIndex = Math.max(0, Math.min(qPrompts.length - 1, rawStep));
     const entries = collectAuthorizedMediaEntries(activeMediaQuestion, momentoOrigin, { promptIndex: stepIndex });
-    return entries.map((e) => `${e.kind}\t${e.url}`).sort().join("\n");
+    return entries.map((e) => `${e.kind}:${e.url}`).sort().join("\n");
   }, [activeMediaQuestion, stepIndexByQuestionId, momentoOrigin]);
 
   useEffect(() => {
     const desiredEntries = activeMediaEntriesKey
-      ? activeMediaEntriesKey.split("\n").filter(Boolean).map((line) => {
-        const sep = line.indexOf("\t");
-        return { kind: line.slice(0, sep), url: line.slice(sep + 1) };
+      ? activeMediaEntriesKey.split("\n").filter(Boolean).map((key) => {
+        const sep = key.indexOf(":");
+        return { key, kind: key.slice(0, sep), url: key.slice(sep + 1) };
       })
       : [];
-    const desiredSet = new Set(desiredEntries.map((e) => e.url));
+    const desiredSet = new Set(desiredEntries.map((e) => e.key));
     const revoker = typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function"
       ? (u) => URL.revokeObjectURL(u)
       : null;
@@ -3070,22 +3079,22 @@ export function NativeBottomPill({
       ? (b) => URL.createObjectURL(b)
       : null;
 
-    // Abort and delete in-flight controllers ONLY for URLs no longer wanted.
-    for (const [keyUrl, token] of [...mediaAbortByUrlRef.current.entries()]) {
-      if (!desiredSet.has(keyUrl)) {
+    // Abort and delete in-flight controllers ONLY for kind:url keys no longer wanted.
+    for (const [entryKey, token] of [...mediaAbortByUrlRef.current.entries()]) {
+      if (!desiredSet.has(entryKey)) {
         try { token?.controller?.abort?.(); } catch { /* ignore */ }
-        mediaAbortByUrlRef.current.delete(keyUrl);
+        mediaAbortByUrlRef.current.delete(entryKey);
       }
     }
 
     // Revoke any object URLs no longer referenced by the active prompt.
     let revokedAny = false;
-    for (const [keyUrl, objUrl] of [...mediaObjectUrlsRef.current.entries()]) {
-      if (!desiredSet.has(keyUrl)) {
+    for (const [entryKey, objUrl] of [...mediaObjectUrlsRef.current.entries()]) {
+      if (!desiredSet.has(entryKey)) {
         if (revoker) {
           try { revoker(objUrl); } catch { /* ignore */ }
         }
-        mediaObjectUrlsRef.current.delete(keyUrl);
+        mediaObjectUrlsRef.current.delete(entryKey);
         revokedAny = true;
       }
     }
@@ -3093,11 +3102,11 @@ export function NativeBottomPill({
       setMediaObjectUrls(Object.fromEntries(mediaObjectUrlsRef.current.entries()));
     }
 
-    // Prune load states for URLs no longer wanted.
+    // Prune load states for kind:url keys no longer wanted.
     let prunedState = false;
-    for (const keyUrl of [...mediaLoadStateRef.current.keys()]) {
-      if (!desiredSet.has(keyUrl)) {
-        mediaLoadStateRef.current.delete(keyUrl);
+    for (const entryKey of [...mediaLoadStateRef.current.keys()]) {
+      if (!desiredSet.has(entryKey)) {
+        mediaLoadStateRef.current.delete(entryKey);
         prunedState = true;
       }
     }
@@ -3110,29 +3119,29 @@ export function NativeBottomPill({
     }
 
     let startedAny = false;
-    for (const { url: safeUrl, kind } of desiredEntries) {
+    for (const { key: entryKey, url: safeUrl, kind } of desiredEntries) {
       if (
-        mediaObjectUrlsRef.current.has(safeUrl)
-        || mediaAbortByUrlRef.current.has(safeUrl)
-        || mediaLoadStateRef.current.get(safeUrl) === "error"
+        mediaObjectUrlsRef.current.has(entryKey)
+        || mediaAbortByUrlRef.current.has(entryKey)
+        || mediaLoadStateRef.current.get(entryKey) === "error"
       ) {
         continue;
       }
       const controller = typeof AbortController === "function" ? new AbortController() : null;
       const entryToken = { controller };
-      mediaAbortByUrlRef.current.set(safeUrl, entryToken);
-      mediaLoadStateRef.current.set(safeUrl, "loading");
+      mediaAbortByUrlRef.current.set(entryKey, entryToken);
+      mediaLoadStateRef.current.set(entryKey, "loading");
       startedAny = true;
 
       void client.fetchAttachmentBlob(safeUrl, { kind, signal: controller?.signal })
         .then((blob) => {
-          if (mediaAbortByUrlRef.current.get(safeUrl) !== entryToken || controller?.signal?.aborted) {
+          if (mediaAbortByUrlRef.current.get(entryKey) !== entryToken || controller?.signal?.aborted) {
             return;
           }
-          if (!blob || !mediaObjectUrlsRef.current || mediaObjectUrlsRef.current.has(safeUrl)) {
+          if (!blob || !mediaObjectUrlsRef.current || mediaObjectUrlsRef.current.has(entryKey)) {
             if (!blob) {
-              mediaLoadStateRef.current.set(safeUrl, "error");
-              setMediaLoadState((prev) => ({ ...prev, [safeUrl]: "error" }));
+              mediaLoadStateRef.current.set(entryKey, "error");
+              setMediaLoadState((prev) => ({ ...prev, [entryKey]: "error" }));
             }
             return;
           }
@@ -3143,25 +3152,25 @@ export function NativeBottomPill({
             objUrl = null;
           }
           if (!objUrl) {
-            mediaLoadStateRef.current.set(safeUrl, "error");
-            setMediaLoadState((prev) => ({ ...prev, [safeUrl]: "error" }));
+            mediaLoadStateRef.current.set(entryKey, "error");
+            setMediaLoadState((prev) => ({ ...prev, [entryKey]: "error" }));
             return;
           }
-          mediaObjectUrlsRef.current.set(safeUrl, objUrl);
-          mediaLoadStateRef.current.set(safeUrl, "ready");
-          setMediaObjectUrls((prev) => ({ ...prev, [safeUrl]: objUrl }));
-          setMediaLoadState((prev) => ({ ...prev, [safeUrl]: "ready" }));
+          mediaObjectUrlsRef.current.set(entryKey, objUrl);
+          mediaLoadStateRef.current.set(entryKey, "ready");
+          setMediaObjectUrls((prev) => ({ ...prev, [entryKey]: objUrl }));
+          setMediaLoadState((prev) => ({ ...prev, [entryKey]: "ready" }));
         })
         .catch(() => {
-          if (mediaAbortByUrlRef.current.get(safeUrl) !== entryToken || controller?.signal?.aborted) {
+          if (mediaAbortByUrlRef.current.get(entryKey) !== entryToken || controller?.signal?.aborted) {
             return;
           }
-          mediaLoadStateRef.current.set(safeUrl, "error");
-          setMediaLoadState((prev) => ({ ...prev, [safeUrl]: "error" }));
+          mediaLoadStateRef.current.set(entryKey, "error");
+          setMediaLoadState((prev) => ({ ...prev, [entryKey]: "error" }));
         })
         .finally(() => {
-          if (mediaAbortByUrlRef.current.get(safeUrl) === entryToken) {
-            mediaAbortByUrlRef.current.delete(safeUrl);
+          if (mediaAbortByUrlRef.current.get(entryKey) === entryToken) {
+            mediaAbortByUrlRef.current.delete(entryKey);
           }
         });
     }
@@ -3174,14 +3183,6 @@ export function NativeBottomPill({
   useEffect(() => {
     onVisibilityChange?.(widgetId, isVisible, chatKey);
   }, [onVisibilityChange, widgetId, isVisible, chatKey]);
-
-  const effectiveTab = selectDefaultPillTab({
-    currentTab: activeTab,
-    approvalCount,
-    questionCount,
-    activeCount,
-    waitingCount,
-  });
 
   // Live 1s clock for active elapsed seconds and approval expiry countdowns.
   const needsLiveTick = isVisible
@@ -4257,9 +4258,9 @@ export function NativeBottomPill({
                                 renderedCount += 1;
                                 const safeRaw = sanitizeMediaUrl(item.url, { allowedOrigin: momentoOrigin, allowDataImage: true });
                                 if (!safeRaw) continue;
-                                const src = resolveRenderableMediaSrc(item.url, { allowDataImage: true });
+                                const src = resolveRenderableMediaSrc(item.url, { kind: "image", allowDataImage: true });
                                 if (!src) {
-                                  const state = mediaLoadState[safeRaw] === "error" ? "error" : "loading";
+                                  const state = mediaLoadState[`image:${safeRaw}`] === "error" ? "error" : "loading";
                                   const label = state === "error" ? "Image unavailable" : "Loading image…";
                                   mediaNodes.push(jsx("figure", {
                                     className: "ast-qmedia-item",
@@ -4305,9 +4306,9 @@ export function NativeBottomPill({
                                 renderedCount += 1;
                                 const safeRaw = sanitizeMediaUrl(item.url, { allowedOrigin: momentoOrigin, allowDataImage: false });
                                 if (!safeRaw) continue;
-                                const src = resolveRenderableMediaSrc(item.url, { allowDataImage: false });
+                                const src = resolveRenderableMediaSrc(item.url, { kind: "video", allowDataImage: false });
                                 if (!src) {
-                                  const state = mediaLoadState[safeRaw] === "error" ? "error" : "loading";
+                                  const state = mediaLoadState[`video:${safeRaw}`] === "error" ? "error" : "loading";
                                   const label = state === "error" ? "Video unavailable" : "Loading video…";
                                   mediaNodes.push(jsx("figure", {
                                     className: "ast-qmedia-item",
@@ -4327,7 +4328,7 @@ export function NativeBottomPill({
                                   continue;
                                 }
                                 const poster = item.poster_url
-                                  ? resolveRenderableMediaSrc(item.poster_url, { allowDataImage: true })
+                                  ? resolveRenderableMediaSrc(item.poster_url, { kind: "image", allowDataImage: true })
                                   : null;
                                 mediaNodes.push(jsx("figure", {
                                   className: "ast-qmedia-item",
@@ -4375,16 +4376,16 @@ export function NativeBottomPill({
                                 ? sanitizeMediaUrl(preview.video_url, { allowedOrigin: momentoOrigin, allowDataImage: false })
                                 : null;
                               const previewVideoSrc = previewVideoSafe
-                                ? resolveRenderableMediaSrc(preview.video_url, { allowDataImage: false })
+                                ? resolveRenderableMediaSrc(preview.video_url, { kind: "video", allowDataImage: false })
                                 : null;
                               const previewPosterSrc = preview?.poster_url
-                                ? resolveRenderableMediaSrc(preview.poster_url, { allowDataImage: true })
+                                ? resolveRenderableMediaSrc(preview.poster_url, { kind: "image", allowDataImage: true })
                                 : null;
                               const previewImageSafe = !preview?.video_url && preview?.image_url
                                 ? sanitizeMediaUrl(preview.image_url, { allowedOrigin: momentoOrigin, allowDataImage: true })
                                 : null;
                               const previewImageSrc = previewImageSafe
-                                ? resolveRenderableMediaSrc(preview.image_url, { allowDataImage: true })
+                                ? resolveRenderableMediaSrc(preview.image_url, { kind: "image", allowDataImage: true })
                                 : null;
                               const previewCaption = typeof preview?.caption === "string" && preview.caption.trim()
                                 ? preview.caption.trim()
@@ -4458,7 +4459,7 @@ export function NativeBottomPill({
                                     ],
                                   }, "prev")
                                   : (() => {
-                                    const state = mediaLoadState[previewVideoSafe] === "error" ? "error" : "loading";
+                                    const state = mediaLoadState[`video:${previewVideoSafe}`] === "error" ? "error" : "loading";
                                     const label = state === "error" ? "Video unavailable" : "Loading video…";
                                     return jsx("div", {
                                       className: "ast-qopt-preview",
@@ -4495,7 +4496,7 @@ export function NativeBottomPill({
                                       ],
                                     }, "prev")
                                     : (() => {
-                                      const state = mediaLoadState[previewImageSafe] === "error" ? "error" : "loading";
+                                      const state = mediaLoadState[`image:${previewImageSafe}`] === "error" ? "error" : "loading";
                                       const label = state === "error" ? "Image unavailable" : "Loading image…";
                                       return jsx("div", {
                                         className: "ast-qopt-preview",

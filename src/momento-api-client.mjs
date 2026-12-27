@@ -849,8 +849,9 @@ export function collectAuthorizedMediaEntries(question, allowedOrigin = null, { 
     if (!emit) return;
     const safe = sanitizeMediaUrl(raw, { allowedOrigin, allowDataImage });
     if (!safe || safe.toLowerCase().startsWith("data:")) return;
-    if (seen.has(safe)) return;
-    seen.add(safe);
+    const key = `${kind}:${safe}`;
+    if (seen.has(key)) return;
+    seen.add(key);
     entries.push({ url: safe, kind });
   };
 

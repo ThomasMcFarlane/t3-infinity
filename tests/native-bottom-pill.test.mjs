@@ -10,6 +10,7 @@ import {
   MAX_QUESTION_MEDIA_ITEMS,
   buildApprovalAnswerBody,
   buildStructuredAnswers,
+  collectAuthorizedMediaEntries,
   collectAuthorizedMediaUrls,
   computeTaskDurationMs,
   createMomentoApiClient,
@@ -4525,6 +4526,266 @@ test("NativeBottomPill keeps in-flight media fetch alive when a second question 
     assert.equal(created.length, 1);
 
     host.cleanup();
+  } finally {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  }
+});
+
+test("NativeBottomPill skips question media fetches when expanded on a non-input tab (mo-uecpqq)", async () => {
+  const origin = "https://momento.example";
+  const imgAtt = "/api/v1/projects/org/repo/attachments/hidden-tab-img";
+  const chatKey = "hq0:t-hidden-tab";
+  const question = {
+    id: "moq-hidden-tab-1",
+    title: "Open question behind Active tab",
+    status: "open",
+    thread_key: chatKey,
+    prompts: [{
+      id: "p1",
+      prompt: "Check image",
+      media: [{ kind: "image", url: imgAtt, alt: "Hidden shot" }],
+    }],
+  };
+  const activeIssue = {
+    id: "mo-active-1",
+    title: "Running worker",
+    status: "in_progress",
+    thread_key: chatKey,
+  };
+
+  let fetchCount = 0;
+  let aborted = false;
+  const fakeClient = {
+    origin,
+    fetchAttachmentBlob(_url, { signal }) {
+      fetchCount += 1;
+      signal?.addEventListener?.("abort", () => { aborted = true; });
+      return new Promise(() => {});
+    },
+    async loadPinnedFeedData() { return { questions: [], issues: [], projects: [] }; },
+    startLiveUpdates() { return () => {}; },
+  };
+
+  const host = makeStatefulReact();
+  const renderPill = (initialTab) => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: origin,
+      apiClient: fakeClient,
+      widgetId: "native-pill-hidden-tab-test",
+      context: { chatKey, threadId: "t-hidden-tab", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab,
+      initialQuestions: [question],
+      initialIssues: [activeIssue],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  // Opening on Active/Running ("own") tab with an open question must trigger zero attachment fetches.
+  const ownTree = renderPill("own");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchCount, 0);
+
+  // Switching to Input tab starts the fetch; switching back to Active ("own") aborts it.
+  const inputTabBtn = findOne(ownTree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+  assert.ok(inputTabBtn, "input tab button should render");
+  inputTabBtn.props.onClick?.();
+  const inputTree = renderPill("own");
+  const activeTabBtn = findOne(inputTree, (n) => n.props?.["data-t3-pill-tab"] === "own");
+  assert.ok(activeTabBtn, "active tab button should render");
+  assert.equal(fetchCount, 1);
+  assert.equal(aborted, false);
+
+  activeTabBtn.props.onClick?.();
+  renderPill("own");
+  assert.equal(aborted, true, "switching away from input tab must abort in-flight media fetch");
+  host.cleanup();
+});
+
+test("NativeBottomPill keys media cache by kind:url across same prompt and question transitions (mo-uecpqq)", async () => {
+  const origin = "https://momento.example";
+  const sharedAtt = "/api/v1/projects/org/repo/attachments/shared-png";
+  const fullUrl = `${origin}${sharedAtt}`;
+  const chatKey = "hq0:t-kind-key";
+
+  // collectAuthorizedMediaEntries must emit distinct entries for image and video of the same URL.
+  const entries = collectAuthorizedMediaEntries({
+    prompts: [{
+      id: "p1",
+      media: [
+        { kind: "image", url: sharedAtt, alt: "As image" },
+        { kind: "video", url: sharedAtt, alt: "As video" },
+      ],
+    }],
+  }, origin);
+  assert.deepEqual(entries, [
+    { url: sharedAtt, kind: "image" },
+    { url: sharedAtt, kind: "video" },
+  ]);
+
+  const created = [];
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = () => {
+    const u = `blob:kind/${created.length + 1}`;
+    created.push(u);
+    return u;
+  };
+  URL.revokeObjectURL = () => {};
+
+  try {
+    const fetchCalls = [];
+    const client = createMomentoApiClient({
+      origin,
+      fetchImpl: async (url) => {
+        const urlStr = String(url);
+        if (urlStr.includes("/api/v1/auth/tailscale-widget-token")) {
+          return new Response(JSON.stringify({ token: "test-tok", expires_in: 3600 }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        fetchCalls.push(urlStr);
+        return new Response(new Uint8Array([137, 80, 78, 71]), {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        });
+      },
+    });
+
+    // Case 1: Same prompt references the same PNG attachment as both image and video.
+    const samePromptQuestion = {
+      id: "moq-kind-same",
+      title: "Same prompt dual kind",
+      status: "open",
+      thread_key: chatKey,
+      prompts: [{
+        id: "p-dual",
+        prompt: "Compare image and video",
+        media: [
+          { kind: "image", url: sharedAtt, alt: "Valid PNG", caption: "Image cap" },
+          { kind: "video", url: sharedAtt, alt: "Wrong MIME video", caption: "Video cap" },
+        ],
+      }],
+    };
+
+    const host1 = makeStatefulReact();
+    const renderSame = () => {
+      host1.reset();
+      const out = NativeBottomPill({
+        React: host1.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: client,
+        widgetId: "native-pill-kind-same",
+        context: { chatKey, threadId: "t-kind-key", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+        initialQuestions: [samePromptQuestion],
+        disableLiveUpdates: true,
+      });
+      host1.flush();
+      return out;
+    };
+
+    renderSame();
+    await new Promise((r) => setTimeout(r, 25));
+    const tree1 = renderSame();
+
+    assert.equal(fetchCalls.length, 2, "image and video must be fetched independently");
+    const img1 = findOne(tree1, (n) => n.type === "img" && n.props?.className === "ast-qmedia-img");
+    assert.ok(img1, "image entry should render as <img>");
+    assert.equal(img1.props.alt, "Valid PNG");
+    const vid1 = findOne(tree1, (n) => n.type === "video" && n.props?.className === "ast-qmedia-video");
+    assert.equal(vid1, null, "video entry must not reuse cached PNG blob");
+    const errFig1 = findOne(
+      tree1,
+      (n) => n.props?.["data-t3-pill-media-kind"] === "video" && n.props?.["data-t3-pill-media-state"] === "error",
+    );
+    assert.ok(errFig1, "video entry should render error placeholder");
+    const errPh1 = findOne(errFig1, (n) => n.props?.className === "ast-qmedia-placeholder");
+    assert.match(String(errPh1?.props?.children ?? ""), /Video unavailable — Wrong MIME video/);
+    const errCap1 = findOne(errFig1, (n) => n.type === "figcaption");
+    assert.equal(errCap1?.props?.children, "Video cap");
+    assert.equal(created.length, 1);
+    host1.cleanup();
+
+    // Case 2: First prompt requests URL as image, next prompt requests same URL as video.
+    fetchCalls.length = 0;
+    const seqQuestion = {
+      id: "moq-kind-seq",
+      title: "Image then video",
+      status: "open",
+      thread_key: chatKey,
+      prompts: [
+        {
+          id: "p1",
+          prompt: "Image prompt",
+          required: false,
+          options: [{ id: "o1", label: "Continue" }],
+          media: [{ kind: "image", url: sharedAtt, alt: "First PNG", caption: "First cap" }],
+        },
+        {
+          id: "p2",
+          prompt: "Video prompt",
+          required: false,
+          media: [{ kind: "video", url: sharedAtt, alt: "Second video", caption: "Second cap" }],
+        },
+      ],
+    };
+
+    const host2 = makeStatefulReact();
+    const renderSeq = () => {
+      host2.reset();
+      const out = NativeBottomPill({
+        React: host2.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: client,
+        widgetId: "native-pill-kind-seq",
+        context: { chatKey, threadId: "t-kind-key", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+        initialQuestions: [seqQuestion],
+        disableLiveUpdates: true,
+      });
+      host2.flush();
+      return out;
+    };
+
+    renderSeq();
+    await new Promise((r) => setTimeout(r, 25));
+    const treeImg = renderSeq();
+    assert.ok(findOne(treeImg, (n) => n.type === "img" && n.props?.className === "ast-qmedia-img"));
+
+    const optBtn = findOne(treeImg, (n) => n.props?.["data-t3-pill-option-id"] === "o1");
+    if (optBtn) optBtn.props.onClick?.();
+    const treeReady = renderSeq();
+    const nextBtn = findOne(treeReady, (n) => n.type === "button" && n.props?.children === "Next");
+    assert.ok(nextBtn, "Next button should render for multi-prompt question");
+    nextBtn.props.onClick?.();
+
+    renderSeq();
+    await new Promise((r) => setTimeout(r, 25));
+    const treeVid = renderSeq();
+    assert.equal(fetchCalls.length, 2, "transition from image to video must refetch with video kind check");
+    assert.equal(findOne(treeVid, (n) => n.type === "video" && n.props?.className === "ast-qmedia-video"), null);
+    const errFig2 = findOne(
+      treeVid,
+      (n) => n.props?.["data-t3-pill-media-kind"] === "video" && n.props?.["data-t3-pill-media-state"] === "error",
+    );
+    assert.ok(errFig2, "second prompt video entry should render error placeholder");
+    const errPh2 = findOne(errFig2, (n) => n.props?.className === "ast-qmedia-placeholder");
+    assert.match(String(errPh2?.props?.children ?? ""), /Video unavailable — Second video/);
+    const errCap2 = findOne(errFig2, (n) => n.type === "figcaption");
+    assert.equal(errCap2?.props?.children, "Second cap");
+    host2.cleanup();
   } finally {
     URL.createObjectURL = origCreate;
     URL.revokeObjectURL = origRevoke;
