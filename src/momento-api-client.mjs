@@ -51,9 +51,21 @@ export const MAX_MEDIA_DATA_URI_BYTES = 256 * 1024;
 export const MAX_PROMPT_MEDIA_ITEMS = 8;
 export const MAX_QUESTION_MEDIA_ITEMS = 16;
 
+export const ALLOWED_IMAGE_MIME_TYPES = Object.freeze(new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]));
+export const ALLOWED_VIDEO_MIME_TYPES = Object.freeze(new Set([
+  "video/mp4",
+  "video/webm",
+]));
+
 const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
-const MOMENTO_ATTACHMENT_PATH_RE = /^\/api\/v1\/projects\/[^/?#\s]+\/[^/?#\s]+\/attachments\/[^/?#\s]+$/;
-const ASPECT_RATIO_RE = /^(\d{1,4}(?:\.\d{1,3})?)\s*\/\s*(\d{1,4}(?:\.\d{1,3})?)$/;
+const MOMENTO_ATTACHMENT_PATH_RE = /^\/api\/v1\/projects\/[^/]+\/[^/]+\/attachments\/[^/]+$/;
+const FORBIDDEN_ENCODED_PATH_CHARS_RE = /%(?:2e|2f|5c)/i;
+const ASPECT_RATIO_RE = /^(\d{1,2})\s*\/\s*(\d{1,2})$/;
 const GENERIC_AGENT_SESSION_RE = /^momento[\s_-]+agent[\s_-]+session$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const OPAQUE_HEX_RE = /^[0-9a-f]{16,}$/i;
@@ -669,8 +681,60 @@ function estimateBase64DecodedBytes(dataUri) {
 }
 
 /**
- * Validate a CSS aspect ratio string like `"16/9"` or `"4 / 3"`.
- * Returns a normalized `"w / h"` string or `null` if invalid or non-positive.
+ * Strip MIME parameters (`; charset=...`) and lowercase a Content-Type or Blob type string.
+ */
+export function normalizeMimeType(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.split(";")[0].trim().toLowerCase();
+}
+
+/**
+ * Strictly validate an attachment MIME type for the expected media kind (`"image"` or `"video"`).
+ */
+export function isAllowedAttachmentMimeType(mimeType, kind) {
+  const normalized = normalizeMimeType(mimeType);
+  if (!normalized) return false;
+  if (kind === "image") return ALLOWED_IMAGE_MIME_TYPES.has(normalized);
+  if (kind === "video") return ALLOWED_VIDEO_MIME_TYPES.has(normalized);
+  return false;
+}
+
+function hasDotOrEncodedTraversalSegment(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath) return true;
+  if (FORBIDDEN_ENCODED_PATH_CHARS_RE.test(rawPath)) return true;
+  const segments = rawPath.split("/");
+  for (const seg of segments) {
+    if (seg === "." || seg === "..") return true;
+  }
+  return false;
+}
+
+function extractRawUrlPath(trimmedAbsoluteUrl) {
+  const schemeEnd = trimmedAbsoluteUrl.indexOf("://");
+  if (schemeEnd < 0) return "";
+  const pathStart = trimmedAbsoluteUrl.indexOf("/", schemeEnd + 3);
+  if (pathStart < 0) return "/";
+  let pathEnd = trimmedAbsoluteUrl.length;
+  const qIdx = trimmedAbsoluteUrl.indexOf("?", pathStart);
+  const hIdx = trimmedAbsoluteUrl.indexOf("#", pathStart);
+  if (qIdx >= 0 && qIdx < pathEnd) pathEnd = qIdx;
+  if (hIdx >= 0 && hIdx < pathEnd) pathEnd = hIdx;
+  return trimmedAbsoluteUrl.slice(pathStart, pathEnd);
+}
+
+function firstAllowedOrigin(allowedOrigin) {
+  if (typeof allowedOrigin === "string" && allowedOrigin) return allowedOrigin;
+  if (Array.isArray(allowedOrigin) || allowedOrigin instanceof Set) {
+    for (const origin of allowedOrigin) {
+      if (typeof origin === "string" && origin) return origin;
+    }
+  }
+  return null;
+}
+
+/**
+ * Validate a CSS aspect ratio string matching Momento's contract: integer values in `1..32`.
+ * Returns a normalized `"w / h"` string or `null` if invalid or out of range.
  */
 export function sanitizeAspectRatio(value) {
   if (typeof value !== "string") return null;
@@ -680,8 +744,50 @@ export function sanitizeAspectRatio(value) {
   if (!match) return null;
   const w = Number(match[1]);
   const h = Number(match[2]);
-  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
-  return `${match[1]} / ${match[2]}`;
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || w > 32 || h < 1 || h > 32) {
+    return null;
+  }
+  return `${w} / ${h}`;
+}
+
+function resolveValidatedAttachmentUrl(trimmed, allowedOrigin = null) {
+  if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//") || /\s/.test(trimmed)) return null;
+    const rawPathOnly = trimmed.split("?")[0].split("#")[0];
+    if (hasDotOrEncodedTraversalSegment(rawPathOnly)) return null;
+    const baseOrigin = firstAllowedOrigin(allowedOrigin) ?? "https://momento.invalid";
+    let resolved;
+    try {
+      resolved = new URL(trimmed, baseOrigin);
+    } catch {
+      return null;
+    }
+    if (allowedOrigin && !matchesAllowedOrigin(resolved.origin, allowedOrigin)) return null;
+    if (!allowedOrigin && resolved.origin !== "https://momento.invalid") return null;
+    if (resolved.search !== "" || resolved.hash !== "") return null;
+    if (hasDotOrEncodedTraversalSegment(resolved.pathname)) return null;
+    if (!MOMENTO_ATTACHMENT_PATH_RE.test(resolved.pathname)) return null;
+    return resolved.pathname;
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (!allowedOrigin || (!lower.startsWith("https://") && !lower.startsWith("http://"))) {
+    return null;
+  }
+  const rawPathOnly = extractRawUrlPath(trimmed);
+  if (hasDotOrEncodedTraversalSegment(rawPathOnly)) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password) return null;
+  if (!matchesAllowedOrigin(parsed.origin, allowedOrigin)) return null;
+  if (parsed.search !== "" || parsed.hash !== "") return null;
+  if (hasDotOrEncodedTraversalSegment(parsed.pathname)) return null;
+  if (!MOMENTO_ATTACHMENT_PATH_RE.test(parsed.pathname)) return null;
+  return parsed.href;
 }
 
 /**
@@ -693,25 +799,7 @@ export function isMomentoAttachmentUrl(value, allowedOrigin = null) {
   if (typeof value !== "string") return false;
   const trimmed = value.trim();
   if (!trimmed || hasControlOrBackslash(trimmed) || /\s/.test(trimmed)) return false;
-
-  if (trimmed.startsWith("/")) {
-    if (trimmed.startsWith("//")) return false;
-    const pathOnly = trimmed.split("?")[0].split("#")[0];
-    return MOMENTO_ATTACHMENT_PATH_RE.test(pathOnly);
-  }
-
-  const lower = trimmed.toLowerCase();
-  if (!allowedOrigin || (!lower.startsWith("https://") && !lower.startsWith("http://"))) {
-    return false;
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.username || parsed.password) return false;
-    if (!matchesAllowedOrigin(parsed.origin, allowedOrigin)) return false;
-    return MOMENTO_ATTACHMENT_PATH_RE.test(parsed.pathname);
-  } catch {
-    return false;
-  }
+  return resolveValidatedAttachmentUrl(trimmed, allowedOrigin) !== null;
 }
 
 /**
@@ -720,7 +808,8 @@ export function isMomentoAttachmentUrl(value, allowedOrigin = null) {
  * - When `allowDataImage` is true (images/posters only), also accepts raster base64
  *   `data:image/{png,jpeg,webp,gif};base64,...` URIs up to 256 KiB decoded.
  * - Rejects `javascript:`, `vbscript:`, `data:text/html`, `data:image/svg+xml`,
- *   protocol-relative `//...`, credentialed URLs, and cross-origin URLs.
+ *   protocol-relative `//...`, credentialed URLs, path traversal, query/hash params,
+ *   and cross-origin URLs.
  */
 export function sanitizeMediaUrl(value, { allowedOrigin = null, allowDataImage = false } = {}) {
   if (typeof value !== "string") return null;
@@ -739,60 +828,53 @@ export function sanitizeMediaUrl(value, { allowedOrigin = null, allowDataImage =
     return trimmed;
   }
 
-  if (trimmed.startsWith("/")) {
-    if (trimmed.startsWith("//") || /\s/.test(trimmed)) return null;
-    const pathOnly = trimmed.split("?")[0].split("#")[0];
-    return MOMENTO_ATTACHMENT_PATH_RE.test(pathOnly) ? trimmed : null;
-  }
-
-  if (allowedOrigin && (lower.startsWith("https://") || lower.startsWith("http://"))) {
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.username || parsed.password) return null;
-      if (!matchesAllowedOrigin(parsed.origin, allowedOrigin)) return null;
-      if (!MOMENTO_ATTACHMENT_PATH_RE.test(parsed.pathname)) return null;
-      return parsed.href;
-    } catch {
-      return null;
-    }
-  }
-  return null;
+  return resolveValidatedAttachmentUrl(trimmed, allowedOrigin);
 }
 
 /**
- * Collect unique authenticated Momento attachment URLs referenced by a question's
- * prompt-level `media` arrays (max 8/prompt, 16/question) and option `preview` objects.
+ * Collect unique authenticated Momento attachment URLs with expected media kind
+ * (`"image"` | `"video"`) referenced by a question's prompt-level `media` arrays
+ * (max 8/prompt, 16/question) and option `preview` objects.
+ *
+ * When `promptIndex` is provided, only entries belonging to that prompt are returned
+ * (while still honoring the question-wide `MAX_QUESTION_MEDIA_ITEMS` budget consumed
+ * by earlier prompts).
  */
-export function collectAuthorizedMediaUrls(question, allowedOrigin = null) {
+export function collectAuthorizedMediaEntries(question, allowedOrigin = null, { promptIndex = null } = {}) {
   if (!question || typeof question !== "object") return [];
   const prompts = Array.isArray(question.prompts) ? question.prompts : [];
-  const urls = [];
+  const entries = [];
   const seen = new Set();
-  const pushIfAuthed = (raw, allowDataImage) => {
+  const pushIfAuthed = (raw, kind, allowDataImage, emit) => {
+    if (!emit) return;
     const safe = sanitizeMediaUrl(raw, { allowedOrigin, allowDataImage });
     if (!safe || safe.toLowerCase().startsWith("data:")) return;
     if (seen.has(safe)) return;
     seen.add(safe);
-    urls.push(safe);
+    entries.push({ url: safe, kind });
   };
 
   let promptMediaCount = 0;
-  for (const prompt of prompts) {
+  for (let pIdx = 0; pIdx < prompts.length; pIdx += 1) {
+    const prompt = prompts[pIdx];
     if (!prompt || typeof prompt !== "object") continue;
+    const emit = promptIndex === null || pIdx === promptIndex;
     if (Array.isArray(prompt.media) && promptMediaCount < MAX_QUESTION_MEDIA_ITEMS) {
       const perPromptLimit = Math.min(MAX_PROMPT_MEDIA_ITEMS, MAX_QUESTION_MEDIA_ITEMS - promptMediaCount);
-      const slice = prompt.media.slice(0, perPromptLimit);
-      for (const item of slice) {
+      let usedInPrompt = 0;
+      for (const item of prompt.media) {
+        if (usedInPrompt >= perPromptLimit || promptMediaCount >= MAX_QUESTION_MEDIA_ITEMS) break;
         if (!item || typeof item !== "object") continue;
         if (item.kind === "image") {
-          pushIfAuthed(item.url, true);
+          pushIfAuthed(item.url, "image", true, emit);
+          usedInPrompt += 1;
           promptMediaCount += 1;
         } else if (item.kind === "video") {
-          pushIfAuthed(item.url, false);
-          if (item.poster_url) pushIfAuthed(item.poster_url, true);
+          pushIfAuthed(item.url, "video", false, emit);
+          if (item.poster_url) pushIfAuthed(item.poster_url, "image", true, emit);
+          usedInPrompt += 1;
           promptMediaCount += 1;
         }
-        if (promptMediaCount >= MAX_QUESTION_MEDIA_ITEMS) break;
       }
     }
     const options = Array.isArray(prompt.options) ? prompt.options : [];
@@ -800,14 +882,22 @@ export function collectAuthorizedMediaUrls(question, allowedOrigin = null) {
       const preview = opt?.preview;
       if (!preview || typeof preview !== "object") continue;
       if (preview.video_url) {
-        pushIfAuthed(preview.video_url, false);
-        if (preview.poster_url) pushIfAuthed(preview.poster_url, true);
+        pushIfAuthed(preview.video_url, "video", false, emit);
+        if (preview.poster_url) pushIfAuthed(preview.poster_url, "image", true, emit);
       } else if (preview.image_url) {
-        pushIfAuthed(preview.image_url, true);
+        pushIfAuthed(preview.image_url, "image", true, emit);
       }
     }
   }
-  return urls;
+  return entries;
+}
+
+/**
+ * Collect unique authenticated Momento attachment URLs referenced by a question's
+ * prompt-level `media` arrays (max 8/prompt, 16/question) and option `preview` objects.
+ */
+export function collectAuthorizedMediaUrls(question, allowedOrigin = null, options = undefined) {
+  return collectAuthorizedMediaEntries(question, allowedOrigin, options).map((entry) => entry.url);
 }
 
 /**
@@ -2130,24 +2220,49 @@ export function createMomentoApiClient({
     return raceWithSignal(promise, signal);
   }
 
-  async function fetchAttachmentBlob(rawUrl, signal = undefined) {
+  async function fetchAttachmentBlob(rawUrl, options = undefined) {
+    const isSignalArg = options && typeof options === "object" && "aborted" in options;
+    const kind = isSignalArg ? null : (options?.kind ?? null);
+    const signal = isSignalArg ? options : (options?.signal ?? undefined);
+
     // Strictly validate same-origin Momento attachment path before calling authedFetch
     // so bearer tokens can never leak to cross-origin or unsafe URLs.
     const safeUrl = sanitizeMediaUrl(rawUrl, { allowedOrigin: validOrigin, allowDataImage: false });
     if (!safeUrl) return null;
+    if (kind !== "image" && kind !== "video") {
+      throw new Error(`Invalid attachment media kind: ${String(kind)}`);
+    }
+
+    let response;
     try {
-      const response = await authedFetch(safeUrl, {
+      response = await authedFetch(safeUrl, {
         method: "GET",
-        accept: "image/*,video/*,*/*;q=0.5",
+        accept: kind === "video"
+          ? "video/mp4,video/webm"
+          : "image/png,image/jpeg,image/webp,image/gif",
         signal,
       });
-      if (!response.ok || typeof response.blob !== "function") {
-        return null;
-      }
-      return await response.blob();
     } catch {
       return null;
     }
+    if (!response.ok || typeof response.blob !== "function") {
+      return null;
+    }
+    const headerType = normalizeMimeType(response.headers?.get?.("content-type") ?? "");
+    if (!isAllowedAttachmentMimeType(headerType, kind)) {
+      throw new Error(`Disallowed ${kind} attachment Content-Type: "${headerType || "(empty)"}"`);
+    }
+    let blob;
+    try {
+      blob = await response.blob();
+    } catch {
+      return null;
+    }
+    const blobType = normalizeMimeType(blob?.type ?? "");
+    if (!isAllowedAttachmentMimeType(blobType, kind)) {
+      throw new Error(`Disallowed ${kind} attachment blob MIME type: "${blobType || "(empty)"}"`);
+    }
+    return blob;
   }
 
   async function loadPinnedFeedData({
