@@ -10974,3 +10974,226 @@ test("mo-c00mpg R2-4b: updating thread-chain keys causes subsequent refreshes to
   );
   host.cleanup();
 });
+
+test("markdown_review R5 fix: selecting formatted Friday **api**/v1 never maps to later Sunday or Monday plain api/v1", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+
+  const cases = [
+    {
+      name: "triple-monday-friday-sunday",
+      source: "Monday api/v1 is deferred.\n\nFriday **api**/v1 is scheduled.\n\nSunday api/v1 is cancelled.",
+      rendered: "Monday api/v1 is deferred.Friday api/v1 is scheduled.Sunday api/v1 is cancelled.",
+      expectedSuffix: /^ is scheduled\./,
+      forbiddenContext: /Sunday/,
+    },
+    {
+      name: "reversed-friday-monday",
+      source: "Friday **api**/v1 is scheduled.\n\nMonday api/v1 is deferred.",
+      rendered: "Friday api/v1 is scheduled.Monday api/v1 is deferred.",
+      expectedSuffix: /^ is scheduled\./,
+      forbiddenContext: /Monday/,
+    },
+  ];
+
+  try {
+    for (const tc of cases) {
+      const fridayStart = tc.rendered.indexOf("Friday api/v1") + "Friday ".length;
+      const textNode = { nodeType: 3, textContent: tc.rendered };
+      const fakeContainer = {
+        textContent: tc.rendered,
+        childNodes: [textNode],
+        contains: (node) => node === fakeContainer || node === textNode,
+      };
+      globalThis.window = {
+        getSelection: () => ({
+          isCollapsed: false,
+          rangeCount: 1,
+          toString: () => "api/v1",
+          getRangeAt: () => ({
+            startContainer: textNode,
+            startOffset: fridayStart,
+            endContainer: textNode,
+            endOffset: fridayStart + "api/v1".length,
+          }),
+          removeAllRanges: () => {},
+        }),
+      };
+
+      const savedDrafts = [];
+      const answerCalls = [];
+      const fakeClient = {
+        listQuestions: async () => [],
+        saveQuestionDraft: async (id, patch) => {
+          savedDrafts.push({ id, patch });
+          return { id, status: "open", draft_answers: patch };
+        },
+        answerQuestion: async (id, body) => {
+          answerCalls.push({ id, body });
+          return { status: "answered" };
+        },
+        dismissQuestion: async () => ({ status: "dismissed" }),
+        openStream: () => () => {},
+        getToken: async () => "tok",
+        resetBackoff: () => {},
+      };
+      const question = {
+        id: `moq-mdr-r5-${tc.name}`,
+        status: "open",
+        title: `R5 selection anchor ${tc.name}`,
+        project: "ThomasMcFarlane/t3-infinity",
+        thread_id: `t-mdr-r5-${tc.name}`,
+        prompts: [
+          {
+            id: "doc",
+            prompt: "Review doc.",
+            options: [],
+            allow_free_text: true,
+            markdown_review: { content: tc.source, allow_edit: true, allow_comments: true },
+          },
+        ],
+      };
+
+      const host = makeStatefulReact();
+      const render = () => {
+        host.reset();
+        const out = NativeBottomPill({
+          React: host.React,
+          jsx,
+          momentoOrigin: "https://momento.example.test",
+          apiClient: fakeClient,
+          widgetId: `native-pill-mdr-r5-${tc.name}`,
+          context: { chatKey: `hq0:t-mdr-r5-${tc.name}`, threadId: `t-mdr-r5-${tc.name}`, environmentId: "hq0", scope: "inbox" },
+          initialExpanded: true,
+          initialTab: "question",
+          initialQuestions: [question],
+          disableLiveUpdates: true,
+        });
+        host.flush();
+        return out;
+      };
+
+      let tree = render();
+      findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === question.id).props.onClick({ stopPropagation() {}, preventDefault() {} });
+      tree = render();
+      findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+      tree = render();
+      findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Friday note" } });
+      tree = render();
+      findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+      tree = render();
+      await new Promise((r) => setTimeout(r, 10));
+
+      const draftComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+      assert.equal(draftComment.quote, "api/v1", `${tc.name}: PUT quote`);
+      assert.equal(draftComment.start_offset, undefined, `${tc.name}: PUT must omit unproven start_offset`);
+      assert.equal(draftComment.end_offset, undefined, `${tc.name}: PUT must omit unproven end_offset`);
+      assert.match(draftComment.prefix, /Friday $/, `${tc.name}: PUT must preserve Friday rendered prefix`);
+      assert.doesNotMatch(draftComment.prefix, tc.forbiddenContext, `${tc.name}: PUT prefix must not end in later plain occurrence`);
+      assert.match(draftComment.suffix, tc.expectedSuffix, `${tc.name}: PUT must preserve Friday rendered suffix`);
+
+      await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+      const postComment = answerCalls[0].body.answers.doc.markdown_review.comments[0];
+      assert.equal(postComment.quote, "api/v1", `${tc.name}: POST quote`);
+      assert.equal(postComment.start_offset, undefined, `${tc.name}: POST must omit unproven start_offset`);
+      assert.equal(postComment.end_offset, undefined, `${tc.name}: POST must omit unproven end_offset`);
+      assert.match(postComment.prefix, /Friday $/, `${tc.name}: POST must preserve Friday rendered prefix`);
+      assert.doesNotMatch(postComment.prefix, tc.forbiddenContext, `${tc.name}: POST prefix must not end in later plain occurrence`);
+      assert.match(postComment.suffix, tc.expectedSuffix, `${tc.name}: POST must preserve Friday rendered suffix`);
+      host.cleanup();
+    }
+
+    // Also verify selecting plain Sunday api/v1 after formatted Friday **api**/v1 still anchors to Sunday's exact raw offset.
+    const tripleSource = "Monday api/v1 is deferred.\n\nFriday **api**/v1 is scheduled.\n\nSunday api/v1 is cancelled.";
+    const tripleRendered = "Monday api/v1 is deferred.Friday api/v1 is scheduled.Sunday api/v1 is cancelled.";
+    const sundayRenderedStart = tripleRendered.indexOf("Sunday api/v1") + "Sunday ".length;
+    const expectedSundayRawStart = tripleSource.indexOf("Sunday api/v1") + "Sunday ".length;
+    const textNode = { nodeType: 3, textContent: tripleRendered };
+    const fakeContainer = {
+      textContent: tripleRendered,
+      childNodes: [textNode],
+      contains: (node) => node === fakeContainer || node === textNode,
+    };
+    globalThis.window = {
+      getSelection: () => ({
+        isCollapsed: false,
+        rangeCount: 1,
+        toString: () => "api/v1",
+        getRangeAt: () => ({
+          startContainer: textNode,
+          startOffset: sundayRenderedStart,
+          endContainer: textNode,
+          endOffset: sundayRenderedStart + "api/v1".length,
+        }),
+        removeAllRanges: () => {},
+      }),
+    };
+    const savedDrafts = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-r5-sunday-exact",
+      status: "open",
+      title: "R5 Sunday exact anchor",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-r5-sunday",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Review doc.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: { content: tripleSource, allow_edit: true, allow_comments: true },
+        },
+      ],
+    };
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-r5-sunday",
+        context: { chatKey: "hq0:t-mdr-r5-sunday", threadId: "t-mdr-r5-sunday", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === question.id).props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Sunday note" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const sundayComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    assert.equal(sundayComment.start_offset, expectedSundayRawStart, "plain Sunday api/v1 after formatted Friday must still anchor to Sunday's raw offset");
+    assert.equal(sundayComment.end_offset, expectedSundayRawStart + "api/v1".length);
+    assert.match(sundayComment.prefix, /Sunday $/);
+    assert.match(sundayComment.suffix, /^ is cancelled\./);
+    host.cleanup();
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});

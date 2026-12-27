@@ -700,8 +700,153 @@ function isSameMarkdownReviewSelection(a, b) {
   return (a.prefix ?? "") === (b.prefix ?? "") && (a.suffix ?? "") === (b.suffix ?? "");
 }
 
-function normalizeRenderedContextForMatch(text) {
-  return String(text ?? "").replace(/\s+/g, " ");
+const MARKDOWN_REVIEW_ANCHOR_COMPARE_WINDOW = 160;
+
+function extractVisibleMarkdownBefore(src, endIdx, maxVisibleChars, hiddenSpans) {
+  if (!src || endIdx <= 0) return { text: "", atStart: true, atLineStart: true };
+  const chunks = [];
+  let collected = 0;
+  let cursor = endIdx;
+  let spanIdx = hiddenSpans ? hiddenSpans.length - 1 : -1;
+  while (spanIdx >= 0 && hiddenSpans[spanIdx][0] >= endIdx) {
+    spanIdx -= 1;
+  }
+  while (cursor > 0 && collected < maxVisibleChars) {
+    if (spanIdx >= 0 && hiddenSpans[spanIdx][1] >= cursor) {
+      cursor = Math.min(cursor, hiddenSpans[spanIdx][0]);
+      spanIdx -= 1;
+      continue;
+    }
+    const segStart = spanIdx >= 0 ? hiddenSpans[spanIdx][1] : 0;
+    const avail = cursor - segStart;
+    const take = Math.min(avail, maxVisibleChars - collected);
+    const sliceStart = cursor - take;
+    chunks.push(src.slice(sliceStart, cursor));
+    collected += take;
+    cursor = sliceStart;
+  }
+  while (spanIdx >= 0 && hiddenSpans[spanIdx][1] >= cursor) {
+    cursor = Math.min(cursor, hiddenSpans[spanIdx][0]);
+    spanIdx -= 1;
+  }
+  chunks.reverse();
+  const atStart = cursor <= 0;
+  const atLineStart = atStart || src[cursor - 1] === "\n";
+  return { text: chunks.join(""), atStart, atLineStart };
+}
+
+function extractVisibleMarkdownAfter(src, startIdx, maxVisibleChars, hiddenSpans) {
+  const atLineStart = startIdx <= 0 || src[startIdx - 1] === "\n";
+  if (!src || startIdx >= src.length) return { text: "", atEnd: true, atLineStart };
+  const chunks = [];
+  let collected = 0;
+  let cursor = startIdx;
+  let spanIdx = 0;
+  const spanLen = hiddenSpans ? hiddenSpans.length : 0;
+  while (spanIdx < spanLen && hiddenSpans[spanIdx][1] <= startIdx) {
+    spanIdx += 1;
+  }
+  while (cursor < src.length && collected < maxVisibleChars) {
+    if (spanIdx < spanLen && hiddenSpans[spanIdx][0] <= cursor) {
+      cursor = Math.max(cursor, hiddenSpans[spanIdx][1]);
+      spanIdx += 1;
+      continue;
+    }
+    const segEnd = spanIdx < spanLen ? hiddenSpans[spanIdx][0] : src.length;
+    const avail = segEnd - cursor;
+    const take = Math.min(avail, maxVisibleChars - collected);
+    chunks.push(src.slice(cursor, cursor + take));
+    collected += take;
+    cursor += take;
+  }
+  while (spanIdx < spanLen && hiddenSpans[spanIdx][0] <= cursor) {
+    cursor = Math.max(cursor, hiddenSpans[spanIdx][1]);
+    spanIdx += 1;
+  }
+  const atEnd = cursor >= src.length;
+  return { text: chunks.join(""), atEnd, atLineStart };
+}
+
+function normalizeTextForAnchorContext(text, isMarkdownSource = false, atStartOfLine = true) {
+  let s = String(text ?? "");
+  if (isMarkdownSource) {
+    if (!atStartOfLine) s = `\x00${s}`;
+    s = s
+      .replace(/(^|\n)[ \t]*(?:---+|\*\*\*+|___+)[ \t]*(?=\n|$)/g, "$1")
+      .replace(/(^|\n)[ \t]*\|?[\s:-]+(?:\|[\s:-]+)+\|?[ \t]*(?=\n|$)/g, "$1")
+      .replace(/(^|\n)[ \t]*(?:#+[ \t]+|>[ \t]*|(?:[-*+]|\d+[.)])[ \t]+)/g, "$1")
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, "\"")
+      .replace(/&#39;/g, "'");
+    if (!atStartOfLine && s.startsWith("\x00")) s = s.slice(1);
+  }
+  return s.replace(/[\s*_~`[\]\\#>|]+/g, "");
+}
+
+function doesMarkdownCandidateMatchRenderedContext(
+  src,
+  mdIdx,
+  quoteLen,
+  hiddenSpans,
+  renderedText,
+  renderedIdx,
+) {
+  const win = MARKDOWN_REVIEW_ANCHOR_COMPARE_WINDOW;
+  const rPreStart = Math.max(0, renderedIdx - win);
+  const rPostEnd = Math.min(renderedText.length, renderedIdx + quoteLen + win);
+  const rPreAtStart = rPreStart === 0;
+  const rPostAtEnd = rPostEnd === renderedText.length;
+
+  const rPre = normalizeTextForAnchorContext(renderedText.slice(rPreStart, renderedIdx), false);
+  const rPost = normalizeTextForAnchorContext(renderedText.slice(renderedIdx + quoteLen, rPostEnd), false);
+
+  const sPreInfo = extractVisibleMarkdownBefore(src, mdIdx, win, hiddenSpans);
+  const sPostInfo = extractVisibleMarkdownAfter(src, mdIdx + quoteLen, win, hiddenSpans);
+  const sPre = normalizeTextForAnchorContext(sPreInfo.text, true, sPreInfo.atLineStart);
+  const sPost = normalizeTextForAnchorContext(sPostInfo.text, true, sPostInfo.atLineStart);
+
+  const preMatches = (() => {
+    if (rPreAtStart && sPreInfo.atStart) return rPre === sPre;
+    if (rPreAtStart) return sPre.length <= rPre.length && (sPre.length > 0 || rPre.length === 0) && rPre.endsWith(sPre);
+    if (sPreInfo.atStart) return rPre.length <= sPre.length && (rPre.length > 0 || sPre.length === 0) && sPre.endsWith(rPre);
+    const n = Math.min(rPre.length, sPre.length);
+    if (n === 0) return rPre.length === 0 && sPre.length === 0;
+    return rPre.slice(rPre.length - n) === sPre.slice(sPre.length - n);
+  })();
+
+  const postMatches = (() => {
+    if (rPostAtEnd && sPostInfo.atEnd) return rPost === sPost;
+    if (rPostAtEnd) return sPost.length <= rPost.length && (sPost.length > 0 || rPost.length === 0) && rPost.startsWith(sPost);
+    if (sPostInfo.atEnd) return rPost.length <= sPost.length && (rPost.length > 0 || sPost.length === 0) && sPost.startsWith(rPost);
+    const n = Math.min(rPost.length, sPost.length);
+    if (n === 0) return rPost.length === 0 && sPost.length === 0;
+    return rPost.slice(0, n) === sPost.slice(0, n);
+  })();
+
+  if (!preMatches || !postMatches) return false;
+  if (rPre.length === 0 && rPost.length === 0) {
+    return sPre.length === 0 && sPost.length === 0;
+  }
+  return true;
+}
+
+function findAllVisibleOccurrences(haystack, needle, hiddenSpans = null) {
+  if (!needle) return [];
+  const spans = hiddenSpans ?? findHiddenMarkdownSpans(haystack);
+  const matches = [];
+  let searchFrom = 0;
+  while (searchFrom <= haystack.length) {
+    const idx = haystack.indexOf(needle, searchFrom);
+    if (idx < 0) break;
+    const end = idx + needle.length;
+    if (!isRangeOverlappingSpans(idx, end, spans)) {
+      matches.push(idx);
+    }
+    searchFrom = idx + Math.max(1, needle.length);
+  }
+  return matches;
 }
 
 function captureMarkdownReviewSelection(container, sourceMarkdown) {
@@ -769,52 +914,25 @@ function captureMarkdownReviewSelection(container, sourceMarkdown) {
   }
 
   const hiddenSpans = findHiddenMarkdownSpans(src);
-  let mdIdx = findNthVisibleOccurrence(src, quote, occurrenceIndex, hiddenSpans);
-  if (mdIdx >= 0 && renderedIdx >= 0 && renderedText) {
-    // Verify that the Nth visible occurrence in raw markdown is not an unrelated earlier/later
-    // occurrence when inline formatting (e.g. `**api**/v1`) hid an occurrence from literal search.
-    const rPre = normalizeRenderedContextForMatch(
-      sliceUtf16Safe(renderedText, Math.max(0, renderedIdx - MAX_MARKDOWN_REVIEW_CONTEXT_CHARS), renderedIdx),
-    ).trimEnd();
-    const rPost = normalizeRenderedContextForMatch(
-      sliceUtf16Safe(renderedText, renderedIdx + quote.length, renderedIdx + quote.length + MAX_MARKDOWN_REVIEW_CONTEXT_CHARS),
-    ).trimStart();
-    const sPre = normalizeRenderedContextForMatch(
-      sliceUtf16Safe(src, Math.max(0, mdIdx - MAX_MARKDOWN_REVIEW_CONTEXT_CHARS), mdIdx),
-    ).trimEnd();
-    const sPost = normalizeRenderedContextForMatch(
-      sliceUtf16Safe(src, mdIdx + quote.length, mdIdx + quote.length + MAX_MARKDOWN_REVIEW_CONTEXT_CHARS),
-    ).trimStart();
-    const preMatchLen = (() => {
-      const n = Math.min(rPre.length, sPre.length);
-      let m = 0;
-      for (let i = 1; i <= n; i += 1) {
-        if (rPre[rPre.length - i] === sPre[sPre.length - i]) m += 1;
-        else break;
+  let mdIdx = -1;
+  if (renderedIdx >= 0 && renderedText) {
+    // Require positive rendered-context agreement before accepting any raw offset so an
+    // inline-formatted occurrence (e.g. `**api**/v1`) can never fall onto an earlier or
+    // later plain occurrence with different surrounding context.
+    const nthCandidate = findNthVisibleOccurrence(src, quote, occurrenceIndex, hiddenSpans);
+    if (
+      nthCandidate >= 0
+      && doesMarkdownCandidateMatchRenderedContext(src, nthCandidate, quote.length, hiddenSpans, renderedText, renderedIdx)
+    ) {
+      mdIdx = nthCandidate;
+    } else {
+      const visibleCandidates = findAllVisibleOccurrences(src, quote, hiddenSpans);
+      const contextMatches = visibleCandidates.filter((cand) => (
+        doesMarkdownCandidateMatchRenderedContext(src, cand, quote.length, hiddenSpans, renderedText, renderedIdx)
+      ));
+      if (contextMatches.length === 1) {
+        mdIdx = contextMatches[0];
       }
-      return m;
-    })();
-    const postMatchLen = (() => {
-      const n = Math.min(rPost.length, sPost.length);
-      let m = 0;
-      for (let i = 0; i < n; i += 1) {
-        if (rPost[i] === sPost[i]) m += 1;
-        else break;
-      }
-      return m;
-    })();
-    const rPreWord = rPre.match(/([A-Za-z0-9_]+)$/)?.[1] ?? "";
-    const sPreWord = sPre.match(/([A-Za-z0-9_]+)$/)?.[1] ?? "";
-    const rPostWord = rPost.match(/^([A-Za-z0-9_]+)/)?.[1] ?? "";
-    const sPostWord = sPost.match(/^([A-Za-z0-9_]+)/)?.[1] ?? "";
-    const preWordConflict = Boolean(rPreWord && sPreWord && rPreWord !== sPreWord && preMatchLen === 0);
-    const postWordConflict = Boolean(rPostWord && sPostWord && rPostWord !== sPostWord && postMatchLen === 0);
-    if (preWordConflict && postWordConflict) {
-      mdIdx = -1;
-    } else if (preWordConflict && !rPost) {
-      mdIdx = -1;
-    } else if (postWordConflict && !rPre) {
-      mdIdx = -1;
     }
   }
 
