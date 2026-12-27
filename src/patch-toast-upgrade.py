@@ -65,7 +65,8 @@ V0117_OW_TIMER_OLD = (
 V0117_OW_TIMER_NEW = (
     '(t.data?.t3NotificationToast'
     '?(0,O.jsx)(trialToastCountdownBar,{React:k,jsx:O.jsx,toastId:t.id,toastType:t.type,'
-    'durationMs:trialGetToastEffectiveDurationMs(t,t.data?.dismissAfterVisibleMs??trialGetConfiguredToastDurationMs()),'
+    'durationMs:trialGetToastEffectiveDurationMs(t,trialGetConfiguredToastDurationMs()),'
+    'followConfiguredDuration:!0,isPermanentToast:t.data?.t3Permanent===!0,'
     'onDismiss:id=>{trialClearToastPauseState(id),I9n(WQ,id,t.data?.onClose)}})'
     ':(0,O.jsx)(K9n,{dismissAfterVisibleMs:t.data?.dismissAfterVisibleMs,toastId:t.id})),'
 )
@@ -79,7 +80,7 @@ V0117_OW_W9N_CALL_OLD = (
     'children:(0,O.jsx)(W9n,{...o,actionProps:t.actionProps,toastData:t.data,toastDescription:t.description,toastType:t.type})'
 )
 V0117_OW_W9N_CALL_NEW = (
-    'children:(0,O.jsx)(W9n,{...o,toastId:t.id,onToastClose:()=>I9n(WQ,t.id,t.data?.onClose),actionProps:t.actionProps,toastData:t.data,toastDescription:t.description,toastType:t.type})'
+    'children:(0,O.jsx)(W9n,{...o,toastId:t.id,onToastClose:()=>{trialClearToastPauseState(t.id),I9n(WQ,t.id,t.data?.onClose)},actionProps:t.actionProps,toastData:t.data,toastDescription:t.description,toastType:t.type})'
 )
 V0117_OW_W9N_SIG_OLD = (
     'function W9n(e){let t=(0,W6.c)(40),{stackedActionLayout:n,Icon:r,copyErrorText:i,actionProps:a,actionVariant:o,secondaryActionVariant:s,hasTrailingControls:c,toastData:l,toastDescription:u,toastType:d}=e,'
@@ -116,7 +117,8 @@ V0119_OW_TIMER_OLD = (
 V0119_OW_TIMER_NEW = (
     '(t.data?.t3NotificationToast'
     '?(0,k.jsx)(trialToastCountdownBar,{React:A,jsx:k.jsx,toastId:t.id,toastType:t.type,'
-    'durationMs:trialGetToastEffectiveDurationMs(t,t.data?.dismissAfterVisibleMs??trialGetConfiguredToastDurationMs()),'
+    'durationMs:trialGetToastEffectiveDurationMs(t,trialGetConfiguredToastDurationMs()),'
+    'followConfiguredDuration:!0,isPermanentToast:t.data?.t3Permanent===!0,'
     'onDismiss:id=>{trialClearToastPauseState(id),iIn(b$,id,t.data?.onClose)}})'
     ':(0,k.jsx)(_In,{dismissAfterVisibleMs:t.data?.dismissAfterVisibleMs,toastId:t.id})),'
 )
@@ -130,7 +132,7 @@ V0119_OW_HIN_CALL_OLD = (
     'children:(0,k.jsx)(hIn,{...o,actionProps:t.actionProps,toastData:t.data,toastDescription:t.description,toastType:t.type})'
 )
 V0119_OW_HIN_CALL_NEW = (
-    'children:(0,k.jsx)(hIn,{...o,toastId:t.id,onToastClose:()=>iIn(b$,t.id,t.data?.onClose),actionProps:t.actionProps,toastData:t.data,toastDescription:t.description,toastType:t.type})'
+    'children:(0,k.jsx)(hIn,{...o,toastId:t.id,onToastClose:()=>{trialClearToastPauseState(t.id),iIn(b$,t.id,t.data?.onClose)},actionProps:t.actionProps,toastData:t.data,toastDescription:t.description,toastType:t.type})'
 )
 V0119_OW_HIN_SIG_OLD = (
     'function hIn(e){let t=(0,f6.c)(40),{stackedActionLayout:n,Icon:r,copyErrorText:i,actionProps:a,actionVariant:o,secondaryActionVariant:s,hasTrailingControls:c,toastData:l,toastDescription:u,toastType:d}=e,'

@@ -64,26 +64,59 @@ function getDefaultStorage() {
  * Clamp and validate a custom duration in seconds.
  */
 export function validateCustomSeconds(raw) {
-  const num = typeof raw === "number" ? raw : Number(String(raw ?? "").trim());
-  if (!Number.isFinite(num)) {
-    return { valid: false, value: null, error: "Enter a number of seconds." };
+  let num;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) {
+      return { valid: false, value: null, error: "Enter a number of seconds." };
+    }
+    if (!Number.isInteger(raw)) {
+      return {
+        valid: false,
+        value: null,
+        error: `Enter a whole number between ${CUSTOM_MIN_SECONDS} and ${CUSTOM_MAX_SECONDS}.`,
+      };
+    }
+    num = raw;
+  } else {
+    const trimmed = String(raw ?? "").trim();
+    if (trimmed === "") {
+      return { valid: false, value: null, error: "Enter a number of seconds." };
+    }
+    if (!/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed) && parsed < 0) {
+        return {
+          valid: false,
+          value: null,
+          error: `Must be between ${CUSTOM_MIN_SECONDS} and ${CUSTOM_MAX_SECONDS} seconds.`,
+        };
+      }
+      if (Number.isFinite(parsed)) {
+        return {
+          valid: false,
+          value: null,
+          error: `Enter a whole number between ${CUSTOM_MIN_SECONDS} and ${CUSTOM_MAX_SECONDS}.`,
+        };
+      }
+      return { valid: false, value: null, error: "Enter a number of seconds." };
+    }
+    num = Number(trimmed);
+    if (!Number.isSafeInteger(num)) {
+      return {
+        valid: false,
+        value: null,
+        error: `Must be between ${CUSTOM_MIN_SECONDS} and ${CUSTOM_MAX_SECONDS} seconds.`,
+      };
+    }
   }
-  if (!Number.isInteger(num) && Math.abs(num - Math.round(num)) > 1e-6) {
-    return {
-      valid: false,
-      value: null,
-      error: `Enter a whole number between ${CUSTOM_MIN_SECONDS} and ${CUSTOM_MAX_SECONDS}.`,
-    };
-  }
-  const rounded = Math.round(num);
-  if (rounded < CUSTOM_MIN_SECONDS || rounded > CUSTOM_MAX_SECONDS) {
+  if (num < CUSTOM_MIN_SECONDS || num > CUSTOM_MAX_SECONDS) {
     return {
       valid: false,
       value: null,
       error: `Must be between ${CUSTOM_MIN_SECONDS} and ${CUSTOM_MAX_SECONDS} seconds.`,
     };
   }
-  return { valid: true, value: rounded, error: null };
+  return { valid: true, value: num, error: null };
 }
 
 /**
@@ -250,17 +283,22 @@ export function subscribeToastDurationConfig(
 /**
  * Resolve the effective auto-dismiss duration (ms or null for permanent) for a toast.
  *
- * - If the toast explicitly sets `timeout === 0`, treat it as permanent.
- * - If the toast explicitly sets `data.dismissAfterVisibleMs` > 0, honour it.
  * - If the toast is an upgraded notification toast (`data.t3NotificationToast`),
- *   always use the user's configured duration (or null for permanent).
+ *   ignore Base UI's `timeout: 0` suppression flag and follow the user's configured
+ *   duration (unless `data.t3Permanent === true` or `configuredMs === null`).
+ * - For non-notification toasts, `timeout === 0` means permanent.
+ * - If the toast explicitly sets `data.dismissAfterVisibleMs` > 0, honour it.
  * - Otherwise fall back to the configured duration when positive, or null for permanent.
  */
 export function getToastEffectiveDurationMs(toast, configuredMs) {
-  if (toast?.timeout === 0) return null;
   if (toast?.data?.t3NotificationToast) {
-    return typeof configuredMs === "number" && configuredMs > 0 ? configuredMs : null;
+    if (toast.data.t3Permanent === true) return null;
+    if (configuredMs === null) return null;
+    return typeof configuredMs === "number" && configuredMs > 0
+      ? configuredMs
+      : DEFAULT_TOAST_DURATION_MS;
   }
+  if (toast?.timeout === 0) return null;
   if (typeof toast?.data?.dismissAfterVisibleMs === "number" && toast.data.dismissAfterVisibleMs > 0) {
     return toast.data.dismissAfterVisibleMs;
   }
@@ -344,30 +382,48 @@ function getOrCreatePauseRecord(toastId) {
   return rec;
 }
 
+function prunePauseRecordIfIdle(toastId, rec) {
+  if (rec && rec.listeners.size === 0 && !rec.hovered && !rec.menuOpen) {
+    toastPauseState.delete(toastId);
+  }
+}
+
 export function setToastHoverPaused(toastId, paused) {
   if (!toastId) return;
-  const rec = getOrCreatePauseRecord(toastId);
   const next = Boolean(paused);
-  if (rec.hovered === next) return;
+  const existing = toastPauseState.get(toastId);
+  if (!next && !existing) return;
+  const rec = existing ?? getOrCreatePauseRecord(toastId);
+  if (rec.hovered === next) {
+    prunePauseRecordIfIdle(toastId, rec);
+    return;
+  }
   const prevCombined = rec.hovered || rec.menuOpen;
   rec.hovered = next;
   const nextCombined = rec.hovered || rec.menuOpen;
   if (prevCombined !== nextCombined) {
     for (const fn of rec.listeners) fn(nextCombined);
   }
+  prunePauseRecordIfIdle(toastId, rec);
 }
 
 export function setToastMenuPaused(toastId, paused) {
   if (!toastId) return;
-  const rec = getOrCreatePauseRecord(toastId);
   const next = Boolean(paused);
-  if (rec.menuOpen === next) return;
+  const existing = toastPauseState.get(toastId);
+  if (!next && !existing) return;
+  const rec = existing ?? getOrCreatePauseRecord(toastId);
+  if (rec.menuOpen === next) {
+    prunePauseRecordIfIdle(toastId, rec);
+    return;
+  }
   const prevCombined = rec.hovered || rec.menuOpen;
   rec.menuOpen = next;
   const nextCombined = rec.hovered || rec.menuOpen;
   if (prevCombined !== nextCombined) {
     for (const fn of rec.listeners) fn(nextCombined);
   }
+  prunePauseRecordIfIdle(toastId, rec);
 }
 
 export function isToastPaused(toastId) {
@@ -381,14 +437,16 @@ export function subscribeToastPaused(toastId, listener) {
   rec.listeners.add(listener);
   return () => {
     rec.listeners.delete(listener);
-    if (rec.listeners.size === 0 && !rec.hovered && !rec.menuOpen) {
-      toastPauseState.delete(toastId);
-    }
+    prunePauseRecordIfIdle(toastId, rec);
   };
 }
 
 export function clearToastPauseState(toastId) {
   toastPauseState.delete(toastId);
+}
+
+export function getToastPauseStateSize() {
+  return toastPauseState.size;
 }
 
 /**
@@ -480,6 +538,13 @@ export function createToastCountdownController({
   };
 }
 
+function isDocumentPaused() {
+  const docHidden = typeof document !== "undefined" && document.visibilityState !== "visible";
+  const docBlurred =
+    typeof document !== "undefined" && typeof document.hasFocus === "function" && !document.hasFocus();
+  return docHidden || docBlurred;
+}
+
 /**
  * Render the bottom-border GPU-composited countdown bar + auto-dismiss timer.
  * Hides cleanly when duration is null (Permanent).
@@ -491,35 +556,72 @@ export function ToastCountdownBar({
   durationMs,
   onDismiss,
   toastType = "info",
+  followConfiguredDuration = false,
+  isPermanentToast = false,
 }) {
-  const { useEffect, useState } = React;
-  const [paused, setPaused] = useState(() => isToastPaused(toastId));
+  const { useEffect, useRef, useState } = React;
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+
+  const [configuredDurationMs, setConfiguredDurationMs] = useState(() =>
+    followConfiguredDuration ? getConfiguredToastDurationMs() : undefined,
+  );
+  const [paused, setPaused] = useState(() => isToastPaused(toastId) || isDocumentPaused());
 
   useEffect(() => {
-    setPaused(isToastPaused(toastId));
-    return subscribeToastPaused(toastId, (nextPaused) => {
-      setPaused(nextPaused);
+    if (!followConfiguredDuration) return;
+    setConfiguredDurationMs(getConfiguredToastDurationMs());
+    return subscribeToastDurationConfig((nextConfig) => {
+      setConfiguredDurationMs(resolveToastDurationMs(nextConfig));
     });
+  }, [followConfiguredDuration]);
+
+  useEffect(() => {
+    return () => {
+      clearToastPauseState(toastId);
+    };
   }, [toastId]);
 
+  const effectiveDurationMs = isPermanentToast
+    ? null
+    : followConfiguredDuration
+      ? configuredDurationMs
+      : durationMs;
+
   useEffect(() => {
-    if (!durationMs || durationMs <= 0 || typeof onDismiss !== "function") return;
+    const computePaused = (event) => {
+      if (isToastPaused(toastId)) return true;
+      if (event?.type === "blur") return true;
+      if (event?.type === "focus") {
+        return typeof document !== "undefined" && document.visibilityState !== "visible";
+      }
+      return isDocumentPaused();
+    };
+
+    if (!effectiveDurationMs || effectiveDurationMs <= 0) {
+      setPaused(computePaused());
+      return undefined;
+    }
+
     const controller = createToastCountdownController({
-      durationMs,
-      onExpire: () => onDismiss(toastId),
+      durationMs: effectiveDurationMs,
+      onExpire: () => {
+        clearToastPauseState(toastId);
+        onDismissRef.current?.(toastId);
+      },
     });
 
-    const syncPause = () => {
-      const docHidden = typeof document !== "undefined" && document.visibilityState !== "visible";
-      const docBlurred = typeof document !== "undefined" && typeof document.hasFocus === "function" && !document.hasFocus();
-      if (isToastPaused(toastId) || docHidden || docBlurred) {
+    const syncPause = (event) => {
+      const nextPaused = computePaused(event);
+      setPaused(nextPaused);
+      if (nextPaused) {
         controller.pause();
       } else {
         controller.resume();
       }
     };
 
-    const unsubPause = subscribeToastPaused(toastId, syncPause);
+    const unsubPause = subscribeToastPaused(toastId, () => syncPause());
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", syncPause);
     }
@@ -528,7 +630,9 @@ export function ToastCountdownBar({
       window.addEventListener("blur", syncPause);
     }
 
-    if (isToastPaused(toastId)) {
+    const initialPaused = computePaused();
+    setPaused(initialPaused);
+    if (initialPaused) {
       controller.pause();
     } else {
       controller.start();
@@ -545,9 +649,9 @@ export function ToastCountdownBar({
       }
       controller.dispose();
     };
-  }, [toastId, durationMs, onDismiss]);
+  }, [toastId, effectiveDurationMs]);
 
-  if (!durationMs || durationMs <= 0) {
+  if (!effectiveDurationMs || effectiveDurationMs <= 0) {
     return null;
   }
 
@@ -557,13 +661,17 @@ export function ToastCountdownBar({
     "data-t3-toast-countdown": "true",
     "data-t3-toast-type": toastType || "info",
     "data-t3-toast-paused": paused ? "true" : "false",
-    children: jsx("div", {
-      className: "t3-toast-countdown-bar",
-      style: {
-        animationDuration: `${durationMs}ms`,
-        animationPlayState: paused ? "paused" : "running",
+    children: jsx(
+      "div",
+      {
+        className: "t3-toast-countdown-bar",
+        style: {
+          animationDuration: `${effectiveDurationMs}ms`,
+          animationPlayState: paused ? "paused" : "running",
+        },
       },
-    }),
+      String(effectiveDurationMs),
+    ),
   });
 }
 

@@ -20,6 +20,7 @@ import {
   getConfiguredToastDurationMs,
   getSplitMenuOptionId,
   getToastEffectiveDurationMs,
+  getToastPauseStateSize,
   isToastPaused,
   normalizeToastDurationConfig,
   presetIdForMs,
@@ -97,8 +98,17 @@ test("validateCustomSeconds enforces bounds and integer seconds", () => {
   assert.equal(validateCustomSeconds("-5").valid, false);
   assert.equal(validateCustomSeconds("3601").valid, false);
   assert.equal(validateCustomSeconds("2.5").valid, false);
+  assert.equal(validateCustomSeconds("1.0000001").valid, false);
+  assert.equal(validateCustomSeconds(1.0000001).valid, false);
+  assert.equal(validateCustomSeconds("1.0").valid, false);
+  assert.equal(validateCustomSeconds("1e2").valid, false);
+  assert.equal(validateCustomSeconds("+5").valid, false);
+  assert.equal(validateCustomSeconds(Number.NaN).valid, false);
+  assert.equal(validateCustomSeconds(Number.POSITIVE_INFINITY).valid, false);
   assert.equal(validateCustomSeconds("abc").valid, false);
   assert.equal(validateCustomSeconds("").valid, false);
+  assert.equal(validateCustomSeconds(null).valid, false);
+  assert.equal(validateCustomSeconds(undefined).valid, false);
 });
 
 test("normalize/resolve/select helpers handle preset, custom, permanent, and invalid input", () => {
@@ -155,7 +165,13 @@ test("localStorage persistence and cross-tab / in-tab subscription sync", () => 
 });
 
 test("getToastEffectiveDurationMs respects permanent, notification toasts, and explicit overrides", () => {
-  assert.equal(getToastEffectiveDurationMs({ timeout: 0, data: { t3NotificationToast: true } }, 5000), null);
+  // Patched notification toasts set Base UI timeout: 0 to suppress Base UI's own timer;
+  // effective duration must still follow the configured duration.
+  assert.equal(getToastEffectiveDurationMs({ timeout: 0, data: { t3NotificationToast: true } }, 5000), 5000);
+  assert.equal(getToastEffectiveDurationMs({ timeout: 0, data: { t3NotificationToast: true } }, 10000), 10000);
+  assert.equal(getToastEffectiveDurationMs({ timeout: 0, data: { t3NotificationToast: true } }, null), null);
+  assert.equal(getToastEffectiveDurationMs({ timeout: 0, data: { t3NotificationToast: true, t3Permanent: true } }, 5000), null);
+  assert.equal(getToastEffectiveDurationMs({ timeout: 0 }, 5000), null);
   assert.equal(getToastEffectiveDurationMs({ data: { t3NotificationToast: true } }, null), null);
   assert.equal(getToastEffectiveDurationMs({ data: { t3NotificationToast: true } }, 12000), 12000);
   assert.equal(getToastEffectiveDurationMs({ data: { dismissAfterVisibleMs: 7000 } }, 5000), 7000);
@@ -309,4 +325,220 @@ test("React component exports are callable and render expected structure", () =>
   // Settings row renders select with presets, Custom, and Permanent
   const settings = ToastDurationSettingsRow({ React: fakeReact, jsx, jsxs });
   assert.equal(settings.props["data-t3-toast-duration-setting"], "true");
+});
+
+function createMiniReactHarness() {
+  let states = [];
+  let refs = [];
+  let effects = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  let effectIdx = 0;
+  let lastRender = null;
+  let renderFn = null;
+
+  const depsChanged = (prev, next) => {
+    if (!prev || !next) return true;
+    if (prev.length !== next.length) return true;
+    for (let i = 0; i < prev.length; i += 1) {
+      if (!Object.is(prev[i], next[i])) return true;
+    }
+    return false;
+  };
+
+  const React = {
+    useState(init) {
+      const idx = stateIdx++;
+      if (!(idx in states)) {
+        states[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (val) => {
+        const next = typeof val === "function" ? val(states[idx]) : val;
+        if (!Object.is(states[idx], next)) {
+          states[idx] = next;
+        }
+      };
+      return [states[idx], setState];
+    },
+    useRef(init) {
+      const idx = refIdx++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+    useEffect(fn, deps) {
+      const idx = effectIdx++;
+      const prev = effects[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        effects[idx] = { fn, deps, cleanup: prev?.cleanup, pending: true };
+      }
+    },
+  };
+
+  const runEffects = () => {
+    for (const eff of effects) {
+      if (eff && eff.pending) {
+        eff.pending = false;
+        if (typeof eff.cleanup === "function") eff.cleanup();
+        const result = eff.fn();
+        eff.cleanup = typeof result === "function" ? result : undefined;
+      }
+    }
+  };
+
+  const render = (fn) => {
+    renderFn = fn;
+    stateIdx = 0;
+    refIdx = 0;
+    effectIdx = 0;
+    lastRender = fn(React);
+    runEffects();
+    return lastRender;
+  };
+
+  const rerender = () => render(renderFn);
+
+  const unmount = () => {
+    for (const eff of effects) {
+      if (eff && typeof eff.cleanup === "function") {
+        eff.cleanup();
+        eff.cleanup = undefined;
+      }
+    }
+  };
+
+  return { render, rerender, unmount };
+}
+
+test("ToastCountdownBar follows live duration changes, keeps timer across inline callbacks, syncs blur pause, and clears pause state on unmount", () => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevCustomEvent = globalThis.CustomEvent;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+
+  const storage = makeMemoryStorage();
+  const win = makeFakeWindow();
+  win.localStorage = storage;
+
+  const docListeners = new Map();
+  let docFocused = true;
+  const doc = {
+    visibilityState: "visible",
+    hasFocus: () => docFocused,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of docListeners.get(event.type) ?? []) fn(event);
+    },
+  };
+
+  let nextTimerId = 1;
+  const activeTimers = new Map();
+  let clearedTimerCount = 0;
+
+  globalThis.window = win;
+  globalThis.document = doc;
+  globalThis.CustomEvent = class FakeCustomEvent {
+    constructor(type, init) {
+      this.type = type;
+      this.detail = init?.detail;
+    }
+  };
+  globalThis.setTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    activeTimers.set(id, { fn, ms });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    if (activeTimers.delete(id)) clearedTimerCount += 1;
+  };
+
+  const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+
+  try {
+    // Start in Permanent mode
+    writeToastDurationConfig({ mode: "permanent" }, storage, STORAGE_KEY_TOAST_DURATION, win);
+    const harness = createMiniReactHarness();
+    let dismissCalls = [];
+    let currentOnDismiss = (id) => dismissCalls.push({ source: "v1", id });
+
+    const renderBar = (React) =>
+      ToastCountdownBar({
+        React,
+        jsx,
+        toastId: "live-toast",
+        durationMs: null,
+        followConfiguredDuration: true,
+        onDismiss: currentOnDismiss,
+        toastType: "success",
+      });
+
+    let tree = harness.render(renderBar);
+    assert.equal(tree, null);
+    assert.equal(activeTimers.size, 0);
+
+    // Switch live from Permanent -> 1s custom
+    writeToastDurationConfig({ mode: "custom", customSeconds: 1 }, storage, STORAGE_KEY_TOAST_DURATION, win);
+    tree = harness.rerender();
+    assert.equal(tree.props["data-t3-toast-countdown"], "true");
+    assert.equal(tree.props.children.props.style.animationDuration, "1000ms");
+    assert.equal(tree.props.children.key, "1000");
+    assert.equal(activeTimers.size, 1);
+    assert.equal([...activeTimers.values()][0].ms, 1000);
+
+    // Inline callback identity change must NOT tear down or restart the timer
+    const timerIdBeforeRerender = [...activeTimers.keys()][0];
+    const clearedBefore = clearedTimerCount;
+    currentOnDismiss = (id) => dismissCalls.push({ source: "v2", id });
+    tree = harness.rerender();
+    assert.equal([...activeTimers.keys()][0], timerIdBeforeRerender);
+    assert.equal(clearedTimerCount, clearedBefore);
+
+    // Window blur pauses BOTH the JS timer and the CSS countdown bar
+    docFocused = false;
+    win.dispatchEvent({ type: "blur" });
+    tree = harness.rerender();
+    assert.equal(activeTimers.size, 0);
+    assert.equal(tree.props["data-t3-toast-paused"], "true");
+    assert.equal(tree.props.children.props.style.animationPlayState, "paused");
+
+    // Window focus resumes BOTH
+    docFocused = true;
+    win.dispatchEvent({ type: "focus" });
+    tree = harness.rerender();
+    assert.equal(activeTimers.size, 1);
+    assert.equal(tree.props["data-t3-toast-paused"], "false");
+    assert.equal(tree.props.children.props.style.animationPlayState, "running");
+
+    // Expiring calls the LATEST inline callback (v2)
+    const finalTimer = [...activeTimers.values()][0];
+    finalTimer.fn();
+    assert.deepEqual(dismissCalls, [{ source: "v2", id: "live-toast" }]);
+
+    // Hover and then unmount (manual dismissal) must clear pause map entry
+    setToastHoverPaused("live-toast", true);
+    assert.equal(isToastPaused("live-toast"), true);
+    harness.unmount();
+    assert.equal(isToastPaused("live-toast"), false);
+    assert.equal(getToastPauseStateSize(), 0);
+
+    // Leaving hover after cleanup must NOT recreate a stale record
+    setToastHoverPaused("live-toast", false);
+    setToastMenuPaused("live-toast", false);
+    assert.equal(getToastPauseStateSize(), 0);
+  } finally {
+    clearToastPauseState("live-toast");
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.CustomEvent = prevCustomEvent;
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.clearTimeout = prevClearTimeout;
+  }
 });
