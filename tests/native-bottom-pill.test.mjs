@@ -9136,7 +9136,7 @@ test("mo-ehbysv R1/R2: current-thread sidebar jump opens item detail, waits for 
   }
 });
 
-test("mo-ehbysv R3 #1: null-ID openPillItem opens list view for the requested tab instead of selecting an unrelated approval", () => {
+test("mo-ehbysv R3 #1 / mo-v9mt61 R9: null-ID question openPillItem does not expand or open an unrelated list/approval", () => {
   const host = makeStatefulReact();
   const unrelatedApproval = {
     id: "moq-appr-unrelated",
@@ -9180,9 +9180,9 @@ test("mo-ehbysv R3 #1: null-ID openPillItem opens list view for the requested ta
     title: "Collapsed question without ID",
   });
   tree = render();
-  assert.equal(tree.props["data-expanded"], "true");
+  assert.equal(tree.props["data-expanded"], "false", "null-ID question openPillItem must never expand into an unrelated list or approval");
   const backBtn = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
-  assert.equal(backBtn, null, "null-ID card must open list view, never blindly open an unrelated approval detail");
+  assert.equal(backBtn, null);
   host.cleanup();
 });
 

@@ -7029,9 +7029,12 @@ export function NativeBottomPill({
       setExpanded(true);
     } else {
       // Strict mo-v9mt61 rule: NEVER fall back to opening an unrelated Questions list when
-      // clicking a specific question ID that is already answered/stale/resolved (missing from
-      // open regularQuestions). Match the exact missing/expired approval behaviour.
-      if (targetId && !matchedQuestion) {
+      // clicking a question card without a concrete ID or one that is already answered/stale/resolved.
+      if (!targetId) {
+        pendingOpenTargetRef.current = null;
+        return false;
+      }
+      if (!matchedQuestion) {
         if (!questionsLoaded) {
           pendingOpenTargetRef.current = {
             kind: "question",
@@ -7126,10 +7129,12 @@ export function NativeBottomPill({
     expiredApprovals: expiredApprovalIds,
     settledQuestionIds: settledQuestionIdsRef.current,
     resolvedStatuses: resolvedCardStatusesRef.current,
+    questionsLoaded,
+    hasLoadError: Boolean(loadError),
   };
   useEffect(() => {
     notifyTranscriptCardsLiveStateChanged();
-  }, [regularQuestions, momentoApprovals, enrichedHostApprovals, expiredApprovalIds]);
+  }, [regularQuestions, momentoApprovals, enrichedHostApprovals, expiredApprovalIds, questionsLoaded, loadError]);
 
   useEffect(() => {
     const doc = globalThis.document;

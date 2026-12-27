@@ -1194,9 +1194,9 @@ test("mo-ehbysv R4 #1: collapsed question row extracts real ID from React Fiber 
   assert.ok(card3);
   assert.equal(card3.getAttribute("data-t3-transcript-card"), "question");
   assert.equal(card3.getAttribute("data-t3-card-id"), null);
+  assert.equal(card3.getAttribute("data-t3-card-openable"), "false", "ID-less question card must not be openable");
   card3.dispatch("click");
-  assert.equal(opened[2].kind, "question");
-  assert.equal(opened[2].id, null, "must never adopt unrelated approval ID");
+  assert.equal(opened.length, 2, "clicking ID-less question card must not dispatch a null target or open an unrelated list");
 
   const card4 = rowApprSharedQOnly.querySelector("[data-t3-transcript-card]");
   assert.ok(card4);
@@ -2732,4 +2732,111 @@ test("mo-v9mt61 R8: result ID beats earlier input ID, 5-block MCP results preser
   assert.equal(c4.getAttribute("data-t3-card-id"), "apr-wrap02");
   assert.equal(c4.getAttribute("data-t3-card-status"), "Expired");
   assert.equal(c4.getAttribute("data-t3-card-openable"), "false");
+});
+
+test("mo-v9mt61 R9: ID-less questions, deferred missing approvals, terminal Approved/Declined approvals, and prose status guard", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  // 1. ID-less question card must not be openable, must not dispatch null target, and becomes Closed once loaded
+  const r1 = doc.createElement("div");
+  r1.setAttribute("data-timeline-row-id", "row-r9-idless-q");
+  const b1 = doc.createElement("button");
+  b1.setAttribute("aria-expanded", "false");
+  b1.textContent = "momento__ask_user_question · Unmatched prompt";
+  r1.appendChild(b1);
+  root.appendChild(r1);
+
+  // 2. Missing approval transitions to Expired and non-openable after deferred questionsLoaded: true
+  const r2 = doc.createElement("div");
+  r2.setAttribute("data-timeline-row-id", "row-r9-missing-apr");
+  const b2 = doc.createElement("button");
+  b2.setAttribute("aria-expanded", "false");
+  b2.textContent = "request_approval · Deploy release";
+  b2.__reactProps$test = {
+    item: {
+      toolName: "request_approval",
+      output: JSON.stringify({ approval_id: "apr-missing-99", status: "open" }),
+    },
+  };
+  r2.appendChild(b2);
+  root.appendChild(r2);
+
+  // 3. Approved and Declined approvals are non-openable and never dispatch click events
+  const r3 = doc.createElement("div");
+  r3.setAttribute("data-timeline-row-id", "row-r9-approved");
+  const b3 = doc.createElement("button");
+  b3.setAttribute("aria-expanded", "false");
+  b3.textContent = "request_approval · Approved deploy";
+  b3.__reactProps$test = {
+    item: {
+      toolName: "request_approval",
+      output: JSON.stringify({ approval_id: "apr-ok-1", status: "approved" }),
+    },
+  };
+  r3.appendChild(b3);
+  root.appendChild(r3);
+
+  const r4 = doc.createElement("div");
+  r4.setAttribute("data-timeline-row-id", "row-r9-declined");
+  const b4 = doc.createElement("button");
+  b4.setAttribute("aria-expanded", "false");
+  b4.textContent = "request_approval · Declined deploy";
+  b4.__reactProps$test = {
+    item: {
+      toolName: "request_approval",
+      output: JSON.stringify({ approval_id: "apr-no-2", status: "declined" }),
+    },
+  };
+  r4.appendChild(b4);
+  root.appendChild(r4);
+
+  // 4. Prose "Previous status: answered" in title or reason must not parse as terminal status
+  const proseQ = detectTranscriptCard(
+    'momento__ask_user_question {"question_id":"moq-prose1","title":"Previous status: answered — confirm retry","status":"open"}',
+  );
+  assert.ok(proseQ);
+  assert.equal(proseQ.status, "Open");
+  const prosePlain = detectTranscriptCard(
+    "momento__ask_user_question\nquestion_id: moq-prose2\nreason: Previous status: answered during earlier run",
+  );
+  assert.ok(prosePlain);
+  assert.equal(prosePlain.status, "Open");
+
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r9",
+    onOpenItem: (item) => opened.push(item),
+    liveState: {
+      regularQuestions: [],
+      momentoApprovals: [],
+      hostApprovals: [],
+      questionsLoaded: true,
+      hasLoadError: false,
+    },
+  });
+  assert.equal(count, 4);
+
+  const c1 = r1.querySelector("[data-t3-transcript-card]");
+  assert.equal(c1.getAttribute("data-t3-card-status"), "Closed");
+  assert.equal(c1.getAttribute("data-t3-card-openable"), "false");
+  c1.dispatch("click");
+
+  const c2 = r2.querySelector("[data-t3-transcript-card]");
+  assert.equal(c2.getAttribute("data-t3-card-status"), "Expired");
+  assert.equal(c2.getAttribute("data-t3-card-openable"), "false");
+  c2.dispatch("click");
+
+  const c3 = r3.querySelector("[data-t3-transcript-card]");
+  assert.equal(c3.getAttribute("data-t3-card-status"), "Approved");
+  assert.equal(c3.getAttribute("data-t3-card-openable"), "false");
+  c3.dispatch("click");
+
+  const c4 = r4.querySelector("[data-t3-transcript-card]");
+  assert.equal(c4.getAttribute("data-t3-card-status"), "Declined");
+  assert.equal(c4.getAttribute("data-t3-card-openable"), "false");
+  c4.dispatch("click");
+
+  assert.equal(opened.length, 0, "none of ID-less, missing, approved, or declined cards may dispatch open events");
 });

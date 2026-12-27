@@ -24,8 +24,8 @@ const APPROVAL_PHRASE_RE = /\bapproval\s+(?:requested|required|pending|granted|a
 const TITLE_FIELD_RE = /["']?(?:title|question|summary|prompt|reason|label)["']?\s*[:=]\s*["']([^"'\n]{3,160})["']/i;
 const PLAIN_TITLE_LINE_RE = /^(?:title|question|summary|reason|label)\s*:\s*(.{3,160})$/im;
 const REQUEST_ID_FIELD_RE = /["']?(?:question_id|questionId|request_id|requestId|approval_id|approvalId)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]{3,120})["']?/i;
-const DECISION_FIELD_RE = /["']?decision["']?\s*[:=]\s*["']?(approved|granted|denied|declined|rejected|expired|timed_out|timed-out|cancelled|canceled|dismissed)["']?/i;
-const STATUS_FIELD_RE = /["']?(?:status|state|decision)["']?\s*[:=]\s*["']?(open|pending|waiting|answered|approved|granted|denied|declined|rejected|expired|timed_out|timed-out|closed|cancelled|canceled|resolved)["']?/i;
+const DECISION_FIELD_RE = /(?:^|[\n{,]\s*)["']?decision["']?\s*[:=]\s*["']?(approved|granted|denied|declined|rejected|expired|timed_out|timed-out|cancelled|canceled|dismissed)["']?/i;
+const STATUS_FIELD_RE = /(?:^|[\n{,]\s*)["']?(?:status|state|decision)["']?\s*[:=]\s*["']?(open|pending|waiting|answered|approved|granted|denied|declined|rejected|expired|timed_out|timed-out|closed|cancelled|canceled|resolved)["']?/i;
 
 const MAX_TITLE_LENGTH = 110;
 const DEFAULT_JUMP_TTL_MS = 12_000;
@@ -58,7 +58,7 @@ const STATUS_MAP = Object.freeze({
 const TERMINAL_STATUS_LABELS = new Set(["Answered", "Approved", "Declined", "Denied", "Expired", "Closed"]);
 
 const APPROVAL_PAYLOAD_FIELD_RE = /["']?(?:kind|type|category|request_kind|requestKind)["']?\s*[:=]\s*["']?approval["']?|["']?(?:approval_spec|approvalSpec|grant_scope|duration_select|is_approval|isApproval)["']?\s*[:=]/i;
-const ANSWERED_EVENT_RE = /\b(?:question[._-]answered|status\s*[:=]\s*["']?answered["']?)\b/i;
+const ANSWERED_EVENT_RE = /(?:^|[\n{,]\s*)status\s*[:=]\s*["']?answered["']?\b|\bquestion[._-]answered\b/i;
 const CANCELLED_EVENT_RE = /\b(?:question[._-](?:cancelled|canceled|dismissed)|approval[._-](?:cancelled|canceled|dismissed))\b/i;
 const APPROVED_EVENT_RE = /\b(?:approval\s+(?:approved|granted)|approval[._-](?:approved|granted|resolved)|decision\s*[:=]\s*["']?(?:approved|granted)["']?|approved(?=\s*(?:·|$|\n|\)|\])))/i;
 const DECLINED_EVENT_RE = /\b(?:approval\s+(?:denied|declined|rejected)|approval[._-](?:denied|declined|rejected)|decision\s*[:=]\s*["']?(?:denied|declined|rejected)["']?|(?:declined|denied|rejected)(?=\s*(?:·|$|\n|\)|\])))/i;
@@ -400,17 +400,19 @@ export function detectTranscriptCard(rawText, options = {}) {
   const statusHolder = { status: null };
   mergeFiberStatus(statusHolder, explicitStatus);
   mergeFiberStatus(statusHolder, jsonMeta?.status);
-  for (const m of combined.matchAll(new RegExp(DECISION_FIELD_RE.source, "gi"))) {
-    if (m[1]) mergeFiberStatus(statusHolder, m[1]);
+  if (!jsonMeta) {
+    for (const m of combined.matchAll(new RegExp(DECISION_FIELD_RE.source, "gi"))) {
+      if (m[1]) mergeFiberStatus(statusHolder, m[1]);
+    }
+    for (const m of combined.matchAll(new RegExp(STATUS_FIELD_RE.source, "gi"))) {
+      if (m[1]) mergeFiberStatus(statusHolder, m[1]);
+    }
+    if (APPROVED_EVENT_RE.test(combined)) mergeFiberStatus(statusHolder, "approved");
+    if (DECLINED_EVENT_RE.test(combined)) mergeFiberStatus(statusHolder, "declined");
+    if (EXPIRED_EVENT_RE.test(combined)) mergeFiberStatus(statusHolder, "expired");
+    if (CANCELLED_EVENT_RE.test(combined)) mergeFiberStatus(statusHolder, "closed");
+    if (ANSWERED_EVENT_RE.test(combined)) mergeFiberStatus(statusHolder, "answered");
   }
-  for (const m of combined.matchAll(new RegExp(STATUS_FIELD_RE.source, "gi"))) {
-    if (m[1]) mergeFiberStatus(statusHolder, m[1]);
-  }
-  if (APPROVED_EVENT_RE.test(combined)) mergeFiberStatus(statusHolder, "approved");
-  if (DECLINED_EVENT_RE.test(combined)) mergeFiberStatus(statusHolder, "declined");
-  if (EXPIRED_EVENT_RE.test(combined)) mergeFiberStatus(statusHolder, "expired");
-  if (CANCELLED_EVENT_RE.test(combined)) mergeFiberStatus(statusHolder, "closed");
-  if (ANSWERED_EVENT_RE.test(combined)) mergeFiberStatus(statusHolder, "answered");
   const status = normaliseStatusLabel(statusHolder.status ?? "open", "Open");
   const entryKey = kind === "approval" && id
     ? (id.startsWith("host:") || id.startsWith("momento:") ? id : (id.startsWith("moq-") || id.startsWith("moa-") ? `momento:${id}` : `host:${id}`))
@@ -474,6 +476,10 @@ export function resolveCardStatus(card, liveState = null) {
     if (card.id && settledQuestionIds && typeof settledQuestionIds.has === "function" && settledQuestionIds.has(card.id)) {
       return "Answered";
     }
+    if (!card.id && !card.entryKey && liveState.questionsLoaded === true && !liveState.hasLoadError) {
+      const current = normaliseStatusLabel(card.status, "Open");
+      return current !== "Open" ? current : "Closed";
+    }
     return normaliseStatusLabel(card.status, "Open");
   }
 
@@ -511,6 +517,10 @@ export function resolveCardStatus(card, liveState = null) {
       if (settledQuestionIds && typeof settledQuestionIds.has === "function" && settledQuestionIds.has(card.id)) {
         const current = normaliseStatusLabel(card.status, "Open");
         return current !== "Open" ? current : "Closed";
+      }
+      if (liveState.questionsLoaded === true && !liveState.hasLoadError) {
+        const current = normaliseStatusLabel(card.status, "Open");
+        return current !== "Open" ? current : "Expired";
       }
     }
     return normaliseStatusLabel(card.status, "Open");
@@ -618,9 +628,7 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
   button.appendChild(body);
   button.appendChild(badgeEl);
 
-  const isOpenable = kind === "approval"
-    ? Boolean(card.id || card.entryKey) && status !== "Expired"
-    : !TERMINAL_STATUS_LABELS.has(status);
+  const isOpenable = Boolean(card.id || card.entryKey) && !TERMINAL_STATUS_LABELS.has(status);
   button.setAttribute("data-t3-card-openable", isOpenable ? "true" : "false");
 
   const handleClick = (event) => {
@@ -630,13 +638,10 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
     const liveId = normaliseKeyPart(button.getAttribute?.("data-t3-card-id")) ?? card.id ?? null;
     const liveEntryKey = normaliseKeyPart(button.getAttribute?.("data-t3-card-entry-key")) ?? card.entryKey ?? null;
     const liveStatus = button.getAttribute?.("data-t3-card-status") ?? status;
-    // Never dispatch an approval open event without a real ID/entryKey or when expired,
-    // and never dispatch a question open event when already answered/resolved/closed/expired,
-    // so clicking a stale, expired, answered, or ID-less card can never fall back to an unrelated Questions list.
-    if (liveKind === "approval" && ((!liveId && !liveEntryKey) || liveStatus === "Expired")) {
-      return;
-    }
-    if (liveKind === "question" && TERMINAL_STATUS_LABELS.has(liveStatus)) {
+    // Never dispatch an open event without a real ID/entryKey or when already in a terminal status
+    // (Answered, Approved, Declined, Denied, Expired, Closed), so clicking a stale, terminal, or
+    // ID-less card can never fall back to an unrelated Questions list or dispatch a null target.
+    if ((!liveId && !liveEntryKey) || TERMINAL_STATUS_LABELS.has(liveStatus)) {
       return;
     }
     const payload = {
@@ -693,14 +698,12 @@ export function updateTranscriptCardStatus(el, status) {
     }
   }
   const cardKind = typeof el.getAttribute === "function" ? el.getAttribute("data-t3-transcript-card") : null;
-  if (cardKind === "approval") {
+  if (cardKind === "approval" || cardKind === "question") {
     const hasId = Boolean(
       normaliseKeyPart(el.getAttribute?.("data-t3-card-id"))
       || normaliseKeyPart(el.getAttribute?.("data-t3-card-entry-key")),
     );
-    el.setAttribute("data-t3-card-openable", hasId && label !== "Expired" ? "true" : "false");
-  } else if (cardKind === "question") {
-    el.setAttribute("data-t3-card-openable", !TERMINAL_STATUS_LABELS.has(label) ? "true" : "false");
+    el.setAttribute("data-t3-card-openable", hasId && !TERMINAL_STATUS_LABELS.has(label) ? "true" : "false");
   }
 }
 
@@ -2040,10 +2043,7 @@ function findMatchingExistingCardHostForRawNode(node, detected, root = null) {
 function enrichExistingRowCard(cardEl, detected) {
   if (!cardEl || !detected) return;
   const cardStatus = cardEl.getAttribute?.("data-t3-card-status") || detected.status || "Open";
-  const cardKind = cardEl.getAttribute?.("data-t3-transcript-card") || detected.kind;
-  const openable = cardKind === "approval"
-    ? cardStatus !== "Expired"
-    : !TERMINAL_STATUS_LABELS.has(cardStatus);
+  const openable = !TERMINAL_STATUS_LABELS.has(cardStatus);
   const existingId = cardEl.getAttribute?.("data-t3-card-id");
   if (!existingId && detected.id) {
     cardEl.setAttribute("data-t3-card-id", detected.id);
