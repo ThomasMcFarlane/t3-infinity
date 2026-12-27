@@ -6,7 +6,7 @@ const MOMENTO_BRIDGE_BRACKET_RE = /^\[momento-bridge\]/i;
 const MOMENTO_BRIDGE_COLON_RE = /^\[momento-bridge:/i;
 const MOMENTO_AUTOMATED_DELIVERY_RE = /^\[momento-bridge:\s*automated delivery\b[^\]]*\]/i;
 const MOMENTO_KNOWN_ENVELOPE_RE = /^\[momento-bridge:\s*(?:automated delivery|alert|escalation|question|approval|decision|notification|bridge|event|delivery|status|reminder|digest|update|board|task|momento)\b[^\]]*\]/i;
-const MOMENTO_KNOWN_HEADER_WORD_RE = /^(?:automated|alert|escalation|question|approval|decision|notification|bridge|event|delivery|status|reminder|digest|update|board|task|momento)\b/i;
+const MOMENTO_KNOWN_HEADER_WORD_RE = /^(?:automated|alert|escalation|question|approval|decision|notification|bridge|event|delivery|status|reminder|digest|update|board|task|momento)\s*[:—–|]/i;
 const T3_RELAY_WRAPPER_RE = /^\[T3 Code:[^\]]*\]\s*/i;
 const BARE_EVENT_TYPE_RE = /^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+$/i;
 const SYSTEM_EVENT_PREFIX = "[system-event]";
@@ -184,7 +184,7 @@ export function parseSystemEventMessage(text, options = {}) {
   }
 
   let bodyLines = lines.slice(1);
-  if (isMomentoColon && !restHeader && bodyLines.length > 0) {
+  if (isMomento && !restHeader && bodyLines.length > 0) {
     let firstBodyIdx = 0;
     while (firstBodyIdx < bodyLines.length && bodyLines[firstBodyIdx].trim() === "") {
       firstBodyIdx += 1;

@@ -82,6 +82,10 @@
   white-space: nowrap;
 }
 
+:root:not(.dark) .t3-system-event-state {
+  color: color-mix(in srgb, var(--message-foreground, var(--foreground, #18181b)) 72%, var(--muted-foreground, #52525b));
+}
+
 .t3-system-event-summary {
   flex: 1 1 auto;
   min-width: 5rem;
