@@ -7149,3 +7149,67 @@ test("NativeBottomPill R5: multi-prompt pagehide keeps in-flight Q1, UTF-8 byte 
     host.cleanup();
   }
 });
+
+test("mo-tda0su: expanded native bottom pill opens out of document flow as an upward overlay with reserved collapsed height and no vertical clipping", () => {
+  const pillCss = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
+  const slotCss = fs.readFileSync(path.join(__dirname, "../src/composer-widget-slot.css"), "utf8");
+
+  // 1. .t3-native-bottom-pill reserves only the collapsed pill footprint and never clips vertically.
+  const rootMatch = pillCss.match(/\.t3-native-bottom-pill\s*\{([^}]*)\}/);
+  assert.ok(rootMatch, ".t3-native-bottom-pill rule must exist");
+  const rootBody = rootMatch[1];
+  assert.match(rootBody, /--t3-np-collapsed-h:\s*38px/);
+  assert.match(rootBody, /--t3-np-pad-top:\s*6px/);
+  assert.match(rootBody, /--t3-np-pad-bottom:\s*8px/);
+  assert.match(rootBody, /min-height:\s*calc\(var\(--t3-np-collapsed-h\)\s*\+\s*var\(--t3-np-pad-top\)\s*\+\s*var\(--t3-np-pad-bottom\)\)/);
+  assert.match(rootBody, /overflow-x:\s*clip/);
+  assert.match(rootBody, /overflow-y:\s*visible/);
+
+  // 2. Expanded / animating .ast-shell opens out of document flow anchored to bottom of pill footprint.
+  const openShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell:not\(\.is-closed\)\s*\{([^}]*)\}/);
+  assert.ok(openShellMatch, ".ast-shell:not(.is-closed) overlay rule must exist");
+  const openShellBody = openShellMatch[1];
+  assert.match(openShellBody, /position:\s*absolute/);
+  assert.match(openShellBody, /bottom:\s*var\(--t3-np-pad-bottom\)/);
+  assert.match(openShellBody, /z-index:\s*30/);
+  assert.match(openShellBody, /left:\s*0/);
+  assert.match(openShellBody, /right:\s*0/);
+  assert.match(openShellBody, /margin-inline:\s*auto/);
+  assert.match(openShellBody, /max-height:\s*min\(72vh,\s*calc\(100dvh\s*-\s*180px\)\)/);
+  assert.doesNotMatch(openShellBody, /max-height:\s*100%/);
+
+  // 3. Animating shell keeps viewport-bounded max-height instead of collapsing to 100% of reserved slot.
+  const animShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-height-anim\s*\{([^}]*)\}/);
+  assert.ok(animShellMatch, ".ast-shell.is-height-anim rule must exist");
+  assert.match(animShellMatch[1], /max-height:\s*min\(72vh,\s*calc\(100dvh\s*-\s*180px\)\)/);
+  assert.doesNotMatch(animShellMatch[1], /max-height:\s*100%/);
+
+  // 4. Collapsed .ast-shell stays in normal flow so stale banners still fit cleanly.
+  const closedShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-closed\s*\{([^}]*)\}/);
+  assert.ok(closedShellMatch, ".ast-shell.is-closed rule must exist");
+  assert.match(closedShellMatch[1], /position:\s*relative/);
+
+  // 5. Lightbox remains above the expanded overlay.
+  const lightboxMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.mo-preview-lightbox\s*\{([^}]*)\}/);
+  assert.ok(lightboxMatch, ".mo-preview-lightbox rule must exist");
+  assert.match(lightboxMatch[1], /position:\s*fixed/);
+  assert.match(lightboxMatch[1], /z-index:\s*9999/);
+
+  // 6. Ancestors do not clip vertically.
+  const stackMatch = slotCss.match(/\[data-chat-composer-stack="true"\]\s*\{([^}]*)\}/);
+  assert.ok(stackMatch, "[data-chat-composer-stack=\"true\"] rule must exist");
+  assert.match(stackMatch[1], /overflow-y:\s*visible/);
+
+  const slotMatch = slotCss.match(/\.t3-composer-widget-slot\s*\{([^}]*)\}/);
+  assert.ok(slotMatch, ".t3-composer-widget-slot rule must exist");
+  assert.match(slotMatch[1], /overflow-x:\s*clip/);
+  assert.match(slotMatch[1], /overflow-y:\s*visible/);
+
+  const widgetsMatch = slotCss.match(/\.t3-composer-pill-widgets\s*\{([^}]*)\}/);
+  assert.ok(widgetsMatch, ".t3-composer-pill-widgets rule must exist");
+  assert.match(widgetsMatch[1], /overflow-x:\s*clip/);
+  assert.match(widgetsMatch[1], /overflow-y:\s*visible/);
+
+  // 7. Mobile (<=400px) updates padding variables consistently so overlay bottom stays locked.
+  assert.match(pillCss, /@media\s*\(max-width:\s*400px\)\s*\{[\s\S]*?--t3-np-pad-top:\s*4px;[\s\S]*?--t3-np-pad-x:\s*4px;[\s\S]*?--t3-np-pad-bottom:\s*6px;/);
+});
