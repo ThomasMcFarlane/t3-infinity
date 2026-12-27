@@ -7006,9 +7006,19 @@ export function NativeBottomPill({
             entryKey: resolvedKey,
             chatKey: payload.chatKey ?? chatKey ?? null,
           };
+          // Clear any unrelated open detail while waiting so it cannot remain visible
+          // if this target approval resolves as missing or expired.
+          setExpandedInputId(null);
+          setExpandedApprovalKey(null);
+          lockedOpenTabRef.current = null;
+          setExpanded(false);
           return true;
         }
         pendingOpenTargetRef.current = null;
+        setExpandedInputId(null);
+        setExpandedApprovalKey(null);
+        lockedOpenTabRef.current = null;
+        setExpanded(false);
         return false;
       }
       pendingOpenTargetRef.current = null;
@@ -7082,8 +7092,12 @@ export function NativeBottomPill({
     if (questionsLoaded) {
       pendingOpenTargetRef.current = null;
       if (pending.kind === "approval") {
-        // Exact target approval was missing or expired after load. Never open or flash
-        // unrelated Questions or another approval's list.
+        // Exact target approval was missing or expired after load. Clear any unrelated
+        // open selection and collapse cleanly so another approval never stays visible.
+        setExpandedInputId(null);
+        setExpandedApprovalKey(null);
+        lockedOpenTabRef.current = null;
+        setExpanded(false);
         return;
       }
       setExpandedInputId(null);

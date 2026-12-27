@@ -9381,6 +9381,89 @@ test("mo-v9mt61 R1 #2: async deferred approval open never flashes Questions or u
   });
 });
 
+test("mo-v9mt61 R2: missing or expired approval click during loading clears an already-open unrelated approval detail", async () => {
+  const chatKey = "hq0:thread-r2-clear";
+  const unrelatedApproval = {
+    id: "moq-unrelated-open",
+    status: "open",
+    title: "Unrelated open approval",
+    chat_key: chatKey,
+    thread_key: chatKey,
+    approval: {
+      action: "grant_secret",
+      summary: "Unrelated already-open approval summary",
+      options: [{ id: "approved", label: "Approve" }, { id: "declined", label: "Decline" }],
+    },
+    prompts: [],
+  };
+
+  let resolveQuestions;
+  const questionsPromise = new Promise((resolve) => { resolveQuestions = resolve; });
+  const fakeClient = {
+    listQuestionsForThread() { return questionsPromise; },
+    listQuestions() { return questionsPromise; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+  };
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey, threadId: "thread-r2-clear", environmentId: "hq0", scope: "thread" },
+      initialExpanded: false,
+      initialQuestions: [unrelatedApproval],
+      disableLiveUpdates: false,
+    });
+    host.flush();
+    return t;
+  };
+
+  try {
+    render();
+    // Precondition: an unrelated approval detail is ALREADY OPEN in the pill while loading.
+    requestOpenPillItem({
+      kind: "approval",
+      id: unrelatedApproval.id,
+      entryKey: `momento:${unrelatedApproval.id}`,
+      chatKey,
+      title: unrelatedApproval.title,
+    });
+    const initiallyOpen = render();
+    assert.equal(initiallyOpen.props["data-expanded"], "true", "precondition: unrelated approval detail must be open");
+    assert.match(collectText(initiallyOpen), /Unrelated already-open approval summary/);
+
+    // Click [Open] on a missing/expired approval while questionsPromise is still pending.
+    requestOpenPillItem({
+      kind: "approval",
+      id: "moa-missing-while-open",
+      entryKey: "momento:moa-missing-while-open",
+      chatKey,
+      title: "Missing approval",
+    });
+    const whileLoading = render();
+    assert.equal(whileLoading.props["data-expanded"], "false", "must clear and collapse immediately while loading");
+    assert.doesNotMatch(collectText(whileLoading), /Unrelated already-open approval summary/);
+
+    // Resolve load with only the unrelated approval present (target stays missing/expired).
+    resolveQuestions([unrelatedApproval]);
+    await new Promise((r) => setTimeout(r, 0));
+    render();
+    const afterLoad = render();
+    assert.equal(afterLoad.props["data-expanded"], "false", "must remain collapsed after missing/expired approval resolves");
+    assert.doesNotMatch(
+      collectText(afterLoad),
+      /Unrelated already-open approval summary/,
+      "must not leave the unrelated approval detail open after loading completes",
+    );
+  } finally {
+    host.cleanup();
+  }
+});
+
 test("mo-ehbysv R3 #4: sidebar jump preserves detail selection while pill data loads asynchronously", async () => {
   cancelTranscriptJump();
   let resolveQuestions;
