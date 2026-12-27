@@ -4058,26 +4058,34 @@ export function VoiceTranscriptPopover({
   }, [display.text]);
 
   useLayoutEffectHook(() => {
-    if (!layerRef) {
+    if (!layerRef && !anchorEl && !voiceDockEl) {
       setOverlayStyle(null);
       return undefined;
     }
     const measure = () => {
-      const layerEl = layerRef.current;
-      if (!layerEl || typeof layerEl.getBoundingClientRect !== "function") {
-        setOverlayStyle(null);
-        return;
-      }
-      const containerEl = layerEl.closest?.(".t3-split-root") ?? layerEl;
-      if (typeof containerEl.getBoundingClientRect !== "function") {
+      const layerEl = layerRef?.current ?? null;
+      const containerEl = layerRef
+        ? (layerEl?.closest?.(".t3-split-root") ?? layerEl)
+        : (anchorEl ?? voiceDockEl);
+      if (!containerEl || typeof containerEl.getBoundingClientRect !== "function") {
         setOverlayStyle(null);
         return;
       }
       const lRect = containerEl.getBoundingClientRect();
-      const paneHost = anchorEl?.closest?.("[data-t3-split-chat]") ?? containerEl;
-      const hRect = typeof paneHost.getBoundingClientRect === "function"
+      const paneHost = layerRef
+        ? (anchorEl?.closest?.("[data-t3-split-chat]") ?? containerEl)
+        : (anchorEl?.closest?.("[data-t3-split-chat], .t3-split-root")
+          ?? voiceDockEl?.closest?.("[data-t3-split-chat], .t3-split-root")
+          ?? null);
+      const win = globalThis.window;
+      const hRect = paneHost && typeof paneHost.getBoundingClientRect === "function"
         ? paneHost.getBoundingClientRect()
-        : lRect;
+        : (layerRef
+          ? lRect
+          : (typeof win?.innerWidth === "number" && Number.isFinite(win.innerWidth)
+            && typeof win?.innerHeight === "number" && Number.isFinite(win.innerHeight)
+            ? { left: 0, top: 0, right: win.innerWidth, bottom: win.innerHeight, width: win.innerWidth, height: win.innerHeight }
+            : null));
 
       let anchorTop = Number.POSITIVE_INFINITY;
       let anchorRect = null;
@@ -4099,7 +4107,7 @@ export function VoiceTranscriptPopover({
           anchorRect = vRect;
         }
       }
-      const visibleOverlays = typeof layerEl.querySelectorAll === "function"
+      const visibleOverlays = layerEl && typeof layerEl.querySelectorAll === "function"
         ? layerEl.querySelectorAll('.t3-warm-embed-item[data-visible="true"]')
         : [];
       for (const itemEl of visibleOverlays) {
@@ -4110,11 +4118,11 @@ export function VoiceTranscriptPopover({
         }
       }
       if (!Number.isFinite(anchorTop)) {
-        anchorTop = hRect.bottom - 56;
+        anchorTop = hRect ? hRect.bottom - 56 : lRect.top;
       }
 
-      const paneLeft = Math.round((hRect.left - lRect.left) * 100) / 100;
-      const paneWidth = Math.max(0, Math.round(hRect.width * 100) / 100);
+      const paneLeft = hRect ? Math.round((hRect.left - lRect.left) * 100) / 100 : 0;
+      const paneWidth = hRect ? Math.max(0, Math.round(hRect.width * 100) / 100) : Math.max(0, Math.round(lRect.width * 100) / 100);
       const colLeft = anchorRect ? Math.round((anchorRect.left - lRect.left) * 100) / 100 : paneLeft;
       const colWidth = anchorRect ? Math.max(0, Math.round(anchorRect.width * 100) / 100) : paneWidth;
       const effectiveWidth = colWidth > 0 ? Math.min(paneWidth, colWidth) : paneWidth;
@@ -4122,7 +4130,9 @@ export function VoiceTranscriptPopover({
       const maxWidth = Math.max(160, Math.min(440, Math.floor(effectiveWidth - 16)));
       const gap = 8;
       const topMargin = 8;
-      const availableAbove = Math.floor((anchorTop - gap) - (hRect.top + topMargin));
+      const availableAbove = hRect
+        ? Math.floor((anchorTop - gap) - (hRect.top + topMargin))
+        : 220;
 
       let next;
       if (availableAbove >= 96) {
@@ -4179,8 +4189,10 @@ export function VoiceTranscriptPopover({
     const RO = win?.ResizeObserver ?? globalThis.ResizeObserver;
     if (typeof RO === "function") {
       ro = new RO(scheduleMeasure);
-      const layerEl = layerRef.current;
-      const containerEl = layerEl?.closest?.(".t3-split-root") ?? layerEl;
+      const layerEl = layerRef?.current ?? null;
+      const containerEl = layerRef
+        ? (layerEl?.closest?.(".t3-split-root") ?? layerEl)
+        : (anchorEl ?? voiceDockEl);
       if (containerEl) ro.observe(containerEl);
       const observedForResize = new Set();
       const observeWithAncestors = (targetEl) => {
@@ -4205,7 +4217,7 @@ export function VoiceTranscriptPopover({
       if (voiceDockEl && voiceDockEl !== anchorEl) {
         observeWithAncestors(voiceDockEl);
       }
-      if (typeof layerEl?.querySelectorAll === "function") {
+      if (layerEl && typeof layerEl.querySelectorAll === "function") {
         for (const itemEl of layerEl.querySelectorAll(".t3-warm-embed-item")) {
           ro.observe(itemEl);
         }
@@ -4217,7 +4229,7 @@ export function VoiceTranscriptPopover({
     let mo = null;
     const MO = win?.MutationObserver ?? globalThis.MutationObserver;
     if (typeof MO === "function") {
-      const layerEl = layerRef.current;
+      const layerEl = layerRef?.current ?? null;
       if (layerEl) {
         const observedItems = new Set();
         const observeOverlayItems = () => {
@@ -5339,6 +5351,8 @@ export function ComposerWidgetSlot({
           chatKey,
           voiceDockStore,
           onClose: closeTranscript,
+          anchorEl: slotElementRef.current ?? voiceDockEl ?? null,
+          voiceDockEl: voiceDockEl ?? null,
         }, "voice-transcript-popover")]
         : []),
     ],

@@ -1351,6 +1351,126 @@ test("mo-1j2mzu R2: hosted VoiceTranscriptPopover anchors above voiceDockEl when
   }
 });
 
+test("mo-1j2mzu R3: inline fallback VoiceTranscriptPopover anchors above voiceDockEl without layerRef", () => {
+  const voiceDockStore = createVoiceDockStore();
+  const chatKey = "hq0:thread-mo-1j2mzu-r3";
+  voiceDockStore.setVoiceDockActive(chatKey, true);
+  voiceDockStore.setVoiceStatus(chatKey, {
+    active: true,
+    phase: "recording",
+    transcript: "inline fallback dock anchor check",
+  });
+
+  const roObserved = new Set();
+  let roCallback = null;
+  class FakeRO {
+    constructor(cb) { roCallback = cb; }
+    observe(el) { roObserved.add(el); }
+    disconnect() { roObserved.clear(); }
+  }
+
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 760,
+    ResizeObserver: FakeRO,
+    requestAnimationFrame: (cb) => { cb(); return 1; },
+    cancelAnimationFrame() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    // 1. Desktop inline fallback: slotEl (height 36px) sits below voiceDockEl (top 629.2).
+    // Containing block is slotEl (bottom 739.2), so bottom = 739.2 - 629.2 + 8 = 118px.
+    const pillShell = {
+      nodeType: 1,
+      getBoundingClientRect: () => ({ left: 436, right: 844, top: 620, bottom: 739.2, width: 408, height: 119.2 }),
+    };
+    let dockTop = 629.2;
+    const voiceDockEl = {
+      nodeType: 1,
+      parentElement: pillShell,
+      getBoundingClientRect: () => ({ left: 436, right: 844, top: dockTop, bottom: dockTop + 29, width: 408, height: 29 }),
+    };
+    const slotEl = {
+      nodeType: 1,
+      getBoundingClientRect: () => ({ left: 320, right: 960, top: 703.2, bottom: 739.2, width: 640, height: 36 }),
+    };
+    pillShell.parentElement = slotEl;
+
+    const popReact = makeFakeReact();
+    const renderPop = (anchorEl, dockEl) => {
+      popReact.resetRender();
+      return VoiceTranscriptPopover({
+        React: popReact.React,
+        jsx,
+        chatKey,
+        voiceDockStore,
+        onClose: () => {},
+        layerRef: null,
+        anchorEl,
+        voiceDockEl: dockEl,
+      });
+    };
+
+    renderPop(slotEl, voiceDockEl);
+    let popTree = renderPop(slotEl, voiceDockEl);
+    assert.equal(popTree.props["data-t3-voice-transcript-hosted"], "false");
+    assert.equal(popTree.props.style.left, "320px", "centers on slotEl column");
+    assert.equal(popTree.props.style.bottom, "118px", "clears voiceDockEl top (629.2) by 8px from slotEl bottom (739.2)");
+    assert.equal(popTree.props.style.top, "auto", "does not flip over the composer slot");
+    assert.equal(popTree.props.style.maxWidth, "440px");
+    assert.ok(roObserved.has(slotEl), "ResizeObserver observes slotEl");
+    assert.ok(roObserved.has(voiceDockEl), "ResizeObserver observes voiceDockEl");
+    assert.ok(roObserved.has(pillShell), "ResizeObserver observes voiceDockEl ancestors");
+
+    // 2. Mobile inline fallback: narrow viewport where dock wraps higher above slotEl.
+    globalThis.window.innerWidth = 390;
+    globalThis.window.innerHeight = 844;
+    dockTop = 640;
+    const mobileSlotEl = {
+      nodeType: 1,
+      getBoundingClientRect: () => ({ left: 16, right: 374, top: 740, bottom: 776, width: 358, height: 36 }),
+    };
+    const mobileDockEl = {
+      nodeType: 1,
+      parentElement: mobileSlotEl,
+      getBoundingClientRect: () => ({ left: 20, right: 370, top: dockTop, bottom: dockTop + 29, width: 350, height: 29 }),
+    };
+    roObserved.clear();
+    renderPop(mobileSlotEl, mobileDockEl);
+    popTree = renderPop(mobileSlotEl, mobileDockEl);
+    assert.equal(popTree.props.style.left, "179px", "centers on mobile slotEl column");
+    assert.equal(popTree.props.style.bottom, "144px", "clears mobile voiceDockEl top (640) by 8px from slotEl bottom (776)");
+    assert.equal(popTree.props.style.top, "auto");
+    assert.equal(popTree.props.style.maxWidth, "342px", "clamps maxWidth to mobile slot width minus 16px");
+
+    // 3. Repositions when voiceDockEl moves upward on mobile.
+    dockTop = 610;
+    roCallback?.();
+    popTree = renderPop(mobileSlotEl, mobileDockEl);
+    assert.equal(popTree.props.style.bottom, "174px", "tracks upward movement of inline voiceDockEl");
+
+    // 4. Without layerRef, anchorEl, or voiceDockEl, leaves style undefined (CSS fallback).
+    renderPop(null, null);
+    const barePop = renderPop(null, null);
+    assert.equal(barePop.props.style, undefined);
+
+    // 5. Fallback when no paneHost and no window dimensions are present still anchors above dock.
+    delete globalThis.window.innerWidth;
+    delete globalThis.window.innerHeight;
+    renderPop(mobileSlotEl, mobileDockEl);
+    popTree = renderPop(mobileSlotEl, mobileDockEl);
+    assert.equal(popTree.props.style.bottom, "174px");
+    assert.equal(popTree.props.style.top, "auto");
+
+    popReact.cleanup();
+  } finally {
+    globalThis.window = prevWin;
+  }
+});
+
 test("mo-sgieg3: voiceSlotRect parsing, computeInsetVoiceDockStyle, unregisterDockHost, and compact inset CSS", () => {
   // 1. normaliseVoiceSlotRect validates strict finite numbers and rejects coerced types/invalid bounds.
   assert.deepEqual(
