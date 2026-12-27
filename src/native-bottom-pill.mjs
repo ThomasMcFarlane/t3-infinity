@@ -180,6 +180,11 @@ function buildMonogram(name) {
 
 /* ---- Safe React-only Question Markdown renderer (zero innerHTML / XSS-safe) ---- */
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const MAX_IMAGE_DATA_URI_BYTES = 262_144;
+const SAFE_RASTER_DATA_URI_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+=*$/i;
+const SAFE_MOMENTO_ATTACHMENT_PATH_RE = /^\/api\/v1\/projects\/([^/]+)\/([^/]+)\/attachments\/([^/]+)$/;
+const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c)/i;
+const STANDALONE_IMAGE_LINE_RE = /^!\[([^\]]*)\]\(([^)\s]+(?:\s+"[^"]*")?)\)$/;
 
 export function safeQuestionLinkHref(rawHref) {
   if (typeof rawHref !== "string") return null;
@@ -201,7 +206,202 @@ export function safeQuestionLinkHref(rawHref) {
   return null;
 }
 
-function renderInlineMarkdown(jsx, source, { stopLinkPropagation = false, keyPrefix = "in" } = {}) {
+/**
+ * Validate a question image URL (option preview or inline Markdown image).
+ * Allows:
+ * - Relative Momento attachment paths: `/api/v1/projects/{org}/{repo}/attachments/{id}` (needsAuth: true)
+ * - Same-origin Momento attachment URLs: `https://<momentoOrigin>/api/v1/projects/...` (needsAuth: true)
+ * - Safe `https:` URLs (needsAuth: false — never attach Bearer auth)
+ * - Raster `data:image/{png,jpeg,webp,gif};base64,...` up to 256 KiB (needsAuth: false)
+ * Strictly rejects `javascript:`, `vbscript:`, `data:text/html`, `data:image/svg+xml`, credentials, control chars, `//`.
+ */
+export function safeQuestionImageUrl(rawUrl, momentoOrigin = null) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith("//") || CONTROL_CHAR_RE.test(trimmed)) return null;
+
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("javascript:") || lower.startsWith("vbscript:")) return null;
+
+  if (lower.startsWith("data:")) {
+    if (trimmed.length > MAX_IMAGE_DATA_URI_BYTES) return null;
+    if (!SAFE_RASTER_DATA_URI_RE.test(trimmed)) return null;
+    return { url: trimmed, needsAuth: false, kind: "data" };
+  }
+
+  if (trimmed.startsWith("/")) {
+    if (trimmed.includes("\\") || ENCODED_TRAVERSAL_RE.test(trimmed)) return null;
+    const rawSegments = trimmed.split("/");
+    if (rawSegments.some((seg) => seg === "." || seg === "..")) return null;
+    try {
+      const baseOrigin = momentoOrigin ? new URL(String(momentoOrigin)).origin : "https://momento.invalid";
+      const parsed = new URL(trimmed, baseOrigin);
+      if (parsed.origin !== baseOrigin || parsed.search || parsed.hash) return null;
+      const match = SAFE_MOMENTO_ATTACHMENT_PATH_RE.exec(parsed.pathname);
+      if (!match || match.slice(1).some((seg) => seg === "." || seg === "..")) return null;
+      return { url: parsed.pathname, needsAuth: true, kind: "attachment" };
+    } catch {
+      return null;
+    }
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (parsed.username || parsed.password || !parsed.hostname) return null;
+
+    if (momentoOrigin) {
+      let normalizedMomentoOrigin = null;
+      try {
+        normalizedMomentoOrigin = new URL(String(momentoOrigin)).origin;
+      } catch {
+        normalizedMomentoOrigin = null;
+      }
+      if (normalizedMomentoOrigin && parsed.origin === normalizedMomentoOrigin) {
+        if (
+          !trimmed.includes("\\")
+          && !ENCODED_TRAVERSAL_RE.test(trimmed)
+          && !parsed.search
+          && !parsed.hash
+          && !parsed.pathname.split("/").some((seg) => seg === "." || seg === "..")
+        ) {
+          const match = SAFE_MOMENTO_ATTACHMENT_PATH_RE.exec(parsed.pathname);
+          if (match && !match.slice(1).some((seg) => seg === "." || seg === "..")) {
+            return { url: parsed.href, needsAuth: true, kind: "attachment" };
+          }
+        }
+        return null;
+      }
+    }
+
+    if (proto === "https:") {
+      return { url: parsed.href, needsAuth: false, kind: "external" };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function extractOptionPreview(option) {
+  if (!option || typeof option !== "object") return null;
+  const preview = option.preview && typeof option.preview === "object" ? option.preview : null;
+  const rawImageUrl = (typeof preview?.image_url === "string" && preview.image_url.trim())
+    || (typeof option.image_url === "string" && option.image_url.trim())
+    || null;
+  if (!rawImageUrl) return null;
+  const caption = (typeof preview?.caption === "string" && preview.caption.trim())
+    || (typeof option.caption === "string" && option.caption.trim())
+    || null;
+  const alt = (typeof preview?.alt === "string" && preview.alt.trim())
+    || (typeof option.alt === "string" && option.alt.trim())
+    || (typeof option.label === "string" && option.label.trim())
+    || "";
+  const aspectRatio = (typeof preview?.aspect_ratio === "string" && preview.aspect_ratio.trim()) || null;
+  return { imageUrl: rawImageUrl, caption, alt, aspectRatio };
+}
+
+function stripMarkdownImageTitle(rawTarget) {
+  if (typeof rawTarget !== "string") return "";
+  const trimmed = rawTarget.trim();
+  const titleMatch = trimmed.match(/^(\S+)\s+"[^"]*"$/);
+  return titleMatch ? titleMatch[1] : trimmed;
+}
+
+export function collectMarkdownImageUrls(source, momentoOrigin = null) {
+  const text = typeof source === "string" ? source : "";
+  if (!text || !text.includes("![")) return [];
+  const urls = [];
+  const seen = new Set();
+  const re = /!\[[^\]]*\]\(([^)]+)\)/g;
+  let match;
+  while ((match = re.exec(text)) !== null) {
+    const rawTarget = stripMarkdownImageTitle(match[1]);
+    const info = safeQuestionImageUrl(rawTarget, momentoOrigin);
+    if (info && info.needsAuth && !seen.has(info.url)) {
+      seen.add(info.url);
+      urls.push(info.url);
+    }
+  }
+  return urls;
+}
+
+function renderZoomIcon(jsx, key = "zoom-ico") {
+  return jsx("svg", {
+    width: 14,
+    height: 14,
+    viewBox: "0 0 16 16",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: "1.6",
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    "aria-hidden": "true",
+    focusable: "false",
+    children: [
+      jsx("circle", { cx: "7", cy: "7", r: "4.5" }, "c"),
+      jsx("path", { d: "M10.5 10.5L14 14" }, "h"),
+    ],
+  }, key);
+}
+
+function renderMarkdownImageNode(jsx, {
+  alt,
+  rawUrl,
+  momentoOrigin = null,
+  resolveImageSrc = null,
+  onZoomImage = null,
+  block = false,
+  key = "img",
+}) {
+  const info = safeQuestionImageUrl(rawUrl, momentoOrigin);
+  if (!info) return null;
+  const resolvedSrc = typeof resolveImageSrc === "function"
+    ? resolveImageSrc(rawUrl)
+    : (info.needsAuth ? null : info.url);
+  const label = alt || "Image preview";
+  const wrapClass = block ? "qm-image-block" : "qm-image-wrap";
+  const wrapTag = block ? "div" : "span";
+  return jsx(wrapTag, {
+    className: wrapClass,
+    "data-t3-pill-md-image": "true",
+    children: [
+      ...(resolvedSrc
+        ? [jsx("img", {
+          className: "qm-image",
+          src: resolvedSrc,
+          alt: alt || "",
+          loading: "lazy",
+        }, "img")]
+        : [jsx(wrapTag, {
+          className: "qm-image-placeholder",
+          children: label,
+        }, "ph")]),
+      ...(resolvedSrc && typeof onZoomImage === "function"
+        ? [jsx("button", {
+          type: "button",
+          className: "mo-preview-zoom-btn",
+          "aria-label": `Zoom ${label}`,
+          title: `Inspect ${label}`,
+          onClick: (event) => {
+            event?.stopPropagation?.();
+            event?.preventDefault?.();
+            onZoomImage({ src: resolvedSrc, alt: alt || "", caption: "", label });
+          },
+          children: renderZoomIcon(jsx, "zico"),
+        }, "zoom")]
+        : []),
+    ],
+  }, key);
+}
+
+function renderInlineMarkdown(jsx, source, {
+  stopLinkPropagation = false,
+  keyPrefix = "in",
+  momentoOrigin = null,
+  resolveImageSrc = null,
+  onZoomImage = null,
+} = {}) {
   const text = typeof source === "string" ? source : "";
   if (!text) return null;
   const nodes = [];
@@ -245,6 +445,34 @@ function renderInlineMarkdown(jsx, source, { stopLinkPropagation = false, keyPre
       continue;
     }
 
+    // Markdown image: ![alt](url) — MUST be parsed BEFORE [label](href)
+    if (text[cursor] === "!" && text[cursor + 1] === "[") {
+      const closeBracket = text.indexOf("]", cursor + 2);
+      if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
+        const closeParen = text.indexOf(")", closeBracket + 2);
+        if (closeParen !== -1) {
+          const alt = text.slice(cursor + 2, closeBracket);
+          const rawUrl = stripMarkdownImageTitle(text.slice(closeBracket + 2, closeParen));
+          const imgNode = renderMarkdownImageNode(jsx, {
+            alt,
+            rawUrl,
+            momentoOrigin,
+            resolveImageSrc,
+            onZoomImage,
+            block: false,
+            key: `${keyPrefix}-img-${tokIdx++}`,
+          });
+          if (imgNode) {
+            nodes.push(imgNode);
+          } else {
+            pushText(alt);
+          }
+          cursor = closeParen + 1;
+          continue;
+        }
+      }
+    }
+
     // Markdown link: [label](href)
     if (text[cursor] === "[") {
       const closeBracket = text.indexOf("]", cursor + 1);
@@ -256,6 +484,9 @@ function renderInlineMarkdown(jsx, source, { stopLinkPropagation = false, keyPre
           const safeHref = safeQuestionLinkHref(rawHref);
           const labelChildren = renderInlineMarkdown(jsx, label, {
             stopLinkPropagation,
+            momentoOrigin,
+            resolveImageSrc,
+            onZoomImage,
             keyPrefix: `${keyPrefix}-l${tokIdx}`,
           });
           if (safeHref) {
@@ -291,6 +522,9 @@ function renderInlineMarkdown(jsx, source, { stopLinkPropagation = false, keyPre
           jsx("strong", {
             children: renderInlineMarkdown(jsx, inner, {
               stopLinkPropagation,
+              momentoOrigin,
+              resolveImageSrc,
+              onZoomImage,
               keyPrefix: `${keyPrefix}-b${tokIdx}`,
             }),
           }, `${keyPrefix}-b-${tokIdx++}`),
@@ -309,6 +543,9 @@ function renderInlineMarkdown(jsx, source, { stopLinkPropagation = false, keyPre
           jsx("del", {
             children: renderInlineMarkdown(jsx, inner, {
               stopLinkPropagation,
+              momentoOrigin,
+              resolveImageSrc,
+              onZoomImage,
               keyPrefix: `${keyPrefix}-d${tokIdx}`,
             }),
           }, `${keyPrefix}-d-${tokIdx++}`),
@@ -336,6 +573,9 @@ function renderInlineMarkdown(jsx, source, { stopLinkPropagation = false, keyPre
           jsx("em", {
             children: renderInlineMarkdown(jsx, inner, {
               stopLinkPropagation,
+              momentoOrigin,
+              resolveImageSrc,
+              onZoomImage,
               keyPrefix: `${keyPrefix}-i${tokIdx}`,
             }),
           }, `${keyPrefix}-i-${tokIdx++}`),
@@ -370,15 +610,52 @@ function splitTableRow(line) {
   return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
 }
 
-export function renderQuestionMarkdown(jsx, text, { inline = false, stopLinkPropagation = false } = {}, key = "md") {
+function measureListIndent(line) {
+  let indent = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === " ") indent += 1;
+    else if (ch === "\t") indent += 2;
+    else break;
+  }
+  return indent;
+}
+
+function parseListLine(line) {
+  const trimmedStart = line.trimStart();
+  const ulMatch = trimmedStart.match(/^[-*+]\s+(.*)$/);
+  if (ulMatch) {
+    return { type: "ul", indent: measureListIndent(line), text: ulMatch[1] };
+  }
+  const olMatch = trimmedStart.match(/^\d+\.\s+(.*)$/);
+  if (olMatch) {
+    return { type: "ol", indent: measureListIndent(line), text: olMatch[1] };
+  }
+  return null;
+}
+
+export function renderQuestionMarkdown(jsx, text, {
+  inline = false,
+  stopLinkPropagation = false,
+  momentoOrigin = null,
+  resolveImageSrc = null,
+  onZoomImage = null,
+} = {}, key = "md") {
   const raw = typeof text === "string" ? text.replace(/\r\n?/g, "\n") : "";
   if (!raw) return null;
+
+  const inlineOpts = {
+    stopLinkPropagation,
+    momentoOrigin,
+    resolveImageSrc,
+    onZoomImage,
+  };
 
   if (inline) {
     return jsx("span", {
       className: "question-markdown is-inline",
       "data-t3-pill-markdown": "inline",
-      children: renderInlineMarkdown(jsx, raw, { stopLinkPropagation, keyPrefix: `${key}-il` }),
+      children: renderInlineMarkdown(jsx, raw, { ...inlineOpts, keyPrefix: `${key}-il` }),
     }, key);
   }
 
@@ -395,10 +672,63 @@ export function renderQuestionMarkdown(jsx, text, { inline = false, stopLinkProp
     if (/^#{1,6}\s+/.test(trimmed)) return true;
     if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) return true;
     if (/^>\s?/.test(trimmed)) return true;
-    if (/^[-*+]\s+/.test(line.trimStart())) return true;
-    if (/^\d+\.\s+/.test(line.trimStart())) return true;
+    if (STANDALONE_IMAGE_LINE_RE.test(trimmed)) return true;
+    if (parseListLine(line)) return true;
     if (line.includes("|") && idx + 1 < lines.length && isTableSeparatorLine(lines[idx + 1])) return true;
     return false;
+  };
+
+  const parseListBlock = (startIdx, listKeyPrefix) => {
+    const first = parseListLine(lines[startIdx]);
+    if (!first) return { node: null, nextIdx: startIdx };
+    const listType = first.type;
+    const baseIndent = first.indent;
+    const items = [];
+    let cursor = startIdx;
+
+    while (cursor < lines.length) {
+      const parsed = parseListLine(lines[cursor]);
+      if (!parsed) break;
+      if (parsed.indent < baseIndent) break;
+      if (parsed.indent === baseIndent && parsed.type !== listType) break;
+
+      if (parsed.indent > baseIndent) {
+        const nested = parseListBlock(cursor, `${listKeyPrefix}-sub-${items.length}`);
+        if (nested.node && items.length > 0) {
+          items[items.length - 1].children.push(nested.node);
+          cursor = nested.nextIdx;
+          continue;
+        }
+        break;
+      }
+
+      items.push({ text: parsed.text, children: [] });
+      cursor += 1;
+
+      while (cursor < lines.length) {
+        const nextParsed = parseListLine(lines[cursor]);
+        if (!nextParsed || nextParsed.indent <= baseIndent) break;
+        const nested = parseListBlock(cursor, `${listKeyPrefix}-sub-${items.length - 1}-${cursor}`);
+        if (!nested.node) break;
+        items[items.length - 1].children.push(nested.node);
+        cursor = nested.nextIdx;
+      }
+    }
+
+    const node = jsx(listType, {
+      children: items.map((item, li) => {
+        const inlineContent = renderInlineMarkdown(jsx, item.text, {
+          ...inlineOpts,
+          keyPrefix: `${listKeyPrefix}-${li}`,
+        });
+        const liChildren = item.children.length > 0
+          ? [inlineContent, ...item.children]
+          : inlineContent;
+        return jsx("li", { children: liChildren }, `li-${li}`);
+      }),
+    }, listKeyPrefix);
+
+    return { node, nextIdx: cursor };
   };
 
   while (i < lines.length) {
@@ -458,6 +788,29 @@ export function renderQuestionMarkdown(jsx, text, { inline = false, stopLinkProp
       continue;
     }
 
+    // Standalone block-level image line: ![alt](url)
+    const imgMatch = trimmed.match(STANDALONE_IMAGE_LINE_RE);
+    if (imgMatch) {
+      const alt = imgMatch[1];
+      const rawUrl = stripMarkdownImageTitle(imgMatch[2]);
+      const imgNode = renderMarkdownImageNode(jsx, {
+        alt,
+        rawUrl,
+        momentoOrigin,
+        resolveImageSrc,
+        onZoomImage,
+        block: true,
+        key: `${key}-img-${bIdx++}`,
+      });
+      if (imgNode) {
+        blocks.push(imgNode);
+      } else if (alt) {
+        blocks.push(jsx("p", { children: alt }, `${key}-imgfb-${bIdx++}`));
+      }
+      i += 1;
+      continue;
+    }
+
     // Heading
     const headingMatch = trimmed.match(/^(#{1,6})\s+(.*)$/);
     if (headingMatch) {
@@ -465,7 +818,7 @@ export function renderQuestionMarkdown(jsx, text, { inline = false, stopLinkProp
       const tag = `h${level}`;
       blocks.push(
         jsx(tag, {
-          children: renderInlineMarkdown(jsx, headingMatch[2], { stopLinkPropagation, keyPrefix: `${key}-h${bIdx}` }),
+          children: renderInlineMarkdown(jsx, headingMatch[2], { ...inlineOpts, keyPrefix: `${key}-h${bIdx}` }),
         }, `${key}-h-${bIdx++}`),
       );
       i += 1;
@@ -489,7 +842,7 @@ export function renderQuestionMarkdown(jsx, text, { inline = false, stopLinkProp
       blocks.push(
         jsx("blockquote", {
           children: jsx("p", {
-            children: renderInlineMarkdown(jsx, quoteLines.join("\n"), { stopLinkPropagation, keyPrefix: `${key}-q${bIdx}` }),
+            children: renderInlineMarkdown(jsx, quoteLines.join("\n"), { ...inlineOpts, keyPrefix: `${key}-q${bIdx}` }),
           }, "p"),
         }, `${key}-bq-${bIdx++}`),
       );
@@ -512,7 +865,7 @@ export function renderQuestionMarkdown(jsx, text, { inline = false, stopLinkProp
               children: jsx("tr", {
                 children: headers.map((cell, ci) =>
                   jsx("th", {
-                    children: renderInlineMarkdown(jsx, cell, { stopLinkPropagation, keyPrefix: `${key}-th${bIdx}-${ci}` }),
+                    children: renderInlineMarkdown(jsx, cell, { ...inlineOpts, keyPrefix: `${key}-th${bIdx}-${ci}` }),
                   }, `th-${ci}`),
                 ),
               }, "tr"),
@@ -522,7 +875,7 @@ export function renderQuestionMarkdown(jsx, text, { inline = false, stopLinkProp
                 jsx("tr", {
                   children: headers.map((_, ci) =>
                     jsx("td", {
-                      children: renderInlineMarkdown(jsx, row[ci] ?? "", { stopLinkPropagation, keyPrefix: `${key}-td${bIdx}-${ri}-${ci}` }),
+                      children: renderInlineMarkdown(jsx, row[ci] ?? "", { ...inlineOpts, keyPrefix: `${key}-td${bIdx}-${ri}-${ci}` }),
                     }, `td-${ci}`),
                   ),
                 }, `tr-${ri}`),
@@ -534,41 +887,12 @@ export function renderQuestionMarkdown(jsx, text, { inline = false, stopLinkProp
       continue;
     }
 
-    // Unordered list
-    if (/^[-*+]\s+/.test(line.trimStart())) {
-      const items = [];
-      while (i < lines.length && /^[-*+]\s+/.test(lines[i].trimStart())) {
-        items.push(lines[i].trimStart().replace(/^[-*+]\s+/, ""));
-        i += 1;
-      }
-      blocks.push(
-        jsx("ul", {
-          children: items.map((itemText, li) =>
-            jsx("li", {
-              children: renderInlineMarkdown(jsx, itemText, { stopLinkPropagation, keyPrefix: `${key}-ul${bIdx}-${li}` }),
-            }, `li-${li}`),
-          ),
-        }, `${key}-ul-${bIdx++}`),
-      );
-      continue;
-    }
-
-    // Ordered list
-    if (/^\d+\.\s+/.test(line.trimStart())) {
-      const items = [];
-      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trimStart())) {
-        items.push(lines[i].trimStart().replace(/^\d+\.\s+/, ""));
-        i += 1;
-      }
-      blocks.push(
-        jsx("ol", {
-          children: items.map((itemText, li) =>
-            jsx("li", {
-              children: renderInlineMarkdown(jsx, itemText, { stopLinkPropagation, keyPrefix: `${key}-ol${bIdx}-${li}` }),
-            }, `li-${li}`),
-          ),
-        }, `${key}-ol-${bIdx++}`),
-      );
+    // Unordered / Ordered list (supports nested sub-lists by indentation)
+    const listStart = parseListLine(line);
+    if (listStart) {
+      const { node, nextIdx } = parseListBlock(i, `${key}-${listStart.type}-${bIdx++}`);
+      if (node) blocks.push(node);
+      i = nextIdx > i ? nextIdx : i + 1;
       continue;
     }
 
@@ -581,7 +905,7 @@ export function renderQuestionMarkdown(jsx, text, { inline = false, stopLinkProp
     }
     blocks.push(
       jsx("p", {
-        children: renderInlineMarkdown(jsx, paraLines.join("\n"), { stopLinkPropagation, keyPrefix: `${key}-p${bIdx}` }),
+        children: renderInlineMarkdown(jsx, paraLines.join("\n"), { ...inlineOpts, keyPrefix: `${key}-p${bIdx}` }),
       }, `${key}-p-${bIdx++}`),
     );
   }
@@ -2297,6 +2621,8 @@ export function NativeBottomPill({
   }));
   const [serverProjectIcons, setServerProjectIcons] = useState(() => ({}));
   const [resolvedIconDataUris, setResolvedIconDataUris] = useState(() => ({}));
+  const [resolvedImageUrls, setResolvedImageUrls] = useState(() => ({}));
+  const [lightbox, setLightbox] = useState(null);
   const [failedIconUrls, setFailedIconUrls] = useState(() => new Set());
   const [mediaObjectUrls, setMediaObjectUrls] = useState(() => ({}));
   const [mediaLoadState, setMediaLoadState] = useState(() => ({}));
@@ -2330,8 +2656,15 @@ export function NativeBottomPill({
 
   const fileInputRef = useRef(null);
   const composerTextareaRef = useRef(null);
+  const lightboxCloseBtnRef = useRef(null);
+  const lightboxPrevFocusRef = useRef(null);
+  const lightboxOpenRef = useRef(false);
   const attachmentLocalSeqRef = useRef(0);
   const fetchedIconAttemptedRef = useRef(new Set());
+  const fetchedImageAttemptedRef = useRef(new Set());
+  const imageObjectUrlsRef = useRef(new Map());
+  const imageAbortByUrlRef = useRef(new Map());
+  const lastImageContextKeyRef = useRef(null);
   const mediaObjectUrlsRef = useRef(new Map());
   const mediaAbortByUrlRef = useRef(new Map());
   const mediaLoadStateRef = useRef(new Map());
@@ -2380,6 +2713,94 @@ export function NativeBottomPill({
     }
     return rawUrl;
   }, [resolveRawProjectIconUrl, failedIconUrls, isMomentoApiIconUrl, client, resolvedIconDataUris]);
+
+  const resolveQuestionImageSrc = useCallback((rawUrl) => {
+    const info = safeQuestionImageUrl(rawUrl, momentoOrigin);
+    if (!info) return null;
+    if (!info.needsAuth) return info.url;
+    if (Object.prototype.hasOwnProperty.call(resolvedImageUrls, info.url)) {
+      return resolvedImageUrls[info.url] || null;
+    }
+    return null;
+  }, [momentoOrigin, resolvedImageUrls]);
+
+  // Revoke any created blob object URLs and abort in-flight image fetches on unmount.
+  useEffect(() => {
+    const objectUrls = imageObjectUrlsRef.current;
+    const abortByUrl = imageAbortByUrlRef.current;
+    return () => {
+      for (const ac of abortByUrl.values()) {
+        try {
+          ac.abort();
+        } catch {
+          // Best-effort abort.
+        }
+      }
+      abortByUrl.clear();
+      for (const objUrl of objectUrls.values()) {
+        try {
+          globalThis?.URL?.revokeObjectURL?.(objUrl);
+        } catch {
+          // Best-effort revoke.
+        }
+      }
+      objectUrls.clear();
+      fetchedImageAttemptedRef.current.clear();
+    };
+  }, []);
+
+  // Manage focus entry/restore and keyboard trap while lightbox is open.
+  const isLightboxOpen = Boolean(lightbox);
+  useEffect(() => {
+    const wasOpen = lightboxOpenRef.current;
+    lightboxOpenRef.current = isLightboxOpen;
+    if (isLightboxOpen && !wasOpen) {
+      lightboxPrevFocusRef.current = globalThis?.document?.activeElement ?? null;
+      lightboxCloseBtnRef.current?.focus?.();
+    } else if (!isLightboxOpen && wasOpen) {
+      const prevEl = lightboxPrevFocusRef.current;
+      lightboxPrevFocusRef.current = null;
+      if (prevEl && prevEl.isConnected !== false && typeof prevEl.focus === "function") {
+        try {
+          prevEl.focus();
+        } catch {
+          // Best-effort focus restore.
+        }
+      }
+    }
+  }, [isLightboxOpen]);
+
+  // Trap Tab/Space/Enter and close lightbox on Escape even if focus moved outside the pill root.
+  useEffect(() => {
+    if (!lightbox) return undefined;
+    const target = globalThis?.window ?? globalThis?.document ?? null;
+    if (!target || typeof target.addEventListener !== "function") return undefined;
+    const onKeyDown = (event) => {
+      const key = event?.key;
+      if (key === "Escape") {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        setLightbox(null);
+        return;
+      }
+      if (key === "Tab") {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        lightboxCloseBtnRef.current?.focus?.();
+        return;
+      }
+      if (key === " " || key === "Spacebar" || key === "Enter") {
+        if (event?.target !== lightboxCloseBtnRef.current) {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+        }
+      }
+    };
+    target.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      target.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [lightbox]);
 
   // Synchronous in-flight submission guard so rapid double-clicks or Enter+click
   // can NEVER fire duplicate POST /api/v1/questions/{id}/answer requests.
@@ -3042,6 +3463,152 @@ export function NativeBottomPill({
     waitingCount,
   });
 
+  // Lazily resolve Bearer-authenticated Momento attachment images only when the pill is
+  // expanded on the input tab, and only for the active question's context + active prompt.
+  const activeQuestionForImages = (effectiveExpanded && effectiveTab === "input")
+    ? ((expandedInputId && regularQuestions.find((q) => q?.id === expandedInputId))
+      || (regularQuestions.length === 1 ? regularQuestions[0] : null))
+    : null;
+  useEffect(() => {
+    const canFetchBlob = typeof client?.fetchAttachmentBlob === "function";
+    if (!canFetchBlob) return undefined;
+
+    const qPrompts = Array.isArray(activeQuestionForImages?.prompts) ? activeQuestionForImages.prompts : EMPTY_LIST;
+    const rawStep = activeQuestionForImages ? (stepIndexByQuestionId[activeQuestionForImages.id] ?? 0) : 0;
+    const stepIndex = qPrompts.length > 0 ? Math.max(0, Math.min(qPrompts.length - 1, rawStep)) : 0;
+    const currentImageContextKey = activeQuestionForImages ? `${activeQuestionForImages.id}:${stepIndex}` : null;
+    const imageContextChanged = lastImageContextKeyRef.current !== currentImageContextKey;
+    if (imageContextChanged) {
+      lastImageContextKeyRef.current = currentImageContextKey;
+      setLightbox(null);
+    }
+
+    const activeUrls = new Set();
+    const collectFromUrl = (rawUrl) => {
+      const info = safeQuestionImageUrl(rawUrl, momentoOrigin);
+      if (info && info.needsAuth) activeUrls.add(info.url);
+    };
+    if (activeQuestionForImages) {
+      if (activeQuestionForImages?.context) {
+        for (const u of collectMarkdownImageUrls(String(activeQuestionForImages.context), momentoOrigin)) {
+          activeUrls.add(u);
+        }
+      }
+      const activePrompt = qPrompts[stepIndex] ?? null;
+      if (activePrompt) {
+        if (activePrompt?.prompt) {
+          for (const u of collectMarkdownImageUrls(String(activePrompt.prompt), momentoOrigin)) {
+            activeUrls.add(u);
+          }
+        }
+        const opts = Array.isArray(activePrompt?.options) ? activePrompt.options : EMPTY_LIST;
+        for (const opt of opts) {
+          const preview = extractOptionPreview(opt);
+          if (preview?.imageUrl) collectFromUrl(preview.imageUrl);
+          if (opt?.label) {
+            for (const u of collectMarkdownImageUrls(String(opt.label), momentoOrigin)) {
+              activeUrls.add(u);
+            }
+          }
+          if (opt?.description) {
+            for (const u of collectMarkdownImageUrls(String(opt.description), momentoOrigin)) {
+              activeUrls.add(u);
+            }
+          }
+        }
+      }
+    }
+
+    // Abort in-flight fetches, revoke object URLs, and clear failed entries no longer active.
+    const objectUrls = imageObjectUrlsRef.current;
+    const abortByUrl = imageAbortByUrlRef.current;
+    for (const [url, ac] of abortByUrl.entries()) {
+      if (!activeUrls.has(url)) {
+        try {
+          ac.abort();
+        } catch {
+          // Best-effort abort.
+        }
+        abortByUrl.delete(url);
+        fetchedImageAttemptedRef.current.delete(url);
+      }
+    }
+    const removedUrls = [];
+    const revokedObjUrls = new Set();
+    for (const url of Array.from(fetchedImageAttemptedRef.current)) {
+      const isFailedReuseOnContextChange = imageContextChanged && !objectUrls.has(url) && !abortByUrl.has(url);
+      if (!activeUrls.has(url) || isFailedReuseOnContextChange) {
+        const objUrl = objectUrls.get(url);
+        if (objUrl) {
+          try {
+            globalThis?.URL?.revokeObjectURL?.(objUrl);
+          } catch {
+            // Best-effort revoke.
+          }
+          objectUrls.delete(url);
+          revokedObjUrls.add(objUrl);
+        }
+        fetchedImageAttemptedRef.current.delete(url);
+        removedUrls.push(url);
+      }
+    }
+    if (revokedObjUrls.size > 0) {
+      setLightbox((prev) => (prev && revokedObjUrls.has(prev.src) ? null : prev));
+    }
+    if (removedUrls.length > 0) {
+      setResolvedImageUrls((prev) => {
+        const next = { ...prev };
+        for (const u of removedUrls) delete next[u];
+        return next;
+      });
+    }
+
+    const needed = [];
+    for (const url of activeUrls) {
+      if (!fetchedImageAttemptedRef.current.has(url)) needed.push(url);
+    }
+    if (needed.length === 0) return undefined;
+
+    for (const url of needed) {
+      const ac = new AbortController();
+      abortByUrl.set(url, ac);
+      fetchedImageAttemptedRef.current.add(url);
+      void client.fetchAttachmentBlob(url, { kind: "image", signal: ac.signal }).then((blob) => {
+        if (abortByUrl.get(url) === ac) abortByUrl.delete(url);
+        if (ac.signal.aborted) {
+          fetchedImageAttemptedRef.current.delete(url);
+          return;
+        }
+        if (!blob || typeof globalThis?.URL?.createObjectURL !== "function") {
+          setResolvedImageUrls((prev) => ({ ...prev, [url]: null }));
+          return;
+        }
+        const objUrl = globalThis.URL.createObjectURL(blob);
+        const prevObjUrl = objectUrls.get(url);
+        if (prevObjUrl && prevObjUrl !== objUrl) {
+          try {
+            globalThis?.URL?.revokeObjectURL?.(prevObjUrl);
+          } catch {
+            // Best-effort revoke.
+          }
+        }
+        objectUrls.set(url, objUrl);
+        setResolvedImageUrls((prev) => {
+          if (prev[url] === objUrl) return prev;
+          return { ...prev, [url]: objUrl };
+        });
+      }).catch(() => {
+        if (abortByUrl.get(url) === ac) abortByUrl.delete(url);
+        if (ac.signal.aborted) {
+          fetchedImageAttemptedRef.current.delete(url);
+          return;
+        }
+        setResolvedImageUrls((prev) => ({ ...prev, [url]: null }));
+      });
+    }
+    return undefined;
+  }, [client, momentoOrigin, activeQuestionForImages, stepIndexByQuestionId]);
+
   const activeMediaQuestion = useMemoHook(() => {
     if (!effectiveExpanded || effectiveTab !== "input") return null;
     if (expandedInputId) {
@@ -3061,7 +3628,36 @@ export function NativeBottomPill({
     const rawStep = stepIndexByQuestionId[activeMediaQuestion.id] ?? 0;
     const stepIndex = Math.max(0, Math.min(qPrompts.length - 1, rawStep));
     const entries = collectAuthorizedMediaEntries(activeMediaQuestion, momentoOrigin, { promptIndex: stepIndex });
-    return entries.map((e) => `${e.kind}:${e.url}`).sort().join("\n");
+    // Option image_url previews (without video_url) are fetched and rendered by the
+    // dedicated image-lightbox pipeline above, so skip duplicate image fetches here.
+    const optionImageUrls = new Set();
+    const activePrompt = qPrompts[stepIndex] ?? null;
+    const opts = Array.isArray(activePrompt?.options) ? activePrompt.options : EMPTY_LIST;
+    for (const opt of opts) {
+      if (opt?.preview && typeof opt.preview === "object" && !opt.preview.video_url && opt.preview.image_url) {
+        const safeOptImg = sanitizeMediaUrl(opt.preview.image_url, { allowedOrigin: momentoOrigin, allowDataImage: false });
+        if (safeOptImg) optionImageUrls.add(safeOptImg);
+      }
+    }
+    const promptMediaImageUrls = new Set();
+    const promptMedia = Array.isArray(activePrompt?.media) ? activePrompt.media : EMPTY_LIST;
+    for (const m of promptMedia) {
+      if (m && typeof m === "object") {
+        if (m.kind === "image" && m.url) {
+          const safeUrl = sanitizeMediaUrl(m.url, { allowedOrigin: momentoOrigin, allowDataImage: false });
+          if (safeUrl) promptMediaImageUrls.add(safeUrl);
+        }
+        if (m.poster_url) {
+          const safePoster = sanitizeMediaUrl(m.poster_url, { allowedOrigin: momentoOrigin, allowDataImage: false });
+          if (safePoster) promptMediaImageUrls.add(safePoster);
+        }
+      }
+    }
+    return entries
+      .filter((e) => !(e.kind === "image" && optionImageUrls.has(e.url) && !promptMediaImageUrls.has(e.url)))
+      .map((e) => `${e.kind}:${e.url}`)
+      .sort()
+      .join("\n");
   }, [activeMediaQuestion, stepIndexByQuestionId, momentoOrigin]);
 
   useEffect(() => {
@@ -3938,12 +4534,33 @@ export function NativeBottomPill({
 
   const handleContainerKeyDown = useCallback((event) => {
     event?.stopPropagation?.();
-    if (event?.key === "Escape" && effectiveExpanded) {
-      event?.preventDefault?.();
-      captureLiveShellHeight();
-      setExpanded(false);
+    const key = event?.key;
+    if (lightbox) {
+      if (key === "Escape") {
+        event?.preventDefault?.();
+        setLightbox(null);
+        return;
+      }
+      if (key === "Tab") {
+        event?.preventDefault?.();
+        lightboxCloseBtnRef.current?.focus?.();
+        return;
+      }
+      if (key === " " || key === "Spacebar" || key === "Enter") {
+        if (event?.target !== lightboxCloseBtnRef.current) {
+          event?.preventDefault?.();
+        }
+        return;
+      }
     }
-  }, [effectiveExpanded, captureLiveShellHeight]);
+    if (key === "Escape") {
+      if (effectiveExpanded) {
+        event?.preventDefault?.();
+        captureLiveShellHeight();
+        setExpanded(false);
+      }
+    }
+  }, [lightbox, effectiveExpanded, captureLiveShellHeight]);
 
   const handleContainerStopPropagation = useCallback((event) => {
     event?.stopPropagation?.();
@@ -4218,7 +4835,12 @@ export function NativeBottomPill({
                   ...(question.context
                     ? [jsx("div", {
                       className: "ast-qcontext",
-                      children: renderQuestionMarkdown(jsx, String(question.context), { inline: false }, "ctx-md"),
+                      children: renderQuestionMarkdown(jsx, String(question.context), {
+                        inline: false,
+                        momentoOrigin,
+                        resolveImageSrc: resolveQuestionImageSrc,
+                        onZoomImage: setLightbox,
+                      }, "ctx-md"),
                     }, "ctx")]
                     : []),
                   ...(activePrompt
@@ -4228,7 +4850,12 @@ export function NativeBottomPill({
                       children: [
                         jsx("div", {
                           className: "ast-qtitle",
-                          children: renderQuestionMarkdown(jsx, activePrompt.prompt || "", { inline: false }, "pt-md"),
+                          children: renderQuestionMarkdown(jsx, activePrompt.prompt || "", {
+                            inline: false,
+                            momentoOrigin,
+                            resolveImageSrc: resolveQuestionImageSrc,
+                            onZoomImage: setLightbox,
+                          }, "pt-md"),
                         }, "pt"),
                         ...(Array.isArray(activePrompt.media) && activePrompt.media.length > 0
                           ? (() => {
@@ -4371,136 +4998,128 @@ export function NativeBottomPill({
                             "aria-label": activePrompt.prompt || undefined,
                             children: options.map((opt) => {
                               const picked = promptDraft.selectedOptionIds.includes(opt.id);
-                              const preview = opt?.preview && typeof opt.preview === "object" ? opt.preview : null;
-                              const previewVideoSafe = preview?.video_url
-                                ? sanitizeMediaUrl(preview.video_url, { allowedOrigin: momentoOrigin, allowDataImage: false })
+                              const rawPreview = opt?.preview && typeof opt.preview === "object" ? opt.preview : null;
+                              const previewVideoSafe = rawPreview?.video_url
+                                ? sanitizeMediaUrl(rawPreview.video_url, { allowedOrigin: momentoOrigin, allowDataImage: false })
                                 : null;
                               const previewVideoSrc = previewVideoSafe
-                                ? resolveRenderableMediaSrc(preview.video_url, { kind: "video", allowDataImage: false })
+                                ? resolveRenderableMediaSrc(rawPreview.video_url, { kind: "video", allowDataImage: false })
                                 : null;
-                              const previewPosterSrc = preview?.poster_url
-                                ? resolveRenderableMediaSrc(preview.poster_url, { kind: "image", allowDataImage: true })
+                              const previewPosterSrc = rawPreview?.poster_url
+                                ? resolveRenderableMediaSrc(rawPreview.poster_url, { kind: "image", allowDataImage: true })
                                 : null;
-                              const previewImageSafe = !preview?.video_url && preview?.image_url
-                                ? sanitizeMediaUrl(preview.image_url, { allowedOrigin: momentoOrigin, allowDataImage: true })
+                              const previewCaption = typeof rawPreview?.caption === "string" && rawPreview.caption.trim()
+                                ? rawPreview.caption.trim()
                                 : null;
-                              const previewImageSrc = previewImageSafe
-                                ? resolveRenderableMediaSrc(preview.image_url, { kind: "image", allowDataImage: true })
+                              const previewAlt = typeof rawPreview?.alt === "string" ? rawPreview.alt : (opt.label || "");
+                              const previewRatio = sanitizeAspectRatio(rawPreview?.aspect_ratio);
+                              const previewText = !rawPreview?.video_url && !rawPreview?.image_url && typeof rawPreview?.html === "string" && rawPreview.html.trim()
+                                ? rawPreview.html.trim()
                                 : null;
-                              const previewCaption = typeof preview?.caption === "string" && preview.caption.trim()
-                                ? preview.caption.trim()
-                                : null;
-                              const previewAlt = typeof preview?.alt === "string" ? preview.alt : (opt.label || "");
-                              const previewRatio = sanitizeAspectRatio(preview?.aspect_ratio);
-                              const previewText = !preview?.video_url && !preview?.image_url && typeof preview?.html === "string" && preview.html.trim()
-                                ? preview.html.trim()
-                                : null;
-                              const hasPreviewNode = Boolean(previewVideoSafe || previewImageSafe || previewText);
-                              const optButton = jsx("button", {
+                              const hasSiblingMediaPreview = Boolean(previewVideoSafe || previewText);
+                              const preview = hasSiblingMediaPreview ? null : extractOptionPreview(opt);
+                              const previewSrc = preview ? resolveQuestionImageSrc(preview.imageUrl) : null;
+                              const mdInlineOpts = {
+                                inline: true,
+                                stopLinkPropagation: true,
+                                momentoOrigin,
+                                resolveImageSrc: resolveQuestionImageSrc,
+                                onZoomImage: setLightbox,
+                              };
+                              const optionBtn = jsx("button", {
                                 type: "button",
                                 role: activePrompt.multi_select ? "checkbox" : "radio",
                                 "aria-checked": picked ? "true" : "false",
-                                className: `ast-qopt${picked ? " is-picked" : ""}`,
+                                className: `ast-qopt${picked ? " is-picked" : ""}${preview ? " has-preview" : ""}`,
                                 "data-t3-pill-option-id": opt.id,
                                 disabled: isSubmitting,
                                 onClick: (event) => handleOptionToggle(question, activePrompt, opt.id, event),
-                                children: jsx("span", {
-                                  className: "ast-qopt-main",
-                                  children: [
-                                    jsx("span", {
-                                      className: `ast-qind${activePrompt.multi_select ? " is-box" : ""}`,
-                                      "aria-hidden": "true",
-                                      children: picked ? renderCheckIcon(jsx, "chk") : null,
-                                    }, "ind"),
-                                    jsx("span", {
-                                      className: "ast-qopt-text",
+                                children: [
+                                  ...(preview
+                                    ? [jsx("span", {
+                                      className: "ast-qopt-preview-box",
                                       children: [
-                                        jsx("span", {
-                                          className: "ast-qopt-label",
-                                          children: opt.description
-                                            ? [
-                                              renderQuestionMarkdown(jsx, opt.label || "", { inline: true, stopLinkPropagation: true }, `lbl-md-${opt.id}`),
-                                              jsx("span", {
-                                                className: "ast-qopt-desc",
-                                                children: renderQuestionMarkdown(jsx, opt.description, { inline: true, stopLinkPropagation: true }, `desc-md-${opt.id}`),
-                                              }, "desc"),
-                                            ]
-                                            : renderQuestionMarkdown(jsx, opt.label || "", { inline: true, stopLinkPropagation: true }, `lbl-md-${opt.id}`),
-                                        }, "lbl"),
-                                        ...(opt.recommended
-                                          ? [jsx("span", { className: "ast-qopt-rec", children: "Recommended" }, "rec")]
+                                        ...(previewSrc
+                                          ? [jsx("img", {
+                                            className: "ast-qopt-preview-img",
+                                            src: previewSrc,
+                                            alt: preview.alt || opt.label || "",
+                                            loading: "lazy",
+                                          }, "pimg")]
+                                          : [jsx("span", {
+                                            className: "ast-qopt-preview-placeholder",
+                                            children: preview.alt || "Loading preview…",
+                                          }, "pph")]),
+                                        ...(preview.caption
+                                          ? [jsx("span", {
+                                            className: "ast-qopt-preview-caption",
+                                            children: preview.caption,
+                                          }, "pcap")]
                                           : []),
                                       ],
-                                    }, "txt"),
-                                  ],
-                                }, "main"),
-                              }, hasPreviewNode ? "btn" : opt.id);
-                              if (!hasPreviewNode) return optButton;
-                              const previewNode = previewVideoSafe
-                                ? (previewVideoSrc
-                                  ? jsx("div", {
-                                    className: "ast-qopt-preview",
-                                    "data-t3-pill-option-preview": "video",
+                                    }, "pbox")]
+                                    : []),
+                                  jsx("span", {
+                                    className: "ast-qopt-main",
                                     children: [
-                                      jsx("video", {
-                                        className: "ast-qopt-preview-video",
-                                        src: previewVideoSrc,
-                                        poster: previewPosterSrc || undefined,
-                                        controls: true,
-                                        playsInline: true,
-                                        preload: "metadata",
-                                        "aria-label": previewAlt || undefined,
-                                        style: previewRatio ? { aspectRatio: previewRatio } : undefined,
-                                        onClick: (ev) => ev?.stopPropagation?.(),
-                                      }, "pvid"),
-                                      ...(previewCaption
-                                        ? [jsx("div", { className: "ast-qmedia-caption", children: previewCaption }, "pcap")]
-                                        : []),
+                                      jsx("span", {
+                                        className: `ast-qind${activePrompt.multi_select ? " is-box" : ""}`,
+                                        "aria-hidden": "true",
+                                        children: picked ? renderCheckIcon(jsx, "chk") : null,
+                                      }, "ind"),
+                                      jsx("span", {
+                                        className: "ast-qopt-text",
+                                        children: [
+                                          jsx("span", {
+                                            className: "ast-qopt-label",
+                                            children: opt.description
+                                              ? [
+                                                renderQuestionMarkdown(jsx, opt.label || "", mdInlineOpts, `lbl-md-${opt.id}`),
+                                                jsx("span", {
+                                                  className: "ast-qopt-desc",
+                                                  children: renderQuestionMarkdown(jsx, opt.description, mdInlineOpts, `desc-md-${opt.id}`),
+                                                }, "desc"),
+                                              ]
+                                              : renderQuestionMarkdown(jsx, opt.label || "", mdInlineOpts, `lbl-md-${opt.id}`),
+                                          }, "lbl"),
+                                          ...(opt.recommended
+                                            ? [jsx("span", { className: "ast-qopt-rec", children: "Recommended" }, "rec")]
+                                            : []),
+                                        ],
+                                      }, "txt"),
                                     ],
-                                  }, "prev")
-                                  : (() => {
-                                    const state = mediaLoadState[`video:${previewVideoSafe}`] === "error" ? "error" : "loading";
-                                    const label = state === "error" ? "Video unavailable" : "Loading video…";
-                                    return jsx("div", {
-                                      className: "ast-qopt-preview",
-                                      "data-t3-pill-option-preview": "video",
-                                      "data-t3-pill-media-state": state,
-                                      children: [
-                                        jsx("div", {
-                                          className: "ast-qmedia-placeholder",
-                                          style: previewRatio ? { aspectRatio: previewRatio } : undefined,
-                                          children: previewAlt ? `${label} — ${previewAlt}` : label,
-                                        }, "pph"),
-                                        ...(previewCaption
-                                          ? [jsx("div", { className: "ast-qmedia-caption", children: previewCaption }, "pcap")]
-                                          : []),
-                                      ],
-                                    }, "prev");
-                                  })())
-                                : previewImageSafe
-                                  ? (previewImageSrc
+                                  }, "main"),
+                                ],
+                              }, (hasSiblingMediaPreview || preview) ? "btn" : opt.id);
+                              if (hasSiblingMediaPreview) {
+                                const previewNode = previewVideoSafe
+                                  ? (previewVideoSrc
                                     ? jsx("div", {
                                       className: "ast-qopt-preview",
-                                      "data-t3-pill-option-preview": "image",
+                                      "data-t3-pill-option-preview": "video",
                                       children: [
-                                        jsx("img", {
-                                          className: "ast-qopt-preview-img",
-                                          src: previewImageSrc,
-                                          alt: previewAlt,
-                                          loading: "lazy",
+                                        jsx("video", {
+                                          className: "ast-qopt-preview-video",
+                                          src: previewVideoSrc,
+                                          poster: previewPosterSrc || undefined,
+                                          controls: true,
+                                          playsInline: true,
+                                          preload: "metadata",
+                                          "aria-label": previewAlt || undefined,
                                           style: previewRatio ? { aspectRatio: previewRatio } : undefined,
-                                        }, "pimg"),
+                                          onClick: (ev) => ev?.stopPropagation?.(),
+                                        }, "pvid"),
                                         ...(previewCaption
                                           ? [jsx("div", { className: "ast-qmedia-caption", children: previewCaption }, "pcap")]
                                           : []),
                                       ],
                                     }, "prev")
                                     : (() => {
-                                      const state = mediaLoadState[`image:${previewImageSafe}`] === "error" ? "error" : "loading";
-                                      const label = state === "error" ? "Image unavailable" : "Loading image…";
+                                      const state = mediaLoadState[`video:${previewVideoSafe}`] === "error" ? "error" : "loading";
+                                      const label = state === "error" ? "Video unavailable" : "Loading video…";
                                       return jsx("div", {
                                         className: "ast-qopt-preview",
-                                        "data-t3-pill-option-preview": "image",
+                                        "data-t3-pill-option-preview": "video",
                                         "data-t3-pill-media-state": state,
                                         children: [
                                           jsx("div", {
@@ -4522,11 +5141,39 @@ export function NativeBottomPill({
                                       children: renderQuestionMarkdown(jsx, previewText, { inline: false, stopLinkPropagation: true }, `phtml-${opt.id}`),
                                     }, "phtml"),
                                   }, "prev");
+                                return jsx("div", {
+                                  className: "ast-qopt-wrap",
+                                  "data-t3-pill-option-wrap": opt.id,
+                                  children: [optionBtn, previewNode],
+                                }, opt.id);
+                              }
+                              if (!preview) return optionBtn;
                               return jsx("div", {
-                                className: "ast-qopt-wrap",
-                                "data-t3-pill-option-wrap": opt.id,
-                                children: [optButton, previewNode],
-                              }, opt.id);
+                                className: "ast-qopt-item has-preview",
+                                "data-t3-pill-option-preview": opt.id,
+                                children: [
+                                  optionBtn,
+                                  ...(previewSrc
+                                    ? [jsx("button", {
+                                      type: "button",
+                                      className: "mo-preview-zoom-btn",
+                                      "aria-label": `Zoom ${opt.label || preview.alt || "option"} preview`,
+                                      title: `Inspect ${opt.label || preview.alt || "option"}`,
+                                      onClick: (event) => {
+                                        event?.stopPropagation?.();
+                                        event?.preventDefault?.();
+                                        setLightbox({
+                                          src: previewSrc,
+                                          alt: preview.alt || opt.label || "",
+                                          caption: preview.caption || "",
+                                          label: opt.label || "",
+                                        });
+                                      },
+                                      children: renderZoomIcon(jsx, "zico"),
+                                    }, "zoom")]
+                                    : []),
+                                ],
+                              }, `${opt.id}-wrap`);
                             }),
                           }, "opts")]
                           : []),
@@ -5740,34 +6387,81 @@ export function NativeBottomPill({
     onClick: handleContainerStopPropagation,
     onKeyDown: handleContainerKeyDown,
     onKeyUp: handleContainerStopPropagation,
-    children: jsx("div", {
-      ref: shellRef,
-      className: `ast-shell${visuallyClosed ? " is-closed" : ""}${isHeightAnim ? " is-height-anim" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}`,
-      children: [
-        ...(visuallyClosed && staleBanner ? [staleBanner] : []),
-        ...(!visuallyClosed
-          ? [jsx("div", {
-            className: `ast-panel${renderIsWide ? " is-qview" : " is-fixed-h"} is-fade`,
-            role: "region",
-            "aria-label": panelAriaLabel,
-            "aria-hidden": !effectiveExpanded && holdOpen ? "true" : undefined,
-            "data-t3-pill-popover": "true",
-            "data-t3-pill-active-tab": renderTab,
-            children: panelChildren,
-          }, "pill-panel")]
-          : []),
-        jsx("div", {
-          className: "ast-tabs-wrap",
+    children: [
+      jsx("div", {
+        ref: shellRef,
+        className: `ast-shell${visuallyClosed ? " is-closed" : ""}${isHeightAnim ? " is-height-anim" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}`,
+        children: [
+          ...(visuallyClosed && staleBanner ? [staleBanner] : []),
+          ...(!visuallyClosed
+            ? [jsx("div", {
+              className: `ast-panel${renderIsWide ? " is-qview" : " is-fixed-h"} is-fade`,
+              role: "region",
+              "aria-label": panelAriaLabel,
+              "aria-hidden": !effectiveExpanded && holdOpen ? "true" : undefined,
+              "data-t3-pill-popover": "true",
+              "data-t3-pill-active-tab": renderTab,
+              children: panelChildren,
+            }, "pill-panel")]
+            : []),
+          jsx("div", {
+            className: "ast-tabs-wrap",
+            children: jsx("div", {
+              className: `ast-tabs${isDegradedOnly ? " is-degraded" : ""}`,
+              role: isDegradedOnly ? undefined : "tablist",
+              "aria-label": isDegradedOnly ? undefined : "Agent status",
+              "data-t3-pill-bar": "true",
+              "data-t3-pill-degraded": isDegradedOnly ? "true" : undefined,
+              children: barChildren,
+            }, "pill-bar"),
+          }, "tabs-wrap"),
+        ],
+      }, "ast-shell"),
+      ...(lightbox
+        ? [jsx("div", {
+          className: "mo-preview-lightbox",
+          role: "dialog",
+          "aria-modal": "true",
+          "aria-label": lightbox.alt || lightbox.label || "Image preview",
+          "data-t3-pill-lightbox": "true",
+          onKeyDown: handleContainerKeyDown,
+          onClick: (event) => {
+            event?.stopPropagation?.();
+            setLightbox(null);
+          },
           children: jsx("div", {
-            className: `ast-tabs${isDegradedOnly ? " is-degraded" : ""}`,
-            role: isDegradedOnly ? undefined : "tablist",
-            "aria-label": isDegradedOnly ? undefined : "Agent status",
-            "data-t3-pill-bar": "true",
-            "data-t3-pill-degraded": isDegradedOnly ? "true" : undefined,
-            children: barChildren,
-          }, "pill-bar"),
-        }, "tabs-wrap"),
-      ],
-    }, "ast-shell"),
+            className: "mo-preview-lightbox-card",
+            onClick: (event) => {
+              event?.stopPropagation?.();
+            },
+            children: [
+              jsx("button", {
+                ref: lightboxCloseBtnRef,
+                type: "button",
+                className: "mo-preview-lightbox-close",
+                "aria-label": "Close preview",
+                title: "Close",
+                onClick: (event) => {
+                  event?.stopPropagation?.();
+                  setLightbox(null);
+                },
+                children: "×",
+              }, "lb-close"),
+              jsx("img", {
+                className: "mo-preview-lightbox-img",
+                src: lightbox.src,
+                alt: lightbox.alt || lightbox.label || "",
+              }, "lb-img"),
+              ...(lightbox.caption
+                ? [jsx("div", {
+                  className: "mo-preview-lightbox-caption",
+                  children: lightbox.caption,
+                }, "lb-cap")]
+                : []),
+            ],
+          }, "lb-card"),
+        }, "pill-lightbox")]
+        : []),
+    ],
   });
 }
