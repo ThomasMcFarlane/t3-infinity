@@ -5682,3 +5682,87 @@ test("mo-ftoz84 R2: direct question transition retries failed URL and closes sta
     globalThis.URL.revokeObjectURL = origRevokeObjectURL;
   }
 });
+
+test("mo-ug8ly5: approval list single vs multi-card scroll layout & GPU-composited shell expand/collapse animation", async () => {
+  const cssPath = path.join(__dirname, "..", "src", "native-bottom-pill.css");
+  const cssText = fs.readFileSync(cssPath, "utf8");
+
+  // Single-card approval list pins header & footer while body scrolls cleanly.
+  assert.match(cssText, /\.t3-native-bottom-pill\s+\.ast-qlist\.is-single\s*\{[^}]*overflow-y:\s*hidden;/s);
+  assert.match(cssText, /\.t3-native-bottom-pill\s+\.ast-qlist\.is-single\s+\.ast-qbody\s*\{[^}]*max-height:\s*none;[^}]*overflow-y:\s*auto;/s);
+
+  // Multi-card approval stack uses single outer .ast-qlist scroller and never traps scroll inside .ast-qbody.
+  assert.match(cssText, /\.t3-native-bottom-pill\s+\.ast-qlist:not\(\.is-single\)\s+\.ast-qbody\s*\{[^}]*max-height:\s*none;[^}]*overflow-y:\s*visible;[^}]*overscroll-behavior:\s*auto;/s);
+
+  // GPU-composited expand/collapse transitions (no per-frame height or width transition on .ast-shell).
+  const shellBlock = cssText.match(/\.t3-native-bottom-pill\s+\.ast-shell\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.ok(shellBlock.includes("transform-origin: center bottom"), ".ast-shell must anchor transform to bottom-center");
+  assert.doesNotMatch(shellBlock, /\bwidth\s+0\./, ".ast-shell must not transition width");
+
+  const animBlock = cssText.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-height-anim\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.ok(animBlock.includes("will-change: transform, opacity"), ".ast-shell.is-height-anim must hint GPU compositing");
+  assert.match(animBlock, /transform\s+0\.\d+s/, ".ast-shell.is-height-anim must transition transform");
+  assert.doesNotMatch(animBlock, /\bheight\s+0\./, ".ast-shell.is-height-anim must not transition height");
+
+  const collapseBlock = cssText.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-collapsing\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(collapseBlock, /transform\s+0\.\d+s/, ".ast-shell.is-collapsing must transition transform");
+
+  // Render 1 Momento ADR 0031 approval -> .ast-qlist.is-single
+  const makeApproval = (id, title) => ({
+    id,
+    title,
+    status: "open",
+    project: "DynacomSolutions/ContractFinder",
+    thread_id: "t-ap-1",
+    approval: {
+      action: "access_grant",
+      grant_scope: "one_shot",
+      title,
+      summary: "Temporary read-only database access to contractfinder for 60 minutes.",
+      controls: [
+        { type: "duration_select", label: "Lease duration", requested_seconds: 3600, min_seconds: 300, max_seconds: 7200 },
+      ],
+    },
+  });
+
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const renderApprovals = (questions) => {
+    const host = makeStatefulReact();
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      widgetId: "native-pill-approval-scroll-test",
+      context: { chatKey: "hq0:t-ap-1", threadId: "t-ap-1", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "approval",
+      initialQuestions: questions,
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    host.cleanup();
+    return tree;
+  };
+
+  const singleTree = renderApprovals([makeApproval("q-ap-1", "Read database contractfinder")]);
+  const singleList = findOne(singleTree, (n) => n.props?.["data-t3-pill-approvals-list"] === "true");
+  assert.ok(singleList, "single approval list should render");
+  assert.match(singleList.props.className, /\bis-single\b/, "single approval card must set .is-single");
+
+  const multiTree = renderApprovals([
+    makeApproval("q-ap-1", "Read database contractfinder"),
+    makeApproval("q-ap-2", "Read database momento"),
+  ]);
+  const multiList = findOne(multiTree, (n) => n.props?.["data-t3-pill-approvals-list"] === "true");
+  assert.ok(multiList, "multi approval list should render");
+  assert.doesNotMatch(multiList.props.className, /\bis-single\b/, "multi approval stack must not set .is-single");
+});

@@ -2857,6 +2857,8 @@ export function NativeBottomPill({
       shellNode.classList?.remove?.("is-height-anim");
       if (shellNode.style) {
         shellNode.style.height = "";
+        shellNode.style.transform = "";
+        shellNode.style.opacity = "";
       }
     }
   }, []);
@@ -3885,10 +3887,13 @@ export function NativeBottomPill({
       setIsCollapsing(true);
       setIsHeightAnim(true);
       shellNode.classList?.remove?.("is-height-anim");
-      shellNode.style.height = `${Math.ceil(fromShellHeight)}px`;
+      shellNode.style.height = "";
+      shellNode.style.transform = "translate3d(0, 0, 0) scale(1)";
+      shellNode.style.opacity = "1";
       void shellNode.getBoundingClientRect();
       shellNode.classList?.add?.("is-height-anim");
-      shellNode.style.height = `${Math.ceil(toShellHeight)}px`;
+      shellNode.style.transform = "translate3d(0, 6px, 0) scale(0.975)";
+      shellNode.style.opacity = "0.85";
 
       let finished = false;
       const finalize = () => {
@@ -3899,18 +3904,18 @@ export function NativeBottomPill({
         lastCollapsedShellHeightRef.current = toShellHeight;
       };
       const onTransitionEnd = (event) => {
-        if (event.target !== shellNode || event.propertyName !== "height") return;
+        if (event.target !== shellNode || event.propertyName !== "transform") return;
         finalize();
       };
       shellNode.addEventListener?.("transitionend", onTransitionEnd);
       heightTransitionCleanupRef.current = () => {
         shellNode.removeEventListener?.("transitionend", onTransitionEnd);
       };
-      animTimerRef.current = setTimeout(finalize, HEIGHT_TRANSITION_FALLBACK_MS);
+      animTimerRef.current = setTimeout(finalize, Math.min(HEIGHT_TRANSITION_FALLBACK_MS, 180));
       return undefined;
     }
 
-    // Expanding: measure natural expanded height, then transition from collapsed height.
+    // Expanding: GPU-composited transform + opacity entrance (no per-frame height/width reflow).
     shellNode.style.height = "";
     const toShellHeight = Math.ceil(shellNode.getBoundingClientRect().height);
     if (fromShellHeight <= 0 || toShellHeight <= 0 || Math.abs(fromShellHeight - toShellHeight) < 2) {
@@ -3923,10 +3928,12 @@ export function NativeBottomPill({
     setIsCollapsing(false);
     setIsHeightAnim(true);
     shellNode.classList?.remove?.("is-height-anim");
-    shellNode.style.height = `${Math.ceil(fromShellHeight)}px`;
+    shellNode.style.transform = "translate3d(0, 8px, 0) scale(0.97)";
+    shellNode.style.opacity = "0.82";
     void shellNode.getBoundingClientRect();
     shellNode.classList?.add?.("is-height-anim");
-    shellNode.style.height = `${toShellHeight}px`;
+    shellNode.style.transform = "translate3d(0, 0, 0) scale(1)";
+    shellNode.style.opacity = "1";
 
     let finished = false;
     const finalize = () => {
@@ -3936,7 +3943,7 @@ export function NativeBottomPill({
       lastRenderedShellHeightRef.current = toShellHeight;
     };
     const onTransitionEnd = (event) => {
-      if (event.target !== shellNode || event.propertyName !== "height") return;
+      if (event.target !== shellNode || event.propertyName !== "transform") return;
       finalize();
     };
     shellNode.addEventListener?.("transitionend", onTransitionEnd);
@@ -5412,10 +5419,11 @@ export function NativeBottomPill({
           jsx("div", { className: "ast-empty", children: "No pending approvals in this scope." }, "a-empty"),
         ];
       } else {
+        const totalApprovalCards = hostItems.length + momentoApprovals.length;
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
           jsx("div", {
-            className: "ast-qlist",
+            className: `ast-qlist${totalApprovalCards === 1 ? " is-single" : ""}`,
             "data-t3-pill-approvals-list": "true",
             children: [
               ...(errorMessage
