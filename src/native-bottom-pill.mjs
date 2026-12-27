@@ -368,6 +368,72 @@ function sliceUtf16Safe(str, start, end) {
  * fenced code delimiters, inline HTML tags, reference link definitions).
  * Used to avoid counting matches inside URLs or syntax as rendered text occurrences.
  */
+function scanMarkdownLinkDestinationCloseParen(src, openParenIdx) {
+  const len = src.length;
+  if (openParenIdx < 0 || openParenIdx >= len || src[openParenIdx] !== "(") return -1;
+  let p = openParenIdx + 1;
+  while (p < len && (src[p] === " " || src[p] === "\t")) p += 1;
+
+  // Destination: either `<...>` angle-bracketed or bare URL with balanced parens.
+  if (p < len && src[p] === "<") {
+    p += 1;
+    while (p < len && src[p] !== "\n") {
+      if (src[p] === "\\" && p + 1 < len) {
+        p += 2;
+        continue;
+      }
+      if (src[p] === ">") {
+        p += 1;
+        break;
+      }
+      p += 1;
+    }
+  } else {
+    let destDepth = 0;
+    while (p < len && src[p] !== "\n" && src[p] !== " " && src[p] !== "\t") {
+      if (src[p] === "\\" && p + 1 < len) {
+        p += 2;
+        continue;
+      }
+      if (src[p] === "(") {
+        destDepth += 1;
+      } else if (src[p] === ")") {
+        if (destDepth === 0) return p;
+        destDepth -= 1;
+      }
+      p += 1;
+    }
+  }
+
+  while (p < len && (src[p] === " " || src[p] === "\t")) p += 1;
+  if (p < len && src[p] === ")") return p;
+
+  // Optional title: `"..."`, `'...'`, or `(...)` with escaped delimiters and unescaped parens inside quotes.
+  if (p < len && (src[p] === '"' || src[p] === "'" || src[p] === "(")) {
+    const openQuote = src[p];
+    const closeQuote = openQuote === "(" ? ")" : openQuote;
+    p += 1;
+    let closedTitle = false;
+    while (p < len && src[p] !== "\n") {
+      if (src[p] === "\\" && p + 1 < len) {
+        p += 2;
+        continue;
+      }
+      if (src[p] === closeQuote) {
+        p += 1;
+        closedTitle = true;
+        break;
+      }
+      p += 1;
+    }
+    if (!closedTitle) return -1;
+    while (p < len && (src[p] === " " || src[p] === "\t")) p += 1;
+    if (p < len && src[p] === ")") return p;
+  }
+
+  return -1;
+}
+
 function findHiddenMarkdownSpans(src) {
   const spans = [];
   if (typeof src !== "string" || !src) return spans;
@@ -455,27 +521,16 @@ function findHiddenMarkdownSpans(src) {
       const labelStart = isImg ? i + 2 : i + 1;
       const closeBracket = src.indexOf("]", labelStart);
       if (closeBracket !== -1 && src[closeBracket + 1] === "(") {
-        // Find matching closing paren (handle single level of balanced parens in URLs)
-        let p = closeBracket + 2;
-        let depth = 1;
-        while (p < len && depth > 0 && src[p] !== "\n") {
-          if (src[p] === "\\" && p + 1 < len) {
-            p += 2;
-            continue;
-          }
-          if (src[p] === "(") depth += 1;
-          else if (src[p] === ")") depth -= 1;
-          if (depth > 0) p += 1;
-        }
-        if (depth === 0 && p < len && src[p] === ")") {
+        const closeParen = scanMarkdownLinkDestinationCloseParen(src, closeBracket + 1);
+        if (closeParen !== -1) {
           if (isImg) {
             // Entire image syntax is non-text in rendered DOM (except fallback alt, which is rare).
-            spans.push([i, p + 1]);
+            spans.push([i, closeParen + 1]);
           } else {
             // Link destination `](href)` is never rendered as text; link label remains visible.
-            spans.push([closeBracket, p + 1]);
+            spans.push([closeBracket, closeParen + 1]);
           }
-          i = p + 1;
+          i = closeParen + 1;
           continue;
         }
       }
@@ -633,10 +688,20 @@ function isSameMarkdownReviewSelection(a, b) {
   if (!a || !b) return false;
   if (a.mode !== "selection" || b.mode !== "selection") return false;
   if (a.quote !== b.quote) return false;
+  if (
+    typeof a.renderedStart === "number" && a.renderedStart >= 0
+    && typeof b.renderedStart === "number" && b.renderedStart >= 0
+  ) {
+    return a.renderedStart === b.renderedStart && a.renderedEnd === b.renderedEnd;
+  }
   if (typeof a.start_offset === "number" || typeof b.start_offset === "number") {
     return a.start_offset === b.start_offset && a.end_offset === b.end_offset;
   }
   return (a.prefix ?? "") === (b.prefix ?? "") && (a.suffix ?? "") === (b.suffix ?? "");
+}
+
+function normalizeRenderedContextForMatch(text) {
+  return String(text ?? "").replace(/\s+/g, " ");
 }
 
 function captureMarkdownReviewSelection(container, sourceMarkdown) {
@@ -695,46 +760,62 @@ function captureMarkdownReviewSelection(container, sourceMarkdown) {
     renderedIdx = renderedText.indexOf(quote);
   }
 
+  if (renderedIdx >= 0) {
+    result.renderedStart = renderedIdx;
+    result.renderedEnd = renderedIdx + quote.length;
+  } else if (renderedStart >= 0) {
+    result.renderedStart = renderedStart;
+    result.renderedEnd = renderedStart + quote.length;
+  }
+
   const hiddenSpans = findHiddenMarkdownSpans(src);
   let mdIdx = findNthVisibleOccurrence(src, quote, occurrenceIndex, hiddenSpans);
-  if (mdIdx < 0 && renderedIdx >= 0 && renderedText) {
-    // Fallback when markdown syntax changed occurrence counts: match using surrounding context
-    // while preferring visible (non-hidden-syntax) matches.
-    const rPre = sliceUtf16Safe(renderedText, Math.max(0, renderedIdx - MAX_MARKDOWN_REVIEW_CONTEXT_CHARS), renderedIdx);
-    const rPost = sliceUtf16Safe(
-      renderedText,
-      renderedIdx + quote.length,
-      renderedIdx + quote.length + MAX_MARKDOWN_REVIEW_CONTEXT_CHARS,
-    );
-    let bestScore = -1;
-    let searchFrom = 0;
-    while (searchFrom <= src.length) {
-      const idx = src.indexOf(quote, searchFrom);
-      if (idx < 0) break;
-      if (!isRangeOverlappingSpans(idx, idx + quote.length, hiddenSpans)) {
-        const sPre = sliceUtf16Safe(src, Math.max(0, idx - MAX_MARKDOWN_REVIEW_CONTEXT_CHARS), idx);
-        const sPost = sliceUtf16Safe(src, idx + quote.length, idx + quote.length + MAX_MARKDOWN_REVIEW_CONTEXT_CHARS);
-        let score = 0;
-        const preLen = Math.min(rPre.length, sPre.length);
-        for (let i = 1; i <= preLen; i += 1) {
-          if (rPre[rPre.length - i] === sPre[sPre.length - i]) score += 1;
-          else break;
-        }
-        const postLen = Math.min(rPost.length, sPost.length);
-        for (let i = 0; i < postLen; i += 1) {
-          if (rPost[i] === sPost[i]) score += 1;
-          else break;
-        }
-        if (score > bestScore) {
-          bestScore = score;
-          mdIdx = idx;
-        }
+  if (mdIdx >= 0 && renderedIdx >= 0 && renderedText) {
+    // Verify that the Nth visible occurrence in raw markdown is not an unrelated earlier/later
+    // occurrence when inline formatting (e.g. `**api**/v1`) hid an occurrence from literal search.
+    const rPre = normalizeRenderedContextForMatch(
+      sliceUtf16Safe(renderedText, Math.max(0, renderedIdx - MAX_MARKDOWN_REVIEW_CONTEXT_CHARS), renderedIdx),
+    ).trimEnd();
+    const rPost = normalizeRenderedContextForMatch(
+      sliceUtf16Safe(renderedText, renderedIdx + quote.length, renderedIdx + quote.length + MAX_MARKDOWN_REVIEW_CONTEXT_CHARS),
+    ).trimStart();
+    const sPre = normalizeRenderedContextForMatch(
+      sliceUtf16Safe(src, Math.max(0, mdIdx - MAX_MARKDOWN_REVIEW_CONTEXT_CHARS), mdIdx),
+    ).trimEnd();
+    const sPost = normalizeRenderedContextForMatch(
+      sliceUtf16Safe(src, mdIdx + quote.length, mdIdx + quote.length + MAX_MARKDOWN_REVIEW_CONTEXT_CHARS),
+    ).trimStart();
+    const preMatchLen = (() => {
+      const n = Math.min(rPre.length, sPre.length);
+      let m = 0;
+      for (let i = 1; i <= n; i += 1) {
+        if (rPre[rPre.length - i] === sPre[sPre.length - i]) m += 1;
+        else break;
       }
-      searchFrom = idx + Math.max(1, quote.length);
+      return m;
+    })();
+    const postMatchLen = (() => {
+      const n = Math.min(rPost.length, sPost.length);
+      let m = 0;
+      for (let i = 0; i < n; i += 1) {
+        if (rPost[i] === sPost[i]) m += 1;
+        else break;
+      }
+      return m;
+    })();
+    const rPreWord = rPre.match(/([A-Za-z0-9_]+)$/)?.[1] ?? "";
+    const sPreWord = sPre.match(/([A-Za-z0-9_]+)$/)?.[1] ?? "";
+    const rPostWord = rPost.match(/^([A-Za-z0-9_]+)/)?.[1] ?? "";
+    const sPostWord = sPost.match(/^([A-Za-z0-9_]+)/)?.[1] ?? "";
+    const preWordConflict = Boolean(rPreWord && sPreWord && rPreWord !== sPreWord && preMatchLen === 0);
+    const postWordConflict = Boolean(rPostWord && sPostWord && rPostWord !== sPostWord && postMatchLen === 0);
+    if (preWordConflict && postWordConflict) {
+      mdIdx = -1;
+    } else if (preWordConflict && !rPost) {
+      mdIdx = -1;
+    } else if (postWordConflict && !rPre) {
+      mdIdx = -1;
     }
-  }
-  if (mdIdx < 0) {
-    mdIdx = findNthVisibleOccurrence(src, quote, 0, hiddenSpans);
   }
 
   if (mdIdx >= 0) {
@@ -1404,7 +1485,12 @@ export function extractOptionPreview(option) {
 function stripMarkdownImageTitle(rawTarget) {
   if (typeof rawTarget !== "string") return "";
   const trimmed = rawTarget.trim();
-  const titleMatch = trimmed.match(/^(\S+)\s+"[^"]*"$/);
+  if (!trimmed) return "";
+  if (trimmed.startsWith("<")) {
+    const closeAngle = trimmed.indexOf(">", 1);
+    if (closeAngle !== -1) return trimmed.slice(1, closeAngle).trim();
+  }
+  const titleMatch = trimmed.match(/^(\S+)\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\))$/);
   return titleMatch ? titleMatch[1] : trimmed;
 }
 
@@ -1549,7 +1635,7 @@ function renderInlineMarkdown(jsx, source, {
     if (text[cursor] === "!" && text[cursor + 1] === "[") {
       const closeBracket = text.indexOf("]", cursor + 2);
       if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
-        const closeParen = text.indexOf(")", closeBracket + 2);
+        const closeParen = scanMarkdownLinkDestinationCloseParen(text, closeBracket + 1);
         if (closeParen !== -1) {
           const alt = text.slice(cursor + 2, closeBracket);
           const rawUrl = stripMarkdownImageTitle(text.slice(closeBracket + 2, closeParen));
@@ -1577,10 +1663,10 @@ function renderInlineMarkdown(jsx, source, {
     if (text[cursor] === "[") {
       const closeBracket = text.indexOf("]", cursor + 1);
       if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
-        const closeParen = text.indexOf(")", closeBracket + 2);
+        const closeParen = scanMarkdownLinkDestinationCloseParen(text, closeBracket + 1);
         if (closeParen !== -1) {
           const label = text.slice(cursor + 1, closeBracket);
-          const rawHref = text.slice(closeBracket + 2, closeParen).trim();
+          const rawHref = stripMarkdownImageTitle(text.slice(closeBracket + 2, closeParen));
           const safeHref = safeQuestionLinkHref(rawHref);
           const labelChildren = renderInlineMarkdown(jsx, label, {
             stopLinkPropagation,
@@ -6972,13 +7058,28 @@ export function NativeBottomPill({
         const qProject = question.project ?? projectKey ?? null;
         const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
         const effectiveQDrafts = { ...qDrafts };
+        let hasOverLimitMarkdownCommentAny = false;
+        let hasOverLimitMarkdownCommentCurrent = false;
         for (const p of qPrompts) {
           if (!promptHasMarkdownReview(p) || p.markdown_review.allow_comments === false) continue;
           const mdrKey = `${question.id}:${p.id}`;
           const pendingSel = mdrPendingByPromptKey[mdrKey] ?? null;
           const pendingText = String(mdrCommentInputByPromptKey[mdrKey] ?? "").trim();
-          if (!pendingSel || !pendingText) continue;
-          if (unicodeCharCount(pendingText) > MAX_MARKDOWN_REVIEW_COMMENT_CHARS) continue;
+          const editingItem = mdrEditingCommentByPromptKey[mdrKey] ?? null;
+          const editingText = editingItem ? String(editingItem.text ?? "").trim() : "";
+          const pendingOverLimit = Boolean(
+            pendingSel && pendingText && unicodeCharCount(pendingText) > MAX_MARKDOWN_REVIEW_COMMENT_CHARS,
+          );
+          const editOverLimit = Boolean(
+            editingItem?.id && editingText && unicodeCharCount(editingText) > MAX_MARKDOWN_REVIEW_COMMENT_CHARS,
+          );
+          if (pendingOverLimit || editOverLimit) {
+            hasOverLimitMarkdownCommentAny = true;
+            if (activePrompt && p.id === activePrompt.id) {
+              hasOverLimitMarkdownCommentCurrent = true;
+            }
+          }
+          if (!pendingSel || !pendingText || pendingOverLimit) continue;
           const baseDraft = effectiveQDrafts[p.id] ?? { selectedOptionIds: [], freeText: "" };
           const baseReview = baseDraft.markdownReview ?? { comments: [] };
           const existingComments = Array.isArray(baseReview.comments) ? baseReview.comments : EMPTY_LIST;
@@ -7003,13 +7104,15 @@ export function NativeBottomPill({
         const uploadingAttachments = qAttachments.some((a) => a.status === "uploading");
         const readyAttachmentsCount = qAttachments.filter((a) => a.status === "ready").length;
         const attachmentSatisfiesFreeText = readyAttachmentsCount > 0 && qPrompts.length === 1 && allowFreeText;
-        const canSubmit = validation.valid || attachmentSatisfiesFreeText;
-        const currentPromptValid = !activePrompt
+        const canSubmit = !hasOverLimitMarkdownCommentAny && (validation.valid || attachmentSatisfiesFreeText);
+        const currentPromptValid = !hasOverLimitMarkdownCommentCurrent && (
+          !activePrompt
           || activePrompt.required === false
           || (promptDraft.selectedOptionIds?.length ?? 0) > 0
           || Boolean(promptDraft.freeText?.trim())
           || hasMarkdownReviewDraftContent(activePrompt, effectivePromptDraft)
-          || (allowFreeText && readyAttachmentsCount > 0);
+          || (allowFreeText && readyAttachmentsCount > 0)
+        );
         const voiceTargetId = activePrompt ? `native-question:${question.id}:${activePrompt.id}` : null;
         const isMicListening = Boolean(voiceTargetId && voiceRecordingTargetId === voiceTargetId);
         const canOpenRightPanel = Boolean(qMomentoHref && (rightPanelAvailable || typeof onOpenRightPanel === "function"));
