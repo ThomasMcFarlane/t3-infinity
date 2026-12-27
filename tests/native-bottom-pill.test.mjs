@@ -57,13 +57,16 @@ import {
   formatDurationLabel,
   formatElapsedClock,
   formatExpiryCountdown,
+  formatFallbackThreadLabel,
   formatGrantScope,
   nearestStopIndex,
   parseCustomDurationInput,
   renderQuestionMarkdown,
   resolveActivityIconKind,
+  resolveApprovalMetadata,
   resolveDurationControlSpec,
   safeQuestionImageUrl,
+  sanitizeApprovalLinkUrl,
   scanHiddenChars,
   selectDefaultPillTab,
   validateDurationValue,
@@ -14164,4 +14167,190 @@ test("mo-58bvcr: collapsed pill stays collapsed when approval arrives (badge upd
   assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "approval"), "approval tab badge appears on collapsed pill");
 
   host.cleanup();
+});
+
+test("mo-xhe8u7: sanitizeApprovalLinkUrl allows safe schemes and rejects javascript/data/vbscript/protocol-relative", () => {
+  assert.equal(sanitizeApprovalLinkUrl("t3-thread://hq0/thread-1"), "t3-thread://hq0/thread-1");
+  assert.equal(sanitizeApprovalLinkUrl("https://momento.dynacom.dev/q/1"), "https://momento.dynacom.dev/q/1");
+  assert.equal(sanitizeApprovalLinkUrl("http://localhost:3000/test"), "http://localhost:3000/test");
+  assert.equal(sanitizeApprovalLinkUrl("/threads/123"), "/threads/123");
+  assert.equal(sanitizeApprovalLinkUrl("//evil.example/phish"), null);
+  assert.equal(sanitizeApprovalLinkUrl("javascript:alert(1)"), null);
+  assert.equal(sanitizeApprovalLinkUrl("JAVASCRIPT:alert(1)"), null);
+  assert.equal(sanitizeApprovalLinkUrl("data:text/html,<script>alert(1)</script>"), null);
+  assert.equal(sanitizeApprovalLinkUrl("vbscript:msgbox(1)"), null);
+  assert.equal(sanitizeApprovalLinkUrl("t3-thread://"), null);
+  assert.equal(sanitizeApprovalLinkUrl("https://ok.example/\u0000bad"), null);
+});
+
+test("mo-xhe8u7: formatFallbackThreadLabel produces short readable labels instead of raw encoded IDs", () => {
+  const delegated = "thread:delegated-task:command%3Amcp%3Afe418156-047e-40de-a47f-505f44107a1b%3Adelegate-task%3Asec-review-pr-1004-r2-opus56-v1";
+  assert.equal(formatFallbackThreadLabel(delegated), "sec-review-pr-1004-r2-opus56-v1");
+  assert.equal(formatFallbackThreadLabel("mcp:launch:31ae622edd10490a9f1698d775fcbd020ece5d36b169d8390d0d70f23c99d2e9"), "Thread 31ae622e");
+  assert.equal(formatFallbackThreadLabel("hq0:551bb669-1111-2222-3333-444455556666"), "Thread 551bb669");
+  assert.ok(formatFallbackThreadLabel(delegated).length <= 42);
+});
+
+test("mo-xhe8u7: approval card resolves Project/Thread/Lineage titles + links, formats GiB/CPU pairs, and hides raw IDs in collapsed Technical details", () => {
+  const childId = "thread:delegated-task:command%3Amcp%3Afe418156-047e-40de-a47f-505f44107a1b%3Adelegate-task%3Asec-review-pr-1004-r2-opus56-v1";
+  const parentId = "mcp:launch:31ae622edd10490a9f1698d775fcbd020ece5d36b169d8390d0d70f23c99d2e9";
+  const podUid = "551bb669-aaaa-bbbb-cccc-ddddeeeeffff";
+  const openedTargets = [];
+
+  const question = {
+    id: "q-mo-xhe8u7",
+    title: "Raise pod resources for agent-run-cf27525d23",
+    asked_by: "agent-resource-broker",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: childId,
+    approval: {
+      action: "pod_raise",
+      title: "Raise pod resources for agent-run-cf27525d23",
+      summary: "Needs 16 GiB RAM to finish build",
+      subject: {
+        pod: "agent-run-cf27525d23",
+        namespace: "agents",
+        pod_uid: podUid,
+        session_id: "sess-raw-9988",
+        thread: childId,
+        lineage: [childId, parentId],
+        lineage_links: {
+          [parentId]: "t3-thread://v2/hq0/parent-orchestrator",
+        },
+        current_memory_bytes: 4294967296,
+        requested_memory_bytes: 17179869184,
+        current_cpu_milli: 2000,
+        requested_cpu_milli: 4000,
+      },
+    },
+  };
+
+  const localHost = makeStatefulReact();
+  const fakeClient = {
+    async listIssues() { return []; },
+    async listQuestions() { return [question]; },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+  const renderCard = () => {
+    localHost.reset();
+    const t = NativeBottomPill({
+      React: localHost.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      openThread: (target) => openedTargets.push(target),
+      context: {
+        chatKey: `hq0:${childId}`,
+        threadId: childId,
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        projectName: "T3 Infinity",
+        scope: "thread",
+        threadTitles: {
+          [childId]: "Security review PR #1004",
+          [parentId]: "Momento Orchestrator",
+        },
+      },
+      initialIssues: [],
+      initialQuestions: [question],
+      disableLiveUpdates: true,
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    localHost.flush();
+    return t;
+  };
+
+  // Universal list-first rule: even with 1 approval, list view opens first
+  const listTree = renderCard();
+  assert.ok(findOne(listTree, (n) => n.props?.["data-t3-pill-approvals-list"] === "true"), "opens approvals list first");
+  assert.equal(findOne(listTree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"), null, "never auto-opens detail");
+
+  // Open detail view
+  const tree = openApprovalRow(listTree, renderCard, "momento:q-mo-xhe8u7");
+  const card = findOne(tree, (n) => n.props?.["data-t3-momento-approval-id"] === "q-mo-xhe8u7");
+  assert.ok(card);
+
+  // Primary context grid renders human-readable Project, Thread, Lineage with clickable links
+  const ctxNode = findOne(card, (n) => n.props?.["data-t3-approval-context"] === "true");
+  assert.ok(ctxNode, "context grid renders");
+  const ctxText = JSON.stringify(ctxNode);
+  assert.match(ctxText, /T3 Infinity/);
+  assert.match(ctxText, /Security review PR #1004/);
+  assert.match(ctxText, /Momento Orchestrator/);
+  assert.doesNotMatch(ctxText, /command%3Amcp%3A/, "no raw URL-encoded delegated ID in visible context");
+  assert.doesNotMatch(ctxText, /31ae622edd10490a9f1698d775fcbd02/, "no raw mcp:launch hex in visible context");
+
+  // Clickable lineage link uses validated t3-thread:// URL
+  const lineageRow = findOne(ctxNode, (n) => n.props?.["data-t3-approval-lineage"] === "true");
+  const lineageLink = findOne(lineageRow, (n) => n.props?.["data-t3-approval-thread-link"] === "true");
+  assert.ok(lineageLink);
+  assert.equal(lineageLink.props.href, "t3-thread://v2/hq0/parent-orchestrator");
+  lineageLink.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  assert.deepEqual(openedTargets, [{ environmentId: "hq0", threadId: "parent-orchestrator" }]);
+
+  // Primary details grid formats Memory & CPU pairs cleanly without raw byte integers
+  const dlNode = findOne(card, (n) => n.props?.["data-t3-approval-details"] === "true");
+  assert.ok(dlNode);
+  const pairs = dlNode.props.children.map((row) => [row.props.children[0].props.children, row.props.children[1].props.children]);
+  assert.deepEqual(pairs, [
+    ["Asked by", "agent-resource-broker"],
+    ["Pod", "agent-run-cf27525d23"],
+    ["Namespace", "agents"],
+    ["Memory", "4 GiB -> 16 GiB"],
+    ["CPU", "2 CPU -> 4 CPU"],
+  ]);
+  const dlText = JSON.stringify(dlNode);
+  assert.doesNotMatch(dlText, /4294967296|17179869184|551bb669|sess-raw-9988/);
+
+  // Raw technical IDs are hidden inside a collapsed <details> disclosure
+  const techDetails = findOne(card, (n) => n.props?.["data-t3-approval-technical-details"] === "true");
+  assert.ok(techDetails, "Technical details disclosure renders");
+  assert.equal(techDetails.type, "details");
+  assert.ok(!techDetails.props.open, "Technical details disclosure must be collapsed by default");
+  const summaryNode = findOne(techDetails, (n) => n.type === "summary");
+  assert.equal(summaryNode?.props?.children, "Technical details");
+  const techText = JSON.stringify(techDetails);
+  assert.match(techText, /551bb669-aaaa-bbbb-cccc-ddddeeeeffff/);
+  assert.match(techText, /sess-raw-9988/);
+  assert.match(techText, /q-mo-xhe8u7/);
+  assert.match(techText, /31ae622edd10490a9f1698d775fcbd020ece5d36b169d8390d0d70f23c99d2e9/);
+
+  localHost.cleanup();
+});
+
+test("mo-xhe8u7: resolveApprovalMetadata honors payload metadata and drops unsafe javascript: links", () => {
+  const meta = resolveApprovalMetadata({
+    id: "q-unsafe",
+    approval: {
+      subject: {
+        project_name: "Momento Core",
+        thread: "mcp:launch:abcdef0123456789abcdef0123456789",
+        thread_title: "Fix broker labels",
+        thread_link: "javascript:alert(1)",
+        lineage_entries: [
+          {
+            id: "parent-1",
+            title: "Root Coordinator",
+            link: "data:text/html,boom",
+          },
+          {
+            id: "child-2",
+            title: "Worker Task",
+            link: "t3-thread://hq0/child-2",
+          },
+        ],
+      },
+    },
+  });
+
+  assert.equal(meta.project?.displayLabel, "Momento Core");
+  assert.equal(meta.thread?.label, "Fix broker labels");
+  assert.equal(meta.thread?.href, null, "javascript: thread_link rejected");
+  assert.equal(meta.lineage.length, 2);
+  assert.equal(meta.lineage[0].label, "Root Coordinator");
+  assert.equal(meta.lineage[0].href, null, "data: lineage link rejected");
+  assert.equal(meta.lineage[1].label, "Worker Task");
+  assert.equal(meta.lineage[1].href, "t3-thread://hq0/child-2");
 });

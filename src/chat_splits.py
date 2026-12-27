@@ -657,7 +657,9 @@ def patch_chat(code: str) -> str:
             'customPanelContext:{chatKey:O,environmentId:a,threadId:o,'
             'workspacePath:ys??qr?.worktreePath??po?.workspaceRoot??null,'
             'projectKey:po?.repositoryIdentity?.nameWithOwner??po?.repositoryIdentity?.slug??null,'
-            'projectName:po?.title??null,threadTitle:qr?.title??null,theme:jt,panels:trialRightPanels.allPanels,panelsLoaded:trialRightPanels.loaded},',
+            'projectName:po?.title??null,threadTitle:qr?.title??null,'
+            'threadShellsAtom:trialSlotThreads.threadShellsAtom,useAtomValue:hu,'
+            'theme:jt,panels:trialRightPanels.allPanels,panelsLoaded:trialRightPanels.loaded},',
         )
         code = replace_once(
             code,
@@ -863,7 +865,9 @@ def patch_chat(code: str) -> str:
             'customPanelContext:{chatKey:na,environmentId:a,threadId:Gi,'
             'workspacePath:ds??ri?.worktreePath??oo?.workspaceRoot??null,'
             'projectKey:oo?.repositoryIdentity?.nameWithOwner??oo?.repositoryIdentity?.slug??null,'
-            'projectName:oo?.title??null,threadTitle:ri?.title??null,theme:It,panels:trialRightPanels.allPanels,panelsLoaded:trialRightPanels.loaded},',
+            'projectName:oo?.title??null,threadTitle:ri?.title??null,'
+            'threadShellsAtom:trialSlotThreads.threadShellsAtom,useAtomValue:kr,'
+            'theme:It,panels:trialRightPanels.allPanels,panelsLoaded:trialRightPanels.loaded},',
         )
         code = replace_once(
             code,

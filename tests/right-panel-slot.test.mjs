@@ -2342,3 +2342,24 @@ test("mo-o34vkp: direct-mode sandbox escapes popups, Reload preserves deep link,
     resetRightPanelDeepLinksForTests();
   }
 });
+
+test("mo-xhe8u7: buildRightPanelContextMessage forwards sanitized threadTitles and threadTitle", () => {
+  const msg = buildRightPanelContextMessage({
+    widgetId: "momento",
+    scope: "thread",
+    projectKey: "ThomasMcFarlane/t3-infinity",
+    threadId: "t-1",
+    threadTitle: "Approval card labels",
+    threadTitles: {
+      "t-1": "Approval card labels",
+      "hq0:t-2": "Parent Orchestrator",
+      "__proto__": "evil",
+      "same-id": "same-id",
+    },
+  });
+  assert.equal(msg.threadTitle, "Approval card labels");
+  assert.deepEqual(msg.threadTitles, {
+    "t-1": "Approval card labels",
+    "hq0:t-2": "Parent Orchestrator",
+  });
+});
