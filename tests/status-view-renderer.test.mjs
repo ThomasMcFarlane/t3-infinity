@@ -783,13 +783,271 @@ test("status-view CSS keeps tables scrollable on mobile and prevents single-lett
   assert.doesNotMatch(css, /\.t3-sv-table\s+th,\s*\.t3-sv-table\s+td\s*\{[^}]*overflow-wrap:\s*anywhere/s);
 });
 
-test("chat-splits wires parsed thread navigation and onAction handler for status views", () => {
+test("chat-splits wires parsed thread navigation, canHandleAction, and single-dispatch handlers for status views", () => {
   const chatSplitsPath = path.resolve(import.meta.dirname, "../src/chat-splits.mjs");
   const source = fs.readFileSync(chatSplitsPath, "utf8");
   assert.match(source, /parseT3ThreadHref/);
   assert.match(source, /parseOpenThreadTarget/);
   assert.match(source, /openStatusViewThread/);
+  assert.match(source, /canHandleStatusViewAction/);
   assert.match(source, /onOpenThread:\s*openStatusViewThread/);
   assert.match(source, /onAction:\s*handleStatusViewAction/);
-  assert.match(source, /t3-status-view-action/);
+  assert.match(source, /canHandleAction:\s*canHandleStatusViewAction/);
+  assert.doesNotMatch(source, /t3-status-view-action/);
+});
+
+test("R2 F1: extracts tool.output.structuredContent, part.output.structuredContent, and hook memoizedState alongside plain-text fallback", () => {
+  const doc = createStubDocument();
+
+  // Case 1: React fiber ancestor holds memoizedProps.tool.output.structuredContent
+  const preTool = doc.createElement("pre");
+  preTool.textContent = "Plain text fallback summary from MCP tool";
+  const toolFiber = {
+    memoizedProps: {
+      tool: {
+        name: "momento_status",
+        input: { project: "acme/surfaces" },
+        output: {
+          content: [{ type: "text", text: "Plain text fallback summary from MCP tool" }],
+          structuredContent: makeDashboardSpec({ surface_id: "status-tool-output-001" }),
+        },
+      },
+    },
+    return: null,
+  };
+  preTool.__reactFiber$test = { memoizedProps: {}, return: { memoizedProps: {}, return: toolFiber } };
+  doc.body.appendChild(preTool);
+
+  // Case 2: React fiber ancestor holds memoizedProps.part.output.structuredContent
+  const prePart = doc.createElement("pre");
+  prePart.textContent = "Plain text fallback from part";
+  const partFiber = {
+    memoizedProps: {
+      part: {
+        output: {
+          structuredContent: makeDashboardSpec({ surface_id: "status-part-output-002" }),
+        },
+      },
+    },
+    return: null,
+  };
+  prePart.__reactFiber$test = { memoizedProps: {}, return: partFiber };
+  doc.body.appendChild(prePart);
+
+  // Case 3: React fiber memoizedState hook holds result.structuredContent
+  const preHook = doc.createElement("pre");
+  preHook.textContent = "Plain text fallback from hook state";
+  const hookFiber = {
+    memoizedProps: {},
+    memoizedState: {
+      memoizedState: null,
+      next: {
+        memoizedState: {
+          result: {
+            structuredContent: makeDashboardSpec({ surface_id: "status-hook-state-003" }),
+          },
+        },
+        next: null,
+      },
+    },
+    return: null,
+  };
+  preHook.__reactFiber$test = { memoizedProps: {}, return: hookFiber };
+  doc.body.appendChild(preHook);
+
+  const mounted = enhanceStatusViewElements(doc.body, { document: doc });
+  assert.equal(mounted.length, 3);
+  assert.ok(doc.body.querySelector('[data-t3-surface-id="status-tool-output-001"]'));
+  assert.ok(doc.body.querySelector('[data-t3-surface-id="status-part-output-002"]'));
+  assert.ok(doc.body.querySelector('[data-t3-surface-id="status-hook-state-003"]'));
+});
+
+test("R2 F2: never mounts inside tool input containers and deduplicates mounts per tool call", () => {
+  const doc = createStubDocument();
+  const toolCard = doc.createElement("div");
+  toolCard.setAttribute("data-tool-call-id", "call-123");
+
+  const sharedFiber = {
+    memoizedProps: {
+      tool: {
+        input: { query: "status" },
+        output: {
+          structuredContent: makeDashboardSpec({ surface_id: "status-dedup-001" }),
+        },
+      },
+    },
+    return: null,
+  };
+
+  // Input section with sibling label "Input" and shared fiber ancestor
+  const inputSection = doc.createElement("div");
+  const inputLabel = doc.createElement("div");
+  inputLabel.textContent = "Input";
+  const inputPre = doc.createElement("pre");
+  inputPre.textContent = JSON.stringify({ query: "status" });
+  inputPre.__reactFiber$test = { memoizedProps: {}, return: sharedFiber };
+  inputSection.appendChild(inputLabel);
+  inputSection.appendChild(inputPre);
+  toolCard.appendChild(inputSection);
+
+  // Output section with two <pre> nodes sharing the same tool call / fiber
+  const outputSection = doc.createElement("div");
+  const outputLabel = doc.createElement("div");
+  outputLabel.textContent = "Output";
+  const outputPre1 = doc.createElement("pre");
+  outputPre1.textContent = "Plain text fallback output";
+  outputPre1.__reactFiber$test = { memoizedProps: {}, return: sharedFiber };
+  const outputPre2 = doc.createElement("pre");
+  outputPre2.textContent = "Secondary plain text output";
+  outputPre2.__reactFiber$test = { memoizedProps: {}, return: sharedFiber };
+  outputSection.appendChild(outputLabel);
+  outputSection.appendChild(outputPre1);
+  outputSection.appendChild(outputPre2);
+  toolCard.appendChild(outputSection);
+
+  doc.body.appendChild(toolCard);
+
+  const mounted = enhanceStatusViewElements(doc.body, { document: doc });
+  assert.equal(mounted.length, 1);
+  assert.equal(inputSection.querySelectorAll(".t3-sv-mount").length, 0);
+  assert.equal(outputSection.querySelectorAll(".t3-sv-mount").length, 1);
+  assert.equal(toolCard.querySelectorAll(".t3-sv-mount").length, 1);
+
+  // Second pass remains idempotent
+  assert.equal(enhanceStatusViewElements(doc.body, { document: doc }).length, 0);
+  assert.equal(toolCard.querySelectorAll(".t3-sv-mount").length, 1);
+});
+
+test("R2 F3: omits dead Open button for unhandled action_ref when canHandleAction returns false", () => {
+  const doc = createStubDocument();
+  const actions = [];
+  const renderer = createStatusViewRenderer({
+    document: doc,
+    onAction: (ev) => actions.push(ev),
+    canHandleAction: (action) =>
+      action.kind === "action_ref" &&
+      (action.actionRef.startsWith("https://") || action.actionRef.startsWith("t3-thread://")),
+  });
+
+  renderer.update(makeDashboardSpec({
+    sections: [
+      {
+        kind: "progress",
+        id: "sec-delivery",
+        title: "Delivery",
+        items: [
+          {
+            id: "unhandled",
+            label: "Unhandled delivery",
+            action_ref: "open-delivery",
+            progress: { done: 1, total: 2 },
+          },
+          {
+            id: "handled-url",
+            label: "Handled URL",
+            action_ref: "https://example.org/delivery/1",
+            progress: { done: 2, total: 2 },
+          },
+        ],
+      },
+    ],
+  }));
+
+  const buttons = renderer.element.querySelectorAll("[data-action-ref]");
+  assert.equal(buttons.length, 1);
+  assert.equal(buttons[0].getAttribute("data-action-ref"), "https://example.org/delivery/1");
+  buttons[0].click();
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].actionRef, "https://example.org/delivery/1");
+});
+
+test("R2 F4: single activation for links and thread navigation (no double HTTP requests or double handler calls)", () => {
+  const doc = createStubDocument();
+  const openedThreads = [];
+  const actions = [];
+  const renderer = createStatusViewRenderer({
+    document: doc,
+    onOpenThread: (link, ctx) => openedThreads.push({ link, ctx }),
+    onAction: (ev) => actions.push(ev),
+  });
+  renderer.update(makeDashboardSpec());
+
+  // Link click with onAction prevents native anchor navigation and fires onAction once
+  const link = renderer.element.querySelector("a");
+  assert.ok(link);
+  const ev = link.click();
+  assert.equal(ev.defaultPrevented, true);
+  const linkActions = actions.filter((a) => a.kind === "open_link");
+  assert.equal(linkActions.length, 1);
+
+  // Thread button click with both onOpenThread and onAction invokes only onOpenThread once
+  const threadBtn = renderer.element.querySelector("[data-thread-link]");
+  assert.ok(threadBtn);
+  threadBtn.click();
+  assert.equal(openedThreads.length, 1);
+  assert.equal(actions.filter((a) => a.kind === "open_thread").length, 0);
+});
+
+test("R2 F5: quoted and backslash IDs preserve keyboard focus without querySelector SyntaxError", () => {
+  const doc = createStubDocument();
+  // Simulate strict browser querySelector that throws SyntaxError on unescaped quotes
+  const origQuerySelector = StubElement.prototype.querySelector;
+  StubElement.prototype.querySelector = function strictQuerySelector(sel) {
+    if (sel.includes('""') || /\[data-focus-key="[^"]*"[^"]+"\]/.test(sel)) {
+      throw new SyntaxError(`Invalid selector: ${sel}`);
+    }
+    return origQuerySelector.call(this, sel);
+  };
+
+  try {
+    const renderer = createStatusViewRenderer({ document: doc });
+    const quotedSectionId = 'sec-"quoted"\\id';
+    const quotedColId = 'col-"a"\\b';
+    const quotedNodeId = 'node-"1"\\x';
+    renderer.update(makeDashboardSpec({
+      sections: [
+        {
+          kind: "table",
+          id: quotedSectionId,
+          title: "Quoted Table",
+          columns: [{ id: quotedColId, label: "Name", sortable: true }],
+          rows: [
+            { id: 'r-"1"', cells: { [quotedColId]: "Beta" } },
+            { id: 'r-"2"', cells: { [quotedColId]: "Alpha" } },
+          ],
+        },
+        {
+          kind: "tree",
+          id: 'tree-"sec"',
+          title: "Quoted Tree",
+          nodes: [
+            {
+              id: quotedNodeId,
+              label: "Parent",
+              expanded: true,
+              children: [{ id: "child-1", label: "Child" }],
+            },
+          ],
+        },
+      ],
+    }));
+
+    const sortBtn = renderer.element.querySelectorAll(".t3-sv-sort-btn")[0];
+    assert.ok(sortBtn);
+    const expectedSortKey = `sort:${quotedSectionId}:${quotedColId}`;
+    assert.equal(sortBtn.getAttribute("data-focus-key"), expectedSortKey);
+    sortBtn.focus();
+    sortBtn.click();
+    assert.equal(doc.activeElement?.getAttribute("data-focus-key"), expectedSortKey);
+
+    const treeToggle = renderer.element.querySelectorAll(".t3-sv-tree-toggle")[0];
+    assert.ok(treeToggle);
+    const expectedTreeKey = `tree-toggle:tree-"sec":${quotedNodeId}`;
+    assert.equal(treeToggle.getAttribute("data-focus-key"), expectedTreeKey);
+    treeToggle.focus();
+    treeToggle.click();
+    assert.equal(doc.activeElement?.getAttribute("data-focus-key"), expectedTreeKey);
+  } finally {
+    StubElement.prototype.querySelector = origQuerySelector;
+  }
 });

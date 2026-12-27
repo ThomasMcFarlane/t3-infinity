@@ -988,6 +988,26 @@ export function createSplitWorkspace({
           threadId: parsed.threadId,
         });
       };
+      const canHandleStatusViewAction = (action) => {
+        if (!action || typeof action !== "object") return false;
+        if (action.kind === "action_ref" && typeof action.actionRef === "string") {
+          const ref = action.actionRef.trim();
+          if (!ref) return false;
+          if (ref.toLowerCase().startsWith("t3-thread://")) {
+            return parseT3ThreadHref(ref).ok;
+          }
+          if (ref.startsWith("http://") || ref.startsWith("https://")) {
+            try {
+              const parsed = new URL(ref);
+              return parsed.protocol === "http:" || parsed.protocol === "https:";
+            } catch {
+              return false;
+            }
+          }
+          return false;
+        }
+        return action.kind === "open_thread" || action.kind === "open_link";
+      };
       const handleStatusViewAction = (action) => {
         if (!action || typeof action !== "object") return { ok: false, error: "invalid action" };
         if (action.kind === "open_thread" && action.threadLink) {
@@ -1022,16 +1042,14 @@ export function createSplitWorkspace({
               return { ok: false, error: "invalid actionRef url" };
             }
           }
-          if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
-            window.dispatchEvent(new CustomEvent("t3-status-view-action", { detail: action }));
-          }
-          return { ok: true };
+          return { ok: false, error: "unsupported actionRef" };
         }
         return { ok: false, error: "unsupported action" };
       };
       const disposeStatusViews = installStatusViewObserver({
         onOpenThread: openStatusViewThread,
         onAction: handleStatusViewAction,
+        canHandleAction: canHandleStatusViewAction,
       });
       return () => {
         warmEmbedRegistry?.syncPanes?.([]);

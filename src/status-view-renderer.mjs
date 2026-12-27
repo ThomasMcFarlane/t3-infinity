@@ -974,23 +974,37 @@ export function createStatusViewRenderer(initialOptions = {}) {
   function emitLink(href, sectionId, itemId) {
     if (!isSafeStatusViewHttpUrl(href)) return;
     const ctx = buildContext(sectionId, itemId);
-    options.onOpenLink?.(href, ctx);
-    options.onAction?.({ kind: "open_link", href, ...ctx });
+    if (typeof options.onOpenLink === "function") {
+      options.onOpenLink(href, ctx);
+    } else if (typeof options.onAction === "function") {
+      options.onAction({ kind: "open_link", href, ...ctx });
+    }
   }
 
   function emitThread(threadLink, sectionId, itemId) {
     const ctx = buildContext(sectionId, itemId);
     if (typeof options.onOpenThread === "function") {
       options.onOpenThread(threadLink, ctx);
-    } else {
-      defaultOpenThread(threadLink);
+      return;
     }
-    options.onAction?.({ kind: "open_thread", threadLink, ...ctx });
+    if (typeof options.onAction === "function") {
+      options.onAction({ kind: "open_thread", threadLink, ...ctx });
+      return;
+    }
+    defaultOpenThread(threadLink);
   }
 
   function emitActionRef(actionRef, sectionId, itemId) {
     const ctx = buildContext(sectionId, itemId);
     options.onAction?.({ kind: "action_ref", actionRef, ...ctx });
+  }
+
+  function canHandleActionRef(actionRef) {
+    if (typeof actionRef !== "string" || !actionRef.trim()) return false;
+    if (typeof options.canHandleAction === "function") {
+      return Boolean(options.canHandleAction({ kind: "action_ref", actionRef: actionRef.trim() }));
+    }
+    return typeof options.onAction === "function";
   }
 
   function createSafeLink(label, href, sectionId, itemId) {
@@ -1005,9 +1019,9 @@ export function createStatusViewRenderer(initialOptions = {}) {
     a.setAttribute("target", "_blank");
     a.setAttribute("rel", "noopener noreferrer");
     a.textContent = label;
-    if (options.onOpenLink || options.onAction) {
+    if (typeof options.onOpenLink === "function" || typeof options.onAction === "function") {
       listen(a, "click", (ev) => {
-        if (options.onOpenLink) ev.preventDefault();
+        ev.preventDefault();
         emitLink(href, sectionId, itemId);
       });
     }
@@ -1026,6 +1040,9 @@ export function createStatusViewRenderer(initialOptions = {}) {
   }
 
   function createHostActionButton(label, kind, value, sectionId, itemId) {
+    if (kind === "action" && !canHandleActionRef(value)) {
+      return null;
+    }
     const btn = doc.createElement("button");
     btn.type = "button";
     btn.className = "t3-sv-action-btn";
@@ -1166,11 +1183,17 @@ export function createStatusViewRenderer(initialOptions = {}) {
         }
 
         if (colIdx === 0 && row.thread_link) {
-          td.appendChild(doc.createTextNode(" "));
-          td.appendChild(createHostActionButton("Thread", "thread", row.thread_link, section.id, row.id));
+          const btn = createHostActionButton("Thread", "thread", row.thread_link, section.id, row.id);
+          if (btn) {
+            td.appendChild(doc.createTextNode(" "));
+            td.appendChild(btn);
+          }
         } else if (colIdx === 0 && row.action_ref) {
-          td.appendChild(doc.createTextNode(" "));
-          td.appendChild(createHostActionButton("Open", "action", row.action_ref, section.id, row.id));
+          const btn = createHostActionButton("Open", "action", row.action_ref, section.id, row.id);
+          if (btn) {
+            td.appendChild(doc.createTextNode(" "));
+            td.appendChild(btn);
+          }
         }
 
         tr.appendChild(td);
@@ -1254,9 +1277,11 @@ export function createStatusViewRenderer(initialOptions = {}) {
         }
       }
       if (node.thread_link) {
-        row.appendChild(createHostActionButton("Thread", "thread", node.thread_link, sectionId, node.id));
+        const btn = createHostActionButton("Thread", "thread", node.thread_link, sectionId, node.id);
+        if (btn) row.appendChild(btn);
       } else if (node.action_ref) {
-        row.appendChild(createHostActionButton("Open", "action", node.action_ref, sectionId, node.id));
+        const btn = createHostActionButton("Open", "action", node.action_ref, sectionId, node.id);
+        if (btn) row.appendChild(btn);
       }
       if (node.progress) {
         row.appendChild(renderProgressDom(doc, node.progress, node.status?.tone));
@@ -1356,7 +1381,8 @@ export function createStatusViewRenderer(initialOptions = {}) {
         row.appendChild(sub);
       }
       if (item.action_ref) {
-        row.appendChild(createHostActionButton("Open", "action", item.action_ref, section.id, item.id));
+        const btn = createHostActionButton("Open", "action", item.action_ref, section.id, item.id);
+        if (btn) row.appendChild(btn);
       }
       card.appendChild(row);
       card.appendChild(renderProgressDom(doc, item.progress, item.tone));
@@ -1698,8 +1724,14 @@ export function createStatusViewRenderer(initialOptions = {}) {
       }
     }
 
-    if (focusKey && typeof root.querySelector === "function") {
-      const target = root.querySelector(`[data-focus-key="${focusKey}"]`);
+    if (focusKey && typeof root.querySelectorAll === "function") {
+      let target = null;
+      for (const el of root.querySelectorAll("[data-focus-key]")) {
+        if (el && el.getAttribute?.("data-focus-key") === focusKey) {
+          target = el;
+          break;
+        }
+      }
       if (target && typeof target.focus === "function") {
         target.focus();
       }
@@ -1759,6 +1791,195 @@ export function createStatusViewRenderer(initialOptions = {}) {
   };
 }
 
+const FIBER_OUTPUT_KEYS = [
+  "structuredContent",
+  "output",
+  "result",
+  "rawOutput",
+  "toolResult",
+  "payload",
+  "structuredPayload",
+  "toolData",
+  "tool",
+  "part",
+  "entry",
+  "item",
+  "data",
+  "content",
+  "value",
+];
+
+const FIBER_SKIP_KEYS = new Set([
+  "input",
+  "rawInput",
+  "arguments",
+  "args",
+  "params",
+  "parameters",
+  "children",
+  "_owner",
+  "_store",
+  "return",
+  "child",
+  "sibling",
+  "alternate",
+  "stateNode",
+  "ref",
+]);
+
+function extractSpecFromNestedObject(rootValue, maxDepth = 4) {
+  if (rootValue === null || rootValue === undefined) return null;
+  const visited = new Set();
+  const queue = [{ value: rootValue, depth: 0 }];
+  let inspected = 0;
+  const MAX_INSPECTED = 64;
+
+  while (queue.length > 0 && inspected < MAX_INSPECTED) {
+    const { value, depth } = queue.shift();
+    if (value === null || value === undefined) continue;
+    if (typeof value === "string") {
+      if (value.includes(STATUS_VIEW_SCHEMA_ID)) {
+        const spec = extractStatusViewSpecV1(value);
+        if (spec) return spec;
+      }
+      continue;
+    }
+    if (typeof value !== "object") continue;
+    if (visited.has(value)) continue;
+    visited.add(value);
+    inspected += 1;
+
+    const direct = extractStatusViewSpecV1(value);
+    if (direct) return direct;
+
+    if (depth >= maxDepth) continue;
+    if (Array.isArray(value)) {
+      const limit = Math.min(value.length, 16);
+      for (let i = 0; i < limit; i += 1) {
+        const item = value[i];
+        if (item !== null && item !== undefined && (typeof item === "object" || typeof item === "string")) {
+          queue.push({ value: item, depth: depth + 1 });
+        }
+      }
+      continue;
+    }
+
+    for (const k of FIBER_OUTPUT_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(value, k) && !FIBER_SKIP_KEYS.has(k)) {
+        const nextVal = value[k];
+        if (nextVal !== null && nextVal !== undefined && (typeof nextVal === "object" || typeof nextVal === "string")) {
+          queue.push({ value: nextVal, depth: depth + 1 });
+        }
+      }
+    }
+  }
+  return null;
+}
+
+const INPUT_LABEL_RE = /^(input|args|arguments|params|parameters|request)\b/i;
+const OUTPUT_LABEL_RE = /^(output|result|response|structured\s*content)\b/i;
+
+function getSectionLabelText(el) {
+  if (!el) return "";
+  const aria = el.getAttribute?.("aria-label") ?? "";
+  if (aria) return aria.trim();
+  const attrType =
+    el.getAttribute?.("data-tool-section")
+    ?? el.getAttribute?.("data-section")
+    ?? el.getAttribute?.("data-part")
+    ?? el.getAttribute?.("data-testid")
+    ?? "";
+  if (attrType) return attrType.trim();
+  return "";
+}
+
+function isLikelyToolInputNode(el) {
+  if (!el || typeof el !== "object") return false;
+  let cur = el;
+  let depth = 0;
+  while (cur && depth < 6) {
+    const label = getSectionLabelText(cur);
+    if (label) {
+      if (/\b(input|args|arguments|params|parameters|raw-?input)\b/i.test(label)
+        && !/\b(output|result|response)\b/i.test(label)) {
+        return true;
+      }
+      if (/\b(output|result|response)\b/i.test(label)) {
+        return false;
+      }
+    }
+    const cls = typeof cur.className === "string" ? cur.className : "";
+    if (/\b(tool-?input|tool-?args|tool-?params)\b/i.test(cls)
+      && !/\b(tool-?output|tool-?result)\b/i.test(cls)) {
+      return true;
+    }
+    if (/\b(tool-?output|tool-?result)\b/i.test(cls)) {
+      return false;
+    }
+    // Check immediate preceding sibling heading/label inside the same container.
+    let sib = cur.previousElementSibling ?? null;
+    if (!sib) {
+      const parent = cur.parentNode;
+      if (parent && Array.isArray(parent.childNodes)) {
+        const idx = parent.childNodes.indexOf(cur);
+        for (let i = idx - 1; i >= 0; i -= 1) {
+          const candidate = parent.childNodes[i];
+          if (candidate && candidate.nodeType === 1) {
+            sib = candidate;
+            break;
+          }
+        }
+      }
+    }
+    if (sib) {
+      const sibText = (sib.textContent ?? "").trim();
+      if (sibText && sibText.length <= 40) {
+        if (INPUT_LABEL_RE.test(sibText)) return true;
+        if (OUTPUT_LABEL_RE.test(sibText)) return false;
+      }
+    }
+    cur = cur.parentNode;
+    depth += 1;
+  }
+  return false;
+}
+
+function findToolCallScope(el) {
+  if (!el || typeof el.closest !== "function") return null;
+  for (const sel of [
+    "[data-tool-call-id]",
+    "[data-tool-call]",
+    "[data-work-entry-id]",
+    "[data-message-id]",
+    "[data-testid='tool-call']",
+    "[data-testid='work-entry']",
+    ".tool-call",
+    "article",
+  ]) {
+    try {
+      const match = el.closest(sel);
+      if (match) return match;
+    } catch {
+      // Ignore unsupported selectors in minimal test stubs.
+    }
+  }
+  return null;
+}
+
+function hasMountedSurfaceInScope(scope, surfaceId) {
+  if (!scope || typeof scope.querySelectorAll !== "function") return false;
+  const mounts = scope.querySelectorAll(`.${MOUNT_CLASS}`);
+  if (!mounts) return false;
+  for (const m of mounts) {
+    if (m && m.getAttribute?.("data-t3-surface-id") === surfaceId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const mountedByFiberOwner = new WeakMap();
+
 function extractSpecFromElementPayload(el) {
   if (!el) return null;
 
@@ -1767,44 +1988,55 @@ function extractSpecFromElementPayload(el) {
     ?? el.getAttribute?.("data-t3-status-view");
   if (typeof structuredAttr === "string" && structuredAttr.includes(STATUS_VIEW_SCHEMA_ID)) {
     const spec = extractStatusViewSpecV1(structuredAttr);
-    if (spec) return spec;
-  }
-
-  // Check React Fiber props on the element (tool result structuredContent alongside plain-text fallback).
-  if (typeof el === "object") {
-    for (const key of Object.keys(el)) {
-      if (!key.startsWith("__reactProps$") && !key.startsWith("__reactFiber$")) continue;
-      let cur = el[key];
-      let depth = 0;
-      while (cur && typeof cur === "object" && depth < 6) {
-        const props = cur.memoizedProps ?? cur.pendingProps ?? cur;
-        if (props && typeof props === "object") {
-          for (const candidate of [
-            props.structuredContent,
-            props.result?.structuredContent,
-            props.toolResult?.structuredContent,
-            props.output?.structuredContent,
-            props.result,
-            props.toolResult,
-            props.output,
-            props.payload,
-          ]) {
-            if (candidate === undefined || candidate === null) continue;
-            const spec = extractStatusViewSpecV1(candidate);
-            if (spec) return spec;
-          }
-        }
-        cur = key.startsWith("__reactFiber$") ? cur.return : null;
-        depth += 1;
-      }
-    }
+    if (spec) return { spec, owner: null };
   }
 
   // Fallback to raw textContent (JSON mirror in <pre>/<code>).
   const rawText = el.textContent ?? "";
   if (rawText.includes(STATUS_VIEW_SCHEMA_ID)) {
-    return extractStatusViewSpecV1(rawText);
+    const fromText = extractStatusViewSpecV1(rawText);
+    if (fromText) return { spec: fromText, owner: null };
   }
+
+  // Check React Fiber props/state on the element (tool result structuredContent alongside plain-text fallback).
+  if (typeof el === "object") {
+    const visitedFibers = new Set();
+    for (const key of Object.keys(el)) {
+      if (!key.startsWith("__reactProps$") && !key.startsWith("__reactFiber$")) continue;
+      let cur = el[key];
+      let depth = 0;
+      const isFiber = key.startsWith("__reactFiber$");
+      while (cur && typeof cur === "object" && depth < 20) {
+        if (visitedFibers.has(cur)) break;
+        visitedFibers.add(cur);
+        const candidates = isFiber
+          ? [cur.memoizedProps, cur.pendingProps]
+          : [cur];
+        for (const source of candidates) {
+          if (!source || typeof source !== "object") continue;
+          const spec = extractSpecFromNestedObject(source, 5);
+          if (spec) return { spec, owner: cur };
+        }
+        if (isFiber && cur.memoizedState && typeof cur.memoizedState === "object") {
+          let hook = cur.memoizedState;
+          let hookDepth = 0;
+          const visitedHooks = new Set();
+          while (hook && typeof hook === "object" && hookDepth < 16 && !visitedHooks.has(hook)) {
+            visitedHooks.add(hook);
+            if (hook.memoizedState !== undefined && hook.memoizedState !== null) {
+              const fromHook = extractSpecFromNestedObject(hook.memoizedState, 5);
+              if (fromHook) return { spec: fromHook, owner: cur };
+            }
+            hook = hook.next;
+            hookDepth += 1;
+          }
+        }
+        cur = isFiber ? cur.return : null;
+        depth += 1;
+      }
+    }
+  }
+
   return null;
 }
 
@@ -1822,7 +2054,7 @@ export function enhanceStatusViewElements(rootNode, options = {}) {
   }
   const seen = new Set();
   const candidates = [];
-  for (const selector of ["pre", "[data-structured-content]", "[data-t3-status-view]"]) {
+  for (const selector of ["[data-structured-content]", "[data-t3-status-view]", "pre"]) {
     const found = rootNode.querySelectorAll(selector);
     if (!found) continue;
     for (const node of found) {
@@ -1836,9 +2068,26 @@ export function enhanceStatusViewElements(rootNode, options = {}) {
   for (const node of candidates) {
     if (!node || node.getAttribute?.(ENHANCED_ATTR) === "true") continue;
     if (node.closest?.(`.${MOUNT_CLASS}`)) continue;
+    if (isLikelyToolInputNode(node)) continue;
 
-    const spec = extractSpecFromElementPayload(node);
-    if (!spec) continue;
+    const extracted = extractSpecFromElementPayload(node);
+    if (!extracted) continue;
+    const { spec, owner } = extracted;
+
+    const scope = findToolCallScope(node);
+    if (scope && hasMountedSurfaceInScope(scope, spec.surface_id)) {
+      node.setAttribute(ENHANCED_ATTR, "true");
+      continue;
+    }
+
+    if (owner) {
+      const ownerMounts = mountedByFiberOwner.get(owner);
+      const existingMount = ownerMounts?.get(spec.surface_id);
+      if (existingMount && (typeof rootNode.contains !== "function" || rootNode.contains(existingMount))) {
+        node.setAttribute(ENHANCED_ATTR, "true");
+        continue;
+      }
+    }
 
     node.setAttribute(ENHANCED_ATTR, "true");
     const parent = node.parentNode;
@@ -1862,6 +2111,15 @@ export function enhanceStatusViewElements(rootNode, options = {}) {
     parent.removeChild(node);
     details.appendChild(node);
     mount.appendChild(details);
+
+    if (owner) {
+      let ownerMounts = mountedByFiberOwner.get(owner);
+      if (!ownerMounts) {
+        ownerMounts = new Map();
+        mountedByFiberOwner.set(owner, ownerMounts);
+      }
+      ownerMounts.set(spec.surface_id, mount);
+    }
 
     mounted.push(controller);
   }
