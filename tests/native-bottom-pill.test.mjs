@@ -21,6 +21,7 @@ import {
   isAllowedAttachmentMimeType,
   isApprovalQuestion,
   isMomentoAttachmentUrl,
+  buildFeedItems,
   isMomentoBottomPillWidget,
   parseSseChunk,
   partitionScopedIssues,
@@ -28,6 +29,7 @@ import {
   resolveApprovalOptions,
   sanitizeAspectRatio,
   sanitizeMediaUrl,
+  scopeItemsToThreadTree,
   subscribeHostQuestionSync,
   validateMomentoOrigin,
   validateQuestionDrafts,
@@ -38,6 +40,7 @@ import {
   buildCanonicalIssueUrl,
   clearSharedMomentoApiClients,
   collectMarkdownImageUrls,
+  doesTaskMatchThread,
   extractOptionPreview,
   formatActionBadge,
   formatDurationInput,
@@ -48,6 +51,7 @@ import {
   nearestStopIndex,
   parseCustomDurationInput,
   renderQuestionMarkdown,
+  resolveActivityIconKind,
   resolveDurationControlSpec,
   safeQuestionImageUrl,
   scanHiddenChars,
@@ -3323,9 +3327,11 @@ test("mo-pqkcym #3 & #4: voice capsule crescent CSS removed, bottom-bar ticker p
   assert.match(nativeCss, /\.t3-np-voice-dock\s+\[data-slot="voice-input-pill"\]/);
   assert.match(slotCss, /\.t3-composer-voice-dock\[data-t3-native-voice-dock="true"\]\s+\[data-slot="voice-input-pill"\]/);
 
-  // Fix #4: .ast-tabs overflow hidden + widens when voice active, and .ast-tab.is-own shrinks with min-width: 0; overflow: hidden
-  assert.match(nativeCss, /\.t3-native-bottom-pill\s+\.ast-tabs\s*\{[^}]*overflow:\s*hidden;/s);
-  assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*520px/s);
+  // When expanded and voice is active, let the pill shell expand spaciously
+  // while keeping tabs clipped with min-width: 0 (no 520px squeeze).
+  assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*720px/s);
+  assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*overflow-x:\s*clip;/s);
+  assert.doesNotMatch(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*520px/s);
   assert.match(nativeCss, /\.t3-native-bottom-pill\s+\.ast-shell:not\(\.is-closed\)\s+\.ast-tab\.is-own\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/s);
 
   // Fix #4: computeTaskDurationMs returns null when started_at/leaseStartedAt is missing (never falls back to updated_at!)
@@ -8526,6 +8532,897 @@ test("mo-plsitt: optional note input renders on single-choice and multi-choice p
     },
   });
   host3.cleanup();
+});
+
+test("mo-eij00q: resolveActivityIconKind maps live tool/activity metadata across all categories and defaults to idle", () => {
+  assert.equal(resolveActivityIconKind(null), "idle");
+  assert.equal(resolveActivityIconKind({ title: "General status" }), "idle");
+  assert.equal(resolveActivityIconKind({ toolName: "run_command", title: "Running something" }), "terminal");
+  assert.equal(resolveActivityIconKind({ title: "npm test" }), "terminal");
+  assert.equal(resolveActivityIconKind({ toolName: "edit_file", title: "Fix CSS" }), "edit");
+  assert.equal(resolveActivityIconKind({ action: "write_file" }), "edit");
+  assert.equal(resolveActivityIconKind({ toolName: "read_file", title: "Inspect header" }), "read");
+  assert.equal(resolveActivityIconKind({ activity: "grep codebase" }), "read");
+  assert.equal(resolveActivityIconKind({ title: "Review PR #142" }), "review");
+  assert.equal(resolveActivityIconKind({ phase: "audit" }), "review");
+  assert.equal(resolveActivityIconKind({ toolName: "invoke_subagent", title: "Helper" }), "subagent");
+  assert.equal(resolveActivityIconKind({ activity: "Delegating worker task" }), "subagent");
+  assert.equal(resolveActivityIconKind({ toolName: "search_web", title: "Check docs" }), "web");
+  assert.equal(resolveActivityIconKind({ activity: "browser screenshot check" }), "web");
+});
+
+test("mo-eij00q: Running tab NEVER shows active count (collapsed or expanded) and distinguishes thread-active vs fleet-only states", () => {
+  const issues = [
+    {
+      id: "mo-fleet-1",
+      title: "Fix deploy script",
+      status: "in_progress",
+      thread_id: "t-other-1",
+      project_key: "DynacomSolutions/foo",
+      started_at: new Date(Date.now() - 45_000).toISOString(),
+    },
+    {
+      id: "mo-fleet-2",
+      title: "Edit CSS layout",
+      status: "in_progress",
+      thread_id: "t-other-2",
+      project_key: "DynacomSolutions/bar",
+      started_at: new Date(Date.now() - 20_000).toISOString(),
+    },
+  ];
+  const fakeClient = {
+    getOrigin: () => "https://momento.example.test",
+    subscribe: () => () => {},
+    loadPinnedFeedData: async () => ({
+      activeTasks: issues,
+      waitingTasks: [],
+      questions: [],
+      hasCompleteCounts: true,
+    }),
+  };
+
+  // Case 1: Idle current thread with fleet-only active tasks (collapsed AND expanded)
+  for (const expanded of [false, true]) {
+    const hostIdle = makeStatefulReact();
+    hostIdle.reset();
+    const tree = NativeBottomPill({
+      React: hostIdle.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: `native-pill-idle-fleet-${expanded}`,
+      context: { chatKey: "hq1:t-idle", threadId: "t-idle", environmentId: "hq1", scope: "inbox", isThreadRunning: false },
+      initialExpanded: expanded,
+      initialTab: "own",
+      initialIssues: issues,
+      disableLiveUpdates: true,
+    });
+    hostIdle.flush();
+    const ownTab = findOne(tree, (n) => n.props?.["data-t"] === "own");
+    assert.ok(ownTab, `own tab must render when expanded=${expanded}`);
+    assert.equal(ownTab.props["data-t3-pill-spinning"], "false", "idle fleet-only tab must NOT spin");
+    assert.equal(ownTab.props["data-t3-pill-active-state"], "fleet-active");
+    assert.equal(ownTab.props["data-t3-pill-fleet-count"], undefined, "fleet count data attribute removed");
+    assert.equal(collectText(ownTab).trim(), "", "idle fleet-only tab must show ONLY quiet icon with no count or text");
+    assert.equal(findOne(ownTab, (n) => n.type === "b"), null, "Running tab must never render <b> count");
+    assert.equal(findOne(ownTab, (n) => n.props?.["data-t3-activity-icon"] !== undefined), null, "idle fleet-only tab must NOT render bash/activity icon");
+    assert.equal(findOne(ownTab, (n) => n.props?.className === "ast-ring is-static") !== null, true, "quiet static ring must render");
+    assert.equal(findOne(ownTab, (n) => n.props?.className === "ast-ring-arc"), null, "spinning arc must NOT render when idle");
+    if (expanded) {
+      assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-tasks-list"] === "own"), "expanded panel still shows fleet list");
+      assert.match(collectText(tree), /Fix deploy script/, "expanded panel shows fleet item title");
+    }
+    hostIdle.cleanup();
+  }
+
+  // Case 2: Active current thread (collapsed AND expanded) shows spinning ring + dynamic activity icon + truncated label, NO count
+  const activeIssues = [
+    {
+      id: "mo-cur-1",
+      title: "Edit native pill CSS layout",
+      status: "in_progress",
+      thread_id: "t-cur",
+      project_key: "ThomasMcFarlane/t3-infinity",
+      started_at: new Date(Date.now() - 30_000).toISOString(),
+    },
+    ...issues,
+  ];
+  for (const expanded of [false, true]) {
+    const hostActive = makeStatefulReact();
+    hostActive.reset();
+    const tree = NativeBottomPill({
+      React: hostActive.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: `native-pill-active-thread-${expanded}`,
+      context: { chatKey: "hq1:t-cur", threadId: "t-cur", environmentId: "hq1", scope: "inbox", isThreadRunning: true },
+      initialExpanded: expanded,
+      initialTab: "own",
+      initialIssues: activeIssues,
+      disableLiveUpdates: true,
+    });
+    hostActive.flush();
+    const ownTab = findOne(tree, (n) => n.props?.["data-t"] === "own");
+    assert.ok(ownTab, `own tab must render when expanded=${expanded}`);
+    assert.equal(ownTab.props["data-t3-pill-spinning"], "true", "active thread tab must spin");
+    assert.equal(ownTab.props["data-t3-pill-active-state"], "thread-running");
+    assert.equal(findOne(ownTab, (n) => n.type === "b"), null, "active thread tab must NEVER render count");
+    assert.equal(findOne(ownTab, (n) => n.props?.className === "ast-ring-arc") !== null, true, "spinning arc must render");
+    const actIco = findOne(ownTab, (n) => n.props?.["data-t3-activity-icon"] !== undefined);
+    assert.ok(actIco, "dynamic activity icon must render");
+    assert.equal(actIco.props["data-t3-activity-icon"], "edit", "icon matches edit activity (not hardcoded bash >_)");
+    const lbl = findOne(ownTab, (n) => n.props?.className === "lbl");
+    assert.ok(lbl, `truncated activity label must render when expanded=${expanded}`);
+    assert.match(collectText(lbl), /Edit native pill CSS layout/);
+    hostActive.cleanup();
+  }
+});
+
+test("mo-eij00q: voice-active CSS avoids 520px squeeze and keeps pill bar/popup spacious with overflow-x clip", () => {
+  const nativeCss = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
+  assert.doesNotMatch(
+    nativeCss,
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*520px/s,
+    "must not squeeze .ast-tabs to min(100%, 520px) when voice dock is active",
+  );
+  assert.match(
+    nativeCss,
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*min\(100%,\s*720px\)/s,
+    "expanded pill shell widens gracefully when voice dock is active",
+  );
+  assert.match(
+    nativeCss,
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*overflow-x:\s*clip;/s,
+    "voice-active tabs keep full width with min-width: 0 and overflow-x: clip",
+  );
+  assert.match(
+    nativeCss,
+    /\.t3-native-bottom-pill\s+\.ast-tab\.is-own\.is-fleet-static[\s\S]*?flex:\s*0\s+0\s+auto;/,
+    "idle fleet-only static icon stays compact",
+  );
+  // Mobile responsive voice-active rules: shrinkable/wrappable voice dock so Running & collapse chevron remain visible.
+  assert.match(
+    nativeCss,
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.t3-np-voice-dock\s*\{[^}]*flex:\s*0\s+1\s+auto;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/s,
+    "voice dock can shrink with min-width: 0 when active",
+  );
+  assert.match(
+    nativeCss,
+    /@media\s*\(max-width:\s*640px\)[\s\S]*?\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*flex-wrap:\s*wrap;/s,
+    "voice-active tab bar wraps cleanly on narrow viewports",
+  );
+  assert.match(
+    nativeCss,
+    /@media\s*\(max-width:\s*640px\)[\s\S]*?\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.t3-np-voice-dock\s*\{[^}]*order:\s*-1;[^}]*flex:\s*1\s+0\s+100%;/s,
+    "voice dock wraps onto its own full-width row on narrow viewports",
+  );
+});
+
+test("mo-eij00q: current thread active NEVER falls back to another thread task title/elapsed time and stays visible with empty activeTasks", () => {
+  const fakeClient = {
+    listQuestions: async () => [],
+    listIssues: async () => [],
+    listWaitingIssues: async () => [],
+    listProjects: async () => [],
+    listFleetStatus: async () => ({ active_tasks: [], waiting_tasks: [] }),
+    subscribe: () => () => {},
+  };
+
+  // (a) current thread active + unrelated fleet tasks in activeTasks
+  const unrelatedFleetIssues = [
+    {
+      id: "mo-other-1",
+      title: "Deploy unrelated backend service",
+      status: "in_progress",
+      priority: "p0",
+      project: "other-proj",
+      started_at: new Date(Date.now() - 125_000).toISOString(),
+      updated_at: new Date().toISOString(),
+      agent_session_id: "thread-other-999",
+      lease: {
+        principal: "agent-other",
+        t3_thread_link: "t3-thread://thread-other-999",
+        agent_session_id: "thread-other-999",
+      },
+    },
+  ];
+
+  const hostUnrelated = makeStatefulReact();
+  hostUnrelated.reset();
+  const treeUnrelated = NativeBottomPill({
+    React: hostUnrelated.React,
+    jsx,
+    momentoOrigin: "https://momento.example.test",
+    apiClient: fakeClient,
+    widgetId: "native-pill-unrelated-fleet",
+    context: {
+      chatKey: "thread-mine-123",
+      threadId: "thread-mine-123",
+      projectKey: "t3-infinity",
+      scope: "all",
+      isThreadRunning: true,
+    },
+    initialIssues: unrelatedFleetIssues,
+    disableLiveUpdates: true,
+  });
+  hostUnrelated.flush();
+  const ownTabUnrelated = findOne(treeUnrelated, (n) => n.props?.["data-t"] === "own");
+  assert.ok(ownTabUnrelated, "own tab must render when current thread is active");
+  assert.equal(ownTabUnrelated.props["data-t3-pill-spinning"], "true");
+  assert.equal(ownTabUnrelated.props["data-t3-pill-active-state"], "thread-running");
+  const lblUnrelated = findOne(ownTabUnrelated, (n) => n.props?.className === "lbl");
+  assert.ok(lblUnrelated, "label must render for current thread");
+  assert.doesNotMatch(collectText(lblUnrelated), /Deploy unrelated backend service/, "must NOT show unrelated thread task title");
+  assert.equal(collectText(lblUnrelated).trim(), "Working...", "falls back to generic current-thread label");
+  assert.equal(findOne(ownTabUnrelated, (n) => n.type === "time"), null, "must NOT show unrelated thread elapsed time");
+  hostUnrelated.cleanup();
+
+  // (b) current thread active + activeTasks = []
+  const hostEmpty = makeStatefulReact();
+  hostEmpty.reset();
+  const treeEmpty = NativeBottomPill({
+    React: hostEmpty.React,
+    jsx,
+    momentoOrigin: "https://momento.example.test",
+    apiClient: fakeClient,
+    widgetId: "native-pill-empty-active",
+    context: {
+      chatKey: "thread-mine-456",
+      threadId: "thread-mine-456",
+      projectKey: "t3-infinity",
+      scope: "all",
+      isThreadRunning: true,
+      currentActivity: { toolName: "edit_file", label: "Updating native pill CSS" },
+    },
+    initialIssues: [],
+    disableLiveUpdates: true,
+  });
+  hostEmpty.flush();
+  const ownTabEmpty = findOne(treeEmpty, (n) => n.props?.["data-t"] === "own");
+  assert.ok(ownTabEmpty, "own tab must remain visible when current thread is active even with empty activeTasks");
+  assert.equal(ownTabEmpty.props["data-t3-pill-spinning"], "true");
+  assert.equal(ownTabEmpty.props["data-t3-pill-active-state"], "thread-running");
+  const actIcoEmpty = findOne(ownTabEmpty, (n) => n.props?.["data-t3-activity-icon"] !== undefined);
+  assert.equal(actIcoEmpty?.props?.["data-t3-activity-icon"], "edit");
+  const lblEmpty = findOne(ownTabEmpty, (n) => n.props?.className === "lbl");
+  assert.equal(collectText(lblEmpty).trim(), "Updating native pill CSS");
+  hostEmpty.cleanup();
+});
+
+test("mo-eij00q: momento-api-client buildFeedItems preserves live activity metadata and resolveActivityIconKind prioritizes live tool over review title", async () => {
+  const { buildFeedItems } = await import("../src/momento-api-client.mjs");
+  const items = buildFeedItems(
+    [
+      {
+        issue_id: "mo-act-1",
+        title: "Review PR #147 native pill",
+        status: "in_progress",
+        priority: "p1",
+        tool_name: "edit_file",
+        command: "npm test",
+        current_activity: "Editing stylesheet",
+        phase: "implementation",
+        status_detail: "patching css",
+        lease: { principal: "agent-1", tool: "read_file" },
+      },
+    ],
+    [
+      {
+        id: "mo-act-2",
+        title: "Review security docs",
+        status: "in_progress",
+        priority: "p1",
+        activity: "browsing docs",
+        tool: "search_web",
+      },
+    ],
+    [
+      {
+        issue_id: "mo-act-3",
+        issue_title: "Review worker flow",
+        issue_status: "in_progress",
+        principal: "agent-worker",
+        tool_name: "invoke_subagent",
+        current_activity: "Delegating check",
+      },
+    ],
+    "t3-infinity",
+  );
+  const byId = new Map(items.map((it) => [it.id, it]));
+  assert.equal(byId.get("mo-act-1")?.toolName, "edit_file");
+  assert.equal(byId.get("mo-act-1")?.tool, "read_file");
+  assert.equal(byId.get("mo-act-1")?.command, "npm test");
+  assert.equal(byId.get("mo-act-1")?.currentActivity, "Editing stylesheet");
+  assert.equal(byId.get("mo-act-1")?.phase, "implementation");
+  assert.equal(byId.get("mo-act-1")?.statusDetail, "patching css");
+  assert.equal(byId.get("mo-act-2")?.tool, "search_web");
+  assert.equal(byId.get("mo-act-2")?.activity, "browsing docs");
+  assert.equal(byId.get("mo-act-3")?.toolName, "invoke_subagent");
+  assert.equal(byId.get("mo-act-3")?.currentActivity, "Delegating check");
+
+  // Dynamic tool changes MUST update icon even when static issue title contains "review".
+  const cases = [
+    ["read_file", "read"],
+    ["tool_search", "read"],
+    ["edit_file", "edit"],
+    ["run_command", "terminal"],
+    ["exec_command", "terminal"],
+    ["search_web", "web"],
+    ["web_search", "web"],
+    ["invoke_subagent", "subagent"],
+    ["delegate_task", "subagent"],
+  ];
+  for (const [toolName, expectedKind] of cases) {
+    assert.equal(
+      resolveActivityIconKind({ toolName, title: "Review PR #147 native pill" }),
+      expectedKind,
+      `toolName=${toolName} must override static review title`,
+    );
+  }
+});
+
+test("mo-eij00q R2: clicking Running with currentThreadRunning=true, activeTasks=[], and pending approvals opens Running (never Approvals)", () => {
+  // Pure helper regression
+  assert.equal(
+    selectDefaultPillTab({
+      currentTab: "own",
+      approvalCount: 2,
+      questionCount: 1,
+      activeCount: 0,
+      waitingCount: 0,
+      currentThreadRunning: true,
+    }),
+    "own",
+    "selecting Running tab must stay on 'own' when currentThreadRunning=true even with activeCount=0 and pending approvals",
+  );
+  assert.equal(
+    selectDefaultPillTab({
+      currentTab: null,
+      approvalCount: 0,
+      questionCount: 0,
+      activeCount: 0,
+      waitingCount: 0,
+      currentThreadRunning: true,
+    }),
+    "own",
+    "default tab resolves to 'own' when only currentThreadRunning=true",
+  );
+
+  // Full component click test: pending host approval + currentThreadRunning + activeTasks=[]
+  const approvalsStore = createHostApprovalsStore();
+  approvalsStore.publishThreadApprovals(
+    "hq0:t-r2-running",
+    [
+      serialiseHostApproval(
+        { requestId: "req-r2-1", requestKind: "command", detail: "echo hi", responseCapability: "live" },
+        { chatKey: "hq0:t-r2-running", environmentId: "hq0", threadId: "t-r2-running", canOperate: true },
+      ),
+    ],
+  );
+  const fakeClient = {
+    listQuestions: async () => [],
+    listIssues: async () => [],
+    listWaitingIssues: async () => [],
+    listProjects: async () => [],
+    listFleetStatus: async () => ({ active_tasks: [], waiting_tasks: [] }),
+    subscribe: () => () => {},
+  };
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      hostApprovalsStore: approvalsStore,
+      widgetId: "native-pill-r2-click-running",
+      context: {
+        chatKey: "hq0:t-r2-running",
+        threadId: "t-r2-running",
+        environmentId: "hq0",
+        projectKey: "t3-infinity",
+        scope: "thread",
+        isThreadRunning: true,
+        currentActivity: { toolName: "exec_command", label: "Running test suite" },
+      },
+      initialIssues: [],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return tree;
+  };
+
+  let tree = render();
+  const ownTab = findOne(tree, (n) => n.props?.["data-t"] === "own");
+  assert.ok(ownTab, "Running tab must render");
+  // Click Running tab while collapsed with pending approvals and 0 fleet activeTasks
+  ownTab.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+
+  const popover = findOne(tree, (n) => n.props?.["data-t3-pill-popover"] === "true");
+  assert.ok(popover, "popover must open after clicking Running");
+  assert.equal(popover.props["data-t3-pill-active-tab"], "own", "popover must open Running ('own'), NOT Approvals");
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-current-thread"] === "true"),
+    "Running panel must render the current thread live row",
+  );
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-approvals-list"] === "true"),
+    null,
+    "Approvals list must NOT render when Running was clicked",
+  );
+  host.cleanup();
+});
+
+test("mo-eij00q R2: doesTaskMatchThread enforces environment scoping and parses canonical t3-thread://v2/<env>/<tid> links", () => {
+  const ctxEnvA = { threadId: "t-shared-1", chatKey: "envA:t-shared-1", environmentId: "envA" };
+
+  // Canonical v2 link in same environment matches
+  assert.equal(
+    doesTaskMatchThread({ thread_link: "t3-thread://v2/envA/t-shared-1" }, ctxEnvA),
+    true,
+    "canonical t3-thread://v2/envA/t-shared-1 matches envA",
+  );
+  assert.equal(
+    doesTaskMatchThread({ lease: { t3_thread_link: "t3-thread://v2/envA/t-shared-1" } }, ctxEnvA),
+    true,
+    "lease t3-thread://v2/envA/t-shared-1 matches envA",
+  );
+
+  // Cross-environment same bare thread ID MUST be rejected across all field shapes
+  assert.equal(
+    doesTaskMatchThread({ thread_link: "t3-thread://v2/envB/t-shared-1" }, ctxEnvA),
+    false,
+    "canonical v2 link from envB must NOT match envA",
+  );
+  assert.equal(
+    doesTaskMatchThread({ chat_key: "envB:t-shared-1" }, ctxEnvA),
+    false,
+    "chat_key envB:t-shared-1 must NOT match envA",
+  );
+  assert.equal(
+    doesTaskMatchThread({ thread_id: "t-shared-1", environment_id: "envB" }, ctxEnvA),
+    false,
+    "bare thread_id with environment_id=envB must NOT match envA",
+  );
+  assert.equal(
+    doesTaskMatchThread({ thread_id: "t-shared-1", thread_link: "t3-thread://v2/envB/t-shared-1" }, ctxEnvA),
+    false,
+    "task with bare thread_id AND envB thread_link must NOT match envA",
+  );
+
+  // Bare thread ID matches when task has no environmentId or context has no environmentId
+  assert.equal(
+    doesTaskMatchThread({ thread_id: "t-shared-1" }, ctxEnvA),
+    true,
+    "bare task thread_id without env matches when bare ID matches",
+  );
+  assert.equal(
+    doesTaskMatchThread({ thread_link: "t3-thread://v2/envA/t-shared-1" }, { threadId: "t-shared-1" }),
+    true,
+    "scoped task matches bare context without env",
+  );
+
+  // Component-level check: cross-env task with same bare thread ID does NOT leak title/elapsed time
+  const fakeClient = {
+    listQuestions: async () => [],
+    listIssues: async () => [],
+    listWaitingIssues: async () => [],
+    listProjects: async () => [],
+    listFleetStatus: async () => ({ active_tasks: [], waiting_tasks: [] }),
+    subscribe: () => () => {},
+  };
+  const host = makeStatefulReact();
+  host.reset();
+  const tree = NativeBottomPill({
+    React: host.React,
+    jsx,
+    momentoOrigin: "https://momento.example.test",
+    apiClient: fakeClient,
+    widgetId: "native-pill-r2-cross-env",
+    context: {
+      chatKey: "envA:t-shared-1",
+      threadId: "t-shared-1",
+      environmentId: "envA",
+      projectKey: "t3-infinity",
+      scope: "all",
+      isThreadRunning: true,
+    },
+    initialIssues: [
+      {
+        id: "mo-envb-task",
+        title: "EnvB secret task title",
+        status: "in_progress",
+        started_at: new Date(Date.now() - 90_000).toISOString(),
+        thread_link: "t3-thread://v2/envB/t-shared-1",
+        chat_key: "envB:t-shared-1",
+      },
+    ],
+    disableLiveUpdates: true,
+  });
+  host.flush();
+  const ownTab = findOne(tree, (n) => n.props?.["data-t"] === "own");
+  const lbl = findOne(ownTab, (n) => n.props?.className === "lbl");
+  assert.ok(lbl);
+  assert.doesNotMatch(collectText(lbl), /EnvB secret task title/, "must NOT attribute EnvB task to EnvA thread");
+  assert.equal(collectText(lbl).trim(), "Working...");
+  assert.equal(findOne(ownTab, (n) => n.type === "time"), null, "must NOT show EnvB elapsed time");
+  host.cleanup();
+});
+
+test("mo-eij00q R2: resolveActivityIconKind classifies exec_command, web_search, delegate_task and renders distinct SVG icons", () => {
+  assert.equal(resolveActivityIconKind({ toolName: "exec_command", title: "Review PR #147" }), "terminal");
+  assert.equal(resolveActivityIconKind({ toolName: "web_search", title: "Review PR #147" }), "web");
+  assert.equal(resolveActivityIconKind({ toolName: "delegate_task", title: "Review PR #147" }), "subagent");
+  assert.equal(resolveActivityIconKind({ toolName: "tool_search", title: "Review PR #147" }), "read");
+  assert.equal(resolveActivityIconKind({ toolName: "preview_open", title: "Review PR #147" }), "web");
+  assert.equal(resolveActivityIconKind({ toolName: "run_shell_command", title: "Review PR #147" }), "terminal");
+
+  const fakeClient = {
+    listQuestions: async () => [],
+    listIssues: async () => [],
+    listWaitingIssues: async () => [],
+    listProjects: async () => [],
+    listFleetStatus: async () => ({ active_tasks: [], waiting_tasks: [] }),
+    subscribe: () => () => {},
+  };
+  for (const [toolName, expectedKind] of [
+    ["exec_command", "terminal"],
+    ["web_search", "web"],
+    ["delegate_task", "subagent"],
+  ]) {
+    const host = makeStatefulReact();
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: `native-pill-r2-ico-${toolName}`,
+      context: {
+        chatKey: "hq0:t-ico",
+        threadId: "t-ico",
+        environmentId: "hq0",
+        scope: "all",
+        isThreadRunning: true,
+        currentActivity: { toolName, label: `Running ${toolName}` },
+      },
+      initialIssues: [
+        {
+          id: `mo-ico-${toolName}`,
+          title: "Review PR #147",
+          status: "in_progress",
+          chat_key: "hq0:t-ico",
+        },
+      ],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    const ownTab = findOne(tree, (n) => n.props?.["data-t"] === "own");
+    const ico = findOne(ownTab, (n) => n.props?.["data-t3-activity-icon"] !== undefined);
+    assert.ok(ico, `activity icon must render for ${toolName}`);
+    assert.equal(ico.props["data-t3-activity-icon"], expectedKind, `${toolName} must render ${expectedKind} icon`);
+    host.cleanup();
+  }
+});
+
+test("mo-eij00q R3: buildFeedItems preserves environmentId, doesTaskMatchThread rejects conflicting envs, scopeItemsToThreadTree isolates envs, and delegated thread IDs match", () => {
+  // 1. buildFeedItems preserves environment metadata from lease/worker/issue
+  const merged = buildFeedItems(
+    [
+      {
+        issue_id: "mo-env-1",
+        title: "HQ0 task",
+        status: "in_progress",
+        lease: {
+          principal: "worker-hq0",
+          environment_id: "hq0",
+          agent_session_id: "t-shared",
+          t3_thread_link: "t3-thread://v2/hq0/t-shared",
+        },
+      },
+    ],
+    [],
+    [
+      {
+        agent_session_id: "t-shared-worker",
+        principal: "worker-hq0-only",
+        environment_id: "hq0",
+        t3_thread_link: "t3-thread://v2/hq0/t-shared-worker",
+      },
+    ],
+    "ThomasMcFarlane/t3-infinity",
+  );
+  assert.equal(merged[0].environmentId, "hq0");
+  assert.equal(merged[0].environment_id, "hq0");
+  assert.equal(merged[1].environmentId, "hq0");
+
+  // 2. Conflicting identifiers on the same task are rejected
+  assert.equal(
+    doesTaskMatchThread(
+      {
+        id: "mo-conflict",
+        environmentId: "hq1",
+        chat_key: "hq1:t-shared",
+        leaseThreadLink: "t3-thread://v2/hq0/t-shared",
+      },
+      { environmentId: "hq1", threadId: "t-shared", chatKey: "hq1:t-shared" },
+    ),
+    false,
+    "task with conflicting environment identifiers must be rejected",
+  );
+  assert.equal(
+    doesTaskMatchThread(
+      merged[0],
+      { environmentId: "hq1", threadId: "t-shared", chatKey: "hq1:t-shared" },
+    ),
+    false,
+    "hq0 merged item must never match hq1 context with same bare threadId",
+  );
+
+  // 3. scopeItemsToThreadTree rejects foreign-environment canonical links with same bare threadId
+  const scopedHq1 = scopeItemsToThreadTree(
+    [
+      {
+        id: "mo-hq0-task",
+        title: "Foreign HQ0 task",
+        status: "in_progress",
+        leaseThreadLink: "t3-thread://v2/hq0/t-shared",
+        agentSessionId: "t-shared",
+      },
+      {
+        id: "mo-hq1-task",
+        title: "Local HQ1 task",
+        status: "in_progress",
+        leaseThreadLink: "t3-thread://v2/hq1/t-shared",
+        agentSessionId: "t-shared",
+      },
+    ],
+    { environmentId: "hq1", threadId: "t-shared", chatKey: "hq1:t-shared" },
+  );
+  assert.deepEqual(
+    scopedHq1.items.map((i) => i.id),
+    ["mo-hq1-task"],
+    "scopeItemsToThreadTree must admit only same-environment items",
+  );
+
+  // 4. Delegated thread IDs (`thread:delegated-task:...`) are NOT misparsed as env="thread"
+  const delegatedTid = "thread:delegated-task:command%3Amcp%3A123%3Adelegate-task%3Aabc";
+  assert.equal(
+    doesTaskMatchThread(
+      {
+        id: "mo-delegated",
+        agentSessionId: delegatedTid,
+        leaseThreadLink: `t3-thread://v2/hq0/${encodeURIComponent(delegatedTid)}`,
+      },
+      {
+        environmentId: "hq0",
+        threadId: delegatedTid,
+        chatKey: `hq0:${delegatedTid}`,
+      },
+    ),
+    true,
+    "delegated thread IDs must match their local environment without misparsing 'thread:' as envId",
+  );
+  assert.equal(
+    doesTaskMatchThread(
+      {
+        id: "mo-delegated-bare",
+        agentSessionId: delegatedTid,
+      },
+      {
+        environmentId: "hq0",
+        threadId: delegatedTid,
+        chatKey: `hq0:${delegatedTid}`,
+      },
+    ),
+    true,
+    "bare delegated thread ID without env must match local thread context",
+  );
+  assert.equal(
+    doesTaskMatchThread(
+      {
+        id: "mo-delegated-foreign",
+        leaseThreadLink: `t3-thread://v2/hq1/${encodeURIComponent(delegatedTid)}`,
+      },
+      {
+        environmentId: "hq0",
+        threadId: delegatedTid,
+        chatKey: `hq0:${delegatedTid}`,
+      },
+    ),
+    false,
+    "foreign-env delegated thread link must still be rejected",
+  );
+});
+
+test("mo-eij00q R4: conflicting envs, HTTPS thread links, foreign descendants, and unencoded delegated IDs in NativeBottomPill", () => {
+  const fakeClient = {
+    getOrigin: () => "https://momento.example.test",
+    subscribe: () => () => {},
+    loadPinnedFeedData: async () => ({
+      activeTasks: [],
+      waitingTasks: [],
+      questions: [],
+      hasCompleteCounts: true,
+    }),
+  };
+
+  // 1. Conflicting environments (hq1 lease + hq0 worker/issue) never attribute hq0 task title/icon/duration to hq1
+  const conflictingMerged = buildFeedItems(
+    [
+      {
+        issue_id: "mo-r4-conflict",
+        title: "HQ0 Secret Deploy",
+        status: "in_progress",
+        priority: "p0",
+        lease: {
+          principal: "codex-hq1",
+          environment_id: "hq1",
+          t3_thread_link: "t3-thread://v2/hq1/t-shared",
+          agent_session_id: "t-shared",
+        },
+      },
+    ],
+    [
+      {
+        id: "mo-r4-conflict",
+        title: "HQ0 Secret Deploy",
+        status: "in_progress",
+        environment_id: "hq0",
+        started_at: new Date(Date.now() - 95_000).toISOString(),
+        tool_name: "exec_command",
+      },
+    ],
+    [
+      {
+        issue_id: "mo-r4-conflict",
+        principal: "codex-hq0",
+        environment_id: "hq0",
+        t3_thread_link: "t3-thread://v2/hq0/t-shared",
+      },
+    ],
+    "ThomasMcFarlane/t3-infinity",
+  );
+  assert.equal(
+    doesTaskMatchThread(conflictingMerged[0], {
+      environmentId: "hq1",
+      threadId: "t-shared",
+      chatKey: "hq1:t-shared",
+    }),
+    false,
+    "conflicting hq1-lease/hq0-issue task must not match hq1",
+  );
+
+  const hostConflict = makeStatefulReact();
+  hostConflict.reset();
+  const conflictTree = NativeBottomPill({
+    React: hostConflict.React,
+    jsx,
+    momentoOrigin: "https://momento.example.test",
+    apiClient: fakeClient,
+    widgetId: "native-pill-r4-conflict",
+    context: {
+      chatKey: "hq1:t-shared",
+      threadId: "t-shared",
+      environmentId: "hq1",
+      scope: "inbox",
+      isThreadRunning: true,
+    },
+    initialIssues: conflictingMerged,
+    disableLiveUpdates: true,
+  });
+  hostConflict.flush();
+  const conflictOwnTab = findOne(conflictTree, (n) => n.props?.["data-t"] === "own");
+  assert.ok(conflictOwnTab, "own tab should render for running hq1 thread");
+  assert.doesNotMatch(collectText(conflictOwnTab), /HQ0 Secret Deploy/, "hq0 task title must never leak onto hq1");
+  assert.equal(findOne(conflictOwnTab, (n) => n.type === "time"), null, "hq0 task duration must never leak onto hq1");
+  assert.equal(
+    findOne(conflictOwnTab, (n) => n.props?.["data-t3-activity-icon"] === "terminal"),
+    null,
+    "hq0 task activity icon must never leak onto hq1",
+  );
+  hostConflict.cleanup();
+
+  // 2. Supported HTTPS thread links preserve environmentId in doesTaskMatchThread
+  for (const foreignHttpsLink of [
+    "https://t3.dynacom.dev/t3/hq0/t-https",
+    "https://t3.dynacom.dev/v2/hq0/t-https",
+    "https://t3.dynacom.dev/hq0/t-https",
+    "https://t3.hq0.dynacom.dev/t-https",
+    "https://t3.hq0.dynacom.dev/threads/t-https",
+  ]) {
+    assert.equal(
+      doesTaskMatchThread(
+        { id: "mo-https-foreign", leaseThreadLink: foreignHttpsLink },
+        { environmentId: "hq1", threadId: "t-https", chatKey: "hq1:t-https" },
+      ),
+      false,
+      `foreign HTTPS link ${foreignHttpsLink} must be rejected on hq1`,
+    );
+    assert.equal(
+      doesTaskMatchThread(
+        { id: "mo-https-local", leaseThreadLink: foreignHttpsLink },
+        { environmentId: "hq0", threadId: "t-https", chatKey: "hq0:t-https" },
+      ),
+      true,
+      `matching HTTPS link ${foreignHttpsLink} must match on hq0`,
+    );
+  }
+
+  // 3. Unencoded opaque delegated thread IDs containing %3A preserve exact ID and render live activity (not "Working...")
+  const delegatedTid = "thread:delegated-task:command%3Amcp%3A123%3Adelegate-task%3Aabc";
+  const [delegatedTask] = buildFeedItems(
+    [
+      {
+        issue_id: "mo-r4-delegated",
+        title: "Run unit tests in delegated worker",
+        status: "in_progress",
+        priority: "p1",
+        lease: {
+          principal: "codex-hq0",
+          t3_thread_link: `t3-thread://v2/hq0/${delegatedTid}`,
+        },
+      },
+    ],
+    [
+      {
+        id: "mo-r4-delegated",
+        title: "Run unit tests in delegated worker",
+        status: "in_progress",
+        tool_name: "exec_command",
+        started_at: new Date(Date.now() - 42_000).toISOString(),
+      },
+    ],
+    [],
+    "ThomasMcFarlane/t3-infinity",
+  );
+  assert.equal(
+    doesTaskMatchThread(delegatedTask, {
+      environmentId: "hq0",
+      threadId: delegatedTid,
+      chatKey: `hq0:${delegatedTid}`,
+    }),
+    true,
+    "unencoded delegated thread ID with embedded %3A must match in doesTaskMatchThread",
+  );
+
+  const hostDelegated = makeStatefulReact();
+  hostDelegated.reset();
+  const delegatedTree = NativeBottomPill({
+    React: hostDelegated.React,
+    jsx,
+    momentoOrigin: "https://momento.example.test",
+    apiClient: fakeClient,
+    widgetId: "native-pill-r4-delegated",
+    context: {
+      chatKey: `hq0:${delegatedTid}`,
+      threadId: delegatedTid,
+      environmentId: "hq0",
+      scope: "inbox",
+      isThreadRunning: true,
+    },
+    initialIssues: [delegatedTask],
+    disableLiveUpdates: true,
+  });
+  hostDelegated.flush();
+  const delegatedOwnTab = findOne(delegatedTree, (n) => n.props?.["data-t"] === "own");
+  assert.ok(delegatedOwnTab, "own tab should render for delegated thread");
+  const delegatedLbl = findOne(delegatedOwnTab, (n) => n.props?.className === "lbl");
+  assert.ok(delegatedLbl, "activity label should render");
+  assert.match(
+    collectText(delegatedLbl),
+    /Run unit tests in delegated worker/,
+    "delegated thread must show live task title instead of falling back to Working...",
+  );
+  assert.equal(
+    findOne(delegatedOwnTab, (n) => n.props?.["data-t3-activity-icon"] !== undefined)?.props?.["data-t3-activity-icon"],
+    "terminal",
+    "delegated thread must show live activity icon",
+  );
+  hostDelegated.cleanup();
 });
 
 test("mo-c00mpg R2-1: automatic/project scope with thread context fetches unfiltered questions so project:null lineage approvals surface", async () => {
