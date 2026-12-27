@@ -8097,3 +8097,81 @@ test("NativeBottomPill: numeric expires_at, top-level expiry, and clamped 32-bit
     globalThis.window = origWindow;
   }
 });
+
+test("NativeBottomPill R5: option-based approval with top-level expiry shows countdown and blocks approve at deadline", async () => {
+  const origDateNow = Date.now;
+  let now = Date.parse("2026-12-27T11:00:00.000Z");
+  Date.now = () => now;
+  const answerCalls = [];
+  const fakeClient = {
+    listQuestions: async () => [],
+    answerQuestion: async (...args) => {
+      answerCalls.push(args);
+      return { status: "answered" };
+    },
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+
+  try {
+    const host = makeStatefulReact();
+    const qOptionOnly = {
+      id: "moq-r5-opt",
+      kind: "approval",
+      title: "Option-based top-level expiry approval",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-r5-opt",
+      expires_at: new Date(now + 2000).toISOString(),
+      prompts: [
+        {
+          id: "decision",
+          text: "Approve action?",
+          options: [
+            { id: "approved", label: "Approve" },
+            { id: "declined", label: "Decline" },
+          ],
+        },
+      ],
+    };
+
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-r5-opt",
+        context: { chatKey: "hq0:t-r5-opt", threadId: "t-r5-opt", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "approval",
+        initialQuestions: [qOptionOnly],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    const row = findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r5-opt");
+    assert.ok(row, "option-based approval must render in list");
+
+    row.props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    assert.match(collectText(tree), /Expires in 2s/, "detail card must show countdown for top-level expiry");
+
+    // Advance to exact deadline before any timer eviction and click Approve
+    now += 2000;
+    const approveBtn = findOne(tree, (n) => n.type === "button" && collectText(n).trim() === "Approve");
+    assert.ok(approveBtn, "Approve button should exist in stale tree before timer eviction");
+    await approveBtn.props.onClick({ stopPropagation() {}, preventDefault() {} });
+    assert.equal(answerCalls.length, 0, "Approve click at exact deadline must be blocked and never submit");
+
+    host.cleanup();
+  } finally {
+    Date.now = origDateNow;
+  }
+});

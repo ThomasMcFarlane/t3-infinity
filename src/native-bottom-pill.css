@@ -1844,6 +1844,8 @@
 }
 
 .t3-native-bottom-pill .ast-btn.is-primary:hover:not(:disabled) {
+  background: var(--ast-text);
+  color: var(--ast-card);
   opacity: 0.9;
 }
 

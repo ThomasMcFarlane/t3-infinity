@@ -5230,6 +5230,11 @@ export function NativeBottomPill({
   const handleHostApprovalClick = useCallback(async (approval, decision, event) => {
     stopEvent(event);
     if (!approval?.requestId) return;
+    const isDecline = decision === "decline" || decision === "deny" || decision === "cancel";
+    if (!isDecline && isApprovalExpired(approval, Date.now())) {
+      setErrorMessage("This approval request has expired.");
+      return;
+    }
     const key = `host:${approval.requestId}`;
     if (inFlightSubmitIdsRef.current.has(key)) return;
     const opChatKey = chatKey;
@@ -5295,7 +5300,7 @@ export function NativeBottomPill({
         ? durationErrorById[question.id]
         : validateDurationValue(selectedDurationSecs, durationSpec))
       : null;
-    if (decision === "approved" && question.approval) {
+    if (decision === "approved") {
       const currentExpiry = formatExpiryCountdown(getApprovalExpiryValue(question), Date.now());
       if (currentExpiry.expired) {
         setErrorMessage("This approval request has expired. You can still decline it.");
@@ -6375,8 +6380,9 @@ export function NativeBottomPill({
           const qProject = q.project ?? projectKey ?? null;
           const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles);
           const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : "Approval";
-          const expiry = q.approval
-            ? formatExpiryCountdown(getApprovalExpiryValue(q), effectiveNowMs)
+          const expiryRaw = getApprovalExpiryValue(q);
+          const expiry = (q.approval || (expiryRaw !== null && expiryRaw !== undefined && expiryRaw !== ""))
+            ? formatExpiryCountdown(expiryRaw, effectiveNowMs)
             : null;
           const openDetail = (event) => {
             stopEvent(event);
@@ -6732,8 +6738,9 @@ export function NativeBottomPill({
                 const scopeLabel = q.approval
                   ? formatGrantScope(q.approval.grant_scope ?? q.approval.scope)
                   : null;
-                const expiry = q.approval
-                  ? formatExpiryCountdown(getApprovalExpiryValue(q), effectiveNowMs)
+                const expiryRaw = getApprovalExpiryValue(q);
+                const expiry = (q.approval || (expiryRaw !== null && expiryRaw !== undefined && expiryRaw !== ""))
+                  ? formatExpiryCountdown(expiryRaw, effectiveNowMs)
                   : null;
 
                 return jsx("div", {
@@ -6778,11 +6785,13 @@ export function NativeBottomPill({
                     jsx("div", {
                       className: "ast-qbody mo-ap-body",
                       children: [
-                        ...(q.approval
+                        ...(q.approval || expiry
                           ? [jsx("div", {
                             className: "mo-ap-badges",
                             children: [
-                              jsx("span", { className: "mo-ap-badge is-action", children: actionBadge }, "action"),
+                              ...(q.approval
+                                ? [jsx("span", { className: "mo-ap-badge is-action", children: actionBadge }, "action")]
+                                : []),
                               ...(scopeLabel
                                 ? [jsx("span", { className: "mo-ap-badge", "data-ap-scope": "1", children: scopeLabel }, "scope")]
                                 : []),

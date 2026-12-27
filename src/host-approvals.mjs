@@ -208,6 +208,9 @@ export function serialiseApprovalUserInput(
     (opt) => opt.decision === "acceptForSession" || opt.decision === "acceptAlways",
   );
 
+  const resolvedExpiresAt = extractExpiresAtValue(userInput);
+  const resolvedStatus = cleanString(userInput.status);
+
   const item = Object.freeze({
     requestId,
     chatKey: resolvedChatKey,
@@ -217,6 +220,8 @@ export function serialiseApprovalUserInput(
     ...(resolvedProjectKey ? { projectKey: resolvedProjectKey } : {}),
     ...(resolvedProjectName ? { projectName: resolvedProjectName } : {}),
     ...(resolvedProjectIconUrl ? { projectIconUrl: resolvedProjectIconUrl } : {}),
+    ...(resolvedExpiresAt !== null ? { expiresAt: resolvedExpiresAt } : {}),
+    ...(resolvedStatus ? { status: resolvedStatus } : {}),
     source: source === "child" ? "child" : "thread",
     requestKind: "permission",
     title,
@@ -286,6 +291,27 @@ function normaliseOptions(options) {
   return result.length > 0 ? Object.freeze(result) : null;
 }
 
+function extractExpiresAtValue(source, fallback = null) {
+  const candidates = [
+    source?.expiresAt,
+    source?.expires_at,
+    source?.expiry,
+    fallback?.expiresAt,
+    fallback?.expires_at,
+    fallback?.expiry,
+  ];
+  for (const candidate of candidates) {
+    if (candidate === null || candidate === undefined || candidate === "") continue;
+    if (typeof candidate === "number") {
+      if (Number.isFinite(candidate)) return candidate;
+      continue;
+    }
+    const iso = normaliseTimestampIso(candidate);
+    if (iso) return iso;
+  }
+  return null;
+}
+
 function normaliseTimestampIso(value) {
   if (typeof value === "string") {
     const trimmed = value.trim();
@@ -342,9 +368,11 @@ export function extractProjectionApprovals(projection) {
       const turnItem = findLastTurnItem("user_input_request", requestId);
       if (!turnItem) continue;
       const isMessageMode = turnItem.responseMode === "message" || capabilityType === "message";
+      const userInputExpiresAt = extractExpiresAtValue(request, turnItem);
       userInputs.push({
         requestId,
         createdAt,
+        ...(userInputExpiresAt !== null ? { expiresAt: userInputExpiresAt } : {}),
         questions: Array.isArray(turnItem.questions)
           ? turnItem.questions.map((q) => ({ ...q, multiSelect: Boolean(q?.multiSelect) }))
           : [],
@@ -356,10 +384,12 @@ export function extractProjectionApprovals(projection) {
     }
     if (request.kind === "auth_refresh" || request.kind === "dynamic_tool_call") continue;
     const turnItem = findLastTurnItem("approval_request", requestId);
+    const expiresAt = extractExpiresAtValue(request, turnItem);
     approvals.push({
       requestId,
       requestKind: request.kind,
       createdAt,
+      ...(expiresAt !== null ? { expiresAt } : {}),
       ...(turnItem?.prompt ? { detail: turnItem.prompt } : {}),
       ...(turnItem?.reason ? { reason: turnItem.reason } : {}),
       ...(turnItem?.fullAccessOverride ? { fullAccessOverride: turnItem.fullAccessOverride } : {}),
@@ -1147,6 +1177,22 @@ export function createHostApprovalsStore() {
         ok: false,
         error: "Approval decision is already being submitted.",
       });
+    }
+
+    const isDeclineDecision = dec === "decline" || dec === "deny" || dec === "cancel";
+    if (!isDeclineDecision) {
+      const rawExpiry = matchedApproval.expiresAt ?? matchedApproval.expires_at ?? matchedApproval.expiry ?? null;
+      const expiryMs = rawExpiry === null || rawExpiry === undefined || rawExpiry === ""
+        ? NaN
+        : (typeof rawExpiry === "number" ? rawExpiry : Date.parse(String(rawExpiry)));
+      const expiredByStatus = String(matchedApproval.status ?? "").toLowerCase() === "expired";
+      if (expiredByStatus || (Number.isFinite(expiryMs) && expiryMs <= Date.now())) {
+        return buildApprovalResultMessage({
+          requestId: reqId,
+          ok: false,
+          error: "This approval request has expired.",
+        });
+      }
     }
 
     if (typeof matchedRespond !== "function") {
