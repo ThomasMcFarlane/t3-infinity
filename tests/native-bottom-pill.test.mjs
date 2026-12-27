@@ -17863,3 +17863,85 @@ test("mo-xhe8u7 R8: preserves literal %3A in delegated thread IDs and retains di
   assert.equal(lineageMeta.lineage[0].label, "HQ1 Parent Orchestrator");
   assert.equal(lineageMeta.lineage[0].target?.environmentId, "hq1");
 });
+
+test("mo-xhe8u7 R9: literal %3A delegated ID never picks wrong env title regardless of load order, and link-only v2 thread/lineage resolve metadata", () => {
+  const bareDelegatedId = "thread:delegated-task:command%3Amcp%3A999%3Adelegate-task%3Aworker-r9";
+
+  // 1. hq1 loaded before hq0: bare key holds hq1's title, while scoped keys hold both hq1 and hq0.
+  const threadTitlesHq1First = {
+    [`hq1:${bareDelegatedId}`]: "HQ1 Delegated Title",
+    [bareDelegatedId]: "HQ1 Delegated Title",
+    [`hq0:${bareDelegatedId}`]: "HQ0 Delegated Title",
+  };
+  const hq0Meta = resolveApprovalMetadata(
+    {
+      id: "moq-r9-env-title",
+      environment_id: "hq0",
+      approval: {
+        subject: {
+          thread_id: bareDelegatedId,
+        },
+      },
+    },
+    {
+      environmentId: "hq0",
+      chatKey: `hq0:${bareDelegatedId}`,
+      threadTitles: threadTitlesHq1First,
+    },
+  );
+  assert.equal(hq0Meta.thread?.label, "HQ0 Delegated Title", "must resolve hq0 title, never hq1");
+  assert.equal(hq0Meta.thread?.target?.environmentId, "hq0");
+
+  // Also when hq0's scoped key is absent and only hq1's scoped + bare keys exist, never leak hq1's bare title to hq0.
+  const hq0MissingMeta = resolveApprovalMetadata(
+    {
+      id: "moq-r9-env-title-missing",
+      environment_id: "hq0",
+      approval: {
+        subject: {
+          thread_id: bareDelegatedId,
+        },
+      },
+    },
+    {
+      environmentId: "hq0",
+      chatKey: "hq0:other-thread",
+      threadTitles: {
+        [`hq1:${bareDelegatedId}`]: "HQ1 Delegated Title",
+        [bareDelegatedId]: "HQ1 Delegated Title",
+      },
+    },
+  );
+  assert.notEqual(hq0MissingMeta.thread?.label, "HQ1 Delegated Title", "must never fall back to conflicting hq1 bare title");
+
+  // 2. Link-only v2 thread_link and lineage_entries (without duplicate ID fields) must resolve title, project, and parent lineage.
+  const projectMap = new Map([
+    ["hq0:thr-link-leaf", { projectKey: "org/link-project", projectName: "Link Project" }],
+  ]);
+  const linkOnlyMeta = resolveApprovalMetadata(
+    {
+      id: "moq-r9-links-only",
+      approval: {
+        subject: {
+          thread_link: "https://t3.dynacom.dev/v2/hq0/thr-link-leaf",
+          lineage_entries: [
+            { thread_link: "https://t3.dynacom.dev/v2/hq0/thr-link-parent" },
+          ],
+        },
+      },
+    },
+    {
+      threadTitles: {
+        "hq0:thr-link-leaf": "Leaf From Link",
+        "hq0:thr-link-parent": "Parent From Link",
+      },
+      threadProjectMeta: projectMap,
+    },
+  );
+  assert.equal(linkOnlyMeta.thread?.label, "Leaf From Link");
+  assert.equal(linkOnlyMeta.thread?.target?.chatKey, "hq0:thr-link-leaf");
+  assert.equal(linkOnlyMeta.project?.projectKey, "org/link-project");
+  assert.equal(linkOnlyMeta.lineage.length, 1);
+  assert.equal(linkOnlyMeta.lineage[0].label, "Parent From Link");
+  assert.equal(linkOnlyMeta.lineage[0].target?.chatKey, "hq0:thr-link-parent");
+});
