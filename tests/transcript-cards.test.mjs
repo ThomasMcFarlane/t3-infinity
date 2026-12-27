@@ -2334,3 +2334,197 @@ test("mo-v9mt61 R5: routine build events and generic JSON with request_id job-12
   assert.equal(count, 0);
   assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
 });
+
+test("mo-v9mt61 R6 #1: nested tool metadata in list_files and list_events results never creates phantom cards", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 1. list_files result containing nested object mentioning secret_request
+  const row1 = doc.createElement("div");
+  row1.setAttribute("data-timeline-row-id", "row-r6-list-files-secret");
+  const btn1 = doc.createElement("button");
+  btn1.setAttribute("aria-expanded", "false");
+  btn1.textContent = "list_files · src/";
+  btn1.__reactFiber$test = {
+    memoizedProps: {
+      toolCall: {
+        name: "list_files",
+        result: {
+          files: [{ path: "src/secret_request.mjs", tool_name: "secret_request", kind: "approval" }],
+        },
+      },
+    },
+    return: null,
+  };
+  row1.appendChild(btn1);
+  root.appendChild(row1);
+
+  // 2. list_events result containing nested event referencing ask_user_question and request_approval
+  const row2 = doc.createElement("div");
+  row2.setAttribute("data-timeline-row-id", "row-r6-list-events");
+  const btn2 = doc.createElement("button");
+  btn2.setAttribute("aria-expanded", "false");
+  btn2.textContent = "list_events";
+  btn2.__reactFiber$test = {
+    memoizedProps: {
+      toolName: "list_events",
+      events: [{ tool_name: "ask_user_question", question_id: "moq-nested-evt", status: "open" }],
+      items: [{ tool_name: "request_approval", approval_id: "moa-nested-evt", status: "open" }],
+    },
+    return: null,
+  };
+  row2.appendChild(btn2);
+  root.appendChild(row2);
+
+  // 3. list_files with single-element result object (not even an array) containing tool_name: secret_request
+  const row3 = doc.createElement("div");
+  row3.setAttribute("data-timeline-row-id", "row-r6-list-files-obj");
+  const btn3 = doc.createElement("button");
+  btn3.setAttribute("aria-expanded", "false");
+  btn3.textContent = "list_files";
+  btn3.__reactFiber$test = {
+    memoizedProps: {
+      tool_name: "list_files",
+      output: { tool_name: "secret_request", description: "Request a secret" },
+    },
+    return: null,
+  };
+  row3.appendChild(btn3);
+  root.appendChild(row3);
+
+  // 4. <pre> JSON from list_events with nested items mentioning request_approval / ask_user_question
+  const row4 = doc.createElement("div");
+  row4.setAttribute("data-timeline-row-id", "row-r6-pre-list-events");
+  const pre4 = doc.createElement("pre");
+  pre4.textContent = JSON.stringify({
+    tool_name: "list_events",
+    events: [{ tool_name: "request_approval", approval_id: "moa-pre-evt" }],
+  });
+  row4.appendChild(pre4);
+  root.appendChild(row4);
+
+  // 5. Genuine open secret_request and ask_user_question rows in the same container still work.
+  const row5 = doc.createElement("div");
+  row5.setAttribute("data-timeline-row-id", "row-r6-real-q");
+  const btn5 = doc.createElement("button");
+  btn5.setAttribute("aria-expanded", "false");
+  btn5.textContent = "momento__ask_user_question · Ship release?";
+  btn5.__reactFiber$test = {
+    memoizedProps: {
+      toolCall: {
+        name: "momento__ask_user_question",
+        output: JSON.stringify({ question_id: "moq-r6-real", status: "open" }),
+      },
+    },
+    return: null,
+  };
+  row5.appendChild(btn5);
+  root.appendChild(row5);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r6-nested" });
+  assert.equal(count, 1);
+  const cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-r6-real");
+});
+
+test("mo-v9mt61 R6 #2: collapsed shell_exec rows with request_id job-123 never create false question cards", () => {
+  assert.equal(
+    detectTranscriptCard("request_id: job-123", { toolName: "shell_exec", explicitId: "job-123" }),
+    null,
+  );
+  assert.equal(
+    detectTranscriptCard(JSON.stringify({ tool_name: "shell_exec", request_id: "job-123", status: "completed" })),
+    null,
+  );
+
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 1. Collapsed shell_exec button with request_id: "job-123" in React Fiber
+  const row1 = doc.createElement("div");
+  row1.setAttribute("data-timeline-row-id", "row-r6-shell-fiber");
+  const btn1 = doc.createElement("button");
+  btn1.setAttribute("aria-expanded", "false");
+  btn1.textContent = "shell_exec · run build";
+  btn1.__reactFiber$test = {
+    memoizedProps: {
+      toolCall: {
+        name: "shell_exec",
+        output: JSON.stringify({ request_id: "job-123", status: "completed" }),
+      },
+    },
+    return: null,
+  };
+  row1.appendChild(btn1);
+  root.appendChild(row1);
+
+  // 2. Collapsed shell_exec with data-request-id="job-123" and data-tool-name="shell_exec"
+  const row2 = doc.createElement("div");
+  row2.setAttribute("data-timeline-row-id", "row-r6-shell-attr");
+  const btn2 = doc.createElement("button");
+  btn2.setAttribute("aria-expanded", "false");
+  btn2.setAttribute("data-tool-name", "shell_exec");
+  btn2.setAttribute("data-request-id", "job-123");
+  btn2.textContent = "shell_exec · finished";
+  row2.appendChild(btn2);
+  root.appendChild(row2);
+
+  // 3. Collapsed row with NO tool name and data-request-id="job-123"
+  const row3 = doc.createElement("div");
+  row3.setAttribute("data-timeline-row-id", "row-r6-generic-attr");
+  const btn3 = doc.createElement("button");
+  btn3.setAttribute("aria-expanded", "false");
+  btn3.setAttribute("data-request-id", "job-123");
+  btn3.textContent = "Request completed";
+  row3.appendChild(btn3);
+  root.appendChild(row3);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r6-shell" });
+  assert.equal(count, 0);
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
+});
+
+test("mo-v9mt61 R6 #3: answered/resolved/closed/expired question cards are non-openable and never emit open events", () => {
+  const doc = makeFakeDoc();
+  const opened = [];
+
+  for (const terminalStatus of ["Answered", "Closed", "Expired", "Approved", "Declined"]) {
+    const el = buildTranscriptCardElement(doc, {
+      kind: "question",
+      id: `moq-term-${terminalStatus.toLowerCase()}`,
+      title: `Question ${terminalStatus}`,
+      status: terminalStatus,
+    }, { onOpenItem: (p) => opened.push(p) });
+    assert.equal(el.getAttribute("data-t3-card-openable"), "false", `${terminalStatus} question must be non-openable`);
+    el.dispatch("click");
+  }
+  assert.equal(opened.length, 0);
+
+  // Transitioning an initially open question card to Answered marks it non-openable and suppresses click.
+  const liveQ = buildTranscriptCardElement(doc, {
+    kind: "question",
+    id: "moq-live-to-answered",
+    title: "Live question",
+    status: "Open",
+  }, { onOpenItem: (p) => opened.push(p) });
+  assert.equal(liveQ.getAttribute("data-t3-card-openable"), "true");
+  updateTranscriptCardStatus(liveQ, "Answered");
+  assert.equal(liveQ.getAttribute("data-t3-card-openable"), "false");
+  liveQ.dispatch("click");
+  assert.equal(opened.length, 0);
+
+  // Genuine open question card still opens cleanly.
+  const openQ = buildTranscriptCardElement(doc, {
+    kind: "question",
+    id: "moq-still-open",
+    title: "Still open",
+    status: "Open",
+  }, { onOpenItem: (p) => opened.push(p) });
+  assert.equal(openQ.getAttribute("data-t3-card-openable"), "true");
+  openQ.dispatch("click");
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].kind, "question");
+  assert.equal(opened[0].id, "moq-still-open");
+});

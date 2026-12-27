@@ -7028,21 +7028,32 @@ export function NativeBottomPill({
       setExpandedApprovalKey(resolvedKey);
       setExpanded(true);
     } else {
-      const resolvedInputId = matchedQuestion
-        ? matchedQuestion.id
-        : (targetId && !questionsLoaded ? targetId : null);
-      if (!matchedQuestion && targetId && !questionsLoaded) {
-        pendingOpenTargetRef.current = {
-          kind: "question",
-          id: targetId,
-          entryKey: null,
-          chatKey: payload.chatKey ?? chatKey ?? null,
-        };
-      } else {
+      // Strict mo-v9mt61 rule: NEVER fall back to opening an unrelated Questions list when
+      // clicking a specific question ID that is already answered/stale/resolved (missing from
+      // open regularQuestions). Match the exact missing/expired approval behaviour.
+      if (targetId && !matchedQuestion) {
+        if (!questionsLoaded) {
+          pendingOpenTargetRef.current = {
+            kind: "question",
+            id: targetId,
+            entryKey: null,
+            chatKey: payload.chatKey ?? chatKey ?? null,
+          };
+          setExpandedInputId(null);
+          setExpandedApprovalKey(null);
+          lockedOpenTabRef.current = null;
+          setExpanded(false);
+          return true;
+        }
         pendingOpenTargetRef.current = null;
+        setExpandedInputId(null);
+        setExpandedApprovalKey(null);
+        lockedOpenTabRef.current = null;
+        setExpanded(false);
+        return false;
       }
-      // If no specific ID matched (e.g. collapsed card without ID), open the Input list view
-      // rather than blindly selecting an unrelated pending item or jumping to Approvals.
+      pendingOpenTargetRef.current = null;
+      const resolvedInputId = matchedQuestion ? matchedQuestion.id : null;
       setExpandedApprovalKey(null);
       lockedOpenTabRef.current = "input";
       setActiveTab("input");
@@ -7091,17 +7102,12 @@ export function NativeBottomPill({
     }
     if (questionsLoaded) {
       pendingOpenTargetRef.current = null;
-      if (pending.kind === "approval") {
-        // Exact target approval was missing or expired after load. Clear any unrelated
-        // open selection and collapse cleanly so another approval never stays visible.
-        setExpandedInputId(null);
-        setExpandedApprovalKey(null);
-        lockedOpenTabRef.current = null;
-        setExpanded(false);
-        return;
-      }
+      // Exact target approval or question was missing, answered, or expired after load.
+      // Clear any unrelated open selection and collapse cleanly so another item never stays visible.
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
+      lockedOpenTabRef.current = null;
+      setExpanded(false);
     }
   }, [chatKey, questionsLoaded, regularQuestions, momentoApprovals, enrichedHostApprovals]);
 

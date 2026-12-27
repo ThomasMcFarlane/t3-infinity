@@ -13,10 +13,10 @@
 
 const QUESTION_ID_RE = /\b(moq-[A-Za-z0-9_-]{3,})\b/;
 const APPROVAL_ID_RE = /\b((?:moa|apr)-[A-Za-z0-9_-]{3,}|req_[A-Za-z0-9_-]{3,})\b/;
-const QUESTION_TOOL_RE = /\b(?:momento__)?ask_user_question\b/i;
-const APPROVAL_TOOL_RE = /\b(?:secret_request|agent[-_]resource(?:\s+raise)?(?![-_][A-Za-z0-9])|(?:momento__)?request_approval|approval_request)\b/i;
+const QUESTION_TOOL_RE = /\b(?:(?:momento|cloudwarden)__)?ask_user_question\b/i;
+const APPROVAL_TOOL_RE = /\b(?:(?:(?:momento|cloudwarden)__)?secret_request|agent[-_]resource(?:\s+raise)?(?![-_][A-Za-z0-9])|(?:(?:momento|cloudwarden)__)?request_approval|approval_request)\b/i;
 const TOOL_DISCOVERY_RE = /(?:^|__)(?:list_tools|tool_search|tool_servers|describe_tool|get_tool_schema|search_tools|mcp_list_tools)$/i;
-const TOOL_LABEL_PREFIX_RE = /^((?:momento__)?(?:ask_user_question|secret_request|agent[-_]resource(?:\s+raise)?(?![-_][A-Za-z0-9])|request_approval|approval_request))\s*[·:–-]/i;
+const TOOL_LABEL_PREFIX_RE = /^((?:(?:momento|cloudwarden)__)?(?:ask_user_question|secret_request|agent[-_]resource(?:\s+raise)?(?![-_][A-Za-z0-9])|request_approval|approval_request))\s*[·:–-]/i;
 const EXPLICIT_APPROVAL_EVENT_RE = /(?:approval|secret_request|agent[-_]resource(?:\s+raise)?(?![-_][A-Za-z0-9]))/i;
 const EXPLICIT_QUESTION_EVENT_RE = /(?:question|ask_user_question|momento[_-]?input|user[_-]?input)/i;
 const STEER_OR_PEER_PREFIX_RE = /^\[T3 Code:/i;
@@ -104,6 +104,13 @@ function isVerifiedMomentoOrApprovalId(id) {
   return QUESTION_ID_RE.test(id) || APPROVAL_ID_RE.test(id);
 }
 
+function isCardEligibleToolName(name) {
+  if (typeof name !== "string") return false;
+  const trimmed = name.trim();
+  if (!trimmed || TOOL_DISCOVERY_RE.test(trimmed)) return false;
+  return QUESTION_TOOL_RE.test(trimmed) || APPROVAL_TOOL_RE.test(trimmed);
+}
+
 function isToolSchemaDescriptor(val) {
   if (!val || typeof val !== "object" || Array.isArray(val)) return false;
   return (
@@ -127,7 +134,7 @@ function tryExtractTitleFromJson(text) {
     const jsonToolName = typeof (parsed.tool ?? parsed.tool_name ?? parsed.toolName) === "string"
       ? String(parsed.tool ?? parsed.tool_name ?? parsed.toolName).trim()
       : null;
-    if (jsonToolName && TOOL_DISCOVERY_RE.test(jsonToolName)) {
+    if (jsonToolName && !isCardEligibleToolName(jsonToolName)) {
       return null;
     }
     const candidate = parsed.title
@@ -244,7 +251,7 @@ export function detectTranscriptCard(rawText, options = {}) {
   if (!text) return null;
 
   const toolName = typeof options.toolName === "string" ? options.toolName.trim() : "";
-  if (toolName && TOOL_DISCOVERY_RE.test(toolName)) return null;
+  if (toolName && !isCardEligibleToolName(toolName)) return null;
   const explicitId = normaliseKeyPart(options.explicitId);
   const explicitStatus = normaliseKeyPart(options.explicitStatus);
   const explicitEventType = normaliseKeyPart(options.eventType);
@@ -284,7 +291,8 @@ export function detectTranscriptCard(rawText, options = {}) {
   const fieldIdValue = fieldIdMatch?.[1] ?? null;
   const hasVerifiedFieldId = Boolean(fieldIdValue && isVerifiedMomentoOrApprovalId(fieldIdValue));
   const hasApprovalPayload = Boolean(jsonMeta?.isApproval) || (hasStructuredJson && APPROVAL_PAYLOAD_FIELD_RE.test(combined));
-  const hasAnyVerifiedId = Boolean(explicitId || hasVerifiedJsonId || questionIdMatch || approvalIdMatch || hasVerifiedFieldId);
+  const hasVerifiedExplicitId = Boolean(explicitId && isVerifiedMomentoOrApprovalId(explicitId));
+  const hasAnyVerifiedId = Boolean(hasVerifiedExplicitId || hasVerifiedJsonId || questionIdMatch || approvalIdMatch || hasVerifiedFieldId);
 
   // Strict gate: NEVER fabricate a card from prose heuristics or routine system events
   // (e.g. `build.finished`, `issue.updated`, `agent-resource-broker`, `approval requested`).
@@ -294,7 +302,7 @@ export function detectTranscriptCard(rawText, options = {}) {
     && !hasToolPrefixLabel
     && !hasRecognizedEventType
     && !hasStructuredJson
-    && !explicitId
+    && !hasVerifiedExplicitId
     && !approvalIdMatch
     && !hasVerifiedFieldId
     && !(questionIdMatch && APPROVAL_PAYLOAD_FIELD_RE.test(combined))
@@ -580,7 +588,9 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
   button.appendChild(body);
   button.appendChild(badgeEl);
 
-  const isOpenable = kind !== "approval" || (Boolean(card.id || card.entryKey) && status !== "Expired");
+  const isOpenable = kind === "approval"
+    ? Boolean(card.id || card.entryKey) && status !== "Expired"
+    : !TERMINAL_STATUS_LABELS.has(status);
   button.setAttribute("data-t3-card-openable", isOpenable ? "true" : "false");
 
   const handleClick = (event) => {
@@ -591,8 +601,12 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
     const liveEntryKey = normaliseKeyPart(button.getAttribute?.("data-t3-card-entry-key")) ?? card.entryKey ?? null;
     const liveStatus = button.getAttribute?.("data-t3-card-status") ?? status;
     // Never dispatch an approval open event without a real ID/entryKey or when expired,
-    // so clicking a stale, expired, or ID-less card can never fall back to an unrelated Questions list.
+    // and never dispatch a question open event when already answered/resolved/closed/expired,
+    // so clicking a stale, expired, answered, or ID-less card can never fall back to an unrelated Questions list.
     if (liveKind === "approval" && ((!liveId && !liveEntryKey) || liveStatus === "Expired")) {
+      return;
+    }
+    if (liveKind === "question" && TERMINAL_STATUS_LABELS.has(liveStatus)) {
       return;
     }
     const payload = {
@@ -655,6 +669,8 @@ export function updateTranscriptCardStatus(el, status) {
       || normaliseKeyPart(el.getAttribute?.("data-t3-card-entry-key")),
     );
     el.setAttribute("data-t3-card-openable", hasId && label !== "Expired" ? "true" : "false");
+  } else if (cardKind === "question") {
+    el.setAttribute("data-t3-card-openable", !TERMINAL_STATUS_LABELS.has(label) ? "true" : "false");
   }
 }
 
@@ -1377,6 +1393,25 @@ const FIBER_SKIP_KEYS = new Set([
   "children",
 ]);
 
+const FIBER_PAYLOAD_SKIP_KEYS = new Set([
+  "result",
+  "results",
+  "output",
+  "outputs",
+  "data",
+  "items",
+  "events",
+  "files",
+  "entries",
+  "content",
+  "tools",
+  "toolCalls",
+  "rows",
+  "workEntries",
+  "matches",
+  "records",
+]);
+
 const FIBER_PRIORITY_KEYS = [
   "item",
   "entry",
@@ -1385,31 +1420,48 @@ const FIBER_PRIORITY_KEYS = [
   "toolCall",
   "toolResult",
   "call",
-  "result",
-  "output",
   "input",
   "args",
   "arguments",
   "payload",
   "detail",
-  "data",
   "metadata",
   "meta",
   "raw",
-  "content",
   "text",
   "question",
   "approval",
 ];
 
+function inspectFiberStringForIdAndStatus(str, out) {
+  if (typeof str !== "string" || str.length === 0 || str.length > 20_000) return;
+  if (str.includes("{")) {
+    const jsonMeta = tryExtractTitleFromJson(str);
+    if (jsonMeta) {
+      if (!out.id && jsonMeta.id && isVerifiedMomentoOrApprovalId(jsonMeta.id)) {
+        out.id = jsonMeta.id;
+      }
+      if (!out.status && jsonMeta.status) {
+        out.status = jsonMeta.status;
+      }
+    }
+  }
+  if (!out.id) {
+    const qm = QUESTION_ID_RE.exec(str);
+    const am = APPROVAL_ID_RE.exec(str);
+    const fm = REQUEST_ID_FIELD_RE.exec(str);
+    out.id = am?.[1] ?? qm?.[1] ?? (fm?.[1] && isVerifiedMomentoOrApprovalId(fm[1]) ? fm[1] : null);
+  }
+}
+
 function inspectFiberValue(val, depth, seen, out) {
-  if (val == null || depth > 5) return;
+  if (val == null || depth > 5 || out.isToolDiscovery) return;
   if (typeof val === "string") {
     if (val.length === 0 || val.length > 20_000) return;
     if (val.includes("{")) {
       const jsonMeta = tryExtractTitleFromJson(val);
       if (jsonMeta) {
-        if (!out.id && jsonMeta.id) out.id = jsonMeta.id;
+        if (!out.id && jsonMeta.id && isVerifiedMomentoOrApprovalId(jsonMeta.id)) out.id = jsonMeta.id;
         if (jsonMeta.isApproval) out.isApproval = true;
         if (jsonMeta.toolName) {
           if (APPROVAL_TOOL_RE.test(jsonMeta.toolName)) {
@@ -1446,6 +1498,33 @@ function inspectFiberValue(val, depth, seen, out) {
     return;
   }
 
+  // Check this object's OWN top-level tool identity FIRST.
+  // If it names any non-Momento/non-approval tool (e.g. list_files, list_events,
+  // shell_exec, list_tools, tool_search), immediately reject it and never recurse
+  // into its output/result/items/events/files payloads.
+  const explicitToolName = normaliseKeyPart(
+    val.tool_name
+    ?? val.toolName
+    ?? val.tool,
+  );
+  const fallbackToolName = !explicitToolName && !isToolSchemaDescriptor(val)
+    ? normaliseKeyPart(val.name)
+    : null;
+  const directToolName = explicitToolName ?? fallbackToolName;
+  if (directToolName) {
+    if (!isCardEligibleToolName(directToolName)) {
+      if (explicitToolName || TOOL_DISCOVERY_RE.test(directToolName) || /^[a-z][a-z0-9]*(?:__|-|_)[a-z0-9_-]+$/i.test(directToolName)) {
+        out.isToolDiscovery = true;
+        return;
+      }
+    } else if (APPROVAL_TOOL_RE.test(directToolName)) {
+      if (!out.toolName) out.toolName = directToolName;
+      out.isApproval = true;
+    } else if (QUESTION_TOOL_RE.test(directToolName) && !out.toolName) {
+      out.toolName = directToolName;
+    }
+  }
+
   const explicitFieldId = normaliseKeyPart(
     val.question_id
     ?? val.questionId
@@ -1453,7 +1532,7 @@ function inspectFiberValue(val, depth, seen, out) {
     ?? val.approvalId,
   );
   const requestFieldId = normaliseKeyPart(val.request_id ?? val.requestId);
-  if (!out.id && explicitFieldId) {
+  if (!out.id && explicitFieldId && isVerifiedMomentoOrApprovalId(explicitFieldId)) {
     out.id = explicitFieldId;
   } else if (!out.id && requestFieldId && isVerifiedMomentoOrApprovalId(requestFieldId)) {
     out.id = requestFieldId;
@@ -1485,31 +1564,18 @@ function inspectFiberValue(val, depth, seen, out) {
     out.isApproval = true;
   }
 
-  const explicitToolName = normaliseKeyPart(
-    val.tool_name
-    ?? val.toolName
-    ?? val.tool,
-  );
-  const fallbackToolName = !explicitToolName && !isToolSchemaDescriptor(val)
-    ? normaliseKeyPart(val.name)
-    : null;
-  const directToolName = explicitToolName ?? fallbackToolName;
-  if (directToolName) {
-    if (TOOL_DISCOVERY_RE.test(directToolName)) {
-      out.isToolDiscovery = true;
-      return;
-    }
-    if (APPROVAL_TOOL_RE.test(directToolName)) {
-      if (!out.toolName) out.toolName = directToolName;
-      out.isApproval = true;
-    } else if (QUESTION_TOOL_RE.test(directToolName) && !out.toolName) {
-      out.toolName = directToolName;
-    }
-  }
-
   if (!out.status) {
     const st = normaliseKeyPart(val.decision ?? val.status ?? val.state);
     if (st) out.status = st;
+  }
+
+  // Extract verified ID / status from a direct string output/result on the tool object
+  // itself, without ever recursing into nested objects/arrays inside tool payloads.
+  if (typeof val.output === "string") {
+    inspectFiberStringForIdAndStatus(val.output, out);
+  }
+  if (typeof val.result === "string") {
+    inspectFiberStringForIdAndStatus(val.result, out);
   }
 
   if (out.id && out.status && out.toolName) return;
@@ -1519,19 +1585,19 @@ function inspectFiberValue(val, depth, seen, out) {
     if (Object.prototype.hasOwnProperty.call(val, key)) {
       visitedKeys.add(key);
       inspectFiberValue(val[key], depth + 1, seen, out);
-      if (out.id && out.status && out.toolName) return;
+      if (out.isToolDiscovery || (out.id && out.status && out.toolName)) return;
     }
   }
 
   let scanned = 0;
   for (const key of Object.keys(val)) {
-    if (visitedKeys.has(key) || FIBER_SKIP_KEYS.has(key) || key.startsWith("__react")) continue;
+    if (visitedKeys.has(key) || FIBER_SKIP_KEYS.has(key) || FIBER_PAYLOAD_SKIP_KEYS.has(key) || key.startsWith("__react")) continue;
     scanned += 1;
     if (scanned > 24) break;
     const childVal = val[key];
     if (typeof childVal === "function") continue;
     inspectFiberValue(childVal, depth + 1, seen, out);
-    if (out.id && out.status && out.toolName) return;
+    if (out.isToolDiscovery || (out.id && out.status && out.toolName)) return;
   }
 }
 
@@ -1618,10 +1684,11 @@ function extractExplicitIdFromNodeAndAncestors(node, root = null) {
     const direct = normaliseKeyPart(
       cur.getAttribute?.("data-question-id")
       ?? cur.getAttribute?.("data-approval-id")
-      ?? cur.getAttribute?.("data-request-id")
       ?? cur.getAttribute?.("data-card-id"),
     );
     if (direct) return direct;
+    const reqAttr = normaliseKeyPart(cur.getAttribute?.("data-request-id"));
+    if (reqAttr && isVerifiedMomentoOrApprovalId(reqAttr)) return reqAttr;
     for (const genericAttr of ["data-item-id", "data-tool-call-id", "data-id"]) {
       const val = normaliseKeyPart(cur.getAttribute?.(genericAttr));
       if (val && (QUESTION_ID_RE.test(val) || APPROVAL_ID_RE.test(val))) {
@@ -1798,7 +1865,9 @@ function enrichExistingRowCard(cardEl, detected) {
   if (!cardEl || !detected) return;
   const cardStatus = cardEl.getAttribute?.("data-t3-card-status") || detected.status || "Open";
   const cardKind = cardEl.getAttribute?.("data-t3-transcript-card") || detected.kind;
-  const openable = cardKind !== "approval" || cardStatus !== "Expired";
+  const openable = cardKind === "approval"
+    ? cardStatus !== "Expired"
+    : !TERMINAL_STATUS_LABELS.has(cardStatus);
   const existingId = cardEl.getAttribute?.("data-t3-card-id");
   if (!existingId && detected.id) {
     cardEl.setAttribute("data-t3-card-id", detected.id);

@@ -9245,6 +9245,102 @@ test("mo-v9mt61: missing or ID-less approval openPillItem does NOT open unrelate
   host.cleanup();
 });
 
+test("mo-v9mt61 R6 #3: answered/stale question openPillItem does NOT open unrelated Questions list", async () => {
+  const chatKey = "hq0:thread-r6-stale-q";
+  const unrelatedQuestion = {
+    id: "moq-unrelated-open-q",
+    status: "open",
+    title: "Unrelated open question",
+    chat_key: chatKey,
+    thread_key: chatKey,
+    prompts: [{ id: "p1", question: "Unrelated question prompt?", input_type: "text" }],
+  };
+  const syncClient = {
+    async listQuestions() { return [unrelatedQuestion]; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+  };
+
+  // 1. Loaded state: clicking a missing/answered question ID must NOT expand unrelated Questions list.
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: syncClient,
+      context: { chatKey, threadId: "thread-r6-stale-q", environmentId: "hq0", scope: "thread" },
+      initialExpanded: false,
+      initialQuestions: [unrelatedQuestion],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return tree;
+  };
+
+  let tree = render();
+  assert.equal(tree.props["data-expanded"], "false");
+
+  requestOpenPillItem({
+    kind: "question",
+    id: "moq-already-answered",
+    entryKey: null,
+    chatKey,
+    title: "Already answered question",
+  });
+  tree = render();
+  assert.equal(tree.props["data-expanded"], "false", "answered/stale question must not open unrelated Questions list");
+  host.cleanup();
+
+  // 2. Async load: clicking a missing/answered question while loading must stay collapsed after load finishes.
+  let resolveQuestions;
+  const questionsPromise = new Promise((resolve) => { resolveQuestions = resolve; });
+  const fakeClient = {
+    listQuestionsForThread() { return questionsPromise; },
+    listQuestions() { return questionsPromise; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+  };
+  const asyncHost = makeStatefulReact();
+  const renderAsync = () => {
+    asyncHost.reset();
+    const t = NativeBottomPill({
+      React: asyncHost.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey, threadId: "thread-r6-stale-q", environmentId: "hq0", scope: "thread" },
+      initialExpanded: false,
+      initialQuestions: [],
+      disableLiveUpdates: false,
+    });
+    asyncHost.flush();
+    return t;
+  };
+
+  try {
+    renderAsync();
+    requestOpenPillItem({
+      kind: "question",
+      id: "moq-stale-async",
+      entryKey: null,
+      chatKey,
+      title: "Stale async question",
+    });
+    const whileLoading = renderAsync();
+    assert.equal(whileLoading, null, "must stay hidden/collapsed while resolving target question with no items loaded");
+
+    resolveQuestions([unrelatedQuestion]);
+    await new Promise((r) => setTimeout(r, 0));
+    renderAsync();
+    const afterLoad = renderAsync();
+    assert.equal(afterLoad.props["data-expanded"], "false", "must stay collapsed when target question is missing/answered after load");
+  } finally {
+    asyncHost.cleanup();
+  }
+});
+
 test("mo-v9mt61 R1 #2: async deferred approval open never flashes Questions or unrelated approval list when missing", async () => {
   const runScenario = async ({ loadedItems, targetId, expectOpen, expectedMatch, forbiddenMatch }) => {
     let resolveQuestions;
@@ -9524,6 +9620,7 @@ test("mo-ehbysv R3 #4: sidebar jump preserves detail selection while pill data l
       },
     ]);
     await new Promise((r) => setTimeout(r, 0));
+    render();
     const tree = render();
     assert.equal(tree.props["data-expanded"], "true");
     const backBtn = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
