@@ -261,7 +261,7 @@ def main(argv=None):
         )
         replace_once(
             'In=N?(0,Q.jsx)(nY,{}):Ee?(0,Q.jsx)(bY,{topStatus:Ee,status:we,thread:C}):null',
-            'In=N?(0,Q.jsx)(nY,{}):(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0}):Ee?(0,Q.jsx)(bY,{topStatus:e.trialRowIcon===null&&(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null}:Ee,status:we,thread:C}):null',
+            'In=N?(0,Q.jsx)(nY,{}):(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):Ee?(0,Q.jsx)(bY,{topStatus:e.trialRowIcon===null&&(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null}:Ee,status:we,thread:C}):null',
         )
         replace_once(
             'className:K(`relative ml-auto flex h-6 shrink-0 items-center justify-end`,!r&&`min-w-8`,e.sweepAction!==null&&`hidden`,Ft&&`grid justify-items-end [&>*]:col-start-1 [&>*]:row-start-1 [&>:not([data-jump-hint])]:invisible`),children:[(0,Q.jsx)(`span`,{className:K(`inline-flex justify-end tabular-nums text-secondary-label transition-opacity`',
@@ -269,7 +269,7 @@ def main(argv=None):
         )
         replace_once(
             '(o||Oe)&&Ee?(0,Q.jsxs)(`span`,{className:K(`inline-flex items-center gap-1 text-xs font-medium`,Ee.className),children:[(0,Q.jsx)(_Y,{icon:Ee.icon}),r?null:Ee.label]})',
-            '(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0}):(o||Oe||(e.trialRowIcon===null&&Ee&&(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)))&&Ee?(0,Q.jsxs)(`span`,{className:K(`inline-flex items-center gap-1 text-xs font-medium`,Ee.className),children:[(0,Q.jsx)(_Y,{icon:Ee.icon}),r||e.trialRowIcon===null?null:Ee.label]})',
+            '(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):(o||Oe||(e.trialRowIcon===null&&Ee&&(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)))&&Ee?(0,Q.jsxs)(`span`,{className:K(`inline-flex items-center gap-1 text-xs font-medium`,Ee.className),children:[(0,Q.jsx)(_Y,{icon:Ee.icon}),r||e.trialRowIcon===null?null:Ee.label]})',
         )
         replace_once(
             '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,',
@@ -801,7 +801,7 @@ def main(argv=None):
         )
         replace_once(
             'Bn=N?(0,Q.jsx)(SG,{}):Te?(0,Q.jsx)(tK,{topStatus:Te,status:Ce,thread:S}):null',
-            'Bn=N?(0,Q.jsx)(SG,{}):(Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0}):Te?(0,Q.jsx)(tK,{topStatus:e.trialRowIcon===null&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)?{...Te,label:null}:Te,status:Ce,thread:S}):null',
+            'Bn=N?(0,Q.jsx)(SG,{}):(Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):Te?(0,Q.jsx)(tK,{topStatus:e.trialRowIcon===null&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)?{...Te,label:null}:Te,status:Ce,thread:S}):null',
         )
         replace_once(
             'className:Y(`relative flex h-6 shrink-0 items-center justify-end`,r?`-ml-2.5 *:not-empty:ml-2.5`:`ml-auto min-w-8`,e.sweepAction!==null&&`hidden`,It&&`grid justify-items-end [&>*]:col-start-1 [&>*]:row-start-1 [&>:not([data-jump-hint])]:invisible`),children:[(0,Q.jsx)(`span`,{className:Y(`inline-flex justify-end tabular-nums text-secondary-label transition-opacity`',
@@ -809,7 +809,7 @@ def main(argv=None):
         )
         replace_once(
             '(o||De)&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),children:[(0,Q.jsx)(QG,{icon:Te.icon}),r?null:Te.label]})',
-            '(Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0}):(o||De||(e.trialRowIcon===null&&Te&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)))&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),children:[(0,Q.jsx)(QG,{icon:Te.icon}),r||e.trialRowIcon===null?null:Te.label]})',
+            '(Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):(o||De||(e.trialRowIcon===null&&Te&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)))&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),children:[(0,Q.jsx)(QG,{icon:Te.icon}),r||e.trialRowIcon===null?null:Te.label]})',
         )
         replace_once(
             '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,',
