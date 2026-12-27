@@ -9275,3 +9275,571 @@ test("markdown_review R1 fix 6: CSS wraps long fenced code lines inside markdown
     /\.t3-native-bottom-pill\s+\.mo-mdr-doc\s+\.question-markdown\s+pre[\s\S]*?white-space:\s*pre-wrap;[\s\S]*?overflow-wrap:\s*anywhere;[\s\S]*?word-break:\s*break-word;/,
   );
 });
+
+test("markdown_review R2 fix 1: 65,536-byte draft drops keepalive (>64 KiB body) and survives unload + reload via storage fallback", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const storageMap = new Map();
+  const fakeStorage = {
+    get length() {
+      return storageMap.size;
+    },
+    key: (idx) => [...storageMap.keys()][idx] ?? null,
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => {
+      storageMap.set(String(k), String(v));
+    },
+    removeItem: (k) => {
+      storageMap.delete(String(k));
+    },
+  };
+  const listeners = new Map();
+  globalThis.window = {
+    sessionStorage: fakeStorage,
+    addEventListener: (name, fn) => {
+      const list = listeners.get(name) ?? [];
+      list.push(fn);
+      listeners.set(name, list);
+    },
+    removeEventListener: (name, fn) => {
+      const list = listeners.get(name) ?? [];
+      listeners.set(name, list.filter((f) => f !== fn));
+    },
+    getSelection: () => null,
+  };
+  globalThis.document = {
+    visibilityState: "visible",
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+
+  try {
+    // 1. Verify API client never passes keepalive: true when serialized JSON body > 65,536 bytes.
+    const exact65536 = "b".repeat(MAX_MARKDOWN_REVIEW_CONTENT_BYTES);
+    const seenKeepalives = [];
+    const apiClient = createMomentoApiClient({
+      origin: "https://momento.example.test",
+      fetchImpl: async (url, init) => {
+        if (String(url).includes("widget-token") || String(url).includes("/auth/")) {
+          return new Response(JSON.stringify({ token: "tok", expires_at: new Date(Date.now() + 300_000).toISOString() }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        seenKeepalives.push({ keepalive: Boolean(init?.keepalive), bytes: utf8ByteLength(String(init?.body ?? "")) });
+        return new Response(JSON.stringify({ id: "moq-mdr-64k", status: "open" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await apiClient.saveQuestionDraft(
+      "moq-mdr-64k",
+      { doc: { selected_option_ids: [], selected_labels: [], markdown_review: { edited_content: exact65536 } } },
+      { keepalive: true },
+    );
+    assert.equal(seenKeepalives.length, 1);
+    assert.ok(seenKeepalives[0].bytes > 65536, "serialized JSON envelope exceeds 65,536 bytes");
+    assert.equal(seenKeepalives[0].keepalive, false, "must NOT pass keepalive: true when body > 65,536 bytes");
+
+    // 2. Verify NativeBottomPill pagehide writes fallback to sessionStorage and reloads cleanly.
+    const original = "# Full 64 KiB Doc\n";
+    const unloadCalls = [];
+    const question = {
+      id: "moq-mdr-64k-reload",
+      status: "open",
+      title: "64 KiB reload test",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-64k",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Edit full 64 KiB doc.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: {
+            content: original,
+            allow_edit: true,
+            allow_comments: true,
+          },
+        },
+      ],
+    };
+    const unloadClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch, opts) => {
+        unloadCalls.push({ id, patch, opts });
+        // Simulate browser aborting non-keepalive fetch during page navigation.
+        return new Promise(() => {});
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+
+    const host1 = makeStatefulReact();
+    const render1 = () => {
+      host1.reset();
+      const out = NativeBottomPill({
+        React: host1.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: unloadClient,
+        widgetId: "native-pill-mdr-64k-1",
+        context: { chatKey: "hq0:t-mdr-64k", threadId: "t-mdr-64k", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host1.flush();
+      return out;
+    };
+
+    let tree1 = render1();
+    findOne(tree1, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-64k-reload").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree1 = render1();
+    findOne(tree1, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit").props.onClick();
+    tree1 = render1();
+    findOne(tree1, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true").props.onChange({ target: { value: exact65536 } });
+    tree1 = render1();
+
+    for (const fn of listeners.get("pagehide") ?? []) fn();
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(unloadCalls.length, 1, "pagehide must still attempt non-keepalive save");
+    assert.equal(unloadCalls[0].opts.keepalive, false, "pagehide must not set keepalive: true for >64 KiB body");
+    assert.equal(storageMap.size, 1, "local fallback must be persisted in sessionStorage for >64 KiB unload");
+    host1.cleanup();
+
+    // 3. Simulate reload with empty server draft_answers; pill must restore from fallback, flush to server, and clear fallback.
+    const reloadSaves = [];
+    const reloadClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch, opts) => {
+        reloadSaves.push({ id, patch, opts });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const host2 = makeStatefulReact();
+    const render2 = () => {
+      host2.reset();
+      const out = NativeBottomPill({
+        React: host2.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: reloadClient,
+        widgetId: "native-pill-mdr-64k-2",
+        context: { chatKey: "hq0:t-mdr-64k", threadId: "t-mdr-64k", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host2.flush();
+      return out;
+    };
+
+    let tree2 = render2();
+    await new Promise((r) => setTimeout(r, 15));
+    tree2 = render2();
+    findOne(tree2, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-64k-reload").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree2 = render2();
+    findOne(tree2, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit").props.onClick();
+    tree2 = render2();
+    const restoredEditor = findOne(tree2, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true");
+    assert.equal(restoredEditor.props.value.length, exact65536.length, "65,536-byte draft must be restored after reload");
+    assert.equal(reloadSaves.length, 1, "restored local fallback must be flushed to server");
+    assert.equal(reloadSaves[0].patch.doc.markdown_review.edited_content.length, exact65536.length);
+    assert.equal(storageMap.size, 0, "local fallback must be cleared once server save succeeds");
+    host2.cleanup();
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R2 fix 2: repeated text after link destination [label](https://example.com/totals) anchors at exact second visible occurrence", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const source = "[see docs](https://example.com/totals)\n\nMonday totals\n\nFriday totals";
+  const rendered = "see docs\n\nMonday totals\n\nFriday totals";
+  const expectedStart = source.indexOf("Friday totals") + "Friday ".length;
+  const expectedEnd = expectedStart + "totals".length;
+  const renderedFridayTotalsStart = rendered.indexOf("Friday totals") + "Friday ".length;
+
+  const textNode = { nodeType: 3, textContent: rendered };
+  const fakeContainer = {
+    textContent: rendered,
+    childNodes: [textNode],
+    contains: (node) => node === fakeContainer || node === textNode,
+  };
+  globalThis.document = {
+    createRange: () => ({
+      selectNodeContents: () => {},
+      setEnd: (_node, off) => {
+        globalThis.__lastR2RangeEnd = off;
+      },
+      toString: () => rendered.slice(0, globalThis.__lastR2RangeEnd),
+    }),
+  };
+  globalThis.window = {
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => "totals",
+      getRangeAt: () => ({
+        startContainer: textNode,
+        startOffset: renderedFridayTotalsStart,
+        endContainer: textNode,
+        endOffset: renderedFridayTotalsStart + "totals".length,
+      }),
+      removeAllRanges: () => {},
+    }),
+  };
+
+  try {
+    const savedDrafts = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-link-url",
+      status: "open",
+      title: "Link destination anchor test",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-link",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Select Friday totals.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: {
+            content: source,
+            allow_edit: true,
+            allow_comments: true,
+          },
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-link",
+        context: { chatKey: "hq0:t-mdr-link", threadId: "t-mdr-link", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-link-url").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Friday note" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const savedComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    assert.equal(savedComment.quote, "totals");
+    assert.equal(savedComment.start_offset, expectedStart, "must anchor at Friday's totals, not Monday's");
+    assert.equal(savedComment.end_offset, expectedEnd);
+    host.cleanup();
+  } finally {
+    delete globalThis.__lastR2RangeEnd;
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R2 fix 3: context slicing around surrogate-pair emojis never produces unpaired surrogates", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  // Place emoji 🚀 (2 UTF-16 code units) so mdIdx - 120 lands on the low surrogate
+  // and end_offset + 120 lands right between the high and low surrogate.
+  const preLead = `prefix 🚀${"x".repeat(119)}`;
+  const quote = "target phrase";
+  const postTail = `${"y".repeat(119)}🚀 suffix`;
+  const source = `${preLead}${quote}${postTail}`;
+  const quoteStart = source.indexOf(quote);
+  // Sanity check that naive slice WOULD split surrogates:
+  assert.equal(source.charCodeAt(quoteStart - 120) >= 0xdc00 && source.charCodeAt(quoteStart - 120) <= 0xdfff, true);
+  assert.equal(source.charCodeAt(quoteStart + quote.length + 120 - 1) >= 0xd800 && source.charCodeAt(quoteStart + quote.length + 120 - 1) <= 0xdbff, true);
+
+  const textNode = { nodeType: 3, textContent: source };
+  const fakeContainer = {
+    textContent: source,
+    childNodes: [textNode],
+    contains: (node) => node === fakeContainer || node === textNode,
+  };
+  globalThis.document = {
+    createRange: () => ({
+      selectNodeContents: () => {},
+      setEnd: (_node, off) => {
+        globalThis.__lastR2SurrEnd = off;
+      },
+      toString: () => source.slice(0, globalThis.__lastR2SurrEnd),
+    }),
+  };
+  globalThis.window = {
+    getSelection: () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => quote,
+      getRangeAt: () => ({
+        startContainer: textNode,
+        startOffset: quoteStart,
+        endContainer: textNode,
+        endOffset: quoteStart + quote.length,
+      }),
+      removeAllRanges: () => {},
+    }),
+  };
+
+  const hasLoneSurrogate = (s) => {
+    for (let i = 0; i < s.length; i += 1) {
+      const code = s.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+        if (next < 0xdc00 || next > 0xdfff) return true;
+        i += 1;
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  try {
+    const savedDrafts = [];
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async (id, patch) => {
+        savedDrafts.push({ id, patch });
+        return { id, status: "open", draft_answers: patch };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const question = {
+      id: "moq-mdr-surr",
+      status: "open",
+      title: "Surrogate context test",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-surr",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Select target phrase.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: {
+            content: source,
+            allow_edit: true,
+            allow_comments: true,
+          },
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-surr",
+        context: { chatKey: "hq0:t-mdr-surr", threadId: "t-mdr-surr", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-surr").props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-doc"] === "true").props.onMouseUp({ currentTarget: fakeContainer });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "Emoji safe" } });
+    tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+    tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const savedComment = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments[0];
+    assert.equal(hasLoneSurrogate(savedComment.prefix), false, "prefix must contain zero unpaired surrogates");
+    assert.equal(hasLoneSurrogate(savedComment.suffix), false, "suffix must contain zero unpaired surrogates");
+    assert.doesNotMatch(JSON.stringify(savedComment), /\\ud[89a-f][0-9a-f]{2}/i, "serialized JSON must not contain lone surrogate escapes");
+    host.cleanup();
+  } finally {
+    delete globalThis.__lastR2SurrEnd;
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("markdown_review R2 fix 4: 4,001-character comment shows validation error and blocks save/submit without silent truncation", async () => {
+  const original = "# Comment length check\n\nBody text.\n";
+  const over4001 = "c".repeat(MAX_MARKDOWN_REVIEW_COMMENT_CHARS + 1);
+  const exact4000 = `${"c".repeat(MAX_MARKDOWN_REVIEW_COMMENT_CHARS - 1)}🚀`;
+  assert.equal(unicodeCharCount(over4001), 4001);
+  assert.equal(unicodeCharCount(exact4000), 4000);
+
+  const savedDrafts = [];
+  const answerCalls = [];
+  const fakeClient = {
+    listQuestions: async () => [],
+    saveQuestionDraft: async (id, patch) => {
+      savedDrafts.push({ id, patch });
+      return { id, status: "open", draft_answers: patch };
+    },
+    answerQuestion: async (id, body) => {
+      answerCalls.push({ id, body });
+      return { status: "answered" };
+    },
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+  const question = {
+    id: "moq-mdr-4001",
+    status: "open",
+    title: "Comment length validation",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-4001",
+    prompts: [
+      {
+        id: "doc",
+        prompt: "Review doc.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: {
+          content: original,
+          allow_edit: true,
+          allow_comments: true,
+        },
+      },
+    ],
+  };
+
+  // Validate helper & API client guard directly.
+  const overValidation = validateQuestionDrafts(question, {
+    doc: {
+      selectedOptionIds: [],
+      freeText: "",
+      markdownReview: {
+        comments: [{ id: "c-1", quote: "Body text.", comment: over4001 }],
+      },
+    },
+  });
+  assert.equal(overValidation.valid, false);
+  assert.match(overValidation.error, /4,000/);
+
+  const exactValidation = validateQuestionDrafts(question, {
+    doc: {
+      selectedOptionIds: [],
+      freeText: "",
+      markdownReview: {
+        comments: [{ id: "c-1", quote: "Body text.", comment: exact4000 }],
+      },
+    },
+  });
+  assert.equal(exactValidation.valid, true);
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-4001",
+      context: { chatKey: "hq0:t-mdr-4001", threadId: "t-mdr-4001", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [question],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-4001").props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  // Open general comment composer and enter 4,001 characters.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-add-comment"] === "true").props.onClick();
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: over4001 } });
+  tree = render();
+
+  const errNode = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-error"] === "true");
+  assert.ok(errNode, "inline validation error must render for 4,001-char comment");
+  assert.match(String(errNode.props.children), /4,000/);
+
+  const saveBtn = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true");
+  assert.equal(saveBtn.props.disabled, true, "Save comment button must be disabled when over 4,000 chars");
+  saveBtn.props.onClick();
+  tree = render();
+  assert.equal(savedDrafts.length, 0, "oversized comment must not be saved or silently truncated");
+
+  // Also test submitting the form directly with the 4,001-char open draft.
+  const form = findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true");
+  await form.props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  assert.equal(answerCalls.length, 0, "form submit must block 4,001-char comment without silent truncation");
+  const formErr = findOne(tree, (n) => n.props?.className === "ast-qerror");
+  assert.ok(formErr, "form error must be displayed when blocking oversized comment");
+  assert.match(String(formErr.props.children), /4,000/);
+
+  // Shortening to exact 4,000 chars (including emoji) clears the error and submits cleanly.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: exact4000 } });
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-error"] === "true"), null);
+  await findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(answerCalls.length, 1);
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments[0].comment, exact4000);
+  host.cleanup();
+});

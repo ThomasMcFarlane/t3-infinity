@@ -1478,6 +1478,7 @@ async function mapWithConcurrency(items, limit, fn) {
 export const MAX_ANSWERS_BYTES_DEFAULT = 32768;
 export const MAX_ANSWERS_BYTES_MARKDOWN_REVIEW = 196608;
 export const MAX_MARKDOWN_REVIEW_CONTENT_BYTES = 65536;
+export const FETCH_KEEPALIVE_MAX_BYTES = 65536;
 export const MAX_MARKDOWN_REVIEW_COMMENTS = 100;
 export const MAX_MARKDOWN_REVIEW_QUOTE_CHARS = 2000;
 export const MAX_MARKDOWN_REVIEW_COMMENT_CHARS = 4000;
@@ -1801,15 +1802,25 @@ function validateMarkdownReviewEditedContent(prompt, promptDraft) {
   if (!promptHasMarkdownReview(prompt)) return null;
   const spec = prompt.markdown_review;
   const allowEdit = spec.allow_edit !== false;
-  if (!allowEdit) return null;
-  const editedContent = promptDraft?.markdownReview?.editedContent;
-  if (typeof editedContent !== "string" || editedContent === spec.content) return null;
-  const maxBytes = typeof spec.max_content_bytes === "number" && Number.isFinite(spec.max_content_bytes) && spec.max_content_bytes > 0
-    ? Math.floor(spec.max_content_bytes)
-    : MAX_MARKDOWN_REVIEW_CONTENT_BYTES;
-  const actualBytes = utf8ByteLength(editedContent);
-  if (actualBytes > maxBytes) {
-    return `Edited markdown exceeds the ${maxBytes.toLocaleString("en-US")}-byte limit (${actualBytes.toLocaleString("en-US")} bytes). Shorten the document before saving or submitting.`;
+  if (allowEdit) {
+    const editedContent = promptDraft?.markdownReview?.editedContent;
+    if (typeof editedContent === "string" && editedContent !== spec.content) {
+      const maxBytes = typeof spec.max_content_bytes === "number" && Number.isFinite(spec.max_content_bytes) && spec.max_content_bytes > 0
+        ? Math.floor(spec.max_content_bytes)
+        : MAX_MARKDOWN_REVIEW_CONTENT_BYTES;
+      const actualBytes = utf8ByteLength(editedContent);
+      if (actualBytes > maxBytes) {
+        return `Edited markdown exceeds the ${maxBytes.toLocaleString("en-US")}-byte limit (${actualBytes.toLocaleString("en-US")} bytes). Shorten the document before saving or submitting.`;
+      }
+    }
+  }
+  const comments = Array.isArray(promptDraft?.markdownReview?.comments) ? promptDraft.markdownReview.comments : [];
+  for (const item of comments) {
+    if (typeof item?.comment !== "string") continue;
+    const charCount = unicodeCharCount(item.comment);
+    if (charCount > MAX_MARKDOWN_REVIEW_COMMENT_CHARS) {
+      return `Comment exceeds the ${MAX_MARKDOWN_REVIEW_COMMENT_CHARS.toLocaleString("en-US")}-character limit (${charCount.toLocaleString("en-US")} characters). Shorten the comment before submitting.`;
+    }
   }
   return null;
 }
@@ -2340,6 +2351,18 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         throw err;
       }
     }
+    const comments = Array.isArray(entry?.markdown_review?.comments) ? entry.markdown_review.comments : [];
+    for (const item of comments) {
+      if (typeof item?.comment !== "string") continue;
+      const charCount = unicodeCharCount(item.comment);
+      if (charCount > MAX_MARKDOWN_REVIEW_COMMENT_CHARS) {
+        const err = new Error(
+          `Comment exceeds the ${MAX_MARKDOWN_REVIEW_COMMENT_CHARS.toLocaleString("en-US")}-character limit (${charCount.toLocaleString("en-US")} characters).`,
+        );
+        err.code = "MARKDOWN_REVIEW_COMMENT_TOO_LONG";
+        throw err;
+      }
+    }
   }
 }
 
@@ -2384,10 +2407,13 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       body.client_id = validClientId;
       body.client_seq = validClientSeq;
     }
+    const serializedBody = JSON.stringify(body);
+    const effectiveKeepalive = Boolean(keepalive) && utf8ByteLength(serializedBody) <= FETCH_KEEPALIVE_MAX_BYTES;
     const response = await authedFetch(`/api/v1/questions/${encodeURIComponent(id.trim())}/draft`, {
       method: "PUT",
-      body,
-      keepalive: Boolean(keepalive),
+      rawBody: serializedBody,
+      extraHeaders: { "Content-Type": "application/json" },
+      keepalive: effectiveKeepalive,
       signal,
     });
     if (response.status === 409) {
