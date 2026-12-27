@@ -174,11 +174,16 @@ test("detectTranscriptCard recognises approval requests and statuses", () => {
   assert.equal(approval.entryKey, "momento:moa-sec999");
   assert.equal(formatCardLabel(approval), "Approval requested: Rotate staging API key");
 
-  const denied = detectTranscriptCard("Approval denied for agent-resource raise to 16GiB");
+  const denied = detectTranscriptCard(
+    "Approval denied for agent-resource raise to 16GiB",
+    { toolName: "agent-resource raise", explicitId: "req_deny1" },
+  );
   assert.ok(denied);
   assert.equal(denied.kind, "approval");
+  assert.equal(denied.id, "req_deny1");
   assert.equal(denied.status, "Declined");
 
+  assert.equal(detectTranscriptCard("Approval denied for agent-resource raise to 16GiB"), null);
   assert.equal(detectTranscriptCard("Normal shell command ls -la"), null);
 });
 
@@ -1672,4 +1677,142 @@ test("mo-ehbysv R6: collapsing to a requirement within baseline CSS paddingBotto
   stopHighlight();
   assert.equal(scrollContainer.style.paddingBottom, "");
   assert.equal(scrollContainer.getAttribute("data-t3-highlight-clearance"), null);
+});
+
+test("mo-v9mt61: ordinary assistant prose mentioning agent-resource-broker, approval, secret_request, T3 Code, mo-xxxxxx produces zero banners", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // Exact shape of the owner screenshot message.
+  const assistantRow = doc.createElement("div");
+  assistantRow.setAttribute("data-timeline-row-id", "row-assistant-1");
+  assistantRow.setAttribute("data-message-role", "assistant");
+  assistantRow.setAttribute("aria-label", "T3 Code");
+  const p = doc.createElement("p");
+  p.textContent = "blacksky Orchestrator dispatched both UE 5.9 Shipping releases on the new 16 CPU / 48Gi runners: Windows x64 (mo-lqxlu0) and macOS Apple Silicon (mo-knw2db). .cluster Orchestrator also dispatched mo-usyjhk to emit human-readable project, thread, lineage links, and 4 GiB -> 16 GiB labels from agent-resource-broker.";
+  assistantRow.appendChild(p);
+  root.appendChild(assistantRow);
+
+  // Assistant prose mentioning approval requested, secret_request, and T3 Code.
+  const assistantRow2 = doc.createElement("div");
+  assistantRow2.setAttribute("data-message-role", "assistant");
+  const p2 = doc.createElement("p");
+  p2.textContent = "That approval requested in T3 Code uses secret_request and agent-resource-broker to track mo-abc123.";
+  assistantRow2.appendChild(p2);
+  root.appendChild(assistantRow2);
+
+  // Code block inside assistant message containing prose (not a JSON approval payload).
+  const codePre = doc.createElement("pre");
+  codePre.textContent = "agent-resource-broker status --task mo-usyjhk # approval requested";
+  assistantRow2.appendChild(codePre);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-prose" });
+  assert.equal(count, 0);
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
+
+  // Direct detectTranscriptCard checks on prose strings.
+  assert.equal(detectTranscriptCard(p.textContent), null);
+  assert.equal(detectTranscriptCard(p2.textContent), null);
+  assert.equal(detectTranscriptCard("Approval requested: T3 Code blacksky Orchestrator dispatched"), null);
+});
+
+test("mo-v9mt61: steer and peer-agent message rows produce zero inline approval/question banners", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // Steer row with collapsible toggle button mentioning agent-resource-broker.
+  const steerRow = doc.createElement("div");
+  steerRow.setAttribute("data-timeline-row-id", "row-steer-1");
+  const steerBtn = doc.createElement("button");
+  steerBtn.setAttribute("aria-expanded", "false");
+  steerBtn.textContent = ".cluster Orchestrator [P0 Update — mo-usyjhk (agent-resource-broker human-readable labels)]";
+  steerRow.appendChild(steerBtn);
+  root.appendChild(steerRow);
+
+  // Peer-agent message prefixed with [T3 Code: ...]
+  const peerRow = doc.createElement("div");
+  peerRow.setAttribute("data-steer-row", "true");
+  const peerBtn = doc.createElement("button");
+  peerBtn.setAttribute("aria-expanded", "false");
+  peerBtn.textContent = "[T3 Code: the agent in T3 thread \"mcp:launch:abc\" sent this message] Approval requested via secret_request";
+  peerRow.appendChild(peerBtn);
+  root.appendChild(peerRow);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-steer" });
+  assert.equal(count, 0);
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
+
+  assert.equal(
+    detectTranscriptCard("[T3 Code: peer agent] approval requested for secret_request mo-usyjhk"),
+    null,
+  );
+});
+
+test("mo-v9mt61: legitimate Momento ask_user_question and secret_request tool rows with real IDs still render and open exact item", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const qPre = doc.createElement("pre");
+  qPre.setAttribute("data-tool-name", "momento__ask_user_question");
+  qPre.textContent = JSON.stringify({
+    question_id: "moq-valid1",
+    title: "Choose build target",
+    status: "open",
+  });
+  root.appendChild(qPre);
+
+  const aPre = doc.createElement("pre");
+  aPre.setAttribute("data-tool-name", "secret_request");
+  aPre.textContent = JSON.stringify({
+    request_id: "req_valid2",
+    reason: "Rotate staging token",
+    status: "open",
+  });
+  root.appendChild(aPre);
+
+  const opened = [];
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-legit",
+    onOpenItem: (p) => opened.push(p),
+  });
+  assert.equal(count, 2);
+
+  const cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-valid1");
+  assert.equal(cards[0].getAttribute("data-t3-card-openable"), "true");
+  assert.equal(cards[1].getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(cards[1].getAttribute("data-t3-card-id"), "req_valid2");
+  assert.equal(cards[1].getAttribute("data-t3-card-openable"), "true");
+
+  cards[0].dispatch("click");
+  cards[1].dispatch("click");
+  assert.equal(opened.length, 2);
+  assert.equal(opened[0].kind, "question");
+  assert.equal(opened[0].id, "moq-valid1");
+  assert.equal(opened[1].kind, "approval");
+  assert.equal(opened[1].id, "req_valid2");
+  assert.equal(opened[1].entryKey, "host:req_valid2");
+});
+
+test("mo-v9mt61: clicking an ID-less approval card does not dispatch open event", () => {
+  const doc = makeFakeDoc();
+  const opened = [];
+  const unsub = subscribeOpenPillItem((p) => opened.push(p));
+  try {
+    const el = buildTranscriptCardElement(doc, {
+      kind: "approval",
+      id: null,
+      entryKey: null,
+      title: "Phantom approval",
+      status: "Open",
+    });
+    assert.equal(el.getAttribute("data-t3-card-openable"), "false");
+    el.dispatch("click");
+    assert.equal(opened.length, 0);
+  } finally {
+    unsub();
+  }
 });

@@ -14,7 +14,9 @@
 const QUESTION_ID_RE = /\b(moq-[A-Za-z0-9_-]{3,})\b/;
 const APPROVAL_ID_RE = /\b((?:moa|apr)-[A-Za-z0-9_-]{3,}|req_[A-Za-z0-9_-]{3,})\b/;
 const QUESTION_TOOL_RE = /\b(?:momento__)?ask_user_question\b/i;
-const APPROVAL_TOOL_RE = /\b(?:secret_request|agent[-_]resource(?:\s+raise)?|momento__request_approval|approval_request)\b/i;
+const APPROVAL_TOOL_RE = /\b(?:secret_request|agent[-_]resource(?:\s+raise)?(?![-_][A-Za-z0-9])|momento__request_approval|approval_request)\b/i;
+const TOOL_LABEL_PREFIX_RE = /^(?:momento__)?(?:ask_user_question|secret_request|agent[-_]resource\s+raise|request_approval|approval_request)\s*[·:–-]/i;
+const STEER_OR_PEER_PREFIX_RE = /^\[T3 Code:/i;
 const APPROVAL_PHRASE_RE = /\bapproval\s+(?:requested|required|pending|granted|approved|denied|declined|rejected|expired|needed)\b/i;
 const TITLE_FIELD_RE = /["']?(?:title|question|summary|prompt|reason|label)["']?\s*[:=]\s*["']([^"'\n]{3,160})["']/i;
 const PLAIN_TITLE_LINE_RE = /^(?:title|question|summary|reason|label)\s*:\s*(.{3,160})$/im;
@@ -143,10 +145,14 @@ function tryExtractTitleFromJson(text) {
         const qk = String(q?.kind ?? q?.type ?? "").trim().toLowerCase();
         return qk === "approval";
       }));
+    const jsonToolName = typeof (parsed.tool ?? parsed.tool_name ?? parsed.toolName) === "string"
+      ? String(parsed.tool ?? parsed.tool_name ?? parsed.toolName).trim()
+      : null;
     return {
       title: typeof candidate === "string" && candidate.trim() ? candidate.trim() : null,
       id: typeof id === "string" && id.trim() ? id.trim() : null,
       status: typeof status === "string" && status.trim() ? status.trim() : null,
+      toolName: jsonToolName || null,
       isApproval,
     };
   } catch {
@@ -221,30 +227,62 @@ export function detectTranscriptCard(rawText, options = {}) {
   const combined = [toolName, explicitEventType, text].filter(Boolean).join("\n");
 
   const jsonMeta = tryExtractTitleFromJson(text);
-  const hasQuestionTool = QUESTION_TOOL_RE.test(combined);
-  const questionIdMatch = QUESTION_ID_RE.exec(combined);
-  const hasApprovalTool = APPROVAL_TOOL_RE.test(combined);
-  const approvalIdMatch = APPROVAL_ID_RE.exec(combined);
-  const hasApprovalPhrase = APPROVAL_PHRASE_RE.test(combined);
-  const hasApprovalPayload = Boolean(jsonMeta?.isApproval) || APPROVAL_PAYLOAD_FIELD_RE.test(combined);
+  const hasExplicitToolName = Boolean(toolName) && (QUESTION_TOOL_RE.test(toolName) || APPROVAL_TOOL_RE.test(toolName));
+  const hasJsonToolName = Boolean(jsonMeta?.toolName) && (QUESTION_TOOL_RE.test(jsonMeta.toolName) || APPROVAL_TOOL_RE.test(jsonMeta.toolName));
+  const hasExplicitQuestionTool = Boolean(toolName) && QUESTION_TOOL_RE.test(toolName);
+  const hasExplicitApprovalTool = Boolean(toolName) && APPROVAL_TOOL_RE.test(toolName);
+  const hasToolPrefixLabel = TOOL_LABEL_PREFIX_RE.test(text);
+  const toolPrefixSegment = hasToolPrefixLabel ? text.split(/[·:–-]/)[0] : "";
+  const hasPrefixQuestionTool = Boolean(toolPrefixSegment) && QUESTION_TOOL_RE.test(toolPrefixSegment);
+  const hasPrefixApprovalTool = Boolean(toolPrefixSegment) && APPROVAL_TOOL_RE.test(toolPrefixSegment);
+  const hasExplicitEventType = Boolean(explicitEventType);
+  const hasStructuredJson = Boolean(jsonMeta?.id || jsonMeta?.isApproval || hasJsonToolName);
+  const isSteerOrPeerText = STEER_OR_PEER_PREFIX_RE.test(text);
 
-  // Require an explicit tool name, Momento question/approval ID, approval payload, or clear approval phrase.
-  if (!hasQuestionTool && !questionIdMatch && !hasApprovalTool && !approvalIdMatch && !hasApprovalPhrase && !hasApprovalPayload && !explicitId) {
+  // Never scrape ordinary steer / peer-agent messages unless backed by an explicit tool name or event type.
+  if (isSteerOrPeerText && !hasExplicitToolName && !hasExplicitEventType) {
     return null;
   }
 
-  // Classify Momento approvals as "approval" even when their ID starts with `moq-`.
+  const questionIdMatch = QUESTION_ID_RE.exec(combined);
+  const approvalIdMatch = APPROVAL_ID_RE.exec(combined);
+  const fieldIdMatch = REQUEST_ID_FIELD_RE.exec(combined);
+  const hasApprovalPayload = Boolean(jsonMeta?.isApproval) || (hasStructuredJson && APPROVAL_PAYLOAD_FIELD_RE.test(combined));
+  const hasAnyVerifiedId = Boolean(explicitId || jsonMeta?.id || questionIdMatch || approvalIdMatch || fieldIdMatch);
+
+  // Strict gate: NEVER fabricate a card from prose heuristics alone (e.g. prose mentioning
+  // `agent-resource-broker`, `approval requested`, `secret_request`, or `T3 Code`).
+  // Require a real tool name/prefix, explicit event type, structured JSON payload, or verified ID.
+  if (
+    !hasExplicitToolName
+    && !hasToolPrefixLabel
+    && !hasExplicitEventType
+    && !hasStructuredJson
+    && !explicitId
+    && !approvalIdMatch
+    && !fieldIdMatch
+    && !(questionIdMatch && APPROVAL_PAYLOAD_FIELD_RE.test(combined))
+  ) {
+    return null;
+  }
+
+  // Classify Momento approvals as "approval" even when their ID starts with `moq-`,
+  // without letting prose words inside a question title flip a question card into an approval.
+  const hasExplicitApprovalEvent = Boolean(
+    explicitEventType && /(?:approval|secret_request)/i.test(explicitEventType),
+  );
   const hasAnyApprovalSignal = hasApprovalPayload
-    || hasApprovalTool
+    || hasExplicitApprovalTool
+    || hasPrefixApprovalTool
     || Boolean(approvalIdMatch)
-    || hasApprovalPhrase
-    || APPROVED_EVENT_RE.test(combined)
-    || DECLINED_EVENT_RE.test(combined)
-    || EXPIRED_EVENT_RE.test(combined);
+    || hasExplicitApprovalEvent
+    || (hasAnyVerifiedId && !hasExplicitQuestionTool && !hasPrefixQuestionTool && (
+      DECISION_FIELD_RE.test(combined)
+      || (hasExplicitEventType && (APPROVED_EVENT_RE.test(combined) || DECLINED_EVENT_RE.test(combined) || EXPIRED_EVENT_RE.test(combined)))
+    ));
 
   const kind = hasAnyApprovalSignal ? "approval" : "question";
 
-  const fieldIdMatch = REQUEST_ID_FIELD_RE.exec(combined);
   const id = explicitId
     ?? jsonMeta?.id
     ?? (kind === "approval" ? (approvalIdMatch?.[1] ?? questionIdMatch?.[1]) : questionIdMatch?.[1])
@@ -508,12 +546,20 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
   button.appendChild(body);
   button.appendChild(badgeEl);
 
+  const isOpenable = kind !== "approval" || Boolean(card.id || card.entryKey);
+  button.setAttribute("data-t3-card-openable", isOpenable ? "true" : "false");
+
   const handleClick = (event) => {
     event?.stopPropagation?.();
     const resolvedChatKey = resolveCardChatKey(button, initialChatKey);
     const liveKind = button.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : kind;
     const liveId = normaliseKeyPart(button.getAttribute?.("data-t3-card-id")) ?? card.id ?? null;
     const liveEntryKey = normaliseKeyPart(button.getAttribute?.("data-t3-card-entry-key")) ?? card.entryKey ?? null;
+    // Never dispatch an approval open event without a real ID/entryKey, so clicking a
+    // stale or ID-less card can never fall back to an unrelated Questions list.
+    if (liveKind === "approval" && !liveId && !liveEntryKey) {
+      return;
+    }
     const payload = {
       kind: liveKind,
       id: liveId,
@@ -1139,13 +1185,34 @@ const CANDIDATE_SELECTOR = [
   "[data-tool-summary]",
   "[data-t3-system-event]",
   "[data-message-role='tool']",
-  "[data-message-role='assistant']",
-  "[data-timeline-row-id]",
   "button[aria-expanded]",
   "[role='button'][aria-expanded]",
   "summary",
   "pre",
 ].join(", ");
+
+function hasExplicitToolOrSystemAttrs(node) {
+  if (!node || typeof node.getAttribute !== "function") return false;
+  return (
+    node.getAttribute("data-tool-call") !== null
+    || node.getAttribute("data-tool-name") !== null
+    || node.getAttribute("data-tool-result") !== null
+    || node.getAttribute("data-tool-row") !== null
+    || node.getAttribute("data-tool-summary") !== null
+    || node.getAttribute("data-t3-system-event") !== null
+    || node.getAttribute("data-message-role") === "tool"
+  );
+}
+
+function isInsideProseOrSteerMessage(node) {
+  if (!node || typeof node.closest !== "function") return false;
+  return Boolean(
+    node.closest("[data-message-role='assistant']")
+    || node.closest("[data-message-role='user']")
+    || node.closest("[data-steer-row]")
+    || node.closest("[data-steer]"),
+  );
+}
 
 function shouldCollapseRawNode(node) {
   if (!node) return false;
@@ -1624,6 +1691,7 @@ function enrichExistingRowCard(cardEl, detected) {
   const existingId = cardEl.getAttribute?.("data-t3-card-id");
   if (!existingId && detected.id) {
     cardEl.setAttribute("data-t3-card-id", detected.id);
+    cardEl.setAttribute("data-t3-card-openable", "true");
     if (typeof cardEl.querySelector === "function" && !cardEl.querySelector(".t3-transcript-card-id")) {
       const bodyEl = cardEl.querySelector(".t3-transcript-card-body");
       const ownerDoc = cardEl.ownerDocument ?? globalThis.document;
@@ -1637,6 +1705,7 @@ function enrichExistingRowCard(cardEl, detected) {
   }
   if (!cardEl.getAttribute?.("data-t3-card-entry-key") && detected.entryKey) {
     cardEl.setAttribute("data-t3-card-entry-key", detected.entryKey);
+    cardEl.setAttribute("data-t3-card-openable", "true");
   }
   if (detected.title && typeof cardEl.querySelector === "function") {
     const titleEl = cardEl.querySelector(".t3-transcript-card-title");
@@ -1747,6 +1816,12 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
       continue;
     }
 
+    const hasExplicitAttrs = hasExplicitToolOrSystemAttrs(node);
+    // Never scrape ordinary assistant prose, user messages, or steer rows.
+    if (!hasExplicitAttrs && isInsideProseOrSteerMessage(node)) {
+      continue;
+    }
+
     const toolName = node.getAttribute?.("data-tool-name")
       ?? node.getAttribute?.("data-tool-title")
       ?? "";
@@ -1766,6 +1841,34 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
     const text = ariaLabel && !cleanText.includes(ariaLabel)
       ? `${ariaLabel}\n${cleanText}`.trim()
       : cleanText;
+
+    // For generic collapsible toggles or <summary> without explicit data-tool-* attrs,
+    // require a real tool-name prefix or structured React Fiber metadata — never match
+    // Steer toggles or prose sentences that happen to mention `agent-resource-broker`.
+    if (
+      !hasExplicitAttrs
+      && (nodeTag === "BUTTON" || node.getAttribute?.("role") === "button" || nodeTag === "SUMMARY")
+      && !TOOL_LABEL_PREFIX_RE.test(cleanText)
+      && !TOOL_LABEL_PREFIX_RE.test(ariaLabel)
+      && !fiberMeta.id
+      && !fiberMeta.isApproval
+    ) {
+      continue;
+    }
+
+    // For generic <pre> blocks without explicit data-tool-* attrs, require structured JSON
+    // payload with a real ID, approval metadata, or verified tool name so ordinary code
+    // blocks never trigger cards.
+    if (!hasExplicitAttrs && nodeTag === "PRE") {
+      const preJson = tryExtractTitleFromJson(cleanText);
+      const hasVerifiedPreTool = Boolean(
+        preJson?.toolName && (QUESTION_TOOL_RE.test(preJson.toolName) || APPROVAL_TOOL_RE.test(preJson.toolName)),
+      );
+      if (!preJson || (!preJson.id && !preJson.isApproval && !hasVerifiedPreTool)) {
+        continue;
+      }
+    }
+
     const nodeChatKey = resolveCardChatKey(node, chatKey);
 
     const detectedRaw = detectTranscriptCard(text, {

@@ -9186,6 +9186,65 @@ test("mo-ehbysv R3 #1: null-ID openPillItem opens list view for the requested ta
   host.cleanup();
 });
 
+test("mo-v9mt61: missing or ID-less approval openPillItem does NOT open unrelated Questions list when 0 approvals exist", () => {
+  const host = makeStatefulReact();
+  const unrelatedQuestion = {
+    id: "moq-unrelated-q",
+    status: "open",
+    title: "Railway · Senior Infrastructure Engineer",
+    chat_key: "hq0:thread-no-appr",
+    thread_key: "hq0:thread-no-appr",
+    prompts: [{ id: "p1", kind: "text", question: "Continue?" }],
+  };
+  const fakeClient = {
+    async listQuestions() { return [unrelatedQuestion]; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+  };
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey: "hq0:thread-no-appr", threadId: "thread-no-appr", environmentId: "hq0", scope: "thread" },
+      initialExpanded: false,
+      initialQuestions: [unrelatedQuestion],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return t;
+  };
+
+  let tree = render();
+  assert.equal(tree.props["data-expanded"], "false");
+
+  // 1. Missing/expired approval ID with 0 approvals -> must NOT open unrelated Questions list.
+  requestOpenPillItem({
+    kind: "approval",
+    id: "req_expired_missing",
+    entryKey: "host:req_expired_missing",
+    chatKey: "hq0:thread-no-appr",
+    title: "Expired approval",
+  });
+  tree = render();
+  assert.equal(tree.props["data-expanded"], "false", "missing/expired approval must not expand unrelated Questions list");
+
+  // 2. Null-ID approval with 0 approvals -> must NOT open unrelated Questions list.
+  requestOpenPillItem({
+    kind: "approval",
+    id: null,
+    entryKey: null,
+    chatKey: "hq0:thread-no-appr",
+    title: "Phantom approval",
+  });
+  tree = render();
+  assert.equal(tree.props["data-expanded"], "false", "ID-less approval must not expand unrelated Questions list");
+
+  host.cleanup();
+});
+
 test("mo-ehbysv R3 #4: sidebar jump preserves detail selection while pill data loads asynchronously", async () => {
   cancelTranscriptJump();
   let resolveQuestions;
