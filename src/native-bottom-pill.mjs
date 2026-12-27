@@ -5866,7 +5866,7 @@ export function NativeBottomPill({
           ? iResult.value.activeTreeIssueIds
           : (iResult.value.activeTreeIssueIds instanceof Set ? [...iResult.value.activeTreeIssueIds] : null))
         : currentFeedState.activeTreeIssueIds;
-      const loadedQuestionsHaveItems = qOk
+      const loadedQuestionsHaveItems = qOk && Array.isArray(filteredQuestions)
         && filterQuestionsByScope(filteredQuestions, {
           scope,
           projectKey: resolvedProjectKey,
@@ -6139,6 +6139,9 @@ export function NativeBottomPill({
               rawQuestionsRef.current = nextList;
               setRawQuestions(nextList);
             }
+            // Invalidate any in-flight refresh started before this SSE event so
+            // a stale response cannot drop the newly opened question.
+            lastSettledSeqRef.current = ++refreshSeqRef.current;
             syncQuestionOpenedToAttention(syntheticQuestion, nextList);
           } else if (mergedTarget.thread_key || mergedTarget.thread_link || mergedTarget.chat_key || mergedTarget.project) {
             syncQuestionOpenedToAttention(mergedTarget, rawQuestionsRef.current);
@@ -6425,10 +6428,10 @@ export function NativeBottomPill({
   const effectiveExpanded = isDegradedOnly ? false : expanded;
 
   useEffect(() => {
-    if ((isDegradedOnly || (!totalCount && questionsLoaded)) && expanded) {
+    if ((isDegradedOnly || (!totalCount && !isCurrentThreadActive && questionsLoaded)) && expanded) {
       setExpanded(false);
     }
-  }, [isDegradedOnly, expanded, totalCount, questionsLoaded]);
+  }, [isDegradedOnly, expanded, totalCount, isCurrentThreadActive, questionsLoaded]);
 
   // Never let incoming approvals or new questions steal focus/tab away from an
   // already-open popover tab or open question/approval detail (mo-58bvcr).

@@ -86,6 +86,19 @@ function makeFakeDoc() {
       dispatch(type, event = {}) {
         for (const fn of listeners.get(type) ?? []) fn(event);
       },
+      remove() {
+        if (!el.parentNode?.children) return;
+        const idx = el.parentNode.children.indexOf(el);
+        if (idx >= 0) el.parentNode.children.splice(idx, 1);
+        el.parentNode = null;
+      },
+      contains(target) {
+        if (target === el) return true;
+        return children.some((c) => c.contains?.(target));
+      },
+      click() {
+        el.dispatch("click", { preventDefault() {}, stopPropagation() {} });
+      },
       scrollIntoView(opts) {
         el._scrolledIntoView = opts;
       },
@@ -1681,4 +1694,58 @@ test("mo-io70lm: nested question payloads keep the complete ID, title and termin
   assert.equal(card.id, "moq-qa-region-1");
   assert.equal(card.title, "Which region?");
   assert.equal(card.status, "Answered");
+});
+
+test("mo-io70lm R1: reusing a DOM row for a different question updates identity and click target on the first pass", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  // 1. Non-button <pre> row enhanced for question 1.
+  const pre = doc.createElement("pre");
+  pre.setAttribute("data-tool-result", "true");
+  pre.setAttribute("data-tool-name", "ask_user_question");
+  pre.textContent = JSON.stringify({
+    question: { id: "moq-reuse-1", title: "First question?", status: "open" },
+  });
+  root.appendChild(pre);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  let cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-reuse-1");
+
+  // React reuses the exact same <pre> node for question 2.
+  pre.textContent = JSON.stringify({
+    question: { id: "moq-reuse-2", title: "Second question?", status: "open" },
+  });
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1, "old card host is retired and replaced on the first pass");
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-reuse-2");
+  cards[0].click();
+  assert.equal(opened.at(-1)?.id, "moq-reuse-2", "click opens the new question, never the previous one");
+
+  // 2. Button row keeps identical summary text while React changes its explicit ID attribute.
+  const btn = doc.createElement("button");
+  btn.setAttribute("data-tool-name", "ask_user_question");
+  btn.setAttribute("data-question-id", "moq-btn-1");
+  btn.textContent = "ask_user_question";
+  root.appendChild(btn);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  let btnCard = root.querySelectorAll("[data-t3-transcript-card]").find((el) => el.getAttribute("data-t3-card-id") === "moq-btn-1");
+  assert.ok(btnCard, "initial button card mounted for moq-btn-1");
+
+  btn.setAttribute("data-question-id", "moq-btn-2");
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  assert.equal(
+    root.querySelectorAll("[data-t3-transcript-card]").some((el) => el.getAttribute("data-t3-card-id") === "moq-btn-1"),
+    false,
+    "stale moq-btn-1 card must be retired immediately",
+  );
+  btnCard = root.querySelectorAll("[data-t3-transcript-card]").find((el) => el.getAttribute("data-t3-card-id") === "moq-btn-2");
+  assert.ok(btnCard, "new moq-btn-2 card mounted on the first pass");
+  btnCard.click();
+  assert.equal(opened.at(-1)?.id, "moq-btn-2", "click opens moq-btn-2, never moq-btn-1");
 });

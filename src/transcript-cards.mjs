@@ -1687,6 +1687,33 @@ function enrichExistingRowCard(cardEl, detected) {
 
 const cardSources = new WeakMap();
 
+function computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventType, fiberTitle) {
+  return JSON.stringify([
+    cleanText ?? "",
+    ariaLabel ?? "",
+    toolName ?? "",
+    explicitId ?? "",
+    eventType ?? "",
+    fiberTitle ?? "",
+  ]);
+}
+
+function getCardSourceKeyFromNode(node, root) {
+  const toolName = node.getAttribute?.("data-tool-name")
+    ?? node.getAttribute?.("data-tool-title")
+    ?? "";
+  const fiberMeta = extractReactFiberMetadata(node);
+  const explicitId = extractExplicitIdFromNodeAndAncestors(node, root)
+    ?? fiberMeta.id
+    ?? null;
+  const eventType = node.getAttribute?.("data-event-type")
+    ?? node.getAttribute?.("data-t3-system-event")
+    ?? (fiberMeta.isApproval ? "approval_request" : null);
+  const ariaLabel = node.getAttribute?.("aria-label") ?? "";
+  const cleanText = extractCleanNodeText(node);
+  return computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventType, fiberMeta.title);
+}
+
 /**
  * Scan a transcript container and attach compact interactive cards for detected
  * Momento questions and approval requests. Idempotent and safe to run repeatedly.
@@ -1696,12 +1723,12 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
   let enhancedCount = 0;
 
   // React reuses live tool rows. Retire the previous tool's card as soon as
-  // the source changes, including a transition to a non-interactive command.
+  // the source text or identity changes, including transitions to non-interactive rows.
   for (const host of root.querySelectorAll("[data-t3-card-host]")) {
     const source = cardSources.get(host);
     if (!source) continue;
-    const { node, text } = source;
-    if (root.contains(node) && extractCleanNodeText(node) === text) continue;
+    const { node, key } = source;
+    if (root.contains(node) && getCardSourceKeyFromNode(node, root) === key) continue;
     node.removeAttribute("data-t3-card-enhanced");
     host.remove();
   }
@@ -1868,8 +1895,11 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
     if (!cardEl) continue;
 
     const host = doc.createElement("div");
-    if (nodeTag === "BUTTON" && typeof root.contains === "function") {
-      cardSources.set(host, { node, text: extractCleanNodeText(node) });
+    if (typeof root.contains === "function") {
+      cardSources.set(host, {
+        node,
+        key: computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventType, fiberMeta.title),
+      });
     }
     host.className = "t3-transcript-card-host";
     host.setAttribute("data-t3-card-host", "true");

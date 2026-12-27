@@ -14194,3 +14194,153 @@ test("mo-58bvcr: collapsed pill stays collapsed when approval arrives (badge upd
 
   host.cleanup();
 });
+
+test("mo-io70lm R1: running tab stays expanded when only the current thread is active", async () => {
+  const host = makeStatefulReact();
+  const renderPill = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        listQuestions: async () => [],
+        listIssues: async () => [],
+        listWaitingIssues: async () => [],
+        listProjects: async () => [],
+        startLiveUpdates: () => () => {},
+      },
+      context: {
+        chatKey: "hq0:t-live-only",
+        threadId: "t-live-only",
+        environmentId: "hq0",
+        scope: "thread",
+        isThreadRunning: true,
+      },
+      initialExpanded: false,
+      initialTab: null,
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return tree;
+  };
+
+  let tree = renderPill();
+  // Let initial refresh resolve so questionsLoaded becomes true with totalCount === 0.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  tree = renderPill();
+
+  const ownTab = findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "own");
+  assert.ok(ownTab, "running tab is rendered when only the current thread is active");
+  ownTab.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = renderPill();
+  // Re-render to verify the auto-collapse effect does not close it.
+  tree = renderPill();
+
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-tasks-list"] === "own"),
+    "running panel must stay expanded when only the current thread is active",
+  );
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-current-thread"] === "true"),
+    "current thread live row is displayed inside expanded running tab",
+  );
+
+  host.cleanup();
+});
+
+test("mo-io70lm R1: older in-flight refresh resolving after question.opened SSE does not lose the new question", async () => {
+  const host = makeStatefulReact();
+  let capturedOnEvent = null;
+  const deferredResolvers = [];
+
+  const apiClient = {
+    listQuestions: () => new Promise((resolve) => {
+      deferredResolvers.push(resolve);
+    }),
+    listIssues: async () => [],
+    listWaitingIssues: async () => [],
+    listProjects: async () => [],
+    startLiveUpdates: ({ onEvent }) => {
+      capturedOnEvent = onEvent;
+      return () => {};
+    },
+  };
+
+  const renderPill = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient,
+      context: {
+        chatKey: "hq0:t-sse-race",
+        threadId: "t-sse-race",
+        environmentId: "hq0",
+        scope: "thread",
+      },
+      initialExpanded: false,
+      initialTab: null,
+      disableLiveUpdates: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  // 1. Initial mount kicks off stale in-flight refresh(es).
+  renderPill();
+  assert.ok(typeof capturedOnEvent === "function", "SSE listener registered");
+  const preEventCount = deferredResolvers.length;
+  assert.ok(preEventCount >= 1, "initial refresh is in flight");
+
+  // 2. SSE question.opened arrives while initial refresh is still in flight; triggers follow-up refresh.
+  capturedOnEvent({
+    kind: "question.opened",
+    after: {
+      question_id: "moq-sse-race-1",
+      title: "Race question?",
+      thread_key: "hq0:t-sse-race",
+    },
+  }, "evt-race-1", null);
+  let tree = renderPill();
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input"),
+    "new question tab appears immediately on question.opened SSE",
+  );
+  assert.ok(deferredResolvers.length > preEventCount, "follow-up refresh triggered by question.opened");
+
+  // 3. Stale in-flight refresh(es) resolve with [] AFTER question.opened arrived.
+  for (let i = 0; i < preEventCount; i += 1) {
+    deferredResolvers[i]([]);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  tree = renderPill();
+
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input"),
+    "stale Refresh A must NOT overwrite or drop the newly opened SSE question",
+  );
+
+  // 4. Newer follow-up refresh resolves with the authoritative question.
+  for (let i = preEventCount; i < deferredResolvers.length; i += 1) {
+    deferredResolvers[i]([
+      {
+        id: "moq-sse-race-1",
+        title: "Race question?",
+        status: "open",
+        thread_key: "hq0:t-sse-race",
+        prompts: [{ id: "p-1", prompt: "Answer?", type: "text" }],
+      },
+    ]);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  tree = renderPill();
+
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input"),
+    "authoritative Refresh B preserves the newly opened question",
+  );
+
+  host.cleanup();
+});
