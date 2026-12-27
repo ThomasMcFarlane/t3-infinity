@@ -1749,3 +1749,32 @@ test("mo-io70lm R1: reusing a DOM row for a different question updates identity 
   btnCard.click();
   assert.equal(opened.at(-1)?.id, "moq-btn-2", "click opens moq-btn-2, never moq-btn-1");
 });
+
+test("mo-io70lm R2: retiring a card on a reused row restores raw visibility for ordinary output", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 1. Raw <pre> row initially renders an interactive question payload and is collapsed.
+  const pre = doc.createElement("pre");
+  pre.setAttribute("data-tool-result", "true");
+  pre.setAttribute("data-tool-name", "ask_user_question");
+  pre.textContent = JSON.stringify({
+    question: { id: "moq-retire-vis-1", title: "Deploy now?", status: "open" },
+  });
+  root.appendChild(pre);
+
+  enhanceTranscriptContainer(root, { doc });
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 1);
+  assert.equal(pre.hidden, true, "raw JSON node is hidden while interactive card is mounted");
+  assert.equal(pre.getAttribute("data-t3-card-raw-hidden"), "true");
+
+  // 2. React reuses the exact same <pre> row for ordinary non-interactive tool output.
+  pre.setAttribute("data-tool-name", "read_file");
+  pre.textContent = "Ordinary file contents that must remain visible.";
+  enhanceTranscriptContainer(root, { doc });
+
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0, "interactive card host is retired");
+  assert.equal(pre.hidden, false, "reused row must not remain hidden after card retirement");
+  assert.equal(pre.getAttribute("data-t3-card-raw-hidden"), null, "data-t3-card-raw-hidden must be cleared");
+  assert.equal(pre.getAttribute("data-t3-card-enhanced"), null, "data-t3-card-enhanced must be cleared");
+});

@@ -1729,7 +1729,26 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
     if (!source) continue;
     const { node, key } = source;
     if (root.contains(node) && getCardSourceKeyFromNode(node, root) === key) continue;
-    node.removeAttribute("data-t3-card-enhanced");
+    const restoreRawNode = (target) => {
+      if (!target) return;
+      if (target.getAttribute?.("data-t3-card-raw-hidden") !== null) {
+        target.removeAttribute?.("data-t3-card-raw-hidden");
+        target.hidden = false;
+        target.removeAttribute?.("hidden");
+      }
+      target.removeAttribute?.("data-t3-card-enhanced");
+    };
+    restoreRawNode(node);
+    const rawToggle = host.querySelector?.("[data-t3-card-raw-toggle]");
+    if (rawToggle) {
+      const boundTargets = rawToggleTargets.get(rawToggle);
+      const targetList = boundTargets instanceof Set ? [...boundTargets] : (boundTargets ? [boundTargets] : []);
+      for (const targetNode of targetList) {
+        restoreRawNode(targetNode);
+      }
+      rawToggleTargets.delete(rawToggle);
+    }
+    cardSources.delete(host);
     host.remove();
   }
 
