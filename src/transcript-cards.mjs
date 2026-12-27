@@ -26,7 +26,9 @@ const MAX_TITLE_LENGTH = 110;
 const DEFAULT_JUMP_TTL_MS = 12_000;
 const DEFAULT_JUMP_TIMEOUT_MS = 8_000;
 const DEFAULT_HIGHLIGHT_DURATION_MS = 2_400;
+const DEFAULT_SCROLL_CLEARANCE_MARGIN_PX = 16;
 const SVG_NS = "http://www.w3.org/2000/svg";
+const activeScrollClearances = new WeakMap();
 
 const STATUS_MAP = Object.freeze({
   open: "Open",
@@ -734,8 +736,153 @@ export function findMatchingTranscriptCard(root, jumpTarget) {
   return anyOpen ?? cards[cards.length - 1] ?? null;
 }
 
-export function highlightAndScrollCard(el, { durationMs = DEFAULT_HIGHLIGHT_DURATION_MS, setTimeoutImpl = globalThis.setTimeout, clearTimeoutImpl = globalThis.clearTimeout } = {}) {
+function findScrollContainer(el) {
+  if (!el) return null;
+  const win = el.ownerDocument?.defaultView ?? globalThis.window ?? null;
+  let cur = el.parentNode ?? null;
+  while (cur) {
+    if (typeof cur.scrollTop === "number") {
+      const style = typeof win?.getComputedStyle === "function" ? win.getComputedStyle(cur) : null;
+      const overflowY = String(style?.overflowY ?? cur.style?.overflowY ?? "").toLowerCase();
+      const isScrollableOverflow = overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay";
+      const hasOverflow = typeof cur.scrollHeight === "number"
+        && typeof cur.clientHeight === "number"
+        && cur.scrollHeight > cur.clientHeight;
+      if (isScrollableOverflow || hasOverflow || cur.getAttribute?.("data-t3-scroll-container") !== null) {
+        return cur;
+      }
+    }
+    cur = cur.parentNode ?? null;
+  }
+  const doc = el.ownerDocument ?? globalThis.document ?? null;
+  return doc?.scrollingElement ?? doc?.documentElement ?? null;
+}
+
+function findBottomPillElement(el) {
+  if (!el) return null;
+  const pane = el.closest?.("[data-t3-split-chat]")
+    ?? el.closest?.("[data-pane-id]")
+    ?? el.closest?.("[data-split-pane]")
+    ?? null;
+  let ancestorRoot = el;
+  while (ancestorRoot?.parentNode) {
+    ancestorRoot = ancestorRoot.parentNode;
+  }
+  const searchRoots = [pane, el.ownerDocument ?? globalThis.document ?? null, ancestorRoot].filter(Boolean);
+  for (const searchRoot of searchRoots) {
+    if (typeof searchRoot.querySelector !== "function") continue;
+    const pill = searchRoot.querySelector("[data-t3-native-bottom-pill]")
+      ?? searchRoot.querySelector(".t3-native-bottom-pill");
+    if (pill) return pill;
+  }
+  return null;
+}
+
+export function highlightAndScrollCard(el, {
+  durationMs = DEFAULT_HIGHLIGHT_DURATION_MS,
+  marginPx = DEFAULT_SCROLL_CLEARANCE_MARGIN_PX,
+  scrollContainer = null,
+  pillEl = null,
+  setTimeoutImpl = globalThis.setTimeout,
+  clearTimeoutImpl = globalThis.clearTimeout,
+  requestAnimationFrameImpl = globalThis.requestAnimationFrame,
+  cancelAnimationFrameImpl = globalThis.cancelAnimationFrame,
+} = {}) {
   if (!el) return () => {};
+
+  const container = scrollContainer ?? findScrollContainer(el);
+  const pill = pillEl ?? findBottomPillElement(el);
+  let clearanceAcquired = false;
+  let rafId = null;
+
+  const acquireClearance = (requiredPaddingBottom) => {
+    if (!container || !container.style || requiredPaddingBottom <= 0) return;
+    let state = activeScrollClearances.get(container);
+    if (!state) {
+      state = {
+        count: 0,
+        originalPaddingBottom: container.style.paddingBottom ?? "",
+      };
+      activeScrollClearances.set(container, state);
+    }
+    if (!clearanceAcquired) {
+      state.count += 1;
+      clearanceAcquired = true;
+    }
+    const win = el.ownerDocument?.defaultView ?? globalThis.window ?? null;
+    const computedPad = typeof win?.getComputedStyle === "function"
+      ? Number.parseFloat(win.getComputedStyle(container)?.paddingBottom) || 0
+      : Number.parseFloat(container.style.paddingBottom) || 0;
+    const nextPad = Math.max(computedPad, Math.ceil(requiredPaddingBottom));
+    container.style.paddingBottom = `${nextPad}px`;
+    container.setAttribute?.("data-t3-highlight-clearance", String(nextPad));
+  };
+
+  const releaseClearance = () => {
+    if (!clearanceAcquired || !container) return;
+    clearanceAcquired = false;
+    const state = activeScrollClearances.get(container);
+    if (!state) return;
+    state.count = Math.max(0, state.count - 1);
+    if (state.count === 0) {
+      activeScrollClearances.delete(container);
+      if (container.style) {
+        container.style.paddingBottom = state.originalPaddingBottom;
+      }
+      container.removeAttribute?.("data-t3-highlight-clearance");
+    }
+  };
+
+  const computeObscuredBottom = () => {
+    if (!pill || typeof pill.getBoundingClientRect !== "function") return 0;
+    const pRect = pill.getBoundingClientRect();
+    if (!pRect || !(pRect.height > 0)) return 0;
+    const cRect = typeof container?.getBoundingClientRect === "function"
+      ? container.getBoundingClientRect()
+      : null;
+    if (cRect) {
+      return Math.max(0, cRect.bottom - pRect.top);
+    }
+    return pRect.height;
+  };
+
+  const ensureCardAbovePill = () => {
+    if (!container) return;
+    const obscuredBottom = computeObscuredBottom();
+    if (obscuredBottom > 0) {
+      acquireClearance(obscuredBottom + marginPx);
+    }
+    if (typeof el.getBoundingClientRect !== "function" || typeof container.scrollTop !== "number") return;
+    const pRect = typeof pill?.getBoundingClientRect === "function" ? pill.getBoundingClientRect() : null;
+    if (!pRect || !(pRect.height > 0)) return;
+    const cRect = typeof container.getBoundingClientRect === "function"
+      ? container.getBoundingClientRect()
+      : null;
+    const cardRect = el.getBoundingClientRect();
+    const safeBottom = (cRect ? Math.min(cRect.bottom, pRect.top) : pRect.top) - marginPx;
+    if (cardRect.bottom > safeBottom) {
+      const delta = cardRect.bottom - safeBottom;
+      const maxTop = typeof container.scrollHeight === "number" && typeof container.clientHeight === "number"
+        ? Math.max(0, container.scrollHeight - container.clientHeight)
+        : container.scrollTop + delta;
+      const minTopEdge = (cRect ? cRect.top : 0) + marginPx;
+      const availableHeight = safeBottom - minTopEdge;
+      const appliedDelta = availableHeight > 0 && cardRect.height <= availableHeight
+        ? delta
+        : Math.min(delta, Math.max(0, cardRect.top - minTopEdge));
+      if (appliedDelta > 0) {
+        container.scrollTop = Math.min(maxTop, container.scrollTop + appliedDelta);
+      }
+    }
+  };
+
+  // Apply bottom scroll clearance BEFORE scrollIntoView so the scroll container's
+  // maxScrollTop can lift even the final transcript card completely above the pill.
+  const initialObscured = computeObscuredBottom();
+  if (initialObscured > 0) {
+    acquireClearance(initialObscured + marginPx);
+  }
+
   try {
     if (typeof el.scrollIntoView === "function") {
       // Align near the top (`block: "start"`) so the expanded bottom pill cannot obscure
@@ -745,20 +892,40 @@ export function highlightAndScrollCard(el, { durationMs = DEFAULT_HIGHLIGHT_DURA
   } catch {
     // Ignore scrollIntoView errors in headless/stub DOMs.
   }
+
+  ensureCardAbovePill();
+
+  if (typeof requestAnimationFrameImpl === "function") {
+    rafId = requestAnimationFrameImpl(() => {
+      rafId = null;
+      ensureCardAbovePill();
+    });
+  }
+
   el.setAttribute?.("data-t3-card-highlighted", "true");
   el.classList?.add?.("t3-transcript-card--highlight");
+  let cleaned = false;
+  const cleanupHighlight = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (rafId !== null && typeof cancelAnimationFrameImpl === "function") {
+      cancelAnimationFrameImpl(rafId);
+      rafId = null;
+    }
+    releaseClearance();
+    el.removeAttribute?.("data-t3-card-highlighted");
+    el.classList?.remove?.("t3-transcript-card--highlight");
+  };
   const timer = typeof setTimeoutImpl === "function"
     ? setTimeoutImpl(() => {
-      el.removeAttribute?.("data-t3-card-highlighted");
-      el.classList?.remove?.("t3-transcript-card--highlight");
+      cleanupHighlight();
     }, durationMs)
     : null;
   return () => {
     if (timer !== null && typeof clearTimeoutImpl === "function") {
       clearTimeoutImpl(timer);
     }
-    el.removeAttribute?.("data-t3-card-highlighted");
-    el.classList?.remove?.("t3-transcript-card--highlight");
+    cleanupHighlight();
   };
 }
 
@@ -880,34 +1047,49 @@ function shouldCollapseRawNode(node) {
 
 const rawToggleTargets = new WeakMap();
 
-function bindRawJsonTarget(rawToggle, node) {
+function getConnectedRawTargets(rawToggle, root = null) {
+  const existing = rawToggleTargets.get(rawToggle);
+  if (!existing) return [];
+  const list = existing instanceof Set ? [...existing] : [existing];
+  const connected = list.filter((target) => isNodeConnected(target, root));
+  if (existing instanceof Set && connected.length !== existing.size) {
+    rawToggleTargets.set(rawToggle, new Set(connected));
+  }
+  return connected;
+}
+
+function bindRawJsonTarget(rawToggle, node, root = null) {
   const isExpanded = rawToggle.getAttribute?.("aria-expanded") === "true";
   node.setAttribute?.("data-t3-card-raw-hidden", isExpanded ? "false" : "true");
   node.hidden = !isExpanded;
-  rawToggleTargets.set(rawToggle, node);
+  const connected = getConnectedRawTargets(rawToggle, root);
+  const nextSet = new Set(connected);
+  nextSet.add(node);
+  rawToggleTargets.set(rawToggle, nextSet);
 }
 
-function attachRawJsonToggle(doc, host, node) {
+function attachRawJsonToggle(doc, host, node, root = null) {
   const rawToggle = doc.createElement("button");
   rawToggle.type = "button";
   rawToggle.className = "t3-transcript-card-raw-toggle";
   rawToggle.setAttribute("data-t3-card-raw-toggle", "true");
   rawToggle.setAttribute("aria-expanded", "false");
   rawToggle.textContent = "Show raw JSON";
-  bindRawJsonTarget(rawToggle, node);
+  bindRawJsonTarget(rawToggle, node, root);
   const onToggleRaw = (event) => {
     event?.stopPropagation?.();
-    const targetNode = rawToggleTargets.get(rawToggle) ?? node;
-    if (!targetNode) return;
-    const isHidden = targetNode.getAttribute?.("data-t3-card-raw-hidden") !== "false";
+    const targets = getConnectedRawTargets(rawToggle);
+    const liveTargets = targets.length > 0 ? targets : (node ? [node] : []);
+    if (liveTargets.length === 0) return;
+    const isHidden = rawToggle.getAttribute?.("aria-expanded") !== "true";
+    for (const targetNode of liveTargets) {
+      targetNode.setAttribute?.("data-t3-card-raw-hidden", isHidden ? "false" : "true");
+      targetNode.hidden = !isHidden;
+    }
     if (isHidden) {
-      targetNode.setAttribute?.("data-t3-card-raw-hidden", "false");
-      targetNode.hidden = false;
       rawToggle.setAttribute("aria-expanded", "true");
       rawToggle.textContent = "Hide raw JSON";
     } else {
-      targetNode.setAttribute?.("data-t3-card-raw-hidden", "true");
-      targetNode.hidden = true;
       rawToggle.setAttribute("aria-expanded", "false");
       rawToggle.textContent = "Show raw JSON";
     }
@@ -927,11 +1109,13 @@ function isNodeConnected(node, root = null) {
   if (root && typeof root.contains === "function") {
     return root.contains(node);
   }
+  if (!root) {
+    return Boolean(node.parentNode);
+  }
   let cur = node;
   while (cur) {
-    if (root && cur === root) return true;
-    if (!cur.parentNode) return false;
-    cur = cur.parentNode;
+    if (cur === root) return true;
+    cur = cur.parentNode ?? null;
   }
   return false;
 }
@@ -945,6 +1129,226 @@ function normaliseMatchTitle(value) {
     .toLowerCase();
 }
 
+const FIBER_SKIP_KEYS = new Set([
+  "_owner",
+  "_store",
+  "stateNode",
+  "return",
+  "child",
+  "sibling",
+  "alternate",
+  "ref",
+  "style",
+  "className",
+  "classList",
+  "ownerDocument",
+  "parentNode",
+  "childNodes",
+  "children",
+]);
+
+const FIBER_PRIORITY_KEYS = [
+  "item",
+  "entry",
+  "workEntry",
+  "tool",
+  "toolCall",
+  "toolResult",
+  "call",
+  "result",
+  "output",
+  "input",
+  "args",
+  "arguments",
+  "payload",
+  "detail",
+  "data",
+  "metadata",
+  "meta",
+  "raw",
+  "content",
+  "text",
+  "question",
+  "approval",
+];
+
+function inspectFiberValue(val, depth, seen, out) {
+  if (val == null || depth > 5) return;
+  if (typeof val === "string") {
+    if (val.length === 0 || val.length > 20_000) return;
+    if (val.includes("{")) {
+      const jsonMeta = tryExtractTitleFromJson(val);
+      if (jsonMeta) {
+        if (!out.id && jsonMeta.id) out.id = jsonMeta.id;
+        if (jsonMeta.isApproval) out.isApproval = true;
+        if (!out.status && jsonMeta.status) out.status = jsonMeta.status;
+      }
+    }
+    if (!out.id) {
+      const qm = QUESTION_ID_RE.exec(val);
+      const am = APPROVAL_ID_RE.exec(val);
+      const fm = REQUEST_ID_FIELD_RE.exec(val);
+      out.id = am?.[1] ?? qm?.[1] ?? fm?.[1] ?? null;
+    }
+    return;
+  }
+  if (typeof val !== "object") return;
+  if (seen.has(val)) return;
+  if (val.nodeType || typeof val.getAttribute === "function" || val === globalThis.window || val === globalThis.document) {
+    return;
+  }
+  seen.add(val);
+
+  if (Array.isArray(val)) {
+    // Only descend into single-element arrays; multi-item arrays in parent fibers
+    // belong to grouped tool lists and must never leak a sibling tool's ID.
+    if (val.length === 1) {
+      inspectFiberValue(val[0], depth + 1, seen, out);
+    }
+    return;
+  }
+
+  const directId = normaliseKeyPart(
+    val.question_id
+    ?? val.questionId
+    ?? val.approval_id
+    ?? val.approvalId
+    ?? val.request_id
+    ?? val.requestId,
+  );
+  if (!out.id && directId) {
+    out.id = directId;
+  } else if (!out.id && typeof val.id === "string") {
+    const trimmedId = val.id.trim();
+    if (QUESTION_ID_RE.test(trimmedId) || APPROVAL_ID_RE.test(trimmedId)) {
+      out.id = trimmedId;
+    }
+  }
+
+  const rawKind = String(
+    val.kind
+    ?? val.type
+    ?? val.category
+    ?? val.request_kind
+    ?? val.requestKind
+    ?? "",
+  ).trim().toLowerCase();
+  if (
+    rawKind === "approval"
+    || rawKind === "secret_request"
+    || rawKind === "approval_request"
+    || val.is_approval === true
+    || val.isApproval === true
+    || (val.approval != null && typeof val.approval === "object")
+    || val.approval_spec != null
+    || val.approvalSpec != null
+  ) {
+    out.isApproval = true;
+  }
+
+  if (!out.status) {
+    const st = normaliseKeyPart(val.decision ?? val.status ?? val.state);
+    if (st) out.status = st;
+  }
+
+  if (out.id && out.status) return;
+
+  const visitedKeys = new Set();
+  for (const key of FIBER_PRIORITY_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(val, key)) {
+      visitedKeys.add(key);
+      inspectFiberValue(val[key], depth + 1, seen, out);
+      if (out.id && out.status) return;
+    }
+  }
+
+  let scanned = 0;
+  for (const key of Object.keys(val)) {
+    if (visitedKeys.has(key) || FIBER_SKIP_KEYS.has(key) || key.startsWith("__react")) continue;
+    scanned += 1;
+    if (scanned > 24) break;
+    const childVal = val[key];
+    if (typeof childVal === "function") continue;
+    inspectFiberValue(childVal, depth + 1, seen, out);
+    if (out.id && out.status) return;
+  }
+}
+
+function isGroupedListProps(props) {
+  if (!props || typeof props !== "object") return false;
+  for (const key of ["entries", "items", "tools", "toolCalls", "rows", "workEntries"]) {
+    if (Array.isArray(props[key]) && props[key].length > 1) return true;
+  }
+  return false;
+}
+
+function extractReactFiberMetadata(node) {
+  const out = { id: null, isApproval: false, status: null };
+  if (!node || typeof node !== "object") return out;
+  const seen = new WeakSet();
+  const ownKeys = Object.keys(node);
+
+  for (const key of ownKeys) {
+    if (/^__reactProps(?:\$|$)/.test(key)) {
+      inspectFiberValue(node[key], 0, seen, out);
+    }
+  }
+  if (out.id) return out;
+
+  for (const key of ownKeys) {
+    if (/^__react(?:Fiber|InternalInstance)(?:\$|$)/.test(key)) {
+      let fiber = node[key];
+      let hops = 0;
+      while (fiber && typeof fiber === "object" && hops < 12 && !out.id) {
+        const props = fiber.memoizedProps;
+        if (isGroupedListProps(props)) break;
+        if (props && typeof props === "object") {
+          inspectFiberValue(props, 0, seen, out);
+        }
+        if (!out.id && fiber.pendingProps && fiber.pendingProps !== props && !isGroupedListProps(fiber.pendingProps)) {
+          inspectFiberValue(fiber.pendingProps, 0, seen, out);
+        }
+        fiber = fiber.return ?? null;
+        hops += 1;
+      }
+    }
+  }
+  return out;
+}
+
+function extractExplicitIdFromNodeAndAncestors(node, root = null) {
+  let cur = node;
+  let depth = 0;
+  while (cur && cur !== root && depth < 4) {
+    const direct = normaliseKeyPart(
+      cur.getAttribute?.("data-question-id")
+      ?? cur.getAttribute?.("data-approval-id")
+      ?? cur.getAttribute?.("data-request-id")
+      ?? cur.getAttribute?.("data-card-id"),
+    );
+    if (direct) return direct;
+    for (const genericAttr of ["data-item-id", "data-tool-call-id", "data-id"]) {
+      const val = normaliseKeyPart(cur.getAttribute?.(genericAttr));
+      if (val && (QUESTION_ID_RE.test(val) || APPROVAL_ID_RE.test(val))) {
+        return val;
+      }
+    }
+    if (cur.getAttribute?.("data-timeline-row-id") !== null) break;
+    // Never walk up into a parent container that holds multiple sibling tool toggles.
+    const nextParent = cur.parentNode ?? null;
+    if (!nextParent || nextParent === root) break;
+    if (typeof nextParent.querySelectorAll === "function") {
+      const toggles = [...nextParent.querySelectorAll("button[aria-expanded], [role='button'][aria-expanded]")].filter(
+        (btn) => !btn.closest?.("[data-t3-card-host]"),
+      );
+      if (toggles.length > 1) break;
+    }
+    cur = nextParent;
+    depth += 1;
+  }
+  return null;
+}
+
 function resolveCardIdentityFromLiveState(card, liveState) {
   if (!card || !liveState || typeof liveState !== "object" || card.id) return card;
   const targetTitle = normaliseMatchTitle(card.title);
@@ -953,25 +1357,30 @@ function resolveCardIdentityFromLiveState(card, liveState) {
   }
   const matches = [];
   const { regularQuestions = [], momentoApprovals = [], hostApprovals = [] } = liveState;
-  if (Array.isArray(regularQuestions)) {
-    for (const q of regularQuestions) {
-      if (q?.id && normaliseMatchTitle(q.title) === targetTitle) {
-        matches.push({ kind: "question", id: q.id, entryKey: null });
+  // Strictly filter title fallback lookups by card.kind so a question never cross-matches
+  // an unrelated approval sharing the same title (and vice versa).
+  if (card.kind === "question") {
+    if (Array.isArray(regularQuestions)) {
+      for (const q of regularQuestions) {
+        if (q?.id && normaliseMatchTitle(q.title) === targetTitle) {
+          matches.push({ kind: "question", id: q.id, entryKey: null });
+        }
       }
     }
-  }
-  if (Array.isArray(momentoApprovals)) {
-    for (const q of momentoApprovals) {
-      if (q?.id && normaliseMatchTitle(q.title) === targetTitle) {
-        matches.push({ kind: "approval", id: q.id, entryKey: `momento:${q.id}` });
+  } else if (card.kind === "approval") {
+    if (Array.isArray(momentoApprovals)) {
+      for (const q of momentoApprovals) {
+        if (q?.id && normaliseMatchTitle(q.title) === targetTitle) {
+          matches.push({ kind: "approval", id: q.id, entryKey: `momento:${q.id}` });
+        }
       }
     }
-  }
-  if (Array.isArray(hostApprovals)) {
-    for (const h of hostApprovals) {
-      const hTitle = h?.title ?? h?.summary ?? h?.reason ?? "";
-      if (h?.requestId && normaliseMatchTitle(hTitle) === targetTitle) {
-        matches.push({ kind: "approval", id: h.requestId, entryKey: `host:${h.requestId}` });
+    if (Array.isArray(hostApprovals)) {
+      for (const h of hostApprovals) {
+        const hTitle = h?.title ?? h?.summary ?? h?.reason ?? "";
+        if (h?.requestId && normaliseMatchTitle(hTitle) === targetTitle) {
+          matches.push({ kind: "approval", id: h.requestId, entryKey: `host:${h.requestId}` });
+        }
       }
     }
   }
@@ -979,15 +1388,31 @@ function resolveCardIdentityFromLiveState(card, liveState) {
   const exact = matches[0];
   return {
     ...card,
-    kind: exact.kind,
+    kind: card.kind,
     id: exact.id,
     entryKey: exact.entryKey,
   };
 }
 
+function isToolToggleElement(el) {
+  if (!el || typeof el.getAttribute !== "function") return false;
+  if (el.closest?.("[data-t3-card-host]")) return false;
+  const tag = String(el.tagName ?? "").toUpperCase();
+  return (tag === "BUTTON" || el.getAttribute("role") === "button") && el.getAttribute("aria-expanded") !== null;
+}
+
+function hasEnhancedAncestor(node, root = null) {
+  let cur = node?.parentNode ?? null;
+  while (cur && cur !== root) {
+    if (cur.getAttribute?.("data-t3-card-enhanced") === "true") return true;
+    cur = cur.parentNode ?? null;
+  }
+  return false;
+}
+
 function findMatchingExistingCardHostForRawNode(node, detected, root = null) {
   if (!shouldCollapseRawNode(node) || !node) return null;
-  const hostMatches = (host) => {
+  const hostMatches = (host, { allowAdditionalRawNode = false } = {}) => {
     if (!host || typeof host.querySelector !== "function") return false;
     const card = host.querySelector("[data-t3-transcript-card]");
     if (!card) return false;
@@ -995,36 +1420,74 @@ function findMatchingExistingCardHostForRawNode(node, detected, root = null) {
     if (existingKind !== detected.kind) return false;
     const existingId = normaliseKeyPart(card.getAttribute?.("data-t3-card-id"));
     if (existingId && detected.id && existingId !== detected.id) return false;
-    // Never steal a host whose raw JSON toggle is still bound to a different live mounted node.
-    const existingToggle = host.querySelector("[data-t3-card-raw-toggle]");
-    if (existingToggle) {
-      const boundTarget = rawToggleTargets.get(existingToggle);
-      if (boundTarget && boundTarget !== node && isNodeConnected(boundTarget, root)) {
-        return false;
+    // Never steal a host whose raw JSON toggle is already bound to a different tool item's
+    // live mounted node, unless we have confirmed this raw node belongs to the same tool item
+    // (e.g. an input <pre> and output <pre> inside the same expanded tool block).
+    if (!allowAdditionalRawNode) {
+      const existingToggle = host.querySelector("[data-t3-card-raw-toggle]");
+      if (existingToggle) {
+        const connectedTargets = getConnectedRawTargets(existingToggle, root);
+        if (connectedTargets.some((t) => t !== node)) {
+          return false;
+        }
       }
     }
     return true;
   };
 
-  // 1. Walk backwards from `node` inside its immediate parent to match the closest preceding
-  // card host for this tool item (never jumping across to a sibling tool's card host).
-  const parent = node.parentNode;
-  if (parent) {
+  const enclosingRow = node.closest?.("[data-timeline-row-id]") ?? null;
+
+  // 1. Walk up from `node` through its local tool item wrappers (stopping at `enclosingRow`
+  // or `root`), scanning preceding siblings at each level to locate the card host belonging
+  // to THIS tool item — even when the expanded <pre> is wrapped in a body/panel container
+  // or when the tool item renders both an input <pre> and an output <pre>.
+  let cur = node;
+  let depth = 0;
+  while (cur && cur !== root && depth < 6) {
+    const parent = cur.parentNode;
+    if (!parent) break;
     const childList = [...(parent.children ?? parent.childNodes ?? [])];
-    const idx = childList.indexOf(node);
-    const startIdx = idx > 0 ? idx - 1 : childList.length - 1;
-    for (let i = startIdx; i >= 0; i -= 1) {
-      const sibling = childList[i];
-      if (!sibling || sibling === node) continue;
-      if (sibling.getAttribute?.("data-t3-card-host") === "true") {
-        return hostMatches(sibling) ? sibling : null;
+    const idx = childList.indexOf(cur);
+    if (idx > 0) {
+      let togglesCrossed = 0;
+      for (let i = idx - 1; i >= 0; i -= 1) {
+        const sibling = childList[i];
+        if (!sibling || sibling === cur) continue;
+        if (sibling.getAttribute?.("data-t3-card-host") === "true") {
+          return hostMatches(sibling, { allowAdditionalRawNode: true }) ? sibling : null;
+        }
+        if (typeof sibling.querySelectorAll === "function") {
+          const nestedHosts = [...sibling.querySelectorAll("[data-t3-card-host]")];
+          if (nestedHosts.length === 1) {
+            return hostMatches(nestedHosts[0], { allowAdditionalRawNode: true }) ? nestedHosts[0] : null;
+          }
+          if (nestedHosts.length > 1) {
+            return null;
+          }
+        }
+        if (isToolToggleElement(sibling)) {
+          togglesCrossed += 1;
+          // Crossing a second toggle button means we stepped past this tool's own button
+          // into a preceding sibling tool's territory.
+          if (togglesCrossed > 1) break;
+        }
       }
     }
+    if (parent === enclosingRow) break;
+    // Once `parent` already encloses this tool's own toggle button, `parent` is the
+    // boundary of this tool item — never walk above it into sibling tool items.
+    if (
+      typeof parent.querySelectorAll === "function"
+      && [...parent.querySelectorAll("button[aria-expanded], [role='button'][aria-expanded]")].some((btn) => !btn.closest?.("[data-t3-card-host]"))
+    ) {
+      break;
+    }
+    cur = parent;
+    depth += 1;
   }
 
   // 2. Fallback to the enclosing timeline row ONLY when it represents a single tool item
   // (i.e. at most one card host and no multiple sibling tool items / toggle buttons).
-  const enclosingRow = node.closest?.("[data-timeline-row-id]") ?? null;
   if (!enclosingRow || typeof enclosingRow.querySelectorAll !== "function") return null;
   const rowHosts = [...enclosingRow.querySelectorAll("[data-t3-card-host]")];
   if (rowHosts.length !== 1) return null;
@@ -1033,7 +1496,7 @@ function findMatchingExistingCardHostForRawNode(node, detected, root = null) {
   );
   if (rowToggleButtons.length > 1) return null;
   const candidateHost = rowHosts[0];
-  return hostMatches(candidateHost) ? candidateHost : null;
+  return hostMatches(candidateHost, { allowAdditionalRawNode: true }) ? candidateHost : null;
 }
 
 function enrichExistingRowCard(cardEl, detected) {
@@ -1079,14 +1542,25 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
   if (!root || !doc || typeof root.querySelectorAll !== "function") return 0;
   let enhancedCount = 0;
 
-  // Refresh status badges on already-rendered cards.
+  // Refresh status badges (and backfill exact IDs from liveState when uniquely matched by kind)
+  // on already-rendered cards.
   const existingCards = [...root.querySelectorAll("[data-t3-transcript-card]")];
   const cardsById = new Map();
   for (const cardEl of existingCards) {
     const kind = cardEl.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : "question";
-    const id = cardEl.getAttribute?.("data-t3-card-id") || null;
-    const entryKey = cardEl.getAttribute?.("data-t3-card-entry-key") || null;
+    let id = cardEl.getAttribute?.("data-t3-card-id") || null;
+    let entryKey = cardEl.getAttribute?.("data-t3-card-entry-key") || null;
     const currentStatus = cardEl.getAttribute?.("data-t3-card-status") || "Open";
+    if (!id && liveState) {
+      const titleText = cardEl.querySelector?.(".t3-transcript-card-title")?.textContent ?? "";
+      const rawTitle = titleText.replace(/^(?:Momento question|Approval requested)\s*:\s*/i, "").trim();
+      const resolved = resolveCardIdentityFromLiveState({ kind, id: null, entryKey: null, title: rawTitle, status: currentStatus }, liveState);
+      if (resolved.id) {
+        id = resolved.id;
+        entryKey = resolved.entryKey ?? entryKey;
+        enrichExistingRowCard(cardEl, resolved);
+      }
+    }
     if (id) {
       if (!cardsById.has(id)) cardsById.set(id, []);
       cardsById.get(id).push(cardEl);
@@ -1100,6 +1574,7 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
   const candidates = root.querySelectorAll(CANDIDATE_SELECTOR);
   for (const node of candidates) {
     if (!node || node.getAttribute?.("data-t3-card-enhanced") === "true") continue;
+    if (hasEnhancedAncestor(node, root)) continue;
     if (
       node.closest?.("[data-t3-transcript-card]")
       || node.closest?.("[data-t3-card-host]")
@@ -1114,6 +1589,24 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
     if (
       (nodeTag === "BUTTON" || node.getAttribute?.("role") === "button")
       && node.closest?.("[data-t3-system-event]")
+    ) {
+      continue;
+    }
+    // If a tool wrapper (e.g. `[data-tool-row]`, `[data-tool-call]`) already contains
+    // a specific collapsible toggle or raw JSON node, let the inner node handle mounting
+    // so we never mount a duplicate card for both the wrapper and its inner <pre>/toggle.
+    if (
+      (
+        node.getAttribute?.("data-tool-row") !== null
+        || node.getAttribute?.("data-tool-call") !== null
+        || node.getAttribute?.("data-tool-result") !== null
+        || node.getAttribute?.("data-tool-name") !== null
+        || node.getAttribute?.("data-tool-summary") !== null
+      )
+      && nodeTag !== "PRE"
+      && nodeTag !== "BUTTON"
+      && node.getAttribute?.("role") !== "button"
+      && node.querySelector?.("pre, button[aria-expanded], [role='button'][aria-expanded]")
     ) {
       continue;
     }
@@ -1137,17 +1630,17 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
     const toolName = node.getAttribute?.("data-tool-name")
       ?? node.getAttribute?.("data-tool-title")
       ?? "";
-    const explicitId = node.getAttribute?.("data-question-id")
-      ?? node.getAttribute?.("data-approval-id")
-      ?? node.getAttribute?.("data-request-id")
-      ?? node.getAttribute?.("data-card-id")
+    const fiberMeta = extractReactFiberMetadata(node);
+    const explicitId = extractExplicitIdFromNodeAndAncestors(node, root)
+      ?? fiberMeta.id
       ?? null;
     const explicitStatus = node.getAttribute?.("data-decision")
       ?? node.getAttribute?.("data-status")
+      ?? fiberMeta.status
       ?? null;
     const eventType = node.getAttribute?.("data-event-type")
       ?? node.getAttribute?.("data-t3-system-event")
-      ?? null;
+      ?? (fiberMeta.isApproval ? "approval_request" : null);
     const ariaLabel = node.getAttribute?.("aria-label") ?? "";
     const cleanText = extractCleanNodeText(node);
     const text = ariaLabel && !cleanText.includes(ariaLabel)
@@ -1196,9 +1689,9 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
       }
       const existingToggle = existingRowHost.querySelector?.("[data-t3-card-raw-toggle]") ?? null;
       if (!existingToggle) {
-        attachRawJsonToggle(doc, existingRowHost, node);
+        attachRawJsonToggle(doc, existingRowHost, node, root);
       } else {
-        bindRawJsonTarget(existingToggle, node);
+        bindRawJsonTarget(existingToggle, node, root);
       }
       node.setAttribute?.("data-t3-card-enhanced", "true");
       enhancedCount += 1;
@@ -1218,7 +1711,7 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
 
     // Hide full raw JSON / tool payload by default with an explicit expandable toggle.
     if (shouldCollapseRawNode(node)) {
-      attachRawJsonToggle(doc, host, node);
+      attachRawJsonToggle(doc, host, node, root);
     }
 
     // If the candidate lives inside a collapsed <details>, mount the card host before

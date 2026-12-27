@@ -1097,3 +1097,319 @@ test("mo-ehbysv R3 #1: collapsed card resolves exact ID from liveState when titl
   assert.equal(card.getAttribute("data-t3-card-id"), "moq-exact-42");
   assert.equal(card.getAttribute("data-t3-transcript-card"), "question");
 });
+
+test("mo-ehbysv R4 #1: collapsed question row extracts real ID from React Fiber and never cross-matches an unrelated approval by title", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 1. Collapsed native question row with real question_id in React Fiber props.
+  const rowFiber = doc.createElement("div");
+  rowFiber.setAttribute("data-timeline-row-id", "row-fiber-q");
+  const fiberBtn = doc.createElement("button");
+  fiberBtn.setAttribute("aria-expanded", "false");
+  fiberBtn.textContent = "momento__ask_user_question · Approve deploy window";
+  fiberBtn.__reactFiber$test = {
+    memoizedProps: {
+      toolCall: {
+        name: "momento__ask_user_question",
+        output: JSON.stringify({ question_id: "moq-fiber-901", title: "Approve deploy window", status: "open" }),
+      },
+    },
+    return: null,
+  };
+  rowFiber.appendChild(fiberBtn);
+  root.appendChild(rowFiber);
+
+  // 2. Collapsed native question row sharing an exact title with an approval in liveState,
+  //    while regularQuestions ALSO has a matching question -> must resolve question ID, never approval!
+  const rowSharedBoth = doc.createElement("div");
+  rowSharedBoth.setAttribute("data-timeline-row-id", "row-shared-both");
+  const sharedBothBtn = doc.createElement("button");
+  sharedBothBtn.setAttribute("aria-expanded", "false");
+  sharedBothBtn.textContent = "momento__ask_user_question · Production cutover";
+  rowSharedBoth.appendChild(sharedBothBtn);
+  root.appendChild(rowSharedBoth);
+
+  // 3. Collapsed native question row sharing an exact title ONLY with an unrelated approval
+  //    (no matching question in regularQuestions) -> must keep kind="question" and NEVER open the approval!
+  const rowSharedApprovalOnly = doc.createElement("div");
+  rowSharedApprovalOnly.setAttribute("data-timeline-row-id", "row-shared-appr-only");
+  const sharedApprOnlyBtn = doc.createElement("button");
+  sharedApprOnlyBtn.setAttribute("aria-expanded", "false");
+  sharedApprOnlyBtn.textContent = "momento__ask_user_question · Rotate signing key";
+  rowSharedApprovalOnly.appendChild(sharedApprOnlyBtn);
+  root.appendChild(rowSharedApprovalOnly);
+
+  // 4. Collapsed native approval row sharing a title ONLY with a regular question -> never cross-matches question!
+  const rowApprSharedQOnly = doc.createElement("div");
+  rowApprSharedQOnly.setAttribute("data-timeline-row-id", "row-appr-shared-q");
+  const apprSharedQBtn = doc.createElement("button");
+  apprSharedQBtn.setAttribute("aria-expanded", "false");
+  apprSharedQBtn.textContent = "secret_request · Choose environment";
+  rowApprSharedQOnly.appendChild(apprSharedQBtn);
+  root.appendChild(rowApprSharedQOnly);
+
+  const opened = [];
+  enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r4-id",
+    onOpenItem: (payload) => opened.push(payload),
+    liveState: {
+      regularQuestions: [
+        { id: "moq-q-cutover", title: "Production cutover", status: "open" },
+        { id: "moq-q-env", title: "Choose environment", status: "open" },
+      ],
+      momentoApprovals: [
+        { id: "moq-appr-cutover", title: "Production cutover", status: "open" },
+        { id: "moq-appr-rotate", title: "Rotate signing key", status: "open" },
+      ],
+      hostApprovals: [
+        { requestId: "req_rotate_99", title: "Rotate signing key", status: "open" },
+      ],
+    },
+  });
+
+  const card1 = rowFiber.querySelector("[data-t3-transcript-card]");
+  assert.ok(card1);
+  assert.equal(card1.getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(card1.getAttribute("data-t3-card-id"), "moq-fiber-901");
+  card1.dispatch("click");
+  assert.equal(opened[0].kind, "question");
+  assert.equal(opened[0].id, "moq-fiber-901");
+
+  const card2 = rowSharedBoth.querySelector("[data-t3-transcript-card]");
+  assert.ok(card2);
+  assert.equal(card2.getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(card2.getAttribute("data-t3-card-id"), "moq-q-cutover");
+  card2.dispatch("click");
+  assert.equal(opened[1].kind, "question");
+  assert.equal(opened[1].id, "moq-q-cutover");
+
+  const card3 = rowSharedApprovalOnly.querySelector("[data-t3-transcript-card]");
+  assert.ok(card3);
+  assert.equal(card3.getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(card3.getAttribute("data-t3-card-id"), null);
+  card3.dispatch("click");
+  assert.equal(opened[2].kind, "question");
+  assert.equal(opened[2].id, null, "must never adopt unrelated approval ID");
+
+  const card4 = rowApprSharedQOnly.querySelector("[data-t3-transcript-card]");
+  assert.ok(card4);
+  assert.equal(card4.getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(card4.getAttribute("data-t3-card-id"), null, "approval must never cross-match regular question ID");
+});
+
+test("mo-ehbysv R4 #7: final transcript card at bottom of mobile scroll container gets bottom clearance strictly above expanded pill", () => {
+  const doc = makeFakeDoc();
+  const pane = doc.createElement("div");
+  pane.setAttribute("data-t3-split-chat", "hq0:thr-mobile");
+
+  // Simulate a 360x640 mobile scroll container already scrolled to its bottom (maxScrollTop = 560).
+  const scrollContainer = doc.createElement("div");
+  scrollContainer.setAttribute("data-t3-scroll-container", "true");
+  scrollContainer.style = { overflowY: "auto", paddingBottom: "" };
+  const baseContentHeight = 1200;
+  const viewportHeight = 640;
+  scrollContainer.clientHeight = viewportHeight;
+  scrollContainer.scrollTop = baseContentHeight - viewportHeight; // 560 (at bottom)
+  Object.defineProperty(scrollContainer, "scrollHeight", {
+    get() {
+      const pad = Number.parseFloat(scrollContainer.style.paddingBottom) || 0;
+      return baseContentHeight + pad;
+    },
+  });
+  scrollContainer.getBoundingClientRect = () => ({
+    top: 0,
+    bottom: viewportHeight,
+    left: 0,
+    right: 360,
+    width: 360,
+    height: viewportHeight,
+  });
+
+  // Final card sits at the very bottom of the transcript content (y = 1144..1200).
+  const finalCard = buildTranscriptCardElement(doc, {
+    kind: "question",
+    id: "moq-bottom-1",
+    title: "Final mobile question",
+    status: "Open",
+  });
+  finalCard.getBoundingClientRect = () => {
+    const top = 1144 - scrollContainer.scrollTop;
+    const bottom = 1200 - scrollContainer.scrollTop;
+    return { top, bottom, left: 12, right: 348, width: 336, height: 56 };
+  };
+  scrollContainer.appendChild(finalCard);
+  pane.appendChild(scrollContainer);
+
+  // Expanded NativeBottomPill overlays the bottom 300px of the 640px mobile viewport (top = 340..640).
+  const pill = doc.createElement("div");
+  pill.setAttribute("data-t3-native-bottom-pill", "true");
+  pill.className = "t3-native-bottom-pill is-expanded";
+  pill.getBoundingClientRect = () => ({
+    top: 340,
+    bottom: 640,
+    left: 0,
+    right: 360,
+    width: 360,
+    height: 300,
+  });
+  pane.appendChild(pill);
+
+  // Before highlight: finalCard bottom (640) is obscured behind pill (top 340).
+  assert.ok(finalCard.getBoundingClientRect().bottom > pill.getBoundingClientRect().top);
+
+  let timerCb = null;
+  const stopHighlight = highlightAndScrollCard(finalCard, {
+    durationMs: 2400,
+    setTimeoutImpl: (fn) => {
+      timerCb = fn;
+      return 77;
+    },
+    clearTimeoutImpl: () => {},
+    requestAnimationFrameImpl: null,
+  });
+
+  const cardRectAfter = finalCard.getBoundingClientRect();
+  const pillRect = pill.getBoundingClientRect();
+  assert.ok(
+    Number.parseFloat(scrollContainer.style.paddingBottom) >= 316,
+    `expected bottom clearance >= 316px, got ${scrollContainer.style.paddingBottom}`,
+  );
+  assert.ok(
+    cardRectAfter.bottom <= pillRect.top,
+    `final card bottom (${cardRectAfter.bottom}) must sit strictly above pill top (${pillRect.top})`,
+  );
+  assert.ok(
+    cardRectAfter.top >= scrollContainer.getBoundingClientRect().top,
+    `final card top (${cardRectAfter.top}) must remain inside scroll container viewport`,
+  );
+
+  // Cleanup restores original paddingBottom and removes temporary clearance attribute.
+  assert.equal(typeof timerCb, "function");
+  timerCb();
+  assert.equal(scrollContainer.style.paddingBottom, "");
+  assert.equal(scrollContainer.getAttribute("data-t3-highlight-clearance"), null);
+  stopHighlight();
+});
+
+test("mo-ehbysv R4 #2: two expanded grouped tools with nested body wrappers and multiple pre nodes render strictly 2 cards (never 4)", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // Case A: grouped timeline row with per-tool header/body wrappers and input+output <pre> nodes.
+  const timelineRow = doc.createElement("div");
+  timelineRow.setAttribute("data-timeline-row-id", "row-r4-grouped");
+
+  const makeWrappedTool = (idx, title, id) => {
+    const item = doc.createElement("div");
+    item.setAttribute("data-tool-item", String(idx));
+    const header = doc.createElement("div");
+    header.className = "tool-header";
+    const btn = doc.createElement("button");
+    btn.setAttribute("aria-expanded", "false");
+    btn.textContent = `momento__ask_user_question · ${title}`;
+    header.appendChild(btn);
+    item.appendChild(header);
+    return { item, header, btn, id, title };
+  };
+
+  const t1 = makeWrappedTool(1, "Alpha deployment choice", "moq-r4-alpha");
+  const t2 = makeWrappedTool(2, "Beta rollback policy", "moq-r4-beta");
+  timelineRow.appendChild(t1.item);
+  timelineRow.appendChild(t2.item);
+  root.appendChild(timelineRow);
+
+  // Initial scan mounts 2 collapsed cards.
+  enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r4-grouped" });
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 2);
+
+  // Expand both tools: each mounts a nested `.tool-body` containing BOTH input and output <pre> blocks.
+  for (const t of [t1, t2]) {
+    t.btn.setAttribute("aria-expanded", "true");
+    const body = doc.createElement("div");
+    body.className = "tool-body";
+    const inputPre = doc.createElement("pre");
+    inputPre.textContent = JSON.stringify({
+      tool: "momento__ask_user_question",
+      title: t.title,
+      prompts: [{ question: t.title }],
+    });
+    const outputPre = doc.createElement("pre");
+    outputPre.textContent = JSON.stringify({
+      question_id: t.id,
+      title: t.title,
+      status: "open",
+    });
+    body.appendChild(inputPre);
+    body.appendChild(outputPre);
+    t.item.appendChild(body);
+    t.inputPre = inputPre;
+    t.outputPre = outputPre;
+  }
+
+  enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r4-grouped" });
+
+  const cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 2, "2 expanded grouped tools must render strictly 2 cards, never 4");
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-r4-alpha");
+  assert.match(cards[0].querySelector(".t3-transcript-card-title").textContent, /Alpha deployment choice/);
+  assert.equal(cards[1].getAttribute("data-t3-card-id"), "moq-r4-beta");
+  assert.match(cards[1].querySelector(".t3-transcript-card-title").textContent, /Beta rollback policy/);
+
+  // Both input and output <pre> nodes start hidden, and each tool's raw toggle operates independently.
+  assert.equal(t1.inputPre.hidden, true);
+  assert.equal(t1.outputPre.hidden, true);
+  assert.equal(t2.inputPre.hidden, true);
+  assert.equal(t2.outputPre.hidden, true);
+
+  const toggle1 = t1.item.querySelector("[data-t3-card-raw-toggle]");
+  const toggle2 = t2.item.querySelector("[data-t3-card-raw-toggle]");
+  assert.ok(toggle1);
+  assert.ok(toggle2);
+  assert.notEqual(toggle1, toggle2);
+
+  toggle2.dispatch("click");
+  assert.equal(t2.inputPre.hidden, false);
+  assert.equal(t2.outputPre.hidden, false);
+  assert.equal(t1.inputPre.hidden, true);
+  assert.equal(t1.outputPre.hidden, true);
+
+  toggle1.dispatch("click");
+  assert.equal(t1.inputPre.hidden, false);
+  assert.equal(t1.outputPre.hidden, false);
+
+  // Case B: two expanded grouped tools inside a flat timelineRow (no per-tool wrapper div)
+  // AND two expanded tools wrapped in [data-tool-row] with inner toggle + <pre>.
+  const flatRoot = doc.createElement("div");
+  const flatRow = doc.createElement("div");
+  flatRow.setAttribute("data-timeline-row-id", "row-r4-flat");
+
+  const flatBtn1 = doc.createElement("button");
+  flatBtn1.setAttribute("aria-expanded", "true");
+  flatBtn1.textContent = "momento__ask_user_question · Flat one";
+  const flatBody1 = doc.createElement("div");
+  const flatPre1 = doc.createElement("pre");
+  flatPre1.textContent = JSON.stringify({ question_id: "moq-flat-1", title: "Flat one", status: "open" });
+  flatBody1.appendChild(flatPre1);
+
+  const flatBtn2 = doc.createElement("button");
+  flatBtn2.setAttribute("aria-expanded", "true");
+  flatBtn2.textContent = "momento__ask_user_question · Flat two";
+  const flatBody2 = doc.createElement("div");
+  const flatPre2 = doc.createElement("pre");
+  flatPre2.textContent = JSON.stringify({ question_id: "moq-flat-2", title: "Flat two", status: "open" });
+  flatBody2.appendChild(flatPre2);
+
+  flatRow.appendChild(flatBtn1);
+  flatRow.appendChild(flatBody1);
+  flatRow.appendChild(flatBtn2);
+  flatRow.appendChild(flatBody2);
+  flatRoot.appendChild(flatRow);
+
+  enhanceTranscriptContainer(flatRoot, { doc, chatKey: "hq0:thr-r4-flat" });
+  const flatCards = flatRoot.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(flatCards.length, 2, "two flat expanded grouped tools must render strictly 2 cards, never 4");
+  assert.equal(flatCards[0].getAttribute("data-t3-card-id"), "moq-flat-1");
+  assert.equal(flatCards[1].getAttribute("data-t3-card-id"), "moq-flat-2");
+});
