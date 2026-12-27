@@ -5084,3 +5084,207 @@ test("mo-8dwwz6 R12: partial refresh returning 1 live approval while sibling que
 
   host.cleanup();
 });
+
+test("mo-8dwwz6 R13 #1: cancelling bare or scoped approval via SSE retains sibling survivor on both pill and sidebar", async () => {
+  clearSharedMomentoApiClients();
+  const host = makeStatefulReact();
+  const attentionStore = createWidgetAttentionStore({
+    resolveThreadId: (id) => (id === "parent-r13-cancel" ? "hq0:parent-r13-cancel" : null),
+  });
+
+  const bareApproval = {
+    id: "q-r13-bare",
+    title: "Bare approval",
+    project: null,
+    status: "open",
+    thread_key: "parent-r13-cancel",
+    approval: {
+      action: "host_ssh",
+      title: "Bare approval",
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+    },
+  };
+  const scopedApproval = {
+    id: "q-r13-scoped",
+    title: "Scoped approval",
+    project: null,
+    status: "open",
+    thread_key: "hq0:parent-r13-cancel",
+    approval: {
+      action: "host_ssh",
+      title: "Scoped approval",
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+    },
+  };
+
+  attentionStore.applyMessage("momento-dock", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: buildQuestionAttentionItems([bareApproval, scopedApproval]),
+  });
+  assert.equal(attentionStore.getSnapshot()[0].count, 2);
+
+  let eventCb = null;
+  const fakeClient = {
+    async listIssues() { return []; },
+    async listQuestionsForThread() {
+      // Simulate truncated/incomplete follow-up refresh so SSE removal is what drives sidebar state.
+      const res = [scopedApproval];
+      Object.defineProperty(res, "__fetchMeta", {
+        value: Object.freeze({ complete: false, globalComplete: false, directComplete: false, truncated: true, completedProjects: new Set(), completedThreadKeys: new Set(), failedCount: 0 }),
+        enumerable: false,
+        configurable: true,
+      });
+      return res;
+    },
+    startLiveUpdates({ onEvent }) {
+      eventCb = onEvent;
+      return () => {};
+    },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      attentionStore,
+      context: {
+        chatKey: "hq0:parent-r13-cancel",
+        threadId: "parent-r13-cancel",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [bareApproval, scopedApproval],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  render();
+  // Cancel bare approval via SSE: scoped survivor must remain on BOTH pill and sidebar (1/1).
+  eventCb?.({ type: "question.cancelled", question_id: "q-r13-bare" });
+  const tAfterCancel = render();
+  assert.ok(findOne(tAfterCancel, (n) => n.props?.["aria-label"] === "1 needs approval"), "pill retains scoped survivor");
+  assert.equal(attentionStore.getSnapshot().length, 1, "sidebar must NOT wipe target entry on bare cancel");
+  assert.equal(attentionStore.getSnapshot()[0].count, 1, "sidebar retains scoped survivor count 1");
+  assert.equal(attentionStore.getSnapshot()[0].approvalId, "q-r13-scoped");
+
+  // Re-open bare approval via SSE: both pill and sidebar must return to 2/2.
+  eventCb?.({ type: "question.opened", question: bareApproval });
+  const tAfterReopen = render();
+  assert.ok(findOne(tAfterReopen, (n) => n.props?.["aria-label"] === "2 needs approval"), "pill returns to 2");
+  assert.equal(attentionStore.getSnapshot().length, 1);
+  assert.equal(attentionStore.getSnapshot()[0].count, 2, "sidebar returns to 2 with both members");
+
+  host.cleanup();
+});
+
+test("mo-8dwwz6 R13 #2: expiring bare approval while scoped approval survives keeps pill and sidebar at 1/1", async () => {
+  clearSharedMomentoApiClients();
+  const host = makeStatefulReact();
+  const attentionStore = createWidgetAttentionStore({
+    resolveThreadId: (id) => (id === "parent-r13-exp" ? "hq0:parent-r13-exp" : null),
+  });
+
+  const expiredBareApproval = {
+    id: "q-r13-exp-bare",
+    title: "Expired bare approval",
+    project: null,
+    status: "open",
+    thread_key: "parent-r13-exp",
+    approval: {
+      action: "host_ssh",
+      title: "Expired bare approval",
+      expires_at: new Date(Date.now() - 5_000).toISOString(),
+    },
+  };
+  const liveScopedApproval = {
+    id: "q-r13-exp-scoped",
+    title: "Live scoped approval",
+    project: null,
+    status: "open",
+    thread_key: "hq0:parent-r13-exp",
+    approval: {
+      action: "host_ssh",
+      title: "Live scoped approval",
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+    },
+  };
+
+  attentionStore.applyMessage("momento-dock", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        threadId: "parent-r13-exp",
+        project: null,
+        approvalId: "q-r13-exp-bare",
+        itemId: "q-r13-exp-bare",
+        itemKind: "approval",
+        state: "needs_approval",
+        count: 1,
+      },
+      {
+        chatKey: "hq0:parent-r13-exp",
+        project: null,
+        approvalId: "q-r13-exp-scoped",
+        itemId: "q-r13-exp-scoped",
+        itemKind: "approval",
+        state: "needs_approval",
+        count: 1,
+      },
+    ],
+  });
+  assert.equal(attentionStore.getSnapshot()[0].count, 2);
+
+  const fakeClient = {
+    async listIssues() { return []; },
+    async listQuestionsForThread() { return [expiredBareApproval, liveScopedApproval]; },
+    startLiveUpdates() { return () => {}; },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      attentionStore,
+      context: {
+        chatKey: "hq0:parent-r13-exp",
+        threadId: "parent-r13-exp",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [expiredBareApproval, liveScopedApproval],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const tree = render();
+  assert.ok(findOne(tree, (n) => n.props?.["aria-label"] === "1 needs approval"), "pill shows 1 surviving scoped approval");
+  assert.equal(attentionStore.getSnapshot().length, 1, "sidebar must NOT wipe target entry on bare expiry");
+  assert.equal(attentionStore.getSnapshot()[0].count, 1, "sidebar retains surviving scoped approval count 1");
+  assert.equal(attentionStore.getSnapshot()[0].approvalId, "q-r13-exp-scoped");
+
+  host.cleanup();
+});

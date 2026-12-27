@@ -5950,30 +5950,104 @@ export function NativeBottomPill({
     }
   }, [effectiveAttentionStore, resolveThreadId, chatKey, widgetId]);
 
+  const resolveCanonicalAttentionTarget = useCallback((fields) => {
+    if (!fields) return null;
+    const resolver = typeof resolveThreadId === "function"
+      ? resolveThreadId
+      : (typeof effectiveAttentionStore?.getResolveThreadId === "function"
+        ? effectiveAttentionStore.getResolveThreadId()
+        : null);
+    let resolvedChatKey = fields.chatKey ?? null;
+    if (!resolvedChatKey && fields.threadKey) {
+      const parsedTk = parseScopedThreadId(fields.threadKey);
+      if (parsedTk?.envId && parsedTk?.threadId) {
+        resolvedChatKey = `${parsedTk.envId}:${parsedTk.threadId}`;
+      } else if (fields.environmentId) {
+        resolvedChatKey = `${fields.environmentId}:${fields.threadKey}`;
+      } else {
+        if (typeof resolver === "function") {
+          try {
+            const r = resolver(fields.threadKey);
+            if (typeof r === "string" && r.trim()) resolvedChatKey = r.trim();
+          } catch {
+            // ignore resolver errors
+          }
+        }
+        if (
+          !resolvedChatKey
+          && typeof threadId === "string" && threadId.trim() && fields.threadKey === threadId.trim()
+          && typeof chatKey === "string" && chatKey.trim()
+        ) {
+          resolvedChatKey = chatKey.trim();
+        }
+      }
+    }
+    if (!resolvedChatKey && fields.href) {
+      const parsedHref = parseScopedThreadId(fields.href);
+      if (parsedHref?.envId && parsedHref?.threadId) {
+        resolvedChatKey = `${parsedHref.envId}:${parsedHref.threadId}`;
+      } else if (parsedHref?.threadId) {
+        if (typeof resolver === "function") {
+          try {
+            const r = resolver(parsedHref.threadId);
+            if (typeof r === "string" && r.trim()) resolvedChatKey = r.trim();
+          } catch {
+            // ignore resolver errors
+          }
+        }
+        if (
+          !resolvedChatKey
+          && typeof threadId === "string" && threadId.trim() && parsedHref.threadId === threadId.trim()
+          && typeof chatKey === "string" && chatKey.trim()
+        ) {
+          resolvedChatKey = chatKey.trim();
+        }
+      }
+    }
+    if (resolvedChatKey) {
+      const projectSuffix = fields.project ? `|project:${fields.project.toLowerCase()}` : "";
+      return {
+        key: `chat:${resolvedChatKey}${projectSuffix}`,
+        baseTarget: {
+          chatKey: resolvedChatKey,
+          ...(fields.project ? { project: fields.project } : { project: null, exactProject: true }),
+        },
+      };
+    }
+    const fallbackKey = questionAttentionGroupKey(fields);
+    if (!fallbackKey) return null;
+    return {
+      key: fallbackKey,
+      baseTarget: {
+        ...fields,
+        ...(!fields.project ? { project: null, exactProject: true } : {}),
+      },
+    };
+  }, [resolveThreadId, effectiveAttentionStore, threadId, chatKey]);
+
   const syncQuestionRemovalToAttention = useCallback((removedQuestion, remainingQuestions) => {
     const targetFields = resolveQuestionAttentionTargetFields(removedQuestion);
-    const targetKey = questionAttentionGroupKey(targetFields);
-    if (!targetKey) return;
+    const canonical = resolveCanonicalAttentionTarget(targetFields);
+    if (!canonical) return;
     const nowMsVal = Date.now();
     const remainingForTarget = (Array.isArray(remainingQuestions) ? remainingQuestions : EMPTY_LIST).filter((q) => {
       if (!q || (q.status && q.status !== "open")) return false;
       if (isApprovalQuestion(q) && isApprovalExpired(q, nowMsVal)) return false;
       const fields = resolveQuestionAttentionTargetFields(q);
-      return questionAttentionGroupKey(fields) === targetKey;
+      return resolveCanonicalAttentionTarget(fields)?.key === canonical.key;
     });
     if (remainingForTarget.length > 0) {
-      const built = buildQuestionAttentionItems(remainingForTarget, nowMsVal);
-      if (built.length > 0) {
-        publishAttentionPatch([built[0]]);
+      const rebuilt = buildQuestionAttentionItemForTarget(remainingForTarget, canonical.baseTarget, nowMsVal);
+      if (rebuilt) {
+        publishAttentionPatch([rebuilt]);
         return;
       }
     }
     publishAttentionPatch([{
-      ...targetFields,
-      ...(!targetFields.project ? { project: null, exactProject: true } : {}),
+      ...canonical.baseTarget,
       state: "none",
     }]);
-  }, [publishAttentionPatch]);
+  }, [publishAttentionPatch, resolveCanonicalAttentionTarget]);
 
   const syncQuestionOpenedToAttention = useCallback((openedQuestion, currentQuestions) => {
     const nowMsVal = Date.now();
@@ -5982,22 +6056,22 @@ export function NativeBottomPill({
       return;
     }
     const targetFields = resolveQuestionAttentionTargetFields(openedQuestion);
-    const targetKey = questionAttentionGroupKey(targetFields);
-    if (!targetKey) return;
+    const canonical = resolveCanonicalAttentionTarget(targetFields);
+    if (!canonical) return;
     const matching = (Array.isArray(currentQuestions) ? currentQuestions : EMPTY_LIST).filter((q) => {
       if (!q || (q.status && q.status !== "open")) return false;
       if (isApprovalQuestion(q) && isApprovalExpired(q, nowMsVal)) return false;
       const fields = resolveQuestionAttentionTargetFields(q);
-      return questionAttentionGroupKey(fields) === targetKey;
+      return resolveCanonicalAttentionTarget(fields)?.key === canonical.key;
     });
     const combined = openedQuestion?.id && matching.some((q) => q?.id === openedQuestion.id)
       ? matching
       : [openedQuestion, ...matching];
-    const built = buildQuestionAttentionItems(combined, nowMsVal);
-    if (built.length > 0) {
-      publishAttentionPatch([built[0]]);
+    const rebuilt = buildQuestionAttentionItemForTarget(combined, canonical.baseTarget, nowMsVal);
+    if (rebuilt) {
+      publishAttentionPatch([rebuilt]);
     }
-  }, [publishAttentionPatch, syncQuestionRemovalToAttention]);
+  }, [publishAttentionPatch, resolveCanonicalAttentionTarget, syncQuestionRemovalToAttention]);
 
   const subscribeApprovals = useCallback(
     (listener) => (hostApprovalsStore?.subscribeApprovals ? hostApprovalsStore.subscribeApprovals(listener) : () => {}),
