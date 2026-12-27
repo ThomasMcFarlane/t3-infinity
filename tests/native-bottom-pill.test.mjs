@@ -5,20 +5,28 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  MAX_MEDIA_DATA_URI_BYTES,
+  MAX_PROMPT_MEDIA_ITEMS,
+  MAX_QUESTION_MEDIA_ITEMS,
   buildApprovalAnswerBody,
-  buildPromptDraftPayload,
   buildStructuredAnswers,
+  collectAuthorizedMediaEntries,
+  collectAuthorizedMediaUrls,
   computeTaskDurationMs,
   createMomentoApiClient,
   filterIssuesByScope,
   filterQuestionsByScope,
   hydrateDraftsFromQuestion,
+  isAllowedAttachmentMimeType,
   isApprovalQuestion,
+  isMomentoAttachmentUrl,
   isMomentoBottomPillWidget,
   parseSseChunk,
   partitionScopedIssues,
   publishHostQuestionSync,
   resolveApprovalOptions,
+  sanitizeAspectRatio,
+  sanitizeMediaUrl,
   subscribeHostQuestionSync,
   validateMomentoOrigin,
   validateQuestionDrafts,
@@ -4025,6 +4033,764 @@ test("NativeBottomPill voice stop works against real createVoiceDockStore and pr
 
   host.cleanup();
   rejectHost.cleanup();
+});
+
+test("inline media URL validation enforces Momento attachment and raster data URI rules (mo-uecpqq)", () => {
+  const origin = "https://momento.example";
+  const relAtt = "/api/v1/projects/org/repo/attachments/att-123";
+  const absAtt = `${origin}/api/v1/projects/org/repo/attachments/att-123`;
+  const crossAtt = "https://evil.example/api/v1/projects/org/repo/attachments/att-123";
+  const smallPng = "data:image/png;base64,iVBORw0KGgo=";
+  const svgUri = "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=";
+  const htmlUri = "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==";
+  const oversizedB64 = `data:image/png;base64,${"A".repeat(Math.ceil((MAX_MEDIA_DATA_URI_BYTES + 16) * 4 / 3))}`;
+
+  assert.equal(isMomentoAttachmentUrl(relAtt, origin), true);
+  assert.equal(isMomentoAttachmentUrl(absAtt, origin), true);
+  assert.equal(isMomentoAttachmentUrl(crossAtt, origin), false);
+  assert.equal(isMomentoAttachmentUrl("/api/v1/other", origin), false);
+
+  assert.equal(sanitizeMediaUrl(relAtt, { allowedOrigin: origin, allowDataImage: true }), relAtt);
+  assert.equal(sanitizeMediaUrl(absAtt, { allowedOrigin: origin, allowDataImage: false }), absAtt);
+  assert.equal(sanitizeMediaUrl(smallPng, { allowedOrigin: origin, allowDataImage: true }), smallPng);
+  assert.equal(sanitizeMediaUrl(smallPng, { allowedOrigin: origin, allowDataImage: false }), null);
+
+  assert.equal(sanitizeMediaUrl(svgUri, { allowedOrigin: origin, allowDataImage: true }), null);
+  assert.equal(sanitizeMediaUrl(htmlUri, { allowedOrigin: origin, allowDataImage: true }), null);
+  assert.equal(sanitizeMediaUrl(oversizedB64, { allowedOrigin: origin, allowDataImage: true }), null);
+  assert.equal(sanitizeMediaUrl("javascript:alert(1)", { allowedOrigin: origin, allowDataImage: true }), null);
+  assert.equal(sanitizeMediaUrl("vbscript:msgbox(1)", { allowedOrigin: origin, allowDataImage: true }), null);
+  assert.equal(sanitizeMediaUrl(crossAtt, { allowedOrigin: origin, allowDataImage: true }), null);
+
+  assert.equal(sanitizeAspectRatio("16/9"), "16 / 9");
+  assert.equal(sanitizeAspectRatio("4 / 3"), "4 / 3");
+  assert.equal(sanitizeAspectRatio("1/1"), "1 / 1");
+  assert.equal(sanitizeAspectRatio("32/32"), "32 / 32");
+  assert.equal(sanitizeAspectRatio("0/9"), null);
+  assert.equal(sanitizeAspectRatio("33/9"), null);
+  assert.equal(sanitizeAspectRatio("16/33"), null);
+  assert.equal(sanitizeAspectRatio("16.5/9"), null);
+  assert.equal(sanitizeAspectRatio("16/9.2"), null);
+  assert.equal(sanitizeAspectRatio("16/9; color:red"), null);
+});
+
+test("attachment URL validator rejects path traversal, encoded separators, and query/hash (mo-uecpqq)", () => {
+  const origin = "https://momento.example";
+  const badRelative = [
+    "/api/v1/projects/../../attachments/x",
+    "/api/v1/projects/o/r/attachments/%2e%2e",
+    "/api/v1/projects/o/r/attachments/%2E%2E",
+    "/api/v1/projects/o/r/attachments/a%2fb",
+    "/api/v1/projects/o/r/attachments/a%2Fb",
+    "/api/v1/projects/o/r/attachments/a%5cb",
+    "/api/v1/projects/o/r/attachments/a%5Cb",
+    "/api/v1/projects/o/r/attachments/..",
+    "/api/v1/projects/o/r/attachments/.",
+    "/api/v1/projects/o/r/attachments/att-1?foo=bar",
+    "/api/v1/projects/o/r/attachments/att-1#frag",
+  ];
+  for (const bad of badRelative) {
+    assert.equal(isMomentoAttachmentUrl(bad, origin), false, `expected reject for ${bad}`);
+    assert.equal(sanitizeMediaUrl(bad, { allowedOrigin: origin, allowDataImage: true }), null, `expected null for ${bad}`);
+    const abs = `${origin}${bad}`;
+    assert.equal(isMomentoAttachmentUrl(abs, origin), false, `expected reject for ${abs}`);
+    assert.equal(sanitizeMediaUrl(abs, { allowedOrigin: origin, allowDataImage: true }), null, `expected null for ${abs}`);
+  }
+});
+
+test("fetchAttachmentBlob validates Content-Type and Blob MIME type strictly per kind (mo-uecpqq)", async () => {
+  const origin = "https://momento.example";
+  const att = "/api/v1/projects/o/r/attachments/1";
+
+  const makeClient = (contentType, blobType) => createMomentoApiClient({
+    origin,
+    tokenExchangeImpl: async () => ({
+      token: "test-token",
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    }),
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: (k) => (k.toLowerCase() === "content-type" ? contentType : null) },
+      blob: async () => new Blob(["data"], { type: blobType }),
+    }),
+  });
+
+  // Allowed image & video types (including parameters & uppercase)
+  assert.equal(isAllowedAttachmentMimeType("image/PNG; charset=utf-8", "image"), true);
+  assert.equal(isAllowedAttachmentMimeType("video/webm; codecs=vp9", "video"), true);
+  assert.equal(isAllowedAttachmentMimeType("image/svg+xml", "image"), false);
+  assert.equal(isAllowedAttachmentMimeType("text/html", "image"), false);
+  assert.equal(isAllowedAttachmentMimeType("image/png", "video"), false);
+
+  const okImg = await makeClient("image/png; charset=binary", "image/png").fetchAttachmentBlob(att, { kind: "image" });
+  assert.ok(okImg);
+  const okVid = await makeClient("video/mp4; codecs=avc1", "video/mp4").fetchAttachmentBlob(att, { kind: "video" });
+  assert.ok(okVid);
+
+  // Disallowed responses throw Error and never return a blob
+  for (const [ct, bt, kind] of [
+    ["text/html", "text/html", "image"],
+    ["image/svg+xml", "image/svg+xml", "image"],
+    ["application/octet-stream", "application/octet-stream", "image"],
+    ["", "", "image"],
+    ["image/png", "text/html", "image"],
+    ["text/html", "text/html", "video"],
+    ["image/png", "image/png", "video"],
+  ]) {
+    await assert.rejects(
+      () => makeClient(ct, bt).fetchAttachmentBlob(att, { kind }),
+      /Disallowed/,
+      `expected reject for ${ct} / ${bt} (${kind})`,
+    );
+  }
+});
+
+test("collectAuthorizedMediaUrls enforces both MAX_PROMPT_MEDIA_ITEMS and MAX_QUESTION_MEDIA_ITEMS (mo-uecpqq)", () => {
+  const origin = "https://momento.example";
+  const makeItems = (prefix, count) => Array.from({ length: count }, (_, i) => ({
+    kind: "image",
+    url: `/api/v1/projects/o/r/attachments/${prefix}-${i}`,
+  }));
+  const q = {
+    prompts: [
+      { id: "p1", media: makeItems("p1", 10) },
+      { id: "p2", media: makeItems("p2", 10) },
+      { id: "p3", media: makeItems("p3", 5) },
+    ],
+  };
+  const all = collectAuthorizedMediaUrls(q, origin);
+  assert.equal(all.length, MAX_QUESTION_MEDIA_ITEMS);
+  assert.equal(collectAuthorizedMediaUrls(q, origin, { promptIndex: 0 }).length, MAX_PROMPT_MEDIA_ITEMS);
+  assert.equal(collectAuthorizedMediaUrls(q, origin, { promptIndex: 1 }).length, MAX_PROMPT_MEDIA_ITEMS);
+  assert.equal(collectAuthorizedMediaUrls(q, origin, { promptIndex: 2 }).length, 0);
+});
+
+test("NativeBottomPill renders inline prompt image, playable video, and option video preview with blob cleanup (mo-uecpqq)", async () => {
+  const origin = "https://momento.example";
+  const imgAtt = "/api/v1/projects/org/repo/attachments/img-1";
+  const vidAtt = `${origin}/api/v1/projects/org/repo/attachments/vid-1`;
+  const optVidAtt = "/api/v1/projects/org/repo/attachments/opt-vid-1";
+  const posterUri = "data:image/png;base64,iVBORw0KGgo=";
+  const crossOrigin = "https://evil.example/api/v1/projects/org/repo/attachments/secret";
+
+  const created = [];
+  const revoked = [];
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = (blob) => {
+    const u = `blob:test/${created.length + 1}`;
+    created.push({ u, blob });
+    return u;
+  };
+  URL.revokeObjectURL = (u) => {
+    revoked.push(u);
+  };
+
+  try {
+    const fetchedUrls = [];
+    const fetchedKinds = {};
+    const fakeClient = {
+      origin,
+      async fetchAttachmentBlob(url, options) {
+        fetchedUrls.push(url);
+        fetchedKinds[url] = options?.kind;
+        const type = options?.kind === "video" ? "video/mp4" : "image/png";
+        return new Blob(["media-bytes"], { type });
+      },
+      async loadPinnedFeedData() { return { questions: [], issues: [], projects: [] }; },
+      startLiveUpdates() { return () => {}; },
+    };
+
+    const collected = collectAuthorizedMediaUrls({
+      prompts: [{
+        id: "p1",
+        media: [
+          { kind: "image", url: imgAtt, alt: "Chart", caption: "Before" },
+          { kind: "video", url: vidAtt, poster_url: posterUri, caption: "Demo clip", aspect_ratio: "16/9" },
+          { kind: "image", url: crossOrigin },
+          { kind: "image", url: "javascript:alert(1)" },
+        ],
+        options: [{
+          id: "o1",
+          label: "Option A",
+          preview: { video_url: optVidAtt, poster_url: posterUri, caption: "Hover clip" },
+        }],
+      }],
+    }, origin);
+    assert.deepEqual(collected, [imgAtt, vidAtt, optVidAtt]);
+
+    const host = makeStatefulReact();
+    const chatKey = "hq0:t-media";
+    const question = {
+      id: "moq-media-1",
+      title: "Review clip",
+      status: "open",
+      thread_key: chatKey,
+      prompts: [{
+        id: "p-media-1",
+        prompt: "Does the animation look right?",
+        options: [
+          {
+            id: "opt-yes",
+            label: "Yes",
+            preview: { video_url: optVidAtt, poster_url: posterUri, caption: "Option preview" },
+          },
+          { id: "opt-no", label: "No" },
+        ],
+        media: [
+          { kind: "image", url: imgAtt, alt: "Frame 1", caption: "Snapshot" },
+          { kind: "video", url: vidAtt, poster_url: posterUri, caption: "Walkthrough", aspect_ratio: "16/9" },
+          { kind: "image", url: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", alt: "Blocked SVG" },
+        ],
+      }],
+    };
+
+    const renderPill = (questions = [question]) => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: fakeClient,
+        widgetId: "native-pill-media-test",
+        context: { chatKey, threadId: "t-media", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+        initialQuestions: questions,
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    renderPill();
+    await new Promise((r) => setTimeout(r, 20));
+    const tree = renderPill();
+
+    assert.deepEqual(fetchedUrls.sort(), [imgAtt, optVidAtt, vidAtt].sort());
+    assert.equal(fetchedKinds[imgAtt], "image");
+    assert.equal(fetchedKinds[vidAtt], "video");
+    assert.equal(fetchedKinds[optVidAtt], "video");
+    assert.equal(created.length, 3);
+
+    const imgNode = findOne(tree, (n) => n.type === "img" && n.props?.className === "ast-qmedia-img");
+    assert.ok(imgNode, "prompt image should render");
+    assert.equal(imgNode.props.alt, "Frame 1");
+    assert.equal(imgNode.props.loading, "lazy");
+    assert.match(imgNode.props.src, /^blob:test\//);
+
+    const vidNode = findOne(tree, (n) => n.type === "video" && n.props?.className === "ast-qmedia-video");
+    assert.ok(vidNode, "prompt video should render");
+    assert.equal(vidNode.props.controls, true);
+    assert.equal(vidNode.props.playsInline, true);
+    assert.equal(vidNode.props.preload, "metadata");
+    assert.equal(vidNode.props.poster, posterUri);
+    assert.equal(vidNode.props.style?.aspectRatio, "16 / 9");
+    assert.match(vidNode.props.src, /^blob:test\//);
+
+    const optVidNode = findOne(tree, (n) => n.type === "video" && n.props?.className === "ast-qopt-preview-video");
+    assert.ok(optVidNode, "option preview video should render");
+    assert.equal(optVidNode.props.controls, true);
+    assert.equal(optVidNode.props.playsInline, true);
+    assert.equal(optVidNode.props.preload, "metadata");
+    assert.match(optVidNode.props.src, /^blob:test\//);
+
+    const captions = findNodes(tree, (n) => n.type === "figcaption").map((n) => n.props.children);
+    assert.deepEqual(captions, ["Snapshot", "Walkthrough"]);
+
+    // Unmount must revoke every created object URL
+    host.cleanup();
+    assert.equal(revoked.length, 3);
+    assert.deepEqual(revoked.sort(), created.map((c) => c.u).sort());
+  } finally {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  }
+});
+
+test("fetchAttachmentBlob refuses cross-origin URLs without calling fetch (mo-uecpqq)", async () => {
+  let fetchCalled = 0;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    fetchImpl: async () => {
+      fetchCalled += 1;
+      return new Response("ok", { status: 200 });
+    },
+  });
+  const res = await client.fetchAttachmentBlob("https://evil.example/api/v1/projects/o/r/attachments/1", { kind: "image" });
+  assert.equal(res, null);
+  assert.equal(fetchCalled, 0);
+});
+
+test("NativeBottomPill skips media fetches while collapsed and renders loading/error placeholders (mo-uecpqq)", async () => {
+  const origin = "https://momento.example";
+  const imgOk = "/api/v1/projects/org/repo/attachments/img-load";
+  const imgErr = "/api/v1/projects/org/repo/attachments/img-err";
+  const created = [];
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = () => {
+    const u = `blob:ph/${created.length + 1}`;
+    created.push(u);
+    return u;
+  };
+  URL.revokeObjectURL = () => {};
+
+  try {
+    let fetchCount = 0;
+    const resolvers = new Map();
+    const fakeClient = {
+      origin,
+      fetchAttachmentBlob(url) {
+        fetchCount += 1;
+        return new Promise((resolve, reject) => {
+          resolvers.set(url, { resolve, reject });
+        });
+      },
+      async loadPinnedFeedData() { return { questions: [], issues: [], projects: [] }; },
+      startLiveUpdates() { return () => {}; },
+    };
+
+    const host = makeStatefulReact();
+    const chatKey = "hq0:t-ph";
+    const question = {
+      id: "moq-ph-1",
+      title: "Placeholder test",
+      status: "open",
+      thread_key: chatKey,
+      prompts: [{
+        id: "p-ph-1",
+        prompt: "Check media states",
+        media: [
+          { kind: "image", url: imgOk, alt: "Pending shot", caption: "Loading cap" },
+          { kind: "image", url: imgErr, alt: "Broken shot", caption: "Error cap" },
+        ],
+      }],
+    };
+
+    const renderPill = (initialExpanded) => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: fakeClient,
+        widgetId: "native-pill-ph-test",
+        context: { chatKey, threadId: "t-ph", environmentId: "hq0", scope: "thread" },
+        initialExpanded,
+        initialTab: "input",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    // Collapsed: zero media fetches fired
+    renderPill(false);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fetchCount, 0);
+    host.cleanup();
+
+    // Expanded: renders loading placeholders with alt & caption
+    const loadingHost = makeStatefulReact();
+    const renderExpanded = () => {
+      loadingHost.reset();
+      const out = NativeBottomPill({
+        React: loadingHost.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: fakeClient,
+        widgetId: "native-pill-ph-test-2",
+        context: { chatKey, threadId: "t-ph", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      loadingHost.flush();
+      return out;
+    };
+
+    renderExpanded();
+    const loadingTree = renderExpanded();
+    assert.equal(fetchCount, 2);
+    const loadingPh = findNodes(loadingTree, (n) => n.props?.["data-t3-pill-media-state"] === "loading");
+    assert.equal(loadingPh.length, 2);
+
+    // Reject one with MIME error, resolve the other
+    resolvers.get(imgErr).reject(new Error("Disallowed image attachment Content-Type: \"text/html\""));
+    resolvers.get(imgOk).resolve(new Blob(["png"], { type: "image/png" }));
+    await new Promise((r) => setTimeout(r, 20));
+    const settledTree = renderExpanded();
+    assert.equal(created.length, 1);
+
+    const imgNode = findOne(settledTree, (n) => n.type === "img" && n.props?.className === "ast-qmedia-img");
+    assert.ok(imgNode);
+    const errNode = findOne(settledTree, (n) => n.props?.["data-t3-pill-media-state"] === "error");
+    assert.ok(errNode);
+    const errPh = findOne(errNode, (n) => n.props?.className === "ast-qmedia-placeholder");
+    assert.match(String(errPh?.props?.children ?? ""), /Broken shot/);
+    const errCap = findOne(errNode, (n) => n.type === "figcaption");
+    assert.equal(errCap?.props?.children, "Error cap");
+    loadingHost.cleanup();
+  } finally {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  }
+});
+
+test("NativeBottomPill keeps in-flight media fetch alive when a second question arrives (mo-uecpqq)", async () => {
+  const origin = "https://momento.example";
+  const img1 = "/api/v1/projects/org/repo/attachments/q1-img";
+  const img2 = "/api/v1/projects/org/repo/attachments/q2-img";
+  const created = [];
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = () => {
+    const u = `blob:race/${created.length + 1}`;
+    created.push(u);
+    return u;
+  };
+  URL.revokeObjectURL = () => {};
+
+  try {
+    let q1Aborted = false;
+    let resolveQ1 = null;
+    const fetched = [];
+    const fakeClient = {
+      origin,
+      fetchAttachmentBlob(url, { signal }) {
+        fetched.push(url);
+        if (url === img1) {
+          signal?.addEventListener?.("abort", () => { q1Aborted = true; });
+          return new Promise((resolve) => { resolveQ1 = resolve; });
+        }
+        return Promise.resolve(new Blob(["png"], { type: "image/png" }));
+      },
+      async loadPinnedFeedData() { return { questions: [], issues: [], projects: [] }; },
+      startLiveUpdates() { return () => {}; },
+    };
+
+    const host = makeStatefulReact();
+    const chatKey = "hq0:t-race";
+    const q1 = {
+      id: "moq-race-1",
+      title: "First question",
+      status: "open",
+      thread_key: chatKey,
+      prompts: [{ id: "p1", prompt: "First", media: [{ kind: "image", url: img1, alt: "Q1 image" }] }],
+    };
+    const q2 = {
+      id: "moq-race-2",
+      title: "Second question",
+      status: "open",
+      thread_key: chatKey,
+      prompts: [{ id: "p2", prompt: "Second", media: [{ kind: "image", url: img2, alt: "Q2 image" }] }],
+    };
+
+    const renderPill = (questions) => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: fakeClient,
+        widgetId: "native-pill-race-test",
+        context: { chatKey, threadId: "t-race", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+        initialQuestions: questions,
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    renderPill([q1]);
+    assert.deepEqual(fetched, [img1]);
+
+    // Second question arrives while q1's media fetch is still pending.
+    renderPill([q1, q2]);
+    assert.equal(q1Aborted, false, "q1 media fetch must NOT be aborted when q2 arrives");
+    // Only the expanded question's active prompt (q1) is fetched.
+    assert.deepEqual(fetched, [img1]);
+
+    // Resolve q1's fetch and verify it renders cleanly.
+    resolveQ1(new Blob(["png"], { type: "image/png" }));
+    await new Promise((r) => setTimeout(r, 20));
+    const tree = renderPill([q1, q2]);
+    const imgNode = findOne(tree, (n) => n.type === "img" && n.props?.className === "ast-qmedia-img");
+    assert.ok(imgNode, "q1 image should render once resolved");
+    assert.equal(imgNode.props.alt, "Q1 image");
+    assert.equal(created.length, 1);
+
+    host.cleanup();
+  } finally {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  }
+});
+
+test("NativeBottomPill skips question media fetches when expanded on a non-input tab (mo-uecpqq)", async () => {
+  const origin = "https://momento.example";
+  const imgAtt = "/api/v1/projects/org/repo/attachments/hidden-tab-img";
+  const chatKey = "hq0:t-hidden-tab";
+  const question = {
+    id: "moq-hidden-tab-1",
+    title: "Open question behind Active tab",
+    status: "open",
+    thread_key: chatKey,
+    prompts: [{
+      id: "p1",
+      prompt: "Check image",
+      media: [{ kind: "image", url: imgAtt, alt: "Hidden shot" }],
+    }],
+  };
+  const activeIssue = {
+    id: "mo-active-1",
+    title: "Running worker",
+    status: "in_progress",
+    thread_key: chatKey,
+  };
+
+  let fetchCount = 0;
+  let aborted = false;
+  const fakeClient = {
+    origin,
+    fetchAttachmentBlob(_url, { signal }) {
+      fetchCount += 1;
+      signal?.addEventListener?.("abort", () => { aborted = true; });
+      return new Promise(() => {});
+    },
+    async loadPinnedFeedData() { return { questions: [], issues: [], projects: [] }; },
+    startLiveUpdates() { return () => {}; },
+  };
+
+  const host = makeStatefulReact();
+  const renderPill = (initialTab) => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: origin,
+      apiClient: fakeClient,
+      widgetId: "native-pill-hidden-tab-test",
+      context: { chatKey, threadId: "t-hidden-tab", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab,
+      initialQuestions: [question],
+      initialIssues: [activeIssue],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  // Opening on Active/Running ("own") tab with an open question must trigger zero attachment fetches.
+  const ownTree = renderPill("own");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchCount, 0);
+
+  // Switching to Input tab starts the fetch; switching back to Active ("own") aborts it.
+  const inputTabBtn = findOne(ownTree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+  assert.ok(inputTabBtn, "input tab button should render");
+  inputTabBtn.props.onClick?.();
+  const inputTree = renderPill("own");
+  const activeTabBtn = findOne(inputTree, (n) => n.props?.["data-t3-pill-tab"] === "own");
+  assert.ok(activeTabBtn, "active tab button should render");
+  assert.equal(fetchCount, 1);
+  assert.equal(aborted, false);
+
+  activeTabBtn.props.onClick?.();
+  renderPill("own");
+  assert.equal(aborted, true, "switching away from input tab must abort in-flight media fetch");
+  host.cleanup();
+});
+
+test("NativeBottomPill keys media cache by kind:url across same prompt and question transitions (mo-uecpqq)", async () => {
+  const origin = "https://momento.example";
+  const sharedAtt = "/api/v1/projects/org/repo/attachments/shared-png";
+  const fullUrl = `${origin}${sharedAtt}`;
+  const chatKey = "hq0:t-kind-key";
+
+  // collectAuthorizedMediaEntries must emit distinct entries for image and video of the same URL.
+  const entries = collectAuthorizedMediaEntries({
+    prompts: [{
+      id: "p1",
+      media: [
+        { kind: "image", url: sharedAtt, alt: "As image" },
+        { kind: "video", url: sharedAtt, alt: "As video" },
+      ],
+    }],
+  }, origin);
+  assert.deepEqual(entries, [
+    { url: sharedAtt, kind: "image" },
+    { url: sharedAtt, kind: "video" },
+  ]);
+
+  const created = [];
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = () => {
+    const u = `blob:kind/${created.length + 1}`;
+    created.push(u);
+    return u;
+  };
+  URL.revokeObjectURL = () => {};
+
+  try {
+    const fetchCalls = [];
+    const client = createMomentoApiClient({
+      origin,
+      fetchImpl: async (url) => {
+        const urlStr = String(url);
+        if (urlStr.includes("/api/v1/auth/tailscale-widget-token")) {
+          return new Response(JSON.stringify({ token: "test-tok", expires_in: 3600 }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        fetchCalls.push(urlStr);
+        return new Response(new Uint8Array([137, 80, 78, 71]), {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        });
+      },
+    });
+
+    // Case 1: Same prompt references the same PNG attachment as both image and video.
+    const samePromptQuestion = {
+      id: "moq-kind-same",
+      title: "Same prompt dual kind",
+      status: "open",
+      thread_key: chatKey,
+      prompts: [{
+        id: "p-dual",
+        prompt: "Compare image and video",
+        media: [
+          { kind: "image", url: sharedAtt, alt: "Valid PNG", caption: "Image cap" },
+          { kind: "video", url: sharedAtt, alt: "Wrong MIME video", caption: "Video cap" },
+        ],
+      }],
+    };
+
+    const host1 = makeStatefulReact();
+    const renderSame = () => {
+      host1.reset();
+      const out = NativeBottomPill({
+        React: host1.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: client,
+        widgetId: "native-pill-kind-same",
+        context: { chatKey, threadId: "t-kind-key", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+        initialQuestions: [samePromptQuestion],
+        disableLiveUpdates: true,
+      });
+      host1.flush();
+      return out;
+    };
+
+    renderSame();
+    await new Promise((r) => setTimeout(r, 25));
+    const tree1 = renderSame();
+
+    assert.equal(fetchCalls.length, 2, "image and video must be fetched independently");
+    const img1 = findOne(tree1, (n) => n.type === "img" && n.props?.className === "ast-qmedia-img");
+    assert.ok(img1, "image entry should render as <img>");
+    assert.equal(img1.props.alt, "Valid PNG");
+    const vid1 = findOne(tree1, (n) => n.type === "video" && n.props?.className === "ast-qmedia-video");
+    assert.equal(vid1, null, "video entry must not reuse cached PNG blob");
+    const errFig1 = findOne(
+      tree1,
+      (n) => n.props?.["data-t3-pill-media-kind"] === "video" && n.props?.["data-t3-pill-media-state"] === "error",
+    );
+    assert.ok(errFig1, "video entry should render error placeholder");
+    const errPh1 = findOne(errFig1, (n) => n.props?.className === "ast-qmedia-placeholder");
+    assert.match(String(errPh1?.props?.children ?? ""), /Video unavailable — Wrong MIME video/);
+    const errCap1 = findOne(errFig1, (n) => n.type === "figcaption");
+    assert.equal(errCap1?.props?.children, "Video cap");
+    assert.equal(created.length, 1);
+    host1.cleanup();
+
+    // Case 2: First prompt requests URL as image, next prompt requests same URL as video.
+    fetchCalls.length = 0;
+    const seqQuestion = {
+      id: "moq-kind-seq",
+      title: "Image then video",
+      status: "open",
+      thread_key: chatKey,
+      prompts: [
+        {
+          id: "p1",
+          prompt: "Image prompt",
+          required: false,
+          options: [{ id: "o1", label: "Continue" }],
+          media: [{ kind: "image", url: sharedAtt, alt: "First PNG", caption: "First cap" }],
+        },
+        {
+          id: "p2",
+          prompt: "Video prompt",
+          required: false,
+          media: [{ kind: "video", url: sharedAtt, alt: "Second video", caption: "Second cap" }],
+        },
+      ],
+    };
+
+    const host2 = makeStatefulReact();
+    const renderSeq = () => {
+      host2.reset();
+      const out = NativeBottomPill({
+        React: host2.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: client,
+        widgetId: "native-pill-kind-seq",
+        context: { chatKey, threadId: "t-kind-key", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+        initialQuestions: [seqQuestion],
+        disableLiveUpdates: true,
+      });
+      host2.flush();
+      return out;
+    };
+
+    renderSeq();
+    await new Promise((r) => setTimeout(r, 25));
+    const treeImg = renderSeq();
+    assert.ok(findOne(treeImg, (n) => n.type === "img" && n.props?.className === "ast-qmedia-img"));
+
+    const optBtn = findOne(treeImg, (n) => n.props?.["data-t3-pill-option-id"] === "o1");
+    if (optBtn) optBtn.props.onClick?.();
+    const treeReady = renderSeq();
+    const nextBtn = findOne(treeReady, (n) => n.type === "button" && n.props?.children === "Next");
+    assert.ok(nextBtn, "Next button should render for multi-prompt question");
+    nextBtn.props.onClick?.();
+
+    renderSeq();
+    await new Promise((r) => setTimeout(r, 25));
+    const treeVid = renderSeq();
+    assert.equal(fetchCalls.length, 2, "transition from image to video must refetch with video kind check");
+    assert.equal(findOne(treeVid, (n) => n.type === "video" && n.props?.className === "ast-qmedia-video"), null);
+    const errFig2 = findOne(
+      treeVid,
+      (n) => n.props?.["data-t3-pill-media-kind"] === "video" && n.props?.["data-t3-pill-media-state"] === "error",
+    );
+    assert.ok(errFig2, "second prompt video entry should render error placeholder");
+    const errPh2 = findOne(errFig2, (n) => n.props?.className === "ast-qmedia-placeholder");
+    assert.match(String(errPh2?.props?.children ?? ""), /Video unavailable — Second video/);
+    const errCap2 = findOne(errFig2, (n) => n.type === "figcaption");
+    assert.equal(errCap2?.props?.children, "Second cap");
+    host2.cleanup();
+  } finally {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  }
 });
 
 test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize and filter drafts", () => {

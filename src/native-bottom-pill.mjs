@@ -18,10 +18,13 @@
 import {
   DEFAULT_DRAFT_SAVE_DEBOUNCE_MS,
   DEFAULT_DURATION_STOPS_SECS,
+  MAX_PROMPT_MEDIA_ITEMS,
+  MAX_QUESTION_MEDIA_ITEMS,
   RUNNING_TASK_STATUSES,
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
   buildStructuredAnswers,
+  collectAuthorizedMediaEntries,
   collectThreadIdentifiers,
   computeTaskDurationMs,
   createMomentoApiClient,
@@ -39,6 +42,8 @@ import {
   resolveApprovalOptions,
   resolveContextProjectIconUrl,
   resolveDurationControlSpec,
+  sanitizeAspectRatio,
+  sanitizeMediaUrl,
   sanitizeProjectIconUrl,
   subscribeHostQuestionSync,
   validateQuestionDrafts,
@@ -2296,6 +2301,8 @@ export function NativeBottomPill({
   const [serverProjectIcons, setServerProjectIcons] = useState(() => ({}));
   const [resolvedIconDataUris, setResolvedIconDataUris] = useState(() => ({}));
   const [failedIconUrls, setFailedIconUrls] = useState(() => new Set());
+  const [mediaObjectUrls, setMediaObjectUrls] = useState(() => ({}));
+  const [mediaLoadState, setMediaLoadState] = useState(() => ({}));
   const [expandedInputId, setExpandedInputId] = useState(null);
   const [stepIndexByQuestionId, setStepIndexByQuestionId] = useState(() => ({}));
   const [attachmentsByQuestionId, setAttachmentsByQuestionId] = useState(() => ({}));
@@ -2328,6 +2335,9 @@ export function NativeBottomPill({
   const composerTextareaRef = useRef(null);
   const attachmentLocalSeqRef = useRef(0);
   const fetchedIconAttemptedRef = useRef(new Set());
+  const mediaObjectUrlsRef = useRef(new Map());
+  const mediaAbortByUrlRef = useRef(new Map());
+  const mediaLoadStateRef = useRef(new Map());
   const voiceTargetIdRef = useRef(null);
   const draftSaveTimersRef = useRef(new Map());
   const draftRetryTimersRef = useRef(new Map());
@@ -3097,6 +3107,31 @@ export function NativeBottomPill({
     }
   }, [effectiveVoiceDockStore]);
 
+  // Abort all in-flight media fetches and revoke all created media object URLs on unmount.
+  useEffect(() => () => {
+    for (const token of mediaAbortByUrlRef.current.values()) {
+      try { token?.controller?.abort?.(); } catch { /* ignore */ }
+    }
+    mediaAbortByUrlRef.current.clear();
+    const revoker = typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function"
+      ? (u) => URL.revokeObjectURL(u)
+      : null;
+    if (revoker) {
+      for (const objUrl of mediaObjectUrlsRef.current.values()) {
+        try { revoker(objUrl); } catch { /* ignore */ }
+      }
+    }
+    mediaObjectUrlsRef.current.clear();
+    mediaLoadStateRef.current.clear();
+  }, []);
+
+  const resolveRenderableMediaSrc = useCallback((rawUrl, { kind = "image", allowDataImage = false } = {}) => {
+    const safe = sanitizeMediaUrl(rawUrl, { allowedOrigin: momentoOrigin, allowDataImage });
+    if (!safe) return null;
+    if (safe.toLowerCase().startsWith("data:")) return safe;
+    return mediaObjectUrls[`${kind}:${safe}`] ?? null;
+  }, [momentoOrigin, mediaObjectUrls]);
+
   // Register with hostApprovalsStore so T3's native approval drawer knows this
   // native pill handles host approvals for the current chatKey.
   useEffect(() => {
@@ -3645,10 +3680,6 @@ export function NativeBottomPill({
     }
   }, [isDegradedOnly, expanded]);
 
-  useEffect(() => {
-    onVisibilityChange?.(widgetId, isVisible, chatKey);
-  }, [onVisibilityChange, widgetId, isVisible, chatKey]);
-
   const effectiveTab = selectDefaultPillTab({
     currentTab: activeTab,
     approvalCount,
@@ -3656,6 +3687,148 @@ export function NativeBottomPill({
     activeCount,
     waitingCount,
   });
+
+  const activeMediaQuestion = useMemoHook(() => {
+    if (!effectiveExpanded || effectiveTab !== "input") return null;
+    if (expandedInputId) {
+      return regularQuestions.find((q) => q?.id === expandedInputId) ?? null;
+    }
+    return regularQuestions.length === 1 ? regularQuestions[0] : null;
+  }, [effectiveExpanded, effectiveTab, expandedInputId, regularQuestions]);
+
+  // Fetch authenticated Momento attachment URLs ONLY for the expanded question's
+  // active prompt while on the input tab (skip all fetches while collapsed or on
+  // another tab), using one AbortController per kind:url key so arriving questions
+  // never cancel still-wanted fetches.
+  const activeMediaEntriesKey = useMemoHook(() => {
+    if (!activeMediaQuestion) return "";
+    const qPrompts = Array.isArray(activeMediaQuestion.prompts) ? activeMediaQuestion.prompts : EMPTY_LIST;
+    if (qPrompts.length === 0) return "";
+    const rawStep = stepIndexByQuestionId[activeMediaQuestion.id] ?? 0;
+    const stepIndex = Math.max(0, Math.min(qPrompts.length - 1, rawStep));
+    const entries = collectAuthorizedMediaEntries(activeMediaQuestion, momentoOrigin, { promptIndex: stepIndex });
+    return entries.map((e) => `${e.kind}:${e.url}`).sort().join("\n");
+  }, [activeMediaQuestion, stepIndexByQuestionId, momentoOrigin]);
+
+  useEffect(() => {
+    const desiredEntries = activeMediaEntriesKey
+      ? activeMediaEntriesKey.split("\n").filter(Boolean).map((key) => {
+        const sep = key.indexOf(":");
+        return { key, kind: key.slice(0, sep), url: key.slice(sep + 1) };
+      })
+      : [];
+    const desiredSet = new Set(desiredEntries.map((e) => e.key));
+    const revoker = typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function"
+      ? (u) => URL.revokeObjectURL(u)
+      : null;
+    const creator = typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+      ? (b) => URL.createObjectURL(b)
+      : null;
+
+    // Abort and delete in-flight controllers ONLY for kind:url keys no longer wanted.
+    for (const [entryKey, token] of [...mediaAbortByUrlRef.current.entries()]) {
+      if (!desiredSet.has(entryKey)) {
+        try { token?.controller?.abort?.(); } catch { /* ignore */ }
+        mediaAbortByUrlRef.current.delete(entryKey);
+      }
+    }
+
+    // Revoke any object URLs no longer referenced by the active prompt.
+    let revokedAny = false;
+    for (const [entryKey, objUrl] of [...mediaObjectUrlsRef.current.entries()]) {
+      if (!desiredSet.has(entryKey)) {
+        if (revoker) {
+          try { revoker(objUrl); } catch { /* ignore */ }
+        }
+        mediaObjectUrlsRef.current.delete(entryKey);
+        revokedAny = true;
+      }
+    }
+    if (revokedAny) {
+      setMediaObjectUrls(Object.fromEntries(mediaObjectUrlsRef.current.entries()));
+    }
+
+    // Prune load states for kind:url keys no longer wanted.
+    let prunedState = false;
+    for (const entryKey of [...mediaLoadStateRef.current.keys()]) {
+      if (!desiredSet.has(entryKey)) {
+        mediaLoadStateRef.current.delete(entryKey);
+        prunedState = true;
+      }
+    }
+    if (prunedState) {
+      setMediaLoadState(Object.fromEntries(mediaLoadStateRef.current.entries()));
+    }
+
+    if (desiredEntries.length === 0 || !creator || typeof client?.fetchAttachmentBlob !== "function") {
+      return undefined;
+    }
+
+    let startedAny = false;
+    for (const { key: entryKey, url: safeUrl, kind } of desiredEntries) {
+      if (
+        mediaObjectUrlsRef.current.has(entryKey)
+        || mediaAbortByUrlRef.current.has(entryKey)
+        || mediaLoadStateRef.current.get(entryKey) === "error"
+      ) {
+        continue;
+      }
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const entryToken = { controller };
+      mediaAbortByUrlRef.current.set(entryKey, entryToken);
+      mediaLoadStateRef.current.set(entryKey, "loading");
+      startedAny = true;
+
+      void client.fetchAttachmentBlob(safeUrl, { kind, signal: controller?.signal })
+        .then((blob) => {
+          if (mediaAbortByUrlRef.current.get(entryKey) !== entryToken || controller?.signal?.aborted) {
+            return;
+          }
+          if (!blob || !mediaObjectUrlsRef.current || mediaObjectUrlsRef.current.has(entryKey)) {
+            if (!blob) {
+              mediaLoadStateRef.current.set(entryKey, "error");
+              setMediaLoadState((prev) => ({ ...prev, [entryKey]: "error" }));
+            }
+            return;
+          }
+          let objUrl = null;
+          try {
+            objUrl = creator(blob);
+          } catch {
+            objUrl = null;
+          }
+          if (!objUrl) {
+            mediaLoadStateRef.current.set(entryKey, "error");
+            setMediaLoadState((prev) => ({ ...prev, [entryKey]: "error" }));
+            return;
+          }
+          mediaObjectUrlsRef.current.set(entryKey, objUrl);
+          mediaLoadStateRef.current.set(entryKey, "ready");
+          setMediaObjectUrls((prev) => ({ ...prev, [entryKey]: objUrl }));
+          setMediaLoadState((prev) => ({ ...prev, [entryKey]: "ready" }));
+        })
+        .catch(() => {
+          if (mediaAbortByUrlRef.current.get(entryKey) !== entryToken || controller?.signal?.aborted) {
+            return;
+          }
+          mediaLoadStateRef.current.set(entryKey, "error");
+          setMediaLoadState((prev) => ({ ...prev, [entryKey]: "error" }));
+        })
+        .finally(() => {
+          if (mediaAbortByUrlRef.current.get(entryKey) === entryToken) {
+            mediaAbortByUrlRef.current.delete(entryKey);
+          }
+        });
+    }
+    if (startedAny) {
+      setMediaLoadState(Object.fromEntries(mediaLoadStateRef.current.entries()));
+    }
+    return undefined;
+  }, [activeMediaEntriesKey, client]);
+
+  useEffect(() => {
+    onVisibilityChange?.(widgetId, isVisible, chatKey);
+  }, [onVisibilityChange, widgetId, isVisible, chatKey]);
 
   // Live 1s clock for active elapsed seconds and approval expiry countdowns.
   const needsLiveTick = isVisible
@@ -4734,6 +4907,137 @@ export function NativeBottomPill({
                           className: "ast-qtitle",
                           children: renderQuestionMarkdown(jsx, activePrompt.prompt || "", { inline: false }, "pt-md"),
                         }, "pt"),
+                        ...(Array.isArray(activePrompt.media) && activePrompt.media.length > 0
+                          ? (() => {
+                            const mediaNodes = [];
+                            let priorPromptMediaCount = 0;
+                            for (let pIdx = 0; pIdx < stepIndex; pIdx += 1) {
+                              const prevPrompt = qPrompts[pIdx];
+                              if (!Array.isArray(prevPrompt?.media)) continue;
+                              const prevValidCount = prevPrompt.media.filter(
+                                (it) => it && typeof it === "object" && (it.kind === "image" || it.kind === "video"),
+                              ).length;
+                              priorPromptMediaCount += Math.min(prevValidCount, MAX_PROMPT_MEDIA_ITEMS);
+                            }
+                            const remainingQuestionMedia = Math.max(0, MAX_QUESTION_MEDIA_ITEMS - priorPromptMediaCount);
+                            const perPromptLimit = Math.min(MAX_PROMPT_MEDIA_ITEMS, remainingQuestionMedia);
+                            let renderedCount = 0;
+                            for (let mediaIdx = 0; mediaIdx < activePrompt.media.length; mediaIdx += 1) {
+                              if (renderedCount >= perPromptLimit) break;
+                              const item = activePrompt.media[mediaIdx];
+                              if (!item || typeof item !== "object") continue;
+                              const ratio = sanitizeAspectRatio(item.aspect_ratio);
+                              const caption = typeof item.caption === "string" && item.caption.trim()
+                                ? item.caption.trim()
+                                : null;
+                              const alt = typeof item.alt === "string" ? item.alt : (caption ?? "");
+                              if (item.kind === "image") {
+                                renderedCount += 1;
+                                const safeRaw = sanitizeMediaUrl(item.url, { allowedOrigin: momentoOrigin, allowDataImage: true });
+                                if (!safeRaw) continue;
+                                const src = resolveRenderableMediaSrc(item.url, { kind: "image", allowDataImage: true });
+                                if (!src) {
+                                  const state = mediaLoadState[`image:${safeRaw}`] === "error" ? "error" : "loading";
+                                  const label = state === "error" ? "Image unavailable" : "Loading image…";
+                                  mediaNodes.push(jsx("figure", {
+                                    className: "ast-qmedia-item",
+                                    "data-t3-pill-media-kind": "image",
+                                    "data-t3-pill-media-state": state,
+                                    children: [
+                                      jsx("div", {
+                                        className: "ast-qmedia-placeholder",
+                                        style: ratio ? { aspectRatio: ratio } : undefined,
+                                        children: alt && alt !== caption ? `${label} — ${alt}` : label,
+                                      }, "ph"),
+                                      ...(caption
+                                        ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
+                                        : []),
+                                    ],
+                                  }, `media-img-${mediaIdx}`));
+                                  continue;
+                                }
+                                mediaNodes.push(jsx("figure", {
+                                  className: "ast-qmedia-item",
+                                  "data-t3-pill-media-kind": "image",
+                                  children: [
+                                    jsx("a", {
+                                      className: "ast-qmedia-img-link",
+                                      href: src,
+                                      target: "_blank",
+                                      rel: "noopener noreferrer",
+                                      onClick: (ev) => ev?.stopPropagation?.(),
+                                      children: jsx("img", {
+                                        className: "ast-qmedia-img",
+                                        src,
+                                        alt,
+                                        loading: "lazy",
+                                        style: ratio ? { aspectRatio: ratio } : undefined,
+                                      }, "img"),
+                                    }, "link"),
+                                    ...(caption
+                                      ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
+                                      : []),
+                                  ],
+                                }, `media-img-${mediaIdx}`));
+                              } else if (item.kind === "video") {
+                                renderedCount += 1;
+                                const safeRaw = sanitizeMediaUrl(item.url, { allowedOrigin: momentoOrigin, allowDataImage: false });
+                                if (!safeRaw) continue;
+                                const src = resolveRenderableMediaSrc(item.url, { kind: "video", allowDataImage: false });
+                                if (!src) {
+                                  const state = mediaLoadState[`video:${safeRaw}`] === "error" ? "error" : "loading";
+                                  const label = state === "error" ? "Video unavailable" : "Loading video…";
+                                  mediaNodes.push(jsx("figure", {
+                                    className: "ast-qmedia-item",
+                                    "data-t3-pill-media-kind": "video",
+                                    "data-t3-pill-media-state": state,
+                                    children: [
+                                      jsx("div", {
+                                        className: "ast-qmedia-placeholder",
+                                        style: ratio ? { aspectRatio: ratio } : undefined,
+                                        children: alt && alt !== caption ? `${label} — ${alt}` : label,
+                                      }, "ph"),
+                                      ...(caption
+                                        ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
+                                        : []),
+                                    ],
+                                  }, `media-vid-${mediaIdx}`));
+                                  continue;
+                                }
+                                const poster = item.poster_url
+                                  ? resolveRenderableMediaSrc(item.poster_url, { kind: "image", allowDataImage: true })
+                                  : null;
+                                mediaNodes.push(jsx("figure", {
+                                  className: "ast-qmedia-item",
+                                  "data-t3-pill-media-kind": "video",
+                                  children: [
+                                    jsx("video", {
+                                      className: "ast-qmedia-video",
+                                      src,
+                                      poster: poster || undefined,
+                                      controls: true,
+                                      playsInline: true,
+                                      preload: "metadata",
+                                      "aria-label": alt || undefined,
+                                      style: ratio ? { aspectRatio: ratio } : undefined,
+                                      onClick: (ev) => ev?.stopPropagation?.(),
+                                    }, "vid"),
+                                    ...(caption
+                                      ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
+                                      : []),
+                                  ],
+                                }, `media-vid-${mediaIdx}`));
+                              }
+                            }
+                            return mediaNodes.length > 0
+                              ? [jsx("div", {
+                                className: "ast-qmedia-grid",
+                                "data-t3-pill-prompt-media": "true",
+                                children: mediaNodes,
+                              }, "pmedia")]
+                              : [];
+                          })()
+                          : []),
                         ...(activePrompt.multi_select
                           ? [jsx("div", { className: "ast-qsub", children: "Select all that apply." }, "psub")]
                           : []),
@@ -4744,7 +5048,32 @@ export function NativeBottomPill({
                             "aria-label": activePrompt.prompt || undefined,
                             children: options.map((opt) => {
                               const picked = promptDraft.selectedOptionIds.includes(opt.id);
-                              return jsx("button", {
+                              const preview = opt?.preview && typeof opt.preview === "object" ? opt.preview : null;
+                              const previewVideoSafe = preview?.video_url
+                                ? sanitizeMediaUrl(preview.video_url, { allowedOrigin: momentoOrigin, allowDataImage: false })
+                                : null;
+                              const previewVideoSrc = previewVideoSafe
+                                ? resolveRenderableMediaSrc(preview.video_url, { kind: "video", allowDataImage: false })
+                                : null;
+                              const previewPosterSrc = preview?.poster_url
+                                ? resolveRenderableMediaSrc(preview.poster_url, { kind: "image", allowDataImage: true })
+                                : null;
+                              const previewImageSafe = !preview?.video_url && preview?.image_url
+                                ? sanitizeMediaUrl(preview.image_url, { allowedOrigin: momentoOrigin, allowDataImage: true })
+                                : null;
+                              const previewImageSrc = previewImageSafe
+                                ? resolveRenderableMediaSrc(preview.image_url, { kind: "image", allowDataImage: true })
+                                : null;
+                              const previewCaption = typeof preview?.caption === "string" && preview.caption.trim()
+                                ? preview.caption.trim()
+                                : null;
+                              const previewAlt = typeof preview?.alt === "string" ? preview.alt : (opt.label || "");
+                              const previewRatio = sanitizeAspectRatio(preview?.aspect_ratio);
+                              const previewText = !preview?.video_url && !preview?.image_url && typeof preview?.html === "string" && preview.html.trim()
+                                ? preview.html.trim()
+                                : null;
+                              const hasPreviewNode = Boolean(previewVideoSafe || previewImageSafe || previewText);
+                              const optButton = jsx("button", {
                                 type: "button",
                                 role: activePrompt.multi_select ? "checkbox" : "radio",
                                 "aria-checked": picked ? "true" : "false",
@@ -4782,6 +5111,98 @@ export function NativeBottomPill({
                                     }, "txt"),
                                   ],
                                 }, "main"),
+                              }, hasPreviewNode ? "btn" : opt.id);
+                              if (!hasPreviewNode) return optButton;
+                              const previewNode = previewVideoSafe
+                                ? (previewVideoSrc
+                                  ? jsx("div", {
+                                    className: "ast-qopt-preview",
+                                    "data-t3-pill-option-preview": "video",
+                                    children: [
+                                      jsx("video", {
+                                        className: "ast-qopt-preview-video",
+                                        src: previewVideoSrc,
+                                        poster: previewPosterSrc || undefined,
+                                        controls: true,
+                                        playsInline: true,
+                                        preload: "metadata",
+                                        "aria-label": previewAlt || undefined,
+                                        style: previewRatio ? { aspectRatio: previewRatio } : undefined,
+                                        onClick: (ev) => ev?.stopPropagation?.(),
+                                      }, "pvid"),
+                                      ...(previewCaption
+                                        ? [jsx("div", { className: "ast-qmedia-caption", children: previewCaption }, "pcap")]
+                                        : []),
+                                    ],
+                                  }, "prev")
+                                  : (() => {
+                                    const state = mediaLoadState[`video:${previewVideoSafe}`] === "error" ? "error" : "loading";
+                                    const label = state === "error" ? "Video unavailable" : "Loading video…";
+                                    return jsx("div", {
+                                      className: "ast-qopt-preview",
+                                      "data-t3-pill-option-preview": "video",
+                                      "data-t3-pill-media-state": state,
+                                      children: [
+                                        jsx("div", {
+                                          className: "ast-qmedia-placeholder",
+                                          style: previewRatio ? { aspectRatio: previewRatio } : undefined,
+                                          children: previewAlt ? `${label} — ${previewAlt}` : label,
+                                        }, "pph"),
+                                        ...(previewCaption
+                                          ? [jsx("div", { className: "ast-qmedia-caption", children: previewCaption }, "pcap")]
+                                          : []),
+                                      ],
+                                    }, "prev");
+                                  })())
+                                : previewImageSafe
+                                  ? (previewImageSrc
+                                    ? jsx("div", {
+                                      className: "ast-qopt-preview",
+                                      "data-t3-pill-option-preview": "image",
+                                      children: [
+                                        jsx("img", {
+                                          className: "ast-qopt-preview-img",
+                                          src: previewImageSrc,
+                                          alt: previewAlt,
+                                          loading: "lazy",
+                                          style: previewRatio ? { aspectRatio: previewRatio } : undefined,
+                                        }, "pimg"),
+                                        ...(previewCaption
+                                          ? [jsx("div", { className: "ast-qmedia-caption", children: previewCaption }, "pcap")]
+                                          : []),
+                                      ],
+                                    }, "prev")
+                                    : (() => {
+                                      const state = mediaLoadState[`image:${previewImageSafe}`] === "error" ? "error" : "loading";
+                                      const label = state === "error" ? "Image unavailable" : "Loading image…";
+                                      return jsx("div", {
+                                        className: "ast-qopt-preview",
+                                        "data-t3-pill-option-preview": "image",
+                                        "data-t3-pill-media-state": state,
+                                        children: [
+                                          jsx("div", {
+                                            className: "ast-qmedia-placeholder",
+                                            style: previewRatio ? { aspectRatio: previewRatio } : undefined,
+                                            children: previewAlt ? `${label} — ${previewAlt}` : label,
+                                          }, "pph"),
+                                          ...(previewCaption
+                                            ? [jsx("div", { className: "ast-qmedia-caption", children: previewCaption }, "pcap")]
+                                            : []),
+                                        ],
+                                      }, "prev");
+                                    })())
+                                  : jsx("div", {
+                                    className: "ast-qopt-preview",
+                                    "data-t3-pill-option-preview": "html",
+                                    children: jsx("div", {
+                                      className: "ast-qopt-preview-text",
+                                      children: renderQuestionMarkdown(jsx, previewText, { inline: false, stopLinkPropagation: true }, `phtml-${opt.id}`),
+                                    }, "phtml"),
+                                  }, "prev");
+                              return jsx("div", {
+                                className: "ast-qopt-wrap",
+                                "data-t3-pill-option-wrap": opt.id,
+                                children: [optButton, previewNode],
                               }, opt.id);
                             }),
                           }, "opts")]
