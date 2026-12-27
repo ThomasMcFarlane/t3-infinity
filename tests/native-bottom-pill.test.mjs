@@ -8678,4 +8678,179 @@ test("mo-eij00q: voice-active CSS avoids 520px squeeze and keeps pill bar/popup 
     /\.t3-native-bottom-pill\s+\.ast-tab\.is-own\.is-fleet-static[\s\S]*?flex:\s*0\s+0\s+auto;/,
     "idle fleet-only static icon stays compact",
   );
+  // Mobile responsive voice-active rules: shrinkable/wrappable voice dock so Running & collapse chevron remain visible.
+  assert.match(
+    nativeCss,
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.t3-np-voice-dock\s*\{[^}]*flex:\s*0\s+1\s+auto;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/s,
+    "voice dock can shrink with min-width: 0 when active",
+  );
+  assert.match(
+    nativeCss,
+    /@media\s*\(max-width:\s*640px\)[\s\S]*?\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*flex-wrap:\s*wrap;/s,
+    "voice-active tab bar wraps cleanly on narrow viewports",
+  );
+  assert.match(
+    nativeCss,
+    /@media\s*\(max-width:\s*640px\)[\s\S]*?\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.t3-np-voice-dock\s*\{[^}]*order:\s*-1;[^}]*flex:\s*1\s+0\s+100%;/s,
+    "voice dock wraps onto its own full-width row on narrow viewports",
+  );
+});
+
+test("mo-eij00q: current thread active NEVER falls back to another thread task title/elapsed time and stays visible with empty activeTasks", () => {
+  const fakeClient = {
+    listQuestions: async () => [],
+    listIssues: async () => [],
+    listWaitingIssues: async () => [],
+    listProjects: async () => [],
+    listFleetStatus: async () => ({ active_tasks: [], waiting_tasks: [] }),
+    subscribe: () => () => {},
+  };
+
+  // (a) current thread active + unrelated fleet tasks in activeTasks
+  const unrelatedFleetIssues = [
+    {
+      id: "mo-other-1",
+      title: "Deploy unrelated backend service",
+      status: "in_progress",
+      priority: "p0",
+      project: "other-proj",
+      started_at: new Date(Date.now() - 125_000).toISOString(),
+      updated_at: new Date().toISOString(),
+      agent_session_id: "thread-other-999",
+      lease: {
+        principal: "agent-other",
+        t3_thread_link: "t3-thread://thread-other-999",
+        agent_session_id: "thread-other-999",
+      },
+    },
+  ];
+
+  const hostUnrelated = makeStatefulReact();
+  hostUnrelated.reset();
+  const treeUnrelated = NativeBottomPill({
+    React: hostUnrelated.React,
+    jsx,
+    momentoOrigin: "https://momento.example.test",
+    apiClient: fakeClient,
+    widgetId: "native-pill-unrelated-fleet",
+    context: {
+      chatKey: "thread-mine-123",
+      threadId: "thread-mine-123",
+      projectKey: "t3-infinity",
+      scope: "all",
+      isThreadRunning: true,
+    },
+    initialIssues: unrelatedFleetIssues,
+    disableLiveUpdates: true,
+  });
+  hostUnrelated.flush();
+  const ownTabUnrelated = findOne(treeUnrelated, (n) => n.props?.["data-t"] === "own");
+  assert.ok(ownTabUnrelated, "own tab must render when current thread is active");
+  assert.equal(ownTabUnrelated.props["data-t3-pill-spinning"], "true");
+  assert.equal(ownTabUnrelated.props["data-t3-pill-active-state"], "thread-running");
+  const lblUnrelated = findOne(ownTabUnrelated, (n) => n.props?.className === "lbl");
+  assert.ok(lblUnrelated, "label must render for current thread");
+  assert.doesNotMatch(collectText(lblUnrelated), /Deploy unrelated backend service/, "must NOT show unrelated thread task title");
+  assert.equal(collectText(lblUnrelated).trim(), "Working...", "falls back to generic current-thread label");
+  assert.equal(findOne(ownTabUnrelated, (n) => n.type === "time"), null, "must NOT show unrelated thread elapsed time");
+  hostUnrelated.cleanup();
+
+  // (b) current thread active + activeTasks = []
+  const hostEmpty = makeStatefulReact();
+  hostEmpty.reset();
+  const treeEmpty = NativeBottomPill({
+    React: hostEmpty.React,
+    jsx,
+    momentoOrigin: "https://momento.example.test",
+    apiClient: fakeClient,
+    widgetId: "native-pill-empty-active",
+    context: {
+      chatKey: "thread-mine-456",
+      threadId: "thread-mine-456",
+      projectKey: "t3-infinity",
+      scope: "all",
+      isThreadRunning: true,
+      currentActivity: { toolName: "edit_file", label: "Updating native pill CSS" },
+    },
+    initialIssues: [],
+    disableLiveUpdates: true,
+  });
+  hostEmpty.flush();
+  const ownTabEmpty = findOne(treeEmpty, (n) => n.props?.["data-t"] === "own");
+  assert.ok(ownTabEmpty, "own tab must remain visible when current thread is active even with empty activeTasks");
+  assert.equal(ownTabEmpty.props["data-t3-pill-spinning"], "true");
+  assert.equal(ownTabEmpty.props["data-t3-pill-active-state"], "thread-running");
+  const actIcoEmpty = findOne(ownTabEmpty, (n) => n.props?.["data-t3-activity-icon"] !== undefined);
+  assert.equal(actIcoEmpty?.props?.["data-t3-activity-icon"], "edit");
+  const lblEmpty = findOne(ownTabEmpty, (n) => n.props?.className === "lbl");
+  assert.equal(collectText(lblEmpty).trim(), "Updating native pill CSS");
+  hostEmpty.cleanup();
+});
+
+test("mo-eij00q: momento-api-client buildFeedItems preserves live activity metadata and resolveActivityIconKind prioritizes live tool over review title", async () => {
+  const { buildFeedItems } = await import("../src/momento-api-client.mjs");
+  const items = buildFeedItems(
+    [
+      {
+        issue_id: "mo-act-1",
+        title: "Review PR #147 native pill",
+        status: "in_progress",
+        priority: "p1",
+        tool_name: "edit_file",
+        command: "npm test",
+        current_activity: "Editing stylesheet",
+        phase: "implementation",
+        status_detail: "patching css",
+        lease: { principal: "agent-1", tool: "read_file" },
+      },
+    ],
+    [
+      {
+        id: "mo-act-2",
+        title: "Review security docs",
+        status: "in_progress",
+        priority: "p1",
+        activity: "browsing docs",
+        tool: "search_web",
+      },
+    ],
+    [
+      {
+        issue_id: "mo-act-3",
+        issue_title: "Review worker flow",
+        issue_status: "in_progress",
+        principal: "agent-worker",
+        tool_name: "invoke_subagent",
+        current_activity: "Delegating check",
+      },
+    ],
+    "t3-infinity",
+  );
+  const byId = new Map(items.map((it) => [it.id, it]));
+  assert.equal(byId.get("mo-act-1")?.toolName, "edit_file");
+  assert.equal(byId.get("mo-act-1")?.tool, "read_file");
+  assert.equal(byId.get("mo-act-1")?.command, "npm test");
+  assert.equal(byId.get("mo-act-1")?.currentActivity, "Editing stylesheet");
+  assert.equal(byId.get("mo-act-1")?.phase, "implementation");
+  assert.equal(byId.get("mo-act-1")?.statusDetail, "patching css");
+  assert.equal(byId.get("mo-act-2")?.tool, "search_web");
+  assert.equal(byId.get("mo-act-2")?.activity, "browsing docs");
+  assert.equal(byId.get("mo-act-3")?.toolName, "invoke_subagent");
+  assert.equal(byId.get("mo-act-3")?.currentActivity, "Delegating check");
+
+  // Dynamic tool changes MUST update icon even when static issue title contains "review".
+  const cases = [
+    ["read_file", "read"],
+    ["edit_file", "edit"],
+    ["run_command", "terminal"],
+    ["search_web", "web"],
+    ["invoke_subagent", "subagent"],
+  ];
+  for (const [toolName, expectedKind] of cases) {
+    assert.equal(
+      resolveActivityIconKind({ toolName, title: "Review PR #147 native pill" }),
+      expectedKind,
+      `toolName=${toolName} must override static review title`,
+    );
+  }
 });

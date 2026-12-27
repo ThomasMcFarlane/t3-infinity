@@ -1225,24 +1225,41 @@ export function resolveActivityIconKind(taskOrMeta) {
     ? { title: taskOrMeta }
     : (typeof taskOrMeta === "object" ? taskOrMeta : null);
   if (!raw) return "idle";
-  const directCandidates = [
+  // Strictly prioritize live tool/activity metadata over static issue-title text.
+  const liveCandidates = [
     raw.activityKind,
     raw.activity_kind,
     raw.toolName,
     raw.tool_name,
     raw.tool,
-    raw.activity,
+    raw.command,
+    raw.cmd,
     raw.currentActivity,
     raw.current_activity,
+    raw.activity,
+    raw.statusDetail,
+    raw.status_detail,
+    raw.activityLabel,
+    raw.activity_label,
     raw.action,
     raw.category,
     raw.kind,
     raw.phase,
+  ];
+  for (const cand of liveCandidates) {
+    if (typeof cand !== "string") continue;
+    const trimmed = cand.trim();
+    if (!trimmed) continue;
+    for (const rule of ACTIVITY_ICON_RULES) {
+      if (rule.pattern.test(trimmed)) return rule.kind;
+    }
+  }
+  const fallbackCandidates = [
     raw.title,
     raw.label,
     raw.summary,
   ];
-  for (const cand of directCandidates) {
+  for (const cand of fallbackCandidates) {
     if (typeof cand !== "string") continue;
     const trimmed = cand.trim();
     if (!trimmed) continue;
@@ -1251,6 +1268,74 @@ export function resolveActivityIconKind(taskOrMeta) {
     }
   }
   return "idle";
+}
+
+function extractCurrentThreadActivityFromContext(context) {
+  if (!context || typeof context !== "object") return null;
+  const nested = context.currentActivity
+    ?? context.current_activity
+    ?? context.threadActivity
+    ?? context.liveActivity
+    ?? context.activeActivity
+    ?? null;
+  const nestedObj = nested && typeof nested === "object" ? nested : null;
+  const nestedStr = typeof nested === "string" && nested.trim() ? nested.trim() : null;
+  const pick = (...vals) => {
+    for (const v of vals) {
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return null;
+  };
+  const meta = {
+    activityKind: pick(nestedObj?.activityKind, nestedObj?.activity_kind, context.activityKind, context.activity_kind),
+    toolName: pick(nestedObj?.toolName, nestedObj?.tool_name, context.toolName, context.tool_name),
+    tool: pick(nestedObj?.tool, context.tool),
+    command: pick(nestedObj?.command, nestedObj?.cmd, context.command, context.cmd),
+    currentActivity: pick(nestedObj?.currentActivity, nestedObj?.current_activity, nestedStr),
+    activity: pick(nestedObj?.activity, typeof context.activity === "string" ? context.activity : null),
+    statusDetail: pick(nestedObj?.statusDetail, nestedObj?.status_detail, context.statusDetail, context.status_detail),
+    activityLabel: pick(nestedObj?.activityLabel, nestedObj?.activity_label, context.activityLabel, context.activity_label),
+    action: pick(nestedObj?.action, context.action),
+    category: pick(nestedObj?.category, context.category),
+    kind: pick(nestedObj?.kind, context.kind),
+    phase: pick(nestedObj?.phase, context.phase),
+    label: pick(nestedObj?.label, nestedObj?.title, nestedObj?.summary),
+  };
+  const hasAny = Object.values(meta).some((v) => typeof v === "string" && v.length > 0);
+  return hasAny ? meta : null;
+}
+
+function mergeActivitySources(hostActivity, task) {
+  if (!hostActivity && !task) return null;
+  if (!hostActivity) return task;
+  if (!task) return hostActivity;
+  const merged = { ...task };
+  for (const [k, v] of Object.entries(hostActivity)) {
+    if (typeof v === "string" && v.trim()) {
+      merged[k] = v;
+    }
+  }
+  return merged;
+}
+
+function resolveOwnActivityLabel(hostActivity, ownTask) {
+  const hostLabel = hostActivity?.label
+    ?? hostActivity?.activityLabel
+    ?? hostActivity?.currentActivity
+    ?? hostActivity?.statusDetail
+    ?? hostActivity?.activity
+    ?? hostActivity?.command
+    ?? hostActivity?.toolName
+    ?? hostActivity?.tool
+    ?? hostActivity?.phase
+    ?? null;
+  if (typeof hostLabel === "string" && hostLabel.trim()) {
+    return hostLabel.trim();
+  }
+  if (ownTask?.title && typeof ownTask.title === "string" && ownTask.title.trim()) {
+    return ownTask.title.trim();
+  }
+  return "Working...";
 }
 
 function renderRunIcon(jsx, className = "c-green", key = "run-ico", activity = null) {
@@ -4291,6 +4376,15 @@ export function NativeBottomPill({
     }
   }, [expandedApprovalKey, enrichedHostApprovals, momentoApprovals]);
 
+  const currentThreadActiveTask = useMemoHook(() => {
+    if (activeTasks.length === 0) return null;
+    return activeTasks.find((task) => doesTaskMatchThread(task, { threadId, chatKey, environmentId })) ?? null;
+  }, [activeTasks, threadId, chatKey, environmentId]);
+
+  const isCurrentThreadActive = typeof context.isThreadRunning === "boolean"
+    ? context.isThreadRunning
+    : Boolean(currentThreadActiveTask);
+
   const hostApprovalCount = enrichedHostApprovals.length;
   const questionCount = regularQuestions.length;
   const approvalCount = hostApprovalCount + momentoApprovals.length;
@@ -4299,8 +4393,8 @@ export function NativeBottomPill({
   const totalCount = questionCount + approvalCount + activeCount + waitingCount;
   const hasMomentoItems = questionCount > 0 || momentoApprovals.length > 0 || activeCount > 0 || waitingCount > 0;
   const isMomentoUnavailable = Boolean(loadError) && !hasMomentoItems;
-  const isDegradedOnly = isMomentoUnavailable && hostApprovalCount === 0;
-  const isVisible = totalCount > 0 || Boolean(voiceDockActive) || Boolean(loadError);
+  const isDegradedOnly = isMomentoUnavailable && hostApprovalCount === 0 && !isCurrentThreadActive;
+  const isVisible = totalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(loadError);
   const effectiveExpanded = isDegradedOnly ? false : expanded;
 
   useEffect(() => {
@@ -5549,11 +5643,6 @@ export function NativeBottomPill({
     event?.stopPropagation?.();
   }, []);
 
-  const currentThreadActiveTask = useMemoHook(() => {
-    if (activeTasks.length === 0) return null;
-    return activeTasks.find((task) => doesTaskMatchThread(task, { threadId, chatKey, environmentId })) ?? null;
-  }, [activeTasks, threadId, chatKey, environmentId]);
-
   if (!isVisible) {
     return null;
   }
@@ -5592,14 +5681,14 @@ export function NativeBottomPill({
     lastOpenIsWideRef.current = isWideTab;
   }
 
-  const isCurrentThreadActive = typeof context.isThreadRunning === "boolean"
-    ? context.isThreadRunning
-    : Boolean(currentThreadActiveTask);
-
-  const primaryTask = currentThreadActiveTask ?? activeTasks[0] ?? null;
-  const primaryDurationMs = primaryTask ? computeTaskDurationMs(primaryTask, effectiveNowMs) : null;
+  // NEVER fall back to another thread's task (activeTasks[0]) for current-thread Running state.
+  const currentThreadActivity = extractCurrentThreadActivityFromContext(context);
+  const ownTask = isCurrentThreadActive ? currentThreadActiveTask : null;
+  const ownActivitySource = mergeActivitySources(currentThreadActivity, ownTask);
+  const primaryTask = isCurrentThreadActive ? currentThreadActiveTask : (activeTasks[0] ?? null);
+  const primaryDurationMs = ownTask ? computeTaskDurationMs(ownTask, effectiveNowMs) : null;
   const primaryElapsed = primaryDurationMs !== null ? formatElapsedDurationMs(primaryDurationMs) : null;
-  const ownLabel = primaryTask?.title || "Running";
+  const ownLabel = resolveOwnActivityLabel(currentThreadActivity, ownTask);
   const primaryProjectKey = (scope === "inbox" || scope === "all")
     ? (feedState.project ?? null)
     : (feedState.project ?? primaryTask?.project ?? primaryTask?.project_key ?? projectKey ?? null);
@@ -7130,7 +7219,36 @@ export function NativeBottomPill({
       if (activeTasks.length === 0) {
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
-          jsx("div", { className: "ast-empty", children: "No active tasks in this scope." }, "own-empty"),
+          isCurrentThreadActive
+            ? jsx("ol", {
+              className: "ast-steps",
+              "data-t3-pill-tasks-list": "own",
+              children: jsx("li", {
+                className: "ast-step-item",
+                "data-t3-pill-current-thread": "true",
+                children: jsx("div", {
+                  className: "ast-step is-live",
+                  children: jsx("div", {
+                    className: "ast-step-row",
+                    children: [
+                      jsx("span", {
+                        className: "ast-step-rail",
+                        "aria-hidden": "true",
+                        children: jsx("span", {
+                          className: "ast-step-ico",
+                          children: renderRunIcon(jsx, "c-green", "r", ownActivitySource),
+                        }, "ico"),
+                      }, "rail"),
+                      jsx("span", {
+                        className: "ast-step-text",
+                        children: jsx("span", { className: "lbl", title: ownLabel, children: ownLabel }, "lbl"),
+                      }, "txt"),
+                    ],
+                  }, "sum"),
+                }, "step"),
+              }, "current-thread-live"),
+            }, "own-current")
+            : jsx("div", { className: "ast-empty", children: "No active tasks in this scope." }, "own-empty"),
         ];
       } else {
         const trackedItems = scopedIssues.filter(
@@ -7379,7 +7497,7 @@ export function NativeBottomPill({
     onKeyDown: onVoiceDockKeyDown,
   }, "inline-voice-dock");
 
-  const hasRunning = !isMomentoUnavailable && activeCount > 0;
+  const hasRunning = isCurrentThreadActive || (!isMomentoUnavailable && activeCount > 0);
   const hasWaiting = !isMomentoUnavailable && waitingCount > 0;
   const hasInput = !isMomentoUnavailable && questionCount > 0;
   const hasApproval = approvalCount > 0;
@@ -7424,7 +7542,7 @@ export function NativeBottomPill({
                 paused: false,
                 staticFleet: false,
               }, "ring"),
-              renderRunIcon(jsx, "c-green", "run", primaryTask),
+              renderRunIcon(jsx, "c-green", "run", ownActivitySource),
               jsx("span", { className: "lbl", title: ownLabel, children: ownLabel }, "lbl"),
               ...(primaryElapsed ? [jsx("time", { children: primaryElapsed }, "time")] : []),
             ],

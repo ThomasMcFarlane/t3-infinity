@@ -1098,6 +1098,36 @@ export function isRunningTask(item) {
   return RUNNING_TASK_STATUSES.has(status) || item.hasActiveLease === true;
 }
 
+function extractLiveActivityFields(primary, secondary, worker, lease) {
+  const sources = [lease, worker, primary, secondary];
+  const get = (...keys) => {
+    for (const src of sources) {
+      if (!src || typeof src !== "object") continue;
+      for (const key of keys) {
+        const val = src[key];
+        if (typeof val === "string" && val.trim().length > 0) {
+          return val.trim();
+        }
+      }
+    }
+    return null;
+  };
+  return {
+    activityKind: get("activityKind", "activity_kind"),
+    toolName: get("toolName", "tool_name"),
+    tool: get("tool"),
+    command: get("command", "cmd"),
+    activity: get("activity"),
+    currentActivity: get("currentActivity", "current_activity"),
+    statusDetail: get("statusDetail", "status_detail"),
+    action: get("action"),
+    category: get("category"),
+    kind: get("kind"),
+    phase: get("phase"),
+    activityLabel: get("activityLabel", "activity_label"),
+  };
+}
+
 /**
  * Merge orchestrator issues, optional full issue records, and workers into normalised
  * TaskFeedItems matching Momento's `buildFeedItems` 1:1.
@@ -1154,6 +1184,7 @@ export function buildFeedItems(orchestratorIssues = [], fullIssues = undefined, 
       agentSessionId: item.lease?.agent_session_id ?? worker?.agent_session_id ?? null,
       started_at: full?.started_at ?? item.started_at ?? null,
       updated_at: item.updated_at ?? full?.updated_at ?? "",
+      ...extractLiveActivityFields(item, full, worker, item.lease),
     });
   }
 
@@ -1192,6 +1223,7 @@ export function buildFeedItems(orchestratorIssues = [], fullIssues = undefined, 
       agentSessionId: worker?.agent_session_id ?? null,
       started_at: full.started_at ?? null,
       updated_at: full.updated_at ?? "",
+      ...extractLiveActivityFields(full, null, worker, null),
     });
   }
 
@@ -1244,6 +1276,7 @@ export function buildFeedItems(orchestratorIssues = [], fullIssues = undefined, 
       agentSessionId: worker.agent_session_id ?? null,
       started_at: null,
       updated_at: "",
+      ...extractLiveActivityFields(null, null, worker, null),
     });
   }
 
