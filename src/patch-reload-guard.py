@@ -11,7 +11,7 @@ PRELOAD_IMPORTS = (
 )
 
 ROUTER_IMPORTS = (
-    'import {guardedReload as trialGuardedReload}'
+    'import {guardedReload as trialGuardedReload,getSharedReloadGuard as trialGetSharedReloadGuard}'
     ' from "./reload-guard.mjs";\n'
 )
 
@@ -116,7 +116,8 @@ def patch_preload_helper_reload(code: str) -> str:
         f"const trialState=trialGetSharedReloadGuard?.();"
         f"const trialDismissed=Boolean(trialState?.hasDismissedReason?.(`vite:preloadError`));"
         f"if(!trialDismissed){ev_var}.preventDefault();"
-        f"setTimeout(()=>{{(!{ignored_set}.has({payload_var})||{forced_set}.has({payload_var}))&&{trigger_fn}({payload_var})}},0)}}"
+        f"setTimeout(()=>{{const trialShown=(!{ignored_set}.has({payload_var})||{forced_set}.has({payload_var}))&&{trigger_fn}({payload_var});"
+        f"if(!trialShown){{trialState?.rejectDeferredErrors?.(`vite:preloadError`,{payload_var})}}}},0)}}"
         f"else{{{trigger_fn}({payload_var})&&{ev_var}.preventDefault()}}}})}}"
     )
     code = code[: match.start()] + replacement + code[match.end() :]
@@ -127,7 +128,8 @@ def patch_preload_helper_reload(code: str) -> str:
         f"function {err_fn}({err_arg}){{"
         f"let {err_ev}=new Event(`vite:preloadError`,{{cancelable:!0}});"
         f"if({err_ev}.payload={err_arg},window.dispatchEvent({err_ev}),!{err_ev}.defaultPrevented)throw {err_arg};"
-        f"return new Promise(()=>{{}})}}"
+        f"const trialGuard=trialGetSharedReloadGuard?.();"
+        f"return trialGuard?.createDeferredErrorPromise?trialGuard.createDeferredErrorPromise({err_arg},`vite:preloadError`):Promise.reject({err_arg})}}"
     )
     return code[: err_match.start()] + err_replacement + code[err_match.end() :]
 
@@ -142,7 +144,10 @@ def patch_router_lazy_reload(code: str) -> str:
         f"{comp_var}=function({props_var}){{"
         f"if({should_reload_var}){{"
         f"const trialRes=trialGuardedReload(()=>{{window.location.reload();return!0}},{{reason:`tanstack-router-reload`,autoReload:!1}});"
-        f"if(trialRes.reloaded||(trialRes.deferred&&!trialRes.dismissed))throw new Promise(()=>{{}});}}"
+        f"if(trialRes.reloaded)throw new Promise(()=>{{}});"
+        f"if(trialRes.deferred&&!trialRes.dismissed){{"
+        f"const trialGuard=trialGetSharedReloadGuard?.();"
+        f"if(trialGuard?.waitForBannerDismiss)throw trialGuard.waitForBannerDismiss(`tanstack-router-reload`);}}}}"
     )
     return code[: match.start()] + replacement + code[match.end() :]
 

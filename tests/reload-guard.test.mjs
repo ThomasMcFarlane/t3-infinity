@@ -2206,3 +2206,122 @@ test("mo-vavexl: typing in sidebar Search does not claim draft is saved in compo
   assert.equal(msg, "Finish what you're typing, then reload when ready.");
   guard.uninstall();
 });
+
+test("mo-vavexl: non-composer textarea (e.g. Settings Theme JSON editor) does not claim draft saved in composer, while real chat composer does", () => {
+  const themeJsonTextarea = makeFakeElement({
+    tagName: "TEXTAREA",
+    value: '{"primary":"#3b82f6"}',
+    attrs: {
+      "aria-label": "Theme JSON",
+      placeholder: "Paste theme JSON...",
+    },
+  });
+  const { documentImpl: settingsDoc, windowImpl: settingsWin, body: settingsBody } = makeFakeDom({
+    editors: [themeJsonTextarea],
+    activeElement: themeJsonTextarea,
+  });
+  const settingsGuard = createReloadGuard({
+    windowImpl: settingsWin,
+    documentImpl: settingsDoc,
+    isVoiceActive: () => false,
+  });
+  settingsGuard.install();
+  settingsDoc.dispatch("keydown", { target: themeJsonTextarea, key: "}" });
+  settingsGuard.requestReload(() => true, { reason: "new-version" });
+
+  assert.equal(settingsBody.children.length, 1);
+  const settingsMsg = settingsBody.children[0].children[0].children[1].textContent;
+  assert.equal(settingsMsg.includes("Draft saved in composer"), false, `unexpected misleading message for Settings textarea: ${settingsMsg}`);
+  assert.equal(settingsMsg, "Finish what you're typing, then reload when ready.");
+  settingsGuard.uninstall();
+
+  // Real chat composer inside [data-chat-composer-stack="true"] DOES claim "Draft saved in composer."
+  const chatComposerTextarea = makeFakeElement({
+    tagName: "TEXTAREA",
+    value: "Hello from real chat composer",
+    closestMatches: { "data-chat-composer-stack": {} },
+  });
+  const { documentImpl: chatDoc, windowImpl: chatWin, body: chatBody } = makeFakeDom({
+    editors: [chatComposerTextarea],
+    activeElement: chatComposerTextarea,
+  });
+  const chatGuard = createReloadGuard({
+    windowImpl: chatWin,
+    documentImpl: chatDoc,
+    isVoiceActive: () => false,
+  });
+  chatGuard.install();
+  chatGuard.requestReload(() => true, { reason: "new-version" });
+
+  assert.equal(chatBody.children.length, 1);
+  const chatMsg = chatBody.children[0].children[0].children[1].textContent;
+  assert.equal(chatMsg, "Draft saved in composer. Reload when ready.");
+  chatGuard.uninstall();
+});
+
+test("mo-vavexl: dismissing update banner rejects deferred preload promises and resolves Suspense dismiss waiters for error-boundary recovery", async () => {
+  const { documentImpl, windowImpl, body } = makeFakeDom();
+  const dispatchedEvents = [];
+  windowImpl.dispatchEvent = (ev) => {
+    dispatchedEvents.push(ev);
+    return true;
+  };
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+  });
+  guard.install();
+
+  const dismissCallbacks = [];
+  guard.onBannerDismiss((detail) => dismissCallbacks.push(detail));
+
+  guard.requestReload(() => true, { reason: "vite:preloadError", autoReload: false });
+  assert.equal(body.children.length, 1);
+  assert.equal(guard.isDismissed("vite:preloadError"), false);
+
+  const startupErr = new Error("Failed to fetch dynamically imported module: startup.js");
+  const deferredPromise = guard.createDeferredErrorPromise(startupErr, "vite:preloadError");
+  const suspenseWaiter = guard.waitForBannerDismiss("vite:preloadError");
+
+  let settled = false;
+  let caughtErr = null;
+  let suspenseResolved = false;
+  const checkDeferred = deferredPromise.catch((err) => {
+    settled = true;
+    caughtErr = err;
+  });
+  const checkSuspense = suspenseWaiter.then(() => {
+    suspenseResolved = true;
+  });
+
+  // While banner is visible, promises stay pending so no unhandled rejection or premature crash occurs.
+  await Promise.resolve();
+  assert.equal(settled, false);
+  assert.equal(suspenseResolved, false);
+
+  // Clicking dismiss (x) rejects deferred preload promise with the exact original error
+  // and resolves the Suspense waiter so error boundaries can render Reload recovery UI.
+  const dismissBtn = body.children[0].children[1].children[1];
+  dismissBtn.click();
+  await Promise.all([checkDeferred, checkSuspense]);
+
+  assert.equal(guard.isDismissed("vite:preloadError"), true);
+  assert.equal(settled, true);
+  assert.equal(caughtErr, startupErr);
+  assert.equal(suspenseResolved, true);
+  assert.equal(dismissCallbacks.length, 1);
+  assert.equal(dismissCallbacks[0].reason, "vite:preloadError");
+  assert.ok(dispatchedEvents.some((ev) => ev?.type === "t3-reload-guard:dismissed"));
+
+  // Subsequent deferred promises while already dismissed reject immediately.
+  const secondErr = new Error("Failed to fetch dynamically imported module: settings.js");
+  await assert.rejects(
+    guard.createDeferredErrorPromise(secondErr, "vite:preloadError"),
+    (err) => err === secondErr,
+  );
+  // Subsequent waitForBannerDismiss while already dismissed resolves immediately.
+  await guard.waitForBannerDismiss("vite:preloadError");
+
+  guard.uninstall();
+});

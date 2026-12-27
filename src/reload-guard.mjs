@@ -211,7 +211,7 @@ const COMPOSER_SCOPE_SELECTOR =
   '[data-testid*="composer"], [data-workspace-area="composer"], [data-lexical-editor="true"]';
 
 const CHAT_COMPOSER_DRAFT_SELECTOR =
-  '[data-testid*="composer"], [data-workspace-area="composer"], [data-lexical-editor="true"], [data-t3-split-chat], .t3-native-bottom-pill';
+  '[data-chat-composer-stack="true"], [data-chat-composer-form="true"], [data-chat-composer-main-surface], [data-testid*="composer"], [data-workspace-area="composer"], [data-lexical-editor="true"], [data-t3-split-chat], .t3-native-bottom-pill';
 
 const NON_COMPOSER_INPUT_SELECTOR =
   '[data-slot="sidebar"], [data-app-sidebar], [data-sidebar], [role="search"], [data-t3-search-input]';
@@ -342,27 +342,18 @@ export function collectComposerEditors(documentImpl = globalThis.document ?? nul
 
 export function isChatComposerElement(element) {
   if (!element || isIgnoredInputElement(element)) return false;
-  if (typeof element.closest === "function" && element.closest(CHAT_COMPOSER_DRAFT_SELECTOR)) {
-    return true;
-  }
-  const tag = String(element.tagName ?? "").toUpperCase();
   if (typeof element.closest === "function" && element.closest(NON_COMPOSER_INPUT_SELECTOR)) {
     return false;
   }
-  if (tag === "INPUT") {
-    const rawType = typeof element.type === "string" && element.type
-      ? element.type
-      : typeof element.getAttribute === "function"
-        ? element.getAttribute("type") ?? "text"
-        : "text";
-    if (String(rawType).toLowerCase() === "search") return false;
-    const ariaLabel = typeof element.getAttribute === "function" ? element.getAttribute("aria-label") ?? "" : "";
-    const placeholder = typeof element.getAttribute === "function" ? element.getAttribute("placeholder") ?? "" : "";
-    if (/search|filter/i.test(ariaLabel) || /search|filter/i.test(placeholder)) return false;
+  if (typeof element.closest === "function" && element.closest(CHAT_COMPOSER_DRAFT_SELECTOR)) {
+    return true;
   }
-  return element.getAttribute?.("role") === "textbox" ||
-    element.getAttribute?.("data-lexical-editor") === "true" ||
-    tag === "TEXTAREA";
+  if (typeof element.getAttribute === "function") {
+    if (element.getAttribute("data-lexical-editor") === "true") return true;
+    const testId = element.getAttribute("data-testid") ?? "";
+    if (/composer/i.test(testId)) return true;
+  }
+  return false;
 }
 
 export function hasUnsentChatComposerText(documentImpl = globalThis.document ?? null) {
@@ -845,6 +836,8 @@ export function createReloadGuard({
   let dismissedVersion = null;
   let dismissedPendingDesktopVersion = false;
   let dismissedReasons = new Set();
+  let dismissListeners = new Set();
+  let pendingDeferredErrors = new Set();
   let versionCheckInFlight = false;
   let lastVersionCheckAt = -Infinity;
   let lastDesktopBlockedUnloadAt = -Infinity;
@@ -1315,8 +1308,86 @@ export function createReloadGuard({
     return executeReload(run, { fallbackToLocationReload: true });
   }
 
+  function onBannerDismiss(listener) {
+    if (typeof listener !== "function") return () => {};
+    dismissListeners.add(listener);
+    return () => {
+      dismissListeners.delete(listener);
+    };
+  }
+
+  function notifyBannerDismiss(detail) {
+    for (const listener of Array.from(dismissListeners)) {
+      try {
+        listener(detail);
+      } catch {
+        // Ignore dismiss listener errors.
+      }
+    }
+    try {
+      if (typeof windowImpl?.dispatchEvent === "function") {
+        const EventCtor = windowImpl.CustomEvent ?? windowImpl.Event ?? globalThis.CustomEvent ?? globalThis.Event;
+        if (typeof EventCtor === "function") {
+          const ev = EventCtor === (windowImpl.CustomEvent ?? globalThis.CustomEvent)
+            ? new EventCtor("t3-reload-guard:dismissed", { detail })
+            : new EventCtor("t3-reload-guard:dismissed");
+          if (ev && typeof ev === "object" && !("detail" in ev)) {
+            ev.detail = detail;
+          }
+          windowImpl.dispatchEvent(ev);
+        }
+      }
+    } catch {
+      // Ignore event dispatch errors on minimal shims.
+    }
+  }
+
+  function createDeferredErrorPromise(error, reason = "vite:preloadError") {
+    if (reason && dismissedReasons.has(reason)) {
+      return Promise.reject(error);
+    }
+    return new Promise((_resolve, reject) => {
+      const entry = {
+        error,
+        reason,
+        settle() {
+          if (!pendingDeferredErrors.delete(entry)) return;
+          unsubscribe();
+          reject(error);
+        },
+      };
+      const unsubscribe = onBannerDismiss(() => {
+        entry.settle();
+      });
+      pendingDeferredErrors.add(entry);
+    });
+  }
+
+  function rejectDeferredErrors(reason = null, targetError = undefined) {
+    for (const entry of Array.from(pendingDeferredErrors)) {
+      if (targetError !== undefined && entry.error !== targetError) continue;
+      if (!reason || entry.reason === reason) {
+        entry.settle();
+      }
+    }
+  }
+
+  function waitForBannerDismiss(reason = null) {
+    if (reason && dismissedReasons.has(reason)) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const unsubscribe = onBannerDismiss(() => {
+        unsubscribe();
+        resolve();
+      });
+    });
+  }
+
   function dismissPendingReload() {
     if (!pendingReload) return;
+    const dismissedReason = pendingReload.reason ?? null;
+    const dismissedVer = pendingReload.version ?? null;
     pendingReload.dismissed = true;
     if (pendingReload.version) {
       dismissedVersion = pendingReload.version;
@@ -1326,10 +1397,16 @@ export function createReloadGuard({
     }
     if (pendingReload.reason) {
       dismissedReasons.add(pendingReload.reason);
+      if (pendingReload.reason === "vite:preloadError") {
+        dismissedReasons.add("tanstack-router-reload");
+      } else if (pendingReload.reason === "tanstack-router-reload") {
+        dismissedReasons.add("vite:preloadError");
+      }
     }
     clearIdleTimer();
     stopPolling();
     removeBanner();
+    notifyBannerDismiss({ reason: dismissedReason, version: dismissedVer });
   }
 
   function scheduleIdleCheck() {
@@ -1592,6 +1669,8 @@ export function createReloadGuard({
     revokeBeforeUnloadBypass();
     lastDesktopBlockedUnloadAt = -Infinity;
     dismissedPendingDesktopVersion = false;
+    dismissListeners.clear();
+    pendingDeferredErrors.clear();
     pendingReload = null;
     removeBanner();
     for (const cleanup of cleanups) {
@@ -1614,6 +1693,11 @@ export function createReloadGuard({
     dismissPendingReload,
     hasPendingReload: () => Boolean(pendingReload && !pendingReload.dismissed),
     hasDismissedReason: (reason) => Boolean(reason && dismissedReasons.has(reason)),
+    isDismissed: (reason) => (reason ? dismissedReasons.has(reason) : Boolean(pendingReload?.dismissed || dismissedReasons.size > 0)),
+    onBannerDismiss,
+    createDeferredErrorPromise,
+    rejectDeferredErrors,
+    waitForBannerDismiss,
     checkIdleNow: () => scheduleIdleCheck(),
     checkForNewVersion,
     startVersionPolling,
