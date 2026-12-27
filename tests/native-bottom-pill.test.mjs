@@ -3247,7 +3247,7 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
   // 4. Multi-line .mo-composer textarea + Paperclip attach + Microphone dictation + Submit
   const ta = findOne(detailForm, (n) => n.props?.["data-t3-pill-free-text"] === "true");
   assert.equal(ta?.type, "textarea");
-  assert.equal(ta?.props?.placeholder, "Other... (Shift+Enter for new line)");
+  assert.equal(ta?.props?.placeholder, "Add a note or custom answer…");
   const fileInput = findOne(detailForm, (n) => n.props?.["data-t3-pill-file-input"] === "true");
   assert.ok(fileInput, "hidden file input renders for Paperclip button");
   assert.ok(findOne(detailForm, (n) => n.props?.["data-t3-pill-attach"] === "true"), "Paperclip attach button renders");
@@ -5916,6 +5916,13 @@ test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize
           { id: "opt-y", label: "Y" },
         ],
       },
+      {
+        id: "p3",
+        prompt: "No free text and no options",
+        multi_select: false,
+        allow_free_text: false,
+        options: [],
+      },
     ],
     draft_answers: {
       p1: {
@@ -5925,6 +5932,10 @@ test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize
       },
       p2: {
         selected_option_ids: ["opt-x", "opt-y", "opt-x", "unknown"],
+        free_text: "keep choice note",
+      },
+      p3: {
+        selected_option_ids: [],
         free_text: "should be ignored",
       },
     },
@@ -5933,7 +5944,8 @@ test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize
   const hydrated = hydrateDraftsFromQuestion(question);
   assert.deepEqual(hydrated, {
     p1: { selectedOptionIds: ["opt-a"], freeText: "hello world" },
-    p2: { selectedOptionIds: ["opt-x", "opt-y"], freeText: "" },
+    p2: { selectedOptionIds: ["opt-x", "opt-y"], freeText: "keep choice note" },
+    p3: { selectedOptionIds: [], freeText: "" },
   });
 
   assert.deepEqual(buildPromptDraftPayload(question.prompts[0], hydrated.p1), {
@@ -5941,10 +5953,12 @@ test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize
     selected_labels: ["Alpha"],
     free_text: "hello world",
   });
-  assert.deepEqual(buildPromptDraftPayload(question.prompts[1], { selectedOptionIds: ["opt-y"], freeText: "ignored" }), {
+  assert.deepEqual(buildPromptDraftPayload(question.prompts[1], { selectedOptionIds: ["opt-y"], freeText: "keep choice note" }), {
     selected_option_ids: ["opt-y"],
     selected_labels: ["Y"],
+    free_text: "keep choice note",
   });
+  assert.equal(buildPromptDraftPayload(question.prompts[2], { selectedOptionIds: [], freeText: "ignored" }), null);
   assert.equal(buildPromptDraftPayload(question.prompts[0], { selectedOptionIds: [], freeText: "   " }), null);
 });
 
@@ -7352,6 +7366,70 @@ test("NativeBottomPill R5: multi-prompt pagehide keeps in-flight Q1, UTF-8 byte 
   }
 });
 
+test("mo-tda0su: expanded native bottom pill opens out of document flow as an upward overlay with reserved collapsed height and no vertical clipping", () => {
+  const pillCss = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
+  const slotCss = fs.readFileSync(path.join(__dirname, "../src/composer-widget-slot.css"), "utf8");
+
+  // 1. .t3-native-bottom-pill reserves only the collapsed pill footprint and never clips vertically.
+  const rootMatch = pillCss.match(/\.t3-native-bottom-pill\s*\{([^}]*)\}/);
+  assert.ok(rootMatch, ".t3-native-bottom-pill rule must exist");
+  const rootBody = rootMatch[1];
+  assert.match(rootBody, /--t3-np-collapsed-h:\s*38px/);
+  assert.match(rootBody, /--t3-np-pad-top:\s*6px/);
+  assert.match(rootBody, /--t3-np-pad-bottom:\s*8px/);
+  assert.match(rootBody, /min-height:\s*calc\(var\(--t3-np-collapsed-h\)\s*\+\s*var\(--t3-np-pad-top\)\s*\+\s*var\(--t3-np-pad-bottom\)\)/);
+  assert.match(rootBody, /overflow-x:\s*clip/);
+  assert.match(rootBody, /overflow-y:\s*visible/);
+
+  // 2. Expanded / animating .ast-shell opens out of document flow anchored to bottom of pill footprint.
+  const openShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell:not\(\.is-closed\)\s*\{([^}]*)\}/);
+  assert.ok(openShellMatch, ".ast-shell:not(.is-closed) overlay rule must exist");
+  const openShellBody = openShellMatch[1];
+  assert.match(openShellBody, /position:\s*absolute/);
+  assert.match(openShellBody, /bottom:\s*var\(--t3-np-pad-bottom\)/);
+  assert.match(openShellBody, /z-index:\s*30/);
+  assert.match(openShellBody, /left:\s*0/);
+  assert.match(openShellBody, /right:\s*0/);
+  assert.match(openShellBody, /margin-inline:\s*auto/);
+  assert.match(openShellBody, /max-height:\s*min\(72vh,\s*calc\(100dvh\s*-\s*180px\)\)/);
+  assert.doesNotMatch(openShellBody, /max-height:\s*100%/);
+
+  // 3. Animating shell keeps viewport-bounded max-height instead of collapsing to 100% of reserved slot.
+  const animShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-height-anim\s*\{([^}]*)\}/);
+  assert.ok(animShellMatch, ".ast-shell.is-height-anim rule must exist");
+  assert.match(animShellMatch[1], /max-height:\s*min\(72vh,\s*calc\(100dvh\s*-\s*180px\)\)/);
+  assert.doesNotMatch(animShellMatch[1], /max-height:\s*100%/);
+
+  // 4. Collapsed .ast-shell stays in normal flow so stale banners still fit cleanly.
+  const closedShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-closed\s*\{([^}]*)\}/);
+  assert.ok(closedShellMatch, ".ast-shell.is-closed rule must exist");
+  assert.match(closedShellMatch[1], /position:\s*relative/);
+
+  // 5. Lightbox remains above the expanded overlay.
+  const lightboxMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.mo-preview-lightbox\s*\{([^}]*)\}/);
+  assert.ok(lightboxMatch, ".mo-preview-lightbox rule must exist");
+  assert.match(lightboxMatch[1], /position:\s*fixed/);
+  assert.match(lightboxMatch[1], /z-index:\s*9999/);
+
+  // 6. Ancestors do not clip vertically.
+  const stackMatch = slotCss.match(/\[data-chat-composer-stack="true"\]\s*\{([^}]*)\}/);
+  assert.ok(stackMatch, "[data-chat-composer-stack=\"true\"] rule must exist");
+  assert.match(stackMatch[1], /overflow-y:\s*visible/);
+
+  const slotMatch = slotCss.match(/\.t3-composer-widget-slot\s*\{([^}]*)\}/);
+  assert.ok(slotMatch, ".t3-composer-widget-slot rule must exist");
+  assert.match(slotMatch[1], /overflow-x:\s*clip/);
+  assert.match(slotMatch[1], /overflow-y:\s*visible/);
+
+  const widgetsMatch = slotCss.match(/\.t3-composer-pill-widgets\s*\{([^}]*)\}/);
+  assert.ok(widgetsMatch, ".t3-composer-pill-widgets rule must exist");
+  assert.match(widgetsMatch[1], /overflow-x:\s*clip/);
+  assert.match(widgetsMatch[1], /overflow-y:\s*visible/);
+
+  // 7. Mobile (<=400px) updates padding variables consistently so overlay bottom stays locked.
+  assert.match(pillCss, /@media\s*\(max-width:\s*400px\)\s*\{[\s\S]*?--t3-np-pad-top:\s*4px;[\s\S]*?--t3-np-pad-x:\s*4px;[\s\S]*?--t3-np-pad-bottom:\s*6px;/);
+});
+
 test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input, own, waiting) for 1 item and 2+ items, Back-to-list, and tab-switch reset", () => {
   const fakeClient = {
     async listQuestions() { return []; },
@@ -8179,4 +8257,273 @@ test("NativeBottomPill R5: option-based approval with top-level expiry shows cou
   } finally {
     Date.now = origDateNow;
   }
+});
+
+test("mo-plsitt: optional note input renders on single-choice and multi-choice prompts regardless of allow_free_text, enforces validation, and persists/submits free_text alongside selected_option_ids", async () => {
+  const host = makeStatefulReact();
+  const submittedPayloads = [];
+  const draftCalls = [];
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+    async saveQuestionDraft(id, draftAnswers, options) {
+      draftCalls.push({ id, draftAnswers, options });
+      return { id, draft_answers: draftAnswers };
+    },
+    async answerQuestion(id, body) {
+      submittedPayloads.push({ id, body });
+      return { ok: true };
+    },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  // Case 1: single-choice with allow_free_text: false
+  const singleNoFree = {
+    id: "moq-plsitt-1",
+    title: "Choose deployment target",
+    status: "open",
+    thread_key: "hq0:t-1",
+    prompts: [
+      {
+        id: "p-single",
+        prompt: "Where should we deploy?",
+        multi_select: false,
+        allow_free_text: false,
+        options: [
+          { id: "staging", label: "Staging" },
+          { id: "prod", label: "Production" },
+        ],
+      },
+    ],
+  };
+
+  // Case 2: multi-choice with allow_free_text: false + restored draft
+  const multiNoFreeRestored = {
+    id: "moq-plsitt-2",
+    title: "Select checks",
+    status: "open",
+    thread_key: "hq0:t-1",
+    prompts: [
+      {
+        id: "p-multi",
+        prompt: "Which checks to run?",
+        multi_select: true,
+        allow_free_text: false,
+        options: [
+          { id: "lint", label: "Lint" },
+          { id: "unit", label: "Unit tests" },
+          { id: "e2e", label: "E2E" },
+        ],
+      },
+    ],
+    draft_answers: {
+      "p-multi": {
+        selected_option_ids: ["lint", "unit"],
+        selected_labels: ["Lint", "Unit tests"],
+        free_text: "restored multi note",
+      },
+    },
+  };
+
+  // Case 3: single-choice with allow_free_text: true
+  const singleWithFree = {
+    id: "moq-plsitt-3",
+    title: "Pick strategy",
+    status: "open",
+    thread_key: "hq0:t-1",
+    prompts: [
+      {
+        id: "p-free",
+        prompt: "Rollout strategy?",
+        multi_select: false,
+        allow_free_text: true,
+        options: [
+          { id: "canary", label: "Canary" },
+          { id: "blue-green", label: "Blue/Green" },
+        ],
+      },
+    ],
+  };
+
+  const makeRenderer = (questions) => () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+      initialQuestions: questions,
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return tree;
+  };
+
+  // --- Test Case 1: single-choice, allow_free_text: false ---
+  const render1 = makeRenderer([singleNoFree]);
+  let tree = render1();
+  tree = openQuestionRow(tree, render1, "moq-plsitt-1");
+  let noteInput = findOne(tree, (n) => n.props?.["data-t3-pill-free-text"] === "true");
+  assert.ok(noteInput, "note textarea must render even when allow_free_text is false");
+  assert.equal(noteInput.props.placeholder, "Optional note (sent with your selection)…");
+  let composer = findOne(tree, (n) => n.props?.["data-t3-pill-composer"] === "true");
+  assert.equal(composer.props["data-t3-pill-note-mode"], "note-only");
+
+  // Type a note WITHOUT selecting any option -> submit MUST remain disabled and validation invalid
+  noteInput.props.onChange({ target: { value: "deploy after QA" } });
+  tree = render1();
+  let submitBtn = findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit");
+  assert.equal(submitBtn.props.disabled, true, "note-only submit must be blocked when allow_free_text is false");
+  assert.equal(validateQuestionDrafts(singleNoFree, { "p-single": { selectedOptionIds: [], freeText: "deploy after QA" } }).valid, false);
+
+  // Select an option -> note MUST NOT be wiped, submit becomes enabled
+  const stagingBtn = findOne(tree, (n) => n.props?.["data-t3-pill-option-id"] === "staging");
+  stagingBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render1();
+  noteInput = findOne(tree, (n) => n.props?.["data-t3-pill-free-text"] === "true");
+  assert.equal(noteInput.props.value, "deploy after QA", "selecting an option must not wipe the typed note");
+  submitBtn = findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit");
+  assert.equal(submitBtn.props.disabled, false, "submit enabled once option is selected");
+
+  // Draft save on option toggle persisted BOTH selected_option_ids and free_text
+  await new Promise((r) => setTimeout(r, 0));
+  const lastDraft1 = draftCalls.at(-1);
+  assert.ok(lastDraft1, "expected PUT draft call after selecting option");
+  assert.deepEqual(lastDraft1.draftAnswers["p-single"], {
+    selected_option_ids: ["staging"],
+    selected_labels: ["Staging"],
+    free_text: "deploy after QA",
+  });
+
+  // Switch option from staging to prod -> note stays intact
+  findOne(tree, (n) => n.props?.["data-t3-pill-option-id"] === "prod").props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render1();
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-free-text"] === "true").props.value, "deploy after QA");
+
+  // Edit note -> selected option stays intact
+  findOne(tree, (n) => n.props?.["data-t3-pill-free-text"] === "true").props.onChange({ target: { value: "prod after freeze" } });
+  tree = render1();
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-option-id"] === "prod").props["aria-checked"],
+    "true",
+    "typing a note must not clear selected option",
+  );
+
+  // Submit sends BOTH selected_option_ids and free_text
+  const form1 = findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-plsitt-1");
+  form1.props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(submittedPayloads.length, 1);
+  assert.deepEqual(submittedPayloads[0], {
+    id: "moq-plsitt-1",
+    body: {
+      answers: {
+        "p-single": {
+          selected_option_ids: ["prod"],
+          selected_labels: ["Production"],
+          free_text: "prod after freeze",
+        },
+      },
+      answer_source: null,
+    },
+  });
+  host.cleanup();
+
+  // --- Test Case 2: multi-choice, allow_free_text: false, draft restored from server ---
+  const host2 = makeStatefulReact();
+  const fakeClient2 = {
+    ...fakeClient,
+    async listQuestionsForThread() { return [multiNoFreeRestored]; },
+  };
+  const render2 = () => {
+    host2.reset();
+    const t = NativeBottomPill({
+      React: host2.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient2,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+    });
+    host2.flush();
+    return t;
+  };
+  render2();
+  await new Promise((r) => setTimeout(r, 15));
+  let tree2 = openQuestionRow(render2(), render2, "moq-plsitt-2");
+  assert.equal(findOne(tree2, (n) => n.props?.["data-t3-pill-free-text"] === "true").props.value, "restored multi note");
+  assert.equal(findOne(tree2, (n) => n.props?.["data-t3-pill-option-id"] === "lint").props["aria-checked"], "true");
+  assert.equal(findOne(tree2, (n) => n.props?.["data-t3-pill-option-id"] === "unit").props["aria-checked"], "true");
+
+  // Toggle E2E on -> note preserved, submit sends all three options + note
+  findOne(tree2, (n) => n.props?.["data-t3-pill-option-id"] === "e2e").props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree2 = render2();
+  assert.equal(findOne(tree2, (n) => n.props?.["data-t3-pill-free-text"] === "true").props.value, "restored multi note");
+  findOne(tree2, (n) => n.props?.["data-t3-pill-question-id"] === "moq-plsitt-2").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(submittedPayloads[1], {
+    id: "moq-plsitt-2",
+    body: {
+      answers: {
+        "p-multi": {
+          selected_option_ids: ["lint", "unit", "e2e"],
+          selected_labels: ["Lint", "Unit tests", "E2E"],
+          free_text: "restored multi note",
+        },
+      },
+      answer_source: null,
+    },
+  });
+  host2.cleanup();
+
+  // --- Test Case 3: single-choice, allow_free_text: true (placeholder + note-only OR option+note) ---
+  const host3 = makeStatefulReact();
+  const render3 = () => {
+    host3.reset();
+    const t = NativeBottomPill({
+      React: host3.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+      initialQuestions: [singleWithFree],
+      disableLiveUpdates: true,
+    });
+    host3.flush();
+    return t;
+  };
+  let tree3 = render3();
+  tree3 = openQuestionRow(tree3, render3, "moq-plsitt-3");
+  const ta3 = findOne(tree3, (n) => n.props?.["data-t3-pill-free-text"] === "true");
+  assert.equal(ta3.props.placeholder, "Add a note or custom answer…");
+  assert.equal(findOne(tree3, (n) => n.props?.["data-t3-pill-composer"] === "true").props["data-t3-pill-note-mode"], "free-text-or-note");
+  ta3.props.onChange({ target: { value: "custom answer alone" } });
+  tree3 = render3();
+  assert.equal(findOne(tree3, (n) => n.props?.["data-t3-pill-action"] === "submit").props.disabled, false, "free_text alone allowed when allow_free_text is true");
+  // Now also select Canary -> both sent together
+  findOne(tree3, (n) => n.props?.["data-t3-pill-option-id"] === "canary").props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree3 = render3();
+  findOne(tree3, (n) => n.props?.["data-t3-pill-question-id"] === "moq-plsitt-3").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(submittedPayloads[2], {
+    id: "moq-plsitt-3",
+    body: {
+      answers: {
+        "p-free": {
+          selected_option_ids: ["canary"],
+          selected_labels: ["Canary"],
+          free_text: "custom answer alone",
+        },
+      },
+      answer_source: null,
+    },
+  });
+  host3.cleanup();
 });
