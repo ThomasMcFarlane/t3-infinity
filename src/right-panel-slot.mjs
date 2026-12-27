@@ -1242,8 +1242,32 @@ export function RightPanelSurfaceFrame({
       const doc = globalThis.document ?? null;
       let leftTab = false;
       let fired = false;
+      let blurCheckTimer = null;
+
+      const cancelPendingBlurCheck = () => {
+        if (blurCheckTimer !== null) {
+          clearTimeout(blurCheckTimer);
+          blurCheckTimer = null;
+        }
+      };
+
+      const isFocusInsideIframeOrDoc = () => {
+        if (!doc) return false;
+        const active = doc.activeElement;
+        if (iframeRef.current && active === iframeRef.current) {
+          return true;
+        }
+        if (active && String(active.tagName ?? "").toUpperCase() === "IFRAME") {
+          return true;
+        }
+        if (typeof doc.hasFocus === "function" && doc.hasFocus()) {
+          return true;
+        }
+        return false;
+      };
 
       const disarm = () => {
+        cancelPendingBlurCheck();
         win.removeEventListener("blur", onBlur);
         win.removeEventListener("focus", onReturn);
         if (doc && typeof doc.removeEventListener === "function") {
@@ -1255,17 +1279,27 @@ export function RightPanelSurfaceFrame({
       };
 
       const onBlur = () => {
-        if (doc) {
-          // Moving focus into the iframe or staying focused inside the top-level
-          // document is not a genuine departure from T3.
-          if (iframeRef.current && doc.activeElement === iframeRef.current) {
-            return;
-          }
-          if (typeof doc.hasFocus === "function" && doc.hasFocus()) {
-            return;
-          }
+        if (isFocusInsideIframeOrDoc()) {
+          cancelPendingBlurCheck();
+          return;
         }
-        leftTab = true;
+        // In Firefox, moving focus into an iframe (or back to the toolbar)
+        // transiently fires window blur while document.activeElement is BODY
+        // and document.hasFocus() is false. Defer the departure check by one
+        // macrotask so focus settles before marking a genuine departure.
+        cancelPendingBlurCheck();
+        blurCheckTimer = setTimeout(() => {
+          blurCheckTimer = null;
+          if (fired) return;
+          if (doc?.visibilityState === "hidden") {
+            leftTab = true;
+            return;
+          }
+          if (isFocusInsideIframeOrDoc()) {
+            return;
+          }
+          leftTab = true;
+        }, 0);
       };
 
       const triggerOnce = () => {
@@ -1276,15 +1310,18 @@ export function RightPanelSurfaceFrame({
       };
 
       const onReturn = () => {
+        cancelPendingBlurCheck();
         triggerOnce();
       };
 
       const onVisibilityChange = () => {
         if (doc?.visibilityState === "hidden") {
+          cancelPendingBlurCheck();
           leftTab = true;
           return;
         }
         if (doc?.visibilityState === "visible") {
+          cancelPendingBlurCheck();
           triggerOnce();
         }
       };

@@ -2242,9 +2242,12 @@ test("mo-o34vkp: direct-mode sandbox escapes popups, Reload preserves deep link,
     }
 
     // (a2) Ctrl-click + iframe-to-toolbar focus move (blur while hasFocus() true or activeElement is iframe) must NOT arm/consume reload
+    const flushTimers = () => new Promise((resolve) => setTimeout(resolve, 10));
+
     fakeDocument.activeElement = crossOriginIframeEl;
     fakeDocument._hasFocus = false;
     fakeWindow.dispatch("blur");
+    await flushTimers();
     fakeDocument.activeElement = null;
     fakeDocument._hasFocus = true;
     fakeWindow.dispatch("focus");
@@ -2254,14 +2257,39 @@ test("mo-o34vkp: direct-mode sandbox escapes popups, Reload preserves deep link,
     fakeDocument.activeElement = null;
     fakeDocument._hasFocus = true;
     fakeWindow.dispatch("blur");
+    await flushTimers();
     fakeWindow.dispatch("focus");
     assert.equal(render().props.children[1].props.key, keyBeforeAuth);
     assert.equal(winListeners.get("focus")?.size ?? 0, 1);
 
-    // (b) Genuine top-level window blur (hasFocus() === false, activeElement !== iframe) -> focus triggers ONCE and disarms
+    // (a3) Firefox transient blur: activeElement is BODY and hasFocus() is false during blur,
+    // then settles onto an IFRAME (or toolbar) before returning -> must NOT arm/consume reload
+    fakeDocument.activeElement = { tagName: "BODY" };
+    fakeDocument._hasFocus = false;
+    fakeWindow.dispatch("blur");
+    fakeDocument.activeElement = { tagName: "IFRAME" };
+    await flushTimers();
+    fakeDocument.activeElement = { tagName: "BODY" };
+    fakeDocument._hasFocus = true;
+    fakeWindow.dispatch("focus");
+    assert.equal(render().props.children[1].props.key, keyBeforeAuth);
+    assert.equal(winListeners.get("focus")?.size ?? 0, 1);
+
+    // (a4) Firefox transient blur where window focus fires before the deferred check runs -> cancelled cleanly
+    fakeDocument.activeElement = { tagName: "BODY" };
+    fakeDocument._hasFocus = false;
+    fakeWindow.dispatch("blur");
+    fakeDocument._hasFocus = true;
+    fakeWindow.dispatch("focus");
+    await flushTimers();
+    assert.equal(render().props.children[1].props.key, keyBeforeAuth);
+    assert.equal(winListeners.get("focus")?.size ?? 0, 1);
+
+    // (b) Genuine top-level window blur (hasFocus() === false, activeElement !== iframe after settling) -> focus triggers ONCE and disarms
     fakeDocument.activeElement = null;
     fakeDocument._hasFocus = false;
     fakeWindow.dispatch("blur");
+    await flushTimers();
     fakeDocument._hasFocus = true;
     fakeWindow.dispatch("focus");
     const treeAfterReturn = render();
@@ -2289,16 +2317,21 @@ test("mo-o34vkp: direct-mode sandbox escapes popups, Reload preserves deep link,
     assert.equal(winListeners.get("focus")?.size ?? 0, 0);
     assert.equal(docListeners.get("visibilitychange")?.size ?? 0, 0);
 
-    // Re-arming and unmounting cleans up listeners without firing reload
+    // Re-arming and unmounting cleans up listeners and pending blur timer without firing reload
     const keyBeforeUnmount = treeAfterVis.props.children[1].props.key;
     treeAfterVis.props.children[0].props.children[3].props.onClick();
     assert.equal(winListeners.get("focus")?.size ?? 0, 1);
+    fakeDocument.activeElement = { tagName: "BODY" };
+    fakeDocument._hasFocus = false;
+    fakeWindow.dispatch("blur");
     for (const cleanup of cleanups) cleanup();
+    await flushTimers();
     assert.equal(winListeners.get("blur")?.size ?? 0, 0);
     assert.equal(winListeners.get("focus")?.size ?? 0, 0);
     assert.equal(docListeners.get("visibilitychange")?.size ?? 0, 0);
     fakeDocument._hasFocus = false;
     fakeWindow.dispatch("blur");
+    await flushTimers();
     fakeDocument._hasFocus = true;
     fakeWindow.dispatch("focus");
     const treeAfterUnmount = render();
