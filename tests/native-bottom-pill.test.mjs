@@ -14445,3 +14445,130 @@ test("mo-58bvcr: collapsed pill stays collapsed when approval arrives (badge upd
 
   host.cleanup();
 });
+
+test("mo-ra0rim R8: lightbox saves opener focus before showModal, closes retained dialog ref on teardown, and restores focus to opener", () => {
+  const origDocument = globalThis.document;
+  const host = makeStatefulReact();
+  const focusCalls = [];
+  const openerEl = {
+    tagName: "BUTTON",
+    isConnected: true,
+    focus() {
+      focusCalls.push("opener");
+      fakeDoc.activeElement = openerEl;
+    },
+  };
+  const closeBtnEl = {
+    tagName: "BUTTON",
+    isConnected: true,
+    focus() {
+      focusCalls.push("close");
+      fakeDoc.activeElement = closeBtnEl;
+    },
+  };
+  const bodyEl = { tagName: "BODY", isConnected: true };
+  const fakeDoc = { activeElement: openerEl, body: bodyEl };
+  globalThis.document = fakeDoc;
+
+  let showModalCalls = 0;
+  let dialogCloseCalls = 0;
+  const dialogEl = {
+    open: false,
+    showModal() {
+      showModalCalls += 1;
+      this.open = true;
+      // Simulate real browser showModal() moving activeElement before JS continues.
+      fakeDoc.activeElement = closeBtnEl;
+    },
+    close() {
+      dialogCloseCalls += 1;
+      this.open = false;
+      fakeDoc.activeElement = bodyEl;
+    },
+  };
+
+  try {
+    const initialQuestions = [
+      {
+        id: "moq-r8-focus",
+        title: "Inspect HTML preview",
+        status: "open",
+        thread_key: "hq0:t-r8-focus",
+        prompts: [
+          {
+            id: "p1",
+            prompt: "Review mockup",
+            required: false,
+            options: [
+              {
+                id: "opt-html",
+                label: "Option HTML",
+                preview: { html: "<p>Hello preview</p>" },
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    let dialogRefObj = null;
+    const renderPill = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: {
+          listQuestions: async () => initialQuestions,
+          listIssues: async () => [],
+          listWaitingIssues: async () => [],
+          listProjects: async () => [],
+          startLiveUpdates: () => () => {},
+        },
+        context: { chatKey: "hq0:t-r8-focus", threadId: "t-r8-focus", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+        initialQuestions,
+        disableLiveUpdates: true,
+      });
+      const dlgNode = findOne(tree, (n) => n.type === "dialog" && n.props?.["data-t3-pill-lightbox"] === "true");
+      if (dlgNode?.props?.ref) {
+        dialogRefObj = dlgNode.props.ref;
+        dialogRefObj.current = dialogEl;
+      } else if (dialogRefObj) {
+        // Simulate React detaching the ref when the <dialog> unmounts.
+        dialogRefObj.current = null;
+      }
+      const closeBtnNode = findOne(tree, (n) => n.type === "button" && n.props?.className === "mo-preview-lightbox-close");
+      if (closeBtnNode?.props?.ref) {
+        closeBtnNode.props.ref.current = closeBtnEl;
+      }
+      host.flush();
+      return tree;
+    };
+
+    openQuestionRow(renderPill(), renderPill, "moq-r8-focus");
+    const detailTree = renderPill();
+    const zoomBtn = findOne(detailTree, (n) => n.type === "button" && n.props?.className === "mo-preview-zoom-btn");
+    assert.ok(zoomBtn, "Zoom button should render for HTML preview");
+
+    // Focus is on the Zoom opener button right before clicking it.
+    fakeDoc.activeElement = openerEl;
+    zoomBtn.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+
+    const openTree = renderPill();
+    assert.equal(showModalCalls, 1, "dialog.showModal() should be called once");
+    assert.equal(fakeDoc.activeElement, closeBtnEl, "close button should hold focus while lightbox is open");
+
+    const closeBtn = findOne(openTree, (n) => n.type === "button" && n.props?.className === "mo-preview-lightbox-close");
+    assert.ok(closeBtn, "lightbox close button should render");
+    closeBtn.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+
+    renderPill();
+    assert.ok(dialogCloseCalls >= 1, "retained dialog ref must be closed during teardown even after ref detaches");
+    assert.equal(fakeDoc.activeElement, openerEl, "focus must be restored to the Zoom opener button, not BODY");
+    assert.equal(focusCalls.at(-1), "opener");
+  } finally {
+    host.cleanup();
+    globalThis.document = origDocument;
+  }
+});

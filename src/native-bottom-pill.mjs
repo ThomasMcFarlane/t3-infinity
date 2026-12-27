@@ -5253,8 +5253,11 @@ export function NativeBottomPill({
   useEffect(() => {
     const wasOpen = lightboxOpenRef.current;
     lightboxOpenRef.current = isLightboxOpen;
+    const dlg = lightboxDialogRef.current;
+    if (isLightboxOpen && !wasOpen) {
+      lightboxPrevFocusRef.current = globalThis?.document?.activeElement ?? null;
+    }
     if (isLightboxOpen) {
-      const dlg = lightboxDialogRef.current;
       if (dlg && !dlg.open && typeof dlg.showModal === "function") {
         try {
           dlg.showModal();
@@ -5262,11 +5265,17 @@ export function NativeBottomPill({
           // Best-effort top-layer modal promotion.
         }
       }
-    }
-    if (isLightboxOpen && !wasOpen) {
-      lightboxPrevFocusRef.current = globalThis?.document?.activeElement ?? null;
-      lightboxCloseBtnRef.current?.focus?.();
+      if (!wasOpen) {
+        lightboxCloseBtnRef.current?.focus?.();
+      }
     } else if (!isLightboxOpen && wasOpen) {
+      if (dlg && dlg.open && typeof dlg.close === "function") {
+        try {
+          dlg.close();
+        } catch {
+          // Best-effort modal teardown.
+        }
+      }
       const prevEl = lightboxPrevFocusRef.current;
       lightboxPrevFocusRef.current = null;
       if (prevEl && prevEl.isConnected !== false && typeof prevEl.focus === "function") {
@@ -5278,7 +5287,6 @@ export function NativeBottomPill({
       }
     }
     return () => {
-      const dlg = lightboxDialogRef.current;
       if (dlg && dlg.open && typeof dlg.close === "function") {
         try {
           dlg.close();
