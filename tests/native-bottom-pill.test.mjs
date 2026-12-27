@@ -10298,3 +10298,122 @@ test("mo-rr0n3q R1-4: cached items from Thread A do not enable silent retry in u
 
   host.cleanup();
 });
+
+test("mo-rr0n3q R2: listQuestionsForThread prioritizes auth and non-transient 4xx errors over earlier 503 without silent retry", async () => {
+  const cases = [
+    {
+      name: "scoped 503 + bare 403 + global 503 -> immediate HTTP 403",
+      statusByKey: new Map([["hq0:t-mix", 503], ["t-mix", 403], [null, 503]]),
+      expectedStatus: 403,
+    },
+    {
+      name: "scoped 503 + bare 503 + global 401 -> immediate HTTP 401",
+      statusByKey: new Map([["hq0:t-mix", 503], ["t-mix", 503], [null, 401]]),
+      expectedStatus: 401,
+    },
+    {
+      name: "scoped 503 + bare 503 + global 400 -> immediate HTTP 400",
+      statusByKey: new Map([["hq0:t-mix", 503], ["t-mix", 503], [null, 400]]),
+      expectedStatus: 400,
+    },
+    {
+      name: "scoped 200 + bare 403 + global 503 -> auth error never masked by partial success",
+      statusByKey: new Map([["hq0:t-mix", 200], ["t-mix", 403], [null, 503]]),
+      expectedStatus: 403,
+    },
+  ];
+
+  for (const tc of cases) {
+    const host = makeStatefulReact();
+    let onRefresh;
+    let shouldFail = false;
+    let failRequests = 0;
+    const cachedQuestion = {
+      id: `q-r2-${tc.expectedStatus}`,
+      title: "Cached question",
+      status: "open",
+      thread_key: "hq0:t-mix",
+      prompts: [{ id: "p-1", prompt: "Keep?", options: [{ id: "yes", label: "Yes" }] }],
+    };
+
+    const client = createMomentoApiClient({
+      origin: "https://momento.dynacom.dev",
+      tokenExchangeImpl: async () => ({
+        token: "tok-test",
+        expires_at: new Date(Date.now() + 3600_000).toISOString(),
+      }),
+      fetchImpl: async (url) => {
+        const parsed = new URL(url);
+        if (parsed.pathname.startsWith("/api/v1/questions")) {
+          if (!shouldFail) {
+            return new Response(JSON.stringify({ items: [cachedQuestion] }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          failRequests += 1;
+          const tk = parsed.searchParams.get("thread_key");
+          const code = tc.statusByKey.get(tk) ?? 503;
+          if (code === 200) {
+            return new Response(JSON.stringify({ items: [cachedQuestion] }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify({ error: `HTTP ${code}` }), {
+            status: code,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ items: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const origStartLive = client.startLiveUpdates;
+    client.startLiveUpdates = (opts) => {
+      onRefresh = opts.onRefresh;
+      return () => {};
+    };
+    assert.equal(typeof origStartLive, "function");
+
+    const renderPill = () => {
+      host.reset();
+      const t = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: client,
+        hostApprovalsStore: null,
+        context: { chatKey: "hq0:t-mix", threadId: "t-mix", environmentId: "hq0", scope: "thread" },
+      });
+      host.flush();
+      return t;
+    };
+
+    // Warm the cache for this thread.
+    renderPill();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(failRequests, 0);
+
+    // Trigger mixed-target failure refresh.
+    shouldFail = true;
+    onRefresh();
+    await new Promise((r) => setTimeout(r, 30));
+    const pausedTree = renderPill();
+    const errBar = findOne(pausedTree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
+    assert.ok(errBar, `${tc.name}: must surface banner immediately`);
+    const title = findOne(errBar, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.title;
+    assert.equal(title, `HTTP ${tc.expectedStatus}`, `${tc.name}: expected HTTP ${tc.expectedStatus}`);
+
+    // Flush any effect triggered by renderPill() (makeStatefulReact returns a fresh useCallback ref),
+    // then verify no 500ms silent retry timer fires afterward.
+    await new Promise((r) => setTimeout(r, 30));
+    const failRequestsBeforeWait = failRequests;
+    await new Promise((r) => setTimeout(r, 650));
+    assert.equal(failRequests, failRequestsBeforeWait, `${tc.name}: must not schedule silent retry timer`);
+
+    host.cleanup();
+  }
+});

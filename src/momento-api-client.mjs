@@ -18,6 +18,40 @@ import {
 export const DEFAULT_POLL_INTERVAL_MS = 15_000;
 export const DEFAULT_SSE_DEBOUNCE_MS = 150;
 export const DEFAULT_DRAFT_SAVE_DEBOUNCE_MS = 400;
+
+export function isMomentoAuthError(err) {
+  const status = typeof err?.status === "number" ? err.status : null;
+  return err?.code === "auth_backoff" || status === 401 || status === 403;
+}
+
+export function isTransientMomentoSyncError(err) {
+  if (!err || isMomentoAuthError(err) || err?.name === "AbortError") return false;
+  const status = typeof err?.status === "number" ? err.status : null;
+  if (status === null) return true;
+  return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
+}
+
+function getMomentoSyncErrorSeverity(err) {
+  if (!err) return 0;
+  if (isMomentoAuthError(err)) return 3;
+  if (!isTransientMomentoSyncError(err)) return 2;
+  return 1;
+}
+
+export function pickHighestSeverityMomentoError(errors) {
+  let chosen = null;
+  let chosenSeverity = 0;
+  for (const err of errors) {
+    if (!err) continue;
+    const severity = getMomentoSyncErrorSeverity(err);
+    if (severity > chosenSeverity) {
+      chosen = err;
+      chosenSeverity = severity;
+      if (chosenSeverity === 3) break;
+    }
+  }
+  return chosen;
+}
 export const HOST_QUESTION_SYNC_CHANNEL = "t3-momento-question-sync";
 export const MOMENTO_QUESTION_SYNC_CHANNEL = "momento-question-sync";
 export const RETRY_BASE_MS = 2_000;
@@ -2661,7 +2695,7 @@ export function createMomentoApiClient({
     );
     const seen = new Set();
     const merged = [];
-    let firstError = null;
+    const errors = [];
     let succeeded = 0;
     for (const res of results) {
       if (res.status === "fulfilled" && Array.isArray(res.value)) {
@@ -2672,12 +2706,16 @@ export function createMomentoApiClient({
           if (id) seen.add(id);
           merged.push(item);
         }
-      } else if (res.status === "rejected" && !firstError) {
-        firstError = res.reason;
+      } else if (res.status === "rejected") {
+        errors.push(res.reason);
       }
     }
-    if (succeeded === 0 && firstError) {
-      throw firstError;
+    const authErr = errors.find((err) => isMomentoAuthError(err)) ?? null;
+    if (authErr) {
+      throw authErr;
+    }
+    if (succeeded === 0 && errors.length > 0) {
+      throw pickHighestSeverityMomentoError(errors);
     }
     return merged;
   }

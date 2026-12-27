@@ -35,9 +35,12 @@ import {
   formatProjectShortName,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
+  isMomentoAuthError,
   isOpaqueThreadId,
+  isTransientMomentoSyncError,
   parseScopedThreadId,
   partitionScopedIssues,
+  pickHighestSeverityMomentoError,
   publishHostQuestionSync,
   resolveAgentDisplayLabel,
   resolveApprovalOptions,
@@ -72,18 +75,6 @@ const EMPTY_LIST = Object.freeze([]);
 const MAX_SETTLED_QUESTION_IDS = 200;
 const SETTLED_QUESTION_TTL_MS = 60_000;
 const REFRESH_SILENT_RETRY_DELAYS_MS = Object.freeze([500, 1000]);
-
-function isMomentoAuthError(err) {
-  const status = typeof err?.status === "number" ? err.status : null;
-  return err?.code === "auth_backoff" || status === 401 || status === 403;
-}
-
-function isTransientMomentoSyncError(err) {
-  if (!err || isMomentoAuthError(err) || err?.name === "AbortError") return false;
-  const status = typeof err?.status === "number" ? err.status : null;
-  if (status === null) return true;
-  return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
-}
 
 export const PILL_TABS = Object.freeze(["own", "waiting", "input", "approval"]);
 
@@ -4193,7 +4184,7 @@ export function NativeBottomPill({
     const authErr = isMomentoAuthError(qErr)
       ? qErr
       : (isMomentoAuthError(iErr) ? iErr : null);
-    const firstErr = authErr ?? qErr ?? iErr;
+    const firstErr = authErr ?? pickHighestSeverityMomentoError([qErr, iErr]);
 
     // Never allow a superseded failing refresh to commit an error or schedule a
     // delayed retry while a newer refresh is already in flight.
