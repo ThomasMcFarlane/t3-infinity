@@ -3601,6 +3601,7 @@ test("mo-pbelg5 R2 #2: WarmComposerEmbedLayer repositions pill when terminal dra
         runtimeConfigStore,
         themeStore,
         embedStateCache,
+        legacyPillStore: { subscribe: () => () => {}, getSnapshot: () => true },
       });
       layerTree.props.ref.current = layerEl;
       const itemEl = layerTree.props.children[0];
@@ -5211,6 +5212,7 @@ test("mo-tinmpa R1: warm overlay uses .t3-split-root coordinates, clips to paneH
         runtimeConfigStore,
         themeStore,
         embedStateCache,
+        legacyPillStore: { subscribe: () => () => {}, getSnapshot: () => true },
       });
       if (paneTree.props.ref) paneTree.props.ref.current = layerEl;
       const child = paneTree.props.children[0];
@@ -5364,6 +5366,7 @@ test("mo-48k2at: expanded bottom pill overlays upward over chat feed up to 80% p
       runtimeConfigStore,
       themeStore,
       embedStateCache,
+      legacyPillStore: { subscribe: () => () => {}, getSnapshot: () => true },
     });
     if (paneTree.props.ref) paneTree.props.ref.current = layerEl;
     const child = paneTree.props.children[0];

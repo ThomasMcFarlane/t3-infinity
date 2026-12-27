@@ -781,6 +781,7 @@ test("mo-lsmwj9 + stack-both-pills: ComposerWidgetSlot stacks original Momento i
   const voiceDockStore = createVoiceDockStore();
   voiceDockStore.setVoiceDockActive("hq0:t-1", true);
   const hostApprovalsStore = createHostApprovalsStore();
+  const legacyPillStore = { subscribe: () => () => {}, getSnapshot: () => true };
 
   host.reset();
   const tree = ComposerWidgetSlot({
@@ -798,6 +799,7 @@ test("mo-lsmwj9 + stack-both-pills: ComposerWidgetSlot stacks original Momento i
     warmEmbedRegistry,
     voiceDockStore,
     hostApprovalsStore,
+    legacyPillStore,
   });
   host.flush();
 
@@ -843,6 +845,7 @@ test("mo-lsmwj9 + stack-both-pills: ComposerWidgetSlot stacks original Momento i
     warmEmbedRegistry,
     voiceDockStore,
     hostApprovalsStore,
+    legacyPillStore,
   });
   host.flush();
   assert.equal(warmEmbedRegistry.getSlot("pane-1").transcriptOpen, true);
@@ -876,6 +879,7 @@ test("stack-both-pills: non-hosted ComposerWidgetSlot renders both legacy EmbedW
   const warmEmbedRegistry = createWarmEmbedHostRegistry();
   const voiceDockStore = createVoiceDockStore();
   const hostApprovalsStore = createHostApprovalsStore();
+  const legacyPillStore = { subscribe: () => () => {}, getSnapshot: () => true };
 
   const renderSlot = () => {
     host.reset();
@@ -894,6 +898,7 @@ test("stack-both-pills: non-hosted ComposerWidgetSlot renders both legacy EmbedW
       warmEmbedRegistry,
       voiceDockStore,
       hostApprovalsStore,
+      legacyPillStore,
     });
     host.flush();
     return tree;

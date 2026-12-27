@@ -260,6 +260,7 @@ test("mo-n20adp: WarmComposerEmbedLayer wires onPointerDownCapture and onFocusCa
     runtimeConfigStore,
     themeStore,
     embedStateCache,
+    legacyPillStore: { subscribe: () => () => {}, getSnapshot: () => true },
   });
 
   assert.equal(tree.type, "div");
@@ -363,6 +364,7 @@ test("mo-myngw2: WarmComposerEmbedLayer activates its pane on window blur/focus 
       runtimeConfigStore,
       themeStore: createThemeStore(),
       embedStateCache: createEmbedWidgetStateCache(),
+      legacyPillStore: { subscribe: () => () => {}, getSnapshot: () => true },
     });
     // Attach the simulated DOM container to layerRef (first ref in WarmComposerEmbedLayer).
     tree.props.ref.current = layerEl;
@@ -602,6 +604,7 @@ test("mo-myngw2 R1: WarmComposerEmbedLayer blocks delayed widget_state collapse 
       runtimeConfigStore,
       themeStore: createThemeStore(),
       embedStateCache: createEmbedWidgetStateCache(),
+      legacyPillStore: { subscribe: () => () => {}, getSnapshot: () => true },
     });
     tree.props.ref.current = layerEl;
     const overlayItem = tree.props.children[0];
