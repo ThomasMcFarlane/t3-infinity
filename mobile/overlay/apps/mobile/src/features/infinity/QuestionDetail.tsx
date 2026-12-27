@@ -2,6 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Pressable, View } from "react-native";
 import { AppText as Text, AppTextInput as Input } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
+import { File } from "expo-file-system";
+import { getDocumentAsync } from "expo-document-picker";
+import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
+import { QuestionMedia } from "./QuestionMedia";
 import {
   DEFAULT_DRAFT_SAVE_DEBOUNCE_MS,
   buildApprovalAnswerBody,
@@ -13,6 +17,7 @@ import {
   resolveDurationControlSpec,
   validateQuestionDrafts,
   type Draft,
+  type Uploaded,
   type Drafts,
   type Prompt,
   type Question,
@@ -45,7 +50,8 @@ export function Choice({
 }
 
 export function expired(q: Question) {
-  const expiry = q.approval?.expires_at ?? q.approval?.expiry ?? q.expires_at ?? q.expiry;
+  const expiry =
+    q.approval?.expires_at ?? q.approval?.expiry ?? q.expires_at ?? q.expiresAt ?? q.expiry;
   return Boolean(expiry && Date.parse(expiry) <= Date.now());
 }
 
@@ -170,8 +176,37 @@ function PromptEditor({
   );
 }
 
+async function updateFiles(questionId: string, files: Uploaded[], remove?: Uploaded) {
+  if (remove) {
+    await client.deleteQuestionAttachment(questionId, remove.id);
+    return files.filter((f) => f.id !== remove.id);
+  }
+  const picked = await getDocumentAsync({ copyToCacheDirectory: true });
+  const asset = picked.assets?.[0];
+  if (!asset) return files;
+  try {
+    const file = new File(asset.uri);
+    const result = await client.uploadQuestionAttachment(questionId, file, asset.name);
+    const id = result.id ?? result.attachment_id;
+    if (!id) throw new Error("The server did not return an attachment ID.");
+    return [
+      ...files,
+      {
+        id,
+        filename: result.filename ?? asset.name,
+        content_type: result.content_type ?? asset.mimeType ?? file.type,
+        size_bytes: result.size_bytes ?? file.size,
+      },
+    ];
+  } finally {
+    await removeDocumentPickerCacheFiles([asset.uri]);
+  }
+}
+
 // Serialise writes across a close and reopen. Only edited prompts are merged into a draft.
 const saves = new Map<string, Promise<unknown>>();
+const edited = new Map<string, Drafts>();
+const uploads = new Map<string, Uploaded[]>();
 export function QuestionDetail({
   question: q,
   onResolved,
@@ -179,13 +214,31 @@ export function QuestionDetail({
   question: Question;
   onResolved: () => void;
 }) {
-  const [drafts, setDrafts] = useState<Drafts>(() => hydrateDraftsFromQuestion(q));
+  const [drafts, setDrafts] = useState<Drafts>(
+    () => edited.get(q.id) ?? hydrateDraftsFromQuestion(q),
+  );
   const pending = useRef<Record<string, unknown>>({});
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [reason, setReason] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
+  const [files, setFiles] = useState<Uploaded[]>(() => uploads.get(q.id) ?? []);
+  async function changeFiles(remove?: Uploaded) {
+    if (lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const next = await updateFiles(q.id, files, remove);
+      uploads.set(q.id, next);
+      setFiles(next);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not update attachments.");
+    }
+    lock.current = false;
+    setBusy(false);
+  }
   const approval = isApprovalQuestion(q);
   const labels = resolveApprovalOptions(q);
   const spec = resolveDurationControlSpec(
@@ -218,7 +271,9 @@ export function QuestionDetail({
   function checkAnswer(action: string) {
     if (action === "answer") {
       const validation = validateQuestionDrafts(q, drafts);
-      if (!validation.valid) throw new Error(validation.error);
+      const attachmentOnly =
+        files.length > 0 && q.prompts?.length === 1 && q.prompts[0]?.allow_free_text !== false;
+      if (!validation.valid && !attachmentOnly) throw new Error(validation.error);
     }
     if (action === "approved" && (invalid || expired(q))) {
       throw new Error("Check the grant duration and expiry.");
@@ -235,7 +290,11 @@ export function QuestionDetail({
       checkAnswer(action);
       if (action === "dismiss") await client.dismissQuestion(q.id);
       else if (action === "answer") {
-        await client.answerQuestion(q.id, { answers: buildStructuredAnswers(q, drafts) });
+        await client.answerQuestion(q.id, {
+          answers: buildStructuredAnswers(q, drafts),
+          answer_source: null,
+          ...(files.length ? { attachments: files } : {}),
+        });
       } else {
         await client.answerQuestion(
           q.id,
@@ -248,6 +307,8 @@ export function QuestionDetail({
           }),
         );
       }
+      uploads.delete(q.id);
+      edited.delete(q.id);
       onResolved();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Reply failed. Try again.");
@@ -260,9 +321,10 @@ export function QuestionDetail({
       {q.context && <Text selectable>{q.context}</Text>}
       {approval ? (
         <>
-          {q.prompts?.map((p) => (
+          {q.prompts?.map((p, index) => (
             <View key={p.id}>
               <Text selectable>{p.prompt}</Text>
+              <QuestionMedia question={q} index={index} />
               {p.options?.map((o) => (
                 <Text selectable key={o.id}>
                   {[o.label, o.description, o.warning].filter(Boolean).join(" · ")}
@@ -320,19 +382,31 @@ export function QuestionDetail({
         </>
       ) : (
         <>
-          {q.prompts?.map((p) => (
-            <PromptEditor
-              key={p.id}
-              prompt={p}
-              draft={drafts[p.id] ?? { selectedOptionIds: [], freeText: "" }}
-              update={(next) => {
-                setDrafts((prev) => ({ ...prev, [p.id]: next }));
-                pending.current[p.id] = buildPromptDraftPayload(p, next);
-                clearTimeout(timer.current);
-                timer.current = setTimeout(flush, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
-              }}
+          {q.prompts?.map((p, index) => (
+            <View key={p.id} className="gap-2">
+              <QuestionMedia question={q} index={index} />
+              <PromptEditor
+                prompt={p}
+                draft={drafts[p.id] ?? { selectedOptionIds: [], freeText: "" }}
+                update={(next) => {
+                  const changed = { ...drafts, [p.id]: next };
+                  edited.set(q.id, changed);
+                  setDrafts(changed);
+                  pending.current[p.id] = buildPromptDraftPayload(p, next);
+                  clearTimeout(timer.current);
+                  timer.current = setTimeout(flush, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
+                }}
+              />
+            </View>
+          ))}
+          {files.map((file) => (
+            <Choice
+              key={file.id}
+              label={"Remove " + file.filename}
+              onPress={() => void changeFiles(file)}
             />
           ))}
+          <Choice label="Attach file" onPress={() => void changeFiles()} />
           <View className="flex-row flex-wrap gap-2">
             <Choice
               label="Dismiss"
@@ -347,7 +421,7 @@ export function QuestionDetail({
           </View>
         </>
       )}
-      {busy && <Text>Sending…</Text>}
+      {busy && <Text>Working…</Text>}
       {!!error && <Text accessibilityRole="alert">{error}</Text>}
     </View>
   );

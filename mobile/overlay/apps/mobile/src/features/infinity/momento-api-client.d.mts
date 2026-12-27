@@ -40,7 +40,15 @@ export interface Task {
   priority?: number;
   description?: string;
 }
+export type Media = { url: string; kind: "image" | "video" };
+export type Uploaded = { id: string; filename: string; content_type: string; size_bytes: number };
+export function collectAuthorizedMediaEntries(
+  q: Question,
+  origin: string,
+  options: { promptIndex: number },
+): Media[];
 export interface Question extends Task {
+  expiresAt?: string;
   prompts?: Prompt[];
   host_context?: { kind?: string; chat_key?: string };
   approval?: {
@@ -70,6 +78,17 @@ export interface Context {
   projectKey?: string | null;
 }
 export function createMomentoApiClient(options: { origin: string; fetchImpl: unknown }): {
+  origin: string;
+  fetchAttachmentBlob(
+    url: string,
+    options: { kind: Media["kind"]; signal: AbortSignal },
+  ): Promise<Blob | null>;
+  uploadQuestionAttachment(
+    id: string,
+    file: Blob,
+    name: string,
+  ): Promise<Partial<Uploaded> & { attachment_id?: string }>;
+  deleteQuestionAttachment(id: string, attachment: string): Promise<void>;
   listQuestionsForThread(context: Context, signal: AbortSignal): Promise<Question[]>;
   loadPinnedFeedData(context: Context, signal: AbortSignal): Promise<Feed>;
   startLiveUpdates(options: { onRefresh(): void; onOpen(): void }): () => void;

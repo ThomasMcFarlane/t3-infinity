@@ -44,7 +44,7 @@ export function applyBrand(out, brand) {
     ],
     [
       'const androidAdaptiveForeground = "./assets/android-icon-foreground.png";',
-      'const androidAdaptiveForeground = "./assets/infinity/adaptive-foreground.png";',
+      'const androidAdaptiveForeground = "./assets/infinity/monochrome-mark.png";',
     ],
     [
       "icon: variant.assets.androidNotificationIcon,",
