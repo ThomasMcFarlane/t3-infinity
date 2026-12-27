@@ -342,7 +342,15 @@ export function collectComposerEditors(documentImpl = globalThis.document ?? nul
 
 export function isChatComposerElement(element) {
   if (!element || isIgnoredInputElement(element)) return false;
-  if (typeof element.closest === "function" && element.closest(NON_COMPOSER_INPUT_SELECTOR)) {
+  if (typeof element.getAttribute === "function") {
+    const ariaLabel = element.getAttribute("aria-label") ?? "";
+    if (/\bpreview\b/i.test(ariaLabel)) return false;
+  }
+  if (
+    typeof element.closest === "function" &&
+    (element.closest(NON_COMPOSER_INPUT_SELECTOR) ||
+      element.closest('[aria-label*="preview" i]'))
+  ) {
     return false;
   }
   if (typeof element.closest === "function" && element.closest(CHAT_COMPOSER_DRAFT_SELECTOR)) {
@@ -1511,10 +1519,13 @@ export function createReloadGuard({
         dismissedPendingDesktopVersion = false;
         let cleared = false;
         if (pendingReload && (pendingReload.version !== null || pendingReload.reason === "desktop-reload-blocked")) {
+          const clearedReason = pendingReload.reason ?? null;
+          const clearedVersion = pendingReload.version ?? null;
           clearIdleTimer();
           stopPolling();
           pendingReload = null;
           removeBanner();
+          notifyBannerDismiss({ reason: clearedReason, version: clearedVersion, cleared: true });
           cleared = true;
         }
         return { changed: false, version, ...(cleared ? { cleared: true } : {}) };

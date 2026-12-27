@@ -2325,3 +2325,87 @@ test("mo-vavexl: dismissing update banner rejects deferred preload promises and 
 
   guard.uninstall();
 });
+
+test("mo-vavexl R3: Appearance Prompt font preview with data-testid=composer-editor is not treated as a chat composer draft", () => {
+  const fontPreview = makeFakeElement({
+    tagName: "DIV",
+    isContentEditable: true,
+    textContent: "The quick brown fox jumps over the lazy dog",
+    attrs: {
+      "data-testid": "composer-editor",
+      "aria-label": "Prompt font preview",
+      contenteditable: "true",
+    },
+    closestMatches: { "data-testid": {} },
+  });
+  const themeJsonTextarea = makeFakeElement({
+    tagName: "TEXTAREA",
+    value: '{"primary":"#3b82f6"}',
+    attrs: {
+      "aria-label": "Theme JSON",
+    },
+  });
+  const { documentImpl, windowImpl, body } = makeFakeDom({
+    editors: [fontPreview, themeJsonTextarea],
+    activeElement: themeJsonTextarea,
+  });
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+  });
+  guard.install();
+  documentImpl.dispatch("keydown", { target: themeJsonTextarea, key: "}" });
+  guard.requestReload(() => true, { reason: "new-version", version: "v2" });
+
+  assert.equal(body.children.length, 1);
+  const msg = body.children[0].children[0].children[1].textContent;
+  assert.equal(msg, "Finish what you're typing, then reload when ready.");
+  guard.uninstall();
+});
+
+test("mo-vavexl R3: version rollback in checkForNewVersion settles pending deferred preload errors and Suspense waiters", async () => {
+  const { documentImpl, windowImpl, body } = makeFakeDom();
+  let serverVersion = "v2";
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+    initialVersion: "v1",
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({ version: serverVersion }),
+    }),
+  });
+  guard.install();
+
+  // First poll sees v2 -> shows banner with version "v2".
+  const firstPoll = await guard.checkForNewVersion({ force: true });
+  assert.equal(firstPoll.changed, true);
+  assert.equal(body.children.length, 1);
+
+  // While v2 banner is active, a deferred preload error and Suspense waiter are registered.
+  const err = new Error("Failed to fetch dynamically imported module: chunk.js");
+  const deferredPromise = guard.createDeferredErrorPromise(err, "vite:preloadError");
+  const suspenseWaiter = guard.waitForBannerDismiss("tanstack-router-reload");
+
+  let caughtErr = null;
+  let suspenseResolved = false;
+  const checkDeferred = deferredPromise.catch((e) => {
+    caughtErr = e;
+  });
+  const checkSuspense = suspenseWaiter.then(() => {
+    suspenseResolved = true;
+  });
+
+  // Server rolls back to baseline "v1" -> banner is cleared AND deferred waiters settle immediately.
+  serverVersion = "v1";
+  const rollbackPoll = await guard.checkForNewVersion({ force: true });
+  assert.equal(rollbackPoll.cleared, true);
+  assert.equal(body.children.length, 0);
+
+  await Promise.all([checkDeferred, checkSuspense]);
+  assert.equal(caughtErr, err);
+  assert.equal(suspenseResolved, true);
+  guard.uninstall();
+});
