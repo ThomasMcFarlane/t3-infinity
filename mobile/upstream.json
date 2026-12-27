@@ -11,6 +11,7 @@
     "third-party-licenses",
     "assets",
     "native/libghostty-vt",
+    "native/apple-speech",
     "oxlint-plugin-t3code",
     "packages",
     "patches",
