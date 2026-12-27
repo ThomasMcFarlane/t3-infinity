@@ -4354,6 +4354,8 @@ export function NativeBottomPill({
   const [submittingHostDecisionById, setSubmittingHostDecisionById] = useState(() => ({}));
   const [errorMessage, setErrorMessage] = useState(null);
   const [loadError, setLoadError] = useState(null);
+  const [streamError, setStreamError] = useState(null);
+  const effectiveLoadError = loadError ?? streamError;
   const [retrying, setRetrying] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [isHeightAnim, setIsHeightAnim] = useState(false);
@@ -5262,7 +5264,7 @@ export function NativeBottomPill({
   const approvalsSnapshotRef = useRef(EMPTY_LIST);
   const activeChatKeyRef = useRef(chatKey);
   activeChatKeyRef.current = chatKey;
-  const refreshScopeKey = `${scope ?? ""}\0${chatKey ?? ""}\0${threadId ?? ""}\0${environmentId ?? ""}\0${projectKey ?? ""}`;
+  const refreshScopeKey = `${scope ?? ""}\0${chatKey ?? ""}\0${threadId ?? ""}\0${environmentId ?? ""}\0${projectKey ?? ""}\0${context?.projectName ?? ""}`;
   const activeScopeKeyRef = useRef(refreshScopeKey);
   activeScopeKeyRef.current = refreshScopeKey;
   const prevScopeKeyRef = useRef(refreshScopeKey);
@@ -5410,6 +5412,7 @@ export function NativeBottomPill({
       setDraftErrorByQuestionId({});
       setErrorMessage(null);
       setLoadError(null);
+      setStreamError(null);
       setRetrying(false);
       setFeedState(EMPTY_FEED_STATE);
     }
@@ -5433,6 +5436,7 @@ export function NativeBottomPill({
       setDraftErrorByQuestionId({});
       setErrorMessage(null);
       setLoadError(null);
+      setStreamError(null);
       setRetrying(false);
       setFeedState(EMPTY_FEED_STATE);
     }
@@ -5660,7 +5664,7 @@ export function NativeBottomPill({
   const refreshData = useCallback(async (signal, opts = null) => {
     if (!client) return;
     cancelRefreshRetryTimer();
-    if (!opts?.isSilentRetry || opts?.skipSilentRetry) {
+    if (opts?.skipSilentRetry) {
       refreshRetryAttemptRef.current = 0;
     }
     const seq = ++refreshSeqRef.current;
@@ -5734,8 +5738,7 @@ export function NativeBottomPill({
 
     // Never allow a superseded failing refresh to commit an error or schedule a
     // delayed retry while a newer refresh is already in flight.
-    const nonTransientFeedErr = !iOk && iErr && !isTransientMomentoSyncError(iErr) ? iErr : null;
-    if ((authErr || (!qOk && firstErr) || nonTransientFeedErr) && seq !== refreshSeqRef.current) {
+    if ((authErr || firstErr) && seq !== refreshSeqRef.current) {
       return;
     }
     lastAppliedSeqRef.current = seq;
@@ -5855,16 +5858,6 @@ export function NativeBottomPill({
     }
 
     if (qOk) {
-      cancelRefreshRetryTimer();
-      refreshRetryAttemptRef.current = 0;
-      if (nonTransientFeedErr) {
-        const msg = nonTransientFeedErr instanceof Error && nonTransientFeedErr.message
-          ? nonTransientFeedErr.message
-          : "Unable to load Momento updates.";
-        setLoadError(msg);
-      } else {
-        setLoadError(null);
-      }
       for (const [questionId, entry] of draftSaveQueueByQuestionRef.current.entries()) {
         if (
           entry?.authBlocked
@@ -5878,6 +5871,12 @@ export function NativeBottomPill({
           drainQuestionDraftQueue(questionId);
         }
       }
+    }
+
+    if (qOk && iOk) {
+      cancelRefreshRetryTimer();
+      refreshRetryAttemptRef.current = 0;
+      setLoadError(null);
     } else if (firstErr) {
       const msg = firstErr instanceof Error && firstErr.message
         ? firstErr.message
@@ -5943,19 +5942,25 @@ export function NativeBottomPill({
     const ac = new AbortController();
     void refreshData(ac.signal);
     const stopLive = client.startLiveUpdates({
+      onOpen: () => {
+        if (ac.signal.aborted || !isMountedRef.current) return;
+        setStreamError(null);
+      },
       onRefresh: () => {
+        // Do not let unrelated SSE events interrupt or reset an active silent-retry backoff window.
+        if (refreshRetryTimerRef.current !== null) return;
         void refreshData(ac.signal);
       },
       onError: (err) => {
         if (ac.signal.aborted || !isMountedRef.current || !err) return;
         const status = typeof err?.status === "number" ? err.status : null;
-        if (isMomentoAuthError(err) || status === 404 || status === 422) {
+        if (isMomentoAuthError(err) || status === 400 || status === 404 || status === 422) {
           cancelRefreshRetryTimer();
           refreshRetryAttemptRef.current = 0;
           const msg = err instanceof Error && err.message
             ? err.message
             : "Unable to load Momento updates.";
-          setLoadError(msg);
+          setStreamError(msg);
         }
       },
       onEvent: (evt, _id, eventName) => {
@@ -6395,9 +6400,9 @@ export function NativeBottomPill({
   if (cachedMomentoScopeKeyRef.current === refreshScopeKey) {
     hasCachedMomentoItemsForScopeRef.current = hasMomentoItems;
   }
-  const isMomentoUnavailable = Boolean(loadError) && !hasMomentoItems;
+  const isMomentoUnavailable = Boolean(effectiveLoadError) && !hasMomentoItems;
   const isDegradedOnly = isMomentoUnavailable && hostApprovalCount === 0 && !isCurrentThreadActive;
-  const isVisible = totalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(loadError);
+  const isVisible = totalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(effectiveLoadError);
   const effectiveExpanded = isDegradedOnly ? false : expanded;
 
   useEffect(() => {
@@ -8118,13 +8123,13 @@ export function NativeBottomPill({
         ? "Approvals"
         : "Needs you";
 
-  const staleBanner = loadError && hasMomentoItems
+  const staleBanner = effectiveLoadError && hasMomentoItems
     ? jsx("div", {
       className: "mo-stale t3-np-load-error",
       role: "status",
       "data-t3-pill-load-error": "true",
       children: [
-        jsx("span", { className: "mo-stale-text t3-np-load-error-text", title: loadError, children: "Momento sync paused" }, "txt"),
+        jsx("span", { className: "mo-stale-text t3-np-load-error-text", title: effectiveLoadError, children: "Momento sync paused" }, "txt"),
         jsx("button", {
           type: "button",
           className: "t3-np-inline-retry",
@@ -10136,7 +10141,7 @@ export function NativeBottomPill({
         "data-t3-pill-load-error": "true",
         children: [
           jsx("span", { className: "t3-np-degraded-dot", "aria-hidden": "true" }, "dot"),
-          jsx("span", { className: "t3-np-degraded-label", title: loadError, children: "Momento unavailable" }, "lbl"),
+          jsx("span", { className: "t3-np-degraded-label", title: effectiveLoadError, children: "Momento unavailable" }, "lbl"),
           jsx("button", {
             type: "button",
             className: "t3-np-inline-retry",
@@ -10158,7 +10163,7 @@ export function NativeBottomPill({
           "data-t3-pill-load-error": "true",
           "data-t3-pill-retry": "true",
           disabled: retrying,
-          title: `Momento unavailable: ${loadError}`,
+          title: `Momento unavailable: ${effectiveLoadError}`,
           onClick: handleRetryLoad,
           children: retrying ? "Retrying…" : "Retry Momento",
         }, "inline-retry-momento")]

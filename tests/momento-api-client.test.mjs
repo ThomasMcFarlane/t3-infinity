@@ -314,14 +314,24 @@ test("mo-ajjo9e: startLiveUpdates reconnects quickly with jittered backoff after
       return origSetTimeout(fn, ms, ...args);
     };
 
+    let resolveOpened;
+    const openedPromise = new Promise((resolve) => { resolveOpened = resolve; });
+    const safetyTimer = origSetTimeout(() => resolveOpened(false), 2_000);
+
     const stop = client.startLiveUpdates({
       intervalMs: 0,
-      onOpen: () => { openCount += 1; },
+      onOpen: () => {
+        openCount += 1;
+        resolveOpened(true);
+      },
       onRefresh: () => { refreshCount += 1; },
     });
 
-    await new Promise((r) => origSetTimeout(r, 80));
+    const opened = await openedPromise;
+    clearTimeout(safetyTimer);
     stop();
+
+    assert.equal(opened, true, "expected SSE stream to reopen after transient 503 before timeout");
 
     assert.ok(streamCalls >= 2, `expected reconnect attempt after 503, got ${streamCalls}`);
     assert.ok(openCount >= 1, "expected stream to reopen after transient 503");
