@@ -6995,8 +6995,9 @@ export function NativeBottomPill({
             : `host:${targetId}`;
         }
       }
-      // Strict mo-v9mt61 rule: NEVER open an unrelated Questions list when an approval
-      // click has no real ID or its target approval is missing/expired in live state.
+      // Strict mo-v9mt61 rule: NEVER open or flash an unrelated Questions list or another
+      // approval's list when an approval click has no real ID or its target approval is
+      // missing/expired. During async loads, wait silently until the exact target is verified.
       if (!matchedHost && !matchedMomento) {
         if ((targetId || resolvedKey) && !questionsLoaded) {
           pendingOpenTargetRef.current = {
@@ -7005,11 +7006,6 @@ export function NativeBottomPill({
             entryKey: resolvedKey,
             chatKey: payload.chatKey ?? chatKey ?? null,
           };
-          setExpandedInputId(null);
-          lockedOpenTabRef.current = "approval";
-          setActiveTab("approval");
-          setExpandedApprovalKey(resolvedKey);
-          setExpanded(true);
           return true;
         }
         pendingOpenTargetRef.current = null;
@@ -7085,12 +7081,13 @@ export function NativeBottomPill({
     }
     if (questionsLoaded) {
       pendingOpenTargetRef.current = null;
+      if (pending.kind === "approval") {
+        // Exact target approval was missing or expired after load. Never open or flash
+        // unrelated Questions or another approval's list.
+        return;
+      }
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
-      if (pending.kind === "approval" && enrichedHostApprovals.length === 0 && momentoApprovals.length === 0) {
-        lockedOpenTabRef.current = null;
-        setExpanded(false);
-      }
     }
   }, [chatKey, questionsLoaded, regularQuestions, momentoApprovals, enrichedHostApprovals]);
 

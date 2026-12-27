@@ -9245,6 +9245,142 @@ test("mo-v9mt61: missing or ID-less approval openPillItem does NOT open unrelate
   host.cleanup();
 });
 
+test("mo-v9mt61 R1 #2: async deferred approval open never flashes Questions or unrelated approval list when missing", async () => {
+  const runScenario = async ({ loadedItems, targetId, expectOpen, expectedMatch, forbiddenMatch }) => {
+    let resolveQuestions;
+    const questionsPromise = new Promise((resolve) => { resolveQuestions = resolve; });
+    const fakeClient = {
+      listQuestionsForThread() { return questionsPromise; },
+      listQuestions() { return questionsPromise; },
+      async listIssues() { return []; },
+      startLiveUpdates() { return () => {}; },
+    };
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const t = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: fakeClient,
+        context: { chatKey: "hq0:thread-r1-defer", threadId: "thread-r1-defer", environmentId: "hq0", scope: "thread" },
+        initialExpanded: false,
+        initialQuestions: [],
+        disableLiveUpdates: false,
+      });
+      host.flush();
+      return t;
+    };
+
+    try {
+      render();
+      requestOpenPillItem({
+        kind: "approval",
+        id: targetId,
+        entryKey: `momento:${targetId}`,
+        chatKey: "hq0:thread-r1-defer",
+        title: "Deferred approval",
+      });
+      const whileLoading = render();
+      if (whileLoading) {
+        assert.equal(
+          whileLoading.props["data-expanded"],
+          "false",
+          `must NOT expand/flash popover before async load verifies ${targetId}`,
+        );
+      }
+
+      resolveQuestions(loadedItems);
+      await new Promise((r) => setTimeout(r, 0));
+      render();
+      const afterLoad = render();
+      assert.equal(afterLoad.props["data-expanded"], expectOpen ? "true" : "false");
+      if (expectOpen && expectedMatch) {
+        const text = collectText(afterLoad);
+        assert.match(text, expectedMatch);
+        if (forbiddenMatch) {
+          assert.doesNotMatch(text, forbiddenMatch);
+        }
+      }
+    } finally {
+      host.cleanup();
+    }
+  };
+
+  // Case 1: missing/expired approval, only an unrelated question exists -> stay collapsed.
+  await runScenario({
+    targetId: "moa-missing-q-only",
+    loadedItems: [
+      {
+        id: "moq-unrelated-q",
+        status: "open",
+        title: "Unrelated question",
+        chat_key: "hq0:thread-r1-defer",
+        thread_key: "hq0:thread-r1-defer",
+        prompts: [{ id: "p1", kind: "text", question: "Continue?" }],
+      },
+    ],
+    expectOpen: false,
+  });
+
+  // Case 2: missing/expired approval, another unrelated approval exists -> stay collapsed.
+  await runScenario({
+    targetId: "moa-missing-other-appr",
+    loadedItems: [
+      {
+        id: "moq-other-appr",
+        status: "open",
+        title: "Unrelated approval",
+        chat_key: "hq0:thread-r1-defer",
+        thread_key: "hq0:thread-r1-defer",
+        approval: {
+          action: "grant_secret",
+          summary: "Do not open this unrelated approval",
+          options: [{ id: "approved", label: "Approve" }, { id: "declined", label: "Decline" }],
+        },
+        prompts: [],
+      },
+    ],
+    expectOpen: false,
+  });
+
+  // Case 3: exact target approval arrives alongside another approval -> open exact target detail.
+  await runScenario({
+    targetId: "moq-target-appr",
+    loadedItems: [
+      {
+        id: "moq-other-appr",
+        status: "open",
+        title: "Unrelated approval",
+        chat_key: "hq0:thread-r1-defer",
+        thread_key: "hq0:thread-r1-defer",
+        approval: {
+          action: "grant_secret",
+          summary: "Wrong approval summary",
+          options: [{ id: "approved", label: "Approve" }, { id: "declined", label: "Decline" }],
+        },
+        prompts: [],
+      },
+      {
+        id: "moq-target-appr",
+        status: "open",
+        title: "Target approval",
+        chat_key: "hq0:thread-r1-defer",
+        thread_key: "hq0:thread-r1-defer",
+        approval: {
+          action: "grant_secret",
+          summary: "Exact target approval summary",
+          options: [{ id: "approved", label: "Approve" }, { id: "declined", label: "Decline" }],
+        },
+        prompts: [],
+      },
+    ],
+    expectOpen: true,
+    expectedMatch: /Exact target approval summary/,
+    forbiddenMatch: /Wrong approval summary/,
+  });
+});
+
 test("mo-ehbysv R3 #4: sidebar jump preserves detail selection while pill data loads asynchronously", async () => {
   cancelTranscriptJump();
   let resolveQuestions;

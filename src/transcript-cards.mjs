@@ -15,7 +15,9 @@ const QUESTION_ID_RE = /\b(moq-[A-Za-z0-9_-]{3,})\b/;
 const APPROVAL_ID_RE = /\b((?:moa|apr)-[A-Za-z0-9_-]{3,}|req_[A-Za-z0-9_-]{3,})\b/;
 const QUESTION_TOOL_RE = /\b(?:momento__)?ask_user_question\b/i;
 const APPROVAL_TOOL_RE = /\b(?:secret_request|agent[-_]resource(?:\s+raise)?(?![-_][A-Za-z0-9])|momento__request_approval|approval_request)\b/i;
-const TOOL_LABEL_PREFIX_RE = /^(?:momento__)?(?:ask_user_question|secret_request|agent[-_]resource\s+raise|request_approval|approval_request)\s*[·:–-]/i;
+const TOOL_LABEL_PREFIX_RE = /^((?:momento__)?(?:ask_user_question|secret_request|agent[-_]resource(?:\s+raise)?(?![-_][A-Za-z0-9])|request_approval|approval_request))\s*[·:–-]/i;
+const EXPLICIT_APPROVAL_EVENT_RE = /(?:approval|secret_request|agent[-_]resource(?:\s+raise)?(?![-_][A-Za-z0-9]))/i;
+const EXPLICIT_QUESTION_EVENT_RE = /(?:question|ask_user_question|momento[_-]?input|user[_-]?input)/i;
 const STEER_OR_PEER_PREFIX_RE = /^\[T3 Code:/i;
 const APPROVAL_PHRASE_RE = /\bapproval\s+(?:requested|required|pending|granted|approved|denied|declined|rejected|expired|needed)\b/i;
 const TITLE_FIELD_RE = /["']?(?:title|question|summary|prompt|reason|label)["']?\s*[:=]\s*["']([^"'\n]{3,160})["']/i;
@@ -231,16 +233,23 @@ export function detectTranscriptCard(rawText, options = {}) {
   const hasJsonToolName = Boolean(jsonMeta?.toolName) && (QUESTION_TOOL_RE.test(jsonMeta.toolName) || APPROVAL_TOOL_RE.test(jsonMeta.toolName));
   const hasExplicitQuestionTool = Boolean(toolName) && QUESTION_TOOL_RE.test(toolName);
   const hasExplicitApprovalTool = Boolean(toolName) && APPROVAL_TOOL_RE.test(toolName);
-  const hasToolPrefixLabel = TOOL_LABEL_PREFIX_RE.test(text);
-  const toolPrefixSegment = hasToolPrefixLabel ? text.split(/[·:–-]/)[0] : "";
+  const toolPrefixMatch = TOOL_LABEL_PREFIX_RE.exec(text);
+  const hasToolPrefixLabel = Boolean(toolPrefixMatch);
+  const toolPrefixSegment = toolPrefixMatch ? toolPrefixMatch[1].trim() : "";
   const hasPrefixQuestionTool = Boolean(toolPrefixSegment) && QUESTION_TOOL_RE.test(toolPrefixSegment);
   const hasPrefixApprovalTool = Boolean(toolPrefixSegment) && APPROVAL_TOOL_RE.test(toolPrefixSegment);
-  const hasExplicitEventType = Boolean(explicitEventType);
+  const hasExplicitApprovalEvent = Boolean(
+    explicitEventType && EXPLICIT_APPROVAL_EVENT_RE.test(explicitEventType),
+  );
+  const hasExplicitQuestionEvent = Boolean(
+    explicitEventType && EXPLICIT_QUESTION_EVENT_RE.test(explicitEventType),
+  );
+  const hasRecognizedEventType = hasExplicitApprovalEvent || hasExplicitQuestionEvent;
   const hasStructuredJson = Boolean(jsonMeta?.id || jsonMeta?.isApproval || hasJsonToolName);
   const isSteerOrPeerText = STEER_OR_PEER_PREFIX_RE.test(text);
 
-  // Never scrape ordinary steer / peer-agent messages unless backed by an explicit tool name or event type.
-  if (isSteerOrPeerText && !hasExplicitToolName && !hasExplicitEventType) {
+  // Never scrape ordinary steer / peer-agent messages unless backed by an explicit tool name or recognized event type.
+  if (isSteerOrPeerText && !hasExplicitToolName && !hasRecognizedEventType) {
     return null;
   }
 
@@ -250,13 +259,13 @@ export function detectTranscriptCard(rawText, options = {}) {
   const hasApprovalPayload = Boolean(jsonMeta?.isApproval) || (hasStructuredJson && APPROVAL_PAYLOAD_FIELD_RE.test(combined));
   const hasAnyVerifiedId = Boolean(explicitId || jsonMeta?.id || questionIdMatch || approvalIdMatch || fieldIdMatch);
 
-  // Strict gate: NEVER fabricate a card from prose heuristics alone (e.g. prose mentioning
-  // `agent-resource-broker`, `approval requested`, `secret_request`, or `T3 Code`).
-  // Require a real tool name/prefix, explicit event type, structured JSON payload, or verified ID.
+  // Strict gate: NEVER fabricate a card from prose heuristics or routine system events
+  // (e.g. `build.finished`, `issue.updated`, `agent-resource-broker`, `approval requested`).
+  // Require a real tool name/prefix, recognized question/approval event type, structured JSON payload, or verified ID.
   if (
     !hasExplicitToolName
     && !hasToolPrefixLabel
-    && !hasExplicitEventType
+    && !hasRecognizedEventType
     && !hasStructuredJson
     && !explicitId
     && !approvalIdMatch
@@ -268,9 +277,6 @@ export function detectTranscriptCard(rawText, options = {}) {
 
   // Classify Momento approvals as "approval" even when their ID starts with `moq-`,
   // without letting prose words inside a question title flip a question card into an approval.
-  const hasExplicitApprovalEvent = Boolean(
-    explicitEventType && /(?:approval|secret_request)/i.test(explicitEventType),
-  );
   const hasAnyApprovalSignal = hasApprovalPayload
     || hasExplicitApprovalTool
     || hasPrefixApprovalTool
@@ -278,7 +284,7 @@ export function detectTranscriptCard(rawText, options = {}) {
     || hasExplicitApprovalEvent
     || (hasAnyVerifiedId && !hasExplicitQuestionTool && !hasPrefixQuestionTool && (
       DECISION_FIELD_RE.test(combined)
-      || (hasExplicitEventType && (APPROVED_EVENT_RE.test(combined) || DECLINED_EVENT_RE.test(combined) || EXPIRED_EVENT_RE.test(combined)))
+      || (hasExplicitApprovalEvent && (APPROVED_EVENT_RE.test(combined) || DECLINED_EVENT_RE.test(combined) || EXPIRED_EVENT_RE.test(combined)))
     ));
 
   const kind = hasAnyApprovalSignal ? "approval" : "question";
@@ -546,7 +552,7 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
   button.appendChild(body);
   button.appendChild(badgeEl);
 
-  const isOpenable = kind !== "approval" || Boolean(card.id || card.entryKey);
+  const isOpenable = kind !== "approval" || (Boolean(card.id || card.entryKey) && status !== "Expired");
   button.setAttribute("data-t3-card-openable", isOpenable ? "true" : "false");
 
   const handleClick = (event) => {
@@ -555,9 +561,10 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
     const liveKind = button.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : kind;
     const liveId = normaliseKeyPart(button.getAttribute?.("data-t3-card-id")) ?? card.id ?? null;
     const liveEntryKey = normaliseKeyPart(button.getAttribute?.("data-t3-card-entry-key")) ?? card.entryKey ?? null;
-    // Never dispatch an approval open event without a real ID/entryKey, so clicking a
-    // stale or ID-less card can never fall back to an unrelated Questions list.
-    if (liveKind === "approval" && !liveId && !liveEntryKey) {
+    const liveStatus = button.getAttribute?.("data-t3-card-status") ?? status;
+    // Never dispatch an approval open event without a real ID/entryKey or when expired,
+    // so clicking a stale, expired, or ID-less card can never fall back to an unrelated Questions list.
+    if (liveKind === "approval" && ((!liveId && !liveEntryKey) || liveStatus === "Expired")) {
       return;
     }
     const payload = {
@@ -612,6 +619,14 @@ export function updateTranscriptCardStatus(el, status) {
         : `${existingAria.trim()} (${label})`;
       el.setAttribute("aria-label", nextAria);
     }
+  }
+  const cardKind = typeof el.getAttribute === "function" ? el.getAttribute("data-t3-transcript-card") : null;
+  if (cardKind === "approval") {
+    const hasId = Boolean(
+      normaliseKeyPart(el.getAttribute?.("data-t3-card-id"))
+      || normaliseKeyPart(el.getAttribute?.("data-t3-card-entry-key")),
+    );
+    el.setAttribute("data-t3-card-openable", hasId && label !== "Expired" ? "true" : "false");
   }
 }
 
@@ -1688,10 +1703,13 @@ function findMatchingExistingCardHostForRawNode(node, detected, root = null) {
 
 function enrichExistingRowCard(cardEl, detected) {
   if (!cardEl || !detected) return;
+  const cardStatus = cardEl.getAttribute?.("data-t3-card-status") || detected.status || "Open";
+  const cardKind = cardEl.getAttribute?.("data-t3-transcript-card") || detected.kind;
+  const openable = cardKind !== "approval" || cardStatus !== "Expired";
   const existingId = cardEl.getAttribute?.("data-t3-card-id");
   if (!existingId && detected.id) {
     cardEl.setAttribute("data-t3-card-id", detected.id);
-    cardEl.setAttribute("data-t3-card-openable", "true");
+    cardEl.setAttribute("data-t3-card-openable", openable ? "true" : "false");
     if (typeof cardEl.querySelector === "function" && !cardEl.querySelector(".t3-transcript-card-id")) {
       const bodyEl = cardEl.querySelector(".t3-transcript-card-body");
       const ownerDoc = cardEl.ownerDocument ?? globalThis.document;
@@ -1705,7 +1723,7 @@ function enrichExistingRowCard(cardEl, detected) {
   }
   if (!cardEl.getAttribute?.("data-t3-card-entry-key") && detected.entryKey) {
     cardEl.setAttribute("data-t3-card-entry-key", detected.entryKey);
-    cardEl.setAttribute("data-t3-card-openable", "true");
+    cardEl.setAttribute("data-t3-card-openable", openable ? "true" : "false");
   }
   if (detected.title && typeof cardEl.querySelector === "function") {
     const titleEl = cardEl.querySelector(".t3-transcript-card-title");

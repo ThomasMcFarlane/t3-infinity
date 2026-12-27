@@ -1816,3 +1816,104 @@ test("mo-v9mt61: clicking an ID-less approval card does not dispatch open event"
     unsub();
   }
 });
+
+test("mo-v9mt61 R1 #1: hyphenated agent-resource approvals stay classified as approval and ID-less/expired rows are non-openable", () => {
+  const raiseCard = detectTranscriptCard("agent-resource raise · Increase memory to 16 GiB");
+  assert.ok(raiseCard);
+  assert.equal(raiseCard.kind, "approval");
+
+  const bareResourceCard = detectTranscriptCard("agent-resource: Increase memory to 16 GiB");
+  assert.ok(bareResourceCard);
+  assert.equal(bareResourceCard.kind, "approval");
+
+  const underscoreCard = detectTranscriptCard("agent_resource raise: Increase memory to 16 GiB");
+  assert.ok(underscoreCard);
+  assert.equal(underscoreCard.kind, "approval");
+
+  assert.equal(detectTranscriptCard("agent-resource-broker: emit human-readable labels"), null);
+
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  // ID-less native agent-resource approval toggle row must render as approval with openable=false.
+  const idlessRow = doc.createElement("div");
+  idlessRow.setAttribute("data-timeline-row-id", "row-r1-idless");
+  const idlessBtn = doc.createElement("button");
+  idlessBtn.setAttribute("aria-expanded", "false");
+  idlessBtn.textContent = "agent-resource raise · Request 16 GiB RAM";
+  idlessRow.appendChild(idlessBtn);
+  root.appendChild(idlessRow);
+
+  // Expired native approval card with real ID must render non-openable and never dispatch.
+  const expiredRow = doc.createElement("div");
+  expiredRow.setAttribute("data-timeline-row-id", "row-r1-expired");
+  const expiredPre = doc.createElement("pre");
+  expiredPre.setAttribute("data-tool-name", "agent-resource raise");
+  expiredPre.textContent = JSON.stringify({
+    request_id: "req_expired_r1",
+    reason: "Old memory raise",
+    status: "expired",
+  });
+  expiredRow.appendChild(expiredPre);
+  root.appendChild(expiredRow);
+
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r1-resource",
+    onOpenItem: (p) => opened.push(p),
+  });
+  assert.equal(count, 2);
+
+  const cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 2);
+
+  assert.equal(cards[0].getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(cards[0].getAttribute("data-t3-card-openable"), "false");
+  cards[0].dispatch("click");
+
+  assert.equal(cards[1].getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(cards[1].getAttribute("data-t3-card-id"), "req_expired_r1");
+  assert.equal(cards[1].getAttribute("data-t3-card-status"), "Expired");
+  assert.equal(cards[1].getAttribute("data-t3-card-openable"), "false");
+  cards[1].dispatch("click");
+
+  assert.equal(opened.length, 0);
+
+  // Transitioning a live open approval card to Expired must disable openability.
+  const liveExpiredEl = buildTranscriptCardElement(doc, {
+    kind: "approval",
+    id: "req_live_then_exp",
+    entryKey: "host:req_live_then_exp",
+    title: "Live approval",
+    status: "Open",
+  }, { onOpenItem: (p) => opened.push(p) });
+  assert.equal(liveExpiredEl.getAttribute("data-t3-card-openable"), "true");
+  updateTranscriptCardStatus(liveExpiredEl, "Expired");
+  assert.equal(liveExpiredEl.getAttribute("data-t3-card-openable"), "false");
+  liveExpiredEl.dispatch("click");
+  assert.equal(opened.length, 0);
+});
+
+test("mo-v9mt61 R1 #3: routine system events build.finished and issue.updated never create question cards", () => {
+  assert.equal(detectTranscriptCard("Build succeeded for release 2.4", { eventType: "build.finished" }), null);
+  assert.equal(detectTranscriptCard("Issue status moved to done", { eventType: "issue.updated" }), null);
+  assert.equal(detectTranscriptCard("Worker heartbeat ok", { eventType: "worker.heartbeat" }), null);
+
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const buildRow = doc.createElement("div");
+  buildRow.setAttribute("data-t3-system-event", "build.finished");
+  buildRow.textContent = "build.finished: green CI";
+  root.appendChild(buildRow);
+
+  const issueRow = doc.createElement("div");
+  issueRow.setAttribute("data-t3-system-event", "issue.updated");
+  issueRow.textContent = "issue.updated: assigned to owner";
+  root.appendChild(issueRow);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r1-sys" });
+  assert.equal(count, 0);
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
+});
