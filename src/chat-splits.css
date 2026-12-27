@@ -1028,6 +1028,91 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   padding-left: 0;
   overflow-x: clip;
 }
+/* Sub-threads must always show status icons only (never "Input" / "Approval" text labels). */
+.t3-orchestrator-child[data-t3-icon-only-status="true"],
+[data-t3-icon-only-status="true"] {
+  position: relative;
+}
+.t3-orchestrator-child .group\/sidebar-status-slot > :first-child,
+.t3-orchestrator-child [data-t3-native-status-slot="true"] > :first-child,
+[data-t3-icon-only-status="true"] .group\/sidebar-status-slot > :first-child,
+[data-t3-icon-only-status="true"] [data-t3-native-status-slot="true"] > :first-child,
+.t3-orchestrator-child [data-testid="thread-status-label"],
+.t3-orchestrator-child [data-status-label],
+.t3-orchestrator-child .t3-status-label {
+  font-size: 0 !important;
+  line-height: 0 !important;
+}
+.t3-orchestrator-child .group\/sidebar-status-slot > :first-child > span,
+.t3-orchestrator-child .group\/sidebar-status-slot > :first-child > button,
+.t3-orchestrator-child [data-t3-native-status-slot="true"] > :first-child > span,
+.t3-orchestrator-child [data-t3-native-status-slot="true"] > :first-child > button,
+[data-t3-icon-only-status="true"] .group\/sidebar-status-slot > :first-child > span,
+[data-t3-icon-only-status="true"] [data-t3-native-status-slot="true"] > :first-child > span,
+.t3-orchestrator-child .group\/sidebar-status-slot [data-status-pill],
+.t3-orchestrator-child [data-t3-status-pill="true"] {
+  gap: 0;
+  font-size: 0 !important;
+  line-height: 0 !important;
+}
+.t3-orchestrator-child .group\/sidebar-status-slot > :first-child > span > span:not(.rounded-full):not(.t3-attention-icon):not(.t3-attention-icons),
+.t3-orchestrator-child .group\/sidebar-status-slot > :first-child > button > span:not(.rounded-full):not(.t3-attention-icon):not(.t3-attention-icons),
+.t3-orchestrator-child [data-t3-native-status-slot="true"] > :first-child > span > span:not(.rounded-full):not(.t3-attention-icon):not(.t3-attention-icons),
+.t3-orchestrator-child [data-t3-native-status-slot="true"] > :first-child > button > span:not(.rounded-full):not(.t3-attention-icon):not(.t3-attention-icons),
+.t3-orchestrator-child .group\/sidebar-status-slot .text-xs,
+.t3-orchestrator-child [data-t3-native-status-slot="true"] .text-xs,
+.t3-orchestrator-child .group\/sidebar-status-slot .text-amber-500,
+.t3-orchestrator-child .group\/sidebar-status-slot .text-amber-400,
+.t3-orchestrator-child .group\/sidebar-status-slot .text-blue-500,
+.t3-orchestrator-child .group\/sidebar-status-slot .text-blue-400 {
+  font-size: 0 !important;
+  line-height: 0 !important;
+}
+/* When orchestratorChildRow or orchestratorParentRow renders stacked attention icons outside the inner row, hide duplicate native status icons/labels in both card and slim layouts. */
+.t3-orchestrator-child[data-t3-attention-kind] .group\/sidebar-status-slot > :first-child,
+.t3-orchestrator-child[data-t3-attention-kind] [data-t3-native-status-slot="true"] > :first-child,
+.t3-orchestrator-row[data-t3-attention-kind="both"] .group\/sidebar-status-slot > :first-child,
+.t3-orchestrator-row[data-t3-attention-kind="both"] [data-t3-native-status-slot="true"] > :first-child {
+  display: none !important;
+}
+.t3-orchestrator-child .group\/sidebar-status-slot > :first-child svg,
+.t3-orchestrator-child [data-t3-native-status-slot="true"] > :first-child svg,
+.t3-orchestrator-child .t3-attention-icons svg,
+.t3-attention-icons svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+/* Stacked attention icons (amber approval shield + blue question icon side-by-side). */
+.t3-attention-icons {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+.t3-orchestrator-child > .t3-attention-icons,
+.t3-orchestrator-child .t3-thread-drag-wrap > .t3-attention-icons,
+.t3-orchestrator-row .t3-orchestrator-main > .t3-attention-icons {
+  margin-left: auto;
+  padding-right: 6px;
+}
+.t3-attention-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  line-height: 0;
+}
+.t3-attention-icon-approval {
+  color: #f59e0b;
+}
+.t3-attention-icon-input {
+  color: #3b82f6;
+}
 .t3-orchestrator-child[data-t3-active="true"] {
   border-radius: 6px;
   background: color-mix(in srgb, var(--accent) 85%, transparent);
