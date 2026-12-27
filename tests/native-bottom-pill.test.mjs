@@ -13836,3 +13836,332 @@ test("mo-rr0n3q R2: listQuestionsForThread prioritizes auth and non-transient 4x
     host.cleanup();
   }
 });
+
+test("mo-58bvcr: selectDefaultPillTab keeps open detail tab even when approvalCount increases or counts fluctuate", () => {
+  assert.equal(
+    selectDefaultPillTab({
+      currentTab: "input",
+      approvalCount: 2,
+      questionCount: 1,
+      hasOpenDetail: true,
+    }),
+    "input",
+    "open question detail must stay on 'input' when approvals arrive",
+  );
+  assert.equal(
+    selectDefaultPillTab({
+      currentTab: "input",
+      approvalCount: 2,
+      questionCount: 0,
+      hasOpenDetail: true,
+    }),
+    "input",
+    "open question detail must stay on 'input' even during transient 0 count with hasOpenDetail=true",
+  );
+  assert.equal(
+    selectDefaultPillTab({
+      currentTab: "approval",
+      approvalCount: 1,
+      questionCount: 3,
+      hasOpenDetail: true,
+    }),
+    "approval",
+    "open approval detail must stay on 'approval' when new questions arrive",
+  );
+});
+
+test("mo-58bvcr: incoming host approval while question detail is open does not switch tab, close question, or clear draft", () => {
+  const host = makeStatefulReact();
+  const hostApprovalsStore = createHostApprovalsStore();
+  const initialQuestions = [
+    {
+      id: "q-focus-1",
+      title: "Pick rollout strategy",
+      status: "open",
+      thread_key: "hq0:t-focus-1",
+      prompts: [
+        {
+          id: "p-1",
+          prompt: "Explain your choice",
+          type: "text",
+        },
+      ],
+    },
+  ];
+  const fakeClient = {
+    listQuestions: async () => initialQuestions,
+    listIssues: async () => [],
+    listWaitingIssues: async () => [],
+    listProjects: async () => [],
+    startLiveUpdates: () => () => {},
+  };
+
+  const renderPill = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      hostApprovalsStore,
+      context: { chatKey: "hq0:t-focus-1", threadId: "t-focus-1", environmentId: "hq0", scope: "thread" },
+      initialQuestions,
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return tree;
+  };
+
+  // Start collapsed with 1 question and 0 approvals; initialTab is null.
+  let tree = renderPill();
+  const inputTab = findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+  assert.ok(inputTab, "expected collapsed pill input tab");
+  inputTab.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = renderPill();
+
+  // Open the question detail row from the list.
+  const qRow = findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "q-focus-1");
+  assert.ok(qRow, "expected question row in open list");
+  qRow.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = renderPill();
+
+  const detailBefore = findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true");
+  assert.ok(detailBefore, "expected open question detail");
+  assert.equal(detailBefore.props["data-t3-pill-question-id"], "q-focus-1");
+
+  // Type a draft answer in the textarea.
+  const textareaBefore = findOne(detailBefore, (n) => n.type === "textarea");
+  assert.ok(textareaBefore, "expected textarea in open question detail");
+  textareaBefore.props.onChange({ target: { value: "Canary first with auto-rollback" } });
+  tree = renderPill();
+
+  // Incoming host approval arrives (0 -> 1).
+  hostApprovalsStore.publishThreadApprovals(
+    "hq0:t-focus-1",
+    [
+      serialiseHostApproval(
+        { requestId: "req-steal-1", requestKind: "command", detail: "rm -rf build", responseCapability: "live" },
+        { chatKey: "hq0:t-focus-1", environmentId: "hq0", threadId: "t-focus-1", canOperate: true },
+      ),
+    ],
+    async () => ({ _tag: "Success" }),
+  );
+  tree = renderPill();
+
+  // Must stay on the open question detail with draft intact, while approval badge updates.
+  const detailAfter = findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true");
+  assert.ok(detailAfter, "incoming approval must NOT switch away from open question detail");
+  assert.equal(detailAfter.props["data-t3-pill-question-id"], "q-focus-1");
+  const textareaAfter = findOne(detailAfter, (n) => n.type === "textarea");
+  assert.equal(textareaAfter?.props?.value, "Canary first with auto-rollback", "draft answer must stay intact");
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-approval-list"] === "true" || n.props?.["data-t3-pill-approval-detail"] === "true"),
+    null,
+    "approvals panel must not replace the open question",
+  );
+  const approvalTab = findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "approval");
+  assert.ok(approvalTab, "approval tab badge should appear when approval arrives");
+
+  // Explicit user click on the Approvals tab STILL switches immediately.
+  approvalTab.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = renderPill();
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-approval-row"] === "host:req-steal-1"),
+    "explicit click on Approvals tab must switch immediately to Approvals list",
+  );
+
+  host.cleanup();
+});
+
+test("mo-58bvcr: open popover on Questions list (initialTab=null) does not auto-switch when approval arrives", () => {
+  const host = makeStatefulReact();
+  const hostApprovalsStore = createHostApprovalsStore();
+  const initialQuestions = [
+    {
+      id: "q-list-1",
+      title: "Confirm deployment window",
+      status: "open",
+      thread_key: "hq0:t-list-1",
+      prompts: [{ id: "p-1", prompt: "When?", type: "text" }],
+    },
+  ];
+  const renderPill = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        listQuestions: async () => initialQuestions,
+        listIssues: async () => [],
+        listWaitingIssues: async () => [],
+        listProjects: async () => [],
+        startLiveUpdates: () => () => {},
+      },
+      hostApprovalsStore,
+      context: { chatKey: "hq0:t-list-1", threadId: "t-list-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: null,
+      initialQuestions,
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return tree;
+  };
+
+  let tree = renderPill();
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-questions-list"] === "true"),
+    "popover opens on Questions list",
+  );
+
+  hostApprovalsStore.publishThreadApprovals(
+    "hq0:t-list-1",
+    [
+      serialiseHostApproval(
+        { requestId: "req-list-1", requestKind: "command", detail: "echo test", responseCapability: "live" },
+        { chatKey: "hq0:t-list-1", environmentId: "hq0", threadId: "t-list-1", canOperate: true },
+      ),
+    ],
+    async () => ({ _tag: "Success" }),
+  );
+  tree = renderPill();
+
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-questions-list"] === "true"),
+    "incoming approval must NOT switch open Questions list to Approvals",
+  );
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-approval-list"] === "true"),
+    null,
+    "Approvals list must not replace open Questions list",
+  );
+
+  host.cleanup();
+});
+
+test("mo-58bvcr: open approval detail (initialTab=null) does not auto-switch when new question arrives", () => {
+  const host = makeStatefulReact();
+  const hostApprovalsStore = createHostApprovalsStore();
+  hostApprovalsStore.publishThreadApprovals(
+    "hq0:t-ap-1",
+    [
+      serialiseHostApproval(
+        { requestId: "req-ap-1", requestKind: "command", detail: "ls -la", responseCapability: "live" },
+        { chatKey: "hq0:t-ap-1", environmentId: "hq0", threadId: "t-ap-1", canOperate: true },
+      ),
+    ],
+    async () => ({ _tag: "Success" }),
+  );
+  let questions = [];
+  const renderPill = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        listQuestions: async () => questions,
+        listIssues: async () => [],
+        listWaitingIssues: async () => [],
+        listProjects: async () => [],
+        startLiveUpdates: () => () => {},
+      },
+      hostApprovalsStore,
+      context: { chatKey: "hq0:t-ap-1", threadId: "t-ap-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: null,
+      initialQuestions: questions,
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return tree;
+  };
+
+  let tree = renderPill();
+  const apRow = findOne(tree, (n) => n.props?.["data-t3-pill-approval-row"] === "host:req-ap-1");
+  assert.ok(apRow, "expected approval row");
+  apRow.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = renderPill();
+
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"),
+    "expected open approval detail",
+  );
+
+  // Incoming question arrives via store/refresh.
+  questions = [
+    {
+      id: "q-ap-1",
+      title: "New question arrives",
+      status: "open",
+      thread_key: "hq0:t-ap-1",
+      prompts: [{ id: "p-1", prompt: "Answer?", type: "text" }],
+    },
+  ];
+  tree = renderPill();
+
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"),
+    "incoming question must NOT switch away from open approval detail",
+  );
+
+  host.cleanup();
+});
+
+test("mo-58bvcr: collapsed pill stays collapsed when approval arrives (badge updates without popping open)", () => {
+  const host = makeStatefulReact();
+  const hostApprovalsStore = createHostApprovalsStore();
+  const initialQuestions = [
+    {
+      id: "q-col-1",
+      title: "Select region",
+      status: "open",
+      thread_key: "hq0:t-col-1",
+      prompts: [{ id: "p-1", prompt: "Region?", type: "text" }],
+    },
+  ];
+  const renderPill = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        listQuestions: async () => initialQuestions,
+        listIssues: async () => [],
+        listWaitingIssues: async () => [],
+        listProjects: async () => [],
+        startLiveUpdates: () => () => {},
+      },
+      hostApprovalsStore,
+      context: { chatKey: "hq0:t-col-1", threadId: "t-col-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: false,
+      initialTab: null,
+      initialQuestions,
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return tree;
+  };
+
+  let tree = renderPill();
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-panel"] === "true"), null, "starts collapsed");
+
+  hostApprovalsStore.publishThreadApprovals(
+    "hq0:t-col-1",
+    [
+      serialiseHostApproval(
+        { requestId: "req-col-1", requestKind: "command", detail: "npm run deploy", responseCapability: "live" },
+        { chatKey: "hq0:t-col-1", environmentId: "hq0", threadId: "t-col-1", canOperate: true },
+      ),
+    ],
+    async () => ({ _tag: "Success" }),
+  );
+  tree = renderPill();
+
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-panel"] === "true"), null, "must stay collapsed");
+  assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "approval"), "approval tab badge appears on collapsed pill");
+
+  host.cleanup();
+});
