@@ -14732,3 +14732,165 @@ test("mo-xhe8u7 R2-5: CPU formatting preserves up to 2 decimal places trimmed", 
     [{ label: "CPU", value: "1.5 CPU" }],
   );
 });
+
+test("mo-xhe8u7 R3-1: target project is surfaced when it differs from requester project", () => {
+  const fromTarget = extractApprovalDetails({
+    subject: { project: "org/requester" },
+    target: { project: "org/billing", scope: "read" },
+  });
+  assert.deepEqual(fromTarget, [
+    { label: "Target project", value: "org/billing" },
+    { label: "Scope", value: "read" },
+  ]);
+
+  const fromTargetProjectField = extractApprovalDetails({
+    project: "org/requester",
+    target_project: "org/billing",
+  });
+  assert.deepEqual(fromTargetProjectField, [
+    { label: "Target project", value: "org/billing" },
+  ]);
+
+  const fromResourceProject = extractApprovalDetails({
+    subject: { project_key: "org/requester" },
+    resource: { project: "org/billing" },
+  });
+  assert.deepEqual(fromResourceProject, [
+    { label: "Target project", value: "org/billing" },
+  ]);
+
+  const sameProject = extractApprovalDetails({
+    subject: { project: "org/requester" },
+    target: { project: "org/requester", scope: "write" },
+  });
+  assert.deepEqual(sameProject, [{ label: "Scope", value: "write" }]);
+});
+
+test("mo-xhe8u7 R3-2: current memory/CPU never hide target single-key values", () => {
+  const details = extractApprovalDetails({
+    subject: {
+      current_memory_bytes: 4 * 1024 ** 3,
+      current_cpu_milli: 1000,
+    },
+    target: {
+      memory_bytes: 16 * 1024 ** 3,
+      cpu_milli: 4000,
+    },
+  });
+  assert.deepEqual(details, [
+    { label: "Memory", value: "4 GiB -> 16 GiB" },
+    { label: "CPU", value: "1 CPU -> 4 CPU" },
+  ]);
+});
+
+test("mo-xhe8u7 R3-3: bare subject thread ID never overrides scoped hq0 question key", () => {
+  const sharedLocalId = "mcp:launch:1111aaaa2222bbbb3333cccc4444dddd";
+  const meta = resolveApprovalMetadata({
+    id: "q-scoped-env",
+    thread_key: `hq0:${sharedLocalId}`,
+    approval: {
+      subject: {
+        thread: sharedLocalId,
+        lineage_entries: [
+          { id: `hq1:${sharedLocalId}`, title: "HQ1 Parent" },
+          { id: `hq0:${sharedLocalId}`, title: "HQ0 Leaf" },
+        ],
+      },
+    },
+  });
+
+  assert.equal(meta.thread?.rawId, `hq0:${sharedLocalId}`);
+  assert.equal(meta.thread?.target?.environmentId, "hq0");
+  assert.equal(meta.thread?.target?.chatKey, `hq0:${sharedLocalId}`);
+  assert.equal(meta.lineage.length, 1, "hq1 parent must not be dropped when subject.thread is bare");
+  assert.equal(meta.lineage[0].target?.environmentId, "hq1");
+  assert.equal(meta.lineage[0].label, "HQ1 Parent");
+});
+
+test("mo-xhe8u7 R3-4: exact numeric deduplication and non-rounding formatting distinguish 1000m vs 1004m and 1 GiB vs 1025 MiB", () => {
+  const cpuDetails = extractApprovalDetails({
+    target: { cpu_milli: 1000 },
+    controls: [{ type: "cpu_slider", requested_milli: 1004 }],
+  });
+  assert.deepEqual(cpuDetails, [
+    { label: "CPU", value: "1 CPU" },
+    { label: "Requested CPU", value: "1.004 CPU" },
+  ]);
+
+  const cpuExactDup = extractApprovalDetails({
+    target: { cpu_milli: 1004 },
+    controls: [{ type: "cpu_slider", requested_milli: 1004 }],
+  });
+  assert.deepEqual(cpuExactDup, [{ label: "CPU", value: "1.004 CPU" }]);
+
+  const memDetails = extractApprovalDetails({
+    target: { memory_bytes: 1024 ** 3 },
+    controls: [{ type: "memory_slider", requested_bytes: 1024 ** 3 + 1024 ** 2 }],
+  });
+  assert.deepEqual(memDetails, [
+    { label: "Memory", value: "1 GiB" },
+    { label: "Requested memory", value: "1025 MiB" },
+  ]);
+});
+
+test("mo-xhe8u7 R3-5: both approval headers filter opaque thread_title values", () => {
+  const opaqueId = "mcp:launch:deadbeef00112233445566778899aabb";
+  const qOpaque = {
+    id: "q-opaque-header",
+    title: "Approve billing access",
+    thread_key: `hq0:${opaqueId}`,
+    thread_title: opaqueId,
+    asked_by: opaqueId,
+    approval: {
+      action: "secret_access",
+      title: "Approve billing access",
+      subject: {
+        project_key: "org/requester",
+      },
+      target: {
+        project: "org/billing",
+      },
+    },
+  };
+  const localHost = makeStatefulReact();
+  const fakeClient = {
+    async listIssues() { return []; },
+    async listQuestions() { return [qOpaque]; },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+  const renderCard = () => {
+    localHost.reset();
+    const t = NativeBottomPill({
+      React: localHost.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: {
+        chatKey: "hq0:active-thread",
+        threadId: "active-thread",
+        environmentId: "hq0",
+        scope: "inbox",
+      },
+      initialIssues: [],
+      initialQuestions: [qOpaque],
+      disableLiveUpdates: true,
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    localHost.flush();
+    return t;
+  };
+
+  const listTree = renderCard();
+  const rowNode = findOne(listTree, (n) => n.props?.["data-t3-pill-approval-row"] === "momento:q-opaque-header");
+  const rowText = collectText(rowNode);
+  assert.match(rowText, /Approve billing access/);
+  assert.doesNotMatch(rowText, new RegExp(opaqueId));
+
+  const detailTree = openApprovalRow(listTree, renderCard, "momento:q-opaque-header");
+  const cardHeader = findOne(detailTree, (n) => n.props?.className === "ast-qmeta");
+  const headerText = collectText(cardHeader);
+  assert.match(headerText, /Approve billing access/);
+  assert.doesNotMatch(headerText, new RegExp(opaqueId));
+});

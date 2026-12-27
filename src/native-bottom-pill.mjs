@@ -3376,10 +3376,34 @@ function formatBytes(bytes) {
   const gib = 1024 ** 3;
   const mib = 1024 ** 2;
   const kib = 1024;
-  if (num >= gib) return `${(num / gib).toFixed(num % gib === 0 ? 0 : 1)} GiB`;
-  if (num >= mib) return `${(num / mib).toFixed(num % mib === 0 ? 0 : 1)} MiB`;
-  if (num >= kib) return `${(num / kib).toFixed(num % kib === 0 ? 0 : 1)} KiB`;
-  return `${Math.round(num)} B`;
+  if (num >= gib) {
+    if (num % gib === 0) return `${num / gib} GiB`;
+    const gVal = num / gib;
+    if (Math.abs(gVal * 10 - Math.round(gVal * 10)) < 1e-9) {
+      return `${gVal.toFixed(1)} GiB`;
+    }
+    if (num % mib === 0) return `${num / mib} MiB`;
+    if (num % kib === 0) return `${num / kib} KiB`;
+    return `${Math.ceil(num)} B`;
+  }
+  if (num >= mib) {
+    if (num % mib === 0) return `${num / mib} MiB`;
+    const mVal = num / mib;
+    if (Math.abs(mVal * 10 - Math.round(mVal * 10)) < 1e-9) {
+      return `${mVal.toFixed(1)} MiB`;
+    }
+    if (num % kib === 0) return `${num / kib} KiB`;
+    return `${Math.ceil(num)} B`;
+  }
+  if (num >= kib) {
+    if (num % kib === 0) return `${num / kib} KiB`;
+    const kVal = num / kib;
+    if (Math.abs(kVal * 10 - Math.round(kVal * 10)) < 1e-9) {
+      return `${kVal.toFixed(1)} KiB`;
+    }
+    return `${Math.ceil(num)} B`;
+  }
+  return `${Math.ceil(num)} B`;
 }
 
 function formatApprovalFieldValue(val) {
@@ -3405,8 +3429,8 @@ function formatCpuLabel(milli) {
   const num = parseNumericField(milli);
   if (num === null || num <= 0) return null;
   const cores = num / 1000;
-  const formatted = cores.toFixed(2).replace(/\.?0+$/, "");
-  if (formatted === "0") return `${Math.round(num)}m`;
+  const formatted = cores.toFixed(3).replace(/\.?0+$/, "");
+  if (formatted === "0") return `${num}m`;
   return `${formatted} CPU`;
 }
 
@@ -3537,7 +3561,33 @@ function summariseApprovalSubject(subject) {
   return rows;
 }
 
-function summariseApprovalTarget(target) {
+const APPROVAL_TARGET_PROJECT_KEYS = [
+  "project_key",
+  "project",
+  "target_project_key",
+  "target_project",
+  "project_name",
+  "project_title",
+  "target_project_name",
+  "target_project_title",
+];
+
+function extractTargetProjectValue(source) {
+  if (!source || typeof source !== "object") return null;
+  for (const key of APPROVAL_TARGET_PROJECT_KEYS) {
+    const normalized = normalizeProjectValue(source[key]);
+    if (normalized) return normalized;
+  }
+  if (source.resource && typeof source.resource === "object") {
+    for (const key of ["project_key", "project", "project_name", "project_title"]) {
+      const normalized = normalizeProjectValue(source.resource[key]);
+      if (normalized) return normalized;
+    }
+  }
+  return null;
+}
+
+function summariseApprovalTarget(target, { requesterProject = null } = {}) {
   if (!target) return EMPTY_LIST;
   if (typeof target === "string") {
     const trimmed = target.trim();
@@ -3545,7 +3595,19 @@ function summariseApprovalTarget(target) {
   }
   if (typeof target !== "object") return EMPTY_LIST;
   const rows = [];
-  const used = new Set([...APPROVAL_META_ONLY_KEYS, ...APPROVAL_TECHNICAL_KEYS, ...ALL_PAIRED_RESOURCE_KEYS]);
+  const used = new Set([
+    ...APPROVAL_META_ONLY_KEYS,
+    ...APPROVAL_TECHNICAL_KEYS,
+    ...ALL_PAIRED_RESOURCE_KEYS,
+    ...APPROVAL_TARGET_PROJECT_KEYS,
+  ]);
+  const targetProject = extractTargetProjectValue(target);
+  if (
+    targetProject
+    && (!requesterProject || targetProject.toLowerCase() !== requesterProject.toLowerCase())
+  ) {
+    rows.push({ label: "Target project", value: targetProject });
+  }
   const push = (key, label, formatter = formatApprovalFieldValue) => {
     used.add(key);
     const val = formatter(target[key]);
@@ -3831,16 +3893,30 @@ export function resolveApprovalMetadata(question, context = {}) {
   const threadTitles = context?.threadTitles && typeof context.threadTitles === "object" ? context.threadTitles : {};
   const threadProjectMeta = context?.threadProjectMeta instanceof Map ? context.threadProjectMeta : null;
 
-  const rawThreadId =
-    (typeof subject?.thread === "string" && subject.thread.trim())
-    || (typeof subject?.thread_id === "string" && subject.thread_id.trim())
-    || (typeof subject?.thread_key === "string" && subject.thread_key.trim())
-    || (typeof question.thread_key === "string" && question.thread_key.trim())
-    || (typeof question.thread_id === "string" && question.thread_id.trim())
-    || (typeof question.chat_key === "string" && question.chat_key.trim())
-    || (typeof target?.thread_id === "string" && target.thread_id.trim())
-    || (typeof target?.thread_key === "string" && target.thread_key.trim())
-    || null;
+  const threadIdCandidates = [
+    subject?.thread,
+    subject?.thread_id,
+    subject?.thread_key,
+    question.thread_key,
+    question.thread_id,
+    question.chat_key,
+    target?.thread_id,
+    target?.thread_key,
+  ]
+    .filter((v) => typeof v === "string" && v.trim())
+    .map((v) => v.trim());
+
+  const firstThreadCandidate = threadIdCandidates[0] ?? null;
+  let rawThreadId = firstThreadCandidate;
+  if (firstThreadCandidate && !parseCanonicalThreadIdentity(firstThreadCandidate)?.envId) {
+    const scopedMatch = threadIdCandidates.find((candidate) => {
+      const id = parseCanonicalThreadIdentity(candidate);
+      return Boolean(id?.envId) && isSameThreadIdentifier(firstThreadCandidate, candidate);
+    });
+    if (scopedMatch) {
+      rawThreadId = scopedMatch;
+    }
+  }
 
   const payloadThreadTitle =
     [subject?.thread_title, approval?.thread_title, question.thread_title]
@@ -4070,11 +4146,38 @@ export function extractApprovalDetails(approval, askedBy = null) {
   if (cleanAskedBy) {
     pushRow("Asked by", cleanAskedBy);
   }
+  const subjectObj = approval.subject && typeof approval.subject === "object" ? approval.subject : null;
+  const requesterProject =
+    normalizeProjectValue(subjectObj?.project_key)
+    || normalizeProjectValue(subjectObj?.project)
+    || normalizeProjectValue(approval.project_key)
+    || normalizeProjectValue(approval.project)
+    || null;
   for (const row of summariseApprovalSubject(approval.subject)) {
     pushRow(row.label, row.value);
   }
-  for (const row of summariseApprovalTarget(approval.target)) {
+  for (const row of summariseApprovalTarget(approval.target, { requesterProject })) {
     pushRow(row.label, row.value, { disambiguatePrefix: "Target" });
+  }
+  if (!seenLabels.has("target project")) {
+    const topTargetProject =
+      normalizeProjectValue(approval.target_project_key)
+      || normalizeProjectValue(approval.target_project)
+      || normalizeProjectValue(approval.target_project_name)
+      || normalizeProjectValue(approval.target_project_title)
+      || (approval.resource && typeof approval.resource === "object"
+        ? (normalizeProjectValue(approval.resource.project_key)
+          || normalizeProjectValue(approval.resource.project)
+          || normalizeProjectValue(approval.resource.project_name)
+          || normalizeProjectValue(approval.resource.project_title))
+        : null)
+      || null;
+    if (
+      topTargetProject
+      && (!requesterProject || topTargetProject.toLowerCase() !== requesterProject.toLowerCase())
+    ) {
+      pushRow("Target project", topTargetProject);
+    }
   }
   const resourceSources = [
     approval.target && typeof approval.target === "object" ? approval.target : null,
@@ -4082,51 +4185,67 @@ export function extractApprovalDetails(approval, askedBy = null) {
     approval,
   ].filter(Boolean);
   const representedResourceValues = new Map();
-  const recordRepresentedResource = (label, formatted) => {
-    if (!label || !formatted) return;
+  const toResourceToken = (rawValue) => {
+    const num = parseNumericField(rawValue);
+    if (num !== null) return `num:${num}`;
+    const formatted = formatApprovalFieldValue(rawValue);
+    return formatted ? `str:${formatted}` : null;
+  };
+  const recordRepresentedResource = (label, rawValue) => {
+    if (!label || rawValue == null) return;
+    const token = toResourceToken(rawValue);
+    if (!token) return;
     const key = label.toLowerCase();
     let set = representedResourceValues.get(key);
     if (!set) {
       set = new Set();
       representedResourceValues.set(key, set);
     }
-    set.add(formatted);
+    set.add(token);
+  };
+  const hasRepresentedResource = (label, rawValue) => {
+    if (!label || rawValue == null) return false;
+    const token = toResourceToken(rawValue);
+    if (!token) return false;
+    return Boolean(representedResourceValues.get(label.toLowerCase())?.has(token));
   };
   for (const spec of APPROVAL_PAIRED_RESOURCE_SPECS) {
     const currentRaw = pickFirstResourceValue(resourceSources, spec.currentKeys);
     const requestedRaw = pickFirstResourceValue(resourceSources, spec.requestedKeys);
     const singleRaw = pickFirstResourceValue(resourceSources, spec.singleKeys);
+    const targetRaw = requestedRaw !== null ? requestedRaw : singleRaw;
+    const currentNum = currentRaw !== null ? parseNumericField(currentRaw) : null;
+    const targetNum = targetRaw !== null ? parseNumericField(targetRaw) : null;
     const currentFmt = currentRaw !== null ? spec.format(currentRaw) : null;
-    const requestedFmt = requestedRaw !== null ? spec.format(requestedRaw) : null;
-    if (currentFmt && requestedFmt) {
-      pushRow(spec.label, `${currentFmt} -> ${requestedFmt}`);
-      recordRepresentedResource(spec.label, requestedFmt);
-    } else if (requestedFmt) {
-      pushRow(spec.label, requestedFmt);
-      recordRepresentedResource(spec.label, requestedFmt);
+    const targetFmt = targetRaw !== null ? spec.format(targetRaw) : null;
+    if (currentFmt && targetFmt) {
+      if (requestedRaw !== null || currentNum === null || targetNum === null || currentNum !== targetNum) {
+        pushRow(spec.label, `${currentFmt} -> ${targetFmt}`);
+        recordRepresentedResource(spec.label, targetRaw);
+      } else {
+        pushRow(`Current ${spec.label.toLowerCase()}`, currentFmt);
+        recordRepresentedResource(spec.label, currentRaw);
+      }
+    } else if (targetFmt) {
+      pushRow(spec.label, targetFmt);
+      recordRepresentedResource(spec.label, targetRaw);
     } else if (currentFmt) {
       pushRow(`Current ${spec.label.toLowerCase()}`, currentFmt);
-    } else if (singleRaw !== null) {
-      const singleFmt = spec.format(singleRaw);
-      if (singleFmt) {
-        pushRow(spec.label, singleFmt);
-        recordRepresentedResource(spec.label, singleFmt);
-      }
     }
   }
   if (Array.isArray(approval.controls)) {
     for (const control of approval.controls) {
       if (control?.type === "memory_slider" && control.requested_bytes != null) {
         const memLabel = formatBytes(control.requested_bytes);
-        if (memLabel && !representedResourceValues.get("memory")?.has(memLabel)) {
+        if (memLabel && !hasRepresentedResource("Memory", control.requested_bytes)) {
           pushRow(seenLabels.has("memory") ? "Requested memory" : "Memory", memLabel);
-          recordRepresentedResource("Memory", memLabel);
+          recordRepresentedResource("Memory", control.requested_bytes);
         }
       } else if (control?.type === "cpu_slider" && control.requested_milli != null) {
         const cpuLabel = formatCpuLabel(control.requested_milli);
-        if (cpuLabel && !representedResourceValues.get("cpu")?.has(cpuLabel)) {
+        if (cpuLabel && !hasRepresentedResource("CPU", control.requested_milli)) {
           pushRow(seenLabels.has("cpu") ? "Requested CPU" : "CPU", cpuLabel);
-          recordRepresentedResource("CPU", cpuLabel);
+          recordRepresentedResource("CPU", control.requested_milli);
         }
       }
     }
@@ -4451,12 +4570,18 @@ function resolveQuestionThreadTarget(question) {
 function resolveQuestionThreadLabel(question, threadTitles = {}) {
   const hostChatKey = extractHostChatKey(question);
   const threadKey = typeof question?.thread_key === "string" ? question.thread_key.trim() : "";
-  if (hostChatKey && threadTitles?.[hostChatKey]) return threadTitles[hostChatKey];
-  if (threadKey && threadTitles?.[threadKey]) return threadTitles[threadKey];
-  if (typeof question?.thread_title === "string" && question.thread_title.trim()) {
+  const hostTitle = hostChatKey ? threadTitles?.[hostChatKey] : null;
+  if (typeof hostTitle === "string" && hostTitle.trim() && !isOpaqueThreadId(hostTitle)) {
+    return hostTitle.trim();
+  }
+  const keyTitle = threadKey ? threadTitles?.[threadKey] : null;
+  if (typeof keyTitle === "string" && keyTitle.trim() && !isOpaqueThreadId(keyTitle)) {
+    return keyTitle.trim();
+  }
+  if (typeof question?.thread_title === "string" && question.thread_title.trim() && !isOpaqueThreadId(question.thread_title)) {
     return question.thread_title.trim();
   }
-  if (typeof question?.asked_by === "string" && question.asked_by.trim()) {
+  if (typeof question?.asked_by === "string" && question.asked_by.trim() && !isOpaqueThreadId(question.asked_by)) {
     return question.asked_by.trim();
   }
   return null;
