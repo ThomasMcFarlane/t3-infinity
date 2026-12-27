@@ -2046,11 +2046,29 @@ export function formatGrantScope(scope) {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
+export function getApprovalExpiryValue(item) {
+  if (!item || typeof item !== "object") return null;
+  return item.approval?.expires_at ?? item.approval?.expiry ?? item.expires_at ?? item.expiresAt ?? item.expiry ?? null;
+}
+
+export function parseApprovalExpiryMs(expiresAt) {
+  if (expiresAt === null || expiresAt === undefined || expiresAt === "") return NaN;
+  return typeof expiresAt === "number" ? expiresAt : Date.parse(String(expiresAt));
+}
+
+export function isApprovalExpired(item, nowMs = Date.now()) {
+  if (!item || typeof item !== "object") return false;
+  if (String(item.status ?? "").toLowerCase() === "expired") return true;
+  const expiresAt = getApprovalExpiryValue(item);
+  if (expiresAt === null || expiresAt === undefined || expiresAt === "") return false;
+  return formatExpiryCountdown(expiresAt, nowMs).expired;
+}
+
 export function formatExpiryCountdown(expiresAt, nowMs = Date.now()) {
-  if (!expiresAt) {
+  if (expiresAt === null || expiresAt === undefined || expiresAt === "") {
     return { label: "No expiry", expired: false, urgent: false, remainingMs: null };
   }
-  const expiresMs = typeof expiresAt === "number" ? expiresAt : Date.parse(String(expiresAt));
+  const expiresMs = parseApprovalExpiryMs(expiresAt);
   if (!Number.isFinite(expiresMs)) {
     return { label: "No expiry", expired: false, urgent: false, remainingMs: null };
   }
@@ -2630,6 +2648,7 @@ export function NativeBottomPill({
   const [mediaObjectUrls, setMediaObjectUrls] = useState(() => ({}));
   const [mediaLoadState, setMediaLoadState] = useState(() => ({}));
   const [expandedInputId, setExpandedInputId] = useState(null);
+  const [expandedApprovalKey, setExpandedApprovalKey] = useState(null);
   const [stepIndexByQuestionId, setStepIndexByQuestionId] = useState(() => ({}));
   const [attachmentsByQuestionId, setAttachmentsByQuestionId] = useState(() => ({}));
   const [dragActiveQuestionId, setDragActiveQuestionId] = useState(null);
@@ -3491,6 +3510,8 @@ export function NativeBottomPill({
       shellNode.classList?.remove?.("is-height-anim");
       if (shellNode.style) {
         shellNode.style.height = "";
+        shellNode.style.transform = "";
+        shellNode.style.opacity = "";
       }
     }
   }, []);
@@ -3715,9 +3736,11 @@ export function NativeBottomPill({
     return next;
   }, [hostApprovalsStore, chatKey, scope]);
   const hostApprovals = useSyncExternalStore(subscribeApprovals, getApprovalsSnapshot, getApprovalsSnapshot);
+  const effectiveNowMs = Math.max(nowMs, Date.now());
   const enrichedHostApprovals = useMemoHook(
-    () => enrichHostApprovalsForPill(hostApprovals, context, allowedIconOrigins),
-    [hostApprovals, context, allowedIconOrigins],
+    () => enrichHostApprovalsForPill(hostApprovals, context, allowedIconOrigins)
+      .filter((item) => !isApprovalExpired(item, effectiveNowMs)),
+    [hostApprovals, context, allowedIconOrigins, effectiveNowMs],
   );
 
   // Fetch questions and pinned-feed task data from Momento API (1:1 parity with /embed/pinned-feed).
@@ -4058,8 +4081,8 @@ export function NativeBottomPill({
   );
 
   const momentoApprovals = useMemoHook(
-    () => scopedQuestionsAll.filter((q) => isApprovalQuestion(q)),
-    [scopedQuestionsAll],
+    () => scopedQuestionsAll.filter((q) => isApprovalQuestion(q) && !isApprovalExpired(q, effectiveNowMs)),
+    [scopedQuestionsAll, effectiveNowMs],
   );
 
   const scopedIssues = useMemoHook(
@@ -4125,19 +4148,26 @@ export function NativeBottomPill({
     };
   }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
 
-  // Pin active single question so arriving questions never unmount an in-progress reply,
-  // and clear expandedInputId when the selected question resolves.
+  // Clear expandedInputId when the selected question resolves.
+  // Never auto-open a single question: every pill tab MUST open its list view first.
   useEffect(() => {
     if (expandedInputId && !regularQuestions.some((q) => q?.id === expandedInputId)) {
       setExpandedInputId(null);
-      return;
-    }
-    if (!expandedInputId && regularQuestions.length === 1 && regularQuestions[0]?.id) {
-      setExpandedInputId(regularQuestions[0].id);
     }
   }, [expandedInputId, regularQuestions]);
 
-  const hostApprovalCount = Array.isArray(hostApprovals) ? hostApprovals.length : 0;
+  // Clear expandedApprovalKey when the selected approval resolves.
+  // Never auto-open a single approval: every pill tab MUST open its list view first.
+  useEffect(() => {
+    if (!expandedApprovalKey) return;
+    const exists = enrichedHostApprovals.some((item) => `host:${item.requestId}` === expandedApprovalKey)
+      || momentoApprovals.some((q) => `momento:${q.id}` === expandedApprovalKey);
+    if (!exists) {
+      setExpandedApprovalKey(null);
+    }
+  }, [expandedApprovalKey, enrichedHostApprovals, momentoApprovals]);
+
+  const hostApprovalCount = enrichedHostApprovals.length;
   const questionCount = regularQuestions.length;
   const approvalCount = hostApprovalCount + momentoApprovals.length;
   const activeCount = activeTasks.length;
@@ -4164,10 +4194,9 @@ export function NativeBottomPill({
   });
 
   // Lazily resolve Bearer-authenticated Momento attachment images only when the pill is
-  // expanded on the input tab, and only for the active question's context + active prompt.
-  const activeQuestionForImages = (effectiveExpanded && effectiveTab === "input")
-    ? ((expandedInputId && regularQuestions.find((q) => q?.id === expandedInputId))
-      || (regularQuestions.length === 1 ? regularQuestions[0] : null))
+  // expanded on the input tab with an explicitly selected question (list-first rule).
+  const activeQuestionForImages = (effectiveExpanded && effectiveTab === "input" && expandedInputId)
+    ? (regularQuestions.find((q) => q?.id === expandedInputId) ?? null)
     : null;
   useEffect(() => {
     const canFetchBlob = typeof client?.fetchAttachmentBlob === "function";
@@ -4310,11 +4339,8 @@ export function NativeBottomPill({
   }, [client, momentoOrigin, activeQuestionForImages, stepIndexByQuestionId]);
 
   const activeMediaQuestion = useMemoHook(() => {
-    if (!effectiveExpanded || effectiveTab !== "input") return null;
-    if (expandedInputId) {
-      return regularQuestions.find((q) => q?.id === expandedInputId) ?? null;
-    }
-    return regularQuestions.length === 1 ? regularQuestions[0] : null;
+    if (!effectiveExpanded || effectiveTab !== "input" || !expandedInputId) return null;
+    return regularQuestions.find((q) => q?.id === expandedInputId) ?? null;
   }, [effectiveExpanded, effectiveTab, expandedInputId, regularQuestions]);
 
   // Fetch authenticated Momento attachment URLs ONLY for the expanded question's
@@ -4480,21 +4506,89 @@ export function NativeBottomPill({
     onVisibilityChange?.(widgetId, isVisible, chatKey);
   }, [onVisibilityChange, widgetId, isVisible, chatKey]);
 
-  // Live 1s clock for active elapsed seconds and approval expiry countdowns.
+  // Live 1s clock for active elapsed seconds and approval expiry countdowns,
+  // plus an exact-boundary timeout for the earliest upcoming approval expiry.
+  const hasExpiringHostApprovals = enrichedHostApprovals.some(
+    (h) => Boolean(h?.expires_at ?? h?.expiresAt ?? h?.expiry),
+  );
+  const nextApprovalExpiryMs = (() => {
+    let earliest = Infinity;
+    for (const q of momentoApprovals) {
+      const ms = parseApprovalExpiryMs(getApprovalExpiryValue(q));
+      if (Number.isFinite(ms) && ms > effectiveNowMs && ms < earliest) {
+        earliest = ms;
+      }
+    }
+    for (const h of enrichedHostApprovals) {
+      const ms = parseApprovalExpiryMs(getApprovalExpiryValue(h));
+      if (Number.isFinite(ms) && ms > effectiveNowMs && ms < earliest) {
+        earliest = ms;
+      }
+    }
+    return Number.isFinite(earliest) ? earliest : null;
+  })();
+
+  useEffect(() => {
+    if (disableLiveUpdates || nextApprovalExpiryMs === null) {
+      return undefined;
+    }
+    if (typeof window === "undefined" || typeof window.setTimeout !== "function") {
+      return undefined;
+    }
+    const maxTimeoutMs = 2_147_483_647;
+    let cancelled = false;
+    let timer = null;
+    const arm = () => {
+      if (cancelled) return;
+      const rawDelay = Math.max(0, nextApprovalExpiryMs - Date.now());
+      const clamped = rawDelay > maxTimeoutMs;
+      timer = window.setTimeout(() => {
+        timer = null;
+        if (cancelled) return;
+        const now = Date.now();
+        if (clamped && now < nextApprovalExpiryMs) {
+          setNowMs(now);
+          arm();
+        } else {
+          setNowMs(Math.max(now, nextApprovalExpiryMs));
+        }
+      }, clamped ? maxTimeoutMs : rawDelay);
+    };
+    arm();
+    return () => {
+      cancelled = true;
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+    };
+  }, [disableLiveUpdates, nextApprovalExpiryMs]);
+
   const needsLiveTick = isVisible
     && !disableLiveUpdates
-    && (activeCount > 0 || waitingCount > 0 || momentoApprovals.length > 0);
+    && (activeCount > 0 || waitingCount > 0 || momentoApprovals.length > 0 || hasExpiringHostApprovals);
   useEffect(() => {
     if (!needsLiveTick || typeof window === "undefined" || typeof window.setInterval !== "function") {
       return undefined;
     }
+    setNowMs(Date.now());
     const timer = window.setInterval(() => {
       if (typeof document === "undefined" || !document.hidden) {
         setNowMs(Date.now());
       }
     }, 1000);
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        setNowMs(Date.now());
+      }
+    };
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
     return () => {
       window.clearInterval(timer);
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
     };
   }, [needsLiveTick]);
 
@@ -4584,33 +4678,38 @@ export function NativeBottomPill({
 
       setIsCollapsing(true);
       setIsHeightAnim(true);
-      shellNode.classList?.remove?.("is-height-anim");
-      shellNode.style.height = `${Math.ceil(fromShellHeight)}px`;
+      shellNode.classList?.remove?.("is-height-anim", "is-collapsing");
+      shellNode.style.height = "";
+      shellNode.style.transform = "translate3d(0, 0, 0) scale(1)";
+      shellNode.style.opacity = "1";
       void shellNode.getBoundingClientRect();
-      shellNode.classList?.add?.("is-height-anim");
-      shellNode.style.height = `${Math.ceil(toShellHeight)}px`;
+      shellNode.classList?.add?.("is-height-anim", "is-collapsing");
+      shellNode.style.transform = "translate3d(0, 6px, 0) scale(0.975)";
+      shellNode.style.opacity = "0.85";
 
       let finished = false;
       const finalize = () => {
         if (finished) return;
         finished = true;
         cancelHeightTransition();
+        setExpandedInputId(null);
+        setExpandedApprovalKey(null);
         lastRenderedShellHeightRef.current = toShellHeight;
         lastCollapsedShellHeightRef.current = toShellHeight;
       };
       const onTransitionEnd = (event) => {
-        if (event.target !== shellNode || event.propertyName !== "height") return;
+        if (event.target !== shellNode || event.propertyName !== "transform") return;
         finalize();
       };
       shellNode.addEventListener?.("transitionend", onTransitionEnd);
       heightTransitionCleanupRef.current = () => {
         shellNode.removeEventListener?.("transitionend", onTransitionEnd);
       };
-      animTimerRef.current = setTimeout(finalize, HEIGHT_TRANSITION_FALLBACK_MS);
+      animTimerRef.current = setTimeout(finalize, Math.min(HEIGHT_TRANSITION_FALLBACK_MS, 180));
       return undefined;
     }
 
-    // Expanding: measure natural expanded height, then transition from collapsed height.
+    // Expanding: GPU-composited transform + opacity entrance (no per-frame height/width reflow).
     shellNode.style.height = "";
     const toShellHeight = Math.ceil(shellNode.getBoundingClientRect().height);
     if (fromShellHeight <= 0 || toShellHeight <= 0 || Math.abs(fromShellHeight - toShellHeight) < 2) {
@@ -4623,10 +4722,12 @@ export function NativeBottomPill({
     setIsCollapsing(false);
     setIsHeightAnim(true);
     shellNode.classList?.remove?.("is-height-anim");
-    shellNode.style.height = `${Math.ceil(fromShellHeight)}px`;
+    shellNode.style.transform = "translate3d(0, 8px, 0) scale(0.97)";
+    shellNode.style.opacity = "0.82";
     void shellNode.getBoundingClientRect();
     shellNode.classList?.add?.("is-height-anim");
-    shellNode.style.height = `${toShellHeight}px`;
+    shellNode.style.transform = "translate3d(0, 0, 0) scale(1)";
+    shellNode.style.opacity = "1";
 
     let finished = false;
     const finalize = () => {
@@ -4636,7 +4737,7 @@ export function NativeBottomPill({
       lastRenderedShellHeightRef.current = toShellHeight;
     };
     const onTransitionEnd = (event) => {
-      if (event.target !== shellNode || event.propertyName !== "height") return;
+      if (event.target !== shellNode || event.propertyName !== "transform") return;
       finalize();
     };
     shellNode.addEventListener?.("transitionend", onTransitionEnd);
@@ -4650,6 +4751,15 @@ export function NativeBottomPill({
   useEffect(() => () => {
     cancelHeightTransition();
   }, [cancelHeightTransition]);
+
+  // Clear detail selection once collapsed and no longer holding open for exit animation
+  // (covers reduced-motion and non-animated collapse paths while preserving smooth collapse).
+  useEffect(() => {
+    if (!effectiveExpanded && !isCollapsing) {
+      setExpandedInputId(null);
+      setExpandedApprovalKey(null);
+    }
+  }, [effectiveExpanded, isCollapsing]);
 
   const handleOpenThread = useCallback((target, event) => {
     stopEvent(event);
@@ -4665,8 +4775,14 @@ export function NativeBottomPill({
     setErrorMessage(null);
     captureLiveShellHeight();
     if (effectiveExpanded && effectiveTab === tab) {
+      // Preserve detail selection until collapse finishes so the shell animates
+      // out from its current height without snapping to the compact list height.
       setExpanded(false);
     } else {
+      // Binding universal list-first rule: opening or switching to any tab always
+      // clears detail selection so the list view renders first.
+      setExpandedInputId(null);
+      setExpandedApprovalKey(null);
       setActiveTab(tab);
       setExpanded(true);
     }
@@ -4676,7 +4792,14 @@ export function NativeBottomPill({
     stopEvent(event);
     setErrorMessage(null);
     captureLiveShellHeight();
-    setExpanded((prev) => !prev);
+    setExpanded((prev) => {
+      const next = !prev;
+      if (next) {
+        setExpandedInputId(null);
+        setExpandedApprovalKey(null);
+      }
+      return next;
+    });
   }, [captureLiveShellHeight]);
 
   const getDraftForQuestion = (question) => {
@@ -5107,6 +5230,11 @@ export function NativeBottomPill({
   const handleHostApprovalClick = useCallback(async (approval, decision, event) => {
     stopEvent(event);
     if (!approval?.requestId) return;
+    const isDecline = decision === "decline" || decision === "deny" || decision === "cancel";
+    if (!isDecline && isApprovalExpired(approval, Date.now())) {
+      setErrorMessage("This approval request has expired.");
+      return;
+    }
     const key = `host:${approval.requestId}`;
     if (inFlightSubmitIdsRef.current.has(key)) return;
     const opChatKey = chatKey;
@@ -5172,8 +5300,8 @@ export function NativeBottomPill({
         ? durationErrorById[question.id]
         : validateDurationValue(selectedDurationSecs, durationSpec))
       : null;
-    if (decision === "approved" && question.approval) {
-      const currentExpiry = formatExpiryCountdown(question.approval.expires_at ?? question.approval.expiry, Date.now());
+    if (decision === "approved") {
+      const currentExpiry = formatExpiryCountdown(getApprovalExpiryValue(question), Date.now());
       if (currentExpiry.expired) {
         setErrorMessage("This approval request has expired. You can still decline it.");
         return;
@@ -5308,10 +5436,23 @@ export function NativeBottomPill({
 
   const selectedInputQuestion = expandedInputId
     ? (regularQuestions.find((q) => q?.id === expandedInputId) ?? null)
-    : (regularQuestions.length === 1 ? regularQuestions[0] : null);
+    : null;
+
+  let selectedApprovalEntry = null;
+  if (expandedApprovalKey) {
+    const matchedHost = enrichedHostApprovals.find((item) => `host:${item.requestId}` === expandedApprovalKey) ?? null;
+    if (matchedHost) {
+      selectedApprovalEntry = { kind: "host", key: expandedApprovalKey, item: matchedHost };
+    } else {
+      const matchedMomento = momentoApprovals.find((q) => `momento:${q.id}` === expandedApprovalKey) ?? null;
+      if (matchedMomento) {
+        selectedApprovalEntry = { kind: "momento", key: expandedApprovalKey, question: matchedMomento };
+      }
+    }
+  }
 
   const isWideTab = (effectiveTab === "input" && selectedInputQuestion !== null)
-    || effectiveTab === "approval";
+    || (effectiveTab === "approval" && selectedApprovalEntry !== null);
   const holdOpen = isCollapsing || (
     !effectiveExpanded
     && prevExpandedRef.current === true
@@ -5332,7 +5473,7 @@ export function NativeBottomPill({
     : Boolean(currentThreadActiveTask);
 
   const primaryTask = currentThreadActiveTask ?? activeTasks[0] ?? null;
-  const primaryDurationMs = primaryTask ? computeTaskDurationMs(primaryTask, nowMs) : null;
+  const primaryDurationMs = primaryTask ? computeTaskDurationMs(primaryTask, effectiveNowMs) : null;
   const primaryElapsed = primaryDurationMs !== null ? formatElapsedDurationMs(primaryDurationMs) : null;
   const ownLabel = primaryTask?.title || "Running";
   const primaryProjectKey = (scope === "inbox" || scope === "all")
@@ -5399,6 +5540,7 @@ export function NativeBottomPill({
               const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
               const openDetail = (event) => {
                 stopEvent(event);
+                captureLiveShellHeight();
                 setExpandedInputId(question.id);
               };
               return jsx("div", {
@@ -5495,26 +5637,21 @@ export function NativeBottomPill({
                   jsx("div", {
                     className: "ast-qmeta-row",
                     children: [
-                      ...(regularQuestions.length > 1
-                        ? [jsx("button", {
-                          type: "button",
-                          className: "ast-qmeta-back",
-                          "data-qa-back-list": "1",
-                          "data-t3-pill-back-list": "true",
-                          onClick: (event) => {
-                            stopEvent(event);
-                            setExpandedInputId(null);
-                          },
-                          children: [
-                            renderBackChevIcon(jsx, "bc"),
-                            `All (${regularQuestions.length})`,
-                          ],
-                        }, "back")]
-                        : [jsx("span", {
-                          className: "ast-qmeta-title",
-                          title: question.title || "Question",
-                          children: question.title || "Question",
-                        }, "title")]),
+                      jsx("button", {
+                        type: "button",
+                        className: "ast-qmeta-back",
+                        "data-qa-back-list": "1",
+                        "data-t3-pill-back-list": "true",
+                        onClick: (event) => {
+                          stopEvent(event);
+                          captureLiveShellHeight();
+                          setExpandedInputId(null);
+                        },
+                        children: [
+                          renderBackChevIcon(jsx, "bc"),
+                          `All (${regularQuestions.length})`,
+                        ],
+                      }, "back"),
                       ...(qPrompts.length > 1
                         ? [
                           jsx("span", { className: "ast-qmeta-sep", "aria-hidden": "true", children: "·" }, "sep"),
@@ -6160,25 +6297,183 @@ export function NativeBottomPill({
       }
     } else if (renderTab === "approval") {
       const hostItems = enrichedHostApprovals;
-      if (hostItems.length === 0 && momentoApprovals.length === 0) {
+      const totalApprovalCards = hostItems.length + momentoApprovals.length;
+      if (totalApprovalCards === 0) {
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
           jsx("div", { className: "ast-empty", children: "No pending approvals in this scope." }, "a-empty"),
         ];
+      } else if (!selectedApprovalEntry) {
+        /* COMPACT APPROVAL LIST FIRST (binding universal list-first rule across all pill tabs) */
+        const hostRows = hostItems.map((item) => {
+          const entryKey = `host:${item.requestId}`;
+          const itemProject = item.projectKey ?? null;
+          const rawProjectName = typeof item.projectName === "string" && item.projectName.trim()
+            ? item.projectName.trim()
+            : null;
+          const fullProjectLabel = rawProjectName || itemProject || null;
+          const displayProjectLabel = rawProjectName && rawProjectName !== itemProject
+            ? rawProjectName
+            : formatShortProject(itemProject ?? rawProjectName);
+          const rawThreadTitle = item.threadTitle ?? null;
+          const itemThreadTitle = typeof rawThreadTitle === "string" && rawThreadTitle.trim() && !isOpaqueThreadId(rawThreadTitle)
+            ? rawThreadTitle.trim()
+            : null;
+          const rawTitle = typeof item.title === "string" ? item.title.trim() : "";
+          const visibleTitleText = rawTitle || formatHostApprovalKindTitle(item.requestKind);
+          const titleScan = scanHiddenChars(visibleTitleText);
+          const projectNameScan = displayProjectLabel ? scanHiddenChars(displayProjectLabel) : null;
+          const projectTooltipScan = fullProjectLabel ? scanHiddenChars(fullProjectLabel) : null;
+          const threadTitleScan = itemThreadTitle ? scanHiddenChars(itemThreadTitle) : null;
+          const unavailable = item.canRespond === false;
+          const openDetail = (event) => {
+            stopEvent(event);
+            captureLiveShellHeight();
+            setExpandedApprovalKey(entryKey);
+          };
+          return jsx("div", {
+            className: "ast-row",
+            role: "button",
+            tabIndex: 0,
+            "data-ap-open": entryKey,
+            "data-t3-pill-approval-row": entryKey,
+            "data-t3-pill-approval-id": item.requestId,
+            "data-t3-pill-approval-kind": "host",
+            onClick: openDetail,
+            onKeyDown: (event) => {
+              if (event?.key === "Enter" || event?.key === " ") {
+                openDetail(event);
+              }
+            },
+            children: [
+              jsx("span", {
+                className: "ast-row-main",
+                children: [
+                  jsx("b", {
+                    title: scannedTextToPlainString(titleScan),
+                    children: renderScannedText(jsx, titleScan),
+                  }, "b"),
+                  renderMetaProjectLine(jsx, {
+                    projectKey: itemProject,
+                    projectName: rawProjectName,
+                    iconUrl: item.projectIconUrl ?? resolveProjectIconUrl(itemProject),
+                    allowedIconOrigins,
+                    onIconError: handleProjectIconError,
+                    threadTitle: itemThreadTitle,
+                    projectNameScan,
+                    projectTooltipScan,
+                    threadTitleScan,
+                  }, "meta"),
+                ],
+              }, "main"),
+              jsx("span", {
+                className: "ast-row-meta",
+                children: unavailable ? "Unavailable" : "Host approval",
+              }, "cnt"),
+            ],
+          }, entryKey);
+        });
+
+        const momentoRows = momentoApprovals.map((q) => {
+          const entryKey = `momento:${q.id}`;
+          const cardTitle = q.approval?.title || q.title || "Approval required";
+          const qProject = q.project ?? projectKey ?? null;
+          const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles);
+          const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : "Approval";
+          const expiryRaw = getApprovalExpiryValue(q);
+          const expiry = (q.approval || (expiryRaw !== null && expiryRaw !== undefined && expiryRaw !== ""))
+            ? formatExpiryCountdown(expiryRaw, effectiveNowMs)
+            : null;
+          const openDetail = (event) => {
+            stopEvent(event);
+            captureLiveShellHeight();
+            setExpandedApprovalKey(entryKey);
+          };
+          return jsx("div", {
+            className: "ast-row",
+            role: "button",
+            tabIndex: 0,
+            "data-ap-open": entryKey,
+            "data-t3-pill-approval-row": entryKey,
+            "data-t3-pill-approval-id": q.id,
+            "data-t3-pill-approval-kind": "momento",
+            onClick: openDetail,
+            onKeyDown: (event) => {
+              if (event?.key === "Enter" || event?.key === " ") {
+                openDetail(event);
+              }
+            },
+            children: [
+              jsx("span", {
+                className: "ast-row-main",
+                children: [
+                  jsx("b", {
+                    title: cardTitle,
+                    children: cardTitle,
+                  }, "b"),
+                  renderMetaProjectLine(jsx, {
+                    projectKey: qProject,
+                    iconUrl: resolveProjectIconUrl(qProject),
+                    allowedIconOrigins,
+                    onIconError: handleProjectIconError,
+                    threadTitle: qThreadTitle,
+                    extraMeta: q.issue_id || null,
+                  }, "meta"),
+                ],
+              }, "main"),
+              jsx("span", {
+                className: "ast-row-meta",
+                title: expiry?.expired ? "Expired" : actionBadge,
+                children: expiry?.expired ? "Expired" : actionBadge,
+              }, "cnt"),
+            ],
+          }, entryKey);
+        });
+
+        panelChildren = [
+          ...(staleBanner ? [staleBanner] : []),
+          ...(errorMessage
+            ? [jsx("div", { className: "ast-qerror", role: "alert", children: errorMessage }, "a-err")]
+            : []),
+          jsx("div", {
+            className: "ast-list",
+            "data-t3-pill-approvals-list": "true",
+            children: [...hostRows, ...momentoRows],
+          }, "a-compact-list"),
+        ];
       } else {
+        /* SINGLE APPROVAL DETAIL VIEW (with < All (N) Back-to-list control and pinned header/footer) */
+        const selectedHostItems = selectedApprovalEntry.kind === "host" ? [selectedApprovalEntry.item] : EMPTY_LIST;
+        const selectedMomentoItems = selectedApprovalEntry.kind === "momento" ? [selectedApprovalEntry.question] : EMPTY_LIST;
+        const approvalBackBtn = jsx("button", {
+          type: "button",
+          className: "ast-qmeta-back",
+          "data-ap-back-list": "1",
+          "data-t3-pill-back-list": "true",
+          onClick: (event) => {
+            stopEvent(event);
+            captureLiveShellHeight();
+            setExpandedApprovalKey(null);
+          },
+          children: [
+            renderBackChevIcon(jsx, "bc"),
+            `All (${totalApprovalCards})`,
+          ],
+        }, "back");
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
           jsx("div", {
-            className: "ast-qlist",
+            className: "ast-qlist is-single",
+            "data-t3-pill-approval-detail": "true",
             "data-t3-pill-approvals-list": "true",
             children: [
               ...(errorMessage
                 ? [jsx("div", { className: "ast-qerror", role: "alert", children: errorMessage }, "a-err")]
                 : []),
-              ...(hostItems.length > 0
+              ...(selectedHostItems.length > 0
                 ? [jsx("div", {
                   className: "mo-host-ap-list",
-                  children: hostItems.map((item) => {
+                  children: selectedHostItems.map((item) => {
                     const key = `host:${item.requestId}`;
                     const localBusyDecision = submittingHostDecisionById[key] ?? null;
                     const busy = Boolean(submittingById[key]) || Boolean(item.isResponding);
@@ -6253,6 +6548,7 @@ export function NativeBottomPill({
                             jsx("div", {
                               className: "ast-qmeta-row",
                               children: [
+                                approvalBackBtn,
                                 jsx("span", {
                                   className: "ast-qmeta-title",
                                   title: scannedTextToPlainString(titleScan),
@@ -6397,7 +6693,7 @@ export function NativeBottomPill({
                   }),
                 }, "host-list")]
                 : []),
-              ...momentoApprovals.map((q) => {
+              ...selectedMomentoItems.map((q) => {
                 const busy = Boolean(submittingById[q.id]);
                 const reasonVal = approvalReasonsById[q.id] ?? "";
                 const resolvedOptions = resolveApprovalOptions(q);
@@ -6442,8 +6738,9 @@ export function NativeBottomPill({
                 const scopeLabel = q.approval
                   ? formatGrantScope(q.approval.grant_scope ?? q.approval.scope)
                   : null;
-                const expiry = q.approval
-                  ? formatExpiryCountdown(q.approval.expires_at ?? q.approval.expiry, nowMs)
+                const expiryRaw = getApprovalExpiryValue(q);
+                const expiry = (q.approval || (expiryRaw !== null && expiryRaw !== undefined && expiryRaw !== ""))
+                  ? formatExpiryCountdown(expiryRaw, effectiveNowMs)
                   : null;
 
                 return jsx("div", {
@@ -6457,6 +6754,7 @@ export function NativeBottomPill({
                         jsx("div", {
                           className: "ast-qmeta-row",
                           children: [
+                            approvalBackBtn,
                             jsx("span", {
                               className: "ast-qmeta-title",
                               title: cardTitle,
@@ -6487,11 +6785,13 @@ export function NativeBottomPill({
                     jsx("div", {
                       className: "ast-qbody mo-ap-body",
                       children: [
-                        ...(q.approval
+                        ...(q.approval || expiry
                           ? [jsx("div", {
                             className: "mo-ap-badges",
                             children: [
-                              jsx("span", { className: "mo-ap-badge is-action", children: actionBadge }, "action"),
+                              ...(q.approval
+                                ? [jsx("span", { className: "mo-ap-badge is-action", children: actionBadge }, "action")]
+                                : []),
                               ...(scopeLabel
                                 ? [jsx("span", { className: "mo-ap-badge", "data-ap-scope": "1", children: scopeLabel }, "scope")]
                                 : []),
@@ -6762,7 +7062,7 @@ export function NativeBottomPill({
               const isFirst = idx === 0;
               const isLast = idx === activeTasks.length - 1;
               const issueProj = issue.project_key ?? issue.project ?? (scope === "inbox" || scope === "all" ? null : projectKey) ?? null;
-              const stepDurationMs = computeTaskDurationMs(issue, nowMs);
+              const stepDurationMs = computeTaskDurationMs(issue, effectiveNowMs);
               const elapsed = stepDurationMs !== null ? formatElapsedDurationMs(stepDurationMs) : null;
               const issueHref = issueProj && !String(issue.id ?? "").startsWith("worker-")
                 ? buildCanonicalIssueUrl(momentoOrigin, issueProj, issue.id)
@@ -6887,7 +7187,7 @@ export function NativeBottomPill({
                 : null;
               const issueThreadTarget = resolveIssueThreadTarget(issue, context);
               const issueThreadTitle = resolveIssueThreadLabel(issue, threadTitles, null);
-              const waitDurationMs = computeTaskDurationMs(issue, nowMs);
+              const waitDurationMs = computeTaskDurationMs(issue, effectiveNowMs);
               const waitElapsed = waitDurationMs !== null ? formatElapsedDurationMs(waitDurationMs) : null;
               return jsx("div", {
                 className: "ast-row",
@@ -7149,7 +7449,7 @@ export function NativeBottomPill({
           ...(visuallyClosed && staleBanner ? [staleBanner] : []),
           ...(!visuallyClosed
             ? [jsx("div", {
-              className: `ast-panel${renderIsWide ? " is-qview" : " is-fixed-h"} is-fade`,
+              className: `ast-panel${renderIsWide ? " is-qview" : " is-fixed-h"}${effectiveExpanded ? " is-fade" : ""}`,
               role: "region",
               "aria-label": panelAriaLabel,
               "aria-hidden": !effectiveExpanded && holdOpen ? "true" : undefined,
