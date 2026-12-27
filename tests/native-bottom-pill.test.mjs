@@ -7775,3 +7775,140 @@ test("mo-ug8ly5: filters expired approvals (expires_at <= now or status === 'exp
     ".ast-row-meta must clamp width and ellipsis-truncate long action labels",
   );
 });
+
+test("mo-ug8ly5 R3: exact-boundary expiry timeout evicts approval at expires_at and countdowns use fresh clock", () => {
+  const origDateNow = Date.now;
+  const origWindow = globalThis.window;
+  let now = Date.parse("2026-12-27T09:00:00.000Z");
+  const scheduledTimeouts = [];
+  let nextTimerId = 1;
+  Date.now = () => now;
+  globalThis.window = {
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      scheduledTimeouts.push({ id, fn, delay, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const entry = scheduledTimeouts.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+    setInterval() {
+      return 9999;
+    },
+    clearInterval() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    const host = makeStatefulReact();
+    const fakeClient = {
+      loadPinnedFeedData: async () => ({ questions: [], issues: [], project: null }),
+      startLiveUpdates: () => () => {},
+      subscribeEvents: () => () => {},
+    };
+    const expiresAt = new Date(now + 240).toISOString();
+    const qExpiring = {
+      id: "moq-r3-boundary",
+      title: "Boundary approval",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-r3-bound",
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Boundary approval",
+        expires_at: expiresAt,
+      },
+    };
+
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-r3-boundary",
+        context: { chatKey: "hq0:t-r3-bound", threadId: "t-r3-bound", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "approval",
+        initialQuestions: [qExpiring],
+        disableLiveUpdates: false,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    assert.ok(
+      findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r3-boundary"),
+      "approval should be visible before expires_at",
+    );
+
+    // Must schedule an exact-boundary timeout (~240ms), not wait 1000ms for setInterval
+    const boundaryTimer = scheduledTimeouts.find((t) => !t.cleared && t.delay === 240);
+    assert.ok(boundaryTimer, "must schedule exact-boundary setTimeout for nextApprovalExpiryMs");
+
+    // Advance clock to expires_at and fire the boundary timeout
+    now += 240;
+    boundaryTimer.fn();
+    tree = render();
+    assert.equal(
+      findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r3-boundary"),
+      null,
+      "approval must be evicted immediately when exact-boundary timeout fires at expires_at",
+    );
+
+    // Verify countdown text uses fresh effectiveNowMs even if nowMs state was stale
+    const host2 = makeStatefulReact();
+    let now2 = Date.parse("2026-12-27T09:10:00.000Z");
+    Date.now = () => now2;
+    const render2 = (questions) => {
+      host2.reset();
+      const out = NativeBottomPill({
+        React: host2.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-r3-fresh-clock",
+        context: { chatKey: "hq0:t-r3-clock", threadId: "t-r3-clock", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "approval",
+        initialQuestions: questions,
+        disableLiveUpdates: true,
+      });
+      host2.flush();
+      return out;
+    };
+    const qClock = {
+      id: "moq-r3-clock",
+      title: "Fresh clock approval",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-r3-clock",
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Fresh clock approval",
+        expires_at: new Date(now2 + 7000).toISOString(),
+      },
+    };
+    const initialTree2 = render2([qClock]); // mounts with nowMs = 09:10:00 (7s remaining)
+    const row2 = findOne(initialTree2, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r3-clock");
+    assert.ok(row2, "approval row should render in list-first view");
+    row2.props.onClick({ stopPropagation() {}, preventDefault() {} });
+    now2 += 5500; // 1.5s remaining, without setInterval firing
+    const tree2 = render2([qClock]);
+    const text = collectText(tree2);
+    assert.match(text, /Expires in 2s/, `expected fresh countdown (Expires in 2s), got: ${text}`);
+    assert.doesNotMatch(text, /7s/, `countdown must not show stale 7s: ${text}`);
+
+    host2.cleanup();
+    host.cleanup();
+  } finally {
+    Date.now = origDateNow;
+    globalThis.window = origWindow;
+  }
+});

@@ -4496,10 +4496,51 @@ export function NativeBottomPill({
     onVisibilityChange?.(widgetId, isVisible, chatKey);
   }, [onVisibilityChange, widgetId, isVisible, chatKey]);
 
-  // Live 1s clock for active elapsed seconds and approval expiry countdowns.
+  // Live 1s clock for active elapsed seconds and approval expiry countdowns,
+  // plus an exact-boundary timeout for the earliest upcoming approval expiry.
   const hasExpiringHostApprovals = enrichedHostApprovals.some(
     (h) => Boolean(h?.expires_at ?? h?.expiresAt ?? h?.expiry),
   );
+  const nextApprovalExpiryMs = (() => {
+    let earliest = Infinity;
+    for (const q of momentoApprovals) {
+      const raw = q?.approval?.expires_at ?? q?.approval?.expiry ?? q?.expires_at ?? q?.expiresAt;
+      if (!raw) continue;
+      const ms = Date.parse(String(raw));
+      if (Number.isFinite(ms) && ms > effectiveNowMs && ms < earliest) {
+        earliest = ms;
+      }
+    }
+    for (const h of enrichedHostApprovals) {
+      const raw = h?.expires_at ?? h?.expiresAt ?? h?.expiry;
+      if (!raw) continue;
+      const ms = Date.parse(String(raw));
+      if (Number.isFinite(ms) && ms > effectiveNowMs && ms < earliest) {
+        earliest = ms;
+      }
+    }
+    return Number.isFinite(earliest) ? earliest : null;
+  })();
+
+  useEffect(() => {
+    if (disableLiveUpdates || nextApprovalExpiryMs === null) {
+      return undefined;
+    }
+    if (typeof window === "undefined" || typeof window.setTimeout !== "function") {
+      return undefined;
+    }
+    const rawDelay = Math.max(0, nextApprovalExpiryMs - Date.now());
+    const maxTimeoutMs = 2_147_483_647;
+    const clamped = rawDelay > maxTimeoutMs;
+    const timer = window.setTimeout(() => {
+      const now = Date.now();
+      setNowMs(clamped ? now : Math.max(now, nextApprovalExpiryMs));
+    }, clamped ? maxTimeoutMs : rawDelay);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [disableLiveUpdates, nextApprovalExpiryMs]);
+
   const needsLiveTick = isVisible
     && !disableLiveUpdates
     && (activeCount > 0 || waitingCount > 0 || momentoApprovals.length > 0 || hasExpiringHostApprovals);
@@ -4507,13 +4548,25 @@ export function NativeBottomPill({
     if (!needsLiveTick || typeof window === "undefined" || typeof window.setInterval !== "function") {
       return undefined;
     }
+    setNowMs(Date.now());
     const timer = window.setInterval(() => {
       if (typeof document === "undefined" || !document.hidden) {
         setNowMs(Date.now());
       }
     }, 1000);
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        setNowMs(Date.now());
+      }
+    };
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
     return () => {
       window.clearInterval(timer);
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
     };
   }, [needsLiveTick]);
 
@@ -5393,7 +5446,7 @@ export function NativeBottomPill({
     : Boolean(currentThreadActiveTask);
 
   const primaryTask = currentThreadActiveTask ?? activeTasks[0] ?? null;
-  const primaryDurationMs = primaryTask ? computeTaskDurationMs(primaryTask, nowMs) : null;
+  const primaryDurationMs = primaryTask ? computeTaskDurationMs(primaryTask, effectiveNowMs) : null;
   const primaryElapsed = primaryDurationMs !== null ? formatElapsedDurationMs(primaryDurationMs) : null;
   const ownLabel = primaryTask?.title || "Running";
   const primaryProjectKey = (scope === "inbox" || scope === "all")
@@ -6301,7 +6354,7 @@ export function NativeBottomPill({
           const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles);
           const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : "Approval";
           const expiry = q.approval
-            ? formatExpiryCountdown(q.approval.expires_at ?? q.approval.expiry, nowMs)
+            ? formatExpiryCountdown(q.approval.expires_at ?? q.approval.expiry, effectiveNowMs)
             : null;
           const openDetail = (event) => {
             stopEvent(event);
@@ -6658,7 +6711,7 @@ export function NativeBottomPill({
                   ? formatGrantScope(q.approval.grant_scope ?? q.approval.scope)
                   : null;
                 const expiry = q.approval
-                  ? formatExpiryCountdown(q.approval.expires_at ?? q.approval.expiry, nowMs)
+                  ? formatExpiryCountdown(q.approval.expires_at ?? q.approval.expiry, effectiveNowMs)
                   : null;
 
                 return jsx("div", {
@@ -6978,7 +7031,7 @@ export function NativeBottomPill({
               const isFirst = idx === 0;
               const isLast = idx === activeTasks.length - 1;
               const issueProj = issue.project_key ?? issue.project ?? (scope === "inbox" || scope === "all" ? null : projectKey) ?? null;
-              const stepDurationMs = computeTaskDurationMs(issue, nowMs);
+              const stepDurationMs = computeTaskDurationMs(issue, effectiveNowMs);
               const elapsed = stepDurationMs !== null ? formatElapsedDurationMs(stepDurationMs) : null;
               const issueHref = issueProj && !String(issue.id ?? "").startsWith("worker-")
                 ? buildCanonicalIssueUrl(momentoOrigin, issueProj, issue.id)
@@ -7103,7 +7156,7 @@ export function NativeBottomPill({
                 : null;
               const issueThreadTarget = resolveIssueThreadTarget(issue, context);
               const issueThreadTitle = resolveIssueThreadLabel(issue, threadTitles, null);
-              const waitDurationMs = computeTaskDurationMs(issue, nowMs);
+              const waitDurationMs = computeTaskDurationMs(issue, effectiveNowMs);
               const waitElapsed = waitDurationMs !== null ? formatElapsedDurationMs(waitDurationMs) : null;
               return jsx("div", {
                 className: "ast-row",
