@@ -2327,6 +2327,20 @@ console.log("ok");
         self.assertEqual(proc.returncode, 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
         self.assertEqual(proc.stdout.strip(), "ok")
 
+    def test_window_focus_guard_preserves_pill_and_lightbox_focus(self):
+        """mo-ra0rim R9: window-focus composer refocus must not steal focus from the native bottom pill or preview lightbox."""
+        src_text = (SRC / "chat_splits.py").read_text(encoding="utf-8")
+        self.assertEqual(
+            src_text.count("t.querySelector(`[data-mcp-app-fullscreen],[data-t3-pill-lightbox]`)!==null||"),
+            2,
+            "Both 0.1.17 and 0.1.19 ChatView window-focus handlers must guard [data-t3-pill-lightbox]",
+        )
+        self.assertEqual(
+            src_text.count("t.activeElement?.closest?.(`[data-t3-native-bottom-pill],[data-t3-pill-lightbox]`)!=null"),
+            2,
+            "Both 0.1.17 and 0.1.19 ChatView window-focus handlers must preserve focus inside [data-t3-native-bottom-pill]",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

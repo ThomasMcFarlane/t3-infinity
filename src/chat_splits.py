@@ -588,7 +588,8 @@ def patch_chat(code: str) -> str:
         code = replace_once(
             code, 'e=null,t.querySelector(`[data-mcp-app-fullscreen]`)!==null',
             'e=null,((sk)=>sk&&!ownsSplitEvent(sk,t.activeElement))(resolveSplitEventKey(d,splitPane,trialSplitCtx,O))||'
-            't.querySelector(`[data-mcp-app-fullscreen]`)!==null',
+            't.querySelector(`[data-mcp-app-fullscreen],[data-t3-pill-lightbox]`)!==null||'
+            't.activeElement?.closest?.(`[data-t3-native-bottom-pill],[data-t3-pill-lightbox]`)!=null',
         )
         code = replace_once(code, 'z5(_?null:Ji,we)', 'z5(_||ed?null:Ji,we,resolveSplitEventKey(d,splitPane,trialSplitCtx,O))')
         code = replace_once(code, 'function z5(e,t){', 'function z5(e,t,splitKey){')
@@ -800,7 +801,8 @@ def patch_chat(code: str) -> str:
         code = replace_once(
             code, 'e=null,t.querySelector(`[data-mcp-app-fullscreen]`)!==null',
             'e=null,((sk)=>sk&&!ownsSplitEvent(sk,t.activeElement))(resolveSplitEventKey(d,splitPane,trialSplitCtx,na))||'
-            't.querySelector(`[data-mcp-app-fullscreen]`)!==null',
+            't.querySelector(`[data-mcp-app-fullscreen],[data-t3-pill-lightbox]`)!==null||'
+            't.activeElement?.closest?.(`[data-t3-native-bottom-pill],[data-t3-pill-lightbox]`)!=null',
         )
         code = replace_once(code, 'h9(m?null:Gi,Ie)', 'h9(m?null:Gi,Ie,resolveSplitEventKey(d,splitPane,trialSplitCtx,na))')
         code = replace_once(code, 'function h9(e,t){', 'function h9(e,t,splitKey){')
