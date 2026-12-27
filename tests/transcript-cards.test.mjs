@@ -790,7 +790,7 @@ test("mo-ehbysv R2: sidebar handlers forward real questionId/approvalId instead 
   );
   const requests = registry.get(pendingAtom);
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].id, "widget-attention:momento-feed");
+  assert.equal(requests[0].id, "widget-approval:momento-feed");
   assert.equal(requests[0].approvalId, "moq-real-777");
   assert.equal(requests[0].itemId, "moq-real-777");
 
@@ -802,7 +802,7 @@ test("mo-ehbysv R2: sidebar handlers forward real questionId/approvalId instead 
     assert.equal(jumps.length, 1);
     assert.equal(jumps[0].id, "moq-real-777");
     assert.equal(jumps[0].kind, "approval");
-    assert.notEqual(jumps[0].id, "widget-attention:momento-feed");
+    assert.notEqual(jumps[0].id, "widget-approval:momento-feed");
 
     // 2. Fallback pending row click (`pendingFallbackRow`)
     const rowEl = pendingFallbackRow({
@@ -1199,19 +1199,20 @@ test("mo-ehbysv R4 #1: collapsed question row extracts real ID from React Fiber 
   assert.equal(card4.getAttribute("data-t3-card-id"), null, "approval must never cross-match regular question ID");
 });
 
-test("mo-ehbysv R4 #7: final transcript card at bottom of mobile scroll container gets bottom clearance strictly above expanded pill", () => {
+test("mo-ehbysv R4 #7 / R5: final transcript card at bottom of mobile 360x760 scroll container gets bottom clearance strictly above expanded .ast-shell overlay and clears on collapse or highlight end", () => {
   const doc = makeFakeDoc();
   const pane = doc.createElement("div");
   pane.setAttribute("data-t3-split-chat", "hq0:thr-mobile");
 
-  // Simulate a 360x640 mobile scroll container already scrolled to its bottom (maxScrollTop = 560).
+  // Simulate a real 360x760 mobile layout where the scroll container ends above the
+  // thin 52px `.t3-native-bottom-pill` anchor wrapper (`bottom: 680`), already scrolled to bottom.
   const scrollContainer = doc.createElement("div");
   scrollContainer.setAttribute("data-t3-scroll-container", "true");
   scrollContainer.style = { overflowY: "auto", paddingBottom: "" };
   const baseContentHeight = 1200;
-  const viewportHeight = 640;
+  const viewportHeight = 680;
   scrollContainer.clientHeight = viewportHeight;
-  scrollContainer.scrollTop = baseContentHeight - viewportHeight; // 560 (at bottom)
+  scrollContainer.scrollTop = baseContentHeight - viewportHeight; // 520 (at bottom)
   Object.defineProperty(scrollContainer, "scrollHeight", {
     get() {
       const pad = Number.parseFloat(scrollContainer.style.paddingBottom) || 0;
@@ -1227,7 +1228,7 @@ test("mo-ehbysv R4 #7: final transcript card at bottom of mobile scroll containe
     height: viewportHeight,
   });
 
-  // Final card sits at the very bottom of the transcript content (y = 1144..1200).
+  // Final card sits near the bottom of the transcript content (bottom = 676.13px when at bottom).
   const finalCard = buildTranscriptCardElement(doc, {
     kind: "question",
     id: "moq-bottom-1",
@@ -1235,29 +1236,59 @@ test("mo-ehbysv R4 #7: final transcript card at bottom of mobile scroll containe
     status: "Open",
   });
   finalCard.getBoundingClientRect = () => {
-    const top = 1144 - scrollContainer.scrollTop;
-    const bottom = 1200 - scrollContainer.scrollTop;
+    const top = 1140.13 - scrollContainer.scrollTop;
+    const bottom = 1196.13 - scrollContainer.scrollTop;
     return { top, bottom, left: 12, right: 348, width: 336, height: 56 };
   };
   scrollContainer.appendChild(finalCard);
   pane.appendChild(scrollContainer);
 
-  // Expanded NativeBottomPill overlays the bottom 300px of the 640px mobile viewport (top = 340..640).
+  // Real DOM structure: `.t3-native-bottom-pill` wrapper stays a thin 52px strip BELOW
+  // the scroll container (`top: 680, bottom: 732`, zero overlap with `scrollContainer`),
+  // while the absolutely-positioned `.ast-shell` + `.ast-panel` expand upward over the
+  // scroll container (`top: 376.65, bottom: 724`).
+  let pillExpanded = true;
   const pill = doc.createElement("div");
   pill.setAttribute("data-t3-native-bottom-pill", "true");
+  pill.setAttribute("data-expanded", "true");
   pill.className = "t3-native-bottom-pill is-expanded";
   pill.getBoundingClientRect = () => ({
-    top: 340,
-    bottom: 640,
+    top: 680,
+    bottom: 732,
     left: 0,
     right: 360,
     width: 360,
-    height: 300,
+    height: 52,
   });
+
+  const astShell = doc.createElement("div");
+  astShell.className = "ast-shell";
+  astShell.getBoundingClientRect = () => (pillExpanded
+    ? { top: 376.65, bottom: 724, left: 8, right: 352, width: 344, height: 347.35 }
+    : { top: 686, bottom: 724, left: 80, right: 280, width: 200, height: 38 });
+
+  const astPanel = doc.createElement("div");
+  astPanel.className = "ast-panel is-fixed-h";
+  astPanel.setAttribute("data-t3-pill-popover", "true");
+  astPanel.getBoundingClientRect = () => (pillExpanded
+    ? { top: 377.65, bottom: 685, left: 9, right: 351, width: 342, height: 307.35 }
+    : { top: 686, bottom: 686, left: 80, right: 80, width: 0, height: 0 });
+
+  astShell.appendChild(astPanel);
+  pill.appendChild(astShell);
   pane.appendChild(pill);
 
-  // Before highlight: finalCard bottom (640) is obscured behind pill (top 340).
-  assert.ok(finalCard.getBoundingClientRect().bottom > pill.getBoundingClientRect().top);
+  // Before highlight: wrapper does NOT overlap scrollContainer, but `.ast-shell` DOES obscure finalCard.
+  assert.equal(Math.max(0, scrollContainer.getBoundingClientRect().bottom - pill.getBoundingClientRect().top), 0);
+  assert.ok(finalCard.getBoundingClientRect().bottom > astShell.getBoundingClientRect().top);
+
+  let pillObserverCb = null;
+  let pillObserverDisconnected = false;
+  class FakePillMO {
+    constructor(cb) { pillObserverCb = cb; }
+    observe() {}
+    disconnect() { pillObserverDisconnected = true; }
+  }
 
   let timerCb = null;
   const stopHighlight = highlightAndScrollCard(finalCard, {
@@ -1268,28 +1299,57 @@ test("mo-ehbysv R4 #7: final transcript card at bottom of mobile scroll containe
     },
     clearTimeoutImpl: () => {},
     requestAnimationFrameImpl: null,
+    MutationObserverImpl: FakePillMO,
   });
 
   const cardRectAfter = finalCard.getBoundingClientRect();
-  const pillRect = pill.getBoundingClientRect();
+  const shellRect = astShell.getBoundingClientRect();
+  // Obscured bottom = 680 - 376.65 = 303.35px; + 16px margin => ceil(319.35) = 320px.
   assert.ok(
-    Number.parseFloat(scrollContainer.style.paddingBottom) >= 316,
-    `expected bottom clearance >= 316px, got ${scrollContainer.style.paddingBottom}`,
+    Number.parseFloat(scrollContainer.style.paddingBottom) >= 320,
+    `expected bottom clearance >= 320px from expanded .ast-shell, got ${scrollContainer.style.paddingBottom}`,
+  );
+  assert.equal(
+    scrollContainer.getAttribute("data-t3-highlight-clearance"),
+    String(Math.ceil(680 - 376.65 + 16)),
   );
   assert.ok(
-    cardRectAfter.bottom <= pillRect.top,
-    `final card bottom (${cardRectAfter.bottom}) must sit strictly above pill top (${pillRect.top})`,
+    cardRectAfter.bottom <= shellRect.top,
+    `final card bottom (${cardRectAfter.bottom}) must sit strictly above expanded .ast-shell top (${shellRect.top})`,
   );
   assert.ok(
     cardRectAfter.top >= scrollContainer.getBoundingClientRect().top,
     `final card top (${cardRectAfter.top}) must remain inside scroll container viewport`,
   );
 
-  // Cleanup restores original paddingBottom and removes temporary clearance attribute.
+  // Collapsing the pill while highlight is still active clears bottom clearance immediately.
+  assert.equal(typeof pillObserverCb, "function");
+  pillExpanded = false;
+  pill.setAttribute("data-expanded", "false");
+  astShell.className = "ast-shell is-closed";
+  astPanel.setAttribute("hidden", "");
+  pillObserverCb();
+  assert.equal(scrollContainer.style.paddingBottom, "");
+  assert.equal(scrollContainer.getAttribute("data-t3-highlight-clearance"), null);
+
+  // Re-expanding the pill while highlight is still active re-acquires clearance.
+  pillExpanded = true;
+  pill.setAttribute("data-expanded", "true");
+  astShell.className = "ast-shell";
+  astPanel.removeAttribute("hidden");
+  pillObserverCb();
+  assert.ok(Number.parseFloat(scrollContainer.style.paddingBottom) >= 320);
+  assert.equal(
+    scrollContainer.getAttribute("data-t3-highlight-clearance"),
+    String(Math.ceil(680 - 376.65 + 16)),
+  );
+
+  // Highlight cleanup restores original paddingBottom, removes attribute, and disconnects observer.
   assert.equal(typeof timerCb, "function");
   timerCb();
   assert.equal(scrollContainer.style.paddingBottom, "");
   assert.equal(scrollContainer.getAttribute("data-t3-highlight-clearance"), null);
+  assert.equal(pillObserverDisconnected, true);
   stopHighlight();
 });
 

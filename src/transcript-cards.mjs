@@ -758,6 +758,90 @@ function findScrollContainer(el) {
   return doc?.scrollingElement ?? doc?.documentElement ?? null;
 }
 
+const PILL_OVERLAY_SELECTOR = ".ast-shell, .ast-panel, [data-t3-pill-popover]";
+
+function isHiddenOrCollapsingOverlay(node, root, win) {
+  if (!node) return true;
+  if (node.getAttribute?.("hidden") !== null && node.getAttribute?.("hidden") !== undefined) return true;
+  if (node.getAttribute?.("aria-hidden") === "true") return true;
+  let cur = node;
+  while (cur) {
+    if (cur.classList?.contains?.("is-collapsing")) return true;
+    if (cur === root) break;
+    cur = cur.parentNode ?? null;
+  }
+  if (typeof win?.getComputedStyle === "function") {
+    try {
+      const style = win.getComputedStyle(node);
+      if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) {
+        return true;
+      }
+    } catch {
+      // Ignore computed style errors in stub DOMs.
+    }
+  }
+  return false;
+}
+
+function readVisibleOverlayRect(node, root, win) {
+  if (!node || typeof node.getBoundingClientRect !== "function") return null;
+  if (isHiddenOrCollapsingOverlay(node, root, win)) return null;
+  const rect = node.getBoundingClientRect();
+  if (!rect || !Number.isFinite(rect.top) || !Number.isFinite(rect.bottom)) return null;
+  if (!(rect.height > 0)) return null;
+  if (typeof rect.width === "number" && Number.isFinite(rect.width) && rect.width <= 0) return null;
+  return rect;
+}
+
+function measureBottomPillOverlayRect(pill, win) {
+  if (!pill) return null;
+  const candidates = [];
+  const seen = new Set();
+  const pushCandidate = (node) => {
+    if (!node || seen.has(node)) return;
+    seen.add(node);
+    candidates.push(node);
+  };
+
+  pushCandidate(pill);
+  if (typeof pill.querySelectorAll === "function") {
+    for (const child of pill.querySelectorAll(PILL_OVERLAY_SELECTOR)) {
+      pushCandidate(child);
+    }
+  } else if (typeof pill.querySelector === "function") {
+    for (const sel of [".ast-shell", ".ast-panel", "[data-t3-pill-popover]"]) {
+      const child = pill.querySelector(sel);
+      if (child) pushCandidate(child);
+    }
+  }
+
+  let top = Infinity;
+  let bottom = -Infinity;
+  let left = Infinity;
+  let right = -Infinity;
+  let found = false;
+
+  for (const node of candidates) {
+    const rect = readVisibleOverlayRect(node, pill, win);
+    if (!rect) continue;
+    found = true;
+    if (rect.top < top) top = rect.top;
+    if (rect.bottom > bottom) bottom = rect.bottom;
+    if (typeof rect.left === "number" && Number.isFinite(rect.left) && rect.left < left) left = rect.left;
+    if (typeof rect.right === "number" && Number.isFinite(rect.right) && rect.right > right) right = rect.right;
+  }
+
+  if (!found || !(bottom > top)) return null;
+  return {
+    top,
+    bottom,
+    left: Number.isFinite(left) ? left : 0,
+    right: Number.isFinite(right) ? right : 0,
+    width: Number.isFinite(left) && Number.isFinite(right) ? Math.max(0, right - left) : 0,
+    height: bottom - top,
+  };
+}
+
 function findBottomPillElement(el) {
   if (!el) return null;
   const pane = el.closest?.("[data-t3-split-chat]")
@@ -772,7 +856,8 @@ function findBottomPillElement(el) {
   for (const searchRoot of searchRoots) {
     if (typeof searchRoot.querySelector !== "function") continue;
     const pill = searchRoot.querySelector("[data-t3-native-bottom-pill]")
-      ?? searchRoot.querySelector(".t3-native-bottom-pill");
+      ?? searchRoot.querySelector(".t3-native-bottom-pill")
+      ?? searchRoot.querySelector(".ast-shell");
     if (pill) return pill;
   }
   return null;
@@ -787,13 +872,16 @@ export function highlightAndScrollCard(el, {
   clearTimeoutImpl = globalThis.clearTimeout,
   requestAnimationFrameImpl = globalThis.requestAnimationFrame,
   cancelAnimationFrameImpl = globalThis.cancelAnimationFrame,
+  MutationObserverImpl = globalThis.MutationObserver,
 } = {}) {
   if (!el) return () => {};
 
   const container = scrollContainer ?? findScrollContainer(el);
   const pill = pillEl ?? findBottomPillElement(el);
+  const win = el.ownerDocument?.defaultView ?? globalThis.window ?? null;
   let clearanceAcquired = false;
   let rafId = null;
+  let pillObserver = null;
 
   const acquireClearance = (requiredPaddingBottom) => {
     if (!container || !container.style || requiredPaddingBottom <= 0) return;
@@ -809,7 +897,6 @@ export function highlightAndScrollCard(el, {
       state.count += 1;
       clearanceAcquired = true;
     }
-    const win = el.ownerDocument?.defaultView ?? globalThis.window ?? null;
     const computedPad = typeof win?.getComputedStyle === "function"
       ? Number.parseFloat(win.getComputedStyle(container)?.paddingBottom) || 0
       : Number.parseFloat(container.style.paddingBottom) || 0;
@@ -833,9 +920,12 @@ export function highlightAndScrollCard(el, {
     }
   };
 
-  const computeObscuredBottom = () => {
-    if (!pill || typeof pill.getBoundingClientRect !== "function") return 0;
-    const pRect = pill.getBoundingClientRect();
+  const measurePillRect = () => {
+    const activePill = pill ?? findBottomPillElement(el);
+    return measureBottomPillOverlayRect(activePill, win);
+  };
+
+  const computeObscuredBottom = (pRect = measurePillRect()) => {
     if (!pRect || !(pRect.height > 0)) return 0;
     const cRect = typeof container?.getBoundingClientRect === "function"
       ? container.getBoundingClientRect()
@@ -848,12 +938,15 @@ export function highlightAndScrollCard(el, {
 
   const ensureCardAbovePill = () => {
     if (!container) return;
-    const obscuredBottom = computeObscuredBottom();
+    const pRect = measurePillRect();
+    const obscuredBottom = computeObscuredBottom(pRect);
     if (obscuredBottom > 0) {
       acquireClearance(obscuredBottom + marginPx);
+    } else {
+      releaseClearance();
+      return;
     }
     if (typeof el.getBoundingClientRect !== "function" || typeof container.scrollTop !== "number") return;
-    const pRect = typeof pill?.getBoundingClientRect === "function" ? pill.getBoundingClientRect() : null;
     if (!pRect || !(pRect.height > 0)) return;
     const cRect = typeof container.getBoundingClientRect === "function"
       ? container.getBoundingClientRect()
@@ -902,6 +995,22 @@ export function highlightAndScrollCard(el, {
     });
   }
 
+  if (pill && typeof MutationObserverImpl === "function") {
+    try {
+      pillObserver = new MutationObserverImpl(() => {
+        ensureCardAbovePill();
+      });
+      pillObserver.observe(pill, {
+        attributes: true,
+        childList: true,
+        subtree: true,
+        attributeFilter: ["class", "data-expanded", "hidden", "aria-hidden", "style"],
+      });
+    } catch {
+      pillObserver = null;
+    }
+  }
+
   el.setAttribute?.("data-t3-card-highlighted", "true");
   el.classList?.add?.("t3-transcript-card--highlight");
   let cleaned = false;
@@ -911,6 +1020,10 @@ export function highlightAndScrollCard(el, {
     if (rafId !== null && typeof cancelAnimationFrameImpl === "function") {
       cancelAnimationFrameImpl(rafId);
       rafId = null;
+    }
+    if (pillObserver) {
+      pillObserver.disconnect();
+      pillObserver = null;
     }
     releaseClearance();
     el.removeAttribute?.("data-t3-card-highlighted");
@@ -979,6 +1092,7 @@ export function startTranscriptJumpObserver({
       durationMs: highlightDurationMs,
       setTimeoutImpl,
       clearTimeoutImpl,
+      MutationObserverImpl,
     });
     onFound?.(match);
     return true;

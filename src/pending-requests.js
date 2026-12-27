@@ -1039,7 +1039,6 @@ export function createTrialPendingAtom(
             requests.set(scoped.key, scoped);
           }
         }
-        }
       }
     }
     const next = [...requests.values()].sort(sortRequests);
@@ -1194,7 +1193,8 @@ function isSyntheticPendingId(id) {
   const trimmed = id.trim();
   if (!trimmed) return true;
   return trimmed.startsWith("shell-pending:")
-    || trimmed.startsWith("widget-attention:");
+    || trimmed.startsWith("widget-attention:")
+    || trimmed.startsWith("widget-approval:");
 }
 
 function resolvePendingJumpItemId(request) {
@@ -1220,6 +1220,7 @@ function resolvePendingJumpKind(request) {
   if (
     request.itemKind === "approval"
     || request.kind === "approval"
+    || request.kind === "widget_approval"
     || request.kind === "secret_request"
     || request.category === "approval"
     || request.isApproval === true

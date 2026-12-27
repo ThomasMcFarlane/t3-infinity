@@ -259,7 +259,14 @@ function resolveTarget(rawTarget, { defaultChatKey = null, resolveThreadId = nul
 function normaliseAttentionItemId(value) {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
-  if (!trimmed || trimmed.startsWith("widget-attention:") || trimmed.startsWith("shell-pending:")) return null;
+  if (
+    !trimmed
+    || trimmed.startsWith("widget-attention:")
+    || trimmed.startsWith("widget-approval:")
+    || trimmed.startsWith("shell-pending:")
+  ) {
+    return null;
+  }
   return trimmed.slice(0, 160);
 }
 
