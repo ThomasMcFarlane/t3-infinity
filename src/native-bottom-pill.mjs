@@ -45,9 +45,12 @@ import {
   hasMarkdownReviewDraftContent,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
+  isMomentoAuthError,
   isOpaqueThreadId,
+  isTransientMomentoSyncError,
   parseScopedThreadId,
   partitionScopedIssues,
+  pickHighestSeverityMomentoError,
   promptHasMarkdownReview,
   publishHostQuestionSync,
   questionHasMarkdownReview,
@@ -97,6 +100,7 @@ export { DEFAULT_DURATION_STOPS_SECS, resolveDurationControlSpec };
 const EMPTY_LIST = Object.freeze([]);
 const MAX_SETTLED_QUESTION_IDS = 200;
 const SETTLED_QUESTION_TTL_MS = 60_000;
+const REFRESH_SILENT_RETRY_DELAYS_MS = Object.freeze([500, 1000]);
 const LOCAL_DRAFT_FALLBACK_STORAGE_PREFIX = "t3.pill.draftFallback.v1:";
 
 function getDraftFallbackStorage() {
@@ -5299,6 +5303,8 @@ export function NativeBottomPill({
   const inFlightSubmitIdsRef = useRef(new Set());
   const rawQuestionsRef = useRef(rawQuestions);
   rawQuestionsRef.current = rawQuestions;
+  const feedStateRef = useRef(feedState);
+  feedStateRef.current = feedState;
   const instanceIdRef = useRef(`native-pill:${widgetId}:${Math.random().toString(36).slice(2, 10)}`);
   const selfUpdatingAttentionRef = useRef(false);
   const refreshSeqRef = useRef(0);
@@ -5309,9 +5315,40 @@ export function NativeBottomPill({
   const approvalsSnapshotRef = useRef(EMPTY_LIST);
   const activeChatKeyRef = useRef(chatKey);
   activeChatKeyRef.current = chatKey;
+  const refreshScopeKey = `${scope ?? ""}\0${chatKey ?? ""}\0${threadId ?? ""}\0${environmentId ?? ""}\0${projectKey ?? ""}`;
+  const activeScopeKeyRef = useRef(refreshScopeKey);
+  activeScopeKeyRef.current = refreshScopeKey;
+  const prevScopeKeyRef = useRef(refreshScopeKey);
   const approvalFrameIdRef = useRef(`native-bottom-pill:${widgetId}:${chatKey ?? "global"}`);
   const prevChatKeyRef = useRef(chatKey);
   const retryGenRef = useRef(0);
+  const refreshRetryTimerRef = useRef(null);
+  const refreshRetryAbortCleanupRef = useRef(null);
+  const refreshRetryAttemptRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const hasMomentoItemsRef = useRef(false);
+  const cachedMomentoScopeKeyRef = useRef(null);
+  const hasCachedMomentoItemsForScopeRef = useRef(false);
+
+  const cancelRefreshRetryTimer = useCallback(() => {
+    if (refreshRetryAbortCleanupRef.current) {
+      refreshRetryAbortCleanupRef.current();
+      refreshRetryAbortCleanupRef.current = null;
+    }
+    if (refreshRetryTimerRef.current !== null && typeof clearTimeout === "function") {
+      clearTimeout(refreshRetryTimerRef.current);
+      refreshRetryTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      cancelRefreshRetryTimer();
+      refreshRetryAttemptRef.current = 0;
+    };
+  }, [cancelRefreshRetryTimer]);
 
   // Height expand/collapse animation refs (ported verbatim from Momento task-feed-embed.tsx).
   const shellRef = useRef(null);
@@ -5405,6 +5442,10 @@ export function NativeBottomPill({
       prevChatKeyRef.current = chatKey;
       lastSettledSeqRef.current = ++refreshSeqRef.current;
       retryGenRef.current += 1;
+      cancelRefreshRetryTimer();
+      refreshRetryAttemptRef.current = 0;
+      cachedMomentoScopeKeyRef.current = null;
+      hasCachedMomentoItemsForScopeRef.current = false;
       skipNextTransitionRef.current = true;
       pendingFromHeightRef.current = null;
       lastOpenTabRef.current = null;
@@ -5434,7 +5475,18 @@ export function NativeBottomPill({
         activeTreeIssueIds: null,
       });
     }
-  }, [chatKey, cancelHeightTransition]);
+  }, [chatKey, cancelHeightTransition, cancelRefreshRetryTimer]);
+
+  useEffect(() => {
+    if (prevScopeKeyRef.current !== refreshScopeKey) {
+      prevScopeKeyRef.current = refreshScopeKey;
+      cachedMomentoScopeKeyRef.current = null;
+      hasCachedMomentoItemsForScopeRef.current = false;
+      lastSettledSeqRef.current = ++refreshSeqRef.current;
+      cancelRefreshRetryTimer();
+      refreshRetryAttemptRef.current = 0;
+    }
+  }, [refreshScopeKey, cancelRefreshRetryTimer]);
 
   // Keep right-panel bridge availability reactive (matching Momento EmbedWidgetFrame).
   useEffect(() => {
@@ -5655,11 +5707,16 @@ export function NativeBottomPill({
   );
 
   // Fetch questions and pinned-feed task data from Momento API (1:1 parity with /embed/pinned-feed).
-  const refreshData = useCallback(async (signal) => {
+  const refreshData = useCallback(async (signal, opts = null) => {
     if (!client) return;
+    cancelRefreshRetryTimer();
+    if (!opts?.isSilentRetry || opts?.skipSilentRetry) {
+      refreshRetryAttemptRef.current = 0;
+    }
     const seq = ++refreshSeqRef.current;
     const refreshDraftSeq = draftMutationSeqRef.current;
     const opChatKey = chatKey;
+    const opScopeKey = refreshScopeKey;
     const queryProject = scope === "project" && projectKey ? projectKey : null;
     const issueProject = (scope === "project" || scope === "thread") && projectKey ? projectKey : null;
     const queryThreadKey = scope === "thread"
@@ -5699,21 +5756,45 @@ export function NativeBottomPill({
         : Promise.resolve(EMPTY_LIST));
 
     const [qResult, iResult] = await Promise.allSettled([questionsPromise, feedPromise]);
+    if (signal?.aborted) {
+      if (seq === refreshSeqRef.current) {
+        cancelRefreshRetryTimer();
+        refreshRetryAttemptRef.current = 0;
+      }
+      return;
+    }
     if (
-      signal?.aborted
+      !isMountedRef.current
       || activeChatKeyRef.current !== opChatKey
+      || activeScopeKeyRef.current !== opScopeKey
       || seq <= lastSettledSeqRef.current
       || seq <= lastAppliedSeqRef.current
     ) {
       return;
     }
-    lastAppliedSeqRef.current = seq;
+
+    const hadScopedCachedItems = cachedMomentoScopeKeyRef.current === opScopeKey
+      && hasCachedMomentoItemsForScopeRef.current;
 
     const qOk = qResult.status === "fulfilled" && Array.isArray(qResult.value);
     const iOk = iResult.status === "fulfilled" && (usePinnedFeed ? Boolean(iResult.value && typeof iResult.value === "object") : Array.isArray(iResult.value));
-    let firstErr = null;
+    const qErr = qResult.status === "rejected" ? qResult.reason : null;
+    const iErr = iResult.status === "rejected" ? iResult.reason : null;
+    const authErr = isMomentoAuthError(qErr)
+      ? qErr
+      : (isMomentoAuthError(iErr) ? iErr : null);
+    const firstErr = authErr ?? pickHighestSeverityMomentoError([qErr, iErr]);
+
+    // Never allow a superseded failing refresh to commit an error or schedule a
+    // delayed retry while a newer refresh is already in flight.
+    if ((authErr || (!qOk && firstErr)) && seq !== refreshSeqRef.current) {
+      return;
+    }
+    lastAppliedSeqRef.current = seq;
+
+    let filteredQuestions = null;
     if (qOk) {
-      const filteredQuestions = mergeHydratedQuestions(
+      filteredQuestions = mergeHydratedQuestions(
         filterOutSettledQuestions(qResult.value),
         rawQuestionsRef.current,
       );
@@ -5724,8 +5805,6 @@ export function NativeBottomPill({
         forceClear: typeof client.saveQuestionDraft === "function",
         minPromptSeq: refreshDraftSeq,
       });
-    } else if (qResult.status === "rejected") {
-      firstErr = qResult.reason;
     }
     if (iOk) {
       if (usePinnedFeed) {
@@ -5761,11 +5840,78 @@ export function NativeBottomPill({
       } else {
         setRawIssues(iResult.value);
       }
-    } else if (iResult.status === "rejected" && !firstErr) {
-      firstErr = iResult.reason;
+    }
+
+    if (qOk || iOk) {
+      const currentFeedState = feedStateRef.current;
+      const resolvedProjectKey = (iOk && usePinnedFeed)
+        ? (iResult.value.project ?? projectKey)
+        : (currentFeedState.loaded ? (currentFeedState.project ?? projectKey) : projectKey);
+      const resolvedTreeThreadKeys = (() => {
+        const out = new Set();
+        const feedKeys = (iOk && usePinnedFeed)
+          ? iResult.value.treeThreadKeys
+          : currentFeedState.treeThreadKeys;
+        if (Array.isArray(feedKeys)) {
+          for (const k of feedKeys) {
+            if (typeof k === "string" && k.trim()) out.add(k.trim());
+          }
+        } else if (feedKeys instanceof Set) {
+          for (const k of feedKeys) {
+            if (typeof k === "string" && k.trim()) out.add(k.trim());
+          }
+        }
+        for (const k of subtaskThreadKeys) out.add(k);
+        return [...out];
+      })();
+      const resolvedIssueIds = (iOk && usePinnedFeed)
+        ? (Array.isArray(iResult.value.activeTreeIssueIds)
+          ? iResult.value.activeTreeIssueIds
+          : (iResult.value.activeTreeIssueIds instanceof Set ? [...iResult.value.activeTreeIssueIds] : null))
+        : currentFeedState.activeTreeIssueIds;
+      const loadedQuestionsHaveItems = qOk
+        && filterQuestionsByScope(filteredQuestions, {
+          scope,
+          projectKey: resolvedProjectKey,
+          threadId,
+          chatKey,
+          environmentId,
+          subtaskThreadKeys: resolvedTreeThreadKeys,
+          issueIds: scope === "thread" ? resolvedIssueIds : undefined,
+        }).some((q) => !q?.status || q.status === "open");
+      const loadedFeedHasItems = iOk && (usePinnedFeed
+        ? ((Array.isArray(iResult.value.activeTasks) && iResult.value.activeTasks.length > 0)
+          || (Array.isArray(iResult.value.waitingTasks) && iResult.value.waitingTasks.length > 0))
+        : filterIssuesByScope(iResult.value, {
+          scope,
+          projectKey,
+          threadId,
+          chatKey,
+          environmentId,
+          subtaskThreadKeys: resolvedTreeThreadKeys,
+        }).length > 0);
+      if (loadedQuestionsHaveItems || loadedFeedHasItems) {
+        cachedMomentoScopeKeyRef.current = opScopeKey;
+        hasCachedMomentoItemsForScopeRef.current = true;
+      } else if (qOk && iOk) {
+        cachedMomentoScopeKeyRef.current = opScopeKey;
+        hasCachedMomentoItemsForScopeRef.current = false;
+      }
+    }
+
+    if (authErr) {
+      cancelRefreshRetryTimer();
+      refreshRetryAttemptRef.current = 0;
+      const msg = authErr instanceof Error && authErr.message
+        ? authErr.message
+        : "Unable to load Momento updates.";
+      setLoadError(msg);
+      return;
     }
 
     if (qOk) {
+      cancelRefreshRetryTimer();
+      refreshRetryAttemptRef.current = 0;
       setLoadError(null);
       for (const [questionId, entry] of draftSaveQueueByQuestionRef.current.entries()) {
         if (
@@ -5784,9 +5930,53 @@ export function NativeBottomPill({
       const msg = firstErr instanceof Error && firstErr.message
         ? firstErr.message
         : "Unable to load Momento updates.";
+      const allErrorsTransient = (!qErr || isTransientMomentoSyncError(qErr))
+        && (!iErr || isTransientMomentoSyncError(iErr));
+      const canSilentRetry = !opts?.skipSilentRetry
+        && hadScopedCachedItems
+        && allErrorsTransient
+        && !signal?.aborted
+        && isMountedRef.current
+        && activeScopeKeyRef.current === opScopeKey
+        && seq === refreshSeqRef.current;
+      const retryAttempt = refreshRetryAttemptRef.current;
+      if (canSilentRetry && retryAttempt < REFRESH_SILENT_RETRY_DELAYS_MS.length) {
+        const delayMs = REFRESH_SILENT_RETRY_DELAYS_MS[retryAttempt];
+        refreshRetryAttemptRef.current = retryAttempt + 1;
+        cancelRefreshRetryTimer();
+        const onAbort = () => {
+          cancelRefreshRetryTimer();
+          refreshRetryAttemptRef.current = 0;
+        };
+        if (signal && typeof signal.addEventListener === "function") {
+          signal.addEventListener("abort", onAbort, { once: true });
+          refreshRetryAbortCleanupRef.current = () => {
+            signal.removeEventListener?.("abort", onAbort);
+          };
+        }
+        refreshRetryTimerRef.current = setTimeout(() => {
+          cancelRefreshRetryTimer();
+          if (
+            !isMountedRef.current
+            || signal?.aborted
+            || activeChatKeyRef.current !== opChatKey
+            || activeScopeKeyRef.current !== opScopeKey
+            || seq !== refreshSeqRef.current
+          ) {
+            if (signal?.aborted) {
+              refreshRetryAttemptRef.current = 0;
+            }
+            return;
+          }
+          void refreshData(signal, { isSilentRetry: true });
+        }, delayMs);
+        return;
+      }
+      cancelRefreshRetryTimer();
+      refreshRetryAttemptRef.current = 0;
       setLoadError(msg);
     }
-  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, hostDescendantThreadKeys, filterOutSettledQuestions, mergeServerDraftsIntoState, drainQuestionDraftQueue]);
+  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer]);
 
   useEffect(() => {
     if (!client || disableLiveUpdates) return undefined;
@@ -5959,9 +6149,11 @@ export function NativeBottomPill({
     });
     return () => {
       ac.abort();
+      cancelRefreshRetryTimer();
+      refreshRetryAttemptRef.current = 0;
       stopLive?.();
     };
-  }, [client, refreshData, disableLiveUpdates, recordSettledQuestion, cancelDraftTimersForQuestion, mergeServerDraftsIntoState, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention]);
+  }, [client, refreshData, disableLiveUpdates, recordSettledQuestion, cancelDraftTimersForQuestion, mergeServerDraftsIntoState, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention, cancelRefreshRetryTimer]);
 
   // Instant cross-pill sync: react immediately when another pill (legacy Momento iframe,
   // another split pane, or same-origin BroadcastChannel) answers, dismisses, or opens a question.
@@ -6222,6 +6414,10 @@ export function NativeBottomPill({
   const waitingCount = waitingTasks.length;
   const totalCount = questionCount + approvalCount + activeCount + waitingCount;
   const hasMomentoItems = questionCount > 0 || momentoApprovals.length > 0 || activeCount > 0 || waitingCount > 0;
+  hasMomentoItemsRef.current = hasMomentoItems;
+  if (cachedMomentoScopeKeyRef.current === refreshScopeKey) {
+    hasCachedMomentoItemsForScopeRef.current = hasMomentoItems;
+  }
   const isMomentoUnavailable = Boolean(loadError) && !hasMomentoItems;
   const isDegradedOnly = isMomentoUnavailable && hostApprovalCount === 0 && !isCurrentThreadActive;
   const isVisible = totalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(loadError);
@@ -7889,7 +8085,7 @@ export function NativeBottomPill({
     setRetrying(true);
     client.resetAuthBackoff?.();
     try {
-      await refreshData();
+      await refreshData(undefined, { skipSilentRetry: true });
     } finally {
       if (retryGenRef.current === gen) {
         setRetrying(false);
