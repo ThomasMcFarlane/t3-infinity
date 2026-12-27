@@ -230,7 +230,9 @@ export function detectTranscriptCard(rawText, options = {}) {
 
   const jsonMeta = tryExtractTitleFromJson(text);
   const hasExplicitToolName = Boolean(toolName) && (QUESTION_TOOL_RE.test(toolName) || APPROVAL_TOOL_RE.test(toolName));
-  const hasJsonToolName = Boolean(jsonMeta?.toolName) && (QUESTION_TOOL_RE.test(jsonMeta.toolName) || APPROVAL_TOOL_RE.test(jsonMeta.toolName));
+  const hasJsonQuestionTool = Boolean(jsonMeta?.toolName) && QUESTION_TOOL_RE.test(jsonMeta.toolName);
+  const hasJsonApprovalTool = Boolean(jsonMeta?.toolName) && APPROVAL_TOOL_RE.test(jsonMeta.toolName);
+  const hasJsonToolName = hasJsonQuestionTool || hasJsonApprovalTool;
   const hasExplicitQuestionTool = Boolean(toolName) && QUESTION_TOOL_RE.test(toolName);
   const hasExplicitApprovalTool = Boolean(toolName) && APPROVAL_TOOL_RE.test(toolName);
   const toolPrefixMatch = TOOL_LABEL_PREFIX_RE.exec(text);
@@ -279,10 +281,11 @@ export function detectTranscriptCard(rawText, options = {}) {
   // without letting prose words inside a question title flip a question card into an approval.
   const hasAnyApprovalSignal = hasApprovalPayload
     || hasExplicitApprovalTool
+    || hasJsonApprovalTool
     || hasPrefixApprovalTool
     || Boolean(approvalIdMatch)
     || hasExplicitApprovalEvent
-    || (hasAnyVerifiedId && !hasExplicitQuestionTool && !hasPrefixQuestionTool && (
+    || (hasAnyVerifiedId && !hasExplicitQuestionTool && !hasJsonQuestionTool && !hasPrefixQuestionTool && (
       DECISION_FIELD_RE.test(combined)
       || (hasExplicitApprovalEvent && (APPROVED_EVENT_RE.test(combined) || DECLINED_EVENT_RE.test(combined) || EXPIRED_EVENT_RE.test(combined)))
     ));

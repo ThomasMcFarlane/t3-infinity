@@ -1917,3 +1917,97 @@ test("mo-v9mt61 R1 #3: routine system events build.finished and issue.updated ne
   assert.equal(count, 0);
   assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
 });
+
+test("mo-v9mt61 R3: structured JSON secret_request tool_name classifies as approval with or without ID", () => {
+  const expiredWithMoqId = detectTranscriptCard(JSON.stringify({
+    tool_name: "secret_request",
+    request_id: "moq-json-approval",
+    status: "expired",
+  }));
+  assert.ok(expiredWithMoqId);
+  assert.equal(expiredWithMoqId.kind, "approval");
+  assert.equal(expiredWithMoqId.id, "moq-json-approval");
+  assert.equal(expiredWithMoqId.entryKey, "momento:moq-json-approval");
+  assert.equal(expiredWithMoqId.status, "Expired");
+
+  const idlessSecretRequest = detectTranscriptCard(JSON.stringify({
+    tool_name: "secret_request",
+    reason: "Rotate staging API key",
+    status: "open",
+  }));
+  assert.ok(idlessSecretRequest);
+  assert.equal(idlessSecretRequest.kind, "approval");
+  assert.equal(idlessSecretRequest.id, null);
+  assert.equal(idlessSecretRequest.entryKey, null);
+  assert.equal(idlessSecretRequest.status, "Open");
+
+  // Non-approval JSON tool names stay unaffected.
+  assert.equal(detectTranscriptCard(JSON.stringify({
+    tool_name: "shell_exec",
+    reason: "Run ls",
+    status: "open",
+  })), null);
+
+  const nonApprovalWithId = detectTranscriptCard(JSON.stringify({
+    tool_name: "shell_exec",
+    request_id: "moq-non-approval",
+    status: "expired",
+  }));
+  assert.ok(nonApprovalWithId);
+  assert.equal(nonApprovalWithId.kind, "question");
+
+  const questionJsonWithDecision = detectTranscriptCard(JSON.stringify({
+    tool_name: "momento__ask_user_question",
+    question_id: "moq-q-dec",
+    decision: "expired",
+  }));
+  assert.ok(questionJsonWithDecision);
+  assert.equal(questionJsonWithDecision.kind, "question");
+
+  // DOM card for expired moq-prefixed JSON secret_request must be non-openable approval.
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+  const row1 = doc.createElement("div");
+  row1.setAttribute("data-timeline-row-id", "row-r3-expired");
+  const pre = doc.createElement("pre");
+  pre.textContent = JSON.stringify({
+    tool_name: "secret_request",
+    request_id: "moq-json-approval",
+    status: "expired",
+  });
+  row1.appendChild(pre);
+  root.appendChild(row1);
+
+  const row2 = doc.createElement("div");
+  row2.setAttribute("data-timeline-row-id", "row-r3-idless");
+  const idlessPre = doc.createElement("pre");
+  idlessPre.textContent = JSON.stringify({
+    tool_name: "secret_request",
+    reason: "Rotate staging API key",
+    status: "open",
+  });
+  row2.appendChild(idlessPre);
+  root.appendChild(row2);
+
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r3-json",
+    onOpenItem: (p) => opened.push(p),
+  });
+  assert.equal(count, 2);
+
+  const cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-json-approval");
+  assert.equal(cards[0].getAttribute("data-t3-card-status"), "Expired");
+  assert.equal(cards[0].getAttribute("data-t3-card-openable"), "false");
+  cards[0].dispatch("click");
+
+  assert.equal(cards[1].getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(cards[1].getAttribute("data-t3-card-openable"), "false");
+  cards[1].dispatch("click");
+
+  assert.equal(opened.length, 0);
+});
