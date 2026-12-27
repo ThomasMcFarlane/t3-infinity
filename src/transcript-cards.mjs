@@ -23,8 +23,8 @@ const STEER_OR_PEER_PREFIX_RE = /^\[T3 Code:/i;
 const APPROVAL_PHRASE_RE = /\bapproval\s+(?:requested|required|pending|granted|approved|denied|declined|rejected|expired|needed)\b/i;
 const TITLE_FIELD_RE = /["']?(?:title|question|summary|prompt|reason|label)["']?\s*[:=]\s*["']([^"'\n]{3,160})["']/i;
 const PLAIN_TITLE_LINE_RE = /^(?:title|question|summary|reason|label)\s*:\s*(.{3,160})$/im;
-const REQUEST_ID_FIELD_RE = /["']?(?:question_id|questionId|request_id|requestId|approval_id|approvalId)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]{3,120})["']?/i;
-const LINE_REQUEST_ID_FIELD_RE = /(?:^|\n)\s*["']?(?:question_id|questionId|request_id|requestId|approval_id|approvalId)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]{3,120})["']?\s*(?:[,}]|$)/im;
+const REQUEST_ID_FIELD_RE = /["']?(?:question_id|questionId|request_id|requestId|approval_id|approvalId|secret_request_id|secretRequestId)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]{3,120})["']?/i;
+const LINE_REQUEST_ID_FIELD_RE = /(?:^|\n)\s*["']?(?:question_id|questionId|request_id|requestId|approval_id|approvalId|secret_request_id|secretRequestId)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]{3,120})["']?\s*(?:[,}]|$)/im;
 const DECISION_FIELD_RE = /(?:^|\n)\s*["']?decision["']?\s*[:=]\s*["']?(approved|granted|denied|declined|rejected|expired|timed_out|timed-out|cancelled|canceled|dismissed)["']?(?:\s*[,}]|\s*$)/im;
 const STATUS_FIELD_RE = /(?:^|\n)\s*["']?(?:status|state|decision)["']?\s*[:=]\s*["']?(open|pending|waiting|answered|approved|granted|denied|declined|rejected|expired|timed_out|timed-out|closed|cancelled|canceled|resolved)["']?(?:\s*[,}]|\s*$)/im;
 
@@ -124,7 +124,57 @@ function isToolSchemaDescriptor(val) {
   );
 }
 
-function tryExtractTitleFromJson(text) {
+function extractStructuredObjId(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  const raw = obj.question_id
+    ?? obj.questionId
+    ?? obj.approval_id
+    ?? obj.approvalId
+    ?? obj.secret_request_id
+    ?? obj.secretRequestId
+    ?? obj.request_id
+    ?? obj.requestId
+    ?? (typeof obj.id === "string" && isVerifiedMomentoOrApprovalId(obj.id.trim()) ? obj.id.trim() : null);
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+}
+
+function isStructuredApprovalObject(obj) {
+  if (!obj || typeof obj !== "object") return false;
+  const rawKind = String(
+    obj.kind
+    ?? obj.type
+    ?? obj.category
+    ?? obj.request_kind
+    ?? obj.requestKind
+    ?? "",
+  ).trim().toLowerCase();
+  const hasExplicitApprovalIdField = (typeof obj.approval_id === "string" && obj.approval_id.trim().length > 0)
+    || (typeof obj.approvalId === "string" && obj.approvalId.trim().length > 0)
+    || (typeof obj.secret_request_id === "string" && obj.secret_request_id.trim().length > 0)
+    || (typeof obj.secretRequestId === "string" && obj.secretRequestId.trim().length > 0);
+  return rawKind === "approval"
+    || rawKind === "secret_request"
+    || rawKind === "approval_request"
+    || obj.is_approval === true
+    || obj.isApproval === true
+    || hasExplicitApprovalIdField
+    || (obj.approval != null && typeof obj.approval === "object")
+    || obj.approval_spec != null
+    || obj.approvalSpec != null
+    || obj.duration_select != null
+    || obj.grant_scope != null
+    || (Array.isArray(obj.prompts) && obj.prompts.some((p) => {
+      const pk = String(p?.kind ?? p?.type ?? "").trim().toLowerCase();
+      return pk === "approval" || p?.input_type === "duration_select";
+    }))
+    || (Array.isArray(obj.questions) && obj.questions.some((q) => {
+      const qk = String(q?.kind ?? q?.type ?? "").trim().toLowerCase();
+      return qk === "approval";
+    }));
+}
+
+function tryExtractTitleFromJson(text, depth = 0) {
+  if (typeof text !== "string" || depth > 4) return null;
   const trimmed = text.trim();
   const start = trimmed.indexOf("{");
   const end = trimmed.lastIndexOf("}");
@@ -138,7 +188,7 @@ function tryExtractTitleFromJson(text) {
     if (jsonToolName && !isCardEligibleToolName(jsonToolName)) {
       return null;
     }
-    const candidate = parsed.title
+    let candidate = parsed.title
       ?? parsed.summary
       ?? parsed.question
       ?? parsed.label
@@ -153,27 +203,19 @@ function tryExtractTitleFromJson(text) {
       parsed.structured_content,
       parsed.question,
       parsed.approval,
+      parsed.request,
     ].filter((c) => c && typeof c === "object" && !Array.isArray(c));
-
-    const extractObjId = (obj) => obj.question_id
-      ?? obj.questionId
-      ?? obj.request_id
-      ?? obj.requestId
-      ?? obj.approval_id
-      ?? obj.approvalId
-      ?? (typeof obj.id === "string" && (QUESTION_ID_RE.test(obj.id) || APPROVAL_ID_RE.test(obj.id)) ? obj.id : null);
 
     let id = null;
     for (const c of nestedContainers) {
-      const cid = extractObjId(c);
-      if (typeof cid === "string" && cid.trim()) {
-        id = cid.trim();
+      const cid = extractStructuredObjId(c);
+      if (cid) {
+        id = cid;
         break;
       }
     }
     if (!id) {
-      const topId = extractObjId(parsed);
-      if (typeof topId === "string" && topId.trim()) id = topId.trim();
+      id = extractStructuredObjId(parsed);
     }
 
     const statusHolder = { status: null };
@@ -185,38 +227,51 @@ function tryExtractTitleFromJson(text) {
       mergeFiberStatus(statusHolder, c.status);
       mergeFiberStatus(statusHolder, c.state);
     }
+    let isApproval = isStructuredApprovalObject(parsed)
+      || nestedContainers.some((c) => isStructuredApprovalObject(c));
+    let resolvedToolName = jsonToolName || null;
+
+    // Unwrap nested JSON strings in `result`/`output`/`data` and MCP `content` block arrays.
+    const nestedMetas = [];
+    for (const c of nestedContainers) {
+      if (Array.isArray(c.content)) {
+        for (const block of c.content) {
+          if (block && typeof block === "object" && typeof block.text === "string" && block.text.includes("{")) {
+            const bm = tryExtractTitleFromJson(block.text, depth + 1);
+            if (bm) nestedMetas.push(bm);
+          }
+        }
+      }
+    }
+    for (const key of ["result", "output", "data"]) {
+      const rawNested = parsed[key];
+      if (typeof rawNested === "string" && rawNested.includes("{")) {
+        const nm = tryExtractTitleFromJson(rawNested, depth + 1);
+        if (nm) nestedMetas.push(nm);
+      }
+    }
+    if (Array.isArray(parsed.content)) {
+      for (const block of parsed.content) {
+        if (block && typeof block === "object" && typeof block.text === "string" && block.text.includes("{")) {
+          const bm = tryExtractTitleFromJson(block.text, depth + 1);
+          if (bm) nestedMetas.push(bm);
+        }
+      }
+    }
+    for (const nm of nestedMetas) {
+      if (!id && nm.id) id = nm.id;
+      if (!candidate && nm.title) candidate = nm.title;
+      if (!resolvedToolName && nm.toolName) resolvedToolName = nm.toolName;
+      if (nm.isApproval) isApproval = true;
+      if (nm.status) mergeFiberStatus(statusHolder, nm.status);
+    }
+
     const status = statusHolder.status;
-    const rawKind = String(
-      parsed.kind
-      ?? parsed.type
-      ?? parsed.category
-      ?? parsed.request_kind
-      ?? parsed.requestKind
-      ?? "",
-    ).trim().toLowerCase();
-    const isApproval = rawKind === "approval"
-      || rawKind === "secret_request"
-      || rawKind === "approval_request"
-      || parsed.is_approval === true
-      || parsed.isApproval === true
-      || (parsed.approval != null && typeof parsed.approval === "object")
-      || parsed.approval_spec != null
-      || parsed.approvalSpec != null
-      || parsed.duration_select != null
-      || parsed.grant_scope != null
-      || (Array.isArray(parsed.prompts) && parsed.prompts.some((p) => {
-        const pk = String(p?.kind ?? p?.type ?? "").trim().toLowerCase();
-        return pk === "approval" || p?.input_type === "duration_select";
-      }))
-      || (Array.isArray(parsed.questions) && parsed.questions.some((q) => {
-        const qk = String(q?.kind ?? q?.type ?? "").trim().toLowerCase();
-        return qk === "approval";
-      }));
     return {
       title: typeof candidate === "string" && candidate.trim() ? candidate.trim() : null,
       id: typeof id === "string" && id.trim() ? id.trim() : null,
       status: typeof status === "string" && status.trim() ? status.trim() : null,
-      toolName: jsonToolName || null,
+      toolName: resolvedToolName,
       isApproval,
     };
   } catch {
@@ -319,14 +374,39 @@ export function detectTranscriptCard(rawText, options = {}) {
     return null;
   }
 
-  const questionIdMatch = QUESTION_ID_RE.exec(combined);
-  const approvalIdMatch = APPROVAL_ID_RE.exec(combined);
-  const fieldIdMatch = REQUEST_ID_FIELD_RE.exec(combined);
-  const fieldIdValue = fieldIdMatch?.[1] ?? null;
-  const hasVerifiedFieldId = Boolean(fieldIdValue && isVerifiedMomentoOrApprovalId(fieldIdValue));
-  const hasApprovalPayload = Boolean(jsonMeta?.isApproval) || (hasStructuredJson && APPROVAL_PAYLOAD_FIELD_RE.test(combined));
+  // Never extract IDs or approval classification from prose fields (title/prompt/reason/summary).
+  // For JSON payloads, rely strictly on `jsonMeta`; for recognized system events without JSON
+  // (e.g. `question.answered` DOM spans `<span>moq-clean1</span><span>answered</span>`), scan
+  // only non-prose lines; otherwise accept only bare IDs or start-of-line structured ID fields.
+  const extractEventNonProseId = (src) => {
+    const nonProse = src
+      .split(/\r?\n/)
+      .filter((line) => !/^\s*(?:title|prompt|message|reason|summary|description|label|text)\s*[:=]/i.test(line))
+      .join("\n");
+    return QUESTION_ID_RE.exec(nonProse)?.[1] ?? APPROVAL_ID_RE.exec(nonProse)?.[1] ?? null;
+  };
+  const extractJsonExplicitFieldId = (src) => {
+    const t = src.trim();
+    if (!t.startsWith("{") || !t.endsWith("}")) return null;
+    try {
+      const obj = JSON.parse(t);
+      const cid = extractStructuredObjId(obj);
+      return cid && isVerifiedMomentoOrApprovalId(cid) ? cid : null;
+    } catch {
+      return null;
+    }
+  };
+  const envelopeId = jsonMeta
+    ? null
+    : (extractStructuredEnvelopeId(text)
+      ?? (hasRecognizedEventType ? extractEventNonProseId(text) : null)
+      ?? extractJsonExplicitFieldId(text));
+  const structuredId = jsonMeta ? (jsonMeta.id ?? null) : envelopeId;
+  const hasVerifiedStructuredId = Boolean(structuredId && isVerifiedMomentoOrApprovalId(structuredId));
   const hasVerifiedExplicitId = Boolean(explicitId && isVerifiedMomentoOrApprovalId(explicitId));
-  const hasAnyVerifiedId = Boolean(hasVerifiedExplicitId || hasVerifiedJsonId || questionIdMatch || approvalIdMatch || hasVerifiedFieldId);
+  const hasStructuredApprovalId = Boolean(structuredId && APPROVAL_ID_RE.test(structuredId));
+  const hasApprovalPayload = Boolean(jsonMeta?.isApproval);
+  const hasAnyVerifiedId = Boolean(hasVerifiedExplicitId || hasVerifiedJsonId || hasVerifiedStructuredId);
 
   // Strict gate: NEVER fabricate a card from prose heuristics or routine system events
   // (e.g. `build.finished`, `issue.updated`, `agent-resource-broker`, `approval requested`).
@@ -337,22 +417,22 @@ export function detectTranscriptCard(rawText, options = {}) {
     && !hasRecognizedEventType
     && !hasStructuredJson
     && !hasVerifiedExplicitId
-    && !approvalIdMatch
-    && !hasVerifiedFieldId
-    && !(questionIdMatch && APPROVAL_PAYLOAD_FIELD_RE.test(combined))
+    && !hasStructuredApprovalId
+    && !hasVerifiedStructuredId
   ) {
     return null;
   }
 
   // Classify Momento approvals as "approval" even when their ID starts with `moq-`,
-  // without letting prose words inside a question title flip a question card into an approval.
+  // without letting prose words or prose-referenced IDs inside a question title flip
+  // a question card into an approval.
   const hasAnyApprovalSignal = hasApprovalPayload
     || hasExplicitApprovalTool
     || hasJsonApprovalTool
     || hasPrefixApprovalTool
-    || Boolean(approvalIdMatch)
+    || hasStructuredApprovalId
     || hasExplicitApprovalEvent
-    || (hasAnyVerifiedId && !hasExplicitQuestionTool && !hasJsonQuestionTool && !hasPrefixQuestionTool && (
+    || (hasAnyVerifiedId && !jsonMeta && !hasExplicitQuestionTool && !hasJsonQuestionTool && !hasPrefixQuestionTool && (
       DECISION_FIELD_RE.test(combined)
       || (hasExplicitApprovalEvent && (APPROVED_EVENT_RE.test(combined) || DECLINED_EVENT_RE.test(combined) || EXPIRED_EVENT_RE.test(combined)))
     ));
@@ -360,11 +440,8 @@ export function detectTranscriptCard(rawText, options = {}) {
   const kind = hasAnyApprovalSignal ? "approval" : "question";
 
   const id = explicitId
-    ?? (jsonMeta
-      ? jsonMeta.id ?? null
-      : (kind === "approval" ? (approvalIdMatch?.[1] ?? questionIdMatch?.[1]) : questionIdMatch?.[1])
-        ?? fieldIdMatch?.[1]
-        ?? null);
+    ?? structuredId
+    ?? null;
 
   let rawTitle = jsonMeta?.title ?? null;
   if (!rawTitle) {

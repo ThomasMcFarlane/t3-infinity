@@ -3030,3 +3030,185 @@ test("mo-v9mt61 R10: structured results ignore prose IDs, no title fallback matc
   assert.equal(opened.length, 1);
   assert.equal(opened[0].id, "apr-real02");
 });
+
+test("mo-v9mt61 R11: title IDs never bind unrelated requests, serialised MCP envelopes unwrap nested JSON, and approval wording never flips questions into expired approvals", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  // 1. P0: Question/approval JSON whose title/prompt/reason mentions unrelated moq-/apv-/moa-/apr- IDs
+  //    keeps its own explicit ID (or null if ID-less) and NEVER opens the prose-referenced ID.
+  const idlessWithRefs = detectTranscriptCard(
+    JSON.stringify({
+      title: "Follow up on moq-other123, apv-other456, moa-other789, apr-other000?",
+      prompt: "Related to moq-prompt1 and moa-prompt2",
+      reason: "Replacing apr-reason9",
+      status: "open",
+    }),
+    { toolName: "momento__ask_user_question" },
+  );
+  assert.ok(idlessWithRefs);
+  assert.equal(idlessWithRefs.kind, "question");
+  assert.equal(idlessWithRefs.id, null, "ID-less JSON must never extract IDs from title/prompt/reason prose");
+
+  const ownIdWithRefs = detectTranscriptCard(
+    JSON.stringify({
+      question_id: "moq-own001",
+      title: "Approve moa-unrelated9 and apv-unrelated8?",
+      reason: "References apr-unrelated7 in prose",
+      status: "open",
+    }),
+    { toolName: "momento__ask_user_question" },
+  );
+  assert.ok(ownIdWithRefs);
+  assert.equal(ownIdWithRefs.kind, "question");
+  assert.equal(ownIdWithRefs.id, "moq-own001");
+
+  const approvalWithSecretRequestId = detectTranscriptCard(
+    JSON.stringify({
+      secret_request_id: "apr-secret123",
+      title: "Rotate key referenced by moq-other555",
+      status: "open",
+    }),
+  );
+  assert.ok(approvalWithSecretRequestId);
+  assert.equal(approvalWithSecretRequestId.kind, "approval");
+  assert.equal(approvalWithSecretRequestId.id, "apr-secret123");
+
+  // 2. P1: Serialised MCP JSON envelope string (`JSON.stringify({ content: [{ type: "text", text: JSON.stringify(...) }] })`)
+  //    and multi-block MCP envelope with companion prose preserve structured id, kind, title, and status.
+  const mcpSingleSerialized = JSON.stringify({
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          question_id: "moq-mcp-ser-1",
+          title: "Pick deployment target",
+          status: "open",
+        }),
+      },
+    ],
+  });
+  const mcpSingleCard = detectTranscriptCard(mcpSingleSerialized, { toolName: "momento__ask_user_question" });
+  assert.ok(mcpSingleCard);
+  assert.equal(mcpSingleCard.kind, "question");
+  assert.equal(mcpSingleCard.id, "moq-mcp-ser-1");
+  assert.equal(mcpSingleCard.title, "Pick deployment target");
+  assert.equal(mcpSingleCard.status, "Open");
+
+  const mcpMultiSerialized = JSON.stringify({
+    content: [
+      {
+        type: "text",
+        text: "Companion prose mentioning stale moq-stale99 and apr-stale88",
+      },
+      {
+        type: "text",
+        text: JSON.stringify({
+          question_id: "moq-mcp-multi-2",
+          title: "Confirm approval wording for apv-prose77 and moa-prose66",
+          status: "answered",
+        }),
+      },
+    ],
+  });
+  const mcpMultiCard = detectTranscriptCard(mcpMultiSerialized, { toolName: "momento__ask_user_question" });
+  assert.ok(mcpMultiCard);
+  assert.equal(mcpMultiCard.kind, "question");
+  assert.equal(mcpMultiCard.id, "moq-mcp-multi-2");
+  assert.equal(mcpMultiCard.title, "Confirm approval wording for apv-prose77 and moa-prose66");
+  assert.equal(mcpMultiCard.status, "Answered");
+
+  // Via React Fiber stringified MCP result (exercises inspectFiberStringForIdAndStatus).
+  const rMcpFiber = doc.createElement("div");
+  rMcpFiber.setAttribute("data-timeline-row-id", "row-r11-mcp-fiber");
+  const bMcpFiber = doc.createElement("button");
+  bMcpFiber.setAttribute("aria-expanded", "false");
+  bMcpFiber.textContent = "momento__ask_user_question · Pick deployment target";
+  bMcpFiber.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      result: mcpSingleSerialized,
+    },
+  };
+  rMcpFiber.appendChild(bMcpFiber);
+  root.appendChild(rMcpFiber);
+
+  const rMcpMultiFiber = doc.createElement("div");
+  rMcpMultiFiber.setAttribute("data-timeline-row-id", "row-r11-mcp-multi-fiber");
+  const bMcpMultiFiber = doc.createElement("button");
+  bMcpMultiFiber.setAttribute("aria-expanded", "false");
+  bMcpMultiFiber.textContent = "momento__ask_user_question · Confirm approval wording";
+  bMcpMultiFiber.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: mcpMultiSerialized,
+    },
+  };
+  rMcpMultiFiber.appendChild(bMcpMultiFiber);
+  root.appendChild(rMcpMultiFiber);
+
+  // 3. P1: Valid ask_user_question mentioning apv-... / moa-... / "approval" in title/prompt
+  //    stays kind="question" and NEVER becomes an Expired approval.
+  const rQuestionWithApprovalProse = doc.createElement("div");
+  rQuestionWithApprovalProse.setAttribute("data-timeline-row-id", "row-r11-q-approval-prose");
+  const bQuestionWithApprovalProse = doc.createElement("button");
+  bQuestionWithApprovalProse.setAttribute("aria-expanded", "false");
+  bQuestionWithApprovalProse.textContent = "momento__ask_user_question · Approval check for apv-123";
+  bQuestionWithApprovalProse.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: JSON.stringify({
+        question_id: "moq-q-still-q",
+        title: "Need your approval decision on apv-123 / moa-456 / apr-789?",
+        status: "open",
+      }),
+    },
+  };
+  rQuestionWithApprovalProse.appendChild(bQuestionWithApprovalProse);
+  root.appendChild(rQuestionWithApprovalProse);
+
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r11",
+    onOpenItem: (item) => opened.push(item),
+    liveState: {
+      regularQuestions: [
+        { id: "moq-mcp-ser-1", title: "Pick deployment target", status: "open" },
+        { id: "moq-q-still-q", title: "Need your approval decision on apv-123 / moa-456 / apr-789?", status: "open" },
+      ],
+      momentoApprovals: [],
+      hostApprovals: [],
+      questionsLoaded: true,
+      hasLoadError: false,
+    },
+  });
+  assert.equal(count, 3);
+
+  const c1 = rMcpFiber.querySelector("[data-t3-transcript-card]");
+  assert.equal(c1.getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(c1.getAttribute("data-t3-card-id"), "moq-mcp-ser-1");
+  assert.equal(c1.getAttribute("data-t3-card-status"), "Open");
+  assert.equal(c1.getAttribute("data-t3-card-openable"), "true");
+
+  const c2 = rMcpMultiFiber.querySelector("[data-t3-transcript-card]");
+  assert.equal(c2.getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(c2.getAttribute("data-t3-card-id"), "moq-mcp-multi-2");
+  assert.equal(c2.getAttribute("data-t3-card-status"), "Answered");
+  assert.equal(c2.getAttribute("data-t3-card-openable"), "false");
+
+  const c3 = rQuestionWithApprovalProse.querySelector("[data-t3-transcript-card]");
+  assert.equal(c3.getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(c3.getAttribute("data-t3-card-id"), "moq-q-still-q");
+  assert.equal(c3.getAttribute("data-t3-card-status"), "Open");
+  assert.equal(c3.getAttribute("data-t3-card-openable"), "true");
+
+  c1.dispatch("click");
+  c2.dispatch("click");
+  c3.dispatch("click");
+  assert.equal(opened.length, 2);
+  assert.equal(opened[0].kind, "question");
+  assert.equal(opened[0].id, "moq-mcp-ser-1");
+  assert.equal(opened[1].kind, "question");
+  assert.equal(opened[1].id, "moq-q-still-q");
+});
