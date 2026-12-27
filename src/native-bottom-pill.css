@@ -750,7 +750,11 @@
 
 .t3-native-bottom-pill .ast-row time,
 .t3-native-bottom-pill .ast-row-meta {
-  flex: none;
+  flex: 0 1 auto;
+  max-width: 45%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 11px;
   color: var(--ast-muted);
   font-variant-numeric: tabular-nums;

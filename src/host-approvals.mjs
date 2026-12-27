@@ -416,6 +416,12 @@ export function serialiseHostApproval(
   const resolvedProjectName = cleanString(projectName);
   const resolvedProjectIconUrl = cleanString(projectIconUrl);
 
+  const resolvedExpiresAt = cleanString(approval.expiresAt ?? approval.expires_at ?? approval.expiry)
+    ?? (typeof approval.expiresAt === "number" && Number.isFinite(approval.expiresAt) ? approval.expiresAt
+      : typeof approval.expires_at === "number" && Number.isFinite(approval.expires_at) ? approval.expires_at
+        : typeof approval.expiry === "number" && Number.isFinite(approval.expiry) ? approval.expiry : null);
+  const resolvedStatus = cleanString(approval.status);
+
   return Object.freeze({
     requestId,
     chatKey: resolvedChatKey,
@@ -425,6 +431,8 @@ export function serialiseHostApproval(
     ...(resolvedProjectKey ? { projectKey: resolvedProjectKey } : {}),
     ...(resolvedProjectName ? { projectName: resolvedProjectName } : {}),
     ...(resolvedProjectIconUrl ? { projectIconUrl: resolvedProjectIconUrl } : {}),
+    ...(resolvedExpiresAt !== null ? { expiresAt: resolvedExpiresAt } : {}),
+    ...(resolvedStatus ? { status: resolvedStatus } : {}),
     source: source === "child" ? "child" : "thread",
     requestKind,
     title,

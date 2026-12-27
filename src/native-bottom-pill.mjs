@@ -3726,10 +3726,11 @@ export function NativeBottomPill({
     return next;
   }, [hostApprovalsStore, chatKey, scope]);
   const hostApprovals = useSyncExternalStore(subscribeApprovals, getApprovalsSnapshot, getApprovalsSnapshot);
+  const effectiveNowMs = Math.max(nowMs, Date.now());
   const enrichedHostApprovals = useMemoHook(
     () => enrichHostApprovalsForPill(hostApprovals, context, allowedIconOrigins)
-      .filter((item) => !isApprovalExpired(item, nowMs)),
-    [hostApprovals, context, allowedIconOrigins, nowMs],
+      .filter((item) => !isApprovalExpired(item, effectiveNowMs)),
+    [hostApprovals, context, allowedIconOrigins, effectiveNowMs],
   );
 
   // Fetch questions and pinned-feed task data from Momento API (1:1 parity with /embed/pinned-feed).
@@ -4070,8 +4071,8 @@ export function NativeBottomPill({
   );
 
   const momentoApprovals = useMemoHook(
-    () => scopedQuestionsAll.filter((q) => isApprovalQuestion(q) && !isApprovalExpired(q, nowMs)),
-    [scopedQuestionsAll, nowMs],
+    () => scopedQuestionsAll.filter((q) => isApprovalQuestion(q) && !isApprovalExpired(q, effectiveNowMs)),
+    [scopedQuestionsAll, effectiveNowMs],
   );
 
   const scopedIssues = useMemoHook(
@@ -4602,12 +4603,12 @@ export function NativeBottomPill({
 
       setIsCollapsing(true);
       setIsHeightAnim(true);
-      shellNode.classList?.remove?.("is-height-anim");
+      shellNode.classList?.remove?.("is-height-anim", "is-collapsing");
       shellNode.style.height = "";
       shellNode.style.transform = "translate3d(0, 0, 0) scale(1)";
       shellNode.style.opacity = "1";
       void shellNode.getBoundingClientRect();
-      shellNode.classList?.add?.("is-height-anim");
+      shellNode.classList?.add?.("is-height-anim", "is-collapsing");
       shellNode.style.transform = "translate3d(0, 6px, 0) scale(0.975)";
       shellNode.style.opacity = "0.85";
 
@@ -4616,6 +4617,8 @@ export function NativeBottomPill({
         if (finished) return;
         finished = true;
         cancelHeightTransition();
+        setExpandedInputId(null);
+        setExpandedApprovalKey(null);
         lastRenderedShellHeightRef.current = toShellHeight;
         lastCollapsedShellHeightRef.current = toShellHeight;
       };
@@ -4674,6 +4677,15 @@ export function NativeBottomPill({
     cancelHeightTransition();
   }, [cancelHeightTransition]);
 
+  // Clear detail selection once collapsed and no longer holding open for exit animation
+  // (covers reduced-motion and non-animated collapse paths while preserving smooth collapse).
+  useEffect(() => {
+    if (!effectiveExpanded && !isCollapsing) {
+      setExpandedInputId(null);
+      setExpandedApprovalKey(null);
+    }
+  }, [effectiveExpanded, isCollapsing]);
+
   const handleOpenThread = useCallback((target, event) => {
     stopEvent(event);
     if (!target) return;
@@ -4687,13 +4699,15 @@ export function NativeBottomPill({
     stopEvent(event);
     setErrorMessage(null);
     captureLiveShellHeight();
-    // Binding universal list-first rule: opening or switching to any tab always
-    // clears detail selection so the list view renders first.
-    setExpandedInputId(null);
-    setExpandedApprovalKey(null);
     if (effectiveExpanded && effectiveTab === tab) {
+      // Preserve detail selection until collapse finishes so the shell animates
+      // out from its current height without snapping to the compact list height.
       setExpanded(false);
     } else {
+      // Binding universal list-first rule: opening or switching to any tab always
+      // clears detail selection so the list view renders first.
+      setExpandedInputId(null);
+      setExpandedApprovalKey(null);
       setActiveTab(tab);
       setExpanded(true);
     }
@@ -4705,7 +4719,7 @@ export function NativeBottomPill({
     captureLiveShellHeight();
     setExpanded((prev) => {
       const next = !prev;
-      if (!next) {
+      if (next) {
         setExpandedInputId(null);
         setExpandedApprovalKey(null);
       }
@@ -6328,6 +6342,7 @@ export function NativeBottomPill({
               }, "main"),
               jsx("span", {
                 className: "ast-row-meta",
+                title: expiry?.expired ? "Expired" : actionBadge,
                 children: expiry?.expired ? "Expired" : actionBadge,
               }, "cnt"),
             ],

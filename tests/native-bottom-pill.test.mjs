@@ -5836,7 +5836,7 @@ test("mo-ug8ly5: approval list single vs multi-card scroll layout & GPU-composit
       const tree = NativeBottomPill({
         React: host.React,
         jsx,
-        momentoOrigin: "https://momento.dynacom.dev",
+        momentoOrigin: "https://momento.example.test",
         apiClient: fakeClient,
         widgetId: "native-pill-approval-scroll-test",
         context: { chatKey: "hq0:t-ap-1", threadId: "t-ap-1", environmentId: "hq0", scope: "inbox" },
@@ -7410,7 +7410,7 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
       const out = NativeBottomPill({
         React: host.React,
         jsx,
-        momentoOrigin: "https://momento.dynacom.dev",
+        momentoOrigin: "https://momento.example.test",
         apiClient: fakeClient,
         hostApprovalsStore,
         widgetId: `native-pill-list-first-${label}`,
@@ -7632,7 +7632,7 @@ test("mo-ug8ly5: filters expired approvals (expires_at <= now or status === 'exp
   const mixedTree = NativeBottomPill({
     React: host1.React,
     jsx,
-    momentoOrigin: "https://momento.dynacom.dev",
+    momentoOrigin: "https://momento.example.test",
     apiClient: fakeClient,
     widgetId: "native-pill-expired-filter-mixed",
     context: { chatKey: "hq0:t-exp-1", threadId: "t-exp-1", environmentId: "hq0", scope: "inbox" },
@@ -7657,7 +7657,7 @@ test("mo-ug8ly5: filters expired approvals (expires_at <= now or status === 'exp
   const expiredOnlyTree = NativeBottomPill({
     React: host2.React,
     jsx,
-    momentoOrigin: "https://momento.dynacom.dev",
+    momentoOrigin: "https://momento.example.test",
     apiClient: fakeClient,
     widgetId: "native-pill-expired-filter-only",
     context: { chatKey: "hq0:t-exp-1", threadId: "t-exp-1", environmentId: "hq0", scope: "inbox" },
@@ -7669,4 +7669,109 @@ test("mo-ug8ly5: filters expired approvals (expires_at <= now or status === 'exp
   host2.flush();
   host2.cleanup();
   assert.equal(expiredOnlyTree, null, "pill must hide when all approvals are expired and no other items exist");
+
+  // Finding 2 (R2): After idle period with only a regular question (no live tick),
+  // a refresh delivering an approval that expired after mount must be filtered immediately.
+  const origDateNow = Date.now;
+  let fakeNow = now;
+  Date.now = () => fakeNow;
+  try {
+    let refreshQuestions = [
+      { id: "q-idle-1", title: "Regular question", status: "open", project: "ThomasMcFarlane/t3-infinity", thread_id: "t-exp-idle", prompts: [{ id: "p1", prompt: "Choose", options: [{ id: "a", label: "A" }] }] },
+    ];
+    let liveCb = null;
+    const idleClient = {
+      async listQuestions() { return refreshQuestions; },
+      async listIssues() { return []; },
+      startLiveUpdates(cb) { liveCb = cb; return () => {}; },
+    };
+    const host3 = makeStatefulReact();
+    const renderIdle = () => {
+      host3.reset();
+      const t = NativeBottomPill({
+        React: host3.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: idleClient,
+        widgetId: "native-pill-expired-after-idle",
+        context: { chatKey: "hq0:t-exp-idle", threadId: "t-exp-idle", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: false,
+        initialQuestions: refreshQuestions,
+        disableLiveUpdates: true,
+      });
+      host3.flush();
+      return t;
+    };
+    renderIdle();
+    // Advance wall clock 1200ms while idle; arrival has approval expired 500ms ago (still > mount time!)
+    fakeNow = now + 1200;
+    refreshQuestions = [
+      ...refreshQuestions,
+      {
+        id: "qa-expired-after-mount",
+        title: "Stale arrival",
+        status: "open",
+        project: "ThomasMcFarlane/t3-infinity",
+        thread_id: "t-exp-idle",
+        approval: {
+          action: "access_grant",
+          grant_scope: "one_shot",
+          title: "Stale arrival",
+          expires_at: new Date(now + 700).toISOString(),
+        },
+      },
+    ];
+    // Re-render with updated initialQuestions won't change state, so simulate via hostApprovalsStore with expiry metadata (Finding 3)
+    const expHostStore = createHostApprovalsStore();
+    expHostStore.publishThreadApprovals(
+      "hq0:t-exp-idle",
+      [
+        serialiseHostApproval(
+          {
+            requestId: "req-host-expired",
+            requestKind: "command",
+            title: "Expired host cmd",
+            command: "echo hi",
+            expiresAt: new Date(now + 700).toISOString(),
+          },
+          { chatKey: "hq0:t-exp-idle", threadId: "t-exp-idle", environmentId: "hq0", canOperate: true },
+        ),
+      ],
+      async () => ({ _tag: "Success" }),
+      "owner-exp",
+    );
+    const host4 = makeStatefulReact();
+    host4.reset();
+    const idleHostTree = NativeBottomPill({
+      React: host4.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: idleClient,
+      hostApprovalsStore: expHostStore,
+      widgetId: "native-pill-expired-host-check",
+      context: { chatKey: "hq0:t-exp-idle", threadId: "t-exp-idle", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "approval",
+      initialQuestions: refreshQuestions,
+      disableLiveUpdates: true,
+    });
+    host4.flush();
+    host4.cleanup();
+    host3.cleanup();
+    assert.equal(
+      findOne(idleHostTree, (n) => n.props?.["data-t3-pill-tab"] === "approval"),
+      null,
+      "both Momento and host approvals expired after mount must be filtered immediately without waiting for a tick",
+    );
+  } finally {
+    Date.now = origDateNow;
+  }
+
+  // Finding 4 (R2): .ast-row-meta truncates cleanly with max-width and ellipsis to prevent row overflow
+  const cssText = fs.readFileSync(path.join(__dirname, "..", "src", "native-bottom-pill.css"), "utf8");
+  assert.match(
+    cssText,
+    /\.t3-native-bottom-pill\s+\.ast-row-meta\s*\{[^}]*max-width:\s*45%;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/s,
+    ".ast-row-meta must clamp width and ellipsis-truncate long action labels",
+  );
 });
