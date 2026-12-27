@@ -2497,20 +2497,31 @@ export function buildQuestionAttentionItems(questions) {
     const fields = resolveQuestionAttentionTargetFields(question);
     const gKey = questionAttentionGroupKey(fields);
     if (!gKey) continue;
+    const isApproval = isApprovalQuestion(question);
+    const itemState = isApproval ? "needs_approval" : "needs_input";
     const existing = groups.get(gKey);
     if (existing) {
       existing.count += 1;
+      if (isApproval) existing.hasApproval = true;
+      else existing.hasInput = true;
+      existing.state = existing.hasInput && existing.hasApproval
+        ? "both"
+        : existing.hasApproval
+          ? "needs_approval"
+          : "needs_input";
     } else {
       const title = typeof question.title === "string" && question.title.trim() ? question.title.trim() : null;
       groups.set(gKey, {
         ...fields,
-        state: "needs_input",
+        state: itemState,
+        hasInput: !isApproval,
+        hasApproval: isApproval,
         count: 1,
         ...(title ? { label: title } : {}),
       });
     }
   }
-  return [...groups.values()];
+  return [...groups.values()].map(({ hasInput, hasApproval, ...rest }) => rest);
 }
 
 export function selectDefaultPillTab({
@@ -3663,9 +3674,12 @@ export function NativeBottomPill({
       const firstTitle = typeof remainingForTarget[0]?.title === "string" && remainingForTarget[0].title.trim()
         ? remainingForTarget[0].title.trim()
         : null;
+      const hasApproval = remainingForTarget.some((q) => isApprovalQuestion(q));
+      const hasInput = remainingForTarget.some((q) => !isApprovalQuestion(q));
+      const nextState = hasInput && hasApproval ? "both" : hasApproval ? "needs_approval" : "needs_input";
       publishAttentionPatch([{
         ...targetFields,
-        state: "needs_input",
+        state: nextState,
         count: remainingForTarget.length,
         ...(firstTitle ? { label: firstTitle } : {}),
       }]);
@@ -3690,9 +3704,12 @@ export function NativeBottomPill({
     const firstTitle = typeof openedQuestion?.title === "string" && openedQuestion.title.trim()
       ? openedQuestion.title.trim()
       : (typeof matching[0]?.title === "string" && matching[0].title.trim() ? matching[0].title.trim() : null);
+    const hasApproval = matching.some((q) => isApprovalQuestion(q)) || isApprovalQuestion(openedQuestion);
+    const hasInput = matching.some((q) => !isApprovalQuestion(q)) || (matching.length === 0 && !isApprovalQuestion(openedQuestion));
+    const nextState = hasInput && hasApproval ? "both" : hasApproval ? "needs_approval" : "needs_input";
     publishAttentionPatch([{
       ...targetFields,
-      state: "needs_input",
+      state: nextState,
       count,
       ...(firstTitle ? { label: firstTitle } : {}),
     }]);
@@ -4039,6 +4056,34 @@ export function NativeBottomPill({
 
   // Apply fail-closed scoping to questions and issues.
   const effectiveProjectKey = feedState.loaded ? (feedState.project ?? projectKey) : projectKey;
+  const hostDescendantThreadKeys = useMemoHook(() => {
+    const out = [];
+    const seen = new Set();
+    const rawKeys = [
+      ...(Array.isArray(context?.descendantThreadKeys) ? context.descendantThreadKeys : []),
+      ...(Array.isArray(context?.childThreadKeys) ? context.childThreadKeys : []),
+      ...(Array.isArray(context?.subtaskThreadKeys) ? context.subtaskThreadKeys : []),
+    ];
+    for (const k of rawKeys) {
+      if (typeof k === "string" && k.trim() && !seen.has(k.trim())) {
+        seen.add(k.trim());
+        out.push(k.trim());
+      }
+    }
+    return out;
+  }, [context?.descendantThreadKeys, context?.childThreadKeys, context?.subtaskThreadKeys]);
+
+  const combinedSubtaskThreadKeys = useMemoHook(() => {
+    const out = new Set();
+    if (Array.isArray(feedState.treeThreadKeys)) {
+      for (const k of feedState.treeThreadKeys) {
+        if (typeof k === "string" && k.trim()) out.add(k.trim());
+      }
+    }
+    for (const k of hostDescendantThreadKeys) out.add(k);
+    return [...out];
+  }, [feedState.treeThreadKeys, hostDescendantThreadKeys]);
+
   const scopedQuestionsAll = useMemoHook(
     () => filterQuestionsByScope(rawQuestions, {
       scope,
@@ -4046,10 +4091,10 @@ export function NativeBottomPill({
       threadId,
       chatKey,
       environmentId,
-      subtaskThreadKeys: scope === "thread" ? feedState.treeThreadKeys : undefined,
+      subtaskThreadKeys: scope === "thread" ? combinedSubtaskThreadKeys : undefined,
       issueIds: scope === "thread" ? feedState.activeTreeIssueIds : undefined,
     }).filter((q) => !q?.status || q.status === "open"),
-    [rawQuestions, scope, effectiveProjectKey, threadId, chatKey, environmentId, feedState.treeThreadKeys, feedState.activeTreeIssueIds],
+    [rawQuestions, scope, effectiveProjectKey, threadId, chatKey, environmentId, combinedSubtaskThreadKeys, feedState.activeTreeIssueIds],
   );
 
   const regularQuestions = useMemoHook(
@@ -4063,8 +4108,15 @@ export function NativeBottomPill({
   );
 
   const scopedIssues = useMemoHook(
-    () => (feedState.loaded ? feedState.scopedItems : filterIssuesByScope(rawIssues, { scope, projectKey, threadId, chatKey, environmentId })),
-    [feedState.loaded, feedState.scopedItems, rawIssues, scope, projectKey, threadId, chatKey, environmentId],
+    () => (feedState.loaded ? feedState.scopedItems : filterIssuesByScope(rawIssues, {
+      scope,
+      projectKey,
+      threadId,
+      chatKey,
+      environmentId,
+      subtaskThreadKeys: scope === "thread" ? combinedSubtaskThreadKeys : undefined,
+    })),
+    [feedState.loaded, feedState.scopedItems, rawIssues, scope, projectKey, threadId, chatKey, environmentId, combinedSubtaskThreadKeys],
   );
 
   const { active: activeTasks, waiting: waitingTasks } = useMemoHook(

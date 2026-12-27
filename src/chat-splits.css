@@ -1028,6 +1028,50 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   padding-left: 0;
   overflow-x: clip;
 }
+/* Sub-threads must always show status icons only (never "Input" / "Approval" text labels). */
+.t3-orchestrator-child .group\/sidebar-status-slot > :first-child {
+  font-size: 0;
+  line-height: 0;
+}
+.t3-orchestrator-child .group\/sidebar-status-slot > :first-child > span,
+.t3-orchestrator-child .group\/sidebar-status-slot > :first-child > button {
+  gap: 0;
+  font-size: 0;
+  line-height: 0;
+}
+.t3-orchestrator-child .group\/sidebar-status-slot > :first-child > span > span:not(.rounded-full),
+.t3-orchestrator-child .group\/sidebar-status-slot > :first-child > button > span:not(.rounded-full) {
+  display: none;
+}
+.t3-orchestrator-child .group\/sidebar-status-slot > :first-child svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+/* Stacked attention icons (amber approval shield + blue question icon side-by-side). */
+.t3-attention-icons {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+.t3-attention-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  line-height: 0;
+}
+.t3-attention-icon-approval {
+  color: #f59e0b;
+}
+.t3-attention-icon-input {
+  color: #3b82f6;
+}
 .t3-orchestrator-child[data-t3-active="true"] {
   border-radius: 6px;
   background: color-mix(in srgb, var(--accent) 85%, transparent);

@@ -330,6 +330,151 @@ export function extractHostChatKey(question) {
 }
 
 /**
+ * Safely decode URL percent-encoding once (handles `%3A` in thread IDs).
+ */
+export function safeDecodeThreadId(value) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed || !trimmed.includes("%")) return trimmed;
+  try {
+    return decodeURIComponent(trimmed);
+  } catch {
+    return trimmed;
+  }
+}
+
+/**
+ * Collect all canonical thread identifiers for the active thread context so
+ * `env:tid`, bare `tid`, `mcp:launch:...`, `thread:delegated-task:...`,
+ * `t3-thread://v2/<env>/<tid>`, and URL-encoded `%3A` match cleanly.
+ */
+export function expandThreadCandidate(raw, out) {
+  if (typeof raw !== "string") return;
+  const trimmed = raw.trim();
+  if (!trimmed) return;
+  out.add(trimmed);
+  const decoded = safeDecodeThreadId(trimmed);
+  if (decoded && decoded !== trimmed) {
+    out.add(decoded);
+  }
+  const targets = decoded && decoded !== trimmed ? [trimmed, decoded] : [trimmed];
+  for (const target of targets) {
+    if (target.includes("://")) {
+      const linkExtracted = extractThreadIdFromLink(target);
+      if (linkExtracted) {
+        out.add(linkExtracted);
+        const linkIdx = linkExtracted.indexOf(":");
+        if (linkIdx > 0 && linkIdx < linkExtracted.length - 1) {
+          const linkBare = linkExtracted.slice(linkIdx + 1).trim();
+          if (linkBare) out.add(linkBare);
+        }
+      }
+      const pathMatch = target.match(/\/threads\/([^/?#]+)/);
+      if (pathMatch) {
+        const seg = safeDecodeThreadId(pathMatch[1]);
+        if (seg) out.add(seg);
+      }
+    }
+    const colonIdx = target.indexOf(":");
+    if (
+      colonIdx > 0
+      && colonIdx < target.length - 1
+      && !target.startsWith("mcp:")
+      && !target.startsWith("thread:")
+      && !target.startsWith("t3-thread:")
+      && !target.startsWith("http:")
+      && !target.startsWith("https:")
+    ) {
+      const bare = target.slice(colonIdx + 1).trim();
+      if (bare) out.add(bare);
+    }
+  }
+}
+
+/**
+ * Extract all thread/lineage candidate strings from a question or approval record,
+ * including `approval.subject.thread`, `approval.subject.lineage`, `thread_key`,
+ * `thread_id`, `thread_link`, and `host_context` (`chatKey`, `threadId`,
+ * `parentThreadId`, `lineage`).
+ */
+export function extractQuestionThreadCandidates(question) {
+  const candidates = new Set();
+  if (!question || typeof question !== "object") return [];
+  const push = (val) => {
+    if (typeof val === "string" && val.trim()) {
+      expandThreadCandidate(val, candidates);
+    }
+  };
+  const pushArray = (arr) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      if (typeof item === "string") push(item);
+      else if (item && typeof item === "object") {
+        push(item.thread_key);
+        push(item.threadKey);
+        push(item.thread_id);
+        push(item.threadId);
+        push(item.chat_key);
+        push(item.chatKey);
+        push(item.thread);
+        push(item.thread_link);
+        push(item.threadLink);
+      }
+    }
+  };
+
+  push(question.thread_key);
+  push(question.threadKey);
+  push(question.thread_id);
+  push(question.threadId);
+  push(question.chat_key);
+  push(question.chatKey);
+  push(question.thread_link);
+  push(question.threadLink);
+  push(extractHostChatKey(question));
+
+  const ctx = question.host_context;
+  if (ctx && typeof ctx === "object" && !Array.isArray(ctx)) {
+    push(ctx.parent_thread_id);
+    push(ctx.parentThreadId);
+    push(ctx.parent_thread_key);
+    push(ctx.parentThreadKey);
+    push(ctx.parent_chat_key);
+    push(ctx.parentChatKey);
+    push(ctx.thread_link);
+    push(ctx.threadLink);
+    pushArray(ctx.lineage);
+    if (ctx.lineage && typeof ctx.lineage === "object" && !Array.isArray(ctx.lineage)) {
+      push(ctx.lineage.parentThreadId);
+      push(ctx.lineage.parent_thread_id);
+      push(ctx.lineage.threadId);
+      push(ctx.lineage.thread_id);
+    }
+  }
+
+  const subject = question.approval?.subject;
+  if (subject && typeof subject === "object" && !Array.isArray(subject)) {
+    push(subject.thread);
+    push(subject.thread_key);
+    push(subject.threadKey);
+    push(subject.thread_id);
+    push(subject.threadId);
+    push(subject.chat_key);
+    push(subject.chatKey);
+    push(subject.thread_link);
+    push(subject.threadLink);
+    pushArray(subject.lineage);
+    if (subject.lineage && typeof subject.lineage === "object" && !Array.isArray(subject.lineage)) {
+      push(subject.lineage.parentThreadId);
+      push(subject.lineage.parent_thread_id);
+      pushArray(subject.lineage.ancestors);
+    }
+  }
+
+  return [...candidates];
+}
+
+/**
  * Extract a thread identifier from a `thread_link` (`t3-thread://v2/...` or `https://.../{env}/{tid}`).
  */
 export function extractThreadIdFromLink(threadLink) {
@@ -362,25 +507,17 @@ export function extractThreadIdFromLink(threadLink) {
  */
 export function collectThreadIdentifiers({ threadId = null, chatKey = null, environmentId = null } = {}) {
   const ids = new Set();
-  const add = (val) => {
-    if (typeof val !== "string") return;
-    const trimmed = val.trim();
-    if (trimmed) ids.add(trimmed);
-  };
   const cleanThread = typeof threadId === "string" ? threadId.trim() : "";
   const cleanChat = typeof chatKey === "string" ? chatKey.trim() : "";
   const cleanEnv = typeof environmentId === "string" ? environmentId.trim() : "";
 
-  add(cleanThread);
-  add(cleanChat);
+  expandThreadCandidate(cleanThread, ids);
+  expandThreadCandidate(cleanChat, ids);
   if (cleanEnv && cleanThread) {
-    add(`${cleanEnv}:${cleanThread}`);
-  }
-  if (cleanChat) {
-    const colonIdx = cleanChat.indexOf(":");
-    if (colonIdx > 0 && colonIdx < cleanChat.length - 1) {
-      const bare = cleanChat.slice(colonIdx + 1).trim();
-      add(bare);
+    const decodedThread = safeDecodeThreadId(cleanThread);
+    ids.add(`${cleanEnv}:${cleanThread}`);
+    if (decodedThread && decodedThread !== cleanThread) {
+      ids.add(`${cleanEnv}:${decodedThread}`);
     }
   }
   return ids;
@@ -420,8 +557,14 @@ export function filterQuestionsByScope(questions, {
   const descendantThreads = new Set();
   if (Array.isArray(subtaskThreadKeys) || subtaskThreadKeys instanceof Set) {
     for (const sub of subtaskThreadKeys) {
-      if (typeof sub === "string" && sub.trim() && !directThreads.has(sub.trim())) {
-        descendantThreads.add(sub.trim());
+      if (typeof sub === "string" && sub.trim()) {
+        const expanded = new Set();
+        expandThreadCandidate(sub, expanded);
+        for (const id of expanded) {
+          if (!directThreads.has(id)) {
+            descendantThreads.add(id);
+          }
+        }
       }
     }
   }
@@ -437,22 +580,15 @@ export function filterQuestionsByScope(questions, {
   const hasIssueTreeConstraint = issueIds !== undefined;
   return questions.filter((q) => {
     if (!q || typeof q !== "object") return false;
-    const qThreadKey = typeof q.thread_key === "string" ? q.thread_key.trim() : "";
-    const hostChatKey = extractHostChatKey(q);
-    const linkThreadId = extractThreadIdFromLink(q.thread_link);
-    const candidates = [qThreadKey, hostChatKey, linkThreadId].filter(Boolean);
+    const candidates = extractQuestionThreadCandidates(q);
     for (const cand of candidates) {
       if (directThreads.has(cand)) return true;
-      const idx = cand.indexOf(":");
-      if (idx > 0 && idx < cand.length - 1 && directThreads.has(cand.slice(idx + 1))) {
-        return true;
-      }
     }
     const qIssueId = typeof q.issue_id === "string" ? q.issue_id.trim() : "";
     if (qIssueId && allowedIssues.has(qIssueId)) {
       return true;
     }
-    if (!hasIssueTreeConstraint) {
+    if (!hasIssueTreeConstraint || isApprovalQuestion(q)) {
       for (const cand of candidates) {
         if (descendantThreads.has(cand)) return true;
       }
@@ -470,6 +606,7 @@ export function filterIssuesByScope(issues, {
   threadId = null,
   chatKey = null,
   environmentId = null,
+  subtaskThreadKeys = [],
 } = {}) {
   if (!Array.isArray(issues) || issues.length === 0) return [];
   const normScope = typeof scope === "string" ? scope.trim().toLowerCase() : "thread";
@@ -487,26 +624,47 @@ export function filterIssuesByScope(issues, {
   }
   // Thread scope (fail closed)
   const directThreads = collectThreadIdentifiers({ threadId, chatKey, environmentId });
+  if (Array.isArray(subtaskThreadKeys) || subtaskThreadKeys instanceof Set) {
+    for (const sub of subtaskThreadKeys) {
+      if (typeof sub === "string" && sub.trim()) {
+        expandThreadCandidate(sub, directThreads);
+      }
+    }
+  }
   const targetProject = typeof projectKey === "string" ? projectKey.trim().toLowerCase() : "";
   if (directThreads.size === 0) return [];
   return issues.filter((issue) => {
     if (!issue || typeof issue !== "object") return false;
-    const candidates = [
+    const rawFields = [
       issue.thread_key,
       issue.thread_id,
       issue.t3_thread_id,
       issue.chat_key,
+      issue.thread_link,
+      issue.lease_thread_link,
+      issue.leaseThreadLink,
+      issue.agentSessionId,
+      issue.agent_session_id,
       issue.host_context?.chat_key,
       issue.host_context?.thread_key,
       issue.host_context?.thread_id,
-    ].filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim());
-    if (candidates.length > 0) {
-      for (const cand of candidates) {
+      issue.host_context?.parent_thread_id,
+      issue.host_context?.parentThreadId,
+    ];
+    const expanded = new Set();
+    for (const val of rawFields) {
+      if (typeof val === "string" && val.trim()) {
+        expandThreadCandidate(val, expanded);
+      }
+    }
+    if (Array.isArray(issue.host_context?.lineage)) {
+      for (const item of issue.host_context.lineage) {
+        if (typeof item === "string" && item.trim()) expandThreadCandidate(item, expanded);
+      }
+    }
+    if (expanded.size > 0) {
+      for (const cand of expanded) {
         if (directThreads.has(cand)) return true;
-        const idx = cand.indexOf(":");
-        if (idx > 0 && idx < cand.length - 1 && directThreads.has(cand.slice(idx + 1))) {
-          return true;
-        }
       }
       return false;
     }
@@ -1302,8 +1460,20 @@ function extractCanonicalThreadIdFromLink(href) {
  * Filter project items strictly to the current thread and its descendant task tree,
  * matching Momento's `scopeItemsToThreadTree`.
  */
-export function scopeItemsToThreadTree(items = [], { threadId = null, chatKey = null, environmentId = null } = {}) {
+export function scopeItemsToThreadTree(items = [], {
+  threadId = null,
+  chatKey = null,
+  environmentId = null,
+  subtaskThreadKeys = [],
+} = {}) {
   const seedThreads = collectThreadIdentifiers({ threadId, chatKey, environmentId });
+  if (Array.isArray(subtaskThreadKeys) || subtaskThreadKeys instanceof Set) {
+    for (const sub of subtaskThreadKeys) {
+      if (typeof sub === "string" && sub.trim()) {
+        expandThreadCandidate(sub, seedThreads);
+      }
+    }
+  }
   if (seedThreads.size === 0) {
     return { items: [], treeIssueIds: [], activeTreeIssueIds: [], treeThreadKeys: [] };
   }
@@ -1330,24 +1500,32 @@ export function scopeItemsToThreadTree(items = [], { threadId = null, chatKey = 
       refs.add(trimmedRef);
     }
     const linkThreadId = extractCanonicalThreadIdFromLink(item.leaseThreadLink);
-    if (linkThreadId) treeThreads.add(linkThreadId);
+    if (linkThreadId) expandThreadCandidate(linkThreadId, treeThreads);
     const safeLink = safeThreadUrl(item.leaseThreadLink);
-    if (safeLink) treeThreads.add(safeLink);
+    if (safeLink) expandThreadCandidate(safeLink, treeThreads);
     if (typeof item.agentSessionId === "string" && item.agentSessionId.trim()) {
-      treeThreads.add(item.agentSessionId.trim());
+      expandThreadCandidate(item.agentSessionId.trim(), treeThreads);
     }
     return true;
   };
 
   for (const item of items) {
     if (!item?.id) continue;
+    const expanded = new Set();
     const linkThreadId = extractCanonicalThreadIdFromLink(item.leaseThreadLink);
+    if (linkThreadId) expandThreadCandidate(linkThreadId, expanded);
     const safeLink = safeThreadUrl(item.leaseThreadLink);
-    const sessionId = typeof item.agentSessionId === "string" ? item.agentSessionId.trim() : null;
-    const directMatch =
-      (linkThreadId !== null && seedThreads.has(linkThreadId))
-      || (safeLink !== null && seedThreads.has(safeLink))
-      || (sessionId !== null && seedThreads.has(sessionId));
+    if (safeLink) expandThreadCandidate(safeLink, expanded);
+    if (typeof item.agentSessionId === "string" && item.agentSessionId.trim()) {
+      expandThreadCandidate(item.agentSessionId.trim(), expanded);
+    }
+    let directMatch = false;
+    for (const cand of expanded) {
+      if (seedThreads.has(cand)) {
+        directMatch = true;
+        break;
+      }
+    }
     if (directMatch) {
       addItem(item);
     }

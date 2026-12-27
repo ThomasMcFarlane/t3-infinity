@@ -15,7 +15,7 @@ export { WIDGET_PROTOCOL };
 
 export const ATTENTION_STORAGE_KEY = "t3code:widget-attention:v1";
 export const ATTENTION_FEEDS_STORAGE_KEY = "t3code:attention-feeds:v1";
-export const ALLOWED_ATTENTION_STATES = Object.freeze(["needs_input", "none"]);
+export const ALLOWED_ATTENTION_STATES = Object.freeze(["needs_input", "needs_approval", "both", "none"]);
 export const ALLOWED_ATTENTION_MODES = Object.freeze(["replace", "patch"]);
 export const MAX_ATTENTION_LABEL_LENGTH = 200;
 export const MAX_ATTENTION_PROJECT_LENGTH = 200;
@@ -93,6 +93,28 @@ export function normaliseAttentionProject(rawProject) {
   if (!trimmed || trimmed.length > MAX_ATTENTION_PROJECT_LENGTH) return null;
   if (UNSAFE_ID_PATTERN.test(trimmed)) return null;
   return trimmed;
+}
+
+function isActiveAttentionState(state) {
+  return state === "needs_input" || state === "needs_approval" || state === "both";
+}
+
+function normalizeStoredAttentionState(state) {
+  if (state === "needs_approval") return "needs_approval";
+  if (state === "both") return "both";
+  return "needs_input";
+}
+
+function mergeAttentionStates(a, b) {
+  const aInput = a === "needs_input" || a === "both";
+  const aApproval = a === "needs_approval" || a === "both";
+  const bInput = b === "needs_input" || b === "both";
+  const bApproval = b === "needs_approval" || b === "both";
+  const hasInput = aInput || bInput;
+  const hasApproval = aApproval || bApproval;
+  if (hasInput && hasApproval) return "both";
+  if (hasApproval) return "needs_approval";
+  return "needs_input";
 }
 
 export function normaliseAttentionCount(rawCount, state) {
@@ -245,13 +267,14 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
     const items = [];
     for (const rawItem of data.items) {
       if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
-      if (!ALLOWED_ATTENTION_STATES.includes(rawItem.state)) continue;
+      const nextState = ALLOWED_ATTENTION_STATES.includes(rawItem.state) ? rawItem.state : null;
+      if (!nextState) continue;
       const target = resolveTarget(rawItem, { defaultChatKey: null, resolveThreadId });
       if (!target) continue;
       items.push({
         ...target,
-        state: rawItem.state,
-        count: normaliseAttentionCount(rawItem.count, rawItem.state),
+        state: nextState,
+        count: normaliseAttentionCount(rawItem.count, nextState),
         label: normaliseAttentionLabel(rawItem.label),
       });
     }
@@ -374,7 +397,7 @@ export function createWidgetAttentionStore({
 
     for (const item of parsed.items) {
       if (!item || typeof item !== "object") continue;
-      if (item.state !== "needs_input") continue;
+      if (!isActiveAttentionState(item.state)) continue;
       const sourceId = normaliseAttentionSourceId(item.sourceId);
       if (!sourceId) continue;
       const target = resolveTarget(item, { resolveThreadId: activeResolver(null) });
@@ -387,6 +410,7 @@ export function createWidgetAttentionStore({
       const persistedAlias = typeof item.rawThreadId === "string" && item.rawThreadId.trim()
         ? item.rawThreadId.trim()
         : null;
+      const storedState = normalizeStoredAttentionState(item.state);
       const entry = Object.freeze({
         sourceId,
         chatKey: target.chatKey,
@@ -394,8 +418,8 @@ export function createWidgetAttentionStore({
         threadId: target.threadId,
         rawThreadId: target.rawThreadId ?? persistedAlias ?? null,
         project: target.project ?? null,
-        state: "needs_input",
-        count: normaliseAttentionCount(item.count, "needs_input"),
+        state: storedState,
+        count: normaliseAttentionCount(item.count, storedState),
         label: normaliseAttentionLabel(item.label),
         updatedAt,
       });
@@ -485,6 +509,7 @@ export function createWidgetAttentionStore({
     const prev = sourceMap.get(tKey);
     const rawThreadId = item.rawThreadId ?? prev?.rawThreadId ?? null;
     const project = item.project ?? prev?.project ?? null;
+    const storedState = normalizeStoredAttentionState(item.state);
     const next = Object.freeze({
       sourceId,
       chatKey: item.chatKey,
@@ -492,10 +517,10 @@ export function createWidgetAttentionStore({
       threadId: item.threadId,
       rawThreadId,
       project,
-      state: "needs_input",
+      state: storedState,
       count: item.count,
       label: item.label,
-      updatedAt: prev && entriesEqual(prev, { ...item, rawThreadId, project, sourceId }) ? prev.updatedAt : now(),
+      updatedAt: prev && entriesEqual(prev, { ...item, state: storedState, rawThreadId, project, sourceId }) ? prev.updatedAt : now(),
     });
 
     if (prev && entriesEqual(prev, next)) return false;
@@ -524,7 +549,7 @@ export function createWidgetAttentionStore({
       const prevMap = entriesBySource.get(sourceId) ?? new Map();
       const nextMap = new Map();
       for (const item of parsed.items) {
-        if (item.state !== "needs_input") continue;
+        if (!isActiveAttentionState(item.state)) continue;
         const tKey = entryTargetKey(item);
         if (!tKey) continue;
         const prev = prevMap.get(tKey);
@@ -532,6 +557,10 @@ export function createWidgetAttentionStore({
         const rawThreadId = item.rawThreadId ?? existingInBatch?.rawThreadId ?? prev?.rawThreadId ?? null;
         const project = item.project ?? existingInBatch?.project ?? null;
         const isProjectOnly = !item.chatKey && !item.threadId;
+        const itemState = normalizeStoredAttentionState(item.state);
+        const mergedState = existingInBatch
+          ? mergeAttentionStates(existingInBatch.state, itemState)
+          : itemState;
         const count = existingInBatch && isProjectOnly
           ? (existingInBatch.count ?? 1) + (item.count ?? 1)
           : item.count;
@@ -543,10 +572,10 @@ export function createWidgetAttentionStore({
           threadId: item.threadId,
           rawThreadId,
           project,
-          state: "needs_input",
+          state: mergedState,
           count,
           label,
-          updatedAt: prev && entriesEqual(prev, { ...item, count, label, rawThreadId, project, sourceId }) ? prev.updatedAt : now(),
+          updatedAt: prev && entriesEqual(prev, { ...item, state: mergedState, count, label, rawThreadId, project, sourceId }) ? prev.updatedAt : now(),
         });
         nextMap.set(tKey, candidate);
       }
