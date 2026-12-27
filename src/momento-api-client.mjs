@@ -2924,6 +2924,7 @@ export function createMomentoApiClient({
     threadId = null,
     environmentId = null,
     limit = 100,
+    onEarlyError = null,
   } = {}, signal) {
     // Momento's `thread_key` filter is exact match and stores bare `threadId`
     // as well as `host_context.chat_key` (`<env>:<threadId>`). Match Momento's
@@ -2939,7 +2940,15 @@ export function createMomentoApiClient({
 
     const queryTargets = [...threadKeys, null];
     const results = await Promise.allSettled(
-      queryTargets.map((key) => listQuestions({ status, project, threadKey: key, limit }, signal)),
+      queryTargets.map((key) => {
+        const p = listQuestions({ status, project, threadKey: key, limit }, signal);
+        if (typeof onEarlyError === "function") {
+          p.then(undefined, (err) => {
+            if (err && err?.name !== "AbortError") onEarlyError(err);
+          });
+        }
+        return p;
+      }),
     );
     const seen = new Set();
     const merged = [];
@@ -3318,6 +3327,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     environmentId = null,
     subtaskThreadKeys = [],
     orchestratorThreadLink = null,
+    onEarlyError = null,
   } = {}, signal = undefined) {
     const normScope = typeof scope === "string" ? scope.trim().toLowerCase() : "thread";
     const discoveredIcons = {};
@@ -3358,6 +3368,9 @@ function validateMarkdownReviewPayloadSize(answersMap) {
           return buildFeedItems(status?.issues, undefined, status?.workers, status?.project ?? proj.key);
         } catch (err) {
           errors.push(err);
+          if (typeof onEarlyError === "function" && err && err?.name !== "AbortError") {
+            onEarlyError(err);
+          }
           return [];
         }
       });

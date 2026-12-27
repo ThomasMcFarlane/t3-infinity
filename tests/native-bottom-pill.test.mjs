@@ -13455,6 +13455,8 @@ test("mo-rr0n3q R1-1: feed auth failure (401/403/auth_backoff) is never masked b
       "Feed HTTP 403",
     );
     // Also verify feed auth_backoff with questions 200 surfaces immediately.
+    // Wait for any re-render-triggered fetch from non-memoized makeStatefulReact to settle first.
+    await new Promise((r) => setTimeout(r, 20));
     const errBackoff = new Error("auth_backoff");
     errBackoff.code = "auth_backoff";
     feedErr = errBackoff;
@@ -13534,14 +13536,28 @@ test("mo-rr0n3q R1-2: overlapping refresh race where older 503 finishes before s
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(calls, 1);
 
-  // Start older 503 refresh, then immediately start newer slow 403 refresh.
+  // Start older 503 refresh, then verify R5-1 coalescing prevents a competing SSE refresh
+  // from superseding it while in-flight.
   onRefresh();
   onRefresh();
-  assert.equal(calls, 3);
+  assert.equal(calls, 2, "R5-1: back-to-back SSE onRefresh calls must coalesce while a refresh is in-flight");
+
+  // Wait for the older 503 refresh to settle and enter silent retry grace, then trigger a
+  // superseding manual Retry that returns a slow 403.
+  await new Promise((r) => setTimeout(r, 30));
+  const retryTree = renderPill();
+  const retryBtn = findOne(retryTree, (n) => n.props?.["data-t3-pill-retry"] === "true");
+  if (retryBtn) {
+    void retryBtn.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  } else {
+    // Still inside silent grace window — wait until the 3rd request fires on retry timer.
+    await new Promise((r) => setTimeout(r, 550));
+  }
+  assert.equal(calls, 3, "slow 403 refresh must start after coalesced 503 settles");
 
   // Wait past the 500ms silent retry window so any leaked retry from call 2 would have fired.
   await new Promise((r) => setTimeout(r, 600));
-  assert.equal(calls, 3, "older 503 must be ignored and must not spawn a 3rd retry refresh");
+  assert.equal(calls, 3, "older 503 must be ignored and must not spawn a 4th retry refresh");
 
   // Complete the newer 403 refresh.
   resolveSlow403();
@@ -13953,6 +13969,8 @@ test("mo-ajjo9e R1-2: incoming SSE event does NOT clear active 403/503 loadError
     );
 
     // Only a succeeding data refresh clears loadError.
+    // Wait for any re-render-triggered fetch from non-memoized makeStatefulReact to settle first.
+    await new Promise((r) => setTimeout(r, 20));
     shouldFail = false;
     onRefresh();
     await new Promise((r) => setTimeout(r, 20));
@@ -15775,4 +15793,409 @@ test("mo-ajjo9e R4-3: fixed workspaceRoot with changed workspacePath clears Alph
     "Alpha's cached items must NOT reappear while beta requests fail",
   );
   host.cleanup();
+});
+
+test("mo-ajjo9e R5-1: SSE events every 300ms with 650ms HTTP responses do not suppress 403 or 503 warnings", async () => {
+  const createFakeClock = () => {
+    let fakeNow = 3_000_000;
+    let nextTimerId = 1;
+    const timers = new Map();
+    const realNow = Date.now;
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    Date.now = () => fakeNow;
+    globalThis.setTimeout = (fn, ms = 0) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, runAt: fakeNow + Math.max(0, Number(ms) || 0) });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      timers.delete(id);
+    };
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    };
+    const advanceBy = async (deltaMs) => {
+      const target = fakeNow + deltaMs;
+      while (true) {
+        let bestId = null;
+        let bestRunAt = Infinity;
+        for (const [id, entry] of timers.entries()) {
+          if (entry.runAt <= target && entry.runAt < bestRunAt) {
+            bestId = id;
+            bestRunAt = entry.runAt;
+          }
+        }
+        if (bestId === null) break;
+        const entry = timers.get(bestId);
+        timers.delete(bestId);
+        fakeNow = entry.runAt;
+        entry.fn();
+        await flushMicrotasks();
+      }
+      fakeNow = target;
+      await flushMicrotasks();
+    };
+    return {
+      now: () => fakeNow,
+      advanceBy,
+      flushMicrotasks,
+      restore() {
+        Date.now = realNow;
+        globalThis.setTimeout = realSetTimeout;
+        globalThis.clearTimeout = realClearTimeout;
+      },
+    };
+  };
+
+  for (const status of [403, 503]) {
+    const clock = createFakeClock();
+    try {
+      const host = makeStatefulReact();
+      const cbSlots = [];
+      let cbIdx = 0;
+      const origReset = host.reset;
+      host.reset = () => {
+        cbIdx = 0;
+        origReset();
+      };
+      host.React.useCallback = (fn, deps) => {
+        const i = cbIdx++;
+        const prev = cbSlots[i];
+        if (prev && Array.isArray(deps) && Array.isArray(prev.deps)
+          && deps.length === prev.deps.length
+          && deps.every((d, j) => Object.is(d, prev.deps[j]))) {
+          return prev.fn;
+        }
+        cbSlots[i] = { fn, deps };
+        return fn;
+      };
+      let onRefresh;
+      let onEvent;
+      let callCount = 0;
+
+      const client = {
+        resetAuthBackoff() {},
+        listQuestions() {
+          callCount += 1;
+          return new Promise((_resolve, reject) => {
+            setTimeout(() => {
+              const err = new Error(`HTTP ${status}`);
+              err.status = status;
+              reject(err);
+            }, 650);
+          });
+        },
+        listIssues() {
+          return new Promise((resolve) => {
+            setTimeout(() => resolve([]), 650);
+          });
+        },
+        startLiveUpdates(opts) {
+          onRefresh = opts.onRefresh;
+          onEvent = opts.onEvent;
+          return () => {};
+        },
+      };
+
+      const fixedRandom = () => 0;
+      const renderPill = () => {
+        host.reset();
+        const t = NativeBottomPill({
+          React: host.React,
+          jsx,
+          momentoOrigin: "https://momento.dynacom.dev",
+          apiClient: client,
+          hostApprovalsStore: null,
+          context: { chatKey: `hq0:t-r5-1-${status}`, threadId: `t-r5-1-${status}`, environmentId: "hq0", scope: "thread" },
+          silentRetryRandom: fixedRandom,
+        });
+        host.flush();
+        return t;
+      };
+
+      const startMs = clock.now();
+      renderPill();
+      await clock.flushMicrotasks();
+
+      let surfacedAtMs = null;
+      // Fire SSE events every 300ms for up to 15s (HTTP takes 650ms each).
+      for (let t = 300; t <= 15_000; t += 300) {
+        await clock.advanceBy(300);
+        if (findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true")) {
+          surfacedAtMs = clock.now() - startMs;
+          break;
+        }
+        onRefresh?.();
+        onEvent?.({ kind: "question.created", question_id: `sse-${t}` }, `e-${t}`, "question.created");
+        await clock.flushMicrotasks();
+        if (findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true")) {
+          surfacedAtMs = clock.now() - startMs;
+          break;
+        }
+      }
+
+      assert.ok(surfacedAtMs !== null, `HTTP ${status} warning must surface even with 300ms SSE bursts and 650ms HTTP`);
+      if (status === 403) {
+        assert.ok(
+          surfacedAtMs <= 1000,
+          `HTTP 403 must surface immediately on first settlement (~650ms), got ${surfacedAtMs}ms (calls=${callCount})`,
+        );
+        assert.equal(callCount, 1, "HTTP 403 must not be superseded by competing SSE refreshes before settling");
+      } else {
+        assert.ok(
+          surfacedAtMs >= 8000 && surfacedAtMs <= 10_000,
+          `HTTP 503 must surface within 8-10s grace window, got ${surfacedAtMs}ms (calls=${callCount})`,
+        );
+      }
+      host.cleanup();
+    } finally {
+      clock.restore();
+    }
+  }
+});
+
+test("mo-ajjo9e R5-2: slow 12s sibling requests do not delay 503 grace ceiling or inbox 401/403 auth errors", async () => {
+  const createFakeClock = () => {
+    let fakeNow = 4_000_000;
+    let nextTimerId = 1;
+    const timers = new Map();
+    const realNow = Date.now;
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    Date.now = () => fakeNow;
+    globalThis.setTimeout = (fn, ms = 0) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, runAt: fakeNow + Math.max(0, Number(ms) || 0) });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      timers.delete(id);
+    };
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 60; i += 1) await Promise.resolve();
+    };
+    const advanceBy = async (deltaMs) => {
+      const target = fakeNow + deltaMs;
+      while (true) {
+        let bestId = null;
+        let bestRunAt = Infinity;
+        for (const [id, entry] of timers.entries()) {
+          if (entry.runAt <= target && entry.runAt < bestRunAt) {
+            bestId = id;
+            bestRunAt = entry.runAt;
+          }
+        }
+        if (bestId === null) break;
+        const entry = timers.get(bestId);
+        timers.delete(bestId);
+        fakeNow = entry.runAt;
+        entry.fn();
+        await flushMicrotasks();
+      }
+      fakeNow = target;
+      await flushMicrotasks();
+    };
+    return {
+      now: () => fakeNow,
+      advanceBy,
+      flushMicrotasks,
+      restore() {
+        Date.now = realNow;
+        globalThis.setTimeout = realSetTimeout;
+        globalThis.clearTimeout = realClearTimeout;
+      },
+    };
+  };
+
+  // Case A: listQuestions returns immediate 503 while loadPinnedFeedData takes 12s.
+  {
+    const clock = createFakeClock();
+    try {
+      const host = makeStatefulReact();
+      const cbSlots = [];
+      let cbIdx = 0;
+      const origReset = host.reset;
+      host.reset = () => {
+        cbIdx = 0;
+        origReset();
+      };
+      host.React.useCallback = (fn, deps) => {
+        const i = cbIdx++;
+        const prev = cbSlots[i];
+        if (prev && Array.isArray(deps) && Array.isArray(prev.deps)
+          && deps.length === prev.deps.length
+          && deps.every((d, j) => Object.is(d, prev.deps[j]))) {
+          return prev.fn;
+        }
+        cbSlots[i] = { fn, deps };
+        return fn;
+      };
+      const client = {
+        resetAuthBackoff() {},
+        listQuestions() {
+          const err = new Error("HTTP 503");
+          err.status = 503;
+          return Promise.reject(err);
+        },
+        loadPinnedFeedData() {
+          return new Promise((resolve) => {
+            setTimeout(() => resolve({
+              project: null,
+              projectThreadLink: null,
+              allItems: [],
+              scopedItems: [],
+              runningTasks: [],
+              activeTasks: [],
+              waitingTasks: [],
+              projectIconUrls: {},
+              treeIssueIds: [],
+              activeTreeIssueIds: [],
+              treeThreadKeys: [],
+              hasCompleteCounts: false,
+            }), 12_000);
+          });
+        },
+        startLiveUpdates() {
+          return () => {};
+        },
+      };
+
+      const fixedRandom = () => 0;
+      const renderPill = () => {
+        host.reset();
+        const t = NativeBottomPill({
+          React: host.React,
+          jsx,
+          momentoOrigin: "https://momento.dynacom.dev",
+          apiClient: client,
+          hostApprovalsStore: null,
+          context: { chatKey: "hq0:t-r5-2a", threadId: "t-r5-2a", environmentId: "hq0", scope: "thread" },
+          silentRetryRandom: fixedRandom,
+        });
+        host.flush();
+        return t;
+      };
+
+      const startMs = clock.now();
+      renderPill();
+      await clock.flushMicrotasks();
+      assert.equal(
+        findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+        null,
+        "immediate 503 must stay silent inside grace window",
+      );
+
+      let surfacedAtMs = null;
+      for (let t = 500; t <= 12_000; t += 500) {
+        await clock.advanceBy(500);
+        if (findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true")) {
+          surfacedAtMs = clock.now() - startMs;
+          break;
+        }
+      }
+      assert.ok(surfacedAtMs !== null, "503 warning must surface before 12s sibling completes");
+      assert.ok(
+        surfacedAtMs >= 8000 && surfacedAtMs <= 10_000,
+        `503 warning must surface within 8-10s grace ceiling (not 12s), got ${surfacedAtMs}ms`,
+      );
+      host.cleanup();
+    } finally {
+      clock.restore();
+    }
+  }
+
+  // Case B: Inbox multi-project where project A returns immediate 401/403 while project B takes 12s.
+  for (const authStatus of [401, 403]) {
+    const clock = createFakeClock();
+    try {
+      const host = makeStatefulReact();
+      const cbSlots = [];
+      let cbIdx = 0;
+      const origReset = host.reset;
+      host.reset = () => {
+        cbIdx = 0;
+        origReset();
+      };
+      host.React.useCallback = (fn, deps) => {
+        const i = cbIdx++;
+        const prev = cbSlots[i];
+        if (prev && Array.isArray(deps) && Array.isArray(prev.deps)
+          && deps.length === prev.deps.length
+          && deps.every((d, j) => Object.is(d, prev.deps[j]))) {
+          return prev.fn;
+        }
+        cbSlots[i] = { fn, deps };
+        return fn;
+      };
+      const apiClient = createMomentoApiClient({
+        origin: "https://momento.dynacom.dev",
+        tokenExchangeImpl: async () => ({
+          token: "tok-test",
+          expiresAt: clock.now() + 60_000,
+        }),
+        fetchImpl: async (url) => {
+          const parsed = new URL(url);
+          if (parsed.pathname === "/api/v1/projects") {
+            return new Response(JSON.stringify({
+              items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+            }), { status: 200, headers: { "content-type": "application/json" } });
+          }
+          if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
+            return new Response(JSON.stringify({ error: `HTTP ${authStatus}` }), {
+              status: authStatus,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (parsed.pathname === "/api/v1/projects/proj-b/orchestrator-status") {
+            return new Promise((resolve) => {
+              setTimeout(() => {
+                resolve(new Response(JSON.stringify({
+                  project: "proj-b",
+                  issues: [],
+                  workers: [],
+                }), { status: 200, headers: { "content-type": "application/json" } }));
+              }, 12_000);
+            });
+          }
+          return new Response(JSON.stringify({ items: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      });
+      const wrappedClient = {
+        ...apiClient,
+        startLiveUpdates() {
+          return () => {};
+        },
+      };
+
+      const renderPill = () => {
+        host.reset();
+        const t = NativeBottomPill({
+          React: host.React,
+          jsx,
+          momentoOrigin: "https://momento.dynacom.dev",
+          apiClient: wrappedClient,
+          hostApprovalsStore: null,
+          context: { scope: "inbox" },
+        });
+        host.flush();
+        return t;
+      };
+
+      const startMs = clock.now();
+      renderPill();
+      await clock.flushMicrotasks();
+      assert.equal(clock.now(), startMs, `Inbox HTTP ${authStatus} check must stay at t=0ms`);
+      assert.ok(
+        findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+        `Inbox HTTP ${authStatus} from project A must surface immediately without waiting 12s for project B`,
+      );
+      host.cleanup();
+    } finally {
+      clock.restore();
+    }
+  }
 });

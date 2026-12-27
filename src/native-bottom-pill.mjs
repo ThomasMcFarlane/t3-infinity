@@ -5295,6 +5295,7 @@ export function NativeBottomPill({
   const outageSurfacedRef = useRef(false);
   const lastTransientErrorMsgRef = useRef(null);
   const refreshInFlightRef = useRef(false);
+  const refreshInFlightScopeKeyRef = useRef(null);
   const pendingSseRefreshRef = useRef(false);
   const isMountedRef = useRef(true);
   const hasMomentoItemsRef = useRef(false);
@@ -5440,6 +5441,7 @@ export function NativeBottomPill({
       outageSurfacedRef.current = false;
       lastTransientErrorMsgRef.current = null;
       refreshInFlightRef.current = false;
+      refreshInFlightScopeKeyRef.current = null;
       pendingSseRefreshRef.current = false;
       cachedMomentoScopeKeyRef.current = null;
       hasCachedMomentoItemsForScopeRef.current = false;
@@ -5479,6 +5481,7 @@ export function NativeBottomPill({
       outageSurfacedRef.current = false;
       lastTransientErrorMsgRef.current = null;
       refreshInFlightRef.current = false;
+      refreshInFlightScopeKeyRef.current = null;
       pendingSseRefreshRef.current = false;
       rawQuestionsRef.current = EMPTY_LIST;
       setRawQuestions(EMPTY_LIST);
@@ -5724,6 +5727,7 @@ export function NativeBottomPill({
     const requestStartedAtMs = Date.now();
     const seq = ++refreshSeqRef.current;
     refreshInFlightRef.current = true;
+    refreshInFlightScopeKeyRef.current = refreshScopeKey;
     const refreshDraftSeq = draftMutationSeqRef.current;
     const opChatKey = chatKey;
     const opScopeKey = refreshScopeKey;
@@ -5733,6 +5737,109 @@ export function NativeBottomPill({
       ? (chatKey || (environmentId && threadId ? `${environmentId}:${threadId}` : threadId) || null)
       : null;
 
+    const retryDelays = Array.isArray(silentRetryDelays)
+      ? silentRetryDelays
+      : REFRESH_SILENT_RETRY_DELAYS_MS;
+    const isDefaultDelays = retryDelays === REFRESH_SILENT_RETRY_DELAYS_MS;
+    const configuredDelaySum = retryDelays.reduce(
+      (sum, d) => sum + (Number.isFinite(d) && d > 0 ? d : 0),
+      0,
+    );
+    const maxTotalJitter = Number.isFinite(silentRetryJitterMs) && silentRetryJitterMs > 0
+      ? silentRetryJitterMs * retryDelays.length
+      : 0;
+    const minGraceMs = isDefaultDelays ? REFRESH_SILENT_RETRY_MIN_GRACE_MS : configuredDelaySum;
+    const maxGraceMs = isDefaultDelays
+      ? REFRESH_SILENT_RETRY_HARD_CEILING_MS
+      : configuredDelaySum + maxTotalJitter;
+
+    const scheduleOutageDeadline = (startMs, fallbackMsg) => {
+      if (outageDeadlineTimerRef.current !== null || typeof setTimeout !== "function") return;
+      const elapsed = Math.max(0, Date.now() - startMs);
+      const remaining = Math.max(0, maxGraceMs - elapsed);
+      const surfaceNow = () => {
+        cancelOutageDeadlineTimer();
+        if (
+          !isMountedRef.current
+          || signal?.aborted
+          || activeChatKeyRef.current !== opChatKey
+          || activeScopeKeyRef.current !== opScopeKey
+          || outageStartMsRef.current === null
+        ) {
+          return;
+        }
+        cancelRefreshRetryTimer();
+        refreshRetryAttemptRef.current = 0;
+        outageStartMsRef.current = null;
+        outageSurfacedRef.current = true;
+        const surfacedMsg = lastTransientErrorMsgRef.current || fallbackMsg;
+        lastTransientErrorMsgRef.current = null;
+        pendingSseRefreshRef.current = false;
+        setLoadError(surfacedMsg);
+      };
+      if (remaining <= 0) {
+        surfaceNow();
+        return;
+      }
+      const onDeadlineAbort = () => {
+        cancelOutageDeadlineTimer();
+      };
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onDeadlineAbort, { once: true });
+        outageDeadlineAbortCleanupRef.current = () => {
+          signal.removeEventListener?.("abort", onDeadlineAbort);
+        };
+      }
+      outageDeadlineTimerRef.current = setTimeout(surfaceNow, remaining);
+    };
+
+    let earlySettledFatal = false;
+    const handleEarlySubError = (err) => {
+      if (
+        !err
+        || err?.name === "AbortError"
+        || earlySettledFatal
+        || signal?.aborted
+        || !isMountedRef.current
+        || activeChatKeyRef.current !== opChatKey
+        || activeScopeKeyRef.current !== opScopeKey
+        || seq !== refreshSeqRef.current
+      ) {
+        return;
+      }
+      const msg = err instanceof Error && err.message
+        ? err.message
+        : "Unable to load Momento updates.";
+      if (isMomentoAuthError(err) || !isTransientMomentoSyncError(err)) {
+        earlySettledFatal = true;
+        resetOutageGraceState();
+        setLoadError(msg);
+        return;
+      }
+      if (opts?.skipSilentRetry || outageSurfacedRef.current) {
+        return;
+      }
+      if (!lastTransientErrorMsgRef.current) {
+        lastTransientErrorMsgRef.current = msg;
+      }
+      const nowMs = Date.now();
+      if (outageStartMsRef.current === null) {
+        outageStartMsRef.current = Math.min(requestStartedAtMs, nowMs);
+      }
+      if (isDefaultDelays) {
+        scheduleOutageDeadline(outageStartMsRef.current, msg);
+      }
+    };
+
+    const observeEarlyError = (promise) => {
+      if (promise && typeof promise.then === "function") {
+        promise.then(undefined, (err) => {
+          handleEarlySubError(err);
+        });
+      }
+      return promise;
+    };
+
     const subtaskThreadKeys = hostDescendantThreadKeys;
     const hasThreadContext = Boolean(chatKey || threadId || subtaskThreadKeys.length > 0);
     // When project/automatic scope has thread context, omit the server-side `project`
@@ -5741,29 +5848,34 @@ export function NativeBottomPill({
     const questionsQueryProject = scope === "project" && !hasThreadContext ? queryProject : null;
 
     const usePinnedFeed = typeof client.loadPinnedFeedData === "function";
-    const feedPromise = usePinnedFeed
-      ? client.loadPinnedFeedData({
-        scope,
-        projectKey,
-        projectName: context.projectName ?? null,
-        workspacePath: context.workspacePath ?? null,
-        chatKey,
-        threadId,
-        environmentId,
-        subtaskThreadKeys,
-        orchestratorThreadLink: context.orchestratorThreadLink ?? null,
-      }, signal)
-      : (typeof client.listActiveAndWaitingIssues === "function"
-        ? client.listActiveAndWaitingIssues({ project: issueProject }, signal)
-        : (typeof client.listIssues === "function"
-          ? client.listIssues({ project: issueProject }, signal)
-          : Promise.resolve(EMPTY_LIST)));
+    const feedPromise = observeEarlyError(
+      usePinnedFeed
+        ? client.loadPinnedFeedData({
+          scope,
+          projectKey,
+          projectName: context.projectName ?? null,
+          workspacePath: context.workspacePath ?? null,
+          chatKey,
+          threadId,
+          environmentId,
+          subtaskThreadKeys,
+          orchestratorThreadLink: context.orchestratorThreadLink ?? null,
+          onEarlyError: handleEarlySubError,
+        }, signal)
+        : (typeof client.listActiveAndWaitingIssues === "function"
+          ? client.listActiveAndWaitingIssues({ project: issueProject }, signal)
+          : (typeof client.listIssues === "function"
+            ? client.listIssues({ project: issueProject }, signal)
+            : Promise.resolve(EMPTY_LIST))),
+    );
 
-    const questionsPromise = scope === "thread" && typeof client.listQuestionsForThread === "function"
-      ? client.listQuestionsForThread({ status: "open", project: null, chatKey, threadId, environmentId }, signal)
-      : (typeof client.listQuestions === "function"
-        ? client.listQuestions({ status: "open", project: questionsQueryProject, threadKey: queryThreadKey }, signal)
-        : Promise.resolve(EMPTY_LIST));
+    const questionsPromise = observeEarlyError(
+      scope === "thread" && typeof client.listQuestionsForThread === "function"
+        ? client.listQuestionsForThread({ status: "open", project: null, chatKey, threadId, environmentId, onEarlyError: handleEarlySubError }, signal)
+        : (typeof client.listQuestions === "function"
+          ? client.listQuestions({ status: "open", project: questionsQueryProject, threadKey: queryThreadKey }, signal)
+          : Promise.resolve(EMPTY_LIST)),
+    );
 
     let qResult;
     let iResult;
@@ -5772,12 +5884,16 @@ export function NativeBottomPill({
     } finally {
       if (seq === refreshSeqRef.current) {
         refreshInFlightRef.current = false;
+        refreshInFlightScopeKeyRef.current = null;
       }
     }
     if (signal?.aborted) {
       if (seq === refreshSeqRef.current) {
         resetOutageGraceState();
       }
+      return;
+    }
+    if (earlySettledFatal) {
       return;
     }
     if (
@@ -5955,21 +6071,6 @@ export function NativeBottomPill({
         : "Unable to load Momento updates.";
       const allErrorsTransient = (!qErr || isTransientMomentoSyncError(qErr))
         && (!iErr || isTransientMomentoSyncError(iErr));
-      const retryDelays = Array.isArray(silentRetryDelays)
-        ? silentRetryDelays
-        : REFRESH_SILENT_RETRY_DELAYS_MS;
-      const isDefaultDelays = retryDelays === REFRESH_SILENT_RETRY_DELAYS_MS;
-      const configuredDelaySum = retryDelays.reduce(
-        (sum, d) => sum + (Number.isFinite(d) && d > 0 ? d : 0),
-        0,
-      );
-      const maxTotalJitter = Number.isFinite(silentRetryJitterMs) && silentRetryJitterMs > 0
-        ? silentRetryJitterMs * retryDelays.length
-        : 0;
-      const minGraceMs = isDefaultDelays ? REFRESH_SILENT_RETRY_MIN_GRACE_MS : configuredDelaySum;
-      const maxGraceMs = isDefaultDelays
-        ? REFRESH_SILENT_RETRY_HARD_CEILING_MS
-        : configuredDelaySum + maxTotalJitter;
       const nowMsForRetry = Date.now();
       const canSilentRetry = !opts?.skipSilentRetry
         && !outageSurfacedRef.current
@@ -5990,36 +6091,8 @@ export function NativeBottomPill({
         const attemptsExhausted = retryAttempt >= retryDelays.length;
         const shouldContinueRetrying = elapsedMs < maxGraceMs && (!attemptsExhausted || elapsedMs < minGraceMs);
         if (shouldContinueRetrying && remainingGraceMs > 0) {
-          if (isDefaultDelays && outageDeadlineTimerRef.current === null && typeof setTimeout === "function") {
-            const onDeadlineAbort = () => {
-              cancelOutageDeadlineTimer();
-            };
-            if (signal && typeof signal.addEventListener === "function") {
-              signal.addEventListener("abort", onDeadlineAbort, { once: true });
-              outageDeadlineAbortCleanupRef.current = () => {
-                signal.removeEventListener?.("abort", onDeadlineAbort);
-              };
-            }
-            outageDeadlineTimerRef.current = setTimeout(() => {
-              cancelOutageDeadlineTimer();
-              if (
-                !isMountedRef.current
-                || signal?.aborted
-                || activeChatKeyRef.current !== opChatKey
-                || activeScopeKeyRef.current !== opScopeKey
-                || outageStartMsRef.current === null
-              ) {
-                return;
-              }
-              cancelRefreshRetryTimer();
-              refreshRetryAttemptRef.current = 0;
-              outageStartMsRef.current = null;
-              outageSurfacedRef.current = true;
-              const surfacedMsg = lastTransientErrorMsgRef.current || msg;
-              lastTransientErrorMsgRef.current = null;
-              pendingSseRefreshRef.current = false;
-              setLoadError(surfacedMsg);
-            }, remainingGraceMs);
+          if (isDefaultDelays) {
+            scheduleOutageDeadline(outageStartMsRef.current, msg);
           }
           const baseDelayMs = attemptsExhausted
             ? Math.max(0, minGraceMs - elapsedMs)
@@ -6081,6 +6154,12 @@ export function NativeBottomPill({
       || outageStartMsRef.current !== null
       || outageDeadlineTimerRef.current !== null
     ) {
+      return;
+    }
+    // Coalesce live refreshes while a refresh for the same scope is already in-flight
+    // so frequent SSE events cannot supersede an in-flight response before it settles.
+    if (refreshInFlightRef.current && refreshInFlightScopeKeyRef.current === activeScopeKeyRef.current) {
+      pendingSseRefreshRef.current = true;
       return;
     }
     void refreshData(signal);
