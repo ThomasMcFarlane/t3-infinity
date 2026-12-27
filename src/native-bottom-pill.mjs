@@ -4020,8 +4020,8 @@ function parseV2ThreadLinkIdentity(href) {
   if (typeof href !== "string" || !href.trim()) return null;
   const trimmed = href.trim();
   const isV2 = /^t3-thread:\/\/v2\/[^/?#]+\/[^/?#]+/i.test(trimmed)
-    || /^https?:\/\/[^/?#]+\/v2\/[^/?#]+\/[^/?#]+/i.test(trimmed)
-    || /^\/v2\/[^/?#]+\/[^/?#]+/i.test(trimmed);
+    || /^https?:\/\/[^/?#]+\/(?:threads\/)?v2\/[^/?#]+\/[^/?#]+/i.test(trimmed)
+    || /^\/(?:threads\/)?v2\/[^/?#]+\/[^/?#]+/i.test(trimmed);
   if (!isV2) return null;
   const identity = parseThreadRefIdentity(trimmed);
   return identity?.threadId ? identity : null;
@@ -4191,7 +4191,8 @@ export function resolveApprovalMetadata(question, context = {}) {
       .find((v) => typeof v === "string" && v.trim())
       ?.trim() ?? null;
   const safeThreadHref = sanitizeApprovalLinkUrl(rawThreadLink);
-  if (!rawThreadId && safeThreadHref) {
+  const rawThreadIdFromHref = !rawThreadId && safeThreadHref;
+  if (rawThreadIdFromHref) {
     const hrefIdentity = parseV2ThreadLinkIdentity(safeThreadHref);
     if (hrefIdentity?.threadId) {
       rawThreadId = hrefIdentity.envId
@@ -4199,7 +4200,9 @@ export function resolveApprovalMetadata(question, context = {}) {
         : hrefIdentity.threadId;
     }
   }
-  const approvalExplicitEnvId = extractApprovalEnvId(question, { primaryThreadId: rawThreadId });
+  const approvalExplicitEnvId = extractApprovalEnvId(question, {
+    primaryThreadId: rawThreadIdFromHref ? null : rawThreadId,
+  });
 
   const payloadThreadTitle =
     [subject?.thread_title, approval?.thread_title, question.thread_title]
@@ -4965,13 +4968,15 @@ function formatShortProject(projectKey) {
 
 function resolveQuestionThreadTarget(question) {
   if (!question || typeof question !== "object") return null;
+  const approval = question.approval && typeof question.approval === "object" ? question.approval : null;
+  const subject = approval?.subject && typeof approval.subject === "object" ? approval.subject : null;
   const hostChatKey = extractHostChatKey(question);
   const threadKey = typeof question.thread_key === "string" && question.thread_key.trim()
     ? question.thread_key.trim()
     : null;
-  const href = typeof question.thread_link === "string" && question.thread_link.trim()
-    ? question.thread_link.trim()
-    : null;
+  const href = [subject?.thread_link, approval?.thread_link, question.thread_link]
+    .find((v) => typeof v === "string" && v.trim())
+    ?.trim() ?? null;
   if (!hostChatKey && !threadKey && !href) return null;
   const approvalEnvId = extractApprovalEnvId(question, { primaryThreadId: hostChatKey ?? threadKey });
   const parsedHost = hostChatKey ? parseThreadRefIdentity(hostChatKey) : null;
@@ -4996,9 +5001,19 @@ function resolveQuestionThreadTarget(question) {
   };
 }
 
-function resolveQuestionThreadLabel(question, threadTitles = {}) {
+function resolveQuestionThreadLabel(question, threadTitles = {}, context = null) {
+  const approval = question?.approval && typeof question.approval === "object" ? question.approval : null;
+  const subject = approval?.subject && typeof approval.subject === "object" ? approval.subject : null;
   const hostChatKey = extractHostChatKey(question);
   const threadKey = typeof question?.thread_key === "string" ? question.thread_key.trim() : "";
+  const rawThreadLink = [subject?.thread_link, approval?.thread_link, question?.thread_link]
+    .find((v) => typeof v === "string" && v.trim())
+    ?.trim() ?? null;
+  const safeThreadHref = rawThreadLink ? sanitizeApprovalLinkUrl(rawThreadLink) : null;
+  const hrefIdentity = safeThreadHref ? parseV2ThreadLinkIdentity(safeThreadHref) : null;
+  const linkThreadKey = hrefIdentity?.threadId
+    ? (hrefIdentity.envId ? `${hrefIdentity.envId}:${hrefIdentity.threadId}` : hrefIdentity.threadId)
+    : null;
   const hostEnvId = extractApprovalEnvId(question, { primaryThreadId: hostChatKey });
   const hostChatKeyEnvId = parseThreadRefIdentity(hostChatKey)?.envId ?? null;
   const allowHostChatKeyLookup = Boolean(hostChatKey) && (!hostEnvId || hostChatKeyEnvId === hostEnvId);
@@ -5024,8 +5039,19 @@ function resolveQuestionThreadLabel(question, threadTitles = {}) {
       return scopedKeyTitle.trim();
     }
   }
-  if (typeof question?.thread_title === "string" && question.thread_title.trim() && !isOpaqueThreadId(question.thread_title)) {
-    return question.thread_title.trim();
+  const allowLinkLookup = Boolean(linkThreadKey)
+    && (!hostEnvId || !hrefIdentity?.envId || hrefIdentity.envId === hostEnvId);
+  if (allowLinkLookup) {
+    const linkTitle = lookupThreadTitleInMap(linkThreadKey, threadTitles, context, { envId: hostEnvId });
+    if (linkTitle) {
+      return linkTitle;
+    }
+  }
+  const payloadThreadTitle = [subject?.thread_title, approval?.thread_title, question?.thread_title]
+    .find((v) => typeof v === "string" && v.trim() && !isOpaqueThreadId(v))
+    ?.trim() ?? null;
+  if (payloadThreadTitle) {
+    return payloadThreadTitle;
   }
   if (typeof question?.asked_by === "string" && question.asked_by.trim() && !isOpaqueThreadId(question.asked_by)) {
     return question.asked_by.trim();
@@ -10763,7 +10789,7 @@ export function NativeBottomPill({
           const qResolvedMeta = resolveApprovalMetadata(q, context);
           const qProject = qResolvedMeta.project?.projectKey ?? qResolvedMeta.project?.projectName ?? null;
           const qProjectName = qResolvedMeta.project?.projectName ?? null;
-          const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles);
+          const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles, context);
           const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : "Approval";
           const expiryRaw = getApprovalExpiryValue(q);
           const expiry = (q.approval || (expiryRaw !== null && expiryRaw !== undefined && expiryRaw !== ""))
@@ -11168,7 +11194,7 @@ export function NativeBottomPill({
                   : EMPTY_LIST;
                 const qProject = resolvedMeta.project?.projectKey ?? resolvedMeta.project?.projectName ?? null;
                 const qProjectName = resolvedMeta.project?.projectName ?? null;
-                const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles);
+                const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles, context);
                 const qThreadTarget = resolveQuestionThreadTarget(q);
                 const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, q.id);
                 const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : "Approval";

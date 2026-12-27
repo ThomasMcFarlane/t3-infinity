@@ -18353,3 +18353,192 @@ test("mo-xhe8u7 R9: literal %3A delegated ID never picks wrong env title regardl
   assert.equal(linkOnlyMeta.lineage[0].label, "Parent From Link");
   assert.equal(linkOnlyMeta.lineage[0].target?.chatKey, "hq0:thr-link-parent");
 });
+
+test("mo-xhe8u7 R10: link-only v2 approvals resolve target title in list header, detail header, and Thread row, including /threads/v2/<env>/<id>", () => {
+  const cases = [
+    {
+      name: "t3-thread://v2",
+      id: "moq-r10-t3-v2",
+      threadLink: "t3-thread://v2/hq0/thr-r10-t3",
+      expectedChatKey: "hq0:thr-r10-t3",
+      expectedEnv: "hq0",
+      expectedThreadId: "thr-r10-t3",
+      expectedTitle: "Target T3 V2 Thread",
+      askedBy: "broker-bot-t3",
+    },
+    {
+      name: "relative /v2",
+      id: "moq-r10-rel-v2",
+      threadLink: "/v2/hq0/thr-r10-rel",
+      expectedChatKey: "hq0:thr-r10-rel",
+      expectedEnv: "hq0",
+      expectedThreadId: "thr-r10-rel",
+      expectedTitle: "Target Rel V2 Thread",
+      askedBy: "broker-bot-rel",
+    },
+    {
+      name: "relative /threads/v2",
+      id: "moq-r10-threads-v2",
+      threadLink: "/threads/v2/hq0/thr-r10-threads-v2",
+      expectedChatKey: "hq0:thr-r10-threads-v2",
+      expectedEnv: "hq0",
+      expectedThreadId: "thr-r10-threads-v2",
+      expectedTitle: "Target Threads V2 Thread",
+      askedBy: "broker-bot-tv2",
+    },
+    {
+      name: "https /threads/v2",
+      id: "moq-r10-https-threads-v2",
+      threadLink: "https://t3.dynacom.dev/threads/v2/hq0/thr-r10-https-tv2",
+      expectedChatKey: "hq0:thr-r10-https-tv2",
+      expectedEnv: "hq0",
+      expectedThreadId: "thr-r10-https-tv2",
+      expectedTitle: "Target HTTPS Threads V2 Thread",
+      askedBy: "broker-bot-htv2",
+    },
+  ];
+
+  const threadTitles = Object.fromEntries(cases.map((c) => [c.expectedChatKey, c.expectedTitle]));
+  const threadProjectMeta = new Map(
+    cases.map((c) => [c.expectedChatKey, { projectKey: "org/r10-project", projectName: "R10 Project" }]),
+  );
+
+  for (const tc of cases) {
+    const q = {
+      id: tc.id,
+      title: `Approve ${tc.name}`,
+      asked_by: tc.askedBy,
+      approval: {
+        action: "deploy",
+        title: `Approve ${tc.name}`,
+        subject: {
+          thread_link: tc.threadLink,
+        },
+      },
+    };
+
+    const meta = resolveApprovalMetadata(q, { threadTitles, threadProjectMeta });
+    assert.equal(meta.thread?.label, tc.expectedTitle, `${tc.name}: Thread row label must match target title`);
+    assert.equal(meta.thread?.target?.chatKey, tc.expectedChatKey, `${tc.name}: navigation chatKey`);
+    assert.equal(meta.thread?.target?.environmentId, tc.expectedEnv, `${tc.name}: navigation environmentId`);
+    assert.equal(meta.thread?.target?.threadId, tc.expectedThreadId, `${tc.name}: navigation threadId`);
+    assert.equal(meta.project?.projectKey, "org/r10-project", `${tc.name}: project key`);
+
+    const opened = [];
+    const localHost = makeStatefulReact();
+    const fakeClient = {
+      async listIssues() { return []; },
+      async listQuestions() { return [q]; },
+      async answerQuestion() { return { ok: true }; },
+      async dismissQuestion() { return { ok: true }; },
+    };
+    const renderCard = () => {
+      localHost.reset();
+      const t = NativeBottomPill({
+        React: localHost.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: fakeClient,
+        openThread: (target) => opened.push(target),
+        context: {
+          chatKey: "hq0:active-r10",
+          threadId: "active-r10",
+          environmentId: "hq0",
+          scope: "inbox",
+          threadTitles,
+          threadProjectMeta,
+        },
+        initialIssues: [],
+        initialQuestions: [q],
+        disableLiveUpdates: true,
+        initialExpanded: true,
+        initialTab: "approval",
+      });
+      localHost.flush();
+      return t;
+    };
+
+    const listTree = renderCard();
+    const listRow = findOne(listTree, (n) => n.props?.["data-t3-pill-approval-row"] === `momento:${tc.id}`);
+    assert.ok(listRow, `${tc.name}: expected approval list row`);
+    const listRowText = collectText(listRow);
+    assert.match(listRowText, new RegExp(tc.expectedTitle), `${tc.name}: list header must show target thread title`);
+    assert.doesNotMatch(listRowText, new RegExp(tc.askedBy), `${tc.name}: list header must not fall back to asked_by`);
+
+    const detailTree = openApprovalRow(listTree, renderCard, `momento:${tc.id}`);
+    const detailHeader = findOne(detailTree, (n) => typeof n.props?.className === "string" && n.props.className.includes("ast-qmeta"));
+    assert.ok(detailHeader, `${tc.name}: expected approval detail header`);
+    const detailHeaderText = collectText(detailHeader);
+    assert.match(detailHeaderText, new RegExp(tc.expectedTitle), `${tc.name}: detail header must show target thread title`);
+    assert.doesNotMatch(detailHeaderText, new RegExp(tc.askedBy), `${tc.name}: detail header must not fall back to asked_by`);
+
+    const threadLink = findOne(detailTree, (n) => n.type === "a" && n.props?.href === tc.threadLink);
+    assert.ok(threadLink, `${tc.name}: expected Thread row link`);
+    threadLink.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(opened.length, 1, `${tc.name}: clicking Thread row link should navigate`);
+    assert.equal(opened[0]?.environmentId, tc.expectedEnv, `${tc.name}: navigated environmentId`);
+    assert.equal(opened[0]?.threadId, tc.expectedThreadId, `${tc.name}: navigated threadId`);
+  }
+
+  // Foreign-env conflict: explicit environment_id=hq0 must not leak hq1 title from a conflicting thread_link.
+  const qForeign = {
+    id: "moq-r10-foreign-env",
+    environment_id: "hq0",
+    title: "Approve foreign env",
+    asked_by: "broker-bot-foreign",
+    approval: {
+      action: "deploy",
+      title: "Approve foreign env",
+      subject: {
+        thread_link: "/threads/v2/hq1/thr-r10-foreign",
+      },
+    },
+  };
+  const foreignTitles = { "hq1:thr-r10-foreign": "HQ1 Secret Title" };
+  const foreignHost = makeStatefulReact();
+  const renderForeign = () => {
+    foreignHost.reset();
+    const t = NativeBottomPill({
+      React: foreignHost.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        async listIssues() { return []; },
+        async listQuestions() { return [qForeign]; },
+        async answerQuestion() { return { ok: true }; },
+        async dismissQuestion() { return { ok: true }; },
+      },
+      context: {
+        chatKey: "hq0:active-r10",
+        threadId: "active-r10",
+        environmentId: "hq0",
+        scope: "inbox",
+        threadTitles: foreignTitles,
+      },
+      initialIssues: [],
+      initialQuestions: [qForeign],
+      disableLiveUpdates: true,
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    foreignHost.flush();
+    return t;
+  };
+  const foreignListTree = renderForeign();
+  const foreignRow = findOne(foreignListTree, (n) => n.props?.["data-t3-pill-approval-row"] === "momento:moq-r10-foreign-env");
+  assert.ok(foreignRow);
+  assert.doesNotMatch(collectText(foreignRow), /HQ1 Secret Title/, "list header must never leak foreign-env title");
+
+  // Non-v2 /threads/<bareId> relative browser link must remain non-v2 (R4-4).
+  const nonV2Meta = resolveApprovalMetadata({
+    id: "moq-r10-non-v2-bare",
+    approval: {
+      subject: {
+        thread_link: "/threads/bare-legacy-id",
+      },
+    },
+  });
+  assert.equal(nonV2Meta.thread?.rawId, null, "non-v2 /threads/<bareId> must not be parsed as v2 thread identity");
+  assert.equal(nonV2Meta.thread?.href, "/threads/bare-legacy-id");
+  assert.equal(nonV2Meta.thread?.target, null, "non-v2 /threads/<bareId> must preserve relative browser navigation");
+});

@@ -700,9 +700,16 @@ export function parseScopedThreadId(raw) {
 
       const threadsIdx = segments.findIndex((seg) => seg === "threads" || seg === "thread" || seg === "t");
       if (threadsIdx >= 0 && threadsIdx + 1 < segments.length) {
-        if (threadsIdx + 2 < segments.length) {
-          const envSeg = segments[threadsIdx + 1].trim();
-          const tidSeg = segments[threadsIdx + 2].trim();
+        let afterThreadsIdx = threadsIdx + 1;
+        if (
+          afterThreadsIdx + 2 < segments.length
+          && segments[afterThreadsIdx].toLowerCase() === "v2"
+        ) {
+          afterThreadsIdx += 1;
+        }
+        if (afterThreadsIdx + 1 < segments.length) {
+          const envSeg = segments[afterThreadsIdx].trim();
+          const tidSeg = segments[afterThreadsIdx + 1].trim();
           if (envSeg && tidSeg && !RESERVED_HTTPS_ENV_SEGMENTS.has(envSeg.toLowerCase())) {
             return { envId: envSeg, threadId: tidSeg };
           }
