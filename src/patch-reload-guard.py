@@ -11,6 +11,11 @@ PRELOAD_IMPORTS = (
 )
 
 ROUTER_IMPORTS = (
+    'import {guardedReload as trialGuardedReload,getSharedReloadGuard as trialGetSharedReloadGuard}'
+    ' from "./reload-guard.mjs";\n'
+)
+
+GUEST_IMPORTS = (
     'import {guardedReload as trialGuardedReload}'
     ' from "./reload-guard.mjs";\n'
 )
@@ -45,12 +50,21 @@ PRELOAD_ERROR_DISPATCH_RE = re.compile(
 )
 
 # main-*.js (TanStack Router lazy route reload):
-# let e=`tanstack_router_reload:${i.message}`;sessionStorage.getItem(e)||(sessionStorage.setItem(e,`1`),a=!0)}}),n),s=function(e){if(a)throw window.location.reload(),new Promise(()=>{});
+# function Q3(e,t){let n,r,i,a,o=()=>(n||=e().then(e=>{n=void 0,r=e[t??`default`]}).catch(e=>{if(i=e,Io(i)&&i instanceof Error&&typeof window<`u`&&typeof sessionStorage<`u`){let e=`tanstack_router_reload:${i.message}`;sessionStorage.getItem(e)||(sessionStorage.setItem(e,`1`),a=!0)}}),n),s=function(e){if(a)throw window.location.reload(),new Promise(()=>{});
 ROUTER_RELOAD_RE = re.compile(
-    rf"let ({IDENT})=`tanstack_router_reload:\$\{{({IDENT})\.message\}}`;"
-    rf"sessionStorage\.getItem\(\1\)\|\|\(sessionStorage\.setItem\(\1,`1`\),({IDENT})=!0\)\}}\}}\),({IDENT})\),"
+    rf"({IDENT})=\(\)=>\(({IDENT})\|\|=({IDENT})\(\)\.then\(({IDENT})=>\{{\2=void 0,({IDENT})=\4\[({IDENT})\?\?`default`\]\}}\)\.catch\(({IDENT})=>\{{"
+    rf"if\(({IDENT})=\7,({IDENT})\(\8\)&&\8 instanceof Error&&typeof window<`u`&&typeof sessionStorage<`u`\)\{{"
+    rf"let ({IDENT})=`tanstack_router_reload:\$\{{\8\.message\}}`;"
+    rf"sessionStorage\.getItem\(\10\)\|\|\(sessionStorage\.setItem\(\10,`1`\),({IDENT})=!0\)\}}\}}\),\2\),"
     rf"({IDENT})=function\(({IDENT})\)\{{"
-    rf"if\(\3\)throw window\.location\.reload\(\),new Promise\(\(\)=>\{{}}\);"
+    rf"if\(\11\)throw window\.location\.reload\(\),new Promise\(\(\)=>\{{}}\);"
+)
+
+# guest-*.js (hashchange auto-reload):
+# function Et(){let e=Dt;return window.addEventListener(`hashchange`,e),()=>window.removeEventListener(`hashchange`,e)}function Dt(){window.location.hash!==``&&window.location.reload()}
+GUEST_HASHCHANGE_RE = re.compile(
+    rf"function ({IDENT})\(\)\{{let ({IDENT})=({IDENT});return window\.addEventListener\(`hashchange`,\2\),\(\)=>window\.removeEventListener\(`hashchange`,\2\)\}}"
+    rf"function \3\(\)\{{window\.location\.hash!==``&&window\.location\.reload\(\)\}}"
 )
 
 
@@ -62,6 +76,11 @@ def is_preload_helper_bundle(code: str) -> bool:
 def is_router_reload_bundle(code: str) -> bool:
     """Identify the main bundle containing the TanStack Router lazy-route reload."""
     return bool(ROUTER_RELOAD_RE.search(code))
+
+
+def is_guest_hashchange_bundle(code: str) -> bool:
+    """Identify the guest bundle containing the hashchange auto-reload listener."""
+    return bool(GUEST_HASHCHANGE_RE.search(code))
 
 
 def _match_once(pattern: re.Pattern[str], code: str, label: str) -> re.Match[str]:
@@ -90,14 +109,14 @@ def patch_preload_helper_reload(code: str) -> str:
     replacement = (
         f"function {trigger_fn}(trialPayload){{"
         f"const trialRes=trialGuardedReload(()=>({reload_once_fn}(void 0,void 0,trialPayload)?({state_var}.reloadScheduled=!0,!0):!1),{{reason:`vite:preloadError`,autoReload:!1}});"
-        f"return Boolean(trialRes.reloaded&&trialRes.result)}}"
+        f"return Boolean((trialRes.reloaded&&trialRes.result)||(trialRes.deferred&&!trialRes.dismissed))}}"
         f"function {install_fn}(){{"
         f"trialGetSharedReloadGuard();"
         f"window.addEventListener(`vite:preloadError`,{ev_var}=>{{"
         f"let {payload_var}={ev_var}.payload;"
-        f"{depth_var}>0&&typeof {payload_var}==`object`&&{payload_var}?"
-        f"setTimeout(()=>{{(!{ignored_set}.has({payload_var})||{forced_set}.has({payload_var}))&&{trigger_fn}({payload_var})}},0):"
-        f"{trigger_fn}({payload_var})&&{ev_var}.preventDefault()}})}}"
+        f"if({depth_var}>0&&typeof {payload_var}==`object`&&{payload_var}){{"
+        f"setTimeout(()=>{{(!{ignored_set}.has({payload_var})||{forced_set}.has({payload_var}))&&{trigger_fn}({payload_var})}},0)}}"
+        f"else{{{trigger_fn}({payload_var})&&{ev_var}.preventDefault()}}}})}}"
     )
     code = code[: match.start()] + replacement + code[match.end() :]
 
@@ -107,7 +126,9 @@ def patch_preload_helper_reload(code: str) -> str:
         f"function {err_fn}({err_arg}){{"
         f"let {err_ev}=new Event(`vite:preloadError`,{{cancelable:!0}});"
         f"if({err_ev}.payload={err_arg},window.dispatchEvent({err_ev}),!{err_ev}.defaultPrevented)throw {err_arg};"
-        f"return new Promise(()=>{{}})}}"
+        f"const trialGuard=trialGetSharedReloadGuard?.();"
+        f"if(trialGuard?.createDeferredErrorPromise)return trialGuard.createDeferredErrorPromise({err_arg},`vite:preloadError`);"
+        f"const trialFallback=Promise.reject({err_arg});trialFallback.catch(()=>{{}});return trialFallback}}"
     )
     return code[: err_match.start()] + err_replacement + code[err_match.end() :]
 
@@ -115,14 +136,50 @@ def patch_preload_helper_reload(code: str) -> str:
 def patch_router_lazy_reload(code: str) -> str:
     """Guard TanStack Router lazy-route chunk reload during voice input or unsent drafts."""
     match = _match_once(ROUTER_RELOAD_RE, code, "TanStack Router lazy-route reload")
-    key_var, err_var, should_reload_var, promise_var, comp_var, props_var = match.groups()
+    (
+        load_fn,
+        promise_var,
+        importer_var,
+        mod_var,
+        comp_cache_var,
+        export_name_var,
+        catch_arg,
+        err_var,
+        is_chunk_err_fn,
+        key_var,
+        should_reload_var,
+        comp_var,
+        props_var,
+    ) = match.groups()
     replacement = (
+        f"{load_fn}=()=>({promise_var}||={importer_var}().then({mod_var}=>{{{promise_var}=void 0,{comp_cache_var}={mod_var}[{export_name_var}??`default`]}})"
+        f".catch({catch_arg}=>{{"
+        f"const trialGuard=trialGetSharedReloadGuard?.();"
+        f"if(trialGuard?.consumeRollbackClearedError?.({catch_arg})){{{promise_var}=void 0,{err_var}=void 0,{should_reload_var}=!1;return {load_fn}()}}"
+        f"if({err_var}={catch_arg},{is_chunk_err_fn}({err_var})&&{err_var} instanceof Error&&typeof window<`u`&&typeof sessionStorage<`u`){{"
         f"let {key_var}=`tanstack_router_reload:${{{err_var}.message}}`;"
         f"sessionStorage.getItem({key_var})||(sessionStorage.setItem({key_var},`1`),{should_reload_var}=!0)}}}}),{promise_var}),"
         f"{comp_var}=function({props_var}){{"
         f"if({should_reload_var}){{"
         f"const trialRes=trialGuardedReload(()=>{{window.location.reload();return!0}},{{reason:`tanstack-router-reload`,autoReload:!1}});"
-        f"if(trialRes.reloaded||trialRes.deferred)throw new Promise(()=>{{}});}}"
+        f"if(trialRes.reloaded)throw new Promise(()=>{{}});"
+        f"{should_reload_var}=!1;"
+        f"if(trialRes.deferred&&!trialRes.dismissed){{"
+        f"const trialGuard=trialGetSharedReloadGuard?.();"
+        f"if(trialGuard?.waitForBannerDismiss)throw trialGuard.waitForBannerDismiss(`tanstack-router-reload`);}}}}"
+    )
+    return code[: match.start()] + replacement + code[match.end() :]
+
+
+def patch_guest_hashchange_reload(code: str) -> str:
+    """Guard guest hashchange reload so changing the URL fragment never auto-reloads."""
+    match = _match_once(GUEST_HASHCHANGE_RE, code, "guest hashchange reload")
+    setup_fn, local_var, handler_fn = match.groups()
+    replacement = (
+        f"function {setup_fn}(){{let {local_var}={handler_fn};"
+        f"return window.addEventListener(`hashchange`,{local_var}),()=>window.removeEventListener(`hashchange`,{local_var})}}"
+        f"function {handler_fn}(){{"
+        f"window.location.hash!==``&&trialGuardedReload(()=>{{window.location.reload();return!0}},{{reason:`guest-hashchange`,autoReload:!1}})}}"
     )
     return code[: match.start()] + replacement + code[match.end() :]
 
@@ -141,4 +198,10 @@ def patch_reload_guard(patch, add_module):
         [patch_router_lazy_reload],
         prefix=ROUTER_IMPORTS,
         matcher=is_router_reload_bundle,
+    )
+    patch(
+        "guest-hashchange-reload-guard",
+        [patch_guest_hashchange_reload],
+        prefix=GUEST_IMPORTS,
+        matcher=is_guest_hashchange_bundle,
     )

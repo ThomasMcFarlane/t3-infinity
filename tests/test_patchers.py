@@ -726,7 +726,7 @@ class PatcherTests(unittest.TestCase):
         )
         self.assertEqual(
             [p[0] for p in patches],
-            ["preload-helper-reload-guard", "router-reload-guard"],
+            ["preload-helper-reload-guard", "router-reload-guard", "guest-hashchange-reload-guard"],
         )
 
         preload_sample = (
@@ -760,30 +760,298 @@ class PatcherTests(unittest.TestCase):
         self.assertIn("trialGetSharedReloadGuard();", patched_preload)
         self.assertIn("trialGuardedReload(", patched_preload)
         self.assertIn("reason:`vite:preloadError`,autoReload:!1", patched_preload)
-        self.assertIn("return Boolean(trialRes.reloaded&&trialRes.result)", patched_preload)
-        self.assertIn("return new Promise(()=>{})", patched_preload)
-        self.assertNotIn("trialRes.deferred", patched_preload)
+        self.assertIn("return Boolean((trialRes.reloaded&&trialRes.result)||(trialRes.deferred&&!trialRes.dismissed))", patched_preload)
+        self.assertIn("trialGuard.createDeferredErrorPromise(", patched_preload)
+        self.assertNotIn("return new Promise(()=>{})", patched_preload)
 
         patched_router = ns["ROUTER_IMPORTS"] + ns["patch_router_lazy_reload"](router_sample)
         self.assertIn("trialGuardedReload(", patched_router)
         self.assertIn("reason:`tanstack-router-reload`,autoReload:!1", patched_router)
+        self.assertIn("trialGuard.waitForBannerDismiss(`tanstack-router-reload`)", patched_router)
+
+        guest_0117 = "function Et(){let e=Dt;return window.addEventListener(`hashchange`,e),()=>window.removeEventListener(`hashchange`,e)}function Dt(){window.location.hash!==``&&window.location.reload()}"
+        guest_0119 = "function Jt(){let e=Yt;return window.addEventListener(`hashchange`,e),()=>window.removeEventListener(`hashchange`,e)}function Yt(){window.location.hash!==``&&window.location.reload()}"
+        for guest_sample in (guest_0117, guest_0119):
+            self.assertTrue(ns["is_guest_hashchange_bundle"](guest_sample))
+            self.assertFalse(ns["is_preload_helper_bundle"](guest_sample))
+            self.assertFalse(ns["is_router_reload_bundle"](guest_sample))
+            patched_guest = ns["GUEST_IMPORTS"] + ns["patch_guest_hashchange_reload"](guest_sample)
+            self.assertIn("trialGuardedReload(", patched_guest)
+            self.assertIn("reason:`guest-hashchange`,autoReload:!1", patched_guest)
+            self.assertNotIn("window.location.hash!==``&&window.location.reload()", patched_guest)
 
         # Duplicate anchor must fail fast
         with self.assertRaises(ValueError):
             ns["patch_preload_helper_reload"](preload_sample + preload_sample)
         with self.assertRaises(ValueError):
             ns["patch_router_lazy_reload"](router_sample + router_sample)
+        with self.assertRaises(ValueError):
+            ns["patch_guest_hashchange_reload"](guest_0117 + guest_0117)
 
         # Patched outputs must be valid JS modules
         with tempfile.TemporaryDirectory() as tmp:
             for fname, content in (
                 ("preload-helper.mjs", patched_preload),
                 ("main-router.mjs", patched_router),
+                ("guest-0117.mjs", ns["GUEST_IMPORTS"] + ns["patch_guest_hashchange_reload"](guest_0117)),
+                ("guest-0119.mjs", ns["GUEST_IMPORTS"] + ns["patch_guest_hashchange_reload"](guest_0119)),
             ):
                 mjs = Path(tmp) / fname
                 mjs.write_text(content)
                 res = subprocess.run(["node", "--check", str(mjs)], capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, res.stderr)
+
+            # Behavioral regression test (mo-vavexl):
+            # 1) Clean boot failed startup import -> deferred promise stays pending while banner is
+            #    visible -> dismissing the banner immediately rejects with original error so startup
+            #    error boundary renders Reload recovery UI.
+            # 2) Overlapping imports (a > 0) -> preventDefault() called synchronously -> dismissing
+            #    banner rejects with original error, and ignored errors with no banner do not hang.
+            # 3) After dismissal, subsequent imports throw immediately without auto-reloading.
+            # 4) TanStack Router lazy route suspends while banner is visible, then resolves on
+            #    banner dismiss and re-throws the original error on re-render (never hangs).
+            # 5) Guest hashchange listener routes through trialGuardedReload (never auto-reloads).
+            stub_guard = Path(tmp) / "reload-guard.mjs"
+            stub_guard.write_text(
+                "globalThis.__dismissedReasons = new Set();\n"
+                "globalThis.__pending = false;\n"
+                "const dismissListeners = new Set();\n"
+                "const deferredEntries = new Set();\n"
+                "export function __dismissBanner(reason) {\n"
+                "  globalThis.__pending = false;\n"
+                "  if (reason) globalThis.__dismissedReasons.add(reason);\n"
+                "  for (const fn of Array.from(dismissListeners)) fn({ reason });\n"
+                "}\n"
+                "export function __resetGuard() {\n"
+                "  globalThis.__dismissedReasons.clear();\n"
+                "  globalThis.__pending = false;\n"
+                "  dismissListeners.clear();\n"
+                "  deferredEntries.clear();\n"
+                "}\n"
+                "export function guardedReload(_run, opts) {\n"
+                "  globalThis.__calls.push(opts);\n"
+                "  if (opts?.reason && globalThis.__dismissedReasons.has(opts.reason)) {\n"
+                "    return { reloaded: false, deferred: true, dismissed: true, blockReason: null, result: false };\n"
+                "  }\n"
+                "  globalThis.__pending = true;\n"
+                "  return { reloaded: false, deferred: true, blockReason: null, result: false };\n"
+                "}\n"
+                "const shared = {\n"
+                "  hasPendingReload: () => globalThis.__pending,\n"
+                "  hasDismissedReason: (r) => Boolean(r && globalThis.__dismissedReasons.has(r)),\n"
+                "  createDeferredErrorPromise(err, reason) {\n"
+                "    if (reason && globalThis.__dismissedReasons.has(reason)) return Promise.reject(err);\n"
+                "    return new Promise((_res, rej) => {\n"
+                "      const entry = { error: err, reason, settle() { if (!deferredEntries.delete(entry)) return; dismissListeners.delete(onDismiss); rej(err); } };\n"
+                "      const onDismiss = () => entry.settle();\n"
+                "      dismissListeners.add(onDismiss);\n"
+                "      deferredEntries.add(entry);\n"
+                "    });\n"
+                "  },\n"
+                "  rejectDeferredErrors(reason, targetErr) {\n"
+                "    for (const entry of Array.from(deferredEntries)) { if (targetErr !== undefined && entry.error !== targetErr) continue; if (!reason || entry.reason === reason) entry.settle(); }\n"
+                "  },\n"
+                "  waitForBannerDismiss(reason) {\n"
+                "    if (reason && globalThis.__dismissedReasons.has(reason)) return Promise.resolve();\n"
+                "    return new Promise((res) => {\n"
+                "      const onDismiss = () => { dismissListeners.delete(onDismiss); res(); };\n"
+                "      dismissListeners.add(onDismiss);\n"
+                "    });\n"
+                "  },\n"
+                "};\n"
+                "export function getSharedReloadGuard() {\n"
+                "  globalThis.__sharedInit = true;\n"
+                "  return shared;\n"
+                "}\n"
+                "export function allowChunkReload() { return true; }\n"
+            )
+            harness = Path(tmp) / "verify-preload.mjs"
+            preload_body = ns["patch_preload_helper_reload"](preload_sample)
+            harness.write_text(
+                'import assert from "node:assert/strict";\n'
+                'import { guardedReload as trialGuardedReload, getSharedReloadGuard as trialGetSharedReloadGuard, allowChunkReload as trialAllowChunkReload, __dismissBanner, __resetGuard } from "./reload-guard.mjs";\n'
+                "globalThis.__calls = [];\n"
+                "const listeners = new Map();\n"
+                "let lastEvent = null;\n"
+                "globalThis.window = {\n"
+                "  sessionStorage: { getItem: () => null, setItem: () => {} },\n"
+                "  location: { reload: () => { throw new Error('must not auto-reload'); } },\n"
+                "  addEventListener: (type, fn) => { listeners.set(type, fn); },\n"
+                "  dispatchEvent: (ev) => { lastEvent = ev; const fn = listeners.get(ev.type); if (fn) fn(ev); },\n"
+                "};\n"
+                "globalThis.Event = class {\n"
+                "  constructor(type, opts = {}) { this.type = type; this.cancelable = Boolean(opts.cancelable); this.defaultPrevented = false; }\n"
+                "  preventDefault() { this.defaultPrevented = true; }\n"
+                "};\n"
+                + preload_body
+                + "\nf();\n"
+                + "// (a) Clean boot failed startup import -> stays pending while banner visible -> rejects on dismiss.\n"
+                + 'const startupErr = new Error("chunk failed");\n'
+                + "const ret = p(startupErr);\n"
+                + 'assert.equal(globalThis.__sharedInit, true);\n'
+                + 'assert.equal(globalThis.__calls.length, 1);\n'
+                + 'assert.equal(globalThis.__calls[0].reason, "vite:preloadError");\n'
+                + 'assert.equal(globalThis.__calls[0].autoReload, false);\n'
+                + 'assert.equal(lastEvent.defaultPrevented, true, "deferred vite:preloadError must call preventDefault()");\n'
+                + 'assert.ok(ret instanceof Promise, "prevented preload error must return a deferred promise");\n'
+                + "let startupRejected = null;\n"
+                + "const startupHandled = ret.catch((err) => { startupRejected = err; });\n"
+                + "await Promise.resolve();\n"
+                + 'assert.equal(startupRejected, null, "deferred startup promise must stay pending while banner is visible");\n'
+                + '__dismissBanner("vite:preloadError");\n'
+                + "await startupHandled;\n"
+                + 'assert.equal(startupRejected, startupErr, "dismissing banner must reject deferred startup promise with original error");\n'
+                + "// After dismissal, failed startup and subsequent Settings import throw immediately.\n"
+                + 'assert.throws(() => p(new Error("startup failed after dismiss")), /startup failed after dismiss/);\n'
+                + 'assert.equal(lastEvent.defaultPrevented, false, "dismissed vite:preloadError must not swallow error");\n'
+                + "a = 1;\n"
+                + 'assert.throws(() => p(new Error("settings failed after dismiss")), /settings failed after dismiss/);\n'
+                + 'assert.equal(lastEvent.defaultPrevented, false, "dismissed concurrent vite:preloadError must not swallow error");\n'
+                + "await new Promise((r) => setTimeout(r, 15));\n"
+                + "a = 0;\n"
+                + "// (b) Optional prefetch (a > 0): must NOT call preventDefault(), rejects immediately into catch so ignored WeakSet o prevents opening a banner.\n"
+                + "__resetGuard();\n"
+                + "globalThis.__calls.length = 0;\n"
+                + "a = 1;\n"
+                + 'const prefetchErr = new Error("mini-player prefetch failed");\n'
+                + "try {\n"
+                + "  p(prefetchErr);\n"
+                + '  assert.fail("optional prefetch must throw synchronously into catch");\n'
+                + "} catch (err) {\n"
+                + "  assert.equal(err, prefetchErr);\n"
+                + "  o.add(err);\n"
+                + "}\n"
+                + 'assert.equal(lastEvent.defaultPrevented, false, "optional prefetch must not call preventDefault()");\n'
+                + "await new Promise((r) => setTimeout(r, 15));\n"
+                + 'assert.equal(globalThis.__calls.length, 0, "ignored optional prefetch must not open an update banner");\n'
+                + 'assert.equal(globalThis.__pending, false, "ignored optional prefetch must not leave banner pending");\n'
+                + "// Non-ignored overlapping error (not added to o) still shows the manual banner without auto-reloading.\n"
+                + 'const nonIgnoredErr = new Error("non-ignored overlapping chunk");\n'
+                + "assert.throws(() => p(nonIgnoredErr), (err) => err === nonIgnoredErr);\n"
+                + "await new Promise((r) => setTimeout(r, 15));\n"
+                + 'assert.equal(globalThis.__calls.length, 1, "non-ignored overlapping error must request manual reload banner");\n'
+                + "a = 0;\n"
+            )
+            run_res = subprocess.run(["node", str(harness)], capture_output=True, text=True)
+            self.assertEqual(run_res.returncode, 0, run_res.stderr + run_res.stdout)
+
+            router_harness = Path(tmp) / "verify-router.mjs"
+            router_body = ns["patch_router_lazy_reload"](router_sample)
+            router_harness.write_text(
+                'import assert from "node:assert/strict";\n'
+                'import { guardedReload as trialGuardedReload, getSharedReloadGuard as trialGetSharedReloadGuard, __dismissBanner, __resetGuard } from "./reload-guard.mjs";\n'
+                "globalThis.__calls = [];\n"
+                "__resetGuard();\n"
+                "const store = new Map();\n"
+                "globalThis.sessionStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) };\n"
+                "globalThis.window = { location: { reload: () => { throw new Error('must not auto-reload'); } } };\n"
+                "const Io = () => true;\n"
+                + router_body
+                + '\nconst routeErr = new Error("Failed to fetch dynamically imported module: settings.js");\n'
+                + "const LazyComp = Q3(() => Promise.reject(routeErr));\n"
+                + "// First render catches routeErr asynchronously during preload, setting a = true.\n"
+                + "// Trigger the loader directly by simulating the failed dynamic import first.\n"
+                + "const triggerLoader = () => {\n"
+                + "  try { LazyComp({}); } catch (thrown) { return thrown; }\n"
+                + "  return null;\n"
+                + "};\n"
+                + "// Wait for Q3's inner loader promise to settle: call Q3 with an exported loader helper isn't needed if we test via Suspense.\n"
+                + "// In TanStack Router, o() is invoked before s(e) renders; simulate that by wrapping Q3.\n"
+                + "const LazyComp2 = (function() {\n"
+                + router_body.replace("return s}", "return { load: o, Comp: s }}")
+                + "\n  return Q3(() => Promise.reject(routeErr));\n"
+                + "})();\n"
+                + "await LazyComp2.load();\n"
+                + "// 1) Banner visible -> Comp throws a Suspense promise that resolves on banner dismiss.\n"
+                + "let thrownPromise = null;\n"
+                + "try { LazyComp2.Comp({}); } catch (v) { thrownPromise = v; }\n"
+                + 'assert.ok(thrownPromise instanceof Promise, "router lazy component must suspend while banner is visible");\n'
+                + "let suspenseDone = false;\n"
+                + "const waitSuspense = thrownPromise.then(() => { suspenseDone = true; });\n"
+                + "await Promise.resolve();\n"
+                + "assert.equal(suspenseDone, false);\n"
+                + "// 2) Dismissing banner resolves Suspense promise -> re-render throws routeErr for error boundary.\n"
+                + '__dismissBanner("tanstack-router-reload");\n'
+                + "await waitSuspense;\n"
+                + "assert.equal(suspenseDone, true);\n"
+                + "assert.throws(() => LazyComp2.Comp({}), (err) => err === routeErr);\n"
+                + "// 3) Rollback clears banner without adding dismissedReason -> re-render must NOT reopen banner or re-suspend.\n"
+                + "__resetGuard();\n"
+                + "store.clear();\n"
+                + "globalThis.__calls.length = 0;\n"
+                + "const LazyComp3 = (function() {\n"
+                + router_body.replace("return s}", "return { load: o, Comp: s }}")
+                + "\n  return Q3(() => Promise.reject(routeErr));\n"
+                + "})();\n"
+                + "await LazyComp3.load();\n"
+                + "let rollbackPromise = null;\n"
+                + "try { LazyComp3.Comp({}); } catch (v) { rollbackPromise = v; }\n"
+                + 'assert.ok(rollbackPromise instanceof Promise, "router lazy component suspends while banner is active");\n'
+                + "assert.equal(globalThis.__calls.length, 1);\n"
+                + "// Simulate version rollback clearing banner WITHOUT marking reason dismissed.\n"
+                + "__dismissBanner(null);\n"
+                + "await rollbackPromise;\n"
+                + "assert.throws(() => LazyComp3.Comp({}), (err) => err === routeErr);\n"
+                + 'assert.equal(globalThis.__calls.length, 1, "rollback recovery must not reopen the banner");\n'
+                + "// 4) R5: When a deferred vite:preloadError is cleared by server rollback, Q3 silently retries e() and recovers Settings without error boundary or second banner.\n"
+                + "__resetGuard();\n"
+                + "store.clear();\n"
+                + "globalThis.__calls.length = 0;\n"
+                + "const rollbackClearedSet = new WeakSet();\n"
+                + "const origGetShared = trialGetSharedReloadGuard;\n"
+                + "const rollbackRouteErr = new TypeError('error loading dynamically imported module: _chat.settings.js');\n"
+                + "let attempts = 0;\n"
+                + "let resolveDeferredReject;\n"
+                + "const LazySettings = (function() {\n"
+                + "  const trialGetSharedReloadGuard = () => ({\n"
+                + "    ...origGetShared(),\n"
+                + "    consumeRollbackClearedError: (e) => rollbackClearedSet.delete(e),\n"
+                + "  });\n"
+                + router_body.replace("return s}", "return { load: o, Comp: s, getComp: () => r, getErr: () => i }}")
+                + "\n  return Q3(() => {\n"
+                + "    attempts += 1;\n"
+                + "    if (attempts === 1) return new Promise((_, rej) => { resolveDeferredReject = rej; });\n"
+                + "    return Promise.resolve({ default: function RecoveredSettings() { return 'ok'; } });\n"
+                + "  });\n"
+                + "})();\n"
+                + "const loadP = LazySettings.load();\n"
+                + "rollbackClearedSet.add(rollbackRouteErr);\n"
+                + "resolveDeferredReject(rollbackRouteErr);\n"
+                + "await loadP;\n"
+                + "assert.equal(attempts, 2, 'rollback-cleared preloadError must retry the lazy route importer once');\n"
+                + "assert.equal(LazySettings.getErr(), undefined, 'rollback recovery must clear cached router error');\n"
+                + "assert.equal(typeof LazySettings.getComp(), 'function', 'rollback recovery must populate the recovered route component');\n"
+                + "assert.equal(LazySettings.Comp({}), null, 're-rendering recovered lazy route must not throw error or suspend');\n"
+                + "assert.equal(globalThis.__calls.length, 0, 'rollback recovery must not reopen a tanstack-router-reload banner');\n"
+            )
+            router_res = subprocess.run(["node", str(router_harness)], capture_output=True, text=True)
+            self.assertEqual(router_res.returncode, 0, router_res.stderr + router_res.stdout)
+
+            guest_harness = Path(tmp) / "verify-guest.mjs"
+            guest_body = ns["patch_guest_hashchange_reload"](guest_0117)
+            guest_harness.write_text(
+                'import assert from "node:assert/strict";\n'
+                'import { guardedReload as trialGuardedReload } from "./reload-guard.mjs";\n'
+                "globalThis.__calls = [];\n"
+                "globalThis.__dismissed = false;\n"
+                "const listeners = new Map();\n"
+                "let reloaded = 0;\n"
+                "globalThis.window = {\n"
+                '  location: { hash: "#token123", reload: () => { reloaded += 1; } },\n'
+                "  addEventListener: (type, fn) => { listeners.set(type, fn); },\n"
+                "  removeEventListener: (type) => { listeners.delete(type); },\n"
+                "};\n"
+                + guest_body
+                + "\nconst cleanup = Et();\n"
+                + "listeners.get('hashchange')();\n"
+                + "assert.equal(reloaded, 0, 'guest hashchange must never auto-reload');\n"
+                + "assert.equal(globalThis.__calls.length, 1);\n"
+                + "assert.equal(globalThis.__calls[0].reason, 'guest-hashchange');\n"
+                + "assert.equal(globalThis.__calls[0].autoReload, false);\n"
+                + "cleanup();\n"
+            )
+            guest_res = subprocess.run(["node", str(guest_harness)], capture_output=True, text=True)
+            self.assertEqual(guest_res.returncode, 0, guest_res.stderr + guest_res.stdout)
 
     def test_patch_transcript_rail_registers_modules_and_transforms_timeline(self):
         ns = runpy.run_path(str(SRC / "patch-transcript-rail.py"))
