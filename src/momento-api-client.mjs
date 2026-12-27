@@ -743,6 +743,8 @@ export function collectThreadIdentifiers({ threadId = null, chatKey = null, envi
 export function filterQuestionsByScope(questions, {
   scope = "thread",
   projectKey = null,
+  projectAliases = [],
+  routedProjects = [],
   threadId = null,
   chatKey = null,
   environmentId = null,
@@ -754,16 +756,42 @@ export function filterQuestionsByScope(questions, {
   if (normScope === "inbox" || normScope === "all") {
     return [...questions];
   }
+  const collectProjectKeys = (values) => {
+    const out = new Set();
+    const iter = Array.isArray(values) || values instanceof Set ? values : [values];
+    for (const val of iter) {
+      if (typeof val !== "string") continue;
+      const clean = val.trim().toLowerCase();
+      if (clean) out.add(clean);
+    }
+    return out;
+  };
+  const projectMatchesSet = (qProj, targetSet) => {
+    if (!qProj || targetSet.size === 0) return false;
+    if (targetSet.has(qProj)) return true;
+    // Allow bare repo alias match ONLY when neither side has a conflicting org
+    // (i.e. target has no slash or qProj has no slash).
+    const qHasSlash = qProj.includes("/");
+    const qTail = qHasSlash ? qProj.slice(qProj.lastIndexOf("/") + 1) : qProj;
+    for (const target of targetSet) {
+      const targetHasSlash = target.includes("/");
+      if (qHasSlash && targetHasSlash) continue;
+      const targetTail = targetHasSlash ? target.slice(target.lastIndexOf("/") + 1) : target;
+      if (qTail && targetTail && qTail === targetTail) return true;
+    }
+    return false;
+  };
+  const routedProjectSet = collectProjectKeys(routedProjects);
   if (normScope === "project") {
-    const targetProject = typeof projectKey === "string" ? projectKey.trim().toLowerCase() : "";
+    const targetProjects = collectProjectKeys([projectKey, ...(Array.isArray(projectAliases) || projectAliases instanceof Set ? [...projectAliases] : []), ...routedProjectSet]);
     const directRefs = collectParsedThreadRefs([threadId, chatKey], environmentId);
     const descendantRefs = collectParsedThreadRefs(subtaskThreadKeys, environmentId);
-    if (!targetProject && directRefs.length === 0 && descendantRefs.length === 0) return [];
+    if (targetProjects.size === 0 && directRefs.length === 0 && descendantRefs.length === 0) return [];
     const hasThreadContext = directRefs.length > 0 || descendantRefs.length > 0;
     return questions.filter((q) => {
       if (!q || typeof q !== "object") return false;
       const qProj = typeof q.project === "string" ? q.project.trim().toLowerCase() : "";
-      if (targetProject && Boolean(qProj) && qProj === targetProject) {
+      if (projectMatchesSet(qProj, targetProjects)) {
         return true;
       }
       if (hasThreadContext) {
@@ -792,11 +820,17 @@ export function filterQuestionsByScope(questions, {
       if (typeof id === "string" && id.trim()) allowedIssues.add(id.trim());
     }
   }
-  if (directRefs.length === 0 && descendantRefs.length === 0 && allowedIssues.size === 0) {
+  if (directRefs.length === 0 && descendantRefs.length === 0 && allowedIssues.size === 0 && routedProjectSet.size === 0) {
     return [];
   }
   return questions.filter((q) => {
     if (!q || typeof q !== "object") return false;
+    if (routedProjectSet.size > 0) {
+      const qProj = typeof q.project === "string" ? q.project.trim().toLowerCase() : "";
+      if (projectMatchesSet(qProj, routedProjectSet)) {
+        return true;
+      }
+    }
     const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(q));
     if (anyThreadRefsMatch(directRefs, candRefs)) return true;
     const qIssueId = typeof q.issue_id === "string" ? q.issue_id.trim() : "";
@@ -1366,18 +1400,57 @@ export function resolveProjectKey(context = {}, knownProjects = null) {
   ].filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim());
 
   if (Array.isArray(knownProjects) && knownProjects.length > 0) {
+    const projectAliasList = (p) => {
+      if (!p || typeof p !== "object") return [];
+      const out = [];
+      for (const field of [p.key, p.slug, p.repo, p.name, p.title, p.repository, p.github_repo]) {
+        if (typeof field === "string" && field.trim()) out.push(field.trim());
+      }
+      if (Array.isArray(p.aliases)) {
+        for (const a of p.aliases) {
+          if (typeof a === "string" && a.trim()) out.push(a.trim());
+        }
+      }
+      if (Array.isArray(p.repos)) {
+        for (const r of p.repos) {
+          if (typeof r === "string" && r.trim()) out.push(r.trim());
+          else if (r && typeof r === "object") {
+            if (typeof r.repo === "string" && r.repo.trim()) out.push(r.repo.trim());
+            if (typeof r.slug === "string" && r.slug.trim()) out.push(r.slug.trim());
+          }
+        }
+      }
+      return out;
+    };
+    const canonicalKey = (p) => (
+      typeof p?.key === "string" && p.key.trim()
+        ? p.key.trim()
+        : (typeof p?.slug === "string" && p.slug.trim() ? p.slug.trim() : null)
+    );
     for (const candidate of candidates) {
-      const exact = knownProjects.find((p) => p?.key === candidate);
-      if (exact) return exact.key;
+      const exact = knownProjects.find((p) => canonicalKey(p) === candidate);
+      if (exact) return canonicalKey(exact);
 
       const lower = candidate.toLowerCase();
-      const ci = knownProjects.find((p) => typeof p?.key === "string" && p.key.toLowerCase() === lower);
-      if (ci) return ci.key;
+      const ci = knownProjects.find((p) => {
+        const k = canonicalKey(p);
+        return typeof k === "string" && k.toLowerCase() === lower;
+      });
+      if (ci) return canonicalKey(ci);
+
+      const byAlias = knownProjects.find((p) =>
+        projectAliasList(p).some((alias) => alias.toLowerCase() === lower),
+      );
+      if (byAlias && canonicalKey(byAlias)) return canonicalKey(byAlias);
 
       if (!candidate.includes("/")) {
         const suffix = `/${lower}`;
-        const byRepo = knownProjects.find((p) => typeof p?.key === "string" && p.key.toLowerCase().endsWith(suffix));
-        if (byRepo) return byRepo.key;
+        const byRepo = knownProjects.find((p) => {
+          const k = canonicalKey(p);
+          return (typeof k === "string" && k.toLowerCase().endsWith(suffix))
+            || projectAliasList(p).some((alias) => alias.toLowerCase().endsWith(suffix));
+        });
+        if (byRepo && canonicalKey(byRepo)) return canonicalKey(byRepo);
       }
     }
     return null;
@@ -3061,19 +3134,26 @@ export function createMomentoApiClient({
     // Project or Thread scope
     const ctxObj = { projectKey, projectName, workspacePath };
     let resolvedProject = resolveProjectKey(ctxObj);
-    if (!resolvedProject && (projectName || projectKey)) {
+    let knownProjects = null;
+    const ensureKnownProjects = async () => {
+      if (knownProjects !== null) return knownProjects;
       try {
-        const projects = await listProjects(signal);
-        for (const proj of projects) {
+        const list = await listProjects(signal);
+        knownProjects = Array.isArray(list) ? list : [];
+        for (const proj of knownProjects) {
           if (proj?.key && proj?.icon_url) {
             discoveredIcons[proj.key] = proj.icon_url;
           }
         }
-        resolvedProject = resolveProjectKey(ctxObj, projects);
       } catch (err) {
         if (err?.status === 401) throw err;
-        resolvedProject = null;
+        knownProjects = [];
       }
+      return knownProjects;
+    };
+    if (!resolvedProject && (projectName || projectKey || workspacePath)) {
+      const projects = await ensureKnownProjects();
+      resolvedProject = resolveProjectKey(ctxObj, projects);
     }
 
     if (!resolvedProject) {
@@ -3093,7 +3173,27 @@ export function createMomentoApiClient({
       };
     }
 
-    const status = await getOrchestratorStatus(resolvedProject, undefined, signal);
+    let status;
+    try {
+      status = await getOrchestratorStatus(resolvedProject, undefined, signal);
+    } catch (err) {
+      if (err?.status === 401) throw err;
+      // If the worktree/repo key (e.g. ThomasMcFarlane/t3-infinity) is not a direct
+      // Momento project key (404), consult listProjects() to map aliases/repos/names
+      // to the canonical Momento project key (e.g. ThomasMcFarlane/t3-custom-frontend).
+      if (err?.status === 404) {
+        const projects = await ensureKnownProjects();
+        const remapped = resolveProjectKey(ctxObj, projects);
+        if (remapped && remapped.toLowerCase() !== resolvedProject.toLowerCase()) {
+          resolvedProject = remapped;
+          status = await getOrchestratorStatus(resolvedProject, undefined, signal);
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
     const canonicalProject = status?.project ?? resolvedProject;
     if (status?.icon_url) {
       discoveredIcons[canonicalProject] = status.icon_url;

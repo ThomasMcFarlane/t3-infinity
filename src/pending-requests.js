@@ -1,5 +1,6 @@
 import {
   getWidgetAttentionStore,
+  isAttentionEntryExpired,
   setHostThreadIdResolver,
 } from "./widget-attention.mjs";
 import {
@@ -235,6 +236,8 @@ function collectShellProjectTokens(thread, projectById, meta) {
   if (project) {
     addProjectTokensFromString(project.slug, tokens);
     addProjectTokensFromString(project.repo, tokens);
+    addProjectTokensFromString(project.repositoryIdentity?.nameWithOwner, tokens);
+    addProjectTokensFromString(project.repositoryIdentity?.slug, tokens);
     addProjectTokensFromString(project.name, tokens);
     addProjectTokensFromString(project.title, tokens);
     addProjectTokensFromString(project.workspaceRoot, tokens);
@@ -884,8 +887,21 @@ export function createTrialPendingAtom(
       ?? lookupProjectIndex(settledOrchestratorIndex, projectString, fallbackProjectId, extraTokens)
       ?? lookupProjectIndex(liveThreadIndex, projectString, fallbackProjectId, extraTokens);
 
+    const routedProjectsByThreadKey = new Map();
+    const recordRoutedProject = (threadKey, projectString) => {
+      if (!threadKey || typeof projectString !== "string" || !projectString.trim()) return;
+      let set = routedProjectsByThreadKey.get(threadKey);
+      if (!set) {
+        set = new Set();
+        routedProjectsByThreadKey.set(threadKey, set);
+      }
+      set.add(projectString.trim());
+    };
+
+    const nowMs = Date.now();
     for (const entry of attentionEntries) {
       if (!entry || (entry.state !== "needs_input" && entry.state !== "needs_approval" && entry.state !== "both")) continue;
+      if (isAttentionEntryExpired(entry, nowMs)) continue;
       let ref = null;
       if (entry.environmentId && entry.threadId) {
         const candidateRef = { environmentId: entry.environmentId, threadId: entry.threadId };
@@ -931,6 +947,7 @@ export function createTrialPendingAtom(
 
       let targetShell = null;
       let targetRef = null;
+      let targetWasRolledUp = false;
       if (ref) {
         const directKey = keyFor(ref);
         const directShell = shellByKey.get(directKey) ?? null;
@@ -953,6 +970,7 @@ export function createTrialPendingAtom(
             if (rolledUp) {
               targetShell = rolledUp;
               targetRef = { environmentId: rolledUp.environmentId, threadId: rolledUp.id };
+              targetWasRolledUp = true;
             } else if (!isDirectArchived && isDirectKnown) {
               targetShell = directShell;
               targetRef = { environmentId: directShell.environmentId, threadId: directShell.id };
@@ -963,7 +981,7 @@ export function createTrialPendingAtom(
 
       const emitTargets = [];
       const seenTargetKeys = new Set();
-      const pushTarget = (shell, tRef) => {
+      const pushTarget = (shell, tRef, { isProjectRouted = false } = {}) => {
         if (!shell || !tRef) return;
         const tk = keyFor(tRef);
         if (seenTargetKeys.has(tk)) return;
@@ -972,10 +990,10 @@ export function createTrialPendingAtom(
           || (shell.source?.archivedAt ?? shell.archivedAt ?? null) !== null
         ) return;
         seenTargetKeys.add(tk);
-        emitTargets.push({ shell, ref: tRef, key: tk });
+        emitTargets.push({ shell, ref: tRef, key: tk, isProjectRouted });
       };
 
-      pushTarget(targetShell, targetRef);
+      pushTarget(targetShell, targetRef, { isProjectRouted: targetWasRolledUp });
 
       // When a question specifies a project (e.g. "DynacomSolutions/AiSwitcher") alongside
       // an external thread such as Inbox or a thread in another project, also surface the
@@ -989,7 +1007,7 @@ export function createTrialPendingAtom(
           const alreadySameProject = targetShell && targetRef
             && shellMatchesProject(targetShell, keyFor(targetRef), entry.project);
           if (!alreadySameProject) {
-            pushTarget(projectTarget, projRef);
+            pushTarget(projectTarget, projRef, { isProjectRouted: true });
           }
         }
       }
@@ -1006,6 +1024,9 @@ export function createTrialPendingAtom(
           : [{ id: `widget-attention:${entry.sourceId}`, kind: "widget_attention" }];
 
       for (const target of emitTargets) {
+        if (target.isProjectRouted && entry.project) {
+          recordRoutedProject(target.key, entry.project);
+        }
         const title = target.shell.title ?? metadataMap.get(target.key)?.title ?? target.ref.threadId;
         for (const emit of emitKinds) {
           const scoped = scopedRequest({
@@ -1028,6 +1049,9 @@ export function createTrialPendingAtom(
           }
         }
       }
+    }
+    if (typeof attentionStore?.setRoutedProjects === "function") {
+      attentionStore.setRoutedProjects(routedProjectsByThreadKey);
     }
     const next = [...requests.values()].sort(sortRequests);
     if (next.length === previous.length && next.every((request, index) => {

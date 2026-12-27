@@ -5008,12 +5008,38 @@ export function ComposerWidgetSlot({
     [threadShells, chatKey, threadId, environmentId],
   );
 
+  const projectAliases = useMemoHook(() => {
+    const out = [];
+    const seen = new Set();
+    const add = (val) => {
+      if (typeof val !== "string") return;
+      const trimmed = val.trim();
+      if (!trimmed) return;
+      const lower = trimmed.toLowerCase();
+      if (seen.has(lower)) return;
+      seen.add(lower);
+      out.push(trimmed);
+    };
+    if (activeProject && typeof activeProject === "object") {
+      for (const slug of repoSlugsForProjectEntry(activeProject)) add(slug);
+      add(activeProject.slug);
+      add(activeProject.repo);
+      add(activeProject.name);
+      add(activeProject.title);
+    }
+    add(resolvedProjectKey);
+    add(deriveProjectKey(null, workspacePath));
+    if (typeof projectName === "string" && projectName.includes("/")) add(projectName);
+    return out;
+  }, [activeProject, resolvedProjectKey, workspacePath, projectName]);
+
   const baseContext = {
     chatKey,
     threadId,
     environmentId,
     workspacePath,
     projectKey: resolvedProjectKey,
+    projectAliases,
     projectName,
     projectIconUrl,
     threadTitle,

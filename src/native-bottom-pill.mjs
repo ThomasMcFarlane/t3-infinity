@@ -2771,18 +2771,22 @@ function questionAttentionGroupKey(fields) {
 
 /**
  * Group open questions into `t3:widget_attention` items matching Momento's `buildAttentionItems`.
+ * Skips non-open questions and expired approvals so sidebar badges never stay lit for dead items.
  */
-export function buildQuestionAttentionItems(questions) {
+export function buildQuestionAttentionItems(questions, nowMs = Date.now()) {
   if (!Array.isArray(questions) || questions.length === 0) return [];
   const groups = new Map();
   for (const question of questions) {
     if (!question || typeof question !== "object") continue;
     if (question.status && question.status !== "open") continue;
+    const isApproval = isApprovalQuestion(question);
+    if (isApproval && isApprovalExpired(question, nowMs)) continue;
     const fields = resolveQuestionAttentionTargetFields(question);
     const gKey = questionAttentionGroupKey(fields);
     if (!gKey) continue;
-    const isApproval = isApprovalQuestion(question);
     const itemState = isApproval ? "needs_approval" : "needs_input";
+    const expiryMs = isApproval ? parseApprovalExpiryMs(getApprovalExpiryValue(question)) : NaN;
+    const itemExpiresAt = Number.isFinite(expiryMs) && expiryMs > 0 ? Math.round(expiryMs) : null;
     const existing = groups.get(gKey);
     if (existing) {
       existing.count += 1;
@@ -2793,6 +2797,9 @@ export function buildQuestionAttentionItems(questions) {
         : existing.hasApproval
           ? "needs_approval"
           : "needs_input";
+      existing.expiresAt = existing.expiresAt !== null && itemExpiresAt !== null
+        ? Math.max(existing.expiresAt, itemExpiresAt)
+        : null;
     } else {
       const title = typeof question.title === "string" && question.title.trim() ? question.title.trim() : null;
       groups.set(gKey, {
@@ -2801,11 +2808,14 @@ export function buildQuestionAttentionItems(questions) {
         hasInput: !isApproval,
         hasApproval: isApproval,
         count: 1,
+        expiresAt: itemExpiresAt,
         ...(title ? { label: title } : {}),
       });
     }
   }
-  return [...groups.values()].map(({ hasInput, hasApproval, ...rest }) => rest);
+  return [...groups.values()].map(({ hasInput, hasApproval, expiresAt, ...rest }) => (
+    expiresAt !== null ? { ...rest, expiresAt } : rest
+  ));
 }
 
 export function selectDefaultPillTab({
@@ -3954,8 +3964,10 @@ export function NativeBottomPill({
     const targetFields = resolveQuestionAttentionTargetFields(removedQuestion);
     const targetKey = questionAttentionGroupKey(targetFields);
     if (!targetKey) return;
+    const nowMsVal = Date.now();
     const remainingForTarget = (Array.isArray(remainingQuestions) ? remainingQuestions : EMPTY_LIST).filter((q) => {
       if (!q || (q.status && q.status !== "open")) return false;
+      if (isApprovalQuestion(q) && isApprovalExpired(q, nowMsVal)) return false;
       const fields = resolveQuestionAttentionTargetFields(q);
       return questionAttentionGroupKey(fields) === targetKey;
     });
@@ -3981,11 +3993,17 @@ export function NativeBottomPill({
   }, [publishAttentionPatch]);
 
   const syncQuestionOpenedToAttention = useCallback((openedQuestion, currentQuestions) => {
+    const nowMsVal = Date.now();
+    if (isApprovalQuestion(openedQuestion) && isApprovalExpired(openedQuestion, nowMsVal)) {
+      syncQuestionRemovalToAttention(openedQuestion, currentQuestions);
+      return;
+    }
     const targetFields = resolveQuestionAttentionTargetFields(openedQuestion);
     const targetKey = questionAttentionGroupKey(targetFields);
     if (!targetKey) return;
     const matching = (Array.isArray(currentQuestions) ? currentQuestions : EMPTY_LIST).filter((q) => {
       if (!q || (q.status && q.status !== "open")) return false;
+      if (isApprovalQuestion(q) && isApprovalExpired(q, nowMsVal)) return false;
       const fields = resolveQuestionAttentionTargetFields(q);
       return questionAttentionGroupKey(fields) === targetKey;
     });
@@ -3996,13 +4014,16 @@ export function NativeBottomPill({
     const hasApproval = matching.some((q) => isApprovalQuestion(q)) || isApprovalQuestion(openedQuestion);
     const hasInput = matching.some((q) => !isApprovalQuestion(q)) || (matching.length === 0 && !isApprovalQuestion(openedQuestion));
     const nextState = hasInput && hasApproval ? "both" : hasApproval ? "needs_approval" : "needs_input";
+    const expiryMs = isApprovalQuestion(openedQuestion) ? parseApprovalExpiryMs(getApprovalExpiryValue(openedQuestion)) : NaN;
+    const itemExpiresAt = !hasInput && Number.isFinite(expiryMs) && expiryMs > 0 ? Math.round(expiryMs) : null;
     publishAttentionPatch([{
       ...targetFields,
       state: nextState,
       count,
+      ...(itemExpiresAt !== null ? { expiresAt: itemExpiresAt } : {}),
       ...(firstTitle ? { label: firstTitle } : {}),
     }]);
-  }, [publishAttentionPatch]);
+  }, [publishAttentionPatch, syncQuestionRemovalToAttention]);
 
   const subscribeApprovals = useCallback(
     (listener) => (hostApprovalsStore?.subscribeApprovals ? hostApprovalsStore.subscribeApprovals(listener) : () => {}),
@@ -4068,11 +4089,12 @@ export function NativeBottomPill({
       : null;
 
     const subtaskThreadKeys = hostDescendantThreadKeys;
-    const hasThreadContext = Boolean(chatKey || threadId || subtaskThreadKeys.length > 0);
-    // When project/automatic scope has thread context, omit the server-side `project`
-    // filter on `listQuestions` so `project: null` approvals (e.g. agent-resource-broker
-    // approvals matching `approval.subject.lineage`) reach client-side `filterQuestionsByScope`.
-    const questionsQueryProject = scope === "project" && !hasThreadContext ? queryProject : null;
+    // Always omit the server-side `project` filter on `listQuestions` so
+    // `project: null` approvals (e.g. agent-resource-broker approvals matching
+    // `approval.subject.lineage`), repo-alias projects (e.g. `t3-infinity` vs
+    // `t3-custom-frontend`), and sidebar-routed project questions reach
+    // client-side `filterQuestionsByScope`.
+    const questionsQueryProject = null;
 
     const usePinnedFeed = typeof client.loadPinnedFeedData === "function";
     const feedPromise = usePinnedFeed
@@ -4120,6 +4142,64 @@ export function NativeBottomPill({
         forceClear: typeof client.saveQuestionDraft === "function",
         minPromptSeq: refreshDraftSeq,
       });
+      // Reconcile any stale sidebar attention entries targeting this chatKey (or projects
+      // routed onto this chatKey when the fetch was unfiltered) that have zero live
+      // non-expired open questions in Momento, preventing ghost sidebar badges.
+      if (effectiveAttentionStore && typeof effectiveAttentionStore.getSnapshot === "function") {
+        const nowMsVal = Date.now();
+        const activeOpenQuestions = filteredQuestions.filter(
+          (q) => q && (!q.status || q.status === "open") && !(isApprovalQuestion(q) && isApprovalExpired(q, nowMsVal)),
+        );
+        const unfilteredFetch = !queryThreadKey || (scope === "thread" && typeof client.listQuestionsForThread === "function");
+        const routedForChat = new Set(
+          (effectiveAttentionStore.getRoutedProjectsForChat?.(chatKey) ?? EMPTY_LIST)
+            .map((p) => String(p).trim().toLowerCase())
+            .filter(Boolean),
+        );
+        const clearPatches = [];
+        const seenClearKeys = new Set();
+        const snapshotEntries = effectiveAttentionStore.getSnapshot() ?? EMPTY_LIST;
+        for (const entry of snapshotEntries) {
+          if (!entry || entry.state === "none") continue;
+          const isDirectChat = Boolean(
+            (chatKey && entry.chatKey === chatKey)
+            || (!entry.chatKey && threadId && entry.threadId === threadId),
+          );
+          const entryProjLower = typeof entry.project === "string" ? entry.project.trim().toLowerCase() : "";
+          const isRoutedProject = Boolean(unfilteredFetch && entryProjLower && routedForChat.has(entryProjLower));
+          if (!isDirectChat && !isRoutedProject) continue;
+
+          const hasLiveMatch = activeOpenQuestions.some((q) => {
+            const fields = resolveQuestionAttentionTargetFields(q);
+            if (!fields) return false;
+            const qProjLower = typeof fields.project === "string" ? fields.project.trim().toLowerCase() : "";
+            if (entryProjLower && qProjLower !== entryProjLower) return false;
+            if (!entry.chatKey && !entry.threadId) {
+              return Boolean(entryProjLower && qProjLower === entryProjLower);
+            }
+            const entryKey = entry.chatKey ?? entry.threadId;
+            if (fields.chatKey && fields.chatKey === entryKey) return true;
+            if (fields.threadKey && (fields.threadKey === entry.threadId || fields.threadKey === entry.chatKey)) return true;
+            if (fields.href && entry.threadId && fields.href.includes(entry.threadId)) return true;
+            return false;
+          });
+          if (!hasLiveMatch) {
+            const patchItem = {
+              ...(entry.chatKey ? { chatKey: entry.chatKey } : entry.threadId ? { threadId: entry.threadId } : {}),
+              ...(entry.project ? { project: entry.project } : {}),
+              state: "none",
+            };
+            const pKey = `${patchItem.chatKey ?? ""}|${patchItem.threadId ?? ""}|${patchItem.project ?? ""}`;
+            if (!seenClearKeys.has(pKey)) {
+              seenClearKeys.add(pKey);
+              clearPatches.push(patchItem);
+            }
+          }
+        }
+        if (clearPatches.length > 0) {
+          publishAttentionPatch(clearPatches);
+        }
+      }
     } else if (qResult.status === "rejected") {
       firstErr = qResult.reason;
     }
@@ -4380,6 +4460,68 @@ export function NativeBottomPill({
     };
   }, [client, refreshData, disableLiveUpdates, recordSettledQuestion, effectiveAttentionStore]);
 
+  // Subscribe to projects that the left sidebar (pending-requests.js) has routed onto
+  // this thread (e.g. project-scoped questions on external/Inbox threads routed to an
+  // Orchestrator or non-Orchestrator fallback thread), guaranteeing 100% sidebar <-> pill parity.
+  const subscribeRoutedProjects = useCallback(
+    (listener) => (typeof effectiveAttentionStore?.subscribeRoutedProjects === "function"
+      ? effectiveAttentionStore.subscribeRoutedProjects(listener)
+      : () => {}),
+    [effectiveAttentionStore],
+  );
+  const getRoutedProjectsSnapshot = useCallback(
+    () => (typeof effectiveAttentionStore?.getRoutedProjectsForChat === "function" && chatKey
+      ? effectiveAttentionStore.getRoutedProjectsForChat(chatKey)
+      : EMPTY_LIST),
+    [effectiveAttentionStore, chatKey],
+  );
+  const storeRoutedProjects = useSyncExternalStore(
+    subscribeRoutedProjects,
+    getRoutedProjectsSnapshot,
+    getRoutedProjectsSnapshot,
+  );
+  const effectiveRoutedProjects = useMemoHook(() => {
+    const out = [];
+    const seen = new Set();
+    const add = (p) => {
+      if (typeof p !== "string") return;
+      const clean = p.trim();
+      if (!clean) return;
+      const lower = clean.toLowerCase();
+      if (seen.has(lower)) return;
+      seen.add(lower);
+      out.push(clean);
+    };
+    for (const p of storeRoutedProjects) add(p);
+    if (Array.isArray(context?.routedProjects)) {
+      for (const p of context.routedProjects) add(p);
+    }
+    return out.length > 0 ? out : EMPTY_LIST;
+  }, [storeRoutedProjects, context?.routedProjects]);
+
+  const effectiveProjectAliases = useMemoHook(() => {
+    const out = [];
+    const seen = new Set();
+    const add = (p) => {
+      if (typeof p !== "string") return;
+      const clean = p.trim();
+      if (!clean) return;
+      const lower = clean.toLowerCase();
+      if (seen.has(lower)) return;
+      seen.add(lower);
+      out.push(clean);
+    };
+    add(projectKey);
+    add(feedState.project);
+    if (Array.isArray(context?.projectAliases)) {
+      for (const p of context.projectAliases) add(p);
+    }
+    if (typeof context?.projectName === "string" && context.projectName.includes("/")) {
+      add(context.projectName);
+    }
+    return out.length > 0 ? out : EMPTY_LIST;
+  }, [projectKey, feedState.project, context?.projectAliases, context?.projectName]);
+
   // Apply fail-closed scoping to questions and issues.
   const effectiveProjectKey = feedState.loaded ? (feedState.project ?? projectKey) : projectKey;
 
@@ -4398,13 +4540,15 @@ export function NativeBottomPill({
     () => filterQuestionsByScope(rawQuestions, {
       scope,
       projectKey: effectiveProjectKey,
+      projectAliases: effectiveProjectAliases,
+      routedProjects: effectiveRoutedProjects,
       threadId,
       chatKey,
       environmentId,
       subtaskThreadKeys: combinedSubtaskThreadKeys,
       issueIds: scope === "thread" ? feedState.activeTreeIssueIds : undefined,
     }).filter((q) => !q?.status || q.status === "open"),
-    [rawQuestions, scope, effectiveProjectKey, threadId, chatKey, environmentId, combinedSubtaskThreadKeys, feedState.activeTreeIssueIds],
+    [rawQuestions, scope, effectiveProjectKey, effectiveProjectAliases, effectiveRoutedProjects, threadId, chatKey, environmentId, combinedSubtaskThreadKeys, feedState.activeTreeIssueIds],
   );
 
   const regularQuestions = useMemoHook(
@@ -4416,6 +4560,24 @@ export function NativeBottomPill({
     () => scopedQuestionsAll.filter((q) => isApprovalQuestion(q) && !isApprovalExpired(q, effectiveNowMs)),
     [scopedQuestionsAll, effectiveNowMs],
   );
+
+  // When an open approval crosses its expires_at boundary while the pill is open,
+  // immediately clear any corresponding sidebar attention entry so no ghost badge lingers.
+  const clearedExpiredApprovalIdsRef = useRef(new Set());
+  useEffect(() => {
+    if (disableLiveUpdates) return;
+    const expiredNow = scopedQuestionsAll.filter(
+      (q) => q?.id && isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs) && !clearedExpiredApprovalIdsRef.current.has(q.id),
+    );
+    if (expiredNow.length === 0) return;
+    const activeRemaining = rawQuestions.filter(
+      (q) => q && (!q.status || q.status === "open") && !(isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs)),
+    );
+    for (const expired of expiredNow) {
+      clearedExpiredApprovalIdsRef.current.add(expired.id);
+      syncQuestionRemovalToAttention(expired, activeRemaining);
+    }
+  }, [disableLiveUpdates, scopedQuestionsAll, rawQuestions, effectiveNowMs, syncQuestionRemovalToAttention]);
 
   const scopedIssues = useMemoHook(
     () => (feedState.loaded ? feedState.scopedItems : filterIssuesByScope(rawIssues, {
