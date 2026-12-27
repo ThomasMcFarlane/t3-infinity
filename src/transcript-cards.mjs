@@ -885,22 +885,28 @@ export function highlightAndScrollCard(el, {
 
   const acquireClearance = (requiredPaddingBottom) => {
     if (!container || !container.style || requiredPaddingBottom <= 0) return;
+    const needed = Math.ceil(requiredPaddingBottom);
     let state = activeScrollClearances.get(container);
     if (!state) {
+      const baselinePaddingBottom = typeof win?.getComputedStyle === "function"
+        ? Number.parseFloat(win.getComputedStyle(container)?.paddingBottom) || 0
+        : Number.parseFloat(container.style.paddingBottom) || 0;
+      if (needed <= baselinePaddingBottom) return;
       state = {
         count: 0,
         originalPaddingBottom: container.style.paddingBottom ?? "",
+        baselinePaddingBottom,
       };
       activeScrollClearances.set(container, state);
+    } else if (needed <= state.baselinePaddingBottom) {
+      releaseClearance();
+      return;
     }
     if (!clearanceAcquired) {
       state.count += 1;
       clearanceAcquired = true;
     }
-    const computedPad = typeof win?.getComputedStyle === "function"
-      ? Number.parseFloat(win.getComputedStyle(container)?.paddingBottom) || 0
-      : Number.parseFloat(container.style.paddingBottom) || 0;
-    const nextPad = Math.max(computedPad, Math.ceil(requiredPaddingBottom));
+    const nextPad = Math.max(state.baselinePaddingBottom, needed);
     container.style.paddingBottom = `${nextPad}px`;
     container.setAttribute?.("data-t3-highlight-clearance", String(nextPad));
   };

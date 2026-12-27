@@ -1473,3 +1473,203 @@ test("mo-ehbysv R4 #2: two expanded grouped tools with nested body wrappers and 
   assert.equal(flatCards[0].getAttribute("data-t3-card-id"), "moq-flat-1");
   assert.equal(flatCards[1].getAttribute("data-t3-card-id"), "moq-flat-2");
 });
+
+test("mo-ehbysv R6: collapsing .ast-shell from 265px to 52px shrinks or releases clearance against baseline padding", () => {
+  const doc = makeFakeDoc();
+  const pane = doc.createElement("div");
+  pane.setAttribute("data-t3-split-chat", "hq0:thr-r6");
+
+  // Full-height 360x760 scroll container overlapping the bottom pill overlay.
+  const scrollContainer = doc.createElement("div");
+  scrollContainer.setAttribute("data-t3-scroll-container", "true");
+  scrollContainer.style = { overflowY: "auto", paddingBottom: "" };
+  const baseContentHeight = 1200;
+  const containerBottom = 752;
+  scrollContainer.clientHeight = containerBottom;
+  scrollContainer.scrollTop = baseContentHeight - containerBottom;
+  Object.defineProperty(scrollContainer, "scrollHeight", {
+    get() {
+      const pad = Number.parseFloat(scrollContainer.style.paddingBottom) || 0;
+      return baseContentHeight + pad;
+    },
+  });
+  scrollContainer.getBoundingClientRect = () => ({
+    top: 0,
+    bottom: containerBottom,
+    left: 0,
+    right: 360,
+    width: 360,
+    height: containerBottom,
+  });
+
+  const finalCard = buildTranscriptCardElement(doc, {
+    kind: "question",
+    id: "moq-r6-1",
+    title: "R6 collapse shrink test",
+    status: "Open",
+  });
+  finalCard.getBoundingClientRect = () => ({
+    top: 1120 - scrollContainer.scrollTop,
+    bottom: 1184 - scrollContainer.scrollTop,
+    left: 12,
+    right: 348,
+    width: 336,
+    height: 64,
+  });
+  scrollContainer.appendChild(finalCard);
+  pane.appendChild(scrollContainer);
+
+  let shellExpanded = true;
+  let shellVisible = true;
+  const pill = doc.createElement("div");
+  pill.setAttribute("data-t3-native-bottom-pill", "true");
+  pill.setAttribute("data-expanded", "true");
+  pill.className = "t3-native-bottom-pill";
+  pill.getBoundingClientRect = () => ({
+    top: 702,
+    bottom: 754,
+    left: 6,
+    right: 354,
+    width: 348,
+    height: 52,
+  });
+
+  const astShell = doc.createElement("div");
+  astShell.className = "ast-shell";
+  astShell.getBoundingClientRect = () => {
+    if (!shellVisible) return { top: 754, bottom: 754, left: 6, right: 354, width: 348, height: 0 };
+    return shellExpanded
+      ? { top: 489, bottom: 754, left: 6, right: 354, width: 348, height: 265 }
+      : { top: 702, bottom: 754, left: 6, right: 354, width: 348, height: 52 };
+  };
+  pill.appendChild(astShell);
+  pane.appendChild(pill);
+
+  let pillObserverCb = null;
+  class FakePillMO {
+    constructor(cb) { pillObserverCb = cb; }
+    observe() {}
+    disconnect() {}
+  }
+
+  let timerCb = null;
+  const stopHighlight = highlightAndScrollCard(finalCard, {
+    durationMs: 2400,
+    setTimeoutImpl: (fn) => {
+      timerCb = fn;
+      return 88;
+    },
+    clearTimeoutImpl: () => {},
+    requestAnimationFrameImpl: null,
+    MutationObserverImpl: FakePillMO,
+  });
+
+  // 1. Expanded .ast-shell (265px, top 489): obscured = 752 - 489 = 263; + 16px margin = 279px.
+  assert.equal(scrollContainer.style.paddingBottom, "279px");
+  assert.equal(scrollContainer.getAttribute("data-t3-highlight-clearance"), "279");
+
+  // 2. Collapse .ast-shell from 265px to 52px (top 702): obscured = 752 - 702 = 50; + 16px margin = 66px.
+  //    Must shrink immediately from 279px down to 66px (never stay stuck at 279px).
+  shellExpanded = false;
+  pill.setAttribute("data-expanded", "false");
+  pillObserverCb();
+  assert.equal(scrollContainer.style.paddingBottom, "66px");
+  assert.equal(scrollContainer.getAttribute("data-t3-highlight-clearance"), "66");
+
+  // 3. When overlay no longer obscures container, release clearance immediately while highlight is active.
+  shellVisible = false;
+  pill.getBoundingClientRect = () => ({ top: 752, bottom: 804, left: 6, right: 354, width: 348, height: 52 });
+  pillObserverCb();
+  assert.equal(scrollContainer.style.paddingBottom, "");
+  assert.equal(scrollContainer.getAttribute("data-t3-highlight-clearance"), null);
+
+  // 4. Re-expand then test highlight cleanup restores original inline paddingBottom and removes marker.
+  shellVisible = true;
+  shellExpanded = true;
+  pillObserverCb();
+  assert.equal(scrollContainer.style.paddingBottom, "279px");
+  assert.equal(scrollContainer.getAttribute("data-t3-highlight-clearance"), "279");
+
+  timerCb();
+  assert.equal(scrollContainer.style.paddingBottom, "");
+  assert.equal(scrollContainer.getAttribute("data-t3-highlight-clearance"), null);
+  stopHighlight();
+});
+
+test("mo-ehbysv R6: collapsing to a requirement within baseline CSS paddingBottom releases clearance", () => {
+  const doc = makeFakeDoc();
+  let cssBaselinePad = "80px";
+  const fakeWin = {
+    getComputedStyle: (node) => ({
+      paddingBottom: node === scrollContainer ? (scrollContainer.style.paddingBottom || cssBaselinePad) : "0px",
+    }),
+  };
+  doc.defaultView = fakeWin;
+
+  const pane = doc.createElement("div");
+  pane.setAttribute("data-t3-split-chat", "hq0:thr-r6-baseline");
+  pane.ownerDocument = doc;
+
+  const scrollContainer = doc.createElement("div");
+  scrollContainer.setAttribute("data-t3-scroll-container", "true");
+  scrollContainer.style = { overflowY: "auto", paddingBottom: "" };
+  scrollContainer.ownerDocument = doc;
+  scrollContainer.clientHeight = 752;
+  scrollContainer.scrollTop = 448;
+  scrollContainer.scrollHeight = 1200;
+  scrollContainer.getBoundingClientRect = () => ({ top: 0, bottom: 752, left: 0, right: 360, width: 360, height: 752 });
+
+  const card = buildTranscriptCardElement(doc, {
+    kind: "question",
+    id: "moq-r6-baseline",
+    title: "Baseline padding test",
+    status: "Open",
+  });
+  card.ownerDocument = doc;
+  card.getBoundingClientRect = () => ({ top: 600, bottom: 656, left: 12, right: 348, width: 336, height: 56 });
+  scrollContainer.appendChild(card);
+  pane.appendChild(scrollContainer);
+
+  let shellExpanded = true;
+  const pill = doc.createElement("div");
+  pill.setAttribute("data-t3-native-bottom-pill", "true");
+  pill.ownerDocument = doc;
+  pill.getBoundingClientRect = () => ({ top: 702, bottom: 754, left: 6, right: 354, width: 348, height: 52 });
+  const astShell = doc.createElement("div");
+  astShell.className = "ast-shell";
+  astShell.ownerDocument = doc;
+  astShell.getBoundingClientRect = () => (shellExpanded
+    ? { top: 489, bottom: 754, left: 6, right: 354, width: 348, height: 265 }
+    : { top: 702, bottom: 754, left: 6, right: 354, width: 348, height: 52 });
+  pill.appendChild(astShell);
+  pane.appendChild(pill);
+
+  let pillObserverCb = null;
+  class FakePillMO {
+    constructor(cb) { pillObserverCb = cb; }
+    observe() {}
+    disconnect() {}
+  }
+
+  const stopHighlight = highlightAndScrollCard(card, {
+    durationMs: 2400,
+    setTimeoutImpl: () => 89,
+    clearTimeoutImpl: () => {},
+    requestAnimationFrameImpl: null,
+    MutationObserverImpl: FakePillMO,
+  });
+
+  // Expanded: needed = 279 > baseline 80 -> applies 279px.
+  assert.equal(scrollContainer.style.paddingBottom, "279px");
+  assert.equal(scrollContainer.getAttribute("data-t3-highlight-clearance"), "279");
+
+  // Collapsed: needed = 66 <= baseline 80 -> releases clearance and restores original "".
+  shellExpanded = false;
+  pillObserverCb();
+  assert.equal(scrollContainer.style.paddingBottom, "");
+  assert.equal(scrollContainer.getAttribute("data-t3-highlight-clearance"), null);
+
+  stopHighlight();
+  assert.equal(scrollContainer.style.paddingBottom, "");
+  assert.equal(scrollContainer.getAttribute("data-t3-highlight-clearance"), null);
+});
