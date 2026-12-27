@@ -2544,8 +2544,20 @@ test("mo-ra0rim: openRightPanelDeepLink seeds pending deep link before synchrono
 test("isWidgetProtocolRightPanel distinguishes widget-protocol panels from external/direct URLs", () => {
   assert.equal(isWidgetProtocolRightPanel({ id: "momento", url: "https://momento.dynacom.dev/embed/panel" }), true);
   assert.equal(isWidgetProtocolRightPanel({ id: "momento-questions", url: "https://example.com/custom" }), true);
-  assert.equal(isWidgetProtocolRightPanel({ id: "tasks", url: "https://widgets.example.com/embed/panel" }), true);
+  assert.equal(isWidgetProtocolRightPanel({ id: "tasks", url: "http://127.0.0.1:8787/embed/panel" }), true);
   assert.equal(isWidgetProtocolRightPanel({ id: "board", url: "https://momento.example.com/board" }), true);
+  assert.equal(
+    isWidgetProtocolRightPanel({ id: "custom-widget", url: "https://widgets.example.com/embed/panel", widgetProtocol: true }),
+    true,
+  );
+  assert.equal(
+    isWidgetProtocolRightPanel({ id: "slides", url: "https://reports.example/embed/slides" }),
+    false,
+  );
+  assert.equal(
+    isWidgetProtocolRightPanel({ id: "tasks", url: "https://widgets.example.com/embed/panel" }),
+    false,
+  );
   assert.equal(
     isWidgetProtocolRightPanel({ id: "momento", url: "https://momento.dynacom.dev/embed/panel", navigationMode: "direct" }),
     false,

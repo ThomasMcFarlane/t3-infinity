@@ -48,6 +48,7 @@ const EXTERNAL_ONLOAD_REVEAL_DELAY_MS = 350;
 export function isWidgetProtocolRightPanel(panel, resolvedUrl = null) {
   if (!panel || typeof panel !== "object") return false;
   if (panel.navigationMode === "direct") return false;
+  if (panel.widgetProtocol === true) return true;
   const id = typeof panel.id === "string" ? panel.id.trim().toLowerCase() : "";
   if (id === "momento" || id.startsWith("momento-")) return true;
   const rawUrl = typeof resolvedUrl === "string" && resolvedUrl.trim()
@@ -61,7 +62,9 @@ export function isWidgetProtocolRightPanel(panel, resolvedUrl = null) {
     if (host === "momento" || host.startsWith("momento.") || host.includes(".momento.")) {
       return true;
     }
-    if (path.startsWith("/embed/") || path === "/embed") {
+    const isLocalWidgetHost =
+      host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+    if (isLocalWidgetHost && (path.startsWith("/embed/") || path === "/embed")) {
       return true;
     }
   } catch {
