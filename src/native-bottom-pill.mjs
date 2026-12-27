@@ -3404,9 +3404,10 @@ function formatApprovalFieldValue(val) {
 function formatCpuLabel(milli) {
   const num = parseNumericField(milli);
   if (num === null || num <= 0) return null;
-  if (num >= 1000 && num % 1000 === 0) return `${num / 1000} CPU`;
-  if (num >= 1000) return `${(num / 1000).toFixed(1)} CPU`;
-  return `${Math.round(num)}m`;
+  const cores = num / 1000;
+  const formatted = cores.toFixed(2).replace(/\.?0+$/, "");
+  if (formatted === "0") return `${Math.round(num)}m`;
+  return `${formatted} CPU`;
 }
 
 function formatDetailKey(key) {
@@ -3738,7 +3739,7 @@ function lookupThreadTitleInMap(rawId, threadTitles, context = null) {
   return null;
 }
 
-function canonicalThreadIdKey(rawId) {
+function parseCanonicalThreadIdentity(rawId) {
   if (typeof rawId !== "string" || !rawId.trim()) return null;
   let value = rawId.trim();
   try {
@@ -3747,15 +3748,31 @@ function canonicalThreadIdKey(rawId) {
     // Keep raw string when URI component is malformed.
   }
   const parsed = parseScopedThreadId(value);
-  return (parsed?.threadId ?? value).trim() || null;
+  const threadId = (parsed?.threadId ?? value).trim() || null;
+  if (!threadId) return null;
+  const envId = parsed?.envId ? String(parsed.envId).trim() : null;
+  return { envId, threadId };
+}
+
+function canonicalThreadIdKey(rawId) {
+  const identity = parseCanonicalThreadIdentity(rawId);
+  return identity?.threadId ?? null;
+}
+
+function lineageDedupeKey(rawId) {
+  const identity = parseCanonicalThreadIdentity(rawId);
+  if (!identity) return null;
+  return identity.envId ? `${identity.envId}:${identity.threadId}` : identity.threadId;
 }
 
 function isSameThreadIdentifier(a, b) {
   if (!a || !b) return false;
   if (a.trim() === b.trim()) return true;
-  const keyA = canonicalThreadIdKey(a);
-  const keyB = canonicalThreadIdKey(b);
-  return Boolean(keyA && keyB && keyA === keyB);
+  const idA = parseCanonicalThreadIdentity(a);
+  const idB = parseCanonicalThreadIdentity(b);
+  if (!idA || !idB || idA.threadId !== idB.threadId) return false;
+  if (idA.envId && idB.envId && idA.envId !== idB.envId) return false;
+  return true;
 }
 
 function normalizeThreadNavigationTarget(rawId, safeHref) {
@@ -3931,9 +3948,10 @@ export function resolveApprovalMetadata(question, context = {}) {
     || (canUseContextProject ? contextProjectKey : null)
     || null;
 
+  const canUseMetaProjectName = !payloadProjectKey || Boolean(metaProjectKey && payloadProjectKey === metaProjectKey);
   const resolvedProjectName =
     payloadProjectName
-    || metaProjectName
+    || (canUseMetaProjectName ? metaProjectName : null)
     || (canUseContextProject && (!resolvedProjectKey || resolvedProjectKey === contextProjectKey) ? contextProjectName : null)
     || null;
 
@@ -3971,7 +3989,7 @@ export function resolveApprovalMetadata(question, context = {}) {
         ?.trim() ?? null;
     }
     if (!rawId && !explicitTitle) return;
-    const dedupeKey = canonicalThreadIdKey(rawId) || explicitTitle;
+    const dedupeKey = lineageDedupeKey(rawId) || explicitTitle;
     const existingIdx = seenLineageIdxByKey.get(dedupeKey);
 
     const mappedTitle = rawId ? resolveLineageLookupValue(lineageTitlesMap, rawId, idx) : null;
@@ -4063,6 +4081,17 @@ export function extractApprovalDetails(approval, askedBy = null) {
     approval.subject && typeof approval.subject === "object" ? approval.subject : null,
     approval,
   ].filter(Boolean);
+  const representedResourceValues = new Map();
+  const recordRepresentedResource = (label, formatted) => {
+    if (!label || !formatted) return;
+    const key = label.toLowerCase();
+    let set = representedResourceValues.get(key);
+    if (!set) {
+      set = new Set();
+      representedResourceValues.set(key, set);
+    }
+    set.add(formatted);
+  };
   for (const spec of APPROVAL_PAIRED_RESOURCE_SPECS) {
     const currentRaw = pickFirstResourceValue(resourceSources, spec.currentKeys);
     const requestedRaw = pickFirstResourceValue(resourceSources, spec.requestedKeys);
@@ -4071,23 +4100,34 @@ export function extractApprovalDetails(approval, askedBy = null) {
     const requestedFmt = requestedRaw !== null ? spec.format(requestedRaw) : null;
     if (currentFmt && requestedFmt) {
       pushRow(spec.label, `${currentFmt} -> ${requestedFmt}`);
+      recordRepresentedResource(spec.label, requestedFmt);
     } else if (requestedFmt) {
       pushRow(spec.label, requestedFmt);
+      recordRepresentedResource(spec.label, requestedFmt);
     } else if (currentFmt) {
       pushRow(`Current ${spec.label.toLowerCase()}`, currentFmt);
     } else if (singleRaw !== null) {
       const singleFmt = spec.format(singleRaw);
-      if (singleFmt) pushRow(spec.label, singleFmt);
+      if (singleFmt) {
+        pushRow(spec.label, singleFmt);
+        recordRepresentedResource(spec.label, singleFmt);
+      }
     }
   }
   if (Array.isArray(approval.controls)) {
     for (const control of approval.controls) {
-      if (control?.type === "memory_slider" && control.requested_bytes != null && !seenLabels.has("memory")) {
+      if (control?.type === "memory_slider" && control.requested_bytes != null) {
         const memLabel = formatBytes(control.requested_bytes);
-        if (memLabel) pushRow("Memory", memLabel);
-      } else if (control?.type === "cpu_slider" && control.requested_milli != null && !seenLabels.has("cpu")) {
+        if (memLabel && !representedResourceValues.get("memory")?.has(memLabel)) {
+          pushRow(seenLabels.has("memory") ? "Requested memory" : "Memory", memLabel);
+          recordRepresentedResource("Memory", memLabel);
+        }
+      } else if (control?.type === "cpu_slider" && control.requested_milli != null) {
         const cpuLabel = formatCpuLabel(control.requested_milli);
-        if (cpuLabel) pushRow("CPU", cpuLabel);
+        if (cpuLabel && !representedResourceValues.get("cpu")?.has(cpuLabel)) {
+          pushRow(seenLabels.has("cpu") ? "Requested CPU" : "CPU", cpuLabel);
+          recordRepresentedResource("CPU", cpuLabel);
+        }
       }
     }
   }
@@ -9651,7 +9691,9 @@ export function NativeBottomPill({
         const momentoRows = momentoApprovals.map((q) => {
           const entryKey = `momento:${q.id}`;
           const cardTitle = q.approval?.title || q.title || "Approval required";
-          const qProject = q.project ?? projectKey ?? null;
+          const qResolvedMeta = resolveApprovalMetadata(q, context);
+          const qProject = qResolvedMeta.project?.projectKey ?? qResolvedMeta.project?.projectName ?? null;
+          const qProjectName = qResolvedMeta.project?.projectName ?? null;
           const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles);
           const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : "Approval";
           const expiryRaw = getApprovalExpiryValue(q);
@@ -9689,6 +9731,7 @@ export function NativeBottomPill({
                   }, "b"),
                   renderMetaProjectLine(jsx, {
                     projectKey: qProject,
+                    projectName: qProjectName,
                     iconUrl: resolveProjectIconUrl(qProject),
                     allowedIconOrigins,
                     onIconError: handleProjectIconError,
@@ -10045,7 +10088,8 @@ export function NativeBottomPill({
                     ...(denyOption?.description ? [{ label: denyLabel, description: denyOption.description }] : []),
                   ]
                   : EMPTY_LIST;
-                const qProject = q.project ?? projectKey ?? null;
+                const qProject = resolvedMeta.project?.projectKey ?? resolvedMeta.project?.projectName ?? null;
+                const qProjectName = resolvedMeta.project?.projectName ?? null;
                 const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles);
                 const qThreadTarget = resolveQuestionThreadTarget(q);
                 const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, q.id);
@@ -10089,6 +10133,7 @@ export function NativeBottomPill({
                         }, "row"),
                         renderMetaProjectLine(jsx, {
                           projectKey: qProject,
+                          projectName: qProjectName,
                           iconUrl: resolveProjectIconUrl(qProject),
                           allowedIconOrigins,
                           onIconError: handleProjectIconError,

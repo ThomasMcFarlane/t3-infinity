@@ -3129,6 +3129,7 @@ test("mo-h1d9zw R3: pod_exec preserves differing target.pod as Target pod and al
     ["Target pod", "postgres-primary-0"],
     ["Target namespace", "databases"],
     ["Memory", "8 GiB"],
+    ["Requested memory", "64 GiB"],
     ["CPU", "8 CPU"],
   ]);
   localHost.cleanup();
@@ -14516,4 +14517,218 @@ test("mo-xhe8u7 R1: lineage_entries raw IDs appear in Technical details and scop
   assert.ok(lineageTech, "Technical details must include Lineage from lineage_entries");
   assert.match(lineageTech.value, /mcp:launch:11111111222222223333333344444444/);
   assert.match(lineageTech.value, /hq0:mcp:launch:99999999888888887777777766666666/);
+});
+
+test("mo-xhe8u7 R2-1: inbox and all scopes never show active checkout project in approval list or detail headers", () => {
+  for (const scope of ["inbox", "all"]) {
+    const qOther = {
+      id: `q-${scope}-other`,
+      title: "Raise pod memory",
+      approval: {
+        action: "pod_raise",
+        title: "Raise pod memory",
+        subject: {
+          project_key: "billing",
+          thread: "hq1:billing-worker",
+        },
+      },
+    };
+    const qMissing = {
+      id: `q-${scope}-missing`,
+      title: "Missing project approval",
+      approval: {
+        action: "pod_raise",
+        title: "Missing project approval",
+        subject: {
+          thread: "hq1:unknown-worker",
+        },
+      },
+    };
+    const localHost = makeStatefulReact();
+    const fakeClient = {
+      async listIssues() { return []; },
+      async listQuestions() { return [qOther, qMissing]; },
+      async answerQuestion() { return { ok: true }; },
+      async dismissQuestion() { return { ok: true }; },
+    };
+    const renderScope = () => {
+      localHost.reset();
+      const t = NativeBottomPill({
+        React: localHost.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: fakeClient,
+        context: {
+          chatKey: "hq0:active-thread",
+          threadId: "active-thread",
+          environmentId: "hq0",
+          projectKey: "ThomasMcFarlane/t3-infinity",
+          projectName: "T3 Infinity",
+          scope,
+        },
+        initialIssues: [],
+        initialQuestions: [qOther, qMissing],
+        disableLiveUpdates: true,
+        initialExpanded: true,
+        initialTab: "approval",
+      });
+      localHost.flush();
+      return t;
+    };
+
+    const listTree = renderScope();
+    const otherRow = findOne(listTree, (n) => n.props?.["data-t3-pill-approval-row"] === `momento:q-${scope}-other`);
+    const missingRow = findOne(listTree, (n) => n.props?.["data-t3-pill-approval-row"] === `momento:q-${scope}-missing`);
+    assert.ok(otherRow);
+    assert.ok(missingRow);
+    assert.match(JSON.stringify(otherRow), /billing/);
+    assert.doesNotMatch(JSON.stringify(otherRow), /T3 Infinity|t3-infinity/);
+    assert.doesNotMatch(JSON.stringify(missingRow), /T3 Infinity|t3-infinity/);
+
+    const otherDetailTree = openApprovalRow(listTree, renderScope, `momento:q-${scope}-other`);
+    const otherMeta = findOne(otherDetailTree, (n) => n.props?.className === "ast-qmeta");
+    assert.ok(otherMeta);
+    assert.match(JSON.stringify(otherMeta), /billing/);
+    assert.doesNotMatch(JSON.stringify(otherMeta), /T3 Infinity|t3-infinity/);
+
+    const backBtn = findOne(otherDetailTree, (n) => n.props?.["data-ap-back-list"] === "1");
+    assert.ok(backBtn);
+    backBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    const backList = renderScope();
+    const missingDetailTree = openApprovalRow(backList, renderScope, `momento:q-${scope}-missing`);
+    const missingMeta = findOne(missingDetailTree, (n) => n.props?.className === "ast-qmeta");
+    assert.ok(missingMeta);
+    assert.doesNotMatch(JSON.stringify(missingMeta), /T3 Infinity|t3-infinity/);
+  }
+});
+
+test("mo-xhe8u7 R2-2: explicit billing project key does not inherit unrelated parent project display name", () => {
+  const threadProjectMeta = new Map([
+    ["hq0:parent-orch", { projectKey: "DynacomSolutions/orchestrator-console", projectName: "Orchestrator console" }],
+  ]);
+
+  const metaMismatch = resolveApprovalMetadata(
+    {
+      id: "q-billing",
+      approval: {
+        subject: {
+          project_key: "billing",
+          thread: "hq0:child-worker",
+          lineage_entries: ["hq0:parent-orch"],
+        },
+      },
+    },
+    { threadProjectMeta },
+  );
+  assert.equal(metaMismatch.project?.projectKey, "billing");
+  assert.equal(metaMismatch.project?.projectName, null);
+  assert.equal(metaMismatch.project?.displayLabel, "billing");
+
+  const metaNoExplicitKey = resolveApprovalMetadata(
+    {
+      id: "q-inherit",
+      approval: {
+        subject: {
+          thread: "hq0:child-worker",
+          lineage_entries: ["hq0:parent-orch"],
+        },
+      },
+    },
+    { threadProjectMeta },
+  );
+  assert.equal(metaNoExplicitKey.project?.projectKey, "DynacomSolutions/orchestrator-console");
+  assert.equal(metaNoExplicitKey.project?.displayLabel, "Orchestrator console");
+
+  const metaMatchingKey = resolveApprovalMetadata(
+    {
+      id: "q-match",
+      approval: {
+        subject: {
+          project_key: "DynacomSolutions/orchestrator-console",
+          thread: "hq0:child-worker",
+          lineage_entries: ["hq0:parent-orch"],
+        },
+      },
+    },
+    { threadProjectMeta },
+  );
+  assert.equal(metaMatchingKey.project?.displayLabel, "Orchestrator console");
+});
+
+test("mo-xhe8u7 R2-3: slider deduplication preserves differing requested memory/CPU values", () => {
+  const mismatch = extractApprovalDetails({
+    target: {
+      memory_bytes: 8 * 1024 ** 3,
+      cpu_milli: 2000,
+    },
+    controls: [
+      { type: "memory_slider", requested_bytes: 64 * 1024 ** 3 },
+      { type: "cpu_slider", requested_milli: 8000 },
+    ],
+  });
+  assert.deepEqual(mismatch, [
+    { label: "Memory", value: "8 GiB" },
+    { label: "CPU", value: "2 CPU" },
+    { label: "Requested memory", value: "64 GiB" },
+    { label: "Requested CPU", value: "8 CPU" },
+  ]);
+
+  const matching = extractApprovalDetails({
+    target: {
+      current_memory_bytes: 2 * 1024 ** 3,
+      requested_memory_bytes: 8 * 1024 ** 3,
+      current_cpu_milli: 1000,
+      requested_cpu_milli: 4000,
+    },
+    controls: [
+      { type: "memory_slider", requested_bytes: 8 * 1024 ** 3 },
+      { type: "cpu_slider", requested_milli: 4000 },
+    ],
+  });
+  assert.deepEqual(matching, [
+    { label: "Memory", value: "2 GiB -> 8 GiB" },
+    { label: "CPU", value: "1 CPU -> 4 CPU" },
+  ]);
+});
+
+test("mo-xhe8u7 R2-4: lineage dedup preserves environment identity when hq1 parent shares local ID with hq0 leaf", () => {
+  const sharedLocalId = "mcp:launch:aaaa1111bbbb2222cccc3333dddd4444";
+  const meta = resolveApprovalMetadata({
+    id: "q-cross-env-lineage",
+    approval: {
+      subject: {
+        thread: `hq0:${sharedLocalId}`,
+        lineage_entries: [
+          { id: `hq1:${sharedLocalId}`, title: "HQ1 Parent" },
+          { id: `hq0:${sharedLocalId}`, title: "HQ0 Leaf" },
+        ],
+      },
+    },
+  });
+
+  assert.equal(meta.lineage.length, 1, "hq1 parent sharing local ID with hq0 leaf must be preserved");
+  assert.equal(meta.lineage[0].label, "HQ1 Parent");
+  assert.equal(meta.lineage[0].target?.environmentId, "hq1");
+});
+
+test("mo-xhe8u7 R2-5: CPU formatting preserves up to 2 decimal places trimmed", () => {
+  const details = extractApprovalDetails({
+    controls: [
+      { type: "cpu_slider", requested_milli: 1250 },
+    ],
+  });
+  assert.deepEqual(details, [{ label: "CPU", value: "1.25 CPU" }]);
+
+  assert.deepEqual(
+    extractApprovalDetails({ target: { cpu_milli: 4000 } }),
+    [{ label: "CPU", value: "4 CPU" }],
+  );
+  assert.deepEqual(
+    extractApprovalDetails({ target: { cpu_milli: 500 } }),
+    [{ label: "CPU", value: "0.5 CPU" }],
+  );
+  assert.deepEqual(
+    extractApprovalDetails({ target: { cpu_milli: 1500 } }),
+    [{ label: "CPU", value: "1.5 CPU" }],
+  );
 });
