@@ -798,6 +798,114 @@ test("mo-514hua R2: colon phrase headers, URL lines, and domain names stay visib
   }
 });
 
+test("mo-514hua R3: non-bridge header keys, event-shaped prose, and multi-segment domains stay visible", () => {
+  const jsx = createFakeJsx();
+  const React = createFakeReact();
+  const sentinelUser = { kind: "user-bubble" };
+  const sentinelAuto = { kind: "auto-bubble" };
+  const sentinelBubble = { kind: "raw-queued-bubble" };
+  const sentinelActions = { kind: "queued-actions" };
+
+  const proseSamples = [
+    "[momento-bridge]\n10:30 works for me.",
+    "[momento-bridge]\nSteps: open the chat and retry the request.",
+    "[momento-bridge] alert.raised appears twice",
+    "[momento-bridge] status.example.de is down",
+    "[momento-bridge]\nstatus.example.de",
+    "[momento-bridge] alert.de is down",
+  ];
+
+  for (const prose of proseSamples) {
+    assert.equal(parseSystemEventMessage(prose), null, `expected prose not to parse: ${prose}`);
+    assert.equal(
+      parseSystemEventMessage(prose, { message: { creationSource: "web", createdBy: "user" } }),
+      null,
+      `expected web prose not to parse: ${prose}`,
+    );
+
+    const timelineOut = renderSystemEventOrUserRow({
+      React,
+      jsx,
+      row: { message: { text: prose } },
+      parsedMessage: { text: prose, attribution: null },
+      renderAutomation: () => sentinelAuto,
+      renderUser: () => sentinelUser,
+    });
+    assert.equal(timelineOut, sentinelUser, `expected timeline prose to stay a user bubble: ${prose}`);
+
+    const queuedOut = renderQueuedSystemEventOrBubble({
+      React,
+      jsx,
+      message: { text: prose },
+      previewText: prose,
+      isEditing: false,
+      renderBubble: () => sentinelBubble,
+      renderActions: () => sentinelActions,
+    });
+    assert.equal(queuedOut, sentinelBubble, `expected queued prose to stay a raw bubble: ${prose}`);
+  }
+
+  // Known structured bridge metadata keys and delimited two-segment dotted event headers still collapse
+  for (const structured of [
+    "[momento-bridge]\nseverity: P1\ntitle: Pod CrashLoopBackOff",
+    "[momento-bridge]\nquestion_id: moq-42\nstatus: pending",
+    "[momento-bridge] alert.raised: Disk 95% full on eu4",
+    "[momento-bridge] alert.raised — Disk 95% full on eu4",
+    "[momento-bridge] alert.raised – Disk 95% full on eu4",
+    "[momento-bridge] alert.raised | P1",
+    "[momento-bridge] alert.auto_resolved",
+  ]) {
+    const parsed = parseSystemEventMessage(structured);
+    assert.ok(parsed, `expected structured delivery to parse: ${structured}`);
+    assert.equal(parsed.badge, "Momento");
+  }
+});
+
+test("mo-514hua R3: light-mode badge and answer text contrast meets WCAG AA (>= 4.5:1)", () => {
+  const css = fs.readFileSync(new URL("../src/system-event-rows.css", import.meta.url), "utf8");
+
+  const hexToRgb = (hex) => [
+    parseInt(hex.slice(1, 3), 16),
+    parseInt(hex.slice(3, 5), 16),
+    parseInt(hex.slice(5, 7), 16),
+  ];
+  const luminance = ([r, g, b]) => {
+    const lin = [r, g, b].map((c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+  };
+  const contrastRatio = (fg, bg) => {
+    const l1 = luminance(fg);
+    const l2 = luminance(bg);
+    const [hi, lo] = l1 >= l2 ? [l1, l2] : [l2, l1];
+    return (hi + 0.05) / (lo + 0.05);
+  };
+  const blend = (a, b, w) => a.map((v, i) => v * w + b[i] * (1 - w));
+
+  for (const selector of [".t3-system-event-badge", ".t3-system-event-answer"]) {
+    const escaped = selector.replace(".", "\\.");
+    const lightRule = new RegExp(`:root:not\\(\\.dark\\)\\s+${escaped}\\s*\\{([^}]*)\\}`).exec(css);
+    assert.ok(lightRule, `expected :root:not(.dark) ${selector} rule`);
+    const mixMatch = /color:\s*color-mix\(in srgb,\s*var\(--message-foreground,\s*var\(--foreground,\s*(#[0-9a-fA-F]{6})\)\)\s+(\d+)%,\s*var\(--muted-foreground,\s*(#[0-9a-fA-F]{6})\)\)/.exec(
+      lightRule[1],
+    );
+    assert.ok(mixMatch, `expected color-mix rule on :root:not(.dark) ${selector}`);
+
+    const weight = Number(mixMatch[2]) / 100;
+    const fgFallback = hexToRgb(mixMatch[1]);
+    const mutedFallback = hexToRgb(mixMatch[3]);
+    for (const muted of [mutedFallback, hexToRgb("#71717a"), hexToRgb("#737373")]) {
+      const mixed = blend(fgFallback, muted, weight);
+      for (const bgHex of ["#ffffff", "#f4f4f5", "#ececef", "#e4e4e7"]) {
+        const ratio = contrastRatio(mixed, hexToRgb(bgHex));
+        assert.ok(ratio >= 4.5, `expected ${selector} contrast >= 4.5:1 on ${bgHex}, got ${ratio.toFixed(2)}:1`);
+      }
+    }
+  }
+});
+
 test("summariseAnswers handles arrays, empty objects, primitives, and truncation", () => {
   assert.equal(summariseAnswers(["a", "b", "c"]), "a, b, c");
   assert.equal(summariseAnswers({}), "{}");

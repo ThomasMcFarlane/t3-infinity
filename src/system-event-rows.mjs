@@ -8,7 +8,116 @@ const MOMENTO_AUTOMATED_DELIVERY_RE = /^\[momento-bridge:\s*automated delivery\b
 const MOMENTO_KNOWN_ENVELOPE_RE = /^\[momento-bridge:\s*(?:alert|escalation|question|approval|decision|notification|bridge|event|delivery|status|reminder|digest|update|board|task|momento)(?:\s*\]|\s*[:—–|,])/i;
 const MOMENTO_KNOWN_HEADER_WORD_RE = /^(?:automated|alert|escalation|question|approval|decision|notification|bridge|event|delivery|status|reminder|digest|update|board|task|momento)\s*[:—–|]/i;
 const T3_RELAY_WRAPPER_RE = /^\[T3 Code:[^\]]*\]\s*/i;
-const BARE_EVENT_TYPE_RE = /^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+$/i;
+const BARE_EVENT_TYPE_RE = /^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*$/i;
+const DOTTED_EVENT_HEADER_RE = /^([a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*)(?:\s*$|\s*[:—–|])/i;
+const KNOWN_BRIDGE_HEADER_KEYS = new Set([
+  "action",
+  "actor",
+  "answer_source",
+  "answered_by",
+  "answers",
+  "approval",
+  "approval_id",
+  "bridge",
+  "decision",
+  "delivery",
+  "environment",
+  "event",
+  "from",
+  "id",
+  "issue",
+  "kind",
+  "link",
+  "priority",
+  "project",
+  "question",
+  "question_id",
+  "reason",
+  "scope",
+  "severity",
+  "source",
+  "state",
+  "status",
+  "summary",
+  "thread",
+  "thread_id",
+  "timestamp",
+  "title",
+  "to",
+  "ts",
+  "type",
+  "url",
+]);
+const KNOWN_EVENT_ACTIONS = new Set([
+  "acked",
+  "acknowledged",
+  "added",
+  "answered",
+  "approved",
+  "assigned",
+  "blocked",
+  "canceled",
+  "cancelled",
+  "changed",
+  "claimed",
+  "closed",
+  "commented",
+  "completed",
+  "confirmed",
+  "created",
+  "deferred",
+  "deleted",
+  "delivered",
+  "denied",
+  "dismissed",
+  "done",
+  "escalated",
+  "expired",
+  "failed",
+  "finished",
+  "fired",
+  "flagged",
+  "granted",
+  "ignored",
+  "linked",
+  "merged",
+  "moved",
+  "muted",
+  "opened",
+  "passed",
+  "paused",
+  "pending",
+  "posted",
+  "promoted",
+  "queued",
+  "raised",
+  "received",
+  "recovered",
+  "rejected",
+  "removed",
+  "reopened",
+  "requested",
+  "resolved",
+  "restarted",
+  "resumed",
+  "retried",
+  "revoked",
+  "running",
+  "scheduled",
+  "sent",
+  "skipped",
+  "snoozed",
+  "started",
+  "stopped",
+  "submitted",
+  "succeeded",
+  "synced",
+  "triggered",
+  "unblocked",
+  "updated",
+  "verified",
+  "warning",
+]);
 const KNOWN_EVENT_NAMESPACES = new Set([
   "alert",
   "approval",
@@ -88,11 +197,27 @@ function normaliseLower(value) {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
 }
 
+function isKnownEventAction(action) {
+  if (!action) return false;
+  if (KNOWN_EVENT_ACTIONS.has(action)) return true;
+  return /^[a-z][a-z0-9]*_[a-z0-9_]+$/.test(action);
+}
+
 function isDottedEventType(token) {
-  if (typeof token !== "string" || !BARE_EVENT_TYPE_RE.test(token)) return false;
-  const parts = token.toLowerCase().split(".");
-  if (COMMON_DOMAIN_TLDS.has(parts[parts.length - 1])) return false;
-  return KNOWN_EVENT_NAMESPACES.has(parts[0]);
+  if (typeof token !== "string") return false;
+  const trimmed = token.trim();
+  if (!BARE_EVENT_TYPE_RE.test(trimmed)) return false;
+  const parts = trimmed.toLowerCase().split(".");
+  if (parts.length !== 2) return false;
+  if (COMMON_DOMAIN_TLDS.has(parts[1])) return false;
+  return KNOWN_EVENT_NAMESPACES.has(parts[0]) && isKnownEventAction(parts[1]);
+}
+
+function extractDottedEventHeader(restHeader) {
+  if (typeof restHeader !== "string") return null;
+  const match = DOTTED_EVENT_HEADER_RE.exec(restHeader.trim());
+  if (!match) return null;
+  return isDottedEventType(match[1]) ? match[1] : null;
 }
 
 function parseHeaderLine(line) {
@@ -208,7 +333,8 @@ function hasLeadingStructuredHeader(bodyLines) {
   for (let i = 0; i < bodyLines.length; i += 1) {
     const line = bodyLines[i];
     if (line.trim() === "") continue;
-    return parseHeaderLine(line) !== null;
+    const header = parseHeaderLine(line);
+    return header !== null && KNOWN_BRIDGE_HEADER_KEYS.has(header.key);
   }
   return false;
 }
@@ -278,9 +404,10 @@ export function parseSystemEventMessage(text, options = {}) {
     }
   }
 
-  const eventType = restHeader ? restHeader.split(/\s+/, 1)[0] : "";
+  const dottedEventType = extractDottedEventHeader(restHeader);
+  const eventType = dottedEventType || (restHeader ? restHeader.split(/\s+/, 1)[0] : "");
   const isStructuredMomentoBracket = isMomentoBracket && (
-    isDottedEventType(eventType) ||
+    dottedEventType !== null ||
     MOMENTO_KNOWN_HEADER_WORD_RE.test(restHeader) ||
     hasLeadingStructuredHeader(bodyLines)
   );

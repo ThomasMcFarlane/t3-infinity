@@ -71,6 +71,10 @@
   white-space: nowrap;
 }
 
+:root:not(.dark) .t3-system-event-badge {
+  color: color-mix(in srgb, var(--message-foreground, var(--foreground, #18181b)) 72%, var(--muted-foreground, #52525b));
+}
+
 .t3-system-event-state {
   flex: 0 0 auto;
   padding: 0.0625rem 0.375rem;
@@ -123,6 +127,10 @@
   white-space: nowrap;
   color: var(--muted-foreground, inherit);
   font-size: 0.8125rem;
+}
+
+:root:not(.dark) .t3-system-event-answer {
+  color: color-mix(in srgb, var(--message-foreground, var(--foreground, #18181b)) 72%, var(--muted-foreground, #52525b));
 }
 
 .t3-system-event-chevron {
