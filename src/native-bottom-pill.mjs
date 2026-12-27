@@ -2347,6 +2347,12 @@ export function NativeBottomPill({
   const activeFocusedPromptRef = useRef(null);
   const dirtyPromptsRef = useRef(new Set());
   const draftMutationSeqRef = useRef(0);
+  const draftRequestSeqRef = useRef(0);
+  const draftClientIdRef = useRef(
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `t3-pill-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+  );
   const lastLocalDraftSeqByPromptRef = useRef(new Map());
   const draftsByQuestionIdRef = useRef(draftsByQuestionId);
   draftsByQuestionIdRef.current = draftsByQuestionId;
@@ -2555,7 +2561,14 @@ export function NativeBottomPill({
     }
     entry.pendingPrompts.clear();
 
-    const serializedSize = JSON.stringify({ draft_answers: batchPayload, merge: true }).length;
+    const clientId = draftClientIdRef.current;
+    const clientSeq = draftRequestSeqRef.current + 1;
+    const serializedSize = JSON.stringify({
+      draft_answers: batchPayload,
+      merge: true,
+      client_id: clientId,
+      client_seq: clientSeq,
+    }).length;
     if (serializedSize > 32768) {
       setErrorByQuestionId((prev) => ({
         ...prev,
@@ -2564,6 +2577,7 @@ export function NativeBottomPill({
       return;
     }
 
+    draftRequestSeqRef.current = clientSeq;
     entry.inFlight = true;
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     entry.inFlightController = controller;
@@ -2571,6 +2585,8 @@ export function NativeBottomPill({
     entry.keepalive = false;
     Promise.resolve(client.saveQuestionDraft(questionId, batchPayload, {
       merge: true,
+      clientId,
+      clientSeq,
       ...(useKeepalive ? { keepalive: true } : {}),
       ...(controller ? { signal: controller.signal } : {}),
     }))
@@ -2843,15 +2859,28 @@ export function NativeBottomPill({
         entry.pendingPrompts.clear();
       }
       for (const [questionId, batchPayload] of payloadsByQuestion.entries()) {
-        const serializedSize = JSON.stringify({ draft_answers: batchPayload, merge: true }).length;
+        const clientId = draftClientIdRef.current;
+        const clientSeq = draftRequestSeqRef.current + 1;
+        const serializedSize = JSON.stringify({
+          draft_answers: batchPayload,
+          merge: true,
+          client_id: clientId,
+          client_seq: clientSeq,
+        }).length;
         if (serializedSize > 32768) continue;
+        draftRequestSeqRef.current = clientSeq;
         const batchItems = [...(batchItemsByQuestion.get(questionId)?.values() ?? [])];
         const entry = draftSaveQueueByQuestionRef.current.get(questionId);
         if (entry?.inFlightController) {
           entry.inFlightController.abort();
           entry.inFlightController = null;
         }
-        Promise.resolve(client.saveQuestionDraft(questionId, batchPayload, { merge: true, keepalive: Boolean(keepalive) }))
+        Promise.resolve(client.saveQuestionDraft(questionId, batchPayload, {
+          merge: true,
+          keepalive: Boolean(keepalive),
+          clientId,
+          clientSeq,
+        }))
           .then((updatedQuestion) => {
             if (updatedQuestion === null) {
               terminalDraftQuestionIdsRef.current.add(questionId);

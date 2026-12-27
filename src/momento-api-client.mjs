@@ -2122,16 +2122,27 @@ export function createMomentoApiClient({
     });
   }
 
-  async function saveQuestionDraft(id, draftAnswers, { merge = true, keepalive = false, signal } = {}) {
+  async function saveQuestionDraft(id, draftAnswers, { merge = true, keepalive = false, signal, clientId = null, clientSeq = null } = {}) {
     if (typeof id !== "string" || !id.trim()) {
       throw new Error("Question ID is required.");
     }
+    const body = {
+      draft_answers: draftAnswers,
+      merge: Boolean(merge),
+    };
+    const validClientId = typeof clientId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(clientId)
+      ? clientId
+      : null;
+    const validClientSeq = Number.isSafeInteger(clientSeq) && clientSeq >= 1
+      ? clientSeq
+      : null;
+    if (validClientId && validClientSeq !== null) {
+      body.client_id = validClientId;
+      body.client_seq = validClientSeq;
+    }
     const response = await authedFetch(`/api/v1/questions/${encodeURIComponent(id.trim())}/draft`, {
       method: "PUT",
-      body: {
-        draft_answers: draftAnswers,
-        merge: Boolean(merge),
-      },
+      body,
       keepalive: Boolean(keepalive),
       signal,
     });

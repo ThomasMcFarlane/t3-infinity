@@ -9,6 +9,7 @@ import {
   MAX_PROMPT_MEDIA_ITEMS,
   MAX_QUESTION_MEDIA_ITEMS,
   buildApprovalAnswerBody,
+  buildPromptDraftPayload,
   buildStructuredAnswers,
   collectAuthorizedMediaEntries,
   collectAuthorizedMediaUrls,
@@ -4775,7 +4776,7 @@ test("NativeBottomPill keys media cache by kind:url across same prompt and quest
     renderSeq();
     await new Promise((r) => setTimeout(r, 25));
     const treeVid = renderSeq();
-    assert.equal(fetchCalls.length, 2, "transition from image to video must refetch with video kind check");
+    assert.equal(fetchCalls.filter((u) => u.includes("/attachments/")).length, 2, "transition from image to video must refetch with video kind check");
     assert.equal(findOne(treeVid, (n) => n.type === "video" && n.props?.className === "ast-qmedia-video"), null);
     const errFig2 = findOne(
       treeVid,
@@ -5855,5 +5856,121 @@ test("NativeBottomPill R4: auth_backoff recovery drains unsaved edits, hidden ke
     const errNode = findOne(tree, (n) => String(n.props?.className ?? "").includes("ast-qerr"));
     assert.equal(errNode, null, "stale 400 error cleared after newer queued edit succeeded");
     host.cleanup();
+  }
+});
+
+test("NativeBottomPill & MomentoApiClient: sends stable client_id and strictly monotonic client_seq across queued and pagehide keepalive draft PUTs (mo-5kqpo9 / mo-kl1hjh)", async () => {
+  // 1. Client serialization & validation of client_id / client_seq.
+  const bodies = [];
+  const apiClient = createMomentoApiClient({
+    origin: "https://momento.example",
+    fetchImpl: async (url, init) => {
+      if (String(url).includes("/api/v1/auth/tailscale-widget-token")) {
+        return new Response(JSON.stringify({ token: "tok", expires_in: 3600 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      bodies.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(JSON.stringify({ id: "moq-seq", status: "open" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  await apiClient.saveQuestionDraft("moq-seq", { q1: { free_text: "a" } }, { merge: true });
+  await apiClient.saveQuestionDraft("moq-seq", { q1: { free_text: "b" } }, { merge: true, clientId: "tab-1", clientSeq: 1 });
+  assert.equal("client_id" in bodies[0], false, "omits client_id when not provided");
+  assert.equal("client_seq" in bodies[0], false, "omits client_seq when not provided");
+  assert.equal(bodies[1].client_id, "tab-1");
+  assert.equal(bodies[1].client_seq, 1);
+
+  await apiClient.saveQuestionDraft("moq-seq", { q1: { free_text: "bad1" } }, { clientId: "tab-1" });
+  await apiClient.saveQuestionDraft("moq-seq", { q1: { free_text: "bad2" } }, { clientId: "tab-1", clientSeq: 0 });
+  assert.equal("client_id" in bodies[2], false, "omits client_id when clientSeq is missing");
+  assert.equal("client_seq" in bodies[2], false, "omits client_seq when clientSeq is missing");
+  assert.equal("client_id" in bodies[3], false, "omits client_id when clientSeq is invalid (0)");
+  assert.equal("client_seq" in bodies[3], false, "omits client_seq when clientSeq is invalid (0)");
+
+  // 2. NativeBottomPill sends a stable valid clientId and strictly increasing clientSeq including pagehide abort -> keepalive flush.
+  const winListeners = new Map();
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  globalThis.window = {
+    addEventListener(name, fn) { winListeners.set(name, fn); },
+    removeEventListener(name) { winListeners.delete(name); },
+  };
+  globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} };
+  try {
+    const calls = [];
+    const baseQuestion = {
+      id: "moq-seq-pill",
+      title: "Monotonic seq test",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_key: "hq0:t-seq",
+      prompts: [
+        {
+          id: "q1",
+          prompt: "Pick options",
+          multi_select: true,
+          options: [
+            { id: "q1-a", label: "Alpha" },
+            { id: "q1-b", label: "Beta" },
+          ],
+        },
+      ],
+    };
+    const fakeClient = {
+      async listQuestionsForThread() { return [baseQuestion]; },
+      async listIssues() { return []; },
+      saveQuestionDraft(id, draftAnswers, opts) {
+        calls.push({ id, draftAnswers: JSON.parse(JSON.stringify(draftAnswers)), opts });
+        if (calls.length === 1) {
+          return new Promise(() => {});
+        }
+        return Promise.resolve({ ...baseQuestion, draft_answers: draftAnswers });
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example",
+        apiClient: fakeClient,
+        widgetId: "native-pill-seq-test",
+        context: { chatKey: "hq0:t-seq", threadId: "t-seq", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+      });
+      host.flush();
+      return out;
+    };
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(calls.length, 1);
+    winListeners.get("pagehide")?.();
+    assert.equal(calls.length, 2, "pagehide flushed newer queued edit with keepalive");
+    assert.equal(calls[0].opts?.signal?.aborted, true, "older in-flight request aborted");
+    assert.equal(calls[1].opts?.keepalive, true, "pagehide flush used keepalive");
+    assert.match(String(calls[0].opts?.clientId ?? ""), /^[A-Za-z0-9._:-]{1,128}$/);
+    assert.equal(calls[1].opts?.clientId, calls[0].opts?.clientId, "clientId stays stable across requests");
+    assert.equal(typeof calls[0].opts?.clientSeq, "number");
+    assert.equal(typeof calls[1].opts?.clientSeq, "number");
+    assert.ok(calls[1].opts.clientSeq > calls[0].opts.clientSeq, "keepalive PUT carries strictly higher clientSeq than aborted in-flight PUT");
+    host.cleanup();
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
   }
 });
