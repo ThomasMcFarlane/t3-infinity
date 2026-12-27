@@ -1496,7 +1496,9 @@ export function buildStructuredAnswers(question, drafts = {}) {
       selected_labels: selectedIds.map((id) => optionsById.get(id) ?? id),
     };
     const allowFreeText = prompt.allow_free_text !== false;
-    const trimmedText = allowFreeText && typeof draft.freeText === "string" ? draft.freeText.trim() : "";
+    const hasOptions = Array.isArray(prompt.options) && prompt.options.length > 0;
+    const allowNote = allowFreeText || hasOptions;
+    const trimmedText = allowNote && typeof draft.freeText === "string" ? draft.freeText.trim() : "";
     if (trimmedText) {
       entry.free_text = trimmedText;
     }
@@ -1524,7 +1526,9 @@ export function buildPromptDraftPayload(prompt, promptDraft) {
     }
   }
   const allowFreeText = prompt.allow_free_text !== false;
-  const trimmedText = allowFreeText && typeof promptDraft?.freeText === "string"
+  const hasOptions = Array.isArray(prompt.options) && prompt.options.length > 0;
+  const allowNote = allowFreeText || hasOptions;
+  const trimmedText = allowNote && typeof promptDraft?.freeText === "string"
     ? promptDraft.freeText.trim()
     : "";
   if (selectedIds.length === 0 && !trimmedText) {
@@ -1585,12 +1589,14 @@ export function hydrateDraftsFromQuestion(question) {
       selectedOptionIds = selectedOptionIds.slice(0, 1);
     }
     const allowFreeText = prompt.allow_free_text !== false;
+    const hasOptions = options.length > 0;
+    const allowNote = allowFreeText || hasOptions;
     const rawFreeText = typeof raw.free_text === "string"
       ? raw.free_text
       : (typeof raw.freeText === "string" ? raw.freeText : "");
     drafts[prompt.id] = {
       selectedOptionIds,
-      freeText: allowFreeText ? rawFreeText : "",
+      freeText: allowNote ? rawFreeText : "",
     };
   }
   return drafts;
