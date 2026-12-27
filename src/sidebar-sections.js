@@ -5480,16 +5480,22 @@ export function orchestratorParentRow(jsx, orchestratorKey, child, {
   isActive = false,
   hasActiveDescendant = false,
   isPending = false,
+  hasApproval = false,
+  hasInput = false,
 } = {}) {
   const effectiveSectionId = normaliseCompactSectionId(sectionId ?? (customGroupId ? customSectionId(customGroupId) : "orchestrators"));
   const pinnedInGroup = isThreadPinnedInGroup(effectiveSectionId, orchestratorKey);
   const pendingInGroup = Boolean(isPending && customGroupId);
   const count = Number(childCount) > 0 ? Number(childCount) : 0;
   const hasChildren = count > 0;
+  const attentionKind = classifySidebarAttention({ hasApproval, hasInput });
+  const attentionIcons = attentionKind === "both"
+    ? renderSidebarAttentionIcons(jsx, { hasApproval, hasInput })
+    : null;
   const mainNode = jsx("div", {
     className: "t3-orchestrator-main",
     title: originalTitle || undefined,
-    children: child,
+    children: attentionIcons ? [child, attentionIcons] : child,
   }, "main");
   const toggleBtn = hasChildren
     ? orchestratorToggleButton(jsx, orchestratorKey, expanded, count)
@@ -5514,6 +5520,7 @@ export function orchestratorParentRow(jsx, orchestratorKey, child, {
     "data-t3-orchestrator-expanded": expanded ? "true" : "false",
     "data-t3-has-children": hasChildren ? "true" : "false",
     "data-t3-compact": compact ? "true" : "false",
+    ...(attentionKind !== "none" ? { "data-t3-attention-kind": attentionKind } : {}),
     ...(isActive ? { "data-t3-active": "true" } : {}),
     ...(hasActiveDescendant ? { "data-t3-active-ancestor": "true" } : {}),
     ...(pinnedInGroup ? { "data-t3-thread-pinned": "true" } : {}),
@@ -5537,6 +5544,74 @@ export function orchestratorChildrenGroup(jsx, orchestratorKey, children) {
   }, `orch-branch:${orchestratorKey}`);
 }
 
+export function classifySidebarAttention({ hasApproval = false, hasInput = false } = {}) {
+  const approval = Boolean(hasApproval);
+  const input = Boolean(hasInput);
+  if (approval && input) return "both";
+  if (approval) return "approval";
+  if (input) return "input";
+  return "none";
+}
+
+export function renderSidebarAttentionIcons(jsx, {
+  hasApproval = false,
+  hasInput = false,
+  size = 14,
+} = {}) {
+  const kind = classifySidebarAttention({ hasApproval, hasInput });
+  if (kind === "none") return null;
+  const icons = [];
+  if (hasApproval) {
+    icons.push(jsx("span", {
+      className: "t3-attention-icon t3-attention-icon-approval",
+      "data-t3-attention-icon": "approval",
+      role: "img",
+      title: "Pending approval",
+      "aria-label": "Pending approval",
+      children: renderLineArtIcon(jsx, "shield", {
+        size,
+        className: "t3-attention-svg",
+      }),
+    }, "attention-approval"));
+  }
+  if (hasInput) {
+    icons.push(jsx("span", {
+      className: "t3-attention-icon t3-attention-icon-input",
+      "data-t3-attention-icon": "input",
+      role: "img",
+      title: "Needs input",
+      "aria-label": "Needs input",
+      children: jsx("svg", {
+        className: "t3-attention-svg",
+        viewBox: "0 0 24 24",
+        width: size,
+        height: size,
+        fill: "none",
+        stroke: "currentColor",
+        strokeWidth: 1.75,
+        strokeLinecap: "round",
+        strokeLinejoin: "round",
+        "aria-hidden": true,
+        children: [
+          jsx("circle", { cx: 12, cy: 12, r: 10 }, "c"),
+          jsx("path", { d: "M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" }, "q"),
+          jsx("path", { d: "M12 17h.01" }, "d"),
+        ],
+      }, "icon-question"),
+    }, "attention-input"));
+  }
+  return jsx("span", {
+    className: "t3-attention-icons",
+    "data-t3-attention-kind": kind,
+    "aria-label": kind === "both"
+      ? "Pending approval and needs input"
+      : kind === "approval"
+        ? "Pending approval"
+        : "Needs input",
+    children: icons,
+  }, "attention-icons");
+}
+
 export function orchestratorChildRow(jsx, orchestratorKey, childKey, child, {
   isSubagent = false,
   compact = false,
@@ -5545,12 +5620,18 @@ export function orchestratorChildRow(jsx, orchestratorKey, childKey, child, {
   hasActiveDescendant = false,
   isPending = false,
   hasPendingDescendant = false,
+  hasApproval = false,
+  hasInput = false,
   expanded = false,
   childCount = 0,
 } = {}) {
   const count = Number(childCount) > 0 ? Number(childCount) : 0;
   const hasChildren = count > 0;
-  const content = hasChildren
+  const attentionKind = classifySidebarAttention({ hasApproval, hasInput });
+  const attentionIcons = attentionKind !== "none"
+    ? renderSidebarAttentionIcons(jsx, { hasApproval, hasInput })
+    : null;
+  const baseContent = hasChildren
     ? [
         orchestratorToggleButton(jsx, childKey, expanded, count, true),
         jsx("div", {
@@ -5560,6 +5641,9 @@ export function orchestratorChildRow(jsx, orchestratorKey, childKey, child, {
         }, "main"),
       ]
     : child;
+  const content = attentionIcons
+    ? (Array.isArray(baseContent) ? [...baseContent, attentionIcons] : [baseContent, attentionIcons])
+    : baseContent;
   const rowClasses = [
     "list-none",
     "t3-orchestrator-child",
@@ -5575,7 +5659,9 @@ export function orchestratorChildRow(jsx, orchestratorKey, childKey, child, {
     className: rowClasses,
     "data-t3-orchestrator-parent": orchestratorKey,
     "data-t3-compact": compact ? "true" : "false",
+    "data-t3-icon-only-status": "true",
     title: originalTitle || undefined,
+    ...(attentionKind !== "none" ? { "data-t3-attention-kind": attentionKind } : {}),
     ...(hasChildren ? {
       "data-t3-orchestrator-key": childKey,
       "data-t3-orchestrator-expanded": expanded ? "true" : "false",
@@ -5648,6 +5734,8 @@ export function shouldSuppressSubagentPending(node, pendingKeys = null) {
 export function renderOrchestratorTree(jsx, parentKey, node, renderThreadRow, {
   compact = false,
   pendingKeys = null,
+  approvalKeys = null,
+  inputKeys = null,
 } = {}) {
   if (!node) return null;
   const visible = Array.isArray(node.visibleChildren) ? node.visibleChildren : [];
@@ -5658,6 +5746,14 @@ export function renderOrchestratorTree(jsx, parentKey, node, renderThreadRow, {
     const childCount = Array.isArray(child.children) ? child.children.length : 0;
     const isPending = isNodeDirectlyPending(child, pendingKeys);
     const hasPendingDescendant = Boolean(child.hasPendingDescendant);
+    const hasApproval = Boolean(
+      approvalKeys?.has?.(child.key) ||
+      child.thread?.hasPendingApprovals,
+    );
+    const hasInput = Boolean(
+      inputKeys?.has?.(child.key) ||
+      child.thread?.hasPendingUserInput,
+    );
     items.push(
       orchestratorChildRow(
         jsx,
@@ -5672,12 +5768,19 @@ export function renderOrchestratorTree(jsx, parentKey, node, renderThreadRow, {
           hasActiveDescendant: Boolean(child.hasActiveDescendant),
           isPending,
           hasPendingDescendant,
+          hasApproval,
+          hasInput,
           expanded: Boolean(child.expanded),
           childCount,
         },
       ),
     );
-    const nested = renderOrchestratorTree(jsx, child.key, child, renderThreadRow, { compact, pendingKeys });
+    const nested = renderOrchestratorTree(jsx, child.key, child, renderThreadRow, {
+      compact,
+      pendingKeys,
+      approvalKeys,
+      inputKeys,
+    });
     if (nested) items.push(nested);
   }
   if (hasToggle) {

@@ -2047,3 +2047,298 @@ test("RightPanelSurfaceFrame sets allow=\"fullscreen\" and allowFullScreen on if
   assert.equal(iframe.props.allowFullScreen, true);
   assert.equal(iframe.props.sandbox, "allow-scripts allow-same-origin allow-forms allow-popups");
 });
+
+test("mo-o34vkp: direct-mode sandbox escapes popups, Reload preserves deep link, and Sign in / Open arms one-shot return reload", async () => {
+  const { resetRightPanelDeepLinksForTests, openRightPanelDeepLink, registerRightPanelOpener } = await import("../src/right-panel-slot.mjs");
+  const validDirect = validateRightPanelEntry({
+    id: "artifacts-panel",
+    title: "Artifacts",
+    url: "https://artifacts.example.com/",
+    navigationMode: "direct",
+    scopes: ["inbox", "project", "thread"],
+  });
+  const panels = [validDirect];
+
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const fakeWindow = {
+    location: { origin: "https://t3.example.com" },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    dispatch(type) {
+      for (const fn of [...(winListeners.get(type) ?? [])]) fn();
+    },
+  };
+  const fakeDocument = {
+    visibilityState: "visible",
+    activeElement: null,
+    _hasFocus: true,
+    hasFocus() {
+      return this._hasFocus;
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    dispatch(type) {
+      for (const fn of [...(docListeners.get(type) ?? [])]) fn();
+    },
+  };
+
+  globalThis.window = fakeWindow;
+  globalThis.document = fakeDocument;
+  resetRightPanelDeepLinksForTests();
+
+  try {
+    registerRightPanelOpener("chat-auth", () => true, { documentImpl: null });
+    assert.equal(
+      openRightPanelDeepLink({
+        chatKey: "chat-auth",
+        href: "https://artifacts.example.com/reports/auth-audit/",
+        panels,
+      }),
+      true,
+    );
+
+    const stateSlots = [];
+    const refSlots = [];
+    let stateIdx = 0;
+    let refIdx = 0;
+    const cleanups = [];
+    const mockReact = {
+      useRef: (init) => {
+        const idx = refIdx++;
+        if (!(idx in refSlots)) refSlots[idx] = { current: init };
+        return refSlots[idx];
+      },
+      useCallback: (fn) => fn,
+      useMemo: (fn) => fn(),
+      useState: (init) => {
+        const idx = stateIdx++;
+        if (!(idx in stateSlots)) stateSlots[idx] = typeof init === "function" ? init() : init;
+        return [
+          stateSlots[idx],
+          (next) => {
+            stateSlots[idx] = typeof next === "function" ? next(stateSlots[idx]) : next;
+          },
+        ];
+      },
+      useEffect: (fn) => {
+        const cleanup = fn();
+        if (typeof cleanup === "function") cleanups.push(cleanup);
+      },
+      useSyncExternalStore: (_sub, getSnap) => getSnap(),
+    };
+
+    const render = () => {
+      stateIdx = 0;
+      refIdx = 0;
+      cleanups.length = 0;
+      return RightPanelSurfaceFrame({
+        React: mockReact,
+        jsx: (type, props, key) => ({ type, props: props ?? {}, key }),
+        surface: { id: "custom-panel:artifacts-panel", kind: "custom-panel", panelId: "artifacts-panel", title: "Artifacts" },
+        panels,
+        panelsLoaded: true,
+        chatKey: "chat-auth",
+      });
+    };
+
+    const tree1 = render();
+    const bar1 = tree1.props.children[0].props.children;
+    const iframe1 = tree1.props.children[1];
+
+    // 1. Direct-mode sandbox includes allow-popups-to-escape-sandbox
+    assert.equal(
+      iframe1.props.sandbox,
+      "allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox",
+    );
+
+    // 2. Toolbar has Home, path, Reload, and Sign in / Open
+    assert.equal(bar1.length, 4);
+    const reloadBtn = bar1[2];
+    const openLink = bar1[3];
+    assert.equal(reloadBtn.props.children, "Reload");
+    assert.equal(openLink.props.children, "Sign in / Open");
+    assert.equal(openLink.props.target, "_blank");
+    assert.equal(openLink.props.rel, "noopener noreferrer");
+    assert.equal(openLink.props.title, "Open in new tab (or sign in, then return to reload)");
+    assert.equal(openLink.props["aria-label"], "Open in new tab (or sign in, then return to reload)");
+
+    // Same-origin Reload calls contentWindow.location.reload() in place without remounting
+    let sameOriginReloadCalls = 0;
+    const sameOriginIframeEl = {
+      contentWindow: {
+        location: {
+          reload() {
+            sameOriginReloadCalls += 1;
+          },
+        },
+      },
+    };
+    iframe1.props.ref(sameOriginIframeEl);
+    iframe1.props.onLoad();
+    iframe1.props.onLoad(); // simulate in-frame navigation
+    const treeInFrameNav = render();
+    const keyBeforeSameOriginReload = treeInFrameNav.props.children[1].props.key;
+    assert.equal(treeInFrameNav.props.children[0].props.children[1].props.children, "Opened: /reports/auth-audit/");
+    treeInFrameNav.props.children[0].props.children[2].props.onClick();
+    assert.equal(sameOriginReloadCalls, 1);
+    const treeAfterSameOriginReload = render();
+    assert.equal(treeAfterSameOriginReload.props.children[1].props.key, keyBeforeSameOriginReload);
+    assert.equal(treeAfterSameOriginReload.props.children[1].props.src, "https://artifacts.example.com/reports/auth-audit/");
+    // In-place reload onLoad must not flip directInFrameNavigated spuriously or reset it
+    treeAfterSameOriginReload.props.children[1].props.onLoad();
+    assert.equal(render().props.children[0].props.children[1].props.children, "Opened: /reports/auth-audit/");
+
+    // Cross-origin Reload (SecurityError) falls back to remounting effectiveUrl (never baseUrl)
+    const crossOriginIframeEl = {
+      contentWindow: {
+        get location() {
+          const err = new Error("Blocked a frame with origin");
+          err.name = "SecurityError";
+          throw err;
+        },
+      },
+    };
+    treeAfterSameOriginReload.props.children[1].props.ref(crossOriginIframeEl);
+    const keyBeforeReload = treeAfterSameOriginReload.props.children[1].props.key;
+    treeAfterSameOriginReload.props.children[0].props.children[2].props.onClick();
+    const treeReloaded = render();
+    const iframeReloaded = treeReloaded.props.children[1];
+    assert.notEqual(iframeReloaded.props.key, keyBeforeReload);
+    assert.equal(iframeReloaded.props.src, "https://artifacts.example.com/reports/auth-audit/");
+
+    // 3. Clicking Sign in / Open arms a one-shot return-to-tab reload
+    const keyBeforeAuth = iframeReloaded.props.key;
+    treeReloaded.props.children[0].props.children[3].props.onClick();
+    assert.equal(winListeners.get("blur")?.size ?? 0, 1);
+    assert.equal(winListeners.get("focus")?.size ?? 0, 1);
+    assert.equal(docListeners.get("visibilitychange")?.size ?? 0, 1);
+
+    // (a) Immediate focus or timer-only delay without departure must NOT reload or disarm
+    const origDateNow = Date.now;
+    try {
+      let fakeNow = origDateNow();
+      Date.now = () => fakeNow;
+      fakeWindow.dispatch("focus");
+      assert.equal(render().props.children[1].props.key, keyBeforeAuth);
+      fakeNow += 5000;
+      fakeWindow.dispatch("focus");
+      assert.equal(render().props.children[1].props.key, keyBeforeAuth);
+      assert.equal(winListeners.get("focus")?.size ?? 0, 1);
+    } finally {
+      Date.now = origDateNow;
+    }
+
+    // (a2) Ctrl-click + iframe-to-toolbar focus move (blur while hasFocus() true or activeElement is iframe) must NOT arm/consume reload
+    const flushTimers = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    fakeDocument.activeElement = crossOriginIframeEl;
+    fakeDocument._hasFocus = false;
+    fakeWindow.dispatch("blur");
+    await flushTimers();
+    fakeDocument.activeElement = null;
+    fakeDocument._hasFocus = true;
+    fakeWindow.dispatch("focus");
+    assert.equal(render().props.children[1].props.key, keyBeforeAuth);
+    assert.equal(winListeners.get("focus")?.size ?? 0, 1);
+
+    fakeDocument.activeElement = null;
+    fakeDocument._hasFocus = true;
+    fakeWindow.dispatch("blur");
+    await flushTimers();
+    fakeWindow.dispatch("focus");
+    assert.equal(render().props.children[1].props.key, keyBeforeAuth);
+    assert.equal(winListeners.get("focus")?.size ?? 0, 1);
+
+    // (a3) Firefox transient blur: activeElement is BODY and hasFocus() is false during blur,
+    // then settles onto an IFRAME (or toolbar) before returning -> must NOT arm/consume reload
+    fakeDocument.activeElement = { tagName: "BODY" };
+    fakeDocument._hasFocus = false;
+    fakeWindow.dispatch("blur");
+    fakeDocument.activeElement = { tagName: "IFRAME" };
+    await flushTimers();
+    fakeDocument.activeElement = { tagName: "BODY" };
+    fakeDocument._hasFocus = true;
+    fakeWindow.dispatch("focus");
+    assert.equal(render().props.children[1].props.key, keyBeforeAuth);
+    assert.equal(winListeners.get("focus")?.size ?? 0, 1);
+
+    // (a4) Firefox transient blur where window focus fires before the deferred check runs -> cancelled cleanly
+    fakeDocument.activeElement = { tagName: "BODY" };
+    fakeDocument._hasFocus = false;
+    fakeWindow.dispatch("blur");
+    fakeDocument._hasFocus = true;
+    fakeWindow.dispatch("focus");
+    await flushTimers();
+    assert.equal(render().props.children[1].props.key, keyBeforeAuth);
+    assert.equal(winListeners.get("focus")?.size ?? 0, 1);
+
+    // (b) Genuine top-level window blur (hasFocus() === false, activeElement !== iframe after settling) -> focus triggers ONCE and disarms
+    fakeDocument.activeElement = null;
+    fakeDocument._hasFocus = false;
+    fakeWindow.dispatch("blur");
+    await flushTimers();
+    fakeDocument._hasFocus = true;
+    fakeWindow.dispatch("focus");
+    const treeAfterReturn = render();
+    const keyAfterReturn = treeAfterReturn.props.children[1].props.key;
+    assert.notEqual(keyAfterReturn, keyBeforeAuth);
+    assert.equal(treeAfterReturn.props.children[1].props.src, "https://artifacts.example.com/reports/auth-audit/");
+    assert.equal(winListeners.get("blur")?.size ?? 0, 0);
+    assert.equal(winListeners.get("focus")?.size ?? 0, 0);
+    assert.equal(docListeners.get("visibilitychange")?.size ?? 0, 0);
+
+    // Subsequent focus events do NOT reload again
+    fakeWindow.dispatch("focus");
+    const treeAfterSecondFocus = render();
+    assert.equal(treeAfterSecondFocus.props.children[1].props.key, keyAfterReturn);
+
+    // (c) Re-arming and testing visibilitychange (hidden -> visible) triggers ONCE too
+    treeAfterSecondFocus.props.children[0].props.children[3].props.onClick();
+    fakeDocument.visibilityState = "hidden";
+    fakeDocument.dispatch("visibilitychange");
+    fakeDocument.visibilityState = "visible";
+    fakeDocument.dispatch("visibilitychange");
+    const treeAfterVis = render();
+    assert.notEqual(treeAfterVis.props.children[1].props.key, keyAfterReturn);
+    assert.equal(winListeners.get("blur")?.size ?? 0, 0);
+    assert.equal(winListeners.get("focus")?.size ?? 0, 0);
+    assert.equal(docListeners.get("visibilitychange")?.size ?? 0, 0);
+
+    // Re-arming and unmounting cleans up listeners and pending blur timer without firing reload
+    const keyBeforeUnmount = treeAfterVis.props.children[1].props.key;
+    treeAfterVis.props.children[0].props.children[3].props.onClick();
+    assert.equal(winListeners.get("focus")?.size ?? 0, 1);
+    fakeDocument.activeElement = { tagName: "BODY" };
+    fakeDocument._hasFocus = false;
+    fakeWindow.dispatch("blur");
+    for (const cleanup of cleanups) cleanup();
+    await flushTimers();
+    assert.equal(winListeners.get("blur")?.size ?? 0, 0);
+    assert.equal(winListeners.get("focus")?.size ?? 0, 0);
+    assert.equal(docListeners.get("visibilitychange")?.size ?? 0, 0);
+    fakeDocument._hasFocus = false;
+    fakeWindow.dispatch("blur");
+    await flushTimers();
+    fakeDocument._hasFocus = true;
+    fakeWindow.dispatch("focus");
+    const treeAfterUnmount = render();
+    assert.equal(treeAfterUnmount.props.children[1].props.key, keyBeforeUnmount);
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+    resetRightPanelDeepLinksForTests();
+  }
+});
