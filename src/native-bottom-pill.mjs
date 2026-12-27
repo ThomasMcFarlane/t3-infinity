@@ -5672,6 +5672,7 @@ export function NativeBottomPill({
         const promptDraft = activePrompt ? (qDrafts[activePrompt.id] ?? { selectedOptionIds: [], freeText: "" }) : { selectedOptionIds: [], freeText: "" };
         const options = Array.isArray(activePrompt?.options) ? activePrompt.options : EMPTY_LIST;
         const allowFreeText = activePrompt ? activePrompt.allow_free_text !== false : false;
+        const showNoteComposer = Boolean(activePrompt && (allowFreeText || options.length > 0));
         const isSubmitting = Boolean(submittingById[question.id]);
         const qError = errorByQuestionId[question.id] ?? draftErrorByQuestionId[question.id] ?? null;
         const threadTarget = resolveQuestionThreadTarget(question);
@@ -5687,7 +5688,7 @@ export function NativeBottomPill({
         const currentPromptValid = !activePrompt
           || activePrompt.required === false
           || (promptDraft.selectedOptionIds?.length ?? 0) > 0
-          || Boolean(promptDraft.freeText?.trim())
+          || (allowFreeText && Boolean(promptDraft.freeText?.trim()))
           || (allowFreeText && readyAttachmentsCount > 0);
         const voiceTargetId = activePrompt ? `native-question:${question.id}:${activePrompt.id}` : null;
         const isMicListening = Boolean(voiceTargetId && voiceRecordingTargetId === voiceTargetId);
@@ -5696,9 +5697,9 @@ export function NativeBottomPill({
 
         const composerPlaceholder = options.length === 0
           ? "Type a reply... (Shift+Enter for new line)"
-          : activePrompt?.multi_select
-            ? "Add another... (Shift+Enter for new line)"
-            : "Other... (Shift+Enter for new line)";
+          : allowFreeText
+            ? "Add a note or custom answer…"
+            : "Optional note (sent with your selection)…";
 
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
@@ -6132,12 +6133,13 @@ export function NativeBottomPill({
                 : []),
               jsx("div", {
                 className: "ast-qfoot",
-                "data-composer": allowFreeText ? "true" : undefined,
+                "data-composer": showNoteComposer ? "true" : undefined,
                 children: [
-                  ...(allowFreeText && activePrompt
+                  ...(showNoteComposer && activePrompt
                     ? [jsx("div", {
-                      className: `mo-composer${isDragActive ? " is-drag-active" : ""}`,
+                      className: `mo-composer${isDragActive ? " is-drag-active" : ""}${!allowFreeText ? " is-note-only" : ""}`,
                       "data-t3-pill-composer": "true",
+                      "data-t3-pill-note-mode": allowFreeText ? "free-text-or-note" : "note-only",
                       onDragOver: (event) => {
                         event?.preventDefault?.();
                         if (dragActiveQuestionId !== question.id) setDragActiveQuestionId(question.id);
@@ -6200,7 +6202,9 @@ export function NativeBottomPill({
                           "data-t3-pill-prompt-id": activePrompt.id,
                           rows: 1,
                           disabled: isSubmitting,
-                          "aria-label": activePrompt.prompt ? `Reply for ${activePrompt.prompt}` : "Reply",
+                          "aria-label": activePrompt.prompt
+                            ? (allowFreeText ? `Reply for ${activePrompt.prompt}` : `Optional note for ${activePrompt.prompt}`)
+                            : (allowFreeText ? "Reply" : "Optional note"),
                           placeholder: composerPlaceholder,
                           value: promptDraft.freeText,
                           onChange: (event) => {
