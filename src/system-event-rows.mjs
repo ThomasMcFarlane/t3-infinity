@@ -342,11 +342,17 @@ function stripLeadingRelayWrappers(text) {
 }
 
 function hasLeadingStructuredHeader(bodyLines) {
+  let sawAny = false;
   for (let i = 0; i < bodyLines.length; i += 1) {
     const line = bodyLines[i];
-    if (line.trim() === "") continue;
+    if (line.trim() === "") {
+      if (sawAny) break;
+      continue;
+    }
     const header = parseHeaderLine(line);
-    return header !== null && STRUCTURED_BRIDGE_HEADER_KEYS.has(header.key);
+    if (!header || !KNOWN_BRIDGE_HEADER_KEYS.has(header.key)) return false;
+    sawAny = true;
+    if (STRUCTURED_BRIDGE_HEADER_KEYS.has(header.key)) return true;
   }
   return false;
 }

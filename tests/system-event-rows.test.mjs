@@ -1024,6 +1024,33 @@ test("mo-514hua R4: queued attachments preserved, generic prose headers stay exp
   }
 });
 
+test("mo-514hua R5: leading generic bridge metadata keys before structured key collapse regardless of order", () => {
+  const titleFirst = "[momento-bridge]\ntitle: Service recovered\nseverity: P3";
+  const severityFirst = "[momento-bridge]\nseverity: P3\ntitle: Service recovered";
+  const parsedTitleFirst = parseSystemEventMessage(titleFirst);
+  const parsedSeverityFirst = parseSystemEventMessage(severityFirst);
+  assert.ok(parsedTitleFirst, "expected title-first structured bridge delivery to parse");
+  assert.ok(parsedSeverityFirst, "expected severity-first structured bridge delivery to parse");
+  assert.equal(parsedTitleFirst.badge, "Momento");
+  assert.equal(parsedTitleFirst.fields.title, "Service recovered");
+  assert.equal(parsedTitleFirst.fields.severity, "P3");
+
+  // Generic prose-only headers without a structured bridge key still stay expanded
+  assert.equal(
+    parseSystemEventMessage("[momento-bridge]\ntitle: Service recovered\nsummary: All green\nlink: https://example.com"),
+    null,
+  );
+  // Prose before a structured key still stays expanded
+  assert.equal(
+    parseSystemEventMessage("[momento-bridge]\nSteps: open chat\nseverity: P3"),
+    null,
+  );
+  assert.equal(
+    parseSystemEventMessage("[momento-bridge]\ntitle: Service recovered\n\nseverity: P3"),
+    null,
+  );
+});
+
 test("summariseAnswers handles arrays, empty objects, primitives, and truncation", () => {
   assert.equal(summariseAnswers(["a", "b", "c"]), "a, b, c");
   assert.equal(summariseAnswers({}), "{}");
