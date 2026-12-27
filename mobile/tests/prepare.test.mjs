@@ -1,0 +1,94 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import {
+  readUpstreamPin,
+  applyPatches,
+  git,
+  applyOverlay,
+  copyShared,
+  replaceOnce,
+  checkoutUpstream,
+} from "../scripts/lib/workspace.mjs";
+import {
+  filterRows,
+  retryDelay,
+  elapsed,
+} from "../overlay/apps/mobile/src/features/infinity/attention.ts";
+
+function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(), "android-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+test("a moved branch, wrong origin and non-empty workspace fail closed", (t) => {
+  const root = fixture(t);
+  const pin = readUpstreamPin("mobile/upstream.json");
+  assert.equal(pin.commit, "8f88ab7b7c497713360bb7b6cd888e9d49809b8a");
+  const file = join(root, "pin.json");
+  for (const change of [{ commit: "main" }, { repository: "file:///unknown" }]) {
+    writeFileSync(file, JSON.stringify({ ...pin, ...change }));
+    assert.throws(() => readUpstreamPin(file));
+  }
+  assert.throws(() => checkoutUpstream(pin, root), /not empty/);
+  assert.ok(readFileSync(file).length);
+});
+
+test("patches reject drift, anchors reject ambiguity, overlays cannot overwrite", (t) => {
+  const root = fixture(t);
+  const out = join(root, "out");
+  const overlay = join(root, "add");
+  mkdirSync(out);
+  mkdirSync(overlay);
+  git(out, ["init", "-q"]);
+  writeFileSync(join(out, "example"), "before\n");
+  git(out, ["add", "example"]);
+  writeFileSync(
+    join(root, "test.patch"),
+    "--- a/example\n+++ b/example\n@@ -1 +1 @@\n-before\n+after\n",
+  );
+  assert.deepEqual(applyPatches(out, root), ["test.patch"]);
+  assert.throws(() => applyPatches(out, root), /no longer applies/);
+  assert.throws(() => replaceOnce("abcabc", "abc", "x", "anchor"), /not unique/);
+  assert.throws(() => replaceOnce("abc", "xyz", "x", "anchor"), /not found/);
+  writeFileSync(join(overlay, "example"), "collision");
+  assert.throws(() => applyOverlay(out, overlay), /would replace/);
+  const files = [{ from: "example", to: "src/example" }];
+  copyShared(overlay, out, files);
+  assert.equal(readFileSync(join(out, "src/example"), "utf8"), "collision");
+  assert.throws(() => copyShared(overlay, out, files), /would replace/);
+});
+
+test("all four alert filters intersect and a new revision is unread", () => {
+  const row = { tab: "input", severity: "High", project: "A", id: "q", revision: "2" };
+  const list = [
+    row,
+    { ...row, project: "B" },
+    { ...row, severity: "Normal" },
+    { ...row, tab: "approval" },
+  ];
+  const filters = { type: "input", project: "A", severity: "High", read: "Unread" };
+  assert.deepEqual(filterRows(list, filters, { q: "1" }), [row]);
+  assert.deepEqual(filterRows(list, filters, { q: "2" }), []);
+  assert.deepEqual(filterRows(list, {}, {}), list);
+});
+
+test("reconnect grace is finite and jittered, and elapsed time handles clock skew", () => {
+  const bases = [250, 500, 1000, 1500, 2000, 2500];
+  for (const [i, delay] of bases.entries()) {
+    assert.equal(
+      retryDelay(i, () => 0),
+      delay,
+    );
+    assert.equal(
+      retryDelay(i, () => 1),
+      delay + 250,
+    );
+  }
+  assert.equal(retryDelay(bases.length), null);
+  assert.equal(elapsed("1970-01-01T00:00:00Z", 61000), "1m 1s");
+  assert.equal(elapsed("1970-01-01T00:00:01Z", 0), "0s");
+});

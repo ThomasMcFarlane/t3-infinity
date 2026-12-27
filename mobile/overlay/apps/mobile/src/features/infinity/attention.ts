@@ -1,0 +1,52 @@
+export type Tab = "own" | "waiting" | "input" | "approval";
+export type Row = {
+  id: string;
+  tab: Tab;
+  project: string;
+  severity: string;
+  title: string;
+  revision: string;
+};
+export type Filters = { project?: string; severity?: string; type?: string; read?: string };
+export type Seen = Record<string, string>;
+
+export function filterRows<T extends Row>(rows: T[], filters: Filters, seen: Seen): T[] {
+  return rows.filter(
+    (row) =>
+      (!filters.type || filters.type === row.tab) &&
+      (!filters.project || filters.project === row.project) &&
+      (!filters.severity || filters.severity === row.severity) &&
+      (!filters.read || (filters.read === "Read") === (seen[row.id] === row.revision)),
+  );
+}
+
+export type Drawer = { tab: Tab; selected?: string; all?: boolean } | null;
+
+export function selectTab(drawer: Drawer, tab: Tab): Drawer {
+  if (drawer?.tab === tab && !drawer.all) return drawer.selected ? { tab } : null;
+  return { tab };
+}
+
+// Reconcile by identity. A refresh must never choose another row on the owner's behalf.
+export function reconcile(drawer: Drawer, rows: Row[]): Drawer {
+  if (!drawer) return null;
+  const available = drawer.all ? rows : rows.filter((row) => row.tab === drawer.tab);
+  if (!available.length) return null;
+  if (drawer.selected && !available.some((row) => row.id === drawer.selected)) {
+    return { tab: drawer.tab, all: drawer.all };
+  }
+  return drawer;
+}
+
+export function retryDelay(attempt: number, random = Math.random): number | null {
+  const base = [250, 500, 1000, 1500, 2000, 2500][attempt];
+  return base === undefined ? null : base + Math.round(random() * 250);
+}
+
+export function elapsed(start: string, now: number) {
+  const seconds = Math.max(0, Math.floor((now - Date.parse(start)) / 1000));
+  if (!Number.isFinite(seconds)) return "";
+  if (seconds < 60) return seconds + "s";
+  if (seconds < 3600) return Math.floor(seconds / 60) + "m " + (seconds % 60) + "s";
+  return Math.floor(seconds / 3600) + "h " + Math.floor((seconds % 3600) / 60) + "m";
+}

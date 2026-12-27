@@ -1,0 +1,50 @@
+// Verify a real, freshly prepared tree without the Android SDK.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { git } from "./lib/workspace.mjs";
+
+const repo = fileURLToPath(new URL("../../", import.meta.url));
+const out = process.argv[2];
+const source = (file) => readFileSync(join(out, "apps/mobile", file), "utf8");
+const json = (file) => JSON.parse(readFileSync(join(repo, "mobile", file), "utf8"));
+assert.equal(git(out, ["rev-parse", "FETCH_HEAD"]), json("upstream.json").commit);
+for (const { from, to } of json("shared.json").shared) {
+  assert.deepEqual(readFileSync(join(repo, from)), readFileSync(join(out, to)), from);
+}
+const config = source("app.config.ts");
+assert.match(config, /package: "dev\.dynacom\.t3infinity"/);
+assert.match(config, /scheme: "t3infinity"/);
+assert.match(config, /updates: \{ enabled: false/);
+assert.doesNotMatch(config, /autoVerify: true|updateUrl:|intentFilters:/);
+assert.match(source("src/features/home/HomeRouteScreen.tsx"), /<UnofficialNotice dismissible/);
+assert.match(source("src/features/settings/SettingsAboutRouteScreen.tsx"), /<UnofficialNotice/);
+assert.match(source("src/features/threads/ThreadDetailScreen.tsx"), /<InfinityPill/);
+const api = await import(
+  pathToFileURL(join(out, "apps/mobile/src/features/infinity/momento-api-client.mjs"))
+);
+const item = {
+  id: "test",
+  prompts: [{ id: "colour", prompt: "Which colour?", options: [{ id: "blue", label: "Blue" }] }],
+};
+const drafts = { colour: { selectedOptionIds: ["blue"], freeText: "" } };
+assert.ok(api.validateQuestionDrafts(item, drafts).valid);
+assert.deepEqual(api.buildStructuredAnswers(item, drafts).colour.selected_option_ids, ["blue"]);
+const request = {
+  approval: {
+    controls: [{ type: "duration_select", options_secs: [60, 120], requested_secs: 120 }],
+  },
+};
+assert.equal(
+  api.buildApprovalAnswerBody(request, {
+    decision: "approved",
+    grantedOverrides: { duration_seconds: 60 },
+  }).approval_decision.granted.duration_seconds,
+  60,
+);
+assert.equal(
+  api.buildApprovalAnswerBody(request, { decision: "denied" }).approval_decision.decision,
+  "declined",
+);
+console.log("Verified Android identity, native screens and shared Momento payloads");
