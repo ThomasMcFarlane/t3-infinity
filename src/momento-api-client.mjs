@@ -56,6 +56,10 @@ export const HOST_QUESTION_SYNC_CHANNEL = "t3-momento-question-sync";
 export const MOMENTO_QUESTION_SYNC_CHANNEL = "momento-question-sync";
 export const RETRY_BASE_MS = 2_000;
 export const RETRY_MAX_MS = 60_000;
+export const SSE_RETRY_BASE_MS = 250;
+export const SSE_RETRY_MAX_MS = 30_000;
+export const SSE_RETRY_JITTER_MS = 250;
+export const SSE_MIN_HEALTHY_MS = 5_000;
 export const MIN_TOKEN_REFRESH_MS = 15_000;
 export const DEFAULT_TOKEN_REFRESH_MS = 20 * 60_000;
 export const DEFAULT_TOKEN_EXCHANGE_TIMEOUT_MS = 15_000;
@@ -161,6 +165,18 @@ const WAITING_ISSUE_STATUSES = new Set([
 export function retryDelayMs(failures) {
   const safeFailures = Math.max(0, Math.min(Number.isFinite(failures) ? Math.floor(failures) : 0, 16));
   return Math.min(RETRY_MAX_MS, RETRY_BASE_MS * (2 ** safeFailures));
+}
+
+/**
+ * Fast bounded exponential backoff with jitter for SSE reconnects during rolling
+ * pod handoffs and transient stream drops.
+ */
+export function sseRetryDelayMs(failures, { random = Math.random } = {}) {
+  const safeFailures = Math.max(0, Math.min(Number.isFinite(failures) ? Math.floor(failures) : 0, 16));
+  const base = Math.min(SSE_RETRY_MAX_MS, SSE_RETRY_BASE_MS * (2 ** safeFailures));
+  const r = typeof random === "function" ? random() : 0;
+  const clampedRandom = Number.isFinite(r) ? Math.max(0, Math.min(1, r)) : 0;
+  return Math.min(SSE_RETRY_MAX_MS, Math.round(base + clampedRandom * SSE_RETRY_JITTER_MS));
 }
 
 function isPrivateLanIpv4(hostname) {
@@ -3047,6 +3063,8 @@ export function createMomentoApiClient({
   tokenExchangeImpl = fetchTailscaleWidgetToken,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
   sseDebounceMs = DEFAULT_SSE_DEBOUNCE_MS,
+  sseReconnectRandom = Math.random,
+  sseMinHealthyMs = SSE_MIN_HEALTHY_MS,
   tokenExchangeTimeoutMs = DEFAULT_TOKEN_EXCHANGE_TIMEOUT_MS,
 } = {}) {
   const validOrigin = validateMomentoOrigin(origin);
@@ -3295,6 +3313,7 @@ export function createMomentoApiClient({
     threadId = null,
     environmentId = null,
     limit = 100,
+    onEarlyError = null,
   } = {}, signal) {
     // Momento's `thread_key` filter is exact match and stores bare `threadId`
     // as well as `host_context.chat_key` (`<env>:<threadId>`). Match Momento's
@@ -3342,12 +3361,20 @@ export function createMomentoApiClient({
       { kind: "global", project: null, threadKey: null },
     ];
     const results = await Promise.allSettled(
-      descriptors.map((desc) => listQuestions({
-        status,
-        project: desc.project,
-        threadKey: desc.threadKey,
-        limit,
-      }, signal)),
+      descriptors.map((desc) => {
+        const p = listQuestions({
+          status,
+          project: desc.project,
+          threadKey: desc.threadKey,
+          limit,
+        }, signal);
+        if (typeof onEarlyError === "function") {
+          p.then(undefined, (err) => {
+            if (err && err?.name !== "AbortError") onEarlyError(err);
+          });
+        }
+        return p;
+      }),
     );
     const seen = new Set();
     const merged = [];
@@ -3766,6 +3793,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     environmentId = null,
     subtaskThreadKeys = [],
     orchestratorThreadLink = null,
+    onEarlyError = null,
   } = {}, signal = undefined) {
     const normScope = typeof scope === "string" ? scope.trim().toLowerCase() : "thread";
     const discoveredIcons = {};
@@ -3793,19 +3821,32 @@ function validateMarkdownReviewPayloadSize(answersMap) {
           hasCompleteCounts: false,
         };
       }
+      const errors = [];
+      let succeededCount = 0;
       const chunks = await mapWithConcurrency(projects, INBOX_PROJECT_CONCURRENCY, async (proj) => {
         if (!proj?.key) return [];
         try {
           const status = await getOrchestratorStatus(proj.key, undefined, signal);
+          succeededCount += 1;
           if (status?.icon_url) {
             discoveredIcons[status.project ?? proj.key] = status.icon_url;
           }
           return buildFeedItems(status?.issues, undefined, status?.workers, status?.project ?? proj.key);
         } catch (err) {
-          if (err?.status === 401) throw err;
+          errors.push(err);
+          if (typeof onEarlyError === "function" && err && err?.name !== "AbortError") {
+            onEarlyError(err);
+          }
           return [];
         }
       });
+      const prioritizedErr = pickHighestSeverityMomentoError(errors);
+      if (prioritizedErr && (isMomentoAuthError(prioritizedErr) || !isTransientMomentoSyncError(prioritizedErr))) {
+        throw prioritizedErr;
+      }
+      if (succeededCount === 0 && prioritizedErr) {
+        throw prioritizedErr;
+      }
       const allItems = chunks.flat();
       const runningTasks = selectFeedTasks(allItems);
       const activeTasks = runningTasks.filter((i) => RUNNING_TASK_STATUSES.has(String(i.status ?? "").toLowerCase()));
@@ -3832,17 +3873,12 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     let knownProjects = null;
     const ensureKnownProjects = async () => {
       if (knownProjects !== null) return knownProjects;
-      try {
-        const list = await listProjects(signal);
-        knownProjects = Array.isArray(list) ? list : [];
-        for (const proj of knownProjects) {
-          if (proj?.key && proj?.icon_url) {
-            discoveredIcons[proj.key] = proj.icon_url;
-          }
+      const list = await listProjects(signal);
+      knownProjects = Array.isArray(list) ? list : [];
+      for (const proj of knownProjects) {
+        if (proj?.key && proj?.icon_url) {
+          discoveredIcons[proj.key] = proj.icon_url;
         }
-      } catch (err) {
-        if (err?.status === 401) throw err;
-        knownProjects = [];
       }
       return knownProjects;
     };
@@ -3877,7 +3913,12 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       // Momento project key (404), consult listProjects() to map aliases/repos/names
       // to the canonical Momento project key (e.g. ThomasMcFarlane/t3-custom-frontend).
       if (err?.status === 404) {
-        const projects = await ensureKnownProjects();
+        let projects = [];
+        try {
+          projects = await ensureKnownProjects();
+        } catch (lookupErr) {
+          if (lookupErr?.status === 401) throw lookupErr;
+        }
         const remapped = resolveProjectKey(ctxObj, projects);
         if (remapped && remapped.toLowerCase() !== resolvedProject.toLowerCase()) {
           resolvedProject = remapped;
@@ -3901,14 +3942,14 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       fullIssues = listed;
       hasCompleteCounts = listed.length < ISSUE_LIST_LIMIT;
     } catch (err) {
-      if (err?.status === 401) throw err;
+      if (isMomentoAuthError(err)) throw err;
     }
 
     let projectLinks;
     try {
       projectLinks = await listProjectLinks(canonicalProject, signal);
     } catch (err) {
-      if (err?.status === 401) throw err;
+      if (isMomentoAuthError(err)) throw err;
     }
 
     const allItems = buildFeedItems(status?.issues, fullIssues, status?.workers, canonicalProject);
@@ -3962,10 +4003,14 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     let sseAbort = null;
     let sseFailures = 0;
     let reconnectTimer = null;
+    let healthyTimer = null;
     let debounceTimer = null;
     let pollTimer = null;
     let lastEventId = null;
     let connectedOnce = false;
+    const minHealthyMs = typeof sseMinHealthyMs === "number" && Number.isFinite(sseMinHealthyMs) && sseMinHealthyMs >= 0
+      ? sseMinHealthyMs
+      : SSE_MIN_HEALTHY_MS;
 
     const triggerDebouncedRefresh = () => {
       if (stopped || typeof onRefresh !== "function") return;
@@ -3992,6 +4037,14 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     const connectSse = async () => {
       if (stopped) return;
       sseAbort = new AbortController();
+      let openedAt = null;
+      let errored = false;
+      let markedHealthy = false;
+      const markHealthy = () => {
+        if (markedHealthy || stopped) return;
+        markedHealthy = true;
+        sseFailures = 0;
+      };
       try {
         const response = await authedFetch(streamPath, {
           method: "GET",
@@ -4000,9 +4053,21 @@ function validateMarkdownReviewPayloadSize(answersMap) {
           extraHeaders: lastEventId ? { "Last-Event-ID": lastEventId } : {},
         });
         if (!response.ok) {
-          throw new Error(`SSE HTTP ${response.status}`);
+          const err = new Error(`SSE HTTP ${response.status}`);
+          err.status = response.status;
+          throw err;
         }
-        sseFailures = 0;
+        openedAt = now();
+        if (minHealthyMs > 0) {
+          if (healthyTimer) clearTimeout(healthyTimer);
+          healthyTimer = setTimeout(() => {
+            healthyTimer = null;
+            markHealthy();
+          }, minHealthyMs);
+          healthyTimer?.unref?.();
+        } else {
+          markHealthy();
+        }
         const wasReconnect = connectedOnce;
         connectedOnce = true;
         onOpen?.(lastEventId);
@@ -4038,11 +4103,20 @@ function validateMarkdownReviewPayloadSize(answersMap) {
           parseSseChunk(text, sseState, handleEvent);
         }
       } catch (err) {
+        errored = true;
         if (stopped || sseAbort?.signal?.aborted) return;
         onError?.(err);
+      } finally {
+        if (healthyTimer) {
+          clearTimeout(healthyTimer);
+          healthyTimer = null;
+        }
+        if (!stopped && !errored && openedAt !== null && (now() - openedAt) >= minHealthyMs) {
+          markHealthy();
+        }
       }
       if (!stopped) {
-        const delay = retryDelayMs(sseFailures);
+        const delay = sseRetryDelayMs(sseFailures, { random: sseReconnectRandom });
         sseFailures += 1;
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
@@ -4072,6 +4146,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         }
       }
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (healthyTimer) clearTimeout(healthyTimer);
       if (debounceTimer) clearTimeout(debounceTimer);
       if (pollTimer) clearInterval(pollTimer);
     };

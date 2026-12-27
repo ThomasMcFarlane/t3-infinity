@@ -3843,6 +3843,7 @@ export function WarmComposerEmbedLayer({
           onClose: slot.onCloseTranscript,
           layerRef,
           anchorEl: slot.slotEl ?? slot.voiceDockEl ?? null,
+          voiceDockEl: slot.voiceDockEl ?? null,
           overlayVersion: getCacheVersion(),
           box,
         }, "voice-transcript-popover")
@@ -4024,6 +4025,7 @@ export function VoiceTranscriptPopover({
   onClose,
   layerRef = null,
   anchorEl = null,
+  voiceDockEl = null,
   overlayVersion = 0,
   box = null,
 }) {
@@ -4043,56 +4045,112 @@ export function VoiceTranscriptPopover({
 
   const bodyRef = useRef(null);
   const stickToBottomRef = useRef(true);
+  const lastBodyMetricsRef = useRef(null);
   const [overlayStyle, setOverlayStyle] = useState(null);
+
+  const syncBodyScroll = () => {
+    const el = bodyRef.current;
+    if (!el) return;
+    if (stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+    lastBodyMetricsRef.current = {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    };
+  };
 
   const handleBodyScroll = useCallback(() => {
     const el = bodyRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = distanceFromBottom <= 12;
+    const prev = lastBodyMetricsRef.current;
+    const geometryChanged = prev !== null
+      && (el.scrollHeight !== prev.scrollHeight || el.clientHeight !== prev.clientHeight);
+    const clampedToBottom = distanceFromBottom <= 12;
+    const userScrolledUp = !clampedToBottom
+      && (!geometryChanged || (prev !== null && el.scrollTop < prev.scrollTop));
+    if (clampedToBottom) {
+      stickToBottomRef.current = true;
+    } else if (userScrolledUp) {
+      stickToBottomRef.current = false;
+    }
+    lastBodyMetricsRef.current = {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    };
   }, []);
 
   useLayoutEffectHook(() => {
-    const el = bodyRef.current;
-    if (el && stickToBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [display.text]);
+    syncBodyScroll();
+  }, [
+    display.text,
+    overlayStyle?.maxHeight,
+    overlayStyle?.maxWidth,
+    overlayStyle?.top,
+    overlayStyle?.bottom,
+  ]);
 
   useLayoutEffectHook(() => {
-    if (!layerRef) {
+    if (!layerRef && !anchorEl && !voiceDockEl) {
       setOverlayStyle(null);
       return undefined;
     }
     const measure = () => {
-      const layerEl = layerRef.current;
-      if (!layerEl || typeof layerEl.getBoundingClientRect !== "function") {
-        setOverlayStyle(null);
-        return;
-      }
-      const containerEl = layerEl.closest?.(".t3-split-root") ?? layerEl;
-      if (typeof containerEl.getBoundingClientRect !== "function") {
+      const layerEl = layerRef?.current ?? null;
+      const containerEl = layerRef
+        ? (layerEl?.closest?.(".t3-split-root") ?? layerEl)
+        : (anchorEl ?? voiceDockEl);
+      if (!containerEl || typeof containerEl.getBoundingClientRect !== "function") {
         setOverlayStyle(null);
         return;
       }
       const lRect = containerEl.getBoundingClientRect();
-      const paneHost = anchorEl?.closest?.("[data-t3-split-chat]") ?? containerEl;
-      const hRect = typeof paneHost.getBoundingClientRect === "function"
+      const paneHost = layerRef
+        ? (anchorEl?.closest?.("[data-t3-split-chat]") ?? containerEl)
+        : (anchorEl?.closest?.("[data-t3-split-chat], .t3-split-root")
+          ?? voiceDockEl?.closest?.("[data-t3-split-chat], .t3-split-root")
+          ?? null);
+      const win = globalThis.window;
+      const hRect = paneHost && typeof paneHost.getBoundingClientRect === "function"
         ? paneHost.getBoundingClientRect()
-        : lRect;
+        : (layerRef
+          ? lRect
+          : (typeof win?.innerWidth === "number" && Number.isFinite(win.innerWidth)
+            && typeof win?.innerHeight === "number" && Number.isFinite(win.innerHeight)
+            ? { left: 0, top: 0, right: win.innerWidth, bottom: win.innerHeight, width: win.innerWidth, height: win.innerHeight }
+            : null));
 
       let anchorTop = Number.POSITIVE_INFINITY;
+      let anchorBottom = Number.NEGATIVE_INFINITY;
       let anchorRect = null;
       if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
         const aRect = anchorEl.getBoundingClientRect();
         if (aRect.height > 0 && Number.isFinite(aRect.top)) {
           anchorTop = Math.min(anchorTop, aRect.top);
         }
+        if (aRect.height > 0 && Number.isFinite(aRect.bottom)) {
+          anchorBottom = Math.max(anchorBottom, aRect.bottom);
+        }
         if (aRect.width > 0 && Number.isFinite(aRect.left)) {
           anchorRect = aRect;
         }
       }
-      const visibleOverlays = typeof layerEl.querySelectorAll === "function"
+      if (voiceDockEl && voiceDockEl !== anchorEl && typeof voiceDockEl.getBoundingClientRect === "function") {
+        const vRect = voiceDockEl.getBoundingClientRect();
+        if (vRect.height > 0 && Number.isFinite(vRect.top)) {
+          anchorTop = Math.min(anchorTop, vRect.top);
+        }
+        if (vRect.height > 0 && Number.isFinite(vRect.bottom)) {
+          anchorBottom = Math.max(anchorBottom, vRect.bottom);
+        }
+        if (!anchorRect && vRect.width > 0 && Number.isFinite(vRect.left)) {
+          anchorRect = vRect;
+        }
+      }
+      const visibleOverlays = layerEl && typeof layerEl.querySelectorAll === "function"
         ? layerEl.querySelectorAll('.t3-warm-embed-item[data-visible="true"]')
         : [];
       for (const itemEl of visibleOverlays) {
@@ -4101,13 +4159,19 @@ export function VoiceTranscriptPopover({
         if (oRect.height > 0 && Number.isFinite(oRect.top)) {
           anchorTop = Math.min(anchorTop, oRect.top);
         }
+        if (oRect.height > 0 && Number.isFinite(oRect.bottom)) {
+          anchorBottom = Math.max(anchorBottom, oRect.bottom);
+        }
       }
       if (!Number.isFinite(anchorTop)) {
-        anchorTop = hRect.bottom - 56;
+        anchorTop = hRect ? hRect.bottom - 56 : lRect.top;
+      }
+      if (!Number.isFinite(anchorBottom)) {
+        anchorBottom = hRect ? hRect.bottom : lRect.bottom;
       }
 
-      const paneLeft = Math.round((hRect.left - lRect.left) * 100) / 100;
-      const paneWidth = Math.max(0, Math.round(hRect.width * 100) / 100);
+      const paneLeft = hRect ? Math.round((hRect.left - lRect.left) * 100) / 100 : 0;
+      const paneWidth = hRect ? Math.max(0, Math.round(hRect.width * 100) / 100) : Math.max(0, Math.round(lRect.width * 100) / 100);
       const colLeft = anchorRect ? Math.round((anchorRect.left - lRect.left) * 100) / 100 : paneLeft;
       const colWidth = anchorRect ? Math.max(0, Math.round(anchorRect.width * 100) / 100) : paneWidth;
       const effectiveWidth = colWidth > 0 ? Math.min(paneWidth, colWidth) : paneWidth;
@@ -4115,7 +4179,12 @@ export function VoiceTranscriptPopover({
       const maxWidth = Math.max(160, Math.min(440, Math.floor(effectiveWidth - 16)));
       const gap = 8;
       const topMargin = 8;
-      const availableAbove = Math.floor((anchorTop - gap) - (hRect.top + topMargin));
+      const availableAbove = hRect
+        ? Math.floor((anchorTop - gap) - (hRect.top + topMargin))
+        : 220;
+      const availableBelow = hRect && Number.isFinite(anchorBottom)
+        ? Math.floor((hRect.bottom - topMargin) - (anchorBottom + gap))
+        : 0;
 
       let next;
       if (availableAbove >= 96) {
@@ -4127,15 +4196,23 @@ export function VoiceTranscriptPopover({
           maxWidth: `${maxWidth}px`,
           maxHeight: `${Math.min(220, availableAbove)}px`,
         };
-      } else {
-        const top = Math.max(topMargin, Math.round((hRect.top - lRect.top + topMargin) * 100) / 100);
-        const clampedMaxHeight = Math.min(220, Math.max(96, Math.floor(hRect.height * 0.45)));
+      } else if (availableBelow > availableAbove && availableBelow > 0) {
+        const top = Math.round((anchorBottom - lRect.top + gap) * 100) / 100;
         next = {
           left: `${centerX}px`,
           top: `${top}px`,
           bottom: "auto",
           maxWidth: `${maxWidth}px`,
-          maxHeight: `${clampedMaxHeight}px`,
+          maxHeight: `${Math.min(220, Math.max(40, availableBelow))}px`,
+        };
+      } else {
+        const bottom = Math.max(gap, Math.round((lRect.bottom - anchorTop + gap) * 100) / 100);
+        next = {
+          left: `${centerX}px`,
+          bottom: `${bottom}px`,
+          top: "auto",
+          maxWidth: `${maxWidth}px`,
+          maxHeight: `${Math.max(40, availableAbove)}px`,
         };
       }
       setOverlayStyle((prev) => (
@@ -4148,6 +4225,7 @@ export function VoiceTranscriptPopover({
           ? prev
           : next
       ));
+      syncBodyScroll();
     };
 
     measure();
@@ -4176,25 +4254,38 @@ export function VoiceTranscriptPopover({
     const RO = win?.ResizeObserver ?? globalThis.ResizeObserver;
     if (typeof RO === "function") {
       ro = new RO(scheduleMeasure);
-      const layerEl = layerRef.current;
-      const containerEl = layerEl?.closest?.(".t3-split-root") ?? layerEl;
+      const layerEl = layerRef?.current ?? null;
+      const containerEl = layerRef
+        ? (layerEl?.closest?.(".t3-split-root") ?? layerEl)
+        : (anchorEl ?? voiceDockEl);
       if (containerEl) ro.observe(containerEl);
-      if (anchorEl) {
-        ro.observe(anchorEl);
+      const observedForResize = new Set();
+      const observeWithAncestors = (targetEl) => {
+        if (!targetEl || observedForResize.has(targetEl)) return;
+        observedForResize.add(targetEl);
+        ro.observe(targetEl);
         // Observe ancestors up to the pane root so composer growth (which moves
-        // the slot vertically without changing the slot's own dimensions) repositions
-        // the popover immediately.
-        let anc = anchorEl.parentElement ?? anchorEl.parentNode ?? null;
+        // the slot or voice dock vertically without changing its own dimensions)
+        // repositions the popover immediately.
+        let anc = targetEl.parentElement ?? targetEl.parentNode ?? null;
         let depth = 0;
         while (anc && anc !== containerEl && depth < 12) {
-          if (anc.nodeType === 1 || typeof anc.getBoundingClientRect === "function") {
+          if (!observedForResize.has(anc) && (anc.nodeType === 1 || typeof anc.getBoundingClientRect === "function")) {
+            observedForResize.add(anc);
             ro.observe(anc);
           }
           anc = anc.parentElement ?? anc.parentNode ?? null;
           depth += 1;
         }
+      };
+      observeWithAncestors(anchorEl);
+      if (voiceDockEl && voiceDockEl !== anchorEl) {
+        observeWithAncestors(voiceDockEl);
       }
-      if (typeof layerEl?.querySelectorAll === "function") {
+      if (bodyRef.current) {
+        ro.observe(bodyRef.current);
+      }
+      if (layerEl && typeof layerEl.querySelectorAll === "function") {
         for (const itemEl of layerEl.querySelectorAll(".t3-warm-embed-item")) {
           ro.observe(itemEl);
         }
@@ -4206,7 +4297,7 @@ export function VoiceTranscriptPopover({
     let mo = null;
     const MO = win?.MutationObserver ?? globalThis.MutationObserver;
     if (typeof MO === "function") {
-      const layerEl = layerRef.current;
+      const layerEl = layerRef?.current ?? null;
       if (layerEl) {
         const observedItems = new Set();
         const observeOverlayItems = () => {
@@ -4238,7 +4329,7 @@ export function VoiceTranscriptPopover({
       mo?.disconnect();
       win?.removeEventListener?.("resize", scheduleMeasure);
     };
-  }, [layerRef, anchorEl, overlayVersion, box]);
+  }, [layerRef, anchorEl, voiceDockEl, overlayVersion, box]);
 
   // Register with the module-level capture Escape interceptor only while the
   // popover is actually mounted and visible (so an open modal receives Escape
@@ -5379,6 +5470,8 @@ export function ComposerWidgetSlot({
           chatKey,
           voiceDockStore,
           onClose: closeTranscript,
+          anchorEl: slotElementRef.current ?? voiceDockEl ?? null,
+          voiceDockEl: voiceDockEl ?? null,
         }, "voice-transcript-popover")]
         : []),
     ],
