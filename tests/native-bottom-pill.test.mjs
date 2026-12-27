@@ -17796,3 +17796,70 @@ test("mo-ajjo9e R5-2: slow 12s sibling requests do not delay 503 grace ceiling o
     }
   }
 });
+
+test("mo-xhe8u7 R8: preserves literal %3A in delegated thread IDs and retains distinct parent sharing leaf bare ID while inheriting leaf title", () => {
+  const bareDelegatedId = "thread:delegated-task:command%3Amcp%3Aabc-123%3Adelegate-task%3Aworker-1";
+  const scopedDelegatedId = `hq0:${bareDelegatedId}`;
+
+  // 1. Bare and scoped delegated thread IDs with literal %3A must preserve %3A verbatim in navigation target and title lookup.
+  const bareMeta = resolveApprovalMetadata(
+    {
+      id: "moq-r8-bare",
+      approval: {
+        subject: {
+          thread_id: bareDelegatedId,
+        },
+      },
+    },
+    {
+      threadTitles: {
+        [bareDelegatedId]: "Delegated Worker 1",
+      },
+    },
+  );
+  assert.equal(bareMeta.thread?.target?.threadId, bareDelegatedId, "bare delegated ID must not decode %3A");
+  assert.equal(bareMeta.thread?.label, "Delegated Worker 1");
+
+  const scopedMeta = resolveApprovalMetadata(
+    {
+      id: "moq-r8-scoped",
+      approval: {
+        subject: {
+          thread_key: scopedDelegatedId,
+        },
+      },
+    },
+    {
+      threadTitles: {
+        [scopedDelegatedId]: "Scoped Delegated Worker 1",
+      },
+    },
+  );
+  assert.equal(scopedMeta.thread?.target?.environmentId, "hq0");
+  assert.equal(scopedMeta.thread?.target?.threadId, bareDelegatedId, "scoped delegated ID must not decode %3A");
+  assert.equal(scopedMeta.thread?.target?.chatKey, scopedDelegatedId);
+  assert.equal(scopedMeta.thread?.label, "Scoped Delegated Worker 1");
+
+  // 2. Distinct parent on hq1 sharing the leaf's bare ID on hq0 must stay in lineage, and matching leaf title must be inherited.
+  const lineageMeta = resolveApprovalMetadata(
+    {
+      id: "moq-r8-lineage",
+      environment_id: "hq0",
+      thread_id: "thr-shared-99",
+      approval: {
+        subject: {
+          lineage_entries: [
+            { id: "hq1:thr-shared-99", title: "HQ1 Parent Orchestrator" },
+            { id: "hq0:thr-shared-99", title: "HQ0 Leaf Worker" },
+          ],
+        },
+      },
+    },
+    {},
+  );
+  assert.equal(lineageMeta.thread?.label, "HQ0 Leaf Worker", "leaf thread should inherit title from matching leaf lineage entry");
+  assert.equal(lineageMeta.thread?.isFallback, false);
+  assert.equal(lineageMeta.lineage.length, 1, "distinct hq1 parent sharing bare ID must not be filtered out");
+  assert.equal(lineageMeta.lineage[0].label, "HQ1 Parent Orchestrator");
+  assert.equal(lineageMeta.lineage[0].target?.environmentId, "hq1");
+});

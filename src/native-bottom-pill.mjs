@@ -3928,12 +3928,7 @@ function lookupThreadTitleInMap(rawId, threadTitles, context = null, { envId = n
 
 function parseCanonicalThreadIdentity(rawId) {
   if (typeof rawId !== "string" || !rawId.trim()) return null;
-  let value = rawId.trim();
-  try {
-    value = decodeURIComponent(value);
-  } catch {
-    // Keep raw string when URI component is malformed.
-  }
+  const value = rawId.trim();
   const parsed = parseScopedThreadId(value);
   const threadId = (parsed?.threadId ?? value).trim() || null;
   if (!threadId) return null;
@@ -4333,7 +4328,10 @@ export function resolveApprovalMetadata(question, context = {}) {
       { envId: entryExplicitEnvId },
     );
     const target = normalizeThreadNavigationTarget(rawId, safeHref, { fallbackEnvId: entryExplicitEnvId });
-    const idDedupeKey = lineageDedupeKey(rawId);
+    const rawIdDedupeKey = lineageDedupeKey(rawId);
+    const idDedupeKey = rawIdDedupeKey && target?.environmentId && !parseThreadRefIdentity(rawId)?.envId
+      ? `${target.environmentId}:${rawIdDedupeKey}`
+      : rawIdDedupeKey;
     const dedupeKey = idDedupeKey
       ? `id:${idDedupeKey}`
       : (safeHref ? `title:${explicitTitle ?? ""}\0href:${safeHref}` : `title:${explicitTitle ?? ""}`);
@@ -4365,14 +4363,39 @@ export function resolveApprovalMetadata(question, context = {}) {
     parsedLineage.push(nextItem);
   });
 
+  const leafIdentity = rawThreadId ? parseThreadRefIdentity(rawThreadId) : null;
+  const leafEnvId = threadEntry?.target?.environmentId ?? approvalExplicitEnvId ?? leafIdentity?.envId ?? null;
+  const isSameLeafItem = (item) => {
+    if (!rawThreadId || !item?.rawId) return false;
+    const itemIdentity = parseThreadRefIdentity(item.rawId);
+    if (!leafIdentity || !itemIdentity || itemIdentity.threadId !== leafIdentity.threadId) return false;
+    const itemEnvId = item?.target?.environmentId ?? itemIdentity.envId ?? null;
+    if (leafEnvId && itemEnvId && leafEnvId !== itemEnvId) return false;
+    if (safeThreadHref && item.href && safeThreadHref !== item.href) {
+      const leafHrefId = parseThreadRefIdentity(safeThreadHref);
+      const itemHrefId = parseThreadRefIdentity(item.href);
+      if (leafHrefId?.envId && itemHrefId?.envId && leafHrefId.envId !== itemHrefId.envId) return false;
+    }
+    return true;
+  };
+
   // Broker payloads often emit [leaf, ..., root]; flip to Parent -> Child when leaf is first.
-  const orderedLineage = parsedLineage.length > 1 && rawThreadId && isSameThreadIdentifier(parsedLineage[0]?.rawId, rawThreadId)
+  const orderedLineage = parsedLineage.length > 1 && rawThreadId && isSameLeafItem(parsedLineage[0])
     ? [...parsedLineage].reverse()
     : parsedLineage;
 
-  // Omit duplicate leaf entry when the primary Thread row already displays it (scoped or unscoped).
+  // If the primary Thread row fell back to a short ID, inherit any real title from the matching leaf lineage entry.
+  if (threadEntry?.isFallback && rawThreadId) {
+    const matchedLeaf = orderedLineage.find((item) => isSameLeafItem(item) && !item.isFallback && item.label);
+    if (matchedLeaf) {
+      threadEntry.label = matchedLeaf.label;
+      threadEntry.isFallback = false;
+    }
+  }
+
+  // Omit duplicate leaf entry when the primary Thread row already displays it (respecting distinct environments).
   const filteredLineage = rawThreadId
-    ? orderedLineage.filter((item) => !isSameThreadIdentifier(item.rawId, rawThreadId))
+    ? orderedLineage.filter((item) => !isSameLeafItem(item))
     : orderedLineage;
 
   const technicalDetails = extractTechnicalApprovalDetails(approval, question);
