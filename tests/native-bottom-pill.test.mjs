@@ -4639,3 +4639,282 @@ test("NativeBottomPill: bounded draft retries (no tight loop on permanent/repeat
     globalThis.window = prevWindow;
   }
 });
+
+test("NativeBottomPill: R3 review fixes — abort on unload, newer edit survives 4xx, no auth_backoff retry timer, visibilitychange flush, terminal 409 halt (mo-5kqpo9 R3)", async () => {
+  const baseQuestion = {
+    id: "moq-r3-fixes",
+    title: "R3 draft persistence fixes",
+    status: "open",
+    project: "ThomasMcFarlane/t3-custom-frontend",
+    thread_key: "hq0:t-r3",
+    prompts: [
+      {
+        id: "q1",
+        prompt: "Step 1",
+        multi_select: true,
+        allow_free_text: true,
+        options: [
+          { id: "q1-a", label: "Option A" },
+          { id: "q1-b", label: "Option B" },
+        ],
+      },
+      {
+        id: "q2",
+        prompt: "Step 2",
+        multi_select: false,
+        allow_free_text: true,
+        options: [{ id: "q2-a", label: "Two A" }],
+      },
+    ],
+  };
+
+  const mountPill = (apiClient, widgetId) => {
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example",
+        apiClient,
+        widgetId,
+        context: { chatKey: "hq0:t-r3", threadId: "t-r3", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+      });
+      host.flush();
+      return out;
+    };
+    return { host, render };
+  };
+
+  // 1. Unload flush aborts an in-flight draft PUT before sending the keepalive: true PUT.
+  {
+    const calls = [];
+    const windowListeners = new Map();
+    const prevWindow = globalThis.window;
+    globalThis.window = {
+      addEventListener(name, fn) { windowListeners.set(name, fn); },
+      removeEventListener(name) { windowListeners.delete(name); },
+    };
+    try {
+      const client = {
+        async listQuestionsForThread() { return [baseQuestion]; },
+        async listIssues() { return []; },
+        saveQuestionDraft(id, draftAnswers, opts) {
+          const entry = {
+            id,
+            draftAnswers: JSON.parse(JSON.stringify(draftAnswers)),
+            opts,
+            abortedBeforeNext: false,
+          };
+          calls.push(entry);
+          if (calls.length === 1) {
+            return new Promise((_resolve, reject) => {
+              opts?.signal?.addEventListener?.("abort", () => {
+                const err = new Error("Aborted");
+                err.name = "AbortError";
+                reject(err);
+              });
+            });
+          }
+          entry.abortedBeforeNext = Boolean(calls[0].opts?.signal?.aborted);
+          return Promise.resolve({ ...baseQuestion, draft_answers: draftAnswers });
+        },
+        startLiveUpdates() { return () => {}; },
+      };
+      const { host, render } = mountPill(client, "native-pill-r3-abort");
+      render();
+      await new Promise((r) => setTimeout(r, 15));
+      let tree = render();
+      findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+        .props.onClick({ preventDefault() {}, stopPropagation() {} });
+      tree = render();
+      findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+        .props.onClick({ preventDefault() {}, stopPropagation() {} });
+      assert.equal(calls.length, 1, "second click queued behind in-flight save");
+      assert.equal(calls[0].opts?.signal?.aborted, false, "in-flight save not aborted before pagehide");
+      windowListeners.get("pagehide")?.();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(calls.length, 2, "pagehide sent keepalive PUT");
+      assert.equal(calls[0].opts?.signal?.aborted, true, "pagehide aborted the older in-flight PUT");
+      assert.equal(calls[1].abortedBeforeNext, true, "older PUT was aborted before keepalive PUT was called");
+      assert.equal(calls[1].opts?.keepalive, true, "unload PUT used keepalive: true");
+      host.cleanup();
+    } finally {
+      globalThis.window = prevWindow;
+    }
+  }
+
+  // 2. Delayed 400/422 does not prevent a newer queued edit from saving.
+  {
+    const calls = [];
+    let rejectFirst = null;
+    const client = {
+      async listQuestionsForThread() { return [baseQuestion]; },
+      async listIssues() { return []; },
+      saveQuestionDraft(id, draftAnswers, opts) {
+        calls.push({ id, draftAnswers: JSON.parse(JSON.stringify(draftAnswers)), opts });
+        if (calls.length === 1) {
+          return new Promise((_resolve, reject) => { rejectFirst = reject; });
+        }
+        return Promise.resolve({ ...baseQuestion, draft_answers: draftAnswers });
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const { host, render } = mountPill(client, "native-pill-r3-422");
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(calls.length, 1, "newer edit queued behind first request");
+    const err422 = new Error("Unprocessable Entity");
+    err422.status = 422;
+    rejectFirst?.(err422);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(calls.length, 2, "newer queued edit still saved after delayed 422");
+    assert.deepEqual(calls[1].draftAnswers?.q1?.selected_option_ids, ["q1-a", "q1-b"]);
+    host.cleanup();
+  }
+
+  // 3. auth_backoff does not schedule an automatic retry timer without new input.
+  {
+    let calls = 0;
+    const client = {
+      async listQuestionsForThread() { return [baseQuestion]; },
+      async listIssues() { return []; },
+      saveQuestionDraft() {
+        calls += 1;
+        const err = new Error("auth_backoff");
+        err.code = "auth_backoff";
+        err.retryAfterMs = 20;
+        return Promise.reject(err);
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const { host, render } = mountPill(client, "native-pill-r3-auth-no-retry");
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 650));
+    assert.equal(calls, 1, "auth_backoff does not auto-retry without new user input");
+    // New user input triggers a fresh save attempt.
+    tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(calls, 2, "new user input resumes saving after auth_backoff");
+    host.cleanup();
+  }
+
+  // 4. document visibilitychange (hidden) flushes both debounced and queued edits with keepalive: true.
+  {
+    const calls = [];
+    let releaseFirst = null;
+    const docListeners = new Map();
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    globalThis.window = {
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    globalThis.document = {
+      visibilityState: "visible",
+      addEventListener(name, fn) { docListeners.set(name, fn); },
+      removeEventListener(name) { docListeners.delete(name); },
+    };
+    try {
+      const client = {
+        async listQuestionsForThread() { return [baseQuestion]; },
+        async listIssues() { return []; },
+        saveQuestionDraft(id, draftAnswers, opts) {
+          calls.push({ id, draftAnswers: JSON.parse(JSON.stringify(draftAnswers)), opts });
+          if (calls.length === 1) {
+            return new Promise((resolve) => { releaseFirst = resolve; });
+          }
+          return Promise.resolve({ ...baseQuestion, draft_answers: draftAnswers });
+        },
+        startLiveUpdates() { return () => {}; },
+      };
+      const { host, render } = mountPill(client, "native-pill-r3-visibility");
+      render();
+      await new Promise((r) => setTimeout(r, 15));
+      let tree = render();
+      // Start in-flight save on q1.
+      findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+        .props.onClick({ preventDefault() {}, stopPropagation() {} });
+      tree = render();
+      // Queue another option edit on q1.
+      findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+        .props.onClick({ preventDefault() {}, stopPropagation() {} });
+      tree = render();
+      // Schedule a debounced free-text edit on q1.
+      const ta = findOne(tree, (n) => n.type === "textarea");
+      ta.props.onChange({ target: { value: "unsaved typing" } });
+      assert.equal(calls.length, 1, "queued edit and debounced typing not flushed yet");
+      // Visible visibilitychange does not flush.
+      globalThis.document.visibilityState = "visible";
+      docListeners.get("visibilitychange")?.();
+      assert.equal(calls.length, 1, "visibilitychange while visible does not flush");
+      // Hidden visibilitychange flushes both queued and debounced edits with keepalive: true.
+      globalThis.document.visibilityState = "hidden";
+      docListeners.get("visibilitychange")?.();
+      assert.equal(calls.length, 2, "document visibilitychange (hidden) flushed pending edits");
+      assert.equal(calls[0].opts?.signal?.aborted, true, "visibilitychange aborted older in-flight save");
+      assert.equal(calls[1].opts?.keepalive, true, "visibilitychange flush used keepalive: true");
+      assert.deepEqual(calls[1].draftAnswers?.q1?.selected_option_ids, ["q1-a", "q1-b"]);
+      assert.equal(calls[1].draftAnswers?.q1?.free_text, "unsaved typing");
+      releaseFirst?.({ ...baseQuestion, draft_answers: null });
+      host.cleanup();
+    } finally {
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+    }
+  }
+
+  // 5. Terminal 409 Conflict clears queued edits and blocks further PUTs for that question.
+  {
+    let calls = 0;
+    let resolveFirst = null;
+    const client = {
+      async listQuestionsForThread() { return [baseQuestion]; },
+      async listIssues() { return []; },
+      saveQuestionDraft() {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise((resolve) => { resolveFirst = resolve; });
+        }
+        return Promise.resolve({ ...baseQuestion, draft_answers: null });
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const { host, render } = mountPill(client, "native-pill-r3-409");
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    // Queue a second edit while the first is in flight.
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(calls, 1, "second edit queued behind first request");
+    // Resolve first request with null (momento-api-client return value for HTTP 409 Conflict).
+    resolveFirst?.(null);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(calls, 1, "409 Conflict cleared queued edit without sending a second PUT");
+    // Further user edits must NOT send any more draft PUTs for the terminal question.
+    tree = render();
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(calls, 1, "subsequent edits blocked after terminal 409 Conflict");
+    host.cleanup();
+  }
+});

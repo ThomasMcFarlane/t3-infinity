@@ -2332,6 +2332,7 @@ export function NativeBottomPill({
   const draftSaveTimersRef = useRef(new Map());
   const draftRetryTimersRef = useRef(new Map());
   const draftSaveQueueByQuestionRef = useRef(new Map());
+  const terminalDraftQuestionIdsRef = useRef(new Set());
   const pendingDraftMetaByPromptRef = useRef(new Map());
   const activeFocusedPromptRef = useRef(null);
   const dirtyPromptsRef = useRef(new Set());
@@ -2349,7 +2350,11 @@ export function NativeBottomPill({
       clearTimeout(timerId);
     }
     draftRetryTimersRef.current.clear();
+    for (const entry of draftSaveQueueByQuestionRef.current.values()) {
+      entry?.inFlightController?.abort?.();
+    }
     draftSaveQueueByQuestionRef.current.clear();
+    terminalDraftQuestionIdsRef.current.clear();
     pendingDraftMetaByPromptRef.current.clear();
   }, []);
 
@@ -2367,6 +2372,8 @@ export function NativeBottomPill({
       clearTimeout(retryTimer);
       draftRetryTimersRef.current.delete(questionId);
     }
+    const existingQueue = draftSaveQueueByQuestionRef.current.get(questionId);
+    existingQueue?.inFlightController?.abort?.();
     draftSaveQueueByQuestionRef.current.delete(questionId);
     for (const key of [...pendingDraftMetaByPromptRef.current.keys()]) {
       if (key.startsWith(prefix)) {
@@ -2508,7 +2515,7 @@ export function NativeBottomPill({
 
   const drainQuestionDraftQueue = useCallback((questionId) => {
     if (!client || typeof client.saveQuestionDraft !== "function") return;
-    if (!questionId || inFlightSubmitIdsRef.current.has(questionId)) return;
+    if (!questionId || inFlightSubmitIdsRef.current.has(questionId) || terminalDraftQuestionIdsRef.current.has(questionId)) return;
     const entry = draftSaveQueueByQuestionRef.current.get(questionId);
     if (!entry || entry.inFlight || entry.pendingPrompts.size === 0) return;
 
@@ -2548,13 +2555,26 @@ export function NativeBottomPill({
     }
 
     entry.inFlight = true;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    entry.inFlightController = controller;
     const useKeepalive = Boolean(entry.keepalive);
     entry.keepalive = false;
-    Promise.resolve(client.saveQuestionDraft(questionId, batchPayload, { merge: true, ...(useKeepalive ? { keepalive: true } : {}) }))
+    Promise.resolve(client.saveQuestionDraft(questionId, batchPayload, {
+      merge: true,
+      ...(useKeepalive ? { keepalive: true } : {}),
+      ...(controller ? { signal: controller.signal } : {}),
+    }))
       .then((updatedQuestion) => {
-        entry.retryAttempts = 0;
+        if (controller?.signal?.aborted) return;
         const currentEntry = draftSaveQueueByQuestionRef.current.get(questionId);
         if (currentEntry !== entry) return;
+        // 409 Conflict: saveQuestionDraft resolves to null when the question is terminal.
+        if (updatedQuestion === null) {
+          terminalDraftQuestionIdsRef.current.add(questionId);
+          cancelDraftTimersForQuestion(questionId);
+          return;
+        }
+        entry.retryAttempts = 0;
         draftMutationSeqRef.current += 1;
         const completionSeq = draftMutationSeqRef.current;
         for (const item of batchItems) {
@@ -2577,11 +2597,29 @@ export function NativeBottomPill({
         }
       })
       .catch((err) => {
+        if (controller?.signal?.aborted || err?.name === "AbortError") return;
         const currentEntry = draftSaveQueueByQuestionRef.current.get(questionId);
         if (currentEntry !== entry) return;
         const status = typeof err?.status === "number" ? err.status : null;
-        if (status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+        if (status === 409) {
+          terminalDraftQuestionIdsRef.current.add(questionId);
+          cancelDraftTimersForQuestion(questionId);
+          return;
+        }
+        if (err?.code === "auth_backoff" || status === 401 || status === 403) {
+          // Do not schedule automatic retries without new user input.
           entry.retriesExhausted = true;
+          return;
+        }
+        if (status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+          // Permanent 4xx: do not retry failed entries, but preserve any newer queued edits so finally can drain them.
+          const hasNewerQueued = batchItems.some((item) => {
+            const queued = entry.pendingPrompts.get(item.promptId);
+            return queued && queued.seq > item.seq;
+          }) || entry.pendingPrompts.size > 0;
+          if (!hasNewerQueued) {
+            entry.retriesExhausted = true;
+          }
           if (status === 413 || status === 400) {
             const msg = err instanceof Error && err.message
               ? err.message
@@ -2592,7 +2630,8 @@ export function NativeBottomPill({
         }
         // Re-queue failed prompts that do not have a newer queued edit and retry with backoff.
         for (const item of batchItems) {
-          if (!entry.pendingPrompts.has(item.promptId)) {
+          const queued = entry.pendingPrompts.get(item.promptId);
+          if (!queued || queued.seq < item.seq) {
             entry.pendingPrompts.set(item.promptId, {
               question: item.question,
               prompt: item.prompt,
@@ -2619,10 +2658,14 @@ export function NativeBottomPill({
         }
       })
       .finally(() => {
+        if (entry.inFlightController === controller) {
+          entry.inFlightController = null;
+        }
         entry.inFlight = false;
         const currentEntry = draftSaveQueueByQuestionRef.current.get(questionId);
         if (
           currentEntry === entry
+          && !terminalDraftQuestionIdsRef.current.has(questionId)
           && !entry.retriesExhausted
           && entry.pendingPrompts.size > 0
           && !draftRetryTimersRef.current.has(questionId)
@@ -2631,11 +2674,11 @@ export function NativeBottomPill({
           drainQuestionDraftQueue(questionId);
         }
       });
-  }, [client]);
+  }, [cancelDraftTimersForQuestion, client]);
 
   const persistPromptDraft = useCallback((question, prompt, promptDraft = undefined, { keepalive = false } = {}) => {
     if (!client || typeof client.saveQuestionDraft !== "function") return;
-    if (!question?.id || !prompt?.id || inFlightSubmitIdsRef.current.has(question.id)) return;
+    if (!question?.id || !prompt?.id || inFlightSubmitIdsRef.current.has(question.id) || terminalDraftQuestionIdsRef.current.has(question.id)) return;
     const promptKey = `${question.id}:${prompt.id}`;
     draftMutationSeqRef.current += 1;
     const seq = draftMutationSeqRef.current;
@@ -2645,7 +2688,7 @@ export function NativeBottomPill({
 
     let entry = draftSaveQueueByQuestionRef.current.get(question.id);
     if (!entry) {
-      entry = { inFlight: false, pendingPrompts: new Map(), retryAttempts: 0, retriesExhausted: false, keepalive: false };
+      entry = { inFlight: false, inFlightController: null, pendingPrompts: new Map(), retryAttempts: 0, retriesExhausted: false, keepalive: false };
       draftSaveQueueByQuestionRef.current.set(question.id, entry);
     }
     if (keepalive) entry.keepalive = true;
@@ -2666,7 +2709,7 @@ export function NativeBottomPill({
   }, [client, drainQuestionDraftQueue]);
 
   const schedulePromptDraftSave = useCallback((question, prompt, promptDraft) => {
-    if (!question?.id || !prompt?.id || inFlightSubmitIdsRef.current.has(question.id)) return;
+    if (!question?.id || !prompt?.id || inFlightSubmitIdsRef.current.has(question.id) || terminalDraftQuestionIdsRef.current.has(question.id)) return;
     if (!client || typeof client.saveQuestionDraft !== "function") return;
     const promptKey = `${question.id}:${prompt.id}`;
     const existingTimer = draftSaveTimersRef.current.get(promptKey);
@@ -2687,7 +2730,7 @@ export function NativeBottomPill({
   }, [client, persistPromptDraft]);
 
   const flushPromptDraftSave = useCallback((question, prompt, promptDraftOverride = undefined) => {
-    if (!question?.id || !prompt?.id || inFlightSubmitIdsRef.current.has(question.id)) return;
+    if (!question?.id || !prompt?.id || inFlightSubmitIdsRef.current.has(question.id) || terminalDraftQuestionIdsRef.current.has(question.id)) return;
     const promptKey = `${question.id}:${prompt.id}`;
     const existingTimer = draftSaveTimersRef.current.get(promptKey);
     if (existingTimer) {
@@ -2701,12 +2744,14 @@ export function NativeBottomPill({
   }, [persistPromptDraft]);
 
   useEffect(() => {
-    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return undefined;
-    const flushAllPendingOnUnload = () => {
+    const hasWindow = typeof window !== "undefined" && typeof window.addEventListener === "function";
+    const hasDocument = typeof document !== "undefined" && typeof document.addEventListener === "function";
+    if (!hasWindow && !hasDocument) return undefined;
+    const flushPendingDrafts = ({ keepalive = true } = {}) => {
       if (!client || typeof client.saveQuestionDraft !== "function") return;
       const payloadsByQuestion = new Map();
       const addPromptPayload = (questionId, prompt) => {
-        if (!questionId || !prompt?.id || inFlightSubmitIdsRef.current.has(questionId)) return;
+        if (!questionId || !prompt?.id || inFlightSubmitIdsRef.current.has(questionId) || terminalDraftQuestionIdsRef.current.has(questionId)) return;
         const latestDraft = draftsByQuestionIdRef.current[questionId]?.[prompt.id]
           ?? { selectedOptionIds: [], freeText: "" };
         let map = payloadsByQuestion.get(questionId);
@@ -2736,17 +2781,49 @@ export function NativeBottomPill({
       for (const [questionId, batchPayload] of payloadsByQuestion.entries()) {
         const serializedSize = JSON.stringify({ draft_answers: batchPayload, merge: true }).length;
         if (serializedSize > 32768) continue;
-        Promise.resolve(client.saveQuestionDraft(questionId, batchPayload, { merge: true, keepalive: true }))
-          .catch(() => {});
+        const entry = draftSaveQueueByQuestionRef.current.get(questionId);
+        if (entry?.inFlightController) {
+          entry.inFlightController.abort();
+          entry.inFlightController = null;
+        }
+        Promise.resolve(client.saveQuestionDraft(questionId, batchPayload, { merge: true, keepalive: Boolean(keepalive) }))
+          .then((updatedQuestion) => {
+            if (updatedQuestion === null) {
+              terminalDraftQuestionIdsRef.current.add(questionId);
+              cancelDraftTimersForQuestion(questionId);
+            }
+          })
+          .catch((err) => {
+            if (err?.status === 409) {
+              terminalDraftQuestionIdsRef.current.add(questionId);
+              cancelDraftTimersForQuestion(questionId);
+            }
+          });
       }
     };
-    window.addEventListener("pagehide", flushAllPendingOnUnload);
-    window.addEventListener("beforeunload", flushAllPendingOnUnload);
-    return () => {
-      window.removeEventListener("pagehide", flushAllPendingOnUnload);
-      window.removeEventListener("beforeunload", flushAllPendingOnUnload);
+    const handlePageHide = () => flushPendingDrafts({ keepalive: true });
+    const handleVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        flushPendingDrafts({ keepalive: true });
+      }
     };
-  }, [client]);
+    if (hasWindow) {
+      window.addEventListener("pagehide", handlePageHide);
+      window.addEventListener("beforeunload", handlePageHide);
+    }
+    if (hasDocument) {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+    return () => {
+      if (hasWindow) {
+        window.removeEventListener("pagehide", handlePageHide);
+        window.removeEventListener("beforeunload", handlePageHide);
+      }
+      if (hasDocument) {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+    };
+  }, [cancelDraftTimersForQuestion, client]);
 
   const handleProjectIconError = useCallback((url) => {
     if (!url) return;
