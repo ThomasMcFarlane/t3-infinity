@@ -520,6 +520,20 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
 
   const handleClick = (event) => {
     event?.stopPropagation?.();
+    const reconciler = cardReconcilers.get(button);
+    if (typeof reconciler === "function") {
+      const reconciled = reconciler();
+      if (reconciled?.handled) {
+        if (reconciled.payload) {
+          if (typeof onOpenItem === "function") {
+            onOpenItem(reconciled.payload);
+          } else {
+            requestOpenPillItem(reconciled.payload);
+          }
+        }
+        return;
+      }
+    }
     const resolvedChatKey = resolveCardChatKey(button, initialChatKey);
     const liveKind = button.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : kind;
     const liveId = normaliseKeyPart(button.getAttribute?.("data-t3-card-id")) ?? card.id ?? null;
@@ -1453,18 +1467,17 @@ function isGroupedListProps(props) {
   return false;
 }
 
-function extractReactFiberMetadata(node) {
-  const out = { id: null, isApproval: false, status: null };
-  if (!node || typeof node !== "object") return out;
-  const seen = new WeakSet();
+function extractReactFiberMetadataFromSingleNode(node, seen, out) {
+  if (!node || typeof node !== "object") return;
   const ownKeys = Object.keys(node);
 
   for (const key of ownKeys) {
     if (/^__reactProps(?:\$|$)/.test(key)) {
+      if (isGroupedListProps(node[key])) continue;
       inspectFiberValue(node[key], 0, seen, out);
     }
   }
-  if (out.id) return out;
+  if (out.id) return;
 
   for (const key of ownKeys) {
     if (/^__react(?:Fiber|InternalInstance)(?:\$|$)/.test(key)) {
@@ -1485,7 +1498,7 @@ function extractReactFiberMetadata(node) {
           const item = work?.projectedItem?.item ?? work?.structuredPayload;
           if (item?.type === "command_execution" || item?.type === "dynamic_tool") {
             inspectFiberValue(item, 0, seen, out);
-            return out;
+            return;
           }
           inspectFiberValue(props, 0, seen, out);
         }
@@ -1496,6 +1509,31 @@ function extractReactFiberMetadata(node) {
         hops += 1;
       }
     }
+  }
+}
+
+function extractReactFiberMetadata(node, root = null) {
+  const out = { id: null, isApproval: false, status: null };
+  if (!node || typeof node !== "object") return out;
+  const seen = new WeakSet();
+  extractReactFiberMetadataFromSingleNode(node, seen, out);
+  if (out.id) return out;
+
+  // Walk up bounded single-tool ancestors when React attaches updated fiber/props
+  // on the row wrapper rather than the leaf element. Never cross grouped rows.
+  let cur = node.parentNode ?? null;
+  let depth = 0;
+  while (cur && cur !== root && depth < 4 && !out.id) {
+    if (typeof cur.querySelectorAll === "function") {
+      const toggles = [...cur.querySelectorAll("button[aria-expanded], [role='button'][aria-expanded]")].filter(
+        (btn) => !btn.closest?.("[data-t3-card-host]"),
+      );
+      if (toggles.length > 1) break;
+    }
+    extractReactFiberMetadataFromSingleNode(cur, seen, out);
+    if (cur.getAttribute?.("data-timeline-row-id") !== null) break;
+    cur = cur.parentNode ?? null;
+    depth += 1;
   }
   return out;
 }
@@ -1747,6 +1785,38 @@ function enrichExistingRowCard(cardEl, detected) {
 }
 
 const cardSources = new WeakMap();
+const cardReconcilers = new WeakMap();
+const sourceNodeCardEls = new WeakMap();
+
+function buildCardPayloadFromElement(button, fallbackChatKey = null) {
+  if (!button) return null;
+  const resolvedChatKey = resolveCardChatKey(button, fallbackChatKey);
+  const liveKind = button.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : "question";
+  const liveId = normaliseKeyPart(button.getAttribute?.("data-t3-card-id")) ?? null;
+  const liveEntryKey = normaliseKeyPart(button.getAttribute?.("data-t3-card-entry-key")) ?? null;
+  const meta = cardClickMeta.get(button);
+  return {
+    kind: liveKind,
+    id: liveId,
+    entryKey: liveEntryKey,
+    chatKey: resolvedChatKey,
+    title: meta?.title ?? "",
+  };
+}
+
+function hasConnectedSameKeyReplacement(host, node, targetNode, savedKey, root) {
+  const rowScope = host?.closest?.("[data-timeline-row-id]") ?? host?.parentNode ?? null;
+  if (!rowScope || typeof rowScope.querySelectorAll !== "function") return false;
+  for (const cand of rowScope.querySelectorAll(CANDIDATE_SELECTOR)) {
+    if (!cand || cand === node || cand === targetNode) continue;
+    if (cand.closest?.("[data-t3-card-host]")) continue;
+    if (typeof root.contains === "function" && !root.contains(cand)) continue;
+    if (getCardSourceKeyFromNode(cand, root) === savedKey) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventType, fiberTitle) {
   return JSON.stringify([
@@ -1763,7 +1833,7 @@ function getCardSourceKeyFromNode(node, root) {
   const toolName = node.getAttribute?.("data-tool-name")
     ?? node.getAttribute?.("data-tool-title")
     ?? "";
-  const fiberMeta = extractReactFiberMetadata(node);
+  const fiberMeta = extractReactFiberMetadata(node, root);
   const explicitId = extractExplicitIdFromNodeAndAncestors(node, root)
     ?? fiberMeta.id
     ?? null;
@@ -1798,8 +1868,12 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
         for (const [targetNode, savedKey] of targetKeys.entries()) {
           if (targetNode === node) continue;
           if (!root.contains(targetNode)) {
-            targetKeys.delete(targetNode);
-            continue;
+            if (hasConnectedSameKeyReplacement(host, node, targetNode, savedKey, root)) {
+              targetKeys.delete(targetNode);
+              continue;
+            }
+            boundPayloadChanged = true;
+            break;
           }
           if (getCardSourceKeyFromNode(targetNode, root) !== savedKey) {
             boundPayloadChanged = true;
@@ -1840,6 +1914,9 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
       rawToggleTargetKeys.delete(rawToggle);
     }
     cardSources.delete(host);
+    if (sourceNodeCardEls.get(node) === host.querySelector?.("[data-t3-transcript-card]")) {
+      sourceNodeCardEls.delete(node);
+    }
     host.remove();
   }
 
@@ -1932,7 +2009,7 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
     const toolName = node.getAttribute?.("data-tool-name")
       ?? node.getAttribute?.("data-tool-title")
       ?? "";
-    const fiberMeta = extractReactFiberMetadata(node);
+    const fiberMeta = extractReactFiberMetadata(node, root);
     const explicitId = extractExplicitIdFromNodeAndAncestors(node, root)
       ?? fiberMeta.id
       ?? null;
@@ -2006,9 +2083,25 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
 
     const host = doc.createElement("div");
     if (typeof root.contains === "function") {
+      const sourceKey = computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventType, fiberMeta.title);
       cardSources.set(host, {
         node,
-        key: computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventType, fiberMeta.title),
+        key: sourceKey,
+      });
+      sourceNodeCardEls.set(node, cardEl);
+      cardReconcilers.set(cardEl, () => {
+        const hostConnected = typeof root.contains === "function" ? root.contains(host) : true;
+        const nodeConnected = typeof root.contains === "function" ? root.contains(node) : true;
+        const keyChanged = nodeConnected && getCardSourceKeyFromNode(node, root) !== sourceKey;
+        if (hostConnected && nodeConnected && !keyChanged) {
+          return { handled: false, payload: null };
+        }
+        enhanceTranscriptContainer(root, { doc, liveState, onOpenItem, chatKey });
+        const replacement = sourceNodeCardEls.get(node) ?? null;
+        if (replacement && replacement !== cardEl && (typeof root.contains !== "function" || root.contains(replacement))) {
+          return { handled: true, payload: buildCardPayloadFromElement(replacement, nodeChatKey) };
+        }
+        return { handled: true, payload: null };
       });
     }
     host.className = "t3-transcript-card-host";
@@ -2075,9 +2168,27 @@ export function startTranscriptCardObserver({
 
   const unsubLive = subscribeTranscriptCardsLiveState(runScan);
 
+  const interactionEvents = ["pointerdown", "focusin", "click"];
+  const onInteraction = () => {
+    runScan();
+  };
+  const hasRootEvents = typeof root.addEventListener === "function";
+  if (hasRootEvents) {
+    for (const type of interactionEvents) {
+      root.addEventListener(type, onInteraction, true);
+    }
+  }
+  const removeRootListeners = () => {
+    if (!hasRootEvents || typeof root.removeEventListener !== "function") return;
+    for (const type of interactionEvents) {
+      root.removeEventListener(type, onInteraction, true);
+    }
+  };
+
   if (typeof MutationObserverImpl !== "function") {
     return () => {
       unsubLive();
+      removeRootListeners();
     };
   }
 
@@ -2122,6 +2233,7 @@ export function startTranscriptCardObserver({
 
   return () => {
     unsubLive();
+    removeRootListeners();
     observer.disconnect();
   };
 }

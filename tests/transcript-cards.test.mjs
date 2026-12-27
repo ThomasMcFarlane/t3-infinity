@@ -1910,3 +1910,141 @@ test("mo-io70lm R3-4: startTranscriptCardObserver observes identity-only attribu
 
   stop();
 });
+
+test("mo-io70lm R4-1: replacing a bound payload node under an unchanged header retires moq-old-1 and mounts a single card for moq-new-2", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  const row = doc.createElement("div");
+  row.setAttribute("data-timeline-row-id", "row-replace-bound");
+  const headerBtn = doc.createElement("button");
+  headerBtn.setAttribute("aria-expanded", "true");
+  headerBtn.setAttribute("data-tool-name", "ask_user_question");
+  headerBtn.textContent = "ask_user_question";
+  const preOld = doc.createElement("pre");
+  preOld.setAttribute("data-tool-result", "true");
+  preOld.setAttribute("data-tool-name", "ask_user_question");
+  preOld.textContent = JSON.stringify({
+    question: { id: "moq-old-1", title: "Old question?", status: "open" },
+  });
+  row.appendChild(headerBtn);
+  row.appendChild(preOld);
+  root.appendChild(row);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  let cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-old-1");
+  const staleCard = cards[0];
+
+  // Replace the bound payload DOM node completely under the unchanged header.
+  preOld.remove();
+  preOld.isConnected = false;
+  const preNew = doc.createElement("pre");
+  preNew.setAttribute("data-tool-result", "true");
+  preNew.setAttribute("data-tool-name", "ask_user_question");
+  preNew.textContent = JSON.stringify({
+    question: { id: "moq-new-2", title: "New question?", status: "open" },
+  });
+  row.appendChild(preNew);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1, "must retire moq-old-1 and mount exactly one card for moq-new-2");
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-new-2");
+  assert.equal(root.querySelectorAll("[data-t3-card-id='moq-old-1']").length, 0);
+
+  cards[0].click();
+  assert.equal(opened.at(-1)?.id, "moq-new-2", "clicking the fresh card must open moq-new-2");
+
+  // Even if a click handler fires on the retired stale card, it must never open moq-old-1.
+  staleCard.click();
+  assert.equal(
+    opened.some((item) => item?.id === "moq-old-1"),
+    false,
+    "retired stale card must never dispatch moq-old-1",
+  );
+  assert.equal(opened.at(-1)?.id, "moq-new-2", "retired stale card redirects to the live moq-new-2 card");
+});
+
+test("mo-io70lm R4-2: React-only __reactProps$/__reactFiber$ identity change updates card display and click target", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  const row = doc.createElement("div");
+  row.setAttribute("data-timeline-row-id", "row-react-only");
+  const btn = doc.createElement("button");
+  btn.setAttribute("aria-expanded", "false");
+  btn.textContent = "momento__ask_user_question · Confirm action";
+  btn.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: JSON.stringify({ question_id: "moq-old-1", title: "Confirm action", status: "open" }),
+    },
+  };
+  btn.__reactFiber$test = {
+    memoizedProps: btn.__reactProps$test,
+    return: null,
+  };
+  row.appendChild(btn);
+  root.appendChild(row);
+
+  class InertFakeMO {
+    observe() {}
+    disconnect() {}
+  }
+
+  const stop = startTranscriptCardObserver({
+    root,
+    doc,
+    onOpenItem: (item) => opened.push(item),
+    MutationObserverImpl: InertFakeMO,
+  });
+
+  let cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-old-1");
+  const oldCard = cards[0];
+
+  // Mutate ONLY React props/fiber (no DOM attribute, childList, or text mutation).
+  btn.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: JSON.stringify({ question_id: "moq-new-2", title: "Confirm action", status: "open" }),
+    },
+  };
+  btn.__reactFiber$test = {
+    memoizedProps: btn.__reactProps$test,
+    return: null,
+  };
+
+  // Clicking the old card directly (even before any MutationObserver fires) must
+  // reconcile the React-only change, retire moq-old-1, mount moq-new-2, and open moq-new-2.
+  oldCard.click();
+  cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1, "must keep exactly one card after React-only identity update");
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-new-2", "displayed card id must update to moq-new-2");
+  assert.equal(opened.at(-1)?.id, "moq-new-2", "click must open moq-new-2, never moq-old-1");
+
+  // Also verify capture-phase root interaction (pointerdown/focusin/click) reconciles React-only fiber updates.
+  btn.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: JSON.stringify({ question_id: "moq-new-3", title: "Confirm action", status: "open" }),
+    },
+  };
+  btn.__reactFiber$test = {
+    memoizedProps: btn.__reactProps$test,
+    return: null,
+  };
+  root.dispatch("pointerdown", {});
+  cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-new-3", "pointerdown capture must retire stale card before click");
+  cards[0].click();
+  assert.equal(opened.at(-1)?.id, "moq-new-3");
+
+  stop();
+});
