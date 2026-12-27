@@ -18542,3 +18542,307 @@ test("mo-xhe8u7 R10: link-only v2 approvals resolve target title in list header,
   assert.equal(nonV2Meta.thread?.href, "/threads/bare-legacy-id");
   assert.equal(nonV2Meta.thread?.target, null, "non-v2 /threads/<bareId> must preserve relative browser navigation");
 });
+
+test("mo-xhe8u7 R11: rejects conflicting hq1 thread_link on explicit hq0 approval across metadata, project, titles, and both navigation controls", () => {
+  const foreignHref = "/threads/v2/hq1/thr-r11-foreign";
+  const threadTitles = {
+    "hq1:thr-r11-foreign": "HQ1 Secret Foreign Thread",
+    "hq0:thr-r11-local": "HQ0 Local Thread",
+  };
+  const threadProjectMeta = new Map([
+    ["hq1:thr-r11-foreign", { projectKey: "org/hq1-secret-project", projectName: "HQ1 Secret Project" }],
+    ["hq0:thr-r11-local", { projectKey: "org/hq0-local-project", projectName: "HQ0 Local Project" }],
+  ]);
+
+  const conflictVariants = [
+    {
+      name: "explicit environment_id",
+      question: {
+        id: "moq-r11-env-id",
+        environment_id: "hq0",
+        title: "Approve env_id conflict",
+        asked_by: "agent-resource-broker",
+        approval: {
+          action: "deploy",
+          title: "Approve env_id conflict",
+          subject: { thread_link: foreignHref },
+        },
+      },
+      expectAnyThread: false,
+      expectProjectKey: null,
+    },
+    {
+      name: "host_context.environment_id",
+      question: {
+        id: "moq-r11-host-env",
+        host_context: { environment_id: "hq0" },
+        title: "Approve host env conflict",
+        asked_by: "agent-resource-broker",
+        approval: {
+          action: "deploy",
+          title: "Approve host env conflict",
+          subject: { thread_link: foreignHref },
+        },
+      },
+      expectAnyThread: false,
+      expectProjectKey: null,
+    },
+    {
+      name: "host_context.chat_key",
+      question: {
+        id: "moq-r11-host-chat-key",
+        host_context: { chat_key: "hq0:thr-r11-local" },
+        title: "Approve host chat_key conflict",
+        asked_by: "agent-resource-broker",
+        approval: {
+          action: "deploy",
+          title: "Approve host chat_key conflict",
+          subject: { thread_link: foreignHref },
+        },
+      },
+      expectAnyThread: false,
+      expectProjectKey: null,
+    },
+    {
+      name: "explicit environment_id with local bare subject.thread_id",
+      question: {
+        id: "moq-r11-local-id-foreign-link",
+        environment_id: "hq0",
+        title: "Approve local id foreign link",
+        asked_by: "agent-resource-broker",
+        approval: {
+          action: "deploy",
+          title: "Approve local id foreign link",
+          subject: {
+            thread_id: "thr-r11-local",
+            thread_link: foreignHref,
+          },
+        },
+      },
+      expectAnyThread: true,
+      expectThreadLabel: "HQ0 Local Thread",
+      expectProjectKey: "org/hq0-local-project",
+      expectTargetEnv: "hq0",
+    },
+  ];
+
+  for (const tc of conflictVariants) {
+    const meta = resolveApprovalMetadata(tc.question, { threadTitles, threadProjectMeta });
+    assert.notEqual(meta.project?.projectKey, "org/hq1-secret-project", `${tc.name}: must not adopt hq1 projectKey`);
+    assert.notEqual(meta.project?.projectName, "HQ1 Secret Project", `${tc.name}: must not adopt hq1 projectName`);
+    assert.equal(meta.project?.projectKey ?? null, tc.expectProjectKey, `${tc.name}: unexpected projectKey`);
+
+    if (!tc.expectAnyThread) {
+      assert.equal(meta.thread, null, `${tc.name}: conflicting hq1 thread_link must be rejected completely`);
+    } else {
+      assert.equal(meta.thread?.label, tc.expectThreadLabel, `${tc.name}: must keep hq0 thread label`);
+      assert.equal(meta.thread?.href, null, `${tc.name}: must strip conflicting hq1 href`);
+      assert.equal(meta.thread?.target?.environmentId, tc.expectTargetEnv, `${tc.name}: target must stay on hq0`);
+      assert.equal(meta.thread?.target?.href, undefined, `${tc.name}: target href must not point to hq1`);
+    }
+
+    const opened = [];
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const t = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: {
+          async listIssues() { return []; },
+          async listQuestions() { return [tc.question]; },
+          async answerQuestion() { return { ok: true }; },
+          async dismissQuestion() { return { ok: true }; },
+        },
+        openThread: (target) => opened.push(target),
+        context: {
+          chatKey: "hq0:active-r11",
+          threadId: "active-r11",
+          environmentId: "hq0",
+          scope: "inbox",
+          threadTitles,
+          threadProjectMeta,
+        },
+        initialIssues: [],
+        initialQuestions: [tc.question],
+        disableLiveUpdates: true,
+        initialExpanded: true,
+        initialTab: "approval",
+      });
+      host.flush();
+      return t;
+    };
+
+    const listTree = render();
+    const listRow = findOne(listTree, (n) => n.props?.["data-t3-pill-approval-row"] === `momento:${tc.question.id}`);
+    assert.ok(listRow, `${tc.name}: expected approval list row`);
+    assert.doesNotMatch(collectText(listRow), /HQ1 Secret Foreign Thread/, `${tc.name}: list row must not leak hq1 title`);
+    assert.doesNotMatch(collectText(listRow), /HQ1 Secret Project/, `${tc.name}: list row must not leak hq1 project`);
+
+    const detailTree = openApprovalRow(listTree, render, `momento:${tc.question.id}`);
+    const detailText = collectText(detailTree);
+    assert.doesNotMatch(detailText, /HQ1 Secret Foreign Thread/, `${tc.name}: detail view must not leak hq1 title`);
+    assert.doesNotMatch(detailText, /HQ1 Secret Project/, `${tc.name}: detail view must not leak hq1 project`);
+
+    // Neither navigation control may link to or navigate to hq1.
+    const foreignLinks = findNodes(detailTree, (n) => n.type === "a" && typeof n.props?.href === "string" && n.props.href.includes("hq1"));
+    assert.equal(foreignLinks.length, 0, `${tc.name}: no link in detail view may point to hq1`);
+
+    const navLinks = findNodes(detailTree, (n) => n.type === "a" && typeof n.props?.onClick === "function");
+    for (const link of navLinks) {
+      link.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    }
+    for (const target of opened) {
+      assert.notEqual(target?.environmentId, "hq1", `${tc.name}: navigation must never open hq1`);
+    }
+  }
+});
+
+test("mo-xhe8u7 R11: subject-only thread_id approval resolves thread title in list header, detail header, and Thread row instead of asked_by", () => {
+  const targetTitle = "Target Subject Worker Thread";
+  const threadTitles = {
+    "hq0:thr-r11-subj": targetTitle,
+    "hq1:thr-r11-subj": "HQ1 Conflicting Subject Title",
+  };
+  const question = {
+    id: "moq-r11-subject-only",
+    environment_id: "hq0",
+    title: "Approve resource raise",
+    asked_by: "agent-resource-broker",
+    approval: {
+      action: "resource.raise",
+      title: "Approve resource raise",
+      subject: {
+        thread_id: "thr-r11-subj",
+      },
+    },
+  };
+
+  const meta = resolveApprovalMetadata(question, { threadTitles });
+  assert.equal(meta.thread?.label, targetTitle, "Thread row metadata must resolve hq0 target title");
+  assert.equal(meta.thread?.target?.environmentId, "hq0");
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        async listIssues() { return []; },
+        async listQuestions() { return [question]; },
+        async answerQuestion() { return { ok: true }; },
+        async dismissQuestion() { return { ok: true }; },
+      },
+      context: {
+        chatKey: "hq0:active-r11-subj",
+        threadId: "active-r11-subj",
+        environmentId: "hq0",
+        scope: "inbox",
+        threadTitles,
+      },
+      initialIssues: [],
+      initialQuestions: [question],
+      disableLiveUpdates: true,
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    host.flush();
+    return t;
+  };
+
+  const listTree = render();
+  const listRow = findOne(listTree, (n) => n.props?.["data-t3-pill-approval-row"] === `momento:${question.id}`);
+  assert.ok(listRow, "expected approval list row");
+  const listText = collectText(listRow);
+  assert.match(listText, new RegExp(targetTitle), "list header must show resolved subject thread title");
+  assert.doesNotMatch(listText, /agent-resource-broker/, "list header must not fall back to asked_by");
+  assert.doesNotMatch(listText, /HQ1 Conflicting Subject Title/, "list header must never leak hq1 title");
+
+  const detailTree = openApprovalRow(listTree, render, `momento:${question.id}`);
+  const detailHeader = findOne(detailTree, (n) => typeof n.props?.className === "string" && n.props.className.includes("ast-qmeta"));
+  assert.ok(detailHeader, "expected approval detail header");
+  const detailHeaderText = collectText(detailHeader);
+  assert.match(detailHeaderText, new RegExp(targetTitle), "detail header must show resolved subject thread title");
+  assert.doesNotMatch(detailHeaderText, /agent-resource-broker/, "detail header must not fall back to asked_by");
+  assert.doesNotMatch(detailHeaderText, /HQ1 Conflicting Subject Title/, "detail header must never leak hq1 title");
+
+  const detailText = collectText(detailTree);
+  assert.match(detailText, new RegExp(targetTitle), "Thread row must show resolved subject thread title");
+  assert.doesNotMatch(detailText, /HQ1 Conflicting Subject Title/, "Thread row must never leak hq1 title");
+
+  // Strict env isolation: subject.thread_id explicitly scoped to hq1 on an hq0 approval must not leak hq1 title.
+  const conflictingSubject = {
+    id: "moq-r11-subject-conflict",
+    environment_id: "hq0",
+    title: "Approve conflicting subject",
+    asked_by: "agent-resource-broker",
+    approval: {
+      action: "resource.raise",
+      title: "Approve conflicting subject",
+      subject: {
+        thread_id: "hq1:thr-r11-subj",
+      },
+    },
+  };
+  const conflictHost = makeStatefulReact();
+  conflictHost.reset();
+  const conflictTree = NativeBottomPill({
+    React: conflictHost.React,
+    jsx,
+    momentoOrigin: "https://momento.dynacom.dev",
+    apiClient: {
+      async listIssues() { return []; },
+      async listQuestions() { return [conflictingSubject]; },
+      async answerQuestion() { return { ok: true }; },
+      async dismissQuestion() { return { ok: true }; },
+    },
+    context: {
+      chatKey: "hq0:active-r11-subj",
+      threadId: "active-r11-subj",
+      environmentId: "hq0",
+      scope: "inbox",
+      threadTitles,
+    },
+    initialIssues: [],
+    initialQuestions: [conflictingSubject],
+    disableLiveUpdates: true,
+    initialExpanded: true,
+    initialTab: "approval",
+  });
+  conflictHost.flush();
+  const conflictRow = findOne(conflictTree, (n) => n.props?.["data-t3-pill-approval-row"] === `momento:${conflictingSubject.id}`);
+  assert.ok(conflictRow);
+  assert.doesNotMatch(collectText(conflictRow), /HQ1 Conflicting Subject Title/, "conflicting hq1 subject.thread_id must never leak into hq0 header");
+});
+
+test("Android tabs always open lists and a feed refresh never selects a new detail", async () => {
+  const { selectTab, reconcile } = await import("../mobile/overlay/apps/mobile/src/features/infinity/attention.ts");
+  for (const tab of ["own", "waiting", "input", "approval"]) {
+    for (const count of [1, 3]) {
+      const rows = Array.from({ length: count }, (_, i) => ({ id: String(i), tab }));
+      const list = selectTab(null, tab);
+      assert.deepEqual(list, { tab });
+      assert.equal(reconcile(list, rows), list);
+      const detail = { tab, selected: "0" };
+      assert.deepEqual(selectTab(detail, tab), { tab });
+      assert.equal(selectTab(list, tab), null);
+      const other = tab === "waiting" ? "input" : "waiting";
+      assert.deepEqual(selectTab(detail, other), { tab: other });
+      assert.equal(reconcile(detail, [{ tab, id: "late" }, ...rows]), detail);
+      assert.equal(reconcile(detail, [{ tab, id: "late" }]).selected, undefined);
+      assert.equal(reconcile(detail, []), null);
+    }
+  }
+});
+
+test("Android counter tabs render only the icon and number, with labels for screen readers", () => {
+  const bar = fs.readFileSync(new URL("../mobile/overlay/apps/mobile/src/features/infinity/PillBar.tsx", import.meta.url), "utf8");
+  const counters = bar.slice(bar.indexOf("{segments.map"));
+  assert.match(counters, /accessibilityLabel=.*titles\[tab\]/);
+  assert.match(counters, /<SymbolIcon tab=\{tab\}/);
+  assert.deepEqual([...counters.matchAll(/<Text\b[^>]*>(.*?)<\/Text>/gs)].map(m => m[1]), ["{counts[tab]}"]);
+  assert.match(bar, /activity \|\| "Working"/);
+});

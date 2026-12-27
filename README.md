@@ -3,6 +3,8 @@
 T3 Infinity (`t3-infinity`) provides custom frontend patches and an ML-DSA-44
 signed asset server for [T3 Code](https://github.com/pingdotgg/t3code) Desktop.
 
+**[T3 Infinity for Android](mobile/README.md)** is an unofficial native fork of T3 Code. T3 Tools, Inc. does not endorse or maintain it and has no affiliation with it.
+
 ![Sidebar with permanent Inbox row, line-art section icons, custom group hover menu, and right-anchored New group footer button](docs/images/sidebar-groups.png)
 
 All screenshots and recordings use example projects and threads only.

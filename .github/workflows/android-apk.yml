@@ -1,0 +1,178 @@
+name: Android APK
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['android-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mobile: ${{ steps.select.outputs.mobile }}
+      react: ${{ steps.select.outputs.react }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          filter: blob:none
+          fetch-depth: 0
+          persist-credentials: false
+      - id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -eu
+          mobile=true
+          react=false
+          if [[ "$GITHUB_REF_TYPE" != tag && -n "$BASE" ]] && git cat-file -e "$BASE^{commit}"; then
+            git diff --name-only "$BASE" HEAD > "$RUNNER_TEMP/paths"
+            if ! grep -Eq '^(.github/workflows/android-apk.yml|mobile/|src/(momento-api-client|momento-bridge|t3-composer-bridge)\.mjs)' "$RUNNER_TEMP/paths"; then
+              mobile=false
+            fi
+            if grep -Eq '^mobile/.*(\.[jt]sx|\.patch)$' "$RUNNER_TEMP/paths"; then react=true; fi
+          fi
+          echo "mobile=$mobile" >> "$GITHUB_OUTPUT"
+          echo "react=$react" >> "$GITHUB_OUTPUT"
+
+  apk:
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CI: '1'
+      T3CODE_MOBILE_UPDATES_ENABLED: '0'
+      INFINITY_VERSION_CODE: ${{ github.run_number }}
+      WORK: ${{ github.workspace }}/.prepared
+      GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-cache
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
+      pnpm_config_store_dir: ${{ github.workspace }}/.pnpm-store
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.18.0
+          package-manager-cache: false
+      - name: Test overlay and prepare pinned mobile sources
+        run: |
+          node --test mobile/tests/*.test.mjs
+          node mobile/scripts/prepare.mjs --out "$WORK"
+          node mobile/scripts/verify.mjs "$WORK"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          package_json_file: .prepared/package.json
+          run_install: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Restore pinned dependencies
+        id: dependencies
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            .pnpm-store
+            .gradle-cache/caches/modules-2
+            .gradle-cache/wrapper
+          key: deps-${{ runner.os }}-${{ runner.arch }}-node24-jdk21-${{ hashFiles('mobile/upstream.json', '.prepared/pnpm-lock.yaml', '.prepared/apps/mobile/**/*.gradle*') }}
+          restore-keys: deps-${{ runner.os }}-${{ runner.arch }}-node24-jdk21-
+      - name: Restore release build outputs
+        id: objects
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            .gradle-cache/caches/build-cache-*
+            .ccache
+          key: release-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ hashFiles('mobile/upstream.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: release-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ hashFiles('mobile/upstream.json') }}-
+      - name: Install mobile dependencies and check types
+        run: |
+          cd "$WORK"
+          pnpm install --frozen-lockfile --prefer-offline --filter=@t3tools/mobile...
+          pnpm exec effect-tsgo tsc -p apps/mobile/tsconfig.json --noEmit
+      - name: Check React changes
+        if: needs.changes.outputs.react == 'true'
+        run: |
+          cd "$WORK/apps/mobile"
+          npm exec --yes --package=react-doctor@0.9.23 -- react-doctor src/features/infinity/*.tsx --no-score --no-supply-chain --yes
+      - name: Assemble and verify installable release APK
+        run: bash mobile/scripts/build-apk.sh "$WORK"
+      - name: Save dependencies from main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.dependencies.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            .pnpm-store
+            .gradle-cache/caches/modules-2
+            .gradle-cache/wrapper
+          key: ${{ steps.dependencies.outputs.cache-primary-key }}
+      - name: Save updated build outputs from main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            .gradle-cache/caches/build-cache-*
+            .ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android-apk
+          path: |
+            .prepared/T3-Infinity.apk
+            .prepared/T3-Infinity.apk.sha256
+          if-no-files-found: error
+          compression-level: 0
+          include-hidden-files: true
+
+  ci-gate:
+    if: ${{ always() }}
+    needs: [changes, apk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every selected check
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          MOBILE: ${{ needs.changes.outputs.mobile }}
+          APK: ${{ needs.apk.result }}
+        run: |
+          test "$CHANGES" = success
+          if [[ "$MOBILE" == true ]]; then test "$APK" = success
+          else test "$MOBILE" = false && test "$APK" = skipped
+          fi
+
+  release:
+    needs: [apk, ci-gate]
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/android-'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: android-apk
+      - name: Publish the verified APK and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check T3-Infinity.apk.sha256
+          tag="android-build-$GITHUB_RUN_NUMBER"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
+          gh release create "$tag" T3-Infinity.apk T3-Infinity.apk.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "T3 Infinity for Android · $tag" --prerelease \
+            --notes "Unofficial fork of T3 Code. T3 Tools, Inc. does not endorse, maintain or have any affiliation with this app. Development certificate. Install only from a trusted source."
