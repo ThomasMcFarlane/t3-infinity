@@ -1051,6 +1051,65 @@ test("mo-514hua R5: leading generic bridge metadata keys before structured key c
   );
 });
 
+test("mo-514hua R6: structured bridge deliveries with image attachments preserve upstream renderer in timeline, steer, and promoted-steer rows", () => {
+  const React = createFakeReact();
+  const jsx = createFakeJsx();
+  const sentinelAuto = { kind: "upstream-automation" };
+  const sentinelUser = { kind: "upstream-user" };
+  const bridgedText = "[momento-bridge]\ntitle: Service recovered\nseverity: P3";
+  const imageAttachment = { id: "att-1", type: "image", name: "screenshot.png", url: "https://example.com/screenshot.png" };
+
+  const cases = [
+    {
+      name: "timeline row with message.attachments",
+      row: { message: { text: bridgedText, attachments: [imageAttachment] } },
+    },
+    {
+      name: "steer row with message.attachments",
+      row: { message: { text: bridgedText, inputIntent: "steer", attachments: [imageAttachment] } },
+    },
+    {
+      name: "promoted-steer row with message.attachments",
+      row: { message: { text: bridgedText, inputIntent: "promoted_queued_to_steer", attachments: [imageAttachment] } },
+    },
+    {
+      name: "promoted-steer row with projectedItem.item.attachments",
+      row: {
+        message: { text: bridgedText },
+        projectedItem: { item: { inputIntent: "promoted_queued_to_steer", attachments: [imageAttachment] } },
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    React.reset();
+    const out = renderSystemEventOrUserRow({
+      React,
+      jsx,
+      row: tc.row,
+      parsedMessage: { text: bridgedText, attribution: null },
+      renderAutomation: () => sentinelAuto,
+      renderUser: () => sentinelUser,
+    });
+    assert.equal(out, sentinelUser, `expected ${tc.name} to preserve upstream renderer`);
+  }
+
+  // Without attachments, timeline, steer, and promoted-steer still collapse to compact pills
+  for (const intent of [null, "steer", "promoted_queued_to_steer"]) {
+    React.reset();
+    const out = renderSystemEventOrUserRow({
+      React,
+      jsx,
+      row: { message: { text: bridgedText, ...(intent ? { inputIntent: intent } : {}), attachments: [] } },
+      parsedMessage: { text: bridgedText, attribution: null },
+      renderAutomation: () => sentinelAuto,
+      renderUser: () => sentinelUser,
+    });
+    assert.equal(out.type, SystemEventRow, `expected attachment-free ${intent ?? "timeline"} row to collapse`);
+    assert.equal(out.props.state, intent);
+  }
+});
+
 test("summariseAnswers handles arrays, empty objects, primitives, and truncation", () => {
   assert.equal(summariseAnswers(["a", "b", "c"]), "a, b, c");
   assert.equal(summariseAnswers({}), "{}");

@@ -756,9 +756,20 @@ function getSteerState(message, projectedItem = null) {
   return null;
 }
 
+function hasMessageAttachments(message, row = null, thumbnails = null) {
+  if (Array.isArray(thumbnails) && thumbnails.length > 0) return true;
+  if (Array.isArray(message?.attachments) && message.attachments.length > 0) return true;
+  if (Array.isArray(row?.attachments) && row.attachments.length > 0) return true;
+  if (Array.isArray(row?.projectedItem?.item?.attachments) && row.projectedItem.item.attachments.length > 0) return true;
+  if (Array.isArray(row?.projectedItem?.attachments) && row.projectedItem.attachments.length > 0) return true;
+  return false;
+}
+
 /**
  * Dispatcher called from ReadOnlyThreadTimeline's user message row component.
  * Normal user and automation messages pass through untouched.
+ * Messages with attachments fall back to the upstream renderer so image previews
+ * and expand controls are never dropped in timeline, steer, or promoted-steer rows.
  */
 export function renderSystemEventOrUserRow({
   React,
@@ -770,6 +781,12 @@ export function renderSystemEventOrUserRow({
   renderUser,
 }) {
   const message = row?.message ?? null;
+  if (hasMessageAttachments(message, row)) {
+    if (parsedMessage?.attribution === "automation") {
+      return renderAutomation();
+    }
+    return renderUser();
+  }
   const text = typeof message?.text === "string" && message.text.trim()
     ? message.text
     : typeof parsedMessage?.text === "string"
@@ -796,12 +813,6 @@ export function renderSystemEventOrUserRow({
   return renderUser();
 }
 
-function hasQueuedAttachments(message, thumbnails) {
-  if (Array.isArray(thumbnails) && thumbnails.length > 0) return true;
-  if (Array.isArray(message?.attachments) && message.attachments.length > 0) return true;
-  return false;
-}
-
 /**
  * Dispatcher called from ChatView's queued/optimistic message bubble component.
  * Keeps queued `[momento-bridge]` and `[system-event]` deliveries collapsed in compact
@@ -819,7 +830,7 @@ export function renderQueuedSystemEventOrBubble({
   renderBubble,
   renderActions = null,
 }) {
-  if (isEditing || hasQueuedAttachments(message, thumbnails)) return renderBubble();
+  if (isEditing || hasMessageAttachments(message, null, thumbnails)) return renderBubble();
   const text = typeof message?.text === "string" && message.text.trim()
     ? message.text
     : typeof previewText === "string"
