@@ -1006,7 +1006,13 @@ export function createSplitWorkspace({
           }
           return false;
         }
-        return action.kind === "open_thread" || action.kind === "open_link";
+        if (action.kind === "open_thread") {
+          if (typeof action.threadLink === "string") {
+            return parseT3ThreadHref(action.threadLink).ok;
+          }
+          return parseOpenThreadTarget(action.threadLink).ok;
+        }
+        return action.kind === "open_link";
       };
       const handleStatusViewAction = (action) => {
         if (!action || typeof action !== "object") return { ok: false, error: "invalid action" };

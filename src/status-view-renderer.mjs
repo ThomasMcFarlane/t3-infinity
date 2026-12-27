@@ -1007,6 +1007,14 @@ export function createStatusViewRenderer(initialOptions = {}) {
     return typeof options.onAction === "function";
   }
 
+  function canHandleThreadLink(threadLink) {
+    if (typeof threadLink !== "string" || !threadLink.trim()) return false;
+    if (typeof options.canHandleAction === "function") {
+      return Boolean(options.canHandleAction({ kind: "open_thread", threadLink: threadLink.trim() }));
+    }
+    return true;
+  }
+
   function createSafeLink(label, href, sectionId, itemId) {
     if (!isSafeStatusViewHttpUrl(href)) {
       const span = doc.createElement("span");
@@ -1041,6 +1049,9 @@ export function createStatusViewRenderer(initialOptions = {}) {
 
   function createHostActionButton(label, kind, value, sectionId, itemId) {
     if (kind === "action" && !canHandleActionRef(value)) {
+      return null;
+    }
+    if (kind === "thread" && !canHandleThreadLink(value)) {
       return null;
     }
     const btn = doc.createElement("button");
@@ -1878,6 +1889,7 @@ function extractSpecFromNestedObject(rootValue, maxDepth = 4) {
 
 const INPUT_LABEL_RE = /^(input|args|arguments|params|parameters|request)\b/i;
 const OUTPUT_LABEL_RE = /^(output|result|response|structured\s*content)\b/i;
+const PARAM_KEY_LABEL_RE = /^[a-z][a-z0-9_.-]{0,31}$/i;
 
 function getSectionLabelText(el) {
   if (!el) return "";
@@ -1891,6 +1903,78 @@ function getSectionLabelText(el) {
     ?? "";
   if (attrType) return attrType.trim();
   return "";
+}
+
+function getPreviousElementSibling(el) {
+  if (!el) return null;
+  if (el.previousElementSibling) return el.previousElementSibling;
+  const parent = el.parentNode;
+  if (parent && Array.isArray(parent.childNodes)) {
+    const idx = parent.childNodes.indexOf(el);
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      const candidate = parent.childNodes[i];
+      if (candidate && candidate.nodeType === 1) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+function isLikelyToolOutputNode(el) {
+  if (!el || typeof el !== "object") return false;
+  let cur = el;
+  let depth = 0;
+  while (cur && depth < 6) {
+    const label = getSectionLabelText(cur);
+    if (label) {
+      if (/\b(output|result|response|structured-?content)\b/i.test(label)
+        && !/\b(input|args|arguments|params|parameters|raw-?input)\b/i.test(label)) {
+        return true;
+      }
+      if (/\b(input|args|arguments|params|parameters|raw-?input)\b/i.test(label)) {
+        return false;
+      }
+    }
+    const cls = typeof cur.className === "string" ? cur.className : "";
+    if (/\b(tool-?output|tool-?result)\b/i.test(cls)
+      && !/\b(tool-?input|tool-?args|tool-?params)\b/i.test(cls)) {
+      return true;
+    }
+    if (/\b(tool-?input|tool-?args|tool-?params)\b/i.test(cls)) {
+      return false;
+    }
+    const sib = getPreviousElementSibling(cur);
+    if (sib) {
+      const sibText = (sib.textContent ?? "").trim();
+      if (sibText && sibText.length <= 40) {
+        if (OUTPUT_LABEL_RE.test(sibText)) return true;
+        if (INPUT_LABEL_RE.test(sibText)) return false;
+      }
+    }
+    cur = cur.parentNode;
+    depth += 1;
+  }
+  return false;
+}
+
+function hasNonOutputParameterLabel(el) {
+  if (!el || typeof el !== "object") return false;
+  let cur = el;
+  let depth = 0;
+  while (cur && depth < 4) {
+    const sib = getPreviousElementSibling(cur);
+    if (sib) {
+      const sibText = (sib.textContent ?? "").trim().replace(/:$/, "");
+      if (sibText && sibText.length <= 40) {
+        if (OUTPUT_LABEL_RE.test(sibText)) return false;
+        if (INPUT_LABEL_RE.test(sibText) || PARAM_KEY_LABEL_RE.test(sibText)) return true;
+      }
+    }
+    cur = cur.parentNode;
+    depth += 1;
+  }
+  return false;
 }
 
 function isLikelyToolInputNode(el) {
@@ -1917,20 +2001,7 @@ function isLikelyToolInputNode(el) {
       return false;
     }
     // Check immediate preceding sibling heading/label inside the same container.
-    let sib = cur.previousElementSibling ?? null;
-    if (!sib) {
-      const parent = cur.parentNode;
-      if (parent && Array.isArray(parent.childNodes)) {
-        const idx = parent.childNodes.indexOf(cur);
-        for (let i = idx - 1; i >= 0; i -= 1) {
-          const candidate = parent.childNodes[i];
-          if (candidate && candidate.nodeType === 1) {
-            sib = candidate;
-            break;
-          }
-        }
-      }
-    }
+    const sib = getPreviousElementSibling(cur);
     if (sib) {
       const sibText = (sib.textContent ?? "").trim();
       if (sibText && sibText.length <= 40) {
@@ -1988,14 +2059,14 @@ function extractSpecFromElementPayload(el) {
     ?? el.getAttribute?.("data-t3-status-view");
   if (typeof structuredAttr === "string" && structuredAttr.includes(STATUS_VIEW_SCHEMA_ID)) {
     const spec = extractStatusViewSpecV1(structuredAttr);
-    if (spec) return { spec, owner: null };
+    if (spec) return { spec, owner: null, source: "attr" };
   }
 
   // Fallback to raw textContent (JSON mirror in <pre>/<code>).
   const rawText = el.textContent ?? "";
   if (rawText.includes(STATUS_VIEW_SCHEMA_ID)) {
     const fromText = extractStatusViewSpecV1(rawText);
-    if (fromText) return { spec: fromText, owner: null };
+    if (fromText) return { spec: fromText, owner: null, source: "text" };
   }
 
   // Check React Fiber props/state on the element (tool result structuredContent alongside plain-text fallback).
@@ -2015,7 +2086,7 @@ function extractSpecFromElementPayload(el) {
         for (const source of candidates) {
           if (!source || typeof source !== "object") continue;
           const spec = extractSpecFromNestedObject(source, 5);
-          if (spec) return { spec, owner: cur };
+          if (spec) return { spec, owner: cur, source: "fiber" };
         }
         if (isFiber && cur.memoizedState && typeof cur.memoizedState === "object") {
           let hook = cur.memoizedState;
@@ -2025,7 +2096,7 @@ function extractSpecFromElementPayload(el) {
             visitedHooks.add(hook);
             if (hook.memoizedState !== undefined && hook.memoizedState !== null) {
               const fromHook = extractSpecFromNestedObject(hook.memoizedState, 5);
-              if (fromHook) return { spec: fromHook, owner: cur };
+              if (fromHook) return { spec: fromHook, owner: cur, source: "fiber" };
             }
             hook = hook.next;
             hookDepth += 1;
@@ -2038,6 +2109,15 @@ function extractSpecFromElementPayload(el) {
   }
 
   return null;
+}
+
+function scoreStatusViewCandidate(entry) {
+  let score = 0;
+  if (entry.source === "attr") score += 400;
+  else if (entry.source === "text") score += 300;
+  if (entry.isOutput) score += 200;
+  if (entry.source === "fiber" && entry.isParamLabeled && !entry.isOutput) score -= 200;
+  return score;
 }
 
 /**
@@ -2063,18 +2143,52 @@ export function enhanceStatusViewElements(rootNode, options = {}) {
       candidates.push(node);
     }
   }
-  const mounted = [];
 
-  for (const node of candidates) {
+  // Extract & rank all eligible candidates BEFORE mounting or deduplicating so
+  // parameter/input <pre> blocks (e.g. `projects: [...]`) that share an ancestor
+  // tool-call React Fiber never steal the mount from the actual output container.
+  const extractedEntries = [];
+  for (let order = 0; order < candidates.length; order += 1) {
+    const node = candidates[order];
     if (!node || node.getAttribute?.(ENHANCED_ATTR) === "true") continue;
     if (node.closest?.(`.${MOUNT_CLASS}`)) continue;
     if (isLikelyToolInputNode(node)) continue;
 
     const extracted = extractSpecFromElementPayload(node);
     if (!extracted) continue;
-    const { spec, owner } = extracted;
+    const { spec, owner, source } = extracted;
+    const isOutput = isLikelyToolOutputNode(node);
+    const isParamLabeled = source === "fiber" && !isOutput && hasNonOutputParameterLabel(node);
 
     const scope = findToolCallScope(node);
+    extractedEntries.push({
+      node,
+      spec,
+      owner,
+      source,
+      scope,
+      isOutput,
+      isParamLabeled,
+      order,
+      score: scoreStatusViewCandidate({ source, isOutput, isParamLabeled }),
+    });
+  }
+
+  // Sort highest-priority output containers first; for equal scores (e.g. multiple
+  // unlabeled fiber-backed <pre> blocks in one tool call), prefer the later DOM node
+  // because tool inputs precede tool outputs.
+  extractedEntries.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return b.order - a.order;
+  });
+
+  const mounted = [];
+
+  for (const entry of extractedEntries) {
+    const { node, spec, owner, scope } = entry;
+    if (!node || node.getAttribute?.(ENHANCED_ATTR) === "true") continue;
+    if (node.closest?.(`.${MOUNT_CLASS}`)) continue;
+
     if (scope && hasMountedSurfaceInScope(scope, spec.surface_id)) {
       node.setAttribute(ENHANCED_ATTR, "true");
       continue;

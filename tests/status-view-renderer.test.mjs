@@ -1051,3 +1051,97 @@ test("R2 F5: quoted and backslash IDs preserve keyboard focus without querySelec
     StubElement.prototype.querySelector = origQuerySelector;
   }
 });
+
+test("R3 F1: mounts dashboard in output container rather than array-input parameter <pre> for both plain-text and JSON results", () => {
+  for (const mode of ["plain-text", "json"]) {
+    const doc = createStubDocument();
+    const toolCard = doc.createElement("div");
+    toolCard.setAttribute("data-tool-call-id", `call-array-${mode}`);
+
+    const spec = makeDashboardSpec({ surface_id: `status-array-${mode}` });
+    const sharedFiber = {
+      memoizedProps: {
+        tool: {
+          name: "momento_status",
+          input: { projects: ["acme/surfaces", "acme/t3-infinity"] },
+          output: {
+            content: [{ type: "text", text: mode === "json" ? JSON.stringify(spec) : "Plain text summary" }],
+            structuredContent: spec,
+          },
+        },
+      },
+      return: null,
+    };
+
+    // Array parameter input block labeled "projects" (no generic "Input" heading)
+    const projectsParam = doc.createElement("div");
+    const projectsLabel = doc.createElement("span");
+    projectsLabel.textContent = "projects";
+    const projectsPre = doc.createElement("pre");
+    projectsPre.textContent = JSON.stringify(["acme/surfaces", "acme/t3-infinity"], null, 2);
+    projectsPre.__reactFiber$test = { memoizedProps: {}, return: sharedFiber };
+    projectsParam.appendChild(projectsLabel);
+    projectsParam.appendChild(projectsPre);
+    toolCard.appendChild(projectsParam);
+
+    // Actual tool result block (plain text or JSON)
+    const resultBlock = doc.createElement("div");
+    const resultPre = doc.createElement("pre");
+    resultPre.textContent = mode === "json" ? JSON.stringify(spec) : "Plain text summary";
+    resultPre.__reactFiber$test = { memoizedProps: {}, return: sharedFiber };
+    resultBlock.appendChild(resultPre);
+    toolCard.appendChild(resultBlock);
+
+    doc.body.appendChild(toolCard);
+
+    const mounted = enhanceStatusViewElements(doc.body, { document: doc });
+    assert.equal(mounted.length, 1, `expected 1 mount for ${mode}`);
+    assert.equal(projectsParam.querySelectorAll(".t3-sv-mount").length, 0, `projects input must not receive mount (${mode})`);
+    assert.equal(resultBlock.querySelectorAll(".t3-sv-mount").length, 1, `result block must receive mount (${mode})`);
+    assert.ok(projectsParam.querySelector("pre"), `projects input <pre> must stay visible (${mode})`);
+  }
+});
+
+test("R3 F2: omits unsupported thread_link destinations (e.g. thread://workspace/...) when canHandleAction rejects them", () => {
+  const doc = createStubDocument();
+  const openedThreads = [];
+  const renderer = createStatusViewRenderer({
+    document: doc,
+    onOpenThread: (link, ctx) => openedThreads.push({ link, ctx }),
+    canHandleAction: (action) => {
+      if (action.kind === "open_thread") {
+        return typeof action.threadLink === "string" && action.threadLink.startsWith("t3-thread://v2/");
+      }
+      return false;
+    },
+  });
+
+  renderer.update(makeDashboardSpec({
+    sections: [
+      {
+        kind: "tree",
+        id: "sec-threads",
+        title: "Threads",
+        nodes: [
+          {
+            id: "unsupported",
+            label: "Parity Fixture Node",
+            thread_link: "thread://workspace/surfaces-orch",
+          },
+          {
+            id: "supported",
+            label: "T3 Thread Node",
+            thread_link: "t3-thread://v2/env-1/thread-1",
+          },
+        ],
+      },
+    ],
+  }));
+
+  const buttons = renderer.element.querySelectorAll("[data-thread-link]");
+  assert.equal(buttons.length, 1);
+  assert.equal(buttons[0].getAttribute("data-thread-link"), "t3-thread://v2/env-1/thread-1");
+  buttons[0].click();
+  assert.equal(openedThreads.length, 1);
+  assert.equal(openedThreads[0].link, "t3-thread://v2/env-1/thread-1");
+});
