@@ -1273,6 +1273,10 @@ export function RightPanelSurfaceFrame({
           // Shield warm widget navigation (e.g. Momento panel switching deep link)
           // against a transient frame-0 unavailable flash while the embed fetches
           // the newly navigated question details.
+          if (isWidgetProtocolPanel) {
+            startFrameBootstrap(WIDGET_BOOTSTRAP_TIMEOUT_MS, { timeoutAsError: true });
+            return;
+          }
           startFrameBootstrap(450);
           scheduleFrameBootstrapClear(180);
         }
@@ -1314,7 +1318,7 @@ export function RightPanelSurfaceFrame({
       pendingRightPanelDeepLinks.delete(key);
       frameLoadedRef.current = false;
     };
-  }, [chatKey, activePanel?.id, isDirectMode]);
+  }, [chatKey, activePanel?.id, isDirectMode, isWidgetProtocolPanel]);
 
   React.useEffect(() => {
     if (isDirectMode) return;

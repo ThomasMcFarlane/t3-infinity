@@ -15,6 +15,8 @@ import {
   isWidgetProtocolRightPanel,
   loadRightPanelsFromGlobals,
   mergeRightPanelLists,
+  openRightPanelDeepLink,
+  registerRightPanelOpener,
   resolveRightPanelIconUrl,
   resolveRightPanelUrl,
   validateRightPanelEntry,
@@ -3006,6 +3008,96 @@ test("configured widgetProtocol: true panel loaded from globals stays masked unt
 
     harness.cleanup();
   } finally {
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+});
+
+test("warm deep-link navigation on widgetProtocol: true panel stays masked until t3:widget_ready or timeout (mo-ra0rim)", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+  const panel = {
+    id: "custom-widget",
+    title: "Custom Widget",
+    url: "https://widgets.example.com/embed/panel",
+    widgetProtocol: true,
+    deepLinkOrigins: ["https://widgets.example.com"],
+  };
+  const chatKey = "hq0:t-r4-warm-nav";
+  const harness = createStatefulFrameHarness(panel, { chatKey });
+  let unregister = () => {};
+  try {
+    globalThis.window = harness.fakeWindow;
+    timers.install();
+    unregister = registerRightPanelOpener(chatKey, () => true);
+
+    const t0 = harness.render();
+    const posted = [];
+    const fakeIframeWin = { postMessage(msg, target) { posted.push({ msg, target }); } };
+    t0.props.children.props.ref({ contentWindow: fakeIframeWin });
+    t0.props.children.props.onLoad();
+
+    harness.fakeWindow.dispatchMessage({
+      origin: "https://widgets.example.com",
+      source: fakeIframeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_ready", widgetId: "custom-widget" },
+    });
+    timers.advanceBy(120);
+    const revealed = harness.render();
+    assert.equal(revealed.props["data-t3-right-panel-loading"], undefined);
+    assert.equal(revealed.props.children.props.className, "t3-right-panel-frame");
+
+    // Warm deep-link navigation must re-mask and stay masked past 180ms/2000ms until t3:widget_ready.
+    const opened = openRightPanelDeepLink({
+      chatKey,
+      href: "https://widgets.example.com/questions/mo-ra0rim",
+      panels: [panel],
+    });
+    assert.equal(opened, true);
+    assert.ok(posted.some((item) => item.msg?.type === "t3:widget_navigate"));
+
+    const maskedImmediately = harness.render();
+    assert.equal(maskedImmediately.props["data-t3-right-panel-loading"], "true");
+    assert.match(maskedImmediately.props.children.props.className, /\bis-loading\b/);
+
+    timers.advanceBy(180);
+    const maskedAt180 = harness.render();
+    assert.equal(maskedAt180.props["data-t3-right-panel-loading"], "true");
+    assert.match(maskedAt180.props.children.props.className, /\bis-loading\b/);
+    assert.equal(maskedAt180.props["data-t3-right-panel-timeout"], undefined);
+
+    timers.advanceBy(2000);
+    const stillMasked = harness.render();
+    assert.equal(stillMasked.props["data-t3-right-panel-loading"], "true");
+    assert.match(stillMasked.props.children.props.className, /\bis-loading\b/);
+    assert.equal(stillMasked.props["data-t3-right-panel-timeout"], undefined);
+
+    harness.fakeWindow.dispatchMessage({
+      origin: "https://widgets.example.com",
+      source: fakeIframeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_ready", widgetId: "custom-widget" },
+    });
+    timers.advanceBy(120);
+    const revealedAfterWarmNav = harness.render();
+    assert.equal(revealedAfterWarmNav.props["data-t3-right-panel-loading"], undefined);
+    assert.equal(revealedAfterWarmNav.props.children.props.className, "t3-right-panel-frame");
+
+    // If t3:widget_ready never arrives after warm nav, the safety timeout shows fallback while keeping iframe masked.
+    assert.equal(
+      openRightPanelDeepLink({
+        chatKey,
+        href: "https://widgets.example.com/questions/mo-ra0rim-2",
+        panels: [panel],
+      }),
+      true,
+    );
+    timers.advanceBy(WIDGET_BOOTSTRAP_TIMEOUT_MS);
+    const timedOut = harness.render();
+    assert.equal(timedOut.props["data-t3-right-panel-timeout"], "timeout");
+    assert.match(timedOut.props.children[0].props.className, /\bis-loading\b/);
+  } finally {
+    unregister();
+    harness.cleanup();
     timers.restore();
     globalThis.window = origWindow;
   }
