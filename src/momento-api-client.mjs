@@ -745,6 +745,7 @@ export function filterQuestionsByScope(questions, {
   projectKey = null,
   projectAliases = [],
   routedProjects = [],
+  routedTargets = [],
   threadId = null,
   chatKey = null,
   environmentId = null,
@@ -766,20 +767,53 @@ export function filterQuestionsByScope(questions, {
     }
     return out;
   };
+  const extractOrg = (slug) => {
+    const idx = slug.indexOf("/");
+    return idx > 0 ? slug.slice(0, idx) : null;
+  };
+  const extractTail = (slug) => {
+    const idx = slug.lastIndexOf("/");
+    return idx >= 0 ? slug.slice(idx + 1) : slug;
+  };
   const projectMatchesSet = (qProj, targetSet) => {
     if (!qProj || targetSet.size === 0) return false;
     if (targetSet.has(qProj)) return true;
-    // Allow bare repo alias match ONLY when neither side has a conflicting org
-    // (i.e. target has no slash or qProj has no slash).
-    const qHasSlash = qProj.includes("/");
-    const qTail = qHasSlash ? qProj.slice(qProj.lastIndexOf("/") + 1) : qProj;
+    const qOrg = extractOrg(qProj);
+    const qTail = extractTail(qProj);
+    const targetOrgs = new Set();
     for (const target of targetSet) {
-      const targetHasSlash = target.includes("/");
-      if (qHasSlash && targetHasSlash) continue;
-      const targetTail = targetHasSlash ? target.slice(target.lastIndexOf("/") + 1) : target;
+      const tOrg = extractOrg(target);
+      if (tOrg) targetOrgs.add(tOrg);
+    }
+    // When the current project has an explicit org/owner, NEVER match a bare
+    // repo-name alias against a question whose project specifies a different org.
+    if (qOrg && targetOrgs.size > 0 && !targetOrgs.has(qOrg)) {
+      return false;
+    }
+    for (const target of targetSet) {
+      const targetOrg = extractOrg(target);
+      if (qOrg && targetOrg) continue;
+      // Bare aliases may only match when the question has no org prefix OR shares
+      // an explicit org/owner with targetSet (exact owner/repo aliases already matched above).
+      if (qOrg && !targetOrg && targetOrgs.size === 0) continue;
+      const targetTail = extractTail(target);
       if (qTail && targetTail && qTail === targetTail) return true;
     }
     return false;
+  };
+  const extractQuestionDeclaredEnvs = (q, candRefs) => {
+    const envs = new Set();
+    const add = (val) => {
+      if (typeof val === "string" && val.trim()) envs.add(val.trim());
+    };
+    add(q?.environment_id);
+    add(q?.environmentId);
+    add(q?.host_context?.environment_id);
+    add(q?.host_context?.environmentId);
+    for (const ref of candRefs) {
+      if (ref?.env) envs.add(ref.env);
+    }
+    return envs;
   };
   const routedProjectSet = collectProjectKeys(routedProjects);
   if (normScope === "project") {
@@ -805,6 +839,9 @@ export function filterQuestionsByScope(questions, {
   }
   // Thread scope (fail closed, environment-isolated)
   const directRefs = collectParsedThreadRefs([threadId, chatKey], environmentId);
+  const directEnv = (typeof environmentId === "string" && environmentId.trim() ? environmentId.trim() : null)
+    ?? directRefs.find((r) => r.env)?.env
+    ?? null;
   const descendantRefs = [];
   if (Array.isArray(subtaskThreadKeys) || subtaskThreadKeys instanceof Set) {
     const rawDescRefs = collectParsedThreadRefs(subtaskThreadKeys, environmentId);
@@ -814,23 +851,36 @@ export function filterQuestionsByScope(questions, {
       }
     }
   }
+  const normalizedRoutedTargets = [];
+  if (Array.isArray(routedTargets) || routedTargets instanceof Set) {
+    for (const rt of routedTargets) {
+      if (!rt || typeof rt !== "object") continue;
+      const rtProj = typeof rt.project === "string" && rt.project.trim() ? rt.project.trim().toLowerCase() : null;
+      const rtRefs = collectParsedThreadRefs([rt.chatKey, rt.threadId], rt.environmentId ?? null);
+      if (!rtProj && rtRefs.length === 0) continue;
+      normalizedRoutedTargets.push({
+        projectSet: rtProj ? new Set([rtProj]) : null,
+        refs: rtRefs,
+      });
+    }
+  }
   const allowedIssues = new Set();
   if (Array.isArray(issueIds) || issueIds instanceof Set) {
     for (const id of issueIds) {
       if (typeof id === "string" && id.trim()) allowedIssues.add(id.trim());
     }
   }
-  if (directRefs.length === 0 && descendantRefs.length === 0 && allowedIssues.size === 0 && routedProjectSet.size === 0) {
+  if (
+    directRefs.length === 0
+    && descendantRefs.length === 0
+    && allowedIssues.size === 0
+    && routedProjectSet.size === 0
+    && normalizedRoutedTargets.length === 0
+  ) {
     return [];
   }
   return questions.filter((q) => {
     if (!q || typeof q !== "object") return false;
-    if (routedProjectSet.size > 0) {
-      const qProj = typeof q.project === "string" ? q.project.trim().toLowerCase() : "";
-      if (projectMatchesSet(qProj, routedProjectSet)) {
-        return true;
-      }
-    }
     const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(q));
     if (anyThreadRefsMatch(directRefs, candRefs)) return true;
     const qIssueId = typeof q.issue_id === "string" ? q.issue_id.trim() : "";
@@ -839,6 +889,27 @@ export function filterQuestionsByScope(questions, {
     }
     if (anyThreadRefsMatch(descendantRefs, candRefs)) {
       return true;
+    }
+    const qProj = typeof q.project === "string" ? q.project.trim().toLowerCase() : "";
+    const qEnvs = extractQuestionDeclaredEnvs(q, candRefs);
+    const hasConflictingEnv = Boolean(directEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === directEnv));
+    const isUnattachedToThread = candRefs.length === 0 && !hasConflictingEnv;
+    if (normalizedRoutedTargets.length > 0) {
+      for (const rt of normalizedRoutedTargets) {
+        if (rt.projectSet && !projectMatchesSet(qProj, rt.projectSet)) continue;
+        if (rt.refs.length > 0) {
+          if (anyThreadRefsMatch(rt.refs, candRefs)) return true;
+        } else if (isUnattachedToThread) {
+          return true;
+        }
+      }
+    }
+    if (routedProjectSet.size > 0 && projectMatchesSet(qProj, routedProjectSet)) {
+      // Only include questions from routedProjects that are project-level / unattached
+      // (no conflicting thread_id / environment_id). Direct & lineage matches were already handled above.
+      if (isUnattachedToThread) {
+        return true;
+      }
     }
     return false;
   });
@@ -1427,6 +1498,30 @@ export function resolveProjectKey(context = {}, knownProjects = null) {
         ? p.key.trim()
         : (typeof p?.slug === "string" && p.slug.trim() ? p.slug.trim() : null)
     );
+    const extractOrgLower = (value) => {
+      if (typeof value !== "string") return null;
+      const idx = value.indexOf("/");
+      return idx > 0 ? value.slice(0, idx).toLowerCase() : null;
+    };
+    const explicitOrgs = new Set();
+    for (const c of candidates) {
+      const org = extractOrgLower(c);
+      if (org) explicitOrgs.add(org);
+    }
+    const pickUniqueKey = (matches) => {
+      const keys = new Map();
+      for (const p of matches) {
+        const k = canonicalKey(p);
+        if (k) keys.set(k.toLowerCase(), k);
+      }
+      return keys.size === 1 ? [...keys.values()][0] : null;
+    };
+    const allowsOrgForBare = (p) => {
+      if (explicitOrgs.size === 0) return true;
+      const k = canonicalKey(p);
+      const pOrg = extractOrgLower(k);
+      return !pOrg || explicitOrgs.has(pOrg);
+    };
     for (const candidate of candidates) {
       const exact = knownProjects.find((p) => canonicalKey(p) === candidate);
       if (exact) return canonicalKey(exact);
@@ -1438,19 +1533,24 @@ export function resolveProjectKey(context = {}, knownProjects = null) {
       });
       if (ci) return canonicalKey(ci);
 
-      const byAlias = knownProjects.find((p) =>
-        projectAliasList(p).some((alias) => alias.toLowerCase() === lower),
+      const isBare = !candidate.includes("/");
+      const aliasMatches = knownProjects.filter((p) =>
+        (!isBare || allowsOrgForBare(p))
+        && projectAliasList(p).some((alias) => alias.toLowerCase() === lower),
       );
-      if (byAlias && canonicalKey(byAlias)) return canonicalKey(byAlias);
+      const uniqueAliasKey = pickUniqueKey(aliasMatches);
+      if (uniqueAliasKey) return uniqueAliasKey;
 
-      if (!candidate.includes("/")) {
+      if (isBare) {
         const suffix = `/${lower}`;
-        const byRepo = knownProjects.find((p) => {
+        const repoMatches = knownProjects.filter((p) => {
+          if (!allowsOrgForBare(p)) return false;
           const k = canonicalKey(p);
           return (typeof k === "string" && k.toLowerCase().endsWith(suffix))
             || projectAliasList(p).some((alias) => alias.toLowerCase().endsWith(suffix));
         });
-        if (byRepo && canonicalKey(byRepo)) return canonicalKey(byRepo);
+        const uniqueRepoKey = pickUniqueKey(repoMatches);
+        if (uniqueRepoKey) return uniqueRepoKey;
       }
     }
     return null;
@@ -2928,19 +3028,69 @@ export function createMomentoApiClient({
   }
 
   async function listQuestions({ status = "open", project = null, threadKey = null, limit = 100 } = {}, signal) {
-    const params = new URLSearchParams();
-    if (status) params.set("status", status);
-    if (typeof project === "string" && project.trim()) params.set("project", project.trim());
-    if (typeof threadKey === "string" && threadKey.trim()) params.set("thread_key", threadKey.trim());
-    if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) params.set("limit", String(Math.floor(limit)));
-    const qs = params.toString();
-    const data = await authedJson(`/api/v1/questions${qs ? `?${qs}` : ""}`, { method: "GET", signal });
-    return Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+    const effectiveLimit = typeof limit === "number" && Number.isFinite(limit) && limit > 0
+      ? Math.floor(limit)
+      : 100;
+    const seenIds = new Set();
+    const seenCursors = new Set();
+    const collected = [];
+    let cursor = null;
+    let truncated = false;
+    const MAX_PAGES = 20;
+
+    for (let page = 0; page < MAX_PAGES; page += 1) {
+      const params = new URLSearchParams();
+      if (status) params.set("status", status);
+      if (typeof project === "string" && project.trim()) params.set("project", project.trim());
+      if (typeof threadKey === "string" && threadKey.trim()) params.set("thread_key", threadKey.trim());
+      params.set("limit", String(effectiveLimit));
+      if (cursor) params.set("cursor", cursor);
+      const qs = params.toString();
+      const data = await authedJson(`/api/v1/questions${qs ? `?${qs}` : ""}`, { method: "GET", signal });
+      const pageItems = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+      for (const item of pageItems) {
+        const id = item?.id;
+        if (id && seenIds.has(id)) continue;
+        if (id) seenIds.add(id);
+        collected.push(item);
+      }
+      const nextCursor = typeof data?.next_cursor === "string" && data.next_cursor.trim()
+        ? data.next_cursor.trim()
+        : (typeof data?.nextCursor === "string" && data.nextCursor.trim() ? data.nextCursor.trim() : null);
+      if (nextCursor && !seenCursors.has(nextCursor)) {
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+        if (page === MAX_PAGES - 1) {
+          truncated = true;
+        }
+        continue;
+      }
+      if (
+        data?.has_more === true
+        || data?.hasMore === true
+        || (typeof data?.total === "number" && Number.isFinite(data.total) && collected.length < data.total)
+        || (page === 0 && !nextCursor && pageItems.length >= effectiveLimit)
+      ) {
+        truncated = true;
+      }
+      break;
+    }
+    Object.defineProperty(collected, "__fetchMeta", {
+      value: Object.freeze({
+        complete: !truncated,
+        truncated,
+        failedCount: 0,
+      }),
+      enumerable: false,
+      configurable: true,
+    });
+    return collected;
   }
 
   async function listQuestionsForThread({
     status = "open",
     project = null,
+    routedProjects = [],
     chatKey = null,
     threadId = null,
     environmentId = null,
@@ -2948,8 +3098,9 @@ export function createMomentoApiClient({
   } = {}, signal) {
     // Momento's `thread_key` filter is exact match and stores bare `threadId`
     // as well as `host_context.chat_key` (`<env>:<threadId>`). Match Momento's
-    // `task-feed-embed.tsx` loadQuestions pattern: query each distinct key and
-    // merge an unfiltered open questions fetch, deduplicating by `question.id`.
+    // `task-feed-embed.tsx` loadQuestions pattern: query each distinct key,
+    // explicit routed projects (so >100 global open questions never drop live
+    // routed questions), and an unfiltered open questions fetch, deduplicating by `question.id`.
     const threadKeys = new Set();
     const cleanChatKey = typeof chatKey === "string" ? chatKey.trim() : "";
     const cleanThreadId = typeof threadId === "string" ? threadId.trim() : "";
@@ -2958,30 +3109,89 @@ export function createMomentoApiClient({
     if (cleanEnvId && cleanThreadId) threadKeys.add(`${cleanEnvId}:${cleanThreadId}`);
     if (cleanThreadId) threadKeys.add(cleanThreadId);
 
-    const queryTargets = [...threadKeys, null];
+    const projectQueries = [];
+    const seenProjects = new Set();
+    const addProjectQuery = (raw) => {
+      if (typeof raw !== "string") return;
+      const clean = raw.trim();
+      if (!clean) return;
+      const lower = clean.toLowerCase();
+      if (seenProjects.has(lower)) return;
+      seenProjects.add(lower);
+      projectQueries.push(clean);
+    };
+    addProjectQuery(project);
+    if (Array.isArray(routedProjects) || routedProjects instanceof Set) {
+      for (const p of routedProjects) addProjectQuery(p);
+    }
+
+    const descriptors = [
+      ...[...threadKeys].map((key) => ({ kind: "direct", project: null, threadKey: key })),
+      ...projectQueries.map((proj) => ({ kind: "project", project: proj, threadKey: null })),
+      { kind: "global", project: null, threadKey: null },
+    ];
     const results = await Promise.allSettled(
-      queryTargets.map((key) => listQuestions({ status, project, threadKey: key, limit }, signal)),
+      descriptors.map((desc) => listQuestions({
+        status,
+        project: desc.project,
+        threadKey: desc.threadKey,
+        limit,
+      }, signal)),
     );
     const seen = new Set();
     const merged = [];
     let firstError = null;
     let succeeded = 0;
-    for (const res of results) {
+    let failedCount = 0;
+    let globalComplete = false;
+    let directComplete = true;
+    let anyTruncated = false;
+    const completedProjects = new Set();
+
+    for (let i = 0; i < results.length; i += 1) {
+      const res = results[i];
+      const desc = descriptors[i];
       if (res.status === "fulfilled" && Array.isArray(res.value)) {
         succeeded += 1;
+        const meta = res.value.__fetchMeta;
+        const isTruncated = Boolean(meta ? meta.truncated : res.value.length >= limit);
+        if (isTruncated) anyTruncated = true;
+        if (desc.kind === "global") {
+          globalComplete = !isTruncated;
+        } else if (desc.kind === "direct" && isTruncated) {
+          directComplete = false;
+        } else if (desc.kind === "project" && !isTruncated && desc.project) {
+          completedProjects.add(desc.project.toLowerCase());
+        }
         for (const item of res.value) {
           const id = item?.id;
           if (id && seen.has(id)) continue;
           if (id) seen.add(id);
           merged.push(item);
         }
-      } else if (res.status === "rejected" && !firstError) {
-        firstError = res.reason;
+      } else {
+        failedCount += 1;
+        if (desc.kind === "direct") directComplete = false;
+        if (res.status === "rejected" && !firstError) {
+          firstError = res.reason;
+        }
       }
     }
     if (succeeded === 0 && firstError) {
       throw firstError;
     }
+    Object.defineProperty(merged, "__fetchMeta", {
+      value: Object.freeze({
+        complete: failedCount === 0 && !anyTruncated,
+        globalComplete: failedCount === 0 && globalComplete,
+        directComplete: failedCount === 0 && directComplete,
+        truncated: anyTruncated,
+        completedProjects,
+        failedCount,
+      }),
+      enumerable: false,
+      configurable: true,
+    });
     return merged;
   }
 

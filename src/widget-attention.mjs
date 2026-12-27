@@ -104,10 +104,95 @@ export function normaliseAttentionExpiresAt(rawExpiresAt) {
 
 export function isAttentionEntryExpired(entry, nowMs = Date.now()) {
   if (!entry || typeof entry !== "object") return false;
+  if (Array.isArray(entry.members) && entry.members.length > 0) {
+    return entry.members.every((m) => m && m.expiresAt !== null && m.expiresAt <= nowMs);
+  }
   const raw = entry.expiresAt ?? entry.expires_at ?? entry.expiry ?? entry.approval?.expires_at ?? entry.approval?.expiry ?? null;
   const expiresMs = normaliseAttentionExpiresAt(raw);
   if (expiresMs === null) return false;
   return expiresMs <= nowMs;
+}
+
+function normaliseAttentionMembers(rawMembers) {
+  if (!Array.isArray(rawMembers) || rawMembers.length === 0) return null;
+  const out = [];
+  for (const m of rawMembers) {
+    if (!m || typeof m !== "object") continue;
+    const rawState = m.state;
+    if (rawState !== "needs_input" && rawState !== "needs_approval") continue;
+    const expiresAt = normaliseAttentionExpiresAt(m.expiresAt ?? m.expires_at ?? m.expiry);
+    const count = normaliseAttentionCount(m.count, rawState);
+    out.push(Object.freeze({ state: rawState, expiresAt, count }));
+  }
+  return out.length > 0 ? Object.freeze(out) : null;
+}
+
+function membersEqual(a, b) {
+  const listA = Array.isArray(a) && a.length > 0 ? a : null;
+  const listB = Array.isArray(b) && b.length > 0 ? b : null;
+  if (listA === listB) return true;
+  if (!listA || !listB || listA.length !== listB.length) return false;
+  for (let i = 0; i < listA.length; i += 1) {
+    if (
+      listA[i].state !== listB[i].state
+      || (listA[i].expiresAt ?? null) !== (listB[i].expiresAt ?? null)
+      || (listA[i].count ?? 1) !== (listB[i].count ?? 1)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function earliestExpiryForEntry(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  if (Array.isArray(entry.members) && entry.members.length > 0) {
+    let earliest = Infinity;
+    for (const m of entry.members) {
+      if (typeof m?.expiresAt === "number" && Number.isFinite(m.expiresAt) && m.expiresAt < earliest) {
+        earliest = m.expiresAt;
+      }
+    }
+    return Number.isFinite(earliest) ? earliest : null;
+  }
+  return typeof entry.expiresAt === "number" && Number.isFinite(entry.expiresAt) ? entry.expiresAt : null;
+}
+
+function deriveEntryFromMembers(entry, nowMs) {
+  if (!entry || typeof entry !== "object") return null;
+  if (!Array.isArray(entry.members) || entry.members.length === 0) {
+    return isAttentionEntryExpired(entry, nowMs) ? null : entry;
+  }
+  const live = entry.members.filter((m) => m && (m.expiresAt === null || m.expiresAt > nowMs));
+  if (live.length === 0) return null;
+  if (live.length === entry.members.length) return entry;
+  const hasInput = live.some((m) => m.state === "needs_input");
+  const hasApproval = live.some((m) => m.state === "needs_approval");
+  const nextState = hasInput && hasApproval ? "both" : hasApproval ? "needs_approval" : "needs_input";
+  const nextCount = live.reduce((sum, m) => sum + (m.count ?? 1), 0);
+  const allExpire = live.every((m) => m.expiresAt !== null);
+  const nextExpiresAt = allExpire ? Math.max(...live.map((m) => m.expiresAt)) : null;
+  const nextMembers = live.length > 1 && live.some((m) => m.expiresAt !== null) ? Object.freeze(live) : null;
+  return Object.freeze({
+    ...entry,
+    state: nextState,
+    count: nextCount,
+    expiresAt: nextExpiresAt,
+    members: nextMembers,
+  });
+}
+
+function expandItemToMembers(itemState, itemCount, itemExpiresAt, explicitMembers) {
+  if (Array.isArray(explicitMembers) && explicitMembers.length > 0) {
+    return [...explicitMembers];
+  }
+  if (itemState === "both") {
+    return [
+      Object.freeze({ state: "needs_input", expiresAt: null, count: 1 }),
+      Object.freeze({ state: "needs_approval", expiresAt: itemExpiresAt, count: Math.max(1, (itemCount ?? 2) - 1) }),
+    ];
+  }
+  return [Object.freeze({ state: itemState, expiresAt: itemExpiresAt, count: itemCount ?? 1 })];
 }
 
 function isActiveAttentionState(state) {
@@ -152,8 +237,8 @@ function entryTargetKey(target) {
   return null;
 }
 
-function matchesProjectForClear(targetProject, existingProject) {
-  if (!targetProject) return true;
+function matchesProjectForClear(targetProject, existingProject, exactProject = false) {
+  if (!targetProject) return exactProject ? !existingProject : true;
   if (!existingProject) return false;
   return existingProject.toLowerCase() === targetProject.toLowerCase();
 }
@@ -286,14 +371,20 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
       if (!nextState) continue;
       const target = resolveTarget(rawItem, { defaultChatKey: null, resolveThreadId });
       if (!target) continue;
+      const hasExplicitNullProject =
+        rawItem.exactProject === true
+        || (Object.prototype.hasOwnProperty.call(rawItem, "project") && rawItem.project === null)
+        || (Object.prototype.hasOwnProperty.call(rawItem, "projectKey") && rawItem.projectKey === null);
       items.push({
         ...target,
+        exactProject: hasExplicitNullProject,
         state: nextState,
         count: normaliseAttentionCount(rawItem.count, nextState),
         label: normaliseAttentionLabel(rawItem.label),
         expiresAt: normaliseAttentionExpiresAt(
           rawItem.expiresAt ?? rawItem.expires_at ?? rawItem.expiry ?? rawItem.approval?.expires_at ?? rawItem.approval?.expiry,
         ),
+        members: normaliseAttentionMembers(rawItem.members),
       });
     }
     return { kind: "batch", mode, items };
@@ -302,16 +393,22 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
   if (!ALLOWED_ATTENTION_STATES.includes(data.state)) return null;
   const target = resolveTarget(data, { defaultChatKey, resolveThreadId });
   if (!target) return null;
+  const hasExplicitNullProject =
+    data.exactProject === true
+    || (Object.prototype.hasOwnProperty.call(data, "project") && data.project === null)
+    || (Object.prototype.hasOwnProperty.call(data, "projectKey") && data.projectKey === null);
   return {
     kind: "single",
     item: {
       ...target,
+      exactProject: hasExplicitNullProject,
       state: data.state,
       count: normaliseAttentionCount(data.count, data.state),
       label: normaliseAttentionLabel(data.label),
       expiresAt: normaliseAttentionExpiresAt(
         data.expiresAt ?? data.expires_at ?? data.expiry ?? data.approval?.expires_at ?? data.approval?.expiry,
       ),
+      members: normaliseAttentionMembers(data.members),
     },
   };
 }
@@ -344,6 +441,7 @@ export function createWidgetAttentionStore({
   const listeners = new Set();
   const routedListeners = new Set();
   let routedProjectsByChatKey = new Map();
+  let routedTargetsByChatKey = new Map();
   let routedNotifyScheduled = false;
   let expiryTimer = null;
   let snapshot = EMPTY_LIST;
@@ -365,8 +463,9 @@ export function createWidgetAttentionStore({
     let earliest = Infinity;
     for (const sourceMap of entriesBySource.values()) {
       for (const entry of sourceMap.values()) {
-        if (typeof entry.expiresAt === "number" && Number.isFinite(entry.expiresAt) && entry.expiresAt < earliest) {
-          earliest = entry.expiresAt;
+        const nextDeadline = earliestExpiryForEntry(entry);
+        if (typeof nextDeadline === "number" && Number.isFinite(nextDeadline) && nextDeadline < earliest) {
+          earliest = nextDeadline;
         }
       }
     }
@@ -386,8 +485,12 @@ export function createWidgetAttentionStore({
     let changed = false;
     for (const [sourceId, sourceMap] of [...entriesBySource.entries()]) {
       for (const [tKey, entry] of [...sourceMap.entries()]) {
-        if (isAttentionEntryExpired(entry, nowMs)) {
+        const next = deriveEntryFromMembers(entry, nowMs);
+        if (!next) {
           sourceMap.delete(tKey);
+          changed = true;
+        } else if (next !== entry) {
+          sourceMap.set(tKey, next);
           changed = true;
         }
       }
@@ -409,8 +512,9 @@ export function createWidgetAttentionStore({
     const nowMs = now();
     for (const sourceMap of entriesBySource.values()) {
       for (const entry of sourceMap.values()) {
-        if (isAttentionEntryExpired(entry, nowMs)) continue;
-        all.push(entry);
+        const live = deriveEntryFromMembers(entry, nowMs);
+        if (!live) continue;
+        all.push(live);
       }
     }
     all.sort((a, b) => b.updatedAt - a.updatedAt || a.sourceId.localeCompare(b.sourceId)
@@ -445,6 +549,7 @@ export function createWidgetAttentionStore({
           ...(entry.rawThreadId ? { rawThreadId: entry.rawThreadId } : {}),
           ...(entry.project ? { project: entry.project } : {}),
           ...(entry.expiresAt ? { expiresAt: entry.expiresAt } : {}),
+          ...(Array.isArray(entry.members) && entry.members.length > 0 ? { members: entry.members } : {}),
           state: entry.state,
           count: entry.count,
           label: entry.label,
@@ -494,7 +599,7 @@ export function createWidgetAttentionStore({
         ? item.rawThreadId.trim()
         : null;
       const storedState = normalizeStoredAttentionState(item.state);
-      const entry = Object.freeze({
+      const rawEntry = Object.freeze({
         sourceId,
         chatKey: target.chatKey,
         environmentId: target.environmentId,
@@ -502,11 +607,14 @@ export function createWidgetAttentionStore({
         rawThreadId: target.rawThreadId ?? persistedAlias ?? null,
         project: target.project ?? null,
         expiresAt,
+        members: normaliseAttentionMembers(item.members),
         state: storedState,
         count: normaliseAttentionCount(item.count, storedState),
         label: normaliseAttentionLabel(item.label),
         updatedAt,
       });
+      const entry = deriveEntryFromMembers(rawEntry, now());
+      if (!entry) continue;
       let sourceMap = entriesBySource.get(sourceId);
       if (!sourceMap) {
         sourceMap = new Map();
@@ -526,6 +634,7 @@ export function createWidgetAttentionStore({
       && (a.rawThreadId ?? null) === (b.rawThreadId ?? null)
       && (a.project ?? null) === (b.project ?? null)
       && (a.expiresAt ?? null) === (b.expiresAt ?? null)
+      && membersEqual(a.members, b.members)
       && a.state === b.state
       && a.count === b.count
       && a.label === b.label;
@@ -554,7 +663,7 @@ export function createWidgetAttentionStore({
         !existing.chatKey && !existing.threadId &&
         existing.project && existing.project.toLowerCase() === target.project.toLowerCase();
       if (
-        (matchesThread && matchesProjectForClear(target.project, existing.project)) ||
+        (matchesThread && matchesProjectForClear(target.project, existing.project, Boolean(target.exactProject))) ||
         matchesProjectOnly
       ) {
         sourceMap.delete(k);
@@ -596,7 +705,8 @@ export function createWidgetAttentionStore({
     const rawThreadId = item.rawThreadId ?? prev?.rawThreadId ?? null;
     const project = item.project ?? prev?.project ?? null;
     const storedState = normalizeStoredAttentionState(item.state);
-    const next = Object.freeze({
+    const itemMembers = normaliseAttentionMembers(item.members);
+    const rawNext = Object.freeze({
       sourceId,
       chatKey: item.chatKey,
       environmentId: item.environmentId,
@@ -604,11 +714,18 @@ export function createWidgetAttentionStore({
       rawThreadId,
       project,
       expiresAt: itemExpiresAt,
+      members: itemMembers,
       state: storedState,
       count: item.count,
       label: item.label,
-      updatedAt: prev && entriesEqual(prev, { ...item, state: storedState, rawThreadId, project, expiresAt: itemExpiresAt, sourceId }) ? prev.updatedAt : now(),
+      updatedAt: prev && entriesEqual(prev, { ...item, state: storedState, rawThreadId, project, expiresAt: itemExpiresAt, members: itemMembers, sourceId }) ? prev.updatedAt : now(),
     });
+    const next = deriveEntryFromMembers(rawNext, now());
+    if (!next) {
+      const removed = removeMatchingTarget(sourceMap, item);
+      if (sourceMap.size === 0) entriesBySource.delete(sourceId);
+      return removed;
+    }
 
     if (prev && entriesEqual(prev, next)) return false;
     sourceMap.set(tKey, next);
@@ -654,12 +771,22 @@ export function createWidgetAttentionStore({
           ? (existingInBatch.count ?? 1) + (item.count ?? 1)
           : item.count;
         const label = existingInBatch && isProjectOnly ? (existingInBatch.label ?? item.label) : item.label;
+        const itemMembers = normaliseAttentionMembers(item.members);
+        const mergedMembersList = existingInBatch
+          ? [
+            ...expandItemToMembers(existingInBatch.state, existingInBatch.count, existingInBatch.expiresAt, existingInBatch.members),
+            ...expandItemToMembers(itemState, item.count, itemExpiresAt, itemMembers),
+          ]
+          : itemMembers;
+        const mergedMembers = Array.isArray(mergedMembersList) && mergedMembersList.length > 1 && mergedMembersList.some((m) => m.expiresAt !== null)
+          ? Object.freeze(mergedMembersList)
+          : null;
         const mergedExpiresAt = existingInBatch
           ? (existingInBatch.expiresAt !== null && itemExpiresAt !== null
             ? Math.max(existingInBatch.expiresAt, itemExpiresAt)
             : null)
           : itemExpiresAt;
-        const candidate = Object.freeze({
+        const rawCandidate = Object.freeze({
           sourceId,
           chatKey: item.chatKey,
           environmentId: item.environmentId,
@@ -667,11 +794,14 @@ export function createWidgetAttentionStore({
           rawThreadId,
           project,
           expiresAt: mergedExpiresAt,
+          members: mergedMembers,
           state: mergedState,
           count,
           label,
-          updatedAt: prev && entriesEqual(prev, { ...item, state: mergedState, count, label, rawThreadId, project, expiresAt: mergedExpiresAt, sourceId }) ? prev.updatedAt : now(),
+          updatedAt: prev && entriesEqual(prev, { ...item, state: mergedState, count, label, rawThreadId, project, expiresAt: mergedExpiresAt, members: mergedMembers, sourceId }) ? prev.updatedAt : now(),
         });
+        const candidate = deriveEntryFromMembers(rawCandidate, now());
+        if (!candidate) continue;
         nextMap.set(tKey, candidate);
       }
 
@@ -871,6 +1001,71 @@ export function createWidgetAttentionStore({
     return routedProjectsByChatKey.get(chatKey.trim()) ?? EMPTY_LIST;
   }
 
+  function setRoutedTargets(nextMap) {
+    const normalized = new Map();
+    if (nextMap instanceof Map) {
+      for (const [chatKey, targets] of nextMap.entries()) {
+        if (typeof chatKey !== "string" || !chatKey.trim()) continue;
+        const key = chatKey.trim();
+        const items = [];
+        const seen = new Set();
+        const iter = Array.isArray(targets) || targets instanceof Set ? targets : [];
+        for (const t of iter) {
+          if (!t || typeof t !== "object") continue;
+          const project = normaliseAttentionProject(t.project);
+          const tChatKey = typeof t.chatKey === "string" && t.chatKey.trim() ? t.chatKey.trim() : null;
+          const tThreadId = typeof t.threadId === "string" && t.threadId.trim() ? t.threadId.trim() : null;
+          const tEnvId = typeof t.environmentId === "string" && t.environmentId.trim() ? t.environmentId.trim() : null;
+          if (!project && !tChatKey && !tThreadId) continue;
+          const sig = `${(project ?? "").toLowerCase()}|${tChatKey ?? ""}|${tThreadId ?? ""}|${tEnvId ?? ""}`;
+          if (seen.has(sig)) continue;
+          seen.add(sig);
+          items.push(Object.freeze({
+            project,
+            chatKey: tChatKey,
+            threadId: tThreadId,
+            environmentId: tEnvId,
+            _sig: sig,
+          }));
+        }
+        if (items.length > 0) {
+          items.sort((a, b) => a._sig.localeCompare(b._sig));
+          normalized.set(key, Object.freeze(items));
+        }
+      }
+    }
+    let changed = normalized.size !== routedTargetsByChatKey.size;
+    if (!changed) {
+      for (const [k, nextList] of normalized.entries()) {
+        const prevList = routedTargetsByChatKey.get(k);
+        if (!prevList || prevList.length !== nextList.length || prevList.some((v, i) => v._sig !== nextList[i]._sig)) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) return false;
+    routedTargetsByChatKey = normalized;
+    if (!routedNotifyScheduled && routedListeners.size > 0) {
+      routedNotifyScheduled = true;
+      const run = () => {
+        routedNotifyScheduled = false;
+        for (const listener of routedListeners) listener();
+      };
+      if (typeof globalThis.queueMicrotask === "function") {
+        globalThis.queueMicrotask(run);
+      } else {
+        Promise.resolve().then(run);
+      }
+    }
+    return true;
+  }
+
+  function getRoutedTargetsForChat(chatKey) {
+    if (typeof chatKey !== "string" || !chatKey.trim()) return EMPTY_LIST;
+    return routedTargetsByChatKey.get(chatKey.trim()) ?? EMPTY_LIST;
+  }
+
   function subscribeRoutedProjects(listener) {
     routedListeners.add(listener);
     return () => {
@@ -898,6 +1093,8 @@ export function createWidgetAttentionStore({
     getNeedsInputForChat,
     setRoutedProjects,
     getRoutedProjectsForChat,
+    setRoutedTargets,
+    getRoutedTargetsForChat,
     subscribeRoutedProjects,
     subscribe,
   };

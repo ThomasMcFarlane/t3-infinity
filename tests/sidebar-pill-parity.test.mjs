@@ -15,6 +15,7 @@ import {
 } from "../src/momento-api-client.mjs";
 import {
   NativeBottomPill,
+  buildQuestionAttentionItems,
   clearSharedMomentoApiClients,
 } from "../src/native-bottom-pill.mjs";
 
@@ -583,4 +584,730 @@ test("mo-8dwwz6: expired approvals and answered/empty Momento polls never leave 
   assert.equal(harness.readPending().length, 0, "sidebar has 0 ghost badges after reconciliation");
   host.cleanup();
   harness.dispose();
+});
+
+test("mo-8dwwz6 R1 #1: cross-org isolation blocks bare repo alias leakage across orgs in filterQuestionsByScope and resolveProjectKey", () => {
+  const qs = [
+    { id: "target", title: "OrgA worktree", project: "OrgA/worktree" },
+    { id: "same-org", title: "OrgA foo", project: "OrgA/foo" },
+    { id: "cross-org", title: "OrgB foo", project: "OrgB/foo" },
+    { id: "bare", title: "Bare foo", project: "foo" },
+  ];
+
+  // Explicit org OrgA/worktree + bare alias "foo" MUST NEVER admit OrgB/foo.
+  const filtered = filterQuestionsByScope(qs, {
+    scope: "project",
+    projectKey: "OrgA/worktree",
+    projectAliases: ["foo"],
+  });
+  assert.deepEqual(
+    filtered.map((q) => q.id),
+    ["target", "same-org", "bare"],
+    "OrgB/foo is strictly blocked while same-org OrgA/foo and bare foo match",
+  );
+
+  // Explicit org OrgA/foo + bare alias "foo" MUST NEVER admit OrgB/foo.
+  const filteredSame = filterQuestionsByScope(qs, {
+    scope: "project",
+    projectKey: "OrgA/foo",
+    projectAliases: ["foo"],
+  });
+  assert.deepEqual(
+    filteredSame.map((q) => q.id),
+    ["same-org", "bare"],
+    "OrgA/foo with bare alias foo never leaks OrgB/foo",
+  );
+
+  // Exact full owner/repo alias still matches.
+  const exactAliasFiltered = filterQuestionsByScope(
+    [
+      { id: "cf", project: "ThomasMcFarlane/t3-custom-frontend" },
+      { id: "other-cf", project: "OtherOrg/t3-custom-frontend" },
+    ],
+    {
+      scope: "project",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      projectAliases: ["ThomasMcFarlane/t3-custom-frontend"],
+    },
+  );
+  assert.deepEqual(exactAliasFiltered.map((q) => q.id), ["cf"]);
+
+  // resolveProjectKey with bare "foo" and duplicate aliases across OrgA/foo & OrgB/foo fails closed.
+  const duplicateKnown = [
+    { slug: "OrgA/foo", aliases: ["foo"] },
+    { slug: "OrgB/foo", aliases: ["foo"] },
+  ];
+  assert.equal(
+    resolveProjectKey({ projectKey: "foo" }, duplicateKnown),
+    null,
+    "bare ambiguous alias across orgs fails closed instead of picking an arbitrary org",
+  );
+  assert.equal(
+    resolveProjectKey({ projectKey: "OrgB/worktree", projectName: "foo" }, [
+      { slug: "OrgA/foo", aliases: ["foo"] },
+    ]),
+    null,
+    "bare fallback projectName never resolves to a different org than explicit projectKey",
+  );
+  assert.equal(
+    resolveProjectKey({ projectKey: "OrgA/worktree", projectName: "foo" }, duplicateKnown),
+    "OrgA/foo",
+    "explicit OrgA context disambiguates same-org OrgA/foo",
+  );
+});
+
+test("mo-8dwwz6 R1 #2: routedProjects thread scoping excludes sibling threads and foreign environments", () => {
+  const qs = [
+    { id: "unattached", title: "Project-wide question", project: "ThomasMcFarlane/t3-infinity" },
+    { id: "self", title: "Own thread question", project: "ThomasMcFarlane/t3-infinity", thread_key: "hq0:worker" },
+    { id: "child", title: "Descendant question", project: "ThomasMcFarlane/t3-infinity", thread_key: "hq0:child-1" },
+    { id: "peer", title: "Sibling thread question", project: "ThomasMcFarlane/t3-infinity", thread_key: "hq0:peer" },
+    { id: "remote", title: "Foreign env question", project: "ThomasMcFarlane/t3-infinity", thread_key: "hq1:elsewhere" },
+    { id: "remote-unattached", title: "Foreign env project question", project: "ThomasMcFarlane/t3-infinity", environment_id: "hq1" },
+  ];
+
+  // Direct filterQuestionsByScope with routedProjects only admits unattached + own + lineage.
+  const directFiltered = filterQuestionsByScope(qs, {
+    scope: "thread",
+    chatKey: "hq0:worker",
+    threadId: "worker",
+    environmentId: "hq0",
+    subtaskThreadKeys: ["hq0:child-1"],
+    routedProjects: ["ThomasMcFarlane/t3-infinity"],
+  });
+  assert.deepEqual(
+    directFiltered.map((q) => q.id),
+    ["unattached", "self", "child"],
+    "sibling thread and foreign environment questions are strictly excluded",
+  );
+
+  // End-to-end sidebar routing + NativeBottomPill: Inbox question routed to hq0:worker
+  // displays ONLY the routed Inbox question, never sibling hq0:peer or foreign hq1:elsewhere.
+  clearSharedMomentoApiClients();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const projects = [
+    {
+      id: "proj-1",
+      environmentId: "hq0",
+      slug: "ThomasMcFarlane/t3-infinity",
+      workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity",
+    },
+    {
+      id: "proj-1-hq1",
+      environmentId: "hq1",
+      slug: "ThomasMcFarlane/t3-infinity",
+      workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity",
+    },
+  ];
+  const shells = [
+    {
+      id: "inbox",
+      environmentId: "hq0",
+      projectId: "proj-inbox",
+      title: "Inbox",
+      ref: { environmentId: "hq0", threadId: "inbox" },
+      source: { updatedAt: "2026-12-27T15:00:00Z" },
+    },
+    {
+      id: "worker",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Worker A",
+      ref: { environmentId: "hq0", threadId: "worker" },
+      source: { updatedAt: "2026-12-27T15:05:00Z" },
+    },
+    {
+      id: "peer",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Worker Peer",
+      ref: { environmentId: "hq0", threadId: "peer" },
+      source: { updatedAt: "2026-12-27T15:01:00Z" },
+    },
+    {
+      id: "elsewhere",
+      environmentId: "hq1",
+      projectId: "proj-1-hq1",
+      title: "Remote Worker",
+      ref: { environmentId: "hq1", threadId: "elsewhere" },
+      source: { updatedAt: "2026-12-27T15:02:00Z" },
+    },
+  ];
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      { chatKey: "hq0:inbox", project: "ThomasMcFarlane/t3-infinity", state: "needs_input", count: 1, label: "Inbox routed" },
+      { chatKey: "hq0:peer", project: "ThomasMcFarlane/t3-infinity", state: "needs_input", count: 1, label: "Peer question" },
+      { chatKey: "hq1:elsewhere", project: "ThomasMcFarlane/t3-infinity", state: "needs_input", count: 1, label: "Remote question" },
+    ],
+  });
+  const harness = makePendingHarness({ shells, projects, attentionStore });
+  const pending = harness.readPending();
+  assert.ok(pending.some((r) => r.threadKey === "hq0:worker"), "worker receives routed Inbox badge");
+
+  const allQuestions = [
+    { id: "inbox", title: "Inbox routed", project: "ThomasMcFarlane/t3-infinity", thread_key: "hq0:inbox", status: "open" },
+    { id: "peer", title: "Peer question", project: "ThomasMcFarlane/t3-infinity", thread_key: "hq0:peer", status: "open" },
+    { id: "remote", title: "Remote question", project: "ThomasMcFarlane/t3-infinity", thread_key: "hq1:elsewhere", status: "open" },
+  ];
+  const host = makeStatefulReact();
+  host.reset();
+  const tree = NativeBottomPill({
+    React: host.React,
+    jsx,
+    momentoOrigin: "https://momento.dynacom.dev",
+    apiClient: { async listIssues() { return []; }, async listQuestions() { return allQuestions; } },
+    attentionStore,
+    context: {
+      chatKey: "hq0:worker",
+      threadId: "worker",
+      environmentId: "hq0",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      scope: "thread",
+    },
+    initialIssues: [],
+    initialQuestions: allQuestions,
+    disableLiveUpdates: true,
+    initialExpanded: true,
+    initialTab: "questions",
+  });
+  host.flush();
+  assert.ok(
+    findOne(tree, (n) => String(n.props?.children ?? "").includes("Inbox routed")),
+    "routed Inbox question is displayed on worker pill",
+  );
+  assert.equal(
+    findOne(tree, (n) => String(n.props?.children ?? "").includes("Peer question")),
+    null,
+    "sibling thread question is NOT leaked into worker pill",
+  );
+  assert.equal(
+    findOne(tree, (n) => String(n.props?.children ?? "").includes("Remote question")),
+    null,
+    "foreign environment question is NOT leaked into worker pill",
+  );
+  host.cleanup();
+  harness.dispose();
+});
+
+test("mo-8dwwz6 R1 #3: partial refresh failure (global fetch fails while direct succeeds) never clears live routed badges", async () => {
+  clearSharedMomentoApiClients();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const project = {
+    id: "proj-1",
+    environmentId: "hq0",
+    slug: "ThomasMcFarlane/t3-infinity",
+    workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity",
+  };
+  const shells = [
+    {
+      id: "inbox",
+      environmentId: "hq0",
+      projectId: "proj-inbox",
+      title: "Inbox",
+      ref: { environmentId: "hq0", threadId: "inbox" },
+      source: { updatedAt: "2026-12-27T15:00:00Z" },
+    },
+    {
+      id: "worker",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Worker A",
+      ref: { environmentId: "hq0", threadId: "worker" },
+      source: { updatedAt: "2026-12-27T15:05:00Z" },
+    },
+  ];
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      { chatKey: "hq0:inbox", project: "ThomasMcFarlane/t3-infinity", state: "needs_input", count: 1, label: "Routed live" },
+    ],
+  });
+  const harness = makePendingHarness({ shells, projects: [project], attentionStore });
+  assert.ok(harness.readPending().some((r) => r.threadKey === "hq0:worker"));
+
+  const makeResp = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    async text() { return JSON.stringify(body); },
+    async json() { return body; },
+  });
+  const client = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    fetchImpl: async (url) => {
+      const u = new URL(String(url));
+      if (u.pathname === "/api/v1/auth/tailscale-widget-token") {
+        return makeResp(200, { token: "tok", expires_at: "2099-01-01T00:00:00Z" });
+      }
+      if (u.pathname === "/api/v1/questions") {
+        // Direct thread_key queries succeed with [], while global & project queries fail with 500.
+        if (u.searchParams.get("thread_key")) {
+          return makeResp(200, { items: [] });
+        }
+        return makeResp(500, { error: "upstream_failure" });
+      }
+      return makeResp(200, { items: [] });
+    },
+  });
+  client.startLiveUpdates = () => () => {};
+  client.loadPinnedFeedData = undefined;
+  client.listIssues = async () => [];
+
+  const initialQ = { id: "q-routed", title: "Routed live", project: "ThomasMcFarlane/t3-infinity", thread_key: "hq0:inbox", status: "open" };
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: client,
+      attentionStore,
+      context: {
+        chatKey: "hq0:worker",
+        threadId: "worker",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialIssues: [],
+      initialQuestions: [initialQ],
+      disableLiveUpdates: false,
+      initialExpanded: true,
+      initialTab: "questions",
+    });
+    host.flush();
+    return t;
+  };
+  render();
+  await new Promise((r) => setTimeout(r, 25));
+  const afterPartial = render();
+
+  assert.equal(
+    attentionStore.getSnapshot().length,
+    1,
+    "failed global fetch must NEVER clear live routed sidebar attention entries",
+  );
+  assert.ok(
+    harness.readPending().some((r) => r.threadKey === "hq0:worker"),
+    "routed sidebar badge remains intact after partial refresh failure",
+  );
+  assert.ok(
+    findOne(afterPartial, (n) => String(n.props?.children ?? "").includes("Routed live")),
+    "previously loaded routed question stays visible in pill on partial refresh failure",
+  );
+  host.cleanup();
+  harness.dispose();
+});
+
+test("mo-8dwwz6 R1 #4: pagination >100 keeps live routed question visible on both pill and sidebar", async () => {
+  clearSharedMomentoApiClients();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const project = {
+    id: "proj-1",
+    environmentId: "hq0",
+    slug: "ThomasMcFarlane/t3-infinity",
+    workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity",
+  };
+  const shells = [
+    {
+      id: "inbox",
+      environmentId: "hq0",
+      projectId: "proj-inbox",
+      title: "Inbox",
+      ref: { environmentId: "hq0", threadId: "inbox" },
+      source: { updatedAt: "2026-12-27T15:00:00Z" },
+    },
+    {
+      id: "worker",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Worker A",
+      ref: { environmentId: "hq0", threadId: "worker" },
+      source: { updatedAt: "2026-12-27T15:05:00Z" },
+    },
+  ];
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      { chatKey: "hq0:inbox", project: "ThomasMcFarlane/t3-infinity", state: "needs_input", count: 1, label: "Question 101" },
+    ],
+  });
+  const harness = makePendingHarness({ shells, projects: [project], attentionStore });
+  assert.ok(harness.readPending().some((r) => r.threadKey === "hq0:worker"));
+
+  // First 100 global open questions belong to unrelated projects; #101 is on ThomasMcFarlane/t3-infinity.
+  const first100 = Array.from({ length: 100 }, (_, i) => ({
+    id: `q-noise-${i}`,
+    title: `Noise ${i}`,
+    project: "OtherOrg/noise",
+    thread_key: `hq0:noise-${i}`,
+    status: "open",
+  }));
+  const q101 = {
+    id: "q-101",
+    title: "Question 101",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:inbox",
+    status: "open",
+  };
+  const makeResp = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    async text() { return JSON.stringify(body); },
+    async json() { return body; },
+  });
+  const client = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    fetchImpl: async (url) => {
+      const u = new URL(String(url));
+      if (u.pathname === "/api/v1/auth/tailscale-widget-token") {
+        return makeResp(200, { token: "tok", expires_at: "2099-01-01T00:00:00Z" });
+      }
+      if (u.pathname === "/api/v1/questions") {
+        const proj = u.searchParams.get("project");
+        const tk = u.searchParams.get("thread_key");
+        if (tk) return makeResp(200, { items: [] });
+        if (proj === "ThomasMcFarlane/t3-infinity") return makeResp(200, { items: [q101] });
+        return makeResp(200, { items: first100 });
+      }
+      return makeResp(200, { items: [] });
+    },
+  });
+  client.startLiveUpdates = () => () => {};
+  client.loadPinnedFeedData = undefined;
+  client.listIssues = async () => [];
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: client,
+      attentionStore,
+      context: {
+        chatKey: "hq0:worker",
+        threadId: "worker",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialIssues: [],
+      initialQuestions: [],
+      disableLiveUpdates: false,
+      initialExpanded: true,
+      initialTab: "questions",
+    });
+    host.flush();
+    return t;
+  };
+  render();
+  await new Promise((r) => setTimeout(r, 25));
+  const afterFetch = render();
+
+  assert.ok(
+    findOne(afterFetch, (n) => String(n.props?.children ?? "").includes("Question 101")),
+    "live routed question beyond 100th global item renders in NativeBottomPill",
+  );
+  assert.ok(
+    harness.readPending().some((r) => r.threadKey === "hq0:worker"),
+    "live routed question beyond 100th global item keeps its sidebar badge",
+  );
+  host.cleanup();
+  harness.dispose();
+});
+
+test("mo-8dwwz6 R1 #5: refresh race where older empty response arrives after newer refresh starts never wipes newer badge or pill", async () => {
+  clearSharedMomentoApiClients();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const shells = [
+    {
+      id: "worker",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Worker A",
+      ref: { environmentId: "hq0", threadId: "worker" },
+      source: { updatedAt: "2026-12-27T15:05:00Z" },
+    },
+  ];
+  const harness = makePendingHarness({ shells, projects: [], attentionStore });
+
+  let callCount = 0;
+  let resolveFirst;
+  let resolveSecond;
+  const firstPromise = new Promise((r) => { resolveFirst = r; });
+  const secondPromise = new Promise((r) => { resolveSecond = r; });
+
+  const newQ = {
+    id: "q-new",
+    title: "Freshly opened question",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:worker",
+    status: "open",
+  };
+  const raceClient = {
+    async listIssues() { return []; },
+    listQuestions() {
+      callCount += 1;
+      if (callCount === 1) return firstPromise;
+      return secondPromise;
+    },
+    startLiveUpdates() { return () => {}; },
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: raceClient,
+      attentionStore,
+      context: {
+        chatKey: "hq0:worker",
+        threadId: "worker",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "project",
+      },
+      initialIssues: [],
+      initialQuestions: [],
+      disableLiveUpdates: false,
+      initialExpanded: true,
+      initialTab: "questions",
+    });
+    host.flush();
+    return t;
+  };
+
+  // Mount starts Refresh #1 (in flight, will return []).
+  render();
+  assert.equal(callCount, 1);
+
+  // While Refresh #1 is still in flight, a new question badge arrives in attentionStore,
+  // triggering Refresh #2 (which will return [newQ]).
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      { chatKey: "hq0:worker", project: "ThomasMcFarlane/t3-infinity", state: "needs_input", count: 1, label: "Freshly opened question" },
+    ],
+  });
+  assert.equal(callCount, 2, "attentionStore update triggers Refresh #2");
+
+  // Older Refresh #1 resolves FIRST with empty []!
+  resolveFirst([]);
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(
+    attentionStore.getNeedsInputForChat("hq0:worker").length,
+    1,
+    "superseded empty Refresh #1 must NOT clear newly opened sidebar badge",
+  );
+
+  // Now newer Refresh #2 resolves with [newQ].
+  resolveSecond([newQ]);
+  await new Promise((r) => setTimeout(r, 15));
+  const afterRace = render();
+
+  assert.equal(
+    attentionStore.getNeedsInputForChat("hq0:worker").length,
+    1,
+    "sidebar badge stays intact after Refresh #2",
+  );
+  assert.equal(harness.readPending().length, 1, "pending sidebar row stays intact");
+  assert.ok(
+    findOne(afterRace, (n) => String(n.props?.children ?? "").includes("Freshly opened question")),
+    "pill displays the newly opened question",
+  );
+  host.cleanup();
+  harness.dispose();
+});
+
+test("mo-8dwwz6 R1 #6a: projectless approval expiry on a shared chat does not clear another project's live badge", async () => {
+  clearSharedMomentoApiClients();
+  const baseNow = Date.now();
+  let fakeNow = baseNow;
+  const attentionStore = createWidgetAttentionStore({ storage: null, now: () => fakeNow });
+
+  const projectQuestion = {
+    id: "q-plain",
+    title: "Live project question",
+    project: "OrgA/proj",
+    thread_key: "hq0:worker",
+    status: "open",
+  };
+  const expiringApproval = {
+    id: "qa-null-proj",
+    title: "Short-lived projectless approval",
+    project: null,
+    thread_key: "hq0:worker",
+    status: "open",
+    approval: {
+      action: "host_ssh",
+      title: "Short-lived projectless approval",
+      expires_at: new Date(baseNow - 1000).toISOString(),
+    },
+  };
+
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      { chatKey: "hq0:worker", project: "OrgA/proj", state: "needs_input", count: 1, label: "Live project question" },
+      { chatKey: "hq0:worker", project: null, state: "needs_approval", count: 1, label: "Short-lived projectless approval", expiresAt: baseNow + 60_000 },
+    ],
+  });
+  assert.equal(attentionStore.getNeedsInputForChat("hq0:worker").length, 2);
+
+  // Direct store patch clearing project: null must spare OrgA/proj on the same chat.
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "patch",
+    items: [
+      { chatKey: "hq0:worker", project: null, state: "none" },
+    ],
+  });
+  const remainingAfterDirectPatch = attentionStore.getNeedsInputForChat("hq0:worker");
+  assert.equal(remainingAfterDirectPatch.length, 1, "only projectless entry is cleared");
+  assert.equal(remainingAfterDirectPatch[0].project, "OrgA/proj", "project-scoped live badge survives");
+
+  // Re-add projectless entry and verify NativeBottomPill expiry effect also spares OrgA/proj.
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "patch",
+    items: [
+      { chatKey: "hq0:worker", project: null, state: "needs_approval", count: 1, label: "Short-lived projectless approval", expiresAt: baseNow + 60_000 },
+    ],
+  });
+  assert.equal(attentionStore.getNeedsInputForChat("hq0:worker").length, 2);
+
+  const host = makeStatefulReact();
+  host.reset();
+  NativeBottomPill({
+    React: host.React,
+    jsx,
+    momentoOrigin: "https://momento.dynacom.dev",
+    apiClient: {
+      async listIssues() { return []; },
+      async listQuestions() { return [projectQuestion, expiringApproval]; },
+      startLiveUpdates() { return () => {}; },
+    },
+    attentionStore,
+    context: {
+      chatKey: "hq0:worker",
+      threadId: "worker",
+      environmentId: "hq0",
+      projectKey: "OrgA/proj",
+      scope: "project",
+    },
+    initialIssues: [],
+    initialQuestions: [projectQuestion, expiringApproval],
+    disableLiveUpdates: false,
+    initialExpanded: false,
+  });
+  host.flush();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const remainingAfterPillExpiry = attentionStore.getNeedsInputForChat("hq0:worker");
+  assert.equal(remainingAfterPillExpiry.length, 1, "NativeBottomPill expiry removes only the expired projectless entry");
+  assert.equal(remainingAfterPillExpiry[0].project, "OrgA/proj", "another project's live badge on the same chat is preserved");
+  host.cleanup();
+});
+
+test("mo-8dwwz6 R1 #6b: grouped expiry drops expired approval count at its own deadline for both staggered approvals and mixed question+approval", () => {
+  const baseNow = 1_800_000_000_000;
+  let fakeNow = baseNow;
+
+  // Case A: Two approvals with staggered deadlines (T+1000 and T+5000)
+  const staggeredStore = createWidgetAttentionStore({ storage: null, now: () => fakeNow });
+  const staggeredItems = buildQuestionAttentionItems([
+    {
+      id: "a1",
+      title: "Approval 1",
+      thread_key: "hq0:worker",
+      status: "open",
+      approval: { action: "host_ssh", expires_at: new Date(baseNow + 1000).toISOString() },
+    },
+    {
+      id: "a2",
+      title: "Approval 2",
+      thread_key: "hq0:worker",
+      status: "open",
+      approval: { action: "host_ssh", expires_at: new Date(baseNow + 5000).toISOString() },
+    },
+  ], baseNow);
+
+  staggeredStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: staggeredItems,
+  });
+  assert.equal(staggeredStore.getSnapshot()[0]?.count, 2);
+  assert.equal(staggeredStore.getSnapshot()[0]?.state, "needs_approval");
+
+  // Advance to first deadline T+1000
+  fakeNow = baseNow + 1000;
+  staggeredStore.pruneExpired();
+  const afterFirst = staggeredStore.getSnapshot();
+  assert.equal(afterFirst.length, 1, "second approval remains live");
+  assert.equal(afterFirst[0].state, "needs_approval");
+  assert.equal(afterFirst[0].count, 1, "expired approval count drops immediately at T+1000");
+  assert.equal(afterFirst[0].expiresAt, baseNow + 5000, "remaining expiresAt reflects the live approval");
+
+  // Advance to second deadline T+5000
+  fakeNow = baseNow + 5000;
+  staggeredStore.pruneExpired();
+  assert.equal(staggeredStore.getSnapshot().length, 0, "group clears completely when final approval expires");
+
+  // Case B: Mixed non-expiring question + expiring approval (T+1000)
+  fakeNow = baseNow;
+  const mixedStore = createWidgetAttentionStore({ storage: null, now: () => fakeNow });
+  const mixedItems = buildQuestionAttentionItems([
+    {
+      id: "q1",
+      title: "Regular question",
+      thread_key: "hq0:worker",
+      status: "open",
+    },
+    {
+      id: "a1",
+      title: "Expiring approval",
+      thread_key: "hq0:worker",
+      status: "open",
+      approval: { action: "host_ssh", expires_at: new Date(baseNow + 1000).toISOString() },
+    },
+  ], baseNow);
+
+  mixedStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: mixedItems,
+  });
+  assert.equal(mixedStore.getSnapshot()[0]?.state, "both");
+  assert.equal(mixedStore.getSnapshot()[0]?.count, 2);
+
+  // Advance to approval's deadline T+1000
+  fakeNow = baseNow + 1000;
+  mixedStore.pruneExpired();
+  const afterMixedExpiry = mixedStore.getSnapshot();
+  assert.equal(afterMixedExpiry.length, 1, "live question survives");
+  assert.equal(afterMixedExpiry[0].state, "needs_input", "state transitions from both to needs_input");
+  assert.equal(afterMixedExpiry[0].count, 1, "expired approval count drops immediately while live question remains");
+  assert.equal(afterMixedExpiry[0].expiresAt, null, "non-expiring question has no expiresAt");
 });

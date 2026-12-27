@@ -4142,6 +4142,7 @@ export function buildQuestionAttentionItems(questions, nowMs = Date.now()) {
     const itemState = isApproval ? "needs_approval" : "needs_input";
     const expiryMs = isApproval ? parseApprovalExpiryMs(getApprovalExpiryValue(question)) : NaN;
     const itemExpiresAt = Number.isFinite(expiryMs) && expiryMs > 0 ? Math.round(expiryMs) : null;
+    const member = { state: itemState, expiresAt: itemExpiresAt, count: 1 };
     const existing = groups.get(gKey);
     if (existing) {
       existing.count += 1;
@@ -4155,6 +4156,7 @@ export function buildQuestionAttentionItems(questions, nowMs = Date.now()) {
       existing.expiresAt = existing.expiresAt !== null && itemExpiresAt !== null
         ? Math.max(existing.expiresAt, itemExpiresAt)
         : null;
+      existing.members.push(member);
     } else {
       const title = typeof question.title === "string" && question.title.trim() ? question.title.trim() : null;
       groups.set(gKey, {
@@ -4164,13 +4166,19 @@ export function buildQuestionAttentionItems(questions, nowMs = Date.now()) {
         hasApproval: isApproval,
         count: 1,
         expiresAt: itemExpiresAt,
+        members: [member],
         ...(title ? { label: title } : {}),
       });
     }
   }
-  return [...groups.values()].map(({ hasInput, hasApproval, expiresAt, ...rest }) => (
-    expiresAt !== null ? { ...rest, expiresAt } : rest
-  ));
+  return [...groups.values()].map(({ hasInput, hasApproval, expiresAt, members, ...rest }) => {
+    const hasGroupedExpiries = members.length > 1 && members.some((m) => m.expiresAt !== null);
+    return {
+      ...rest,
+      ...(expiresAt !== null ? { expiresAt } : {}),
+      ...(hasGroupedExpiries ? { members } : {}),
+    };
+  });
 }
 
 export function selectDefaultPillTab({
@@ -5441,24 +5449,17 @@ export function NativeBottomPill({
       return questionAttentionGroupKey(fields) === targetKey;
     });
     if (remainingForTarget.length > 0) {
-      const firstTitle = typeof remainingForTarget[0]?.title === "string" && remainingForTarget[0].title.trim()
-        ? remainingForTarget[0].title.trim()
-        : null;
-      const hasApproval = remainingForTarget.some((q) => isApprovalQuestion(q));
-      const hasInput = remainingForTarget.some((q) => !isApprovalQuestion(q));
-      const nextState = hasInput && hasApproval ? "both" : hasApproval ? "needs_approval" : "needs_input";
-      publishAttentionPatch([{
-        ...targetFields,
-        state: nextState,
-        count: remainingForTarget.length,
-        ...(firstTitle ? { label: firstTitle } : {}),
-      }]);
-    } else {
-      publishAttentionPatch([{
-        ...targetFields,
-        state: "none",
-      }]);
+      const built = buildQuestionAttentionItems(remainingForTarget, nowMsVal);
+      if (built.length > 0) {
+        publishAttentionPatch([built[0]]);
+        return;
+      }
     }
+    publishAttentionPatch([{
+      ...targetFields,
+      ...(!targetFields.project ? { project: null, exactProject: true } : {}),
+      state: "none",
+    }]);
   }, [publishAttentionPatch]);
 
   const syncQuestionOpenedToAttention = useCallback((openedQuestion, currentQuestions) => {
@@ -5476,22 +5477,13 @@ export function NativeBottomPill({
       const fields = resolveQuestionAttentionTargetFields(q);
       return questionAttentionGroupKey(fields) === targetKey;
     });
-    const count = Math.max(1, matching.length);
-    const firstTitle = typeof openedQuestion?.title === "string" && openedQuestion.title.trim()
-      ? openedQuestion.title.trim()
-      : (typeof matching[0]?.title === "string" && matching[0].title.trim() ? matching[0].title.trim() : null);
-    const hasApproval = matching.some((q) => isApprovalQuestion(q)) || isApprovalQuestion(openedQuestion);
-    const hasInput = matching.some((q) => !isApprovalQuestion(q)) || (matching.length === 0 && !isApprovalQuestion(openedQuestion));
-    const nextState = hasInput && hasApproval ? "both" : hasApproval ? "needs_approval" : "needs_input";
-    const expiryMs = isApprovalQuestion(openedQuestion) ? parseApprovalExpiryMs(getApprovalExpiryValue(openedQuestion)) : NaN;
-    const itemExpiresAt = !hasInput && Number.isFinite(expiryMs) && expiryMs > 0 ? Math.round(expiryMs) : null;
-    publishAttentionPatch([{
-      ...targetFields,
-      state: nextState,
-      count,
-      ...(itemExpiresAt !== null ? { expiresAt: itemExpiresAt } : {}),
-      ...(firstTitle ? { label: firstTitle } : {}),
-    }]);
+    const combined = openedQuestion?.id && matching.some((q) => q?.id === openedQuestion.id)
+      ? matching
+      : [openedQuestion, ...matching];
+    const built = buildQuestionAttentionItems(combined, nowMsVal);
+    if (built.length > 0) {
+      publishAttentionPatch([built[0]]);
+    }
   }, [publishAttentionPatch, syncQuestionRemovalToAttention]);
 
   const subscribeApprovals = useCallback(
@@ -5584,10 +5576,127 @@ export function NativeBottomPill({
           ? client.listIssues({ project: issueProject }, signal)
           : Promise.resolve(EMPTY_LIST)));
 
+    const routedProjectsForFetch = [];
+    const routedProjectsForFetchSeen = new Set();
+    const addRoutedProjectForFetch = (raw) => {
+      if (typeof raw !== "string") return;
+      const clean = raw.trim();
+      if (!clean) return;
+      const lower = clean.toLowerCase();
+      if (routedProjectsForFetchSeen.has(lower)) return;
+      routedProjectsForFetchSeen.add(lower);
+      routedProjectsForFetch.push(clean);
+    };
+    for (const p of (effectiveAttentionStore?.getRoutedProjectsForChat?.(chatKey) ?? EMPTY_LIST)) {
+      addRoutedProjectForFetch(p);
+    }
+    if (Array.isArray(context?.routedProjects)) {
+      for (const p of context.routedProjects) addRoutedProjectForFetch(p);
+    }
+
+    const fetchListQuestionsWithRouting = async () => {
+      const primary = await client.listQuestions(
+        { status: "open", project: questionsQueryProject, threadKey: queryThreadKey },
+        signal,
+      );
+      if (!Array.isArray(primary)) return primary;
+      const primaryMeta = primary.__fetchMeta ?? null;
+      const primaryTruncated = Boolean(primaryMeta ? primaryMeta.truncated : primary.length >= 100);
+      const extraProjects = [];
+      const extraSeen = new Set();
+      const addExtra = (p) => {
+        if (typeof p !== "string") return;
+        const clean = p.trim();
+        if (!clean) return;
+        const lower = clean.toLowerCase();
+        if (extraSeen.has(lower)) return;
+        extraSeen.add(lower);
+        extraProjects.push(clean);
+      };
+      if (routedProjectsForFetch.length > 0 && (primaryTruncated || queryThreadKey !== null)) {
+        for (const p of routedProjectsForFetch) addExtra(p);
+      }
+      if (primaryTruncated && scope === "project") {
+        addExtra(projectKey);
+        if (Array.isArray(context?.projectAliases)) {
+          for (const p of context.projectAliases) addExtra(p);
+        }
+      }
+      if (extraProjects.length === 0) {
+        if (!primaryMeta) {
+          Object.defineProperty(primary, "__fetchMeta", {
+            value: Object.freeze({
+              complete: !primaryTruncated,
+              globalComplete: !queryThreadKey && !primaryTruncated,
+              directComplete: !primaryTruncated,
+              truncated: primaryTruncated,
+              completedProjects: new Set(),
+              failedCount: 0,
+            }),
+            enumerable: false,
+            configurable: true,
+          });
+        }
+        return primary;
+      }
+      const extraResults = await Promise.allSettled(
+        extraProjects.map((proj) => client.listQuestions({ status: "open", project: proj, threadKey: null }, signal)),
+      );
+      const seenIds = new Set();
+      const merged = [];
+      for (const item of primary) {
+        const id = item?.id;
+        if (id && seenIds.has(id)) continue;
+        if (id) seenIds.add(id);
+        merged.push(item);
+      }
+      let failedCount = 0;
+      let anyTruncated = primaryTruncated;
+      const completedProjects = new Set();
+      for (let i = 0; i < extraResults.length; i += 1) {
+        const res = extraResults[i];
+        const proj = extraProjects[i];
+        if (res.status === "fulfilled" && Array.isArray(res.value)) {
+          const m = res.value.__fetchMeta ?? null;
+          const isTrunc = Boolean(m ? m.truncated : res.value.length >= 100);
+          if (isTrunc) anyTruncated = true;
+          else completedProjects.add(proj.toLowerCase());
+          for (const item of res.value) {
+            const id = item?.id;
+            if (id && seenIds.has(id)) continue;
+            if (id) seenIds.add(id);
+            merged.push(item);
+          }
+        } else {
+          failedCount += 1;
+        }
+      }
+      Object.defineProperty(merged, "__fetchMeta", {
+        value: Object.freeze({
+          complete: failedCount === 0 && !anyTruncated,
+          globalComplete: failedCount === 0 && !queryThreadKey && !primaryTruncated,
+          directComplete: failedCount === 0 && !primaryTruncated,
+          truncated: anyTruncated,
+          completedProjects,
+          failedCount,
+        }),
+        enumerable: false,
+        configurable: true,
+      });
+      return merged;
+    };
+
     const questionsPromise = scope === "thread" && typeof client.listQuestionsForThread === "function"
-      ? client.listQuestionsForThread({ status: "open", project: null, chatKey, threadId, environmentId }, signal)
+      ? client.listQuestionsForThread({
+        status: "open",
+        project: null,
+        routedProjects: routedProjectsForFetch,
+        chatKey,
+        threadId,
+        environmentId,
+      }, signal)
       : (typeof client.listQuestions === "function"
-        ? client.listQuestions({ status: "open", project: questionsQueryProject, threadKey: queryThreadKey }, signal)
+        ? fetchListQuestionsWithRouting()
         : Promise.resolve(EMPTY_LIST));
 
     const [qResult, iResult] = await Promise.allSettled([questionsPromise, feedPromise]);
@@ -5599,27 +5708,68 @@ export function NativeBottomPill({
     ) {
       return;
     }
+    const isLatestRefresh = seq === refreshSeqRef.current;
     lastAppliedSeqRef.current = seq;
 
     const qOk = qResult.status === "fulfilled" && Array.isArray(qResult.value);
     const iOk = iResult.status === "fulfilled" && (usePinnedFeed ? Boolean(iResult.value && typeof iResult.value === "object") : Array.isArray(iResult.value));
     let firstErr = null;
     if (qOk) {
+      const qFetchMeta = qResult.value.__fetchMeta ?? null;
+      const fetchHadFailure = Boolean(qFetchMeta && qFetchMeta.failedCount > 0);
+      const fetchTruncated = Boolean(qFetchMeta ? qFetchMeta.truncated : qResult.value.length >= 100);
       const filteredQuestions = filterOutSettledQuestions(qResult.value);
-      setRawQuestions(filteredQuestions);
+      if (fetchHadFailure || !isLatestRefresh) {
+        // Partial fetch failure OR superseded in-flight refresh:
+        // NEVER wipe previously loaded / newly opened questions with an older empty
+        // or partial response, while still surfacing live items so steady refreshes
+        // never starve. Stale-attention reconciliation runs ONLY on the latest complete refresh.
+        if (filteredQuestions.length > 0) {
+          setRawQuestions((prev) => {
+            const prevList = Array.isArray(prev) ? filterOutSettledQuestions(prev) : EMPTY_LIST;
+            const byId = new Map();
+            const ordered = [];
+            for (const item of filteredQuestions) {
+              if (item?.id) byId.set(item.id, item);
+              ordered.push(item);
+            }
+            for (const item of prevList) {
+              if (item?.id && byId.has(item.id)) continue;
+              ordered.push(item);
+            }
+            return ordered;
+          });
+        }
+      } else {
+        setRawQuestions(filteredQuestions);
+      }
       mergeServerDraftsIntoState(filteredQuestions, {
-        forceClear: typeof client.saveQuestionDraft === "function",
+        forceClear: isLatestRefresh && !fetchHadFailure && typeof client.saveQuestionDraft === "function",
         minPromptSeq: refreshDraftSeq,
       });
       // Reconcile any stale sidebar attention entries targeting this chatKey (or projects
-      // routed onto this chatKey when the fetch was unfiltered) that have zero live
-      // non-expired open questions in Momento, preventing ghost sidebar badges.
-      if (effectiveAttentionStore && typeof effectiveAttentionStore.getSnapshot === "function") {
+      // routed onto this chatKey) ONLY when the live question fetch is the latest refresh
+      // and completed cleanly without partial failures or pagination truncation for that scope.
+      if (
+        isLatestRefresh
+        && !fetchHadFailure
+        && seq === refreshSeqRef.current
+        && effectiveAttentionStore
+        && typeof effectiveAttentionStore.getSnapshot === "function"
+      ) {
         const nowMsVal = Date.now();
         const activeOpenQuestions = filteredQuestions.filter(
           (q) => q && (!q.status || q.status === "open") && !(isApprovalQuestion(q) && isApprovalExpired(q, nowMsVal)),
         );
-        const unfilteredFetch = !queryThreadKey || (scope === "thread" && typeof client.listQuestionsForThread === "function");
+        const globalComplete = qFetchMeta
+          ? Boolean(qFetchMeta.globalComplete)
+          : (!queryThreadKey && !fetchTruncated);
+        const directComplete = qFetchMeta
+          ? Boolean(qFetchMeta.directComplete)
+          : !fetchTruncated;
+        const completedProjects = qFetchMeta?.completedProjects instanceof Set
+          ? qFetchMeta.completedProjects
+          : new Set();
         const routedForChat = new Set(
           (effectiveAttentionStore.getRoutedProjectsForChat?.(chatKey) ?? EMPTY_LIST)
             .map((p) => String(p).trim().toLowerCase())
@@ -5635,14 +5785,16 @@ export function NativeBottomPill({
             || (!entry.chatKey && threadId && entry.threadId === threadId),
           );
           const entryProjLower = typeof entry.project === "string" ? entry.project.trim().toLowerCase() : "";
-          const isRoutedProject = Boolean(unfilteredFetch && entryProjLower && routedForChat.has(entryProjLower));
+          const isRoutedProject = Boolean(entryProjLower && routedForChat.has(entryProjLower));
           if (!isDirectChat && !isRoutedProject) continue;
+          if (isRoutedProject && !globalComplete && !completedProjects.has(entryProjLower)) continue;
+          if (isDirectChat && !isRoutedProject && !directComplete && !globalComplete) continue;
 
           const hasLiveMatch = activeOpenQuestions.some((q) => {
             const fields = resolveQuestionAttentionTargetFields(q);
             if (!fields) return false;
             const qProjLower = typeof fields.project === "string" ? fields.project.trim().toLowerCase() : "";
-            if (entryProjLower && qProjLower !== entryProjLower) return false;
+            if (entryProjLower !== qProjLower) return false;
             if (!entry.chatKey && !entry.threadId) {
               return Boolean(entryProjLower && qProjLower === entryProjLower);
             }
@@ -5655,7 +5807,7 @@ export function NativeBottomPill({
           if (!hasLiveMatch) {
             const patchItem = {
               ...(entry.chatKey ? { chatKey: entry.chatKey } : entry.threadId ? { threadId: entry.threadId } : {}),
-              ...(entry.project ? { project: entry.project } : {}),
+              ...(entry.project ? { project: entry.project } : { project: null, exactProject: true }),
               state: "none",
             };
             const pKey = `${patchItem.chatKey ?? ""}|${patchItem.threadId ?? ""}|${patchItem.project ?? ""}`;
@@ -5665,7 +5817,7 @@ export function NativeBottomPill({
             }
           }
         }
-        if (clearPatches.length > 0) {
+        if (clearPatches.length > 0 && seq === refreshSeqRef.current) {
           publishAttentionPatch(clearPatches);
         }
       }
@@ -5949,6 +6101,17 @@ export function NativeBottomPill({
     getRoutedProjectsSnapshot,
     getRoutedProjectsSnapshot,
   );
+  const getRoutedTargetsSnapshot = useCallback(
+    () => (typeof effectiveAttentionStore?.getRoutedTargetsForChat === "function" && chatKey
+      ? effectiveAttentionStore.getRoutedTargetsForChat(chatKey)
+      : EMPTY_LIST),
+    [effectiveAttentionStore, chatKey],
+  );
+  const storeRoutedTargets = useSyncExternalStore(
+    subscribeRoutedProjects,
+    getRoutedTargetsSnapshot,
+    getRoutedTargetsSnapshot,
+  );
   const effectiveRoutedProjects = useMemoHook(() => {
     const out = [];
     const seen = new Set();
@@ -6011,13 +6174,14 @@ export function NativeBottomPill({
       projectKey: effectiveProjectKey,
       projectAliases: effectiveProjectAliases,
       routedProjects: effectiveRoutedProjects,
+      routedTargets: storeRoutedTargets,
       threadId,
       chatKey,
       environmentId,
       subtaskThreadKeys: combinedSubtaskThreadKeys,
       issueIds: scope === "thread" ? feedState.activeTreeIssueIds : undefined,
     }).filter((q) => !q?.status || q.status === "open"),
-    [rawQuestions, scope, effectiveProjectKey, effectiveProjectAliases, effectiveRoutedProjects, threadId, chatKey, environmentId, combinedSubtaskThreadKeys, feedState.activeTreeIssueIds],
+    [rawQuestions, scope, effectiveProjectKey, effectiveProjectAliases, effectiveRoutedProjects, storeRoutedTargets, threadId, chatKey, environmentId, combinedSubtaskThreadKeys, feedState.activeTreeIssueIds],
   );
 
   const regularQuestions = useMemoHook(

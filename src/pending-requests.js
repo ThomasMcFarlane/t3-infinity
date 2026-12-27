@@ -897,6 +897,16 @@ export function createTrialPendingAtom(
       }
       set.add(projectString.trim());
     };
+    const routedTargetsByThreadKey = new Map();
+    const recordRoutedTarget = (threadKey, target) => {
+      if (!threadKey || !target) return;
+      let list = routedTargetsByThreadKey.get(threadKey);
+      if (!list) {
+        list = [];
+        routedTargetsByThreadKey.set(threadKey, list);
+      }
+      list.push(target);
+    };
 
     const nowMs = Date.now();
     for (const entry of attentionEntries) {
@@ -1024,8 +1034,16 @@ export function createTrialPendingAtom(
           : [{ id: `widget-attention:${entry.sourceId}`, kind: "widget_attention" }];
 
       for (const target of emitTargets) {
-        if (target.isProjectRouted && entry.project) {
-          recordRoutedProject(target.key, entry.project);
+        if (target.isProjectRouted) {
+          if (entry.project) {
+            recordRoutedProject(target.key, entry.project);
+          }
+          recordRoutedTarget(target.key, {
+            project: entry.project ?? null,
+            chatKey: entry.chatKey ?? null,
+            threadId: entry.threadId ?? null,
+            environmentId: entry.environmentId ?? null,
+          });
         }
         const title = target.shell.title ?? metadataMap.get(target.key)?.title ?? target.ref.threadId;
         for (const emit of emitKinds) {
@@ -1052,6 +1070,9 @@ export function createTrialPendingAtom(
     }
     if (typeof attentionStore?.setRoutedProjects === "function") {
       attentionStore.setRoutedProjects(routedProjectsByThreadKey);
+    }
+    if (typeof attentionStore?.setRoutedTargets === "function") {
+      attentionStore.setRoutedTargets(routedTargetsByThreadKey);
     }
     const next = [...requests.values()].sort(sortRequests);
     if (next.length === previous.length && next.every((request, index) => {
