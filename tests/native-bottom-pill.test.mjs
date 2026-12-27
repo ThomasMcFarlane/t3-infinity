@@ -7912,3 +7912,188 @@ test("mo-ug8ly5 R3: exact-boundary expiry timeout evicts approval at expires_at 
     globalThis.window = origWindow;
   }
 });
+
+test("NativeBottomPill: numeric expires_at, top-level expiry, and clamped 32-bit timer re-arm (R4)", () => {
+  const origDateNow = Date.now;
+  const origWindow = globalThis.window;
+  let now = Date.parse("2026-12-27T10:00:00.000Z");
+  Date.now = () => now;
+  const scheduledTimeouts = [];
+  let nextTimerId = 1;
+  globalThis.window = {
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      scheduledTimeouts.push({ id, fn, delay, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const entry = scheduledTimeouts.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+    setInterval() {
+      return 9999;
+    },
+    clearInterval() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    const fakeClient = {
+      loadPinnedFeedData: async () => ({ questions: [], issues: [], project: null }),
+      startLiveUpdates: () => () => {},
+      subscribeEvents: () => () => {},
+    };
+
+    // 1. Numeric expires_at on Momento approval + top-level q.expiry
+    const host = makeStatefulReact();
+    const qNumeric = {
+      id: "moq-r4-numeric",
+      title: "Numeric approval",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-r4-num",
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Numeric approval",
+        expires_at: now + 310,
+      },
+    };
+    const qTopExpiry = {
+      id: "moq-r4-top-expiry",
+      title: "Top-level expiry approval",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-r4-top",
+      expiry: new Date(now + 620).toISOString(),
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Top-level expiry approval",
+      },
+    };
+    const render = (questions) => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-r4-expiry",
+        context: { chatKey: "hq0:t-r4", threadId: "t-r4", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "approval",
+        initialQuestions: questions,
+        disableLiveUpdates: false,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render([qNumeric, qTopExpiry]);
+    const numericTimer = scheduledTimeouts.find((t) => !t.cleared && t.delay === 310);
+    assert.ok(numericTimer, "numeric expires_at must schedule exact-boundary setTimeout (310ms)");
+
+    // Open qTopExpiry detail and verify countdown is shown (not "No expiry")
+    const topRow = findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r4-top-expiry");
+    assert.ok(topRow, "top-level expiry approval must be visible in list");
+    topRow.props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render([qNumeric, qTopExpiry]);
+    const topDetailText = collectText(tree);
+    assert.match(topDetailText, /Expires in 1s/, `top-level expiry must render countdown, got: ${topDetailText}`);
+    assert.doesNotMatch(topDetailText, /No expiry/, `top-level expiry must not render No expiry: ${topDetailText}`);
+
+    // Advance to 310ms -> numeric approval evicts and next timer is armed for top-level expiry (310ms remaining)
+    now += 310;
+    numericTimer.fn();
+    tree = render([qNumeric, qTopExpiry]);
+    assert.equal(
+      findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r4-numeric"),
+      null,
+      "numeric expires_at approval must evict at boundary",
+    );
+    const topExpiryTimer = scheduledTimeouts.find((t) => !t.cleared && t.id > numericTimer.id && t.delay === 310);
+    assert.ok(topExpiryTimer, "top-level item.expiry must schedule exact-boundary setTimeout for remaining 310ms");
+
+    now += 310;
+    topExpiryTimer.fn();
+    tree = render([qNumeric, qTopExpiry]);
+    assert.equal(
+      findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r4-top-expiry"),
+      null,
+      "top-level item.expiry approval must evict at boundary",
+    );
+    host.cleanup();
+
+    // 2. Clamped > 2^31-1 ms deadline must re-arm follow-up timer until actual deadline
+    scheduledTimeouts.length = 0;
+    const maxTimeoutMs = 2_147_483_647;
+    const extraMs = 5000;
+    const hostLong = makeStatefulReact();
+    const qLong = {
+      id: "moq-r4-long",
+      title: "Long deadline approval",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-r4-long",
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Long deadline approval",
+        expires_at: now + maxTimeoutMs + extraMs,
+      },
+    };
+    const renderLong = () => {
+      hostLong.reset();
+      const out = NativeBottomPill({
+        React: hostLong.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-r4-long",
+        context: { chatKey: "hq0:t-r4-long", threadId: "t-r4-long", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "approval",
+        initialQuestions: [qLong],
+        disableLiveUpdates: false,
+      });
+      hostLong.flush();
+      return out;
+    };
+
+    let longTree = renderLong();
+    assert.ok(
+      findOne(longTree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r4-long"),
+      "long deadline approval should be visible",
+    );
+    const clampedTimer = scheduledTimeouts.find((t) => !t.cleared && t.delay === maxTimeoutMs);
+    assert.ok(clampedTimer, "long deadline must schedule clamped 2,147,483,647ms timer");
+
+    // Advance clock by maxTimeoutMs and fire the clamped timer -> must re-arm for extraMs (5000ms)
+    now += maxTimeoutMs;
+    clampedTimer.fn();
+    const rearmedTimer = scheduledTimeouts.find((t) => !t.cleared && t.id > clampedTimer.id && t.delay === extraMs);
+    assert.ok(rearmedTimer, "clamped timer callback must re-arm follow-up timer for remaining 5000ms");
+
+    longTree = renderLong();
+    assert.ok(
+      findOne(longTree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r4-long"),
+      "long deadline approval must remain visible until final re-armed timer fires",
+    );
+
+    // Advance remaining 5000ms and fire re-armed timer -> must evict
+    now += extraMs;
+    rearmedTimer.fn();
+    longTree = renderLong();
+    assert.equal(
+      findOne(longTree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r4-long"),
+      null,
+      "long deadline approval must evict once re-armed timer fires at deadline",
+    );
+    hostLong.cleanup();
+  } finally {
+    Date.now = origDateNow;
+    globalThis.window = origWindow;
+  }
+});

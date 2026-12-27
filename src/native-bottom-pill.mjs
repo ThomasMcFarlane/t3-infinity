@@ -2046,19 +2046,29 @@ export function formatGrantScope(scope) {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
+export function getApprovalExpiryValue(item) {
+  if (!item || typeof item !== "object") return null;
+  return item.approval?.expires_at ?? item.approval?.expiry ?? item.expires_at ?? item.expiresAt ?? item.expiry ?? null;
+}
+
+export function parseApprovalExpiryMs(expiresAt) {
+  if (expiresAt === null || expiresAt === undefined || expiresAt === "") return NaN;
+  return typeof expiresAt === "number" ? expiresAt : Date.parse(String(expiresAt));
+}
+
 export function isApprovalExpired(item, nowMs = Date.now()) {
   if (!item || typeof item !== "object") return false;
   if (String(item.status ?? "").toLowerCase() === "expired") return true;
-  const expiresAt = item.approval?.expires_at ?? item.approval?.expiry ?? item.expires_at ?? item.expiresAt ?? item.expiry ?? null;
-  if (!expiresAt) return false;
+  const expiresAt = getApprovalExpiryValue(item);
+  if (expiresAt === null || expiresAt === undefined || expiresAt === "") return false;
   return formatExpiryCountdown(expiresAt, nowMs).expired;
 }
 
 export function formatExpiryCountdown(expiresAt, nowMs = Date.now()) {
-  if (!expiresAt) {
+  if (expiresAt === null || expiresAt === undefined || expiresAt === "") {
     return { label: "No expiry", expired: false, urgent: false, remainingMs: null };
   }
-  const expiresMs = typeof expiresAt === "number" ? expiresAt : Date.parse(String(expiresAt));
+  const expiresMs = parseApprovalExpiryMs(expiresAt);
   if (!Number.isFinite(expiresMs)) {
     return { label: "No expiry", expired: false, urgent: false, remainingMs: null };
   }
@@ -4504,17 +4514,13 @@ export function NativeBottomPill({
   const nextApprovalExpiryMs = (() => {
     let earliest = Infinity;
     for (const q of momentoApprovals) {
-      const raw = q?.approval?.expires_at ?? q?.approval?.expiry ?? q?.expires_at ?? q?.expiresAt;
-      if (!raw) continue;
-      const ms = Date.parse(String(raw));
+      const ms = parseApprovalExpiryMs(getApprovalExpiryValue(q));
       if (Number.isFinite(ms) && ms > effectiveNowMs && ms < earliest) {
         earliest = ms;
       }
     }
     for (const h of enrichedHostApprovals) {
-      const raw = h?.expires_at ?? h?.expiresAt ?? h?.expiry;
-      if (!raw) continue;
-      const ms = Date.parse(String(raw));
+      const ms = parseApprovalExpiryMs(getApprovalExpiryValue(h));
       if (Number.isFinite(ms) && ms > effectiveNowMs && ms < earliest) {
         earliest = ms;
       }
@@ -4529,15 +4535,31 @@ export function NativeBottomPill({
     if (typeof window === "undefined" || typeof window.setTimeout !== "function") {
       return undefined;
     }
-    const rawDelay = Math.max(0, nextApprovalExpiryMs - Date.now());
     const maxTimeoutMs = 2_147_483_647;
-    const clamped = rawDelay > maxTimeoutMs;
-    const timer = window.setTimeout(() => {
-      const now = Date.now();
-      setNowMs(clamped ? now : Math.max(now, nextApprovalExpiryMs));
-    }, clamped ? maxTimeoutMs : rawDelay);
+    let cancelled = false;
+    let timer = null;
+    const arm = () => {
+      if (cancelled) return;
+      const rawDelay = Math.max(0, nextApprovalExpiryMs - Date.now());
+      const clamped = rawDelay > maxTimeoutMs;
+      timer = window.setTimeout(() => {
+        timer = null;
+        if (cancelled) return;
+        const now = Date.now();
+        if (clamped && now < nextApprovalExpiryMs) {
+          setNowMs(now);
+          arm();
+        } else {
+          setNowMs(Math.max(now, nextApprovalExpiryMs));
+        }
+      }, clamped ? maxTimeoutMs : rawDelay);
+    };
+    arm();
     return () => {
-      window.clearTimeout(timer);
+      cancelled = true;
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
     };
   }, [disableLiveUpdates, nextApprovalExpiryMs]);
 
@@ -5274,7 +5296,7 @@ export function NativeBottomPill({
         : validateDurationValue(selectedDurationSecs, durationSpec))
       : null;
     if (decision === "approved" && question.approval) {
-      const currentExpiry = formatExpiryCountdown(question.approval.expires_at ?? question.approval.expiry, Date.now());
+      const currentExpiry = formatExpiryCountdown(getApprovalExpiryValue(question), Date.now());
       if (currentExpiry.expired) {
         setErrorMessage("This approval request has expired. You can still decline it.");
         return;
@@ -6354,7 +6376,7 @@ export function NativeBottomPill({
           const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles);
           const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : "Approval";
           const expiry = q.approval
-            ? formatExpiryCountdown(q.approval.expires_at ?? q.approval.expiry, effectiveNowMs)
+            ? formatExpiryCountdown(getApprovalExpiryValue(q), effectiveNowMs)
             : null;
           const openDetail = (event) => {
             stopEvent(event);
@@ -6711,7 +6733,7 @@ export function NativeBottomPill({
                   ? formatGrantScope(q.approval.grant_scope ?? q.approval.scope)
                   : null;
                 const expiry = q.approval
-                  ? formatExpiryCountdown(q.approval.expires_at ?? q.approval.expiry, effectiveNowMs)
+                  ? formatExpiryCountdown(getApprovalExpiryValue(q), effectiveNowMs)
                   : null;
 
                 return jsx("div", {
