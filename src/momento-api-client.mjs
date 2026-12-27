@@ -18,6 +18,40 @@ import {
 export const DEFAULT_POLL_INTERVAL_MS = 15_000;
 export const DEFAULT_SSE_DEBOUNCE_MS = 150;
 export const DEFAULT_DRAFT_SAVE_DEBOUNCE_MS = 400;
+
+export function isMomentoAuthError(err) {
+  const status = typeof err?.status === "number" ? err.status : null;
+  return err?.code === "auth_backoff" || status === 401 || status === 403;
+}
+
+export function isTransientMomentoSyncError(err) {
+  if (!err || isMomentoAuthError(err) || err?.name === "AbortError") return false;
+  const status = typeof err?.status === "number" ? err.status : null;
+  if (status === null) return true;
+  return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
+}
+
+function getMomentoSyncErrorSeverity(err) {
+  if (!err) return 0;
+  if (isMomentoAuthError(err)) return 3;
+  if (!isTransientMomentoSyncError(err)) return 2;
+  return 1;
+}
+
+export function pickHighestSeverityMomentoError(errors) {
+  let chosen = null;
+  let chosenSeverity = 0;
+  for (const err of errors) {
+    if (!err) continue;
+    const severity = getMomentoSyncErrorSeverity(err);
+    if (severity > chosenSeverity) {
+      chosen = err;
+      chosenSeverity = severity;
+      if (chosenSeverity === 3) break;
+    }
+  }
+  return chosen;
+}
 export const HOST_QUESTION_SYNC_CHANNEL = "t3-momento-question-sync";
 export const MOMENTO_QUESTION_SYNC_CHANNEL = "momento-question-sync";
 export const RETRY_BASE_MS = 2_000;
@@ -386,7 +420,7 @@ export function safeDecodeThreadId(value) {
   }
 }
 
-const NON_ENV_THREAD_PREFIXES = ["mcp:", "thread:", "t3-thread:", "http:", "https:"];
+const NON_ENV_THREAD_PREFIXES = ["mcp:", "thread:", "node:", "subagent:", "session:", "t3:", "t3-thread:", "http:", "https:"];
 
 function hasNonEnvThreadPrefix(value) {
   return NON_ENV_THREAD_PREFIXES.some((prefix) => value.startsWith(prefix));
@@ -734,6 +768,37 @@ export function collectThreadIdentifiers({ threadId = null, chatKey = null, envi
 }
 
 /**
+ * Extract all explicit environment identifiers declared on a question/approval record
+ * and its parsed thread references.
+ */
+export function extractQuestionDeclaredEnvs(q, candRefs = []) {
+  const envs = new Set();
+  const add = (val) => {
+    if (typeof val === "string" && val.trim()) envs.add(val.trim());
+  };
+  add(q?.environment_id);
+  add(q?.environmentId);
+  add(q?.env_id);
+  add(q?.envId);
+  add(q?.host_context?.environment_id);
+  add(q?.host_context?.environmentId);
+  add(q?.host_context?.env_id);
+  add(q?.host_context?.envId);
+  add(q?.approval?.subject?.environment_id);
+  add(q?.approval?.subject?.environmentId);
+  add(q?.approval?.subject?.env_id);
+  add(q?.approval?.subject?.envId);
+  add(q?.subject?.environment_id);
+  add(q?.subject?.environmentId);
+  add(q?.subject?.env_id);
+  add(q?.subject?.envId);
+  for (const ref of candRefs) {
+    if (ref?.env) envs.add(ref.env);
+  }
+  return envs;
+}
+
+/**
  * Fail-closed question scoping matching Momento's `filterQuestionsByScope`.
  * - `inbox` / `all`: returns all questions.
  * - `project`: requires non-empty `projectKey`; returns `[]` if unresolved; strictly matches `q.project`.
@@ -801,24 +866,13 @@ export function filterQuestionsByScope(questions, {
     }
     return false;
   };
-  const extractQuestionDeclaredEnvs = (q, candRefs) => {
-    const envs = new Set();
-    const add = (val) => {
-      if (typeof val === "string" && val.trim()) envs.add(val.trim());
-    };
-    add(q?.environment_id);
-    add(q?.environmentId);
-    add(q?.host_context?.environment_id);
-    add(q?.host_context?.environmentId);
-    for (const ref of candRefs) {
-      if (ref?.env) envs.add(ref.env);
-    }
-    return envs;
-  };
   const routedProjectSet = collectProjectKeys(routedProjects);
   if (normScope === "project") {
     const targetProjects = collectProjectKeys([projectKey, ...(Array.isArray(projectAliases) || projectAliases instanceof Set ? [...projectAliases] : []), ...routedProjectSet]);
     const directRefs = collectParsedThreadRefs([threadId, chatKey], environmentId);
+    const directEnv = (typeof environmentId === "string" && environmentId.trim() ? environmentId.trim() : null)
+      ?? directRefs.find((r) => r.env)?.env
+      ?? null;
     const descendantRefs = collectParsedThreadRefs(subtaskThreadKeys, environmentId);
     if (targetProjects.size === 0 && directRefs.length === 0 && descendantRefs.length === 0) return [];
     const hasThreadContext = directRefs.length > 0 || descendantRefs.length > 0;
@@ -830,7 +884,11 @@ export function filterQuestionsByScope(questions, {
       }
       if (hasThreadContext) {
         const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(q));
-        if (anyThreadRefsMatch(directRefs, candRefs) || anyThreadRefsMatch(descendantRefs, candRefs)) {
+        const qEnvs = extractQuestionDeclaredEnvs(q, candRefs);
+        const hasEnvConflict = Boolean(
+          qEnvs.size > 1 || (directEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === directEnv)),
+        );
+        if (!hasEnvConflict && (anyThreadRefsMatch(directRefs, candRefs) || anyThreadRefsMatch(descendantRefs, candRefs))) {
           return true;
         }
       }
@@ -857,10 +915,14 @@ export function filterQuestionsByScope(questions, {
       if (!rt || typeof rt !== "object") continue;
       const rtProj = typeof rt.project === "string" && rt.project.trim() ? rt.project.trim().toLowerCase() : null;
       const rtRefs = collectParsedThreadRefs([rt.chatKey, rt.threadId], rt.environmentId ?? null);
+      const rtEnv = (typeof rt.environmentId === "string" && rt.environmentId.trim() ? rt.environmentId.trim() : null)
+        ?? rtRefs.find((r) => r.env)?.env
+        ?? null;
       if (!rtProj && rtRefs.length === 0) continue;
       normalizedRoutedTargets.push({
         projectSet: rtProj ? new Set([rtProj]) : null,
         refs: rtRefs,
+        env: rtEnv,
       });
     }
   }
@@ -882,24 +944,29 @@ export function filterQuestionsByScope(questions, {
   return questions.filter((q) => {
     if (!q || typeof q !== "object") return false;
     const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(q));
-    if (anyThreadRefsMatch(directRefs, candRefs)) return true;
+    const qEnvs = extractQuestionDeclaredEnvs(q, candRefs);
+    const hasConflictingEnv = Boolean(
+      qEnvs.size > 1 || (directEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === directEnv)),
+    );
+    if (!hasConflictingEnv && anyThreadRefsMatch(directRefs, candRefs)) return true;
     const qIssueId = typeof q.issue_id === "string" ? q.issue_id.trim() : "";
-    if (qIssueId && allowedIssues.has(qIssueId)) {
+    if (!hasConflictingEnv && qIssueId && allowedIssues.has(qIssueId)) {
       return true;
     }
-    if (anyThreadRefsMatch(descendantRefs, candRefs)) {
+    if (!hasConflictingEnv && anyThreadRefsMatch(descendantRefs, candRefs)) {
       return true;
     }
     const qProj = typeof q.project === "string" ? q.project.trim().toLowerCase() : "";
-    const qEnvs = extractQuestionDeclaredEnvs(q, candRefs);
-    const hasConflictingEnv = Boolean(directEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === directEnv));
     const isUnattachedToThread = candRefs.length === 0 && !hasConflictingEnv;
     if (normalizedRoutedTargets.length > 0) {
       for (const rt of normalizedRoutedTargets) {
         if (rt.projectSet && !projectMatchesSet(qProj, rt.projectSet)) continue;
+        const rtEnvConflict = Boolean(
+          qEnvs.size > 1 || (rt.env && qEnvs.size > 0 && ![...qEnvs].every((e) => e === rt.env)),
+        );
         if (rt.refs.length > 0) {
-          if (anyThreadRefsMatch(rt.refs, candRefs)) return true;
-        } else if (isUnattachedToThread) {
+          if (!rtEnvConflict && anyThreadRefsMatch(rt.refs, candRefs)) return true;
+        } else if (candRefs.length === 0 && !rtEnvConflict && !hasConflictingEnv) {
           return true;
         }
       }
@@ -3036,9 +3103,8 @@ export function createMomentoApiClient({
     const collected = [];
     let cursor = null;
     let truncated = false;
-    const MAX_PAGES = 20;
 
-    for (let page = 0; page < MAX_PAGES; page += 1) {
+    for (let page = 0; ; page += 1) {
       const params = new URLSearchParams();
       if (status) params.set("status", status);
       if (typeof project === "string" && project.trim()) params.set("project", project.trim());
@@ -3048,27 +3114,39 @@ export function createMomentoApiClient({
       const qs = params.toString();
       const data = await authedJson(`/api/v1/questions${qs ? `?${qs}` : ""}`, { method: "GET", signal });
       const pageItems = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+      let addedCount = 0;
       for (const item of pageItems) {
         const id = item?.id;
         if (id && seenIds.has(id)) continue;
         if (id) seenIds.add(id);
         collected.push(item);
+        addedCount += 1;
       }
       const nextCursor = typeof data?.next_cursor === "string" && data.next_cursor.trim()
         ? data.next_cursor.trim()
         : (typeof data?.nextCursor === "string" && data.nextCursor.trim() ? data.nextCursor.trim() : null);
-      if (nextCursor && !seenCursors.has(nextCursor)) {
-        seenCursors.add(nextCursor);
-        cursor = nextCursor;
-        if (page === MAX_PAGES - 1) {
+      const serverIndicatesMore = Boolean(
+        data?.has_more === true
+        || data?.hasMore === true
+        || (typeof data?.total === "number" && Number.isFinite(data.total) && collected.length < data.total),
+      );
+      if (pageItems.length === 0) {
+        if (nextCursor || serverIndicatesMore) {
           truncated = true;
         }
+        break;
+      }
+      if (nextCursor) {
+        if (nextCursor === cursor || seenCursors.has(nextCursor) || addedCount === 0) {
+          truncated = true;
+          break;
+        }
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
         continue;
       }
       if (
-        data?.has_more === true
-        || data?.hasMore === true
-        || (typeof data?.total === "number" && Number.isFinite(data.total) && collected.length < data.total)
+        serverIndicatesMore
         || (page === 0 && !nextCursor && pageItems.length >= effectiveLimit)
       ) {
         truncated = true;
@@ -3140,7 +3218,7 @@ export function createMomentoApiClient({
     );
     const seen = new Set();
     const merged = [];
-    let firstError = null;
+    const errors = [];
     let succeeded = 0;
     let failedCount = 0;
     let globalComplete = false;
@@ -3172,13 +3250,17 @@ export function createMomentoApiClient({
       } else {
         failedCount += 1;
         if (desc.kind === "direct") directComplete = false;
-        if (res.status === "rejected" && !firstError) {
-          firstError = res.reason;
+        if (res.status === "rejected") {
+          errors.push(res.reason);
         }
       }
     }
-    if (succeeded === 0 && firstError) {
-      throw firstError;
+    const authErr = errors.find((err) => isMomentoAuthError(err)) ?? null;
+    if (authErr) {
+      throw authErr;
+    }
+    if (succeeded === 0 && errors.length > 0) {
+      throw pickHighestSeverityMomentoError(errors);
     }
     Object.defineProperty(merged, "__fetchMeta", {
       value: Object.freeze({

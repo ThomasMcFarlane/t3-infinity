@@ -1311,3 +1311,211 @@ test("mo-8dwwz6 R1 #6b: grouped expiry drops expired approval count at its own d
   assert.equal(afterMixedExpiry[0].count, 1, "expired approval count drops immediately while live question remains");
   assert.equal(afterMixedExpiry[0].expiresAt, null, "non-expiring question has no expiresAt");
 });
+
+test("mo-8dwwz6 R2 #1: bare thread_key with explicit conflicting environment_id is rejected in both pill and sidebar matchers", () => {
+  const ctx = { scope: "thread", chatKey: "hq0:worker", threadId: "worker", environmentId: "hq0" };
+
+  // Exact R2 reproduction case
+  const foreignBare = {
+    id: "foreign-bare",
+    project: "ThomasMcFarlane/t3-infinity",
+    title: "Foreign bare thread",
+    thread_key: "worker",
+    environment_id: "hq1",
+    status: "open",
+  };
+  assert.deepEqual(
+    filterQuestionsByScope([foreignBare], ctx).map((q) => q.id),
+    [],
+    "bare thread_key with explicit conflicting environment_id must not leak into hq0:worker",
+  );
+
+  // Additional explicit env carriers + self-conflicting env metadata
+  const foreignEnvId = {
+    id: "foreign-env-id",
+    project: "ThomasMcFarlane/t3-infinity",
+    title: "Foreign env_id",
+    thread_key: "worker",
+    env_id: "hq1",
+    status: "open",
+  };
+  const foreignHostCtx = {
+    id: "foreign-host-ctx",
+    project: "ThomasMcFarlane/t3-infinity",
+    title: "Foreign host_context env",
+    thread_key: "worker",
+    host_context: { environment_id: "hq1", thread_id: "worker" },
+    status: "open",
+  };
+  const foreignSubjectEnv = {
+    id: "foreign-subject-env",
+    project: "ThomasMcFarlane/t3-infinity",
+    title: "Foreign subject env",
+    thread_key: "worker",
+    approval: { action: "host_ssh", subject: { environment_id: "hq1" } },
+    status: "open",
+  };
+  const selfConflicting = {
+    id: "self-conflicting",
+    project: "ThomasMcFarlane/t3-infinity",
+    title: "Self conflicting envs",
+    thread_key: "hq0:worker",
+    environment_id: "hq1",
+    status: "open",
+  };
+  const matchingEnv = {
+    id: "matching-env",
+    project: "ThomasMcFarlane/t3-infinity",
+    title: "Matching env",
+    thread_key: "worker",
+    environment_id: "hq0",
+    status: "open",
+  };
+  const unscopedBare = {
+    id: "unscoped-bare",
+    project: "ThomasMcFarlane/t3-infinity",
+    title: "Unscoped bare thread",
+    thread_key: "worker",
+    status: "open",
+  };
+
+  const matched = filterQuestionsByScope(
+    [foreignBare, foreignEnvId, foreignHostCtx, foreignSubjectEnv, selfConflicting, matchingEnv, unscopedBare],
+    ctx,
+  ).map((q) => q.id);
+  assert.deepEqual(matched, ["matching-env", "unscoped-bare"]);
+
+  // Project scope thread fallback also rejects conflicting explicit environment_id
+  const projFallbackMatched = filterQuestionsByScope(
+    [foreignBare, selfConflicting, matchingEnv],
+    {
+      scope: "project",
+      projectKey: "ThomasMcFarlane/other-repo",
+      chatKey: "hq0:worker",
+      threadId: "worker",
+      environmentId: "hq0",
+    },
+  ).map((q) => q.id);
+  assert.deepEqual(projFallbackMatched, ["matching-env"]);
+
+  // Sidebar attention target builder preserves explicit environment_id as scoped chatKey
+  // and drops self-conflicting questions so sidebar & pill stay in strict parity.
+  const foreignSidebarItems = buildQuestionAttentionItems([foreignBare]);
+  assert.equal(foreignSidebarItems.length, 1);
+  assert.equal(foreignSidebarItems[0].chatKey, "hq1:worker");
+
+  const selfConflictingSidebarItems = buildQuestionAttentionItems([selfConflicting]);
+  assert.equal(selfConflictingSidebarItems.length, 0);
+
+  const matchingSidebarItems = buildQuestionAttentionItems([matchingEnv]);
+  assert.equal(matchingSidebarItems.length, 1);
+  assert.equal(matchingSidebarItems[0].chatKey, "hq0:worker");
+});
+
+test("mo-8dwwz6 R2 #2: listQuestions paginates beyond 20 pages cleanly and guards cursor cycles/stalls", async () => {
+  // 25 full pages (2500 items) should all be fetched with complete: true, truncated: false.
+  const totalPages = 25;
+  const pageSize = 100;
+  let fetchCalls = 0;
+  const client25 = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-25", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url) => {
+      fetchCalls += 1;
+      const parsed = new URL(url);
+      const cursorParam = parsed.searchParams.get("cursor");
+      const pageIdx = cursorParam ? Number(cursorParam.replace("c-", "")) : 0;
+      const items = Array.from({ length: pageSize }, (_, i) => ({
+        id: `q-${pageIdx * pageSize + i}`,
+        title: `Question ${pageIdx * pageSize + i}`,
+        status: "open",
+      }));
+      const hasNext = pageIdx < totalPages - 1;
+      return new Response(
+        JSON.stringify({
+          items,
+          next_cursor: hasNext ? `c-${pageIdx + 1}` : null,
+          has_more: hasNext,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+
+  const allItems = await client25.listQuestions({ status: "open", limit: pageSize });
+  assert.equal(fetchCalls, totalPages);
+  assert.equal(allItems.length, totalPages * pageSize);
+  assert.equal(allItems[0].id, "q-0");
+  assert.equal(allItems[allItems.length - 1].id, `q-${totalPages * pageSize - 1}`);
+  assert.equal(allItems.__fetchMeta?.complete, true);
+  assert.equal(allItems.__fetchMeta?.truncated, false);
+  assert.equal(allItems.__fetchMeta?.failedCount, 0);
+
+  // Cyclic cursor (c-1 -> c-1) terminates immediately with truncated: true.
+  let cycleCalls = 0;
+  const clientCycle = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-cycle", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async () => {
+      cycleCalls += 1;
+      return new Response(
+        JSON.stringify({
+          items: [{ id: `cycle-${cycleCalls}`, title: "Cycle", status: "open" }],
+          next_cursor: "c-1",
+          has_more: true,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const cycleItems = await clientCycle.listQuestions({ status: "open", limit: 1 });
+  assert.equal(cycleCalls, 2);
+  assert.equal(cycleItems.__fetchMeta?.complete, false);
+  assert.equal(cycleItems.__fetchMeta?.truncated, true);
+
+  // Empty page with next_cursor terminates immediately with truncated: true.
+  let emptyCalls = 0;
+  const clientEmpty = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-empty", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async () => {
+      emptyCalls += 1;
+      return new Response(
+        JSON.stringify({
+          items: [],
+          next_cursor: `e-${emptyCalls}`,
+          has_more: true,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const emptyItems = await clientEmpty.listQuestions({ status: "open", limit: 10 });
+  assert.equal(emptyCalls, 1);
+  assert.equal(emptyItems.length, 0);
+  assert.equal(emptyItems.__fetchMeta?.complete, false);
+  assert.equal(emptyItems.__fetchMeta?.truncated, true);
+
+  // Duplicate-only page with advancing cursor terminates immediately with truncated: true.
+  let dupCalls = 0;
+  const clientDup = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-dup", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async () => {
+      dupCalls += 1;
+      return new Response(
+        JSON.stringify({
+          items: [{ id: "same-id", title: "Dup", status: "open" }],
+          next_cursor: `d-${dupCalls}`,
+          has_more: true,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const dupItems = await clientDup.listQuestions({ status: "open", limit: 1 });
+  assert.equal(dupCalls, 2);
+  assert.equal(dupItems.length, 1);
+  assert.equal(dupItems.__fetchMeta?.complete, false);
+  assert.equal(dupItems.__fetchMeta?.truncated, true);
+});
