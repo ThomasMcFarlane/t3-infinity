@@ -4327,3 +4327,471 @@ test("mo-ftoz84: option preview image, caption, and zoom lightbox work without t
     globalThis.URL.revokeObjectURL = origRevokeObjectURL;
   }
 });
+
+test("mo-ftoz84: lightbox traps Tab/Shift+Tab and Space/Enter, focuses close button, and restores previous focus", async () => {
+  const origin = "https://momento.example";
+  const origCreateObjectURL = globalThis.URL.createObjectURL;
+  const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+  const origDocument = globalThis.document;
+  const origWindow = globalThis.window;
+
+  let focusCountClose = 0;
+  let focusCountPrev = 0;
+  const prevBtn = { isConnected: true, focus() { focusCountPrev += 1; } };
+  const closeEl = { focus() { focusCountClose += 1; } };
+  const listeners = [];
+
+  globalThis.document = {
+    hidden: false,
+    activeElement: prevBtn,
+    addEventListener(type, fn, capture) { listeners.push({ type, fn, capture }); },
+    removeEventListener(type, fn) {
+      const idx = listeners.findIndex((l) => l.type === type && l.fn === fn);
+      if (idx >= 0) listeners.splice(idx, 1);
+    },
+  };
+  globalThis.window = {
+    addEventListener(type, fn, capture) { listeners.push({ type, fn, capture }); },
+    removeEventListener(type, fn) {
+      const idx = listeners.findIndex((l) => l.type === type && l.fn === fn);
+      if (idx >= 0) listeners.splice(idx, 1);
+    },
+  };
+  globalThis.URL.createObjectURL = () => "blob:mock-trap-1";
+  globalThis.URL.revokeObjectURL = () => {};
+
+  try {
+    const fakeClient = {
+      origin,
+      fetchAttachmentBlob: async () => ({ type: "image/png", size: 10 }),
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+    };
+    const question = {
+      id: "moq-trap-1",
+      title: "Focus Trap",
+      status: "open",
+      thread_key: "t3:trap",
+      prompts: [
+        {
+          id: "p-trap",
+          prompt: "Pick one",
+          multi_select: false,
+          options: [
+            {
+              id: "opt-a",
+              label: "Option A",
+              preview: { image_url: "/api/v1/projects/o/r/attachments/trap-1", alt: "A" },
+            },
+          ],
+        },
+      ],
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: fakeClient,
+        widgetId: "native-pill-trap-test",
+        context: { chatKey: "t3:trap", threadId: "t-trap", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    await new Promise((r) => setTimeout(r, 10));
+    tree = render();
+
+    const zoomBtn = findOne(tree, (n) => n.type === "button" && n.props?.className === "mo-preview-zoom-btn");
+    assert.ok(zoomBtn);
+    zoomBtn.props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+
+    const lightbox = findOne(tree, (n) => n.props?.["data-t3-pill-lightbox"] === "true");
+    assert.ok(lightbox);
+    const closeBtn = findOne(lightbox, (n) => n.type === "button" && n.props?.className === "mo-preview-lightbox-close");
+    assert.ok(closeBtn?.props?.ref);
+    // Attach simulated DOM node to ref and re-trigger render
+    closeBtn.props.ref.current = closeEl;
+
+    // Tab and Shift+Tab are intercepted and keep focus on close button
+    let tabPrevented = 0;
+    let tabStopped = 0;
+    const keyListener = listeners.find((l) => l.type === "keydown");
+    assert.ok(keyListener, "expected document/window keydown trap listener");
+    keyListener.fn({
+      key: "Tab",
+      shiftKey: false,
+      preventDefault() { tabPrevented += 1; },
+      stopPropagation() { tabStopped += 1; },
+    });
+    keyListener.fn({
+      key: "Tab",
+      shiftKey: true,
+      preventDefault() { tabPrevented += 1; },
+      stopPropagation() { tabStopped += 1; },
+    });
+    assert.equal(tabPrevented, 2);
+    assert.equal(tabStopped, 2);
+    assert.equal(focusCountClose, 2);
+
+    // Space / Enter on background target are blocked while lightbox is open
+    let bgPrevented = 0;
+    let bgStopped = 0;
+    keyListener.fn({
+      key: " ",
+      target: prevBtn,
+      preventDefault() { bgPrevented += 1; },
+      stopPropagation() { bgStopped += 1; },
+    });
+    keyListener.fn({
+      key: "Enter",
+      target: prevBtn,
+      preventDefault() { bgPrevented += 1; },
+      stopPropagation() { bgStopped += 1; },
+    });
+    assert.equal(bgPrevented, 2);
+    assert.equal(bgStopped, 2);
+
+    // Space / Enter on the close button itself is allowed through
+    let closePrevented = 0;
+    keyListener.fn({
+      key: "Enter",
+      target: closeEl,
+      preventDefault() { closePrevented += 1; },
+      stopPropagation() {},
+    });
+    assert.equal(closePrevented, 0);
+
+    // Closing lightbox restores focus to previous active element
+    closeBtn.props.onClick({ stopPropagation() {} });
+    tree = render();
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-lightbox"] === "true"), null);
+    assert.equal(focusCountPrev, 1);
+
+    host.cleanup();
+  } finally {
+    globalThis.URL.createObjectURL = origCreateObjectURL;
+    globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.document = origDocument;
+    globalThis.window = origWindow;
+  }
+});
+
+test("mo-ftoz84: failed image URL is cleared when inactive and retried cleanly when reused by a later question", async () => {
+  const origin = "https://momento.example";
+  const origCreateObjectURL = globalThis.URL.createObjectURL;
+  const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+  const createdUrls = [];
+  globalThis.URL.createObjectURL = () => {
+    const id = `blob:mock-retry-${createdUrls.length + 1}`;
+    createdUrls.push(id);
+    return id;
+  };
+  globalThis.URL.revokeObjectURL = () => {};
+
+  try {
+    const sharedUrl = "/api/v1/projects/o/r/attachments/flaky-1";
+    let attempts = 0;
+    let emitQuestions = () => {};
+    let currentList = [];
+
+    const q1 = {
+      id: "moq-retry-1",
+      title: "First",
+      status: "open",
+      thread_key: "t3:retry",
+      prompts: [{ id: "p1", prompt: "Q1", options: [{ id: "o1", label: "Opt", preview: { image_url: sharedUrl } }] }],
+    };
+    const q2 = {
+      id: "moq-retry-2",
+      title: "Second",
+      status: "open",
+      thread_key: "t3:retry",
+      prompts: [{ id: "p2", prompt: "Q2", options: [{ id: "o2", label: "Opt", preview: { image_url: sharedUrl } }] }],
+    };
+    currentList = [q1];
+
+    const fakeClient = {
+      origin,
+      listQuestions: async () => currentList,
+      listIssues: async () => [],
+      fetchAttachmentBlob: async (url) => {
+        if (url === sharedUrl) {
+          attempts += 1;
+          if (attempts === 1) return null; // fail first time
+          return { type: "image/png", size: 99 }; // succeed on retry
+        }
+        return null;
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      startLiveUpdates: ({ onRefresh }) => {
+        emitQuestions = (nextList) => {
+          currentList = nextList;
+          onRefresh?.();
+        };
+        return () => {};
+      },
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: fakeClient,
+        widgetId: "native-pill-retry-test",
+        context: { chatKey: "t3:retry", threadId: "t-retry", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+        initialQuestions: [q1],
+      });
+      host.flush();
+      return out;
+    };
+
+    // Initial load attempts and fails
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    assert.equal(attempts, 1);
+    assert.equal(findOne(tree, (n) => n.type === "img" && n.props?.className === "ast-qopt-preview-img"), null);
+
+    // Question leaves active list via SSE refresh -> failed URL cleared
+    emitQuestions([]);
+    await new Promise((r) => setTimeout(r, 15));
+    render();
+
+    // New question reusing same URL arrives -> retries cleanly and renders image
+    emitQuestions([q2]);
+    await new Promise((r) => setTimeout(r, 15));
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    tree = render();
+    assert.equal(attempts, 2, "expected failed URL to be retried when reused by a later question");
+    const retryImg = findOne(tree, (n) => n.type === "img" && n.props?.className === "ast-qopt-preview-img");
+    assert.ok(retryImg, "expected retried option preview <img> to render");
+    assert.ok(retryImg.props.src.startsWith("blob:mock-retry-"));
+
+    host.cleanup();
+  } finally {
+    globalThis.URL.createObjectURL = origCreateObjectURL;
+    globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test("mo-ftoz84: removing or answering a question revokes its blob URL and closes an open lightbox", async () => {
+  const origin = "https://momento.example";
+  const origCreateObjectURL = globalThis.URL.createObjectURL;
+  const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+  const revokedUrls = [];
+  globalThis.URL.createObjectURL = () => "blob:mock-stale-lb-1";
+  globalThis.URL.revokeObjectURL = (url) => { revokedUrls.push(url); };
+
+  try {
+    let currentList = [];
+    let emitQuestions = () => {};
+    const q1 = {
+      id: "moq-lb-1",
+      title: "First",
+      status: "open",
+      thread_key: "t3:lb",
+      prompts: [{ id: "p1", prompt: "Q1", options: [{ id: "o1", label: "Opt", preview: { image_url: "/api/v1/projects/o/r/attachments/lb-1" } }] }],
+    };
+    const q2 = {
+      id: "moq-lb-2",
+      title: "Second",
+      status: "open",
+      thread_key: "t3:lb",
+      prompts: [{ id: "p2", prompt: "Q2", options: [{ id: "o2", label: "Opt 2" }] }],
+    };
+    currentList = [q1];
+
+    const fakeClient = {
+      origin,
+      listQuestions: async () => currentList,
+      listIssues: async () => [],
+      fetchAttachmentBlob: async () => ({ type: "image/png", size: 22 }),
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      startLiveUpdates: ({ onRefresh }) => {
+        emitQuestions = (nextList) => {
+          currentList = nextList;
+          onRefresh?.();
+        };
+        return () => {};
+      },
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: fakeClient,
+        widgetId: "native-pill-stale-lb-test",
+        context: { chatKey: "t3:lb", threadId: "t-lb", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+        initialQuestions: [q1],
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    await new Promise((r) => setTimeout(r, 15));
+    tree = render();
+
+    const zoomBtn = findOne(tree, (n) => n.type === "button" && n.props?.className === "mo-preview-zoom-btn");
+    assert.ok(zoomBtn);
+    zoomBtn.props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-lightbox"] === "true"), "lightbox should be open");
+
+    // SSE replaces q1 with q2 -> blob URL revoked and stale lightbox auto-closed
+    emitQuestions([q2]);
+    await new Promise((r) => setTimeout(r, 15));
+    render();
+    tree = render();
+    assert.ok(revokedUrls.includes("blob:mock-stale-lb-1"), "blob URL should be revoked");
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-lightbox"] === "true"), null, "stale lightbox must close when its blob URL is revoked");
+
+    host.cleanup();
+  } finally {
+    globalThis.URL.createObjectURL = origCreateObjectURL;
+    globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test("mo-ftoz84: collapsed pill and non-input tab perform zero attachment image fetches", async () => {
+  const origin = "https://momento.example";
+  const origCreateObjectURL = globalThis.URL.createObjectURL;
+  const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+  globalThis.URL.createObjectURL = () => "blob:mock-lazy-1";
+  globalThis.URL.revokeObjectURL = () => {};
+
+  try {
+    const fetchedUrls = [];
+    const fakeClient = {
+      origin,
+      fetchAttachmentBlob: async (url) => {
+        fetchedUrls.push(url);
+        return { type: "image/png", size: 15 };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+    };
+    const question = {
+      id: "moq-lazy-1",
+      title: "Lazy Check",
+      context: "![Ctx](/api/v1/projects/o/r/attachments/lazy-ctx)",
+      status: "open",
+      thread_key: "t3:lazy",
+      prompts: [
+        {
+          id: "p-lazy-1",
+          prompt: "Step 1",
+          options: [{ id: "o1", label: "Opt", preview: { image_url: "/api/v1/projects/o/r/attachments/lazy-p1" } }],
+        },
+        {
+          id: "p-lazy-2",
+          prompt: "Step 2",
+          options: [{ id: "o2", label: "Opt 2", preview: { image_url: "/api/v1/projects/o/r/attachments/lazy-p2" } }],
+        },
+      ],
+    };
+
+    // 1. Collapsed pill triggers zero fetches
+    const hostCollapsed = makeStatefulReact();
+    const renderCollapsed = () => {
+      hostCollapsed.reset();
+      const out = NativeBottomPill({
+        React: hostCollapsed.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: fakeClient,
+        widgetId: "native-pill-lazy-collapsed",
+        context: { chatKey: "t3:lazy", threadId: "t-lazy", environmentId: "hq0", scope: "thread" },
+        initialExpanded: false,
+        initialTab: "input",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      hostCollapsed.flush();
+      return out;
+    };
+    renderCollapsed();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(fetchedUrls.length, 0, "collapsed pill must perform zero attachment image fetches");
+    hostCollapsed.cleanup();
+
+    // 2. Expanded pill on non-input tab ("own") triggers zero fetches
+    const hostActiveTab = makeStatefulReact();
+    const renderActiveTab = () => {
+      hostActiveTab.reset();
+      const out = NativeBottomPill({
+        React: hostActiveTab.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: fakeClient,
+        widgetId: "native-pill-lazy-tab",
+        context: { chatKey: "t3:lazy", threadId: "t-lazy", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "own",
+        initialQuestions: [question],
+        initialIssues: [{ id: "mo-act-1", title: "Running", status: "in_progress", scope: "thread", thread_key: "t3:lazy" }],
+        disableLiveUpdates: true,
+      });
+      hostActiveTab.flush();
+      return out;
+    };
+    renderActiveTab();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(fetchedUrls.length, 0, "non-input tab must perform zero attachment image fetches");
+    hostActiveTab.cleanup();
+
+    // 3. Expanded pill on input tab fetches only active question's context + active prompt (not step 2)
+    const hostInput = makeStatefulReact();
+    const renderInput = () => {
+      hostInput.reset();
+      const out = NativeBottomPill({
+        React: hostInput.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: fakeClient,
+        widgetId: "native-pill-lazy-input",
+        context: { chatKey: "t3:lazy", threadId: "t-lazy", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+        initialQuestions: [question],
+        disableLiveUpdates: true,
+      });
+      hostInput.flush();
+      return out;
+    };
+    renderInput();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(fetchedUrls.includes("/api/v1/projects/o/r/attachments/lazy-ctx"));
+    assert.ok(fetchedUrls.includes("/api/v1/projects/o/r/attachments/lazy-p1"));
+    assert.ok(!fetchedUrls.includes("/api/v1/projects/o/r/attachments/lazy-p2"), "inactive prompt images must not be fetched eagerly");
+    hostInput.cleanup();
+  } finally {
+    globalThis.URL.createObjectURL = origCreateObjectURL;
+    globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});

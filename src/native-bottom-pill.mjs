@@ -2649,6 +2649,9 @@ export function NativeBottomPill({
 
   const fileInputRef = useRef(null);
   const composerTextareaRef = useRef(null);
+  const lightboxCloseBtnRef = useRef(null);
+  const lightboxPrevFocusRef = useRef(null);
+  const lightboxOpenRef = useRef(false);
   const attachmentLocalSeqRef = useRef(0);
   const fetchedIconAttemptedRef = useRef(new Set());
   const fetchedImageAttemptedRef = useRef(new Set());
@@ -2735,16 +2738,51 @@ export function NativeBottomPill({
     };
   }, []);
 
-  // Close lightbox on Escape key even if focus moved outside the pill root.
+  // Manage focus entry/restore and keyboard trap while lightbox is open.
+  const isLightboxOpen = Boolean(lightbox);
+  useEffect(() => {
+    const wasOpen = lightboxOpenRef.current;
+    lightboxOpenRef.current = isLightboxOpen;
+    if (isLightboxOpen && !wasOpen) {
+      lightboxPrevFocusRef.current = globalThis?.document?.activeElement ?? null;
+      lightboxCloseBtnRef.current?.focus?.();
+    } else if (!isLightboxOpen && wasOpen) {
+      const prevEl = lightboxPrevFocusRef.current;
+      lightboxPrevFocusRef.current = null;
+      if (prevEl && prevEl.isConnected !== false && typeof prevEl.focus === "function") {
+        try {
+          prevEl.focus();
+        } catch {
+          // Best-effort focus restore.
+        }
+      }
+    }
+  }, [isLightboxOpen]);
+
+  // Trap Tab/Space/Enter and close lightbox on Escape even if focus moved outside the pill root.
   useEffect(() => {
     if (!lightbox) return undefined;
     const target = globalThis?.window ?? globalThis?.document ?? null;
     if (!target || typeof target.addEventListener !== "function") return undefined;
     const onKeyDown = (event) => {
-      if (event?.key === "Escape") {
+      const key = event?.key;
+      if (key === "Escape") {
         event?.preventDefault?.();
         event?.stopPropagation?.();
         setLightbox(null);
+        return;
+      }
+      if (key === "Tab") {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        lightboxCloseBtnRef.current?.focus?.();
+        return;
+      }
+      if (key === " " || key === "Spacebar" || key === "Enter") {
+        if (event?.target !== lightboxCloseBtnRef.current) {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+        }
       }
     };
     target.addEventListener("keydown", onKeyDown, true);
@@ -3300,129 +3338,6 @@ export function NativeBottomPill({
     [feedState.loaded, feedState.activeTasks, feedState.waitingTasks, scopedIssues],
   );
 
-  // Resolve Bearer-authenticated Momento attachment images (option previews + Markdown images)
-  // into Blob object URLs, revoking URLs when they are no longer referenced or on unmount.
-  useEffect(() => {
-    const canFetchBlob = typeof client?.fetchAttachmentBlob === "function";
-    if (!canFetchBlob) return undefined;
-
-    const activeUrls = new Set();
-    const collectFromUrl = (rawUrl) => {
-      const info = safeQuestionImageUrl(rawUrl, momentoOrigin);
-      if (info && info.needsAuth) activeUrls.add(info.url);
-    };
-    for (const q of scopedQuestionsAll) {
-      if (q?.context) {
-        for (const u of collectMarkdownImageUrls(String(q.context), momentoOrigin)) {
-          activeUrls.add(u);
-        }
-      }
-      const prompts = Array.isArray(q?.prompts) ? q.prompts : EMPTY_LIST;
-      for (const p of prompts) {
-        if (p?.prompt) {
-          for (const u of collectMarkdownImageUrls(String(p.prompt), momentoOrigin)) {
-            activeUrls.add(u);
-          }
-        }
-        const opts = Array.isArray(p?.options) ? p.options : EMPTY_LIST;
-        for (const opt of opts) {
-          const preview = extractOptionPreview(opt);
-          if (preview?.imageUrl) collectFromUrl(preview.imageUrl);
-          if (opt?.label) {
-            for (const u of collectMarkdownImageUrls(String(opt.label), momentoOrigin)) {
-              activeUrls.add(u);
-            }
-          }
-          if (opt?.description) {
-            for (const u of collectMarkdownImageUrls(String(opt.description), momentoOrigin)) {
-              activeUrls.add(u);
-            }
-          }
-        }
-      }
-    }
-
-    // Abort in-flight fetches and revoke object URLs that are no longer needed.
-    const objectUrls = imageObjectUrlsRef.current;
-    const abortByUrl = imageAbortByUrlRef.current;
-    for (const [url, ac] of abortByUrl.entries()) {
-      if (!activeUrls.has(url)) {
-        try {
-          ac.abort();
-        } catch {
-          // Best-effort abort.
-        }
-        abortByUrl.delete(url);
-        fetchedImageAttemptedRef.current.delete(url);
-      }
-    }
-    const removedUrls = [];
-    for (const [url, objUrl] of objectUrls.entries()) {
-      if (!activeUrls.has(url)) {
-        try {
-          globalThis?.URL?.revokeObjectURL?.(objUrl);
-        } catch {
-          // Best-effort revoke.
-        }
-        objectUrls.delete(url);
-        fetchedImageAttemptedRef.current.delete(url);
-        removedUrls.push(url);
-      }
-    }
-    if (removedUrls.length > 0) {
-      setResolvedImageUrls((prev) => {
-        const next = { ...prev };
-        for (const u of removedUrls) delete next[u];
-        return next;
-      });
-    }
-
-    const needed = [];
-    for (const url of activeUrls) {
-      if (!fetchedImageAttemptedRef.current.has(url)) needed.push(url);
-    }
-    if (needed.length === 0) return undefined;
-
-    for (const url of needed) {
-      const ac = new AbortController();
-      abortByUrl.set(url, ac);
-      fetchedImageAttemptedRef.current.add(url);
-      void client.fetchAttachmentBlob(url, ac.signal).then((blob) => {
-        if (abortByUrl.get(url) === ac) abortByUrl.delete(url);
-        if (ac.signal.aborted) {
-          fetchedImageAttemptedRef.current.delete(url);
-          return;
-        }
-        if (!blob || typeof globalThis?.URL?.createObjectURL !== "function") {
-          setResolvedImageUrls((prev) => ({ ...prev, [url]: null }));
-          return;
-        }
-        const objUrl = globalThis.URL.createObjectURL(blob);
-        const prevObjUrl = objectUrls.get(url);
-        if (prevObjUrl && prevObjUrl !== objUrl) {
-          try {
-            globalThis?.URL?.revokeObjectURL?.(prevObjUrl);
-          } catch {
-            // Best-effort revoke.
-          }
-        }
-        objectUrls.set(url, objUrl);
-        setResolvedImageUrls((prev) => {
-          if (prev[url] === objUrl) return prev;
-          return { ...prev, [url]: objUrl };
-        });
-      }).catch(() => {
-        if (abortByUrl.get(url) === ac) abortByUrl.delete(url);
-        if (ac.signal.aborted) {
-          fetchedImageAttemptedRef.current.delete(url);
-          return;
-        }
-        setResolvedImageUrls((prev) => ({ ...prev, [url]: null }));
-      });
-    }
-    return undefined;
-  }, [client, momentoOrigin, scopedQuestionsAll]);
-
   // Resolve Bearer-authenticated Momento API project icons into cached data URIs.
   useEffect(() => {
     if (!client || typeof client.fetchProjectIconDataUri !== "function") return undefined;
@@ -3515,6 +3430,145 @@ export function NativeBottomPill({
     activeCount,
     waitingCount,
   });
+
+  // Lazily resolve Bearer-authenticated Momento attachment images only when the pill is
+  // expanded on the input tab, and only for the active question's context + active prompt.
+  const activeQuestionForImages = (effectiveExpanded && effectiveTab === "input")
+    ? (expandedInputId
+      ? (regularQuestions.find((q) => q?.id === expandedInputId) ?? null)
+      : (regularQuestions.length === 1 ? regularQuestions[0] : null))
+    : null;
+  useEffect(() => {
+    const canFetchBlob = typeof client?.fetchAttachmentBlob === "function";
+    if (!canFetchBlob) return undefined;
+
+    const activeUrls = new Set();
+    const collectFromUrl = (rawUrl) => {
+      const info = safeQuestionImageUrl(rawUrl, momentoOrigin);
+      if (info && info.needsAuth) activeUrls.add(info.url);
+    };
+    if (activeQuestionForImages) {
+      if (activeQuestionForImages?.context) {
+        for (const u of collectMarkdownImageUrls(String(activeQuestionForImages.context), momentoOrigin)) {
+          activeUrls.add(u);
+        }
+      }
+      const qPrompts = Array.isArray(activeQuestionForImages?.prompts) ? activeQuestionForImages.prompts : EMPTY_LIST;
+      const rawStep = stepIndexByQuestionId[activeQuestionForImages.id] ?? 0;
+      const stepIndex = qPrompts.length > 0 ? Math.max(0, Math.min(qPrompts.length - 1, rawStep)) : 0;
+      const activePrompt = qPrompts[stepIndex] ?? null;
+      if (activePrompt) {
+        if (activePrompt?.prompt) {
+          for (const u of collectMarkdownImageUrls(String(activePrompt.prompt), momentoOrigin)) {
+            activeUrls.add(u);
+          }
+        }
+        const opts = Array.isArray(activePrompt?.options) ? activePrompt.options : EMPTY_LIST;
+        for (const opt of opts) {
+          const preview = extractOptionPreview(opt);
+          if (preview?.imageUrl) collectFromUrl(preview.imageUrl);
+          if (opt?.label) {
+            for (const u of collectMarkdownImageUrls(String(opt.label), momentoOrigin)) {
+              activeUrls.add(u);
+            }
+          }
+          if (opt?.description) {
+            for (const u of collectMarkdownImageUrls(String(opt.description), momentoOrigin)) {
+              activeUrls.add(u);
+            }
+          }
+        }
+      }
+    }
+
+    // Abort in-flight fetches, revoke object URLs, and clear failed entries no longer active.
+    const objectUrls = imageObjectUrlsRef.current;
+    const abortByUrl = imageAbortByUrlRef.current;
+    for (const [url, ac] of abortByUrl.entries()) {
+      if (!activeUrls.has(url)) {
+        try {
+          ac.abort();
+        } catch {
+          // Best-effort abort.
+        }
+        abortByUrl.delete(url);
+        fetchedImageAttemptedRef.current.delete(url);
+      }
+    }
+    const removedUrls = [];
+    const revokedObjUrls = new Set();
+    for (const url of Array.from(fetchedImageAttemptedRef.current)) {
+      if (!activeUrls.has(url)) {
+        const objUrl = objectUrls.get(url);
+        if (objUrl) {
+          try {
+            globalThis?.URL?.revokeObjectURL?.(objUrl);
+          } catch {
+            // Best-effort revoke.
+          }
+          objectUrls.delete(url);
+          revokedObjUrls.add(objUrl);
+        }
+        fetchedImageAttemptedRef.current.delete(url);
+        removedUrls.push(url);
+      }
+    }
+    if (revokedObjUrls.size > 0) {
+      setLightbox((prev) => (prev && revokedObjUrls.has(prev.src) ? null : prev));
+    }
+    if (removedUrls.length > 0) {
+      setResolvedImageUrls((prev) => {
+        const next = { ...prev };
+        for (const u of removedUrls) delete next[u];
+        return next;
+      });
+    }
+
+    const needed = [];
+    for (const url of activeUrls) {
+      if (!fetchedImageAttemptedRef.current.has(url)) needed.push(url);
+    }
+    if (needed.length === 0) return undefined;
+
+    for (const url of needed) {
+      const ac = new AbortController();
+      abortByUrl.set(url, ac);
+      fetchedImageAttemptedRef.current.add(url);
+      void client.fetchAttachmentBlob(url, ac.signal).then((blob) => {
+        if (abortByUrl.get(url) === ac) abortByUrl.delete(url);
+        if (ac.signal.aborted) {
+          fetchedImageAttemptedRef.current.delete(url);
+          return;
+        }
+        if (!blob || typeof globalThis?.URL?.createObjectURL !== "function") {
+          setResolvedImageUrls((prev) => ({ ...prev, [url]: null }));
+          return;
+        }
+        const objUrl = globalThis.URL.createObjectURL(blob);
+        const prevObjUrl = objectUrls.get(url);
+        if (prevObjUrl && prevObjUrl !== objUrl) {
+          try {
+            globalThis?.URL?.revokeObjectURL?.(prevObjUrl);
+          } catch {
+            // Best-effort revoke.
+          }
+        }
+        objectUrls.set(url, objUrl);
+        setResolvedImageUrls((prev) => {
+          if (prev[url] === objUrl) return prev;
+          return { ...prev, [url]: objUrl };
+        });
+      }).catch(() => {
+        if (abortByUrl.get(url) === ac) abortByUrl.delete(url);
+        if (ac.signal.aborted) {
+          fetchedImageAttemptedRef.current.delete(url);
+          return;
+        }
+        setResolvedImageUrls((prev) => ({ ...prev, [url]: null }));
+      });
+    }
+    return undefined;
+  }, [client, momentoOrigin, activeQuestionForImages, stepIndexByQuestionId]);
 
   // Live 1s clock for active elapsed seconds and approval expiry countdowns.
   const needsLiveTick = isVisible
@@ -4270,12 +4324,26 @@ export function NativeBottomPill({
 
   const handleContainerKeyDown = useCallback((event) => {
     event?.stopPropagation?.();
-    if (event?.key === "Escape") {
-      if (lightbox) {
+    const key = event?.key;
+    if (lightbox) {
+      if (key === "Escape") {
         event?.preventDefault?.();
         setLightbox(null);
         return;
       }
+      if (key === "Tab") {
+        event?.preventDefault?.();
+        lightboxCloseBtnRef.current?.focus?.();
+        return;
+      }
+      if (key === " " || key === "Spacebar" || key === "Enter") {
+        if (event?.target !== lightboxCloseBtnRef.current) {
+          event?.preventDefault?.();
+        }
+        return;
+      }
+    }
+    if (key === "Escape") {
       if (effectiveExpanded) {
         event?.preventDefault?.();
         captureLiveShellHeight();
@@ -5940,6 +6008,7 @@ export function NativeBottomPill({
           "aria-modal": "true",
           "aria-label": lightbox.alt || lightbox.label || "Image preview",
           "data-t3-pill-lightbox": "true",
+          onKeyDown: handleContainerKeyDown,
           onClick: (event) => {
             event?.stopPropagation?.();
             setLightbox(null);
@@ -5951,6 +6020,7 @@ export function NativeBottomPill({
             },
             children: [
               jsx("button", {
+                ref: lightboxCloseBtnRef,
                 type: "button",
                 className: "mo-preview-lightbox-close",
                 "aria-label": "Close preview",
