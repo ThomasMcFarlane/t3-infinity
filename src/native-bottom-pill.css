@@ -2817,3 +2817,369 @@
     max-height: 180px;
   }
 }
+
+/* ---- ADR 0041: Editable & commentable Markdown review prompt (mo-taomf2) ---- */
+.t3-native-bottom-pill .mo-mdr {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: clip;
+  border: 1px solid var(--ast-hair);
+  border-radius: 10px;
+  background: var(--ast-soft);
+  padding: 8px;
+}
+
+.t3-native-bottom-pill .mo-mdr-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-mdr-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 140px;
+}
+
+.t3-native-bottom-pill .mo-mdr-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ast-text);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-mdr-filename {
+  font-family: var(--ast-mono);
+  font-size: 11px;
+  color: var(--ast-muted);
+  background: var(--ast-fill);
+  border: 1px solid var(--ast-hair);
+  border-radius: 5px;
+  padding: 1px 5px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-mdr-badge {
+  font-size: 10.5px;
+  line-height: 1.25;
+  color: var(--ast-sec);
+  background: var(--ast-fill);
+  border: 1px solid var(--ast-hair);
+  border-radius: 999px;
+  padding: 1px 7px;
+  white-space: nowrap;
+}
+
+.t3-native-bottom-pill .mo-mdr-badge.is-modified {
+  color: var(--ast-amber-text);
+  border-color: color-mix(in srgb, var(--ast-amber) 45%, var(--ast-hair));
+  background: color-mix(in srgb, var(--ast-amber) 14%, var(--ast-card));
+}
+
+.t3-native-bottom-pill .mo-mdr-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--ast-fill);
+  border: 1px solid var(--ast-hair);
+  flex: 0 0 auto;
+}
+
+.t3-native-bottom-pill .mo-mdr-tab {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--ast-muted);
+  font-family: var(--ast-font);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  padding: 4px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.t3-native-bottom-pill .mo-mdr-tab:hover {
+  color: var(--ast-text);
+}
+
+.t3-native-bottom-pill .mo-mdr-tab.is-active {
+  background: var(--ast-card);
+  color: var(--ast-text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.t3-native-bottom-pill .mo-mdr-doc {
+  max-height: min(40vh, 260px);
+  overflow-y: auto;
+  overflow-x: clip;
+  min-width: 0;
+  max-width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--ast-hair);
+  border-radius: 7px;
+  background: var(--ast-card);
+  color: var(--ast-text);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.t3-native-bottom-pill .mo-mdr-edit-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-mdr-editor {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 120px;
+  max-height: min(42vh, 260px);
+  resize: vertical;
+  padding: 8px 10px;
+  border: 1px solid var(--ast-hair-strong);
+  border-radius: 7px;
+  background: var(--ast-card);
+  color: var(--ast-text);
+  font-family: var(--ast-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .mo-mdr-diff {
+  max-height: min(40vh, 260px);
+  overflow-y: auto;
+  overflow-x: auto;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--ast-hair);
+  border-radius: 7px;
+  background: var(--ast-card);
+  font-family: var(--ast-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.t3-native-bottom-pill .mo-mdr-diff-line {
+  display: flex;
+  gap: 6px;
+  padding: 1px 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-mdr-diff-line.is-added {
+  background: color-mix(in srgb, var(--ast-green) 14%, transparent);
+  color: var(--ast-text);
+}
+
+.t3-native-bottom-pill .mo-mdr-diff-line.is-removed {
+  background: color-mix(in srgb, var(--ast-red) 14%, transparent);
+  color: var(--ast-text);
+}
+
+.t3-native-bottom-pill .mo-mdr-diff-sigil {
+  flex: 0 0 1ch;
+  user-select: none;
+  color: var(--ast-muted);
+}
+
+.t3-native-bottom-pill .mo-mdr-diff-line.is-added .mo-mdr-diff-sigil {
+  color: var(--ast-green);
+}
+
+.t3-native-bottom-pill .mo-mdr-diff-line.is-removed .mo-mdr-diff-sigil {
+  color: var(--ast-red);
+}
+
+.t3-native-bottom-pill .mo-mdr-diff-text {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.t3-native-bottom-pill .mo-mdr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-mdr-hint {
+  font-size: 11px;
+  color: var(--ast-muted);
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-mdr-btn {
+  appearance: none;
+  border: 1px solid var(--ast-hair-strong);
+  background: var(--ast-card);
+  color: var(--ast-text);
+  font-family: var(--ast-font);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  padding: 4px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.t3-native-bottom-pill .mo-mdr-btn:hover:not(:disabled) {
+  background: var(--ast-fill);
+}
+
+.t3-native-bottom-pill .mo-mdr-btn.is-primary {
+  background: var(--ast-text);
+  color: var(--ast-card);
+  border-color: var(--ast-text);
+}
+
+.t3-native-bottom-pill .mo-mdr-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.t3-native-bottom-pill .mo-mdr-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--ast-hair-strong);
+  border-radius: 7px;
+  background: var(--ast-card);
+}
+
+.t3-native-bottom-pill .mo-mdr-quote {
+  margin: 0;
+  padding: 4px 8px;
+  border-left: 2px solid var(--ast-blue);
+  background: var(--ast-soft);
+  color: var(--ast-sec);
+  font-size: 11.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-mdr-quote-input,
+.t3-native-bottom-pill .mo-mdr-comment-input {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--ast-hair-strong);
+  border-radius: 6px;
+  background: var(--ast-card);
+  color: var(--ast-text);
+  font-family: var(--ast-font);
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 5px 8px;
+  resize: vertical;
+}
+
+.t3-native-bottom-pill .mo-mdr-composer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.t3-native-bottom-pill .mo-mdr-comments {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-mdr-comment {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid var(--ast-hair);
+  border-radius: 7px;
+  background: var(--ast-card);
+}
+
+.t3-native-bottom-pill .mo-mdr-comment.is-active {
+  border-color: var(--ast-blue);
+}
+
+.t3-native-bottom-pill .mo-mdr-comment-quote {
+  font-size: 11px;
+  color: var(--ast-muted);
+  border-left: 2px solid var(--ast-hair-strong);
+  padding-left: 6px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.t3-native-bottom-pill .mo-mdr-comment-body {
+  font-size: 12px;
+  color: var(--ast-text);
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-mdr-comment-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.t3-native-bottom-pill .mo-mdr-btn-link {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-family: var(--ast-font);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ast-muted);
+  cursor: pointer;
+}
+
+.t3-native-bottom-pill .mo-mdr-btn-link:hover {
+  color: var(--ast-text);
+  text-decoration: underline;
+}
+
+.t3-native-bottom-pill .mo-mdr-btn-link.is-danger:hover {
+  color: var(--ast-red);
+}
+
+@media (max-width: 420px) {
+  .t3-native-bottom-pill .mo-mdr {
+    padding: 6px;
+  }
+  .t3-native-bottom-pill .mo-mdr-doc,
+  .t3-native-bottom-pill .mo-mdr-editor,
+  .t3-native-bottom-pill .mo-mdr-diff {
+    max-height: min(36vh, 220px);
+  }
+}

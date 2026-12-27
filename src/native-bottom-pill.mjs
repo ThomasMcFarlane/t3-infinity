@@ -18,6 +18,13 @@
 import {
   DEFAULT_DRAFT_SAVE_DEBOUNCE_MS,
   DEFAULT_DURATION_STOPS_SECS,
+  GENERAL_COMMENT_QUOTE,
+  MAX_ANSWERS_BYTES_DEFAULT,
+  MAX_ANSWERS_BYTES_MARKDOWN_REVIEW,
+  MAX_MARKDOWN_REVIEW_COMMENTS,
+  MAX_MARKDOWN_REVIEW_COMMENT_CHARS,
+  MAX_MARKDOWN_REVIEW_CONTEXT_CHARS,
+  MAX_MARKDOWN_REVIEW_QUOTE_CHARS,
   MAX_PROMPT_MEDIA_ITEMS,
   MAX_QUESTION_MEDIA_ITEMS,
   RUNNING_TASK_STATUSES,
@@ -33,16 +40,20 @@ import {
   filterQuestionsByScope,
   formatElapsedDurationMs,
   formatProjectShortName,
+  hasMarkdownReviewDraftContent,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
   isOpaqueThreadId,
   partitionScopedIssues,
+  promptHasMarkdownReview,
   publishHostQuestionSync,
+  questionHasMarkdownReview,
   resolveAgentDisplayLabel,
   resolveApprovalOptions,
   resolveContextProjectIconUrl,
   resolveDurationControlSpec,
   sanitizeAspectRatio,
+  sanitizeMarkdownReviewCommentOffsets,
   sanitizeMediaUrl,
   sanitizeProjectIconUrl,
   subscribeHostQuestionSync,
@@ -207,6 +218,552 @@ export function safeQuestionLinkHref(rawHref) {
     return null;
   }
   return null;
+}
+
+function makeMarkdownReviewCommentId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `c-${crypto.randomUUID().slice(0, 12)}`;
+  }
+  return `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function captureMarkdownReviewSelection(container, sourceMarkdown) {
+  if (!container || typeof window === "undefined" || typeof window.getSelection !== "function") {
+    return null;
+  }
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed || !selection.rangeCount) return null;
+  const range = selection.getRangeAt(0);
+  if (
+    typeof container.contains === "function"
+    && (!container.contains(range.startContainer) || !container.contains(range.endContainer))
+  ) {
+    return null;
+  }
+  const rawQuote = String(selection.toString() ?? "").trim();
+  if (!rawQuote) return null;
+  const quote = rawQuote.slice(0, MAX_MARKDOWN_REVIEW_QUOTE_CHARS);
+  const src = typeof sourceMarkdown === "string" ? sourceMarkdown : "";
+  const renderedText = typeof container.textContent === "string" ? container.textContent : "";
+  const result = { quote };
+  const mdIdx = src.indexOf(quote);
+  if (mdIdx >= 0) {
+    result.start_offset = mdIdx;
+    result.end_offset = mdIdx + quote.length;
+    const pre = src.slice(Math.max(0, mdIdx - MAX_MARKDOWN_REVIEW_CONTEXT_CHARS), mdIdx);
+    const post = src.slice(result.end_offset, result.end_offset + MAX_MARKDOWN_REVIEW_CONTEXT_CHARS);
+    if (pre) result.prefix = pre;
+    if (post) result.suffix = post;
+  } else {
+    const renderedIdx = renderedText.indexOf(quote);
+    if (renderedIdx >= 0) {
+      const pre = renderedText.slice(Math.max(0, renderedIdx - MAX_MARKDOWN_REVIEW_CONTEXT_CHARS), renderedIdx);
+      const post = renderedText.slice(
+        renderedIdx + quote.length,
+        renderedIdx + quote.length + MAX_MARKDOWN_REVIEW_CONTEXT_CHARS,
+      );
+      if (pre) result.prefix = pre;
+      if (post) result.suffix = post;
+    }
+  }
+  return result;
+}
+
+function computeMarkdownReviewDiffLines(original, edited) {
+  const aLines = String(original ?? "").split("\n");
+  const bLines = String(edited ?? "").split("\n");
+  const m = aLines.length;
+  const n = bLines.length;
+  if (m === 0 && n === 0) return [];
+  // Compact LCS DP for line-level diff; fall back to simple remove/add on huge docs.
+  if (m * n > 250000) {
+    const out = [];
+    for (const line of aLines) out.push({ kind: "removed", text: line });
+    for (const line of bLines) out.push({ kind: "added", text: line });
+    return out;
+  }
+  const dp = new Array(m + 1);
+  for (let i = 0; i <= m; i += 1) {
+    dp[i] = new Int32Array(n + 1);
+  }
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (aLines[i] === bLines[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+      }
+    }
+  }
+  const out = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (aLines[i] === bLines[j]) {
+      out.push({ kind: "context", text: aLines[i] });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push({ kind: "removed", text: aLines[i] });
+      i += 1;
+    } else {
+      out.push({ kind: "added", text: bLines[j] });
+      j += 1;
+    }
+  }
+  while (i < m) {
+    out.push({ kind: "removed", text: aLines[i] });
+    i += 1;
+  }
+  while (j < n) {
+    out.push({ kind: "added", text: bLines[j] });
+    j += 1;
+  }
+  return out;
+}
+
+function renderMarkdownReviewSection(jsx, {
+  question,
+  prompt,
+  promptDraft,
+  disabled,
+  momentoOrigin,
+  resolveImageSrc,
+  onZoomImage,
+  mode,
+  setMode,
+  pendingSelection,
+  setPendingSelection,
+  commentInput,
+  setCommentInput,
+  generalQuote,
+  setGeneralQuote,
+  editingComment,
+  setEditingComment,
+  activeCommentId,
+  setActiveCommentId,
+  onReviewChange,
+  keyPrefix,
+}) {
+  const spec = prompt.markdown_review;
+  const allowEdit = spec.allow_edit !== false;
+  const allowComments = spec.allow_comments !== false;
+  const reviewValue = promptDraft?.markdownReview ?? { comments: [] };
+  const comments = Array.isArray(reviewValue.comments) ? reviewValue.comments : [];
+  const hasEditedContent = typeof reviewValue.editedContent === "string";
+  const currentText = hasEditedContent ? reviewValue.editedContent : spec.content;
+  const isModified = hasEditedContent && reviewValue.editedContent !== spec.content;
+  const effectiveMode = mode === "edit" && !allowEdit
+    ? "review"
+    : mode === "diff" && !isModified
+      ? "review"
+      : (mode || "review");
+  const headerTitle = typeof spec.title === "string" && spec.title.trim()
+    ? spec.title.trim()
+    : "Markdown review";
+  const filename = typeof spec.filename === "string" && spec.filename.trim()
+    ? spec.filename.trim()
+    : null;
+  const commentCountLabel = comments.length === 1 ? "1 comment" : `${comments.length} comments`;
+
+  const saveNewComment = () => {
+    const trimmed = String(commentInput ?? "").trim();
+    if (!trimmed || !allowComments || disabled || !pendingSelection) return;
+    if (comments.length >= MAX_MARKDOWN_REVIEW_COMMENTS) return;
+    const isGeneral = pendingSelection.mode === "general";
+    const quote = isGeneral
+      ? (String(generalQuote ?? "").trim() || GENERAL_COMMENT_QUOTE).slice(0, MAX_MARKDOWN_REVIEW_QUOTE_CHARS)
+      : String(pendingSelection.quote ?? "").slice(0, MAX_MARKDOWN_REVIEW_QUOTE_CHARS);
+    if (!quote) return;
+    const item = {
+      id: makeMarkdownReviewCommentId(),
+      quote,
+      comment: trimmed.slice(0, MAX_MARKDOWN_REVIEW_COMMENT_CHARS),
+    };
+    if (!isGeneral) {
+      if (pendingSelection.prefix) item.prefix = pendingSelection.prefix;
+      if (pendingSelection.suffix) item.suffix = pendingSelection.suffix;
+      if (typeof pendingSelection.start_offset === "number") item.start_offset = pendingSelection.start_offset;
+      if (typeof pendingSelection.end_offset === "number") item.end_offset = pendingSelection.end_offset;
+    }
+    const nextComments = sanitizeMarkdownReviewCommentOffsets(
+      [...comments, item],
+      Math.max(spec.content.length, currentText.length),
+    );
+    onReviewChange(question, prompt, {
+      ...(hasEditedContent ? { editedContent: reviewValue.editedContent } : {}),
+      comments: nextComments,
+    }, { immediate: true });
+    setPendingSelection(null);
+    setCommentInput("");
+    setGeneralQuote("");
+    setActiveCommentId(item.id);
+    if (typeof window !== "undefined" && typeof window.getSelection === "function") {
+      try {
+        window.getSelection()?.removeAllRanges?.();
+      } catch {
+        // Ignore selection clear errors in test environments.
+      }
+    }
+  };
+
+  const deleteComment = (commentId) => {
+    if (disabled || !allowComments) return;
+    const nextComments = comments.filter((c) => c.id !== commentId);
+    onReviewChange(question, prompt, {
+      ...(hasEditedContent ? { editedContent: reviewValue.editedContent } : {}),
+      comments: nextComments,
+    }, { immediate: true });
+    if (activeCommentId === commentId) setActiveCommentId(null);
+    if (editingComment?.id === commentId) setEditingComment(null);
+  };
+
+  const saveEditedComment = (commentId) => {
+    if (disabled || !allowComments || !editingComment) return;
+    const trimmed = String(editingComment.text ?? "").trim();
+    if (!trimmed) return;
+    const nextComments = comments.map((c) => (
+      c.id === commentId
+        ? { ...c, comment: trimmed.slice(0, MAX_MARKDOWN_REVIEW_COMMENT_CHARS) }
+        : c
+    ));
+    onReviewChange(question, prompt, {
+      ...(hasEditedContent ? { editedContent: reviewValue.editedContent } : {}),
+      comments: nextComments,
+    }, { immediate: true });
+    setEditingComment(null);
+  };
+
+  const handleCaptureSelection = (event) => {
+    if (!allowComments || disabled) return;
+    if (comments.length >= MAX_MARKDOWN_REVIEW_COMMENTS) return;
+    const container = event?.currentTarget ?? null;
+    const captured = captureMarkdownReviewSelection(container, currentText);
+    if (captured) {
+      setPendingSelection({ ...captured, mode: "selection" });
+      setCommentInput("");
+    }
+  };
+
+  const diffLines = effectiveMode === "diff"
+    ? computeMarkdownReviewDiffLines(spec.content, currentText)
+    : [];
+
+  return jsx("div", {
+    className: "mo-mdr",
+    "data-markdown-review": "true",
+    "data-t3-pill-mdr": "true",
+    "data-t3-pill-mdr-mode": effectiveMode,
+    children: [
+      jsx("div", {
+        className: "mo-mdr-head",
+        children: [
+          jsx("div", {
+            className: "mo-mdr-meta",
+            children: [
+              jsx("span", { className: "mo-mdr-title", children: headerTitle }, "t"),
+              ...(filename
+                ? [jsx("code", { className: "mo-mdr-filename", children: filename }, "fn")]
+                : []),
+              ...(isModified
+                ? [jsx("span", { className: "mo-mdr-badge is-modified", children: "Modified" }, "mod")]
+                : []),
+              ...(allowComments || comments.length > 0
+                ? [jsx("span", {
+                  className: "mo-mdr-badge",
+                  "data-t3-pill-mdr-comment-count": String(comments.length),
+                  children: commentCountLabel,
+                }, "cnt")]
+                : []),
+            ],
+          }, "meta"),
+          jsx("div", {
+            className: "mo-mdr-tabs",
+            role: "tablist",
+            "aria-label": "Markdown review modes",
+            children: [
+              jsx("button", {
+                type: "button",
+                role: "tab",
+                "aria-selected": effectiveMode === "review" ? "true" : "false",
+                className: `mo-mdr-tab${effectiveMode === "review" ? " is-active" : ""}`,
+                "data-t3-pill-mdr-tab": "review",
+                onClick: () => setMode("review"),
+                children: "Review",
+              }, "tab-review"),
+              ...(allowEdit
+                ? [jsx("button", {
+                  type: "button",
+                  role: "tab",
+                  "aria-selected": effectiveMode === "edit" ? "true" : "false",
+                  className: `mo-mdr-tab${effectiveMode === "edit" ? " is-active" : ""}`,
+                  "data-t3-pill-mdr-tab": "edit",
+                  onClick: () => setMode("edit"),
+                  children: "Edit",
+                }, "tab-edit")]
+                : []),
+              ...(isModified
+                ? [jsx("button", {
+                  type: "button",
+                  role: "tab",
+                  "aria-selected": effectiveMode === "diff" ? "true" : "false",
+                  className: `mo-mdr-tab${effectiveMode === "diff" ? " is-active" : ""}`,
+                  "data-t3-pill-mdr-tab": "diff",
+                  onClick: () => setMode("diff"),
+                  children: "Diff",
+                }, "tab-diff")]
+                : []),
+            ],
+          }, "tabs"),
+        ],
+      }, "head"),
+      ...(effectiveMode === "review"
+        ? [
+          jsx("div", {
+            className: "mo-mdr-doc",
+            "data-t3-pill-mdr-doc": "true",
+            onMouseUp: handleCaptureSelection,
+            onKeyUp: handleCaptureSelection,
+            onTouchEnd: handleCaptureSelection,
+            children: renderQuestionMarkdown(jsx, currentText, {
+              inline: false,
+              momentoOrigin,
+              resolveImageSrc,
+              onZoomImage,
+            }, `${keyPrefix}-doc-md`),
+          }, "doc"),
+          ...(allowComments && !disabled && !pendingSelection
+            ? [jsx("div", {
+              className: "mo-mdr-actions",
+              children: [
+                jsx("span", {
+                  className: "mo-mdr-hint",
+                  children: "Select text above to comment on a passage.",
+                }, "hint"),
+                jsx("button", {
+                  type: "button",
+                  className: "mo-mdr-btn",
+                  "data-t3-pill-mdr-add-comment": "true",
+                  disabled: comments.length >= MAX_MARKDOWN_REVIEW_COMMENTS,
+                  onClick: () => {
+                    setPendingSelection({ mode: "general", quote: GENERAL_COMMENT_QUOTE });
+                    setGeneralQuote("");
+                    setCommentInput("");
+                  },
+                  children: "Add comment",
+                }, "add"),
+              ],
+            }, "actions")]
+            : []),
+        ]
+        : []),
+      ...(effectiveMode === "edit" && allowEdit
+        ? [
+          jsx("div", {
+            className: "mo-mdr-edit-wrap",
+            children: [
+              jsx("textarea", {
+                className: "mo-mdr-editor",
+                "data-t3-pill-mdr-editor": "true",
+                "aria-label": `Edit ${headerTitle}`,
+                rows: 6,
+                disabled,
+                value: currentText,
+                onChange: (event) => {
+                  const nextText = typeof event?.target?.value === "string" ? event.target.value : "";
+                  onReviewChange(question, prompt, {
+                    editedContent: nextText === spec.content ? undefined : nextText,
+                    comments: sanitizeMarkdownReviewCommentOffsets(
+                      comments,
+                      Math.max(spec.content.length, nextText.length),
+                    ),
+                  }, { immediate: false });
+                },
+              }, "editor"),
+              ...(isModified && !disabled
+                ? [jsx("div", {
+                  className: "mo-mdr-actions",
+                  children: [
+                    jsx("span", { className: "mo-mdr-hint", children: "Document edited from original." }, "ehint"),
+                    jsx("button", {
+                      type: "button",
+                      className: "mo-mdr-btn",
+                      "data-t3-pill-mdr-reset": "true",
+                      onClick: () => {
+                        onReviewChange(question, prompt, {
+                          comments: sanitizeMarkdownReviewCommentOffsets(comments, spec.content.length),
+                        }, { immediate: true });
+                      },
+                      children: "Reset edits",
+                    }, "reset"),
+                  ],
+                }, "edit-actions")]
+                : []),
+            ],
+          }, "edit"),
+        ]
+        : []),
+      ...(effectiveMode === "diff" && isModified
+        ? [
+          jsx("div", {
+            className: "mo-mdr-diff",
+            role: "region",
+            "aria-label": "Markdown line diff",
+            "data-t3-pill-mdr-diff": "true",
+            children: diffLines.length === 0
+              ? jsx("div", { className: "mo-mdr-diff-line", children: "No differences." }, "empty")
+              : diffLines.map((line, idx) => jsx("div", {
+                className: `mo-mdr-diff-line${line.kind === "added" ? " is-added" : line.kind === "removed" ? " is-removed" : ""}`,
+                children: [
+                  jsx("span", {
+                    className: "mo-mdr-diff-sigil",
+                    "aria-hidden": "true",
+                    children: line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " ",
+                  }, "sig"),
+                  jsx("span", {
+                    className: "mo-mdr-diff-text",
+                    children: line.text || " ",
+                  }, "txt"),
+                ],
+              }, `dl-${idx}`)),
+          }, "diff"),
+        ]
+        : []),
+      ...(allowComments && !disabled && pendingSelection
+        ? [jsx("div", {
+          className: "mo-mdr-composer",
+          "data-t3-pill-mdr-comment-composer": "true",
+          children: [
+            pendingSelection.mode === "general"
+              ? jsx("input", {
+                type: "text",
+                className: "mo-mdr-quote-input",
+                "data-t3-pill-mdr-quote-input": "true",
+                "aria-label": "Quoted passage (optional)",
+                placeholder: "Quoted passage (optional)",
+                value: generalQuote,
+                onChange: (event) => setGeneralQuote(event?.target?.value ?? ""),
+              }, "qin")
+              : jsx("blockquote", {
+                className: "mo-mdr-quote",
+                children: pendingSelection.quote,
+              }, "qblk"),
+            jsx("textarea", {
+              className: "mo-mdr-comment-input",
+              "data-t3-pill-mdr-comment-input": "true",
+              rows: 2,
+              "aria-label": "Inline review comment",
+              placeholder: "Write a comment on this passage...",
+              value: commentInput,
+              onChange: (event) => setCommentInput(event?.target?.value ?? ""),
+            }, "cin"),
+            jsx("div", {
+              className: "mo-mdr-composer-actions",
+              children: [
+                jsx("button", {
+                  type: "button",
+                  className: "mo-mdr-btn",
+                  "data-t3-pill-mdr-comment-cancel": "true",
+                  onClick: () => {
+                    setPendingSelection(null);
+                    setCommentInput("");
+                    setGeneralQuote("");
+                  },
+                  children: "Cancel",
+                }, "cancel"),
+                jsx("button", {
+                  type: "button",
+                  className: "mo-mdr-btn is-primary",
+                  "data-t3-pill-mdr-comment-save": "true",
+                  disabled: !String(commentInput ?? "").trim(),
+                  onClick: saveNewComment,
+                  children: "Save comment",
+                }, "save"),
+              ],
+            }, "cact"),
+          ],
+        }, "composer")]
+        : []),
+      ...(comments.length > 0
+        ? [jsx("div", {
+          className: "mo-mdr-comments",
+          "data-t3-pill-mdr-comments": "true",
+          children: comments.map((item) => {
+            const isActive = activeCommentId === item.id;
+            const isEditing = editingComment?.id === item.id;
+            return jsx("div", {
+              className: `mo-mdr-comment${isActive ? " is-active" : ""}`,
+              "data-t3-pill-mdr-comment-id": item.id,
+              children: [
+                jsx("div", {
+                  className: "mo-mdr-comment-quote",
+                  onClick: () => setActiveCommentId(item.id),
+                  children: item.quote,
+                }, "q"),
+                isEditing
+                  ? jsx("div", {
+                    className: "mo-mdr-comment-edit",
+                    children: [
+                      jsx("textarea", {
+                        className: "mo-mdr-comment-input",
+                        "data-t3-pill-mdr-comment-edit-input": item.id,
+                        rows: 2,
+                        value: editingComment.text,
+                        onChange: (event) => setEditingComment({ id: item.id, text: event?.target?.value ?? "" }),
+                      }, "ein"),
+                      jsx("div", {
+                        className: "mo-mdr-composer-actions",
+                        children: [
+                          jsx("button", {
+                            type: "button",
+                            className: "mo-mdr-btn",
+                            onClick: () => setEditingComment(null),
+                            children: "Cancel",
+                          }, "ecancel"),
+                          jsx("button", {
+                            type: "button",
+                            className: "mo-mdr-btn is-primary",
+                            "data-t3-pill-mdr-comment-edit-save": item.id,
+                            disabled: !String(editingComment.text ?? "").trim(),
+                            onClick: () => saveEditedComment(item.id),
+                            children: "Save",
+                          }, "esave"),
+                        ],
+                      }, "eact"),
+                    ],
+                  }, "edit")
+                  : jsx("div", {
+                    className: "mo-mdr-comment-body",
+                    children: item.comment,
+                  }, "body"),
+                ...(allowComments && !disabled && !isEditing
+                  ? [jsx("div", {
+                    className: "mo-mdr-comment-actions",
+                    children: [
+                      jsx("button", {
+                        type: "button",
+                        className: "mo-mdr-btn-link",
+                        "data-t3-pill-mdr-comment-edit": item.id,
+                        onClick: () => setEditingComment({ id: item.id, text: item.comment }),
+                        children: "Edit",
+                      }, "edit-btn"),
+                      jsx("button", {
+                        type: "button",
+                        className: "mo-mdr-btn-link is-danger",
+                        "data-t3-pill-mdr-comment-delete": item.id,
+                        onClick: () => deleteComment(item.id),
+                        children: "Remove",
+                      }, "del-btn"),
+                    ],
+                  }, "acts")]
+                  : []),
+              ],
+            }, item.id);
+          }),
+        }, "comments")]
+        : []),
+    ],
+  }, keyPrefix);
 }
 
 /**
@@ -2195,14 +2752,7 @@ export function clearSharedMomentoApiClients() {
 }
 
 function createInitialDrafts(question) {
-  const drafts = {};
-  const prompts = Array.isArray(question?.prompts) ? question.prompts : [];
-  for (const prompt of prompts) {
-    if (prompt && typeof prompt.id === "string") {
-      drafts[prompt.id] = { selectedOptionIds: [], freeText: "" };
-    }
-  }
-  return drafts;
+  return hydrateDraftsFromQuestion(question);
 }
 
 function formatShortProject(projectKey) {
@@ -2662,6 +3212,12 @@ export function NativeBottomPill({
     }
   });
   const [draftsByQuestionId, setDraftsByQuestionId] = useState(() => ({}));
+  const [mdrModeByPromptKey, setMdrModeByPromptKey] = useState(() => ({}));
+  const [mdrPendingByPromptKey, setMdrPendingByPromptKey] = useState(() => ({}));
+  const [mdrCommentInputByPromptKey, setMdrCommentInputByPromptKey] = useState(() => ({}));
+  const [mdrGeneralQuoteByPromptKey, setMdrGeneralQuoteByPromptKey] = useState(() => ({}));
+  const [mdrEditingCommentByPromptKey, setMdrEditingCommentByPromptKey] = useState(() => ({}));
+  const [mdrActiveCommentByPromptKey, setMdrActiveCommentByPromptKey] = useState(() => ({}));
   const [errorByQuestionId, setErrorByQuestionId] = useState(() => ({}));
   const [draftErrorByQuestionId, setDraftErrorByQuestionId] = useState(() => ({}));
   const [approvalReasonsById, setApprovalReasonsById] = useState(() => ({}));
@@ -2862,7 +3418,8 @@ export function NativeBottomPill({
           const incoming = hydrated[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
           const current = baseQDraft[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
           const changed = !sameStringArray(current.selectedOptionIds ?? [], incoming.selectedOptionIds ?? [])
-            || (current.freeText ?? "") !== (incoming.freeText ?? "");
+            || (current.freeText ?? "") !== (incoming.freeText ?? "")
+            || JSON.stringify(current.markdownReview ?? null) !== JSON.stringify(incoming.markdownReview ?? null);
           if (changed) {
             if (!nextQDraft) nextQDraft = { ...baseQDraft };
             nextQDraft[prompt.id] = incoming;
@@ -2926,14 +3483,17 @@ export function NativeBottomPill({
 
     const clientId = draftClientIdRef.current;
     const clientSeq = draftRequestSeqRef.current + 1;
+    const hasMarkdownReview = batchItems.some((item) => questionHasMarkdownReview(item.question) || promptHasMarkdownReview(item.prompt));
+    const maxDraftBytes = hasMarkdownReview ? MAX_ANSWERS_BYTES_MARKDOWN_REVIEW : MAX_ANSWERS_BYTES_DEFAULT;
     const serializedSize = utf8ByteLength(JSON.stringify({
       draft_answers: batchPayload,
       merge: true,
       client_id: clientId,
       client_seq: clientSeq,
     }));
-    if (serializedSize > 32768) {
-      const limitMsg = "Draft is too large to save (32 KiB limit). Shorten your reply.";
+    if (serializedSize > maxDraftBytes) {
+      const limitLabel = hasMarkdownReview ? "192 KiB" : "32 KiB";
+      const limitMsg = `Draft is too large to save (${limitLabel} limit). Shorten your reply.`;
       setDraftErrorByQuestionId((prev) => ({
         ...prev,
         [questionId]: limitMsg,
@@ -3236,15 +3796,17 @@ export function NativeBottomPill({
       for (const [questionId, batchPayload] of payloadsByQuestion.entries()) {
         const clientId = draftClientIdRef.current;
         const clientSeq = draftRequestSeqRef.current + 1;
+        const batchItems = [...(batchItemsByQuestion.get(questionId)?.values() ?? [])];
+        const hasMarkdownReview = batchItems.some((item) => promptHasMarkdownReview(item?.prompt));
+        const maxDraftBytes = hasMarkdownReview ? MAX_ANSWERS_BYTES_MARKDOWN_REVIEW : MAX_ANSWERS_BYTES_DEFAULT;
         const serializedSize = utf8ByteLength(JSON.stringify({
           draft_answers: batchPayload,
           merge: true,
           client_id: clientId,
           client_seq: clientSeq,
         }));
-        if (serializedSize > 32768) continue;
+        if (serializedSize > maxDraftBytes) continue;
         draftRequestSeqRef.current = clientSeq;
-        const batchItems = [...(batchItemsByQuestion.get(questionId)?.values() ?? [])];
         const entry = draftSaveQueueByQuestionRef.current.get(questionId);
         if (entry?.inFlightController) {
           entry.inFlightController.abort();
@@ -4872,6 +5434,38 @@ export function NativeBottomPill({
     schedulePromptDraftSave(question, prompt, nextPromptDraft);
   }, [schedulePromptDraftSave]);
 
+  const handleMarkdownReviewChange = useCallback((question, prompt, nextReviewValue, { immediate = false } = {}) => {
+    if (!question?.id || !prompt?.id || inFlightSubmitIdsRef.current.has(question.id)) return;
+    setErrorMessage(null);
+    setErrorByQuestionId((prev) => {
+      if (!(question.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[question.id];
+      return next;
+    });
+    const prevAll = draftsByQuestionIdRef.current;
+    const existing = prevAll[question.id] ?? createInitialDrafts(question);
+    const prevPromptDraft = existing[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
+    const nextPromptDraft = {
+      ...prevPromptDraft,
+      markdownReview: nextReviewValue,
+    };
+    const nextAll = {
+      ...prevAll,
+      [question.id]: {
+        ...existing,
+        [prompt.id]: nextPromptDraft,
+      },
+    };
+    draftsByQuestionIdRef.current = nextAll;
+    setDraftsByQuestionId(nextAll);
+    if (immediate) {
+      flushPromptDraftSave(question, prompt, nextPromptDraft);
+    } else {
+      schedulePromptDraftSave(question, prompt, nextPromptDraft);
+    }
+  }, [flushPromptDraftSave, schedulePromptDraftSave]);
+
   const handleOpenQuestionInRightPanel = useCallback((question, event) => {
     stopEvent(event);
     if (!question?.id) return;
@@ -5611,6 +6205,7 @@ export function NativeBottomPill({
           || activePrompt.required === false
           || (promptDraft.selectedOptionIds?.length ?? 0) > 0
           || Boolean(promptDraft.freeText?.trim())
+          || hasMarkdownReviewDraftContent(activePrompt, promptDraft)
           || (allowFreeText && readyAttachmentsCount > 0);
         const voiceTargetId = activePrompt ? `native-question:${question.id}:${activePrompt.id}` : null;
         const isMicListening = Boolean(voiceTargetId && voiceRecordingTargetId === voiceTargetId);
@@ -5618,7 +6213,9 @@ export function NativeBottomPill({
         const isDragActive = dragActiveQuestionId === question.id;
 
         const composerPlaceholder = options.length === 0
-          ? "Type a reply... (Shift+Enter for new line)"
+          ? (promptHasMarkdownReview(activePrompt)
+            ? "Overall review note... (Shift+Enter for new line)"
+            : "Type a reply... (Shift+Enter for new line)")
           : activePrompt?.multi_select
             ? "Add another... (Shift+Enter for new line)"
             : "Other... (Shift+Enter for new line)";
@@ -5854,6 +6451,34 @@ export function NativeBottomPill({
                                 children: mediaNodes,
                               }, "pmedia")]
                               : [];
+                          })()
+                          : []),
+                        ...(promptHasMarkdownReview(activePrompt)
+                          ? (() => {
+                            const mdrKey = `${question.id}:${activePrompt.id}`;
+                            return [renderMarkdownReviewSection(jsx, {
+                              question,
+                              prompt: activePrompt,
+                              promptDraft,
+                              disabled: isSubmitting,
+                              momentoOrigin,
+                              resolveImageSrc: resolveQuestionImageSrc,
+                              onZoomImage: setLightbox,
+                              mode: mdrModeByPromptKey[mdrKey] ?? "review",
+                              setMode: (nextMode) => setMdrModeByPromptKey((prev) => ({ ...prev, [mdrKey]: nextMode })),
+                              pendingSelection: mdrPendingByPromptKey[mdrKey] ?? null,
+                              setPendingSelection: (nextSel) => setMdrPendingByPromptKey((prev) => ({ ...prev, [mdrKey]: nextSel })),
+                              commentInput: mdrCommentInputByPromptKey[mdrKey] ?? "",
+                              setCommentInput: (nextVal) => setMdrCommentInputByPromptKey((prev) => ({ ...prev, [mdrKey]: nextVal })),
+                              generalQuote: mdrGeneralQuoteByPromptKey[mdrKey] ?? "",
+                              setGeneralQuote: (nextVal) => setMdrGeneralQuoteByPromptKey((prev) => ({ ...prev, [mdrKey]: nextVal })),
+                              editingComment: mdrEditingCommentByPromptKey[mdrKey] ?? null,
+                              setEditingComment: (nextVal) => setMdrEditingCommentByPromptKey((prev) => ({ ...prev, [mdrKey]: nextVal })),
+                              activeCommentId: mdrActiveCommentByPromptKey[mdrKey] ?? null,
+                              setActiveCommentId: (nextVal) => setMdrActiveCommentByPromptKey((prev) => ({ ...prev, [mdrKey]: nextVal })),
+                              onReviewChange: handleMarkdownReviewChange,
+                              keyPrefix: `mdr-${activePrompt.id}`,
+                            })];
                           })()
                           : []),
                         ...(activePrompt.multi_select

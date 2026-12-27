@@ -1475,9 +1475,151 @@ async function mapWithConcurrency(items, limit, fn) {
   return results;
 }
 
+export const MAX_ANSWERS_BYTES_DEFAULT = 32768;
+export const MAX_ANSWERS_BYTES_MARKDOWN_REVIEW = 196608;
+export const MAX_MARKDOWN_REVIEW_CONTENT_BYTES = 65536;
+export const MAX_MARKDOWN_REVIEW_COMMENTS = 100;
+export const MAX_MARKDOWN_REVIEW_QUOTE_CHARS = 2000;
+export const MAX_MARKDOWN_REVIEW_COMMENT_CHARS = 4000;
+export const MAX_MARKDOWN_REVIEW_CONTEXT_CHARS = 120;
+export const MAX_MARKDOWN_REVIEW_ID_CHARS = 64;
+export const GENERAL_COMMENT_QUOTE = "General comment";
+
+function isValidMarkdownReviewOffsetPair(startOffset, endOffset, maxOffset) {
+  const hasStart = typeof startOffset === "number";
+  const hasEnd = typeof endOffset === "number";
+  if (hasStart && (!Number.isFinite(startOffset) || startOffset < 0 || startOffset > maxOffset)) {
+    return false;
+  }
+  if (hasEnd && (!Number.isFinite(endOffset) || endOffset < 0 || endOffset > maxOffset)) {
+    return false;
+  }
+  if (hasStart && hasEnd && startOffset > endOffset) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Strip invalid or out-of-bounds UTF-16 offsets from markdown review comments while
+ * preserving quote, comment body, and surrounding context (ADR 0041).
+ */
+export function sanitizeMarkdownReviewCommentOffsets(comments, maxOffset) {
+  if (!Array.isArray(comments) || comments.length === 0) return [];
+  const limit = Math.max(0, typeof maxOffset === "number" && Number.isFinite(maxOffset) ? maxOffset : 0);
+  let changed = false;
+  const next = [];
+  for (const item of comments) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    if (typeof item.id !== "string" || typeof item.quote !== "string" || typeof item.comment !== "string") continue;
+    const hasStart = item.start_offset !== undefined && item.start_offset !== null;
+    const hasEnd = item.end_offset !== undefined && item.end_offset !== null;
+    if ((!hasStart && !hasEnd) || isValidMarkdownReviewOffsetPair(item.start_offset, item.end_offset, limit)) {
+      next.push(item);
+      continue;
+    }
+    changed = true;
+    const cleaned = {
+      id: item.id,
+      quote: item.quote,
+      comment: item.comment,
+    };
+    if (typeof item.prefix === "string") cleaned.prefix = item.prefix;
+    if (typeof item.suffix === "string") cleaned.suffix = item.suffix;
+    next.push(cleaned);
+  }
+  return changed ? next : comments;
+}
+
+function parseSavedMarkdownReview(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const editedContent = typeof raw.edited_content === "string" ? raw.edited_content : undefined;
+  const comments = [];
+  if (Array.isArray(raw.comments)) {
+    for (const item of raw.comments) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      if (typeof item.id !== "string" || typeof item.quote !== "string" || typeof item.comment !== "string") continue;
+      const entry = {
+        id: item.id,
+        quote: item.quote,
+        comment: item.comment,
+      };
+      if (typeof item.prefix === "string") entry.prefix = item.prefix;
+      if (typeof item.suffix === "string") entry.suffix = item.suffix;
+      if (typeof item.start_offset === "number" && Number.isFinite(item.start_offset)) {
+        entry.start_offset = item.start_offset;
+      }
+      if (typeof item.end_offset === "number" && Number.isFinite(item.end_offset)) {
+        entry.end_offset = item.end_offset;
+      }
+      comments.push(entry);
+    }
+  }
+  if (editedContent === undefined && comments.length === 0) return undefined;
+  const result = { comments };
+  if (editedContent !== undefined) result.editedContent = editedContent;
+  return result;
+}
+
+/**
+ * True when a prompt defines a valid `markdown_review` specification (ADR 0041).
+ */
+export function promptHasMarkdownReview(prompt) {
+  return Boolean(
+    prompt
+    && typeof prompt === "object"
+    && prompt.markdown_review
+    && typeof prompt.markdown_review === "object"
+    && !Array.isArray(prompt.markdown_review)
+    && typeof prompt.markdown_review.content === "string",
+  );
+}
+
+/**
+ * True when any prompt in a question defines a `markdown_review` specification (ADR 0041).
+ */
+export function questionHasMarkdownReview(question) {
+  const prompts = Array.isArray(question?.prompts) ? question.prompts : [];
+  return prompts.some(promptHasMarkdownReview);
+}
+
+/**
+ * Build the wire `markdown_review` answer/draft payload for a single prompt (ADR 0041).
+ * Returns `undefined` when there are no edits and no inline comments.
+ */
+export function buildMarkdownReviewPayload(prompt, promptDraft) {
+  if (!promptHasMarkdownReview(prompt)) return undefined;
+  const spec = prompt.markdown_review;
+  const review = promptDraft?.markdownReview;
+  if (!review || typeof review !== "object" || Array.isArray(review)) return undefined;
+  const allowEdit = spec.allow_edit !== false;
+  const allowComments = spec.allow_comments !== false;
+  const isModified = allowEdit && typeof review.editedContent === "string" && review.editedContent !== spec.content;
+  const maxOffset = Math.max(
+    spec.content.length,
+    isModified ? review.editedContent.length : 0,
+  );
+  const rawComments = allowComments && Array.isArray(review.comments) ? review.comments : [];
+  const comments = rawComments.length > 0
+    ? sanitizeMarkdownReviewCommentOffsets(rawComments, maxOffset)
+    : [];
+  if (!isModified && comments.length === 0) return undefined;
+  const payload = {};
+  if (isModified) payload.edited_content = review.editedContent;
+  if (comments.length > 0) payload.comments = comments;
+  return payload;
+}
+
+/**
+ * True when a prompt draft has modified markdown content or at least one inline comment.
+ */
+export function hasMarkdownReviewDraftContent(prompt, promptDraft) {
+  return buildMarkdownReviewPayload(prompt, promptDraft) !== undefined;
+}
+
 /**
  * Build structured `{ answers }` payload for `POST /api/v1/questions/{id}/answer`
- * matching Momento's `buildStructuredAnswers`.
+ * matching Momento's `buildStructuredAnswers` (including ADR 0041 `markdown_review`).
  */
 export function buildStructuredAnswers(question, drafts = {}) {
   const answers = {};
@@ -1500,6 +1642,10 @@ export function buildStructuredAnswers(question, drafts = {}) {
     if (trimmedText) {
       entry.free_text = trimmedText;
     }
+    const markdownReview = buildMarkdownReviewPayload(prompt, draft);
+    if (markdownReview) {
+      entry.markdown_review = markdownReview;
+    }
     answers[prompt.id] = entry;
   }
   return answers;
@@ -1507,8 +1653,8 @@ export function buildStructuredAnswers(question, drafts = {}) {
 
 /**
  * Build a single prompt's server-side draft payload for `PUT /api/v1/questions/{id}/draft`.
- * Returns `null` when the prompt has neither selected options nor non-empty free text so
- * `merge: true` deletes that prompt's draft on the server.
+ * Returns `null` when the prompt has no selected options, no non-empty free text, and no
+ * markdown review edits or comments so `merge: true` deletes that prompt's draft on the server.
  */
 export function buildPromptDraftPayload(prompt, promptDraft) {
   if (!prompt || typeof prompt.id !== "string") return null;
@@ -1527,7 +1673,8 @@ export function buildPromptDraftPayload(prompt, promptDraft) {
   const trimmedText = allowFreeText && typeof promptDraft?.freeText === "string"
     ? promptDraft.freeText.trim()
     : "";
-  if (selectedIds.length === 0 && !trimmedText) {
+  const markdownReview = buildMarkdownReviewPayload(prompt, promptDraft);
+  if (selectedIds.length === 0 && !trimmedText && !markdownReview) {
     return null;
   }
   const optionsById = new Map(
@@ -1539,6 +1686,9 @@ export function buildPromptDraftPayload(prompt, promptDraft) {
   };
   if (trimmedText) {
     payload.free_text = trimmedText;
+  }
+  if (markdownReview) {
+    payload.markdown_review = markdownReview;
   }
   return payload;
 }
@@ -1588,16 +1738,22 @@ export function hydrateDraftsFromQuestion(question) {
     const rawFreeText = typeof raw.free_text === "string"
       ? raw.free_text
       : (typeof raw.freeText === "string" ? raw.freeText : "");
-    drafts[prompt.id] = {
+    const markdownReview = parseSavedMarkdownReview(raw.markdown_review);
+    const entry = {
       selectedOptionIds,
       freeText: allowFreeText ? rawFreeText : "",
     };
+    if (markdownReview) {
+      entry.markdownReview = markdownReview;
+    }
+    drafts[prompt.id] = entry;
   }
   return drafts;
 }
 
 /**
- * Validate that every prompt in a question has at least one option selected or non-empty free text.
+ * Validate that every prompt in a question has at least one option selected,
+ * non-empty free text, or a markdown review edit / inline comment (ADR 0041).
  */
 export function validateQuestionDrafts(question, drafts = {}) {
   const prompts = Array.isArray(question?.prompts) ? question.prompts : [];
@@ -1609,7 +1765,8 @@ export function validateQuestionDrafts(question, drafts = {}) {
     const hasSelection = Array.isArray(draft?.selectedOptionIds) && draft.selectedOptionIds.length > 0;
     const allowFreeText = prompt.allow_free_text !== false;
     const hasFreeText = allowFreeText && typeof draft?.freeText === "string" && draft.freeText.trim().length > 0;
-    if (!hasSelection && !hasFreeText) {
+    const hasReview = hasMarkdownReviewDraftContent(prompt, draft);
+    if (!hasSelection && !hasFreeText && !hasReview) {
       return {
         valid: false,
         error: "Select an option or enter a reply for each prompt before submitting.",

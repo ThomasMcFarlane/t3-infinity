@@ -9,6 +9,7 @@ import {
   MAX_PROMPT_MEDIA_ITEMS,
   MAX_QUESTION_MEDIA_ITEMS,
   buildApprovalAnswerBody,
+  buildMarkdownReviewPayload,
   buildPromptDraftPayload,
   buildStructuredAnswers,
   collectAuthorizedMediaEntries,
@@ -17,6 +18,7 @@ import {
   createMomentoApiClient,
   filterIssuesByScope,
   filterQuestionsByScope,
+  hasMarkdownReviewDraftContent,
   hydrateDraftsFromQuestion,
   isAllowedAttachmentMimeType,
   isApprovalQuestion,
@@ -24,9 +26,12 @@ import {
   isMomentoBottomPillWidget,
   parseSseChunk,
   partitionScopedIssues,
+  promptHasMarkdownReview,
   publishHostQuestionSync,
+  questionHasMarkdownReview,
   resolveApprovalOptions,
   sanitizeAspectRatio,
+  sanitizeMarkdownReviewCommentOffsets,
   sanitizeMediaUrl,
   subscribeHostQuestionSync,
   validateMomentoOrigin,
@@ -8179,4 +8184,339 @@ test("NativeBottomPill R5: option-based approval with top-level expiry shows cou
   } finally {
     Date.now = origDateNow;
   }
+});
+
+test("markdown_review (ADR 0041): schema helpers, payload building, draft hydration and validation", () => {
+  const original = "# Plan\n\nStep one.\nStep two.\n";
+  const edited = "# Plan\n\nStep one (updated).\nStep two.\n";
+  const question = {
+    id: "moq-mdr-1",
+    status: "open",
+    title: "Review deployment plan",
+    prompts: [
+      {
+        id: "review-doc",
+        prompt: "Please review this plan.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: {
+          title: "Deploy plan",
+          filename: "docs/deploy.md",
+          content: original,
+          allow_edit: true,
+          allow_comments: true,
+        },
+      },
+    ],
+  };
+
+  assert.equal(promptHasMarkdownReview(question.prompts[0]), true);
+  assert.equal(questionHasMarkdownReview(question), true);
+  assert.equal(promptHasMarkdownReview({ id: "plain", options: [] }), false);
+
+  // Empty draft fails validation even when options is empty.
+  const emptyDrafts = hydrateDraftsFromQuestion(question);
+  assert.equal(validateQuestionDrafts(question, emptyDrafts).valid, false);
+  assert.equal(buildPromptDraftPayload(question.prompts[0], emptyDrafts["review-doc"]), null);
+  assert.equal(hasMarkdownReviewDraftContent(question.prompts[0], emptyDrafts["review-doc"]), false);
+
+  // Inline comment alone satisfies validation (options may be empty and free_text empty).
+  const commentItem = {
+    id: "c-1",
+    quote: "Step one.",
+    comment: "Add rollback check.",
+    prefix: "# Plan\n\n",
+    suffix: "\nStep two.\n",
+    start_offset: original.indexOf("Step one."),
+    end_offset: original.indexOf("Step one.") + "Step one.".length,
+  };
+  const commentDrafts = {
+    "review-doc": {
+      selectedOptionIds: [],
+      freeText: "",
+      markdownReview: { comments: [commentItem] },
+    },
+  };
+  assert.equal(validateQuestionDrafts(question, commentDrafts).valid, true);
+  const draftPatch = buildPromptDraftPayload(question.prompts[0], commentDrafts["review-doc"]);
+  assert.deepEqual(draftPatch, {
+    selected_option_ids: [],
+    selected_labels: [],
+    markdown_review: { comments: [commentItem] },
+  });
+
+  // Edited content + comment + overall free_text builds exact ADR 0041 wire payload.
+  const fullDrafts = {
+    "review-doc": {
+      selectedOptionIds: [],
+      freeText: "Looks good with one tweak.",
+      markdownReview: {
+        editedContent: edited,
+        comments: [commentItem],
+      },
+    },
+  };
+  assert.deepEqual(buildStructuredAnswers(question, fullDrafts), {
+    "review-doc": {
+      selected_option_ids: [],
+      selected_labels: [],
+      free_text: "Looks good with one tweak.",
+      markdown_review: {
+        edited_content: edited,
+        comments: [commentItem],
+      },
+    },
+  });
+
+  // Round-trip hydration from server draft_answers preserves edited_content and comments.
+  const hydrated = hydrateDraftsFromQuestion({
+    ...question,
+    draft_answers: {
+      "review-doc": {
+        selected_option_ids: [],
+        selected_labels: [],
+        free_text: "Saved note",
+        markdown_review: {
+          edited_content: edited,
+          comments: [commentItem],
+        },
+      },
+    },
+  });
+  assert.equal(hydrated["review-doc"].freeText, "Saved note");
+  assert.equal(hydrated["review-doc"].markdownReview.editedContent, edited);
+  assert.deepEqual(hydrated["review-doc"].markdownReview.comments, [commentItem]);
+
+  // Out-of-bounds offsets are stripped cleanly while preserving quote/comment/context.
+  const sanitized = sanitizeMarkdownReviewCommentOffsets(
+    [{ ...commentItem, start_offset: 9999, end_offset: 10010 }],
+    original.length,
+  );
+  assert.equal(sanitized[0].start_offset, undefined);
+  assert.equal(sanitized[0].end_offset, undefined);
+  assert.equal(sanitized[0].quote, "Step one.");
+  assert.equal(sanitized[0].prefix, commentItem.prefix);
+  assert.equal(sanitized[0].suffix, commentItem.suffix);
+
+  // Disallowed edit/comment flags suppress disallowed fields in wire payload.
+  const readOnlyPrompt = {
+    ...question.prompts[0],
+    markdown_review: { ...question.prompts[0].markdown_review, allow_edit: false, allow_comments: false },
+  };
+  assert.equal(
+    buildMarkdownReviewPayload(readOnlyPrompt, fullDrafts["review-doc"]),
+    undefined,
+  );
+});
+
+test("markdown_review (ADR 0041): NativeBottomPill renders Review/Edit/Diff, adds/removes comments, saves draft and submits", async () => {
+  const original = "# ADR Draft\n\nKeep this line.\nChange this line.\n";
+  const edited = "# ADR Draft\n\nKeep this line.\nUpdated line.\n";
+  const savedDrafts = [];
+  const answerCalls = [];
+  const fakeClient = {
+    listQuestions: async () => [],
+    saveQuestionDraft: async (id, patch) => {
+      savedDrafts.push({ id, patch });
+      return { id, status: "open", draft_answers: patch };
+    },
+    answerQuestion: async (id, body) => {
+      answerCalls.push({ id, body });
+      return { status: "answered" };
+    },
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+
+  const qMdr = {
+    id: "moq-mdr-ui",
+    status: "open",
+    title: "Review ADR draft",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-ui",
+    prompts: [
+      {
+        id: "doc",
+        prompt: "Review the Markdown document.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: {
+          title: "ADR 0041 draft",
+          filename: "docs/adr/0041.md",
+          content: original,
+          allow_edit: true,
+          allow_comments: true,
+        },
+      },
+    ],
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-ui",
+      context: { chatKey: "hq0:t-mdr-ui", threadId: "t-mdr-ui", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [qMdr],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  // Universal list-first rule: pill opens on the Questions list, then drills into detail.
+  let tree = render();
+  const listRow = findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-ui");
+  assert.ok(listRow, "markdown_review question must render in list view first");
+  listRow.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-mdr"] === "true"), "mdr root rendered");
+  assert.match(collectText(tree), /ADR 0041 draft/);
+  assert.match(collectText(tree), /docs\/adr\/0041\.md/);
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "diff"), null, "Diff tab hidden before edits");
+
+  // Add a comment via "Add comment" flow.
+  const addCommentBtn = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-add-comment"] === "true");
+  assert.ok(addCommentBtn, "Add comment button visible");
+  addCommentBtn.props.onClick();
+  tree = render();
+
+  const quoteInput = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-quote-input"] === "true");
+  const commentInput = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true");
+  assert.ok(quoteInput && commentInput, "comment composer rendered");
+  quoteInput.props.onChange({ target: { value: "Change this line." } });
+  commentInput.props.onChange({ target: { value: "Please clarify wording." } });
+  tree = render();
+
+  const saveCommentBtn = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true");
+  saveCommentBtn.props.onClick();
+  tree = render();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(savedDrafts.length >= 1, true, "adding comment triggers immediate draft save");
+  const commentDraft = savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.comments;
+  assert.equal(commentDraft.length, 1);
+  assert.equal(commentDraft[0].quote, "Change this line.");
+  assert.equal(commentDraft[0].comment, "Please clarify wording.");
+  assert.match(collectText(tree), /1 comment/);
+
+  // Switch to Edit tab and modify markdown.
+  const editTab = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit");
+  assert.ok(editTab, "Edit tab visible when allow_edit is true");
+  editTab.props.onClick();
+  tree = render();
+
+  const editor = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true");
+  assert.ok(editor, "Markdown editor textarea rendered");
+  editor.props.onChange({ target: { value: edited } });
+  tree = render();
+
+  assert.match(collectText(tree), /Modified/);
+  const diffTab = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "diff");
+  assert.ok(diffTab, "Diff tab appears after edits");
+  diffTab.props.onClick();
+  tree = render();
+  assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-diff"] === "true"), "Diff panel rendered");
+  assert.match(collectText(tree), /Updated line\./);
+
+  // Submit question and confirm answer payload matches ADR 0041.
+  const form = findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true");
+  await form.props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(answerCalls.length, 1, "form submitted once");
+  assert.equal(answerCalls[0].id, "moq-mdr-ui");
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.edited_content, edited);
+  assert.equal(answerCalls[0].body.answers.doc.markdown_review.comments.length, 1);
+
+  host.cleanup();
+});
+
+test("markdown_review (ADR 0041): comment removal clears draft and hides Edit tab when allow_edit=false", async () => {
+  const original = "# Read-only\n\nSingle line.\n";
+  const savedDrafts = [];
+  const fakeClient = {
+    listQuestions: async () => [],
+    saveQuestionDraft: async (id, patch) => {
+      savedDrafts.push({ id, patch });
+      return { id, status: "open", draft_answers: patch };
+    },
+    answerQuestion: async () => ({ status: "answered" }),
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+  const qReadOnly = {
+    id: "moq-mdr-ro",
+    status: "open",
+    title: "Comment-only doc",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-ro",
+    draft_answers: {
+      doc: {
+        selected_option_ids: [],
+        selected_labels: [],
+        markdown_review: {
+          comments: [{ id: "c-rm", quote: "Single line.", comment: "Initial note" }],
+        },
+      },
+    },
+    prompts: [
+      {
+        id: "doc",
+        prompt: "Add comments only.",
+        options: [],
+        allow_free_text: false,
+        markdown_review: {
+          content: original,
+          allow_edit: false,
+          allow_comments: true,
+        },
+      },
+    ],
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-ro",
+      context: { chatKey: "hq0:t-mdr-ro", threadId: "t-mdr-ro", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [qReadOnly],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  const listRow = findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-ro");
+  listRow.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit"), null, "Edit tab hidden when allow_edit=false");
+  const removeBtn = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-delete"] === "c-rm");
+  assert.ok(removeBtn, "Remove button rendered for hydrated comment");
+  removeBtn.props.onClick();
+  tree = render();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-id"] === "c-rm"), null, "comment removed from DOM");
+  assert.equal(savedDrafts[savedDrafts.length - 1].patch.doc, null, "empty draft sends null patch to clear server draft");
+
+  host.cleanup();
 });
