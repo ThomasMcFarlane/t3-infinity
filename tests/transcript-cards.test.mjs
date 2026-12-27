@@ -2048,3 +2048,193 @@ test("mo-io70lm R4-2: React-only __reactProps$/__reactFiber$ identity change upd
 
   stop();
 });
+
+test("mo-io70lm R5-1: pointerdown and focusin on a card with React-only identity change keep the card attached so the FIRST click opens moq-new-2", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  const row = doc.createElement("div");
+  row.setAttribute("data-timeline-row-id", "row-r5-pointer");
+  const btn = doc.createElement("button");
+  btn.setAttribute("aria-expanded", "false");
+  btn.textContent = "momento__ask_user_question · Confirm action";
+  btn.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: JSON.stringify({ question_id: "moq-old-1", title: "Confirm action", status: "open" }),
+    },
+  };
+  btn.__reactFiber$test = {
+    memoizedProps: btn.__reactProps$test,
+    return: null,
+  };
+  row.appendChild(btn);
+  root.appendChild(row);
+
+  class InertFakeMO {
+    observe() {}
+    disconnect() {}
+  }
+
+  const stop = startTranscriptCardObserver({
+    root,
+    doc,
+    onOpenItem: (item) => opened.push(item),
+    MutationObserverImpl: InertFakeMO,
+  });
+
+  const oldCard = root.querySelector("[data-t3-transcript-card]");
+  assert.ok(oldCard);
+  assert.equal(oldCard.getAttribute("data-t3-card-id"), "moq-old-1");
+
+  // Mutate ONLY React fiber/props.
+  btn.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: JSON.stringify({ question_id: "moq-new-2", title: "Confirm action", status: "open" }),
+    },
+  };
+  btn.__reactFiber$test = {
+    memoizedProps: btn.__reactProps$test,
+    return: null,
+  };
+
+  // Simulate real pointer interaction sequence: pointerdown -> focusin -> capture click -> card click.
+  root.dispatch("pointerdown", { target: oldCard });
+  assert.equal(root.contains(oldCard), true, "pointerdown on card must NOT detach it before mouseup/click");
+  root.dispatch("focusin", { target: oldCard });
+  assert.equal(root.contains(oldCard), true, "focusin on card must NOT detach it and drop keyboard focus");
+  root.dispatch("click", { target: oldCard });
+  assert.equal(root.contains(oldCard), true, "capture-phase click on card must NOT detach it before bubble click");
+  oldCard.click();
+
+  assert.equal(opened.length, 1, "first pointer click must dispatch exactly once");
+  assert.equal(opened[0]?.id, "moq-new-2", "first click must open moq-new-2");
+  const currentCards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(currentCards.length, 1);
+  assert.equal(currentCards[0].getAttribute("data-t3-card-id"), "moq-new-2");
+
+  stop();
+});
+
+test("mo-io70lm R5-3: status-only change from Open to Approved updates badge and marks card non-openable", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // Case A: React fiber status-only change (same id and text).
+  const rowA = doc.createElement("div");
+  rowA.setAttribute("data-timeline-row-id", "row-r5-status-fiber");
+  const btnA = doc.createElement("button");
+  btnA.setAttribute("aria-expanded", "false");
+  btnA.setAttribute("data-tool-name", "approval_request");
+  btnA.textContent = "approval_request · Deploy production";
+  btnA.__reactProps$test = {
+    toolCall: {
+      name: "approval_request",
+      output: JSON.stringify({ approval_id: "moa-status-1", title: "Deploy production", status: "open" }),
+    },
+  };
+  btnA.__reactFiber$test = { memoizedProps: btnA.__reactProps$test, return: null };
+  rowA.appendChild(btnA);
+  root.appendChild(rowA);
+
+  enhanceTranscriptContainer(root, { doc });
+  let cardA = rowA.querySelector("[data-t3-transcript-card]");
+  assert.equal(cardA.getAttribute("data-t3-card-status"), "Open");
+
+  btnA.__reactProps$test = {
+    toolCall: {
+      name: "approval_request",
+      output: JSON.stringify({ approval_id: "moa-status-1", title: "Deploy production", status: "approved" }),
+    },
+  };
+  btnA.__reactFiber$test = { memoizedProps: btnA.__reactProps$test, return: null };
+
+  enhanceTranscriptContainer(root, { doc });
+  cardA = rowA.querySelector("[data-t3-transcript-card]");
+  assert.equal(cardA.getAttribute("data-t3-card-status"), "Approved");
+  assert.equal(cardA.getAttribute("data-t3-card-openable"), "false");
+  assert.equal(cardA.querySelector("[data-t3-card-status-badge]").textContent, "Approved");
+
+  // Case B: liveState status-only change on an unchanged-key card marks it non-openable.
+  const cardB = root.querySelector("[data-t3-transcript-card]");
+  enhanceTranscriptContainer(root, {
+    doc,
+    liveState: { resolvedStatuses: new Map([["moa-status-1", "Declined"]]) },
+  });
+  assert.equal(cardB.getAttribute("data-t3-card-status"), "Declined");
+  assert.equal(cardB.getAttribute("data-t3-card-openable"), "false");
+
+  // Case C: Bound payload node data-decision attribute change updates status badge.
+  const rowC = doc.createElement("div");
+  rowC.setAttribute("data-timeline-row-id", "row-r5-status-attr");
+  const headerC = doc.createElement("button");
+  headerC.setAttribute("aria-expanded", "true");
+  headerC.setAttribute("data-tool-name", "approval_request");
+  headerC.textContent = "approval_request";
+  const preC = doc.createElement("pre");
+  preC.setAttribute("data-tool-result", "true");
+  preC.setAttribute("data-approval-id", "moa-attr-2");
+  preC.setAttribute("data-decision", "open");
+  preC.textContent = JSON.stringify({ approval_id: "moa-attr-2", title: "Scale cluster" });
+  rowC.appendChild(headerC);
+  rowC.appendChild(preC);
+  root.appendChild(rowC);
+
+  enhanceTranscriptContainer(root, { doc });
+  let cardC = rowC.querySelector("[data-t3-transcript-card]");
+  assert.equal(cardC.getAttribute("data-t3-card-status"), "Open");
+
+  preC.setAttribute("data-decision", "approved");
+  enhanceTranscriptContainer(root, { doc });
+  cardC = rowC.querySelector("[data-t3-transcript-card]");
+  assert.equal(cardC.getAttribute("data-t3-card-status"), "Approved");
+  assert.equal(cardC.getAttribute("data-t3-card-openable"), "false");
+  assert.equal(cardC.querySelector("[data-t3-card-status-badge]").textContent, "Approved");
+});
+
+test("mo-io70lm R5-4: ordinary output under an unchanged question header retires card and restores raw visibility without mounting ID-less Open card", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const row = doc.createElement("div");
+  row.setAttribute("data-timeline-row-id", "row-r5-ordinary");
+  const headerBtn = doc.createElement("button");
+  headerBtn.setAttribute("aria-expanded", "true");
+  headerBtn.setAttribute("data-tool-name", "ask_user_question");
+  headerBtn.textContent = "ask_user_question";
+  const preOld = doc.createElement("pre");
+  preOld.setAttribute("data-tool-result", "true");
+  preOld.setAttribute("data-tool-name", "ask_user_question");
+  preOld.textContent = JSON.stringify({
+    question: { id: "moq-old-1", title: "Old question?", status: "open" },
+  });
+  row.appendChild(headerBtn);
+  row.appendChild(preOld);
+  root.appendChild(row);
+
+  enhanceTranscriptContainer(root, { doc });
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 1);
+  assert.equal(preOld.getAttribute("data-t3-card-raw-hidden"), "true");
+  assert.equal(preOld.hidden, true);
+
+  // Replace the bound payload with ordinary non-card output under the unchanged header.
+  preOld.remove();
+  preOld.isConnected = false;
+  const preOrdinary = doc.createElement("pre");
+  preOrdinary.setAttribute("data-tool-result", "true");
+  preOrdinary.textContent = JSON.stringify({ result: "ok", count: 3 });
+  row.appendChild(preOrdinary);
+
+  enhanceTranscriptContainer(root, { doc });
+  assert.equal(
+    root.querySelectorAll("[data-t3-transcript-card]").length,
+    0,
+    "must NOT mount an actionable ID-less Open card when bound payload is replaced by ordinary output",
+  );
+  assert.equal(preOld.getAttribute("data-t3-card-raw-hidden"), null);
+  assert.equal(preOld.hidden, false);
+  assert.equal(Boolean(preOrdinary.hidden), false);
+  assert.equal(preOrdinary.getAttribute("data-t3-card-raw-hidden"), null);
+});

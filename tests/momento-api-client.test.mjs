@@ -558,3 +558,67 @@ test("mo-io70lm R3-1: HTTP 401/403 invalidates cached project tasks and inbox sn
     assert.ok(statusCalls > callsBeforeTransient, "must re-fetch after auth error invalidated inboxSnapshot");
   }
 });
+
+test("mo-io70lm R5-2: project-list 403 clears lastTasks so stale cached tasks never reappear on partial refresh", async () => {
+  let projectsMode = "ok";
+  let statusMode = "ok";
+  let fakeNow = 1_000;
+  const client = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    now: () => fakeNow,
+    pollIntervalMs: 60_000,
+    tokenExchangeImpl: async () => ({ token: "tok-r5-proj-403", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
+        if (projectsMode === "forbidden") {
+          return new Response("Forbidden", { status: 403 });
+        }
+        return new Response(JSON.stringify([
+          { key: "proj-a", name: "Proj A" },
+          { key: "proj-b", name: "Proj B" },
+        ]), { status: 200 });
+      }
+      if (u.includes("/api/v1/projects/proj-a/orchestrator-status") || u.includes("/proj-a/orchestrator/status")) {
+        if (statusMode === "partial_transient") {
+          return new Response("Unavailable", { status: 503 });
+        }
+        return new Response(JSON.stringify({
+          project: "proj-a",
+          issues: [{ issue_id: "mo-stale-1", title: "Stale task before 403", status: "in_progress" }],
+          workers: [],
+        }), { status: 200 });
+      }
+      if (u.includes("/api/v1/projects/proj-b/orchestrator-status") || u.includes("/proj-b/orchestrator/status")) {
+        return new Response(JSON.stringify({
+          project: "proj-b",
+          issues: [{ issue_id: "mo-fresh-b", title: "Fresh proj-b task", status: "in_progress" }],
+          workers: [],
+        }), { status: 200 });
+      }
+      return new Response("[]", { status: 200 });
+    },
+  });
+
+  // 1. Prime lastTasks and inboxSnapshot.
+  const initial = await client.loadPinnedFeedData({ scope: "inbox" });
+  assert.deepEqual(initial.allItems.map((i) => i.id).sort(), ["mo-fresh-b", "mo-stale-1"]);
+
+  // 2. Project-list fetch fails with HTTP 403.
+  projectsMode = "forbidden";
+  await assert.rejects(
+    () => client.loadPinnedFeedData({ scope: "inbox", reuseInbox: false }),
+    (err) => err?.status === 403,
+  );
+
+  // 3. Subsequent partial refresh (proj-a 503 transient, proj-b 200) must NOT resurrect mo-stale-1.
+  projectsMode = "ok";
+  statusMode = "partial_transient";
+  const recovered = await client.loadPinnedFeedData({ scope: "inbox", reuseInbox: true });
+  assert.equal(
+    recovered.allItems.some((i) => i.id === "mo-stale-1"),
+    false,
+    "stale cached tasks from before project-list 403 must never reappear on partial refresh",
+  );
+  assert.deepEqual(recovered.allItems.map((i) => i.id), ["mo-fresh-b"]);
+});

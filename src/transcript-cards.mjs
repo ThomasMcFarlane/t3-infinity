@@ -513,9 +513,15 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
   button.appendChild(body);
   button.appendChild(badgeEl);
 
+  if (TERMINAL_STATUS_LABELS.has(status)) {
+    button.setAttribute("data-t3-card-openable", "false");
+  }
+
   cardClickMeta.set(button, {
     title: card.title ?? "",
-    openable: typeof card.openable === "boolean" ? card.openable : null,
+    openable: typeof card.openable === "boolean"
+      ? card.openable
+      : (TERMINAL_STATUS_LABELS.has(status) ? false : null),
   });
 
   const handleClick = (event) => {
@@ -570,6 +576,13 @@ export function updateTranscriptCardStatus(el, status) {
   const tone = STATUS_TONE_MAP[label] ?? "open";
   el.setAttribute("data-t3-card-status", label);
   el.setAttribute("data-t3-card-status-tone", tone);
+  if (TERMINAL_STATUS_LABELS.has(label)) {
+    el.setAttribute("data-t3-card-openable", "false");
+    const prevMeta = cardClickMeta.get(el);
+    if (prevMeta) {
+      cardClickMeta.set(el, { ...prevMeta, openable: false });
+    }
+  }
   const badge = typeof el.querySelector === "function"
     ? el.querySelector("[data-t3-card-status-badge]")
     : null;
@@ -1818,7 +1831,7 @@ function hasConnectedSameKeyReplacement(host, node, targetNode, savedKey, root) 
   return false;
 }
 
-function computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventType, fiberTitle) {
+function computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventType, fiberTitle, explicitStatus) {
   return JSON.stringify([
     cleanText ?? "",
     ariaLabel ?? "",
@@ -1826,6 +1839,7 @@ function computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventT
     explicitId ?? "",
     eventType ?? "",
     fiberTitle ?? "",
+    explicitStatus ?? "",
   ]);
 }
 
@@ -1837,12 +1851,82 @@ function getCardSourceKeyFromNode(node, root) {
   const explicitId = extractExplicitIdFromNodeAndAncestors(node, root)
     ?? fiberMeta.id
     ?? null;
+  const explicitStatus = node.getAttribute?.("data-decision")
+    ?? fiberMeta.status
+    ?? node.getAttribute?.("data-status")
+    ?? null;
   const eventType = node.getAttribute?.("data-event-type")
     ?? node.getAttribute?.("data-t3-system-event")
     ?? (fiberMeta.isApproval ? "approval_request" : null);
   const ariaLabel = node.getAttribute?.("aria-label") ?? "";
   const cleanText = extractCleanNodeText(node);
-  return computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventType, fiberMeta.title);
+  return computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventType, fiberMeta.title, explicitStatus);
+}
+
+const RAW_PAYLOAD_SELECTOR = "pre, [data-tool-result], [data-tool-call]";
+
+function isRawPayloadNode(el) {
+  if (!el) return false;
+  if (String(el.tagName ?? "").toUpperCase() === "PRE") return true;
+  if (typeof el.getAttribute === "function") {
+    return el.getAttribute("data-tool-result") !== null || el.getAttribute("data-tool-call") !== null;
+  }
+  return false;
+}
+
+function hasOnlyNonCardSiblingPayloads(node, root) {
+  if (!node || isRawPayloadNode(node)) return false;
+  const tag = String(node.tagName ?? "").toUpperCase();
+  const isHeaderLike = tag === "BUTTON" || tag === "SUMMARY" || node.getAttribute?.("role") === "button";
+  if (!isHeaderLike) return false;
+  const parent = node.parentNode;
+  if (!parent || typeof parent.querySelectorAll !== "function") return false;
+
+  const payloadNodes = [];
+  const childList = [...(parent.children ?? parent.childNodes ?? [])];
+  const idx = childList.indexOf(node);
+  if (idx >= 0) {
+    for (let i = idx + 1; i < childList.length; i += 1) {
+      const sibling = childList[i];
+      if (!sibling) continue;
+      if (sibling.getAttribute?.("data-t3-card-host") === "true") continue;
+      if (isToolToggleElement(sibling)) break;
+      if (isRawPayloadNode(sibling)) {
+        payloadNodes.push(sibling);
+      } else if (typeof sibling.querySelectorAll === "function") {
+        for (const inner of sibling.querySelectorAll(RAW_PAYLOAD_SELECTOR)) {
+          if (!inner.closest?.("[data-t3-card-host]")) {
+            payloadNodes.push(inner);
+          }
+        }
+      }
+    }
+  }
+  if (payloadNodes.length === 0) return false;
+
+  for (const payload of payloadNodes) {
+    const pText = extractCleanNodeText(payload);
+    if (!pText.trim()) continue;
+    const pFiber = extractReactFiberMetadata(payload, root);
+    const pExplicitId = extractExplicitIdFromNodeAndAncestors(payload, root) ?? pFiber.id ?? null;
+    const pExplicitStatus = payload.getAttribute?.("data-decision")
+      ?? pFiber.status
+      ?? payload.getAttribute?.("data-status")
+      ?? null;
+    const pEventType = payload.getAttribute?.("data-event-type")
+      ?? payload.getAttribute?.("data-t3-system-event")
+      ?? (pFiber.isApproval ? "approval_request" : null);
+    const pDetected = detectTranscriptCard(pText, {
+      toolName: "",
+      explicitId: pExplicitId,
+      explicitStatus: pExplicitStatus,
+      eventType: pEventType,
+    });
+    if (pDetected) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -2035,6 +2119,7 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
       chatKey: nodeChatKey,
     });
     if (!detectedRaw) continue;
+    if (!detectedRaw.id && hasOnlyNonCardSiblingPayloads(node, root)) continue;
     if (typeof fiberMeta.title === "string" && fiberMeta.title.trim()) detectedRaw.title = truncateText(fiberMeta.title);
     const detected = resolveCardIdentityFromLiveState(detectedRaw, liveState);
 
@@ -2083,7 +2168,7 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
 
     const host = doc.createElement("div");
     if (typeof root.contains === "function") {
-      const sourceKey = computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventType, fiberMeta.title);
+      const sourceKey = computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventType, fiberMeta.title, explicitStatus);
       cardSources.set(host, {
         node,
         key: sourceKey,
@@ -2169,7 +2254,16 @@ export function startTranscriptCardObserver({
   const unsubLive = subscribeTranscriptCardsLiveState(runScan);
 
   const interactionEvents = ["pointerdown", "focusin", "click"];
-  const onInteraction = () => {
+  const onInteraction = (event) => {
+    const targetCard = typeof event?.target?.closest === "function"
+      ? event.target.closest("[data-t3-transcript-card]")
+      : null;
+    // Never detach/replace an active card button during pointerdown, focusin, or
+    // capture-phase click; doing so drops the first pointer click and keyboard focus.
+    // The card's own handleClick runs cardReconcilers.get(button)() synchronously.
+    if (targetCard && cardReconcilers.has(targetCard)) {
+      return;
+    }
     runScan();
   };
   const hasRootEvents = typeof root.addEventListener === "function";

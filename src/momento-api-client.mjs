@@ -3494,6 +3494,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
           return data;
         } catch (err) {
           if (!transport.aborted && isMomentoAuthError(err)) {
+            lastTasks.clear();
             inboxSnapshot = null;
           }
           throw err;
