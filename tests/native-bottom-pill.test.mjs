@@ -4795,3 +4795,123 @@ test("mo-ftoz84: collapsed pill and non-input tab perform zero attachment image 
     globalThis.URL.revokeObjectURL = origRevokeObjectURL;
   }
 });
+
+test("mo-ftoz84 R2: direct question transition retries failed URL and closes stale lightbox on shared image", async () => {
+  const origin = "https://momento.example";
+  const origCreateObjectURL = globalThis.URL.createObjectURL;
+  const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+  let seq = 0;
+  globalThis.URL.createObjectURL = () => `blob:mock-r2-${++seq}`;
+  globalThis.URL.revokeObjectURL = () => {};
+
+  try {
+    const sharedFailUrl = "/api/v1/projects/o/r/attachments/shared-fail";
+    const sharedOkUrl = "/api/v1/projects/o/r/attachments/shared-ok";
+    let failAttempts = 0;
+    let currentList = [];
+    let emitQuestions = () => {};
+
+    const q1 = {
+      id: "moq-r2-1",
+      title: "Question 1",
+      status: "open",
+      thread_key: "t3:r2",
+      prompts: [{
+        id: "p1",
+        prompt: "Pick one",
+        options: [
+          { id: "o1", label: "Opt 1", preview: { image_url: sharedFailUrl } },
+          { id: "o2", label: "Opt 2", preview: { image_url: sharedOkUrl, caption: "Q1 caption" } },
+        ],
+      }],
+    };
+    const q2 = {
+      id: "moq-r2-2",
+      title: "Question 2",
+      status: "open",
+      thread_key: "t3:r2",
+      prompts: [{
+        id: "p2",
+        prompt: "Pick two",
+        options: [
+          { id: "o3", label: "Opt 3", preview: { image_url: sharedFailUrl } },
+          { id: "o4", label: "Opt 4", preview: { image_url: sharedOkUrl, caption: "Q2 caption" } },
+        ],
+      }],
+    };
+    currentList = [q1];
+
+    const fakeClient = {
+      origin,
+      listQuestions: async () => currentList,
+      listIssues: async () => [],
+      fetchAttachmentBlob: async (url) => {
+        if (url === sharedFailUrl) {
+          failAttempts += 1;
+          return failAttempts === 1 ? null : { type: "image/png", size: 33 };
+        }
+        return { type: "image/png", size: 44 };
+      },
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      startLiveUpdates: ({ onRefresh }) => {
+        emitQuestions = (nextList) => {
+          currentList = nextList;
+          onRefresh?.();
+        };
+        return () => {};
+      },
+    };
+
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: origin,
+        apiClient: fakeClient,
+        widgetId: "native-pill-r2-shared-test",
+        context: { chatKey: "t3:r2", threadId: "t-r2", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+        initialQuestions: [q1],
+      });
+      host.flush();
+      return out;
+    };
+
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    assert.equal(failAttempts, 1, "first question should attempt failed URL once");
+
+    // Open lightbox on Q1's shared-ok image
+    const zoomBtn = findOne(tree, (n) => n.type === "button" && n.props?.className === "mo-preview-zoom-btn");
+    assert.ok(zoomBtn, "zoom button should exist for Q1 shared-ok image");
+    zoomBtn.props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-lightbox"] === "true"), "lightbox should open on Q1");
+
+    // Direct transition q1 -> q2 (NO empty queue in between!)
+    emitQuestions([q2]);
+    await new Promise((r) => setTimeout(r, 15));
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    tree = render();
+
+    assert.equal(failAttempts, 2, "failed URL must retry immediately on direct question transition");
+    assert.equal(
+      findOne(tree, (n) => n.props?.["data-t3-pill-lightbox"] === "true"),
+      null,
+      "lightbox must close on direct question transition even when Q2 shares the same image URL",
+    );
+    const imgs = findNodes(tree, (n) => n.type === "img" && n.props?.className === "ast-qopt-preview-img");
+    assert.equal(imgs.length, 2, "both Q2 option images should now render");
+
+    host.cleanup();
+  } finally {
+    globalThis.URL.createObjectURL = origCreateObjectURL;
+    globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});

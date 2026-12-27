@@ -2657,6 +2657,7 @@ export function NativeBottomPill({
   const fetchedImageAttemptedRef = useRef(new Set());
   const imageObjectUrlsRef = useRef(new Map());
   const imageAbortByUrlRef = useRef(new Map());
+  const lastImageContextKeyRef = useRef(null);
   const voiceTargetIdRef = useRef(null);
 
   const handleProjectIconError = useCallback((url) => {
@@ -3434,13 +3435,22 @@ export function NativeBottomPill({
   // Lazily resolve Bearer-authenticated Momento attachment images only when the pill is
   // expanded on the input tab, and only for the active question's context + active prompt.
   const activeQuestionForImages = (effectiveExpanded && effectiveTab === "input")
-    ? (expandedInputId
-      ? (regularQuestions.find((q) => q?.id === expandedInputId) ?? null)
-      : (regularQuestions.length === 1 ? regularQuestions[0] : null))
+    ? ((expandedInputId && regularQuestions.find((q) => q?.id === expandedInputId))
+      || (regularQuestions.length === 1 ? regularQuestions[0] : null))
     : null;
   useEffect(() => {
     const canFetchBlob = typeof client?.fetchAttachmentBlob === "function";
     if (!canFetchBlob) return undefined;
+
+    const qPrompts = Array.isArray(activeQuestionForImages?.prompts) ? activeQuestionForImages.prompts : EMPTY_LIST;
+    const rawStep = activeQuestionForImages ? (stepIndexByQuestionId[activeQuestionForImages.id] ?? 0) : 0;
+    const stepIndex = qPrompts.length > 0 ? Math.max(0, Math.min(qPrompts.length - 1, rawStep)) : 0;
+    const currentImageContextKey = activeQuestionForImages ? `${activeQuestionForImages.id}:${stepIndex}` : null;
+    const imageContextChanged = lastImageContextKeyRef.current !== currentImageContextKey;
+    if (imageContextChanged) {
+      lastImageContextKeyRef.current = currentImageContextKey;
+      setLightbox(null);
+    }
 
     const activeUrls = new Set();
     const collectFromUrl = (rawUrl) => {
@@ -3453,9 +3463,6 @@ export function NativeBottomPill({
           activeUrls.add(u);
         }
       }
-      const qPrompts = Array.isArray(activeQuestionForImages?.prompts) ? activeQuestionForImages.prompts : EMPTY_LIST;
-      const rawStep = stepIndexByQuestionId[activeQuestionForImages.id] ?? 0;
-      const stepIndex = qPrompts.length > 0 ? Math.max(0, Math.min(qPrompts.length - 1, rawStep)) : 0;
       const activePrompt = qPrompts[stepIndex] ?? null;
       if (activePrompt) {
         if (activePrompt?.prompt) {
@@ -3498,7 +3505,8 @@ export function NativeBottomPill({
     const removedUrls = [];
     const revokedObjUrls = new Set();
     for (const url of Array.from(fetchedImageAttemptedRef.current)) {
-      if (!activeUrls.has(url)) {
+      const isFailedReuseOnContextChange = imageContextChanged && !objectUrls.has(url) && !abortByUrl.has(url);
+      if (!activeUrls.has(url) || isFailedReuseOnContextChange) {
         const objUrl = objectUrls.get(url);
         if (objUrl) {
           try {
