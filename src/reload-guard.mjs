@@ -210,6 +210,12 @@ export const ACTIVE_VOICE_DOM_SELECTORS = Object.freeze([
 const COMPOSER_SCOPE_SELECTOR =
   '[data-testid*="composer"], [data-workspace-area="composer"], [data-lexical-editor="true"]';
 
+const CHAT_COMPOSER_DRAFT_SELECTOR =
+  '[data-testid*="composer"], [data-workspace-area="composer"], [data-lexical-editor="true"], [data-t3-split-chat], .t3-native-bottom-pill';
+
+const NON_COMPOSER_INPUT_SELECTOR =
+  '[data-slot="sidebar"], [data-app-sidebar], [data-sidebar], [role="search"], [data-t3-search-input]';
+
 const NON_TEXT_INPUT_TYPES = new Set([
   "hidden",
   "checkbox",
@@ -332,6 +338,38 @@ export function collectComposerEditors(documentImpl = globalThis.document ?? nul
     }
   }
   return editors;
+}
+
+export function isChatComposerElement(element) {
+  if (!element || isIgnoredInputElement(element)) return false;
+  if (typeof element.closest === "function" && element.closest(CHAT_COMPOSER_DRAFT_SELECTOR)) {
+    return true;
+  }
+  const tag = String(element.tagName ?? "").toUpperCase();
+  if (typeof element.closest === "function" && element.closest(NON_COMPOSER_INPUT_SELECTOR)) {
+    return false;
+  }
+  if (tag === "INPUT") {
+    const rawType = typeof element.type === "string" && element.type
+      ? element.type
+      : typeof element.getAttribute === "function"
+        ? element.getAttribute("type") ?? "text"
+        : "text";
+    if (String(rawType).toLowerCase() === "search") return false;
+    const ariaLabel = typeof element.getAttribute === "function" ? element.getAttribute("aria-label") ?? "" : "";
+    const placeholder = typeof element.getAttribute === "function" ? element.getAttribute("placeholder") ?? "" : "";
+    if (/search|filter/i.test(ariaLabel) || /search|filter/i.test(placeholder)) return false;
+  }
+  return element.getAttribute?.("role") === "textbox" ||
+    element.getAttribute?.("data-lexical-editor") === "true" ||
+    tag === "TEXTAREA";
+}
+
+export function hasUnsentChatComposerText(documentImpl = globalThis.document ?? null) {
+  for (const editor of collectComposerEditors(documentImpl)) {
+    if (isChatComposerElement(editor) && readEditorText(editor).length > 0) return true;
+  }
+  return false;
 }
 
 export function hasUnsentComposerText(documentImpl = globalThis.document ?? null) {
@@ -1154,7 +1192,14 @@ export function createReloadGuard({
       return "Voice input is active. Reload when ready.";
     }
     if (blockReason === "draft" || blockReason === "typing") {
-      return "Draft saved in composer. Reload when ready.";
+      const hasChatDraft = hasUnsentChatComposerText(documentImpl);
+      const active = documentImpl?.activeElement ?? null;
+      const typingInChatComposer =
+        blockReason === "typing" && active && isChatComposerElement(active);
+      if (hasChatDraft || typingInChatComposer) {
+        return "Draft saved in composer. Reload when ready.";
+      }
+      return "Finish what you're typing, then reload when ready.";
     }
     if (reloadReason === "new-version" || reloadReason === "desktop-reload-blocked") {
       return "A newer version is ready. Reload when convenient.";
@@ -1568,6 +1613,7 @@ export function createReloadGuard({
     triggerPendingReloadNow,
     dismissPendingReload,
     hasPendingReload: () => Boolean(pendingReload && !pendingReload.dismissed),
+    hasDismissedReason: (reason) => Boolean(reason && dismissedReasons.has(reason)),
     checkIdleNow: () => scheduleIdleCheck(),
     checkForNewVersion,
     startVersionPolling,

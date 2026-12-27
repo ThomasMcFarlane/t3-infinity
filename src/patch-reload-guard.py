@@ -15,6 +15,11 @@ ROUTER_IMPORTS = (
     ' from "./reload-guard.mjs";\n'
 )
 
+GUEST_IMPORTS = (
+    'import {guardedReload as trialGuardedReload}'
+    ' from "./reload-guard.mjs";\n'
+)
+
 # preload-helper-*.js:
 # function d(){return t()?(i.reloadScheduled=!0,!0):!1}
 # function f(){window.addEventListener(`vite:preloadError`,e=>{let t=e.payload;a>0&&typeof t==`object`&&t?setTimeout(()=>{(!o.has(t)||s.has(t))&&d()},0):d()&&e.preventDefault()})}
@@ -53,6 +58,13 @@ ROUTER_RELOAD_RE = re.compile(
     rf"if\(\3\)throw window\.location\.reload\(\),new Promise\(\(\)=>\{{}}\);"
 )
 
+# guest-*.js (hashchange auto-reload):
+# function Et(){let e=Dt;return window.addEventListener(`hashchange`,e),()=>window.removeEventListener(`hashchange`,e)}function Dt(){window.location.hash!==``&&window.location.reload()}
+GUEST_HASHCHANGE_RE = re.compile(
+    rf"function ({IDENT})\(\)\{{let ({IDENT})=({IDENT});return window\.addEventListener\(`hashchange`,\2\),\(\)=>window\.removeEventListener\(`hashchange`,\2\)\}}"
+    rf"function \3\(\)\{{window\.location\.hash!==``&&window\.location\.reload\(\)\}}"
+)
+
 
 def is_preload_helper_bundle(code: str) -> bool:
     """Identify the chunk containing the vite:preloadError auto-reload handler."""
@@ -62,6 +74,11 @@ def is_preload_helper_bundle(code: str) -> bool:
 def is_router_reload_bundle(code: str) -> bool:
     """Identify the main bundle containing the TanStack Router lazy-route reload."""
     return bool(ROUTER_RELOAD_RE.search(code))
+
+
+def is_guest_hashchange_bundle(code: str) -> bool:
+    """Identify the guest bundle containing the hashchange auto-reload listener."""
+    return bool(GUEST_HASHCHANGE_RE.search(code))
 
 
 def _match_once(pattern: re.Pattern[str], code: str, label: str) -> re.Match[str]:
@@ -90,14 +107,17 @@ def patch_preload_helper_reload(code: str) -> str:
     replacement = (
         f"function {trigger_fn}(trialPayload){{"
         f"const trialRes=trialGuardedReload(()=>({reload_once_fn}(void 0,void 0,trialPayload)?({state_var}.reloadScheduled=!0,!0):!1),{{reason:`vite:preloadError`,autoReload:!1}});"
-        f"return Boolean((trialRes.reloaded&&trialRes.result)||trialRes.deferred)}}"
+        f"return Boolean((trialRes.reloaded&&trialRes.result)||(trialRes.deferred&&!trialRes.dismissed))}}"
         f"function {install_fn}(){{"
         f"trialGetSharedReloadGuard();"
         f"window.addEventListener(`vite:preloadError`,{ev_var}=>{{"
         f"let {payload_var}={ev_var}.payload;"
-        f"{depth_var}>0&&typeof {payload_var}==`object`&&{payload_var}?"
-        f"setTimeout(()=>{{(!{ignored_set}.has({payload_var})||{forced_set}.has({payload_var}))&&{trigger_fn}({payload_var})}},0):"
-        f"{trigger_fn}({payload_var})&&{ev_var}.preventDefault()}})}}"
+        f"if({depth_var}>0&&typeof {payload_var}==`object`&&{payload_var}){{"
+        f"const trialState=trialGetSharedReloadGuard?.();"
+        f"const trialDismissed=Boolean(trialState?.hasDismissedReason?.(`vite:preloadError`));"
+        f"if(!trialDismissed){ev_var}.preventDefault();"
+        f"setTimeout(()=>{{(!{ignored_set}.has({payload_var})||{forced_set}.has({payload_var}))&&{trigger_fn}({payload_var})}},0)}}"
+        f"else{{{trigger_fn}({payload_var})&&{ev_var}.preventDefault()}}}})}}"
     )
     code = code[: match.start()] + replacement + code[match.end() :]
 
@@ -122,7 +142,20 @@ def patch_router_lazy_reload(code: str) -> str:
         f"{comp_var}=function({props_var}){{"
         f"if({should_reload_var}){{"
         f"const trialRes=trialGuardedReload(()=>{{window.location.reload();return!0}},{{reason:`tanstack-router-reload`,autoReload:!1}});"
-        f"if(trialRes.reloaded||trialRes.deferred)throw new Promise(()=>{{}});}}"
+        f"if(trialRes.reloaded||(trialRes.deferred&&!trialRes.dismissed))throw new Promise(()=>{{}});}}"
+    )
+    return code[: match.start()] + replacement + code[match.end() :]
+
+
+def patch_guest_hashchange_reload(code: str) -> str:
+    """Guard guest hashchange reload so changing the URL fragment never auto-reloads."""
+    match = _match_once(GUEST_HASHCHANGE_RE, code, "guest hashchange reload")
+    setup_fn, local_var, handler_fn = match.groups()
+    replacement = (
+        f"function {setup_fn}(){{let {local_var}={handler_fn};"
+        f"return window.addEventListener(`hashchange`,{local_var}),()=>window.removeEventListener(`hashchange`,{local_var})}}"
+        f"function {handler_fn}(){{"
+        f"window.location.hash!==``&&trialGuardedReload(()=>{{window.location.reload();return!0}},{{reason:`guest-hashchange`,autoReload:!1}})}}"
     )
     return code[: match.start()] + replacement + code[match.end() :]
 
@@ -141,4 +174,10 @@ def patch_reload_guard(patch, add_module):
         [patch_router_lazy_reload],
         prefix=ROUTER_IMPORTS,
         matcher=is_router_reload_bundle,
+    )
+    patch(
+        "guest-hashchange-reload-guard",
+        [patch_guest_hashchange_reload],
+        prefix=GUEST_IMPORTS,
+        matcher=is_guest_hashchange_bundle,
     )

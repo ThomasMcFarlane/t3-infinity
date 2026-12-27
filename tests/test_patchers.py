@@ -726,7 +726,7 @@ class PatcherTests(unittest.TestCase):
         )
         self.assertEqual(
             [p[0] for p in patches],
-            ["preload-helper-reload-guard", "router-reload-guard"],
+            ["preload-helper-reload-guard", "router-reload-guard", "guest-hashchange-reload-guard"],
         )
 
         preload_sample = (
@@ -760,40 +760,65 @@ class PatcherTests(unittest.TestCase):
         self.assertIn("trialGetSharedReloadGuard();", patched_preload)
         self.assertIn("trialGuardedReload(", patched_preload)
         self.assertIn("reason:`vite:preloadError`,autoReload:!1", patched_preload)
-        self.assertIn("return Boolean((trialRes.reloaded&&trialRes.result)||trialRes.deferred)", patched_preload)
+        self.assertIn("return Boolean((trialRes.reloaded&&trialRes.result)||(trialRes.deferred&&!trialRes.dismissed))", patched_preload)
         self.assertIn("return new Promise(()=>{})", patched_preload)
 
         patched_router = ns["ROUTER_IMPORTS"] + ns["patch_router_lazy_reload"](router_sample)
         self.assertIn("trialGuardedReload(", patched_router)
         self.assertIn("reason:`tanstack-router-reload`,autoReload:!1", patched_router)
 
+        guest_0117 = "function Et(){let e=Dt;return window.addEventListener(`hashchange`,e),()=>window.removeEventListener(`hashchange`,e)}function Dt(){window.location.hash!==``&&window.location.reload()}"
+        guest_0119 = "function Jt(){let e=Yt;return window.addEventListener(`hashchange`,e),()=>window.removeEventListener(`hashchange`,e)}function Yt(){window.location.hash!==``&&window.location.reload()}"
+        for guest_sample in (guest_0117, guest_0119):
+            self.assertTrue(ns["is_guest_hashchange_bundle"](guest_sample))
+            self.assertFalse(ns["is_preload_helper_bundle"](guest_sample))
+            self.assertFalse(ns["is_router_reload_bundle"](guest_sample))
+            patched_guest = ns["GUEST_IMPORTS"] + ns["patch_guest_hashchange_reload"](guest_sample)
+            self.assertIn("trialGuardedReload(", patched_guest)
+            self.assertIn("reason:`guest-hashchange`,autoReload:!1", patched_guest)
+            self.assertNotIn("window.location.hash!==``&&window.location.reload()", patched_guest)
+
         # Duplicate anchor must fail fast
         with self.assertRaises(ValueError):
             ns["patch_preload_helper_reload"](preload_sample + preload_sample)
         with self.assertRaises(ValueError):
             ns["patch_router_lazy_reload"](router_sample + router_sample)
+        with self.assertRaises(ValueError):
+            ns["patch_guest_hashchange_reload"](guest_0117 + guest_0117)
 
         # Patched outputs must be valid JS modules
         with tempfile.TemporaryDirectory() as tmp:
             for fname, content in (
                 ("preload-helper.mjs", patched_preload),
                 ("main-router.mjs", patched_router),
+                ("guest-0117.mjs", ns["GUEST_IMPORTS"] + ns["patch_guest_hashchange_reload"](guest_0117)),
+                ("guest-0119.mjs", ns["GUEST_IMPORTS"] + ns["patch_guest_hashchange_reload"](guest_0119)),
             ):
                 mjs = Path(tmp) / fname
                 mjs.write_text(content)
                 res = subprocess.run(["node", "--check", str(mjs)], capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, res.stderr)
 
-            # Behavioral regression test (mo-vavexl): when trialGuardedReload defers
-            # vite:preloadError, preventDefault() MUST be called and dispatch returns a
-            # pending promise instead of throwing into TanStack Router / error boundaries.
+            # Behavioral regression test (mo-vavexl):
+            # 1) When trialGuardedReload defers vite:preloadError, preventDefault() MUST be called
+            #    and dispatch returns a pending promise instead of throwing.
+            # 2) When dismissed (dismissed: true), dispatch MUST re-throw so error boundary /
+            #    Reload recovery UI renders (both initial startup and subsequent lazy route imports).
+            # 3) Concurrent imports (a > 0) MUST still call preventDefault() synchronously when not dismissed.
+            # 4) Guest hashchange listener MUST route through trialGuardedReload instead of calling
+            #    window.location.reload() directly.
             stub_guard = Path(tmp) / "reload-guard.mjs"
             stub_guard.write_text(
+                "globalThis.__dismissed = false;\n"
                 "export function guardedReload(_run, opts) {"
                 " globalThis.__calls.push(opts);"
+                " if (globalThis.__dismissed) return { reloaded: false, deferred: true, dismissed: true, blockReason: null, result: false };"
                 " return { reloaded: false, deferred: true, blockReason: null, result: false };"
                 "}\n"
-                "export function getSharedReloadGuard() { globalThis.__sharedInit = true; }\n"
+                "export function getSharedReloadGuard() {"
+                " globalThis.__sharedInit = true;"
+                " return { hasDismissedReason: (r) => Boolean(globalThis.__dismissed && r === 'vite:preloadError') };"
+                "}\n"
                 "export function allowChunkReload() { return true; }\n"
             )
             harness = Path(tmp) / "verify-preload.mjs"
@@ -823,9 +848,50 @@ class PatcherTests(unittest.TestCase):
                 + 'assert.equal(globalThis.__calls[0].autoReload, false);\n'
                 + 'assert.equal(lastEvent.defaultPrevented, true, "deferred vite:preloadError must call preventDefault()");\n'
                 + 'assert.ok(ret instanceof Promise, "prevented preload error must return a pending promise");\n'
+                + "// Concurrent import (a > 0): preventDefault MUST be called synchronously.\n"
+                + "a = 1;\n"
+                + 'const concurrentErr = new Error("concurrent settings chunk failed");\n'
+                + "const retConcurrent = p(concurrentErr);\n"
+                + 'assert.equal(lastEvent.defaultPrevented, true, "concurrent vite:preloadError must call preventDefault() synchronously");\n'
+                + 'assert.ok(retConcurrent instanceof Promise, "concurrent prevented preload error must return a pending promise");\n'
+                + "a = 0;\n"
+                + "// After dismissal, failed startup and subsequent Settings import must throw for recovery.\n"
+                + "globalThis.__dismissed = true;\n"
+                + 'assert.throws(() => p(new Error("startup failed after dismiss")), /startup failed after dismiss/);\n'
+                + 'assert.equal(lastEvent.defaultPrevented, false, "dismissed vite:preloadError must not swallow error");\n'
+                + 'a = 1;\n'
+                + 'assert.throws(() => p(new Error("settings failed after dismiss")), /settings failed after dismiss/);\n'
+                + 'assert.equal(lastEvent.defaultPrevented, false, "dismissed concurrent vite:preloadError must not swallow error");\n'
+                + "a = 0;\n"
             )
             run_res = subprocess.run(["node", str(harness)], capture_output=True, text=True)
             self.assertEqual(run_res.returncode, 0, run_res.stderr + run_res.stdout)
+
+            guest_harness = Path(tmp) / "verify-guest.mjs"
+            guest_body = ns["patch_guest_hashchange_reload"](guest_0117)
+            guest_harness.write_text(
+                'import assert from "node:assert/strict";\n'
+                'import { guardedReload as trialGuardedReload } from "./reload-guard.mjs";\n'
+                "globalThis.__calls = [];\n"
+                "globalThis.__dismissed = false;\n"
+                "const listeners = new Map();\n"
+                "let reloaded = 0;\n"
+                "globalThis.window = {\n"
+                '  location: { hash: "#token123", reload: () => { reloaded += 1; } },\n'
+                "  addEventListener: (type, fn) => { listeners.set(type, fn); },\n"
+                "  removeEventListener: (type) => { listeners.delete(type); },\n"
+                "};\n"
+                + guest_body
+                + "\nconst cleanup = Et();\n"
+                + "listeners.get('hashchange')();\n"
+                + "assert.equal(reloaded, 0, 'guest hashchange must never auto-reload');\n"
+                + "assert.equal(globalThis.__calls.length, 1);\n"
+                + "assert.equal(globalThis.__calls[0].reason, 'guest-hashchange');\n"
+                + "assert.equal(globalThis.__calls[0].autoReload, false);\n"
+                + "cleanup();\n"
+            )
+            guest_res = subprocess.run(["node", str(guest_harness)], capture_output=True, text=True)
+            self.assertEqual(guest_res.returncode, 0, guest_res.stderr + guest_res.stdout)
 
     def test_patch_transcript_rail_registers_modules_and_transforms_timeline(self):
         ns = runpy.run_path(str(SRC / "patch-transcript-rail.py"))

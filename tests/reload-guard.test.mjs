@@ -2172,3 +2172,37 @@ test("mo-vavexl: active update popup blocks second beforeunload within doubleUnl
   assert.equal(body.children.length, 0);
   guard.uninstall();
 });
+
+test("mo-vavexl: typing in sidebar Search does not claim draft is saved in composer", () => {
+  const { documentImpl, windowImpl, body } = makeFakeDom();
+  const sidebarSearch = makeFakeElement({
+    tagName: "INPUT",
+    value: "my search query",
+    attrs: {
+      type: "search",
+      placeholder: "Search threads...",
+    },
+    closest: (selector) => (selector.includes("sidebar") ? {} : null),
+  });
+  documentImpl.activeElement = sidebarSearch;
+  const baseQueryAll = documentImpl.querySelectorAll.bind(documentImpl);
+  documentImpl.querySelectorAll = (selector) => {
+    if (selector.includes("textarea") || selector.includes("input")) return [sidebarSearch];
+    return baseQueryAll(selector);
+  };
+
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+  });
+  guard.install();
+  documentImpl.dispatch("keydown", { target: sidebarSearch, key: "y" });
+  guard.requestReload(() => true, { reason: "new-version" });
+
+  assert.equal(body.children.length, 1);
+  const msg = body.children[0].children[0].children[1].textContent;
+  assert.equal(msg.includes("Draft saved in composer"), false, `unexpected misleading message: ${msg}`);
+  assert.equal(msg, "Finish what you're typing, then reload when ready.");
+  guard.uninstall();
+});
