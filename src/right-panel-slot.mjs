@@ -1019,6 +1019,7 @@ export function RightPanelSurfaceFrame({
     ? React.useState(0)
     : [0, () => {}];
   const directLoadCountRef = React.useRef(0);
+  const directReloadArmCleanupRef = React.useRef(null);
   const [directInFrameNavigated, setDirectInFrameNavigated] = typeof React.useState === "function"
     ? React.useState(false)
     : [false, () => {}];
@@ -1184,10 +1185,95 @@ export function RightPanelSurfaceFrame({
   }, [isDirectMode, activePanel?.id, resolvedPanel?.origin, chatKey, currentContext, voiceDockStore, pinnedStore]);
 
   React.useEffect(() => () => {
+    if (typeof directReloadArmCleanupRef.current === "function") {
+      directReloadArmCleanupRef.current();
+      directReloadArmCleanupRef.current = null;
+    }
     const win = iframeWindowRef.current ?? iframeRef.current?.contentWindow ?? null;
     iframeWindowRef.current = null;
     voiceDockStore?.clearTargetForIframe?.(win, { reason: "unmount" });
   }, [voiceDockStore]);
+
+  React.useEffect(() => () => {
+    if (typeof directReloadArmCleanupRef.current === "function") {
+      directReloadArmCleanupRef.current();
+      directReloadArmCleanupRef.current = null;
+    }
+  }, [isDirectMode, currentFrameKey]);
+
+  const reloadDirectFrame = typeof React.useCallback === "function"
+    ? React.useCallback(() => {
+      directLoadCountRef.current = 0;
+      setDirectInFrameNavigated(false);
+      setDirectNavCount((c) => c + 1);
+    }, [])
+    : () => {
+      directLoadCountRef.current = 0;
+      setDirectInFrameNavigated(false);
+      setDirectNavCount((c) => c + 1);
+    };
+
+  const armDirectReturnReload = typeof React.useCallback === "function"
+    ? React.useCallback(() => {
+      if (typeof directReloadArmCleanupRef.current === "function") {
+        directReloadArmCleanupRef.current();
+        directReloadArmCleanupRef.current = null;
+      }
+      const win = globalThis.window;
+      if (!win || typeof win.addEventListener !== "function" || typeof win.removeEventListener !== "function") {
+        return;
+      }
+      const doc = globalThis.document ?? null;
+      const armedAt = Date.now();
+      let leftTab = false;
+      let fired = false;
+
+      const disarm = () => {
+        win.removeEventListener("blur", onBlur);
+        win.removeEventListener("focus", onReturn);
+        if (doc && typeof doc.removeEventListener === "function") {
+          doc.removeEventListener("visibilitychange", onVisibilityChange);
+        }
+        if (directReloadArmCleanupRef.current === disarm) {
+          directReloadArmCleanupRef.current = null;
+        }
+      };
+
+      const onBlur = () => {
+        leftTab = true;
+      };
+
+      const triggerOnce = () => {
+        if (fired) return;
+        const elapsed = Date.now() - armedAt;
+        if (!leftTab && elapsed < 400) return;
+        fired = true;
+        disarm();
+        reloadDirectFrame();
+      };
+
+      const onReturn = () => {
+        triggerOnce();
+      };
+
+      const onVisibilityChange = () => {
+        if (doc?.visibilityState === "hidden") {
+          leftTab = true;
+          return;
+        }
+        if (doc?.visibilityState === "visible") {
+          triggerOnce();
+        }
+      };
+
+      directReloadArmCleanupRef.current = disarm;
+      win.addEventListener("blur", onBlur);
+      win.addEventListener("focus", onReturn);
+      if (doc && typeof doc.addEventListener === "function") {
+        doc.addEventListener("visibilitychange", onVisibilityChange);
+      }
+    }, [reloadDirectFrame])
+    : () => {};
 
   if (!activePanel || !resolvedPanel) {
     const emptyText = panelsLoaded
@@ -1206,7 +1292,9 @@ export function RightPanelSurfaceFrame({
     className: "t3-right-panel-frame",
     src: resolvedPanel.url,
     title: activePanel.title,
-    sandbox: "allow-scripts allow-same-origin allow-forms allow-popups",
+    sandbox: isDirectMode
+      ? "allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
+      : "allow-scripts allow-same-origin allow-forms allow-popups",
     allow: "fullscreen",
     allowFullScreen: true,
     style: {
@@ -1295,15 +1383,29 @@ export function RightPanelSurfaceFrame({
               title: directInFrameNavigated ? `Originally opened: ${resolvedPanel.url}` : resolvedPanel.url,
               children: barPathText,
             }),
+            jsx("button", {
+              key: "reload",
+              type: "button",
+              className: "t3-right-panel-direct-btn",
+              title: `Reload ${activePanel.title}`,
+              "aria-label": `Reload ${activePanel.title}`,
+              onClick: reloadDirectFrame,
+              children: "Reload",
+            }),
             jsx("a", {
               key: "open",
               className: "t3-right-panel-direct-btn t3-right-panel-direct-link",
               href: resolvedPanel.url,
               target: "_blank",
               rel: "noopener noreferrer",
-              title: directInFrameNavigated ? "Open initial link in new tab" : "Open in new tab",
-              "aria-label": directInFrameNavigated ? "Open initial link in new tab" : "Open in new tab",
-              children: "Open",
+              title: directInFrameNavigated
+                ? "Open initial link in new tab (or sign in, then return to reload)"
+                : "Open in new tab (or sign in, then return to reload)",
+              "aria-label": directInFrameNavigated
+                ? "Open initial link in new tab (or sign in, then return to reload)"
+                : "Open in new tab (or sign in, then return to reload)",
+              onClick: armDirectReturnReload,
+              children: "Sign in / Open",
             }),
           ],
         }),
