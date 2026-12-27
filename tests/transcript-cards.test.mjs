@@ -2630,3 +2630,106 @@ test("mo-v9mt61 R7 #1 & #2: genuine structured tool results preserve IDs and ter
   assert.equal(ansCard.getAttribute("data-t3-card-status"), "Answered");
   assert.equal(ansCard.getAttribute("data-t3-card-openable"), "false");
 });
+
+test("mo-v9mt61 R8: result ID beats earlier input ID, 5-block MCP results preserve ID/status, and pending wrappers never mask nested answered/expired status", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 1. Earlier ID in input/args must NOT beat the live request ID returned in result/output
+  const r1 = doc.createElement("div");
+  r1.setAttribute("data-timeline-row-id", "row-r8-input-vs-result");
+  const b1 = doc.createElement("button");
+  b1.setAttribute("aria-expanded", "false");
+  b1.textContent = "momento__request_approval · Deploy release";
+  b1.__reactProps$test = {
+    toolCall: {
+      name: "momento__request_approval",
+      status: "completed",
+      input: { parent_request_id: "apr-old001", note: "retrying apr-old001" },
+      output: JSON.stringify({ approval_id: "apr-live999", status: "open" }),
+    },
+  };
+  r1.appendChild(b1);
+  root.appendChild(r1);
+
+  // 2. Five-block MCP content array preserves answered question ID and terminal status
+  const r2 = doc.createElement("div");
+  r2.setAttribute("data-timeline-row-id", "row-r8-five-block");
+  const b2 = doc.createElement("button");
+  b2.setAttribute("aria-expanded", "false");
+  b2.textContent = "momento__ask_user_question · Pick colour";
+  b2.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      status: "completed",
+      result: {
+        content: [
+          { type: "text", text: "Block 1" },
+          { type: "text", text: "Block 2" },
+          { type: "text", text: "Block 3" },
+          { type: "text", text: "Block 4" },
+          { type: "text", text: JSON.stringify({ question_id: "moq-five05", status: "answered" }) },
+        ],
+      },
+    },
+  };
+  r2.appendChild(b2);
+  root.appendChild(r2);
+
+  // 3. Serialised pending wrapper around nested answered/expired status resolves to terminal status
+  const r3 = doc.createElement("div");
+  r3.setAttribute("data-timeline-row-id", "row-r8-pending-answered");
+  const b3 = doc.createElement("button");
+  b3.setAttribute("aria-expanded", "false");
+  b3.textContent = "momento__ask_user_question · Confirm region";
+  b3.__reactProps$test = {
+    item: {
+      toolName: "momento__ask_user_question",
+      output: JSON.stringify({
+        status: "pending",
+        result: { question_id: "moq-wrap01", status: "answered" },
+      }),
+    },
+  };
+  r3.appendChild(b3);
+  root.appendChild(r3);
+
+  const r4 = doc.createElement("div");
+  r4.setAttribute("data-timeline-row-id", "row-r8-pending-expired");
+  const b4 = doc.createElement("button");
+  b4.setAttribute("aria-expanded", "false");
+  b4.textContent = "secret_request · PROD_KEY";
+  b4.__reactProps$test = {
+    item: {
+      toolName: "secret_request",
+      output: JSON.stringify({
+        status: "pending",
+        approval: { approval_id: "apr-wrap02", status: "expired" },
+      }),
+    },
+  };
+  r4.appendChild(b4);
+  root.appendChild(r4);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r8" });
+  assert.equal(count, 4);
+
+  const c1 = r1.querySelector("[data-t3-transcript-card]");
+  assert.equal(c1.getAttribute("data-t3-card-id"), "apr-live999");
+  assert.equal(c1.getAttribute("data-t3-card-openable"), "true");
+
+  const c2 = r2.querySelector("[data-t3-transcript-card]");
+  assert.equal(c2.getAttribute("data-t3-card-id"), "moq-five05");
+  assert.equal(c2.getAttribute("data-t3-card-status"), "Answered");
+  assert.equal(c2.getAttribute("data-t3-card-openable"), "false");
+
+  const c3 = r3.querySelector("[data-t3-transcript-card]");
+  assert.equal(c3.getAttribute("data-t3-card-id"), "moq-wrap01");
+  assert.equal(c3.getAttribute("data-t3-card-status"), "Answered");
+  assert.equal(c3.getAttribute("data-t3-card-openable"), "false");
+
+  const c4 = r4.querySelector("[data-t3-transcript-card]");
+  assert.equal(c4.getAttribute("data-t3-card-id"), "apr-wrap02");
+  assert.equal(c4.getAttribute("data-t3-card-status"), "Expired");
+  assert.equal(c4.getAttribute("data-t3-card-openable"), "false");
+});
