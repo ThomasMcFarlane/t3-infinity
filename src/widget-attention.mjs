@@ -346,6 +346,7 @@ function resolveTarget(rawTarget, { defaultChatKey = null, resolveThreadId = nul
       chatKey: `${parsed.environmentId}:${parsed.threadId}`,
       environmentId: parsed.environmentId,
       threadId: parsed.threadId,
+      sourceThreadKey: null,
       project,
     };
   }
@@ -362,6 +363,7 @@ function resolveTarget(rawTarget, { defaultChatKey = null, resolveThreadId = nul
               environmentId: parsedResolved.environmentId,
               threadId: parsedResolved.threadId,
               rawThreadId: parsedResolved.threadId !== parsed.threadId ? parsed.threadId : null,
+              sourceThreadKey: parsed.threadId,
               project,
             };
           }
@@ -377,6 +379,7 @@ function resolveTarget(rawTarget, { defaultChatKey = null, resolveThreadId = nul
               environmentId: parsedResolved.environmentId,
               threadId: parsedResolved.threadId,
               rawThreadId: parsedResolved.threadId !== parsed.threadId ? parsed.threadId : null,
+              sourceThreadKey: parsed.threadId,
               project,
             };
           }
@@ -388,6 +391,7 @@ function resolveTarget(rawTarget, { defaultChatKey = null, resolveThreadId = nul
       environmentId: null,
       threadId: parsed.threadId,
       rawThreadId: null,
+      sourceThreadKey: parsed.threadId,
       project,
     };
   }
@@ -641,6 +645,7 @@ export function createWidgetAttentionStore({
           environmentId: entry.environmentId,
           threadId: entry.threadId,
           ...(entry.rawThreadId ? { rawThreadId: entry.rawThreadId } : {}),
+          ...(entry.sourceThreadKey ? { sourceThreadKey: entry.sourceThreadKey } : {}),
           ...(entry.project ? { project: entry.project } : {}),
           ...(entry.expiresAt ? { expiresAt: entry.expiresAt } : {}),
           ...(Array.isArray(entry.members) && entry.members.length > 0 ? { members: entry.members } : {}),
@@ -696,6 +701,9 @@ export function createWidgetAttentionStore({
       const persistedAlias = typeof item.rawThreadId === "string" && item.rawThreadId.trim()
         ? item.rawThreadId.trim()
         : null;
+      const persistedSourceThreadKey = typeof item.sourceThreadKey === "string" && item.sourceThreadKey.trim()
+        ? item.sourceThreadKey.trim()
+        : null;
       const itemMeta = extractAttentionItemMeta(item);
       const storedState = normalizeStoredAttentionState(item.state);
       const rawEntry = Object.freeze({
@@ -704,6 +712,7 @@ export function createWidgetAttentionStore({
         environmentId: target.environmentId,
         threadId: target.threadId,
         rawThreadId: target.rawThreadId ?? persistedAlias ?? null,
+        sourceThreadKey: target.sourceThreadKey ?? persistedSourceThreadKey ?? null,
         project: target.project ?? null,
         expiresAt,
         members: normaliseAttentionMembers(item.members),
@@ -735,6 +744,7 @@ export function createWidgetAttentionStore({
       && a.environmentId === b.environmentId
       && a.threadId === b.threadId
       && (a.rawThreadId ?? null) === (b.rawThreadId ?? null)
+      && (a.sourceThreadKey ?? null) === (b.sourceThreadKey ?? null)
       && (a.project ?? null) === (b.project ?? null)
       && (a.expiresAt ?? null) === (b.expiresAt ?? null)
       && membersEqual(a.members, b.members)
@@ -815,6 +825,7 @@ export function createWidgetAttentionStore({
 
     const prev = sourceMap.get(tKey);
     const rawThreadId = item.rawThreadId ?? prev?.rawThreadId ?? null;
+    const sourceThreadKey = item.sourceThreadKey ?? prev?.sourceThreadKey ?? null;
     const project = item.project ?? prev?.project ?? null;
     const incomingKind = item.itemKind ?? (item.approvalId ? "approval" : item.questionId ? "question" : null);
     const prevKind = prev?.itemKind ?? (prev?.approvalId ? "approval" : prev?.questionId ? "question" : null);
@@ -843,6 +854,7 @@ export function createWidgetAttentionStore({
       environmentId: item.environmentId,
       threadId: item.threadId,
       rawThreadId,
+      sourceThreadKey,
       project,
       expiresAt: itemExpiresAt,
       members: itemMembers,
@@ -853,7 +865,7 @@ export function createWidgetAttentionStore({
       state: storedState,
       count: item.count,
       label: item.label,
-      updatedAt: prev && entriesEqual(prev, { ...item, state: storedState, rawThreadId, project, expiresAt: itemExpiresAt, members: itemMembers, questionId, approvalId, itemId, itemKind, sourceId }) ? prev.updatedAt : now(),
+      updatedAt: prev && entriesEqual(prev, { ...item, state: storedState, rawThreadId, sourceThreadKey, project, expiresAt: itemExpiresAt, members: itemMembers, questionId, approvalId, itemId, itemKind, sourceId }) ? prev.updatedAt : now(),
     });
     const next = deriveEntryFromMembers(rawNext, now());
     if (!next) {
@@ -896,6 +908,7 @@ export function createWidgetAttentionStore({
         const prev = prevMap.get(tKey);
         const existingInBatch = nextMap.get(tKey);
         const rawThreadId = item.rawThreadId ?? existingInBatch?.rawThreadId ?? prev?.rawThreadId ?? null;
+        const sourceThreadKey = item.sourceThreadKey ?? existingInBatch?.sourceThreadKey ?? null;
         const project = item.project ?? existingInBatch?.project ?? null;
         const isProjectOnly = !item.chatKey && !item.threadId;
         const itemState = normalizeStoredAttentionState(item.state);
@@ -946,6 +959,7 @@ export function createWidgetAttentionStore({
           environmentId: item.environmentId,
           threadId: item.threadId,
           rawThreadId,
+          sourceThreadKey,
           project,
           expiresAt: mergedExpiresAt,
           members: mergedMembers,
@@ -956,7 +970,7 @@ export function createWidgetAttentionStore({
           state: mergedState,
           count,
           label,
-          updatedAt: prev && entriesEqual(prev, { ...item, state: mergedState, count, label, rawThreadId, project, expiresAt: mergedExpiresAt, members: mergedMembers, questionId, approvalId, itemId, itemKind, sourceId }) ? prev.updatedAt : now(),
+          updatedAt: prev && entriesEqual(prev, { ...item, state: mergedState, count, label, rawThreadId, sourceThreadKey, project, expiresAt: mergedExpiresAt, members: mergedMembers, questionId, approvalId, itemId, itemKind, sourceId }) ? prev.updatedAt : now(),
         });
         const candidate = deriveEntryFromMembers(rawCandidate, now());
         if (!candidate) continue;

@@ -4072,3 +4072,232 @@ test("mo-8dwwz6 R9: empty bare thread query never evicts still-open env-scoped p
 
   host.cleanup();
 });
+
+test("mo-8dwwz6 R10 #1: bare-thread projectless approval resolved to env-scoped chatKey clears BOTH pill and sidebar on empty bare query + truncated scoped query", async () => {
+  const host = makeStatefulReact();
+  const attentionStore = createWidgetAttentionStore({
+    storage: null,
+    resolveThreadId: (id) => (id === "parent-r10-1" ? "hq0:parent-r10-1" : null),
+  });
+  const bareApproval = {
+    id: "q-r10-bare-empty",
+    title: "Bare projectless approval",
+    status: "open",
+    type: "approval",
+    kind: "approval",
+    approval: {
+      action: "deploy",
+      title: "Bare projectless approval",
+    },
+    project: null,
+    thread_key: "parent-r10-1",
+    prompts: [{ id: "decision", label: "Decision", options: [{ value: "approve", label: "Approve" }] }],
+  };
+
+  attentionStore.applyMessage("momento-dock", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        threadId: "parent-r10-1",
+        project: null,
+        state: "needs_approval",
+        count: 1,
+        label: "Bare projectless approval",
+      },
+    ],
+  });
+  assert.equal(attentionStore.getSnapshot().length, 1, "sidebar starts with bare-originated approval");
+  assert.equal(attentionStore.getSnapshot()[0].chatKey, "hq0:parent-r10-1", "sidebar resolved bare threadId to scoped chatKey");
+  assert.equal(attentionStore.getSnapshot()[0].sourceThreadKey, "parent-r10-1", "sidebar preserved original bare sourceThreadKey");
+
+  let refreshCb = null;
+  const fakeClient = {
+    async listIssues() { return []; },
+    async listQuestionsForThread({ threadId }) {
+      // Bare query ("parent-r10-1") completed empty; scoped ("hq0:parent-r10-1") and global truncated.
+      const merged = [];
+      Object.defineProperty(merged, "__fetchMeta", {
+        value: Object.freeze({
+          complete: false,
+          globalComplete: false,
+          directComplete: false,
+          truncated: true,
+          completedProjects: new Set(),
+          completedThreadKeys: new Set([threadId]),
+          failedCount: 0,
+        }),
+        enumerable: false,
+        configurable: true,
+      });
+      return merged;
+    },
+    startLiveUpdates({ onRefresh }) {
+      refreshCb = onRefresh;
+      return () => {};
+    },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      attentionStore,
+      context: {
+        chatKey: "hq0:parent-r10-1",
+        threadId: "parent-r10-1",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [bareApproval],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const t0 = render();
+  assert.ok(
+    findOne(t0, (n) => n.props?.["aria-label"] === "1 needs approval"),
+    "pill starts with bare-thread projectless approval",
+  );
+
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 40));
+  const t1 = render();
+  assert.equal(
+    findOne(t1, (n) => String(n.props?.["aria-label"] ?? "").includes("approval")),
+    null,
+    "pill must clear bare-thread projectless approval when bare query completed empty",
+  );
+  assert.equal(
+    attentionStore.getSnapshot().length,
+    0,
+    "sidebar must also clear bare-thread projectless approval when bare query completed empty",
+  );
+
+  host.cleanup();
+});
+
+test("mo-8dwwz6 R10 #2: bare-thread projectless approval resolved to env-scoped chatKey retains BOTH pill and sidebar on truncated bare query + empty scoped query", async () => {
+  const host = makeStatefulReact();
+  const attentionStore = createWidgetAttentionStore({
+    storage: null,
+    resolveThreadId: (id) => (id === "parent-r10-2" ? "hq0:parent-r10-2" : null),
+  });
+  const bareApproval = {
+    id: "q-r10-bare-truncated",
+    title: "Bare projectless approval still open",
+    status: "open",
+    type: "approval",
+    kind: "approval",
+    approval: {
+      action: "deploy",
+      title: "Bare projectless approval still open",
+    },
+    project: null,
+    thread_key: "parent-r10-2",
+    prompts: [{ id: "decision", label: "Decision", options: [{ value: "approve", label: "Approve" }] }],
+  };
+
+  attentionStore.applyMessage("momento-dock", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        threadId: "parent-r10-2",
+        project: null,
+        state: "needs_approval",
+        count: 1,
+        label: "Bare projectless approval still open",
+      },
+    ],
+  });
+  assert.equal(attentionStore.getSnapshot().length, 1, "sidebar starts with bare-originated approval");
+  assert.equal(attentionStore.getSnapshot()[0].chatKey, "hq0:parent-r10-2", "sidebar resolved bare threadId to scoped chatKey");
+  assert.equal(attentionStore.getSnapshot()[0].sourceThreadKey, "parent-r10-2", "sidebar preserved original bare sourceThreadKey");
+
+  let refreshCb = null;
+  const fakeClient = {
+    async listIssues() { return []; },
+    async listQuestionsForThread({ chatKey }) {
+      // Scoped query ("hq0:parent-r10-2") completed empty; bare ("parent-r10-2") and global truncated.
+      const merged = [];
+      Object.defineProperty(merged, "__fetchMeta", {
+        value: Object.freeze({
+          complete: false,
+          globalComplete: false,
+          directComplete: false,
+          truncated: true,
+          completedProjects: new Set(),
+          completedThreadKeys: new Set([chatKey]),
+          failedCount: 0,
+        }),
+        enumerable: false,
+        configurable: true,
+      });
+      return merged;
+    },
+    startLiveUpdates({ onRefresh }) {
+      refreshCb = onRefresh;
+      return () => {};
+    },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      attentionStore,
+      context: {
+        chatKey: "hq0:parent-r10-2",
+        threadId: "parent-r10-2",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [bareApproval],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const t0 = render();
+  assert.ok(
+    findOne(t0, (n) => n.props?.["aria-label"] === "1 needs approval"),
+    "pill starts with bare-thread projectless approval",
+  );
+
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 40));
+  const t1 = render();
+  assert.ok(
+    findOne(t1, (n) => n.props?.["aria-label"] === "1 needs approval"),
+    "pill must retain bare-thread projectless approval when bare query is truncated even if scoped query is empty",
+  );
+  assert.equal(
+    attentionStore.getSnapshot().length,
+    1,
+    "sidebar must also retain bare-thread projectless approval when bare query is truncated even if scoped query is empty",
+  );
+
+  host.cleanup();
+});

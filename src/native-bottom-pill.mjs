@@ -6450,19 +6450,27 @@ export function NativeBottomPill({
             if (rt.threadId && (entry.threadId === rt.threadId || entry.rawThreadId === rt.threadId)) return true;
             return false;
           });
+          const entrySourceThreadKey = typeof entry.sourceThreadKey === "string" && entry.sourceThreadKey.trim()
+            ? entry.sourceThreadKey.trim()
+            : null;
+          const isBareSourceThreadKey = Boolean(
+            entrySourceThreadKey && !parseScopedThreadId(entrySourceThreadKey)?.envId,
+          );
           const isDirectlyQueriedCompleted = Boolean(
             completedDirectKeys.size > 0
             && (
-              entryEnvClean
-                ? (
-                  (entry.chatKey && parseScopedThreadId(entry.chatKey)?.envId && completedDirectKeys.has(entry.chatKey))
-                  || (entry.threadId && completedDirectKeys.has(`${entryEnvClean}:${entry.threadId}`))
-                  || (entry.rawThreadId && completedDirectKeys.has(`${entryEnvClean}:${entry.rawThreadId}`))
-                )
-                : (
-                  (entry.threadId && completedDirectKeys.has(entry.threadId))
-                  || (entry.rawThreadId && completedDirectKeys.has(entry.rawThreadId))
-                )
+              isBareSourceThreadKey
+                ? completedDirectKeys.has(entrySourceThreadKey)
+                : entryEnvClean
+                  ? (
+                    (entry.chatKey && parseScopedThreadId(entry.chatKey)?.envId && completedDirectKeys.has(entry.chatKey))
+                    || (entry.threadId && completedDirectKeys.has(`${entryEnvClean}:${entry.threadId}`))
+                    || (entry.rawThreadId && completedDirectKeys.has(`${entryEnvClean}:${entry.rawThreadId}`))
+                  )
+                  : (
+                    (entry.threadId && completedDirectKeys.has(entry.threadId))
+                    || (entry.rawThreadId && completedDirectKeys.has(entry.rawThreadId))
+                  )
             ),
           );
           if (!isDirectChat && !isRoutedProject && !isRoutedTarget) continue;
