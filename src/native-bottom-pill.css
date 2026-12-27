@@ -2278,7 +2278,7 @@
 }
 
 .t3-native-bottom-pill .ast-tabs {
-  width: min(100%, 420px);
+  width: 100%;
   max-width: 100%;
   min-width: 0;
   display: flex;
@@ -2287,11 +2287,73 @@
   gap: 4px;
   padding: 4px 5px;
   min-height: 36px;
-  overflow: hidden;
+  overflow-x: clip;
+  overflow-y: hidden;
+}
+
+.t3-native-bottom-pill[data-voice-dock-active="true"] .ast-shell:not(.is-closed) {
+  width: min(100%, 720px);
 }
 
 .t3-native-bottom-pill[data-voice-dock-active="true"] .ast-tabs {
-  width: min(100%, 520px);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: clip;
+  justify-content: space-between;
+}
+
+.t3-native-bottom-pill[data-voice-dock-active="true"] .ast-shell.is-closed .ast-tabs {
+  width: auto;
+  max-width: 100%;
+  justify-content: center;
+}
+
+.t3-native-bottom-pill[data-voice-dock-active="true"] .t3-np-voice-dock {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: clip;
+}
+
+.t3-native-bottom-pill[data-voice-dock-active="true"] .t3-np-voice-dock > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+@media (max-width: 640px) {
+  .t3-native-bottom-pill[data-voice-dock-active="true"] .ast-tabs {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    justify-content: center;
+    overflow-x: clip;
+    overflow-y: visible;
+  }
+
+  .t3-native-bottom-pill[data-voice-dock-active="true"] .ast-shell.is-closed .ast-tabs {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .t3-native-bottom-pill[data-voice-dock-active="true"] .t3-np-voice-dock {
+    order: -1;
+    flex: 1 0 100%;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    justify-content: center;
+    overflow-x: clip;
+  }
+
+  .t3-native-bottom-pill[data-voice-dock-active="true"] .ast-tab-group.is-own {
+    flex: 1 1 0;
+    min-width: 72px;
+    max-width: 100%;
+  }
+
+  .t3-native-bottom-pill[data-voice-dock-active="true"] .ast-chev {
+    flex: 0 0 auto;
+  }
 }
 
 .t3-native-bottom-pill .ast-shell.is-closed .ast-tabs {
@@ -2503,8 +2565,24 @@
   animation: none;
 }
 
-.t3-native-bottom-pill .ast-tab.is-own.is-fleet-static {
+.t3-native-bottom-pill .ast-tab-group.is-own.is-fleet-static,
+.t3-native-bottom-pill .ast-shell:not(.is-closed) .ast-tab-group.is-own.is-fleet-static {
+  flex: 0 0 auto;
+}
+
+.t3-native-bottom-pill .ast-tab.is-own.is-fleet-static,
+.t3-native-bottom-pill .ast-shell:not(.is-closed) .ast-tab.is-own.is-fleet-static {
+  flex: 0 0 auto;
+  padding: 0 4px;
   color: var(--ast-muted);
+}
+
+.t3-native-bottom-pill .ast-tab.is-own:not(.is-fleet-static) {
+  max-width: 240px;
+}
+
+.t3-native-bottom-pill .ast-shell:not(.is-closed) .ast-tab.is-own:not(.is-fleet-static) {
+  max-width: none;
 }
 
 .t3-native-bottom-pill .ast-tab.is-own.is-fleet-static b {
@@ -2568,8 +2646,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   min-width: 0;
+  max-width: 100%;
   height: 28px;
   border-radius: 999px;
   padding: 0 2px;
@@ -2579,6 +2658,13 @@
   box-shadow: none;
   overflow: visible;
   transition: background-color 0.12s ease;
+}
+
+.t3-native-bottom-pill .t3-np-voice-dock [data-chat-composer-dictation-pill="true"],
+.t3-native-bottom-pill .t3-np-voice-dock [data-t3-voice-status-docked="true"],
+.t3-native-bottom-pill .t3-np-voice-dock [data-slot="voice-input-pill"] {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .t3-native-bottom-pill .t3-np-voice-dock [data-chat-composer-dictation-pill="true"] > div,

@@ -36,6 +36,7 @@ import {
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
   isOpaqueThreadId,
+  parseScopedThreadId,
   partitionScopedIssues,
   publishHostQuestionSync,
   resolveAgentDisplayLabel,
@@ -1202,8 +1203,155 @@ function renderModelIcon(jsx, { model, provider, size = 12, className = "" } = {
   }, key);
 }
 
-function renderRunIcon(jsx, className = "c-green", key = "run-ico") {
-  return jsx("svg", {
+const ACTIVITY_ICON_RULES = [
+  {
+    kind: "subagent",
+    pattern: /\b(subagent|sub-agent|delegate|delegate_task|delegating|spawn_agent|invoke_subagent|define_subagent|manage_subagents|worker|orchestrat|handoff)\b/i,
+  },
+  {
+    kind: "web",
+    pattern: /\b(web|browser|browse|fetch|search_web|web_search|webfetch|web_fetch|websearch|http|curl|navigate|screenshot|playwright|preview_[a-z0-9_]*)\b/i,
+  },
+  {
+    kind: "terminal",
+    pattern: /\b(bash|shell|terminal|command|cmd|exec|exec_command|run_command|run_shell_command|shell_command|run\b|build|compile|install|deploy|git\b|npm\b|cargo\b|docker\b|kubectl\b|ssh\b)\b/i,
+  },
+  {
+    kind: "review",
+    pattern: /\b(review|audit|pr\b|pull request|diff|lint|verify|inspect|check-ci|ci\b|test|tests|testing|unittest|jest|vitest|pytest)\b/i,
+  },
+  {
+    kind: "edit",
+    pattern: /\b(edit|write|patch|create|update|modify|refactor|replace|apply_patch|edit_file|write_file|delete|remove|rename|commit|push|merge)\b/i,
+  },
+  {
+    kind: "read",
+    pattern: /\b(read|grep|glob|find|search|tool_search|lookup|list|explore|scan|view|open|read_file|list_dir|rg\b|ls\b)\b/i,
+  },
+];
+
+export function resolveActivityIconKind(taskOrMeta) {
+  if (!taskOrMeta) return "idle";
+  const raw = typeof taskOrMeta === "string"
+    ? { title: taskOrMeta }
+    : (typeof taskOrMeta === "object" ? taskOrMeta : null);
+  if (!raw) return "idle";
+  // Strictly prioritize live tool/activity metadata over static issue-title text.
+  const liveCandidates = [
+    raw.activityKind,
+    raw.activity_kind,
+    raw.toolName,
+    raw.tool_name,
+    raw.tool,
+    raw.command,
+    raw.cmd,
+    raw.currentActivity,
+    raw.current_activity,
+    raw.activity,
+    raw.statusDetail,
+    raw.status_detail,
+    raw.activityLabel,
+    raw.activity_label,
+    raw.action,
+    raw.category,
+    raw.kind,
+    raw.phase,
+  ];
+  for (const cand of liveCandidates) {
+    if (typeof cand !== "string") continue;
+    const trimmed = cand.trim();
+    if (!trimmed) continue;
+    for (const rule of ACTIVITY_ICON_RULES) {
+      if (rule.pattern.test(trimmed)) return rule.kind;
+    }
+  }
+  const fallbackCandidates = [
+    raw.title,
+    raw.label,
+    raw.summary,
+  ];
+  for (const cand of fallbackCandidates) {
+    if (typeof cand !== "string") continue;
+    const trimmed = cand.trim();
+    if (!trimmed) continue;
+    for (const rule of ACTIVITY_ICON_RULES) {
+      if (rule.pattern.test(trimmed)) return rule.kind;
+    }
+  }
+  return "idle";
+}
+
+function extractCurrentThreadActivityFromContext(context) {
+  if (!context || typeof context !== "object") return null;
+  const nested = context.currentActivity
+    ?? context.current_activity
+    ?? context.threadActivity
+    ?? context.liveActivity
+    ?? context.activeActivity
+    ?? null;
+  const nestedObj = nested && typeof nested === "object" ? nested : null;
+  const nestedStr = typeof nested === "string" && nested.trim() ? nested.trim() : null;
+  const pick = (...vals) => {
+    for (const v of vals) {
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return null;
+  };
+  const meta = {
+    activityKind: pick(nestedObj?.activityKind, nestedObj?.activity_kind, context.activityKind, context.activity_kind),
+    toolName: pick(nestedObj?.toolName, nestedObj?.tool_name, context.toolName, context.tool_name),
+    tool: pick(nestedObj?.tool, context.tool),
+    command: pick(nestedObj?.command, nestedObj?.cmd, context.command, context.cmd),
+    currentActivity: pick(nestedObj?.currentActivity, nestedObj?.current_activity, nestedStr),
+    activity: pick(nestedObj?.activity, typeof context.activity === "string" ? context.activity : null),
+    statusDetail: pick(nestedObj?.statusDetail, nestedObj?.status_detail, context.statusDetail, context.status_detail),
+    activityLabel: pick(nestedObj?.activityLabel, nestedObj?.activity_label, context.activityLabel, context.activity_label),
+    action: pick(nestedObj?.action, context.action),
+    category: pick(nestedObj?.category, context.category),
+    kind: pick(nestedObj?.kind, context.kind),
+    phase: pick(nestedObj?.phase, context.phase),
+    label: pick(nestedObj?.label, nestedObj?.title, nestedObj?.summary),
+  };
+  const hasAny = Object.values(meta).some((v) => typeof v === "string" && v.length > 0);
+  return hasAny ? meta : null;
+}
+
+function mergeActivitySources(hostActivity, task) {
+  if (!hostActivity && !task) return null;
+  if (!hostActivity) return task;
+  if (!task) return hostActivity;
+  const merged = { ...task };
+  for (const [k, v] of Object.entries(hostActivity)) {
+    if (typeof v === "string" && v.trim()) {
+      merged[k] = v;
+    }
+  }
+  return merged;
+}
+
+function resolveOwnActivityLabel(hostActivity, ownTask) {
+  const hostLabel = hostActivity?.label
+    ?? hostActivity?.activityLabel
+    ?? hostActivity?.currentActivity
+    ?? hostActivity?.statusDetail
+    ?? hostActivity?.activity
+    ?? hostActivity?.command
+    ?? hostActivity?.toolName
+    ?? hostActivity?.tool
+    ?? hostActivity?.phase
+    ?? null;
+  if (typeof hostLabel === "string" && hostLabel.trim()) {
+    return hostLabel.trim();
+  }
+  if (ownTask?.title && typeof ownTask.title === "string" && ownTask.title.trim()) {
+    return ownTask.title.trim();
+  }
+  return "Working...";
+}
+
+function renderRunIcon(jsx, className = "c-green", key = "run-ico", activity = null) {
+  const kind = resolveActivityIconKind(activity);
+  const svgProps = {
     className,
     width: "13",
     height: "13",
@@ -1212,9 +1360,71 @@ function renderRunIcon(jsx, className = "c-green", key = "run-ico") {
     stroke: "currentColor",
     strokeWidth: "2",
     strokeLinecap: "round",
+    strokeLinejoin: "round",
     "aria-hidden": "true",
     focusable: "false",
-    children: jsx("path", { d: "M5 8l4 4-4 4M12 16h7" }, "p"),
+    "data-t3-activity-icon": kind,
+  };
+  if (kind === "terminal") {
+    return jsx("svg", {
+      ...svgProps,
+      children: jsx("path", { d: "M5 8l4 4-4 4M12 16h7" }, "p"),
+    }, key);
+  }
+  if (kind === "edit") {
+    return jsx("svg", {
+      ...svgProps,
+      children: [
+        jsx("path", { d: "M12 20h9" }, "p1"),
+        jsx("path", { d: "M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" }, "p2"),
+      ],
+    }, key);
+  }
+  if (kind === "read") {
+    return jsx("svg", {
+      ...svgProps,
+      children: [
+        jsx("circle", { cx: "11", cy: "11", r: "6.5" }, "c"),
+        jsx("path", { d: "m20 20-3.8-3.8" }, "p"),
+      ],
+    }, key);
+  }
+  if (kind === "review") {
+    return jsx("svg", {
+      ...svgProps,
+      children: [
+        jsx("circle", { cx: "12", cy: "12", r: "8.5" }, "c"),
+        jsx("path", { d: "m8.5 12.5 2.4 2.4 4.8-5" }, "p"),
+      ],
+    }, key);
+  }
+  if (kind === "subagent") {
+    return jsx("svg", {
+      ...svgProps,
+      children: [
+        jsx("circle", { cx: "6", cy: "6", r: "2.5" }, "c1"),
+        jsx("circle", { cx: "18", cy: "12", r: "2.5" }, "c2"),
+        jsx("circle", { cx: "6", cy: "18", r: "2.5" }, "c3"),
+        jsx("path", { d: "M8.5 6h3a2 2 0 0 1 2 2v4a2 2 0 0 0 2 2M8.5 18h3a2 2 0 0 0 2-2" }, "p"),
+      ],
+    }, key);
+  }
+  if (kind === "web") {
+    return jsx("svg", {
+      ...svgProps,
+      children: [
+        jsx("circle", { cx: "12", cy: "12", r: "9" }, "c"),
+        jsx("path", { d: "M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" }, "p"),
+      ],
+    }, key);
+  }
+  // Quiet/default activity icon (never hardcoded `>_` terminal SVG)
+  return jsx("svg", {
+    ...svgProps,
+    children: [
+      jsx("circle", { cx: "12", cy: "12", r: "8.5" }, "c"),
+      jsx("circle", { cx: "12", cy: "12", r: "2", fill: "currentColor", stroke: "none" }, "dot"),
+    ],
   }, key);
 }
 
@@ -2342,17 +2552,54 @@ function stopEvent(event) {
 }
 
 /**
- * Pure helper to compute the next default tab when expanding or when counts change.
- */
-/**
  * Check whether an active Momento task directly belongs to the current thread.
  * Used to ensure the bottom pill spinner only spins when THIS thread is active.
+ * Enforces environment scoping: if both current context and task carry an
+ * environmentId, they must match (cross-environment or conflicting-env tasks never match).
  */
 export function doesTaskMatchThread(task, { threadId = null, chatKey = null, environmentId = null } = {}) {
   if (!task || typeof task !== "object") return false;
-  const directThreads = collectThreadIdentifiers({ threadId, chatKey, environmentId });
-  if (directThreads.size === 0) return false;
+  if (task.hasConflictingEnvs === true || task.environmentConflict === true) return false;
+
+  const cleanEnv = typeof environmentId === "string" && environmentId.trim() ? environmentId.trim() : null;
+  const cleanThread = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
+  const parsedChat = parseScopedThreadId(chatKey);
+  const parsedThread = parseScopedThreadId(cleanThread);
+
+  const ctxEnv = cleanEnv ?? parsedChat?.envId ?? parsedThread?.envId ?? null;
+  const ctxBareIds = new Set();
+  if (parsedChat?.threadId) ctxBareIds.add(parsedChat.threadId);
+  if (parsedThread?.threadId) ctxBareIds.add(parsedThread.threadId);
+  if (cleanThread) ctxBareIds.add(cleanThread);
+  if (typeof chatKey === "string" && chatKey.trim()) ctxBareIds.add(chatKey.trim());
+
+  if (ctxBareIds.size === 0) return false;
+
+  const taskDeclaredEnvs = new Set();
+  const addDeclaredEnv = (v) => {
+    if (typeof v === "string" && v.trim()) {
+      taskDeclaredEnvs.add(v.trim());
+    }
+  };
+  if (Array.isArray(task.declaredEnvs)) {
+    for (const v of task.declaredEnvs) addDeclaredEnv(v);
+  }
+  if (Array.isArray(task.declared_envs)) {
+    for (const v of task.declared_envs) addDeclaredEnv(v);
+  }
+  for (const v of [
+    task.environment_id,
+    task.environmentId,
+    task.host_context?.environment_id,
+    task.host_context?.environmentId,
+    task.lease?.environment_id,
+    task.lease?.environmentId,
+  ]) {
+    addDeclaredEnv(v);
+  }
+
   const rawFields = [
+    extractHostChatKey(task),
     task.chat_key,
     task.chatKey,
     task.thread_key,
@@ -2365,24 +2612,43 @@ export function doesTaskMatchThread(task, { threadId = null, chatKey = null, env
     task.leaseThreadLink,
     task.thread_link,
     task.threadLink,
+    task.lease?.t3_thread_link,
+    task.lease?.thread_link,
+    task.lease?.agent_session_id,
   ];
+
+  // Collect all parsed identifiers and all declared environments across fields.
+  const parsedCandidates = [];
   for (const raw of rawFields) {
-    if (typeof raw !== "string") continue;
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    if (directThreads.has(trimmed)) return true;
-    const extracted = extractHostChatKey({ thread_link: trimmed, thread_key: trimmed });
-    if (extracted && directThreads.has(extracted)) return true;
-    const colonIdx = trimmed.indexOf(":");
-    if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
-      const bare = trimmed.slice(colonIdx + 1);
-      if (directThreads.has(bare)) return true;
-    }
-    const threadPathMatch = trimmed.match(/\/threads\/([^/?#]+)/);
-    if (threadPathMatch && directThreads.has(decodeURIComponent(threadPathMatch[1]))) {
-      return true;
+    const parsed = parseScopedThreadId(raw);
+    if (!parsed) continue;
+    parsedCandidates.push(parsed);
+    if (parsed.envId) {
+      taskDeclaredEnvs.add(parsed.envId);
     }
   }
+
+  if (parsedCandidates.length === 0) return false;
+
+  // Reject tasks with conflicting environment identifiers across their own fields.
+  if (taskDeclaredEnvs.size > 1) {
+    return false;
+  }
+
+  const taskResolvedEnv = taskDeclaredEnvs.size === 1 ? [...taskDeclaredEnvs][0] : null;
+
+  // Cross-environment rejection: if both current context and the task declare
+  // an environmentId, they MUST match.
+  if (ctxEnv && taskResolvedEnv && ctxEnv !== taskResolvedEnv) {
+    return false;
+  }
+
+  for (const cand of parsedCandidates) {
+    const candEnv = cand.envId ?? taskResolvedEnv;
+    if (ctxEnv && candEnv && ctxEnv !== candEnv) continue;
+    if (ctxBareIds.has(cand.threadId)) return true;
+  }
+
   return false;
 }
 
@@ -2561,17 +2827,19 @@ export function selectDefaultPillTab({
   questionCount = 0,
   activeCount = 0,
   waitingCount = 0,
+  currentThreadRunning = false,
 } = {}) {
+  const effectiveActiveCount = activeCount > 0 ? activeCount : (currentThreadRunning ? 1 : 0);
   const counts = {
     approval: approvalCount,
     input: questionCount,
-    own: activeCount,
+    own: effectiveActiveCount,
     waiting: waitingCount,
   };
   if (currentTab && counts[currentTab] > 0) return currentTab;
   if (approvalCount > 0) return "approval";
   if (questionCount > 0) return "input";
-  if (activeCount > 0) return "own";
+  if (effectiveActiveCount > 0) return "own";
   if (waitingCount > 0) return "waiting";
   return currentTab ?? "input";
 }
@@ -4391,6 +4659,15 @@ export function NativeBottomPill({
     setExpandedApprovalKey(null);
   }, [expandedApprovalKey, enrichedHostApprovals, momentoApprovals, questionsLoaded]);
 
+  const currentThreadActiveTask = useMemoHook(() => {
+    if (activeTasks.length === 0) return null;
+    return activeTasks.find((task) => doesTaskMatchThread(task, { threadId, chatKey, environmentId })) ?? null;
+  }, [activeTasks, threadId, chatKey, environmentId]);
+
+  const isCurrentThreadActive = typeof context.isThreadRunning === "boolean"
+    ? context.isThreadRunning
+    : Boolean(currentThreadActiveTask);
+
   const hostApprovalCount = enrichedHostApprovals.length;
   const questionCount = regularQuestions.length;
   const approvalCount = hostApprovalCount + momentoApprovals.length;
@@ -4399,8 +4676,8 @@ export function NativeBottomPill({
   const totalCount = questionCount + approvalCount + activeCount + waitingCount;
   const hasMomentoItems = questionCount > 0 || momentoApprovals.length > 0 || activeCount > 0 || waitingCount > 0;
   const isMomentoUnavailable = Boolean(loadError) && !hasMomentoItems;
-  const isDegradedOnly = isMomentoUnavailable && hostApprovalCount === 0;
-  const isVisible = totalCount > 0 || Boolean(voiceDockActive) || Boolean(loadError);
+  const isDegradedOnly = isMomentoUnavailable && hostApprovalCount === 0 && !isCurrentThreadActive;
+  const isVisible = totalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(loadError);
   const effectiveExpanded = isDegradedOnly ? false : expanded;
 
   useEffect(() => {
@@ -4415,6 +4692,7 @@ export function NativeBottomPill({
     questionCount,
     activeCount,
     waitingCount,
+    currentThreadRunning: Boolean(isCurrentThreadActive),
   });
 
   // Lazily resolve Bearer-authenticated Momento attachment images only when the pill is
@@ -5879,11 +6157,6 @@ export function NativeBottomPill({
     event?.stopPropagation?.();
   }, []);
 
-  const currentThreadActiveTask = useMemoHook(() => {
-    if (activeTasks.length === 0) return null;
-    return activeTasks.find((task) => doesTaskMatchThread(task, { threadId, chatKey, environmentId })) ?? null;
-  }, [activeTasks, threadId, chatKey, environmentId]);
-
   if (!isVisible) {
     return null;
   }
@@ -5922,14 +6195,14 @@ export function NativeBottomPill({
     lastOpenIsWideRef.current = isWideTab;
   }
 
-  const isCurrentThreadActive = typeof context.isThreadRunning === "boolean"
-    ? context.isThreadRunning
-    : Boolean(currentThreadActiveTask);
-
-  const primaryTask = currentThreadActiveTask ?? activeTasks[0] ?? null;
-  const primaryDurationMs = primaryTask ? computeTaskDurationMs(primaryTask, effectiveNowMs) : null;
+  // NEVER fall back to another thread's task (activeTasks[0]) for current-thread Running state.
+  const currentThreadActivity = extractCurrentThreadActivityFromContext(context);
+  const ownTask = isCurrentThreadActive ? currentThreadActiveTask : null;
+  const ownActivitySource = mergeActivitySources(currentThreadActivity, ownTask);
+  const primaryTask = isCurrentThreadActive ? currentThreadActiveTask : (activeTasks[0] ?? null);
+  const primaryDurationMs = ownTask ? computeTaskDurationMs(ownTask, effectiveNowMs) : null;
   const primaryElapsed = primaryDurationMs !== null ? formatElapsedDurationMs(primaryDurationMs) : null;
-  const ownLabel = primaryTask?.title || "Running";
+  const ownLabel = resolveOwnActivityLabel(currentThreadActivity, ownTask);
   const primaryProjectKey = (scope === "inbox" || scope === "all")
     ? (feedState.project ?? null)
     : (feedState.project ?? primaryTask?.project ?? primaryTask?.project_key ?? projectKey ?? null);
@@ -7460,7 +7733,36 @@ export function NativeBottomPill({
       if (activeTasks.length === 0) {
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
-          jsx("div", { className: "ast-empty", children: "No active tasks in this scope." }, "own-empty"),
+          isCurrentThreadActive
+            ? jsx("ol", {
+              className: "ast-steps",
+              "data-t3-pill-tasks-list": "own",
+              children: jsx("li", {
+                className: "ast-step-item",
+                "data-t3-pill-current-thread": "true",
+                children: jsx("div", {
+                  className: "ast-step is-live",
+                  children: jsx("div", {
+                    className: "ast-step-row",
+                    children: [
+                      jsx("span", {
+                        className: "ast-step-rail",
+                        "aria-hidden": "true",
+                        children: jsx("span", {
+                          className: "ast-step-ico",
+                          children: renderRunIcon(jsx, "c-green", "r", ownActivitySource),
+                        }, "ico"),
+                      }, "rail"),
+                      jsx("span", {
+                        className: "ast-step-text",
+                        children: jsx("span", { className: "lbl", title: ownLabel, children: ownLabel }, "lbl"),
+                      }, "txt"),
+                    ],
+                  }, "sum"),
+                }, "step"),
+              }, "current-thread-live"),
+            }, "own-current")
+            : jsx("div", { className: "ast-empty", children: "No active tasks in this scope." }, "own-empty"),
         ];
       } else {
         const trackedItems = scopedIssues.filter(
@@ -7546,7 +7848,7 @@ export function NativeBottomPill({
                               children: isDone
                                 ? renderStepDoneIcon(jsx, "d")
                                 : isLive
-                                  ? renderRunIcon(jsx, "c-green", "r")
+                                  ? renderRunIcon(jsx, "c-green", "r", issue)
                                   : renderStepPlanIcon(jsx, "p"),
                             }, "ico"),
                             jsx("span", { className: `ast-step-line${isLast ? " is-hidden" : ""}${isDone ? " is-done" : ""}` }, "bot"),
@@ -7709,7 +8011,7 @@ export function NativeBottomPill({
     onKeyDown: onVoiceDockKeyDown,
   }, "inline-voice-dock");
 
-  const hasRunning = !isMomentoUnavailable && activeCount > 0;
+  const hasRunning = isCurrentThreadActive || (!isMomentoUnavailable && activeCount > 0);
   const hasWaiting = !isMomentoUnavailable && waitingCount > 0;
   const hasInput = !isMomentoUnavailable && questionCount > 0;
   const hasApproval = approvalCount > 0;
@@ -7719,7 +8021,7 @@ export function NativeBottomPill({
   if (hasRunning) {
     const isFleetStatic = !isCurrentThreadActive;
     const ownAriaLabel = isFleetStatic
-      ? `${activeCount} active across fleet`
+      ? "Fleet active, expand agent status"
       : visuallyClosed
         ? (primaryElapsed ? `${ownLabel} ${primaryElapsed}, expand agent status` : `${ownLabel}, expand agent status`)
         : (primaryElapsed ? `${ownLabel} ${primaryElapsed}` : ownLabel);
@@ -7734,11 +8036,10 @@ export function NativeBottomPill({
           "data-t3-pill-tab": "own",
           "data-t3-pill-spinning": isFleetStatic ? "false" : "true",
           "data-t3-pill-active-state": isFleetStatic ? "fleet-active" : "thread-running",
-          "data-t3-pill-fleet-count": isFleetStatic ? String(activeCount) : undefined,
           role: "tab",
           "aria-selected": renderTab === "own" ? "true" : "false",
           "aria-label": ownAriaLabel,
-          title: isFleetStatic ? `${activeCount} active across fleet` : ownLabel,
+          title: isFleetStatic ? "Fleet active" : ownLabel,
           onClick: (event) => handleSelectTab("own", event),
           children: isFleetStatic
             ? [
@@ -7747,11 +8048,6 @@ export function NativeBottomPill({
                 provider: primaryTask?.provider,
                 staticFleet: true,
               }, "ring"),
-              renderRunIcon(jsx, "ico", "run"),
-              jsx("b", { children: String(activeCount) }, "cnt"),
-              ...(!visuallyClosed
-                ? [jsx("span", { className: "lbl", title: `${activeCount} active`, children: "Active" }, "lbl")]
-                : []),
             ]
             : [
               renderActiveAgentRing(jsx, {
@@ -7760,10 +8056,8 @@ export function NativeBottomPill({
                 paused: false,
                 staticFleet: false,
               }, "ring"),
-              renderRunIcon(jsx, "c-green", "run"),
-              ...(!visuallyClosed
-                ? [jsx("span", { className: "lbl", title: ownLabel, children: ownLabel }, "lbl")]
-                : []),
+              renderRunIcon(jsx, "c-green", "run", ownActivitySource),
+              jsx("span", { className: "lbl", title: ownLabel, children: ownLabel }, "lbl"),
               ...(primaryElapsed ? [jsx("time", { children: primaryElapsed }, "time")] : []),
             ],
         }, "btn-own"),
