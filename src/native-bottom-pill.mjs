@@ -6257,28 +6257,49 @@ export function NativeBottomPill({
         ? qFetchMeta.completedThreadKeys
         : new Set();
       filteredQuestions = filterOutSettledQuestions(qResult.value);
-      const directQueriedKeys = new Set();
-      const addDirectQueriedKey = (raw) => {
-        if (typeof raw === "string" && raw.trim()) directQueriedKeys.add(raw.trim());
-      };
+      const completedDirectKeys = new Set();
       if (isLatestRefresh && !fetchHadFailure && scope === "thread") {
-        for (const k of completedThreadKeys) addDirectQueriedKey(k);
-        if (directComplete) {
-          addDirectQueriedKey(chatKey);
-          if (typeof environmentId === "string" && environmentId.trim() && typeof threadId === "string" && threadId.trim()) {
-            addDirectQueriedKey(`${environmentId.trim()}:${threadId.trim()}`);
-          }
-          addDirectQueriedKey(threadId);
+        for (const k of completedThreadKeys) {
+          if (typeof k === "string" && k.trim()) completedDirectKeys.add(k.trim());
         }
       }
-      const canEvictForRefresh = (isDirect, projLower) => {
+      const canEvictForRefresh = (isActiveDirect, isCompletedKey, projLower) => {
         if (!isLatestRefresh || fetchHadFailure) return false;
         if (globalComplete) return true;
         if (projLower && completedProjects.has(projLower)) return true;
-        if (isDirect && (directComplete || completedThreadKeys.size > 0) && scope === "thread") return true;
+        if (scope === "thread" && isActiveDirect && directComplete) return true;
+        if (scope === "thread" && isCompletedKey) return true;
         return false;
       };
-      const isQuestionDirectChat = (item) => {
+      const isQuestionCompletedKey = (item) => {
+        if (!item || typeof item !== "object" || completedDirectKeys.size === 0) return false;
+        const fields = resolveQuestionAttentionTargetFields(item);
+        const itemChatKey = fields?.chatKey ?? extractHostChatKey(item) ?? null;
+        const itemThreadKey = fields?.threadKey
+          ?? (typeof item.thread_key === "string" && item.thread_key.trim() ? item.thread_key.trim() : null);
+        const itemHref = fields?.href
+          ?? (typeof item.thread_link === "string" && item.thread_link.trim() ? item.thread_link.trim() : null)
+          ?? (typeof item.threadLink === "string" && item.threadLink.trim() ? item.threadLink.trim() : null);
+        const parsedItemChat = itemChatKey ? parseScopedThreadId(itemChatKey) : null;
+        const parsedHref = itemHref ? parseScopedThreadId(itemHref) : null;
+        const itemEnv = fields?.environmentId ?? parsedItemChat?.envId ?? parsedHref?.envId ?? null;
+        const itemBareThreadId = parsedItemChat?.threadId
+          ?? parsedHref?.threadId
+          ?? (itemThreadKey ? (parseScopedThreadId(itemThreadKey)?.threadId ?? itemThreadKey) : null);
+
+        // When the item carries an explicit environment, only an exact env-scoped
+        // completed query key may evict it; an empty bare thread-ID query must never
+        // evict an env-scoped approval whose scoped query was truncated or incomplete.
+        if (itemEnv) {
+          if (itemChatKey && parsedItemChat?.envId && completedDirectKeys.has(itemChatKey)) return true;
+          if (itemBareThreadId && completedDirectKeys.has(`${itemEnv}:${itemBareThreadId}`)) return true;
+          return false;
+        }
+        if (itemThreadKey && completedDirectKeys.has(itemThreadKey)) return true;
+        if (itemBareThreadId && completedDirectKeys.has(itemBareThreadId)) return true;
+        return false;
+      };
+      const isQuestionActiveDirectChat = (item) => {
         if (!item || typeof item !== "object") return false;
         const fields = resolveQuestionAttentionTargetFields(item);
         const itemChatKey = fields?.chatKey ?? extractHostChatKey(item) ?? null;
@@ -6290,34 +6311,16 @@ export function NativeBottomPill({
         const cleanEnv = typeof environmentId === "string" && environmentId.trim() ? environmentId.trim() : null;
         const parsedItemChat = itemChatKey ? parseScopedThreadId(itemChatKey) : null;
         const itemEnv = fields?.environmentId ?? parsedItemChat?.envId ?? null;
-        const itemBareThreadId = parsedItemChat?.threadId
-          ?? (itemThreadKey ? (parseScopedThreadId(itemThreadKey)?.threadId ?? itemThreadKey) : null);
-
-        // Exact env-scoped key match: allows clearing directly queried remote child
-        // approvals whose environment differs from the active parent chat when their
-        // child query completed cleanly, even if the global response was truncated.
-        if (itemChatKey && parsedItemChat?.envId && directQueriedKeys.has(itemChatKey)) return true;
-        if (itemEnv && itemBareThreadId && directQueriedKeys.has(`${itemEnv}:${itemBareThreadId}`)) return true;
-        if (itemHref) {
-          const parsedHref = parseScopedThreadId(itemHref);
-          if (parsedHref?.envId && parsedHref?.threadId) {
-            if (directQueriedKeys.has(`${parsedHref.envId}:${parsedHref.threadId}`)) return true;
-          }
-        }
-
         if (cleanEnv && itemEnv && itemEnv !== cleanEnv) return false;
         if (chatKey && itemChatKey === chatKey) return true;
-        if (itemChatKey && directQueriedKeys.has(itemChatKey)) return true;
-        if (itemThreadKey && directQueriedKeys.has(itemThreadKey)) return true;
         if (!itemChatKey && threadId && itemThreadKey === threadId) return true;
         if (itemHref) {
           const parsedHref = parseScopedThreadId(itemHref);
           if (parsedHref?.threadId) {
             if (cleanEnv && parsedHref.envId && parsedHref.envId !== cleanEnv) return false;
             if (parsedHref.envId) {
-              const hrefChatKey = `${parsedHref.envId}:${parsedHref.threadId}`;
-              if ((chatKey && hrefChatKey === chatKey) || directQueriedKeys.has(hrefChatKey)) return true;
-            } else if ((threadId && parsedHref.threadId === threadId) || directQueriedKeys.has(parsedHref.threadId)) {
+              if (chatKey && `${parsedHref.envId}:${parsedHref.threadId}` === chatKey) return true;
+            } else if (threadId && parsedHref.threadId === threadId) {
               return true;
             }
           }
@@ -6353,7 +6356,7 @@ export function NativeBottomPill({
               if (item?.id && byId.has(item.id)) continue;
               if (shouldPruneCompleted) {
                 const itemProj = typeof item?.project === "string" ? item.project.trim().toLowerCase() : "";
-                if (canEvictForRefresh(isQuestionDirectChat(item), itemProj)) continue;
+                if (canEvictForRefresh(isQuestionActiveDirectChat(item), isQuestionCompletedKey(item), itemProj)) continue;
               }
               ordered.push(item);
             }
@@ -6415,7 +6418,7 @@ export function NativeBottomPill({
           : (typeof chatKey === "string" && chatKey.trim() ? parseScopedThreadId(chatKey)?.envId ?? null : null);
         const effectiveActiveThreadId = (typeof threadId === "string" && threadId.trim() ? threadId.trim() : null)
           ?? (typeof chatKey === "string" && chatKey.trim() ? parseScopedThreadId(chatKey)?.threadId ?? null : null);
-        const directChatKeys = new Set(directQueriedKeys);
+        const directChatKeys = new Set();
         if (typeof chatKey === "string" && chatKey.trim()) directChatKeys.add(chatKey.trim());
         if (cleanActiveEnv && effectiveActiveThreadId) {
           directChatKeys.add(`${cleanActiveEnv}:${effectiveActiveThreadId}`);
@@ -6429,14 +6432,8 @@ export function NativeBottomPill({
           const isDirectChat = Boolean(
             directEnvCompatible && (
               (entry.chatKey && directChatKeys.has(entry.chatKey))
-              || (entry.threadId && (
-                (effectiveActiveThreadId && entry.threadId === effectiveActiveThreadId)
-                || directQueriedKeys.has(entry.threadId)
-              ))
-              || (entry.rawThreadId && (
-                (effectiveActiveThreadId && entry.rawThreadId === effectiveActiveThreadId)
-                || directQueriedKeys.has(entry.rawThreadId)
-              ))
+              || (entry.threadId && effectiveActiveThreadId && entry.threadId === effectiveActiveThreadId)
+              || (entry.rawThreadId && effectiveActiveThreadId && entry.rawThreadId === effectiveActiveThreadId)
             ),
           );
           const entryProjLower = typeof entry.project === "string" ? entry.project.trim().toLowerCase() : "";
@@ -6453,13 +6450,23 @@ export function NativeBottomPill({
             if (rt.threadId && (entry.threadId === rt.threadId || entry.rawThreadId === rt.threadId)) return true;
             return false;
           });
-          const isDirectlyQueriedScoped = Boolean(
-            (entry.chatKey && parseScopedThreadId(entry.chatKey)?.envId && directQueriedKeys.has(entry.chatKey))
-            || (entryEnvClean && entry.threadId && directQueriedKeys.has(`${entryEnvClean}:${entry.threadId}`))
-            || (entryEnvClean && entry.rawThreadId && directQueriedKeys.has(`${entryEnvClean}:${entry.rawThreadId}`)),
+          const isDirectlyQueriedCompleted = Boolean(
+            completedDirectKeys.size > 0
+            && (
+              entryEnvClean
+                ? (
+                  (entry.chatKey && parseScopedThreadId(entry.chatKey)?.envId && completedDirectKeys.has(entry.chatKey))
+                  || (entry.threadId && completedDirectKeys.has(`${entryEnvClean}:${entry.threadId}`))
+                  || (entry.rawThreadId && completedDirectKeys.has(`${entryEnvClean}:${entry.rawThreadId}`))
+                )
+                : (
+                  (entry.threadId && completedDirectKeys.has(entry.threadId))
+                  || (entry.rawThreadId && completedDirectKeys.has(entry.rawThreadId))
+                )
+            ),
           );
           if (!isDirectChat && !isRoutedProject && !isRoutedTarget) continue;
-          if (!canEvictForRefresh(isDirectChat || isDirectlyQueriedScoped, entryProjLower)) continue;
+          if (!canEvictForRefresh(isDirectChat, isDirectlyQueriedCompleted, entryProjLower)) continue;
 
           const matchingQuestions = activeOpenQuestions.filter((q) => {
             const fields = resolveQuestionAttentionTargetFields(q);

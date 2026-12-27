@@ -3927,3 +3927,148 @@ test("mo-8dwwz6 R8 #3: composer-widget-slot binds window.requestAnimationFrame/c
     "ResizeObserver cleanup must bind win.cancelAnimationFrame",
   );
 });
+
+test("mo-8dwwz6 R9: empty bare thread query never evicts still-open env-scoped projectless approval when global and scoped queries are truncated", async () => {
+  const host = makeStatefulReact();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const openScopedApproval = {
+    id: "q-r9-truncated-scoped",
+    title: "Still-open scoped approval",
+    status: "open",
+    type: "approval",
+    kind: "approval",
+    approval: {
+      action: "deploy",
+      title: "Still-open scoped approval",
+      subject: { thread_key: "hq0:parent-trunc-1" },
+    },
+    project: null,
+    environment_id: "hq0",
+    chat_key: "hq0:parent-trunc-1",
+    thread_key: "hq0:parent-trunc-1",
+    prompts: [{ id: "decision", label: "Decision", options: [{ value: "approve", label: "Approve" }] }],
+  };
+
+  attentionStore.applyMessage("momento-dock", {
+    protocol: "t3.widget.v1",
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        chatKey: "hq0:parent-trunc-1",
+        environmentId: "hq0",
+        threadId: "parent-trunc-1",
+        rawThreadId: "parent-trunc-1",
+        project: null,
+        state: "needs_approval",
+        count: 1,
+        label: "Still-open scoped approval",
+      },
+    ],
+  });
+  assert.equal(attentionStore.getSnapshot().length, 1, "sidebar starts with open env-scoped approval");
+
+  const makeTruncatedPage = (prefix) => {
+    const page = Array.from({ length: 100 }, (_, idx) => ({
+      id: `${prefix}-${idx}`,
+      title: `Other ${idx}`,
+      status: "open",
+      type: "question",
+      project: "OtherOrg/other-repo",
+      chat_key: `hq9:other-${idx}`,
+    }));
+    Object.defineProperty(page, "__fetchMeta", {
+      value: Object.freeze({ truncated: true, complete: false }),
+      enumerable: false,
+      configurable: true,
+    });
+    return page;
+  };
+
+  let refreshCb = null;
+  const fakeClient = {
+    async listIssues() { return []; },
+    async listQuestions({ threadKey } = {}) {
+      if (threadKey === "parent-trunc-1") {
+        // Bare thread-ID query returns complete empty [].
+        const empty = [];
+        Object.defineProperty(empty, "__fetchMeta", {
+          value: Object.freeze({ truncated: false, complete: true }),
+          enumerable: false,
+          configurable: true,
+        });
+        return empty;
+      }
+      // Both global and scoped ("hq0:parent-trunc-1") queries are truncated.
+      return makeTruncatedPage(threadKey ? "scoped" : "global");
+    },
+    async listQuestionsForThread({ chatKey, threadId }) {
+      const merged = [];
+      Object.defineProperty(merged, "__fetchMeta", {
+        value: Object.freeze({
+          complete: false,
+          globalComplete: false,
+          directComplete: false,
+          truncated: true,
+          completedProjects: new Set(),
+          completedThreadKeys: new Set([threadId]),
+          failedCount: 0,
+        }),
+        enumerable: false,
+        configurable: true,
+      });
+      return merged;
+    },
+    startLiveUpdates({ onRefresh }) {
+      refreshCb = onRefresh;
+      return () => {};
+    },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      attentionStore,
+      context: {
+        chatKey: "hq0:parent-trunc-1",
+        threadId: "parent-trunc-1",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [openScopedApproval],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const t0 = render();
+  assert.ok(
+    findOne(t0, (n) => n.props?.["aria-label"] === "1 needs approval"),
+    "pill starts with open env-scoped projectless approval",
+  );
+
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 40));
+  const t1 = render();
+  assert.ok(
+    findOne(t1, (n) => n.props?.["aria-label"] === "1 needs approval"),
+    "still-open env-scoped approval must be retained in pill when scoped and global queries are truncated",
+  );
+  assert.equal(
+    attentionStore.getSnapshot().length,
+    1,
+    "sidebar attention entry for still-open env-scoped approval must also be retained",
+  );
+
+  host.cleanup();
+});
