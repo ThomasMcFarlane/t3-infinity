@@ -90,7 +90,7 @@ def patch_preload_helper_reload(code: str) -> str:
     replacement = (
         f"function {trigger_fn}(trialPayload){{"
         f"const trialRes=trialGuardedReload(()=>({reload_once_fn}(void 0,void 0,trialPayload)?({state_var}.reloadScheduled=!0,!0):!1),{{reason:`vite:preloadError`,autoReload:!1}});"
-        f"return Boolean(trialRes.reloaded&&trialRes.result)}}"
+        f"return Boolean((trialRes.reloaded&&trialRes.result)||trialRes.deferred)}}"
         f"function {install_fn}(){{"
         f"trialGetSharedReloadGuard();"
         f"window.addEventListener(`vite:preloadError`,{ev_var}=>{{"

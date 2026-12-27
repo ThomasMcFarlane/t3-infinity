@@ -285,13 +285,15 @@ test("reload guard never auto-reloads by default even when idle and shows popup"
   guard.uninstall();
 });
 
-test("reload guard still supports explicit autoReload opt-in", () => {
+test("mo-vavexl: reload guard ignores autoReload: true and only reloads on explicit Reload click", () => {
   const { documentImpl, windowImpl, body } = makeFakeDom();
   const clock = makeFakeClock();
   const guard = createReloadGuard({
     windowImpl,
     documentImpl,
     isVoiceActive: () => false,
+    idleReloadDelayMs: 1000,
+    pollIntervalMs: 500,
     ...clock,
   });
   guard.install();
@@ -301,14 +303,27 @@ test("reload guard still supports explicit autoReload opt-in", () => {
     ran += 1;
     return true;
   }, { autoReload: true });
-  assert.equal(res.reloaded, true);
-  assert.equal(res.deferred, false);
+  assert.equal(res.reloaded, false);
+  assert.equal(res.deferred, true);
+  assert.equal(res.blockReason, null);
+  assert.equal(ran, 0);
+  assert.equal(body.children.length, 1);
+  assert.equal(body.children[0].id, RELOAD_BANNER_ID);
+  assert.equal(body.children[0].children[0].children[0].textContent, "New version available");
+  assert.equal(body.children[0].children[1].children[0].textContent, "Reload");
+
+  clock.advance(60_000);
+  assert.equal(ran, 0);
+  assert.equal(body.children.length, 1);
+
+  // Explicit user click on Reload runs immediately.
+  body.children[0].children[1].children[0].click();
   assert.equal(ran, 1);
   assert.equal(body.children.length, 0);
   guard.uninstall();
 });
 
-test("reload guard defers reload while voice input is active and reloads after quiet grace period when autoReload is enabled", () => {
+test("mo-vavexl: reload guard stays deferred after voice input ends even when autoReload: true is passed", () => {
   const { documentImpl, windowImpl, body } = makeFakeDom();
   const clock = makeFakeClock();
   let voiceActive = true;
@@ -338,17 +353,21 @@ test("reload guard defers reload while voice input is active and reloads after q
   clock.advance(5000);
   assert.equal(ran, 0);
 
-  // Voice ends -> poll notices idle -> 2s grace period elapses -> reload fires.
+  // Voice ends -> banner updates to idle copy, still NEVER auto-reloads.
   voiceActive = false;
-  clock.advance(1000);
+  clock.advance(60_000);
   assert.equal(ran, 0);
-  clock.advance(2000);
+  assert.equal(body.children.length, 1);
+  assert.equal(body.children[0].children[0].children[1].textContent, "Reload to load the latest version.");
+
+  // Explicit click reloads.
+  body.children[0].children[1].children[0].click();
   assert.equal(ran, 1);
   assert.equal(body.children.length, 0);
   guard.uninstall();
 });
 
-test("reload guard defers reload when composer has unsent text and cancels grace timer if typing resumes when autoReload is enabled", () => {
+test("mo-vavexl: reload guard tracks composer draft/typing and never auto-reloads even when autoReload: true is passed", () => {
   const composer = makeFakeElement({
     tagName: "DIV",
     isContentEditable: true,
@@ -381,19 +400,23 @@ test("reload guard defers reload when composer has unsent text and cancels grace
   assert.equal(res.blockReason, "draft");
   assert.equal(ran, 0);
 
-  // User clears composer -> grace period starts on next poll.
+  // User clears composer and resumes typing -> blockReason tracks typing.
   composer.textContent = "";
   clock.advance(1000);
   assert.equal(ran, 0);
-
-  // User starts typing again before the 2s grace period finishes -> timer cancelled!
   documentImpl.dispatch("keydown", { target: composer, key: "a" });
   clock.advance(2500);
   assert.equal(ran, 0);
   assert.equal(guard.getBlockReason(), "typing");
 
-  // After typing grace (10s) expires + poll + 2s idle grace -> reload fires.
-  clock.advance(10_500);
+  // Even after typing grace expires, NO auto-reload occurs.
+  clock.advance(60_000);
+  assert.equal(ran, 0);
+  assert.equal(guard.getBlockReason(), null);
+  assert.equal(body.children.length, 1);
+
+  // Only manual Reload click runs it.
+  body.children[0].children[1].children[0].click();
   assert.equal(ran, 1);
   assert.equal(body.children.length, 0);
   guard.uninstall();
@@ -562,8 +585,10 @@ test("xterm helper textarea and non-composer controls inside split panes never t
     ran += 1;
     return true;
   }, { autoReload: true });
-  assert.equal(res.reloaded, true);
-  assert.equal(ran, 1);
+  assert.equal(res.reloaded, false);
+  assert.equal(res.deferred, true);
+  assert.equal(res.blockReason, null);
+  assert.equal(ran, 0);
   guard.uninstall();
 });
 
@@ -1997,5 +2022,153 @@ test("mo-59dmk5 R3: repeated updateBannerPosition while yielded writes aria-hidd
   assert.equal(ariaHiddenWrites, 1, "aria-hidden must be written only once while yielded");
   assert.equal(ariaHiddenRemovals, 0);
 
+  guard.uninstall();
+});
+
+test("mo-vavexl: native bottom pill inputs, textareas, and contenteditable trigger beforeunload protection while buttons/checkboxes do not", () => {
+  const pillInput = makeFakeElement({
+    tagName: "INPUT",
+    value: "",
+    attrs: { type: "text" },
+    closestMatches: { "t3-native-bottom-pill": true },
+  });
+  const pillTextarea = makeFakeElement({
+    tagName: "TEXTAREA",
+    value: "",
+    closestMatches: { "t3-native-bottom-pill": true },
+  });
+  const pillEditable = makeFakeElement({
+    tagName: "DIV",
+    isContentEditable: true,
+    textContent: "",
+    attrs: { contenteditable: "true" },
+    closestMatches: { "t3-native-bottom-pill": true },
+  });
+  const pillCheckbox = makeFakeElement({
+    tagName: "INPUT",
+    value: "on",
+    attrs: { type: "checkbox" },
+    closestMatches: { "t3-native-bottom-pill": true },
+  });
+  const pillButton = makeFakeElement({
+    tagName: "BUTTON",
+    closestMatches: { "t3-native-bottom-pill": true },
+  });
+  const { documentImpl, windowImpl } = makeFakeDom({
+    editors: [pillInput, pillTextarea, pillEditable, pillCheckbox],
+    activeElement: null,
+  });
+  const clock = makeFakeClock(10_000);
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+    typingGraceMs: 10_000,
+    ...clock,
+  });
+  guard.install();
+
+  // Checkbox/button inside pill must NOT trigger typing/draft protection.
+  documentImpl.activeElement = pillCheckbox;
+  documentImpl.dispatch("keydown", { target: pillCheckbox, key: " " });
+  assert.equal(guard.getBlockReason(), null);
+  const checkboxEvent = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", checkboxEvent);
+  assert.equal(checkboxEvent.defaultPrevented, false);
+
+  documentImpl.activeElement = pillButton;
+  documentImpl.dispatch("keydown", { target: pillButton, key: "Enter" });
+  assert.equal(guard.getBlockReason(), null);
+
+  // Typing in pill text input triggers typing protection and blocks beforeunload.
+  documentImpl.activeElement = pillInput;
+  documentImpl.dispatch("keydown", { target: pillInput, key: "h" });
+  assert.equal(guard.getBlockReason(), "typing");
+  const typingEvent = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", typingEvent);
+  assert.equal(typingEvent.defaultPrevented, true);
+  assert.equal(typingEvent.returnValue, "");
+
+  // Typing grace expires -> idle again.
+  clock.advance(10_001);
+  assert.equal(guard.getBlockReason(), null);
+
+  // Draft text in pill textarea blocks beforeunload even when unfocused.
+  documentImpl.activeElement = null;
+  pillTextarea.value = "Approval note";
+  assert.equal(guard.getBlockReason(), "draft");
+  const textareaEvent = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", textareaEvent);
+  assert.equal(textareaEvent.defaultPrevented, true);
+
+  // Draft text in pill contenteditable blocks beforeunload.
+  pillTextarea.value = "";
+  pillEditable.textContent = "Markdown review note";
+  assert.equal(guard.getBlockReason(), "draft");
+  const editableEvent = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", editableEvent);
+  assert.equal(editableEvent.defaultPrevented, true);
+
+  guard.uninstall();
+});
+
+test("mo-vavexl: active update popup blocks second beforeunload within doubleUnloadWindowMs, idle timer, and preloadError until Reload click", () => {
+  const { documentImpl, windowImpl, body } = makeFakeDom();
+  windowImpl.location.protocol = "t3code:";
+  const clock = makeFakeClock(50_000);
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+    idleReloadDelayMs: 500,
+    pollIntervalMs: 250,
+    ...clock,
+  });
+  guard.install();
+
+  // First desktop beforeunload shows the "New version available" popup.
+  const first = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", first);
+  assert.equal(first.defaultPrevented, true);
+  assert.equal(body.children.length, 1);
+  assert.equal(guard.hasPendingReload(), true);
+  assert.equal(windowImpl.reloadCount, 0);
+
+  // Second beforeunload immediately within doubleUnloadWindowMs MUST stay blocked
+  // while the update popup is visible (never silently restart after showing popup).
+  clock.advance(500);
+  const second = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", second);
+  assert.equal(second.defaultPrevented, true);
+  assert.equal(second.returnValue, "");
+  assert.equal(body.children.length, 1);
+  assert.equal(windowImpl.reloadCount, 0);
+
+  // A subsequent vite:preloadError request (even with autoReload: true) stays deferred.
+  let preloadRan = 0;
+  const preloadRes = guard.requestReload(() => {
+    preloadRan += 1;
+    return true;
+  }, { reason: "vite:preloadError", autoReload: true });
+  assert.equal(preloadRes.reloaded, false);
+  assert.equal(preloadRes.deferred, true);
+  assert.equal(preloadRan, 0);
+
+  // Advancing idle/poll timers long past idleReloadDelayMs never reloads.
+  clock.advance(60_000);
+  assert.equal(preloadRan, 0);
+  assert.equal(windowImpl.reloadCount, 0);
+  assert.equal(body.children.length, 1);
+
+  // Another beforeunload within doubleUnloadWindowMs is STILL blocked.
+  const third = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", third);
+  assert.equal(third.defaultPrevented, true);
+  assert.equal(windowImpl.reloadCount, 0);
+
+  // Only explicit user click on Reload executes the reload.
+  body.children[0].children[1].children[0].click();
+  assert.equal(preloadRan, 1);
+  assert.equal(body.children.length, 0);
   guard.uninstall();
 });

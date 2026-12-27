@@ -4,7 +4,7 @@
  *
  * When a new version or reload request arrives, displays a non-intrusive
  * floating "New version available" popup with manual "Reload" and dismiss
- * actions. Automatic reload is disabled by default so ongoing typing, voice
+ * actions. Automatic reload is permanently disabled so ongoing typing, voice
  * input, or reading is never interrupted.
  */
 
@@ -187,6 +187,11 @@ export const COMPOSER_EDITOR_SELECTORS = Object.freeze([
   '[data-lexical-editor="true"]',
   '[role="textbox"][contenteditable]:not([contenteditable="false"])',
   'textarea:not([disabled]):not([readonly])',
+  '.t3-native-bottom-pill textarea:not([disabled]):not([readonly])',
+  '.t3-native-bottom-pill input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="file"]):not([disabled]):not([readonly])',
+  '.t3-native-bottom-pill [contenteditable="true"]',
+  '.t3-native-bottom-pill [contenteditable=""]',
+  '.t3-native-bottom-pill [contenteditable="plaintext-only"]',
 ]);
 
 export const ACTIVE_VOICE_DOM_SELECTORS = Object.freeze([
@@ -204,6 +209,19 @@ export const ACTIVE_VOICE_DOM_SELECTORS = Object.freeze([
 
 const COMPOSER_SCOPE_SELECTOR =
   '[data-testid*="composer"], [data-workspace-area="composer"], [data-lexical-editor="true"]';
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  "hidden",
+  "checkbox",
+  "radio",
+  "button",
+  "submit",
+  "reset",
+  "file",
+  "image",
+  "range",
+  "color",
+]);
 
 function isElementHiddenOrInert(element) {
   if (!element) return true;
@@ -224,6 +242,15 @@ function isIgnoredInputElement(element) {
   const className = typeof element.className === "string" ? element.className : "";
   // xterm.js uses a hidden helper textarea for terminal keyboard input.
   if (className.includes("xterm-helper-textarea")) return true;
+  const tag = String(element.tagName ?? "").toUpperCase();
+  if (tag === "INPUT") {
+    const rawType = typeof element.type === "string" && element.type
+      ? element.type
+      : typeof element.getAttribute === "function"
+        ? element.getAttribute("type") ?? "text"
+        : "text";
+    if (NON_TEXT_INPUT_TYPES.has(String(rawType).toLowerCase())) return true;
+  }
   if (typeof element.getAttribute === "function") {
     if (element.getAttribute("aria-disabled") === "true") return true;
     if (element.getAttribute("contenteditable") === "false") return true;
@@ -258,20 +285,31 @@ export function readEditorText(element) {
 export function isComposerElement(element) {
   if (!element || isIgnoredInputElement(element)) return false;
   const tag = String(element.tagName ?? "").toUpperCase();
+  const contentEditableAttr = typeof element.getAttribute === "function" ? element.getAttribute("contenteditable") : null;
+  const hasEditableContentAttr =
+    contentEditableAttr === "true" ||
+    contentEditableAttr === "" ||
+    contentEditableAttr === "plaintext-only";
   const isEditable =
     tag === "TEXTAREA" ||
+    tag === "INPUT" ||
     element.isContentEditable === true ||
     (typeof element.getAttribute === "function" &&
-      (element.getAttribute("contenteditable") === "true" ||
-        element.getAttribute("contenteditable") === "" ||
-        element.getAttribute("contenteditable") === "plaintext-only" ||
+      (hasEditableContentAttr ||
         element.getAttribute("role") === "textbox" ||
         element.getAttribute("data-lexical-editor") === "true"));
   if (!isEditable) return false;
   if (typeof element.closest === "function" && element.closest(COMPOSER_SCOPE_SELECTOR)) {
     return true;
   }
-  return tag === "TEXTAREA" || element.getAttribute?.("role") === "textbox" || element.getAttribute?.("data-lexical-editor") === "true";
+  return (
+    tag === "TEXTAREA" ||
+    tag === "INPUT" ||
+    element.isContentEditable === true ||
+    hasEditableContentAttr ||
+    element.getAttribute?.("role") === "textbox" ||
+    element.getAttribute?.("data-lexical-editor") === "true"
+  );
 }
 
 export function collectComposerEditors(documentImpl = globalThis.document ?? null) {
@@ -1251,26 +1289,10 @@ export function createReloadGuard({
 
   function scheduleIdleCheck() {
     if (!pendingReload || pendingReload.dismissed) return;
-    if (shouldBlockReload()) {
-      clearIdleTimer();
-      renderBanner();
-      return;
-    }
-    if (!pendingReload.autoReload) {
-      renderBanner();
-      return;
-    }
-    if (idleTimer !== null) return;
-    if (typeof resolvedSetTimeout !== "function") return;
-    idleTimer = resolvedSetTimeout(() => {
-      idleTimer = null;
-      if (!pendingReload || pendingReload.dismissed) return;
-      if (shouldBlockReload()) {
-        renderBanner();
-        return;
-      }
-      executeReload(pendingReload.run);
-    }, idleReloadDelayMs);
+    // Never auto-reload: always keep the manual "New version available" banner visible
+    // and wait for an explicit user click on Reload.
+    clearIdleTimer();
+    renderBanner();
   }
 
   function ensurePolling() {
@@ -1290,14 +1312,14 @@ export function createReloadGuard({
       windowImpl?.location?.reload?.();
       return true;
     },
-    { reason = "bundle-update", autoReload = false, version = null } = {},
+    { reason = "bundle-update", autoReload: _ignoredAutoReload = false, version = null } = {},
   ) {
     const blockReason = getBlockReason();
-    const shouldAutoReload = Boolean(autoReload);
+    // mo-vavexl invariant: never execute automatic reloads, even if a caller passes autoReload: true.
+    const shouldAutoReload = false;
     const normalizedVersion = typeof version === "string" && version.trim() ? version.trim() : null;
     const effectiveVersion = normalizedVersion ?? pendingReload?.version ?? null;
     if (
-      !shouldAutoReload &&
       STICKY_DISMISS_REASONS.has(reason) &&
       (dismissedReasons.has(reason) || (effectiveVersion !== null && effectiveVersion === dismissedVersion))
     ) {
@@ -1307,14 +1329,6 @@ export function createReloadGuard({
         blockReason,
         result: false,
         dismissed: true,
-      };
-    }
-    if (shouldAutoReload && !blockReason) {
-      return {
-        reloaded: true,
-        deferred: false,
-        blockReason: null,
-        result: executeReload(run),
       };
     }
     if (normalizedVersion !== null && normalizedVersion !== dismissedVersion) {
@@ -1445,12 +1459,16 @@ export function createReloadGuard({
     // always guard unload unless explicitly bypassed so pod-roll
     // reloadIgnoringCache() calls surface the manual "New version available"
     // popup instead of silently wiping the renderer. A second idle unload
-    // within doubleUnloadWindowMs is allowed through so clicking Close /
-    // menu Reload / Restore Default Frontend twice is never trapped.
+    // within doubleUnloadWindowMs is allowed through ONLY when no update
+    // banner is currently active/pending, so clicking Close / menu Reload /
+    // Restore Default Frontend twice on the same version is never trapped,
+    // while repeated programmatic reloads cannot bypass an active update popup.
     if (!blockReason && !desktop) return;
+    const hasActiveBanner = Boolean(pendingReload && !pendingReload.dismissed);
     if (desktop && !blockReason) {
       const currentNow = now();
       if (
+        !hasActiveBanner &&
         currentNow >= lastDesktopBlockedUnloadAt &&
         currentNow - lastDesktopBlockedUnloadAt <= doubleUnloadWindowMs
       ) {

@@ -760,9 +760,8 @@ class PatcherTests(unittest.TestCase):
         self.assertIn("trialGetSharedReloadGuard();", patched_preload)
         self.assertIn("trialGuardedReload(", patched_preload)
         self.assertIn("reason:`vite:preloadError`,autoReload:!1", patched_preload)
-        self.assertIn("return Boolean(trialRes.reloaded&&trialRes.result)", patched_preload)
+        self.assertIn("return Boolean((trialRes.reloaded&&trialRes.result)||trialRes.deferred)", patched_preload)
         self.assertIn("return new Promise(()=>{})", patched_preload)
-        self.assertNotIn("trialRes.deferred", patched_preload)
 
         patched_router = ns["ROUTER_IMPORTS"] + ns["patch_router_lazy_reload"](router_sample)
         self.assertIn("trialGuardedReload(", patched_router)
@@ -784,6 +783,49 @@ class PatcherTests(unittest.TestCase):
                 mjs.write_text(content)
                 res = subprocess.run(["node", "--check", str(mjs)], capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, res.stderr)
+
+            # Behavioral regression test (mo-vavexl): when trialGuardedReload defers
+            # vite:preloadError, preventDefault() MUST be called and dispatch returns a
+            # pending promise instead of throwing into TanStack Router / error boundaries.
+            stub_guard = Path(tmp) / "reload-guard.mjs"
+            stub_guard.write_text(
+                "export function guardedReload(_run, opts) {"
+                " globalThis.__calls.push(opts);"
+                " return { reloaded: false, deferred: true, blockReason: null, result: false };"
+                "}\n"
+                "export function getSharedReloadGuard() { globalThis.__sharedInit = true; }\n"
+                "export function allowChunkReload() { return true; }\n"
+            )
+            harness = Path(tmp) / "verify-preload.mjs"
+            preload_body = ns["patch_preload_helper_reload"](preload_sample)
+            harness.write_text(
+                'import assert from "node:assert/strict";\n'
+                'import { guardedReload as trialGuardedReload, getSharedReloadGuard as trialGetSharedReloadGuard, allowChunkReload as trialAllowChunkReload } from "./reload-guard.mjs";\n'
+                "globalThis.__calls = [];\n"
+                "const listeners = new Map();\n"
+                "let lastEvent = null;\n"
+                "globalThis.window = {\n"
+                "  sessionStorage: { getItem: () => null, setItem: () => {} },\n"
+                "  location: { reload: () => { throw new Error('must not auto-reload'); } },\n"
+                "  addEventListener: (type, fn) => { listeners.set(type, fn); },\n"
+                "  dispatchEvent: (ev) => { lastEvent = ev; const fn = listeners.get(ev.type); if (fn) fn(ev); },\n"
+                "};\n"
+                "globalThis.Event = class {\n"
+                "  constructor(type, opts = {}) { this.type = type; this.cancelable = Boolean(opts.cancelable); this.defaultPrevented = false; }\n"
+                "  preventDefault() { this.defaultPrevented = true; }\n"
+                "};\n"
+                + preload_body
+                + "\nf();\n"
+                + 'const ret = p(new Error("chunk failed"));\n'
+                + 'assert.equal(globalThis.__sharedInit, true);\n'
+                + 'assert.equal(globalThis.__calls.length, 1);\n'
+                + 'assert.equal(globalThis.__calls[0].reason, "vite:preloadError");\n'
+                + 'assert.equal(globalThis.__calls[0].autoReload, false);\n'
+                + 'assert.equal(lastEvent.defaultPrevented, true, "deferred vite:preloadError must call preventDefault()");\n'
+                + 'assert.ok(ret instanceof Promise, "prevented preload error must return a pending promise");\n'
+            )
+            run_res = subprocess.run(["node", str(harness)], capture_output=True, text=True)
+            self.assertEqual(run_res.returncode, 0, run_res.stderr + run_res.stdout)
 
     def test_patch_transcript_rail_registers_modules_and_transforms_timeline(self):
         ns = runpy.run_path(str(SRC / "patch-transcript-rail.py"))
