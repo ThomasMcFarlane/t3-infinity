@@ -153,7 +153,11 @@ export function createLegacyMomentoPillStore({ storage, windowObj } = {}) {
     },
     subscribe(listener) {
       if (typeof listener !== "function") return () => {};
+      const wasIdle = listeners.size === 0;
       ensureListeners();
+      if (wasIdle) {
+        lastNotifiedValue = readCurrent();
+      }
       listeners.add(listener);
       return () => {
         listeners.delete(listener);

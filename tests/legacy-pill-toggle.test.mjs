@@ -504,3 +504,43 @@ test("mo-6qitfr R1: getSnapshot() before cross-tab storage event never swallows 
 
   unsub();
 });
+
+test("mo-6qitfr R2: reconnecting after all subscribers detach refreshes baseline so subsequent toggle notifies", () => {
+  const storage = makeMemoryStorage();
+  const win = makeEventTargetWindow();
+  const store = createLegacyMomentoPillStore({ storage, windowObj: win });
+
+  // 1. Tab A subscribes (Labs open, value false), then unsubscribes (navigates to General).
+  const unsubA1 = store.subscribe(() => {});
+  assert.equal(store.getSnapshot(), false);
+  unsubA1();
+  assert.equal(win.listenerCount("storage"), 0);
+
+  // 2. Tab B changes the preference to ON while Tab A has zero subscribers.
+  storage.setItem(LEGACY_MOMENTO_PILL_STORAGE_KEY, "true");
+
+  // 3. Tab A returns to Labs (re-subscribes), sees true, and toggles OFF.
+  let notifications = 0;
+  const unsubA2 = store.subscribe(() => {
+    notifications += 1;
+  });
+  assert.equal(store.getSnapshot(), true);
+  store.setEnabled(false);
+  assert.equal(store.getSnapshot(), false);
+  assert.equal(notifications, 1, "must notify reconnected subscriber when toggling back to pre-idle value");
+
+  // 4. Verify reverse direction too (true -> idle -> Tab B sets false -> reconnect -> toggle true).
+  store.setEnabled(true);
+  unsubA2();
+  storage.setItem(LEGACY_MOMENTO_PILL_STORAGE_KEY, "false");
+  let notifications2 = 0;
+  const unsubA3 = store.subscribe(() => {
+    notifications2 += 1;
+  });
+  assert.equal(store.getSnapshot(), false);
+  store.setEnabled(true);
+  assert.equal(store.getSnapshot(), true);
+  assert.equal(notifications2, 1, "must notify reconnected subscriber in reverse direction too");
+
+  unsubA3();
+});
