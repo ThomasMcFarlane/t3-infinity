@@ -3182,6 +3182,84 @@ test("retry after timeout on a second deep-link reloads the second question URL 
   }
 });
 
+test("Retry prefers pending deep link when second navigation arrives before initial iframe load (mo-ra0rim R6)", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+  const panel = {
+    id: "custom-widget-r6",
+    title: "Custom Widget R6",
+    url: "https://widgets.example.com/embed/panel",
+    widgetProtocol: true,
+    deepLinkOrigins: ["https://widgets.example.com"],
+  };
+  const chatKey = "hq0:t-r6-retry-before-load";
+  const harness = createStatefulFrameHarness(panel, { chatKey });
+  let unregister = () => {};
+  try {
+    globalThis.window = harness.fakeWindow;
+    timers.install();
+    unregister = registerRightPanelOpener(chatKey, () => true);
+
+    // Cold deep-link 1 opens panel.
+    assert.equal(
+      openRightPanelDeepLink({
+        chatKey,
+        href: "https://widgets.example.com/questions/mo-ra0rim-1",
+        panels: [panel],
+      }),
+      true,
+    );
+    const t0 = harness.render();
+    assert.equal(
+      new URL(t0.props.children.props.src).searchParams.get("deep_link"),
+      "/questions/mo-ra0rim-1",
+    );
+
+    const posted = [];
+    const fakeIframeWin = { postMessage(msg, target) { posted.push({ msg, target }); } };
+    t0.props.children.props.ref({ contentWindow: fakeIframeWin });
+    // Intentionally withhold initial iframe onLoad() event!
+
+    // Second deep-link arrives before initial iframe load completes.
+    assert.equal(
+      openRightPanelDeepLink({
+        chatKey,
+        href: "https://widgets.example.com/questions/mo-ra0rim-2",
+        panels: [panel],
+      }),
+      true,
+    );
+    assert.equal(posted.length, 0, "expected link to queue as pending before iframe load");
+
+    // Cold widget never loads or emits t3:widget_ready and times out.
+    timers.advanceBy(WIDGET_BOOTSTRAP_TIMEOUT_MS);
+    const timedOut = harness.render();
+    assert.equal(timedOut.props["data-t3-right-panel-timeout"], "timeout");
+
+    // Click Retry: iframe must remount with question 2's deep_link, not question 1's.
+    const overlay = timedOut.props.children[1];
+    const actionsNode = overlay.props.children.props.children[2];
+    const retryBtn = actionsNode?.props?.children;
+    assert.ok(retryBtn?.type === "button" && typeof retryBtn.props.onClick === "function", "expected Retry button");
+    retryBtn.props.onClick();
+
+    const retried = harness.render();
+    const retriedIframe = Array.isArray(retried.props.children) ? retried.props.children[0] : retried.props.children;
+    assert.equal(retried.props["data-t3-right-panel-timeout"], undefined);
+    assert.equal(retried.props["data-t3-right-panel-loading"], "true");
+    assert.equal(
+      new URL(retriedIframe.props.src).searchParams.get("deep_link"),
+      "/questions/mo-ra0rim-2",
+    );
+    assert.notEqual(retriedIframe.props.key, t0.props.children.props.key);
+  } finally {
+    unregister();
+    harness.cleanup();
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+});
+
 test("restored/unconfigured fallback surface never gets embed origin or widget-protocol privileges (mo-ra0rim)", () => {
   const origWindow = globalThis.window;
   const listeners = new Map();

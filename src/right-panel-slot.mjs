@@ -1145,20 +1145,34 @@ export function RightPanelSurfaceFrame({
     ? React.useCallback(() => {
       frameLoadedRef.current = false;
       widgetReadyRef.current = false;
+      const pendingNav = currentFrameKey ? pendingRightPanelDeepLinks.get(currentFrameKey) : null;
       const lastNav = lastWidgetDeepLinkRef.current;
-      if (
-        activePanel
-        && currentFrameKey
-        && lastNav
-        && lastNav.frameKey === currentFrameKey
-        && lastNav.origin === activeOriginRef.current
-      ) {
+      const retryNav = (
+        pendingNav
+        && pendingNav.navigationMode !== "direct"
+        && pendingNav.origin === activeOriginRef.current
+      )
+        ? pendingNav
+        : (
+          lastNav
+          && lastNav.frameKey === currentFrameKey
+          && lastNav.origin === activeOriginRef.current
+            ? lastNav
+            : null
+        );
+      if (activePanel && currentFrameKey && retryNav) {
         const cacheKey = `${activePanel.id}\0${activePanel.url}`;
         mountUrlRef.current.delete(cacheKey);
+        lastWidgetDeepLinkRef.current = {
+          frameKey: currentFrameKey,
+          path: retryNav.path,
+          url: retryNav.url,
+          origin: retryNav.origin,
+        };
         pendingRightPanelDeepLinks.set(currentFrameKey, {
-          path: lastNav.path,
-          url: lastNav.url,
-          origin: lastNav.origin,
+          path: retryNav.path,
+          url: retryNav.url,
+          origin: retryNav.origin,
           appliedToSrc: false,
         });
       }
