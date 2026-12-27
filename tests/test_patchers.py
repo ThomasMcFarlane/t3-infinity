@@ -151,6 +151,8 @@ class PatcherTests(unittest.TestCase):
                 "momento-bridge.mjs",
                 "t3-composer-bridge.mjs",
                 "voice-dock.mjs",
+                "status-view-renderer.mjs",
+                "status-view-renderer.css",
             ):
                 self.assertTrue((assets / name).is_file(), f"Missing copied asset {name}")
 
@@ -163,6 +165,7 @@ class PatcherTests(unittest.TestCase):
             self.assertIn('/assets/right-panel-slot.css', index_html)
             self.assertIn('/assets/composer-widget-slot.css', index_html)
             self.assertIn('/assets/transcript-rail.css', index_html)
+            self.assertIn('/assets/status-view-renderer.css', index_html)
             self.assertNotIn('/assets/momento-bar.css', index_html)
 
     def test_patch_pending_imports_sidebar_group_and_orchestrator_helpers(self):

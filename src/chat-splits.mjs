@@ -1,5 +1,12 @@
 import { installMomentoBridge } from "./momento-bridge.mjs";
-import { getSharedComposerBridge, installComposerBridge, setHostOpenThreadHandler } from "./t3-composer-bridge.mjs";
+import { installStatusViewObserver } from "./status-view-renderer.mjs";
+import {
+  getSharedComposerBridge,
+  installComposerBridge,
+  parseOpenThreadTarget,
+  parseT3ThreadHref,
+  setHostOpenThreadHandler,
+} from "./t3-composer-bridge.mjs";
 import {
   AttentionFeedHost,
   getAttentionFeedRegistry,
@@ -983,12 +990,99 @@ export function createSplitWorkspace({
         handleTopLevelComposer: false,
         openThread,
       });
+      const openStatusViewThread = (threadLink) => {
+        if (typeof threadLink === "string") {
+          const parsed = parseT3ThreadHref(threadLink);
+          if (!parsed.ok) return { ok: false, error: parsed.error };
+          return openThread({
+            environmentId: parsed.environmentId,
+            threadId: parsed.threadId,
+            href: threadLink.trim(),
+          });
+        }
+        const parsed = parseOpenThreadTarget(threadLink);
+        if (!parsed.ok) return { ok: false, error: parsed.error };
+        return openThread({
+          environmentId: parsed.environmentId,
+          threadId: parsed.threadId,
+        });
+      };
+      const canHandleStatusViewAction = (action) => {
+        if (!action || typeof action !== "object") return false;
+        if (action.kind === "action_ref" && typeof action.actionRef === "string") {
+          const ref = action.actionRef.trim();
+          if (!ref) return false;
+          if (ref.toLowerCase().startsWith("t3-thread://")) {
+            return parseT3ThreadHref(ref).ok;
+          }
+          if (ref.startsWith("http://") || ref.startsWith("https://")) {
+            try {
+              const parsed = new URL(ref);
+              return parsed.protocol === "http:" || parsed.protocol === "https:";
+            } catch {
+              return false;
+            }
+          }
+          return false;
+        }
+        if (action.kind === "open_thread") {
+          if (typeof action.threadLink === "string") {
+            return parseT3ThreadHref(action.threadLink).ok;
+          }
+          return parseOpenThreadTarget(action.threadLink).ok;
+        }
+        return action.kind === "open_link";
+      };
+      const handleStatusViewAction = (action) => {
+        if (!action || typeof action !== "object") return { ok: false, error: "invalid action" };
+        if (action.kind === "open_thread" && action.threadLink) {
+          return openStatusViewThread(action.threadLink);
+        }
+        if (action.kind === "open_link" && typeof action.href === "string") {
+          try {
+            const parsed = new URL(action.href);
+            if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+              window.open?.(parsed.href, "_blank", "noopener,noreferrer");
+              return { ok: true };
+            }
+          } catch {
+            return { ok: false, error: "invalid action link" };
+          }
+          return { ok: false, error: "disallowed link protocol" };
+        }
+        if (action.kind === "action_ref" && typeof action.actionRef === "string") {
+          const ref = action.actionRef.trim();
+          if (!ref) return { ok: false, error: "empty actionRef" };
+          if (ref.toLowerCase().startsWith("t3-thread://")) {
+            return openStatusViewThread(ref);
+          }
+          if (ref.startsWith("http://") || ref.startsWith("https://")) {
+            try {
+              const parsed = new URL(ref);
+              if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+                window.open?.(parsed.href, "_blank", "noopener,noreferrer");
+                return { ok: true };
+              }
+            } catch {
+              return { ok: false, error: "invalid actionRef url" };
+            }
+          }
+          return { ok: false, error: "unsupported actionRef" };
+        }
+        return { ok: false, error: "unsupported action" };
+      };
+      const disposeStatusViews = installStatusViewObserver({
+        onOpenThread: openStatusViewThread,
+        onAction: handleStatusViewAction,
+        canHandleAction: canHandleStatusViewAction,
+      });
       return () => {
         warmEmbedRegistry?.syncPanes?.([]);
         feedRegistry.stop();
         disposeOpenThread();
         disposeComposer();
         disposeMomento();
+        disposeStatusViews();
       };
     }, []);
 
