@@ -463,6 +463,8 @@ export function SystemEventRow({
   return jsxsFn("div", {
     className: "t3-system-event-row",
     "data-t3-system-event": parsed.kind,
+    ...(parsed.questionId ? { "data-question-id": parsed.questionId } : {}),
+    ...(parsed.decision ? { "data-decision": parsed.decision } : {}),
     "data-user-message-attribution": "system-event",
     children,
   });

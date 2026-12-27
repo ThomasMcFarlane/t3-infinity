@@ -8,6 +8,9 @@ import {
   serialiseApprovalUserInput,
   serialiseHostApproval,
 } from "./host-approvals.mjs";
+import {
+  requestTranscriptJump,
+} from "./transcript-cards.mjs";
 
 const labels = {
   approval: "Approval",
@@ -1007,10 +1010,15 @@ export function createTrialPendingAtom(
 
       for (const target of emitTargets) {
         const title = target.shell.title ?? metadataMap.get(target.key)?.title ?? target.ref.threadId;
+        const itemId = entry.itemId ?? entry.questionId ?? entry.approvalId ?? null;
         for (const emit of emitKinds) {
           const scoped = scopedRequest({
             id: emit.id,
             kind: emit.kind,
+            ...(entry.questionId ? { questionId: entry.questionId } : {}),
+            ...(entry.approvalId ? { approvalId: entry.approvalId } : {}),
+            ...(itemId ? { itemId } : {}),
+            ...(entry.itemKind ? { itemKind: entry.itemKind } : {}),
             label: entry.label ?? null,
             count: entry.count ?? 1,
             createdAt: entry.updatedAt || 0,
@@ -1022,6 +1030,10 @@ export function createTrialPendingAtom(
               count: (existing.count ?? 1) + (scoped.count ?? 1),
               createdAt: Math.max(existing.createdAt || 0, scoped.createdAt || 0),
               label: existing.label ?? scoped.label,
+              ...(existing.questionId || scoped.questionId ? { questionId: existing.questionId ?? scoped.questionId } : {}),
+              ...(existing.approvalId || scoped.approvalId ? { approvalId: existing.approvalId ?? scoped.approvalId } : {}),
+              ...(existing.itemId || scoped.itemId ? { itemId: existing.itemId ?? scoped.itemId } : {}),
+              ...(existing.itemKind || scoped.itemKind ? { itemKind: existing.itemKind ?? scoped.itemKind } : {}),
             });
           } else {
             requests.set(scoped.key, scoped);
@@ -1036,7 +1048,9 @@ export function createTrialPendingAtom(
         && old.title === request.title
         && old.kind === request.kind
         && old.label === request.label
-        && old.count === request.count;
+        && old.count === request.count
+        && (old.itemId ?? null) === (request.itemId ?? null)
+        && (old.itemKind ?? null) === (request.itemKind ?? null);
     })) return previous;
     previous = next;
     latestRequests = next;
@@ -1174,11 +1188,64 @@ export function pendingThreadGroups(requests) {
   return [...groups.values()];
 }
 
-// Opening a thread from Pending focuses its newest request.
+function isSyntheticPendingId(id) {
+  if (typeof id !== "string") return true;
+  const trimmed = id.trim();
+  if (!trimmed) return true;
+  return trimmed.startsWith("shell-pending:")
+    || trimmed.startsWith("widget-attention:")
+    || trimmed.startsWith("widget-approval:");
+}
+
+function resolvePendingJumpItemId(request) {
+  if (!request || typeof request !== "object") return null;
+  const candidates = [
+    request.questionId,
+    request.approvalId,
+    request.itemId,
+    request.requestId,
+    request.id,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim() && !isSyntheticPendingId(candidate)) {
+      return candidate.trim();
+    }
+  }
+  return null;
+}
+
+function resolvePendingJumpKind(request) {
+  if (!request || typeof request !== "object") return "question";
+  if (request.itemKind === "question") return "question";
+  if (
+    request.itemKind === "approval"
+    || request.kind === "approval"
+    || request.kind === "widget_approval"
+    || request.kind === "secret_request"
+    || request.category === "approval"
+    || request.isApproval === true
+    || (typeof request.approvalId === "string" && request.approvalId.trim().length > 0)
+  ) {
+    return "approval";
+  }
+  return "question";
+}
+
+// Opening a thread from Pending focuses its newest request and jumps to its transcript card.
 export function selectPendingThread(thread) {
   const request = latestRequests.find((item) =>
     item.ref.environmentId === thread.environmentId && item.ref.threadId === thread.id);
-  if (request) selectRequest(request);
+  if (request) {
+    selectRequest(request);
+    requestTranscriptJump({
+      environmentId: request.ref.environmentId,
+      threadId: request.ref.threadId,
+      chatKey: request.threadKey,
+      kind: resolvePendingJumpKind(request),
+      id: resolvePendingJumpItemId(request),
+      label: request.label ?? null,
+    });
+  }
 }
 
 // Guard against settling a thread that still has an open Momento question or pending user question.
@@ -1234,6 +1301,15 @@ export function pendingFallbackRow({ jsx, group, labelsById, navigate, current }
           : "text-sidebar-foreground hover:bg-sidebar-row-hover"),
       onClick: () => {
         selectRequest(group.requests[0]);
+        const first = group.requests[0];
+        requestTranscriptJump({
+          environmentId: group.ref.environmentId,
+          threadId: group.ref.threadId,
+          chatKey: first?.threadKey ?? null,
+          kind: resolvePendingJumpKind(first),
+          id: resolvePendingJumpItemId(first),
+          label: first?.label ?? null,
+        });
         void navigate(group.ref);
       },
       children: [

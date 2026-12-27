@@ -256,6 +256,49 @@ function resolveTarget(rawTarget, { defaultChatKey = null, resolveThreadId = nul
   return null;
 }
 
+function normaliseAttentionItemId(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (
+    !trimmed
+    || trimmed.startsWith("widget-attention:")
+    || trimmed.startsWith("widget-approval:")
+    || trimmed.startsWith("shell-pending:")
+  ) {
+    return null;
+  }
+  return trimmed.slice(0, 160);
+}
+
+function normaliseAttentionItemKind(rawItem, approvalId) {
+  const raw = typeof rawItem?.itemKind === "string"
+    ? rawItem.itemKind
+    : typeof rawItem?.kind === "string"
+      ? rawItem.kind
+      : typeof rawItem?.category === "string"
+        ? rawItem.category
+        : "";
+  const lower = raw.trim().toLowerCase();
+  if (lower === "approval" || lower === "secret_request" || rawItem?.isApproval === true || approvalId) {
+    return "approval";
+  }
+  if (lower === "question") return "question";
+  return null;
+}
+
+function extractAttentionItemMeta(rawItem) {
+  const questionId = normaliseAttentionItemId(rawItem?.questionId ?? rawItem?.question_id);
+  const approvalId = normaliseAttentionItemId(rawItem?.approvalId ?? rawItem?.approval_id ?? rawItem?.requestId ?? rawItem?.request_id);
+  const itemId = approvalId ?? questionId ?? normaliseAttentionItemId(rawItem?.itemId ?? rawItem?.item_id ?? rawItem?.id);
+  const itemKind = normaliseAttentionItemKind(rawItem, approvalId);
+  return {
+    ...(questionId ? { questionId } : {}),
+    ...(approvalId ? { approvalId } : {}),
+    ...(itemId ? { itemId } : {}),
+    ...(itemKind ? { itemKind } : {}),
+  };
+}
+
 export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resolveThreadId = null } = {}) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   if (data.protocol !== WIDGET_PROTOCOL || data.type !== "t3:widget_attention") return null;
@@ -273,6 +316,7 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
       if (!target) continue;
       items.push({
         ...target,
+        ...extractAttentionItemMeta(rawItem),
         state: nextState,
         count: normaliseAttentionCount(rawItem.count, nextState),
         label: normaliseAttentionLabel(rawItem.label),
@@ -288,6 +332,7 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
     kind: "single",
     item: {
       ...target,
+      ...extractAttentionItemMeta(data),
       state: data.state,
       count: normaliseAttentionCount(data.count, data.state),
       label: normaliseAttentionLabel(data.label),
@@ -364,6 +409,10 @@ export function createWidgetAttentionStore({
           threadId: entry.threadId,
           ...(entry.rawThreadId ? { rawThreadId: entry.rawThreadId } : {}),
           ...(entry.project ? { project: entry.project } : {}),
+          ...(entry.questionId ? { questionId: entry.questionId } : {}),
+          ...(entry.approvalId ? { approvalId: entry.approvalId } : {}),
+          ...(entry.itemId ? { itemId: entry.itemId } : {}),
+          ...(entry.itemKind ? { itemKind: entry.itemKind } : {}),
           state: entry.state,
           count: entry.count,
           label: entry.label,
@@ -410,6 +459,7 @@ export function createWidgetAttentionStore({
       const persistedAlias = typeof item.rawThreadId === "string" && item.rawThreadId.trim()
         ? item.rawThreadId.trim()
         : null;
+      const itemMeta = extractAttentionItemMeta(item);
       const storedState = normalizeStoredAttentionState(item.state);
       const entry = Object.freeze({
         sourceId,
@@ -418,6 +468,10 @@ export function createWidgetAttentionStore({
         threadId: target.threadId,
         rawThreadId: target.rawThreadId ?? persistedAlias ?? null,
         project: target.project ?? null,
+        questionId: itemMeta.questionId ?? null,
+        approvalId: itemMeta.approvalId ?? null,
+        itemId: itemMeta.itemId ?? null,
+        itemKind: itemMeta.itemKind ?? null,
         state: storedState,
         count: normaliseAttentionCount(item.count, storedState),
         label: normaliseAttentionLabel(item.label),
@@ -441,6 +495,10 @@ export function createWidgetAttentionStore({
       && a.threadId === b.threadId
       && (a.rawThreadId ?? null) === (b.rawThreadId ?? null)
       && (a.project ?? null) === (b.project ?? null)
+      && (a.questionId ?? null) === (b.questionId ?? null)
+      && (a.approvalId ?? null) === (b.approvalId ?? null)
+      && (a.itemId ?? null) === (b.itemId ?? null)
+      && (a.itemKind ?? null) === (b.itemKind ?? null)
       && a.state === b.state
       && a.count === b.count
       && a.label === b.label;
@@ -509,6 +567,25 @@ export function createWidgetAttentionStore({
     const prev = sourceMap.get(tKey);
     const rawThreadId = item.rawThreadId ?? prev?.rawThreadId ?? null;
     const project = item.project ?? prev?.project ?? null;
+    const incomingKind = item.itemKind ?? (item.approvalId ? "approval" : item.questionId ? "question" : null);
+    const prevKind = prev?.itemKind ?? (prev?.approvalId ? "approval" : prev?.questionId ? "question" : null);
+    const kindChanged = Boolean(incomingKind && prevKind && incomingKind !== prevKind);
+    const itemKind = incomingKind ?? prevKind ?? null;
+    let questionId = null;
+    let approvalId = null;
+    if (itemKind === "approval") {
+      approvalId = item.approvalId ?? (!kindChanged ? (prev?.approvalId ?? null) : null);
+      questionId = item.questionId ?? (!kindChanged ? (prev?.questionId ?? null) : null);
+    } else if (itemKind === "question") {
+      questionId = item.questionId ?? (!kindChanged ? (prev?.questionId ?? null) : null);
+      approvalId = null;
+    } else {
+      questionId = item.questionId ?? prev?.questionId ?? null;
+      approvalId = item.approvalId ?? prev?.approvalId ?? null;
+    }
+    const itemId = item.itemId
+      ?? (itemKind === "question" ? questionId : (approvalId ?? questionId))
+      ?? (!kindChanged ? (prev?.itemId ?? null) : null);
     const storedState = normalizeStoredAttentionState(item.state);
     const next = Object.freeze({
       sourceId,
@@ -517,10 +594,14 @@ export function createWidgetAttentionStore({
       threadId: item.threadId,
       rawThreadId,
       project,
+      questionId,
+      approvalId,
+      itemId,
+      itemKind,
       state: storedState,
       count: item.count,
       label: item.label,
-      updatedAt: prev && entriesEqual(prev, { ...item, state: storedState, rawThreadId, project, sourceId }) ? prev.updatedAt : now(),
+      updatedAt: prev && entriesEqual(prev, { ...item, state: storedState, rawThreadId, project, questionId, approvalId, itemId, itemKind, sourceId }) ? prev.updatedAt : now(),
     });
 
     if (prev && entriesEqual(prev, next)) return false;
@@ -565,6 +646,25 @@ export function createWidgetAttentionStore({
           ? (existingInBatch.count ?? 1) + (item.count ?? 1)
           : item.count;
         const label = existingInBatch && isProjectOnly ? (existingInBatch.label ?? item.label) : item.label;
+        const incomingKind = item.itemKind ?? (item.approvalId ? "approval" : item.questionId ? "question" : null);
+        const batchKind = existingInBatch?.itemKind ?? (existingInBatch?.approvalId ? "approval" : existingInBatch?.questionId ? "question" : null);
+        const batchKindChanged = Boolean(incomingKind && batchKind && incomingKind !== batchKind);
+        const itemKind = incomingKind ?? batchKind ?? null;
+        let questionId = null;
+        let approvalId = null;
+        if (itemKind === "approval") {
+          approvalId = item.approvalId ?? (!batchKindChanged ? (existingInBatch?.approvalId ?? null) : null);
+          questionId = item.questionId ?? (!batchKindChanged ? (existingInBatch?.questionId ?? null) : null);
+        } else if (itemKind === "question") {
+          questionId = item.questionId ?? (!batchKindChanged ? (existingInBatch?.questionId ?? null) : null);
+          approvalId = null;
+        } else {
+          questionId = item.questionId ?? existingInBatch?.questionId ?? null;
+          approvalId = item.approvalId ?? existingInBatch?.approvalId ?? null;
+        }
+        const itemId = item.itemId
+          ?? (itemKind === "question" ? questionId : (approvalId ?? questionId))
+          ?? (!batchKindChanged ? (existingInBatch?.itemId ?? null) : null);
         const candidate = Object.freeze({
           sourceId,
           chatKey: item.chatKey,
@@ -572,10 +672,14 @@ export function createWidgetAttentionStore({
           threadId: item.threadId,
           rawThreadId,
           project,
+          questionId,
+          approvalId,
+          itemId,
+          itemKind,
           state: mergedState,
           count,
           label,
-          updatedAt: prev && entriesEqual(prev, { ...item, state: mergedState, count, label, rawThreadId, project, sourceId }) ? prev.updatedAt : now(),
+          updatedAt: prev && entriesEqual(prev, { ...item, state: mergedState, count, label, rawThreadId, project, questionId, approvalId, itemId, itemKind, sourceId }) ? prev.updatedAt : now(),
         });
         nextMap.set(tKey, candidate);
       }
