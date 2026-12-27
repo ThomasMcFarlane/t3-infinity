@@ -15,6 +15,7 @@ import {
 import {
   filterRows,
   retryDelay,
+  syncDelay,
   elapsed,
 } from "../overlay/apps/mobile/src/features/infinity/attention.ts";
 
@@ -91,4 +92,12 @@ test("reconnect grace is finite and jittered, and elapsed time handles clock ske
   assert.equal(retryDelay(bases.length), null);
   assert.equal(elapsed("1970-01-01T00:00:00Z", 61000), "1m 1s");
   assert.equal(elapsed("1970-01-01T00:00:01Z", 0), "0s");
+});
+
+test("a token retry deadline keeps sync silent without masking a denied login", () => {
+  const backoff = { code: "auth_backoff", retryAfterMs: 1900 };
+  assert.equal(syncDelay(backoff, false, 1), 1900);
+  assert.equal(syncDelay(backoff, false, 6), null);
+  assert.equal(syncDelay({ status: 403 }, false, 0), null);
+  assert.ok(syncDelay({ status: 503 }, true, 0) >= 250);
 });

@@ -14,7 +14,7 @@ import {
   type Feed,
   type Question,
 } from "./momento-api-client.mjs";
-import { retryDelay } from "./attention";
+import { syncDelay } from "./attention";
 
 const origin = process.env.EXPO_PUBLIC_MOMENTO_ORIGIN || DEFAULT_MOMENTO_BASE_URL;
 export const client = createMomentoApiClient({
@@ -70,7 +70,9 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
         );
         const error = pickHighestSeverityMomentoError(errors);
         const failed = questions.status === "rejected" || isMomentoAuthError(error);
-        const delay = failed && isTransientMomentoSyncError(error) ? retryDelay(attempt++) : null;
+        const delay = failed
+          ? syncDelay(error, isTransientMomentoSyncError(error), attempt++)
+          : null;
         if (!failed) attempt = 0;
         setSnapshot((previous) => {
           const feed = tasks.status === "fulfilled" ? tasks.value : previous.feed;

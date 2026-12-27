@@ -43,6 +43,17 @@ export function retryDelay(attempt: number, random = Math.random): number | null
   return base === undefined ? null : base + Math.round(random() * 250);
 }
 
+// A failed token exchange can put the shared client in backoff before the next
+// scheduled retry. Wait for that deadline without treating it as an auth denial.
+export function syncDelay(error: unknown, transient: boolean, attempt: number): number | null {
+  if (error && typeof error === "object" && "code" in error && error.code === "auth_backoff") {
+    const wait = "retryAfterMs" in error ? Number(error.retryAfterMs) : NaN;
+    const delay = retryDelay(attempt);
+    return delay !== null && Number.isFinite(wait) ? Math.max(wait, delay) : null;
+  }
+  return transient ? retryDelay(attempt) : null;
+}
+
 export function elapsed(start: string, now: number) {
   const seconds = Math.max(0, Math.floor((now - Date.parse(start)) / 1000));
   if (!Number.isFinite(seconds)) return "";
