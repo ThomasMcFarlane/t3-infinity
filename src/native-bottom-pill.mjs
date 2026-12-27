@@ -2580,11 +2580,14 @@ export function NativeBottomPill({
         const currentEntry = draftSaveQueueByQuestionRef.current.get(questionId);
         if (currentEntry !== entry) return;
         const status = typeof err?.status === "number" ? err.status : null;
-        if (status === 413 || status === 400) {
-          const msg = err instanceof Error && err.message
-            ? err.message
-            : "Draft could not be saved (32 KiB limit).";
-          setErrorByQuestionId((prev) => ({ ...prev, [questionId]: msg }));
+        if (status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+          entry.retriesExhausted = true;
+          if (status === 413 || status === 400) {
+            const msg = err instanceof Error && err.message
+              ? err.message
+              : "Draft could not be saved (32 KiB limit).";
+            setErrorByQuestionId((prev) => ({ ...prev, [questionId]: msg }));
+          }
           return;
         }
         // Re-queue failed prompts that do not have a newer queued edit and retry with backoff.
@@ -2600,13 +2603,19 @@ export function NativeBottomPill({
         }
         if (entry.retryAttempts < 4 && !inFlightSubmitIdsRef.current.has(questionId)) {
           entry.retryAttempts += 1;
-          const delayMs = Math.min(4000, 500 * (2 ** (entry.retryAttempts - 1)));
+          const baseDelayMs = Math.min(4000, 500 * (2 ** (entry.retryAttempts - 1)));
+          const retryAfterMs = typeof err?.retryAfterMs === "number" && Number.isFinite(err.retryAfterMs) && err.retryAfterMs > 0
+            ? Math.min(30000, err.retryAfterMs)
+            : 0;
+          const delayMs = Math.max(baseDelayMs, retryAfterMs);
           const retryId = setTimeout(() => {
             draftRetryTimersRef.current.delete(questionId);
             drainQuestionDraftQueue(questionId);
           }, delayMs);
           retryId?.unref?.();
           draftRetryTimersRef.current.set(questionId, retryId);
+        } else {
+          entry.retriesExhausted = true;
         }
       })
       .finally(() => {
@@ -2614,6 +2623,7 @@ export function NativeBottomPill({
         const currentEntry = draftSaveQueueByQuestionRef.current.get(questionId);
         if (
           currentEntry === entry
+          && !entry.retriesExhausted
           && entry.pendingPrompts.size > 0
           && !draftRetryTimersRef.current.has(questionId)
           && !inFlightSubmitIdsRef.current.has(questionId)
@@ -2635,11 +2645,12 @@ export function NativeBottomPill({
 
     let entry = draftSaveQueueByQuestionRef.current.get(question.id);
     if (!entry) {
-      entry = { inFlight: false, pendingPrompts: new Map(), retryAttempts: 0, keepalive: false };
+      entry = { inFlight: false, pendingPrompts: new Map(), retryAttempts: 0, retriesExhausted: false, keepalive: false };
       draftSaveQueueByQuestionRef.current.set(question.id, entry);
     }
     if (keepalive) entry.keepalive = true;
     entry.retryAttempts = 0;
+    entry.retriesExhausted = false;
     const existingRetry = draftRetryTimersRef.current.get(question.id);
     if (existingRetry) {
       clearTimeout(existingRetry);
@@ -2692,13 +2703,41 @@ export function NativeBottomPill({
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.addEventListener !== "function") return undefined;
     const flushAllPendingOnUnload = () => {
+      if (!client || typeof client.saveQuestionDraft !== "function") return;
+      const payloadsByQuestion = new Map();
+      const addPromptPayload = (questionId, prompt) => {
+        if (!questionId || !prompt?.id || inFlightSubmitIdsRef.current.has(questionId)) return;
+        const latestDraft = draftsByQuestionIdRef.current[questionId]?.[prompt.id]
+          ?? { selectedOptionIds: [], freeText: "" };
+        let map = payloadsByQuestion.get(questionId);
+        if (!map) {
+          map = {};
+          payloadsByQuestion.set(questionId, map);
+        }
+        map[prompt.id] = buildPromptDraftPayload(prompt, latestDraft);
+      };
       for (const [promptKey, timerId] of [...draftSaveTimersRef.current.entries()]) {
         clearTimeout(timerId);
         draftSaveTimersRef.current.delete(promptKey);
         const meta = pendingDraftMetaByPromptRef.current.get(promptKey);
-        if (meta) {
-          persistPromptDraft(meta.question, meta.prompt, undefined, { keepalive: true });
+        if (meta?.question?.id && meta?.prompt) {
+          addPromptPayload(meta.question.id, meta.prompt);
         }
+      }
+      for (const [questionId, entry] of draftSaveQueueByQuestionRef.current.entries()) {
+        if (!entry || entry.pendingPrompts.size === 0) continue;
+        for (const item of entry.pendingPrompts.values()) {
+          if (item?.prompt) {
+            addPromptPayload(questionId, item.prompt);
+          }
+        }
+        entry.pendingPrompts.clear();
+      }
+      for (const [questionId, batchPayload] of payloadsByQuestion.entries()) {
+        const serializedSize = JSON.stringify({ draft_answers: batchPayload, merge: true }).length;
+        if (serializedSize > 32768) continue;
+        Promise.resolve(client.saveQuestionDraft(questionId, batchPayload, { merge: true, keepalive: true }))
+          .catch(() => {});
       }
     };
     window.addEventListener("pagehide", flushAllPendingOnUnload);
@@ -2707,7 +2746,7 @@ export function NativeBottomPill({
       window.removeEventListener("pagehide", flushAllPendingOnUnload);
       window.removeEventListener("beforeunload", flushAllPendingOnUnload);
     };
-  }, [persistPromptDraft]);
+  }, [client]);
 
   const handleProjectIconError = useCallback((url) => {
     if (!url) return;

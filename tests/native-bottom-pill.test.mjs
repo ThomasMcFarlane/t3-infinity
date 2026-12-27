@@ -4480,3 +4480,162 @@ test("NativeBottomPill: serialized draft queue, stale refresh guard, failed subm
 
   host.cleanup();
 });
+
+test("NativeBottomPill: bounded draft retries (no tight loop on permanent/repeated errors) and keepalive unload flush behind in-flight save (mo-5kqpo9 R2)", async () => {
+  const baseQuestion = {
+    id: "moq-r2-retry-cap",
+    title: "Retry cap test",
+    status: "open",
+    project: "ThomasMcFarlane/t3-custom-frontend",
+    thread_key: "hq0:t-r2",
+    prompts: [
+      {
+        id: "q1",
+        prompt: "Step 1",
+        multi_select: true,
+        allow_free_text: true,
+        options: [
+          { id: "q1-a", label: "Option A" },
+          { id: "q1-b", label: "Option B" },
+        ],
+      },
+    ],
+  };
+
+  // Case 1: Permanent 404/405 must NOT retry at all (1 PUT only).
+  let permCalls = 0;
+  const permClient = {
+    async listQuestionsForThread() { return [baseQuestion]; },
+    async listIssues() { return []; },
+    async saveQuestionDraft() {
+      permCalls += 1;
+      const err = new Error("HTTP 404");
+      err.status = 404;
+      throw err;
+    },
+    startLiveUpdates() { return () => {}; },
+  };
+  const host1 = makeStatefulReact();
+  const render1 = () => {
+    host1.reset();
+    const out = NativeBottomPill({
+      React: host1.React,
+      jsx,
+      momentoOrigin: "https://momento.example",
+      apiClient: permClient,
+      widgetId: "native-pill-r2-perm",
+      context: { chatKey: "hq0:t-r2", threadId: "t-r2", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+    });
+    host1.flush();
+    return out;
+  };
+  render1();
+  await new Promise((r) => setTimeout(r, 15));
+  let tree1 = render1();
+  findOne(tree1, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+    .props.onClick({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 650));
+  assert.equal(permCalls, 1, "permanent 404 stops after 1 attempt with zero retries");
+  host1.cleanup();
+
+  // Case 2: Immediate auth_backoff rejection must NOT spin in a tight microtask loop.
+  let authCalls = 0;
+  const authClient = {
+    async listQuestionsForThread() { return [baseQuestion]; },
+    async listIssues() { return []; },
+    saveQuestionDraft() {
+      authCalls += 1;
+      const err = new Error("auth_backoff");
+      err.code = "auth_backoff";
+      err.retryAfterMs = 2000;
+      return Promise.reject(err);
+    },
+    startLiveUpdates() { return () => {}; },
+  };
+  const host2 = makeStatefulReact();
+  const render2 = () => {
+    host2.reset();
+    const out = NativeBottomPill({
+      React: host2.React,
+      jsx,
+      momentoOrigin: "https://momento.example",
+      apiClient: authClient,
+      widgetId: "native-pill-r2-auth",
+      context: { chatKey: "hq0:t-r2", threadId: "t-r2", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+    });
+    host2.flush();
+    return out;
+  };
+  render2();
+  await new Promise((r) => setTimeout(r, 15));
+  let tree2 = render2();
+  findOne(tree2, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+    .props.onClick({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(authCalls, 1, "immediate auth_backoff rejection waits for backoff timer instead of spinning");
+  host2.cleanup();
+
+  // Case 3: Unload (pagehide) flushes pendingPrompts queued behind an in-flight save with keepalive: true.
+  const unloadCalls = [];
+  let releaseFirstSave = null;
+  const unloadClient = {
+    async listQuestionsForThread() { return [baseQuestion]; },
+    async listIssues() { return []; },
+    saveQuestionDraft(id, draftAnswers, opts) {
+      unloadCalls.push({ id, draftAnswers: JSON.parse(JSON.stringify(draftAnswers)), opts });
+      if (unloadCalls.length === 1) {
+        return new Promise((resolve) => { releaseFirstSave = resolve; });
+      }
+      return Promise.resolve({ ...baseQuestion, draft_answers: draftAnswers });
+    },
+    startLiveUpdates() { return () => {}; },
+  };
+  const listeners = new Map();
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    addEventListener(name, fn) { listeners.set(name, fn); },
+    removeEventListener(name) { listeners.delete(name); },
+  };
+  try {
+    const host3 = makeStatefulReact();
+    const render3 = () => {
+      host3.reset();
+      const out = NativeBottomPill({
+        React: host3.React,
+        jsx,
+        momentoOrigin: "https://momento.example",
+        apiClient: unloadClient,
+        widgetId: "native-pill-r2-unload",
+        context: { chatKey: "hq0:t-r2", threadId: "t-r2", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+      });
+      host3.flush();
+      return out;
+    };
+    render3();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree3 = render3();
+    // First click starts slow in-flight save.
+    findOne(tree3, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree3 = render3();
+    // Second click queues behind in-flight save.
+    findOne(tree3, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-b")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(unloadCalls.length, 1, "second click queued behind in-flight save");
+    // Fire pagehide while first save is still in flight.
+    listeners.get("pagehide")?.();
+    assert.equal(unloadCalls.length, 2, "pagehide immediately flushed queued pendingPrompts");
+    assert.equal(unloadCalls[1].opts?.keepalive, true, "unload flush used keepalive: true");
+    assert.deepEqual(unloadCalls[1].draftAnswers?.q1?.selected_option_ids, ["q1-a", "q1-b"], "unload flush sent latest combined selection");
+    releaseFirstSave?.({ ...baseQuestion, draft_answers: null });
+    host3.cleanup();
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
