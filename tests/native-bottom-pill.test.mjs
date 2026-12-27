@@ -1276,7 +1276,7 @@ test("mo-lsmwj9 R1 fixes: stale refresh cannot resurrect answered question, sele
           subject: { node: "hq0" },
           target: { host: "prod-db" },
           grant_scope: "thread_tree",
-          expires_at: "2026-12-26T00:00:00Z",
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
           controls: [{ type: "duration_select", requested_secs: 86400 }],
         },
       }],
@@ -2925,18 +2925,20 @@ test("mo-h1d9zw R2 fixes (findings 2-8): canonical /p/ URLs, hidden-char scan on
   assert.ok(findOne(liveCard, (n) => n.props?.["data-t3-duration-input"] === "qa-live-r2"), "mo-2qrref custom input preserved");
   assert.ok(findOne(liveCard, (n) => n.props?.["data-t3-pill-open-thread"] === "true"), "Momento approval shows T3 link in thread scope");
 
-  // Finding 6: Expired Momento approval disables Approve and blocks submission
+  // Expired Momento approval is filtered out of the active Approvals counter and list
   findOne(apprLiveTree, (n) => n.props?.["data-t3-pill-back-list"] === "true").props.onClick({ preventDefault() {}, stopPropagation() {} });
-  const apprExpTree = openApprovalRow(renderAppr(), renderAppr, "momento:qa-expired-r2");
-  const expCard = findOne(apprExpTree, (n) => n.props?.["data-t3-momento-approval-id"] === "qa-expired-r2");
-  assert.ok(expCard);
-  const expBadge = findOne(expCard, (n) => n.props?.["data-ap-expiry"] === "1");
-  assert.equal(expBadge?.props?.children, "Expired");
-  assert.match(expBadge?.props?.className ?? "", /\bis-expired\b/);
-  const expApproveBtn = findOne(expCard, (n) => n.props?.["data-t3-momento-decision"] === "approved");
-  assert.equal(expApproveBtn?.props?.disabled, true, "Approve button MUST be disabled when expired");
-  await expApproveBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
-  assert.equal(answerCalls, 0, "expired approval must NOT call answerQuestion on approve");
+  const apprListAfterBack = renderAppr();
+  assert.equal(
+    findOne(apprListAfterBack, (n) => n.props?.["data-t3-pill-approval-row"] === "momento:qa-expired-r2"),
+    null,
+    "expired Momento approval must be filtered out of the active Approvals list",
+  );
+  const approvalTabBtn = findOne(apprListAfterBack, (n) => n.props?.["data-t3-pill-tab"] === "approval");
+  assert.equal(
+    collectText(approvalTabBtn).trim(),
+    "2",
+    "Approvals counter must exclude expired approvals (1 host + 1 live Momento = 2)",
+  );
 
   // C. Active tab: /p/ URLs (board link in header, issue link on row), project/thread line in thread scope, seconds in elapsed clock, T3 links
   const ownTree = renderPill({ initialExpanded: true, initialTab: "own" });
@@ -7567,4 +7569,104 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
     expectedApprovalCount: 2,
     expectedQuestionCount: 2,
   });
+});
+
+test("mo-ug8ly5: filters expired approvals (expires_at <= now or status === 'expired') out of Approvals counter and list", () => {
+  const now = Date.now();
+  const pastIso = new Date(now - 60_000).toISOString();
+  const futureIso = new Date(now + 600_000).toISOString();
+
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const questions = [
+    {
+      id: "qa-live-exp-test",
+      title: "Live DB lease",
+      status: "open",
+      project: "DynacomSolutions/ContractFinder",
+      thread_id: "t-exp-1",
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Live DB lease",
+        expires_at: futureIso,
+      },
+    },
+    {
+      id: "qa-past-exp-test",
+      title: "Expired by timestamp",
+      status: "open",
+      project: "DynacomSolutions/ContractFinder",
+      thread_id: "t-exp-1",
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Expired by timestamp",
+        expires_at: pastIso,
+      },
+    },
+    {
+      id: "qa-status-exp-test",
+      title: "Expired by status",
+      status: "expired",
+      project: "DynacomSolutions/ContractFinder",
+      thread_id: "t-exp-1",
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Expired by status",
+        expires_at: futureIso,
+      },
+    },
+  ];
+
+  // Mixed: 1 live + 2 expired -> counter shows 1, only live row renders
+  const host1 = makeStatefulReact();
+  host1.reset();
+  const mixedTree = NativeBottomPill({
+    React: host1.React,
+    jsx,
+    momentoOrigin: "https://momento.dynacom.dev",
+    apiClient: fakeClient,
+    widgetId: "native-pill-expired-filter-mixed",
+    context: { chatKey: "hq0:t-exp-1", threadId: "t-exp-1", environmentId: "hq0", scope: "inbox" },
+    initialExpanded: true,
+    initialTab: "approval",
+    initialQuestions: questions,
+    disableLiveUpdates: true,
+  });
+  host1.flush();
+  host1.cleanup();
+
+  const apTab = findOne(mixedTree, (n) => n.props?.["data-t3-pill-tab"] === "approval");
+  assert.ok(apTab, "Approvals tab should render when 1 live approval exists");
+  assert.equal(collectText(apTab).trim(), "1", "Approvals counter must only count non-expired approvals");
+  const rows = findNodes(mixedTree, (n) => typeof n.props?.["data-t3-pill-approval-row"] === "string");
+  assert.equal(rows.length, 1, "only non-expired approval row must render");
+  assert.equal(rows[0].props["data-t3-pill-approval-row"], "momento:qa-live-exp-test");
+
+  // Only expired approvals -> pill hides completely (returns null)
+  const host2 = makeStatefulReact();
+  host2.reset();
+  const expiredOnlyTree = NativeBottomPill({
+    React: host2.React,
+    jsx,
+    momentoOrigin: "https://momento.dynacom.dev",
+    apiClient: fakeClient,
+    widgetId: "native-pill-expired-filter-only",
+    context: { chatKey: "hq0:t-exp-1", threadId: "t-exp-1", environmentId: "hq0", scope: "inbox" },
+    initialExpanded: true,
+    initialTab: "approval",
+    initialQuestions: questions.slice(1),
+    disableLiveUpdates: true,
+  });
+  host2.flush();
+  host2.cleanup();
+  assert.equal(expiredOnlyTree, null, "pill must hide when all approvals are expired and no other items exist");
 });

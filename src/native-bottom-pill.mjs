@@ -2046,6 +2046,14 @@ export function formatGrantScope(scope) {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
+export function isApprovalExpired(item, nowMs = Date.now()) {
+  if (!item || typeof item !== "object") return false;
+  if (String(item.status ?? "").toLowerCase() === "expired") return true;
+  const expiresAt = item.approval?.expires_at ?? item.approval?.expiry ?? item.expires_at ?? item.expiresAt ?? item.expiry ?? null;
+  if (!expiresAt) return false;
+  return formatExpiryCountdown(expiresAt, nowMs).expired;
+}
+
 export function formatExpiryCountdown(expiresAt, nowMs = Date.now()) {
   if (!expiresAt) {
     return { label: "No expiry", expired: false, urgent: false, remainingMs: null };
@@ -3719,8 +3727,9 @@ export function NativeBottomPill({
   }, [hostApprovalsStore, chatKey, scope]);
   const hostApprovals = useSyncExternalStore(subscribeApprovals, getApprovalsSnapshot, getApprovalsSnapshot);
   const enrichedHostApprovals = useMemoHook(
-    () => enrichHostApprovalsForPill(hostApprovals, context, allowedIconOrigins),
-    [hostApprovals, context, allowedIconOrigins],
+    () => enrichHostApprovalsForPill(hostApprovals, context, allowedIconOrigins)
+      .filter((item) => !isApprovalExpired(item, nowMs)),
+    [hostApprovals, context, allowedIconOrigins, nowMs],
   );
 
   // Fetch questions and pinned-feed task data from Momento API (1:1 parity with /embed/pinned-feed).
@@ -4061,8 +4070,8 @@ export function NativeBottomPill({
   );
 
   const momentoApprovals = useMemoHook(
-    () => scopedQuestionsAll.filter((q) => isApprovalQuestion(q)),
-    [scopedQuestionsAll],
+    () => scopedQuestionsAll.filter((q) => isApprovalQuestion(q) && !isApprovalExpired(q, nowMs)),
+    [scopedQuestionsAll, nowMs],
   );
 
   const scopedIssues = useMemoHook(
@@ -4147,7 +4156,7 @@ export function NativeBottomPill({
     }
   }, [expandedApprovalKey, enrichedHostApprovals, momentoApprovals]);
 
-  const hostApprovalCount = Array.isArray(hostApprovals) ? hostApprovals.length : 0;
+  const hostApprovalCount = enrichedHostApprovals.length;
   const questionCount = regularQuestions.length;
   const approvalCount = hostApprovalCount + momentoApprovals.length;
   const activeCount = activeTasks.length;
@@ -4487,9 +4496,12 @@ export function NativeBottomPill({
   }, [onVisibilityChange, widgetId, isVisible, chatKey]);
 
   // Live 1s clock for active elapsed seconds and approval expiry countdowns.
+  const hasExpiringHostApprovals = enrichedHostApprovals.some(
+    (h) => Boolean(h?.expires_at ?? h?.expiresAt ?? h?.expiry),
+  );
   const needsLiveTick = isVisible
     && !disableLiveUpdates
-    && (activeCount > 0 || waitingCount > 0 || momentoApprovals.length > 0);
+    && (activeCount > 0 || waitingCount > 0 || momentoApprovals.length > 0 || hasExpiringHostApprovals);
   useEffect(() => {
     if (!needsLiveTick || typeof window === "undefined" || typeof window.setInterval !== "function") {
       return undefined;
