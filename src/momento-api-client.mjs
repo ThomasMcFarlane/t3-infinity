@@ -1904,21 +1904,28 @@ export function createMomentoApiClient({
     "image/webp",
     "image/gif",
   ]);
+  const ATTACHMENT_PATH_RE = /^\/api\/v1\/projects\/([^/]+)\/([^/]+)\/attachments\/([^/]+)$/;
+  const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c)/i;
 
   function sanitizeSameOriginAttachmentUrl(rawUrl) {
     if (typeof rawUrl !== "string") return null;
     const trimmed = rawUrl.trim();
-    if (!trimmed || trimmed.startsWith("//") || /[\u0000-\u001F\u007F]/.test(trimmed)) return null;
-    if (trimmed.startsWith("/api/v1/")) {
-      if (trimmed.includes("..")) return null;
-      return trimmed;
-    }
+    if (!trimmed || trimmed.startsWith("//") || /[\u0000-\u001F\u007F\\]/.test(trimmed)) return null;
+    if (ENCODED_TRAVERSAL_RE.test(trimmed)) return null;
     try {
-      const parsed = new URL(trimmed);
+      const parsed = trimmed.startsWith("/")
+        ? new URL(trimmed, validOrigin)
+        : new URL(trimmed);
       if (parsed.username || parsed.password) return null;
       if (parsed.origin !== validOrigin) return null;
-      if (!parsed.pathname.startsWith("/api/v1/") || parsed.pathname.includes("..")) return null;
-      return parsed.href;
+      if (parsed.search || parsed.hash) return null;
+      const rawPath = trimmed.startsWith("/") ? trimmed : parsed.pathname;
+      const rawSegments = rawPath.split("/");
+      if (rawSegments.some((seg) => seg === "." || seg === "..")) return null;
+      const match = ATTACHMENT_PATH_RE.exec(parsed.pathname);
+      if (!match) return null;
+      if (match.slice(1).some((seg) => seg === "." || seg === "..")) return null;
+      return trimmed.startsWith("/") ? parsed.pathname : parsed.href;
     } catch {
       return null;
     }
@@ -1940,7 +1947,10 @@ export function createMomentoApiClient({
       const mediaType = rawCt.split(";")[0]?.trim().toLowerCase() ?? "";
       if (!ALLOWED_ATTACHMENT_IMAGE_TYPES.has(mediaType)) return null;
       if (typeof response.blob === "function") {
-        return await response.blob();
+        const blob = await response.blob();
+        const blobType = String(blob?.type ?? "").split(";")[0].trim().toLowerCase();
+        if (blobType && !ALLOWED_ATTACHMENT_IMAGE_TYPES.has(blobType)) return null;
+        return blob;
       }
       if (typeof response.arrayBuffer === "function" && typeof Blob === "function") {
         const buf = await response.arrayBuffer();

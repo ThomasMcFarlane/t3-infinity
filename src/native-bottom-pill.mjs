@@ -177,7 +177,8 @@ function buildMonogram(name) {
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 const MAX_IMAGE_DATA_URI_BYTES = 262_144;
 const SAFE_RASTER_DATA_URI_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+=*$/i;
-const SAFE_MOMENTO_ATTACHMENT_PATH_RE = /^\/api\/v1\/projects\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/attachments\/[A-Za-z0-9._-]+(?:\?[A-Za-z0-9._=&%-]*)?$/;
+const SAFE_MOMENTO_ATTACHMENT_PATH_RE = /^\/api\/v1\/projects\/([^/]+)\/([^/]+)\/attachments\/([^/]+)$/;
+const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c)/i;
 const STANDALONE_IMAGE_LINE_RE = /^!\[([^\]]*)\]\(([^)\s]+(?:\s+"[^"]*")?)\)$/;
 
 export function safeQuestionLinkHref(rawHref) {
@@ -224,8 +225,19 @@ export function safeQuestionImageUrl(rawUrl, momentoOrigin = null) {
   }
 
   if (trimmed.startsWith("/")) {
-    if (trimmed.includes("..") || !SAFE_MOMENTO_ATTACHMENT_PATH_RE.test(trimmed)) return null;
-    return { url: trimmed, needsAuth: true, kind: "attachment" };
+    if (trimmed.includes("\\") || ENCODED_TRAVERSAL_RE.test(trimmed)) return null;
+    const rawSegments = trimmed.split("/");
+    if (rawSegments.some((seg) => seg === "." || seg === "..")) return null;
+    try {
+      const baseOrigin = momentoOrigin ? new URL(String(momentoOrigin)).origin : "https://momento.invalid";
+      const parsed = new URL(trimmed, baseOrigin);
+      if (parsed.origin !== baseOrigin || parsed.search || parsed.hash) return null;
+      const match = SAFE_MOMENTO_ATTACHMENT_PATH_RE.exec(parsed.pathname);
+      if (!match || match.slice(1).some((seg) => seg === "." || seg === "..")) return null;
+      return { url: parsed.pathname, needsAuth: true, kind: "attachment" };
+    } catch {
+      return null;
+    }
   }
 
   try {
@@ -241,9 +253,19 @@ export function safeQuestionImageUrl(rawUrl, momentoOrigin = null) {
         normalizedMomentoOrigin = null;
       }
       if (normalizedMomentoOrigin && parsed.origin === normalizedMomentoOrigin) {
-        if (parsed.pathname.startsWith("/api/v1/") && !parsed.pathname.includes("..")) {
-          return { url: parsed.href, needsAuth: true, kind: "attachment" };
+        if (
+          !trimmed.includes("\\")
+          && !ENCODED_TRAVERSAL_RE.test(trimmed)
+          && !parsed.search
+          && !parsed.hash
+          && !parsed.pathname.split("/").some((seg) => seg === "." || seg === "..")
+        ) {
+          const match = SAFE_MOMENTO_ATTACHMENT_PATH_RE.exec(parsed.pathname);
+          if (match && !match.slice(1).some((seg) => seg === "." || seg === "..")) {
+            return { url: parsed.href, needsAuth: true, kind: "attachment" };
+          }
         }
+        return null;
       }
     }
 
@@ -2631,6 +2653,7 @@ export function NativeBottomPill({
   const fetchedIconAttemptedRef = useRef(new Set());
   const fetchedImageAttemptedRef = useRef(new Set());
   const imageObjectUrlsRef = useRef(new Map());
+  const imageAbortByUrlRef = useRef(new Map());
   const voiceTargetIdRef = useRef(null);
 
   const handleProjectIconError = useCallback((url) => {
@@ -2687,10 +2710,19 @@ export function NativeBottomPill({
     return null;
   }, [momentoOrigin, resolvedImageUrls]);
 
-  // Revoke any created blob object URLs on unmount.
+  // Revoke any created blob object URLs and abort in-flight image fetches on unmount.
   useEffect(() => {
     const objectUrls = imageObjectUrlsRef.current;
+    const abortByUrl = imageAbortByUrlRef.current;
     return () => {
+      for (const ac of abortByUrl.values()) {
+        try {
+          ac.abort();
+        } catch {
+          // Best-effort abort.
+        }
+      }
+      abortByUrl.clear();
       for (const objUrl of objectUrls.values()) {
         try {
           globalThis?.URL?.revokeObjectURL?.(objUrl);
@@ -3310,8 +3342,20 @@ export function NativeBottomPill({
       }
     }
 
-    // Revoke object URLs that are no longer needed by any open question.
+    // Abort in-flight fetches and revoke object URLs that are no longer needed.
     const objectUrls = imageObjectUrlsRef.current;
+    const abortByUrl = imageAbortByUrlRef.current;
+    for (const [url, ac] of abortByUrl.entries()) {
+      if (!activeUrls.has(url)) {
+        try {
+          ac.abort();
+        } catch {
+          // Best-effort abort.
+        }
+        abortByUrl.delete(url);
+        fetchedImageAttemptedRef.current.delete(url);
+      }
+    }
     const removedUrls = [];
     for (const [url, objUrl] of objectUrls.entries()) {
       if (!activeUrls.has(url)) {
@@ -3339,12 +3383,12 @@ export function NativeBottomPill({
     }
     if (needed.length === 0) return undefined;
 
-    const ac = new AbortController();
-    const startedUrls = [];
     for (const url of needed) {
+      const ac = new AbortController();
+      abortByUrl.set(url, ac);
       fetchedImageAttemptedRef.current.add(url);
-      startedUrls.push(url);
       void client.fetchAttachmentBlob(url, ac.signal).then((blob) => {
+        if (abortByUrl.get(url) === ac) abortByUrl.delete(url);
         if (ac.signal.aborted) {
           fetchedImageAttemptedRef.current.delete(url);
           return;
@@ -3368,6 +3412,7 @@ export function NativeBottomPill({
           return { ...prev, [url]: objUrl };
         });
       }).catch(() => {
+        if (abortByUrl.get(url) === ac) abortByUrl.delete(url);
         if (ac.signal.aborted) {
           fetchedImageAttemptedRef.current.delete(url);
           return;
@@ -3375,14 +3420,7 @@ export function NativeBottomPill({
         setResolvedImageUrls((prev) => ({ ...prev, [url]: null }));
       });
     }
-    return () => {
-      ac.abort();
-      for (const url of startedUrls) {
-        if (!objectUrls.has(url)) {
-          fetchedImageAttemptedRef.current.delete(url);
-        }
-      }
-    };
+    return undefined;
   }, [client, momentoOrigin, scopedQuestionsAll]);
 
   // Resolve Bearer-authenticated Momento API project icons into cached data URIs.

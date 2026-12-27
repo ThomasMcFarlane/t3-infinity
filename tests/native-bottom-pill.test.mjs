@@ -4118,6 +4118,16 @@ test("mo-ftoz84: safeQuestionImageUrl validates attachment/https/raster data URL
   assert.equal(rejectedCross, null);
   assert.equal(fetchCalls.length, 0, "must never send request or Bearer auth to cross-origin URL");
 
+  // Path traversal and encoded traversal MUST be rejected
+  assert.equal(safeQuestionImageUrl("/api/v1/projects/../../attachments/x", origin), null);
+  assert.equal(safeQuestionImageUrl("/api/v1/projects/o/r/attachments/%2e%2e", origin), null);
+  assert.equal(safeQuestionImageUrl("/api/v1/projects/o/r/attachments/foo%2fbar", origin), null);
+  assert.equal(safeQuestionImageUrl("/api/v1/projects/o/r/attachments/foo%5cbar", origin), null);
+  assert.equal(await client.fetchAttachmentBlob("/api/v1/projects/../../attachments/x"), null);
+  assert.equal(await client.fetchAttachmentBlob("/api/v1/projects/o/r/attachments/%2e%2e"), null);
+  assert.equal(await client.fetchAttachmentBlob("/api/v1/projects/o/r/attachments/foo%2fbar"), null);
+  assert.equal(fetchCalls.length, 0, "traversal URLs must never trigger fetch");
+
   // Same-origin relative attachment URL fetches with Bearer auth
   const blob = await client.fetchAttachmentBlob("/api/v1/projects/o/r/attachments/ok-1");
   assert.ok(blob);
