@@ -13882,36 +13882,180 @@ test("mo-ajjo9e: non-transient 4xx errors (400/404/422) surface immediately with
   }
 });
 
-test("mo-ajjo9e: live SSE event clears loadError and cancels pending silent retry timer", async () => {
+test("mo-ajjo9e R1-2: incoming SSE event does NOT clear active 403/503 loadError until data refresh succeeds", async () => {
+  // Case A: continuing 403 must stay visible when unrelated SSE events arrive, then clear on refresh success.
+  {
+    const host = makeStatefulReact();
+    let onRefresh;
+    let onEvent;
+    let shouldFail = false;
+    const cachedQuestion = {
+      id: "q-sse-keep-403",
+      title: "Cached question",
+      status: "open",
+      thread_key: "hq0:t-1",
+      prompts: [{ id: "p-1", prompt: "Keep?", options: [{ id: "yes", label: "Yes" }] }],
+    };
+    const client = {
+      resetAuthBackoff() {},
+      async listQuestions() {
+        if (shouldFail) {
+          const err = new Error("HTTP 403");
+          err.status = 403;
+          throw err;
+        }
+        return [cachedQuestion];
+      },
+      async listIssues() {
+        return [];
+      },
+      startLiveUpdates(opts) {
+        onRefresh = opts.onRefresh;
+        onEvent = opts.onEvent;
+        return () => {};
+      },
+    };
+
+    const renderPill = () => {
+      host.reset();
+      const t = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: client,
+        hostApprovalsStore: null,
+        context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      });
+      host.flush();
+      return t;
+    };
+
+    renderPill();
+    await new Promise((r) => setTimeout(r, 15));
+
+    shouldFail = true;
+    onRefresh();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), "403 must surface banner");
+
+    // Unrelated SSE event must NOT hide active 403 loadError.
+    onEvent({ kind: "issue.updated" }, "evt-1", "issue.updated");
+    assert.ok(
+      findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+      "SSE event must not clear active 403 loadError",
+    );
+
+    // Only a succeeding data refresh clears loadError.
+    shouldFail = false;
+    onRefresh();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+      null,
+      "successful data refresh must clear loadError",
+    );
+    host.cleanup();
+  }
+
+  // Case B: regular SSE events during persistent 503 outage must NOT reset silent retry attempts.
+  {
+    const host = makeStatefulReact();
+    let onRefresh;
+    let onEvent;
+    let calls = 0;
+    const client = {
+      resetAuthBackoff() {},
+      async listQuestions() {
+        calls += 1;
+        const err = new Error("HTTP 503");
+        err.status = 503;
+        throw err;
+      },
+      async listIssues() {
+        const err = new Error("HTTP 503");
+        err.status = 503;
+        throw err;
+      },
+      startLiveUpdates(opts) {
+        onRefresh = opts.onRefresh;
+        onEvent = opts.onEvent;
+        return () => {};
+      },
+    };
+
+    const renderPill = () => {
+      host.reset();
+      const t = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: client,
+        hostApprovalsStore: null,
+        silentRetryDelays: [15, 15],
+        silentRetryJitterMs: 0,
+        context: { chatKey: "hq0:t-503", threadId: "t-503", environmentId: "hq0", scope: "thread" },
+      });
+      host.flush();
+      return t;
+    };
+
+    renderPill();
+    await new Promise((r) => setTimeout(r, 10));
+    onEvent({ kind: "issue.updated" }, "evt-503-1", "issue.updated");
+    await new Promise((r) => setTimeout(r, 20));
+    onEvent({ kind: "issue.updated" }, "evt-503-2", "issue.updated");
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.ok(calls >= 3, `expected silent retries to exhaust despite SSE events, got ${calls} calls`);
+    assert.ok(
+      findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+      "persistent 503 outage must surface even when regular SSE events arrive",
+    );
+    host.cleanup();
+  }
+});
+
+test("mo-ajjo9e R1-3: switching projects clears previous project's cached questions and tasks during outage", async () => {
   const host = makeStatefulReact();
-  let onRefresh;
-  let onEvent;
-  let calls = 0;
+  let currentProject = "org/project-a";
   let shouldFail = false;
-  const cachedQuestion = {
-    id: "q-sse-reset",
-    title: "Cached question",
-    status: "open",
-    thread_key: "hq0:t-1",
-    prompts: [{ id: "p-1", prompt: "Keep?", options: [{ id: "yes", label: "Yes" }] }],
-  };
+
   const client = {
     resetAuthBackoff() {},
-    async listQuestions() {
-      calls += 1;
+    async listQuestions({ project }) {
       if (shouldFail) {
-        const err = new Error("HTTP 403");
-        err.status = 403;
+        const err = new Error("HTTP 503");
+        err.status = 503;
         throw err;
       }
-      return [cachedQuestion];
-    },
-    async listIssues() {
+      if (project === "org/project-a" || !project) {
+        return [{
+          id: "q-proj-a",
+          title: "Project A secret question",
+          project: "org/project-a",
+          status: "open",
+          prompts: [{ id: "p-1", prompt: "Proceed?", options: [{ id: "yes", label: "Yes" }] }],
+        }];
+      }
       return [];
     },
-    startLiveUpdates(opts) {
-      onRefresh = opts.onRefresh;
-      onEvent = opts.onEvent;
+    async listIssues({ project }) {
+      if (shouldFail) {
+        const err = new Error("HTTP 503");
+        err.status = 503;
+        throw err;
+      }
+      if (project === "org/project-a") {
+        return [{
+          id: "mo-proj-a",
+          title: "Project A active task",
+          project: "org/project-a",
+          status: "in_progress",
+        }];
+      }
+      return [];
+    },
+    startLiveUpdates() {
       return () => {};
     },
   };
@@ -13924,25 +14068,130 @@ test("mo-ajjo9e: live SSE event clears loadError and cancels pending silent retr
       momentoOrigin: "https://momento.dynacom.dev",
       apiClient: client,
       hostApprovalsStore: null,
-      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      silentRetryDelays: [100, 100],
+      silentRetryJitterMs: 0,
+      context: { scope: "project", projectKey: currentProject, chatKey: "" },
     });
     host.flush();
     return t;
   };
 
   renderPill();
-  await new Promise((r) => setTimeout(r, 15));
+  await new Promise((r) => setTimeout(r, 25));
+  const treeA = renderPill();
+  assert.ok(treeA, "project A pill should render with cached items");
+  assert.equal(findOne(treeA, (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
 
+  // Switch to project B during a 503 outage (silent retry active).
   shouldFail = true;
-  onRefresh();
-  await new Promise((r) => setTimeout(r, 20));
-  assert.ok(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"));
+  currentProject = "org/project-b";
+  const treeBImmediate = renderPill();
+  assert.equal(treeBImmediate, null, "project B must NOT show project A cached items immediately on switch");
 
-  // A live SSE event proves Momento is reachable again and clears loadError immediately.
-  shouldFail = false;
-  onEvent({ kind: "issue.updated" }, "evt-1", "issue.updated");
-  assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+  await new Promise((r) => setTimeout(r, 30));
+  const treeBDuringRetry = renderPill();
+  assert.equal(treeBDuringRetry, null, "project B must NOT show project A cached items during silent retry outage");
   host.cleanup();
+});
+
+test("mo-ajjo9e R1-4: SSE-only 401/403/404/422 errors surface promptly and feed-only 404 is not swallowed", async () => {
+  for (const status of [401, 403, 404, 422]) {
+    const host = makeStatefulReact();
+    let onError;
+    const client = {
+      resetAuthBackoff() {},
+      async listQuestions() {
+        return [{
+          id: `q-sse-${status}`,
+          title: "Open question",
+          status: "open",
+          thread_key: "hq0:t-1",
+          prompts: [{ id: "p-1", prompt: "Ok?", options: [{ id: "yes", label: "Yes" }] }],
+        }];
+      },
+      async listIssues() {
+        return [];
+      },
+      startLiveUpdates(opts) {
+        onError = opts.onError;
+        return () => {};
+      },
+    };
+
+    const renderPill = () => {
+      host.reset();
+      const t = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: client,
+        hostApprovalsStore: null,
+        context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      });
+      host.flush();
+      return t;
+    };
+
+    renderPill();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+
+    const err = new Error(`SSE HTTP ${status}`);
+    err.status = status;
+    onError(err);
+    assert.ok(
+      findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+      `SSE-only HTTP ${status} must surface Momento sync paused promptly`,
+    );
+    host.cleanup();
+  }
+
+  // Feed-only 404 must NOT be masked by a successful questions request.
+  {
+    const host = makeStatefulReact();
+    const client = {
+      resetAuthBackoff() {},
+      async listQuestions() {
+        return [{
+          id: "q-feed-404",
+          title: "Open question",
+          status: "open",
+          thread_key: "hq0:t-feed",
+          prompts: [{ id: "p-1", prompt: "Ok?", options: [{ id: "yes", label: "Yes" }] }],
+        }];
+      },
+      async listIssues() {
+        const err = new Error("Feed Not Found");
+        err.status = 404;
+        throw err;
+      },
+      startLiveUpdates() {
+        return () => {};
+      },
+    };
+
+    const renderPill = () => {
+      host.reset();
+      const t = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: client,
+        hostApprovalsStore: null,
+        context: { chatKey: "hq0:t-feed", threadId: "t-feed", environmentId: "hq0", scope: "thread" },
+      });
+      host.flush();
+      return t;
+    };
+
+    renderPill();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(
+      findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+      "feed-only HTTP 404 must surface Momento sync paused even when questions succeed",
+    );
+    host.cleanup();
+  }
 });
 
 test("mo-rr0n3q R2: listQuestionsForThread prioritizes auth and non-transient 4xx errors over earlier 503 without silent retry", async () => {

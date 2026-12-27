@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   RETRY_BASE_MS,
   RETRY_MAX_MS,
+  SSE_MIN_HEALTHY_MS,
   SSE_RETRY_BASE_MS,
   SSE_RETRY_JITTER_MS,
   SSE_RETRY_MAX_MS,
@@ -328,5 +329,97 @@ test("mo-ajjo9e: startLiveUpdates reconnects quickly with jittered backoff after
     assert.ok(refreshCount <= 1, "at most one refresh on stream reopen");
   } finally {
     globalThis.setTimeout = origSetTimeout;
+  }
+});
+
+test("mo-ajjo9e R1-1: immediate SSE 200 close backs off exponentially and only resets after min healthy duration", async () => {
+  assert.equal(SSE_MIN_HEALTHY_MS, 5_000);
+  let streamCalls = 0;
+  let fakeNow = 1_000;
+  const origSetTimeout = globalThis.setTimeout;
+  const reconnectDelays = [];
+
+  const client = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    now: () => fakeNow,
+    sseDebounceMs: 10,
+    sseReconnectRandom: () => 0,
+    sseMinHealthyMs: 5_000,
+    tokenExchangeImpl: async () => ({ token: "tok-test", expiresAt: new Date(fakeNow + 600_000).toISOString() }),
+    fetchImpl: async (url) => {
+      if (String(url).includes("/api/v1/events/stream")) {
+        streamCalls += 1;
+        return new Response("", {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return new Response("[]", { status: 200 });
+    },
+  });
+
+  try {
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms === 5_000 || ms === 15_000) {
+        // Ignore healthy timer and token exchange timeout in this test.
+        return { unref() {} };
+      }
+      if (ms >= 250 && ms <= 30_000) {
+        reconnectDelays.push(ms);
+        if (reconnectDelays.length <= 5) {
+          return origSetTimeout(fn, 5, ...args);
+        }
+        return { unref() {} };
+      }
+      return origSetTimeout(fn, ms, ...args);
+    };
+
+    const stop = client.startLiveUpdates({
+      intervalMs: 0,
+      onOpen: () => {
+        if (streamCalls === 4) {
+          // Simulate a stream that stayed open for the full healthy window before closing.
+          fakeNow += 5_000;
+        }
+      },
+      onRefresh: () => {},
+    });
+
+    await new Promise((r) => origSetTimeout(r, 120));
+    stop();
+
+    assert.deepEqual(
+      reconnectDelays.slice(0, 4),
+      [250, 500, 1000, 250],
+      `expected exponential backoff [250, 500, 1000] on rapid 200 closes and reset to 250 after healthy >=5s stream, got ${JSON.stringify(reconnectDelays)}`,
+    );
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
+});
+
+test("mo-ajjo9e R1-4: SSE non-200 errors attach err.status for 401/403/404/422", async () => {
+  for (const status of [401, 403, 404, 422]) {
+    const errors = [];
+    const client = createMomentoApiClient({
+      origin: "https://momento.dynacom.dev",
+      tokenExchangeImpl: async () => ({ token: `tok-${status}`, expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+      fetchImpl: async (url) => {
+        if (String(url).includes("/api/v1/events/stream")) {
+          return new Response("Denied", { status });
+        }
+        return new Response("[]", { status: 200 });
+      },
+    });
+
+    const stop = client.startLiveUpdates({
+      intervalMs: 0,
+      onError: (err) => { errors.push(err); },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    stop();
+
+    assert.ok(errors.length >= 1, `expected onError for SSE HTTP ${status}`);
+    assert.equal(errors[0].status, status, `expected err.status=${status}, got ${errors[0].status}`);
   }
 });

@@ -98,6 +98,17 @@ import {
 export { DEFAULT_DURATION_STOPS_SECS, resolveDurationControlSpec };
 
 const EMPTY_LIST = Object.freeze([]);
+const EMPTY_FEED_STATE = Object.freeze({
+  loaded: false,
+  project: null,
+  projectThreadLink: null,
+  hasCompleteCounts: false,
+  scopedItems: EMPTY_LIST,
+  activeTasks: EMPTY_LIST,
+  waitingTasks: EMPTY_LIST,
+  treeThreadKeys: null,
+  activeTreeIssueIds: null,
+});
 const MAX_SETTLED_QUESTION_IDS = 200;
 const SETTLED_QUESTION_TTL_MS = 60_000;
 export const REFRESH_SILENT_RETRY_DELAYS_MS = Object.freeze([250, 500, 1000, 1500, 2000, 2500]);
@@ -4299,17 +4310,7 @@ export function NativeBottomPill({
   const [activeTab, setActiveTab] = useState(initialTab);
   const [rawQuestions, setRawQuestions] = useState(() => (Array.isArray(initialQuestions) ? initialQuestions : EMPTY_LIST));
   const [rawIssues, setRawIssues] = useState(() => (Array.isArray(initialIssues) ? initialIssues : EMPTY_LIST));
-  const [feedState, setFeedState] = useState(() => ({
-    loaded: false,
-    project: null,
-    projectThreadLink: null,
-    hasCompleteCounts: false,
-    scopedItems: EMPTY_LIST,
-    activeTasks: EMPTY_LIST,
-    waitingTasks: EMPTY_LIST,
-    treeThreadKeys: null,
-    activeTreeIssueIds: null,
-  }));
+  const [feedState, setFeedState] = useState(() => EMPTY_FEED_STATE);
   const [serverProjectIcons, setServerProjectIcons] = useState(() => ({}));
   const [resolvedIconDataUris, setResolvedIconDataUris] = useState(() => ({}));
   const [resolvedImageUrls, setResolvedImageUrls] = useState(() => ({}));
@@ -5410,17 +5411,7 @@ export function NativeBottomPill({
       setErrorMessage(null);
       setLoadError(null);
       setRetrying(false);
-      setFeedState({
-        loaded: false,
-        project: null,
-        projectThreadLink: null,
-        hasCompleteCounts: false,
-        scopedItems: EMPTY_LIST,
-        activeTasks: EMPTY_LIST,
-        waitingTasks: EMPTY_LIST,
-        treeThreadKeys: null,
-        activeTreeIssueIds: null,
-      });
+      setFeedState(EMPTY_FEED_STATE);
     }
   }, [chatKey, cancelHeightTransition, cancelRefreshRetryTimer]);
 
@@ -5432,8 +5423,20 @@ export function NativeBottomPill({
       lastSettledSeqRef.current = ++refreshSeqRef.current;
       cancelRefreshRetryTimer();
       refreshRetryAttemptRef.current = 0;
+      rawQuestionsRef.current = EMPTY_LIST;
+      setRawQuestions(EMPTY_LIST);
+      setRawIssues(EMPTY_LIST);
+      setQuestionsLoaded(Boolean(disableLiveUpdates));
+      setExpandedInputId(null);
+      setExpandedApprovalKey(null);
+      setErrorByQuestionId({});
+      setDraftErrorByQuestionId({});
+      setErrorMessage(null);
+      setLoadError(null);
+      setRetrying(false);
+      setFeedState(EMPTY_FEED_STATE);
     }
-  }, [refreshScopeKey, cancelRefreshRetryTimer]);
+  }, [refreshScopeKey, disableLiveUpdates, cancelRefreshRetryTimer]);
 
   // Keep right-panel bridge availability reactive (matching Momento EmbedWidgetFrame).
   useEffect(() => {
@@ -5731,7 +5734,8 @@ export function NativeBottomPill({
 
     // Never allow a superseded failing refresh to commit an error or schedule a
     // delayed retry while a newer refresh is already in flight.
-    if ((authErr || (!qOk && firstErr)) && seq !== refreshSeqRef.current) {
+    const nonTransientFeedErr = !iOk && iErr && !isTransientMomentoSyncError(iErr) ? iErr : null;
+    if ((authErr || (!qOk && firstErr) || nonTransientFeedErr) && seq !== refreshSeqRef.current) {
       return;
     }
     lastAppliedSeqRef.current = seq;
@@ -5853,7 +5857,14 @@ export function NativeBottomPill({
     if (qOk) {
       cancelRefreshRetryTimer();
       refreshRetryAttemptRef.current = 0;
-      setLoadError(null);
+      if (nonTransientFeedErr) {
+        const msg = nonTransientFeedErr instanceof Error && nonTransientFeedErr.message
+          ? nonTransientFeedErr.message
+          : "Unable to load Momento updates.";
+        setLoadError(msg);
+      } else {
+        setLoadError(null);
+      }
       for (const [questionId, entry] of draftSaveQueueByQuestionRef.current.entries()) {
         if (
           entry?.authBlocked
@@ -5935,11 +5946,20 @@ export function NativeBottomPill({
       onRefresh: () => {
         void refreshData(ac.signal);
       },
+      onError: (err) => {
+        if (ac.signal.aborted || !isMountedRef.current || !err) return;
+        const status = typeof err?.status === "number" ? err.status : null;
+        if (isMomentoAuthError(err) || status === 404 || status === 422) {
+          cancelRefreshRetryTimer();
+          refreshRetryAttemptRef.current = 0;
+          const msg = err instanceof Error && err.message
+            ? err.message
+            : "Unable to load Momento updates.";
+          setLoadError(msg);
+        }
+      },
       onEvent: (evt, _id, eventName) => {
         if (ac.signal.aborted) return;
-        cancelRefreshRetryTimer();
-        refreshRetryAttemptRef.current = 0;
-        setLoadError(null);
         const rawType = (typeof evt?.kind === "string" && evt.kind.trim())
           || (typeof evt?.type === "string" && evt.type.trim())
           || (typeof eventName === "string" ? eventName.trim() : "");
@@ -6171,30 +6191,35 @@ export function NativeBottomPill({
   }, [client, refreshData, disableLiveUpdates, recordSettledQuestion, effectiveAttentionStore]);
 
   // Apply fail-closed scoping to questions and issues.
-  const effectiveProjectKey = feedState.loaded ? (feedState.project ?? projectKey) : projectKey;
+  // Never display cached items from a previous scope/project during a scope switch.
+  const isStaleScopeData = prevScopeKeyRef.current !== refreshScopeKey;
+  const visibleRawQuestions = isStaleScopeData ? EMPTY_LIST : rawQuestions;
+  const visibleRawIssues = isStaleScopeData ? EMPTY_LIST : rawIssues;
+  const visibleFeedState = isStaleScopeData ? EMPTY_FEED_STATE : feedState;
+  const effectiveProjectKey = visibleFeedState.loaded ? (visibleFeedState.project ?? projectKey) : projectKey;
 
   const combinedSubtaskThreadKeys = useMemoHook(() => {
     const out = new Set();
-    if (Array.isArray(feedState.treeThreadKeys)) {
-      for (const k of feedState.treeThreadKeys) {
+    if (Array.isArray(visibleFeedState.treeThreadKeys)) {
+      for (const k of visibleFeedState.treeThreadKeys) {
         if (typeof k === "string" && k.trim()) out.add(k.trim());
       }
     }
     for (const k of hostDescendantThreadKeys) out.add(k);
     return [...out];
-  }, [feedState.treeThreadKeys, hostDescendantThreadKeys]);
+  }, [visibleFeedState.treeThreadKeys, hostDescendantThreadKeys]);
 
   const scopedQuestionsAll = useMemoHook(
-    () => filterQuestionsByScope(rawQuestions, {
+    () => filterQuestionsByScope(visibleRawQuestions, {
       scope,
       projectKey: effectiveProjectKey,
       threadId,
       chatKey,
       environmentId,
       subtaskThreadKeys: combinedSubtaskThreadKeys,
-      issueIds: scope === "thread" ? feedState.activeTreeIssueIds : undefined,
+      issueIds: scope === "thread" ? visibleFeedState.activeTreeIssueIds : undefined,
     }).filter((q) => !q?.status || q.status === "open"),
-    [rawQuestions, scope, effectiveProjectKey, threadId, chatKey, environmentId, combinedSubtaskThreadKeys, feedState.activeTreeIssueIds],
+    [visibleRawQuestions, scope, effectiveProjectKey, threadId, chatKey, environmentId, combinedSubtaskThreadKeys, visibleFeedState.activeTreeIssueIds],
   );
 
   const regularQuestions = useMemoHook(
@@ -6208,8 +6233,8 @@ export function NativeBottomPill({
   );
 
   const expiredMomentoApprovals = useMemoHook(
-    () => rawQuestions.filter((q) => isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs)),
-    [rawQuestions, effectiveNowMs],
+    () => visibleRawQuestions.filter((q) => isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs)),
+    [visibleRawQuestions, effectiveNowMs],
   );
 
   const expiredApprovalIds = useMemoHook(() => {
@@ -6230,7 +6255,7 @@ export function NativeBottomPill({
   }, [expiredMomentoApprovals, expiredHostApprovals]);
 
   const scopedIssues = useMemoHook(
-    () => (feedState.loaded ? feedState.scopedItems : filterIssuesByScope(rawIssues, {
+    () => (visibleFeedState.loaded ? visibleFeedState.scopedItems : filterIssuesByScope(visibleRawIssues, {
       scope,
       projectKey,
       threadId,
@@ -6238,14 +6263,14 @@ export function NativeBottomPill({
       environmentId,
       subtaskThreadKeys: combinedSubtaskThreadKeys,
     })),
-    [feedState.loaded, feedState.scopedItems, rawIssues, scope, projectKey, threadId, chatKey, environmentId, combinedSubtaskThreadKeys],
+    [visibleFeedState.loaded, visibleFeedState.scopedItems, visibleRawIssues, scope, projectKey, threadId, chatKey, environmentId, combinedSubtaskThreadKeys],
   );
 
   const { active: activeTasks, waiting: waitingTasks } = useMemoHook(
-    () => (feedState.loaded
-      ? { active: feedState.activeTasks, waiting: feedState.waitingTasks }
+    () => (visibleFeedState.loaded
+      ? { active: visibleFeedState.activeTasks, waiting: visibleFeedState.waitingTasks }
       : partitionScopedIssues(scopedIssues)),
-    [feedState.loaded, feedState.activeTasks, feedState.waitingTasks, scopedIssues],
+    [visibleFeedState.loaded, visibleFeedState.activeTasks, visibleFeedState.waitingTasks, scopedIssues],
   );
 
   // Resolve Bearer-authenticated Momento API project icons into cached data URIs.
