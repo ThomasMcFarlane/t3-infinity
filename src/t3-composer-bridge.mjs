@@ -254,6 +254,12 @@ export function validateRightPanelEntry(rawEntry) {
     navigationMode = trimmedMode;
   }
 
+  let widgetProtocol;
+  if (rawEntry.widgetProtocol !== undefined && rawEntry.widgetProtocol !== null) {
+    if (typeof rawEntry.widgetProtocol !== "boolean") return null;
+    widgetProtocol = rawEntry.widgetProtocol;
+  }
+
   const entry = {
     id: rawId,
     title,
@@ -263,6 +269,7 @@ export function validateRightPanelEntry(rawEntry) {
   if (iconUrl !== undefined) entry.iconUrl = iconUrl;
   if (scopes !== undefined) entry.scopes = scopes;
   if (navigationMode !== undefined) entry.navigationMode = navigationMode;
+  if (widgetProtocol !== undefined) entry.widgetProtocol = widgetProtocol;
   return Object.freeze(entry);
 }
 

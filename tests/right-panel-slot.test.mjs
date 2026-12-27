@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
 import {
   RIGHT_PANELS_STORAGE_KEY,
   RightPanelSurfaceFrame,
+  WIDGET_BOOTSTRAP_TIMEOUT_MS,
   WIDGET_PROTOCOL,
   buildRightPanelContextMessage,
   buildRightPanelThreadTitlesMap,
@@ -12,8 +14,11 @@ import {
   getRightPanelIconComponent,
   handleRightPanelMessage,
   isTrustedMomentoRightPanel,
+  isWidgetProtocolRightPanel,
   loadRightPanelsFromGlobals,
   mergeRightPanelLists,
+  openRightPanelDeepLink,
+  registerRightPanelOpener,
   resolveRightPanelIconUrl,
   resolveRightPanelUrl,
   validateRightPanelEntry,
@@ -2522,4 +2527,1050 @@ test("mo-xhe8u7 R5-4: non-Momento right panel does not receive active threadTitl
     "hq0:t-secret": "Private Secret Thread Title",
     "t-secret": "Private Secret Thread Title",
   });
+});
+
+test("mo-ra0rim: openRightPanelDeepLink seeds pending deep link before synchronous opener and RightPanelSurfaceFrame shields frame-0 unavailable flash", async () => {
+  const {
+    openRightPanelDeepLink,
+    registerRightPanelOpener,
+    resetRightPanelDeepLinksForTests,
+  } = await import("../src/right-panel-slot.mjs");
+  const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+  const darkStore = { subscribe: () => () => {}, getSnapshot: () => "dark" };
+  const momentPanel = {
+    id: "momento",
+    title: "Momento",
+    url: "https://momento.example.com/embed/panel?scope={scope}&theme={theme}&parentOrigin={origin}",
+  };
+
+  resetRightPanelDeepLinksForTests();
+  const origWindow = globalThis.window;
+  const winListeners = new Map();
+  const fakeWindow = {
+    location: { origin: "https://t3.example.com" },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    dispatchMessage(event) {
+      for (const fn of [...(winListeners.get("message") ?? [])]) fn(event);
+    },
+  };
+  globalThis.window = fakeWindow;
+
+  try {
+    // 1. Synchronous opener mounting RightPanelSurfaceFrame sees ?deep_link=... on frame 0
+    const slots = [];
+    const effects = [];
+    let idx = 0;
+    const statefulReact = {
+      useState(init) {
+        const i = idx++;
+        if (!(i in slots)) slots[i] = typeof init === "function" ? init() : init;
+        return [slots[i], (next) => { slots[i] = typeof next === "function" ? next(slots[i]) : next; }];
+      },
+      useRef(init) {
+        const i = idx++;
+        if (!(i in slots)) slots[i] = { current: init };
+        return slots[i];
+      },
+      useMemo(fn) { return fn(); },
+      useCallback(fn) { return fn; },
+      useSyncExternalStore(_sub, getSnap) { return getSnap(); },
+      useEffect(fn, deps) {
+        const i = idx++;
+        const prev = effects[i];
+        const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, j) => !Object.is(d, prev.deps[j]));
+        if (changed) {
+          if (prev?.cleanup) prev.cleanup();
+          const cleanup = fn();
+          effects[i] = { deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+        }
+      },
+    };
+    const renderFrame = (overrides = {}) => {
+      idx = 0;
+      return RightPanelSurfaceFrame({
+        React: statefulReact,
+        jsx,
+        surface: { id: "custom-panel:momento", kind: "custom-panel", panelId: "momento", title: "Momento", url: momentPanel.url },
+        visible: true,
+        chatKey: "hq0:t-rp",
+        themeStore: darkStore,
+        panels: [momentPanel],
+        panelsLoaded: true,
+        ...overrides,
+      });
+    };
+
+    let syncMountTree = null;
+    const disposeOpener = registerRightPanelOpener("hq0:t-rp", () => {
+      // Simulate synchronous React mount during opener callback
+      syncMountTree = renderFrame();
+      return true;
+    }, { documentImpl: null });
+
+    const opened = openRightPanelDeepLink({
+      href: "https://momento.example.com/questions/moq-9anlj4ty",
+      chatKey: "hq0:t-rp",
+      panels: [momentPanel],
+    });
+    assert.equal(opened, true);
+    assert.ok(syncMountTree, "synchronous opener must have rendered frame");
+    assert.equal(syncMountTree.props.className, "t3-right-panel-surface");
+    assert.equal(syncMountTree.props["data-t3-right-panel-loading"], "true", "cold mount must enable loading shield");
+    assert.match(syncMountTree.props.children.props.className, /\bis-loading\b/, "iframe starts hidden under loading shield");
+    assert.match(
+      syncMountTree.props.children.props.src,
+      /deep_link=%2Fquestions%2Fmoq-9anlj4ty/,
+      "synchronous frame-0 mount must already include deep_link query param",
+    );
+
+    // Attach fake iframe ref and fire onLoad so warm navigation & postMessage work
+    const posted = [];
+    const fakeIframeWin = { postMessage(msg, target) { posted.push({ msg, target }); } };
+    syncMountTree.props.children.props.ref({ contentWindow: fakeIframeWin });
+    syncMountTree.props.children.props.onLoad();
+
+    // t3:widget_state from the iframe clears the loading shield immediately
+    fakeWindow.dispatchMessage({
+      origin: "https://momento.example.com",
+      source: fakeIframeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_state", widgetId: "momento", visible: true },
+    });
+    const settledTree = renderFrame();
+    assert.equal(settledTree.props["data-t3-right-panel-loading"], undefined, "t3:widget_state must reveal iframe");
+    assert.equal(settledTree.props.children.props.className, "t3-right-panel-frame");
+
+    // Warm navigation re-engages loading shield and posts t3:widget_navigate
+    const warmOpened = openRightPanelDeepLink({
+      href: "https://momento.example.com/questions/moq-second",
+      chatKey: "hq0:t-rp",
+      panels: [momentPanel],
+    });
+    assert.equal(warmOpened, true);
+    assert.ok(posted.some((p) => p.msg?.type === "t3:widget_navigate" && p.msg?.path === "/questions/moq-second"));
+    const warmLoadingTree = renderFrame();
+    assert.equal(warmLoadingTree.props["data-t3-right-panel-loading"], "true", "warm navigate must shield frame-0 flash");
+
+    // t3:widget_state clears warm loading shield cleanly
+    fakeWindow.dispatchMessage({
+      origin: "https://momento.example.com",
+      source: fakeIframeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_state", widgetId: "momento", visible: true },
+    });
+    const warmSettledTree = renderFrame();
+    assert.equal(warmSettledTree.props["data-t3-right-panel-loading"], undefined);
+
+    disposeOpener();
+    for (const e of effects) e?.cleanup?.();
+
+    // 2. Fallback to surface.url when panelList does not yet include panelId -> never flashes unavailable
+    const statelessReact = {
+      useRef: (init) => ({ current: init }),
+      useMemo: (fn) => fn(),
+      useEffect: () => {},
+      useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+      useCallback: (fn) => fn,
+      useSyncExternalStore: (_sub, getSnap) => getSnap(),
+    };
+    const fallbackUrlTree = RightPanelSurfaceFrame({
+      React: statelessReact,
+      jsx,
+      surface: {
+        id: "custom-panel:momento",
+        kind: "custom-panel",
+        panelId: "momento",
+        title: "Momento",
+        url: "https://momento.example.com/embed/panel",
+      },
+      visible: true,
+      chatKey: "hq0:t-fb",
+      themeStore: darkStore,
+      panels: [],
+      panelsLoaded: true,
+    });
+    const fallbackChildren = Array.isArray(fallbackUrlTree.props.children)
+      ? fallbackUrlTree.props.children
+      : [fallbackUrlTree.props.children];
+    const fallbackIframe = fallbackChildren.find((child) => child?.type === "iframe");
+    assert.ok(fallbackIframe, "valid surface.url must render iframe even when panels list lacks panelId");
+    assert.equal(fallbackIframe.props["data-t3-composer-embed-origin"], undefined, "unconfigured fallback surface must stay in direct mode without embed origin");
+
+    // 3. While !panelsLoaded and no title/url, renders "Loading panel…" (never "Panel unavailable")
+    const loadingNoTitleTree = RightPanelSurfaceFrame({
+      React: statelessReact,
+      jsx,
+      surface: { id: "custom-panel:unknown", kind: "custom-panel", panelId: "unknown" },
+      visible: true,
+      chatKey: "hq0:t-load",
+      themeStore: darkStore,
+      panels: [],
+      panelsLoaded: false,
+    });
+    assert.equal(loadingNoTitleTree.props.children, "Loading panel…");
+
+    // 4. Opener returning false cleans up pending deep link cleanly
+    const disposeReject = registerRightPanelOpener("hq0:t-reject", () => false, { documentImpl: null });
+    assert.equal(
+      openRightPanelDeepLink({
+        href: "https://momento.example.com/questions/moq-rejected",
+        chatKey: "hq0:t-reject",
+        panels: [momentPanel],
+      }),
+      false,
+    );
+    disposeReject();
+  } finally {
+    globalThis.window = origWindow;
+    resetRightPanelDeepLinksForTests();
+  }
+});
+
+test("isWidgetProtocolRightPanel distinguishes widget-protocol panels from external/direct URLs", () => {
+  assert.equal(isWidgetProtocolRightPanel({ id: "momento", url: "https://momento.dynacom.dev/embed/panel" }), true);
+  assert.equal(isWidgetProtocolRightPanel({ id: "momento-questions", url: "https://example.com/custom" }), true);
+  assert.equal(isWidgetProtocolRightPanel({ id: "tasks", url: "http://127.0.0.1:8787/embed/panel" }), true);
+  assert.equal(isWidgetProtocolRightPanel({ id: "board", url: "https://momento.example.com/board" }), true);
+  assert.equal(
+    isWidgetProtocolRightPanel({ id: "custom-widget", url: "https://widgets.example.com/embed/panel", widgetProtocol: true }),
+    true,
+  );
+  assert.equal(
+    isWidgetProtocolRightPanel({ id: "slides", url: "https://reports.example/embed/slides" }),
+    false,
+  );
+  assert.equal(
+    isWidgetProtocolRightPanel({ id: "tasks", url: "https://widgets.example.com/embed/panel" }),
+    false,
+  );
+  assert.equal(
+    isWidgetProtocolRightPanel({ id: "momento", url: "https://momento.dynacom.dev/embed/panel", navigationMode: "direct" }),
+    false,
+  );
+  assert.equal(
+    isWidgetProtocolRightPanel({ id: "artifacts", url: "https://artifacts.dynacom.dev/", navigationMode: "direct" }),
+    false,
+  );
+  assert.equal(
+    isWidgetProtocolRightPanel({ id: "artifacts", url: "https://artifacts.dynacom.dev/reports/demo.html" }),
+    false,
+  );
+  assert.equal(
+    isWidgetProtocolRightPanel({ id: "docs", url: "https://docs.example.com/guide" }),
+    false,
+  );
+});
+
+function createFakeTimerScheduler() {
+  let now = 0;
+  let nextId = 1;
+  const tasks = new Map();
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  return {
+    install() {
+      globalThis.setTimeout = (fn, delay = 0) => {
+        const id = nextId++;
+        tasks.set(id, { id, fn, at: now + Math.max(0, Number(delay) || 0) });
+        return id;
+      };
+      globalThis.clearTimeout = (id) => {
+        tasks.delete(id);
+      };
+    },
+    restore() {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      tasks.clear();
+    },
+    advanceBy(ms) {
+      const target = now + ms;
+      while (true) {
+        let earliest = null;
+        for (const task of tasks.values()) {
+          if (task.at <= target && (!earliest || task.at < earliest.at || (task.at === earliest.at && task.id < earliest.id))) {
+            earliest = task;
+          }
+        }
+        if (!earliest) break;
+        tasks.delete(earliest.id);
+        now = earliest.at;
+        earliest.fn();
+      }
+      now = target;
+    },
+  };
+}
+
+function createStatefulFrameHarness(panel, { chatKey = "hq0:t-r1" } = {}) {
+  const listeners = new Set();
+  const fakeWindow = {
+    location: { origin: "https://app.example.com" },
+    addEventListener(type, fn) { if (type === "message") listeners.add(fn); },
+    removeEventListener(type, fn) { if (type === "message") listeners.delete(fn); },
+    dispatchMessage(evt) { for (const fn of [...listeners]) fn(evt); },
+  };
+  const jsx = (type, props) => ({ type, props });
+  const darkStore = createThemeStore("dark");
+  const states = [];
+  const refs = [];
+  const callbacks = [];
+  const effects = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  let callbackIdx = 0;
+  let effectIdx = 0;
+  const React = {
+    useState(init) {
+      const i = stateIdx++;
+      if (!(i in states)) states[i] = typeof init === "function" ? init() : init;
+      return [states[i], (next) => { states[i] = typeof next === "function" ? next(states[i]) : next; }];
+    },
+    useRef(init) {
+      const i = refIdx++;
+      if (!(i in refs)) refs[i] = { current: init };
+      return refs[i];
+    },
+    useMemo(fn) { return fn(); },
+    useCallback(fn, deps) {
+      const i = callbackIdx++;
+      const prev = callbacks[i];
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, j) => !Object.is(d, prev.deps[j]));
+      if (changed) {
+        callbacks[i] = { fn, deps };
+      }
+      return callbacks[i].fn;
+    },
+    useSyncExternalStore(_sub, getSnap) { return getSnap(); },
+    useEffect(fn, deps) {
+      const i = effectIdx++;
+      const prev = effects[i];
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, j) => !Object.is(d, prev.deps[j]));
+      if (changed) {
+        if (prev?.cleanup) prev.cleanup();
+        const cleanup = fn();
+        effects[i] = { deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+      }
+    },
+  };
+  const render = () => {
+    stateIdx = 0;
+    refIdx = 0;
+    callbackIdx = 0;
+    effectIdx = 0;
+    return RightPanelSurfaceFrame({
+      React,
+      jsx,
+      surface: {
+        id: `custom-panel:${panel.id}`,
+        kind: "custom-panel",
+        panelId: panel.id,
+        title: panel.title,
+        url: panel.url,
+        navigationMode: panel.navigationMode,
+      },
+      visible: true,
+      chatKey,
+      themeStore: darkStore,
+      panels: [panel],
+      panelsLoaded: true,
+    });
+  };
+  const cleanup = () => {
+    for (const e of effects) e?.cleanup?.();
+  };
+  return { fakeWindow, render, cleanup };
+}
+
+test("mo-ra0rim R1-1: Momento panel stays masked through 2.5s+ delayed boot until widget message arrives", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+  const momentPanel = {
+    id: "momento",
+    title: "Momento",
+    url: "https://momento.example.com/embed/panel",
+  };
+  const harness = createStatefulFrameHarness(momentPanel);
+  try {
+    globalThis.window = harness.fakeWindow;
+    timers.install();
+
+    const tree0 = harness.render();
+    assert.equal(tree0.props["data-t3-right-panel-loading"], "true", "cold mount must stay masked");
+    assert.match(tree0.props.children.props.className, /\bis-loading\b/);
+
+    const fakeIframeWin = { postMessage() {} };
+    tree0.props.children.props.ref({ contentWindow: fakeIframeWin });
+    tree0.props.children.props.onLoad();
+
+    // Advance past legacy 350ms onLoad reveal, legacy 1500ms hard timer, and 2500ms slow JS boot.
+    timers.advanceBy(350);
+    let tree = harness.render();
+    assert.equal(tree.props["data-t3-right-panel-loading"], "true", "must not reveal 350ms after onLoad");
+    assert.match(tree.props.children.props.className, /\bis-loading\b/);
+
+    timers.advanceBy(1150);
+    tree = harness.render();
+    assert.equal(tree.props["data-t3-right-panel-loading"], "true", "must not reveal at 1.5s");
+    assert.match(tree.props.children.props.className, /\bis-loading\b/);
+
+    timers.advanceBy(1000);
+    tree = harness.render();
+    assert.equal(tree.props["data-t3-right-panel-loading"], "true", "must stay masked at 2.5s slow boot");
+    assert.equal(tree.props["data-t3-right-panel-timeout"], undefined, "must not show timeout fallback yet at 2.5s");
+    assert.match(tree.props.children.props.className, /\bis-loading\b/);
+
+    // Once t3:widget_state arrives, reveal immediately.
+    harness.fakeWindow.dispatchMessage({
+      origin: "https://momento.example.com",
+      source: fakeIframeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_state", widgetId: "momento", visible: true },
+    });
+    tree = harness.render();
+    assert.equal(tree.props["data-t3-right-panel-loading"], undefined, "t3:widget_state must reveal immediately");
+    assert.equal(tree.props.children.props.className, "t3-right-panel-frame");
+
+    harness.cleanup();
+  } finally {
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+});
+
+test("mo-ra0rim R1-1: Momento panel reveals on t3:widget_ready settle window and on t3:widget_error", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+  const momentPanel = {
+    id: "momento",
+    title: "Momento",
+    url: "https://momento.example.com/embed/panel",
+  };
+
+  // Case A: t3:widget_ready after 2.6s reveals after 120ms settle window
+  const readyHarness = createStatefulFrameHarness(momentPanel, { chatKey: "hq0:t-r1-ready" });
+  try {
+    globalThis.window = readyHarness.fakeWindow;
+    timers.install();
+    const t0 = readyHarness.render();
+    const winA = { postMessage() {} };
+    t0.props.children.props.ref({ contentWindow: winA });
+    t0.props.children.props.onLoad();
+
+    timers.advanceBy(2600);
+    assert.equal(readyHarness.render().props["data-t3-right-panel-loading"], "true");
+
+    readyHarness.fakeWindow.dispatchMessage({
+      origin: "https://momento.example.com",
+      source: winA,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_ready" },
+    });
+    assert.equal(readyHarness.render().props["data-t3-right-panel-loading"], "true", "settle window keeps mask briefly");
+    timers.advanceBy(120);
+    const revealed = readyHarness.render();
+    assert.equal(revealed.props["data-t3-right-panel-loading"], undefined);
+    assert.equal(revealed.props.children.props.className, "t3-right-panel-frame");
+    readyHarness.cleanup();
+  } finally {
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+
+  // Case B: explicit t3:widget_error clears mask immediately
+  const errorHarness = createStatefulFrameHarness(momentPanel, { chatKey: "hq0:t-r1-err" });
+  try {
+    globalThis.window = errorHarness.fakeWindow;
+    timers.install();
+    const t0 = errorHarness.render();
+    const winB = { postMessage() {} };
+    t0.props.children.props.ref({ contentWindow: winB });
+    t0.props.children.props.onLoad();
+
+    timers.advanceBy(2200);
+    assert.equal(errorHarness.render().props["data-t3-right-panel-loading"], "true");
+
+    errorHarness.fakeWindow.dispatchMessage({
+      origin: "https://momento.example.com",
+      source: winB,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_error", message: "boom" },
+    });
+    const revealedErr = errorHarness.render();
+    assert.equal(revealedErr.props["data-t3-right-panel-loading"], undefined);
+    assert.equal(revealedErr.props["data-t3-right-panel-timeout"], undefined);
+    assert.equal(revealedErr.props.children.props.className, "t3-right-panel-frame");
+    errorHarness.cleanup();
+  } finally {
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+});
+
+test("mo-ra0rim R1-1: external/Artifacts iframe still reveals cleanly on onLoad without widget messages", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+
+  // Non-direct external URL (e.g. Artifacts without explicit navigationMode: "direct")
+  const externalPanel = {
+    id: "artifacts",
+    title: "Artifacts",
+    url: "https://artifacts.dynacom.dev/reports/sample.html",
+  };
+  const extHarness = createStatefulFrameHarness(externalPanel, { chatKey: "hq0:t-r1-ext" });
+  try {
+    globalThis.window = extHarness.fakeWindow;
+    timers.install();
+    const t0 = extHarness.render();
+    assert.equal(t0.props["data-t3-right-panel-loading"], "true");
+    t0.props.children.props.ref({ contentWindow: { postMessage() {} } });
+    t0.props.children.props.onLoad();
+
+    timers.advanceBy(350);
+    const revealed = extHarness.render();
+    assert.equal(revealed.props["data-t3-right-panel-loading"], undefined, "external URL must reveal after onLoad");
+    assert.equal(revealed.props["data-t3-right-panel-timeout"], undefined);
+    assert.equal(revealed.props.children.props.className, "t3-right-panel-frame");
+    extHarness.cleanup();
+  } finally {
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+
+  // Direct mode Artifacts panel renders immediately without a loading mask
+  const directPanel = {
+    id: "artifacts-direct",
+    title: "Artifacts",
+    url: "https://artifacts.dynacom.dev/",
+    navigationMode: "direct",
+  };
+  const directHarness = createStatefulFrameHarness(directPanel, { chatKey: "hq0:t-r1-direct" });
+  try {
+    globalThis.window = directHarness.fakeWindow;
+    timers.install();
+    const t0 = directHarness.render();
+    assert.equal(t0.props["data-t3-right-panel-mode"], "direct");
+    assert.equal(t0.props["data-t3-right-panel-loading"], undefined);
+    directHarness.cleanup();
+  } finally {
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+});
+
+test("mo-ra0rim R1-1: 15s stall timeout and iframe onError show dedicated Retry fallback while keeping iframe masked", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+  const momentPanel = {
+    id: "momento",
+    title: "Momento",
+    url: "https://momento.example.com/embed/panel",
+  };
+  const harness = createStatefulFrameHarness(momentPanel, { chatKey: "hq0:t-r1-timeout" });
+  try {
+    globalThis.window = harness.fakeWindow;
+    timers.install();
+
+    const t0 = harness.render();
+    const fakeIframeWin = { postMessage() {} };
+    t0.props.children.props.ref({ contentWindow: fakeIframeWin });
+    t0.props.children.props.onLoad();
+
+    timers.advanceBy(WIDGET_BOOTSTRAP_TIMEOUT_MS - 1);
+    const almostTree = harness.render();
+    assert.equal(almostTree.props["data-t3-right-panel-loading"], "true");
+    assert.equal(almostTree.props["data-t3-right-panel-timeout"], undefined);
+
+    timers.advanceBy(1);
+    const timeoutTree = harness.render();
+    assert.equal(timeoutTree.props["data-t3-right-panel-timeout"], "timeout");
+    assert.equal(timeoutTree.props["data-t3-right-panel-loading"], undefined);
+    assert.ok(Array.isArray(timeoutTree.props.children), "timeout fallback renders overlay alongside hidden iframe");
+    const [iframeNode, overlayNode] = timeoutTree.props.children;
+    assert.match(iframeNode.props.className, /\bis-loading\b/, "unhydrated iframe must remain hidden during timeout fallback");
+    assert.equal(overlayNode.props.className, "t3-right-panel-timeout-overlay");
+    const cardChildren = overlayNode.props.children.props.children;
+    assert.equal(cardChildren[0].props.children, "Taking longer than expected");
+    const retryBtn = cardChildren[2].props.children;
+    assert.equal(retryBtn.props.children, "Retry");
+
+    // Clicking Retry clears timeout overlay, keeps iframe masked, and changes iframe key to remount.
+    const initialKey = iframeNode.props.key;
+    retryBtn.props.onClick();
+    const retryingTree = harness.render();
+    assert.equal(retryingTree.props["data-t3-right-panel-timeout"], undefined);
+    assert.equal(retryingTree.props["data-t3-right-panel-loading"], "true");
+    assert.notEqual(retryingTree.props.children.props.key, initialKey, "Retry must remount iframe with new key");
+
+    // Iframe onError surfaces dedicated error fallback with Retry while keeping iframe hidden.
+    retryingTree.props.children.props.onError();
+    const errorTree = harness.render();
+    assert.equal(errorTree.props["data-t3-right-panel-timeout"], "error");
+    assert.match(errorTree.props.children[0].props.className, /\bis-loading\b/);
+    assert.equal(errorTree.props.children[1].props.children.props.children[0].props.children, "Could not load Momento");
+
+    // If a late t3:widget_state arrives, it clears the fallback overlay and reveals cleanly.
+    harness.fakeWindow.dispatchMessage({
+      origin: "https://momento.example.com",
+      source: fakeIframeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_state", widgetId: "momento", visible: true },
+    });
+    const recoveredTree = harness.render();
+    assert.equal(recoveredTree.props["data-t3-right-panel-timeout"], undefined);
+    assert.equal(recoveredTree.props["data-t3-right-panel-loading"], undefined);
+    assert.equal(recoveredTree.props.children.props.className, "t3-right-panel-frame");
+
+    harness.cleanup();
+  } finally {
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+});
+
+test("validateRightPanelEntry preserves widgetProtocol boolean and rejects non-booleans (mo-ra0rim)", () => {
+  const withTrue = validateRightPanelEntry({
+    id: "custom-widget",
+    title: "Custom Widget",
+    url: "https://widgets.example.com/embed/panel",
+    widgetProtocol: true,
+  });
+  assert.equal(withTrue?.widgetProtocol, true);
+
+  const withFalse = validateRightPanelEntry({
+    id: "custom-ext",
+    title: "Custom External",
+    url: "https://widgets.example.com/embed/panel",
+    widgetProtocol: false,
+  });
+  assert.equal(withFalse?.widgetProtocol, false);
+
+  const omitted = validateRightPanelEntry({
+    id: "custom-default",
+    title: "Custom Default",
+    url: "https://widgets.example.com/embed/panel",
+  });
+  assert.equal("widgetProtocol" in omitted, false);
+
+  assert.equal(
+    validateRightPanelEntry({
+      id: "custom-bad",
+      title: "Bad",
+      url: "https://widgets.example.com/embed/panel",
+      widgetProtocol: "true",
+    }),
+    null,
+  );
+});
+
+test("configured widgetProtocol: true panel loaded from globals stays masked until t3:widget_ready (mo-ra0rim)", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+  const loadedPanels = loadRightPanelsFromGlobals({
+    windowImpl: {
+      __T3_INFINITY_CONFIG__: {
+        rightPanels: [
+          {
+            id: "custom-widget",
+            title: "Custom Widget",
+            url: "https://widgets.example.com/embed/panel",
+            widgetProtocol: true,
+          },
+        ],
+      },
+    },
+    storageImpl: null,
+  });
+  assert.equal(loadedPanels.length, 1);
+  assert.equal(loadedPanels[0].widgetProtocol, true);
+
+  const harness = createStatefulFrameHarness(loadedPanels[0], { chatKey: "hq0:t-r3-widget-proto" });
+  try {
+    globalThis.window = harness.fakeWindow;
+    timers.install();
+
+    const t0 = harness.render();
+    assert.equal(t0.props["data-t3-right-panel-loading"], "true");
+    assert.match(t0.props.children.props.className, /\bis-loading\b/);
+
+    const posted = [];
+    const fakeIframeWin = { postMessage(msg, target) { posted.push({ msg, target }); } };
+    t0.props.children.props.ref({ contentWindow: fakeIframeWin });
+    t0.props.children.props.onLoad();
+
+    // Must remain masked well past the non-widget external reveal delay (350ms).
+    timers.advanceBy(2000);
+    const stillMasked = harness.render();
+    assert.equal(stillMasked.props["data-t3-right-panel-loading"], "true");
+    assert.match(stillMasked.props.children.props.className, /\bis-loading\b/);
+
+    // Revealing occurs after t3:widget_ready + settle window.
+    harness.fakeWindow.dispatchMessage({
+      origin: "https://widgets.example.com",
+      source: fakeIframeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_ready", widgetId: "custom-widget" },
+    });
+    timers.advanceBy(120);
+    const revealed = harness.render();
+    assert.equal(revealed.props["data-t3-right-panel-loading"], undefined);
+    assert.equal(revealed.props.children.props.className, "t3-right-panel-frame");
+
+    harness.cleanup();
+  } finally {
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+});
+
+test("warm deep-link navigation distinguishes cold vs ready widgetProtocol: true panels (mo-ra0rim)", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+  const panel = {
+    id: "custom-widget",
+    title: "Custom Widget",
+    url: "https://widgets.example.com/embed/panel",
+    widgetProtocol: true,
+    deepLinkOrigins: ["https://widgets.example.com"],
+  };
+  const chatKey = "hq0:t-r5-warm-nav";
+  const harness = createStatefulFrameHarness(panel, { chatKey });
+  let unregister = () => {};
+  try {
+    globalThis.window = harness.fakeWindow;
+    timers.install();
+    unregister = registerRightPanelOpener(chatKey, () => true);
+
+    // 1. Cold widget + warm deep-link before first t3:widget_ready stays masked until t3:widget_ready.
+    const t0 = harness.render();
+    const posted = [];
+    const fakeIframeWin = { postMessage(msg, target) { posted.push({ msg, target }); } };
+    t0.props.children.props.ref({ contentWindow: fakeIframeWin });
+    t0.props.children.props.onLoad();
+
+    assert.equal(
+      openRightPanelDeepLink({
+        chatKey,
+        href: "https://widgets.example.com/questions/mo-ra0rim-cold",
+        panels: [panel],
+      }),
+      true,
+    );
+    assert.ok(posted.some((item) => item.msg?.type === "t3:widget_navigate"));
+
+    const maskedAt180Cold = harness.render();
+    timers.advanceBy(180);
+    const coldAfter180 = harness.render();
+    assert.equal(maskedAt180Cold.props["data-t3-right-panel-loading"], "true");
+    assert.equal(coldAfter180.props["data-t3-right-panel-loading"], "true");
+    assert.match(coldAfter180.props.children.props.className, /\bis-loading\b/);
+    assert.equal(coldAfter180.props["data-t3-right-panel-timeout"], undefined);
+
+    timers.advanceBy(2000);
+    const coldAfter2180 = harness.render();
+    assert.equal(coldAfter2180.props["data-t3-right-panel-loading"], "true");
+    assert.match(coldAfter2180.props.children.props.className, /\bis-loading\b/);
+    assert.equal(coldAfter2180.props["data-t3-right-panel-timeout"], undefined);
+
+    // Once the first t3:widget_ready arrives, the widget reveals cleanly after the 120ms settle window.
+    harness.fakeWindow.dispatchMessage({
+      origin: "https://widgets.example.com",
+      source: fakeIframeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_ready", widgetId: "custom-widget" },
+    });
+    timers.advanceBy(120);
+    const revealed = harness.render();
+    assert.equal(revealed.props["data-t3-right-panel-loading"], undefined);
+    assert.equal(revealed.props.children.props.className, "t3-right-panel-frame");
+
+    // 2. Already-ready widget + warm deep-link (no second t3:widget_ready) unmasks promptly at 180ms.
+    assert.equal(
+      openRightPanelDeepLink({
+        chatKey,
+        href: "https://widgets.example.com/questions/mo-ra0rim-warm",
+        panels: [panel],
+      }),
+      true,
+    );
+    const maskedImmediatelyWarm = harness.render();
+    assert.equal(maskedImmediatelyWarm.props["data-t3-right-panel-loading"], "true");
+    assert.match(maskedImmediatelyWarm.props.children.props.className, /\bis-loading\b/);
+
+    timers.advanceBy(180);
+    const revealedWarm = harness.render();
+    assert.equal(revealedWarm.props["data-t3-right-panel-loading"], undefined);
+    assert.equal(revealedWarm.props["data-t3-right-panel-timeout"], undefined);
+    assert.equal(revealedWarm.props.children.props.className, "t3-right-panel-frame");
+  } finally {
+    unregister();
+    harness.cleanup();
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+});
+
+test("retry after timeout on a second deep-link reloads the second question URL (mo-ra0rim)", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+  const panel = {
+    id: "custom-widget",
+    title: "Custom Widget",
+    url: "https://widgets.example.com/embed/panel",
+    widgetProtocol: true,
+    deepLinkOrigins: ["https://widgets.example.com"],
+  };
+  const chatKey = "hq0:t-r5-retry-url";
+  const harness = createStatefulFrameHarness(panel, { chatKey });
+  let unregister = () => {};
+  try {
+    globalThis.window = harness.fakeWindow;
+    timers.install();
+    unregister = registerRightPanelOpener(chatKey, () => true);
+
+    // Mount with initial deep-link for question 1.
+    assert.equal(
+      openRightPanelDeepLink({
+        chatKey,
+        href: "https://widgets.example.com/questions/mo-ra0rim-1",
+        panels: [panel],
+      }),
+      true,
+    );
+    const t0 = harness.render();
+    const initialSrc = t0.props.children.props.src;
+    assert.equal(
+      new URL(initialSrc).searchParams.get("deep_link"),
+      "/questions/mo-ra0rim-1",
+    );
+
+    const posted = [];
+    const fakeIframeWin = { postMessage(msg, target) { posted.push({ msg, target }); } };
+    t0.props.children.props.ref({ contentWindow: fakeIframeWin });
+    t0.props.children.props.onLoad();
+
+    // Before t3:widget_ready, a warm deep-link arrives for question 2.
+    assert.equal(
+      openRightPanelDeepLink({
+        chatKey,
+        href: "https://widgets.example.com/questions/mo-ra0rim-2",
+        panels: [panel],
+      }),
+      true,
+    );
+    assert.ok(
+      posted.some((item) => item.msg?.type === "t3:widget_navigate" && item.msg?.path === "/questions/mo-ra0rim-2"),
+      "expected warm t3:widget_navigate for question 2",
+    );
+
+    // Cold widget never emits t3:widget_ready and times out.
+    timers.advanceBy(WIDGET_BOOTSTRAP_TIMEOUT_MS);
+    const timedOut = harness.render();
+    assert.equal(timedOut.props["data-t3-right-panel-timeout"], "timeout");
+    assert.match(timedOut.props.children[0].props.className, /\bis-loading\b/);
+
+    // Click Retry: iframe must remount with question 2's deep_link, not question 1's.
+    const overlay = timedOut.props.children[1];
+    const actionsNode = overlay.props.children.props.children[2];
+    const retryBtn = actionsNode?.props?.children;
+    assert.ok(retryBtn?.type === "button" && typeof retryBtn.props.onClick === "function", "expected Retry button");
+    retryBtn.props.onClick();
+
+    const retried = harness.render();
+    const retriedIframe = Array.isArray(retried.props.children) ? retried.props.children[0] : retried.props.children;
+    assert.equal(retried.props["data-t3-right-panel-timeout"], undefined);
+    assert.equal(retried.props["data-t3-right-panel-loading"], "true");
+    assert.equal(
+      new URL(retriedIframe.props.src).searchParams.get("deep_link"),
+      "/questions/mo-ra0rim-2",
+    );
+    assert.notEqual(retriedIframe.props.key, t0.props.children.props.key);
+  } finally {
+    unregister();
+    harness.cleanup();
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+});
+
+test("Retry prefers pending deep link when second navigation arrives before initial iframe load (mo-ra0rim R6)", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+  const panel = {
+    id: "custom-widget-r6",
+    title: "Custom Widget R6",
+    url: "https://widgets.example.com/embed/panel",
+    widgetProtocol: true,
+    deepLinkOrigins: ["https://widgets.example.com"],
+  };
+  const chatKey = "hq0:t-r6-retry-before-load";
+  const harness = createStatefulFrameHarness(panel, { chatKey });
+  let unregister = () => {};
+  try {
+    globalThis.window = harness.fakeWindow;
+    timers.install();
+    unregister = registerRightPanelOpener(chatKey, () => true);
+
+    // Cold deep-link 1 opens panel.
+    assert.equal(
+      openRightPanelDeepLink({
+        chatKey,
+        href: "https://widgets.example.com/questions/mo-ra0rim-1",
+        panels: [panel],
+      }),
+      true,
+    );
+    const t0 = harness.render();
+    assert.equal(
+      new URL(t0.props.children.props.src).searchParams.get("deep_link"),
+      "/questions/mo-ra0rim-1",
+    );
+
+    const posted = [];
+    const fakeIframeWin = { postMessage(msg, target) { posted.push({ msg, target }); } };
+    t0.props.children.props.ref({ contentWindow: fakeIframeWin });
+    // Intentionally withhold initial iframe onLoad() event!
+
+    // Second deep-link arrives before initial iframe load completes.
+    assert.equal(
+      openRightPanelDeepLink({
+        chatKey,
+        href: "https://widgets.example.com/questions/mo-ra0rim-2",
+        panels: [panel],
+      }),
+      true,
+    );
+    assert.equal(posted.length, 0, "expected link to queue as pending before iframe load");
+
+    // Cold widget never loads or emits t3:widget_ready and times out.
+    timers.advanceBy(WIDGET_BOOTSTRAP_TIMEOUT_MS);
+    const timedOut = harness.render();
+    assert.equal(timedOut.props["data-t3-right-panel-timeout"], "timeout");
+
+    // Click Retry: iframe must remount with question 2's deep_link, not question 1's.
+    const overlay = timedOut.props.children[1];
+    const actionsNode = overlay.props.children.props.children[2];
+    const retryBtn = actionsNode?.props?.children;
+    assert.ok(retryBtn?.type === "button" && typeof retryBtn.props.onClick === "function", "expected Retry button");
+    retryBtn.props.onClick();
+
+    const retried = harness.render();
+    const retriedIframe = Array.isArray(retried.props.children) ? retried.props.children[0] : retried.props.children;
+    assert.equal(retried.props["data-t3-right-panel-timeout"], undefined);
+    assert.equal(retried.props["data-t3-right-panel-loading"], "true");
+    assert.equal(
+      new URL(retriedIframe.props.src).searchParams.get("deep_link"),
+      "/questions/mo-ra0rim-2",
+    );
+    assert.notEqual(retriedIframe.props.key, t0.props.children.props.key);
+  } finally {
+    unregister();
+    harness.cleanup();
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+});
+
+test("restored/unconfigured fallback surface never gets embed origin or widget-protocol privileges (mo-ra0rim)", () => {
+  const origWindow = globalThis.window;
+  const listeners = new Map();
+  const fakeWindow = {
+    location: { origin: "https://t3.dynacom.dev" },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatchMessage(event) {
+      for (const fn of [...(listeners.get("message") ?? [])]) fn(event);
+    },
+  };
+  const posted = [];
+  const fakeIframeWin = { postMessage(msg, target) { posted.push({ msg, target }); } };
+
+  try {
+    globalThis.window = fakeWindow;
+    const renderFallback = (surface) => {
+      const refs = [];
+      let refIdx = 0;
+      const effects = [];
+      const mockReact = {
+        useRef(init) {
+          const i = refIdx++;
+          if (!refs[i]) refs[i] = { current: init };
+          return refs[i];
+        },
+        useState(init) {
+          return [typeof init === "function" ? init() : init, () => {}];
+        },
+        useCallback(fn) { return fn; },
+        useMemo(fn) { return fn(); },
+        useSyncExternalStore(_sub, getSnap) { return getSnap(); },
+        useEffect(fn) { effects.push(fn); },
+      };
+      const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+      const tree = RightPanelSurfaceFrame({
+        React: mockReact,
+        jsx,
+        surface,
+        visible: true,
+        chatKey: "hq0:t-r3-fallback",
+        panels: [],
+        panelsLoaded: true,
+      });
+      const cleanups = effects.map((fn) => fn()).filter((c) => typeof c === "function");
+      return { tree, cleanups };
+    };
+
+    // Case A: restored direct panel with navigationMode: "direct"
+    const directRes = renderFallback({
+      id: "custom-panel:artifacts",
+      kind: "custom-panel",
+      panelId: "artifacts",
+      title: "Artifacts",
+      url: "https://artifacts.dynacom.dev/reports/demo.html",
+      navigationMode: "direct",
+    });
+    const findIframe = (tree) => {
+      const children = Array.isArray(tree.props.children) ? tree.props.children : [tree.props.children];
+      return children.find((child) => child?.type === "iframe");
+    };
+    const directIframe = findIframe(directRes.tree);
+    assert.ok(directIframe, "expected iframe for restored direct surface");
+    assert.equal(directRes.tree.props["data-t3-right-panel-mode"], "direct");
+    assert.equal(directIframe.props["data-t3-composer-embed-origin"], undefined);
+    directIframe.props.ref({ contentWindow: fakeIframeWin });
+    directIframe.props.onLoad();
+    assert.equal(posted.length, 0, "restored direct surface must not receive t3:context");
+    directRes.cleanups.forEach((c) => c());
+
+    // Case B: unconfigured/removed surface omitting navigationMode, even on a momento URL
+    const legacyRes = renderFallback({
+      id: "custom-panel:momento",
+      kind: "custom-panel",
+      panelId: "momento",
+      title: "Momento",
+      url: "https://momento.dynacom.dev/embed/panel",
+    });
+    const legacyIframe = findIframe(legacyRes.tree);
+    assert.ok(legacyIframe, "expected iframe for unconfigured fallback surface");
+    assert.equal(legacyRes.tree.props["data-t3-right-panel-mode"], "direct");
+    assert.equal(legacyIframe.props["data-t3-composer-embed-origin"], undefined);
+    legacyIframe.props.ref({ contentWindow: fakeIframeWin });
+    legacyIframe.props.onLoad();
+    assert.equal(posted.length, 0, "unconfigured fallback surface must not receive widget context");
+    legacyRes.cleanups.forEach((c) => c());
+  } finally {
+    globalThis.window = origWindow;
+  }
+});
+
+test("loading right-panel iframe disables pointer events and visibility (mo-ra0rim)", () => {
+  const css = fs.readFileSync(new URL("../src/right-panel-slot.css", import.meta.url), "utf8");
+  const match = css.match(/\.t3-right-panel-frame\.is-loading\s*\{([^}]*)\}/);
+  assert.ok(match, "expected .t3-right-panel-frame.is-loading rule in src/right-panel-slot.css");
+  const block = match[1];
+  assert.match(block, /\bopacity\s*:\s*0\b/);
+  assert.match(block, /\bpointer-events\s*:\s*none\b/);
+  assert.match(block, /\bvisibility\s*:\s*hidden\b/);
 });

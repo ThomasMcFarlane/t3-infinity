@@ -1356,7 +1356,7 @@ class PatcherTests(unittest.TestCase):
         )
         patched_main = chat_splits.patch_main(sample_main)
         self.assertIn(
-            'case`workflow-run`:return!1;case`custom-panel`:n.openCustomPanel(r,{id:i.panelId,title:i.title});break;default:n.open(r,i.kind)',
+            'case`workflow-run`:return!1;case`custom-panel`:n.openCustomPanel(r,{id:i.panelId,title:i.title,...(typeof i.iconUrl==`string`&&i.iconUrl?{iconUrl:i.iconUrl}:{}),...(typeof i.url==`string`&&i.url?{url:i.url}:{}),...(i.navigationMode===`direct`||i.navigationMode===`widget`?{navigationMode:i.navigationMode}:{})});break;default:n.open(r,i.kind)',
             patched_main,
         )
         self.assertIn('findSplitFocusPane(document)', patched_main)
@@ -1387,6 +1387,7 @@ class PatcherTests(unittest.TestCase):
         self.assertIn('`custom-panel`', patched_store)
         self.assertIn('openCustomPanel:(t,n)=>', patched_store)
         self.assertIn('if(e.kind===`custom-panel`){', patched_store)
+        self.assertIn('navigationMode', patched_store)
         self.assertIn('iconUrl', patched_store)
         self.assertIn(
             'import {beginActiveVoiceSession,endActiveVoiceSession,hasActiveVoiceSessionTarget,notifyActiveVoiceSessionState,routeActiveVoiceTranscript,updateActiveVoiceActivity} from "./voice-dock.mjs";',
@@ -2370,6 +2371,20 @@ console.log("ok");
         )
         self.assertEqual(proc.returncode, 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
         self.assertEqual(proc.stdout.strip(), "ok")
+
+    def test_window_focus_guard_preserves_pill_and_lightbox_focus(self):
+        """mo-ra0rim R9: window-focus composer refocus must not steal focus from the native bottom pill or preview lightbox."""
+        src_text = (SRC / "chat_splits.py").read_text(encoding="utf-8")
+        self.assertEqual(
+            src_text.count("t.querySelector(`[data-mcp-app-fullscreen],[data-t3-pill-lightbox]`)!==null||"),
+            2,
+            "Both 0.1.17 and 0.1.19 ChatView window-focus handlers must guard [data-t3-pill-lightbox]",
+        )
+        self.assertEqual(
+            src_text.count("t.activeElement?.closest?.(`[data-t3-native-bottom-pill],[data-t3-pill-lightbox]`)!=null"),
+            2,
+            "Both 0.1.17 and 0.1.19 ChatView window-focus handlers must preserve focus inside [data-t3-native-bottom-pill]",
+        )
 
 
 if __name__ == "__main__":
