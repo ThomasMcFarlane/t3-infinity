@@ -113,11 +113,7 @@ def patch_preload_helper_reload(code: str) -> str:
         f"window.addEventListener(`vite:preloadError`,{ev_var}=>{{"
         f"let {payload_var}={ev_var}.payload;"
         f"if({depth_var}>0&&typeof {payload_var}==`object`&&{payload_var}){{"
-        f"const trialState=trialGetSharedReloadGuard?.();"
-        f"const trialDismissed=Boolean(trialState?.hasDismissedReason?.(`vite:preloadError`));"
-        f"if(!trialDismissed){ev_var}.preventDefault();"
-        f"setTimeout(()=>{{const trialShown=(!{ignored_set}.has({payload_var})||{forced_set}.has({payload_var}))&&{trigger_fn}({payload_var});"
-        f"if(!trialShown){{trialState?.rejectDeferredErrors?.(`vite:preloadError`,{payload_var})}}}},0)}}"
+        f"setTimeout(()=>{{(!{ignored_set}.has({payload_var})||{forced_set}.has({payload_var}))&&{trigger_fn}({payload_var})}},0)}}"
         f"else{{{trigger_fn}({payload_var})&&{ev_var}.preventDefault()}}}})}}"
     )
     code = code[: match.start()] + replacement + code[match.end() :]
@@ -129,7 +125,8 @@ def patch_preload_helper_reload(code: str) -> str:
         f"let {err_ev}=new Event(`vite:preloadError`,{{cancelable:!0}});"
         f"if({err_ev}.payload={err_arg},window.dispatchEvent({err_ev}),!{err_ev}.defaultPrevented)throw {err_arg};"
         f"const trialGuard=trialGetSharedReloadGuard?.();"
-        f"return trialGuard?.createDeferredErrorPromise?trialGuard.createDeferredErrorPromise({err_arg},`vite:preloadError`):Promise.reject({err_arg})}}"
+        f"if(trialGuard?.createDeferredErrorPromise)return trialGuard.createDeferredErrorPromise({err_arg},`vite:preloadError`);"
+        f"const trialFallback=Promise.reject({err_arg});trialFallback.catch(()=>{{}});return trialFallback}}"
     )
     return code[: err_match.start()] + err_replacement + code[err_match.end() :]
 
@@ -145,6 +142,7 @@ def patch_router_lazy_reload(code: str) -> str:
         f"if({should_reload_var}){{"
         f"const trialRes=trialGuardedReload(()=>{{window.location.reload();return!0}},{{reason:`tanstack-router-reload`,autoReload:!1}});"
         f"if(trialRes.reloaded)throw new Promise(()=>{{}});"
+        f"{should_reload_var}=!1;"
         f"if(trialRes.deferred&&!trialRes.dismissed){{"
         f"const trialGuard=trialGetSharedReloadGuard?.();"
         f"if(trialGuard?.waitForBannerDismiss)throw trialGuard.waitForBannerDismiss(`tanstack-router-reload`);}}}}"

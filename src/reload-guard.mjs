@@ -260,6 +260,11 @@ function isIgnoredInputElement(element) {
   if (typeof element.getAttribute === "function") {
     if (element.getAttribute("aria-disabled") === "true") return true;
     if (element.getAttribute("contenteditable") === "false") return true;
+    // Ignore Appearance font/prompt/theme preview editors (e.g. aria-label="Prompt font preview")
+    // so untouched sample text never activates draft protection. Check only the element's own
+    // aria-label so threads titled "Preview ..." keep their genuine chat composer protected.
+    const ariaLabel = element.getAttribute("aria-label") ?? "";
+    if (/\b(?:font|prompt|theme)\s+preview\b/i.test(ariaLabel)) return true;
     // Ignore non-composer search/filter inputs unless inside a composer container.
     const role = element.getAttribute("role");
     if (role === "searchbox") return true;
@@ -342,14 +347,9 @@ export function collectComposerEditors(documentImpl = globalThis.document ?? nul
 
 export function isChatComposerElement(element) {
   if (!element || isIgnoredInputElement(element)) return false;
-  if (typeof element.getAttribute === "function") {
-    const ariaLabel = element.getAttribute("aria-label") ?? "";
-    if (/\bpreview\b/i.test(ariaLabel)) return false;
-  }
   if (
     typeof element.closest === "function" &&
-    (element.closest(NON_COMPOSER_INPUT_SELECTOR) ||
-      element.closest('[aria-label*="preview" i]'))
+    element.closest(NON_COMPOSER_INPUT_SELECTOR)
   ) {
     return false;
   }
@@ -1352,9 +1352,13 @@ export function createReloadGuard({
 
   function createDeferredErrorPromise(error, reason = "vite:preloadError") {
     if (reason && dismissedReasons.has(reason)) {
-      return Promise.reject(error);
+      const rejected = Promise.reject(error);
+      // Mark handled so fire-and-forget callers (e.g. Vite CSS link error loops)
+      // never emit unhandledrejection while awaiting callers still receive `error`.
+      rejected.catch(() => {});
+      return rejected;
     }
-    return new Promise((_resolve, reject) => {
+    const deferred = new Promise((_resolve, reject) => {
       const entry = {
         error,
         reason,
@@ -1369,6 +1373,8 @@ export function createReloadGuard({
       });
       pendingDeferredErrors.add(entry);
     });
+    deferred.catch(() => {});
+    return deferred;
   }
 
   function rejectDeferredErrors(reason = null, targetError = undefined) {

@@ -18,7 +18,9 @@ import {
   createReloadGuard,
   findLeftSidebarAnchor,
   hasActiveVoiceDomIndicator,
+  hasUnsentChatComposerText,
   hasUnsentComposerText,
+  isChatComposerElement,
   isDesktopApp,
   isExplicitReloadOrCloseShortcut,
   readEditorText,
@@ -2408,4 +2410,80 @@ test("mo-vavexl R3: version rollback in checkForNewVersion settles pending defer
   assert.equal(caughtErr, err);
   assert.equal(suspenseResolved, true);
   guard.uninstall();
+});
+
+test("mo-vavexl R4: discarded deferred preload promises (CSS dependency loop) do not emit unhandledRejection while awaiting callers still receive the error", async () => {
+  const { documentImpl, windowImpl } = makeFakeDom();
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+  });
+  guard.install();
+  guard.requestReload(() => true, { reason: "vite:preloadError", autoReload: false });
+
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const cssErr = new Error("Unable to preload CSS for settings.css");
+    // Fire-and-forget CSS error call (return value discarded).
+    guard.createDeferredErrorPromise(cssErr, "vite:preloadError");
+
+    const jsErr = new Error("Failed to fetch dynamically imported module: settings.js");
+    const awaitedPromise = guard.createDeferredErrorPromise(jsErr, "vite:preloadError");
+    let caught = null;
+    const settled = awaitedPromise.catch((e) => {
+      caught = e;
+    });
+
+    guard.dismissPendingReload();
+    await settled;
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(caught, jsErr);
+    assert.equal(unhandled.length, 0, "discarded deferred CSS promise must not emit unhandledRejection");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    guard.uninstall();
+  }
+});
+
+test("mo-vavexl R4: thread titled 'Preview build' keeps composer protected while untouched Appearance sample text does not activate draft protection", () => {
+  // 1. Thread titled "Preview build" wraps a genuine chat composer.
+  const genuineComposer = makeFakeElement({
+    tagName: "DIV",
+    isContentEditable: true,
+    textContent: "Hello from Preview build thread",
+    attrs: {
+      "data-testid": "composer-editor",
+      "aria-label": "Message input",
+      contenteditable: "true",
+    },
+    closestMatches: {
+      "data-testid": {},
+      'aria-label*="preview"': {},
+    },
+  });
+  assert.equal(isChatComposerElement(genuineComposer), true);
+  const threadDom = makeFakeDom({ editors: [genuineComposer] });
+  assert.equal(hasUnsentChatComposerText(threadDom.documentImpl), true);
+  assert.equal(hasUnsentComposerText(threadDom.documentImpl), true);
+
+  // 2. Untouched Appearance Prompt font preview sample text must NOT activate draft protection.
+  const untouchedPreview = makeFakeElement({
+    tagName: "DIV",
+    isContentEditable: true,
+    textContent: "The quick brown fox jumps over the lazy dog",
+    attrs: {
+      "data-testid": "composer-editor",
+      "aria-label": "Prompt font preview",
+      contenteditable: "true",
+    },
+    closestMatches: { "data-testid": {} },
+  });
+  assert.equal(isChatComposerElement(untouchedPreview), false);
+  const appearanceDom = makeFakeDom({ editors: [untouchedPreview] });
+  assert.equal(hasUnsentChatComposerText(appearanceDom.documentImpl), false);
+  assert.equal(hasUnsentComposerText(appearanceDom.documentImpl), false);
 });

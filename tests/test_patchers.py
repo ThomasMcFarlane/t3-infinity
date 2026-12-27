@@ -907,27 +907,29 @@ class PatcherTests(unittest.TestCase):
                 + "a = 1;\n"
                 + 'assert.throws(() => p(new Error("settings failed after dismiss")), /settings failed after dismiss/);\n'
                 + 'assert.equal(lastEvent.defaultPrevented, false, "dismissed concurrent vite:preloadError must not swallow error");\n'
-                + "a = 0;\n"
-                + "// (b) Overlapping imports (a > 0): preventDefault synchronously, rejects on banner dismiss.\n"
-                + "__resetGuard();\n"
-                + "a = 1;\n"
-                + 'const concurrentErr = new Error("concurrent settings chunk failed");\n'
-                + "const retConcurrent = p(concurrentErr);\n"
-                + 'assert.equal(lastEvent.defaultPrevented, true, "concurrent vite:preloadError must call preventDefault() synchronously");\n'
-                + 'assert.ok(retConcurrent instanceof Promise, "concurrent prevented preload error must return a deferred promise");\n'
-                + "let concurrentRejected = null;\n"
-                + "const concurrentHandled = retConcurrent.catch((err) => { concurrentRejected = err; });\n"
                 + "await new Promise((r) => setTimeout(r, 15));\n"
-                + 'assert.equal(concurrentRejected, null, "concurrent import stays pending while banner is visible");\n'
-                + '__dismissBanner("vite:preloadError");\n'
-                + "await concurrentHandled;\n"
-                + 'assert.equal(concurrentRejected, concurrentErr, "dismissing banner must reject overlapping import promise");\n'
-                + "// Overlapping import that is ignored (in WeakSet o) with no banner must reject instead of hanging.\n"
+                + "a = 0;\n"
+                + "// (b) Optional prefetch (a > 0): must NOT call preventDefault(), rejects immediately into catch so ignored WeakSet o prevents opening a banner.\n"
                 + "__resetGuard();\n"
-                + 'const ignoredErr = new Error("ignored overlapping chunk");\n'
-                + "o.add(ignoredErr);\n"
-                + "const retIgnored = p(ignoredErr);\n"
-                + "await assert.rejects(retIgnored, (err) => err === ignoredErr);\n"
+                + "globalThis.__calls.length = 0;\n"
+                + "a = 1;\n"
+                + 'const prefetchErr = new Error("mini-player prefetch failed");\n'
+                + "try {\n"
+                + "  p(prefetchErr);\n"
+                + '  assert.fail("optional prefetch must throw synchronously into catch");\n'
+                + "} catch (err) {\n"
+                + "  assert.equal(err, prefetchErr);\n"
+                + "  o.add(err);\n"
+                + "}\n"
+                + 'assert.equal(lastEvent.defaultPrevented, false, "optional prefetch must not call preventDefault()");\n'
+                + "await new Promise((r) => setTimeout(r, 15));\n"
+                + 'assert.equal(globalThis.__calls.length, 0, "ignored optional prefetch must not open an update banner");\n'
+                + 'assert.equal(globalThis.__pending, false, "ignored optional prefetch must not leave banner pending");\n'
+                + "// Non-ignored overlapping error (not added to o) still shows the manual banner without auto-reloading.\n"
+                + 'const nonIgnoredErr = new Error("non-ignored overlapping chunk");\n'
+                + "assert.throws(() => p(nonIgnoredErr), (err) => err === nonIgnoredErr);\n"
+                + "await new Promise((r) => setTimeout(r, 15));\n"
+                + 'assert.equal(globalThis.__calls.length, 1, "non-ignored overlapping error must request manual reload banner");\n'
                 + "a = 0;\n"
             )
             run_res = subprocess.run(["node", str(harness)], capture_output=True, text=True)
@@ -973,6 +975,24 @@ class PatcherTests(unittest.TestCase):
                 + "await waitSuspense;\n"
                 + "assert.equal(suspenseDone, true);\n"
                 + "assert.throws(() => LazyComp2.Comp({}), (err) => err === routeErr);\n"
+                + "// 3) Rollback clears banner without adding dismissedReason -> re-render must NOT reopen banner or re-suspend.\n"
+                + "__resetGuard();\n"
+                + "store.clear();\n"
+                + "globalThis.__calls.length = 0;\n"
+                + "const LazyComp3 = (function() {\n"
+                + router_body.replace("return s}", "return { load: o, Comp: s }}")
+                + "\n  return Q3(() => Promise.reject(routeErr));\n"
+                + "})();\n"
+                + "await LazyComp3.load();\n"
+                + "let rollbackPromise = null;\n"
+                + "try { LazyComp3.Comp({}); } catch (v) { rollbackPromise = v; }\n"
+                + 'assert.ok(rollbackPromise instanceof Promise, "router lazy component suspends while banner is active");\n'
+                + "assert.equal(globalThis.__calls.length, 1);\n"
+                + "// Simulate version rollback clearing banner WITHOUT marking reason dismissed.\n"
+                + "__dismissBanner(null);\n"
+                + "await rollbackPromise;\n"
+                + "assert.throws(() => LazyComp3.Comp({}), (err) => err === routeErr);\n"
+                + 'assert.equal(globalThis.__calls.length, 1, "rollback recovery must not reopen the banner");\n'
             )
             router_res = subprocess.run(["node", str(router_harness)], capture_output=True, text=True)
             self.assertEqual(router_res.returncode, 0, router_res.stderr + router_res.stdout)
