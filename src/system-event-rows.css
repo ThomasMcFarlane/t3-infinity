@@ -112,6 +112,10 @@
   font-size: 0.75rem;
 }
 
+:root:not(.dark) .t3-system-event-id {
+  color: color-mix(in srgb, var(--message-foreground, var(--foreground, #18181b)) 72%, var(--muted-foreground, #52525b));
+}
+
 @media (max-width: 640px) {
   .t3-system-event-id {
     display: none;
@@ -165,6 +169,10 @@
   word-break: break-word;
 }
 
+:root:not(.dark) .t3-system-event-details {
+  color: color-mix(in srgb, var(--message-foreground, var(--foreground, #18181b)) 72%, var(--muted-foreground, #52525b));
+}
+
 .t3-system-event-meta {
   display: flex;
   flex-direction: column;
@@ -188,6 +196,10 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.6875rem;
   color: var(--muted-foreground, inherit);
+}
+
+:root:not(.dark) .t3-system-event-meta-key {
+  color: color-mix(in srgb, var(--message-foreground, var(--foreground, #18181b)) 72%, var(--muted-foreground, #52525b));
 }
 
 .t3-system-event-meta-value {
