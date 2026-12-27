@@ -3534,6 +3534,23 @@ function formatResourceFieldByKey(key, value) {
   return formatApprovalFieldValue(value);
 }
 
+function appendNestedResourceRows(rows, resource) {
+  if (!resource || typeof resource !== "object" || Array.isArray(resource)) return false;
+  for (const [k, v] of Object.entries(resource)) {
+    if (
+      APPROVAL_META_ONLY_KEYS.has(k)
+      || APPROVAL_TECHNICAL_KEYS.has(k)
+      || ALL_PAIRED_RESOURCE_KEYS.has(k)
+      || APPROVAL_TARGET_PROJECT_KEYS.includes(k)
+    ) {
+      continue;
+    }
+    const formatted = formatResourceFieldByKey(k, v);
+    if (formatted) rows.push({ label: formatDetailKey(k), value: formatted });
+  }
+  return true;
+}
+
 function summariseApprovalSubject(subject) {
   if (!subject) return EMPTY_LIST;
   if (typeof subject === "string") {
@@ -3542,7 +3559,12 @@ function summariseApprovalSubject(subject) {
   }
   if (typeof subject !== "object") return EMPTY_LIST;
   const rows = [];
-  const used = new Set([...APPROVAL_META_ONLY_KEYS, ...APPROVAL_TECHNICAL_KEYS, ...ALL_PAIRED_RESOURCE_KEYS]);
+  const used = new Set([
+    ...APPROVAL_META_ONLY_KEYS,
+    ...APPROVAL_TECHNICAL_KEYS,
+    ...ALL_PAIRED_RESOURCE_KEYS,
+    ...APPROVAL_TARGET_PROJECT_KEYS,
+  ]);
   const push = (key, label) => {
     used.add(key);
     const val = formatApprovalFieldValue(subject[key]);
@@ -3553,6 +3575,9 @@ function summariseApprovalSubject(subject) {
   push("pod", "Pod");
   push("namespace", "Namespace");
   push("unit", "Unit");
+  if (appendNestedResourceRows(rows, subject.resource)) {
+    used.add("resource");
+  }
   for (const [k, v] of Object.entries(subject)) {
     if (used.has(k)) continue;
     const formatted = formatResourceFieldByKey(k, v);
@@ -3617,20 +3642,8 @@ function summariseApprovalTarget(target, { requesterProject = null } = {}) {
   push("hosts", "Hosts");
   push("node", "Node");
   push("service", "Service");
-  if (target.resource && typeof target.resource === "object" && !Array.isArray(target.resource)) {
+  if (appendNestedResourceRows(rows, target.resource)) {
     used.add("resource");
-    for (const [k, v] of Object.entries(target.resource)) {
-      if (
-        APPROVAL_META_ONLY_KEYS.has(k)
-        || APPROVAL_TECHNICAL_KEYS.has(k)
-        || ALL_PAIRED_RESOURCE_KEYS.has(k)
-        || APPROVAL_TARGET_PROJECT_KEYS.includes(k)
-      ) {
-        continue;
-      }
-      const formatted = formatResourceFieldByKey(k, v);
-      if (formatted) rows.push({ label: formatDetailKey(k), value: formatted });
-    }
   } else {
     push("resource", "Resource");
   }
@@ -3785,7 +3798,7 @@ export function formatFallbackThreadLabel(rawId) {
   return bare;
 }
 
-function lookupThreadTitleInMap(rawId, threadTitles, context = null) {
+function lookupThreadTitleInMap(rawId, threadTitles, context = null, { envId = null } = {}) {
   if (typeof rawId !== "string" || !rawId.trim()) return null;
   const clean = rawId.trim();
   let decoded = clean;
@@ -3794,11 +3807,23 @@ function lookupThreadTitleInMap(rawId, threadTitles, context = null) {
   } catch {
     decoded = clean;
   }
-  const candidates = new Set([clean, decoded]);
   const parsedClean = parseScopedThreadId(clean);
-  if (parsedClean?.threadId) candidates.add(parsedClean.threadId);
   const parsedDecoded = parseScopedThreadId(decoded);
-  if (parsedDecoded?.threadId) candidates.add(parsedDecoded.threadId);
+  const overrideEnvId = typeof envId === "string" && envId.trim() ? envId.trim() : null;
+  const explicitEnvId = parsedClean?.envId ?? parsedDecoded?.envId ?? overrideEnvId;
+  const bareThreadId = parsedDecoded?.threadId ?? parsedClean?.threadId ?? decoded;
+
+  const candidates = new Set();
+  if (explicitEnvId) {
+    if (parsedClean?.envId) candidates.add(clean);
+    if (parsedDecoded?.envId) candidates.add(decoded);
+    if (bareThreadId) candidates.add(`${explicitEnvId}:${bareThreadId}`);
+  } else {
+    candidates.add(clean);
+    candidates.add(decoded);
+    if (parsedClean?.threadId) candidates.add(parsedClean.threadId);
+    if (parsedDecoded?.threadId) candidates.add(parsedDecoded.threadId);
+  }
 
   if (threadTitles && typeof threadTitles === "object") {
     for (const candidate of candidates) {
@@ -3813,12 +3838,20 @@ function lookupThreadTitleInMap(rawId, threadTitles, context = null) {
       ? context.threadTitle.trim()
       : null;
     if (activeTitle) {
-      for (const candidate of candidates) {
-        if (
-          (typeof context.chatKey === "string" && candidate === context.chatKey.trim())
-          || (typeof context.threadId === "string" && candidate === context.threadId.trim())
-        ) {
-          return activeTitle;
+      const activeChatKey = typeof context.chatKey === "string" && context.chatKey.trim() ? context.chatKey.trim() : null;
+      const activeThreadId = typeof context.threadId === "string" && context.threadId.trim() ? context.threadId.trim() : null;
+      const activeEnvId = parseCanonicalThreadIdentity(activeChatKey)?.envId
+        ?? (typeof context.environmentId === "string" && context.environmentId.trim() ? context.environmentId.trim() : null);
+      const isEnvCompatible = !explicitEnvId || (activeEnvId && activeEnvId === explicitEnvId);
+      if (isEnvCompatible) {
+        for (const candidate of candidates) {
+          if (
+            (activeChatKey && candidate === activeChatKey)
+            || (!explicitEnvId && activeThreadId && candidate === activeThreadId)
+            || (explicitEnvId && !activeChatKey && activeThreadId && `${activeEnvId}:${activeThreadId}` === candidate)
+          ) {
+            return activeTitle;
+          }
         }
       }
     }
@@ -3946,6 +3979,19 @@ export function resolveApprovalMetadata(question, context = {}) {
     }
   }
 
+  const approvalExplicitEnvId = parseCanonicalThreadIdentity(rawThreadId)?.envId
+    ?? [
+      subject?.environment_id,
+      subject?.environmentId,
+      approval?.environment_id,
+      approval?.environmentId,
+      question.environment_id,
+      question.environmentId,
+      target?.environment_id,
+      target?.environmentId,
+    ].find((v) => typeof v === "string" && v.trim())?.trim()
+    ?? null;
+
   const payloadThreadTitle =
     [subject?.thread_title, approval?.thread_title, question.thread_title]
       .find((v) => typeof v === "string" && v.trim() && !isOpaqueThreadId(v))
@@ -3956,7 +4002,12 @@ export function resolveApprovalMetadata(question, context = {}) {
       .find((v) => typeof v === "string" && v.trim())
       ?.trim() ?? null;
   const safeThreadHref = sanitizeApprovalLinkUrl(rawThreadLink);
-  const resolvedThreadTitle = payloadThreadTitle ?? lookupThreadTitleInMap(rawThreadId, threadTitles, context);
+  const resolvedThreadTitle = payloadThreadTitle ?? lookupThreadTitleInMap(
+    rawThreadId,
+    threadTitles,
+    context,
+    { envId: approvalExplicitEnvId },
+  );
   const threadEntry = (rawThreadId || resolvedThreadTitle || safeThreadHref)
     ? {
       rawId: rawThreadId,
@@ -3967,8 +4018,22 @@ export function resolveApprovalMetadata(question, context = {}) {
     }
     : null;
 
-  const lookupThreadProjectMeta = (id) => {
+  const lookupThreadProjectMeta = (id, fallbackEnvId = null) => {
     if (!id || !threadProjectMeta) return null;
+    const identity = parseCanonicalThreadIdentity(id);
+    const requiredEnvId = identity?.envId ?? (typeof fallbackEnvId === "string" && fallbackEnvId.trim() ? fallbackEnvId.trim() : null);
+    if (requiredEnvId) {
+      const scopedCandidates = [];
+      if (identity?.envId) scopedCandidates.push(id);
+      if (identity?.threadId) scopedCandidates.push(`${requiredEnvId}:${identity.threadId}`);
+      for (const key of scopedCandidates) {
+        const hit = threadProjectMeta.get(key);
+        if (hit && (normalizeProjectValue(hit.projectKey) || normalizeProjectValue(hit.projectName))) {
+          return hit;
+        }
+      }
+      return null;
+    }
     const direct = threadProjectMeta.get(id);
     if (direct && (normalizeProjectValue(direct.projectKey) || normalizeProjectValue(direct.projectName))) {
       return direct;
@@ -3994,7 +4059,7 @@ export function resolveApprovalMetadata(question, context = {}) {
     || (Array.isArray(question.lineage) && question.lineage)
     || [];
 
-  let threadProjMeta = lookupThreadProjectMeta(rawThreadId);
+  let threadProjMeta = lookupThreadProjectMeta(rawThreadId, approvalExplicitEnvId);
   if (!threadProjMeta) {
     for (const entry of rawLineageEntries) {
       const entryId = typeof entry === "string"
@@ -4006,7 +4071,7 @@ export function resolveApprovalMetadata(question, context = {}) {
             || (typeof entry.chat_key === "string" && entry.chat_key.trim())
             || null)
           : null);
-      const hit = lookupThreadProjectMeta(entryId);
+      const hit = lookupThreadProjectMeta(entryId, approvalExplicitEnvId);
       if (hit) {
         threadProjMeta = hit;
         break;
@@ -4016,10 +4081,16 @@ export function resolveApprovalMetadata(question, context = {}) {
 
   const activeChatKey = typeof context?.chatKey === "string" && context.chatKey.trim() ? context.chatKey.trim() : null;
   const activeThreadId = typeof context?.threadId === "string" && context.threadId.trim() ? context.threadId.trim() : null;
+  const activeEnvId = parseCanonicalThreadIdentity(activeChatKey)?.envId
+    ?? (typeof context?.environmentId === "string" && context.environmentId.trim() ? context.environmentId.trim() : null);
+  const isActiveEnvCompatible = !approvalExplicitEnvId || (activeEnvId && activeEnvId === approvalExplicitEnvId);
   const isSameActiveThread = Boolean(
-    !rawThreadId
-    || (activeChatKey && isSameThreadIdentifier(rawThreadId, activeChatKey))
-    || (activeThreadId && isSameThreadIdentifier(rawThreadId, activeThreadId)),
+    isActiveEnvCompatible
+    && (
+      !rawThreadId
+      || (activeChatKey && isSameThreadIdentifier(rawThreadId, activeChatKey))
+      || (activeThreadId && !activeChatKey && isSameThreadIdentifier(rawThreadId, activeThreadId))
+    ),
   );
   const canUseContextProject = isSameActiveThread && context?.scope !== "inbox" && context?.scope !== "all";
   const contextProjectKey = normalizeProjectValue(context?.projectKey);
@@ -4093,27 +4164,41 @@ export function resolveApprovalMetadata(question, context = {}) {
         ?.trim() ?? null;
     }
     if (!rawId && !explicitTitle) return;
-    const dedupeKey = lineageDedupeKey(rawId) || explicitTitle;
-    const existingIdx = seenLineageIdxByKey.get(dedupeKey);
-
     const mappedTitle = rawId ? resolveLineageLookupValue(lineageTitlesMap, rawId, idx) : null;
     const safeMappedTitle = mappedTitle && !isOpaqueThreadId(mappedTitle) ? mappedTitle : null;
-    const title = explicitTitle ?? safeMappedTitle ?? lookupThreadTitleInMap(rawId, threadTitles, context);
+    const title = explicitTitle ?? safeMappedTitle ?? lookupThreadTitleInMap(
+      rawId,
+      threadTitles,
+      context,
+      { envId: approvalExplicitEnvId },
+    );
     const mappedLink = rawId ? resolveLineageLookupValue(lineageLinksMap, rawId, idx) : null;
     const safeHref = sanitizeApprovalLinkUrl(explicitHref ?? mappedLink);
+    const target = normalizeThreadNavigationTarget(rawId, safeHref);
+    const idDedupeKey = lineageDedupeKey(rawId);
+    const dedupeKey = idDedupeKey
+      ? `id:${idDedupeKey}`
+      : (safeHref ? `title:${explicitTitle ?? ""}\0href:${safeHref}` : `title:${explicitTitle ?? ""}`);
+    const existingIdx = seenLineageIdxByKey.get(dedupeKey);
     const nextItem = {
       rawId,
       label: title ?? formatFallbackThreadLabel(rawId) ?? "Thread",
       isFallback: !title && Boolean(rawId),
       href: safeHref,
-      target: normalizeThreadNavigationTarget(rawId, safeHref),
+      target,
     };
 
     if (existingIdx !== undefined) {
       const prev = parsedLineage[existingIdx];
+      const prevHref = prev?.href ?? null;
+      const nextHref = nextItem?.href ?? null;
+      if (idDedupeKey && prevHref && nextHref && prevHref !== nextHref) {
+        parsedLineage.push(nextItem);
+        return;
+      }
       const prevHasScope = Boolean(prev?.target?.environmentId);
       const nextHasScope = Boolean(nextItem?.target?.environmentId);
-      if ((!prevHasScope && nextHasScope) || (prev?.isFallback && !nextItem.isFallback)) {
+      if ((!prevHasScope && nextHasScope) || (prev?.isFallback && !nextItem.isFallback) || (!prevHref && nextHref)) {
         parsedLineage[existingIdx] = nextItem;
       }
       return;
@@ -4631,11 +4716,16 @@ function resolveQuestionThreadTarget(question) {
 function resolveQuestionThreadLabel(question, threadTitles = {}) {
   const hostChatKey = extractHostChatKey(question);
   const threadKey = typeof question?.thread_key === "string" ? question.thread_key.trim() : "";
+  const hostEnvId = parseCanonicalThreadIdentity(hostChatKey)?.envId
+    ?? (typeof question?.environment_id === "string" && question.environment_id.trim() ? question.environment_id.trim() : null)
+    ?? (typeof question?.environmentId === "string" && question.environmentId.trim() ? question.environmentId.trim() : null);
   const hostTitle = hostChatKey ? threadTitles?.[hostChatKey] : null;
   if (typeof hostTitle === "string" && hostTitle.trim() && !isOpaqueThreadId(hostTitle)) {
     return hostTitle.trim();
   }
-  const keyTitle = threadKey ? threadTitles?.[threadKey] : null;
+  const threadKeyEnvId = parseCanonicalThreadIdentity(threadKey)?.envId ?? null;
+  const allowThreadKeyLookup = Boolean(threadKey) && (!hostEnvId || threadKeyEnvId === hostEnvId);
+  const keyTitle = allowThreadKeyLookup ? threadTitles?.[threadKey] : null;
   if (typeof keyTitle === "string" && keyTitle.trim() && !isOpaqueThreadId(keyTitle)) {
     return keyTitle.trim();
   }
@@ -7994,18 +8084,28 @@ export function NativeBottomPill({
     };
   }, [chatKey, threadId]);
 
-  const handleOpenThread = useCallback((target, event) => {
-    stopEvent(event);
-    if (!target) return;
+  const handleOpenThread = useCallback((target, event, { allowNativeFallback = false } = {}) => {
+    if (allowNativeFallback) {
+      event?.stopPropagation?.();
+    } else {
+      stopEvent(event);
+    }
+    if (!target) return false;
     const handler = typeof openThread === "function" ? openThread : getHostOpenThreadHandler();
     const resolver = resolveThreadId ?? getHostThreadIdResolver();
-    if (typeof handler === "function") {
-      void executeOpenThreadRequest(
-        target,
-        handler,
-        resolver ? { resolveThreadId: resolver, strictEnvironment: true } : { strictEnvironment: true },
-      );
+    if (typeof handler !== "function") {
+      return false;
     }
+    const result = executeOpenThreadRequest(
+      target,
+      handler,
+      resolver ? { resolveThreadId: resolver, strictEnvironment: true } : { strictEnvironment: true },
+    );
+    const handled = Boolean(result?.ok);
+    if (allowNativeFallback && handled) {
+      event?.preventDefault?.();
+    }
+    return handled;
   }, [openThread, resolveThreadId]);
 
   const handleSelectTab = useCallback((tab, event) => {
@@ -10226,15 +10326,16 @@ export function NativeBottomPill({
                       title: titleAttr,
                       onClick: (event) => {
                         const target = entry.target ?? null;
+                        const isT3Scheme = entry.href.startsWith("t3-thread://")
+                          || (typeof target?.href === "string" && target.href.startsWith("t3-thread://"));
                         const hasJsTarget = Boolean(
-                          entry.href.startsWith("t3-thread://")
+                          isT3Scheme
                           || target?.threadId
                           || target?.chatKey
-                          || (target?.environmentId && target?.threadId)
-                          || (typeof target?.href === "string" && target.href.startsWith("t3-thread://")),
+                          || (target?.environmentId && target?.threadId),
                         );
                         if (hasJsTarget) {
-                          handleOpenThread(target ?? { href: entry.href }, event);
+                          handleOpenThread(target ?? { href: entry.href }, event, { allowNativeFallback: !isT3Scheme });
                         } else {
                           event?.stopPropagation?.();
                         }

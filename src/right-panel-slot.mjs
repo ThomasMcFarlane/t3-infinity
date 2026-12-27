@@ -1165,7 +1165,7 @@ export function RightPanelSurfaceFrame({
       scope,
       projectKey: effectiveProjectKey,
       threadId: threadId ?? null,
-      threadTitle: threadTitle ?? null,
+      threadTitle: allowThreadTitles ? (threadTitle ?? null) : null,
       threadTitles: allowThreadTitles ? resolvedThreadTitles : null,
       theme: effectiveTheme,
       pinnedWidgetIds,

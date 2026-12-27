@@ -2443,3 +2443,111 @@ test("mo-xhe8u7 R1: scoped/opaque thread IDs as titles never survive under bare 
     "t-ok": "Real Title",
   });
 });
+
+test("mo-xhe8u7 R5-4: non-Momento right panel does not receive active threadTitle in widget context", () => {
+  const posted = [];
+  const makeReactHarness = () => {
+    const slots = [];
+    let cursor = 0;
+    const refs = [];
+    let refCursor = 0;
+    const effects = [];
+    const fakeIframe = {
+      contentWindow: {
+        postMessage(payload, origin) {
+          posted.push({ payload, origin });
+        },
+      },
+    };
+    const React = {
+      useState(init) {
+        const idx = cursor++;
+        if (!(idx in slots)) {
+          slots[idx] = typeof init === "function" ? init() : init;
+        }
+        const setState = (next) => {
+          slots[idx] = typeof next === "function" ? next(slots[idx]) : next;
+        };
+        return [slots[idx], setState];
+      },
+      useMemo(fn) { return fn(); },
+      useCallback(fn) { return fn; },
+      useRef(init) {
+        const idx = refCursor++;
+        if (!(idx in refs)) {
+          refs[idx] = { current: init };
+        }
+        return refs[idx];
+      },
+      useEffect(fn) {
+        effects.push(fn);
+      },
+      flush() {
+        while (effects.length > 0) {
+          const fn = effects.shift();
+          fn();
+        }
+      },
+      reset() {
+        cursor = 0;
+        refCursor = 0;
+      },
+      refs,
+    };
+    return { React, fakeIframe, refs };
+  };
+
+  const renderAndReadContext = (panel) => {
+    posted.length = 0;
+    const { React, fakeIframe, refs } = makeReactHarness();
+    let capturedIframe = null;
+    const jsx = (type, props) => {
+      const node = { type, props: props ?? {} };
+      if (type === "iframe") {
+        capturedIframe = node;
+      }
+      return node;
+    };
+    const tree = RightPanelSurfaceFrame({
+      React,
+      jsx,
+      surface: { id: `custom-panel:${panel.id}`, kind: "custom-panel", panelId: panel.id, title: panel.title },
+      visible: true,
+      panels: [panel],
+      chatKey: "hq0:t-secret",
+      threadId: "t-secret",
+      environmentId: "hq0",
+      threadTitle: "Private Secret Thread Title",
+      threadTitles: { "hq0:t-secret": "Private Secret Thread Title" },
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      theme: "dark",
+    });
+    const iframeNode = capturedIframe ?? (tree?.props?.children?.type === "iframe" ? tree.props.children : null);
+    assert.ok(iframeNode && typeof iframeNode.props?.onLoad === "function", `expected iframe onLoad for panel ${panel.id}`);
+    refs[0].current = fakeIframe;
+    iframeNode.props.onLoad();
+    React.flush();
+    const ctxMsg = posted.find((m) => m.payload?.type === "t3:widget_context");
+    assert.ok(ctxMsg, `expected t3:widget_context postMessage for panel ${panel.id}`);
+    return ctxMsg.payload;
+  };
+
+  const externalPayload = renderAndReadContext({
+    id: "grafana",
+    title: "Grafana",
+    url: "https://grafana.dynacom.dev/d/1",
+  });
+  assert.equal("threadTitle" in externalPayload, false, "non-Momento panel must not receive threadTitle");
+  assert.equal("threadTitles" in externalPayload, false, "non-Momento panel must not receive threadTitles");
+
+  const momentoPayload = renderAndReadContext({
+    id: "momento",
+    title: "Momento",
+    url: "https://momento.dynacom.dev/embed/tasks",
+  });
+  assert.equal(momentoPayload.threadTitle, "Private Secret Thread Title", "trusted Momento panel must still receive threadTitle");
+  assert.deepEqual(momentoPayload.threadTitles, {
+    "hq0:t-secret": "Private Secret Thread Title",
+    "t-secret": "Private Secret Thread Title",
+  });
+});

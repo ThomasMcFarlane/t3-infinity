@@ -15079,3 +15079,227 @@ test("mo-xhe8u7 R4-4: relative lineage link without separate thread ID preserves
   assert.equal(stopped, true, "click should still stop propagation inside the card");
   assert.equal(opened.length, 0, "openThread must not be called for relative href without thread ID");
 });
+
+test("mo-xhe8u7 R5-1: explicit environmentId prevents leaking hq1 title and project onto hq0 approval", () => {
+  const sharedId = "shared-parent-42";
+  const qHq0 = {
+    id: "q-hq0-isolated",
+    title: "Approve hq0 action",
+    approval: {
+      action: "restart",
+      title: "Approve hq0 action",
+      subject: {
+        thread_id: `hq0:${sharedId}`,
+        lineage_entries: [`hq0:${sharedId}`],
+      },
+    },
+  };
+  const qHq0BareWithEnv = {
+    id: "q-hq0-bare-env",
+    environment_id: "hq0",
+    title: "Approve hq0 bare action",
+    approval: {
+      action: "restart",
+      title: "Approve hq0 bare action",
+      subject: {
+        thread_id: sharedId,
+      },
+    },
+  };
+  const contextOnlyHq1 = {
+    chatKey: `hq1:${sharedId}`,
+    threadId: sharedId,
+    environmentId: "hq1",
+    projectKey: "DynacomSolutions/hq1-only-proj",
+    projectName: "HQ1 Only Project",
+    threadTitle: "HQ1 Parent Title",
+    threadTitles: {
+      [`hq1:${sharedId}`]: "HQ1 Parent Title",
+      [sharedId]: "HQ1 Parent Title",
+    },
+    threadProjectMeta: new Map([
+      [`hq1:${sharedId}`, { projectKey: "DynacomSolutions/hq1-only-proj", projectName: "HQ1 Only Project" }],
+      [sharedId, { projectKey: "DynacomSolutions/hq1-only-proj", projectName: "HQ1 Only Project" }],
+    ]),
+  };
+
+  for (const q of [qHq0, qHq0BareWithEnv]) {
+    const meta = resolveApprovalMetadata(q, contextOnlyHq1);
+    assert.notEqual(meta.thread?.label, "HQ1 Parent Title", "hq0 approval must not show hq1 thread title");
+    assert.equal(meta.thread?.isFallback, true, "hq0 approval should fall back to safe ID label when only hq1 shell is loaded");
+    assert.equal(meta.project, null, "hq0 approval must not show hq1 project metadata");
+  }
+
+  // Also verify card header/context rendering when only hq1 shell is loaded.
+  const localHost = makeStatefulReact();
+  const fakeClient = {
+    async listIssues() { return []; },
+    async listQuestions() { return [qHq0]; },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+  const renderCard = () => {
+    localHost.reset();
+    const t = NativeBottomPill({
+      React: localHost.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { ...contextOnlyHq1, scope: "inbox" },
+      initialIssues: [],
+      initialQuestions: [qHq0],
+      disableLiveUpdates: true,
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    localHost.flush();
+    return t;
+  };
+  const listTree = renderCard();
+  const detailTree = openApprovalRow(listTree, renderCard, "momento:q-hq0-isolated");
+  const allText = collectText(detailTree);
+  assert.doesNotMatch(allText, /HQ1 Parent Title/);
+  assert.doesNotMatch(allText, /HQ1 Only Project/);
+  assert.doesNotMatch(allText, /hq1-only-proj/);
+});
+
+test("mo-xhe8u7 R5-2: subject.resource excludes _questions, formats bytes/millicores, and routes IDs to Technical details", () => {
+  const qSubjectNested = {
+    id: "q-subject-nested-resource",
+    title: "Approve resource resize",
+    approval: {
+      action: "resize",
+      title: "Approve resource resize",
+      subject: {
+        resource: {
+          project_key: "_questions",
+          project: "_questions",
+          pod_uid: "pod-uid-subj-777",
+          session_id: "sess-subj-888",
+          memory_bytes: 17179869184,
+          requested_memory_bytes: 8589934592,
+          cpu_milli: 4000,
+          requested_cpu_milli: 2000,
+          cache_bytes: 1073741824,
+          burst_milli: 1500,
+          workload: "agent-runtime",
+        },
+      },
+    },
+  };
+
+  const rows = extractApprovalDetails(qSubjectNested.approval);
+  const inlineText = rows.map((r) => `${r.label}: ${r.value}`).join("\n");
+  assert.doesNotMatch(inlineText, /_questions/);
+  assert.doesNotMatch(inlineText, /pod-uid-subj-777/);
+  assert.doesNotMatch(inlineText, /sess-subj-888/);
+  assert.doesNotMatch(inlineText, /17179869184/);
+  assert.doesNotMatch(inlineText, /8589934592/);
+  assert.doesNotMatch(inlineText, /1073741824/);
+  assert.doesNotMatch(inlineText, /\b1500\b/);
+  assert.deepEqual(rows, [
+    { label: "Cache bytes", value: "1 GiB" },
+    { label: "Burst milli", value: "1.5 CPU" },
+    { label: "Workload", value: "agent-runtime" },
+    { label: "Memory", value: "16 GiB" },
+    { label: "Requested memory", value: "8 GiB" },
+    { label: "CPU", value: "4 CPU" },
+    { label: "Requested CPU", value: "2 CPU" },
+  ]);
+
+  const meta = resolveApprovalMetadata(qSubjectNested);
+  const techText = meta.technicalDetails.map((r) => `${r.label}: ${r.value}`).join("\n");
+  assert.match(techText, /pod-uid-subj-777/);
+  assert.match(techText, /sess-subj-888/);
+});
+
+test("mo-xhe8u7 R5-3: relative lineage link with unresolved bare thread ID allows native browser navigation", () => {
+  const qRelBare = {
+    id: "q-rel-bare-lineage",
+    title: "Approve deploy",
+    approval: {
+      action: "deploy",
+      title: "Approve deploy",
+      subject: {
+        lineage_entries: [
+          { id: "unresolved-bare-99", title: "Unresolved parent", href: "/threads/unresolved-bare-99" },
+        ],
+      },
+    },
+  };
+
+  const opened = [];
+  const localHost = makeStatefulReact();
+  const fakeClient = {
+    async listIssues() { return []; },
+    async listQuestions() { return [qRelBare]; },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+  const renderCard = () => {
+    localHost.reset();
+    const t = NativeBottomPill({
+      React: localHost.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      openThread: (target) => opened.push(target),
+      resolveThreadId: () => null,
+      context: {
+        chatKey: "hq0:active-thread",
+        threadId: "active-thread",
+        environmentId: "hq0",
+        scope: "inbox",
+      },
+      initialIssues: [],
+      initialQuestions: [qRelBare],
+      disableLiveUpdates: true,
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    localHost.flush();
+    return t;
+  };
+
+  const listTree = renderCard();
+  const detailTree = openApprovalRow(listTree, renderCard, "momento:q-rel-bare-lineage");
+  const lineageLink = findOne(
+    detailTree,
+    (n) => n.type === "a" && n.props?.href === "/threads/unresolved-bare-99",
+  );
+  assert.ok(lineageLink, "expected relative lineage anchor to render");
+  let prevented = false;
+  let stopped = false;
+  lineageLink.props.onClick({
+    preventDefault() { prevented = true; },
+    stopPropagation() { stopped = true; },
+  });
+  assert.equal(prevented, false, "unresolved bare thread ID on relative href must allow native browser navigation");
+  assert.equal(stopped, true, "click should still stop propagation inside the card");
+  assert.equal(opened.length, 0, "openThread must not be called when bare thread ID cannot be resolved");
+});
+
+test("mo-xhe8u7 R5-5: lineage deduplication preserves distinct destinations sharing identical captions", () => {
+  const qDupCaptions = {
+    id: "q-dup-captions",
+    title: "Approve rollout",
+    approval: {
+      action: "deploy",
+      title: "Approve rollout",
+      subject: {
+        lineage_entries: [
+          { title: "Deploy Review", href: "/threads/hq0/deploy-a" },
+          { title: "Deploy Review", href: "/threads/hq1/deploy-b" },
+          { title: "Deploy Review", href: "/threads/hq0/deploy-a" },
+        ],
+      },
+    },
+  };
+
+  const meta = resolveApprovalMetadata(qDupCaptions);
+  assert.equal(meta.lineage.length, 2, "two distinct URLs with the same caption must not collapse");
+  assert.deepEqual(
+    meta.lineage.map((e) => e.href),
+    ["/threads/hq0/deploy-a", "/threads/hq1/deploy-b"],
+  );
+});
