@@ -38,6 +38,7 @@ import {
   buildCanonicalIssueUrl,
   clearSharedMomentoApiClients,
   collectMarkdownImageUrls,
+  doesTaskMatchThread,
   extractOptionPreview,
   formatActionBadge,
   formatDurationInput,
@@ -8841,10 +8842,14 @@ test("mo-eij00q: momento-api-client buildFeedItems preserves live activity metad
   // Dynamic tool changes MUST update icon even when static issue title contains "review".
   const cases = [
     ["read_file", "read"],
+    ["tool_search", "read"],
     ["edit_file", "edit"],
     ["run_command", "terminal"],
+    ["exec_command", "terminal"],
     ["search_web", "web"],
+    ["web_search", "web"],
     ["invoke_subagent", "subagent"],
+    ["delegate_task", "subagent"],
   ];
   for (const [toolName, expectedKind] of cases) {
     assert.equal(
@@ -8852,5 +8857,251 @@ test("mo-eij00q: momento-api-client buildFeedItems preserves live activity metad
       expectedKind,
       `toolName=${toolName} must override static review title`,
     );
+  }
+});
+
+test("mo-eij00q R2: clicking Running with currentThreadRunning=true, activeTasks=[], and pending approvals opens Running (never Approvals)", () => {
+  // Pure helper regression
+  assert.equal(
+    selectDefaultPillTab({
+      currentTab: "own",
+      approvalCount: 2,
+      questionCount: 1,
+      activeCount: 0,
+      waitingCount: 0,
+      currentThreadRunning: true,
+    }),
+    "own",
+    "selecting Running tab must stay on 'own' when currentThreadRunning=true even with activeCount=0 and pending approvals",
+  );
+  assert.equal(
+    selectDefaultPillTab({
+      currentTab: null,
+      approvalCount: 0,
+      questionCount: 0,
+      activeCount: 0,
+      waitingCount: 0,
+      currentThreadRunning: true,
+    }),
+    "own",
+    "default tab resolves to 'own' when only currentThreadRunning=true",
+  );
+
+  // Full component click test: pending host approval + currentThreadRunning + activeTasks=[]
+  const approvalsStore = createHostApprovalsStore();
+  approvalsStore.publishThreadApprovals(
+    "hq0:t-r2-running",
+    [
+      serialiseHostApproval(
+        { requestId: "req-r2-1", requestKind: "command", detail: "echo hi", responseCapability: "live" },
+        { chatKey: "hq0:t-r2-running", environmentId: "hq0", threadId: "t-r2-running", canOperate: true },
+      ),
+    ],
+  );
+  const fakeClient = {
+    listQuestions: async () => [],
+    listIssues: async () => [],
+    listWaitingIssues: async () => [],
+    listProjects: async () => [],
+    listFleetStatus: async () => ({ active_tasks: [], waiting_tasks: [] }),
+    subscribe: () => () => {},
+  };
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      hostApprovalsStore: approvalsStore,
+      widgetId: "native-pill-r2-click-running",
+      context: {
+        chatKey: "hq0:t-r2-running",
+        threadId: "t-r2-running",
+        environmentId: "hq0",
+        projectKey: "t3-infinity",
+        scope: "thread",
+        isThreadRunning: true,
+        currentActivity: { toolName: "exec_command", label: "Running test suite" },
+      },
+      initialIssues: [],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return tree;
+  };
+
+  let tree = render();
+  const ownTab = findOne(tree, (n) => n.props?.["data-t"] === "own");
+  assert.ok(ownTab, "Running tab must render");
+  // Click Running tab while collapsed with pending approvals and 0 fleet activeTasks
+  ownTab.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+
+  const popover = findOne(tree, (n) => n.props?.["data-t3-pill-popover"] === "true");
+  assert.ok(popover, "popover must open after clicking Running");
+  assert.equal(popover.props["data-t3-pill-active-tab"], "own", "popover must open Running ('own'), NOT Approvals");
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-current-thread"] === "true"),
+    "Running panel must render the current thread live row",
+  );
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-approvals-list"] === "true"),
+    null,
+    "Approvals list must NOT render when Running was clicked",
+  );
+  host.cleanup();
+});
+
+test("mo-eij00q R2: doesTaskMatchThread enforces environment scoping and parses canonical t3-thread://v2/<env>/<tid> links", () => {
+  const ctxEnvA = { threadId: "t-shared-1", chatKey: "envA:t-shared-1", environmentId: "envA" };
+
+  // Canonical v2 link in same environment matches
+  assert.equal(
+    doesTaskMatchThread({ thread_link: "t3-thread://v2/envA/t-shared-1" }, ctxEnvA),
+    true,
+    "canonical t3-thread://v2/envA/t-shared-1 matches envA",
+  );
+  assert.equal(
+    doesTaskMatchThread({ lease: { t3_thread_link: "t3-thread://v2/envA/t-shared-1" } }, ctxEnvA),
+    true,
+    "lease t3-thread://v2/envA/t-shared-1 matches envA",
+  );
+
+  // Cross-environment same bare thread ID MUST be rejected across all field shapes
+  assert.equal(
+    doesTaskMatchThread({ thread_link: "t3-thread://v2/envB/t-shared-1" }, ctxEnvA),
+    false,
+    "canonical v2 link from envB must NOT match envA",
+  );
+  assert.equal(
+    doesTaskMatchThread({ chat_key: "envB:t-shared-1" }, ctxEnvA),
+    false,
+    "chat_key envB:t-shared-1 must NOT match envA",
+  );
+  assert.equal(
+    doesTaskMatchThread({ thread_id: "t-shared-1", environment_id: "envB" }, ctxEnvA),
+    false,
+    "bare thread_id with environment_id=envB must NOT match envA",
+  );
+  assert.equal(
+    doesTaskMatchThread({ thread_id: "t-shared-1", thread_link: "t3-thread://v2/envB/t-shared-1" }, ctxEnvA),
+    false,
+    "task with bare thread_id AND envB thread_link must NOT match envA",
+  );
+
+  // Bare thread ID matches when task has no environmentId or context has no environmentId
+  assert.equal(
+    doesTaskMatchThread({ thread_id: "t-shared-1" }, ctxEnvA),
+    true,
+    "bare task thread_id without env matches when bare ID matches",
+  );
+  assert.equal(
+    doesTaskMatchThread({ thread_link: "t3-thread://v2/envA/t-shared-1" }, { threadId: "t-shared-1" }),
+    true,
+    "scoped task matches bare context without env",
+  );
+
+  // Component-level check: cross-env task with same bare thread ID does NOT leak title/elapsed time
+  const fakeClient = {
+    listQuestions: async () => [],
+    listIssues: async () => [],
+    listWaitingIssues: async () => [],
+    listProjects: async () => [],
+    listFleetStatus: async () => ({ active_tasks: [], waiting_tasks: [] }),
+    subscribe: () => () => {},
+  };
+  const host = makeStatefulReact();
+  host.reset();
+  const tree = NativeBottomPill({
+    React: host.React,
+    jsx,
+    momentoOrigin: "https://momento.example.test",
+    apiClient: fakeClient,
+    widgetId: "native-pill-r2-cross-env",
+    context: {
+      chatKey: "envA:t-shared-1",
+      threadId: "t-shared-1",
+      environmentId: "envA",
+      projectKey: "t3-infinity",
+      scope: "all",
+      isThreadRunning: true,
+    },
+    initialIssues: [
+      {
+        id: "mo-envb-task",
+        title: "EnvB secret task title",
+        status: "in_progress",
+        started_at: new Date(Date.now() - 90_000).toISOString(),
+        thread_link: "t3-thread://v2/envB/t-shared-1",
+        chat_key: "envB:t-shared-1",
+      },
+    ],
+    disableLiveUpdates: true,
+  });
+  host.flush();
+  const ownTab = findOne(tree, (n) => n.props?.["data-t"] === "own");
+  const lbl = findOne(ownTab, (n) => n.props?.className === "lbl");
+  assert.ok(lbl);
+  assert.doesNotMatch(collectText(lbl), /EnvB secret task title/, "must NOT attribute EnvB task to EnvA thread");
+  assert.equal(collectText(lbl).trim(), "Working...");
+  assert.equal(findOne(ownTab, (n) => n.type === "time"), null, "must NOT show EnvB elapsed time");
+  host.cleanup();
+});
+
+test("mo-eij00q R2: resolveActivityIconKind classifies exec_command, web_search, delegate_task and renders distinct SVG icons", () => {
+  assert.equal(resolveActivityIconKind({ toolName: "exec_command", title: "Review PR #147" }), "terminal");
+  assert.equal(resolveActivityIconKind({ toolName: "web_search", title: "Review PR #147" }), "web");
+  assert.equal(resolveActivityIconKind({ toolName: "delegate_task", title: "Review PR #147" }), "subagent");
+  assert.equal(resolveActivityIconKind({ toolName: "tool_search", title: "Review PR #147" }), "read");
+  assert.equal(resolveActivityIconKind({ toolName: "preview_open", title: "Review PR #147" }), "web");
+  assert.equal(resolveActivityIconKind({ toolName: "run_shell_command", title: "Review PR #147" }), "terminal");
+
+  const fakeClient = {
+    listQuestions: async () => [],
+    listIssues: async () => [],
+    listWaitingIssues: async () => [],
+    listProjects: async () => [],
+    listFleetStatus: async () => ({ active_tasks: [], waiting_tasks: [] }),
+    subscribe: () => () => {},
+  };
+  for (const [toolName, expectedKind] of [
+    ["exec_command", "terminal"],
+    ["web_search", "web"],
+    ["delegate_task", "subagent"],
+  ]) {
+    const host = makeStatefulReact();
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: `native-pill-r2-ico-${toolName}`,
+      context: {
+        chatKey: "hq0:t-ico",
+        threadId: "t-ico",
+        environmentId: "hq0",
+        scope: "all",
+        isThreadRunning: true,
+        currentActivity: { toolName, label: `Running ${toolName}` },
+      },
+      initialIssues: [
+        {
+          id: `mo-ico-${toolName}`,
+          title: "Review PR #147",
+          status: "in_progress",
+          chat_key: "hq0:t-ico",
+        },
+      ],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    const ownTab = findOne(tree, (n) => n.props?.["data-t"] === "own");
+    const ico = findOne(ownTab, (n) => n.props?.["data-t3-activity-icon"] !== undefined);
+    assert.ok(ico, `activity icon must render for ${toolName}`);
+    assert.equal(ico.props["data-t3-activity-icon"], expectedKind, `${toolName} must render ${expectedKind} icon`);
+    host.cleanup();
   }
 });

@@ -29,6 +29,7 @@ import {
   computeTaskDurationMs,
   createMomentoApiClient,
   extractHostChatKey,
+  extractThreadIdFromLink,
   filterIssuesByScope,
   filterQuestionsByScope,
   formatElapsedDurationMs,
@@ -1195,15 +1196,15 @@ function renderModelIcon(jsx, { model, provider, size = 12, className = "" } = {
 const ACTIVITY_ICON_RULES = [
   {
     kind: "subagent",
-    pattern: /\b(subagent|sub-agent|delegate|delegating|spawn_agent|invoke_subagent|worker|orchestrat|handoff)\b/i,
+    pattern: /\b(subagent|sub-agent|delegate|delegate_task|delegating|spawn_agent|invoke_subagent|define_subagent|manage_subagents|worker|orchestrat|handoff)\b/i,
   },
   {
     kind: "web",
-    pattern: /\b(web|browser|browse|fetch|search_web|webfetch|websearch|http|curl|navigate|screenshot|playwright|preview_)\b/i,
+    pattern: /\b(web|browser|browse|fetch|search_web|web_search|webfetch|web_fetch|websearch|http|curl|navigate|screenshot|playwright|preview_[a-z0-9_]*)\b/i,
   },
   {
     kind: "terminal",
-    pattern: /\b(bash|shell|terminal|command|cmd|exec|run_command|run\b|build|compile|install|deploy|git\b|npm\b|cargo\b|docker\b|kubectl\b|ssh\b)\b/i,
+    pattern: /\b(bash|shell|terminal|command|cmd|exec|exec_command|run_command|run_shell_command|shell_command|run\b|build|compile|install|deploy|git\b|npm\b|cargo\b|docker\b|kubectl\b|ssh\b)\b/i,
   },
   {
     kind: "review",
@@ -1215,7 +1216,7 @@ const ACTIVITY_ICON_RULES = [
   },
   {
     kind: "read",
-    pattern: /\b(read|grep|glob|find|search|lookup|list|explore|scan|view|open|read_file|rg\b|ls\b)\b/i,
+    pattern: /\b(read|grep|glob|find|search|tool_search|lookup|list|explore|scan|view|open|read_file|list_dir|rg\b|ls\b)\b/i,
   },
 ];
 
@@ -2543,15 +2544,90 @@ function stopEvent(event) {
 /**
  * Pure helper to compute the next default tab when expanding or when counts change.
  */
+function parseScopedThreadIdentifier(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // Canonical t3-thread:// link (e.g. t3-thread://v2/<envId>/<threadId> or t3-thread://<threadId>)
+  if (/^t3-thread:/i.test(trimmed)) {
+    const extracted = extractThreadIdFromLink(trimmed);
+    if (!extracted) return null;
+    return parseScopedThreadIdentifier(extracted);
+  }
+
+  // HTTP(S) URLs with /threads/<threadId> or /<envId>/threads/<threadId> or /<envId>/<threadId>
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const segments = parsed.pathname.split("/").filter(Boolean).map((s) => decodeURIComponent(s));
+      const threadsIdx = segments.indexOf("threads");
+      if (threadsIdx >= 0 && threadsIdx + 1 < segments.length) {
+        const tid = segments[threadsIdx + 1].trim();
+        const maybeEnv = threadsIdx > 0 ? segments[threadsIdx - 1].trim() : "";
+        const envId = (maybeEnv && maybeEnv !== "v2" && maybeEnv !== "app") ? maybeEnv : null;
+        return tid ? { envId, threadId: tid } : null;
+      }
+      const extracted = extractThreadIdFromLink(trimmed);
+      if (extracted) return parseScopedThreadIdentifier(extracted);
+    } catch {
+      // fall through
+    }
+    return null;
+  }
+
+  // Known host prefixes like "mcp:launch:<id>" are opaque thread IDs, not env:thread pairs.
+  if (trimmed.startsWith("mcp:")) {
+    return { envId: null, threadId: trimmed };
+  }
+
+  // Environment-scoped chatKey: "<envId>:<threadId>"
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
+    const envId = trimmed.slice(0, colonIdx).trim();
+    const threadId = trimmed.slice(colonIdx + 1).trim();
+    if (envId && threadId) {
+      return { envId, threadId };
+    }
+  }
+
+  return { envId: null, threadId: trimmed };
+}
+
 /**
  * Check whether an active Momento task directly belongs to the current thread.
  * Used to ensure the bottom pill spinner only spins when THIS thread is active.
+ * Enforces environment scoping: if both current context and task carry an
+ * environmentId, they must match (cross-environment same-bare-ID tasks never match).
  */
 export function doesTaskMatchThread(task, { threadId = null, chatKey = null, environmentId = null } = {}) {
   if (!task || typeof task !== "object") return false;
-  const directThreads = collectThreadIdentifiers({ threadId, chatKey, environmentId });
-  if (directThreads.size === 0) return false;
+
+  const cleanEnv = typeof environmentId === "string" && environmentId.trim() ? environmentId.trim() : null;
+  const cleanThread = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
+  const parsedChat = parseScopedThreadIdentifier(chatKey);
+  const parsedThread = parseScopedThreadIdentifier(cleanThread);
+
+  const ctxEnv = cleanEnv ?? parsedChat?.envId ?? parsedThread?.envId ?? null;
+  const ctxBareIds = new Set();
+  if (parsedChat?.threadId) ctxBareIds.add(parsedChat.threadId);
+  if (parsedThread?.threadId) ctxBareIds.add(parsedThread.threadId);
+  if (cleanThread) ctxBareIds.add(cleanThread);
+  if (typeof chatKey === "string" && chatKey.trim()) ctxBareIds.add(chatKey.trim());
+
+  if (ctxBareIds.size === 0) return false;
+
+  const taskExplicitEnv = [
+    task.environment_id,
+    task.environmentId,
+    task.host_context?.environment_id,
+    task.host_context?.environmentId,
+    task.lease?.environment_id,
+    task.lease?.environmentId,
+  ].find((v) => typeof v === "string" && v.trim())?.trim() ?? null;
+
   const rawFields = [
+    extractHostChatKey(task),
     task.chat_key,
     task.chatKey,
     task.thread_key,
@@ -2564,24 +2640,38 @@ export function doesTaskMatchThread(task, { threadId = null, chatKey = null, env
     task.leaseThreadLink,
     task.thread_link,
     task.threadLink,
+    task.lease?.t3_thread_link,
+    task.lease?.thread_link,
+    task.lease?.agent_session_id,
   ];
+
+  // Collect all parsed identifiers from the task so we also know if ANY field
+  // establishes a conflicting environmentId for this task.
+  const parsedCandidates = [];
+  let taskResolvedEnv = taskExplicitEnv;
   for (const raw of rawFields) {
-    if (typeof raw !== "string") continue;
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    if (directThreads.has(trimmed)) return true;
-    const extracted = extractHostChatKey({ thread_link: trimmed, thread_key: trimmed });
-    if (extracted && directThreads.has(extracted)) return true;
-    const colonIdx = trimmed.indexOf(":");
-    if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
-      const bare = trimmed.slice(colonIdx + 1);
-      if (directThreads.has(bare)) return true;
-    }
-    const threadPathMatch = trimmed.match(/\/threads\/([^/?#]+)/);
-    if (threadPathMatch && directThreads.has(decodeURIComponent(threadPathMatch[1]))) {
-      return true;
+    const parsed = parseScopedThreadIdentifier(raw);
+    if (!parsed) continue;
+    parsedCandidates.push(parsed);
+    if (!taskResolvedEnv && parsed.envId) {
+      taskResolvedEnv = parsed.envId;
     }
   }
+
+  if (parsedCandidates.length === 0) return false;
+
+  // Cross-environment rejection: if both current context and the task declare
+  // an environmentId, they MUST match.
+  if (ctxEnv && taskResolvedEnv && ctxEnv !== taskResolvedEnv) {
+    return false;
+  }
+
+  for (const cand of parsedCandidates) {
+    const candEnv = cand.envId ?? taskResolvedEnv;
+    if (ctxEnv && candEnv && ctxEnv !== candEnv) continue;
+    if (ctxBareIds.has(cand.threadId)) return true;
+  }
+
   return false;
 }
 
@@ -2746,17 +2836,19 @@ export function selectDefaultPillTab({
   questionCount = 0,
   activeCount = 0,
   waitingCount = 0,
+  currentThreadRunning = false,
 } = {}) {
+  const effectiveActiveCount = activeCount > 0 ? activeCount : (currentThreadRunning ? 1 : 0);
   const counts = {
     approval: approvalCount,
     input: questionCount,
-    own: activeCount,
+    own: effectiveActiveCount,
     waiting: waitingCount,
   };
   if (currentTab && counts[currentTab] > 0) return currentTab;
   if (approvalCount > 0) return "approval";
   if (questionCount > 0) return "input";
-  if (activeCount > 0) return "own";
+  if (effectiveActiveCount > 0) return "own";
   if (waitingCount > 0) return "waiting";
   return currentTab ?? "input";
 }
@@ -4409,6 +4501,7 @@ export function NativeBottomPill({
     questionCount,
     activeCount,
     waitingCount,
+    currentThreadRunning: Boolean(isCurrentThreadActive),
   });
 
   // Lazily resolve Bearer-authenticated Momento attachment images only when the pill is
