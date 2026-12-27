@@ -1684,6 +1684,75 @@ export function extractOptionPreview(option) {
   return { imageUrl: rawImageUrl, caption, alt, aspectRatio };
 }
 
+const MAX_PREVIEW_HTML_BYTES = 65_536;
+
+export function safePreviewHtml(rawHtml) {
+  if (typeof rawHtml !== "string") return null;
+  const trimmed = rawHtml.trim();
+  if (!trimmed || trimmed.includes("\u0000")) return null;
+  if (sharedUtf8ByteLength(trimmed) > MAX_PREVIEW_HTML_BYTES) return null;
+  return trimmed;
+}
+
+export function optionHasVisualPreview(option, momentoOrigin = null) {
+  if (!option || typeof option !== "object") return false;
+  const rawPreview = option.preview && typeof option.preview === "object" ? option.preview : null;
+  if (rawPreview?.video_url && sanitizeMediaUrl(rawPreview.video_url, { allowedOrigin: momentoOrigin, allowDataImage: false })) {
+    return true;
+  }
+  if (extractOptionPreview(option)) return true;
+  if (safePreviewHtml(rawPreview?.html)) return true;
+  return false;
+}
+
+export function resolvePromptOptionLayout(prompt, momentoOrigin = null) {
+  if (!prompt || typeof prompt !== "object") return "list";
+  const explicit = typeof prompt.layout === "string" ? prompt.layout.trim().toLowerCase() : "";
+  if (explicit === "grid") return "grid";
+  if (explicit === "list") return "list";
+  const opts = Array.isArray(prompt.options) ? prompt.options : EMPTY_LIST;
+  if (opts.length >= 2 && opts.some((opt) => optionHasVisualPreview(opt, momentoOrigin))) {
+    return "grid";
+  }
+  return "list";
+}
+
+export function questionNeedsHydration(question) {
+  if (!question || typeof question !== "object" || typeof question.id !== "string" || !question.id.trim()) {
+    return false;
+  }
+  if (question.approval != null) return false;
+  const prompts = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
+  return prompts.length === 0;
+}
+
+export function mergeHydratedQuestions(incomingList, existingList) {
+  if (!Array.isArray(incomingList)) return EMPTY_LIST;
+  if (!Array.isArray(existingList) || existingList.length === 0) return incomingList;
+  const existingById = new Map();
+  for (const item of existingList) {
+    if (item && typeof item.id === "string" && item.id) {
+      existingById.set(item.id, item);
+    }
+  }
+  return incomingList.map((item) => {
+    if (!item || typeof item.id !== "string" || !item.id) return item;
+    const prev = existingById.get(item.id);
+    if (!prev) return item;
+    const incomingPrompts = Array.isArray(item.prompts) ? item.prompts : EMPTY_LIST;
+    const prevPrompts = Array.isArray(prev.prompts) ? prev.prompts : EMPTY_LIST;
+    if (incomingPrompts.length === 0 && prevPrompts.length > 0) {
+      return {
+        ...prev,
+        ...item,
+        prompts: prevPrompts,
+        context: item.context ?? prev.context,
+      };
+    }
+    return item;
+  });
+}
+
 function stripMarkdownImageTitle(rawTarget) {
   if (typeof rawTarget !== "string") return "";
   const trimmed = rawTarget.trim();
@@ -4327,6 +4396,9 @@ export function NativeBottomPill({
     (Array.isArray(initialQuestions) && initialQuestions.length > 0) || Boolean(disableLiveUpdates)
   ));
   const pendingOpenTargetRef = useRef(null);
+  const [hydratingQuestionIds, setHydratingQuestionIds] = useState(() => ({}));
+  const [hydrationFailedById, setHydrationFailedById] = useState(() => ({}));
+  const [hydrationRetryNonce, setHydrationRetryNonce] = useState(0);
   const lockedOpenTabRef = useRef(null);
   const [stepIndexByQuestionId, setStepIndexByQuestionId] = useState(() => ({}));
   const [attachmentsByQuestionId, setAttachmentsByQuestionId] = useState(() => ({}));
@@ -4366,6 +4438,7 @@ export function NativeBottomPill({
 
   const fileInputRef = useRef(null);
   const composerTextareaRef = useRef(null);
+  const lightboxDialogRef = useRef(null);
   const lightboxCloseBtnRef = useRef(null);
   const lightboxPrevFocusRef = useRef(null);
   const lightboxOpenRef = useRef(false);
@@ -4375,6 +4448,8 @@ export function NativeBottomPill({
   const imageObjectUrlsRef = useRef(new Map());
   const imageAbortByUrlRef = useRef(new Map());
   const lastImageContextKeyRef = useRef(null);
+  const hydratingQuestionAttemptedRef = useRef(new Set());
+  const hydratingQuestionAbortRef = useRef(new Map());
   const mediaObjectUrlsRef = useRef(new Map());
   const mediaAbortByUrlRef = useRef(new Map());
   const mediaLoadStateRef = useRef(new Map());
@@ -5202,10 +5277,29 @@ export function NativeBottomPill({
   useEffect(() => {
     const wasOpen = lightboxOpenRef.current;
     lightboxOpenRef.current = isLightboxOpen;
+    const dlg = lightboxDialogRef.current;
     if (isLightboxOpen && !wasOpen) {
       lightboxPrevFocusRef.current = globalThis?.document?.activeElement ?? null;
-      lightboxCloseBtnRef.current?.focus?.();
+    }
+    if (isLightboxOpen) {
+      if (dlg && !dlg.open && typeof dlg.showModal === "function") {
+        try {
+          dlg.showModal();
+        } catch {
+          // Best-effort top-layer modal promotion.
+        }
+      }
+      if (!wasOpen) {
+        lightboxCloseBtnRef.current?.focus?.();
+      }
     } else if (!isLightboxOpen && wasOpen) {
+      if (dlg && dlg.open && typeof dlg.close === "function") {
+        try {
+          dlg.close();
+        } catch {
+          // Best-effort modal teardown.
+        }
+      }
       const prevEl = lightboxPrevFocusRef.current;
       lightboxPrevFocusRef.current = null;
       if (prevEl && prevEl.isConnected !== false && typeof prevEl.focus === "function") {
@@ -5216,6 +5310,15 @@ export function NativeBottomPill({
         }
       }
     }
+    return () => {
+      if (dlg && dlg.open && typeof dlg.close === "function") {
+        try {
+          dlg.close();
+        } catch {
+          // Best-effort modal teardown.
+        }
+      }
+    };
   }, [isLightboxOpen]);
 
   // Trap Tab/Space/Enter and close lightbox on Escape even if focus moved outside the pill root.
@@ -5924,7 +6027,10 @@ export function NativeBottomPill({
 
     let filteredQuestions = null;
     if (qOk) {
-      filteredQuestions = filterOutSettledQuestions(qResult.value);
+      filteredQuestions = mergeHydratedQuestions(
+        filterOutSettledQuestions(qResult.value),
+        rawQuestionsRef.current,
+      );
       rawQuestionsRef.current = filteredQuestions;
       setRawQuestions(filteredQuestions);
       setQuestionsLoaded(true);
@@ -6676,6 +6782,89 @@ export function NativeBottomPill({
   const activeQuestionForImages = (effectiveExpanded && effectiveTab === "input" && expandedInputId)
     ? (regularQuestions.find((q) => q?.id === expandedInputId) ?? null)
     : null;
+
+  // Hydrate an expanded question via GET /api/v1/questions/{id} when its list/SSE payload
+  // arrived without prompts (e.g. SSE `question.opened` stub or partial list response) so the
+  // popover body never renders as an empty void.
+  const activeQuestionNeedsHydration = Boolean(
+    activeQuestionForImages
+    && questionNeedsHydration(activeQuestionForImages)
+    && typeof client?.getQuestion === "function",
+  );
+  const activeHydrationQuestionId = activeQuestionNeedsHydration ? activeQuestionForImages.id : null;
+  useEffect(() => {
+    if (!activeHydrationQuestionId || !client || typeof client.getQuestion !== "function") return undefined;
+    if (hydratingQuestionAttemptedRef.current.has(activeHydrationQuestionId)) return undefined;
+    const ac = typeof AbortController === "function" ? new AbortController() : null;
+    let settled = false;
+    hydratingQuestionAttemptedRef.current.add(activeHydrationQuestionId);
+    if (ac) hydratingQuestionAbortRef.current.set(activeHydrationQuestionId, ac);
+    setHydratingQuestionIds((prev) => (prev[activeHydrationQuestionId] ? prev : { ...prev, [activeHydrationQuestionId]: true }));
+    setHydrationFailedById((prev) => {
+      if (!(activeHydrationQuestionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[activeHydrationQuestionId];
+      return next;
+    });
+    void client.getQuestion(activeHydrationQuestionId, ac?.signal)
+      .then((rawHydrated) => {
+        if (ac?.signal?.aborted) {
+          hydratingQuestionAttemptedRef.current.delete(activeHydrationQuestionId);
+          return;
+        }
+        settled = true;
+        const hydrated = rawHydrated?.question && typeof rawHydrated.question === "object"
+          ? rawHydrated.question
+          : rawHydrated;
+        if (hydrated && typeof hydrated === "object" && hydrated.id === activeHydrationQuestionId) {
+          const prevList = rawQuestionsRef.current;
+          const nextList = prevList.map((item) => (
+            item?.id === activeHydrationQuestionId ? { ...item, ...hydrated } : item
+          ));
+          rawQuestionsRef.current = nextList;
+          setRawQuestions(nextList);
+          mergeServerDraftsIntoState([hydrated], { forceClear: false });
+        }
+      })
+      .catch(() => {
+        if (ac?.signal?.aborted) {
+          hydratingQuestionAttemptedRef.current.delete(activeHydrationQuestionId);
+          return;
+        }
+        settled = true;
+        setHydrationFailedById((prev) => ({ ...prev, [activeHydrationQuestionId]: true }));
+      })
+      .finally(() => {
+        if (ac && hydratingQuestionAbortRef.current.get(activeHydrationQuestionId) === ac) {
+          hydratingQuestionAbortRef.current.delete(activeHydrationQuestionId);
+        }
+        setHydratingQuestionIds((prev) => {
+          if (!(activeHydrationQuestionId in prev)) return prev;
+          const next = { ...prev };
+          delete next[activeHydrationQuestionId];
+          return next;
+        });
+      });
+    return () => {
+      if (!settled) {
+        hydratingQuestionAttemptedRef.current.delete(activeHydrationQuestionId);
+      }
+      if (ac) {
+        try { ac.abort(); } catch { /* ignore */ }
+        if (hydratingQuestionAbortRef.current.get(activeHydrationQuestionId) === ac) {
+          hydratingQuestionAbortRef.current.delete(activeHydrationQuestionId);
+        }
+      }
+    };
+  }, [activeHydrationQuestionId, hydrationRetryNonce, client, mergeServerDraftsIntoState]);
+
+  useEffect(() => () => {
+    for (const ac of hydratingQuestionAbortRef.current.values()) {
+      try { ac.abort(); } catch { /* ignore */ }
+    }
+    hydratingQuestionAbortRef.current.clear();
+    hydratingQuestionAttemptedRef.current.clear();
+  }, []);
   useEffect(() => {
     const canFetchBlob = typeof client?.fetchAttachmentBlob === "function";
     if (!canFetchBlob) return undefined;
@@ -8306,6 +8495,19 @@ export function NativeBottomPill({
 
   const isWideTab = (effectiveTab === "input" && selectedInputQuestion !== null)
     || (effectiveTab === "approval" && selectedApprovalEntry !== null);
+  const selectedInputActivePrompt = (() => {
+    if (!selectedInputQuestion) return null;
+    const prompts = Array.isArray(selectedInputQuestion.prompts) ? selectedInputQuestion.prompts : EMPTY_LIST;
+    if (prompts.length === 0) return null;
+    const rawStep = stepIndexByQuestionId[selectedInputQuestion.id] ?? 0;
+    const stepIndex = Math.max(0, Math.min(prompts.length - 1, rawStep));
+    return prompts[stepIndex] ?? null;
+  })();
+  const isPreviewWideTab = Boolean(
+    effectiveTab === "input"
+    && selectedInputActivePrompt
+    && resolvePromptOptionLayout(selectedInputActivePrompt, momentoOrigin) === "grid",
+  );
   const holdOpen = isCollapsing || (
     !effectiveExpanded
     && prevExpandedRef.current === true
@@ -8451,6 +8653,19 @@ export function NativeBottomPill({
         const options = Array.isArray(activePrompt?.options) ? activePrompt.options : EMPTY_LIST;
         const allowFreeText = activePrompt ? activePrompt.allow_free_text !== false : false;
         const showNoteComposer = Boolean(activePrompt && (allowFreeText || options.length > 0));
+        const hydrationFailed = Boolean(!activePrompt && hydrationFailedById[question.id]);
+        const isHydratingQuestion = Boolean(
+          !activePrompt
+          && (
+            hydratingQuestionIds[question.id]
+            || (
+              activeQuestionNeedsHydration
+              && !hydrationFailed
+              && !hydratingQuestionAttemptedRef.current.has(question.id)
+            )
+          ),
+        );
+        const promptLayout = resolvePromptOptionLayout(activePrompt, momentoOrigin);
         const isSubmitting = Boolean(submittingById[question.id]);
         const qError = errorByQuestionId[question.id] ?? draftErrorByQuestionId[question.id] ?? null;
         const threadTarget = resolveQuestionThreadTarget(question);
@@ -8652,13 +8867,16 @@ export function NativeBottomPill({
                                 ? item.caption.trim()
                                 : null;
                               const alt = typeof item.alt === "string" ? item.alt : (caption ?? "");
-                              if (item.kind === "image") {
+                                if (item.kind === "image") {
                                 renderedCount += 1;
                                 const safeRaw = sanitizeMediaUrl(item.url, { allowedOrigin: momentoOrigin, allowDataImage: true });
-                                if (!safeRaw) continue;
-                                const src = resolveRenderableMediaSrc(item.url, { kind: "image", allowDataImage: true });
+                                const fallbackImgInfo = safeRaw ? null : safeQuestionImageUrl(item.url, momentoOrigin);
+                                if (!safeRaw && !fallbackImgInfo) continue;
+                                const src = safeRaw
+                                  ? resolveRenderableMediaSrc(item.url, { kind: "image", allowDataImage: true })
+                                  : resolveQuestionImageSrc(item.url);
                                 if (!src) {
-                                  const state = mediaLoadState[`image:${safeRaw}`] === "error" ? "error" : "loading";
+                                  const state = safeRaw && mediaLoadState[`image:${safeRaw}`] === "error" ? "error" : "loading";
                                   const label = state === "error" ? "Image unavailable" : "Loading image…";
                                   mediaNodes.push(jsx("figure", {
                                     className: "ast-qmedia-item",
@@ -8686,7 +8904,16 @@ export function NativeBottomPill({
                                       href: src,
                                       target: "_blank",
                                       rel: "noopener noreferrer",
-                                      onClick: (ev) => ev?.stopPropagation?.(),
+                                      onClick: (ev) => {
+                                        ev?.stopPropagation?.();
+                                        ev?.preventDefault?.();
+                                        setLightbox({
+                                          src,
+                                          alt: alt || caption || "Image preview",
+                                          caption: caption || "",
+                                          label: alt || caption || "",
+                                        });
+                                      },
                                       children: jsx("img", {
                                         className: "ast-qmedia-img",
                                         src,
@@ -8814,7 +9041,8 @@ export function NativeBottomPill({
                           : []),
                         ...(options.length > 0
                           ? [jsx("div", {
-                            className: "ast-qopts",
+                            className: `ast-qopts${promptLayout === "grid" ? " is-grid" : ""}`,
+                            "data-t3-pill-options-layout": promptLayout,
                             role: activePrompt.multi_select ? "group" : "radiogroup",
                             "aria-label": activePrompt.prompt || undefined,
                             children: options.map((opt) => {
@@ -8832,14 +9060,19 @@ export function NativeBottomPill({
                               const previewCaption = typeof rawPreview?.caption === "string" && rawPreview.caption.trim()
                                 ? rawPreview.caption.trim()
                                 : null;
-                              const previewAlt = typeof rawPreview?.alt === "string" ? rawPreview.alt : (opt.label || "");
+                              const previewAlt = typeof rawPreview?.alt === "string" && rawPreview.alt.trim()
+                                ? rawPreview.alt.trim()
+                                : (opt.label || "");
                               const previewRatio = sanitizeAspectRatio(rawPreview?.aspect_ratio);
-                              const previewText = !rawPreview?.video_url && !rawPreview?.image_url && typeof rawPreview?.html === "string" && rawPreview.html.trim()
-                                ? rawPreview.html.trim()
+                              const preview = previewVideoSafe ? null : extractOptionPreview(opt);
+                              const previewHtml = !previewVideoSafe && !preview
+                                ? safePreviewHtml(rawPreview?.html)
                                 : null;
-                              const hasSiblingMediaPreview = Boolean(previewVideoSafe || previewText);
-                              const preview = hasSiblingMediaPreview ? null : extractOptionPreview(opt);
+                              const hasInlineVisualPreview = Boolean(preview || previewHtml);
+                              const hasSiblingVideoPreview = Boolean(previewVideoSafe);
                               const previewSrc = preview ? resolveQuestionImageSrc(preview.imageUrl) : null;
+                              const effectiveAspectRatio = sanitizeAspectRatio(preview?.aspectRatio) ?? previewRatio ?? "16 / 10";
+                              const effectiveCaption = preview?.caption ?? previewCaption;
                               const mdInlineOpts = {
                                 inline: true,
                                 stopLinkPropagation: true,
@@ -8851,7 +9084,7 @@ export function NativeBottomPill({
                                 type: "button",
                                 role: activePrompt.multi_select ? "checkbox" : "radio",
                                 "aria-checked": picked ? "true" : "false",
-                                className: `ast-qopt${picked ? " is-picked" : ""}${preview ? " has-preview" : ""}`,
+                                className: `ast-qopt${picked ? " is-picked" : ""}${hasInlineVisualPreview ? " has-preview" : ""}`,
                                 "data-t3-pill-option-id": opt.id,
                                 disabled: isSubmitting,
                                 onClick: (event) => handleOptionToggle(question, activePrompt, opt.id, event),
@@ -8866,6 +9099,9 @@ export function NativeBottomPill({
                                             src: previewSrc,
                                             alt: preview.alt || opt.label || "",
                                             loading: "lazy",
+                                            style: sanitizeAspectRatio(preview.aspectRatio)
+                                              ? { aspectRatio: sanitizeAspectRatio(preview.aspectRatio) }
+                                              : undefined,
                                           }, "pimg")]
                                           : [jsx("span", {
                                             className: "ast-qopt-preview-placeholder",
@@ -8879,6 +9115,32 @@ export function NativeBottomPill({
                                           : []),
                                       ],
                                     }, "pbox")]
+                                    : []),
+                                  ...(previewHtml
+                                    ? [jsx("span", {
+                                      className: "ast-qopt-preview-box",
+                                      "data-t3-pill-option-preview-kind": "html",
+                                      children: [
+                                        jsx("span", {
+                                          className: "mo-preview-stage",
+                                          style: { aspectRatio: effectiveAspectRatio },
+                                          children: jsx("iframe", {
+                                            className: "mo-preview-iframe",
+                                            srcDoc: previewHtml,
+                                            sandbox: "",
+                                            title: previewAlt || opt.label || "Option preview",
+                                            loading: "lazy",
+                                            tabIndex: -1,
+                                          }, "phtml-frame"),
+                                        }, "pstage"),
+                                        ...(effectiveCaption
+                                          ? [jsx("span", {
+                                            className: "ast-qopt-preview-caption",
+                                            children: effectiveCaption,
+                                          }, "pcap")]
+                                          : []),
+                                      ],
+                                    }, "pbox-html")]
                                     : []),
                                   jsx("span", {
                                     className: "ast-qopt-main",
@@ -8911,84 +9173,88 @@ export function NativeBottomPill({
                                     ],
                                   }, "main"),
                                 ],
-                              }, (hasSiblingMediaPreview || preview) ? "btn" : opt.id);
-                              if (hasSiblingMediaPreview) {
-                                const previewNode = previewVideoSafe
-                                  ? (previewVideoSrc
-                                    ? jsx("div", {
+                              }, (hasSiblingVideoPreview || hasInlineVisualPreview) ? "btn" : opt.id);
+                              if (hasSiblingVideoPreview) {
+                                const previewNode = previewVideoSrc
+                                  ? jsx("div", {
+                                    className: "ast-qopt-preview",
+                                    "data-t3-pill-option-preview": "video",
+                                    children: [
+                                      jsx("video", {
+                                        className: "ast-qopt-preview-video",
+                                        src: previewVideoSrc,
+                                        poster: previewPosterSrc || undefined,
+                                        controls: true,
+                                        playsInline: true,
+                                        preload: "metadata",
+                                        "aria-label": previewAlt || undefined,
+                                        style: previewRatio ? { aspectRatio: previewRatio } : undefined,
+                                        onClick: (ev) => ev?.stopPropagation?.(),
+                                      }, "pvid"),
+                                      ...(previewCaption
+                                        ? [jsx("div", { className: "ast-qmedia-caption", children: previewCaption }, "pcap")]
+                                        : []),
+                                    ],
+                                  }, "prev")
+                                  : (() => {
+                                    const state = mediaLoadState[`video:${previewVideoSafe}`] === "error" ? "error" : "loading";
+                                    const label = state === "error" ? "Video unavailable" : "Loading video…";
+                                    return jsx("div", {
                                       className: "ast-qopt-preview",
                                       "data-t3-pill-option-preview": "video",
+                                      "data-t3-pill-media-state": state,
                                       children: [
-                                        jsx("video", {
-                                          className: "ast-qopt-preview-video",
-                                          src: previewVideoSrc,
-                                          poster: previewPosterSrc || undefined,
-                                          controls: true,
-                                          playsInline: true,
-                                          preload: "metadata",
-                                          "aria-label": previewAlt || undefined,
+                                        jsx("div", {
+                                          className: "ast-qmedia-placeholder",
                                           style: previewRatio ? { aspectRatio: previewRatio } : undefined,
-                                          onClick: (ev) => ev?.stopPropagation?.(),
-                                        }, "pvid"),
+                                          children: previewAlt ? `${label} — ${previewAlt}` : label,
+                                        }, "pph"),
                                         ...(previewCaption
                                           ? [jsx("div", { className: "ast-qmedia-caption", children: previewCaption }, "pcap")]
                                           : []),
                                       ],
-                                    }, "prev")
-                                    : (() => {
-                                      const state = mediaLoadState[`video:${previewVideoSafe}`] === "error" ? "error" : "loading";
-                                      const label = state === "error" ? "Video unavailable" : "Loading video…";
-                                      return jsx("div", {
-                                        className: "ast-qopt-preview",
-                                        "data-t3-pill-option-preview": "video",
-                                        "data-t3-pill-media-state": state,
-                                        children: [
-                                          jsx("div", {
-                                            className: "ast-qmedia-placeholder",
-                                            style: previewRatio ? { aspectRatio: previewRatio } : undefined,
-                                            children: previewAlt ? `${label} — ${previewAlt}` : label,
-                                          }, "pph"),
-                                          ...(previewCaption
-                                            ? [jsx("div", { className: "ast-qmedia-caption", children: previewCaption }, "pcap")]
-                                            : []),
-                                        ],
-                                      }, "prev");
-                                    })())
-                                  : jsx("div", {
-                                    className: "ast-qopt-preview",
-                                    "data-t3-pill-option-preview": "html",
-                                    children: jsx("div", {
-                                      className: "ast-qopt-preview-text",
-                                      children: renderQuestionMarkdown(jsx, previewText, { inline: false, stopLinkPropagation: true }, `phtml-${opt.id}`),
-                                    }, "phtml"),
-                                  }, "prev");
+                                    }, "prev");
+                                  })();
                                 return jsx("div", {
                                   className: "ast-qopt-wrap",
                                   "data-t3-pill-option-wrap": opt.id,
                                   children: [optionBtn, previewNode],
                                 }, opt.id);
                               }
-                              if (!preview) return optionBtn;
+                              if (!hasInlineVisualPreview) return optionBtn;
+                              const zoomPayload = preview && previewSrc
+                                ? {
+                                  kind: "image",
+                                  src: previewSrc,
+                                  alt: preview.alt || opt.label || "",
+                                  caption: preview.caption || "",
+                                  label: opt.label || "",
+                                }
+                                : (previewHtml
+                                  ? {
+                                    kind: "html",
+                                    html: previewHtml,
+                                    aspectRatio: effectiveAspectRatio,
+                                    alt: previewAlt || opt.label || "",
+                                    caption: effectiveCaption || "",
+                                    label: opt.label || "",
+                                  }
+                                  : null);
                               return jsx("div", {
                                 className: "ast-qopt-item has-preview",
                                 "data-t3-pill-option-preview": opt.id,
                                 children: [
                                   optionBtn,
-                                  ...(previewSrc
+                                  ...(zoomPayload
                                     ? [jsx("button", {
                                       type: "button",
                                       className: "mo-preview-zoom-btn",
-                                      "aria-label": `Zoom ${opt.label || preview.alt || "option"} preview`,
-                                      title: `Inspect ${opt.label || preview.alt || "option"}`,
+                                      "aria-label": `Zoom ${opt.label || previewAlt || "option"} preview`,
+                                      title: `Inspect ${opt.label || previewAlt || "option"}`,
                                       onClick: (event) => {
                                         event?.stopPropagation?.();
                                         event?.preventDefault?.();
-                                        setLightbox({
-                                          src: previewSrc,
-                                          alt: preview.alt || opt.label || "",
-                                          caption: preview.caption || "",
-                                          label: opt.label || "",
-                                        });
+                                        setLightbox(zoomPayload);
                                       },
                                       children: renderZoomIcon(jsx, "zico"),
                                     }, "zoom")]
@@ -9000,7 +9266,42 @@ export function NativeBottomPill({
                           : []),
                       ],
                     }, activePrompt.id)]
-                    : []),
+                    : [jsx("div", {
+                      className: "ast-qbody-status",
+                      role: "status",
+                      "data-t3-pill-question-body-fallback": isHydratingQuestion ? "loading" : "empty",
+                      children: [
+                        ...(question.title
+                          ? [jsx("div", { className: "ast-qtitle", children: question.title }, "fb-title")]
+                          : []),
+                        jsx("div", {
+                          className: "ast-qbody-status-msg",
+                          children: isHydratingQuestion
+                            ? "Loading question details…"
+                            : hydrationFailed
+                              ? "Unable to load question details."
+                              : (question.context ? null : "No prompt details available for this question."),
+                        }, "fb-msg"),
+                        ...(hydrationFailed && typeof client?.getQuestion === "function"
+                          ? [jsx("button", {
+                            type: "button",
+                            className: "ast-qbtn",
+                            "data-t3-pill-hydrate-retry": "true",
+                            onClick: (ev) => {
+                              stopEvent(ev);
+                              hydratingQuestionAttemptedRef.current.delete(question.id);
+                              setHydrationFailedById((prev) => {
+                                const next = { ...prev };
+                                delete next[question.id];
+                                return next;
+                              });
+                              setHydrationRetryNonce((n) => n + 1);
+                            },
+                            children: "Retry",
+                          }, "fb-retry")]
+                          : []),
+                      ],
+                    }, "qbody-fallback")]),
                 ],
               }, "body"),
               ...(qError
@@ -10426,7 +10727,7 @@ export function NativeBottomPill({
     children: [
       jsx("div", {
         ref: shellRef,
-        className: `ast-shell${visuallyClosed ? " is-closed" : ""}${isHeightAnim ? " is-height-anim" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}`,
+        className: `ast-shell${visuallyClosed ? " is-closed" : ""}${isHeightAnim ? " is-height-anim" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
         children: [
           ...(visuallyClosed && staleBanner ? [staleBanner] : []),
           ...(!visuallyClosed
@@ -10454,12 +10755,18 @@ export function NativeBottomPill({
         ],
       }, "ast-shell"),
       ...(lightbox
-        ? [jsx("div", {
+        ? [jsx("dialog", {
+          ref: lightboxDialogRef,
           className: "mo-preview-lightbox",
           role: "dialog",
           "aria-modal": "true",
           "aria-label": lightbox.alt || lightbox.label || "Image preview",
           "data-t3-pill-lightbox": "true",
+          onCancel: (event) => {
+            event?.preventDefault?.();
+            event?.stopPropagation?.();
+            setLightbox(null);
+          },
           onKeyDown: handleContainerKeyDown,
           onClick: (event) => {
             event?.stopPropagation?.();
@@ -10483,11 +10790,19 @@ export function NativeBottomPill({
                 },
                 children: "×",
               }, "lb-close"),
-              jsx("img", {
-                className: "mo-preview-lightbox-img",
-                src: lightbox.src,
-                alt: lightbox.alt || lightbox.label || "",
-              }, "lb-img"),
+              ...(lightbox.kind === "html" && lightbox.html
+                ? [jsx("iframe", {
+                  className: "mo-preview-lightbox-iframe",
+                  srcDoc: lightbox.html,
+                  sandbox: "",
+                  title: lightbox.alt || lightbox.label || "Option preview",
+                  style: lightbox.aspectRatio ? { aspectRatio: lightbox.aspectRatio } : undefined,
+                }, "lb-iframe")]
+                : [jsx("img", {
+                  className: "mo-preview-lightbox-img",
+                  src: lightbox.src,
+                  alt: lightbox.alt || lightbox.label || "",
+                }, "lb-img")]),
               ...(lightbox.caption
                 ? [jsx("div", {
                   className: "mo-preview-lightbox-caption",
