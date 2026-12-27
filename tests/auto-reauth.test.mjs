@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   AUTO_REAUTH_BACKOFF_MS,
+  AUTO_REAUTH_BOOTSTRAP_TIMEOUT_MS,
   AUTO_REAUTH_MAX_ATTEMPTS,
   attemptBootstrapReauth,
   computeAutoReauthDecision,
@@ -296,6 +297,80 @@ test("attemptBootstrapReauth exchanges saved primary bootstrap token via /api/au
     },
   });
   assert.deepEqual(relayRes, { attempted: false, ok: false, fatal: false });
+});
+
+test("attemptBootstrapReauth passes AbortSignal, honours external abort, and enforces bounded timeout", async () => {
+  assert.equal(AUTO_REAUTH_BOOTSTRAP_TIMEOUT_MS, 10_000);
+
+  const primaryTarget = {
+    _tag: "PrimaryConnectionTarget",
+    environmentId: "env-hq0",
+    httpBaseUrl: "https://t3-hq0.example.test",
+  };
+  const expiredErr = {
+    _tag: "ConnectionBlockedError",
+    reason: "authentication",
+    hop: "server",
+    failureCause: "session_expired",
+  };
+
+  // 1. Pre-aborted external signal does not call fetch
+  const preAborted = new AbortController();
+  preAborted.abort(new Error("already disposed"));
+  const preRes = await attemptBootstrapReauth(primaryTarget, expiredErr, {
+    getBootstrapToken: () => "saved-bootstrap-secret",
+    signal: preAborted.signal,
+    fetchImpl: async () => {
+      throw new Error("fetch should not be called when signal is already aborted");
+    },
+  });
+  assert.deepEqual(preRes, { attempted: false, ok: false, fatal: false, aborted: true, timedOut: false });
+
+  // 2. External abort (disconnect / manual retry / scope disposal) aborts in-flight fetch immediately
+  const external = new AbortController();
+  let fetchSignalAborted = false;
+  const inflight = attemptBootstrapReauth(primaryTarget, expiredErr, {
+    getBootstrapToken: () => "saved-bootstrap-secret",
+    signal: external.signal,
+    timeoutMs: 5000,
+    fetchImpl: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        assert.ok(init.signal instanceof AbortSignal, "fetch must receive an AbortSignal");
+        init.signal.addEventListener(
+          "abort",
+          () => {
+            fetchSignalAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      }),
+  });
+  external.abort(new Error("disconnect requested"));
+  const abortedRes = await inflight;
+  assert.equal(fetchSignalAborted, true);
+  assert.deepEqual(abortedRes, { attempted: true, ok: false, fatal: false, aborted: true, timedOut: false });
+
+  // 3. Bounded timeout aborts hung bootstrap fetch cleanly
+  let timedOutSignalAborted = false;
+  const timedOutRes = await attemptBootstrapReauth(primaryTarget, expiredErr, {
+    getBootstrapToken: () => "saved-bootstrap-secret",
+    timeoutMs: 30,
+    fetchImpl: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        assert.ok(init.signal instanceof AbortSignal, "fetch must receive an AbortSignal");
+        init.signal.addEventListener(
+          "abort",
+          () => {
+            timedOutSignalAborted = true;
+            reject(new DOMException("Timed out", "AbortError"));
+          },
+          { once: true },
+        );
+      }),
+  });
+  assert.equal(timedOutSignalAborted, true);
+  assert.deepEqual(timedOutRes, { attempted: true, ok: false, fatal: false, aborted: true, timedOut: true });
 });
 
 test("recordAutoReauthEvent stores non-secret diagnostic counters without leaking tokens", () => {

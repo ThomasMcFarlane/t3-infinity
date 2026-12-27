@@ -11,6 +11,7 @@
 
 export const AUTO_REAUTH_MAX_ATTEMPTS = 3;
 export const AUTO_REAUTH_BACKOFF_MS = Object.freeze([1000, 2000, 4000]);
+export const AUTO_REAUTH_BOOTSTRAP_TIMEOUT_MS = 10_000;
 
 const NON_RECOVERABLE_CAUSES = new Set([
   "session_revoked",
@@ -199,7 +200,9 @@ function readDefaultPrimaryBootstrapToken() {
  * @param {object} [deps]
  * @param {() => string | null} [deps.getBootstrapToken]
  * @param {typeof fetch} [deps.fetchImpl]
- * @returns {Promise<{ attempted: boolean, ok: boolean, fatal: boolean, status?: number }>}
+ * @param {AbortSignal} [deps.signal]
+ * @param {number} [deps.timeoutMs]
+ * @returns {Promise<{ attempted: boolean, ok: boolean, fatal: boolean, status?: number, aborted?: boolean, timedOut?: boolean }>}
  */
 export async function attemptBootstrapReauth(target, error, deps = {}) {
   if (!target || typeof target !== "object") {
@@ -210,6 +213,11 @@ export async function attemptBootstrapReauth(target, error, deps = {}) {
   }
   if (!isRecoverableAuthBlockedError(error)) {
     return { attempted: false, ok: false, fatal: false };
+  }
+
+  const externalSignal = deps.signal;
+  if (externalSignal?.aborted) {
+    return { attempted: false, ok: false, fatal: false, aborted: true, timedOut: false };
   }
 
   const getToken =
@@ -238,12 +246,47 @@ export async function attemptBootstrapReauth(target, error, deps = {}) {
     return { attempted: false, ok: false, fatal: false };
   }
 
+  const timeoutMs =
+    Number.isFinite(deps.timeoutMs) && deps.timeoutMs > 0
+      ? Math.round(deps.timeoutMs)
+      : AUTO_REAUTH_BOOTSTRAP_TIMEOUT_MS;
+
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  let timedOut = false;
+  let timer = null;
+  const onExternalAbort = () => {
+    if (controller && !controller.signal.aborted) {
+      controller.abort(externalSignal?.reason);
+    }
+  };
+
+  if (externalSignal && typeof externalSignal.addEventListener === "function") {
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    if (externalSignal.aborted) {
+      onExternalAbort();
+      if (typeof externalSignal.removeEventListener === "function") {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+      return { attempted: false, ok: false, fatal: false, aborted: true, timedOut: false };
+    }
+  }
+
+  if (controller && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      if (!controller.signal.aborted) {
+        controller.abort(new Error(`Bootstrap reauth timed out after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
+  }
+
   try {
     const response = await fetchImpl(endpoint, {
       method: "POST",
       credentials: "include",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ credential: token }),
+      ...(controller ? { signal: controller.signal } : {}),
     });
     if (response && response.ok) {
       return { attempted: true, ok: true, fatal: false, status: response.status };
@@ -254,7 +297,17 @@ export async function attemptBootstrapReauth(target, error, deps = {}) {
     }
     return { attempted: true, ok: false, fatal: false, status };
   } catch {
+    if (controller?.signal.aborted || externalSignal?.aborted) {
+      return { attempted: true, ok: false, fatal: false, aborted: true, timedOut };
+    }
     return { attempted: true, ok: false, fatal: false };
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    if (externalSignal && typeof externalSignal.removeEventListener === "function") {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 }
 
