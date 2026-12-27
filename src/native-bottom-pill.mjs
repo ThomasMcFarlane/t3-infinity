@@ -98,9 +98,38 @@ import {
 export { DEFAULT_DURATION_STOPS_SECS, resolveDurationControlSpec };
 
 const EMPTY_LIST = Object.freeze([]);
+const EMPTY_FEED_STATE = Object.freeze({
+  loaded: false,
+  project: null,
+  projectThreadLink: null,
+  hasCompleteCounts: false,
+  scopedItems: EMPTY_LIST,
+  activeTasks: EMPTY_LIST,
+  waitingTasks: EMPTY_LIST,
+  treeThreadKeys: null,
+  activeTreeIssueIds: null,
+});
 const MAX_SETTLED_QUESTION_IDS = 200;
 const SETTLED_QUESTION_TTL_MS = 60_000;
-const REFRESH_SILENT_RETRY_DELAYS_MS = Object.freeze([500, 1000]);
+export const REFRESH_SILENT_RETRY_DELAYS_MS = Object.freeze([250, 500, 1000, 1500, 2000, 2500]);
+export const REFRESH_SILENT_RETRY_JITTER_MS = 250;
+export const REFRESH_SILENT_RETRY_MIN_GRACE_MS = 8000;
+export const REFRESH_SILENT_RETRY_HARD_CEILING_MS = 9500;
+export const REFRESH_SILENT_RETRY_MAX_GRACE_MS = 10000;
+
+export function computeSilentRetryDelayMs(attempt, {
+  delays = REFRESH_SILENT_RETRY_DELAYS_MS,
+  jitterMs = REFRESH_SILENT_RETRY_JITTER_MS,
+  random = Math.random,
+} = {}) {
+  if (!Array.isArray(delays) || attempt < 0 || attempt >= delays.length) return null;
+  const base = delays[attempt];
+  if (!Number.isFinite(base) || base < 0) return null;
+  const maxJitter = Number.isFinite(jitterMs) && jitterMs > 0 ? jitterMs : 0;
+  const r = typeof random === "function" ? random() : 0;
+  const clampedRandom = Number.isFinite(r) ? Math.max(0, Math.min(1, r)) : 0;
+  return Math.round(base + clampedRandom * maxJitter);
+}
 const LOCAL_DRAFT_FALLBACK_STORAGE_PREFIX = "t3.pill.draftFallback.v1:";
 
 function getDraftFallbackStorage() {
@@ -1653,6 +1682,75 @@ export function extractOptionPreview(option) {
     || "";
   const aspectRatio = (typeof preview?.aspect_ratio === "string" && preview.aspect_ratio.trim()) || null;
   return { imageUrl: rawImageUrl, caption, alt, aspectRatio };
+}
+
+const MAX_PREVIEW_HTML_BYTES = 65_536;
+
+export function safePreviewHtml(rawHtml) {
+  if (typeof rawHtml !== "string") return null;
+  const trimmed = rawHtml.trim();
+  if (!trimmed || trimmed.includes("\u0000")) return null;
+  if (sharedUtf8ByteLength(trimmed) > MAX_PREVIEW_HTML_BYTES) return null;
+  return trimmed;
+}
+
+export function optionHasVisualPreview(option, momentoOrigin = null) {
+  if (!option || typeof option !== "object") return false;
+  const rawPreview = option.preview && typeof option.preview === "object" ? option.preview : null;
+  if (rawPreview?.video_url && sanitizeMediaUrl(rawPreview.video_url, { allowedOrigin: momentoOrigin, allowDataImage: false })) {
+    return true;
+  }
+  if (extractOptionPreview(option)) return true;
+  if (safePreviewHtml(rawPreview?.html)) return true;
+  return false;
+}
+
+export function resolvePromptOptionLayout(prompt, momentoOrigin = null) {
+  if (!prompt || typeof prompt !== "object") return "list";
+  const explicit = typeof prompt.layout === "string" ? prompt.layout.trim().toLowerCase() : "";
+  if (explicit === "grid") return "grid";
+  if (explicit === "list") return "list";
+  const opts = Array.isArray(prompt.options) ? prompt.options : EMPTY_LIST;
+  if (opts.length >= 2 && opts.some((opt) => optionHasVisualPreview(opt, momentoOrigin))) {
+    return "grid";
+  }
+  return "list";
+}
+
+export function questionNeedsHydration(question) {
+  if (!question || typeof question !== "object" || typeof question.id !== "string" || !question.id.trim()) {
+    return false;
+  }
+  if (question.approval != null) return false;
+  const prompts = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
+  return prompts.length === 0;
+}
+
+export function mergeHydratedQuestions(incomingList, existingList) {
+  if (!Array.isArray(incomingList)) return EMPTY_LIST;
+  if (!Array.isArray(existingList) || existingList.length === 0) return incomingList;
+  const existingById = new Map();
+  for (const item of existingList) {
+    if (item && typeof item.id === "string" && item.id) {
+      existingById.set(item.id, item);
+    }
+  }
+  return incomingList.map((item) => {
+    if (!item || typeof item.id !== "string" || !item.id) return item;
+    const prev = existingById.get(item.id);
+    if (!prev) return item;
+    const incomingPrompts = Array.isArray(item.prompts) ? item.prompts : EMPTY_LIST;
+    const prevPrompts = Array.isArray(prev.prompts) ? prev.prompts : EMPTY_LIST;
+    if (incomingPrompts.length === 0 && prevPrompts.length > 0) {
+      return {
+        ...prev,
+        ...item,
+        prompts: prevPrompts,
+        context: item.context ?? prev.context,
+      };
+    }
+    return item;
+  });
 }
 
 function stripMarkdownImageTitle(rawTarget) {
@@ -4232,6 +4330,9 @@ export function NativeBottomPill({
   initialQuestions = null,
   initialIssues = null,
   disableLiveUpdates = false,
+  silentRetryDelays = REFRESH_SILENT_RETRY_DELAYS_MS,
+  silentRetryJitterMs = REFRESH_SILENT_RETRY_JITTER_MS,
+  silentRetryRandom = Math.random,
 }) {
   const { useCallback, useEffect, useRef, useState, useSyncExternalStore } = React;
   const useMemoHook = typeof React.useMemo === "function" ? React.useMemo : (factory) => factory();
@@ -4281,17 +4382,7 @@ export function NativeBottomPill({
   const [activeTab, setActiveTab] = useState(initialTab);
   const [rawQuestions, setRawQuestions] = useState(() => (Array.isArray(initialQuestions) ? initialQuestions : EMPTY_LIST));
   const [rawIssues, setRawIssues] = useState(() => (Array.isArray(initialIssues) ? initialIssues : EMPTY_LIST));
-  const [feedState, setFeedState] = useState(() => ({
-    loaded: false,
-    project: null,
-    projectThreadLink: null,
-    hasCompleteCounts: false,
-    scopedItems: EMPTY_LIST,
-    activeTasks: EMPTY_LIST,
-    waitingTasks: EMPTY_LIST,
-    treeThreadKeys: null,
-    activeTreeIssueIds: null,
-  }));
+  const [feedState, setFeedState] = useState(() => EMPTY_FEED_STATE);
   const [serverProjectIcons, setServerProjectIcons] = useState(() => ({}));
   const [resolvedIconDataUris, setResolvedIconDataUris] = useState(() => ({}));
   const [resolvedImageUrls, setResolvedImageUrls] = useState(() => ({}));
@@ -4305,6 +4396,9 @@ export function NativeBottomPill({
     (Array.isArray(initialQuestions) && initialQuestions.length > 0) || Boolean(disableLiveUpdates)
   ));
   const pendingOpenTargetRef = useRef(null);
+  const [hydratingQuestionIds, setHydratingQuestionIds] = useState(() => ({}));
+  const [hydrationFailedById, setHydrationFailedById] = useState(() => ({}));
+  const [hydrationRetryNonce, setHydrationRetryNonce] = useState(0);
   const lockedOpenTabRef = useRef(null);
   const [stepIndexByQuestionId, setStepIndexByQuestionId] = useState(() => ({}));
   const [attachmentsByQuestionId, setAttachmentsByQuestionId] = useState(() => ({}));
@@ -4335,6 +4429,8 @@ export function NativeBottomPill({
   const [submittingHostDecisionById, setSubmittingHostDecisionById] = useState(() => ({}));
   const [errorMessage, setErrorMessage] = useState(null);
   const [loadError, setLoadError] = useState(null);
+  const [streamError, setStreamError] = useState(null);
+  const effectiveLoadError = loadError ?? streamError;
   const [retrying, setRetrying] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [isHeightAnim, setIsHeightAnim] = useState(false);
@@ -4342,6 +4438,7 @@ export function NativeBottomPill({
 
   const fileInputRef = useRef(null);
   const composerTextareaRef = useRef(null);
+  const lightboxDialogRef = useRef(null);
   const lightboxCloseBtnRef = useRef(null);
   const lightboxPrevFocusRef = useRef(null);
   const lightboxOpenRef = useRef(false);
@@ -4351,6 +4448,8 @@ export function NativeBottomPill({
   const imageObjectUrlsRef = useRef(new Map());
   const imageAbortByUrlRef = useRef(new Map());
   const lastImageContextKeyRef = useRef(null);
+  const hydratingQuestionAttemptedRef = useRef(new Set());
+  const hydratingQuestionAbortRef = useRef(new Map());
   const mediaObjectUrlsRef = useRef(new Map());
   const mediaAbortByUrlRef = useRef(new Map());
   const mediaLoadStateRef = useRef(new Map());
@@ -5178,10 +5277,29 @@ export function NativeBottomPill({
   useEffect(() => {
     const wasOpen = lightboxOpenRef.current;
     lightboxOpenRef.current = isLightboxOpen;
+    const dlg = lightboxDialogRef.current;
     if (isLightboxOpen && !wasOpen) {
       lightboxPrevFocusRef.current = globalThis?.document?.activeElement ?? null;
-      lightboxCloseBtnRef.current?.focus?.();
+    }
+    if (isLightboxOpen) {
+      if (dlg && !dlg.open && typeof dlg.showModal === "function") {
+        try {
+          dlg.showModal();
+        } catch {
+          // Best-effort top-layer modal promotion.
+        }
+      }
+      if (!wasOpen) {
+        lightboxCloseBtnRef.current?.focus?.();
+      }
     } else if (!isLightboxOpen && wasOpen) {
+      if (dlg && dlg.open && typeof dlg.close === "function") {
+        try {
+          dlg.close();
+        } catch {
+          // Best-effort modal teardown.
+        }
+      }
       const prevEl = lightboxPrevFocusRef.current;
       lightboxPrevFocusRef.current = null;
       if (prevEl && prevEl.isConnected !== false && typeof prevEl.focus === "function") {
@@ -5192,6 +5310,15 @@ export function NativeBottomPill({
         }
       }
     }
+    return () => {
+      if (dlg && dlg.open && typeof dlg.close === "function") {
+        try {
+          dlg.close();
+        } catch {
+          // Best-effort modal teardown.
+        }
+      }
+    };
   }, [isLightboxOpen]);
 
   // Trap Tab/Space/Enter and close lightbox on Escape even if focus moved outside the pill root.
@@ -5243,7 +5370,19 @@ export function NativeBottomPill({
   const approvalsSnapshotRef = useRef(EMPTY_LIST);
   const activeChatKeyRef = useRef(chatKey);
   activeChatKeyRef.current = chatKey;
-  const refreshScopeKey = `${scope ?? ""}\0${chatKey ?? ""}\0${threadId ?? ""}\0${environmentId ?? ""}\0${projectKey ?? ""}`;
+  const refreshScopeKey = [
+    scope ?? "",
+    chatKey ?? "",
+    threadId ?? "",
+    environmentId ?? "",
+    projectKey ?? "",
+    context?.projectId ?? "",
+    context?.projectName ?? "",
+    context?.workspaceRoot ?? "",
+    context?.workspacePath ?? "",
+    context?.projectCwd ?? "",
+    context?.cwd ?? "",
+  ].join("\0");
   const activeScopeKeyRef = useRef(refreshScopeKey);
   activeScopeKeyRef.current = refreshScopeKey;
   const prevScopeKeyRef = useRef(refreshScopeKey);
@@ -5252,7 +5391,15 @@ export function NativeBottomPill({
   const retryGenRef = useRef(0);
   const refreshRetryTimerRef = useRef(null);
   const refreshRetryAbortCleanupRef = useRef(null);
+  const outageDeadlineTimerRef = useRef(null);
+  const outageDeadlineAbortCleanupRef = useRef(null);
   const refreshRetryAttemptRef = useRef(0);
+  const outageStartMsRef = useRef(null);
+  const outageSurfacedRef = useRef(false);
+  const lastTransientErrorMsgRef = useRef(null);
+  const refreshInFlightRef = useRef(false);
+  const refreshInFlightScopeKeyRef = useRef(null);
+  const pendingSseRefreshRef = useRef(false);
   const isMountedRef = useRef(true);
   const hasMomentoItemsRef = useRef(false);
   const cachedMomentoScopeKeyRef = useRef(null);
@@ -5269,14 +5416,34 @@ export function NativeBottomPill({
     }
   }, []);
 
+  const cancelOutageDeadlineTimer = useCallback(() => {
+    if (outageDeadlineAbortCleanupRef.current) {
+      outageDeadlineAbortCleanupRef.current();
+      outageDeadlineAbortCleanupRef.current = null;
+    }
+    if (outageDeadlineTimerRef.current !== null && typeof clearTimeout === "function") {
+      clearTimeout(outageDeadlineTimerRef.current);
+      outageDeadlineTimerRef.current = null;
+    }
+  }, []);
+
+  const resetOutageGraceState = useCallback(() => {
+    cancelRefreshRetryTimer();
+    cancelOutageDeadlineTimer();
+    refreshRetryAttemptRef.current = 0;
+    outageStartMsRef.current = null;
+    outageSurfacedRef.current = false;
+    lastTransientErrorMsgRef.current = null;
+    pendingSseRefreshRef.current = false;
+  }, [cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      cancelRefreshRetryTimer();
-      refreshRetryAttemptRef.current = 0;
+      resetOutageGraceState();
     };
-  }, [cancelRefreshRetryTimer]);
+  }, [resetOutageGraceState]);
 
   // Height expand/collapse animation refs (ported verbatim from Momento task-feed-embed.tsx).
   const shellRef = useRef(null);
@@ -5371,7 +5538,14 @@ export function NativeBottomPill({
       lastSettledSeqRef.current = ++refreshSeqRef.current;
       retryGenRef.current += 1;
       cancelRefreshRetryTimer();
+      cancelOutageDeadlineTimer();
       refreshRetryAttemptRef.current = 0;
+      outageStartMsRef.current = null;
+      outageSurfacedRef.current = false;
+      lastTransientErrorMsgRef.current = null;
+      refreshInFlightRef.current = false;
+      refreshInFlightScopeKeyRef.current = null;
+      pendingSseRefreshRef.current = false;
       cachedMomentoScopeKeyRef.current = null;
       hasCachedMomentoItemsForScopeRef.current = false;
       skipNextTransitionRef.current = true;
@@ -5391,20 +5565,11 @@ export function NativeBottomPill({
       setDraftErrorByQuestionId({});
       setErrorMessage(null);
       setLoadError(null);
+      setStreamError(null);
       setRetrying(false);
-      setFeedState({
-        loaded: false,
-        project: null,
-        projectThreadLink: null,
-        hasCompleteCounts: false,
-        scopedItems: EMPTY_LIST,
-        activeTasks: EMPTY_LIST,
-        waitingTasks: EMPTY_LIST,
-        treeThreadKeys: null,
-        activeTreeIssueIds: null,
-      });
+      setFeedState(EMPTY_FEED_STATE);
     }
-  }, [chatKey, cancelHeightTransition, cancelRefreshRetryTimer]);
+  }, [chatKey, cancelHeightTransition, cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
 
   useEffect(() => {
     if (prevScopeKeyRef.current !== refreshScopeKey) {
@@ -5413,9 +5578,29 @@ export function NativeBottomPill({
       hasCachedMomentoItemsForScopeRef.current = false;
       lastSettledSeqRef.current = ++refreshSeqRef.current;
       cancelRefreshRetryTimer();
+      cancelOutageDeadlineTimer();
       refreshRetryAttemptRef.current = 0;
+      outageStartMsRef.current = null;
+      outageSurfacedRef.current = false;
+      lastTransientErrorMsgRef.current = null;
+      refreshInFlightRef.current = false;
+      refreshInFlightScopeKeyRef.current = null;
+      pendingSseRefreshRef.current = false;
+      rawQuestionsRef.current = EMPTY_LIST;
+      setRawQuestions(EMPTY_LIST);
+      setRawIssues(EMPTY_LIST);
+      setQuestionsLoaded(Boolean(disableLiveUpdates));
+      setExpandedInputId(null);
+      setExpandedApprovalKey(null);
+      setErrorByQuestionId({});
+      setDraftErrorByQuestionId({});
+      setErrorMessage(null);
+      setLoadError(null);
+      setStreamError(null);
+      setRetrying(false);
+      setFeedState(EMPTY_FEED_STATE);
     }
-  }, [refreshScopeKey, cancelRefreshRetryTimer]);
+  }, [refreshScopeKey, disableLiveUpdates, cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
 
   // Keep right-panel bridge availability reactive (matching Momento EmbedWidgetFrame).
   useEffect(() => {
@@ -5639,10 +5824,13 @@ export function NativeBottomPill({
   const refreshData = useCallback(async (signal, opts = null) => {
     if (!client) return;
     cancelRefreshRetryTimer();
-    if (!opts?.isSilentRetry || opts?.skipSilentRetry) {
-      refreshRetryAttemptRef.current = 0;
+    if (opts?.skipSilentRetry) {
+      resetOutageGraceState();
     }
+    const requestStartedAtMs = Date.now();
     const seq = ++refreshSeqRef.current;
+    refreshInFlightRef.current = true;
+    refreshInFlightScopeKeyRef.current = refreshScopeKey;
     const refreshDraftSeq = draftMutationSeqRef.current;
     const opChatKey = chatKey;
     const opScopeKey = refreshScopeKey;
@@ -5652,6 +5840,109 @@ export function NativeBottomPill({
       ? (chatKey || (environmentId && threadId ? `${environmentId}:${threadId}` : threadId) || null)
       : null;
 
+    const retryDelays = Array.isArray(silentRetryDelays)
+      ? silentRetryDelays
+      : REFRESH_SILENT_RETRY_DELAYS_MS;
+    const isDefaultDelays = retryDelays === REFRESH_SILENT_RETRY_DELAYS_MS;
+    const configuredDelaySum = retryDelays.reduce(
+      (sum, d) => sum + (Number.isFinite(d) && d > 0 ? d : 0),
+      0,
+    );
+    const maxTotalJitter = Number.isFinite(silentRetryJitterMs) && silentRetryJitterMs > 0
+      ? silentRetryJitterMs * retryDelays.length
+      : 0;
+    const minGraceMs = isDefaultDelays ? REFRESH_SILENT_RETRY_MIN_GRACE_MS : configuredDelaySum;
+    const maxGraceMs = isDefaultDelays
+      ? REFRESH_SILENT_RETRY_HARD_CEILING_MS
+      : configuredDelaySum + maxTotalJitter;
+
+    const scheduleOutageDeadline = (startMs, fallbackMsg) => {
+      if (outageDeadlineTimerRef.current !== null || typeof setTimeout !== "function") return;
+      const elapsed = Math.max(0, Date.now() - startMs);
+      const remaining = Math.max(0, maxGraceMs - elapsed);
+      const surfaceNow = () => {
+        cancelOutageDeadlineTimer();
+        if (
+          !isMountedRef.current
+          || signal?.aborted
+          || activeChatKeyRef.current !== opChatKey
+          || activeScopeKeyRef.current !== opScopeKey
+          || outageStartMsRef.current === null
+        ) {
+          return;
+        }
+        cancelRefreshRetryTimer();
+        refreshRetryAttemptRef.current = 0;
+        outageStartMsRef.current = null;
+        outageSurfacedRef.current = true;
+        const surfacedMsg = lastTransientErrorMsgRef.current || fallbackMsg;
+        lastTransientErrorMsgRef.current = null;
+        pendingSseRefreshRef.current = false;
+        setLoadError(surfacedMsg);
+      };
+      if (remaining <= 0) {
+        surfaceNow();
+        return;
+      }
+      const onDeadlineAbort = () => {
+        cancelOutageDeadlineTimer();
+      };
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onDeadlineAbort, { once: true });
+        outageDeadlineAbortCleanupRef.current = () => {
+          signal.removeEventListener?.("abort", onDeadlineAbort);
+        };
+      }
+      outageDeadlineTimerRef.current = setTimeout(surfaceNow, remaining);
+    };
+
+    let earlySettledFatal = false;
+    const handleEarlySubError = (err) => {
+      if (
+        !err
+        || err?.name === "AbortError"
+        || earlySettledFatal
+        || signal?.aborted
+        || !isMountedRef.current
+        || activeChatKeyRef.current !== opChatKey
+        || activeScopeKeyRef.current !== opScopeKey
+        || seq !== refreshSeqRef.current
+      ) {
+        return;
+      }
+      const msg = err instanceof Error && err.message
+        ? err.message
+        : "Unable to load Momento updates.";
+      if (isMomentoAuthError(err) || !isTransientMomentoSyncError(err)) {
+        earlySettledFatal = true;
+        resetOutageGraceState();
+        setLoadError(msg);
+        return;
+      }
+      if (opts?.skipSilentRetry || outageSurfacedRef.current) {
+        return;
+      }
+      if (!lastTransientErrorMsgRef.current) {
+        lastTransientErrorMsgRef.current = msg;
+      }
+      const nowMs = Date.now();
+      if (outageStartMsRef.current === null) {
+        outageStartMsRef.current = Math.min(requestStartedAtMs, nowMs);
+      }
+      if (isDefaultDelays) {
+        scheduleOutageDeadline(outageStartMsRef.current, msg);
+      }
+    };
+
+    const observeEarlyError = (promise) => {
+      if (promise && typeof promise.then === "function") {
+        promise.then(undefined, (err) => {
+          handleEarlySubError(err);
+        });
+      }
+      return promise;
+    };
+
     const subtaskThreadKeys = hostDescendantThreadKeys;
     const hasThreadContext = Boolean(chatKey || threadId || subtaskThreadKeys.length > 0);
     // When project/automatic scope has thread context, omit the server-side `project`
@@ -5660,36 +5951,52 @@ export function NativeBottomPill({
     const questionsQueryProject = scope === "project" && !hasThreadContext ? queryProject : null;
 
     const usePinnedFeed = typeof client.loadPinnedFeedData === "function";
-    const feedPromise = usePinnedFeed
-      ? client.loadPinnedFeedData({
-        scope,
-        projectKey,
-        projectName: context.projectName ?? null,
-        workspacePath: context.workspacePath ?? null,
-        chatKey,
-        threadId,
-        environmentId,
-        subtaskThreadKeys,
-        orchestratorThreadLink: context.orchestratorThreadLink ?? null,
-      }, signal)
-      : (typeof client.listActiveAndWaitingIssues === "function"
-        ? client.listActiveAndWaitingIssues({ project: issueProject }, signal)
-        : (typeof client.listIssues === "function"
-          ? client.listIssues({ project: issueProject }, signal)
-          : Promise.resolve(EMPTY_LIST)));
+    const feedPromise = observeEarlyError(
+      usePinnedFeed
+        ? client.loadPinnedFeedData({
+          scope,
+          projectKey,
+          projectName: context.projectName ?? null,
+          workspacePath: context.workspacePath ?? null,
+          chatKey,
+          threadId,
+          environmentId,
+          subtaskThreadKeys,
+          orchestratorThreadLink: context.orchestratorThreadLink ?? null,
+          onEarlyError: handleEarlySubError,
+        }, signal)
+        : (typeof client.listActiveAndWaitingIssues === "function"
+          ? client.listActiveAndWaitingIssues({ project: issueProject }, signal)
+          : (typeof client.listIssues === "function"
+            ? client.listIssues({ project: issueProject }, signal)
+            : Promise.resolve(EMPTY_LIST))),
+    );
 
-    const questionsPromise = scope === "thread" && typeof client.listQuestionsForThread === "function"
-      ? client.listQuestionsForThread({ status: "open", project: null, chatKey, threadId, environmentId }, signal)
-      : (typeof client.listQuestions === "function"
-        ? client.listQuestions({ status: "open", project: questionsQueryProject, threadKey: queryThreadKey }, signal)
-        : Promise.resolve(EMPTY_LIST));
+    const questionsPromise = observeEarlyError(
+      scope === "thread" && typeof client.listQuestionsForThread === "function"
+        ? client.listQuestionsForThread({ status: "open", project: null, chatKey, threadId, environmentId, onEarlyError: handleEarlySubError }, signal)
+        : (typeof client.listQuestions === "function"
+          ? client.listQuestions({ status: "open", project: questionsQueryProject, threadKey: queryThreadKey }, signal)
+          : Promise.resolve(EMPTY_LIST)),
+    );
 
-    const [qResult, iResult] = await Promise.allSettled([questionsPromise, feedPromise]);
+    let qResult;
+    let iResult;
+    try {
+      [qResult, iResult] = await Promise.allSettled([questionsPromise, feedPromise]);
+    } finally {
+      if (seq === refreshSeqRef.current) {
+        refreshInFlightRef.current = false;
+        refreshInFlightScopeKeyRef.current = null;
+      }
+    }
     if (signal?.aborted) {
       if (seq === refreshSeqRef.current) {
-        cancelRefreshRetryTimer();
-        refreshRetryAttemptRef.current = 0;
+        resetOutageGraceState();
       }
+      return;
+    }
+    if (earlySettledFatal) {
       return;
     }
     if (
@@ -5702,9 +6009,6 @@ export function NativeBottomPill({
       return;
     }
 
-    const hadScopedCachedItems = cachedMomentoScopeKeyRef.current === opScopeKey
-      && hasCachedMomentoItemsForScopeRef.current;
-
     const qOk = qResult.status === "fulfilled" && Array.isArray(qResult.value);
     const iOk = iResult.status === "fulfilled" && (usePinnedFeed ? Boolean(iResult.value && typeof iResult.value === "object") : Array.isArray(iResult.value));
     const qErr = qResult.status === "rejected" ? qResult.reason : null;
@@ -5716,14 +6020,17 @@ export function NativeBottomPill({
 
     // Never allow a superseded failing refresh to commit an error or schedule a
     // delayed retry while a newer refresh is already in flight.
-    if ((authErr || (!qOk && firstErr)) && seq !== refreshSeqRef.current) {
+    if ((authErr || firstErr) && seq !== refreshSeqRef.current) {
       return;
     }
     lastAppliedSeqRef.current = seq;
 
     let filteredQuestions = null;
     if (qOk) {
-      filteredQuestions = filterOutSettledQuestions(qResult.value);
+      filteredQuestions = mergeHydratedQuestions(
+        filterOutSettledQuestions(qResult.value),
+        rawQuestionsRef.current,
+      );
       rawQuestionsRef.current = filteredQuestions;
       setRawQuestions(filteredQuestions);
       setQuestionsLoaded(true);
@@ -5826,8 +6133,7 @@ export function NativeBottomPill({
     }
 
     if (authErr) {
-      cancelRefreshRetryTimer();
-      refreshRetryAttemptRef.current = 0;
+      resetOutageGraceState();
       const msg = authErr instanceof Error && authErr.message
         ? authErr.message
         : "Unable to load Momento updates.";
@@ -5836,9 +6142,6 @@ export function NativeBottomPill({
     }
 
     if (qOk) {
-      cancelRefreshRetryTimer();
-      refreshRetryAttemptRef.current = 0;
-      setLoadError(null);
       for (const [questionId, entry] of draftSaveQueueByQuestionRef.current.entries()) {
         if (
           entry?.authBlocked
@@ -5852,65 +6155,145 @@ export function NativeBottomPill({
           drainQuestionDraftQueue(questionId);
         }
       }
+    }
+
+    if (qOk && iOk) {
+      const shouldRunPending = pendingSseRefreshRef.current;
+      resetOutageGraceState();
+      setLoadError(null);
+      if (
+        shouldRunPending
+        && isMountedRef.current
+        && !signal?.aborted
+        && activeChatKeyRef.current === opChatKey
+        && activeScopeKeyRef.current === opScopeKey
+        && seq === refreshSeqRef.current
+      ) {
+        void refreshData(signal);
+      }
     } else if (firstErr) {
       const msg = firstErr instanceof Error && firstErr.message
         ? firstErr.message
         : "Unable to load Momento updates.";
       const allErrorsTransient = (!qErr || isTransientMomentoSyncError(qErr))
         && (!iErr || isTransientMomentoSyncError(iErr));
+      const nowMsForRetry = Date.now();
       const canSilentRetry = !opts?.skipSilentRetry
-        && hadScopedCachedItems
+        && !outageSurfacedRef.current
         && allErrorsTransient
         && !signal?.aborted
         && isMountedRef.current
         && activeScopeKeyRef.current === opScopeKey
         && seq === refreshSeqRef.current;
-      const retryAttempt = refreshRetryAttemptRef.current;
-      if (canSilentRetry && retryAttempt < REFRESH_SILENT_RETRY_DELAYS_MS.length) {
-        const delayMs = REFRESH_SILENT_RETRY_DELAYS_MS[retryAttempt];
-        refreshRetryAttemptRef.current = retryAttempt + 1;
-        cancelRefreshRetryTimer();
-        const onAbort = () => {
-          cancelRefreshRetryTimer();
-          refreshRetryAttemptRef.current = 0;
-        };
-        if (signal && typeof signal.addEventListener === "function") {
-          signal.addEventListener("abort", onAbort, { once: true });
-          refreshRetryAbortCleanupRef.current = () => {
-            signal.removeEventListener?.("abort", onAbort);
-          };
+      if (canSilentRetry) {
+        pendingSseRefreshRef.current = false;
+        lastTransientErrorMsgRef.current = msg;
+        if (outageStartMsRef.current === null) {
+          outageStartMsRef.current = Math.min(requestStartedAtMs, nowMsForRetry);
         }
-        refreshRetryTimerRef.current = setTimeout(() => {
-          cancelRefreshRetryTimer();
-          if (
-            !isMountedRef.current
-            || signal?.aborted
-            || activeChatKeyRef.current !== opChatKey
-            || activeScopeKeyRef.current !== opScopeKey
-            || seq !== refreshSeqRef.current
-          ) {
-            if (signal?.aborted) {
-              refreshRetryAttemptRef.current = 0;
+        const elapsedMs = Math.max(0, nowMsForRetry - outageStartMsRef.current);
+        const remainingGraceMs = Math.max(0, maxGraceMs - elapsedMs);
+        const retryAttempt = refreshRetryAttemptRef.current;
+        const attemptsExhausted = retryAttempt >= retryDelays.length;
+        const shouldContinueRetrying = elapsedMs < maxGraceMs && (!attemptsExhausted || elapsedMs < minGraceMs);
+        if (shouldContinueRetrying && remainingGraceMs > 0) {
+          if (isDefaultDelays) {
+            scheduleOutageDeadline(outageStartMsRef.current, msg);
+          }
+          const baseDelayMs = attemptsExhausted
+            ? Math.max(0, minGraceMs - elapsedMs)
+            : computeSilentRetryDelayMs(retryAttempt, {
+              delays: retryDelays,
+              jitterMs: silentRetryJitterMs,
+              random: silentRetryRandom,
+            });
+          if (baseDelayMs !== null) {
+            const delayMs = Math.max(0, Math.min(baseDelayMs, remainingGraceMs));
+            refreshRetryAttemptRef.current = retryAttempt + 1;
+            cancelRefreshRetryTimer();
+            const onAbort = () => {
+              resetOutageGraceState();
+            };
+            if (signal && typeof signal.addEventListener === "function") {
+              signal.addEventListener("abort", onAbort, { once: true });
+              refreshRetryAbortCleanupRef.current = () => {
+                signal.removeEventListener?.("abort", onAbort);
+              };
             }
+            refreshRetryTimerRef.current = setTimeout(() => {
+              cancelRefreshRetryTimer();
+              if (
+                !isMountedRef.current
+                || signal?.aborted
+                || activeChatKeyRef.current !== opChatKey
+                || activeScopeKeyRef.current !== opScopeKey
+                || seq !== refreshSeqRef.current
+              ) {
+                if (signal?.aborted) {
+                  resetOutageGraceState();
+                }
+                return;
+              }
+              void refreshData(signal, { isSilentRetry: true });
+            }, delayMs);
             return;
           }
-          void refreshData(signal, { isSilentRetry: true });
-        }, delayMs);
-        return;
+        }
       }
       cancelRefreshRetryTimer();
+      cancelOutageDeadlineTimer();
       refreshRetryAttemptRef.current = 0;
+      outageStartMsRef.current = null;
+      outageSurfacedRef.current = allErrorsTransient && !opts?.skipSilentRetry;
+      lastTransientErrorMsgRef.current = null;
+      pendingSseRefreshRef.current = false;
       setLoadError(msg);
     }
-  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer]);
+  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer, cancelOutageDeadlineTimer, resetOutageGraceState, silentRetryDelays, silentRetryJitterMs, silentRetryRandom]);
+
+  const requestLiveRefresh = useCallback((signal) => {
+    if (!client) return;
+    // Never let SSE/sync/attention bursts abort, reset, or delay an active
+    // silent-retry outage grace window.
+    if (
+      refreshRetryTimerRef.current !== null
+      || outageStartMsRef.current !== null
+      || outageDeadlineTimerRef.current !== null
+    ) {
+      return;
+    }
+    // Coalesce live refreshes while a refresh for the same scope is already in-flight
+    // so frequent SSE events cannot supersede an in-flight response before it settles.
+    if (refreshInFlightRef.current && refreshInFlightScopeKeyRef.current === activeScopeKeyRef.current) {
+      pendingSseRefreshRef.current = true;
+      return;
+    }
+    void refreshData(signal);
+  }, [client, refreshData]);
 
   useEffect(() => {
     if (!client || disableLiveUpdates) return undefined;
     const ac = new AbortController();
     void refreshData(ac.signal);
     const stopLive = client.startLiveUpdates({
+      onOpen: () => {
+        if (ac.signal.aborted || !isMountedRef.current) return;
+        setStreamError(null);
+      },
       onRefresh: () => {
-        void refreshData(ac.signal);
+        requestLiveRefresh(ac.signal);
+      },
+      onError: (err) => {
+        if (ac.signal.aborted || !isMountedRef.current || !err) return;
+        const status = typeof err?.status === "number" ? err.status : null;
+        const isTerminal4xx = status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
+        if (isMomentoAuthError(err) || isTerminal4xx) {
+          resetOutageGraceState();
+          const msg = err instanceof Error && err.message
+            ? err.message
+            : "Unable to load Momento updates.";
+          setStreamError(msg);
+        }
       },
       onEvent: (evt, _id, eventName) => {
         if (ac.signal.aborted) return;
@@ -6015,7 +6398,7 @@ export function NativeBottomPill({
               syncQuestionRemovalToAttention(removed, nextList);
             }
           }
-          void refreshData(ac.signal);
+          requestLiveRefresh(ac.signal);
           return;
         }
 
@@ -6043,7 +6426,7 @@ export function NativeBottomPill({
                 mergeServerDraftsIntoState([updatedQuestion], { forceClear: true });
               }
             } else {
-              void refreshData(ac.signal);
+              requestLiveRefresh(ac.signal);
             }
           }
           return;
@@ -6069,17 +6452,16 @@ export function NativeBottomPill({
           } else if (mergedTarget.thread_key || mergedTarget.thread_link || mergedTarget.chat_key || mergedTarget.project) {
             syncQuestionOpenedToAttention(mergedTarget, rawQuestionsRef.current);
           }
-          void refreshData(ac.signal);
+          requestLiveRefresh(ac.signal);
         }
       },
     });
     return () => {
       ac.abort();
-      cancelRefreshRetryTimer();
-      refreshRetryAttemptRef.current = 0;
+      resetOutageGraceState();
       stopLive?.();
     };
-  }, [client, refreshData, disableLiveUpdates, recordSettledQuestion, cancelDraftTimersForQuestion, mergeServerDraftsIntoState, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention, cancelRefreshRetryTimer]);
+  }, [client, refreshData, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, cancelDraftTimersForQuestion, mergeServerDraftsIntoState, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention, resetOutageGraceState]);
 
   // Instant cross-pill sync: react immediately when another pill (legacy Momento iframe,
   // another split pane, or same-origin BroadcastChannel) answers, dismisses, or opens a question.
@@ -6120,7 +6502,7 @@ export function NativeBottomPill({
         });
       }
       if (client) {
-        void refreshData(ac.signal);
+        requestLiveRefresh(ac.signal);
       }
     });
 
@@ -6132,7 +6514,7 @@ export function NativeBottomPill({
         if (nextSnapshot === lastAttentionSnapshot) return;
         lastAttentionSnapshot = nextSnapshot;
         if (client && !disableLiveUpdates) {
-          void refreshData(ac.signal);
+          requestLiveRefresh(ac.signal);
         }
       })
       : null;
@@ -6142,33 +6524,38 @@ export function NativeBottomPill({
       unsubBus?.();
       unsubAttention?.();
     };
-  }, [client, refreshData, disableLiveUpdates, recordSettledQuestion, effectiveAttentionStore]);
+  }, [client, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, effectiveAttentionStore]);
 
   // Apply fail-closed scoping to questions and issues.
-  const effectiveProjectKey = feedState.loaded ? (feedState.project ?? projectKey) : projectKey;
+  // Never display cached items from a previous scope/project during a scope switch.
+  const isStaleScopeData = prevScopeKeyRef.current !== refreshScopeKey;
+  const visibleRawQuestions = isStaleScopeData ? EMPTY_LIST : rawQuestions;
+  const visibleRawIssues = isStaleScopeData ? EMPTY_LIST : rawIssues;
+  const visibleFeedState = isStaleScopeData ? EMPTY_FEED_STATE : feedState;
+  const effectiveProjectKey = visibleFeedState.loaded ? (visibleFeedState.project ?? projectKey) : projectKey;
 
   const combinedSubtaskThreadKeys = useMemoHook(() => {
     const out = new Set();
-    if (Array.isArray(feedState.treeThreadKeys)) {
-      for (const k of feedState.treeThreadKeys) {
+    if (Array.isArray(visibleFeedState.treeThreadKeys)) {
+      for (const k of visibleFeedState.treeThreadKeys) {
         if (typeof k === "string" && k.trim()) out.add(k.trim());
       }
     }
     for (const k of hostDescendantThreadKeys) out.add(k);
     return [...out];
-  }, [feedState.treeThreadKeys, hostDescendantThreadKeys]);
+  }, [visibleFeedState.treeThreadKeys, hostDescendantThreadKeys]);
 
   const scopedQuestionsAll = useMemoHook(
-    () => filterQuestionsByScope(rawQuestions, {
+    () => filterQuestionsByScope(visibleRawQuestions, {
       scope,
       projectKey: effectiveProjectKey,
       threadId,
       chatKey,
       environmentId,
       subtaskThreadKeys: combinedSubtaskThreadKeys,
-      issueIds: scope === "thread" ? feedState.activeTreeIssueIds : undefined,
+      issueIds: scope === "thread" ? visibleFeedState.activeTreeIssueIds : undefined,
     }).filter((q) => !q?.status || q.status === "open"),
-    [rawQuestions, scope, effectiveProjectKey, threadId, chatKey, environmentId, combinedSubtaskThreadKeys, feedState.activeTreeIssueIds],
+    [visibleRawQuestions, scope, effectiveProjectKey, threadId, chatKey, environmentId, combinedSubtaskThreadKeys, visibleFeedState.activeTreeIssueIds],
   );
 
   const regularQuestions = useMemoHook(
@@ -6182,8 +6569,8 @@ export function NativeBottomPill({
   );
 
   const expiredMomentoApprovals = useMemoHook(
-    () => rawQuestions.filter((q) => isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs)),
-    [rawQuestions, effectiveNowMs],
+    () => visibleRawQuestions.filter((q) => isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs)),
+    [visibleRawQuestions, effectiveNowMs],
   );
 
   const expiredApprovalIds = useMemoHook(() => {
@@ -6204,7 +6591,7 @@ export function NativeBottomPill({
   }, [expiredMomentoApprovals, expiredHostApprovals]);
 
   const scopedIssues = useMemoHook(
-    () => (feedState.loaded ? feedState.scopedItems : filterIssuesByScope(rawIssues, {
+    () => (visibleFeedState.loaded ? visibleFeedState.scopedItems : filterIssuesByScope(visibleRawIssues, {
       scope,
       projectKey,
       threadId,
@@ -6212,14 +6599,14 @@ export function NativeBottomPill({
       environmentId,
       subtaskThreadKeys: combinedSubtaskThreadKeys,
     })),
-    [feedState.loaded, feedState.scopedItems, rawIssues, scope, projectKey, threadId, chatKey, environmentId, combinedSubtaskThreadKeys],
+    [visibleFeedState.loaded, visibleFeedState.scopedItems, visibleRawIssues, scope, projectKey, threadId, chatKey, environmentId, combinedSubtaskThreadKeys],
   );
 
   const { active: activeTasks, waiting: waitingTasks } = useMemoHook(
-    () => (feedState.loaded
-      ? { active: feedState.activeTasks, waiting: feedState.waitingTasks }
+    () => (visibleFeedState.loaded
+      ? { active: visibleFeedState.activeTasks, waiting: visibleFeedState.waitingTasks }
       : partitionScopedIssues(scopedIssues)),
-    [feedState.loaded, feedState.activeTasks, feedState.waitingTasks, scopedIssues],
+    [visibleFeedState.loaded, visibleFeedState.activeTasks, visibleFeedState.waitingTasks, scopedIssues],
   );
 
   // Resolve Bearer-authenticated Momento API project icons into cached data URIs.
@@ -6344,9 +6731,9 @@ export function NativeBottomPill({
   if (cachedMomentoScopeKeyRef.current === refreshScopeKey) {
     hasCachedMomentoItemsForScopeRef.current = hasMomentoItems;
   }
-  const isMomentoUnavailable = Boolean(loadError) && !hasMomentoItems;
+  const isMomentoUnavailable = Boolean(effectiveLoadError) && !hasMomentoItems;
   const isDegradedOnly = isMomentoUnavailable && hostApprovalCount === 0 && !isCurrentThreadActive;
-  const isVisible = totalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(loadError);
+  const isVisible = totalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(effectiveLoadError);
   const effectiveExpanded = isDegradedOnly ? false : expanded;
 
   useEffect(() => {
@@ -6395,6 +6782,89 @@ export function NativeBottomPill({
   const activeQuestionForImages = (effectiveExpanded && effectiveTab === "input" && expandedInputId)
     ? (regularQuestions.find((q) => q?.id === expandedInputId) ?? null)
     : null;
+
+  // Hydrate an expanded question via GET /api/v1/questions/{id} when its list/SSE payload
+  // arrived without prompts (e.g. SSE `question.opened` stub or partial list response) so the
+  // popover body never renders as an empty void.
+  const activeQuestionNeedsHydration = Boolean(
+    activeQuestionForImages
+    && questionNeedsHydration(activeQuestionForImages)
+    && typeof client?.getQuestion === "function",
+  );
+  const activeHydrationQuestionId = activeQuestionNeedsHydration ? activeQuestionForImages.id : null;
+  useEffect(() => {
+    if (!activeHydrationQuestionId || !client || typeof client.getQuestion !== "function") return undefined;
+    if (hydratingQuestionAttemptedRef.current.has(activeHydrationQuestionId)) return undefined;
+    const ac = typeof AbortController === "function" ? new AbortController() : null;
+    let settled = false;
+    hydratingQuestionAttemptedRef.current.add(activeHydrationQuestionId);
+    if (ac) hydratingQuestionAbortRef.current.set(activeHydrationQuestionId, ac);
+    setHydratingQuestionIds((prev) => (prev[activeHydrationQuestionId] ? prev : { ...prev, [activeHydrationQuestionId]: true }));
+    setHydrationFailedById((prev) => {
+      if (!(activeHydrationQuestionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[activeHydrationQuestionId];
+      return next;
+    });
+    void client.getQuestion(activeHydrationQuestionId, ac?.signal)
+      .then((rawHydrated) => {
+        if (ac?.signal?.aborted) {
+          hydratingQuestionAttemptedRef.current.delete(activeHydrationQuestionId);
+          return;
+        }
+        settled = true;
+        const hydrated = rawHydrated?.question && typeof rawHydrated.question === "object"
+          ? rawHydrated.question
+          : rawHydrated;
+        if (hydrated && typeof hydrated === "object" && hydrated.id === activeHydrationQuestionId) {
+          const prevList = rawQuestionsRef.current;
+          const nextList = prevList.map((item) => (
+            item?.id === activeHydrationQuestionId ? { ...item, ...hydrated } : item
+          ));
+          rawQuestionsRef.current = nextList;
+          setRawQuestions(nextList);
+          mergeServerDraftsIntoState([hydrated], { forceClear: false });
+        }
+      })
+      .catch(() => {
+        if (ac?.signal?.aborted) {
+          hydratingQuestionAttemptedRef.current.delete(activeHydrationQuestionId);
+          return;
+        }
+        settled = true;
+        setHydrationFailedById((prev) => ({ ...prev, [activeHydrationQuestionId]: true }));
+      })
+      .finally(() => {
+        if (ac && hydratingQuestionAbortRef.current.get(activeHydrationQuestionId) === ac) {
+          hydratingQuestionAbortRef.current.delete(activeHydrationQuestionId);
+        }
+        setHydratingQuestionIds((prev) => {
+          if (!(activeHydrationQuestionId in prev)) return prev;
+          const next = { ...prev };
+          delete next[activeHydrationQuestionId];
+          return next;
+        });
+      });
+    return () => {
+      if (!settled) {
+        hydratingQuestionAttemptedRef.current.delete(activeHydrationQuestionId);
+      }
+      if (ac) {
+        try { ac.abort(); } catch { /* ignore */ }
+        if (hydratingQuestionAbortRef.current.get(activeHydrationQuestionId) === ac) {
+          hydratingQuestionAbortRef.current.delete(activeHydrationQuestionId);
+        }
+      }
+    };
+  }, [activeHydrationQuestionId, hydrationRetryNonce, client, mergeServerDraftsIntoState]);
+
+  useEffect(() => () => {
+    for (const ac of hydratingQuestionAbortRef.current.values()) {
+      try { ac.abort(); } catch { /* ignore */ }
+    }
+    hydratingQuestionAbortRef.current.clear();
+    hydratingQuestionAttemptedRef.current.clear();
+  }, []);
   useEffect(() => {
     const canFetchBlob = typeof client?.fetchAttachmentBlob === "function";
     if (!canFetchBlob) return undefined;
@@ -8059,6 +8529,19 @@ export function NativeBottomPill({
 
   const isWideTab = (effectiveTab === "input" && selectedInputQuestion !== null)
     || (effectiveTab === "approval" && selectedApprovalEntry !== null);
+  const selectedInputActivePrompt = (() => {
+    if (!selectedInputQuestion) return null;
+    const prompts = Array.isArray(selectedInputQuestion.prompts) ? selectedInputQuestion.prompts : EMPTY_LIST;
+    if (prompts.length === 0) return null;
+    const rawStep = stepIndexByQuestionId[selectedInputQuestion.id] ?? 0;
+    const stepIndex = Math.max(0, Math.min(prompts.length - 1, rawStep));
+    return prompts[stepIndex] ?? null;
+  })();
+  const isPreviewWideTab = Boolean(
+    effectiveTab === "input"
+    && selectedInputActivePrompt
+    && resolvePromptOptionLayout(selectedInputActivePrompt, momentoOrigin) === "grid",
+  );
   const holdOpen = isCollapsing || (
     !effectiveExpanded
     && prevExpandedRef.current === true
@@ -8101,13 +8584,13 @@ export function NativeBottomPill({
         ? "Approvals"
         : "Needs you";
 
-  const staleBanner = loadError && hasMomentoItems
+  const staleBanner = effectiveLoadError && hasMomentoItems
     ? jsx("div", {
       className: "mo-stale t3-np-load-error",
       role: "status",
       "data-t3-pill-load-error": "true",
       children: [
-        jsx("span", { className: "mo-stale-text t3-np-load-error-text", title: loadError, children: "Momento sync paused" }, "txt"),
+        jsx("span", { className: "mo-stale-text t3-np-load-error-text", title: effectiveLoadError, children: "Momento sync paused" }, "txt"),
         jsx("button", {
           type: "button",
           className: "t3-np-inline-retry",
@@ -8204,6 +8687,19 @@ export function NativeBottomPill({
         const options = Array.isArray(activePrompt?.options) ? activePrompt.options : EMPTY_LIST;
         const allowFreeText = activePrompt ? activePrompt.allow_free_text !== false : false;
         const showNoteComposer = Boolean(activePrompt && (allowFreeText || options.length > 0));
+        const hydrationFailed = Boolean(!activePrompt && hydrationFailedById[question.id]);
+        const isHydratingQuestion = Boolean(
+          !activePrompt
+          && (
+            hydratingQuestionIds[question.id]
+            || (
+              activeQuestionNeedsHydration
+              && !hydrationFailed
+              && !hydratingQuestionAttemptedRef.current.has(question.id)
+            )
+          ),
+        );
+        const promptLayout = resolvePromptOptionLayout(activePrompt, momentoOrigin);
         const isSubmitting = Boolean(submittingById[question.id]);
         const qError = errorByQuestionId[question.id] ?? draftErrorByQuestionId[question.id] ?? null;
         const threadTarget = resolveQuestionThreadTarget(question);
@@ -8405,13 +8901,16 @@ export function NativeBottomPill({
                                 ? item.caption.trim()
                                 : null;
                               const alt = typeof item.alt === "string" ? item.alt : (caption ?? "");
-                              if (item.kind === "image") {
+                                if (item.kind === "image") {
                                 renderedCount += 1;
                                 const safeRaw = sanitizeMediaUrl(item.url, { allowedOrigin: momentoOrigin, allowDataImage: true });
-                                if (!safeRaw) continue;
-                                const src = resolveRenderableMediaSrc(item.url, { kind: "image", allowDataImage: true });
+                                const fallbackImgInfo = safeRaw ? null : safeQuestionImageUrl(item.url, momentoOrigin);
+                                if (!safeRaw && !fallbackImgInfo) continue;
+                                const src = safeRaw
+                                  ? resolveRenderableMediaSrc(item.url, { kind: "image", allowDataImage: true })
+                                  : resolveQuestionImageSrc(item.url);
                                 if (!src) {
-                                  const state = mediaLoadState[`image:${safeRaw}`] === "error" ? "error" : "loading";
+                                  const state = safeRaw && mediaLoadState[`image:${safeRaw}`] === "error" ? "error" : "loading";
                                   const label = state === "error" ? "Image unavailable" : "Loading image…";
                                   mediaNodes.push(jsx("figure", {
                                     className: "ast-qmedia-item",
@@ -8439,7 +8938,16 @@ export function NativeBottomPill({
                                       href: src,
                                       target: "_blank",
                                       rel: "noopener noreferrer",
-                                      onClick: (ev) => ev?.stopPropagation?.(),
+                                      onClick: (ev) => {
+                                        ev?.stopPropagation?.();
+                                        ev?.preventDefault?.();
+                                        setLightbox({
+                                          src,
+                                          alt: alt || caption || "Image preview",
+                                          caption: caption || "",
+                                          label: alt || caption || "",
+                                        });
+                                      },
                                       children: jsx("img", {
                                         className: "ast-qmedia-img",
                                         src,
@@ -8567,7 +9075,8 @@ export function NativeBottomPill({
                           : []),
                         ...(options.length > 0
                           ? [jsx("div", {
-                            className: "ast-qopts",
+                            className: `ast-qopts${promptLayout === "grid" ? " is-grid" : ""}`,
+                            "data-t3-pill-options-layout": promptLayout,
                             role: activePrompt.multi_select ? "group" : "radiogroup",
                             "aria-label": activePrompt.prompt || undefined,
                             children: options.map((opt) => {
@@ -8585,14 +9094,19 @@ export function NativeBottomPill({
                               const previewCaption = typeof rawPreview?.caption === "string" && rawPreview.caption.trim()
                                 ? rawPreview.caption.trim()
                                 : null;
-                              const previewAlt = typeof rawPreview?.alt === "string" ? rawPreview.alt : (opt.label || "");
+                              const previewAlt = typeof rawPreview?.alt === "string" && rawPreview.alt.trim()
+                                ? rawPreview.alt.trim()
+                                : (opt.label || "");
                               const previewRatio = sanitizeAspectRatio(rawPreview?.aspect_ratio);
-                              const previewText = !rawPreview?.video_url && !rawPreview?.image_url && typeof rawPreview?.html === "string" && rawPreview.html.trim()
-                                ? rawPreview.html.trim()
+                              const preview = previewVideoSafe ? null : extractOptionPreview(opt);
+                              const previewHtml = !previewVideoSafe && !preview
+                                ? safePreviewHtml(rawPreview?.html)
                                 : null;
-                              const hasSiblingMediaPreview = Boolean(previewVideoSafe || previewText);
-                              const preview = hasSiblingMediaPreview ? null : extractOptionPreview(opt);
+                              const hasInlineVisualPreview = Boolean(preview || previewHtml);
+                              const hasSiblingVideoPreview = Boolean(previewVideoSafe);
                               const previewSrc = preview ? resolveQuestionImageSrc(preview.imageUrl) : null;
+                              const effectiveAspectRatio = sanitizeAspectRatio(preview?.aspectRatio) ?? previewRatio ?? "16 / 10";
+                              const effectiveCaption = preview?.caption ?? previewCaption;
                               const mdInlineOpts = {
                                 inline: true,
                                 stopLinkPropagation: true,
@@ -8604,7 +9118,7 @@ export function NativeBottomPill({
                                 type: "button",
                                 role: activePrompt.multi_select ? "checkbox" : "radio",
                                 "aria-checked": picked ? "true" : "false",
-                                className: `ast-qopt${picked ? " is-picked" : ""}${preview ? " has-preview" : ""}`,
+                                className: `ast-qopt${picked ? " is-picked" : ""}${hasInlineVisualPreview ? " has-preview" : ""}`,
                                 "data-t3-pill-option-id": opt.id,
                                 disabled: isSubmitting,
                                 onClick: (event) => handleOptionToggle(question, activePrompt, opt.id, event),
@@ -8619,6 +9133,9 @@ export function NativeBottomPill({
                                             src: previewSrc,
                                             alt: preview.alt || opt.label || "",
                                             loading: "lazy",
+                                            style: sanitizeAspectRatio(preview.aspectRatio)
+                                              ? { aspectRatio: sanitizeAspectRatio(preview.aspectRatio) }
+                                              : undefined,
                                           }, "pimg")]
                                           : [jsx("span", {
                                             className: "ast-qopt-preview-placeholder",
@@ -8632,6 +9149,32 @@ export function NativeBottomPill({
                                           : []),
                                       ],
                                     }, "pbox")]
+                                    : []),
+                                  ...(previewHtml
+                                    ? [jsx("span", {
+                                      className: "ast-qopt-preview-box",
+                                      "data-t3-pill-option-preview-kind": "html",
+                                      children: [
+                                        jsx("span", {
+                                          className: "mo-preview-stage",
+                                          style: { aspectRatio: effectiveAspectRatio },
+                                          children: jsx("iframe", {
+                                            className: "mo-preview-iframe",
+                                            srcDoc: previewHtml,
+                                            sandbox: "",
+                                            title: previewAlt || opt.label || "Option preview",
+                                            loading: "lazy",
+                                            tabIndex: -1,
+                                          }, "phtml-frame"),
+                                        }, "pstage"),
+                                        ...(effectiveCaption
+                                          ? [jsx("span", {
+                                            className: "ast-qopt-preview-caption",
+                                            children: effectiveCaption,
+                                          }, "pcap")]
+                                          : []),
+                                      ],
+                                    }, "pbox-html")]
                                     : []),
                                   jsx("span", {
                                     className: "ast-qopt-main",
@@ -8664,84 +9207,88 @@ export function NativeBottomPill({
                                     ],
                                   }, "main"),
                                 ],
-                              }, (hasSiblingMediaPreview || preview) ? "btn" : opt.id);
-                              if (hasSiblingMediaPreview) {
-                                const previewNode = previewVideoSafe
-                                  ? (previewVideoSrc
-                                    ? jsx("div", {
+                              }, (hasSiblingVideoPreview || hasInlineVisualPreview) ? "btn" : opt.id);
+                              if (hasSiblingVideoPreview) {
+                                const previewNode = previewVideoSrc
+                                  ? jsx("div", {
+                                    className: "ast-qopt-preview",
+                                    "data-t3-pill-option-preview": "video",
+                                    children: [
+                                      jsx("video", {
+                                        className: "ast-qopt-preview-video",
+                                        src: previewVideoSrc,
+                                        poster: previewPosterSrc || undefined,
+                                        controls: true,
+                                        playsInline: true,
+                                        preload: "metadata",
+                                        "aria-label": previewAlt || undefined,
+                                        style: previewRatio ? { aspectRatio: previewRatio } : undefined,
+                                        onClick: (ev) => ev?.stopPropagation?.(),
+                                      }, "pvid"),
+                                      ...(previewCaption
+                                        ? [jsx("div", { className: "ast-qmedia-caption", children: previewCaption }, "pcap")]
+                                        : []),
+                                    ],
+                                  }, "prev")
+                                  : (() => {
+                                    const state = mediaLoadState[`video:${previewVideoSafe}`] === "error" ? "error" : "loading";
+                                    const label = state === "error" ? "Video unavailable" : "Loading video…";
+                                    return jsx("div", {
                                       className: "ast-qopt-preview",
                                       "data-t3-pill-option-preview": "video",
+                                      "data-t3-pill-media-state": state,
                                       children: [
-                                        jsx("video", {
-                                          className: "ast-qopt-preview-video",
-                                          src: previewVideoSrc,
-                                          poster: previewPosterSrc || undefined,
-                                          controls: true,
-                                          playsInline: true,
-                                          preload: "metadata",
-                                          "aria-label": previewAlt || undefined,
+                                        jsx("div", {
+                                          className: "ast-qmedia-placeholder",
                                           style: previewRatio ? { aspectRatio: previewRatio } : undefined,
-                                          onClick: (ev) => ev?.stopPropagation?.(),
-                                        }, "pvid"),
+                                          children: previewAlt ? `${label} — ${previewAlt}` : label,
+                                        }, "pph"),
                                         ...(previewCaption
                                           ? [jsx("div", { className: "ast-qmedia-caption", children: previewCaption }, "pcap")]
                                           : []),
                                       ],
-                                    }, "prev")
-                                    : (() => {
-                                      const state = mediaLoadState[`video:${previewVideoSafe}`] === "error" ? "error" : "loading";
-                                      const label = state === "error" ? "Video unavailable" : "Loading video…";
-                                      return jsx("div", {
-                                        className: "ast-qopt-preview",
-                                        "data-t3-pill-option-preview": "video",
-                                        "data-t3-pill-media-state": state,
-                                        children: [
-                                          jsx("div", {
-                                            className: "ast-qmedia-placeholder",
-                                            style: previewRatio ? { aspectRatio: previewRatio } : undefined,
-                                            children: previewAlt ? `${label} — ${previewAlt}` : label,
-                                          }, "pph"),
-                                          ...(previewCaption
-                                            ? [jsx("div", { className: "ast-qmedia-caption", children: previewCaption }, "pcap")]
-                                            : []),
-                                        ],
-                                      }, "prev");
-                                    })())
-                                  : jsx("div", {
-                                    className: "ast-qopt-preview",
-                                    "data-t3-pill-option-preview": "html",
-                                    children: jsx("div", {
-                                      className: "ast-qopt-preview-text",
-                                      children: renderQuestionMarkdown(jsx, previewText, { inline: false, stopLinkPropagation: true }, `phtml-${opt.id}`),
-                                    }, "phtml"),
-                                  }, "prev");
+                                    }, "prev");
+                                  })();
                                 return jsx("div", {
                                   className: "ast-qopt-wrap",
                                   "data-t3-pill-option-wrap": opt.id,
                                   children: [optionBtn, previewNode],
                                 }, opt.id);
                               }
-                              if (!preview) return optionBtn;
+                              if (!hasInlineVisualPreview) return optionBtn;
+                              const zoomPayload = preview && previewSrc
+                                ? {
+                                  kind: "image",
+                                  src: previewSrc,
+                                  alt: preview.alt || opt.label || "",
+                                  caption: preview.caption || "",
+                                  label: opt.label || "",
+                                }
+                                : (previewHtml
+                                  ? {
+                                    kind: "html",
+                                    html: previewHtml,
+                                    aspectRatio: effectiveAspectRatio,
+                                    alt: previewAlt || opt.label || "",
+                                    caption: effectiveCaption || "",
+                                    label: opt.label || "",
+                                  }
+                                  : null);
                               return jsx("div", {
                                 className: "ast-qopt-item has-preview",
                                 "data-t3-pill-option-preview": opt.id,
                                 children: [
                                   optionBtn,
-                                  ...(previewSrc
+                                  ...(zoomPayload
                                     ? [jsx("button", {
                                       type: "button",
                                       className: "mo-preview-zoom-btn",
-                                      "aria-label": `Zoom ${opt.label || preview.alt || "option"} preview`,
-                                      title: `Inspect ${opt.label || preview.alt || "option"}`,
+                                      "aria-label": `Zoom ${opt.label || previewAlt || "option"} preview`,
+                                      title: `Inspect ${opt.label || previewAlt || "option"}`,
                                       onClick: (event) => {
                                         event?.stopPropagation?.();
                                         event?.preventDefault?.();
-                                        setLightbox({
-                                          src: previewSrc,
-                                          alt: preview.alt || opt.label || "",
-                                          caption: preview.caption || "",
-                                          label: opt.label || "",
-                                        });
+                                        setLightbox(zoomPayload);
                                       },
                                       children: renderZoomIcon(jsx, "zico"),
                                     }, "zoom")]
@@ -8753,7 +9300,42 @@ export function NativeBottomPill({
                           : []),
                       ],
                     }, activePrompt.id)]
-                    : []),
+                    : [jsx("div", {
+                      className: "ast-qbody-status",
+                      role: "status",
+                      "data-t3-pill-question-body-fallback": isHydratingQuestion ? "loading" : "empty",
+                      children: [
+                        ...(question.title
+                          ? [jsx("div", { className: "ast-qtitle", children: question.title }, "fb-title")]
+                          : []),
+                        jsx("div", {
+                          className: "ast-qbody-status-msg",
+                          children: isHydratingQuestion
+                            ? "Loading question details…"
+                            : hydrationFailed
+                              ? "Unable to load question details."
+                              : (question.context ? null : "No prompt details available for this question."),
+                        }, "fb-msg"),
+                        ...(hydrationFailed && typeof client?.getQuestion === "function"
+                          ? [jsx("button", {
+                            type: "button",
+                            className: "ast-qbtn",
+                            "data-t3-pill-hydrate-retry": "true",
+                            onClick: (ev) => {
+                              stopEvent(ev);
+                              hydratingQuestionAttemptedRef.current.delete(question.id);
+                              setHydrationFailedById((prev) => {
+                                const next = { ...prev };
+                                delete next[question.id];
+                                return next;
+                              });
+                              setHydrationRetryNonce((n) => n + 1);
+                            },
+                            children: "Retry",
+                          }, "fb-retry")]
+                          : []),
+                      ],
+                    }, "qbody-fallback")]),
                 ],
               }, "body"),
               ...(qError
@@ -10119,7 +10701,7 @@ export function NativeBottomPill({
         "data-t3-pill-load-error": "true",
         children: [
           jsx("span", { className: "t3-np-degraded-dot", "aria-hidden": "true" }, "dot"),
-          jsx("span", { className: "t3-np-degraded-label", title: loadError, children: "Momento unavailable" }, "lbl"),
+          jsx("span", { className: "t3-np-degraded-label", title: effectiveLoadError, children: "Momento unavailable" }, "lbl"),
           jsx("button", {
             type: "button",
             className: "t3-np-inline-retry",
@@ -10141,7 +10723,7 @@ export function NativeBottomPill({
           "data-t3-pill-load-error": "true",
           "data-t3-pill-retry": "true",
           disabled: retrying,
-          title: `Momento unavailable: ${loadError}`,
+          title: `Momento unavailable: ${effectiveLoadError}`,
           onClick: handleRetryLoad,
           children: retrying ? "Retrying…" : "Retry Momento",
         }, "inline-retry-momento")]
@@ -10179,7 +10761,7 @@ export function NativeBottomPill({
     children: [
       jsx("div", {
         ref: shellRef,
-        className: `ast-shell${visuallyClosed ? " is-closed" : ""}${isHeightAnim ? " is-height-anim" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}`,
+        className: `ast-shell${visuallyClosed ? " is-closed" : ""}${isHeightAnim ? " is-height-anim" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
         children: [
           ...(visuallyClosed && staleBanner ? [staleBanner] : []),
           ...(!visuallyClosed
@@ -10207,12 +10789,18 @@ export function NativeBottomPill({
         ],
       }, "ast-shell"),
       ...(lightbox
-        ? [jsx("div", {
+        ? [jsx("dialog", {
+          ref: lightboxDialogRef,
           className: "mo-preview-lightbox",
           role: "dialog",
           "aria-modal": "true",
           "aria-label": lightbox.alt || lightbox.label || "Image preview",
           "data-t3-pill-lightbox": "true",
+          onCancel: (event) => {
+            event?.preventDefault?.();
+            event?.stopPropagation?.();
+            setLightbox(null);
+          },
           onKeyDown: handleContainerKeyDown,
           onClick: (event) => {
             event?.stopPropagation?.();
@@ -10236,11 +10824,19 @@ export function NativeBottomPill({
                 },
                 children: "×",
               }, "lb-close"),
-              jsx("img", {
-                className: "mo-preview-lightbox-img",
-                src: lightbox.src,
-                alt: lightbox.alt || lightbox.label || "",
-              }, "lb-img"),
+              ...(lightbox.kind === "html" && lightbox.html
+                ? [jsx("iframe", {
+                  className: "mo-preview-lightbox-iframe",
+                  srcDoc: lightbox.html,
+                  sandbox: "",
+                  title: lightbox.alt || lightbox.label || "Option preview",
+                  style: lightbox.aspectRatio ? { aspectRatio: lightbox.aspectRatio } : undefined,
+                }, "lb-iframe")]
+                : [jsx("img", {
+                  className: "mo-preview-lightbox-img",
+                  src: lightbox.src,
+                  alt: lightbox.alt || lightbox.label || "",
+                }, "lb-img")]),
               ...(lightbox.caption
                 ? [jsx("div", {
                   className: "mo-preview-lightbox-caption",

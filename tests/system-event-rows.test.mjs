@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
 import {
   isSystemEventMessage,
   parseSystemEventMessage,
+  renderQueuedSystemEventOrBubble,
   renderSystemEventOrUserRow,
   summariseAnswers,
   SystemEventRow,
 } from "../src/system-event-rows.mjs";
 
 function createFakeJsx() {
+  const Fragment = Symbol("Fragment");
   return {
+    Fragment,
     jsx(type, props, key) {
       return { type, props, key };
     },
@@ -23,6 +27,7 @@ function createFakeReact(initialState = []) {
   const states = [...initialState];
   let cursor = 0;
   return {
+    Fragment: Symbol("React.Fragment"),
     useState(init) {
       const idx = cursor++;
       if (idx >= states.length) {
@@ -189,7 +194,7 @@ test("parseSystemEventMessage handles leading whitespace and generic [momento-br
   assert.equal(genericSystem.summary, "ci.completed");
 });
 
-test("origin metadata gating strictly requires creationSource === 'mcp'", () => {
+test("origin metadata gating keeps [system-event] strictly MCP-only while structured [momento-bridge] deliveries work without MCP", () => {
   const systemText = "[system-event] ci.completed\nstatus: green";
   const momentoText = "[momento-bridge] question.answered\nquestion_id: q1\ntitle: T";
 
@@ -198,18 +203,30 @@ test("origin metadata gating strictly requires creationSource === 'mcp'", () => 
   assert.ok(parseSystemEventMessage(momentoText, { message: { creationSource: "mcp", createdBy: "agent" } }));
   assert.ok(parseSystemEventMessage(systemText, { projectedItem: { item: { creationSource: "mcp" } } }));
 
-  // Missing origin metadata (optimistic composer message) MUST NOT match
+  // [system-event] MUST still strictly require creationSource === "mcp"
   assert.equal(parseSystemEventMessage(systemText), null);
-  assert.equal(parseSystemEventMessage(momentoText), null);
   assert.equal(parseSystemEventMessage(systemText, { message: { id: "m1", role: "user", text: systemText } }), null);
-  assert.equal(parseSystemEventMessage(momentoText, { message: { id: "m2", role: "user", text: momentoText } }), null);
-
-  // Non-MCP sources (including createdBy: "agent" with web/server/provider) MUST NOT match
   assert.equal(parseSystemEventMessage(systemText, { message: { creationSource: "user" } }), null);
   assert.equal(parseSystemEventMessage(systemText, { message: { creationSource: "web", createdBy: "agent" } }), null);
-  assert.equal(parseSystemEventMessage(momentoText, { message: { creationSource: "server", createdBy: "agent" } }), null);
-  assert.equal(parseSystemEventMessage(momentoText, { message: { creationSource: "provider" } }), null);
   assert.equal(parseSystemEventMessage(systemText, { message: { createdBy: "agent" } }), null);
+
+  // Structured [momento-bridge] deliveries match even when creationSource is missing/web/server/provider
+  for (const opts of [
+    {},
+    { message: { id: "m2", role: "user", text: momentoText } },
+    { message: { creationSource: "web", createdBy: "user" } },
+    { message: { creationSource: "server", createdBy: "agent" } },
+    { message: { creationSource: "provider" } },
+  ]) {
+    const parsed = parseSystemEventMessage(momentoText, opts);
+    assert.ok(parsed, `expected structured [momento-bridge] delivery to parse for ${JSON.stringify(opts)}`);
+    assert.equal(parsed.kind, "momento-question-answered");
+    assert.equal(parsed.questionId, "q1");
+  }
+
+  // Ordinary prose starting with [momento-bridge] without MCP metadata MUST NOT match
+  assert.equal(parseSystemEventMessage("[momento-bridge] is really helpful in chat", { message: { creationSource: "web" } }), null);
+  assert.equal(parseSystemEventMessage("[momento-bridge] looks broken today"), null);
 });
 
 test("parseSystemEventMessage resists ReDoS headers and deeply nested JSON arrays", () => {
@@ -369,6 +386,728 @@ test("mo-l5zkts: [momento-bridge: automated delivery, ...] unwraps nested [momen
     }),
     null,
   );
+});
+
+test("mo-514hua: queued, optimistic/draft, steer, relay-wrapped, and typed [momento-bridge] alerts collapse cleanly", () => {
+  const jsx = createFakeJsx();
+  const React = createFakeReact();
+  const sentinelBubble = { kind: "raw-queued-bubble" };
+  const sentinelActions = { kind: "queued-actions" };
+
+  // [T3 Code: ...] relay wrapper + leading whitespace before [momento-bridge]
+  const relayWrapped = [
+    '  [T3 Code: the agent in T3 thread "mcp:launch:abc" sent this message, not the user.]',
+    "",
+    "[momento-bridge: alert] Pod CrashLoopBackOff on eu3",
+    "severity: P1",
+    "service: api-gateway",
+  ].join("\n");
+  const parsedRelay = parseSystemEventMessage(relayWrapped, {
+    message: { creationSource: "web", createdBy: "user" },
+  });
+  assert.ok(parsedRelay);
+  assert.equal(parsedRelay.kind, "momento-bridge");
+  assert.equal(parsedRelay.badge, "Momento");
+  assert.equal(parsedRelay.summary, "Pod CrashLoopBackOff on eu3");
+
+  // Other t3-momento-bridge colon headers without creationSource: "mcp"
+  for (const header of [
+    "[momento-bridge: escalation] Owner action required",
+    "[momento-bridge: question] Confirm rollout window",
+    "[momento-bridge: approval] Pending prod deploy",
+    "[momento-bridge: notification] Build green",
+    "[MOMENTO-BRIDGE: ALERT] Case-insensitive header",
+  ]) {
+    const parsed = parseSystemEventMessage(`${header}\ntitle: Test event`);
+    assert.ok(parsed, `expected header to parse without mcp: ${header}`);
+    assert.equal(parsed.badge, "Momento");
+    assert.equal(parsed.summary, "Test event");
+  }
+
+  // Relay wrapper followed by ordinary user prose mentioning [momento-bridge] mid-sentence MUST NOT match
+  assert.equal(
+    parseSystemEventMessage(
+      '[T3 Code: the agent in T3 thread "abc" sent this message, not the user.]\n\nPlease investigate [momento-bridge] alerts.',
+      MCP_OPTS,
+    ),
+    null,
+  );
+
+  // Optimistic / draft queued message (message: undefined, previewText only)
+  React.reset();
+  const optimisticOut = renderQueuedSystemEventOrBubble({
+    React,
+    jsx,
+    message: undefined,
+    previewText: "[momento-bridge: alert] CPU spike on hq0\nseverity: P1",
+    isEditing: false,
+    renderBubble: () => sentinelBubble,
+    renderActions: () => sentinelActions,
+  });
+  assert.equal(optimisticOut.type, React.Fragment);
+  assert.equal(optimisticOut.props.children.length, 2);
+  const queuedNode = optimisticOut.props.children[0];
+  assert.equal(queuedNode.type, SystemEventRow);
+  assert.equal(queuedNode.props.state, "queued");
+  assert.equal(optimisticOut.props.children[1], sentinelActions);
+
+  // Render the SystemEventRow in queued state and verify compact collapsed pill + Queued tag
+  const renderedQueued = SystemEventRow({
+    React,
+    jsx,
+    parsed: queuedNode.props.parsed,
+    state: queuedNode.props.state,
+  });
+  assert.equal(renderedQueued.props["data-t3-system-event-state"], "queued");
+  assert.equal(collectByClass(renderedQueued, "t3-system-event-state")[0].props.children, "Queued");
+  assert.equal(collectByClass(renderedQueued, "t3-system-event-details").length, 0);
+
+  // Editing a queued bridge message falls back to normal editable bubble
+  const editingOut = renderQueuedSystemEventOrBubble({
+    React,
+    jsx,
+    message: { text: "[momento-bridge: alert] CPU spike" },
+    previewText: "[momento-bridge: alert] CPU spike",
+    isEditing: true,
+    renderBubble: () => sentinelBubble,
+    renderActions: () => sentinelActions,
+  });
+  assert.equal(editingOut, sentinelBubble);
+
+  // Normal human queued message passes through untouched
+  const normalQueuedOut = renderQueuedSystemEventOrBubble({
+    React,
+    jsx,
+    message: { text: "Please look into [momento-bridge] mid-sentence" },
+    previewText: "Please look into [momento-bridge] mid-sentence",
+    isEditing: false,
+    renderBubble: () => sentinelBubble,
+    renderActions: () => sentinelActions,
+  });
+  assert.equal(normalQueuedOut, sentinelBubble);
+
+  // Timeline steer and promoted_queued_to_steer [momento-bridge] deliveries stay compact with Steer state
+  for (const intent of ["steer", "promoted_queued_to_steer"]) {
+    const steerOut = renderSystemEventOrUserRow({
+      React,
+      jsx,
+      row: {
+        message: {
+          text: "[momento-bridge] alert.raised\ntitle: Disk 95% full on eu4\nseverity: P1",
+          inputIntent: intent,
+        },
+      },
+      parsedMessage: { text: "[momento-bridge] alert.raised\ntitle: Disk 95% full on eu4", attribution: null },
+      renderAutomation: () => ({ kind: "auto" }),
+      renderUser: () => ({ kind: "user" }),
+    });
+    assert.equal(steerOut.type, SystemEventRow);
+    assert.equal(steerOut.props.state, intent);
+    React.reset();
+    const renderedSteer = SystemEventRow({
+      React,
+      jsx,
+      parsed: steerOut.props.parsed,
+      state: steerOut.props.state,
+    });
+    assert.equal(renderedSteer.props["data-t3-system-event-state"], intent);
+    assert.equal(collectByClass(renderedSteer, "t3-system-event-state")[0].props.children, "Steer");
+    assert.equal(collectByClass(renderedSteer, "t3-system-event-details").length, 0);
+  }
+
+  // XSS payloads remain plain React text children (never raw HTML)
+  const xssParsed = parseSystemEventMessage(
+    '[momento-bridge: alert] <img src=x onerror=alert(1)>\ntitle: <script>alert("xss")</script>',
+  );
+  assert.ok(xssParsed);
+  React.reset();
+  const xssCollapsed = SystemEventRow({ React, jsx, parsed: xssParsed });
+  const summaryNode = collectByClass(xssCollapsed, "t3-system-event-summary")[0];
+  assert.equal(summaryNode.props.children, '<script>alert("xss")</script>');
+  assert.equal(summaryNode.props.dangerouslySetInnerHTML, undefined);
+});
+
+test("mo-514hua R1: ordinary keyword-leading prose stays expanded while next-line dotted events collapse across timeline, queued, and optimistic paths", () => {
+  const jsx = createFakeJsx();
+  const React = createFakeReact();
+  const sentinelUser = { kind: "user-bubble" };
+  const sentinelAuto = { kind: "auto-bubble" };
+  const sentinelBubble = { kind: "raw-queued-bubble" };
+  const sentinelActions = { kind: "queued-actions" };
+
+  // Ordinary prose starting with a known keyword + space MUST NOT collapse
+  for (const prose of [
+    "[momento-bridge] status looks wrong to me",
+    "[momento-bridge] alert looks noisy today",
+    "[momento-bridge] question about the rollout",
+    "[momento-bridge] update broke my view",
+    "[momento-bridge]\nstatus looks wrong to me",
+  ]) {
+    assert.equal(parseSystemEventMessage(prose), null, `expected prose not to parse: ${prose}`);
+    assert.equal(
+      parseSystemEventMessage(prose, { message: { creationSource: "web", createdBy: "user" } }),
+      null,
+      `expected web prose not to parse: ${prose}`,
+    );
+
+    // Timeline path
+    const timelineOut = renderSystemEventOrUserRow({
+      React,
+      jsx,
+      row: { message: { text: prose } },
+      parsedMessage: { text: prose, attribution: null },
+      renderAutomation: () => sentinelAuto,
+      renderUser: () => sentinelUser,
+    });
+    assert.equal(timelineOut, sentinelUser, `expected timeline prose to stay a user bubble: ${prose}`);
+
+    // Queued path
+    const queuedOut = renderQueuedSystemEventOrBubble({
+      React,
+      jsx,
+      message: { text: prose },
+      previewText: prose,
+      isEditing: false,
+      renderBubble: () => sentinelBubble,
+      renderActions: () => sentinelActions,
+    });
+    assert.equal(queuedOut, sentinelBubble, `expected queued prose to stay a raw bubble: ${prose}`);
+
+    // Optimistic path (no message object, previewText only)
+    const optimisticOut = renderQueuedSystemEventOrBubble({
+      React,
+      jsx,
+      message: undefined,
+      previewText: prose,
+      isEditing: false,
+      renderBubble: () => sentinelBubble,
+      renderActions: () => sentinelActions,
+    });
+    assert.equal(optimisticOut, sentinelBubble, `expected optimistic prose to stay a raw bubble: ${prose}`);
+  }
+
+  // Known keyword followed by structured delimiter (:, —, – or |) MUST collapse
+  for (const header of [
+    "[momento-bridge] status: degraded",
+    "[momento-bridge] alert — Pod CrashLoopBackOff",
+    "[momento-bridge] alert – CPU spike",
+    "[momento-bridge] alert | P1",
+  ]) {
+    const parsed = parseSystemEventMessage(header);
+    assert.ok(parsed, `expected delimited header to parse: ${header}`);
+    assert.equal(parsed.badge, "Momento");
+    assert.equal(parsed.kind, "momento-bridge");
+  }
+
+  // Bare [momento-bridge] with next-line dotted event type MUST collapse across all 3 paths
+  for (const structured of [
+    "[momento-bridge]\nalert.raised\nseverity: P1\ntitle: Disk 95% full on eu4",
+    "[momento-bridge]\n\nalert.raised\ntitle: Disk 95% full on eu4",
+    "[momento-bridge]\nalert.raised\nDisk 95% full on eu4",
+  ]) {
+    const parsed = parseSystemEventMessage(structured);
+    assert.ok(parsed, `expected next-line dotted event to parse: ${structured}`);
+    assert.equal(parsed.kind, "momento-bridge");
+    assert.equal(parsed.eventType, "alert.raised");
+    assert.equal(parsed.badge, "Momento");
+
+    // Timeline path
+    React.reset();
+    const timelineOut = renderSystemEventOrUserRow({
+      React,
+      jsx,
+      row: { message: { text: structured } },
+      parsedMessage: { text: structured, attribution: null },
+      renderAutomation: () => sentinelAuto,
+      renderUser: () => sentinelUser,
+    });
+    assert.equal(timelineOut.type, SystemEventRow, `expected timeline pill for: ${structured}`);
+
+    // Queued path
+    React.reset();
+    const queuedOut = renderQueuedSystemEventOrBubble({
+      React,
+      jsx,
+      message: { text: structured },
+      previewText: structured,
+      isEditing: false,
+      renderBubble: () => sentinelBubble,
+      renderActions: () => sentinelActions,
+    });
+    assert.equal(queuedOut.type, React.Fragment, `expected queued pill for: ${structured}`);
+    assert.equal(queuedOut.props.children[0].type, SystemEventRow);
+    assert.equal(queuedOut.props.children[0].props.state, "queued");
+
+    // Optimistic path
+    React.reset();
+    const optimisticOut = renderQueuedSystemEventOrBubble({
+      React,
+      jsx,
+      message: undefined,
+      previewText: structured,
+      isEditing: false,
+      renderBubble: () => sentinelBubble,
+      renderActions: () => sentinelActions,
+    });
+    assert.equal(optimisticOut.type, React.Fragment, `expected optimistic pill for: ${structured}`);
+    assert.equal(optimisticOut.props.children[0].type, SystemEventRow);
+    assert.equal(optimisticOut.props.children[0].props.state, "queued");
+  }
+
+  // Bare [momento-bridge] followed by question.answered on next line
+  const nextLineQuestion = [
+    "[momento-bridge]",
+    "question.answered",
+    "question_id: moq-nextline",
+    "title: Confirm cutover",
+    "decision: approve",
+  ].join("\n");
+  const parsedQuestion = parseSystemEventMessage(nextLineQuestion);
+  assert.ok(parsedQuestion);
+  assert.equal(parsedQuestion.kind, "momento-question-answered");
+  assert.equal(parsedQuestion.questionId, "moq-nextline");
+  assert.equal(parsedQuestion.answerSummary, "approve");
+});
+
+test("mo-514hua R1: light-mode .t3-system-event-state contrast meets WCAG AA (>= 4.5:1)", () => {
+  const css = fs.readFileSync(new URL("../src/system-event-rows.css", import.meta.url), "utf8");
+  const lightRule = /:root:not\(\.dark\)\s+\.t3-system-event-state\s*\{([^}]*)\}/.exec(css);
+  assert.ok(lightRule, "expected :root:not(.dark) .t3-system-event-state rule");
+  const mixMatch = /color:\s*color-mix\(in srgb,\s*var\(--message-foreground,\s*var\(--foreground,\s*(#[0-9a-fA-F]{6})\)\)\s+(\d+)%,\s*var\(--muted-foreground,\s*(#[0-9a-fA-F]{6})\)\)/.exec(
+    lightRule[1],
+  );
+  assert.ok(mixMatch, "expected color-mix blending --message-foreground and --muted-foreground");
+
+  const hexToRgb = (hex) => [
+    parseInt(hex.slice(1, 3), 16),
+    parseInt(hex.slice(3, 5), 16),
+    parseInt(hex.slice(5, 7), 16),
+  ];
+  const luminance = ([r, g, b]) => {
+    const lin = [r, g, b].map((c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+  };
+  const contrastRatio = (fg, bg) => {
+    const l1 = luminance(fg);
+    const l2 = luminance(bg);
+    const [hi, lo] = l1 >= l2 ? [l1, l2] : [l2, l1];
+    return (hi + 0.05) / (lo + 0.05);
+  };
+  const weight = Number(mixMatch[2]) / 100;
+  const fgFallback = hexToRgb(mixMatch[1]);
+  const mutedFallback = hexToRgb(mixMatch[3]);
+  const blend = (a, b, w) => a.map((v, i) => v * w + b[i] * (1 - w));
+
+  // Verify fallback mix and worst-case light Tailwind muted-foreground (#737373) against light pill surfaces
+  for (const muted of [mutedFallback, hexToRgb("#71717a"), hexToRgb("#737373")]) {
+    const mixed = blend(fgFallback, muted, weight);
+    for (const bgHex of ["#ffffff", "#f4f4f5", "#ececef", "#e4e4e7"]) {
+      const ratio = contrastRatio(mixed, hexToRgb(bgHex));
+      assert.ok(ratio >= 4.5, `expected contrast >= 4.5:1 on ${bgHex}, got ${ratio.toFixed(2)}:1`);
+    }
+  }
+});
+
+test("mo-514hua R2: colon phrase headers, URL lines, and domain names stay visible as normal messages", () => {
+  const jsx = createFakeJsx();
+  const React = createFakeReact();
+  const sentinelUser = { kind: "user-bubble" };
+  const sentinelAuto = { kind: "auto-bubble" };
+  const sentinelBubble = { kind: "raw-queued-bubble" };
+  const sentinelActions = { kind: "queued-actions" };
+
+  // 1. Colon header keyword must match whole token or structured delimiter, not a phrase prefix
+  const colonPhraseProse = [
+    "[momento-bridge: alert settings] Why is this here?",
+    "[momento-bridge: status page] is down again",
+    "[momento-bridge: question history] where did this go?",
+  ];
+
+  // 2. Ordinary URL lines after [momento-bridge] must not count as structured key: value metadata
+  const urlLineProse = [
+    "[momento-bridge]\nhttps://example.com/alerts",
+    "[momento-bridge]\nhttp://localhost:3000/status",
+    "[momento-bridge]\nmailto:owner@example.com",
+    "[momento-bridge]\nfile:///etc/hosts",
+    "[momento-bridge]\ncustom+scheme://open/item",
+  ];
+
+  // 3. Domain names must not be treated as dotted event types
+  const domainProse = [
+    "[momento-bridge] example.org is unreachable",
+    "[momento-bridge] example.org",
+    "[momento-bridge]\nexample.org",
+    "[momento-bridge]\nexample.org\nPlease check this site",
+    "[momento-bridge] status.example.org returned 502",
+    "[momento-bridge] docs.github.io looks outdated",
+    "[momento-bridge] alert.dev failed to load",
+  ];
+
+  for (const prose of [...colonPhraseProse, ...urlLineProse, ...domainProse]) {
+    assert.equal(parseSystemEventMessage(prose), null, `expected prose not to parse: ${prose}`);
+    assert.equal(
+      parseSystemEventMessage(prose, { message: { creationSource: "web", createdBy: "user" } }),
+      null,
+      `expected web prose not to parse: ${prose}`,
+    );
+
+    const timelineOut = renderSystemEventOrUserRow({
+      React,
+      jsx,
+      row: { message: { text: prose } },
+      parsedMessage: { text: prose, attribution: null },
+      renderAutomation: () => sentinelAuto,
+      renderUser: () => sentinelUser,
+    });
+    assert.equal(timelineOut, sentinelUser, `expected timeline prose to stay a user bubble: ${prose}`);
+
+    const queuedOut = renderQueuedSystemEventOrBubble({
+      React,
+      jsx,
+      message: { text: prose },
+      previewText: prose,
+      isEditing: false,
+      renderBubble: () => sentinelBubble,
+      renderActions: () => sentinelActions,
+    });
+    assert.equal(queuedOut, sentinelBubble, `expected queued prose to stay a raw bubble: ${prose}`);
+  }
+
+  // Real structured headers with URL values still parse as metadata, and raw URL lines are ignored
+  const realUrlField = parseSystemEventMessage(
+    "[momento-bridge] alert.raised\nurl: https://example.com/alerts\nhttps://example.com/ignored\nseverity: P1",
+  );
+  assert.ok(realUrlField);
+  assert.equal(realUrlField.fields.url, "https://example.com/alerts");
+  assert.equal(realUrlField.fields.https, undefined);
+
+  // Real colon envelopes with structured delimiters still collapse
+  for (const header of [
+    "[momento-bridge: alert] Pod CrashLoopBackOff",
+    "[momento-bridge: alert: P1] Pod CrashLoopBackOff",
+    "[momento-bridge: alert, do not reply]\nPod CrashLoopBackOff",
+    "[momento-bridge: alert | P1] Pod CrashLoopBackOff",
+    "[momento-bridge: alert — P1] Pod CrashLoopBackOff",
+  ]) {
+    const parsed = parseSystemEventMessage(header);
+    assert.ok(parsed, `expected real colon envelope to parse: ${header}`);
+    assert.equal(parsed.badge, "Momento");
+  }
+});
+
+test("mo-514hua R3: non-bridge header keys, event-shaped prose, and multi-segment domains stay visible", () => {
+  const jsx = createFakeJsx();
+  const React = createFakeReact();
+  const sentinelUser = { kind: "user-bubble" };
+  const sentinelAuto = { kind: "auto-bubble" };
+  const sentinelBubble = { kind: "raw-queued-bubble" };
+  const sentinelActions = { kind: "queued-actions" };
+
+  const proseSamples = [
+    "[momento-bridge]\n10:30 works for me.",
+    "[momento-bridge]\nSteps: open the chat and retry the request.",
+    "[momento-bridge] alert.raised appears twice",
+    "[momento-bridge] status.example.de is down",
+    "[momento-bridge]\nstatus.example.de",
+    "[momento-bridge] alert.de is down",
+  ];
+
+  for (const prose of proseSamples) {
+    assert.equal(parseSystemEventMessage(prose), null, `expected prose not to parse: ${prose}`);
+    assert.equal(
+      parseSystemEventMessage(prose, { message: { creationSource: "web", createdBy: "user" } }),
+      null,
+      `expected web prose not to parse: ${prose}`,
+    );
+
+    const timelineOut = renderSystemEventOrUserRow({
+      React,
+      jsx,
+      row: { message: { text: prose } },
+      parsedMessage: { text: prose, attribution: null },
+      renderAutomation: () => sentinelAuto,
+      renderUser: () => sentinelUser,
+    });
+    assert.equal(timelineOut, sentinelUser, `expected timeline prose to stay a user bubble: ${prose}`);
+
+    const queuedOut = renderQueuedSystemEventOrBubble({
+      React,
+      jsx,
+      message: { text: prose },
+      previewText: prose,
+      isEditing: false,
+      renderBubble: () => sentinelBubble,
+      renderActions: () => sentinelActions,
+    });
+    assert.equal(queuedOut, sentinelBubble, `expected queued prose to stay a raw bubble: ${prose}`);
+  }
+
+  // Known structured bridge metadata keys and delimited two-segment dotted event headers still collapse
+  for (const structured of [
+    "[momento-bridge]\nseverity: P1\ntitle: Pod CrashLoopBackOff",
+    "[momento-bridge]\nquestion_id: moq-42\nstatus: pending",
+    "[momento-bridge] alert.raised: Disk 95% full on eu4",
+    "[momento-bridge] alert.raised — Disk 95% full on eu4",
+    "[momento-bridge] alert.raised – Disk 95% full on eu4",
+    "[momento-bridge] alert.raised | P1",
+    "[momento-bridge] alert.auto_resolved",
+  ]) {
+    const parsed = parseSystemEventMessage(structured);
+    assert.ok(parsed, `expected structured delivery to parse: ${structured}`);
+    assert.equal(parsed.badge, "Momento");
+  }
+});
+
+test("mo-514hua R3: light-mode badge and answer text contrast meets WCAG AA (>= 4.5:1)", () => {
+  const css = fs.readFileSync(new URL("../src/system-event-rows.css", import.meta.url), "utf8");
+
+  const hexToRgb = (hex) => [
+    parseInt(hex.slice(1, 3), 16),
+    parseInt(hex.slice(3, 5), 16),
+    parseInt(hex.slice(5, 7), 16),
+  ];
+  const luminance = ([r, g, b]) => {
+    const lin = [r, g, b].map((c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+  };
+  const contrastRatio = (fg, bg) => {
+    const l1 = luminance(fg);
+    const l2 = luminance(bg);
+    const [hi, lo] = l1 >= l2 ? [l1, l2] : [l2, l1];
+    return (hi + 0.05) / (lo + 0.05);
+  };
+  const blend = (a, b, w) => a.map((v, i) => v * w + b[i] * (1 - w));
+
+  for (const selector of [".t3-system-event-badge", ".t3-system-event-answer"]) {
+    const escaped = selector.replace(".", "\\.");
+    const lightRule = new RegExp(`:root:not\\(\\.dark\\)\\s+${escaped}\\s*\\{([^}]*)\\}`).exec(css);
+    assert.ok(lightRule, `expected :root:not(.dark) ${selector} rule`);
+    const mixMatch = /color:\s*color-mix\(in srgb,\s*var\(--message-foreground,\s*var\(--foreground,\s*(#[0-9a-fA-F]{6})\)\)\s+(\d+)%,\s*var\(--muted-foreground,\s*(#[0-9a-fA-F]{6})\)\)/.exec(
+      lightRule[1],
+    );
+    assert.ok(mixMatch, `expected color-mix rule on :root:not(.dark) ${selector}`);
+
+    const weight = Number(mixMatch[2]) / 100;
+    const fgFallback = hexToRgb(mixMatch[1]);
+    const mutedFallback = hexToRgb(mixMatch[3]);
+    for (const muted of [mutedFallback, hexToRgb("#71717a"), hexToRgb("#737373")]) {
+      const mixed = blend(fgFallback, muted, weight);
+      for (const bgHex of ["#ffffff", "#f4f4f5", "#ececef", "#e4e4e7"]) {
+        const ratio = contrastRatio(mixed, hexToRgb(bgHex));
+        assert.ok(ratio >= 4.5, `expected ${selector} contrast >= 4.5:1 on ${bgHex}, got ${ratio.toFixed(2)}:1`);
+      }
+    }
+  }
+});
+
+test("mo-514hua R4: queued attachments preserved, generic prose headers stay expanded, next-line delimited events collapse, unclosed colon envelopes stay expanded", () => {
+  const jsx = createFakeJsx();
+  const React = createFakeReact();
+  const sentinelUser = { kind: "user-bubble" };
+  const sentinelAuto = { kind: "auto-bubble" };
+  const sentinelBubble = { kind: "raw-queued-bubble" };
+  const sentinelActions = { kind: "queued-actions" };
+
+  // 1. Queued messages with attachments or thumbnails pass through to upstream renderBubble()
+  const bridgedText = "[momento-bridge: alert] Screenshot attached\nseverity: P1";
+  const thumbOut = renderQueuedSystemEventOrBubble({
+    React,
+    jsx,
+    message: { text: bridgedText },
+    previewText: bridgedText,
+    thumbnails: [{ id: "img-1", name: "screen.png", previewUrl: "data:image/png;base64,AA==" }],
+    isEditing: false,
+    renderBubble: () => sentinelBubble,
+    renderActions: () => sentinelActions,
+  });
+  assert.equal(thumbOut, sentinelBubble, "expected queued message with thumbnails to preserve upstream bubble");
+
+  const attachmentOut = renderQueuedSystemEventOrBubble({
+    React,
+    jsx,
+    message: {
+      text: bridgedText,
+      attachments: [{ id: "att-1", name: "logs.txt" }],
+    },
+    previewText: bridgedText,
+    thumbnails: [],
+    isEditing: false,
+    renderBubble: () => sentinelBubble,
+    renderActions: () => sentinelActions,
+  });
+  assert.equal(attachmentOut, sentinelBubble, "expected queued message with message.attachments to preserve upstream bubble");
+
+  // Without attachments, the same queued message still collapses to a compact pill
+  React.reset();
+  const noAttachmentOut = renderQueuedSystemEventOrBubble({
+    React,
+    jsx,
+    message: { text: bridgedText, attachments: [] },
+    previewText: bridgedText,
+    thumbnails: [],
+    isEditing: false,
+    renderBubble: () => sentinelBubble,
+    renderActions: () => sentinelActions,
+  });
+  assert.equal(noAttachmentOut.type, React.Fragment);
+  assert.equal(noAttachmentOut.props.children[0].type, SystemEventRow);
+
+  // 2. Human prose starting with [momento-bridge] followed by generic Link:/Title:/Summary: lines stays expanded
+  const genericHeaderProse = [
+    "[momento-bridge]\nLink: https://example.com/issue",
+    "[momento-bridge]\nTitle: Notes from triage",
+    "[momento-bridge]\nSummary: Something looked odd",
+    "[momento-bridge] I noticed a bug\nLink: https://example.com/issue",
+    "[momento-bridge] I noticed a bug\nTitle: Notes from triage",
+    "[momento-bridge] I noticed a bug\nSummary: Something looked odd",
+    "[momento-bridge] I noticed a bug\nseverity: P1",
+  ];
+  for (const prose of genericHeaderProse) {
+    assert.equal(parseSystemEventMessage(prose), null, `expected prose not to parse: ${prose}`);
+    assert.equal(
+      parseSystemEventMessage(prose, { message: { creationSource: "web", createdBy: "user" } }),
+      null,
+      `expected web prose not to parse: ${prose}`,
+    );
+
+    const timelineOut = renderSystemEventOrUserRow({
+      React,
+      jsx,
+      row: { message: { text: prose } },
+      parsedMessage: { text: prose, attribution: null },
+      renderAutomation: () => sentinelAuto,
+      renderUser: () => sentinelUser,
+    });
+    assert.equal(timelineOut, sentinelUser, `expected timeline prose to stay expanded: ${prose}`);
+  }
+
+  // 3. Delimited dotted event headers on the line after bare [momento-bridge] collapse
+  for (const nextLineDelimited of [
+    "[momento-bridge]\nalert.raised: Disk 95% full on eu4",
+    "[momento-bridge]\n\nalert.raised — Disk 95% full on eu4",
+    "[momento-bridge]\nalert.raised – Disk 95% full on eu4",
+    "[momento-bridge]\nalert.raised | P1",
+  ]) {
+    const parsed = parseSystemEventMessage(nextLineDelimited);
+    assert.ok(parsed, `expected next-line delimited event to parse: ${nextLineDelimited}`);
+    assert.equal(parsed.badge, "Momento");
+    assert.equal(parsed.eventType, "alert.raised");
+    assert.equal(parsed.kind, "momento-bridge");
+  }
+
+  // Non-event prose or domains after bare [momento-bridge] still stay expanded
+  for (const notEvent of [
+    "[momento-bridge]\nalert.raised appears twice",
+    "[momento-bridge]\nstatus.example.de: down",
+    "[momento-bridge]\nexample.org: unreachable",
+  ]) {
+    assert.equal(parseSystemEventMessage(notEvent), null, `expected non-event next line not to parse: ${notEvent}`);
+  }
+
+  // 4. Malformed colon envelopes without a closing bracket stay expanded (even with MCP source)
+  for (const unclosed of [
+    "[momento-bridge: alert: P1 Pod CrashLoopBackOff",
+    "[momento-bridge: alert | P1",
+    "[momento-bridge: alert, do not reply",
+    "[momento-bridge: alert — P1",
+    "[momento-bridge: automated delivery, do not reply",
+    "[momento-bridge: custom",
+  ]) {
+    assert.equal(parseSystemEventMessage(unclosed), null, `expected unclosed envelope not to parse: ${unclosed}`);
+    assert.equal(parseSystemEventMessage(unclosed, MCP_OPTS), null, `expected unclosed MCP envelope not to parse: ${unclosed}`);
+  }
+});
+
+test("mo-514hua R5: leading generic bridge metadata keys before structured key collapse regardless of order", () => {
+  const titleFirst = "[momento-bridge]\ntitle: Service recovered\nseverity: P3";
+  const severityFirst = "[momento-bridge]\nseverity: P3\ntitle: Service recovered";
+  const parsedTitleFirst = parseSystemEventMessage(titleFirst);
+  const parsedSeverityFirst = parseSystemEventMessage(severityFirst);
+  assert.ok(parsedTitleFirst, "expected title-first structured bridge delivery to parse");
+  assert.ok(parsedSeverityFirst, "expected severity-first structured bridge delivery to parse");
+  assert.equal(parsedTitleFirst.badge, "Momento");
+  assert.equal(parsedTitleFirst.fields.title, "Service recovered");
+  assert.equal(parsedTitleFirst.fields.severity, "P3");
+
+  // Generic prose-only headers without a structured bridge key still stay expanded
+  assert.equal(
+    parseSystemEventMessage("[momento-bridge]\ntitle: Service recovered\nsummary: All green\nlink: https://example.com"),
+    null,
+  );
+  // Prose before a structured key still stays expanded
+  assert.equal(
+    parseSystemEventMessage("[momento-bridge]\nSteps: open chat\nseverity: P3"),
+    null,
+  );
+  assert.equal(
+    parseSystemEventMessage("[momento-bridge]\ntitle: Service recovered\n\nseverity: P3"),
+    null,
+  );
+});
+
+test("mo-514hua R6: structured bridge deliveries with image attachments preserve upstream renderer in timeline, steer, and promoted-steer rows", () => {
+  const React = createFakeReact();
+  const jsx = createFakeJsx();
+  const sentinelAuto = { kind: "upstream-automation" };
+  const sentinelUser = { kind: "upstream-user" };
+  const bridgedText = "[momento-bridge]\ntitle: Service recovered\nseverity: P3";
+  const imageAttachment = { id: "att-1", type: "image", name: "screenshot.png", url: "https://example.com/screenshot.png" };
+
+  const cases = [
+    {
+      name: "timeline row with message.attachments",
+      row: { message: { text: bridgedText, attachments: [imageAttachment] } },
+    },
+    {
+      name: "steer row with message.attachments",
+      row: { message: { text: bridgedText, inputIntent: "steer", attachments: [imageAttachment] } },
+    },
+    {
+      name: "promoted-steer row with message.attachments",
+      row: { message: { text: bridgedText, inputIntent: "promoted_queued_to_steer", attachments: [imageAttachment] } },
+    },
+    {
+      name: "promoted-steer row with projectedItem.item.attachments",
+      row: {
+        message: { text: bridgedText },
+        projectedItem: { item: { inputIntent: "promoted_queued_to_steer", attachments: [imageAttachment] } },
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    React.reset();
+    const out = renderSystemEventOrUserRow({
+      React,
+      jsx,
+      row: tc.row,
+      parsedMessage: { text: bridgedText, attribution: null },
+      renderAutomation: () => sentinelAuto,
+      renderUser: () => sentinelUser,
+    });
+    assert.equal(out, sentinelUser, `expected ${tc.name} to preserve upstream renderer`);
+  }
+
+  // Without attachments, timeline, steer, and promoted-steer still collapse to compact pills
+  for (const intent of [null, "steer", "promoted_queued_to_steer"]) {
+    React.reset();
+    const out = renderSystemEventOrUserRow({
+      React,
+      jsx,
+      row: { message: { text: bridgedText, ...(intent ? { inputIntent: intent } : {}), attachments: [] } },
+      parsedMessage: { text: bridgedText, attribution: null },
+      renderAutomation: () => sentinelAuto,
+      renderUser: () => sentinelUser,
+    });
+    assert.equal(out.type, SystemEventRow, `expected attachment-free ${intent ?? "timeline"} row to collapse`);
+    assert.equal(out.props.state, intent);
+  }
 });
 
 test("summariseAnswers handles arrays, empty objects, primitives, and truncation", () => {

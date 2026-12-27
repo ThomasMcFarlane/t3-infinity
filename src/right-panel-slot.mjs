@@ -42,6 +42,37 @@ export {
   validateRightPanelEntry,
 };
 
+export const WIDGET_BOOTSTRAP_TIMEOUT_MS = 15_000;
+const EXTERNAL_ONLOAD_REVEAL_DELAY_MS = 350;
+
+export function isWidgetProtocolRightPanel(panel, resolvedUrl = null) {
+  if (!panel || typeof panel !== "object") return false;
+  if (panel.navigationMode === "direct") return false;
+  if (panel.widgetProtocol === true) return true;
+  const id = typeof panel.id === "string" ? panel.id.trim().toLowerCase() : "";
+  if (id === "momento" || id.startsWith("momento-")) return true;
+  const rawUrl = typeof resolvedUrl === "string" && resolvedUrl.trim()
+    ? resolvedUrl.trim()
+    : (typeof panel.url === "string" ? panel.url.trim() : "");
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    if (host === "momento" || host.startsWith("momento.") || host.includes(".momento.")) {
+      return true;
+    }
+    const isLocalWidgetHost =
+      host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+    if (isLocalWidgetHost && (path.startsWith("/embed/") || path === "/embed")) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export function loadRightPanelsFromGlobals({
   windowImpl = globalThis.window ?? null,
   storageImpl = globalThis.localStorage ?? null,
@@ -237,20 +268,6 @@ function isSupportedPanelDeepLinkPathname(rawPathname) {
   return false;
 }
 
-function isSafeDirectDeepLinkPathname(rawPathname) {
-  if (!isSafeDeepLinkPath(rawPathname)) return false;
-  const rawParts = rawPathname.split("/");
-  for (let i = 1; i < rawParts.length; i += 1) {
-    const seg = rawParts[i];
-    if (!seg) continue;
-    if (seg === "." || seg === "..") return false;
-    const decoded = safeDecodeDeepLinkSegment(seg);
-    if (!decoded) return false;
-    if (decoded.split("/").some((part) => part === "." || part === "..")) return false;
-  }
-  return true;
-}
-
 export function buildWidgetNavigateMessage({ path, url = null } = {}) {
   if (!isSafeDeepLinkPath(path)) return null;
   const payload = {
@@ -291,25 +308,19 @@ export function matchRightPanelDeepLink(href, panels = null) {
     ? panels
     : mergeRightPanelLists(cachedRemotePanels ?? [], loadRightPanelsFromGlobals());
   let widgetPathValid = null;
-  let directPathValid = null;
   for (const panel of panelList) {
     if (!panel || typeof panel.url !== "string") continue;
     const panelParsed = parseAllowedWidgetUrl(panel.url);
     if (!panelParsed) continue;
     if (panelParsed.origin !== parsed.origin) continue;
-    const isDirect = panel.navigationMode === "direct";
-    if (isDirect) {
-      if (hasCredentials) continue;
-      if (directPathValid === null) {
-        directPathValid = isSafeDirectDeepLinkPathname(rawPathname);
-      }
-      if (!directPathValid) continue;
-    } else {
-      if (widgetPathValid === null) {
-        widgetPathValid = isSupportedPanelDeepLinkPathname(rawPathname);
-      }
-      if (!widgetPathValid) continue;
+    // mo-n9qezf: never intercept direct-mode web/artifact links into the right panel;
+    // let them open normally in the browser. Widget-mode panels (e.g. Momento) remain intact.
+    if (panel.navigationMode === "direct") continue;
+    if (hasCredentials) continue;
+    if (widgetPathValid === null) {
+      widgetPathValid = isSupportedPanelDeepLinkPathname(rawPathname);
     }
+    if (!widgetPathValid) continue;
     return {
       panel,
       path: canonicalPath,
@@ -395,45 +406,83 @@ export function openRightPanelDeepLink({
   const navPayload = isDirectMode ? null : buildWidgetNavigateMessage({ path: match.path, url: match.url });
   if (!isDirectMode && !navPayload) return false;
 
+  const willUseWarmDirect = isDirectMode
+    && Boolean(frameEntry && typeof frameEntry.navigate === "function" && frameEntry.getOrigin() === match.origin);
+  const warmWidgetWin = !isDirectMode && frameEntry && frameEntry.isLoaded()
+    ? frameEntry.getWindow()
+    : null;
+  const warmWidgetOrigin = !isDirectMode && frameEntry && frameEntry.isLoaded()
+    ? frameEntry.getOrigin()
+    : null;
+  const willUseWarmWidget = Boolean(warmWidgetWin && !warmWidgetWin.closed && warmWidgetOrigin === match.origin);
+
+  const prevPending = pendingRightPanelDeepLinks.has(key)
+    ? pendingRightPanelDeepLinks.get(key)
+    : undefined;
+  if (!willUseWarmDirect && !willUseWarmWidget) {
+    // Record pending deep link BEFORE invoking `opener(match.panel)` so a
+    // synchronous mount of `RightPanelSurfaceFrame` immediately sees the
+    // deep link on its first render and never mounts the base URL without
+    // `?deep_link=...`.
+    pendingRightPanelDeepLinks.set(
+      key,
+      isDirectMode
+        ? {
+          path: match.path,
+          url: match.url,
+          origin: match.origin,
+          appliedToSrc: false,
+          navigationMode: "direct",
+        }
+        : {
+          path: match.path,
+          url: match.url,
+          origin: match.origin,
+          appliedToSrc: false,
+        },
+    );
+  }
+
+  const restorePending = () => {
+    if (!willUseWarmDirect && !willUseWarmWidget) {
+      if (prevPending === undefined) {
+        pendingRightPanelDeepLinks.delete(key);
+      } else {
+        pendingRightPanelDeepLinks.set(key, prevPending);
+      }
+    }
+  };
+
   try {
     const opened = opener(match.panel);
-    if (opened === false) return false;
+    if (opened === false) {
+      restorePending();
+      return false;
+    }
   } catch {
+    restorePending();
     return false;
   }
 
-  if (isDirectMode) {
-    if (frameEntry && typeof frameEntry.navigate === "function" && frameEntry.getOrigin() === match.origin) {
-      pendingRightPanelDeepLinks.delete(key);
-      frameEntry.navigate(match.url);
-      return true;
-    }
-    pendingRightPanelDeepLinks.set(key, {
-      path: match.path,
-      url: match.url,
-      origin: match.origin,
-      appliedToSrc: false,
-      navigationMode: "direct",
-    });
+  if (willUseWarmDirect) {
+    pendingRightPanelDeepLinks.delete(key);
+    frameEntry.navigate(match.url);
     return true;
   }
 
-  if (frameEntry && frameEntry.isLoaded()) {
-    const win = frameEntry.getWindow();
-    const origin = frameEntry.getOrigin();
-    if (win && !win.closed && origin === match.origin) {
-      pendingRightPanelDeepLinks.delete(key);
-      postToPanel(win, origin, navPayload);
-      return true;
+  if (willUseWarmWidget) {
+    pendingRightPanelDeepLinks.delete(key);
+    if (typeof frameEntry.notifyNavigateStart === "function") {
+      try {
+        frameEntry.notifyNavigateStart(match);
+      } catch {
+        // Best-effort loading shield before warm navigation.
+      }
     }
+    postToPanel(warmWidgetWin, warmWidgetOrigin, navPayload);
+    return true;
   }
 
-  pendingRightPanelDeepLinks.set(key, {
-    path: match.path,
-    url: match.url,
-    origin: match.origin,
-    appliedToSrc: false,
-  });
   return true;
 }
 
@@ -555,6 +604,7 @@ export async function handleRightPanelMessage(event, {
   getContext = null,
   onReady = null,
   onState = null,
+  onError = null,
   openThreadHandler = undefined,
   resolveThreadId = null,
   voiceDockStore = null,
@@ -584,6 +634,11 @@ export async function handleRightPanelMessage(event, {
 
   if (type === "t3:widget_state") {
     if (typeof onState === "function") onState(event.data);
+    return true;
+  }
+
+  if (type === "t3:widget_error") {
+    if (typeof onError === "function") onError(event.data);
     return true;
   }
 
@@ -953,7 +1008,19 @@ export function RightPanelSurfaceFrame({
   const panelList = Array.isArray(panels) && panels.length > 0
     ? panels
     : mergeRightPanelLists(cachedRemotePanels ?? [], loadRightPanelsFromGlobals());
-  const activePanel = panelList.find((p) => p.id === panelId) ?? null;
+  const matchedPanel = panelList.find((p) => p.id === panelId) ?? null;
+  const fallbackSurfacePanel = !matchedPanel && surface && typeof surface.url === "string" && surface.url.trim()
+    ? validateRightPanelEntry({
+      id: panelId ?? surface.id ?? "custom-panel",
+      title: surface.title ?? panelId ?? "Panel",
+      url: surface.url,
+      iconUrl: surface.iconUrl,
+      // Unconfigured/restored fallback surfaces must never receive widget-protocol
+      // privileges (no embed origin, no t3:context, no message bridge).
+      navigationMode: "direct",
+    })
+    : null;
+  const activePanel = matchedPanel ?? fallbackSurfacePanel;
 
   const subscribeTheme = typeof React.useCallback === "function"
     ? React.useCallback((listener) => themeStore.subscribe(listener), [themeStore])
@@ -1004,8 +1071,117 @@ export function RightPanelSurfaceFrame({
   const mountUrlRef = React.useRef(new Map());
   const activeOriginRef = React.useRef(null);
   const frameLoadedRef = React.useRef(false);
+  const widgetReadyRef = React.useRef(false);
+  const lastWidgetDeepLinkRef = React.useRef(null);
   const isDirectMode = activePanel?.navigationMode === "direct";
+  const isWidgetProtocolPanel = isWidgetProtocolRightPanel(activePanel, null);
   const currentFrameKey = activePanel ? panelFrameKey(chatKey, activePanel.id) : null;
+  const [frameBootstrapping, setFrameBootstrapping] = typeof React.useState === "function"
+    ? React.useState(() => Boolean(activePanel && !isDirectMode))
+    : [false, () => {}];
+  const [frameBootstrapTimedOut, setFrameBootstrapTimedOut] = typeof React.useState === "function"
+    ? React.useState(false)
+    : [false, () => {}];
+  const [frameLoadError, setFrameLoadError] = typeof React.useState === "function"
+    ? React.useState(false)
+    : [false, () => {}];
+  const [widgetReloadNonce, setWidgetReloadNonce] = typeof React.useState === "function"
+    ? React.useState(0)
+    : [0, () => {}];
+  const bootstrapClearTimerRef = React.useRef(null);
+  const bootstrapHardTimerRef = React.useRef(null);
+  const clearBootstrapTimers = typeof React.useCallback === "function"
+    ? React.useCallback(() => {
+      if (bootstrapClearTimerRef.current !== null) {
+        clearTimeout(bootstrapClearTimerRef.current);
+        bootstrapClearTimerRef.current = null;
+      }
+      if (bootstrapHardTimerRef.current !== null) {
+        clearTimeout(bootstrapHardTimerRef.current);
+        bootstrapHardTimerRef.current = null;
+      }
+    }, [])
+    : () => {};
+  const finishFrameBootstrap = typeof React.useCallback === "function"
+    ? React.useCallback(() => {
+      clearBootstrapTimers();
+      setFrameBootstrapping(false);
+      setFrameBootstrapTimedOut(false);
+      setFrameLoadError(false);
+    }, [clearBootstrapTimers])
+    : () => {};
+  const scheduleFrameBootstrapClear = typeof React.useCallback === "function"
+    ? React.useCallback((delayMs) => {
+      if (bootstrapClearTimerRef.current !== null) {
+        clearTimeout(bootstrapClearTimerRef.current);
+      }
+      bootstrapClearTimerRef.current = setTimeout(() => {
+        bootstrapClearTimerRef.current = null;
+        finishFrameBootstrap();
+      }, delayMs);
+      bootstrapClearTimerRef.current?.unref?.();
+    }, [finishFrameBootstrap])
+    : () => {};
+  const startFrameBootstrap = typeof React.useCallback === "function"
+    ? React.useCallback((maxMs = WIDGET_BOOTSTRAP_TIMEOUT_MS, { timeoutAsError = false } = {}) => {
+      clearBootstrapTimers();
+      setFrameBootstrapping(true);
+      setFrameBootstrapTimedOut(false);
+      setFrameLoadError(false);
+      bootstrapHardTimerRef.current = setTimeout(() => {
+        bootstrapHardTimerRef.current = null;
+        if (timeoutAsError) {
+          // Keep the iframe masked while waiting on a widget-protocol panel so
+          // an unhydrated "Question details are unavailable" frame is never exposed.
+          setFrameBootstrapTimedOut(true);
+          return;
+        }
+        setFrameBootstrapping(false);
+      }, maxMs);
+      bootstrapHardTimerRef.current?.unref?.();
+    }, [clearBootstrapTimers])
+    : () => {};
+  const retryWidgetFrame = typeof React.useCallback === "function"
+    ? React.useCallback(() => {
+      frameLoadedRef.current = false;
+      widgetReadyRef.current = false;
+      const pendingNav = currentFrameKey ? pendingRightPanelDeepLinks.get(currentFrameKey) : null;
+      const lastNav = lastWidgetDeepLinkRef.current;
+      const retryNav = (
+        pendingNav
+        && pendingNav.navigationMode !== "direct"
+        && pendingNav.origin === activeOriginRef.current
+      )
+        ? pendingNav
+        : (
+          lastNav
+          && lastNav.frameKey === currentFrameKey
+          && lastNav.origin === activeOriginRef.current
+            ? lastNav
+            : null
+        );
+      if (activePanel && currentFrameKey && retryNav) {
+        const cacheKey = `${activePanel.id}\0${activePanel.url}`;
+        mountUrlRef.current.delete(cacheKey);
+        lastWidgetDeepLinkRef.current = {
+          frameKey: currentFrameKey,
+          path: retryNav.path,
+          url: retryNav.url,
+          origin: retryNav.origin,
+        };
+        pendingRightPanelDeepLinks.set(currentFrameKey, {
+          path: retryNav.path,
+          url: retryNav.url,
+          origin: retryNav.origin,
+          appliedToSrc: false,
+        });
+      }
+      setFrameBootstrapTimedOut(false);
+      setFrameLoadError(false);
+      setFrameBootstrapping(true);
+      setWidgetReloadNonce((n) => n + 1);
+    }, [activePanel?.id, activePanel?.url, currentFrameKey])
+    : () => {};
   const [directNavState, setDirectNavState] = typeof React.useState === "function"
     ? React.useState(null)
     : [null, () => {}];
@@ -1104,9 +1280,20 @@ export function RightPanelSurfaceFrame({
       url: mountUrlRef.current.get(cacheKey),
       origin: parsed.origin,
     };
-  }, [activePanel?.id, activePanel?.url, isDirectMode, activeDirectUrl, chatKey]);
+  }, [activePanel?.id, activePanel?.url, isDirectMode, activeDirectUrl, chatKey, widgetReloadNonce]);
 
   activeOriginRef.current = resolvedPanel?.origin ?? null;
+
+  React.useEffect(() => {
+    if (!activePanel || isDirectMode) {
+      finishFrameBootstrap();
+      return undefined;
+    }
+    startFrameBootstrap(WIDGET_BOOTSTRAP_TIMEOUT_MS, { timeoutAsError: isWidgetProtocolPanel });
+    return () => {
+      clearBootstrapTimers();
+    };
+  }, [activePanel?.id, activePanel?.url, isDirectMode, isWidgetProtocolPanel, widgetReloadNonce, startFrameBootstrap, finishFrameBootstrap, clearBootstrapTimers]);
 
   React.useEffect(() => {
     if (!activePanel || !chatKey) return;
@@ -1115,6 +1302,32 @@ export function RightPanelSurfaceFrame({
       getWindow: () => iframeRef.current?.contentWindow ?? iframeWindowRef.current ?? null,
       getOrigin: () => activeOriginRef.current,
       isLoaded: () => frameLoadedRef.current,
+      notifyNavigateStart: !isDirectMode
+        ? (navTarget = null) => {
+          if (navTarget && typeof navTarget.path === "string" && navTarget.origin === activeOriginRef.current) {
+            lastWidgetDeepLinkRef.current = {
+              frameKey: key,
+              path: navTarget.path,
+              url: navTarget.url,
+              origin: navTarget.origin,
+            };
+          }
+          // Shield warm widget navigation (e.g. Momento panel switching deep link)
+          // against a transient frame-0 unavailable flash while the embed fetches
+          // the newly navigated question details.
+          // Before the first t3:widget_ready (cold boot), keep the mask active until
+          // t3:widget_ready (or the 15s safety timeout). Once t3:widget_ready has
+          // already been received for this mounted iframe, cached widgets render the
+          // next question without emitting a second t3:widget_ready, so clear the
+          // brief transition mask after the short settle window.
+          if (isWidgetProtocolPanel && !widgetReadyRef.current) {
+            startFrameBootstrap(WIDGET_BOOTSTRAP_TIMEOUT_MS, { timeoutAsError: true });
+            return;
+          }
+          startFrameBootstrap(450);
+          scheduleFrameBootstrapClear(180);
+        }
+        : null,
       navigate: isDirectMode
         ? (nextUrl) => {
           if (typeof nextUrl !== "string" || !nextUrl.trim()) return;
@@ -1151,8 +1364,12 @@ export function RightPanelSurfaceFrame({
       }
       pendingRightPanelDeepLinks.delete(key);
       frameLoadedRef.current = false;
+      widgetReadyRef.current = false;
+      if (lastWidgetDeepLinkRef.current?.frameKey === key) {
+        lastWidgetDeepLinkRef.current = null;
+      }
     };
-  }, [chatKey, activePanel?.id, isDirectMode]);
+  }, [chatKey, activePanel?.id, isDirectMode, isWidgetProtocolPanel]);
 
   React.useEffect(() => {
     if (isDirectMode) return;
@@ -1174,6 +1391,19 @@ export function RightPanelSurfaceFrame({
         widgetId: activePanel.id,
         chatKey,
         getContext: () => currentContext,
+        onReady: () => {
+          widgetReadyRef.current = true;
+          // Give the embedded panel one settle window (~120ms) after t3:widget_ready
+          // so its initial deep-link fetch transitions out of frame-0 render before
+          // revealing the iframe.
+          scheduleFrameBootstrapClear(120);
+        },
+        onState: () => {
+          finishFrameBootstrap();
+        },
+        onError: () => {
+          finishFrameBootstrap();
+        },
         resolveThreadId: getHostThreadIdResolver(),
         voiceDockStore,
         pinnedStore,
@@ -1183,7 +1413,7 @@ export function RightPanelSurfaceFrame({
     return () => {
       globalThis.window?.removeEventListener("message", onMessage);
     };
-  }, [isDirectMode, activePanel?.id, resolvedPanel?.origin, chatKey, currentContext, voiceDockStore, pinnedStore]);
+  }, [isDirectMode, activePanel?.id, resolvedPanel?.origin, chatKey, currentContext, voiceDockStore, pinnedStore, scheduleFrameBootstrapClear, finishFrameBootstrap]);
 
   React.useEffect(() => () => {
     if (typeof directReloadArmCleanupRef.current === "function") {
@@ -1338,7 +1568,7 @@ export function RightPanelSurfaceFrame({
   if (!activePanel || !resolvedPanel) {
     const emptyText = panelsLoaded
       ? (surface?.title ? `${surface.title} is unavailable` : "Panel unavailable")
-      : (surface?.title ? `Loading ${surface.title}…` : "Panel unavailable");
+      : (surface?.title ? `Loading ${surface.title}…` : "Loading panel…");
     return jsx("div", {
       className: "t3-right-panel-surface t3-right-panel-empty",
       "data-t3-right-panel-surface": panelId ?? "",
@@ -1346,10 +1576,15 @@ export function RightPanelSurfaceFrame({
     });
   }
 
+  const showWidgetTimeoutFallback = !isDirectMode && isWidgetProtocolPanel && (frameBootstrapTimedOut || frameLoadError);
+  const hideWidgetFrame = !isDirectMode && (frameBootstrapping || showWidgetTimeoutFallback);
+  const showWidgetLoadingMask = hideWidgetFrame && !showWidgetTimeoutFallback;
   const iframeProps = {
-    key: isDirectMode ? `${activePanel.id}:${activeDirectNonce}:${directNavCount}` : activePanel.id,
+    key: isDirectMode
+      ? `${activePanel.id}:${activeDirectNonce}:${directNavCount}`
+      : (widgetReloadNonce > 0 ? `${activePanel.id}:${widgetReloadNonce}` : activePanel.id),
     ref: setIframeEl,
-    className: "t3-right-panel-frame",
+    className: `t3-right-panel-frame${hideWidgetFrame ? " is-loading" : ""}`,
     src: resolvedPanel.url,
     title: activePanel.title,
     sandbox: isDirectMode
@@ -1360,6 +1595,13 @@ export function RightPanelSurfaceFrame({
     style: {
       colorScheme: effectiveTheme,
       backgroundColor: "transparent",
+    },
+    onError: () => {
+      if (isDirectMode || !isWidgetProtocolPanel) return;
+      clearBootstrapTimers();
+      setFrameBootstrapping(true);
+      setFrameBootstrapTimedOut(false);
+      setFrameLoadError(true);
     },
     onLoad: () => {
       frameLoadedRef.current = true;
@@ -1374,6 +1616,13 @@ export function RightPanelSurfaceFrame({
         }
         return;
       }
+      // For non-widget / arbitrary external URLs that never speak `t3:widget_*`,
+      // reveal cleanly after iframe load. For widget-protocol panels (e.g. Momento),
+      // keep the loading mask active until `t3:widget_ready`, `t3:widget_state`,
+      // `t3:widget_error`, iframe `onError`, or the 15s stall timeout fallback.
+      if (!isWidgetProtocolPanel) {
+        scheduleFrameBootstrapClear(EXTERNAL_ONLOAD_REVEAL_DELAY_MS);
+      }
       const frame = iframeRef.current;
       if (frame?.contentWindow) {
         iframeWindowRef.current = frame.contentWindow;
@@ -1387,6 +1636,12 @@ export function RightPanelSurfaceFrame({
               if (!pending.appliedToSrc && pending.origin === activeOriginRef.current) {
                 const navPayload = buildWidgetNavigateMessage({ path: pending.path, url: pending.url });
                 if (navPayload) {
+                  lastWidgetDeepLinkRef.current = {
+                    frameKey: key,
+                    path: pending.path,
+                    url: pending.url,
+                    origin: pending.origin,
+                  };
                   postToPanel(frame.contentWindow, activeOriginRef.current, navPayload);
                 }
               }
@@ -1478,11 +1733,56 @@ export function RightPanelSurfaceFrame({
     });
   }
 
+  const children = showWidgetTimeoutFallback
+    ? [
+      iframeEl,
+      jsx("div", {
+        key: "timeout-fallback",
+        className: "t3-right-panel-timeout-overlay",
+        role: "status",
+        "aria-live": "polite",
+        "data-t3-right-panel-timeout": frameLoadError ? "error" : "timeout",
+        children: jsx("div", {
+          className: "t3-right-panel-error-card",
+          children: [
+            jsx("div", {
+              key: "title",
+              className: "t3-right-panel-error-title",
+              children: frameLoadError
+                ? `Could not load ${activePanel.title}`
+                : "Taking longer than expected",
+            }),
+            jsx("p", {
+              key: "detail",
+              className: "t3-right-panel-error-detail",
+              children: frameLoadError
+                ? `${activePanel.title} failed to load. Retry to try again.`
+                : `Still waiting for ${activePanel.title} to respond. Retry to reload it.`,
+            }),
+            jsx("div", {
+              key: "actions",
+              className: "t3-right-panel-error-actions",
+              children: jsx("button", {
+                key: "retry",
+                type: "button",
+                className: "t3-right-panel-error-btn t3-right-panel-error-btn-primary",
+                onClick: retryWidgetFrame,
+                children: "Retry",
+              }),
+            }),
+          ],
+        }),
+      }),
+    ]
+    : iframeEl;
+
   return jsx("div", {
     className: "t3-right-panel-surface",
     "data-t3-right-panel-surface": activePanel.id,
+    "data-t3-right-panel-loading": showWidgetLoadingMask ? "true" : undefined,
+    "data-t3-right-panel-timeout": showWidgetTimeoutFallback ? (frameLoadError ? "error" : "timeout") : undefined,
     style: { colorScheme: effectiveTheme },
-    children: iframeEl,
+    children,
   });
 }
 
