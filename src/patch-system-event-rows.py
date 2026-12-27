@@ -107,6 +107,7 @@ def transform_queued_system_event_rows(code: str) -> str:
         f"jsx:{jsx_var},"
         f"message:{props_var}.message,"
         f"previewText:{props_var}.previewText,"
+        f"thumbnails:{props_var}.thumbnails,"
         f"isEditing:{props_var}.isEditing,"
         f"renderBubble:()=>({original_expr}),"
         f"renderActions:()=>{actions_var}"

@@ -5,7 +5,7 @@ const MOMENTO_BRIDGE_COLON_PREFIX = "[momento-bridge:";
 const MOMENTO_BRIDGE_BRACKET_RE = /^\[momento-bridge\]/i;
 const MOMENTO_BRIDGE_COLON_RE = /^\[momento-bridge:/i;
 const MOMENTO_AUTOMATED_DELIVERY_RE = /^\[momento-bridge:\s*automated delivery\b[^\]]*\]/i;
-const MOMENTO_KNOWN_ENVELOPE_RE = /^\[momento-bridge:\s*(?:alert|escalation|question|approval|decision|notification|bridge|event|delivery|status|reminder|digest|update|board|task|momento)(?:\s*\]|\s*[:—–|,])/i;
+const MOMENTO_KNOWN_ENVELOPE_RE = /^\[momento-bridge:\s*(?:alert|escalation|question|approval|decision|notification|bridge|event|delivery|status|reminder|digest|update|board|task|momento)(?:\s*\]|\s*[:—–|,][^\]]*\])/i;
 const MOMENTO_KNOWN_HEADER_WORD_RE = /^(?:automated|alert|escalation|question|approval|decision|notification|bridge|event|delivery|status|reminder|digest|update|board|task|momento)\s*[:—–|]/i;
 const T3_RELAY_WRAPPER_RE = /^\[T3 Code:[^\]]*\]\s*/i;
 const BARE_EVENT_TYPE_RE = /^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*$/i;
@@ -48,6 +48,18 @@ const KNOWN_BRIDGE_HEADER_KEYS = new Set([
   "type",
   "url",
 ]);
+const GENERIC_PROSE_HEADER_KEYS = new Set([
+  "from",
+  "link",
+  "reason",
+  "summary",
+  "title",
+  "to",
+  "url",
+]);
+const STRUCTURED_BRIDGE_HEADER_KEYS = new Set(
+  [...KNOWN_BRIDGE_HEADER_KEYS].filter((key) => !GENERIC_PROSE_HEADER_KEYS.has(key)),
+);
 const KNOWN_EVENT_ACTIONS = new Set([
   "acked",
   "acknowledged",
@@ -334,7 +346,7 @@ function hasLeadingStructuredHeader(bodyLines) {
     const line = bodyLines[i];
     if (line.trim() === "") continue;
     const header = parseHeaderLine(line);
-    return header !== null && KNOWN_BRIDGE_HEADER_KEYS.has(header.key);
+    return header !== null && STRUCTURED_BRIDGE_HEADER_KEYS.has(header.key);
   }
   return false;
 }
@@ -366,8 +378,12 @@ export function parseSystemEventMessage(text, options = {}) {
   const meta = getMessageOriginMeta(options.message ?? null, options.projectedItem ?? null);
   const lines = unwrapped.split(/\r?\n/);
   const firstLine = lines[0] ?? "";
-  const isAutomatedDeliveryEnvelope = isMomentoColon && MOMENTO_AUTOMATED_DELIVERY_RE.test(firstLine);
-  const isKnownColonEnvelope = isMomentoColon && MOMENTO_KNOWN_ENVELOPE_RE.test(firstLine);
+  const closeBracketIdx = isMomentoColon ? firstLine.indexOf("]") : -1;
+  const hasClosedColonBracket = closeBracketIdx > MOMENTO_BRIDGE_COLON_PREFIX.length;
+  if (isMomentoColon && !hasClosedColonBracket) return null;
+
+  const isAutomatedDeliveryEnvelope = hasClosedColonBracket && MOMENTO_AUTOMATED_DELIVERY_RE.test(firstLine);
+  const isKnownColonEnvelope = hasClosedColonBracket && MOMENTO_KNOWN_ENVELOPE_RE.test(firstLine);
 
   let prefix = SYSTEM_EVENT_PREFIX;
   let restHeader = "";
@@ -375,14 +391,8 @@ export function parseSystemEventMessage(text, options = {}) {
     prefix = firstLine.slice(0, MOMENTO_BRIDGE_PREFIX.length);
     restHeader = firstLine.slice(prefix.length).trim();
   } else if (isMomentoColon) {
-    const closeBracketIdx = firstLine.indexOf("]");
-    if (closeBracketIdx > MOMENTO_BRIDGE_COLON_PREFIX.length) {
-      prefix = firstLine.slice(0, closeBracketIdx + 1);
-      restHeader = firstLine.slice(closeBracketIdx + 1).trim();
-    } else {
-      prefix = firstLine.slice(0, MOMENTO_BRIDGE_COLON_PREFIX.length);
-      restHeader = firstLine.slice(prefix.length).trim();
-    }
+    prefix = firstLine.slice(0, closeBracketIdx + 1);
+    restHeader = firstLine.slice(closeBracketIdx + 1).trim();
   } else {
     prefix = SYSTEM_EVENT_PREFIX;
     restHeader = firstLine.slice(prefix.length).trim();
@@ -398,7 +408,7 @@ export function parseSystemEventMessage(text, options = {}) {
     if (MOMENTO_BRIDGE_BRACKET_RE.test(candidate)) {
       restHeader = candidate.slice(MOMENTO_BRIDGE_PREFIX.length).trim();
       bodyLines = bodyLines.slice(firstBodyIdx + 1);
-    } else if (isDottedEventType(candidate)) {
+    } else if (extractDottedEventHeader(candidate) !== null) {
       restHeader = candidate;
       bodyLines = bodyLines.slice(firstBodyIdx + 1);
     }
@@ -409,7 +419,7 @@ export function parseSystemEventMessage(text, options = {}) {
   const isStructuredMomentoBracket = isMomentoBracket && (
     dottedEventType !== null ||
     MOMENTO_KNOWN_HEADER_WORD_RE.test(restHeader) ||
-    hasLeadingStructuredHeader(bodyLines)
+    (!restHeader && hasLeadingStructuredHeader(bodyLines))
   );
   const allowWithoutMcp = isAutomatedDeliveryEnvelope || isKnownColonEnvelope || isStructuredMomentoBracket;
   if (!allowWithoutMcp && meta.creationSource !== "mcp") {
@@ -780,21 +790,30 @@ export function renderSystemEventOrUserRow({
   return renderUser();
 }
 
+function hasQueuedAttachments(message, thumbnails) {
+  if (Array.isArray(thumbnails) && thumbnails.length > 0) return true;
+  if (Array.isArray(message?.attachments) && message.attachments.length > 0) return true;
+  return false;
+}
+
 /**
  * Dispatcher called from ChatView's queued/optimistic message bubble component.
  * Keeps queued `[momento-bridge]` and `[system-event]` deliveries collapsed in compact
  * pills while preserving queued action controls (Send now, Edit, Cancel, Reorder).
+ * Messages with queued attachments fall back to the upstream bubble so previews
+ * and image-expand interactions are never dropped.
  */
 export function renderQueuedSystemEventOrBubble({
   React,
   jsx,
   message = null,
   previewText = "",
+  thumbnails = null,
   isEditing = false,
   renderBubble,
   renderActions = null,
 }) {
-  if (isEditing) return renderBubble();
+  if (isEditing || hasQueuedAttachments(message, thumbnails)) return renderBubble();
   const text = typeof message?.text === "string" && message.text.trim()
     ? message.text
     : typeof previewText === "string"

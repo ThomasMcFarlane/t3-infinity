@@ -1960,7 +1960,7 @@ store.reset();
         patched_dl = queued_transform(sample_dl)
         self.assertIn(
             "return renderQueuedSystemEventOrBubble({React:Z,jsx:$,message:e.message,"
-            "previewText:e.previewText,isEditing:e.isEditing,"
+            "previewText:e.previewText,thumbnails:e.thumbnails,isEditing:e.isEditing,"
             "renderBubble:()=>(t[44]!==O||t[45]!==A||t[46]!==b||t[47]!==x?"
             "(j=(0,$.jsxs)($.Fragment,{children:[b,x,O,A]}),"
             "t[44]=O,t[45]=A,t[46]=b,t[47]=x,t[48]=j):j=t[48],j),"
@@ -1977,7 +1977,10 @@ store.reset();
             "t[39]=T,t[40]=D,t[41]=_,t[42]=v,t[43]=O):O=t[43],O}"
         )
         patched_w = queued_transform(sample_w)
-        self.assertIn("React:R,jsx:J,message:p.message,previewText:p.previewText,isEditing:p.isEditing", patched_w)
+        self.assertIn(
+            "React:R,jsx:J,message:p.message,previewText:p.previewText,thumbnails:p.thumbnails,isEditing:p.isEditing",
+            patched_w,
+        )
         self.assertIn("renderActions:()=>D", patched_w)
 
         with self.assertRaises(ValueError):

@@ -906,6 +906,124 @@ test("mo-514hua R3: light-mode badge and answer text contrast meets WCAG AA (>= 
   }
 });
 
+test("mo-514hua R4: queued attachments preserved, generic prose headers stay expanded, next-line delimited events collapse, unclosed colon envelopes stay expanded", () => {
+  const jsx = createFakeJsx();
+  const React = createFakeReact();
+  const sentinelUser = { kind: "user-bubble" };
+  const sentinelAuto = { kind: "auto-bubble" };
+  const sentinelBubble = { kind: "raw-queued-bubble" };
+  const sentinelActions = { kind: "queued-actions" };
+
+  // 1. Queued messages with attachments or thumbnails pass through to upstream renderBubble()
+  const bridgedText = "[momento-bridge: alert] Screenshot attached\nseverity: P1";
+  const thumbOut = renderQueuedSystemEventOrBubble({
+    React,
+    jsx,
+    message: { text: bridgedText },
+    previewText: bridgedText,
+    thumbnails: [{ id: "img-1", name: "screen.png", previewUrl: "data:image/png;base64,AA==" }],
+    isEditing: false,
+    renderBubble: () => sentinelBubble,
+    renderActions: () => sentinelActions,
+  });
+  assert.equal(thumbOut, sentinelBubble, "expected queued message with thumbnails to preserve upstream bubble");
+
+  const attachmentOut = renderQueuedSystemEventOrBubble({
+    React,
+    jsx,
+    message: {
+      text: bridgedText,
+      attachments: [{ id: "att-1", name: "logs.txt" }],
+    },
+    previewText: bridgedText,
+    thumbnails: [],
+    isEditing: false,
+    renderBubble: () => sentinelBubble,
+    renderActions: () => sentinelActions,
+  });
+  assert.equal(attachmentOut, sentinelBubble, "expected queued message with message.attachments to preserve upstream bubble");
+
+  // Without attachments, the same queued message still collapses to a compact pill
+  React.reset();
+  const noAttachmentOut = renderQueuedSystemEventOrBubble({
+    React,
+    jsx,
+    message: { text: bridgedText, attachments: [] },
+    previewText: bridgedText,
+    thumbnails: [],
+    isEditing: false,
+    renderBubble: () => sentinelBubble,
+    renderActions: () => sentinelActions,
+  });
+  assert.equal(noAttachmentOut.type, React.Fragment);
+  assert.equal(noAttachmentOut.props.children[0].type, SystemEventRow);
+
+  // 2. Human prose starting with [momento-bridge] followed by generic Link:/Title:/Summary: lines stays expanded
+  const genericHeaderProse = [
+    "[momento-bridge]\nLink: https://example.com/issue",
+    "[momento-bridge]\nTitle: Notes from triage",
+    "[momento-bridge]\nSummary: Something looked odd",
+    "[momento-bridge] I noticed a bug\nLink: https://example.com/issue",
+    "[momento-bridge] I noticed a bug\nTitle: Notes from triage",
+    "[momento-bridge] I noticed a bug\nSummary: Something looked odd",
+    "[momento-bridge] I noticed a bug\nseverity: P1",
+  ];
+  for (const prose of genericHeaderProse) {
+    assert.equal(parseSystemEventMessage(prose), null, `expected prose not to parse: ${prose}`);
+    assert.equal(
+      parseSystemEventMessage(prose, { message: { creationSource: "web", createdBy: "user" } }),
+      null,
+      `expected web prose not to parse: ${prose}`,
+    );
+
+    const timelineOut = renderSystemEventOrUserRow({
+      React,
+      jsx,
+      row: { message: { text: prose } },
+      parsedMessage: { text: prose, attribution: null },
+      renderAutomation: () => sentinelAuto,
+      renderUser: () => sentinelUser,
+    });
+    assert.equal(timelineOut, sentinelUser, `expected timeline prose to stay expanded: ${prose}`);
+  }
+
+  // 3. Delimited dotted event headers on the line after bare [momento-bridge] collapse
+  for (const nextLineDelimited of [
+    "[momento-bridge]\nalert.raised: Disk 95% full on eu4",
+    "[momento-bridge]\n\nalert.raised — Disk 95% full on eu4",
+    "[momento-bridge]\nalert.raised – Disk 95% full on eu4",
+    "[momento-bridge]\nalert.raised | P1",
+  ]) {
+    const parsed = parseSystemEventMessage(nextLineDelimited);
+    assert.ok(parsed, `expected next-line delimited event to parse: ${nextLineDelimited}`);
+    assert.equal(parsed.badge, "Momento");
+    assert.equal(parsed.eventType, "alert.raised");
+    assert.equal(parsed.kind, "momento-bridge");
+  }
+
+  // Non-event prose or domains after bare [momento-bridge] still stay expanded
+  for (const notEvent of [
+    "[momento-bridge]\nalert.raised appears twice",
+    "[momento-bridge]\nstatus.example.de: down",
+    "[momento-bridge]\nexample.org: unreachable",
+  ]) {
+    assert.equal(parseSystemEventMessage(notEvent), null, `expected non-event next line not to parse: ${notEvent}`);
+  }
+
+  // 4. Malformed colon envelopes without a closing bracket stay expanded (even with MCP source)
+  for (const unclosed of [
+    "[momento-bridge: alert: P1 Pod CrashLoopBackOff",
+    "[momento-bridge: alert | P1",
+    "[momento-bridge: alert, do not reply",
+    "[momento-bridge: alert — P1",
+    "[momento-bridge: automated delivery, do not reply",
+    "[momento-bridge: custom",
+  ]) {
+    assert.equal(parseSystemEventMessage(unclosed), null, `expected unclosed envelope not to parse: ${unclosed}`);
+    assert.equal(parseSystemEventMessage(unclosed, MCP_OPTS), null, `expected unclosed MCP envelope not to parse: ${unclosed}`);
+  }
+});
+
 test("summariseAnswers handles arrays, empty objects, primitives, and truncation", () => {
   assert.equal(summariseAnswers(["a", "b", "c"]), "a, b, c");
   assert.equal(summariseAnswers({}), "{}");
