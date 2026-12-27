@@ -72,6 +72,7 @@ import {
   executeOpenThreadRequest,
   getHostOpenThreadHandler,
   getHostRightPanelBridge,
+  parseChatKey,
 } from "./t3-composer-bridge.mjs";
 import {
   getHostApprovalsStore,
@@ -3116,8 +3117,8 @@ function renderMetaProjectLine(jsx, {
   projectTooltipScan = null,
   threadTitleScan = null,
 } = {}, key = "meta-line") {
-  const cleanProject = typeof projectKey === "string" && projectKey.trim() ? projectKey.trim() : null;
-  const cleanProjectName = typeof projectName === "string" && projectName.trim() ? projectName.trim() : null;
+  const cleanProject = normalizeProjectValue(projectKey);
+  const cleanProjectName = normalizeProjectValue(projectName);
   const fullProjectLabel = cleanProjectName || cleanProject;
   const displayProjectLabel = cleanProjectName && cleanProjectName !== cleanProject
     ? cleanProjectName
@@ -3585,18 +3586,31 @@ function extractTechnicalApprovalDetails(approval, question = null) {
     approval && typeof approval === "object" ? approval : null,
   ].filter(Boolean);
 
+  const lineageIds = [];
+  const seenLineageRaw = new Set();
+  const collectLineageRawIds = (val) => {
+    if (!Array.isArray(val)) return;
+    for (const item of val) {
+      const id = typeof item === "string"
+        ? item.trim()
+        : formatApprovalFieldValue(item?.id ?? item?.thread_id ?? item?.thread_key ?? item?.chat_key ?? null);
+      if (!id || seenLineageRaw.has(id)) continue;
+      seenLineageRaw.add(id);
+      lineageIds.push(id);
+    }
+  };
+
   for (const source of sources) {
     for (const [k, v] of Object.entries(source)) {
+      if (k === "lineage" || k === "lineage_entries") {
+        collectLineageRawIds(v);
+        continue;
+      }
       if (!APPROVAL_TECHNICAL_KEYS.has(k)) continue;
       if (k === "thread" || k === "thread_id" || k === "thread_key") {
         pushTech("Thread ID", v);
       } else if (k === "chat_key") {
         pushTech("Chat key", v);
-      } else if (k === "lineage") {
-        const list = Array.isArray(v)
-          ? v.map((item) => (typeof item === "string" ? item.trim() : formatApprovalFieldValue(item?.id ?? item?.thread_id ?? item?.thread_key ?? item))).filter(Boolean)
-          : [];
-        if (list.length > 0) pushTech("Lineage", list.join(", "));
       } else {
         pushTech(formatDetailKey(k), v);
       }
@@ -3616,12 +3630,11 @@ function extractTechnicalApprovalDetails(approval, question = null) {
     if (typeof question.id === "string" && question.id.trim()) {
       pushTech("Approval ID", question.id.trim());
     }
-    if (Array.isArray(question.lineage) && question.lineage.length > 0) {
-      const list = question.lineage
-        .map((item) => (typeof item === "string" ? item.trim() : formatApprovalFieldValue(item?.id ?? item?.thread_id ?? item?.thread_key ?? item)))
-        .filter(Boolean);
-      if (list.length > 0) pushTech("Lineage", list.join(", "));
-    }
+    collectLineageRawIds(question.lineage);
+    collectLineageRawIds(question.lineage_entries);
+  }
+  if (lineageIds.length > 0) {
+    pushTech("Lineage", lineageIds.join(", "));
   }
   return rows;
 }
@@ -3725,14 +3738,39 @@ function lookupThreadTitleInMap(rawId, threadTitles, context = null) {
   return null;
 }
 
+function canonicalThreadIdKey(rawId) {
+  if (typeof rawId !== "string" || !rawId.trim()) return null;
+  let value = rawId.trim();
+  try {
+    value = decodeURIComponent(value);
+  } catch {
+    // Keep raw string when URI component is malformed.
+  }
+  const parsed = parseScopedThreadId(value);
+  return (parsed?.threadId ?? value).trim() || null;
+}
+
+function isSameThreadIdentifier(a, b) {
+  if (!a || !b) return false;
+  if (a.trim() === b.trim()) return true;
+  const keyA = canonicalThreadIdKey(a);
+  const keyB = canonicalThreadIdKey(b);
+  return Boolean(keyA && keyB && keyA === keyB);
+}
+
 function normalizeThreadNavigationTarget(rawId, safeHref) {
   const cleanId = typeof rawId === "string" && rawId.trim() ? rawId.trim() : null;
   if (!safeHref && !cleanId) return null;
   const parsed = cleanId ? parseScopedThreadId(cleanId) : null;
+  const parsedEnv = parsed?.envId ? String(parsed.envId).trim() : null;
+  const parsedThread = parsed?.threadId ? String(parsed.threadId).trim() : null;
+  const candidateChatKey = parsedEnv && parsedThread ? `${parsedEnv}:${parsedThread}` : cleanId;
+  const validScoped = candidateChatKey ? parseChatKey(candidateChatKey) : null;
+  const bareThreadId = validScoped?.threadId ?? parsedThread ?? cleanId;
   return {
     ...(safeHref ? { href: safeHref } : {}),
-    ...(cleanId ? { chatKey: cleanId } : {}),
-    ...(parsed?.threadId ? { threadId: parsed.threadId } : (cleanId ? { threadId: cleanId } : {})),
+    ...(validScoped ? { environmentId: validScoped.environmentId, chatKey: validScoped.chatKey } : {}),
+    ...(bareThreadId ? { threadId: bareThreadId } : {}),
   };
 }
 
@@ -3808,40 +3846,21 @@ export function resolveApprovalMetadata(question, context = {}) {
     }
     : null;
 
-  const threadProjMeta =
-    (rawThreadId && threadProjectMeta?.get(rawThreadId))
-    || (rawThreadId && parseScopedThreadId(rawThreadId)?.threadId && threadProjectMeta?.get(parseScopedThreadId(rawThreadId).threadId))
-    || null;
-
-  const resolvedProjectKey =
-    (typeof subject?.project_key === "string" && subject.project_key.trim())
-    || (typeof subject?.project === "string" && subject.project.trim())
-    || (typeof question.project === "string" && question.project.trim())
-    || threadProjMeta?.projectKey
-    || (typeof context?.projectKey === "string" && context.projectKey.trim())
-    || null;
-
-  const resolvedProjectName =
-    (typeof subject?.project_name === "string" && subject.project_name.trim())
-    || (typeof subject?.project_title === "string" && subject.project_title.trim())
-    || (typeof approval?.project_name === "string" && approval.project_name.trim())
-    || (typeof question.project_name === "string" && question.project_name.trim())
-    || (typeof question.project_title === "string" && question.project_title.trim())
-    || threadProjMeta?.projectName
-    || (typeof context?.projectName === "string" && context.projectName.trim())
-    || null;
-
-  const projectDisplayLabel = resolvedProjectName && resolvedProjectName !== resolvedProjectKey
-    ? resolvedProjectName
-    : (formatShortProject(resolvedProjectKey) ?? resolvedProjectName);
-
-  const projectMeta = (resolvedProjectKey || resolvedProjectName)
-    ? {
-      projectKey: resolvedProjectKey,
-      projectName: resolvedProjectName,
-      displayLabel: projectDisplayLabel || resolvedProjectKey || resolvedProjectName,
+  const lookupThreadProjectMeta = (id) => {
+    if (!id || !threadProjectMeta) return null;
+    const direct = threadProjectMeta.get(id);
+    if (direct && (normalizeProjectValue(direct.projectKey) || normalizeProjectValue(direct.projectName))) {
+      return direct;
     }
-    : null;
+    const bare = canonicalThreadIdKey(id);
+    if (bare && bare !== id) {
+      const bareHit = threadProjectMeta.get(bare);
+      if (bareHit && (normalizeProjectValue(bareHit.projectKey) || normalizeProjectValue(bareHit.projectName))) {
+        return bareHit;
+      }
+    }
+    return null;
+  };
 
   const lineageTitlesMap = subject?.lineage_titles ?? approval?.lineage_titles ?? question.lineage_titles ?? null;
   const lineageLinksMap = subject?.lineage_links ?? approval?.lineage_links ?? question.lineage_links ?? null;
@@ -3854,8 +3873,84 @@ export function resolveApprovalMetadata(question, context = {}) {
     || (Array.isArray(question.lineage) && question.lineage)
     || [];
 
+  let threadProjMeta = lookupThreadProjectMeta(rawThreadId);
+  if (!threadProjMeta) {
+    for (const entry of rawLineageEntries) {
+      const entryId = typeof entry === "string"
+        ? entry.trim()
+        : (entry && typeof entry === "object"
+          ? ((typeof entry.id === "string" && entry.id.trim())
+            || (typeof entry.thread_id === "string" && entry.thread_id.trim())
+            || (typeof entry.thread_key === "string" && entry.thread_key.trim())
+            || (typeof entry.chat_key === "string" && entry.chat_key.trim())
+            || null)
+          : null);
+      const hit = lookupThreadProjectMeta(entryId);
+      if (hit) {
+        threadProjMeta = hit;
+        break;
+      }
+    }
+  }
+
+  const activeChatKey = typeof context?.chatKey === "string" && context.chatKey.trim() ? context.chatKey.trim() : null;
+  const activeThreadId = typeof context?.threadId === "string" && context.threadId.trim() ? context.threadId.trim() : null;
+  const isSameActiveThread = Boolean(
+    !rawThreadId
+    || (activeChatKey && isSameThreadIdentifier(rawThreadId, activeChatKey))
+    || (activeThreadId && isSameThreadIdentifier(rawThreadId, activeThreadId)),
+  );
+  const canUseContextProject = isSameActiveThread && context?.scope !== "inbox" && context?.scope !== "all";
+  const contextProjectKey = normalizeProjectValue(context?.projectKey);
+  const contextProjectName = normalizeProjectValue(context?.projectName);
+
+  const payloadProjectKey =
+    normalizeProjectValue(subject?.project_key)
+    || normalizeProjectValue(subject?.project)
+    || normalizeProjectValue(approval?.project_key)
+    || normalizeProjectValue(approval?.project)
+    || normalizeProjectValue(question.project_key)
+    || normalizeProjectValue(question.project)
+    || null;
+
+  const payloadProjectName =
+    normalizeProjectValue(subject?.project_name)
+    || normalizeProjectValue(subject?.project_title)
+    || normalizeProjectValue(approval?.project_name)
+    || normalizeProjectValue(approval?.project_title)
+    || normalizeProjectValue(question.project_name)
+    || normalizeProjectValue(question.project_title)
+    || null;
+
+  const metaProjectKey = normalizeProjectValue(threadProjMeta?.projectKey);
+  const metaProjectName = normalizeProjectValue(threadProjMeta?.projectName);
+
+  const resolvedProjectKey =
+    payloadProjectKey
+    || metaProjectKey
+    || (canUseContextProject ? contextProjectKey : null)
+    || null;
+
+  const resolvedProjectName =
+    payloadProjectName
+    || metaProjectName
+    || (canUseContextProject && (!resolvedProjectKey || resolvedProjectKey === contextProjectKey) ? contextProjectName : null)
+    || null;
+
+  const projectDisplayLabel = resolvedProjectName && resolvedProjectName !== resolvedProjectKey
+    ? resolvedProjectName
+    : (formatShortProject(resolvedProjectKey) ?? resolvedProjectName);
+
+  const projectMeta = (resolvedProjectKey || resolvedProjectName) && projectDisplayLabel
+    ? {
+      projectKey: resolvedProjectKey,
+      projectName: resolvedProjectName,
+      displayLabel: projectDisplayLabel,
+    }
+    : null;
+
   const parsedLineage = [];
-  const seenLineageIds = new Set();
+  const seenLineageIdxByKey = new Map();
   rawLineageEntries.forEach((entry, idx) => {
     let rawId = null;
     let explicitTitle = null;
@@ -3876,33 +3971,43 @@ export function resolveApprovalMetadata(question, context = {}) {
         ?.trim() ?? null;
     }
     if (!rawId && !explicitTitle) return;
-    const dedupeKey = rawId || explicitTitle;
-    if (seenLineageIds.has(dedupeKey)) return;
-    seenLineageIds.add(dedupeKey);
+    const dedupeKey = canonicalThreadIdKey(rawId) || explicitTitle;
+    const existingIdx = seenLineageIdxByKey.get(dedupeKey);
 
     const mappedTitle = rawId ? resolveLineageLookupValue(lineageTitlesMap, rawId, idx) : null;
     const safeMappedTitle = mappedTitle && !isOpaqueThreadId(mappedTitle) ? mappedTitle : null;
     const title = explicitTitle ?? safeMappedTitle ?? lookupThreadTitleInMap(rawId, threadTitles, context);
     const mappedLink = rawId ? resolveLineageLookupValue(lineageLinksMap, rawId, idx) : null;
     const safeHref = sanitizeApprovalLinkUrl(explicitHref ?? mappedLink);
-
-    parsedLineage.push({
+    const nextItem = {
       rawId,
       label: title ?? formatFallbackThreadLabel(rawId) ?? "Thread",
       isFallback: !title && Boolean(rawId),
       href: safeHref,
       target: normalizeThreadNavigationTarget(rawId, safeHref),
-    });
+    };
+
+    if (existingIdx !== undefined) {
+      const prev = parsedLineage[existingIdx];
+      const prevHasScope = Boolean(prev?.target?.environmentId);
+      const nextHasScope = Boolean(nextItem?.target?.environmentId);
+      if ((!prevHasScope && nextHasScope) || (prev?.isFallback && !nextItem.isFallback)) {
+        parsedLineage[existingIdx] = nextItem;
+      }
+      return;
+    }
+    seenLineageIdxByKey.set(dedupeKey, parsedLineage.length);
+    parsedLineage.push(nextItem);
   });
 
   // Broker payloads often emit [leaf, ..., root]; flip to Parent -> Child when leaf is first.
-  const orderedLineage = parsedLineage.length > 1 && rawThreadId && parsedLineage[0]?.rawId === rawThreadId
+  const orderedLineage = parsedLineage.length > 1 && rawThreadId && isSameThreadIdentifier(parsedLineage[0]?.rawId, rawThreadId)
     ? [...parsedLineage].reverse()
     : parsedLineage;
 
-  // Omit duplicate leaf entry when the primary Thread row already displays it.
+  // Omit duplicate leaf entry when the primary Thread row already displays it (scoped or unscoped).
   const filteredLineage = rawThreadId
-    ? orderedLineage.filter((item) => item.rawId !== rawThreadId)
+    ? orderedLineage.filter((item) => !isSameThreadIdentifier(item.rawId, rawThreadId))
     : orderedLineage;
 
   const technicalDetails = extractTechnicalApprovalDetails(approval, question);
@@ -3914,7 +4019,7 @@ export function resolveApprovalMetadata(question, context = {}) {
   };
 }
 
-function extractApprovalDetails(approval, askedBy = null) {
+export function extractApprovalDetails(approval, askedBy = null) {
   if (!approval || typeof approval !== "object") return EMPTY_LIST;
   const rows = [];
   const seenPairs = new Set();
@@ -3977,10 +4082,12 @@ function extractApprovalDetails(approval, askedBy = null) {
   }
   if (Array.isArray(approval.controls)) {
     for (const control of approval.controls) {
-      if (control?.type === "memory_slider" && typeof control.requested_bytes === "number") {
-        pushRow("Memory", formatBytes(control.requested_bytes));
-      } else if (control?.type === "cpu_slider" && typeof control.requested_milli === "number") {
-        pushRow("CPU", `${control.requested_milli}m`);
+      if (control?.type === "memory_slider" && control.requested_bytes != null && !seenLabels.has("memory")) {
+        const memLabel = formatBytes(control.requested_bytes);
+        if (memLabel) pushRow("Memory", memLabel);
+      } else if (control?.type === "cpu_slider" && control.requested_milli != null && !seenLabels.has("cpu")) {
+        const cpuLabel = formatCpuLabel(control.requested_milli);
+        if (cpuLabel) pushRow("CPU", cpuLabel);
       }
     }
   }
@@ -4261,9 +4368,25 @@ function createInitialDrafts(question) {
   return hydrated;
 }
 
+export function isSyntheticProjectValue(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return false;
+  if (trimmed === "_questions") return true;
+  const slash = trimmed.lastIndexOf("/");
+  return slash >= 0 && trimmed.slice(slash + 1) === "_questions";
+}
+
+function normalizeProjectValue(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || isSyntheticProjectValue(trimmed)) return null;
+  return trimmed;
+}
+
 function formatShortProject(projectKey) {
-  if (typeof projectKey !== "string" || !projectKey.trim()) return null;
-  const trimmed = projectKey.trim();
+  const trimmed = normalizeProjectValue(projectKey);
+  if (!trimmed) return null;
   const slash = trimmed.lastIndexOf("/");
   return slash >= 0 && slash < trimmed.length - 1 ? trimmed.slice(slash + 1) : trimmed;
 }
@@ -4503,12 +4626,8 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
   const activeThreadTitle = typeof context?.threadTitle === "string" && context.threadTitle.trim() && !isOpaqueThreadId(context.threadTitle)
     ? context.threadTitle.trim()
     : null;
-  const activeProjectKey = typeof context?.projectKey === "string" && context.projectKey.trim()
-    ? context.projectKey.trim()
-    : null;
-  const activeProjectName = typeof context?.projectName === "string" && context.projectName.trim()
-    ? context.projectName.trim()
-    : null;
+  const activeProjectKey = normalizeProjectValue(context?.projectKey);
+  const activeProjectName = normalizeProjectValue(context?.projectName);
   const activeProjectIconUrl = sanitizeProjectIconUrl(context?.projectIconUrl, allowedIconOrigins);
 
   const lookupMapIcon = (key) => {
@@ -4563,13 +4682,13 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
       ?? (isSameChat ? activeThreadTitle : null);
 
     const resolvedProjectKey =
-      (typeof item.projectKey === "string" && item.projectKey.trim() ? item.projectKey.trim() : null)
-      ?? threadProj?.projectKey
+      normalizeProjectValue(item.projectKey)
+      ?? normalizeProjectValue(threadProj?.projectKey)
       ?? (isSameChat ? activeProjectKey : null);
 
     const resolvedProjectName =
-      (typeof item.projectName === "string" && item.projectName.trim() ? item.projectName.trim() : null)
-      ?? threadProj?.projectName
+      normalizeProjectValue(item.projectName)
+      ?? normalizeProjectValue(threadProj?.projectName)
       ?? (isSameChat ? activeProjectName : null);
 
     const resolvedProjectIconUrl =

@@ -51,6 +51,7 @@ import {
   clearSharedMomentoApiClients,
   collectMarkdownImageUrls,
   doesTaskMatchThread,
+  extractApprovalDetails,
   extractOptionPreview,
   formatActionBadge,
   formatDurationInput,
@@ -59,6 +60,7 @@ import {
   formatExpiryCountdown,
   formatFallbackThreadLabel,
   formatGrantScope,
+  isSyntheticProjectValue,
   nearestStopIndex,
   parseCustomDurationInput,
   renderQuestionMarkdown,
@@ -3059,7 +3061,7 @@ test("mo-h1d9zw R2: pod_raise resource approval visibly displays Memory and CPU 
     ["Pod", "t3-agent-1"],
     ["Namespace", "agents"],
     ["Memory", "16 GiB"],
-    ["CPU", "4000m"],
+    ["CPU", "4 CPU"],
   ]);
   localHost.cleanup();
 });
@@ -3127,8 +3129,7 @@ test("mo-h1d9zw R3: pod_exec preserves differing target.pod as Target pod and al
     ["Target pod", "postgres-primary-0"],
     ["Target namespace", "databases"],
     ["Memory", "8 GiB"],
-    ["Memory", "64 GiB"],
-    ["CPU", "8000m"],
+    ["CPU", "8 CPU"],
   ]);
   localHost.cleanup();
 });
@@ -14353,4 +14354,166 @@ test("mo-xhe8u7: resolveApprovalMetadata honors payload metadata and drops unsaf
   assert.equal(meta.lineage[0].href, null, "data: lineage link rejected");
   assert.equal(meta.lineage[1].label, "Worker Task");
   assert.equal(meta.lineage[1].href, "t3-thread://hq0/child-2");
+});
+
+test("mo-xhe8u7 R1: ID-only navigation targets omit invalid chatKey and resolve via executeOpenThreadRequest", async () => {
+  const { executeOpenThreadRequest } = await import("../src/t3-composer-bridge.mjs");
+  const bareId = "mcp:launch:abcdef0123456789abcdef0123456789";
+  const scopedId = "hq0:mcp:launch:11111111222222223333333344444444";
+  const meta = resolveApprovalMetadata({
+    id: "q-id-only-nav",
+    approval: {
+      subject: {
+        thread: bareId,
+        lineage_entries: [{ id: scopedId, title: "Parent" }],
+      },
+    },
+  });
+
+  assert.equal(meta.thread?.target?.chatKey, undefined, "bare ID must not be placed in chatKey");
+  assert.equal(meta.thread?.target?.threadId, bareId);
+  assert.equal(meta.lineage[0]?.target?.chatKey, scopedId);
+  assert.equal(meta.lineage[0]?.target?.environmentId, "hq0");
+
+  const opened = [];
+  const resBare = await executeOpenThreadRequest(
+    meta.thread.target,
+    (payload) => opened.push(payload),
+    { resolveThreadId: (id) => (id === bareId ? `hq1:${id}` : null) },
+  );
+  assert.equal(resBare.ok, true);
+  assert.deepEqual(opened[0], { environmentId: "hq1", threadId: bareId });
+
+  const resScoped = await executeOpenThreadRequest(
+    meta.lineage[0].target,
+    (payload) => opened.push(payload),
+  );
+  assert.equal(resScoped.ok, true);
+  assert.deepEqual(opened[1], {
+    environmentId: "hq0",
+    threadId: "mcp:launch:11111111222222223333333344444444",
+  });
+});
+
+test("mo-xhe8u7 R1: cross-project approval with missing metadata never falls back to active project", () => {
+  const meta = resolveApprovalMetadata(
+    {
+      id: "q-other-proj",
+      approval: {
+        subject: {
+          thread: "hq1:mcp:launch:deadbeef0123456789abcdef01234567",
+        },
+      },
+    },
+    {
+      chatKey: "hq0:active-thread",
+      threadId: "active-thread",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      projectName: "T3 Infinity",
+    },
+  );
+  assert.equal(meta.project, null);
+});
+
+test("mo-xhe8u7 P0: synthetic _questions project is never rendered and resolves real project from metadata", () => {
+  assert.equal(isSyntheticProjectValue("_questions"), true);
+  assert.equal(isSyntheticProjectValue(" _QUESTIONS "), true);
+  assert.equal(isSyntheticProjectValue("org/_questions"), true);
+  assert.equal(isSyntheticProjectValue("Clickway"), false);
+
+  const threadProjectMeta = new Map([
+    ["hq0:clickway-orch", { projectKey: "DynacomSolutions/Clickway", projectName: "Clickway" }],
+  ]);
+
+  const metaWithReal = resolveApprovalMetadata(
+    {
+      id: "q-clickway",
+      project: "_questions",
+      project_name: " _QUESTIONS ",
+      approval: {
+        subject: {
+          project: "_questions",
+          thread: "hq0:clickway-child",
+          lineage_entries: ["hq0:clickway-orch"],
+        },
+      },
+    },
+    {
+      chatKey: "hq0:other",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      projectName: "T3 Infinity",
+      threadProjectMeta,
+    },
+  );
+  assert.equal(metaWithReal.project?.displayLabel, "Clickway");
+
+  const metaNoReal = resolveApprovalMetadata(
+    {
+      id: "q-synth-only",
+      project: "_questions",
+      project_name: "_questions",
+      approval: { subject: { thread: "hq0:unknown-thread" } },
+    },
+    {
+      chatKey: "hq0:active",
+      projectKey: "_questions",
+      projectName: "_questions",
+    },
+  );
+  assert.equal(metaNoReal.project, null);
+});
+
+test("mo-xhe8u7 R1: extractApprovalDetails deduplicates slider Memory/CPU rows and formats 4000m as 4 CPU", () => {
+  const pairedAndSliders = extractApprovalDetails({
+    target: {
+      current_memory_bytes: 2 * 1024 ** 3,
+      requested_memory_bytes: 4 * 1024 ** 3,
+      current_cpu_milli: 2000,
+      requested_cpu_milli: 4000,
+    },
+    controls: [
+      { type: "memory_slider", requested_bytes: 4 * 1024 ** 3 },
+      { type: "cpu_slider", requested_milli: 4000 },
+    ],
+  });
+  const memRows = pairedAndSliders.filter((r) => r.label === "Memory");
+  const cpuRows = pairedAndSliders.filter((r) => r.label === "CPU");
+  assert.equal(memRows.length, 1);
+  assert.equal(memRows[0].value, "2 GiB -> 4 GiB");
+  assert.equal(cpuRows.length, 1);
+  assert.equal(cpuRows[0].value, "2 CPU -> 4 CPU");
+
+  const slidersOnly = extractApprovalDetails({
+    controls: [
+      { type: "memory_slider", requested_bytes: 8 * 1024 ** 3 },
+      { type: "cpu_slider", requested_milli: 4000 },
+    ],
+  });
+  assert.deepEqual(slidersOnly, [
+    { label: "Memory", value: "8 GiB" },
+    { label: "CPU", value: "4 CPU" },
+  ]);
+});
+
+test("mo-xhe8u7 R1: lineage_entries raw IDs appear in Technical details and scoped/unscoped leaf IDs dedupe", () => {
+  const meta = resolveApprovalMetadata({
+    id: "q-lineage-dedupe",
+    approval: {
+      subject: {
+        thread: "hq0:mcp:launch:11111111222222223333333344444444",
+        lineage_entries: [
+          { id: "mcp:launch:11111111222222223333333344444444", title: "Leaf Worker" },
+          { id: "hq0:mcp:launch:99999999888888887777777766666666", title: "Root Coord" },
+        ],
+      },
+    },
+  });
+
+  assert.equal(meta.lineage.length, 1);
+  assert.equal(meta.lineage[0].label, "Root Coord");
+
+  const lineageTech = meta.technicalDetails.find((r) => r.label === "Lineage");
+  assert.ok(lineageTech, "Technical details must include Lineage from lineage_entries");
+  assert.match(lineageTech.value, /mcp:launch:11111111222222223333333344444444/);
+  assert.match(lineageTech.value, /hq0:mcp:launch:99999999888888887777777766666666/);
 });

@@ -5,11 +5,13 @@ import {
   RightPanelSurfaceFrame,
   WIDGET_PROTOCOL,
   buildRightPanelContextMessage,
+  buildRightPanelThreadTitlesMap,
   createRightPanelSurfaceIcon,
   extractRightPanelsFromPayload,
   filterRightPanelsByScope,
   getRightPanelIconComponent,
   handleRightPanelMessage,
+  isTrustedMomentoRightPanel,
   loadRightPanelsFromGlobals,
   mergeRightPanelLists,
   resolveRightPanelIconUrl,
@@ -2361,5 +2363,83 @@ test("mo-xhe8u7: buildRightPanelContextMessage forwards sanitized threadTitles a
   assert.deepEqual(msg.threadTitles, {
     "t-1": "Approval card labels",
     "hq0:t-2": "Parent Orchestrator",
+  });
+});
+
+test("mo-xhe8u7 R1: isTrustedMomentoRightPanel allows Momento origin and denies external/direct panels", () => {
+  assert.equal(
+    isTrustedMomentoRightPanel({
+      id: "momento",
+      url: "https://momento.dynacom.dev/embed/tasks",
+    }),
+    true,
+  );
+  assert.equal(
+    isTrustedMomentoRightPanel({
+      id: "momento",
+      url: "https://momento.dynacom.dev/embed/tasks",
+      navigationMode: "direct",
+    }),
+    false,
+    "direct-mode panels must not receive threadTitles",
+  );
+  assert.equal(
+    isTrustedMomentoRightPanel({
+      id: "momento",
+      url: "https://evil.example/embed",
+    }),
+    false,
+    "spoofed panel id on external origin must not receive threadTitles",
+  );
+  assert.equal(
+    isTrustedMomentoRightPanel({
+      id: "grafana",
+      url: "https://grafana.dynacom.dev/d/1",
+    }),
+    false,
+  );
+  assert.equal(
+    isTrustedMomentoRightPanel(
+      { id: "momento-dev", url: "https://momento-staging.local/embed" },
+      { windowImpl: { __T3_INFINITY_CONFIG__: { momentoUrl: "https://momento-staging.local" } } },
+    ),
+    true,
+  );
+});
+
+test("mo-xhe8u7 R1: scoped/opaque thread IDs as titles never survive under bare or scoped keys", () => {
+  const mapped = buildRightPanelThreadTitlesMap([
+    {
+      id: "mcp:launch:11111111222222223333333344444444",
+      environmentId: "hq0",
+      title: "hq0:mcp:launch:11111111222222223333333344444444",
+    },
+    {
+      id: "thread:delegated-task:abc123",
+      environmentId: "hq1",
+      title: "hq1:thread:delegated-task:abc123",
+    },
+    {
+      id: "t-real",
+      environmentId: "hq0",
+      title: "Clickway Orchestrator",
+    },
+  ]);
+  assert.deepEqual(mapped, {
+    "hq0:t-real": "Clickway Orchestrator",
+    "t-real": "Clickway Orchestrator",
+  });
+
+  const msg = buildRightPanelContextMessage({
+    widgetId: "momento",
+    threadTitles: {
+      "mcp:launch:11111111222222223333333344444444": "hq0:mcp:launch:11111111222222223333333344444444",
+      "hq0:t-opaque": "hq0:mcp:launch:abcdef0123456789abcdef0123456789",
+      "t-custom": "hq0:t-custom",
+      "t-ok": "Real Title",
+    },
+  });
+  assert.deepEqual(msg.threadTitles, {
+    "t-ok": "Real Title",
   });
 });
