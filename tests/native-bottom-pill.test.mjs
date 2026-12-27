@@ -21,6 +21,7 @@ import {
   isAllowedAttachmentMimeType,
   isApprovalQuestion,
   isMomentoAttachmentUrl,
+  buildFeedItems,
   isMomentoBottomPillWidget,
   parseSseChunk,
   partitionScopedIssues,
@@ -28,6 +29,7 @@ import {
   resolveApprovalOptions,
   sanitizeAspectRatio,
   sanitizeMediaUrl,
+  scopeItemsToThreadTree,
   subscribeHostQuestionSync,
   validateMomentoOrigin,
   validateQuestionDrafts,
@@ -9104,4 +9106,134 @@ test("mo-eij00q R2: resolveActivityIconKind classifies exec_command, web_search,
     assert.equal(ico.props["data-t3-activity-icon"], expectedKind, `${toolName} must render ${expectedKind} icon`);
     host.cleanup();
   }
+});
+
+test("mo-eij00q R3: buildFeedItems preserves environmentId, doesTaskMatchThread rejects conflicting envs, scopeItemsToThreadTree isolates envs, and delegated thread IDs match", () => {
+  // 1. buildFeedItems preserves environment metadata from lease/worker/issue
+  const merged = buildFeedItems(
+    [
+      {
+        issue_id: "mo-env-1",
+        title: "HQ0 task",
+        status: "in_progress",
+        lease: {
+          principal: "worker-hq0",
+          environment_id: "hq0",
+          agent_session_id: "t-shared",
+          t3_thread_link: "t3-thread://v2/hq0/t-shared",
+        },
+      },
+    ],
+    [],
+    [
+      {
+        agent_session_id: "t-shared-worker",
+        principal: "worker-hq0-only",
+        environment_id: "hq0",
+        t3_thread_link: "t3-thread://v2/hq0/t-shared-worker",
+      },
+    ],
+    "ThomasMcFarlane/t3-infinity",
+  );
+  assert.equal(merged[0].environmentId, "hq0");
+  assert.equal(merged[0].environment_id, "hq0");
+  assert.equal(merged[1].environmentId, "hq0");
+
+  // 2. Conflicting identifiers on the same task are rejected
+  assert.equal(
+    doesTaskMatchThread(
+      {
+        id: "mo-conflict",
+        environmentId: "hq1",
+        chat_key: "hq1:t-shared",
+        leaseThreadLink: "t3-thread://v2/hq0/t-shared",
+      },
+      { environmentId: "hq1", threadId: "t-shared", chatKey: "hq1:t-shared" },
+    ),
+    false,
+    "task with conflicting environment identifiers must be rejected",
+  );
+  assert.equal(
+    doesTaskMatchThread(
+      merged[0],
+      { environmentId: "hq1", threadId: "t-shared", chatKey: "hq1:t-shared" },
+    ),
+    false,
+    "hq0 merged item must never match hq1 context with same bare threadId",
+  );
+
+  // 3. scopeItemsToThreadTree rejects foreign-environment canonical links with same bare threadId
+  const scopedHq1 = scopeItemsToThreadTree(
+    [
+      {
+        id: "mo-hq0-task",
+        title: "Foreign HQ0 task",
+        status: "in_progress",
+        leaseThreadLink: "t3-thread://v2/hq0/t-shared",
+        agentSessionId: "t-shared",
+      },
+      {
+        id: "mo-hq1-task",
+        title: "Local HQ1 task",
+        status: "in_progress",
+        leaseThreadLink: "t3-thread://v2/hq1/t-shared",
+        agentSessionId: "t-shared",
+      },
+    ],
+    { environmentId: "hq1", threadId: "t-shared", chatKey: "hq1:t-shared" },
+  );
+  assert.deepEqual(
+    scopedHq1.items.map((i) => i.id),
+    ["mo-hq1-task"],
+    "scopeItemsToThreadTree must admit only same-environment items",
+  );
+
+  // 4. Delegated thread IDs (`thread:delegated-task:...`) are NOT misparsed as env="thread"
+  const delegatedTid = "thread:delegated-task:command%3Amcp%3A123%3Adelegate-task%3Aabc";
+  assert.equal(
+    doesTaskMatchThread(
+      {
+        id: "mo-delegated",
+        agentSessionId: delegatedTid,
+        leaseThreadLink: `t3-thread://v2/hq0/${encodeURIComponent(delegatedTid)}`,
+      },
+      {
+        environmentId: "hq0",
+        threadId: delegatedTid,
+        chatKey: `hq0:${delegatedTid}`,
+      },
+    ),
+    true,
+    "delegated thread IDs must match their local environment without misparsing 'thread:' as envId",
+  );
+  assert.equal(
+    doesTaskMatchThread(
+      {
+        id: "mo-delegated-bare",
+        agentSessionId: delegatedTid,
+      },
+      {
+        environmentId: "hq0",
+        threadId: delegatedTid,
+        chatKey: `hq0:${delegatedTid}`,
+      },
+    ),
+    true,
+    "bare delegated thread ID without env must match local thread context",
+  );
+  assert.equal(
+    doesTaskMatchThread(
+      {
+        id: "mo-delegated-foreign",
+        leaseThreadLink: `t3-thread://v2/hq1/${encodeURIComponent(delegatedTid)}`,
+      },
+      {
+        environmentId: "hq0",
+        threadId: delegatedTid,
+        chatKey: `hq0:${delegatedTid}`,
+      },
+    ),
+    false,
+    "foreign-env delegated thread link must still be rejected",
+  );
 });

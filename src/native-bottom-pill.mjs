@@ -2544,6 +2544,8 @@ function stopEvent(event) {
 /**
  * Pure helper to compute the next default tab when expanding or when counts change.
  */
+const OPAQUE_THREAD_ID_PREFIX_RE = /^(mcp|thread|node|subagent|session|t3):/i;
+
 function parseScopedThreadIdentifier(raw) {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -2551,6 +2553,24 @@ function parseScopedThreadIdentifier(raw) {
 
   // Canonical t3-thread:// link (e.g. t3-thread://v2/<envId>/<threadId> or t3-thread://<threadId>)
   if (/^t3-thread:/i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const segments = parsed.pathname.split("/").filter(Boolean).map((s) => decodeURIComponent(s));
+      const parts = [parsed.hostname, ...segments].filter(Boolean);
+      const startIdx = parts[0] === "v2" ? 1 : 0;
+      const rest = parts.slice(startIdx);
+      if (rest.length >= 2) {
+        const envId = rest[0].trim() || null;
+        const threadId = rest.slice(1).join("/").trim();
+        return threadId ? { envId, threadId } : null;
+      }
+      if (rest.length === 1) {
+        const only = rest[0].trim();
+        return only ? { envId: null, threadId: only } : null;
+      }
+    } catch {
+      // fall through
+    }
     const extracted = extractThreadIdFromLink(trimmed);
     if (!extracted) return null;
     return parseScopedThreadIdentifier(extracted);
@@ -2561,7 +2581,7 @@ function parseScopedThreadIdentifier(raw) {
     try {
       const parsed = new URL(trimmed);
       const segments = parsed.pathname.split("/").filter(Boolean).map((s) => decodeURIComponent(s));
-      const threadsIdx = segments.indexOf("threads");
+      const threadsIdx = segments.findIndex((seg) => seg === "threads" || seg === "thread" || seg === "t");
       if (threadsIdx >= 0 && threadsIdx + 1 < segments.length) {
         const tid = segments[threadsIdx + 1].trim();
         const maybeEnv = threadsIdx > 0 ? segments[threadsIdx - 1].trim() : "";
@@ -2576,8 +2596,8 @@ function parseScopedThreadIdentifier(raw) {
     return null;
   }
 
-  // Known host prefixes like "mcp:launch:<id>" are opaque thread IDs, not env:thread pairs.
-  if (trimmed.startsWith("mcp:")) {
+  // Known host prefixes like "mcp:launch:<id>" or "thread:delegated-task:<id>" are opaque thread IDs, not env:thread pairs.
+  if (OPAQUE_THREAD_ID_PREFIX_RE.test(trimmed)) {
     return { envId: null, threadId: trimmed };
   }
 
@@ -2598,7 +2618,7 @@ function parseScopedThreadIdentifier(raw) {
  * Check whether an active Momento task directly belongs to the current thread.
  * Used to ensure the bottom pill spinner only spins when THIS thread is active.
  * Enforces environment scoping: if both current context and task carry an
- * environmentId, they must match (cross-environment same-bare-ID tasks never match).
+ * environmentId, they must match (cross-environment or conflicting-env tasks never match).
  */
 export function doesTaskMatchThread(task, { threadId = null, chatKey = null, environmentId = null } = {}) {
   if (!task || typeof task !== "object") return false;
@@ -2617,14 +2637,19 @@ export function doesTaskMatchThread(task, { threadId = null, chatKey = null, env
 
   if (ctxBareIds.size === 0) return false;
 
-  const taskExplicitEnv = [
+  const taskDeclaredEnvs = new Set();
+  for (const v of [
     task.environment_id,
     task.environmentId,
     task.host_context?.environment_id,
     task.host_context?.environmentId,
     task.lease?.environment_id,
     task.lease?.environmentId,
-  ].find((v) => typeof v === "string" && v.trim())?.trim() ?? null;
+  ]) {
+    if (typeof v === "string" && v.trim()) {
+      taskDeclaredEnvs.add(v.trim());
+    }
+  }
 
   const rawFields = [
     extractHostChatKey(task),
@@ -2645,20 +2670,25 @@ export function doesTaskMatchThread(task, { threadId = null, chatKey = null, env
     task.lease?.agent_session_id,
   ];
 
-  // Collect all parsed identifiers from the task so we also know if ANY field
-  // establishes a conflicting environmentId for this task.
+  // Collect all parsed identifiers and all declared environments across fields.
   const parsedCandidates = [];
-  let taskResolvedEnv = taskExplicitEnv;
   for (const raw of rawFields) {
     const parsed = parseScopedThreadIdentifier(raw);
     if (!parsed) continue;
     parsedCandidates.push(parsed);
-    if (!taskResolvedEnv && parsed.envId) {
-      taskResolvedEnv = parsed.envId;
+    if (parsed.envId) {
+      taskDeclaredEnvs.add(parsed.envId);
     }
   }
 
   if (parsedCandidates.length === 0) return false;
+
+  // Reject tasks with conflicting environment identifiers across their own fields.
+  if (taskDeclaredEnvs.size > 1) {
+    return false;
+  }
+
+  const taskResolvedEnv = taskDeclaredEnvs.size === 1 ? [...taskDeclaredEnvs][0] : null;
 
   // Cross-environment rejection: if both current context and the task declare
   // an environmentId, they MUST match.

@@ -356,6 +356,68 @@ export function extractThreadIdFromLink(threadLink) {
   return null;
 }
 
+const OPAQUE_THREAD_ID_PREFIX_RE = /^(mcp|thread|node|subagent|session|t3):/i;
+
+export function parseScopedThreadId(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (/^t3-thread:/i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const segments = parsed.pathname.split("/").filter(Boolean).map((s) => decodeURIComponent(s));
+      const parts = [parsed.hostname, ...segments].filter(Boolean);
+      const startIdx = parts[0] === "v2" ? 1 : 0;
+      const rest = parts.slice(startIdx);
+      if (rest.length >= 2) {
+        const envId = rest[0].trim() || null;
+        const threadId = rest.slice(1).join("/").trim();
+        return threadId ? { envId, threadId } : null;
+      }
+      if (rest.length === 1) {
+        const only = rest[0].trim();
+        return only ? { envId: null, threadId: only } : null;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const segments = parsed.pathname.split("/").filter(Boolean).map((s) => decodeURIComponent(s));
+      const threadsIdx = segments.findIndex((seg) => seg === "threads" || seg === "thread" || seg === "t");
+      if (threadsIdx >= 0 && threadsIdx + 1 < segments.length) {
+        const tid = segments[threadsIdx + 1].trim();
+        const maybeEnv = threadsIdx > 0 ? segments[threadsIdx - 1].trim() : "";
+        const envId = (maybeEnv && maybeEnv !== "v2" && maybeEnv !== "app") ? maybeEnv : null;
+        return tid ? { envId, threadId: tid } : null;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  if (OPAQUE_THREAD_ID_PREFIX_RE.test(trimmed)) {
+    return { envId: null, threadId: trimmed };
+  }
+
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
+    const envId = trimmed.slice(0, colonIdx).trim();
+    const threadId = trimmed.slice(colonIdx + 1).trim();
+    if (envId && threadId) {
+      return { envId, threadId };
+    }
+  }
+
+  return { envId: null, threadId: trimmed };
+}
+
 /**
  * Collect all canonical thread identifiers for the active thread context so
  * `env:tid` and bare `tid` match cleanly.
@@ -376,7 +438,7 @@ export function collectThreadIdentifiers({ threadId = null, chatKey = null, envi
   if (cleanEnv && cleanThread) {
     add(`${cleanEnv}:${cleanThread}`);
   }
-  if (cleanChat) {
+  if (cleanChat && !OPAQUE_THREAD_ID_PREFIX_RE.test(cleanChat)) {
     const colonIdx = cleanChat.indexOf(":");
     if (colonIdx > 0 && colonIdx < cleanChat.length - 1) {
       const bare = cleanChat.slice(colonIdx + 1).trim();
@@ -1148,12 +1210,40 @@ export function buildFeedItems(orchestratorIssues = [], fullIssues = undefined, 
   const seen = new Set();
   const items = [];
 
+  const pickEnvId = (...sources) => {
+    for (const src of sources) {
+      if (!src || typeof src !== "object") continue;
+      for (const candidate of [
+        src.environment_id,
+        src.environmentId,
+        src.host_context?.environment_id,
+        src.host_context?.environmentId,
+      ]) {
+        if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+      }
+    }
+    return null;
+  };
+  const pickScopedField = (fieldNames, ...sources) => {
+    for (const src of sources) {
+      if (!src || typeof src !== "object") continue;
+      for (const name of fieldNames) {
+        const val = src[name] ?? src.host_context?.[name];
+        if (typeof val === "string" && val.trim()) return val.trim();
+      }
+    }
+    return null;
+  };
+
   for (const item of Array.isArray(orchestratorIssues) ? orchestratorIssues : []) {
     if (!item?.issue_id) continue;
     const full = byId.get(item.issue_id);
     const worker = workerByIssueId.get(item.issue_id);
     seen.add(item.issue_id);
     const workerActive = Boolean(worker && !worker.staleness?.is_stale);
+    const environmentId = pickEnvId(item.lease, worker, item, full);
+    const chatKey = pickScopedField(["chat_key", "chatKey"], item.lease, worker, item, full);
+    const threadKey = pickScopedField(["thread_key", "threadKey"], item.lease, worker, item, full);
     items.push({
       id: item.issue_id,
       ref: item.ref ?? full?.ref ?? item.issue_id,
@@ -1173,6 +1263,10 @@ export function buildFeedItems(orchestratorIssues = [], fullIssues = undefined, 
       leasePrincipal: item.lease?.principal ?? worker?.principal ?? null,
       leaseThreadLink: item.lease?.t3_thread_link ?? worker?.t3_thread_link ?? null,
       leaseId: item.lease?.lease_id ?? null,
+      environmentId,
+      environment_id: environmentId,
+      ...(chatKey ? { chatKey, chat_key: chatKey } : {}),
+      ...(threadKey ? { threadKey, thread_key: threadKey } : {}),
       progress: item.progress ?? worker?.progress ?? null,
       project: full?.project ?? project ?? null,
       project_key: full?.project ?? project ?? null,
@@ -1193,6 +1287,9 @@ export function buildFeedItems(orchestratorIssues = [], fullIssues = undefined, 
     seen.add(full.id);
     const worker = workerByIssueId.get(full.id);
     const workerActive = Boolean(worker && !worker.staleness?.is_stale);
+    const environmentId = pickEnvId(worker, full);
+    const chatKey = pickScopedField(["chat_key", "chatKey"], worker, full);
+    const threadKey = pickScopedField(["thread_key", "threadKey"], worker, full);
     items.push({
       id: full.id,
       ref: full.ref ?? full.id,
@@ -1212,6 +1309,10 @@ export function buildFeedItems(orchestratorIssues = [], fullIssues = undefined, 
       leasePrincipal: worker?.principal ?? null,
       leaseThreadLink: worker?.t3_thread_link ?? null,
       leaseId: null,
+      environmentId,
+      environment_id: environmentId,
+      ...(chatKey ? { chatKey, chat_key: chatKey } : {}),
+      ...(threadKey ? { threadKey, thread_key: threadKey } : {}),
       progress: full.progress ?? worker?.progress ?? null,
       project: full.project || project || null,
       project_key: full.project || project || null,
@@ -1242,6 +1343,9 @@ export function buildFeedItems(orchestratorIssues = [], fullIssues = undefined, 
       ?? sanitizeAgentLabel(worker.principal)
       ?? cleanSessionRef
       ?? (!workerId.startsWith("worker-") && !isOpaqueThreadId(workerId) ? workerId : "");
+    const environmentId = pickEnvId(worker);
+    const chatKey = pickScopedField(["chat_key", "chatKey"], worker);
+    const threadKey = pickScopedField(["thread_key", "threadKey"], worker);
     items.push({
       id: workerId,
       ref: cleanWorkerRef,
@@ -1265,6 +1369,10 @@ export function buildFeedItems(orchestratorIssues = [], fullIssues = undefined, 
       leasePrincipal: worker.principal ?? null,
       leaseThreadLink: worker.t3_thread_link ?? null,
       leaseId: null,
+      environmentId,
+      environment_id: environmentId,
+      ...(chatKey ? { chatKey, chat_key: chatKey } : {}),
+      ...(threadKey ? { threadKey, thread_key: threadKey } : {}),
       progress: worker.progress ?? null,
       project: project ?? null,
       project_key: project ?? null,
@@ -1372,15 +1480,47 @@ export function scopeItemsToThreadTree(items = [], { threadId = null, chatKey = 
     return true;
   };
 
+  const cleanEnv = typeof environmentId === "string" && environmentId.trim() ? environmentId.trim() : null;
+  const parsedCtxChat = parseScopedThreadId(chatKey);
+  const parsedCtxThread = parseScopedThreadId(threadId);
+  const ctxEnv = cleanEnv ?? parsedCtxChat?.envId ?? parsedCtxThread?.envId ?? null;
+
   for (const item of items) {
     if (!item?.id) continue;
-    const linkThreadId = extractCanonicalThreadIdFromLink(item.leaseThreadLink);
+    const parsedLink = parseScopedThreadId(item.leaseThreadLink);
+    const parsedSession = parseScopedThreadId(item.agentSessionId);
+    const parsedChat = parseScopedThreadId(item.chatKey ?? item.chat_key);
+    const parsedThreadKey = parseScopedThreadId(item.threadKey ?? item.thread_key);
+    const itemEnvs = new Set();
+    for (const envVal of [
+      item.environmentId,
+      item.environment_id,
+      item.host_context?.environment_id,
+      item.host_context?.environmentId,
+      parsedLink?.envId,
+      parsedSession?.envId,
+      parsedChat?.envId,
+      parsedThreadKey?.envId,
+    ]) {
+      if (typeof envVal === "string" && envVal.trim()) {
+        itemEnvs.add(envVal.trim());
+      }
+    }
+    // Reject items with conflicting environment identifiers or a foreign environment.
+    if (itemEnvs.size > 1) continue;
+    if (ctxEnv && itemEnvs.size === 1 && !itemEnvs.has(ctxEnv)) continue;
+
+    const linkThreadId = parsedLink?.threadId ?? extractCanonicalThreadIdFromLink(item.leaseThreadLink);
     const safeLink = safeThreadUrl(item.leaseThreadLink);
-    const sessionId = typeof item.agentSessionId === "string" ? item.agentSessionId.trim() : null;
+    const sessionId = parsedSession?.threadId ?? (typeof item.agentSessionId === "string" ? item.agentSessionId.trim() : null);
+    const itemChatThread = parsedChat?.threadId ?? null;
+    const itemThreadKeyThread = parsedThreadKey?.threadId ?? null;
     const directMatch =
       (linkThreadId !== null && seedThreads.has(linkThreadId))
       || (safeLink !== null && seedThreads.has(safeLink))
-      || (sessionId !== null && seedThreads.has(sessionId));
+      || (sessionId !== null && seedThreads.has(sessionId))
+      || (itemChatThread !== null && seedThreads.has(itemChatThread))
+      || (itemThreadKeyThread !== null && seedThreads.has(itemThreadKeyThread));
     if (directMatch) {
       addItem(item);
     }
