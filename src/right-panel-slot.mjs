@@ -1019,6 +1019,7 @@ export function RightPanelSurfaceFrame({
     ? React.useState(0)
     : [0, () => {}];
   const directLoadCountRef = React.useRef(0);
+  const directInPlaceReloadRef = React.useRef(false);
   const directReloadArmCleanupRef = React.useRef(null);
   const [directInFrameNavigated, setDirectInFrameNavigated] = typeof React.useState === "function"
     ? React.useState(false)
@@ -1195,23 +1196,38 @@ export function RightPanelSurfaceFrame({
   }, [voiceDockStore]);
 
   React.useEffect(() => () => {
+    directInPlaceReloadRef.current = false;
     if (typeof directReloadArmCleanupRef.current === "function") {
       directReloadArmCleanupRef.current();
       directReloadArmCleanupRef.current = null;
     }
   }, [isDirectMode, currentFrameKey]);
 
+  const reloadDirectFrameImpl = () => {
+    const win = iframeRef.current?.contentWindow ?? null;
+    if (win) {
+      try {
+        const loc = win.location;
+        if (typeof loc?.reload === "function") {
+          directInPlaceReloadRef.current = true;
+          loc.reload();
+          return;
+        }
+      } catch {
+        // Cross-origin SecurityError: browsers forbid reloading or reading a
+        // cross-origin iframe's location directly, so remounting effectiveUrl
+        // (resolvedPanel.url, never baseUrl) is the only supported fallback.
+        directInPlaceReloadRef.current = false;
+      }
+    }
+    directInPlaceReloadRef.current = false;
+    directLoadCountRef.current = 0;
+    setDirectInFrameNavigated(false);
+    setDirectNavCount((c) => c + 1);
+  };
   const reloadDirectFrame = typeof React.useCallback === "function"
-    ? React.useCallback(() => {
-      directLoadCountRef.current = 0;
-      setDirectInFrameNavigated(false);
-      setDirectNavCount((c) => c + 1);
-    }, [])
-    : () => {
-      directLoadCountRef.current = 0;
-      setDirectInFrameNavigated(false);
-      setDirectNavCount((c) => c + 1);
-    };
+    ? React.useCallback(reloadDirectFrameImpl, [])
+    : reloadDirectFrameImpl;
 
   const armDirectReturnReload = typeof React.useCallback === "function"
     ? React.useCallback(() => {
@@ -1224,7 +1240,6 @@ export function RightPanelSurfaceFrame({
         return;
       }
       const doc = globalThis.document ?? null;
-      const armedAt = Date.now();
       let leftTab = false;
       let fired = false;
 
@@ -1240,13 +1255,21 @@ export function RightPanelSurfaceFrame({
       };
 
       const onBlur = () => {
+        if (doc) {
+          // Moving focus into the iframe or staying focused inside the top-level
+          // document is not a genuine departure from T3.
+          if (iframeRef.current && doc.activeElement === iframeRef.current) {
+            return;
+          }
+          if (typeof doc.hasFocus === "function" && doc.hasFocus()) {
+            return;
+          }
+        }
         leftTab = true;
       };
 
       const triggerOnce = () => {
-        if (fired) return;
-        const elapsed = Date.now() - armedAt;
-        if (!leftTab && elapsed < 400) return;
+        if (fired || !leftTab) return;
         fired = true;
         disarm();
         reloadDirectFrame();
@@ -1304,6 +1327,10 @@ export function RightPanelSurfaceFrame({
     onLoad: () => {
       frameLoadedRef.current = true;
       if (isDirectMode) {
+        if (directInPlaceReloadRef.current) {
+          directInPlaceReloadRef.current = false;
+          return;
+        }
         directLoadCountRef.current += 1;
         if (directLoadCountRef.current > 1) {
           setDirectInFrameNavigated(true);

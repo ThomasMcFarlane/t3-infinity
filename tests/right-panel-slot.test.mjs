@@ -2078,6 +2078,11 @@ test("mo-o34vkp: direct-mode sandbox escapes popups, Reload preserves deep link,
   };
   const fakeDocument = {
     visibilityState: "visible",
+    activeElement: null,
+    _hasFocus: true,
+    hasFocus() {
+      return this._hasFocus;
+    },
     addEventListener(type, fn) {
       if (!docListeners.has(type)) docListeners.set(type, new Set());
       docListeners.get(type).add(fn);
@@ -2170,9 +2175,45 @@ test("mo-o34vkp: direct-mode sandbox escapes popups, Reload preserves deep link,
     assert.equal(openLink.props.title, "Open in new tab (or sign in, then return to reload)");
     assert.equal(openLink.props["aria-label"], "Open in new tab (or sign in, then return to reload)");
 
-    // Reload preserves deep-linked URL while bumping iframe key
-    const keyBeforeReload = iframe1.props.key;
-    reloadBtn.props.onClick();
+    // Same-origin Reload calls contentWindow.location.reload() in place without remounting
+    let sameOriginReloadCalls = 0;
+    const sameOriginIframeEl = {
+      contentWindow: {
+        location: {
+          reload() {
+            sameOriginReloadCalls += 1;
+          },
+        },
+      },
+    };
+    iframe1.props.ref(sameOriginIframeEl);
+    iframe1.props.onLoad();
+    iframe1.props.onLoad(); // simulate in-frame navigation
+    const treeInFrameNav = render();
+    const keyBeforeSameOriginReload = treeInFrameNav.props.children[1].props.key;
+    assert.equal(treeInFrameNav.props.children[0].props.children[1].props.children, "Opened: /reports/auth-audit/");
+    treeInFrameNav.props.children[0].props.children[2].props.onClick();
+    assert.equal(sameOriginReloadCalls, 1);
+    const treeAfterSameOriginReload = render();
+    assert.equal(treeAfterSameOriginReload.props.children[1].props.key, keyBeforeSameOriginReload);
+    assert.equal(treeAfterSameOriginReload.props.children[1].props.src, "https://artifacts.example.com/reports/auth-audit/");
+    // In-place reload onLoad must not flip directInFrameNavigated spuriously or reset it
+    treeAfterSameOriginReload.props.children[1].props.onLoad();
+    assert.equal(render().props.children[0].props.children[1].props.children, "Opened: /reports/auth-audit/");
+
+    // Cross-origin Reload (SecurityError) falls back to remounting effectiveUrl (never baseUrl)
+    const crossOriginIframeEl = {
+      contentWindow: {
+        get location() {
+          const err = new Error("Blocked a frame with origin");
+          err.name = "SecurityError";
+          throw err;
+        },
+      },
+    };
+    treeAfterSameOriginReload.props.children[1].props.ref(crossOriginIframeEl);
+    const keyBeforeReload = treeAfterSameOriginReload.props.children[1].props.key;
+    treeAfterSameOriginReload.props.children[0].props.children[2].props.onClick();
     const treeReloaded = render();
     const iframeReloaded = treeReloaded.props.children[1];
     assert.notEqual(iframeReloaded.props.key, keyBeforeReload);
@@ -2185,13 +2226,43 @@ test("mo-o34vkp: direct-mode sandbox escapes popups, Reload preserves deep link,
     assert.equal(winListeners.get("focus")?.size ?? 0, 1);
     assert.equal(docListeners.get("visibilitychange")?.size ?? 0, 1);
 
-    // Immediate focus before leaving tab must NOT reload
-    fakeWindow.dispatch("focus");
-    const treeAfterImmediateFocus = render();
-    assert.equal(treeAfterImmediateFocus.props.children[1].props.key, keyBeforeAuth);
+    // (a) Immediate focus or timer-only delay without departure must NOT reload or disarm
+    const origDateNow = Date.now;
+    try {
+      let fakeNow = origDateNow();
+      Date.now = () => fakeNow;
+      fakeWindow.dispatch("focus");
+      assert.equal(render().props.children[1].props.key, keyBeforeAuth);
+      fakeNow += 5000;
+      fakeWindow.dispatch("focus");
+      assert.equal(render().props.children[1].props.key, keyBeforeAuth);
+      assert.equal(winListeners.get("focus")?.size ?? 0, 1);
+    } finally {
+      Date.now = origDateNow;
+    }
 
-    // Returning after blur triggers exactly ONE reload and disarms all listeners
+    // (a2) Ctrl-click + iframe-to-toolbar focus move (blur while hasFocus() true or activeElement is iframe) must NOT arm/consume reload
+    fakeDocument.activeElement = crossOriginIframeEl;
+    fakeDocument._hasFocus = false;
     fakeWindow.dispatch("blur");
+    fakeDocument.activeElement = null;
+    fakeDocument._hasFocus = true;
+    fakeWindow.dispatch("focus");
+    assert.equal(render().props.children[1].props.key, keyBeforeAuth);
+    assert.equal(winListeners.get("focus")?.size ?? 0, 1);
+
+    fakeDocument.activeElement = null;
+    fakeDocument._hasFocus = true;
+    fakeWindow.dispatch("blur");
+    fakeWindow.dispatch("focus");
+    assert.equal(render().props.children[1].props.key, keyBeforeAuth);
+    assert.equal(winListeners.get("focus")?.size ?? 0, 1);
+
+    // (b) Genuine top-level window blur (hasFocus() === false, activeElement !== iframe) -> focus triggers ONCE and disarms
+    fakeDocument.activeElement = null;
+    fakeDocument._hasFocus = false;
+    fakeWindow.dispatch("blur");
+    fakeDocument._hasFocus = true;
     fakeWindow.dispatch("focus");
     const treeAfterReturn = render();
     const keyAfterReturn = treeAfterReturn.props.children[1].props.key;
@@ -2206,7 +2277,7 @@ test("mo-o34vkp: direct-mode sandbox escapes popups, Reload preserves deep link,
     const treeAfterSecondFocus = render();
     assert.equal(treeAfterSecondFocus.props.children[1].props.key, keyAfterReturn);
 
-    // Re-arming and testing visibilitychange (hidden -> visible) works once too
+    // (c) Re-arming and testing visibilitychange (hidden -> visible) triggers ONCE too
     treeAfterSecondFocus.props.children[0].props.children[3].props.onClick();
     fakeDocument.visibilityState = "hidden";
     fakeDocument.dispatch("visibilitychange");
@@ -2226,7 +2297,9 @@ test("mo-o34vkp: direct-mode sandbox escapes popups, Reload preserves deep link,
     assert.equal(winListeners.get("blur")?.size ?? 0, 0);
     assert.equal(winListeners.get("focus")?.size ?? 0, 0);
     assert.equal(docListeners.get("visibilitychange")?.size ?? 0, 0);
+    fakeDocument._hasFocus = false;
     fakeWindow.dispatch("blur");
+    fakeDocument._hasFocus = true;
     fakeWindow.dispatch("focus");
     const treeAfterUnmount = render();
     assert.equal(treeAfterUnmount.props.children[1].props.key, keyBeforeUnmount);
