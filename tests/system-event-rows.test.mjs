@@ -711,6 +711,93 @@ test("mo-514hua R1: light-mode .t3-system-event-state contrast meets WCAG AA (>=
   }
 });
 
+test("mo-514hua R2: colon phrase headers, URL lines, and domain names stay visible as normal messages", () => {
+  const jsx = createFakeJsx();
+  const React = createFakeReact();
+  const sentinelUser = { kind: "user-bubble" };
+  const sentinelAuto = { kind: "auto-bubble" };
+  const sentinelBubble = { kind: "raw-queued-bubble" };
+  const sentinelActions = { kind: "queued-actions" };
+
+  // 1. Colon header keyword must match whole token or structured delimiter, not a phrase prefix
+  const colonPhraseProse = [
+    "[momento-bridge: alert settings] Why is this here?",
+    "[momento-bridge: status page] is down again",
+    "[momento-bridge: question history] where did this go?",
+  ];
+
+  // 2. Ordinary URL lines after [momento-bridge] must not count as structured key: value metadata
+  const urlLineProse = [
+    "[momento-bridge]\nhttps://example.com/alerts",
+    "[momento-bridge]\nhttp://localhost:3000/status",
+    "[momento-bridge]\nmailto:owner@example.com",
+    "[momento-bridge]\nfile:///etc/hosts",
+    "[momento-bridge]\ncustom+scheme://open/item",
+  ];
+
+  // 3. Domain names must not be treated as dotted event types
+  const domainProse = [
+    "[momento-bridge] example.org is unreachable",
+    "[momento-bridge] example.org",
+    "[momento-bridge]\nexample.org",
+    "[momento-bridge]\nexample.org\nPlease check this site",
+    "[momento-bridge] status.example.org returned 502",
+    "[momento-bridge] docs.github.io looks outdated",
+    "[momento-bridge] alert.dev failed to load",
+  ];
+
+  for (const prose of [...colonPhraseProse, ...urlLineProse, ...domainProse]) {
+    assert.equal(parseSystemEventMessage(prose), null, `expected prose not to parse: ${prose}`);
+    assert.equal(
+      parseSystemEventMessage(prose, { message: { creationSource: "web", createdBy: "user" } }),
+      null,
+      `expected web prose not to parse: ${prose}`,
+    );
+
+    const timelineOut = renderSystemEventOrUserRow({
+      React,
+      jsx,
+      row: { message: { text: prose } },
+      parsedMessage: { text: prose, attribution: null },
+      renderAutomation: () => sentinelAuto,
+      renderUser: () => sentinelUser,
+    });
+    assert.equal(timelineOut, sentinelUser, `expected timeline prose to stay a user bubble: ${prose}`);
+
+    const queuedOut = renderQueuedSystemEventOrBubble({
+      React,
+      jsx,
+      message: { text: prose },
+      previewText: prose,
+      isEditing: false,
+      renderBubble: () => sentinelBubble,
+      renderActions: () => sentinelActions,
+    });
+    assert.equal(queuedOut, sentinelBubble, `expected queued prose to stay a raw bubble: ${prose}`);
+  }
+
+  // Real structured headers with URL values still parse as metadata, and raw URL lines are ignored
+  const realUrlField = parseSystemEventMessage(
+    "[momento-bridge] alert.raised\nurl: https://example.com/alerts\nhttps://example.com/ignored\nseverity: P1",
+  );
+  assert.ok(realUrlField);
+  assert.equal(realUrlField.fields.url, "https://example.com/alerts");
+  assert.equal(realUrlField.fields.https, undefined);
+
+  // Real colon envelopes with structured delimiters still collapse
+  for (const header of [
+    "[momento-bridge: alert] Pod CrashLoopBackOff",
+    "[momento-bridge: alert: P1] Pod CrashLoopBackOff",
+    "[momento-bridge: alert, do not reply]\nPod CrashLoopBackOff",
+    "[momento-bridge: alert | P1] Pod CrashLoopBackOff",
+    "[momento-bridge: alert — P1] Pod CrashLoopBackOff",
+  ]) {
+    const parsed = parseSystemEventMessage(header);
+    assert.ok(parsed, `expected real colon envelope to parse: ${header}`);
+    assert.equal(parsed.badge, "Momento");
+  }
+});
+
 test("summariseAnswers handles arrays, empty objects, primitives, and truncation", () => {
   assert.equal(summariseAnswers(["a", "b", "c"]), "a, b, c");
   assert.equal(summariseAnswers({}), "{}");

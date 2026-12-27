@@ -5,10 +5,79 @@ const MOMENTO_BRIDGE_COLON_PREFIX = "[momento-bridge:";
 const MOMENTO_BRIDGE_BRACKET_RE = /^\[momento-bridge\]/i;
 const MOMENTO_BRIDGE_COLON_RE = /^\[momento-bridge:/i;
 const MOMENTO_AUTOMATED_DELIVERY_RE = /^\[momento-bridge:\s*automated delivery\b[^\]]*\]/i;
-const MOMENTO_KNOWN_ENVELOPE_RE = /^\[momento-bridge:\s*(?:automated delivery|alert|escalation|question|approval|decision|notification|bridge|event|delivery|status|reminder|digest|update|board|task|momento)\b[^\]]*\]/i;
+const MOMENTO_KNOWN_ENVELOPE_RE = /^\[momento-bridge:\s*(?:alert|escalation|question|approval|decision|notification|bridge|event|delivery|status|reminder|digest|update|board|task|momento)(?:\s*\]|\s*[:—–|,])/i;
 const MOMENTO_KNOWN_HEADER_WORD_RE = /^(?:automated|alert|escalation|question|approval|decision|notification|bridge|event|delivery|status|reminder|digest|update|board|task|momento)\s*[:—–|]/i;
 const T3_RELAY_WRAPPER_RE = /^\[T3 Code:[^\]]*\]\s*/i;
 const BARE_EVENT_TYPE_RE = /^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+$/i;
+const KNOWN_EVENT_NAMESPACES = new Set([
+  "alert",
+  "approval",
+  "board",
+  "bridge",
+  "build",
+  "ci",
+  "decision",
+  "delivery",
+  "deploy",
+  "digest",
+  "escalation",
+  "event",
+  "incident",
+  "issue",
+  "momento",
+  "notification",
+  "pr",
+  "question",
+  "reminder",
+  "status",
+  "task",
+  "update",
+]);
+const COMMON_DOMAIN_TLDS = new Set([
+  "ai",
+  "app",
+  "arpa",
+  "biz",
+  "cloud",
+  "co",
+  "com",
+  "dev",
+  "edu",
+  "gov",
+  "info",
+  "internal",
+  "io",
+  "lan",
+  "local",
+  "me",
+  "net",
+  "online",
+  "org",
+  "site",
+  "tech",
+  "uk",
+  "us",
+  "xyz",
+]);
+const URL_SCHEME_KEYS = new Set([
+  "about",
+  "blob",
+  "data",
+  "file",
+  "ftp",
+  "ftps",
+  "git",
+  "http",
+  "https",
+  "javascript",
+  "mailto",
+  "s3",
+  "ssh",
+  "tel",
+  "urn",
+  "ws",
+  "wss",
+]);
 const SYSTEM_EVENT_PREFIX = "[system-event]";
 
 const MAX_SUMMARY_LENGTH = 180;
@@ -19,15 +88,25 @@ function normaliseLower(value) {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
 }
 
+function isDottedEventType(token) {
+  if (typeof token !== "string" || !BARE_EVENT_TYPE_RE.test(token)) return false;
+  const parts = token.toLowerCase().split(".");
+  if (COMMON_DOMAIN_TLDS.has(parts[parts.length - 1])) return false;
+  return KNOWN_EVENT_NAMESPACES.has(parts[0]);
+}
+
 function parseHeaderLine(line) {
   if (typeof line !== "string") return null;
   const colonIdx = line.indexOf(":");
   if (colonIdx <= 0) return null;
   const rawKey = line.slice(0, colonIdx);
   if (!HEADER_KEY_RE.test(rawKey)) return null;
+  const key = rawKey.toLowerCase();
+  const rawAfterColon = line.slice(colonIdx + 1);
+  if (URL_SCHEME_KEYS.has(key) || rawAfterColon.startsWith("//")) return null;
   return {
-    key: rawKey.toLowerCase(),
-    value: line.slice(colonIdx + 1).trim(),
+    key,
+    value: rawAfterColon.trim(),
   };
 }
 
@@ -193,7 +272,7 @@ export function parseSystemEventMessage(text, options = {}) {
     if (MOMENTO_BRIDGE_BRACKET_RE.test(candidate)) {
       restHeader = candidate.slice(MOMENTO_BRIDGE_PREFIX.length).trim();
       bodyLines = bodyLines.slice(firstBodyIdx + 1);
-    } else if (BARE_EVENT_TYPE_RE.test(candidate)) {
+    } else if (isDottedEventType(candidate)) {
       restHeader = candidate;
       bodyLines = bodyLines.slice(firstBodyIdx + 1);
     }
@@ -201,7 +280,7 @@ export function parseSystemEventMessage(text, options = {}) {
 
   const eventType = restHeader ? restHeader.split(/\s+/, 1)[0] : "";
   const isStructuredMomentoBracket = isMomentoBracket && (
-    BARE_EVENT_TYPE_RE.test(eventType) ||
+    isDottedEventType(eventType) ||
     MOMENTO_KNOWN_HEADER_WORD_RE.test(restHeader) ||
     hasLeadingStructuredHeader(bodyLines)
   );
