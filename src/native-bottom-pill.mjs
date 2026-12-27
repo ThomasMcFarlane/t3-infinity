@@ -3749,6 +3749,14 @@ export function NativeBottomPill({
       ? (chatKey || (environmentId && threadId ? `${environmentId}:${threadId}` : threadId) || null)
       : null;
 
+    const rawSubtaskKeys = [
+      ...(Array.isArray(context?.descendantThreadKeys) ? context.descendantThreadKeys : []),
+      ...(Array.isArray(context?.threadChainKeys) ? context.threadChainKeys : []),
+      ...(Array.isArray(context?.childThreadKeys) ? context.childThreadKeys : []),
+      ...(Array.isArray(context?.subtaskThreadKeys) ? context.subtaskThreadKeys : []),
+    ];
+    const subtaskThreadKeys = [...new Set(rawSubtaskKeys.filter((k) => typeof k === "string" && k.trim()).map((k) => k.trim()))];
+
     const usePinnedFeed = typeof client.loadPinnedFeedData === "function";
     const feedPromise = usePinnedFeed
       ? client.loadPinnedFeedData({
@@ -3759,6 +3767,7 @@ export function NativeBottomPill({
         chatKey,
         threadId,
         environmentId,
+        subtaskThreadKeys,
         orchestratorThreadLink: context.orchestratorThreadLink ?? null,
       }, signal)
       : (typeof client.listActiveAndWaitingIssues === "function"
@@ -4061,6 +4070,7 @@ export function NativeBottomPill({
     const seen = new Set();
     const rawKeys = [
       ...(Array.isArray(context?.descendantThreadKeys) ? context.descendantThreadKeys : []),
+      ...(Array.isArray(context?.threadChainKeys) ? context.threadChainKeys : []),
       ...(Array.isArray(context?.childThreadKeys) ? context.childThreadKeys : []),
       ...(Array.isArray(context?.subtaskThreadKeys) ? context.subtaskThreadKeys : []),
     ];
@@ -4071,7 +4081,7 @@ export function NativeBottomPill({
       }
     }
     return out;
-  }, [context?.descendantThreadKeys, context?.childThreadKeys, context?.subtaskThreadKeys]);
+  }, [context?.descendantThreadKeys, context?.threadChainKeys, context?.childThreadKeys, context?.subtaskThreadKeys]);
 
   const combinedSubtaskThreadKeys = useMemoHook(() => {
     const out = new Set();
@@ -4091,7 +4101,7 @@ export function NativeBottomPill({
       threadId,
       chatKey,
       environmentId,
-      subtaskThreadKeys: scope === "thread" ? combinedSubtaskThreadKeys : undefined,
+      subtaskThreadKeys: combinedSubtaskThreadKeys,
       issueIds: scope === "thread" ? feedState.activeTreeIssueIds : undefined,
     }).filter((q) => !q?.status || q.status === "open"),
     [rawQuestions, scope, effectiveProjectKey, threadId, chatKey, environmentId, combinedSubtaskThreadKeys, feedState.activeTreeIssueIds],
@@ -4114,7 +4124,7 @@ export function NativeBottomPill({
       threadId,
       chatKey,
       environmentId,
-      subtaskThreadKeys: scope === "thread" ? combinedSubtaskThreadKeys : undefined,
+      subtaskThreadKeys: combinedSubtaskThreadKeys,
     })),
     [feedState.loaded, feedState.scopedItems, rawIssues, scope, projectKey, threadId, chatKey, environmentId, combinedSubtaskThreadKeys],
   );

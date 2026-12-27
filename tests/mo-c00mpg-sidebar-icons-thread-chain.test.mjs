@@ -19,7 +19,10 @@ import {
   classifySidebarAttention,
   renderSidebarAttentionIcons,
   orchestratorChildRow,
+  orchestratorParentRow,
+  renderOrchestratorTree,
 } from "../src/sidebar-sections.js";
+import { collectThreadChainKeys } from "../src/composer-widget-slot.mjs";
 import { createTrialPendingAtom } from "../src/pending-requests.js";
 
 function makeMemoryStorage() {
@@ -331,4 +334,219 @@ test("mo-c00mpg: thread-chain matching handles approval.subject.thread, lineage,
     },
   );
   assert.deepEqual(tree.items.map((i) => i.id).sort(), ["i1", "i2"]);
+});
+
+test("mo-c00mpg R1-1: project-scoped orchestrator matches project:null approval via subject.lineage", () => {
+  const orchId = "mcp:launch:borderbreak-orch";
+  const childId = "thread:delegated-task:bb-child";
+  const approvalNullProject = {
+    id: "moq-null-proj-appr",
+    status: "open",
+    project: null,
+    approval: {
+      title: "Secret read",
+      action: "secret_request",
+      subject: {
+        thread: childId,
+        lineage: [`hq0:${orchId}`],
+      },
+    },
+  };
+  const unrelatedNullProject = {
+    id: "moq-other-null",
+    status: "open",
+    project: null,
+    thread_key: "hq0:mcp:launch:other-orch",
+    prompts: [{ id: "p1", prompt: "Other?", options: [{ id: "a", label: "A" }] }],
+  };
+  const projMatch = {
+    id: "moq-proj-match",
+    status: "open",
+    project: "PsychoZone/Borderbreak",
+    thread_key: "hq0:mcp:launch:unrelated-in-proj",
+    prompts: [{ id: "p1", prompt: "Same proj?", options: [{ id: "a", label: "A" }] }],
+  };
+
+  // Without thread context, project:null still stays out of project scope (fail-closed).
+  const withoutThread = filterQuestionsByScope(
+    [approvalNullProject, unrelatedNullProject, projMatch],
+    { scope: "project", projectKey: "PsychoZone/Borderbreak" },
+  );
+  assert.deepEqual(withoutThread.map((q) => q.id), ["moq-proj-match"]);
+
+  // With orchestrator thread context, project:null approval matching lineage IS included.
+  const withOrchThread = filterQuestionsByScope(
+    [approvalNullProject, unrelatedNullProject, projMatch],
+    {
+      scope: "project",
+      projectKey: "PsychoZone/Borderbreak",
+      environmentId: "hq0",
+      threadId: orchId,
+      chatKey: `hq0:${orchId}`,
+      subtaskThreadKeys: [`hq0:${childId}`],
+    },
+  );
+  assert.deepEqual(withOrchThread.map((q) => q.id).sort(), ["moq-null-proj-appr", "moq-proj-match"]);
+});
+
+test("mo-c00mpg R1-2 & R1-3: orchestratorParentRow and renderOrchestratorTree render both stacked icons and pass hasApproval/hasInput to children", () => {
+  const parent = orchestratorParentRow(
+    jsx,
+    "hq0:orch-1",
+    jsx("span", { children: "Borderbreak Orchestrator" }, "label"),
+    {
+      expanded: true,
+      childCount: 1,
+      hasApproval: true,
+      hasInput: true,
+    },
+  );
+  assert.equal(parent.props["data-t3-attention-kind"], "both");
+  const parentSerialized = JSON.stringify(parent);
+  assert.ok(parentSerialized.includes('"data-t3-attention-icon":"approval"'));
+  assert.ok(parentSerialized.includes('"data-t3-attention-icon":"input"'));
+
+  const node = {
+    key: "hq0:orch-1",
+    visibleChildren: [
+      {
+        key: "hq0:child-both",
+        thread: { id: "child-both", environmentId: "hq0", title: "Worker" },
+        children: [],
+      },
+      {
+        key: "hq0:child-appr",
+        thread: { id: "child-appr", environmentId: "hq0", title: "Approver" },
+        children: [],
+      },
+    ],
+  };
+  const group = renderOrchestratorTree(
+    jsx,
+    "hq0:orch-1",
+    node,
+    (child) => jsx("span", { children: child.thread.title }, child.key),
+    {
+      pendingKeys: new Set(["hq0:child-both", "hq0:child-appr"]),
+      approvalKeys: new Set(["hq0:child-both", "hq0:child-appr"]),
+      inputKeys: new Set(["hq0:child-both"]),
+    },
+  );
+  const children = group.props.children.props.children;
+  assert.equal(children.length, 2);
+  assert.equal(children[0].props["data-t3-icon-only-status"], "true");
+  assert.equal(children[0].props["data-t3-attention-kind"], "both");
+  const child0Str = JSON.stringify(children[0]);
+  assert.ok(child0Str.includes('"data-t3-attention-icon":"approval"'));
+  assert.ok(child0Str.includes('"data-t3-attention-icon":"input"'));
+  assert.equal(child0Str.includes('"Input"'), false);
+  assert.equal(child0Str.includes('"Approval"'), false);
+
+  assert.equal(children[1].props["data-t3-icon-only-status"], "true");
+  assert.equal(children[1].props["data-t3-attention-kind"], "approval");
+});
+
+test("mo-c00mpg R1-4: collectThreadChainKeys gathers ancestors, descendants, and siblings while respecting env boundaries", () => {
+  const shells = [
+    { environmentId: "hq0", id: "mcp:launch:root" },
+    { environmentId: "hq0", id: "thread:delegated-task:child-a", parentThreadId: "mcp:launch:root" },
+    { environmentId: "hq0", id: "thread:delegated-task:child-b", delegatedFrom: "mcp:launch:root" },
+    { environmentId: "hq0", id: "thread:delegated-task:grandchild-a", lineage: { parentThreadId: "thread:delegated-task:child-a" } },
+    { environmentId: "hq1", id: "thread:delegated-task:child-a", parentThreadId: "mcp:launch:root" },
+    { environmentId: "hq1", id: "mcp:launch:other" },
+  ];
+  const fromRoot = collectThreadChainKeys(shells, {
+    environmentId: "hq0",
+    threadId: "mcp:launch:root",
+    chatKey: "hq0:mcp:launch:root",
+  });
+  assert.ok(fromRoot.includes("hq0:mcp:launch:root"));
+  assert.ok(fromRoot.includes("hq0:thread:delegated-task:child-a"));
+  assert.ok(fromRoot.includes("hq0:thread:delegated-task:child-b"));
+  assert.ok(fromRoot.includes("hq0:thread:delegated-task:grandchild-a"));
+  assert.equal(fromRoot.includes("hq1:thread:delegated-task:child-a"), false);
+  assert.equal(fromRoot.includes("hq1:mcp:launch:other"), false);
+
+  // Sibling / descendant discovery from child-b finds root, child-a, grandchild-a
+  const fromChildB = collectThreadChainKeys(shells, {
+    environmentId: "hq0",
+    threadId: "thread:delegated-task:child-b",
+    chatKey: "hq0:thread:delegated-task:child-b",
+  });
+  assert.ok(fromChildB.includes("hq0:mcp:launch:root"));
+  assert.ok(fromChildB.includes("hq0:thread:delegated-task:child-a"));
+  assert.ok(fromChildB.includes("hq0:thread:delegated-task:grandchild-a"));
+
+  // scopeItemsToThreadTree forwards subtaskThreadKeys so child running/waiting tasks match
+  const tree = scopeItemsToThreadTree(
+    [
+      { id: "run-child", project: "Org/Repo", status: "in_progress", agentSessionId: "hq0:thread:delegated-task:child-a" },
+      { id: "wait-grand", project: "Org/Repo", status: "blocked", leaseThreadLink: "t3-thread://v2/hq0/thread%3Adelegated-task%3Agrandchild-a" },
+      { id: "other-env", project: "Org/Repo", status: "in_progress", agentSessionId: "hq1:thread:delegated-task:child-a" },
+    ],
+    {
+      environmentId: "hq0",
+      threadId: "mcp:launch:root",
+      chatKey: "hq0:mcp:launch:root",
+      subtaskThreadKeys: fromRoot,
+    },
+  );
+  assert.deepEqual(tree.items.map((i) => i.id).sort(), ["run-child", "wait-grand"]);
+});
+
+test("mo-c00mpg R1-5: environment isolation never matches envA:thread1 against envB:thread1", () => {
+  const sharedId = "thread-same-id";
+  const envBQuestion = {
+    id: "moq-envb",
+    status: "open",
+    project: "Org/Repo",
+    thread_key: `envB:${sharedId}`,
+    prompts: [{ id: "p1", prompt: "EnvB?", options: [{ id: "a", label: "A" }] }],
+  };
+  const envBLinkQuestion = {
+    id: "moq-envb-link",
+    status: "open",
+    project: "Org/Repo",
+    thread_link: `t3-thread://v2/envB/${sharedId}`,
+    prompts: [{ id: "p1", prompt: "EnvB link?", options: [{ id: "a", label: "A" }] }],
+  };
+  const envAQuestion = {
+    id: "moq-enva",
+    status: "open",
+    project: "Org/Repo",
+    thread_key: `envA:${sharedId}`,
+    prompts: [{ id: "p1", prompt: "EnvA?", options: [{ id: "a", label: "A" }] }],
+  };
+  const bareQuestion = {
+    id: "moq-bare",
+    status: "open",
+    project: "Org/Repo",
+    thread_key: sharedId,
+    prompts: [{ id: "p1", prompt: "Bare?", options: [{ id: "a", label: "A" }] }],
+  };
+
+  const matched = filterQuestionsByScope(
+    [envBQuestion, envBLinkQuestion, envAQuestion, bareQuestion],
+    {
+      scope: "thread",
+      environmentId: "envA",
+      threadId: sharedId,
+      chatKey: `envA:${sharedId}`,
+    },
+  );
+  assert.deepEqual(matched.map((q) => q.id).sort(), ["moq-bare", "moq-enva"]);
+
+  const issues = [
+    { id: "iss-enva", status: "in_progress", thread_key: `envA:${sharedId}` },
+    { id: "iss-envb", status: "in_progress", thread_key: `envB:${sharedId}` },
+    { id: "iss-envb-link", status: "blocked", thread_link: `t3-thread://v2/envB/${sharedId}` },
+    { id: "iss-bare", status: "blocked", thread_key: sharedId },
+  ];
+  const scopedIssues = filterIssuesByScope(issues, {
+    scope: "thread",
+    environmentId: "envA",
+    threadId: sharedId,
+    chatKey: `envA:${sharedId}`,
+  });
+  assert.deepEqual(scopedIssues.map((i) => i.id).sort(), ["iss-bare", "iss-enva"]);
 });

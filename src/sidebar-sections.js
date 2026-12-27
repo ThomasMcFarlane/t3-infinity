@@ -5480,16 +5480,22 @@ export function orchestratorParentRow(jsx, orchestratorKey, child, {
   isActive = false,
   hasActiveDescendant = false,
   isPending = false,
+  hasApproval = false,
+  hasInput = false,
 } = {}) {
   const effectiveSectionId = normaliseCompactSectionId(sectionId ?? (customGroupId ? customSectionId(customGroupId) : "orchestrators"));
   const pinnedInGroup = isThreadPinnedInGroup(effectiveSectionId, orchestratorKey);
   const pendingInGroup = Boolean(isPending && customGroupId);
   const count = Number(childCount) > 0 ? Number(childCount) : 0;
   const hasChildren = count > 0;
+  const attentionKind = classifySidebarAttention({ hasApproval, hasInput });
+  const attentionIcons = attentionKind === "both"
+    ? renderSidebarAttentionIcons(jsx, { hasApproval, hasInput })
+    : null;
   const mainNode = jsx("div", {
     className: "t3-orchestrator-main",
     title: originalTitle || undefined,
-    children: child,
+    children: attentionIcons ? [child, attentionIcons] : child,
   }, "main");
   const toggleBtn = hasChildren
     ? orchestratorToggleButton(jsx, orchestratorKey, expanded, count)
@@ -5514,6 +5520,7 @@ export function orchestratorParentRow(jsx, orchestratorKey, child, {
     "data-t3-orchestrator-expanded": expanded ? "true" : "false",
     "data-t3-has-children": hasChildren ? "true" : "false",
     "data-t3-compact": compact ? "true" : "false",
+    ...(attentionKind !== "none" ? { "data-t3-attention-kind": attentionKind } : {}),
     ...(isActive ? { "data-t3-active": "true" } : {}),
     ...(hasActiveDescendant ? { "data-t3-active-ancestor": "true" } : {}),
     ...(pinnedInGroup ? { "data-t3-thread-pinned": "true" } : {}),
@@ -5727,6 +5734,8 @@ export function shouldSuppressSubagentPending(node, pendingKeys = null) {
 export function renderOrchestratorTree(jsx, parentKey, node, renderThreadRow, {
   compact = false,
   pendingKeys = null,
+  approvalKeys = null,
+  inputKeys = null,
 } = {}) {
   if (!node) return null;
   const visible = Array.isArray(node.visibleChildren) ? node.visibleChildren : [];
@@ -5737,6 +5746,14 @@ export function renderOrchestratorTree(jsx, parentKey, node, renderThreadRow, {
     const childCount = Array.isArray(child.children) ? child.children.length : 0;
     const isPending = isNodeDirectlyPending(child, pendingKeys);
     const hasPendingDescendant = Boolean(child.hasPendingDescendant);
+    const hasApproval = Boolean(
+      approvalKeys?.has?.(child.key) ||
+      child.thread?.hasPendingApprovals,
+    );
+    const hasInput = Boolean(
+      inputKeys?.has?.(child.key) ||
+      child.thread?.hasPendingUserInput,
+    );
     items.push(
       orchestratorChildRow(
         jsx,
@@ -5751,12 +5768,19 @@ export function renderOrchestratorTree(jsx, parentKey, node, renderThreadRow, {
           hasActiveDescendant: Boolean(child.hasActiveDescendant),
           isPending,
           hasPendingDescendant,
+          hasApproval,
+          hasInput,
           expanded: Boolean(child.expanded),
           childCount,
         },
       ),
     );
-    const nested = renderOrchestratorTree(jsx, child.key, child, renderThreadRow, { compact, pendingKeys });
+    const nested = renderOrchestratorTree(jsx, child.key, child, renderThreadRow, {
+      compact,
+      pendingKeys,
+      approvalKeys,
+      inputKeys,
+    });
     if (nested) items.push(nested);
   }
   if (hasToggle) {
