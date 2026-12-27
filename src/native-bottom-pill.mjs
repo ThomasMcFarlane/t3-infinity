@@ -2630,6 +2630,7 @@ export function NativeBottomPill({
   const [mediaObjectUrls, setMediaObjectUrls] = useState(() => ({}));
   const [mediaLoadState, setMediaLoadState] = useState(() => ({}));
   const [expandedInputId, setExpandedInputId] = useState(null);
+  const [expandedApprovalKey, setExpandedApprovalKey] = useState(null);
   const [stepIndexByQuestionId, setStepIndexByQuestionId] = useState(() => ({}));
   const [attachmentsByQuestionId, setAttachmentsByQuestionId] = useState(() => ({}));
   const [dragActiveQuestionId, setDragActiveQuestionId] = useState(null);
@@ -4127,17 +4128,24 @@ export function NativeBottomPill({
     };
   }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
 
-  // Pin active single question so arriving questions never unmount an in-progress reply,
-  // and clear expandedInputId when the selected question resolves.
+  // Clear expandedInputId when the selected question resolves.
+  // Never auto-open a single question: every pill tab MUST open its list view first.
   useEffect(() => {
     if (expandedInputId && !regularQuestions.some((q) => q?.id === expandedInputId)) {
       setExpandedInputId(null);
-      return;
-    }
-    if (!expandedInputId && regularQuestions.length === 1 && regularQuestions[0]?.id) {
-      setExpandedInputId(regularQuestions[0].id);
     }
   }, [expandedInputId, regularQuestions]);
+
+  // Clear expandedApprovalKey when the selected approval resolves.
+  // Never auto-open a single approval: every pill tab MUST open its list view first.
+  useEffect(() => {
+    if (!expandedApprovalKey) return;
+    const exists = enrichedHostApprovals.some((item) => `host:${item.requestId}` === expandedApprovalKey)
+      || momentoApprovals.some((q) => `momento:${q.id}` === expandedApprovalKey);
+    if (!exists) {
+      setExpandedApprovalKey(null);
+    }
+  }, [expandedApprovalKey, enrichedHostApprovals, momentoApprovals]);
 
   const hostApprovalCount = Array.isArray(hostApprovals) ? hostApprovals.length : 0;
   const questionCount = regularQuestions.length;
@@ -4166,10 +4174,9 @@ export function NativeBottomPill({
   });
 
   // Lazily resolve Bearer-authenticated Momento attachment images only when the pill is
-  // expanded on the input tab, and only for the active question's context + active prompt.
-  const activeQuestionForImages = (effectiveExpanded && effectiveTab === "input")
-    ? ((expandedInputId && regularQuestions.find((q) => q?.id === expandedInputId))
-      || (regularQuestions.length === 1 ? regularQuestions[0] : null))
+  // expanded on the input tab with an explicitly selected question (list-first rule).
+  const activeQuestionForImages = (effectiveExpanded && effectiveTab === "input" && expandedInputId)
+    ? (regularQuestions.find((q) => q?.id === expandedInputId) ?? null)
     : null;
   useEffect(() => {
     const canFetchBlob = typeof client?.fetchAttachmentBlob === "function";
@@ -4312,11 +4319,8 @@ export function NativeBottomPill({
   }, [client, momentoOrigin, activeQuestionForImages, stepIndexByQuestionId]);
 
   const activeMediaQuestion = useMemoHook(() => {
-    if (!effectiveExpanded || effectiveTab !== "input") return null;
-    if (expandedInputId) {
-      return regularQuestions.find((q) => q?.id === expandedInputId) ?? null;
-    }
-    return regularQuestions.length === 1 ? regularQuestions[0] : null;
+    if (!effectiveExpanded || effectiveTab !== "input" || !expandedInputId) return null;
+    return regularQuestions.find((q) => q?.id === expandedInputId) ?? null;
   }, [effectiveExpanded, effectiveTab, expandedInputId, regularQuestions]);
 
   // Fetch authenticated Momento attachment URLs ONLY for the expanded question's
@@ -4671,6 +4675,10 @@ export function NativeBottomPill({
     stopEvent(event);
     setErrorMessage(null);
     captureLiveShellHeight();
+    // Binding universal list-first rule: opening or switching to any tab always
+    // clears detail selection so the list view renders first.
+    setExpandedInputId(null);
+    setExpandedApprovalKey(null);
     if (effectiveExpanded && effectiveTab === tab) {
       setExpanded(false);
     } else {
@@ -4683,7 +4691,14 @@ export function NativeBottomPill({
     stopEvent(event);
     setErrorMessage(null);
     captureLiveShellHeight();
-    setExpanded((prev) => !prev);
+    setExpanded((prev) => {
+      const next = !prev;
+      if (!next) {
+        setExpandedInputId(null);
+        setExpandedApprovalKey(null);
+      }
+      return next;
+    });
   }, [captureLiveShellHeight]);
 
   const getDraftForQuestion = (question) => {
@@ -5315,10 +5330,23 @@ export function NativeBottomPill({
 
   const selectedInputQuestion = expandedInputId
     ? (regularQuestions.find((q) => q?.id === expandedInputId) ?? null)
-    : (regularQuestions.length === 1 ? regularQuestions[0] : null);
+    : null;
+
+  let selectedApprovalEntry = null;
+  if (expandedApprovalKey) {
+    const matchedHost = enrichedHostApprovals.find((item) => `host:${item.requestId}` === expandedApprovalKey) ?? null;
+    if (matchedHost) {
+      selectedApprovalEntry = { kind: "host", key: expandedApprovalKey, item: matchedHost };
+    } else {
+      const matchedMomento = momentoApprovals.find((q) => `momento:${q.id}` === expandedApprovalKey) ?? null;
+      if (matchedMomento) {
+        selectedApprovalEntry = { kind: "momento", key: expandedApprovalKey, question: matchedMomento };
+      }
+    }
+  }
 
   const isWideTab = (effectiveTab === "input" && selectedInputQuestion !== null)
-    || effectiveTab === "approval";
+    || (effectiveTab === "approval" && selectedApprovalEntry !== null);
   const holdOpen = isCollapsing || (
     !effectiveExpanded
     && prevExpandedRef.current === true
@@ -5406,6 +5434,7 @@ export function NativeBottomPill({
               const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
               const openDetail = (event) => {
                 stopEvent(event);
+                captureLiveShellHeight();
                 setExpandedInputId(question.id);
               };
               return jsx("div", {
@@ -5502,26 +5531,21 @@ export function NativeBottomPill({
                   jsx("div", {
                     className: "ast-qmeta-row",
                     children: [
-                      ...(regularQuestions.length > 1
-                        ? [jsx("button", {
-                          type: "button",
-                          className: "ast-qmeta-back",
-                          "data-qa-back-list": "1",
-                          "data-t3-pill-back-list": "true",
-                          onClick: (event) => {
-                            stopEvent(event);
-                            setExpandedInputId(null);
-                          },
-                          children: [
-                            renderBackChevIcon(jsx, "bc"),
-                            `All (${regularQuestions.length})`,
-                          ],
-                        }, "back")]
-                        : [jsx("span", {
-                          className: "ast-qmeta-title",
-                          title: question.title || "Question",
-                          children: question.title || "Question",
-                        }, "title")]),
+                      jsx("button", {
+                        type: "button",
+                        className: "ast-qmeta-back",
+                        "data-qa-back-list": "1",
+                        "data-t3-pill-back-list": "true",
+                        onClick: (event) => {
+                          stopEvent(event);
+                          captureLiveShellHeight();
+                          setExpandedInputId(null);
+                        },
+                        children: [
+                          renderBackChevIcon(jsx, "bc"),
+                          `All (${regularQuestions.length})`,
+                        ],
+                      }, "back"),
                       ...(qPrompts.length > 1
                         ? [
                           jsx("span", { className: "ast-qmeta-sep", "aria-hidden": "true", children: "·" }, "sep"),
@@ -6167,26 +6191,181 @@ export function NativeBottomPill({
       }
     } else if (renderTab === "approval") {
       const hostItems = enrichedHostApprovals;
-      if (hostItems.length === 0 && momentoApprovals.length === 0) {
+      const totalApprovalCards = hostItems.length + momentoApprovals.length;
+      if (totalApprovalCards === 0) {
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
           jsx("div", { className: "ast-empty", children: "No pending approvals in this scope." }, "a-empty"),
         ];
+      } else if (!selectedApprovalEntry) {
+        /* COMPACT APPROVAL LIST FIRST (binding universal list-first rule across all pill tabs) */
+        const hostRows = hostItems.map((item) => {
+          const entryKey = `host:${item.requestId}`;
+          const itemProject = item.projectKey ?? null;
+          const rawProjectName = typeof item.projectName === "string" && item.projectName.trim()
+            ? item.projectName.trim()
+            : null;
+          const fullProjectLabel = rawProjectName || itemProject || null;
+          const displayProjectLabel = rawProjectName && rawProjectName !== itemProject
+            ? rawProjectName
+            : formatShortProject(itemProject ?? rawProjectName);
+          const rawThreadTitle = item.threadTitle ?? null;
+          const itemThreadTitle = typeof rawThreadTitle === "string" && rawThreadTitle.trim() && !isOpaqueThreadId(rawThreadTitle)
+            ? rawThreadTitle.trim()
+            : null;
+          const rawTitle = typeof item.title === "string" ? item.title.trim() : "";
+          const visibleTitleText = rawTitle || formatHostApprovalKindTitle(item.requestKind);
+          const titleScan = scanHiddenChars(visibleTitleText);
+          const projectNameScan = displayProjectLabel ? scanHiddenChars(displayProjectLabel) : null;
+          const projectTooltipScan = fullProjectLabel ? scanHiddenChars(fullProjectLabel) : null;
+          const threadTitleScan = itemThreadTitle ? scanHiddenChars(itemThreadTitle) : null;
+          const unavailable = item.canRespond === false;
+          const openDetail = (event) => {
+            stopEvent(event);
+            captureLiveShellHeight();
+            setExpandedApprovalKey(entryKey);
+          };
+          return jsx("div", {
+            className: "ast-row",
+            role: "button",
+            tabIndex: 0,
+            "data-ap-open": entryKey,
+            "data-t3-pill-approval-row": entryKey,
+            "data-t3-pill-approval-id": item.requestId,
+            "data-t3-pill-approval-kind": "host",
+            onClick: openDetail,
+            onKeyDown: (event) => {
+              if (event?.key === "Enter" || event?.key === " ") {
+                openDetail(event);
+              }
+            },
+            children: [
+              jsx("span", {
+                className: "ast-row-main",
+                children: [
+                  jsx("b", {
+                    title: scannedTextToPlainString(titleScan),
+                    children: renderScannedText(jsx, titleScan),
+                  }, "b"),
+                  renderMetaProjectLine(jsx, {
+                    projectKey: itemProject,
+                    projectName: rawProjectName,
+                    iconUrl: item.projectIconUrl ?? resolveProjectIconUrl(itemProject),
+                    allowedIconOrigins,
+                    onIconError: handleProjectIconError,
+                    threadTitle: itemThreadTitle,
+                    projectNameScan,
+                    projectTooltipScan,
+                    threadTitleScan,
+                  }, "meta"),
+                ],
+              }, "main"),
+              jsx("span", {
+                className: "ast-row-meta",
+                children: unavailable ? "Unavailable" : "Host approval",
+              }, "cnt"),
+            ],
+          }, entryKey);
+        });
+
+        const momentoRows = momentoApprovals.map((q) => {
+          const entryKey = `momento:${q.id}`;
+          const cardTitle = q.approval?.title || q.title || "Approval required";
+          const qProject = q.project ?? projectKey ?? null;
+          const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles);
+          const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : "Approval";
+          const expiry = q.approval
+            ? formatExpiryCountdown(q.approval.expires_at ?? q.approval.expiry, nowMs)
+            : null;
+          const openDetail = (event) => {
+            stopEvent(event);
+            captureLiveShellHeight();
+            setExpandedApprovalKey(entryKey);
+          };
+          return jsx("div", {
+            className: "ast-row",
+            role: "button",
+            tabIndex: 0,
+            "data-ap-open": entryKey,
+            "data-t3-pill-approval-row": entryKey,
+            "data-t3-pill-approval-id": q.id,
+            "data-t3-pill-approval-kind": "momento",
+            onClick: openDetail,
+            onKeyDown: (event) => {
+              if (event?.key === "Enter" || event?.key === " ") {
+                openDetail(event);
+              }
+            },
+            children: [
+              jsx("span", {
+                className: "ast-row-main",
+                children: [
+                  jsx("b", {
+                    title: cardTitle,
+                    children: cardTitle,
+                  }, "b"),
+                  renderMetaProjectLine(jsx, {
+                    projectKey: qProject,
+                    iconUrl: resolveProjectIconUrl(qProject),
+                    allowedIconOrigins,
+                    onIconError: handleProjectIconError,
+                    threadTitle: qThreadTitle,
+                    extraMeta: q.issue_id || null,
+                  }, "meta"),
+                ],
+              }, "main"),
+              jsx("span", {
+                className: "ast-row-meta",
+                children: expiry?.expired ? "Expired" : actionBadge,
+              }, "cnt"),
+            ],
+          }, entryKey);
+        });
+
+        panelChildren = [
+          ...(staleBanner ? [staleBanner] : []),
+          ...(errorMessage
+            ? [jsx("div", { className: "ast-qerror", role: "alert", children: errorMessage }, "a-err")]
+            : []),
+          jsx("div", {
+            className: "ast-list",
+            "data-t3-pill-approvals-list": "true",
+            children: [...hostRows, ...momentoRows],
+          }, "a-compact-list"),
+        ];
       } else {
-        const totalApprovalCards = hostItems.length + momentoApprovals.length;
+        /* SINGLE APPROVAL DETAIL VIEW (with < All (N) Back-to-list control and pinned header/footer) */
+        const selectedHostItems = selectedApprovalEntry.kind === "host" ? [selectedApprovalEntry.item] : EMPTY_LIST;
+        const selectedMomentoItems = selectedApprovalEntry.kind === "momento" ? [selectedApprovalEntry.question] : EMPTY_LIST;
+        const approvalBackBtn = jsx("button", {
+          type: "button",
+          className: "ast-qmeta-back",
+          "data-ap-back-list": "1",
+          "data-t3-pill-back-list": "true",
+          onClick: (event) => {
+            stopEvent(event);
+            captureLiveShellHeight();
+            setExpandedApprovalKey(null);
+          },
+          children: [
+            renderBackChevIcon(jsx, "bc"),
+            `All (${totalApprovalCards})`,
+          ],
+        }, "back");
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
           jsx("div", {
-            className: `ast-qlist${totalApprovalCards === 1 ? " is-single" : ""}`,
+            className: "ast-qlist is-single",
+            "data-t3-pill-approval-detail": "true",
             "data-t3-pill-approvals-list": "true",
             children: [
               ...(errorMessage
                 ? [jsx("div", { className: "ast-qerror", role: "alert", children: errorMessage }, "a-err")]
                 : []),
-              ...(hostItems.length > 0
+              ...(selectedHostItems.length > 0
                 ? [jsx("div", {
                   className: "mo-host-ap-list",
-                  children: hostItems.map((item) => {
+                  children: selectedHostItems.map((item) => {
                     const key = `host:${item.requestId}`;
                     const localBusyDecision = submittingHostDecisionById[key] ?? null;
                     const busy = Boolean(submittingById[key]) || Boolean(item.isResponding);
@@ -6261,6 +6440,7 @@ export function NativeBottomPill({
                             jsx("div", {
                               className: "ast-qmeta-row",
                               children: [
+                                approvalBackBtn,
                                 jsx("span", {
                                   className: "ast-qmeta-title",
                                   title: scannedTextToPlainString(titleScan),
@@ -6405,7 +6585,7 @@ export function NativeBottomPill({
                   }),
                 }, "host-list")]
                 : []),
-              ...momentoApprovals.map((q) => {
+              ...selectedMomentoItems.map((q) => {
                 const busy = Boolean(submittingById[q.id]);
                 const reasonVal = approvalReasonsById[q.id] ?? "";
                 const resolvedOptions = resolveApprovalOptions(q);
@@ -6465,6 +6645,7 @@ export function NativeBottomPill({
                         jsx("div", {
                           className: "ast-qmeta-row",
                           children: [
+                            approvalBackBtn,
                             jsx("span", {
                               className: "ast-qmeta-title",
                               title: cardTitle,
@@ -7157,7 +7338,7 @@ export function NativeBottomPill({
           ...(visuallyClosed && staleBanner ? [staleBanner] : []),
           ...(!visuallyClosed
             ? [jsx("div", {
-              className: `ast-panel${renderIsWide ? " is-qview" : " is-fixed-h"} is-fade`,
+              className: `ast-panel${renderIsWide ? " is-qview" : " is-fixed-h"}${effectiveExpanded ? " is-fade" : ""}`,
               role: "region",
               "aria-label": panelAriaLabel,
               "aria-hidden": !effectiveExpanded && holdOpen ? "true" : undefined,
