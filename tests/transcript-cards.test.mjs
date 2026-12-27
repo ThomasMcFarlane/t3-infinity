@@ -2238,3 +2238,68 @@ test("mo-io70lm R5-4: ordinary output under an unchanged question header retires
   assert.equal(Boolean(preOrdinary.hidden), false);
   assert.equal(preOrdinary.getAttribute("data-t3-card-raw-hidden"), null);
 });
+
+test("mo-io70lm R6: terminal cards (Approved/Declined/Answered) never dispatch open payloads on click or React-only transition", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  // Case 1: Card mounted directly as Approved must not dispatch on click.
+  const rowA = doc.createElement("div");
+  const preA = doc.createElement("pre");
+  preA.setAttribute("data-tool-result", "true");
+  preA.setAttribute("data-tool-name", "request_approval");
+  preA.textContent = JSON.stringify({ approval_id: "moa-term-1", title: "Deploy prod", status: "approved" });
+  rowA.appendChild(preA);
+  root.appendChild(rowA);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (p) => opened.push(p) });
+  const cardA = rowA.querySelector("[data-t3-transcript-card]");
+  assert.equal(cardA.getAttribute("data-t3-card-status"), "Approved");
+  assert.equal(cardA.getAttribute("data-t3-card-openable"), "false");
+  cardA.click();
+  assert.equal(opened.length, 0, "directly-mounted Approved card must not dispatch on click");
+
+  // Case 2: Card updated via updateTranscriptCardStatus to Approved must not dispatch on click.
+  const rowB = doc.createElement("div");
+  const preB = doc.createElement("pre");
+  preB.setAttribute("data-tool-result", "true");
+  preB.setAttribute("data-tool-name", "request_approval");
+  preB.textContent = JSON.stringify({ approval_id: "moa-term-2", title: "Scale nodes", status: "pending" });
+  rowB.appendChild(preB);
+  root.appendChild(rowB);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (p) => opened.push(p) });
+  const cardB = rowB.querySelector("[data-t3-transcript-card]");
+  assert.equal(cardB.getAttribute("data-t3-card-status"), "Open");
+  updateTranscriptCardStatus(cardB, "Approved");
+  assert.equal(cardB.getAttribute("data-t3-card-openable"), "false");
+  cardB.click();
+  assert.equal(opened.length, 0, "status-updated Approved card must not dispatch on click");
+
+  // Case 3: Card transitioning from Open -> Approved via React-only fiber change must not dispatch on first click.
+  const rowC = doc.createElement("div");
+  const preC = doc.createElement("pre");
+  preC.setAttribute("data-tool-result", "true");
+  preC.setAttribute("data-tool-name", "request_approval");
+  preC.__reactProps$r6 = {
+    toolName: "request_approval",
+    result: { approval_id: "moa-term-3", title: "Rotate secret", status: "pending" },
+  };
+  preC.textContent = "approval";
+  rowC.appendChild(preC);
+  root.appendChild(rowC);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (p) => opened.push(p) });
+  const cardC = rowC.querySelector("[data-t3-transcript-card]");
+  assert.equal(cardC.getAttribute("data-t3-card-status"), "Open");
+  preC.__reactProps$r6 = {
+    toolName: "request_approval",
+    result: { approval_id: "moa-term-3", title: "Rotate secret", status: "approved" },
+  };
+  cardC.click();
+  assert.equal(opened.length, 0, "React-only transition to Approved must not dispatch on click");
+  const updatedCardC = rowC.querySelector("[data-t3-transcript-card]");
+  assert.equal(updatedCardC.getAttribute("data-t3-card-status"), "Approved");
+  assert.equal(updatedCardC.getAttribute("data-t3-card-openable"), "false");
+});

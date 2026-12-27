@@ -540,6 +540,7 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
         return;
       }
     }
+    if (!isCardElementOpenable(button)) return;
     const resolvedChatKey = resolveCardChatKey(button, initialChatKey);
     const liveKind = button.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : kind;
     const liveId = normaliseKeyPart(button.getAttribute?.("data-t3-card-id")) ?? card.id ?? null;
@@ -565,6 +566,16 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
   }
 
   return button;
+}
+
+function isCardElementOpenable(el) {
+  if (!el) return false;
+  const meta = cardClickMeta.get(el);
+  if (meta?.openable === false) return false;
+  if (el.getAttribute?.("data-t3-card-openable") === "false") return false;
+  const statusAttr = el.getAttribute?.("data-t3-card-status");
+  if (statusAttr && TERMINAL_STATUS_LABELS.has(statusAttr)) return false;
+  return true;
 }
 
 /**
@@ -2184,6 +2195,9 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
         enhanceTranscriptContainer(root, { doc, liveState, onOpenItem, chatKey });
         const replacement = sourceNodeCardEls.get(node) ?? null;
         if (replacement && replacement !== cardEl && (typeof root.contains !== "function" || root.contains(replacement))) {
+          if (!isCardElementOpenable(replacement)) {
+            return { handled: true, payload: null };
+          }
           return { handled: true, payload: buildCardPayloadFromElement(replacement, nodeChatKey) };
         }
         return { handled: true, payload: null };
