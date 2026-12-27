@@ -14,9 +14,11 @@ import {
   matchesJumpThread,
   requestOpenPillItem,
   requestTranscriptJump,
+  resolveCardChatKey,
   resolveCardStatus,
   startTranscriptJumpObserver,
   subscribeOpenPillItem,
+  subscribeTranscriptJump,
   updateTranscriptCardStatus,
 } from "../src/transcript-cards.mjs";
 
@@ -327,4 +329,229 @@ test("startTranscriptJumpObserver waits for async card mount, scrolls, highlight
   assert.equal(card.classList.contains("t3-transcript-card--highlight"), true);
   stopHighlight();
   assert.equal(card.classList.contains("t3-transcript-card--highlight"), false);
+});
+
+test("mo-ehbysv R1: collapsed tool rows show card with raw JSON hidden behind toggle, including inside details", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const toolPre = doc.createElement("pre");
+  toolPre.setAttribute("data-tool-name", "momento__ask_user_question");
+  toolPre.textContent = JSON.stringify({
+    question_id: "moq-raw1",
+    title: "Choose deployment target",
+    status: "open",
+  });
+  root.appendChild(toolPre);
+
+  const details = doc.createElement("details");
+  const summary = doc.createElement("summary");
+  summary.textContent = "momento__ask_user_question";
+  const innerPre = doc.createElement("pre");
+  innerPre.setAttribute("data-tool-result", "true");
+  innerPre.textContent = JSON.stringify({
+    question_id: "moq-det1",
+    title: "Inside collapsed details",
+    status: "open",
+  });
+  details.appendChild(summary);
+  details.appendChild(innerPre);
+  root.appendChild(details);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-raw" });
+  assert.equal(count, 2);
+
+  // Raw JSON node is hidden by default and toggle reveals/hides it cleanly.
+  assert.equal(toolPre.hidden, true);
+  assert.equal(toolPre.getAttribute("data-t3-card-raw-hidden"), "true");
+  const toggleBtn = root.querySelector("[data-t3-card-raw-toggle]");
+  assert.ok(toggleBtn);
+  assert.equal(toggleBtn.textContent, "Show raw");
+  assert.equal(toggleBtn.getAttribute("aria-expanded"), "false");
+  toggleBtn.dispatch("click");
+  assert.equal(toolPre.hidden, false);
+  assert.equal(toolPre.getAttribute("data-t3-card-raw-hidden"), "false");
+  assert.equal(toggleBtn.textContent, "Hide raw");
+  assert.equal(toggleBtn.getAttribute("aria-expanded"), "true");
+  toggleBtn.dispatch("click");
+  assert.equal(toolPre.hidden, true);
+
+  // Card for inner <pre> inside <details> is mounted OUTSIDE <details> so it stays visible while collapsed.
+  const detailsCardHost = root.children.find(
+    (c) => c.getAttribute("data-t3-card-host") === "true" && c.querySelector("[data-t3-card-id='moq-det1']"),
+  );
+  assert.ok(detailsCardHost, "card host should be hoisted before collapsed <details>");
+  assert.equal(detailsCardHost.parentNode, root);
+  assert.equal(innerPre.hidden, true);
+});
+
+test("mo-ehbysv R1: findMatchingTranscriptCard matches strictly by exact ID and waits for late mount", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const wrongCard = buildTranscriptCardElement(doc, {
+    kind: "question",
+    id: "moq-wrong",
+    title: "Other open question",
+    status: "Open",
+  });
+  root.appendChild(wrongCard);
+
+  // Must NOT highlight wrongCard while waiting for moq-target.
+  assert.equal(findMatchingTranscriptCard(root, { kind: "question", id: "moq-target" }), null);
+
+  let found = null;
+  let observerCb = null;
+  class FakeMO {
+    constructor(cb) { observerCb = cb; }
+    observe() {}
+    disconnect() {}
+  }
+  const cancel = startTranscriptJumpObserver({
+    root,
+    target: { kind: "question", id: "moq-target" },
+    MutationObserverImpl: FakeMO,
+    setTimeoutImpl: () => 1,
+    clearTimeoutImpl: () => {},
+    onFound: (el) => { found = el; },
+  });
+  assert.equal(found, null);
+  assert.equal(wrongCard.getAttribute("data-t3-card-highlighted"), null);
+
+  const targetCard = buildTranscriptCardElement(doc, {
+    kind: "question",
+    id: "moq-target",
+    title: "Target question",
+    status: "Open",
+  });
+  root.appendChild(targetCard);
+  observerCb();
+  assert.equal(found, targetCard);
+  assert.equal(targetCard.getAttribute("data-t3-card-highlighted"), "true");
+  assert.equal(wrongCard.getAttribute("data-t3-card-highlighted"), null);
+  cancel();
+});
+
+test("mo-ehbysv R1: card clicks include owning pane chatKey from DOM or option", () => {
+  const doc = makeFakeDoc();
+  const pane = doc.createElement("div");
+  pane.setAttribute("data-t3-chat-key", "hq0:pane-right");
+
+  const cardEl = buildTranscriptCardElement(doc, {
+    kind: "question",
+    id: "moq-pane1",
+    title: "Scoped question",
+    status: "Open",
+  });
+  pane.appendChild(cardEl);
+
+  const received = [];
+  const unsub = subscribeOpenPillItem((p) => received.push(p));
+  try {
+    cardEl.dispatch("click");
+    assert.equal(received.length, 1);
+    assert.equal(received[0].chatKey, "hq0:pane-right");
+    assert.equal(resolveCardChatKey(cardEl), "hq0:pane-right");
+  } finally {
+    unsub();
+  }
+});
+
+test("mo-ehbysv R1: Momento approvals with moq- ID classify as approval tab", () => {
+  const byKind = detectTranscriptCard(JSON.stringify({
+    id: "moq-appr1",
+    kind: "approval",
+    title: "Approve production deploy",
+    status: "open",
+  }));
+  assert.ok(byKind);
+  assert.equal(byKind.kind, "approval");
+  assert.equal(byKind.id, "moq-appr1");
+  assert.equal(byKind.entryKey, "momento:moq-appr1");
+
+  const byPayload = detectTranscriptCard(JSON.stringify({
+    question_id: "moq-appr2",
+    approval: { action: "grant_secret", duration_select: { requested_seconds: 3600 } },
+    title: "Grant token",
+    status: "open",
+  }));
+  assert.ok(byPayload);
+  assert.equal(byPayload.kind, "approval");
+  assert.equal(byPayload.id, "moq-appr2");
+  assert.equal(byPayload.entryKey, "momento:moq-appr2");
+});
+
+test("mo-ehbysv R1: answered/resolved event IDs do not corrupt and reconcile earlier Open badges", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // Open question card rendered first.
+  const openNode = doc.createElement("pre");
+  openNode.setAttribute("data-tool-name", "momento__ask_user_question");
+  openNode.textContent = JSON.stringify({
+    question_id: "moq-clean1",
+    title: "Pick region",
+    status: "open",
+  });
+  root.appendChild(openNode);
+
+  // Adjacent sibling spans without whitespace between them (previously concatenated to moq-clean1answered).
+  const answeredNode = doc.createElement("div");
+  answeredNode.setAttribute("data-t3-system-event", "question.answered");
+  const idSpan = doc.createElement("span");
+  idSpan.textContent = "moq-clean1";
+  const statusSpan = doc.createElement("span");
+  statusSpan.textContent = "answered";
+  answeredNode.appendChild(idSpan);
+  answeredNode.appendChild(statusSpan);
+  root.appendChild(answeredNode);
+
+  enhanceTranscriptContainer(root, { doc });
+  const cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-clean1");
+  assert.equal(cards[0].getAttribute("data-t3-card-status"), "Answered");
+  assert.equal(cards[1].getAttribute("data-t3-card-id"), "moq-clean1");
+  assert.equal(cards[1].getAttribute("data-t3-card-status"), "Answered");
+
+  // Approval resolved status reconciliation via resolvedStatuses Map & entryKey.
+  const approvalCard = {
+    kind: "approval",
+    id: "moq-appr-done",
+    entryKey: "momento:moq-appr-done",
+    status: "Open",
+  };
+  assert.equal(
+    resolveCardStatus(approvalCard, { resolvedStatuses: new Map([["momento:moq-appr-done", "Approved"]]) }),
+    "Approved",
+  );
+  assert.equal(
+    resolveCardStatus(approvalCard, { resolvedStatuses: new Map([["moq-appr-done", "Denied"]]) }),
+    "Denied",
+  );
+  assert.equal(
+    resolveCardStatus(approvalCard, { settledQuestionIds: new Set(["moq-appr-done"]) }),
+    "Closed",
+  );
+});
+
+test("mo-ehbysv R1: subscribeTranscriptJump notifies listeners immediately on requestTranscriptJump", () => {
+  cancelTranscriptJump();
+  const seen = [];
+  const unsub = subscribeTranscriptJump((j) => seen.push(j));
+  try {
+    requestTranscriptJump({
+      environmentId: "hq0",
+      threadId: "thr-current",
+      kind: "approval",
+      id: "moq-jump-appr",
+    });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].threadId, "thr-current");
+    assert.equal(seen[0].kind, "approval");
+    assert.equal(seen[0].id, "moq-jump-appr");
+  } finally {
+    unsub();
+    cancelTranscriptJump();
+  }
 });

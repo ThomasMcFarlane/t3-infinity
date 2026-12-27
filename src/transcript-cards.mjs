@@ -36,12 +36,24 @@ const STATUS_MAP = Object.freeze({
   approved: "Approved",
   granted: "Approved",
   denied: "Denied",
+  declined: "Denied",
   rejected: "Denied",
   expired: "Expired",
   closed: "Closed",
   cancelled: "Closed",
   canceled: "Closed",
+  dismissed: "Closed",
 });
+
+const TERMINAL_STATUS_LABELS = new Set(["Answered", "Approved", "Denied", "Expired", "Closed"]);
+
+const APPROVAL_PAYLOAD_FIELD_RE = /["']?(?:kind|type|category|request_kind|requestKind)["']?\s*[:=]\s*["']?approval["']?|["']?(?:approval_spec|approvalSpec|grant_scope|duration_select|is_approval|isApproval)["']?\s*[:=]/i;
+const ANSWERED_EVENT_RE = /\b(?:question[._-]answered|status\s*[:=]\s*["']?answered["']?)\b/i;
+const CANCELLED_EVENT_RE = /\b(?:question[._-](?:cancelled|canceled|dismissed)|approval[._-](?:cancelled|canceled|dismissed))\b/i;
+const APPROVED_EVENT_RE = /\b(?:approval\s+(?:approved|granted)|approval[._-](?:approved|granted|resolved))\b/i;
+const DENIED_EVENT_RE = /\b(?:approval\s+(?:denied|declined|rejected)|approval[._-](?:denied|declined|rejected))\b/i;
+const EXPIRED_EVENT_RE = /\b(?:approval\s+expired|approval[._-]expired)\b/i;
+const CHAT_KEY_ATTRS = ["data-t3-chat-key", "data-chat-key", "data-thread-key", "data-t3-pill-chat-key"];
 
 const STATUS_TONE_MAP = Object.freeze({
   Open: "open",
@@ -53,6 +65,7 @@ const STATUS_TONE_MAP = Object.freeze({
 });
 
 const openPillListeners = new Set();
+const transcriptJumpListeners = new Set();
 let pendingJump = null;
 let jumpGeneration = 0;
 
@@ -97,14 +110,84 @@ function tryExtractTitleFromJson(text) {
       ?? parsed.approvalId
       ?? (typeof parsed.id === "string" && (QUESTION_ID_RE.test(parsed.id) || APPROVAL_ID_RE.test(parsed.id)) ? parsed.id : null);
     const status = parsed.status ?? parsed.state ?? parsed.decision ?? null;
+    const rawKind = String(
+      parsed.kind
+      ?? parsed.type
+      ?? parsed.category
+      ?? parsed.request_kind
+      ?? parsed.requestKind
+      ?? "",
+    ).trim().toLowerCase();
+    const isApproval = rawKind === "approval"
+      || rawKind === "secret_request"
+      || rawKind === "approval_request"
+      || parsed.is_approval === true
+      || parsed.isApproval === true
+      || (parsed.approval != null && typeof parsed.approval === "object")
+      || parsed.approval_spec != null
+      || parsed.approvalSpec != null
+      || parsed.duration_select != null
+      || parsed.grant_scope != null
+      || (Array.isArray(parsed.prompts) && parsed.prompts.some((p) => {
+        const pk = String(p?.kind ?? p?.type ?? "").trim().toLowerCase();
+        return pk === "approval" || p?.input_type === "duration_select";
+      }))
+      || (Array.isArray(parsed.questions) && parsed.questions.some((q) => {
+        const qk = String(q?.kind ?? q?.type ?? "").trim().toLowerCase();
+        return qk === "approval";
+      }));
     return {
       title: typeof candidate === "string" && candidate.trim() ? candidate.trim() : null,
       id: typeof id === "string" && id.trim() ? id.trim() : null,
       status: typeof status === "string" && status.trim() ? status.trim() : null,
+      isApproval,
     };
   } catch {
     return null;
   }
+}
+
+/**
+ * Extract readable text from a DOM node without concatenating adjacent child elements
+ * (which otherwise corrupts IDs like `moq-abc123` + `answered` -> `moq-abc123answered`).
+ */
+function extractCleanNodeText(node) {
+  if (!node) return "";
+  const children = node.childNodes && node.childNodes.length > 0
+    ? node.childNodes
+    : node.children;
+  if (!children || children.length === 0) {
+    return String(node.textContent ?? "");
+  }
+  const parts = [];
+  for (const child of children) {
+    const part = extractCleanNodeText(child).trim();
+    if (part) parts.push(part);
+  }
+  // Fall back to direct textContent if childNodes was empty/unpopulated in a stub DOM.
+  if (parts.length === 0) {
+    return String(node.textContent ?? "");
+  }
+  const directOwn = typeof node._textContent === "string" ? node._textContent.trim() : "";
+  if (directOwn) parts.unshift(directOwn);
+  return parts.join(" ");
+}
+
+/**
+ * Walk DOM ancestors to find the owning split-pane chatKey, falling back to `fallback`.
+ */
+export function resolveCardChatKey(el, fallback = null) {
+  let cur = el;
+  while (cur) {
+    if (typeof cur.getAttribute === "function") {
+      for (const attr of CHAT_KEY_ATTRS) {
+        const val = normaliseKeyPart(cur.getAttribute(attr));
+        if (val) return val;
+      }
+    }
+    cur = cur.parentNode ?? null;
+  }
+  return normaliseKeyPart(fallback);
 }
 
 /**
@@ -117,31 +200,39 @@ export function detectTranscriptCard(rawText, options = {}) {
   if (!text) return null;
 
   const toolName = typeof options.toolName === "string" ? options.toolName.trim() : "";
-  const combined = toolName ? `${toolName}\n${text}` : text;
+  const explicitId = normaliseKeyPart(options.explicitId);
+  const explicitStatus = normaliseKeyPart(options.explicitStatus);
+  const explicitEventType = normaliseKeyPart(options.eventType);
+  const combined = [toolName, explicitEventType, text].filter(Boolean).join("\n");
 
+  const jsonMeta = tryExtractTitleFromJson(text);
   const hasQuestionTool = QUESTION_TOOL_RE.test(combined);
   const questionIdMatch = QUESTION_ID_RE.exec(combined);
   const hasApprovalTool = APPROVAL_TOOL_RE.test(combined);
   const approvalIdMatch = APPROVAL_ID_RE.exec(combined);
   const hasApprovalPhrase = APPROVAL_PHRASE_RE.test(combined);
+  const hasApprovalPayload = Boolean(jsonMeta?.isApproval) || APPROVAL_PAYLOAD_FIELD_RE.test(combined);
 
-  // Require an explicit tool name, Momento question/approval ID, or clear approval phrase.
-  if (!hasQuestionTool && !questionIdMatch && !hasApprovalTool && !approvalIdMatch && !hasApprovalPhrase) {
+  // Require an explicit tool name, Momento question/approval ID, approval payload, or clear approval phrase.
+  if (!hasQuestionTool && !questionIdMatch && !hasApprovalTool && !approvalIdMatch && !hasApprovalPhrase && !hasApprovalPayload && !explicitId) {
     return null;
   }
 
-  // Prefer approval classification when explicit approval tool/id is present and no question tool/id.
-  let kind;
-  if (hasQuestionTool || (questionIdMatch && !hasApprovalTool && !approvalIdMatch)) {
-    kind = "question";
-  } else {
-    kind = "approval";
-  }
+  // Classify Momento approvals as "approval" even when their ID starts with `moq-`.
+  const hasAnyApprovalSignal = hasApprovalPayload
+    || hasApprovalTool
+    || Boolean(approvalIdMatch)
+    || hasApprovalPhrase
+    || APPROVED_EVENT_RE.test(combined)
+    || DENIED_EVENT_RE.test(combined)
+    || EXPIRED_EVENT_RE.test(combined);
 
-  const jsonMeta = tryExtractTitleFromJson(text);
+  const kind = hasAnyApprovalSignal ? "approval" : "question";
+
   const fieldIdMatch = REQUEST_ID_FIELD_RE.exec(combined);
-  const id = jsonMeta?.id
-    ?? (kind === "question" ? questionIdMatch?.[1] : approvalIdMatch?.[1])
+  const id = explicitId
+    ?? jsonMeta?.id
+    ?? (kind === "approval" ? (approvalIdMatch?.[1] ?? questionIdMatch?.[1]) : questionIdMatch?.[1])
     ?? fieldIdMatch?.[1]
     ?? null;
 
@@ -179,16 +270,18 @@ export function detectTranscriptCard(rawText, options = {}) {
   const title = truncateText(rawTitle || fallbackTitle);
 
   const statusFieldMatch = STATUS_FIELD_RE.exec(combined);
-  const statusText = jsonMeta?.status ?? statusFieldMatch?.[1] ?? (
-    /\bquestion\.answered\b/i.test(combined)
+  const statusText = explicitStatus ?? jsonMeta?.status ?? statusFieldMatch?.[1] ?? (
+    ANSWERED_EVENT_RE.test(combined)
       ? "answered"
-      : /\bapproval\s+(?:approved|granted)\b/i.test(combined)
+      : APPROVED_EVENT_RE.test(combined)
         ? "approved"
-        : /\bapproval\s+(?:denied|rejected)\b/i.test(combined)
+        : DENIED_EVENT_RE.test(combined)
           ? "denied"
-          : /\bapproval\s+expired\b/i.test(combined)
+          : EXPIRED_EVENT_RE.test(combined)
             ? "expired"
-            : "open"
+            : CANCELLED_EVENT_RE.test(combined)
+              ? "closed"
+              : "open"
   );
   const status = normaliseStatusLabel(statusText, "Open");
   const entryKey = kind === "approval" && id
@@ -199,6 +292,7 @@ export function detectTranscriptCard(rawText, options = {}) {
     kind,
     id,
     entryKey,
+    chatKey: normaliseKeyPart(options.chatKey),
     title,
     status,
     statusTone: STATUS_TONE_MAP[status] ?? "open",
@@ -233,12 +327,15 @@ export function resolveCardStatus(card, liveState = null) {
     resolvedStatuses = null,
   } = liveState;
 
-  if (card.id && resolvedStatuses) {
-    const resolved = resolvedStatuses instanceof Map
-      ? resolvedStatuses.get(card.id)
-      : resolvedStatuses[card.id];
-    if (typeof resolved === "string" && resolved.trim()) {
-      return normaliseStatusLabel(resolved, card.status);
+  if (resolvedStatuses) {
+    const keys = [card.id, card.entryKey].filter(Boolean);
+    for (const key of keys) {
+      const resolved = resolvedStatuses instanceof Map
+        ? resolvedStatuses.get(key)
+        : resolvedStatuses[key];
+      if (typeof resolved === "string" && resolved.trim()) {
+        return normaliseStatusLabel(resolved, card.status);
+      }
     }
   }
 
@@ -258,13 +355,21 @@ export function resolveCardStatus(card, liveState = null) {
         ? momentoApprovals.find((q) => q?.id === card.id)
         : null;
       if (momentoMatch) {
-        return momentoMatch.expired ? "Expired" : "Open";
+        if (momentoMatch.expired) return "Expired";
+        const matchStatus = momentoMatch.status ?? momentoMatch.decision ?? null;
+        return matchStatus ? normaliseStatusLabel(matchStatus, "Open") : "Open";
       }
       const hostMatch = Array.isArray(hostApprovals)
         ? hostApprovals.find((item) => item?.requestId === card.id || `host:${item?.requestId}` === card.entryKey)
         : null;
       if (hostMatch) {
-        return hostMatch.expired ? "Expired" : "Open";
+        if (hostMatch.expired) return "Expired";
+        const matchStatus = hostMatch.status ?? hostMatch.decision ?? null;
+        return matchStatus ? normaliseStatusLabel(matchStatus, "Open") : "Open";
+      }
+      if (settledQuestionIds && typeof settledQuestionIds.has === "function" && settledQuestionIds.has(card.id)) {
+        const current = normaliseStatusLabel(card.status, "Open");
+        return current !== "Open" ? current : "Closed";
       }
     }
     return normaliseStatusLabel(card.status, "Open");
@@ -317,12 +422,13 @@ function createSvgIcon(doc, kind) {
 /**
  * Build a compact, accessible, XSS-safe DOM button for a transcript card.
  */
-export function buildTranscriptCardElement(doc, card, { onOpenItem = null } = {}) {
+export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatKey = null } = {}) {
   if (!doc || !card) return null;
   const kind = card.kind === "approval" ? "approval" : "question";
   const status = normaliseStatusLabel(card.status, "Open");
   const statusTone = STATUS_TONE_MAP[status] ?? "open";
   const label = formatCardLabel(card);
+  const initialChatKey = normaliseKeyPart(chatKey ?? card.chatKey);
 
   const button = doc.createElement("button");
   button.type = "button";
@@ -335,6 +441,9 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null } = {}
   }
   if (card.entryKey) {
     button.setAttribute("data-t3-card-entry-key", card.entryKey);
+  }
+  if (initialChatKey) {
+    button.setAttribute("data-t3-chat-key", initialChatKey);
   }
   button.setAttribute("aria-label", `${label} (${status})`);
 
@@ -370,10 +479,12 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null } = {}
 
   const handleClick = (event) => {
     event?.stopPropagation?.();
+    const resolvedChatKey = resolveCardChatKey(button, initialChatKey);
     const payload = {
       kind,
       id: card.id ?? null,
       entryKey: card.entryKey ?? null,
+      chatKey: resolvedChatKey,
       title: card.title ?? "",
     };
     if (typeof onOpenItem === "function") {
@@ -452,6 +563,14 @@ export function requestOpenPillItem(payload) {
 
 /* ---- Sidebar "needs you" -> jump to transcript card & highlight ---- */
 
+export function subscribeTranscriptJump(listener) {
+  if (typeof listener !== "function") return () => {};
+  transcriptJumpListeners.add(listener);
+  return () => {
+    transcriptJumpListeners.delete(listener);
+  };
+}
+
 export function requestTranscriptJump(target, { now = Date.now(), ttlMs = DEFAULT_JUMP_TTL_MS } = {}) {
   if (!target || typeof target !== "object") return null;
   const environmentId = normaliseKeyPart(target.environmentId);
@@ -468,9 +587,17 @@ export function requestTranscriptJump(target, { now = Date.now(), ttlMs = DEFAUL
     threadId,
     kind: target.kind === "approval" ? "approval" : "question",
     id: normaliseKeyPart(target.id),
+    entryKey: normaliseKeyPart(target.entryKey),
     label: typeof target.label === "string" ? target.label.trim() : null,
     expiresAt: now + ttlMs,
   };
+  for (const listener of transcriptJumpListeners) {
+    try {
+      listener(pendingJump);
+    } catch {
+      // Isolate listener errors.
+    }
+  }
   return pendingJump;
 }
 
@@ -513,9 +640,15 @@ export function findMatchingTranscriptCard(root, jumpTarget) {
   const cards = [...root.querySelectorAll("[data-t3-transcript-card]")];
   if (cards.length === 0) return null;
 
-  if (jumpTarget?.id) {
-    const byId = cards.find((el) => el.getAttribute?.("data-t3-card-id") === jumpTarget.id);
-    if (byId) return byId;
+  const exactId = normaliseKeyPart(jumpTarget?.id);
+  if (exactId) {
+    return cards.find((el) => {
+      const cardId = el.getAttribute?.("data-t3-card-id");
+      const entryKey = el.getAttribute?.("data-t3-card-entry-key");
+      return cardId === exactId
+        || entryKey === exactId
+        || (entryKey && (entryKey === `momento:${exactId}` || entryKey === `host:${exactId}`));
+    }) ?? null;
   }
 
   const targetKind = jumpTarget?.kind === "approval" ? "approval" : (jumpTarget?.kind === "question" ? "question" : null);
@@ -640,27 +773,53 @@ const CANDIDATE_SELECTOR = [
   "[data-tool-call]",
   "[data-tool-name]",
   "[data-tool-result]",
+  "[data-tool-row]",
+  "[data-tool-summary]",
   "[data-t3-system-event]",
   "[data-message-role='tool']",
   "[data-message-role='assistant']",
+  "summary",
   "pre",
 ].join(", ");
+
+function shouldCollapseRawNode(node) {
+  if (!node) return false;
+  const tag = String(node.tagName ?? "").toUpperCase();
+  if (tag === "PRE") return true;
+  if (typeof node.getAttribute === "function") {
+    if (
+      node.getAttribute("data-tool-call") !== null
+      || node.getAttribute("data-tool-result") !== null
+      || node.getAttribute("data-tool-name") !== null
+      || node.getAttribute("data-tool-row") !== null
+      || node.getAttribute("data-message-role") === "tool"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Scan a transcript container and attach compact interactive cards for detected
  * Momento questions and approval requests. Idempotent and safe to run repeatedly.
  */
-export function enhanceTranscriptContainer(root, { doc = globalThis.document, liveState = null, onOpenItem = null } = {}) {
+export function enhanceTranscriptContainer(root, { doc = globalThis.document, liveState = null, onOpenItem = null, chatKey = null } = {}) {
   if (!root || !doc || typeof root.querySelectorAll !== "function") return 0;
   let enhancedCount = 0;
 
   // Refresh status badges on already-rendered cards.
-  const existingCards = root.querySelectorAll("[data-t3-transcript-card]");
+  const existingCards = [...root.querySelectorAll("[data-t3-transcript-card]")];
+  const cardsById = new Map();
   for (const cardEl of existingCards) {
     const kind = cardEl.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : "question";
     const id = cardEl.getAttribute?.("data-t3-card-id") || null;
     const entryKey = cardEl.getAttribute?.("data-t3-card-entry-key") || null;
     const currentStatus = cardEl.getAttribute?.("data-t3-card-status") || "Open";
+    if (id) {
+      if (!cardsById.has(id)) cardsById.set(id, []);
+      cardsById.get(id).push(cardEl);
+    }
     const nextStatus = resolveCardStatus({ kind, id, entryKey, status: currentStatus }, liveState);
     if (nextStatus !== currentStatus) {
       updateTranscriptCardStatus(cardEl, nextStatus);
@@ -672,26 +831,136 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
     if (!node || node.getAttribute?.("data-t3-card-enhanced") === "true") continue;
     if (node.closest?.("[data-t3-transcript-card]") || node.closest?.("[data-t3-card-host]")) continue;
     if (node.querySelector?.("[data-t3-transcript-card]")) continue;
+    // Skip outer assistant message wrappers that already contain specific tool/pre nodes.
+    if (
+      node.getAttribute?.("data-message-role") === "assistant"
+      && node.querySelector?.("pre, [data-tool-call], [data-tool-result], [data-tool-name], [data-tool-row]")
+    ) {
+      continue;
+    }
+    // Skip <summary> inside a <details> whose body already has a detectable tool/pre card.
+    if (
+      String(node.tagName ?? "").toUpperCase() === "SUMMARY"
+      && node.parentNode
+      && String(node.parentNode.tagName ?? "").toUpperCase() === "DETAILS"
+      && node.parentNode.querySelector?.("[data-t3-transcript-card], pre[data-tool-result], pre[data-tool-call], pre[data-tool-name], [data-tool-result], [data-tool-call]")
+    ) {
+      continue;
+    }
 
-    const toolName = node.getAttribute?.("data-tool-name") ?? "";
-    const text = node.textContent ?? "";
-    const detected = detectTranscriptCard(text, { toolName });
+    const toolName = node.getAttribute?.("data-tool-name")
+      ?? node.getAttribute?.("data-tool-title")
+      ?? "";
+    const explicitId = node.getAttribute?.("data-question-id")
+      ?? node.getAttribute?.("data-approval-id")
+      ?? node.getAttribute?.("data-request-id")
+      ?? node.getAttribute?.("data-card-id")
+      ?? null;
+    const explicitStatus = node.getAttribute?.("data-status")
+      ?? node.getAttribute?.("data-decision")
+      ?? null;
+    const eventType = node.getAttribute?.("data-event-type")
+      ?? node.getAttribute?.("data-t3-system-event")
+      ?? null;
+    const ariaLabel = node.getAttribute?.("aria-label") ?? "";
+    const cleanText = extractCleanNodeText(node);
+    const text = ariaLabel && !cleanText.includes(ariaLabel)
+      ? `${ariaLabel}\n${cleanText}`.trim()
+      : cleanText;
+    const nodeChatKey = resolveCardChatKey(node, chatKey);
+
+    const detected = detectTranscriptCard(text, {
+      toolName,
+      explicitId,
+      explicitStatus,
+      eventType,
+      chatKey: nodeChatKey,
+    });
     if (!detected) continue;
+
+    // Reconcile terminal statuses discovered in later transcript events back onto earlier cards.
+    if (detected.id && TERMINAL_STATUS_LABELS.has(detected.status)) {
+      const priorCards = cardsById.get(detected.id);
+      if (priorCards) {
+        for (const prior of priorCards) {
+          if (prior.getAttribute?.("data-t3-card-status") === "Open") {
+            updateTranscriptCardStatus(prior, detected.status);
+          }
+        }
+      }
+    }
 
     detected.status = resolveCardStatus(detected, liveState);
     detected.statusTone = STATUS_TONE_MAP[detected.status] ?? "open";
 
-    const cardEl = buildTranscriptCardElement(doc, detected, { onOpenItem });
+    const cardEl = buildTranscriptCardElement(doc, detected, { onOpenItem, chatKey: nodeChatKey });
     if (!cardEl) continue;
 
     const host = doc.createElement("div");
     host.className = "t3-transcript-card-host";
     host.setAttribute("data-t3-card-host", "true");
+    if (nodeChatKey) {
+      host.setAttribute("data-t3-chat-key", nodeChatKey);
+    }
     host.appendChild(cardEl);
 
-    if (node.parentNode && typeof node.parentNode.insertBefore === "function") {
-      node.parentNode.insertBefore(host, node);
+    // Hide full raw JSON / tool payload by default with an explicit expandable toggle.
+    if (shouldCollapseRawNode(node)) {
+      node.setAttribute?.("data-t3-card-raw-hidden", "true");
+      node.hidden = true;
+      const rawToggle = doc.createElement("button");
+      rawToggle.type = "button";
+      rawToggle.className = "t3-transcript-card-raw-toggle";
+      rawToggle.setAttribute("data-t3-card-raw-toggle", "true");
+      rawToggle.setAttribute("aria-expanded", "false");
+      rawToggle.textContent = "Show raw";
+      const onToggleRaw = (event) => {
+        event?.stopPropagation?.();
+        const isHidden = node.getAttribute?.("data-t3-card-raw-hidden") !== "false";
+        if (isHidden) {
+          node.setAttribute?.("data-t3-card-raw-hidden", "false");
+          node.hidden = false;
+          rawToggle.setAttribute("aria-expanded", "true");
+          rawToggle.textContent = "Hide raw";
+        } else {
+          node.setAttribute?.("data-t3-card-raw-hidden", "true");
+          node.hidden = true;
+          rawToggle.setAttribute("aria-expanded", "false");
+          rawToggle.textContent = "Show raw";
+        }
+      };
+      if (typeof rawToggle.addEventListener === "function") {
+        rawToggle.addEventListener("click", onToggleRaw);
+      } else {
+        rawToggle.onclick = onToggleRaw;
+      }
+      host.appendChild(rawToggle);
+    }
+
+    // If the candidate lives inside a collapsed <details>, mount the card host before
+    // the <details> element so the card remains visible while the raw block is collapsed.
+    const parent = node.parentNode;
+    const isInsideDetails = parent
+      && String(parent.tagName ?? "").toUpperCase() === "DETAILS"
+      && String(node.tagName ?? "").toUpperCase() !== "SUMMARY"
+      && parent.parentNode
+      && typeof parent.parentNode.insertBefore === "function";
+
+    if (isInsideDetails) {
+      parent.parentNode.insertBefore(host, parent);
       node.setAttribute?.("data-t3-card-enhanced", "true");
+      if (detected.id) {
+        if (!cardsById.has(detected.id)) cardsById.set(detected.id, []);
+        cardsById.get(detected.id).push(cardEl);
+      }
+      enhancedCount += 1;
+    } else if (parent && typeof parent.insertBefore === "function") {
+      parent.insertBefore(host, node);
+      node.setAttribute?.("data-t3-card-enhanced", "true");
+      if (detected.id) {
+        if (!cardsById.has(detected.id)) cardsById.set(detected.id, []);
+        cardsById.get(detected.id).push(cardEl);
+      }
       enhancedCount += 1;
     }
   }
@@ -707,12 +976,13 @@ export function startTranscriptCardObserver({
   doc = globalThis.document,
   getLiveState = () => null,
   onOpenItem = null,
+  chatKey = null,
   MutationObserverImpl = globalThis.MutationObserver,
 } = {}) {
   if (!root || !doc) return () => {};
 
   const runScan = () => {
-    enhanceTranscriptContainer(root, { doc, liveState: getLiveState(), onOpenItem });
+    enhanceTranscriptContainer(root, { doc, liveState: getLiveState(), onOpenItem, chatKey });
   };
 
   runScan();

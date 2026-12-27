@@ -1170,7 +1170,12 @@ export function selectPendingThread(thread) {
     item.ref.environmentId === thread.environmentId && item.ref.threadId === thread.id);
   if (request) {
     selectRequest(request);
-    const kind = request.kind === "approval" || request.kind === "secret_request"
+    const kind = (
+      request.kind === "approval"
+      || request.kind === "secret_request"
+      || request.category === "approval"
+      || request.isApproval === true
+    )
       ? "approval"
       : "question";
     requestTranscriptJump({
@@ -1239,7 +1244,12 @@ export function pendingFallbackRow({ jsx, group, labelsById, navigate, current }
       onClick: () => {
         selectRequest(group.requests[0]);
         const first = group.requests[0];
-        const kind = first?.kind === "approval" || first?.kind === "secret_request"
+        const kind = (
+          first?.kind === "approval"
+          || first?.kind === "secret_request"
+          || first?.category === "approval"
+          || first?.isApproval === true
+        )
           ? "approval"
           : "question";
         requestTranscriptJump({

@@ -65,6 +65,12 @@ import {
 import { createHostApprovalsStore, serialiseHostApproval } from "../src/host-approvals.mjs";
 import { createVoiceDockStore } from "../src/voice-dock.mjs";
 import { createWidgetAttentionStore } from "../src/widget-attention.mjs";
+import {
+  cancelTranscriptJump,
+  getPendingTranscriptJump,
+  requestOpenPillItem,
+  requestTranscriptJump,
+} from "../src/transcript-cards.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
@@ -8526,4 +8532,198 @@ test("mo-plsitt: optional note input renders on single-choice and multi-choice p
     },
   });
   host3.cleanup();
+});
+
+test("mo-ehbysv R1: split-pane chatKey scoping opens only the clicked pane pill", () => {
+  const hostA = makeStatefulReact();
+  const hostB = makeStatefulReact();
+  const qA = {
+    id: "moq-pane-a",
+    status: "open",
+    title: "Pane A question",
+    chat_key: "hq0:thread-a",
+    thread_key: "hq0:thread-a",
+    prompts: [{ id: "p-a", question: "Pick A?", options: [{ id: "yes", label: "Yes" }] }],
+  };
+  const qB = {
+    id: "moq-pane-b",
+    status: "open",
+    title: "Pane B question",
+    chat_key: "hq0:thread-b",
+    thread_key: "hq0:thread-b",
+    prompts: [{ id: "p-b", question: "Pick B?", options: [{ id: "yes", label: "Yes" }] }],
+  };
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+  };
+  const renderA = () => {
+    hostA.reset();
+    const t = NativeBottomPill({
+      React: hostA.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey: "hq0:thread-a", threadId: "thread-a", environmentId: "hq0", scope: "thread" },
+      initialExpanded: false,
+      initialQuestions: [qA],
+      disableLiveUpdates: true,
+    });
+    hostA.flush();
+    return t;
+  };
+  const renderB = () => {
+    hostB.reset();
+    const t = NativeBottomPill({
+      React: hostB.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey: "hq0:thread-b", threadId: "thread-b", environmentId: "hq0", scope: "thread" },
+      initialExpanded: false,
+      initialQuestions: [qB],
+      disableLiveUpdates: true,
+    });
+    hostB.flush();
+    return t;
+  };
+
+  let treeA = renderA();
+  let treeB = renderB();
+  assert.equal(treeA.props["data-expanded"], "false");
+  assert.equal(treeB.props["data-expanded"], "false");
+  assert.equal(treeA.props["data-t3-chat-key"], "hq0:thread-a");
+  assert.equal(treeB.props["data-t3-chat-key"], "hq0:thread-b");
+
+  requestOpenPillItem({
+    kind: "question",
+    id: "moq-pane-a",
+    chatKey: "hq0:thread-a",
+    title: "Pane A question",
+  });
+  treeA = renderA();
+  treeB = renderB();
+  assert.equal(treeA.props["data-expanded"], "true");
+  assert.equal(treeB.props["data-expanded"], "false", "unrelated split pane pill must stay collapsed");
+
+  hostA.cleanup();
+  hostB.cleanup();
+});
+
+test("mo-ehbysv R1: moq- approval opens Approvals tab detail view even if event kind is question", () => {
+  const host = makeStatefulReact();
+  const moqApproval = {
+    id: "moq-appr-tab",
+    status: "open",
+    title: "Approve staging secret",
+    chat_key: "hq0:thread-appr",
+    thread_key: "hq0:thread-appr",
+    approval: {
+      action: "grant_secret",
+      summary: "Grant staging token",
+      options: [{ id: "approved", label: "Approve" }, { id: "declined", label: "Decline" }],
+    },
+    prompts: [],
+  };
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+  };
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey: "hq0:thread-appr", threadId: "thread-appr", environmentId: "hq0", scope: "thread" },
+      initialExpanded: false,
+      initialQuestions: [moqApproval],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return t;
+  };
+
+  let tree = render();
+  requestOpenPillItem({
+    kind: "question",
+    id: "moq-appr-tab",
+    chatKey: "hq0:thread-appr",
+    title: "Approve staging secret",
+  });
+  tree = render();
+  assert.equal(tree.props["data-expanded"], "true");
+  const popover = findOne(tree, (n) => n.props?.["data-t3-pill-popover"] === "true");
+  assert.ok(popover);
+  assert.equal(popover.props["data-t3-pill-active-tab"], "approval");
+  host.cleanup();
+});
+
+test("mo-ehbysv R1: current-thread sidebar jump consumes immediately and opens item detail with Back control", () => {
+  cancelTranscriptJump();
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    body: {
+      querySelectorAll() { return []; },
+    },
+  };
+  const host = makeStatefulReact();
+  const q = {
+    id: "moq-curr-jump",
+    status: "open",
+    title: "Current thread jump item",
+    chat_key: "hq0:thread-curr",
+    thread_key: "hq0:thread-curr",
+    prompts: [{ id: "p-curr", question: "Proceed?", options: [{ id: "yes", label: "Yes" }] }],
+  };
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+  };
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey: "hq0:thread-curr", threadId: "thread-curr", environmentId: "hq0", scope: "thread" },
+      initialExpanded: false,
+      initialQuestions: [q],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return t;
+  };
+
+  try {
+    let tree = render();
+    assert.equal(tree.props["data-expanded"], "false");
+
+    // Trigger jump targeting the CURRENT thread (chatKey and threadId do not change).
+    requestTranscriptJump({
+      environmentId: "hq0",
+      threadId: "thread-curr",
+      chatKey: "hq0:thread-curr",
+      kind: "question",
+      id: "moq-curr-jump",
+      label: "Current thread jump item",
+    });
+
+    assert.equal(getPendingTranscriptJump(), null, "current-thread jump must be consumed immediately");
+    tree = render();
+    assert.equal(tree.props["data-expanded"], "true");
+    const popover = findOne(tree, (n) => n.props?.["data-t3-pill-popover"] === "true");
+    assert.equal(popover.props["data-t3-pill-active-tab"], "input");
+    const backBtn = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
+    assert.ok(backBtn, "opened detail view must preserve Back-to-list control");
+  } finally {
+    host.cleanup();
+    cancelTranscriptJump();
+    globalThis.document = prevDoc;
+  }
 });
