@@ -6399,9 +6399,27 @@ export function CustomGroupCreator({ React, jsx, createPortal = null }) {
       closeSectionMenu();
     };
     const onKeyDown = (event) => {
-      if (event.key === "Escape") closeSectionMenu();
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeSectionMenu();
+        opener?.focus?.({ preventScroll: true });
+      }
     };
-    const onScroll = () => closeSectionMenu();
+    const opener = document.querySelector?.(
+      '[data-t3-section-menu][aria-expanded="true"], [data-t3-section-sort][aria-expanded="true"], [data-t3-section-visibility-btn][aria-expanded="true"]',
+    ) ?? document.activeElement;
+    const menu = menuRef.current;
+    if (menu && openMenu.rect) {
+      const { top, bottom } = openMenu.rect;
+      const below = window.innerHeight - bottom;
+      const height = menu.getBoundingClientRect().height;
+      menu.style.top = `${Math.max(8, height + 12 > below && top > below ? top - height - 4 : bottom + 4)}px`;
+    }
+    menuRef.current?.querySelector?.("button:not(:disabled)")?.focus?.({ preventScroll: true });
+    const onScroll = (event) => {
+      if (event.type === "resize" || event.target === document || event.target?.contains?.(opener)) closeSectionMenu();
+    };
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
     if (typeof window !== "undefined") {
@@ -6718,6 +6736,17 @@ export function CustomGroupCreator({ React, jsx, createPortal = null }) {
             ? "t3-section-menu-popover t3-section-visibility-popover"
             : "t3-section-menu-popover",
         "data-t3-section-menu-popover": openMenu.id,
+        onKeyDown: (event) => {
+          if (!["Home", "End", "ArrowDown", "ArrowUp"].includes(event.key)) return;
+          const buttons = [...event.currentTarget.querySelectorAll("button:not(:disabled)")];
+          if (!buttons.length) return;
+          event.preventDefault();
+          event.stopPropagation();
+          const index = buttons.indexOf(event.target);
+          const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+            : (index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length;
+          buttons[next].focus();
+        },
         "data-t3-section-menu-kind": openMenuKind,
         style: sectionMenuPopoverStyle(openMenu.rect, null, openMenuKind),
         onClick: (event) => event.stopPropagation(),

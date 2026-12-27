@@ -1673,3 +1673,12 @@ test("mo-ehbysv R6: collapsing to a requirement within baseline CSS paddingBotto
   assert.equal(scrollContainer.style.paddingBottom, "");
   assert.equal(scrollContainer.getAttribute("data-t3-highlight-clearance"), null);
 });
+
+test("mo-io70lm: nested question payloads keep the complete ID, title and terminal decision", () => {
+  const card = detectTranscriptCard(JSON.stringify({
+    question: { id: "moq-qa-region-1", title: "Which region?", status: "answered" },
+  }), { toolName: "ask_user_question" });
+  assert.equal(card.id, "moq-qa-region-1");
+  assert.equal(card.title, "Which region?");
+  assert.equal(card.status, "Answered");
+});

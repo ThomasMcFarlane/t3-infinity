@@ -1361,7 +1361,7 @@ test("mo-lsmwj9 R2 fixes: two-option approval card shows prompt & option descrip
   };
   const twoOptTree = openApprovalRow(renderTwoOpt(), renderTwoOpt, "momento:q-two-opt");
   const promptNode = findOne(twoOptTree, (n) => n.props?.["data-t3-approval-prompt"] === "true");
-  assert.equal(promptNode?.props?.children, "Grant prod-db write access for 1 hour?");
+  assert.equal(collectText(promptNode), "Grant prod-db write access for 1 hour?");
   const optDescNode = findOne(twoOptTree, (n) => n.props?.["data-t3-approval-option-descriptions"] === "true");
   const optDescText = JSON.stringify(optDescNode);
   assert.match(optDescText, /Approve/);
@@ -4111,7 +4111,7 @@ test("NativeBottomPill voice stop works against real createVoiceDockStore and pr
   const rejectHost = makeStatefulReact();
   const rejectStore = {
     requestNativeVoice({ action }) {
-      if (action === "toggle") return { handled: true, ok: true, action };
+      if (action === "start") return { handled: true, ok: true, action };
       return { handled: true, ok: false, error: "Stop rejected" };
     },
   };
@@ -5470,6 +5470,10 @@ test("mo-ftoz84: failed image URL is cleared when inactive and retried cleanly w
     // New question reusing same URL arrives -> open row -> retries cleanly and renders image
     emitQuestions([q2]);
     await new Promise((r) => setTimeout(r, 15));
+    // The empty pill must stay collapsed when new questions arrive.
+    const reopened = render();
+    assert.equal(findOne(reopened, (n) => n.props?.["data-t3-pill-question-row"]), null);
+    findOne(reopened, (n) => n.props?.["data-t3-pill-tab"] === "input").props.onClick({ preventDefault() {}, stopPropagation() {} });
     openQuestionRow(render(), render, "moq-retry-2");
     await new Promise((r) => setTimeout(r, 15));
     tree = render();
@@ -7619,19 +7623,44 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
     tree = render();
     assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"), null, `${label}: reopening approval after collapse resets to list view`);
 
-    // 3. Click Active ("own") tab -> renders list view directly, never detail
-    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "own").props.onClick({ preventDefault() {}, stopPropagation() {} });
-    tree = render();
-    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"), null);
-    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"), null);
-    assert.ok(findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-issue-id"])).length >= 1, `${label}: own tab renders issue list rows`);
+    // Check all visible children, including nested spans, independently of aria labels.
+    const perTab = issues.length / 2;
+    for (const [name, count] of [["input", expectedQuestionCount], ["approval", expectedApprovalCount], ["waiting", perTab]]) {
+      const button = findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === name);
+      assert.ok(button.props["aria-label"]);
+      assert.ok(findOne(button, (n) => n.type === "svg"));
+      assert.equal(collectText(button).trim(), String(count), name);
+    }
 
-    // 4. Click Waiting ("waiting") tab -> renders list view directly, never detail
-    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "waiting").props.onClick({ preventDefault() {}, stopPropagation() {} });
-    tree = render();
-    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"), null);
-    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"), null);
-    assert.ok(findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-issue-id"])).length >= 1, `${label}: waiting tab renders issue list rows`);
+    const click = (node) => {
+      node.props.onClick({ preventDefault() {}, stopPropagation() {} });
+      tree = render();
+    };
+    const select = (tab) => click(findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === tab));
+    const rows = () => findNodes(tree, (n) => n.props?.["data-t3-pill-task-row"]);
+    const open = () => {
+      assert.equal(rows().length, perTab);
+      assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-task-detail"]), null);
+      const row = rows().at(-1);
+      click(row);
+      assert.equal(rows().length, 0);
+      assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-task-detail"] === row.props["data-t3-pill-task-row"]));
+    };
+    for (const tab of ["own", "waiting"]) {
+      select(tab);
+      open();
+      const back = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]);
+      assert.equal(collectText(back), `All (${perTab})`);
+      click(back);
+      open();
+      select("input");
+      select(tab);
+      open();
+      select(tab);
+      assert.equal(tree.props["data-expanded"], "false");
+      select(tab);
+      assert.equal(rows().length, perTab);
+    }
 
     host.cleanup();
   };

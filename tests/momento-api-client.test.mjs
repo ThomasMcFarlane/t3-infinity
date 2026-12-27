@@ -250,3 +250,63 @@ test("mo-eij00q R4 #4: opaque delegated thread IDs with embedded %3A are never c
   );
   assert.deepEqual(scoped.items.map((i) => i.id), ["mo-delegated-live"]);
 });
+
+test("mo-io70lm: split panes share paginated reads and can leave independently", async () => {
+  const { createMomentoApiClient } = await import("../src/momento-api-client.mjs");
+  const urls = [];
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url, { signal }) => {
+      assert.equal(signal.aborted, false);
+      const cursor = new URL(url).searchParams.get("cursor");
+      urls.push(cursor);
+      const page = cursor ? { items: [{ id: "second" }] }
+        : { items: [{ id: "first" }], next_cursor: "next page" };
+      return new Response(JSON.stringify(page));
+    },
+  });
+  const pane = new AbortController();
+  const first = client.listQuestions({}, pane.signal);
+  const second = client.listQuestions();
+  pane.abort();
+  await assert.rejects(first, { name: "AbortError" });
+  assert.deepEqual(await second, [{ id: "first" }, { id: "second" }]);
+  assert.deepEqual(urls, [null, "next page"]);
+  await client.listQuestions();
+  assert.equal(urls.length, 4, "subsequent refresh must request fresh questions");
+});
+
+test("mo-io70lm: the final subscriber closes the shared stream", async () => {
+  const { createMomentoApiClient } = await import("../src/momento-api-client.mjs");
+  const signals = [];
+  const ready = Promise.withResolvers();
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    pollIntervalMs: 0,
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url, { signal }) => {
+      signals.push(signal);
+      return new Response(new ReadableStream({
+        start(controller) {
+          signal.addEventListener("abort", () => controller.close());
+          controller.enqueue(new TextEncoder().encode('data: {"kind":"question.opened"}\n\n'));
+        },
+      }));
+    },
+  });
+  const events = [];
+  const closeA = client.startLiveUpdates({ onEvent: (e) => events.push(e.kind) });
+  const closeB = client.startLiveUpdates({ onEvent: (e) => {
+    events.push(e.kind);
+    ready.resolve();
+  } });
+  await ready.promise;
+  assert.deepEqual(events, ["question.opened", "question.opened"]);
+  assert.equal(signals.length, 1);
+  closeA();
+  closeA();
+  assert.equal(signals[0].aborted, false);
+  closeB();
+  assert.equal(signals[0].aborted, true);
+});

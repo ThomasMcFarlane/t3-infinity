@@ -104,19 +104,21 @@ function tryExtractTitleFromJson(text) {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const candidate = parsed.title
       ?? parsed.summary
+      ?? parsed.question?.title
       ?? parsed.question
       ?? parsed.label
       ?? parsed.reason
       ?? (Array.isArray(parsed.prompts) ? parsed.prompts[0]?.question ?? parsed.prompts[0]?.title : null)
       ?? (Array.isArray(parsed.questions) ? parsed.questions[0]?.question ?? parsed.questions[0]?.title : null);
-    const id = parsed.question_id
+    const id = parsed.question?.id
+      ?? parsed.question_id
       ?? parsed.questionId
       ?? parsed.request_id
       ?? parsed.requestId
       ?? parsed.approval_id
       ?? parsed.approvalId
       ?? (typeof parsed.id === "string" && (QUESTION_ID_RE.test(parsed.id) || APPROVAL_ID_RE.test(parsed.id)) ? parsed.id : null);
-    const status = parsed.decision ?? parsed.status ?? parsed.state ?? null;
+    const status = parsed.question?.status ?? parsed.decision ?? parsed.status ?? parsed.state ?? null;
     const rawKind = String(
       parsed.kind
       ?? parsed.type
@@ -352,7 +354,8 @@ export function resolveCardStatus(card, liveState = null) {
         ? resolvedStatuses.get(key)
         : resolvedStatuses[key];
       if (typeof resolved === "string" && resolved.trim()) {
-        return normaliseStatusLabel(resolved, card.status);
+        const status = normaliseStatusLabel(resolved, card.status);
+        return status === "Answered" && TERMINAL_STATUS_LABELS.has(card.status) ? card.status : status;
       }
     }
   }
@@ -1328,6 +1331,21 @@ function inspectFiberValue(val, depth, seen, out) {
     return;
   }
 
+  // Command output and API request IDs are not approval requests. Read the
+  // result of the specific tool first, before its generic lifecycle status.
+  if (val.type === "command_execution") return;
+  if (val.type === "dynamic_tool") {
+    const tool = String(val.toolName || "").split("__").at(-1);
+    if (!QUESTION_TOOL_RE.test(tool) && !APPROVAL_TOOL_RE.test(tool)) return;
+    if (APPROVAL_TOOL_RE.test(tool)) out.isApproval = true;
+    const result = val.output?.question ?? val.output;
+    out.title = result?.title ?? val.input?.title;
+    const decision = result?.decision ?? result?.status;
+    if (typeof decision === "string" && Object.hasOwn(STATUS_MAP, decision.toLowerCase())) out.status = decision;
+    inspectFiberValue(val.output, depth + 1, seen, out);
+    inspectFiberValue(val.input, depth + 1, seen, out);
+    return;
+  }
   const directId = normaliseKeyPart(
     val.question_id
     ?? val.questionId
@@ -1418,11 +1436,24 @@ function extractReactFiberMetadata(node) {
   for (const key of ownKeys) {
     if (/^__react(?:Fiber|InternalInstance)(?:\$|$)/.test(key)) {
       let fiber = node[key];
+      // The host node can still point at the previous commit after React
+      // reuses a live activity row. Read the current side of the tree.
+      if (fiber?.alternate) {
+        let rootFiber = fiber;
+        while (rootFiber.return) rootFiber = rootFiber.return;
+        if (rootFiber.stateNode?.current === rootFiber.alternate) fiber = fiber.alternate;
+      }
       let hops = 0;
       while (fiber && typeof fiber === "object" && hops < 12 && !out.id) {
         const props = fiber.memoizedProps;
         if (isGroupedListProps(props)) break;
         if (props && typeof props === "object") {
+          const work = props.workEntry ?? props.entry;
+          const item = work?.projectedItem?.item ?? work?.structuredPayload;
+          if (item?.type === "command_execution" || item?.type === "dynamic_tool") {
+            inspectFiberValue(item, 0, seen, out);
+            return out;
+          }
           inspectFiberValue(props, 0, seen, out);
         }
         if (!out.id && fiber.pendingProps && fiber.pendingProps !== props && !isGroupedListProps(fiber.pendingProps)) {
@@ -1654,6 +1685,8 @@ function enrichExistingRowCard(cardEl, detected) {
   }
 }
 
+const cardSources = new WeakMap();
+
 /**
  * Scan a transcript container and attach compact interactive cards for detected
  * Momento questions and approval requests. Idempotent and safe to run repeatedly.
@@ -1661,6 +1694,17 @@ function enrichExistingRowCard(cardEl, detected) {
 export function enhanceTranscriptContainer(root, { doc = globalThis.document, liveState = null, onOpenItem = null, chatKey = null } = {}) {
   if (!root || !doc || typeof root.querySelectorAll !== "function") return 0;
   let enhancedCount = 0;
+
+  // React reuses live tool rows. Retire the previous tool's card as soon as
+  // the source changes, including a transition to a non-interactive command.
+  for (const host of root.querySelectorAll("[data-t3-card-host]")) {
+    const source = cardSources.get(host);
+    if (!source) continue;
+    const { node, text } = source;
+    if (root.contains(node) && extractCleanNodeText(node) === text) continue;
+    node.removeAttribute("data-t3-card-enhanced");
+    host.remove();
+  }
 
   // Refresh status badges (and backfill exact IDs from liveState when uniquely matched by kind)
   // on already-rendered cards.
@@ -1694,6 +1738,7 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
   const candidates = root.querySelectorAll(CANDIDATE_SELECTOR);
   for (const node of candidates) {
     if (!node || node.getAttribute?.("data-t3-card-enhanced") === "true") continue;
+    if (node.closest?.(".t3-system-event-row") || node.querySelector?.(".t3-system-event-row")) continue;
     if (hasEnhancedAncestor(node, root)) continue;
     if (
       node.closest?.("[data-t3-transcript-card]")
@@ -1755,8 +1800,8 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
       ?? fiberMeta.id
       ?? null;
     const explicitStatus = node.getAttribute?.("data-decision")
-      ?? node.getAttribute?.("data-status")
       ?? fiberMeta.status
+      ?? node.getAttribute?.("data-status")
       ?? null;
     const eventType = node.getAttribute?.("data-event-type")
       ?? node.getAttribute?.("data-t3-system-event")
@@ -1776,6 +1821,7 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
       chatKey: nodeChatKey,
     });
     if (!detectedRaw) continue;
+    if (typeof fiberMeta.title === "string" && fiberMeta.title.trim()) detectedRaw.title = truncateText(fiberMeta.title);
     const detected = resolveCardIdentityFromLiveState(detectedRaw, liveState);
 
     // Reconcile terminal statuses discovered in later transcript events back onto earlier cards.
@@ -1822,6 +1868,9 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
     if (!cardEl) continue;
 
     const host = doc.createElement("div");
+    if (nodeTag === "BUTTON" && typeof root.contains === "function") {
+      cardSources.set(host, { node, text: extractCleanNodeText(node) });
+    }
     host.className = "t3-transcript-card-host";
     host.setAttribute("data-t3-card-host", "true");
     if (nodeChatKey) {
@@ -1901,7 +1950,7 @@ export function startTranscriptCardObserver({
       runScan();
     });
   });
-  observer.observe(root, { childList: true, subtree: true });
+  observer.observe(root, { childList: true, subtree: true, characterData: true });
 
   return () => {
     unsubLive();

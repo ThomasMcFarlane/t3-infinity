@@ -189,7 +189,7 @@ def patch_right_panel_store(code: str) -> str:
         code = replace_once(
             code,
             'if(this.transcriptionAbortController=r,this.recordingHandler=this.dependencies.getRecordingHandler?.()??null,',
-            'if(this.transcriptionAbortController=r,beginActiveVoiceSession(e.ownerKey)?(this.recordingHandler=null,this.retryRecording&&(this.retryRecording=null,this.deleteOwnedRecordings())):this.recordingHandler=this.dependencies.getRecordingHandler?.()??null,',
+            'if(this.transcriptionAbortController=r,beginActiveVoiceSession(e.ownerKey,this)?this.recordingHandler=null:this.recordingHandler=this.dependencies.getRecordingHandler?.()??null,',
         )
         code = replace_once(
             code,
@@ -262,7 +262,7 @@ def patch_right_panel_store(code: str) -> str:
         code = replace_once(
             code,
             'if(this.transcriptionAbortController=r,this.recordingHandler=this.dependencies.getRecordingHandler?.()??null,',
-            'if(this.transcriptionAbortController=r,beginActiveVoiceSession(e.ownerKey)?(this.recordingHandler=null,this.retryRecording&&(this.retryRecording=null,this.deleteOwnedRecordings())):this.recordingHandler=this.dependencies.getRecordingHandler?.()??null,',
+            'if(this.transcriptionAbortController=r,beginActiveVoiceSession(e.ownerKey,this)?this.recordingHandler=null:this.recordingHandler=this.dependencies.getRecordingHandler?.()??null,',
         )
         code = replace_once(
             code,
@@ -628,6 +628,7 @@ def patch_chat(code: str) -> str:
             'workspacePath:ys??qr?.worktreePath??po?.workspaceRoot??null,'
             'projectKey:po?.repositoryIdentity?.nameWithOwner??po?.repositoryIdentity?.slug??null,'
             'projectName:po?.title??null,threadTitle:qr?.title??null,'
+            'currentActivity:qr?.currentActivity??qr?.latestRun?.currentActivity??qr?.latestRun?.activityLabel??null,'
             'activeProject:po??null,projectsAtom:trialSlotProjects.projectsAtom,'
             'threadShellsAtom:trialSlotThreads.threadShellsAtom,useAtomValue:hu,'
             'faviconCache:trialSlotFaviconCache,faviconAtomFamily:trialSlotFaviconAtom,atomRegistry:Sa}),Mv,qv,Yv]}),'
@@ -836,6 +837,7 @@ def patch_chat(code: str) -> str:
             'workspacePath:ds??ri?.worktreePath??oo?.workspaceRoot??null,'
             'projectKey:oo?.repositoryIdentity?.nameWithOwner??oo?.repositoryIdentity?.slug??null,'
             'projectName:oo?.title??null,threadTitle:ri?.title??null,'
+            'currentActivity:ri?.currentActivity??ri?.latestRun?.currentActivity??ri?.latestRun?.activityLabel??null,'
             'activeProject:oo??null,projectsAtom:trialSlotProjects.projectsAtom,'
             'threadShellsAtom:trialSlotThreads.threadShellsAtom,useAtomValue:kr,'
             'faviconCache:trialSlotFaviconCache,faviconAtomFamily:trialSlotFaviconAtom,atomRegistry:cl}),Wv,ny,ry]}),'

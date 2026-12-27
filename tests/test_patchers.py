@@ -1393,7 +1393,7 @@ class PatcherTests(unittest.TestCase):
             patched_store,
         )
         self.assertIn(
-            'beginActiveVoiceSession(e.ownerKey)?(this.recordingHandler=null,this.retryRecording&&(this.retryRecording=null,this.deleteOwnedRecordings())):this.recordingHandler=this.dependencies.getRecordingHandler?.()??null',
+            'beginActiveVoiceSession(e.ownerKey,this)?this.recordingHandler=null:this.recordingHandler=this.dependencies.getRecordingHandler?.()??null',
             patched_store,
         )
         self.assertIn('!hasActiveVoiceSessionTarget(this.capturedDraft?.ownerKey)', patched_store)
