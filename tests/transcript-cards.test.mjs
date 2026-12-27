@@ -3212,3 +3212,206 @@ test("mo-v9mt61 R11: title IDs never bind unrelated requests, serialised MCP env
   assert.equal(opened[1].kind, "question");
   assert.equal(opened[1].id, "moq-q-still-q");
 });
+
+test("R12 regression: companion prose with quoted JSON never overrides or supplies request IDs", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 1a. Prose block quoting fake JSON BEFORE real JSON block (serialized + live object).
+  const proseBeforeRealObj = {
+    content: [
+      { type: "text", text: 'Example payload: {"question_id":"moq-fake-1","status":"answered"}' },
+      { type: "text", text: JSON.stringify({ question_id: "moq-real-1", title: "Real choice", status: "open" }) },
+    ],
+  };
+  const proseBeforeRealStr = JSON.stringify(proseBeforeRealObj);
+
+  const cardBefore = detectTranscriptCard(proseBeforeRealStr, { toolName: "momento__ask_user_question" });
+  assert.ok(cardBefore);
+  assert.equal(cardBefore.id, "moq-real-1");
+  assert.equal(cardBefore.status, "Open");
+  assert.equal(cardBefore.title, "Real choice");
+
+  // 1b. Real JSON block BEFORE prose block quoting fake JSON.
+  const realBeforeProseObj = {
+    content: [
+      { type: "text", text: JSON.stringify({ question_id: "moq-real-2", title: "Second real", status: "open" }) },
+      { type: "text", text: 'See docs: {"question_id":"moq-fake-2","decision":"approved"}' },
+    ],
+  };
+  const cardAfter = detectTranscriptCard(JSON.stringify(realBeforeProseObj), { toolName: "momento__ask_user_question" });
+  assert.ok(cardAfter);
+  assert.equal(cardAfter.id, "moq-real-2");
+  assert.equal(cardAfter.kind, "question");
+  assert.equal(cardAfter.status, "Open");
+
+  // 1c. Prose block ONLY with quoted JSON returns id: null.
+  const proseOnlyStr = JSON.stringify({
+    content: [
+      { type: "text", text: 'Example payload: {"question_id":"moq-only-fake","status":"open"}' },
+    ],
+  });
+  const cardProseOnly = detectTranscriptCard(proseOnlyStr, { toolName: "momento__ask_user_question" });
+  assert.ok(cardProseOnly);
+  assert.equal(cardProseOnly.id, null);
+
+  // Also test raw prose string directly with quoted JSON.
+  const directProseCard = detectTranscriptCard(
+    'Example payload: {"question_id":"moq-direct-fake","status":"open"}',
+    { toolName: "momento__ask_user_question" },
+  );
+  assert.ok(directProseCard);
+  assert.equal(directProseCard.id, null);
+
+  // 1d. Via React Fiber live MCP array with prose-quoted fake JSON before real JSON.
+  const rFiber = doc.createElement("div");
+  rFiber.setAttribute("data-timeline-row-id", "row-r12-quoted-json");
+  const bFiber = doc.createElement("button");
+  bFiber.setAttribute("aria-expanded", "false");
+  bFiber.textContent = "momento__ask_user_question · Real choice";
+  bFiber.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      result: proseBeforeRealObj,
+    },
+  };
+  rFiber.appendChild(bFiber);
+  root.appendChild(rFiber);
+
+  enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r12-quoted",
+    liveState: {
+      regularQuestions: [{ id: "moq-real-1", title: "Real choice", status: "open" }],
+      momentoApprovals: [],
+      hostApprovals: [],
+      questionsLoaded: true,
+      hasLoadError: false,
+    },
+  });
+  const cFiber = rFiber.querySelector("[data-t3-transcript-card]");
+  assert.ok(cFiber);
+  assert.equal(cFiber.getAttribute("data-t3-card-id"), "moq-real-1");
+  assert.equal(cFiber.getAttribute("data-t3-card-status"), "Open");
+});
+
+test("R12 regression: rendered event titles and ID-only input titles never bind unrelated requests", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 2a. Recognized event with bare ID title or prose title containing ID must NOT bind it.
+  const bareEvent = detectTranscriptCard("moq-unrelated", { eventType: "question.answered" });
+  assert.ok(bareEvent);
+  assert.equal(bareEvent.id, null);
+
+  const proseEvent = detectTranscriptCard("Confirm moq-unrelated now", { eventType: "question.answered" });
+  assert.ok(proseEvent);
+  assert.equal(proseEvent.id, null);
+
+  const titleLineEvent = detectTranscriptCard(
+    "question.answered\ntitle: moq-unrelated\nstatus: answered",
+    { eventType: "question.answered" },
+  );
+  assert.ok(titleLineEvent);
+  assert.equal(titleLineEvent.id, null);
+
+  // Explicit structured key-value line `id: moq-real-ev` MUST still bind.
+  const explicitKvEvent = detectTranscriptCard(
+    "question.answered\nid: moq-real-ev\ntitle: moq-unrelated\nstatus: answered",
+    { eventType: "question.answered" },
+  );
+  assert.ok(explicitKvEvent);
+  assert.equal(explicitKvEvent.id, "moq-real-ev");
+  assert.equal(explicitKvEvent.status, "Answered");
+
+  // 2b. Tool input whose `title` / `prompt` / `question` / `reason` / `summary` literally IS an ID.
+  const rInputTitle = doc.createElement("div");
+  rInputTitle.setAttribute("data-timeline-row-id", "row-r12-input-title");
+  const bInputTitle = doc.createElement("button");
+  bInputTitle.setAttribute("aria-expanded", "false");
+  bInputTitle.textContent = "momento__ask_user_question · moq-unrelated";
+  bInputTitle.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      title: "moq-unrelated",
+      input: {
+        title: "moq-unrelated",
+        prompt: "moq-unrelated",
+        question: "moq-unrelated",
+        reason: "moa-unrelated",
+        summary: "apr-unrelated",
+      },
+    },
+  };
+  rInputTitle.appendChild(bInputTitle);
+  root.appendChild(rInputTitle);
+
+  enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r12-titles",
+    liveState: {
+      regularQuestions: [{ id: "moq-unrelated", title: "Completely different question", status: "open" }],
+      momentoApprovals: [{ id: "moa-unrelated", title: "Completely different approval", status: "open" }],
+      hostApprovals: [],
+      questionsLoaded: true,
+      hasLoadError: false,
+    },
+  });
+  const cInput = rInputTitle.querySelector("[data-t3-transcript-card]");
+  assert.ok(cInput);
+  assert.equal(cInput.getAttribute("data-t3-card-id"), null);
+});
+
+test("R12 regression: equivalent live JS objects and JSON.stringify forms extract identical metadata", () => {
+  const shapes = [
+    { name: "top-level", payload: { question_id: "moq-eq-top", title: "Top", status: "open" }, expectedId: "moq-eq-top", expectedKind: "question", expectedStatus: "Open" },
+    { name: "result", payload: { result: { question_id: "moq-eq-res", title: "Res", status: "answered" } }, expectedId: "moq-eq-res", expectedKind: "question", expectedStatus: "Answered" },
+    { name: "output", payload: { output: { secret_request_id: "moa-eq-out", reason: "Secret", decision: "approved" } }, expectedId: "moa-eq-out", expectedKind: "approval", expectedStatus: "Approved" },
+    { name: "data", payload: { data: { request_id: "req_eq_data", reason: "Data", decision: "declined" } }, expectedId: "req_eq_data", expectedKind: "approval", expectedStatus: "Declined" },
+    { name: "payload", payload: { payload: { question_id: "moq-eq-pay", title: "Pay", status: "open" } }, expectedId: "moq-eq-pay", expectedKind: "question", expectedStatus: "Open" },
+    { name: "structuredContent", payload: { structuredContent: { approval_id: "moa-eq-sc", reason: "SC", status: "pending" } }, expectedId: "moa-eq-sc", expectedKind: "approval", expectedStatus: "Open" },
+    { name: "content-array", payload: { content: [{ type: "text", text: JSON.stringify({ question_id: "moq-eq-cnt", title: "Cnt", status: "open" }) }] }, expectedId: "moq-eq-cnt", expectedKind: "question", expectedStatus: "Open" },
+  ];
+
+  for (const shape of shapes) {
+    const doc = makeFakeDoc();
+    const rootObj = doc.createElement("div");
+    const rootStr = doc.createElement("div");
+
+    const makeRow = (resultValue, rowId) => {
+      const r = doc.createElement("div");
+      r.setAttribute("data-timeline-row-id", rowId);
+      const b = doc.createElement("button");
+      b.setAttribute("aria-expanded", "false");
+      b.textContent = shape.expectedKind === "approval"
+        ? `secret_request · ${shape.name}`
+        : `momento__ask_user_question · ${shape.name}`;
+      b.__reactProps$test = {
+        toolCall: {
+          name: shape.expectedKind === "approval" ? "secret_request" : "momento__ask_user_question",
+          result: resultValue,
+        },
+      };
+      r.appendChild(b);
+      return r;
+    };
+
+    rootObj.appendChild(makeRow(shape.payload, `row-obj-${shape.name}`));
+    rootStr.appendChild(makeRow(JSON.stringify(shape.payload), `row-str-${shape.name}`));
+
+    enhanceTranscriptContainer(rootObj, { doc });
+    enhanceTranscriptContainer(rootStr, { doc });
+
+    const cObj = rootObj.querySelector("[data-t3-transcript-card]");
+    const cStr = rootStr.querySelector("[data-t3-transcript-card]");
+    assert.ok(cObj, `object form should render card for ${shape.name}`);
+    assert.ok(cStr, `string form should render card for ${shape.name}`);
+
+    assert.equal(cObj.getAttribute("data-t3-card-id"), shape.expectedId, `object id for ${shape.name}`);
+    assert.equal(cStr.getAttribute("data-t3-card-id"), shape.expectedId, `string id for ${shape.name}`);
+    assert.equal(cObj.getAttribute("data-t3-transcript-card"), shape.expectedKind, `object kind for ${shape.name}`);
+    assert.equal(cStr.getAttribute("data-t3-transcript-card"), shape.expectedKind, `string kind for ${shape.name}`);
+    assert.equal(cObj.getAttribute("data-t3-card-status"), shape.expectedStatus, `object status for ${shape.name}`);
+    assert.equal(cStr.getAttribute("data-t3-card-status"), shape.expectedStatus, `string status for ${shape.name}`);
+  }
+});

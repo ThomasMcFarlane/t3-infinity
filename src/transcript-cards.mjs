@@ -24,7 +24,7 @@ const APPROVAL_PHRASE_RE = /\bapproval\s+(?:requested|required|pending|granted|a
 const TITLE_FIELD_RE = /["']?(?:title|question|summary|prompt|reason|label)["']?\s*[:=]\s*["']([^"'\n]{3,160})["']/i;
 const PLAIN_TITLE_LINE_RE = /^(?:title|question|summary|reason|label)\s*:\s*(.{3,160})$/im;
 const REQUEST_ID_FIELD_RE = /["']?(?:question_id|questionId|request_id|requestId|approval_id|approvalId|secret_request_id|secretRequestId)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]{3,120})["']?/i;
-const LINE_REQUEST_ID_FIELD_RE = /(?:^|\n)\s*["']?(?:question_id|questionId|request_id|requestId|approval_id|approvalId|secret_request_id|secretRequestId)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]{3,120})["']?\s*(?:[,}]|$)/im;
+const LINE_REQUEST_ID_FIELD_RE = /(?:^|\n)\s*["']?(?:id|question_id|questionId|request_id|requestId|approval_id|approvalId|secret_request_id|secretRequestId)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]{3,120})["']?\s*(?:[,}]|$)/im;
 const DECISION_FIELD_RE = /(?:^|\n)\s*["']?decision["']?\s*[:=]\s*["']?(approved|granted|denied|declined|rejected|expired|timed_out|timed-out|cancelled|canceled|dismissed)["']?(?:\s*[,}]|\s*$)/im;
 const STATUS_FIELD_RE = /(?:^|\n)\s*["']?(?:status|state|decision)["']?\s*[:=]\s*["']?(open|pending|waiting|answered|approved|granted|denied|declined|rejected|expired|timed_out|timed-out|closed|cancelled|canceled|resolved)["']?(?:\s*[,}]|\s*$)/im;
 
@@ -173,110 +173,205 @@ function isStructuredApprovalObject(obj) {
     }));
 }
 
-function tryExtractTitleFromJson(text, depth = 0) {
-  if (typeof text !== "string" || depth > 4) return null;
+const STRUCTURED_CONTAINER_KEYS = [
+  "result",
+  "output",
+  "data",
+  "structuredContent",
+  "structured_content",
+  "question",
+  "approval",
+  "request",
+  "payload",
+];
+
+function parseStrictJsonValue(text) {
+  if (typeof text !== "string") return null;
   const trimmed = text.trim();
-  const start = trimmed.indexOf("{");
-  const end = trimmed.lastIndexOf("}");
-  if (start < 0 || end <= start || end - start > 16_000) return null;
+  if (!trimmed || trimmed.length > 20_000) return null;
+  if (!(
+    (trimmed.startsWith("{") && trimmed.endsWith("}"))
+    || (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  )) {
+    return null;
+  }
   try {
-    const parsed = JSON.parse(trimmed.slice(start, end + 1));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const jsonToolName = typeof (parsed.tool ?? parsed.tool_name ?? parsed.toolName) === "string"
-      ? String(parsed.tool ?? parsed.tool_name ?? parsed.toolName).trim()
-      : null;
-    if (jsonToolName && !isCardEligibleToolName(jsonToolName)) {
-      return null;
-    }
-    let candidate = parsed.title
-      ?? parsed.summary
-      ?? parsed.question
-      ?? parsed.label
-      ?? parsed.reason
-      ?? (Array.isArray(parsed.prompts) ? parsed.prompts[0]?.question ?? parsed.prompts[0]?.title : null)
-      ?? (Array.isArray(parsed.questions) ? parsed.questions[0]?.question ?? parsed.questions[0]?.title : null);
-    const nestedContainers = [
-      parsed.result,
-      parsed.output,
-      parsed.data,
-      parsed.structuredContent,
-      parsed.structured_content,
-      parsed.question,
-      parsed.approval,
-      parsed.request,
-    ].filter((c) => c && typeof c === "object" && !Array.isArray(c));
-
-    let id = null;
-    for (const c of nestedContainers) {
-      const cid = extractStructuredObjId(c);
-      if (cid) {
-        id = cid;
-        break;
-      }
-    }
-    if (!id) {
-      id = extractStructuredObjId(parsed);
-    }
-
-    const statusHolder = { status: null };
-    mergeFiberStatus(statusHolder, parsed.decision);
-    mergeFiberStatus(statusHolder, parsed.status);
-    mergeFiberStatus(statusHolder, parsed.state);
-    for (const c of nestedContainers) {
-      mergeFiberStatus(statusHolder, c.decision);
-      mergeFiberStatus(statusHolder, c.status);
-      mergeFiberStatus(statusHolder, c.state);
-    }
-    let isApproval = isStructuredApprovalObject(parsed)
-      || nestedContainers.some((c) => isStructuredApprovalObject(c));
-    let resolvedToolName = jsonToolName || null;
-
-    // Unwrap nested JSON strings in `result`/`output`/`data` and MCP `content` block arrays.
-    const nestedMetas = [];
-    for (const c of nestedContainers) {
-      if (Array.isArray(c.content)) {
-        for (const block of c.content) {
-          if (block && typeof block === "object" && typeof block.text === "string" && block.text.includes("{")) {
-            const bm = tryExtractTitleFromJson(block.text, depth + 1);
-            if (bm) nestedMetas.push(bm);
-          }
-        }
-      }
-    }
-    for (const key of ["result", "output", "data"]) {
-      const rawNested = parsed[key];
-      if (typeof rawNested === "string" && rawNested.includes("{")) {
-        const nm = tryExtractTitleFromJson(rawNested, depth + 1);
-        if (nm) nestedMetas.push(nm);
-      }
-    }
-    if (Array.isArray(parsed.content)) {
-      for (const block of parsed.content) {
-        if (block && typeof block === "object" && typeof block.text === "string" && block.text.includes("{")) {
-          const bm = tryExtractTitleFromJson(block.text, depth + 1);
-          if (bm) nestedMetas.push(bm);
-        }
-      }
-    }
-    for (const nm of nestedMetas) {
-      if (!id && nm.id) id = nm.id;
-      if (!candidate && nm.title) candidate = nm.title;
-      if (!resolvedToolName && nm.toolName) resolvedToolName = nm.toolName;
-      if (nm.isApproval) isApproval = true;
-      if (nm.status) mergeFiberStatus(statusHolder, nm.status);
-    }
-
-    const status = statusHolder.status;
-    return {
-      title: typeof candidate === "string" && candidate.trim() ? candidate.trim() : null,
-      id: typeof id === "string" && id.trim() ? id.trim() : null,
-      status: typeof status === "string" && status.trim() ? status.trim() : null,
-      toolName: resolvedToolName,
-      isApproval,
-    };
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
     return null;
   }
+}
+
+function isMcpContentBlockArray(arr) {
+  return (
+    Array.isArray(arr)
+    && arr.length > 0
+    && arr.every((item) => item && typeof item === "object" && !Array.isArray(item) && (typeof item.text === "string" || typeof item.type === "string"))
+  );
+}
+
+function scoreStructuredMeta(meta) {
+  if (!meta) return -1;
+  let score = 0;
+  if (meta.id && isVerifiedMomentoOrApprovalId(meta.id)) score += 8;
+  else if (meta.id) score += 2;
+  if (meta.isApproval) score += 4;
+  if (meta.toolName) score += 2;
+  if (meta.status) score += 1;
+  if (meta.title) score += 1;
+  return score;
+}
+
+function mergeStructuredMeta(target, source, statusHolder) {
+  if (!source) return;
+  if (source.isToolDiscovery) {
+    target.isToolDiscovery = true;
+    return;
+  }
+  if (!target.id && source.id) target.id = source.id;
+  if (!target.title && source.title) target.title = source.title;
+  if (!target.toolName && source.toolName) target.toolName = source.toolName;
+  if (source.isApproval) target.isApproval = true;
+  if (source.status) mergeFiberStatus(statusHolder, source.status);
+}
+
+function extractStructuredObjectMeta(val, depth = 0, seen = new WeakSet()) {
+  if (val == null || depth > 5) return null;
+  if (typeof val === "string") {
+    const parsed = parseStrictJsonValue(val);
+    if (!parsed) return null;
+    return extractStructuredObjectMeta(parsed, depth + 1, seen);
+  }
+  if (typeof val !== "object") return null;
+  if (seen.has(val)) return null;
+  if (val.nodeType || typeof val.getAttribute === "function" || val === globalThis.window || val === globalThis.document) {
+    return null;
+  }
+  seen.add(val);
+
+  if (Array.isArray(val)) {
+    if (!isMcpContentBlockArray(val)) return null;
+    const blockMetas = [];
+    for (let i = 0; i < val.length; i += 1) {
+      const block = val[i];
+      if (block && typeof block === "object" && typeof block.text === "string") {
+        const bm = extractStructuredObjectMeta(block.text, depth + 1, seen);
+        if (bm && !bm.isToolDiscovery) {
+          blockMetas.push({ meta: bm, index: i, score: scoreStructuredMeta(bm) });
+        }
+      }
+    }
+    if (blockMetas.length === 0) return null;
+    blockMetas.sort((a, b) => (b.score - a.score) || (a.index - b.index));
+    const statusHolder = { status: null };
+    const merged = {
+      title: null,
+      id: null,
+      status: null,
+      toolName: null,
+      isApproval: false,
+      isToolDiscovery: false,
+    };
+    for (const entry of blockMetas) {
+      mergeStructuredMeta(merged, entry.meta, statusHolder);
+    }
+    merged.status = typeof statusHolder.status === "string" && statusHolder.status.trim()
+      ? statusHolder.status.trim()
+      : null;
+    return merged;
+  }
+
+  if (isToolSchemaDescriptor(val)) return null;
+
+  const jsonToolName = typeof (val.tool ?? val.tool_name ?? val.toolName) === "string"
+    ? String(val.tool ?? val.tool_name ?? val.toolName).trim()
+    : null;
+  if (jsonToolName && !isCardEligibleToolName(jsonToolName)) {
+    return {
+      title: null,
+      id: null,
+      status: null,
+      toolName: null,
+      isApproval: false,
+      isToolDiscovery: true,
+    };
+  }
+
+  // Never recurse into list/collection payloads from non-card tools even if unnamed.
+  for (const listKey of ["files", "events", "items", "entries", "tools", "toolCalls", "rows", "workEntries", "matches", "records"]) {
+    if (Array.isArray(val[listKey])) return null;
+  }
+
+  let candidate = val.title
+    ?? val.summary
+    ?? val.question
+    ?? val.label
+    ?? val.reason
+    ?? (Array.isArray(val.prompts) ? val.prompts[0]?.question ?? val.prompts[0]?.title : null)
+    ?? (Array.isArray(val.questions) ? val.questions[0]?.question ?? val.questions[0]?.title : null);
+  if (typeof candidate !== "string") candidate = null;
+
+  const statusHolder = { status: null };
+  mergeFiberStatus(statusHolder, val.decision);
+  mergeFiberStatus(statusHolder, val.status);
+  mergeFiberStatus(statusHolder, val.state);
+
+  const merged = {
+    title: typeof candidate === "string" && candidate.trim() ? candidate.trim() : null,
+    id: null,
+    status: null,
+    toolName: jsonToolName || null,
+    isApproval: isStructuredApprovalObject(val),
+    isToolDiscovery: false,
+  };
+
+  // Extract nested container metadata identically for live JS objects and JSON strings.
+  const nestedMetas = [];
+  for (const key of STRUCTURED_CONTAINER_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(val, key)) continue;
+    const rawNested = val[key];
+    if (rawNested == null) continue;
+    if (typeof rawNested === "string" || (typeof rawNested === "object" && !Array.isArray(rawNested))) {
+      const nm = extractStructuredObjectMeta(rawNested, depth + 1, seen);
+      if (nm) nestedMetas.push(nm);
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(val, "content")) {
+    const rawContent = val.content;
+    if (typeof rawContent === "string" || Array.isArray(rawContent)) {
+      const cm = extractStructuredObjectMeta(rawContent, depth + 1, seen);
+      if (cm) nestedMetas.push(cm);
+    }
+  }
+
+  // Prefer nested container IDs over outer wrapper IDs (matching prior object/JSON priority).
+  for (const nm of nestedMetas) {
+    if (nm.isToolDiscovery) {
+      merged.isToolDiscovery = true;
+      return merged;
+    }
+    if (!merged.id && nm.id) merged.id = nm.id;
+  }
+  if (!merged.id) {
+    merged.id = extractStructuredObjId(val);
+  }
+  for (const nm of nestedMetas) {
+    mergeStructuredMeta(merged, nm, statusHolder);
+  }
+
+  merged.status = typeof statusHolder.status === "string" && statusHolder.status.trim()
+    ? statusHolder.status.trim()
+    : null;
+  return merged;
+}
+
+function tryExtractTitleFromJson(text, depth = 0) {
+  const parsed = parseStrictJsonValue(text);
+  if (!parsed) return null;
+  const meta = extractStructuredObjectMeta(parsed, depth);
+  if (!meta || meta.isToolDiscovery) return null;
+  return meta;
 }
 
 /**
@@ -330,6 +425,18 @@ export function resolveCardChatKey(el, fallback = null) {
   return normaliseKeyPart(fallback);
 }
 
+function tryExtractToolPrefixedJson(text) {
+  if (typeof text !== "string") return null;
+  const trimmed = text.trim();
+  const m = /^((?:(?:momento|cloudwarden)__)?(?:ask_user_question|secret_request|agent[-_]resource(?:\s+raise)?(?![-_][A-Za-z0-9])|request_approval|approval_request))\s+([\[{][\s\S]*[\]}])$/i.exec(trimmed);
+  if (!m) return null;
+  return tryExtractTitleFromJson(m[2]);
+}
+
+function detectTranscriptCardJsonMeta(text) {
+  return tryExtractTitleFromJson(text) ?? tryExtractToolPrefixedJson(text);
+}
+
 /**
  * Detect whether a transcript tool block or message describes a Momento question
  * or approval request. Returns a normalized card descriptor or `null`.
@@ -346,7 +453,7 @@ export function detectTranscriptCard(rawText, options = {}) {
   const explicitEventType = normaliseKeyPart(options.eventType);
   const combined = [toolName, explicitEventType, text].filter(Boolean).join("\n");
 
-  const jsonMeta = tryExtractTitleFromJson(text);
+  const jsonMeta = detectTranscriptCardJsonMeta(text);
   const hasExplicitToolName = Boolean(toolName) && (QUESTION_TOOL_RE.test(toolName) || APPROVAL_TOOL_RE.test(toolName));
   const hasJsonQuestionTool = Boolean(jsonMeta?.toolName) && QUESTION_TOOL_RE.test(jsonMeta.toolName);
   const hasJsonApprovalTool = Boolean(jsonMeta?.toolName) && APPROVAL_TOOL_RE.test(jsonMeta.toolName);
@@ -376,25 +483,25 @@ export function detectTranscriptCard(rawText, options = {}) {
 
   // Never extract IDs or approval classification from prose fields (title/prompt/reason/summary).
   // For JSON payloads, rely strictly on `jsonMeta`; for recognized system events without JSON
-  // (e.g. `question.answered` DOM spans `<span>moq-clean1</span><span>answered</span>`), scan
-  // only non-prose lines; otherwise accept only bare IDs or start-of-line structured ID fields.
+  // accept only explicit key-value ID lines (e.g. `question_id: moq-...`, `id: moq-...`) or
+  // compact `<id> <status>` event tokens (e.g. `<span>moq-clean1</span><span>answered</span>`).
   const extractEventNonProseId = (src) => {
-    const nonProse = src
-      .split(/\r?\n/)
-      .filter((line) => !/^\s*(?:title|prompt|message|reason|summary|description|label|text)\s*[:=]/i.test(line))
-      .join("\n");
-    return QUESTION_ID_RE.exec(nonProse)?.[1] ?? APPROVAL_ID_RE.exec(nonProse)?.[1] ?? null;
+    const lineMatch = LINE_REQUEST_ID_FIELD_RE.exec(src);
+    if (lineMatch?.[1] && isVerifiedMomentoOrApprovalId(lineMatch[1])) {
+      return lineMatch[1];
+    }
+    const trimmed = src.trim();
+    const compactStatusMatch = /^((?:moq|moa|apr)-[A-Za-z0-9_-]{3,}|req_[A-Za-z0-9_-]{3,})\s+(?:·\s+)?(?:open|pending|waiting|answered|approved|granted|denied|declined|rejected|expired|timed[_\s-]?out|closed|cancelled|canceled|dismissed|resolved)$/i.exec(trimmed);
+    if (compactStatusMatch?.[1] && isVerifiedMomentoOrApprovalId(compactStatusMatch[1])) {
+      return compactStatusMatch[1];
+    }
+    return null;
   };
   const extractJsonExplicitFieldId = (src) => {
-    const t = src.trim();
-    if (!t.startsWith("{") || !t.endsWith("}")) return null;
-    try {
-      const obj = JSON.parse(t);
-      const cid = extractStructuredObjId(obj);
-      return cid && isVerifiedMomentoOrApprovalId(cid) ? cid : null;
-    } catch {
-      return null;
-    }
+    const parsed = parseStrictJsonValue(src);
+    if (!parsed || Array.isArray(parsed)) return null;
+    const cid = extractStructuredObjId(parsed);
+    return cid && isVerifiedMomentoOrApprovalId(cid) ? cid : null;
   };
   const envelopeId = jsonMeta
     ? null
@@ -1496,6 +1603,26 @@ const FIBER_SKIP_KEYS = new Set([
   "children",
 ]);
 
+const FIBER_PROSE_SKIP_KEYS = new Set([
+  "title",
+  "summary",
+  "prompt",
+  "reason",
+  "description",
+  "label",
+  "message",
+  "body",
+  "heading",
+  "subtitle",
+  "displayName",
+  "display_name",
+  "questionText",
+  "question_text",
+  "placeholder",
+  "ariaLabel",
+  "aria-label",
+]);
+
 const FIBER_PAYLOAD_SKIP_KEYS = new Set([
   "result",
   "results",
@@ -1569,11 +1696,6 @@ function hasTerminalFiberStatus(out) {
 }
 
 function extractStructuredEnvelopeId(str) {
-  const trimmed = str.trim();
-  const qm = QUESTION_ID_RE.exec(trimmed);
-  if (qm && trimmed === qm[1]) return qm[1];
-  const am = APPROVAL_ID_RE.exec(trimmed);
-  if (am && trimmed === am[1]) return am[1];
   const fm = LINE_REQUEST_ID_FIELD_RE.exec(str);
   if (fm?.[1] && isVerifiedMomentoOrApprovalId(fm[1])) return fm[1];
   return null;
@@ -1581,19 +1703,17 @@ function extractStructuredEnvelopeId(str) {
 
 function inspectFiberStringForIdAndStatus(str, out) {
   if (typeof str !== "string" || str.length === 0 || str.length > 20_000) return;
-  if (str.includes("{")) {
-    const jsonMeta = tryExtractTitleFromJson(str);
-    if (jsonMeta) {
-      if (!out.id && jsonMeta.id && isVerifiedMomentoOrApprovalId(jsonMeta.id)) {
-        out.id = jsonMeta.id;
-      }
-      if (jsonMeta.isApproval) out.isApproval = true;
-      if (jsonMeta.status) {
-        mergeFiberStatus(out, jsonMeta.status);
-      }
-      // Structured JSON is authoritative: do not scan prose/title/reason fields with regexes.
-      return;
+  const jsonMeta = tryExtractTitleFromJson(str);
+  if (jsonMeta) {
+    if (!out.id && jsonMeta.id && isVerifiedMomentoOrApprovalId(jsonMeta.id)) {
+      out.id = jsonMeta.id;
     }
+    if (jsonMeta.isApproval) out.isApproval = true;
+    if (jsonMeta.status) {
+      mergeFiberStatus(out, jsonMeta.status);
+    }
+    // Structured JSON is authoritative: do not scan prose/title/reason fields with regexes.
+    return;
   }
   for (const m of str.matchAll(new RegExp(DECISION_FIELD_RE.source, "gim"))) {
     if (m[1]) mergeFiberStatus(out, m[1]);
@@ -1617,102 +1737,31 @@ function inspectEligibleToolResult(val, depth, seen, out) {
   if (val.nodeType || typeof val.getAttribute === "function" || val === globalThis.window || val === globalThis.document) {
     return;
   }
-  seen.add(val);
 
-  if (Array.isArray(val)) {
-    // Allow MCP content-block arrays of any length (e.g. 5+ blocks of { type: "text", text: "..." })
-    // without ever scanning arbitrary list_files/list_events/items arrays.
-    if (
-      val.length > 0
-      && val.every((item) => item && typeof item === "object" && !Array.isArray(item) && (typeof item.text === "string" || typeof item.type === "string"))
-    ) {
-      const jsonBlocks = [];
-      for (const block of val) {
-        if (typeof block.text === "string" && block.text.includes("{")) {
-          const jsonMeta = tryExtractTitleFromJson(block.text);
-          if (jsonMeta) jsonBlocks.push(jsonMeta);
-        }
-      }
-      if (jsonBlocks.length > 0) {
-        // When structured JSON blocks are present, extract strictly from those blocks
-        // so prose mentions in companion text blocks cannot override or supply IDs.
-        for (const jsonMeta of jsonBlocks) {
-          if (!out.id && jsonMeta.id && isVerifiedMomentoOrApprovalId(jsonMeta.id)) {
-            out.id = jsonMeta.id;
-          }
-          if (jsonMeta.isApproval) out.isApproval = true;
-          if (jsonMeta.status) mergeFiberStatus(out, jsonMeta.status);
-        }
-      } else {
-        for (const block of val) {
-          if (typeof block.text === "string") {
-            inspectFiberStringForIdAndStatus(block.text, out);
-          }
-        }
-      }
+  // Run the canonical structured extractor first so live JS objects and their
+  // JSON-stringified equivalents take the exact same unwrapping path.
+  const meta = extractStructuredObjectMeta(val, depth, seen);
+  if (meta) {
+    if (meta.isToolDiscovery) {
+      out.isToolDiscovery = true;
+      return;
     }
-    return;
-  }
-
-  if (isToolSchemaDescriptor(val)) return;
-  const directToolName = normaliseKeyPart(val.tool_name ?? val.toolName ?? val.tool);
-  if (directToolName && !isCardEligibleToolName(directToolName)) {
-    out.isToolDiscovery = true;
-    return;
-  }
-
-  // Never recurse into list/collection payloads from non-card tools even if unnamed.
-  for (const listKey of ["files", "events", "items", "entries", "tools", "toolCalls", "rows", "workEntries", "matches", "records"]) {
-    if (Array.isArray(val[listKey])) return;
-  }
-
-  const explicitFieldId = normaliseKeyPart(
-    val.question_id
-    ?? val.questionId
-    ?? val.approval_id
-    ?? val.approvalId,
-  );
-  const requestFieldId = normaliseKeyPart(val.request_id ?? val.requestId);
-  if (!out.id && explicitFieldId && isVerifiedMomentoOrApprovalId(explicitFieldId)) {
-    out.id = explicitFieldId;
-  } else if (!out.id && requestFieldId && isVerifiedMomentoOrApprovalId(requestFieldId)) {
-    out.id = requestFieldId;
-  } else if (!out.id && typeof val.id === "string") {
-    const trimmedId = val.id.trim();
-    if (QUESTION_ID_RE.test(trimmedId) || APPROVAL_ID_RE.test(trimmedId)) {
-      out.id = trimmedId;
+    if (!out.id && meta.id && isVerifiedMomentoOrApprovalId(meta.id)) {
+      out.id = meta.id;
+    }
+    if (meta.isApproval) out.isApproval = true;
+    if (meta.status) mergeFiberStatus(out, meta.status);
+    if (meta.id || meta.isApproval || meta.status) {
+      return;
     }
   }
 
-  const rawKind = String(
-    val.kind
-    ?? val.type
-    ?? val.category
-    ?? val.request_kind
-    ?? val.requestKind
-    ?? "",
-  ).trim().toLowerCase();
-  if (
-    rawKind === "approval"
-    || rawKind === "secret_request"
-    || rawKind === "approval_request"
-    || val.is_approval === true
-    || val.isApproval === true
-    || (val.approval != null && typeof val.approval === "object")
-    || val.approval_spec != null
-    || val.approvalSpec != null
-  ) {
-    out.isApproval = true;
-  }
-
-  mergeFiberStatus(out, val.decision);
-  mergeFiberStatus(out, val.status);
-  mergeFiberStatus(out, val.state);
-
-  for (const key of ["question", "approval", "result", "output", "data", "structuredContent", "structured_content", "content", "text"]) {
-    if (Object.prototype.hasOwnProperty.call(val, key)) {
-      inspectEligibleToolResult(val[key], depth + 1, seen, out);
-      if (out.isToolDiscovery) return;
+  // Fall back to non-JSON text blocks in MCP content arrays only when no pure JSON block exists.
+  if (isMcpContentBlockArray(val)) {
+    for (const block of val) {
+      if (typeof block.text === "string" && !parseStrictJsonValue(block.text)) {
+        inspectFiberStringForIdAndStatus(block.text, out);
+      }
     }
   }
 }
@@ -1721,22 +1770,20 @@ function inspectFiberValue(val, depth, seen, out) {
   if (val == null || depth > 5 || out.isToolDiscovery) return;
   if (typeof val === "string") {
     if (val.length === 0 || val.length > 20_000) return;
-    if (val.includes("{")) {
-      const jsonMeta = tryExtractTitleFromJson(val);
-      if (jsonMeta) {
-        if (!out.id && jsonMeta.id && isVerifiedMomentoOrApprovalId(jsonMeta.id)) out.id = jsonMeta.id;
-        if (jsonMeta.isApproval) out.isApproval = true;
-        if (jsonMeta.toolName) {
-          if (APPROVAL_TOOL_RE.test(jsonMeta.toolName)) {
-            if (!out.toolName) out.toolName = jsonMeta.toolName;
-            out.isApproval = true;
-          } else if (QUESTION_TOOL_RE.test(jsonMeta.toolName) && !out.toolName) {
-            out.toolName = jsonMeta.toolName;
-          }
+    const jsonMeta = tryExtractTitleFromJson(val);
+    if (jsonMeta) {
+      if (!out.id && jsonMeta.id && isVerifiedMomentoOrApprovalId(jsonMeta.id)) out.id = jsonMeta.id;
+      if (jsonMeta.isApproval) out.isApproval = true;
+      if (jsonMeta.toolName) {
+        if (APPROVAL_TOOL_RE.test(jsonMeta.toolName)) {
+          if (!out.toolName) out.toolName = jsonMeta.toolName;
+          out.isApproval = true;
+        } else if (QUESTION_TOOL_RE.test(jsonMeta.toolName) && !out.toolName) {
+          out.toolName = jsonMeta.toolName;
         }
-        if (jsonMeta.status) mergeFiberStatus(out, jsonMeta.status);
-        return;
       }
+      if (jsonMeta.status) mergeFiberStatus(out, jsonMeta.status);
+      return;
     }
     for (const m of val.matchAll(new RegExp(DECISION_FIELD_RE.source, "gim"))) {
       if (m[1]) mergeFiberStatus(out, m[1]);
@@ -1867,11 +1914,20 @@ function inspectFiberValue(val, depth, seen, out) {
 
   let scanned = 0;
   for (const key of Object.keys(val)) {
-    if (visitedKeys.has(key) || FIBER_SKIP_KEYS.has(key) || FIBER_PAYLOAD_SKIP_KEYS.has(key) || key.startsWith("__react")) continue;
-    scanned += 1;
-    if (scanned > 24) break;
+    if (
+      visitedKeys.has(key)
+      || FIBER_SKIP_KEYS.has(key)
+      || FIBER_PROSE_SKIP_KEYS.has(key)
+      || FIBER_PAYLOAD_SKIP_KEYS.has(key)
+      || key.startsWith("__react")
+    ) {
+      continue;
+    }
     const childVal = val[key];
     if (typeof childVal === "function") continue;
+    if ((key === "question" || key === "name") && typeof childVal === "string") continue;
+    scanned += 1;
+    if (scanned > 24) break;
     inspectFiberValue(childVal, depth + 1, seen, out);
     if (out.isToolDiscovery || (out.id && hasTerminalFiberStatus(out) && out.toolName)) return;
   }
