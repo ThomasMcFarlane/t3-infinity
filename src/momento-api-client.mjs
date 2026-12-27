@@ -566,7 +566,35 @@ export function extractQuestionThreadCandidates(question) {
         push(item.thread);
         push(item.thread_link);
         push(item.threadLink);
+        push(item.parent_thread_key);
+        push(item.parentThreadKey);
+        push(item.parent_chat_key);
+        push(item.parentChatKey);
+        push(item.parent_thread_id);
+        push(item.parentThreadId);
       }
+    }
+  };
+  const pushLineage = (lineage) => {
+    if (Array.isArray(lineage)) {
+      pushArray(lineage);
+    } else if (lineage && typeof lineage === "object") {
+      push(lineage.parentThreadId);
+      push(lineage.parent_thread_id);
+      push(lineage.parent_thread_key);
+      push(lineage.parentThreadKey);
+      push(lineage.parent_chat_key);
+      push(lineage.parentChatKey);
+      push(lineage.threadId);
+      push(lineage.thread_id);
+      push(lineage.thread_key);
+      push(lineage.threadKey);
+      push(lineage.chat_key);
+      push(lineage.chatKey);
+      push(lineage.thread);
+      push(lineage.thread_link);
+      push(lineage.threadLink);
+      pushArray(lineage.ancestors);
     }
   };
 
@@ -590,13 +618,7 @@ export function extractQuestionThreadCandidates(question) {
     push(ctx.parentChatKey);
     push(ctx.thread_link);
     push(ctx.threadLink);
-    pushArray(ctx.lineage);
-    if (ctx.lineage && typeof ctx.lineage === "object" && !Array.isArray(ctx.lineage)) {
-      push(ctx.lineage.parentThreadId);
-      push(ctx.lineage.parent_thread_id);
-      push(ctx.lineage.threadId);
-      push(ctx.lineage.thread_id);
-    }
+    pushLineage(ctx.lineage);
   }
 
   const pushSubject = (subject) => {
@@ -610,12 +632,7 @@ export function extractQuestionThreadCandidates(question) {
     push(subject.chatKey);
     push(subject.thread_link);
     push(subject.threadLink);
-    pushArray(subject.lineage);
-    if (subject.lineage && typeof subject.lineage === "object" && !Array.isArray(subject.lineage)) {
-      push(subject.lineage.parentThreadId);
-      push(subject.lineage.parent_thread_id);
-      pushArray(subject.lineage.ancestors);
-    }
+    pushLineage(subject.lineage);
   };
   pushSubject(question.approval?.subject);
   if (question.subject && question.subject !== question.approval?.subject) {
@@ -787,13 +804,41 @@ export function extractQuestionDeclaredEnvs(q, candRefs = null) {
     add(obj.env_id);
     add(obj.envId);
   };
+  const addEnvFromThreadValue = (val) => {
+    if (typeof val !== "string" || !val.trim()) return;
+    const parsed = parseScopedThreadId(val);
+    if (parsed?.envId) envs.add(parsed.envId);
+  };
+  const addFromLineageItem = (item) => {
+    if (typeof item === "string") {
+      addEnvFromThreadValue(item);
+      return;
+    }
+    if (!item || typeof item !== "object" || Array.isArray(item)) return;
+    addFromObj(item);
+    addEnvFromThreadValue(item.thread_key);
+    addEnvFromThreadValue(item.threadKey);
+    addEnvFromThreadValue(item.thread_id);
+    addEnvFromThreadValue(item.threadId);
+    addEnvFromThreadValue(item.chat_key);
+    addEnvFromThreadValue(item.chatKey);
+    addEnvFromThreadValue(item.thread);
+    addEnvFromThreadValue(item.thread_link);
+    addEnvFromThreadValue(item.threadLink);
+    addEnvFromThreadValue(item.parent_thread_key);
+    addEnvFromThreadValue(item.parentThreadKey);
+    addEnvFromThreadValue(item.parent_chat_key);
+    addEnvFromThreadValue(item.parentChatKey);
+    addEnvFromThreadValue(item.parent_thread_id);
+    addEnvFromThreadValue(item.parentThreadId);
+  };
   const addFromLineage = (lineage) => {
     if (Array.isArray(lineage)) {
-      for (const item of lineage) addFromObj(item);
+      for (const item of lineage) addFromLineageItem(item);
     } else if (lineage && typeof lineage === "object") {
-      addFromObj(lineage);
+      addFromLineageItem(lineage);
       if (Array.isArray(lineage.ancestors)) {
-        for (const item of lineage.ancestors) addFromObj(item);
+        for (const item of lineage.ancestors) addFromLineageItem(item);
       }
     }
   };
@@ -905,17 +950,16 @@ export function filterQuestionsByScope(questions, {
       const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(q));
       const qEnvs = extractQuestionDeclaredEnvs(q, candRefs);
       if (qEnvs.size > 1) return false;
+      const hasEnvConflict = Boolean(
+        directEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === directEnv),
+      );
+      if (hasEnvConflict) return false;
       const qProj = typeof q.project === "string" ? q.project.trim().toLowerCase() : "";
       if (projectMatchesSet(qProj, targetProjects)) {
         return true;
       }
-      if (hasThreadContext) {
-        const hasEnvConflict = Boolean(
-          directEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === directEnv),
-        );
-        if (!hasEnvConflict && (anyThreadRefsMatch(directRefs, candRefs) || anyThreadRefsMatch(descendantRefs, candRefs))) {
-          return true;
-        }
+      if (hasThreadContext && (anyThreadRefsMatch(directRefs, candRefs) || anyThreadRefsMatch(descendantRefs, candRefs))) {
+        return true;
       }
       return false;
     });

@@ -2295,3 +2295,540 @@ test("mo-8dwwz6 R4 #3: complete empty project refresh clears all pill counters i
   host.cleanup();
   harness.dispose();
 });
+
+test("mo-8dwwz6 R5 #1: foreign hq1 approval never appears in local hq0 project pill while local sidebar shows zero", async () => {
+  clearSharedMomentoApiClients();
+  const foreignThreadApproval = {
+    id: "r5-hq1-thread-ap",
+    title: "Foreign HQ1 thread approval",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq1:worker",
+    status: "open",
+    approval: {
+      action: "host_ssh",
+      title: "Foreign HQ1 thread approval",
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+    },
+  };
+  const foreignProjectOnlyApproval = {
+    id: "r5-hq1-proj-ap",
+    title: "Foreign HQ1 project-only approval",
+    project: "ThomasMcFarlane/t3-infinity",
+    environment_id: "hq1",
+    status: "open",
+    approval: {
+      action: "host_ssh",
+      title: "Foreign HQ1 project-only approval",
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+    },
+  };
+  const localApproval = {
+    id: "r5-hq0-ap",
+    title: "Local HQ0 approval",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:worker",
+    status: "open",
+    approval: {
+      action: "host_ssh",
+      title: "Local HQ0 approval",
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+    },
+  };
+
+  const filtered = filterQuestionsByScope(
+    [foreignThreadApproval, foreignProjectOnlyApproval, localApproval],
+    {
+      scope: "project",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      chatKey: "hq0:orch",
+      threadId: "orch",
+      environmentId: "hq0",
+    },
+  );
+  assert.deepEqual(
+    filtered.map((q) => q.id),
+    ["r5-hq0-ap"],
+    "project scope rejects foreign hq1 approvals before accepting project matches",
+  );
+
+  // End-to-end parity: with only foreign hq1 approvals, both local hq0 sidebar and hq0 project pill show 0.
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: buildQuestionAttentionItems([foreignThreadApproval, foreignProjectOnlyApproval]),
+  });
+  const projects = [
+    { id: "proj-hq0", environmentId: "hq0", slug: "ThomasMcFarlane/t3-infinity", workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity" },
+  ];
+  const shells = [
+    {
+      id: "orch",
+      environmentId: "hq0",
+      projectId: "proj-hq0",
+      title: "Orchestrator",
+      ref: { environmentId: "hq0", threadId: "orch" },
+      source: { updatedAt: "2026-12-27T15:05:00Z" },
+    },
+  ];
+  const harness = makePendingHarness({ shells, projects, attentionStore });
+  assert.equal(harness.readPending().length, 0, "local hq0 sidebar shows zero pending items for foreign hq1 approvals");
+
+  const host = makeStatefulReact();
+  host.reset();
+  const tree = NativeBottomPill({
+    React: host.React,
+    jsx,
+    momentoOrigin: "https://momento.dynacom.dev",
+    apiClient: {
+      async listIssues() { return []; },
+      async listQuestions() { return [foreignThreadApproval, foreignProjectOnlyApproval]; },
+    },
+    attentionStore,
+    context: {
+      chatKey: "hq0:orch",
+      threadId: "orch",
+      environmentId: "hq0",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      scope: "project",
+    },
+    initialQuestions: [foreignThreadApproval, foreignProjectOnlyApproval],
+    initialIssues: [],
+    disableLiveUpdates: true,
+    initialExpanded: false,
+  });
+  host.flush();
+  assert.equal(
+    findOne(tree, (n) => String(n.props?.["aria-label"] ?? "").includes("approval")),
+    null,
+    "local hq0 project pill shows zero approvals for foreign hq1 approvals",
+  );
+  host.cleanup();
+  harness.dispose();
+});
+
+test("mo-8dwwz6 R5 #2: contradictory nested lineage.ancestors on host_context and subject are rejected across all scopes and sidebar aggregation", () => {
+  const mkApproval = (id, extra) => ({
+    id,
+    title: `Approval ${id}`,
+    project: "ThomasMcFarlane/t3-infinity",
+    status: "open",
+    thread_key: "hq0:worker",
+    approval: {
+      action: "host_ssh",
+      title: `Approval ${id}`,
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+      ...(extra.approval ?? {}),
+    },
+    ...extra.root,
+  });
+
+  const contradictoryItems = [
+    mkApproval("r5-anc-host-thread-key", {
+      root: { host_context: { lineage: { ancestors: [{ thread_key: "hq1:orch" }] } } },
+    }),
+    mkApproval("r5-anc-host-chat-key", {
+      root: { host_context: { lineage: { ancestors: [{ chat_key: "hq1:orch" }] } } },
+    }),
+    mkApproval("r5-anc-host-env-id", {
+      root: { host_context: { lineage: { ancestors: [{ environment_id: "hq1" }] } } },
+    }),
+    mkApproval("r5-anc-host-thread-link", {
+      root: { host_context: { lineage: { ancestors: [{ thread_link: "t3-thread://v2/hq1/orch" }] } } },
+    }),
+    mkApproval("r5-anc-subject-thread-key", {
+      root: { subject: { lineage: { ancestors: [{ thread_key: "hq1:orch" }] } } },
+    }),
+    mkApproval("r5-anc-approval-subject-chat-key", {
+      approval: { subject: { lineage: { ancestors: [{ chat_key: "hq1:orch" }] } } },
+    }),
+  ];
+  const validItem = mkApproval("r5-anc-valid-hq0", {
+    root: { host_context: { lineage: { ancestors: [{ thread_key: "hq0:orch" }] } } },
+  });
+  const all = [...contradictoryItems, validItem];
+
+  assert.deepEqual(
+    filterQuestionsByScope(all, { scope: "thread", chatKey: "hq0:worker", threadId: "worker", environmentId: "hq0" }).map((q) => q.id),
+    ["r5-anc-valid-hq0"],
+    "thread scope rejects contradictory nested ancestors",
+  );
+  assert.deepEqual(
+    filterQuestionsByScope(all, { scope: "project", projectKey: "ThomasMcFarlane/t3-infinity", chatKey: "hq0:orch", threadId: "orch", environmentId: "hq0" }).map((q) => q.id),
+    ["r5-anc-valid-hq0"],
+    "project scope rejects contradictory nested ancestors",
+  );
+  assert.deepEqual(
+    filterQuestionsByScope(all, { scope: "inbox" }).map((q) => q.id),
+    ["r5-anc-valid-hq0"],
+    "inbox scope rejects contradictory nested ancestors",
+  );
+  assert.deepEqual(
+    filterQuestionsByScope(all, { scope: "all" }).map((q) => q.id),
+    ["r5-anc-valid-hq0"],
+    "all scope rejects contradictory nested ancestors",
+  );
+  const built = buildQuestionAttentionItems(all);
+  assert.equal(built.length, 1, "sidebar aggregation rejects all contradictory nested ancestors");
+  assert.equal(built[0].approvalId, "r5-anc-valid-hq0");
+});
+
+test("mo-8dwwz6 R5 #3: complete refresh returning only a question evicts stale approval badge and updates sidebar count from 2 to 1", async () => {
+  clearSharedMomentoApiClients();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const projects = [
+    { id: "proj-1", environmentId: "hq0", slug: "ThomasMcFarlane/t3-infinity", workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity" },
+  ];
+  const shells = [
+    {
+      id: "orch",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Orchestrator",
+      ref: { environmentId: "hq0", threadId: "orch" },
+      source: { updatedAt: "2026-12-27T15:05:00Z" },
+    },
+  ];
+  const questionOnly = {
+    id: "r5-q-keep",
+    title: "Remaining open question",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:orch",
+    status: "open",
+  };
+  const removedApproval = {
+    id: "r5-ap-gone",
+    title: "Resolved approval",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:orch",
+    status: "open",
+    approval: {
+      action: "host_ssh",
+      title: "Resolved approval",
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+    },
+  };
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: buildQuestionAttentionItems([questionOnly, removedApproval]),
+  });
+  const harness = makePendingHarness({ shells, projects, attentionStore });
+  assert.equal(attentionStore.getSnapshot()[0].state, "both", "starts with both question and approval badges");
+  assert.equal(attentionStore.getSnapshot()[0].count, 2, "starts with count 2");
+
+  let refreshCb = null;
+  let approvalRemoved = false;
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        async listIssues() { return []; },
+        async listQuestions() {
+          const list = approvalRemoved ? [questionOnly] : [questionOnly, removedApproval];
+          Object.defineProperty(list, "__fetchMeta", {
+            value: Object.freeze({ complete: true, globalComplete: true, directComplete: true, truncated: false, failedCount: 0, completedProjects: new Set(["thomasmcfarlane/t3-infinity"]) }),
+            enumerable: false,
+            configurable: true,
+          });
+          return list;
+        },
+        startLiveUpdates({ onRefresh }) {
+          refreshCb = onRefresh;
+          return () => {};
+        },
+      },
+      attentionStore,
+      context: {
+        chatKey: "hq0:orch",
+        threadId: "orch",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "project",
+      },
+      initialQuestions: [questionOnly, removedApproval],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return t;
+  };
+
+  const beforeTree = render();
+  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 needs you"), "starts with 1 question in pill");
+  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 needs approval"), "starts with 1 approval in pill");
+
+  approvalRemoved = true;
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 30));
+  const afterTree = render();
+
+  const snap = attentionStore.getSnapshot();
+  assert.equal(snap.length, 1, "sidebar retains the single remaining question entry");
+  assert.equal(snap[0].state, "needs_input", "stale approval badge evicted; state downgraded from both to needs_input");
+  assert.equal(snap[0].count, 1, "sidebar count decremented from 2 to 1");
+  assert.equal(snap[0].approvalId, null, "stale approvalId cleared");
+  assert.equal(snap[0].questionId, "r5-q-keep", "remaining questionId preserved");
+
+  const pending = harness.readPending();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].count, 1);
+  assert.equal(pending[0].kind, "widget_attention");
+  assert.equal(
+    pending.some((r) => r.kind === "widget_approval"),
+    false,
+    "sidebar pending rows no longer include widget_approval",
+  );
+
+  assert.ok(findOne(afterTree, (n) => n.props?.["aria-label"] === "1 needs you"), "pill still shows 1 question");
+  assert.equal(
+    findOne(afterTree, (n) => String(n.props?.["aria-label"] ?? "").includes("approval")),
+    null,
+    "pill approval counter cleared to 0",
+  );
+  host.cleanup();
+  harness.dispose();
+});
+
+test("mo-8dwwz6 R5 #4: sibling thread question never preserves a removed project-only badge on a worker whose pill shows zero", async () => {
+  clearSharedMomentoApiClients();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const projects = [
+    { id: "proj-1", environmentId: "hq0", slug: "ThomasMcFarlane/t3-infinity", workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity" },
+  ];
+  const shells = [
+    {
+      id: "worker-a",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Worker A",
+      ref: { environmentId: "hq0", threadId: "worker-a" },
+      source: { updatedAt: "2026-12-27T15:10:00Z" },
+    },
+    {
+      id: "worker-b",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Worker B",
+      ref: { environmentId: "hq0", threadId: "worker-b" },
+      source: { updatedAt: "2026-12-27T15:05:00Z" },
+    },
+  ];
+  const removedProjectOnlyQ = {
+    id: "r5-proj-only-gone",
+    title: "Project-only question routed to Worker A",
+    project: "ThomasMcFarlane/t3-infinity",
+    status: "open",
+  };
+  const siblingThreadQ = {
+    id: "r5-sibling-q",
+    title: "Sibling question on Worker B",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:worker-b",
+    status: "open",
+  };
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: buildQuestionAttentionItems([removedProjectOnlyQ, siblingThreadQ]),
+  });
+  const harness = makePendingHarness({ shells, projects, attentionStore });
+  const initialPending = harness.readPending();
+  assert.ok(initialPending.some((r) => r.threadKey === "hq0:worker-a"), "Worker A starts with routed project-only badge");
+  assert.ok(initialPending.some((r) => r.threadKey === "hq0:worker-b"), "Worker B starts with its own thread badge");
+
+  let refreshCb = null;
+  let projectOnlyRemoved = false;
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        async listIssues() { return []; },
+        async listQuestionsForThread() {
+          const list = projectOnlyRemoved ? [siblingThreadQ] : [removedProjectOnlyQ, siblingThreadQ];
+          Object.defineProperty(list, "__fetchMeta", {
+            value: Object.freeze({
+              complete: true,
+              globalComplete: true,
+              directComplete: true,
+              truncated: false,
+              failedCount: 0,
+              completedProjects: new Set(["thomasmcfarlane/t3-infinity"]),
+            }),
+            enumerable: false,
+            configurable: true,
+          });
+          return list;
+        },
+        startLiveUpdates({ onRefresh }) {
+          refreshCb = onRefresh;
+          return () => {};
+        },
+      },
+      attentionStore,
+      context: {
+        chatKey: "hq0:worker-a",
+        threadId: "worker-a",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [removedProjectOnlyQ, siblingThreadQ],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return t;
+  };
+
+  const beforeTree = render();
+  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 needs you"), "Worker A pill starts with 1 routed project-only question");
+
+  projectOnlyRemoved = true;
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 30));
+  const afterTree = render();
+
+  const afterPending = harness.readPending();
+  assert.equal(
+    afterPending.some((r) => r.threadKey === "hq0:worker-a"),
+    false,
+    "removed project-only badge on Worker A is evicted even though sibling Worker B still has a question",
+  );
+  assert.equal(
+    afterPending.some((r) => r.threadKey === "hq0:worker-b"),
+    true,
+    "sibling Worker B badge remains intact",
+  );
+  assert.equal(
+    findOne(afterTree, (n) => String(n.props?.["aria-label"] ?? "").includes("needs you")),
+    null,
+    "Worker A pill shows 0 questions in lockstep with sidebar",
+  );
+  host.cleanup();
+  harness.dispose();
+});
+
+test("mo-8dwwz6 R5 #5: partial refresh evicts host_context.chat_key-only question identically from pill and sidebar", async () => {
+  clearSharedMomentoApiClients();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const projects = [
+    { id: "proj-1", environmentId: "hq0", slug: "ThomasMcFarlane/t3-infinity", workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity" },
+  ];
+  const shells = [
+    {
+      id: "worker",
+      environmentId: "hq0",
+      projectId: "proj-1",
+      title: "Worker",
+      ref: { environmentId: "hq0", threadId: "worker" },
+      source: { updatedAt: "2026-12-27T15:05:00Z" },
+    },
+  ];
+  const hostCtxOnlyQuestion = {
+    id: "r5-host-ctx-only",
+    title: "Host-context chat_key only question",
+    project: "ThomasMcFarlane/t3-infinity",
+    status: "open",
+    host_context: { chat_key: "hq0:worker" },
+  };
+  attentionStore.applyMessage("feed:momento", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: buildQuestionAttentionItems([hostCtxOnlyQuestion]),
+  });
+  const harness = makePendingHarness({ shells, projects, attentionStore });
+  assert.equal(harness.readPending().length, 1, "sidebar starts with 1 pending row for host_context.chat_key question");
+
+  let refreshCb = null;
+  let partialCleared = false;
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        async listIssues() { return []; },
+        async listQuestionsForThread() {
+          if (!partialCleared) {
+            const init = [hostCtxOnlyQuestion];
+            Object.defineProperty(init, "__fetchMeta", {
+              value: Object.freeze({ complete: true, globalComplete: true, directComplete: true, truncated: false, failedCount: 0, completedProjects: new Set() }),
+              enumerable: false,
+              configurable: true,
+            });
+            return init;
+          }
+          // Partial refresh: direct thread query completed cleanly with 0 items,
+          // while the global query was truncated (so fetchIncomplete is true).
+          const partial = [];
+          Object.defineProperty(partial, "__fetchMeta", {
+            value: Object.freeze({
+              complete: false,
+              globalComplete: false,
+              directComplete: true,
+              truncated: true,
+              failedCount: 0,
+              completedProjects: new Set(),
+            }),
+            enumerable: false,
+            configurable: true,
+          });
+          return partial;
+        },
+        startLiveUpdates({ onRefresh }) {
+          refreshCb = onRefresh;
+          return () => {};
+        },
+      },
+      attentionStore,
+      context: {
+        chatKey: "hq0:worker",
+        threadId: "worker",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialQuestions: [hostCtxOnlyQuestion],
+      initialIssues: [],
+      disableLiveUpdates: false,
+      initialExpanded: false,
+    });
+    host.flush();
+    return t;
+  };
+
+  const beforeTree = render();
+  assert.ok(findOne(beforeTree, (n) => n.props?.["aria-label"] === "1 needs you"), "pill starts with 1 host_context.chat_key question");
+
+  partialCleared = true;
+  refreshCb?.();
+  await new Promise((r) => setTimeout(r, 30));
+  const afterTree = render();
+
+  assert.equal(attentionStore.getSnapshot().length, 0, "sidebar badge cleared on partial refresh with complete direct thread query");
+  assert.equal(harness.readPending().length, 0, "sidebar pending rows cleared");
+  assert.equal(
+    findOne(afterTree, (n) => String(n.props?.["aria-label"] ?? "").includes("needs you")),
+    null,
+    "pill also evicts host_context.chat_key-only question on partial refresh (strict parity)",
+  );
+  host.cleanup();
+  harness.dispose();
+});
