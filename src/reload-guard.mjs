@@ -4,7 +4,7 @@
  *
  * When a new version or reload request arrives, displays a non-intrusive
  * floating "New version available" popup with manual "Reload" and dismiss
- * actions. Automatic reload is disabled by default so ongoing typing, voice
+ * actions. Automatic reload is permanently disabled so ongoing typing, voice
  * input, or reading is never interrupted.
  */
 
@@ -187,6 +187,11 @@ export const COMPOSER_EDITOR_SELECTORS = Object.freeze([
   '[data-lexical-editor="true"]',
   '[role="textbox"][contenteditable]:not([contenteditable="false"])',
   'textarea:not([disabled]):not([readonly])',
+  '.t3-native-bottom-pill textarea:not([disabled]):not([readonly])',
+  '.t3-native-bottom-pill input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="file"]):not([disabled]):not([readonly])',
+  '.t3-native-bottom-pill [contenteditable="true"]',
+  '.t3-native-bottom-pill [contenteditable=""]',
+  '.t3-native-bottom-pill [contenteditable="plaintext-only"]',
 ]);
 
 export const ACTIVE_VOICE_DOM_SELECTORS = Object.freeze([
@@ -204,6 +209,25 @@ export const ACTIVE_VOICE_DOM_SELECTORS = Object.freeze([
 
 const COMPOSER_SCOPE_SELECTOR =
   '[data-testid*="composer"], [data-workspace-area="composer"], [data-lexical-editor="true"]';
+
+const CHAT_COMPOSER_DRAFT_SELECTOR =
+  '[data-chat-composer-stack="true"], [data-chat-composer-form="true"], [data-chat-composer-main-surface], [data-testid*="composer"], [data-workspace-area="composer"], [data-lexical-editor="true"], [data-t3-split-chat], .t3-native-bottom-pill';
+
+const NON_COMPOSER_INPUT_SELECTOR =
+  '[data-slot="sidebar"], [data-app-sidebar], [data-sidebar], [role="search"], [data-t3-search-input]';
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  "hidden",
+  "checkbox",
+  "radio",
+  "button",
+  "submit",
+  "reset",
+  "file",
+  "image",
+  "range",
+  "color",
+]);
 
 function isElementHiddenOrInert(element) {
   if (!element) return true;
@@ -224,9 +248,23 @@ function isIgnoredInputElement(element) {
   const className = typeof element.className === "string" ? element.className : "";
   // xterm.js uses a hidden helper textarea for terminal keyboard input.
   if (className.includes("xterm-helper-textarea")) return true;
+  const tag = String(element.tagName ?? "").toUpperCase();
+  if (tag === "INPUT") {
+    const rawType = typeof element.type === "string" && element.type
+      ? element.type
+      : typeof element.getAttribute === "function"
+        ? element.getAttribute("type") ?? "text"
+        : "text";
+    if (NON_TEXT_INPUT_TYPES.has(String(rawType).toLowerCase())) return true;
+  }
   if (typeof element.getAttribute === "function") {
     if (element.getAttribute("aria-disabled") === "true") return true;
     if (element.getAttribute("contenteditable") === "false") return true;
+    // Ignore Appearance font/prompt/theme preview editors (e.g. aria-label="Prompt font preview")
+    // so untouched sample text never activates draft protection. Check only the element's own
+    // aria-label so threads titled "Preview ..." keep their genuine chat composer protected.
+    const ariaLabel = element.getAttribute("aria-label") ?? "";
+    if (/\b(?:font|prompt|theme)\s+preview\b/i.test(ariaLabel)) return true;
     // Ignore non-composer search/filter inputs unless inside a composer container.
     const role = element.getAttribute("role");
     if (role === "searchbox") return true;
@@ -258,20 +296,31 @@ export function readEditorText(element) {
 export function isComposerElement(element) {
   if (!element || isIgnoredInputElement(element)) return false;
   const tag = String(element.tagName ?? "").toUpperCase();
+  const contentEditableAttr = typeof element.getAttribute === "function" ? element.getAttribute("contenteditable") : null;
+  const hasEditableContentAttr =
+    contentEditableAttr === "true" ||
+    contentEditableAttr === "" ||
+    contentEditableAttr === "plaintext-only";
   const isEditable =
     tag === "TEXTAREA" ||
+    tag === "INPUT" ||
     element.isContentEditable === true ||
     (typeof element.getAttribute === "function" &&
-      (element.getAttribute("contenteditable") === "true" ||
-        element.getAttribute("contenteditable") === "" ||
-        element.getAttribute("contenteditable") === "plaintext-only" ||
+      (hasEditableContentAttr ||
         element.getAttribute("role") === "textbox" ||
         element.getAttribute("data-lexical-editor") === "true"));
   if (!isEditable) return false;
   if (typeof element.closest === "function" && element.closest(COMPOSER_SCOPE_SELECTOR)) {
     return true;
   }
-  return tag === "TEXTAREA" || element.getAttribute?.("role") === "textbox" || element.getAttribute?.("data-lexical-editor") === "true";
+  return (
+    tag === "TEXTAREA" ||
+    tag === "INPUT" ||
+    element.isContentEditable === true ||
+    hasEditableContentAttr ||
+    element.getAttribute?.("role") === "textbox" ||
+    element.getAttribute?.("data-lexical-editor") === "true"
+  );
 }
 
 export function collectComposerEditors(documentImpl = globalThis.document ?? null) {
@@ -294,6 +343,32 @@ export function collectComposerEditors(documentImpl = globalThis.document ?? nul
     }
   }
   return editors;
+}
+
+export function isChatComposerElement(element) {
+  if (!element || isIgnoredInputElement(element)) return false;
+  if (
+    typeof element.closest === "function" &&
+    element.closest(NON_COMPOSER_INPUT_SELECTOR)
+  ) {
+    return false;
+  }
+  if (typeof element.closest === "function" && element.closest(CHAT_COMPOSER_DRAFT_SELECTOR)) {
+    return true;
+  }
+  if (typeof element.getAttribute === "function") {
+    if (element.getAttribute("data-lexical-editor") === "true") return true;
+    const testId = element.getAttribute("data-testid") ?? "";
+    if (/composer/i.test(testId)) return true;
+  }
+  return false;
+}
+
+export function hasUnsentChatComposerText(documentImpl = globalThis.document ?? null) {
+  for (const editor of collectComposerEditors(documentImpl)) {
+    if (isChatComposerElement(editor) && readEditorText(editor).length > 0) return true;
+  }
+  return false;
 }
 
 export function hasUnsentComposerText(documentImpl = globalThis.document ?? null) {
@@ -769,6 +844,9 @@ export function createReloadGuard({
   let dismissedVersion = null;
   let dismissedPendingDesktopVersion = false;
   let dismissedReasons = new Set();
+  let dismissListeners = new Set();
+  let pendingDeferredErrors = new Set();
+  const rollbackClearedErrors = new WeakSet();
   let versionCheckInFlight = false;
   let lastVersionCheckAt = -Infinity;
   let lastDesktopBlockedUnloadAt = -Infinity;
@@ -1116,7 +1194,14 @@ export function createReloadGuard({
       return "Voice input is active. Reload when ready.";
     }
     if (blockReason === "draft" || blockReason === "typing") {
-      return "Draft saved in composer. Reload when ready.";
+      const hasChatDraft = hasUnsentChatComposerText(documentImpl);
+      const active = documentImpl?.activeElement ?? null;
+      const typingInChatComposer =
+        blockReason === "typing" && active && isChatComposerElement(active);
+      if (hasChatDraft || typingInChatComposer) {
+        return "Draft saved in composer. Reload when ready.";
+      }
+      return "Finish what you're typing, then reload when ready.";
     }
     if (reloadReason === "new-version" || reloadReason === "desktop-reload-blocked") {
       return "A newer version is ready. Reload when convenient.";
@@ -1232,8 +1317,100 @@ export function createReloadGuard({
     return executeReload(run, { fallbackToLocationReload: true });
   }
 
+  function onBannerDismiss(listener) {
+    if (typeof listener !== "function") return () => {};
+    dismissListeners.add(listener);
+    return () => {
+      dismissListeners.delete(listener);
+    };
+  }
+
+  function notifyBannerDismiss(detail) {
+    for (const listener of Array.from(dismissListeners)) {
+      try {
+        listener(detail);
+      } catch {
+        // Ignore dismiss listener errors.
+      }
+    }
+    try {
+      if (typeof windowImpl?.dispatchEvent === "function") {
+        const EventCtor = windowImpl.CustomEvent ?? windowImpl.Event ?? globalThis.CustomEvent ?? globalThis.Event;
+        if (typeof EventCtor === "function") {
+          const ev = EventCtor === (windowImpl.CustomEvent ?? globalThis.CustomEvent)
+            ? new EventCtor("t3-reload-guard:dismissed", { detail })
+            : new EventCtor("t3-reload-guard:dismissed");
+          if (ev && typeof ev === "object" && !("detail" in ev)) {
+            ev.detail = detail;
+          }
+          windowImpl.dispatchEvent(ev);
+        }
+      }
+    } catch {
+      // Ignore event dispatch errors on minimal shims.
+    }
+  }
+
+  function createDeferredErrorPromise(error, reason = "vite:preloadError") {
+    if (reason && dismissedReasons.has(reason)) {
+      const rejected = Promise.reject(error);
+      // Mark handled so fire-and-forget callers (e.g. Vite CSS link error loops)
+      // never emit unhandledrejection while awaiting callers still receive `error`.
+      rejected.catch(() => {});
+      return rejected;
+    }
+    const deferred = new Promise((_resolve, reject) => {
+      const entry = {
+        error,
+        reason,
+        settle(detail = null) {
+          if (!pendingDeferredErrors.delete(entry)) return;
+          unsubscribe();
+          if (detail?.cleared && error && (typeof error === "object" || typeof error === "function")) {
+            rollbackClearedErrors.add(error);
+          }
+          reject(error);
+        },
+      };
+      const unsubscribe = onBannerDismiss((detail) => {
+        entry.settle(detail);
+      });
+      pendingDeferredErrors.add(entry);
+    });
+    deferred.catch(() => {});
+    return deferred;
+  }
+
+  function consumeRollbackClearedError(error) {
+    if (!error || (typeof error !== "object" && typeof error !== "function")) return false;
+    return rollbackClearedErrors.delete(error);
+  }
+
+  function rejectDeferredErrors(reason = null, targetError = undefined) {
+    for (const entry of Array.from(pendingDeferredErrors)) {
+      if (targetError !== undefined && entry.error !== targetError) continue;
+      if (!reason || entry.reason === reason) {
+        entry.settle();
+      }
+    }
+  }
+
+  function waitForBannerDismiss(reason = null) {
+    if (reason && dismissedReasons.has(reason)) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const unsubscribe = onBannerDismiss(() => {
+        unsubscribe();
+        resolve();
+      });
+    });
+  }
+
   function dismissPendingReload() {
     if (!pendingReload) return;
+    const dismissedReason = pendingReload.reason ?? null;
+    const dismissedVer = pendingReload.version ?? null;
     pendingReload.dismissed = true;
     if (pendingReload.version) {
       dismissedVersion = pendingReload.version;
@@ -1243,34 +1420,24 @@ export function createReloadGuard({
     }
     if (pendingReload.reason) {
       dismissedReasons.add(pendingReload.reason);
+      if (pendingReload.reason === "vite:preloadError") {
+        dismissedReasons.add("tanstack-router-reload");
+      } else if (pendingReload.reason === "tanstack-router-reload") {
+        dismissedReasons.add("vite:preloadError");
+      }
     }
     clearIdleTimer();
     stopPolling();
     removeBanner();
+    notifyBannerDismiss({ reason: dismissedReason, version: dismissedVer });
   }
 
   function scheduleIdleCheck() {
     if (!pendingReload || pendingReload.dismissed) return;
-    if (shouldBlockReload()) {
-      clearIdleTimer();
-      renderBanner();
-      return;
-    }
-    if (!pendingReload.autoReload) {
-      renderBanner();
-      return;
-    }
-    if (idleTimer !== null) return;
-    if (typeof resolvedSetTimeout !== "function") return;
-    idleTimer = resolvedSetTimeout(() => {
-      idleTimer = null;
-      if (!pendingReload || pendingReload.dismissed) return;
-      if (shouldBlockReload()) {
-        renderBanner();
-        return;
-      }
-      executeReload(pendingReload.run);
-    }, idleReloadDelayMs);
+    // Never auto-reload: always keep the manual "New version available" banner visible
+    // and wait for an explicit user click on Reload.
+    clearIdleTimer();
+    renderBanner();
   }
 
   function ensurePolling() {
@@ -1290,14 +1457,14 @@ export function createReloadGuard({
       windowImpl?.location?.reload?.();
       return true;
     },
-    { reason = "bundle-update", autoReload = false, version = null } = {},
+    { reason = "bundle-update", autoReload: _ignoredAutoReload = false, version = null } = {},
   ) {
     const blockReason = getBlockReason();
-    const shouldAutoReload = Boolean(autoReload);
+    // mo-vavexl invariant: never execute automatic reloads, even if a caller passes autoReload: true.
+    const shouldAutoReload = false;
     const normalizedVersion = typeof version === "string" && version.trim() ? version.trim() : null;
     const effectiveVersion = normalizedVersion ?? pendingReload?.version ?? null;
     if (
-      !shouldAutoReload &&
       STICKY_DISMISS_REASONS.has(reason) &&
       (dismissedReasons.has(reason) || (effectiveVersion !== null && effectiveVersion === dismissedVersion))
     ) {
@@ -1307,14 +1474,6 @@ export function createReloadGuard({
         blockReason,
         result: false,
         dismissed: true,
-      };
-    }
-    if (shouldAutoReload && !blockReason) {
-      return {
-        reloaded: true,
-        deferred: false,
-        blockReason: null,
-        result: executeReload(run),
       };
     }
     if (normalizedVersion !== null && normalizedVersion !== dismissedVersion) {
@@ -1375,10 +1534,13 @@ export function createReloadGuard({
         dismissedPendingDesktopVersion = false;
         let cleared = false;
         if (pendingReload && (pendingReload.version !== null || pendingReload.reason === "desktop-reload-blocked")) {
+          const clearedReason = pendingReload.reason ?? null;
+          const clearedVersion = pendingReload.version ?? null;
           clearIdleTimer();
           stopPolling();
           pendingReload = null;
           removeBanner();
+          notifyBannerDismiss({ reason: clearedReason, version: clearedVersion, cleared: true });
           cleared = true;
         }
         return { changed: false, version, ...(cleared ? { cleared: true } : {}) };
@@ -1445,12 +1607,16 @@ export function createReloadGuard({
     // always guard unload unless explicitly bypassed so pod-roll
     // reloadIgnoringCache() calls surface the manual "New version available"
     // popup instead of silently wiping the renderer. A second idle unload
-    // within doubleUnloadWindowMs is allowed through so clicking Close /
-    // menu Reload / Restore Default Frontend twice is never trapped.
+    // within doubleUnloadWindowMs is allowed through ONLY when no update
+    // banner is currently active/pending, so clicking Close / menu Reload /
+    // Restore Default Frontend twice on the same version is never trapped,
+    // while repeated programmatic reloads cannot bypass an active update popup.
     if (!blockReason && !desktop) return;
+    const hasActiveBanner = Boolean(pendingReload && !pendingReload.dismissed);
     if (desktop && !blockReason) {
       const currentNow = now();
       if (
+        !hasActiveBanner &&
         currentNow >= lastDesktopBlockedUnloadAt &&
         currentNow - lastDesktopBlockedUnloadAt <= doubleUnloadWindowMs
       ) {
@@ -1529,6 +1695,8 @@ export function createReloadGuard({
     revokeBeforeUnloadBypass();
     lastDesktopBlockedUnloadAt = -Infinity;
     dismissedPendingDesktopVersion = false;
+    dismissListeners.clear();
+    pendingDeferredErrors.clear();
     pendingReload = null;
     removeBanner();
     for (const cleanup of cleanups) {
@@ -1550,6 +1718,13 @@ export function createReloadGuard({
     triggerPendingReloadNow,
     dismissPendingReload,
     hasPendingReload: () => Boolean(pendingReload && !pendingReload.dismissed),
+    hasDismissedReason: (reason) => Boolean(reason && dismissedReasons.has(reason)),
+    isDismissed: (reason) => (reason ? dismissedReasons.has(reason) : Boolean(pendingReload?.dismissed || dismissedReasons.size > 0)),
+    onBannerDismiss,
+    createDeferredErrorPromise,
+    consumeRollbackClearedError,
+    rejectDeferredErrors,
+    waitForBannerDismiss,
     checkIdleNow: () => scheduleIdleCheck(),
     checkForNewVersion,
     startVersionPolling,
