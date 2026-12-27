@@ -1,0 +1,75 @@
+import importlib.util
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PATCHER_PATH = ROOT / "src" / "patch-toast-upgrade.py"
+
+
+def load_patcher():
+    spec = importlib.util.spec_from_file_location("patch_toast_upgrade", PATCHER_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestToastUpgradePatcher(unittest.TestCase):
+    def test_real_upstream_bundles_0117_and_0119(self):
+        patcher = load_patcher()
+        targets = (
+            (
+                "0.1.17",
+                Path("/home/Storage/Projects/repositories/.data/ThomasMcFarlane/t3-custom-frontend/upstream-0.1.17/client/assets"),
+            ),
+            (
+                "0.1.19",
+                Path("/home/Storage/Projects/repositories/.data/ThomasMcFarlane/t3-infinity/review-pr112-r1/up-0119/client/assets"),
+            ),
+        )
+        checked = 0
+        for label, assets_dir in targets:
+            if not assets_dir.is_dir():
+                continue
+            main_src = next(assets_dir.glob("main-*.js")).read_text()
+            ow_src = next(assets_dir.glob("ownerWindow-*.js")).read_text()
+            sp_src = next(assets_dir.glob("SettingsPanels-*.js")).read_text()
+
+            main_patched = patcher.MAIN_IMPORTS + patcher.transform_main(main_src)
+            ow_patched = patcher.OWNER_WINDOW_IMPORTS + patcher.transform_owner_window(ow_src)
+            sp_patched = patcher.SETTINGS_IMPORTS + patcher.transform_settings_panels(sp_src)
+
+            self.assertIn("t3NotificationToast:!0", main_patched, f"{label} main must tag notification toast")
+            self.assertIn("timeout:0", main_patched, f"{label} main must delegate auto-dismiss timer")
+            self.assertIn("trialToastCountdownBar", ow_patched, f"{label} ownerWindow must mount countdown bar")
+            self.assertIn("trialToastSplitActionButton", ow_patched, f"{label} ownerWindow must mount split button")
+            self.assertIn('aria-label":`Close notification`', ow_patched, f"{label} ownerWindow must label close button")
+            self.assertIn("trialSetToastHoverPaused", ow_patched, f"{label} ownerWindow must wire hover pause")
+            self.assertIn("trialToastDurationSettingsRow", sp_patched, f"{label} SettingsPanels must render duration row")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                for name, content in (
+                    (f"main-{label}.mjs", main_patched),
+                    (f"ownerWindow-{label}.mjs", ow_patched),
+                    (f"SettingsPanels-{label}.mjs", sp_patched),
+                ):
+                    p = Path(tmp) / name
+                    p.write_text(content)
+                    res = subprocess.run(["node", "--check", str(p)], capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, f"{name} failed node --check: {res.stderr}")
+            checked += 1
+
+        self.assertGreater(checked, 0, "Expected at least one cached upstream bundle (0.1.17 or 0.1.19)")
+
+    def test_css_injected_in_chat_splits(self):
+        chat_splits = (ROOT / "src" / "chat_splits.py").read_text()
+        self.assertIn('/assets/toast-upgrade.css', chat_splits)
+
+    def test_build_assets_registers_toast_upgrade(self):
+        build_assets = (ROOT / "src" / "build-assets.py").read_text()
+        self.assertIn('"toast-upgrade"', build_assets)
+
+
+if __name__ == "__main__":
+    unittest.main()
