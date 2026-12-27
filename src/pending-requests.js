@@ -8,6 +8,9 @@ import {
   serialiseApprovalUserInput,
   serialiseHostApproval,
 } from "./host-approvals.mjs";
+import {
+  requestTranscriptJump,
+} from "./transcript-cards.mjs";
 
 const labels = {
   approval: "Approval",
@@ -1161,11 +1164,26 @@ export function pendingThreadGroups(requests) {
   return [...groups.values()];
 }
 
-// Opening a thread from Pending focuses its newest request.
+// Opening a thread from Pending focuses its newest request and jumps to its transcript card.
 export function selectPendingThread(thread) {
   const request = latestRequests.find((item) =>
     item.ref.environmentId === thread.environmentId && item.ref.threadId === thread.id);
-  if (request) selectRequest(request);
+  if (request) {
+    selectRequest(request);
+    const kind = request.kind === "approval" || request.kind === "secret_request"
+      ? "approval"
+      : "question";
+    requestTranscriptJump({
+      environmentId: request.ref.environmentId,
+      threadId: request.ref.threadId,
+      chatKey: request.threadKey,
+      kind,
+      id: typeof request.id === "string" && !request.id.startsWith("shell-pending:")
+        ? request.id
+        : null,
+      label: request.label ?? null,
+    });
+  }
 }
 
 // Guard against settling a thread that still has an open Momento question or pending user question.
@@ -1220,6 +1238,20 @@ export function pendingFallbackRow({ jsx, group, labelsById, navigate, current }
           : "text-sidebar-foreground hover:bg-sidebar-row-hover"),
       onClick: () => {
         selectRequest(group.requests[0]);
+        const first = group.requests[0];
+        const kind = first?.kind === "approval" || first?.kind === "secret_request"
+          ? "approval"
+          : "question";
+        requestTranscriptJump({
+          environmentId: group.ref.environmentId,
+          threadId: group.ref.threadId,
+          chatKey: first?.threadKey ?? null,
+          kind,
+          id: typeof first?.id === "string" && !first.id.startsWith("shell-pending:")
+            ? first.id
+            : null,
+          label: first?.label ?? null,
+        });
         void navigate(group.ref);
       },
       children: [

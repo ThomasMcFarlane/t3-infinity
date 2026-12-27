@@ -1,0 +1,330 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  buildTranscriptCardElement,
+  cancelTranscriptJump,
+  consumeTranscriptJump,
+  detectTranscriptCard,
+  enhanceTranscriptContainer,
+  findMatchingTranscriptCard,
+  formatCardLabel,
+  getPendingTranscriptJump,
+  highlightAndScrollCard,
+  matchesJumpThread,
+  requestOpenPillItem,
+  requestTranscriptJump,
+  resolveCardStatus,
+  startTranscriptJumpObserver,
+  subscribeOpenPillItem,
+  updateTranscriptCardStatus,
+} from "../src/transcript-cards.mjs";
+
+function makeFakeDoc() {
+  function createEl(tag, ns = null) {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const children = [];
+    const el = {
+      tagName: tag.toUpperCase(),
+      namespaceURI: ns,
+      parentNode: null,
+      children,
+      _textContent: "",
+      get textContent() {
+        if (children.length === 0) return this._textContent;
+        return this._textContent + children.map((c) => c.textContent).join("");
+      },
+      set textContent(v) {
+        this._textContent = String(v ?? "");
+      },
+      get className() {
+        return [...classes].join(" ");
+      },
+      set className(v) {
+        classes.clear();
+        for (const part of String(v ?? "").split(/\s+/).filter(Boolean)) classes.add(part);
+      },
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(child) {
+        child.parentNode = el;
+        children.push(child);
+        return child;
+      },
+      insertBefore(node, ref) {
+        node.parentNode = el;
+        const idx = children.indexOf(ref);
+        if (idx >= 0) children.splice(idx, 0, node);
+        else children.push(node);
+        return node;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, event = {}) {
+        for (const fn of listeners.get(type) ?? []) fn(event);
+      },
+      scrollIntoView(opts) {
+        el._scrolledIntoView = opts;
+      },
+      closest(selector) {
+        const attrMatch = /^\[([a-z0-9-]+)\]$/i.exec(selector);
+        let cur = el;
+        while (cur) {
+          if (attrMatch && cur.getAttribute(attrMatch[1]) !== null) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+      matches(selector) {
+        return selector.split(",").some((raw) => {
+          const part = raw.trim();
+          const attrVal = /^\[([a-z0-9-]+)=['"]?([^'"\]]+)['"]?\]$/i.exec(part);
+          if (attrVal) return el.getAttribute(attrVal[1]) === attrVal[2];
+          const attrOnly = /^\[([a-z0-9-]+)\]$/i.exec(part);
+          if (attrOnly) return el.getAttribute(attrOnly[1]) !== null;
+          if (part.startsWith(".")) return classes.has(part.slice(1));
+          return el.tagName === part.toUpperCase();
+        });
+      },
+      querySelectorAll(selector) {
+        const out = [];
+        const walk = (node) => {
+          for (const child of node.children) {
+            if (child.matches(selector)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      querySelector(selector) {
+        return el.querySelectorAll(selector)[0] ?? null;
+      },
+    };
+    return el;
+  }
+
+  return {
+    createElement: (tag) => createEl(tag, null),
+    createElementNS: (ns, tag) => createEl(tag, ns),
+  };
+}
+
+test("detectTranscriptCard recognises Momento questions by tool name and moq id", () => {
+  const card = detectTranscriptCard(JSON.stringify({
+    question_id: "moq-abc123",
+    title: "Choose database region",
+    status: "open",
+  }), { toolName: "momento__ask_user_question" });
+
+  assert.ok(card);
+  assert.equal(card.kind, "question");
+  assert.equal(card.id, "moq-abc123");
+  assert.equal(card.title, "Choose database region");
+  assert.equal(card.status, "Open");
+  assert.equal(formatCardLabel(card), "Momento question: Choose database region");
+});
+
+test("detectTranscriptCard recognises approval requests and statuses", () => {
+  const approval = detectTranscriptCard(JSON.stringify({
+    request_id: "moa-sec999",
+    reason: "Rotate staging API key",
+    decision: "approved",
+  }), { toolName: "secret_request" });
+
+  assert.ok(approval);
+  assert.equal(approval.kind, "approval");
+  assert.equal(approval.id, "moa-sec999");
+  assert.equal(approval.status, "Approved");
+  assert.equal(approval.entryKey, "momento:moa-sec999");
+  assert.equal(formatCardLabel(approval), "Approval requested: Rotate staging API key");
+
+  const denied = detectTranscriptCard("Approval denied for agent-resource raise to 16GiB");
+  assert.ok(denied);
+  assert.equal(denied.kind, "approval");
+  assert.equal(denied.status, "Denied");
+
+  assert.equal(detectTranscriptCard("Normal shell command ls -la"), null);
+});
+
+test("buildTranscriptCardElement creates XSS-safe question and approval cards with explicit status badges", () => {
+  const doc = makeFakeDoc();
+  const opened = [];
+  const xssTitle = '<img src=x onerror="alert(1)"> Deploy?';
+  const qEl = buildTranscriptCardElement(doc, {
+    kind: "question",
+    id: "moq-xss1",
+    title: xssTitle,
+    status: "Open",
+  }, { onOpenItem: (p) => opened.push(p) });
+
+  assert.equal(qEl.getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(qEl.getAttribute("data-t3-card-status"), "Open");
+  assert.equal(qEl.querySelector("[data-t3-card-icon]").getAttribute("data-t3-card-icon"), "question");
+  assert.equal(qEl.querySelector("[data-t3-card-status-badge]").textContent, "Open");
+  assert.ok(qEl.querySelector(".t3-transcript-card-title").textContent.includes(xssTitle));
+  assert.equal(qEl.querySelector("img"), null);
+
+  qEl.dispatch("click");
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].kind, "question");
+  assert.equal(opened[0].id, "moq-xss1");
+
+  const aEl = buildTranscriptCardElement(doc, {
+    kind: "approval",
+    id: "req_1234",
+    entryKey: "host:req_1234",
+    title: "Allow restart",
+    status: "Expired",
+  });
+  assert.equal(aEl.getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(aEl.querySelector("[data-t3-card-icon]").getAttribute("data-t3-card-icon"), "approval");
+  assert.equal(aEl.querySelector("[data-t3-card-status-badge]").textContent, "Expired");
+
+  updateTranscriptCardStatus(aEl, "Approved");
+  assert.equal(aEl.getAttribute("data-t3-card-status"), "Approved");
+  assert.equal(aEl.querySelector("[data-t3-card-status-badge]").textContent, "Approved");
+});
+
+test("requestOpenPillItem delivers direct-open payload to subscribers", () => {
+  const received = [];
+  const unsub = subscribeOpenPillItem((payload) => received.push(payload));
+  try {
+    const ok = requestOpenPillItem({
+      kind: "approval",
+      id: "req_42",
+      entryKey: "host:req_42",
+      title: "Run deploy",
+    });
+    assert.equal(ok, true);
+    assert.equal(received.length, 1);
+    assert.deepEqual(received[0], {
+      kind: "approval",
+      id: "req_42",
+      entryKey: "host:req_42",
+      chatKey: null,
+      title: "Run deploy",
+    });
+  } finally {
+    unsub();
+  }
+});
+
+test("resolveCardStatus reconciles live questions, approvals, and settled sets", () => {
+  const qCard = { kind: "question", id: "moq-live1", status: "Answered" };
+  assert.equal(resolveCardStatus(qCard, { regularQuestions: [{ id: "moq-live1" }] }), "Open");
+  assert.equal(resolveCardStatus(qCard, { settledQuestionIds: new Set(["moq-live1"]) }), "Answered");
+
+  const aCard = { kind: "approval", id: "req_exp", entryKey: "host:req_exp", status: "Open" };
+  assert.equal(resolveCardStatus(aCard, { hostApprovals: [{ requestId: "req_exp", expired: true }] }), "Expired");
+});
+
+test("enhanceTranscriptContainer is idempotent and updates existing card status badges", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const toolNode = doc.createElement("pre");
+  toolNode.setAttribute("data-tool-name", "momento__ask_user_question");
+  toolNode.textContent = JSON.stringify({ question_id: "moq-idem1", title: "Pick theme", status: "open" });
+  root.appendChild(toolNode);
+
+  const first = enhanceTranscriptContainer(root, { doc });
+  assert.equal(first, 1);
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 1);
+
+  const second = enhanceTranscriptContainer(root, { doc });
+  assert.equal(second, 0);
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 1);
+
+  enhanceTranscriptContainer(root, {
+    doc,
+    liveState: { settledQuestionIds: new Set(["moq-idem1"]) },
+  });
+  assert.equal(root.querySelector("[data-t3-card-status-badge]").textContent, "Answered");
+});
+
+test("sidebar jump request, thread match, consume, and TTL expiry work correctly", () => {
+  cancelTranscriptJump();
+  const jump = requestTranscriptJump({
+    environmentId: "hq0",
+    threadId: "thr-1",
+    kind: "approval",
+    id: "req_9",
+  }, { now: 1000, ttlMs: 5000 });
+
+  assert.ok(jump);
+  assert.equal(matchesJumpThread(jump, { chatKey: "hq0:thr-1" }), true);
+  assert.equal(matchesJumpThread(jump, { chatKey: "hq0:thr-2" }), false);
+  assert.equal(consumeTranscriptJump({ chatKey: "hq0:thr-2" }, { now: 2000 }), null);
+  assert.ok(getPendingTranscriptJump(2000));
+  assert.equal(consumeTranscriptJump({ chatKey: "hq0:thr-1" }, { now: 2000 }).id, "req_9");
+  assert.equal(getPendingTranscriptJump(2000), null);
+
+  requestTranscriptJump({ environmentId: "hq0", threadId: "thr-1" }, { now: 1000, ttlMs: 100 });
+  assert.equal(getPendingTranscriptJump(1200), null);
+});
+
+test("startTranscriptJumpObserver waits for async card mount, scrolls, highlights, and cancels cleanly", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  let observerCb = null;
+  let disconnected = false;
+  let clearedTimeout = false;
+  let foundEl = null;
+
+  class FakeMutationObserver {
+    constructor(cb) { observerCb = cb; }
+    observe() {}
+    disconnect() { disconnected = true; }
+  }
+
+  let lastTimerFn = null;
+  const cancel = startTranscriptJumpObserver({
+    root,
+    target: { kind: "question", id: "moq-async1" },
+    MutationObserverImpl: FakeMutationObserver,
+    setTimeoutImpl: (fn) => {
+      lastTimerFn = fn;
+      return 42;
+    },
+    clearTimeoutImpl: () => { clearedTimeout = true; },
+    onFound: (el) => { foundEl = el; },
+  });
+  assert.equal(typeof lastTimerFn, "function");
+
+  assert.equal(foundEl, null);
+  const card = buildTranscriptCardElement(doc, {
+    kind: "question",
+    id: "moq-async1",
+    title: "Late card",
+    status: "Open",
+  });
+  root.appendChild(card);
+  observerCb();
+
+  assert.equal(foundEl, card);
+  assert.equal(disconnected, true);
+  assert.equal(clearedTimeout, true);
+  assert.equal(card.getAttribute("data-t3-card-highlighted"), "true");
+  assert.equal(card.classList.contains("t3-transcript-card--highlight"), true);
+  assert.deepEqual(card._scrolledIntoView, { behavior: "smooth", block: "center" });
+
+  cancel();
+  assert.equal(card.getAttribute("data-t3-card-highlighted"), null);
+
+  // Explicit helper checks
+  assert.equal(findMatchingTranscriptCard(root, { kind: "question", id: "moq-async1" }), card);
+  const stopHighlight = highlightAndScrollCard(card, { setTimeoutImpl: () => 99, clearTimeoutImpl: () => {} });
+  assert.equal(card.classList.contains("t3-transcript-card--highlight"), true);
+  stopHighlight();
+  assert.equal(card.classList.contains("t3-transcript-card--highlight"), false);
+});

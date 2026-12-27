@@ -64,6 +64,14 @@ import {
   getHostThreadIdResolver,
   getWidgetAttentionStore,
 } from "./widget-attention.mjs";
+import {
+  consumeTranscriptJump,
+  getPendingTranscriptJump,
+  matchesJumpThread,
+  startTranscriptCardObserver,
+  startTranscriptJumpObserver,
+  subscribeOpenPillItem,
+} from "./transcript-cards.mjs";
 
 export { DEFAULT_DURATION_STOPS_SECS, resolveDurationControlSpec };
 
@@ -4760,6 +4768,75 @@ export function NativeBottomPill({
       setExpandedApprovalKey(null);
     }
   }, [effectiveExpanded, isCollapsing]);
+
+  // Direct-open listener for specific transcript cards (mo-ehbysv).
+  // Tab/counter clicks MUST remain strictly list-first per AGENTS.md; only clicking
+  // a specific transcript card invokes this bus to open that item's detail view.
+  useEffect(() => {
+    return subscribeOpenPillItem((payload) => {
+      if (!payload || typeof payload !== "object") return;
+      if (payload.chatKey && chatKey && payload.chatKey !== chatKey) return;
+      setErrorMessage(null);
+      captureLiveShellHeight();
+      if (payload.kind === "approval") {
+        let resolvedKey = payload.entryKey ?? null;
+        if (!resolvedKey && payload.id) {
+          const matchedHost = enrichedHostApprovals.find((item) => item?.requestId === payload.id);
+          if (matchedHost) {
+            resolvedKey = `host:${matchedHost.requestId}`;
+          } else {
+            const matchedMomento = momentoApprovals.find((q) => q?.id === payload.id);
+            if (matchedMomento) {
+              resolvedKey = `momento:${matchedMomento.id}`;
+            } else {
+              resolvedKey = payload.id.startsWith("moa-") || payload.id.startsWith("moq-")
+                ? `momento:${payload.id}`
+                : `host:${payload.id}`;
+            }
+          }
+        }
+        setExpandedInputId(null);
+        setActiveTab("approval");
+        setExpandedApprovalKey(resolvedKey);
+        setExpanded(true);
+      } else {
+        setExpandedApprovalKey(null);
+        setActiveTab("input");
+        setExpandedInputId(payload.id ?? null);
+        setExpanded(true);
+      }
+    });
+  }, [chatKey, captureLiveShellHeight, enrichedHostApprovals, momentoApprovals]);
+
+  // Keep transcript card observer & sidebar "needs you" jump observer active on the current document.
+  const transcriptLiveStateRef = useRef(null);
+  transcriptLiveStateRef.current = {
+    regularQuestions,
+    momentoApprovals,
+    hostApprovals: enrichedHostApprovals,
+    settledQuestionIds: settledQuestionIdsRef.current,
+  };
+  useEffect(() => {
+    const doc = globalThis.document;
+    const root = doc?.body ?? null;
+    if (!root || !doc) return undefined;
+    return startTranscriptCardObserver({
+      root,
+      doc,
+      getLiveState: () => transcriptLiveStateRef.current,
+    });
+  }, [chatKey]);
+
+  useEffect(() => {
+    const doc = globalThis.document;
+    const root = doc?.body ?? null;
+    if (!root) return undefined;
+    const jump = getPendingTranscriptJump();
+    if (!jump || !matchesJumpThread(jump, { chatKey, threadId })) return undefined;
+    const consumed = consumeTranscriptJump({ chatKey, threadId });
+    if (!consumed) return undefined;
+    return startTranscriptJumpObserver({ root, target: consumed });
+  }, [chatKey, threadId]);
 
   const handleOpenThread = useCallback((target, event) => {
     stopEvent(event);
