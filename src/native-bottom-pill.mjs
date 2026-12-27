@@ -2644,6 +2644,7 @@ export function NativeBottomPill({
   });
   const [draftsByQuestionId, setDraftsByQuestionId] = useState(() => ({}));
   const [errorByQuestionId, setErrorByQuestionId] = useState(() => ({}));
+  const [draftErrorByQuestionId, setDraftErrorByQuestionId] = useState(() => ({}));
   const [approvalReasonsById, setApprovalReasonsById] = useState(() => ({}));
   const [durationSecsById, setDurationSecsById] = useState(() => ({}));
   const [durationInputById, setDurationInputById] = useState(() => ({}));
@@ -2676,7 +2677,6 @@ export function NativeBottomPill({
   const draftRetryTimersRef = useRef(new Map());
   const draftSaveQueueByQuestionRef = useRef(new Map());
   const terminalDraftQuestionIdsRef = useRef(new Set());
-  const draftErrorMsgByQuestionIdRef = useRef(new Map());
   const pendingDraftMetaByPromptRef = useRef(new Map());
   const activeFocusedPromptRef = useRef(null);
   const dirtyPromptsRef = useRef(new Set());
@@ -2915,8 +2915,7 @@ export function NativeBottomPill({
     }));
     if (serializedSize > 32768) {
       const limitMsg = "Draft is too large to save (32 KiB limit). Shorten your reply.";
-      draftErrorMsgByQuestionIdRef.current.set(questionId, limitMsg);
-      setErrorByQuestionId((prev) => ({
+      setDraftErrorByQuestionId((prev) => ({
         ...prev,
         [questionId]: limitMsg,
       }));
@@ -2968,16 +2967,12 @@ export function NativeBottomPill({
             q?.id === questionId ? { ...q, draft_answers: nextDrafts } : q
           ));
         }
-        const draftErr = draftErrorMsgByQuestionIdRef.current.get(questionId);
-        if (draftErr !== undefined) {
-          draftErrorMsgByQuestionIdRef.current.delete(questionId);
-          setErrorByQuestionId((prev) => {
-            if (prev[questionId] !== draftErr) return prev;
-            const next = { ...prev };
-            delete next[questionId];
-            return next;
-          });
-        }
+        setDraftErrorByQuestionId((prev) => {
+          if (!(questionId in prev)) return prev;
+          const next = { ...prev };
+          delete next[questionId];
+          return next;
+        });
       })
       .catch((err) => {
         if (controller?.signal?.aborted || err?.name === "AbortError") return;
@@ -3020,8 +3015,7 @@ export function NativeBottomPill({
             const msg = err instanceof Error && err.message
               ? err.message
               : "Draft could not be saved (32 KiB limit).";
-            draftErrorMsgByQuestionIdRef.current.set(questionId, msg);
-            setErrorByQuestionId((prev) => ({ ...prev, [questionId]: msg }));
+            setDraftErrorByQuestionId((prev) => ({ ...prev, [questionId]: msg }));
           }
           return;
         }
@@ -3271,16 +3265,12 @@ export function NativeBottomPill({
                 q?.id === questionId ? { ...q, draft_answers: nextDrafts } : q
               ));
             }
-            const draftErr = draftErrorMsgByQuestionIdRef.current.get(questionId);
-            if (draftErr !== undefined) {
-              draftErrorMsgByQuestionIdRef.current.delete(questionId);
-              setErrorByQuestionId((prev) => {
-                if (prev[questionId] !== draftErr) return prev;
-                const next = { ...prev };
-                delete next[questionId];
-                return next;
-              });
-            }
+            setDraftErrorByQuestionId((prev) => {
+              if (!(questionId in prev)) return prev;
+              const next = { ...prev };
+              delete next[questionId];
+              return next;
+            });
           })
           .catch((err) => {
             if (err?.status === 409) {
@@ -3548,6 +3538,7 @@ export function NativeBottomPill({
       setExpandedInputId(null);
       setStepIndexByQuestionId({});
       setErrorByQuestionId({});
+      setDraftErrorByQuestionId({});
       setErrorMessage(null);
       setLoadError(null);
       setRetrying(false);
@@ -5463,7 +5454,7 @@ export function NativeBottomPill({
         const options = Array.isArray(activePrompt?.options) ? activePrompt.options : EMPTY_LIST;
         const allowFreeText = activePrompt ? activePrompt.allow_free_text !== false : false;
         const isSubmitting = Boolean(submittingById[question.id]);
-        const qError = errorByQuestionId[question.id] ?? null;
+        const qError = errorByQuestionId[question.id] ?? draftErrorByQuestionId[question.id] ?? null;
         const threadTarget = resolveQuestionThreadTarget(question);
         const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
         const qProject = question.project ?? projectKey ?? null;

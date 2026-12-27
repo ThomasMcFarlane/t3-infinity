@@ -7081,4 +7081,66 @@ test("NativeBottomPill R5: multi-prompt pagehide keeps in-flight Q1, UTF-8 byte 
     assert.match(collectText(errNode), /Dismiss rejected by server/, "background draft save completion preserved failed Dismiss error");
     host.cleanup();
   }
+
+  // 4. R6: delayed draft 400 followed by successful draft retry NEVER overwrites or clears a failed Dismiss action error.
+  {
+    let rejectFirstDraft = null;
+    let draftCall = 0;
+    const client = {
+      async listQuestionsForThread() { return [twoPromptQuestion]; },
+      async listIssues() { return []; },
+      async dismissQuestion() { throw new Error("Dismiss failed permanently"); },
+      saveQuestionDraft(_id, draftAnswers) {
+        draftCall += 1;
+        if (draftCall === 1) {
+          return new Promise((_resolve, reject) => { rejectFirstDraft = reject; });
+        }
+        return Promise.resolve({ ...twoPromptQuestion, draft_answers: draftAnswers });
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example",
+        apiClient: client,
+        widgetId: "native-pill-r6-delayed-400-action-err",
+        context: { chatKey: "hq0:t-r5", threadId: "t-r5", environmentId: "hq0", scope: "thread" },
+        initialExpanded: true,
+        initialTab: "input",
+      });
+      host.flush();
+      return out;
+    };
+    render();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = render();
+    // Queue two draft edits so the first is in flight and the second is queued.
+    findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    findOne(tree, (n) => n.type === "textarea").props.onChange({ target: { value: "queued draft" } });
+    tree = render();
+    findOne(tree, (n) => n.type === "textarea").props.onBlur();
+    // Now Dismiss fails and sets the action error.
+    findOne(tree, (n) => n.type === "button" && n.props?.children === "Dismiss")
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 20));
+    tree = render();
+    let errNode = findOne(tree, (n) => String(n.props?.className ?? "").includes("ast-qerr"));
+    assert.match(collectText(errNode), /Dismiss failed permanently/);
+    // Now the first draft PUT rejects with 400, and the queued second draft PUT immediately succeeds!
+    const err400 = new Error("Delayed draft 400");
+    err400.status = 400;
+    rejectFirstDraft?.(err400);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(draftCall, 2, "queued draft retried and succeeded after delayed 400");
+    tree = render();
+    errNode = findOne(tree, (n) => String(n.props?.className ?? "").includes("ast-qerr"));
+    assert.match(collectText(errNode), /Dismiss failed permanently/, "action error preserved through delayed draft 400 and subsequent draft success");
+    host.cleanup();
+  }
 });
