@@ -58,11 +58,16 @@ import {
   formatElapsedClock,
   formatExpiryCountdown,
   formatGrantScope,
+  mergeHydratedQuestions,
   nearestStopIndex,
+  optionHasVisualPreview,
   parseCustomDurationInput,
+  questionNeedsHydration,
   renderQuestionMarkdown,
   resolveActivityIconKind,
   resolveDurationControlSpec,
+  resolvePromptOptionLayout,
+  safePreviewHtml,
   safeQuestionImageUrl,
   scanHiddenChars,
   selectDefaultPillTab,
@@ -12843,4 +12848,269 @@ test("mo-eij00q R4: conflicting envs, HTTPS thread links, foreign descendants, a
   );
   hostDelegated.cleanup();
 });
+
+test("mo-ra0rim: HTML preview helpers, auto-grid layout, and question hydration helpers", () => {
+  // safePreviewHtml rejects empty, whitespace, NUL bytes, and >64 KiB payloads
+  assert.equal(safePreviewHtml(""), null);
+  assert.equal(safePreviewHtml("   "), null);
+  assert.equal(safePreviewHtml("<div>bad\0byte</div>"), null);
+  assert.equal(safePreviewHtml("a".repeat(65_537)), null);
+  assert.equal(safePreviewHtml("<!doctype html><div>Card A</div>"), "<!doctype html><div>Card A</div>");
+
+  // optionHasVisualPreview detects image, video, and html previews
+  assert.equal(optionHasVisualPreview({ id: "a", label: "Plain" }, "https://momento.example.test"), false);
+  assert.equal(optionHasVisualPreview({ id: "b", label: "HTML", preview: { html: "<div>Preview</div>" } }, "https://momento.example.test"), true);
+  assert.equal(optionHasVisualPreview({ id: "c", label: "Img", preview: { image_url: "https://cdn.example.test/a.png" } }, "https://momento.example.test"), true);
+
+  // resolvePromptOptionLayout auto-selects grid for >=2 visual preview options unless explicit "list"
+  const previewPrompt = {
+    id: "p1",
+    prompt: "Pick card",
+    options: [
+      { id: "a", label: "A", preview: { html: "<div>A</div>" } },
+      { id: "b", label: "B", preview: { html: "<div>B</div>" } },
+    ],
+  };
+  assert.equal(resolvePromptOptionLayout(previewPrompt, "https://momento.example.test"), "grid");
+  assert.equal(resolvePromptOptionLayout({ ...previewPrompt, layout: "list" }, "https://momento.example.test"), "list");
+  assert.equal(resolvePromptOptionLayout({ id: "p2", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] }), "list");
+
+  // questionNeedsHydration detects unhydrated regular questions (SSE stub / empty prompts) but not approvals
+  assert.equal(questionNeedsHydration({ id: "moq-1", prompts: [] }), true);
+  assert.equal(questionNeedsHydration({ id: "moq-1" }), true);
+  assert.equal(questionNeedsHydration({ id: "moq-1", prompts: [{ id: "p1", prompt: "Hi" }] }), false);
+  assert.equal(questionNeedsHydration({ id: "moa-1", prompts: [], approval: { action: "ssh_lease" } }), false);
+
+  // mergeHydratedQuestions preserves already-hydrated prompts across partial list refreshes
+  const hydrated = { id: "moq-1", title: "Choose", prompts: [{ id: "p1", prompt: "Which one?" }] };
+  const partial = { id: "moq-1", title: "Choose", prompts: [] };
+  const merged = mergeHydratedQuestions([partial], [hydrated]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].prompts.length, 1);
+  assert.equal(merged[0].prompts[0].id, "p1");
+});
+
+test("mo-ra0rim: moq-9anlj4ty HTML preview cards render sandboxed iframes in 2-col grid with lightbox zoom and prompt media", () => {
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+  const question = {
+    id: "moq-9anlj4ty",
+    issue_id: "mo-mbo3gd",
+    title: "Select inline option preview card layout",
+    status: "open",
+    project: "DynacomSolutions/agent-foundry",
+    thread_key: "hq0:t-af",
+    prompts: [
+      {
+        id: "p-layout",
+        prompt: "Pick the preferred card preview layout for Agent Foundry.",
+        allow_free_text: true,
+        media: [
+          {
+            kind: "image",
+            url: "https://cdn.example.test/foundry-overview.png",
+            alt: "Agent Foundry overview",
+            caption: "Current dashboard",
+          },
+        ],
+        options: [
+          {
+            id: "compact",
+            label: "Compact card",
+            description: "Dense metrics",
+            preview: {
+              html: "<!doctype html><html><body style='margin:0;padding:8px'><h3>Compact</h3></body></html>",
+              aspect_ratio: "16/10",
+              caption: "Compact card HTML preview",
+            },
+          },
+          {
+            id: "expanded",
+            label: "Expanded card",
+            description: "Spacious metrics",
+            preview: {
+              html: "<!doctype html><html><body style='margin:0;padding:8px'><h3>Expanded</h3></body></html>",
+              caption: "Expanded card HTML preview",
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-moq-9anlj4ty",
+      context: { chatKey: "hq0:t-af", threadId: "t-af", environmentId: "hq0", projectKey: "DynacomSolutions/agent-foundry", scope: "thread" },
+      initialExpanded: false,
+      initialQuestions: [question],
+      initialIssues: [],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  // Open Input tab (list-first) -> click question row
+  findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input").props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  const row = findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "moq-9anlj4ty");
+  assert.ok(row, "question row should render in list view");
+  row.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+
+  // Shell widens for preview grid, options use is-grid, and HTML previews render sandboxed iframes
+  const shell = findOne(tree, (n) => typeof n.props?.className === "string" && n.props.className.includes("ast-shell"));
+  assert.match(shell.props.className, /\bis-wide\b/);
+  assert.match(shell.props.className, /\bis-preview-wide\b/);
+
+  const optsGroup = findOne(tree, (n) => typeof n.props?.className === "string" && n.props.className.includes("ast-qopts"));
+  assert.ok(optsGroup, "options group must render");
+  assert.match(optsGroup.props.className, /\bis-grid\b/, "2 HTML preview options must auto-select grid layout");
+
+  const previewIframes = findNodes(tree, (n) => n.type === "iframe" && n.props?.className === "mo-preview-iframe");
+  assert.equal(previewIframes.length, 2, "both HTML preview options must render sandboxed iframes");
+  assert.equal(previewIframes[0].props.sandbox, "");
+  assert.match(previewIframes[0].props.srcDoc, /Compact/);
+  assert.equal(previewIframes[1].props.sandbox, "");
+  assert.match(previewIframes[1].props.srcDoc, /Expanded/);
+
+  // Prompt external media image renders visibly
+  const mediaImgs = findNodes(tree, (n) => n.type === "img" && n.props?.src === "https://cdn.example.test/foundry-overview.png");
+  assert.equal(mediaImgs.length, 1, "external HTTPS prompt media image must render");
+
+  // Zoom button on first HTML preview opens lightbox with sandboxed lightbox iframe
+  const compactItem = findOne(tree, (n) => n.props?.["data-t3-pill-option-preview"] === "compact");
+  assert.ok(compactItem, "compact preview item wrapper must exist");
+  const htmlZoomBtn = findOne(compactItem, (n) => n.props?.className === "mo-preview-zoom-btn");
+  assert.ok(htmlZoomBtn, "HTML option zoom button must exist");
+  htmlZoomBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  const lightboxIframe = findOne(tree, (n) => n.type === "iframe" && n.props?.className === "mo-preview-lightbox-iframe");
+  assert.ok(lightboxIframe, "lightbox must render sandboxed iframe for HTML preview");
+  assert.equal(lightboxIframe.props.sandbox, "");
+  assert.match(lightboxIframe.props.srcDoc, /Compact/);
+
+  host.cleanup();
+});
+
+test("mo-ra0rim: unhydrated question stub (prompts: []) shows loading status, auto-hydrates via getQuestion, and retries cleanly on error", async () => {
+  let attempt = 0;
+  let resolveSecond = null;
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+    async getQuestion(id) {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new Error("Transient 503");
+      }
+      return new Promise((resolve) => {
+        resolveSecond = () => resolve({
+          id,
+          issue_id: "mo-mbo3gd",
+          title: "Hydrated question",
+          status: "open",
+          project: "DynacomSolutions/agent-foundry",
+          thread_key: "hq0:t-hyd",
+          prompts: [
+            {
+              id: "p-hydrated",
+              prompt: "Choose the visual direction.",
+              allow_free_text: true,
+              options: [
+                { id: "opt-a", label: "Direction A" },
+                { id: "opt-b", label: "Direction B" },
+              ],
+            },
+          ],
+        });
+      });
+    },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const stubQuestion = {
+    id: "moq-stub-mbo3gd",
+    issue_id: "mo-mbo3gd",
+    title: "Hydrated question",
+    status: "open",
+    project: "DynacomSolutions/agent-foundry",
+    thread_key: "hq0:t-hyd",
+    prompts: [],
+  };
+
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mo-ra0rim-hydrate",
+      context: { chatKey: "hq0:t-hyd", threadId: "t-hyd", environmentId: "hq0", projectKey: "DynacomSolutions/agent-foundry", scope: "thread" },
+      initialExpanded: false,
+      initialQuestions: [stubQuestion],
+      initialIssues: [],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input").props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "moq-stub-mbo3gd").props.onClick({ preventDefault() {}, stopPropagation() {} });
+
+  // Frame 0 on opening stub: renders loading status immediately (never blank void) and triggers getQuestion
+  tree = render();
+  const loadingStatus = findOne(tree, (n) => n.props?.["data-t3-pill-question-body-fallback"] !== undefined);
+  assert.ok(loadingStatus, "body status fallback must render instead of blank void");
+  assert.match(collectText(loadingStatus), /Loading question details/);
+  assert.equal(attempt, 1, "first getQuestion attempt must have started");
+
+  // Wait for first attempt rejection -> renders error message + Retry button
+  await new Promise((r) => setTimeout(r, 15));
+  tree = render();
+  const errorStatus = findOne(tree, (n) => n.props?.["data-t3-pill-question-body-fallback"] !== undefined);
+  assert.ok(errorStatus);
+  assert.match(collectText(errorStatus), /Unable to load question details/);
+  const retryBtn = findOne(tree, (n) => n.props?.["data-t3-pill-hydrate-retry"] === "true");
+  assert.ok(retryBtn, "Retry button must render after failed hydration");
+
+  // Click Retry -> triggers second getQuestion attempt
+  retryBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  assert.equal(attempt, 2, "clicking Retry must trigger a fresh getQuestion call");
+  assert.ok(typeof resolveSecond === "function", "second getQuestion promise should be pending");
+
+  // Resolve hydrated payload -> prompts & options render visibly
+  resolveSecond();
+  await new Promise((r) => setTimeout(r, 15));
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-body-fallback"] !== undefined), null);
+  const hydratedPrompt = findOne(tree, (n) => n.props?.["data-t3-pill-prompt-id"] === "p-hydrated");
+  assert.ok(hydratedPrompt, "hydrated prompt must render visibly");
+  assert.match(collectText(hydratedPrompt), /Choose the visual direction/);
+  assert.match(collectText(hydratedPrompt), /Direction A/);
+
+  host.cleanup();
+});
+
 

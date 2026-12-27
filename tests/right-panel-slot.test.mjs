@@ -2342,3 +2342,199 @@ test("mo-o34vkp: direct-mode sandbox escapes popups, Reload preserves deep link,
     resetRightPanelDeepLinksForTests();
   }
 });
+
+test("mo-ra0rim: openRightPanelDeepLink seeds pending deep link before synchronous opener and RightPanelSurfaceFrame shields frame-0 unavailable flash", async () => {
+  const {
+    openRightPanelDeepLink,
+    registerRightPanelOpener,
+    resetRightPanelDeepLinksForTests,
+  } = await import("../src/right-panel-slot.mjs");
+  const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+  const darkStore = { subscribe: () => () => {}, getSnapshot: () => "dark" };
+  const momentPanel = {
+    id: "momento",
+    title: "Momento",
+    url: "https://momento.example.com/embed/panel?scope={scope}&theme={theme}&parentOrigin={origin}",
+  };
+
+  resetRightPanelDeepLinksForTests();
+  const origWindow = globalThis.window;
+  const winListeners = new Map();
+  const fakeWindow = {
+    location: { origin: "https://t3.example.com" },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    dispatchMessage(event) {
+      for (const fn of [...(winListeners.get("message") ?? [])]) fn(event);
+    },
+  };
+  globalThis.window = fakeWindow;
+
+  try {
+    // 1. Synchronous opener mounting RightPanelSurfaceFrame sees ?deep_link=... on frame 0
+    const slots = [];
+    const effects = [];
+    let idx = 0;
+    const statefulReact = {
+      useState(init) {
+        const i = idx++;
+        if (!(i in slots)) slots[i] = typeof init === "function" ? init() : init;
+        return [slots[i], (next) => { slots[i] = typeof next === "function" ? next(slots[i]) : next; }];
+      },
+      useRef(init) {
+        const i = idx++;
+        if (!(i in slots)) slots[i] = { current: init };
+        return slots[i];
+      },
+      useMemo(fn) { return fn(); },
+      useCallback(fn) { return fn; },
+      useSyncExternalStore(_sub, getSnap) { return getSnap(); },
+      useEffect(fn, deps) {
+        const i = idx++;
+        const prev = effects[i];
+        const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, j) => !Object.is(d, prev.deps[j]));
+        if (changed) {
+          if (prev?.cleanup) prev.cleanup();
+          const cleanup = fn();
+          effects[i] = { deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+        }
+      },
+    };
+    const renderFrame = (overrides = {}) => {
+      idx = 0;
+      return RightPanelSurfaceFrame({
+        React: statefulReact,
+        jsx,
+        surface: { id: "custom-panel:momento", kind: "custom-panel", panelId: "momento", title: "Momento", url: momentPanel.url },
+        visible: true,
+        chatKey: "hq0:t-rp",
+        themeStore: darkStore,
+        panels: [momentPanel],
+        panelsLoaded: true,
+        ...overrides,
+      });
+    };
+
+    let syncMountTree = null;
+    const disposeOpener = registerRightPanelOpener("hq0:t-rp", () => {
+      // Simulate synchronous React mount during opener callback
+      syncMountTree = renderFrame();
+      return true;
+    }, { documentImpl: null });
+
+    const opened = openRightPanelDeepLink({
+      href: "https://momento.example.com/questions/moq-9anlj4ty",
+      chatKey: "hq0:t-rp",
+      panels: [momentPanel],
+    });
+    assert.equal(opened, true);
+    assert.ok(syncMountTree, "synchronous opener must have rendered frame");
+    assert.equal(syncMountTree.props.className, "t3-right-panel-surface");
+    assert.equal(syncMountTree.props["data-t3-right-panel-loading"], "true", "cold mount must enable loading shield");
+    assert.match(syncMountTree.props.children.props.className, /\bis-loading\b/, "iframe starts hidden under loading shield");
+    assert.match(
+      syncMountTree.props.children.props.src,
+      /deep_link=%2Fquestions%2Fmoq-9anlj4ty/,
+      "synchronous frame-0 mount must already include deep_link query param",
+    );
+
+    // Attach fake iframe ref and fire onLoad so warm navigation & postMessage work
+    const posted = [];
+    const fakeIframeWin = { postMessage(msg, target) { posted.push({ msg, target }); } };
+    syncMountTree.props.children.props.ref({ contentWindow: fakeIframeWin });
+    syncMountTree.props.children.props.onLoad();
+
+    // t3:widget_state from the iframe clears the loading shield immediately
+    fakeWindow.dispatchMessage({
+      origin: "https://momento.example.com",
+      source: fakeIframeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_state", widgetId: "momento", visible: true },
+    });
+    const settledTree = renderFrame();
+    assert.equal(settledTree.props["data-t3-right-panel-loading"], undefined, "t3:widget_state must reveal iframe");
+    assert.equal(settledTree.props.children.props.className, "t3-right-panel-frame");
+
+    // Warm navigation re-engages loading shield and posts t3:widget_navigate
+    const warmOpened = openRightPanelDeepLink({
+      href: "https://momento.example.com/questions/moq-second",
+      chatKey: "hq0:t-rp",
+      panels: [momentPanel],
+    });
+    assert.equal(warmOpened, true);
+    assert.ok(posted.some((p) => p.msg?.type === "t3:widget_navigate" && p.msg?.path === "/questions/moq-second"));
+    const warmLoadingTree = renderFrame();
+    assert.equal(warmLoadingTree.props["data-t3-right-panel-loading"], "true", "warm navigate must shield frame-0 flash");
+
+    // t3:widget_state clears warm loading shield cleanly
+    fakeWindow.dispatchMessage({
+      origin: "https://momento.example.com",
+      source: fakeIframeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_state", widgetId: "momento", visible: true },
+    });
+    const warmSettledTree = renderFrame();
+    assert.equal(warmSettledTree.props["data-t3-right-panel-loading"], undefined);
+
+    disposeOpener();
+    for (const e of effects) e?.cleanup?.();
+
+    // 2. Fallback to surface.url when panelList does not yet include panelId -> never flashes unavailable
+    const statelessReact = {
+      useRef: (init) => ({ current: init }),
+      useMemo: (fn) => fn(),
+      useEffect: () => {},
+      useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+      useCallback: (fn) => fn,
+      useSyncExternalStore: (_sub, getSnap) => getSnap(),
+    };
+    const fallbackUrlTree = RightPanelSurfaceFrame({
+      React: statelessReact,
+      jsx,
+      surface: {
+        id: "custom-panel:momento",
+        kind: "custom-panel",
+        panelId: "momento",
+        title: "Momento",
+        url: "https://momento.example.com/embed/panel",
+      },
+      visible: true,
+      chatKey: "hq0:t-fb",
+      themeStore: darkStore,
+      panels: [],
+      panelsLoaded: true,
+    });
+    assert.equal(fallbackUrlTree.props.children.type, "iframe", "valid surface.url must render iframe even when panels list lacks panelId");
+
+    // 3. While !panelsLoaded and no title/url, renders "Loading panel…" (never "Panel unavailable")
+    const loadingNoTitleTree = RightPanelSurfaceFrame({
+      React: statelessReact,
+      jsx,
+      surface: { id: "custom-panel:unknown", kind: "custom-panel", panelId: "unknown" },
+      visible: true,
+      chatKey: "hq0:t-load",
+      themeStore: darkStore,
+      panels: [],
+      panelsLoaded: false,
+    });
+    assert.equal(loadingNoTitleTree.props.children, "Loading panel…");
+
+    // 4. Opener returning false cleans up pending deep link cleanly
+    const disposeReject = registerRightPanelOpener("hq0:t-reject", () => false, { documentImpl: null });
+    assert.equal(
+      openRightPanelDeepLink({
+        href: "https://momento.example.com/questions/moq-rejected",
+        chatKey: "hq0:t-reject",
+        panels: [momentPanel],
+      }),
+      false,
+    );
+    disposeReject();
+  } finally {
+    globalThis.window = origWindow;
+    resetRightPanelDeepLinksForTests();
+  }
+});
