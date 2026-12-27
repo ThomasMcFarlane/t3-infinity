@@ -1778,3 +1778,135 @@ test("mo-io70lm R2: retiring a card on a reused row restores raw visibility for 
   assert.equal(pre.getAttribute("data-t3-card-raw-hidden"), null, "data-t3-card-raw-hidden must be cleared");
   assert.equal(pre.getAttribute("data-t3-card-enhanced"), null, "data-t3-card-enhanced must be cleared");
 });
+
+test("mo-io70lm R3-2: changing a bound payload under an unchanged header retires the old question and keeps ordinary output visible", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  const row = doc.createElement("div");
+  row.setAttribute("data-timeline-row-id", "row-bound-1");
+  const headerBtn = doc.createElement("button");
+  headerBtn.setAttribute("aria-expanded", "true");
+  headerBtn.setAttribute("data-tool-name", "ask_user_question");
+  headerBtn.textContent = "ask_user_question";
+  const pre = doc.createElement("pre");
+  pre.setAttribute("data-tool-result", "true");
+  pre.setAttribute("data-tool-name", "ask_user_question");
+  pre.textContent = JSON.stringify({
+    question: { id: "moq-bound-1", title: "Old bound question?", status: "open" },
+  });
+  row.appendChild(headerBtn);
+  row.appendChild(pre);
+  root.appendChild(row);
+
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  let cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-bound-1");
+  assert.equal(pre.hidden, true, "bound raw payload is hidden initially");
+
+  // React replaces the bound payload with a different question while header text stays unchanged.
+  pre.textContent = JSON.stringify({
+    question: { id: "moq-bound-2", title: "New bound question?", status: "open" },
+  });
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-bound-2");
+  cards[0].click();
+  assert.equal(opened.at(-1)?.id, "moq-bound-2", "click opens the updated bound question");
+
+  // React replaces the bound payload with ordinary non-interactive output while header text stays unchanged.
+  pre.setAttribute("data-tool-name", "read_file");
+  pre.textContent = "Ordinary replacement output that must stay visible.";
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (item) => opened.push(item) });
+  assert.equal(
+    root.querySelectorAll("[data-t3-card-id='moq-bound-2']").length,
+    0,
+    "old bound question card must be retired",
+  );
+  assert.equal(pre.hidden, false, "ordinary replacement output must be visible");
+  assert.equal(pre.getAttribute("data-t3-card-raw-hidden"), null, "raw-hidden attr must be cleared");
+});
+
+test("mo-io70lm R3-3: retiring a card preserves original host-hidden state on raw nodes", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // Host originally hid this <pre> before enhancement.
+  const pre = doc.createElement("pre");
+  pre.setAttribute("data-tool-result", "true");
+  pre.setAttribute("data-tool-name", "ask_user_question");
+  pre.hidden = true;
+  pre.setAttribute("hidden", "");
+  pre.textContent = JSON.stringify({
+    question: { id: "moq-host-hidden-1", title: "Hidden source?", status: "open" },
+  });
+  root.appendChild(pre);
+
+  enhanceTranscriptContainer(root, { doc });
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 1);
+  assert.equal(pre.hidden, true);
+  assert.equal(pre.getAttribute("data-t3-card-raw-hidden"), "true");
+
+  // Reuse as ordinary output: card retires, but host-hidden state MUST be preserved.
+  pre.setAttribute("data-tool-name", "read_file");
+  pre.textContent = "Host-hidden ordinary output.";
+  enhanceTranscriptContainer(root, { doc });
+
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
+  assert.equal(pre.hidden, true, "must not unhide a row that the host originally hid");
+  assert.equal(pre.getAttribute("hidden"), "", "must restore original hidden attribute");
+  assert.equal(pre.getAttribute("data-t3-card-raw-hidden"), null, "must clear our own marker attr");
+});
+
+test("mo-io70lm R3-4: startTranscriptCardObserver observes identity-only attribute changes", async () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+  let observedOptions = null;
+  let observerCb = null;
+
+  class AttrFakeMO {
+    constructor(cb) {
+      observerCb = cb;
+    }
+    observe(_target, options) {
+      observedOptions = options;
+    }
+    disconnect() {}
+  }
+
+  const btn = doc.createElement("button");
+  btn.setAttribute("data-tool-name", "ask_user_question");
+  btn.setAttribute("data-question-id", "moq-attr-1");
+  btn.textContent = "ask_user_question";
+  root.appendChild(btn);
+
+  const stop = startTranscriptCardObserver({
+    root,
+    doc,
+    onOpenItem: (item) => opened.push(item),
+    MutationObserverImpl: AttrFakeMO,
+  });
+
+  assert.equal(observedOptions?.attributes, true, "observer must watch attribute mutations");
+  assert.ok(observedOptions?.attributeFilter?.includes("data-question-id"));
+  assert.ok(observedOptions?.attributeFilter?.includes("data-approval-id"));
+  assert.ok(observedOptions?.attributeFilter?.includes("data-request-id"));
+  assert.ok(observedOptions?.attributeFilter?.includes("data-tool-name"));
+
+  // Mutate only data-question-id (no childList or characterData change).
+  btn.setAttribute("data-question-id", "moq-attr-2");
+  observerCb([{ type: "attributes", target: btn, attributeName: "data-question-id" }]);
+  await new Promise((r) => queueMicrotask(r));
+
+  const cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-attr-2");
+  cards[0].click();
+  assert.equal(opened.at(-1)?.id, "moq-attr-2", "click must target the updated identity");
+
+  stop();
+});

@@ -3427,12 +3427,20 @@ function validateMarkdownReviewPayloadSize(answersMap) {
           onEarlyError(err);
         }
         unavailable++;
-        if (err?.status === 404) lastTasks.delete(proj.key);
+        if (err?.status === 404 || isMomentoAuthError(err)) {
+          lastTasks.delete(proj.key);
+          if (isMomentoAuthError(err)) inboxSnapshot = null;
+          return [];
+        }
         return lastTasks.get(proj.key) ?? [];
       }
     });
     const prioritizedErr = pickHighestSeverityMomentoError(errors);
     if (prioritizedErr && (isMomentoAuthError(prioritizedErr) || !isTransientMomentoSyncError(prioritizedErr))) {
+      if (isMomentoAuthError(prioritizedErr)) {
+        lastTasks.clear();
+        inboxSnapshot = null;
+      }
       throw prioritizedErr;
     }
     if (succeededCount === 0 && prioritizedErr) {
@@ -3480,9 +3488,16 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         return inboxSnapshot.data;
       }
       return sharedRead("inbox", signal, async (transport, notifyEarlyError) => {
-        const data = await loadInbox(transport, notifyEarlyError);
-        if (!transport.aborted) inboxSnapshot = data.unavailable ? null : { at: now(), data };
-        return data;
+        try {
+          const data = await loadInbox(transport, notifyEarlyError);
+          if (!transport.aborted) inboxSnapshot = data.unavailable ? null : { at: now(), data };
+          return data;
+        } catch (err) {
+          if (!transport.aborted && isMomentoAuthError(err)) {
+            inboxSnapshot = null;
+          }
+          throw err;
+        }
       }, onEarlyError);
     }
 

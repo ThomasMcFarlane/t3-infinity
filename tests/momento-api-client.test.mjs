@@ -493,3 +493,68 @@ test("mo-ajjo9e R1-4: SSE non-200 errors attach err.status for 401/403/404/422",
     assert.equal(errors[0].status, status, `expected err.status=${status}, got ${errors[0].status}`);
   }
 });
+
+test("mo-io70lm R3-1: HTTP 401/403 invalidates cached project tasks and inbox snapshot", async () => {
+  for (const authStatus of [401, 403]) {
+    let statusMode = "ok";
+    let statusCalls = 0;
+    let fakeNow = 1_000;
+    const client = createMomentoApiClient({
+      origin: "https://momento.dynacom.dev",
+      now: () => fakeNow,
+      pollIntervalMs: 60_000,
+      tokenExchangeImpl: async () => ({ token: `tok-r3-${authStatus}`, expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
+          return new Response(JSON.stringify([{ key: "proj-a", name: "Proj A" }]), { status: 200 });
+        }
+        if (u.includes("/api/v1/projects/proj-a/orchestrator-status") || u.includes("/orchestrator/status")) {
+          statusCalls += 1;
+          if (statusMode === "ok") {
+            return new Response(JSON.stringify({
+              project: "proj-a",
+              issues: [{ issue_id: "mo-cached-1", title: "Cached task", status: "in_progress" }],
+              workers: [],
+            }), { status: 200 });
+          }
+          if (statusMode === "auth") {
+            return new Response("Denied", { status: authStatus });
+          }
+          return new Response("Unavailable", { status: 503 });
+        }
+        return new Response("[]", { status: 200 });
+      },
+    });
+
+    // 1. Prime both lastTasks and inboxSnapshot.
+    const initial = await client.loadPinnedFeedData({ scope: "inbox" });
+    assert.equal(initial.allItems.length, 1);
+    assert.equal(initial.allItems[0].id, "mo-cached-1");
+    assert.equal(statusCalls, 1);
+
+    // Confirm reuseInbox returns cached snapshot before auth failure.
+    const cached = await client.loadPinnedFeedData({ scope: "inbox", reuseInbox: true });
+    assert.equal(cached.allItems.length, 1);
+    assert.equal(statusCalls, 1);
+
+    // 2. Simulate HTTP 401/403 (client may retry once on 401 after refreshing token).
+    const callsBeforeAuth = statusCalls;
+    statusMode = "auth";
+    await assert.rejects(
+      () => client.loadPinnedFeedData({ scope: "inbox", reuseInbox: false }),
+      (err) => err?.status === authStatus,
+    );
+    assert.ok(statusCalls > callsBeforeAuth, "auth error request must hit orchestrator-status");
+
+    // 3. Subsequent reuseInbox: true must NOT return the stale cached snapshot.
+    const callsBeforeTransient = statusCalls;
+    statusMode = "transient";
+    await assert.rejects(
+      () => client.loadPinnedFeedData({ scope: "inbox", reuseInbox: true }),
+      (err) => err?.status === 503,
+      "cleared inboxSnapshot must force a fresh request instead of returning stale tasks",
+    );
+    assert.ok(statusCalls > callsBeforeTransient, "must re-fetch after auth error invalidated inboxSnapshot");
+  }
+});

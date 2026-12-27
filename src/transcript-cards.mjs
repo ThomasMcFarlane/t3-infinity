@@ -456,6 +456,8 @@ function createSvgIcon(doc, kind) {
 /**
  * Build a compact, accessible, XSS-safe DOM button for a transcript card.
  */
+const cardClickMeta = new WeakMap();
+
 export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatKey = null } = {}) {
   if (!doc || !card) return null;
   const kind = card.kind === "approval" ? "approval" : "question";
@@ -511,18 +513,24 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
   button.appendChild(body);
   button.appendChild(badgeEl);
 
+  cardClickMeta.set(button, {
+    title: card.title ?? "",
+    openable: typeof card.openable === "boolean" ? card.openable : null,
+  });
+
   const handleClick = (event) => {
     event?.stopPropagation?.();
     const resolvedChatKey = resolveCardChatKey(button, initialChatKey);
     const liveKind = button.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : kind;
     const liveId = normaliseKeyPart(button.getAttribute?.("data-t3-card-id")) ?? card.id ?? null;
     const liveEntryKey = normaliseKeyPart(button.getAttribute?.("data-t3-card-entry-key")) ?? card.entryKey ?? null;
+    const meta = cardClickMeta.get(button);
     const payload = {
       kind: liveKind,
       id: liveId,
       entryKey: liveEntryKey,
       chatKey: resolvedChatKey,
-      title: card.title ?? "",
+      title: meta?.title ?? card.title ?? "",
     };
     if (typeof onOpenItem === "function") {
       onOpenItem(payload);
@@ -1169,6 +1177,8 @@ function shouldCollapseRawNode(node) {
 }
 
 const rawToggleTargets = new WeakMap();
+const rawToggleTargetKeys = new WeakMap();
+const rawNodePriorHidden = new WeakMap();
 
 function getConnectedRawTargets(rawToggle, root = null) {
   const existing = rawToggleTargets.get(rawToggle);
@@ -1176,12 +1186,29 @@ function getConnectedRawTargets(rawToggle, root = null) {
   const list = existing instanceof Set ? [...existing] : [existing];
   const connected = list.filter((target) => isNodeConnected(target, root));
   if (existing instanceof Set && connected.length !== existing.size) {
-    rawToggleTargets.set(rawToggle, new Set(connected));
+    const connectedSet = new Set(connected);
+    rawToggleTargets.set(rawToggle, connectedSet);
+    const keyMap = rawToggleTargetKeys.get(rawToggle);
+    if (keyMap) {
+      for (const target of keyMap.keys()) {
+        if (!connectedSet.has(target)) keyMap.delete(target);
+      }
+    }
   }
   return connected;
 }
 
 function bindRawJsonTarget(rawToggle, node, root = null) {
+  if (!rawNodePriorHidden.has(node) && node.getAttribute?.("data-t3-card-raw-hidden") === null) {
+    const hasAttr = typeof node.hasAttribute === "function"
+      ? node.hasAttribute("hidden")
+      : (node.getAttribute?.("hidden") !== null && node.getAttribute?.("hidden") !== undefined);
+    rawNodePriorHidden.set(node, {
+      hidden: Boolean(node.hidden),
+      hasAttr,
+      attrValue: hasAttr ? (node.getAttribute?.("hidden") ?? "") : null,
+    });
+  }
   const isExpanded = rawToggle.getAttribute?.("aria-expanded") === "true";
   node.setAttribute?.("data-t3-card-raw-hidden", isExpanded ? "false" : "true");
   node.hidden = !isExpanded;
@@ -1189,6 +1216,12 @@ function bindRawJsonTarget(rawToggle, node, root = null) {
   const nextSet = new Set(connected);
   nextSet.add(node);
   rawToggleTargets.set(rawToggle, nextSet);
+  let keyMap = rawToggleTargetKeys.get(rawToggle);
+  if (!keyMap) {
+    keyMap = new Map();
+    rawToggleTargetKeys.set(rawToggle, keyMap);
+  }
+  keyMap.set(node, getCardSourceKeyFromNode(node, root));
 }
 
 function attachRawJsonToggle(doc, host, node, root = null) {
@@ -1652,22 +1685,45 @@ function findMatchingExistingCardHostForRawNode(node, detected, root = null) {
 
 function enrichExistingRowCard(cardEl, detected) {
   if (!cardEl || !detected) return;
+  const nextKind = detected.kind === "approval" ? "approval" : (detected.kind === "question" ? "question" : null);
+  const currentKind = cardEl.getAttribute?.("data-t3-transcript-card") ?? null;
+  if (nextKind && nextKind !== currentKind) {
+    cardEl.setAttribute("data-t3-transcript-card", nextKind);
+    cardEl.className = `t3-transcript-card t3-transcript-card--${nextKind}`;
+    const iconWrap = cardEl.querySelector?.("[data-t3-card-icon]");
+    if (iconWrap) {
+      iconWrap.className = `t3-transcript-card-icon t3-transcript-card-icon--${nextKind}`;
+      iconWrap.setAttribute?.("data-t3-card-icon", nextKind);
+    }
+  }
   const existingId = cardEl.getAttribute?.("data-t3-card-id");
-  if (!existingId && detected.id) {
+  if (detected.id && detected.id !== existingId) {
     cardEl.setAttribute("data-t3-card-id", detected.id);
-    if (typeof cardEl.querySelector === "function" && !cardEl.querySelector(".t3-transcript-card-id")) {
-      const bodyEl = cardEl.querySelector(".t3-transcript-card-body");
-      const ownerDoc = cardEl.ownerDocument ?? globalThis.document;
-      if (bodyEl && ownerDoc && typeof ownerDoc.createElement === "function") {
-        const idEl = ownerDoc.createElement("span");
-        idEl.className = "t3-transcript-card-id";
-        idEl.textContent = detected.id;
-        bodyEl.appendChild(idEl);
+    if (typeof cardEl.querySelector === "function") {
+      const existingIdEl = cardEl.querySelector(".t3-transcript-card-id");
+      if (existingIdEl) {
+        existingIdEl.textContent = detected.id;
+      } else {
+        const bodyEl = cardEl.querySelector(".t3-transcript-card-body");
+        const ownerDoc = cardEl.ownerDocument ?? globalThis.document;
+        if (bodyEl && ownerDoc && typeof ownerDoc.createElement === "function") {
+          const idEl = ownerDoc.createElement("span");
+          idEl.className = "t3-transcript-card-id";
+          idEl.textContent = detected.id;
+          bodyEl.appendChild(idEl);
+        }
       }
     }
   }
-  if (!cardEl.getAttribute?.("data-t3-card-entry-key") && detected.entryKey) {
-    cardEl.setAttribute("data-t3-card-entry-key", detected.entryKey);
+  if (detected.entryKey) {
+    if (cardEl.getAttribute?.("data-t3-card-entry-key") !== detected.entryKey) {
+      cardEl.setAttribute("data-t3-card-entry-key", detected.entryKey);
+    }
+  } else if (detected.id && detected.id !== existingId && cardEl.getAttribute?.("data-t3-card-entry-key") !== null) {
+    cardEl.removeAttribute?.("data-t3-card-entry-key");
+  }
+  if (typeof detected.openable === "boolean") {
+    cardEl.setAttribute?.("data-t3-card-openable", detected.openable ? "true" : "false");
   }
   if (detected.title && typeof cardEl.querySelector === "function") {
     const titleEl = cardEl.querySelector(".t3-transcript-card-title");
@@ -1678,6 +1734,11 @@ function enrichExistingRowCard(cardEl, detected) {
       const status = cardEl.getAttribute?.("data-t3-card-status") || detected.status || "Open";
       cardEl.setAttribute?.("aria-label", `${nextLabel} (${status})`);
     }
+    const prevMeta = cardClickMeta.get(cardEl);
+    cardClickMeta.set(cardEl, {
+      title: detected.title,
+      openable: typeof detected.openable === "boolean" ? detected.openable : (prevMeta?.openable ?? null),
+    });
   }
   const currentStatus = cardEl.getAttribute?.("data-t3-card-status") || "Open";
   if (detected.status && detected.status !== currentStatus && (currentStatus === "Open" || TERMINAL_STATUS_LABELS.has(detected.status))) {
@@ -1723,23 +1784,52 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
   let enhancedCount = 0;
 
   // React reuses live tool rows. Retire the previous tool's card as soon as
-  // the source text or identity changes, including transitions to non-interactive rows.
+  // the source text, bound payload, or identity changes, including transitions
+  // to non-interactive rows.
   for (const host of root.querySelectorAll("[data-t3-card-host]")) {
     const source = cardSources.get(host);
     if (!source) continue;
     const { node, key } = source;
-    if (root.contains(node) && getCardSourceKeyFromNode(node, root) === key) continue;
+    const rawToggle = host.querySelector?.("[data-t3-card-raw-toggle]");
+    let boundPayloadChanged = false;
+    if (rawToggle) {
+      const targetKeys = rawToggleTargetKeys.get(rawToggle);
+      if (targetKeys) {
+        for (const [targetNode, savedKey] of targetKeys.entries()) {
+          if (targetNode === node) continue;
+          if (!root.contains(targetNode)) {
+            targetKeys.delete(targetNode);
+            continue;
+          }
+          if (getCardSourceKeyFromNode(targetNode, root) !== savedKey) {
+            boundPayloadChanged = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!boundPayloadChanged && root.contains(node) && getCardSourceKeyFromNode(node, root) === key) continue;
     const restoreRawNode = (target) => {
       if (!target) return;
       if (target.getAttribute?.("data-t3-card-raw-hidden") !== null) {
         target.removeAttribute?.("data-t3-card-raw-hidden");
-        target.hidden = false;
-        target.removeAttribute?.("hidden");
+        const prior = rawNodePriorHidden.get(target);
+        if (prior) {
+          target.hidden = prior.hidden;
+          if (prior.hasAttr) {
+            target.setAttribute?.("hidden", prior.attrValue ?? "");
+          } else {
+            target.removeAttribute?.("hidden");
+          }
+          rawNodePriorHidden.delete(target);
+        } else {
+          target.hidden = false;
+          target.removeAttribute?.("hidden");
+        }
       }
       target.removeAttribute?.("data-t3-card-enhanced");
     };
     restoreRawNode(node);
-    const rawToggle = host.querySelector?.("[data-t3-card-raw-toggle]");
     if (rawToggle) {
       const boundTargets = rawToggleTargets.get(rawToggle);
       const targetList = boundTargets instanceof Set ? [...boundTargets] : (boundTargets ? [boundTargets] : []);
@@ -1747,6 +1837,7 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
         restoreRawNode(targetNode);
       }
       rawToggleTargets.delete(rawToggle);
+      rawToggleTargetKeys.delete(rawToggle);
     }
     cardSources.delete(host);
     host.remove();
@@ -1999,7 +2090,35 @@ export function startTranscriptCardObserver({
       runScan();
     });
   });
-  observer.observe(root, { childList: true, subtree: true, characterData: true });
+  observer.observe(root, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: [
+      "data-tool-name",
+      "data-tool-title",
+      "data-question-id",
+      "data-approval-id",
+      "data-request-id",
+      "data-card-id",
+      "data-item-id",
+      "data-tool-call-id",
+      "data-id",
+      "data-event-type",
+      "data-t3-system-event",
+      "data-decision",
+      "data-status",
+      "aria-label",
+      "data-tool-call",
+      "data-tool-result",
+      "data-tool-row",
+      "data-tool-summary",
+      "data-message-role",
+      "data-timeline-row-id",
+      "aria-expanded",
+    ],
+  });
 
   return () => {
     unsubLive();
