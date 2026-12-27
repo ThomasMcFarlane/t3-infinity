@@ -1887,3 +1887,90 @@ test("mo-c7idxc: handleEmbedWidgetMessage forwards inbox scope for cross-thread 
   assert.equal(posted[0].msg.type, "t3:approval_result");
   assert.equal(posted[0].msg.ok, true);
 });
+
+test("mo-ug8ly5 R5: extractProjectionApprovals & serialiseApprovalUserInput preserve expiry and store blocks expired decisions", async () => {
+  const pastIso = new Date(Date.now() - 2000).toISOString();
+  const futureMs = Date.now() + 60_000;
+  const projection = {
+    runtimeRequests: [
+      {
+        id: "req-proj-exp",
+        kind: "command",
+        status: "pending",
+        createdAt: "2026-12-27T09:00:00Z",
+        expires_at: pastIso,
+        responseCapability: { type: "live" },
+      },
+      {
+        id: "req-ui-exp",
+        kind: "user_input",
+        status: "pending",
+        createdAt: "2026-12-27T09:00:00Z",
+        expiresAt: futureMs,
+        responseCapability: { type: "live" },
+      },
+    ],
+    turnItems: [
+      { type: "approval_request", requestId: "req-proj-exp", prompt: "git push" },
+      {
+        type: "user_input_request",
+        requestId: "req-ui-exp",
+        questions: [{
+          id: "ssh_approval",
+          header: "Keywarden T3 SSH approval v1",
+          question: "Approve SSH?",
+          options: [{ label: "Approve" }, { label: "Refuse" }],
+        }],
+      },
+    ],
+  };
+
+  const extracted = extractProjectionApprovals(projection);
+  assert.equal(extracted.approvals.length, 1);
+  assert.equal(extracted.approvals[0].expiresAt, pastIso);
+  assert.equal(extracted.userInputs.length, 1);
+  assert.equal(extracted.userInputs[0].expiresAt, futureMs);
+
+  const bridged = serialiseApprovalUserInput(extracted.userInputs[0], {
+    chatKey: "hq0:t-bridge",
+    environmentId: "hq0",
+    threadId: "t-bridge",
+  });
+  assert.ok(bridged);
+  assert.equal(bridged.item.expiresAt, futureMs);
+
+  const store = createHostApprovalsStore();
+  let responderCalls = 0;
+  store.publishThreadApprovals(
+    "hq0:t-exp",
+    [
+      serialiseHostApproval(extracted.approvals[0], {
+        chatKey: "hq0:t-exp",
+        environmentId: "hq0",
+        threadId: "t-exp",
+        canOperate: true,
+      }),
+    ],
+    async () => {
+      responderCalls += 1;
+      return { ok: true };
+    },
+  );
+
+  const acceptRes = await store.submitApprovalDecision({
+    owningChatKey: "hq0:t-exp",
+    requestId: "req-proj-exp",
+    decision: "accept",
+  });
+  assert.equal(acceptRes.ok, false);
+  assert.match(acceptRes.error, /expired/i);
+  assert.equal(responderCalls, 0, "expired host approval must never invoke responder on accept");
+
+  const declineRes = await store.submitApprovalDecision({
+    owningChatKey: "hq0:t-exp",
+    requestId: "req-proj-exp",
+    decision: "decline",
+  });
+  assert.equal(declineRes.ok, true);
+  assert.equal(responderCalls, 1, "decline should still be allowed");
+});

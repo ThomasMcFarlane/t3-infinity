@@ -269,7 +269,10 @@ class PatcherTests(unittest.TestCase):
         self.assertIn(".t3-icon-picker-grid", css)
         self.assertIn(".t3-thread-pin-indicator", css)
         self.assertIn(".t3-inbox-icon", css)
-        self.assertIn(":has([data-sidebar-update], [data-host-pressure])", css)
+        self.assertIn(
+            ":has([data-sidebar-update], [data-host-pressure]:not(.t3i-env-toggle-host):not(.t3i-env-toggle-host *):not([data-t3i-env-toggle]))",
+            css,
+        )
         self.assertNotIn("--t3-sticky-bottom-index", css)
         self.assertNotIn("t3-sticky-bottom", css)
         self.assertIn(".t3-inbox-row", css)

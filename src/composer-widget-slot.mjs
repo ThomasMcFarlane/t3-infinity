@@ -47,17 +47,33 @@ import {
 import {
   injectHtmlRenderThreadLinkBridge,
 } from "./html-render-thread-links.mjs";
+import {
+  LEGACY_MOMENTO_PILL_CHANGE_EVENT,
+  LEGACY_MOMENTO_PILL_STORAGE_KEY,
+  createLegacyMomentoPillStore,
+  getLegacyMomentoPillStore,
+  readShowLegacyMomentoPill,
+  useShowLegacyMomentoPill,
+  writeShowLegacyMomentoPill,
+} from "./legacy-pill-toggle.mjs";
 
 export {
   ALLOWED_WIDGET_SCOPES,
   DEFAULT_WIDGETS_STORAGE_KEY,
+  LEGACY_MOMENTO_PILL_CHANGE_EVENT,
+  LEGACY_MOMENTO_PILL_STORAGE_KEY,
   RUNTIME_CONFIG_PATH,
   WIDGET_PROTOCOL,
+  createLegacyMomentoPillStore,
   deriveWidgetScope,
   expandWidgetUrlTemplate,
   extractDefaultWidgetsFromPayload,
+  getLegacyMomentoPillStore,
   mergeDefaultWidgetLists,
+  readShowLegacyMomentoPill,
+  useShowLegacyMomentoPill,
   validateDefaultWidgetEntry,
+  writeShowLegacyMomentoPill,
 };
 export const PINNED_WIDGET_STORAGE_PREFIX = "t3code:composer-widgets:v1:";
 export const MIN_WIDGET_HEIGHT = 28;
@@ -3436,6 +3452,7 @@ export function WarmComposerEmbedLayer({
   themeStore = getThemeStore(),
   embedStateCache = getEmbedWidgetStateCache(),
   voiceDockStore = getVoiceDockStore(),
+  legacyPillStore = getLegacyMomentoPillStore(),
   now = () => Date.now(),
   untaggedStateGraceMs = DEFAULT_UNTAGGED_STATE_GRACE_MS,
 }) {
@@ -3443,6 +3460,8 @@ export function WarmComposerEmbedLayer({
   const layerRef = useRef(null);
   const onActivateRef = useRef(onActivate);
   onActivateRef.current = onActivate;
+
+  const showLegacyMomentoPill = useShowLegacyMomentoPill(React, legacyPillStore);
 
   const subscribeConfig = useCallback((listener) => runtimeConfigStore.subscribe(listener), [runtimeConfigStore]);
   const getConfigSnapshot = useCallback(() => runtimeConfigStore.getSnapshot(), [runtimeConfigStore]);
@@ -3527,7 +3546,10 @@ export function WarmComposerEmbedLayer({
   }, [isPaneActive]);
   const showHostedTranscript = Boolean(isPaneActive && slotMatchesChat && slot.transcriptOpen);
   const showHostedInsetVoice = Boolean(isPaneActive && slotMatchesChat && slot.insetVoiceDock?.active);
-  const widgetsList = Array.isArray(defaultWidgets) ? defaultWidgets : EMPTY_LIST;
+  const rawWidgetsList = Array.isArray(defaultWidgets) ? defaultWidgets : EMPTY_LIST;
+  const widgetsList = showLegacyMomentoPill
+    ? rawWidgetsList
+    : rawWidgetsList.filter((def) => !isMomentoBottomPillWidget({ ...def, isDefault: true, kind: def?.kind ?? "url" }));
   if (widgetsList.length === 0 && !showHostedTranscript && !showHostedInsetVoice) {
     return null;
   }
@@ -4398,6 +4420,7 @@ export function ComposerWidgetSlot({
   hostApprovalsStore = getHostApprovalsStore(),
   attentionStore = getWidgetAttentionStore(),
   viewportJoinStore = getViewportJoinStore(),
+  legacyPillStore = getLegacyMomentoPillStore(),
   isThreadRunning = undefined,
   openThread = undefined,
   now = () => Date.now(),
@@ -4406,6 +4429,7 @@ export function ComposerWidgetSlot({
   const { useCallback, useEffect, useRef, useState, useSyncExternalStore } = React;
   const useMemoHook = typeof React.useMemo === "function" ? React.useMemo : (factory) => factory();
   const useLayoutEffectHook = React.useLayoutEffect ?? useEffect;
+  const showLegacyMomentoPill = useShowLegacyMomentoPill(React, legacyPillStore);
 
   const projects = typeof useAtomValue === "function" && projectsAtom
     ? useAtomValue(projectsAtom)
@@ -4816,6 +4840,9 @@ export function ComposerWidgetSlot({
     if (isMomentoBottomPillWidget(widget)) {
       const nativeVisKey = `${chatKey ?? ""}\0native:${widget.widgetId}`;
       const nativeVisible = embedVisibility[nativeVisKey] === true || Boolean(voiceDockActive);
+      if (!showLegacyMomentoPill) {
+        return nativeVisible;
+      }
       const cached = widget.isDefault ? embedStateCache?.get?.(chatKey, widget.widgetId) : null;
       const legacyVisible = cached
         ? cached.visible === true
@@ -4872,7 +4899,7 @@ export function ComposerWidgetSlot({
   };
 
   const hostedDefaultWidgets = hostedPaneId
-    ? slotWidgets.filter((widget) => widget.kind === "url" && widget.isDefault)
+    ? slotWidgets.filter((widget) => widget.kind === "url" && widget.isDefault && (showLegacyMomentoPill || !isMomentoBottomPillWidget(widget)))
     : EMPTY_LIST;
   const hostedWidgetSignature = hostedDefaultWidgets
     .map((widget) => `${widget.widgetId}:${widget.urlTemplate ?? widget.url}`)
@@ -4938,6 +4965,7 @@ export function ComposerWidgetSlot({
     pinnedWidgetIdsKey,
     openThread,
     hostedWidgetSignature,
+    showLegacyMomentoPill,
   ]);
 
   if (slotWidgets.length === 0 && !voiceDockActive) {
@@ -4966,8 +4994,9 @@ export function ComposerWidgetSlot({
 
   const widgetChildren = slotWidgets.flatMap((widget) => {
     const isMomentoPill = isMomentoBottomPillWidget(widget);
+    const shouldMountLegacy = !isMomentoPill || showLegacyMomentoPill;
     let legacyNode = null;
-    if (widget.kind === "url" && widget.isDefault && hostedPaneId) {
+    if (shouldMountLegacy && widget.kind === "url" && widget.isDefault && hostedPaneId) {
       const cached = embedStateCache?.get?.(chatKey, widget.widgetId) ?? null;
       const isVisible = Boolean(cached?.visible);
       const collapsedHeight = Number.isFinite(cached?.collapsedHeight) && cached.collapsedHeight > 0
@@ -4994,7 +5023,7 @@ export function ComposerWidgetSlot({
           height: `${reservedHeight}px`,
         },
       }, `embed-placeholder:${widget.widgetId}`);
-    } else if (widget.kind === "url") {
+    } else if (shouldMountLegacy && widget.kind === "url") {
       legacyNode = jsx(EmbedWidgetFrame, {
         React,
         jsx,

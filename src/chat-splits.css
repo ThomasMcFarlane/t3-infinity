@@ -589,8 +589,8 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   display: inline-flex;
   align-items: center;
 }
-[data-slot="sidebar-footer"] [data-sidebar="menu"]:has([data-sidebar-update], [data-host-pressure]) > .t3-footer-new-group-item,
-[data-sidebar="footer"] [data-sidebar="menu"]:has([data-sidebar-update], [data-host-pressure]) > .t3-footer-new-group-item {
+[data-slot="sidebar-footer"] [data-sidebar="menu"]:has([data-sidebar-update], [data-host-pressure]:not(.t3i-env-toggle-host):not(.t3i-env-toggle-host *):not([data-t3i-env-toggle])) > .t3-footer-new-group-item,
+[data-sidebar="footer"] [data-sidebar="menu"]:has([data-sidebar-update], [data-host-pressure]:not(.t3i-env-toggle-host):not(.t3i-env-toggle-host *):not([data-t3i-env-toggle])) > .t3-footer-new-group-item {
   margin-left: 0;
 }
 .t3-footer-visibility-item {

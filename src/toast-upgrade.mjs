@@ -18,7 +18,7 @@ export const SPLIT_ADD_CHAT_EVENT = "t3-split-add-chat";
 
 export const DEFAULT_TOAST_DURATION_MS = 5000;
 export const CUSTOM_MIN_SECONDS = 1;
-export const CUSTOM_MAX_SECONDS = 3600;
+export const MAX_TIMEOUT_MS = 2147483647;
 
 export const TOAST_DURATION_PRESETS = Object.freeze([
   Object.freeze({ id: "5s", label: "5 seconds", ms: 5000 }),
@@ -73,7 +73,7 @@ export function validateCustomSeconds(raw) {
       return {
         valid: false,
         value: null,
-        error: `Enter a whole number between ${CUSTOM_MIN_SECONDS} and ${CUSTOM_MAX_SECONDS}.`,
+        error: `Enter a whole number of seconds (${CUSTOM_MIN_SECONDS} or more).`,
       };
     }
     num = raw;
@@ -88,14 +88,14 @@ export function validateCustomSeconds(raw) {
         return {
           valid: false,
           value: null,
-          error: `Must be between ${CUSTOM_MIN_SECONDS} and ${CUSTOM_MAX_SECONDS} seconds.`,
+          error: `Must be at least ${CUSTOM_MIN_SECONDS} second.`,
         };
       }
       if (Number.isFinite(parsed)) {
         return {
           valid: false,
           value: null,
-          error: `Enter a whole number between ${CUSTOM_MIN_SECONDS} and ${CUSTOM_MAX_SECONDS}.`,
+          error: `Enter a whole number of seconds (${CUSTOM_MIN_SECONDS} or more).`,
         };
       }
       return { valid: false, value: null, error: "Enter a number of seconds." };
@@ -105,15 +105,15 @@ export function validateCustomSeconds(raw) {
       return {
         valid: false,
         value: null,
-        error: `Must be between ${CUSTOM_MIN_SECONDS} and ${CUSTOM_MAX_SECONDS} seconds.`,
+        error: "Enter a smaller whole number of seconds.",
       };
     }
   }
-  if (num < CUSTOM_MIN_SECONDS || num > CUSTOM_MAX_SECONDS) {
+  if (num < CUSTOM_MIN_SECONDS || !Number.isSafeInteger(num)) {
     return {
       valid: false,
       value: null,
-      error: `Must be between ${CUSTOM_MIN_SECONDS} and ${CUSTOM_MAX_SECONDS} seconds.`,
+      error: `Must be at least ${CUSTOM_MIN_SECONDS} second.`,
     };
   }
   return { valid: true, value: num, error: null };
@@ -490,12 +490,23 @@ export function createToastCountdownController({
     }
     startedAt = now();
     stopTimer();
+    const isChunked = remainingMs > MAX_TIMEOUT_MS;
+    const delay = isChunked ? MAX_TIMEOUT_MS : remainingMs;
     timerId = setTimer(() => {
-      remainingMs = 0;
+      if (isChunked) {
+        const elapsed = startedAt !== null ? Math.max(0, now() - startedAt) : delay;
+        remainingMs = Math.max(0, remainingMs - elapsed);
+      } else {
+        remainingMs = 0;
+      }
       startedAt = null;
       timerId = null;
+      if (remainingMs > 0) {
+        start();
+        return;
+      }
       expire();
-    }, remainingMs);
+    }, delay);
   };
 
   const pause = () => {
@@ -692,6 +703,8 @@ export function ToastSplitActionButton({
   const [open, setOpen] = useState(false);
   const rootRef = useRef(null);
   const triggerRef = useRef(null);
+  const menuRef = useRef(null);
+  const pendingFocusRef = useRef("first");
   const menuId = `t3-toast-split-menu-${String(toastId ?? "default")}`;
 
   useEffect(() => {
@@ -701,8 +714,21 @@ export function ToastSplitActionButton({
     };
   }, [toastId, open]);
 
+  const getMenuItems = () => {
+    const menu = menuRef.current;
+    if (!menu || typeof menu.querySelectorAll !== "function") return [];
+    return Array.from(menu.querySelectorAll('[role="menuitem"]'));
+  };
+
   useEffect(() => {
     if (!open) return;
+    const items = getMenuItems();
+    if (items.length > 0) {
+      const target = pendingFocusRef.current === "last" ? items[items.length - 1] : items[0];
+      target?.focus?.();
+    }
+    pendingFocusRef.current = "first";
+
     const onPointerDown = (event) => {
       const el = rootRef.current;
       if (el && typeof el.contains === "function" && el.contains(event.target)) return;
@@ -716,13 +742,88 @@ export function ToastSplitActionButton({
         triggerRef.current?.focus?.();
       }
     };
+    const onFocusOut = (event) => {
+      const el = rootRef.current;
+      const related = event?.relatedTarget;
+      if (!el || typeof el.contains !== "function") return;
+      if (related && el.contains(related)) return;
+      setOpen(false);
+    };
+    const el = rootRef.current;
+    if (el && typeof el.addEventListener === "function") {
+      el.addEventListener("focusout", onFocusOut);
+    }
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
+      if (el && typeof el.removeEventListener === "function") {
+        el.removeEventListener("focusout", onFocusOut);
+      }
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
+
+  const handleMenuKeyDown = (event) => {
+    const items = getMenuItems();
+    if (items.length === 0) return;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const currentIndex = items.indexOf(active);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      event.stopPropagation();
+      const next = currentIndex >= 0 ? (currentIndex + 1) % items.length : 0;
+      items[next]?.focus?.();
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      event.stopPropagation();
+      const prev = currentIndex >= 0 ? (currentIndex - 1 + items.length) % items.length : items.length - 1;
+      items[prev]?.focus?.();
+      return;
+    }
+    if (event.key === "Home") {
+      event.preventDefault();
+      event.stopPropagation();
+      items[0]?.focus?.();
+      return;
+    }
+    if (event.key === "End") {
+      event.preventDefault();
+      event.stopPropagation();
+      items[items.length - 1]?.focus?.();
+      return;
+    }
+    if (event.key === "Enter" || event.key === " ") {
+      const targetIndex = currentIndex >= 0 ? currentIndex : -1;
+      if (targetIndex >= 0) {
+        event.preventDefault();
+        event.stopPropagation();
+        const item = items[targetIndex];
+        const zone = item?.getAttribute?.("data-split-zone") ?? SPLIT_OPEN_OPTIONS[targetIndex]?.zone;
+        if (zone) {
+          handleSplitSelect(zone, event);
+        } else {
+          item?.click?.();
+        }
+      }
+    }
+  };
+
+  const handleTriggerKeyDown = (event) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      event.stopPropagation();
+      pendingFocusRef.current = "first";
+      setOpen(true);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      event.stopPropagation();
+      pendingFocusRef.current = "last";
+      setOpen(true);
+    }
+  };
 
   const handleSplitSelect = (zone, event) => {
     event?.stopPropagation?.();
@@ -755,8 +856,10 @@ export function ToastSplitActionButton({
         "aria-haspopup": "menu",
         "aria-expanded": open ? "true" : "false",
         "aria-controls": open ? menuId : undefined,
+        onKeyDown: handleTriggerKeyDown,
         onClick: (event) => {
           event?.stopPropagation?.();
+          pendingFocusRef.current = "first";
           setOpen((prev) => !prev);
         },
         children: jsx("svg", {
@@ -776,17 +879,20 @@ export function ToastSplitActionButton({
       }),
       open
         ? jsx("div", {
+            ref: menuRef,
             id: menuId,
             role: "menu",
             "aria-label": "Split panel direction",
             className: "t3-toast-split-menu",
             "data-t3-toast-split-menu": "true",
+            onKeyDown: handleMenuKeyDown,
             children: SPLIT_OPEN_OPTIONS.map((opt) =>
               jsx("button", {
                 key: opt.zone,
                 id: getSplitMenuOptionId(toastId, opt.zone),
                 type: "button",
                 role: "menuitem",
+                tabIndex: -1,
                 className: "t3-toast-split-item",
                 "data-split-zone": opt.zone,
                 onClick: (event) => handleSplitSelect(opt.zone, event),
@@ -886,7 +992,6 @@ export function ToastDurationSettingsRow({ React, jsx, jsxs }) {
                     "aria-label": "Custom toast duration in seconds",
                     "aria-invalid": error ? "true" : "false",
                     min: CUSTOM_MIN_SECONDS,
-                    max: CUSTOM_MAX_SECONDS,
                     step: 1,
                     value: customDraft,
                     onChange: handleCustomChange,

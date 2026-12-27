@@ -2,10 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  CUSTOM_MAX_SECONDS,
   CUSTOM_MIN_SECONDS,
   DEFAULT_TOAST_DURATION_CONFIG,
   DEFAULT_TOAST_DURATION_MS,
+  MAX_TIMEOUT_MS,
   SPLIT_ADD_CHAT_EVENT,
   SPLIT_OPEN_OPTIONS,
   STORAGE_KEY_TOAST_DURATION,
@@ -89,14 +89,17 @@ test("split open options match all four T3 split directions", () => {
   ]);
 });
 
-test("validateCustomSeconds enforces bounds and integer seconds", () => {
+test("validateCustomSeconds enforces positive safe integer seconds with no 1-hour cap", () => {
   assert.deepEqual(validateCustomSeconds("12"), { valid: true, value: 12, error: null });
   assert.deepEqual(validateCustomSeconds(CUSTOM_MIN_SECONDS), { valid: true, value: CUSTOM_MIN_SECONDS, error: null });
-  assert.deepEqual(validateCustomSeconds(CUSTOM_MAX_SECONDS), { valid: true, value: CUSTOM_MAX_SECONDS, error: null });
+  assert.deepEqual(validateCustomSeconds("3600"), { valid: true, value: 3600, error: null });
+  assert.deepEqual(validateCustomSeconds("3601"), { valid: true, value: 3601, error: null });
+  assert.deepEqual(validateCustomSeconds(7200), { valid: true, value: 7200, error: null });
+  assert.deepEqual(validateCustomSeconds("86400"), { valid: true, value: 86400, error: null });
+  assert.deepEqual(validateCustomSeconds("3000000"), { valid: true, value: 3000000, error: null });
 
   assert.equal(validateCustomSeconds("0").valid, false);
   assert.equal(validateCustomSeconds("-5").valid, false);
-  assert.equal(validateCustomSeconds("3601").valid, false);
   assert.equal(validateCustomSeconds("2.5").valid, false);
   assert.equal(validateCustomSeconds("1.0000001").valid, false);
   assert.equal(validateCustomSeconds(1.0000001).valid, false);
@@ -109,6 +112,60 @@ test("validateCustomSeconds enforces bounds and integer seconds", () => {
   assert.equal(validateCustomSeconds("").valid, false);
   assert.equal(validateCustomSeconds(null).valid, false);
   assert.equal(validateCustomSeconds(undefined).valid, false);
+});
+
+test("multi-hour custom durations persist and chain timers past 32-bit setTimeout max", () => {
+  const storage = makeMemoryStorage();
+  const win = makeFakeWindow();
+  writeToastDurationConfig({ mode: "custom", customSeconds: 3601 }, storage, STORAGE_KEY_TOAST_DURATION, win);
+  assert.deepEqual(readToastDurationConfig(storage), { mode: "custom", preset: "5s", customSeconds: 3601 });
+  assert.equal(getConfiguredToastDurationMs(storage), 3601000);
+
+  const hugeSeconds = 3000000; // 3e9 ms > 2147483647 ms
+  writeToastDurationConfig({ mode: "custom", customSeconds: hugeSeconds }, storage, STORAGE_KEY_TOAST_DURATION, win);
+  assert.deepEqual(readToastDurationConfig(storage), { mode: "custom", preset: "5s", customSeconds: hugeSeconds });
+  assert.equal(getConfiguredToastDurationMs(storage), hugeSeconds * 1000);
+
+  let nowMs = 0;
+  let nextId = 1;
+  const timers = new Map();
+  let expiredCount = 0;
+
+  const controller = createToastCountdownController({
+    durationMs: hugeSeconds * 1000,
+    onExpire: () => { expiredCount += 1; },
+    now: () => nowMs,
+    setTimer: (fn, ms) => {
+      const id = nextId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimer: (id) => {
+      timers.delete(id);
+    },
+  });
+
+  controller.start();
+  assert.equal(timers.size, 1);
+  const firstTimer = [...timers.values()][0];
+  assert.equal(firstTimer.ms, MAX_TIMEOUT_MS);
+
+  // Simulate first chunk completing; should chain remaining duration without expiring yet
+  nowMs += MAX_TIMEOUT_MS;
+  timers.clear();
+  firstTimer.fn();
+  assert.equal(expiredCount, 0);
+  assert.equal(controller.isExpired(), false);
+  assert.equal(timers.size, 1);
+  const secondTimer = [...timers.values()][0];
+  assert.equal(secondTimer.ms, hugeSeconds * 1000 - MAX_TIMEOUT_MS);
+
+  nowMs += secondTimer.ms;
+  timers.clear();
+  secondTimer.fn();
+  assert.equal(expiredCount, 1);
+  assert.equal(controller.isExpired(), true);
+  assert.equal(controller.getRemainingMs(), 0);
 });
 
 test("normalize/resolve/select helpers handle preset, custom, permanent, and invalid input", () => {
@@ -540,5 +597,184 @@ test("ToastCountdownBar follows live duration changes, keeps timer across inline
     globalThis.CustomEvent = prevCustomEvent;
     globalThis.setTimeout = prevSetTimeout;
     globalThis.clearTimeout = prevClearTimeout;
+  }
+});
+
+test("ToastSplitActionButton closes on focusout outside container, resumes countdown, and supports keyboard navigation", () => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevCustomEvent = globalThis.CustomEvent;
+
+  const win = makeFakeWindow();
+  const docListeners = new Map();
+  let focusedEl = null;
+
+  const doc = {
+    get activeElement() { return focusedEl; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of docListeners.get(event.type) ?? []) fn(event);
+    },
+  };
+
+  globalThis.window = win;
+  globalThis.document = doc;
+  globalThis.CustomEvent = class FakeCustomEvent {
+    constructor(type, init) {
+      this.type = type;
+      this.detail = init?.detail;
+    }
+  };
+
+  const makeEl = (tag, attrs = {}) => {
+    const listeners = new Map();
+    const el = {
+      tag,
+      attrs,
+      focus() { focusedEl = el; },
+      getAttribute(name) { return attrs[name] ?? null; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatch(type, event) {
+        for (const fn of listeners.get(type) ?? []) fn(event);
+      },
+    };
+    return el;
+  };
+
+  const triggerEl = makeEl("button");
+  const itemEls = SPLIT_OPEN_OPTIONS.map((opt) => makeEl("button", { "data-split-zone": opt.zone }));
+  const insideEl = makeEl("button");
+  const outsideEl = makeEl("button");
+  const rootEl = {
+    ...makeEl("div"),
+    contains(target) {
+      return target === rootEl || target === triggerEl || target === insideEl || itemEls.includes(target);
+    },
+  };
+  const menuEl = {
+    ...makeEl("div"),
+    querySelectorAll(selector) {
+      return selector === '[role="menuitem"]' ? itemEls : [];
+    },
+  };
+
+  const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+  const jsxs = (type, props, key) => ({ type, props: props ?? {}, key });
+  const toastId = "split-kb-toast";
+  clearToastPauseState(toastId);
+  let closedIds = [];
+
+  try {
+    const harness = createMiniReactHarness();
+    const renderSplit = (React) => {
+      const tree = ToastSplitActionButton({
+        React,
+        jsx,
+        jsxs,
+        toastId,
+        threadRef: { environmentId: "env-1", threadId: "thr-1" },
+        onPrimaryClick: () => {},
+        onClose: (id) => closedIds.push(id),
+      });
+      if (tree.props.ref) tree.props.ref.current = rootEl;
+      const [, toggle, menu] = tree.props.children;
+      if (toggle?.props?.ref) toggle.props.ref.current = triggerEl;
+      if (menu?.props?.ref) menu.props.ref.current = menuEl;
+      return tree;
+    };
+
+    let tree = harness.render(renderSplit);
+    assert.equal(isToastPaused(toastId), false);
+
+    // ArrowDown on toggle opens menu, focuses first item, and pauses countdown
+    tree.props.children[1].props.onKeyDown({
+      key: "ArrowDown",
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    tree = harness.rerender();
+    assert.equal(tree.props.children[1].props["aria-expanded"], "true");
+    assert.equal(isToastPaused(toastId), true);
+    assert.equal(focusedEl, itemEls[0]);
+
+    // ArrowDown moves focus to next item; ArrowUp wraps back; Home/End jump
+    const menu = tree.props.children[2];
+    menu.props.onKeyDown({ key: "ArrowDown", preventDefault() {}, stopPropagation() {} });
+    assert.equal(focusedEl, itemEls[1]);
+    menu.props.onKeyDown({ key: "ArrowUp", preventDefault() {}, stopPropagation() {} });
+    assert.equal(focusedEl, itemEls[0]);
+    menu.props.onKeyDown({ key: "End", preventDefault() {}, stopPropagation() {} });
+    assert.equal(focusedEl, itemEls[3]);
+    menu.props.onKeyDown({ key: "Home", preventDefault() {}, stopPropagation() {} });
+    assert.equal(focusedEl, itemEls[0]);
+
+    // Focus staying inside split container keeps menu open and paused
+    rootEl.dispatch("focusout", { relatedTarget: insideEl });
+    tree = harness.rerender();
+    assert.equal(tree.props.children[1].props["aria-expanded"], "true");
+    assert.equal(isToastPaused(toastId), true);
+
+    // Focus leaving split container closes menu and resumes countdown
+    rootEl.dispatch("focusout", { relatedTarget: outsideEl });
+    tree = harness.rerender();
+    assert.equal(tree.props.children[1].props["aria-expanded"], "false");
+    assert.equal(isToastPaused(toastId), false);
+
+    // Re-open with ArrowUp focuses last item; Escape closes and returns focus to toggle
+    tree.props.children[1].props.onKeyDown({
+      key: "ArrowUp",
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    tree = harness.rerender();
+    assert.equal(tree.props.children[1].props["aria-expanded"], "true");
+    assert.equal(isToastPaused(toastId), true);
+    assert.equal(focusedEl, itemEls[3]);
+
+    doc.dispatchEvent({
+      key: "Escape",
+      type: "keydown",
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    tree = harness.rerender();
+    assert.equal(tree.props.children[1].props["aria-expanded"], "false");
+    assert.equal(isToastPaused(toastId), false);
+    assert.equal(focusedEl, triggerEl);
+
+    // Re-open and activate focused item with Enter
+    tree.props.children[1].props.onKeyDown({
+      key: "ArrowDown",
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    tree = harness.rerender();
+    tree.props.children[2].props.onKeyDown({ key: "ArrowDown", preventDefault() {}, stopPropagation() {} });
+    assert.equal(focusedEl, itemEls[1]); // zone: "right"
+    tree.props.children[2].props.onKeyDown({ key: "Enter", preventDefault() {}, stopPropagation() {} });
+    tree = harness.rerender();
+    assert.equal(tree.props.children[1].props["aria-expanded"], "false");
+    assert.equal(isToastPaused(toastId), false);
+    assert.deepEqual(win.dispatched[0].detail, { key: "env-1:thr-1", zone: "right", allowFromModal: true });
+    assert.deepEqual(closedIds, [toastId]);
+
+    harness.unmount();
+  } finally {
+    clearToastPauseState(toastId);
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.CustomEvent = prevCustomEvent;
   }
 });
