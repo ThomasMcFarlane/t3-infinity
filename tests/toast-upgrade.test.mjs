@@ -778,3 +778,150 @@ test("ToastSplitActionButton closes on focusout outside container, resumes count
     globalThis.CustomEvent = prevCustomEvent;
   }
 });
+
+test("ToastSplitActionButton focuses first/last menu item on ArrowDown/ArrowUp when menu is already open", () => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevCustomEvent = globalThis.CustomEvent;
+
+  const win = makeFakeWindow();
+  const docListeners = new Map();
+  let focusedEl = null;
+
+  const doc = {
+    get activeElement() { return focusedEl; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of docListeners.get(event.type) ?? []) fn(event);
+    },
+  };
+
+  globalThis.window = win;
+  globalThis.document = doc;
+  globalThis.CustomEvent = class FakeCustomEvent {
+    constructor(type, init) {
+      this.type = type;
+      this.detail = init?.detail;
+    }
+  };
+
+  const makeEl = (tag, attrs = {}) => {
+    const listeners = new Map();
+    const el = {
+      tag,
+      attrs,
+      focus() { focusedEl = el; },
+      getAttribute(name) { return attrs[name] ?? null; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatch(type, event) {
+        for (const fn of listeners.get(type) ?? []) fn(event);
+      },
+    };
+    return el;
+  };
+
+  const triggerEl = makeEl("button");
+  const itemEls = SPLIT_OPEN_OPTIONS.map((opt) => makeEl("button", { "data-split-zone": opt.zone }));
+  const rootEl = {
+    ...makeEl("div"),
+    contains(target) {
+      return target === rootEl || target === triggerEl || itemEls.includes(target);
+    },
+  };
+  const menuEl = {
+    ...makeEl("div"),
+    querySelectorAll(selector) {
+      return selector === '[role="menuitem"]' ? itemEls : [];
+    },
+  };
+
+  const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+  const jsxs = (type, props, key) => ({ type, props: props ?? {}, key });
+  const toastId = "split-reopen-kb-toast";
+  clearToastPauseState(toastId);
+
+  try {
+    const harness = createMiniReactHarness();
+    const renderSplit = (React) => {
+      const tree = ToastSplitActionButton({
+        React,
+        jsx,
+        jsxs,
+        toastId,
+        threadRef: { environmentId: "env-1", threadId: "thr-1" },
+        onPrimaryClick: () => {},
+        onClose: () => {},
+      });
+      if (tree.props.ref) tree.props.ref.current = rootEl;
+      const [, toggle, menu] = tree.props.children;
+      if (toggle?.props?.ref) toggle.props.ref.current = triggerEl;
+      if (menu?.props?.ref) menu.props.ref.current = menuEl;
+      return tree;
+    };
+
+    let tree = harness.render(renderSplit);
+    triggerEl.focus();
+
+    // 1. Activate toggle (Enter triggers button onClick) -> menu opens
+    tree.props.children[1].props.onClick({ stopPropagation() {} });
+    tree = harness.rerender();
+    assert.equal(tree.props.children[1].props["aria-expanded"], "true");
+    assert.equal(isToastPaused(toastId), true);
+    assert.equal(focusedEl, itemEls[0]);
+
+    // 2. Shift+Tab returns focus to toggle while menu stays open
+    rootEl.dispatch("focusout", { relatedTarget: triggerEl });
+    triggerEl.focus();
+    tree = harness.rerender();
+    assert.equal(tree.props.children[1].props["aria-expanded"], "true");
+    assert.equal(focusedEl, triggerEl);
+
+    // 3a. ArrowDown on toggle while menu is already open focuses first item
+    let prevented = false;
+    let stopped = false;
+    tree.props.children[1].props.onKeyDown({
+      key: "ArrowDown",
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; },
+    });
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+    assert.equal(focusedEl, itemEls[0]);
+
+    // Return focus to toggle while menu stays open
+    rootEl.dispatch("focusout", { relatedTarget: triggerEl });
+    triggerEl.focus();
+    assert.equal(focusedEl, triggerEl);
+
+    // 3b. ArrowUp on toggle while menu is already open focuses last item
+    prevented = false;
+    stopped = false;
+    tree.props.children[1].props.onKeyDown({
+      key: "ArrowUp",
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; },
+    });
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+    assert.equal(focusedEl, itemEls[itemEls.length - 1]);
+
+    harness.unmount();
+  } finally {
+    clearToastPauseState(toastId);
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.CustomEvent = prevCustomEvent;
+  }
+});

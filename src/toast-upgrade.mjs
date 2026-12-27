@@ -815,13 +815,23 @@ export function ToastSplitActionButton({
     if (event.key === "ArrowDown") {
       event.preventDefault();
       event.stopPropagation();
-      pendingFocusRef.current = "first";
-      setOpen(true);
+      if (open) {
+        const items = getMenuItems();
+        items[0]?.focus?.();
+      } else {
+        pendingFocusRef.current = "first";
+        setOpen(true);
+      }
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
       event.stopPropagation();
-      pendingFocusRef.current = "last";
-      setOpen(true);
+      if (open) {
+        const items = getMenuItems();
+        items[items.length - 1]?.focus?.();
+      } else {
+        pendingFocusRef.current = "last";
+        setOpen(true);
+      }
     }
   };
 
