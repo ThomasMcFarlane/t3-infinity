@@ -13007,10 +13007,21 @@ test("mo-ra0rim: moq-9anlj4ty HTML preview cards render sandboxed iframes in 2-c
   assert.ok(htmlZoomBtn, "HTML option zoom button must exist");
   htmlZoomBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
   tree = render();
+  const lightboxDialog = findOne(tree, (n) => n.props?.["data-t3-pill-lightbox"] === "true");
+  assert.ok(lightboxDialog, "lightbox dialog must exist");
+  assert.equal(lightboxDialog.type, "dialog", "lightbox must render as native <dialog> for top-layer stacking above sidebar");
+  assert.equal(typeof lightboxDialog.props.onCancel, "function", "lightbox <dialog> must handle native cancel event");
   const lightboxIframe = findOne(tree, (n) => n.type === "iframe" && n.props?.className === "mo-preview-lightbox-iframe");
   assert.ok(lightboxIframe, "lightbox must render sandboxed iframe for HTML preview");
   assert.equal(lightboxIframe.props.sandbox, "");
   assert.match(lightboxIframe.props.srcDoc, /Compact/);
+
+  // Native cancel closes lightbox cleanly
+  let cancelPrevented = false;
+  lightboxDialog.props.onCancel({ preventDefault() { cancelPrevented = true; }, stopPropagation() {} });
+  assert.equal(cancelPrevented, true);
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-lightbox"] === "true"), null);
 
   host.cleanup();
 });

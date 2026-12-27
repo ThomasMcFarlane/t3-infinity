@@ -1514,12 +1514,24 @@
   position: fixed;
   inset: 0;
   z-index: 9999;
+  width: 100vw;
+  max-width: 100vw;
+  height: 100vh;
+  max-height: 100vh;
+  margin: 0;
+  border: 0;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
+  color: inherit;
   background: rgba(0, 0, 0, 0.78);
   backdrop-filter: blur(4px);
+}
+
+.t3-native-bottom-pill .mo-preview-lightbox::backdrop {
+  background: transparent;
 }
 
 .t3-native-bottom-pill .mo-preview-lightbox-card {

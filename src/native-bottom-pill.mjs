@@ -4414,6 +4414,7 @@ export function NativeBottomPill({
 
   const fileInputRef = useRef(null);
   const composerTextareaRef = useRef(null);
+  const lightboxDialogRef = useRef(null);
   const lightboxCloseBtnRef = useRef(null);
   const lightboxPrevFocusRef = useRef(null);
   const lightboxOpenRef = useRef(false);
@@ -5252,6 +5253,16 @@ export function NativeBottomPill({
   useEffect(() => {
     const wasOpen = lightboxOpenRef.current;
     lightboxOpenRef.current = isLightboxOpen;
+    if (isLightboxOpen) {
+      const dlg = lightboxDialogRef.current;
+      if (dlg && !dlg.open && typeof dlg.showModal === "function") {
+        try {
+          dlg.showModal();
+        } catch {
+          // Best-effort top-layer modal promotion.
+        }
+      }
+    }
     if (isLightboxOpen && !wasOpen) {
       lightboxPrevFocusRef.current = globalThis?.document?.activeElement ?? null;
       lightboxCloseBtnRef.current?.focus?.();
@@ -5266,6 +5277,16 @@ export function NativeBottomPill({
         }
       }
     }
+    return () => {
+      const dlg = lightboxDialogRef.current;
+      if (dlg && dlg.open && typeof dlg.close === "function") {
+        try {
+          dlg.close();
+        } catch {
+          // Best-effort modal teardown.
+        }
+      }
+    };
   }, [isLightboxOpen]);
 
   // Trap Tab/Space/Enter and close lightbox on Escape even if focus moved outside the pill root.
@@ -10445,12 +10466,18 @@ export function NativeBottomPill({
         ],
       }, "ast-shell"),
       ...(lightbox
-        ? [jsx("div", {
+        ? [jsx("dialog", {
+          ref: lightboxDialogRef,
           className: "mo-preview-lightbox",
           role: "dialog",
           "aria-modal": "true",
           "aria-label": lightbox.alt || lightbox.label || "Image preview",
           "data-t3-pill-lightbox": "true",
+          onCancel: (event) => {
+            event?.preventDefault?.();
+            event?.stopPropagation?.();
+            setLightbox(null);
+          },
           onKeyDown: handleContainerKeyDown,
           onClick: (event) => {
             event?.stopPropagation?.();
