@@ -157,6 +157,24 @@ function findOne(tree, predicate) {
   return findNodes(tree, predicate)[0] ?? null;
 }
 
+function openApprovalRow(tree, renderFn, key) {
+  const row = key
+    ? findOne(tree, (n) => n.props?.["data-t3-pill-approval-row"] === key)
+    : findOne(tree, (n) => Boolean(n.props?.["data-t3-pill-approval-row"]));
+  assert.ok(row, `expected approval list row${key ? ` (${key})` : ""}`);
+  row.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  return renderFn();
+}
+
+function openQuestionRow(tree, renderFn, id) {
+  const row = id
+    ? findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === id)
+    : findOne(tree, (n) => Boolean(n.props?.["data-t3-pill-question-row"]));
+  assert.ok(row, `expected question list row${id ? ` (${id})` : ""}`);
+  row.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  return renderFn();
+}
+
 test("mo-lsmwj9: validateMomentoOrigin and isMomentoBottomPillWidget enforce strict origin and widget routing", () => {
   assert.equal(validateMomentoOrigin("https://momento.dynacom.dev/embed/pinned-feed"), "https://momento.dynacom.dev");
   assert.equal(validateMomentoOrigin("http://localhost:8080/embed/pinned-feed"), "http://localhost:8080");
@@ -781,6 +799,7 @@ test("mo-lsmwj9 + stack-both-pills: ComposerWidgetSlot stacks original Momento i
   const voiceDockStore = createVoiceDockStore();
   voiceDockStore.setVoiceDockActive("hq0:t-1", true);
   const hostApprovalsStore = createHostApprovalsStore();
+  const legacyPillStore = { subscribe: () => () => {}, getSnapshot: () => true };
 
   host.reset();
   const tree = ComposerWidgetSlot({
@@ -798,6 +817,7 @@ test("mo-lsmwj9 + stack-both-pills: ComposerWidgetSlot stacks original Momento i
     warmEmbedRegistry,
     voiceDockStore,
     hostApprovalsStore,
+    legacyPillStore,
   });
   host.flush();
 
@@ -843,6 +863,7 @@ test("mo-lsmwj9 + stack-both-pills: ComposerWidgetSlot stacks original Momento i
     warmEmbedRegistry,
     voiceDockStore,
     hostApprovalsStore,
+    legacyPillStore,
   });
   host.flush();
   assert.equal(warmEmbedRegistry.getSlot("pane-1").transcriptOpen, true);
@@ -876,6 +897,7 @@ test("stack-both-pills: non-hosted ComposerWidgetSlot renders both legacy EmbedW
   const warmEmbedRegistry = createWarmEmbedHostRegistry();
   const voiceDockStore = createVoiceDockStore();
   const hostApprovalsStore = createHostApprovalsStore();
+  const legacyPillStore = { subscribe: () => () => {}, getSnapshot: () => true };
 
   const renderSlot = () => {
     host.reset();
@@ -894,6 +916,7 @@ test("stack-both-pills: non-hosted ComposerWidgetSlot renders both legacy EmbedW
       warmEmbedRegistry,
       voiceDockStore,
       hostApprovalsStore,
+      legacyPillStore,
     });
     host.flush();
     return tree;
@@ -1027,18 +1050,22 @@ test("mo-lsmwj9 R1 fixes: host approvals invoke real responder with single-objec
   assert.strictEqual(snap1, snap2, "repeated getApprovalsForScope(inbox) calls MUST return the exact same reference");
   assert.equal(snap1.length, 1);
 
-  host.reset();
-  const tree = NativeBottomPill({
-    React: host.React,
-    jsx,
-    momentoOrigin: "https://momento.dynacom.dev",
-    context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
-    hostApprovalsStore,
-    initialExpanded: true,
-    initialTab: "approval",
-    disableLiveUpdates: true,
-  });
-  host.flush();
+  const renderHost1 = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      hostApprovalsStore,
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return t;
+  };
+  const tree = openApprovalRow(renderHost1(), renderHost1, "host:req-real-1");
 
   const approveBtn = findOne(tree, (n) => n.props?.["data-t3-approval-decision"] === "accept");
   assert.ok(approveBtn);
@@ -1232,33 +1259,37 @@ test("mo-lsmwj9 R1 fixes: stale refresh cannot resurrect answered question, sele
 
   // Structured Momento approval details render before Approve/Deny buttons
   const host3 = makeStatefulReact();
-  host3.reset();
-  const apprTree = NativeBottomPill({
-    React: host3.React,
-    jsx,
-    momentoOrigin: "https://momento.dynacom.dev",
-    context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
-    hostApprovalsStore: null,
-    initialExpanded: true,
-    initialTab: "approval",
-    disableLiveUpdates: true,
-    initialQuestions: [{
-      id: "qa-1",
-      status: "open",
-      thread_key: "hq0:t-1",
-      title: "SSH Lease",
-      approval: {
-        title: "SSH lease",
-        summary: "Temporary access",
-        subject: { node: "hq0" },
-        target: { host: "prod-db" },
-        grant_scope: "thread_tree",
-        expires_at: "2026-12-26T00:00:00Z",
-        controls: [{ type: "duration_select", requested_secs: 86400 }],
-      },
-    }],
-  });
-  host3.flush();
+  const renderHost3 = () => {
+    host3.reset();
+    const t = NativeBottomPill({
+      React: host3.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      hostApprovalsStore: null,
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: true,
+      initialQuestions: [{
+        id: "qa-1",
+        status: "open",
+        thread_key: "hq0:t-1",
+        title: "SSH Lease",
+        approval: {
+          title: "SSH lease",
+          summary: "Temporary access",
+          subject: { node: "hq0" },
+          target: { host: "prod-db" },
+          grant_scope: "thread_tree",
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+          controls: [{ type: "duration_select", requested_secs: 86400 }],
+        },
+      }],
+    });
+    host3.flush();
+    return t;
+  };
+  const apprTree = openApprovalRow(renderHost3(), renderHost3, "momento:qa-1");
   const detailsNode = findOne(apprTree, (n) => n.props?.["data-t3-approval-details"] === "true");
   assert.ok(detailsNode, "structured approval details list must render");
   const detailsText = JSON.stringify(detailsNode);
@@ -1277,34 +1308,38 @@ test("mo-lsmwj9 R1 fixes: stale refresh cannot resurrect answered question, sele
 test("mo-lsmwj9 R2 fixes: two-option approval card shows prompt & option descriptions, acceptForSession label is 'This session', and steady refreshes do not starve", async () => {
   // 1. Two-option non-structured approval card renders prompts[0].prompt and option descriptions
   const host = makeStatefulReact();
-  host.reset();
-  const twoOptTree = NativeBottomPill({
-    React: host.React,
-    jsx,
-    momentoOrigin: "https://momento.dynacom.dev",
-    context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
-    hostApprovalsStore: null,
-    initialExpanded: true,
-    initialTab: "approval",
-    disableLiveUpdates: true,
-    initialQuestions: [{
-      id: "q-two-opt",
-      status: "open",
-      thread_key: "hq0:t-1",
-      title: "Permission request",
-      host_context: { kind: "permission" },
-      prompts: [{
-        id: "p",
-        prompt: "Grant prod-db write access for 1 hour?",
-        allow_free_text: false,
-        options: [
-          { id: "o0", label: "Approve", description: "Allows INSERT/UPDATE on prod-db" },
-          { id: "o1", label: "Deny", description: "Keep read-only access" },
-        ],
+  const renderTwoOpt = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      hostApprovalsStore: null,
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: true,
+      initialQuestions: [{
+        id: "q-two-opt",
+        status: "open",
+        thread_key: "hq0:t-1",
+        title: "Permission request",
+        host_context: { kind: "permission" },
+        prompts: [{
+          id: "p",
+          prompt: "Grant prod-db write access for 1 hour?",
+          allow_free_text: false,
+          options: [
+            { id: "o0", label: "Approve", description: "Allows INSERT/UPDATE on prod-db" },
+            { id: "o1", label: "Deny", description: "Keep read-only access" },
+          ],
+        }],
       }],
-    }],
-  });
-  host.flush();
+    });
+    host.flush();
+    return t;
+  };
+  const twoOptTree = openApprovalRow(renderTwoOpt(), renderTwoOpt, "momento:q-two-opt");
   const promptNode = findOne(twoOptTree, (n) => n.props?.["data-t3-approval-prompt"] === "true");
   assert.equal(promptNode?.props?.children, "Grant prod-db write access for 1 hour?");
   const optDescNode = findOne(twoOptTree, (n) => n.props?.["data-t3-approval-option-descriptions"] === "true");
@@ -1340,21 +1375,30 @@ test("mo-lsmwj9 R2 fixes: two-option approval card shows prompt & option descrip
     ],
   };
   const hostBtn = makeStatefulReact();
-  hostBtn.reset();
-  const hostBtnTree = NativeBottomPill({
-    React: hostBtn.React,
-    jsx,
-    momentoOrigin: "https://momento.dynacom.dev",
-    context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
-    hostApprovalsStore: hostStore,
-    initialExpanded: true,
-    initialTab: "approval",
-    disableLiveUpdates: true,
-  });
-  hostBtn.flush();
-  const sessBtn = findOne(hostBtnTree, (n) => n.props?.["data-t3-approval-decision"] === "acceptForSession");
-  const alwaysBtn = findOne(hostBtnTree, (n) => n.props?.["data-t3-approval-decision"] === "acceptAlways");
+  const renderHostBtn = () => {
+    hostBtn.reset();
+    const t = NativeBottomPill({
+      React: hostBtn.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      hostApprovalsStore: hostStore,
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: true,
+    });
+    hostBtn.flush();
+    return t;
+  };
+  const hostBtnListTree = renderHostBtn();
+  const hostBtnSessTree = openApprovalRow(hostBtnListTree, renderHostBtn, "host:req-sess");
+  const sessBtn = findOne(hostBtnSessTree, (n) => n.props?.["data-t3-approval-decision"] === "acceptForSession");
   assert.equal(sessBtn?.props?.children, "Always allow");
+  const backBtn = findOne(hostBtnSessTree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
+  assert.ok(backBtn);
+  backBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  const hostBtnAlwaysTree = openApprovalRow(renderHostBtn(), renderHostBtn, "host:req-always");
+  const alwaysBtn = findOne(hostBtnAlwaysTree, (n) => n.props?.["data-t3-approval-decision"] === "acceptAlways");
   assert.equal(alwaysBtn?.props?.children, "Always allow (global)");
   hostBtn.cleanup();
 
@@ -1559,12 +1603,13 @@ test("mo-1qcpsl: mixed degraded + local T3 host approvals renders only Approvals
   assert.ok(findOne(bar, (n) => n.props?.["data-t3-native-voice-dock"] === "true"));
   assert.equal(findOne(bar, (n) => n.props?.["data-t3-pill-toggle"] === "true"), null, "collapse chevron hidden while collapsed");
 
-  // Expanding via Approvals tab opens the Approvals popover showing the local host approval and collapse chevron.
+  // Expanding via Approvals tab opens the Approvals list first; clicking the row opens the local host approval card.
   tabs[0].props.onClick({ preventDefault() {}, stopPropagation() {} });
   const expandedTree = renderPill();
   assert.equal(expandedTree.props["data-expanded"], "true");
   assert.ok(findOne(expandedTree, (n) => n.props?.["data-t3-pill-toggle"] === "true"));
-  assert.ok(findOne(expandedTree, (n) => n.props?.["data-t3-host-approval-id"] === "req-local-1"));
+  const detailTree = openApprovalRow(expandedTree, renderPill, "host:req-local-1");
+  assert.ok(findOne(detailTree, (n) => n.props?.["data-t3-host-approval-id"] === "req-local-1"));
 
   host.cleanup();
 });
@@ -1826,9 +1871,9 @@ test("mo-1qcpsl R1: mixed-state Approve/Deny works while Momento is unavailable,
   const mixedTree = renderPill();
   assert.ok(findOne(mixedTree, (n) => n.props?.["data-t3-pill-retry"] === "true"));
 
-  // Expand Approvals and click Approve while Momento is unavailable.
+  // Expand Approvals, open the approval row, and click Approve while Momento is unavailable.
   findOne(mixedTree, (n) => n.props?.["data-t3-pill-tab"] === "approval").props.onClick({ preventDefault() {}, stopPropagation() {} });
-  const expandedTree = renderPill();
+  const expandedTree = openApprovalRow(renderPill(), renderPill, "host:req-mix-1");
   const approveBtn = findOne(expandedTree, (n) => n.props?.["data-t3-approval-decision"] === "accept");
   assert.ok(approveBtn);
   await approveBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -1901,9 +1946,9 @@ test("mo-004jkk: native T3 approvals stay collapsed in pill bar and render unifi
   assert.ok(approvalChip);
   assert.equal(approvalChip.props["data-t3-pill-approval-amber"], "true");
 
-  // Expand via clicking the yellow Approvals chip (real user flow).
+  // Expand via clicking the yellow Approvals chip (real user flow) -> list first -> click row for detail card.
   approvalChip.props.onClick({ preventDefault() {}, stopPropagation() {} });
-  let expandedTree = renderPill();
+  let expandedTree = openApprovalRow(renderPill(), renderPill, "host:req-cmd-1");
   const card = findOne(expandedTree, (n) => n.props?.["data-t3-host-approval-id"] === "req-cmd-1");
   assert.ok(card);
   // Kind badge uses clean Momento label without circular dot icon.
@@ -1964,6 +2009,11 @@ test("mo-004jkk: native T3 approvals stay collapsed in pill bar and render unifi
     "owner-cmd",
   );
   expandedTree = renderPill({ initialExpanded: true, initialTab: "approval" });
+  expandedTree = openApprovalRow(
+    expandedTree,
+    () => renderPill({ initialExpanded: true, initialTab: "approval" }),
+    "host:req-cmd-2",
+  );
   const declineBtn2 = findOne(expandedTree, (n) => n.props?.["data-t3-approval-decision"] === "decline");
   await declineBtn2.props.onClick({ preventDefault() {}, stopPropagation() {} });
   assert.deepEqual(calls, [
@@ -2003,18 +2053,22 @@ test("mo-004jkk R1: preserves option warning/scope and shows unavailable notice 
     "owner-warn",
   );
 
-  host.reset();
-  const tree = NativeBottomPill({
-    React: host.React,
-    jsx,
-    momentoOrigin: "https://momento.dynacom.dev",
-    hostApprovalsStore,
-    context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
-    initialExpanded: true,
-    initialTab: "approval",
-    disableLiveUpdates: true,
-  });
-  host.flush();
+  const renderWarn = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      hostApprovalsStore,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return t;
+  };
+  const tree = openApprovalRow(renderWarn(), renderWarn, "host:req-cmd-warn");
 
   const card = findOne(tree, (n) => n.props?.["data-t3-host-approval-id"] === "req-cmd-warn");
   assert.ok(card);
@@ -2145,7 +2199,7 @@ test("mo-2qrref: duration slider pre-positions, slides down and up past 60m, syn
     },
   };
 
-  let tree = renderWith([baseQ]);
+  let tree = openApprovalRow(renderWith([baseQ]), () => renderWith([baseQ]), "momento:q-dur-1");
   const spec = resolveDurationControlSpec(baseQ.approval.controls[0]);
   let slider = findOne(tree, (n) => n.props?.["data-t3-duration-slider"] === "q-dur-1");
   let customInput = findOne(tree, (n) => n.props?.["data-t3-duration-input"] === "q-dur-1");
@@ -2362,7 +2416,7 @@ test("mo-2qrref R1 UI: allow_custom false hides input, initial out-of-bounds dis
       }],
     },
   };
-  const presetTree = renderWith([presetQ]);
+  const presetTree = openApprovalRow(renderWith([presetQ]), () => renderWith([presetQ]), "momento:q-preset-only");
   const presetControl = findOne(presetTree, (n) => n.props?.["data-t3-duration-control"] === "q-preset-only");
   assert.ok(presetControl);
   const labelNode = findOne(presetControl, (n) => n.props?.className === "mo-ap-control-label");
@@ -2393,20 +2447,24 @@ test("mo-2qrref R1 UI: allow_custom false hides input, initial out-of-bounds dis
       }],
     },
   };
-  hostOob.reset();
-  const oobTree = NativeBottomPill({
-    React: hostOob.React,
-    jsx,
-    momentoOrigin: "https://momento.dynacom.dev",
-    apiClient: client,
-    hostApprovalsStore: null,
-    context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
-    initialExpanded: true,
-    initialTab: "approval",
-    disableLiveUpdates: true,
-    initialQuestions: [oobQ],
-  });
-  hostOob.flush();
+  const renderOob = () => {
+    hostOob.reset();
+    const t = NativeBottomPill({
+      React: hostOob.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: client,
+      hostApprovalsStore: null,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: true,
+      initialQuestions: [oobQ],
+    });
+    hostOob.flush();
+    return t;
+  };
+  const oobTree = openApprovalRow(renderOob(), renderOob, "momento:q-oob");
   assert.ok(findOne(oobTree, (n) => n.props?.["data-t3-duration-error"] === "q-oob"));
   const oobApprove = findOne(oobTree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
   assert.equal(oobApprove.props.disabled, true, "Approve must be disabled for out-of-bounds initial requested_secs");
@@ -2470,16 +2528,18 @@ test("mo-2qrref R1 UI: allow_custom false hides input, initial out-of-bounds dis
     },
   };
 
-  let twoTree = renderTwo([cardA, cardB]);
+  let twoTree = openApprovalRow(renderTwo([cardA, cardB]), () => renderTwo([cardA, cardB]), "momento:q-card-a");
   // Mutation 2: typing value above max_secs (2h > 1h max) disables Card A Approve & shows error
   const inputA = findOne(twoTree, (n) => n.props?.["data-t3-duration-input"] === "q-card-a");
   inputA.props.onChange({ target: { value: "2h" } });
   twoTree = renderTwo([cardA, cardB]);
   const domA = findOne(twoTree, (n) => n.props?.["data-t3-momento-approval-id"] === "q-card-a");
-  const domB = findOne(twoTree, (n) => n.props?.["data-t3-momento-approval-id"] === "q-card-b");
   assert.ok(findOne(domA, (n) => n.props?.["data-t3-duration-error"] === "q-card-a"));
   assert.equal(findOne(domA, (n) => n.props?.["data-t3-momento-decision"] === "approved").props.disabled, true);
-  // Mutation 1: Card B is completely unaffected (keeps 30m, no error, Approve enabled)
+  // Navigate back to list and open Card B -> Card B is completely unaffected (keeps 30m, no error, Approve enabled)
+  findOne(twoTree, (n) => n.props?.["data-t3-pill-back-list"] === "true").props.onClick({ preventDefault() {}, stopPropagation() {} });
+  twoTree = openApprovalRow(renderTwo([cardA, cardB]), () => renderTwo([cardA, cardB]), "momento:q-card-b");
+  const domB = findOne(twoTree, (n) => n.props?.["data-t3-momento-approval-id"] === "q-card-b");
   assert.equal(findOne(domB, (n) => n.props?.["data-t3-duration-error"] === "q-card-b"), null);
   assert.equal(findOne(domB, (n) => n.props?.["data-t3-duration-badge"] === "q-card-b").props.children, "30 min");
   assert.equal(findOne(domB, (n) => n.props?.["data-t3-momento-decision"] === "approved").props.disabled, false);
@@ -2613,9 +2673,9 @@ test("mo-h1d9zw: 1:1 Momento visual parity (inline SVG icons, zero innerHTML, co
   await dismissFirst.props.onClick({ preventDefault() {}, stopPropagation() {} });
   assert.deepEqual(dismissedIds, ["q-list-1"]);
 
-  // Click Approvals tab -> hidden-char warning & badge render on HostApprovalCard
+  // Click Approvals tab -> list first, then open row -> hidden-char warning & badge render on HostApprovalCard
   findOne(qTree, (n) => n.props?.["data-t3-pill-tab"] === "approval").props.onClick({ preventDefault() {}, stopPropagation() {} });
-  const apprTree = renderPill();
+  const apprTree = openApprovalRow(renderPill(), renderPill, "host:req-hc");
   const hcCard = findOne(apprTree, (n) => n.props?.["data-t3-host-approval-id"] === "req-hc");
   assert.ok(hcCard);
   assert.ok(findOne(hcCard, (n) => n.props?.className?.includes("mo-host-ap-hidden-warning")), "hidden-char alert must render");
@@ -2785,36 +2845,40 @@ test("mo-h1d9zw R2 fixes (findings 2-8): canonical /p/ URLs, hidden-char scan on
   ];
 
   const hosts = [host];
-  const renderPill = (overrides = {}) => {
+  const makePillRenderer = (overrides = {}) => {
     const localHost = makeStatefulReact();
     hosts.push(localHost);
-    localHost.reset();
-    const tree = NativeBottomPill({
-      React: localHost.React,
-      jsx,
-      momentoOrigin: "https://momento.dynacom.dev",
-      apiClient: fakeClient,
-      hostApprovalsStore,
-      context: {
-        chatKey: "hq0:t-r2",
-        threadId: "t-r2",
-        environmentId: "hq0",
-        scope: "thread",
-        projectKey: "ThomasMcFarlane/t3-infinity",
-        threadTitle: "Fix R2 parity",
-        threadTitles: { "hq0:t-r2": "Fix R2 parity" },
-      },
-      initialIssues,
-      initialQuestions,
-      disableLiveUpdates: true,
-      ...overrides,
-    });
-    localHost.flush();
-    return tree;
+    return () => {
+      localHost.reset();
+      const tree = NativeBottomPill({
+        React: localHost.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: fakeClient,
+        hostApprovalsStore,
+        context: {
+          chatKey: "hq0:t-r2",
+          threadId: "t-r2",
+          environmentId: "hq0",
+          scope: "thread",
+          projectKey: "ThomasMcFarlane/t3-infinity",
+          threadTitle: "Fix R2 parity",
+          threadTitles: { "hq0:t-r2": "Fix R2 parity" },
+        },
+        initialIssues,
+        initialQuestions,
+        disableLiveUpdates: true,
+        ...overrides,
+      });
+      localHost.flush();
+      return tree;
+    };
   };
+  const renderPill = (overrides = {}) => makePillRenderer(overrides)();
 
-  // A. Questions tab: description nested inside .ast-qopt-label, Recommended sibling in .ast-qopt-text, attach + mic buttons, T3 link in thread scope
-  const qTree = renderPill({ initialExpanded: true, initialTab: "input" });
+  // A. Questions tab: list-first -> click row -> description nested inside .ast-qopt-label, Recommended sibling in .ast-qopt-text, T3 link in thread scope
+  const renderQ = makePillRenderer({ initialExpanded: true, initialTab: "input" });
+  const qTree = openQuestionRow(renderQ(), renderQ, "q-r2-1");
   const recOpt = findOne(qTree, (n) => n.props?.["data-t3-pill-option-id"] === "opt-rec");
   assert.ok(recOpt);
   assert.equal(recOpt.props.role, "radio");
@@ -2827,10 +2891,11 @@ test("mo-h1d9zw R2 fixes (findings 2-8): canonical /p/ URLs, hidden-char scan on
   assert.equal(findOne(qTree, (n) => n.props?.["data-t3-composer-voice"] === "true"), null, "Dead voice button must not be rendered");
   assert.ok(findOne(qTree, (n) => n.props?.["data-t3-pill-open-thread"] === "true"), "T3 thread link must render in thread scope");
 
-  // B. Approvals tab:
-  const apprTree = renderPill({ initialExpanded: true, initialTab: "approval" });
+  // B. Approvals tab (list-first -> click each row to inspect detail card):
+  const renderAppr = makePillRenderer({ initialExpanded: true, initialTab: "approval" });
+  const apprBidiTree = openApprovalRow(renderAppr(), renderAppr, "host:req-bidi");
   // Finding 3: hidden chars scanned on button label, projectName, and threadTitle
-  const bidiCard = findOne(apprTree, (n) => n.props?.["data-t3-host-approval-id"] === "req-bidi");
+  const bidiCard = findOne(apprBidiTree, (n) => n.props?.["data-t3-host-approval-id"] === "req-bidi");
   assert.ok(bidiCard);
   assert.ok(findOne(bidiCard, (n) => n.props?.className?.includes("mo-host-ap-hidden-warning")), "hidden-char alert must fire for label/project/thread");
   const declineBtn = findOne(bidiCard, (n) => n.props?.["data-t3-approval-decision"] === "decline");
@@ -2846,7 +2911,9 @@ test("mo-h1d9zw R2 fixes (findings 2-8): canonical /p/ URLs, hidden-char scan on
   assert.ok(findOne(bidiCard, (n) => n.props?.["data-t3-pill-open-thread"] === "true"), "HostApprovalCard must show T3 thread link in thread scope");
 
   // Finding 6: Momento live SSH approval card
-  const liveCard = findOne(apprTree, (n) => n.props?.["data-t3-momento-approval-id"] === "qa-live-r2");
+  findOne(apprBidiTree, (n) => n.props?.["data-t3-pill-back-list"] === "true").props.onClick({ preventDefault() {}, stopPropagation() {} });
+  const apprLiveTree = openApprovalRow(renderAppr(), renderAppr, "momento:qa-live-r2");
+  const liveCard = findOne(apprLiveTree, (n) => n.props?.["data-t3-momento-approval-id"] === "qa-live-r2");
   assert.ok(liveCard);
   const metaTitle = findOne(liveCard, (n) => n.props?.className === "ast-qmeta-title");
   assert.equal(metaTitle?.props?.children, "SSH lease on prod-db", "header title must show card title, not badge");
@@ -2863,16 +2930,20 @@ test("mo-h1d9zw R2 fixes (findings 2-8): canonical /p/ URLs, hidden-char scan on
   assert.ok(findOne(liveCard, (n) => n.props?.["data-t3-duration-input"] === "qa-live-r2"), "mo-2qrref custom input preserved");
   assert.ok(findOne(liveCard, (n) => n.props?.["data-t3-pill-open-thread"] === "true"), "Momento approval shows T3 link in thread scope");
 
-  // Finding 6: Expired Momento approval disables Approve and blocks submission
-  const expCard = findOne(apprTree, (n) => n.props?.["data-t3-momento-approval-id"] === "qa-expired-r2");
-  assert.ok(expCard);
-  const expBadge = findOne(expCard, (n) => n.props?.["data-ap-expiry"] === "1");
-  assert.equal(expBadge?.props?.children, "Expired");
-  assert.match(expBadge?.props?.className ?? "", /\bis-expired\b/);
-  const expApproveBtn = findOne(expCard, (n) => n.props?.["data-t3-momento-decision"] === "approved");
-  assert.equal(expApproveBtn?.props?.disabled, true, "Approve button MUST be disabled when expired");
-  await expApproveBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
-  assert.equal(answerCalls, 0, "expired approval must NOT call answerQuestion on approve");
+  // Expired Momento approval is filtered out of the active Approvals counter and list
+  findOne(apprLiveTree, (n) => n.props?.["data-t3-pill-back-list"] === "true").props.onClick({ preventDefault() {}, stopPropagation() {} });
+  const apprListAfterBack = renderAppr();
+  assert.equal(
+    findOne(apprListAfterBack, (n) => n.props?.["data-t3-pill-approval-row"] === "momento:qa-expired-r2"),
+    null,
+    "expired Momento approval must be filtered out of the active Approvals list",
+  );
+  const approvalTabBtn = findOne(apprListAfterBack, (n) => n.props?.["data-t3-pill-tab"] === "approval");
+  assert.equal(
+    collectText(approvalTabBtn).trim(),
+    "2",
+    "Approvals counter must exclude expired approvals (1 host + 1 live Momento = 2)",
+  );
 
   // C. Active tab: /p/ URLs (board link in header, issue link on row), project/thread line in thread scope, seconds in elapsed clock, T3 links
   const ownTree = renderPill({ initialExpanded: true, initialTab: "own" });
@@ -2921,26 +2992,30 @@ test("mo-h1d9zw R2: pod_raise resource approval visibly displays Memory and CPU 
     async answerQuestion() { return { ok: true }; },
     async dismissQuestion() { return { ok: true }; },
   };
-  localHost.reset();
-  const tree = NativeBottomPill({
-    React: localHost.React,
-    jsx,
-    momentoOrigin: "https://momento.dynacom.dev",
-    apiClient: fakeClient,
-    context: {
-      chatKey: "hq0:t-1",
-      threadId: "t-1",
-      environmentId: "hq0",
-      projectKey: "ThomasMcFarlane/t3-infinity",
-      scope: "thread",
-    },
-    initialIssues: [],
-    initialQuestions: [podRaiseQuestion],
-    disableLiveUpdates: true,
-    initialExpanded: true,
-    initialTab: "approval",
-  });
-  localHost.flush();
+  const renderPodRaise = () => {
+    localHost.reset();
+    const t = NativeBottomPill({
+      React: localHost.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: {
+        chatKey: "hq0:t-1",
+        threadId: "t-1",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialIssues: [],
+      initialQuestions: [podRaiseQuestion],
+      disableLiveUpdates: true,
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    localHost.flush();
+    return t;
+  };
+  const tree = openApprovalRow(renderPodRaise(), renderPodRaise, "momento:qa-pod-raise");
 
   const card = findOne(tree, (n) => n.props?.["data-t3-momento-approval-id"] === "qa-pod-raise");
   assert.ok(card);
@@ -2983,26 +3058,30 @@ test("mo-h1d9zw R3: pod_exec preserves differing target.pod as Target pod and al
     async answerQuestion() { return { ok: true }; },
     async dismissQuestion() { return { ok: true }; },
   };
-  localHost.reset();
-  const tree = NativeBottomPill({
-    React: localHost.React,
-    jsx,
-    momentoOrigin: "https://momento.dynacom.dev",
-    apiClient: fakeClient,
-    context: {
-      chatKey: "hq0:t-1",
-      threadId: "t-1",
-      environmentId: "hq0",
-      projectKey: "ThomasMcFarlane/t3-infinity",
-      scope: "thread",
-    },
-    initialIssues: [],
-    initialQuestions: [podExecQuestion],
-    disableLiveUpdates: true,
-    initialExpanded: true,
-    initialTab: "approval",
-  });
-  localHost.flush();
+  const renderPodExec = () => {
+    localHost.reset();
+    const t = NativeBottomPill({
+      React: localHost.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: {
+        chatKey: "hq0:t-1",
+        threadId: "t-1",
+        environmentId: "hq0",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        scope: "thread",
+      },
+      initialIssues: [],
+      initialQuestions: [podExecQuestion],
+      disableLiveUpdates: true,
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    localHost.flush();
+    return t;
+  };
+  const tree = openApprovalRow(renderPodExec(), renderPodExec, "momento:qa-pod-exec");
 
   const card = findOne(tree, (n) => n.props?.["data-t3-momento-approval-id"] === "qa-pod-exec");
   assert.ok(card);
@@ -3168,7 +3247,7 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
   // 4. Multi-line .mo-composer textarea + Paperclip attach + Microphone dictation + Submit
   const ta = findOne(detailForm, (n) => n.props?.["data-t3-pill-free-text"] === "true");
   assert.equal(ta?.type, "textarea");
-  assert.equal(ta?.props?.placeholder, "Other... (Shift+Enter for new line)");
+  assert.equal(ta?.props?.placeholder, "Add a note or custom answer…");
   const fileInput = findOne(detailForm, (n) => n.props?.["data-t3-pill-file-input"] === "true");
   assert.ok(fileInput, "hidden file input renders for Paperclip button");
   assert.ok(findOne(detailForm, (n) => n.props?.["data-t3-pill-attach"] === "true"), "Paperclip attach button renders");
@@ -3200,7 +3279,7 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
   assert.equal(answeredPayloads[0].body.answers["p-1"].free_text, "Also pin pillow");
   host.cleanup();
 
-  // 5. Single-question auto-detail and pin when 2nd question arrives
+  // 5. Single-question opens list first (universal list-first rule), then stays pinned in detail when 2nd question arrives
   const hostSingle = makeStatefulReact();
   let listRef = [questions[0]];
   const renderSingle = () => {
@@ -3220,13 +3299,17 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
     return t;
   };
   let singleTree = renderSingle();
-  assert.ok(findOne(singleTree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"), "single question opens detail directly");
+  assert.ok(findOne(singleTree, (n) => n.props?.["data-t3-pill-questions-list"] === "true"), "single question opens list first");
+  assert.equal(findOne(singleTree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"), null, "single question must NOT auto-open detail");
+  singleTree = openQuestionRow(singleTree, renderSingle, "q-md-1");
+  assert.ok(findOne(singleTree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"), "clicking single question row opens detail");
+  assert.ok(findOne(singleTree, (n) => n.props?.["data-t3-pill-back-list"] === "true"), "single question detail shows < All (1) back button");
   listRef = [questions[0], questions[1]];
   singleTree = renderSingle();
   assert.equal(
     findOne(singleTree, (n) => n.props?.["data-t3-pill-question-detail"] === "true")?.props?.["data-t3-pill-question-id"],
     "q-md-1",
-    "pinned single question stays open in detail when a 2nd question arrives",
+    "selected question stays open in detail when a 2nd question arrives",
   );
   hostSingle.cleanup();
 });
@@ -3451,7 +3534,7 @@ test("mo-pqkcym Req 10: SSE question.* events immediately update NativeBottomPil
     "question.created",
   );
   tree = renderPill();
-  assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "q-sse-new"), "question.created adds question immediately");
+  assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "q-sse-new"), "question.created adds question immediately");
   const createdEntries = attentionStore.getNeedsInputForChat("hq0:t-1");
   assert.equal(createdEntries.length, 1);
   assert.equal(createdEntries[0].state, "needs_input");
@@ -3464,7 +3547,7 @@ test("mo-pqkcym Req 10: SSE question.* events immediately update NativeBottomPil
     "question.answered",
   );
   tree = renderPill();
-  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "q-sse-new"), null, "question.answered removes question immediately");
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "q-sse-new"), null, "question.answered removes question immediately");
   assert.equal(attentionStore.getNeedsInputForChat("hq0:t-1").length, 0, "question.answered clears sidebar badge immediately");
   assert.ok(refreshCalls >= 2, "SSE lifecycle events also trigger background refresh");
 
@@ -3648,7 +3731,7 @@ test("mo-pqkcym Req 10: cross-frame and legacy-iframe sync immediately updates N
   };
 
   let tree = renderPill();
-  assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "q-xframe-1"));
+  assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "q-xframe-1"));
 
   publishHostQuestionSync({
     kind: "answered",
@@ -3658,7 +3741,7 @@ test("mo-pqkcym Req 10: cross-frame and legacy-iframe sync immediately updates N
     senderId: "other-pill",
   });
   tree = renderPill();
-  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "q-xframe-1"), null, "cross-frame answered immediately removes question");
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "q-xframe-1"), null, "cross-frame answered immediately removes question");
   assert.ok(refreshCount >= 1, "cross-frame answered triggers background refresh");
 
   unsub();
@@ -3844,7 +3927,7 @@ test("mo-pqkcym R1 fixes: hook order stable across hidden<->visible, real Moment
   await new Promise((r) => setTimeout(r, 15));
   const treeOut = renderTree();
   assert.ok(
-    findOne(treeOut, (n) => n.props?.["data-t3-pill-question-id"] === "moq-child-1"),
+    findOne(treeOut, (n) => n.props?.["data-t3-pill-question-row"] === "moq-child-1"),
     "child question matched via array treeThreadKeys from listPinnedFeed",
   );
   treeHost.cleanup();
@@ -3882,7 +3965,7 @@ test("mo-pqkcym R1 fixes: hook order stable across hidden<->visible, real Moment
     voiceHost.flush();
     return out;
   };
-  let vTree = renderVoice();
+  let vTree = openQuestionRow(renderVoice(), renderVoice, "moq-v1");
   const micBtn = findOne(vTree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic"] === "true");
   assert.ok(micBtn, "voice mic button rendered");
   micBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -3958,7 +4041,7 @@ test("NativeBottomPill voice stop works against real createVoiceDockStore and pr
     return out;
   };
 
-  let tree = render();
+  let tree = openQuestionRow(render(), render, "moq-rv1");
   const micStart = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic"] === "true");
   assert.ok(micStart, "mic button rendered");
   assert.equal(micStart.props["aria-pressed"], "false", "starts idle");
@@ -4025,7 +4108,7 @@ test("NativeBottomPill voice stop works against real createVoiceDockStore and pr
     rejectHost.flush();
     return out;
   };
-  let rTree = renderReject();
+  let rTree = openQuestionRow(renderReject(), renderReject, "moq-rv2");
   findOne(rTree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic"] === "true")
     .props.onClick({ preventDefault() {}, stopPropagation() {} });
   rTree = renderReject();
@@ -4269,7 +4352,9 @@ test("NativeBottomPill renders inline prompt image, playable video, and option v
       return out;
     };
 
-    renderPill();
+    const listTree = renderPill();
+    assert.equal(fetchedUrls.length, 0, "list view on input tab must perform zero media fetches");
+    openQuestionRow(listTree, renderPill, "moq-media-1");
     await new Promise((r) => setTimeout(r, 20));
     const tree = renderPill();
 
@@ -4418,7 +4503,9 @@ test("NativeBottomPill skips media fetches while collapsed and renders loading/e
       return out;
     };
 
-    renderExpanded();
+    const expandedListTree = renderExpanded();
+    assert.equal(fetchCount, 0, "input list view triggers zero media fetches before row click");
+    openQuestionRow(expandedListTree, renderExpanded, "moq-ph-1");
     const loadingTree = renderExpanded();
     assert.equal(fetchCount, 2);
     const loadingPh = findNodes(loadingTree, (n) => n.props?.["data-t3-pill-media-state"] === "loading");
@@ -4513,7 +4600,9 @@ test("NativeBottomPill keeps in-flight media fetch alive when a second question 
       return out;
     };
 
-    renderPill([q1]);
+    const listTree = renderPill([q1]);
+    assert.deepEqual(fetched, [], "no media fetch while on input list view");
+    openQuestionRow(listTree, () => renderPill([q1]), "moq-race-1");
     assert.deepEqual(fetched, [img1]);
 
     // Second question arrives while q1's media fetch is still pending.
@@ -4598,11 +4687,13 @@ test("NativeBottomPill skips question media fetches when expanded on a non-input
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(fetchCount, 0);
 
-  // Switching to Input tab starts the fetch; switching back to Active ("own") aborts it.
+  // Switching to Input tab shows list view (zero fetches); clicking the row starts the fetch; switching back to Active ("own") aborts it.
   const inputTabBtn = findOne(ownTree, (n) => n.props?.["data-t3-pill-tab"] === "input");
   assert.ok(inputTabBtn, "input tab button should render");
   inputTabBtn.props.onClick?.();
-  const inputTree = renderPill("own");
+  const inputListTree = renderPill("own");
+  assert.equal(fetchCount, 0, "input list view performs zero media fetches");
+  const inputTree = openQuestionRow(inputListTree, () => renderPill("own"), "moq-hidden-tab-1");
   const activeTabBtn = findOne(inputTree, (n) => n.props?.["data-t3-pill-tab"] === "own");
   assert.ok(activeTabBtn, "active tab button should render");
   assert.equal(fetchCount, 1);
@@ -4700,7 +4791,7 @@ test("NativeBottomPill keys media cache by kind:url across same prompt and quest
       return out;
     };
 
-    renderSame();
+    openQuestionRow(renderSame(), renderSame, "moq-kind-same");
     await new Promise((r) => setTimeout(r, 25));
     const tree1 = renderSame();
 
@@ -4765,7 +4856,7 @@ test("NativeBottomPill keys media cache by kind:url across same prompt and quest
       return out;
     };
 
-    renderSeq();
+    openQuestionRow(renderSeq(), renderSeq, "moq-kind-seq");
     await new Promise((r) => setTimeout(r, 25));
     const treeImg = renderSeq();
     assert.ok(findOne(treeImg, (n) => n.type === "img" && n.props?.className === "ast-qmedia-img"));
@@ -5037,7 +5128,7 @@ test("mo-ftoz84: option preview image, caption, and zoom lightbox work without t
       return out;
     };
 
-    let tree = render();
+    let tree = openQuestionRow(render(), render, "moq-preview-1");
     // Wait for async fetchAttachmentBlob promises to resolve
     await new Promise((r) => setTimeout(r, 10));
     tree = render();
@@ -5176,7 +5267,7 @@ test("mo-ftoz84: lightbox traps Tab/Shift+Tab and Space/Enter, focuses close but
       return out;
     };
 
-    let tree = render();
+    let tree = openQuestionRow(render(), render, "moq-trap-1");
     await new Promise((r) => setTimeout(r, 10));
     tree = render();
 
@@ -5331,8 +5422,10 @@ test("mo-ftoz84: failed image URL is cleared when inactive and retried cleanly w
       return out;
     };
 
-    // Initial load attempts and fails
-    render();
+    // Initial load opens list first (zero fetches), then clicking row attempts and fails
+    const listTree = render();
+    assert.equal(attempts, 0, "list view performs zero attachment fetches");
+    openQuestionRow(listTree, render, "moq-retry-1");
     await new Promise((r) => setTimeout(r, 15));
     let tree = render();
     assert.equal(attempts, 1);
@@ -5343,10 +5436,10 @@ test("mo-ftoz84: failed image URL is cleared when inactive and retried cleanly w
     await new Promise((r) => setTimeout(r, 15));
     render();
 
-    // New question reusing same URL arrives -> retries cleanly and renders image
+    // New question reusing same URL arrives -> open row -> retries cleanly and renders image
     emitQuestions([q2]);
     await new Promise((r) => setTimeout(r, 15));
-    render();
+    openQuestionRow(render(), render, "moq-retry-2");
     await new Promise((r) => setTimeout(r, 15));
     tree = render();
     assert.equal(attempts, 2, "expected failed URL to be retried when reused by a later question");
@@ -5422,7 +5515,7 @@ test("mo-ftoz84: removing or answering a question revokes its blob URL and close
       return out;
     };
 
-    let tree = render();
+    let tree = openQuestionRow(render(), render, "moq-lb-1");
     await new Promise((r) => setTimeout(r, 15));
     tree = render();
 
@@ -5534,7 +5627,7 @@ test("mo-ftoz84: collapsed pill and non-input tab perform zero attachment image 
     assert.equal(fetchedUrls.length, 0, "non-input tab must perform zero attachment image fetches");
     hostActiveTab.cleanup();
 
-    // 3. Expanded pill on input tab fetches only active question's context + active prompt (not step 2)
+    // 3. Expanded pill on input tab stays at zero fetches in list view; clicking the row fetches only context + active prompt (not step 2)
     const hostInput = makeStatefulReact();
     const renderInput = () => {
       hostInput.reset();
@@ -5553,7 +5646,10 @@ test("mo-ftoz84: collapsed pill and non-input tab perform zero attachment image 
       hostInput.flush();
       return out;
     };
-    renderInput();
+    const inputListTree = renderInput();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(fetchedUrls.length, 0, "input tab list view must perform zero attachment image fetches");
+    openQuestionRow(inputListTree, renderInput, "moq-lazy-1");
     await new Promise((r) => setTimeout(r, 15));
     assert.ok(fetchedUrls.includes("/api/v1/projects/o/r/attachments/lazy-ctx"));
     assert.ok(fetchedUrls.includes("/api/v1/projects/o/r/attachments/lazy-p1"));
@@ -5650,7 +5746,7 @@ test("mo-ftoz84 R2: direct question transition retries failed URL and closes sta
       return out;
     };
 
-    render();
+    openQuestionRow(render(), render, "moq-r2-1");
     await new Promise((r) => setTimeout(r, 15));
     let tree = render();
     assert.equal(failAttempts, 1, "first question should attempt failed URL once");
@@ -5662,10 +5758,10 @@ test("mo-ftoz84 R2: direct question transition retries failed URL and closes sta
     tree = render();
     assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-lightbox"] === "true"), "lightbox should open on Q1");
 
-    // Direct transition q1 -> q2 (NO empty queue in between!)
+    // Direct transition q1 -> q2 (NO empty queue in between!) -> open q2 row
     emitQuestions([q2]);
     await new Promise((r) => setTimeout(r, 15));
-    render();
+    openQuestionRow(render(), render, "moq-r2-2");
     await new Promise((r) => setTimeout(r, 15));
     tree = render();
 
@@ -5683,6 +5779,117 @@ test("mo-ftoz84 R2: direct question transition retries failed URL and closes sta
     globalThis.URL.createObjectURL = origCreateObjectURL;
     globalThis.URL.revokeObjectURL = origRevokeObjectURL;
   }
+});
+
+test("mo-ug8ly5: approval list single vs multi-card scroll layout & GPU-composited shell expand/collapse animation", async () => {
+  const cssPath = path.join(__dirname, "..", "src", "native-bottom-pill.css");
+  const cssText = fs.readFileSync(cssPath, "utf8");
+
+  // Single-card approval list pins header & footer while body scrolls cleanly.
+  assert.match(cssText, /\.t3-native-bottom-pill\s+\.ast-qlist\.is-single\s*\{[^}]*overflow-y:\s*hidden;/s);
+  assert.match(cssText, /\.t3-native-bottom-pill\s+\.ast-qlist\.is-single\s+\.ast-qbody\s*\{[^}]*max-height:\s*none;[^}]*overflow-y:\s*auto;/s);
+
+  // Multi-card approval stack uses single outer .ast-qlist scroller and never traps scroll inside .ast-qbody.
+  assert.match(cssText, /\.t3-native-bottom-pill\s+\.ast-qlist:not\(\.is-single\)\s+\.ast-qbody\s*\{[^}]*max-height:\s*none;[^}]*overflow-y:\s*visible;[^}]*overscroll-behavior:\s*auto;/s);
+
+  // GPU-composited expand/collapse transitions (no per-frame height or width transition on .ast-shell).
+  const shellBlock = cssText.match(/\.t3-native-bottom-pill\s+\.ast-shell\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.ok(shellBlock.includes("transform-origin: center bottom"), ".ast-shell must anchor transform to bottom-center");
+  assert.doesNotMatch(shellBlock, /\bwidth\s+0\./, ".ast-shell must not transition width");
+
+  const animBlock = cssText.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-height-anim\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.ok(animBlock.includes("will-change: transform, opacity"), ".ast-shell.is-height-anim must hint GPU compositing");
+  assert.match(animBlock, /transform\s+0\.\d+s/, ".ast-shell.is-height-anim must transition transform");
+  assert.doesNotMatch(animBlock, /\bheight\s+0\./, ".ast-shell.is-height-anim must not transition height");
+
+  const collapseBlock = cssText.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-collapsing\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(collapseBlock, /transform\s+0\.\d+s/, ".ast-shell.is-collapsing must transition transform");
+
+  const collapsePanelBlock = cssText.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-collapsing\s*>\s*\.ast-panel\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(collapsePanelBlock, /animation:\s*none;/, ".ast-shell.is-collapsing > .ast-panel must disable open animation");
+
+  // Render 1 and 2 Momento ADR 0031 approvals -> compact list first, then clicking a row opens .ast-qlist.is-single detail card with < All (N) back button
+  const makeApproval = (id, title) => ({
+    id,
+    title,
+    status: "open",
+    project: "DynacomSolutions/ContractFinder",
+    thread_id: "t-ap-1",
+    approval: {
+      action: "access_grant",
+      grant_scope: "one_shot",
+      title,
+      summary: "Temporary read-only database access to contractfinder for 60 minutes.",
+      controls: [
+        { type: "duration_select", label: "Lease duration", requested_seconds: 3600, min_seconds: 300, max_seconds: 7200 },
+      ],
+    },
+  });
+
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const makeApprovalsHost = (questions) => {
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-approval-scroll-test",
+        context: { chatKey: "hq0:t-ap-1", threadId: "t-ap-1", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "approval",
+        initialQuestions: questions,
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return tree;
+    };
+    return { host, render };
+  };
+
+  // 1 item: opens compact list first (no detail), clicking row opens .ast-qlist.is-single with < All (1)
+  const singleRunner = makeApprovalsHost([makeApproval("q-ap-1", "Read database contractfinder")]);
+  const singleListTree = singleRunner.render();
+  const singleCompactList = findOne(singleListTree, (n) => n.props?.["data-t3-pill-approvals-list"] === "true");
+  assert.ok(singleCompactList, "single approval compact list should render first");
+  assert.match(singleCompactList.props.className, /\bast-list\b/, "1-item approval tab renders compact .ast-list first");
+  assert.equal(findOne(singleListTree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"), null, "1-item approval tab must NOT auto-open detail");
+  const singleDetailTree = openApprovalRow(singleListTree, singleRunner.render, "momento:q-ap-1");
+  const singleDetail = findOne(singleDetailTree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true");
+  assert.ok(singleDetail, "clicking approval row opens detail view");
+  assert.match(singleDetail.props.className, /\bast-qlist\b.*\bis-single\b/, "approval detail renders inside .ast-qlist.is-single");
+  const singleBackBtn = findOne(singleDetailTree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
+  assert.ok(singleBackBtn, "1-item approval detail shows Back-to-list button");
+  assert.match(collectText(singleBackBtn), /All \(1\)/);
+  singleRunner.host.cleanup();
+
+  // 2 items: opens compact list first with 2 rows, clicking a row opens .ast-qlist.is-single with < All (2)
+  const multiRunner = makeApprovalsHost([
+    makeApproval("q-ap-1", "Read database contractfinder"),
+    makeApproval("q-ap-2", "Read database momento"),
+  ]);
+  const multiListTree = multiRunner.render();
+  const multiCompactList = findOne(multiListTree, (n) => n.props?.["data-t3-pill-approvals-list"] === "true");
+  assert.ok(multiCompactList, "multi approval compact list should render");
+  assert.match(multiCompactList.props.className, /\bast-list\b/, "2-item approval tab renders compact .ast-list first");
+  assert.equal(findNodes(multiListTree, (n) => Boolean(n.props?.["data-t3-pill-approval-row"])).length, 2);
+  const multiDetailTree = openApprovalRow(multiListTree, multiRunner.render, "momento:q-ap-2");
+  const multiDetail = findOne(multiDetailTree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true");
+  assert.ok(multiDetail, "clicking 2nd approval row opens detail view");
+  assert.match(multiDetail.props.className, /\bast-qlist\b.*\bis-single\b/, "selected approval renders inside .ast-qlist.is-single");
+  const multiBackBtn = findOne(multiDetailTree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
+  assert.ok(multiBackBtn, "2-item approval detail shows Back-to-list button");
+  assert.match(collectText(multiBackBtn), /All \(2\)/);
+  multiRunner.host.cleanup();
 });
 
 test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize and filter drafts", () => {
@@ -5709,6 +5916,13 @@ test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize
           { id: "opt-y", label: "Y" },
         ],
       },
+      {
+        id: "p3",
+        prompt: "No free text and no options",
+        multi_select: false,
+        allow_free_text: false,
+        options: [],
+      },
     ],
     draft_answers: {
       p1: {
@@ -5718,6 +5932,10 @@ test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize
       },
       p2: {
         selected_option_ids: ["opt-x", "opt-y", "opt-x", "unknown"],
+        free_text: "keep choice note",
+      },
+      p3: {
+        selected_option_ids: [],
         free_text: "should be ignored",
       },
     },
@@ -5726,7 +5944,8 @@ test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize
   const hydrated = hydrateDraftsFromQuestion(question);
   assert.deepEqual(hydrated, {
     p1: { selectedOptionIds: ["opt-a"], freeText: "hello world" },
-    p2: { selectedOptionIds: ["opt-x", "opt-y"], freeText: "" },
+    p2: { selectedOptionIds: ["opt-x", "opt-y"], freeText: "keep choice note" },
+    p3: { selectedOptionIds: [], freeText: "" },
   });
 
   assert.deepEqual(buildPromptDraftPayload(question.prompts[0], hydrated.p1), {
@@ -5734,10 +5953,12 @@ test("mo-5kqpo9: buildPromptDraftPayload and hydrateDraftsFromQuestion normalize
     selected_labels: ["Alpha"],
     free_text: "hello world",
   });
-  assert.deepEqual(buildPromptDraftPayload(question.prompts[1], { selectedOptionIds: ["opt-y"], freeText: "ignored" }), {
+  assert.deepEqual(buildPromptDraftPayload(question.prompts[1], { selectedOptionIds: ["opt-y"], freeText: "keep choice note" }), {
     selected_option_ids: ["opt-y"],
     selected_labels: ["Y"],
+    free_text: "keep choice note",
   });
+  assert.equal(buildPromptDraftPayload(question.prompts[2], { selectedOptionIds: [], freeText: "ignored" }), null);
   assert.equal(buildPromptDraftPayload(question.prompts[0], { selectedOptionIds: [], freeText: "   " }), null);
 });
 
@@ -5886,7 +6107,7 @@ test("mo-5kqpo9: NativeBottomPill hydrates Q1 draft on reload, persists option c
   render();
   await new Promise((r) => setTimeout(r, 15));
   assert.ok(listCalls >= 1, "initial refresh loads questions from server");
-  let tree = render();
+  let tree = openQuestionRow(render(), render, "moq-multi-draft");
 
   // Q1 should be hydrated from server draft_answers.
   const q1OptA = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a");
@@ -6074,7 +6295,7 @@ test("NativeBottomPill: serialized draft queue, stale refresh guard, failed subm
 
   render();
   await new Promise((r) => setTimeout(r, 15));
-  let tree = render();
+  let tree = openQuestionRow(render(), render, "moq-r1-races");
 
   // 1 & 2. Rapid multi-select toggles (B then C) while a stale refresh is in flight.
   holdListOnce = true;
@@ -6191,7 +6412,7 @@ test("NativeBottomPill: bounded draft retries (no tight loop on permanent/repeat
   };
   render1();
   await new Promise((r) => setTimeout(r, 15));
-  let tree1 = render1();
+  let tree1 = openQuestionRow(render1(), render1, "moq-r2-retry-cap");
   findOne(tree1, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
     .props.onClick({ preventDefault() {}, stopPropagation() {} });
   await new Promise((r) => setTimeout(r, 650));
@@ -6230,7 +6451,7 @@ test("NativeBottomPill: bounded draft retries (no tight loop on permanent/repeat
   };
   render2();
   await new Promise((r) => setTimeout(r, 15));
-  let tree2 = render2();
+  let tree2 = openQuestionRow(render2(), render2, "moq-r2-retry-cap");
   findOne(tree2, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
     .props.onClick({ preventDefault() {}, stopPropagation() {} });
   await new Promise((r) => setTimeout(r, 100));
@@ -6277,7 +6498,7 @@ test("NativeBottomPill: bounded draft retries (no tight loop on permanent/repeat
     };
     render3();
     await new Promise((r) => setTimeout(r, 15));
-    let tree3 = render3();
+    let tree3 = openQuestionRow(render3(), render3, "moq-r2-retry-cap");
     // First click starts slow in-flight save.
     findOne(tree3, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
       .props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -6384,7 +6605,7 @@ test("NativeBottomPill: R3 review fixes — abort on unload, newer edit survives
       const { host, render } = mountPill(client, "native-pill-r3-abort");
       render();
       await new Promise((r) => setTimeout(r, 15));
-      let tree = render();
+      let tree = openQuestionRow(render(), render, "moq-r3-fixes");
       findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
         .props.onClick({ preventDefault() {}, stopPropagation() {} });
       tree = render();
@@ -6423,7 +6644,7 @@ test("NativeBottomPill: R3 review fixes — abort on unload, newer edit survives
     const { host, render } = mountPill(client, "native-pill-r3-422");
     render();
     await new Promise((r) => setTimeout(r, 15));
-    let tree = render();
+    let tree = openQuestionRow(render(), render, "moq-r3-fixes");
     findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
       .props.onClick({ preventDefault() {}, stopPropagation() {} });
     tree = render();
@@ -6457,7 +6678,7 @@ test("NativeBottomPill: R3 review fixes — abort on unload, newer edit survives
     const { host, render } = mountPill(client, "native-pill-r3-auth-no-retry");
     render();
     await new Promise((r) => setTimeout(r, 15));
-    let tree = render();
+    let tree = openQuestionRow(render(), render, "moq-r3-fixes");
     findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
       .props.onClick({ preventDefault() {}, stopPropagation() {} });
     await new Promise((r) => setTimeout(r, 650));
@@ -6503,7 +6724,7 @@ test("NativeBottomPill: R3 review fixes — abort on unload, newer edit survives
       const { host, render } = mountPill(client, "native-pill-r3-visibility");
       render();
       await new Promise((r) => setTimeout(r, 15));
-      let tree = render();
+      let tree = openQuestionRow(render(), render, "moq-r3-fixes");
       // Start in-flight save on q1.
       findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
         .props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -6558,7 +6779,7 @@ test("NativeBottomPill: R3 review fixes — abort on unload, newer edit survives
     const { host, render } = mountPill(client, "native-pill-r3-409");
     render();
     await new Promise((r) => setTimeout(r, 15));
-    let tree = render();
+    let tree = openQuestionRow(render(), render, "moq-r3-fixes");
     findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
       .props.onClick({ preventDefault() {}, stopPropagation() {} });
     tree = render();
@@ -6646,7 +6867,7 @@ test("NativeBottomPill R4: auth_backoff recovery drains unsaved edits, hidden ke
     const { host, render } = mountPill(client, "native-pill-r4-auth-recover");
     render();
     await new Promise((r) => setTimeout(r, 15));
-    let tree = render();
+    let tree = openQuestionRow(render(), render, "moq-r4-test");
     findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
       .props.onClick({ preventDefault() {}, stopPropagation() {} });
     await new Promise((r) => setTimeout(r, 20));
@@ -6688,7 +6909,7 @@ test("NativeBottomPill R4: auth_backoff recovery drains unsaved edits, hidden ke
       const { host, render } = mountPill(client, "native-pill-r4-hidden-dirty");
       render();
       await new Promise((r) => setTimeout(r, 15));
-      let tree = render();
+      let tree = openQuestionRow(render(), render, "moq-r4-test");
       const ta = findOne(tree, (n) => n.type === "textarea");
       ta.props.onChange({ target: { value: "local hidden draft" } });
       globalThis.document.visibilityState = "hidden";
@@ -6732,7 +6953,7 @@ test("NativeBottomPill R4: auth_backoff recovery drains unsaved edits, hidden ke
     const { host, render } = mountPill(client, "native-pill-r4-clear-400");
     render();
     await new Promise((r) => setTimeout(r, 15));
-    let tree = render();
+    let tree = openQuestionRow(render(), render, "moq-r4-test");
     findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
       .props.onClick({ preventDefault() {}, stopPropagation() {} });
     tree = render();
@@ -6843,7 +7064,7 @@ test("NativeBottomPill & MomentoApiClient: sends stable client_id and strictly m
     };
     render();
     await new Promise((r) => setTimeout(r, 15));
-    let tree = render();
+    let tree = openQuestionRow(render(), render, "moq-seq-pill");
     findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
       .props.onClick({ preventDefault() {}, stopPropagation() {} });
     tree = render();
@@ -6931,7 +7152,7 @@ test("NativeBottomPill R5: multi-prompt pagehide keeps in-flight Q1, UTF-8 byte 
       };
       render();
       await new Promise((r) => setTimeout(r, 15));
-      let tree = render();
+      let tree = openQuestionRow(render(), render, "moq-r5-multi");
       // Select Q1 option -> starts in-flight PUT for q1.
       findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
         .props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -6999,7 +7220,7 @@ test("NativeBottomPill R5: multi-prompt pagehide keeps in-flight Q1, UTF-8 byte 
       };
       render();
       await new Promise((r) => setTimeout(r, 15));
-      let tree = render();
+      let tree = openQuestionRow(render(), render, "moq-r5-multi");
       // 11,500 "é" (2-byte UTF-8) or 11,500 "€" (3-byte UTF-8 = 34,500 bytes, only 11,500 UTF-16 code units!)
       const unicodeOver32k = "€".repeat(11500);
       assert.ok(unicodeOver32k.length < 32768, "UTF-16 length is under 32 KiB");
@@ -7059,7 +7280,7 @@ test("NativeBottomPill R5: multi-prompt pagehide keeps in-flight Q1, UTF-8 byte 
     };
     render();
     await new Promise((r) => setTimeout(r, 15));
-    let tree = render();
+    let tree = openQuestionRow(render(), render, "moq-r5-multi");
     // Start an in-flight draft save first.
     findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
       .props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -7117,7 +7338,7 @@ test("NativeBottomPill R5: multi-prompt pagehide keeps in-flight Q1, UTF-8 byte 
     };
     render();
     await new Promise((r) => setTimeout(r, 15));
-    let tree = render();
+    let tree = openQuestionRow(render(), render, "moq-r5-multi");
     // Queue two draft edits so the first is in flight and the second is queued.
     findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-option-id"] === "q1-a")
       .props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -7143,4 +7364,1166 @@ test("NativeBottomPill R5: multi-prompt pagehide keeps in-flight Q1, UTF-8 byte 
     assert.match(collectText(errNode), /Dismiss failed permanently/, "action error preserved through delayed draft 400 and subsequent draft success");
     host.cleanup();
   }
+});
+
+test("mo-tda0su: expanded native bottom pill opens out of document flow as an upward overlay with reserved collapsed height and no vertical clipping", () => {
+  const pillCss = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
+  const slotCss = fs.readFileSync(path.join(__dirname, "../src/composer-widget-slot.css"), "utf8");
+
+  // 1. .t3-native-bottom-pill reserves only the collapsed pill footprint and never clips vertically.
+  const rootMatch = pillCss.match(/\.t3-native-bottom-pill\s*\{([^}]*)\}/);
+  assert.ok(rootMatch, ".t3-native-bottom-pill rule must exist");
+  const rootBody = rootMatch[1];
+  assert.match(rootBody, /--t3-np-collapsed-h:\s*38px/);
+  assert.match(rootBody, /--t3-np-pad-top:\s*6px/);
+  assert.match(rootBody, /--t3-np-pad-bottom:\s*8px/);
+  assert.match(rootBody, /min-height:\s*calc\(var\(--t3-np-collapsed-h\)\s*\+\s*var\(--t3-np-pad-top\)\s*\+\s*var\(--t3-np-pad-bottom\)\)/);
+  assert.match(rootBody, /overflow-x:\s*clip/);
+  assert.match(rootBody, /overflow-y:\s*visible/);
+
+  // 2. Expanded / animating .ast-shell opens out of document flow anchored to bottom of pill footprint.
+  const openShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell:not\(\.is-closed\)\s*\{([^}]*)\}/);
+  assert.ok(openShellMatch, ".ast-shell:not(.is-closed) overlay rule must exist");
+  const openShellBody = openShellMatch[1];
+  assert.match(openShellBody, /position:\s*absolute/);
+  assert.match(openShellBody, /bottom:\s*var\(--t3-np-pad-bottom\)/);
+  assert.match(openShellBody, /z-index:\s*30/);
+  assert.match(openShellBody, /left:\s*0/);
+  assert.match(openShellBody, /right:\s*0/);
+  assert.match(openShellBody, /margin-inline:\s*auto/);
+  assert.match(openShellBody, /max-height:\s*min\(72vh,\s*calc\(100dvh\s*-\s*180px\)\)/);
+  assert.doesNotMatch(openShellBody, /max-height:\s*100%/);
+
+  // 3. Animating shell keeps viewport-bounded max-height instead of collapsing to 100% of reserved slot.
+  const animShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-height-anim\s*\{([^}]*)\}/);
+  assert.ok(animShellMatch, ".ast-shell.is-height-anim rule must exist");
+  assert.match(animShellMatch[1], /max-height:\s*min\(72vh,\s*calc\(100dvh\s*-\s*180px\)\)/);
+  assert.doesNotMatch(animShellMatch[1], /max-height:\s*100%/);
+
+  // 4. Collapsed .ast-shell stays in normal flow so stale banners still fit cleanly.
+  const closedShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-closed\s*\{([^}]*)\}/);
+  assert.ok(closedShellMatch, ".ast-shell.is-closed rule must exist");
+  assert.match(closedShellMatch[1], /position:\s*relative/);
+
+  // 5. Lightbox remains above the expanded overlay.
+  const lightboxMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.mo-preview-lightbox\s*\{([^}]*)\}/);
+  assert.ok(lightboxMatch, ".mo-preview-lightbox rule must exist");
+  assert.match(lightboxMatch[1], /position:\s*fixed/);
+  assert.match(lightboxMatch[1], /z-index:\s*9999/);
+
+  // 6. Ancestors do not clip vertically.
+  const stackMatch = slotCss.match(/\[data-chat-composer-stack="true"\]\s*\{([^}]*)\}/);
+  assert.ok(stackMatch, "[data-chat-composer-stack=\"true\"] rule must exist");
+  assert.match(stackMatch[1], /overflow-y:\s*visible/);
+
+  const slotMatch = slotCss.match(/\.t3-composer-widget-slot\s*\{([^}]*)\}/);
+  assert.ok(slotMatch, ".t3-composer-widget-slot rule must exist");
+  assert.match(slotMatch[1], /overflow-x:\s*clip/);
+  assert.match(slotMatch[1], /overflow-y:\s*visible/);
+
+  const widgetsMatch = slotCss.match(/\.t3-composer-pill-widgets\s*\{([^}]*)\}/);
+  assert.ok(widgetsMatch, ".t3-composer-pill-widgets rule must exist");
+  assert.match(widgetsMatch[1], /overflow-x:\s*clip/);
+  assert.match(widgetsMatch[1], /overflow-y:\s*visible/);
+
+  // 7. Mobile (<=400px) updates padding variables consistently so overlay bottom stays locked.
+  assert.match(pillCss, /@media\s*\(max-width:\s*400px\)\s*\{[\s\S]*?--t3-np-pad-top:\s*4px;[\s\S]*?--t3-np-pad-x:\s*4px;[\s\S]*?--t3-np-pad-bottom:\s*6px;/);
+});
+
+test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input, own, waiting) for 1 item and 2+ items, Back-to-list, and tab-switch reset", () => {
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const makeQuestion = (id, title) => ({
+    id,
+    title,
+    status: "open",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:t-lf",
+    prompts: [{ id: `p-${id}`, prompt: `Prompt for ${id}?`, options: [{ id: "yes", label: "Yes" }], allow_free_text: true }],
+  });
+
+  const makeMomentoApproval = (id, title) => ({
+    id,
+    title,
+    status: "open",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:t-lf",
+    approval: {
+      action: "ssh_lease",
+      title,
+      summary: `Summary for ${id}`,
+      grant_scope: "one_shot",
+      controls: [{ type: "duration_select", requested_secs: 900 }],
+    },
+  });
+
+  const makeHostApproval = (requestId, detail) => serialiseHostApproval(
+    { requestId, requestKind: "command", detail, responseCapability: "live" },
+    { chatKey: "hq0:t-lf", environmentId: "hq0", threadId: "t-lf", canOperate: true },
+  );
+
+  const makeIssue = (id, status, title) => ({
+    id,
+    title,
+    status,
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: "hq0:t-lf",
+    lease: status === "blocked_on_owner" ? { principal: "worker-hq0", lease_id: `l-${id}` } : undefined,
+  });
+
+  const runScenario = ({ label, questions, hostApprovals, issues, expectedApprovalCount, expectedQuestionCount }) => {
+    const host = makeStatefulReact();
+    const hostApprovalsStore = createHostApprovalsStore();
+    if (hostApprovals.length > 0) {
+      hostApprovalsStore.publishThreadApprovals(
+        "hq0:t-lf",
+        hostApprovals,
+        async () => ({ _tag: "Success" }),
+        `owner-${label}`,
+      );
+    }
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        hostApprovalsStore,
+        widgetId: `native-pill-list-first-${label}`,
+        context: { chatKey: "hq0:t-lf", threadId: "t-lf", environmentId: "hq0", projectKey: "ThomasMcFarlane/t3-infinity", scope: "thread" },
+        initialExpanded: false,
+        initialQuestions: questions,
+        initialIssues: issues,
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    assert.equal(tree.props["data-expanded"], "false", `${label}: starts collapsed`);
+
+    // 1. Click Approvals tab -> ALWAYS renders list view first, NEVER detail
+    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "approval").props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-approvals-list"] === "true"), `${label}: approval tab opens list view`);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"), null, `${label}: approval tab NEVER auto-opens detail`);
+    const apRows = findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-approval-row"]));
+    assert.equal(apRows.length, expectedApprovalCount, `${label}: approval list renders ${expectedApprovalCount} row(s)`);
+
+    // Click first approval row -> opens detail with < All (N) Back-to-list button (even when N === 1)
+    apRows[0].props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"), `${label}: clicking approval row opens detail`);
+    const apBackBtn = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
+    assert.ok(apBackBtn, `${label}: approval detail shows Back-to-list button`);
+    assert.match(collectText(apBackBtn), new RegExp(`All \\(${expectedApprovalCount}\\)`));
+
+    // Clicking Back-to-list returns to approval list view
+    apBackBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"), null, `${label}: approval Back-to-list closes detail`);
+    assert.equal(findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-approval-row"])).length, expectedApprovalCount);
+
+    // Re-open approval detail, then switch to Questions tab -> resets approval detail and opens Questions list view first
+    findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-approval-row"]))[0].props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"));
+
+    // 2. Click Questions tab -> ALWAYS renders list view first, NEVER detail
+    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input").props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-questions-list"] === "true"), `${label}: input tab opens list view`);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"), null, `${label}: input tab NEVER auto-opens detail`);
+    const qRows = findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-question-row"]));
+    assert.equal(qRows.length, expectedQuestionCount, `${label}: input list renders ${expectedQuestionCount} row(s)`);
+
+    // Click first question row -> opens detail with < All (N) Back-to-list button (even when N === 1)
+    qRows[0].props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"), `${label}: clicking question row opens detail`);
+    const qBackBtn = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
+    assert.ok(qBackBtn, `${label}: question detail shows Back-to-list button`);
+    assert.match(collectText(qBackBtn), new RegExp(`All \\(${expectedQuestionCount}\\)`));
+
+    // Clicking Back-to-list returns to question list view
+    qBackBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"), null, `${label}: question Back-to-list closes detail`);
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-questions-list"] === "true"));
+
+    // Re-open question detail, then collapse via toggle and reopen input -> resets back to list view
+    findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-question-row"]))[0].props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"));
+    findOne(tree, (n) => n.props?.["data-t3-pill-toggle"] === "true").props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(tree.props["data-expanded"], "false", `${label}: collapsed via chevron`);
+    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input").props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"), null, `${label}: reopening input after collapse resets to list view`);
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-questions-list"] === "true"));
+
+    // Also verify switching back to Approvals after tab switch starts on list view (not previous detail)
+    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "approval").props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"), null, `${label}: switching back to approval resets to list view`);
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-approvals-list"] === "true"));
+
+    // Re-open approval detail, collapse via clicking active approval tab, reopen -> resets back to list view
+    findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-approval-row"]))[0].props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"));
+    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "approval").props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(tree.props["data-expanded"], "false", `${label}: collapsed via active approval tab`);
+    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "approval").props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"), null, `${label}: reopening approval after collapse resets to list view`);
+
+    // 3. Click Active ("own") tab -> renders list view directly, never detail
+    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "own").props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"), null);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"), null);
+    assert.ok(findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-issue-id"])).length >= 1, `${label}: own tab renders issue list rows`);
+
+    // 4. Click Waiting ("waiting") tab -> renders list view directly, never detail
+    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "waiting").props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"), null);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"), null);
+    assert.ok(findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-issue-id"])).length >= 1, `${label}: waiting tab renders issue list rows`);
+
+    host.cleanup();
+  };
+
+  // Scenario A: 1 item per tab (host approval)
+  runScenario({
+    label: "1-item-host",
+    questions: [makeQuestion("q-single-1", "Single question")],
+    hostApprovals: [makeHostApproval("req-single-1", "npm test")],
+    issues: [
+      makeIssue("mo-own-1", "in_progress", "Active task 1"),
+      makeIssue("mo-wait-1", "blocked_on_owner", "Waiting task 1"),
+    ],
+    expectedApprovalCount: 1,
+    expectedQuestionCount: 1,
+  });
+
+  // Scenario B: 1 item per tab (Momento approval)
+  runScenario({
+    label: "1-item-momento",
+    questions: [
+      makeQuestion("q-single-m1", "Single question M"),
+      makeMomentoApproval("qa-single-m1", "Single SSH lease"),
+    ],
+    hostApprovals: [],
+    issues: [
+      makeIssue("mo-own-m1", "in_progress", "Active task M1"),
+      makeIssue("mo-wait-m1", "blocked_on_owner", "Waiting task M1"),
+    ],
+    expectedApprovalCount: 1,
+    expectedQuestionCount: 1,
+  });
+
+  // Scenario C: 2+ items per tab (mixed host + Momento approvals)
+  runScenario({
+    label: "multi-item-mixed",
+    questions: [
+      makeQuestion("q-multi-1", "Question 1"),
+      makeQuestion("q-multi-2", "Question 2"),
+      makeMomentoApproval("qa-multi-1", "SSH lease 1"),
+    ],
+    hostApprovals: [makeHostApproval("req-multi-1", "git status")],
+    issues: [
+      makeIssue("mo-own-1", "in_progress", "Active task 1"),
+      makeIssue("mo-own-2", "in_progress", "Active task 2"),
+      makeIssue("mo-wait-1", "blocked_on_owner", "Waiting task 1"),
+      makeIssue("mo-wait-2", "blocked_on_owner", "Waiting task 2"),
+    ],
+    expectedApprovalCount: 2,
+    expectedQuestionCount: 2,
+  });
+});
+
+test("mo-ug8ly5: filters expired approvals (expires_at <= now or status === 'expired') out of Approvals counter and list", () => {
+  const now = Date.now();
+  const pastIso = new Date(now - 60_000).toISOString();
+  const futureIso = new Date(now + 600_000).toISOString();
+
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+    async answerQuestion() { return { ok: true }; },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  const questions = [
+    {
+      id: "qa-live-exp-test",
+      title: "Live DB lease",
+      status: "open",
+      project: "DynacomSolutions/ContractFinder",
+      thread_id: "t-exp-1",
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Live DB lease",
+        expires_at: futureIso,
+      },
+    },
+    {
+      id: "qa-past-exp-test",
+      title: "Expired by timestamp",
+      status: "open",
+      project: "DynacomSolutions/ContractFinder",
+      thread_id: "t-exp-1",
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Expired by timestamp",
+        expires_at: pastIso,
+      },
+    },
+    {
+      id: "qa-status-exp-test",
+      title: "Expired by status",
+      status: "expired",
+      project: "DynacomSolutions/ContractFinder",
+      thread_id: "t-exp-1",
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Expired by status",
+        expires_at: futureIso,
+      },
+    },
+  ];
+
+  // Mixed: 1 live + 2 expired -> counter shows 1, only live row renders
+  const host1 = makeStatefulReact();
+  host1.reset();
+  const mixedTree = NativeBottomPill({
+    React: host1.React,
+    jsx,
+    momentoOrigin: "https://momento.example.test",
+    apiClient: fakeClient,
+    widgetId: "native-pill-expired-filter-mixed",
+    context: { chatKey: "hq0:t-exp-1", threadId: "t-exp-1", environmentId: "hq0", scope: "inbox" },
+    initialExpanded: true,
+    initialTab: "approval",
+    initialQuestions: questions,
+    disableLiveUpdates: true,
+  });
+  host1.flush();
+  host1.cleanup();
+
+  const apTab = findOne(mixedTree, (n) => n.props?.["data-t3-pill-tab"] === "approval");
+  assert.ok(apTab, "Approvals tab should render when 1 live approval exists");
+  assert.equal(collectText(apTab).trim(), "1", "Approvals counter must only count non-expired approvals");
+  const rows = findNodes(mixedTree, (n) => typeof n.props?.["data-t3-pill-approval-row"] === "string");
+  assert.equal(rows.length, 1, "only non-expired approval row must render");
+  assert.equal(rows[0].props["data-t3-pill-approval-row"], "momento:qa-live-exp-test");
+
+  // Only expired approvals -> pill hides completely (returns null)
+  const host2 = makeStatefulReact();
+  host2.reset();
+  const expiredOnlyTree = NativeBottomPill({
+    React: host2.React,
+    jsx,
+    momentoOrigin: "https://momento.example.test",
+    apiClient: fakeClient,
+    widgetId: "native-pill-expired-filter-only",
+    context: { chatKey: "hq0:t-exp-1", threadId: "t-exp-1", environmentId: "hq0", scope: "inbox" },
+    initialExpanded: true,
+    initialTab: "approval",
+    initialQuestions: questions.slice(1),
+    disableLiveUpdates: true,
+  });
+  host2.flush();
+  host2.cleanup();
+  assert.equal(expiredOnlyTree, null, "pill must hide when all approvals are expired and no other items exist");
+
+  // Finding 2 (R2): After idle period with only a regular question (no live tick),
+  // a refresh delivering an approval that expired after mount must be filtered immediately.
+  const origDateNow = Date.now;
+  let fakeNow = now;
+  Date.now = () => fakeNow;
+  try {
+    let refreshQuestions = [
+      { id: "q-idle-1", title: "Regular question", status: "open", project: "ThomasMcFarlane/t3-infinity", thread_id: "t-exp-idle", prompts: [{ id: "p1", prompt: "Choose", options: [{ id: "a", label: "A" }] }] },
+    ];
+    let liveCb = null;
+    const idleClient = {
+      async listQuestions() { return refreshQuestions; },
+      async listIssues() { return []; },
+      startLiveUpdates(cb) { liveCb = cb; return () => {}; },
+    };
+    const host3 = makeStatefulReact();
+    const renderIdle = () => {
+      host3.reset();
+      const t = NativeBottomPill({
+        React: host3.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: idleClient,
+        widgetId: "native-pill-expired-after-idle",
+        context: { chatKey: "hq0:t-exp-idle", threadId: "t-exp-idle", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: false,
+        initialQuestions: refreshQuestions,
+        disableLiveUpdates: true,
+      });
+      host3.flush();
+      return t;
+    };
+    renderIdle();
+    // Advance wall clock 1200ms while idle; arrival has approval expired 500ms ago (still > mount time!)
+    fakeNow = now + 1200;
+    refreshQuestions = [
+      ...refreshQuestions,
+      {
+        id: "qa-expired-after-mount",
+        title: "Stale arrival",
+        status: "open",
+        project: "ThomasMcFarlane/t3-infinity",
+        thread_id: "t-exp-idle",
+        approval: {
+          action: "access_grant",
+          grant_scope: "one_shot",
+          title: "Stale arrival",
+          expires_at: new Date(now + 700).toISOString(),
+        },
+      },
+    ];
+    // Re-render with updated initialQuestions won't change state, so simulate via hostApprovalsStore with expiry metadata (Finding 3)
+    const expHostStore = createHostApprovalsStore();
+    expHostStore.publishThreadApprovals(
+      "hq0:t-exp-idle",
+      [
+        serialiseHostApproval(
+          {
+            requestId: "req-host-expired",
+            requestKind: "command",
+            title: "Expired host cmd",
+            command: "echo hi",
+            expiresAt: new Date(now + 700).toISOString(),
+          },
+          { chatKey: "hq0:t-exp-idle", threadId: "t-exp-idle", environmentId: "hq0", canOperate: true },
+        ),
+      ],
+      async () => ({ _tag: "Success" }),
+      "owner-exp",
+    );
+    const host4 = makeStatefulReact();
+    host4.reset();
+    const idleHostTree = NativeBottomPill({
+      React: host4.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: idleClient,
+      hostApprovalsStore: expHostStore,
+      widgetId: "native-pill-expired-host-check",
+      context: { chatKey: "hq0:t-exp-idle", threadId: "t-exp-idle", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "approval",
+      initialQuestions: refreshQuestions,
+      disableLiveUpdates: true,
+    });
+    host4.flush();
+    host4.cleanup();
+    host3.cleanup();
+    assert.equal(
+      findOne(idleHostTree, (n) => n.props?.["data-t3-pill-tab"] === "approval"),
+      null,
+      "both Momento and host approvals expired after mount must be filtered immediately without waiting for a tick",
+    );
+  } finally {
+    Date.now = origDateNow;
+  }
+
+  // Finding 4 (R2): .ast-row-meta truncates cleanly with max-width and ellipsis to prevent row overflow
+  const cssText = fs.readFileSync(path.join(__dirname, "..", "src", "native-bottom-pill.css"), "utf8");
+  assert.match(
+    cssText,
+    /\.t3-native-bottom-pill\s+\.ast-row-meta\s*\{[^}]*max-width:\s*45%;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/s,
+    ".ast-row-meta must clamp width and ellipsis-truncate long action labels",
+  );
+});
+
+test("mo-ug8ly5 R3: exact-boundary expiry timeout evicts approval at expires_at and countdowns use fresh clock", () => {
+  const origDateNow = Date.now;
+  const origWindow = globalThis.window;
+  let now = Date.parse("2026-12-27T09:00:00.000Z");
+  const scheduledTimeouts = [];
+  let nextTimerId = 1;
+  Date.now = () => now;
+  globalThis.window = {
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      scheduledTimeouts.push({ id, fn, delay, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const entry = scheduledTimeouts.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+    setInterval() {
+      return 9999;
+    },
+    clearInterval() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    const host = makeStatefulReact();
+    const fakeClient = {
+      loadPinnedFeedData: async () => ({ questions: [], issues: [], project: null }),
+      startLiveUpdates: () => () => {},
+      subscribeEvents: () => () => {},
+    };
+    const expiresAt = new Date(now + 240).toISOString();
+    const qExpiring = {
+      id: "moq-r3-boundary",
+      title: "Boundary approval",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-r3-bound",
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Boundary approval",
+        expires_at: expiresAt,
+      },
+    };
+
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-r3-boundary",
+        context: { chatKey: "hq0:t-r3-bound", threadId: "t-r3-bound", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "approval",
+        initialQuestions: [qExpiring],
+        disableLiveUpdates: false,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    assert.ok(
+      findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r3-boundary"),
+      "approval should be visible before expires_at",
+    );
+
+    // Must schedule an exact-boundary timeout (~240ms), not wait 1000ms for setInterval
+    const boundaryTimer = scheduledTimeouts.find((t) => !t.cleared && t.delay === 240);
+    assert.ok(boundaryTimer, "must schedule exact-boundary setTimeout for nextApprovalExpiryMs");
+
+    // Advance clock to expires_at and fire the boundary timeout
+    now += 240;
+    boundaryTimer.fn();
+    tree = render();
+    assert.equal(
+      findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r3-boundary"),
+      null,
+      "approval must be evicted immediately when exact-boundary timeout fires at expires_at",
+    );
+
+    // Verify countdown text uses fresh effectiveNowMs even if nowMs state was stale
+    const host2 = makeStatefulReact();
+    let now2 = Date.parse("2026-12-27T09:10:00.000Z");
+    Date.now = () => now2;
+    const render2 = (questions) => {
+      host2.reset();
+      const out = NativeBottomPill({
+        React: host2.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-r3-fresh-clock",
+        context: { chatKey: "hq0:t-r3-clock", threadId: "t-r3-clock", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "approval",
+        initialQuestions: questions,
+        disableLiveUpdates: true,
+      });
+      host2.flush();
+      return out;
+    };
+    const qClock = {
+      id: "moq-r3-clock",
+      title: "Fresh clock approval",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-r3-clock",
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Fresh clock approval",
+        expires_at: new Date(now2 + 7000).toISOString(),
+      },
+    };
+    const initialTree2 = render2([qClock]); // mounts with nowMs = 09:10:00 (7s remaining)
+    const row2 = findOne(initialTree2, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r3-clock");
+    assert.ok(row2, "approval row should render in list-first view");
+    row2.props.onClick({ stopPropagation() {}, preventDefault() {} });
+    now2 += 5500; // 1.5s remaining, without setInterval firing
+    const tree2 = render2([qClock]);
+    const text = collectText(tree2);
+    assert.match(text, /Expires in 2s/, `expected fresh countdown (Expires in 2s), got: ${text}`);
+    assert.doesNotMatch(text, /7s/, `countdown must not show stale 7s: ${text}`);
+
+    host2.cleanup();
+    host.cleanup();
+  } finally {
+    Date.now = origDateNow;
+    globalThis.window = origWindow;
+  }
+});
+
+test("NativeBottomPill: numeric expires_at, top-level expiry, and clamped 32-bit timer re-arm (R4)", () => {
+  const origDateNow = Date.now;
+  const origWindow = globalThis.window;
+  let now = Date.parse("2026-12-27T10:00:00.000Z");
+  Date.now = () => now;
+  const scheduledTimeouts = [];
+  let nextTimerId = 1;
+  globalThis.window = {
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      scheduledTimeouts.push({ id, fn, delay, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const entry = scheduledTimeouts.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+    setInterval() {
+      return 9999;
+    },
+    clearInterval() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    const fakeClient = {
+      loadPinnedFeedData: async () => ({ questions: [], issues: [], project: null }),
+      startLiveUpdates: () => () => {},
+      subscribeEvents: () => () => {},
+    };
+
+    // 1. Numeric expires_at on Momento approval + top-level q.expiry
+    const host = makeStatefulReact();
+    const qNumeric = {
+      id: "moq-r4-numeric",
+      title: "Numeric approval",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-r4-num",
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Numeric approval",
+        expires_at: now + 310,
+      },
+    };
+    const qTopExpiry = {
+      id: "moq-r4-top-expiry",
+      title: "Top-level expiry approval",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-r4-top",
+      expiry: new Date(now + 620).toISOString(),
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Top-level expiry approval",
+      },
+    };
+    const render = (questions) => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-r4-expiry",
+        context: { chatKey: "hq0:t-r4", threadId: "t-r4", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "approval",
+        initialQuestions: questions,
+        disableLiveUpdates: false,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render([qNumeric, qTopExpiry]);
+    const numericTimer = scheduledTimeouts.find((t) => !t.cleared && t.delay === 310);
+    assert.ok(numericTimer, "numeric expires_at must schedule exact-boundary setTimeout (310ms)");
+
+    // Open qTopExpiry detail and verify countdown is shown (not "No expiry")
+    const topRow = findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r4-top-expiry");
+    assert.ok(topRow, "top-level expiry approval must be visible in list");
+    topRow.props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render([qNumeric, qTopExpiry]);
+    const topDetailText = collectText(tree);
+    assert.match(topDetailText, /Expires in 1s/, `top-level expiry must render countdown, got: ${topDetailText}`);
+    assert.doesNotMatch(topDetailText, /No expiry/, `top-level expiry must not render No expiry: ${topDetailText}`);
+
+    // Advance to 310ms -> numeric approval evicts and next timer is armed for top-level expiry (310ms remaining)
+    now += 310;
+    numericTimer.fn();
+    tree = render([qNumeric, qTopExpiry]);
+    assert.equal(
+      findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r4-numeric"),
+      null,
+      "numeric expires_at approval must evict at boundary",
+    );
+    const topExpiryTimer = scheduledTimeouts.find((t) => !t.cleared && t.id > numericTimer.id && t.delay === 310);
+    assert.ok(topExpiryTimer, "top-level item.expiry must schedule exact-boundary setTimeout for remaining 310ms");
+
+    now += 310;
+    topExpiryTimer.fn();
+    tree = render([qNumeric, qTopExpiry]);
+    assert.equal(
+      findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r4-top-expiry"),
+      null,
+      "top-level item.expiry approval must evict at boundary",
+    );
+    host.cleanup();
+
+    // 2. Clamped > 2^31-1 ms deadline must re-arm follow-up timer until actual deadline
+    scheduledTimeouts.length = 0;
+    const maxTimeoutMs = 2_147_483_647;
+    const extraMs = 5000;
+    const hostLong = makeStatefulReact();
+    const qLong = {
+      id: "moq-r4-long",
+      title: "Long deadline approval",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-r4-long",
+      approval: {
+        action: "access_grant",
+        grant_scope: "one_shot",
+        title: "Long deadline approval",
+        expires_at: now + maxTimeoutMs + extraMs,
+      },
+    };
+    const renderLong = () => {
+      hostLong.reset();
+      const out = NativeBottomPill({
+        React: hostLong.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-r4-long",
+        context: { chatKey: "hq0:t-r4-long", threadId: "t-r4-long", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "approval",
+        initialQuestions: [qLong],
+        disableLiveUpdates: false,
+      });
+      hostLong.flush();
+      return out;
+    };
+
+    let longTree = renderLong();
+    assert.ok(
+      findOne(longTree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r4-long"),
+      "long deadline approval should be visible",
+    );
+    const clampedTimer = scheduledTimeouts.find((t) => !t.cleared && t.delay === maxTimeoutMs);
+    assert.ok(clampedTimer, "long deadline must schedule clamped 2,147,483,647ms timer");
+
+    // Advance clock by maxTimeoutMs and fire the clamped timer -> must re-arm for extraMs (5000ms)
+    now += maxTimeoutMs;
+    clampedTimer.fn();
+    const rearmedTimer = scheduledTimeouts.find((t) => !t.cleared && t.id > clampedTimer.id && t.delay === extraMs);
+    assert.ok(rearmedTimer, "clamped timer callback must re-arm follow-up timer for remaining 5000ms");
+
+    longTree = renderLong();
+    assert.ok(
+      findOne(longTree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r4-long"),
+      "long deadline approval must remain visible until final re-armed timer fires",
+    );
+
+    // Advance remaining 5000ms and fire re-armed timer -> must evict
+    now += extraMs;
+    rearmedTimer.fn();
+    longTree = renderLong();
+    assert.equal(
+      findOne(longTree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r4-long"),
+      null,
+      "long deadline approval must evict once re-armed timer fires at deadline",
+    );
+    hostLong.cleanup();
+  } finally {
+    Date.now = origDateNow;
+    globalThis.window = origWindow;
+  }
+});
+
+test("NativeBottomPill R5: option-based approval with top-level expiry shows countdown and blocks approve at deadline", async () => {
+  const origDateNow = Date.now;
+  let now = Date.parse("2026-12-27T11:00:00.000Z");
+  Date.now = () => now;
+  const answerCalls = [];
+  const fakeClient = {
+    listQuestions: async () => [],
+    answerQuestion: async (...args) => {
+      answerCalls.push(args);
+      return { status: "answered" };
+    },
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+
+  try {
+    const host = makeStatefulReact();
+    const qOptionOnly = {
+      id: "moq-r5-opt",
+      kind: "approval",
+      title: "Option-based top-level expiry approval",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-r5-opt",
+      expires_at: new Date(now + 2000).toISOString(),
+      prompts: [
+        {
+          id: "decision",
+          text: "Approve action?",
+          options: [
+            { id: "approved", label: "Approve" },
+            { id: "declined", label: "Decline" },
+          ],
+        },
+      ],
+    };
+
+    const render = () => {
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-r5-opt",
+        context: { chatKey: "hq0:t-r5-opt", threadId: "t-r5-opt", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "approval",
+        initialQuestions: [qOptionOnly],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    const row = findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-r5-opt");
+    assert.ok(row, "option-based approval must render in list");
+
+    row.props.onClick({ stopPropagation() {}, preventDefault() {} });
+    tree = render();
+    assert.match(collectText(tree), /Expires in 2s/, "detail card must show countdown for top-level expiry");
+
+    // Advance to exact deadline before any timer eviction and click Approve
+    now += 2000;
+    const approveBtn = findOne(tree, (n) => n.type === "button" && collectText(n).trim() === "Approve");
+    assert.ok(approveBtn, "Approve button should exist in stale tree before timer eviction");
+    await approveBtn.props.onClick({ stopPropagation() {}, preventDefault() {} });
+    assert.equal(answerCalls.length, 0, "Approve click at exact deadline must be blocked and never submit");
+
+    host.cleanup();
+  } finally {
+    Date.now = origDateNow;
+  }
+});
+
+test("mo-plsitt: optional note input renders on single-choice and multi-choice prompts regardless of allow_free_text, enforces validation, and persists/submits free_text alongside selected_option_ids", async () => {
+  const host = makeStatefulReact();
+  const submittedPayloads = [];
+  const draftCalls = [];
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+    async saveQuestionDraft(id, draftAnswers, options) {
+      draftCalls.push({ id, draftAnswers, options });
+      return { id, draft_answers: draftAnswers };
+    },
+    async answerQuestion(id, body) {
+      submittedPayloads.push({ id, body });
+      return { ok: true };
+    },
+    async dismissQuestion() { return { ok: true }; },
+  };
+
+  // Case 1: single-choice with allow_free_text: false
+  const singleNoFree = {
+    id: "moq-plsitt-1",
+    title: "Choose deployment target",
+    status: "open",
+    thread_key: "hq0:t-1",
+    prompts: [
+      {
+        id: "p-single",
+        prompt: "Where should we deploy?",
+        multi_select: false,
+        allow_free_text: false,
+        options: [
+          { id: "staging", label: "Staging" },
+          { id: "prod", label: "Production" },
+        ],
+      },
+    ],
+  };
+
+  // Case 2: multi-choice with allow_free_text: false + restored draft
+  const multiNoFreeRestored = {
+    id: "moq-plsitt-2",
+    title: "Select checks",
+    status: "open",
+    thread_key: "hq0:t-1",
+    prompts: [
+      {
+        id: "p-multi",
+        prompt: "Which checks to run?",
+        multi_select: true,
+        allow_free_text: false,
+        options: [
+          { id: "lint", label: "Lint" },
+          { id: "unit", label: "Unit tests" },
+          { id: "e2e", label: "E2E" },
+        ],
+      },
+    ],
+    draft_answers: {
+      "p-multi": {
+        selected_option_ids: ["lint", "unit"],
+        selected_labels: ["Lint", "Unit tests"],
+        free_text: "restored multi note",
+      },
+    },
+  };
+
+  // Case 3: single-choice with allow_free_text: true
+  const singleWithFree = {
+    id: "moq-plsitt-3",
+    title: "Pick strategy",
+    status: "open",
+    thread_key: "hq0:t-1",
+    prompts: [
+      {
+        id: "p-free",
+        prompt: "Rollout strategy?",
+        multi_select: false,
+        allow_free_text: true,
+        options: [
+          { id: "canary", label: "Canary" },
+          { id: "blue-green", label: "Blue/Green" },
+        ],
+      },
+    ],
+  };
+
+  const makeRenderer = (questions) => () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+      initialQuestions: questions,
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return tree;
+  };
+
+  // --- Test Case 1: single-choice, allow_free_text: false ---
+  const render1 = makeRenderer([singleNoFree]);
+  let tree = render1();
+  tree = openQuestionRow(tree, render1, "moq-plsitt-1");
+  let noteInput = findOne(tree, (n) => n.props?.["data-t3-pill-free-text"] === "true");
+  assert.ok(noteInput, "note textarea must render even when allow_free_text is false");
+  assert.equal(noteInput.props.placeholder, "Optional note (sent with your selection)…");
+  let composer = findOne(tree, (n) => n.props?.["data-t3-pill-composer"] === "true");
+  assert.equal(composer.props["data-t3-pill-note-mode"], "note-only");
+
+  // Type a note WITHOUT selecting any option -> submit MUST remain disabled and validation invalid
+  noteInput.props.onChange({ target: { value: "deploy after QA" } });
+  tree = render1();
+  let submitBtn = findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit");
+  assert.equal(submitBtn.props.disabled, true, "note-only submit must be blocked when allow_free_text is false");
+  assert.equal(validateQuestionDrafts(singleNoFree, { "p-single": { selectedOptionIds: [], freeText: "deploy after QA" } }).valid, false);
+
+  // Select an option -> note MUST NOT be wiped, submit becomes enabled
+  const stagingBtn = findOne(tree, (n) => n.props?.["data-t3-pill-option-id"] === "staging");
+  stagingBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render1();
+  noteInput = findOne(tree, (n) => n.props?.["data-t3-pill-free-text"] === "true");
+  assert.equal(noteInput.props.value, "deploy after QA", "selecting an option must not wipe the typed note");
+  submitBtn = findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit");
+  assert.equal(submitBtn.props.disabled, false, "submit enabled once option is selected");
+
+  // Draft save on option toggle persisted BOTH selected_option_ids and free_text
+  await new Promise((r) => setTimeout(r, 0));
+  const lastDraft1 = draftCalls.at(-1);
+  assert.ok(lastDraft1, "expected PUT draft call after selecting option");
+  assert.deepEqual(lastDraft1.draftAnswers["p-single"], {
+    selected_option_ids: ["staging"],
+    selected_labels: ["Staging"],
+    free_text: "deploy after QA",
+  });
+
+  // Switch option from staging to prod -> note stays intact
+  findOne(tree, (n) => n.props?.["data-t3-pill-option-id"] === "prod").props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = render1();
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-free-text"] === "true").props.value, "deploy after QA");
+
+  // Edit note -> selected option stays intact
+  findOne(tree, (n) => n.props?.["data-t3-pill-free-text"] === "true").props.onChange({ target: { value: "prod after freeze" } });
+  tree = render1();
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-option-id"] === "prod").props["aria-checked"],
+    "true",
+    "typing a note must not clear selected option",
+  );
+
+  // Submit sends BOTH selected_option_ids and free_text
+  const form1 = findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-plsitt-1");
+  form1.props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(submittedPayloads.length, 1);
+  assert.deepEqual(submittedPayloads[0], {
+    id: "moq-plsitt-1",
+    body: {
+      answers: {
+        "p-single": {
+          selected_option_ids: ["prod"],
+          selected_labels: ["Production"],
+          free_text: "prod after freeze",
+        },
+      },
+      answer_source: null,
+    },
+  });
+  host.cleanup();
+
+  // --- Test Case 2: multi-choice, allow_free_text: false, draft restored from server ---
+  const host2 = makeStatefulReact();
+  const fakeClient2 = {
+    ...fakeClient,
+    async listQuestionsForThread() { return [multiNoFreeRestored]; },
+  };
+  const render2 = () => {
+    host2.reset();
+    const t = NativeBottomPill({
+      React: host2.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient2,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+    });
+    host2.flush();
+    return t;
+  };
+  render2();
+  await new Promise((r) => setTimeout(r, 15));
+  let tree2 = openQuestionRow(render2(), render2, "moq-plsitt-2");
+  assert.equal(findOne(tree2, (n) => n.props?.["data-t3-pill-free-text"] === "true").props.value, "restored multi note");
+  assert.equal(findOne(tree2, (n) => n.props?.["data-t3-pill-option-id"] === "lint").props["aria-checked"], "true");
+  assert.equal(findOne(tree2, (n) => n.props?.["data-t3-pill-option-id"] === "unit").props["aria-checked"], "true");
+
+  // Toggle E2E on -> note preserved, submit sends all three options + note
+  findOne(tree2, (n) => n.props?.["data-t3-pill-option-id"] === "e2e").props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree2 = render2();
+  assert.equal(findOne(tree2, (n) => n.props?.["data-t3-pill-free-text"] === "true").props.value, "restored multi note");
+  findOne(tree2, (n) => n.props?.["data-t3-pill-question-id"] === "moq-plsitt-2").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(submittedPayloads[1], {
+    id: "moq-plsitt-2",
+    body: {
+      answers: {
+        "p-multi": {
+          selected_option_ids: ["lint", "unit", "e2e"],
+          selected_labels: ["Lint", "Unit tests", "E2E"],
+          free_text: "restored multi note",
+        },
+      },
+      answer_source: null,
+    },
+  });
+  host2.cleanup();
+
+  // --- Test Case 3: single-choice, allow_free_text: true (placeholder + note-only OR option+note) ---
+  const host3 = makeStatefulReact();
+  const render3 = () => {
+    host3.reset();
+    const t = NativeBottomPill({
+      React: host3.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "input",
+      initialQuestions: [singleWithFree],
+      disableLiveUpdates: true,
+    });
+    host3.flush();
+    return t;
+  };
+  let tree3 = render3();
+  tree3 = openQuestionRow(tree3, render3, "moq-plsitt-3");
+  const ta3 = findOne(tree3, (n) => n.props?.["data-t3-pill-free-text"] === "true");
+  assert.equal(ta3.props.placeholder, "Add a note or custom answer…");
+  assert.equal(findOne(tree3, (n) => n.props?.["data-t3-pill-composer"] === "true").props["data-t3-pill-note-mode"], "free-text-or-note");
+  ta3.props.onChange({ target: { value: "custom answer alone" } });
+  tree3 = render3();
+  assert.equal(findOne(tree3, (n) => n.props?.["data-t3-pill-action"] === "submit").props.disabled, false, "free_text alone allowed when allow_free_text is true");
+  // Now also select Canary -> both sent together
+  findOne(tree3, (n) => n.props?.["data-t3-pill-option-id"] === "canary").props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree3 = render3();
+  findOne(tree3, (n) => n.props?.["data-t3-pill-question-id"] === "moq-plsitt-3").props.onSubmit({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(submittedPayloads[2], {
+    id: "moq-plsitt-3",
+    body: {
+      answers: {
+        "p-free": {
+          selected_option_ids: ["canary"],
+          selected_labels: ["Canary"],
+          free_text: "custom answer alone",
+        },
+      },
+      answer_source: null,
+    },
+  });
+  host3.cleanup();
 });

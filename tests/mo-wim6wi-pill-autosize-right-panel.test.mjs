@@ -125,6 +125,7 @@ test("mo-wim6wi: WarmComposerEmbedLayer publishes exact maxHeight on initial 0px
         runtimeConfigStore,
         themeStore,
         embedStateCache,
+        legacyPillStore: { subscribe: () => () => {}, getSnapshot: () => true },
       });
       if (paneTree.props.ref) paneTree.props.ref.current = layerEl;
       const child = paneTree.props.children[0];
