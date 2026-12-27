@@ -15,8 +15,16 @@ if grep -q 'android:host="app.t3.codes"' "$manifest"; then
   exit 1
 fi
 
+if command -v ccache >/dev/null; then
+  export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
+  trap 'ccache -s' EXIT
+fi
 # The Expo template signs this release variant with its development certificate.
-./gradlew --no-daemon --build-cache :app:assembleRelease
+# Count actual cache hits separately from up-to-date tasks. Preserve Gradle failures.
+./gradlew --no-daemon --build-cache --info --console=plain :app:assembleRelease |
+  awk '/^> Task / {tasks++; if ($NF == "FROM-CACHE") hits++}
+       {print}
+       END {printf "Gradle FROM-CACHE: %d of %d tasks\n", hits, tasks}'
 apk=app/build/outputs/apk/release/app-release.apk
 sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK required}}"
 tools="$(ls -d "$sdk"/build-tools/*/ | sort -V | tail -1)"
