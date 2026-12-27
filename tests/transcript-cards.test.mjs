@@ -2107,3 +2107,230 @@ test("mo-v9mt61 R4: collapsed secret_request timeline work rows preserve tool me
   assert.equal(opened[0].id, "moq-fiber-appr-open");
   assert.equal(opened[0].entryKey, "momento:moq-fiber-appr-open");
 });
+
+test("mo-v9mt61 R5: list_tools/tool_search describing secret_request never create phantom approval banners", () => {
+  // 1. Direct detectTranscriptCard with discovery tool names.
+  assert.equal(
+    detectTranscriptCard('{"tool_name":"secret_request","description":"Request a secret"}', { toolName: "list_tools" }),
+    null,
+  );
+  assert.equal(
+    detectTranscriptCard('{"tool_name":"secret_request","description":"Request a secret"}', { toolName: "tool_search" }),
+    null,
+  );
+  assert.equal(
+    detectTranscriptCard(JSON.stringify({
+      tool_name: "tool_search",
+      result: { name: "secret_request", description: "Ask the user for a secret", inputSchema: { type: "object" } },
+    })),
+    null,
+  );
+  assert.equal(
+    detectTranscriptCard(JSON.stringify({
+      tool: "ais-mcp__list_tools",
+      tools: [{ name: "secret_request", description: "Ask the user for a secret" }],
+    })),
+    null,
+  );
+
+  // 2. DOM enhancement: collapsed buttons with discovery tool fibers or schema descriptors,
+  //    plus a <pre> block containing a tool_search JSON result mentioning secret_request.
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const row1 = doc.createElement("div");
+  row1.setAttribute("data-timeline-row-id", "row-r5-tool-search");
+  const btn1 = doc.createElement("button");
+  btn1.setAttribute("aria-expanded", "false");
+  btn1.textContent = "Search tools: secret_request";
+  btn1.__reactFiber$test = {
+    memoizedProps: {
+      toolCall: {
+        name: "tool_search",
+        result: {
+          tool_name: "secret_request",
+          description: "Request a secret from Cloudwarden",
+          inputSchema: { type: "object", properties: {} },
+        },
+      },
+    },
+    return: null,
+  };
+  row1.appendChild(btn1);
+  root.appendChild(row1);
+
+  const row2 = doc.createElement("div");
+  row2.setAttribute("data-timeline-row-id", "row-r5-list-tools");
+  const btn2 = doc.createElement("button");
+  btn2.setAttribute("aria-expanded", "false");
+  btn2.textContent = "List tools";
+  btn2.__reactFiber$test = {
+    memoizedProps: {
+      toolName: "list_tools",
+      output: JSON.stringify({
+        tools: [{ name: "secret_request", description: "Request a secret" }],
+      }),
+    },
+    return: null,
+  };
+  row2.appendChild(btn2);
+  root.appendChild(row2);
+
+  const row3 = doc.createElement("div");
+  row3.setAttribute("data-timeline-row-id", "row-r5-schema-descriptor");
+  const btn3 = doc.createElement("button");
+  btn3.setAttribute("aria-expanded", "false");
+  btn3.textContent = "secret_request schema";
+  btn3.__reactFiber$test = {
+    memoizedProps: {
+      result: {
+        name: "secret_request",
+        description: "Ask the user for a secret value",
+        inputSchema: { type: "object" },
+      },
+    },
+    return: null,
+  };
+  row3.appendChild(btn3);
+  root.appendChild(row3);
+
+  const row4 = doc.createElement("div");
+  row4.setAttribute("data-timeline-row-id", "row-r5-pre-tool-search");
+  const pre4 = doc.createElement("pre");
+  pre4.textContent = JSON.stringify({
+    tool_name: "tool_search",
+    results: [{ name: "secret_request", description: "Ask the user for a secret" }],
+  });
+  row4.appendChild(pre4);
+  root.appendChild(row4);
+
+  const row5 = doc.createElement("div");
+  row5.setAttribute("data-timeline-row-id", "row-r5-wrapper-list-tools");
+  const wrap5 = doc.createElement("div");
+  wrap5.setAttribute("data-tool-row", "true");
+  wrap5.setAttribute("data-tool-name", "list_tools");
+  const btn5 = doc.createElement("button");
+  btn5.setAttribute("aria-expanded", "false");
+  btn5.textContent = "secret_request description";
+  wrap5.appendChild(btn5);
+  row5.appendChild(wrap5);
+  root.appendChild(row5);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r5-discovery" });
+  assert.equal(count, 0);
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
+});
+
+test("mo-v9mt61 R5: request_approval · Deploy build classifies as approval and never opens Questions", () => {
+  const detected = detectTranscriptCard("request_approval · Deploy build");
+  assert.ok(detected);
+  assert.equal(detected.kind, "approval");
+
+  const detectedJson = detectTranscriptCard(JSON.stringify({
+    tool_name: "request_approval",
+    title: "Deploy build",
+    status: "open",
+  }));
+  assert.ok(detectedJson);
+  assert.equal(detectedJson.kind, "approval");
+
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+  const row = doc.createElement("div");
+  row.setAttribute("data-timeline-row-id", "row-r5-req-approval");
+  const btn = doc.createElement("button");
+  btn.setAttribute("aria-expanded", "false");
+  btn.textContent = "request_approval · Deploy build";
+  row.appendChild(btn);
+  root.appendChild(row);
+
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r5-req-approval",
+    onOpenItem: (payload) => opened.push(payload),
+  });
+  assert.equal(count, 1);
+
+  const card = row.querySelector("[data-t3-transcript-card]");
+  assert.ok(card);
+  assert.equal(card.getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(card.getAttribute("data-t3-card-openable"), "false");
+  card.dispatch("click");
+  assert.equal(opened.length, 0);
+});
+
+test("mo-v9mt61 R5: routine build events and generic JSON with request_id job-123 never create false question cards", () => {
+  assert.equal(
+    detectTranscriptCard("build.finished request_id: job-123"),
+    null,
+  );
+  assert.equal(
+    detectTranscriptCard(JSON.stringify({
+      event: "build.finished",
+      request_id: "job-123",
+      status: "completed",
+    })),
+    null,
+  );
+  assert.equal(
+    detectTranscriptCard(JSON.stringify({
+      request_id: "job-123",
+      title: "Run CI pipeline",
+      state: "pending",
+    })),
+    null,
+  );
+
+  // Genuine Momento IDs (moq-* / moa-*) still pass as before.
+  const realQuestion = detectTranscriptCard(JSON.stringify({
+    request_id: "moq-real-q1",
+    question: "Deploy now?",
+    status: "open",
+  }));
+  assert.ok(realQuestion);
+  assert.equal(realQuestion.kind, "question");
+  assert.equal(realQuestion.id, "moq-real-q1");
+
+  const realApproval = detectTranscriptCard(JSON.stringify({
+    request_id: "moa-real-a1",
+    title: "Approve production deploy",
+    status: "open",
+  }));
+  assert.ok(realApproval);
+  assert.equal(realApproval.kind, "approval");
+  assert.equal(realApproval.id, "moa-real-a1");
+
+  // DOM check: neither <pre> JSON nor fiber metadata with generic request_id: "job-123" creates a card.
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const row1 = doc.createElement("div");
+  row1.setAttribute("data-timeline-row-id", "row-r5-build-json");
+  const pre1 = doc.createElement("pre");
+  pre1.textContent = JSON.stringify({
+    event: "build.finished",
+    request_id: "job-123",
+    status: "completed",
+  });
+  row1.appendChild(pre1);
+  root.appendChild(row1);
+
+  const row2 = doc.createElement("div");
+  row2.setAttribute("data-timeline-row-id", "row-r5-build-fiber");
+  const btn2 = doc.createElement("button");
+  btn2.setAttribute("aria-expanded", "false");
+  btn2.textContent = "Build job finished";
+  btn2.__reactFiber$test = {
+    memoizedProps: {
+      result: { request_id: "job-123", status: "completed" },
+    },
+    return: null,
+  };
+  row2.appendChild(btn2);
+  root.appendChild(row2);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r5-job-id" });
+  assert.equal(count, 0);
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
+});

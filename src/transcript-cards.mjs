@@ -14,7 +14,8 @@
 const QUESTION_ID_RE = /\b(moq-[A-Za-z0-9_-]{3,})\b/;
 const APPROVAL_ID_RE = /\b((?:moa|apr)-[A-Za-z0-9_-]{3,}|req_[A-Za-z0-9_-]{3,})\b/;
 const QUESTION_TOOL_RE = /\b(?:momento__)?ask_user_question\b/i;
-const APPROVAL_TOOL_RE = /\b(?:secret_request|agent[-_]resource(?:\s+raise)?(?![-_][A-Za-z0-9])|momento__request_approval|approval_request)\b/i;
+const APPROVAL_TOOL_RE = /\b(?:secret_request|agent[-_]resource(?:\s+raise)?(?![-_][A-Za-z0-9])|(?:momento__)?request_approval|approval_request)\b/i;
+const TOOL_DISCOVERY_RE = /(?:^|__)(?:list_tools|tool_search|tool_servers|describe_tool|get_tool_schema|search_tools|mcp_list_tools)$/i;
 const TOOL_LABEL_PREFIX_RE = /^((?:momento__)?(?:ask_user_question|secret_request|agent[-_]resource(?:\s+raise)?(?![-_][A-Za-z0-9])|request_approval|approval_request))\s*[·:–-]/i;
 const EXPLICIT_APPROVAL_EVENT_RE = /(?:approval|secret_request|agent[-_]resource(?:\s+raise)?(?![-_][A-Za-z0-9]))/i;
 const EXPLICIT_QUESTION_EVENT_RE = /(?:question|ask_user_question|momento[_-]?input|user[_-]?input)/i;
@@ -98,6 +99,23 @@ function normaliseKeyPart(value) {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function isVerifiedMomentoOrApprovalId(id) {
+  if (typeof id !== "string") return false;
+  return QUESTION_ID_RE.test(id) || APPROVAL_ID_RE.test(id);
+}
+
+function isToolSchemaDescriptor(val) {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  return (
+    val.inputSchema != null
+    || val.input_schema != null
+    || val.outputSchema != null
+    || val.output_schema != null
+    || val.parameters != null
+    || (typeof val.description === "string" && typeof val.name === "string")
+  );
+}
+
 function tryExtractTitleFromJson(text) {
   const trimmed = text.trim();
   const start = trimmed.indexOf("{");
@@ -106,6 +124,12 @@ function tryExtractTitleFromJson(text) {
   try {
     const parsed = JSON.parse(trimmed.slice(start, end + 1));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const jsonToolName = typeof (parsed.tool ?? parsed.tool_name ?? parsed.toolName) === "string"
+      ? String(parsed.tool ?? parsed.tool_name ?? parsed.toolName).trim()
+      : null;
+    if (jsonToolName && TOOL_DISCOVERY_RE.test(jsonToolName)) {
+      return null;
+    }
     const candidate = parsed.title
       ?? parsed.summary
       ?? parsed.question
@@ -147,9 +171,6 @@ function tryExtractTitleFromJson(text) {
         const qk = String(q?.kind ?? q?.type ?? "").trim().toLowerCase();
         return qk === "approval";
       }));
-    const jsonToolName = typeof (parsed.tool ?? parsed.tool_name ?? parsed.toolName) === "string"
-      ? String(parsed.tool ?? parsed.tool_name ?? parsed.toolName).trim()
-      : null;
     return {
       title: typeof candidate === "string" && candidate.trim() ? candidate.trim() : null,
       id: typeof id === "string" && id.trim() ? id.trim() : null,
@@ -223,6 +244,7 @@ export function detectTranscriptCard(rawText, options = {}) {
   if (!text) return null;
 
   const toolName = typeof options.toolName === "string" ? options.toolName.trim() : "";
+  if (toolName && TOOL_DISCOVERY_RE.test(toolName)) return null;
   const explicitId = normaliseKeyPart(options.explicitId);
   const explicitStatus = normaliseKeyPart(options.explicitStatus);
   const explicitEventType = normaliseKeyPart(options.eventType);
@@ -247,7 +269,8 @@ export function detectTranscriptCard(rawText, options = {}) {
     explicitEventType && EXPLICIT_QUESTION_EVENT_RE.test(explicitEventType),
   );
   const hasRecognizedEventType = hasExplicitApprovalEvent || hasExplicitQuestionEvent;
-  const hasStructuredJson = Boolean(jsonMeta?.id || jsonMeta?.isApproval || hasJsonToolName);
+  const hasVerifiedJsonId = Boolean(jsonMeta?.id && isVerifiedMomentoOrApprovalId(jsonMeta.id));
+  const hasStructuredJson = Boolean(hasVerifiedJsonId || jsonMeta?.isApproval || hasJsonToolName);
   const isSteerOrPeerText = STEER_OR_PEER_PREFIX_RE.test(text);
 
   // Never scrape ordinary steer / peer-agent messages unless backed by an explicit tool name or recognized event type.
@@ -258,8 +281,10 @@ export function detectTranscriptCard(rawText, options = {}) {
   const questionIdMatch = QUESTION_ID_RE.exec(combined);
   const approvalIdMatch = APPROVAL_ID_RE.exec(combined);
   const fieldIdMatch = REQUEST_ID_FIELD_RE.exec(combined);
+  const fieldIdValue = fieldIdMatch?.[1] ?? null;
+  const hasVerifiedFieldId = Boolean(fieldIdValue && isVerifiedMomentoOrApprovalId(fieldIdValue));
   const hasApprovalPayload = Boolean(jsonMeta?.isApproval) || (hasStructuredJson && APPROVAL_PAYLOAD_FIELD_RE.test(combined));
-  const hasAnyVerifiedId = Boolean(explicitId || jsonMeta?.id || questionIdMatch || approvalIdMatch || fieldIdMatch);
+  const hasAnyVerifiedId = Boolean(explicitId || hasVerifiedJsonId || questionIdMatch || approvalIdMatch || hasVerifiedFieldId);
 
   // Strict gate: NEVER fabricate a card from prose heuristics or routine system events
   // (e.g. `build.finished`, `issue.updated`, `agent-resource-broker`, `approval requested`).
@@ -271,7 +296,7 @@ export function detectTranscriptCard(rawText, options = {}) {
     && !hasStructuredJson
     && !explicitId
     && !approvalIdMatch
-    && !fieldIdMatch
+    && !hasVerifiedFieldId
     && !(questionIdMatch && APPROVAL_PAYLOAD_FIELD_RE.test(combined))
   ) {
     return null;
@@ -1401,7 +1426,7 @@ function inspectFiberValue(val, depth, seen, out) {
       const qm = QUESTION_ID_RE.exec(val);
       const am = APPROVAL_ID_RE.exec(val);
       const fm = REQUEST_ID_FIELD_RE.exec(val);
-      out.id = am?.[1] ?? qm?.[1] ?? fm?.[1] ?? null;
+      out.id = am?.[1] ?? qm?.[1] ?? (fm?.[1] && isVerifiedMomentoOrApprovalId(fm[1]) ? fm[1] : null);
     }
     return;
   }
@@ -1421,16 +1446,17 @@ function inspectFiberValue(val, depth, seen, out) {
     return;
   }
 
-  const directId = normaliseKeyPart(
+  const explicitFieldId = normaliseKeyPart(
     val.question_id
     ?? val.questionId
     ?? val.approval_id
-    ?? val.approvalId
-    ?? val.request_id
-    ?? val.requestId,
+    ?? val.approvalId,
   );
-  if (!out.id && directId) {
-    out.id = directId;
+  const requestFieldId = normaliseKeyPart(val.request_id ?? val.requestId);
+  if (!out.id && explicitFieldId) {
+    out.id = explicitFieldId;
+  } else if (!out.id && requestFieldId && isVerifiedMomentoOrApprovalId(requestFieldId)) {
+    out.id = requestFieldId;
   } else if (!out.id && typeof val.id === "string") {
     const trimmedId = val.id.trim();
     if (QUESTION_ID_RE.test(trimmedId) || APPROVAL_ID_RE.test(trimmedId)) {
@@ -1459,13 +1485,20 @@ function inspectFiberValue(val, depth, seen, out) {
     out.isApproval = true;
   }
 
-  const directToolName = normaliseKeyPart(
+  const explicitToolName = normaliseKeyPart(
     val.tool_name
     ?? val.toolName
-    ?? val.tool
-    ?? val.name,
+    ?? val.tool,
   );
+  const fallbackToolName = !explicitToolName && !isToolSchemaDescriptor(val)
+    ? normaliseKeyPart(val.name)
+    : null;
+  const directToolName = explicitToolName ?? fallbackToolName;
   if (directToolName) {
+    if (TOOL_DISCOVERY_RE.test(directToolName)) {
+      out.isToolDiscovery = true;
+      return;
+    }
     if (APPROVAL_TOOL_RE.test(directToolName)) {
       if (!out.toolName) out.toolName = directToolName;
       out.isApproval = true;
@@ -1511,7 +1544,7 @@ function isGroupedListProps(props) {
 }
 
 function extractReactFiberMetadata(node) {
-  const out = { id: null, isApproval: false, status: null, toolName: null };
+  const out = { id: null, isApproval: false, status: null, toolName: null, isToolDiscovery: false };
   if (!node || typeof node !== "object") return out;
   const seen = new WeakSet();
   const ownKeys = Object.keys(node);
@@ -1521,25 +1554,31 @@ function extractReactFiberMetadata(node) {
       inspectFiberValue(node[key], 0, seen, out);
     }
   }
+  if (out.isToolDiscovery) {
+    return { id: null, isApproval: false, status: null, toolName: null, isToolDiscovery: true };
+  }
   if (out.id && out.toolName) return out;
 
   for (const key of ownKeys) {
     if (/^__react(?:Fiber|InternalInstance)(?:\$|$)/.test(key)) {
       let fiber = node[key];
       let hops = 0;
-      while (fiber && typeof fiber === "object" && hops < 12 && (!out.id || !out.toolName)) {
+      while (fiber && typeof fiber === "object" && hops < 12 && !out.isToolDiscovery && (!out.id || !out.toolName)) {
         const props = fiber.memoizedProps;
         if (isGroupedListProps(props)) break;
         if (props && typeof props === "object") {
           inspectFiberValue(props, 0, seen, out);
         }
-        if ((!out.id || !out.toolName) && fiber.pendingProps && fiber.pendingProps !== props && !isGroupedListProps(fiber.pendingProps)) {
+        if (!out.isToolDiscovery && (!out.id || !out.toolName) && fiber.pendingProps && fiber.pendingProps !== props && !isGroupedListProps(fiber.pendingProps)) {
           inspectFiberValue(fiber.pendingProps, 0, seen, out);
         }
         fiber = fiber.return ?? null;
         hops += 1;
       }
     }
+  }
+  if (out.isToolDiscovery) {
+    return { id: null, isApproval: false, status: null, toolName: null, isToolDiscovery: true };
   }
   return out;
 }
@@ -1895,6 +1934,7 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
     }
 
     const fiberMeta = extractReactFiberMetadata(node);
+    if (fiberMeta.isToolDiscovery) continue;
     const toolName = extractToolNameFromNodeAndAncestors(node, root)
       || fiberMeta.toolName
       || "";
@@ -1937,7 +1977,8 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
       const hasVerifiedPreTool = Boolean(
         preJson?.toolName && (QUESTION_TOOL_RE.test(preJson.toolName) || APPROVAL_TOOL_RE.test(preJson.toolName)),
       );
-      if (!preJson || (!preJson.id && !preJson.isApproval && !hasVerifiedPreTool)) {
+      const hasVerifiedPreId = Boolean(preJson?.id && isVerifiedMomentoOrApprovalId(preJson.id));
+      if (!preJson || (!hasVerifiedPreId && !preJson.isApproval && !hasVerifiedPreTool)) {
         continue;
       }
     }
