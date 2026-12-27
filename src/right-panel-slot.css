@@ -70,6 +70,18 @@
   padding: 24px;
 }
 
+.t3-right-panel-timeout-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--background, transparent);
+  box-sizing: border-box;
+}
+
 .t3-right-panel-error-card {
   display: flex;
   flex-direction: column;

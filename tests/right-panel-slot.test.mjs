@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   RIGHT_PANELS_STORAGE_KEY,
   RightPanelSurfaceFrame,
+  WIDGET_BOOTSTRAP_TIMEOUT_MS,
   WIDGET_PROTOCOL,
   buildRightPanelContextMessage,
   createRightPanelSurfaceIcon,
@@ -10,6 +11,7 @@ import {
   filterRightPanelsByScope,
   getRightPanelIconComponent,
   handleRightPanelMessage,
+  isWidgetProtocolRightPanel,
   loadRightPanelsFromGlobals,
   mergeRightPanelLists,
   resolveRightPanelIconUrl,
@@ -2536,5 +2538,391 @@ test("mo-ra0rim: openRightPanelDeepLink seeds pending deep link before synchrono
   } finally {
     globalThis.window = origWindow;
     resetRightPanelDeepLinksForTests();
+  }
+});
+
+test("isWidgetProtocolRightPanel distinguishes widget-protocol panels from external/direct URLs", () => {
+  assert.equal(isWidgetProtocolRightPanel({ id: "momento", url: "https://momento.dynacom.dev/embed/panel" }), true);
+  assert.equal(isWidgetProtocolRightPanel({ id: "momento-questions", url: "https://example.com/custom" }), true);
+  assert.equal(isWidgetProtocolRightPanel({ id: "tasks", url: "https://widgets.example.com/embed/panel" }), true);
+  assert.equal(isWidgetProtocolRightPanel({ id: "board", url: "https://momento.example.com/board" }), true);
+  assert.equal(
+    isWidgetProtocolRightPanel({ id: "momento", url: "https://momento.dynacom.dev/embed/panel", navigationMode: "direct" }),
+    false,
+  );
+  assert.equal(
+    isWidgetProtocolRightPanel({ id: "artifacts", url: "https://artifacts.dynacom.dev/", navigationMode: "direct" }),
+    false,
+  );
+  assert.equal(
+    isWidgetProtocolRightPanel({ id: "artifacts", url: "https://artifacts.dynacom.dev/reports/demo.html" }),
+    false,
+  );
+  assert.equal(
+    isWidgetProtocolRightPanel({ id: "docs", url: "https://docs.example.com/guide" }),
+    false,
+  );
+});
+
+function createFakeTimerScheduler() {
+  let now = 0;
+  let nextId = 1;
+  const tasks = new Map();
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  return {
+    install() {
+      globalThis.setTimeout = (fn, delay = 0) => {
+        const id = nextId++;
+        tasks.set(id, { id, fn, at: now + Math.max(0, Number(delay) || 0) });
+        return id;
+      };
+      globalThis.clearTimeout = (id) => {
+        tasks.delete(id);
+      };
+    },
+    restore() {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      tasks.clear();
+    },
+    advanceBy(ms) {
+      const target = now + ms;
+      while (true) {
+        let earliest = null;
+        for (const task of tasks.values()) {
+          if (task.at <= target && (!earliest || task.at < earliest.at || (task.at === earliest.at && task.id < earliest.id))) {
+            earliest = task;
+          }
+        }
+        if (!earliest) break;
+        tasks.delete(earliest.id);
+        now = earliest.at;
+        earliest.fn();
+      }
+      now = target;
+    },
+  };
+}
+
+function createStatefulFrameHarness(panel, { chatKey = "hq0:t-r1" } = {}) {
+  const listeners = new Set();
+  const fakeWindow = {
+    location: { origin: "https://app.example.com" },
+    addEventListener(type, fn) { if (type === "message") listeners.add(fn); },
+    removeEventListener(type, fn) { if (type === "message") listeners.delete(fn); },
+    dispatchMessage(evt) { for (const fn of [...listeners]) fn(evt); },
+  };
+  const jsx = (type, props) => ({ type, props });
+  const darkStore = createThemeStore("dark");
+  const states = [];
+  const refs = [];
+  const callbacks = [];
+  const effects = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  let callbackIdx = 0;
+  let effectIdx = 0;
+  const React = {
+    useState(init) {
+      const i = stateIdx++;
+      if (!(i in states)) states[i] = typeof init === "function" ? init() : init;
+      return [states[i], (next) => { states[i] = typeof next === "function" ? next(states[i]) : next; }];
+    },
+    useRef(init) {
+      const i = refIdx++;
+      if (!(i in refs)) refs[i] = { current: init };
+      return refs[i];
+    },
+    useMemo(fn) { return fn(); },
+    useCallback(fn, deps) {
+      const i = callbackIdx++;
+      const prev = callbacks[i];
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, j) => !Object.is(d, prev.deps[j]));
+      if (changed) {
+        callbacks[i] = { fn, deps };
+      }
+      return callbacks[i].fn;
+    },
+    useSyncExternalStore(_sub, getSnap) { return getSnap(); },
+    useEffect(fn, deps) {
+      const i = effectIdx++;
+      const prev = effects[i];
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, j) => !Object.is(d, prev.deps[j]));
+      if (changed) {
+        if (prev?.cleanup) prev.cleanup();
+        const cleanup = fn();
+        effects[i] = { deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+      }
+    },
+  };
+  const render = () => {
+    stateIdx = 0;
+    refIdx = 0;
+    callbackIdx = 0;
+    effectIdx = 0;
+    return RightPanelSurfaceFrame({
+      React,
+      jsx,
+      surface: {
+        id: `custom-panel:${panel.id}`,
+        kind: "custom-panel",
+        panelId: panel.id,
+        title: panel.title,
+        url: panel.url,
+        navigationMode: panel.navigationMode,
+      },
+      visible: true,
+      chatKey,
+      themeStore: darkStore,
+      panels: [panel],
+      panelsLoaded: true,
+    });
+  };
+  const cleanup = () => {
+    for (const e of effects) e?.cleanup?.();
+  };
+  return { fakeWindow, render, cleanup };
+}
+
+test("mo-ra0rim R1-1: Momento panel stays masked through 2.5s+ delayed boot until widget message arrives", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+  const momentPanel = {
+    id: "momento",
+    title: "Momento",
+    url: "https://momento.example.com/embed/panel",
+  };
+  const harness = createStatefulFrameHarness(momentPanel);
+  try {
+    globalThis.window = harness.fakeWindow;
+    timers.install();
+
+    const tree0 = harness.render();
+    assert.equal(tree0.props["data-t3-right-panel-loading"], "true", "cold mount must stay masked");
+    assert.match(tree0.props.children.props.className, /\bis-loading\b/);
+
+    const fakeIframeWin = { postMessage() {} };
+    tree0.props.children.props.ref({ contentWindow: fakeIframeWin });
+    tree0.props.children.props.onLoad();
+
+    // Advance past legacy 350ms onLoad reveal, legacy 1500ms hard timer, and 2500ms slow JS boot.
+    timers.advanceBy(350);
+    let tree = harness.render();
+    assert.equal(tree.props["data-t3-right-panel-loading"], "true", "must not reveal 350ms after onLoad");
+    assert.match(tree.props.children.props.className, /\bis-loading\b/);
+
+    timers.advanceBy(1150);
+    tree = harness.render();
+    assert.equal(tree.props["data-t3-right-panel-loading"], "true", "must not reveal at 1.5s");
+    assert.match(tree.props.children.props.className, /\bis-loading\b/);
+
+    timers.advanceBy(1000);
+    tree = harness.render();
+    assert.equal(tree.props["data-t3-right-panel-loading"], "true", "must stay masked at 2.5s slow boot");
+    assert.equal(tree.props["data-t3-right-panel-timeout"], undefined, "must not show timeout fallback yet at 2.5s");
+    assert.match(tree.props.children.props.className, /\bis-loading\b/);
+
+    // Once t3:widget_state arrives, reveal immediately.
+    harness.fakeWindow.dispatchMessage({
+      origin: "https://momento.example.com",
+      source: fakeIframeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_state", widgetId: "momento", visible: true },
+    });
+    tree = harness.render();
+    assert.equal(tree.props["data-t3-right-panel-loading"], undefined, "t3:widget_state must reveal immediately");
+    assert.equal(tree.props.children.props.className, "t3-right-panel-frame");
+
+    harness.cleanup();
+  } finally {
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+});
+
+test("mo-ra0rim R1-1: Momento panel reveals on t3:widget_ready settle window and on t3:widget_error", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+  const momentPanel = {
+    id: "momento",
+    title: "Momento",
+    url: "https://momento.example.com/embed/panel",
+  };
+
+  // Case A: t3:widget_ready after 2.6s reveals after 120ms settle window
+  const readyHarness = createStatefulFrameHarness(momentPanel, { chatKey: "hq0:t-r1-ready" });
+  try {
+    globalThis.window = readyHarness.fakeWindow;
+    timers.install();
+    const t0 = readyHarness.render();
+    const winA = { postMessage() {} };
+    t0.props.children.props.ref({ contentWindow: winA });
+    t0.props.children.props.onLoad();
+
+    timers.advanceBy(2600);
+    assert.equal(readyHarness.render().props["data-t3-right-panel-loading"], "true");
+
+    readyHarness.fakeWindow.dispatchMessage({
+      origin: "https://momento.example.com",
+      source: winA,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_ready" },
+    });
+    assert.equal(readyHarness.render().props["data-t3-right-panel-loading"], "true", "settle window keeps mask briefly");
+    timers.advanceBy(120);
+    const revealed = readyHarness.render();
+    assert.equal(revealed.props["data-t3-right-panel-loading"], undefined);
+    assert.equal(revealed.props.children.props.className, "t3-right-panel-frame");
+    readyHarness.cleanup();
+  } finally {
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+
+  // Case B: explicit t3:widget_error clears mask immediately
+  const errorHarness = createStatefulFrameHarness(momentPanel, { chatKey: "hq0:t-r1-err" });
+  try {
+    globalThis.window = errorHarness.fakeWindow;
+    timers.install();
+    const t0 = errorHarness.render();
+    const winB = { postMessage() {} };
+    t0.props.children.props.ref({ contentWindow: winB });
+    t0.props.children.props.onLoad();
+
+    timers.advanceBy(2200);
+    assert.equal(errorHarness.render().props["data-t3-right-panel-loading"], "true");
+
+    errorHarness.fakeWindow.dispatchMessage({
+      origin: "https://momento.example.com",
+      source: winB,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_error", message: "boom" },
+    });
+    const revealedErr = errorHarness.render();
+    assert.equal(revealedErr.props["data-t3-right-panel-loading"], undefined);
+    assert.equal(revealedErr.props["data-t3-right-panel-timeout"], undefined);
+    assert.equal(revealedErr.props.children.props.className, "t3-right-panel-frame");
+    errorHarness.cleanup();
+  } finally {
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+});
+
+test("mo-ra0rim R1-1: external/Artifacts iframe still reveals cleanly on onLoad without widget messages", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+
+  // Non-direct external URL (e.g. Artifacts without explicit navigationMode: "direct")
+  const externalPanel = {
+    id: "artifacts",
+    title: "Artifacts",
+    url: "https://artifacts.dynacom.dev/reports/sample.html",
+  };
+  const extHarness = createStatefulFrameHarness(externalPanel, { chatKey: "hq0:t-r1-ext" });
+  try {
+    globalThis.window = extHarness.fakeWindow;
+    timers.install();
+    const t0 = extHarness.render();
+    assert.equal(t0.props["data-t3-right-panel-loading"], "true");
+    t0.props.children.props.ref({ contentWindow: { postMessage() {} } });
+    t0.props.children.props.onLoad();
+
+    timers.advanceBy(350);
+    const revealed = extHarness.render();
+    assert.equal(revealed.props["data-t3-right-panel-loading"], undefined, "external URL must reveal after onLoad");
+    assert.equal(revealed.props["data-t3-right-panel-timeout"], undefined);
+    assert.equal(revealed.props.children.props.className, "t3-right-panel-frame");
+    extHarness.cleanup();
+  } finally {
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+
+  // Direct mode Artifacts panel renders immediately without a loading mask
+  const directPanel = {
+    id: "artifacts-direct",
+    title: "Artifacts",
+    url: "https://artifacts.dynacom.dev/",
+    navigationMode: "direct",
+  };
+  const directHarness = createStatefulFrameHarness(directPanel, { chatKey: "hq0:t-r1-direct" });
+  try {
+    globalThis.window = directHarness.fakeWindow;
+    timers.install();
+    const t0 = directHarness.render();
+    assert.equal(t0.props["data-t3-right-panel-mode"], "direct");
+    assert.equal(t0.props["data-t3-right-panel-loading"], undefined);
+    directHarness.cleanup();
+  } finally {
+    timers.restore();
+    globalThis.window = origWindow;
+  }
+});
+
+test("mo-ra0rim R1-1: 15s stall timeout and iframe onError show dedicated Retry fallback while keeping iframe masked", () => {
+  const timers = createFakeTimerScheduler();
+  const origWindow = globalThis.window;
+  const momentPanel = {
+    id: "momento",
+    title: "Momento",
+    url: "https://momento.example.com/embed/panel",
+  };
+  const harness = createStatefulFrameHarness(momentPanel, { chatKey: "hq0:t-r1-timeout" });
+  try {
+    globalThis.window = harness.fakeWindow;
+    timers.install();
+
+    const t0 = harness.render();
+    const fakeIframeWin = { postMessage() {} };
+    t0.props.children.props.ref({ contentWindow: fakeIframeWin });
+    t0.props.children.props.onLoad();
+
+    timers.advanceBy(WIDGET_BOOTSTRAP_TIMEOUT_MS - 1);
+    const almostTree = harness.render();
+    assert.equal(almostTree.props["data-t3-right-panel-loading"], "true");
+    assert.equal(almostTree.props["data-t3-right-panel-timeout"], undefined);
+
+    timers.advanceBy(1);
+    const timeoutTree = harness.render();
+    assert.equal(timeoutTree.props["data-t3-right-panel-timeout"], "timeout");
+    assert.equal(timeoutTree.props["data-t3-right-panel-loading"], undefined);
+    assert.ok(Array.isArray(timeoutTree.props.children), "timeout fallback renders overlay alongside hidden iframe");
+    const [iframeNode, overlayNode] = timeoutTree.props.children;
+    assert.match(iframeNode.props.className, /\bis-loading\b/, "unhydrated iframe must remain hidden during timeout fallback");
+    assert.equal(overlayNode.props.className, "t3-right-panel-timeout-overlay");
+    const cardChildren = overlayNode.props.children.props.children;
+    assert.equal(cardChildren[0].props.children, "Taking longer than expected");
+    const retryBtn = cardChildren[2].props.children;
+    assert.equal(retryBtn.props.children, "Retry");
+
+    // Clicking Retry clears timeout overlay, keeps iframe masked, and changes iframe key to remount.
+    const initialKey = iframeNode.props.key;
+    retryBtn.props.onClick();
+    const retryingTree = harness.render();
+    assert.equal(retryingTree.props["data-t3-right-panel-timeout"], undefined);
+    assert.equal(retryingTree.props["data-t3-right-panel-loading"], "true");
+    assert.notEqual(retryingTree.props.children.props.key, initialKey, "Retry must remount iframe with new key");
+
+    // Iframe onError surfaces dedicated error fallback with Retry while keeping iframe hidden.
+    retryingTree.props.children.props.onError();
+    const errorTree = harness.render();
+    assert.equal(errorTree.props["data-t3-right-panel-timeout"], "error");
+    assert.match(errorTree.props.children[0].props.className, /\bis-loading\b/);
+    assert.equal(errorTree.props.children[1].props.children.props.children[0].props.children, "Could not load Momento");
+
+    // If a late t3:widget_state arrives, it clears the fallback overlay and reveals cleanly.
+    harness.fakeWindow.dispatchMessage({
+      origin: "https://momento.example.com",
+      source: fakeIframeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:widget_state", widgetId: "momento", visible: true },
+    });
+    const recoveredTree = harness.render();
+    assert.equal(recoveredTree.props["data-t3-right-panel-timeout"], undefined);
+    assert.equal(recoveredTree.props["data-t3-right-panel-loading"], undefined);
+    assert.equal(recoveredTree.props.children.props.className, "t3-right-panel-frame");
+
+    harness.cleanup();
+  } finally {
+    timers.restore();
+    globalThis.window = origWindow;
   }
 });
