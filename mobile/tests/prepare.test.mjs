@@ -101,3 +101,16 @@ test("a token retry deadline keeps sync silent without masking a denied login", 
   assert.equal(syncDelay({ status: 403 }, false, 0), null);
   assert.ok(syncDelay({ status: 503 }, true, 0) >= 250);
 });
+
+test("01-android-identity.patch disables expo-observe and removes eas.observe alongside eas.projectId", () => {
+  const patch = readFileSync("mobile/patches/01-android-identity.patch", "utf8");
+  assert.match(patch, /^-    eas: \{$/m);
+  assert.match(patch, /^-      projectId:/m);
+  assert.doesNotMatch(patch, /^\+.*eas:\s*\{.*observe/m);
+  assert.doesNotMatch(patch, /^\+.*observeEndpointUrl/m);
+  assert.match(patch, /^\+      "android": \{\n\+        "exclude": \[\n\+          "expo-observe"/m);
+  assert.match(patch, /^--- a\/apps\/mobile\/src\/features\/observability\/observe\.ts$/m);
+  assert.match(patch, /^\+export const crashReportingAvailable = false;$/m);
+  assert.match(patch, /^--- a\/apps\/mobile\/src\/components\/RenderErrorBoundary\.tsx$/m);
+  assert.match(patch, /^-import \{ Observe \} from "expo-observe";$/m);
+});

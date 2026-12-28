@@ -21,6 +21,14 @@ assert.ok(
 );
 assert.match(config, /updates: \{ enabled: false/);
 assert.doesNotMatch(config, /autoVerify: true|updateUrl:|intentFilters:/);
+assert.doesNotMatch(config, /observeEndpointUrl|eas:\s*\{|owner:\s*"pingdotgg"/);
+const mobilePkg = JSON.parse(source("package.json"));
+assert.ok(
+  mobilePkg.expo?.autolinking?.android?.exclude?.includes("expo-observe"),
+  "expo-observe must be excluded from Android autolinking when EAS projectId is removed",
+);
+assert.doesNotMatch(source("src/features/observability/observe.ts"), /from\s+["']expo-observe["']/);
+assert.doesNotMatch(source("src/components/RenderErrorBoundary.tsx"), /from\s+["']expo-observe["']/);
 assert.match(source("src/features/home/HomeRouteScreen.tsx"), /<UnofficialNotice dismissible/);
 assert.match(source("src/features/settings/SettingsAboutRouteScreen.tsx"), /<UnofficialNotice/);
 assert.match(source("src/features/threads/ThreadDetailScreen.tsx"), /<InfinityPill/);
