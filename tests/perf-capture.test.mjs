@@ -46,11 +46,22 @@ test("perf capture manual hook records a bounded snapshot and posts it", async (
     MutationObserver: class { observe() {} disconnect() {} },
     ResizeObserver: class { observe() {} disconnect() {} },
   };
-  const capture = createPerfCapture({ windowImpl: fakeWindow, documentImpl: fakeDocument, fetchImpl: async (_url, init) => { posted.push(JSON.parse(init.body)); }, now: () => clock, wallNow: () => 0, setTimeoutImpl: (resolve) => { clock += 5000; resolve(); } });
+  const perfReportUrl = "https://metrics.example.test/t3-infinity-perf-report";
+  const capture = createPerfCapture({
+    windowImpl: fakeWindow, documentImpl: fakeDocument, perfReportUrl,
+    async fetchImpl(url, init) {
+      posted.push({ url, method: init.method, body: JSON.parse(init.body) });
+      return { status: 202 };
+    },
+    now: () => clock, wallNow: () => 0, setTimeoutImpl: (resolve) => { clock += 5000; resolve(); },
+  });
   const report = await fakeWindow.__t3InfinityPerfCapture();
   assert.equal(report.buildVersion, "0.1.17");
   assert.equal(posted.length, 1);
-  assert.equal(posted[0].trigger, "manual");
+  assert.equal(posted[0].url, perfReportUrl);
+  assert.equal(posted[0].method, "POST");
+  assert.equal(posted[0].body.trigger, "manual");
+  assert.equal(report.delivery, "accepted");
   capture.dispose();
 });
 
@@ -147,7 +158,10 @@ function captureFixture({ stop, fetchImpl } = {}) {
     windowImpl: win, documentImpl: doc, now: () => clock,
     setTimeoutImpl(callback) { tick = callback; return 1; },
     clearTimeoutImpl() { tick = null; },
-    fetchImpl: (...args) => { counts.posts++; return fetchImpl?.(...args) ?? { status: 202 }; },
+    fetchImpl: (url, init) => {
+      if (init.method === "POST") counts.posts++;
+      return fetchImpl?.(url, init) ?? Response.json({});
+    },
   });
   return {
     counts, win, doc, capture, performanceObservers,
@@ -157,6 +171,67 @@ function captureFixture({ stop, fetchImpl } = {}) {
     idle() { return !tick && !frame; },
   };
 }
+
+test("packaged Desktop without a collector only requests signed config and keeps the latest snapshot", async () => {
+  const requests = [];
+  const f = captureFixture({ fetchImpl(path, init) {
+    const url = new URL(path, "t3code://app/");
+    requests.push([init.method, url.href, init.headers]);
+    // Packaged FrontendServer forwards only GET to the signed listener.
+    return init.method === "GET" ? Response.json({}) : new Response(null, { status: 404 });
+  } });
+  assert.deepEqual(requests, []);
+  const pending = f.win.__t3InfinityPerfCapture();
+  f.finish();
+  const snapshot = await pending;
+  assert.deepEqual(requests, [["GET", "t3code://app/t3-infinity-config.json", undefined]]);
+  assert.equal(snapshot.delivery, "disabled");
+  assert.equal(f.win.__t3InfinityPerf, snapshot);
+  delete f.win.__T3_INFINITY_PERF_TOKEN;
+  const next = f.capture.trigger();
+  f.finish();
+  const local = await next;
+  assert.notEqual(local, snapshot);
+  assert.equal(f.win.__t3InfinityPerf, local);
+  assert.equal(local.delivery, "disabled");
+  assert.equal(requests.length, 1);
+  f.capture.dispose();
+  assert.equal("__t3InfinityPerf" in f.win, false);
+});
+
+test("perf capture never posts to invalid overrides or falls back after a config error", async () => {
+  const calls = [];
+  const f = captureFixture({ fetchImpl(path, init) {
+    calls.push([path, init.method]);
+    throw new Error("config unavailable");
+  } });
+  for (const value of ["/t3-infinity-perf-report", "//metrics.example.test/report", "t3code://app/report",
+    "https://user@metrics.example.test/report", "https://metrics.example.test/report?key=x", undefined]) {
+    f.win.__T3_INFINITY_PERF_REPORT_URL = value;
+    const pending = f.capture.trigger();
+    f.finish();
+    assert.equal((await pending).delivery, "disabled");
+  }
+  assert.deepEqual(calls, [["/t3-infinity-config.json", "GET"]]);
+  f.capture.dispose();
+});
+
+test("perf disposal during signed config parsing prevents late submission", async () => {
+  const parsing = Promise.withResolvers();
+  const config = Promise.withResolvers();
+  const f = captureFixture({ fetchImpl(path, init) {
+    return { ok: true, json() { parsing.resolve(init.signal); return config.promise; } };
+  } });
+  const pending = f.capture.trigger();
+  f.finish();
+  const signal = await parsing.promise;
+  f.capture.dispose();
+  assert.equal(signal.aborted, true);
+  config.resolve({ perfReportUrl: "https://metrics.example.test/report" });
+  assert.equal(await pending, null);
+  assert.equal(f.counts.posts, 0);
+  assert.equal("__t3InfinityPerf" in f.win, false);
+});
 
 test("perf detection is opt-in, ignores historical or overlapping tasks and expires on visibility or timeout", () => {
   const f = captureFixture();
@@ -240,9 +315,11 @@ test("perf disposal aborts in-flight delivery and suppresses late success", asyn
   const uploading = Promise.withResolvers();
   const response = Promise.withResolvers();
   const f = captureFixture({ fetchImpl(url, init) { uploading.resolve(init.signal); return response.promise; } });
+  f.win.__T3_INFINITY_PERF_REPORT_URL = "https://metrics.example.test/report";
   const pending = f.capture.trigger();
   f.finish();
   const signal = await uploading.promise;
+  assert.equal(f.counts.posts, 1);
   f.capture.dispose();
   assert.equal(signal.aborted, true);
   response.resolve({ status: 202 });

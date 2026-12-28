@@ -21,11 +21,13 @@ import {
   PERF_REPORTS_PATH,
   PerfReportStore,
 } from "./perf-report.mjs";
+import { parsePerfReportUrl } from "./perf-schema.mjs";
 
 const {
   ASSET_DIR, DRAIN_FORCE_CLOSE_MS, DRAIN_GRACE_MS, FRONTEND_HOST, FRONTEND_PORT, METRICS_PORT,
   PERF_REPORT_ORIGIN, PERF_REPORT_TOKEN, PERF_REPORT_RATE_LIMIT_MS,
   SIGNING_KEY_FILE, T3_INFINITY_CONFIG_FILE, T3_INFINITY_DEFAULT_WIDGETS, T3_INFINITY_RIGHT_PANELS,
+  T3_INFINITY_PERF_REPORT_URL,
 } = process.env;
 const rawDrainGrace = typeof DRAIN_GRACE_MS === "string" ? DRAIN_GRACE_MS.trim() : "";
 const parsedDrainGraceMs = rawDrainGrace === "" ? Number.NaN : Number(rawDrainGrace);
@@ -238,10 +240,12 @@ heartbeat.unref();
 function loadRuntimeConfig() {
   let fileWidgets = [];
   let fileRightPanels = [];
+  let filePerfReportUrl;
   if (configFilePath) {
     try {
       const rawFile = readFileSync(configFilePath, "utf8");
       const parsedFile = JSON.parse(rawFile);
+      filePerfReportUrl = parsedFile?.perfReportUrl;
       fileWidgets = extractDefaultWidgetsFromPayload(parsedFile);
       fileRightPanels = extractRightPanelsFromPayload(parsedFile);
     } catch (error) {
@@ -271,7 +275,8 @@ function loadRuntimeConfig() {
 
   const defaultWidgets = mergeDefaultWidgetLists(fileWidgets, envWidgets);
   const rightPanels = mergeRightPanelLists(fileRightPanels, envRightPanels);
-  return { defaultWidgets, rightPanels };
+  const perfReportUrl = parsePerfReportUrl(T3_INFINITY_PERF_REPORT_URL ?? filePerfReportUrl);
+  return { defaultWidgets, rightPanels, perfReportUrl };
 }
 
 function sendRuntimeConfig(response, challenge, target) {
@@ -341,12 +346,6 @@ const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 },
   if (request.headers.host !== FRONTEND_HOST || !target?.startsWith("/") || target.startsWith("//")) {
     writeError(response, 404);
     return;
-  }
-  // Only submissions and their preflight use report authentication here.
-  // Reads remain private to metrics. All Desktop GETs still need a challenge.
-  if ((request.method === "POST" || request.method === "OPTIONS") &&
-      target.split("?", 1)[0] === PERF_REPORT_PATH) {
-    return handlePerfRequest(request, response);
   }
   if (request.method !== "GET" || typeof challenge !== "string" || !/^[a-f0-9]{32}$/.test(challenge)) {
     writeError(response, 404);

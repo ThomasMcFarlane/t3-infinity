@@ -80,6 +80,7 @@ async function withServer(extraEnv, run, {
     const overrides = extraEnv(workDir, frontendHost);
     const env = {
       ...process.env,
+      T3_INFINITY_PERF_REPORT_URL: undefined,
       PERF_REPORT_TOKEN: "test-perf-token-0123456789",
       PERF_REPORT_ORIGIN: "https://perf.example.test",
       ASSET_DIR: workDir,
@@ -301,6 +302,26 @@ test("GET /t3-infinity-config.json returns signed 200 empty defaultWidgets when 
       true,
     );
   });
+});
+
+test("signed config exposes only valid collector URLs and honours the environment override", async () => {
+  const endpoint = "https://metrics.example.test/t3-infinity-perf-report";
+  for (const value of [endpoint, "/relative", "https://user@metrics.example.test/report"]) {
+    await withServer(workDir => {
+      const file = join(workDir, "config.json");
+      writeFileSync(file, JSON.stringify({ perfReportUrl: "https://ignored.example.test/report" }));
+      return { T3_INFINITY_CONFIG_FILE: file, T3_INFINITY_PERF_REPORT_URL: value };
+    }, async ({ baseUrl }) => {
+      const res = await fetch(baseUrl + "/t3-infinity-config.json", {
+        headers: { [challengeHeader]: randomBytes(16).toString("hex") },
+      });
+      assert.equal(res.status, 200);
+      assert.ok(res.headers.get(proofHeader));
+      assert.deepEqual(await res.json(), {
+        defaultWidgets: [], rightPanels: [], ...(value === endpoint ? { perfReportUrl: endpoint } : {}),
+      });
+    });
+  }
 });
 
 test("GET /t3-infinity-config.json loads T3_INFINITY_CONFIG_FILE, merges T3_INFINITY_DEFAULT_WIDGETS, and blocks unsafe URLs", async () => {
@@ -666,49 +687,50 @@ test("perf preflight needs an exact origin and method, writes need a bearer and 
     async ({ baseUrl, metricsUrl }) => {
       const origin = "https://perf.example.test";
       const headers = { origin, authorization: "Bearer test-perf-token-0123456789", "content-type": "application/json" };
-      const sent = [];
-      for (const url of [baseUrl, metricsUrl]) {
-        const endpoint = url + "/t3-infinity-perf-report";
-        const preflight = (method, from = origin) => fetch(endpoint, {
-          method: "OPTIONS",
-          headers: { origin: from, "access-control-request-method": method,
-            "access-control-request-headers": "authorization,content-type" },
-        });
-        assert.equal((await preflight("POST", "https://wrong.example.test")).status, 404);
-        assert.equal((await preflight("DELETE")).status, 405);
-        const options = await preflight("POST");
-        assert.equal(options.status, 204);
-        assert.equal(options.headers.get("access-control-allow-origin"), origin);
-        assert.equal(options.headers.get("access-control-allow-methods"), "POST");
-        assert.equal(options.headers.get("access-control-allow-headers"), "authorization, content-type");
-        const report = perfReport({ capturedAt: sent.length, environment: {} });
-        const post = { method: "POST", body: JSON.stringify(report) };
-        assert.equal((await fetch(endpoint, { ...post, headers: { ...headers, origin: "https://wrong.example.test" } })).status, 404);
-        assert.equal((await fetch(endpoint, { ...post, headers: { ...headers, "content-type": "text/plain" } })).status, 415);
-        assert.equal((await fetch(endpoint, { ...post, headers, body: "x".repeat(300_000) })).status, 413);
-        assert.equal((await fetch(endpoint, { ...post, headers: { origin } })).status, 404);
-        const accepted = await fetch(endpoint, { ...post, headers });
-        assert.equal(accepted.status, 202);
-        assert.equal(accepted.headers.get("access-control-allow-origin"), origin);
-        sent.unshift(report);
-      }
+      const endpoint = metricsUrl + "/t3-infinity-perf-report";
+      const preflight = (method, from = origin) => fetch(endpoint, {
+        method: "OPTIONS",
+        headers: { origin: from, "access-control-request-method": method,
+          "access-control-request-headers": "authorization,content-type" },
+      });
+      assert.equal((await preflight("POST", "https://wrong.example.test")).status, 404);
+      assert.equal((await preflight("DELETE")).status, 405);
+      const options = await preflight("POST");
+      assert.equal(options.status, 204);
+      assert.equal(options.headers.get("access-control-allow-origin"), origin);
+      assert.equal(options.headers.get("access-control-allow-methods"), "POST");
+      assert.equal(options.headers.get("access-control-allow-headers"), "authorization, content-type");
+      const report = perfReport({ capturedAt: 0, environment: {} });
+      const post = { method: "POST", body: JSON.stringify(report) };
+      assert.equal((await fetch(endpoint, { ...post, headers: { ...headers, origin: "https://wrong.example.test" } })).status, 404);
+      assert.equal((await fetch(endpoint, { ...post, headers: { ...headers, "content-type": "text/plain" } })).status, 415);
+      assert.equal((await fetch(endpoint, { ...post, headers, body: "x".repeat(300_000) })).status, 413);
+      assert.equal((await fetch(endpoint, { ...post, headers: { origin } })).status, 404);
+      const accepted = await fetch(endpoint, { ...post, headers });
+      assert.equal(accepted.status, 202);
+      assert.equal(accepted.headers.get("access-control-allow-origin"), origin);
+      const desktop = baseUrl + "/t3-infinity-perf-report";
+      assert.equal((await fetch(desktop, { ...post, headers })).status, 404);
+      assert.equal((await fetch(desktop, {
+        method: "OPTIONS", headers: { origin, "access-control-request-method": "POST" },
+      })).status, 404);
       assert.equal((await fetch(baseUrl + "/t3-infinity-perf-reports", { headers })).status, 404);
       // A valid Desktop challenge must not turn the private route into an SPA navigation.
       const navigation = { ...headers, accept: "text/html", [challengeHeader]: randomBytes(16).toString("hex") };
       assert.equal((await fetch(baseUrl + "/t3-infinity-perf-reports", { headers: navigation })).status, 404);
       const read = await fetch(metricsUrl + "/t3-infinity-perf-reports", { headers });
       assert.equal(read.status, 200);
-      assert.deepEqual((await read.json()).reports.map(entry => entry.report), sent);
+      assert.deepEqual((await read.json()).reports.map(entry => entry.report), [report]);
     });
 });
 
-test("perf invalid JSON consumes the shared write slot before later body size or parsing checks", async () => {
-  await withServer(() => ({}), async ({ baseUrl, metricsUrl }) => {
+test("perf invalid JSON consumes the metrics write slot before later body size or parsing checks", async () => {
+  await withServer(() => ({}), async ({ metricsUrl }) => {
     const headers = { origin: "https://perf.example.test", authorization: "Bearer test-perf-token-0123456789",
       "content-type": "application/json" };
     const endpoint = metricsUrl + "/t3-infinity-perf-report";
     const post = body => fetch(endpoint, { method: "POST", headers, body });
-    assert.equal((await fetch(baseUrl + "/t3-infinity-perf-report", { method: "POST", headers, body: "{" })).status, 400);
+    assert.equal((await post("{")).status, 400);
     assert.equal((await post("{")).status, 429);
     assert.equal((await post("x".repeat(300_000))).status, 429);
     const read = () => fetch(endpoint + "s", { headers });
@@ -717,11 +739,15 @@ test("perf invalid JSON consumes the shared write slot before later body size or
   });
 });
 
-test("perf capture posts non-empty measurements to the relative Desktop route with only two listeners and stores the exact report", async () => {
-  await withServer((_, host) => ({ PERF_REPORT_ORIGIN: "http://" + host }),
-    async ({ baseUrl, metricsUrl }) => {
+test("packaged Desktop reads signed config with GET and posts the exact report directly to metrics", async () => {
+  const origin = "t3code://app";
+  await withServer(() => ({ PERF_REPORT_ORIGIN: origin }),
+    async ({ baseUrl, metricsUrl, env }) => {
+      const endpoint = metricsUrl + "/t3-infinity-perf-report";
+      writeFileSync(env.T3_INFINITY_CONFIG_FILE, JSON.stringify({ perfReportUrl: endpoint }));
+      const requests = [];
       const observers = new Map();
-      let clock = 0, finish, submission;
+      let clock = 0, finish;
       const token = "test-perf-token-0123456789";
       const capture = createPerfCapture({
         windowImpl: {
@@ -747,9 +773,16 @@ test("perf capture posts non-empty measurements to the relative Desktop route wi
           effect: { target: { getBoundingClientRect: () => ({ width: 10, height: 20 }) } } }] },
         now: () => clock, setTimeoutImpl(callback) { finish = callback; },
         async fetchImpl(path, init) {
-          const response = await fetch(new URL(path, baseUrl), { ...init, headers: { ...init.headers, origin: baseUrl } });
-          submission = { path, status: response.status };
-          return response;
+          const url = new URL(path, origin + "/");
+          requests.push([init.method, url.href, init.mode, init.credentials, init.redirect]);
+          if (url.protocol === "t3code:") {
+            // Both packaged Desktop versions reject POST before the HTTP handoff.
+            if (init.method !== "GET") return new Response(null, { status: 404 });
+            return fetch(baseUrl + url.pathname, {
+              ...init, headers: { [challengeHeader]: randomBytes(16).toString("hex") },
+            });
+          }
+          return fetch(url, { ...init, headers: { ...init.headers, origin } });
         },
       });
       const pending = capture.trigger();
@@ -761,7 +794,10 @@ test("perf capture posts non-empty measurements to the relative Desktop route wi
       finish();
       const { delivery, ...report } = await pending;
       capture.dispose();
-      assert.deepEqual(submission, { path: "/t3-infinity-perf-report", status: 202 });
+      assert.deepEqual(requests, [
+        ["GET", origin + "/t3-infinity-config.json", "same-origin", "omit", "error"],
+        ["POST", endpoint, "cors", "omit", "error"],
+      ]);
       assert.equal(delivery, "accepted");
       assert.deepEqual(report.animations, [{ playState: "running", width: 10, height: 20 }]);
       assert.equal(report.longTasks[0].duration, 60);
@@ -773,7 +809,7 @@ test("perf capture posts non-empty measurements to the relative Desktop route wi
       ]);
       assert.equal(JSON.stringify(report).includes("private"), false);
       const read = await fetch(metricsUrl + "/t3-infinity-perf-reports", {
-        headers: { origin: baseUrl, authorization: "Bearer " + token },
+        headers: { origin, authorization: "Bearer " + token },
       });
       assert.equal(read.status, 200);
       assert.deepEqual((await read.json()).reports[0].report, report);

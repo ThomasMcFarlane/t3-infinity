@@ -1,7 +1,8 @@
 import {
   MAX_ENTRIES, MAX_PERF_REPORT_BYTES, MAX_SAMPLES, MAX_SELF_TIME, MAX_STACK_DEPTH,
-  PERF_REPORT_PATH, projectEntry, projectPerfReport,
+  parsePerfReportUrl, projectEntry, projectPerfReport,
 } from "./perf-schema.mjs";
+import { RUNTIME_CONFIG_PATH } from "./t3-composer-bridge.mjs";
 
 const CAPTURE_DURATION_MS = 5_000;
 const AUTO_COOLDOWN_MS = 5 * 60_000;
@@ -101,15 +102,26 @@ function makeProfiler(win) {
   } catch { return null; } // Unsupported or disabled by document policy.
 }
 
-async function deliver(win, fetchImpl, payload, signal) {
+async function deliver(win, fetchImpl, payload, signal, perfReportUrl) {
   const token = win.__T3_INFINITY_PERF_TOKEN;
   if (!token || typeof fetchImpl !== "function") return "disabled";
+  let configured = perfReportUrl ?? win.__T3_INFINITY_PERF_REPORT_URL;
+  if (configured == null) {
+    // Only look up the signed config after capture. Never send the bearer here.
+    try {
+      const config = await fetchImpl(RUNTIME_CONFIG_PATH, {
+        method: "GET", mode: "same-origin", credentials: "omit", cache: "no-store", redirect: "error", signal,
+      });
+      if (!config.ok || signal.aborted) return "disabled";
+      configured = (await config.json())?.perfReportUrl;
+    } catch { return "disabled"; }
+  }
+  const endpoint = parsePerfReportUrl(configured);
+  if (!endpoint || signal.aborted) return "disabled";
   try {
-    const endpoint = win.__T3_INFINITY_PERF_REPORT_URL;
-    const response = await fetchImpl(endpoint ?? PERF_REPORT_PATH, {
+    const response = await fetchImpl(endpoint, {
       method: "POST",
-      // Only an explicit collector may receive a cross-origin report.
-      mode: endpoint == null ? "same-origin" : "cors",
+      mode: "cors",
       credentials: "omit",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
       body: JSON.stringify(payload),
@@ -124,6 +136,7 @@ export function createPerfCapture({
   windowImpl: win = globalThis.window,
   documentImpl: doc = globalThis.document,
   fetchImpl = globalThis.fetch,
+  perfReportUrl,
   now = () => globalThis.performance?.now?.() ?? Date.now(),
   wallNow = () => Date.now(),
   setTimeoutImpl = globalThis.setTimeout,
@@ -272,8 +285,11 @@ export function createPerfCapture({
         observers: { mutationCallbacks, resizeCallbacks },
       });
       if (signal.aborted) return null;
-      const delivery = await Promise.race([deliver(win, fetchImpl, payload, signal), cancelled]);
-      return signal.aborted ? null : { ...payload, delivery };
+      const delivery = await Promise.race([deliver(win, fetchImpl, payload, signal, perfReportUrl), cancelled]);
+      if (signal.aborted) return null;
+      const snapshot = { ...payload, delivery };
+      if (win.__t3InfinityPerfCapture === manual) win.__t3InfinityPerf = snapshot;
+      return snapshot;
     } finally {
       stop();
       active = null;
@@ -306,6 +322,7 @@ export function createPerfCapture({
     button?.removeEventListener?.("click", manual);
     button?.remove?.();
     if (win.__t3InfinityPerfCapture === manual) {
+      delete win.__t3InfinityPerf;
       delete win.__t3InfinityPerfCapture;
       delete win.__t3InfinityPerfCaptureButton;
     }

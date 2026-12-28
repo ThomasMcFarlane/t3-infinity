@@ -1,5 +1,17 @@
 export const PERF_REPORT_PATH = "/t3-infinity-perf-report";
 export const PERF_REPORTS_PATH = "/t3-infinity-perf-reports";
+
+// The signed config is public to the renderer. Keep credentials out of it
+// and never resolve a submission against Desktop's GET-only t3code: proxy.
+export function parsePerfReportUrl(value) {
+  if (typeof value !== "string" || !/^https?:\/\//i.test(value.trim())) return undefined;
+  try {
+    const url = new URL(value);
+    if (url.username || url.password || url.search || url.hash) return undefined;
+    return url.href;
+  } catch { return undefined; }
+}
+
 export const MAX_PERF_REPORT_BYTES = 256 * 1024;
 const TOP_LEVEL_KEYS = new Set(["schemaVersion","capturedAt","trigger","durationMs","buildVersion","viewport","environment","longAnimationFrames","longTasks","profiler","raf","animations","backdropFilterCount","willChangeCount","domNodeCount","iframeCount","observers"]);
 const ENTRY_KEYS = new Set(["startTime","duration","blockingDuration","styleAndLayoutStart","renderStart","sourceCharPosition","scripts"]);
