@@ -9949,6 +9949,16 @@ export function NativeBottomPill({
     const matchedQuestion = targetId
       ? regularQuestions.find((q) => q?.id === targetId)
       : null;
+    const collapseImmediatelyWithoutFlash = () => {
+      skipNextTransitionRef.current = true;
+      pendingFromHeightRef.current = null;
+      lastOpenTabRef.current = null;
+      cancelHeightTransition();
+      setExpandedInputId(null);
+      setExpandedApprovalKey(null);
+      lockedOpenTabRef.current = null;
+      setExpanded(false);
+    };
     const treatAsApproval = payload.kind === "approval"
       || Boolean(matchedHost)
       || Boolean(matchedMomento);
@@ -9965,40 +9975,56 @@ export function NativeBottomPill({
             : `host:${targetId}`;
         }
       }
-      if (!matchedHost && !matchedMomento && (targetId || resolvedKey) && !questionsLoaded) {
-        pendingOpenTargetRef.current = {
-          kind: "approval",
-          id: targetId,
-          entryKey: resolvedKey,
-          chatKey: payload.chatKey ?? chatKey ?? null,
-        };
-      } else {
+      // Strict mo-v9mt61 rule: NEVER open or flash an unrelated Questions list or another
+      // approval's list when an approval click has no real ID or its target approval is
+      // missing/expired. During async loads, wait silently until the exact target is verified.
+      if (!matchedHost && !matchedMomento) {
+        if ((targetId || resolvedKey) && !questionsLoaded) {
+          pendingOpenTargetRef.current = {
+            kind: "approval",
+            id: targetId,
+            entryKey: resolvedKey,
+            chatKey: payload.chatKey ?? chatKey ?? null,
+          };
+          // Clear any unrelated open detail immediately (without collapse hold) so the
+          // previous approval list never flashes while waiting for target verification.
+          collapseImmediatelyWithoutFlash();
+          return true;
+        }
         pendingOpenTargetRef.current = null;
+        collapseImmediatelyWithoutFlash();
+        return false;
       }
-      // If no specific ID/entryKey matched (e.g. collapsed card without ID), open the Approvals list view
-      // rather than blindly selecting the first unrelated pending item.
-      const finalKey = (matchedHost || matchedMomento || !questionsLoaded) ? resolvedKey : null;
+      pendingOpenTargetRef.current = null;
       setExpandedInputId(null);
       lockedOpenTabRef.current = "approval";
       setActiveTab("approval");
-      setExpandedApprovalKey(finalKey);
+      setExpandedApprovalKey(resolvedKey);
       setExpanded(true);
     } else {
-      const resolvedInputId = matchedQuestion
-        ? matchedQuestion.id
-        : (targetId && !questionsLoaded ? targetId : null);
-      if (!matchedQuestion && targetId && !questionsLoaded) {
-        pendingOpenTargetRef.current = {
-          kind: "question",
-          id: targetId,
-          entryKey: null,
-          chatKey: payload.chatKey ?? chatKey ?? null,
-        };
-      } else {
+      // Strict mo-v9mt61 rule: NEVER fall back to opening an unrelated Questions list when
+      // clicking a question card without a concrete ID or one that is already answered/stale/resolved.
+      if (!targetId) {
         pendingOpenTargetRef.current = null;
+        return false;
       }
-      // If no specific ID matched (e.g. collapsed card without ID), open the Input list view
-      // rather than blindly selecting an unrelated pending item or jumping to Approvals.
+      if (!matchedQuestion) {
+        if (!questionsLoaded) {
+          pendingOpenTargetRef.current = {
+            kind: "question",
+            id: targetId,
+            entryKey: null,
+            chatKey: payload.chatKey ?? chatKey ?? null,
+          };
+          collapseImmediatelyWithoutFlash();
+          return true;
+        }
+        pendingOpenTargetRef.current = null;
+        collapseImmediatelyWithoutFlash();
+        return false;
+      }
+      pendingOpenTargetRef.current = null;
+      const resolvedInputId = matchedQuestion ? matchedQuestion.id : null;
       setExpandedApprovalKey(null);
       lockedOpenTabRef.current = "input";
       setActiveTab("input");
@@ -10006,7 +10032,7 @@ export function NativeBottomPill({
       setExpanded(true);
     }
     return true;
-  }, [chatKey, captureLiveShellHeight, enrichedHostApprovals, momentoApprovals, regularQuestions, questionsLoaded]);
+  }, [chatKey, captureLiveShellHeight, cancelHeightTransition, enrichedHostApprovals, momentoApprovals, regularQuestions, questionsLoaded]);
 
   // Reconcile a deferred direct-open target once pill data finishes loading.
   useEffect(() => {
@@ -10047,8 +10073,12 @@ export function NativeBottomPill({
     }
     if (questionsLoaded) {
       pendingOpenTargetRef.current = null;
+      // Exact target approval or question was missing, answered, or expired after load.
+      // Clear any unrelated open selection and collapse cleanly so another item never stays visible.
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
+      lockedOpenTabRef.current = null;
+      setExpanded(false);
     }
   }, [chatKey, questionsLoaded, regularQuestions, momentoApprovals, enrichedHostApprovals]);
 
@@ -10067,10 +10097,12 @@ export function NativeBottomPill({
     expiredApprovals: expiredApprovalIds,
     settledQuestionIds: settledQuestionIdsRef.current,
     resolvedStatuses: resolvedCardStatusesRef.current,
+    questionsLoaded,
+    hasLoadError: Boolean(loadError),
   };
   useEffect(() => {
     notifyTranscriptCardsLiveStateChanged();
-  }, [regularQuestions, momentoApprovals, enrichedHostApprovals, expiredApprovalIds]);
+  }, [regularQuestions, momentoApprovals, enrichedHostApprovals, expiredApprovalIds, questionsLoaded, loadError]);
 
   useEffect(() => {
     const doc = globalThis.document;

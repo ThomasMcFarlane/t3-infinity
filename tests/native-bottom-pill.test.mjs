@@ -9195,7 +9195,7 @@ test("mo-ehbysv R1/R2: current-thread sidebar jump opens item detail, waits for 
   }
 });
 
-test("mo-ehbysv R3 #1: null-ID openPillItem opens list view for the requested tab instead of selecting an unrelated approval", () => {
+test("mo-ehbysv R3 #1 / mo-v9mt61 R9: null-ID question openPillItem does not expand or open an unrelated list/approval", () => {
   const host = makeStatefulReact();
   const unrelatedApproval = {
     id: "moq-appr-unrelated",
@@ -9239,10 +9239,384 @@ test("mo-ehbysv R3 #1: null-ID openPillItem opens list view for the requested ta
     title: "Collapsed question without ID",
   });
   tree = render();
-  assert.equal(tree.props["data-expanded"], "true");
+  assert.equal(tree.props["data-expanded"], "false", "null-ID question openPillItem must never expand into an unrelated list or approval");
   const backBtn = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
-  assert.equal(backBtn, null, "null-ID card must open list view, never blindly open an unrelated approval detail");
+  assert.equal(backBtn, null);
   host.cleanup();
+});
+
+test("mo-v9mt61: missing or ID-less approval openPillItem does NOT open unrelated Questions list when 0 approvals exist", () => {
+  const host = makeStatefulReact();
+  const unrelatedQuestion = {
+    id: "moq-unrelated-q",
+    status: "open",
+    title: "Railway · Senior Infrastructure Engineer",
+    chat_key: "hq0:thread-no-appr",
+    thread_key: "hq0:thread-no-appr",
+    prompts: [{ id: "p1", kind: "text", question: "Continue?" }],
+  };
+  const fakeClient = {
+    async listQuestions() { return [unrelatedQuestion]; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+  };
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey: "hq0:thread-no-appr", threadId: "thread-no-appr", environmentId: "hq0", scope: "thread" },
+      initialExpanded: false,
+      initialQuestions: [unrelatedQuestion],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return t;
+  };
+
+  let tree = render();
+  assert.equal(tree.props["data-expanded"], "false");
+
+  // 1. Missing/expired approval ID with 0 approvals -> must NOT open unrelated Questions list.
+  requestOpenPillItem({
+    kind: "approval",
+    id: "req_expired_missing",
+    entryKey: "host:req_expired_missing",
+    chatKey: "hq0:thread-no-appr",
+    title: "Expired approval",
+  });
+  tree = render();
+  assert.equal(tree.props["data-expanded"], "false", "missing/expired approval must not expand unrelated Questions list");
+
+  // 2. Null-ID approval with 0 approvals -> must NOT open unrelated Questions list.
+  requestOpenPillItem({
+    kind: "approval",
+    id: null,
+    entryKey: null,
+    chatKey: "hq0:thread-no-appr",
+    title: "Phantom approval",
+  });
+  tree = render();
+  assert.equal(tree.props["data-expanded"], "false", "ID-less approval must not expand unrelated Questions list");
+
+  host.cleanup();
+});
+
+test("mo-v9mt61 R6 #3: answered/stale question openPillItem does NOT open unrelated Questions list", async () => {
+  const chatKey = "hq0:thread-r6-stale-q";
+  const unrelatedQuestion = {
+    id: "moq-unrelated-open-q",
+    status: "open",
+    title: "Unrelated open question",
+    chat_key: chatKey,
+    thread_key: chatKey,
+    prompts: [{ id: "p1", question: "Unrelated question prompt?", input_type: "text" }],
+  };
+  const syncClient = {
+    async listQuestions() { return [unrelatedQuestion]; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+  };
+
+  // 1. Loaded state: clicking a missing/answered question ID must NOT expand unrelated Questions list.
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: syncClient,
+      context: { chatKey, threadId: "thread-r6-stale-q", environmentId: "hq0", scope: "thread" },
+      initialExpanded: false,
+      initialQuestions: [unrelatedQuestion],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return tree;
+  };
+
+  let tree = render();
+  assert.equal(tree.props["data-expanded"], "false");
+
+  requestOpenPillItem({
+    kind: "question",
+    id: "moq-already-answered",
+    entryKey: null,
+    chatKey,
+    title: "Already answered question",
+  });
+  tree = render();
+  assert.equal(tree.props["data-expanded"], "false", "answered/stale question must not open unrelated Questions list");
+  host.cleanup();
+
+  // 2. Async load: clicking a missing/answered question while loading must stay collapsed after load finishes.
+  let resolveQuestions;
+  const questionsPromise = new Promise((resolve) => { resolveQuestions = resolve; });
+  const fakeClient = {
+    listQuestionsForThread() { return questionsPromise; },
+    listQuestions() { return questionsPromise; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+  };
+  const asyncHost = makeStatefulReact();
+  const renderAsync = () => {
+    asyncHost.reset();
+    const t = NativeBottomPill({
+      React: asyncHost.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey, threadId: "thread-r6-stale-q", environmentId: "hq0", scope: "thread" },
+      initialExpanded: false,
+      initialQuestions: [],
+      disableLiveUpdates: false,
+    });
+    asyncHost.flush();
+    return t;
+  };
+
+  try {
+    renderAsync();
+    requestOpenPillItem({
+      kind: "question",
+      id: "moq-stale-async",
+      entryKey: null,
+      chatKey,
+      title: "Stale async question",
+    });
+    const whileLoading = renderAsync();
+    assert.equal(whileLoading, null, "must stay hidden/collapsed while resolving target question with no items loaded");
+
+    resolveQuestions([unrelatedQuestion]);
+    await new Promise((r) => setTimeout(r, 0));
+    renderAsync();
+    const afterLoad = renderAsync();
+    assert.equal(afterLoad.props["data-expanded"], "false", "must stay collapsed when target question is missing/answered after load");
+  } finally {
+    asyncHost.cleanup();
+  }
+});
+
+test("mo-v9mt61 R1 #2: async deferred approval open never flashes Questions or unrelated approval list when missing", async () => {
+  const runScenario = async ({ loadedItems, targetId, expectOpen, expectedMatch, forbiddenMatch }) => {
+    let resolveQuestions;
+    const questionsPromise = new Promise((resolve) => { resolveQuestions = resolve; });
+    const fakeClient = {
+      listQuestionsForThread() { return questionsPromise; },
+      listQuestions() { return questionsPromise; },
+      async listIssues() { return []; },
+      startLiveUpdates() { return () => {}; },
+    };
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const t = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: fakeClient,
+        context: { chatKey: "hq0:thread-r1-defer", threadId: "thread-r1-defer", environmentId: "hq0", scope: "thread" },
+        initialExpanded: false,
+        initialQuestions: [],
+        disableLiveUpdates: false,
+      });
+      host.flush();
+      return t;
+    };
+
+    try {
+      render();
+      requestOpenPillItem({
+        kind: "approval",
+        id: targetId,
+        entryKey: `momento:${targetId}`,
+        chatKey: "hq0:thread-r1-defer",
+        title: "Deferred approval",
+      });
+      const whileLoading = render();
+      if (whileLoading) {
+        assert.equal(
+          whileLoading.props["data-expanded"],
+          "false",
+          `must NOT expand/flash popover before async load verifies ${targetId}`,
+        );
+      }
+
+      resolveQuestions(loadedItems);
+      await new Promise((r) => setTimeout(r, 0));
+      render();
+      const afterLoad = render();
+      assert.equal(afterLoad.props["data-expanded"], expectOpen ? "true" : "false");
+      if (expectOpen && expectedMatch) {
+        const text = collectText(afterLoad);
+        assert.match(text, expectedMatch);
+        if (forbiddenMatch) {
+          assert.doesNotMatch(text, forbiddenMatch);
+        }
+      }
+    } finally {
+      host.cleanup();
+    }
+  };
+
+  // Case 1: missing/expired approval, only an unrelated question exists -> stay collapsed.
+  await runScenario({
+    targetId: "moa-missing-q-only",
+    loadedItems: [
+      {
+        id: "moq-unrelated-q",
+        status: "open",
+        title: "Unrelated question",
+        chat_key: "hq0:thread-r1-defer",
+        thread_key: "hq0:thread-r1-defer",
+        prompts: [{ id: "p1", kind: "text", question: "Continue?" }],
+      },
+    ],
+    expectOpen: false,
+  });
+
+  // Case 2: missing/expired approval, another unrelated approval exists -> stay collapsed.
+  await runScenario({
+    targetId: "moa-missing-other-appr",
+    loadedItems: [
+      {
+        id: "moq-other-appr",
+        status: "open",
+        title: "Unrelated approval",
+        chat_key: "hq0:thread-r1-defer",
+        thread_key: "hq0:thread-r1-defer",
+        approval: {
+          action: "grant_secret",
+          summary: "Do not open this unrelated approval",
+          options: [{ id: "approved", label: "Approve" }, { id: "declined", label: "Decline" }],
+        },
+        prompts: [],
+      },
+    ],
+    expectOpen: false,
+  });
+
+  // Case 3: exact target approval arrives alongside another approval -> open exact target detail.
+  await runScenario({
+    targetId: "moq-target-appr",
+    loadedItems: [
+      {
+        id: "moq-other-appr",
+        status: "open",
+        title: "Unrelated approval",
+        chat_key: "hq0:thread-r1-defer",
+        thread_key: "hq0:thread-r1-defer",
+        approval: {
+          action: "grant_secret",
+          summary: "Wrong approval summary",
+          options: [{ id: "approved", label: "Approve" }, { id: "declined", label: "Decline" }],
+        },
+        prompts: [],
+      },
+      {
+        id: "moq-target-appr",
+        status: "open",
+        title: "Target approval",
+        chat_key: "hq0:thread-r1-defer",
+        thread_key: "hq0:thread-r1-defer",
+        approval: {
+          action: "grant_secret",
+          summary: "Exact target approval summary",
+          options: [{ id: "approved", label: "Approve" }, { id: "declined", label: "Decline" }],
+        },
+        prompts: [],
+      },
+    ],
+    expectOpen: true,
+    expectedMatch: /Exact target approval summary/,
+    forbiddenMatch: /Wrong approval summary/,
+  });
+});
+
+test("mo-v9mt61 R2: missing or expired approval click during loading clears an already-open unrelated approval detail", async () => {
+  const chatKey = "hq0:thread-r2-clear";
+  const unrelatedApproval = {
+    id: "moq-unrelated-open",
+    status: "open",
+    title: "Unrelated open approval",
+    chat_key: chatKey,
+    thread_key: chatKey,
+    approval: {
+      action: "grant_secret",
+      summary: "Unrelated already-open approval summary",
+      options: [{ id: "approved", label: "Approve" }, { id: "declined", label: "Decline" }],
+    },
+    prompts: [],
+  };
+
+  let resolveQuestions;
+  const questionsPromise = new Promise((resolve) => { resolveQuestions = resolve; });
+  const fakeClient = {
+    listQuestionsForThread() { return questionsPromise; },
+    listQuestions() { return questionsPromise; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+  };
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey, threadId: "thread-r2-clear", environmentId: "hq0", scope: "thread" },
+      initialExpanded: false,
+      initialQuestions: [unrelatedApproval],
+      disableLiveUpdates: false,
+    });
+    host.flush();
+    return t;
+  };
+
+  try {
+    render();
+    // Precondition: an unrelated approval detail is ALREADY OPEN in the pill while loading.
+    requestOpenPillItem({
+      kind: "approval",
+      id: unrelatedApproval.id,
+      entryKey: `momento:${unrelatedApproval.id}`,
+      chatKey,
+      title: unrelatedApproval.title,
+    });
+    const initiallyOpen = render();
+    assert.equal(initiallyOpen.props["data-expanded"], "true", "precondition: unrelated approval detail must be open");
+    assert.match(collectText(initiallyOpen), /Unrelated already-open approval summary/);
+
+    // Click [Open] on a missing/expired approval while questionsPromise is still pending.
+    requestOpenPillItem({
+      kind: "approval",
+      id: "moa-missing-while-open",
+      entryKey: "momento:moa-missing-while-open",
+      chatKey,
+      title: "Missing approval",
+    });
+    const whileLoading = render();
+    assert.equal(whileLoading.props["data-expanded"], "false", "must clear and collapse immediately while loading");
+    assert.doesNotMatch(collectText(whileLoading), /Unrelated already-open approval summary/);
+
+    // Resolve load with only the unrelated approval present (target stays missing/expired).
+    resolveQuestions([unrelatedApproval]);
+    await new Promise((r) => setTimeout(r, 0));
+    render();
+    const afterLoad = render();
+    assert.equal(afterLoad.props["data-expanded"], "false", "must remain collapsed after missing/expired approval resolves");
+    assert.doesNotMatch(
+      collectText(afterLoad),
+      /Unrelated already-open approval summary/,
+      "must not leave the unrelated approval detail open after loading completes",
+    );
+  } finally {
+    host.cleanup();
+  }
 });
 
 test("mo-ehbysv R3 #4: sidebar jump preserves detail selection while pill data loads asynchronously", async () => {
@@ -9305,6 +9679,7 @@ test("mo-ehbysv R3 #4: sidebar jump preserves detail selection while pill data l
       },
     ]);
     await new Promise((r) => setTimeout(r, 0));
+    render();
     const tree = render();
     assert.equal(tree.props["data-expanded"], "true");
     const backBtn = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
