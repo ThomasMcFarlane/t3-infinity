@@ -151,6 +151,10 @@ class PatcherTests(unittest.TestCase):
                 "momento-bridge.mjs",
                 "t3-composer-bridge.mjs",
                 "voice-dock.mjs",
+                "gh-watcher-model.mjs",
+                "gh-watcher-view.mjs",
+                "gh-watcher-widget.mjs",
+                "gh-watcher.css",
                 "status-view-renderer.mjs",
                 "status-view-renderer.css",
             ):
@@ -166,6 +170,7 @@ class PatcherTests(unittest.TestCase):
             self.assertIn('/assets/composer-widget-slot.css', index_html)
             self.assertIn('/assets/transcript-rail.css', index_html)
             self.assertIn('/assets/status-view-renderer.css', index_html)
+            self.assertIn('/assets/gh-watcher.css', index_html)
             self.assertNotIn('/assets/momento-bar.css', index_html)
 
     def test_patch_pending_imports_sidebar_group_and_orchestrator_helpers(self):

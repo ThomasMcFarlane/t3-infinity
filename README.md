@@ -21,6 +21,40 @@ asset manifest (`assets.json`). A missing anchor stops the build.
 
 ## Features
 
+### GitHub checks in the transcript and composer
+
+A structured `t3.card.v1` result with `kind: "ci_watch"` displays a read-only
+snapshot. Expand it for workflows, jobs, steps, reviews and waits. The elapsed
+clock uses active wait start times. Finished waits use their recorded end times.
+The card shows **Duration unavailable** when a job or workflow has neither
+`durationMs` nor a start and completion time.
+
+To enable the live **GH** pill, set this field in the runtime JSON file
+(`T3_INFINITY_CONFIG_FILE`) or in `window.__T3_INFINITY_CONFIG__`.
+
+```json
+{ "ghWatcher": { "eventsUrl": "/api/dashboard/events" } }
+```
+
+Supply a same-origin route to the gh-watcher dashboard or an HTTPS stream that
+permits the client origin. Route authenticated feeds through a same-origin
+gateway. The browser uses native EventSource. Keep credentials and query
+strings out of the URL. The frontend does not proxy the dashboard.
+
+A host can also register the widget after the composer mounts.
+
+```js
+window.dispatchEvent(new CustomEvent("t3-sticky-widget-register", {
+  detail: { widgetId: "gh-watcher", eventsUrl: "/events" }
+}))
+```
+
+An empty URL removes the widget. Without a configured URL the client makes no
+dashboard requests. Split panes share one stream per URL. A sequence gap or
+disconnect retains the last snapshot until the next connection sends a new
+one. The drawer shows GitHub checks and command waits separately. Press Escape
+to close it and return focus to the pill.
+
 ### Unified reorderable sidebar groups, hover menu, and line-art icons
 
 - **Permanent top `Inbox` row**: stays pinned at the top of the sidebar with a

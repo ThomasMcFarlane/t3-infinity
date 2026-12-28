@@ -1014,6 +1014,10 @@ def apply_splits(dist: Path, write_changed) -> None:
         "voice-dock.mjs",
         "transcript-cards.mjs",
         "transcript-cards.css",
+        "gh-watcher-model.mjs",
+        "gh-watcher-view.mjs",
+        "gh-watcher-widget.mjs",
+        "gh-watcher.css",
         "status-view-renderer.mjs",
         "status-view-renderer.css",
     ):
@@ -1033,6 +1037,7 @@ def apply_splits(dist: Path, write_changed) -> None:
         '    <link rel="stylesheet" href="/assets/runtime-versions.css">\n'
         '    <link rel="stylesheet" href="/assets/environments-drawer.css">\n'
         '    <link rel="stylesheet" href="/assets/transcript-cards.css">\n'
+        '    <link rel="stylesheet" href="/assets/gh-watcher.css">\n'
         '    <link rel="stylesheet" href="/assets/status-view-renderer.css">\n'
         '    <link rel="stylesheet" href="/assets/toast-upgrade.css">\n'
         '  </head>',

@@ -11,6 +11,7 @@
  *   Pill bar tab/counter clicks remain strictly list-first per `AGENTS.md`.
  */
 
+import { buildCiWatchCard } from "./gh-watcher-view.mjs";
 import { readCardEnvelope } from "./structured-envelopes.mjs";
 import { detectLegacyCard, detectLegacyNode, legacyCardSourceKey } from "./legacy/transcript-cards.mjs";
 import {
@@ -60,6 +61,7 @@ export function resolveCardChatKey(el, fallback = null) {
 
 function cardFromEnvelope(envelope, chatKey) {
   if (!envelope) return null;
+  if (envelope.kind === "ci_watch") return { kind: envelope.kind, envelope, chatKey };
   const { kind, id, title } = envelope;
   const status = normaliseStatusLabel(envelope.status, "Closed");
   return {
@@ -84,6 +86,7 @@ export function detectTranscriptCard(rawText, options = {}) {
  */
 export function formatCardLabel(card) {
   if (!card || typeof card !== "object") return "";
+  if (card.kind === "ci_watch") return "GitHub checks";
   const prefix = card.kind === "approval" ? "Approval requested" : "Momento question";
   const title = typeof card.title === "string" && card.title.trim() ? card.title.trim() : "";
   if (!title) return prefix;
@@ -232,6 +235,7 @@ const cardClickMeta = new WeakMap();
 
 export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatKey = null } = {}) {
   if (!doc || !card) return null;
+  if (card.kind === "ci_watch") return buildCiWatchCard(doc, card.envelope);
   const kind = card.kind === "approval" ? "approval" : "question";
   const status = normaliseStatusLabel(card.status, "Open");
   const statusTone = STATUS_TONE_MAP[status] ?? "open";
@@ -1149,8 +1153,9 @@ function findMatchingExistingCardHostForRawNode(node, detected, root = null) {
     if (!host || typeof host.querySelector !== "function") return false;
     const card = host.querySelector("[data-t3-transcript-card]");
     if (!card) return false;
-    const existingKind = card.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : "question";
+    const existingKind = card.getAttribute?.("data-t3-transcript-card");
     if (existingKind !== detected.kind) return false;
+    if (existingKind === "ci_watch" && cardSources.get(host)?.key !== JSON.stringify(detected.envelope)) return false;
     const existingId = normaliseKeyPart(card.getAttribute?.("data-t3-card-id"));
     if (existingId && detected.id && existingId !== detected.id) return false;
     // Never steal a host whose raw JSON toggle is already bound to a different tool item's
@@ -1379,7 +1384,7 @@ function getCardSourceKeyFromNode(node, root) {
  * Momento questions and approval requests. Idempotent and safe to run repeatedly.
  */
 export function enhanceTranscriptContainer(root, {
-  doc = globalThis.document, liveState = null, onOpenItem = null, chatKey = null, dirtyRows = null,
+  doc = globalThis.document, liveState = null, onOpenItem = null, chatKey = null, dirtyRows = null, ciOnly = false,
 } = {}) {
   if (!root || !doc || typeof root.querySelectorAll !== "function") return 0;
   let enhancedCount = 0;
@@ -1389,7 +1394,7 @@ export function enhanceTranscriptContainer(root, {
   // to non-interactive rows.
   for (const host of root.querySelectorAll("[data-t3-card-host]")) {
     const source = cardSources.get(host);
-    if (!source) continue;
+    if (!source || (ciOnly && !source.ci)) continue;
     const { node, key } = source;
     const rawToggle = host.querySelector?.("[data-t3-card-raw-toggle]");
     let boundPayloadChanged = false;
@@ -1458,6 +1463,7 @@ export function enhanceTranscriptContainer(root, {
   const existingCards = [...root.querySelectorAll("[data-t3-transcript-card]")];
   const cardsById = new Map();
   for (const cardEl of existingCards) {
+    if (ciOnly || cardEl.getAttribute?.("data-t3-transcript-card") === "ci_watch") continue;
     const kind = cardEl.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : "question";
     const id = cardEl.getAttribute?.("data-t3-card-id") || null;
     const entryKey = cardEl.getAttribute?.("data-t3-card-entry-key") || null;
@@ -1536,6 +1542,7 @@ export function enhanceTranscriptContainer(root, {
 
     const nodeChatKey = resolveCardChatKey(node, chatKey);
     const envelope = readNodeEnvelope(node, root);
+    if (ciOnly && envelope?.kind !== "ci_watch") continue;
     const source = envelope === undefined
       ? detectLegacyNode(node, root, nodeChatKey)
       : { card: cardFromEnvelope(envelope, nodeChatKey), key: JSON.stringify(envelope) };
@@ -1554,8 +1561,10 @@ export function enhanceTranscriptContainer(root, {
       }
     }
 
-    detected.status = resolveCardStatus(detected, liveState);
-    detected.statusTone = STATUS_TONE_MAP[detected.status] ?? "open";
+    if (detected.kind !== "ci_watch") {
+      detected.status = resolveCardStatus(detected, liveState);
+      detected.statusTone = STATUS_TONE_MAP[detected.status] ?? "open";
+    }
 
     // If a collapsed native tool item already mounted its own card and now its expanded
     // raw JSON node appeared (or re-mounted after collapse/re-expand), bind/re-bind the
@@ -1564,7 +1573,7 @@ export function enhanceTranscriptContainer(root, {
     const existingRowHost = findMatchingExistingCardHostForRawNode(node, detected, root);
     if (existingRowHost) {
       const existingRowCard = existingRowHost.querySelector?.("[data-t3-transcript-card]") ?? null;
-      enrichExistingRowCard(existingRowCard, detected);
+      if (detected.kind !== "ci_watch") enrichExistingRowCard(existingRowCard, detected);
       if (existingRowCard && detected.id) {
         if (!cardsById.has(detected.id)) cardsById.set(detected.id, []);
         if (!cardsById.get(detected.id).includes(existingRowCard)) {
@@ -1591,6 +1600,7 @@ export function enhanceTranscriptContainer(root, {
       cardSources.set(host, {
         node,
         key: sourceKey,
+        ci: detected.kind === "ci_watch",
       });
       sourceNodeCardEls.set(node, cardEl);
       cardReconcilers.set(cardEl, () => {
@@ -1672,7 +1682,7 @@ function collectRowCandidates(root, rows) {
 const SOURCE_SELECTOR = CANDIDATE_SELECTOR + ", [data-t3-card-enhanced]";
 
 function affectsTranscriptCards(record, target, row) {
-  if (target.closest?.("[data-t3-card-host]") || target.closest?.("[data-t3-native-bottom-pill]")
+  if (target.closest?.(".gh-footer") || target.closest?.("[data-t3-card-host]") || target.closest?.("[data-t3-native-bottom-pill]")
     || target.closest?.("[data-sidebar-row]")) return false;
   if (record.type === "childList" && record.addedNodes.length === 1 && !record.removedNodes.length
     && record.addedNodes[0].matches?.("[data-t3-card-host]")) return false;
@@ -1703,6 +1713,7 @@ export function startTranscriptCardObserver({
   root,
   doc = globalThis.document,
   getLiveState = () => null,
+  ciOnly = false,
   onOpenItem = null,
   chatKey = null,
   MutationObserverImpl = globalThis.MutationObserver,
@@ -1710,7 +1721,7 @@ export function startTranscriptCardObserver({
   if (!root || !doc) return () => {};
 
   const runScan = () => {
-    enhanceTranscriptContainer(root, { doc, liveState: getLiveState(), onOpenItem, chatKey });
+    enhanceTranscriptContainer(root, { doc, ciOnly, liveState: getLiveState(), onOpenItem, chatKey });
   };
 
   runScan();
@@ -1765,7 +1776,7 @@ export function startTranscriptCardObserver({
     const rows = fullScan ? null : new Set(dirtyRows);
     dirtyRows.clear();
     fullScan = false;
-    enhanceTranscriptContainer(root, { doc, liveState: getLiveState(), onOpenItem, chatKey, dirtyRows: rows });
+    enhanceTranscriptContainer(root, { doc, ciOnly, liveState: getLiveState(), onOpenItem, chatKey, dirtyRows: rows });
   };
   const observer = new MutationObserverImpl((records) => {
     if (disposed || fullScan) return;
