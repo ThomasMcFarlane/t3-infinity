@@ -62,6 +62,17 @@ async function capture(browser, mode) {
         document.querySelectorAll("[data-t3-split-chat] iframe").length>=2 &&
         (!stream||document.body.innerText.includes("Processing 3."));
     },mode.includes("stream"));
+    const rule = {
+      "two-streams-plain": "will-change:auto",
+      "two-streams-layout": "contain:layout",
+      "two-streams-items": "will-change:auto",
+      "two-streams-visibility": "content-visibility:auto;contain-intrinsic-block-size:auto 1lh;overflow-clip-margin:var(--list-gutter)",
+    }[mode];
+    if (rule) await page.addStyleTag({content:
+      ".messages-timeline-scroll .chat-markdown[data-streaming] > ul:last-child" +
+      (mode.endsWith("visibility") ? " > li" : "") +
+      "{" + rule + "}" + (mode.endsWith("items") ? ".chat-markdown[data-streaming] > ul > li{position:relative;z-index:0}" : "")
+    });
     await wait(2500);
     const state = await page.evaluate(()=>{
       function describe(node) {
@@ -114,8 +125,26 @@ async function capture(browser, mode) {
       count:list.children.length, connected:list.isConnected, sameItem:list.firstElementChild===li,
       sameCode:!!code && list.querySelector("code")===code,
     })));
+    let paused;
+    if (identity) {
+      await page.evaluate(() => window.pauseReplay());
+      await wait(2500);
+      const positions = () => page.evaluate(() => window.startItems.map(([list]) => {
+        const viewport = list.closest(".messages-timeline-scroll");
+        return {items:list.childElementCount, gap:viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop};
+      }));
+      const lists = await positions();
+      const counts = await mark(true);
+      const first = await cpu(session);
+      await wait(11000);
+      const last = await cpu(session);
+      const finalCounts = await mark(false);
+      paused = {lists,first,last,counts,finalCounts,finalLists:await positions()};
+      await page.screenshot({path:output(name+"paused.png")});
+      assert.deepEqual(paused.finalLists,lists);
+    }
     const revision=execFileSync("git",["rev-parse",stage==="before"?"HEAD^":"HEAD"],{encoding:"utf8"}).trim();
-    const data={stage,identity,version,mode,revision,browser:browser.version(),errors,state,ticks,start,end,before,after,beforeMetrics,afterMetrics,counters,profile};
+    const data={stage,paused,identity,version,mode,revision,browser:browser.version(),errors,state,ticks,start,end,before,after,beforeMetrics,afterMetrics,counters,profile};
     writeFileSync(output(name+"profile.json"),JSON.stringify(data));
     writeFileSync(output(name+"trace.json.gz"),gzipSync(JSON.stringify({traceEvents:trace})));
     console.log("CPU",Object.entries(after).filter(([pid])=>before[pid]).map(([pid,d])=>[pid,d.type,100000*(d.ticks-before[pid].ticks)/ticks/(d.time-before[pid].time)]),"events",trace.length,"errors",errors.slice(0,3));
@@ -142,7 +171,7 @@ try {
     server.stdout.on("data",data=>{if(String(data).includes("web frontend listening"))resolve()});
   });
   browser=await chromium.launch({channel:"chrome",headless:true});
-  for(const mode of ["idle","working","stream","two-streams"]) {
+  for(const mode of stage==="after" ? ["two-streams","two-streams-plain","two-streams-layout","two-streams-items","two-streams-visibility"] : ["two-streams"]) {
     try { await capture(browser,mode) } catch(e){console.error(e);process.exitCode=1}
   }
 } finally {

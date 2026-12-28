@@ -59,6 +59,12 @@
     }
     return {thread,runs,messages,turnItems,attempts:[],nodes:[],subagents:[],providerSessions:[],providerThreads:[],providerTurns:[],runtimeRequests:[],plans:[],checkpointScopes:[],checkpoints:[],contextHandoffs:[],contextTransfers:[],visibleTurnItems:turnItems.map((item,i)=>({position:i+1,visibility:"local",sourceThreadId:threadId,sourceItemId:item.id,item})),updatedAt:now};
   }
+  // Pause just the provider deltas. Leave both active runs and their UI intact.
+  const streams = new Set();
+  window.pauseReplay = () => {
+    for (const timer of streams) clearInterval(timer);
+    streams.clear();
+  };
   window.WebSocket = class extends EventTarget {
     static CONNECTING=0;static OPEN=1;static CLOSING=2;static CLOSED=3;
     CONNECTING=0;OPEN=1;CLOSING=2;CLOSED=3;readyState=0;bufferedAmount=0;binaryType="blob";protocol="";extensions="";
@@ -95,6 +101,7 @@
             event({kind:"text-delta",sequence:++sequence,target:"message",id:"answer-"+thread.id,mirrorItemId:"reply-"+thread.id,offset,chunk,occurredAt:new Date().toISOString()});
             offset+=chunk.length;
           },both?65:125);
+          streams.add(timer);
         }
         return;
       }
