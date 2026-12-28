@@ -3360,7 +3360,14 @@ function WarmEmbedOverlayItem({
     }
 
     const eventTarget = mutationTarget;
-    eventTarget?.addEventListener?.("scroll", scheduleMeasure, { capture: true, passive: true });
+    const onScroll = (event) => {
+      const target = event?.target ?? null;
+      if (target && target !== eventTarget && target !== globalThis.document && typeof target.contains === "function" && placeholderEl && !target.contains(placeholderEl)) {
+        return;
+      }
+      scheduleMeasure();
+    };
+    eventTarget?.addEventListener?.("scroll", onScroll, { capture: true, passive: true });
     eventTarget?.addEventListener?.("transitionend", scheduleMeasure, { capture: true, passive: true });
     win?.addEventListener?.("resize", scheduleMeasure);
     return () => {
@@ -3370,7 +3377,7 @@ function WarmEmbedOverlayItem({
       }
       resizeObserver?.disconnect?.();
       mutationObserver?.disconnect?.();
-      eventTarget?.removeEventListener?.("scroll", scheduleMeasure, { capture: true });
+      eventTarget?.removeEventListener?.("scroll", onScroll, { capture: true });
       eventTarget?.removeEventListener?.("transitionend", scheduleMeasure, { capture: true });
       win?.removeEventListener?.("resize", scheduleMeasure);
     };
@@ -4129,13 +4136,24 @@ export function VoiceTranscriptPopover({
           }
         };
         mo = new MO((records) => {
+          let needsMeasure = false;
           for (const rec of records) {
             if (rec?.type === "childList") {
               observeOverlayItems();
-              break;
+              needsMeasure = true;
+              continue;
+            }
+            if (rec?.type === "attributes") {
+              const target = rec.target;
+              if (rec.attributeName === "style" && target?.getAttribute?.("data-visible") === "false") {
+                continue;
+              }
+              needsMeasure = true;
+            } else {
+              needsMeasure = true;
             }
           }
-          scheduleMeasure();
+          if (needsMeasure) scheduleMeasure();
         });
         observeOverlayItems();
         mo.observe(layerEl, { childList: true });
@@ -4218,13 +4236,13 @@ export function measureNaturalVoiceDockWidth(dockEl, { maxFrameWidth = null } = 
   const hasStyle = Boolean(style && typeof style === "object");
   const prevMaxWidth = hasStyle ? style.maxWidth : undefined;
   const prevWidth = hasStyle ? style.width : undefined;
+  const changedMaxWidth = hasStyle && prevMaxWidth !== "none";
+  const changedWidth = hasStyle && prevWidth !== "max-content";
   let totalWidth = 0;
   let visibleCount = 0;
   try {
-    if (hasStyle) {
-      style.maxWidth = "none";
-      style.width = "max-content";
-    }
+    if (changedMaxWidth) style.maxWidth = "none";
+    if (changedWidth) style.width = "max-content";
     for (let i = 0; i < children.length; i += 1) {
       const child = children[i];
       if (!child) continue;
@@ -4234,9 +4252,8 @@ export function measureNaturalVoiceDockWidth(dockEl, { maxFrameWidth = null } = 
         && Number.isFinite(child.firstElementChild.scrollWidth)
         ? child.firstElementChild.scrollWidth
         : 0;
-      const rw = typeof child.getBoundingClientRect === "function"
-        ? (Number.isFinite(child.getBoundingClientRect()?.width) ? child.getBoundingClientRect().width : 0)
-        : 0;
+      const rect = typeof child.getBoundingClientRect === "function" ? child.getBoundingClientRect() : null;
+      const rw = rect && Number.isFinite(rect.width) ? rect.width : 0;
       const w = Math.max(sw, innerSw, rw);
       if (w > 0) {
         totalWidth += w;
@@ -4244,10 +4261,8 @@ export function measureNaturalVoiceDockWidth(dockEl, { maxFrameWidth = null } = 
       }
     }
   } finally {
-    if (hasStyle) {
-      style.maxWidth = prevMaxWidth ?? "";
-      style.width = prevWidth ?? "";
-    }
+    if (changedMaxWidth) style.maxWidth = prevMaxWidth ?? "";
+    if (changedWidth) style.width = prevWidth ?? "";
   }
   if (visibleCount === 0 || totalWidth <= 0) return null;
   const gapWidth = Math.max(0, visibleCount - 1) * 6;
@@ -4783,7 +4798,7 @@ export function ComposerWidgetSlot({
     if (ro) ro.observe(voiceDockEl);
     const MO = globalThis.window?.MutationObserver ?? globalThis.MutationObserver;
     const mo = typeof MO === "function" ? new MO(scheduleReadWidth) : null;
-    if (mo) mo.observe(voiceDockEl, { childList: true, subtree: true, characterData: true });
+    if (mo) mo.observe(voiceDockEl, { childList: true, subtree: true });
     return () => {
       if (rafId !== null && caf) caf(rafId);
       rafId = null;

@@ -4569,3 +4569,25 @@ test("mo-t4owa4: a pane live-state change stays local and a global resolution st
     stops.forEach(stop => stop());
   }
 });
+
+test("mo-uiy4ok: startTranscriptCardObserver omits characterData so streaming text tokens do not trigger observer callbacks", () => {
+  const doc = makeFakeDoc();
+  let observedOptions = null;
+  const stop = startTranscriptCardObserver({
+    root: doc.createElement("section"),
+    doc,
+    chatKey: "env:stream-test",
+    MutationObserverImpl: class {
+      observe(_target, opts) { observedOptions = opts; }
+      disconnect() {}
+    },
+  });
+  try {
+    assert.ok(observedOptions);
+    assert.equal(Boolean(observedOptions.characterData), false);
+    assert.equal(observedOptions.childList, true);
+    assert.equal(observedOptions.attributes, true);
+  } finally {
+    stop();
+  }
+});
