@@ -472,6 +472,27 @@ test("mo-b872l4 R4 foreign-shell: each lineage step stays in its declared enviro
   assert.deepEqual(links.map(link => link.href), ["t3-thread://v2/west/middle", "t3-thread://v2/west/work"]);
 });
 
+test("mo-b872l4 R4 explicit-parent: the root outranks an intermediate parent on both cards", () => {
+  const work = { id: "work", environmentId: "west", lineage: { parentThreadId: "task-3", rootThreadId: "task-2" } };
+  const middle = { id: "task-3", environmentId: "west", lineage: { parentThreadId: "task-2", rootThreadId: "task-2" } };
+  const fields = { environmentId: "west", thread_id: "work", parent_thread_id: "task-3" };
+  for (const shells of [[work, middle], [work], [middle]]) {
+    const catalogue = { threadLookup: buildThreadLookup(shells) };
+    for (const source of [fields, { fields, source: { environmentId: "west", threadId: "work" } }]) {
+      const { links } = normaliseQuestionBlockMetadata(source, catalogue);
+      assert.deepEqual(links.map(link => [link.label, link.href]), [
+        ["Orchestrator", "t3-thread://v2/west/task-2"],
+        ["Subthread", "t3-thread://v2/west/work"],
+      ]);
+    }
+  }
+  const explicit = normaliseQuestionBlockMetadata({
+    ...fields, parent_thread_url: "t3-thread://v2/east/task-3",
+    orchestrator_thread_id: "controller", orchestrator_environment_id: "hq0",
+  }, { threadLookup: buildThreadLookup([work, middle]) });
+  assert.equal(explicit.links[0].href, "t3-thread://v2/hq0/controller");
+});
+
 test("mo-b872l4 R1: partial answer fields provide the shared question ID", () => {
   const metadata = normaliseQuestionBlockMetadata({
     id: "moq-partial",

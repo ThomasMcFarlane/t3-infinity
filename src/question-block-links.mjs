@@ -70,7 +70,7 @@ function threadShellFor(target, lookup) {
   return shell ?? null;
 }
 
-function parentTargetsFromShell(shell, childEnvironmentId) {
+function parentTargetsFromShell(shell, childEnvironmentId, immediateParent) {
   const out = [];
   const add = (value, environmentId = childEnvironmentId) => {
     if (typeof value === "string" && value.trim()) {
@@ -91,6 +91,9 @@ function parentTargetsFromShell(shell, childEnvironmentId) {
     add(rootId, value?.rootEnvironmentId ?? value?.root_environment_id
       ?? (rootId === parentId ? value?.parentEnvironmentId : null) ?? childEnvironmentId);
   }
+  // A card can name a direct parent even if the child shell is unavailable.
+  // Follow that parent only when the child has no usable root.
+  if (immediateParent?.ok) out.push(immediateParent);
   const addObject = (value) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     add(value.threadKey ?? value.thread_key ?? value.chatKey ?? value.chat_key
@@ -126,22 +129,19 @@ function parentTargetsFromShell(shell, childEnvironmentId) {
   return out;
 }
 
-function resolveCatalogueParent(originThread, lookup) {
-  if (!originThread?.ok || !lookup) return null;
-  let current = originThread;
-  let shell = threadShellFor(current, lookup);
-  let parent = null;
+function resolveOrchestrator(originThread, immediateParent, lookup) {
+  let current = originThread.ok ? originThread : immediateParent;
   const seen = new Set();
-  while (shell && !seen.has(current.chatKey ?? `${current.environmentId}:${current.threadId}`)) {
-    seen.add(current.chatKey ?? `${current.environmentId}:${current.threadId}`);
-    const candidate = parentTargetsFromShell(shell, current.environmentId).map((value) =>
+  while (current.ok) {
+    seen.add(current.chatKey);
+    const shell = threadShellFor(current, lookup);
+    const parent = current === originThread ? immediateParent : null;
+    const candidate = parentTargetsFromShell(shell, current.environmentId, parent).map((value) =>
       threadTarget(value, lookup)).find((target) => target.ok && !seen.has(target.chatKey));
     if (!candidate) break;
-    parent = candidate;
     current = candidate;
-    shell = threadShellFor(current, lookup);
   }
-  return parent;
+  return current;
 }
 
 function safeQuestionIconUrl(value) {
@@ -190,22 +190,27 @@ export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatal
     environmentId: fields.subthread_environment_id ?? fields.subthreadEnvironmentId
       ?? fields.thread_environment_id ?? fields.threadEnvironmentId ?? environmentId,
   }, catalogue.threadLookup);
-  const parent = threadTarget({
-    href: fields.orchestrator_thread_url ?? fields.orchestratorThreadUrl ?? fields.parent_thread_url ?? fields.parentThreadUrl
-      ?? fields.orchestrator_thread_link ?? fields.parent_thread_link,
-    threadKey: fields.orchestrator_thread_key ?? fields.parent_thread_key,
-    threadId: fields.orchestrator_thread_id ?? fields.orchestratorThreadId ?? fields.parent_thread_id ?? fields.parentThreadId,
+  const explicitOrchestrator = threadTarget({
+    href: fields.orchestrator_thread_url ?? fields.orchestratorThreadUrl ?? fields.orchestrator_thread_link,
+    threadKey: fields.orchestrator_thread_key,
+    threadId: fields.orchestrator_thread_id ?? fields.orchestratorThreadId,
     environmentId: fields.orchestrator_environment_id ?? fields.orchestratorEnvironmentId
-      ?? fields.parent_environment_id ?? fields.parentEnvironmentId ?? environmentId ?? originThread.environmentId,
+      ?? environmentId ?? originThread.environmentId,
   }, catalogue.threadLookup);
-  const distinctParent = parent.ok && (!originThread.ok || parent.chatKey !== originThread.chatKey);
+  const immediateParent = threadTarget({
+    href: fields.parent_thread_url ?? fields.parentThreadUrl ?? fields.parent_thread_link,
+    threadKey: fields.parent_thread_key,
+    threadId: fields.parent_thread_id ?? fields.parentThreadId,
+    environmentId: fields.parent_environment_id ?? fields.parentEnvironmentId ?? environmentId ?? originThread.environmentId,
+  }, catalogue.threadLookup);
   const links = [];
   function addThread(label, { ok, environmentId, threadId }) {
     if (!ok || !environmentId?.isWellFormed() || !threadId?.isWellFormed()) return;
     const href = `t3-thread://v2/${encodeURIComponent(environmentId)}/${encodeURIComponent(threadId)}`;
     links.push({ kind: "thread", label, href, target: { environmentId, threadId } });
   }
-  const orchestrator = distinctParent ? parent : (resolveCatalogueParent(originThread, catalogue.threadLookup) ?? originThread);
+  const orchestrator = explicitOrchestrator.ok ? explicitOrchestrator
+    : resolveOrchestrator(originThread, immediateParent, catalogue.threadLookup);
   addThread("Orchestrator", orchestrator);
   if (orchestrator.ok && originThread.ok && originThread.chatKey !== orchestrator.chatKey) {
     addThread("Subthread", originThread);
