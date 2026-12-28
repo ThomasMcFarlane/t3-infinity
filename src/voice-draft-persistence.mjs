@@ -1064,9 +1064,25 @@ export function installComposerDraftPersistence({
     return () => {};
   }
 
+  const maxRestoredOwners = 256;
   const timersByOwner = new Map();
   const latestTextByOwner = new Map();
   const restoredOwners = new Set();
+
+  function markOwnerRestored(ownerKey) {
+    if (!ownerKey) return;
+    if (restoredOwners.has(ownerKey)) {
+      restoredOwners.delete(ownerKey);
+      restoredOwners.add(ownerKey);
+      return;
+    }
+    restoredOwners.add(ownerKey);
+    while (restoredOwners.size > maxRestoredOwners) {
+      const oldest = restoredOwners.values().next().value;
+      if (oldest === undefined) break;
+      restoredOwners.delete(oldest);
+    }
+  }
 
   function flushOwner(ownerKey) {
     const timer = timersByOwner.get(ownerKey);
@@ -1120,7 +1136,7 @@ export function installComposerDraftPersistence({
       timersByOwner.delete(ownerKey);
     }
     latestTextByOwner.delete(ownerKey);
-    restoredOwners.add(ownerKey);
+    markOwnerRestored(ownerKey);
     clearThreadAllDraftRecovery(ownerKey, { storageImpl, audioStore });
   }
 
@@ -1150,7 +1166,7 @@ export function installComposerDraftPersistence({
     if (!element || !isComposerElement(element)) return false;
     const ownerKey = resolveActiveThreadChatKey(element, windowImpl);
     if (!ownerKey || restoredOwners.has(ownerKey)) return false;
-    restoredOwners.add(ownerKey);
+    markOwnerRestored(ownerKey);
 
     const snapshot = await loadThreadRecoverySnapshot(ownerKey, { storageImpl, audioStore, now });
     if (!snapshot) return false;
@@ -1206,13 +1222,65 @@ export function installComposerDraftPersistence({
   windowImpl.addEventListener?.("beforeunload", flushAll);
 
   let observer = null;
+  let scanFrame = null;
+  const rafImpl = typeof windowImpl?.requestAnimationFrame === "function"
+    ? (cb) => windowImpl.requestAnimationFrame(cb)
+    : (typeof globalThis.requestAnimationFrame === "function" ? (cb) => globalThis.requestAnimationFrame(cb) : null);
+  const cafImpl = typeof windowImpl?.cancelAnimationFrame === "function"
+    ? (id) => windowImpl.cancelAnimationFrame(id)
+    : (typeof globalThis.cancelAnimationFrame === "function" ? (id) => globalThis.cancelAnimationFrame(id) : null);
+  const COMPOSER_SELECTOR = '[data-chat-composer-form="true"] textarea, [data-chat-composer-form="true"] [contenteditable="true"], [data-chat-composer-form="true"] [contenteditable=""]';
+
+  function hasPotentialComposerMount(records) {
+    if (!Array.isArray(records) || records.length === 0) return true;
+    for (const record of records) {
+      const addedNodes = record?.addedNodes;
+      if (!addedNodes || addedNodes.length === 0) continue;
+      for (const node of addedNodes) {
+        if (!node || node.nodeType !== 1) continue;
+        const tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+        if (
+          tag === "TEXTAREA"
+          || node.isContentEditable === true
+          || node.getAttribute?.("contenteditable") === "true"
+          || node.getAttribute?.("contenteditable") === ""
+          || node.matches?.('[data-chat-composer-form="true"]')
+          || node.matches?.(COMPOSER_SELECTOR)
+          || Boolean(node.querySelector?.(COMPOSER_SELECTOR))
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function scheduleScanComposers() {
+    if (scanFrame !== null) return;
+    if (rafImpl) {
+      scanFrame = rafImpl(() => {
+        scanFrame = null;
+        scanComposers();
+      });
+    } else {
+      scanComposers();
+    }
+  }
+
   if (typeof MutationObserver === "function" && documentImpl.body) {
-    observer = new MutationObserver(() => scanComposers());
+    observer = new MutationObserver((records) => {
+      if (!hasPotentialComposerMount(records)) return;
+      scheduleScanComposers();
+    });
     observer.observe(documentImpl.body, { childList: true, subtree: true });
   }
   scanComposers();
 
   return () => {
+    if (scanFrame !== null && cafImpl) {
+      cafImpl(scanFrame);
+      scanFrame = null;
+    }
     flushAll();
     documentImpl.removeEventListener("input", onInputOrChange, true);
     documentImpl.removeEventListener("change", onInputOrChange, true);

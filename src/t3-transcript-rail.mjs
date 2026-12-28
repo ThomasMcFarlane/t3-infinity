@@ -33,15 +33,51 @@ export function getSharedMarkerCache() {
 }
 
 // Per-thread seen sourceId sets (in-memory for the session, matching Ergon v6 `tlSeen`).
+// Bounded with LRU eviction across threads and per-thread source IDs to prevent
+// unbounded growth over multi-hour sessions.
+const MAX_SEEN_THREADS = 64;
+const MAX_SEEN_PER_THREAD = 500;
 const seenByThread = new Map();
 function getSeenSet(threadKey) {
   const key = threadKey || "__default__";
   let set = seenByThread.get(key);
-  if (!set) {
-    set = new Set();
+  if (set) {
+    seenByThread.delete(key);
     seenByThread.set(key, set);
+    return set;
+  }
+  set = new Set();
+  seenByThread.set(key, set);
+  while (seenByThread.size > MAX_SEEN_THREADS) {
+    const oldestKey = seenByThread.keys().next().value;
+    if (oldestKey === undefined) break;
+    seenByThread.delete(oldestKey);
   }
   return set;
+}
+
+export function markRailSourceSeen(threadKey, sourceId) {
+  if (!sourceId) return;
+  const seenSet = getSeenSet(threadKey);
+  if (seenSet.has(sourceId)) {
+    seenSet.delete(sourceId);
+  }
+  seenSet.add(sourceId);
+  while (seenSet.size > MAX_SEEN_PER_THREAD) {
+    const oldestId = seenSet.values().next().value;
+    if (oldestId === undefined) break;
+    seenSet.delete(oldestId);
+  }
+}
+
+export function getRailSeenStatsForTest() {
+  let totalSources = 0;
+  for (const set of seenByThread.values()) totalSources += set.size;
+  return { threads: seenByThread.size, totalSources };
+}
+
+export function resetRailSeenForTest() {
+  seenByThread.clear();
 }
 
 export function isInboxThreadShell(thread) {
@@ -688,6 +724,12 @@ export function T3TranscriptRail({
   );
 
   useEffect(() => {
+    const activeKeys = new Set(faviconTargets.map(faviconLookupKey));
+    for (const existingKey of [...resolvedFaviconsRef.current.keys()]) {
+      if (!activeKeys.has(existingKey)) {
+        resolvedFaviconsRef.current.delete(existingKey);
+      }
+    }
     if (
       !isInbox ||
       !faviconTargets.length ||
@@ -891,9 +933,8 @@ export function T3TranscriptRail({
           userMovedRef.current,
         );
         if (newlySeen.length > 0) {
-          const seenSet = getSeenSet(threadKey);
           for (const sourceId of newlySeen) {
-            seenSet.add(sourceId);
+            markRailSourceSeen(threadKey, sourceId);
             view.updateSourceState(sourceId, "seen", { fromState: "new" });
           }
         }

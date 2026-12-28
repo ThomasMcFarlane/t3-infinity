@@ -1140,6 +1140,16 @@ export function createVoiceDockStore({
     return version;
   }
 
+  function touchVoiceDockMap(map, key, value, maxSize) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > maxSize) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+  }
+
   function isPlainIdleVoiceSnapshot(snapshot) {
     return (
       !snapshot.active
@@ -1188,7 +1198,7 @@ export function createVoiceDockStore({
     }
     const signature = JSON.stringify(snapshot);
     if (prev && prev.signature === signature) return;
-    voiceStatusByChat.set(chatKey, { snapshot, signature });
+    touchVoiceDockMap(voiceStatusByChat, chatKey, { snapshot, signature }, 64);
     notifyVoiceStatus();
     if (prevSettingsFallback !== nextSettingsFallback) {
       notify();
@@ -1234,7 +1244,7 @@ export function createVoiceDockStore({
     if (nextAct.transcript === null && nextAct.level === null) {
       voiceActivityByChat.delete(resolvedChatKey);
     } else {
-      voiceActivityByChat.set(resolvedChatKey, nextAct);
+      touchVoiceDockMap(voiceActivityByChat, resolvedChatKey, nextAct, 64);
     }
 
     if (levelOnlyThrottled) return;
@@ -1261,8 +1271,14 @@ export function createVoiceDockStore({
       level: nextLevel,
       elapsedMs: nextElapsedMs,
     });
-    voiceStatusByChat.set(resolvedChatKey, { snapshot: updatedSnap, signature: null });
-    notifyVoiceStatus();
+    touchVoiceDockMap(voiceStatusByChat, resolvedChatKey, { snapshot: updatedSnap, signature: null }, 64);
+    // Only notify voiceStatusListeners (e.g. LiveVoiceTranscriptPopover) when
+    // the transcript actually changes or when someone is actively subscribed.
+    // Level-only ticks from 60fps audio metering do not alter the transcript UI
+    // and previously forced React re-renders + layout reads 20x/sec during recording.
+    if (transcriptChanged && voiceStatusListeners.size > 0) {
+      notifyVoiceStatus();
+    }
   }
 
   const idleVoiceStatusCache = new Map();

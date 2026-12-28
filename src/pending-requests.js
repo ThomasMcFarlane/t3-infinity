@@ -357,6 +357,9 @@ function extractThreadMetadata(thread, projection = null) {
   };
 }
 
+const MAX_THREAD_METADATA_ENTRIES = 512;
+const MAX_REQUEST_HISTORY_ENTRIES = 512;
+
 function getThreadMetadataMap() {
   if (!(globalThis.__t3ThreadMetadata instanceof Map)) {
     globalThis.__t3ThreadMetadata = new Map();
@@ -389,8 +392,33 @@ function publishThreadMetadata(key, next) {
   ) {
     return false;
   }
+  if (store.has(key)) {
+    store.delete(key);
+  }
   store.set(key, merged);
+  while (store.size > MAX_THREAD_METADATA_ENTRIES) {
+    const oldest = store.keys().next().value;
+    if (oldest === undefined) break;
+    store.delete(oldest);
+  }
   return true;
+}
+
+function pruneThreadMetadataForConnected(shellByKey, connected) {
+  if (!(globalThis.__t3ThreadMetadata instanceof Map) || connected.size === 0) return false;
+  const store = globalThis.__t3ThreadMetadata;
+  let pruned = false;
+  for (const key of [...store.keys()]) {
+    if (shellByKey.has(key)) continue;
+    const colonIdx = typeof key === "string" ? key.indexOf(":") : -1;
+    if (colonIdx <= 0) continue;
+    const envId = key.slice(0, colonIdx);
+    if (connected.has(envId)) {
+      store.delete(key);
+      pruned = true;
+    }
+  }
+  return pruned;
 }
 
 let threadMetadataEventScheduled = false;
@@ -450,6 +478,28 @@ function newerRequest(a, b) {
   return a.time > b.time;
 }
 
+function setRequestHistory(history, key, value) {
+  if (history.has(key)) {
+    history.delete(key);
+  }
+  history.set(key, value);
+  while (history.size > MAX_REQUEST_HISTORY_ENTRIES) {
+    let evicted = false;
+    for (const [candidateKey, entry] of history) {
+      if (!entry?.active) {
+        history.delete(candidateKey);
+        evicted = true;
+        break;
+      }
+    }
+    if (!evicted) {
+      const oldest = history.keys().next().value;
+      if (oldest === undefined) break;
+      history.delete(oldest);
+    }
+  }
+}
+
 // A thread refresh does not advance the version of a pending request.
 // Keep the closure even after a newer version appears, since either stream
 // can fall back to the old version again.
@@ -457,17 +507,17 @@ function runtimeRequestOpen(history, key, version, closed, expiresAt, expired) {
   const prior = history.get(key);
   if (prior?.closed && !newerRequest(version, prior.closed)) return false;
   if (closed) {
-    if (!prior?.active || !newerRequest(prior.active, version)) history.set(key, { closed: version });
+    if (!prior?.active || !newerRequest(prior.active, version)) setRequestHistory(history, key, { closed: version });
     return false;
   }
   const active = prior?.active && !newerRequest(version, prior.active) ? prior.active : null;
   const deadline = active?.expiresAt ?? (active && newerRequest(active, version) ? null : expiresAt);
   if (deadline != null && expired({ expiresAt: deadline })) {
-    history.set(key, { closed: { time: deadline, revision: active?.revision ?? version.revision } });
+    setRequestHistory(history, key, { closed: { time: deadline, revision: active?.revision ?? version.revision } });
     return false;
   }
   if ((prior || deadline != null) && (!active || active.expiresAt !== deadline)) {
-    history.set(key, { closed: prior?.closed, active: { ...(active ?? version), expiresAt: deadline } });
+    setRequestHistory(history, key, { closed: prior?.closed, active: { ...(active ?? version), expiresAt: deadline } });
   }
   return true;
 }
@@ -773,6 +823,9 @@ export function createTrialPendingAtom(
           updatedAt: thread.updatedAt ?? thread.source?.updatedAt,
         });
       }
+    }
+    if (pruneThreadMetadataForConnected(shellByKey, connected)) {
+      metadataChanged = true;
     }
     if (metadataChanged) notifyThreadMetadataChanged();
     const cardsByThread = Map.groupBy(visibleCards, card => card.threadKey);

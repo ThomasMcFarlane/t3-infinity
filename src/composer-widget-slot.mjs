@@ -909,6 +909,7 @@ export function createPinnedWidgetStore({
   storagePrefix = PINNED_WIDGET_STORAGE_PREFIX,
   maxEntryBytes = MAX_PERSISTED_ENTRY_BYTES,
   maxProcessedDirectives = MAX_PROCESSED_DIRECTIVES,
+  maxCachedChats = 256,
   isTrustedFrame = (source, event) => isTrustedComposerFrame(source, documentImpl, event, windowImpl),
   attentionStore = null,
   attentionFeedRegistry = null,
@@ -919,6 +920,22 @@ export function createPinnedWidgetStore({
   const hydratedChats = new Set();
   const listeners = new Set();
   let listening = false;
+  const cachedChatLimit = Number.isInteger(maxCachedChats) && maxCachedChats > 0 ? maxCachedChats : 256;
+
+  function touchCachedChat(chatKey) {
+    if (!chatKey) return;
+    if (hydratedChats.has(chatKey)) {
+      hydratedChats.delete(chatKey);
+    }
+    hydratedChats.add(chatKey);
+    while (hydratedChats.size > cachedChatLimit) {
+      const oldest = hydratedChats.values().next().value;
+      if (oldest === undefined) break;
+      hydratedChats.delete(oldest);
+      widgetsByChat.delete(oldest);
+      processedDirectivesByChat.delete(oldest);
+    }
+  }
 
   function notify() {
     for (const listener of listeners) listener();
@@ -929,8 +946,12 @@ export function createPinnedWidgetStore({
   }
 
   function hydrateChat(chatKey) {
-    if (!chatKey || hydratedChats.has(chatKey)) return;
-    hydratedChats.add(chatKey);
+    if (!chatKey) return;
+    if (hydratedChats.has(chatKey)) {
+      touchCachedChat(chatKey);
+      return;
+    }
+    touchCachedChat(chatKey);
     if (!storage) return;
 
     let raw = null;
@@ -3357,6 +3378,15 @@ function WarmEmbedOverlayItem({
                 || el.closest?.('textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]')) {
                 return false;
               }
+              if (el.closest?.("[data-timeline-row-id]")) {
+                return false;
+              }
+              if (el.closest?.(".t3-composer-voice-dock, [data-t3-voice-status-docked]")) {
+                const attr = record?.type === "attributes" ? record.attributeName : null;
+                if (attr !== "data-voice-dock-active" && attr !== "data-voice-joined" && attr !== "data-voice-join-mode") {
+                  return false;
+                }
+              }
             }
             return true;
           });
@@ -4393,6 +4423,8 @@ function HostedInsetVoiceDock({
   }, []);
 
   useLayoutEffectHook(() => {
+    let lastNaturalMeasureKey = "";
+    let lastNaturalMeasureAt = 0;
     const measure = () => {
       const layerEl = layerRef?.current;
       if (!layerEl) return;
@@ -4417,11 +4449,20 @@ function HostedInsetVoiceDock({
         return;
       }
 
-      const naturalWidth = measureNaturalVoiceDockWidth(dockElRef.current, {
-        maxFrameWidth: overlayRect.width,
-      });
-      if (naturalWidth !== null) {
-        onMeasureWidthRef.current?.(naturalWidth);
+      const dockNode = dockElRef.current;
+      const dockChildCount = dockNode?.children?.length ?? 0;
+      const dockWidthNow = typeof dockNode?.offsetWidth === "number" ? dockNode.offsetWidth : -1;
+      const naturalMeasureKey = `${dockChildCount}:${dockWidthNow}:${Math.round(overlayRect.width)}`;
+      const nowMs = Date.now();
+      if (naturalMeasureKey !== lastNaturalMeasureKey || (nowMs - lastNaturalMeasureAt) >= 250) {
+        lastNaturalMeasureKey = naturalMeasureKey;
+        lastNaturalMeasureAt = nowMs;
+        const naturalWidth = measureNaturalVoiceDockWidth(dockNode, {
+          maxFrameWidth: overlayRect.width,
+        });
+        if (naturalWidth !== null) {
+          onMeasureWidthRef.current?.(naturalWidth);
+        }
       }
 
       const next = computeInsetVoiceDockStyle({
@@ -4492,18 +4533,26 @@ function HostedInsetVoiceDock({
         }
       };
       mo = new MO((records) => {
+        let sawChildList = false;
+        let hasRelevant = false;
         for (const rec of records) {
           if (rec?.type === "childList") {
-            observeOverlayItems();
-            break;
+            sawChildList = true;
+            hasRelevant = true;
+            continue;
           }
+          if (rec?.type === "attributes" && rec.attributeName === "style") {
+            if (rec.target?.getAttribute?.("data-visible") !== "true") continue;
+          }
+          hasRelevant = true;
         }
-        scheduleMeasure();
+        if (sawChildList) observeOverlayItems();
+        if (hasRelevant) scheduleMeasure();
       });
       observeOverlayItems();
       mo.observe(layerEl, { childList: true });
       if (dockElRef.current) {
-        mo.observe(dockElRef.current, { childList: true, subtree: true, characterData: true });
+        mo.observe(dockElRef.current, { childList: true });
       }
     }
     win?.addEventListener?.("resize", scheduleMeasure);
@@ -4625,6 +4674,12 @@ export function ComposerWidgetSlot({
   );
 
   useEffect(() => {
+    const activeKeys = new Set(faviconTargets.map(projectFaviconCacheKey).filter(Boolean));
+    for (const existingKey of [...resolvedFaviconsRef.current.keys()]) {
+      if (!activeKeys.has(existingKey)) {
+        resolvedFaviconsRef.current.delete(existingKey);
+      }
+    }
     if (
       faviconTargets.length === 0
       || typeof faviconAtomFamily !== "function"
@@ -4814,7 +4869,7 @@ export function ComposerWidgetSlot({
     if (ro) ro.observe(voiceDockEl);
     const MO = globalThis.window?.MutationObserver ?? globalThis.MutationObserver;
     const mo = typeof MO === "function" ? new MO(scheduleReadWidth) : null;
-    if (mo) mo.observe(voiceDockEl, { childList: true, subtree: true });
+    if (mo) mo.observe(voiceDockEl, { childList: true });
     return () => {
       if (rafId !== null && caf) caf(rafId);
       rafId = null;
@@ -4856,22 +4911,27 @@ export function ComposerWidgetSlot({
   }, [voiceDockActive]);
 
   const [embedVisibility, setEmbedVisibility] = useState(() => ({}));
+  const updateEmbedVisibility = useCallback((visKey, visible) => {
+    setEmbedVisibility((prev) => {
+      const next = Boolean(visible);
+      if (prev[visKey] === next) return prev;
+      const updated = { ...prev, [visKey]: next };
+      const keys = Object.keys(updated);
+      if (keys.length > 64) {
+        const trimmed = {};
+        const keepKeys = keys.slice(keys.length - 64);
+        for (const k of keepKeys) trimmed[k] = updated[k];
+        return trimmed;
+      }
+      return updated;
+    });
+  }, []);
   const handleVisibilityChange = useCallback((widgetId, visible, targetChatKey = chatKey) => {
-    const visKey = `${targetChatKey ?? ""}\0${widgetId}`;
-    setEmbedVisibility((prev) => {
-      const next = Boolean(visible);
-      if (prev[visKey] === next) return prev;
-      return { ...prev, [visKey]: next };
-    });
-  }, [chatKey]);
+    updateEmbedVisibility(`${targetChatKey ?? ""}\0${widgetId}`, visible);
+  }, [chatKey, updateEmbedVisibility]);
   const handleNativeVisibilityChange = useCallback((widgetId, visible, targetChatKey = chatKey) => {
-    const visKey = `${targetChatKey ?? ""}\0native:${widgetId}`;
-    setEmbedVisibility((prev) => {
-      const next = Boolean(visible);
-      if (prev[visKey] === next) return prev;
-      return { ...prev, [visKey]: next };
-    });
-  }, [chatKey]);
+    updateEmbedVisibility(`${targetChatKey ?? ""}\0native:${widgetId}`, visible);
+  }, [chatKey, updateEmbedVisibility]);
 
   const placeholderRefs = useRef(new Map());
   const subscribePaneId = useCallback(
