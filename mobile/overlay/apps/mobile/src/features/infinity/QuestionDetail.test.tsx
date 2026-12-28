@@ -47,13 +47,19 @@ it.each([
   expect(container.querySelector("button")?.textContent).toContain("Retry");
 });
 
-it.each([0, Date.now() - 60000, Date.now() + 60000])(
-  "checks the numeric approval deadline %i before enabling Approve",
-  async (deadline) => {
-    const container = await renderDetail({ ...summary, approval: { expires_at: deadline } });
+it.each([
+  { approval: { expires_at: 0 }, disabled: true },
+  { approval: { expires_at: Date.now() - 60000 }, disabled: true },
+  { approval: { expires_at: Date.now() + 60000 }, disabled: false },
+  { approval: {}, expiresAt: Date.now() - 60000, disabled: true },
+  { approval: {}, expiresAt: Date.now() + 60000, disabled: false },
+])(
+  "checks the numeric deadline before enabling Approve for %j",
+  async ({ disabled, ...fields }) => {
+    const container = await renderDetail({ ...summary, ...fields });
     const approve = Array.from(container.querySelectorAll("button")).find(
       (button) => button.textContent === "Approve",
     );
-    expect(approve?.disabled).toBe(deadline <= Date.now());
+    expect(approve?.disabled).toBe(disabled);
   },
 );
