@@ -1570,36 +1570,64 @@ test("CustomGroupCreator modal includes Compact mode checkbox and persists initi
   });
 });
 
-test("section counts have the full row until hover, focus, or an open menu needs the actions", () => {
+test("section actions reserve flow width so hover never shifts the chevron or count (mo-eovmwk)", () => {
   const css = readFileSync(new URL("../src/chat-splits.css", import.meta.url), "utf8");
   const resting = css.match(/^\.t3-section-actions\s*\{([^}]+)\}/m)?.[1];
   assert.match(css, /\.t3-section-drag\s*\{[^}]*position:\s*relative;/);
-  assert.match(resting, /position:\s*absolute;/);
+  assert.match(resting, /position:\s*static;/);
+  assert.match(resting, /width:\s*max-content;/);
   assert.match(resting, /opacity:\s*0;/);
   assert.match(resting, /pointer-events:\s*none;/);
+  assert.doesNotMatch(resting, /position:\s*absolute;/);
+  assert.doesNotMatch(css, /@keyframes\s+t3-section-actions-reveal/);
   assert.match(css, /\.t3-section-drag > :first-child \.tabular-nums\s*\{[^}]*flex-shrink:\s*0;/);
   assert.match(css, /:has\(> \.tabular-nums:last-child\)::after\s*\{[^}]*content: "";[^}]*flex: 0 0 calc\(var\(--spacing\) \* 3\);/);
 
   assert.doesNotMatch(css, /\.t3-section-drag:has\(:focus-visible\)\s+\.t3-section-actions/);
   for (const state of [":hover", ":focus-within:not([data-pointer-toggle])", '[data-menu-open="true"]']) {
     const selector = `.t3-section-drag${state} .t3-section-actions`;
-    const rule = css.split("}").find((block) => block.includes(selector) && block.includes("position: static"));
-    assert.match(rule, /position:\s*static;/, selector);
+    const rule = css.split("}").find((block) => block.includes(selector) && block.includes("pointer-events: auto"));
+    assert.ok(rule, selector);
     assert.match(rule, /opacity:\s*1;/, selector);
     assert.match(rule, /pointer-events:\s*auto;/, selector);
   }
   assert.match(css, /@media\s*\(hover:\s*none\)[\s\S]*?\.t3-section-actions\s*\{[^}]*position:\s*static;/);
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?\.t3-section-actions\s*\{[^}]*transition:\s*none;/);
 });
 
-test("quick clicks keep the resting count and chevron on the header until hover actions are ready", () => {
+test("orchestrator chevron toggle disables drag and stops pointerdown propagation inside draggable rows (mo-eovmwk)", () => {
+  withMemoryStorage(() => {
+    const jsx = (type, props, key) => ({ type, props, key });
+    const row = orchestratorParentRow(jsx, "hq0:orch-drag", jsx("div", { "data-testid": "sidebar-row-card" }), {
+      expanded: false,
+      childCount: 2,
+      compact: true,
+    });
+    const findToggle = (node) => {
+      if (!node || typeof node !== "object") return null;
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const found = findToggle(item);
+          if (found) return found;
+        }
+        return null;
+      }
+      if (node.type === "button" && node.props?.className === "t3-orchestrator-toggle") return node;
+      return findToggle(node.props?.children);
+    };
+    const toggle = findToggle(row);
+    assert.ok(toggle, "expected .t3-orchestrator-toggle");
+    assert.equal(toggle.props.draggable, false);
+    let pdStopped = false;
+    let mdStopped = false;
+    toggle.props.onPointerDown({ stopPropagation: () => { pdStopped = true; } });
+    toggle.props.onMouseDown({ stopPropagation: () => { mdStopped = true; } });
+    assert.equal(pdStopped, true);
+    assert.equal(mdStopped, true);
+  });
   const css = readFileSync(new URL("../src/chat-splits.css", import.meta.url), "utf8");
-  const hold = css.match(/@keyframes t3-section-actions-reveal\s*\{\s*from\s*\{([^}]+)\}/)?.[1];
-  assert.match(hold, /position:\s*absolute;/, "the header still spans the row");
-  assert.match(hold, /opacity:\s*0;/);
-  assert.match(hold, /pointer-events:\s*none;/, "neither action can intercept a click");
-  assert.match(css, /@media \(hover: hover\)\s*\{\s*\.t3-section-drag:hover \.t3-section-actions\s*\{\s*animation: t3-section-actions-reveal \d+ms step-end;/);
-  assert.match(css, /:has\(> button:active\) \.t3-section-actions\s*\{\s*animation-play-state: paused;/);
-  assert.match(css, /:focus-within:not\(\[data-pointer-toggle\]\) \.t3-section-actions,[^{]+\{\s*animation: none;/);
+  assert.match(css, /\.t3-orchestrator-row:has\(:focus-visible\)\s+\.t3-orchestrator-toggle/);
+  assert.match(css, /\.t3-orchestrator-child:has\(:focus-visible\)\s+\.t3-orchestrator-toggle/);
 });
 
 test("pointer down on a keyboard-focused header suppresses actions until the next key or blur", () => {
