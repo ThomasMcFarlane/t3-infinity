@@ -36,6 +36,7 @@ import {
 import { setHostOpenThreadHandler } from "../src/t3-composer-bridge.mjs";
 import { buildProjectLookup, buildThreadLookup, registerInboxCatalogue } from "../src/t3-transcript-rail.mjs";
 import { normaliseQuestionBlockMetadata } from "../src/question-block-links.mjs";
+import { readPartialAnswer, validateCardEnvelope, validateEventEnvelope } from "../src/structured-envelopes.mjs";
 
 function makeFakeDoc() {
   function createEl(tag, ns = null) {
@@ -581,6 +582,77 @@ test("mo-b872l4 R6: the card scopes a parent ID supplied by the catalogue on bot
         ["Subthread", "t3-thread://v2/east/work"],
       ]);
     }
+  }
+});
+
+function assertQuestionRoutes(fields, shells, expected) {
+  const open = validateCardEnvelope({
+    schema: "t3.card.v1", kind: "question", id: "moq-route", status: "open",
+    toolName: "momento__ask_user_question", title: "Choose",
+  });
+  const answer = {
+    schema: "t3.event.v1", eventType: "question.answered", answers: { item: "Yes" },
+    fields: { question_id: open.id, ...fields },
+  };
+  const catalogue = { ...questionCatalogue, threadLookup: buildThreadLookup(shells) };
+  const check = (record, liveQuestion) => {
+    assert.ok(record);
+    const { links } = normaliseQuestionBlockMetadata(record, catalogue, { liveQuestion });
+    assert.deepEqual(links.filter(link => link.kind === "thread").map(link => link.target), expected);
+  };
+  // The card schema accepts thread fields directly. Only live records and answers carry host_context.
+  if (!fields.host_context) check(validateCardEnvelope({ ...open, ...fields }));
+  check(open, { id: open.id, ...fields });
+  check(readPartialAnswer({ envelope: answer }));
+  check(validateEventEnvelope({
+    ...answer, kind: "momento.question.answered", badge: "Momento", summary: open.title,
+    source: { environmentId: "east", threadId: "inbox", projectId: "sample" },
+  }));
+}
+
+test("mo-b872l4 R7: a split host key outranks the catalogue and the answering Inbox", () => {
+  const east = { id: "work", environmentId: "east" };
+  const west = { id: "work", environmentId: "west" };
+  const expected = [{ environmentId: "west", threadId: "work" }];
+  for (const shells of [[], [east], [east, west]]) {
+    for (const fields of [
+      { thread_key: "work", host_context: { environment_id: "west" } },
+      { threadKey: "work", host_context: { environmentId: "west" } },
+    ]) {
+      assertQuestionRoutes(fields, shells, expected);
+    }
+  }
+  const host_context = { environment_id: "west", thread_id: "work" };
+  assertQuestionRoutes({ thread_key: "other", host_context }, [east], expected);
+  assertQuestionRoutes({ thread_key: "west:work", host_context: { environment_id: "east" } }, [east], expected);
+});
+
+test("mo-b872l4 R7: a bare delegated parent uses the card's parent environment", () => {
+  const parent = "mcp:launch:aaaa1111";
+  const fields = { thread_id: "work", environment_id: "east", parent_environment_id: "west" };
+  const expected = [{ environmentId: "west", threadId: parent }, { environmentId: "east", threadId: "work" }];
+  for (const delegation of [
+    { delegatedFrom: parent },
+    { delegatedFrom: { threadId: parent } },
+    { lineage: { delegatedFrom: parent } },
+    { delegatedFrom: parent, lineage: { rootThreadId: parent } },
+    { source: { metadata: { delegatedFrom: { thread_key: parent } } } },
+  ]) {
+    const shells = [
+      { id: "work", environmentId: "east", ...delegation },
+      { id: parent, environmentId: "east" }, { id: parent, environmentId: "west" },
+    ];
+    assertQuestionRoutes(fields, shells, expected);
+  }
+});
+
+test("mo-b872l4 R7: a scoped delegation keeps its environment through the next parent", () => {
+  const fields = { thread_id: "work", environment_id: "east", parent_environment_id: "west" };
+  for (const delegatedFrom of ["north:middle", { threadId: "middle", environmentId: "north" }]) {
+    assertQuestionRoutes(fields, [
+      { id: "work", environmentId: "east", delegatedFrom },
+      { id: "middle", environmentId: "north", delegatedFrom: "root" },
+    ], [{ environmentId: "north", threadId: "root" }, { environmentId: "east", threadId: "work" }]);
   }
 });
 

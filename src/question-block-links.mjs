@@ -61,45 +61,48 @@ function questionHref(fields, { allowId, displayedQuestionId }) {
 // Use T3's parser for both stored links and ID pairs. A bare ID can only
 // select a shell when the thread lookup has a unique environment for it.
 function threadTarget({ href, threadKey, threadId, environmentId }, lookup) {
-  const explicit = parseThreadTarget({ href, threadKey });
-  if (explicit.ok) return explicit;
-  // Structured Momento records often carry a bare thread_key alongside an
-  // explicit environment. Parse the key as a bare ID, then pair it with that
-  // environment before consulting the catalogue. This keeps a same-ID shell
-  // in another environment from being selected by accident.
-  const bareKey = parseThreadTarget({ threadKey }, { allowBareThreadId: true });
-  const resolvedThreadId = bareKey.ok ? bareKey.threadId : threadId;
+  const parsed = parseThreadTarget({ href, threadKey }, { allowBareThreadId: true });
+  if (parsed.ok && parsed.environmentId) return parsed;
+  const resolvedThreadId = parsed.ok ? parsed.threadId : threadId;
   return parseThreadTarget({
     threadId: resolvedThreadId,
     environmentId: environmentId ?? lookup?.byId?.get(resolvedThreadId)?.environmentId,
   });
 }
 
+function originReference(record, hostEnvironmentId) {
+  if (!record) return null;
+  const environmentId = clean(record.thread_environment_id ?? record.threadEnvironmentId
+    ?? record.environment_id ?? record.environmentId) ?? hostEnvironmentId ?? clean(record.project?.environmentId);
+  const child = {
+    href: record.subthread_url ?? record.subthreadUrl,
+    threadKey: record.subthread_key,
+    threadId: record.subthread_id ?? record.subthreadId,
+    environmentId: record.subthread_environment_id ?? record.subthreadEnvironmentId ?? environmentId,
+  };
+  if (child.href || child.threadKey || child.threadId) return child;
+  const href = record.thread_url ?? record.threadUrl ?? record.thread_link ?? record.threadLink;
+  const threadKey = record.thread_key ?? record.threadKey ?? record.chat_key ?? record.chatKey;
+  const threadId = record.thread_id ?? record.threadId;
+  return href || threadKey || threadId ? { href, threadKey, threadId, environmentId } : null;
+}
+
 // A question's host can differ from the Inbox that received its answer.
-// Prefer a complete route over a bare ID, even when the catalogue happens to
-// contain a unique match for that ID in a different environment.
+// If host_context supplies just the environment, pair it with this record's
+// bare key. A host with its own thread stays a separate route.
 function originThreadFor(records, lookup) {
   let fallback = { ok: false };
   for (const record of records) {
     if (!record) continue;
-    const environmentId = clean(record.thread_environment_id ?? record.threadEnvironmentId
-      ?? record.environment_id ?? record.environmentId ?? record.project?.environmentId);
-    const child = {
-      href: record.subthread_url ?? record.subthreadUrl,
-      threadKey: record.subthread_key,
-      threadId: record.subthread_id ?? record.subthreadId,
-      environmentId: record.subthread_environment_id ?? record.subthreadEnvironmentId ?? environmentId,
-    };
-    const candidate = child.href || child.threadKey || child.threadId ? child : {
-      href: record.thread_url ?? record.threadUrl ?? record.thread_link ?? record.threadLink,
-      threadKey: record.thread_key ?? record.threadKey ?? record.chat_key ?? record.chatKey,
-      threadId: record.thread_id ?? record.threadId,
-      environmentId,
-    };
-    if (!candidate.href && !candidate.threadKey && !candidate.threadId) continue;
-    const target = threadTarget(candidate);
-    if (target.ok) return target;
-    if (!fallback.ok && !candidate.environmentId) fallback = threadTarget(candidate, lookup);
+    const host = record.host_context;
+    const hostReference = originReference(host);
+    const hostEnvironmentId = hostReference ? null : clean(host?.environment_id ?? host?.environmentId);
+    for (const candidate of [originReference(record, hostEnvironmentId), hostReference]) {
+      if (!candidate) continue;
+      const target = threadTarget(candidate);
+      if (target.ok) return target;
+      if (!fallback.ok && !candidate.environmentId) fallback = threadTarget(candidate, lookup);
+    }
   }
   return fallback;
 }
@@ -113,35 +116,18 @@ function threadShellFor(target, lookup) {
 }
 
 function parentTargetsFromShell(shell, childEnvironmentId, immediateParent) {
-  const out = [];
-  const add = (value, environmentId = childEnvironmentId) => {
-    if (typeof value === "string" && value.trim()) {
-      const trimmed = value.trim();
-      const bareThread = !trimmed.includes(":")
-        || (["mcp:", "thread:", "draft:"].some(prefix => trimmed.toLowerCase().startsWith(prefix))
-          && !trimmed.startsWith("t3-thread:"));
-      out.push(bareThread ? { threadId: trimmed, environmentId } : { threadKey: trimmed, environmentId });
-    }
-  };
-  // An intermediate parent may not be in the catalogue. Use the declared
-  // root before attempting to walk the chain of direct parents.
   const lineages = [shell?.lineage, shell?.source?.lineage,
     shell?.metadata?.lineage, shell?.source?.metadata?.lineage];
   const parentEnvironment = value => immediateParent?.environmentId
     ?? value?.parentEnvironmentId ?? value?.parent_environment_id ?? childEnvironmentId;
-  for (const value of [...lineages, shell, shell?.source]) {
-    const rootId = value?.rootThreadId ?? value?.root_thread_id;
-    const parentId = value?.parentThreadId ?? value?.parent_thread_id;
-    add(rootId, value?.rootEnvironmentId ?? value?.root_environment_id
-      // When the declared root is the named parent, the parent's explicit
-      // environment is authoritative. Do not resolve that ID in the child
-      // environment first.
-      ?? (rootId === (immediateParent?.threadId ?? parentId) ? parentEnvironment(value) : childEnvironmentId));
-  }
-  // A card can name a direct parent even if the child shell is unavailable.
-  // Follow that parent only when the child has no usable root.
-  if (immediateParent?.ok) out.push(immediateParent);
-  const addObject = (value, defaultEnvironmentId = childEnvironmentId) => {
+  const parents = immediateParent?.ok ? [immediateParent] : [];
+  const add = (threadKey, environmentId) => {
+    if (!clean(threadKey)) return;
+    const target = threadTarget({ threadKey, environmentId });
+    if (target.ok) parents.push(target);
+  };
+  const addParent = (value, defaultEnvironmentId = childEnvironmentId) => {
+    if (typeof value === "string") return add(value, defaultEnvironmentId);
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     const environmentId = value.environmentId ?? value.environment_id
       ?? value.parentEnvironmentId ?? value.parent_environment_id ?? defaultEnvironmentId;
@@ -150,33 +136,40 @@ function parentTargetsFromShell(shell, childEnvironmentId, immediateParent) {
     add(value.threadId ?? value.thread_id ?? value.parentThreadId ?? value.parent_thread_id
       ?? value.id, environmentId);
   };
-  for (const value of [
-    shell?.delegatedFrom, shell?.source?.delegatedFrom,
-    shell?.metadata?.delegatedFrom, shell?.source?.metadata?.delegatedFrom,
-    shell?.lineage?.delegatedFrom, shell?.source?.lineage?.delegatedFrom,
-    shell?.delegatedBy, shell?.source?.delegatedBy,
-  ]) {
-    if (typeof value === "string") add(value);
-    else addObject(value);
+
+  // Scope bare delegation IDs just like parentThreadId. Explicitly scoped
+  // keys and objects keep their own environment.
+  for (const owner of [shell, shell?.source, shell?.metadata, shell?.source?.metadata, ...lineages]) {
+    addParent(owner?.delegatedFrom, parentEnvironment(owner));
   }
-  for (const value of [shell, shell?.source]) {
-    add(value?.parentThreadId ?? value?.parent_thread_id, parentEnvironment(value));
+  for (const owner of [shell, shell?.source]) {
+    addParent(owner?.delegatedBy, parentEnvironment(owner));
+  }
+  for (const owner of [shell, shell?.source]) {
+    add(owner?.parentThreadId ?? owner?.parent_thread_id, parentEnvironment(owner));
   }
   for (const lineage of lineages) {
-    if (Array.isArray(lineage)) {
-      for (const value of lineage) {
-        if (typeof value === "string") add(value);
-        else addObject(value);
-      }
-    } else if (lineage && typeof lineage === "object") {
-      addObject(lineage, parentEnvironment(lineage));
-      for (const value of Array.isArray(lineage.ancestors) ? lineage.ancestors : []) {
-        if (typeof value === "string") add(value);
-        else addObject(value);
-      }
+    if (typeof lineage === "object") addParent(lineage, parentEnvironment(lineage));
+  }
+
+  // Prefer a declared root even if an intermediate shell is missing. When
+  // the root names a direct parent, reuse that parent's resolved environment.
+  const roots = [];
+  for (const value of [...lineages, shell, shell?.source]) {
+    const rootId = clean(value?.rootThreadId ?? value?.root_thread_id);
+    if (!rootId) continue;
+    const environmentId = value.rootEnvironmentId ?? value.root_environment_id
+      ?? parents.find(parent => parent.threadId === rootId)?.environmentId ?? childEnvironmentId;
+    const root = threadTarget({ threadKey: rootId, environmentId });
+    if (root.ok) roots.push(root);
+  }
+  for (const lineage of lineages) {
+    const ancestors = Array.isArray(lineage) ? lineage : lineage?.ancestors;
+    if (Array.isArray(ancestors)) {
+      for (const ancestor of ancestors) addParent(ancestor);
     }
   }
-  return out;
+  return [...roots, ...parents];
 }
 
 function resolveOrchestrator(originThread, immediateParent, lookup) {
@@ -186,8 +179,8 @@ function resolveOrchestrator(originThread, immediateParent, lookup) {
     seen.add(current.chatKey);
     const shell = threadShellFor(current, lookup);
     const parent = current === originThread ? immediateParent : null;
-    const candidate = parentTargetsFromShell(shell, current.environmentId, parent).map((value) =>
-      threadTarget(value, lookup)).find((target) => target.ok && !seen.has(target.chatKey));
+    const candidate = parentTargetsFromShell(shell, current.environmentId, parent)
+      .find(target => !seen.has(target.chatKey));
     if (!candidate) break;
     current = candidate;
   }
@@ -233,7 +226,7 @@ export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatal
   const projectName = name ?? clean(known?.title ?? known?.name) ?? projectKey ?? projectId;
   const projectIconUrl = safeQuestionIconUrl(resolveProjectIconUrl({ ...catalogue, source: query }));
 
-  const originThread = originThreadFor([answerFields, envelope, liveQuestion, hostContext, envelope.source],
+  const originThread = originThreadFor([answerFields, envelope, liveQuestion, envelope.source],
     catalogue.threadLookup);
   const explicitOrchestrator = threadTarget({
     href: fields.orchestrator_thread_url ?? fields.orchestratorThreadUrl ?? fields.orchestrator_thread_link,
