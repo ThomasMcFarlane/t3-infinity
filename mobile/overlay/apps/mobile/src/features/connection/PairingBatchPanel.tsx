@@ -7,7 +7,7 @@ import type { PairingItem } from "./multi-qr-pairing";
 export function PairingBatchPanel(props: {
   readonly items: readonly PairingItem[];
   readonly disabled: boolean;
-  readonly onRemove: (origin: string) => void;
+  readonly onRemove: (item: PairingItem) => void;
   readonly onPair: () => void;
   readonly onDone: () => void;
 }) {
@@ -40,8 +40,8 @@ export function PairingBatchPanel(props: {
   return (
     <View className="min-w-0 gap-2">
       <View className="overflow-hidden rounded-[22px] bg-grouped-card px-4 py-1">
-        {props.items.map((item) => (
-          <View key={item.origin} className="min-h-[48px] min-w-0 flex-row items-center gap-2 py-1">
+        {props.items.map((item, index) => (
+          <View key={`${item.origin}-${index}`} className="min-h-[48px] min-w-0 flex-row items-center gap-2 py-1">
             <View className="min-w-0 flex-1">
               <Text className="font-t3-medium text-foreground">{item.label}</Text>
               {item.failure ? (
@@ -62,7 +62,7 @@ export function PairingBatchPanel(props: {
                 accessibilityRole="button"
                 accessibilityLabel={gt`Remove ${{ name: item.label }}`}
                 className="min-h-11 min-w-11 items-center justify-center rounded-full bg-secondary"
-                onPress={() => props.onRemove(item.origin)}
+                onPress={() => props.onRemove(item)}
               >
                 <Text className="text-xl text-secondary-foreground">×</Text>
               </Pressable>

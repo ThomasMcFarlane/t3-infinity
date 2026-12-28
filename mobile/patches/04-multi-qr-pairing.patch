@@ -51,7 +51,7 @@
  }));
  vi.mock("expo-haptics", () => ({
    notificationAsync: harness.haptics,
-@@ -168,3 +192,48 @@ it("splits a pasted pairing link and preserves the code during address edits", (
+@@ -168,3 +192,50 @@ it("splits a pasted pairing link and preserves the code during address edits", (
      act(() => root.unmount());
    }
  });
@@ -61,8 +61,8 @@
 +  vi.stubGlobal("__DEV__", false);
 +  const container = document.createElement("div");
 +  const root = createRoot(container);
-+  const scan = (host: string) =>
-+    harness.scan({ data: "https://" + host + "/pair#token=private-code" });
++  const scan = (host: string, token = "private-code") =>
++    harness.scan({ data: "https://" + host + "/pair#token=" + token });
 +  const button = (label: string) =>
 +    container.querySelector<HTMLButtonElement>('button[aria-label="' + label + '"]')!;
 +  const routeFor = "machine" as import("@t3tools/contracts/baseSchemas").EnvironmentId;
@@ -77,22 +77,24 @@
 +    expect(container.querySelector("[data-camera]")).toBeTruthy();
 +    act(() => {
 +      scan("EU2");
++      scan("eu2", "fresh-code");
 +      scan("eu3");
 +      scan("eu4");
 +      harness.scan({ data: "not a code" });
 +    });
-+    expect(button("Pair 3 environments")).toBeTruthy();
++    expect(button("Pair 4 environments")).toBeTruthy();
 +    expect(harness.connectPress).not.toHaveBeenCalled();
 +    act(() => button("Remove eu4").click());
 +    expect(container.innerHTML).not.toContain("private-code");
-+    await act(async () => button("Pair 2 environments").click());
-+    expect(harness.connectPress).toHaveBeenCalledTimes(2);
++    await act(async () => button("Pair 3 environments").click());
++    expect(harness.connectPress).toHaveBeenCalledTimes(3);
 +    expect(harness.connectPress).toHaveBeenCalledWith(expect.any(String), routeFor, "scanner");
 +    expect(container.textContent).toContain("Paired");
 +    expect(container.textContent).toContain("Failed: Check the connection");
 +    expect(container.innerHTML).not.toContain("private-code");
++    expect(container.innerHTML).not.toContain("fresh-code");
 +    await act(async () => button("Retry eu2").click());
-+    expect(harness.connectPress).toHaveBeenCalledTimes(3);
++    expect(harness.connectPress).toHaveBeenCalledTimes(4);
 +    expect(button("Done")).toBeTruthy();
 +    act(() => button("Done").click());
 +    expect(harness.leaveSettingsPage).toHaveBeenCalled();
@@ -251,10 +253,10 @@
 +            disabled={connecting}
 +            onPair={handleBatchPair}
 +            onDone={finishPairing}
-+            onRemove={(origin) => {
++            onRemove={(item) => {
 +              // Stop the camera so a code still in view cannot undo a removal.
 +              setScannerPaused(true);
-+              batch.remove(origin);
++              batch.remove(item);
 +              setItems(batch.snapshot());
 +            }}
 +          />

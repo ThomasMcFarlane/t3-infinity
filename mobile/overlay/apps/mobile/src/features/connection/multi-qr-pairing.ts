@@ -10,6 +10,22 @@ type Open = () => Promise<string>;
 type Seal = (url: string) => Promise<Open>;
 type Connect = (url: string) => Promise<{ readonly ok: boolean; readonly error: string | null }>;
 
+type ParsedTarget = {
+  readonly origin: string;
+  readonly label: string;
+  readonly token: string;
+  readonly url: string;
+};
+
+type Entry = {
+  readonly origin: string;
+  readonly label: string;
+  // The token stays in this private in-memory record for canonical comparison only.
+  readonly token: string;
+  credential: Promise<Open | null> | null;
+  item: PairingItem;
+};
+
 const appProtocols = new Set([
   "t3code:",
   "t3code-dev:",
@@ -27,7 +43,7 @@ function httpUrl(value: string) {
 }
 
 // Display and pair the actual backend of a hosted link, ignoring any suggested label.
-function parse(payload: string) {
+function parse(payload: string): ParsedTarget | null {
   try {
     let value = payload.trim();
     const wrapper = new URL(value);
@@ -52,6 +68,7 @@ function parse(payload: string) {
     return {
       origin,
       label: protocol === "https:" ? host : origin,
+      token: tokens[0],
       url: origin + "/pair#" + new URLSearchParams([["token", tokens[0]]]).toString(),
     };
   } catch {
@@ -69,58 +86,60 @@ function failureReason(error: unknown): Failure {
 }
 
 export function createPairingBatch(seal: Seal) {
-  const items = new Map<string, PairingItem>();
-  const credentials = new Map<string, Promise<Open | null>>();
+  const entries: Entry[] = [];
   let running = false;
-  const snapshot = () => Array.from(items.values());
+  const snapshot = () => entries.map((entry) => entry.item);
 
   return {
     snapshot,
-    // Reserve each origin before encryption yields. Expo can emit several callbacks per frame.
+    // Reserve each target/token pair before encryption yields. Expo can emit several callbacks per frame.
     scan(results: readonly { readonly data: string }[]) {
       if (running) return false;
       let changed = false;
       for (const { data } of results) {
         const target = parse(data);
-        if (!target || items.has(target.origin)) continue;
-        const { origin, label } = target;
-        items.set(origin, { origin, label, status: "queued" });
-        credentials.set(
-          origin,
-          seal(target.url).catch(() => null),
-        );
+        if (!target || entries.some((entry) =>
+          entry.origin === target.origin && entry.token === target.token
+        )) continue;
+        entries.push({
+          origin: target.origin,
+          label: target.label,
+          token: target.token,
+          credential: seal(target.url).catch(() => null),
+          item: { origin: target.origin, label: target.label, status: "queued" },
+        });
         changed = true;
       }
       return changed;
     },
-    remove(origin: string) {
+    remove(itemOrOrigin: PairingItem | string) {
       if (running) return;
-      credentials.delete(origin);
-      items.delete(origin);
+      const index = typeof itemOrOrigin === "string"
+        ? entries.findIndex((entry) => entry.origin === itemOrOrigin)
+        : entries.findIndex((entry) => entry.item === itemOrOrigin);
+      if (index >= 0) entries.splice(index, 1);
     },
     clear() {
-      credentials.clear();
-      items.clear();
+      entries.splice(0);
     },
     async pair(connect: Connect, publish: (items: PairingItem[]) => void) {
-      if (running || !credentials.size) return;
+      if (running || !entries.some((entry) => entry.credential)) return;
       running = true;
       try {
-        const pending = Array.from(credentials.keys());
-        for (const origin of pending) {
-          const { label } = items.get(origin)!;
-          items.set(origin, { origin, label, status: "pairing" });
+        const pending = entries.filter((entry) => entry.credential);
+        for (const entry of pending) {
+          entry.item = { origin: entry.origin, label: entry.label, status: "pairing" };
         }
         publish(snapshot());
         await Promise.all(
-          pending.map(async (origin) => {
-            const entry = items.get(origin)!;
+          pending.map(async (entry) => {
+            const current = entry.item;
             let failure: Failure | undefined;
             try {
-              const open = await credentials.get(origin);
+              const open = entry.credential ? await entry.credential : null;
               if (!open) throw new Error();
               const url = await open();
-              if (items.get(origin) !== entry) return;
+              if (!entries.includes(entry) || entry.item !== current) return;
               try {
                 const outcome = await connect(url);
                 if (!outcome.ok) failure = failureReason(outcome.error);
@@ -130,12 +149,11 @@ export function createPairingBatch(seal: Seal) {
             } catch {
               failure = "storage";
             }
-            if (items.get(origin) !== entry) return;
-            if (!failure || failure === "storage") credentials.delete(origin);
-            items.set(
-              origin,
-              failure ? { ...entry, status: "failed", failure } : { ...entry, status: "paired" },
-            );
+            if (!entries.includes(entry) || entry.item !== current) return;
+            if (!failure || failure === "storage") entry.credential = null;
+            entry.item = failure
+              ? { ...current, status: "failed", failure }
+              : { ...current, status: "paired" };
             publish(snapshot());
           }),
         );
