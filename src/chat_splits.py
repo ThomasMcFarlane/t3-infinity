@@ -615,7 +615,7 @@ def patch_chat(code: str) -> str:
         code = replace_once(
             code,
             'function HR(e){let t=(0,Q.c)(901)',
-            'function HR(e){let t=(0,Q.c)(907)',
+            'function HR(e){let t=(0,Q.c)(912)',
         )
         code = replace_once(
             code,
@@ -623,18 +623,21 @@ def patch_chat(code: str) -> str:
             '(Xv=(0,$.jsxs)(`div`,{ref:Tu,className:`relative z-10`,style:jv,children:[Mv,qv,Yv]}),'
             't[779]=Tu,t[780]=jv,t[781]=Mv,t[782]=qv,t[783]=Xv):Xv=t[783]',
             't[779]!==Tu||t[780]!==jv||t[781]!==Mv||t[782]!==qv||'
-            't[901]!==O||t[902]!==a||t[903]!==o||t[904]!==ys||t[905]!==po||t[906]!==qr?'
+            't[901]!==O||t[902]!==a||t[903]!==o||t[904]!==ys||t[905]!==po||t[906]!==qr||'
+            't[907]!==yl||t[908]!==lp||t[909]!==vp||t[910]!==yp||t[911]!==gl?'
             '(Xv=(0,$.jsxs)(`div`,{ref:Tu,className:`relative z-10`,style:jv,children:['
             '(0,$.jsx)(ComposerWidgetSlot,{React:Z,jsx:$.jsx,chatKey:O,environmentId:a,threadId:o,'
             'workspacePath:ys??qr?.worktreePath??po?.workspaceRoot??null,'
             'projectKey:po?.repositoryIdentity?.nameWithOwner??po?.repositoryIdentity?.slug??null,'
             'projectName:po?.title??null,threadTitle:qr?.title??null,'
+            'pendingBackgroundTasks:yl,projectedSubagents:lp,childSubagentShells:vp,reopenedRemoteTaskIds:yp,isWorking:gl,'
             'currentActivity:qr?.currentActivity??qr?.latestRun?.currentActivity??qr?.latestRun?.activityLabel??null,'
             'activeProject:po??null,projectsAtom:trialSlotProjects.projectsAtom,'
             'threadShellsAtom:trialSlotThreads.threadShellsAtom,useAtomValue:hu,'
             'faviconCache:trialSlotFaviconCache,faviconAtomFamily:trialSlotFaviconAtom,atomRegistry:Sa}),Mv,qv,Yv]}),'
             't[779]=Tu,t[780]=jv,t[781]=Mv,t[782]=qv,'
-            't[901]=O,t[902]=a,t[903]=o,t[904]=ys,t[905]=po,t[906]=qr,t[783]=Xv):Xv=t[783]',
+            't[901]=O,t[902]=a,t[903]=o,t[904]=ys,t[905]=po,t[906]=qr,'
+            't[907]=yl,t[908]=lp,t[909]=vp,t[910]=yp,t[911]=gl,t[783]=Xv):Xv=t[783]',
         )
         # Wire configured custom right panels natively into T3's built-in right panel
         # ("Open a surface" picker, '+' menu, and tab body renderer Tw), and register
@@ -829,24 +832,27 @@ def patch_chat(code: str) -> str:
         code = replace_once(
             code,
             'function $$(e){let n=(0,Q.c)(918)',
-            'function $$(e){let n=(0,Q.c)(924)',
+            'function $$(e){let n=(0,Q.c)(929)',
         )
         code = replace_once(
             code,
             'n[782]!==Su||n[783]!==Uv||n[784]!==Wv||n[785]!==ny?(iy=(0,$.jsxs)(`div`,{ref:Su,className:Uv,children:[Wv,ny,ry]}),n[782]=Su,n[783]=Uv,n[784]=Wv,n[785]=ny,n[786]=iy):iy=n[786]',
             'n[782]!==Su||n[783]!==Uv||n[784]!==Wv||n[785]!==ny||'
-            'n[918]!==na||n[919]!==a||n[920]!==Gi||n[921]!==ds||n[922]!==oo||n[923]!==ri?'
+            'n[918]!==na||n[919]!==a||n[920]!==Gi||n[921]!==ds||n[922]!==oo||n[923]!==ri||'
+            'n[924]!==gl||n[925]!==dp||n[926]!==yp||n[927]!==bp||n[928]!==dl?'
             '(iy=(0,$.jsxs)(`div`,{ref:Su,className:Uv,children:['
             '(0,$.jsx)(ComposerWidgetSlot,{React:Z,jsx:$.jsx,chatKey:na,environmentId:a,threadId:Gi,'
             'workspacePath:ds??ri?.worktreePath??oo?.workspaceRoot??null,'
             'projectKey:oo?.repositoryIdentity?.nameWithOwner??oo?.repositoryIdentity?.slug??null,'
             'projectName:oo?.title??null,threadTitle:ri?.title??null,'
+            'pendingBackgroundTasks:gl,projectedSubagents:dp,childSubagentShells:yp,reopenedRemoteTaskIds:bp,isWorking:dl,'
             'currentActivity:ri?.currentActivity??ri?.latestRun?.currentActivity??ri?.latestRun?.activityLabel??null,'
             'activeProject:oo??null,projectsAtom:trialSlotProjects.projectsAtom,'
             'threadShellsAtom:trialSlotThreads.threadShellsAtom,useAtomValue:kr,'
             'faviconCache:trialSlotFaviconCache,faviconAtomFamily:trialSlotFaviconAtom,atomRegistry:cl}),Wv,ny,ry]}),'
             'n[782]=Su,n[783]=Uv,n[784]=Wv,n[785]=ny,'
-            'n[918]=na,n[919]=a,n[920]=Gi,n[921]=ds,n[922]=oo,n[923]=ri,n[786]=iy):iy=n[786]',
+            'n[918]=na,n[919]=a,n[920]=Gi,n[921]=ds,n[922]=oo,n[923]=ri,'
+            'n[924]=gl,n[925]=dp,n[926]=yp,n[927]=bp,n[928]=dl,n[786]=iy):iy=n[786]',
         )
         # Wire custom right panels and startTurn RPC in $$
         code = replace_once(

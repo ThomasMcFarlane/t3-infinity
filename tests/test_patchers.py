@@ -1681,6 +1681,7 @@ assert.equal(toggles, 2);
         self.assertIn('qa as trialSlotFaviconCache', patched)
         self.assertIn('Zr as trialSlotFaviconAtom', patched)
         self.assertIn('projectsAtom:trialSlotProjects.projectsAtom,threadShellsAtom:trialSlotThreads.threadShellsAtom,useAtomValue:hu,', patched)
+        self.assertIn('pendingBackgroundTasks:yl,projectedSubagents:lp,childSubagentShells:vp,reopenedRemoteTaskIds:yp,isWorking:gl,', patched)
 
     def test_mo_g3mzez_chat_view_slot_props_not_shadowed_by_local_ug(self):
         """Regression guard: ChatView (HR) declares a local `Ug` skills array that
@@ -2137,7 +2138,8 @@ store.reset();
             "0.1.19 must mount ComposerWidgetSlot inside outer iy above the composer shell",
         )
         self.assertIn('atomRegistry:cl}),Wv,ny,ry]}),', patched_0119)
-        self.assertIn('function $$(e){let n=(0,Q.c)(924)', patched_0119)
+        self.assertIn('function $$(e){let n=(0,Q.c)(929)', patched_0119)
+        self.assertIn('pendingBackgroundTasks:gl,projectedSubagents:dp,childSubagentShells:yp,reopenedRemoteTaskIds:bp,isWorking:dl,', patched_0119)
 
         # Also verify against cached real upstream 0.1.17 and 0.1.19 bundles if present
         for label, client_dir, expected_outer, untouched_inner in (
