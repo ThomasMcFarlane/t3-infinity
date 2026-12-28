@@ -29,6 +29,8 @@ import {
   MAX_MARKDOWN_REVIEW_QUOTE_CHARS,
   MAX_PROMPT_MEDIA_ITEMS,
   MAX_QUESTION_MEDIA_ITEMS,
+  MomentoRefreshSupersededError,
+  REFRESH_SILENT_RETRY_HARD_CEILING_MS,
   RUNNING_TASK_STATUSES,
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
@@ -262,7 +264,7 @@ const SETTLED_QUESTION_TTL_MS = 60_000;
 export const REFRESH_SILENT_RETRY_DELAYS_MS = Object.freeze([250, 500, 1000, 1500, 2000, 2500]);
 export const REFRESH_SILENT_RETRY_JITTER_MS = 250;
 export const REFRESH_SILENT_RETRY_MIN_GRACE_MS = 8000;
-export const REFRESH_SILENT_RETRY_HARD_CEILING_MS = 9500;
+export { REFRESH_SILENT_RETRY_HARD_CEILING_MS };
 export const REFRESH_SILENT_RETRY_MAX_GRACE_MS = 10000;
 
 export function computeSilentRetryDelayMs(attempt, {
@@ -7387,6 +7389,36 @@ export function NativeBottomPill({
   const cachedMomentoScopeKeyRef = useRef(null);
   const hasCachedMomentoItemsForScopeRef = useRef(false);
 
+  const clearDeniedTasks = useCallback(() => {
+    // A stream denial may arrive while a successful older feed is still pending.
+    lastAppliedSeqRef.current = refreshSeqRef.current;
+    cachedMomentoScopeKeyRef.current = null;
+    hasCachedMomentoItemsForScopeRef.current = false;
+    feedStateRef.current = EMPTY_FEED_STATE;
+    setFeedState(EMPTY_FEED_STATE);
+    setRawIssues(EMPTY_LIST);
+    setTaskSelection(null);
+    setServerProjectIcons({});
+  }, []);
+
+  useEffect(() => {
+    if (scope !== "inbox" && scope !== "all") return;
+    // A later chunk may fail or stall, so prune every mounted pane immediately.
+    return client?.subscribeInboxInvalidation?.((removed) => {
+      const keep = (item) => !removed.has(item.project_key ?? item.project);
+      // Evict revoked rows immediately. An empty list during directory
+      // replacement must not close the user's open tab before the next feed.
+      const awaitingReplacement = Boolean(refreshInFlightRef.current);
+      setFeedState((prev) => ({
+        ...prev,
+        awaitingReplacement,
+        scopedItems: prev.scopedItems.filter(keep),
+        activeTasks: prev.activeTasks.filter(keep),
+        waitingTasks: prev.waitingTasks.filter(keep),
+      }));
+    });
+  }, [client, scope]);
+
   const cancelRefreshRetryTimer = useCallback(() => {
     if (refreshRetryAbortCleanupRef.current) {
       refreshRetryAbortCleanupRef.current();
@@ -7942,7 +7974,7 @@ export function NativeBottomPill({
       if (
         !err
         || err?.name === "AbortError"
-        || earlySettledFatal
+        || (earlySettledFatal && !isMomentoAuthError(err))
         || signal?.aborted
         || !isMountedRef.current
         || activeChatKeyRef.current !== opChatKey
@@ -7955,6 +7987,7 @@ export function NativeBottomPill({
         ? err.message
         : "Unable to load Momento updates.";
       if (isMomentoAuthError(err) || !isTransientMomentoSyncError(err)) {
+        if (isMomentoAuthError(err)) clearDeniedTasks();
         earlySettledFatal = true;
         if (refreshInFlightRef.current) refreshInFlightRef.current.replaceable = true;
         resetOutageGraceState();
@@ -8246,15 +8279,30 @@ export function NativeBottomPill({
       return;
     }
     const isLatestRefresh = seq === refreshSeqRef.current && !pendingSseRefreshRef.current;
+    const superseded = iResult.status === "rejected" && iResult.reason instanceof MomentoRefreshSupersededError;
+    const revoked = (scope === "inbox" || scope === "all") && usePinnedFeed && iResult.status === "fulfilled"
+      && client.isInboxFeedCurrent?.(iResult.value) === false;
+    if ((revoked || superseded) && qResult.status === "fulfilled") {
+      // Drop this attempt's deadline even if the replay was superseded too.
+      // Reset also consumes the queued refresh, so remember it first.
+      if (seq === refreshSeqRef.current) {
+        const pending = pendingSseRefreshRef.current;
+        resetOutageGraceState();
+        if (pending) void refreshData(signal);
+      }
+      return;
+    }
     const hadScopedCachedItems = cachedMomentoScopeKeyRef.current === opScopeKey
       && hasCachedMomentoItemsForScopeRef.current;
 
     const qOk = qResult.status === "fulfilled" && Array.isArray(qResult.value);
-    const iOk = iResult.status === "fulfilled" && (usePinnedFeed ? Boolean(iResult.value && typeof iResult.value === "object") : Array.isArray(iResult.value));
+    const iOk = !revoked && iResult.status === "fulfilled" && (usePinnedFeed ? Boolean(iResult.value && typeof iResult.value === "object") : Array.isArray(iResult.value));
     // A cancelled read can reject independently of the outer signal. Keep
     // the previous snapshot for that read and still report a real sibling error.
     const qErr = qResult.status === "rejected" && qResult.reason?.name !== "AbortError" ? qResult.reason : null;
-    const iErr = iResult.status === "rejected" && iResult.reason?.name !== "AbortError" ? iResult.reason : null;
+    const unavailable = revoked ? 0 : (iResult.value?.unavailable ?? 0) - (iResult.value?.localFailures ?? 0);
+    const iErr = iResult.status === "rejected" && iResult.reason?.name !== "AbortError" ? iResult.reason
+      : unavailable > 0 ? new Error(`Task updates unavailable for ${unavailable} project(s).`) : null;
     const authErr = isMomentoAuthError(qErr)
       ? qErr
       : (isMomentoAuthError(iErr) ? iErr : null);
@@ -8816,6 +8864,7 @@ export function NativeBottomPill({
     }
 
     if (authErr) {
+      clearDeniedTasks();
       resetOutageGraceState();
       const msg = authErr instanceof Error && authErr.message
         ? authErr.message
@@ -8940,7 +8989,7 @@ export function NativeBottomPill({
       pendingSseRefreshRef.current = false;
       setLoadError(msg);
     }
-  }, [client, scope, projectKey, context.projectName, context.workspacePath, orchestratorLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, syncQuestionOpenedToAttention, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer, cancelOutageDeadlineTimer, resetOutageGraceState, silentRetryDelays, silentRetryJitterMs, silentRetryRandom]);
+  }, [client, scope, projectKey, context.projectName, context.workspacePath, orchestratorLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, syncQuestionOpenedToAttention, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer, cancelOutageDeadlineTimer, resetOutageGraceState, clearDeniedTasks, silentRetryDelays, silentRetryJitterMs, silentRetryRandom]);
 
   const requestLiveRefresh = useCallback((signal, opts) => {
     if (!client) return;
@@ -8981,6 +9030,7 @@ export function NativeBottomPill({
         const status = typeof err?.status === "number" ? err.status : null;
         const isTerminal4xx = status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
         if ((isMomentoAuthError(err) || isTerminal4xx) && !isTransientMomentoSyncError(err) && err?.code !== "token_backoff") {
+          if (isMomentoAuthError(err)) clearDeniedTasks();
           if (streamErrorIsAuthRef.current) return;
           streamErrorIsAuthRef.current = isMomentoAuthError(err);
           setStreamError(err.message || "Unable to load Momento updates.");
@@ -9177,7 +9227,7 @@ export function NativeBottomPill({
       resetOutageGraceState();
       stopLive?.();
     };
-  }, [client, refreshData, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, cancelDraftTimersForQuestion, mergeServerDraftsIntoState, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention, resetOutageGraceState]);
+  }, [client, refreshData, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, cancelDraftTimersForQuestion, mergeServerDraftsIntoState, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention, resetOutageGraceState, clearDeniedTasks]);
 
   // Instant cross-pill sync: react immediately when another pill (legacy Momento iframe,
   // another split pane, or same-origin BroadcastChannel) answers, dismisses, or opens a question.
@@ -9570,10 +9620,10 @@ export function NativeBottomPill({
   const effectiveExpanded = isDegradedOnly ? false : expanded;
 
   useEffect(() => {
-    if ((isDegradedOnly || (!totalCount && !isCurrentThreadActive && questionsLoaded)) && expanded) {
+    if ((isDegradedOnly || (!totalCount && !isCurrentThreadActive && questionsLoaded && !visibleFeedState.awaitingReplacement)) && expanded) {
       setExpanded(false);
     }
-  }, [isDegradedOnly, expanded, totalCount, isCurrentThreadActive, questionsLoaded]);
+  }, [isDegradedOnly, expanded, totalCount, isCurrentThreadActive, questionsLoaded, visibleFeedState.awaitingReplacement]);
 
   // Never let incoming approvals or new questions steal focus/tab away from an
   // already-open popover tab or open question/approval detail (mo-58bvcr).

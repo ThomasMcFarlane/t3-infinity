@@ -16,8 +16,19 @@ import {
 } from "./momento-bridge.mjs";
 
 export const DEFAULT_POLL_INTERVAL_MS = 15_000;
+export const REFRESH_SILENT_RETRY_HARD_CEILING_MS = 9500;
 export const DEFAULT_SSE_DEBOUNCE_MS = 150;
 export const DEFAULT_DRAFT_SAVE_DEBOUNCE_MS = 400;
+
+// A newer permission or membership snapshot made this read unsafe to publish.
+export class MomentoRefreshSupersededError extends Error {
+  name = "AbortError";
+
+  constructor(message, code) {
+    super(message);
+    this.code = code;
+  }
+}
 
 export function isMomentoAuthError(err) {
   const status = typeof err?.status === "number" ? err.status : null;
@@ -72,7 +83,17 @@ export const ACTIVE_AND_WAITING_QUERY_STATUSES = Object.freeze([
 export const RUNNING_TASK_STATUSES = new Set(["in_progress", "running", "working"]);
 export const INACTIVE_TASK_STATUSES = new Set(["done", "dropped", "superseded", "deferred", "parked"]);
 export const INBOX_PROJECT_CONCURRENCY = 4;
+export const ORCHESTRATOR_STATUS_BATCH_LIMIT = 200;
 export const ISSUE_LIST_LIMIT = 200;
+
+const BATCH_ORCHESTRATOR_STATUS_THRESHOLD_KEYS = Object.freeze([
+  "stale_after_seconds",
+  "lease_expiring_within_seconds",
+  "orchestrator_stale_after_seconds",
+  "orchestrator_response_grace_seconds",
+  "todo_stale_after_seconds",
+  "orchestrator_stalled_cooldown_seconds",
+]);
 
 const ALLOWED_ICON_MEDIA_TYPES = new Set([
   "image/png",
@@ -3220,6 +3241,57 @@ export function createMomentoApiClient({
   const reads = new Map();
   const lastTasks = new Map();
   let inboxSnapshot = null;
+  // A pane can hold a completed feed while its questions request is pending.
+  let validInboxFeeds = new WeakSet();
+  let authGeneration = 0;
+  let projectListController = new AbortController();
+  let visibleProjectKeys = null;
+  const inboxInvalidationListeners = new Set();
+
+  function evictInboxProjects(keys) {
+    const removed = new Set();
+    for (const key of keys) {
+      if (lastTasks.delete(key)) removed.add(key);
+    }
+    if (!removed.size) return;
+    inboxSnapshot = null;
+    validInboxFeeds = new WeakSet();
+    for (const listener of inboxInvalidationListeners) {
+      try { listener(new Set(removed)); } catch { /* A pane cannot prevent eviction in another. */ }
+    }
+  }
+
+  function resetTaskAuth() {
+    authGeneration++;
+    projectDirectory = null;
+    visibleProjectKeys = null;
+    inboxSnapshot = null;
+    evictInboxProjects(lastTasks.keys());
+  }
+
+  // A 401 retry or proactive renewal can change permissions between chunks.
+  // Replay the entire read once, including discovery. Fail closed on further churn.
+  async function withStableTaskAuth(read, signal, onSuccess) {
+    for (let retry = false; ; retry = true) {
+      const generation = authGeneration;
+      try {
+        const result = await read(generation);
+        if (generation === authGeneration) {
+          if (!signal?.aborted) onSuccess?.(result);
+          return result;
+        }
+      } catch (err) {
+        if (err instanceof MomentoRefreshSupersededError && !retry && !signal?.aborted) continue;
+        if (retry || generation === authGeneration || signal?.aborted || isMomentoAuthError(err) || !cachedToken) throw err;
+      }
+      if (signal?.aborted) throw createAbortError(signal);
+      if (retry) {
+        throw new MomentoRefreshSupersededError("Momento authorisation changed during task refresh.", "task_auth_superseded");
+      }
+    }
+  }
+
+  let batchOrchestratorStatusSupported = true;
   let projectDirectory = null;
   function sharedRead(key, signal, read, onEarlyError = null) {
     if (signal?.aborted) return Promise.reject(createAbortError(signal));
@@ -3228,10 +3300,13 @@ export function createMomentoApiClient({
       const controller = new AbortController();
       entry = { controller, readers: 0, earlyErrorListeners: new Set(), earlyError: null, startedAtMs: now() };
       reads.set(key, entry);
-      const notifyEarlyError = (err) => {
+      const notifyEarlyError = (err, { isCurrent } = {}) => {
         // Keep the first failure unless a more serious one supersedes it.
         // Every subscriber uses the same request start for the grace deadline.
-        entry.earlyError = pickHighestSeverityMomentoError([entry.earlyError, err]);
+        if (entry.earlyError?.isCurrent?.() === false) entry.earlyError = null;
+        if (pickHighestSeverityMomentoError([entry.earlyError?.err, err]) === err) {
+          entry.earlyError = { err, isCurrent };
+        }
         for (const listener of entry.earlyErrorListeners) {
           try { listener(err, entry.startedAtMs); } catch { /* ignore listener errors */ }
         }
@@ -3261,17 +3336,15 @@ export function createMomentoApiClient({
       const abort = () => { release(); reject(createAbortError(signal)); };
       signal?.addEventListener("abort", abort, { once: true });
       entry.promise.then(resolve, reject).finally(release);
-      if (entry.earlyError && typeof onEarlyError === "function") {
-        try { onEarlyError(entry.earlyError, entry.startedAtMs); } catch { /* ignore listener errors */ }
+      if (entry.earlyError && entry.earlyError.isCurrent?.() !== false && typeof onEarlyError === "function") {
+        try { onEarlyError(entry.earlyError.err, entry.startedAtMs); } catch { /* ignore listener errors */ }
       }
     });
   }
 
   function invalidateToken(expectedToken) {
     if (expectedToken === undefined || cachedToken === expectedToken) {
-      inboxSnapshot = null;
-      projectDirectory = null;
-      lastTasks.clear();
+      resetTaskAuth();
       cachedToken = null;
       expiresAtMs = 0;
     }
@@ -3334,6 +3407,7 @@ export function createMomentoApiClient({
           if (!token) {
             throw new Error("Widget token exchange returned an empty token.");
           }
+          if (cachedToken !== null) resetTaskAuth();
           cachedToken = token;
           expiresAtMs = computeExpiryMs(result.expiresAt ?? result.expires_at ?? null, result.ttl_seconds ?? null, now());
           consecutiveTokenFailures = 0;
@@ -3433,18 +3507,23 @@ export function createMomentoApiClient({
     let token = await ensureToken({ signal });
     let response = await execute(token);
     if (response.status === 401) {
+      if (signal?.aborted) throw createAbortError(signal);
       invalidateToken(token);
-      token = await ensureToken({ forceRefresh: true, signal });
+      token = await ensureToken({ forceRefresh: !cachedToken, signal });
       response = await execute(token);
     }
     return response;
   }
 
   async function authedJson(path, options = {}) {
-    return readJsonResponse(await authedFetch(path, options));
+    const response = await authedFetch(path, options);
+    return readJsonResponse(response);
   }
 
   async function readJsonResponse(response) {
+    // Revoke the shared feed for all panes as soon as headers arrive, even if
+    // the project list or batch error body stalls or fails to decode.
+    if (response.status === 401 || response.status === 403) resetTaskAuth();
     const raw = await response.text();
     let parsed = null;
     if (raw) {
@@ -3848,11 +3927,6 @@ function validateMarkdownReviewPayloadSize(answersMap) {
 
   async function readProjects(signal, onEarlyError) {
     const response = await authedFetch("/api/v1/projects", { method: "GET", signal, onEarlyError });
-    if (response.status === 401 || response.status === 403) {
-      projectDirectory = null;
-      inboxSnapshot = null;
-      lastTasks.clear();
-    }
     const data = await readJsonResponse(response);
     const projects = Array.isArray(data) ? data : data?.items;
     // An empty list confirms removal only after a complete, valid response.
@@ -3867,6 +3941,16 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       return key.trim() === project.key ? project : { ...project, key: key.trim() };
     }).filter(({ key }) => isOwnerRepo(key));
     if (!signal.aborted) {
+      // Other panes also discover projects. Only a membership change invalidates an Inbox read.
+      const visible = projectKeys(valid);
+      if (!visibleProjectKeys || !sameProjectKeySet(visibleProjectKeys, visible)) {
+        visibleProjectKeys = visible;
+        const previous = projectListController;
+        projectListController = new AbortController();
+        previous.abort(new MomentoRefreshSupersededError("Project list changed during Inbox refresh.", "project_list_superseded"));
+        inboxSnapshot = null;
+        evictInboxProjects([...lastTasks.keys()].filter((key) => !visible.has(key)));
+      }
       projectDirectory = { projects: valid, keys: new Set(valid.map(({ key }) => key.toLowerCase())), at: now() };
     }
     return valid;
@@ -3963,6 +4047,65 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       // nothing about the health of the questions or projects feeds.
       onEarlyError: (err) => { if (!isStatusFetchFailure(err)) notify(err); },
     }), onEarlyError);
+  }
+
+  async function getOrchestratorStatusBatch(projects, options = undefined, signal = undefined) {
+    if (!Array.isArray(projects) || projects.length === 0) {
+      return { items: {} };
+    }
+    const seen = new Set();
+    const keys = [];
+    for (const raw of projects) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (!isOwnerRepo(trimmed) || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      keys.push(trimmed);
+    }
+    if (keys.length === 0) {
+      return { items: {} };
+    }
+
+    const bodyBase = {};
+    if (options && typeof options === "object") {
+      for (const k of BATCH_ORCHESTRATOR_STATUS_THRESHOLD_KEYS) {
+        const v = options[k];
+        if (v !== undefined && v !== null && v !== "") bodyBase[k] = v;
+      }
+    }
+
+    return withStableTaskAuth(async (generation) => {
+      const items = {};
+      for (let i = 0; i < keys.length; i += ORCHESTRATOR_STATUS_BATCH_LIMIT) {
+        const chunk = keys.slice(i, i + ORCHESTRATOR_STATUS_BATCH_LIMIT);
+        const statuses = await readStatusChunk(chunk, bodyBase, signal, generation);
+        if (generation !== authGeneration) return;
+        for (const key of chunk) {
+          if (Object.hasOwn(statuses, key)) items[key] = statuses[key];
+        }
+      }
+      return { items };
+    }, signal);
+  }
+
+  async function readStatusChunk(projects, thresholds, signal, generation) {
+    const response = await authedFetch("/api/v1/orchestrator-status/batch", {
+      method: "POST",
+      body: { projects, ...thresholds },
+      signal,
+    });
+    // A transport can deliver late headers even after cancellation.
+    if (signal?.aborted) throw createAbortError(signal);
+    const data = await readJsonResponse(response);
+    const items = data?.items;
+    if (!items || typeof items !== "object" || Array.isArray(items)) {
+      throw new Error("Invalid batch orchestrator-status response.");
+    }
+    if (!signal?.aborted && generation === authGeneration) {
+      evictInboxProjects(projects.filter((key) =>
+        !Object.hasOwn(items, key) || !items[key] || typeof items[key] !== "object"));
+    }
+    return items;
   }
 
   async function listProjectLinks(project, signal = undefined, onEarlyError = null) {
@@ -4089,9 +4232,11 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return blob;
   }
 
-  function sameProjectKeySet(a, b) {
-    const keysA = new Set(a.map((p) => p?.key).filter(Boolean));
-    const keysB = new Set(b.map((p) => p?.key).filter(Boolean));
+  function projectKeys(projects) {
+    return new Set(projects.map((project) => project.key));
+  }
+
+  function sameProjectKeySet(keysA, keysB) {
     if (keysA.size !== keysB.size) return false;
     for (const k of keysA) {
       if (!keysB.has(k)) return false;
@@ -4099,16 +4244,26 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return true;
   }
 
-  async function loadInbox(signal, onEarlyError = null, { preloadedProjects = null, allowProjectRefresh = true } = {}) {
+  async function loadInbox(signal, onEarlyError, generation, {
+    preloadedProjects = null,
+    allowProjectRefresh = true,
+  } = {}) {
+    const startedAtMs = now();
     const projects = preloadedProjects ?? await listProjects(signal, onEarlyError);
-    const visible = new Set(projects.map((project) => project.key));
-    for (const key of lastTasks.keys()) if (!visible.has(key)) lastTasks.delete(key);
+    const directory = projectListController.signal;
+    const isCurrentBatch = () => !signal.aborted && generation === authGeneration && !directory.aborted;
+    const assertCurrentProjectList = () => {
+      directory.throwIfAborted();
+      if (visibleProjectKeys && projects.some((project) => project?.key && !visibleProjectKeys.has(project.key))) {
+        throw new MomentoRefreshSupersededError("Project list changed during Inbox refresh.", "project_list_superseded");
+      }
+    };
+    if (generation !== authGeneration) return;
     const discoveredIcons = {};
     let unavailable = 0;
+    let localFailures = 0;
     for (const proj of projects) {
-      if (proj?.key && proj?.icon_url) {
-        discoveredIcons[proj.key] = proj.icon_url;
-      }
+      if (proj?.key && proj?.icon_url) discoveredIcons[proj.key] = proj.icon_url;
     }
     if (projects.length === 0) {
       return {
@@ -4130,49 +4285,154 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     const notFoundProjects = [];
     const notFoundErrors = [];
     let succeededCount = 0;
-    const chunks = await mapWithConcurrency(projects, INBOX_PROJECT_CONCURRENCY, async (proj) => {
-      try {
-        const status = await getOrchestratorStatus(proj.key, undefined, signal, onEarlyError);
-        if (!status) return [];
-        succeededCount += 1;
-        if (status?.icon_url) {
-          discoveredIcons[status.project ?? proj.key] = status.icon_url;
+    let chunks = null;
+    if (batchOrchestratorStatusSupported) {
+      const groups = [];
+      for (let i = 0; i < projects.length; i += ORCHESTRATOR_STATUS_BATCH_LIMIT) {
+        groups.push(projects.slice(i, i + ORCHESTRATOR_STATUS_BATCH_LIMIT));
+      }
+      // A directory change cancels this attempt, not the shared read. All panes
+      // stay subscribed to its single replay against the new directory.
+      const attempt = AbortSignal.any([signal, directory]);
+      const siblings = new AbortController();
+      const transport = AbortSignal.any([attempt, siblings.signal]);
+      let deadline = null;
+      let reportedError = null;
+      let pending = 0;
+      const reportBatchError = (err) => {
+        if (!err || err === reportedError || err.name === "AbortError" || !isCurrentBatch()) return;
+        reportedError = err;
+        onEarlyError?.(err, { isCurrent: isCurrentBatch });
+      };
+      const readGroup = async (group) => {
+        transport.throwIfAborted();
+        pending++;
+        try {
+          // Also release the reader if a fetch adapter ignores abort or stalls
+          // while consuming the response body.
+          const statuses = await raceWithSignal(
+            readStatusChunk(group.map((proj) => proj.key), {}, transport, generation),
+            transport,
+          );
+          transport.throwIfAborted();
+          if (generation !== authGeneration) {
+            throw new MomentoRefreshSupersededError("Momento authorisation changed during task refresh.", "task_auth_superseded");
+          }
+          assertCurrentProjectList();
+          return group.map((proj) => {
+            const status = Object.hasOwn(statuses, proj.key) ? statuses[proj.key] : undefined;
+            if (!status || typeof status !== "object") {
+              unavailable += 1;
+              delete discoveredIcons[proj.key];
+              return [];
+            }
+            succeededCount += 1;
+            if (status.icon_url) discoveredIcons[status.project ?? proj.key] = status.icon_url;
+            const items = buildFeedItems(status.issues, undefined, status.workers, status.project ?? proj.key);
+            lastTasks.set(proj.key, items);
+            return items;
+          });
+        } catch (err) {
+          transport.throwIfAborted();
+          assertCurrentProjectList();
+          if (generation !== authGeneration || !isTransientMomentoSyncError(err)) throw err;
+          if (isStatusFetchFailure(err)) {
+            // A batch-only CORS/opaque failure is local to this feed.
+            localFailures += group.length;
+          } else {
+            errors.push(err);
+            if (groups.length > 1 && deadline === null) {
+              const remaining = startedAtMs + REFRESH_SILENT_RETRY_HARD_CEILING_MS - now();
+              deadline = setTimeout(() => reportBatchError(err), Math.max(0, remaining));
+            }
+          }
+          unavailable += group.length;
+          return group.map((proj) => lastTasks.get(proj.key) ?? []);
+        } finally {
+          pending--;
         }
-        const items = buildFeedItems(status?.issues, undefined, status?.workers, status?.project ?? proj.key);
-        if (!signal.aborted) lastTasks.set(proj.key, items);
-        return items;
+      };
+      try {
+        const results = await mapWithConcurrency(groups, INBOX_PROJECT_CONCURRENCY, readGroup);
+        assertCurrentProjectList();
+        reportBatchError(pickHighestSeverityMomentoError(errors));
+        chunks = results.flat();
       } catch (err) {
-        if (signal.aborted) throw err;
-        if (err?.name === "AbortError" || isStatusFetchFailure(err)) {
+        siblings.abort();
+        attempt.throwIfAborted();
+        assertCurrentProjectList();
+        if (isMomentoAuthError(err)) {
+          onEarlyError?.(err);
+          throw err;
+        }
+        if (generation !== authGeneration) throw err;
+        // Only an unsupported endpoint warrants session-wide per-project polling.
+        if (err?.status === 404 || err?.status === 405 || err?.status === 501) {
+          batchOrchestratorStatusSupported = false;
+          succeededCount = 0;
+          unavailable = 0;
+          localFailures = 0;
+          errors.length = 0;
+        } else {
+          // Stop sibling I/O immediately. Coalesce the warning with directory
+          // updates in the same live event burst, independently of sibling I/O.
+          if (pending && err?.status) {
+            if (deadline !== null) clearTimeout(deadline);
+            await sleepWithSignal(sseDebounceMs, attempt);
+          }
+          reportBatchError(err);
+          throw err;
+        }
+      } finally {
+        if (deadline !== null) clearTimeout(deadline);
+      }
+    }
+    if (chunks === null) {
+      chunks = await mapWithConcurrency(projects, INBOX_PROJECT_CONCURRENCY, async (proj) => {
+        if (!proj?.key || generation !== authGeneration) return [];
+        try {
+          assertCurrentProjectList();
+          const status = await getOrchestratorStatus(proj.key, undefined, signal, onEarlyError);
+          if (generation !== authGeneration) return [];
+          assertCurrentProjectList();
+          if (!status) return [];
+          succeededCount += 1;
+          if (status?.icon_url) discoveredIcons[status.project ?? proj.key] = status.icon_url;
+          const items = buildFeedItems(status?.issues, undefined, status?.workers, status?.project ?? proj.key);
+          if (!signal.aborted) lastTasks.set(proj.key, items);
+          return items;
+        } catch (err) {
+          if (signal.aborted || err instanceof MomentoRefreshSupersededError) throw err;
+          if (err?.name === "AbortError" || isStatusFetchFailure(err)) {
+            assertCurrentProjectList();
+            unavailable++;
+            localFailures++;
+            return lastTasks.get(proj.key) ?? [];
+          }
+          if (err?.status === 404) {
+            notFoundProjects.push(proj.key);
+            notFoundErrors.push(err);
+            return [];
+          }
+          errors.push(err);
+          if (typeof onEarlyError === "function" && err?.name !== "AbortError") onEarlyError(err);
           unavailable++;
+          if (isMomentoAuthError(err)) {
+            evictInboxProjects([proj.key]);
+            return [];
+          }
+          assertCurrentProjectList();
           return lastTasks.get(proj.key) ?? [];
         }
-        if (err?.status === 404) {
-          notFoundProjects.push(proj.key);
-          notFoundErrors.push(err);
-          return [];
-        }
-        errors.push(err);
-        if (typeof onEarlyError === "function" && err && err?.name !== "AbortError") {
-          onEarlyError(err);
-        }
-        unavailable++;
-        if (isMomentoAuthError(err)) {
-          lastTasks.delete(proj.key);
-          inboxSnapshot = null;
-          return [];
-        }
-        return lastTasks.get(proj.key) ?? [];
-      }
-    });
-    const allProjects404 = projects.length > 0
-      && succeededCount === 0
-      && notFoundProjects.length === projects.length;
+      });
+    }
+
+    const allProjects404 = succeededCount === 0 && notFoundProjects.length === projects.length;
     if (allProjects404) {
       if (allowProjectRefresh) {
         const refreshedProjects = await listProjects(signal, onEarlyError);
         if (refreshedProjects.length === 0) {
-          for (const key of notFoundProjects) lastTasks.delete(key);
+          evictInboxProjects(notFoundProjects);
           return {
             project: null,
             projectThreadLink: null,
@@ -4189,8 +4449,8 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             hasCompleteCounts: false,
           };
         }
-        if (!sameProjectKeySet(projects, refreshedProjects)) {
-          return loadInbox(signal, onEarlyError, {
+        if (!sameProjectKeySet(projectKeys(projects), projectKeys(refreshedProjects))) {
+          return loadInbox(signal, onEarlyError, generation, {
             preloadedProjects: refreshedProjects,
             allowProjectRefresh: false,
           });
@@ -4199,20 +4459,14 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       inboxSnapshot = null;
       throw notFoundErrors[0] ?? Object.assign(new Error("All Momento projects returned HTTP 404."), { status: 404 });
     }
-    for (const key of notFoundProjects) {
-      lastTasks.delete(key);
-    }
+    evictInboxProjects(notFoundProjects);
+
     const prioritizedErr = pickHighestSeverityMomentoError(errors);
+    assertCurrentProjectList();
     if (prioritizedErr && (isMomentoAuthError(prioritizedErr) || !isTransientMomentoSyncError(prioritizedErr))) {
-      if (isMomentoAuthError(prioritizedErr)) {
-        lastTasks.clear();
-        inboxSnapshot = null;
-      }
       throw prioritizedErr;
     }
-    if (succeededCount === 0 && prioritizedErr) {
-      throw prioritizedErr;
-    }
+    if (succeededCount === 0 && prioritizedErr) throw prioritizedErr;
     const allItems = chunks.flat();
     const runningTasks = selectFeedTasks(allItems);
     const activeTasks = runningTasks.filter((i) => RUNNING_TASK_STATUSES.has(String(i.status ?? "").toLowerCase()));
@@ -4221,6 +4475,8 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       project: null,
       projectThreadLink: null,
       unavailable,
+      // A cancelled or opaque per-project fetch is not a global sync failure.
+      ...(localFailures ? { localFailures } : {}),
       allItems,
       scopedItems: allItems,
       runningTasks,
@@ -4251,18 +4507,25 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     const discoveredIcons = {};
 
     if (normScope === "inbox" || normScope === "all") {
-      if (reuseInbox && inboxSnapshot && now() - inboxSnapshot.at < (pollIntervalMs || DEFAULT_POLL_INTERVAL_MS)) {
+      if (reuseInbox && hasFreshToken() && inboxSnapshot && now() - inboxSnapshot.at < (pollIntervalMs || DEFAULT_POLL_INTERVAL_MS)) {
         return inboxSnapshot.data;
       }
       return sharedRead("inbox", signal, async (transport, notifyEarlyError) => {
+        // Questions-only readers must join this refresh even if it ultimately fails.
+        inboxSnapshot = null;
         try {
-          const data = await loadInbox(transport, notifyEarlyError);
-          if (!transport.aborted) inboxSnapshot = data.unavailable ? null : { at: now(), data };
-          return data;
+          return await withStableTaskAuth(
+            (generation) => loadInbox(transport, notifyEarlyError, generation),
+            transport,
+            (data) => {
+              validInboxFeeds.add(data);
+              if (!data.unavailable) inboxSnapshot = { at: now(), data };
+            },
+          );
         } catch (err) {
           if (!transport.aborted) {
             inboxSnapshot = null;
-            if (isMomentoAuthError(err)) lastTasks.clear();
+            if (isMomentoAuthError(err)) resetTaskAuth();
           }
           throw err;
         }
@@ -4485,6 +4748,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         if (!response.ok) {
           const err = new Error(`SSE HTTP ${response.status}`);
           err.status = response.status;
+          if (isMomentoAuthError(err)) resetTaskAuth();
           throw err;
         }
         openedAt = now();
@@ -4611,9 +4875,15 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     listActiveAndWaitingIssues,
     listProjects,
     getOrchestratorStatus,
+    getOrchestratorStatusBatch,
     listProjectLinks,
     fetchProjectIconDataUri,
     fetchAttachmentBlob,
+    isInboxFeedCurrent: (data) => validInboxFeeds.has(data),
+    subscribeInboxInvalidation(listener) {
+      inboxInvalidationListeners.add(listener);
+      return () => inboxInvalidationListeners.delete(listener);
+    },
     loadPinnedFeedData,
     startLiveUpdates,
   };
