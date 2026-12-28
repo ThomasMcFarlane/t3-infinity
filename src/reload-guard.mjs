@@ -357,8 +357,24 @@ export function collectComposerEditors(documentImpl = globalThis.document ?? nul
   if (!documentImpl || typeof documentImpl.querySelectorAll !== "function") return [];
   const seen = new Set();
   const editors = [];
+  let matches = null;
+  let combinedOk = false;
+  try {
+    matches = documentImpl.querySelectorAll(COMPOSER_EDITOR_SELECTORS.join(", "));
+    combinedOk = Boolean(matches);
+  } catch {
+    combinedOk = false;
+  }
+  if (combinedOk) {
+    for (const el of matches) {
+      if (!el || seen.has(el)) continue;
+      if (isIgnoredInputElement(el) || isElementHiddenOrInert(el)) continue;
+      seen.add(el);
+      editors.push(el);
+    }
+    return editors;
+  }
   for (const selector of COMPOSER_EDITOR_SELECTORS) {
-    let matches;
     try {
       matches = documentImpl.querySelectorAll(selector);
     } catch {
@@ -410,6 +426,19 @@ export function hasUnsentComposerText(documentImpl = globalThis.document ?? null
 
 export function hasActiveVoiceDomIndicator(documentImpl = globalThis.document ?? null) {
   if (!documentImpl) return false;
+  if (typeof documentImpl.querySelectorAll === "function") {
+    try {
+      const matches = documentImpl.querySelectorAll(ACTIVE_VOICE_DOM_SELECTORS.join(", "));
+      if (matches) {
+        for (const match of matches) {
+          if (match && !isElementHiddenOrInert(match)) return true;
+        }
+        return false;
+      }
+    } catch {
+      // Fall back to per-selector queries for limited DOM shims.
+    }
+  }
   for (const selector of ACTIVE_VOICE_DOM_SELECTORS) {
     try {
       if (typeof documentImpl.querySelectorAll === "function") {
@@ -971,25 +1000,43 @@ export function createReloadGuard({
     return now() < bypassBeforeUnloadUntil;
   }
 
+  function isEditableMutationTarget(node) {
+    if (!node) return false;
+    const el = node.nodeType === 1 ? node : node.parentElement ?? null;
+    if (!el) return false;
+    const tag = String(el.tagName ?? "").toUpperCase();
+    if (tag === "TEXTAREA" || tag === "INPUT") return true;
+    if (el.isContentEditable === true) return true;
+    return Boolean(el.closest?.('textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'));
+  }
+
   function setBannerStyleProp(el, prop, value) {
     if (!el?.style) return;
     if (typeof el.style.setProperty === "function") {
       if (value === null || value === "") {
+        const cur = typeof el.style.getPropertyValue === "function" ? el.style.getPropertyValue(prop) : undefined;
+        if (cur === "") return;
         if (typeof el.style.removeProperty === "function") {
           el.style.removeProperty(prop);
         } else {
           el.style.setProperty(prop, "");
         }
       } else {
-        el.style.setProperty(prop, value);
+        const nextVal = String(value);
+        const cur = typeof el.style.getPropertyValue === "function" ? el.style.getPropertyValue(prop) : undefined;
+        if (cur === nextVal) return;
+        el.style.setProperty(prop, nextVal);
       }
       return;
     }
     const camel = prop.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
     if (value === null || value === "") {
+      if (!(camel in el.style)) return;
       delete el.style[camel];
     } else {
-      el.style[camel] = value;
+      const nextVal = String(value);
+      if (el.style[camel] === nextVal) return;
+      el.style[camel] = nextVal;
     }
   }
 
@@ -1179,7 +1226,19 @@ export function createReloadGuard({
     const rootTarget = documentImpl?.body ?? documentImpl?.documentElement ?? null;
     if (typeof MutationObserverCtor === "function" && rootTarget) {
       try {
-        mutationObserver = new MutationObserverCtor(() => {
+        mutationObserver = new MutationObserverCtor((records) => {
+          if (Array.isArray(records) && records.length > 0) {
+            const hasRelevantMutation = records.some((record) => {
+              const target = record?.target ?? null;
+              if (!target) return true;
+              if (bannerEl && (target === bannerEl || bannerEl.contains?.(target))) return false;
+              if (isEditableMutationTarget(target)) return false;
+              const el = target.nodeType === 1 ? target : target.parentElement ?? null;
+              if (el?.closest?.("[data-timeline-row-id]")) return false;
+              return true;
+            });
+            if (!hasRelevantMutation) return;
+          }
           schedulePositionUpdate();
         });
         mutationObserver.observe(rootTarget, {
@@ -1651,10 +1710,26 @@ export function createReloadGuard({
     if (!isComposerElement(target) && !target.closest?.(COMPOSER_SCOPE_SELECTOR)) {
       return;
     }
+    const isChatDraft = isChatComposerElement(target);
     lastTypingAt = now();
     if (pendingReload && !pendingReload.dismissed) {
       clearIdleTimer();
-      renderBanner();
+      if (!bannerEl) {
+        renderBanner();
+      } else if (bannerEl._messageEl) {
+        const expected = isChatDraft
+          ? "Draft saved in composer. Reload when ready."
+          : "Finish what you're typing, then reload when ready.";
+        if (bannerEl._messageEl.textContent !== expected) {
+          const message = formatBannerMessage(getBlockReason());
+          if (bannerEl._messageEl.textContent !== message) {
+            bannerEl._messageEl.textContent = message;
+          }
+        }
+        schedulePositionUpdate();
+      } else {
+        schedulePositionUpdate();
+      }
     }
   }
 

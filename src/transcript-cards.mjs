@@ -1671,9 +1671,19 @@ function collectRowCandidates(root, rows) {
 
 const SOURCE_SELECTOR = CANDIDATE_SELECTOR + ", [data-t3-card-enhanced]";
 
+function isEditableTarget(node) {
+  if (!node) return false;
+  const el = node.nodeType === 1 ? node : node.parentElement ?? null;
+  if (!el) return false;
+  const tag = String(el.tagName ?? "").toUpperCase();
+  if (tag === "TEXTAREA" || tag === "INPUT") return true;
+  if (el.isContentEditable === true) return true;
+  return Boolean(el.closest?.('textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'));
+}
+
 function affectsTranscriptCards(record, target, row) {
   if (target.closest?.("[data-t3-card-host]") || target.closest?.("[data-t3-native-bottom-pill]")
-    || target.closest?.("[data-sidebar-row]")) return false;
+    || target.closest?.("[data-sidebar-row]") || isEditableTarget(target)) return false;
   if (record.type === "childList" && record.addedNodes.length === 1 && !record.removedNodes.length
     && record.addedNodes[0].matches?.("[data-t3-card-host]")) return false;
   if (target.matches?.(SOURCE_SELECTOR) || target.closest?.(SOURCE_SELECTOR)) return true;
@@ -1728,6 +1738,9 @@ export function startTranscriptCardObserver({
     // capture-phase click; doing so drops the first pointer click and keyboard focus.
     // The card's own handleClick runs cardReconcilers.get(button)() synchronously.
     if (targetCard && cardReconcilers.has(targetCard)) {
+      return;
+    }
+    if (isEditableTarget(event?.target)) {
       return;
     }
     runScan();

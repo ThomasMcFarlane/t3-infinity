@@ -13,6 +13,7 @@ import {
   RELOAD_BANNER_ID,
   SIDEBAR_ANCHOR_INSET_PX,
   allowChunkReload,
+  collectComposerEditors,
   computeFloatingPlacement,
   createInfinityLogoElement,
   createReloadGuard,
@@ -2693,4 +2694,78 @@ test("mo-vavexl R5: version rollback marks deferred preload errors for silent ro
   } finally {
     guard.uninstall();
   }
+});
+
+test("mo-uiy4ok: collectComposerEditors and hasActiveVoiceDomIndicator coalesce DOM queries into a single querySelectorAll call", () => {
+  const queries = [];
+  const doc = {
+    querySelectorAll(selector) {
+      queries.push(selector);
+      return [];
+    },
+  };
+  assert.deepEqual(collectComposerEditors(doc), []);
+  assert.equal(queries.length, 1, "expected single combined querySelectorAll for composer editors");
+  assert.equal(hasActiveVoiceDomIndicator(doc), false);
+  assert.equal(queries.length, 2, "expected single combined querySelectorAll for voice indicators");
+});
+
+test("mo-uiy4ok: reload-guard MutationObserver ignores editable composer, timeline row, and banner mutations", () => {
+  const { documentImpl, windowImpl, body } = makeFakeDom();
+  const observers = [];
+  const rafQueue = [];
+  windowImpl.MutationObserver = class {
+    constructor(cb) {
+      this.cb = cb;
+      observers.push(this);
+    }
+    observe() {}
+    disconnect() {}
+  };
+  windowImpl.requestAnimationFrame = (cb) => {
+    rafQueue.push(cb);
+    return rafQueue.length;
+  };
+  windowImpl.cancelAnimationFrame = () => {};
+
+  const composer = {
+    nodeType: 1,
+    tagName: "DIV",
+    isContentEditable: true,
+    closest: () => composer,
+  };
+  const timelineNode = {
+    nodeType: 1,
+    tagName: "SPAN",
+    isContentEditable: false,
+    closest: (sel) => (sel === "[data-timeline-row-id]" ? {} : null),
+  };
+  const sidebarNode = {
+    nodeType: 1,
+    tagName: "DIV",
+    isContentEditable: false,
+    closest: () => null,
+  };
+
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+  });
+  guard.install();
+  guard.requestReload(() => true, { reason: "new-version", autoReload: false, version: "9.9.9" });
+
+  assert.equal(observers.length, 1);
+  assert.equal(body.children.length, 1);
+  const banner = body.children[0];
+  const before = rafQueue.length;
+
+  observers[0].cb([{ target: composer }]);
+  observers[0].cb([{ target: timelineNode }]);
+  observers[0].cb([{ target: banner }]);
+  assert.equal(rafQueue.length, before, "composer, timeline, and banner mutations must not schedule layout");
+
+  observers[0].cb([{ target: sidebarNode }]);
+  assert.equal(rafQueue.length, before + 1, "sidebar mutation must still schedule banner layout");
+  guard.uninstall();
 });
