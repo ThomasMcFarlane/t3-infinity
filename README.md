@@ -242,8 +242,13 @@ SIGNING_KEY_FILE=./signing-key.b64 \
 node src/server.mjs
 ```
 
-The server prints the ML-DSA-44 public key fingerprint on startup and exposes
-Prometheus metrics at `http://0.0.0.0:9464/metrics`.
+The server prints the ML-DSA-44 public key fingerprint on startup and opens
+two ports by default.
+
+- `FRONTEND_PORT` (5173) serves signed assets, `/t3-infinity-config.json`,
+  `/t3-infinity-version.json` and the `/@t3code/desktop-frontend` SSE watch.
+  Each request requires a T3 Desktop challenge.
+- `METRICS_PORT` (9464) serves `/healthz`, `/readyz` and Prometheus `/metrics`.
 
 Use the same signing key on all replicas. Desktop checks each signed asset
 against the instance ID from its watch. The server hashes the public key for
