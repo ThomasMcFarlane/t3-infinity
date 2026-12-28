@@ -1,0 +1,44 @@
+diff --git a/apps/mobile/src/persistence/mobile-preferences.ts b/apps/mobile/src/persistence/mobile-preferences.ts
+index 3f4b341..d7d815d 100644
+--- a/apps/mobile/src/persistence/mobile-preferences.ts
++++ b/apps/mobile/src/persistence/mobile-preferences.ts
+@@ -214,6 +214,13 @@ export interface Preferences {
+   /** Thread groups collapsed or expanded away from how their section starts. */
+   readonly threadListToggledGroups?: readonly string[];
+   readonly threadListFilters?: ThreadListFilters;
++  /** Mobile sidebar parity settings use the desktop ordering and group model. */
++  readonly mobileSidebarSortMode?: "custom" | "status" | "alphabetical";
++  readonly mobileSidebarNeedsInputOnly?: boolean;
++  readonly mobileSidebarGroups?: Readonly<{
++    readonly groups: ReadonlyArray<{ readonly id: string; readonly name: string; readonly expanded: boolean }>;
++    readonly assignments: Readonly<Record<string, string>>;
++  }>;
+   readonly threadSearchHistory?: ReadonlyArray<string>;
+   readonly pullRequestListFilters?: PullRequestListPreferences;
+   readonly workspaceSelections?: WorkspaceSelections;
+@@ -331,6 +338,9 @@ function sanitizePreferences(parsed: Preferences): Preferences {
+     threadListCollapsedProjectFolders?: readonly string[];
+     threadListToggledGroups?: readonly string[];
+     threadListFilters?: ThreadListFilters;
++    mobileSidebarSortMode?: "custom" | "status" | "alphabetical";
++    mobileSidebarNeedsInputOnly?: boolean;
++    mobileSidebarGroups?: Preferences["mobileSidebarGroups"];
+     threadSearchHistory?: ReadonlyArray<string>;
+     pullRequestListFilters?: PullRequestListPreferences;
+     workspaceSelections?: WorkspaceSelections;
+@@ -589,6 +599,15 @@ function sanitizePreferences(parsed: Preferences): Preferences {
+   if (isThreadListFilters(parsed.threadListFilters)) {
+     preferences.threadListFilters = parsed.threadListFilters;
+   }
++  if (parsed.mobileSidebarSortMode === "custom" || parsed.mobileSidebarSortMode === "status" || parsed.mobileSidebarSortMode === "alphabetical") {
++    preferences.mobileSidebarSortMode = parsed.mobileSidebarSortMode;
++  }
++  if (typeof parsed.mobileSidebarNeedsInputOnly === "boolean") {
++    preferences.mobileSidebarNeedsInputOnly = parsed.mobileSidebarNeedsInputOnly;
++  }
++  if (typeof parsed.mobileSidebarGroups === "object" && parsed.mobileSidebarGroups !== null) {
++    preferences.mobileSidebarGroups = parsed.mobileSidebarGroups;
++  }
+   if (Array.isArray(parsed.threadSearchHistory)) {
+     preferences.threadSearchHistory = readSearchQueryHistory(parsed.threadSearchHistory);
+   }
