@@ -2769,3 +2769,46 @@ test("mo-uiy4ok: reload-guard MutationObserver ignores editable composer, timeli
   assert.equal(rafQueue.length, before + 1, "sidebar mutation must still schedule banner layout");
   guard.uninstall();
 });
+
+test("mo-uiy4ok: noteUserActivity switches banner message to voice active when voice starts while typing in composer", () => {
+  let voiceActive = false;
+  const composer = makeFakeElement({
+    tagName: "TEXTAREA",
+    value: "hello draft",
+    attrs: { "data-testid": "prompt-input" },
+  });
+  composer.closest = (selector) => (selector.includes("chat-composer") ? composer : null);
+  composer.matches = (selector) => selector.includes("textarea") || selector.includes("chat-composer");
+  const { documentImpl, windowImpl, body } = makeFakeDom({
+    editors: [composer],
+    activeElement: composer,
+  });
+
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => voiceActive,
+  });
+  guard.install();
+  try {
+    guard.requestReload(() => true, { reason: "new-version", autoReload: false, version: "9.9.9" });
+    assert.equal(body.children.length, 1);
+    const banner = body.children[0];
+    assert.equal(
+      banner._messageEl.textContent,
+      "Draft saved in composer. Reload when ready.",
+      "initial banner should show composer draft message",
+    );
+
+    // Voice starts while user is still typing in the chat composer.
+    voiceActive = true;
+    documentImpl.dispatch("input", { target: composer });
+    assert.equal(
+      banner._messageEl.textContent,
+      "Voice input is active. Reload when ready.",
+      "banner must immediately switch to voice active message instead of staying stale",
+    );
+  } finally {
+    guard.uninstall();
+  }
+});

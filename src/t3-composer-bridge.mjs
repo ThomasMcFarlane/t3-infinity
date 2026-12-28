@@ -1799,7 +1799,8 @@ function waitForTargetComposer(targetChatKey, {
         if (record.type === "childList") {
           const target = record.target;
           const el = target?.nodeType === 1 ? target : target?.parentElement ?? null;
-          if (el && (el.tagName === "TEXTAREA" || el.tagName === "INPUT" || el.isContentEditable === true
+          const tag = el?.tagName?.toUpperCase();
+          if (el && (tag === "TEXTAREA" || tag === "INPUT" || el.isContentEditable === true
             || el.closest?.('textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'))) {
             return true;
           }

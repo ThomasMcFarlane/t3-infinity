@@ -27,6 +27,9 @@ export const DEFAULT_DOUBLE_UNLOAD_WINDOW_MS = 3_000;
 export const BUILD_VERSION_META_NAME = "t3-infinity-build-version";
 export const VERSION_PATH = "/t3-infinity-version.json";
 export const RELOAD_BANNER_ID = "t3-reload-guard-banner";
+const BANNER_MESSAGE_VOICE_ACTIVE = "Voice input is active. Reload when ready.";
+const BANNER_MESSAGE_CHAT_DRAFT = "Draft saved in composer. Reload when ready.";
+const BANNER_MESSAGE_TYPING = "Finish what you're typing, then reload when ready.";
 export const MOBILE_FALLBACK_BREAKPOINT_PX = 768;
 export const SIDEBAR_MIN_WIDTH_PX = 140;
 export const SIDEBAR_MIN_HEIGHT_PX = 120;
@@ -1277,7 +1280,7 @@ export function createReloadGuard({
 
   function formatBannerMessage(blockReason, reloadReason = pendingReload?.reason) {
     if (blockReason === "voice") {
-      return "Voice input is active. Reload when ready.";
+      return BANNER_MESSAGE_VOICE_ACTIVE;
     }
     if (blockReason === "draft" || blockReason === "typing") {
       const hasChatDraft = hasUnsentChatComposerText(documentImpl);
@@ -1285,9 +1288,9 @@ export function createReloadGuard({
       const typingInChatComposer =
         blockReason === "typing" && active && isChatComposerElement(active);
       if (hasChatDraft || typingInChatComposer) {
-        return "Draft saved in composer. Reload when ready.";
+        return BANNER_MESSAGE_CHAT_DRAFT;
       }
-      return "Finish what you're typing, then reload when ready.";
+      return BANNER_MESSAGE_TYPING;
     }
     if (reloadReason === "new-version" || reloadReason === "desktop-reload-blocked") {
       return "A newer version is ready. Reload when convenient.";
@@ -1717,9 +1720,11 @@ export function createReloadGuard({
       if (!bannerEl) {
         renderBanner();
       } else if (bannerEl._messageEl) {
-        const expected = isChatDraft
-          ? "Draft saved in composer. Reload when ready."
-          : "Finish what you're typing, then reload when ready.";
+        const expected = isVoiceCurrentlyActive()
+          ? BANNER_MESSAGE_VOICE_ACTIVE
+          : isChatDraft
+            ? BANNER_MESSAGE_CHAT_DRAFT
+            : BANNER_MESSAGE_TYPING;
         if (bannerEl._messageEl.textContent !== expected) {
           const message = formatBannerMessage(getBlockReason());
           if (bannerEl._messageEl.textContent !== message) {

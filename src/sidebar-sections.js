@@ -6420,7 +6420,8 @@ export function CustomGroupCreator({ React, jsx, createPortal = null, showFooter
         const inserted = records.some(record => {
           const target = record.target;
           const el = target?.nodeType === 1 ? target : target?.parentElement ?? null;
-          if (el && (el.tagName === "TEXTAREA" || el.tagName === "INPUT" || el.isContentEditable === true
+          const tag = el?.tagName?.toUpperCase();
+          if (el && (tag === "TEXTAREA" || tag === "INPUT" || el.isContentEditable === true
             || el.closest?.('textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'))) {
             return false;
           }
