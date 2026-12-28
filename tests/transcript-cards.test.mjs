@@ -471,6 +471,19 @@ test("mo-b872l4 R2: partial answer ID precedence keeps the displayed and linked 
   assert.equal(metadata.questionUrl, "https://momento.dynacom.dev/questions/moq-older");
 });
 
+test("mo-b872l4 R3: conflicting URLs cannot bypass origin, ID or legacy checks", () => {
+  const question_url = "https://momento.dynacom.dev/questions/moq-report";
+  const fields = { question_id: "moq-older", question_url };
+  for (const question_id of [".", "..", "two/parts", "\ud800"]) {
+    assert.equal(normaliseQuestionBlockMetadata({ ...fields, question_id }).questionUrl, null);
+  }
+  assert.equal(normaliseQuestionBlockMetadata(fields, {}, { allowQuestionId: false }).questionUrl, null);
+  assert.equal(normaliseQuestionBlockMetadata({ question_url }, {}, { displayedQuestionId: "moq-older" }).questionUrl, null);
+  assert.equal(normaliseQuestionBlockMetadata({ ...fields, question_url: "https://other.example/questions/moq-report" }).questionUrl, null);
+  const encoded = "https://momento.dynacom.dev/questions/moq-%6Flder";
+  assert.equal(normaliseQuestionBlockMetadata({ ...fields, question_url: encoded }).questionUrl, encoded);
+});
+
 test("mo-b872l4 R2: project icons allow safe cached PNG and favicon URLs while rejecting unsafe schemes", () => {
   const cached = normaliseQuestionBlockMetadata({ project: { name: "Infinity", iconUrl: "data:image/png;base64,AAAA" } });
   assert.equal(cached.projectIconUrl, "data:image/png;base64,AAAA");

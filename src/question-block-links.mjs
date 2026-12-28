@@ -15,10 +15,18 @@ function configuredMomentoOrigin(value) {
   }
 }
 
-function questionHref(fields, { allowId = true } = {}) {
+function validQuestionId(id) {
+  return id && id !== "." && id !== ".." && id.isWellFormed() && !id.includes("/");
+}
+
+function questionHref(fields, { allowId, displayedQuestionId }) {
   const url = fields.question_url ?? fields.questionUrl ?? fields.momento_url ?? fields.momentoUrl ?? fields.url;
   const configuredOrigin = configuredMomentoOrigin(fields.momentoOrigin);
   if (!configuredOrigin) return null;
+  const id = clean(fields.question_id ?? fields.questionId ?? fields.id);
+  const displayedId = clean(displayedQuestionId);
+  // Legacy answer text may contribute the visible ID, but cannot authorise a link.
+  if (displayedId && id && displayedId !== id) return null;
   if (url != null) {
     try {
       const parsed = new URL(clean(url));
@@ -33,15 +41,16 @@ function questionHref(fields, { allowId = true } = {}) {
       } catch {
         return null;
       }
-      return questionId && questionId !== "." && questionId !== ".."
-        && questionId.isWellFormed() && !questionId.includes("/") ? parsed.href : null;
+      if (!validQuestionId(questionId)) return null;
+      const expectedId = displayedId ?? id;
+      if (!expectedId || questionId === expectedId) return parsed.href;
+      // A valid same-origin URL may refer to an older question. Use the
+      // structured ID below, subject to the same checks as an ID-only card.
     } catch {
       return null;
     }
   }
-  if (!allowId) return null;
-  const id = clean(fields.question_id ?? fields.questionId ?? fields.id);
-  return id && id !== "." && id !== ".." && id.isWellFormed()
+  return allowId && validQuestionId(id)
     ? `${configuredOrigin}/questions/${encodeURIComponent(id)}` : null;
 }
 
@@ -147,7 +156,9 @@ function safeQuestionIconUrl(value) {
   return isSafeIconUrl(url) ? url : null;
 }
 
-export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatalogue(), { allowQuestionId = true } = {}) {
+export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatalogue(), {
+  allowQuestionId = true, displayedQuestionId = null,
+} = {}) {
   const envelope = source?.envelope ?? source;
   if (!envelope) return null;
   const fields = envelope.fields && typeof envelope.fields === "object"
@@ -197,9 +208,9 @@ export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatal
   if (orchestrator.ok && originThread.ok && originThread.chatKey !== orchestrator.chatKey) {
     addThread("Subthread", originThread);
   }
-  const questionId = fields.question_id ?? fields.questionId ?? fields.id;
-  const questionUrl = questionHref({ ...fields, momentoOrigin: catalogue?.momentoOrigin,
-    ...(questionId ? { question_id: questionId } : {}) }, { allowId: allowQuestionId });
+  const questionUrl = questionHref({ ...fields, momentoOrigin: catalogue?.momentoOrigin }, {
+    allowId: allowQuestionId, displayedQuestionId,
+  });
   if (questionUrl) links.push({ kind: "momento", label: "Momento question", href: questionUrl });
   return { projectName, projectIconUrl, links, questionUrl };
 }

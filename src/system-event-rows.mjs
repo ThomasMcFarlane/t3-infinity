@@ -105,7 +105,9 @@ export function SystemEventRow({
   const answerSummary = isQuestionAnswered ? parsed.answerSummary : "";
   const catalogue = React.useSyncExternalStore?.(subscribeInboxCatalogue, getInboxCatalogue, getInboxCatalogue);
   const questionLinks = isQuestionAnswered
-    ? questionBlockLinksJsx(jsx, normaliseQuestionBlockMetadata(parsed.envelope ?? parsed.questionMetadata, catalogue))
+    ? questionBlockLinksJsx(jsx, normaliseQuestionBlockMetadata(parsed.envelope ?? parsed.questionMetadata, catalogue, {
+      displayedQuestionId: parsed.questionId,
+    }))
     : null;
 
   const iconNode = isQuestionAnswered ? jsxFn("span", {

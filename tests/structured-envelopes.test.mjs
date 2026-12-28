@@ -287,6 +287,22 @@ test("mo-b872l4: answered question blocks expose project, orchestrator, subthrea
   for (const anchor of [parent, child, question]) assert.equal(anchor.props.children[0].type, "svg");
 });
 
+test("mo-b872l4 R3: partial answers link to the displayed nested ID even with a stale URL", () => {
+  const jsx = { jsx: (type, props) => ({ type, props }) };
+  const parsed = parseSystemEventMessage("", { envelope: {
+    schema: "t3.event.v1", eventType: "question.answered", question_id: "moq-report",
+    fields: {
+      title: "Which tests?", question_id: "moq-older",
+      question_url: "https://momento.dynacom.dev/questions/moq-report",
+    },
+    answers: { tests: "Firefox" },
+  } });
+  assert.equal(parsed.questionId, "moq-older");
+  const tree = SystemEventRow({ React: { useState: value => [value, () => {}] }, jsx, parsed });
+  const [, metadata] = tree.props.children[0].props.children;
+  assert.equal(metadata.props.children[0].props.href, "https://momento.dynacom.dev/questions/" + parsed.questionId);
+});
+
 test("mo-b872l4: preserve project strings, reject malformed or unsafe structured metadata", () => {
   assert.equal(validateCardEnvelope({ ...card, project: "Org/Repo" }).project, "Org/Repo");
   assert.equal(validateCardEnvelope({ ...card, project: { title: 42 } }), null);
