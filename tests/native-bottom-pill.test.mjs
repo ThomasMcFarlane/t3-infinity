@@ -18705,8 +18705,10 @@ test("mo-xhe8u7 R10: link-only v2 approvals resolve target title in list header,
   };
   const foreignListTree = renderForeign();
   const foreignRow = findOne(foreignListTree, (n) => n.props?.["data-t3-pill-approval-row"] === "momento:moq-r10-foreign-env");
-  assert.ok(foreignRow);
-  assert.doesNotMatch(collectText(foreignRow), /HQ1 Secret Title/, "list header must never leak foreign-env title");
+  // With mo-8dwwz6 (PR #154) fail-closed env parity + relative /threads/v2/ parsing,
+  // contradictory-env approvals (hq0 + /threads/v2/hq1/...) are dropped fail-closed in Inbox.
+  assert.equal(foreignRow, null, "contradictory-env approval is dropped fail-closed in Inbox");
+  assert.doesNotMatch(collectText(foreignListTree), /HQ1 Secret Title/, "list header must never leak foreign-env title");
 
   // Non-v2 /threads/<bareId> relative browser link must remain non-v2 (R4-4).
   const nonV2Meta = resolveApprovalMetadata({
@@ -18855,26 +18857,12 @@ test("mo-xhe8u7 R11: rejects conflicting hq1 thread_link on explicit hq0 approva
 
     const listTree = render();
     const listRow = findOne(listTree, (n) => n.props?.["data-t3-pill-approval-row"] === `momento:${tc.question.id}`);
-    assert.ok(listRow, `${tc.name}: expected approval list row`);
-    assert.doesNotMatch(collectText(listRow), /HQ1 Secret Foreign Thread/, `${tc.name}: list row must not leak hq1 title`);
-    assert.doesNotMatch(collectText(listRow), /HQ1 Secret Project/, `${tc.name}: list row must not leak hq1 project`);
-
-    const detailTree = openApprovalRow(listTree, render, `momento:${tc.question.id}`);
-    const detailText = collectText(detailTree);
-    assert.doesNotMatch(detailText, /HQ1 Secret Foreign Thread/, `${tc.name}: detail view must not leak hq1 title`);
-    assert.doesNotMatch(detailText, /HQ1 Secret Project/, `${tc.name}: detail view must not leak hq1 project`);
-
-    // Neither navigation control may link to or navigate to hq1.
-    const foreignLinks = findNodes(detailTree, (n) => n.type === "a" && typeof n.props?.href === "string" && n.props.href.includes("hq1"));
-    assert.equal(foreignLinks.length, 0, `${tc.name}: no link in detail view may point to hq1`);
-
-    const navLinks = findNodes(detailTree, (n) => n.type === "a" && typeof n.props?.onClick === "function");
-    for (const link of navLinks) {
-      link.props.onClick({ preventDefault() {}, stopPropagation() {} });
-    }
-    for (const target of opened) {
-      assert.notEqual(target?.environmentId, "hq1", `${tc.name}: navigation must never open hq1`);
-    }
+    // With mo-8dwwz6 (PR #154) fail-closed env parity + relative /threads/v2/ parsing,
+    // contradictory-env approvals (hq0 + /threads/v2/hq1/...) are dropped fail-closed in Inbox,
+    // while resolveApprovalMetadata above still provides hq0-safe defense-in-depth.
+    assert.equal(listRow, null, `${tc.name}: contradictory-env approval dropped fail-closed in Inbox`);
+    assert.doesNotMatch(collectText(listTree), /HQ1 Secret Foreign Thread/, `${tc.name}: list must not leak hq1 title`);
+    assert.doesNotMatch(collectText(listTree), /HQ1 Secret Project/, `${tc.name}: list must not leak hq1 project`);
   }
 });
 
@@ -19373,6 +19361,7 @@ test("mo-xhe8u7 R14: header label, Thread row, project metadata, and both naviga
       expectProject: "Billing",
       expectEnv: "hq0",
       expectThreadId: "worker-7",
+      expectFilteredByParity: true,
     },
     {
       name: "mismatched bare thread_id + v2 thread_link aligns displayed title, project, and navigation on worker-8",
@@ -19496,4 +19485,89 @@ test("mo-xhe8u7 R14: header label, Thread row, project metadata, and both naviga
     assert.equal(opened.at(-1)?.environmentId, tc.expectEnv, `${tc.name}: Thread row click env`);
     assert.equal(opened.at(-1)?.threadId, tc.expectThreadId, `${tc.name}: Thread row click threadId`);
   }
+});
+
+test("mo-xhe8u7 R15: live title beats stale thread_title, conflicting same-env link drops href fallback, and relative delegated links stay visible in Inbox", () => {
+  const threadTitles = {
+    "hq1:worker-7": "HQ1 Worker Seven",
+    "hq1:worker-8": "HQ1 Worker Eight",
+    "hq0:thread:delegated-task:command%3Amcp%3Aabc": "HQ0 Delegated Worker",
+  };
+  const threadProjectMeta = new Map([
+    ["hq1:worker-7", { projectKey: "org/releases", projectName: "Releases" }],
+    ["hq0:thread:delegated-task:command%3Amcp%3Aabc", { projectKey: "org/billing", projectName: "Billing" }],
+  ]);
+
+  // 1. Supplied thread_title must not override live threadTitles in Thread row;
+  //    and conflicting same-env thread_link (/threads/v2/hq1/worker-8) must drop href fallback.
+  const mismatchQ = {
+    id: "moq-r15-mismatch",
+    title: "Same-env link mismatch",
+    asked_by: "agent-resource-broker",
+    approval: {
+      action: "resource.raise",
+      subject: {
+        thread_id: "hq1:worker-7",
+        thread_title: "Stale Supplied Title",
+        thread_link: "/threads/v2/hq1/worker-8",
+      },
+    },
+  };
+  const meta1 = resolveApprovalMetadata(mismatchQ, { threadTitles, threadProjectMeta });
+  assert.equal(meta1.thread?.label, "HQ1 Worker Seven", "Thread row must prefer live resolved worker title over stale thread_title");
+  assert.equal(meta1.thread?.href, null, "conflicting same-env thread_link must drop href so browser cannot fall back to worker-8");
+  assert.equal(meta1.thread?.target?.environmentId, "hq1");
+  assert.equal(meta1.thread?.target?.threadId, "worker-7");
+  assert.equal(meta1.thread?.target?.href, undefined);
+
+  // 2. Valid relative delegated-thread link must NOT derive a bogus env in parseThreadRef
+  //    and must stay visible in Inbox scope.
+  const delegatedId = "thread:delegated-task:command%3Amcp%3Aabc";
+  const delegatedQ = {
+    id: "moq-r15-rel-delegated",
+    title: "Relative delegated link",
+    asked_by: "agent-resource-broker",
+    host_context: { environment_id: "hq0" },
+    approval: {
+      action: "resource.raise",
+      subject: {
+        thread_id: `hq0:${delegatedId}`,
+        thread_link: `/threads/v2/hq0/${delegatedId}`,
+      },
+    },
+  };
+  const host = makeStatefulReact();
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        async listIssues() { return []; },
+        async listQuestions() { return [delegatedQ]; },
+        async answerQuestion() { return { ok: true }; },
+        async dismissQuestion() { return { ok: true }; },
+      },
+      context: {
+        chatKey: "hq0:active-r15",
+        threadId: "active-r15",
+        environmentId: "hq0",
+        scope: "inbox",
+        threadTitles,
+        threadProjectMeta,
+      },
+      initialIssues: [],
+      initialQuestions: [delegatedQ],
+      disableLiveUpdates: true,
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    host.flush();
+    return t;
+  };
+  const listTree = render();
+  const row = findOne(listTree, (n) => n.props?.["data-t3-pill-approval-row"] === "momento:moq-r15-rel-delegated");
+  assert.ok(row, "valid relative delegated-thread link must remain visible in Inbox scope");
+  assert.match(collectText(row), /HQ0 Delegated Worker/);
 });

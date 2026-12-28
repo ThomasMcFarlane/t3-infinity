@@ -466,6 +466,34 @@ export function parseThreadRef(raw, defaultEnv = null) {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const cleanDefaultEnv = typeof defaultEnv === "string" && defaultEnv.trim() ? defaultEnv.trim() : null;
+
+  if (trimmed.startsWith("/")) {
+    const pathOnly = trimmed.split(/[?#]/)[0];
+    const segments = pathOnly.split("/").filter(Boolean).map(decodeLinkThreadSegment).filter(Boolean);
+    const threadsIdx = segments.findIndex((seg) => seg === "threads" || seg === "thread" || seg === "t");
+    if (threadsIdx >= 0 && threadsIdx + 1 < segments.length) {
+      let afterThreadsIdx = threadsIdx + 1;
+      if (
+        afterThreadsIdx + 2 < segments.length
+        && segments[afterThreadsIdx].toLowerCase() === "v2"
+      ) {
+        afterThreadsIdx += 1;
+      }
+      if (afterThreadsIdx + 1 < segments.length) {
+        const envSeg = segments[afterThreadsIdx].trim();
+        const tidSeg = segments.slice(afterThreadsIdx + 1).join("/").trim();
+        if (envSeg && tidSeg && !RESERVED_HTTPS_ENV_SEGMENTS.has(envSeg.toLowerCase()) && !envSeg.includes(":")) {
+          return { env: envSeg, bare: tidSeg, full: `${envSeg}:${tidSeg}` };
+        }
+      }
+      const tid = segments.slice(threadsIdx + 1).join("/").trim();
+      if (tid) {
+        return parseThreadRef(tid, cleanDefaultEnv);
+      }
+    }
+    return null;
+  }
+
   const decoded = safeDecodeThreadId(trimmed) || trimmed;
 
   if (decoded.includes("://")) {
@@ -484,7 +512,7 @@ export function parseThreadRef(raw, defaultEnv = null) {
   if (colonIdx > 0 && colonIdx < decoded.length - 1 && !hasNonEnvThreadPrefix(decoded)) {
     const env = decoded.slice(0, colonIdx).trim();
     const bare = decoded.slice(colonIdx + 1).trim();
-    if (env && bare) {
+    if (env && bare && !env.includes("/")) {
       return { env, bare, full: `${env}:${bare}` };
     }
   }

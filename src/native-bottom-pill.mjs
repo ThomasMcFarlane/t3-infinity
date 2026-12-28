@@ -4390,17 +4390,24 @@ function resolveApprovalPrimaryThreadIdentity(question) {
     primaryThreadId: rawThreadId,
     includeThreadLinks: false,
   });
+  const rawParsed = rawThreadId ? parseThreadRefIdentity(rawThreadId) : null;
   const isThreadHrefEnvConflict = Boolean(
     nonLinkEnvId && rawHrefIdentity?.envId && rawHrefIdentity.envId !== nonLinkEnvId,
   );
-  const safeThreadHref = isThreadHrefEnvConflict ? null : rawSafeThreadHref;
-  const hrefIdentity = isThreadHrefEnvConflict ? null : rawHrefIdentity;
+  const isThreadHrefIdConflict = Boolean(
+    rawParsed?.envId
+    && rawParsed?.threadId
+    && rawHrefIdentity?.threadId
+    && rawHrefIdentity.threadId !== rawParsed.threadId,
+  );
+  const isThreadHrefConflict = isThreadHrefEnvConflict || isThreadHrefIdConflict;
+  const safeThreadHref = isThreadHrefConflict ? null : rawSafeThreadHref;
+  const hrefIdentity = isThreadHrefConflict ? null : rawHrefIdentity;
 
   // When rawThreadId is missing or unscoped and a non-conflicting v2 thread_link
   // supplies a scoped target, promote effectiveThreadId to that v2 link identity so
   // title, project metadata, header click, and Thread row click all resolve the same thread.
   let effectiveThreadId = rawThreadId;
-  const rawParsed = rawThreadId ? parseThreadRefIdentity(rawThreadId) : null;
   if (!rawParsed?.envId && hrefIdentity?.envId && hrefIdentity?.threadId) {
     effectiveThreadId = `${hrefIdentity.envId}:${hrefIdentity.threadId}`;
   }
@@ -4443,12 +4450,12 @@ export function resolveApprovalMetadata(question, context = {}) {
       .find((v) => typeof v === "string" && v.trim() && !isOpaqueThreadId(v))
       ?.trim() ?? null;
 
-  const resolvedThreadTitle = payloadThreadTitle ?? lookupThreadTitleInMap(
+  const resolvedThreadTitle = lookupThreadTitleInMap(
     rawThreadId,
     threadTitles,
     context,
     { envId: approvalExplicitEnvId },
-  );
+  ) ?? payloadThreadTitle;
   const threadEntry = (rawThreadId || resolvedThreadTitle || safeThreadHref)
     ? {
       rawId: rawThreadId,
