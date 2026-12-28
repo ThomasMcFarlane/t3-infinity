@@ -15,6 +15,11 @@ for (const { from, to } of json("shared.json").shared) {
 }
 const config = source("app.config.ts");
 assert.match(config, /package: "dev\.dynacom\.t3infinity"/);
+assert.match(config, /platforms: \["ios", "android"\]/);
+assert.match(config, /orientation: "default"/);
+assert.match(config, /supportsTablet: true/);
+assert.doesNotMatch(config, /appleTeamId:|associatedDomains:/);
+assert.match(source("src/Stack.tsx"), /screen: SplitThreadRoute,/);
 assert.match(config, /scheme: "t3infinity"/);
 assert.ok(
   config.includes('const androidAdaptiveForeground = "./assets/infinity/monochrome-mark.png";'),
@@ -76,4 +81,4 @@ assert.deepEqual(
 );
 assert.deepEqual(api.collectAuthorizedMediaEntries(media, origin, { promptIndex: 1 }), []);
 
-console.log("Verified Android identity, native screens and shared Momento payloads");
+console.log("Verified Expo identity and split route, native screens and shared Momento payloads");
