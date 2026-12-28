@@ -2,6 +2,7 @@
   "shared": [
     { "from": "src/momento-api-client.mjs", "to": "apps/mobile/src/features/infinity/momento-api-client.mjs" },
     { "from": "src/momento-bridge.mjs", "to": "apps/mobile/src/features/infinity/momento-bridge.mjs" },
-    { "from": "src/t3-composer-bridge.mjs", "to": "apps/mobile/src/features/infinity/t3-composer-bridge.mjs" }
+    { "from": "src/t3-composer-bridge.mjs", "to": "apps/mobile/src/features/infinity/t3-composer-bridge.mjs" },
+    { "from": "src/voice-draft-persistence.mjs", "to": "apps/mobile/src/features/infinity/voice-draft-persistence.mjs" }
   ]
 }
