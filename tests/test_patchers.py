@@ -2324,6 +2324,31 @@ console.log("ok");
         self.assertRegex(css, r'\.t3-attention-icons\[data-t3-attention-kind="both"\]\s*\{[^}]*width: 21px;[^}]*height: 18px;')
         self.assertRegex(css, r'\.t3-attention-icon-approval\s*\{[^}]*inset: 0 0 auto auto;[^}]*z-index: 1;')
         self.assertIn(":has(.t3-attention-icons) > :first-child", css)
+        # mo-kmqbl4: keep attention icons visible on row and thread-group hover even when 0.1.19
+        # omits data-t3-attention-kind or hides via group-any-hover/sidebar-row:opacity-0 or
+        # not-any-pointer-coarse:group-any-hover/thread-group:opacity-0.
+        self.assertRegex(
+            css,
+            r":is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\),\s*:is\(\.group\\/sidebar-row, \.group\\/thread-group\):hover :is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\)\s*\{[^}]*opacity:\s*1 !important;",
+        )
+        self.assertRegex(
+            css,
+            r":is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :first-child,\s*:is\(\.group\\/sidebar-row, \.group\\/thread-group\):hover :is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :first-child\s*\{[^}]*position:\s*relative !important;[^}]*right:\s*auto !important;[^}]*opacity:\s*1 !important;",
+        )
+        self.assertRegex(
+            css,
+            r":is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) \.t3-attention-icons,\s*:is\(\.group\\/sidebar-row, \.group\\/thread-group\):hover :is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) \.t3-attention-icons,\s*:is\(\.group\\/sidebar-row, \.group\\/thread-group\):hover :has\(> \.t3-attention-icons\)\s*\{[^}]*opacity:\s*1 !important;",
+        )
+        self.assertRegex(
+            css,
+            r":is\(\[data-thread-item\], \.t3-compact-row, \.group\\/sidebar-row\):is\(:hover, :has\(:focus-visible\)\) :is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :nth-child\(2\):not\(\[data-jump-hint\]\),\s*:is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\):is\(:hover, :has\(:focus-visible\)\) > :nth-child\(2\):not\(\[data-jump-hint\]\)\s*\{[^}]*position:\s*static !important;[^}]*opacity:\s*1 !important;[^}]*pointer-events:\s*auto !important;",
+        )
+        # Ensure hover override does NOT require [data-t3-attention-kind] on [data-thread-item]
+        # and does NOT retain hover controls via :focus-within after a pointer click.
+        self.assertNotIn("[data-thread-item][data-t3-attention-kind] :is(.group\\/sidebar-status-slot", css)
+        self.assertNotRegex(css, r":has\(\.t3-attention-icons\) > :nth-child\(2\):not\(\[data-jump-hint\]\)\s*\{[^}]*\}")
+        self.assertNotRegex(css, r"\.group\\/sidebar-row\):is\([^)]*:focus-within[^)]*\) :is\(\.group\\/sidebar-status-slot")
+        self.assertNotRegex(css, r":has\(\.t3-attention-icons\):is\([^)]*:focus-within[^)]*\) > :nth-child\(2\)")
 
         # patch-pending imports renderSidebarAttentionIcons into main bundle
         self.assertIn("renderSidebarAttentionIcons", patch_pending)
