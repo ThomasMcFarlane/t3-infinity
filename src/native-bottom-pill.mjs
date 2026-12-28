@@ -8778,13 +8778,9 @@ export function NativeBottomPill({
         const isTerminal4xx = status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
         if ((isMomentoAuthError(err) || isTerminal4xx) && !isTransientMomentoSyncError(err) && err?.code !== "token_backoff") {
           if (isMomentoAuthError(err)) clearDeniedTasks();
-          resetOutageGraceState();
           if (streamErrorIsAuthRef.current) return;
-          const msg = err instanceof Error && err.message
-            ? err.message
-            : "Unable to load Momento updates.";
           streamErrorIsAuthRef.current = isMomentoAuthError(err);
-          setStreamError(msg);
+          setStreamError(err.message || "Unable to load Momento updates.");
         }
       },
       onEvent: (evt, _id, eventName) => {

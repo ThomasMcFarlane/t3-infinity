@@ -507,6 +507,7 @@ test("mo-io70lm R3-1: HTTP 401/403 invalidates cached project tasks and inbox sn
       pollIntervalMs: 60_000,
       tokenExchangeImpl: async () => ({ token: `tok-r3-${authStatus}`, expiresAt: new Date(Date.now() + 600_000).toISOString() }),
       fetchImpl: async (url) => {
+        if (String(url).endsWith("/api/v1/orchestrator-status/batch")) return new Response(null, { status: 404 });
         const u = String(url);
         if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
           return new Response(JSON.stringify([{ key: "proj-a", name: "Proj A" }]), { status: 200 });
@@ -571,6 +572,7 @@ test("mo-io70lm R5-2: project-list 403 clears lastTasks so stale cached tasks ne
     pollIntervalMs: 60_000,
     tokenExchangeImpl: async () => ({ token: "tok-r5-proj-403", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
     fetchImpl: async (url) => {
+      if (String(url).endsWith("/api/v1/orchestrator-status/batch")) return new Response(null, { status: 404 });
       const u = String(url);
       if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
         if (projectsMode === "forbidden") {
@@ -779,6 +781,7 @@ test("mo-0zt8p0 #4: loadInbox evicts per-project 404 without onEarlyError while 
     pollIntervalMs: 60_000,
     tokenExchangeImpl: async () => ({ token: "tok-inbox", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
     fetchImpl: async (url) => {
+      if (String(url).endsWith("/api/v1/orchestrator-status/batch")) return new Response(null, { status: 404 });
       const u = String(url);
       if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
         return new Response(JSON.stringify([
@@ -841,6 +844,7 @@ test("mo-0zt8p0 #4: loadInbox evicts per-project 404 without onEarlyError while 
     origin: "https://momento.dynacom.dev",
     tokenExchangeImpl: async () => ({ token: "tok-auth", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
     fetchImpl: async (url) => {
+      if (String(url).endsWith("/api/v1/orchestrator-status/batch")) return new Response(null, { status: 404 });
       const u = String(url);
       if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
         return new Response(JSON.stringify([{ key: "proj-a", name: "A" }]), { status: 200 });
@@ -908,6 +912,7 @@ test("mo-0zt8p0 R1 #1: stalled sibling or retry after 503 fires onEarlyError imm
     pollIntervalMs: 60_000,
     tokenExchangeImpl: async () => ({ token: "tok-r1-i", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
     fetchImpl: async (url, { signal }) => {
+      if (String(url).endsWith("/api/v1/orchestrator-status/batch")) return new Response(null, { status: 404 });
       const u = String(url);
       if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
         return new Response(JSON.stringify([
@@ -984,6 +989,7 @@ test("mo-0zt8p0 R2: an invalid project list after all 404s never confirms remova
       origin: "https://momento.dynacom.dev",
       tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
       fetchImpl: async (url) => {
+        if (String(url).endsWith("/api/v1/orchestrator-status/batch")) return new Response(null, { status: 404 });
         if (url.endsWith("/projects")) {
           if (++lists === 3) return new Response(body, { status: body === null ? 204 : 200 });
           return Response.json([{ key: "A" }]);
@@ -1011,6 +1017,7 @@ test("mo-0zt8p0 R1 #3: all-project 404 reconciles project list instead of cachin
     pollIntervalMs: 60_000,
     tokenExchangeImpl: async () => ({ token: "tok-404", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
     fetchImpl: async (url) => {
+      if (String(url).endsWith("/api/v1/orchestrator-status/batch")) return new Response(null, { status: 404 });
       const u = String(url);
       if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
         projectCalls += 1;
@@ -1353,6 +1360,33 @@ function batchFixture(keys, label = "task") {
     issues: [{ issue_id: key, title: label, status: "in_progress" }],
   }])) });
 }
+
+test("mo-taxav0: slow and malformed batches never switch the client to per-project requests", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const batch = Promise.withResolvers();
+  const requests = [];
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      if (url.endsWith("/projects")) return Response.json([{ key: "A" }]);
+      requests.push(new URL(url).pathname);
+      if (requests.length === 1) return batch.promise;
+      if (requests.length === 2) return Response.json({ items: [] });
+      return batchFixture(["A"]);
+    },
+  });
+  const load = () => client.loadPinnedFeedData({ scope: "inbox" });
+  const pending = load();
+  await new Promise(setImmediate);
+  t.mock.timers.tick(1000);
+  await new Promise(setImmediate);
+  batch.resolve(batchFixture(["A"]));
+  assert.deepEqual((await pending).allItems.map((item) => item.id), ["A"]);
+  await assert.rejects(load(), /Invalid batch orchestrator-status response/);
+  assert.deepEqual((await load()).allItems.map((item) => item.id), ["A"]);
+  assert.deepEqual(requests, Array(3).fill("/api/v1/orchestrator-status/batch"));
+});
 
 for (const source of ["project list", "first chunk"]) {
   test(`mo-taxav0: ${source} omission survives a later 503 and questions-only refresh`, async () => {
