@@ -18,6 +18,7 @@ import {
   collectAuthorizedMediaUrls,
   computeTaskDurationMs,
   createMomentoApiClient,
+  DEFAULT_POLL_INTERVAL_MS,
   filterIssuesByScope,
   filterQuestionsByScope,
   hasMarkdownReviewDraftContent,
@@ -48,6 +49,8 @@ import {
   DEFAULT_DURATION_STOPS_SECS,
   NativeBottomPill,
   REFRESH_SILENT_RETRY_DELAYS_MS,
+  REFRESH_SILENT_RETRY_MIN_GRACE_MS,
+  REFRESH_SILENT_RETRY_HARD_CEILING_MS,
   buildCanonicalIssueUrl,
   buildQuestionAttentionItems,
   clearSharedMomentoApiClients,
@@ -20234,3 +20237,65 @@ test("mo-0zt8p0 R2: SSE 401/403/auth_backoff survives 410, 503 and healthy REST 
     host.cleanup();
   }
 });
+
+for (const scope of ["inbox", "project"]) {
+  test(`mo-0zt8p0 R2: stalled ${scope} retry warns within grace and recovers on the default poll`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+    const origin = "https://momento.dynacom.dev";
+    let attempts = 0;
+    let finishStalled;
+    const client = createMomentoApiClient({
+      origin,
+      tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+      fetchImpl: async (url) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith("/events/stream")) return new Promise(() => {});
+        if (path.endsWith(scope === "inbox" ? "/questions" : "/orchestrator-status")) {
+          if (++attempts === 1) return new Response(null, { status: 503 });
+          if (attempts === 2) return new Promise((resolve) => { finishStalled = resolve; });
+        }
+        return Response.json({ items: [], issues: [] });
+      },
+    });
+    const mount = () => {
+      const host = makeStatefulReact();
+      t.after(() => host.cleanup());
+      const render = (mounting = false) => {
+        host.reset();
+        const tree = NativeBottomPill({
+          React: host.React, jsx, momentoOrigin: origin, apiClient: client,
+          hostApprovalsStore: null, context: { scope, projectKey: scope === "project" ? "Alpha" : null },
+        });
+        if (mounting) host.flush();
+        return findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
+      };
+      assert.equal(render(true), null);
+      return render;
+    };
+    const advance = async (ms) => {
+      t.mock.timers.tick(ms);
+      await new Promise(setImmediate);
+    };
+    const first = mount();
+    await advance(0);
+    await advance(REFRESH_SILENT_RETRY_MIN_GRACE_MS - 1);
+    assert.equal(attempts, 2);
+    assert.equal(first(), null);
+    const late = scope === "inbox" ? mount() : null;
+    await advance(0);
+    await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS - REFRESH_SILENT_RETRY_MIN_GRACE_MS + 1);
+    assert.ok(first(), "the second fetch is still pending at the deadline");
+    if (late) {
+      assert.ok(late(), "a second pane must inherit the first pane's deadline");
+      assert.equal(attempts, 2);
+    }
+    await advance(DEFAULT_POLL_INTERVAL_MS - REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+    assert.equal(first(), null, "the healthy poll clears the warning");
+    if (late) assert.equal(late(), null, "the healthy poll also clears the second pane");
+    assert.equal(attempts, 3, "all panes share the healthy replacement read");
+    finishStalled(new Response(null, { status: 500 }));
+    await advance(0);
+    await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+    assert.equal(first(), null, "late failure of a superseded retry cannot restore the banner");
+  });
+}

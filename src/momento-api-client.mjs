@@ -3199,11 +3199,14 @@ export function createMomentoApiClient({
     let entry = reads.get(key);
     if (!entry) {
       const controller = new AbortController();
-      entry = { controller, readers: 0, earlyErrorListeners: new Set() };
+      entry = { controller, readers: 0, earlyErrorListeners: new Set(), earlyError: null, startedAtMs: now() };
       reads.set(key, entry);
       const notifyEarlyError = (err) => {
+        // Keep the first failure unless a more serious one supersedes it.
+        // Every subscriber uses the same request start for the grace deadline.
+        entry.earlyError = pickHighestSeverityMomentoError([entry.earlyError, err]);
         for (const listener of entry.earlyErrorListeners) {
-          try { listener(err); } catch { /* ignore listener errors */ }
+          try { listener(err, entry.startedAtMs); } catch { /* ignore listener errors */ }
         }
       };
       entry.promise = read(controller.signal, notifyEarlyError).finally(() => {
@@ -3231,6 +3234,9 @@ export function createMomentoApiClient({
       const abort = () => { release(); reject(createAbortError(signal)); };
       signal?.addEventListener("abort", abort, { once: true });
       entry.promise.then(resolve, reject).finally(release);
+      if (entry.earlyError && typeof onEarlyError === "function") {
+        try { onEarlyError(entry.earlyError, entry.startedAtMs); } catch { /* ignore listener errors */ }
+      }
     });
   }
 
@@ -3783,7 +3789,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return parsed ?? {};
   }
 
-  async function listIssues({ status = null, project = null, threadKey = null, limit = 100, sort = null } = {}, signal) {
+  async function listIssues({ status = null, project = null, threadKey = null, limit = 100, sort = null } = {}, signal, onEarlyError = null) {
     const params = new URLSearchParams();
     if (typeof status === "string" && status.trim()) params.set("status", status.trim());
     if (typeof project === "string" && project.trim()) params.set("project", project.trim());
@@ -3791,17 +3797,21 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) params.set("limit", String(Math.floor(limit)));
     if (sort) params.set("sort", sort);
     const qs = params.toString();
-    const data = await authedJson(`/api/v1/issues${qs ? `?${qs}` : ""}`, { method: "GET", signal });
+    const data = await authedJson(`/api/v1/issues${qs ? `?${qs}` : ""}`, {
+      method: "GET",
+      signal,
+      onEarlyError,
+    });
     return Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
   }
 
-  async function listActiveAndWaitingIssues({ project = null, threadKey = null, limit = 100 } = {}, signal) {
+  async function listActiveAndWaitingIssues({ project = null, threadKey = null, limit = 100 } = {}, signal, onEarlyError = null) {
     return listIssues({
       status: ACTIVE_AND_WAITING_QUERY_STATUSES.join(","),
       project,
       threadKey,
       limit,
-    }, signal);
+    }, signal, onEarlyError);
   }
 
   async function listProjects(signal, onEarlyError = null) {
@@ -3910,11 +3920,12 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     );
   }
 
-  async function listProjectLinks(project, signal = undefined) {
+  async function listProjectLinks(project, signal = undefined, onEarlyError = null) {
     if (typeof project !== "string" || !project.trim()) return [];
     const data = await authedJson(`/api/v1/projects/${projectSegment(project.trim())}/links`, {
       method: "GET",
       signal,
+      onEarlyError,
     });
     return Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
   }
@@ -4216,8 +4227,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     let knownProjects = null;
     const ensureKnownProjects = async () => {
       if (knownProjects !== null) return knownProjects;
-      const list = await listProjects(signal);
-      knownProjects = Array.isArray(list) ? list : [];
+      knownProjects = await listProjects(signal, onEarlyError);
       for (const proj of knownProjects) {
         if (proj?.key && proj?.icon_url) {
           discoveredIcons[proj.key] = proj.icon_url;
@@ -4249,23 +4259,18 @@ function validateMarkdownReviewPayloadSize(answersMap) {
 
     let status;
     try {
-      status = await getOrchestratorStatus(resolvedProject, undefined, signal);
+      status = await getOrchestratorStatus(resolvedProject, undefined, signal, onEarlyError);
     } catch (err) {
       if (err?.status === 401) throw err;
       // If the worktree/repo key (e.g. ThomasMcFarlane/t3-infinity) is not a direct
       // Momento project key (404), consult listProjects() to map aliases/repos/names
       // to the canonical Momento project key (e.g. ThomasMcFarlane/t3-custom-frontend).
       if (err?.status === 404) {
-        let projects = [];
-        try {
-          projects = await ensureKnownProjects();
-        } catch (lookupErr) {
-          if (lookupErr?.status === 401) throw lookupErr;
-        }
+        const projects = await ensureKnownProjects();
         const remapped = resolveProjectKey(ctxObj, projects);
         if (remapped && remapped.toLowerCase() !== resolvedProject.toLowerCase()) {
           resolvedProject = remapped;
-          status = await getOrchestratorStatus(resolvedProject, undefined, signal);
+          status = await getOrchestratorStatus(resolvedProject, undefined, signal, onEarlyError);
         } else {
           throw err;
         }
@@ -4281,7 +4286,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     let fullIssues;
     let hasCompleteCounts = false;
     try {
-      const listed = await listIssues({ project: canonicalProject, limit: ISSUE_LIST_LIMIT, sort: "updated" }, signal);
+      const listed = await listIssues({ project: canonicalProject, limit: ISSUE_LIST_LIMIT, sort: "updated" }, signal, onEarlyError);
       fullIssues = listed;
       hasCompleteCounts = listed.length < ISSUE_LIST_LIMIT;
     } catch (err) {
@@ -4290,7 +4295,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
 
     let projectLinks;
     try {
-      projectLinks = await listProjectLinks(canonicalProject, signal);
+      projectLinks = await listProjectLinks(canonicalProject, signal, onEarlyError);
     } catch (err) {
       if (isMomentoAuthError(err)) throw err;
     }

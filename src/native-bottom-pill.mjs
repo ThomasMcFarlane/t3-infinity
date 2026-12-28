@@ -7061,8 +7061,7 @@ export function NativeBottomPill({
   const outageStartMsRef = useRef(null);
   const outageSurfacedRef = useRef(false);
   const lastTransientErrorMsgRef = useRef(null);
-  const refreshInFlightRef = useRef(false);
-  const refreshInFlightScopeKeyRef = useRef(null);
+  const refreshInFlightRef = useRef(null);
   const pendingSseRefreshRef = useRef(false);
   const isMountedRef = useRef(true);
   const hasMomentoItemsRef = useRef(false);
@@ -7105,6 +7104,7 @@ export function NativeBottomPill({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      refreshInFlightRef.current?.controller.abort();
       resetOutageGraceState();
     };
   }, [resetOutageGraceState]);
@@ -7209,8 +7209,8 @@ export function NativeBottomPill({
       outageStartMsRef.current = null;
       outageSurfacedRef.current = false;
       lastTransientErrorMsgRef.current = null;
-      refreshInFlightRef.current = false;
-      refreshInFlightScopeKeyRef.current = null;
+      refreshInFlightRef.current?.controller.abort();
+      refreshInFlightRef.current = null;
       pendingSseRefreshRef.current = false;
       cachedMomentoScopeKeyRef.current = null;
       hasCachedMomentoItemsForScopeRef.current = false;
@@ -7253,8 +7253,8 @@ export function NativeBottomPill({
       outageStartMsRef.current = null;
       outageSurfacedRef.current = false;
       lastTransientErrorMsgRef.current = null;
-      refreshInFlightRef.current = false;
-      refreshInFlightScopeKeyRef.current = null;
+      refreshInFlightRef.current?.controller.abort();
+      refreshInFlightRef.current = null;
       pendingSseRefreshRef.current = false;
       rawQuestionsRef.current = EMPTY_LIST;
       setRawQuestions(EMPTY_LIST);
@@ -7564,8 +7564,22 @@ export function NativeBottomPill({
     }
     const requestStartedAtMs = Date.now();
     const seq = ++refreshSeqRef.current;
-    refreshInFlightRef.current = true;
-    refreshInFlightScopeKeyRef.current = refreshScopeKey;
+    // Release this pane's old reads before retrying. Otherwise Retry can join
+    // the stalled poll it is meant to replace. Other panes keep their readers.
+    const previous = refreshInFlightRef.current;
+    previous?.controller.abort();
+    const controller = new AbortController();
+    const readSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    refreshInFlightRef.current = { controller, scopeKey: refreshScopeKey, replaceable: false };
+    if (previous?.replaceable && !opts?.skipSilentRetry) {
+      // The same poll notifies all panes synchronously. Let them all release
+      // their old subscriptions before sharing the replacement request.
+      await Promise.resolve();
+      if (readSignal.aborted) {
+        if (refreshInFlightRef.current?.controller === controller) refreshInFlightRef.current = null;
+        return;
+      }
+    }
     const refreshDraftSeq = draftMutationSeqRef.current;
     const opChatKey = chatKey;
     const opScopeKey = refreshScopeKey;
@@ -7610,6 +7624,8 @@ export function NativeBottomPill({
         refreshRetryAttemptRef.current = 0;
         outageStartMsRef.current = null;
         outageSurfacedRef.current = true;
+        // A poll after the deadline must be able to recover a hung refresh.
+        if (refreshInFlightRef.current) refreshInFlightRef.current.replaceable = true;
         const surfacedMsg = lastTransientErrorMsgRef.current || fallbackMsg;
         lastTransientErrorMsgRef.current = null;
         pendingSseRefreshRef.current = false;
@@ -7632,7 +7648,7 @@ export function NativeBottomPill({
     };
 
     let earlySettledFatal = false;
-    const handleEarlySubError = (err) => {
+    const handleEarlySubError = (err, sharedStartMs) => {
       if (
         !err
         || err?.name === "AbortError"
@@ -7650,19 +7666,24 @@ export function NativeBottomPill({
         : "Unable to load Momento updates.";
       if (isMomentoAuthError(err) || !isTransientMomentoSyncError(err)) {
         earlySettledFatal = true;
+        if (refreshInFlightRef.current) refreshInFlightRef.current.replaceable = true;
         resetOutageGraceState();
         setLoadError(msg);
         return;
       }
       if (opts?.skipSilentRetry || outageSurfacedRef.current) {
+        if (refreshInFlightRef.current) refreshInFlightRef.current.replaceable = true;
         return;
       }
       if (!lastTransientErrorMsgRef.current) {
         lastTransientErrorMsgRef.current = msg;
       }
       const nowMs = Date.now();
-      if (outageStartMsRef.current === null) {
-        outageStartMsRef.current = Math.min(requestStartedAtMs, nowMs);
+      const startMs = Math.min(requestStartedAtMs, nowMs, Number.isFinite(sharedStartMs) ? sharedStartMs : nowMs);
+      if (outageStartMsRef.current === null || startMs < outageStartMsRef.current) {
+        // A shared sibling may already have consumed more of the grace window.
+        cancelOutageDeadlineTimer();
+        outageStartMsRef.current = startMs;
       }
       if (isDefaultDelays) {
         scheduleOutageDeadline(outageStartMsRef.current, msg);
@@ -7701,11 +7722,11 @@ export function NativeBottomPill({
           reuseInbox: opts?.questionsOnly === true,
           orchestratorThreadLink: orchestratorLink,
           onEarlyError: handleEarlySubError,
-        }, signal)
+        }, readSignal)
         : (typeof client.listActiveAndWaitingIssues === "function"
-          ? client.listActiveAndWaitingIssues({ project: issueProject }, signal)
+          ? client.listActiveAndWaitingIssues({ project: issueProject }, readSignal, handleEarlySubError)
           : (typeof client.listIssues === "function"
-            ? client.listIssues({ project: issueProject }, signal)
+            ? client.listIssues({ project: issueProject }, readSignal, handleEarlySubError)
             : Promise.resolve(EMPTY_LIST))),
     );
 
@@ -7731,7 +7752,8 @@ export function NativeBottomPill({
     const fetchListQuestionsWithRouting = async () => {
       const primary = await client.listQuestions(
         { status: "open", project: questionsQueryProject, threadKey: queryThreadKey },
-        signal,
+        readSignal,
+        handleEarlySubError,
       );
       if (!Array.isArray(primary)) return primary;
       const primaryMeta = primary.__fetchMeta ?? null;
@@ -7787,7 +7809,11 @@ export function NativeBottomPill({
         return primary;
       }
       const extraResults = await Promise.allSettled(
-        extraProjects.map((proj) => client.listQuestions({ status: "open", project: proj, threadKey: null }, signal)),
+        extraProjects.map((proj) => client.listQuestions(
+          { status: "open", project: proj, threadKey: null },
+          readSignal,
+          handleEarlySubError,
+        )),
       );
       const seenIds = new Set();
       const merged = [];
@@ -7855,7 +7881,7 @@ export function NativeBottomPill({
           threadId,
           environmentId,
           onEarlyError: handleEarlySubError,
-        }, signal)
+        }, readSignal)
         : (typeof client.listQuestions === "function"
           ? fetchListQuestionsWithRouting()
           : Promise.resolve(EMPTY_LIST)),
@@ -7866,7 +7892,7 @@ export function NativeBottomPill({
     let filteredQuestions = null;
     let questionsAppliedEagerly = false;
     const applyQuestions = Promise.resolve(questionsPromise).then((questions) => {
-      if (!Array.isArray(questions) || signal?.aborted || !isMountedRef.current
+      if (!Array.isArray(questions) || readSignal.aborted || !isMountedRef.current
         || activeChatKeyRef.current !== opChatKey || activeScopeKeyRef.current !== opScopeKey
         || seq <= lastQuestionsSeqRef.current || seq <= lastSettledSeqRef.current) return questions;
       lastQuestionsSeqRef.current = seq;
@@ -7908,12 +7934,11 @@ export function NativeBottomPill({
     try {
       [qResult, iResult] = await Promise.allSettled([applyQuestions, feedPromise]);
     } finally {
-      if (seq === refreshSeqRef.current) {
-        refreshInFlightRef.current = false;
-        refreshInFlightScopeKeyRef.current = null;
+      if (refreshInFlightRef.current?.controller === controller) {
+        refreshInFlightRef.current = null;
       }
     }
-    if (signal?.aborted) {
+    if (readSignal.aborted) {
       if (seq === refreshSeqRef.current) {
         resetOutageGraceState();
       }
@@ -8636,7 +8661,8 @@ export function NativeBottomPill({
     }
     // Coalesce live refreshes while a refresh for the same scope is already in-flight
     // so frequent SSE events cannot supersede an in-flight response before it settles.
-    if (refreshInFlightRef.current && refreshInFlightScopeKeyRef.current === activeScopeKeyRef.current) {
+    const active = refreshInFlightRef.current;
+    if (active && !active.replaceable && active.scopeKey === activeScopeKeyRef.current) {
       pendingSseRefreshRef.current = true;
       return;
     }

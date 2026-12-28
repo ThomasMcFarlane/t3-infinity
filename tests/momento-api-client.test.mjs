@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  GET_RETRY_BASE_MS,
   RETRY_BASE_MS,
   RETRY_MAX_MS,
   SSE_MIN_HEALTHY_MS,
@@ -939,6 +940,39 @@ test("mo-0zt8p0 R1 #1: stalled sibling or retry after 503 fires onEarlyError imm
   assert.equal(iEarlyErr?.status, 503);
   iController.abort();
   await assert.rejects(() => iTask);
+});
+
+test("mo-0zt8p0 R2: late readers inherit the original grace deadline only while a shared read is failing", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+  for (const inbox of [false, true]) {
+    const first = new AbortController();
+    const second = new AbortController();
+    const start = Date.now();
+    const notices = [];
+    let calls = 0;
+    const client = createMomentoApiClient({
+      origin: "https://momento.dynacom.dev",
+      tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+      fetchImpl: async () => ++calls === 1 ? new Response(null, { status: 503 }) : Response.json([]),
+    });
+    const read = (signal, onEarlyError) => inbox
+      ? client.loadPinnedFeedData({ scope: "inbox", onEarlyError }, signal)
+      : client.listQuestions({}, signal, onEarlyError);
+    const notify = (err, at) => notices.push([err.status, at]);
+    const pending = read(first.signal, notify);
+    await new Promise(setImmediate);
+    assert.deepEqual(notices, [[503, start]]);
+    t.mock.timers.tick(GET_RETRY_BASE_MS - 1);
+    const joined = read(second.signal, (err, at) => notify(err, at));
+    assert.deepEqual(notices, [[503, start], [503, start]]);
+    first.abort();
+    await assert.rejects(pending, { name: "AbortError" });
+    t.mock.timers.tick(1);
+    await joined;
+    assert.equal(calls, 2);
+    await read(undefined, notify);
+    assert.equal(notices.length, 2, "a healthy read must not replay a past outage");
+  }
 });
 
 test("mo-0zt8p0 R2: an invalid project list after all 404s never confirms removal or poisons reuseInbox", async () => {
