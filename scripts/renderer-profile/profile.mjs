@@ -6,7 +6,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import assert from "node:assert/strict";
 
-const [assetDir, version, prefix] = process.argv.slice(2);
+const [assetDir, version, prefix, stage] = process.argv.slice(2);
 const port = 8417;
 const output = file => prefix + "-" + file;
 const ticks = Number(execFileSync("getconf",["CLK_TCK"]));
@@ -48,30 +48,6 @@ async function capture(browser, mode) {
     return route.continue();
   });
   const scripts = ["counters.js","replay.js"].map(f=>readFileSync(new URL(f,import.meta.url),"utf8"));
-  await page.addInitScript((mode) => {
-    if (self !== top) return;
-    const original = Element.prototype.scrollTo;
-    const previous = new WeakMap();
-    const state = window.autoFollow = {smooth:0, instant:0, interrupted:0};
-    Element.prototype.scrollTo = function(options,...args) {
-      if (this.classList.contains("messages-timeline-scroll") && options?.top != null) {
-        if (options.behavior==="smooth") {
-          state.smooth++;
-          const last = previous.get(this);
-          const interrupted=last!=null && Math.abs(last-this.scrollTop)>1;
-          if (interrupted) state.interrupted++;
-          if (mode.endsWith("-instant") || (mode.endsWith("-adaptive") && interrupted)) {
-            options={...options,behavior:"instant"};
-          }
-          previous.set(this,options.top);
-        } else {
-          previous.delete(this);
-          state.instant++;
-        }
-      }
-      return original.call(this,options,...args);
-    };
-  },mode);
   await page.addInitScript({content:'window.replayVersion='+JSON.stringify(version)+';'+scripts[0]+'if(self===top){'+scripts[1]+'}'});
   const cdp = await context.newCDPSession(page);
   await cdp.send("Performance.enable");
@@ -86,7 +62,6 @@ async function capture(browser, mode) {
         document.querySelectorAll("[data-t3-split-chat] iframe").length>=2 &&
         (!stream||document.body.innerText.includes("Processing 3."));
     },mode.includes("stream"));
-    if (mode.endsWith("-css-auto")) await page.addStyleTag({content:".messages-timeline-scroll { scroll-behavior: auto !important; }"});
     await wait(2500);
     const state = await page.evaluate(()=>{
       function describe(node) {
@@ -104,6 +79,16 @@ async function capture(browser, mode) {
     assert.equal(state.visibility,"visible");
     console.log(version,mode,state,errors.slice(0,3));
     await page.screenshot({path:output(name+"app.png")});
+    if (mode==="two-streams") {
+      const initial = await page.evaluate(() => {
+        const lists = [...document.querySelectorAll(".messages-timeline-scroll .chat-markdown[data-streaming] > ul:last-child")];
+        window.startItems = lists.map(list => [list, list.firstElementChild, list.querySelector("code")]);
+        return lists.map(list => ({items:list.children.length, layer:getComputedStyle(list).willChange}));
+      });
+      console.log("Lists", stage, initial);
+      assert.equal(initial.length, 2);
+      if (stage==="after") assert.ok(initial.every(list => list.layer==="transform"));
+    }
     // Also take a window without CDP sampling to quantify profiler overhead.
     const start=await cpu(session);
     await wait(5000);
@@ -125,11 +110,20 @@ async function capture(browser, mode) {
     const {profile}=await cdp.send("Profiler.stop");
     await cdp.send("Tracing.end");
     await done;
-    const follow=await page.evaluate(()=>({counts:window.autoFollow, bottom:[...document.querySelectorAll(".messages-timeline-scroll")].map(n=>n.scrollHeight-n.clientHeight-n.scrollTop)}));
-    const data={follow,version,mode,revision:process.env.GITHUB_SHA,browser:browser.version(),errors,state,ticks,start,end,before,after,beforeMetrics,afterMetrics,counters,profile};
+    const identity = await page.evaluate(() => window.startItems?.map(([list,li,code]) => ({
+      count:list.children.length, connected:list.isConnected, sameItem:list.firstElementChild===li,
+      sameCode:!!code && list.querySelector("code")===code,
+    })));
+    const revision=execFileSync("git",["rev-parse",stage==="before"?"HEAD^":"HEAD"],{encoding:"utf8"}).trim();
+    const data={stage,identity,version,mode,revision,browser:browser.version(),errors,state,ticks,start,end,before,after,beforeMetrics,afterMetrics,counters,profile};
     writeFileSync(output(name+"profile.json"),JSON.stringify(data));
     writeFileSync(output(name+"trace.json.gz"),gzipSync(JSON.stringify({traceEvents:trace})));
     console.log("CPU",Object.entries(after).filter(([pid])=>before[pid]).map(([pid,d])=>[pid,d.type,100000*(d.ticks-before[pid].ticks)/ticks/(d.time-before[pid].time)]),"events",trace.length,"errors",errors.slice(0,3));
+    if (identity) {
+      console.log("Identity",stage,identity);
+      assert.ok(identity.every(item => item.connected && item.count > 3));
+      if (stage==="after") assert.ok(identity.every(item => item.sameItem && item.sameCode));
+    }
     assert.ok(trace.length && profile.samples.length);
     assert.deepEqual(errors.slice(0,5),[]);
   } catch (error) {
@@ -148,7 +142,7 @@ try {
     server.stdout.on("data",data=>{if(String(data).includes("web frontend listening"))resolve()});
   });
   browser=await chromium.launch({channel:"chrome",headless:true});
-  for(const mode of ["two-streams","two-streams-instant","two-streams-adaptive"]) {
+  for(const mode of ["idle","working","stream","two-streams"]) {
     try { await capture(browser,mode) } catch(e){console.error(e);process.exitCode=1}
   }
 } finally {

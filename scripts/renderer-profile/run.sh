@@ -21,7 +21,14 @@ for version in "${1:?}"; do
   echo "$digest  $archive" | sha256sum -c -
   mkdir -p "$work/$version"
   tar xzf "$archive" -C "$work/$version" --strip-components=1 --wildcards '*/client/*'
-  python3 -B src/build-assets.py "$work/$version/client" "$work/$version/site"
-  node "$work/profile.mjs" "$work/$version/site" "$version" "$work/results/${version%%-*}" || failed=1
+  mkdir -p "$work/base"
+  git archive HEAD^ src favicon.png | tar x -C "$work/base"
+  for stage in before after; do
+    source=.
+    if [[ "$stage" = before ]]; then source="$work/base"; fi
+    mkdir -p "$work/results/$stage"
+    python3 -B "$source/src/build-assets.py" "$work/$version/client" "$work/$version/$stage"
+    node "$work/profile.mjs" "$work/$version/$stage" "$version" "$work/results/$stage/${version%%-*}" "$stage" || failed=1
+  done
 done
 exit "$failed"
