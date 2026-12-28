@@ -116,7 +116,26 @@ def transform_queued_system_event_rows(code: str) -> str:
     return code[: match.start()] + replacement + code[match.end() :]
 
 
+def preserve_message_envelopes(code: str) -> str:
+    """Keep optional event data through T3's projected user-message decoder.
+
+    Use the same optional JSON schema as dynamic tool output. The event
+    renderer validates the envelope before it uses any field.
+    """
+    outputs = re.findall(
+        r'type:\w+\(`dynamic_tool`\),toolName:[^{}]*?,input:([\w$]+),output:([\w$]+)\(\1\)',
+        code,
+    )
+    anchor = '`user_message`),messageId:'
+    if len(outputs) != 1 or code.count(anchor) != 1:
+        raise ValueError("Expected one dynamic tool output and user message schema in ownerWindow")
+    json_type, optional = outputs[0]
+    field = f"{optional}({json_type})"
+    return code.replace(anchor, f"`user_message`),envelope:{field},metadata:{field},messageId:")
+
+
 def patch_system_event_rows(patch, add_module):
+    patch("ownerWindow", [preserve_message_envelopes])
     add_module("system-event-rows.mjs", "trial-system-event-rows.mjs")
     add_module("system-event-rows.css", "system-event-rows.css")
     patch(

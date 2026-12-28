@@ -1,0 +1,261 @@
+import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
+import { parseThreadTarget, getHostOpenThreadHandler } from "./t3-composer-bridge.mjs";
+import { getInboxCatalogue, resolveProjectIconUrl } from "./t3-transcript-rail.mjs";
+import { isSafeIconUrl } from "./transcript-rail-core.mjs";
+import { renderMomentoIcon, renderT3Icon } from "./question-link-icons.mjs";
+import { normaliseKeyPart as clean } from "./transcript-card-common.mjs";
+
+function configuredMomentoOrigin(value) {
+  try {
+    const parsed = new URL(value ?? DEFAULT_MOMENTO_BASE_URL);
+    if (!["https:", "http:"].includes(parsed.protocol) || parsed.username || parsed.password) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function questionHref(fields, { allowId = true } = {}) {
+  const url = fields.question_url ?? fields.questionUrl ?? fields.momento_url ?? fields.momentoUrl ?? fields.url;
+  const configuredOrigin = configuredMomentoOrigin(fields.momentoOrigin);
+  if (!configuredOrigin) return null;
+  if (url != null) {
+    try {
+      const parsed = new URL(clean(url));
+      const pathParts = parsed.pathname.split("/");
+      const path = pathParts.length === 3 && pathParts[1] === "questions" && pathParts[2]
+        ? pathParts[2] : null;
+      if (parsed.origin !== configuredOrigin || !["https:", "http:"].includes(parsed.protocol)
+        || parsed.username || parsed.password || !path || path.includes("/") || parsed.search || parsed.hash) return null;
+      let questionId;
+      try {
+        questionId = decodeURIComponent(path);
+      } catch {
+        return null;
+      }
+      return questionId && questionId !== "." && questionId !== ".."
+        && questionId.isWellFormed() && !questionId.includes("/") ? parsed.href : null;
+    } catch {
+      return null;
+    }
+  }
+  if (!allowId) return null;
+  const id = clean(fields.question_id ?? fields.questionId ?? fields.id);
+  return id && id !== "." && id !== ".." && id.isWellFormed()
+    ? `${configuredOrigin}/questions/${encodeURIComponent(id)}` : null;
+}
+
+// Use T3's parser for both stored links and ID pairs. A bare ID can only
+// select a shell when the thread lookup has a unique environment for it.
+function threadTarget({ href, threadKey, threadId, environmentId }, lookup) {
+  const explicit = parseThreadTarget({ href, threadKey });
+  if (explicit.ok) return explicit;
+  return parseThreadTarget({ threadId, environmentId: environmentId ?? lookup?.byId.get(threadId)?.environmentId });
+}
+
+function threadShellFor(target, lookup) {
+  if (!target?.ok || !lookup) return null;
+  return lookup.byKey?.get(target.chatKey)
+    ?? (lookup.byId?.get(target.threadId) ?? null);
+}
+
+function parentTargetsFromShell(shell, childEnvironmentId) {
+  const out = [];
+  const add = (value, environmentId = childEnvironmentId) => {
+    if (typeof value === "string" && value.trim()) {
+      const trimmed = value.trim();
+      const bareThread = !trimmed.includes(":")
+        || (["mcp:", "thread:", "draft:"].some(prefix => trimmed.toLowerCase().startsWith(prefix))
+          && !trimmed.startsWith("t3-thread:"));
+      out.push(bareThread ? { threadId: trimmed, environmentId } : { threadKey: trimmed, environmentId });
+    }
+  };
+  const addObject = (value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    add(value.threadKey ?? value.thread_key ?? value.chatKey ?? value.chat_key
+      ?? value.threadLink ?? value.thread_link, value.environmentId ?? value.parentEnvironmentId ?? childEnvironmentId);
+    add(value.threadId ?? value.thread_id ?? value.parentThreadId ?? value.parent_thread_id
+      ?? value.id, value.environmentId ?? value.parentEnvironmentId ?? childEnvironmentId);
+  };
+  for (const value of [
+    shell?.delegatedFrom, shell?.source?.delegatedFrom,
+    shell?.metadata?.delegatedFrom, shell?.source?.metadata?.delegatedFrom,
+    shell?.lineage?.delegatedFrom, shell?.source?.lineage?.delegatedFrom,
+    shell?.delegatedBy, shell?.source?.delegatedBy,
+  ]) {
+    if (typeof value === "string") add(value);
+    else addObject(value);
+  }
+  for (const value of [shell?.parentThreadId, shell?.parent_thread_id,
+    shell?.source?.parentThreadId, shell?.source?.parent_thread_id,
+    shell?.rootThreadId, shell?.root_thread_id, shell?.source?.rootThreadId, shell?.source?.root_thread_id]) add(value);
+  for (const lineage of [shell?.lineage, shell?.source?.lineage,
+    shell?.metadata?.lineage, shell?.source?.metadata?.lineage]) {
+    if (Array.isArray(lineage)) {
+      for (const value of lineage) {
+        if (typeof value === "string") add(value);
+        else addObject(value);
+      }
+    } else if (lineage && typeof lineage === "object") {
+      addObject(lineage);
+      for (const value of Array.isArray(lineage.ancestors) ? lineage.ancestors : []) {
+        if (typeof value === "string") add(value);
+        else addObject(value);
+      }
+    }
+  }
+  return out;
+}
+
+function resolveCatalogueParent(originThread, lookup) {
+  if (!originThread?.ok || !lookup) return null;
+  let current = originThread;
+  let shell = threadShellFor(current, lookup);
+  let parent = null;
+  const seen = new Set();
+  while (shell && !seen.has(current.chatKey ?? `${current.environmentId}:${current.threadId}`)) {
+    seen.add(current.chatKey ?? `${current.environmentId}:${current.threadId}`);
+    const candidate = parentTargetsFromShell(shell, current.environmentId).map((value) =>
+      threadTarget(value, lookup)).find((target) => target.ok && target.chatKey !== current.chatKey);
+    if (!candidate) break;
+    parent = candidate;
+    current = candidate;
+    shell = threadShellFor(current, lookup);
+  }
+  return parent;
+}
+
+function safeQuestionIconUrl(value) {
+  const url = clean(value);
+  if (!url) return null;
+  if (url.toLowerCase().startsWith("blob:")) {
+    try {
+      const source = new URL(url.slice(5));
+      if (!["https:", "http:"].includes(source.protocol) || source.username || source.password) return null;
+    } catch {
+      return null;
+    }
+  }
+  return isSafeIconUrl(url) ? url : null;
+}
+
+export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatalogue(), { allowQuestionId = true } = {}) {
+  const envelope = source?.envelope ?? source;
+  if (!envelope) return null;
+  const fields = envelope.fields && typeof envelope.fields === "object"
+    ? { ...envelope, ...envelope.fields }
+    : envelope;
+  const origin = envelope.source ?? fields.host_context;
+  const project = fields.project;
+  const projectKey = clean(fields.project_key ?? fields.projectKey ?? project?.key ?? project?.slug ?? project);
+  const projectId = clean(fields.project_id ?? fields.projectId ?? project?.id ?? origin?.projectId);
+  const environmentId = clean(fields.environment_id ?? fields.environmentId ?? project?.environmentId ?? origin?.environmentId);
+  const name = clean(project?.name ?? project?.title ?? project?.displayName ?? fields.project_name ?? fields.projectName);
+  const query = {
+    environmentId, projectId, projectKey, label: name,
+    iconUrl: clean(project?.iconUrl ?? project?.icon_url ?? fields.project_icon_url ?? fields.projectIconUrl),
+  };
+  const known = catalogue.projectLookup?.find(query);
+  const projectName = name ?? clean(known?.title ?? known?.name) ?? projectKey ?? projectId;
+  const projectIconUrl = safeQuestionIconUrl(resolveProjectIconUrl({ ...catalogue, source: query }));
+
+  const childId = fields.subthread_id ?? fields.subthreadId;
+  const originThread = threadTarget({
+    href: fields.subthread_url ?? fields.subthreadUrl ?? (childId ? null :
+      fields.thread_url ?? fields.threadUrl ?? fields.thread_link ?? fields.threadLink ?? origin?.thread_link),
+    threadKey: fields.subthread_key ?? (childId ? null :
+      fields.thread_key ?? fields.threadKey ?? fields.chat_key ?? origin?.chat_key),
+    threadId: childId ?? fields.thread_id ?? fields.threadId ?? origin?.threadId ?? origin?.thread_id,
+    environmentId: fields.subthread_environment_id ?? fields.subthreadEnvironmentId
+      ?? fields.thread_environment_id ?? fields.threadEnvironmentId ?? environmentId,
+  }, catalogue.threadLookup);
+  const parent = threadTarget({
+    href: fields.orchestrator_thread_url ?? fields.orchestratorThreadUrl ?? fields.parent_thread_url ?? fields.parentThreadUrl
+      ?? fields.orchestrator_thread_link ?? fields.parent_thread_link,
+    threadKey: fields.orchestrator_thread_key ?? fields.parent_thread_key,
+    threadId: fields.orchestrator_thread_id ?? fields.orchestratorThreadId ?? fields.parent_thread_id ?? fields.parentThreadId,
+    environmentId: fields.orchestrator_environment_id ?? fields.orchestratorEnvironmentId
+      ?? fields.parent_environment_id ?? fields.parentEnvironmentId ?? environmentId ?? originThread.environmentId,
+  }, catalogue.threadLookup);
+  const catalogueParent = !parent.ok ? resolveCatalogueParent(originThread, catalogue.threadLookup) : null;
+  const links = [];
+  function addThread(label, { ok, environmentId, threadId }) {
+    if (!ok || !environmentId?.isWellFormed() || !threadId?.isWellFormed()) return;
+    const href = `t3-thread://v2/${encodeURIComponent(environmentId)}/${encodeURIComponent(threadId)}`;
+    links.push({ kind: "thread", label, href, target: { environmentId, threadId } });
+  }
+  const orchestrator = parent.ok ? parent : (catalogueParent ?? originThread);
+  addThread("Orchestrator", orchestrator);
+  if (orchestrator.ok && originThread.ok && originThread.chatKey !== orchestrator.chatKey) {
+    addThread("Subthread", originThread);
+  }
+  const questionId = fields.question_id ?? fields.questionId ?? fields.id;
+  const questionUrl = questionHref({ ...fields, momentoOrigin: catalogue?.momentoOrigin,
+    ...(questionId ? { question_id: questionId } : {}) }, { allowId: allowQuestionId });
+  if (questionUrl) links.push({ kind: "momento", label: "Momento question", href: questionUrl });
+  return { projectName, projectIconUrl, links, questionUrl };
+}
+
+function handleLinkClick(event, link) {
+  event.stopPropagation();
+  if (link.kind === "thread") {
+    event.preventDefault();
+    getHostOpenThreadHandler()?.(link.target);
+  }
+}
+
+// Both renderers use the same link text, SVGs and click behaviour.
+export function questionBlockLinksJsx({ jsx: el, jsxs = el }, metadata) {
+  if (!metadata) return null;
+  const { projectName, projectIconUrl, links } = metadata;
+  const children = [];
+  if (projectName) {
+    children.push(jsxs("span", {
+      className: "t3-question-block-project", title: projectName,
+      children: [
+        el("span", {
+          className: "t3-question-block-project-fallback", "aria-hidden": "true",
+          children: Array.from(projectName)[0].toUpperCase(),
+        }),
+        projectIconUrl && el("img", {
+          className: "t3-question-block-project-icon", alt: "", src: projectIconUrl,
+          onError: event => { event.currentTarget.hidden = true; },
+        }, projectIconUrl),
+        el("span", { className: "t3-question-block-project-name", children: projectName }),
+      ],
+    }, "project"));
+  }
+  for (const link of links) {
+    const external = link.kind === "momento";
+    children.push(jsxs("a", {
+      className: `t3-question-block-link t3-question-block-link--${link.kind}`,
+      href: link.href, title: link.label,
+      ...(external ? { target: "_blank", rel: "noopener noreferrer" } : {}),
+      onClick: event => handleLinkClick(event, link),
+      children: [external ? renderMomentoIcon(el) : renderT3Icon(el), el("span", { children: link.label })],
+    }, link.href));
+  }
+  return children.length ? el("span", { className: "t3-question-block-links", children }, "links") : null;
+}
+
+// The transcript observer mounts plain DOM nodes outside React. Only this
+// module's fixed tag and attribute names reach the adapter.
+export function buildQuestionBlockLinks(doc, metadata) {
+  function create(tag, { children, className, onClick, onError, ...attrs }) {
+    const svg = !["span", "img", "a"].includes(tag);
+    const node = svg ? doc.createElementNS("http://www.w3.org/2000/svg", tag) : doc.createElement(tag);
+    if (className && !svg) node.className = className;
+    if (className && svg) node.setAttribute("class", className);
+    if (onClick) node.addEventListener("click", onClick);
+    if (onError) node.addEventListener("error", onError);
+    for (const [name, value] of Object.entries(attrs)) {
+      const attributeName = name.startsWith("stroke") && name.length > 6
+        ? `stroke-${name.slice(6).toLowerCase()}` : name;
+      node.setAttribute(attributeName, value);
+    }
+    if (typeof children === "string") node.textContent = children;
+    else for (const child of [children].flat()) if (child) node.appendChild(child);
+    return node;
+  }
+  return questionBlockLinksJsx({ jsx: create }, metadata);
+}

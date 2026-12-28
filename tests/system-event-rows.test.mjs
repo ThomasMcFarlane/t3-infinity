@@ -1191,7 +1191,7 @@ test("t3.event.v1 answers work without legacy text on timeline, projection and q
     const rendered = renderSystemEventOrUserRow({ React, jsx, row });
     assert.equal(rendered.type, SystemEventRow);
     const tree = renderAnswer(rendered.props.parsed);
-    assert.match(visibleText(tree), /by Sammoq-abcTargetTarget regionWestRetryfalse/);
+    assert.match(visibleText(tree), /by Sammoq-abcMomento questionTargetTarget regionWestRetryfalse/);
   }
   const queued = renderQueuedSystemEventOrBubble({ React, jsx, message: { envelope } });
   assert.equal(queued.props.children[0].props.parsed.questionId, "moq-abc");

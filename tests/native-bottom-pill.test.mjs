@@ -7754,9 +7754,9 @@ test("mo-ug8ly5 / mo-z8aefy: all tabs open lists first with one or multiple item
       clickTab();
       assert.ok(findOne(tree, (n) => n.props?.[`data-t3-pill-${list}-list`]), `${label}: ${tab} opens its list`);
       assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]), null, "no detail was selected");
-      for (const detail of ["approval", "question", "task"]) {
-        assert.equal(findOne(tree, (n) => n.props?.[`data-t3-pill-${detail}-detail`]), null,
-          `${label}: ${tab} never auto-selects a ${detail}`);
+      for (const kind of ["approval", "question", "task"]) {
+        assert.equal(findOne(tree, (n) => n.props?.[`data-t3-pill-${kind}-detail`]), null,
+          `${label}: ${tab} counter must never auto-select a ${kind}`);
       }
       clickTab();
       assert.equal(tree.props["data-expanded"], "false");
