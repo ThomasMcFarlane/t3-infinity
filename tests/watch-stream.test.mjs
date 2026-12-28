@@ -81,6 +81,11 @@ function openWatch(t, write) {
   });
   subscribeWatch(watches, request, response, 100);
   assert.deepEqual(socket.setKeepAlive.mock.calls[0].arguments, [true, heartbeatMs]);
+  const opened = logs.shift();
+  assert.match(opened.watchId, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(opened, {
+    event: "sse_watch_open", ts: new Date(opened.ts).toISOString(), watchId: opened.watchId, activeWatches: 1,
+  });
   const [watch] = watches;
 
   function checkDisconnect(reason, errorCode) {
@@ -91,6 +96,7 @@ function openWatch(t, write) {
     for (const emitter of [request, response, socket]) assert.deepEqual(emitter.eventNames(), []);
     assert.ok(Number.isInteger(logs[0].durationMs) && logs[0].durationMs >= 0);
     assert.deepEqual(logs, [{
+      ts: new Date(logs[0].ts).toISOString(), watchId: opened.watchId,
       event: "sse_watch_disconnect", reason, durationMs: logs[0].durationMs, activeWatches: 0,
       ...(errorCode ? { errorCode } : {}),
     }]);

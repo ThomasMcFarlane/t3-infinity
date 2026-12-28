@@ -59,11 +59,12 @@ export function subscribeWatch(watches, request, response, drainTimeoutMs = 2 * 
     drainTimer.unref();
   }
   const watch = {
+    id: crypto.randomUUID(),
     openedAt: performance.now(),
     send,
     close: () => disconnect("server_shutdown"),
   };
-  watches.add(watch);
+  watches.open(watch);
   response.once("close", onClose);
   response.once("error", onResponseError);
   request.once("aborted", onAborted);

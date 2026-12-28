@@ -6,11 +6,23 @@ const reasons = [
 export class WatchHub extends Set {
   #disconnects = new Map(reasons.map((reason) => [reason, 0]));
 
+  open(watch) {
+    this.add(watch);
+    console.log(JSON.stringify({
+      event: "sse_watch_open",
+      ts: new Date().toISOString(),
+      watchId: watch.id,
+      activeWatches: this.size,
+    }));
+  }
+
   disconnect(watch, reason, error) {
     if (!this.delete(watch)) return false;
     this.#disconnects.set(reason, this.#disconnects.get(reason) + 1);
     console.log(JSON.stringify({
       event: "sse_watch_disconnect",
+      ts: new Date().toISOString(),
+      watchId: watch.id,
       reason,
       durationMs: Math.round(performance.now() - watch.openedAt),
       activeWatches: this.size,

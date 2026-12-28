@@ -464,9 +464,14 @@ test("mo-cbcx5p: SIGTERM ends watches immediately, refuses late watches, flips /
   );
 });
 
-function watchDisconnect(serverProc, signal) {
-  const lines = createInterface({ input: serverProc.stdout });
-  return once(lines, "line", { signal }).then(([line]) => JSON.parse(line)).finally(() => lines.close());
+async function watchEvent(serverProc, signal, name = "sse_watch_disconnect") {
+  const lines = createInterface({ input: serverProc.stdout, signal });
+  for await (const line of lines) {
+    if (!line.startsWith("{")) continue;
+    const record = JSON.parse(line);
+    if (record.event === name) return record;
+  }
+  assert.fail(`Missing ${name} log`);
 }
 
 test("mo-wf36ih: paused assets time out while a signed watch survives the request and idle timeouts", async () => {
@@ -480,6 +485,7 @@ test("mo-wf36ih: paused assets time out while a signed watch survives the reques
     async ({ baseUrl, metricsUrl, serverProc, getStderr }) => {
       const headers = { [challengeHeader]: "11223344556677889900aabbccddeeff" };
       const signal = AbortSignal.timeout(20_000);
+      const opened = watchEvent(serverProc, signal, "sse_watch_open");
       const started = performance.now();
       const response = await fetch(`${baseUrl}/@t3code/desktop-frontend`, {
         headers, signal,
@@ -511,10 +517,11 @@ test("mo-wf36ih: paused assets time out while a signed watch survives the reques
       } finally {
         request.destroy();
       }
-      const closed = watchDisconnect(serverProc, signal);
+      const closed = watchEvent(serverProc, signal);
       await reader.cancel();
       const event = await closed;
       assert.equal(event.event, "sse_watch_disconnect");
+      assert.equal(event.watchId, (await opened).watchId);
       assert.equal(event.reason, "client_close");
       assert.equal(event.activeWatches, 0);
       const metrics = await (await fetch(metricsUrl + "/metrics")).text();
@@ -534,12 +541,12 @@ test("watch capacity returns after a client disconnect and SIGTERM records shutd
     const watches = await Promise.all(Array.from({ length: 64 }, open));
     assert.ok(watches.every((response) => response.status === 200));
     assert.equal((await open()).status, 503);
-    const closed = watchDisconnect(serverProc, signal);
+    const closed = watchEvent(serverProc, signal);
     await watches[0].body.cancel();
     assert.equal((await closed).activeWatches, 63);
     const replacement = await open();
     assert.equal(replacement.status, 200);
-    const shutdown = watchDisconnect(serverProc, signal);
+    const shutdown = watchEvent(serverProc, signal);
     serverProc.kill("SIGTERM");
     assert.equal((await shutdown).reason, "server_shutdown");
     assert.match(await replacement.text(), /^: connected\n\n/);
