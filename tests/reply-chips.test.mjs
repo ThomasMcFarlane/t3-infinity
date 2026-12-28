@@ -293,14 +293,84 @@ test("parseReplyBlocks handles inline, escaped, smart and single-quoted markers"
     { reply: null, markdown: "Before" },
     { reply: { id: null, quote: "middle" }, markdown: "after" },
   ]);
-  assert.deepEqual(parseReplyBlocks('[[reply:\"escaped\"]] [[reply:“smart quotes”]] [[reply:\'single quotes\']] body'), [
+  assert.deepEqual(parseReplyBlocks(String.raw`[[reply:\"escaped\"]] [[reply:“smart quotes”]] [[reply:'single quotes']] body`), [
     { reply: { id: null, quote: "escaped" }, markdown: "" },
     { reply: { id: null, quote: "smart quotes" }, markdown: "" },
     { reply: { id: null, quote: "single quotes" }, markdown: "body" },
   ]);
-  assert.deepEqual(parseReplyBlocks('\\[[reply:"markdown escaped"]] body'), [
-    { reply: { id: null, quote: "markdown escaped" }, markdown: "body" },
+  for (const marker of [
+    String.raw`\[[reply:"markdown escaped"]]`,
+    String.raw`\[\[reply:"markdown escaped"\]\]`,
+    String.raw`\[\[reply:\"markdown escaped\"\]\]`,
+  ]) {
+    const reply = { id: null, quote: "markdown escaped" };
+    assert.deepEqual(parseReplyMarkerLine(marker), reply);
+    assert.deepEqual(parseReplyBlocks(marker + " body"), [{ reply, markdown: "body" }]);
+    assert.deepEqual(parseReplyBlocks("`" + marker + "` " + marker), [
+      { reply: null, markdown: "`" + marker + "`" },
+      { reply, markdown: "" },
+    ]);
+  }
+  assert.deepEqual(parseReplyMarkerLine(String.raw`[[reply:\"He said \"yes\"\"]]`), {
+    id: null, quote: 'He said "yes"',
+  });
+});
+
+test("fences after consecutive or inline replies protect literals and release the next reply", () => {
+  for (const fence of ["```", "~~~"]) {
+    for (const prefix of ["", "> ", "> > "]) {
+      const code = [prefix + fence + "text", prefix + '[[reply:"literal"]]', prefix + fence].join("\n");
+      const after = { reply: { id: "next", quote: null }, markdown: "Done" };
+      const text = code + "\n[[reply:id=next]] Done";
+      assert.deepEqual(parseReplyBlocks(text), [{ reply: null, markdown: code }, after]);
+      for (const start of ['[[reply:"one"]] ', "Before "]) {
+        assert.deepEqual(parseReplyBlocks(start + '[[reply:"two"]] ' + text), [
+          start === "Before " ? { reply: null, markdown: "Before" } : { reply: { id: null, quote: "one" }, markdown: "" },
+          { reply: { id: null, quote: "two" }, markdown: code },
+          after,
+        ]);
+      }
+    }
+  }
+  const quoted = '> ~~~\n> [[reply:"literal"]]';
+  assert.deepEqual(parseReplyBlocks(quoted + "\n[[reply:id=next]] Done"), [
+    { reply: null, markdown: quoted },
+    { reply: { id: "next", quote: null }, markdown: "Done" },
   ]);
+  const nested = '```md\n> ```\n[[reply:"literal"]]\n```';
+  assert.deepEqual(parseReplyBlocks(nested + "\n[[reply:id=next]] Done"), [
+    { reply: null, markdown: nested },
+    { reply: { id: "next", quote: null }, markdown: "Done" },
+  ]);
+});
+
+test("streaming keeps the final line of a closed multiline code span", () => {
+  for (const span of ['`text\n[[reply:"literal"]] end`', '``text\n[[reply:partial``', '`text\n[[reply:"literal"]]\nend`']) {
+    assert.deepEqual(parseReplyBlocks(span, { isStreaming: true }), [{ reply: null, markdown: span }]);
+    assert.deepEqual(parseReplyBlocks(span + ' [[reply:"unfinished', { isStreaming: true }), [
+      { reply: null, markdown: span },
+    ]);
+  }
+});
+
+test("streaming holds only an incomplete trailing marker after prose or a previous reply", () => {
+  const first = '[[reply:"first"]]';
+  const firstBlock = { reply: { id: null, quote: "first" }, markdown: "" };
+  for (const second of ['[[reply:"second"]]', String.raw`\[\[reply:\"second\"\]\]`]) {
+    for (let end = second.lastIndexOf("[") + 1; end < second.length; end += 1) {
+      const partial = second.slice(0, end);
+      for (const separator of ["", " ", "\n"]) {
+        assert.deepEqual(parseReplyBlocks(first + separator + partial, { isStreaming: true }), [firstBlock]);
+      }
+      assert.deepEqual(parseReplyBlocks("Before " + partial, { isStreaming: true }), [
+        { reply: null, markdown: "Before" },
+      ]);
+      assert.deepEqual(parseReplyBlocks(first + " " + partial), [{ ...firstBlock, markdown: partial }]);
+    }
+    assert.deepEqual(parseReplyBlocks(first + " " + second, { isStreaming: true }), [
+      firstBlock, { reply: { id: null, quote: "second" }, markdown: "" },
+    ]);
+  }
 });
 
 test("parseReplyBlocks preserves literal inline and fenced code examples", () => {
