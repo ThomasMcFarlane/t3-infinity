@@ -461,11 +461,74 @@ function hasNonEnvThreadPrefix(value) {
  * Parse a thread identifier or link into `{ env, bare, full }` while preserving
  * explicit environment IDs (e.g. `envA:thread1` -> `{ env: "envA", bare: "thread1", full: "envA:thread1" }`).
  */
+function parseRelativeThreadPath(trimmed) {
+  if (typeof trimmed !== "string" || !trimmed.startsWith("/")) return null;
+  const pathOnly = trimmed.split(/[?#]/)[0];
+  const segments = pathOnly.split("/").filter(Boolean).map(decodeLinkThreadSegment).filter(Boolean);
+  if (segments.length === 0) return null;
+
+  const threadsIdx = segments.findIndex((seg) => seg === "threads" || seg === "thread" || seg === "t");
+  if (threadsIdx >= 0 && threadsIdx + 1 < segments.length) {
+    let afterThreadsIdx = threadsIdx + 1;
+    if (
+      afterThreadsIdx + 2 < segments.length
+      && segments[afterThreadsIdx].toLowerCase() === "v2"
+    ) {
+      afterThreadsIdx += 1;
+    }
+    if (afterThreadsIdx + 1 < segments.length) {
+      const envSeg = segments[afterThreadsIdx].trim();
+      const tidSeg = segments.slice(afterThreadsIdx + 1).join("/").trim();
+      if (envSeg && tidSeg && !RESERVED_HTTPS_ENV_SEGMENTS.has(envSeg.toLowerCase()) && !envSeg.includes(":")) {
+        return { envId: envSeg, threadId: tidSeg };
+      }
+    }
+    const tid = segments.slice(threadsIdx + 1).join("/").trim();
+    const maybeEnv = threadsIdx > 0 ? segments[threadsIdx - 1].trim() : "";
+    const pathEnv = (maybeEnv && !RESERVED_HTTPS_ENV_SEGMENTS.has(maybeEnv.toLowerCase()) && !maybeEnv.includes(":"))
+      ? maybeEnv
+      : null;
+    return tid ? { envId: pathEnv, threadId: tid } : null;
+  }
+
+  let startIdx = 0;
+  while (
+    startIdx < segments.length
+    && (segments[startIdx] === "t3" || segments[startIdx] === "v2" || segments[startIdx] === "app")
+  ) {
+    startIdx += 1;
+  }
+  const rest = segments.slice(startIdx);
+  if (rest.length >= 2) {
+    const first = rest[0].trim();
+    if (
+      first
+      && !RESERVED_HTTPS_ENV_SEGMENTS.has(first.toLowerCase())
+      && !OPAQUE_THREAD_ID_PREFIX_RE.test(first)
+      && !first.includes(":")
+    ) {
+      const threadId = rest.slice(1).join("/").trim();
+      return threadId ? { envId: first, threadId } : null;
+    }
+  }
+  return null;
+}
+
 export function parseThreadRef(raw, defaultEnv = null) {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const cleanDefaultEnv = typeof defaultEnv === "string" && defaultEnv.trim() ? defaultEnv.trim() : null;
+
+  if (trimmed.startsWith("/")) {
+    const rel = parseRelativeThreadPath(trimmed);
+    if (!rel?.threadId) return null;
+    if (rel.envId) {
+      return { env: rel.envId, bare: rel.threadId, full: `${rel.envId}:${rel.threadId}` };
+    }
+    return parseThreadRef(rel.threadId, cleanDefaultEnv);
+  }
+
   const decoded = safeDecodeThreadId(trimmed) || trimmed;
 
   if (decoded.includes("://")) {
@@ -484,7 +547,7 @@ export function parseThreadRef(raw, defaultEnv = null) {
   if (colonIdx > 0 && colonIdx < decoded.length - 1 && !hasNonEnvThreadPrefix(decoded)) {
     const env = decoded.slice(0, colonIdx).trim();
     const bare = decoded.slice(colonIdx + 1).trim();
-    if (env && bare) {
+    if (env && bare && !env.includes("/")) {
       return { env, bare, full: `${env}:${bare}` };
     }
   }
@@ -735,6 +798,10 @@ export function parseScopedThreadId(raw) {
     return null;
   }
 
+  if (trimmed.startsWith("/")) {
+    return parseRelativeThreadPath(trimmed);
+  }
+
   if (/^https?:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
@@ -743,9 +810,16 @@ export function parseScopedThreadId(raw) {
 
       const threadsIdx = segments.findIndex((seg) => seg === "threads" || seg === "thread" || seg === "t");
       if (threadsIdx >= 0 && threadsIdx + 1 < segments.length) {
-        if (threadsIdx + 2 < segments.length) {
-          const envSeg = segments[threadsIdx + 1].trim();
-          const tidSeg = segments[threadsIdx + 2].trim();
+        let afterThreadsIdx = threadsIdx + 1;
+        if (
+          afterThreadsIdx + 2 < segments.length
+          && segments[afterThreadsIdx].toLowerCase() === "v2"
+        ) {
+          afterThreadsIdx += 1;
+        }
+        if (afterThreadsIdx + 1 < segments.length) {
+          const envSeg = segments[afterThreadsIdx].trim();
+          const tidSeg = segments[afterThreadsIdx + 1].trim();
           if (envSeg && tidSeg && !RESERVED_HTTPS_ENV_SEGMENTS.has(envSeg.toLowerCase())) {
             return { envId: envSeg, threadId: tidSeg };
           }

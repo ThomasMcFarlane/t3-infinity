@@ -750,17 +750,28 @@ export function buildOpenThreadResultMessage({ requestId = null, ok, error = nul
 export function executeOpenThreadRequest(
   data,
   openThread = getHostOpenThreadHandler(),
-  { resolveThreadId = null } = {},
+  { resolveThreadId = null, strictEnvironment = false } = {},
 ) {
   const requestId = normaliseRequestId(data?.requestId);
+  const hasExplicitEnvInput = typeof data?.environmentId === "string" && data.environmentId.trim().length > 0;
+  const explicitEnvId = hasExplicitEnvInput
+    ? validateThreadSegment(data.environmentId, { forbidColon: true })
+    : null;
+  const validExplicitEnvId = explicitEnvId && !BARE_THREAD_ID_PREFIXES.has(explicitEnvId.toLowerCase())
+    ? explicitEnvId
+    : null;
   let parsed = parseOpenThreadTarget(data);
   if (!parsed.ok) {
     const fallback = parseThreadTarget(data, {
-      allowBareThreadId: typeof resolveThreadId === "function",
+      allowBareThreadId: typeof resolveThreadId === "function" || Boolean(validExplicitEnvId),
     });
     if (fallback.ok) {
       if (fallback.environmentId && fallback.threadId) {
         parsed = { ok: true, environmentId: fallback.environmentId, threadId: fallback.threadId };
+      } else if (fallback.threadId && validExplicitEnvId) {
+        parsed = { ok: true, environmentId: validExplicitEnvId, threadId: fallback.threadId };
+      } else if (fallback.threadId && hasExplicitEnvInput) {
+        parsed = { ok: false, error: "invalid environmentId" };
       } else if (fallback.threadId && typeof resolveThreadId === "function") {
         const resolved = resolveThreadId(fallback.threadId);
         const parsedResolved = typeof resolved === "string"
@@ -782,7 +793,20 @@ export function executeOpenThreadRequest(
   }
   if (parsed.ok && typeof resolveThreadId === "function") {
     const exactMatch = resolveThreadId(`${parsed.environmentId}:${parsed.threadId}`);
-    if (!exactMatch) {
+    if (exactMatch) {
+      const parsedExact = typeof exactMatch === "string"
+        ? parseChatKey(exactMatch)
+        : exactMatch && typeof exactMatch === "object"
+          ? parseChatKey(`${exactMatch.environmentId}:${exactMatch.threadId}`)
+          : null;
+      if (parsedExact && (!strictEnvironment || parsedExact.environmentId === parsed.environmentId)) {
+        parsed = {
+          ok: true,
+          environmentId: parsedExact.environmentId,
+          threadId: parsedExact.threadId,
+        };
+      }
+    } else if (!strictEnvironment) {
       const resolvedByThread = resolveThreadId(parsed.threadId);
       const parsedResolved = typeof resolvedByThread === "string"
         ? parseChatKey(resolvedByThread)

@@ -7,11 +7,13 @@ import {
   WIDGET_BOOTSTRAP_TIMEOUT_MS,
   WIDGET_PROTOCOL,
   buildRightPanelContextMessage,
+  buildRightPanelThreadTitlesMap,
   createRightPanelSurfaceIcon,
   extractRightPanelsFromPayload,
   filterRightPanelsByScope,
   getRightPanelIconComponent,
   handleRightPanelMessage,
+  isTrustedMomentoRightPanel,
   isWidgetProtocolRightPanel,
   loadRightPanelsFromGlobals,
   mergeRightPanelLists,
@@ -2318,6 +2320,213 @@ test("mo-o34vkp: direct-mode sandbox escapes popups, Reload preserves deep link,
     globalThis.document = origDocument;
     resetRightPanelDeepLinksForTests();
   }
+});
+
+test("mo-xhe8u7: buildRightPanelContextMessage forwards sanitized threadTitles and threadTitle", () => {
+  const msg = buildRightPanelContextMessage({
+    widgetId: "momento",
+    scope: "thread",
+    projectKey: "ThomasMcFarlane/t3-infinity",
+    threadId: "t-1",
+    threadTitle: "Approval card labels",
+    threadTitles: {
+      "t-1": "Approval card labels",
+      "hq0:t-2": "Parent Orchestrator",
+      "__proto__": "evil",
+      "same-id": "same-id",
+    },
+  });
+  assert.equal(msg.threadTitle, "Approval card labels");
+  assert.deepEqual(msg.threadTitles, {
+    "t-1": "Approval card labels",
+    "hq0:t-2": "Parent Orchestrator",
+  });
+});
+
+test("mo-xhe8u7 R1: isTrustedMomentoRightPanel allows Momento origin and denies external/direct panels", () => {
+  assert.equal(
+    isTrustedMomentoRightPanel({
+      id: "momento",
+      url: "https://momento.dynacom.dev/embed/tasks",
+    }),
+    true,
+  );
+  assert.equal(
+    isTrustedMomentoRightPanel({
+      id: "momento",
+      url: "https://momento.dynacom.dev/embed/tasks",
+      navigationMode: "direct",
+    }),
+    false,
+    "direct-mode panels must not receive threadTitles",
+  );
+  assert.equal(
+    isTrustedMomentoRightPanel({
+      id: "momento",
+      url: "https://evil.example/embed",
+    }),
+    false,
+    "spoofed panel id on external origin must not receive threadTitles",
+  );
+  assert.equal(
+    isTrustedMomentoRightPanel({
+      id: "grafana",
+      url: "https://grafana.dynacom.dev/d/1",
+    }),
+    false,
+  );
+  assert.equal(
+    isTrustedMomentoRightPanel(
+      { id: "momento-dev", url: "https://momento-staging.local/embed" },
+      { windowImpl: { __T3_INFINITY_CONFIG__: { momentoUrl: "https://momento-staging.local" } } },
+    ),
+    true,
+  );
+});
+
+test("mo-xhe8u7 R1: scoped/opaque thread IDs as titles never survive under bare or scoped keys", () => {
+  const mapped = buildRightPanelThreadTitlesMap([
+    {
+      id: "mcp:launch:11111111222222223333333344444444",
+      environmentId: "hq0",
+      title: "hq0:mcp:launch:11111111222222223333333344444444",
+    },
+    {
+      id: "thread:delegated-task:abc123",
+      environmentId: "hq1",
+      title: "hq1:thread:delegated-task:abc123",
+    },
+    {
+      id: "t-real",
+      environmentId: "hq0",
+      title: "Clickway Orchestrator",
+    },
+  ]);
+  assert.deepEqual(mapped, {
+    "hq0:t-real": "Clickway Orchestrator",
+    "t-real": "Clickway Orchestrator",
+  });
+
+  const msg = buildRightPanelContextMessage({
+    widgetId: "momento",
+    threadTitles: {
+      "mcp:launch:11111111222222223333333344444444": "hq0:mcp:launch:11111111222222223333333344444444",
+      "hq0:t-opaque": "hq0:mcp:launch:abcdef0123456789abcdef0123456789",
+      "t-custom": "hq0:t-custom",
+      "t-ok": "Real Title",
+    },
+  });
+  assert.deepEqual(msg.threadTitles, {
+    "t-ok": "Real Title",
+  });
+});
+
+test("mo-xhe8u7 R5-4: non-Momento right panel does not receive active threadTitle in widget context", () => {
+  const posted = [];
+  const makeReactHarness = () => {
+    const slots = [];
+    let cursor = 0;
+    const refs = [];
+    let refCursor = 0;
+    const effects = [];
+    const fakeIframe = {
+      contentWindow: {
+        postMessage(payload, origin) {
+          posted.push({ payload, origin });
+        },
+      },
+    };
+    const React = {
+      useState(init) {
+        const idx = cursor++;
+        if (!(idx in slots)) {
+          slots[idx] = typeof init === "function" ? init() : init;
+        }
+        const setState = (next) => {
+          slots[idx] = typeof next === "function" ? next(slots[idx]) : next;
+        };
+        return [slots[idx], setState];
+      },
+      useMemo(fn) { return fn(); },
+      useCallback(fn) { return fn; },
+      useRef(init) {
+        const idx = refCursor++;
+        if (!(idx in refs)) {
+          refs[idx] = { current: init };
+        }
+        return refs[idx];
+      },
+      useEffect(fn) {
+        effects.push(fn);
+      },
+      flush() {
+        while (effects.length > 0) {
+          const fn = effects.shift();
+          fn();
+        }
+      },
+      reset() {
+        cursor = 0;
+        refCursor = 0;
+      },
+      refs,
+    };
+    return { React, fakeIframe, refs };
+  };
+
+  const renderAndReadContext = (panel) => {
+    posted.length = 0;
+    const { React, fakeIframe, refs } = makeReactHarness();
+    let capturedIframe = null;
+    const jsx = (type, props) => {
+      const node = { type, props: props ?? {} };
+      if (type === "iframe") {
+        capturedIframe = node;
+      }
+      return node;
+    };
+    const tree = RightPanelSurfaceFrame({
+      React,
+      jsx,
+      surface: { id: `custom-panel:${panel.id}`, kind: "custom-panel", panelId: panel.id, title: panel.title },
+      visible: true,
+      panels: [panel],
+      chatKey: "hq0:t-secret",
+      threadId: "t-secret",
+      environmentId: "hq0",
+      threadTitle: "Private Secret Thread Title",
+      threadTitles: { "hq0:t-secret": "Private Secret Thread Title" },
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      theme: "dark",
+    });
+    const iframeNode = capturedIframe ?? (tree?.props?.children?.type === "iframe" ? tree.props.children : null);
+    assert.ok(iframeNode && typeof iframeNode.props?.onLoad === "function", `expected iframe onLoad for panel ${panel.id}`);
+    refs[0].current = fakeIframe;
+    iframeNode.props.onLoad();
+    React.flush();
+    const ctxMsg = posted.find((m) => m.payload?.type === "t3:widget_context");
+    assert.ok(ctxMsg, `expected t3:widget_context postMessage for panel ${panel.id}`);
+    return ctxMsg.payload;
+  };
+
+  const externalPayload = renderAndReadContext({
+    id: "grafana",
+    title: "Grafana",
+    url: "https://grafana.dynacom.dev/d/1",
+  });
+  assert.equal("threadTitle" in externalPayload, false, "non-Momento panel must not receive threadTitle");
+  assert.equal("threadTitles" in externalPayload, false, "non-Momento panel must not receive threadTitles");
+
+  const momentoPayload = renderAndReadContext({
+    id: "momento",
+    title: "Momento",
+    url: "https://momento.dynacom.dev/embed/tasks",
+  });
+  assert.equal(momentoPayload.threadTitle, "Private Secret Thread Title", "trusted Momento panel must still receive threadTitle");
+  assert.deepEqual(momentoPayload.threadTitles, {
+    "hq0:t-secret": "Private Secret Thread Title",
+    "t-secret": "Private Secret Thread Title",
+  });
 });
 
 test("mo-ra0rim: openRightPanelDeepLink seeds pending deep link before synchronous opener and RightPanelSurfaceFrame shields frame-0 unavailable flash", async () => {

@@ -30,6 +30,8 @@ import {
   resolveWidgetId,
 } from "./composer-widget-slot.mjs";
 import { getVoiceDockStore } from "./voice-dock.mjs";
+import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
+import { isOpaqueThreadId, parseScopedThreadId } from "./momento-api-client.mjs";
 
 export {
   ALLOWED_RIGHT_PANEL_NAVIGATION_MODES,
@@ -557,16 +559,101 @@ export function resetRightPanelDeepLinksForTests() {
   notifyRightPanelAvailability();
 }
 
+function collectTrustedMomentoOrigins(windowImpl = globalThis.window ?? null) {
+  const origins = new Set();
+  const addOrigin = (rawUrl) => {
+    if (typeof rawUrl !== "string" || !rawUrl.trim()) return;
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        origins.add(parsed.origin);
+      }
+    } catch {
+      // Ignore invalid URL.
+    }
+  };
+  addOrigin(DEFAULT_MOMENTO_BASE_URL);
+  const cfg = windowImpl?.__T3_INFINITY_CONFIG__;
+  if (cfg && typeof cfg === "object") {
+    addOrigin(cfg.momentoUrl);
+    addOrigin(cfg.momentoBaseUrl);
+    addOrigin(cfg.momentoOrigin);
+  }
+  return origins;
+}
+
+export function isTrustedMomentoRightPanel(panel, { resolvedOrigin = null, windowImpl = globalThis.window ?? null } = {}) {
+  if (!panel || typeof panel !== "object") return false;
+  if (panel.navigationMode === "direct") return false;
+  const candidateOrigin = typeof resolvedOrigin === "string" && resolvedOrigin.trim()
+    ? resolvedOrigin.trim()
+    : (typeof panel.url === "string" ? parseAllowedWidgetUrl(panel.url)?.origin ?? null : null);
+  if (!candidateOrigin) return false;
+  return collectTrustedMomentoOrigins(windowImpl).has(candidateOrigin);
+}
+
+function isOpaqueOrMatchingIdTitle(key, title) {
+  if (!title || title === key) return true;
+  if (isOpaqueThreadId(title)) return true;
+  const keyBare = parseScopedThreadId(key)?.threadId ?? key;
+  const titleBare = parseScopedThreadId(title)?.threadId ?? title;
+  if (titleBare === keyBare) return true;
+  return false;
+}
+
+export function buildRightPanelThreadTitlesMap(threadShells) {
+  if (!Array.isArray(threadShells) || threadShells.length === 0) return null;
+  const titles = {};
+  let count = 0;
+  for (const thread of threadShells) {
+    if (!thread || typeof thread !== "object") continue;
+    const rawId = thread.id ?? thread.threadId;
+    const threadId = typeof rawId === "string" ? rawId.trim() : "";
+    if (!threadId || threadId === "__proto__" || threadId === "constructor" || threadId === "prototype") continue;
+    const rawTitle = typeof thread.title === "string" ? thread.title.trim() : "";
+    const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
+    const chatKey = envId ? `${envId}:${threadId}` : null;
+    if (!rawTitle || rawTitle === threadId || (chatKey && rawTitle === chatKey) || isOpaqueThreadId(rawTitle)) continue;
+    if (chatKey && chatKey !== "__proto__" && chatKey !== "constructor" && chatKey !== "prototype") {
+      titles[chatKey] = rawTitle;
+      count += 1;
+    }
+    if (!Object.prototype.hasOwnProperty.call(titles, threadId)) {
+      titles[threadId] = rawTitle;
+      count += 1;
+    }
+  }
+  return count > 0 ? titles : null;
+}
+
+function sanitiseRightPanelThreadTitles(record) {
+  if (!record || typeof record !== "object" || Array.isArray(record)) return null;
+  const out = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(record)) {
+    if (!k || k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    if (typeof v !== "string") continue;
+    const trimmed = v.trim();
+    if (isOpaqueOrMatchingIdTitle(k, trimmed)) continue;
+    out[k] = trimmed;
+    count += 1;
+  }
+  return count > 0 ? out : null;
+}
+
 export function buildRightPanelContextMessage({
   widgetId = null,
   scope = "thread",
   projectKey = null,
   threadId = null,
+  threadTitle = null,
+  threadTitles = null,
   theme = "dark",
   pinnedWidgetIds = null,
   cssVars = null,
 } = {}) {
   const effectiveProject = projectKey ?? null;
+  const safeThreadTitles = sanitiseRightPanelThreadTitles(threadTitles);
   const payload = {
     protocol: WIDGET_PROTOCOL,
     type: "t3:widget_context",
@@ -578,6 +665,12 @@ export function buildRightPanelContextMessage({
     theme: theme === "light" ? "light" : "dark",
     expanded: true,
   };
+  if (typeof threadTitle === "string" && threadTitle.trim()) {
+    payload.threadTitle = threadTitle.trim();
+  }
+  if (safeThreadTitles) {
+    payload.threadTitles = safeThreadTitles;
+  }
   if (Array.isArray(pinnedWidgetIds)) {
     payload.pinnedWidgetIds = pinnedWidgetIds.filter((id) => typeof id === "string" && id.trim().length > 0);
   }
@@ -997,6 +1090,9 @@ export function RightPanelSurfaceFrame({
   projectKey = null,
   projectName = null,
   threadTitle = null,
+  threadTitles: explicitThreadTitles = null,
+  threadShellsAtom = null,
+  useAtomValue = null,
   theme = null,
   themeStore = getThemeStore(),
   voiceDockStore = getVoiceDockStore(),
@@ -1207,6 +1303,37 @@ export function RightPanelSurfaceFrame({
     ? theme
     : storeTheme === "light" ? "light" : "dark";
 
+  const liveThreadShells = typeof useAtomValue === "function" && threadShellsAtom
+    ? useAtomValue(threadShellsAtom)
+    : null;
+  const activePanelOrigin = activePanel && activePanel.navigationMode !== "direct"
+    ? (parseAllowedWidgetUrl(activePanel.url)?.origin ?? null)
+    : null;
+  const allowThreadTitles = Boolean(
+    activePanel && isTrustedMomentoRightPanel(activePanel, { resolvedOrigin: activePanelOrigin }),
+  );
+  const {
+    resolvedThreadTitles,
+    resolvedThreadTitlesSignature,
+  } = React.useMemo(() => {
+    if (!allowThreadTitles) {
+      return { resolvedThreadTitles: null, resolvedThreadTitlesSignature: "" };
+    }
+    const computed = explicitThreadTitles && typeof explicitThreadTitles === "object"
+      ? explicitThreadTitles
+      : buildRightPanelThreadTitlesMap(liveThreadShells);
+    const merged = computed ? { ...computed } : {};
+    if (typeof threadTitle === "string" && threadTitle.trim()) {
+      if (chatKey && !merged[chatKey]) merged[chatKey] = threadTitle.trim();
+      if (threadId && !merged[threadId]) merged[threadId] = threadTitle.trim();
+    }
+    const safe = sanitiseRightPanelThreadTitles(merged);
+    const sig = safe
+      ? Object.entries(safe).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}\0${v}`).join("\u0001")
+      : "";
+    return { resolvedThreadTitles: safe, resolvedThreadTitlesSignature: sig };
+  }, [allowThreadTitles, explicitThreadTitles, liveThreadShells, chatKey, threadId, threadTitle]);
+
   const currentContext = React.useMemo(() => {
     const cssVars = readHostThemeCssVars();
     return buildRightPanelContextMessage({
@@ -1214,11 +1341,13 @@ export function RightPanelSurfaceFrame({
       scope,
       projectKey: effectiveProjectKey,
       threadId: threadId ?? null,
+      threadTitle: allowThreadTitles ? (threadTitle ?? null) : null,
+      threadTitles: allowThreadTitles ? resolvedThreadTitles : null,
       theme: effectiveTheme,
       pinnedWidgetIds,
       cssVars,
     });
-  }, [activePanel?.id, panelId, scope, effectiveProjectKey, threadId, effectiveTheme, storeThemeSnapshot, pinnedWidgetIdsKey]);
+  }, [activePanel?.id, panelId, scope, effectiveProjectKey, threadId, threadTitle, allowThreadTitles, resolvedThreadTitlesSignature, effectiveTheme, storeThemeSnapshot, pinnedWidgetIdsKey]);
 
   const resolvedPanel = React.useMemo(() => {
     if (!activePanel) return null;
