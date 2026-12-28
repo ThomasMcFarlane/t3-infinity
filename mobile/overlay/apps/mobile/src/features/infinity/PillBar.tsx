@@ -80,7 +80,14 @@ type ActivityProps = {
 function ActivityLabel({ compact, running, provider, activity, startedAt }: ActivityProps & { compact: boolean }) {
   const dark = useControlTheme().colorScheme === "dark";
   if (running && compact) {
-    return <Text numberOfLines={1} className="min-w-0 shrink text-sm">Working…</Text>;
+    return (
+      <>
+        <View className="size-5 items-center justify-center rounded-full border border-emerald-500">
+          <ProviderIcon provider={provider} size={12} />
+        </View>
+        <Text numberOfLines={1} className="min-w-0 shrink text-sm">Working…</Text>
+      </>
+    );
   }
   return (
     <>

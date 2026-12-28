@@ -149,3 +149,63 @@ test("pause toggles a separate retry tooltip without replacing the current drawe
   const overlay = readFileSync(dir + "PillOverlay.tsx", "utf8");
   assert.match(overlay, /\{tooltip\}\s*\{bar\}/);
 });
+
+test("mo-bbms69: mobile working latch persists provider logo and compact mode keeps ProviderIcon", async () => {
+  const dir = "mobile/overlay/apps/mobile/src/features/infinity/";
+  const bar = readFileSync(dir + "PillBar.tsx", "utf8");
+  const compactBlock = bar.match(/if \(running && compact\) \{[\s\S]*?\n  \}/)?.[0] ?? "";
+  assert.ok(compactBlock.includes("<ProviderIcon"), "compact working pill must keep ProviderIcon");
+  assert.ok(compactBlock.includes(">Working…<"), "compact working pill must keep Working… label");
+
+  const pill = readFileSync(dir + "InfinityPill.tsx", "utf8");
+  assert.match(pill, /latchWorkingIdentity/);
+  assert.match(pill, /provider=\{activeProvider\}/);
+  assert.match(pill, /border-b border-input-border\/40/, "drawer rows should use hairline dividers");
+  assert.doesNotMatch(pill, /rounded-2xl bg-subtle px-4 py-3/, "drawer must not render raw stacked dark card boxes");
+
+  const { latchWorkingIdentity, countActiveFilters } = await import(
+    "../overlay/apps/mobile/src/features/infinity/attention.ts"
+  );
+  const start = "2026-12-29T00:00:00.000Z";
+  const step1 = latchWorkingIdentity(
+    { key: null },
+    { key: "hq0:t1", provider: "antigravity", running: true, startedAt: start, nowIso: start },
+  );
+  assert.equal(step1.provider, "antigravity");
+  assert.equal(step1.startedAt, start);
+
+  // Transient provider/startedAt drop during active turn preserves the resolved logo & timer.
+  const step2 = latchWorkingIdentity(step1, {
+    key: "hq0:t1",
+    provider: undefined,
+    running: true,
+    startedAt: null,
+    nowIso: "2026-12-29T00:00:10.000Z",
+  });
+  assert.equal(step2.provider, "antigravity");
+  assert.equal(step2.startedAt, start);
+
+  // Stopping clears startedAt while preserving provider for the thread.
+  const step3 = latchWorkingIdentity(step2, {
+    key: "hq0:t1",
+    provider: undefined,
+    running: false,
+    startedAt: null,
+  });
+  assert.equal(step3.provider, "antigravity");
+  assert.equal(step3.startedAt, null);
+
+  // Switching threads never leaks the previous thread's provider logo.
+  const step4 = latchWorkingIdentity(step3, {
+    key: "hq0:t2",
+    provider: undefined,
+    running: true,
+    startedAt: null,
+    nowIso: "2026-12-29T00:01:00.000Z",
+  });
+  assert.equal(step4.provider, undefined);
+  assert.equal(step4.startedAt, "2026-12-29T00:01:00.000Z");
+
+  assert.equal(countActiveFilters({}), 0);
+  assert.equal(countActiveFilters({ severity: "High", read: "Unread" }), 2);
+});

@@ -4546,6 +4546,8 @@ export function ComposerWidgetSlot({
   projectName = null,
   projectIconUrl: explicitProjectIconUrl = null,
   threadTitle = null,
+  threadProvider = null,
+  threadModel = null,
   threadTitles: explicitThreadTitles = null,
   projectIcons: explicitProjectIcons = null,
   activeProject = null,
@@ -4590,6 +4592,7 @@ export function ComposerWidgetSlot({
 
   const [faviconRevision, setFaviconRevision] = useState(0);
   const resolvedFaviconsRef = useRef(new Map());
+  const lastKnownThreadIdentityRef = useRef({ key: null, provider: null, model: null });
 
   useEffect(() => {
     if (!faviconCache || typeof faviconCache.hydrate !== "function") return undefined;
@@ -4977,6 +4980,35 @@ export function ComposerWidgetSlot({
   }, [threadShells, projectMetaById]);
 
   const currentShell = resolveCurrentThreadShell(threadShells, { chatKey, threadId, environmentId });
+  const identityKey = chatKey ?? threadId ?? null;
+  const candidateThreadModel = [
+    threadModel,
+    currentShell?.modelSelection?.model,
+    currentShell?.latestRun?.model,
+    currentShell?.model,
+  ].find((value) => typeof value === "string" && value.trim())?.trim() ?? null;
+  const candidateThreadProvider = [
+    threadProvider,
+    currentShell?.modelSelection?.provider,
+    currentShell?.modelSelection?.driver,
+    currentShell?.modelSelection?.instanceId,
+    currentShell?.latestRun?.provider,
+    currentShell?.latestRun?.driver,
+    currentShell?.runtime?.provider,
+    currentShell?.provider,
+    currentShell?.driver,
+  ].find((value) => typeof value === "string" && value.trim())?.trim() ?? null;
+  const prevThreadIdentity = lastKnownThreadIdentityRef.current;
+  const sameThreadIdentity = identityKey !== null && prevThreadIdentity.key === identityKey;
+  const resolvedThreadProvider = candidateThreadProvider ?? (sameThreadIdentity ? prevThreadIdentity.provider : null);
+  const resolvedThreadModel = candidateThreadModel ?? (sameThreadIdentity ? prevThreadIdentity.model : null);
+  if (identityKey !== null) {
+    lastKnownThreadIdentityRef.current = {
+      key: identityKey,
+      provider: resolvedThreadProvider,
+      model: resolvedThreadModel,
+    };
+  }
   const resolvedIsThreadRunning = typeof isThreadRunning === "boolean"
     ? isThreadRunning
     : isWorking || (currentShell ? isThreadShellActive(currentShell) : null);
@@ -5263,6 +5295,8 @@ export function ComposerWidgetSlot({
           reopenedRemoteTaskIds,
           runningSubagentCount: currentShell?.runningSubagentCount,
           turnStatus: currentShell?.runtime?.status,
+          provider: resolvedThreadProvider,
+          model: resolvedThreadModel,
         },
         hostApprovalsStore,
         voiceDockStore,
