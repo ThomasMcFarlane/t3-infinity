@@ -943,6 +943,44 @@ test("mo-taxav0: cold batch 503 propagates and the next read recovers without pe
   assert.equal(calls, 2);
 });
 
+for (const lastStatus of [200, 503]) {
+  test(`mo-taxav0: overlapping Inbox refresh rejects a removed project before ${lastStatus} commit`, async () => {
+    const gate = Promise.withResolvers();
+    let listCalls = 0;
+    let batchCalls = 0;
+    const client = createMomentoApiClient({
+      origin: "https://momento.example",
+      tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+      fetchImpl: async (url, init) => {
+        if (url.endsWith("/projects")) {
+          listCalls += 1;
+          return Response.json((listCalls === 1 ? ["Team/Repo0", "Team/Repo200"] : ["Team/Repo200"])
+            .map((key) => ({ key })));
+        }
+        if (url.endsWith("/orchestrator-status/batch")) {
+          batchCalls += 1;
+          if (batchCalls === 1) {
+            await gate.promise;
+            if (lastStatus === 503) return new Response(null, { status: 503 });
+            return batchFixture(["Team/Repo0", "Team/Repo200"]);
+          }
+          return batchFixture(["Team/Repo200"]);
+        }
+        return Response.json({ items: [] });
+      },
+    });
+    const pending = client.loadPinnedFeedData({ scope: "inbox" });
+    while (batchCalls < 1) await new Promise((resolve) => setImmediate(resolve));
+    await client.listProjects();
+    gate.resolve();
+    const result = await pending;
+    assert.equal(listCalls >= 2, true);
+    assert.equal(batchCalls >= 2, true);
+    assert.deepEqual(result.allItems.map((item) => item.project), ["Team/Repo200"]);
+    assert.equal(result.allItems.some((item) => item.project === "Team/Repo0"), false);
+  });
+}
+
 test("mo-taxav0: loadInbox falls back to per-project getOrchestratorStatus on 404/405 and remembers fallback", async () => {
   for (const fallbackStatus of [404, 405]) {
     let batchCalls = 0;

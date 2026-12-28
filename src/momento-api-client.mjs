@@ -3171,6 +3171,8 @@ export function createMomentoApiClient({
   // A pane can hold a completed feed while its questions request is pending.
   let validInboxFeeds = new WeakSet();
   let authGeneration = 0;
+  let projectListGeneration = 0;
+  let visibleProjectKeys = null;
   const inboxInvalidationListeners = new Set();
 
   function evictInboxProjects(keys) {
@@ -3204,6 +3206,7 @@ export function createMomentoApiClient({
           return result;
         }
       } catch (err) {
+        if (err?.code === "project_list_superseded" && !retry) continue;
         if (generation === authGeneration || signal?.aborted || isMomentoAuthError(err) || !cachedToken) throw err;
       }
       if (signal?.aborted) throw createAbortError(signal);
@@ -3755,6 +3758,8 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     const projects = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
     if (!signal?.aborted) {
       const visible = new Set(projects.map((project) => project?.key));
+      visibleProjectKeys = visible;
+      projectListGeneration += 1;
       evictInboxProjects([...lastTasks.keys()].filter((key) => !visible.has(key)));
     }
     return projects;
@@ -4032,6 +4037,13 @@ function validateMarkdownReviewPayloadSize(answersMap) {
 
   async function loadInbox(signal, onEarlyError, generation) {
     const projects = await listProjects(signal);
+    const listGeneration = projectListGeneration;
+    const assertCurrentProjectList = () => {
+      if (listGeneration !== projectListGeneration
+        || (visibleProjectKeys && projects.some((project) => project?.key && !visibleProjectKeys.has(project.key)))) {
+        throw Object.assign(new Error("Project list changed during Inbox refresh."), { code: "project_list_superseded" });
+      }
+    };
     if (generation !== authGeneration) return;
     const discoveredIcons = {};
     let unavailable = 0;
@@ -4073,6 +4085,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             generation,
           );
           if (generation !== authGeneration) return;
+          assertCurrentProjectList();
           for (const proj of projChunk) {
             const status = Object.hasOwn(statuses, proj.key) ? statuses[proj.key] : undefined;
             if (status && typeof status === "object") {
@@ -4081,7 +4094,10 @@ function validateMarkdownReviewPayloadSize(answersMap) {
                 discoveredIcons[status.project ?? proj.key] = status.icon_url;
               }
               const items = buildFeedItems(status?.issues, undefined, status?.workers, status?.project ?? proj.key);
-              if (!signal.aborted) lastTasks.set(proj.key, items);
+              if (!signal.aborted) {
+                assertCurrentProjectList();
+                lastTasks.set(proj.key, items);
+              }
               batchChunks.push(items);
             } else {
               // Momento omits NotFound and Forbidden projects from `items`.
@@ -4103,6 +4119,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
           }
           if (isMomentoAuthError(err)) throw err;
           unavailable += projChunk.length;
+          assertCurrentProjectList();
           for (const proj of projChunk) {
             batchChunks.push(lastTasks.get(proj.key) ?? []);
           }
@@ -4120,8 +4137,10 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       chunks = await mapWithConcurrency(projects, INBOX_PROJECT_CONCURRENCY, async (proj) => {
         if (!proj?.key || generation !== authGeneration) return [];
         try {
+          assertCurrentProjectList();
           const status = await getOrchestratorStatus(proj.key, undefined, signal);
           if (generation !== authGeneration) return [];
+          assertCurrentProjectList();
           succeededCount += 1;
           if (status?.icon_url) {
             discoveredIcons[status.project ?? proj.key] = status.icon_url;
@@ -4140,11 +4159,13 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             evictInboxProjects([proj.key]);
             return [];
           }
+          assertCurrentProjectList();
           return lastTasks.get(proj.key) ?? [];
         }
       });
     }
     const prioritizedErr = pickHighestSeverityMomentoError(errors);
+    assertCurrentProjectList();
     if (prioritizedErr && (isMomentoAuthError(prioritizedErr) || !isTransientMomentoSyncError(prioritizedErr))) {
       throw prioritizedErr;
     }
