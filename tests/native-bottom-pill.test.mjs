@@ -221,8 +221,7 @@ test("mo-o882kq: preserve structured created_at and format safe relative asked t
 
 test("mo-o882kq R1: invalid timestamps omit the asked-time label and metadata cannot shrink away", () => {
   const now = Date.parse("2026-12-28T04:00:00.000Z");
-  for (const createdAt of [8640000000000001, NaN, Infinity, "not-a-date"]) {
-    assert.doesNotThrow(() => formatQuestionAskedTime(createdAt, now));
+  for (const createdAt of [8640000000000001, -8640000000000001, NaN, Infinity, "not-a-date"]) {
     assert.equal(formatQuestionAskedTime(createdAt, now), null, `invalid timestamp ${String(createdAt)} must be omitted`);
   }
 
@@ -230,12 +229,12 @@ test("mo-o882kq R1: invalid timestamps omit the asked-time label and metadata ca
   const css = fs.readFileSync(cssPath, "utf8");
   assert.match(
     css,
-    /\.t3-native-bottom-pill \.ast-row time,\s*\.t3-native-bottom-pill \.ast-row-meta\s*\{[^}]*flex:\s*0 0 auto/s,
+    /\.t3-native-bottom-pill \[data-t3-pill-question-row\] \.ast-row-meta\s*\{[^}]*flex-shrink:\s*0/s,
     "question row metadata must keep its intrinsic width",
   );
   assert.match(
     css,
-    /\.t3-native-bottom-pill \.ast-question-asked-time\s*\{[^}]*flex:\s*0 0 auto;[^}]*min-width:\s*max-content;[^}]*white-space:\s*nowrap/s,
+    /\.t3-native-bottom-pill \.ast-question-asked-time\s*\{[^}]*flex:\s*none;[^}]*white-space:\s*nowrap/s,
     "asked timestamps must stay unbroken and non-shrinking",
   );
 });
@@ -3820,6 +3819,22 @@ test("mo-pqkcym Req 10: SSE question.* events immediately update NativeBottomPil
   assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "q-sse-new"), null, "question.answered removes question immediately");
   assert.equal(attentionStore.getNeedsInputForChat("hq0:t-1").length, 0, "question.answered clears sidebar badge immediately");
   assert.ok(refreshCalls >= 2, "SSE lifecycle events also trigger background refresh");
+
+  const flatEvent = {
+    kind: "question.opened",
+    question_id: "q-flat",
+    title: "Choose a report",
+    thread_key: "hq0:t-1",
+    created_at: "2026-12-28T01:00:00.000Z",
+  };
+  capturedOnEvent(flatEvent, "12", "question.opened");
+  const flatRow = findOne(renderPill(), (n) => n.props?.["data-t3-pill-question-row"] === "q-flat");
+  assert.equal(findOne(flatRow, (n) => n.type === "time")?.props.dateTime, flatEvent.created_at);
+
+  const after = { question_id: "q-nested", created_at: "2026-12-28T00:00:00.000Z" };
+  capturedOnEvent({ ...flatEvent, question_id: after.question_id, after }, "13", "question.opened");
+  const nestedRow = findOne(renderPill(), (n) => n.props?.["data-t3-pill-question-row"] === after.question_id);
+  assert.equal(findOne(nestedRow, (n) => n.type === "time")?.props.dateTime, after.created_at);
 
   // Unmount cleanly aborts and calls stopLive() for every startLiveUpdates() call (zero leaked streams)
   host.cleanup();
@@ -7702,6 +7717,7 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
   const makeQuestion = (id, title) => ({
     id,
     title,
+    created_at: "2026-12-28T01:00:00.000Z",
     status: "open",
     project: "ThomasMcFarlane/t3-infinity",
     thread_key: "hq0:t-lf",
@@ -7785,6 +7801,9 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
       };
       clickTab();
       assert.ok(findOne(tree, (n) => n.props?.[`data-t3-pill-${list}-list`]), `${label}: ${tab} opens its list`);
+      if (tab === "input") {
+        assert.equal(findNodes(tree, (n) => n.props?.className === "ast-question-asked-time").length, expectedQuestionCount);
+      }
       assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]), null, "no detail was selected");
       clickTab();
       assert.equal(tree.props["data-expanded"], "false");

@@ -134,7 +134,9 @@ function formatQuestionAskedTimeTitle(date) {
  */
 export function formatQuestionAskedTime(createdAt, nowMs = Date.now()) {
   const createdMs = parseQuestionCreatedAtMs(createdAt);
-  if (!Number.isFinite(createdMs) || !Number.isFinite(nowMs)) return null;
+  const date = new Date(createdMs);
+  // Date rejects finite numbers outside the supported time range.
+  if (!Number.isFinite(date.getTime()) || !Number.isFinite(nowMs)) return null;
   const ageMs = Math.max(0, nowMs - createdMs);
   let label = "just now";
   if (ageMs >= QUESTION_TIME_DAY_MS) {
@@ -144,9 +146,6 @@ export function formatQuestionAskedTime(createdAt, nowMs = Date.now()) {
   } else if (ageMs >= QUESTION_TIME_MINUTE_MS) {
     label = `${Math.floor(ageMs / QUESTION_TIME_MINUTE_MS)}m ago`;
   }
-  const date = new Date(createdMs);
-  const dateMs = date.getTime();
-  if (!Number.isFinite(dateMs) || Math.abs(dateMs) > 8_640_000_000_000_000) return null;
   return {
     label,
     title: formatQuestionAskedTimeTitle(date),
@@ -8940,12 +8939,6 @@ export function NativeBottomPill({
           ...(typeof evt?.title === "string" && evt.title.trim() && !(afterObj?.title || beforeObj?.title || evt?.question?.title)
             ? { title: evt.title.trim() }
             : {}),
-          ...(Object.prototype.hasOwnProperty.call(evt ?? {}, "created_at")
-            && !Object.prototype.hasOwnProperty.call(afterObj ?? {}, "created_at")
-            && !Object.prototype.hasOwnProperty.call(beforeObj ?? {}, "created_at")
-            && !Object.prototype.hasOwnProperty.call(evt?.question ?? {}, "created_at")
-            ? { created_at: evt.created_at }
-            : {}),
         };
 
         if (
@@ -9047,6 +9040,7 @@ export function NativeBottomPill({
             const syntheticQuestion = {
               status: "open",
               prompts: [],
+              created_at: evt?.created_at,
               ...mergedTarget,
               id: qId,
             };
