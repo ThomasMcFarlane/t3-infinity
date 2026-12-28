@@ -256,6 +256,7 @@ test("GET /t3-infinity-config.json loads T3_INFINITY_CONFIG_FILE, merges T3_INFI
       writeFileSync(
         cfgPath,
         JSON.stringify({
+          ghWatcher: { eventsUrl: "/events", omitted: "not part of client config" },
           defaultWidgets: [
             {
               widgetId: "board-dock",
@@ -323,6 +324,7 @@ test("GET /t3-infinity-config.json loads T3_INFINITY_CONFIG_FILE, merges T3_INFI
       const payload = await res.json();
       assert.deepEqual(payload, {
         rightPanels: [],
+        ghWatcher: { eventsUrl: "/events" },
         defaultWidgets: [
           {
             widgetId: "board-dock",

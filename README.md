@@ -21,6 +21,59 @@ asset manifest (`assets.json`). A missing anchor stops the build.
 
 ## Features
 
+### GitHub checks in the transcript and composer
+
+A structured `t3.card.v1` result with `kind: "ci_watch"` displays a read-only
+snapshot. Expand it for workflows, jobs, steps, reviews and waits. The elapsed
+clock uses active wait start times. Finished waits use their recorded end times.
+The card shows **Duration unavailable** when a job or workflow has neither
+`durationMs` nor a start and completion time.
+
+To enable the live **GH** pill, set this field in the runtime JSON file
+(`T3_INFINITY_CONFIG_FILE`) or in `window.__T3_INFINITY_CONFIG__`.
+
+```json
+{ "ghWatcher": { "eventsUrl": "/api/dashboard/events" } }
+```
+
+Supply a same-origin route to the gh-watcher dashboard or an HTTPS stream that
+permits the client origin. Route authenticated feeds through a same-origin
+gateway. The browser uses native EventSource. Keep credentials and query
+strings out of the URL. The frontend does not proxy the dashboard.
+
+A host can also register the widget after the composer mounts.
+
+```js
+window.dispatchEvent(new CustomEvent("t3-sticky-widget-register", {
+  detail: { widgetId: "gh-watcher", eventsUrl: "/events" }
+}))
+```
+
+An empty URL removes the widget. Without a configured URL the client makes no
+dashboard requests. Split panes share one stream per URL. A sequence gap or
+disconnect retains the last snapshot until the next connection sends a new
+one. The drawer shows GitHub checks and command waits separately. Press Escape
+to close it and return focus to the pill.
+
+The client checks the UTF-8 size of each EventSource data string before it
+parses JSON. The limit is 2 MiB. The same limit applies to the compact JSON
+of a transcript card and the full dashboard after each update. This prevents
+small updates from accumulating an oversized dashboard. The browser buffers
+the event before delivery, so the relay must also limit outgoing events.
+
+- Each dashboard or card can contain 128 rows. Each list can contain 256
+  entries, including checks, jobs, steps, watch names, waits and reviews.
+  Each logs or errors list can contain 64 entries.
+- Titles, repository names, branches, check names and other strings can use
+  1,024 UTF-16 code units each. URLs, messages, logs, errors and warnings
+  can use 4,096 each.
+- The full object, including extension fields, can contain 32,768 values
+  across 16 levels below the root. Each object can have 64 fields with keys
+  of up to 128 UTF-16 code units.
+
+The transcript skips oversized cards. The live widget keeps its last valid
+snapshot and reconnects for a fresh snapshot if an event exceeds a limit.
+
 ### Unified reorderable sidebar groups, hover menu, and line-art icons
 
 - **Permanent top `Inbox` row**: stays pinned at the top of the sidebar with a

@@ -3,6 +3,7 @@ import { createReadStream, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join } from "node:path";
 import { pipeline } from "node:stream";
+import { eventsUrl } from "./gh-watcher-model.mjs";
 import { subscribeWatch } from "./watch-stream.mjs";
 import {
   challengeHeader, heartbeatMs, isBackendPath, keyHeader, keyType, maxAssetBytes,
@@ -122,12 +123,15 @@ const heartbeat = setInterval(() => {
 heartbeat.unref();
 
 function loadRuntimeConfig() {
+  let ghWatcher;
   let fileWidgets = [];
   let fileRightPanels = [];
   if (configFilePath) {
     try {
       const rawFile = readFileSync(configFilePath, "utf8");
       const parsedFile = JSON.parse(rawFile);
+      const feed = parsedFile?.ghWatcher?.eventsUrl;
+      if (eventsUrl(feed, "https://example.invalid/")) ghWatcher = { eventsUrl: feed };
       fileWidgets = extractDefaultWidgetsFromPayload(parsedFile);
       fileRightPanels = extractRightPanelsFromPayload(parsedFile);
     } catch (error) {
@@ -157,7 +161,7 @@ function loadRuntimeConfig() {
 
   const defaultWidgets = mergeDefaultWidgetLists(fileWidgets, envWidgets);
   const rightPanels = mergeRightPanelLists(fileRightPanels, envRightPanels);
-  return { defaultWidgets, rightPanels };
+  return { defaultWidgets, rightPanels, ghWatcher };
 }
 
 function sendRuntimeConfig(response, challenge, target) {

@@ -20900,3 +20900,33 @@ test("mo-okc1oe: an opaque status failure cannot arm a global deadline while the
   await advance(0);
   await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
 });
+
+import { mountGhWatcher } from "../src/gh-watcher-widget.mjs";
+import { documentFixture, snapshot as ghSnapshot } from "./gh-watcher-fixture.mjs";
+
+test("gh-watcher always opens the list first, including one target, and clears selection on collapse", () => {
+  for (const count of [1, 3]) {
+    const root = documentFixture().createElement("div");
+    const stop = mountGhWatcher(root, "/events", (_url, _win, render) => {
+      render("Live", ghSnapshot(count));
+      return () => {};
+    });
+    const pill = root.querySelector(".gh-pill");
+    assert.equal(pill.getAttribute("aria-expanded"), "false");
+    pill.onclick();
+    assert.equal(root.querySelectorAll(".gh-row").length, count);
+    assert.equal(root.querySelector(".gh-detail"), undefined);
+    root.querySelector(".gh-row").onclick();
+    assert.ok(root.querySelector(".gh-detail"));
+    assert.equal(root.querySelector(".gh-back").textContent, "‹ All (" + count + ")");
+    root.querySelector(".gh-back").onclick();
+    assert.equal(root.querySelector(".gh-detail"), undefined);
+    root.querySelector(".gh-row").onclick();
+    pill.onclick();
+    pill.onclick();
+    assert.equal(root.querySelector(".gh-detail"), undefined);
+    root.onkeydown({ key: "Escape", stopPropagation() {} });
+    assert.equal(root.ownerDocument.activeElement, pill);
+    stop();
+  }
+});

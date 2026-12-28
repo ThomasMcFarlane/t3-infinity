@@ -1,3 +1,5 @@
+import { isCiWatchCard } from "./gh-watcher-model.mjs";
+
 // Never decode text or search arbitrary tool input for a schema marker.
 const forbidden = new Set(["__proto__", "prototype", "constructor"]);
 const unsafeSchemes = new Set(["javascript", "vbscript", "data", "file", "blob"]);
@@ -54,6 +56,10 @@ function strings(value, keys) {
 
 export function validateCardEnvelope(value) {
   try {
+    if (own(value, "kind") === "ci_watch") {
+      // GitHub titles and job names can contain markup. Only render as text.
+      return isCiWatchCard(value) ? copyData(value, new WeakSet(), () => true) : null;
+    }
     const card = copyData(value, new WeakSet());
     if (!matches(card, ["schema", "kind", "id", "title", "status", "toolName"], ["entryKey", "project", "environmentId"])
       || card.schema !== "t3.card.v1" || (card.kind !== "question" && card.kind !== "approval")
@@ -127,15 +133,18 @@ export function readPartialAnswer(source) {
 function cardSlot(source) {
   const explicit = envelopeSlot(source, validateCardEnvelope);
   if (explicit !== undefined) return explicit;
+  if (own(source, "kind") === "ci_watch" && (own(source, "type") || own(source, "schema"))) {
+    return validateCardEnvelope(source);
+  }
   const metadata = own(source, "metadata");
-  const metadataSchema = own(metadata, "schema");
+  const metadataSchema = own(metadata, "schema") ?? own(metadata, "type");
   if (typeof metadataSchema === "string" && metadataSchema.startsWith("t3.")) {
     return validateCardEnvelope(metadata);
   }
   for (const holder of [source, metadata]) {
     const content = own(holder, "structuredContent");
     // Historical MCP results also use structuredContent without a UI schema.
-    const schema = own(content, "schema");
+    const schema = own(content, "schema") ?? own(content, "type");
     if (typeof schema === "string" && schema.startsWith("t3.")) return validateCardEnvelope(content);
   }
   if (own(source, "type") === "momento_card") return validateCardEnvelope(own(source, "data"));

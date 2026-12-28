@@ -1,3 +1,5 @@
+import { createStickyWidgetRegistry } from "./gh-watcher-widget.mjs";
+import { startTranscriptCardObserver } from "./transcript-cards.mjs";
 import {
   ALLOWED_WIDGET_SCOPES,
   DEFAULT_WIDGETS_STORAGE_KEY,
@@ -1259,6 +1261,8 @@ export function createRuntimeConfigStore({
   attentionFeedRegistry = null,
 } = {}) {
   const listeners = new Set();
+  const stickyWidgets = createStickyWidgetRegistry(windowImpl);
+  let serverFeed;
   let serverWidgets = EMPTY_LIST;
   let snapshot = EMPTY_LIST;
   let snapshotSignature = "[]";
@@ -1278,6 +1282,10 @@ export function createRuntimeConfigStore({
   }
 
   function recompute(shouldNotify = false) {
+    stickyWidgets.register({
+      widgetId: "gh-watcher",
+      eventsUrl: windowImpl?.__T3_INFINITY_CONFIG__?.ghWatcher?.eventsUrl ?? serverFeed,
+    });
     const windowWidgets = readWindowRuntimeConfig(windowImpl);
     const storageWidgets = readStorageRuntimeConfig(storage, storageKey);
     const merged = mergeDefaultWidgetLists(serverWidgets, windowWidgets, storageWidgets);
@@ -1309,6 +1317,7 @@ export function createRuntimeConfigStore({
       })
       .then((payload) => {
         if (payload !== null && payload !== undefined) {
+          serverFeed = payload.ghWatcher?.eventsUrl;
           serverWidgets = extractDefaultWidgetsFromPayload(payload);
           recompute(true);
         }
@@ -1338,6 +1347,7 @@ export function createRuntimeConfigStore({
 
   return {
     load,
+    stickyWidgets,
     refresh,
     subscribe,
     getSnapshot,
@@ -5009,9 +5019,24 @@ export function ComposerWidgetSlot({
     pinnedWidgetIds,
   };
 
+  const registry = runtimeConfigStore.stickyWidgets;
+  const sticky = useSyncExternalStore(
+    registry?.subscribe ?? (() => () => {}),
+    registry?.getSnapshot ?? (() => EMPTY_LIST),
+    () => EMPTY_LIST,
+  );
   const slotWidgets = mergeDefaultAndPinnedWidgets(defaultWidgets, pinnedWidgets, baseContext);
   const nativeBottomPillWidget = slotWidgets.find((widget) => isMomentoBottomPillWidget(widget)) ?? null;
   const hasNativeBottomPill = Boolean(nativeBottomPillWidget);
+  // NativeBottomPill owns the full observer when present. Standalone CI
+  // cards also work without a configured footer or a Momento account.
+  useEffect(() => {
+    if (hasNativeBottomPill || !globalThis.document) return;
+    const panes = globalThis.document.querySelectorAll?.("[data-t3-split-chat]") ?? [];
+    const root = [...panes].find(pane => pane.getAttribute("data-t3-split-chat") === chatKey)
+      ?? (panes.length ? null : globalThis.document.body);
+    if (root) return startTranscriptCardObserver({ root, chatKey, ciOnly: true });
+  }, [hasNativeBottomPill, chatKey]);
   const visibleWidgets = slotWidgets.filter((widget) => {
     if (widget.kind === "html") return true;
     const visKey = `${chatKey ?? ""}\0${widget.widgetId}`;
@@ -5035,7 +5060,7 @@ export function ComposerWidgetSlot({
     return embedVisibility[visKey] !== false;
   });
   const hasPinnedWidgets = visibleWidgets.some((widget) => !widget.isDefault);
-  const hasVisibleWidgets = visibleWidgets.length > 0;
+  const hasVisibleWidgets = visibleWidgets.length > 0 || sticky.length > 0;
   const hasVisible = hasVisibleWidgets || voiceDockActive;
   let hasExpandedWidget = false;
   for (const widget of visibleWidgets) {
@@ -5047,7 +5072,7 @@ export function ComposerWidgetSlot({
     }
   }
   const isSoleVisibleDefaultWidget = Boolean(
-    !hasNativeBottomPill
+    !hasNativeBottomPill && !sticky.length
     && visibleWidgets.length === 1
     && visibleWidgets[0].kind === "url"
     && visibleWidgets[0].isDefault,
@@ -5146,7 +5171,7 @@ export function ComposerWidgetSlot({
     showLegacyMomentoPill,
   ]);
 
-  if (slotWidgets.length === 0 && !voiceDockActive) {
+  if (!sticky.length && slotWidgets.length === 0 && !voiceDockActive) {
     return null;
   }
 
@@ -5282,7 +5307,10 @@ export function ComposerWidgetSlot({
         style: domVoiceJoinMode === "side"
           ? { "--t3-joined-pill-width": `${joinedPillWidth}px` }
           : undefined,
-        children: widgetChildren,
+        children: [
+          ...sticky.map(({ component, widgetId, url }) => jsx(component, { React, jsx, url }, widgetId + ":" + chatKey)),
+          ...widgetChildren,
+        ],
       }, "pill-widgets"),
       ...(!isHostedInsetVoice && !hasNativeBottomPill
         ? [jsx("div", {
