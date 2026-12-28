@@ -24,6 +24,50 @@ import { projectKeyForProject, repoSlugsForProject, extractRowText, formatRowTim
 const INBOX_TITLE_RE = /^inbox(?:\b|\s|$)/i;
 const USER_MOVE_EVENTS = Object.freeze(["wheel", "touchmove", "pointerdown", "keydown"]);
 
+// The DOM tool cards and React event rows share the Inbox rail's live project
+// catalogue. Retain only mounted panes, including when a split pane closes.
+const inboxCatalogues = new Map();
+const catalogueListeners = new Set();
+const emptyCatalogue = Object.freeze({});
+const inboxWidgetOrigins = new Map();
+let activeCatalogue = emptyCatalogue;
+
+export function getInboxCatalogue() {
+  return activeCatalogue;
+}
+
+export function subscribeInboxCatalogue(listener) {
+  catalogueListeners.add(listener);
+  return () => catalogueListeners.delete(listener);
+}
+
+// The composer and rail can mount in either order. Cache the combined
+// snapshot for useSyncExternalStore and remove only the closing pane's entry.
+function refreshInboxCatalogue() {
+  const catalogue = inboxCatalogues.values().next().value ?? emptyCatalogue;
+  const origin = inboxWidgetOrigins.values().next().value;
+  activeCatalogue = origin ? { ...catalogue, momentoOrigin: origin } : catalogue;
+  for (const listener of catalogueListeners) listener();
+}
+
+function registerInboxSource(sources, value) {
+  const key = Symbol();
+  sources.set(key, value);
+  refreshInboxCatalogue();
+  return () => {
+    sources.delete(key);
+    refreshInboxCatalogue();
+  };
+}
+
+export function registerInboxCatalogue(catalogue) {
+  return registerInboxSource(inboxCatalogues, catalogue);
+}
+
+export function registerInboxWidgetOrigin(origin) {
+  return registerInboxSource(inboxWidgetOrigins, origin);
+}
+
 let sharedMarkerCache = null;
 export function getSharedMarkerCache() {
   if (!sharedMarkerCache) {
@@ -340,13 +384,14 @@ export function mapT3RowsToRailEntries({
   markerCache = null,
   projects = [],
   threadShells = [],
+  projectLookup = includeIcons ? buildProjectLookup(projects) : null,
+  threadLookup = includeIcons ? buildThreadLookup(threadShells) : null,
   attentionEntries = [],
   faviconCache = null,
   resolvedFavicons = null,
 }) {
   if (!Array.isArray(rows) || rows.length === 0) return [];
-  const projectLookup = includeIcons ? buildProjectLookup(projects) : null;
-  const threadLookup = includeIcons ? buildThreadLookup(threadShells) : null;
+
   const needsIds = includeIcons
     ? collectNeedsAttentionIds(attentionEntries, threadLookup, projectLookup)
     : null;
@@ -545,6 +590,7 @@ export function T3TranscriptRail({
   onWheel = null,
   markerCache = getSharedMarkerCache(),
   attentionStore = getWidgetAttentionStore(),
+  momentoOrigin = globalThis.__t3MomentoConfig?.baseUrl ?? null,
 }) {
   const {
     useCallback,
@@ -612,6 +658,16 @@ export function T3TranscriptRail({
     });
   }, [threadKey, markerCache]);
 
+  const projectLookup = useMemo(() => isInbox ? buildProjectLookup(projects) : null, [isInbox, projects]);
+  const threadLookup = useMemo(() => isInbox ? buildThreadLookup(threadShells) : null, [isInbox, threadShells]);
+  useEffect(() => {
+    if (!isInbox) return;
+    return registerInboxCatalogue({
+      projectLookup, threadLookup, faviconCache, resolvedFavicons: resolvedFaviconsRef.current,
+      momentoOrigin,
+    });
+  }, [isInbox, projectLookup, threadLookup, faviconCache, faviconRevision, momentoOrigin]);
+
   // Hydrate IndexedDB-backed favicon cache on mount so cached project logos resolve immediately.
   useEffect(() => {
     if (!isInbox || !faviconCache || typeof faviconCache.hydrate !== "function") return;
@@ -633,8 +689,8 @@ export function T3TranscriptRail({
       activeThreadEnvironmentId,
       includeIcons: isInbox,
       markerCache,
-      projects,
-      threadShells,
+      projectLookup,
+      threadLookup,
       attentionEntries,
       faviconCache,
       resolvedFavicons: resolvedFaviconsRef.current,
@@ -648,8 +704,8 @@ export function T3TranscriptRail({
     activeThreadEnvironmentId,
     isInbox,
     markerCache,
-    projects,
-    threadShells,
+    projectLookup,
+    threadLookup,
     attentionEntries,
     faviconCache,
     markerRevision,

@@ -1,3 +1,6 @@
+import { getInboxCatalogue, registerInboxCatalogue } from "../src/t3-transcript-rail.mjs";
+import { DEFAULT_MOMENTO_BASE_URL } from "../src/momento-bridge.mjs";
+import { normaliseQuestionBlockMetadata } from "../src/question-block-links.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -945,6 +948,48 @@ test("mo-lsmwj9 + mo-pqkcym critical double-submit guard: compact multi-question
   resolveAnswer();
   await new Promise((r) => setTimeout(r, 0));
   host.cleanup();
+});
+
+test("mo-b872l4 R3: mounted Inbox widgets supply and release the transcript link origin", () => {
+  const first = makeStatefulReact();
+  const second = makeStatefulReact();
+  const custom = "https://widget.momento.example.test";
+  function render(host, origin, threadTitle = "Inbox") {
+    host.reset();
+    ComposerWidgetSlot({
+      React: host.React, jsx, threadTitle, threadId: "inbox", chatKey: "west:inbox", environmentId: "west",
+      runtimeConfigStore: {
+        subscribe: () => () => {},
+        getSnapshot: () => origin ? [{ widgetId: "momento-dock", url: origin + "/embed/pinned-feed?scope={scope}" }] : [],
+      },
+    });
+    host.flush();
+  }
+  const unregister = registerInboxCatalogue({ momentoOrigin: null });
+  try {
+    render(first, custom);
+    const snapshot = getInboxCatalogue();
+    assert.equal(snapshot.momentoOrigin, custom);
+    assert.equal(getInboxCatalogue(), snapshot);
+    const link = question_url => normaliseQuestionBlockMetadata({ question_id: "moq-widget", question_url }).questionUrl;
+    assert.equal(link(), custom + "/questions/moq-widget");
+    assert.equal(link(custom + "/questions/moq-widget"), custom + "/questions/moq-widget");
+    assert.equal(link(DEFAULT_MOMENTO_BASE_URL + "/questions/moq-widget"), null);
+    render(second, custom);
+    first.cleanup();
+    assert.equal(link(), custom + "/questions/moq-widget");
+    render(second, "https://changed.example.test");
+    assert.equal(link(), "https://changed.example.test/questions/moq-widget");
+    render(second, custom, "Other thread");
+    assert.equal(link(), DEFAULT_MOMENTO_BASE_URL + "/questions/moq-widget");
+    render(second, custom);
+    render(second, null);
+    assert.equal(getInboxCatalogue().momentoOrigin, null);
+  } finally {
+    first.cleanup();
+    second.cleanup();
+    unregister();
+  }
 });
 
 test("mo-lsmwj9 + stack-both-pills: ComposerWidgetSlot stacks original Momento iframe pill above NativeBottomPill while keeping generic non-Momento pinned widgets", () => {
@@ -7919,9 +7964,9 @@ test("mo-ug8ly5 / mo-z8aefy / mo-o882kq: all tabs open lists first with one or m
         }
       }
       assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]), null, "no detail was selected");
-      for (const detail of ["approval", "question", "task"]) {
-        assert.equal(findOne(tree, (n) => n.props?.[`data-t3-pill-${detail}-detail`]), null,
-          `${label}: ${tab} never auto-selects a ${detail}`);
+      for (const kind of ["approval", "question", "task"]) {
+        assert.equal(findOne(tree, (n) => n.props?.[`data-t3-pill-${kind}-detail`]), null,
+          `${label}: ${tab} counter must never auto-select a ${kind}`);
       }
       clickTab();
       assert.equal(tree.props["data-expanded"], "false");
