@@ -14,6 +14,7 @@ import {
 } from "../src/html-render-thread-links.mjs";
 import { createMomentoBridge } from "../src/momento-bridge.mjs";
 import { registerRightPanelOpener, resetRightPanelDeepLinksForTests } from "../src/right-panel-slot.mjs";
+import { HOST_THEME_CSS_VARS } from "../src/theme-store.mjs";
 
 function extractInlineScriptSource(tag) {
   const match = /^<script>([\s\S]*)<\/script>$/.exec(tag);
@@ -506,6 +507,70 @@ test("html_render bridge applies trusted live t3:theme messages without reloadin
   assert.match(harness.styles.get("t3-host-theme").textContent, /--text-primary:#222/);
 });
 
+test("html_render theme filters reject unsafe CSS in initial and live payloads", () => {
+  const unsafeValues = {
+    "--background": "url(https://evil.example/x)",
+    "--card": "\\75rl(https://evil.example/x)",
+    "--popover": "image-set(url(x) 1x)",
+    "--muted": "expression(alert(1))",
+    "--secondary": "IMAGE-SET(https://evil.example/x 1x)",
+    "--sidebar": "@import url(x)",
+    "--sidebar-border": "behavior: url(x)",
+    "--surface-2": "-moz-binding: url(x)",
+    "--font-sans": '"Inter", \'SF Pro Text\', sans-serif',
+    "--shadow-2": "0 2px 4px rgba(0, 0, 0, 0.2)",
+  };
+  const initial = createThemeBridgeHarness(extractBridgeTag(injectHtmlRenderThreadLinkBridge(
+    "<html><head></head><body></body></html>",
+    { mode: "ui/open-link", theme: "dark", cssVars: unsafeValues },
+  )));
+  const initialCss = initial.styles.get("t3-host-theme").textContent;
+  for (const value of Object.values(unsafeValues).slice(0, 8)) assert.ok(!initialCss.includes(value));
+  assert.match(initialCss, /--font-sans:"Inter", 'SF Pro Text', sans-serif/);
+  assert.match(initialCss, /--shadow-2:0 2px 4px rgba\(0, 0, 0, 0\.2\)/);
+
+  const messageListener = initial.listeners.find((entry) => entry.type === "message").fn;
+  messageListener({
+    source: initial.parent,
+    data: { type: "t3:theme", theme: "light", cssVars: unsafeValues },
+  });
+  const liveCss = initial.styles.get("t3-host-theme").textContent;
+  for (const value of Object.values(unsafeValues).slice(0, 8)) assert.ok(!liveCss.includes(value));
+  assert.match(liveCss, /--font-sans:"Inter", 'SF Pro Text', sans-serif/);
+  assert.match(liveCss, /--shadow-2:0 2px 4px rgba\(0, 0, 0, 0\.2\)/);
+});
+
+test("html_render ignores incomplete or malformed t3:theme messages without changing all theme variables", () => {
+  const cssVars = Object.fromEntries(HOST_THEME_CSS_VARS.map((name, index) => [
+    name,
+    `#${String(index + 1).padStart(6, "0")}`,
+  ]));
+  const harness = createThemeBridgeHarness(extractBridgeTag(injectHtmlRenderThreadLinkBridge(
+    "<html><head></head><body></body></html>",
+    { mode: "ui/open-link", theme: "dark", cssVars },
+  )));
+  const style = harness.styles.get("t3-host-theme");
+  const beforeCss = style.textContent;
+  assert.equal((beforeCss.match(/--[\w-]+:/g) ?? []).length, 32);
+  const beforeTheme = harness.root.dataset.theme;
+  const beforeScheme = harness.root.style.colorScheme;
+  const listener = harness.listeners.find((entry) => entry.type === "message").fn;
+  const malformed = [
+    { type: "t3:theme" },
+    { type: "t3:theme", theme: "blue", cssVars },
+    { type: "t3:theme", theme: "light" },
+    { type: "t3:theme", theme: "light", cssVars: null },
+    { type: "t3:theme", theme: "light", cssVars: [] },
+    { type: "t3:theme", theme: "light", cssVars: new Date() },
+  ];
+  for (const data of malformed) {
+    listener({ source: harness.parent, data });
+    assert.equal(harness.root.dataset.theme, beforeTheme);
+    assert.equal(harness.root.style.colorScheme, beforeScheme);
+    assert.equal(style.textContent, beforeCss);
+  }
+});
+
 test("regression: blob URL + fragment preserves all 5 upstream html_render guest behaviours", async () => {
   const createdBlobs = [];
   let blobSeq = 0;
@@ -785,6 +850,127 @@ test("HtmlRenderThreadLinkIframe upgrades same-origin src to blob URL, revokes o
     globalThis.fetch = origFetch;
     globalThis.URL.createObjectURL = origCreate;
     globalThis.URL.revokeObjectURL = origRevoke;
+  }
+});
+
+test("HtmlRenderThreadLinkIframe syncs colorScheme on a live theme toggle without reloading its blob URL", async () => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const originalFetch = globalThis.fetch;
+  const originalBlob = globalThis.Blob;
+  const originalCreate = globalThis.URL.createObjectURL;
+  const originalRevoke = globalThis.URL.revokeObjectURL;
+  const root = {
+    attrs: new Map([["data-theme", "dark"]]),
+    dataset: { theme: "dark" },
+    style: {},
+    getAttribute(name) { return this.attrs.get(name) ?? null; },
+    setAttribute(name, value) { this.attrs.set(name, value); },
+    classList: { contains: () => false },
+  };
+  let observerCallback = null;
+  let fetchCalls = 0;
+  const posted = [];
+  globalThis.document = { documentElement: root };
+  globalThis.window = {
+    location: { href: "https://t3.example.com/hq0/t-1" },
+    getComputedStyle() {
+      return { getPropertyValue: (name) => (name === "--background" ? "#000" : "") };
+    },
+    MutationObserver: class {
+      constructor(callback) { observerCallback = callback; }
+      observe() {}
+      disconnect() {}
+    },
+  };
+  globalThis.URL.createObjectURL = () => "blob:https://t3.example.com/live-theme";
+  globalThis.URL.revokeObjectURL = () => {};
+  globalThis.Blob = class FakeBlob {
+    constructor(parts, options) { this.text = parts.join(""); this.type = options?.type; }
+  };
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    return {
+      ok: true,
+      headers: { get: () => "text/html" },
+      text: async () => "<html><head></head><body>theme</body></html>",
+    };
+  };
+
+  function createRenderer() {
+    const states = [];
+    let hookIndex = 0;
+    let effects = [];
+    const cleanups = [];
+    let previousDeps = [];
+    const React = {
+      useState(initial) {
+        const index = hookIndex++;
+        if (!(index in states)) states[index] = typeof initial === "function" ? initial() : initial;
+        return [states[index], (next) => { states[index] = typeof next === "function" ? next(states[index]) : next; }];
+      },
+      useEffect(effect, deps) {
+        const index = hookIndex++;
+        const prior = previousDeps[index];
+        const changed = !prior || deps.some((value, i) => value !== prior[i]);
+        previousDeps[index] = deps;
+        if (changed) effects.push({ index, effect });
+      },
+    };
+    return {
+      React,
+      render(props) {
+        hookIndex = 0;
+        effects = [];
+        const output = HtmlRenderThreadLinkIframe({
+          React,
+          jsx: (type, propsValue) => ({ type, props: propsValue }),
+          ...props,
+        });
+        for (const { index, effect } of effects) {
+          cleanups[index]?.();
+          cleanups[index] = effect();
+        }
+        return output;
+      },
+      unmount() { for (const cleanup of cleanups) cleanup?.(); },
+    };
+  }
+
+  try {
+    const iframeRef = {
+      current: {
+        contentWindow: {
+          postMessage(message, targetOrigin) { posted.push({ message, targetOrigin }); },
+        },
+      },
+    };
+    const renderer = createRenderer();
+    const props = { src: "/api/att/live", title: "live", iframeRef };
+    const first = renderer.render(props);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const ready = renderer.render(props);
+    assert.equal(ready.props.src, "blob:https://t3.example.com/live-theme");
+    assert.equal(ready.props.style.colorScheme, "dark");
+    assert.equal(fetchCalls, 1);
+
+    root.setAttribute("data-theme", "light");
+    root.dataset.theme = "light";
+    observerCallback();
+    assert.equal(posted.at(-1).message.theme, "light");
+    const toggled = renderer.render(props);
+    assert.equal(toggled.props.style.colorScheme, "light");
+    assert.equal(toggled.props.src, ready.props.src);
+    assert.equal(fetchCalls, 1);
+    void first;
+    renderer.unmount();
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+    globalThis.fetch = originalFetch;
+    globalThis.Blob = originalBlob;
+    globalThis.URL.createObjectURL = originalCreate;
+    globalThis.URL.revokeObjectURL = originalRevoke;
   }
 });
 

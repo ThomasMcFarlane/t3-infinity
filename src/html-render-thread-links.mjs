@@ -21,16 +21,45 @@ const THEME_CSS_VAR_NAMES = Object.freeze([
   ...Object.keys(THEME_CSS_VAR_ALIASES),
 ]);
 const THEME_CSS_VALUE_RE = /[\u0000-\u001f\u007f{};]/;
+const THEME_CSS_ALLOWED_CHARS_RE = /^[A-Za-z0-9#%(),.'"/+*_\s-]+$/;
+const THEME_CSS_UNSAFE_RE = /(?:url\s*\(|image-set\s*\(|expression\s*\(|@import\b|behavior\s*:|-moz-binding\b)/i;
+
+function decodeCssEscapes(value) {
+  return value
+    .replace(/\\([0-9a-fA-F]{1,6})(?:\r\n|[\t\n\f\r ]?)/g, (_, hex) => {
+      const codePoint = Number.parseInt(hex, 16);
+      return codePoint === 0 || codePoint > 0x10ffff ? "�" : String.fromCodePoint(codePoint);
+    })
+    .replace(/\\(.)/g, "$1");
+}
+
+function isPlainObject(value) {
+  if (value === null || typeof value !== "object") return false;
+  try {
+    if (Object.prototype.toString.call(value) !== "[object Object]") return false;
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === null || prototype === Object.prototype || prototype?.constructor?.name === "Object";
+  } catch {
+    return false;
+  }
+}
 
 function sanitiseThemeCssValue(value) {
   if (typeof value !== "string") return "";
   const trimmed = value.trim();
-  if (!trimmed || THEME_CSS_VALUE_RE.test(trimmed) || /<\/?style\b/i.test(trimmed)) return "";
+  const decoded = decodeCssEscapes(trimmed);
+  if (
+    !trimmed
+    || THEME_CSS_VALUE_RE.test(decoded)
+    || /<\/?style\b/i.test(decoded)
+    || THEME_CSS_UNSAFE_RE.test(decoded)
+    || !THEME_CSS_ALLOWED_CHARS_RE.test(decoded)
+  ) return "";
   return trimmed;
 }
 
 function normaliseThemeCssVars(cssVars) {
-  const input = cssVars && typeof cssVars === "object" && !Array.isArray(cssVars) ? cssVars : {};
+  const input = isPlainObject(cssVars) ? cssVars : {};
   const output = {};
   for (const name of HOST_THEME_CSS_VARS) {
     const value = sanitiseThemeCssValue(input[name]);
@@ -125,9 +154,11 @@ function buildBridgeScript(mode, { theme = "dark", cssVars = null } = {}) {
         `var themePayload=${serialiseThemePayload(theme, cssVars)};`,
         `var themeCssVarNames=${JSON.stringify(THEME_CSS_VAR_NAMES)};`,
         `var themeCssVarAliases=${JSON.stringify(THEME_CSS_VAR_ALIASES)};`,
-        'function cleanThemeCssValue(value){if(typeof value!=="string")return "";value=value.trim();if(!value||/[\\u0000-\\u001f\\u007f{};]/.test(value)||/<\\/?style\\b/i.test(value))return "";return value;}',
-        'function applyTheme(nextTheme,nextVars){var root=document.documentElement;var safeTheme=nextTheme==="light"?"light":"dark";if(root){if(root.dataset)root.dataset.theme=safeTheme;else if(typeof root.setAttribute==="function")root.setAttribute("data-theme",safeTheme);if(root.style)root.style.colorScheme=safeTheme;}var metas=typeof document.getElementsByTagName==="function"?document.getElementsByTagName("meta"):[];var meta=null;for(var i=0;i<metas.length;i++){var name=metas[i].getAttribute&&metas[i].getAttribute("name");if(typeof name==="string"&&name.toLowerCase()==="color-scheme"){meta=metas[i];break;}}if(!meta&&typeof document.createElement==="function"){meta=document.createElement("meta");meta.setAttribute("name","color-scheme");var parent=document.head||root||document.body;if(parent&&typeof parent.appendChild==="function")parent.appendChild(meta);}if(meta&&typeof meta.setAttribute==="function")meta.setAttribute("content","light dark");var style=typeof document.getElementById==="function"?document.getElementById("t3-host-theme"):null;if(!style&&typeof document.createElement==="function"){style=document.createElement("style");style.id="t3-host-theme";var styleParent=document.head||root||document.body;if(styleParent&&typeof styleParent.appendChild==="function")styleParent.appendChild(style);}var vars=nextVars&&typeof nextVars==="object"?nextVars:{};for(var alias in themeCssVarAliases){if(!cleanThemeCssValue(vars[alias])){var sources=themeCssVarAliases[alias]||[];for(var k=0;k<sources.length;k++){var sourceValue=cleanThemeCssValue(vars[sources[k]]);if(sourceValue){vars[alias]=sourceValue;break;}}}}var css=":root{";for(var j=0;j<themeCssVarNames.length;j++){var key=themeCssVarNames[j];var value=cleanThemeCssValue(vars[key]);if(value)css+=key+":"+value+";";}css+="}";if(style)style.textContent=css;}applyTheme(themePayload.theme,themePayload.cssVars);',
-        'if(typeof window.addEventListener==="function"){window.addEventListener("message",function(event){if(!event||event.source!==window.parent)return;var data=event.data;if(!data||data.type!=="t3:theme")return;applyTheme(data.theme,data.cssVars);});}',
+        `function decodeThemeCssEscapes(value){return value.replace(/\\\\([0-9a-fA-F]{1,6})(?:\\r\\n|[\\t\\n\\f\\r ]?)/g,function(_,hex){var codePoint=parseInt(hex,16);return codePoint===0||codePoint>1114111?"�":String.fromCodePoint(codePoint);}).replace(/\\\\(.)/g,"$1");}`,
+        `function isPlainThemeObject(value){if(value===null||typeof value!=="object")return false;try{if(Object.prototype.toString.call(value)!=="[object Object]")return false;var prototype=Object.getPrototypeOf(value);return prototype===null||prototype===Object.prototype||(prototype.constructor&&prototype.constructor.name==="Object");}catch(_){return false;}}`,
+        `function cleanThemeCssValue(value){if(typeof value!=="string")return "";value=value.trim();var decoded=decodeThemeCssEscapes(value);if(!value||/[\\u0000-\\u001f\\u007f{};]/.test(decoded)||/<\\/?style\\b/i.test(decoded)||/(?:url\\s*\\(|image-set\\s*\\(|expression\\s*\\(|@import\\b|behavior\\s*:|-moz-binding\\b)/i.test(decoded)||!/^[A-Za-z0-9#%(),.'"/+*_\\s-]+$/.test(decoded))return "";return value;}`,
+        'function applyTheme(nextTheme,nextVars){if((nextTheme!=="light"&&nextTheme!=="dark")||!isPlainThemeObject(nextVars))return false;var root=document.documentElement;var safeTheme=nextTheme;if(root){if(root.dataset)root.dataset.theme=safeTheme;else if(typeof root.setAttribute==="function")root.setAttribute("data-theme",safeTheme);if(root.style)root.style.colorScheme=safeTheme;}var metas=typeof document.getElementsByTagName==="function"?document.getElementsByTagName("meta"):[];var meta=null;for(var i=0;i<metas.length;i++){var name=metas[i].getAttribute&&metas[i].getAttribute("name");if(typeof name==="string"&&name.toLowerCase()==="color-scheme"){meta=metas[i];break;}}if(!meta&&typeof document.createElement==="function"){meta=document.createElement("meta");meta.setAttribute("name","color-scheme");var parent=document.head||root||document.body;if(parent&&typeof parent.appendChild==="function")parent.appendChild(meta);}if(meta&&typeof meta.setAttribute==="function")meta.setAttribute("content","light dark");var style=typeof document.getElementById==="function"?document.getElementById("t3-host-theme"):null;if(!style&&typeof document.createElement==="function"){style=document.createElement("style");style.id="t3-host-theme";var styleParent=document.head||root||document.body;if(styleParent&&typeof styleParent.appendChild==="function")styleParent.appendChild(style);}var vars={};for(var inputKey in nextVars){if(Object.prototype.hasOwnProperty.call(nextVars,inputKey))vars[inputKey]=nextVars[inputKey];}for(var alias in themeCssVarAliases){if(!cleanThemeCssValue(vars[alias])){var sources=themeCssVarAliases[alias]||[];for(var k=0;k<sources.length;k++){var sourceValue=cleanThemeCssValue(vars[sources[k]]);if(sourceValue){vars[alias]=sourceValue;break;}}}}var css=":root{";for(var j=0;j<themeCssVarNames.length;j++){var key=themeCssVarNames[j];var value=cleanThemeCssValue(vars[key]);if(value)css+=key+":"+value+";";}css+="}";if(style)style.textContent=css;return true;}applyTheme(themePayload.theme,themePayload.cssVars);',
+        'if(typeof window.addEventListener==="function"){window.addEventListener("message",function(event){if(!event||event.source!==window.parent)return;var data=event.data;if(!isPlainThemeObject(data)||data.type!=="t3:theme")return;applyTheme(data.theme,data.cssVars);});}',
       ].join("")
     : "";
   return [
@@ -440,6 +471,7 @@ export function HtmlRenderThreadLinkIframe({
   style,
 }) {
   const themeStore = getThemeStore();
+  const [theme, setTheme] = React.useState(() => themeStore.getSnapshot());
   const postTheme = () => {
     const contentWindow = iframeRef?.current?.contentWindow;
     if (!contentWindow || typeof contentWindow.postMessage !== "function") return;
@@ -459,7 +491,10 @@ export function HtmlRenderThreadLinkIframe({
   });
 
   React.useEffect(() => {
-    const unsubscribe = themeStore.subscribe(postTheme);
+    const unsubscribe = themeStore.subscribe(() => {
+      setTheme(themeStore.getSnapshot());
+      postTheme();
+    });
     if (!canUseBlobUpgrade(src)) {
       setResolved({ src, url: src, fallback: true });
       return unsubscribe;
@@ -512,7 +547,7 @@ export function HtmlRenderThreadLinkIframe({
       onLoad?.(event);
     },
     className,
-    style: { ...(style ?? {}), colorScheme: themeStore.getSnapshot() },
+    style: { ...(style ?? {}), colorScheme: theme },
   };
   if (current.url !== null) {
     iframeProps.src = current.url;
@@ -534,10 +569,6 @@ function isOpaqueSandboxedFrame(frame) {
   if (typeof attr !== "string") return false;
   const tokens = new Set(attr.trim().split(/\s+/).filter(Boolean));
   return tokens.has("allow-scripts") && !tokens.has("allow-same-origin");
-}
-
-function isPlainObject(value) {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 /**
