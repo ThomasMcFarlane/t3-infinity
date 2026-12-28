@@ -15162,8 +15162,14 @@ test("mo-ajjo9e R2-1: switching projectName without projectKey clears previous p
   host.cleanup();
 });
 
-test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated onRefresh events arrive", async () => {
+test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated onRefresh events arrive", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+  const advance = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+  };
   const host = makeStatefulReact();
+  t.after(() => host.cleanup());
   let onRefresh;
   let shouldFail = false;
   let calls = 0;
@@ -15217,19 +15223,23 @@ test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated
   };
 
   renderPill();
-  await new Promise((r) => setTimeout(r, 15));
+  await advance(0);
   assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
 
   shouldFail = true;
   const callsBeforeOutage = calls;
   onRefresh();
-  await new Promise((r) => setTimeout(r, 5));
-  // Fire repeated unrelated onRefresh calls while silent retry backoff is active.
-  for (let i = 0; i < 6; i += 1) {
-    await new Promise((r) => setTimeout(r, 5));
-    onRefresh();
+  await advance(0);
+  // Deliver unrelated events strictly inside backoff, even on a busy runner.
+  for (const [attempt, delay] of retryDelays.entries()) {
+    for (let i = 0; i < 3; i++) {
+      await advance(delay / 4);
+      onRefresh();
+      await advance(0);
+      assert.equal(calls - callsBeforeOutage, attempt + 1, "no read before the retry deadline");
+    }
+    await advance(delay / 4);
   }
-  await new Promise((r) => setTimeout(r, 220));
   const callsDuringOutage = calls - callsBeforeOutage;
 
   assert.ok(
@@ -15241,7 +15251,6 @@ test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated
     3,
     `expected initial + 2 silent retries during active backoff window, got ${callsDuringOutage}`,
   );
-  host.cleanup();
 });
 
 test("mo-ajjo9e R2-3 (updated mo-0zt8p0 R1 #2): non-auth SSE 400/404/422 clear on REST sync while SSE 401/403 persist until SSE open", async () => {
