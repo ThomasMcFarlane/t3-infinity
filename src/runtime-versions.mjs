@@ -687,6 +687,7 @@ export function createRuntimeVersionsStore({
   clearIntervalImpl = globalThis.clearInterval,
   setTimeoutImpl = globalThis.setTimeout,
   clearTimeoutImpl = globalThis.clearTimeout,
+  candidateUrls = [],
 } = {}) {
   let snapshot = null;
   let lastSuccessAt = 0;
@@ -759,20 +760,36 @@ export function createRuntimeVersionsStore({
   async function refresh() {
     if (inFlight) return inFlight.promise;
     if (!fetchImpl) return snapshot;
-    const urls = runtimeUrls(win, origins);
+    const urls = candidateUrls.length ? candidateUrls : runtimeUrls(win, origins);
     if (!urls.length) return snapshot;
 
     lastAttemptAt = nowImpl();
     const request = {};
     inFlight = request;
     request.promise = (async () => {
+      let fallback = null;
       for (const url of urls) {
         const normalized = await fetchCandidate(url, request);
         if (request !== inFlight) return snapshot;
         if (!normalized) continue;
+        fallback ??= normalized;
+        const hasTelemetry = Object.values(normalized.threads).some(entry =>
+          entry?.resources?.cpuPercent != null
+          || entry?.resources?.memoryPercent != null
+        ) || Object.values(normalized.nodes ?? {}).some(entry =>
+          entry?.cpuPercent != null || entry?.memoryPercent != null
+        );
+        if (!hasTelemetry) continue;
         consecutiveFailures = 0;
         lastSuccessAt = nowImpl();
         snapshot = { ...normalized, receivedAtMs: lastSuccessAt };
+        notify();
+        return snapshot;
+      }
+      if (fallback) {
+        consecutiveFailures = 0;
+        lastSuccessAt = nowImpl();
+        snapshot = { ...fallback, receivedAtMs: lastSuccessAt };
         notify();
         return snapshot;
       }
@@ -793,10 +810,6 @@ export function createRuntimeVersionsStore({
     inFlight?.controller?.abort();
     inFlight = null;
     consecutiveFailures = 0;
-    if (snapshot) {
-      snapshot = null;
-      notify();
-    }
     if (listeners.size && !isHidden()) void refresh();
   }
 

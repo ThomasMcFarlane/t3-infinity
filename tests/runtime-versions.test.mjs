@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { createRuntimeVersionsTelemetryAdapter } from "../src/environments-drawer.mjs";
+import { createRuntimeVersionsTelemetryAdapter, createEnvironmentTelemetryStore } from "../src/environments-drawer.mjs";
 
 import {
   RUNTIME_VERSIONS_PATH,
@@ -1498,5 +1498,61 @@ describe("desktop runtime telemetry", () => {
       await store.refresh();
       assert.deepEqual(calls, [a, fallback].map(origin => origin + RUNTIME_VERSIONS_PATH));
     }
+  });
+});
+
+describe("runtime candidate quality and explicit URLs", () => {
+  test("continues after a schema-valid response with no telemetry", async () => {
+    const calls = [];
+    const store = createRuntimeVersionsStore({
+      win: { location: { protocol: "t3code:" } },
+      fetchImpl: async url => {
+        calls.push(url);
+        return url.startsWith("https://partial.example.test")
+          ? Response.json({ threads: {}, nodes: {} })
+          : Response.json({ threads: { abc: { resources: {
+            cpuUsedMillicores: 100, cpuLimitMillicores: 200,
+            memoryUsedBytes: 1, memoryLimitBytes: 2,
+          } } } });
+      },
+      candidateUrls: ["https://partial.example.test/api/runtime-versions", "https://full.example.test/api/runtime-versions"],
+      pollIntervalMs: 0,
+    });
+    await store.refresh();
+    assert.deepEqual(calls, [
+      "https://partial.example.test/api/runtime-versions",
+      "https://full.example.test/api/runtime-versions",
+    ]);
+    assert.equal(store.getThreadEntry("abc").thread.resources.cpuPercent, 50);
+  });
+
+  test("keeps the last snapshot while remote origins are refreshed", async () => {
+    let payload = { threads: { abc: { resources: {
+      cpuUsedMillicores: 100, cpuLimitMillicores: 200,
+      memoryUsedBytes: 1, memoryLimitBytes: 2,
+    } } } };
+    const store = createRuntimeVersionsStore({
+      win: { location: { protocol: "t3code:" } },
+      fetchImpl: async () => Response.json(payload),
+      pollIntervalMs: 0,
+    });
+    store.setRemoteOrigins(["https://primary.example.test"]);
+    await store.refresh();
+    store.setRemoteOrigins(["https://primary.example.test", "https://secondary.example.test"]);
+    assert.equal(store.getThreadEntry("abc").thread.resources.cpuPercent, 50);
+  });
+
+  test("explicit standalone URL is fetched unchanged", async () => {
+    const calls = [];
+    const store = createEnvironmentTelemetryStore({
+      url: "http://127.0.0.1:3773/custom/runtime-versions",
+      fetchImpl: async url => {
+        calls.push(url);
+        return Response.json({ threads: {}, nodes: {} });
+      },
+      pollIntervalMs: 0,
+    });
+    await store.refresh();
+    assert.deepEqual(calls, ["http://127.0.0.1:3773/custom/runtime-versions"]);
   });
 });

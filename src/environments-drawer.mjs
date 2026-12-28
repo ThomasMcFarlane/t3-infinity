@@ -737,8 +737,11 @@ export function createEnvironmentTelemetryStore({ url, timeoutMs, ...options } =
   if (!url && timeoutMs === undefined && !Object.keys(options).length) {
     return createRuntimeVersionsTelemetryAdapter();
   }
-  const store = createRuntimeVersionsStore({ ...options, fetchTimeoutMs: timeoutMs });
-  if (url) store.setRemoteOrigins([url]);
+  const store = createRuntimeVersionsStore({
+    ...options,
+    fetchTimeoutMs: timeoutMs,
+    ...(url ? { candidateUrls: [String(url)] } : {}),
+  });
   return createRuntimeVersionsTelemetryAdapter(store);
 }
 
