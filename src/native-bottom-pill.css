@@ -129,7 +129,7 @@
   background: var(--ast-card);
   border: 1px solid var(--ast-hair);
   box-shadow: var(--ast-shadow-open);
-  overflow: visible;
+  overflow: hidden;
   transition:
     border-radius 0.16s cubic-bezier(0.22, 1, 0.36, 1),
     box-shadow 0.16s ease;
@@ -2449,7 +2449,7 @@
   display: flex;
   justify-content: center;
   background: var(--ast-card);
-  overflow: visible;
+  overflow-x: hidden;
 }
 
 /* The panel can grow independently. Keep the strip within the same
@@ -2466,7 +2466,7 @@
   padding: 4px 8px 4px 5px;
   min-height: 36px;
   overflow-x: clip;
-  overflow-y: visible;
+  overflow-y: hidden;
 }
 
 /* Keep space for the live waveform when several counts share the strip. */
@@ -2823,8 +2823,6 @@
 /* Compact Momento outage control. Keep the warning inside the pill so the
  * sync state never creates a stacked banner above the dock. */
 .t3-native-bottom-pill .t3-np-paused-control {
-  position: relative;
-  z-index: 4;
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -2842,39 +2840,27 @@
   padding: 0;
   border: 0;
   border-radius: 999px;
-  background: var(--ast-amber);
-  color: color-mix(in srgb, var(--ast-amber) 18%, var(--ast-text));
+  background: light-dark(#f59e0b, #facc15);
+  color: #18181b;
   cursor: pointer;
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--ast-amber) 68%, transparent);
-  transition: filter 0.12s ease, transform 0.12s ease;
 }
 
-.t3-native-bottom-pill .t3-np-paused-button:hover:not(:disabled),
-.t3-native-bottom-pill .t3-np-paused-button:focus-visible {
+.t3-native-bottom-pill .t3-np-paused-button:hover:not(:disabled) {
   filter: brightness(1.08);
-  transform: scale(1.04);
 }
 
 .t3-native-bottom-pill .t3-np-paused-button:disabled {
-  cursor: default;
-  opacity: 0.72;
-}
-
-.t3-native-bottom-pill .t3-np-paused-button.is-retrying svg {
-  animation: t3-np-paused-pulse 0.8s ease-in-out infinite alternate;
-}
-
-@keyframes t3-np-paused-pulse {
-  from { opacity: 0.62; }
-  to { opacity: 1; }
+  cursor: progress;
 }
 
 .t3-native-bottom-pill .t3-np-paused-tooltip {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 8px);
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  z-index: 1;
   width: min(238px, calc(100vw - 16px));
-  max-width: calc(100vw - 16px);
+  overflow: visible;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -2889,16 +2875,22 @@
   text-align: left;
   white-space: normal;
   overflow-wrap: anywhere;
-  opacity: 0;
-  pointer-events: none;
-  transform: translate3d(0, 4px, 0);
-  transition: opacity 0.12s ease, transform 0.12s ease;
 }
 
-.t3-native-bottom-pill .t3-np-paused-control:hover .t3-np-paused-tooltip,
-.t3-native-bottom-pill .t3-np-paused-control:focus-within .t3-np-paused-tooltip {
-  opacity: 1;
-  transform: translate3d(0, 0, 0);
+.t3-native-bottom-pill .t3-np-paused-tooltip[hidden] {
+  display: none;
+}
+
+/* Bridge the gap so the pointer can move from the button onto the text. */
+.t3-native-bottom-pill .t3-np-paused-tooltip::after {
+  content: "";
+  position: absolute;
+  inset: 100% 0 auto;
+  height: 10px;
+}
+
+.t3-native-bottom-pill .t3-np-paused-tooltip[data-side="below"]::after {
+  inset: auto 0 100%;
 }
 
 .t3-native-bottom-pill .t3-np-paused-tooltip strong {

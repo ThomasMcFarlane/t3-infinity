@@ -3028,6 +3028,73 @@ function renderApprovalIcon(jsx, key = "ap-ico") {
   }, key);
 }
 
+// Install before the host composer's capture listener. Escape must dismiss
+// the tooltip without stopping an active recording or collapsing the panel.
+const openPausedTooltips = new Set();
+globalThis.window?.addEventListener?.("keydown", (event) => {
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || !openPausedTooltips.size) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  for (const hide of openPausedTooltips) hide();
+}, true);
+
+// The shell clips the strip to its rounded edge. A manual popover uses the
+// browser's top layer and still inherits the pill's theme and font.
+function bindPausedTooltip(button, tip) {
+  if (!button || !tip) return;
+  const doc = button.ownerDocument;
+  const view = doc.defaultView;
+  const margin = 8;
+  const position = () => {
+    const anchor = button.getBoundingClientRect();
+    const { width, height } = tip.getBoundingClientRect();
+    const centre = anchor.left + (anchor.width - width) / 2;
+    const left = Math.max(margin, Math.min(centre, doc.documentElement.clientWidth - width - margin));
+    const above = anchor.top - height - margin;
+    const below = Math.min(anchor.bottom + margin, view.innerHeight - height - margin);
+    tip.style.left = `${left}px`;
+    tip.style.top = `${above >= margin ? above : Math.max(margin, below)}px`;
+    tip.dataset.side = above >= margin ? "above" : "below";
+  };
+  const observer = new view.ResizeObserver(position);
+  const hide = () => {
+    observer.disconnect();
+    openPausedTooltips.delete(hide);
+    view.removeEventListener("scroll", position, true);
+    view.removeEventListener("resize", position);
+    tip.hidePopover?.();
+    tip.hidden = true;
+  };
+  const show = () => {
+    if (!tip.hidden) return;
+    tip.hidden = false;
+    tip.showPopover?.();
+    position();
+    observer.observe(tip);
+    observer.observe(button.closest(".ast-tabs"));
+    openPausedTooltips.add(hide);
+    view.addEventListener("scroll", position, true);
+    view.addEventListener("resize", position);
+  };
+  const leave = (event) => {
+    if (button.contains(event.relatedTarget) || tip.contains(event.relatedTarget)) return;
+    if (!button.matches(":hover, :focus") && !tip.matches(":hover")) hide();
+  };
+  button.addEventListener("mouseenter", show);
+  button.addEventListener("focus", show);
+  button.addEventListener("mouseleave", leave);
+  button.addEventListener("blur", leave);
+  tip.addEventListener("mouseleave", leave);
+  return () => {
+    hide();
+    button.removeEventListener("mouseenter", show);
+    button.removeEventListener("focus", show);
+    button.removeEventListener("mouseleave", leave);
+    button.removeEventListener("blur", leave);
+    tip.removeEventListener("mouseleave", leave);
+  };
+}
+
 function renderPausedIcon(jsx, key = "paused-ico") {
   return jsx("svg", {
     width: "13",
@@ -7218,6 +7285,13 @@ export function NativeBottomPill({
     };
   }, [resetOutageGraceState]);
 
+  const pausedButtonRef = useRef(null);
+  const pausedTooltipRef = useRef(null);
+  const syncPaused = Boolean(effectiveLoadError);
+  useLayoutEffectHook(() => {
+    if (syncPaused) return bindPausedTooltip(pausedButtonRef.current, pausedTooltipRef.current);
+  }, [syncPaused]);
+
   // Keep the last panel mounted during its exit transition.
   const shellRef = useRef(null);
   const prevExpandedRef = useRef(null);
@@ -11183,36 +11257,26 @@ export function NativeBottomPill({
   const pausedReason = typeof effectiveLoadError === "string" && effectiveLoadError.trim()
     ? effectiveLoadError.trim()
     : "Momento sync is unavailable.";
-  const pausedControl = effectiveLoadError
+  const tooltipId = `t3-np-paused-tooltip-${widgetId}`;
+  const pausedControl = syncPaused
     ? jsx("div", {
       className: "t3-np-paused-control",
       role: "status",
       "data-t3-pill-load-error": "true",
-      children: [
-        jsx("button", {
-          type: "button",
-          className: `t3-np-paused-button${retrying ? " is-retrying" : ""}`,
-          "data-t3-pill-load-error": "true",
-          "data-t3-pill-paused": "true",
-          "data-t3-pill-retry": "true",
-          disabled: retrying,
-          "aria-label": retrying ? "Retrying Momento sync" : "Retry Momento sync",
-          "aria-describedby": `t3-np-paused-tooltip-${widgetId}`,
-          onClick: handleRetryLoad,
-          children: renderPausedIcon(jsx, "paused"),
-        }, "button"),
-        jsx("div", {
-          id: `t3-np-paused-tooltip-${widgetId}`,
-          className: "t3-np-paused-tooltip",
-          role: "tooltip",
-          "data-t3-pill-paused-tooltip": "true",
-          children: [
-            jsx("strong", { className: "t3-np-load-error-text", title: pausedReason, children: "Momento sync paused" }, "headline"),
-            jsx("span", { className: "t3-np-paused-action", children: retrying ? "Retrying…" : "Click to retry" }, "action"),
-            jsx("span", { className: "t3-np-paused-reason", children: `Reason: ${pausedReason}` }, "reason"),
-          ],
-        }, "tooltip"),
-      ],
+      children: jsx("button", {
+        ref: pausedButtonRef,
+        type: "button",
+        className: "t3-np-paused-button",
+        "aria-busy": retrying,
+        "data-t3-pill-load-error": "true",
+        "data-t3-pill-paused": "true",
+        "data-t3-pill-retry": "true",
+        disabled: retrying,
+        "aria-label": retrying ? "Retrying Momento sync" : "Retry Momento sync",
+        "aria-describedby": tooltipId,
+        onClick: handleRetryLoad,
+        children: renderPausedIcon(jsx, "paused"),
+      }, "button"),
     }, "paused-control")
     : null;
 
@@ -13527,6 +13591,20 @@ export function NativeBottomPill({
           }, "tabs-wrap"),
         ],
       }, "ast-shell"),
+      ...(syncPaused ? [jsx("div", {
+        ref: pausedTooltipRef,
+        id: tooltipId,
+        className: "t3-np-paused-tooltip",
+        role: "tooltip",
+        popover: "manual",
+        hidden: true,
+        "data-t3-pill-paused-tooltip": "true",
+        children: [
+          jsx("strong", { className: "t3-np-load-error-text", children: "Momento sync paused" }, "headline"),
+          jsx("span", { className: "t3-np-paused-action", children: retrying ? "Retrying…" : "Click to retry" }, "action"),
+          jsx("span", { className: "t3-np-paused-reason", children: `Reason: ${pausedReason}` }, "reason"),
+        ],
+      }, "tooltip")] : []),
       ...(lightbox
         ? [jsx("dialog", {
           ref: lightboxDialogRef,
