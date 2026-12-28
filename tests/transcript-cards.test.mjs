@@ -352,7 +352,9 @@ test("startTranscriptJumpObserver waits for async card mount, scrolls, highlight
     status: "Open",
   });
   root.appendChild(card);
-  observerCb();
+  observerCb([{ type: "childList", addedNodes: [{ nodeType: 3 }] }]);
+  assert.equal(foundEl, null, "ordinary text must not run a card lookup");
+  observerCb([{ type: "childList", addedNodes: [card] }]);
 
   assert.equal(foundEl, card);
   assert.equal(disconnected, true);
@@ -4294,4 +4296,80 @@ test("R15: quoted JSON inside question string never overrides outer request ID o
   assert.equal(c1.getAttribute("data-t3-card-id"), "moq-plans02");
   assert.ok(c2);
   assert.equal(c2.getAttribute("data-t3-card-id") || null, null);
+});
+
+test("mo-t4owa4: stream prose is inert and one frame processes all changed tool rows", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("section");
+  const frames = new Map();
+  let id = 0;
+  doc.defaultView = {
+    requestAnimationFrame(cb) { frames.set(++id, cb); return id; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+  };
+  let deliver;
+  let disconnected = false;
+  class Observer {
+    constructor(cb) { deliver = cb; }
+    observe() {}
+    disconnect() { disconnected = true; }
+  }
+  const rows = ["stable", "one", "two"].map(key => {
+    const row = root.appendChild(doc.createElement("article"));
+    row.setAttribute("data-timeline-row-id", key);
+    return row.appendChild(doc.createElement("pre"));
+  });
+  const prose = root.appendChild(doc.createElement("p"));
+  let reads = 0;
+  Object.defineProperty(rows[0], "__reactFiber$stable", {
+    enumerable: true, get() { reads++; return { memoizedProps: {} }; },
+  });
+  const stop = startTranscriptCardObserver({ root, doc, MutationObserverImpl: Observer });
+  assert.ok(reads > 0);
+  reads = 0;
+  const text = parentNode => ({ type: "characterData", target: { parentNode } });
+  deliver([text(prose), { type: "childList", target: prose, addedNodes: [{ nodeType: 3 }], removedNodes: [] }]);
+  assert.equal(frames.size, 0);
+  for (const pre of rows.slice(1)) {
+    const key = pre.parentNode.getAttribute("data-timeline-row-id");
+    pre.textContent = JSON.stringify({ question_id: "moq-" + key, title: "Choose " + key });
+    deliver([text(pre)]);
+    deliver([{ type: "attributes", target: pre, attributeName: "data-tool-name" }]);
+  }
+  assert.equal(id, 1);
+  const flush = frames.get(1);
+  frames.clear();
+  flush();
+  assert.equal(reads, 0, "unchanged row Fiber must not be traversed");
+  const cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.deepEqual(cards.map(card => card.getAttribute("data-t3-card-id")), ["moq-one", "moq-two"]);
+  deliver([text(cards[0]), { type: "childList", target: rows[1].parentNode,
+    addedNodes: [cards[0].closest("[data-t3-card-host]")], removedNodes: [] }]);
+  assert.equal(frames.size, 0, "own writes do not trigger another frame");
+  deliver([text(rows[0])]);
+  const late = frames.get(2);
+  stop();
+  assert.equal(disconnected, true);
+  assert.equal(frames.size, 0);
+  late();
+  notifyTranscriptCardsLiveStateChanged();
+  assert.equal(reads, 0);
+});
+
+test("mo-t4owa4: a pane live-state change stays local and a global resolution still reaches both panes", () => {
+  const doc = makeFakeDoc();
+  const reads = [];
+  const stops = ["env:a", "env:b"].map(chatKey => startTranscriptCardObserver({
+    root: doc.createElement("section"), doc, chatKey, MutationObserverImpl: null,
+    getLiveState() { reads.push(chatKey); return null; },
+  }));
+  try {
+    reads.length = 0;
+    notifyTranscriptCardsLiveStateChanged("env:a");
+    assert.deepEqual(reads, ["env:a"]);
+    notifyTranscriptCardsLiveStateChanged();
+    assert.deepEqual(reads, ["env:a", "env:a", "env:b"]);
+  } finally {
+    stops.forEach(stop => stop());
+  }
 });
