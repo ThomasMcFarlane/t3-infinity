@@ -197,29 +197,41 @@ function normaliseAttentionMembers(rawMembers) {
 // v1 persisted grouped items predate the `members` array. Recreate the
 // individual entries from their stable ID map so a targeted response can
 // remove one sibling at a time after hydration.
-function reconstructLegacyAttentionMembers(item, itemSourceThreadKeys, state) {
+function reconstructLegacyAttentionMembers(item, itemSourceThreadKeys, state, primary) {
   if (Array.isArray(item?.members) && item.members.length > 0) return normaliseAttentionMembers(item.members);
   if (!itemSourceThreadKeys || typeof itemSourceThreadKeys !== "object" || Array.isArray(itemSourceThreadKeys)) return null;
   const itemIds = Object.keys(itemSourceThreadKeys);
   if (itemIds.length < 2) return null;
   const totalCount = normaliseAttentionCount(item.count, state);
-  const itemKind = item.itemKind ?? (item.approvalId ? "approval" : item.questionId ? "question" : null);
-  const memberState = state === "both" ? null : state;
   const expiresAt = normaliseAttentionExpiresAt(item.expiresAt ?? item.expires_at ?? item.expiry);
-  let remainingCount = Math.max(totalCount, itemIds.length);
-  const members = itemIds.map((itemId, index) => {
-    const count = index === 0 ? remainingCount - (itemIds.length - 1) : 1;
-    remainingCount -= count;
+  // The map is sorted by ID. Only the saved primary owns the label and kind.
+  const primaryId = itemIds.includes(primary.itemId) ? primary.itemId : null;
+  const primaryKind = primary.itemKind ?? (primary.questionId ? "question" : null);
+  const countId = primaryId ?? itemIds[0];
+  const members = itemIds.map((itemId) => {
+    const isPrimary = itemId === primaryId;
+    let itemKind = primaryKind;
+    let memberState = state;
+    if (state === "both") {
+      // A mixed pair has one of each kind. Without primary metadata retain
+      // the legacy input-first fallback, but never transfer the saved label.
+      if (!primaryId || !primaryKind) {
+        itemKind = itemId === itemIds[0] ? "question" : "approval";
+      } else if (!isPrimary) {
+        itemKind = primaryKind === "approval" ? "question" : "approval";
+      }
+      memberState = itemKind === "approval" ? "needs_approval" : "needs_input";
+    }
     const meta = itemKind === "approval"
       ? { approvalId: itemId, questionId: itemId, itemId, itemKind }
       : itemKind === "question"
         ? { questionId: itemId, itemId, itemKind }
         : { itemId };
     return {
-      state: memberState ?? (index === 0 ? "needs_input" : "needs_approval"),
+      state: memberState,
       expiresAt,
-      count,
-      ...(index === 0 && item.label ? { label: item.label } : {}),
+      count: itemId === countId ? Math.max(1, totalCount - itemIds.length + 1) : 1,
+      ...(isPrimary && item.label ? { label: item.label } : {}),
       ...meta,
       sourceThreadKey: normaliseSourceThreadKeyValue(itemSourceThreadKeys[itemId]),
     };
@@ -888,7 +900,7 @@ export function createWidgetAttentionStore({
       const storedState = normalizeStoredAttentionState(item.state);
       const resolvedSourceFallback = target.sourceThreadKey ?? persistedSourceThreadKey ?? null;
       const storedMembers = normaliseAttentionMembers(item.members)
-        ?? reconstructLegacyAttentionMembers(item, persistedItemSourceThreadKeys, storedState);
+        ?? reconstructLegacyAttentionMembers(item, persistedItemSourceThreadKeys, storedState, itemMeta);
       const rawEntry = Object.freeze({
         sourceId,
         chatKey: target.chatKey,
