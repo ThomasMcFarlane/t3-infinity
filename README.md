@@ -213,9 +213,10 @@ two ports by default.
 
 - `FRONTEND_PORT` (5173) serves signed assets, `/t3-infinity-config.json`,
   `/t3-infinity-version.json` and the `/@t3code/desktop-frontend` SSE watch.
-  Each GET requires a T3 Desktop challenge. The optional diagnostics endpoint
-  accepts authenticated submissions and their CORS preflight on this port.
-- `METRICS_PORT` (9464) serves `/healthz`, `/readyz` and Prometheus `/metrics`.
+  Each GET requires a T3 Desktop challenge.
+- `METRICS_PORT` (9464) serves `/healthz`, `/readyz`, Prometheus `/metrics`,
+  and the optional authenticated diagnostics endpoint (including its CORS
+  preflight).
 
 Use the same signing key on all replicas. Desktop checks each signed asset
 against the instance ID from its watch. The server hashes the public key for
