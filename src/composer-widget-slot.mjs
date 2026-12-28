@@ -41,6 +41,7 @@ import {
   isMomentoBottomPillWidget,
   publishHostQuestionSync,
 } from "./momento-api-client.mjs";
+import { registerInboxWidgetOrigin } from "./t3-transcript-rail.mjs";
 import {
   NativeBottomPill,
 } from "./native-bottom-pill.mjs";
@@ -5012,6 +5013,11 @@ export function ComposerWidgetSlot({
   const slotWidgets = mergeDefaultAndPinnedWidgets(defaultWidgets, pinnedWidgets, baseContext);
   const nativeBottomPillWidget = slotWidgets.find((widget) => isMomentoBottomPillWidget(widget)) ?? null;
   const hasNativeBottomPill = Boolean(nativeBottomPillWidget);
+  const inboxOrigin = scope === "inbox" ? extractMomentoOriginFromWidget(nativeBottomPillWidget) : null;
+  useEffect(() => {
+    if (inboxOrigin) return registerInboxWidgetOrigin(inboxOrigin);
+  }, [inboxOrigin]);
+
   const visibleWidgets = slotWidgets.filter((widget) => {
     if (widget.kind === "html") return true;
     const visKey = `${chatKey ?? ""}\0${widget.widgetId}`;
