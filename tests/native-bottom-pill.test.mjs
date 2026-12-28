@@ -1186,6 +1186,9 @@ test("mo-lsmwj9 R1 fixes: host approvals invoke real responder with single-objec
           text: async () => JSON.stringify({ items: exactMatchRows.filter((r) => !k || r.thread_key === k) }),
         };
       }
+      if (parsed.pathname === "/api/v1/projects") {
+        return Response.json([{ key: "ThomasMcFarlane/t3-infinity" }]);
+      }
       if (parsed.pathname.endsWith("/api/v1/issues")) {
         const rawStatus = parsed.searchParams.get("status") ?? "";
         const statuses = rawStatus.split(",").filter(Boolean);
@@ -1553,20 +1556,32 @@ test("mo-sempen: the rounded strip clips its contents and the fixed tooltip leav
   assert.match(css, /\.t3-np-paused-control\s*\{[^}]*flex: none;[^}]*width: 28px;[^}]*height: 28px;/);
 });
 
-test("mo-sempen: pause bars contrast with both theme fills by at least 4.5:1", () => {
+test("mo-z8aefy: paused circle uses the approval tint and solid, high-contrast bars and border", () => {
   const css = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
   const rule = css.match(/\.t3-np-paused-button\s*\{([^}]+)\}/)[1];
-  const [, light, dark] = rule.match(/background: light-dark\((#\w+), (#\w+)\)/);
-  const [, bars] = rule.match(/color: (#\w+);/);
-  const luminance = (hex) => {
-    const [r, g, b] = hex.slice(1).match(/../g).map((pair) => {
-      const c = parseInt(pair, 16) / 255;
+  assert.match(rule, /border: 1px solid currentColor;/);
+  assert.match(rule, /border-radius: 999px;/);
+  assert.match(rule, /background: color-mix\(in srgb, var\(--ast-amber\) 14%, transparent\);/);
+  assert.match(css, /\.t3-np-paused-button:hover:not\(:disabled\),\s*\.t3-native-bottom-pill \.t3-np-paused-button:focus-visible\s*\{\s*background: color-mix\(in srgb, var\(--ast-amber\) 18%, transparent\);/);
+  assert.match(css, /\.t3-np-paused-button:focus-visible,[^{]*\{\s*outline: 2px solid var\(--ast-blue\);/);
+  const [, light, dark] = rule.match(/color: light-dark\((#[\da-f]{6}), (#[\da-f]{6})\);/);
+  const rgb = (hex) => hex.slice(1).match(/../g).map((pair) => parseInt(pair, 16));
+  const luminance = (channels) => {
+    const [r, g, b] = channels.map((channel) => {
+      const c = channel / 255;
       return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
     });
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
   };
-  for (const fill of [light, dark]) {
-    assert.ok((luminance(fill) + 0.05) / (luminance(bars) + 0.05) >= 4.5, fill);
+  // Composite the normal and interactive tints over the pill's fallback card colours.
+  for (const [bars, amber, card] of [[light, "#d97706", "#ffffff"], [dark, "#d4b04a", "#18181b"]]) {
+    const base = rgb(card);
+    for (const alpha of [0.14, 0.18]) {
+      const fill = rgb(amber).map((c, i) => c * alpha + base[i] * (1 - alpha));
+      const a = luminance(rgb(bars));
+      const b = luminance(fill);
+      assert.ok((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 4.5, `${bars} on ${card} at ${alpha}`);
+    }
   }
 });
 
@@ -7639,15 +7654,7 @@ test("mo-tda0su: expanded native bottom pill opens out of document flow as an up
   assert.match(pillCss, /@media\s*\(max-width:\s*400px\)\s*\{[\s\S]*?--t3-np-pad-top:\s*4px;[\s\S]*?--t3-np-pad-x:\s*4px;[\s\S]*?--t3-np-pad-bottom:\s*6px;/);
 });
 
-test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input, own, waiting) for 1 item and 2+ items, Back-to-list, and tab-switch reset", () => {
-  const fakeClient = {
-    async listQuestions() { return []; },
-    async listIssues() { return []; },
-    startLiveUpdates() { return () => {}; },
-    async answerQuestion() { return { ok: true }; },
-    async dismissQuestion() { return { ok: true }; },
-  };
-
+test("mo-ug8ly5 / mo-z8aefy: all tabs open lists first with one or multiple items and precede paused sync, voice and chevron", async () => {
   const makeQuestion = (id, title) => ({
     id,
     title,
@@ -7691,8 +7698,14 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
     lease: status === "blocked_on_owner" ? { principal: "worker-hq0", lease_id: `l-${id}` } : undefined,
   });
 
-  const runScenario = ({ label, questions, hostApprovals, issues, expectedApprovalCount, expectedQuestionCount }) => {
+  const runScenario = async ({ label, questions, hostApprovals, issues, expectedApprovalCount, expectedQuestionCount }) => {
     const host = makeStatefulReact();
+    let live;
+    const client = {
+      async listQuestions() { return questions; },
+      async listIssues() { return issues; },
+      startLiveUpdates(opts) { live = opts; return () => {}; },
+    };
     const hostApprovalsStore = createHostApprovalsStore();
     if (hostApprovals.length > 0) {
       hostApprovalsStore.publishThreadApprovals(
@@ -7709,22 +7722,32 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
         React: host.React,
         jsx,
         momentoOrigin: "https://momento.example.test",
-        apiClient: fakeClient,
+        apiClient: client,
+        voiceDockActive: true,
         hostApprovalsStore,
         openThread: (target) => opened.push(target),
         widgetId: `native-pill-list-first-${label}`,
-        context: { chatKey: "hq0:t-lf", threadId: "t-lf", environmentId: "hq0", projectKey: "ThomasMcFarlane/t3-infinity", scope: "thread" },
+        context: { chatKey: "hq0:t-lf", threadId: "t-lf", environmentId: "hq0", projectKey: "ThomasMcFarlane/t3-infinity", scope: "thread", currentActivity: "Working..." },
         initialExpanded: false,
-        initialQuestions: questions,
-        initialIssues: issues,
-        disableLiveUpdates: true,
       });
       host.flush();
       return out;
     };
 
+    render();
+    await new Promise(setImmediate);
+    // A stream-only error pauses sync without revoking task access.
+    live.onError(Object.assign(new Error("SSE HTTP 400"), { status: 400 }));
     let tree = render();
     assert.equal(tree.props["data-expanded"], "false", `${label}: starts collapsed`);
+    const bar = findOne(tree, (n) => n.props?.["data-t3-pill-bar"]);
+    const order = bar.props.children.map((child) =>
+      findOne(child, (n) => n.props?.["data-t3-pill-tab"])?.props["data-t3-pill-tab"] ?? child.props.className);
+    assert.deepEqual(order, [
+      "own", "ast-div", "waiting", "input", "approval",
+      "t3-np-paused-control", "t3-composer-voice-dock t3-np-voice-dock", "ast-chev",
+    ], label);
+    assert.equal(collectText(findOne(bar, (n) => n.props?.className === "lbl")), "Working...");
 
     // Exercise each counter from a fresh collapse before testing detail navigation.
     for (const [tab, list] of [["approval", "approvals"], ["input", "questions"], ["own", "tasks"], ["waiting", "tasks"]]) {
@@ -7734,13 +7757,23 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
       };
       clickTab();
       assert.ok(findOne(tree, (n) => n.props?.[`data-t3-pill-${list}-list`]), `${label}: ${tab} opens its list`);
-      assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"]
-        || n.props?.["data-t3-pill-question-detail"] || n.props?.["data-t3-pill-task-detail"]), null,
-        `${label}: ${tab} never opens a detail when selected`);
+      const row = { approval: "approval", input: "question", own: "task", waiting: "task" }[tab];
+      const count = { approval: expectedApprovalCount, input: expectedQuestionCount,
+        own: issues.filter((item) => item.status === "in_progress").length,
+        waiting: issues.filter((item) => item.status === "blocked_on_owner").length }[tab];
+      assert.equal(findNodes(tree, (n) => Boolean(n.props?.[`data-t3-pill-${row}-row`])).length, count, label);
       assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]), null, "no detail was selected");
+      for (const detail of ["approval", "question", "task"]) {
+        assert.equal(findOne(tree, (n) => n.props?.[`data-t3-pill-${detail}-detail`]), null,
+          `${label}: ${tab} never auto-selects a ${detail}`);
+      }
       clickTab();
       assert.equal(tree.props["data-expanded"], "false");
     }
+
+    live.onOpen();
+    tree = render();
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-paused"]), null);
 
     // 1. Click Approvals tab -> ALWAYS renders list view first, NEVER detail
     findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "approval").props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -7885,7 +7918,7 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
   };
 
   // Scenario A: 1 item per tab (host approval)
-  runScenario({
+  await runScenario({
     label: "1-item-host",
     questions: [makeQuestion("q-single-1", "Single question")],
     hostApprovals: [makeHostApproval("req-single-1", "npm test")],
@@ -7898,7 +7931,7 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
   });
 
   // Scenario B: 1 item per tab (Momento approval)
-  runScenario({
+  await runScenario({
     label: "1-item-momento",
     questions: [
       makeQuestion("q-single-m1", "Single question M"),
@@ -7914,7 +7947,7 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
   });
 
   // Scenario C: 2+ items per tab (mixed host + Momento approvals)
-  runScenario({
+  await runScenario({
     label: "multi-item-mixed",
     questions: [
       makeQuestion("q-multi-1", "Question 1"),
@@ -15955,7 +15988,7 @@ test("mo-ajjo9e R3-3: loadPinnedFeedData propagates inbox 403/503 and project lo
       },
     });
     await assert.rejects(
-      () => projectClient.loadPinnedFeedData({ scope: "project", projectName: "alpha" }),
+      () => projectClient.loadPinnedFeedData({ scope: "project", projectName: "org/alpha" }),
       (err) => err?.status === status,
       `project lookup loadPinnedFeedData must propagate HTTP ${status}`,
     );
@@ -18530,22 +18563,22 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
         const parsed = new URL(url);
         if (parsed.pathname === "/api/v1/projects") {
           return new Response(JSON.stringify({
-            items: [{ key: "Org/proj-a", name: "Alpha" }, { key: "Org/proj-b", name: "Beta" }],
+            items: [{ key: "org/proj-a", name: "Alpha" }, { key: "org/proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
         if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
           return new Response("Not Found", { status: 404 });
         }
-        if (parsed.pathname === "/api/v1/projects/Org/proj-a/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/org/proj-a/orchestrator-status") {
           return new Response(JSON.stringify({ error: "Service unavailable" }), {
             status: 503,
             headers: { "content-type": "application/json" },
           });
         }
-        if (parsed.pathname === "/api/v1/projects/Org/proj-b/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/org/proj-b/orchestrator-status") {
           return new Response(JSON.stringify({
-            project: "Org/proj-b",
-            issues: [{ id: "mo-beta1", title: "Beta task", status: "in_progress", project: "Org/proj-b" }],
+            project: "org/proj-b",
+            issues: [{ id: "mo-beta1", title: "Beta task", status: "in_progress", project: "org/proj-b" }],
             workers: [{ issue_id: "mo-beta1", status: "running", thread_key: "hq0:t-beta1" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
@@ -18574,19 +18607,19 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
         const parsed = new URL(url);
         if (parsed.pathname === "/api/v1/projects") {
           return new Response(JSON.stringify({
-            items: [{ key: "Org/proj-a", name: "Alpha" }, { key: "Org/proj-b", name: "Beta" }],
+            items: [{ key: "org/proj-a", name: "Alpha" }, { key: "org/proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
         if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
           return new Response("Not Found", { status: 404 });
         }
-        if (parsed.pathname === "/api/v1/projects/Org/proj-a/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/org/proj-a/orchestrator-status") {
           return new Response(JSON.stringify({ error: "Service unavailable" }), {
             status: 503,
             headers: { "content-type": "application/json" },
           });
         }
-        if (parsed.pathname === "/api/v1/projects/Org/proj-b/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/org/proj-b/orchestrator-status") {
           return new Response(JSON.stringify({ error: `HTTP ${authStatus}` }), {
             status: authStatus,
             headers: { "content-type": "application/json" },
@@ -18617,7 +18650,7 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
         const parsed = new URL(url);
         if (parsed.pathname === "/api/v1/projects") {
           return new Response(JSON.stringify({
-            items: [{ key: "Org/proj-a", name: "Alpha" }, { key: "Org/proj-b", name: "Beta" }],
+            items: [{ key: "org/proj-a", name: "Alpha" }, { key: "org/proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
         return new Response(JSON.stringify({ error: "Service unavailable" }), {
@@ -19060,23 +19093,23 @@ test("mo-ajjo9e R5-2: slow 12s sibling requests do not delay 503 grace ceiling o
           const parsed = new URL(url);
           if (parsed.pathname === "/api/v1/projects") {
             return new Response(JSON.stringify({
-              items: [{ key: "Org/proj-a", name: "Alpha" }, { key: "Org/proj-b", name: "Beta" }],
+              items: [{ key: "org/proj-a", name: "Alpha" }, { key: "org/proj-b", name: "Beta" }],
             }), { status: 200, headers: { "content-type": "application/json" } });
           }
           if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
             return new Response("Not Found", { status: 404 });
           }
-          if (parsed.pathname === "/api/v1/projects/Org/proj-a/orchestrator-status") {
+          if (parsed.pathname === "/api/v1/projects/org/proj-a/orchestrator-status") {
             return new Response(JSON.stringify({ error: `HTTP ${authStatus}` }), {
               status: authStatus,
               headers: { "content-type": "application/json" },
             });
           }
-          if (parsed.pathname === "/api/v1/projects/Org/proj-b/orchestrator-status") {
+          if (parsed.pathname === "/api/v1/projects/org/proj-b/orchestrator-status") {
             return new Promise((resolve) => {
               setTimeout(() => {
                 resolve(new Response(JSON.stringify({
-                  project: "Org/proj-b",
+                  project: "org/proj-b",
                   issues: [],
                   workers: [],
                 }), { status: 200, headers: { "content-type": "application/json" } }));
@@ -20511,6 +20544,8 @@ for (const scope of ["inbox", "project"]) {
       fetchImpl: async (url) => {
         const path = new URL(url).pathname;
         if (path.endsWith("/events/stream")) return new Promise(() => {});
+        if (path.endsWith("/projects")) return Response.json([{ key: "org/Alpha" }]);
+        if (path.endsWith("/batch")) return Response.json({ items: { "org/Alpha": { issues: [] } } });
         if (path.endsWith(scope === "inbox" ? "/questions" : "/orchestrator-status")) {
           if (++attempts === 1) return new Response(null, { status: 503 });
           if (attempts === 2) return new Promise((resolve) => { finishStalled = resolve; });
@@ -20525,7 +20560,7 @@ for (const scope of ["inbox", "project"]) {
         host.reset();
         const tree = NativeBottomPill({
           React: host.React, jsx, momentoOrigin: origin, apiClient: client,
-          hostApprovalsStore: null, context: { scope, projectKey: scope === "project" ? "Org/Alpha" : null },
+          hostApprovalsStore: null, context: { scope, projectKey: scope === "project" ? "org/Alpha" : null },
         });
         if (mounting) host.flush();
         return findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
@@ -20785,4 +20820,133 @@ test("Working opens the Inbox list first for a delegated child alone, a turn alo
     assert.deepEqual(targets, [{ environmentId: "hq0", threadId: delegates.length ? "child" : "parent" }]);
     host.cleanup();
   }
+});
+
+test("mo-okc1oe: a poll coalesces slow status reads and a cancelled refresh never pauses healthy questions", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+  const origin = "https://momento.example.test";
+  const calls = [];
+  const client = createMomentoApiClient({
+    origin,
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async (url, { signal }) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/events/stream")) return new Promise(() => {});
+      if (path.endsWith("/projects")) return Response.json([{ key: "org/repo" }]);
+      if (path.endsWith("/orchestrator-status")) {
+        if (!calls.length) return new Promise((resolve, reject) => calls.push({ signal, resolve, reject }));
+        calls.push({ signal });
+        return Response.json({ issues: [] });
+      }
+      return Response.json({ items: [] });
+    },
+  });
+  const host = makeStatefulReact();
+  t.after(() => host.cleanup());
+  const warning = (mount = false) => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React, jsx, apiClient: client, momentoOrigin: origin, hostApprovalsStore: null,
+      context: { scope: "project", projectKey: "org/repo" },
+    });
+    if (mount) host.flush();
+    return findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
+  };
+  const advance = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+    assert.equal(warning(), null);
+  };
+  assert.equal(warning(true), null);
+  await advance(0);
+  await advance(DEFAULT_POLL_INTERVAL_MS);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].signal.aborted, false, "the default poll must not reset an active read");
+  calls[0].reject(new DOMException("Cancelled by the browser", "AbortError"));
+  await advance(0);
+  await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+  await advance(DEFAULT_POLL_INTERVAL_MS);
+  assert.ok(calls.length >= 2, "polling resumes after cancellation");
+});
+
+test("mo-okc1oe: a cancelled sibling does not mask a genuine question failure or start its own outage", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+  for (const status of [null, 403]) {
+    const host = makeStatefulReact();
+    const client = {
+      async listQuestions() {
+        if (status) throw Object.assign(new Error("Access denied"), { status });
+        return [];
+      },
+      async loadPinnedFeedData({ onEarlyError }) {
+        onEarlyError(Object.assign(new Error("Retry"), { status: 503 }));
+        throw new DOMException("Cancelled", "AbortError");
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const warning = (mount = false) => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React, jsx, apiClient: client, momentoOrigin: "https://momento.example.test",
+        hostApprovalsStore: null, context: { scope: "inbox", projectName: "No project" },
+      });
+      if (mount) host.flush();
+      return Boolean(findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true"));
+    };
+    warning(true);
+    await new Promise(setImmediate);
+    assert.equal(warning(), status === 403);
+    t.mock.timers.tick(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+    assert.equal(warning(), status === 403);
+    host.cleanup();
+  }
+});
+
+test("mo-okc1oe: an opaque status failure cannot arm a global deadline while the Inbox fan-out is pending", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+  const origin = "https://momento.example.test";
+  const pending = [];
+  const client = createMomentoApiClient({
+    origin,
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async (url, { signal }) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/events/stream")) return new Promise(() => {});
+      if (path.endsWith("/projects")) {
+        return Response.json(["No-project", "phoenix-court-group", "org/a", "org/b", "org/c", "org/d"].map((key) => ({ key })));
+      }
+      if (path.endsWith("/org/a/orchestrator-status")) throw new TypeError("Failed to fetch");
+      if (path.endsWith("/batch")) return new Response(null, { status: 404 });
+      if (path.endsWith("/orchestrator-status")) {
+        return new Promise((resolve) => pending.push({ signal, resolve, path }));
+      }
+      return Response.json({ items: [] });
+    },
+  });
+  const host = makeStatefulReact();
+  t.after(() => host.cleanup());
+  const render = () => {
+    host.reset();
+    return NativeBottomPill({
+      React: host.React, jsx, apiClient: client, momentoOrigin: origin, hostApprovalsStore: null,
+      context: { scope: "inbox", projectKey: "No-project" },
+    });
+  };
+  render();
+  host.flush();
+  const advance = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+    assert.equal(findOne(render(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+  };
+  await advance(0);
+  await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+  await advance(DEFAULT_POLL_INTERVAL_MS - REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+  assert.deepEqual(pending.map(({ path }) => path).sort(), ["b", "c", "d"].map((k) => `/api/v1/projects/org/${k}/orchestrator-status`));
+  for (const { signal, resolve } of pending) {
+    assert.equal(signal.aborted, false, "the next poll must not supersede a healthy sibling");
+    resolve(Response.json({ issues: [] }));
+  }
+  await advance(0);
+  await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
 });
