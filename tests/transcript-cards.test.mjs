@@ -432,6 +432,29 @@ test("mo-b872l4 R2: child lineage keeps the child label when the parent shell is
   assert.equal(metadata.links[1].href, "t3-thread://v2/west/child-1");
 });
 
+test("mo-b872l4 R3: root-only and missing intermediate lineage distinguish the child on both cards", () => {
+  for (const parentThreadId of [null, "uncatalogued-worker"]) {
+    const catalogue = {
+      threadLookup: buildThreadLookup([
+        { id: "child-1", environmentId: "west", lineage: {
+          parentThreadId, rootThreadId: "orch-1", relationshipToParent: "subagent",
+        } },
+      ]),
+    };
+    for (const source of [
+      { kind: "question", environmentId: "west", thread_id: "child-1" },
+      { source: { environmentId: "west", threadId: "child-1" }, fields: { question_id: "moq-answered" } },
+      { environmentId: "west", thread_id: "child-1", parent_thread_id: "child-1" },
+    ]) {
+      const metadata = normaliseQuestionBlockMetadata(source, catalogue);
+      assert.deepEqual(metadata.links.filter(link => link.kind === "thread").map(link => [link.label, link.href]), [
+        ["Orchestrator", "t3-thread://v2/west/orch-1"],
+        ["Subthread", "t3-thread://v2/west/child-1"],
+      ]);
+    }
+  }
+});
+
 test("mo-b872l4 R1: partial answer fields provide the shared question ID", () => {
   const metadata = normaliseQuestionBlockMetadata({
     id: "moq-partial",

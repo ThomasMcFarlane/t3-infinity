@@ -70,6 +70,16 @@ function parentTargetsFromShell(shell, childEnvironmentId) {
       out.push(bareThread ? { threadId: trimmed, environmentId } : { threadKey: trimmed, environmentId });
     }
   };
+  // An intermediate parent may not be in the catalogue. Use the declared
+  // root before attempting to walk the chain of direct parents.
+  const lineages = [shell?.lineage, shell?.source?.lineage,
+    shell?.metadata?.lineage, shell?.source?.metadata?.lineage];
+  for (const value of [...lineages, shell, shell?.source]) {
+    const rootId = value?.rootThreadId ?? value?.root_thread_id;
+    const parentId = value?.parentThreadId ?? value?.parent_thread_id;
+    add(rootId, value?.rootEnvironmentId ?? value?.root_environment_id
+      ?? (rootId === parentId ? value?.parentEnvironmentId : null) ?? childEnvironmentId);
+  }
   const addObject = (value) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     add(value.threadKey ?? value.thread_key ?? value.chatKey ?? value.chat_key
@@ -87,10 +97,8 @@ function parentTargetsFromShell(shell, childEnvironmentId) {
     else addObject(value);
   }
   for (const value of [shell?.parentThreadId, shell?.parent_thread_id,
-    shell?.source?.parentThreadId, shell?.source?.parent_thread_id,
-    shell?.rootThreadId, shell?.root_thread_id, shell?.source?.rootThreadId, shell?.source?.root_thread_id]) add(value);
-  for (const lineage of [shell?.lineage, shell?.source?.lineage,
-    shell?.metadata?.lineage, shell?.source?.metadata?.lineage]) {
+    shell?.source?.parentThreadId, shell?.source?.parent_thread_id]) add(value);
+  for (const lineage of lineages) {
     if (Array.isArray(lineage)) {
       for (const value of lineage) {
         if (typeof value === "string") add(value);
@@ -116,7 +124,7 @@ function resolveCatalogueParent(originThread, lookup) {
   while (shell && !seen.has(current.chatKey ?? `${current.environmentId}:${current.threadId}`)) {
     seen.add(current.chatKey ?? `${current.environmentId}:${current.threadId}`);
     const candidate = parentTargetsFromShell(shell, current.environmentId).map((value) =>
-      threadTarget(value, lookup)).find((target) => target.ok && target.chatKey !== current.chatKey);
+      threadTarget(value, lookup)).find((target) => target.ok && !seen.has(target.chatKey));
     if (!candidate) break;
     parent = candidate;
     current = candidate;
@@ -177,14 +185,14 @@ export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatal
     environmentId: fields.orchestrator_environment_id ?? fields.orchestratorEnvironmentId
       ?? fields.parent_environment_id ?? fields.parentEnvironmentId ?? environmentId ?? originThread.environmentId,
   }, catalogue.threadLookup);
-  const catalogueParent = !parent.ok ? resolveCatalogueParent(originThread, catalogue.threadLookup) : null;
+  const distinctParent = parent.ok && (!originThread.ok || parent.chatKey !== originThread.chatKey);
   const links = [];
   function addThread(label, { ok, environmentId, threadId }) {
     if (!ok || !environmentId?.isWellFormed() || !threadId?.isWellFormed()) return;
     const href = `t3-thread://v2/${encodeURIComponent(environmentId)}/${encodeURIComponent(threadId)}`;
     links.push({ kind: "thread", label, href, target: { environmentId, threadId } });
   }
-  const orchestrator = parent.ok ? parent : (catalogueParent ?? originThread);
+  const orchestrator = distinctParent ? parent : (resolveCatalogueParent(originThread, catalogue.threadLookup) ?? originThread);
   addThread("Orchestrator", orchestrator);
   if (orchestrator.ok && originThread.ok && originThread.chatKey !== orchestrator.chatKey) {
     addThread("Subthread", originThread);
