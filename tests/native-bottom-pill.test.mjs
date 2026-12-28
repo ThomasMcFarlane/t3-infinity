@@ -219,7 +219,15 @@ test("mo-o882kq: preserve structured created_at and format safe relative asked t
   assert.match(formatQuestionAskedTime(createdAt, now)?.title ?? "", /UTC/);
 });
 
-test("mo-o882kq R1: invalid timestamps omit the asked-time label and metadata cannot shrink away", () => {
+test("mo-o882kq: reject calendar rollover before applying the timestamp offset", () => {
+  for (const invalid of ["2026-02-30", "2026-02-30T12:34:56Z", "2025-02-29T01:00:00+07:00", "2026-04-31"]) {
+    assert.equal(formatQuestionAskedTime(invalid), null, invalid);
+  }
+  assert.equal(formatQuestionAskedTime("2024-02-29T01:00:00+07:00")?.iso, "2024-02-28T18:00:00.000Z");
+  assert.equal(formatQuestionAskedTime("2026-12-31T23:00:00-03:00")?.iso, "2027-01-01T02:00:00.000Z");
+});
+
+test("mo-o882kq: invalid timestamps omit the asked-time label", () => {
   const now = Date.parse("2026-12-28T04:00:00.000Z");
   for (const createdAt of [8640000000000001, -8640000000000001, NaN, Infinity, "not-a-date"]) {
     assert.equal(formatQuestionAskedTime(createdAt, now), null, `invalid timestamp ${String(createdAt)} must be omitted`);

@@ -108,9 +108,16 @@ const QUESTION_TIME_DAY_MS = 86_400_000;
 
 function parseQuestionCreatedAtMs(createdAt) {
   if (typeof createdAt === "number") {
-    return Number.isFinite(createdAt) ? createdAt : NaN;
+    return new Date(createdAt).getTime();
   }
   if (typeof createdAt !== "string" || !createdAt.trim()) return NaN;
+  // Validate the written date separately. Applying an offset first can move
+  // a valid timestamp to a different UTC day, and Date rolls 30 Feb into March.
+  const calendar = createdAt.trim().match(/^\d{4}-\d{2}-\d{2}/)?.[0];
+  if (calendar) {
+    const midnight = new Date(calendar + "T00:00:00Z");
+    if (!Number.isFinite(midnight.getTime()) || !midnight.toISOString().startsWith(calendar)) return NaN;
+  }
   return Date.parse(createdAt);
 }
 
@@ -134,9 +141,8 @@ function formatQuestionAskedTimeTitle(date) {
  */
 export function formatQuestionAskedTime(createdAt, nowMs = Date.now()) {
   const createdMs = parseQuestionCreatedAtMs(createdAt);
+  if (!Number.isFinite(createdMs) || !Number.isFinite(nowMs)) return null;
   const date = new Date(createdMs);
-  // Date rejects finite numbers outside the supported time range.
-  if (!Number.isFinite(date.getTime()) || !Number.isFinite(nowMs)) return null;
   const ageMs = Math.max(0, nowMs - createdMs);
   let label = "just now";
   if (ageMs >= QUESTION_TIME_DAY_MS) {
