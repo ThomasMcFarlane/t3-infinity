@@ -3818,12 +3818,12 @@ test("mo-8dwwz6 R8 #2: projectless remote child approval is cleared after comple
         const tk = parsed.searchParams.get("thread_key");
         if (tk) {
           queriedThreadKeys.push(tk);
-          return new Response(JSON.stringify({ questions: [] }), {
+          return new Response(JSON.stringify({ items: [] }), {
             status: 200,
             headers: { "content-type": "application/json" },
           });
         }
-        return new Response(JSON.stringify({ items: truncatedGlobalPage, questions: truncatedGlobalPage, has_more: true }), {
+        return new Response(JSON.stringify({ items: truncatedGlobalPage, has_more: true }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });

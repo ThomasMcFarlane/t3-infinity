@@ -1260,7 +1260,7 @@ test("mo-b2j0lj: only well-formed question pages can complete an inbox read", as
     },
   });
   for (page of [
-    null, {}, { items: {} }, { error: "unavailable", items: [] }, { items: [null] },
+    null, {}, { questions: [] }, { items: {} }, { error: "unavailable", items: [] }, { items: [null] },
     [{ id: " " }], { items: [{ id: "one" }], next_cursor: "next" },
   ]) {
     await assert.rejects(client.listQuestions(), /Invalid Momento questions page/);
@@ -1269,5 +1269,61 @@ test("mo-b2j0lj: only well-formed question pages can complete an inbox read", as
     const questions = await client.listQuestions();
     assert.deepEqual(questions, []);
     assert.equal(questions.__fetchMeta.complete, true);
+  }
+});
+
+test("mo-b2j0lj: a busy stream cannot amplify question GET retries or erase mobile snapshots", async (t) => {
+  const { setImmediate: flush } = await import("node:timers/promises");
+  const { filterQuestionsByScope, isTransientMomentoSyncError } = await import("../src/momento-api-client.mjs");
+  const { createInbox } = await import("../mobile/overlay/apps/mobile/src/features/infinity/inbox.ts");
+  const { syncDelay } = await import("../mobile/overlay/apps/mobile/src/features/infinity/attention.ts");
+  t.mock.method(Math, "random", () => 0);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 100000 });
+  const rows = [{ id: "one", project: "org/a" }, { id: "two", project: "org/b" }];
+  for (const status of [429, 503]) {
+    const calls = [];
+    let stream;
+    let fail = false;
+    const client = createMomentoApiClient({
+      origin: "https://momento.example",
+      tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+      fetchImpl: async (url, { signal }) => {
+        if (url.includes("/events/stream")) {
+          return new Response(new ReadableStream({
+            start(controller) {
+              stream = controller;
+              signal.addEventListener("abort", () => controller.close(), { once: true });
+            },
+          }));
+        }
+        if (!fail) return Response.json({ items: rows });
+        calls.push(Date.now() - start);
+        return Response.json({ error: "outage" }, { status });
+      },
+    });
+    const inbox = createInbox(client, filterQuestionsByScope, (error, attempt) =>
+      syncDelay(error, isTransientMomentoSyncError(error), attempt));
+    const stop = inbox.start();
+    const start = Date.now();
+    try {
+      await flush();
+      assert.deepEqual(inbox.getSnapshot().questions, rows);
+      fail = true;
+      for (let ms = 0; ms < 3000; ms += 50) {
+        if (ms % 200 === 0) {
+          stream.enqueue(new TextEncoder().encode('event: task.updated\ndata: {"id":"task"}\n\n'));
+          await flush();
+        }
+        t.mock.timers.tick(50);
+        await flush();
+      }
+      // A 503 also takes the shared client's two transport retries.
+      assert.deepEqual(calls, status === 503
+        ? [150, 300, 600, 850, 1000, 1300, 1800, 1950, 2250]
+        : [150, 400, 900, 1900]);
+      assert.deepEqual(inbox.getSnapshot(), { questions: rows });
+    } finally {
+      stop();
+    }
   }
 });
