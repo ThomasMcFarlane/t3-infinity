@@ -232,17 +232,24 @@ test("mo-o882kq: invalid timestamps omit the asked-time label", () => {
   for (const createdAt of [8640000000000001, -8640000000000001, NaN, Infinity, "not-a-date"]) {
     assert.equal(formatQuestionAskedTime(createdAt, now), null, `invalid timestamp ${String(createdAt)} must be omitted`);
   }
+});
 
+test("mo-o882kq: reserve the full width of 100d ago and 1000d ago in question rows", () => {
+  for (const days of [100, 1000]) {
+    assert.equal(formatQuestionAskedTime(0, days * 86_400_000)?.label, days + "d ago");
+  }
   const cssPath = path.join(__dirname, "../src/native-bottom-pill.css");
   const css = fs.readFileSync(cssPath, "utf8");
+  assert.doesNotMatch(css, /\.ast-row\s+time\s*[,{}]/, "a descendant rule would also cap nested timestamps");
+  assert.match(css, /\.ast-row-main\s*\{[^}]*min-width:\s*0;/, "title and project must be able to shrink");
   assert.match(
     css,
-    /\.t3-native-bottom-pill \[data-t3-pill-question-row\] \.ast-row-meta\s*\{[^}]*flex-shrink:\s*0/s,
+    /\.t3-native-bottom-pill \[data-t3-pill-question-row\] \.ast-row-meta\s*\{[^}]*flex-shrink:\s*0;[^}]*max-width:\s*none;/s,
     "question row metadata must keep its intrinsic width",
   );
   assert.match(
     css,
-    /\.t3-native-bottom-pill \.ast-question-asked-time\s*\{[^}]*flex:\s*none;[^}]*white-space:\s*nowrap/s,
+    /\.t3-native-bottom-pill \.ast-question-asked-time\s*\{[^}]*flex:\s*none;[^}]*max-width:\s*none;[^}]*white-space:\s*nowrap/s,
     "asked timestamps must stay unbroken and non-shrinking",
   );
 });
