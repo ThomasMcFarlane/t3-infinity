@@ -4356,6 +4356,70 @@ test("mo-t4owa4: stream prose is inert and one frame processes all changed tool 
   assert.equal(reads, 0);
 });
 
+for (const mutation of ["childList", "characterData", "attributes"]) {
+  test(`mo-t4owa4: ${mutation} on a sibling reveals a reused tool button's new Fiber`, () => {
+    const doc = makeFakeDoc();
+    const root = doc.createElement("section");
+    const frames = [];
+    doc.defaultView = { requestAnimationFrame(cb) { return frames.push(cb); } };
+    let deliver;
+    class Observer {
+      constructor(cb) { deliver = cb; }
+      observe(_root, options) { assert.ok(options.attributeFilter.includes("aria-label")); }
+      disconnect() {}
+    }
+    const row = root.appendChild(doc.createElement("div"));
+    row.setAttribute("data-timeline-row-id", "collapse0");
+    const button = row.appendChild(doc.createElement("button"));
+    button.setAttribute("aria-expanded", "false");
+    button.textContent = "Tool details";
+    const label = row.appendChild(doc.createElement("span"));
+    label.textContent = "Reading file";
+    const fiber = toolCall => ({ memoizedProps: {}, return: { memoizedProps: { toolCall } } });
+    button.__reactFiber$reuse = fiber({ name: "read_file", output: "read" });
+    const other = root.appendChild(doc.createElement("div"));
+    other.setAttribute("data-timeline-row-id", "untouched");
+    let reads = 0;
+    Object.defineProperty(other.appendChild(doc.createElement("pre")), "__reactFiber$stable", {
+      enumerable: true, get() { reads++; return { memoizedProps: {} }; },
+    });
+    const stop = startTranscriptCardObserver({ root, doc, MutationObserverImpl: Observer });
+    try {
+      assert.equal(root.querySelector("[data-t3-transcript-card]"), null);
+      assert.ok(reads > 0);
+      reads = 0;
+      button.__reactFiber$reuse = fiber({
+        name: "momento__ask_user_question",
+        output: JSON.stringify({ question_id: "moq-reuse99", question: "Continue the review?" }),
+      });
+      if (mutation === "childList") {
+        label.remove();
+        const next = row.appendChild(doc.createElement("span"));
+        next.textContent = "Waiting for an answer";
+        deliver([
+          { type: mutation, target: row, removedNodes: [label], addedNodes: [] },
+          { type: mutation, target: row, removedNodes: [], addedNodes: [next] },
+        ]);
+      } else if (mutation === "characterData") {
+        label.textContent = "Waiting for an answer";
+        deliver([{ type: mutation, target: { parentNode: label } }]);
+      } else {
+        label.setAttribute("aria-label", "Waiting for an answer");
+        deliver([{ type: mutation, target: label, attributeName: "aria-label" }]);
+      }
+      assert.equal(frames.length, 1);
+      frames.shift()();
+      assert.equal(row.querySelector("button[aria-expanded]"), button);
+      assert.deepEqual(row.querySelectorAll("[data-t3-transcript-card]").map(
+        card => card.getAttribute("data-t3-card-id"),
+      ), ["moq-reuse99"]);
+      assert.equal(reads, 0, "unrelated rows must not be rescanned");
+    } finally {
+      stop();
+    }
+  });
+}
+
 test("mo-t4owa4: a pane live-state change stays local and a global resolution still reaches both panes", () => {
   const doc = makeFakeDoc();
   const reads = [];

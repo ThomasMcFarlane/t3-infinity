@@ -2924,12 +2924,16 @@ function collectRowCandidates(root, rows) {
 
 const SOURCE_SELECTOR = CANDIDATE_SELECTOR + ", [data-t3-card-enhanced]";
 
-function affectsTranscriptCards(record, target) {
+function affectsTranscriptCards(record, target, row) {
   if (target.closest?.("[data-t3-card-host]") || target.closest?.("[data-t3-native-bottom-pill]")
     || target.closest?.("[data-sidebar-row]")) return false;
   if (record.type === "childList" && record.addedNodes.length === 1 && !record.removedNodes.length
     && record.addedNodes[0].matches?.("[data-t3-card-host]")) return false;
   if (target.matches?.(SOURCE_SELECTOR) || target.closest?.(SOURCE_SELECTOR)) return true;
+  // React can replace a sibling label while reusing a tool button whose
+  // parent Fiber now holds a different tool call. Check the enclosing row
+  // for a source, keeping ordinary streaming rows out of the frame queue.
+  if (row?.querySelector?.(SOURCE_SELECTOR)) return true;
   if (record.type === "attributes") {
     // Identity can live on a wrapper. A removed tool attribute can also
     // leave the source matching only our enhancement marker.
@@ -3020,8 +3024,9 @@ export function startTranscriptCardObserver({
     if (disposed || fullScan) return;
     for (const record of records) {
       const target = record.type === "characterData" ? record.target.parentNode : record.target;
-      if (!target || !affectsTranscriptCards(record, target)) continue;
+      if (!target) continue;
       const row = target.closest?.("[data-timeline-row-id]");
+      if (dirtyRows.has(row) || !affectsTranscriptCards(record, target, row)) continue;
       // Ungrouped headers and raw payloads can be siblings. Keep the
       // existing full reconciliation when there is no safe row boundary.
       if (!row && record.type === "childList" && !record.removedNodes.length
