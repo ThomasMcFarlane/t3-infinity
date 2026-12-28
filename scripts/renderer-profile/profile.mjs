@@ -48,6 +48,30 @@ async function capture(browser, mode) {
     return route.continue();
   });
   const scripts = ["counters.js","replay.js"].map(f=>readFileSync(new URL(f,import.meta.url),"utf8"));
+  await page.addInitScript((mode) => {
+    if (self !== top) return;
+    const original = Element.prototype.scrollTo;
+    const previous = new WeakMap();
+    const state = window.autoFollow = {smooth:0, instant:0, interrupted:0};
+    Element.prototype.scrollTo = function(options,...args) {
+      if (this.classList.contains("messages-timeline-scroll") && options?.top != null) {
+        if (options.behavior==="smooth") {
+          state.smooth++;
+          const last = previous.get(this);
+          const interrupted=last!=null && Math.abs(last-this.scrollTop)>1;
+          if (interrupted) state.interrupted++;
+          if (mode.endsWith("-instant") || (mode.endsWith("-adaptive") && interrupted)) {
+            options={...options,behavior:"instant"};
+          }
+          previous.set(this,options.top);
+        } else {
+          previous.delete(this);
+          state.instant++;
+        }
+      }
+      return original.call(this,options,...args);
+    };
+  },mode);
   await page.addInitScript({content:'window.replayVersion='+JSON.stringify(version)+';'+scripts[0]+'if(self===top){'+scripts[1]+'}'});
   const cdp = await context.newCDPSession(page);
   await cdp.send("Performance.enable");
