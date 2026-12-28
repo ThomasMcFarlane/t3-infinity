@@ -13427,8 +13427,6 @@ export function NativeBottomPill({
               role: isDegradedOnly ? undefined : "tablist",
               "aria-label": isDegradedOnly ? undefined : "Agent status",
               className: `ast-tabs${isDegradedOnly ? " is-degraded" : ""}`,
-              role: isDegradedOnly ? undefined : "tablist",
-              "aria-label": isDegradedOnly ? undefined : "Agent status",
               "data-t3-pill-bar": "true",
               "data-t3-pill-degraded": isDegradedOnly ? "true" : undefined,
               children: barChildren,

@@ -3383,8 +3383,9 @@ test("mo-pqkcym #3 & #4: voice capsule crescent CSS removed, bottom-bar ticker p
   assert.match(nativeCss, /\.t3-np-voice-dock\s+\[data-slot="voice-input-pill"\]/);
   assert.match(slotCss, /\.t3-composer-voice-dock\[data-t3-native-voice-dock="true"\]\s+\[data-slot="voice-input-pill"\]/);
 
-  // Voice uses the same panel and strip rules as the other tabs.
-  assert.doesNotMatch(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-(?:tabs|shell)/);
+  // Only spacing can change with voice. Never resize, wrap or reorder the strip.
+  const voiceStripRules = [...nativeCss.matchAll(/\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-(?:tabs|shell)[^{]*\{([^}]*)\}/g)];
+  assert.deepEqual(voiceStripRules.map((rule) => rule[1].trim()), ["gap: 4px;"]);
   assert.match(nativeCss, /\.ast-tabs\s*\{[^}]*width:\s*fit-content;[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*clip;/s);
 
   // Fix #4: computeTaskDurationMs returns null when started_at/leaseStartedAt is missing (never falls back to updated_at!)

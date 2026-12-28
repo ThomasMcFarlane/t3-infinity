@@ -2469,6 +2469,15 @@
   overflow-y: hidden;
 }
 
+/* Keep space for the live waveform when several counts share the strip. */
+.t3-native-bottom-pill[data-voice-dock-active="true"] .ast-tabs {
+  gap: 4px;
+}
+
+.t3-native-bottom-pill[data-voice-dock-active="true"] .ast-tab:not(.is-own) {
+  padding-inline: 4px;
+}
+
 /* Let the waveform shrink before the title. Keep the dock in DOM order
    just before the chevron, even with multiple badges in a narrow pane. */
 .t3-native-bottom-pill .t3-np-voice-dock [data-chat-composer-dictation-pill="true"] > div {
