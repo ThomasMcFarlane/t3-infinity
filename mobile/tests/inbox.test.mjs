@@ -1,0 +1,224 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setImmediate as flushed } from "node:timers/promises";
+import { filterQuestionsByScope } from "../../src/momento-api-client.mjs";
+import { createInbox } from "../overlay/apps/mobile/src/features/infinity/inbox.ts";
+import { questionParts } from "../overlay/apps/mobile/src/features/infinity/questionLinks.ts";
+import { parseT3ThreadHref } from "../../src/t3-composer-bridge.mjs";
+
+const questions = [
+  { id: "one", project: "acme/a", thread_key: "east:one", title: "Ready" },
+  { id: "two", project: "acme/b", thread_key: "west:two", title: "Status" },
+];
+
+function fixture(read) {
+  let events;
+  let connections = 0;
+  let resets = 0;
+  const store = createInbox(
+    {
+      listQuestions(options, signal) {
+        assert.deepEqual(options, { status: "open" });
+        return read(signal);
+      },
+      startLiveUpdates(callbacks) {
+        connections++;
+        events = callbacks;
+        return () => connections--;
+      },
+      resetAuthBackoff() {
+        resets++;
+      },
+    },
+    filterQuestionsByScope,
+    () => null,
+  );
+  return {
+    store,
+    live: () => events.onRefresh(),
+    stream: () => events,
+    connections: () => connections,
+    resets: () => resets,
+  };
+}
+
+test("Chats and other projects share one live inbox even while the scoped feed is slow", async () => {
+  let rows = questions.slice(0, 1);
+  const f = fixture(() => rows);
+  const updates = [];
+  const watch = () => f.store.subscribe(() => updates.push(f.store.getSnapshot()));
+  const home = watch();
+  const stop = f.store.start();
+  const thread = watch();
+  const feed = f.store.watchFeed(() => new Promise(() => {}));
+  await flushed();
+  assert.equal(updates.at(-1), updates.at(-2));
+  assert.deepEqual(updates.at(-1).questions, rows);
+  home();
+  rows = [...questions, { id: "closed", status: "answered" },
+    { id: "conflict", thread_key: "east:one", host_context: { chat_key: "west:one" } }];
+  f.live();
+  await flushed();
+  assert.equal(f.connections(), 1);
+  assert.deepEqual(f.store.getSnapshot().questions, questions);
+  thread();
+  feed();
+  stop();
+  assert.equal(f.connections(), 0);
+});
+
+test("a paused or truncated sync preserves the global count and retry uses a fresh read", async () => {
+  let result = questions;
+  const f = fixture(() => result);
+  const stop = f.store.start();
+  await flushed();
+  result = Object.assign([], { __fetchMeta: { truncated: true } });
+  f.live();
+  await flushed();
+  assert.ok(f.store.getSnapshot().paused);
+  assert.deepEqual(f.store.getSnapshot().questions, questions);
+  result = Promise.reject({ status: 403 });
+  f.live();
+  await flushed();
+  assert.match(f.store.getSnapshot().paused, /authorise/);
+  result = [];
+  f.store.retry();
+  assert.equal(f.store.getSnapshot().retrying, true);
+  await flushed();
+  assert.equal(f.resets(), 1);
+  assert.deepEqual(f.store.getSnapshot(), { questions: [] });
+  stop();
+});
+
+test("a resolved question stays gone through stale responses, navigation and backgrounding", async () => {
+  let result = questions;
+  const f = fixture(() => result);
+  const stop = f.store.start();
+  await flushed();
+  const stale = Promise.withResolvers();
+  result = stale.promise;
+  f.live();
+  f.store.resolve("one");
+  assert.deepEqual(f.store.getSnapshot().questions, [questions[1]]);
+  result = questions;
+  stale.resolve(questions);
+  await flushed();
+  assert.deepEqual(f.store.getSnapshot().questions, [questions[1]]);
+  const abandoned = Promise.withResolvers();
+  result = abandoned.promise;
+  f.live();
+  stop();
+  result = [];
+  const again = f.store.start();
+  abandoned.resolve(questions);
+  await flushed();
+  assert.deepEqual(f.store.getSnapshot().questions, []);
+  again();
+});
+
+test("Markdown and bare HTTP, HTTPS and scoped T3 links preserve punctuation and environment", () => {
+  const t3 = "t3-thread://v2/east/thread:delegated-task:command%3Amcp";
+  const parts = questionParts(
+    "[Guide](https://example.org/a(b)) (http://example.org), " +
+      "[Go](" +
+      t3 +
+      ") " +
+      t3 +
+      ". https://example.org/notes!",
+  );
+  assert.deepEqual(
+    parts.filter((part) => part.href),
+    [
+      { text: "Guide", href: "https://example.org/a(b)" },
+      { text: "http://example.org", href: "http://example.org" },
+      { text: "Go", href: t3 },
+      { text: t3, href: t3 },
+      { text: "https://example.org/notes", href: "https://example.org/notes" },
+    ],
+  );
+  assert.deepEqual(parseT3ThreadHref(t3), {
+    ok: true,
+    environmentId: "east",
+    threadId: "thread:delegated-task:command%3Amcp",
+  });
+  assert.equal(
+    questionParts("[x](javascript:void(0)) https://user@example.org file:///tmp").some(
+      (p) => p.href,
+    ),
+    false,
+  );
+});
+
+test("one desktop SSE stream refreshes all pages without a thread or project filter", async () => {
+  const { createMomentoApiClient } = await import("../../src/momento-api-client.mjs");
+  let stream;
+  let opened = 0;
+  let changed = false;
+  const requests = [];
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    pollIntervalMs: 0,
+    sseDebounceMs: 1,
+    fetchImpl: async (url, { signal }) => {
+      const { pathname, searchParams } = new URL(url);
+      if (pathname === "/api/v1/events/stream") {
+        opened++;
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              stream = controller;
+              signal.addEventListener("abort", () => controller.close(), { once: true });
+            },
+          }),
+        );
+      }
+      requests.push(Object.fromEntries(searchParams));
+      return Response.json(
+        searchParams.has("cursor")
+          ? { items: questions }
+          : { items: [questions[0]], next_cursor: changed ? "more" : null },
+      );
+    },
+  });
+  const store = createInbox(client, filterQuestionsByScope, () => null);
+  const next = Promise.withResolvers();
+  const first = store.subscribe(() => {
+    if (store.getSnapshot().questions.length === 2) next.resolve();
+  });
+  const second = store.subscribe(() => {});
+  const stop = store.start();
+  try {
+    await flushed();
+    assert.deepEqual(store.getSnapshot().questions, [questions[0]]);
+    changed = true;
+    stream.enqueue(new TextEncoder().encode('event: question.opened\ndata: {"id":"two"}\n\n'));
+    await next.promise;
+    assert.equal(opened, 1);
+    assert.deepEqual(store.getSnapshot().questions, questions);
+    assert.ok(requests.every((q) => q.status === "open" && !q.thread_key && !q.project));
+    assert.equal(requests.at(-1).cursor, "more");
+  } finally {
+    first();
+    second();
+    stop();
+  }
+});
+
+test("an unauthorised event stream stays paused through successful polls until it reopens", async () => {
+  const f = fixture(() => questions);
+  const stop = f.store.start();
+  const events = f.stream();
+  events.onError({ status: 403 });
+  await flushed();
+  f.live();
+  await flushed();
+  assert.deepEqual(f.store.getSnapshot().questions, questions);
+  assert.match(f.store.getSnapshot().paused, /authorise/);
+  events.onOpen();
+  await flushed();
+  assert.equal(f.store.getSnapshot().paused, undefined);
+  stop();
+  events.onError({ status: 401 });
+  assert.equal(f.store.getSnapshot().paused, undefined);
+});

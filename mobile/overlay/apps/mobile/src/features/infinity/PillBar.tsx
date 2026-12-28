@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, View } from "react-native";
+import { ActivityIndicator, Pressable, View } from "react-native";
 import { Circle, Path, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
@@ -74,102 +74,101 @@ export function PillBar({
   counts,
   current,
   select,
-  paused = false,
-  refresh,
   running,
   provider,
   activity,
   startedAt,
+  expanded,
+  toggle,
+  onPause,
 }: {
   counts: Record<Tab, number>;
   current?: Tab;
   select: (tab: Tab) => void;
-  paused?: boolean;
-  refresh?: () => void;
   running?: boolean;
   provider?: string;
   activity?: string | null;
   startedAt?: string | null;
+  expanded: boolean;
+  toggle: () => void;
+  onPause?: () => void;
 }) {
-  const dark = useControlTheme().colorScheme === "dark";
-  const highlight = dark ? "#34343a" : "#e5e5eb";
+  const { colors, colorScheme } = useControlTheme();
+  const dark = colorScheme === "dark";
+  const highlight = colors["--color-thread-selected"];
+  const yellow = dark ? "#facc15" : "#855600";
   return (
-    <View
-      className="max-w-full self-center rounded-full border border-input-border bg-subtle px-1"
-      style={{
-        flexGrow: 0,
-        flexShrink: 1,
-        alignSelf: "center",
-        maxHeight: 44,
-        backgroundColor: dark && running ? "#000000" : undefined,
-      }}
-    >
-      <ScrollView
-        horizontal
-        keyboardShouldPersistTaps="handled"
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={{ alignItems: "center" }}
-        style={{ flexGrow: 0, flexShrink: 1, height: 44, maxHeight: 44 }}
+    <View className="max-w-full min-w-0 shrink-0 self-center flex-row items-center justify-center overflow-hidden rounded-full border border-input-border bg-grouped-card px-1">
+      {counts.own > 0 && (
+        <Pressable
+          accessibilityRole="tab"
+          accessibilityLabel={running ? activity || "Running" : "Fleet"}
+          accessibilityState={{ selected: current === "own" }}
+          onPress={() => select("own")}
+          className="min-h-11 min-w-0 shrink flex-row items-center gap-1.5 rounded-full px-2"
+          style={{ backgroundColor: current === "own" ? highlight : undefined }}
+        >
+          <View className="size-6 items-center justify-center rounded-full border border-emerald-500">
+            <ProviderIcon provider={provider} size={14} />
+          </View>
+          {running && (
+            <>
+              <ActivityIndicator size="small" color={dark ? "#39c678" : "#168042"} />
+              <Text numberOfLines={1} className="min-w-0 shrink text-sm">
+                {activity || "Working"}
+              </Text>
+              {startedAt && <Timer start={startedAt} />}
+            </>
+          )}
+        </Pressable>
+      )}
+      {segments.map(
+        (tab) =>
+          counts[tab] > 0 && (
+            <Pressable
+              key={tab}
+              accessibilityRole="tab"
+              accessibilityLabel={counts[tab] + " " + titles[tab]}
+              accessibilityState={{ selected: current === tab }}
+              onPress={() => select(tab)}
+              className="min-h-11 min-w-11 flex-row items-center justify-center gap-1 rounded-full px-1"
+              style={{ backgroundColor: current === tab ? highlight : undefined }}
+            >
+              <SymbolIcon tab={tab} />
+              <Text className="font-t3-bold text-sm">{counts[tab]}</Text>
+            </Pressable>
+          ),
+      )}
+      {onPause && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Momento sync paused. Show reason and retry"
+          onPress={onPause}
+          className="min-h-11 min-w-11 items-center justify-center"
+        >
+          <Svg width={20} height={20} viewBox="0 0 24 24" stroke={yellow}>
+            <Circle cx={12} cy={12} r={11} fill={yellow} fillOpacity={0.14} strokeWidth={1.5} />
+            <Path d="M9 7v10M15 7v10" strokeWidth={2.6} strokeLinecap="round" />
+          </Svg>
+        </Pressable>
+      )}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={expanded ? "Collapse alerts" : "Expand alerts"}
+        accessibilityState={{ expanded }}
+        onPress={toggle}
+        className="min-h-11 min-w-11 items-center justify-center"
       >
-        {counts.own > 0 && (
-          <Pressable
-            accessibilityRole="tab"
-            accessibilityLabel={running ? activity || "Running" : "Fleet"}
-            accessibilityState={{ selected: current === "own" }}
-            onPress={() => select("own")}
-            className="min-h-11 flex-row items-center gap-1.5 rounded-full px-2"
-            style={{ backgroundColor: current === "own" ? highlight : undefined }}
-          >
-            <View className="size-6 items-center justify-center rounded-full border border-emerald-500">
-              <ProviderIcon provider={provider} size={14} />
-            </View>
-            {running && (
-              <>
-                <ActivityIndicator size="small" color={dark ? "#39c678" : "#168042"} />
-                <Text numberOfLines={1} className="max-w-24 text-sm">
-                  {activity || "Working"}
-                </Text>
-                {startedAt && <Timer start={startedAt} />}
-              </>
-            )}
-          </Pressable>
-        )}
-        {segments.map(
-          (tab) =>
-            counts[tab] > 0 && (
-              <Pressable
-                key={tab}
-                accessibilityRole="tab"
-                accessibilityLabel={counts[tab] + " " + titles[tab]}
-                accessibilityState={{ selected: current === tab }}
-                onPress={() => select(tab)}
-                className="min-h-11 min-w-11 flex-row items-center justify-center gap-1 rounded-full px-2"
-                style={{ backgroundColor: current === tab ? highlight : undefined }}
-              >
-                <SymbolIcon tab={tab} />
-                <Text className="font-t3-bold text-sm">{counts[tab]}</Text>
-              </Pressable>
-            ),
-        )}
-        {paused && refresh ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Retry Momento sync"
-            accessibilityHint="Momento sync is paused"
-            onPress={refresh}
-            className="mx-1 size-7 items-center justify-center rounded-full border"
-            style={{
-              backgroundColor: dark ? "rgba(234, 179, 8, 0.16)" : "rgba(202, 138, 4, 0.14)",
-              borderColor: dark ? "#facc15" : "#ca8a04",
-            }}
-          >
-            <View className="flex-row gap-1">
-              <View className="h-3 w-0.5 rounded-full" style={{ backgroundColor: dark ? "#facc15" : "#ca8a04" }} />
-              <View className="h-3 w-0.5 rounded-full" style={{ backgroundColor: dark ? "#facc15" : "#ca8a04" }} />
-            </View>
-          </Pressable>
-        ) : null}
-      </ScrollView>
+        <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
+          <Path
+            d={expanded ? "M5 9l7 7 7-7" : "M5 15l7-7 7 7"}
+            stroke={colors["--color-foreground-muted"]}
+            strokeWidth={2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </Svg>
+      </Pressable>
     </View>
   );
 }

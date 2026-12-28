@@ -35,7 +35,6 @@ export interface Task {
   environment_id?: string;
   agent_status?: string;
   created_at?: string;
-  createdAt?: string;
   updated_at?: string;
   lease?: { t3_thread_link?: string };
   priority?: number;
@@ -90,9 +89,17 @@ export function createMomentoApiClient(options: { origin: string; fetchImpl: unk
     name: string,
   ): Promise<Partial<Uploaded> & { attachment_id?: string }>;
   deleteQuestionAttachment(id: string, attachment: string): Promise<void>;
-  listQuestionsForThread(context: Context, signal: AbortSignal): Promise<Question[]>;
+  listQuestions(
+    options: { status: "open" },
+    signal: AbortSignal,
+  ): Promise<Question[] & { __fetchMeta?: { truncated: boolean } }>;
+  getQuestion(id: string, signal: AbortSignal): Promise<Question | { question: Question }>;
   loadPinnedFeedData(context: Context, signal: AbortSignal): Promise<Feed>;
-  startLiveUpdates(options: { onRefresh(): void; onOpen(): void }): () => void;
+  startLiveUpdates(options: {
+    onRefresh(): void;
+    onOpen(): void;
+    onError(error: { status?: number }): void;
+  }): () => void;
   answerQuestion(id: string, body: unknown): Promise<unknown>;
   dismissQuestion(id: string): Promise<unknown>;
   saveQuestionDraft(id: string, body: unknown): Promise<unknown>;

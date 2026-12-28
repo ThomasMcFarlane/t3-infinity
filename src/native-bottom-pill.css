@@ -2840,14 +2840,10 @@
   padding: 0;
   border: 0;
   border-radius: 999px;
-  /* Keep the outage cue translucent and dull while the pause bars stay solid. */
   background: light-dark(#f59e0b, #facc15);
-  background: color-mix(in srgb, var(--ast-amber) 18%, transparent);
   color: #18181b;
-  color: var(--ast-amber);
   cursor: pointer;
-  border: 1px solid var(--ast-amber);
-  box-shadow: none;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ast-amber) 68%, transparent);
 }
 
 .t3-native-bottom-pill .t3-np-paused-button:hover:not(:disabled) {

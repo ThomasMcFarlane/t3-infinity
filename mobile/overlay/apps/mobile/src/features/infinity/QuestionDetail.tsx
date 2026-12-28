@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Alert, Linking, Pressable, View } from "react-native";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Alert, Pressable, View } from "react-native";
 import { AppText as Text, AppTextInput as Input } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
 import { File } from "expo-file-system";
 import { getDocumentAsync } from "expo-document-picker";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
+import { QuestionText } from "./QuestionText";
 import { QuestionMedia } from "./QuestionMedia";
 import {
   DEFAULT_DRAFT_SAVE_DEBOUNCE_MS,
@@ -41,10 +42,10 @@ export function Choice({
       accessibilityState={{ selected, disabled }}
       disabled={disabled}
       onPress={onPress}
-      className="min-h-11 max-w-full justify-center rounded-2xl bg-subtle px-3 py-2 active:opacity-70"
-      style={{ opacity: disabled ? 0.5 : 1, ...(selected ? { backgroundColor: "#3654bb" } : {}) }}
+      className={`min-h-11 min-w-0 max-w-full justify-center rounded-2xl px-3 py-2 active:opacity-70 ${selected ? "bg-primary" : "bg-subtle"}`}
+      style={{ opacity: disabled ? 0.5 : 1 }}
     >
-      <Text style={selected ? { color: "white" } : undefined}>{label}</Text>
+      <Text className={selected ? "text-primary-foreground" : undefined}>{label}</Text>
     </Pressable>
   );
 }
@@ -53,69 +54,6 @@ export function expired(q: Question) {
   const expiry =
     q.approval?.expires_at ?? q.approval?.expiry ?? q.expires_at ?? q.expiresAt ?? q.expiry;
   return Boolean(expiry && Date.parse(expiry) <= Date.now());
-}
-
-const QUESTION_LINK_RE = /\[([^\]]+)\]\(((?:https?|t3-thread):\/\/[^)\s]+)\)|((?:https?|t3-thread):\/\/[^\s<>"`]+)/gi;
-
-function safeQuestionLink(raw: string) {
-  const value = raw.trim().replace(/[.,;:!?\])}]+$/, "");
-  try {
-    const parsed = new URL(value);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.href;
-    if (parsed.protocol === "t3-thread:" && parsed.hostname && parsed.pathname.length > 1) return value;
-  } catch {
-    // Keep malformed prose inert.
-  }
-  return null;
-}
-
-function RichQuestionText({ value }: { value: string }) {
-  const children: ReactNode[] = [];
-  let cursor = 0;
-  for (const match of value.matchAll(QUESTION_LINK_RE)) {
-    const index = match.index ?? cursor;
-    if (index > cursor) children.push(value.slice(cursor, index));
-    const href = safeQuestionLink(match[2] ?? match[3] ?? "");
-    const label = match[1] ?? match[3] ?? match[2] ?? "";
-    if (!href) children.push(match[0]);
-    else {
-      children.push(
-        <Text
-          key={`${href}:${index}`}
-          accessibilityRole="link"
-          accessibilityLabel={label}
-          className="text-blue-500 underline"
-          onPress={() => void Linking.openURL(href)}
-        >
-          {label}
-        </Text>,
-      );
-    }
-    cursor = index + match[0].length;
-  }
-  if (cursor < value.length) children.push(value.slice(cursor));
-  return <Text selectable>{children}</Text>;
-}
-
-function AskedAt({ question }: { question: Question }) {
-  const raw = question.created_at ?? question.createdAt;
-  if (!raw) return null;
-  const timestamp = Date.parse(raw);
-  if (!Number.isFinite(timestamp)) return null;
-  const exact = new Date(timestamp).toLocaleString();
-  const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
-  const relative = seconds < 60 ? `${seconds}s ago` : seconds < 3600
-    ? `${Math.floor(seconds / 60)}m ago`
-    : `${Math.floor(seconds / 3600)}h ago`;
-  return (
-    <Text
-      className="text-xs text-foreground-muted"
-      accessibilityLabel={`Asked ${relative}. Exact timestamp ${exact}`}
-      accessibilityHint={`Asked at ${exact}`}
-    >
-      Asked {relative} · {exact}
-    </Text>
-  );
 }
 
 function PromptEditor({
@@ -133,9 +71,7 @@ function PromptEditor({
   const selected = draft.selectedOptionIds;
   return (
     <View className="gap-2">
-      <View>
-        <RichQuestionText value={prompt.prompt ?? prompt.header ?? ""} />
-      </View>
+      <QuestionText className="font-t3-bold">{prompt.prompt ?? prompt.header}</QuestionText>
       {review && (
         <>
           <Input
@@ -219,10 +155,8 @@ function PromptEditor({
               update({ ...draft, selectedOptionIds: ids });
             }}
           />
-          {option.description && <RichQuestionText value={option.description} />}
-          {option.warning && (
-            <View><RichQuestionText value={option.warning} /></View>
-          )}
+          {option.description && <QuestionText>{option.description}</QuestionText>}
+          {option.warning && <QuestionText className="font-t3-bold">{option.warning}</QuestionText>}
         </View>
       ))}
       {(prompt.allow_free_text !== false || options.length > 0) && (
@@ -268,13 +202,54 @@ async function updateFiles(questionId: string, files: Uploaded[], remove?: Uploa
 const saves = new Map<string, Promise<unknown>>();
 const edited = new Map<string, Drafts>();
 const uploads = new Map<string, Uploaded[]>();
-export function QuestionDetail({
-  question: q,
-  onResolved,
-}: {
-  question: Question;
-  onResolved: () => void;
-}) {
+type DetailProps = { question: Question; onResolved: () => void };
+
+export function QuestionDetail(props: DetailProps) {
+  const { question } = props;
+  if (question.approval || question.prompts?.length) return <Editor {...props} />;
+  return <LoadQuestion {...props} />;
+}
+
+function LoadQuestion({ question, onResolved }: DetailProps) {
+  const [loaded, setLoaded] = useState<Question>();
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    void client
+      .getQuestion(question.id, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        const item = "question" in data ? data.question : data;
+        if (
+          item.id !== question.id ||
+          (!item.approval && !item.prompts?.length) ||
+          (item.status && item.status !== "open") ||
+          expired(item)
+        )
+          setFailed(true);
+        else setLoaded(item);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true);
+      });
+    return () => controller.abort();
+  }, [question.id, attempt]);
+  if (loaded) return <Editor question={{ ...question, ...loaded }} onResolved={onResolved} />;
+  if (failed)
+    return (
+      <Choice
+        label="Could not load question · Retry"
+        onPress={() => {
+          setFailed(false);
+          setAttempt(attempt + 1);
+        }}
+      />
+    );
+  return <Text>Loading question…</Text>;
+}
+
+function Editor({ question: q, onResolved }: { question: Question; onResolved: () => void }) {
   const [drafts, setDrafts] = useState<Drafts>(
     () => edited.get(q.id) ?? hydrateDraftsFromQuestion(q),
   );
@@ -379,18 +354,17 @@ export function QuestionDetail({
   }
   return (
     <View className="gap-3" pointerEvents={busy ? "none" : "auto"}>
-      <AskedAt question={q} />
-      {q.context && <RichQuestionText value={q.context} />}
+      {q.context && <QuestionText>{q.context}</QuestionText>}
       {approval ? (
         <>
           {q.prompts?.map((p, index) => (
             <View key={p.id}>
-              <RichQuestionText value={p.prompt ?? p.header ?? ""} />
+              <QuestionText>{p.prompt}</QuestionText>
               <QuestionMedia question={q} index={index} />
               {p.options?.map((o) => (
-                <Text selectable key={o.id}>
-                    {[o.label, o.description, o.warning].filter(Boolean).join(" · ")}
-                </Text>
+                <QuestionText key={o.id}>
+                  {[o.label, o.description, o.warning].filter(Boolean).join(" · ")}
+                </QuestionText>
               ))}
             </View>
           ))}

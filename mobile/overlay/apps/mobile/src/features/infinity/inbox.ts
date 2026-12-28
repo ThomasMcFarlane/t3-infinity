@@ -1,0 +1,146 @@
+import type { createMomentoApiClient, filterQuestionsByScope, Question } from "./momento-api-client.mjs";
+
+type Client = Pick<
+  ReturnType<typeof createMomentoApiClient>,
+  "listQuestions" | "startLiveUpdates" | "resetAuthBackoff"
+>;
+type Snapshot = { questions: Question[]; paused?: string; retrying?: boolean };
+type Listener = () => void;
+
+function reason(error: unknown) {
+  const status = error && typeof error === "object" && "status" in error ? error.status : null;
+  if (status === 401 || status === 403) return "Momento could not authorise this device.";
+  if (typeof status === "number") return "Momento returned HTTP " + status + ".";
+  return "Could not refresh all questions. Check the connection to Momento.";
+}
+
+// One inbox per app. Navigation changes only the task feed, never the question scope.
+export function createInbox(
+  client: Client,
+  filter: typeof filterQuestionsByScope,
+  delay: (error: unknown, attempt: number) => number | null,
+) {
+  const listeners = new Set<Listener>();
+  const feeds = new Set<(signal: AbortSignal) => void>();
+  let snapshot: Snapshot = { questions: [] };
+  let session: AbortController | undefined;
+  let refresh: (retry?: boolean) => void = () => {};
+  const settled = new Set<string>();
+
+  function publish(next: Snapshot) {
+    snapshot = next;
+    for (const listener of listeners) listener();
+  }
+
+  function start() {
+    const controller = new AbortController();
+    session = controller;
+    const { signal } = controller;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let attempt = 0;
+    let streamError: string | undefined;
+    let pending = false;
+    let queued = false;
+
+    async function read() {
+      if (signal.aborted) return;
+      if (pending) {
+        queued = true;
+        return;
+      }
+      pending = true;
+      clearTimeout(timer);
+      try {
+        const items = await client.listQuestions({ status: "open" }, signal);
+        if (signal.aborted) return;
+        const open = filter(items, { scope: "inbox" }).filter(
+          (q) => q.id && (!q.status || q.status === "open"),
+        );
+        // The shared client walks cursors and deduplicates ids. A partial page
+        // cannot authoritatively remove questions from other projects.
+        if (items.__fetchMeta?.truncated) {
+          const merged = new Map(snapshot.questions.map((q) => [q.id, q]));
+          for (const q of open) if (!settled.has(q.id)) merged.set(q.id, q);
+          publish({ ...snapshot, questions: Array.from(merged.values()) });
+          throw new Error("Incomplete inbox");
+        }
+        const ids = new Set(open.map((q) => q.id));
+        for (const id of settled) if (!ids.has(id)) settled.delete(id);
+        attempt = 0;
+        const questions = open.filter((q) => !settled.has(q.id));
+        publish(streamError ? { questions, paused: streamError } : { questions });
+      } catch (error) {
+        if (signal.aborted) return;
+        const wait = delay(error, attempt++);
+        if (wait === null) publish({ questions: snapshot.questions, paused: reason(error) });
+        else timer = setTimeout(read, wait);
+      } finally {
+        pending = false;
+        if (queued && !signal.aborted) {
+          queued = false;
+          void read();
+        }
+      }
+    }
+
+    function update() {
+      if (signal.aborted) return;
+      void read();
+      for (const feed of feeds) feed(signal);
+    }
+    refresh = (retry) => {
+      if (retry) {
+        client.resetAuthBackoff();
+        attempt = 0;
+        if (snapshot.paused) publish({ ...snapshot, retrying: true });
+      }
+      update();
+    };
+    update();
+    const stop = client.startLiveUpdates({
+      onOpen() {
+        if (signal.aborted) return;
+        streamError = undefined;
+        update();
+      },
+      onRefresh: update,
+      onError(error) {
+        // Polling can succeed while the event stream is still unauthorised.
+        if (signal.aborted || (error?.status !== 401 && error?.status !== 403)) return;
+        streamError = reason(error);
+        publish({ questions: snapshot.questions, paused: streamError });
+      },
+    });
+    return () => {
+      controller.abort();
+      stop();
+      clearTimeout(timer);
+      session = undefined;
+      refresh = () => {};
+    };
+  }
+
+  return {
+    start,
+    getSnapshot: () => snapshot,
+    subscribe(listener: Listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    watchFeed(feed: (signal: AbortSignal) => void) {
+      feeds.add(feed);
+      if (session) feed(session.signal);
+      return () => {
+        feeds.delete(feed);
+      };
+    },
+    retry: () => refresh(true),
+    resolve(id: string) {
+      settled.add(id);
+      publish({ ...snapshot, questions: snapshot.questions.filter((q) => q.id !== id) });
+      refresh();
+    },
+  };
+}
