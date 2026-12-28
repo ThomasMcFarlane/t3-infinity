@@ -105,8 +105,12 @@ async function deliver(win, fetchImpl, payload, signal) {
   const token = win.__T3_INFINITY_PERF_TOKEN;
   if (!token || typeof fetchImpl !== "function") return "disabled";
   try {
-    const response = await fetchImpl(win.__T3_INFINITY_PERF_REPORT_URL ?? PERF_REPORT_PATH, {
+    const endpoint = win.__T3_INFINITY_PERF_REPORT_URL;
+    const response = await fetchImpl(endpoint ?? PERF_REPORT_PATH, {
       method: "POST",
+      // Only an explicit collector may receive a cross-origin report.
+      mode: endpoint == null ? "same-origin" : "cors",
+      credentials: "omit",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
       body: JSON.stringify(payload),
       signal,

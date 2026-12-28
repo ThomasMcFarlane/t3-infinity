@@ -208,8 +208,14 @@ SIGNING_KEY_FILE=./signing-key.b64 \
 node src/server.mjs
 ```
 
-The server prints the ML-DSA-44 public key fingerprint on startup and exposes
-Prometheus metrics at `http://0.0.0.0:9464/metrics`.
+The server prints the ML-DSA-44 public key fingerprint on startup and opens
+two ports by default.
+
+- `FRONTEND_PORT` (5173) serves signed assets, `/t3-infinity-config.json`,
+  `/t3-infinity-version.json` and the `/@t3code/desktop-frontend` SSE watch.
+  Each GET requires a T3 Desktop challenge. The optional diagnostics endpoint
+  accepts authenticated submissions and their CORS preflight on this port.
+- `METRICS_PORT` (9464) serves `/healthz`, `/readyz` and Prometheus `/metrics`.
 
 Use the same signing key on all replicas. Desktop checks each signed asset
 against the instance ID from its watch. The server hashes the public key for
@@ -247,14 +253,18 @@ Set `PERF_REPORT_ORIGIN` to the exact browser origin and `PERF_REPORT_TOKEN`
 to a private bearer of at least 16 characters. Supply the matching token at
 runtime in `window.__T3_INFINITY_PERF_TOKEN` only in a trusted diagnostic
 session. Keep it out of assets and URLs. Without a client token, capture stays
-local. The web listener accepts authenticated JSON submissions at
-`POST /t3-infinity-perf-report`. To use the private metrics listener directly,
-set `window.__T3_INFINITY_PERF_REPORT_URL` to its full submission URL.
+local. By default the renderer sends `POST /t3-infinity-perf-report` to its
+own origin. Route that path to the signed Desktop listener (5173) with the
+configured `FRONTEND_HOST`. To submit directly to the private metrics listener
+(9464), set `window.__T3_INFINITY_PERF_REPORT_URL` to its full submission URL.
+Both listeners accept an `OPTIONS` preflight for the configured origin and
+POST method. The POST requires the bearer and at most 256 KiB of JSON.
 
 Only the metrics listener serves `GET /t3-infinity-perf-reports`. Reads and
 writes require the configured origin and bearer. Each has its own five-second
-default interval per address. The process retains the newest 20 reports in
-memory. Sampled self time estimates use the profiler interval and the leaf
+default interval per address. Both listeners share the write limit and
+reserve a slot before parsing the body. The process keeps the newest 20 reports
+in memory. Sampled self time estimates use the profiler interval and the leaf
 frame of each sample. Frame and resource IDs apply within one trace. Browsers
 without these performance APIs still report frame timing and active animations.
 
