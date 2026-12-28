@@ -50,7 +50,10 @@ export function createInbox(
       try {
         const items = await client.listQuestions({ status: "open" }, signal);
         if (signal.aborted) return;
-        if (!Array.isArray(items) || items.some((q) => typeof q?.id !== "string" || !q.id.trim())) {
+        if (!Array.isArray(items) || items.some((q) =>
+          typeof q?.id !== "string" || !q.id.trim() ||
+          (q.status !== undefined && (typeof q.status !== "string" || !q.status.trim()))
+        )) {
           throw new Error("Invalid inbox");
         }
         const open = filter(items, { scope: "inbox" }).filter(

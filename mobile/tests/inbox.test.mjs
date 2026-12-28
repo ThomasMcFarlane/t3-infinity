@@ -250,7 +250,7 @@ test("invalid reads across screens preserve the previous snapshot until a comple
   const stop = f.store.start();
   try {
     await flushed();
-    for (result of [null, {}, { error: "unavailable" }, [null], [{ id: "" }]]) {
+    for (result of [null, {}, { error: "unavailable" }, [null], [{ id: "" }], [{ id: "one", status: {} }]]) {
       f.poll();
       await flushed();
       assert.deepEqual(f.store.getSnapshot().questions, questions);
@@ -260,6 +260,47 @@ test("invalid reads across screens preserve the previous snapshot until a comple
     f.store.retry();
     await flushed();
     assert.deepEqual(f.store.getSnapshot(), { questions: [] });
+  } finally {
+    stop();
+  }
+});
+
+test("a malformed final page cannot replace the cached Chats and thread snapshot", async () => {
+  const { createMomentoApiClient } = await import("../../src/momento-api-client.mjs");
+  let page = { items: questions };
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => Response.json(new URL(url).searchParams.has("cursor")
+      ? page
+      : { items: [{ id: "new" }], next_cursor: "next" }),
+  });
+  const f = fixture((signal) => client.listQuestions({}, signal));
+  let chats, thread;
+  f.store.subscribe(() => { chats = f.store.getSnapshot(); });
+  f.store.subscribe(() => { thread = f.store.getSnapshot(); });
+  const stop = f.store.start();
+  try {
+    await flushed();
+    assert.deepEqual(chats.questions, [{ id: "new" }, ...questions]);
+    const cached = chats.questions;
+    for (page of [
+      { items: [], next_cursor: 42 },
+      { items: [], has_more: "true", total: "2" },
+      { items: [{ id: "one", status: {} }] },
+      { items: [questions[0]], nextCursor: false },
+    ]) {
+      f.poll();
+      await flushed();
+      assert.equal(chats, thread);
+      assert.equal(chats.questions, cached);
+      assert.ok(chats.paused);
+    }
+    page = { items: [], next_cursor: null, has_more: false };
+    f.poll();
+    await flushed();
+    assert.deepEqual(chats, { questions: [{ id: "new" }] });
+    assert.equal(chats, thread);
   } finally {
     stop();
   }

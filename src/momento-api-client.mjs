@@ -3456,6 +3456,19 @@ export function createMomentoApiClient({
     return parsed ?? {};
   }
 
+  function questionPageItems(data) {
+    const items = Array.isArray(data) ? data : data?.items;
+    const nonBlank = (value) => typeof value === "string" && value.trim().length > 0;
+    if (data?.error || !Array.isArray(items)
+      || items.some((row) => !nonBlank(row?.id) || (row.status !== undefined && !nonBlank(row.status)))
+      || [data.next_cursor, data.nextCursor].some((value) => value != null && !nonBlank(value))
+      || [data.has_more, data.hasMore].some((value) => value !== undefined && typeof value !== "boolean")
+      || (data.total !== undefined && (!Number.isSafeInteger(data.total) || data.total < 0))) {
+      throw new Error("Invalid Momento questions page");
+    }
+    return items;
+  }
+
   async function listQuestions({ status = "open", project = null, threadKey = null, limit = 100 } = {}, signal, onEarlyError = null) {
     const effectiveLimit = typeof limit === "number" && Number.isFinite(limit) && limit > 0
       ? Math.floor(limit)
@@ -3485,11 +3498,7 @@ export function createMomentoApiClient({
         });
         // Only a valid empty page can remove cached questions. Reject the
         // whole read if even a later cursor returns a broken response.
-        const pageItems = Array.isArray(data) ? data : data?.items;
-        if (data?.error || !Array.isArray(pageItems)
-          || pageItems.some((item) => typeof item?.id !== "string" || !item.id.trim())) {
-          throw new Error("Invalid Momento questions page");
-        }
+        const pageItems = questionPageItems(data);
         let addedCount = 0;
         for (const item of pageItems) {
           const id = item?.id;
@@ -3498,10 +3507,8 @@ export function createMomentoApiClient({
           collected.push(item);
           addedCount += 1;
         }
-        const nextCursor = typeof data?.next_cursor === "string" && data.next_cursor.trim()
-          ? data.next_cursor.trim()
-          : (typeof data?.nextCursor === "string" && data.nextCursor.trim() ? data.nextCursor.trim() : null);
-        const hasExplicitTotal = typeof data?.total === "number" && Number.isFinite(data.total) && data.total >= 0;
+        const nextCursor = (data.next_cursor ?? data.nextCursor)?.trim();
+        const hasExplicitTotal = data.total !== undefined;
         const serverIndicatesMore = Boolean(
           data?.has_more === true
           || data?.hasMore === true

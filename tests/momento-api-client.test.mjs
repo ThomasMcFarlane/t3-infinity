@@ -1262,10 +1262,14 @@ test("mo-b2j0lj: only well-formed question pages can complete an inbox read", as
   for (page of [
     null, {}, { questions: [] }, { items: {} }, { error: "unavailable", items: [] }, { items: [null] },
     [{ id: " " }], { items: [{ id: "one" }], next_cursor: "next" },
+    { items: [], next_cursor: 42 }, { items: [], nextCursor: {} }, { items: [], next_cursor: " " },
+    { items: [], has_more: "true" }, { items: [], hasMore: 0 }, { items: [], has_more: null },
+    { items: [], total: "2" }, { items: [], total: -1 }, { items: [], total: 0.5 },
+    ...[{}, null, 1, false, " "].map((status) => [{ id: "one", status }]),
   ]) {
     await assert.rejects(client.listQuestions(), /Invalid Momento questions page/);
   }
-  for (page of [[], { items: [] }]) {
+  for (page of [[], { items: [] }, { items: [], nextCursor: null, hasMore: false, total: 0 }]) {
     const questions = await client.listQuestions();
     assert.deepEqual(questions, []);
     assert.equal(questions.__fetchMeta.complete, true);
