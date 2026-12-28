@@ -11,7 +11,8 @@ PRELOAD_IMPORTS = (
 )
 
 ROUTER_IMPORTS = (
-    'import {guardedReload as trialGuardedReload,getSharedReloadGuard as trialGetSharedReloadGuard}'
+    'import {guardedReload as trialGuardedReload,getSharedReloadGuard as trialGetSharedReloadGuard,'
+    'retryTransientImport as trialRetryTransientImport}'
     ' from "./reload-guard.mjs";\n'
 )
 
@@ -153,7 +154,10 @@ def patch_router_lazy_reload(code: str) -> str:
     ) = match.groups()
     replacement = (
         f"{load_fn}=()=>({promise_var}||={importer_var}().then({mod_var}=>{{{promise_var}=void 0,{comp_cache_var}={mod_var}[{export_name_var}??`default`]}})"
-        f".catch({catch_arg}=>{{"
+        f".catch(async {catch_arg}=>{{"
+        f"const trialRetry=typeof trialRetryTransientImport===`function`?await trialRetryTransientImport({importer_var}):{{ok:!1,error:{catch_arg}}};"
+        f"if(trialRetry.ok){{{promise_var}=void 0,{comp_cache_var}=trialRetry.value[{export_name_var}??`default`];return trialRetry.value}}"
+        f"{catch_arg}=trialRetry.error??{catch_arg};"
         f"const trialGuard=trialGetSharedReloadGuard?.();"
         f"if(trialGuard?.consumeRollbackClearedError?.({catch_arg})){{{promise_var}=void 0,{err_var}=void 0,{should_reload_var}=!1;return {load_fn}()}}"
         f"if({err_var}={catch_arg},{is_chunk_err_fn}({err_var})&&{err_var} instanceof Error&&typeof window<`u`&&typeof sessionStorage<`u`){{"

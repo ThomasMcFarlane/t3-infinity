@@ -768,6 +768,8 @@ class PatcherTests(unittest.TestCase):
         self.assertNotIn("return new Promise(()=>{})", patched_preload)
 
         patched_router = ns["ROUTER_IMPORTS"] + ns["patch_router_lazy_reload"](router_sample)
+        self.assertIn("retryTransientImport as trialRetryTransientImport", ns["ROUTER_IMPORTS"])
+        self.assertIn("trialRetryTransientImport", patched_router)
         self.assertIn("trialGuardedReload(", patched_router)
         self.assertIn("reason:`tanstack-router-reload`,autoReload:!1", patched_router)
         self.assertIn("trialGuard.waitForBannerDismiss(`tanstack-router-reload`)", patched_router)

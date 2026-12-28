@@ -58,6 +58,27 @@ const STICKY_DISMISS_REASONS = new Set([
 ]);
 const MAX_FAILED_CHUNK_KEYS = 20;
 
+/** Retry a lazy chunk import in place before showing the manual reload prompt. */
+export async function retryTransientImport(importer, {
+  attempts = 3,
+  delaysMs = Object.freeze([250, 500, 1000]),
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+} = {}) {
+  const maxAttempts = Math.max(1, Math.floor(Number(attempts) || 1));
+  let lastError;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      return { ok: true, value: await importer() };
+    } catch (error) {
+      lastError = error;
+      if (attempt + 1 >= maxAttempts) break;
+      const delay = Number(delaysMs[attempt]);
+      if (delay > 0) await sleep(delay);
+    }
+  }
+  return { ok: false, error: lastError };
+}
+
 export function isDesktopApp(win = globalThis.window ?? null) {
   if (!win) return false;
   return Boolean(win.desktopBridge) || win.location?.protocol === "t3code:";
@@ -1606,25 +1627,14 @@ export function createReloadGuard({
     // or the composer has unsent text/recent typing. On T3 Desktop (Electron),
     // always guard unload unless explicitly bypassed so pod-roll
     // reloadIgnoringCache() calls surface the manual "New version available"
-    // popup instead of silently wiping the renderer. A second idle unload
-    // within doubleUnloadWindowMs is allowed through ONLY when no update
-    // banner is currently active/pending, so clicking Close / menu Reload /
-    // Restore Default Frontend twice on the same version is never trapped,
-    // while repeated programmatic reloads cannot bypass an active update popup.
+    // popup instead of silently wiping the renderer. Repeated programmatic
+    // reloads stay blocked until the user explicitly chooses Reload.
     if (!blockReason && !desktop) return;
     const hasActiveBanner = Boolean(pendingReload && !pendingReload.dismissed);
-    if (desktop && !blockReason) {
-      const currentNow = now();
-      if (
-        !hasActiveBanner &&
-        currentNow >= lastDesktopBlockedUnloadAt &&
-        currentNow - lastDesktopBlockedUnloadAt <= doubleUnloadWindowMs
-      ) {
-        lastDesktopBlockedUnloadAt = -Infinity;
-        return;
-      }
-      lastDesktopBlockedUnloadAt = currentNow;
-    }
+    // Every programmatic Desktop unload is blocked. The old second-unload
+    // exception let Electron's forceReload through after a transient SSE blip.
+    // Only an explicit Reload button or keyboard shortcut grants a bypass.
+    if (desktop && !blockReason) lastDesktopBlockedUnloadAt = now();
     event?.preventDefault?.();
     if (event && typeof event === "object") {
       event.returnValue = "";

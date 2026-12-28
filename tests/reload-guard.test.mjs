@@ -25,6 +25,7 @@ import {
   isExplicitReloadOrCloseShortcut,
   readEditorText,
   readEmbeddedBuildVersion,
+  retryTransientImport,
 } from "../src/reload-guard.mjs";
 import {
   acquireVoiceSession,
@@ -1250,7 +1251,7 @@ test("mo-nfr1m4 desktop: uninstall removes capture keydown listener and clears b
   assert.ok(clearedCount > beforeCleared, "expected bypass timer to be cleared on uninstall");
 });
 
-test("mo-nfr1m4 R2-1: double idle beforeunload within 3000ms allows second unload on Desktop, respects expiry, and still blocks active voice/draft", async () => {
+test("mo-k52epx: repeated idle Desktop unloads stay blocked until explicit user reload", async () => {
   const composer = makeFakeElement({ tagName: "TEXTAREA", value: "" });
   const { documentImpl, windowImpl, body } = makeFakeDom({ editors: [composer] });
   windowImpl.location.protocol = "t3code:";
@@ -1284,13 +1285,13 @@ test("mo-nfr1m4 R2-1: double idle beforeunload within 3000ms allows second unloa
   assert.equal(body.children.length, 0);
   assert.equal(guard.hasPendingReload(), false);
 
-  // Second idle beforeunload within 3000ms is allowed straight through.
+  // A second idle unload is still blocked. This closes the forceReload gap.
   clock.advance(1_500);
   const second = makeBeforeUnloadEvent();
   windowImpl.dispatch("beforeunload", second);
-  assert.equal(second.defaultPrevented, false);
+  assert.equal(second.defaultPrevented, true);
 
-  // Third idle beforeunload is blocked again because the second unload reset the window.
+  // Repeated programmatic unloads remain blocked.
   const third = makeBeforeUnloadEvent();
   windowImpl.dispatch("beforeunload", third);
   assert.equal(third.defaultPrevented, true);
@@ -1317,6 +1318,25 @@ test("mo-nfr1m4 R2-1: double idle beforeunload within 3000ms allows second unloa
   assert.equal(draftSecond.defaultPrevented, true);
 
   guard.uninstall();
+});
+
+test("mo-k52epx: lazy imports retry in place before a manual prompt", async () => {
+  let attempts = 0;
+  const result = await retryTransientImport(async () => {
+    attempts += 1;
+    if (attempts < 3) throw new Error("temporary 503");
+    return { component: true };
+  }, { delaysMs: [0, 0] });
+  assert.deepEqual(result, { ok: true, value: { component: true } });
+  assert.equal(attempts, 3);
+
+  attempts = 0;
+  const failed = await retryTransientImport(async () => {
+    attempts += 1;
+    throw new Error("offline");
+  }, { attempts: 3, delaysMs: [0, 0] });
+  assert.equal(failed.ok, false);
+  assert.equal(attempts, 3);
 });
 
 test("mo-nfr1m4 R2-2: https web with active voice or draft still blocks beforeunload after Ctrl+R / Ctrl+W", () => {

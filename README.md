@@ -152,8 +152,8 @@ asset manifest (`assets.json`). A missing anchor stops the build.
   newer build is deployed. On T3 Desktop (`window.desktopBridge` /
   `t3code:` protocol), `beforeunload` stays armed even when idle so Electron
   pod-roll `reloadIgnoringCache()` calls are blocked and surface the popup
-  instead of wiping the window; clicking **Reload**, repeating an idle
-  unload within 3 seconds, or pressing Desktop reload shortcuts (`Cmd+R`,
+  instead of wiping the window; only clicking **Reload** or pressing
+  Desktop reload shortcuts (`Cmd+R`,
   `Ctrl+R`, `Cmd+Shift+R`, `Ctrl+Shift+R`, `F5`) temporarily bypasses the
   guard (Electron's `QuitHold.ts` also handles `Cmd+Q` in `before-input-event`
   and destroys the window after 1s; `Cmd+Q` is kept as harmless
