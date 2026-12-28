@@ -153,6 +153,24 @@ function readReloadGuardPending(doc, win) {
   }
 }
 
+function readRuntimeCounters(win) {
+  try {
+    const counters = win?.__t3TelemetryCounters;
+    if (!counters || typeof counters !== "object") {
+      return { threadCount: null, envCount: null };
+    }
+    const threadCount = Number.isFinite(counters.threadCount) && counters.threadCount >= 0
+      ? Math.round(counters.threadCount)
+      : null;
+    const envCount = Number.isFinite(counters.envCount) && counters.envCount >= 0
+      ? Math.round(counters.envCount)
+      : null;
+    return { threadCount, envCount };
+  } catch {
+    return { threadCount: null, envCount: null };
+  }
+}
+
 function readVisibilityState(doc) {
   try {
     const state = doc?.visibilityState;
@@ -294,6 +312,7 @@ export function createRendererTelemetry({
 
   function handleLoad() {
     const mem = readMemory(performanceImpl);
+    const counters = readRuntimeCounters(windowImpl);
     send({
       event: "load",
       sessionId,
@@ -304,6 +323,8 @@ export function createRendererTelemetry({
       heapUsedBytes: mem.heapUsedBytes,
       heapTotalBytes: mem.heapTotalBytes,
       heapLimitBytes: mem.heapLimitBytes,
+      threadCount: counters.threadCount,
+      envCount: counters.envCount,
       domNodes: readDomNodes(documentImpl),
       buildVersion: readBuildVersion(documentImpl, windowImpl),
     });
@@ -312,6 +333,7 @@ export function createRendererTelemetry({
   function handleHeartbeat() {
     if (disposed) return;
     const mem = readMemory(performanceImpl);
+    const counters = readRuntimeCounters(windowImpl);
     send({
       event: "heartbeat",
       sessionId,
@@ -319,6 +341,8 @@ export function createRendererTelemetry({
       heapUsedBytes: mem.heapUsedBytes,
       heapTotalBytes: mem.heapTotalBytes,
       heapLimitBytes: mem.heapLimitBytes,
+      threadCount: counters.threadCount,
+      envCount: counters.envCount,
       domNodes: readDomNodes(documentImpl),
       visibilityState: readVisibilityState(documentImpl),
     });

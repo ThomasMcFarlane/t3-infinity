@@ -160,6 +160,9 @@ def main(argv=None):
                      'trialPendingRequests=trialUsePendingRequests(),trialAllThreads=trialUseThreadShells(),trialProjects=trialUseProjects(),trialSections=useSidebarSections(Z),'
                      'trialDraftKeyForRef=(0,Z.useCallback)((envId,threadId)=>lc(Nd(envId,threadId)),[]),'
                      'trialDraftKeys=useDraftThreadKeys(Z,Xc,ri,trialDraftKeyForRef),'
+                     'trialTelemetryThreadCount=Array.isArray(trialAllThreads)?trialAllThreads.length:0,'
+                     'trialTelemetryEnvCount=a instanceof Set?a.size:Array.isArray(a)?a.length:0,'
+                     '_trialTelemetryCounters=(0,Z.useEffect)(()=>{if(typeof window!=="undefined"){window.__t3TelemetryCounters={threadCount:trialTelemetryThreadCount,envCount:trialTelemetryEnvCount};}},[trialTelemetryThreadCount,trialTelemetryEnvCount]),'
                      '_trialSeeded=(0,Z.useEffect)(()=>{autoSeedOrchestratorThreads(trialAllThreads,{getKey:RX,isSnoozed:thread=>Ph(thread,{now:Date.now()})});},[trialAllThreads]),[_,v]=ur')
         replace_once(
             '{pinnedThreads:M,activeThreads:N,workingThreads:P,snoozedThreads:F,settledThreads:I}=j,L;',
@@ -361,7 +364,7 @@ def main(argv=None):
             trialAllPendingKeys=trialPendingThreadKeys(trialPending),
             {approval:trialPendingApprovalKeys,input:trialPendingInputKeys}=sidebarRequestKeys(trialPending,ref=>lc(Nd(ref.environmentId,ref.threadId))),
             hasDescendantKey=(node,keySet)=>{if(!node||!keySet||!Array.isArray(node.children))return!1;for(const c of node.children){if(keySet.has(c.key)||hasDescendantKey(c,keySet))return!0;}return!1;},
-            trialThreadByKey=new Map([...trialAllThreads,...$t].map(e=>[RX(e),e])),
+            trialThreadByKey=(0,Z.useMemo)(()=>new Map([...trialAllThreads,...$t].map(e=>[RX(e),e])),[trialAllThreads,$t]),
             trialPendingDisplayGroups=buildPendingDisplayGroups(
               pendingThreadGroups(trialPending),
               trialPlacedPendingKeys,
@@ -464,7 +467,6 @@ def main(argv=None):
             'let Fs=Zt?',
             '''(0,Z.useEffect)(()=>{
               if(!Zt){setNativeThreadDropHandler(null);setSidebarHoverFrozen(false);return;}
-              const trialThreadByKey=new Map([...trialAllThreads,...$t].map(e=>[RX(e),e]));
               setNativeThreadDropHandler((threadKey,targetSec)=>{
                 const thread=trialThreadByKey.get(threadKey);
                 if(!thread)return;
@@ -482,7 +484,7 @@ def main(argv=None):
                 }
               });
               return ()=>setNativeThreadDropHandler(null);
-            });
+            },[Zt,trialThreadByKey,er,ia,Xa,ma,ga]);
             (0,Z.useEffect)(()=>()=>setSidebarHoverFrozen(false),[]);
             let Fs=(Zt||Yt)?''',
         )
@@ -694,6 +696,9 @@ def main(argv=None):
                      'trialPendingRequests=trialUsePendingRequests(),trialAllThreads=trialUseThreadShells(),trialProjects=trialUseProjects(),trialSections=useSidebarSections(Z),'
                      'trialDraftKeyForRef=(0,Z.useCallback)((envId,threadId)=>Hn(trialDraftKeyRef(envId,threadId)),[]),'
                      'trialDraftKeys=useDraftThreadKeys(Z,Ys,trialHasDraftContent,trialDraftKeyForRef),'
+                     'trialTelemetryThreadCount=Array.isArray(trialAllThreads)?trialAllThreads.length:0,'
+                     'trialTelemetryEnvCount=a instanceof Set?a.size:Array.isArray(a)?a.length:0,'
+                     '_trialTelemetryCounters=(0,Z.useEffect)(()=>{if(typeof window!=="undefined"){window.__t3TelemetryCounters={threadCount:trialTelemetryThreadCount,envCount:trialTelemetryEnvCount};}},[trialTelemetryThreadCount,trialTelemetryEnvCount]),'
                      '_trialSeeded=(0,Z.useEffect)(()=>{autoSeedOrchestratorThreads(trialAllThreads,{getKey:$Z,isSnoozed:thread=>qc(thread,{now:Date.now()})});},[trialAllThreads]),[_,v]=W')
         replace_once(
             '{pinnedThreads:M,activeThreads:N,workingThreads:P,snoozedThreads:F,settledThreads:I}=j,L;',
@@ -877,7 +882,7 @@ def main(argv=None):
             trialAllPendingKeys=trialPendingThreadKeys(trialPending),
             {approval:trialPendingApprovalKeys,input:trialPendingInputKeys}=sidebarRequestKeys(trialPending,ref=>Hn(C(ref.environmentId,ref.threadId))),
             hasDescendantKey=(node,keySet)=>{if(!node||!keySet||!Array.isArray(node.children))return!1;for(const c of node.children){if(keySet.has(c.key)||hasDescendantKey(c,keySet))return!0;}return!1;},
-            trialThreadByKey=new Map([...trialAllThreads,...an].map(e=>[$Z(e),e])),
+            trialThreadByKey=(0,Z.useMemo)(()=>new Map([...trialAllThreads,...an].map(e=>[$Z(e),e])),[trialAllThreads,an]),
             trialPendingDisplayGroups=buildPendingDisplayGroups(
               pendingThreadGroups(trialPending),
               trialPlacedPendingKeys,
@@ -970,9 +975,8 @@ def main(argv=None):
             'let Rs=$t?Ei.length>0?',
             '''(0,Z.useEffect)(()=>{
               if(!tn){setNativeThreadDropHandler(null);setSidebarHoverFrozen(false);return;}
-              const dropThreadByKey=new Map([...trialAllThreads,...an].map(e=>[$Z(e),e]));
               setNativeThreadDropHandler((threadKey,targetSec)=>{
-                const thread=dropThreadByKey.get(threadKey);
+                const thread=trialThreadByKey.get(threadKey);
                 if(!thread)return;
                 const ref=C(thread.environmentId,thread.id);
                 if(targetSec==="settled"){
@@ -988,7 +992,7 @@ def main(argv=None):
                 }
               });
               return ()=>setNativeThreadDropHandler(null);
-            });
+            },[tn,trialThreadByKey,dr,xa,fo,Aa,Ma]);
             (0,Z.useEffect)(()=>()=>setSidebarHoverFrozen(false),[]);
             const trialSearchKey=Ri(et,s=>s.key);
             (0,Z.useEffect)(()=>{

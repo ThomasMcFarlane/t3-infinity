@@ -358,8 +358,93 @@ function resolveProjectEntryIconUrl(project, { faviconCache = null, resolvedFavi
   return resolveEmbedSafeIconUrl(project.iconUrl, hostOrigin);
 }
 
+const PRE_SANITISED_THREAD_TITLES = new WeakSet();
+const PRE_SANITISED_PROJECT_ICONS = new WeakMap();
+const PROJECT_META_ICON_HASH = new WeakMap();
+const THREAD_TITLES_CACHE = new WeakMap();
+const THREAD_PROJECT_META_CACHE = new WeakMap();
+
+export const MAX_RESOLVED_FAVICONS = 128;
+export const MAX_RESOLVED_FAVICON_BYTES = 2 * 1024 * 1024;
+const FAVICON_REVISION_BATCH_MS = 50;
+
+function createStreamingHash() {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  let count = 0;
+  return {
+    update(value) {
+      const str = value == null ? "" : String(value);
+      count += 1;
+      for (let i = 0; i < str.length; i += 1) {
+        const ch = str.charCodeAt(i);
+        h1 ^= ch;
+        h1 = Math.imul(h1, 0x01000193) >>> 0;
+        h2 ^= (ch + ((i + 1) * 31)) >>> 0;
+        h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+      }
+      // Domain separator between fields so ["ab","c"] !== ["a","bc"].
+      h1 ^= 0xff;
+      h1 = Math.imul(h1, 0x01000193) >>> 0;
+      h2 ^= 0x1d;
+      h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+    },
+    digest() {
+      if (count === 0) return "";
+      return `h:${h1.toString(16).padStart(8, "0")}:${h2.toString(16).padStart(8, "0")}:${count}`;
+    },
+  };
+}
+
+function hashSingleString(value) {
+  if (typeof value !== "string" || value.length === 0) return "";
+  const h = createStreamingHash();
+  h.update(value);
+  return h.digest();
+}
+
+function estimateIconStringBytes(value) {
+  return typeof value === "string" ? value.length * 2 : 0;
+}
+
+function setBoundedFaviconEntry(map, key, value, {
+  maxEntries = MAX_RESOLVED_FAVICONS,
+  maxTotalBytes = MAX_RESOLVED_FAVICON_BYTES,
+} = {}) {
+  if (!value) {
+    return map.delete(key);
+  }
+  const prev = map.get(key) ?? null;
+  if (prev === value) {
+    // Refresh LRU order without triggering a revision bump.
+    map.delete(key);
+    map.set(key, value);
+    return false;
+  }
+  const valueBytes = estimateIconStringBytes(value);
+  if (valueBytes > maxTotalBytes) {
+    return false;
+  }
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  let totalBytes = 0;
+  for (const existing of map.values()) {
+    totalBytes += estimateIconStringBytes(existing);
+  }
+  while (map.size > maxEntries || (totalBytes > maxTotalBytes && map.size > 1)) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined || oldestKey === key) break;
+    totalBytes -= estimateIconStringBytes(map.get(oldestKey));
+    map.delete(oldestKey);
+  }
+  return true;
+}
+
 export function buildThreadTitlesMap(threadShells) {
   if (!Array.isArray(threadShells) || threadShells.length === 0) return null;
+  if (THREAD_TITLES_CACHE.has(threadShells)) {
+    return THREAD_TITLES_CACHE.get(threadShells);
+  }
   const titles = {};
   let count = 0;
   for (const thread of threadShells) {
@@ -380,7 +465,12 @@ export function buildThreadTitlesMap(threadShells) {
       count += 1;
     }
   }
-  return count > 0 ? titles : null;
+  const result = count > 0 ? titles : null;
+  if (result) {
+    PRE_SANITISED_THREAD_TITLES.add(result);
+  }
+  THREAD_TITLES_CACHE.set(threadShells, result);
+  return result;
 }
 
 export function buildProjectIconsMetadata(
@@ -409,7 +499,9 @@ export function buildProjectIconsMetadata(
     const projectKey = slugs[0] ?? projectName ?? null;
     const iconUrl = resolveProjectEntryIconUrl(project, { faviconCache, resolvedFavicons, hostOrigin });
     if (project.id) {
-      projectMetaById.set(String(project.id), { projectKey, projectName, projectIconUrl: iconUrl });
+      const metaEntry = { projectKey, projectName, projectIconUrl: iconUrl };
+      PROJECT_META_ICON_HASH.set(metaEntry, hashSingleString(iconUrl));
+      projectMetaById.set(String(project.id), metaEntry);
     }
     if (iconUrl) {
       resolvedEntries.push({ slugs, projectName, iconUrl });
@@ -458,18 +550,85 @@ export function buildProjectIconsMetadata(
       ?? null;
   }
 
+  const finalProjectIcons = iconCount > 0 ? projectIcons : null;
+  if (finalProjectIcons) {
+    PRE_SANITISED_PROJECT_ICONS.set(finalProjectIcons, hostOrigin ?? null);
+  }
+
   return {
     projectIconUrl: projectIconUrl ?? null,
-    projectIcons: iconCount > 0 ? projectIcons : null,
+    projectIcons: finalProjectIcons,
     projectMetaById,
   };
 }
 
-function serialiseStringRecordSignature(record) {
+export function serialiseStringRecordSignature(record) {
   if (!record || typeof record !== "object") return "";
   const keys = Object.keys(record).sort();
   if (keys.length === 0) return "";
-  return JSON.stringify(keys.map((key) => [key, record[key]]));
+  const hasher = createStreamingHash();
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    hasher.update(key);
+    hasher.update(record[key]);
+  }
+  return hasher.digest();
+}
+
+export function buildThreadProjectMetaMap(threadShells, projectMetaById) {
+  if (
+    !Array.isArray(threadShells)
+    || threadShells.length === 0
+    || !(projectMetaById instanceof Map)
+    || projectMetaById.size === 0
+  ) {
+    return { threadProjectMeta: new Map(), threadProjectMetaSignature: "" };
+  }
+  let byMeta = THREAD_PROJECT_META_CACHE.get(threadShells);
+  if (byMeta && byMeta.has(projectMetaById)) {
+    return byMeta.get(projectMetaById);
+  }
+  const map = new Map();
+  for (const thread of threadShells) {
+    if (!thread || typeof thread !== "object" || !thread.projectId) continue;
+    const projMeta = projectMetaById.get(String(thread.projectId));
+    if (!projMeta) continue;
+    const tid = typeof (thread.id ?? thread.threadId) === "string" ? (thread.id ?? thread.threadId).trim() : "";
+    if (!tid) continue;
+    const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
+    if (envId) {
+      map.set(`${envId}:${tid}`, projMeta);
+    }
+    if (!map.has(tid)) {
+      map.set(tid, projMeta);
+    }
+  }
+  let signature = "";
+  if (map.size > 0) {
+    const sortedKeys = [...map.keys()].sort();
+    const hasher = createStreamingHash();
+    for (let i = 0; i < sortedKeys.length; i += 1) {
+      const key = sortedKeys[i];
+      const projMeta = map.get(key);
+      hasher.update(key);
+      hasher.update(projMeta.projectKey ?? "");
+      hasher.update(projMeta.projectName ?? "");
+      const cachedIconHash = PROJECT_META_ICON_HASH.get(projMeta);
+      hasher.update(
+        typeof cachedIconHash === "string"
+          ? cachedIconHash
+          : hashSingleString(projMeta.projectIconUrl),
+      );
+    }
+    signature = hasher.digest();
+  }
+  const result = { threadProjectMeta: map, threadProjectMetaSignature: signature };
+  if (!byMeta) {
+    byMeta = new WeakMap();
+    THREAD_PROJECT_META_CACHE.set(threadShells, byMeta);
+  }
+  byMeta.set(projectMetaById, result);
+  return result;
 }
 
 function sanitiseStringRecord(record, valueTransform = (v) => (typeof v === "string" && v.trim() ? v.trim() : null)) {
@@ -526,12 +685,16 @@ export function buildWidgetContextMessage({
     ? globalThis.window.location.origin
     : null;
   const safeProjectIconUrl = resolveEmbedSafeIconUrl(projectIconUrl, hostOrigin);
-  const safeThreadTitles = sanitiseStringRecord(threadTitles, (value, key) =>
-    cleanHumanThreadTitle(value, { chatKey: key, threadId: key }),
-  );
-  const safeProjectIcons = sanitiseStringRecord(projectIcons, (value) =>
-    resolveEmbedSafeIconUrl(value, hostOrigin),
-  );
+  const safeThreadTitles = threadTitles && PRE_SANITISED_THREAD_TITLES.has(threadTitles)
+    ? threadTitles
+    : sanitiseStringRecord(threadTitles, (value, key) =>
+        cleanHumanThreadTitle(value, { chatKey: key, threadId: key }),
+      );
+  const safeProjectIcons = projectIcons && PRE_SANITISED_PROJECT_ICONS.get(projectIcons) === (hostOrigin ?? null)
+    ? projectIcons
+    : sanitiseStringRecord(projectIcons, (value) =>
+        resolveEmbedSafeIconUrl(value, hostOrigin),
+      );
   const payload = {
     protocol: WIDGET_PROTOCOL,
     type: "t3:widget_context",
@@ -4689,10 +4852,26 @@ export function ComposerWidgetSlot({
       return undefined;
     }
     let cancelled = false;
+    let initialSync = true;
+    let initialChanged = false;
+    let batchTimer = null;
     const unsubs = [];
     const hostOrigin = typeof globalThis.window?.location?.origin === "string"
       ? globalThis.window.location.origin
       : null;
+
+    const scheduleRevisionBump = () => {
+      if (cancelled) return;
+      if (initialSync) {
+        initialChanged = true;
+        return;
+      }
+      if (batchTimer !== null) return;
+      batchTimer = setTimeout(() => {
+        batchTimer = null;
+        if (!cancelled) setFaviconRevision((n) => n + 1);
+      }, FAVICON_REVISION_BATCH_MS);
+    };
 
     const recordUrl = (key, rawValue) => {
       if (cancelled) return;
@@ -4702,14 +4881,9 @@ export function ComposerWidgetSlot({
           ? rawValue.dataUrl
           : null;
       const nextUrl = resolveEmbedSafeIconUrl(rawUrl, hostOrigin);
-      const prevUrl = resolvedFaviconsRef.current.get(key) ?? null;
-      if (nextUrl === prevUrl) return;
-      if (nextUrl) {
-        resolvedFaviconsRef.current.set(key, nextUrl);
-      } else {
-        resolvedFaviconsRef.current.delete(key);
-      }
-      setFaviconRevision((n) => n + 1);
+      const changed = setBoundedFaviconEntry(resolvedFaviconsRef.current, key, nextUrl);
+      if (!changed) return;
+      scheduleRevisionBump();
     };
 
     for (const proj of faviconTargets) {
@@ -4732,8 +4906,16 @@ export function ComposerWidgetSlot({
         // Ignore individual favicon atom errors.
       }
     }
+    initialSync = false;
+    if (initialChanged && !cancelled) {
+      setFaviconRevision((n) => n + 1);
+    }
     return () => {
       cancelled = true;
+      if (batchTimer !== null) {
+        clearTimeout(batchTimer);
+        batchTimer = null;
+      }
       for (const unsub of unsubs) {
         try {
           unsub();
@@ -5009,35 +5191,10 @@ export function ComposerWidgetSlot({
   const {
     threadProjectMeta,
     threadProjectMetaSignature,
-  } = useMemoHook(() => {
-    const map = new Map();
-    if (!Array.isArray(threadShells) || threadShells.length === 0 || projectMetaById.size === 0) {
-      return { threadProjectMeta: map, threadProjectMetaSignature: "" };
-    }
-    const sigRows = [];
-    for (const thread of threadShells) {
-      if (!thread || typeof thread !== "object" || !thread.projectId) continue;
-      const projMeta = projectMetaById.get(String(thread.projectId));
-      if (!projMeta) continue;
-      const tid = typeof (thread.id ?? thread.threadId) === "string" ? (thread.id ?? thread.threadId).trim() : "";
-      if (!tid) continue;
-      const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
-      if (envId) {
-        const key = `${envId}:${tid}`;
-        map.set(key, projMeta);
-        sigRows.push([key, projMeta.projectKey ?? "", projMeta.projectName ?? "", projMeta.projectIconUrl ?? ""]);
-      }
-      if (!map.has(tid)) {
-        map.set(tid, projMeta);
-        sigRows.push([tid, projMeta.projectKey ?? "", projMeta.projectName ?? "", projMeta.projectIconUrl ?? ""]);
-      }
-    }
-    sigRows.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-    return {
-      threadProjectMeta: map,
-      threadProjectMetaSignature: sigRows.length > 0 ? JSON.stringify(sigRows) : "",
-    };
-  }, [threadShells, projectMetaById]);
+  } = useMemoHook(
+    () => buildThreadProjectMetaMap(threadShells, projectMetaById),
+    [threadShells, projectMetaById],
+  );
 
   const currentShell = resolveCurrentThreadShell(threadShells, { chatKey, threadId, environmentId });
   const identityKey = chatKey ?? threadId ?? null;

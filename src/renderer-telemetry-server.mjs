@@ -104,6 +104,8 @@ export function validateTelemetryPayload(raw) {
   const heapUsedBytes = sanitizeFiniteNumber(raw.heapUsedBytes);
   const heapTotalBytes = sanitizeFiniteNumber(raw.heapTotalBytes);
   const heapLimitBytes = sanitizeFiniteNumber(raw.heapLimitBytes);
+  const threadCount = sanitizeFiniteNumber(raw.threadCount, { min: 0, max: 1e7 });
+  const envCount = sanitizeFiniteNumber(raw.envCount, { min: 0, max: 1e4 });
   const domNodes = sanitizeFiniteNumber(raw.domNodes);
   const buildVersion = sanitizeString(raw.buildVersion, MAX_TELEMETRY_STRING_LENGTH);
   const visibilityState = sanitizeString(raw.visibilityState, 32);
@@ -129,6 +131,8 @@ export function validateTelemetryPayload(raw) {
       heapUsedBytes,
       heapTotalBytes,
       heapLimitBytes,
+      threadCount,
+      envCount,
       domNodes,
       buildVersion,
       visibilityState,
@@ -147,6 +151,10 @@ export class RendererTelemetryStore {
   #globalTimestamps = [];
   #counts = new Map();
   #latestHeapUsedBytes = null;
+  #latestHeapTotalBytes = null;
+  #latestHeapLimitBytes = null;
+  #latestThreadCount = null;
+  #latestEnvCount = null;
   #latestDomNodes = null;
 
   constructor({
@@ -205,12 +213,30 @@ export class RendererTelemetryStore {
     if (data.heapUsedBytes !== null) {
       this.#latestHeapUsedBytes = data.heapUsedBytes;
     }
+    if (data.heapTotalBytes !== null && data.heapTotalBytes !== undefined) {
+      this.#latestHeapTotalBytes = data.heapTotalBytes;
+    }
+    if (data.heapLimitBytes !== null && data.heapLimitBytes !== undefined) {
+      this.#latestHeapLimitBytes = data.heapLimitBytes;
+    }
+    if (data.threadCount !== null && data.threadCount !== undefined) {
+      this.#latestThreadCount = data.threadCount;
+    }
+    if (data.envCount !== null && data.envCount !== undefined) {
+      this.#latestEnvCount = data.envCount;
+    }
     if (data.domNodes !== null) {
       this.#latestDomNodes = data.domNodes;
     }
 
     const heapUsedMB = data.heapUsedBytes !== null
       ? Math.round((data.heapUsedBytes / (1024 * 1024)) * 10) / 10
+      : null;
+    const heapTotalMB = data.heapTotalBytes !== null && data.heapTotalBytes !== undefined
+      ? Math.round((data.heapTotalBytes / (1024 * 1024)) * 10) / 10
+      : null;
+    const heapLimitMB = data.heapLimitBytes !== null && data.heapLimitBytes !== undefined
+      ? Math.round((data.heapLimitBytes / (1024 * 1024)) * 10) / 10
       : null;
     const uptimeSec = data.uptimeMs !== null
       ? Math.round((data.uptimeMs / 1000) * 10) / 10
@@ -228,6 +254,10 @@ export class RendererTelemetryStore {
       domNodes: data.domNodes,
       uptimeSec,
     };
+    if (heapTotalMB !== null) logEntry.heapTotalMB = heapTotalMB;
+    if (heapLimitMB !== null) logEntry.heapLimitMB = heapLimitMB;
+    if (data.threadCount !== null && data.threadCount !== undefined) logEntry.threadCount = data.threadCount;
+    if (data.envCount !== null && data.envCount !== undefined) logEntry.envCount = data.envCount;
     if (data.prevUnloadAgeMs !== null) logEntry.prevUnloadAgeMs = data.prevUnloadAgeMs;
     if (data.buildVersion !== null) logEntry.buildVersion = data.buildVersion;
     if (data.visibilityState !== null) logEntry.visibilityState = data.visibilityState;
@@ -247,6 +277,22 @@ export class RendererTelemetryStore {
     lines.push("# TYPE t3_renderer_heap_used_bytes gauge");
     if (this.#latestHeapUsedBytes !== null) {
       lines.push(`t3_renderer_heap_used_bytes ${this.#latestHeapUsedBytes}`);
+    }
+    lines.push("# TYPE t3_renderer_heap_total_bytes gauge");
+    if (this.#latestHeapTotalBytes !== null) {
+      lines.push(`t3_renderer_heap_total_bytes ${this.#latestHeapTotalBytes}`);
+    }
+    lines.push("# TYPE t3_renderer_heap_limit_bytes gauge");
+    if (this.#latestHeapLimitBytes !== null) {
+      lines.push(`t3_renderer_heap_limit_bytes ${this.#latestHeapLimitBytes}`);
+    }
+    lines.push("# TYPE t3_renderer_thread_count gauge");
+    if (this.#latestThreadCount !== null) {
+      lines.push(`t3_renderer_thread_count ${this.#latestThreadCount}`);
+    }
+    lines.push("# TYPE t3_renderer_env_count gauge");
+    if (this.#latestEnvCount !== null) {
+      lines.push(`t3_renderer_env_count ${this.#latestEnvCount}`);
     }
     lines.push("# TYPE t3_renderer_dom_nodes gauge");
     if (this.#latestDomNodes !== null) {

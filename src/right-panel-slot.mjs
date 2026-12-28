@@ -28,6 +28,7 @@ import {
   parseAllowedWidgetUrl,
   readHostThemeCssVars,
   resolveWidgetId,
+  serialiseStringRecordSignature,
 } from "./composer-widget-slot.mjs";
 import { getVoiceDockStore } from "./voice-dock.mjs";
 import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
@@ -601,8 +602,14 @@ function isOpaqueOrMatchingIdTitle(key, title) {
   return false;
 }
 
+const RIGHT_PANEL_TITLES_CACHE = new WeakMap();
+const PRE_SANITISED_RIGHT_PANEL_TITLES = new WeakSet();
+
 export function buildRightPanelThreadTitlesMap(threadShells) {
   if (!Array.isArray(threadShells) || threadShells.length === 0) return null;
+  if (RIGHT_PANEL_TITLES_CACHE.has(threadShells)) {
+    return RIGHT_PANEL_TITLES_CACHE.get(threadShells);
+  }
   const titles = {};
   let count = 0;
   for (const thread of threadShells) {
@@ -613,7 +620,7 @@ export function buildRightPanelThreadTitlesMap(threadShells) {
     const rawTitle = typeof thread.title === "string" ? thread.title.trim() : "";
     const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
     const chatKey = envId ? `${envId}:${threadId}` : null;
-    if (!rawTitle || rawTitle === threadId || (chatKey && rawTitle === chatKey) || isOpaqueThreadId(rawTitle)) continue;
+    if (!rawTitle || isOpaqueOrMatchingIdTitle(chatKey ?? threadId, rawTitle)) continue;
     if (chatKey && chatKey !== "__proto__" && chatKey !== "constructor" && chatKey !== "prototype") {
       titles[chatKey] = rawTitle;
       count += 1;
@@ -623,11 +630,17 @@ export function buildRightPanelThreadTitlesMap(threadShells) {
       count += 1;
     }
   }
-  return count > 0 ? titles : null;
+  const result = count > 0 ? titles : null;
+  if (result) {
+    PRE_SANITISED_RIGHT_PANEL_TITLES.add(result);
+  }
+  RIGHT_PANEL_TITLES_CACHE.set(threadShells, result);
+  return result;
 }
 
 function sanitiseRightPanelThreadTitles(record) {
   if (!record || typeof record !== "object" || Array.isArray(record)) return null;
+  if (PRE_SANITISED_RIGHT_PANEL_TITLES.has(record)) return record;
   const out = {};
   let count = 0;
   for (const [k, v] of Object.entries(record)) {
@@ -638,7 +651,9 @@ function sanitiseRightPanelThreadTitles(record) {
     out[k] = trimmed;
     count += 1;
   }
-  return count > 0 ? out : null;
+  if (count === 0) return null;
+  PRE_SANITISED_RIGHT_PANEL_TITLES.add(out);
+  return out;
 }
 
 export function buildRightPanelContextMessage({
@@ -1319,19 +1334,40 @@ export function RightPanelSurfaceFrame({
     if (!allowThreadTitles) {
       return { resolvedThreadTitles: null, resolvedThreadTitlesSignature: "" };
     }
-    const computed = explicitThreadTitles && typeof explicitThreadTitles === "object"
-      ? explicitThreadTitles
+    const base = explicitThreadTitles && typeof explicitThreadTitles === "object"
+      ? sanitiseRightPanelThreadTitles(explicitThreadTitles)
       : buildRightPanelThreadTitlesMap(liveThreadShells);
-    const merged = computed ? { ...computed } : {};
-    if (typeof threadTitle === "string" && threadTitle.trim()) {
-      if (chatKey && !merged[chatKey]) merged[chatKey] = threadTitle.trim();
-      if (threadId && !merged[threadId]) merged[threadId] = threadTitle.trim();
+    const trimmedTitle = typeof threadTitle === "string" ? threadTitle.trim() : "";
+    const needsChatKey = Boolean(
+      trimmedTitle
+      && chatKey
+      && chatKey !== "__proto__"
+      && chatKey !== "constructor"
+      && chatKey !== "prototype"
+      && !isOpaqueOrMatchingIdTitle(chatKey, trimmedTitle)
+      && !(base && Object.prototype.hasOwnProperty.call(base, chatKey)),
+    );
+    const needsThreadId = Boolean(
+      trimmedTitle
+      && threadId
+      && threadId !== "__proto__"
+      && threadId !== "constructor"
+      && threadId !== "prototype"
+      && !isOpaqueOrMatchingIdTitle(threadId, trimmedTitle)
+      && !(base && Object.prototype.hasOwnProperty.call(base, threadId)),
+    );
+    let safe = base;
+    if (needsChatKey || needsThreadId) {
+      const merged = base ? { ...base } : {};
+      if (needsChatKey) merged[chatKey] = trimmedTitle;
+      if (needsThreadId) merged[threadId] = trimmedTitle;
+      PRE_SANITISED_RIGHT_PANEL_TITLES.add(merged);
+      safe = merged;
     }
-    const safe = sanitiseRightPanelThreadTitles(merged);
-    const sig = safe
-      ? Object.entries(safe).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}\0${v}`).join("\u0001")
-      : "";
-    return { resolvedThreadTitles: safe, resolvedThreadTitlesSignature: sig };
+    return {
+      resolvedThreadTitles: safe,
+      resolvedThreadTitlesSignature: serialiseStringRecordSignature(safe),
+    };
   }, [allowThreadTitles, explicitThreadTitles, liveThreadShells, chatKey, threadId, threadTitle]);
 
   const currentContext = React.useMemo(() => {

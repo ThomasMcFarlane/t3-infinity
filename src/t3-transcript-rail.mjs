@@ -739,7 +739,11 @@ export function T3TranscriptRail({
     ) {
       return;
     }
+    const MAX_RAIL_FAVICONS = 128;
+    const MAX_RAIL_FAVICON_BYTES = 2 * 1024 * 1024;
     let cancelled = false;
+    let initialSync = true;
+    let initialChanged = false;
     const unsubs = [];
 
     const recordUrl = (key, rawValue) => {
@@ -751,14 +755,33 @@ export function T3TranscriptRail({
             ? rawValue.dataUrl
             : null;
       const nextUrl = typeof rawUrl === "string" && isSafeIconUrl(rawUrl) ? rawUrl.trim() : null;
-      const prevUrl = resolvedFaviconsRef.current.get(key) ?? null;
+      const map = resolvedFaviconsRef.current;
+      const prevUrl = map.get(key) ?? null;
       if (nextUrl === prevUrl) return;
       if (nextUrl) {
-        resolvedFaviconsRef.current.set(key, nextUrl);
+        const entryBytes = nextUrl.length * 2;
+        if (entryBytes > MAX_RAIL_FAVICON_BYTES) return;
+        if (map.has(key)) map.delete(key);
+        map.set(key, nextUrl);
+        let totalBytes = 0;
+        for (const existing of map.values()) {
+          totalBytes += typeof existing === "string" ? existing.length * 2 : 0;
+        }
+        while (map.size > MAX_RAIL_FAVICONS || (totalBytes > MAX_RAIL_FAVICON_BYTES && map.size > 1)) {
+          const oldestKey = map.keys().next().value;
+          if (oldestKey === undefined || oldestKey === key) break;
+          const oldestVal = map.get(oldestKey);
+          totalBytes -= typeof oldestVal === "string" ? oldestVal.length * 2 : 0;
+          map.delete(oldestKey);
+        }
       } else {
-        resolvedFaviconsRef.current.delete(key);
+        map.delete(key);
       }
-      setFaviconRevision((n) => n + 1);
+      if (initialSync) {
+        initialChanged = true;
+      } else {
+        setFaviconRevision((n) => n + 1);
+      }
     };
 
     for (const proj of faviconTargets) {
@@ -778,6 +801,10 @@ export function T3TranscriptRail({
       } catch {
         // Ignore individual atom subscription errors.
       }
+    }
+    initialSync = false;
+    if (initialChanged && !cancelled) {
+      setFaviconRevision((n) => n + 1);
     }
 
     return () => {
