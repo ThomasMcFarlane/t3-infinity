@@ -8108,10 +8108,10 @@ export function NativeBottomPill({
 
     const qOk = qResult.status === "fulfilled" && Array.isArray(qResult.value);
     const iOk = iResult.status === "fulfilled" && (usePinnedFeed ? Boolean(iResult.value && typeof iResult.value === "object") : Array.isArray(iResult.value));
-    const qErr = qResult.status === "rejected" ? qResult.reason : null;
-    const iErr = iResult.status === "rejected" ? iResult.reason
-      : iResult.value?.unavailable
-        ? new Error(`Task updates unavailable for ${iResult.value.unavailable} project(s).`) : null;
+    // A cancelled read can reject independently of the outer signal. Keep
+    // the previous snapshot for that read and still report a real sibling error.
+    const qErr = qResult.status === "rejected" && qResult.reason?.name !== "AbortError" ? qResult.reason : null;
+    const iErr = iResult.status === "rejected" && iResult.reason?.name !== "AbortError" ? iResult.reason : null;
     const authErr = isMomentoAuthError(qErr)
       ? qErr
       : (isMomentoAuthError(iErr) ? iErr : null);
@@ -8698,7 +8698,10 @@ export function NativeBottomPill({
       }
     }
 
-    if (qOk && iOk) {
+    if (!firstErr && (!qOk || !iOk)) {
+      // A retry may have armed the outage deadline before it was cancelled.
+      resetOutageGraceState();
+    } else if (qOk && iOk) {
       // A settlement during backoff bypasses the usual SSE pending flag.
       const shouldRunPending = !canApplySnapshot || pendingSseRefreshRef.current;
       resetOutageGraceState();
@@ -8831,7 +8834,7 @@ export function NativeBottomPill({
         requestLiveRefresh(ac.signal);
       },
       onError: (err) => {
-        if (ac.signal.aborted || !isMountedRef.current || !err) return;
+        if (ac.signal.aborted || !isMountedRef.current || !err || err.name === "AbortError") return;
         const status = typeof err?.status === "number" ? err.status : null;
         const isTerminal4xx = status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
         if ((isMomentoAuthError(err) || isTerminal4xx) && !isTransientMomentoSyncError(err) && err?.code !== "token_backoff") {
