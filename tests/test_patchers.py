@@ -2324,6 +2324,14 @@ console.log("ok");
         self.assertRegex(css, r'\.t3-attention-icons\[data-t3-attention-kind="both"\]\s*\{[^}]*width: 21px;[^}]*height: 18px;')
         self.assertRegex(css, r'\.t3-attention-icon-approval\s*\{[^}]*inset: 0 0 auto auto;[^}]*z-index: 1;')
         self.assertIn(":has(.t3-attention-icons) > :first-child", css)
+        # mo-kmqbl4: keep attention icons visible on row/sidebar hover even when 0.1.19
+        # omits data-t3-attention-kind or hides via group-any-hover/sidebar-row:opacity-0.
+        self.assertIn("right: auto !important;", css)
+        self.assertIn(".t3-attention-icons {", css)
+        self.assertIn("group\\/sidebar-row", css)
+        # Ensure hover override does NOT require [data-t3-attention-kind] on [data-thread-item]
+        self.assertNotIn("[data-thread-item][data-t3-attention-kind] :is(.group\\/sidebar-status-slot", css)
+        self.assertIn(":is(.group\\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :first-child", css)
 
         # patch-pending imports renderSidebarAttentionIcons into main bundle
         self.assertIn("renderSidebarAttentionIcons", patch_pending)
