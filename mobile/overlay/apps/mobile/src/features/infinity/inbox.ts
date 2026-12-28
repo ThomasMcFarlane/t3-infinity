@@ -154,11 +154,39 @@ export function createInbox(
         listeners.delete(listener);
       };
     },
-    watchFeed(feed: (signal: AbortSignal) => void) {
-      feeds.add(feed);
-      if (session) feed(session.signal);
+    watchFeed(feed: (signal: AbortSignal) => Promise<void>) {
+      // Each focused scope owns its request. A burst of changes needs only
+      // one follow-up after that request has had a chance to publish.
+      let current: AbortController | undefined;
+      let queued = false;
+      async function update(signal: AbortSignal) {
+        if (signal.aborted) return;
+        if (current && !current.signal.aborted) {
+          queued = true;
+          return;
+        }
+        const request = new AbortController();
+        current = request;
+        queued = false;
+        const cancel = () => request.abort();
+        signal.addEventListener("abort", cancel, { once: true });
+        try {
+          await feed(request.signal);
+        } catch {
+          // Retain the last task feed until the next live update.
+        } finally {
+          signal.removeEventListener("abort", cancel);
+          if (current === request) {
+            current = undefined;
+            if (queued && !request.signal.aborted) void update(signal);
+          }
+        }
+      }
+      feeds.add(update);
+      if (session) void update(session.signal);
       return () => {
-        feeds.delete(feed);
+        feeds.delete(update);
+        current?.abort();
       };
     },
     retry: () => refresh(true),

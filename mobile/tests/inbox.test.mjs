@@ -363,6 +363,75 @@ test("stream events during a read and between retries respect the deadline until
   }
 });
 
+test("a slow task feed publishes during a busy stream and coalesces updates into one follow-up", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture(() => questions);
+  const reads = [];
+  const published = [];
+  const unsubscribe = f.store.watchFeed(async (signal) => {
+    const id = reads.push(signal);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    if (!signal.aborted) published.push(id);
+  });
+  const stop = f.store.start();
+  try {
+    await flushed();
+    for (let ms = 0; ms < 2000; ms += 100) {
+      if (ms % 200 === 0) f.live();
+      t.mock.timers.tick(100);
+      await flushed();
+    }
+    assert.deepEqual(published, [1, 2, 3, 4]);
+    assert.equal(reads.length, published.length + 1);
+    assert.ok(reads.every((signal) => !signal.aborted));
+    t.mock.timers.tick(500);
+    await flushed();
+    assert.deepEqual(published, [1, 2, 3, 4, 5]);
+    assert.equal(reads.length, 5);
+  } finally {
+    unsubscribe();
+    stop();
+  }
+});
+
+test("leaving a feed or backgrounding aborts its read and discards queued work", async () => {
+  const f = fixture(() => questions);
+  const reads = [];
+  const watch = () => f.store.watchFeed((signal) => {
+    const read = Promise.withResolvers();
+    reads.push({ signal, ...read });
+    return read.promise;
+  });
+  const stop = f.store.start();
+  const leaveChats = watch();
+  await flushed();
+  f.live();
+  leaveChats();
+  assert.ok(reads[0].signal.aborted);
+  const leaveThread = watch();
+  await flushed();
+  f.live();
+  stop();
+  assert.ok(reads[1].signal.aborted);
+  const stopAgain = f.store.start();
+  try {
+    reads[0].resolve();
+    reads[1].resolve();
+    await flushed();
+    assert.equal(reads.length, 3);
+    assert.equal(reads[2].signal.aborted, false);
+    f.live();
+    reads[2].reject(new Error("offline"));
+    await flushed();
+    assert.equal(reads.length, 4);
+    leaveThread();
+    assert.ok(reads[3].signal.aborted);
+    reads[3].resolve();
+  } finally {
+    stopAgain();
+  }
+});
+
 test("mobile thread and inbox feeds request status only for valid owner/repo keys", async () => {
   const { createMomentoApiClient, resolveProjectKey } = await import("../../src/momento-api-client.mjs");
   const paths = [];

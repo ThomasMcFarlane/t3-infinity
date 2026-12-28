@@ -66,27 +66,10 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
       context.projectKey = resolveProjectKey(context);
       if (!context.projectKey) return;
     }
-    let current: AbortController | undefined;
-    const unsubscribe = inbox.watchFeed((signal) => {
-      current?.abort();
-      const request = new AbortController();
-      current = request;
-      const cancel = () => request.abort();
-      signal.addEventListener("abort", cancel, { once: true });
-      void client
-        .loadPinnedFeedData(context, request.signal)
-        .then((data) => {
-          if (!request.signal.aborted) setFeed({ scope, data });
-        })
-        .catch(() => {
-          /* Retain the last task feed until the next live update. */
-        })
-        .finally(() => signal.removeEventListener("abort", cancel));
+    return inbox.watchFeed(async (signal) => {
+      const data = await client.loadPinnedFeedData(context, signal);
+      if (!signal.aborted) setFeed({ scope, data });
     });
-    return () => {
-      unsubscribe();
-      current?.abort();
-    };
   }, [focused, threadId, environmentId, workspacePath, scope]);
   return { ...snapshot, feed, focused, refresh: inbox.retry, resolve: inbox.resolve };
 }
