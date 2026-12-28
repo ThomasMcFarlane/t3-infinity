@@ -234,8 +234,13 @@ const questionMetadata = new WeakMap();
 function refreshQuestionLinks(doc, card, envelope, liveState, catalogue) {
   const id = card.getAttribute("data-t3-card-id");
   const live = id && liveState?.regularQuestions?.find(q => q?.id === id);
-  const source = live ? { ...live, ...envelope } : envelope ?? (id ? { id } : null);
-  const metadata = normaliseQuestionBlockMetadata(source, catalogue);
+  // Legacy card IDs come from prose and are never sufficient to create a
+  // Momento URL. A structured card envelope or an exact live question record
+  // is required before question metadata can produce external links.
+  const source = live ? { ...live, ...envelope } : envelope;
+  const metadata = normaliseQuestionBlockMetadata(source, catalogue, {
+    allowQuestionId: Boolean(live || envelope),
+  });
   const key = JSON.stringify(metadata);
   if (questionMetadata.get(card) === key) return;
   questionMetadata.set(card, key);
