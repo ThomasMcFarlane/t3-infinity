@@ -4299,7 +4299,7 @@ export function VoiceTranscriptPopover({
     if (typeof MO === "function") {
       const layerEl = layerRef?.current ?? null;
       if (layerEl) {
-        const observedItems = new Set();
+        const observedItems = new WeakSet();
         const observeOverlayItems = () => {
           if (typeof layerEl.querySelectorAll !== "function") return;
           for (const itemEl of layerEl.querySelectorAll(".t3-warm-embed-item")) {
@@ -4634,7 +4634,7 @@ function HostedInsetVoiceDock({
     let mo = null;
     const MO = win?.MutationObserver ?? globalThis.MutationObserver;
     if (typeof MO === "function" && layerEl) {
-      const observedItems = new Set();
+      const observedItems = new WeakSet();
       const observeOverlayItems = () => {
         if (typeof layerEl.querySelectorAll !== "function") return;
         for (const itemEl of layerEl.querySelectorAll(".t3-warm-embed-item")) {
