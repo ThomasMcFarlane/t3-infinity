@@ -23,7 +23,9 @@
  */
 
 import {
+  createRuntimeVersionsStore,
   getRuntimeVersionsStore,
+  isLoopbackHost,
   getResourceBarState,
   formatResourcePercent,
 } from "./runtime-versions.mjs";
@@ -91,11 +93,7 @@ function isLoopbackOrEmptyUrl(urlStr) {
   } catch {
     return true;
   }
-  if (!host) return true;
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (host === "::1" || host === "[::1]" || host === "0.0.0.0") return true;
-  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
-  return false;
+  return isLoopbackHost(host);
 }
 
 /**
@@ -691,95 +689,17 @@ export function createDrawerStateController(storage = null, key = STORAGE_KEY_OP
   };
 }
 
-/**
- * Lightweight optional telemetry store reading `environments` / `nodes` from
- * `GET /api/runtime-versions`. Gracefully returns empty Map if unavailable.
- */
-export function createEnvironmentTelemetryStore({
-  fetchImpl = typeof globalThis.fetch === "function"
-    ? (...args) => globalThis.fetch(...args)
-    : null,
-  url = "/api/runtime-versions",
-  pollIntervalMs = 60_000,
-  timeoutMs = 12_000,
-} = {}) {
-  let telemetryMap = new Map();
-  let timer = null;
-  let inFlight = null;
-  let listeners = new Set();
-
-  function notify() {
-    for (const listener of listeners) {
-      try {
-        listener(telemetryMap);
-      } catch {
-        // Isolate subscriber errors.
-      }
-    }
+// The live presentations hook supplies HTTP display URLs for bearer and
+// primary connections. SSH labels and relays are not HTTP endpoints.
+function connectedOrigins(environments, primaryEnvironmentId) {
+  const origins = [];
+  for (const env of environments) {
+    if (!isEnvironmentEnabled(env) || isLocalEnvironmentEntry(env, primaryEnvironmentId)
+        || !getEnvironmentConnectionStatus(env).connected) continue;
+    const target = env.entry?.target ?? env.target;
+    origins.push(env.displayUrl || target?.httpBaseUrl);
   }
-
-  async function refresh() {
-    if (!fetchImpl || inFlight) return inFlight;
-    const controller =
-      typeof AbortController === "function" ? new AbortController() : null;
-    const timeoutId =
-      controller && timeoutMs > 0
-        ? setTimeout(() => controller.abort(), timeoutMs)
-        : null;
-
-    inFlight = (async () => {
-      try {
-        const res = await fetchImpl(url, {
-          method: "GET",
-          headers: { Accept: "application/json" },
-          signal: controller ? controller.signal : undefined,
-        });
-        if (!res || !res.ok) return telemetryMap;
-        const json = await res.json();
-        telemetryMap = extractEnvironmentTelemetryMap(json);
-        notify();
-      } catch {
-        // Telemetry is optional; degrade gracefully without spamming errors.
-      } finally {
-        if (timeoutId !== null) clearTimeout(timeoutId);
-        inFlight = null;
-      }
-      return telemetryMap;
-    })();
-    return inFlight;
-  }
-
-  function start() {
-    if (timer !== null || !fetchImpl) return;
-    void refresh();
-    if (pollIntervalMs > 0) {
-      timer = setInterval(() => {
-        void refresh();
-      }, pollIntervalMs);
-    }
-  }
-
-  function stop() {
-    if (timer !== null) {
-      clearInterval(timer);
-      timer = null;
-    }
-  }
-
-  return {
-    getSnapshot() {
-      return telemetryMap;
-    },
-    refresh,
-    subscribe(listener) {
-      listeners.add(listener);
-      if (listeners.size === 1) start();
-      return () => {
-        listeners.delete(listener);
-        if (listeners.size === 0) stop();
-      };
-    },
-  };
+  return origins;
 }
 
 let sharedController = null;
@@ -794,6 +714,12 @@ function getSharedController() {
 
 export function createRuntimeVersionsTelemetryAdapter(rtStore = getRuntimeVersionsStore()) {
   return {
+    async refresh() {
+      return extractEnvironmentTelemetryMap(await rtStore.refresh());
+    },
+    setEnvironments(environments, primaryEnvironmentId) {
+      rtStore.setRemoteOrigins(connectedOrigins(environments, primaryEnvironmentId));
+    },
     getSnapshot() {
       return extractEnvironmentTelemetryMap(rtStore.getSnapshot());
     },
@@ -805,10 +731,19 @@ export function createRuntimeVersionsTelemetryAdapter(rtStore = getRuntimeVersio
   };
 }
 
-function getSharedTelemetryStore() {
-  if (!sharedTelemetryStore) {
-    sharedTelemetryStore = createRuntimeVersionsTelemetryAdapter(getRuntimeVersionsStore());
+// Use the shared poller by default. Explicit test/standalone options still
+// create an isolated store and use the same desktop resolution and failover.
+export function createEnvironmentTelemetryStore({ url, timeoutMs, ...options } = {}) {
+  if (!url && timeoutMs === undefined && !Object.keys(options).length) {
+    return createRuntimeVersionsTelemetryAdapter();
   }
+  const store = createRuntimeVersionsStore({ ...options, fetchTimeoutMs: timeoutMs });
+  if (url) store.setRemoteOrigins([url]);
+  return createRuntimeVersionsTelemetryAdapter(store);
+}
+
+function getSharedTelemetryStore() {
+  if (!sharedTelemetryStore) sharedTelemetryStore = createEnvironmentTelemetryStore();
   return sharedTelemetryStore;
 }
 
@@ -887,6 +822,9 @@ export function createEnvironmentsDrawerComponents({
       typeof dismissalState?.[1] === "function" ? dismissalState[1] : null;
     const retryNowFn =
       typeof useRetryConnection === "function" ? useRetryConnection() : null;
+    React.useEffect(() => {
+      resolvedTelemetry.setEnvironments?.(rawEnvironments, primaryEnvironmentId);
+    }, [rawEnvironments, primaryEnvironmentId]);
     const telemetryMap = useSharedTelemetry(React, resolvedTelemetry);
     const [clockTick, setClockTick] = React.useState(() => Date.now());
     React.useEffect(() => {

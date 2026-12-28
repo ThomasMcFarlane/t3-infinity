@@ -183,38 +183,50 @@ function normalizeResources(raw) {
   };
 }
 
-/**
- * Resolve the HTTP origin for /api/runtime-versions.
- * - On web origins (https://t3.dynacom.dev, https://t3.*.dynacom.dev, http://*): same-origin.
- * - On T3 Desktop (t3code://app): reuse window.desktopBridge.getLocalEnvironmentBootstraps()
- *   primary entry httpBaseUrl (same source as upstream 0.1.17 KZt/GZt).
- */
-export function resolveRuntimeVersionsUrl(win = typeof window !== "undefined" ? window : null) {
-  if (!win) return null;
+export function isLoopbackHost(hostname) {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  return !host || host === "localhost" || host.endsWith(".localhost")
+    || host === "[::1]" || host === "[::]" || host === "0.0.0.0"
+    || /^127\.\d+\.\d+\.\d+$/.test(host);
+}
+
+function httpOrigin(value, remoteOnly = false) {
+  if (!nonEmptyString(value)) return null;
   try {
-    const loc = win.location;
-    if (loc && (loc.protocol === "http:" || loc.protocol === "https:")) {
-      return RUNTIME_VERSIONS_PATH;
-    }
-    const bootstraps = typeof win.desktopBridge?.getLocalEnvironmentBootstraps === "function"
-      ? win.desktopBridge.getLocalEnvironmentBootstraps()
-      : [];
-    const primary = Array.isArray(bootstraps)
-      ? bootstraps.find((entry) => entry && entry.id === "primary" && typeof entry.httpBaseUrl === "string" && entry.httpBaseUrl.trim())
-      : null;
-    if (primary) {
-      const parsed = new URL(primary.httpBaseUrl.trim());
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-        parsed.pathname = RUNTIME_VERSIONS_PATH;
-        parsed.search = "";
-        parsed.hash = "";
-        return parsed.toString();
-      }
-    }
+    const url = new URL(value);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (url.username || url.password || (remoteOnly && isLoopbackHost(url.hostname))) return null;
+    return url.origin;
   } catch {
     return null;
   }
-  return null;
+}
+
+function remoteOrigins(values) {
+  return [...new Set(values.map(value => httpOrigin(value, true)).filter(Boolean))];
+}
+
+// Never resolve a relative URL against the desktop custom protocol.
+function runtimeUrls(win, origins) {
+  const urls = origins.map(origin => origin + RUNTIME_VERSIONS_PATH);
+  const location = win?.location;
+  if (location?.protocol === "http:" || location?.protocol === "https:") {
+    if (!origins.includes(location.origin)) urls.push(RUNTIME_VERSIONS_PATH);
+  } else {
+    try {
+      const entries = win?.desktopBridge?.getLocalEnvironmentBootstraps?.();
+      const primary = Array.isArray(entries) && entries.find(entry => entry?.id === "primary");
+      const origin = httpOrigin(primary?.httpBaseUrl);
+      if (origin && !origins.includes(origin)) urls.push(origin + RUNTIME_VERSIONS_PATH);
+    } catch {
+      // A missing or unavailable bridge must not suppress remote candidates.
+    }
+  }
+  return urls;
+}
+
+export function resolveRuntimeVersionsUrl(win = globalThis.window, origins = []) {
+  return runtimeUrls(win, remoteOrigins(origins))[0] ?? null;
 }
 
 /**
@@ -680,6 +692,7 @@ export function createRuntimeVersionsStore({
   let lastSuccessAt = 0;
   let lastAttemptAt = 0;
   let consecutiveFailures = 0;
+  let origins = [];
   let inFlight = null;
   let timer = null;
   let visibilityBound = false;
@@ -723,61 +736,68 @@ export function createRuntimeVersionsStore({
     }
   }
 
+  async function fetchCandidate(url, request) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    request.controller = controller;
+    let timeoutId = null;
+    try {
+      if (controller && fetchTimeoutMs > 0 && typeof setTimeoutImpl === "function") {
+        timeoutId = setTimeoutImpl(() => controller.abort(), fetchTimeoutMs);
+        timeoutId?.unref?.();
+      }
+      const response = await fetchImpl(url, { signal: controller?.signal, credentials: "omit" });
+      if (!response?.ok) return null;
+      return normalizeRuntimeVersionsPayload(await response.json());
+    } catch {
+      // Offline, timed out, or a successful SPA fallback containing HTML.
+      return null;
+    } finally {
+      if (timeoutId !== null && typeof clearTimeoutImpl === "function") clearTimeoutImpl(timeoutId);
+    }
+  }
+
   async function refresh() {
-    if (inFlight) return inFlight;
+    if (inFlight) return inFlight.promise;
     if (!fetchImpl) return snapshot;
-    const url = resolveRuntimeVersionsUrl(win);
-    if (!url) return snapshot;
+    const urls = runtimeUrls(win, origins);
+    if (!urls.length) return snapshot;
 
     lastAttemptAt = nowImpl();
-    inFlight = (async () => {
-      const controller = typeof AbortController === "function" ? new AbortController() : null;
-      let timeoutId = null;
-      try {
-        if (controller && fetchTimeoutMs > 0 && typeof setTimeoutImpl === "function") {
-          timeoutId = setTimeoutImpl(() => {
-            try {
-              controller.abort();
-            } catch {
-              // Ignore abort errors.
-            }
-          }, fetchTimeoutMs);
-          if (timeoutId && typeof timeoutId.unref === "function") {
-            timeoutId.unref();
-          }
-        }
-        // Simple CORS GET with no custom headers or credentials.
-        const response = controller
-          ? await fetchImpl(url, { signal: controller.signal })
-          : await fetchImpl(url);
-        if (!response || !response.ok) {
-          recordFailure();
-          return snapshot;
-        }
-        const json = await response.json();
-        const normalized = normalizeRuntimeVersionsPayload(json);
-        if (!normalized) {
-          recordFailure();
-          return snapshot;
-        }
+    const request = {};
+    inFlight = request;
+    request.promise = (async () => {
+      for (const url of urls) {
+        const normalized = await fetchCandidate(url, request);
+        if (request !== inFlight) return snapshot;
+        if (!normalized) continue;
         consecutiveFailures = 0;
         lastSuccessAt = nowImpl();
         snapshot = { ...normalized, receivedAtMs: lastSuccessAt };
         notify();
         return snapshot;
-      } catch {
-        // Degrade silently on 404/5xx/timeout/offline/parse errors.
-        recordFailure();
-        return snapshot;
-      } finally {
-        if (timeoutId !== null && typeof clearTimeoutImpl === "function") {
-          clearTimeoutImpl(timeoutId);
-        }
-        inFlight = null;
       }
-    })();
+      // Back off once per failed poll, even when several origins failed.
+      recordFailure();
+      return snapshot;
+    })().finally(() => {
+      if (request === inFlight) inFlight = null;
+    });
+    return request.promise;
+  }
 
-    return inFlight;
+  function setRemoteOrigins(values) {
+    const next = remoteOrigins(values);
+    if (next.length === origins.length && next.every((value, i) => value === origins[i])) return;
+    origins = next;
+    // The environment catalogue can arrive after a loopback request has started.
+    inFlight?.controller?.abort();
+    inFlight = null;
+    consecutiveFailures = 0;
+    if (snapshot) {
+      snapshot = null;
+      notify();
+    }
+    if (listeners.size && !isHidden()) void refresh();
   }
 
   function onVisibilityChange() {
@@ -849,6 +869,7 @@ export function createRuntimeVersionsStore({
     subscribe,
     getSnapshot,
     getThreadEntry,
+    setRemoteOrigins,
     refresh,
     stop: stopPolling,
   };
