@@ -102,6 +102,149 @@ import {
 
 export { DEFAULT_DURATION_STOPS_SECS, resolveDurationControlSpec };
 
+const QUESTION_TIME_MINUTE_MS = 60_000;
+const QUESTION_TIME_HOUR_MS = 3_600_000;
+const QUESTION_TIME_DAY_MS = 86_400_000;
+const MAX_QUESTION_DATE_MS = 8_640_000_000_000_000;
+
+function readDateDigits(value, start, count) {
+  if (start + count > value.length) return -1;
+  let result = 0;
+  for (let index = start; index < start + count; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 48 || code > 57) return -1;
+    result = result * 10 + code - 48;
+  }
+  return result;
+}
+
+function isLeapQuestionYear(year) {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+function daysInQuestionMonth(year, month) {
+  if (month === 2) return isLeapQuestionYear(year) ? 29 : 28;
+  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+  return 31;
+}
+
+function buildQuestionDateMs(year, month, day, hour, minute, second, millisecond, offsetMinutes) {
+  // setUTCFullYear preserves years 0000–0099, which Date.UTC maps to 1900–1999.
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, second, millisecond);
+  const timestamp = date.getTime() - offsetMinutes * QUESTION_TIME_MINUTE_MS;
+  return Number.isFinite(timestamp) && Math.abs(timestamp) <= MAX_QUESTION_DATE_MS ? timestamp : NaN;
+}
+
+function parseQuestionCreatedAtMs(value) {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || Math.abs(value) > MAX_QUESTION_DATE_MS) return NaN;
+    return new Date(value).getTime();
+  }
+  if (typeof value !== "string") return NaN;
+
+  const length = value.length;
+  if (length < 10) return NaN;
+  const year = readDateDigits(value, 0, 4);
+  const month = readDateDigits(value, 5, 2);
+  const day = readDateDigits(value, 8, 2);
+  if (
+    year < 0
+    || value[4] !== "-"
+    || value[7] !== "-"
+    || month < 1
+    || month > 12
+    || day < 1
+    || day > daysInQuestionMonth(year, month)
+  ) return NaN;
+  if (length === 10) return buildQuestionDateMs(year, month, day, 0, 0, 0, 0, 0);
+  if (value[10] !== "T" && value[10] !== " ") return NaN;
+  if (length < 17 || value[13] !== ":") return NaN;
+
+  const hour = readDateDigits(value, 11, 2);
+  const minute = readDateDigits(value, 14, 2);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return NaN;
+  let index = 16;
+  let second = 0;
+  let millisecond = 0;
+  if (value[index] === ":") {
+    second = readDateDigits(value, index + 1, 2);
+    if (second < 0 || second > 59) return NaN;
+    index += 3;
+    if (value[index] === ".") {
+      index += 1;
+      const fractionStart = index;
+      // Validate all digits, retaining only tenths, hundredths and thousandths.
+      let place = 100;
+      while (index < length) {
+        const code = value.charCodeAt(index);
+        if (code < 48 || code > 57) break;
+        if (place >= 1) {
+          millisecond += (code - 48) * place;
+          place /= 10;
+        }
+        index += 1;
+      }
+      if (index === fractionStart) return NaN;
+    }
+  }
+
+  let offsetMinutes = 0;
+  const zone = value[index];
+  if (zone === "Z") {
+    if (index + 1 !== length) return NaN;
+  } else if (zone === "+" || zone === "-") {
+    if (index + 6 !== length || value[index + 3] !== ":") return NaN;
+    const offsetHour = readDateDigits(value, index + 1, 2);
+    const offsetMinute = readDateDigits(value, index + 4, 2);
+    if (offsetHour < 0 || offsetHour > 23 || offsetMinute < 0 || offsetMinute > 59) return NaN;
+    offsetMinutes = offsetHour * 60 + offsetMinute;
+    if (zone === "-") offsetMinutes = -offsetMinutes;
+  } else {
+    return NaN;
+  }
+  return buildQuestionDateMs(year, month, day, hour, minute, second, millisecond, offsetMinutes);
+}
+
+function formatQuestionAskedTimeTitle(date) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Bangkok",
+    year: "numeric",
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(date);
+  return `Asked ${parts} ICT (${date.toISOString()} UTC)`;
+}
+
+/**
+ * Format structured Momento question creation time for the compact pill UI.
+ * Future timestamps are clamped to zero age to tolerate small clock skews.
+ */
+export function formatQuestionAskedTime(createdAt, nowMs = Date.now()) {
+  const createdMs = parseQuestionCreatedAtMs(createdAt);
+  if (!Number.isFinite(createdMs) || !Number.isFinite(nowMs)) return null;
+  const date = new Date(createdMs);
+  const ageMs = Math.max(0, nowMs - createdMs);
+  let label = "just now";
+  if (ageMs >= QUESTION_TIME_DAY_MS) {
+    label = `${Math.floor(ageMs / QUESTION_TIME_DAY_MS)}d ago`;
+  } else if (ageMs >= QUESTION_TIME_HOUR_MS) {
+    label = `${Math.floor(ageMs / QUESTION_TIME_HOUR_MS)}h ago`;
+  } else if (ageMs >= QUESTION_TIME_MINUTE_MS) {
+    label = `${Math.floor(ageMs / QUESTION_TIME_MINUTE_MS)}m ago`;
+  }
+  return {
+    label,
+    title: formatQuestionAskedTimeTitle(date),
+    iso: date.toISOString(),
+  };
+}
+
 const EMPTY_LIST = Object.freeze([]);
 const EMPTY_FEED_STATE = Object.freeze({
   loaded: false,
@@ -8989,16 +9132,30 @@ export function NativeBottomPill({
         if (evtType === "question.opened" || evtType === "question.created") {
           if (qId) {
             settledQuestionIdsRef.current.delete(qId);
+            const candidateCreatedAt = Object.prototype.hasOwnProperty.call(mergedTarget, "created_at")
+              ? mergedTarget.created_at
+              : evt?.created_at;
+            const hasValidCreatedAt = Number.isFinite(parseQuestionCreatedAtMs(candidateCreatedAt));
             const syntheticQuestion = {
               status: "open",
               prompts: [],
               ...mergedTarget,
               id: qId,
             };
+            if (hasValidCreatedAt) syntheticQuestion.created_at = candidateCreatedAt;
+            else delete syntheticQuestion.created_at;
             const prevList = rawQuestionsRef.current;
-            const exists = prevList.some((item) => item?.id === qId);
-            const nextList = exists ? prevList : [syntheticQuestion, ...prevList];
-            if (!exists) {
+            const index = prevList.findIndex((item) => item?.id === qId);
+            let nextList = prevList;
+            if (index === -1) {
+              nextList = [syntheticQuestion, ...prevList];
+            } else {
+              // A repeat event may only carry a timestamp. Keep hydrated prompts and drafts.
+              if (hasValidCreatedAt && candidateCreatedAt !== prevList[index].created_at) {
+                nextList = prevList.with(index, { ...prevList[index], created_at: candidateCreatedAt });
+              }
+            }
+            if (nextList !== prevList) {
               rawQuestionsRef.current = nextList;
               setRawQuestions(nextList);
             }
@@ -11346,6 +11503,7 @@ export function NativeBottomPill({
               const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
               const qProject = question.project ?? projectKey ?? null;
               const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
+              const askedTime = formatQuestionAskedTime(question.created_at, effectiveNowMs);
               const openDetail = (event) => {
                 stopEvent(event);
                 lockedOpenTabRef.current = "input";
@@ -11385,7 +11543,17 @@ export function NativeBottomPill({
                   }, "main"),
                   jsx("span", {
                     className: "ast-row-meta",
-                    children: promptCount === 1 ? "1 question" : `${promptCount} questions`,
+                    children: [
+                      ...(askedTime
+                        ? [jsx("time", {
+                          className: "ast-question-asked-time",
+                          dateTime: askedTime.iso,
+                          title: askedTime.title,
+                          children: askedTime.label,
+                        }, "asked")]
+                        : []),
+                      promptCount === 1 ? "1 question" : `${promptCount} questions`,
+                    ],
                   }, "cnt"),
                 ],
               }, question.id);
@@ -11427,6 +11595,7 @@ export function NativeBottomPill({
         const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
         const qProject = question.project ?? projectKey ?? null;
         const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
+        const askedTime = formatQuestionAskedTime(question.created_at, effectiveNowMs);
         const effectiveQDrafts = { ...qDrafts };
         let hasOverLimitMarkdownCommentAny = false;
         let hasOverLimitMarkdownCommentCurrent = false;
@@ -11522,6 +11691,14 @@ export function NativeBottomPill({
                           jsx("span", { className: "ast-qmeta-sep", "aria-hidden": "true", children: "·" }, "sep"),
                           jsx("span", { className: "ast-qmeta-count", children: `Question ${stepIndex + 1} of ${qPrompts.length}` }, "step"),
                         ]
+                        : []),
+                      ...(askedTime
+                        ? [jsx("time", {
+                          className: "ast-question-asked-time ast-question-asked-time-detail",
+                          dateTime: askedTime.iso,
+                          title: askedTime.title,
+                          children: askedTime.label,
+                        }, "asked")]
                         : []),
                       jsx("span", {
                         className: "ast-qmeta-links",
