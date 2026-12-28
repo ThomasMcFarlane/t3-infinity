@@ -465,6 +465,37 @@ test("mo-cbcx5p: SIGTERM ends watches immediately, refuses late watches, flips /
   );
 });
 
+test("mo-wf36ih: desktop watch is an unbuffered, timeout-free SSE stream", async () => {
+  await withServer(
+    () => ({}),
+    async ({ baseUrl }) => {
+      const response = await fetch(`${baseUrl}/@t3code/desktop-frontend`, {
+        headers: { [challengeHeader]: "11223344556677889900aabbccddeeff" },
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("content-type"), "text/event-stream; charset=utf-8");
+      assert.equal(response.headers.get("cache-control"), "no-cache, no-transform");
+      assert.equal(response.headers.get("x-accel-buffering"), "no");
+
+      const reader = response.body.getReader();
+      const first = await reader.read();
+      assert.equal(first.done, false);
+      assert.match(new TextDecoder().decode(first.value), /: connected\n\n/);
+
+      // Read a heartbeat after the initial frame. This proves the stream uses
+      // comment frames that keep the desktop watcher alive without dispatching
+      // a user-visible event.
+      const heartbeat = await Promise.race([
+        reader.read(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("SSE heartbeat timeout")), 20_000)),
+      ]);
+      assert.equal(heartbeat.done, false);
+      assert.match(new TextDecoder().decode(heartbeat.value), /: ping\n\n/);
+      await reader.cancel();
+    },
+  );
+});
+
 test("mo-cbcx5p R2: blank DRAIN_GRACE_MS keeps default drain and stalled socket exits via SIGINT force-close", async () => {
   await withServer(
     () => ({ DRAIN_GRACE_MS: "   " }),

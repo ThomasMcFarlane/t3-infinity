@@ -104,13 +104,20 @@ function openWatch(response, challenge) {
     writeError(response, 503);
     return;
   }
+  // This response is intentionally unbounded. The desktop watcher considers
+  // the stream dead after three missed 15-second heartbeats, so a Node socket
+  // timeout must never race the application heartbeat.
+  response.socket?.setTimeout(0);
+  response.socket?.setKeepAlive?.(true, heartbeatMs);
   response.writeHead(200, {
     [challengeHeader]: instance,
     [keyHeader]: publicKey,
     [proofHeader]: signature(challenge, instance),
-    "Cache-Control": "no-store, no-transform",
-    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache, no-transform",
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "X-Accel-Buffering": "no",
   });
+  response.flushHeaders?.();
   count(200);
   response.write(": connected\n\n");
   watches.add(response);
@@ -119,7 +126,14 @@ function openWatch(response, challenge) {
 
 const heartbeat = setInterval(() => {
   for (const response of watches) {
-    if (!response.write(": ping\n\n")) response.destroy();
+    if (response.destroyed || response.writableEnded) {
+      watches.delete(response);
+      continue;
+    }
+    // A false return only signals writable backpressure. Destroying the
+    // response here drops a healthy desktop watcher when its socket buffer is
+    // temporarily full. The close handler removes genuinely dead responses.
+    response.write(": ping\n\n");
   }
 }, heartbeatMs);
 heartbeat.unref();
@@ -260,8 +274,11 @@ const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 },
   sendAsset(request, response, challenge, target, path);
 });
 frontend.maxConnections = 256;
-// Bound stalled transfers and dead watches. Valid SSE emits data every 15 seconds.
-frontend.setTimeout(60_000);
+// The watch response disables its own socket timeout. Keep the listener's
+// default unbounded as well so a request timeout cannot terminate a healthy
+// SSE response between heartbeat writes.
+frontend.requestTimeout = 0;
+frontend.setTimeout(0);
 
 function isAllowedWebHost(hostHeader) {
   if (typeof hostHeader !== "string" || hostHeader.trim() === "") return false;
