@@ -63,7 +63,20 @@ function questionHref(fields, { allowId, displayedQuestionId }) {
 function threadTarget({ href, threadKey, threadId, environmentId }, lookup) {
   const explicit = parseThreadTarget({ href, threadKey });
   if (explicit.ok) return explicit;
-  return parseThreadTarget({ threadId, environmentId: environmentId ?? lookup?.byId.get(threadId)?.environmentId });
+  // Structured Momento records often carry a bare thread_key alongside an
+  // explicit environment. Parse the key as a bare ID, then pair it with that
+  // environment before consulting the catalogue. This keeps a same-ID shell
+  // in another environment from being selected by accident.
+  const bareKey = parseThreadTarget({ threadKey }, { allowBareThreadId: true });
+  const resolvedEnvironmentId = environmentId ?? lookup?.byId?.get(threadId)?.environmentId;
+  if (bareKey.ok && bareKey.threadId && !bareKey.environmentId && resolvedEnvironmentId) {
+    return parseThreadTarget({ threadId: bareKey.threadId, environmentId: resolvedEnvironmentId });
+  }
+  const resolvedThreadId = threadId ?? (bareKey.ok ? bareKey.threadId : null);
+  return parseThreadTarget({
+    threadId: resolvedThreadId,
+    environmentId: environmentId ?? lookup?.byId?.get(resolvedThreadId)?.environmentId,
+  });
 }
 
 function threadShellFor(target, lookup) {
@@ -92,8 +105,14 @@ function parentTargetsFromShell(shell, childEnvironmentId, immediateParent) {
   for (const value of [...lineages, shell, shell?.source]) {
     const rootId = value?.rootThreadId ?? value?.root_thread_id;
     const parentId = value?.parentThreadId ?? value?.parent_thread_id;
+    const parentEnvironmentId = value?.parentEnvironmentId ?? value?.parent_environment_id
+      ?? immediateParent?.environmentId;
     add(rootId, value?.rootEnvironmentId ?? value?.root_environment_id
-      ?? (rootId === parentId ? value?.parentEnvironmentId : null) ?? childEnvironmentId);
+      // When the declared root is the named parent, the parent's explicit
+      // environment is authoritative. Do not resolve that ID in the child
+      // environment first.
+      ?? (rootId && immediateParent?.threadId === rootId ? parentEnvironmentId : null)
+      ?? (rootId === parentId ? parentEnvironmentId : null) ?? childEnvironmentId);
   }
   // A card can name a direct parent even if the child shell is unavailable.
   // Follow that parent only when the child has no usable root.
@@ -170,11 +189,15 @@ export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatal
   const fields = envelope.fields && typeof envelope.fields === "object"
     ? { ...envelope, ...envelope.fields }
     : envelope;
-  const origin = envelope.source ?? fields.host_context;
+  const hostContext = fields.host_context && typeof fields.host_context === "object"
+    ? fields.host_context : null;
+  const origin = envelope.source ?? hostContext;
   const project = fields.project;
   const projectKey = clean(fields.project_key ?? fields.projectKey ?? project?.key ?? project?.slug ?? project);
   const projectId = clean(fields.project_id ?? fields.projectId ?? project?.id ?? origin?.projectId);
-  const environmentId = clean(fields.environment_id ?? fields.environmentId ?? project?.environmentId ?? origin?.environmentId);
+  const environmentId = clean(fields.environment_id ?? fields.environmentId ?? project?.environmentId
+    ?? hostContext?.environment_id ?? hostContext?.environmentId
+    ?? origin?.environment_id ?? origin?.environmentId);
   const name = clean(project?.name ?? project?.title ?? project?.displayName ?? fields.project_name ?? fields.projectName);
   const query = {
     environmentId, projectId, projectKey, label: name,

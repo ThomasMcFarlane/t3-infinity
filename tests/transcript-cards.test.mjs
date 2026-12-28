@@ -493,6 +493,57 @@ test("mo-b872l4 R4 explicit-parent: the root outranks an intermediate parent on 
   assert.equal(explicit.links[0].href, "t3-thread://v2/hq0/controller");
 });
 
+test("mo-b872l4 R5 host_context.environment_id scopes both card routes", () => {
+  const catalogue = { threadLookup: buildThreadLookup([
+    { id: "work", environmentId: "east", lineage: { rootThreadId: "east-root" } },
+    { id: "work", environmentId: "west", lineage: { rootThreadId: "west-root" } },
+    { id: "east-root", environmentId: "east" },
+    { id: "west-root", environmentId: "west" },
+  ]) };
+  const open = {
+    host_context: { environment_id: "west", thread_id: "work" },
+    thread_key: "work",
+  };
+  const answered = { source: open.host_context, fields: { thread_id: "work" } };
+  for (const source of [open, answered]) {
+    assert.deepEqual(normaliseQuestionBlockMetadata(source, catalogue).links.map(link => link.href), [
+      "t3-thread://v2/west/west-root",
+      "t3-thread://v2/west/work",
+    ]);
+  }
+});
+
+test("mo-b872l4 R5 explicit parent environment scopes a matching root", () => {
+  const catalogue = { threadLookup: buildThreadLookup([
+    { id: "work", environmentId: "east", lineage: { rootThreadId: "task-3", parentThreadId: "task-3" } },
+    { id: "task-3", environmentId: "east", lineage: { rootThreadId: "east-root" } },
+    { id: "task-3", environmentId: "west", lineage: { rootThreadId: "west-root" } },
+    { id: "west-root", environmentId: "west" },
+  ]) };
+  const metadata = normaliseQuestionBlockMetadata({
+    environment_id: "east", thread_id: "work", parent_thread_id: "task-3", parent_environment_id: "west",
+  }, catalogue);
+  assert.deepEqual(metadata.links.map(link => link.href), [
+    "t3-thread://v2/west/west-root",
+    "t3-thread://v2/east/work",
+  ]);
+});
+
+test("mo-b872l4 R5 bare thread_key pairs with explicit environment", () => {
+  const catalogue = { threadLookup: buildThreadLookup([
+    { id: "work", environmentId: "east", lineage: { rootThreadId: "east-root" } },
+    { id: "work", environmentId: "west", lineage: { rootThreadId: "west-root" } },
+    { id: "west-root", environmentId: "west" },
+  ]) };
+  const metadata = normaliseQuestionBlockMetadata({
+    environment_id: "west", thread_key: "work",
+  }, catalogue);
+  assert.deepEqual(metadata.links.map(link => link.href), [
+    "t3-thread://v2/west/west-root",
+    "t3-thread://v2/west/work",
+  ]);
+});
+
 test("mo-b872l4 R4 open-id: displayed structured ID wins over a conflicting alias and URL", () => {
   const origin = "https://review.momento.example.test";
   const catalogue = { momentoOrigin: origin };
