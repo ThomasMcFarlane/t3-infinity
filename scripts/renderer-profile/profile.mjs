@@ -62,13 +62,6 @@ async function capture(browser, mode) {
         document.querySelectorAll("[data-t3-split-chat] iframe").length>=2 &&
         (!stream||document.body.innerText.includes("Processing 3."));
     },mode.includes("stream"));
-    const probe = {
-      "layer": ".messages-timeline-scroll { will-change: transform; }",
-      "message": ".messages-timeline-scroll .chat-markdown[data-streaming] { will-change: transform; }",
-      "fade": ".messages-timeline-scroll.topbar-scroll-fade { mask-image: none !important; }",
-      "follow": ".messages-timeline-scroll { overflow: clip !important; }",
-    }[mode.split("-")[2]];
-    if (probe) await page.addStyleTag({content:probe});
     await wait(2500);
     const state = await page.evaluate(()=>{
       function describe(node) {
@@ -107,7 +100,8 @@ async function capture(browser, mode) {
     const {profile}=await cdp.send("Profiler.stop");
     await cdp.send("Tracing.end");
     await done;
-    const data={version,mode,revision:process.env.GITHUB_SHA,browser:browser.version(),errors,state,ticks,start,end,before,after,beforeMetrics,afterMetrics,counters,profile};
+    const follow=await page.evaluate(()=>({counts:window.autoFollow, bottom:[...document.querySelectorAll(".messages-timeline-scroll")].map(n=>n.scrollHeight-n.clientHeight-n.scrollTop)}));
+    const data={follow,version,mode,revision:process.env.GITHUB_SHA,browser:browser.version(),errors,state,ticks,start,end,before,after,beforeMetrics,afterMetrics,counters,profile};
     writeFileSync(output(name+"profile.json"),JSON.stringify(data));
     writeFileSync(output(name+"trace.json.gz"),gzipSync(JSON.stringify({traceEvents:trace})));
     console.log("CPU",Object.entries(after).filter(([pid])=>before[pid]).map(([pid,d])=>[pid,d.type,100000*(d.ticks-before[pid].ticks)/ticks/(d.time-before[pid].time)]),"events",trace.length,"errors",errors.slice(0,3));
@@ -129,7 +123,7 @@ try {
     server.stdout.on("data",data=>{if(String(data).includes("web frontend listening"))resolve()});
   });
   browser=await chromium.launch({channel:"chrome",headless:true});
-  for(const mode of ["two-streams","two-streams-layer","two-streams-message","two-streams-fade","two-streams-follow"]) {
+  for(const mode of ["two-streams","two-streams-instant","two-streams-adaptive"]) {
     try { await capture(browser,mode) } catch(e){console.error(e);process.exitCode=1}
   }
 } finally {
