@@ -1028,4 +1028,201 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
     const hq1Fill = findAll(hq1Metrics[0], (n) => /metric-fill--critical/.test(n.props.className || ""))[0];
     assert.ok(hq1Fill);
   });
+
+  test("mo-kaj2gq: end-to-end live Desktop schemeless displayUrl populates Environments drawer, Thread Details, and hover tooltip from singleton store", async () => {
+    const {
+      createRuntimeDetailsComponent,
+      createRuntimeTooltipComponent,
+      getRuntimeVersionsStore,
+    } = await import("../src/runtime-versions.mjs");
+    const {
+      createRuntimeVersionsTelemetryAdapter,
+    } = await import("../src/environments-drawer.mjs");
+
+    const livePayload = {
+      latest: { agentRuntimeDigest: null, agentGuard: null, ais: null, clis: {}, updatedAt: null },
+      nodes: {
+        hq: {
+          cpuPercent: 45.44,
+          cpuUsedMillicores: 6362,
+          cpuLimitMillicores: 14000,
+          memoryPercent: 95.0,
+          memoryUsedBytes: 23859376128,
+          memoryLimitBytes: 25116364800,
+          updatedAt: "2026-12-28T22:36:59Z",
+        },
+        hq0: {
+          cpuPercent: 31.47,
+          cpuUsedMillicores: 38398,
+          cpuLimitMillicores: 122000,
+          memoryPercent: 28.16,
+          memoryUsedBytes: 70595108864,
+          memoryLimitBytes: 250700537856,
+          updatedAt: "2026-12-28T22:37:00Z",
+        },
+        hq1: {
+          cpuPercent: 23.97,
+          cpuUsedMillicores: 29240,
+          cpuLimitMillicores: 122000,
+          memoryPercent: 29.98,
+          memoryUsedBytes: 59973693440,
+          memoryLimitBytes: 200016363520,
+          updatedAt: "2026-12-28T22:37:00Z",
+        },
+      },
+      threads: {
+        "3c0d9050-c729-42ca-909e-53dafd80dc7a": {
+          podName: "agent-run-362132d52e",
+          node: "hq0",
+          provider: "gemini",
+          resources: {
+            cpuUsedMillicores: 1,
+            cpuLimitMillicores: 4000,
+            cpuPercent: 0.03,
+            memoryUsedBytes: 752611328,
+            memoryLimitBytes: 4294967296,
+            memoryPercent: 17.52,
+          },
+        },
+      },
+    };
+
+    const origFetch = globalThis.fetch;
+    const origWindow = globalThis.window;
+    const calls = [];
+    globalThis.window = {
+      location: { protocol: "t3code:" },
+      desktopBridge: {
+        getLocalEnvironmentBootstraps: () => [{ id: "primary", httpBaseUrl: "http://127.0.0.1:3773/" }],
+      },
+    };
+    globalThis.fetch = async (url) => {
+      calls.push(url);
+      if (String(url).includes("127.0.0.1")) return new Response(null, { status: 404 });
+      return Response.json(livePayload);
+    };
+
+    const rtStore = getRuntimeVersionsStore();
+    const adapter = createRuntimeVersionsTelemetryAdapter(rtStore);
+    const controller = createDrawerStateController(makeMemoryStorage({
+      [STORAGE_KEY_OPEN]: "true",
+    }));
+    const cleanups = [];
+    const React = {
+      useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+      useEffect: (fn) => {
+        const cleanup = fn();
+        if (typeof cleanup === "function") cleanups.push(cleanup);
+      },
+      useMemo: (fn) => fn(),
+      useCallback: (fn) => fn,
+      useId: () => "env-panel-live",
+      useRef: () => ({ current: null }),
+      useSyncExternalStore: (_sub, getSnap) => getSnap(),
+    };
+    const mkEl = (type, props, key) => ({ type, props: props || {}, key });
+
+    try {
+      const { PersistentEnvironmentsPanel } = createEnvironmentsDrawerComponents({
+        React,
+        jsx: mkEl,
+        jsxs: mkEl,
+        useEnvironments: () => ({
+          environments: [
+            {
+              environmentId: "env-hq",
+              label: "hq",
+              displayUrl: "t3.hq.dynacom.dev",
+              entry: {
+                enabled: true,
+                target: {
+                  _tag: "BearerConnectionTarget",
+                  connectionId: "remote:hq",
+                  httpBaseUrl: "https://t3.hq.dynacom.dev/",
+                  wsBaseUrl: "wss://t3.hq.dynacom.dev/",
+                },
+              },
+              connection: { phase: "connected" },
+            },
+            {
+              environmentId: "env-hq0",
+              label: "hq0",
+              displayUrl: "t3.hq0.dynacom.dev",
+              entry: {
+                enabled: true,
+                target: {
+                  _tag: "BearerConnectionTarget",
+                  connectionId: "remote:hq0",
+                  httpBaseUrl: "https://t3.hq0.dynacom.dev/",
+                },
+              },
+              connection: { phase: "connected" },
+            },
+            {
+              environmentId: "env-hq1",
+              label: "hq1",
+              displayUrl: "t3.hq1.dynacom.dev:443",
+              entry: {
+                enabled: true,
+                target: { _tag: "BearerConnectionTarget", connectionId: "remote:hq1" },
+              },
+              connection: { phase: "connected" },
+            },
+          ],
+        }),
+        usePrimaryEnvironmentId: () => "env-local",
+        controller,
+        telemetryStore: adapter,
+      });
+
+      // First render registers remote origins via adapter.setEnvironments.
+      PersistentEnvironmentsPanel();
+      await adapter.refresh();
+      assert.ok(calls.includes("https://t3.hq0.dynacom.dev/api/runtime-versions"));
+      assert.ok(calls.includes("https://t3.hq1.dynacom.dev/api/runtime-versions"));
+      assert.ok(calls.every((u) => !String(u).includes("127.0.0.1")));
+
+      const tree = PersistentEnvironmentsPanel();
+      const collectText = (n) => {
+        if (n === null || n === undefined || typeof n === "boolean") return "";
+        if (typeof n === "string" || typeof n === "number") return String(n);
+        if (Array.isArray(n)) return n.map(collectText).join(" ");
+        if (n.props && n.props.children !== undefined) return collectText(n.props.children);
+        return "";
+      };
+
+      const hqRow = findAll(tree, (n) => n.props["data-t3i-env-row"] === "env-hq")[0];
+      assert.ok(hqRow);
+      assert.match(collectText(hqRow), /45%/);
+      assert.match(collectText(hqRow), /95%/);
+
+      const hq0Row = findAll(tree, (n) => n.props["data-t3i-env-row"] === "env-hq0")[0];
+      assert.ok(hq0Row);
+      assert.match(collectText(hq0Row), /31%/);
+      assert.match(collectText(hq0Row), /28%/);
+
+      const hq1Row = findAll(tree, (n) => n.props["data-t3i-env-row"] === "env-hq1")[0];
+      assert.ok(hq1Row);
+      assert.match(collectText(hq1Row), /24%/);
+      assert.match(collectText(hq1Row), /30%/);
+
+      // Same singleton store populates Thread Details and hover tooltip.
+      const Tooltip = createRuntimeTooltipComponent(React, mkEl);
+      const Details = createRuntimeDetailsComponent(React, mkEl, mkEl, null);
+      const tip = Tooltip({ threadId: "3c0d9050-c729-42ca-909e-53dafd80dc7a" });
+      assert.ok(tip);
+      assert.match(collectText(tip), /718 MiB \/ 4 GiB/);
+      const details = Details({ threadId: "3c0d9050-c729-42ca-909e-53dafd80dc7a" });
+      assert.ok(details);
+      const detText = collectText(details);
+      assert.match(detText, /agent-run-362132d52e/);
+      assert.match(detText, /18%/);
+    } finally {
+      for (const fn of cleanups) fn();
+      rtStore.stop();
+      rtStore.setRemoteOrigins([]);
+      globalThis.fetch = origFetch;
+      globalThis.window = origWindow;
+    }
+  });
 });

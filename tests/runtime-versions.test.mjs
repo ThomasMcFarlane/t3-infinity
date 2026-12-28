@@ -21,6 +21,7 @@ import {
   getResourceBarState,
   getRuntimeStatus,
   getRuntimeVersionsStore,
+  httpOrigin,
   isCliComponentKey,
   normalizeRuntimeVersionsPayload,
   resolveRuntimeVersionsUrl,
@@ -2007,5 +2008,189 @@ describe("node disk usage, multi-disk array, and t3Version (mo-p9c4y9)", () => {
       store.stop();
       store.setRemoteOrigins([]);
     }
+  });
+});
+
+describe("mo-kaj2gq schemeless origin resolution", () => {
+  test("httpOrigin accepts schemeless host[:port] and rejects unsafe/loopback/alias values", () => {
+    assert.equal(httpOrigin("t3.hq0.dynacom.dev", true), "https://t3.hq0.dynacom.dev");
+    assert.equal(httpOrigin("t3.hq0.dynacom.dev:443", true), "https://t3.hq0.dynacom.dev");
+    assert.equal(httpOrigin("t3.hq0.dynacom.dev:8443/some/path?x=1", true), "https://t3.hq0.dynacom.dev:8443");
+    assert.equal(httpOrigin("https://t3.hq0.dynacom.dev/", true), "https://t3.hq0.dynacom.dev");
+    assert.equal(httpOrigin("http://100.64.0.10:3773/", true), "http://100.64.0.10:3773");
+
+    // Reject bare SSH aliases, loopback (when remoteOnly), credentials, paths, and unsafe schemes.
+    assert.equal(httpOrigin("hq0", true), null);
+    assert.equal(httpOrigin("ssh-alias", true), null);
+    assert.equal(httpOrigin("127.0.0.1:3773", true), null);
+    assert.equal(httpOrigin("localhost:3773", true), null);
+    assert.equal(httpOrigin("[::1]:3773", true), null);
+    assert.equal(httpOrigin("test.localhost.", true), null);
+    assert.equal(httpOrigin("user@t3.hq0.dynacom.dev", true), null);
+    assert.equal(httpOrigin("user:pass@t3.hq0.dynacom.dev", true), null);
+    assert.equal(httpOrigin("ssh://t3.hq0.dynacom.dev", true), null);
+    assert.equal(httpOrigin("javascript:alert(1)", true), null);
+    assert.equal(httpOrigin("data:text/plain,hello", true), null);
+    assert.equal(httpOrigin("/api/runtime-versions", true), null);
+    assert.equal(httpOrigin("", true), null);
+    assert.equal(httpOrigin(null, true), null);
+  });
+
+  test("t3code://app resolves schemeless displayUrl, httpBaseUrl, and wsBaseUrl for all three surfaces", async () => {
+    const win = {
+      location: { protocol: "t3code:" },
+      desktopBridge: {
+        getLocalEnvironmentBootstraps: () => [{ id: "primary", httpBaseUrl: "http://127.0.0.1:3773/" }],
+      },
+    };
+    const livePayload = {
+      latest: { agentRuntimeDigest: null, agentGuard: null, ais: null, clis: {}, updatedAt: null },
+      nodes: {
+        hq: {
+          cpuPercent: 45.44,
+          cpuUsedMillicores: 6362,
+          cpuLimitMillicores: 14000,
+          memoryPercent: 95.0,
+          memoryUsedBytes: 23859376128,
+          memoryLimitBytes: 25116364800,
+          t3Version: "0.1.19",
+          updatedAt: "2026-12-28T22:36:59Z",
+        },
+        hq0: {
+          cpuPercent: 31.47,
+          cpuUsedMillicores: 38398,
+          cpuLimitMillicores: 122000,
+          memoryPercent: 28.16,
+          memoryUsedBytes: 70595108864,
+          memoryLimitBytes: 250700537856,
+          t3Version: "0.1.19",
+          updatedAt: "2026-12-28T22:37:00Z",
+        },
+        hq1: {
+          cpuPercent: 23.97,
+          cpuUsedMillicores: 29240,
+          cpuLimitMillicores: 122000,
+          memoryPercent: 29.98,
+          memoryUsedBytes: 59973693440,
+          memoryLimitBytes: 200016363520,
+          t3Version: "0.1.19",
+          updatedAt: "2026-12-28T22:37:00Z",
+        },
+      },
+      threads: {
+        "thread-hq0": {
+          podName: "agent-run-hq0",
+          node: "hq0",
+          provider: "gemini",
+          resources: {
+            cpuUsedMillicores: 1000,
+            cpuLimitMillicores: 4000,
+            cpuPercent: 25,
+            memoryUsedBytes: 2147483648,
+            memoryLimitBytes: 4294967296,
+            memoryPercent: 50,
+          },
+        },
+      },
+    };
+
+    const calls = [];
+    const store = createRuntimeVersionsStore({
+      win,
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        calls.push(url);
+        if (url === "http://127.0.0.1:3773/api/runtime-versions") {
+          return new Response(null, { status: 404 });
+        }
+        return Response.json(livePayload);
+      },
+    });
+    const adapter = createRuntimeVersionsTelemetryAdapter(store);
+
+    // 1. Schemeless displayUrl WITH target.httpBaseUrl (upstream T3 0.1.19 shape)
+    adapter.setEnvironments([
+      {
+        environmentId: "env-hq0",
+        label: "hq0",
+        displayUrl: "t3.hq0.dynacom.dev",
+        entry: {
+          enabled: true,
+          target: {
+            _tag: "BearerConnectionTarget",
+            connectionId: "remote:hq0",
+            httpBaseUrl: "https://t3.hq0.dynacom.dev/",
+            wsBaseUrl: "wss://t3.hq0.dynacom.dev/",
+          },
+        },
+        connection: { phase: "connected" },
+      },
+    ]);
+    await adapter.refresh();
+    assert.deepEqual(calls, ["https://t3.hq0.dynacom.dev/api/runtime-versions"]);
+    assert.equal(adapter.getSnapshot().get("hq0")?.cpuPercent, 31.47);
+    assert.equal(adapter.getSnapshot().get("hq")?.memoryPercent, 95);
+    assert.equal(adapter.getSnapshot().get("hq1")?.cpuPercent, 23.97);
+
+    // 2. Schemeless displayUrl WITHOUT target.httpBaseUrl
+    calls.length = 0;
+    adapter.setEnvironments([
+      {
+        environmentId: "env-hq1",
+        label: "hq1",
+        displayUrl: "t3.hq1.dynacom.dev",
+        entry: {
+          enabled: true,
+          target: { _tag: "BearerConnectionTarget", connectionId: "remote:hq1" },
+        },
+        connection: { phase: "connected" },
+      },
+    ]);
+    await adapter.refresh();
+    assert.deepEqual(calls, ["https://t3.hq1.dynacom.dev/api/runtime-versions"]);
+    assert.equal(adapter.getSnapshot().get("hq1")?.cpuPercent, 23.97);
+
+    // 3. wsBaseUrl only (wss:// -> https://)
+    calls.length = 0;
+    adapter.setEnvironments([
+      {
+        environmentId: "env-hq",
+        label: "hq",
+        displayUrl: "",
+        entry: {
+          enabled: true,
+          target: {
+            _tag: "BearerConnectionTarget",
+            connectionId: "remote:hq",
+            wsBaseUrl: "wss://t3.hq.dynacom.dev/",
+          },
+        },
+        connection: { phase: "connected" },
+      },
+    ]);
+    await adapter.refresh();
+    assert.deepEqual(calls, ["https://t3.hq.dynacom.dev/api/runtime-versions"]);
+    assert.equal(adapter.getSnapshot().get("hq")?.cpuPercent, 45.44);
+
+    // 4. env.httpBaseUrl / env.entry.httpBaseUrl when target.httpBaseUrl absent
+    calls.length = 0;
+    adapter.setEnvironments([
+      {
+        environmentId: "env-hq0-top",
+        label: "hq0",
+        displayUrl: "hq0",
+        httpBaseUrl: "https://t3.hq0.dynacom.dev",
+        entry: {
+          enabled: true,
+          target: { _tag: "BearerConnectionTarget", connectionId: "remote:hq0" },
+        },
+        connection: { phase: "connected" },
+      },
+    ]);
+    await adapter.refresh();
+    assert.deepEqual(calls, ["https://t3.hq0.dynacom.dev/api/runtime-versions"]);
+    assert.equal(store.getThreadEntry("thread-hq0", "env-hq0-top")?.thread.resources.cpuPercent, 25);
+
+    store.stop();
   });
 });

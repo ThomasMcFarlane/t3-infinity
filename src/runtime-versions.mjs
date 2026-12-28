@@ -281,12 +281,29 @@ export function isLoopbackHost(hostname) {
     || /^127\.\d+\.\d+\.\d+$/.test(host);
 }
 
-function httpOrigin(value, remoteOnly = false) {
-  if (!nonEmptyString(value)) return null;
+export function httpOrigin(value, remoteOnly = false) {
+  const trimmed = nonEmptyString(value);
+  if (!trimmed) return null;
+  let candidate = trimmed;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    // Reject non-hierarchical schemes (e.g. javascript:, data:, mailto:) and paths,
+    // while allowing schemeless host[:port][/...] values such as "t3.hq0.dynacom.dev".
+    if (trimmed.startsWith("/") || /\s/.test(trimmed)) return null;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)
+        && !/^[a-z0-9.-]+:\d+(?:[/?#]|$)/i.test(trimmed)
+        && !/^\[[0-9a-f:.]+\]:\d+(?:[/?#]|$)/i.test(trimmed)) {
+      return null;
+    }
+    candidate = `https://${trimmed}`;
+  }
   try {
-    const url = new URL(value);
+    const url = new URL(candidate);
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
     if (url.username || url.password || (remoteOnly && isLoopbackHost(url.hostname))) return null;
+    // Ignore bare single-label aliases (e.g. SSH host names) when no scheme was provided.
+    if (candidate !== trimmed && !url.hostname.includes(".") && !url.hostname.startsWith("[")) {
+      return null;
+    }
     return url.origin;
   } catch {
     return null;

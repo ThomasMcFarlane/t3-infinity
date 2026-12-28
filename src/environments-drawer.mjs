@@ -102,6 +102,35 @@ function isLoopbackOrEmptyUrl(urlStr) {
   return isLoopbackHost(host);
 }
 
+function wsToHttpUrl(value) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (/^wss:\/\//i.test(trimmed)) return `https://${trimmed.slice(6)}`;
+  if (/^ws:\/\//i.test(trimmed)) return `http://${trimmed.slice(5)}`;
+  return "";
+}
+
+function resolveEnvironmentHttpUrl(env) {
+  if (!env || typeof env !== "object") return "";
+  const target = env.entry?.target ?? env.target ?? null;
+  const candidates = [
+    target?.httpBaseUrl,
+    env.httpBaseUrl,
+    env.entry?.httpBaseUrl,
+    wsToHttpUrl(target?.wsBaseUrl),
+    wsToHttpUrl(env.wsBaseUrl),
+    wsToHttpUrl(env.entry?.wsBaseUrl),
+    env.displayUrl,
+    target?.url,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return "";
+}
+
 /**
  * Returns true if the given environment entry represents a local machine
  * rather than a root/remote environment.
@@ -117,13 +146,7 @@ export function isLocalEnvironmentEntry(env, primaryEnvironmentId = null) {
   if (env.isLocal === true) return true;
 
   const target = env.entry?.target ?? env.target ?? null;
-  const candidateUrl = typeof env.displayUrl === "string" && env.displayUrl.trim()
-    ? env.displayUrl
-    : typeof target?.httpBaseUrl === "string" && target.httpBaseUrl.trim()
-      ? target.httpBaseUrl
-      : typeof target?.url === "string" && target.url.trim()
-        ? target.url
-        : "";
+  const candidateUrl = resolveEnvironmentHttpUrl(env);
   const isRemotePrimary =
     target && typeof target === "object"
     && target._tag === "PrimaryConnectionTarget"
@@ -582,8 +605,9 @@ export function filterPersistentEnvironments(environments, options = {}) {
       env.label ?? env.environmentLabel ?? env.entry?.target?.label ?? envId;
     const label = String(rawLabel || envId).trim() || envId;
     const displayUrl = typeof env.displayUrl === "string" ? env.displayUrl : "";
+    const telemetryLookupUrl = displayUrl || resolveEnvironmentHttpUrl(env);
     const pinned = Boolean(env.pinned ?? env.isPinned ?? env.entry?.pinned);
-    const telemetry = lookupEnvironmentTelemetry(telemetryMap, envId, label, displayUrl);
+    const telemetry = lookupEnvironmentTelemetry(telemetryMap, envId, label, telemetryLookupUrl);
     const canDismissUntilClear = Boolean(overloaded && pressure?.severeSince !== undefined);
     const disconnectError = status.connected
       ? ""
@@ -714,24 +738,34 @@ export function createDrawerStateController(storage = null, key = STORAGE_KEY_OP
   };
 }
 
-// The live presentations hook supplies HTTP display URLs for bearer and
-// primary connections. SSH labels and relays are not HTTP endpoints.
+// The live presentations hook supplies HTTP base URLs (or schemeless display
+// hostnames) for bearer and primary connections. SSH labels and relays are not
+// HTTP endpoints.
 function connectedOrigins(environments, primaryEnvironmentId) {
   const origins = [];
   for (const env of environments) {
     if (!isEnvironmentEnabled(env) || isLocalEnvironmentEntry(env, primaryEnvironmentId)
         || !getEnvironmentConnectionStatus(env).connected) continue;
     const target = env.entry?.target ?? env.target;
-    const value = env.displayUrl || target?.httpBaseUrl;
+    const value = resolveEnvironmentHttpUrl(env);
     const environmentId = env.environmentId ?? env.id ?? env.entry?.environmentId;
     const label = env.label ?? env.environmentLabel ?? target?.label;
+    const nodeCandidates = new Set();
+    if (typeof label === "string" && label.trim()) {
+      nodeCandidates.add(label.trim().toLowerCase());
+    }
+    for (const candidate of extractHostnameNodeCandidates(value)) {
+      nodeCandidates.add(candidate);
+    }
+    if (typeof env.displayUrl === "string" && env.displayUrl.trim() && env.displayUrl.trim() !== value) {
+      for (const candidate of extractHostnameNodeCandidates(env.displayUrl)) {
+        nodeCandidates.add(candidate);
+      }
+    }
     origins.push({
       origin: value,
       environmentId,
-      nodes: [
-        ...(typeof label === "string" && label.trim() ? [label.trim().toLowerCase()] : []),
-        ...extractHostnameNodeCandidates(value),
-      ],
+      nodes: [...nodeCandidates],
     });
   }
   return origins;
