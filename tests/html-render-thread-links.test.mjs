@@ -540,7 +540,31 @@ test("html_render theme filters reject unsafe CSS in initial and live payloads",
   assert.match(liveCss, /--shadow-2:0 2px 4px rgba\(0, 0, 0, 0\.2\)/);
 });
 
-test("html_render ignores incomplete or malformed t3:theme messages without changing all theme variables", () => {
+test("html_render rejects a t3:theme update with 31 string variables and one non-string atomically", () => {
+  const names = [
+    ...HOST_THEME_CSS_VARS,
+    "--surface-1", "--surface-3", "--text-primary", "--text-secondary", "--border-subtle", "--border-strong",
+  ];
+  const cssVars = Object.fromEntries(names.map((name) => [name, "#222"]));
+  const harness = createThemeBridgeHarness(extractBridgeTag(injectHtmlRenderThreadLinkBridge(
+    "<html><head></head><body></body></html>",
+    { mode: "ui/open-link", theme: "dark", cssVars },
+  )));
+  const beforeCss = harness.styles.get("t3-host-theme").textContent;
+  assert.equal((beforeCss.match(/--[\w-]+:/g) ?? []).length, 32);
+
+  const update = Object.fromEntries(names.filter((name) => name !== "--background").map((name) => [name, "#eee"]));
+  assert.equal(Object.keys(update).length, 31);
+  update["--background"] = 42;
+  const listener = harness.listeners.find((entry) => entry.type === "message").fn;
+  listener({ source: harness.parent, data: { type: "t3:theme", theme: "light", cssVars: update } });
+
+  assert.equal(harness.root.dataset.theme, "dark");
+  assert.equal(harness.root.style.colorScheme, "dark");
+  assert.equal(harness.styles.get("t3-host-theme").textContent, beforeCss);
+});
+
+test("html_render ignores incomplete or malformed t3:theme messages without changing any theme variables", () => {
   const cssVars = Object.fromEntries(HOST_THEME_CSS_VARS.map((name, index) => [
     name,
     `#${String(index + 1).padStart(6, "0")}`,
@@ -562,6 +586,9 @@ test("html_render ignores incomplete or malformed t3:theme messages without chan
     { type: "t3:theme", theme: "light", cssVars: null },
     { type: "t3:theme", theme: "light", cssVars: [] },
     { type: "t3:theme", theme: "light", cssVars: new Date() },
+    { type: "t3:theme", theme: "light", cssVars: { ...cssVars, "bad key": "#fff" } },
+    { type: "t3:theme", theme: "light", cssVars: { ...cssVars, "--card": "url(none)" } },
+    { type: "t3:theme", theme: "light", cssVars: { ...cssVars, "--surface-1": " " } },
   ];
   for (const data of malformed) {
     listener({ source: harness.parent, data });
