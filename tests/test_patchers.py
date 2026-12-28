@@ -940,6 +940,32 @@ class PatcherTests(unittest.TestCase):
             run_res = subprocess.run(["node", str(harness)], capture_output=True, text=True)
             self.assertEqual(run_res.returncode, 0, run_res.stderr + run_res.stdout)
 
+            # Use the generated Vite callback and a real dynamic import. Node,
+            # like a browser, caches the rejection for an unchanged module URL.
+            (Path(tmp) / "settings.js").write_text(
+                'globalThis.requests.push(import.meta.url);\n'
+                'if (!new URL(import.meta.url).search) throw new TypeError("Failed to fetch dynamically imported module");\n'
+                'export const component = "settings-ready";\n'
+            )
+            # Use ESM for the same .js extension as the Vite assets.
+            (Path(tmp) / "package.json").write_text('{"type":"module"}')
+            route_fixture = router_sample.replace("return s}", "return {load:o, component:()=>r}}") + (
+                'const settings=Q3(()=>vite(()=>import(`./settings.js`),[]),`component`);'
+                'const named=()=>vite(()=>import(`./settings.js`),[]),second=Q3(named,`component`);'
+            )
+            route_harness = Path(tmp) / "verify-vite-route.mjs"
+            route_harness.write_text(
+                'import assert from "node:assert/strict";\n'
+                f'import {{retryTransientImport as trialRetryTransientImport}} from "{(SRC / "reload-guard.mjs").as_uri()}";\n'
+                'globalThis.requests=[];const Io=e=>e instanceof TypeError;\n'
+                'const vite=load=>load().catch(()=>assert.fail("Vite saw an error before the retry"));\n'
+                + ns["patch_router_lazy_reload"](route_fixture)
+                + 'for (const route of [settings,second]) {await route.load();assert.equal(route.component(),"settings-ready");}\n'
+                + 'assert.equal(requests.length,3);assert.equal(new Set(requests).size,3);\n'
+            )
+            route_res = subprocess.run(["node", str(route_harness)], capture_output=True, text=True)
+            self.assertEqual(route_res.returncode, 0, route_res.stderr + route_res.stdout)
+
             router_harness = Path(tmp) / "verify-router.mjs"
             router_body = ns["patch_router_lazy_reload"](router_sample)
             router_harness.write_text(
@@ -951,7 +977,18 @@ class PatcherTests(unittest.TestCase):
                 "globalThis.sessionStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) };\n"
                 "globalThis.window = { location: { reload: () => { throw new Error('must not auto-reload'); } } };\n"
                 "const Io = () => true;\n"
+                + f'import {{ retryTransientImport as trialRetryTransientImport }} from "{(SRC / "reload-guard.mjs").as_uri()}";\n'
                 + router_body
+                + "\nlet retryCalls = 0;\n"
+                + "const RetrySettings = (function() {\n"
+                + router_body.replace("return s}", "return { load: o, Comp: s, getComp: () => r, getErr: () => i }}")
+                + "\n  return Q3(() => { retryCalls += 1; return retryCalls === 1 ? Promise.reject(new TypeError('Failed to fetch dynamically imported module: settings.js')) : Promise.resolve({default: 'settings-ready'}); });\n"
+                + "})();\n"
+                + "await RetrySettings.load();\n"
+                + "assert.equal(retryCalls, 2);\n"
+                + "assert.equal(RetrySettings.getComp(), 'settings-ready');\n"
+                + "assert.equal(RetrySettings.getErr(), undefined);\n"
+                + "assert.equal(globalThis.__calls.length, 0);\n"
                 + '\nconst routeErr = new Error("Failed to fetch dynamically imported module: settings.js");\n'
                 + "const LazyComp = Q3(() => Promise.reject(routeErr));\n"
                 + "// First render catches routeErr asynchronously during preload, setting a = true.\n"

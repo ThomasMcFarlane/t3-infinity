@@ -58,25 +58,30 @@ const STICKY_DISMISS_REASONS = new Set([
 ]);
 const MAX_FAILED_CHUNK_KEYS = 20;
 
-/** Retry a lazy chunk import in place before showing the manual reload prompt. */
+// Vite catches failed imports before TanStack sees them. An exhausted import
+// must not start a second retry cycle when the preload prompt is dismissed.
+const exhaustedImports = new WeakSet();
+let retrySequence = 0;
+
 export async function retryTransientImport(importer, {
-  attempts = 3,
-  delaysMs = Object.freeze([250, 500, 1000]),
+  isChunkError,
+  delaysMs = [250, 500, 1000],
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 } = {}) {
-  const maxAttempts = Math.max(1, Math.floor(Number(attempts) || 1));
-  let lastError;
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+  for (let attempt = 0; ; attempt += 1) {
     try {
-      return { ok: true, value: await importer() };
+      // Browsers cache rejected module loads by URL for the page lifetime.
+      // The first request must still share the original modulepreload URL.
+      return await importer(attempt === 0 ? "" : `?t3-retry=${++retrySequence}`);
     } catch (error) {
-      lastError = error;
-      if (attempt + 1 >= maxAttempts) break;
-      const delay = Number(delaysMs[attempt]);
-      if (delay > 0) await sleep(delay);
+      if (!isChunkError(error) || exhaustedImports.has(error)) throw error;
+      if (attempt >= delaysMs.length) {
+        if (error instanceof Error) exhaustedImports.add(error);
+        throw error;
+      }
+      await sleep(delaysMs[attempt]);
     }
   }
-  return { ok: false, error: lastError };
 }
 
 export function isDesktopApp(win = globalThis.window ?? null) {
@@ -841,7 +846,6 @@ export function createReloadGuard({
   isDesktop = undefined,
   bypassBeforeUnloadWindowMs = DEFAULT_BYPASS_BEFORE_UNLOAD_MS,
   executeReloadBypassMs = DEFAULT_EXECUTE_RELOAD_BYPASS_MS,
-  doubleUnloadWindowMs = DEFAULT_DOUBLE_UNLOAD_WINDOW_MS,
 } = {}) {
   const hasCustomSetTimeout = typeof setTimeoutImpl === "function";
   const resolvedSetTimeout = hasCustomSetTimeout
@@ -868,9 +872,8 @@ export function createReloadGuard({
   let dismissListeners = new Set();
   let pendingDeferredErrors = new Set();
   const rollbackClearedErrors = new WeakSet();
-  let versionCheckInFlight = false;
+  let versionCheckInFlight = null;
   let lastVersionCheckAt = -Infinity;
-  let lastDesktopBlockedUnloadAt = -Infinity;
   let idleTimer = null;
   let pollTimer = null;
   let versionTimer = null;
@@ -942,7 +945,6 @@ export function createReloadGuard({
   }
 
   function grantBeforeUnloadBypass(durationMs = bypassBeforeUnloadWindowMs) {
-    lastDesktopBlockedUnloadAt = -Infinity;
     bypassBeforeUnloadUntil = now() + durationMs;
     clearBypassTimer();
     if (typeof resolvedSetTimeout === "function") {
@@ -1523,7 +1525,10 @@ export function createReloadGuard({
     const currentNow = now();
     if (!force && versionCheckInFlight) return { changed: false };
     if (!force && currentNow - lastVersionCheckAt < 5_000) return { changed: false };
-    versionCheckInFlight = true;
+    // A recovery check can overtake an offline request. Only the most recent
+    // response can change the prompt, including after uninstall.
+    const request = Symbol();
+    versionCheckInFlight = request;
     lastVersionCheckAt = currentNow;
     let timeoutId = null;
     let signal;
@@ -1544,6 +1549,7 @@ export function createReloadGuard({
       const response = await fetchImpl(versionUrl, signal ? { cache: "no-store", signal } : { cache: "no-store" });
       if (!response?.ok) return { changed: false };
       const payload = await response.json();
+      if (versionCheckInFlight !== request) return { changed: false };
       const version = typeof payload?.version === "string" ? payload.version.trim() : "";
       if (!version) return { changed: false };
       if (baselineVersion === null) {
@@ -1589,7 +1595,7 @@ export function createReloadGuard({
       if (timeoutId !== null && typeof clearTimeoutImpl === "function") {
         clearTimeoutImpl(timeoutId);
       }
-      versionCheckInFlight = false;
+      if (versionCheckInFlight === request) versionCheckInFlight = null;
     }
   }
 
@@ -1630,11 +1636,6 @@ export function createReloadGuard({
     // popup instead of silently wiping the renderer. Repeated programmatic
     // reloads stay blocked until the user explicitly chooses Reload.
     if (!blockReason && !desktop) return;
-    const hasActiveBanner = Boolean(pendingReload && !pendingReload.dismissed);
-    // Every programmatic Desktop unload is blocked. The old second-unload
-    // exception let Electron's forceReload through after a transient SSE blip.
-    // Only an explicit Reload button or keyboard shortcut grants a bypass.
-    if (desktop && !blockReason) lastDesktopBlockedUnloadAt = now();
     event?.preventDefault?.();
     if (event && typeof event === "object") {
       event.returnValue = "";
@@ -1648,9 +1649,16 @@ export function createReloadGuard({
           autoReload: false,
         });
       }
-      void checkForNewVersion();
+      checkAfterRecovery();
     }
     return "";
+  }
+
+  function checkAfterRecovery() {
+    const promptVisible = Boolean(pendingReload && !pendingReload.dismissed);
+    if (promptVisible || enableVersionCheck) {
+      void checkForNewVersion({ force: promptVisible });
+    }
   }
 
   function install() {
@@ -1671,9 +1679,7 @@ export function createReloadGuard({
         noteUserActivity(event);
       };
       const onVisibilityChange = () => {
-        if (enableVersionCheck && documentImpl.visibilityState === "visible") {
-          void checkForNewVersion();
-        }
+        if (documentImpl.visibilityState === "visible") checkAfterRecovery();
       };
       documentImpl.addEventListener("input", onInput, true);
       documentImpl.addEventListener("keydown", onKeyDown, true);
@@ -1687,9 +1693,11 @@ export function createReloadGuard({
     if (windowImpl?.addEventListener) {
       windowImpl.addEventListener("keydown", onBypassShortcutKeyDown, true);
       windowImpl.addEventListener("beforeunload", handleBeforeUnload);
+      windowImpl.addEventListener("online", checkAfterRecovery);
       cleanups.push(() => {
         windowImpl.removeEventListener?.("keydown", onBypassShortcutKeyDown, true);
         windowImpl.removeEventListener?.("beforeunload", handleBeforeUnload);
+        windowImpl.removeEventListener?.("online", checkAfterRecovery);
       });
     }
     if (enableVersionCheck) {
@@ -1702,8 +1710,8 @@ export function createReloadGuard({
     clearIdleTimer();
     stopPolling();
     stopVersionPolling();
+    versionCheckInFlight = null;
     revokeBeforeUnloadBypass();
-    lastDesktopBlockedUnloadAt = -Infinity;
     dismissedPendingDesktopVersion = false;
     dismissListeners.clear();
     pendingDeferredErrors.clear();

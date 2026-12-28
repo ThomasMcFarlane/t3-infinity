@@ -1086,6 +1086,8 @@ test("mo-nfr1m4 desktop: dismissed popup stays hidden across repeated blocked id
 
   await guard.checkForNewVersion({ force: true });
 
+  // An offline check cannot identify the deploy before the user dismisses it.
+  remoteVersion = null;
   // First blocked desktop reload shows popup.
   const first = makeBeforeUnloadEvent();
   windowImpl.dispatch("beforeunload", first);
@@ -1102,6 +1104,7 @@ test("mo-nfr1m4 desktop: dismissed popup stays hidden across repeated blocked id
   assert.equal(second.defaultPrevented, true);
   assert.equal(body.children.length, 0);
 
+  await new Promise(setImmediate);
   // Version poll detects v2 -> dismiss of the versionless popup swallows v2 so the same deploy does not pop twice.
   remoteVersion = "v2";
   clock.advance(60_000);
@@ -1142,6 +1145,58 @@ test("mo-nfr1m4 desktop: normal https web idle beforeunload is NOT blocked", () 
   assert.equal(ev.returnValue, undefined);
   assert.equal(body.children.length, 0);
   guard.uninstall();
+});
+
+test("mo-k52epx: online and visible recheck a pending prompt immediately, even during a stale poll", async () => {
+  const { documentImpl, windowImpl, body } = makeFakeDom();
+  const clock = makeFakeClock(10_000);
+  let requests = 0;
+  let finishStaleRequest;
+  const response = (version) => ({ ok: true, json: async () => ({ version }) });
+  const guard = createReloadGuard({
+    windowImpl, documentImpl, ...clock,
+    isDesktop: true,
+    initialVersion: "v1",
+    enableVersionCheck: true,
+    fetchImpl: async () => {
+      requests += 1;
+      if (requests === 1) return new Promise(resolve => { finishStaleRequest = resolve; });
+      if (requests === 2) throw new Error("offline");
+      if (requests === 4) return response("v2");
+      return response("v1");
+    },
+  });
+  guard.install();
+  const unload = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", unload);
+  await new Promise(setImmediate);
+  assert.equal(unload.defaultPrevented, true);
+  assert.equal(requests, 2);
+  assert.equal(body.children.length, 1);
+
+  windowImpl.dispatch("online", {});
+  assert.equal(requests, 3, "no poll or throttle delay");
+  await new Promise(setImmediate);
+  assert.equal(body.children.length, 0);
+  finishStaleRequest(response("v2"));
+  await new Promise(setImmediate);
+  assert.equal(body.children.length, 0, "stale poll cannot restore the prompt");
+
+  windowImpl.dispatch("beforeunload", makeBeforeUnloadEvent());
+  await new Promise(setImmediate);
+  assert.equal(body.children.length, 1, "keep a confirmed update visible");
+  documentImpl.visibilityState = "visible";
+  documentImpl.dispatch("visibilitychange", {});
+  assert.equal(requests, 5);
+  await new Promise(setImmediate);
+  assert.equal(body.children.length, 0);
+  assert.equal(windowImpl.reloadCount, 0);
+  windowImpl.dispatch("online", {});
+  assert.equal(requests, 5, "idle checks still respect the throttle");
+  guard.uninstall();
+  clock.advance(60_000);
+  windowImpl.dispatch("online", {});
+  assert.equal(requests, 5, "uninstall removed the online listener");
 });
 
 test("mo-nfr1m4 desktop: reload/quit shortcuts bypass beforeunload briefly then re-arm (R2-3: Cmd+W/Ctrl+W excluded)", () => {
@@ -1321,22 +1376,27 @@ test("mo-k52epx: repeated idle Desktop unloads stay blocked until explicit user 
 });
 
 test("mo-k52epx: lazy imports retry in place before a manual prompt", async () => {
-  let attempts = 0;
-  const result = await retryTransientImport(async () => {
-    attempts += 1;
-    if (attempts < 3) throw new Error("temporary 503");
+  const suffixes = [];
+  const error = new TypeError("Failed to fetch dynamically imported module: settings.js");
+  const options = { isChunkError: e => e === error, delaysMs: [0, 0] };
+  const result = await retryTransientImport(async suffix => {
+    suffixes.push(suffix);
+    if (suffixes.length < 3) throw error;
     return { component: true };
-  }, { delaysMs: [0, 0] });
-  assert.deepEqual(result, { ok: true, value: { component: true } });
-  assert.equal(attempts, 3);
+  }, options);
+  assert.deepEqual(result, { component: true });
+  assert.equal(suffixes[0], "");
+  assert.equal(new Set(suffixes).size, 3);
 
-  attempts = 0;
-  const failed = await retryTransientImport(async () => {
-    attempts += 1;
-    throw new Error("offline");
-  }, { attempts: 3, delaysMs: [0, 0] });
-  assert.equal(failed.ok, false);
-  assert.equal(attempts, 3);
+  let attempts = 0;
+  const fail = () => { attempts += 1; throw error; };
+  await assert.rejects(retryTransientImport(() => retryTransientImport(fail, options), options),
+    e => e === error);
+  assert.equal(attempts, 3, "no duplicate retries after Vite propagates the terminal error");
+
+  const bug = new Error("module evaluation failed");
+  await assert.rejects(retryTransientImport(() => { attempts += 1; throw bug; }, options), e => e === bug);
+  assert.equal(attempts, 4, "do not retry application errors");
 });
 
 test("mo-nfr1m4 R2-2: https web with active voice or draft still blocks beforeunload after Ctrl+R / Ctrl+W", () => {
