@@ -205,6 +205,16 @@ class PatcherTests(unittest.TestCase):
         ):
             self.assertIn(symbol, main_prefix)
 
+    def test_section_menu_host_precedes_search_branch_in_both_clients(self):
+        lines = [line.strip() for line in (SRC / "build-assets.py").read_text().splitlines()]
+        for version, portal in (("0.1.17", "s6"), ("0.1.19", "S3")):
+            with self.subTest(version=version):
+                host = f"a.push(customGroupCreatorRow(Q.jsx,Z,{portal}.createPortal,{{showFooter:!trialSearchActive}}));"
+                self.assertEqual(lines.count(host), 1)
+                index = lines.index(host)
+                self.assertEqual(lines[index - 1], "}")
+                self.assertEqual(lines[index + 1], "if(trialSearchActive){")
+
     def test_build_assets_and_css_wire_pinned_custom_and_orchestrator_groups(self):
         build_assets = (SRC / "build-assets.py").read_text()
         self.assertIn("partitionSidebarThreads(", build_assets)
@@ -231,7 +241,6 @@ class PatcherTests(unittest.TestCase):
         self.assertIn("orchestratorParentRow(", build_assets)
         self.assertIn("renderOrchestratorTree(", build_assets)
         self.assertIn("customGroupThreadRow(", build_assets)
-        self.assertIn("customGroupCreatorRow(Q.jsx,Z,s6.createPortal)", build_assets)
         self.assertIn("e.style?{...e.style,...g}:g", build_assets)
         self.assertIn("autoSeedOrchestratorThreads(", build_assets)
         self.assertNotIn("orchestrator-shelf-header", build_assets)
