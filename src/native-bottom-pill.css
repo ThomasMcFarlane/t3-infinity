@@ -2838,16 +2838,16 @@
   display: inline-grid;
   place-items: center;
   padding: 0;
-  border: 0;
+  border: 1px solid currentColor;
   border-radius: 999px;
-  background: light-dark(#f59e0b, #facc15);
-  color: #18181b;
+  background: color-mix(in srgb, var(--ast-amber) 14%, transparent);
+  color: light-dark(#855600, #facc15);
   cursor: pointer;
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ast-amber) 68%, transparent);
 }
 
-.t3-native-bottom-pill .t3-np-paused-button:hover:not(:disabled) {
-  filter: brightness(1.08);
+.t3-native-bottom-pill .t3-np-paused-button:hover:not(:disabled),
+.t3-native-bottom-pill .t3-np-paused-button:focus-visible {
+  background: color-mix(in srgb, var(--ast-amber) 18%, transparent);
 }
 
 .t3-native-bottom-pill .t3-np-paused-button:disabled {
