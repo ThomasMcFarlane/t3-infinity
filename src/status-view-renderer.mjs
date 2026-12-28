@@ -1887,6 +1887,7 @@ function extractSpecFromNestedObject(rootValue, maxDepth = 4) {
   return null;
 }
 
+const MAX_SECTION_LABEL_LENGTH = 40;
 const INPUT_LABEL_RE = /^(input|args|arguments|params|parameters|request)\b/i;
 const OUTPUT_LABEL_RE = /^(output|result|response|structured\s*content)\b/i;
 const PARAM_KEY_LABEL_RE = /^[a-z][a-z0-9_.-]{0,31}$/i;
@@ -1947,7 +1948,7 @@ function isLikelyToolOutputNode(el) {
     const sib = getPreviousElementSibling(cur);
     if (sib) {
       const sibText = (sib.textContent ?? "").trim();
-      if (sibText && sibText.length <= 40) {
+      if (sibText && sibText.length <= MAX_SECTION_LABEL_LENGTH) {
         if (OUTPUT_LABEL_RE.test(sibText)) return true;
         if (INPUT_LABEL_RE.test(sibText)) return false;
       }
@@ -1966,7 +1967,7 @@ function hasNonOutputParameterLabel(el) {
     const sib = getPreviousElementSibling(cur);
     if (sib) {
       const sibText = (sib.textContent ?? "").trim().replace(/:$/, "");
-      if (sibText && sibText.length <= 40) {
+      if (sibText && sibText.length <= MAX_SECTION_LABEL_LENGTH) {
         if (OUTPUT_LABEL_RE.test(sibText)) return false;
         if (INPUT_LABEL_RE.test(sibText) || PARAM_KEY_LABEL_RE.test(sibText)) return true;
       }
@@ -2004,7 +2005,7 @@ function isLikelyToolInputNode(el) {
     const sib = getPreviousElementSibling(cur);
     if (sib) {
       const sibText = (sib.textContent ?? "").trim();
-      if (sibText && sibText.length <= 40) {
+      if (sibText && sibText.length <= MAX_SECTION_LABEL_LENGTH) {
         if (INPUT_LABEL_RE.test(sibText)) return true;
         if (OUTPUT_LABEL_RE.test(sibText)) return false;
       }
@@ -2050,6 +2051,8 @@ function hasMountedSurfaceInScope(scope, surfaceId) {
 }
 
 const mountedByFiberOwner = new WeakMap();
+const STATUS_SELECTORS = ["[data-structured-content]", "[data-t3-status-view]", "pre"];
+const STATUS_CANDIDATE = STATUS_SELECTORS.join(", ");
 
 function extractSpecFromElementPayload(el) {
   if (!el) return null;
@@ -2127,21 +2130,28 @@ function scoreStatusViewCandidate(entry) {
  * card directly before the raw block (wrapping the raw block in a collapsed
  * `<details>` toggle so the underlying JSON/fallback remains accessible).
  */
-export function enhanceStatusViewElements(rootNode, options = {}) {
+export function enhanceStatusViewElements(rootNode, options = {}, scopes = [rootNode]) {
   const doc = options.document ?? rootNode?.ownerDocument ?? globalThis.document;
   if (!rootNode || !doc || typeof rootNode.querySelectorAll !== "function") {
     return [];
   }
   const seen = new Set();
-  const candidates = [];
-  for (const selector of ["[data-structured-content]", "[data-t3-status-view]", "pre"]) {
-    const found = rootNode.querySelectorAll(selector);
-    if (!found) continue;
-    for (const node of found) {
-      if (!node || seen.has(node)) continue;
-      seen.add(node);
-      candidates.push(node);
+  // Keep the original root for cross-scope deduplication. Include a newly
+  // inserted <pre> itself, which querySelectorAll on that node would miss.
+  for (const selector of STATUS_SELECTORS) {
+    for (const scope of scopes) {
+      if (!rootNode.contains?.(scope) && rootNode !== scope) continue;
+      if (scope !== rootNode && scope.closest?.(selector) === scope) seen.add(scope);
+      for (const node of scope.querySelectorAll(selector)) seen.add(node);
     }
+  }
+  const candidates = [...seen];
+  if (scopes.length > 1) {
+    // Mutation delivery order need not be DOM order (e.g. prepend).
+    candidates.sort((a, b) => {
+      const position = a.compareDocumentPosition?.(b);
+      return position & 2 ? 1 : position & 4 ? -1 : 0;
+    });
   }
 
   // Extract & rank all eligible candidates BEFORE mounting or deduplicating so
@@ -2232,7 +2242,13 @@ export function enhanceStatusViewElements(rootNode, options = {}) {
         ownerMounts = new Map();
         mountedByFiberOwner.set(owner, ownerMounts);
       }
-      ownerMounts.set(spec.surface_id, mount);
+      const id = spec.surface_id;
+      ownerMounts.set(id, mount);
+      const destroy = controller.destroy;
+      controller.destroy = () => {
+        if (ownerMounts.get(id) === mount) ownerMounts.delete(id);
+        destroy();
+      };
     }
 
     mounted.push(controller);
@@ -2265,13 +2281,7 @@ export function installStatusViewObserver(options = {}) {
       }
     }
   };
-  const scan = (node) => {
-    pruneDetached();
-    const created = enhanceStatusViewElements(node, options);
-    for (const ctrl of created) controllers.add(ctrl);
-  };
-
-  scan(target);
+  for (const ctrl of enhanceStatusViewElements(target, options)) controllers.add(ctrl);
 
   const MO = win?.MutationObserver ?? globalThis.MutationObserver;
   if (typeof MO !== "function") {
@@ -2282,22 +2292,80 @@ export function installStatusViewObserver(options = {}) {
   }
 
   let disposed = false;
-  let scheduled = false;
-  const observer = new MO(() => {
-    if (disposed || scheduled) return;
-    scheduled = true;
-    const raf = win?.requestAnimationFrame ?? ((cb) => setTimeout(cb, 16));
-    raf(() => {
-      scheduled = false;
-      if (disposed) return;
-      scan(target);
-    });
+  const dirty = new Set();
+  let frame = null;
+  let prune = false;
+  const flush = () => {
+    frame = null;
+    if (disposed) return;
+    if (prune) pruneDetached();
+    prune = false;
+    if (!dirty.size) return;
+    const scopes = [...dirty];
+    dirty.clear();
+    for (const ctrl of enhanceStatusViewElements(target, options, scopes)) controllers.add(ctrl);
+  };
+  const observer = new MO((records = []) => {
+    if (disposed) return;
+    let removed = false;
+    for (const record of records) {
+      let node = record.target;
+      if (record.type === "characterData") {
+        // React can reuse a label and change only its Text node. Reject
+        // streaming text before reading a subtree or walking ancestors.
+        if (node.length > MAX_SECTION_LABEL_LENGTH) continue;
+        const text = node.data.trim();
+        if (!INPUT_LABEL_RE.test(text) && !OUTPUT_LABEL_RE.test(text)) continue;
+        node = node.parentElement;
+        if (!node) continue;
+      }
+      if (node.closest?.(`.${MOUNT_CLASS}`)) continue;
+      if (!removed && record.removedNodes?.length) {
+        removed = Array.from(record.removedNodes).some(n => n.nodeType === 1);
+      }
+      if (!record.removedNodes?.length && record.addedNodes?.length
+        && Array.from(record.addedNodes).every(n => n.closest?.(`.${MOUNT_CLASS}`))) continue;
+
+      // A changed input/output label can affect the ranking of siblings
+      // sharing a tool Fiber. Re-evaluate that call as a unit.
+      // A reused timeline row can also have a label and payload without
+      // a tool wrapper. Limit discovery to that row without grouping its
+      // independent tool calls for surface deduplication.
+      const scope = findToolCallScope(node) ?? node.closest?.("[data-timeline-row-id]");
+      if (scope && target.contains(scope)) {
+        if (!scope.matches || scope.matches(STATUS_CANDIDATE) || scope.querySelector(STATUS_CANDIDATE)) {
+          dirty.add(scope);
+        }
+        continue;
+      }
+      if (record.type === "characterData") continue;
+      for (const selector of STATUS_SELECTORS) {
+        const parent = node.closest?.(selector);
+        if (parent && target.contains(parent)) dirty.add(parent);
+      }
+      for (const added of record.addedNodes ?? []) {
+        if (added.nodeType === 1 && !added.closest?.(`.${MOUNT_CLASS}`)) dirty.add(added);
+      }
+    }
+    if (removed) {
+      // A hidden tab can suspend frame callbacks across many replacements.
+      // Sweep once per delivery, even if a whole list was replaced.
+      for (const scope of dirty) if (!target.contains(scope)) dirty.delete(scope);
+    }
+    if (!records.length || (removed && controllers.size)) prune = true;
+    if (frame !== null || (!prune && !dirty.size)) return;
+    frame = win?.requestAnimationFrame ? win.requestAnimationFrame(flush) : setTimeout(flush, 16);
   });
-  observer.observe(target, { childList: true, subtree: true });
+  observer.observe(target, { childList: true, subtree: true, characterData: true });
 
   return () => {
     disposed = true;
     observer.disconnect();
+    if (frame !== null) {
+      if (win?.requestAnimationFrame) win.cancelAnimationFrame?.(frame);
+      else clearTimeout(frame);
+    }
+    dirty.clear();
     for (const ctrl of controllers) ctrl.destroy();
     controllers.clear();
   };

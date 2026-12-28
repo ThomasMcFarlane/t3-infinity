@@ -6,6 +6,7 @@ import {
   matchVoiceSession,
   acquireVoiceSession,
   selectVoiceSession,
+  getActiveVoiceSessionPhases,
 } from "../src/voice-reconnect.mjs";
 
 function makeFakeSession(key, { ownerKey = "env:thread-1", phase = "idle", errorCode } = {}) {
@@ -289,4 +290,23 @@ test("selectVoiceSession supports ready raw-audio sessions with null grantId", (
   release();
   assert.equal(s.disposed, true);
   assert.equal(sessions.size, 0);
+});
+
+test("mo-t4owa4: the registry releases an empty session map and tracks it again on reuse", () => {
+  let reads = 0;
+  class Sessions extends Map {
+    keys() { reads++; return super.keys(); }
+  }
+  const sessions = new Sessions();
+  const acquire = () => acquireVoiceSession(sessions, new Set(), { grantId: "g" }, makeFakeSession);
+  const release = acquire();
+  release();
+  reads = 0;
+  getActiveVoiceSessionPhases();
+  assert.equal(reads, 0);
+  const releaseAgain = acquire();
+  reads = 0;
+  getActiveVoiceSessionPhases();
+  assert.equal(reads, 1);
+  releaseAgain();
 });

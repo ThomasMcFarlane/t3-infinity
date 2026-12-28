@@ -1278,6 +1278,13 @@ def main(argv=None):
         patch = runpy.run_path(str(Path(__file__).with_name(f"patch-{feature}.py")))
         patch[f"patch_{feature.replace('-', '_')}"](patch_bundle, add_module)
 
+    for module in ("structured-envelopes", "transcript-card-common", "event-answers", "rail-source"):
+        add_module(f"{module}.mjs", f"{module}.mjs")
+    legacy = dist / "assets" / "legacy"
+    legacy.mkdir(exist_ok=True)
+    for module in Path(__file__).with_name("legacy").glob("*.mjs"):
+        shutil.copyfile(module, legacy / module.name)
+
     add_web_app_manifest(dist, Path(__file__).resolve().parent)
 
     build_version = hashlib.sha256(encode_manifest()).hexdigest()

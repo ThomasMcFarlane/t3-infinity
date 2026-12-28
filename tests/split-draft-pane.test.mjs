@@ -1162,3 +1162,50 @@ test("mo-en2spx R1 S3: over-long draft ID (>1018 chars) does not crash SplitWork
     harness.cleanup();
   }
 });
+
+test("mo-t4owa4: divider batches moves, commits the last move on release and cancels on unmount", () => {
+  const harness = createTestHarness();
+  const frames = new Map();
+  let id = 0;
+  harness.win.requestAnimationFrame = cb => { frames.set(++id, cb); return id; };
+  harness.win.cancelAnimationFrame = id => frames.delete(id);
+  const move = clientX => harness.win.dispatchEvent({ type: "pointermove", clientX });
+  try {
+    const Workspace = makeWorkspace(harness, {
+      savedLayout: {
+        tree: {
+          axis: "x", ratio: 0.5,
+          first: { tabs: ["hq0:A"], selected: "hq0:A" },
+          second: { tabs: ["hq0:B"], selected: "hq0:B" },
+        },
+        active: "hq0:A", maximised: false,
+      },
+    });
+    harness.render(harness.jsx(Workspace, {
+      target: { kind: "server", threadRef: { environmentId: "hq0", threadId: "A" } },
+      modalOpen: false, fallback: null,
+    }));
+    const root = harness.findAll(f => f.props?.className === "t3-split-root")[0];
+    root.props.ref.current = { getBoundingClientRect: () => ({ left: 0, width: 100 }) };
+    const divider = () => harness.findAll(f => f.props?.role === "separator")[0].props;
+    const start = () => divider().onPointerDown({ button: 0, preventDefault() {} });
+    start();
+    move(60);
+    move(70);
+    assert.equal(id, 1);
+    assert.equal(divider()["aria-valuenow"], 50);
+    harness.win.dispatchEvent({ type: "pointerup" });
+    assert.equal(divider()["aria-valuenow"], 70);
+    assert.equal(frames.size, 0);
+    move(40);
+    assert.equal(frames.size, 0);
+    start();
+    move(30);
+    assert.equal(frames.size, 1);
+  } finally {
+    harness.cleanup();
+  }
+  assert.equal(frames.size, 0);
+  move(25);
+  assert.equal(frames.size, 0);
+});

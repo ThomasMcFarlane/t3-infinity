@@ -158,6 +158,43 @@ function makeFakeDoc() {
   };
 }
 
+test("mo-b2gpks: React tool envelopes mount, refresh and open without reading raw DOM text", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const node = doc.createElement("pre");
+  node.setAttribute("data-tool-name", "momento__ask_user_question");
+  node.setAttribute("data-question-id", "moq-misleading");
+  Object.defineProperty(node, "textContent", { get() { assert.fail("read raw tool text"); } });
+  const result = { structuredContent: {
+    schema: "t3.card.v1", kind: "approval", id: "moa-original", status: "open",
+    title: "Approve change", toolName: "request_approval",
+  } };
+  node.__reactFiber$test = {
+    memoizedProps: { entry: { workEntry: { toolCall: { result } } } },
+  };
+  root.appendChild(node);
+  const opened = [];
+  const options = { doc, onOpenItem: item => opened.push(item) };
+  assert.equal(enhanceTranscriptContainer(root, options), 1);
+  const find = () => root.querySelector("[data-t3-transcript-card]");
+  assert.equal(find().getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(find().getAttribute("data-t3-card-id"), "moa-original");
+  assert.equal(enhanceTranscriptContainer(root, options), 0);
+  result.structuredContent.id = "moa-new";
+  find().click();
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].id, "moa-new");
+  assert.equal(opened[0].entryKey, "momento:moa-new");
+  result.structuredContent.status = "approved";
+  enhanceTranscriptContainer(root, options);
+  assert.equal(find().getAttribute("data-t3-card-status"), "Approved");
+  find().click();
+  assert.equal(opened.length, 1);
+  result.structuredContent.title = "<script>bad</script>";
+  enhanceTranscriptContainer(root, options);
+  assert.equal(find(), null);
+});
+
 test("detectTranscriptCard recognises Momento questions by tool name and moq id", () => {
   const card = detectTranscriptCard(JSON.stringify({
     question_id: "moq-abc123",
@@ -352,7 +389,9 @@ test("startTranscriptJumpObserver waits for async card mount, scrolls, highlight
     status: "Open",
   });
   root.appendChild(card);
-  observerCb();
+  observerCb([{ type: "childList", addedNodes: [{ nodeType: 3 }] }]);
+  assert.equal(foundEl, null, "ordinary text must not run a card lookup");
+  observerCb([{ type: "childList", addedNodes: [card] }]);
 
   assert.equal(foundEl, card);
   assert.equal(disconnected, true);
@@ -4294,4 +4333,239 @@ test("R15: quoted JSON inside question string never overrides outer request ID o
   assert.equal(c1.getAttribute("data-t3-card-id"), "moq-plans02");
   assert.ok(c2);
   assert.equal(c2.getAttribute("data-t3-card-id") || null, null);
+});
+
+const r1Question = {
+  schema: "t3.card.v1", kind: "question", title: "Choose region", status: "pending",
+  id: "moq-east", toolName: "momento__ask_user_question",
+};
+
+test("R1: an injected raw toggle never changes the observer's wrapper lookup", async () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("section");
+  const row = root.appendChild(doc.createElement("div"));
+  row.setAttribute("data-timeline-row-id", "expanded");
+  row.__reactProps$test = { workEntry: {
+    projectedItem: { item: { type: "dynamic_tool", output: { structuredContent: r1Question } } },
+  } };
+  const button = row.appendChild(doc.createElement("button"));
+  button.setAttribute("aria-expanded", "true");
+  const raw = row.appendChild(doc.createElement("pre"));
+  raw.textContent = "Tool result";
+  let rescan;
+  class Observer {
+    constructor(callback) { rescan = callback; }
+    observe() {}
+    disconnect() {}
+  }
+  const stop = startTranscriptCardObserver({ root, doc, MutationObserverImpl: Observer });
+  try {
+    const first = root.querySelector("[data-t3-transcript-card]");
+    assert.equal(first.getAttribute("data-t3-card-id"), r1Question.id);
+    const toggle = root.querySelector("[data-t3-card-raw-toggle]");
+    assert.ok(toggle);
+    for (const action of [() => {}, () => toggle.click(), () => toggle.click()]) {
+      action();
+      rescan([{ type: "attributes", target: button, attributeName: "aria-expanded" }]);
+      await Promise.resolve();
+      assert.equal(root.querySelector("[data-t3-transcript-card]") === first, true);
+      assert.equal(root.querySelectorAll("[data-t3-card-host]").length, 1);
+      assert.equal(root.querySelector("[data-t3-card-raw-toggle]") === toggle, true);
+    }
+  } finally {
+    stop();
+  }
+});
+
+test("R1: prose and two sibling parts never share a card or an open action", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("section");
+  const row = root.appendChild(doc.createElement("div"));
+  row.setAttribute("data-message-role", "assistant");
+  const parts = [
+    { type: "text", text: "A normal code sample." },
+    { type: "momento_card", data: r1Question },
+    { type: "momento_card", data: { ...r1Question, id: "moq-west" } },
+  ];
+  const parent = { memoizedProps: { message: { parts } } };
+  const boxes = parts.map(part => {
+    const box = row.appendChild(doc.createElement("div"));
+    const node = box.appendChild(doc.createElement(part.type === "text" ? "pre" : "button"));
+    if (part.data) node.setAttribute("aria-expanded", "false");
+    node.textContent = part.text ?? part.data.title;
+    node.__reactFiber$test = { memoizedProps: { part }, return: parent };
+    return box;
+  });
+  const opened = [];
+  enhanceTranscriptContainer(root, { doc, onOpenItem: item => opened.push(item.id) });
+  assert.equal(boxes[0].querySelector("pre").hidden, undefined);
+  assert.equal(boxes[0].querySelector("[data-t3-card-host]") === null, true);
+  for (const box of boxes.slice(1)) box.querySelector("[data-t3-transcript-card]").click();
+  assert.deepEqual(opened, ["moq-east", "moq-west"]);
+});
+
+test("R1: terminal envelopes resist stale pending questions and approvals across scans", () => {
+  for (const [kind, status, expected] of [
+    ["question", "answered", "Answered"], ["approval", "approved", "Approved"],
+    ["approval", "denied", "Declined"], ["approval", "expired", "Expired"],
+    ["question", "cancelled", "Closed"],
+  ]) {
+    const doc = makeFakeDoc();
+    const root = doc.createElement("section");
+    const node = root.appendChild(doc.createElement("pre"));
+    const id = kind === "approval" ? "moa-east" : r1Question.id;
+    const data = { ...r1Question, id, kind, status };
+    node.__reactProps$test = { structuredContent: data };
+    const liveState = { regularQuestions: [{ id }], momentoApprovals: [{ id, status: "pending" }] };
+    const options = { doc, liveState, onOpenItem: () => assert.fail("opened terminal card") };
+    assert.equal(resolveCardStatus(detectTranscriptCard("", node.__reactProps$test), liveState), expected);
+    enhanceTranscriptContainer(root, options);
+    const button = root.querySelector("[data-t3-transcript-card]");
+    for (const stale of [liveState, { resolvedStatuses: new Map([[id, "open"]]) }]) {
+      enhanceTranscriptContainer(root, { ...options, liveState: stale });
+      assert.equal(button.getAttribute("data-t3-card-status"), expected);
+      assert.equal(button.getAttribute("data-t3-card-openable"), "false");
+      button.click();
+    }
+  }
+});
+
+test("mo-t4owa4: stream prose is inert and one frame processes all changed tool rows", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("section");
+  const frames = new Map();
+  let id = 0;
+  doc.defaultView = {
+    requestAnimationFrame(cb) { frames.set(++id, cb); return id; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+  };
+  let deliver;
+  let disconnected = false;
+  class Observer {
+    constructor(cb) { deliver = cb; }
+    observe() {}
+    disconnect() { disconnected = true; }
+  }
+  const rows = ["stable", "one", "two"].map(key => {
+    const row = root.appendChild(doc.createElement("article"));
+    row.setAttribute("data-timeline-row-id", key);
+    return row.appendChild(doc.createElement("pre"));
+  });
+  const prose = root.appendChild(doc.createElement("p"));
+  let reads = 0;
+  Object.defineProperty(rows[0], "__reactFiber$stable", {
+    enumerable: true, get() { reads++; return { memoizedProps: {} }; },
+  });
+  const stop = startTranscriptCardObserver({ root, doc, MutationObserverImpl: Observer });
+  assert.ok(reads > 0);
+  reads = 0;
+  const text = parentNode => ({ type: "characterData", target: { parentNode } });
+  deliver([text(prose), { type: "childList", target: prose, addedNodes: [{ nodeType: 3 }], removedNodes: [] }]);
+  assert.equal(frames.size, 0);
+  for (const pre of rows.slice(1)) {
+    const key = pre.parentNode.getAttribute("data-timeline-row-id");
+    pre.textContent = JSON.stringify({ question_id: "moq-" + key, title: "Choose " + key });
+    deliver([text(pre)]);
+    deliver([{ type: "attributes", target: pre, attributeName: "data-tool-name" }]);
+  }
+  assert.equal(id, 1);
+  const flush = frames.get(1);
+  frames.clear();
+  flush();
+  assert.equal(reads, 0, "unchanged row Fiber must not be traversed");
+  const cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.deepEqual(cards.map(card => card.getAttribute("data-t3-card-id")), ["moq-one", "moq-two"]);
+  deliver([text(cards[0]), { type: "childList", target: rows[1].parentNode,
+    addedNodes: [cards[0].closest("[data-t3-card-host]")], removedNodes: [] }]);
+  assert.equal(frames.size, 0, "own writes do not trigger another frame");
+  deliver([text(rows[0])]);
+  const late = frames.get(2);
+  stop();
+  assert.equal(disconnected, true);
+  assert.equal(frames.size, 0);
+  late();
+  notifyTranscriptCardsLiveStateChanged();
+  assert.equal(reads, 0);
+});
+
+for (const mutation of ["childList", "characterData", "attributes"]) {
+  test(`mo-t4owa4: ${mutation} on a sibling reveals a reused tool button's new Fiber`, () => {
+    const doc = makeFakeDoc();
+    const root = doc.createElement("section");
+    const frames = [];
+    doc.defaultView = { requestAnimationFrame(cb) { return frames.push(cb); } };
+    let deliver;
+    class Observer {
+      constructor(cb) { deliver = cb; }
+      observe(_root, options) { assert.ok(options.attributeFilter.includes("aria-label")); }
+      disconnect() {}
+    }
+    const row = root.appendChild(doc.createElement("div"));
+    row.setAttribute("data-timeline-row-id", "collapse0");
+    const button = row.appendChild(doc.createElement("button"));
+    button.setAttribute("aria-expanded", "false");
+    button.textContent = "Tool details";
+    const label = row.appendChild(doc.createElement("span"));
+    label.textContent = "Reading file";
+    const fiber = toolCall => ({ memoizedProps: {}, return: { memoizedProps: { toolCall } } });
+    button.__reactFiber$reuse = fiber({ name: "read_file", output: "read" });
+    const other = root.appendChild(doc.createElement("div"));
+    other.setAttribute("data-timeline-row-id", "untouched");
+    let reads = 0;
+    Object.defineProperty(other.appendChild(doc.createElement("pre")), "__reactFiber$stable", {
+      enumerable: true, get() { reads++; return { memoizedProps: {} }; },
+    });
+    const stop = startTranscriptCardObserver({ root, doc, MutationObserverImpl: Observer });
+    try {
+      assert.equal(root.querySelector("[data-t3-transcript-card]"), null);
+      assert.ok(reads > 0);
+      reads = 0;
+      button.__reactFiber$reuse = fiber({
+        name: "momento__ask_user_question",
+        output: JSON.stringify({ question_id: "moq-reuse99", question: "Continue the review?" }),
+      });
+      if (mutation === "childList") {
+        label.remove();
+        const next = row.appendChild(doc.createElement("span"));
+        next.textContent = "Waiting for an answer";
+        deliver([
+          { type: mutation, target: row, removedNodes: [label], addedNodes: [] },
+          { type: mutation, target: row, removedNodes: [], addedNodes: [next] },
+        ]);
+      } else if (mutation === "characterData") {
+        label.textContent = "Waiting for an answer";
+        deliver([{ type: mutation, target: { parentNode: label } }]);
+      } else {
+        label.setAttribute("aria-label", "Waiting for an answer");
+        deliver([{ type: mutation, target: label, attributeName: "aria-label" }]);
+      }
+      assert.equal(frames.length, 1);
+      frames.shift()();
+      assert.equal(row.querySelector("button[aria-expanded]"), button);
+      assert.deepEqual(row.querySelectorAll("[data-t3-transcript-card]").map(
+        card => card.getAttribute("data-t3-card-id"),
+      ), ["moq-reuse99"]);
+      assert.equal(reads, 0, "unrelated rows must not be rescanned");
+    } finally {
+      stop();
+    }
+  });
+}
+
+test("mo-t4owa4: a pane live-state change stays local and a global resolution still reaches both panes", () => {
+  const doc = makeFakeDoc();
+  const reads = [];
+  const stops = ["env:a", "env:b"].map(chatKey => startTranscriptCardObserver({
+    root: doc.createElement("section"), doc, chatKey, MutationObserverImpl: null,
+    getLiveState() { reads.push(chatKey); return null; },
+  }));
+  try {
+    reads.length = 0;
+    notifyTranscriptCardsLiveStateChanged("env:a");
+    assert.deepEqual(reads, ["env:a"]);
+    notifyTranscriptCardsLiveStateChanged();
+    assert.deepEqual(reads, ["env:a", "env:a", "env:b"]);
+  } finally {
+    stops.forEach(stop => stop());
+  }
 });

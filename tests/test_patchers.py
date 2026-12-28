@@ -2069,7 +2069,7 @@ store.reset();
         )
         patched = transform(sample_ry)
         self.assertIn(
-            "renderSystemEventOrUserRow({React:$,jsx:Z,row:n,note:o,parsedMessage:_r(n.message),"
+            "renderSystemEventOrUserRow({React:$,jsx:Z,row:n,note:o,parseMessage:()=>_r(n.message),"
             "renderAutomation:()=>(0,Z.jsx)(ay,{row:n,note:o}),"
             "renderUser:()=>(0,Z.jsx)(uy,{row:n,note:o})})",
             patched,
@@ -2084,7 +2084,7 @@ store.reset();
         )
         patched_alt = transform(alt_ry)
         self.assertIn(
-            "renderSystemEventOrUserRow({React:R,jsx:J,row:p,note:nt,parsedMessage:parseMsg(p.message),"
+            "renderSystemEventOrUserRow({React:R,jsx:J,row:p,note:nt,parseMessage:()=>parseMsg(p.message),"
             "renderAutomation:()=>(0,J.jsx)(Auto,{row:p,note:nt}),"
             "renderUser:()=>(0,J.jsx)(User,{row:p,note:nt})})",
             patched_alt,

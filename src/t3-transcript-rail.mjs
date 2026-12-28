@@ -7,7 +7,6 @@ import {
   DEFAULT_JUMP_OFFSET,
   MIN_RAIL_PANE_WIDTH,
   buildRailModel,
-  compactText,
   computeViewportBand,
   createMarkerCache,
   isSafeIconUrl,
@@ -18,9 +17,10 @@ import { createTranscriptRailView } from "./transcript-rail-view.mjs";
 import { subscribeTimelineMarkerEvents } from "./t3-composer-bridge.mjs";
 import { getWidgetAttentionStore } from "./widget-attention.mjs";
 
-const THREAD_LINK_GLOBAL_RE = /t3-thread:\/\/v2\/([^/\s)\]]+)\/([^/\s)\]#?]+)/g;
-const AGENT_THREAD_SENDER_RE = /\[T3 Code:\s+the agent in T3 thread\s+"([^"]+)"/i;
-const ORG_REPO_SLUG_RE = /\b([A-Za-z0-9_.-]{2,64}\/[A-Za-z0-9_.-]{2,100})\b/g;
+import { readEventEnvelope } from "./structured-envelopes.mjs";
+import { inferLegacyMarker } from "./legacy/rail-source.mjs";
+import { projectKeyForProject, repoSlugsForProject, extractRowText, formatRowTimestamp } from "./rail-source.mjs";
+
 const INBOX_TITLE_RE = /^inbox(?:\b|\s|$)/i;
 const USER_MOVE_EVENTS = Object.freeze(["wheel", "touchmove", "pointerdown", "keydown"]);
 
@@ -65,75 +65,13 @@ export function detectInboxThread(threadKey, threadShells) {
   return false;
 }
 
-function deriveRepoSlugFromWorkspace(workspaceRoot) {
-  if (typeof workspaceRoot !== "string" || !workspaceRoot.trim()) return null;
-  const normalised = workspaceRoot.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-  const worktreeMatch = normalised.match(/\/\.worktrees\/([^/]+)\/[^/]+\/([^/]+)(?:\/|$)/);
-  if (worktreeMatch) {
-    return `${worktreeMatch[1]}/${worktreeMatch[2]}`;
-  }
-  const repoMatch = normalised.match(/\/repositories\/([^/.][^/]*)\/([^/]+?)(?:\.git)?(?:\/|$)/);
-  if (repoMatch) {
-    return `${repoMatch[1]}/${repoMatch[2]}`;
-  }
-  return null;
-}
-
 export function faviconLookupKey(project) {
   if (!project || typeof project !== "object") return "";
   return `${project.environmentId ?? ""}\0${project.workspaceRoot ?? ""}\0${project.faviconPath ?? ""}`;
 }
 
-function repoSlugsForProject(project) {
-  if (!project || typeof project !== "object") return [];
-  const repo = project.repositoryIdentity;
-  const identityOwnerName =
-    typeof repo?.owner === "string" &&
-    repo.owner.trim() &&
-    typeof repo?.name === "string" &&
-    repo.name.trim()
-      ? `${repo.owner.trim()}/${repo.name.trim()}`
-      : null;
-  const topLevelOwnerName =
-    typeof project.owner === "string" &&
-    project.owner.trim() &&
-    typeof project.name === "string" &&
-    project.name.trim()
-      ? `${project.owner.trim()}/${project.name.trim()}`
-      : null;
-  const raw = [
-    repo?.nameWithOwner,
-    identityOwnerName,
-    repo?.slug,
-    topLevelOwnerName,
-    deriveRepoSlugFromWorkspace(project.workspaceRoot),
-  ];
-  const out = [];
-  const seen = new Set();
-  for (const candidate of raw) {
-    if (typeof candidate !== "string") continue;
-    const trimmed = candidate.trim();
-    if (!trimmed) continue;
-    const lower = trimmed.toLowerCase();
-    if (seen.has(lower)) continue;
-    seen.add(lower);
-    out.push(trimmed);
-  }
-  return out;
-}
-
 function isExplicitRepoSlug(value) {
   return typeof value === "string" && /^[^/\s]+(?:\/[^/\s]+)+$/.test(value.trim());
-}
-
-function projectKeyForProject(project) {
-  if (!project || typeof project !== "object") return null;
-  const slugs = repoSlugsForProject(project);
-  if (slugs.length > 0) return slugs[0];
-  if (typeof project.title === "string" && project.title.trim()) {
-    return project.title.trim();
-  }
-  return project.id ?? null;
 }
 
 function appendToMultiMap(map, key, value) {
@@ -148,6 +86,7 @@ function appendToMultiMap(map, key, value) {
 
 export function buildProjectLookup(projects) {
   const byId = new Map();
+  const byIdAll = new Map();
   const byKeyLower = new Map();
   const byTitleLower = new Map();
   const byRepoLower = new Map();
@@ -157,7 +96,10 @@ export function buildProjectLookup(projects) {
 
   for (const project of Array.isArray(projects) ? projects : []) {
     if (!project || typeof project !== "object") continue;
-    if (project.id) byId.set(String(project.id), project);
+    if (project.id) {
+      byId.set(String(project.id), project);
+      appendToMultiMap(byIdAll, String(project.id), project);
+    }
     const key = projectKeyForProject(project);
     if (key) {
       const lower = key.toLowerCase();
@@ -176,7 +118,13 @@ export function buildProjectLookup(projects) {
     }
   }
 
-  function findAll({ projectId = null, projectKey = null, sourceId = null, label = null } = {}) {
+  function findAll({ environmentId = null, projectId = null, projectKey = null, sourceId = null, label = null } = {}) {
+    if (environmentId && projectId) {
+      const projects = byIdAll.get(String(projectId)) ?? [];
+      // Older snapshots omit environmentId. Only trust an unambiguous match.
+      if (projects.length === 1 && !projects[0].environmentId) return projects;
+      return projects.filter(project => project.environmentId === environmentId);
+    }
     const collect = (items) => {
       const out = [];
       const seen = new Set();
@@ -223,6 +171,10 @@ export function buildProjectLookup(projects) {
     byTitleLower,
     byRepoLower,
     findAll,
+    findUniqueById(projectId) {
+      const matches = byIdAll.get(String(projectId));
+      return matches?.length === 1 ? matches[0] : null;
+    },
     find(query = {}) {
       return findAll(query)[0] ?? null;
     },
@@ -239,51 +191,11 @@ export function buildThreadLookup(threadShells) {
     if (thread.environmentId) {
       byKey.set(`${thread.environmentId}:${id}`, thread);
     }
-    byId.set(String(id), thread);
+    // A bare thread ID cannot select between environments.
+    const key = String(id);
+    byId.set(key, byId.has(key) ? null : thread);
   }
   return { byKey, byId };
-}
-
-function extractRowText(row) {
-  if (!row || typeof row !== "object") return "";
-  if (row.kind === "message") {
-    const msg = row.message;
-    if (!msg) return "";
-    if (typeof msg.text === "string" && msg.text.trim()) return msg.text;
-    if (typeof msg.content === "string" && msg.content.trim()) return msg.content;
-    if (Array.isArray(msg.parts)) {
-      const texts = msg.parts
-        .map((p) => (typeof p === "string" ? p : typeof p?.text === "string" ? p.text : ""))
-        .filter(Boolean);
-      if (texts.length > 0) return texts.join(" ");
-    }
-    return "";
-  }
-  if (row.kind === "sent-message") {
-    return typeof row.text === "string" ? row.text : "";
-  }
-  if (row.kind === "proposed-plan") {
-    return typeof row.proposedPlan?.title === "string"
-      ? row.proposedPlan.title
-      : typeof row.proposedPlan?.markdown === "string"
-        ? row.proposedPlan.markdown
-        : "";
-  }
-  if (row.kind === "html-render") {
-    return typeof row.htmlRender?.title === "string" ? row.htmlRender.title : "";
-  }
-  return "";
-}
-
-function formatRowTimestamp(createdAt) {
-  if (!createdAt) return "";
-  const date = typeof createdAt === "number" ? new Date(createdAt) : new Date(String(createdAt));
-  if (Number.isNaN(date.getTime())) return "";
-  try {
-    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
-  } catch {
-    return "";
-  }
 }
 
 /**
@@ -296,6 +208,7 @@ export function resolveProjectIconUrl({
   resolvedFavicons = null,
 }) {
   const query = {
+    environmentId: source?.environmentId ?? null,
     projectId: source?.projectId ?? null,
     projectKey: source?.projectKey ?? null,
     sourceId: source?.sourceId ?? null,
@@ -340,6 +253,11 @@ export function resolveProjectIconUrl({
   return null;
 }
 
+// Keep project identities separate from chat keys, which also use "environment:id".
+function projectAttentionKey(environmentId, projectId) {
+  return `project\0${environmentId}\0${projectId}`;
+}
+
 /**
  * Collect the set of project/source identifiers currently requiring owner attention
  * from the widget-attention store.
@@ -352,243 +270,53 @@ export function collectNeedsAttentionIds(attentionEntries, threadLookup, project
     if (entry.chatKey) needsIds.add(String(entry.chatKey).toLowerCase());
     if (entry.threadId) needsIds.add(String(entry.threadId).toLowerCase());
 
-    const thread =
-      (entry.chatKey ? threadLookup?.byKey?.get(entry.chatKey) : null) ??
-      (entry.threadId ? threadLookup?.byId?.get(entry.threadId) : null);
-    if (thread?.projectId) {
-      const project = projectLookup?.byId?.get(String(thread.projectId));
-      if (project) {
-        const pKey = projectKeyForProject(project);
-        if (pKey) needsIds.add(pKey.toLowerCase());
-        if (project.id) needsIds.add(String(project.id).toLowerCase());
-        if (project.title) needsIds.add(project.title.trim().toLowerCase());
-      }
+    const chatKey = entry.chatKey || (entry.environmentId && entry.threadId
+      ? `${entry.environmentId}:${entry.threadId}` : null);
+    const thread = chatKey
+      ? threadLookup?.byKey?.get(chatKey)
+      : threadLookup?.byId?.get(entry.threadId);
+    if (entry.environmentId && thread?.environmentId && entry.environmentId !== thread.environmentId) continue;
+    const environmentId = entry.environmentId ?? thread?.environmentId;
+    const projectId = entry.projectId ?? thread?.projectId;
+    if (!projectId) continue;
+    if (environmentId) needsIds.add(projectAttentionKey(environmentId, projectId));
+
+    // Legacy markers lack an environment. Only publish unambiguous aliases.
+    const project = projectLookup?.findUniqueById(projectId);
+    if (!project || (environmentId && project.environmentId && project.environmentId !== environmentId)) continue;
+    needsIds.add(String(projectId).toLowerCase());
+    for (const label of new Set([projectKeyForProject(project), project.title])) {
+      if (typeof label !== "string" || !label.trim()) continue;
+      const candidates = projectLookup.findAll({ label });
+      if (candidates.length === 1 && candidates[0] === project) needsIds.add(label.trim().toLowerCase());
     }
   }
   return needsIds;
 }
 
-function parseEnvFromThreadKey(threadKey) {
-  if (typeof threadKey !== "string") return null;
-  const idx = threadKey.indexOf(":");
-  if (idx <= 0 || idx >= threadKey.length - 1) return null;
-  return threadKey.slice(0, idx);
-}
-
-function inferMarkerFromLinkedSender(row, activeThreadEnvironmentId, threadKey, threadLookup, projectLookup) {
-  if (!row || row.kind !== "message" || !row.message || typeof row.message !== "object") {
-    return null;
-  }
-  const msg = row.message;
-  const linked = msg.linkedSender && typeof msg.linkedSender === "object" ? msg.linkedSender : null;
-  const rawSenderThreadId =
-    typeof linked?.threadId === "string" && linked.threadId.trim()
-      ? linked.threadId.trim()
-      : typeof msg.senderThreadId === "string" && msg.senderThreadId.trim()
-        ? msg.senderThreadId.trim()
-        : null;
-  if (!rawSenderThreadId) return null;
-
-  const senderEnvId =
-    (typeof linked?.environmentId === "string" && linked.environmentId.trim()
-      ? linked.environmentId.trim()
-      : null) ??
-    (typeof activeThreadEnvironmentId === "string" && activeThreadEnvironmentId.trim()
-      ? activeThreadEnvironmentId.trim()
-      : null) ??
-    parseEnvFromThreadKey(threadKey);
-
-  const senderThread =
-    (senderEnvId ? threadLookup?.byKey?.get(`${senderEnvId}:${rawSenderThreadId}`) : null) ??
-    threadLookup?.byKey?.get(rawSenderThreadId) ??
-    threadLookup?.byId?.get(rawSenderThreadId) ??
-    null;
-
-  const projectId =
-    senderThread?.projectId ??
-    (typeof linked?.projectId === "string" && linked.projectId.trim() ? linked.projectId.trim() : null);
-  const senderProject = projectId ? projectLookup?.byId?.get(String(projectId)) ?? null : null;
-
-  const rawText = extractRowText(row);
-  const bodyText = rawText.replace(/^\[T3 Code:[^\]]*\]\s*/i, "").trim() || rawText;
-
-  if (senderProject) {
-    const pKey = projectKeyForProject(senderProject);
-    return normaliseTimelineMarker({
-      sourceId: pKey || senderProject.id || rawSenderThreadId,
-      label: senderProject.title || pKey || senderThread?.title || rawSenderThreadId,
-      state: "seen",
-      summary: compactText(bodyText, 240),
-      timestamp: formatRowTimestamp(row.createdAt),
-      projectId: senderProject.id ? String(senderProject.id) : null,
-      projectKey: pKey,
-    });
-  }
-  if (senderThread) {
-    const resolvedId = senderThread.id ?? senderThread.threadId ?? rawSenderThreadId;
-    return normaliseTimelineMarker({
-      sourceId: senderThread.environmentId
-        ? `${senderThread.environmentId}:${resolvedId}`
-        : rawSenderThreadId,
-      label: senderThread.title || rawSenderThreadId,
-      state: "seen",
-      summary: compactText(bodyText, 240),
-      timestamp: formatRowTimestamp(row.createdAt),
-    });
-  }
-  return null;
-}
-
-function inferMarkerFromText(text, row, threadLookup, projectLookup) {
-  if (!text) return null;
-
-  // 3a: Cross-thread T3 agent delivery header:
-  // `[T3 Code: the agent in T3 thread "<threadId>" sent this message, not the user.]`
-  const senderMatch = AGENT_THREAD_SENDER_RE.exec(text);
-  if (senderMatch) {
-    const senderThreadId = senderMatch[1].trim();
-    const senderThread =
-      threadLookup?.byKey?.get(senderThreadId) ??
-      threadLookup?.byId?.get(senderThreadId) ??
-      null;
-    const senderProject = senderThread?.projectId
-      ? projectLookup?.byId?.get(String(senderThread.projectId)) ?? null
-      : null;
-    const bodyText = text.replace(/^\[T3 Code:[^\]]*\]\s*/i, "").trim() || text;
-    if (senderProject) {
-      const pKey = projectKeyForProject(senderProject);
-      return normaliseTimelineMarker({
-        sourceId: pKey || senderProject.id || senderThreadId,
-        label: senderProject.title || pKey || senderThread?.title || senderThreadId,
-        state: "seen",
-        summary: compactText(bodyText, 240),
-        timestamp: formatRowTimestamp(row.createdAt),
-        projectId: senderProject.id ? String(senderProject.id) : null,
-        projectKey: pKey,
-      });
-    }
-    if (senderThread) {
-      const resolvedId = senderThread.id ?? senderThread.threadId ?? senderThreadId;
-      return normaliseTimelineMarker({
-        sourceId: senderThread.environmentId
-          ? `${senderThread.environmentId}:${resolvedId}`
-          : senderThreadId,
-        label: senderThread.title || senderThreadId,
-        state: "seen",
-        summary: compactText(bodyText, 240),
-        timestamp: formatRowTimestamp(row.createdAt),
-      });
-    }
-  }
-
-  // 3b: t3-thread://v2/<env>/<threadId> links matched against threadShellsAtom + projectsAtom.
-  THREAD_LINK_GLOBAL_RE.lastIndex = 0;
-  let match;
-  while ((match = THREAD_LINK_GLOBAL_RE.exec(text)) !== null) {
-    let envId;
-    let threadId;
-    try {
-      envId = decodeURIComponent(match[1]);
-      threadId = decodeURIComponent(match[2].replace(/[.,;:!?'"`>]+$/, ""));
-    } catch {
-      continue;
-    }
-    const thread =
-      threadLookup?.byKey?.get(`${envId}:${threadId}`) ??
-      threadLookup?.byId?.get(threadId) ??
-      null;
-    const project = thread?.projectId
-      ? projectLookup?.byId?.get(String(thread.projectId)) ?? null
-      : null;
-    if (project) {
-      const pKey = projectKeyForProject(project);
-      return normaliseTimelineMarker({
-        sourceId: pKey || project.id || threadId,
-        label: project.title || pKey || thread?.title || threadId,
-        state: "seen",
-        summary: compactText(text, 240),
-        timestamp: formatRowTimestamp(row.createdAt),
-        projectId: project.id ? String(project.id) : null,
-        projectKey: pKey,
-      });
-    }
-    if (thread) {
-      return normaliseTimelineMarker({
-        sourceId: `${envId}:${threadId}`,
-        label: thread.title || threadId,
-        state: "seen",
-        summary: compactText(text, 240),
-        timestamp: formatRowTimestamp(row.createdAt),
-      });
-    }
-  }
-
-  // 3b: org/repo slug matched against projectsAtom.
-  ORG_REPO_SLUG_RE.lastIndex = 0;
-  while ((match = ORG_REPO_SLUG_RE.exec(text)) !== null) {
-    const slug = match[1];
-    const project = projectLookup?.byRepoLower?.get(slug.toLowerCase()) ?? null;
-    if (project) {
-      const pKey = projectKeyForProject(project) || slug;
-      return normaliseTimelineMarker({
-        sourceId: pKey,
-        label: project.title || pKey,
-        state: "seen",
-        summary: compactText(text, 240),
-        timestamp: formatRowTimestamp(row.createdAt),
-        projectId: project.id ? String(project.id) : null,
-        projectKey: pKey,
-      });
-    }
-  }
-
-  return null;
-}
-
-function inferMarkerFromHtmlRenderMetadata(row, projectLookup) {
-  const hr = row?.htmlRender;
-  if (!hr || typeof hr !== "object") return null;
-  const title = compactText(hr.title ?? "", 120);
-  if (!title) return null;
-
-  // Match explicit project title or org/repo slug in generic htmlRender.title.
-  const matchedProject = projectLookup?.find({ label: title, projectKey: title }) ?? null;
-  if (matchedProject) {
-    const pKey = projectKeyForProject(matchedProject);
-    return normaliseTimelineMarker({
-      sourceId: pKey || matchedProject.id,
-      label: matchedProject.title || pKey,
-      state: "seen",
-      summary: title,
-      timestamp: formatRowTimestamp(row.createdAt),
-      projectId: matchedProject.id ? String(matchedProject.id) : null,
-      projectKey: pKey,
-    });
-  }
-
-  // Fallback to org/repo slug inside the title if present.
-  ORG_REPO_SLUG_RE.lastIndex = 0;
-  const slugMatch = ORG_REPO_SLUG_RE.exec(title);
-  if (slugMatch) {
-    const slug = slugMatch[1];
-    const bySlug = projectLookup?.byRepoLower?.get(slug.toLowerCase()) ?? null;
-    const pKey = bySlug ? projectKeyForProject(bySlug) : slug;
-    return normaliseTimelineMarker({
-      sourceId: pKey || slug,
-      label: bySlug?.title || slug,
-      state: "seen",
-      summary: title,
-      timestamp: formatRowTimestamp(row.createdAt),
-      projectId: bySlug?.id ? String(bySlug.id) : null,
-      projectKey: pKey || slug,
-    });
-  }
-
-  return null;
+function markerFromEnvelope(row, envelope, projectLookup) {
+  const { source, summary } = envelope;
+  const project = projectLookup.find(source);
+  const projectKey = projectKeyForProject(project);
+  return normaliseTimelineMarker({
+    sourceId: `${source.environmentId}:${source.projectId}`,
+    environmentId: source.environmentId,
+    label: project?.title || projectKey || source.projectId,
+    state: "seen",
+    summary,
+    timestamp: formatRowTimestamp(row.createdAt),
+    projectId: source.projectId,
+    projectKey,
+  });
 }
 
 function applyNeedsAttentionOverride(marker, needsIds) {
   if (!marker || !needsIds || needsIds.size === 0) return marker;
+  if (marker.environmentId && marker.projectId) {
+    return needsIds.has(projectAttentionKey(marker.environmentId, marker.projectId))
+      ? { ...marker, state: "needs" }
+      : marker;
+  }
   const candidates = [marker.sourceId, marker.projectKey, marker.label]
     .filter((v) => typeof v === "string" && v.trim().length > 0)
     .map((v) => v.trim().toLowerCase());
@@ -628,11 +356,12 @@ export function mapT3RowsToRailEntries({
     const row = rows[rowIndex];
     if (!row || typeof row !== "object") continue;
 
+    const envelope = readEventEnvelope(row);
     if (includeIcons) {
-      let marker = null;
+      let marker = envelope ? markerFromEnvelope(row, envelope, projectLookup) : null;
 
-      // Priority 1: Explicit t3.widget.v1 timeline_marker cached by threadKey:rowId or threadKey:attachmentId.
-      if (markerCache) {
+      // Explicit t3.widget.v1 timeline_marker cached by threadKey:rowId or threadKey:attachmentId.
+      if (envelope === undefined && markerCache) {
         if (row.id) {
           marker = markerCache.get(`${threadKey}:${row.id}`);
         }
@@ -640,44 +369,8 @@ export function mapT3RowsToRailEntries({
           marker = markerCache.get(`${threadKey}:att:${row.htmlRender.attachmentId}`);
         }
       }
-
-      // Priority 2: Generic htmlRender.title / metadata fallback.
-      if (!marker && row.kind === "html-render") {
-        marker = inferMarkerFromHtmlRenderMetadata(row, projectLookup);
-      }
-
-      // Priority 2.5: Live T3 cross-thread sender metadata (`linkedSender` / `senderThreadId`).
-      // In live ReadOnlyThreadTimeline, cross-thread agent deliveries store sender identity
-      // on `row.message.linkedSender` and/or `row.message.senderThreadId` rather than in text.
-      if (!marker && row.kind === "message") {
-        marker = inferMarkerFromLinkedSender(
-          row,
-          activeThreadEnvironmentId,
-          threadKey,
-          threadLookup,
-          projectLookup,
-        );
-      }
-
-      // Priority 3: Cross-thread agent headers, thread-links, and org/repo slug inference.
-      // Cross-thread messages sent by project orchestrators arrive as role="user" with
-      // `[T3 Code: the agent in T3 thread "<id>" sent this message, not the user.]`.
-      if (!marker) {
-        const isAssistantOrSent =
-          row.kind === "sent-message" ||
-          (row.kind === "message" && row.message?.role === "assistant");
-        const isUser = row.kind === "message" && row.message?.role === "user";
-        if (isAssistantOrSent) {
-          marker = inferMarkerFromText(extractRowText(row), row, threadLookup, projectLookup);
-        } else if (isUser) {
-          const userText = extractRowText(row);
-          if (
-            AGENT_THREAD_SENDER_RE.test(userText) ||
-            Boolean(row.message?.linkedSender || row.message?.senderThreadId)
-          ) {
-            marker = inferMarkerFromText(userText, row, threadLookup, projectLookup);
-          }
-        }
+      if (!marker && envelope === undefined) {
+        marker = inferLegacyMarker(row, activeThreadEnvironmentId, threadKey, threadLookup, projectLookup);
       }
 
       if (marker) {
@@ -708,7 +401,7 @@ export function mapT3RowsToRailEntries({
           id: row.id || `row-${rowIndex}`,
           rowIndex,
           role,
-          text: extractRowText(row),
+          text: envelope?.summary ?? extractRowText(row),
           source: null,
         });
       }
@@ -717,11 +410,11 @@ export function mapT3RowsToRailEntries({
         id: row.id || `row-${rowIndex}`,
         rowIndex,
         role: "assistant",
-        text: extractRowText(row),
+        text: envelope?.summary ?? extractRowText(row),
         source: null,
       });
     } else if (row.kind === "html-render" && !includeIcons) {
-      const title = extractRowText(row);
+      const title = envelope?.summary ?? extractRowText(row);
       if (title) {
         entries.push({
           id: row.id || `row-${rowIndex}`,
@@ -946,7 +639,9 @@ export function T3TranscriptRail({
       faviconCache,
       resolvedFavicons: resolvedFaviconsRef.current,
     });
-    return buildRailModel(entries, getSeenSet(threadKey));
+    // Only a user scroll that marks a source seen needs a persistent set.
+    // Opening an ordinary thread must not retain its key for the session.
+    return buildRailModel(entries, seenByThread.get(threadKey || "__default__"));
   }, [
     rows,
     threadKey,
@@ -973,6 +668,7 @@ export function T3TranscriptRail({
       const src = turn.source;
       if (!src) continue;
       for (const proj of lookup.findAll({
+        environmentId: src.environmentId ?? null,
         projectId: src.projectId ?? null,
         projectKey: src.projectKey ?? null,
         sourceId: src.sourceId ?? null,
