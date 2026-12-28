@@ -28,6 +28,34 @@ export const VOICE_TRANSCRIPT_SAVE_DEBOUNCE_MS = 400;
 export const RECOVERY_BANNER_ID = "t3-voice-draft-recovery-banner";
 const AUDIO_CHUNK_KEY_SEP = "::chunk::";
 
+export const NON_CHAT_VOICE_TARGET_PREFIXES = Object.freeze([
+  "native-question:",
+  "momento-question:",
+]);
+
+export const NON_CHAT_VOICE_SURFACES = Object.freeze([
+  "native-pill",
+  "composer-embed",
+  "right-panel",
+]);
+
+export function isNonChatVoiceTargetId(targetId) {
+  if (typeof targetId !== "string") return false;
+  const trimmed = targetId.trim();
+  if (!trimmed) return false;
+  return NON_CHAT_VOICE_TARGET_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
+export function isNonChatVoiceTarget(target) {
+  if (!target || typeof target !== "object") return false;
+  if (target.isNative === true) return true;
+  if (typeof target.surface === "string" && NON_CHAT_VOICE_SURFACES.includes(target.surface)) {
+    return true;
+  }
+  if (isNonChatVoiceTargetId(target.targetId)) return true;
+  return false;
+}
+
 const pendingTranscriptsByOwner = new Map();
 
 function audioChunkKey(ownerKey, seq) {
@@ -257,11 +285,14 @@ function extractTranscriptText(text) {
   return "";
 }
 
-function cancelPendingVoiceTranscript(ownerKey) {
-  const pending = pendingTranscriptsByOwner.get(ownerKey);
-  if (!pending) return;
+export function cancelPendingVoiceTranscript(ownerKey) {
+  const key = normaliseOwnerKey(ownerKey);
+  if (!key) return false;
+  const pending = pendingTranscriptsByOwner.get(key);
+  if (!pending) return false;
   if (pending.timer !== undefined) clearTimeout(pending.timer);
-  pendingTranscriptsByOwner.delete(ownerKey);
+  pendingTranscriptsByOwner.delete(key);
+  return true;
 }
 
 export function schedulePersistVoiceTranscript(
@@ -276,10 +307,17 @@ export function schedulePersistVoiceTranscript(
     force = false,
     onEvict = null,
     debounceMs = VOICE_TRANSCRIPT_SAVE_DEBOUNCE_MS,
+    targetId = null,
+    surface = null,
+    isNative = false,
   } = {},
 ) {
   const key = normaliseOwnerKey(ownerKey);
   if (!key) return false;
+  if (isNonChatVoiceTargetId(key) || isNonChatVoiceTarget({ targetId, surface, isNative })) {
+    cancelPendingVoiceTranscript(key);
+    return false;
+  }
   const rawText = extractTranscriptText(text);
   if (!rawText.trim() && !force) return false;
 
@@ -289,7 +327,7 @@ export function schedulePersistVoiceTranscript(
   }
   const entry = {
     text: rawText,
-    options: { storageImpl, now, phase, mimeType, hasAudio, force, onEvict },
+    options: { storageImpl, now, phase, mimeType, hasAudio, force, onEvict, targetId, surface, isNative },
     timer: undefined,
   };
   entry.timer = setTimeout(() => {
@@ -332,11 +370,19 @@ export function persistVoiceTranscript(
     hasAudio = null,
     force = false,
     onEvict = null,
+    targetId = null,
+    surface = null,
+    isNative = false,
   } = {},
 ) {
   const key = normaliseOwnerKey(ownerKey);
+  if (!key) return false;
+  if (isNonChatVoiceTargetId(key) || isNonChatVoiceTarget({ targetId, surface, isNative })) {
+    cancelPendingVoiceTranscript(key);
+    return false;
+  }
   const storage = getSafeStorage(storageImpl);
-  if (!key || !storage) return false;
+  if (!storage) return false;
   const rawText = extractTranscriptText(text);
   if (!rawText.trim() && !force) return false;
 
@@ -369,9 +415,19 @@ export function loadVoiceTranscript(
   const key = normaliseOwnerKey(ownerKey);
   const storage = getSafeStorage(storageImpl);
   if (!key || !storage) return null;
+  if (isNonChatVoiceTargetId(key)) return null;
   const storageKey = `${VOICE_TRANSCRIPT_KEY_PREFIX}${key}`;
   const record = readJson(storage, storageKey);
   if (!record || typeof record.text !== "string") return null;
+  // Self-heal any legacy leaked non-chat transcript records saved under a chatKey.
+  if (isNonChatVoiceTarget({
+    targetId: record.targetId,
+    surface: record.surface,
+    isNative: record.isNative,
+  })) {
+    removeKey(storage, storageKey);
+    return null;
+  }
   if (!record.text.trim() && !record.hasAudio) return null;
   if (isExpired(record, now())) {
     removeKey(storage, storageKey);
