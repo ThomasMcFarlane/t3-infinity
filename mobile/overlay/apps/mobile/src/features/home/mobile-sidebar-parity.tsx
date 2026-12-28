@@ -26,7 +26,7 @@ export function useMobileSidebarParity(threads: ReadonlyArray<MobileThread>) {
   const needsInputOnly = preferences.mobileSidebarNeedsInputOnly === true;
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const visibleThreads = useMemo(
-    () => sortMobileSidebarThreads(filterMobileSidebarThreads(threads, { needsInputOnly, groupId: selectedGroupId, assignments: groups.assignments }), sortMode),
+    () => sortMobileSidebarThreads(filterMobileSidebarThreads(threads, { needsInputOnly, groupId: selectedGroupId as never, assignments: groups.assignments }), sortMode),
     [threads, needsInputOnly, selectedGroupId, groups.assignments, sortMode],
   );
   const update = (patch: Record<string, unknown>) => void save(patch);
