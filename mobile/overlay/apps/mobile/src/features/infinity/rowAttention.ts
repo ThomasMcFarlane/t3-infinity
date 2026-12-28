@@ -98,7 +98,8 @@ function projectTokensFromString(raw: string | null | undefined): Set<string> {
   const parts = norm.split("/").filter(Boolean);
   if (parts.length >= 2) {
     tokens.add(`${parts[parts.length - 2]}/${parts[parts.length - 1]}`);
-    tokens.add(parts[parts.length - 1]);
+    const lastPart = parts[parts.length - 1];
+    if (lastPart) tokens.add(lastPart);
   }
   return tokens;
 }
@@ -158,7 +159,7 @@ function collectQuestionThreadRefs(
     seen.add(key);
     refs.push({ env, bare });
   };
-  const q = question as Record<string, unknown>;
+  const q = question as unknown as Record<string, unknown>;
   const hostCtx = (q.host_context && typeof q.host_context === "object" && !Array.isArray(q.host_context))
     ? (q.host_context as Record<string, unknown>)
     : null;
@@ -291,7 +292,7 @@ export function buildThreadAttentionIndex(
     }
     if (deps.hasConflictingQuestionEnvs(question)) continue;
     const refs = collectQuestionThreadRefs(question, deps);
-    const questionProject = nonEmptyString((question as Record<string, unknown>).project);
+    const questionProject = nonEmptyString((question as unknown as Record<string, unknown>).project);
     const questionProjectTokens = projectTokensFromString(questionProject);
     if (!refs.length && questionProjectTokens.size === 0) continue;
 
