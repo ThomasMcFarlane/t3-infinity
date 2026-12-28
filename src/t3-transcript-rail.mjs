@@ -29,9 +29,11 @@ const USER_MOVE_EVENTS = Object.freeze(["wheel", "touchmove", "pointerdown", "ke
 const inboxCatalogues = new Map();
 const catalogueListeners = new Set();
 const emptyCatalogue = Object.freeze({});
+const inboxWidgetOrigins = new Map();
+let activeCatalogue = emptyCatalogue;
 
 export function getInboxCatalogue() {
-  return inboxCatalogues.values().next().value ?? emptyCatalogue;
+  return activeCatalogue;
 }
 
 export function subscribeInboxCatalogue(listener) {
@@ -39,14 +41,31 @@ export function subscribeInboxCatalogue(listener) {
   return () => catalogueListeners.delete(listener);
 }
 
-export function registerInboxCatalogue(catalogue) {
-  const key = Symbol();
-  inboxCatalogues.set(key, catalogue);
+// The composer and rail can mount in either order. Cache the combined
+// snapshot for useSyncExternalStore and remove only the closing pane's entry.
+function refreshInboxCatalogue() {
+  const catalogue = inboxCatalogues.values().next().value ?? emptyCatalogue;
+  const origin = inboxWidgetOrigins.values().next().value;
+  activeCatalogue = origin ? { ...catalogue, momentoOrigin: origin } : catalogue;
   for (const listener of catalogueListeners) listener();
+}
+
+function registerInboxSource(sources, value) {
+  const key = Symbol();
+  sources.set(key, value);
+  refreshInboxCatalogue();
   return () => {
-    inboxCatalogues.delete(key);
-    for (const listener of catalogueListeners) listener();
+    sources.delete(key);
+    refreshInboxCatalogue();
   };
+}
+
+export function registerInboxCatalogue(catalogue) {
+  return registerInboxSource(inboxCatalogues, catalogue);
+}
+
+export function registerInboxWidgetOrigin(origin) {
+  return registerInboxSource(inboxWidgetOrigins, origin);
 }
 
 let sharedMarkerCache = null;
