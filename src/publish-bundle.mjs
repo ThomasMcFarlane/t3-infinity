@@ -2,7 +2,7 @@ import { hash } from "node:crypto";
 import { lstat, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  embeddedVersion, maxBundleAssets, maxBundleBytes, maxManifestBytes, readToken,
+  embeddedVersion, maxBundleAssets, maxBundleBytes, maxManifestBytes, maxPointerBytes, readToken,
   releasePointer, storeRequest, validateManifest, validateName,
 } from "./bundle-store.mjs";
 import { maxAssetBytes } from "./protocol.mjs";
@@ -82,13 +82,14 @@ async function publish() {
   validateManifest(manifest);
   const encoded = JSON.stringify(manifest);
   if (Buffer.byteLength(encoded) > maxManifestBytes) throw new Error("Manifest too large");
-  await put(pointer.manifest, encoded);
-  const currentPointer = {
+  const currentPointer = JSON.stringify({
     ...pointer,
     manifestSha256: hash("sha256", encoded),
     assetCount: assets.length,
-  };
-  await put("current.json", JSON.stringify(currentPointer), condition);
+  });
+  if (Buffer.byteLength(currentPointer) > maxPointerBytes) throw new Error("Bundle pointer too large");
+  await put(pointer.manifest, encoded);
+  await put("current.json", currentPointer, condition);
   console.log(`Published ${pointer.version} with ${assets.length} assets`);
 }
 
