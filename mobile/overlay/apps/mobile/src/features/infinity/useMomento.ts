@@ -1,6 +1,6 @@
 import { useIsFocused } from "@react-navigation/native";
 import { fetch as nativeFetch } from "expo/fetch";
-import { useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { AppState } from "react-native";
 import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
 import {
@@ -29,12 +29,19 @@ export const client = createMomentoApiClient({
 });
 
 type Snapshot = { questions: Question[]; feed?: Feed; paused?: boolean };
-export function useMomento({ threadId, environmentId, workspacePath }: Partial<Context>) {
+export const InboxContext = createContext<(Snapshot & { refresh: () => void }) | null>(null);
+
+export function useMomento(
+  { threadId, environmentId, workspacePath }: Partial<Context>,
+  active = true,
+) {
+  const inbox = useContext(InboxContext);
+  const shared = !threadId && inbox !== null;
   const focused = useIsFocused();
   const [snapshot, setSnapshot] = useState<Snapshot>({ questions: [] });
   const request = useRef<() => void>(() => {});
   useEffect(() => {
-    if (!focused) return;
+    if (!focused || shared || !active) return;
     const context: Context = threadId
       ? {
           scope: "thread",
@@ -71,9 +78,9 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
         const error = pickHighestSeverityMomentoError(errors);
         const failed = questions.status === "rejected" || isMomentoAuthError(error);
         const delay = failed
-          ? syncDelay(error, isTransientMomentoSyncError(error), attempt++)
+          ? syncDelay(error, isTransientMomentoSyncError(error), attempt)
           : null;
-        if (!failed) attempt = 0;
+        attempt = failed ? attempt + 1 : 0;
         setSnapshot((previous) => {
           const feed = tasks.status === "fulfilled" ? tasks.value : previous.feed;
           return {
@@ -111,7 +118,7 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
     }
     let stop = AppState.currentState === "active" ? start() : undefined;
     const subscription = AppState.addEventListener("change", (state) => {
-      if (state === "active") stop ??= start();
+      if (state === "active") stop = stop ?? start();
       else {
         stop?.();
         stop = undefined;
@@ -121,6 +128,6 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
       subscription.remove();
       stop?.();
     };
-  }, [focused, threadId, environmentId, workspacePath]);
-  return { ...snapshot, refresh: () => request.current() };
+  }, [focused, shared, active, threadId, environmentId, workspacePath]);
+  return shared ? inbox : { ...snapshot, refresh: () => request.current() };
 }

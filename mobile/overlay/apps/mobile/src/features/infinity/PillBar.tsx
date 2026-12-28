@@ -14,7 +14,7 @@ export const titles = {
 };
 const segments = ["waiting", "input", "approval"] as const;
 
-function SymbolIcon({ tab }: { tab: (typeof segments)[number] }) {
+export function SymbolIcon({ tab }: { tab: (typeof segments)[number] }) {
   const dark = useControlTheme().colorScheme === "dark";
   const color =
     tab === "waiting"
@@ -93,6 +93,7 @@ export function PillBar({
     <View className="max-w-full self-center rounded-full border border-input-border bg-screen px-1">
       <ScrollView
         horizontal
+        style={{ flexGrow: 0 }}
         keyboardShouldPersistTaps="handled"
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={{ alignItems: "center" }}

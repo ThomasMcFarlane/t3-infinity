@@ -50,7 +50,12 @@ export function collectAuthorizedMediaEntries(
 export interface Question extends Task {
   expiresAt?: string;
   prompts?: Prompt[];
-  host_context?: { kind?: string; chat_key?: string };
+  host_context?: {
+    kind?: string;
+    chat_key?: string;
+    environment_id?: string;
+    environmentId?: string;
+  };
   approval?: {
     expires_at?: string;
     expiry?: string;
@@ -98,6 +103,7 @@ export function createMomentoApiClient(options: { origin: string; fetchImpl: unk
   resetAuthBackoff(): void;
 };
 export function resolveProjectKey(context: Context): string | null;
+export function extractQuestionThreadCandidates(question: Question): string[];
 export function parseThreadRef(
   value?: string,
   env?: string,
@@ -138,3 +144,4 @@ export const DEFAULT_DRAFT_SAVE_DEBOUNCE_MS: number;
 export function resolveApprovalOptions(
   question: Question,
 ): { approveOption: { label: string }; denyOption: { label: string } } | null;
+export function extractQuestionDeclaredEnvs(question: Question): Set<string>;

@@ -1,0 +1,334 @@
+import type { EnvironmentThreadShell as Thread } from "@t3tools/client-runtime/state/shell";
+import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
+import type { ThreadListRowItem } from "../threads/threadList";
+
+export const modes = {
+  status: "Status",
+  alphabetical: "Alphabetical",
+  custom: "Custom",
+  updated_at: "Last updated",
+  created_at: "Date created",
+};
+export type Mode = keyof typeof modes;
+type SectionSettings = {
+  mode?: Mode;
+  collapsed?: boolean;
+  pinned?: boolean;
+  keepPending?: boolean;
+  order?: string[];
+  pins?: string[];
+};
+export type Preferences = {
+  groups: ThreadGroup[];
+  assignments: Record<string, string | null>;
+  order: string[];
+  sections: Record<string, SectionSettings>;
+  mode: Mode;
+  view?: "groups" | "projects" | "native";
+  needsInput?: boolean;
+};
+export function defaults(): Preferences {
+  return {
+    groups: [{ id: "orchestrators", name: "Orchestrators" }],
+    assignments: {},
+    sections: {},
+    order: [],
+    mode: "custom",
+  };
+}
+
+export const keyOf = (t: Pick<Thread, "environmentId" | "id">) => t.environmentId + ":" + t.id;
+export const groupKey = (group: ThreadGroup) => "custom:" + group.id;
+export type Attention = { input: boolean; approval: boolean; question?: boolean };
+export function attentionFor(thread: Thread, question?: Attention): Attention {
+  return {
+    input: !!(
+      question?.input ||
+      thread.hasPendingUserInput ||
+      thread.pendingSubagentRequest === "user_input"
+    ),
+    approval: !!(
+      question?.approval ||
+      thread.hasPendingApprovals ||
+      thread.pendingSubagentRequest === "approval"
+    ),
+    question: !!question,
+  };
+}
+export function attentionStatus(a?: Attention) {
+  if (a?.approval) return "approval";
+  if (a?.input) return "input";
+  return undefined;
+}
+export function needsInput(a: Attention) {
+  return a.approval || a.input;
+}
+
+// A bare ID is safe only when it identifies a single connected environment.
+// Follow delegated work back to the visible parent, including cross-machine links.
+type QuestionRef = { env: string | null; bare: string; approval: boolean };
+export function attentionIndex(threads: Map<string, Thread>, questions: QuestionRef[]) {
+  const alerts = new Map<string, Attention>();
+  const unique = new Map<string, string | null>();
+  const queue: string[] = [];
+  function merge(key: string, incoming: Attention) {
+    const thread = threads.get(key);
+    if (!thread || thread.archivedAt) return;
+    const previous = alerts.get(key);
+    const flags = {
+      input: incoming.input || !!previous?.input,
+      approval: incoming.approval || !!previous?.approval,
+      question: !!(incoming.question || previous?.question),
+    };
+    if (
+      previous &&
+      previous.input === flags.input &&
+      previous.approval === flags.approval &&
+      previous.question === flags.question
+    )
+      return;
+    alerts.set(key, flags);
+    queue.push(key);
+  }
+  for (const [key, thread] of threads) {
+    if (thread.archivedAt) continue;
+    unique.set(thread.id, unique.has(thread.id) ? null : key);
+    const flags = attentionFor(thread);
+    if (needsInput(flags)) merge(key, flags);
+  }
+  for (const { env, bare, approval } of questions) {
+    const key = env ? env + ":" + bare : unique.get(bare);
+    if (key) merge(key, { approval, input: !approval, question: true });
+  }
+  for (const key of queue) {
+    const thread = threads.get(key)!;
+    const remote = thread.delegatedFrom;
+    if (remote) merge(remote.environmentId + ":" + remote.threadId, alerts.get(key)!);
+    const lineage = thread.lineage;
+    if (lineage?.relationshipToParent === "subagent" && lineage.parentThreadId)
+      merge(thread.environmentId + ":" + lineage.parentThreadId, alerts.get(key)!);
+  }
+  return alerts;
+}
+
+export function groupsFor(prefs: Preferences, threads: readonly Thread[]) {
+  const groups = new Map(prefs.groups.map((g) => [g.id, g]));
+  for (const thread of threads) {
+    if (thread.group && !thread.archivedAt) groups.set(thread.group.id, thread.group);
+  }
+  return groups;
+}
+export function membership(prefs: Preferences, thread: Thread) {
+  if (thread.group) return thread.group.id;
+  const key = keyOf(thread);
+  if (Object.hasOwn(prefs.assignments, key)) return prefs.assignments[key];
+  // The desktop seeds orchestrators by title once. Explicit removals opt out.
+  return /\bOrchestrator$/i.test(thread.title.trim()) ? "orchestrators" : null;
+}
+export function editGroup(prefs: Preferences, id: string, group: ThreadGroup | null): Preferences {
+  const groups = prefs.groups.filter((g) => g.id !== id);
+  if (group)
+    return {
+      ...prefs,
+      groups:
+        groups.length === prefs.groups.length
+          ? [...groups, group]
+          : prefs.groups.map((g) => (g.id === id ? group : g)),
+    };
+  const key = "custom:" + id;
+  const sections = { ...prefs.sections };
+  delete sections[key];
+  const assignments = { ...prefs.assignments };
+  for (const [thread, assigned] of Object.entries(assignments)) {
+    if (assigned === id) assignments[thread] = null;
+  }
+  return { ...prefs, groups, sections, assignments, order: prefs.order.filter((k) => k !== key) };
+}
+
+// Move only visible peers. Hidden projects and filtered threads keep their saved positions.
+export function move(order: string[], visible: string[], key: string, delta: number) {
+  const next = [...visible];
+  const from = next.indexOf(key);
+  const to = from + delta;
+  if (from < 0 || !next[to]) return order;
+  next.splice(from, 1);
+  next.splice(to, 0, key);
+  const peers = new Set(visible);
+  let i = 0;
+  const result = order.map((k) => (peers.has(k) ? next[i++]! : k));
+  return result.concat(next.slice(i));
+}
+
+type Row = Extract<ThreadListRowItem, { type: "list-thread" }>;
+export type Section = {
+  type: "infinity-section";
+  key: string;
+  name: string;
+  group?: ThreadGroup;
+  rows: Row[];
+  collapsed: boolean;
+  count: number;
+  mode: Mode;
+};
+export type Project = { key: string; name: string };
+const shelves = {
+  pending: "Pending",
+  everything: "Everything else",
+  working: "Working",
+  snoozed: "Snoozed",
+  settled: "Settled",
+};
+
+function rank(keys: string[]) {
+  const positions = new Map(keys.map((k, i) => [k, i]));
+  return (key: string) => positions.get(key) ?? keys.length;
+}
+function status(t: Thread, attention: Map<string, Attention>) {
+  if (attention.has(keyOf(t))) return 0;
+  const state = t.runtime?.status ?? t.latestRun?.status;
+  if (state === "failed") return 1;
+  if (t.remoteWorking || state === "running" || t.runtime?.activeRunId != null) return 2;
+  return 3;
+}
+function changedAt(thread: Thread) {
+  return Date.parse(thread.latestRun?.completedAt ?? thread.updatedAt);
+}
+function sortRows(section: Section, settings: SectionSettings, attention: Map<string, Attention>) {
+  const pin = rank(settings.pins ?? []);
+  const manual = rank(settings.order ?? []);
+  section.rows.sort(({ item: a }, { item: b }) => {
+    const left = a.thread,
+      right = b.thread;
+    const x = keyOf(left),
+      y = keyOf(right);
+    const priority = pin(x) - pin(y) || Number(b.pinned) - Number(a.pinned);
+    if (priority) return priority;
+    if (section.mode === "custom") return manual(x) - manual(y);
+    if (a.pinned && b.pinned) return 0;
+    const tie = () => x.localeCompare(y);
+    if (section.mode === "alphabetical")
+      return (
+        left.title.trim().localeCompare(right.title.trim(), undefined, { sensitivity: "base" }) ||
+        tie()
+      );
+    if (section.mode === "status") {
+      const diff = status(left, attention) - status(right, attention);
+      return diff || changedAt(right) - changedAt(left) || tie();
+    }
+    const field = section.mode === "created_at" ? "createdAt" : "updatedAt";
+    return Date.parse(right[field]) - Date.parse(left[field]) || tie();
+  });
+}
+
+export function organise(
+  items: readonly ThreadListRowItem[],
+  threads: Map<string, Thread>,
+  prefs: Preferences,
+  groups: Map<string, ThreadGroup>,
+  attention: Map<string, Attention>,
+  projects: Map<string, Project> | null,
+  selected: string | null,
+  hiddenSettled: number,
+) {
+  const sections = new Map<string, Section>();
+  function add(key: string, name: string, group?: ThreadGroup) {
+    const settings = prefs.sections[key];
+    const collapsed = settings?.collapsed ?? ["working", "snoozed", "settled"].includes(key);
+    const section: Section = {
+      type: "infinity-section",
+      key,
+      name,
+      ...(group ? { group } : {}),
+      collapsed,
+      rows: [],
+      count: 0,
+      mode: settings?.mode ?? prefs.mode,
+    };
+    sections.set(key, section);
+    return section;
+  }
+  add("pending", shelves.pending);
+  if (projects) {
+    for (const project of projects.values()) {
+      const key = "project:" + project.key;
+      if (!sections.has(key)) add(key, project.name);
+    }
+  } else {
+    for (const g of groups.values()) add(groupKey(g), g.name, g);
+  }
+  for (const [id, label] of Object.entries(shelves)) if (id !== "pending") add(id, label);
+  const pinned = (key: string) => Number(!!prefs.sections[key]?.pinned);
+  const order = rank(prefs.order);
+  const compare = (a: Section, b: Section) =>
+    pinned(b.key) - pinned(a.key) || order(a.key) - order(b.key);
+  const pending = sections.get("pending")!;
+  const leading: ThreadListRowItem[] = [];
+  let shelf = "everything";
+  for (const item of items) {
+    if (item.type === "list-pending") {
+      if (!prefs.needsInput) leading.push(item);
+      continue;
+    }
+    if (item.type === "list-working-shelf") shelf = "working";
+    if (item.type === "list-snoozed-shelf") shelf = "snoozed";
+    if (item.type === "list-settled-shelf") shelf = "settled";
+    if (item.type !== "list-thread") continue;
+    const key = keyOf(item.item.thread);
+    const thread = threads.get(key) ?? item.item.thread;
+    const alert = attention.get(key);
+    if (prefs.needsInput && !alert) continue;
+    const parked = shelf === "settled" || shelf === "snoozed";
+    let section = sections.get(shelf)!;
+    if (!parked) {
+      const projectKey = thread.environmentId + ":" + thread.projectId;
+      const project = projects?.get(projectKey);
+      if (projects) {
+        const id = "project:" + (project?.key ?? projectKey);
+        section = sections.get(id) ?? add(id, project?.name ?? thread.projectId);
+      } else {
+        const id = membership(prefs, thread);
+        const custom = id && sections.get("custom:" + id);
+        if (custom && compare(custom, section) <= 0) section = custom;
+      }
+    }
+    if (
+      alert &&
+      (parked
+        ? alert.question
+        : !prefs.sections[section.key]?.keepPending && compare(pending, section) <= 0)
+    )
+      section = pending;
+    section.rows.push({ ...item, item: { ...item.item, thread } });
+  }
+  const ordered = [...sections.values()]
+    .filter(
+      (section) =>
+        section.rows.length ||
+        (section.key === "settled" && hiddenSettled && !prefs.needsInput) ||
+        (section.group && !prefs.needsInput),
+    )
+    .sort(compare);
+  const rows: (ThreadListRowItem | Section)[] = [...leading];
+  const owners = new Map<string, Section>();
+  for (const s of ordered) {
+    s.count = s.rows.length + (s.key === "settled" && !prefs.needsInput ? hiddenSettled : 0);
+    const settings = prefs.sections[s.key] ?? {};
+    sortRows(s, settings, attention);
+    rows.push(s);
+    for (const row of s.rows) {
+      const key = keyOf(row.item.thread);
+      owners.set(key, s);
+      if (
+        !s.collapsed ||
+        key === selected ||
+        (attention.has(key) && (prefs.needsInput || settings.keepPending))
+      )
+        rows.push(row);
+    }
+  }
+  return {
+    rows,
+    owners,
+    ordered: rows.filter((item): item is Section => item.type === "infinity-section"),
+  };
+}
