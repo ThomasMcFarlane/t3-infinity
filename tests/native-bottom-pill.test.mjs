@@ -18,6 +18,8 @@ import {
   collectAuthorizedMediaUrls,
   computeTaskDurationMs,
   createMomentoApiClient,
+  DEFAULT_POLL_INTERVAL_MS,
+  GET_RETRY_BASE_MS,
   filterIssuesByScope,
   filterQuestionsByScope,
   hasMarkdownReviewDraftContent,
@@ -48,6 +50,8 @@ import {
   DEFAULT_DURATION_STOPS_SECS,
   NativeBottomPill,
   REFRESH_SILENT_RETRY_DELAYS_MS,
+  REFRESH_SILENT_RETRY_MIN_GRACE_MS,
+  REFRESH_SILENT_RETRY_HARD_CEILING_MS,
   buildCanonicalIssueUrl,
   buildQuestionAttentionItems,
   clearSharedMomentoApiClients,
@@ -7675,6 +7679,8 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
       assert.equal(tree.props["data-expanded"], "false");
       select(tab);
       assert.equal(rows().length, perTab);
+      assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-task-detail"]), null,
+        `${label}: reopening ${tab} after collapse shows only the list`);
     }
 
     host.cleanup();
@@ -15052,8 +15058,9 @@ test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated
   host.cleanup();
 });
 
-test("mo-ajjo9e R2-3: SSE 400/401/403/404/422 errors persist across successful polling and clear only on SSE open", async () => {
+test("mo-ajjo9e R2-3 (updated mo-0zt8p0 R1 #2): non-auth SSE 400/404/422 clear on REST sync while SSE 401/403 persist until SSE open", async () => {
   for (const status of [400, 401, 403, 404, 422]) {
+    const isAuthStatus = status === 401 || status === 403;
     const host = makeStatefulReact();
     let onError;
     let onOpen;
@@ -15106,15 +15113,41 @@ test("mo-ajjo9e R2-3: SSE 400/401/403/404/422 errors persist across successful p
       `SSE HTTP ${status} must surface warning`,
     );
 
-    // Successful polling refresh must NOT clear an ongoing SSE stream error.
+    // Successful REST polling clears non-auth streamError, but preserves SSE auth errors (401/403).
     onRefresh();
     await new Promise((r) => setTimeout(r, 20));
-    assert.ok(
+    if (isAuthStatus) {
+      assert.ok(
+        findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+        `successful REST polling must preserve SSE HTTP ${status} auth warning until stream opens`,
+      );
+      onOpen();
+      assert.equal(
+        findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+        null,
+        `SSE onOpen must clear SSE HTTP ${status} auth warning`,
+      );
+    } else {
+      assert.equal(
+        findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+        null,
+        `successful REST polling must clear stuck SSE HTTP ${status} warning`,
+      );
+    }
+
+    // Transient / token_backoff SSE errors must never set streamError.
+    const transientErr = new Error("Momento token exchange temporarily unavailable");
+    transientErr.code = "token_backoff";
+    transientErr.transient = true;
+    onError(transientErr);
+    assert.equal(
       findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
-      `successful polling must NOT clear SSE HTTP ${status} warning`,
+      null,
+      "transient token_backoff SSE error must not surface warning",
     );
 
-    // Healthy SSE open clears the stream error.
+    // Healthy SSE open also clears the stream error.
+    onError(err);
     onOpen();
     assert.equal(
       findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
@@ -15554,7 +15587,7 @@ test("mo-ajjo9e R3-3: loadPinnedFeedData propagates inbox 403/503 and project lo
   }
 });
 
-test("mo-ajjo9e R3-4: SSE 410 and other non-transient 4xx (except 408/429) surface immediately and persist across polling", async () => {
+test("mo-ajjo9e R3-4 (updated mo-0zt8p0): SSE 410 and other non-transient 4xx (except 408/429) surface immediately and clear on successful REST sync", async () => {
   for (const status of [405, 409, 410, 413, 415, 451]) {
     const host = makeStatefulReact();
     let onError;
@@ -15608,13 +15641,16 @@ test("mo-ajjo9e R3-4: SSE 410 and other non-transient 4xx (except 408/429) surfa
       `SSE HTTP ${status} must surface warning immediately`,
     );
 
+    // Successful REST polling refresh clears stuck streamError (mo-0zt8p0).
     onRefresh();
     await new Promise((r) => setTimeout(r, 15));
-    assert.ok(
+    assert.equal(
       findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
-      `successful polling must NOT clear SSE HTTP ${status} warning`,
+      null,
+      `successful polling must clear stuck SSE HTTP ${status} warning`,
     );
 
+    onError(err);
     onOpen();
     assert.equal(
       findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
@@ -15777,9 +15813,11 @@ test("mo-rr0n3q R2: listQuestionsForThread prioritizes auth and non-transient 4x
     assert.equal(failRequests, 0);
 
     // Trigger mixed-target failure refresh.
+    // Auth errors abort sibling 503 retries and surface immediately; non-auth 4xx (e.g. 400)
+    // settles once sibling GET transient retries (150ms + 300ms) complete (mo-0zt8p0 #1/#4).
     shouldFail = true;
     onRefresh();
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, tc.expectedStatus === 400 ? 600 : 30));
     const pausedTree = renderPill();
     const errBar = findOne(pausedTree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
     assert.ok(errBar, `${tc.name}: must surface banner immediately`);
@@ -15788,7 +15826,7 @@ test("mo-rr0n3q R2: listQuestionsForThread prioritizes auth and non-transient 4x
 
     // Flush any effect triggered by renderPill() (makeStatefulReact returns a fresh useCallback ref),
     // then verify no 500ms silent retry timer fires afterward.
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, tc.expectedStatus === 400 ? 600 : 30));
     const failRequestsBeforeWait = failRequests;
     await new Promise((r) => setTimeout(r, 650));
     assert.equal(failRequests, failRequestsBeforeWait, `${tc.name}: must not schedule silent retry timer`);
@@ -19891,6 +19929,331 @@ test("mo-xhe8u7 R15: live title beats stale thread_title, conflicting same-env l
   assert.ok(row, "valid relative delegated-thread link must remain visible in Inbox scope");
   assert.match(collectText(row), /HQ0 Delegated Worker/);
 });
+
+test("mo-0zt8p0 #3/#5: surfaced outage clears loadError and non-auth streamError on recovery while preserving SSE auth errors until onOpen", async () => {
+  const host = makeStatefulReact();
+  let mode = "ok";
+  let onRefresh;
+  let onError;
+  let onOpen;
+  let qCalls = 0;
+
+  const client = {
+    resetAuthBackoff() {},
+    async listQuestions() {
+      qCalls += 1;
+      if (mode === "outage") {
+        const err = new Error("Service Unavailable");
+        err.status = 503;
+        throw err;
+      }
+      if (mode === "token_backoff") {
+        const err = new Error("Momento token exchange temporarily unavailable (backing off).");
+        err.code = "token_backoff";
+        err.transient = true;
+        throw err;
+      }
+      return [{
+        id: "q-recover",
+        title: "Recoverable question",
+        status: "open",
+        thread_key: "hq0:t-recover",
+        prompts: [{ id: "p-1", prompt: "Ok?", options: [{ id: "yes", label: "Yes" }] }],
+      }];
+    },
+    async listIssues() {
+      if (mode === "outage") {
+        const err = new Error("Service Unavailable");
+        err.status = 503;
+        throw err;
+      }
+      return [];
+    },
+    startLiveUpdates(opts) {
+      onRefresh = opts.onRefresh;
+      onError = opts.onError;
+      onOpen = opts.onOpen;
+      return () => {};
+    },
+  };
+
+  const renderPill = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: client,
+      hostApprovalsStore: null,
+      silentRetryDelays: [15],
+      silentRetryJitterMs: 0,
+      context: { chatKey: "hq0:t-recover", threadId: "t-recover", environmentId: "hq0", scope: "thread" },
+    });
+    host.flush();
+    return t;
+  };
+
+  // Initial healthy load.
+  renderPill();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+
+  // Trigger persistent transient outage -> exhausts silent retry and surfaces banner.
+  mode = "outage";
+  onRefresh();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.ok(
+    findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+    "exhausted transient outage must surface Momento sync paused",
+  );
+
+  // Also set streamError via terminal 403 SSE error.
+  const sse403 = new Error("SSE HTTP 403");
+  sse403.status = 403;
+  onError(sse403);
+  assert.ok(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"));
+
+  // Next REST poll succeeds -> clears loadError, MUST preserve SSE 403 streamError until onOpen.
+  mode = "ok";
+  onRefresh();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(
+    findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+    "healthy REST poll must preserve active SSE 403 auth error until stream authorization succeeds",
+  );
+
+  // Once SSE authorization succeeds (onOpen), streamError clears.
+  onOpen();
+  assert.equal(
+    findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+    null,
+    "SSE onOpen must clear active SSE auth error",
+  );
+
+  // Subsequent single transient token_backoff blip must retry silently (NOT surface immediately).
+  const callsBeforeBlip = qCalls;
+  mode = "token_backoff";
+  onRefresh();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(
+    findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+    null,
+    "transient token_backoff after recovery must retry silently without flashing Momento sync paused",
+  );
+  // Let the silent retry recover.
+  mode = "ok";
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(qCalls > callsBeforeBlip + 1, "expected silent retry to re-query after token_backoff");
+  assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+  host.cleanup();
+});
+
+test("mo-0zt8p0 R2: SSE 401/403/auth_backoff survives 410, 503 and healthy REST until onOpen", async () => {
+  const authErrors = [
+    Object.assign(new Error("SSE HTTP 401"), { status: 401 }),
+    Object.assign(new Error("SSE HTTP 403"), { status: 403 }),
+    Object.assign(new Error("Auth backoff"), { code: "auth_backoff" }),
+  ];
+
+  for (const err of authErrors) {
+    const host = makeStatefulReact();
+    let onRefresh;
+    let onError;
+    let onOpen;
+    let onEvent;
+
+    const client = {
+      resetAuthBackoff() {},
+      async listQuestions() { return []; },
+      async listIssues() { return []; },
+      startLiveUpdates(opts) {
+        onRefresh = opts.onRefresh;
+        onError = opts.onError;
+        onOpen = opts.onOpen;
+        onEvent = opts.onEvent;
+        return () => {};
+      },
+    };
+
+    const renderPill = () => {
+      host.reset();
+      const t = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: client,
+        hostApprovalsStore: null,
+        context: { chatKey: "hq0:t-sse-auth", threadId: "t-sse-auth", environmentId: "hq0", scope: "thread" },
+      });
+      host.flush();
+      return t;
+    };
+
+    renderPill();
+    await new Promise(setImmediate);
+    assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+
+    onError(err);
+    assert.ok(
+      findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+      `${err.message}: SSE auth error must surface immediately`,
+    );
+
+    for (const status of [410, 503]) {
+      onError(Object.assign(new Error(`SSE HTTP ${status}`), { status }));
+      onRefresh();
+      await new Promise(setImmediate);
+      assert.ok(findOne(renderPill(), (n) => n.props?.title === err.message),
+        `SSE ${status} and healthy REST must preserve the original ${err.message}`);
+    }
+
+    onOpen();
+    assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+    onError(err);
+    onEvent({ kind: "heartbeat" });
+    assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+    host.cleanup();
+  }
+});
+
+for (const scope of ["inbox", "project"]) {
+  test(`mo-0zt8p0 R2: stalled ${scope} retry warns within grace and recovers on the default poll`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+    const origin = "https://momento.dynacom.dev";
+    let attempts = 0;
+    let finishStalled;
+    const client = createMomentoApiClient({
+      origin,
+      tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+      fetchImpl: async (url) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith("/events/stream")) return new Promise(() => {});
+        if (path.endsWith(scope === "inbox" ? "/questions" : "/orchestrator-status")) {
+          if (++attempts === 1) return new Response(null, { status: 503 });
+          if (attempts === 2) return new Promise((resolve) => { finishStalled = resolve; });
+        }
+        return Response.json({ items: [], issues: [] });
+      },
+    });
+    const mount = () => {
+      const host = makeStatefulReact();
+      t.after(() => host.cleanup());
+      const render = (mounting = false) => {
+        host.reset();
+        const tree = NativeBottomPill({
+          React: host.React, jsx, momentoOrigin: origin, apiClient: client,
+          hostApprovalsStore: null, context: { scope, projectKey: scope === "project" ? "Alpha" : null },
+        });
+        if (mounting) host.flush();
+        return findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
+      };
+      assert.equal(render(true), null);
+      return render;
+    };
+    const advance = async (ms) => {
+      t.mock.timers.tick(ms);
+      await new Promise(setImmediate);
+    };
+    const first = mount();
+    await advance(0);
+    await advance(REFRESH_SILENT_RETRY_MIN_GRACE_MS - 1);
+    assert.equal(attempts, 2);
+    assert.equal(first(), null);
+    const late = scope === "inbox" ? mount() : null;
+    await advance(0);
+    await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS - REFRESH_SILENT_RETRY_MIN_GRACE_MS + 1);
+    assert.ok(first(), "the second fetch is still pending at the deadline");
+    if (late) {
+      assert.ok(late(), "a second pane must inherit the first pane's deadline");
+      assert.equal(attempts, 2);
+    }
+    await advance(DEFAULT_POLL_INTERVAL_MS - REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+    assert.equal(first(), null, "the healthy poll clears the warning");
+    if (late) assert.equal(late(), null, "the healthy poll also clears the second pane");
+    assert.equal(attempts, 3, "all panes share the healthy replacement read");
+    finishStalled(new Response(null, { status: 500 }));
+    await advance(0);
+    await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+    assert.equal(first(), null, "late failure of a superseded retry cannot restore the banner");
+  });
+}
+
+for (const { before, newOutage = false } of [
+  { before: true },
+  { before: false },
+  { before: false, newOutage: true },
+]) {
+  const scenario = before ? "before 503, stalled retry" : newOutage ? "after 503, new outage" : "after 503, healthy retry";
+  test(`mo-0zt8p0 R3: question.answered ${scenario}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+    const first = Promise.withResolvers();
+    const retry = Promise.withResolvers();
+    const origin = "https://momento.dynacom.dev";
+    let attempts = 0;
+    let onEvent;
+    const core = createMomentoApiClient({
+      origin,
+      tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+      fetchImpl: async (url) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith("/events/stream")) return new Promise(() => {});
+        if (path.endsWith("/questions")) {
+          attempts++;
+          if (attempts === 1) return first.promise;
+          if (attempts === 2) return retry.promise;
+          if (newOutage && attempts === 3) return new Response(null, { status: 503 });
+          if (newOutage && attempts === 4) return new Promise(() => {});
+        }
+        return Response.json({ items: [] });
+      },
+    });
+    const apiClient = {
+      ...core,
+      startLiveUpdates(opts) {
+        onEvent = opts.onEvent;
+        return core.startLiveUpdates(opts);
+      },
+    };
+    const host = makeStatefulReact();
+    t.after(() => host.cleanup());
+    const warning = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React, jsx, momentoOrigin: origin, apiClient,
+        hostApprovalsStore: null, context: { scope: "inbox" },
+      });
+      return Boolean(findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true"));
+    };
+    const advance = async (ms) => {
+      t.mock.timers.tick(ms);
+      await new Promise(setImmediate);
+    };
+    const answer = () => onEvent({ kind: "question.answered", question_id: "q-race" });
+    assert.equal(warning(), false);
+    host.flush();
+    await advance(0);
+    assert.equal(attempts, 1);
+    if (before) answer();
+    first.resolve(new Response(null, { status: 503 }));
+    await advance(0);
+    await advance(GET_RETRY_BASE_MS);
+    assert.equal(attempts, 2);
+    if (!before) {
+      answer();
+      retry.resolve(Response.json({ items: [] }));
+      await advance(0);
+      assert.equal(attempts, 3, "recovery triggers one fresh snapshot after the answer");
+    }
+    await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS - GET_RETRY_BASE_MS - 1);
+    assert.equal(warning(), false);
+    await advance(1);
+    assert.equal(warning(), before, "only the original stalled read should warn at its deadline");
+    await advance(GET_RETRY_BASE_MS);
+    assert.equal(warning(), before || newOutage, "a fresh 503 has its own deadline");
+    await advance(DEFAULT_POLL_INTERVAL_MS - REFRESH_SILENT_RETRY_HARD_CEILING_MS - GET_RETRY_BASE_MS);
+    assert.equal(warning(), false, "the default poll can replace a stalled retry");
+  });
+}
 
 test("mo-xhe8u7 R16: short relative link filtering, relative delegated worker badge, sidebar/card worker alignment, and lineage href conflict fallback", () => {
   // 1. Short relative link (/v2/hq1/worker-7) with hq0 host is dropped fail-closed in Inbox scope.
