@@ -5453,7 +5453,7 @@ function resolveIssueThreadLabel(issue, threadTitles = {}, fallbackThreadTitle =
   return null;
 }
 
-const HEIGHT_TRANSITION_FALLBACK_MS = 280;
+const PANEL_TRANSITION_FALLBACK_MS = 180;
 
 function prefersReducedMotion() {
   try {
@@ -5944,6 +5944,59 @@ export function selectDefaultPillTab({
   return currentTab ?? "input";
 }
 
+// ChatView exposes the same work through its projection, background queue and
+// active child shells. A task can acquire a child ID after it first appears.
+const HOST_WORK_STATUSES = new Map([
+  ["pending", "Pending"], ["preparing", "Preparing"], ["starting", "Starting"], ["queued", "Queued"],
+  ["running", "Running"], ["in_progress", "Running"], ["waiting", "Waiting"], ["blocked", "Waiting"],
+]);
+
+export function collectHostWork(context) {
+  const rows = new Map();
+  const taskKeys = new Map();
+  const kinds = { subagent: "Subagent", command: "Command", monitor: "Monitor", background_task: "Background task" };
+  const add = (task, kind, taskId, childId, environmentId, title, status) => {
+    const targetId = childId ?? task.sourceThreadId ?? context.threadId;
+    const target = targetId && environmentId ? { environmentId, threadId: targetId } : null;
+    const id = childId ? `host:child:${environmentId}:${childId}` : `host:task:${taskId}`;
+    const previous = rows.get(id);
+    if (taskId) taskKeys.set(taskId, id);
+    const label = previous?.title || (typeof title === "string" ? title.trim() : "") || kinds[kind] || "Background task";
+    const meta = [status, kinds[kind] ?? "Background task", environmentId].filter(Boolean).join(" · ");
+    rows.set(id, { id, title: label, status, kind, hostWork: { meta, target } });
+  };
+
+  for (const agent of context.projectedSubagents ?? []) {
+    const reopened = context.reopenedRemoteTaskIds?.has?.(agent.id) === true;
+    const status = reopened ? "Running" : HOST_WORK_STATUSES.get(agent.status);
+    if (!status) continue;
+    add(agent, "subagent", agent.id, agent.remoteChild?.threadId ?? agent.childThreadId,
+      agent.remoteChild?.environmentId ?? context.environmentId, agent.title || agent.remoteChild?.label, status);
+    for (const member of agent.workflow?.agents ?? []) {
+      if (member.state !== "running" && member.state !== "queued") continue;
+      add(member, "subagent", `${agent.id}:${member.index}`, member.childThreadId,
+        context.environmentId, member.label, member.state === "queued" ? "Queued" : "Running");
+    }
+  }
+  for (const child of context.childSubagentShells ?? []) {
+    const status = HOST_WORK_STATUSES.get(child.activityRunStatus ?? child.status ?? child.runtime?.status);
+    if (status) add(child, "subagent", null, child.id, child.environmentId ?? context.environmentId, child.title, status);
+  }
+  for (const task of context.pendingBackgroundTasks ?? []) {
+    const previous = rows.get(taskKeys.get(task.taskId));
+    if (previous && (!task.childThreadId || previous.id.startsWith("host:child:"))) continue;
+    if (previous) rows.delete(previous.id);
+    add(task, task.kind, task.taskId, task.childThreadId, context.environmentId,
+      previous?.title || task.description || task.command, task.needsUserAction ? "Waiting" : "Running");
+  }
+  const missing = (context.runningSubagentCount ?? 0) - [...rows.values()].filter((row) => row.kind === "subagent").length;
+  if (missing > 0) {
+    add({}, "subagent", "unresolved", null, context.environmentId,
+      missing === 1 ? "1 active subagent" : `${missing} active subagents`, "Running");
+  }
+  return [...rows.values()];
+}
+
 /**
  * NativeBottomPill React component (hook-compatible with T3's React + jsx runtime).
  */
@@ -6078,7 +6131,6 @@ export function NativeBottomPill({
   const effectiveLoadError = loadError ?? streamError;
   const [retrying, setRetrying] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [isHeightAnim, setIsHeightAnim] = useState(false);
   const [isCollapsing, setIsCollapsing] = useState(false);
 
   const fileInputRef = useRef(null);
@@ -7108,48 +7160,12 @@ export function NativeBottomPill({
     };
   }, [resetOutageGraceState]);
 
-  // Height expand/collapse animation refs (ported verbatim from Momento task-feed-embed.tsx).
+  // Keep the last panel mounted during its exit transition.
   const shellRef = useRef(null);
   const prevExpandedRef = useRef(null);
   const skipNextTransitionRef = useRef(false);
-  const pendingFromHeightRef = useRef(null);
-  const lastRenderedShellHeightRef = useRef(0);
-  const lastCollapsedShellHeightRef = useRef(0);
   const lastOpenTabRef = useRef(null);
   const lastOpenIsWideRef = useRef(false);
-  const heightTransitionCleanupRef = useRef(null);
-  const animTimerRef = useRef(null);
-
-  const captureLiveShellHeight = useCallback(() => {
-    const shellNode = shellRef.current;
-    if (!shellNode || typeof shellNode.getBoundingClientRect !== "function") return;
-    const h = shellNode.getBoundingClientRect().height;
-    if (Number.isFinite(h) && h > 0) {
-      pendingFromHeightRef.current = h;
-    }
-  }, []);
-
-  const cancelHeightTransition = useCallback(() => {
-    if (heightTransitionCleanupRef.current) {
-      heightTransitionCleanupRef.current();
-      heightTransitionCleanupRef.current = null;
-    }
-    if (animTimerRef.current !== null && typeof clearTimeout === "function") {
-      clearTimeout(animTimerRef.current);
-      animTimerRef.current = null;
-    }
-    setIsCollapsing(false);
-    setIsHeightAnim(false);
-    const shellNode = shellRef.current;
-    if (shellNode) {
-      shellNode.classList?.remove?.("is-height-anim");
-      if (shellNode.style) {
-        shellNode.style.height = "";
-        shellNode.style.transform = "";
-        shellNode.style.opacity = "";
-      }
-    }
-  }, []);
 
   const recordResolvedCardStatus = useCallback((id, status, entryKey = null) => {
     if (!status) return;
@@ -7214,12 +7230,10 @@ export function NativeBottomPill({
       cachedMomentoScopeKeyRef.current = null;
       hasCachedMomentoItemsForScopeRef.current = false;
       skipNextTransitionRef.current = true;
-      pendingFromHeightRef.current = null;
       lockedOpenTabRef.current = null;
       lastOpenTabRef.current = null;
       lastOpenIsWideRef.current = false;
-      lastRenderedShellHeightRef.current = 0;
-      cancelHeightTransition();
+      setIsCollapsing(false);
       setExpanded(false);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
@@ -7237,7 +7251,7 @@ export function NativeBottomPill({
       setRetrying(false);
       setFeedState(EMPTY_FEED_STATE);
     }
-  }, [chatKey, cancelHeightTransition, cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
+  }, [chatKey, cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
 
   useEffect(() => {
     if (prevScopeKeyRef.current !== refreshScopeKey) {
@@ -9190,9 +9204,25 @@ export function NativeBottomPill({
     return activeTasks.find((task) => doesTaskMatchThread(task, { threadId, chatKey, environmentId })) ?? null;
   }, [activeTasks, threadId, chatKey, environmentId]);
 
-  const isCurrentThreadActive = typeof context.isThreadRunning === "boolean"
+  const hasActiveTurn = typeof context.isThreadRunning === "boolean"
     ? context.isThreadRunning
     : Boolean(currentThreadActiveTask);
+  const hostWork = collectHostWork(context);
+  const isCurrentThreadActive = hasActiveTurn || hostWork.length > 0;
+  const currentThreadActivity = extractCurrentThreadActivityFromContext(context);
+  if (context.isThreadRunning === true) {
+    const activity = resolveOwnActivityLabel(currentThreadActivity, null);
+    const title = activity === "Working..." ? context.threadTitle?.trim() || "Current thread" : activity;
+    const status = HOST_WORK_STATUSES.get(context.turnStatus) ?? "Running";
+    hostWork.push({
+      id: `host:turn:${chatKey ?? threadId}`, title, kind: "turn", status,
+      hostWork: {
+        meta: [status, "Current turn", environmentId].filter(Boolean).join(" · "),
+        target: threadId && environmentId ? { threadId, environmentId } : null,
+      },
+    });
+  }
+  const workingRows = hostWork.length ? [...hostWork, ...activeTasks] : activeTasks;
 
   const hostApprovalCount = enrichedHostApprovals.length;
   const questionCount = regularQuestions.length;
@@ -9736,7 +9766,7 @@ export function NativeBottomPill({
     };
   }, [needsLiveTick]);
 
-  const taskRows = effectiveTab === "own" ? activeTasks : effectiveTab === "waiting" ? waitingTasks : EMPTY_LIST;
+  const taskRows = effectiveTab === "own" ? workingRows : effectiveTab === "waiting" ? waitingTasks : EMPTY_LIST;
   const selectedTask = taskSelection?.tab === effectiveTab
     ? taskRows.find((task) => task.id === taskSelection.id) : null;
   const detailId = effectiveTab === "input" && hasOpenQuestionDetail ? expandedInputId
@@ -9800,165 +9830,30 @@ export function NativeBottomPill({
     return () => observer.disconnect();
   }, [effectiveExpanded, expandedInputId, activeStep, draftsByQuestionId]);
 
-  // Animate .ast-shell height smoothly on expand and collapse (matching Momento task-feed-embed.tsx).
+  // The panel alone animates. Never translate, fade or resize the bottom controls.
   useLayoutEffectHook(() => {
-    const prevExpanded = prevExpandedRef.current;
+    const wasExpanded = prevExpandedRef.current;
     prevExpandedRef.current = effectiveExpanded;
-
-    const shellNode = shellRef.current;
-    if (
-      skipNextTransitionRef.current
-      || !isVisible
-      || !shellNode
-      || typeof shellNode.getBoundingClientRect !== "function"
-      || prevExpanded === null
-    ) {
-      skipNextTransitionRef.current = false;
-      cancelHeightTransition();
-      if (shellNode && typeof shellNode.getBoundingClientRect === "function") {
-        const h = shellNode.getBoundingClientRect().height;
-        if (Number.isFinite(h) && h > 0) {
-          lastRenderedShellHeightRef.current = h;
-          if (!effectiveExpanded) lastCollapsedShellHeightRef.current = h;
-        }
-      }
+    const skip = skipNextTransitionRef.current;
+    skipNextTransitionRef.current = false;
+    const panel = shellRef.current?.querySelector?.(".ast-panel");
+    if (!wasExpanded || effectiveExpanded || skip || !isVisible || !panel || prefersReducedMotion()) {
+      setIsCollapsing(false);
       return undefined;
     }
 
-    if (prevExpanded === effectiveExpanded) {
-      if (!heightTransitionCleanupRef.current) {
-        const h = shellNode.getBoundingClientRect().height;
-        if (Number.isFinite(h) && h > 0) {
-          lastRenderedShellHeightRef.current = h;
-          if (!effectiveExpanded) lastCollapsedShellHeightRef.current = h;
-        }
-      }
-      return undefined;
-    }
-
-    const shellStyle = typeof window !== "undefined" && typeof window.getComputedStyle === "function"
-      ? window.getComputedStyle(shellNode)
-      : null;
-    const borderVertical = shellStyle
-      ? (parseFloat(shellStyle.borderTopWidth) || 0) + (parseFloat(shellStyle.borderBottomWidth) || 0)
-      : 2;
-    const tabsWrap = shellNode.querySelector?.(".ast-tabs-wrap") ?? null;
-    const tabsHeight = tabsWrap
-      ? Math.max(tabsWrap.getBoundingClientRect?.().height ?? 0, tabsWrap.offsetHeight ?? 0, tabsWrap.scrollHeight ?? 0)
-      : 0;
-
-    const capturedFromHeight = pendingFromHeightRef.current;
-    pendingFromHeightRef.current = null;
-    const isInFlight = heightTransitionCleanupRef.current !== null;
-    const currentVisualHeight = shellNode.getBoundingClientRect().height;
-    const fromShellHeight = capturedFromHeight !== null && capturedFromHeight > 0
-      ? capturedFromHeight
-      : isInFlight && currentVisualHeight > 0
-        ? currentVisualHeight
-        : lastRenderedShellHeightRef.current > 0
-          ? lastRenderedShellHeightRef.current
-          : !prevExpanded
-            ? Math.max(tabsHeight + borderVertical, 36)
-            : 0;
-
-    cancelHeightTransition();
-
-    if (prefersReducedMotion()) {
-      const settledHeight = shellNode.getBoundingClientRect().height;
-      if (Number.isFinite(settledHeight) && settledHeight > 0) {
-        lastRenderedShellHeightRef.current = settledHeight;
-      }
-      return undefined;
-    }
-
-    const collapsingNow = !effectiveExpanded;
-    if (collapsingNow) {
-      const toShellHeight = tabsHeight > 0
-        ? Math.ceil(tabsHeight + borderVertical)
-        : lastCollapsedShellHeightRef.current > 0
-          ? Math.ceil(lastCollapsedShellHeightRef.current)
-          : 36;
-
-      if (fromShellHeight <= 0 || Math.abs(fromShellHeight - toShellHeight) < 2) {
-        lastRenderedShellHeightRef.current = toShellHeight;
-        return undefined;
-      }
-
-      setIsCollapsing(true);
-      setIsHeightAnim(true);
-      shellNode.classList?.remove?.("is-height-anim", "is-collapsing");
-      shellNode.style.height = "";
-      shellNode.style.transform = "translate3d(0, 0, 0) scale(1)";
-      shellNode.style.opacity = "1";
-      void shellNode.getBoundingClientRect();
-      shellNode.classList?.add?.("is-height-anim", "is-collapsing");
-      shellNode.style.transform = "translate3d(0, 6px, 0) scale(0.975)";
-      shellNode.style.opacity = "0.85";
-
-      let finished = false;
-      const finalize = () => {
-        if (finished) return;
-        finished = true;
-        cancelHeightTransition();
-        setExpandedInputId(null);
-        setExpandedApprovalKey(null);
-        lastRenderedShellHeightRef.current = toShellHeight;
-        lastCollapsedShellHeightRef.current = toShellHeight;
-      };
-      const onTransitionEnd = (event) => {
-        if (event.target !== shellNode || event.propertyName !== "transform") return;
-        finalize();
-      };
-      shellNode.addEventListener?.("transitionend", onTransitionEnd);
-      heightTransitionCleanupRef.current = () => {
-        shellNode.removeEventListener?.("transitionend", onTransitionEnd);
-      };
-      animTimerRef.current = setTimeout(finalize, Math.min(HEIGHT_TRANSITION_FALLBACK_MS, 180));
-      return undefined;
-    }
-
-    // Expanding: GPU-composited transform + opacity entrance (no per-frame height/width reflow).
-    shellNode.style.height = "";
-    const toShellHeight = Math.ceil(shellNode.getBoundingClientRect().height);
-    if (fromShellHeight <= 0 || toShellHeight <= 0 || Math.abs(fromShellHeight - toShellHeight) < 2) {
-      if (toShellHeight > 0) {
-        lastRenderedShellHeightRef.current = toShellHeight;
-      }
-      return undefined;
-    }
-
-    setIsCollapsing(false);
-    setIsHeightAnim(true);
-    shellNode.classList?.remove?.("is-height-anim");
-    shellNode.style.transform = "translate3d(0, 8px, 0) scale(0.97)";
-    shellNode.style.opacity = "0.82";
-    void shellNode.getBoundingClientRect();
-    shellNode.classList?.add?.("is-height-anim");
-    shellNode.style.transform = "translate3d(0, 0, 0) scale(1)";
-    shellNode.style.opacity = "1";
-
-    let finished = false;
-    const finalize = () => {
-      if (finished) return;
-      finished = true;
-      cancelHeightTransition();
-      lastRenderedShellHeightRef.current = toShellHeight;
+    setIsCollapsing(true);
+    const finish = () => setIsCollapsing(false);
+    const onEnd = (event) => {
+      if (event.target === panel && event.propertyName === "transform") finish();
     };
-    const onTransitionEnd = (event) => {
-      if (event.target !== shellNode || event.propertyName !== "transform") return;
-      finalize();
+    panel.addEventListener("transitionend", onEnd);
+    const fallback = setTimeout(finish, PANEL_TRANSITION_FALLBACK_MS);
+    return () => {
+      clearTimeout(fallback);
+      panel.removeEventListener("transitionend", onEnd);
     };
-    shellNode.addEventListener?.("transitionend", onTransitionEnd);
-    heightTransitionCleanupRef.current = () => {
-      shellNode.removeEventListener?.("transitionend", onTransitionEnd);
-    };
-    animTimerRef.current = setTimeout(finalize, HEIGHT_TRANSITION_FALLBACK_MS);
-    return undefined;
-  }, [effectiveExpanded, isVisible, chatKey, cancelHeightTransition]);
-
-  useEffect(() => () => {
-    cancelHeightTransition();
-  }, [cancelHeightTransition]);
+  }, [effectiveExpanded, isVisible, chatKey]);
 
   // Clear detail selection once collapsed and no longer holding open for exit animation
   // (covers reduced-motion and non-animated collapse paths while preserving smooth collapse).
@@ -9977,7 +9872,6 @@ export function NativeBottomPill({
     if (!payload || typeof payload !== "object") return false;
     if (payload.chatKey && chatKey && payload.chatKey !== chatKey) return false;
     setApprovalError(null);
-    captureLiveShellHeight();
     const targetId = typeof payload.id === "string" && payload.id.trim() ? payload.id.trim() : null;
     const targetEntryKey = typeof payload.entryKey === "string" && payload.entryKey.trim()
       ? payload.entryKey.trim()
@@ -9993,9 +9887,8 @@ export function NativeBottomPill({
       : null;
     const collapseImmediatelyWithoutFlash = () => {
       skipNextTransitionRef.current = true;
-      pendingFromHeightRef.current = null;
       lastOpenTabRef.current = null;
-      cancelHeightTransition();
+      setIsCollapsing(false);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
       lockedOpenTabRef.current = null;
@@ -10074,7 +9967,7 @@ export function NativeBottomPill({
       setExpanded(true);
     }
     return true;
-  }, [chatKey, captureLiveShellHeight, cancelHeightTransition, enrichedHostApprovals, momentoApprovals, regularQuestions, questionsLoaded]);
+  }, [chatKey, enrichedHostApprovals, momentoApprovals, regularQuestions, questionsLoaded]);
 
   // Reconcile a deferred direct-open target once pill data finishes loading.
   useEffect(() => {
@@ -10244,7 +10137,6 @@ export function NativeBottomPill({
     setTaskSelection(null);
     stopEvent(event);
     setApprovalError(null);
-    captureLiveShellHeight();
     if (effectiveExpanded && effectiveTab === tab) {
       // Preserve detail selection until collapse finishes so the shell animates
       // out from its current height without snapping to the compact list height.
@@ -10259,13 +10151,12 @@ export function NativeBottomPill({
       setActiveTab(tab);
       setExpanded(true);
     }
-  }, [effectiveExpanded, effectiveTab, captureLiveShellHeight]);
+  }, [effectiveExpanded, effectiveTab]);
 
   const handleToggleExpanded = useCallback((event) => {
     setTaskSelection(null);
     stopEvent(event);
     setApprovalError(null);
-    captureLiveShellHeight();
     if (!effectiveExpanded) {
       lockedOpenTabRef.current = effectiveTab;
       setActiveTab(effectiveTab);
@@ -10275,7 +10166,7 @@ export function NativeBottomPill({
     } else {
       setExpanded(false);
     }
-  }, [effectiveExpanded, effectiveTab, captureLiveShellHeight]);
+  }, [effectiveExpanded, effectiveTab]);
 
   const getDraftForQuestion = (question) => {
     if (!question?.id) return {};
@@ -11105,11 +10996,10 @@ export function NativeBottomPill({
     if (key === "Escape") {
       if (effectiveExpanded) {
         event?.preventDefault?.();
-        captureLiveShellHeight();
         setExpanded(false);
       }
     }
-  }, [lightbox, effectiveExpanded, captureLiveShellHeight, handleSelectTab]);
+  }, [lightbox, effectiveExpanded, handleSelectTab]);
 
   const handleContainerStopPropagation = useCallback((event) => {
     event?.stopPropagation?.();
@@ -11161,13 +11051,13 @@ export function NativeBottomPill({
   const visuallyClosed = !effectiveExpanded && !holdOpen;
   const renderTab = effectiveExpanded ? effectiveTab : (holdOpen ? lastOpenTabRef.current : null);
   const renderIsWide = !effectiveExpanded && holdOpen ? lastOpenIsWideRef.current : isWideTab;
+  const isWorkingList = !visuallyClosed && renderTab === "own" && !selectedTask;
   if (effectiveExpanded) {
     lastOpenTabRef.current = effectiveTab;
     lastOpenIsWideRef.current = isWideTab;
   }
 
   // NEVER fall back to another thread's task (activeTasks[0]) for current-thread Running state.
-  const currentThreadActivity = extractCurrentThreadActivityFromContext(context);
   const ownTask = isCurrentThreadActive ? currentThreadActiveTask : null;
   const ownActivitySource = mergeActivitySources(currentThreadActivity, ownTask);
   const primaryTask = isCurrentThreadActive ? currentThreadActiveTask : (activeTasks[0] ?? null);
@@ -11239,10 +11129,10 @@ export function NativeBottomPill({
               children: [renderBackChevIcon(jsx, "bc"), `All (${taskRows.length})`],
             }, "back"),
             renderRowIconLinks(jsx, {
-              momentoHref: project && !String(selectedTask.id).startsWith("worker-")
+              momentoHref: !selectedTask.hostWork && project && !String(selectedTask.id).startsWith("worker-")
                 ? buildCanonicalIssueUrl(momentoOrigin, project, selectedTask.id) : null,
               momentoLabel: `Open ${selectedTask.id} in Momento`,
-              threadTarget: resolveIssueThreadTarget(selectedTask, context),
+              threadTarget: selectedTask.hostWork ? selectedTask.hostWork.target : resolveIssueThreadTarget(selectedTask, context),
               t3Label: "Open thread in T3",
               onOpenThread: handleOpenThread,
             }, "links"),
@@ -11253,7 +11143,7 @@ export function NativeBottomPill({
           "data-t3-pill-task-detail": selectedTask.id,
           children: [
             jsx("strong", { children: taskTitle }, "title"),
-            jsx("span", { children: [project, selectedTask.ref ?? selectedTask.id, selectedTask.status?.replaceAll("_", " ")].filter(Boolean).join(" · ") }, "meta"),
+            jsx("span", { children: selectedTask.hostWork?.meta ?? [project, selectedTask.ref ?? selectedTask.id, selectedTask.status?.replaceAll("_", " ")].filter(Boolean).join(" · ") }, "meta"),
             ...(selectedTask.description ? [jsx("p", { children: selectedTask.description }, "description")] : []),
           ],
         }, "task"),
@@ -11280,7 +11170,6 @@ export function NativeBottomPill({
               const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
               const openDetail = (event) => {
                 stopEvent(event);
-                captureLiveShellHeight();
                 lockedOpenTabRef.current = "input";
                 setActiveTab("input");
                 setExpandedInputId(question.id);
@@ -11444,7 +11333,6 @@ export function NativeBottomPill({
                         "data-t3-pill-back-list": "true",
                         onClick: (event) => {
                           stopEvent(event);
-                          captureLiveShellHeight();
                           setExpandedInputId(null);
                         },
                         children: [
@@ -12264,7 +12152,6 @@ export function NativeBottomPill({
           const unavailable = item.canRespond === false;
           const openDetail = (event) => {
             stopEvent(event);
-            captureLiveShellHeight();
             lockedOpenTabRef.current = "approval";
             setActiveTab("approval");
             setExpandedApprovalKey(entryKey);
@@ -12326,7 +12213,6 @@ export function NativeBottomPill({
             : null;
           const openDetail = (event) => {
             stopEvent(event);
-            captureLiveShellHeight();
             lockedOpenTabRef.current = "approval";
             setActiveTab("approval");
             setExpandedApprovalKey(entryKey);
@@ -12395,7 +12281,6 @@ export function NativeBottomPill({
           "data-t3-pill-back-list": "true",
           onClick: (event) => {
             stopEvent(event);
-            captureLiveShellHeight();
             setExpandedApprovalKey(null);
           },
           children: [
@@ -13072,39 +12957,10 @@ export function NativeBottomPill({
         ];
       }
     } else if (renderTab === "own") {
-      if (activeTasks.length === 0) {
+      if (workingRows.length === 0) {
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
-          isCurrentThreadActive
-            ? jsx("ol", {
-              className: "ast-steps",
-              "data-t3-pill-tasks-list": "own",
-              children: jsx("li", {
-                className: "ast-step-item",
-                "data-t3-pill-current-thread": "true",
-                children: jsx("div", {
-                  className: "ast-step is-live",
-                  children: jsx("div", {
-                    className: "ast-step-row",
-                    children: [
-                      jsx("span", {
-                        className: "ast-step-rail",
-                        "aria-hidden": "true",
-                        children: jsx("span", {
-                          className: "ast-step-ico",
-                          children: renderRunIcon(jsx, "c-green", "r", ownActivitySource),
-                        }, "ico"),
-                      }, "rail"),
-                      jsx("span", {
-                        className: "ast-step-text",
-                        children: jsx("span", { className: "lbl", title: ownLabel, children: ownLabel }, "lbl"),
-                      }, "txt"),
-                    ],
-                  }, "sum"),
-                }, "step"),
-              }, "current-thread-live"),
-            }, "own-current")
-            : jsx("div", { className: "ast-empty", children: "No active tasks in this scope." }, "own-empty"),
+          jsx("div", { className: "ast-empty", children: "No active tasks in this scope." }, "own-empty"),
         ];
       } else {
         const trackedItems = scopedIssues.filter(
@@ -13130,39 +12986,74 @@ export function NativeBottomPill({
           : resolveIssueThreadTarget(primaryTask, context);
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
-          jsx("div", {
-            className: "ast-head mo-project-header",
-            children: [
-              renderModelIcon(jsx, { model: primaryTask?.model, provider: primaryTask?.provider, size: 14, className: "ast-head-ico" }, "ico"),
-              jsx("span", { className: "ast-head-title", title: headAgentLabel, children: headAgentLabel }, "title"),
-              jsx("span", { className: "n", children: planSummaryLabel }, "n"),
-              ...(headerMomentoHref || headerThreadTarget
-                ? [jsx("span", {
-                  className: "ast-qmeta-links",
-                  children: renderRowIconLinks(jsx, {
-                    momentoHref: headerMomentoHref,
-                    momentoLabel: primaryProj ? `Open ${primaryProj} in Momento` : "Open in Momento",
-                    threadTarget: headerThreadTarget,
-                    t3Label: "Open thread in T3",
-                    onOpenThread: handleOpenThread,
-                  }, "hlinks"),
-                }, "links")]
-                : []),
-            ],
-          }, "head"),
-          jsx("div", {
-            className: "ast-bar",
-            "aria-hidden": "true",
-            children: segments.map((isDone, idx) => jsx("i", { className: isDone ? "done" : undefined }, `seg-${idx}`)),
-          }, "bar"),
+          ...(activeTasks.length ? [
+            jsx("div", {
+              className: "ast-head mo-project-header",
+              children: [
+                renderModelIcon(jsx, { model: primaryTask?.model, provider: primaryTask?.provider, size: 14, className: "ast-head-ico" }, "ico"),
+                jsx("span", { className: "ast-head-title", title: headAgentLabel, children: headAgentLabel }, "title"),
+                jsx("span", { className: "n", children: planSummaryLabel }, "n"),
+                ...(headerMomentoHref || headerThreadTarget
+                  ? [jsx("span", {
+                    className: "ast-qmeta-links",
+                    children: renderRowIconLinks(jsx, {
+                      momentoHref: headerMomentoHref,
+                      momentoLabel: primaryProj ? `Open ${primaryProj} in Momento` : "Open in Momento",
+                      threadTarget: headerThreadTarget,
+                      t3Label: "Open thread in T3",
+                      onOpenThread: handleOpenThread,
+                    }, "hlinks"),
+                  }, "links")]
+                  : []),
+              ],
+            }, "head"),
+            jsx("div", {
+              className: "ast-bar",
+              "aria-hidden": "true",
+              children: segments.map((isDone, idx) => jsx("i", { className: isDone ? "done" : undefined }, `seg-${idx}`)),
+            }, "bar"),
+          ] : []),
           jsx("ol", {
             className: "ast-steps",
             "data-t3-pill-tasks-list": "own",
-            children: activeTasks.map((issue, idx) => {
-              const isLive = RUNNING_TASK_STATUSES.has(String(issue.status ?? "").toLowerCase()) || idx === 0;
+            children: workingRows.map((issue, idx) => {
+              if (issue.hostWork) {
+                const { meta, target } = issue.hostWork;
+                return jsx("li", {
+                  className: "ast-step-item",
+                  "data-t3-pill-host-work": issue.kind,
+                  "data-t3-pill-current-thread": issue.kind === "turn" ? "true" : undefined,
+                  children: jsx("div", {
+                    className: "ast-step is-live",
+                    children: jsx("div", {
+                      className: "ast-step-row",
+                      children: [
+                        jsx("span", {
+                          className: "ast-step-ico",
+                          children: renderRunIcon(jsx, "c-green", "icon", issue.kind === "turn" ? ownActivitySource : issue),
+                        }, "icon"),
+                        jsx("button", {
+                          ...taskRowProps(issue),
+                          className: "ast-step-text",
+                          children: [
+                            jsx("span", { className: "lbl", children: issue.title }, "title"),
+                            jsx("span", { className: "ast-meta-line ast-step-meta-line", children: meta }, "meta"),
+                          ],
+                        }, "task"),
+                        renderRowIconLinks(jsx, {
+                          threadTarget: target,
+                          t3Label: `Open thread for ${issue.title}`,
+                          onOpenThread: handleOpenThread,
+                        }),
+                      ],
+                    }, "row"),
+                  }, "step"),
+                }, issue.id);
+              }
+              const isLive = RUNNING_TASK_STATUSES.has(String(issue.status ?? "").toLowerCase()) || idx === hostWork.length;
               const isDone = issue.status === "done";
-              const isFirst = idx === 0;
-              const isLast = idx === activeTasks.length - 1;
+              const isFirst = idx === hostWork.length;
+              const isLast = idx === workingRows.length - 1;
               const issueProj = issue.project_key ?? issue.project ?? (scope === "inbox" || scope === "all" ? null : projectKey) ?? null;
               const stepDurationMs = computeTaskDurationMs(issue, effectiveNowMs);
               const elapsed = stepDurationMs !== null ? formatElapsedDurationMs(stepDurationMs) : null;
@@ -13483,19 +13374,17 @@ export function NativeBottomPill({
         : []),
       // Inline compact native voice dock: ALWAYS directly right of Approvals and left of collapse chevron.
       voiceDockNode,
-      ...(!visuallyClosed
-        ? [jsx("button", {
-          type: "button",
-          className: "ast-chev",
-          "data-close": "1",
-          "data-t3-pill-toggle": "true",
-          "aria-expanded": "true",
-          "aria-label": "Collapse",
-          title: "Collapse",
-          onClick: handleToggleExpanded,
-          children: renderDownChevIcon(jsx, "chev"),
-        }, "pill-chevron")]
-        : []),
+      ...(tabItems.length ? [jsx("button", {
+        type: "button",
+        className: "ast-chev",
+        "data-close": effectiveExpanded ? "1" : undefined,
+        "data-t3-pill-toggle": "true",
+        "aria-expanded": effectiveExpanded ? "true" : "false",
+        "aria-label": effectiveExpanded ? "Collapse" : "Expand",
+        title: effectiveExpanded ? "Collapse" : "Expand",
+        onClick: handleToggleExpanded,
+        children: renderDownChevIcon(jsx, "chev"),
+      }, "pill-chevron")] : []),
     ];
 
   return jsx("div", {
@@ -13514,12 +13403,12 @@ export function NativeBottomPill({
     children: [
       jsx("div", {
         ref: shellRef,
-        className: `ast-shell${visuallyClosed ? " is-closed" : ""}${isHeightAnim ? " is-height-anim" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
+        className: `ast-shell${isWorkingList ? " is-working-list" : ""}${visuallyClosed ? " is-closed" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
         children: [
           ...(visuallyClosed && staleBanner ? [staleBanner] : []),
           ...(!visuallyClosed
             ? [jsx("div", {
-              className: `ast-panel${renderIsWide ? " is-qview" : " is-fixed-h"}${effectiveExpanded ? " is-fade" : ""}`,
+              className: `ast-panel${renderIsWide ? " is-qview" : isWorkingList ? "" : " is-fixed-h"}${effectiveExpanded ? " is-fade" : ""}`,
               role: "region",
               "aria-label": panelAriaLabel,
               onScrollCapture: (event) => {
@@ -13538,8 +13427,6 @@ export function NativeBottomPill({
               role: isDegradedOnly ? undefined : "tablist",
               "aria-label": isDegradedOnly ? undefined : "Agent status",
               className: `ast-tabs${isDegradedOnly ? " is-degraded" : ""}`,
-              role: isDegradedOnly ? undefined : "tablist",
-              "aria-label": isDegradedOnly ? undefined : "Agent status",
               "data-t3-pill-bar": "true",
               "data-t3-pill-degraded": isDegradedOnly ? "true" : undefined,
               children: barChildren,

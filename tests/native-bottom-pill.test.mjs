@@ -80,6 +80,7 @@ import {
   scanHiddenChars,
   selectDefaultPillTab,
   validateDurationValue,
+  collectHostWork,
 } from "../src/native-bottom-pill.mjs";
 import {
   ComposerWidgetSlot,
@@ -596,7 +597,7 @@ test("mo-lsmwj9 + mo-sgieg3: NativeBottomPill renders inline voice dock right of
     return tree;
   };
 
-  // 1. Collapsed state (Momento 1:1 parity: collapse chevron only appears when expanded)
+  // The last two controls keep their places when the panel opens.
   const collapsedTree = renderPill();
   assert.equal(collapsedTree.props["data-expanded"], "false");
   assert.equal(collapsedTree.props["data-pill-kind"], "native");
@@ -604,14 +605,14 @@ test("mo-lsmwj9 + mo-sgieg3: NativeBottomPill renders inline voice dock right of
   assert.ok(collapsedBar, "pill bar must render in collapsed state");
   assert.equal(collapsedBar.props.role, "tablist");
   const barChildren = collapsedBar.props.children;
-  // Collapsed bar direct children order (1:1 Momento .ast-tabs): [tabs (ending with yellow Approvals), inline-voice-dock]
-  assert.ok(barChildren.length >= 2);
-  const approvalsBtn = barChildren[barChildren.length - 2];
+  const approvalsBtn = barChildren.at(-3);
   assert.equal(approvalsBtn.props["data-t3-pill-tab"], "approval");
   assert.equal(approvalsBtn.props["data-t3-pill-approval-amber"], "true");
-  assert.equal(barChildren[barChildren.length - 1].props["data-t3-native-voice-dock"], "true");
-  assert.equal(barChildren[barChildren.length - 1].props["data-voice-dock-active"], "true");
-  assert.equal(findOne(collapsedBar, (n) => n.props?.["data-t3-pill-toggle"] === "true"), null);
+  assert.equal(barChildren.at(-2).props["data-t3-native-voice-dock"], "true");
+  assert.equal(barChildren.at(-2).props["data-voice-dock-active"], "true");
+  assert.equal(barChildren.at(-1).props["data-t3-pill-toggle"], "true");
+  assert.equal(barChildren.at(-1).props["aria-expanded"], "false");
+  assert.equal(barChildren.at(-1).props["aria-label"], "Expand");
 
   // 2. Click Approvals tab -> expanded state, inline voice dock right of Approvals and left of collapse chevron!
   approvalsBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -624,6 +625,8 @@ test("mo-lsmwj9 + mo-sgieg3: NativeBottomPill renders inline voice dock right of
   assert.equal(expChildren[expChildren.length - 2].props["data-t3-native-voice-dock"], "true");
   assert.equal(expChildren[expChildren.length - 1].props["data-t3-pill-toggle"], "true");
 
+  assert.equal(expChildren.at(-1).props["aria-expanded"], "true");
+  assert.deepEqual(expChildren.map(child => child.key), barChildren.map(child => child.key));
   // 3. Thread switch resets expanded -> false
   renderPill({ context: { chatKey: "hq0:t-2", threadId: "t-2", environmentId: "hq0", scope: "thread" } });
   const afterSwitch = renderPill({ context: { chatKey: "hq0:t-2", threadId: "t-2", environmentId: "hq0", scope: "thread" } });
@@ -1637,7 +1640,7 @@ test("mo-1qcpsl: mixed degraded + local T3 host approvals renders only Approvals
   assert.equal(retryBtn.props.title, "Momento unavailable: Failed to fetch");
 
   assert.ok(findOne(bar, (n) => n.props?.["data-t3-native-voice-dock"] === "true"));
-  assert.equal(findOne(bar, (n) => n.props?.["data-t3-pill-toggle"] === "true"), null, "collapse chevron hidden while collapsed");
+  assert.equal(findOne(bar, (n) => n.props?.["data-t3-pill-toggle"] === "true").props["aria-expanded"], "false");
 
   // Expanding via Approvals tab opens the Approvals list first; clicking the row opens the local host approval card.
   tabs[0].props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -2774,7 +2777,7 @@ test("mo-h1d9zw R2 fixes (findings 2-8): canonical /p/ URLs, hidden-char scan on
   assert.doesNotMatch(cssText, /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)/, "CSS must NEVER override light T3 on dark OS via prefers-color-scheme");
   assert.match(cssText, /--ast-fill:\s*var\(--bg-hover,\s*var\(--accent,/);
   assert.doesNotMatch(cssText, /--ast-fill:[^\n;]*--popover/, "--ast-fill must NOT fall through to --popover");
-  assert.match(cssText, /\.ast-shell\.is-height-anim/);
+  assert.doesNotMatch(cssText, /\.ast-shell\.is-height-anim/);
   assert.match(cssText, /\.ast-shell\.is-collapsing\s*>\s*\.ast-panel/);
   assert.match(cssText, /\.ast-qtitle[\s\S]*?font-weight:\s*450;/);
 
@@ -3380,15 +3383,10 @@ test("mo-pqkcym #3 & #4: voice capsule crescent CSS removed, bottom-bar ticker p
   assert.match(nativeCss, /\.t3-np-voice-dock\s+\[data-slot="voice-input-pill"\]/);
   assert.match(slotCss, /\.t3-composer-voice-dock\[data-t3-native-voice-dock="true"\]\s+\[data-slot="voice-input-pill"\]/);
 
-  // When expanded and voice is active, keep the pill shell strictly bounded to
-  // its normal width (420px standard / 580px wide) — never expand to 720px —
-  // while keeping tabs clipped with min-width: 0 (mo-1j2mzu).
-  assert.doesNotMatch(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*720px/s);
-  assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*min\(100%,\s*420px\)/s);
-  assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell\.is-wide:not\(\.is-closed\)\s*\{[^}]*min\(100%,\s*580px\)/s);
-  assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*overflow-x:\s*clip;/s);
-  assert.doesNotMatch(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*520px/s);
-  assert.match(nativeCss, /\.t3-native-bottom-pill\s+\.ast-shell:not\(\.is-closed\)\s+\.ast-tab\.is-own\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/s);
+  // Only spacing can change with voice. Never resize, wrap or reorder the strip.
+  const voiceStripRules = [...nativeCss.matchAll(/\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-(?:tabs|shell)[^{]*\{([^}]*)\}/g)];
+  assert.deepEqual(voiceStripRules.map((rule) => rule[1].trim()), ["gap: 4px;"]);
+  assert.match(nativeCss, /\.ast-tabs\s*\{[^}]*width:\s*fit-content;[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*clip;/s);
 
   // Fix #4: computeTaskDurationMs returns null when started_at/leaseStartedAt is missing (never falls back to updated_at!)
   const now = Date.parse("2026-12-27T01:00:00Z");
@@ -5858,19 +5856,8 @@ test("mo-ug8ly5: approval list single vs multi-card scroll layout & GPU-composit
   // Multi-card approval stack uses single outer .ast-qlist scroller and never traps scroll inside .ast-qbody.
   assert.match(cssText, /\.t3-native-bottom-pill\s+\.ast-qlist:not\(\.is-single\)\s+\.ast-qbody\s*\{[^}]*max-height:\s*none;[^}]*overflow-y:\s*visible;[^}]*overscroll-behavior:\s*auto;/s);
 
-  // GPU-composited expand/collapse transitions (no per-frame height or width transition on .ast-shell).
-  const shellBlock = cssText.match(/\.t3-native-bottom-pill\s+\.ast-shell\s*\{([^}]*)\}/)?.[1] ?? "";
-  assert.ok(shellBlock.includes("transform-origin: center bottom"), ".ast-shell must anchor transform to bottom-center");
-  assert.doesNotMatch(shellBlock, /\bwidth\s+0\./, ".ast-shell must not transition width");
-
-  const animBlock = cssText.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-height-anim\s*\{([^}]*)\}/)?.[1] ?? "";
-  assert.ok(animBlock.includes("will-change: transform, opacity"), ".ast-shell.is-height-anim must hint GPU compositing");
-  assert.match(animBlock, /transform\s+0\.\d+s/, ".ast-shell.is-height-anim must transition transform");
-  assert.doesNotMatch(animBlock, /\bheight\s+0\./, ".ast-shell.is-height-anim must not transition height");
-
-  const collapseBlock = cssText.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-collapsing\s*\{([^}]*)\}/)?.[1] ?? "";
-  assert.match(collapseBlock, /transform\s+0\.\d+s/, ".ast-shell.is-collapsing must transition transform");
-
+  // Only the panel animates. Transforming the shell also moves every control.
+  assert.doesNotMatch(cssText, /\.ast-shell(?:\.is-collapsing)?\s*\{[^}]*(?:transform:|transition:[^;]*transform)/s);
   const collapsePanelBlock = cssText.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-collapsing\s*>\s*\.ast-panel\s*\{([^}]*)\}/)?.[1] ?? "";
   assert.match(collapsePanelBlock, /animation:\s*none;/, ".ast-shell.is-collapsing > .ast-panel must disable open animation");
 
@@ -7460,11 +7447,8 @@ test("mo-tda0su: expanded native bottom pill opens out of document flow as an up
   assert.match(openShellBody, /max-height:\s*min\(72vh,\s*calc\(100dvh\s*-\s*180px\)\)/);
   assert.doesNotMatch(openShellBody, /max-height:\s*100%/);
 
-  // 3. Animating shell keeps viewport-bounded max-height instead of collapsing to 100% of reserved slot.
-  const animShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-height-anim\s*\{([^}]*)\}/);
-  assert.ok(animShellMatch, ".ast-shell.is-height-anim rule must exist");
-  assert.match(animShellMatch[1], /max-height:\s*min\(72vh,\s*calc\(100dvh\s*-\s*180px\)\)/);
-  assert.doesNotMatch(animShellMatch[1], /max-height:\s*100%/);
+  // The overlay retains its open bounds throughout the exit animation.
+  assert.doesNotMatch(pillCss, /\.ast-shell\.is-height-anim/);
 
   // 4. Collapsed .ast-shell stays in normal flow so stale banners still fit cleanly.
   const closedShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-closed\s*\{([^}]*)\}/);
@@ -12534,16 +12518,8 @@ test("mo-eij00q & mo-1j2mzu: voice-active CSS keeps open pill shell and working 
     /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*720px/s,
     "must not expand open pill shell to 720px when voice dock is active (mo-1j2mzu)",
   );
-  assert.match(
-    nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*width:\s*min\(100%,\s*420px\);[^}]*max-width:\s*calc\(100%\s*-\s*\(var\(--t3-np-pad-x\)\s*\*\s*2\)\);/s,
-    "expanded pill shell keeps bounded 420px width when voice dock is active (mo-1j2mzu)",
-  );
-  assert.match(
-    nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell\.is-wide:not\(\.is-closed\)\s*\{[^}]*width:\s*min\(100%,\s*580px\);[^}]*max-width:\s*calc\(100%\s*-\s*\(var\(--t3-np-pad-x\)\s*\*\s*2\)\);/s,
-    "wide expanded pill shell keeps bounded 580px width when voice dock is active (mo-1j2mzu)",
-  );
+  assert.match(nativeCss, /\.ast-shell\s*\{[^}]*width:\s*min\(100%,\s*420px\)/);
+  assert.match(nativeCss, /\.ast-shell\.is-wide\s*\{[^}]*width:\s*min\(100%,\s*580px\)/);
   assert.match(
     nativeCss,
     /\.t3-native-bottom-pill\s+\.ast-tab-group\.is-own:not\(\.is-fleet-static\)\s*\{[^}]*max-width:\s*240px;/s,
@@ -12561,46 +12537,14 @@ test("mo-eij00q & mo-1j2mzu: voice-active CSS keeps open pill shell and working 
   );
   assert.match(
     nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell\.is-closed\s+\.ast-tabs\s*\{[^}]*width:\s*auto;[^}]*max-width:\s*100%;[^}]*min-width:\s*0;[^}]*overflow-x:\s*clip;/s,
-    "collapsed voice-active tabs stay bounded with overflow-x: clip (mo-1j2mzu)",
-  );
-  assert.match(
-    nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*overflow-x:\s*clip;/s,
-    "voice-active tabs keep full width with min-width: 0 and overflow-x: clip",
-  );
-  assert.match(
-    nativeCss,
     /\.t3-native-bottom-pill\s+\.ast-tab\.is-own\.is-fleet-static[\s\S]*?flex:\s*0\s+0\s+auto;/,
     "idle fleet-only static icon stays compact",
   );
-  // Dedicated full-width voice dock row on all viewports (desktop & mobile) so the
-  // Working/Running tab never collapses or clips in 3-tab or 4-tab layouts (mo-1j2mzu).
-  assert.match(
-    nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*flex-wrap:\s*wrap;[^}]*overflow-x:\s*clip;/s,
-    "voice-active tab bar wraps cleanly on all viewports (mo-1j2mzu)",
-  );
-  assert.match(
-    nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.t3-np-voice-dock\s*\{[^}]*order:\s*-1;[^}]*flex:\s*1\s+0\s+100%;[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow-x:\s*clip;/s,
-    "voice dock uses its own dedicated full-width row on all viewports (mo-1j2mzu)",
-  );
-  assert.match(
-    nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s+\.ast-tab-group\.is-own,\s*\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tab-group\.is-own\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*min-width:\s*72px;[^}]*max-width:\s*240px;/s,
-    "open voice-active working tab group selector outranks base min-width: 0 rule (mo-1j2mzu R2)",
-  );
-  assert.match(
-    nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tab-group\.is-own\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*min-width:\s*72px;[^}]*max-width:\s*240px;/s,
-    "working tab group keeps readable width and 240px cap when voice dock is active (mo-1j2mzu)",
-  );
-  assert.match(
-    nativeCss,
-    /@media\s*\(max-width:\s*640px\)[\s\S]*?\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell\.is-closed\s+\.ast-tabs\s*\{[^}]*width:\s*100%;/s,
-    "collapsed voice-active tab bar fills narrow mobile viewports cleanly",
-  );
+  const dock = nativeCss.match(/\.t3-native-bottom-pill \.t3-np-voice-dock\s*\{([^}]*)\}/)?.[1];
+  assert.match(dock, /flex:\s*1\s+1\s+0;/);
+  assert.doesNotMatch(dock, /(?:^|\s)(?:order:|width:\s*100%)/);
+  assert.doesNotMatch(nativeCss, /\.t3-np-voice-dock\s*\{[^}]*order:\s*-1/);
+  assert.match(nativeCss, /\[data-chat-composer-dictation-pill="true"\] canvas\s*\{[^}]*flex-shrink:\s*1;/);
 });
 
 test("mo-eij00q: current thread active NEVER falls back to another thread task title/elapsed time and stays visible with empty activeTasks", () => {
@@ -20015,4 +19959,84 @@ test("mo-xhe8u7 R16: short relative link filtering, relative delegated worker ba
   assert.equal(meta.lineage[1].target?.environmentId, "hq0");
   assert.equal(meta.lineage[1].target?.threadId, "parent-1");
   assert.equal(meta.lineage[1].href, null, "lineage entry with conflicting envId link must drop href");
+});
+
+test("bottom pill host work list includes active delegated subagents and background tasks", () => {
+  const rows = collectHostWork({
+    environmentId: "hq0",
+    threadId: "parent",
+    runningSubagentCount: 1,
+    projectedSubagents: [{ id: "delegate-1", title: "Fleet audit", status: "running", childThreadId: "child-1", remoteChild: { environmentId: "hq1", threadId: "child-1" } }],
+    pendingBackgroundTasks: [{ taskId: "command-1", kind: "command", description: "Collect logs" }],
+  });
+  assert.deepEqual(rows.map((row) => row.title), ["Fleet audit", "Collect logs"]);
+  assert.deepEqual(rows[0].hostWork.target, { environmentId: "hq1", threadId: "child-1" });
+  assert.match(rows[1].hostWork.meta, /Command/);
+});
+
+test("bottom pill host work falls back for an active count and de-duplicates child shells", () => {
+  const rows = collectHostWork({
+    environmentId: "hq0",
+    runningSubagentCount: 2,
+    projectedSubagents: [{ id: "delegate-1", title: "Fleet audit", status: "running", childThreadId: "child-1" }],
+    childSubagentShells: [{ id: "child-1", title: "Fleet audit", status: "running", environmentId: "hq0" }],
+  });
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].id, "host:child:hq0:child-1");
+  assert.equal(rows[1].title, "1 active subagent");
+});
+
+test("bottom pill CSS keeps compact centred tab width and working rows bounded", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
+  assert.match(css, /\.ast-shell\.is-closed\s*\{[^}]*width:\s*fit-content;/s);
+  assert.match(css, /\.ast-tabs\s*\{[^}]*width:\s*fit-content;/s);
+  assert.match(css, /\.ast-shell\.is-working-list\s*\{[^}]*max-width:\s*min\(420px,\s*calc\(100%\s*-\s*\(var\(--t3-np-pad-x\)\s*\*\s*2\)\)\);/s);
+  assert.match(css, /\.ast-tabs-wrap\s*\{[^}]*justify-content:\s*center;/s);
+});
+
+test("Working opens the Inbox list first for a delegated child alone, a turn alone, or both with a command", () => {
+  const agent = { id: "agent", title: "Fleet audit", status: "running", childThreadId: "child" };
+  const queue = [
+    { taskId: "agent", kind: "subagent", childThreadId: "child" },
+    { taskId: "command", kind: "command", description: "Check report" },
+  ];
+  for (const [running, delegates, pending, expected] of [
+    [false, [agent], [], ["Fleet audit"]],
+    [true, [], [], ["Inbox"]],
+    [true, [agent], queue, ["Fleet audit", "Check report", "Inbox"]],
+  ]) {
+    const host = makeStatefulReact();
+    const targets = [];
+    const props = {
+      React: host.React, jsx, momentoOrigin: "https://momento.example.test",
+      apiClient: { listQuestions: async () => [], listIssues: async () => [] },
+      context: {
+        scope: "inbox", environmentId: "hq0", threadId: "parent", chatKey: "hq0:parent", threadTitle: "Inbox",
+        isThreadRunning: running, projectedSubagents: delegates, pendingBackgroundTasks: pending,
+      },
+      initialQuestions: [], initialIssues: [], disableLiveUpdates: true,
+      openThread: (target) => targets.push(target),
+    };
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill(props);
+      host.flush();
+      return tree;
+    };
+    const click = (node) => node.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    const rows = (tree) => findNodes(tree, (n) => n.props?.["data-t3-pill-task-row"]);
+    click(findOne(render(), (n) => n.props?.["data-t"] === "own"));
+    let tree = render();
+    assert.deepEqual(rows(tree).map((n) => collectText(n.props.children[0])), expected);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-task-detail"]), null);
+    click(rows(tree)[0]);
+    tree = render();
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-task-detail"]));
+    click(findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]));
+    tree = render();
+    assert.equal(rows(tree).length, expected.length);
+    click(findOne(tree, (n) => n.props?.["data-t3-pill-open-thread"]));
+    assert.deepEqual(targets, [{ environmentId: "hq0", threadId: delegates.length ? "child" : "parent" }]);
+    host.cleanup();
+  }
 });
