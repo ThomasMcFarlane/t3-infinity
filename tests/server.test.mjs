@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createHash, generateKeyPairSync, verify } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, verify } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, mkdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { get } from "node:http";
@@ -12,10 +12,12 @@ import { fileURLToPath } from "node:url";
 
 import {
   challengeHeader,
+  keyHeader,
   keyType,
   maxAssetBytes,
   proof,
   proofHeader,
+  watchPath,
 } from "../src/protocol.mjs";
 
 const rootDir = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -31,21 +33,21 @@ function freePort() {
   });
 }
 
-async function withServer(extraEnv, run) {
+async function withServer(extraEnv, run, {
+  keyPair = generateKeyPairSync(keyType),
+  html = "<!doctype html><html><body>ok</body></html>\n",
+} = {}) {
   const workDir = mkdtempSync(join(tmpdir(), "t3-infinity-server-test-"));
   let serverProc;
   try {
     const clientDir = join(workDir, "client");
     mkdirSync(clientDir, { recursive: true });
-    const html = "<!doctype html><html><body>ok</body></html>\n";
     writeFileSync(join(clientDir, "index.html"), html);
     const digest = createHash("sha256").update(html).digest("hex");
-    writeFileSync(
-      join(workDir, "assets.json"),
-      JSON.stringify([["index.html", Buffer.byteLength(html), digest]]),
-    );
+    const manifest = JSON.stringify([["index.html", Buffer.byteLength(html), digest]]);
+    writeFileSync(join(workDir, "assets.json"), manifest);
 
-    const { privateKey, publicKey } = generateKeyPairSync(keyType);
+    const { privateKey, publicKey } = keyPair;
     const keyFile = join(workDir, "signing-key.b64");
     writeFileSync(
       keyFile,
@@ -108,6 +110,8 @@ async function withServer(extraEnv, run) {
       metricsPort,
       serverProc,
       publicKey,
+      manifest,
+      env,
       workDir,
       getStderr: () => stderr,
     });
@@ -120,8 +124,8 @@ async function withServer(extraEnv, run) {
   }
 }
 
-test("GET /t3-infinity-version.json returns signed 200 with instance hash", async () => {
-  await withServer(() => ({}), async ({ baseUrl, publicKey }) => {
+test("GET /t3-infinity-version.json returns a manifest build version and stable instance", async () => {
+  await withServer(() => ({}), async ({ baseUrl, manifest, publicKey }) => {
     const challenge = "aabbccddeeff00112233445566778899";
     const res = await fetch(`${baseUrl}/t3-infinity-version.json`, {
       headers: { [challengeHeader]: challenge },
@@ -133,7 +137,10 @@ test("GET /t3-infinity-version.json returns signed 200 with instance hash", asyn
     const bodyText = await res.text();
     const parsed = JSON.parse(bodyText);
     const instance = res.headers.get(challengeHeader);
-    assert.equal(parsed.version, instance);
+    const publicKeyDer = publicKey.export({ format: "der", type: "spki" }).toString("base64url");
+    assert.equal(instance, createHash("sha256").update(publicKeyDer).digest("hex"));
+    assert.equal(parsed.version, createHash("sha256").update(manifest).digest("hex"));
+    assert.notEqual(parsed.version, instance);
     assert.match(parsed.version, /^[a-f0-9]{64}$/);
 
     const sig = Buffer.from(res.headers.get(proofHeader), "base64url");
@@ -148,6 +155,50 @@ test("GET /t3-infinity-version.json returns signed 200 with instance hash", asyn
       true,
     );
   });
+});
+
+test("mo-f3z4ur: signed watches and assets keep the same identity across builds", async () => {
+  const keyPair = generateKeyPairSync(keyType);
+  const encodedKey = keyPair.publicKey.export({ format: "der", type: "spki" }).toString("base64url");
+  const instance = createHash("sha256").update(encodedKey).digest("hex");
+
+  for (const version of ["build-a", "build-b"]) {
+    const html = `<html><head><meta name="t3-infinity-build-version" content="${version}"></head></html>`;
+    await withServer(() => ({}), async ({ baseUrl, env, serverProc }) => {
+      const challenge = randomBytes(16).toString("hex");
+      const watch = await fetch(baseUrl + watchPath, { headers: { [challengeHeader]: challenge } });
+      assert.equal(watch.status, 200);
+      assert.equal(watch.headers.get(challengeHeader), instance);
+      assert.equal(watch.headers.get(keyHeader), encodedKey);
+      assert.ok(verify(null, proof(challenge, instance), keyPair.publicKey,
+        Buffer.from(watch.headers.get(proofHeader), "base64url")));
+      const reader = watch.body.getReader();
+      assert.equal((await reader.read()).done, false);
+
+      async function signedAsset(path, status) {
+        const nonce = randomBytes(16).toString("hex");
+        const res = await fetch(baseUrl + path, { headers: { [challengeHeader]: nonce } });
+        assert.equal(res.status, status);
+        assert.equal(res.headers.get(challengeHeader), instance);
+        const body = await res.text();
+        const digest = createHash("sha256").update(body).digest("hex");
+        const payload = proof(nonce, instance, path, status, res.headers.get("content-type") ?? "", digest);
+        assert.ok(verify(null, payload, keyPair.publicKey, Buffer.from(res.headers.get(proofHeader), "base64url")));
+        return body;
+      }
+
+      assert.equal(await signedAsset("/", 200), html);
+      assert.deepEqual(JSON.parse(await signedAsset("/t3-infinity-version.json", 200)), { version });
+      assert.equal(await signedAsset("/assets/removed-after-rollout.js", 404), "");
+      const health = await runHealthProbe(["--readiness"], { ...env, POD_IP: "127.0.0.1" });
+      assert.equal(health.code, 0, health.stderr);
+
+      const exited = once(serverProc, "exit");
+      serverProc.kill("SIGTERM");
+      assert.equal((await reader.read()).done, true);
+      assert.deepEqual(await exited, [0, null]);
+    }, { keyPair, html });
+  }
 });
 
 test("mo-nfr1m4 F3: /t3-infinity-version.json returns embedded build version from index.html when present", async () => {

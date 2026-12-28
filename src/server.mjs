@@ -46,9 +46,6 @@ const VERSION_PATH = "/t3-infinity-version.json";
 const assetDir = ASSET_DIR ?? "/assets";
 const manifest = readFileSync(join(assetDir, "assets.json"));
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
-// All pods serving the same bytes share an instance. A rollout to different bytes fails
-// the desktop's instance check if kube-proxy sends an old session to a new pod.
-const instance = sha256(manifest);
 function readEmbeddedBuildVersion(dir) {
   try {
     const html = readFileSync(join(dir, "client", "index.html"), "utf8");
@@ -58,7 +55,7 @@ function readEmbeddedBuildVersion(dir) {
     return null;
   }
 }
-const buildVersion = readEmbeddedBuildVersion(assetDir) ?? instance;
+const buildVersion = readEmbeddedBuildVersion(assetDir) ?? sha256(manifest);
 const assets = new Map(JSON.parse(manifest).map(([name, size, digest]) => ["/" + name, { name, size, digest }]));
 const key = createPrivateKey({
   key: Buffer.from(readFileSync(SIGNING_KEY_FILE, "utf8"), "base64"),
@@ -67,7 +64,10 @@ const key = createPrivateKey({
 });
 if (key.asymmetricKeyType !== keyType) throw new Error("Expected an ML-DSA-44 signing key");
 const publicKey = createPublicKey(key).export({ format: "der", type: "spki" }).toString("base64url");
-const fingerprint = sha256(publicKey).slice(0, 24).match(/.{4}/g).join(" ");
+// Desktop checks each signed response against the instance from its watch.
+// Pods that share a signing key must agree even when serving different builds.
+const instance = sha256(publicKey);
+const fingerprint = instance.slice(0, 24).match(/.{4}/g).join(" ");
 const signature = (...fields) => sign(null, proof(...fields), key).toString("base64url");
 const contentTypes = new Map(Object.entries({
   ".css": "text/css; charset=utf-8",
@@ -446,8 +446,8 @@ if (web) {
 function beginGracefulShutdown() {
   if (draining) return;
   draining = true;
-  // End active SSE watches immediately so T3 Desktop reconnects to the surge pod
-  // and picks up its new instance hash before keep-alive closes on asset fetches.
+  // Release long-lived watches before draining asset requests. Desktop controls
+  // whether a successful reconnect reloads the window.
   for (const watch of watches) watch.close();
   const finishShutdown = () => {
     frontend.close();
