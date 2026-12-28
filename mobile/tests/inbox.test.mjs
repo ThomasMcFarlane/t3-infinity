@@ -289,6 +289,10 @@ test("invalid reads across screens preserve the previous snapshot until a comple
   try {
     await flushed();
     for (result of [null, {}, { error: "unavailable" }, [null], [{ id: "" }], [{ id: "one", status: {} }],
+      Object.assign([], { __fetchMeta: { complete: false } }),
+      Object.assign([], { __fetchMeta: { failedCount: 1 } }),
+      Object.assign([], { __fetchMeta: { partial: true } }),
+      Object.assign([], { partial: true }), Object.assign([], { error: "" }),
       [{ id: "one", status: "not-a-status" }], [{ id: "one", title: {} }]]) {
       f.poll();
       await flushed();
@@ -326,6 +330,10 @@ test("a malformed final page cannot replace the cached Chats and thread snapshot
     assert.deepEqual(chats.questions, [{ id: "new" }, ...questions]);
     const cached = chats.questions;
     for ([page, total, status = 200] of [
+      [{ items: [], partial: true }],
+      [{ items: [], truncated: true }],
+      [{ items: [], errors: [{ message: "incomplete" }] }],
+      [{ items: [], error: "" }],
       [{ items: [], next_cursor: 42 }],
       [{ items: [], has_more: "true", total: "2" }],
       [{ items: [{ id: "one", status: {} }] }],
@@ -333,6 +341,10 @@ test("a malformed final page cannot replace the cached Chats and thread snapshot
       [{ items: [{ id: "one", status: "not-a-status" }] }],
       [{ items: [{ id: "one", title: {} }] }],
       ...[
+        { partial: true },
+        { truncated: true },
+        { errors: ["incomplete"] },
+        { error: "" },
         { expiresAt: {} },
         { approval: { expires_at: {} } },
         { host_context: { kind: [] } },
@@ -343,6 +355,11 @@ test("a malformed final page cannot replace the cached Chats and thread snapshot
         { approval: { controls: [{ type: "memory_slider", requested_bytes: {} }] } },
         { approval: { controls: [{ type: "cpu_slider", requested_milli: [] }] } },
         { approval: { controls: [{ type: "duration_select", requested_minutes: {} }] } },
+        { approval: { controls: [{ type: "memory_slider ", requested_bytes: {} }] } },
+        { approval: { controls: [{ type: "invalid_control" }] } },
+        { approval: { controls: [{ type: "duration_select", requested_secs: 90, min_secs: 120, max_secs: 60 }] } },
+        { approval: { controls: [{ type: "memory_slider", requested_bytes: 90, min_bytes: 120, max_bytes: 60 }] } },
+        { approval: { controls: [{ type: "cpu_slider", requested_milli: 90, min_milli: 120, max_milli: 60 }] } },
       ].map((fields) => [{ items: [{ id: "one", ...fields }] }]),
       [{ items: [] }, 2],
       [{ items: [questions[0]], total: 2 }, 3],

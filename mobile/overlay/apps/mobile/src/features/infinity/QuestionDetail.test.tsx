@@ -22,7 +22,10 @@ vi.mock("react-native", () => ({
     </button>
   ),
 }));
-vi.mock("../../components/ui/AppText", () => ({ AppText: "span", AppTextInput: "input" }));
+vi.mock("../../components/ui/AppText", () => ({
+  AppText: ({ children }: { children: ReactNode }) => <span>{children}</span>,
+  AppTextInput: () => <input />,
+}));
 vi.mock("../../lib/composerImages", () => ({}));
 vi.mock("../../lib/uuid", () => ({}));
 vi.mock("expo-document-picker", () => ({}));
@@ -42,6 +45,13 @@ async function renderDetail(response: unknown, question = summary) {
   return container;
 }
 
+function expectRetryOnly(container: HTMLElement) {
+  const buttons = Array.from(container.querySelectorAll("button"));
+  expect(buttons.map((button) => button.textContent)).toEqual(["Could not load question · Retry"]);
+  expect(buttons[0]?.disabled).toBe(false);
+  expect(container.querySelector("input")).toBeNull();
+}
+
 afterEach(() => {
   act(() => root.unmount());
   getQuestion.mockReset();
@@ -55,7 +65,31 @@ it.each([
   { approval: { controls: [{ type: "duration_select", allow_custom: "false" }] } },
 ])("offers Retry for malformed matching detail %j", async (fields) => {
   const container = await renderDetail({ question: { ...summary, ...fields } });
-  expect(container.querySelector("button")?.textContent).toContain("Retry");
+  expectRetryOnly(container);
+});
+
+const approval = { ...summary, approval: { title: "Lease" } };
+const prompt = { ...summary, prompts: [{ id: "p", prompt: "Optional note?", required: false }] };
+it.each([
+  { partial: true },
+  { truncated: true },
+  { errors: [{ message: "incomplete" }] },
+  { error: "" },
+  { error: null },
+])("blocks approval and text actions for a failed envelope %j until Retry", async (failure) => {
+  const responses = [
+    { ...failure, question: approval },
+    { ...failure, question: prompt },
+    { question: { ...approval, ...failure } },
+    { ...prompt, ...failure },
+  ];
+  for (const response of responses) getQuestion.mockResolvedValueOnce(response);
+  const container = await renderDetail({ question: prompt });
+  for (let attempt = 0; attempt < responses.length; attempt++) {
+    expectRetryOnly(container);
+    await act(async () => container.querySelector("button")?.click());
+  }
+  expect(container.textContent).toContain("Send answer");
 });
 
 for (const source of ["inline", "fetched"]) {
@@ -63,12 +97,17 @@ for (const source of ["inline", "fetched"]) {
     { type: "memory_slider", requested_bytes: {} },
     { type: "cpu_slider", requested_milli: [] },
     { type: "duration_select", requested_minutes: {} },
+    { type: "memory_slider ", requested_bytes: {} },
+    { type: "invalid_control" },
+    { type: "duration_select", requested_secs: 90, min_secs: 120, max_secs: 60 },
+    { type: "duration_select", requested_secs: 90, min_minutes: 2, max_secs: 60 },
+    { type: "memory_slider", requested_bytes: 90, min_bytes: 120, max_bytes: 60 },
+    { type: "cpu_slider", requested_milli: 90, min_milli: 120, max_milli: 60 },
   ])(`blocks malformed ${source} controls %j`, async (control) => {
     const question = { ...summary, approval: { controls: [control] } };
     const container = await renderDetail({ question }, source === "inline" ? question : summary);
     expect(getQuestion).toHaveBeenCalledTimes(1);
-    expect(container.textContent).toContain("Retry");
-    expect(container.textContent).not.toContain("Approve");
+    expectRetryOnly(container);
   });
 }
 

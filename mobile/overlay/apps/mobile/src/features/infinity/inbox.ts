@@ -58,7 +58,10 @@ export function createInbox(
         if (signal.aborted) return;
         // Publish only a complete snapshot. Even merging a partial read can
         // replace a cached question with an incomplete version of the same id.
-        if (items?.__fetchMeta?.truncated) throw new Error("Incomplete inbox");
+        const meta = items?.__fetchMeta;
+        if (!Array.isArray(items) || meta?.truncated || meta?.complete === false || meta?.failedCount) {
+          throw new Error("Incomplete inbox");
+        }
         const open = filter(items, { scope: "inbox", requireValidRows: true }).filter(
           (q) => q.status === undefined || q.status === "open",
         );

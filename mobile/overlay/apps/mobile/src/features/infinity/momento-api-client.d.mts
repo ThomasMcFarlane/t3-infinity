@@ -64,6 +64,7 @@ export interface Question extends Task, Expiry {
   context?: string;
 }
 export function isQuestionDetail(row: unknown, id: string): boolean;
+export function isFailedQuestionEnvelope(value: unknown): boolean;
 export function isQuestionExpired(question: Question, now?: number): boolean;
 export interface Feed {
   unavailable?: number;
@@ -95,7 +96,7 @@ export function createMomentoApiClient(options: { origin: string; fetchImpl: unk
   listQuestions(
     options: { status: "open" },
     signal: AbortSignal,
-  ): Promise<Question[] & { __fetchMeta?: { truncated: boolean } }>;
+  ): Promise<Question[] & { __fetchMeta?: { complete: boolean; truncated: boolean; failedCount: number } }>;
   getQuestion(id: string, signal: AbortSignal): Promise<Question | { question: Question }>;
   loadPinnedFeedData(context: Context, signal: AbortSignal): Promise<Feed>;
   startLiveUpdates(options: {

@@ -1313,7 +1313,7 @@ test("mo-b2j0lj: question pages accept epoch milliseconds and ISO approval deadl
   }
 });
 
-test("mo-b2j0lj R5: malformed approval controls reject the complete page", async () => {
+test("mo-b2j0lj: malformed controls prevent both publication and approval decisions", async () => {
   let items;
   const client = createMomentoApiClient({
     origin: "https://momento.example",
@@ -1325,9 +1325,10 @@ test("mo-b2j0lj R5: malformed approval controls reject the complete page", async
     status: "open",
     approval: {
       controls: [
-        { type: "memory_slider", requested_bytes: 4 * 1024 ** 3 },
-        { type: "cpu_slider", requested_milli: 4000 },
-        { type: "duration_select", requested_minutes: 20, presets: [{ minutes: 20 }, 1800] },
+        { type: "memory_slider", requested_bytes: 4 * 1024 ** 3, min_bytes: 0, max_bytes: 4 * 1024 ** 3 },
+        { type: "cpu_slider", requested_milli: 4000, min_milli: 4000, max_milli: 4000 },
+        { type: "duration_select", requested_minutes: 20, presets: [{ minutes: 20 }, 1800],
+          min_minutes: 20, max_secs: 1800 },
       ],
     },
   };
@@ -1338,8 +1339,32 @@ test("mo-b2j0lj R5: malformed approval controls reject the complete page", async
   assert.deepEqual(buildApprovalAnswerBody(valid).approval_decision.granted, {
     memory_bytes: 4 * 1024 ** 3, cpu_millis: 4000, duration_seconds: 1200,
   });
+  const legacy = { ...valid, approval: { controls: [
+    { type: "cpu_slider", requested_milli: 1000, min_millis: 0, max_millis: 2000 },
+    { type: "duration_select", default_minutes: 1, min_secs: 60, max_minutes: 1 },
+  ] } };
+  assert.ok(isQuestionDetail(legacy, legacy.id));
+  assert.deepEqual(buildApprovalAnswerBody(legacy).approval_decision.granted, {
+    cpu_millis: 1000, duration_seconds: 60,
+  });
 
   for (const control of [
+    { type: "invalid_control" },
+    { type: "memory_slider ", requested_bytes: {} },
+    { type: " cpu_slider", requested_milli: 1000 },
+    { type: "duration_select\t", requested_secs: 60 },
+    { type: "memory_slider", requested_bytes: 90, min_bytes: 120, max_bytes: 60 },
+    { type: "cpu_slider", requested_milli: 90, min_milli: 120, max_milli: 60 },
+    { type: "cpu_slider", requested_milli: 90, min_millis: 120, max_milli: 60 },
+    { type: "cpu_slider", requested_milli: 90, min_milli: 60, min_millis: 120 },
+    { type: "cpu_slider", requested_milli: 90, requested_millis: 91 },
+    { type: "memory_slider", requested_bytes: 90, min_bytes: 100, max_bytes: 120 },
+    { type: "cpu_slider", requested_milli: 90, min_milli: 10, max_milli: 80 },
+    { type: "duration_select", requested_secs: 90, min_secs: 120, max_secs: 60 },
+    { type: "duration_select", requested_secs: 90, min_minutes: 2, max_secs: 60 },
+    { type: "duration_select", requested_secs: 90, min_secs: 120, max_minutes: 1 },
+    { type: "duration_select", requested_minutes: 2, min_minutes: 3, max_minutes: 1 },
+    { type: "duration_select", requested_secs: 90, options_secs: [90], min_secs: 120 },
     { type: "memory_slider", requested_bytes: {} },
     { type: "memory_slider", requested_bytes: null },
     { type: "memory_slider", requested_bytes: -1 },
@@ -1361,8 +1386,39 @@ test("mo-b2j0lj R5: malformed approval controls reject the complete page", async
     await assert.rejects(client.listQuestions(), /Invalid Momento questions page/);
     assert.equal(isQuestionDetail(invalid, invalid.id), false);
     assert.equal(resolveDurationControlSpec(control), null);
-    assert.throws(() => buildApprovalAnswerBody(invalid), /Invalid Momento approval controls/);
+    for (const decision of ["approved", "denied"]) {
+      assert.throws(() => buildApprovalAnswerBody(invalid, { decision }), /Invalid Momento approval controls/);
+    }
   }
+});
+
+test("mo-b2j0lj R6: reject incomplete HTTP 200 pages, envelopes and individual questions", async () => {
+  const question = { id: "one", approval: { title: "Lease" } };
+  let payload;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async () => Response.json(payload),
+  });
+  for (const failure of [
+    { partial: true }, { truncated: true }, { errors: [{ message: "incomplete" }] },
+    { error: "" }, { error: null }, { error: false },
+  ]) {
+    const row = { ...question, ...failure };
+    for (payload of [{ ...failure, items: [] }, { items: [row] }, [row]]) {
+      await assert.rejects(client.listQuestions(), /Invalid Momento questions page/);
+    }
+    for (payload of [{ ...failure, question }, { question: row }, row]) {
+      await assert.rejects(client.getQuestion(question.id), /Invalid Momento question detail/);
+    }
+    assert.equal(isQuestionDetail(row, question.id), false);
+    assert.throws(() => buildApprovalAnswerBody(row), /Invalid Momento question detail/);
+  }
+  const complete = { partial: false, truncated: false, errors: [] };
+  payload = { ...complete, items: [] };
+  assert.deepEqual(await client.listQuestions(), []);
+  payload = { ...complete, question };
+  assert.deepEqual(await client.getQuestion(question.id), payload);
 });
 
 test("mo-b2j0lj R5: question detail rejects partial responses and error envelopes", async () => {

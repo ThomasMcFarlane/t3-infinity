@@ -14,6 +14,7 @@ import {
   buildStructuredAnswers,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
+  isFailedQuestionEnvelope,
   isQuestionDetail,
   isQuestionExpired as expired,
   resolveApprovalOptions,
@@ -218,7 +219,7 @@ function LoadQuestion({ question, onResolved }: DetailProps) {
       .getQuestion(question.id, controller.signal)
       .then((data) => {
         if (controller.signal.aborted) return;
-        if (data && typeof data === "object" && "error" in data && data.error != null) {
+        if (isFailedQuestionEnvelope(data)) {
           setFailed(true);
           return;
         }
