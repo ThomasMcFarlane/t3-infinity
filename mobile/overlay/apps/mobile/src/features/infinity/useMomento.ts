@@ -68,6 +68,8 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
     }
     return inbox.watchFeed(async (signal) => {
       const data = await client.loadPinnedFeedData(context, signal);
+      // The client can publish healthy projects alongside cached fallback data.
+      if (data.unavailable) throw new Error("Some Momento tasks are unavailable.");
       if (!signal.aborted) setFeed({ scope, data });
     });
   }, [focused, threadId, environmentId, workspacePath, scope]);

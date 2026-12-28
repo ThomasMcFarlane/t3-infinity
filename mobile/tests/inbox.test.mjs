@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as flushed } from "node:timers/promises";
-import { filterQuestionsByScope } from "../../src/momento-api-client.mjs";
+import { filterQuestionsByScope, isTransientMomentoSyncError } from "../../src/momento-api-client.mjs";
+import { syncDelay } from "../overlay/apps/mobile/src/features/infinity/attention.ts";
 import { createInbox } from "../overlay/apps/mobile/src/features/infinity/inbox.ts";
 import { questionParts } from "../overlay/apps/mobile/src/features/infinity/questionLinks.ts";
 import { parseT3ThreadHref } from "../../src/t3-composer-bridge.mjs";
@@ -11,7 +12,7 @@ const questions = [
   { id: "two", project: "acme/b", thread_key: "west:two", title: "Status" },
 ];
 
-function fixture(read) {
+function fixture(read, delay = () => null) {
   let events;
   let connections = 0;
   let resets = 0;
@@ -31,7 +32,7 @@ function fixture(read) {
       },
     },
     filterQuestionsByScope,
-    () => null,
+    delay,
   );
   return {
     store,
@@ -331,6 +332,15 @@ test("a malformed final page cannot replace the cached Chats and thread snapshot
       [{ items: [questions[0]], nextCursor: false }],
       [{ items: [{ id: "one", status: "not-a-status" }] }],
       [{ items: [{ id: "one", title: {} }] }],
+      ...[
+        { expiresAt: {} },
+        { approval: { expires_at: {} } },
+        { host_context: { kind: [] } },
+        { approval: { requested: "invalid" } },
+        { prompts: [{ id: "p", markdown_review: { content: "Doc", allow_edit: "no" } }] },
+        { prompts: [{ id: "p", markdown_review: { content: "Doc", allow_comments: [] } }] },
+        { approval: { controls: [{ type: "duration_select", options_secs: [null] }] } },
+      ].map((fields) => [{ items: [{ id: "one", ...fields }] }]),
       [{ items: [] }, 2],
       [{ items: [questions[0]], total: 2 }, 3],
       [{ items: [] }, undefined, 206],
@@ -353,7 +363,6 @@ test("a malformed final page cannot replace the cached Chats and thread snapshot
 });
 
 test("stream events during a read and between retries respect the deadline until manual retry", async (t) => {
-  const { syncDelay } = await import("../overlay/apps/mobile/src/features/infinity/attention.ts");
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10000 });
   t.mock.method(Math, "random", () => 0);
   for (const status of [503, 429]) {
@@ -403,6 +412,53 @@ test("stream events during a read and between retries respect the deadline until
       t.mock.timers.tick(1000);
       assert.deepEqual(calls, [...attempts, 10000]);
       assert.deepEqual(store.getSnapshot().questions, questions);
+    } finally {
+      stop();
+    }
+  }
+});
+
+test("task failures coalesce queued events until each feed's retry deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10000 });
+  t.mock.method(Math, "random", () => 0);
+  for (const error of [{ status: 503 }, { status: 429 }, new TypeError("offline")]) {
+    const f = fixture(() => questions, (e, i) => syncDelay(e, isTransientMomentoSyncError(e), i));
+    const start = Date.now();
+    const calls = [];
+    let healthy = 0;
+    let failing = true;
+    f.store.watchFeed(async () => { healthy++; });
+    const leave = f.store.watchFeed(async () => {
+      calls.push(Date.now() - start);
+      if (failing) throw error;
+    });
+    const stop = f.store.start();
+    try {
+      f.live(); // queue an event before the initial rejection settles
+      await flushed();
+      for (let ms = 50; ms <= 30000; ms += 50) {
+        t.mock.timers.tick(50);
+        if (ms % 15000 === 0) f.poll();
+        if (ms % 200 === 0) f.live();
+        await flushed();
+      }
+      assert.deepEqual(calls, [0, 250, 750, 1750, 3250, 5250, 7750, 15000, 30000]);
+      assert.ok(healthy >= 150);
+      assert.deepEqual(f.store.getSnapshot(), { questions });
+      failing = false;
+      f.store.retry();
+      await flushed();
+      failing = true;
+      f.live();
+      await flushed();
+      t.mock.timers.tick(250);
+      await flushed();
+      assert.deepEqual(calls.slice(-3), [30000, 30000, 30250], "success resets the delay");
+      leave();
+      const count = calls.length;
+      t.mock.timers.tick(15000);
+      await flushed();
+      assert.equal(calls.length, count);
     } finally {
       stop();
     }
@@ -469,12 +525,31 @@ test("leaving a feed or backgrounding aborts its read and discards queued work",
     f.live();
     reads[2].reject(new Error("offline"));
     await flushed();
+    assert.equal(reads.length, 3, "a queued event cannot bypass the wait for a poll");
+    f.poll();
     assert.equal(reads.length, 4);
     leaveThread();
     assert.ok(reads[3].signal.aborted);
     reads[3].resolve();
   } finally {
     stopAgain();
+  }
+});
+
+test("a network failure hidden by fallback task data still signals a cooldown", async () => {
+  const { createMomentoApiClient } = await import("../../src/momento-api-client.mjs");
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      const { pathname } = new URL(url);
+      if (pathname.endsWith("/orchestrator-status")) throw new TypeError("offline");
+      return Response.json({ items: pathname.endsWith("/projects") ? [{ key: "acme/ok" }] : [] });
+    },
+  });
+  for (const scope of ["inbox", "thread"]) {
+    const feed = await client.loadPinnedFeedData({ scope, projectKey: "acme/ok" });
+    assert.equal(feed.unavailable, 1);
   }
 });
 

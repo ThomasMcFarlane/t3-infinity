@@ -1,0 +1,59 @@
+// @vitest-environment jsdom
+import { act, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, expect, it, vi } from "vite-plus/test";
+import { QuestionDetail } from "./QuestionDetail";
+
+const getQuestion = vi.hoisted(() => vi.fn());
+vi.mock("./useMomento", () => ({ client: { getQuestion } }));
+vi.mock("react-native", () => ({
+  View: "div",
+  Pressable: ({ children, disabled }: { children: ReactNode; disabled?: boolean }) => (
+    <button disabled={disabled}>{children}</button>
+  ),
+}));
+vi.mock("../../components/ui/AppText", () => ({ AppText: "span", AppTextInput: "input" }));
+vi.mock("../../lib/composerImages", () => ({}));
+vi.mock("../../lib/uuid", () => ({}));
+vi.mock("expo-document-picker", () => ({}));
+vi.mock("expo-file-system", () => ({}));
+vi.mock("./QuestionMedia", () => ({ QuestionMedia: () => null }));
+vi.mock("./QuestionText", () => ({ QuestionText: "span" }));
+
+const summary = { id: "one", title: "Choose" };
+let root: ReturnType<typeof createRoot>;
+
+async function renderDetail(response: unknown) {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  getQuestion.mockResolvedValue(response);
+  const container = document.createElement("div");
+  root = createRoot(container);
+  await act(async () => root.render(<QuestionDetail question={summary} onResolved={vi.fn()} />));
+  return container;
+}
+
+afterEach(() => {
+  act(() => root.unmount());
+  vi.unstubAllGlobals();
+});
+
+it.each([
+  { prompts: [null] },
+  { prompts: [{ id: "p", options: [null] }] },
+  { approval: { controls: [null] } },
+  { approval: { controls: [{ type: "duration_select", allow_custom: "false" }] } },
+])("offers Retry for malformed matching detail %j", async (fields) => {
+  const container = await renderDetail({ question: { ...summary, ...fields } });
+  expect(container.querySelector("button")?.textContent).toContain("Retry");
+});
+
+it.each([0, Date.now() - 60000, Date.now() + 60000])(
+  "checks the numeric approval deadline %i before enabling Approve",
+  async (deadline) => {
+    const container = await renderDetail({ ...summary, approval: { expires_at: deadline } });
+    const approve = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent === "Approve",
+    );
+    expect(approve?.disabled).toBe(deadline <= Date.now());
+  },
+);

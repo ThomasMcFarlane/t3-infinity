@@ -47,23 +47,26 @@ export function collectAuthorizedMediaEntries(
   origin: string,
   options: { promptIndex: number },
 ): Media[];
-export interface Question extends Task {
-  expiresAt?: string;
+interface Expiry {
+  expiresAt?: string | number;
+  expires_at?: string | number;
+  expiry?: string | number;
+}
+export interface Question extends Task, Expiry {
   prompts?: Prompt[];
   host_context?: { kind?: string; chat_key?: string };
-  approval?: {
-    expires_at?: string;
-    expiry?: string;
+  approval?: Expiry & {
     controls?: Array<{ type: string }>;
     action?: string;
     requested?: Record<string, unknown>;
   };
   severity?: string;
   context?: string;
-  expires_at?: string;
-  expiry?: string;
 }
+export function isQuestionDetail(row: unknown, id: string): boolean;
+export function isQuestionExpired(question: Question, now?: number): boolean;
 export interface Feed {
+  unavailable?: number;
   waitingTasks: Task[];
   activeTasks: Task[];
   treeThreadKeys: string[];

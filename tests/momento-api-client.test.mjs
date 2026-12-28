@@ -1293,6 +1293,23 @@ test("mo-b2j0lj: only well-formed question pages can complete an inbox read", as
   }
 });
 
+test("mo-b2j0lj: question pages accept epoch milliseconds and ISO approval deadlines", async () => {
+  const deadline = Date.now() + 60000;
+  let items;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async () => Response.json({ items }),
+  });
+  for (const value of [deadline, new Date(deadline).toISOString(), 0]) {
+    items = [
+      { id: "one", expiresAt: value },
+      { id: "two", approval: { action: "access_grant", expires_at: value } },
+    ];
+    assert.deepEqual(await client.listQuestions(), items);
+  }
+});
+
 test("mo-b2j0lj: question reads require HTTP 200 and a consistent total across distinct ids", async () => {
   const one = { id: "one", title: "First", project: null, status: "open" };
   const two = { id: "two", title: "Second", status: "answered" };

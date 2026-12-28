@@ -14,6 +14,8 @@ import {
   buildStructuredAnswers,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
+  isQuestionDetail,
+  isQuestionExpired as expired,
   resolveApprovalOptions,
   resolveDurationControlSpec,
   validateQuestionDrafts,
@@ -50,11 +52,7 @@ export function Choice({
   );
 }
 
-export function expired(q: Question) {
-  const expiry =
-    q.approval?.expires_at ?? q.approval?.expiry ?? q.expires_at ?? q.expiresAt ?? q.expiry;
-  return Boolean(expiry && Date.parse(expiry) <= Date.now());
-}
+export { expired };
 
 function PromptEditor({
   prompt,
@@ -206,8 +204,8 @@ type DetailProps = { question: Question; onResolved: () => void };
 
 export function QuestionDetail(props: DetailProps) {
   const { question } = props;
-  if (question.approval || question.prompts?.length) return <Editor {...props} />;
-  return <LoadQuestion {...props} />;
+  if (isQuestionDetail(question, question.id)) return <Editor key={question.id} {...props} />;
+  return <LoadQuestion key={question.id} {...props} />;
 }
 
 function LoadQuestion({ question, onResolved }: DetailProps) {
@@ -220,13 +218,8 @@ function LoadQuestion({ question, onResolved }: DetailProps) {
       .getQuestion(question.id, controller.signal)
       .then((data) => {
         if (controller.signal.aborted) return;
-        const item = "question" in data ? data.question : data;
-        if (
-          item.id !== question.id ||
-          (!item.approval && !item.prompts?.length) ||
-          (item.status && item.status !== "open") ||
-          expired(item)
-        )
+        const item = data && typeof data === "object" && "question" in data ? data.question : data;
+        if (!isQuestionDetail(item, question.id) || (expired(item) && !isApprovalQuestion(item)))
           setFailed(true);
         else setLoaded(item);
       })
@@ -235,12 +228,16 @@ function LoadQuestion({ question, onResolved }: DetailProps) {
       });
     return () => controller.abort();
   }, [question.id, attempt]);
-  if (loaded) return <Editor question={{ ...question, ...loaded }} onResolved={onResolved} />;
-  if (failed)
+  // Recheck the combined props before any editor hooks or nested render paths run.
+  const detail = loaded && { ...question, ...loaded };
+  if (detail && isQuestionDetail(detail, question.id))
+    return <Editor question={detail} onResolved={onResolved} />;
+  if (failed || loaded)
     return (
       <Choice
         label="Could not load question · Retry"
         onPress={() => {
+          setLoaded(undefined);
           setFailed(false);
           setAttempt(attempt + 1);
         }}
@@ -278,7 +275,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const approval = isApprovalQuestion(q);
   const labels = resolveApprovalOptions(q);
   const spec = resolveDurationControlSpec(
-    q.approval?.controls?.find((c) => c.type === "duration_select"),
+    q.approval?.controls?.find((c) => c?.type === "duration_select"),
   );
   const [duration, setDuration] = useState(String(spec?.requestedSecs ?? ""));
   const seconds = Number(duration);

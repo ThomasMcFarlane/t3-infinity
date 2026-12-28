@@ -995,41 +995,79 @@ const optionalText = (value) => value == null || typeof value === "string";
 const optionalBoolean = (value) => value === undefined || typeof value === "boolean";
 const optionalList = (value, valid) => value === undefined || (Array.isArray(value) && value.every(valid));
 
+function expiryMs(value) {
+  return typeof value === "string" ? Date.parse(value) : value;
+}
+
+function validExpiryFields(value) {
+  return [value.expires_at, value.expiresAt, value.expiry]
+    .every((field) => field == null || Number.isFinite(expiryMs(field)));
+}
+
+export function isQuestionExpired(question, now = Date.now()) {
+  const approval = question.approval;
+  const expiry = approval?.expires_at ?? approval?.expiresAt ?? approval?.expiry
+    ?? question.expires_at ?? question.expiresAt ?? question.expiry;
+  return expiry != null && expiryMs(expiry) <= now;
+}
+
 function validQuestionOption(option) {
-  return nonBlank(option?.id) && nonBlank(option.label)
+  return isRecord(option) && nonBlank(option.id) && nonBlank(option.label)
     && optionalText(option.description) && optionalText(option.warning)
     && optionalBoolean(option.recommended);
 }
 
 function validQuestionPrompt(prompt) {
-  return nonBlank(prompt?.id)
+  if (!isRecord(prompt)) return false;
+  const review = prompt.markdown_review;
+  return nonBlank(prompt.id)
     && (prompt.prompt === undefined || nonBlank(prompt.prompt))
     && optionalText(prompt.header)
     && optionalBoolean(prompt.multi_select) && optionalBoolean(prompt.allow_free_text)
-    && (prompt.markdown_review == null || nonBlank(prompt.markdown_review.content))
+    && (review == null || (isRecord(review) && nonBlank(review.content)
+      && optionalBoolean(review.allow_edit) && optionalBoolean(review.allow_comments)))
     && optionalList(prompt.options, validQuestionOption);
+}
+
+function validApprovalControl(control) {
+  if (!isRecord(control) || !nonBlank(control.type)
+    || !optionalText(control.id) || !optionalText(control.label)) return false;
+  if (control.type !== "duration_select") return true;
+  const seconds = (value) => Number.isSafeInteger(value) && value > 0;
+  return optionalBoolean(control.allow_custom)
+    && optionalList(control.options_secs, seconds)
+    && [control.requested_secs, control.default_secs, control.min_secs, control.max_secs]
+      .every((value) => value == null || seconds(value));
 }
 
 function validQuestionApproval(approval) {
   return isRecord(approval)
-    && [approval.action, approval.title, approval.summary, approval.expires_at, approval.expiry].every(optionalText)
-    && optionalList(approval.controls, (control) => nonBlank(control?.type));
+    && [approval.action, approval.title, approval.summary].every(optionalText)
+    && validExpiryFields(approval)
+    && (approval.requested == null || isRecord(approval.requested))
+    && optionalList(approval.controls, validApprovalControl);
+}
+
+function validQuestionRow(row) {
+  return isRecord(row) && nonBlank(row.id)
+    && (row.status === undefined || QUESTION_STATUSES.has(row.status))
+    && (row.title === undefined || nonBlank(row.title))
+    && [row.project, row.issue_id, row.thread_key, row.thread_link, row.environment_id,
+      row.created_at, row.updated_at, row.context, row.severity, row.kind].every(optionalText)
+    && validExpiryFields(row)
+    && optionalList(row.prompts, validQuestionPrompt)
+    && (row.host_context == null || (isRecord(row.host_context)
+      && optionalText(row.host_context.chat_key) && optionalText(row.host_context.kind)))
+    && (row.approval == null || validQuestionApproval(row.approval));
+}
+
+export function isQuestionDetail(row, id) {
+  return validQuestionRow(row) && row.id === id && (row.status === undefined || row.status === "open")
+    && (row.approval != null || Boolean(row.prompts?.length));
 }
 
 function validateQuestionRows(items) {
-  if (!Array.isArray(items)) throw new InvalidQuestionPageError();
-  for (const row of items) {
-    if (!nonBlank(row?.id)
-      || (row.status !== undefined && !QUESTION_STATUSES.has(row.status))
-      || (row.title !== undefined && !nonBlank(row.title))
-      || ![row.project, row.issue_id, row.thread_key, row.thread_link, row.environment_id,
-        row.created_at, row.updated_at, row.context, row.severity, row.expires_at, row.expiry].every(optionalText)
-      || !optionalList(row.prompts, validQuestionPrompt)
-      || (row.host_context != null && (!isRecord(row.host_context) || !optionalText(row.host_context.chat_key)))
-      || (row.approval != null && !validQuestionApproval(row.approval))) {
-      throw new InvalidQuestionPageError();
-    }
-  }
+  if (!Array.isArray(items) || !items.every(validQuestionRow)) throw new InvalidQuestionPageError();
 }
 
 /**
@@ -4360,11 +4398,13 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     });
     if (!resolvedProject) return emptyFeed();
 
+    let unavailable = 0;
     const readStatus = async (key) => {
       try {
         return await getOrchestratorStatus(key, undefined, signal, onEarlyError);
       } catch (err) {
         if (signal?.aborted || (err?.status !== 404 && !isStatusFetchFailure(err))) throw err;
+        if (isStatusFetchFailure(err)) unavailable++;
         return undefined;
       }
     };
@@ -4393,6 +4433,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       hasCompleteCounts = listed.length < ISSUE_LIST_LIMIT;
     } catch (err) {
       if (isMomentoAuthError(err)) throw err;
+      if (isTransientMomentoSyncError(err)) unavailable++;
     }
 
     let projectLinks;
@@ -4400,6 +4441,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       projectLinks = await listProjectLinks(canonicalProject, signal, onEarlyError);
     } catch (err) {
       if (isMomentoAuthError(err)) throw err;
+      if (isTransientMomentoSyncError(err)) unavailable++;
     }
 
     const allItems = buildFeedItems(status?.issues, fullIssues, status?.workers, canonicalProject);
@@ -4428,6 +4470,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return {
       project: canonicalProject,
       projectThreadLink,
+      ...(unavailable ? { unavailable } : {}),
       allItems,
       scopedItems,
       runningTasks,

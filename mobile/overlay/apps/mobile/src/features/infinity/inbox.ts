@@ -6,6 +6,7 @@ type Client = Pick<
 >;
 type Snapshot = { questions: Question[]; paused?: string; retrying?: boolean };
 type Listener = () => void;
+type RefreshSource = "poll" | "retry";
 
 function reason(error: unknown) {
   const status = error && typeof error === "object" && "status" in error ? error.status : null;
@@ -21,7 +22,7 @@ export function createInbox(
   delay: (error: unknown, attempt: number) => number | null,
 ) {
   const listeners = new Set<Listener>();
-  const feeds = new Set<(signal: AbortSignal) => void>();
+  const feeds = new Set<(signal: AbortSignal, source?: RefreshSource) => void>();
   let snapshot: Snapshot = { questions: [] };
   let session: AbortController | undefined;
   let refresh: (retry?: boolean) => void = () => {};
@@ -90,12 +91,12 @@ export function createInbox(
       }
     }
 
-    function update(source?: "poll") {
+    function update(source?: RefreshSource) {
       if (signal.aborted) return;
       if (source === "poll") waitingForPoll = false;
       // Each scope coalesces its own reads, independently of question retries.
       void readQuestions();
-      for (const feed of feeds) feed(signal);
+      for (const feed of feeds) feed(signal, source);
     }
     refresh = (retry) => {
       if (retry) {
@@ -107,7 +108,7 @@ export function createInbox(
         attempt = 0;
         if (snapshot.paused) publish({ ...snapshot, retrying: true });
       }
-      update();
+      update(retry ? "retry" : undefined);
     };
     update();
     const stop = client.startLiveUpdates({
@@ -147,23 +148,57 @@ export function createInbox(
       // one follow-up after that request has had a chance to publish.
       let current: AbortController | undefined;
       let queued = false;
-      async function update(signal: AbortSignal) {
+      let attempt = 0;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let waitingForPoll = false;
+      let active: AbortSignal | undefined;
+
+      function resetBackoff() {
+        clearTimeout(timer);
+        timer = undefined;
+        waitingForPoll = false;
+        attempt = 0;
+      }
+      function cancel() {
+        active?.removeEventListener("abort", cancel);
+        active = undefined;
+        current?.abort();
+        current = undefined;
+        queued = false;
+        resetBackoff();
+      }
+      async function update(signal: AbortSignal, source?: RefreshSource) {
         if (signal.aborted) return;
-        if (current && !current.signal.aborted) {
+        if (active !== signal) {
+          active = signal;
+          signal.addEventListener("abort", cancel, { once: true });
+        }
+        if (source === "retry") resetBackoff();
+        if (source === "poll") waitingForPoll = false;
+        if (timer !== undefined || waitingForPoll) return;
+        if (current) {
           queued = true;
           return;
         }
         const request = new AbortController();
         current = request;
         queued = false;
-        const cancel = () => request.abort();
-        signal.addEventListener("abort", cancel, { once: true });
         try {
           await feed(request.signal);
-        } catch {
-          // Retain the last task feed until the next live update.
+          if (!request.signal.aborted) attempt = 0;
+        } catch (error) {
+          if (request.signal.aborted) return;
+          // The retry covers events queued during this read and its cooldown.
+          queued = false;
+          const wait = delay(error, attempt++);
+          if (wait === null) waitingForPoll = true;
+          else {
+            timer = setTimeout(() => {
+              timer = undefined;
+              void update(signal);
+            }, wait);
+          }
         } finally {
-          signal.removeEventListener("abort", cancel);
           if (current === request) {
             current = undefined;
             if (queued && !request.signal.aborted) void update(signal);
@@ -174,7 +209,7 @@ export function createInbox(
       if (session) void update(session.signal);
       return () => {
         feeds.delete(update);
-        current?.abort();
+        cancel();
       };
     },
     retry: () => refresh(true),
