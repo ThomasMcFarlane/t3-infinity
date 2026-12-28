@@ -7,6 +7,7 @@ import { get } from "node:http";
 import { connect as connectNet, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { objectStore } from "./bundle-store-fixture.mjs";
@@ -863,6 +864,16 @@ test("mo-cbcx5p: SIGTERM ends watches immediately, refuses late watches, flips /
   );
 });
 
+async function watchEvent(serverProc, signal, name = "sse_watch_disconnect") {
+  const lines = createInterface({ input: serverProc.stdout, signal });
+  for await (const line of lines) {
+    if (!line.startsWith("{")) continue;
+    const record = JSON.parse(line);
+    if (record.event === name) return record;
+  }
+  assert.fail(`Missing ${name} log`);
+}
+
 test("mo-wf36ih: paused assets time out while a signed watch survives the request and idle timeouts", async () => {
   await withServer(
     (workDir) => {
@@ -871,16 +882,17 @@ test("mo-wf36ih: paused assets time out while a signed watch survives the reques
       writeFileSync(join(workDir, "assets.json"), JSON.stringify([[name, maxAssetBytes, "0".repeat(64)]]));
       return { NODE_OPTIONS: "--import=" + new URL("./watch-timeout-probe.mjs", import.meta.url).href };
     },
-    async ({ baseUrl, getStderr }) => {
+    async ({ baseUrl, metricsUrl, serverProc, getStderr }) => {
       const headers = { [challengeHeader]: "11223344556677889900aabbccddeeff" };
       const signal = AbortSignal.timeout(20_000);
+      const opened = watchEvent(serverProc, signal, "sse_watch_open");
       const started = performance.now();
       const response = await fetch(`${baseUrl}/@t3code/desktop-frontend`, {
         headers, signal,
       });
       assert.equal(response.status, 200);
-      assert.equal(response.headers.get("content-type"), "text/event-stream; charset=utf-8");
-      assert.equal(response.headers.get("cache-control"), "no-cache, no-transform");
+      assert.equal(response.headers.get("content-type"), "text/event-stream");
+      assert.equal(response.headers.get("cache-control"), "no-store, no-transform");
       assert.equal(response.headers.get("x-accel-buffering"), "no");
 
       const reader = response.body.getReader();
@@ -904,10 +916,41 @@ test("mo-wf36ih: paused assets time out while a signed watch survives the reques
         assert.equal(asset.complete, false);
       } finally {
         request.destroy();
-        await reader.cancel();
       }
+      const closed = watchEvent(serverProc, signal);
+      await reader.cancel();
+      const event = await closed;
+      assert.equal(event.event, "sse_watch_disconnect");
+      assert.equal(event.watchId, (await opened).watchId);
+      assert.equal(event.reason, "client_close");
+      assert.equal(event.activeWatches, 0);
+      const metrics = await (await fetch(metricsUrl + "/metrics")).text();
+      assert.match(metrics, /^t3_sidebar_watch_connections 0$/m);
+      assert.match(metrics, /^# TYPE t3_sidebar_watch_disconnects_total counter$/m);
+      assert.match(metrics, /^t3_sidebar_watch_disconnects_total\{reason="client_close"\} 1$/m);
     },
   );
+});
+
+test("watch capacity returns after a client disconnect and SIGTERM records shutdown", async () => {
+  await withServer(() => ({}), async ({ baseUrl, serverProc }) => {
+    const signal = AbortSignal.timeout(10_000);
+    const open = () => fetch(baseUrl + watchPath, {
+      headers: { [challengeHeader]: randomBytes(16).toString("hex") }, signal,
+    });
+    const watches = await Promise.all(Array.from({ length: 64 }, open));
+    assert.ok(watches.every((response) => response.status === 200));
+    assert.equal((await open()).status, 503);
+    const closed = watchEvent(serverProc, signal);
+    await watches[0].body.cancel();
+    assert.equal((await closed).activeWatches, 63);
+    const replacement = await open();
+    assert.equal(replacement.status, 200);
+    const shutdown = watchEvent(serverProc, signal);
+    serverProc.kill("SIGTERM");
+    assert.equal((await shutdown).reason, "server_shutdown");
+    assert.match(await replacement.text(), /^: connected\n\n/);
+  });
 });
 
 test("mo-cbcx5p R2: blank DRAIN_GRACE_MS keeps default drain and stalled socket exits via SIGINT force-close", async () => {

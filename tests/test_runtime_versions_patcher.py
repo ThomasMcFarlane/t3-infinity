@@ -16,7 +16,7 @@ class RuntimeVersionsPatcherTest(unittest.TestCase):
         )
         out = PATCHER["transform_main_tooltip"](sample)
         self.assertIn("createRuntimeTooltipComponent(Z,Q.jsx)", out)
-        self.assertIn("(0,Q.jsx)(TrialRuntimeTooltipSummary,{threadId:n.id})", out)
+        self.assertIn("(0,Q.jsx)(TrialRuntimeTooltipSummary,{threadId:n.id,environmentId:n.environmentId})", out)
 
     def test_transform_chat_details(self):
         sample = (
@@ -26,7 +26,7 @@ class RuntimeVersionsPatcherTest(unittest.TestCase):
         )
         out = PATCHER["transform_chat_details"](sample)
         self.assertIn("createRuntimeDetailsComponent(Z,$.jsx,$.jsxs,_F)", out)
-        self.assertIn("(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:e.threadId})", out)
+        self.assertIn("(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:e.threadId,environmentId:e.environmentId})", out)
 
     def test_transform_main_tooltip_0_1_19(self):
         sample = (
@@ -35,7 +35,7 @@ class RuntimeVersionsPatcherTest(unittest.TestCase):
         )
         out = PATCHER["transform_main_tooltip"](sample)
         self.assertIn("createRuntimeTooltipComponent(Z,Q.jsx)", out)
-        self.assertIn("(0,Q.jsx)(TrialRuntimeTooltipSummary,{threadId:n.id})", out)
+        self.assertIn("(0,Q.jsx)(TrialRuntimeTooltipSummary,{threadId:n.id,environmentId:n.environmentId})", out)
 
     def test_transform_chat_details_0_1_19(self):
         sample = (
@@ -46,7 +46,18 @@ class RuntimeVersionsPatcherTest(unittest.TestCase):
         )
         out = PATCHER["transform_chat_details"](sample)
         self.assertIn("createRuntimeDetailsComponent(Z,$.jsx,$.jsxs,KP)", out)
-        self.assertIn("(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:t.threadId})", out)
+        self.assertIn("(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:t.threadId,environmentId:t.environmentId})", out)
+
+    def test_tooltip_memo_tracks_the_thread_when_the_title_is_unchanged(self):
+        sample = (
+            "function MG(e){return t[49]!==n.title?(I=(0,Q.jsxs)(w,{title:n.title,footer:T,"
+            "children:[E,D,O,k,A,j,M,N,P,F]}),t[49]=n.title,t[50]=I):I=t[50]}"
+            "function lY(e){return e.split(' ')}"
+        )
+        out = PATCHER["transform_main_tooltip"](sample)
+        self.assertIn("createRuntimeTooltipComponent(Z,Q.jsx);\nfunction MG(e)", out)
+        self.assertIn("t[49]!==n?", out)
+        self.assertIn("t[49]=n,", out)
 
     def test_transform_errors_on_missing_anchor(self):
         with self.assertRaises(ValueError):

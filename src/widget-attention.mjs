@@ -102,13 +102,17 @@ export function normaliseAttentionExpiresAt(rawExpiresAt) {
   return Math.round(ms);
 }
 
+export function attentionExpiry(entry) {
+  return normaliseAttentionExpiresAt(entry?.expiresAt ?? entry?.expires_at ?? entry?.expiry
+    ?? entry?.approval?.expires_at ?? entry?.approval?.expiry);
+}
+
 export function isAttentionEntryExpired(entry, nowMs = Date.now()) {
   if (!entry || typeof entry !== "object") return false;
   if (Array.isArray(entry.members) && entry.members.length > 0) {
     return entry.members.every((m) => m && m.expiresAt !== null && m.expiresAt <= nowMs);
   }
-  const raw = entry.expiresAt ?? entry.expires_at ?? entry.expiry ?? entry.approval?.expires_at ?? entry.approval?.expiry ?? null;
-  const expiresMs = normaliseAttentionExpiresAt(raw);
+  const expiresMs = attentionExpiry(entry);
   if (expiresMs === null) return false;
   return expiresMs <= nowMs;
 }
@@ -166,16 +170,6 @@ function deriveSourceThreadKeyFromItemMap(itemSourceThreadKeys, fallback = null)
   return normaliseSourceThreadKeyValue(fallback);
 }
 
-function hasDistinctSourceThreadKeys(members) {
-  if (!Array.isArray(members) || members.length < 2) return false;
-  const distinct = new Set();
-  for (const m of members) {
-    distinct.add(normaliseSourceThreadKeyValue(m?.sourceThreadKey));
-    if (distinct.size > 1) return true;
-  }
-  return false;
-}
-
 function normaliseAttentionMembers(rawMembers) {
   if (!Array.isArray(rawMembers) || rawMembers.length === 0) return null;
   const out = [];
@@ -198,6 +192,51 @@ function normaliseAttentionMembers(rawMembers) {
     }));
   }
   return out.length > 0 ? Object.freeze(out) : null;
+}
+
+// v1 persisted grouped items predate the `members` array. Recreate the
+// individual entries from their stable ID map so a targeted response can
+// remove one sibling at a time after hydration.
+function reconstructLegacyAttentionMembers(item, itemSourceThreadKeys, state, primary) {
+  if (Array.isArray(item?.members) && item.members.length > 0) return normaliseAttentionMembers(item.members);
+  if (!itemSourceThreadKeys || typeof itemSourceThreadKeys !== "object" || Array.isArray(itemSourceThreadKeys)) return null;
+  const itemIds = Object.keys(itemSourceThreadKeys);
+  if (itemIds.length < 2) return null;
+  const totalCount = normaliseAttentionCount(item.count, state);
+  const expiresAt = normaliseAttentionExpiresAt(item.expiresAt ?? item.expires_at ?? item.expiry);
+  // The map is sorted by ID. Only the saved primary owns the label and kind.
+  const primaryId = itemIds.includes(primary.itemId) ? primary.itemId : null;
+  const primaryKind = primary.itemKind ?? (primary.questionId ? "question" : null);
+  const countId = primaryId ?? itemIds[0];
+  const members = itemIds.map((itemId) => {
+    const isPrimary = itemId === primaryId;
+    let itemKind = primaryKind;
+    let memberState = state;
+    if (state === "both") {
+      // A mixed pair has one of each kind. Without primary metadata retain
+      // the legacy input-first fallback, but never transfer the saved label.
+      if (!primaryId || !primaryKind) {
+        itemKind = itemId === itemIds[0] ? "question" : "approval";
+      } else if (!isPrimary) {
+        itemKind = primaryKind === "approval" ? "question" : "approval";
+      }
+      memberState = itemKind === "approval" ? "needs_approval" : "needs_input";
+    }
+    const meta = itemKind === "approval"
+      ? { approvalId: itemId, questionId: itemId, itemId, itemKind }
+      : itemKind === "question"
+        ? { questionId: itemId, itemId, itemKind }
+        : { itemId };
+    return {
+      state: memberState,
+      expiresAt,
+      count: itemId === countId ? Math.max(1, totalCount - itemIds.length + 1) : 1,
+      ...(isPrimary && item.label ? { label: item.label } : {}),
+      ...meta,
+      sourceThreadKey: normaliseSourceThreadKeyValue(itemSourceThreadKeys[itemId]),
+    };
+  });
+  return normaliseAttentionMembers(members);
 }
 
 function membersEqual(a, b) {
@@ -245,15 +284,19 @@ function deriveEntryFromMembers(entry, nowMs) {
   const live = entry.members.filter((m) => m && (m.expiresAt === null || m.expiresAt > nowMs));
   if (live.length === 0) return null;
   if (live.length === entry.members.length) return entry;
+  return withLiveMembers(entry, live);
+}
+
+// Expiry and targeted responses must rebuild the same count, state, jump
+// destination and source mapping from the surviving requests.
+function withLiveMembers(entry, live) {
   const hasInput = live.some((m) => m.state === "needs_input");
   const hasApproval = live.some((m) => m.state === "needs_approval");
   const nextState = hasInput && hasApproval ? "both" : hasApproval ? "needs_approval" : "needs_input";
   const nextCount = live.reduce((sum, m) => sum + (m.count ?? 1), 0);
   const allExpire = live.every((m) => m.expiresAt !== null);
   const nextExpiresAt = allExpire ? Math.max(...live.map((m) => m.expiresAt)) : null;
-  const nextMembers = live.length > 1 && (live.some((m) => m.expiresAt !== null) || hasDistinctSourceThreadKeys(live))
-    ? Object.freeze(live)
-    : null;
+  const nextMembers = live.length > 1 ? Object.freeze(live) : null;
   const primary = live[0] ?? null;
   const nextItemKind = primary?.itemKind
     ?? (primary?.approvalId ? "approval" : primary?.questionId ? "question" : null);
@@ -505,7 +548,7 @@ function resolveTarget(rawTarget, { defaultChatKey = null, resolveThreadId = nul
   return null;
 }
 
-function normaliseAttentionItemId(value) {
+export function normaliseAttentionItemId(value) {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   if (
@@ -548,6 +591,15 @@ function extractAttentionItemMeta(rawItem) {
   };
 }
 
+// A terminal update can still carry the previous presentation state. Treat
+// it as a targeted clear in patch mode as well as in a complete snapshot.
+function attentionState(item) {
+  if (["answered", "resolved", "cancelled", "closed", "expired", "dismissed"].includes(item.status)) {
+    return "none";
+  }
+  return ALLOWED_ATTENTION_STATES.includes(item.state) ? item.state : null;
+}
+
 export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resolveThreadId = null } = {}) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   if (data.protocol !== WIDGET_PROTOCOL || data.type !== "t3:widget_attention") return null;
@@ -559,7 +611,7 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
     const items = [];
     for (const rawItem of data.items) {
       if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
-      const nextState = ALLOWED_ATTENTION_STATES.includes(rawItem.state) ? rawItem.state : null;
+      const nextState = attentionState(rawItem);
       if (!nextState) continue;
       const target = resolveTarget(rawItem, { defaultChatKey: null, resolveThreadId });
       if (!target) continue;
@@ -578,6 +630,7 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
         exactProject: hasExplicitNullProject,
         ...extractAttentionItemMeta(rawItem),
         state: nextState,
+        hasCount: rawItem.count != null,
         count: normaliseAttentionCount(rawItem.count, nextState),
         label: normaliseAttentionLabel(rawItem.label),
         expiresAt: normaliseAttentionExpiresAt(
@@ -589,7 +642,8 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
     return { kind: "batch", mode, items };
   }
 
-  if (!ALLOWED_ATTENTION_STATES.includes(data.state)) return null;
+  const state = attentionState(data);
+  if (!state) return null;
   const target = resolveTarget(data, { defaultChatKey, resolveThreadId });
   if (!target) return null;
   const hasExplicitNullProject =
@@ -608,8 +662,9 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
       ...(itemSourceThreadKeys ? { itemSourceThreadKeys } : {}),
       exactProject: hasExplicitNullProject,
       ...extractAttentionItemMeta(data),
-      state: data.state,
-      count: normaliseAttentionCount(data.count, data.state),
+      state,
+      hasCount: data.count != null,
+      count: normaliseAttentionCount(data.count, state),
       label: normaliseAttentionLabel(data.label),
       expiresAt: normaliseAttentionExpiresAt(
         data.expiresAt ?? data.expires_at ?? data.expiry ?? data.approval?.expires_at ?? data.approval?.expiry,
@@ -644,6 +699,33 @@ export function createWidgetAttentionStore({
 } = {}) {
   // sourceId -> Map<targetKey, FrozenEntry>
   const entriesBySource = new Map();
+  // A response may arrive before its open event. Keep its identity until
+  // a complete source snapshot acknowledges the removal.
+  const closedBySource = new Map();
+  const identity = (target, id) => JSON.stringify([entryTargetKey(target), id]);
+
+  function rememberClosed(sourceId, item) {
+    if (!item.itemId) return;
+    let closed = closedBySource.get(sourceId);
+    if (!closed) closedBySource.set(sourceId, closed = new Set());
+    closed.add(identity(item, item.itemId));
+  }
+
+  function filterClosed(sourceId, item, retained = null) {
+    const closed = closedBySource.get(sourceId);
+    if (!closed) return item;
+    const isClosed = member => {
+      if (!member.itemId) return false;
+      const key = identity(item, member.itemId);
+      if (!closed.has(key)) return false;
+      retained?.add(key);
+      return true;
+    };
+    if (!item.members) return isClosed(item) ? null : item;
+    const live = item.members.filter(m => !isClosed(m));
+    if (live.length === item.members.length) return item;
+    return live.length ? withLiveMembers(item, live) : null;
+  }
   const listeners = new Set();
   const routedListeners = new Set();
   let routedProjectsByChatKey = new Map();
@@ -795,7 +877,7 @@ export function createWidgetAttentionStore({
 
     for (const item of parsed.items) {
       if (!item || typeof item !== "object") continue;
-      if (!isActiveAttentionState(item.state)) continue;
+      if (!isActiveAttentionState(attentionState(item))) continue;
       const expiresAt = normaliseAttentionExpiresAt(item.expiresAt ?? item.expires_at ?? item.expiry);
       if (expiresAt !== null && expiresAt <= now()) continue;
       const sourceId = normaliseAttentionSourceId(item.sourceId);
@@ -817,6 +899,8 @@ export function createWidgetAttentionStore({
       const itemMeta = extractAttentionItemMeta(item);
       const storedState = normalizeStoredAttentionState(item.state);
       const resolvedSourceFallback = target.sourceThreadKey ?? persistedSourceThreadKey ?? null;
+      const storedMembers = normaliseAttentionMembers(item.members)
+        ?? reconstructLegacyAttentionMembers(item, persistedItemSourceThreadKeys, storedState, itemMeta);
       const rawEntry = Object.freeze({
         sourceId,
         chatKey: target.chatKey,
@@ -827,7 +911,7 @@ export function createWidgetAttentionStore({
         itemSourceThreadKeys: persistedItemSourceThreadKeys,
         project: target.project ?? null,
         expiresAt,
-        members: normaliseAttentionMembers(item.members),
+        members: storedMembers,
         questionId: itemMeta.questionId ?? null,
         approvalId: itemMeta.approvalId ?? null,
         itemId: itemMeta.itemId ?? null,
@@ -873,16 +957,9 @@ export function createWidgetAttentionStore({
   function removeMatchingTarget(sourceMap, target) {
     let removed = false;
     const tKey = entryTargetKey(target);
-    if (tKey && sourceMap.delete(tKey)) removed = true;
     const aliasIds = new Set();
     if (target.threadId) aliasIds.add(target.threadId);
     if (target.rawThreadId) aliasIds.add(target.rawThreadId);
-    const projSuffix = projectKeySuffix(target.project);
-    // Also clear any previously unresolved bare-threadId entry, alias entry, or resolved chatKey entry matching this target.
-    for (const id of aliasIds) {
-      const bareKey = `thread:${id}${projSuffix}`;
-      if (bareKey !== tKey && sourceMap.delete(bareKey)) removed = true;
-    }
     for (const [k, existing] of sourceMap.entries()) {
       const targetEnv = target.environmentId ?? null;
       const existingEnv = existing.environmentId ?? null;
@@ -898,9 +975,20 @@ export function createWidgetAttentionStore({
         existing.project && existing.project.toLowerCase() === target.project.toLowerCase() &&
         (existing.environmentId ?? null) === (target.environmentId ?? null);
       if (
+        k === tKey ||
         (matchesThread && matchesProjectForClear(target.project, existing.project, Boolean(target.exactProject))) ||
         matchesProjectOnly
       ) {
+        if (target.itemId) {
+          const members = existing.members ?? [existing];
+          const live = members.filter(member => member.itemId !== target.itemId);
+          if (live.length === members.length) continue;
+          if (live.length) {
+            sourceMap.set(k, withLiveMembers(existing, live));
+            removed = true;
+            continue;
+          }
+        }
         sourceMap.delete(k);
         removed = true;
       }
@@ -912,8 +1000,8 @@ export function createWidgetAttentionStore({
     const tKey = entryTargetKey(item);
     if (!tKey) return false;
 
-    const itemExpiresAt = normaliseAttentionExpiresAt(item.expiresAt ?? item.expires_at ?? item.expiry);
-    if (item.state === "none" || (itemExpiresAt !== null && itemExpiresAt <= now())) {
+    if (item.state === "none" || isAttentionEntryExpired(item, now())) {
+      rememberClosed(sourceId, item);
       const sourceMap = entriesBySource.get(sourceId);
       if (!sourceMap) return false;
       const removed = removeMatchingTarget(sourceMap, item);
@@ -921,6 +1009,9 @@ export function createWidgetAttentionStore({
       return removed;
     }
 
+    item = filterClosed(sourceId, item);
+    if (!item) return false;
+    const itemExpiresAt = item.expiresAt;
     let sourceMap = entriesBySource.get(sourceId);
     if (!sourceMap) {
       sourceMap = new Map();
@@ -987,7 +1078,16 @@ export function createWidgetAttentionStore({
       label: item.label,
       updatedAt: prev && entriesEqual(prev, { ...item, state: storedState, rawThreadId, sourceThreadKey, itemSourceThreadKeys, project, expiresAt: itemExpiresAt, members: itemMembers, questionId, approvalId, itemId, itemKind, sourceId }) ? prev.updatedAt : now(),
     });
-    const next = deriveEntryFromMembers(rawNext, now());
+    let next = deriveEntryFromMembers(rawNext, now());
+    // A counted patch describes the whole target. An individual event
+    // changes just its own member, including when it arrives out of order.
+    if (prev && next && !item.hasCount && !item.members && item.itemId && item.state !== "both") {
+      const siblings = (prev.members ?? [prev]).filter(m => m.itemId && m.itemId !== item.itemId);
+      if (siblings.length) {
+        const members = normaliseAttentionMembers([item, ...siblings]);
+        next = withLiveMembers(next, members);
+      }
+    }
     if (!next) {
       const removed = removeMatchingTarget(sourceMap, item);
       if (sourceMap.size === 0) entriesBySource.delete(sourceId);
@@ -1019,8 +1119,17 @@ export function createWidgetAttentionStore({
       // mode === "replace"
       const prevMap = entriesBySource.get(sourceId) ?? new Map();
       const nextMap = new Map();
+      const retained = new Set();
       for (const item of parsed.items) {
-        if (!isActiveAttentionState(item.state)) continue;
+        if (item.state === "none" && item.itemId) {
+          rememberClosed(sourceId, item);
+          retained.add(identity(item, item.itemId));
+        }
+      }
+      for (const raw of parsed.items) {
+        if (!isActiveAttentionState(raw.state)) continue;
+        const item = filterClosed(sourceId, raw, retained);
+        if (!item) continue;
         const itemExpiresAt = normaliseAttentionExpiresAt(item.expiresAt ?? item.expires_at ?? item.expiry);
         if (itemExpiresAt !== null && itemExpiresAt <= now()) continue;
         const tKey = entryTargetKey(item);
@@ -1055,7 +1164,6 @@ export function createWidgetAttentionStore({
           ]
           : itemMembers;
         const mergedMembers = Array.isArray(mergedMembersList) && mergedMembersList.length > 1
-          && (mergedMembersList.some((m) => m.expiresAt !== null) || hasDistinctSourceThreadKeys(mergedMembersList))
           ? Object.freeze(mergedMembersList)
           : null;
         const mergedExpiresAt = existingInBatch
@@ -1119,6 +1227,9 @@ export function createWidgetAttentionStore({
         nextMap.set(tKey, candidate);
       }
 
+      if (retained.size) closedBySource.set(sourceId, retained);
+      else closedBySource.delete(sourceId);
+
       if (prevMap.size !== nextMap.size) {
         changed = true;
       } else {
@@ -1153,6 +1264,7 @@ export function createWidgetAttentionStore({
       resolveThreadId: overrideResolver = null,
       fallbackSourceId = null,
       sourceIds = null,
+      openedItemId = null,
     } = {},
   ) {
     const parsed = parseWidgetAttentionMessage(data, {
@@ -1186,6 +1298,16 @@ export function createWidgetAttentionStore({
         continue;
       }
 
+      // Only an explicit live open event can undo a targeted response.
+      // Snapshot refreshes and sibling updates must still filter closed IDs.
+      const opened = normaliseAttentionItemId(openedItemId);
+      if (opened && (item.members ?? [item]).some(member => member.itemId === opened)) {
+        const key = identity(item, opened);
+        for (const [sid, closed] of closedBySource) {
+          if (allowedSources && !allowedSources.has(sid)) continue;
+          if (closed.delete(key) && !closed.size) closedBySource.delete(sid);
+        }
+      }
       // state === "needs_input": update any existing source tracking this target,
       // and ensure the fallback source records it if none currently track it.
       let matchedExisting = false;
@@ -1224,6 +1346,7 @@ export function createWidgetAttentionStore({
 
   function clearSource(rawSourceId) {
     const sourceId = normaliseAttentionSourceId(rawSourceId);
+    closedBySource.delete(sourceId);
     if (!sourceId || !entriesBySource.has(sourceId)) return false;
     entriesBySource.delete(sourceId);
     persist();

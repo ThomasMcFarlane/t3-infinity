@@ -5015,7 +5015,7 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
   const node = {
     visibleChildren: [
       {
-        key: "hq0:sub-pending-key",
+        key: "env-alpha:sub-pending-key",
         isSubagent: true,
         isPending: false,
         hasPendingDescendant: false,
@@ -5023,7 +5023,7 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
         children: [],
       },
       {
-        key: "hq0:sub-pending-count",
+        key: "env-alpha:sub-pending-count",
         isSubagent: true,
         isPending: false,
         hasPendingDescendant: false,
@@ -5031,7 +5031,7 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
         children: [],
       },
       {
-        key: "hq0:sub-pending-flag",
+        key: "env-alpha:sub-pending-flag",
         isSubagent: true,
         isPending: false,
         hasPendingDescendant: false,
@@ -5039,7 +5039,7 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
         children: [],
       },
       {
-        key: "hq0:sub-working",
+        key: "env-alpha:sub-working",
         isSubagent: true,
         isPending: false,
         hasPendingDescendant: false,
@@ -5047,7 +5047,7 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
         children: [],
       },
       {
-        key: "hq0:sub-idle",
+        key: "env-alpha:sub-idle",
         isSubagent: true,
         isPending: false,
         hasPendingDescendant: false,
@@ -5060,24 +5060,24 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
 
   const tree = renderOrchestratorTree(
     jsx,
-    "hq0:orch-1",
+    "env-alpha:orch-1",
     node,
     (child) => `row:${child.key}`,
-    { pendingKeys: new Set(["hq0:sub-pending-key"]) },
+    { pendingKeys: new Set(["env-alpha:sub-pending-key"]) },
   );
   const items = tree.props.children.props.children;
   assert.equal(items.length, 5);
 
   // Pending subthreads keep data-t3-pending semantics without rendering a left yellow dot.
-  for (const idx of [0, 1, 2]) {
+  for (const idx of [0]) {
     const el = items[idx];
     assert.equal(el.props["data-t3-pending"], "true");
     assert.match(el.props.className, /\bt3-pending-row\b/);
     assert.equal(el.props.children.props.children, `row:${node.visibleChildren[idx].key}`);
   }
 
-  // Non-pending subthreads (working / idle) are unaffected.
-  for (const idx of [3, 4]) {
+  // Cached counts and flags do not override the current pending keys.
+  for (const idx of [1, 2, 3, 4]) {
     const el = items[idx];
     assert.equal(el.props["data-t3-pending"], undefined);
     assert.doesNotMatch(el.props.className, /\bt3-pending-row\b/);
@@ -5088,8 +5088,8 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
   // 1. Collapsed parent (no visibleChildren) keeps its shield.
   assert.equal(
     shouldSuppressSubagentPending(
-      { key: "hq0:orch", children: [{ key: "hq0:c1", isPending: true }], visibleChildren: [] },
-      new Set(["hq0:c1"]),
+      { key: "env-alpha:orch", children: [{ key: "env-alpha:c1", isPending: true }], visibleChildren: [] },
+      new Set(["env-alpha:c1"]),
     ),
     false,
   );
@@ -5097,16 +5097,16 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
   assert.equal(
     shouldSuppressSubagentPending(
       {
-        key: "hq0:orch",
+        key: "env-alpha:orch",
         children: [
-          { key: "hq0:idle", isPending: false, hasPendingDescendant: false, thread: { title: "Idle" }, visibleChildren: [] },
-          { key: "hq0:hidden-pending", isPending: true, hasPendingDescendant: false, thread: { title: "Hidden pending" }, visibleChildren: [] },
+          { key: "env-alpha:idle", isPending: false, hasPendingDescendant: false, thread: { title: "Idle" }, visibleChildren: [] },
+          { key: "env-alpha:hidden-pending", isPending: true, hasPendingDescendant: false, thread: { title: "Hidden pending" }, visibleChildren: [] },
         ],
         visibleChildren: [
-          { key: "hq0:idle", isPending: false, hasPendingDescendant: false, thread: { title: "Idle" }, visibleChildren: [] },
+          { key: "env-alpha:idle", isPending: false, hasPendingDescendant: false, thread: { title: "Idle" }, visibleChildren: [] },
         ],
       },
-      new Set(["hq0:hidden-pending"]),
+      new Set(["env-alpha:hidden-pending"]),
     ),
     false,
   );
@@ -5114,34 +5114,34 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
   assert.equal(
     shouldSuppressSubagentPending(
       {
-        key: "hq0:orch",
+        key: "env-alpha:orch",
         visibleChildren: [
-          { key: "hq0:c-approvals", isPending: false, thread: { hasPendingApprovals: true }, visibleChildren: [] },
+          { key: "env-alpha:c-approvals", isPending: false, thread: { hasPendingApprovals: true }, visibleChildren: [] },
         ],
       },
-      new Set(),
+      new Set(["env-alpha:c-approvals"]),
     ),
     true,
   );
   // 4. Depth-2 nested tree: orch -> A (visible, expanded) -> B (visible, pending).
   //    Both orch and A suppress their inherited shield so only B displays the right-side shield.
-  const depth2B = { key: "hq0:b", isPending: true, hasPendingDescendant: false, thread: { hasPendingUserInput: true }, visibleChildren: [] };
-  const depth2A = { key: "hq0:a", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [depth2B], visibleChildren: [depth2B] };
-  const depth2Orch = { key: "hq0:orch", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [depth2A], visibleChildren: [depth2A] };
-  assert.equal(shouldSuppressSubagentPending(depth2B, new Set(["hq0:b"])), false);
-  assert.equal(shouldSuppressSubagentPending(depth2A, new Set(["hq0:b"])), true);
-  assert.equal(shouldSuppressSubagentPending(depth2Orch, new Set(["hq0:b"])), true);
+  const depth2B = { key: "env-alpha:b", isPending: true, hasPendingDescendant: false, thread: { hasPendingUserInput: true }, visibleChildren: [] };
+  const depth2A = { key: "env-alpha:a", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [depth2B], visibleChildren: [depth2B] };
+  const depth2Orch = { key: "env-alpha:orch", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [depth2A], visibleChildren: [depth2A] };
+  assert.equal(shouldSuppressSubagentPending(depth2B, new Set(["env-alpha:b"])), false);
+  assert.equal(shouldSuppressSubagentPending(depth2A, new Set(["env-alpha:b"])), true);
+  assert.equal(shouldSuppressSubagentPending(depth2Orch, new Set(["env-alpha:b"])), true);
 
-  // 5. Depth-2 with A collapsed: A keeps its shield, orch suppresses to avoid duplicate.
-  const collapsedA = { key: "hq0:a", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [depth2B], visibleChildren: [] };
-  const collapsedOrch = { key: "hq0:orch", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [collapsedA], visibleChildren: [collapsedA] };
-  assert.equal(shouldSuppressSubagentPending(collapsedA, new Set(["hq0:b"])), false);
-  assert.equal(shouldSuppressSubagentPending(collapsedOrch, new Set(["hq0:b"])), true);
+  // 5. A collapsed child with only a cached hint cannot suppress the live top-level indicator.
+  const collapsedA = { key: "env-alpha:a", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [depth2B], visibleChildren: [] };
+  const collapsedOrch = { key: "env-alpha:orch", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [collapsedA], visibleChildren: [collapsedA] };
+  assert.equal(shouldSuppressSubagentPending(collapsedA, new Set(["env-alpha:b"])), false);
+  assert.equal(shouldSuppressSubagentPending(collapsedOrch, new Set(["env-alpha:b"])), false);
 
   // Verify build-assets.py wires shouldSuppressSubagentPending for both parents and nested children,
   // omits sub-item project icon in slim mode, and displays right-side approval/input shield on sub-items.
   const buildAssetsSrc = readFileSync(new URL("../src/build-assets.py", import.meta.url), "utf8");
-  assert.match(buildAssetsSrc, /trialSuppressSubagentPending&&x\.pendingSubagentRequest/);
+  assert.match(buildAssetsSrc, /reconcileSidebarAttention\(b,a\)/);
   assert.match(buildAssetsSrc, /shouldSuppressSubagentPending\(child,trialAllPendingKeys\)/);
   assert.match(buildAssetsSrc, /f=o\|\|e\.trialRowIcon===null\?null:/);
   assert.match(buildAssetsSrc, /\(o\|\|Oe\|\|\(Ee&&\(Ee\.icon===`approval`\|\|Ee\.icon===`input`\|\|Ee\.icon===`action`\)\)\)&&Ee\?/);

@@ -9,6 +9,7 @@ import {
   challengeHeader, heartbeatMs, isBackendPath, keyHeader, keyType, maxAssetBytes,
   proof, proofHeader, watchPath,
 } from "./protocol.mjs";
+import { WatchHub } from "./watch-hub.mjs";
 import {
   RUNTIME_CONFIG_PATH,
   extractDefaultWidgetsFromPayload,
@@ -105,7 +106,7 @@ const contentTypes = new Map(Object.entries({
   ".zst": "application/zstd",
 }));
 const emptyDigest = sha256("");
-const watches = new Set();
+const watches = new WatchHub();
 const watchLimit = 64;
 const requests = new Map();
 const reloads = { ok: 0, error: 0, noop: 0, lastSuccess: 0 };
@@ -128,21 +129,12 @@ function openWatch(request, response, challenge) {
     writeError(response, 503);
     return;
   }
-  // A pipelined watch must not disable the preceding asset's idle timeout.
-  function configureSocket(socket) {
-    request.setTimeout(0);
-    response.setTimeout(0);
-    socket.setTimeout(0);
-    socket.setKeepAlive(true, heartbeatMs);
-  }
-  if (response.socket) configureSocket(response.socket);
-  else response.once("socket", configureSocket);
   response.writeHead(200, {
     [challengeHeader]: instance,
     [keyHeader]: publicKey,
     [proofHeader]: signature(challenge, instance),
-    "Cache-Control": "no-cache, no-transform",
-    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-store, no-transform",
+    "Content-Type": "text/event-stream",
     "X-Accel-Buffering": "no",
   });
   response.flushHeaders?.();
@@ -340,6 +332,7 @@ const metrics = createServer((request, response) => {
   response.end([
     "# TYPE t3_sidebar_requests_total counter",
     ...[...requests].map(([status, value]) => `t3_sidebar_requests_total{status="${status}"} ${value}`),
+    ...watches.disconnectMetrics(),
     "# TYPE t3_sidebar_watch_connections gauge",
     `t3_sidebar_watch_connections ${watches.size}`,
     "# TYPE t3_bundle_reload_total counter",
@@ -362,6 +355,7 @@ function beginGracefulShutdown() {
   stopPolling?.();
   // Release long-lived watches before draining asset requests. Desktop controls
   // whether a successful reconnect reloads the window.
+  clearInterval(heartbeat);
   for (const watch of watches) watch.close();
   const finishShutdown = () => {
     frontend.close();
