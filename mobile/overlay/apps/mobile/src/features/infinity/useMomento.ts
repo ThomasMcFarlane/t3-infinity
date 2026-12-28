@@ -68,9 +68,10 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
     }
     return inbox.watchFeed(async (signal) => {
       const data = await client.loadPinnedFeedData(context, signal);
-      // The client can publish healthy projects alongside cached fallback data.
+      if (signal.aborted) return;
+      // Publish healthy projects and cached fallbacks before scheduling a retry.
+      setFeed({ scope, data });
       if (data.unavailable) throw new Error("Some Momento tasks are unavailable.");
-      if (!signal.aborted) setFeed({ scope, data });
     });
   }, [focused, threadId, environmentId, workspacePath, scope]);
   return { ...snapshot, feed, focused, refresh: inbox.retry, resolve: inbox.resolve };
