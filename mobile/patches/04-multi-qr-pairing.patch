@@ -51,7 +51,7 @@
  }));
  vi.mock("expo-haptics", () => ({
    notificationAsync: harness.haptics,
-@@ -168,3 +192,196 @@ it("splits a pasted pairing link and preserves the code during address edits", (
+@@ -168,3 +192,240 @@ it("splits a pasted pairing link and preserves the code during address edits", (
      act(() => root.unmount());
    }
  });
@@ -201,6 +201,50 @@
 +  },
 +);
 +
++it.each(["manual", "scanner"])("submits once when %s confirmation comes first", async (first) => {
++  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
++  vi.stubGlobal("__DEV__", false);
++  const container = document.createElement("div");
++  const root = createRoot(container);
++  const button = (label: string) =>
++    container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
++  const data = "https://node-a.invalid/pair#token=sample";
++  const pending = Promise.withResolvers<{ ok: boolean; error: string | null }>();
++  harness.connectPress.mockReset().mockReturnValue(pending.promise);
++  try {
++    act(() => root.render(<ConnectionsNewRouteScreen route={{ params: undefined }} />));
++    const address = container.querySelector<HTMLInputElement>('input[aria-label="Address"]')!;
++    act(() => {
++      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
++        address,
++        data,
++      );
++      address.dispatchEvent(new Event("input", { bubbles: true }));
++      harness.scan({ data });
++    });
++    const manual = button("submit");
++    const scanner = button("Pair node-a.invalid");
++    expect(manual.disabled).toBe(false);
++    expect(scanner.disabled).toBe(false);
++    // Both events reach the form before React commits the disabled buttons.
++    await act(async () => {
++      const buttons = first === "manual" ? [manual, scanner] : [scanner, manual];
++      for (const target of buttons) target.click();
++    });
++    expect(harness.connectPress).toHaveBeenCalledTimes(1);
++    expect(harness.connectPress.mock.calls[0]?.[2]).toBe(
++      first === "scanner" ? "scanner" : undefined,
++    );
++
++    await act(async () => pending.resolve({ ok: false, error: "offline" }));
++    await act(async () => (first === "manual" ? button("Pair node-a.invalid") : manual).click());
++    expect(harness.connectPress).toHaveBeenCalledTimes(2);
++  } finally {
++    await act(async () => pending.resolve({ ok: false, error: "offline" }));
++    act(() => root.unmount());
++  }
++});
++
 +// Exercise the actual registry and Effect command reporter without starting the mobile services.
 +vi.mock("./useConnectionController", () => ({ useConnectionController: vi.fn() }));
 +vi.mock("./useRetryEnvironment", () => ({ useRetryEnvironment: vi.fn() }));
@@ -277,13 +321,14 @@
    const gt = useGT();
    const { connectionPairingUrl, onChangeConnectionPairingUrl, onConnectPress } =
      useRemoteConnections();
-@@ -114,24 +115,38 @@ function PairingForm({
+@@ -114,24 +115,39 @@ function PairingForm({
    const pairingConnectionError = submitError ?? autoConnect.error;
    const [cameraPermission, requestCameraPermission] = useCameraPermissions();
    const screenFocused = useIsFocused();
 +  const [batch] = useState(() => createPairingBatch(sealPairingUrl));
 +  const [items, setItems] = useState<readonly PairingItem[]>([]);
 +  const pairing = items.some((item) => item.status === "pairing");
++  const submissionInFlight = useRef(false);
    const mountedRef = useRef(true);
    // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records unmount so a pairing that settles after this form is gone does not update or navigate
    useEffect(() => {
@@ -322,7 +367,7 @@
 
    const clearError = () => {
      setSubmitError(null);
-@@ -155,9 +170,12 @@ function PairingForm({
+@@ -155,9 +171,12 @@ function PairingForm({
    };
 
    const handleScanPress = async () => {
@@ -336,7 +381,7 @@
        return;
      }
      if (permission.canAskAgain) return;
-@@ -171,35 +189,32 @@ function PairingForm({
+@@ -171,36 +190,34 @@ function PairingForm({
      );
    };
 
@@ -385,18 +430,30 @@
      }
    };
 
-+  const handleBatchPair = () => {
-+    pauseScanner();
-+    void batch.pair((url) => onConnectPress(url, routeFor, "scanner"), setItems, items);
-+  };
+-  const handleSubmit = async () => {
++  const submit = async (source: "manual" | "scanner") => {
++    if (source === "scanner") {
++      pauseScanner();
++      await batch.pair((url) => onConnectPress(url, routeFor, "scanner"), setItems, items);
++      return;
++    }
 +
-   const handleSubmit = async () => {
      const pairingUrl = buildPairingUrl(hostInput, codeInput);
      setOwnAttempt(true);
-@@ -217,13 +232,7 @@ function PairingForm({
+     setSubmitError(null);
+@@ -208,7 +225,6 @@ function PairingForm({
+     onChangeConnectionPairingUrl(pairingUrl);
+     const outcome = await onConnectPress(pairingUrl, routeFor);
+     if (!mountedRef.current) return;
+-    setIsSubmitting(false);
+     setSubmitError(outcome.error);
+     if (!navigation.isFocused()) return;
+     void Haptics.notificationAsync(
+@@ -216,15 +232,17 @@ function PairingForm({
+         ? Haptics.NotificationFeedbackType.Success
          : Haptics.NotificationFeedbackType.Error,
      );
-     if (outcome.ok) {
+-    if (outcome.ok) {
 -      // Replacing with Home would nest it inside any sheet below; return to the opener.
 -      if (!navigation.canGoBack()) {
 -        navigation.dispatch(StackActions.replace("Home"));
@@ -404,18 +461,38 @@
 -        // Added from the Settings list, the new environment shows on Environments.
 -        leaveSettingsPage(navigation, workspaceHasColumns(), "SettingsEnvironments");
 -      }
-+      finishPairing();
-     }
+-    }
++    if (outcome.ok) finishPairing();
++  };
++
++  const handleSubmit = (source: "manual" | "scanner" = "manual") => {
++    // Both buttons can fire before React commits the disabled state.
++    if (!mountedRef.current || submissionInFlight.current) return;
++    submissionInFlight.current = true;
++    void submit(source).finally(() => {
++      submissionInFlight.current = false;
++      if (source === "manual" && mountedRef.current) setIsSubmitting(false);
++    });
    };
 
-@@ -282,6 +291,19 @@ function PairingForm({
+   const signIn = showSignIn ? (
+@@ -255,7 +273,7 @@ function PairingForm({
+           tintColor: headerIconColor,
+           disabled: connectDisabled,
+           onPress: () => {
+-            void handleSubmit();
++            handleSubmit();
+           },
+         },
+       ]}
+@@ -282,6 +300,19 @@ function PairingForm({
              onScanPress={() => void handleScanPress()}
            />
 
 +          <PairingBatchPanel
 +            items={items}
 +            disabled={connecting}
-+            onPair={handleBatchPair}
++            onPair={() => handleSubmit("scanner")}
 +            onDone={finishPairing}
 +            onRemove={(item) => {
 +              // Stop the camera so a code still in view cannot undo a removal.
@@ -428,7 +505,16 @@
            <View collapsable={false} className="gap-2">
              <Text className="px-4 text-sm font-t3-medium text-foreground-muted">
                {gt`Or enter the address and code`}
-@@ -347,7 +369,9 @@ function PairingScanCard(props: {
+@@ -308,7 +339,7 @@ function PairingForm({
+                 value={codeInput}
+                 onChangeText={handleCodeChange}
+                 onSubmitEditing={() => {
+-                  if (!connectDisabled) void handleSubmit();
++                  if (!connectDisabled) handleSubmit();
+                 }}
+               />
+             </View>
+@@ -347,7 +378,9 @@ function PairingScanCard(props: {
  }) {
    const gt = useGT();
    const light = useAppearancePreferences().themeAppearance === "light";
