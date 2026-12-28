@@ -25,24 +25,22 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           filter: blob:none
-          fetch-depth: 0
           persist-credentials: false
       - id: select
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          TIP: ${{ github.event.pull_request.head.sha || github.event.after }}
         run: |
-          set -eu
-          mobile=true
-          react=false
-          if [[ "$GITHUB_REF_TYPE" != tag && -n "$BASE" ]] && git cat-file -e "$BASE^{commit}"; then
-            git diff --name-only "$BASE...HEAD" > "$RUNNER_TEMP/paths"
-            if ! grep -Eq '^(.github/workflows/android-apk.yml|mobile/|src/(momento-api-client|momento-bridge|t3-composer-bridge)\.mjs)' "$RUNNER_TEMP/paths"; then
-              mobile=false
+          # Fetch ancestry only for the two PR endpoints. Pushes need just the two trees.
+          if [[ "$GITHUB_REF_TYPE" != tag && -n "$BASE" && -n "$TIP" && ! "$BASE" =~ ^0+$ ]]; then
+            depth=--depth=1
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then depth=--unshallow; fi
+            if ! git fetch --no-tags --filter=blob:none "$depth" origin "$BASE" "$TIP"; then
+              echo "::warning::History unavailable, building conservatively"
+              BASE=
             fi
-            if grep -Eq '^mobile/.*(\.[jt]sx|\.patch)$' "$RUNNER_TEMP/paths"; then react=true; fi
           fi
-          echo "mobile=$mobile" >> "$GITHUB_OUTPUT"
-          echo "react=$react" >> "$GITHUB_OUTPUT"
+          bash mobile/scripts/select-apk.sh >> "$GITHUB_OUTPUT"
 
   apk:
     needs: changes
