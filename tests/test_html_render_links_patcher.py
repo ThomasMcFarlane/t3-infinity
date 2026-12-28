@@ -85,7 +85,10 @@ class HtmlRenderLinksPatcherTests(unittest.TestCase):
             patched.append((name, transforms, prefix))
 
         self.patch_fn(patch, add_module)
-        self.assertEqual(added, [("html-render-thread-links.mjs", "html-render-thread-links.mjs")])
+        self.assertEqual(added, [
+            ("html-render-thread-links.mjs", "html-render-thread-links.mjs"),
+            ("theme-store.mjs", "theme-store.mjs"),
+        ])
         self.assertEqual(len(patched), 1)
         self.assertEqual(patched[0][0], "pageScrollController")
         self.assertIn("HtmlRenderThreadLinkIframe", patched[0][2])
