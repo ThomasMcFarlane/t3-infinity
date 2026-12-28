@@ -19073,7 +19073,7 @@ test("mo-xhe8u7 R12: bare subject.thread_id with hq0 lineage/thread_id rejects c
     id: "q-r12-lineage-same-local",
     title: "Approve lineage bare thread",
     asked_by: "agent-resource-broker",
-    lineage: ["hq0:parent-lineage-r12"],
+    lineage: ["hq0:thr-same-local"],
     approval: {
       action: "resource.raise",
       title: "Approve lineage bare thread",
@@ -19153,4 +19153,203 @@ test("mo-xhe8u7 R12: bare subject.thread_id with hq0 lineage/thread_id rejects c
   assert.equal(meta2.thread?.target?.environmentId, "hq0");
   assert.equal(meta2.thread?.target?.threadId, "thr-chatkey-only");
   assert.equal(meta2.project?.projectName, "Local App");
+});
+
+test("mo-xhe8u7 R13: explicit env beats conflicting scoped subject/host_context, mismatched link IDs agree, lineage order is invariant, and all non-link scope fields extract", () => {
+  const threadTitles = {
+    "hq0:worker-7": "Review memory on hq0",
+    "hq1:worker-7": "Plan deployment on hq1",
+    "hq1:worker-8": "Other thread on hq1",
+    "hq1:thr-r11-subj": "HQ1 Conflicting Subject Title",
+    "hq0:thr-local": "HQ0 Local Thread",
+  };
+  const threadProjectMeta = new Map([
+    ["hq0:worker-7", { projectKey: "team/billing", projectName: "Billing" }],
+    ["hq1:worker-7", { projectKey: "team/release", projectName: "Releases" }],
+  ]);
+  const ctx = {
+    chatKey: "hq0:current",
+    environmentId: "hq0",
+    scope: "inbox",
+    threadId: "current",
+    threadTitles,
+    threadProjectMeta,
+  };
+
+  // 1a. Explicit environment_id: "hq0" rejects conflicting scoped subject.thread_id: "hq1:thr-r11-subj" in Thread row & navigation
+  const conflictingSubject = {
+    id: "moq-r13-explicit-env",
+    environment_id: "hq0",
+    title: "Approve conflicting subject",
+    asked_by: "agent-resource-broker",
+    approval: {
+      action: "resource.raise",
+      title: "Approve conflicting subject",
+      subject: { thread_id: "hq1:thr-r11-subj" },
+    },
+  };
+  const metaConflict = resolveApprovalMetadata(conflictingSubject, ctx);
+  assert.equal(metaConflict.thread, null, "conflicting hq1 subject.thread_id must be rejected when environment_id is hq0");
+
+  // 1b. Explicit environment_id: "hq0" with conflicting host_context.chat_key: "hq1:thr-r11-subj" and bare subject.thread_id: "thr-local"
+  const conflictingHostCtx = {
+    id: "moq-r13-host-conflict",
+    environment_id: "hq0",
+    host_context: { chat_key: "hq1:thr-r11-subj" },
+    title: "Approve host conflict",
+    asked_by: "agent-resource-broker",
+    approval: {
+      action: "resource.raise",
+      title: "Approve host conflict",
+      subject: { thread_id: "thr-local" },
+    },
+  };
+  const openedHost = [];
+  const hostA = makeStatefulReact();
+  const renderHostA = () => {
+    hostA.reset();
+    const t = NativeBottomPill({
+      React: hostA.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        async listIssues() { return []; },
+        async listQuestions() { return [conflictingHostCtx]; },
+        async answerQuestion() { return { ok: true }; },
+        async dismissQuestion() { return { ok: true }; },
+      },
+      openThread: (target) => openedHost.push(target),
+      context: ctx,
+      initialIssues: [],
+      initialQuestions: [conflictingHostCtx],
+      disableLiveUpdates: true,
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    hostA.flush();
+    return t;
+  };
+  const detailHostA = openApprovalRow(renderHostA(), renderHostA, "momento:moq-r13-host-conflict");
+  const cardHostA = findOne(detailHostA, (n) => n.props?.["data-t3-momento-approval-id"] === "moq-r13-host-conflict");
+  assert.ok(cardHostA);
+  assert.doesNotMatch(collectText(cardHostA), /HQ1 Conflicting Subject Title/);
+  for (const btn of findNodes(cardHostA, (n) => n.props?.["data-t3-approval-thread-link"] === "true" || n.props?.["data-t3-pill-thread-jump"] === "true")) {
+    btn.props.onClick?.({ preventDefault() {}, stopPropagation() {} });
+  }
+  assert.ok(openedHost.length >= 1);
+  for (const t of openedHost) {
+    assert.equal(t.environmentId, "hq0");
+    assert.equal(t.threadId, "thr-local");
+  }
+  hostA.cleanup();
+
+  // 2. Conflicting thread IDs (thread_id: "worker-7", thread_link: "/threads/v2/hq1/worker-8") navigate identically
+  const mismatchedLinkQ = {
+    id: "moq-r13-mismatch",
+    title: "Review resources",
+    asked_by: "agent-resource-broker",
+    approval: {
+      action: "resource.raise",
+      title: "Review resources",
+      subject: {
+        thread_id: "worker-7",
+        thread_link: "/threads/v2/hq1/worker-8",
+      },
+    },
+  };
+  const openedMismatch = [];
+  const hostB = makeStatefulReact();
+  const renderHostB = () => {
+    hostB.reset();
+    const t = NativeBottomPill({
+      React: hostB.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        async listIssues() { return []; },
+        async listQuestions() { return [mismatchedLinkQ]; },
+        async answerQuestion() { return { ok: true }; },
+        async dismissQuestion() { return { ok: true }; },
+      },
+      openThread: (target) => openedMismatch.push(target),
+      context: ctx,
+      initialIssues: [],
+      initialQuestions: [mismatchedLinkQ],
+      disableLiveUpdates: true,
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    hostB.flush();
+    return t;
+  };
+  const detailHostB = openApprovalRow(renderHostB(), renderHostB, "momento:moq-r13-mismatch");
+  for (const btn of findNodes(detailHostB, (n) => n.props?.["data-t3-approval-thread-link"] === "true" || n.props?.["aria-label"] === "Open thread in T3")) {
+    btn.props.onClick?.({ preventDefault() {}, stopPropagation() {} });
+  }
+  assert.ok(openedMismatch.length >= 2, "expected both header and Thread row nav clicks");
+  assert.equal(openedMismatch[0].chatKey, openedMismatch[1].chatKey, "header and Thread row must open identical chatKey");
+  assert.equal(openedMismatch[0].threadId, openedMismatch[1].threadId, "header and Thread row must open identical threadId");
+  assert.equal(openedMismatch[0].environmentId, "hq1");
+  hostB.cleanup();
+
+  // 3. Lineage order invariance: [{"thread_id":"hq0:parent"},{"thread_id":"hq1:worker-7"}] and reverse select same env (hq1)
+  const makeLineageQ = (entries) => ({
+    id: "moq-r13-lineage-order",
+    title: "Review resources",
+    asked_by: "agent-resource-broker",
+    lineage_entries: entries,
+    approval: {
+      action: "resource.raise",
+      title: "Review resources",
+      subject: {
+        thread_id: "worker-7",
+        thread_link: "/threads/v2/hq1/worker-7",
+      },
+    },
+  });
+  const metaOrder1 = resolveApprovalMetadata(makeLineageQ([{ thread_id: "hq0:parent" }, { thread_id: "hq1:worker-7" }]), ctx);
+  const metaOrder2 = resolveApprovalMetadata(makeLineageQ([{ thread_id: "hq1:worker-7" }, { thread_id: "hq0:parent" }]), ctx);
+  assert.equal(metaOrder1.thread?.target?.environmentId, metaOrder2.thread?.target?.environmentId);
+  assert.equal(metaOrder1.project?.projectName, metaOrder2.project?.projectName);
+  assert.equal(metaOrder1.thread?.target?.environmentId, "hq1");
+  assert.equal(metaOrder1.project?.projectName, "Releases");
+
+  // 4. All 4 additional non-link scope fields extract hq0 and reject conflicting hq1 link
+  const scopeVariants = [
+    {
+      name: "approval.thread",
+      q: {
+        id: "moq-r13-s1",
+        approval: { action: "resource.raise", thread: "hq0:worker-7", subject: { thread_id: "worker-7", thread_link: "/threads/v2/hq1/worker-7" } },
+      },
+    },
+    {
+      name: "host_context.lineage",
+      q: {
+        id: "moq-r13-s2",
+        host_context: { lineage: ["hq0:worker-7"] },
+        approval: { action: "resource.raise", subject: { thread_id: "worker-7", thread_link: "/threads/v2/hq1/worker-7" } },
+      },
+    },
+    {
+      name: "approval.target.lineage_entries",
+      q: {
+        id: "moq-r13-s3",
+        approval: { action: "resource.raise", target: { lineage_entries: [{ thread_id: "hq0:worker-7" }] }, subject: { thread_id: "worker-7", thread_link: "/threads/v2/hq1/worker-7" } },
+      },
+    },
+    {
+      name: "approval.subject.lineage_entries[].id",
+      q: {
+        id: "moq-r13-s4",
+        approval: { action: "resource.raise", subject: { thread_id: "worker-7", thread_link: "/threads/v2/hq1/worker-7", lineage_entries: [{ id: "hq0:worker-7" }] } },
+      },
+    },
+  ];
+  for (const v of scopeVariants) {
+    const m = resolveApprovalMetadata(v.q, ctx);
+    assert.equal(m.thread?.target?.environmentId, "hq0", `${v.name}: must resolve hq0`);
+    assert.equal(m.project?.projectName, "Billing", `${v.name}: must resolve Billing`);
+    assert.equal(m.thread?.href, null, `${v.name}: must drop conflicting hq1 link`);
+  }
 });
