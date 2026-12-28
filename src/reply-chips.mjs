@@ -22,6 +22,9 @@ const MAX_UNWRAP_LABEL_LENGTH = 512;
 const REPLY_ID_ONLY_RE = /^\s*\[\[reply:\s*id=([^\s"\]]+)\s*\]\]\s*$/;
 const REPLY_QUOTE_ONLY_RE = /^\s*\[\[reply:\s*"((?:\\.|[^"\\])+)"\s*\]\]\s*$/;
 const REPLY_ID_AND_QUOTE_RE = /^\s*\[\[reply:\s*id=([^\s"\]]+)\s+"((?:\\.|[^"\\])+)"\s*\]\]\s*$/;
+const LEADING_REPLY_ID_ONLY_RE = /^\s*\[\[reply:\s*id=([^\s"\]]+)\s*\]\](?:[ \t]*:[ \t]*|[ \t]+|$)(.*)$/;
+const LEADING_REPLY_QUOTE_ONLY_RE = /^\s*\[\[reply:\s*"((?:\\.|[^"\\])+)"\s*\]\](?:[ \t]*:[ \t]*|[ \t]+|$)(.*)$/;
+const LEADING_REPLY_ID_AND_QUOTE_RE = /^\s*\[\[reply:\s*id=([^\s"\]]+)\s+"((?:\\.|[^"\\])+)"\s*\]\](?:[ \t]*:[ \t]*|[ \t]+|$)(.*)$/;
 const INCOMPLETE_REPLY_RE = /^\s*\[\[reply:/;
 const WIDGET_DIRECTIVE_START_RE = /^\[\[(pin-widget|unpin-widget|register-attention-feed|unregister-attention-feed):/;
 const WIDGET_ATTR_RE = /\s*([A-Za-z_][\w-]*)\s*=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^\s"'\]=]+))/y;
@@ -799,12 +802,51 @@ function trimBlockMarkdown(lines) {
 }
 
 /**
- * Split assistant markdown on line-level `[[reply:...]]` markers into ordered
- * `{ reply, markdown }` blocks.
+ * Parse a leading `[[reply:...]]` marker at the start of a line, allowing
+ * optional body text on the same line after whitespace or `:`.
+ * Returns `{ marker: { id, quote }, rest }` or `null`.
+ */
+export function parseLeadingReplyMarker(line) {
+  if (typeof line !== "string") return null;
+
+  let match = LEADING_REPLY_ID_AND_QUOTE_RE.exec(line);
+  if (match) {
+    const quote = unescapeQuote(match[2]).trim();
+    return {
+      marker: { id: match[1], quote: quote.length > 0 ? quote : null },
+      rest: match[3] ?? "",
+    };
+  }
+
+  match = LEADING_REPLY_ID_ONLY_RE.exec(line);
+  if (match) {
+    return {
+      marker: { id: match[1], quote: null },
+      rest: match[2] ?? "",
+    };
+  }
+
+  match = LEADING_REPLY_QUOTE_ONLY_RE.exec(line);
+  if (match) {
+    const quote = unescapeQuote(match[1]).trim();
+    if (quote.length === 0) return null;
+    return {
+      marker: { id: null, quote },
+      rest: match[2] ?? "",
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Split assistant markdown on standalone or leading inline `[[reply:...]]`
+ * markers into ordered `{ reply, markdown }` blocks.
  *
- * Markers inside fenced code blocks (``` or ~~~) are ignored. When
- * `isStreaming` is true, an incomplete trailing `[[reply:` line outside a code
- * fence is suppressed so raw partial syntax does not flash in the UI.
+ * Markers inside fenced code blocks (``` or ~~~) and inline backtick spans are
+ * ignored. When `isStreaming` is true, an incomplete trailing `[[reply:` line
+ * outside a code fence is suppressed so raw partial syntax does not flash in
+ * the UI.
  */
 export function parseReplyBlocks(text, { isStreaming = false } = {}) {
   if (typeof text !== "string") {
@@ -841,8 +883,8 @@ export function parseReplyBlocks(text, { isStreaming = false } = {}) {
       continue;
     }
 
-    const marker = parseReplyMarkerLine(line);
-    if (marker) {
+    const leading = parseLeadingReplyMarker(line);
+    if (leading) {
       hasMarker = true;
       if (currentReply !== null || currentLines.some((item) => item.trim().length > 0)) {
         blocks.push({
@@ -850,8 +892,8 @@ export function parseReplyBlocks(text, { isStreaming = false } = {}) {
           markdown: trimBlockMarkdown(currentLines),
         });
       }
-      currentReply = marker;
-      currentLines = [];
+      currentReply = leading.marker;
+      currentLines = leading.rest.trim().length > 0 ? [leading.rest] : [];
       continue;
     }
 

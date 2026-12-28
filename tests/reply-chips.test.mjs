@@ -8,6 +8,7 @@ import {
   collectTimelineWidgetDirectives,
   extractWidgetDirectives,
   findQuoteRangeInElement,
+  parseLeadingReplyMarker,
   parseReplyBlocks,
   parseReplyMarkerLine,
   pulseReplyHighlight,
@@ -44,6 +45,130 @@ test("parseReplyMarkerLine parses id, quote, and id+quote forms", () => {
   assert.equal(parseReplyMarkerLine('[[reply:""]]'), null);
   assert.equal(parseReplyMarkerLine("inline [[reply:id=msg-42]] text"), null);
   assert.equal(parseReplyMarkerLine("[[reply:id=msg-42"), null);
+});
+
+test("parseLeadingReplyMarker parses standalone and inline leading markers with space or colon separators", () => {
+  assert.deepEqual(parseLeadingReplyMarker("[[reply:id=msg-42]]"), {
+    marker: { id: "msg-42", quote: null },
+    rest: "",
+  });
+  assert.deepEqual(parseLeadingReplyMarker("[[reply:id=msg-42]] Body text"), {
+    marker: { id: "msg-42", quote: null },
+    rest: "Body text",
+  });
+  assert.deepEqual(parseLeadingReplyMarker('[[reply:"deploy status"]] All green.'), {
+    marker: { id: null, quote: "deploy status" },
+    rest: "All green.",
+  });
+  assert.deepEqual(parseLeadingReplyMarker('  [[reply:"deploy status"]]: All green.'), {
+    marker: { id: null, quote: "deploy status" },
+    rest: "All green.",
+  });
+  assert.deepEqual(
+    parseLeadingReplyMarker('[[reply:id=msg-42 "quoted \\"text\\""]] Following reply.'),
+    {
+      marker: { id: "msg-42", quote: 'quoted "text"' },
+      rest: "Following reply.",
+    },
+  );
+  assert.equal(parseLeadingReplyMarker('`[[reply:"deploy status"]]` inline code'), null);
+  assert.equal(parseLeadingReplyMarker('inline [[reply:"deploy status"]] text'), null);
+  assert.equal(parseLeadingReplyMarker('[[reply:""]] Body'), null);
+  assert.equal(parseLeadingReplyMarker("[[reply:id=msg-42"), null);
+});
+
+test("parseReplyBlocks splits inline leading markers including consecutive Inbox-style paragraphs", () => {
+  const inline = [
+    '[[reply:"Back in k3s - need my artifacts login shit restored ASAP"]] Steered both pods back onto the cluster.',
+    "",
+    '[[reply:"And T3"]] Included T3 auth in the same check.',
+    "Extra detail line.",
+  ].join("\n");
+
+  assert.deepEqual(parseReplyBlocks(inline), [
+    {
+      reply: { id: null, quote: "Back in k3s - need my artifacts login shit restored ASAP" },
+      markdown: "Steered both pods back onto the cluster.",
+    },
+    {
+      reply: { id: null, quote: "And T3" },
+      markdown: "Included T3 auth in the same check.\nExtra detail line.",
+    },
+  ]);
+
+  const mixed = [
+    "Intro text.",
+    '[[reply:id=u-1]] Status is green.',
+    '[[reply:id=u-2 "staging deploy logs"]]: Logs look clean.',
+    '[[reply:"defer cleanup"]]',
+    "Yes, logged as deferred.",
+  ].join("\n");
+
+  assert.deepEqual(parseReplyBlocks(mixed), [
+    { reply: null, markdown: "Intro text." },
+    { reply: { id: "u-1", quote: null }, markdown: "Status is green." },
+    { reply: { id: "u-2", quote: "staging deploy logs" }, markdown: "Logs look clean." },
+    { reply: { id: null, quote: "defer cleanup" }, markdown: "Yes, logged as deferred." },
+  ]);
+});
+
+test("parseReplyBlocks ignores inline markers inside fenced code blocks and backtick spans", () => {
+  const md = [
+    "```markdown",
+    '[[reply:"inside fence"]] Should not parse.',
+    "```",
+    "~~~text",
+    '[[reply:id=u-1]] Also inside fence.',
+    "~~~",
+    '`[[reply:"inline code"]]` should stay literal.',
+    '[[reply:"real quote"]] Real body.',
+  ].join("\n");
+
+  const blocks = parseReplyBlocks(md);
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0].reply, null);
+  assert.match(blocks[0].markdown, /\[\[reply:"inside fence"\]\] Should not parse\./);
+  assert.match(blocks[0].markdown, /\[\[reply:id=u-1\]\] Also inside fence\./);
+  assert.match(blocks[0].markdown, /`\[\[reply:"inline code"\]\]` should stay literal\./);
+  assert.deepEqual(blocks[1], {
+    reply: { id: null, quote: "real quote" },
+    markdown: "Real body.",
+  });
+});
+
+test("AssistantReplyBlocks renders inline leading reply markers identically to standalone markers", () => {
+  const timeline = makeTimeline();
+  const inlineTree = AssistantReplyBlocks({
+    text: [
+      '[[reply:id=u-3]] Deferred.',
+      '[[reply:id=u-2 "staging deploy logs"]]: Logs look clean.',
+    ].join("\n"),
+    messageId: "a-2",
+    timelineEntries: timeline,
+    listRef: null,
+    renderMarkdown: (md) => ({ type: "ChatMarkdown", props: { text: md } }),
+  });
+
+  const standaloneTree = AssistantReplyBlocks({
+    text: [
+      "[[reply:id=u-3]]",
+      "Deferred.",
+      '[[reply:id=u-2 "staging deploy logs"]]',
+      "Logs look clean.",
+    ].join("\n"),
+    messageId: "a-2",
+    timelineEntries: timeline,
+    listRef: null,
+    renderMarkdown: (md) => ({ type: "ChatMarkdown", props: { text: md } }),
+  });
+
+  const stripHandlers = (node) =>
+    JSON.parse(
+      JSON.stringify(node, (key, value) => (key === "onClick" && typeof value === "function" ? "[Function]" : value)),
+    );
+  assert.deepEqual(stripHandlers(inlineTree), stripHandlers(standaloneTree));
+  assert.equal(typeof inlineTree.props.children[0].props.children[0].props.onClick, "function");
+  assert.equal(typeof inlineTree.props.children[1].props.children[0].props.onClick, "function");
 });
 
 test("parseReplyBlocks splits single and multi-block assistant responses and strips marker lines", () => {
