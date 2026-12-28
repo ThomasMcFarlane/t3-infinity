@@ -9,6 +9,7 @@ import { ThreadRouteScreen } from "../threads/ThreadRouteScreen";
 import { InspectorContentScope } from "../threads/thread-inspector-preview";
 import { ThreadPreviewRoute } from "../threads/thread-preview-route";
 import { MobileSplitWorkspace } from "./MobileSplitWorkspace";
+import { WorkspaceThreadSelectionContext } from "./workspace-thread-selection";
 
 type Props = ComponentProps<typeof ThreadRouteScreen>;
 
@@ -57,20 +58,22 @@ function LiveWorkspace({
             prompt: undefined,
           })
         }
-        renderThread={(thread, embedded) =>
+        renderThread={(thread, embedded, openThread) =>
           embedded ? (
-            <InspectorContentScope>
-              <ThreadPreviewRoute {...thread}>
-                {(route) => (
-                  <ThreadRouteScreen
-                    route={route}
-                    inspectorPresentation={{
-                      onMaximize: () => navigation.navigate("ThreadInspectorFullscreen", thread),
-                    }}
-                  />
-                )}
-              </ThreadPreviewRoute>
-            </InspectorContentScope>
+            <WorkspaceThreadSelectionContext value={openThread}>
+              <InspectorContentScope>
+                <ThreadPreviewRoute {...thread}>
+                  {(route) => (
+                    <ThreadRouteScreen
+                      route={route}
+                      inspectorPresentation={{
+                        onMaximize: () => navigation.navigate("ThreadInspectorFullscreen", thread),
+                      }}
+                    />
+                  )}
+                </ThreadPreviewRoute>
+              </InspectorContentScope>
+            </WorkspaceThreadSelectionContext>
           ) : (
             <ThreadRouteScreen {...screen} />
           )

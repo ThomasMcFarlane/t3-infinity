@@ -13,7 +13,6 @@ import {
   resize,
   same,
   threads,
-  visibleTree,
   type Divider,
   type Drop,
   type Edge,
@@ -29,7 +28,11 @@ type Props = {
   choices: readonly Choice[];
   colors: Colors;
   onSelect: (thread: Thread) => void;
-  renderThread: (thread: Thread, embedded: boolean) => ReactNode;
+  renderThread: (
+    thread: Thread,
+    embedded: boolean,
+    openThread: (target: Thread) => void,
+  ) => ReactNode;
 };
 const actions = {
   left: "Open in Left",
@@ -216,7 +219,7 @@ function Picker({
                     { borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.border },
                   ]}
                 >
-                  <Text style={[styles.title, { color: colors.primary }]}>{actions[edge]}</Text>
+                  <Text style={[styles.title, { color: colors.text }]}>{actions[edge]}</Text>
                 </Pressable>
               ))
             : available.map((thread) => (
@@ -273,9 +276,8 @@ export function MobileSplitWorkspace({
     setDragging(null);
   }
 
-  const visible = visibleTree(tree, active, expanded);
-  if (!expanded) return renderThread(active, false);
-  const { panes, dividers } = layoutTree(visible, { left: 0, top: 0, ...size });
+  // Keep the same keyed preview routes mounted across folds, including inactive drafts.
+  const { panes, dividers } = layoutTree(tree, { left: 0, top: 0, ...size });
   const titles = new Map(choices.map((t) => [keyOf(t), t.title]));
   const multi = panes.length > 1;
   const cancel = () => setDragging(null);
@@ -318,66 +320,74 @@ export function MobileSplitWorkspace({
     >
       {panes.map(({ thread, box }) => {
         const selected = same(thread, active);
+        const visiblePane = expanded || selected;
         const edge =
           dragging?.drop && same(dragging.drop.target, thread) ? dragging.drop.edge : null;
         const title = titles.get(keyOf(thread)) ?? "Thread";
         return (
           <View
             key={keyOf(thread)}
-            style={[styles.absolute, box, { backgroundColor: colors.background }]}
+            accessibilityElementsHidden={!visiblePane}
+            importantForAccessibility={visiblePane ? "auto" : "no-hide-descendants"}
+            pointerEvents={visiblePane ? "auto" : "none"}
+            style={[
+              styles.absolute,
+              expanded ? box : StyleSheet.absoluteFill,
+              !visiblePane && styles.hiddenPane,
+              { backgroundColor: colors.background },
+            ]}
           >
-            <View
-              style={[
-                styles.row,
-                {
-                  backgroundColor: colors.card,
-                  borderBottomWidth: 2,
-                  borderColor: selected ? colors.primary : colors.border,
-                },
-              ]}
-            >
-              {multi && <Handle thread={thread} color={colors.text} drag={drag} cancel={cancel} />}
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ selected }}
-                accessibilityLabel={`Select ${title}`}
-                onPress={() => {
-                  if (!selected) onSelect(thread);
-                }}
-                style={[styles.flex, styles.row]}
+            {expanded && (
+              <View
+                style={[
+                  styles.row,
+                  {
+                    backgroundColor: colors.card,
+                    borderBottomWidth: 2,
+                    borderColor: selected ? colors.primary : colors.border,
+                  },
+                ]}
               >
-                <Text
-                  numberOfLines={1}
-                  style={[styles.title, { color: selected ? colors.primary : colors.text }]}
-                >
-                  {title}
-                </Text>
-              </Pressable>
-              <Control
-                label="Split thread"
-                text="◫"
-                color={colors.primary}
-                press={() => setPicker(thread)}
-              />
-              {multi && (
-                <Control
-                  label="Close pane"
-                  text="×"
-                  color={colors.text}
-                  press={() => {
-                    const next = close(tree, thread);
-                    commit(next, selected ? threads(next)[0]! : active);
+                {multi && (
+                  <Handle thread={thread} color={colors.text} drag={drag} cancel={cancel} />
+                )}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ selected }}
+                  accessibilityLabel={`Select ${title}`}
+                  onPress={() => {
+                    if (!selected) onSelect(thread);
                   }}
+                  style={[styles.flex, styles.row]}
+                >
+                  <Text numberOfLines={1} style={[styles.title, { color: colors.text }]}>
+                    {title}
+                  </Text>
+                </Pressable>
+                <Control
+                  label="Split thread"
+                  text="◫"
+                  color={colors.primary}
+                  press={() => setPicker(thread)}
                 />
-              )}
-            </View>
-            <View
-              style={styles.flex}
-              onTouchStart={() => {
-                if (!selected) onSelect(thread);
-              }}
-            >
-              {renderThread(thread, multi)}
+                {multi && (
+                  <Control
+                    label="Close pane"
+                    text="×"
+                    color={colors.text}
+                    press={() => {
+                      const next = close(tree, thread);
+                      commit(next, selected ? threads(next)[0]! : active);
+                    }}
+                  />
+                )}
+              </View>
+            )}
+            <View style={styles.flex} onTouchStart={() => !selected && onSelect(thread)}>
+              {renderThread(thread, multi, (target) => {
+                // Accessibility actions can fire without a preceding touch to focus this pane.
+                commit(navigate(tree, thread, target), target);
+              })}
             </View>
             {edge && (
               <View
@@ -396,7 +406,7 @@ export function MobileSplitWorkspace({
                   ]}
                 />
                 <Text
-                  style={[styles.preview, { backgroundColor: colors.card, color: colors.primary }]}
+                  style={[styles.preview, { backgroundColor: colors.card, color: colors.text }]}
                 >
                   {actions[edge]}
                 </Text>
@@ -405,14 +415,17 @@ export function MobileSplitWorkspace({
           </View>
         );
       })}
-      {dividers.map((line) => (
-        <Separator
-          key={line.path.join("/")}
-          line={line}
-          color={colors.primary}
-          onResize={(ratio) => setState((s) => ({ ...s, tree: resize(s.tree, line.path, ratio) }))}
-        />
-      ))}
+      {expanded &&
+        dividers.map((line) => (
+          <Separator
+            key={line.path.join("/")}
+            line={line}
+            color={colors.primary}
+            onResize={(ratio) =>
+              setState((s) => ({ ...s, tree: resize(s.tree, line.path, ratio) }))
+            }
+          />
+        ))}
       {picker && (
         <Picker
           choices={choices}
@@ -432,6 +445,7 @@ export function MobileSplitWorkspace({
 const styles = StyleSheet.create({
   flex: { flex: 1, minWidth: 0, minHeight: 0, overflow: "hidden" },
   absolute: { position: "absolute", overflow: "hidden" },
+  hiddenPane: { display: "none" },
   row: { flexDirection: "row", alignItems: "center", minHeight: grip, minWidth: 0 },
   title: { flex: 1, minWidth: 0, fontSize: 15, fontWeight: "600", paddingHorizontal: 8 },
   centre: { alignItems: "center", justifyContent: "center" },
