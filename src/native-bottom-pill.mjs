@@ -7314,11 +7314,8 @@ export function NativeBottomPill({
       if (oldestKey === undefined) break;
       map.delete(oldestKey);
     }
-    // Status updates originate in this pane. Keep transcript-card reconciliation
-    // local so a split view does not rescan every mounted transcript on each
-    // approval or question resolution.
-    notifyTranscriptCardsLiveStateChanged(chatKey);
-  }, [chatKey]);
+    notifyTranscriptCardsLiveStateChanged();
+  }, []);
 
   const recordSettledQuestion = useCallback((questionId) => {
     if (!questionId) return;

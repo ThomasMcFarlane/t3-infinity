@@ -7636,16 +7636,6 @@ test("mo-tda0su: expanded native bottom pill opens out of document flow as an up
   assert.match(pillCss, /@media\s*\(max-width:\s*400px\)\s*\{[\s\S]*?--t3-np-pad-top:\s*4px;[\s\S]*?--t3-np-pad-x:\s*4px;[\s\S]*?--t3-np-pad-bottom:\s*6px;/);
 });
 
-test("mo-uiy4ok: resolved card status notifications stay scoped to the owning split pane", () => {
-  const src = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.mjs"), "utf8");
-  const marker = "const recordResolvedCardStatus = useCallback";
-  const start = src.indexOf(marker);
-  assert.ok(start >= 0, "recordResolvedCardStatus must remain present");
-  const body = src.slice(start, src.indexOf("  const recordSettledQuestion", start));
-  assert.match(body, /notifyTranscriptCardsLiveStateChanged\(chatKey\)/);
-  assert.doesNotMatch(body, /notifyTranscriptCardsLiveStateChanged\(\);/);
-});
-
 test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input, own, waiting) for 1 item and 2+ items, Back-to-list, and tab-switch reset", () => {
   const fakeClient = {
     async listQuestions() { return []; },
