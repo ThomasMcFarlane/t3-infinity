@@ -13512,38 +13512,22 @@ export function NativeBottomPill({
     );
   }
 
-  const tabsWithPausedControl = pausedControl && !isDegradedOnly
-    ? (() => {
-      const questionTabIndex = tabItems.findIndex((item) => item?.props?.["data-t3-pill-tab"] === "input");
-      if (questionTabIndex < 0) return [...tabItems, pausedControl];
-      return [
-        ...tabItems.slice(0, questionTabIndex + 1),
-        pausedControl,
-        ...tabItems.slice(questionTabIndex + 1),
-      ];
-    })()
-    : tabItems;
-  const barChildren = isDegradedOnly
-    ? [
-      ...(pausedControl ? [pausedControl] : []),
-      voiceDockNode,
-    ]
-    : [
-      ...tabsWithPausedControl,
-      // Inline compact native voice dock: ALWAYS directly right of Approvals and left of collapse chevron.
-      voiceDockNode,
-      ...(tabItems.length ? [jsx("button", {
-        type: "button",
-        className: "ast-chev",
-        "data-close": effectiveExpanded ? "1" : undefined,
-        "data-t3-pill-toggle": "true",
-        "aria-expanded": effectiveExpanded ? "true" : "false",
-        "aria-label": effectiveExpanded ? "Collapse" : "Expand",
-        title: effectiveExpanded ? "Collapse" : "Expand",
-        onClick: handleToggleExpanded,
-        children: renderDownChevIcon(jsx, "chev"),
-      }, "pill-chevron")] : []),
-    ];
+  const barChildren = [
+    ...tabItems,
+    ...(pausedControl ? [pausedControl] : []),
+    voiceDockNode,
+    ...(tabItems.length ? [jsx("button", {
+      type: "button",
+      className: "ast-chev",
+      "data-close": effectiveExpanded ? "1" : undefined,
+      "data-t3-pill-toggle": "true",
+      "aria-expanded": effectiveExpanded ? "true" : "false",
+      "aria-label": effectiveExpanded ? "Collapse" : "Expand",
+      title: effectiveExpanded ? "Collapse" : "Expand",
+      onClick: handleToggleExpanded,
+      children: renderDownChevIcon(jsx, "chev"),
+    }, "pill-chevron")] : []),
+  ];
 
   return jsx("div", {
     className: `t3-native-bottom-pill${effectiveExpanded ? " is-expanded" : " is-collapsed"}`,
