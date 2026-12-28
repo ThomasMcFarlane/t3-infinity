@@ -62,6 +62,13 @@ async function capture(browser, mode) {
         document.querySelectorAll("[data-t3-split-chat] iframe").length>=2 &&
         (!stream||document.body.innerText.includes("Processing 3."));
     },mode.includes("stream"));
+    const probe = {
+      "layer": ".messages-timeline-scroll { will-change: transform; }",
+      "message": ".messages-timeline-scroll .chat-markdown[data-streaming] { will-change: transform; }",
+      "fade": ".messages-timeline-scroll.topbar-scroll-fade { mask-image: none !important; }",
+      "follow": ".messages-timeline-scroll { overflow: clip !important; }",
+    }[mode.split("-")[2]];
+    if (probe) await page.addStyleTag({content:probe});
     await wait(2500);
     const state = await page.evaluate(()=>{
       function describe(node) {
@@ -122,7 +129,7 @@ try {
     server.stdout.on("data",data=>{if(String(data).includes("web frontend listening"))resolve()});
   });
   browser=await chromium.launch({channel:"chrome",headless:true});
-  for(const mode of ["idle","working","stream","two-streams"]) {
+  for(const mode of ["two-streams","two-streams-layer","two-streams-message","two-streams-fade","two-streams-follow"]) {
     try { await capture(browser,mode) } catch(e){console.error(e);process.exitCode=1}
   }
 } finally {
