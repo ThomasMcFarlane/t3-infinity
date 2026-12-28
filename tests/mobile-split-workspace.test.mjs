@@ -14,9 +14,9 @@ import {
   visibleTree,
 } from "../mobile/overlay/apps/mobile/src/features/infinity/splitTree.ts";
 
-const a = { environmentId: "hq0", threadId: "sub:1" };
-const b = { environmentId: "hq1", threadId: "sub:1" };
-const c = { environmentId: "hq1:sub", threadId: "1" };
+const a = { environmentId: "node-alpha", threadId: "sub:1" };
+const b = { environmentId: "node-beta", threadId: "sub:1" };
+const c = { environmentId: "node-beta:sub", threadId: "1" };
 const box = { left: 10, top: 20, width: 1000, height: 800 };
 const pair = place(a, b, a, "right");
 const tree = place(pair, c, b, "bottom");
