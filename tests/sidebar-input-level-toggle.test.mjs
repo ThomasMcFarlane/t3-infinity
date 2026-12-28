@@ -29,6 +29,7 @@ function installMemoryLocalStorage() {
 const storage = installMemoryLocalStorage();
 
 const {
+  sectionIds,
   sectionInputLevelKey,
   DEFAULT_INPUT_DISPLAY_LEVEL,
   INPUT_DISPLAY_LEVELS,
@@ -42,7 +43,7 @@ const {
   reloadSidebarState,
   partitionSidebarThreads,
   shouldSuppressSubagentPending,
-  sectionMenuItems,
+  customGroupCreatorRow,
   sectionDragWrap,
   getSidebarState,
 } = await import("../src/sidebar-sections.js");
@@ -384,31 +385,74 @@ test("partitionSidebarThreads: settled child with open question rolls up to top-
   assert.deepEqual(subGrp.visibleChildren.map((c) => c.key), ["hq0:child-s"]);
 });
 
-test("section options menu and sectionDragWrap expose accessible input-level toggle", () => {
+function checkSectionOptions(searchActive, t) {
   storage.clear();
   reloadSidebarState();
   const jsx = makeJsx();
+  const body = {};
+  const previousDocument = globalThis.document;
+  t.after(() => { globalThis.document = previousDocument; });
+  let footerLookups = 0;
+  globalThis.document = {
+    body,
+    querySelector(selector) {
+      if (selector.includes("sidebar-footer")) footerLookups++;
+      return null;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const React = {
+    useState: (value) => [value, () => {}],
+    useRef: (current) => ({ current }),
+    useEffect(effect) {
+      const cleanup = effect();
+      if (cleanup) cleanup();
+    },
+  };
+  const createPortal = (content, target) => ({ content, target });
+  const host = customGroupCreatorRow(jsx, React, createPortal, { showFooter: !searchActive });
+  const render = () => host.type(host.props).props.children;
+  assert.equal(render(), null);
+  assert.equal(footerLookups, searchActive ? 0 : 1);
 
-  for (const sectionId of ["pending", "everything", "working", "snoozed", "settled", "custom:orchestrators"]) {
-    const items = sectionMenuItems(jsx, sectionId);
-    const toggleItem = findNodes(items, (n) => n.props?.["data-t3-menu-action"] === "input-display-level")[0];
-    assert.ok(toggleItem, `${sectionId} options menu must include input-display-level toggle`);
-    assert.equal(toggleItem.props.role, "menuitemcheckbox");
-    assert.equal(toggleItem.props["aria-checked"], false);
-    assert.equal(toggleItem.props["data-t3-input-level"], "subthreads");
-
-    toggleItem.props.onClick({ stopPropagation() {} });
-    assert.equal(getSectionInputLevel(sectionId), "top-level");
-
-    const updatedItems = sectionMenuItems(jsx, sectionId);
-    const updatedItem = findNodes(updatedItems, (n) => n.props?.["data-t3-menu-action"] === "input-display-level")[0];
-    assert.equal(updatedItem.props["aria-checked"], true);
-    assert.equal(updatedItem.props["data-t3-input-level"], "top-level");
-
-    const wrapped = sectionDragWrap(jsx, sectionId, jsx("div", {}, "child"));
-    assert.equal(wrapped.props["data-t3-section-input-level"], "top-level");
+  for (const sectionId of [...sectionIds, "custom:orchestrators", customSectionId(createCustomGroup("Triage").id)]) {
+    for (const [current, next] of [["subthreads", "top-level"], ["top-level", "subthreads"]]) {
+      const header = sectionDragWrap(jsx, sectionId, "header");
+      assert.equal(header.props["data-t3-section-input-level"], current);
+      const buttons = findNodes(header, (node) => node.type === "button");
+      assert.equal(buttons.length, 2);
+      for (const button of buttons) {
+        assert.doesNotMatch(button.props.className, /\bt3-section-input-level-btn\b/);
+        assert.equal(button.props["data-t3-section-input-level-btn"], undefined);
+      }
+      const menu = buttons.find((button) => button.props["data-t3-section-menu"] === sectionId);
+      menu.props.onClick({ stopPropagation() {} });
+      const { openMenu } = getSidebarState();
+      assert.equal(openMenu.kind, "options");
+      assert.equal(openMenu.id, sectionId);
+      const portal = render();
+      assert.equal(portal.target, body);
+      assert.equal(portal.content.props["data-t3-section-menu-popover"], sectionId);
+      assert.equal(portal.content.props["data-t3-section-menu-kind"], "options");
+      const toggles = findNodes(portal.content, (node) => node.props?.["data-t3-menu-action"] === "input-display-level");
+      assert.equal(toggles.length, 1);
+      const [toggle] = toggles;
+      assert.equal(toggle.props.role, "menuitemcheckbox");
+      assert.equal(toggle.props["aria-checked"], current === "top-level");
+      assert.equal(toggle.props["data-t3-input-level"], current);
+      toggle.props.onClick({ stopPropagation() {} });
+      assert.equal(getSidebarState().openMenu, null);
+      assert.equal(render(), null);
+      assert.equal(JSON.parse(storage.getItem(sectionInputLevelKey))[sectionId], next);
+      reloadSidebarState();
+      assert.equal(getSectionInputLevel(sectionId), next);
+    }
   }
-});
+}
+
+test("Section options toggles the persisted input level both ways without a filter", (t) => checkSectionOptions(false, t));
+test("Section options toggles the persisted input level both ways during search without mounting New group", (t) => checkSectionOptions(true, t));
 
 test("build-assets.py and patch-pending.py wire sectionInputLevels for both 0.1.17 and 0.1.19", () => {
   const buildAssets = readFileSync(new URL("../src/build-assets.py", import.meta.url), "utf8");
@@ -524,10 +568,8 @@ test("deleteCustomGroup cleans sectionInputLevels and toggleSectionInputLevel fl
   assert.equal(getSectionInputLevel("working"), "top-level");
 });
 
-test("chat-splits.css touch media rule keeps all 3 section action buttons visible in top-level mode (R1 F2)", () => {
+test("section actions stay available on touch screens regardless of input level", () => {
   const css = readFileSync(new URL("../src/chat-splits.css", import.meta.url), "utf8");
-  assert.match(
-    css,
-    /@media\s*\(hover:\s*none\)[\s\S]*\.t3-section-drag\[data-t3-section-input-level="top-level"\]\s*\.t3-section-actions\s*\{[\s\S]*width:\s*70px/,
-  );
+  assert.doesNotMatch(css, /data-t3-section-input-level|\.t3-section-input-level-/);
+  assert.match(css, /@media\s*\(hover:\s*none\)[\s\S]*?\.t3-section-actions\s*\{[^}]*pointer-events:\s*auto/);
 });
