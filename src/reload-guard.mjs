@@ -58,6 +58,36 @@ const STICKY_DISMISS_REASONS = new Set([
 ]);
 const MAX_FAILED_CHUNK_KEYS = 20;
 
+// Vite catches failed imports before TanStack sees them. An exhausted import
+// must not start a second retry cycle when the preload prompt is dismissed.
+// Only the inner import can bypass the browser's cached rejection. Keep its
+// loader with the error Vite dispatches, never the outer router factory.
+const exhaustedImports = new WeakMap();
+let retrySequence = 0;
+const nextRetrySuffix = () => `?t3-retry=${++retrySequence}`;
+
+export async function retryTransientImport(importer, {
+  isChunkError,
+  retryOnRecovery = false,
+  delaysMs = [250, 500, 1000],
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+} = {}) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      // Browsers cache rejected module loads by URL for the page lifetime.
+      // The first request must still share the original modulepreload URL.
+      return await importer(attempt === 0 ? "" : nextRetrySuffix());
+    } catch (error) {
+      if (!isChunkError(error) || exhaustedImports.has(error)) throw error;
+      if (attempt >= delaysMs.length) {
+        if (error instanceof Error) exhaustedImports.set(error, retryOnRecovery ? importer : null);
+        throw error;
+      }
+      await sleep(delaysMs[attempt]);
+    }
+  }
+}
+
 export function isDesktopApp(win = globalThis.window ?? null) {
   if (!win) return false;
   return Boolean(win.desktopBridge) || win.location?.protocol === "t3code:";
@@ -820,7 +850,6 @@ export function createReloadGuard({
   isDesktop = undefined,
   bypassBeforeUnloadWindowMs = DEFAULT_BYPASS_BEFORE_UNLOAD_MS,
   executeReloadBypassMs = DEFAULT_EXECUTE_RELOAD_BYPASS_MS,
-  doubleUnloadWindowMs = DEFAULT_DOUBLE_UNLOAD_WINDOW_MS,
 } = {}) {
   const hasCustomSetTimeout = typeof setTimeoutImpl === "function";
   const resolvedSetTimeout = hasCustomSetTimeout
@@ -847,9 +876,8 @@ export function createReloadGuard({
   let dismissListeners = new Set();
   let pendingDeferredErrors = new Set();
   const rollbackClearedErrors = new WeakSet();
-  let versionCheckInFlight = false;
+  let versionCheckInFlight = null;
   let lastVersionCheckAt = -Infinity;
-  let lastDesktopBlockedUnloadAt = -Infinity;
   let idleTimer = null;
   let pollTimer = null;
   let versionTimer = null;
@@ -921,7 +949,6 @@ export function createReloadGuard({
   }
 
   function grantBeforeUnloadBypass(durationMs = bypassBeforeUnloadWindowMs) {
-    lastDesktopBlockedUnloadAt = -Infinity;
     bypassBeforeUnloadUntil = now() + durationMs;
     clearBypassTimer();
     if (typeof resolvedSetTimeout === "function") {
@@ -1359,10 +1386,21 @@ export function createReloadGuard({
       rejected.catch(() => {});
       return rejected;
     }
-    const deferred = new Promise((_resolve, reject) => {
+    const deferred = new Promise((resolve, reject) => {
+      const importer = exhaustedImports.get(error);
+      let inFlight;
       const entry = {
         error,
         reason,
+        retry: importer && (() => {
+          // Overlapping online/visibility checks share one fresh module load.
+          inFlight ??= Promise.resolve().then(() => importer(nextRetrySuffix())).then(module => {
+            if (!pendingDeferredErrors.delete(entry)) return;
+            unsubscribe();
+            resolve(module);
+          }).finally(() => { inFlight = null; });
+          return inFlight;
+        }),
         settle(detail = null) {
           if (!pendingDeferredErrors.delete(entry)) return;
           unsubscribe();
@@ -1502,7 +1540,10 @@ export function createReloadGuard({
     const currentNow = now();
     if (!force && versionCheckInFlight) return { changed: false };
     if (!force && currentNow - lastVersionCheckAt < 5_000) return { changed: false };
-    versionCheckInFlight = true;
+    // A recovery check can overtake an offline request. Only the most recent
+    // response can change the prompt, including after uninstall.
+    const request = Symbol();
+    versionCheckInFlight = request;
     lastVersionCheckAt = currentNow;
     let timeoutId = null;
     let signal;
@@ -1523,17 +1564,36 @@ export function createReloadGuard({
       const response = await fetchImpl(versionUrl, signal ? { cache: "no-store", signal } : { cache: "no-store" });
       if (!response?.ok) return { changed: false };
       const payload = await response.json();
+      if (versionCheckInFlight !== request) return { changed: false };
       const version = typeof payload?.version === "string" ? payload.version.trim() : "";
       if (!version) return { changed: false };
       if (baselineVersion === null) {
         baselineVersion = version;
         dismissedPendingDesktopVersion = false;
-        return { changed: false, version };
+        if (pendingReload?.reason !== "vite:preloadError") return { changed: false, version };
       }
       if (version === baselineVersion) {
         dismissedPendingDesktopVersion = false;
         let cleared = false;
-        if (pendingReload && (pendingReload.version !== null || pendingReload.reason === "desktop-reload-blocked")) {
+        const vitePrompt =
+          pendingReload?.reason === "vite:preloadError" &&
+          pendingReload.version === null &&
+          !pendingReload.dismissed;
+        if (pendingReload && (pendingReload.version !== null || pendingReload.reason === "desktop-reload-blocked" || vitePrompt)) {
+          // A healthy version endpoint does not prove the chunk is available.
+          // Retry once per recovery signal and keep the same banner on failure.
+          const retries = [...pendingDeferredErrors].filter(entry => entry.retry);
+          if (vitePrompt && retries.length === 0) {
+            return { changed: false, version };
+          }
+          if (retries.length) {
+            const prompt = pendingReload;
+            const results = await Promise.allSettled(retries.map(entry => entry.retry()));
+            if (versionCheckInFlight !== request || pendingReload !== prompt || prompt.dismissed ||
+                results.some(result => result.status === "rejected")) {
+              return { changed: false, version };
+            }
+          }
           const clearedReason = pendingReload.reason ?? null;
           const clearedVersion = pendingReload.version ?? null;
           clearIdleTimer();
@@ -1568,7 +1628,7 @@ export function createReloadGuard({
       if (timeoutId !== null && typeof clearTimeoutImpl === "function") {
         clearTimeoutImpl(timeoutId);
       }
-      versionCheckInFlight = false;
+      if (versionCheckInFlight === request) versionCheckInFlight = null;
     }
   }
 
@@ -1606,25 +1666,9 @@ export function createReloadGuard({
     // or the composer has unsent text/recent typing. On T3 Desktop (Electron),
     // always guard unload unless explicitly bypassed so pod-roll
     // reloadIgnoringCache() calls surface the manual "New version available"
-    // popup instead of silently wiping the renderer. A second idle unload
-    // within doubleUnloadWindowMs is allowed through ONLY when no update
-    // banner is currently active/pending, so clicking Close / menu Reload /
-    // Restore Default Frontend twice on the same version is never trapped,
-    // while repeated programmatic reloads cannot bypass an active update popup.
+    // popup instead of silently wiping the renderer. Repeated programmatic
+    // reloads stay blocked until the user explicitly chooses Reload.
     if (!blockReason && !desktop) return;
-    const hasActiveBanner = Boolean(pendingReload && !pendingReload.dismissed);
-    if (desktop && !blockReason) {
-      const currentNow = now();
-      if (
-        !hasActiveBanner &&
-        currentNow >= lastDesktopBlockedUnloadAt &&
-        currentNow - lastDesktopBlockedUnloadAt <= doubleUnloadWindowMs
-      ) {
-        lastDesktopBlockedUnloadAt = -Infinity;
-        return;
-      }
-      lastDesktopBlockedUnloadAt = currentNow;
-    }
     event?.preventDefault?.();
     if (event && typeof event === "object") {
       event.returnValue = "";
@@ -1638,9 +1682,16 @@ export function createReloadGuard({
           autoReload: false,
         });
       }
-      void checkForNewVersion();
+      checkAfterRecovery();
     }
     return "";
+  }
+
+  function checkAfterRecovery() {
+    const promptVisible = Boolean(pendingReload && !pendingReload.dismissed);
+    if (promptVisible || enableVersionCheck) {
+      void checkForNewVersion({ force: promptVisible });
+    }
   }
 
   function install() {
@@ -1661,9 +1712,7 @@ export function createReloadGuard({
         noteUserActivity(event);
       };
       const onVisibilityChange = () => {
-        if (enableVersionCheck && documentImpl.visibilityState === "visible") {
-          void checkForNewVersion();
-        }
+        if (documentImpl.visibilityState === "visible") checkAfterRecovery();
       };
       documentImpl.addEventListener("input", onInput, true);
       documentImpl.addEventListener("keydown", onKeyDown, true);
@@ -1677,9 +1726,11 @@ export function createReloadGuard({
     if (windowImpl?.addEventListener) {
       windowImpl.addEventListener("keydown", onBypassShortcutKeyDown, true);
       windowImpl.addEventListener("beforeunload", handleBeforeUnload);
+      windowImpl.addEventListener("online", checkAfterRecovery);
       cleanups.push(() => {
         windowImpl.removeEventListener?.("keydown", onBypassShortcutKeyDown, true);
         windowImpl.removeEventListener?.("beforeunload", handleBeforeUnload);
+        windowImpl.removeEventListener?.("online", checkAfterRecovery);
       });
     }
     if (enableVersionCheck) {
@@ -1692,8 +1743,8 @@ export function createReloadGuard({
     clearIdleTimer();
     stopPolling();
     stopVersionPolling();
+    versionCheckInFlight = null;
     revokeBeforeUnloadBypass();
-    lastDesktopBlockedUnloadAt = -Infinity;
     dismissedPendingDesktopVersion = false;
     dismissListeners.clear();
     pendingDeferredErrors.clear();

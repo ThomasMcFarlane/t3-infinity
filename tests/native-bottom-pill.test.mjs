@@ -18,6 +18,8 @@ import {
   collectAuthorizedMediaUrls,
   computeTaskDurationMs,
   createMomentoApiClient,
+  DEFAULT_POLL_INTERVAL_MS,
+  GET_RETRY_BASE_MS,
   filterIssuesByScope,
   filterQuestionsByScope,
   hasMarkdownReviewDraftContent,
@@ -48,6 +50,8 @@ import {
   DEFAULT_DURATION_STOPS_SECS,
   NativeBottomPill,
   REFRESH_SILENT_RETRY_DELAYS_MS,
+  REFRESH_SILENT_RETRY_MIN_GRACE_MS,
+  REFRESH_SILENT_RETRY_HARD_CEILING_MS,
   buildCanonicalIssueUrl,
   buildQuestionAttentionItems,
   clearSharedMomentoApiClients,
@@ -80,6 +84,7 @@ import {
   scanHiddenChars,
   selectDefaultPillTab,
   validateDurationValue,
+  collectHostWork,
 } from "../src/native-bottom-pill.mjs";
 import {
   ComposerWidgetSlot,
@@ -596,7 +601,7 @@ test("mo-lsmwj9 + mo-sgieg3: NativeBottomPill renders inline voice dock right of
     return tree;
   };
 
-  // 1. Collapsed state (Momento 1:1 parity: collapse chevron only appears when expanded)
+  // The last two controls keep their places when the panel opens.
   const collapsedTree = renderPill();
   assert.equal(collapsedTree.props["data-expanded"], "false");
   assert.equal(collapsedTree.props["data-pill-kind"], "native");
@@ -604,14 +609,14 @@ test("mo-lsmwj9 + mo-sgieg3: NativeBottomPill renders inline voice dock right of
   assert.ok(collapsedBar, "pill bar must render in collapsed state");
   assert.equal(collapsedBar.props.role, "tablist");
   const barChildren = collapsedBar.props.children;
-  // Collapsed bar direct children order (1:1 Momento .ast-tabs): [tabs (ending with yellow Approvals), inline-voice-dock]
-  assert.ok(barChildren.length >= 2);
-  const approvalsBtn = barChildren[barChildren.length - 2];
+  const approvalsBtn = barChildren.at(-3);
   assert.equal(approvalsBtn.props["data-t3-pill-tab"], "approval");
   assert.equal(approvalsBtn.props["data-t3-pill-approval-amber"], "true");
-  assert.equal(barChildren[barChildren.length - 1].props["data-t3-native-voice-dock"], "true");
-  assert.equal(barChildren[barChildren.length - 1].props["data-voice-dock-active"], "true");
-  assert.equal(findOne(collapsedBar, (n) => n.props?.["data-t3-pill-toggle"] === "true"), null);
+  assert.equal(barChildren.at(-2).props["data-t3-native-voice-dock"], "true");
+  assert.equal(barChildren.at(-2).props["data-voice-dock-active"], "true");
+  assert.equal(barChildren.at(-1).props["data-t3-pill-toggle"], "true");
+  assert.equal(barChildren.at(-1).props["aria-expanded"], "false");
+  assert.equal(barChildren.at(-1).props["aria-label"], "Expand");
 
   // 2. Click Approvals tab -> expanded state, inline voice dock right of Approvals and left of collapse chevron!
   approvalsBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -624,6 +629,8 @@ test("mo-lsmwj9 + mo-sgieg3: NativeBottomPill renders inline voice dock right of
   assert.equal(expChildren[expChildren.length - 2].props["data-t3-native-voice-dock"], "true");
   assert.equal(expChildren[expChildren.length - 1].props["data-t3-pill-toggle"], "true");
 
+  assert.equal(expChildren.at(-1).props["aria-expanded"], "true");
+  assert.deepEqual(expChildren.map(child => child.key), barChildren.map(child => child.key));
   // 3. Thread switch resets expanded -> false
   renderPill({ context: { chatKey: "hq0:t-2", threadId: "t-2", environmentId: "hq0", scope: "thread" } });
   const afterSwitch = renderPill({ context: { chatKey: "hq0:t-2", threadId: "t-2", environmentId: "hq0", scope: "thread" } });
@@ -1637,7 +1644,7 @@ test("mo-1qcpsl: mixed degraded + local T3 host approvals renders only Approvals
   assert.equal(retryBtn.props.title, "Momento unavailable: Failed to fetch");
 
   assert.ok(findOne(bar, (n) => n.props?.["data-t3-native-voice-dock"] === "true"));
-  assert.equal(findOne(bar, (n) => n.props?.["data-t3-pill-toggle"] === "true"), null, "collapse chevron hidden while collapsed");
+  assert.equal(findOne(bar, (n) => n.props?.["data-t3-pill-toggle"] === "true").props["aria-expanded"], "false");
 
   // Expanding via Approvals tab opens the Approvals list first; clicking the row opens the local host approval card.
   tabs[0].props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -2774,7 +2781,7 @@ test("mo-h1d9zw R2 fixes (findings 2-8): canonical /p/ URLs, hidden-char scan on
   assert.doesNotMatch(cssText, /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)/, "CSS must NEVER override light T3 on dark OS via prefers-color-scheme");
   assert.match(cssText, /--ast-fill:\s*var\(--bg-hover,\s*var\(--accent,/);
   assert.doesNotMatch(cssText, /--ast-fill:[^\n;]*--popover/, "--ast-fill must NOT fall through to --popover");
-  assert.match(cssText, /\.ast-shell\.is-height-anim/);
+  assert.doesNotMatch(cssText, /\.ast-shell\.is-height-anim/);
   assert.match(cssText, /\.ast-shell\.is-collapsing\s*>\s*\.ast-panel/);
   assert.match(cssText, /\.ast-qtitle[\s\S]*?font-weight:\s*450;/);
 
@@ -3380,15 +3387,10 @@ test("mo-pqkcym #3 & #4: voice capsule crescent CSS removed, bottom-bar ticker p
   assert.match(nativeCss, /\.t3-np-voice-dock\s+\[data-slot="voice-input-pill"\]/);
   assert.match(slotCss, /\.t3-composer-voice-dock\[data-t3-native-voice-dock="true"\]\s+\[data-slot="voice-input-pill"\]/);
 
-  // When expanded and voice is active, keep the pill shell strictly bounded to
-  // its normal width (420px standard / 580px wide) — never expand to 720px —
-  // while keeping tabs clipped with min-width: 0 (mo-1j2mzu).
-  assert.doesNotMatch(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*720px/s);
-  assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*min\(100%,\s*420px\)/s);
-  assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell\.is-wide:not\(\.is-closed\)\s*\{[^}]*min\(100%,\s*580px\)/s);
-  assert.match(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*overflow-x:\s*clip;/s);
-  assert.doesNotMatch(nativeCss, /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*520px/s);
-  assert.match(nativeCss, /\.t3-native-bottom-pill\s+\.ast-shell:not\(\.is-closed\)\s+\.ast-tab\.is-own\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/s);
+  // Only spacing can change with voice. Never resize, wrap or reorder the strip.
+  const voiceStripRules = [...nativeCss.matchAll(/\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-(?:tabs|shell)[^{]*\{([^}]*)\}/g)];
+  assert.deepEqual(voiceStripRules.map((rule) => rule[1].trim()), ["gap: 4px;"]);
+  assert.match(nativeCss, /\.ast-tabs\s*\{[^}]*width:\s*fit-content;[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*clip;/s);
 
   // Fix #4: computeTaskDurationMs returns null when started_at/leaseStartedAt is missing (never falls back to updated_at!)
   const now = Date.parse("2026-12-27T01:00:00Z");
@@ -5858,19 +5860,8 @@ test("mo-ug8ly5: approval list single vs multi-card scroll layout & GPU-composit
   // Multi-card approval stack uses single outer .ast-qlist scroller and never traps scroll inside .ast-qbody.
   assert.match(cssText, /\.t3-native-bottom-pill\s+\.ast-qlist:not\(\.is-single\)\s+\.ast-qbody\s*\{[^}]*max-height:\s*none;[^}]*overflow-y:\s*visible;[^}]*overscroll-behavior:\s*auto;/s);
 
-  // GPU-composited expand/collapse transitions (no per-frame height or width transition on .ast-shell).
-  const shellBlock = cssText.match(/\.t3-native-bottom-pill\s+\.ast-shell\s*\{([^}]*)\}/)?.[1] ?? "";
-  assert.ok(shellBlock.includes("transform-origin: center bottom"), ".ast-shell must anchor transform to bottom-center");
-  assert.doesNotMatch(shellBlock, /\bwidth\s+0\./, ".ast-shell must not transition width");
-
-  const animBlock = cssText.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-height-anim\s*\{([^}]*)\}/)?.[1] ?? "";
-  assert.ok(animBlock.includes("will-change: transform, opacity"), ".ast-shell.is-height-anim must hint GPU compositing");
-  assert.match(animBlock, /transform\s+0\.\d+s/, ".ast-shell.is-height-anim must transition transform");
-  assert.doesNotMatch(animBlock, /\bheight\s+0\./, ".ast-shell.is-height-anim must not transition height");
-
-  const collapseBlock = cssText.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-collapsing\s*\{([^}]*)\}/)?.[1] ?? "";
-  assert.match(collapseBlock, /transform\s+0\.\d+s/, ".ast-shell.is-collapsing must transition transform");
-
+  // Only the panel animates. Transforming the shell also moves every control.
+  assert.doesNotMatch(cssText, /\.ast-shell(?:\.is-collapsing)?\s*\{[^}]*(?:transform:|transition:[^;]*transform)/s);
   const collapsePanelBlock = cssText.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-collapsing\s*>\s*\.ast-panel\s*\{([^}]*)\}/)?.[1] ?? "";
   assert.match(collapsePanelBlock, /animation:\s*none;/, ".ast-shell.is-collapsing > .ast-panel must disable open animation");
 
@@ -7460,11 +7451,8 @@ test("mo-tda0su: expanded native bottom pill opens out of document flow as an up
   assert.match(openShellBody, /max-height:\s*min\(72vh,\s*calc\(100dvh\s*-\s*180px\)\)/);
   assert.doesNotMatch(openShellBody, /max-height:\s*100%/);
 
-  // 3. Animating shell keeps viewport-bounded max-height instead of collapsing to 100% of reserved slot.
-  const animShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-height-anim\s*\{([^}]*)\}/);
-  assert.ok(animShellMatch, ".ast-shell.is-height-anim rule must exist");
-  assert.match(animShellMatch[1], /max-height:\s*min\(72vh,\s*calc\(100dvh\s*-\s*180px\)\)/);
-  assert.doesNotMatch(animShellMatch[1], /max-height:\s*100%/);
+  // The overlay retains its open bounds throughout the exit animation.
+  assert.doesNotMatch(pillCss, /\.ast-shell\.is-height-anim/);
 
   // 4. Collapsed .ast-shell stays in normal flow so stale banners still fit cleanly.
   const closedShellMatch = pillCss.match(/\.t3-native-bottom-pill\s+\.ast-shell\.is-closed\s*\{([^}]*)\}/);
@@ -7691,6 +7679,8 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
       assert.equal(tree.props["data-expanded"], "false");
       select(tab);
       assert.equal(rows().length, perTab);
+      assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-task-detail"]), null,
+        `${label}: reopening ${tab} after collapse shows only the list`);
     }
 
     host.cleanup();
@@ -12534,16 +12524,8 @@ test("mo-eij00q & mo-1j2mzu: voice-active CSS keeps open pill shell and working 
     /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*720px/s,
     "must not expand open pill shell to 720px when voice dock is active (mo-1j2mzu)",
   );
-  assert.match(
-    nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s*\{[^}]*width:\s*min\(100%,\s*420px\);[^}]*max-width:\s*calc\(100%\s*-\s*\(var\(--t3-np-pad-x\)\s*\*\s*2\)\);/s,
-    "expanded pill shell keeps bounded 420px width when voice dock is active (mo-1j2mzu)",
-  );
-  assert.match(
-    nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell\.is-wide:not\(\.is-closed\)\s*\{[^}]*width:\s*min\(100%,\s*580px\);[^}]*max-width:\s*calc\(100%\s*-\s*\(var\(--t3-np-pad-x\)\s*\*\s*2\)\);/s,
-    "wide expanded pill shell keeps bounded 580px width when voice dock is active (mo-1j2mzu)",
-  );
+  assert.match(nativeCss, /\.ast-shell\s*\{[^}]*width:\s*min\(100%,\s*420px\)/);
+  assert.match(nativeCss, /\.ast-shell\.is-wide\s*\{[^}]*width:\s*min\(100%,\s*580px\)/);
   assert.match(
     nativeCss,
     /\.t3-native-bottom-pill\s+\.ast-tab-group\.is-own:not\(\.is-fleet-static\)\s*\{[^}]*max-width:\s*240px;/s,
@@ -12561,46 +12543,14 @@ test("mo-eij00q & mo-1j2mzu: voice-active CSS keeps open pill shell and working 
   );
   assert.match(
     nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell\.is-closed\s+\.ast-tabs\s*\{[^}]*width:\s*auto;[^}]*max-width:\s*100%;[^}]*min-width:\s*0;[^}]*overflow-x:\s*clip;/s,
-    "collapsed voice-active tabs stay bounded with overflow-x: clip (mo-1j2mzu)",
-  );
-  assert.match(
-    nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*overflow-x:\s*clip;/s,
-    "voice-active tabs keep full width with min-width: 0 and overflow-x: clip",
-  );
-  assert.match(
-    nativeCss,
     /\.t3-native-bottom-pill\s+\.ast-tab\.is-own\.is-fleet-static[\s\S]*?flex:\s*0\s+0\s+auto;/,
     "idle fleet-only static icon stays compact",
   );
-  // Dedicated full-width voice dock row on all viewports (desktop & mobile) so the
-  // Working/Running tab never collapses or clips in 3-tab or 4-tab layouts (mo-1j2mzu).
-  assert.match(
-    nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tabs\s*\{[^}]*flex-wrap:\s*wrap;[^}]*overflow-x:\s*clip;/s,
-    "voice-active tab bar wraps cleanly on all viewports (mo-1j2mzu)",
-  );
-  assert.match(
-    nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.t3-np-voice-dock\s*\{[^}]*order:\s*-1;[^}]*flex:\s*1\s+0\s+100%;[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow-x:\s*clip;/s,
-    "voice dock uses its own dedicated full-width row on all viewports (mo-1j2mzu)",
-  );
-  assert.match(
-    nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s+\.ast-tab-group\.is-own,\s*\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tab-group\.is-own\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*min-width:\s*72px;[^}]*max-width:\s*240px;/s,
-    "open voice-active working tab group selector outranks base min-width: 0 rule (mo-1j2mzu R2)",
-  );
-  assert.match(
-    nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tab-group\.is-own\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*min-width:\s*72px;[^}]*max-width:\s*240px;/s,
-    "working tab group keeps readable width and 240px cap when voice dock is active (mo-1j2mzu)",
-  );
-  assert.match(
-    nativeCss,
-    /@media\s*\(max-width:\s*640px\)[\s\S]*?\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell\.is-closed\s+\.ast-tabs\s*\{[^}]*width:\s*100%;/s,
-    "collapsed voice-active tab bar fills narrow mobile viewports cleanly",
-  );
+  const dock = nativeCss.match(/\.t3-native-bottom-pill \.t3-np-voice-dock\s*\{([^}]*)\}/)?.[1];
+  assert.match(dock, /flex:\s*1\s+1\s+0;/);
+  assert.doesNotMatch(dock, /(?:^|\s)(?:order:|width:\s*100%)/);
+  assert.doesNotMatch(nativeCss, /\.t3-np-voice-dock\s*\{[^}]*order:\s*-1/);
+  assert.match(nativeCss, /\[data-chat-composer-dictation-pill="true"\] canvas\s*\{[^}]*flex-shrink:\s*1;/);
 });
 
 test("mo-eij00q: current thread active NEVER falls back to another thread task title/elapsed time and stays visible with empty activeTasks", () => {
@@ -15108,8 +15058,9 @@ test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated
   host.cleanup();
 });
 
-test("mo-ajjo9e R2-3: SSE 400/401/403/404/422 errors persist across successful polling and clear only on SSE open", async () => {
+test("mo-ajjo9e R2-3 (updated mo-0zt8p0 R1 #2): non-auth SSE 400/404/422 clear on REST sync while SSE 401/403 persist until SSE open", async () => {
   for (const status of [400, 401, 403, 404, 422]) {
+    const isAuthStatus = status === 401 || status === 403;
     const host = makeStatefulReact();
     let onError;
     let onOpen;
@@ -15162,15 +15113,41 @@ test("mo-ajjo9e R2-3: SSE 400/401/403/404/422 errors persist across successful p
       `SSE HTTP ${status} must surface warning`,
     );
 
-    // Successful polling refresh must NOT clear an ongoing SSE stream error.
+    // Successful REST polling clears non-auth streamError, but preserves SSE auth errors (401/403).
     onRefresh();
     await new Promise((r) => setTimeout(r, 20));
-    assert.ok(
+    if (isAuthStatus) {
+      assert.ok(
+        findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+        `successful REST polling must preserve SSE HTTP ${status} auth warning until stream opens`,
+      );
+      onOpen();
+      assert.equal(
+        findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+        null,
+        `SSE onOpen must clear SSE HTTP ${status} auth warning`,
+      );
+    } else {
+      assert.equal(
+        findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+        null,
+        `successful REST polling must clear stuck SSE HTTP ${status} warning`,
+      );
+    }
+
+    // Transient / token_backoff SSE errors must never set streamError.
+    const transientErr = new Error("Momento token exchange temporarily unavailable");
+    transientErr.code = "token_backoff";
+    transientErr.transient = true;
+    onError(transientErr);
+    assert.equal(
       findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
-      `successful polling must NOT clear SSE HTTP ${status} warning`,
+      null,
+      "transient token_backoff SSE error must not surface warning",
     );
 
-    // Healthy SSE open clears the stream error.
+    // Healthy SSE open also clears the stream error.
+    onError(err);
     onOpen();
     assert.equal(
       findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
@@ -15610,7 +15587,7 @@ test("mo-ajjo9e R3-3: loadPinnedFeedData propagates inbox 403/503 and project lo
   }
 });
 
-test("mo-ajjo9e R3-4: SSE 410 and other non-transient 4xx (except 408/429) surface immediately and persist across polling", async () => {
+test("mo-ajjo9e R3-4 (updated mo-0zt8p0): SSE 410 and other non-transient 4xx (except 408/429) surface immediately and clear on successful REST sync", async () => {
   for (const status of [405, 409, 410, 413, 415, 451]) {
     const host = makeStatefulReact();
     let onError;
@@ -15664,13 +15641,16 @@ test("mo-ajjo9e R3-4: SSE 410 and other non-transient 4xx (except 408/429) surfa
       `SSE HTTP ${status} must surface warning immediately`,
     );
 
+    // Successful REST polling refresh clears stuck streamError (mo-0zt8p0).
     onRefresh();
     await new Promise((r) => setTimeout(r, 15));
-    assert.ok(
+    assert.equal(
       findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
-      `successful polling must NOT clear SSE HTTP ${status} warning`,
+      null,
+      `successful polling must clear stuck SSE HTTP ${status} warning`,
     );
 
+    onError(err);
     onOpen();
     assert.equal(
       findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
@@ -15833,9 +15813,11 @@ test("mo-rr0n3q R2: listQuestionsForThread prioritizes auth and non-transient 4x
     assert.equal(failRequests, 0);
 
     // Trigger mixed-target failure refresh.
+    // Auth errors abort sibling 503 retries and surface immediately; non-auth 4xx (e.g. 400)
+    // settles once sibling GET transient retries (150ms + 300ms) complete (mo-0zt8p0 #1/#4).
     shouldFail = true;
     onRefresh();
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, tc.expectedStatus === 400 ? 600 : 30));
     const pausedTree = renderPill();
     const errBar = findOne(pausedTree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
     assert.ok(errBar, `${tc.name}: must surface banner immediately`);
@@ -15844,7 +15826,7 @@ test("mo-rr0n3q R2: listQuestionsForThread prioritizes auth and non-transient 4x
 
     // Flush any effect triggered by renderPill() (makeStatefulReact returns a fresh useCallback ref),
     // then verify no 500ms silent retry timer fires afterward.
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, tc.expectedStatus === 400 ? 600 : 30));
     const failRequestsBeforeWait = failRequests;
     await new Promise((r) => setTimeout(r, 650));
     assert.equal(failRequests, failRequestsBeforeWait, `${tc.name}: must not schedule silent retry timer`);
@@ -19948,6 +19930,331 @@ test("mo-xhe8u7 R15: live title beats stale thread_title, conflicting same-env l
   assert.match(collectText(row), /HQ0 Delegated Worker/);
 });
 
+test("mo-0zt8p0 #3/#5: surfaced outage clears loadError and non-auth streamError on recovery while preserving SSE auth errors until onOpen", async () => {
+  const host = makeStatefulReact();
+  let mode = "ok";
+  let onRefresh;
+  let onError;
+  let onOpen;
+  let qCalls = 0;
+
+  const client = {
+    resetAuthBackoff() {},
+    async listQuestions() {
+      qCalls += 1;
+      if (mode === "outage") {
+        const err = new Error("Service Unavailable");
+        err.status = 503;
+        throw err;
+      }
+      if (mode === "token_backoff") {
+        const err = new Error("Momento token exchange temporarily unavailable (backing off).");
+        err.code = "token_backoff";
+        err.transient = true;
+        throw err;
+      }
+      return [{
+        id: "q-recover",
+        title: "Recoverable question",
+        status: "open",
+        thread_key: "hq0:t-recover",
+        prompts: [{ id: "p-1", prompt: "Ok?", options: [{ id: "yes", label: "Yes" }] }],
+      }];
+    },
+    async listIssues() {
+      if (mode === "outage") {
+        const err = new Error("Service Unavailable");
+        err.status = 503;
+        throw err;
+      }
+      return [];
+    },
+    startLiveUpdates(opts) {
+      onRefresh = opts.onRefresh;
+      onError = opts.onError;
+      onOpen = opts.onOpen;
+      return () => {};
+    },
+  };
+
+  const renderPill = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: client,
+      hostApprovalsStore: null,
+      silentRetryDelays: [15],
+      silentRetryJitterMs: 0,
+      context: { chatKey: "hq0:t-recover", threadId: "t-recover", environmentId: "hq0", scope: "thread" },
+    });
+    host.flush();
+    return t;
+  };
+
+  // Initial healthy load.
+  renderPill();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+
+  // Trigger persistent transient outage -> exhausts silent retry and surfaces banner.
+  mode = "outage";
+  onRefresh();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.ok(
+    findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+    "exhausted transient outage must surface Momento sync paused",
+  );
+
+  // Also set streamError via terminal 403 SSE error.
+  const sse403 = new Error("SSE HTTP 403");
+  sse403.status = 403;
+  onError(sse403);
+  assert.ok(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"));
+
+  // Next REST poll succeeds -> clears loadError, MUST preserve SSE 403 streamError until onOpen.
+  mode = "ok";
+  onRefresh();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(
+    findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+    "healthy REST poll must preserve active SSE 403 auth error until stream authorization succeeds",
+  );
+
+  // Once SSE authorization succeeds (onOpen), streamError clears.
+  onOpen();
+  assert.equal(
+    findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+    null,
+    "SSE onOpen must clear active SSE auth error",
+  );
+
+  // Subsequent single transient token_backoff blip must retry silently (NOT surface immediately).
+  const callsBeforeBlip = qCalls;
+  mode = "token_backoff";
+  onRefresh();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(
+    findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+    null,
+    "transient token_backoff after recovery must retry silently without flashing Momento sync paused",
+  );
+  // Let the silent retry recover.
+  mode = "ok";
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(qCalls > callsBeforeBlip + 1, "expected silent retry to re-query after token_backoff");
+  assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+  host.cleanup();
+});
+
+test("mo-0zt8p0 R2: SSE 401/403/auth_backoff survives 410, 503 and healthy REST until onOpen", async () => {
+  const authErrors = [
+    Object.assign(new Error("SSE HTTP 401"), { status: 401 }),
+    Object.assign(new Error("SSE HTTP 403"), { status: 403 }),
+    Object.assign(new Error("Auth backoff"), { code: "auth_backoff" }),
+  ];
+
+  for (const err of authErrors) {
+    const host = makeStatefulReact();
+    let onRefresh;
+    let onError;
+    let onOpen;
+    let onEvent;
+
+    const client = {
+      resetAuthBackoff() {},
+      async listQuestions() { return []; },
+      async listIssues() { return []; },
+      startLiveUpdates(opts) {
+        onRefresh = opts.onRefresh;
+        onError = opts.onError;
+        onOpen = opts.onOpen;
+        onEvent = opts.onEvent;
+        return () => {};
+      },
+    };
+
+    const renderPill = () => {
+      host.reset();
+      const t = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: client,
+        hostApprovalsStore: null,
+        context: { chatKey: "hq0:t-sse-auth", threadId: "t-sse-auth", environmentId: "hq0", scope: "thread" },
+      });
+      host.flush();
+      return t;
+    };
+
+    renderPill();
+    await new Promise(setImmediate);
+    assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+
+    onError(err);
+    assert.ok(
+      findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
+      `${err.message}: SSE auth error must surface immediately`,
+    );
+
+    for (const status of [410, 503]) {
+      onError(Object.assign(new Error(`SSE HTTP ${status}`), { status }));
+      onRefresh();
+      await new Promise(setImmediate);
+      assert.ok(findOne(renderPill(), (n) => n.props?.title === err.message),
+        `SSE ${status} and healthy REST must preserve the original ${err.message}`);
+    }
+
+    onOpen();
+    assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+    onError(err);
+    onEvent({ kind: "heartbeat" });
+    assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+    host.cleanup();
+  }
+});
+
+for (const scope of ["inbox", "project"]) {
+  test(`mo-0zt8p0 R2: stalled ${scope} retry warns within grace and recovers on the default poll`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+    const origin = "https://momento.dynacom.dev";
+    let attempts = 0;
+    let finishStalled;
+    const client = createMomentoApiClient({
+      origin,
+      tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+      fetchImpl: async (url) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith("/events/stream")) return new Promise(() => {});
+        if (path.endsWith(scope === "inbox" ? "/questions" : "/orchestrator-status")) {
+          if (++attempts === 1) return new Response(null, { status: 503 });
+          if (attempts === 2) return new Promise((resolve) => { finishStalled = resolve; });
+        }
+        return Response.json({ items: [], issues: [] });
+      },
+    });
+    const mount = () => {
+      const host = makeStatefulReact();
+      t.after(() => host.cleanup());
+      const render = (mounting = false) => {
+        host.reset();
+        const tree = NativeBottomPill({
+          React: host.React, jsx, momentoOrigin: origin, apiClient: client,
+          hostApprovalsStore: null, context: { scope, projectKey: scope === "project" ? "Alpha" : null },
+        });
+        if (mounting) host.flush();
+        return findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
+      };
+      assert.equal(render(true), null);
+      return render;
+    };
+    const advance = async (ms) => {
+      t.mock.timers.tick(ms);
+      await new Promise(setImmediate);
+    };
+    const first = mount();
+    await advance(0);
+    await advance(REFRESH_SILENT_RETRY_MIN_GRACE_MS - 1);
+    assert.equal(attempts, 2);
+    assert.equal(first(), null);
+    const late = scope === "inbox" ? mount() : null;
+    await advance(0);
+    await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS - REFRESH_SILENT_RETRY_MIN_GRACE_MS + 1);
+    assert.ok(first(), "the second fetch is still pending at the deadline");
+    if (late) {
+      assert.ok(late(), "a second pane must inherit the first pane's deadline");
+      assert.equal(attempts, 2);
+    }
+    await advance(DEFAULT_POLL_INTERVAL_MS - REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+    assert.equal(first(), null, "the healthy poll clears the warning");
+    if (late) assert.equal(late(), null, "the healthy poll also clears the second pane");
+    assert.equal(attempts, 3, "all panes share the healthy replacement read");
+    finishStalled(new Response(null, { status: 500 }));
+    await advance(0);
+    await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+    assert.equal(first(), null, "late failure of a superseded retry cannot restore the banner");
+  });
+}
+
+for (const { before, newOutage = false } of [
+  { before: true },
+  { before: false },
+  { before: false, newOutage: true },
+]) {
+  const scenario = before ? "before 503, stalled retry" : newOutage ? "after 503, new outage" : "after 503, healthy retry";
+  test(`mo-0zt8p0 R3: question.answered ${scenario}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+    const first = Promise.withResolvers();
+    const retry = Promise.withResolvers();
+    const origin = "https://momento.dynacom.dev";
+    let attempts = 0;
+    let onEvent;
+    const core = createMomentoApiClient({
+      origin,
+      tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+      fetchImpl: async (url) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith("/events/stream")) return new Promise(() => {});
+        if (path.endsWith("/questions")) {
+          attempts++;
+          if (attempts === 1) return first.promise;
+          if (attempts === 2) return retry.promise;
+          if (newOutage && attempts === 3) return new Response(null, { status: 503 });
+          if (newOutage && attempts === 4) return new Promise(() => {});
+        }
+        return Response.json({ items: [] });
+      },
+    });
+    const apiClient = {
+      ...core,
+      startLiveUpdates(opts) {
+        onEvent = opts.onEvent;
+        return core.startLiveUpdates(opts);
+      },
+    };
+    const host = makeStatefulReact();
+    t.after(() => host.cleanup());
+    const warning = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React, jsx, momentoOrigin: origin, apiClient,
+        hostApprovalsStore: null, context: { scope: "inbox" },
+      });
+      return Boolean(findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true"));
+    };
+    const advance = async (ms) => {
+      t.mock.timers.tick(ms);
+      await new Promise(setImmediate);
+    };
+    const answer = () => onEvent({ kind: "question.answered", question_id: "q-race" });
+    assert.equal(warning(), false);
+    host.flush();
+    await advance(0);
+    assert.equal(attempts, 1);
+    if (before) answer();
+    first.resolve(new Response(null, { status: 503 }));
+    await advance(0);
+    await advance(GET_RETRY_BASE_MS);
+    assert.equal(attempts, 2);
+    if (!before) {
+      answer();
+      retry.resolve(Response.json({ items: [] }));
+      await advance(0);
+      assert.equal(attempts, 3, "recovery triggers one fresh snapshot after the answer");
+    }
+    await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS - GET_RETRY_BASE_MS - 1);
+    assert.equal(warning(), false);
+    await advance(1);
+    assert.equal(warning(), before, "only the original stalled read should warn at its deadline");
+    await advance(GET_RETRY_BASE_MS);
+    assert.equal(warning(), before || newOutage, "a fresh 503 has its own deadline");
+    await advance(DEFAULT_POLL_INTERVAL_MS - REFRESH_SILENT_RETRY_HARD_CEILING_MS - GET_RETRY_BASE_MS);
+    assert.equal(warning(), false, "the default poll can replace a stalled retry");
+  });
+}
+
 test("mo-xhe8u7 R16: short relative link filtering, relative delegated worker badge, sidebar/card worker alignment, and lineage href conflict fallback", () => {
   // 1. Short relative link (/v2/hq1/worker-7) with hq0 host is dropped fail-closed in Inbox scope.
   const shortRelConflict = {
@@ -20015,4 +20322,84 @@ test("mo-xhe8u7 R16: short relative link filtering, relative delegated worker ba
   assert.equal(meta.lineage[1].target?.environmentId, "hq0");
   assert.equal(meta.lineage[1].target?.threadId, "parent-1");
   assert.equal(meta.lineage[1].href, null, "lineage entry with conflicting envId link must drop href");
+});
+
+test("bottom pill host work list includes active delegated subagents and background tasks", () => {
+  const rows = collectHostWork({
+    environmentId: "hq0",
+    threadId: "parent",
+    runningSubagentCount: 1,
+    projectedSubagents: [{ id: "delegate-1", title: "Fleet audit", status: "running", childThreadId: "child-1", remoteChild: { environmentId: "hq1", threadId: "child-1" } }],
+    pendingBackgroundTasks: [{ taskId: "command-1", kind: "command", description: "Collect logs" }],
+  });
+  assert.deepEqual(rows.map((row) => row.title), ["Fleet audit", "Collect logs"]);
+  assert.deepEqual(rows[0].hostWork.target, { environmentId: "hq1", threadId: "child-1" });
+  assert.match(rows[1].hostWork.meta, /Command/);
+});
+
+test("bottom pill host work falls back for an active count and de-duplicates child shells", () => {
+  const rows = collectHostWork({
+    environmentId: "hq0",
+    runningSubagentCount: 2,
+    projectedSubagents: [{ id: "delegate-1", title: "Fleet audit", status: "running", childThreadId: "child-1" }],
+    childSubagentShells: [{ id: "child-1", title: "Fleet audit", status: "running", environmentId: "hq0" }],
+  });
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].id, "host:child:hq0:child-1");
+  assert.equal(rows[1].title, "1 active subagent");
+});
+
+test("bottom pill CSS keeps compact centred tab width and working rows bounded", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
+  assert.match(css, /\.ast-shell\.is-closed\s*\{[^}]*width:\s*fit-content;/s);
+  assert.match(css, /\.ast-tabs\s*\{[^}]*width:\s*fit-content;/s);
+  assert.match(css, /\.ast-shell\.is-working-list\s*\{[^}]*max-width:\s*min\(420px,\s*calc\(100%\s*-\s*\(var\(--t3-np-pad-x\)\s*\*\s*2\)\)\);/s);
+  assert.match(css, /\.ast-tabs-wrap\s*\{[^}]*justify-content:\s*center;/s);
+});
+
+test("Working opens the Inbox list first for a delegated child alone, a turn alone, or both with a command", () => {
+  const agent = { id: "agent", title: "Fleet audit", status: "running", childThreadId: "child" };
+  const queue = [
+    { taskId: "agent", kind: "subagent", childThreadId: "child" },
+    { taskId: "command", kind: "command", description: "Check report" },
+  ];
+  for (const [running, delegates, pending, expected] of [
+    [false, [agent], [], ["Fleet audit"]],
+    [true, [], [], ["Inbox"]],
+    [true, [agent], queue, ["Fleet audit", "Check report", "Inbox"]],
+  ]) {
+    const host = makeStatefulReact();
+    const targets = [];
+    const props = {
+      React: host.React, jsx, momentoOrigin: "https://momento.example.test",
+      apiClient: { listQuestions: async () => [], listIssues: async () => [] },
+      context: {
+        scope: "inbox", environmentId: "hq0", threadId: "parent", chatKey: "hq0:parent", threadTitle: "Inbox",
+        isThreadRunning: running, projectedSubagents: delegates, pendingBackgroundTasks: pending,
+      },
+      initialQuestions: [], initialIssues: [], disableLiveUpdates: true,
+      openThread: (target) => targets.push(target),
+    };
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill(props);
+      host.flush();
+      return tree;
+    };
+    const click = (node) => node.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    const rows = (tree) => findNodes(tree, (n) => n.props?.["data-t3-pill-task-row"]);
+    click(findOne(render(), (n) => n.props?.["data-t"] === "own"));
+    let tree = render();
+    assert.deepEqual(rows(tree).map((n) => collectText(n.props.children[0])), expected);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-task-detail"]), null);
+    click(rows(tree)[0]);
+    tree = render();
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-task-detail"]));
+    click(findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]));
+    tree = render();
+    assert.equal(rows(tree).length, expected.length);
+    click(findOne(tree, (n) => n.props?.["data-t3-pill-open-thread"]));
+    assert.deepEqual(targets, [{ environmentId: "hq0", threadId: delegates.length ? "child" : "parent" }]);
+    host.cleanup();
+  }
 });

@@ -11,7 +11,8 @@ PRELOAD_IMPORTS = (
 )
 
 ROUTER_IMPORTS = (
-    'import {guardedReload as trialGuardedReload,getSharedReloadGuard as trialGetSharedReloadGuard}'
+    'import {guardedReload as trialGuardedReload,getSharedReloadGuard as trialGetSharedReloadGuard,'
+    'retryTransientImport as trialRetryTransientImport}'
     ' from "./reload-guard.mjs";\n'
 )
 
@@ -151,8 +152,12 @@ def patch_router_lazy_reload(code: str) -> str:
         comp_var,
         props_var,
     ) = match.groups()
+    # Wrap the importer before .catch: both upstream versions name the
+    # importer and the catch parameter "e". The catch scope hides the loader.
+    retry_options = f"{{isChunkError:{is_chunk_err_fn}}}"
     replacement = (
-        f"{load_fn}=()=>({promise_var}||={importer_var}().then({mod_var}=>{{{promise_var}=void 0,{comp_cache_var}={mod_var}[{export_name_var}??`default`]}})"
+        f"{load_fn}=()=>({promise_var}||=trialRetryTransientImport({importer_var},{retry_options})"
+        f".then({mod_var}=>{{{promise_var}=void 0,{comp_cache_var}={mod_var}[{export_name_var}??`default`]}})"
         f".catch({catch_arg}=>{{"
         f"const trialGuard=trialGetSharedReloadGuard?.();"
         f"if(trialGuard?.consumeRollbackClearedError?.({catch_arg})){{{promise_var}=void 0,{err_var}=void 0,{should_reload_var}=!1;return {load_fn}()}}"
@@ -168,7 +173,27 @@ def patch_router_lazy_reload(code: str) -> str:
         f"const trialGuard=trialGetSharedReloadGuard?.();"
         f"if(trialGuard?.waitForBannerDismiss)throw trialGuard.waitForBannerDismiss(`tanstack-router-reload`);}}}}"
     )
-    return code[: match.start()] + replacement + code[match.end() :]
+    code = code[: match.start()] + replacement + code[match.end() :]
+
+    # Vite defers a rejected module while its prompt is visible. Retry inside
+    # its callback first, before vite:preloadError can suspend the router.
+    # Restrict this to the inline and named lazy route factories.
+    factory = re.search(rf"function ({IDENT})\({IDENT},{IDENT}\)\{{let [\w$,]+$", code[:match.start()])
+    if not factory:
+        raise ValueError("Missing TanStack lazy route factory")
+    router = re.escape(factory[1])
+    named = re.findall(rf"\b{router}\(({IDENT}),`component`\)", code)
+    starts = [rf"\b{router}\("] + [rf"\b{re.escape(name)}=" for name in named]
+    lazy_import = re.compile(
+        rf"((?:{'|'.join(starts)})\(\)=>{IDENT}\(\(\)=>)import\((`\./[\w.$-]+\.js`)\)"
+    )
+    # Pass the real module back to Vite's deferred promise after recovery.
+    # Retrying the enclosing factory would dispatch another preload error.
+    return lazy_import.sub(
+        lambda m: f"{m[1]}trialRetryTransientImport(trialSuffix=>import({m[2]}+trialSuffix),"
+                  f"{{isChunkError:{is_chunk_err_fn},retryOnRecovery:!0}})",
+        code,
+    )
 
 
 def patch_guest_hashchange_reload(code: str) -> str:

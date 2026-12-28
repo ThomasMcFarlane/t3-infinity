@@ -639,7 +639,9 @@ export function T3TranscriptRail({
       faviconCache,
       resolvedFavicons: resolvedFaviconsRef.current,
     });
-    return buildRailModel(entries, getSeenSet(threadKey));
+    // Only a user scroll that marks a source seen needs a persistent set.
+    // Opening an ordinary thread must not retain its key for the session.
+    return buildRailModel(entries, seenByThread.get(threadKey || "__default__"));
   }, [
     rows,
     threadKey,

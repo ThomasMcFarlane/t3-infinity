@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, verify } from "node:crypto";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { mkdtempSync, mkdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { get } from "node:http";
 import { connect as connectNet, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -11,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import {
   challengeHeader,
   keyType,
+  maxAssetBytes,
   proof,
   proofHeader,
 } from "../src/protocol.mjs";
@@ -53,6 +56,7 @@ async function withServer(extraEnv, run) {
     const metricsPort = await freePort();
     const frontendHost = `127.0.0.1:${frontendPort}`;
 
+    const overrides = extraEnv(workDir);
     const env = {
       ...process.env,
       ASSET_DIR: workDir,
@@ -62,10 +66,9 @@ async function withServer(extraEnv, run) {
       METRICS_PORT: String(metricsPort),
       SIGNING_KEY_FILE: keyFile,
       T3_INFINITY_CONFIG_FILE: join(workDir, "nonexistent-config.json"),
-      ...extraEnv(workDir),
+      ...overrides,
     };
     delete env.T3_INFINITY_DEFAULT_WIDGETS;
-    const overrides = extraEnv(workDir);
     if (Object.hasOwn(overrides, "T3_INFINITY_DEFAULT_WIDGETS")) {
       env.T3_INFINITY_DEFAULT_WIDGETS = overrides.T3_INFINITY_DEFAULT_WIDGETS;
     }
@@ -461,6 +464,53 @@ test("mo-cbcx5p: SIGTERM ends watches immediately, refuses late watches, flips /
       // Drain window completes and process exits 0.
       const exitCode = await exitPromise;
       assert.equal(exitCode, 0);
+    },
+  );
+});
+
+test("mo-wf36ih: paused assets time out while a signed watch survives the request and idle timeouts", async () => {
+  await withServer(
+    (workDir) => {
+      const name = "index.html";
+      truncateSync(join(workDir, "client", name), maxAssetBytes);
+      writeFileSync(join(workDir, "assets.json"), JSON.stringify([[name, maxAssetBytes, "0".repeat(64)]]));
+      return { NODE_OPTIONS: "--import=" + new URL("./watch-timeout-probe.mjs", import.meta.url).href };
+    },
+    async ({ baseUrl, getStderr }) => {
+      const headers = { [challengeHeader]: "11223344556677889900aabbccddeeff" };
+      const signal = AbortSignal.timeout(20_000);
+      const started = performance.now();
+      const response = await fetch(`${baseUrl}/@t3code/desktop-frontend`, {
+        headers, signal,
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("content-type"), "text/event-stream; charset=utf-8");
+      assert.equal(response.headers.get("cache-control"), "no-cache, no-transform");
+      assert.equal(response.headers.get("x-accel-buffering"), "no");
+
+      const reader = response.body.getReader();
+      const first = await reader.read();
+      assert.equal(first.done, false);
+      assert.match(new TextDecoder().decode(first.value), /: connected\n\n/);
+
+      const request = get(baseUrl, { headers, agent: false });
+      try {
+        const [asset] = await once(request, "response", { signal });
+        assert.equal(asset.statusCode, 200);
+        asset.pause();
+        const heartbeat = await reader.read();
+        assert.equal(heartbeat.done, false);
+        assert.match(new TextDecoder().decode(heartbeat.value), /: ping\n\n/);
+        assert.ok(performance.now() - started > 10_000);
+        assert.match(getStderr(), /Timed out and released asset descriptor/);
+        const closed = once(asset, "close", { signal });
+        asset.resume();
+        await assert.rejects(closed, { code: "ECONNRESET" });
+        assert.equal(asset.complete, false);
+      } finally {
+        request.destroy();
+        await reader.cancel();
+      }
     },
   );
 });

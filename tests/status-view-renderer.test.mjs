@@ -22,6 +22,9 @@ class StubNode {
     this.childNodes = [];
     this.ownerDocument = null;
   }
+  get parentElement() {
+    return this.parentNode?.nodeType === 1 ? this.parentNode : null;
+  }
   get firstChild() {
     return this.childNodes[0] ?? null;
   }
@@ -73,6 +76,15 @@ class StubText extends StubNode {
   constructor(text) {
     super(3, "#text");
     this._text = String(text ?? "");
+  }
+  get data() {
+    return this._text;
+  }
+  get length() {
+    return this._text.length;
+  }
+  set data(value) {
+    this._text = String(value ?? "");
   }
 }
 
@@ -1144,4 +1156,140 @@ test("R3 F2: omits unsupported thread_link destinations (e.g. thread://workspace
   buttons[0].click();
   assert.equal(openedThreads.length, 1);
   assert.equal(openedThreads[0].link, "t3-thread://v2/env-1/thread-1");
+});
+
+test("mo-t4owa4: status scans batch added roots, skip unrelated Fibers and release detached views", () => {
+  const doc = createStubDocument();
+  const stable = doc.body.appendChild(doc.createElement("pre"));
+  let reads = 0;
+  Object.defineProperty(stable, "__reactFiber$stable", {
+    enumerable: true, get() { reads++; return { memoizedProps: {} }; },
+  });
+  let deliver;
+  let count = 0;
+  let frame;
+  let cancelled;
+  const win = {
+    MutationObserver: class {
+      constructor(cb) { deliver = cb; }
+      observe() {}
+      disconnect() {}
+    },
+    requestAnimationFrame(cb) { frame = cb; return ++count; },
+    cancelAnimationFrame(id) { cancelled = id; },
+  };
+  const dispose = installStatusViewObserver({ document: doc, window: win });
+  assert.ok(reads > 0);
+  reads = 0;
+  const change = (target, addedNodes = [], removedNodes = []) => deliver([{ target, addedNodes, removedNodes }]);
+  const p = doc.body.appendChild(doc.createElement("p"));
+  change(p, [doc.createTextNode("stream")]);
+  const token = p.appendChild(doc.createTextNode("stream"));
+  Object.defineProperty(token, "parentElement", {
+    get() { assert.fail("unrelated tokens must not trigger ancestor lookups"); },
+  });
+  deliver([{ type: "characterData", target: token }]);
+  token.data = "Output " + "stream".repeat(100);
+  deliver([{ type: "characterData", target: token }]);
+  assert.equal(count, 0);
+  const pre = doc.body.appendChild(doc.createElement("pre"));
+  pre.textContent = JSON.stringify(makeDashboardSpec());
+  change(doc.body, [pre]);
+  change(pre, [pre.firstChild]);
+  const gone = doc.body.appendChild(doc.createElement("pre"));
+  gone.textContent = pre.textContent;
+  change(doc.body, [gone]);
+  doc.body.removeChild(gone);
+  assert.equal(count, 1);
+  frame();
+  assert.equal(reads, 0);
+  const mount = doc.body.querySelector(".t3-sv-mount");
+  assert.ok(mount);
+  assert.equal(gone.getAttribute("data-t3-surface-id"), null);
+  const view = mount.firstChild;
+  assert.ok(view.firstChild);
+  change(mount, [view]);
+  assert.equal(count, 1);
+  doc.body.removeChild(mount);
+  change(doc.body, [], [mount]);
+  frame();
+  assert.equal(view.firstChild, null, "destroy releases the detached view");
+  const late = doc.body.appendChild(doc.createElement("pre"));
+  late.textContent = pre.textContent;
+  change(doc.body, [late]);
+  dispose();
+  assert.equal(cancelled, 3);
+  frame();
+  assert.equal(doc.body.querySelector(".t3-sv-mount"), null);
+  assert.equal(reads, 0);
+});
+
+test("mo-t4owa4: replacing a timeline label reveals the reused status output", () => {
+  const doc = createStubDocument();
+  const row = doc.body.appendChild(doc.createElement("div"));
+  row.setAttribute("data-timeline-row-id", "out0");
+  const input = row.appendChild(doc.createElement("span"));
+  input.textContent = "Input";
+  const pre = row.appendChild(doc.createElement("pre"));
+  pre.textContent = JSON.stringify(makeDashboardSpec());
+  let deliver;
+  let flush;
+  const win = {
+    MutationObserver: class {
+      constructor(cb) { deliver = cb; }
+      observe() {}
+      disconnect() {}
+    },
+    requestAnimationFrame(cb) { flush = cb; return 1; },
+  };
+  const dispose = installStatusViewObserver({ document: doc, window: win });
+  try {
+    assert.equal(row.querySelector(".t3-sv-mount"), null);
+    row.removeChild(input);
+    const output = doc.createElement("span");
+    output.textContent = "Output";
+    row.insertBefore(output, pre);
+    deliver([{ target: row, addedNodes: [output], removedNodes: [input] }]);
+    flush();
+    assert.equal(row.querySelectorAll(".t3-sv-mount").length, 1);
+    assert.equal(row.querySelector("pre"), pre);
+  } finally {
+    dispose();
+  }
+});
+
+test("mo-t4owa4: mutating a preserved timeline label text node reveals the reused status output", () => {
+  const doc = createStubDocument();
+  const row = doc.body.appendChild(doc.createElement("div"));
+  row.setAttribute("data-timeline-row-id", "out-character-data");
+  const label = row.appendChild(doc.createElement("span"));
+  label.textContent = "Input";
+  const pre = row.appendChild(doc.createElement("pre"));
+  pre.textContent = JSON.stringify(makeDashboardSpec());
+  let deliver;
+  let flush;
+  let observedOptions;
+  const win = {
+    MutationObserver: class {
+      constructor(cb) { deliver = cb; }
+      observe(_target, options) { observedOptions = options; }
+      disconnect() {}
+    },
+    requestAnimationFrame(cb) { flush = cb; return 1; },
+  };
+  const dispose = installStatusViewObserver({ document: doc, window: win });
+  try {
+    assert.equal(row.querySelector(".t3-sv-mount"), null);
+    assert.equal(observedOptions.characterData, true);
+    const labelText = label.firstChild;
+    label.firstChild.data = "Output";
+    deliver([{ type: "characterData", target: labelText }]);
+    flush();
+    assert.equal(row.firstChild, label);
+    assert.equal(label.firstChild, labelText);
+    assert.equal(row.querySelectorAll(".t3-sv-mount").length, 1);
+    assert.equal(row.querySelector("details").querySelector("pre"), pre);
+  } finally {
+    dispose();
+  }
 });

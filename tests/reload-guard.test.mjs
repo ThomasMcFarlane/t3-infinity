@@ -25,6 +25,7 @@ import {
   isExplicitReloadOrCloseShortcut,
   readEditorText,
   readEmbeddedBuildVersion,
+  retryTransientImport,
 } from "../src/reload-guard.mjs";
 import {
   acquireVoiceSession,
@@ -1085,6 +1086,8 @@ test("mo-nfr1m4 desktop: dismissed popup stays hidden across repeated blocked id
 
   await guard.checkForNewVersion({ force: true });
 
+  // An offline check cannot identify the deploy before the user dismisses it.
+  remoteVersion = null;
   // First blocked desktop reload shows popup.
   const first = makeBeforeUnloadEvent();
   windowImpl.dispatch("beforeunload", first);
@@ -1101,6 +1104,7 @@ test("mo-nfr1m4 desktop: dismissed popup stays hidden across repeated blocked id
   assert.equal(second.defaultPrevented, true);
   assert.equal(body.children.length, 0);
 
+  await new Promise(setImmediate);
   // Version poll detects v2 -> dismiss of the versionless popup swallows v2 so the same deploy does not pop twice.
   remoteVersion = "v2";
   clock.advance(60_000);
@@ -1141,6 +1145,58 @@ test("mo-nfr1m4 desktop: normal https web idle beforeunload is NOT blocked", () 
   assert.equal(ev.returnValue, undefined);
   assert.equal(body.children.length, 0);
   guard.uninstall();
+});
+
+test("mo-k52epx: online and visible recheck a pending prompt immediately, even during a stale poll", async () => {
+  const { documentImpl, windowImpl, body } = makeFakeDom();
+  const clock = makeFakeClock(10_000);
+  let requests = 0;
+  let finishStaleRequest;
+  const response = (version) => ({ ok: true, json: async () => ({ version }) });
+  const guard = createReloadGuard({
+    windowImpl, documentImpl, ...clock,
+    isDesktop: true,
+    initialVersion: "v1",
+    enableVersionCheck: true,
+    fetchImpl: async () => {
+      requests += 1;
+      if (requests === 1) return new Promise(resolve => { finishStaleRequest = resolve; });
+      if (requests === 2) throw new Error("offline");
+      if (requests === 4) return response("v2");
+      return response("v1");
+    },
+  });
+  guard.install();
+  const unload = makeBeforeUnloadEvent();
+  windowImpl.dispatch("beforeunload", unload);
+  await new Promise(setImmediate);
+  assert.equal(unload.defaultPrevented, true);
+  assert.equal(requests, 2);
+  assert.equal(body.children.length, 1);
+
+  windowImpl.dispatch("online", {});
+  assert.equal(requests, 3, "no poll or throttle delay");
+  await new Promise(setImmediate);
+  assert.equal(body.children.length, 0);
+  finishStaleRequest(response("v2"));
+  await new Promise(setImmediate);
+  assert.equal(body.children.length, 0, "stale poll cannot restore the prompt");
+
+  windowImpl.dispatch("beforeunload", makeBeforeUnloadEvent());
+  await new Promise(setImmediate);
+  assert.equal(body.children.length, 1, "keep a confirmed update visible");
+  documentImpl.visibilityState = "visible";
+  documentImpl.dispatch("visibilitychange", {});
+  assert.equal(requests, 5);
+  await new Promise(setImmediate);
+  assert.equal(body.children.length, 0);
+  assert.equal(windowImpl.reloadCount, 0);
+  windowImpl.dispatch("online", {});
+  assert.equal(requests, 5, "idle checks still respect the throttle");
+  guard.uninstall();
+  clock.advance(60_000);
+  windowImpl.dispatch("online", {});
+  assert.equal(requests, 5, "uninstall removed the online listener");
 });
 
 test("mo-nfr1m4 desktop: reload/quit shortcuts bypass beforeunload briefly then re-arm (R2-3: Cmd+W/Ctrl+W excluded)", () => {
@@ -1250,7 +1306,7 @@ test("mo-nfr1m4 desktop: uninstall removes capture keydown listener and clears b
   assert.ok(clearedCount > beforeCleared, "expected bypass timer to be cleared on uninstall");
 });
 
-test("mo-nfr1m4 R2-1: double idle beforeunload within 3000ms allows second unload on Desktop, respects expiry, and still blocks active voice/draft", async () => {
+test("mo-k52epx: repeated idle Desktop unloads stay blocked until explicit user reload", async () => {
   const composer = makeFakeElement({ tagName: "TEXTAREA", value: "" });
   const { documentImpl, windowImpl, body } = makeFakeDom({ editors: [composer] });
   windowImpl.location.protocol = "t3code:";
@@ -1284,13 +1340,13 @@ test("mo-nfr1m4 R2-1: double idle beforeunload within 3000ms allows second unloa
   assert.equal(body.children.length, 0);
   assert.equal(guard.hasPendingReload(), false);
 
-  // Second idle beforeunload within 3000ms is allowed straight through.
+  // A second idle unload is still blocked. This closes the forceReload gap.
   clock.advance(1_500);
   const second = makeBeforeUnloadEvent();
   windowImpl.dispatch("beforeunload", second);
-  assert.equal(second.defaultPrevented, false);
+  assert.equal(second.defaultPrevented, true);
 
-  // Third idle beforeunload is blocked again because the second unload reset the window.
+  // Repeated programmatic unloads remain blocked.
   const third = makeBeforeUnloadEvent();
   windowImpl.dispatch("beforeunload", third);
   assert.equal(third.defaultPrevented, true);
@@ -1316,6 +1372,100 @@ test("mo-nfr1m4 R2-1: double idle beforeunload within 3000ms allows second unloa
   windowImpl.dispatch("beforeunload", draftSecond);
   assert.equal(draftSecond.defaultPrevented, true);
 
+  guard.uninstall();
+});
+
+test("mo-k52epx: lazy imports retry in place before a manual prompt", async () => {
+  const suffixes = [];
+  const error = new TypeError("Failed to fetch dynamically imported module: settings.js");
+  const options = { isChunkError: e => e === error, delaysMs: [0, 0] };
+  const result = await retryTransientImport(async suffix => {
+    suffixes.push(suffix);
+    if (suffixes.length < 3) throw error;
+    return { component: true };
+  }, options);
+  assert.deepEqual(result, { component: true });
+  assert.equal(suffixes[0], "");
+  assert.equal(new Set(suffixes).size, 3);
+
+  let attempts = 0;
+  const fail = () => { attempts += 1; throw error; };
+  await assert.rejects(retryTransientImport(() => retryTransientImport(fail, options), options),
+    e => e === error);
+  assert.equal(attempts, 3, "no duplicate retries after Vite propagates the terminal error");
+
+  const bug = new Error("module evaluation failed");
+  await assert.rejects(retryTransientImport(() => { attempts += 1; throw bug; }, options), e => e === bug);
+  assert.equal(attempts, 4, "do not retry application errors");
+});
+
+for (const trigger of ["online", "visibilitychange", "version poll"]) {
+  test(`mo-k52epx: ${trigger} resumes a versionless Vite import after four 503s`, async (t) => {
+    const { documentImpl, windowImpl, body } = makeFakeDom();
+    const clock = makeFakeClock();
+    const guard = createReloadGuard({
+      windowImpl, documentImpl, ...clock, initialVersion: "v1", enableVersionCheck: true,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ version: "v1" }) }),
+    });
+    guard.install();
+    t.after(() => guard.uninstall());
+    const urls = [];
+    const module = { component: "chat" };
+    const pending = retryTransientImport(async suffix => {
+      urls.push("chat.js" + suffix);
+      if (urls.length <= 4) throw new TypeError("HTTP 503");
+      return module;
+    }, { isChunkError: e => e instanceof TypeError, sleep: async () => {}, retryOnRecovery: true })
+      .catch(error => {
+        guard.requestReload(undefined, { reason: "vite:preloadError" });
+        return guard.createDeferredErrorPromise(error);
+      });
+    await new Promise(setImmediate);
+    assert.equal(urls.length, 4);
+    assert.equal(body.children.length, 1);
+    if (trigger === "online") windowImpl.dispatch(trigger);
+    else if (trigger === "visibilitychange") {
+      documentImpl.visibilityState = "visible";
+      documentImpl.dispatch(trigger);
+    } else clock.advance(60_000);
+    await new Promise(setImmediate);
+    assert.equal(urls.length, 5);
+    assert.equal(new Set(urls).size, 5);
+    assert.equal(body.children.length, 0);
+    assert.equal(guard.hasPendingReload(), false);
+    assert.equal(await pending, module);
+    assert.equal(windowImpl.reloadCount, 0);
+  });
+}
+
+test("mo-k52epx: a healthy version endpoint cannot dismiss a still-failing import or a real update", async () => {
+  const { documentImpl, windowImpl, body } = makeFakeDom();
+  let version = "v1";
+  const guard = createReloadGuard({
+    windowImpl, documentImpl, initialVersion: version,
+    fetchImpl: async () => ({ ok: true, json: async () => ({ version }) }),
+  });
+  const error = new TypeError("HTTP 503");
+  let attempts = 0;
+  const pending = retryTransientImport(() => {
+    attempts++;
+    throw error;
+  }, { isChunkError: () => true, delaysMs: [], retryOnRecovery: true }).catch(cause => {
+    guard.requestReload(undefined, { reason: "vite:preloadError" });
+    return guard.createDeferredErrorPromise(cause);
+  });
+  await new Promise(setImmediate);
+  const banner = body.children[0];
+  await guard.checkForNewVersion({ force: true });
+  assert.equal(attempts, 2);
+  assert.equal(body.children[0], banner);
+  version = "v2";
+  await guard.checkForNewVersion({ force: true });
+  assert.equal(attempts, 2);
+  assert.equal(guard.hasPendingReload(), true);
+  guard.dismissPendingReload();
+  await assert.rejects(pending, e => e === error);
+  assert.equal(guard.consumeRollbackClearedError(error), false);
   guard.uninstall();
 });
 

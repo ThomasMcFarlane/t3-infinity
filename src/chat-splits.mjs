@@ -318,24 +318,57 @@ function endDrag() {
   document.documentElement.removeAttribute("data-t3-split-dragging");
 }
 
+// Pointer events can outpace paint. Keep only the latest position and
+// apply it before pointerup, even when a frame has not run yet.
+function frameMove(apply) {
+  let frame = null;
+  let latest = null;
+  const flush = () => {
+    frame = null;
+    const event = latest;
+    latest = null;
+    if (event) apply(event);
+  };
+  const move = (event) => {
+    latest = event;
+    if (frame !== null) return;
+    if (typeof window.requestAnimationFrame === "function") frame = window.requestAnimationFrame(flush);
+    else flush();
+  };
+  const finish = (commit) => {
+    if (frame !== null) window.cancelAnimationFrame?.(frame);
+    frame = null;
+    if (commit) flush();
+    latest = null;
+  };
+  return { move, finish };
+}
+
 // The pane handle uses pointer events, not native drag and drop. A native drag
 // cannot start from a button in every engine, and in Desktop a window drag region
 // can take the press. The workspace receives "t3-split-pointer-drag" events.
-function beginPointerDrag(start, key) {
+function beginPointerDrag({ clientX, clientY }, key, onStop) {
   let moving = false;
   const emit = (phase, event) => window.dispatchEvent(new CustomEvent("t3-split-pointer-drag", {
     detail: { phase, key, x: event?.clientX, y: event?.clientY },
   }));
+  const preview = frameMove(event => emit("move", event));
   const move = (event) => {
     if (!moving) {
-      if (Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) < 4) return;
+      if (Math.hypot(event.clientX - clientX, event.clientY - clientY) < 4) return;
       moving = true;
       document.documentElement.setAttribute("data-t3-split-dragging", "");
     }
     event.preventDefault();
-    emit("move", event);
+    preview.move(event);
   };
+  let stopped = false;
   const stop = (event, phase) => {
+    if (stopped) return;
+    stopped = true;
+    preview.finish(false);
+    onStop();
+    window.removeEventListener("blur", cancel);
     window.removeEventListener("pointermove", move, true);
     window.removeEventListener("pointerup", drop, true);
     window.removeEventListener("pointercancel", cancel, true);
@@ -352,6 +385,8 @@ function beginPointerDrag(start, key) {
   window.addEventListener("pointerup", drop, true);
   window.addEventListener("pointercancel", cancel, true);
   window.addEventListener("keydown", escape, true);
+  window.addEventListener("blur", cancel);
+  return cancel;
 }
 
 // The workspace publishes its pane count so each breadcrumb can show pane controls.
@@ -377,6 +412,8 @@ function paneCommand(action, key) {
 }
 
 function PaneControls({ React, jsx, chatKey }) {
+  const cancelDrag = React.useRef(null);
+  React.useEffect(() => () => cancelDrag.current?.(), [chatKey]);
   const panes = React.useSyncExternalStore(subscribePanes, () => paneState, () => paneState);
   const icon = (label, glyph, action) => jsx("button", {
     type: "button",
@@ -399,7 +436,8 @@ function PaneControls({ React, jsx, chatKey }) {
         if (event.button !== 0) return;
         event.preventDefault();
         event.stopPropagation();
-        beginPointerDrag(event, chatKey);
+        cancelDrag.current?.();
+        cancelDrag.current = beginPointerDrag(event, chatKey, () => { cancelDrag.current = null; });
       },
       children: "⠿",
     }, "handle"),
@@ -702,6 +740,8 @@ export function createSplitWorkspace({
     const [hovered, setHovered] = useState(null);
     const [modHeld, setModHeld] = useState(false);
     const [resizing, setResizing] = useState(null);
+    const cancelResize = useRef(null);
+    useEffect(() => () => cancelResize.current?.(), []);
     useEffect(() => {
       const track = (event) => setModHeld(isModKey(event));
       const clear = () => setModHeld(false);
@@ -720,6 +760,7 @@ export function createSplitWorkspace({
     // With MOD every divider on the same line moves. The drag runs on window
     // listeners, so it continues when the swap renders new divider elements.
     function startResize(event, grabbed, segments) {
+      cancelResize.current?.();
       const whole = isModKey(event);
       const bounds = root.current.getBoundingClientRect();
       const horizontal = grabbed.axis === "x";
@@ -739,7 +780,7 @@ export function createSplitWorkspace({
       const ids = new Set(whole ? linkedSegments(segments, grabbed).map((member) => member.id)
         : [grabbed.part ? [...grabbed.path, grabbed.part].join(".") : grabbed.id]);
       setResizing(ids);
-      const move = (next) => {
+      const { move, finish } = frameMove((next) => {
         const at = horizontal
           ? (next.clientX - bounds.left) / bounds.width * 100
           : (next.clientY - bounds.top) / bounds.height * 100;
@@ -752,13 +793,18 @@ export function createSplitWorkspace({
           }
           return { ...current, tree };
         });
-      };
-      const stop = () => {
+      });
+      const stop = (event) => {
+        finish(event?.type === "pointerup");
+        cancelResize.current = null;
+        window.removeEventListener("blur", stop);
         window.removeEventListener("pointermove", move);
         window.removeEventListener("pointerup", stop);
         window.removeEventListener("pointercancel", stop);
-        setResizing(null);
+        if (event) setResizing(null);
       };
+      cancelResize.current = stop;
+      window.addEventListener("blur", stop);
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", stop);
       window.addEventListener("pointercancel", stop);

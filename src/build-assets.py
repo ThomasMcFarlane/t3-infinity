@@ -326,7 +326,7 @@ def main(argv=None):
             'const hideSuffix=shouldHideOrchestratorSuffix(effSec,trialSections.hideOrchestratorSuffix);'
             'const rowCompact=!inTrialShelf&&isSectionCompact(n,trialSections.compactSections);'
             'const effectiveLayout=trialLayout??(rowCompact?orchestratorCardLayout:void 0);'
-            'const key=RX(thread),grp=trialOrchestratorGroupsByKey.get(key);'
+            'const key=RX(thread),grp=trialRowGroup(key);'
             'const suppressParentPending=Boolean(trialSuppressSubagentPending||(!inTrialShelf&&isOrchestratorThread(thread)&&shouldSuppressSubagentPending(grp,trialAllPendingKeys)));'
             'const forceTopLevelNeedsInput=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialAllPendingKeys)&&hasDescendantKey(grp,trialPendingInputKeys));'
             'const forceTopLevelNeedsApproval=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialAllPendingKeys)&&hasDescendantKey(grp,trialPendingApprovalKeys));'
@@ -359,6 +359,10 @@ def main(argv=None):
         # Left sidebar search overhaul (mo-vjkx3m): compute search classification and
         # visible keyboard-navigation order before `gi` so ArrowUp/ArrowDown/Enter and
         # aria-activedescendant operate strictly on visible rows in displayed order.
+        # During search, trialRowGroup hides expanded children. Matching children have their own section.
+        # Keep the message hook mounted but idle. Only explicit references need upstream ranking.
+        replace_once('On=e2(nt,Ke,', 'On=e2(nt,``,')
+        replace_once('h_(Zr,Ke,', 'h_(Zr,sidebarReferenceQuery(Ke),')
         replace_once(
             'gi=Xt?Je:pi.map(Hde)',
             '''trialSearchExtraState=(0,Z.useState)(!1),trialSearchShowExtra=trialSearchExtraState[0],setTrialSearchShowExtra=trialSearchExtraState[1],
@@ -401,17 +405,15 @@ def main(argv=None):
               matchedThreads:pi,
               allThreads:trialSearchPool,
               settledKeys:Tr,
-              contentMatchKeys:new Set(ui.keys),
+              projectGroups:wn.length?wn:Wt,
               nestedChildKeys:trialNestedChildKeys,
               isOrchestrator:isOrchestratorThread,
               isFork:isForkThread,
               isSubagent:isSubagentThread,
               getKey:RX,
-              getContentKey:e=>S1({environmentId:e.environmentId,threadId:e.id}),
-              getProjectTitle:$r,
-              getEnvironmentLabel:ni,
             }):null,
             trialSearchActive=Boolean(Yt&&trialSearchState),
+            trialRowGroup=key=>trialSearchActive?null:trialOrchestratorGroupsByKey.get(key),
             trialActiveMatchKeys=trialSearchActive?trialSearchState.activeTopLevelKeys:null,
             trialSearchPendingGroups=trialActiveMatchKeys
               ?trialPendingGroupsAll.filter(g=>trialActiveMatchKeys.has(lc(Nd(g.ref.environmentId,g.ref.threadId))))
@@ -540,7 +542,7 @@ def main(argv=None):
               const trialPendingCompact=isSectionCompact("pending",trialSections.compactSections);
               const trialPendingLayout=trialPendingCompact?orchestratorCardLayout:void 0;
               for(const group of trialPendingGroups){
-                const key=lc(Nd(group.ref.environmentId,group.ref.threadId)),thread=trialThreadByKey.get(key),orchGroup=trialOrchestratorGroupsByKey.get(key);
+                const key=lc(Nd(group.ref.environmentId,group.ref.threadId)),thread=trialThreadByKey.get(key),orchGroup=trialRowGroup(key);
                 if(!trialPendingExpanded&&!shownInView(key,Vt)&&!orchGroup?.hasActiveDescendant&&!trialDraftKeys.has(key)&&!orchGroup?.hasDraftDescendant)continue;
                 if(thread){
                   const pendingThread=trialPendingThread(thread);
@@ -577,7 +579,7 @@ def main(argv=None):
                   });
               for(const entry of visibleEntries){
                 const {key,thread,section}=entry;
-                const orchGroup=trialOrchestratorGroupsByKey.get(key);
+                const orchGroup=trialRowGroup(key);
                 const rowIsPending=Boolean(customGroup.keepPendingInGroup&&(entry.isPending||trialAllPendingKeys.has(key)||orchGroup?.isPending||orchGroup?.hasPendingDescendant));
                 if(isOrchestratorThread(thread)||(orchGroup&&orchGroup.children.length>0)){
                   const suppressParentPending=shouldSuppressSubagentPending(orchGroup,trialAllPendingKeys);
@@ -629,8 +631,8 @@ def main(argv=None):
                 archived:trialSearchState.archived,
                 showExtra:trialSearchShowExtra,
                 onToggleShowExtra:()=>setTrialSearchShowExtra(v=>!v),
-                isPending:On.isPending,
-                failed:On.failed,
+                onOpenProject:Mn,
+                projects:trialSearchState.projects,
                 isSectionExpanded:trialSearchSecExpanded,
                 onToggleSection:trialToggleSearchSec,
                 renderHeader:(id,key,label,count,exp,onTog)=>(0,Q.jsx)("li",{
@@ -865,7 +867,7 @@ def main(argv=None):
             'const hideSuffix=shouldHideOrchestratorSuffix(effSec,trialSections.hideOrchestratorSuffix);'
             'const rowCompact=!inTrialShelf&&isSectionCompact(n,trialSections.compactSections);'
             'const effectiveLayout=trialLayout??(rowCompact?orchestratorCardLayout:void 0);'
-            'const key=$Z(thread),grp=trialOrchestratorGroupsByKey.get(key);'
+            'const key=$Z(thread),grp=trialRowGroup(key);'
             'const suppressParentPending=Boolean(trialSuppressSubagentPending||(!inTrialShelf&&isOrchestratorThread(thread)&&shouldSuppressSubagentPending(grp,trialAllPendingKeys)));'
             'const forceTopLevelNeedsInput=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialAllPendingKeys)&&hasDescendantKey(grp,trialPendingInputKeys));'
             'const forceTopLevelNeedsApproval=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialAllPendingKeys)&&hasDescendantKey(grp,trialPendingApprovalKeys));'
@@ -893,6 +895,10 @@ def main(argv=None):
             'let _;return t[23]!==e.children||t[24]!==a||t[25]!==g||t[26]!==d||t[27]!==f?(_=(0,Q.jsx)(`li`,{ref:a,"data-thread-selection-safe":!0,"data-testid":d,className:f,style:g,children:e.children}),t[23]=e.children,t[24]=a,t[25]=g,t[26]=d,t[27]=f,t[28]=_):_=t[28],_',
             'const trialStyle=e.style?{...e.style,...g}:g;return (0,Q.jsx)(`li`,{ref:a,"data-thread-selection-safe":!0,"data-testid":d,className:f,style:trialStyle,"data-t3-section-compact":e["data-t3-section-compact"],"data-t3-section-pinned":e["data-t3-section-pinned"],"data-t3-sticky-kind":e["data-t3-sticky-kind"],children:e.children})',
         )
+        # During search, trialRowGroup hides expanded children. Matching children have their own section.
+        # Keep the message hook mounted but idle. Only explicit references need upstream ranking.
+        replace_once('Fn=Dy(st,Ze,', 'Fn=Dy(st,``,')
+        replace_once('v1(di,Ze,', 'v1(di,sidebarReferenceQuery(Ze),')
         replace_once(
             'ki=en?$e:Ei.map(Gae)',
             '''trialSearchExtraState=(0,Z.useState)(!1),trialSearchShowExtra=trialSearchExtraState[0],setTrialSearchShowExtra=trialSearchExtraState[1],
@@ -929,23 +935,21 @@ def main(argv=None):
               g=>Hn(C(g.ref.environmentId,g.ref.threadId)),
             ),
             trialNestedChildKeys=$t?collectNestedChildKeys(trialOrchestratorGroupsByKey):null,
-            trialSearchPool=$t?filterSearchCandidatePool(an,{scopedProjectKeys:Qe}):[],
+            trialSearchPool=$t?filterSearchCandidatePool(an,{scopedProjectKeys:_n}):[],
             trialSearchState=$t?classifySidebarSearchMatches({
               query:Ze,
               matchedThreads:Ei,
               allThreads:trialSearchPool,
               settledKeys:Ir,
-              contentMatchKeys:new Set(Oi.keys()),
+              projectGroups:gn.length?gn:qt,
               nestedChildKeys:trialNestedChildKeys,
               isOrchestrator:isOrchestratorThread,
               isFork:isForkThread,
               isSubagent:isSubagentThread,
               getKey:$Z,
-              getContentKey:e=>Yg({environmentId:e.environmentId,threadId:e.id}),
-              getProjectTitle:pi,
-              getEnvironmentLabel:hi,
             }):null,
             trialSearchActive=Boolean($t&&trialSearchState),
+            trialRowGroup=key=>trialSearchActive?null:trialOrchestratorGroupsByKey.get(key),
             trialActiveMatchKeys=trialSearchActive?trialSearchState.activeTopLevelKeys:null,
             trialSearchPendingGroups=trialActiveMatchKeys
               ?trialPendingGroupsAll.filter(g=>trialActiveMatchKeys.has(Hn(C(g.ref.environmentId,g.ref.threadId))))
@@ -1076,7 +1080,7 @@ def main(argv=None):
           const trialPendingCompact=isSectionCompact("pending",trialSections.compactSections);
           const trialPendingLayout=trialPendingCompact?orchestratorCardLayout:void 0;
           for(const group of trialPendingGroups){
-            const key=Hn(C(group.ref.environmentId,group.ref.threadId)),thread=trialThreadByKey.get(key),orchGroup=trialOrchestratorGroupsByKey.get(key);
+            const key=Hn(C(group.ref.environmentId,group.ref.threadId)),thread=trialThreadByKey.get(key),orchGroup=trialRowGroup(key);
             if(!trialPendingExpanded&&!shownInView(key,Ht)&&!orchGroup?.hasActiveDescendant&&!trialDraftKeys.has(key)&&!orchGroup?.hasDraftDescendant)continue;
             if(thread){
               const pendingThread=trialPendingThread(thread);
@@ -1113,7 +1117,7 @@ def main(argv=None):
               });
           for(const entry of visibleEntries){
             const {key,thread,section}=entry;
-            const orchGroup=trialOrchestratorGroupsByKey.get(key);
+            const orchGroup=trialRowGroup(key);
             const rowIsPending=Boolean(customGroup.keepPendingInGroup&&(entry.isPending||trialAllPendingKeys.has(key)||orchGroup?.isPending||orchGroup?.hasPendingDescendant));
             if(isOrchestratorThread(thread)||(orchGroup&&orchGroup.children.length>0)){
               const suppressParentPending=shouldSuppressSubagentPending(orchGroup,trialAllPendingKeys);
@@ -1165,8 +1169,8 @@ def main(argv=None):
             archived:trialSearchState.archived,
             showExtra:trialSearchShowExtra,
             onToggleShowExtra:()=>setTrialSearchShowExtra(v=>!v),
-            isPending:Fn.isPending,
-            failed:Fn.failed,
+            onOpenProject:zn,
+            projects:trialSearchState.projects,
             isSectionExpanded:trialSearchSecExpanded,
             onToggleSection:trialToggleSearchSec,
             renderHeader:(id,key,label,count,exp,onTog)=>(0,Q.jsx)("li",{
@@ -1195,6 +1199,9 @@ def main(argv=None):
             r({$_hash:"eb4f2c6e1a9d7035",$_tree:"Everything else",context:"sidebar section"}),
             rr.length,trialEverythingExpanded,()=>toggleSection("everything")),
           trialEverythingExpanded,Ht,{draftKeys:trialDraftKeys,orchestratorGroupsByKey:trialOrchestratorGroupsByKey}))if(e.kind==="trial-header")a.push(e.element);else ''')
+    # Draft sessions do not have searchable thread titles.
+    replace_once('a=[(0,Q.jsx)(' + ('kue' if is_0117 else 'Vne') + ',{draftIds:',
+                 'a=trialSearchActive?[]:[(0,Q.jsx)(' + ('kue' if is_0117 else 'Vne') + ',{draftIds:')
     # The trial's changed modules no longer correspond to upstream source maps.
     source_map = re.compile(r"\n//# sourceMappingURL=[^\n]+$")
     def write_changed(path, text):

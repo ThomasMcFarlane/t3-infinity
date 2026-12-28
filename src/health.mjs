@@ -48,7 +48,7 @@ const key = createPublicKey({
 const watchSignature = Buffer.from(watch.headers[proofHeader], "base64url");
 let connected = false;
 for await (const chunk of watch) {
-  if (watch.statusCode !== 200 || watch.headers["content-type"] !== "text/event-stream" ||
+  if (watch.statusCode !== 200 || !watch.headers["content-type"]?.startsWith("text/event-stream") ||
       key.asymmetricKeyType !== keyType || !verify(null, proof(challenge, instance), key, watchSignature) ||
       !chunk.length) throw new Error("Desktop watch verification failed");
   connected = true;

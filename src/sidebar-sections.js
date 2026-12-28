@@ -2998,7 +2998,7 @@ function buildVisibilityForNode(parentKey, childNodes, { parentExpanded, subagen
       regularChildren,
       subagentChildren,
       visibleChildren,
-      hiddenSubagentCount: subagentChildren.filter((c) => !visibleChildren.includes(c)).length,
+      hiddenSubagentCount: subagentChildren.length - visibleChildren.filter(child => child.isSubagent).length,
       subagentsExpanded,
       hasSubagentToggle: false,
     };
@@ -3645,6 +3645,19 @@ export function partitionSidebarThreads({
     if (fallback) {
       candidateByKey.set(key, fallback);
       candidatePoolSectionByKey.set(key, "active");
+    }
+  }
+
+  // Reconcile session caches with the full shell inventory, including
+  // collapsed rows. A reconnect can temporarily supply only section stubs.
+  if (allListByKey.size && (!connected || connected.size)) {
+    for (const cache of [observedStatusChanged, knownOrchestratorKeys]) {
+      for (const key of cache.keys()) {
+        if (allListByKey.has(key) || candidateByKey.has(key)) continue;
+        // An offline environment may be missing from a partial snapshot.
+        if (connected && !connected.has(key.split(":", 1)[0])) continue;
+        cache.delete(key);
+      }
     }
   }
 
@@ -4855,6 +4868,8 @@ export function partitionSidebarThreads({
   for (const thread of outputResult.working) lastThreadSectionByKey.set(getKey(thread), "working");
   for (const thread of outputResult.snoozed) lastThreadSectionByKey.set(getKey(thread), "snoozed");
   for (const thread of outputResult.settled) lastThreadSectionByKey.set(getKey(thread), "settled");
+  // Both fresh and frozen groups derive visibleChildren from children.
+  // Descending both arrays doubles the work at every expanded level.
   const recordNestedChildKeys = (children) => {
     if (!Array.isArray(children)) return;
     for (const child of children) {
@@ -4862,12 +4877,10 @@ export function partitionSidebarThreads({
         lastThreadSectionByKey.set(child.key, null);
       }
       if (Array.isArray(child?.children)) recordNestedChildKeys(child.children);
-      if (Array.isArray(child?.visibleChildren)) recordNestedChildKeys(child.visibleChildren);
     }
   };
   for (const group of outputResult.orchestratorGroupsByKey.values()) {
     recordNestedChildKeys(group.children);
-    recordNestedChildKeys(group.visibleChildren);
   }
 
   return outputResult;
@@ -6360,8 +6373,14 @@ export function CustomGroupCreator({ React, jsx, createPortal = null }) {
     };
 
     if (!mountButton() && typeof MutationObserver !== "undefined") {
-      bodyObserver = new MutationObserver(() => {
-        if (mountButton()) {
+      bodyObserver = new MutationObserver((records) => {
+        // Mobile can leave the sidebar unmounted while a transcript streams.
+        // Only a newly inserted menu (or its wrapper) can satisfy the lookup.
+        const menu = '[data-sidebar="menu"]';
+        const inserted = records.some(record => Array.from(record.addedNodes).some(
+          node => node.matches?.(menu) || node.querySelector?.(menu),
+        ));
+        if (inserted && mountButton()) {
           bodyObserver?.disconnect();
           bodyObserver = null;
         }
