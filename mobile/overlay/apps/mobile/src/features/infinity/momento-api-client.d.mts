@@ -138,12 +138,40 @@ export function resolveDurationControlSpec(control: unknown): {
   allowCustom: boolean;
   stops: number[];
 } | null;
+export function resolveMemoryControlSpec(control: unknown): {
+  label: string;
+  allowCustom: boolean;
+  requestedBytes: number;
+  minBytes: number;
+  maxBytes: number;
+  stepBytes: number;
+  hasOptions: boolean;
+  stops: number[];
+  sliderMinBytes: number;
+  sliderMaxBytes: number;
+} | null;
+export function resolveCpuControlSpec(control: unknown): {
+  label: string;
+  allowCustom: boolean;
+  requestedMilli: number;
+  minMilli: number;
+  maxMilli: number;
+  stepMilli: number;
+  hasOptions: boolean;
+  stops: number[];
+  sliderMinMilli: number;
+  sliderMaxMilli: number;
+} | null;
 export function buildApprovalAnswerBody(
   question: Question,
   options: {
     decision: "approved" | "denied";
     reason: string;
-    grantedOverrides?: { duration_seconds: number };
+    grantedOverrides?: {
+      duration_seconds?: number;
+      memory_bytes?: number;
+      cpu_millis?: number;
+    };
   },
 ): unknown;
 export const DEFAULT_DRAFT_SAVE_DEBOUNCE_MS: number;

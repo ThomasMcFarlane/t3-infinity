@@ -13,7 +13,9 @@ import {
   buildFeedItems,
   createMomentoApiClient,
   isQuestionDetail,
+  resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveMemoryControlSpec,
   normalizeMomentoQuestion,
   extractThreadIdFromLink,
   parseScopedThreadId,
@@ -1386,6 +1388,8 @@ test("mo-b2j0lj: malformed controls prevent both publication and approval decisi
     await assert.rejects(client.listQuestions(), /Invalid Momento questions page/);
     assert.equal(isQuestionDetail(invalid, invalid.id), false);
     assert.equal(resolveDurationControlSpec(control), null);
+    assert.equal(resolveMemoryControlSpec(control), null);
+    assert.equal(resolveCpuControlSpec(control), null);
     for (const decision of ["approved", "denied"]) {
       assert.throws(() => buildApprovalAnswerBody(invalid, { decision }), /Invalid Momento approval controls/);
     }
@@ -1546,4 +1550,138 @@ test("mo-b2j0lj: a busy stream cannot amplify question GET retries or erase mobi
       stop();
     }
   }
+});
+
+test("mo-f3t2jh: resolveMemoryControlSpec and resolveCpuControlSpec handle ranges, discrete options, and legacy CPU aliases", () => {
+  const gib = 1024 ** 3;
+  const memRange = resolveMemoryControlSpec({
+    type: "memory_slider",
+    label: "RAM limit",
+    requested_bytes: 4 * gib,
+    min_bytes: 1 * gib,
+    max_bytes: 16 * gib,
+    step_bytes: 1 * gib,
+  });
+  assert.ok(memRange);
+  assert.equal(memRange.label, "RAM limit");
+  assert.equal(memRange.requestedBytes, 4 * gib);
+  assert.equal(memRange.minBytes, 1 * gib);
+  assert.equal(memRange.maxBytes, 16 * gib);
+  assert.equal(memRange.stepBytes, 1 * gib);
+  assert.equal(memRange.hasOptions, false);
+  assert.ok(memRange.stops.includes(1 * gib));
+  assert.ok(memRange.stops.includes(4 * gib));
+  assert.ok(memRange.stops.includes(16 * gib));
+  assert.ok(memRange.stops.some((v) => v < 4 * gib), "allows sliding below requested_bytes");
+  assert.ok(memRange.stops.some((v) => v > 4 * gib), "allows sliding above requested_bytes");
+
+  const memNoBounds = resolveMemoryControlSpec({
+    type: "memory_slider",
+    requested_bytes: 4 * gib,
+  });
+  assert.ok(memNoBounds);
+  assert.ok(memNoBounds.sliderMinBytes < 4 * gib);
+  assert.ok(memNoBounds.sliderMaxBytes > 4 * gib);
+
+  const memDiscrete = resolveMemoryControlSpec({
+    type: "memory_slider",
+    requested_bytes: 4 * gib,
+    options_bytes: [2 * gib, 4 * gib, 8 * gib, 16 * gib],
+  });
+  assert.ok(memDiscrete);
+  assert.equal(memDiscrete.hasOptions, true);
+  assert.deepEqual(memDiscrete.stops, [2 * gib, 4 * gib, 8 * gib, 16 * gib]);
+
+  const cpuRange = resolveCpuControlSpec({
+    type: "cpu_slider",
+    label: "CPU cores",
+    requested_milli: 2000,
+    min_milli: 500,
+    max_milli: 8000,
+    step_milli: 500,
+  });
+  assert.ok(cpuRange);
+  assert.equal(cpuRange.label, "CPU cores");
+  assert.equal(cpuRange.requestedMilli, 2000);
+  assert.equal(cpuRange.minMilli, 500);
+  assert.equal(cpuRange.maxMilli, 8000);
+  assert.ok(cpuRange.stops.some((v) => v < 2000), "allows sliding below requested_milli");
+  assert.ok(cpuRange.stops.some((v) => v > 2000), "allows sliding above requested_milli");
+
+  const cpuLegacy = resolveCpuControlSpec({
+    type: "cpu_slider",
+    requested_milli: 2000,
+    min_millis: 500,
+    max_millis: 4000,
+    options_millis: [500, 1000, 2000, 4000],
+  });
+  assert.ok(cpuLegacy);
+  assert.deepEqual(cpuLegacy.stops, [500, 1000, 2000, 4000]);
+
+  assert.equal(resolveMemoryControlSpec({ type: "memory_slider", requested_bytes: 4 * gib, step_bytes: 0 }), null);
+  assert.equal(resolveMemoryControlSpec({ type: "memory_slider", requested_bytes: 4 * gib, options_bytes: [-1] }), null);
+  assert.equal(resolveCpuControlSpec({ type: "cpu_slider", requested_milli: 1000, step_milli: 100, step_millis: 200 }), null);
+});
+
+test("mo-f3t2jh: buildApprovalAnswerBody honours validated grantedOverrides for memory_bytes and cpu_millis", () => {
+  const gib = 1024 ** 3;
+  const question = {
+    id: "q-res-1",
+    status: "open",
+    approval: {
+      title: "Resize sandbox",
+      controls: [
+        { type: "memory_slider", requested_bytes: 4 * gib, min_bytes: 1 * gib, max_bytes: 16 * gib, step_bytes: gib },
+        { type: "cpu_slider", requested_milli: 2000, min_milli: 500, max_milli: 8000, step_milli: 500 },
+      ],
+    },
+  };
+
+  assert.deepEqual(buildApprovalAnswerBody(question, { decision: "approved" }).approval_decision.granted, {
+    memory_bytes: 4 * gib,
+    cpu_millis: 2000,
+  });
+
+  // Valid overrides both below and above requested
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, {
+      decision: "approved",
+      grantedOverrides: { memory_bytes: 8 * gib, cpu_millis: 1000 },
+    }).approval_decision.granted,
+    { memory_bytes: 8 * gib, cpu_millis: 1000 },
+  );
+
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, {
+      decision: "approved",
+      grantedOverrides: { memory_bytes: 2 * gib, cpu_millis: 6000 },
+    }).approval_decision.granted,
+    { memory_bytes: 2 * gib, cpu_millis: 6000 },
+  );
+
+  // Invalid / out-of-bounds overrides fall back to requested values
+  for (const badOverride of [
+    { memory_bytes: 0, cpu_millis: -500 },
+    { memory_bytes: 512 * 1024 ** 2, cpu_millis: 100 },
+    { memory_bytes: 32 * gib, cpu_millis: 16000 },
+    { memory_bytes: NaN, cpu_millis: Infinity },
+    { memory_bytes: "8589934592", cpu_millis: "4000" },
+  ]) {
+    assert.deepEqual(
+      buildApprovalAnswerBody(question, {
+        decision: "approved",
+        grantedOverrides: badOverride,
+      }).approval_decision.granted,
+      { memory_bytes: 4 * gib, cpu_millis: 2000 },
+    );
+  }
+
+  // Declining never grants resources even if overrides are passed
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, {
+      decision: "declined",
+      grantedOverrides: { memory_bytes: 8 * gib, cpu_millis: 4000 },
+    }).approval_decision.granted,
+    {},
+  );
 });

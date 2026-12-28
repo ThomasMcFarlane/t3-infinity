@@ -18,7 +18,9 @@ import {
   isQuestionDetail,
   isQuestionExpired as expired,
   resolveApprovalOptions,
+  resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveMemoryControlSpec,
   validateQuestionDrafts,
   type Draft,
   type Uploaded,
@@ -282,14 +284,34 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const spec = resolveDurationControlSpec(
     q.approval?.controls?.find((c) => c?.type === "duration_select"),
   );
+  const memSpec = resolveMemoryControlSpec(
+    q.approval?.controls?.find((c) => c?.type === "memory_slider"),
+  );
+  const cpuSpec = resolveCpuControlSpec(
+    q.approval?.controls?.find((c) => c?.type === "cpu_slider"),
+  );
   const [duration, setDuration] = useState(String(spec?.requestedSecs ?? ""));
+  const [memory, setMemory] = useState(String(memSpec?.requestedBytes ?? ""));
+  const [cpu, setCpu] = useState(String(cpuSpec?.requestedMilli ?? ""));
   const seconds = Number(duration);
+  const memoryBytes = Number(memory);
+  const cpuMillis = Number(cpu);
   const invalid =
-    spec &&
-    (!Number.isSafeInteger(seconds) ||
-      seconds < spec.minSecs ||
-      (spec.maxSecs !== null && seconds > spec.maxSecs) ||
-      (!spec.allowCustom && !spec.stops.includes(seconds)));
+    (spec &&
+      (!Number.isSafeInteger(seconds) ||
+        seconds < spec.minSecs ||
+        (spec.maxSecs !== null && seconds > spec.maxSecs) ||
+        (!spec.allowCustom && !spec.stops.includes(seconds)))) ||
+    (memSpec &&
+      (!Number.isSafeInteger(memoryBytes) ||
+        memoryBytes <= 0 ||
+        memoryBytes < memSpec.minBytes ||
+        memoryBytes > memSpec.maxBytes)) ||
+    (cpuSpec &&
+      (!Number.isSafeInteger(cpuMillis) ||
+        cpuMillis <= 0 ||
+        cpuMillis < cpuSpec.minMilli ||
+        cpuMillis > cpuSpec.maxMilli));
   const flush = useCallback(() => {
     clearTimeout(timer.current);
     const changes = pending.current;
@@ -314,7 +336,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
       if (!validation.valid && !attachmentOnly) throw new Error(validation.error);
     }
     if (action === "approved" && (invalid || expired(q))) {
-      throw new Error("Check the grant duration and expiry.");
+      throw new Error("Check the grant controls and expiry.");
     }
   }
   async function submit(action: "answer" | "dismiss" | "approved" | "denied") {
@@ -334,14 +356,22 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           ...(files.length ? { attachments: files } : {}),
         });
       } else {
+        const grantedOverrides: {
+          duration_seconds?: number;
+          memory_bytes?: number;
+          cpu_millis?: number;
+        } = {};
+        if (action === "approved") {
+          if (spec) grantedOverrides.duration_seconds = seconds;
+          if (memSpec) grantedOverrides.memory_bytes = memoryBytes;
+          if (cpuSpec) grantedOverrides.cpu_millis = cpuMillis;
+        }
         await client.answerQuestion(
           q.id,
           buildApprovalAnswerBody(q, {
             reason,
             decision: action,
-            ...(action === "approved" && spec
-              ? { grantedOverrides: { duration_seconds: seconds } }
-              : {}),
+            ...(Object.keys(grantedOverrides).length > 0 ? { grantedOverrides } : {}),
           }),
         );
       }
@@ -397,6 +427,48 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                 />
               )}
               {invalid && <Text>Enter a valid duration before approval.</Text>}
+            </>
+          )}
+          {memSpec && (
+            <>
+              <Text>{memSpec.label} · bytes</Text>
+              <View className="flex-row flex-wrap gap-2">
+                {memSpec.stops.slice(0, 6).map((stop) => (
+                  <Choice
+                    key={stop}
+                    label={`${Math.round(stop / (1024 ** 2))} MiB`}
+                    selected={stop === memoryBytes}
+                    onPress={() => setMemory(String(stop))}
+                  />
+                ))}
+              </View>
+              <Input
+                accessibilityLabel="Memory in bytes"
+                keyboardType="number-pad"
+                value={memory}
+                onChangeText={setMemory}
+              />
+            </>
+          )}
+          {cpuSpec && (
+            <>
+              <Text>{cpuSpec.label} · millicores</Text>
+              <View className="flex-row flex-wrap gap-2">
+                {cpuSpec.stops.slice(0, 6).map((stop) => (
+                  <Choice
+                    key={stop}
+                    label={`${(stop / 1000).toFixed(2).replace(/\.?0+$/, "")} cores`}
+                    selected={stop === cpuMillis}
+                    onPress={() => setCpu(String(stop))}
+                  />
+                ))}
+              </View>
+              <Input
+                accessibilityLabel="CPU in millicores"
+                keyboardType="number-pad"
+                value={cpu}
+                onChangeText={setCpu}
+              />
             </>
           )}
           <Input

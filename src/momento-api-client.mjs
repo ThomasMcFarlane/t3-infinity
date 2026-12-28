@@ -1057,18 +1057,8 @@ function validResourceRequest(requested, min, max) {
 
 function validApprovalControl(control) {
   if (control?.type === "duration_select") return resolveDurationControlSpec(control) !== null;
-  if (!isRecord(control) || !optionalText(control.id) || !optionalText(control.label)) return false;
-  if (control.type === "memory_slider") {
-    return validResourceRequest(control.requested_bytes, control.min_bytes, control.max_bytes);
-  }
-  if (control.type === "cpu_slider") {
-    // Accept legacy CPU bounds, but require the same request the pill displays.
-    const { min_milli: min = control.min_millis, max_milli: max = control.max_millis } = control;
-    return (control.requested_millis === undefined || control.requested_millis === control.requested_milli)
-      && (control.min_millis === undefined || control.min_millis === min)
-      && (control.max_millis === undefined || control.max_millis === max)
-      && validResourceRequest(control.requested_milli, min, max);
-  }
+  if (control?.type === "memory_slider") return resolveMemoryControlSpec(control) !== null;
+  if (control?.type === "cpu_slider") return resolveCpuControlSpec(control) !== null;
   return false;
 }
 
@@ -3135,6 +3125,210 @@ export function resolveDurationControlSpec(control) {
   };
 }
 
+function deriveMemoryStepBytes(rangeBytes) {
+  const mib = 1024 ** 2;
+  const gib = 1024 ** 3;
+  if (rangeBytes >= 64 * gib) return gib;
+  if (rangeBytes >= 16 * gib) return 512 * mib;
+  if (rangeBytes >= 4 * gib) return 256 * mib;
+  if (rangeBytes >= 2 * gib) return 128 * mib;
+  if (rangeBytes >= 512 * mib) return 64 * mib;
+  if (rangeBytes >= 64 * mib) return 16 * mib;
+  if (rangeBytes >= mib) return mib;
+  if (rangeBytes >= 1024) return 1024;
+  return 1;
+}
+
+function deriveCpuStepMilli(rangeMilli) {
+  if (rangeMilli >= 8000) return 500;
+  if (rangeMilli >= 2000) return 250;
+  if (rangeMilli >= 500) return 100;
+  if (rangeMilli >= 100) return 50;
+  return 1;
+}
+
+function buildLinearRangeStops(minVal, maxVal, stepVal, requestedVal, maxStops = 512) {
+  const positiveMin = Math.max(1, minVal);
+  const stops = new Set();
+  if (requestedVal >= positiveMin && requestedVal <= maxVal) stops.add(requestedVal);
+  if (maxVal >= positiveMin) stops.add(maxVal);
+  if (minVal > 0 && minVal <= maxVal) stops.add(minVal);
+  const effectiveStep = stepVal > 0 ? stepVal : 1;
+  const span = Math.max(0, maxVal - positiveMin);
+  const count = span > 0 ? Math.ceil(span / effectiveStep) : 0;
+  const stride = count > maxStops ? Math.ceil(count / maxStops) : 1;
+  const actualStep = effectiveStep * stride;
+  if (span > 0) {
+    const start = minVal === 0 ? actualStep : Math.ceil(positiveMin / actualStep) * actualStep;
+    for (let v = start; v < maxVal; v += actualStep) {
+      if (v > 0) stops.add(v);
+      if (stops.size > maxStops + 4) break;
+    }
+  }
+  const sorted = [...stops].filter((v) => Number.isSafeInteger(v) && v > 0 && v <= maxVal).sort((a, b) => a - b);
+  return sorted.length > 0 ? sorted : [requestedVal];
+}
+
+function parsePositiveOverrideInBounds(value, min, max) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  const rounded = Math.round(value);
+  if (!Number.isSafeInteger(rounded) || rounded <= 0) return null;
+  if (min != null && rounded < min) return null;
+  if (max != null && rounded > max) return null;
+  return rounded;
+}
+
+function validOptionalPositiveInt(value) {
+  return value === undefined || value === null || positiveSafeInt(value);
+}
+
+/**
+ * Resolve a Momento `memory_slider` approval control.
+ * Supports `{ id, type: "memory_slider", label, requested_bytes, min_bytes, max_bytes, step_bytes, options_bytes[], allow_custom }`.
+ */
+export function resolveMemoryControlSpec(control) {
+  if (control?.type !== "memory_slider" || !isRecord(control)) return null;
+  if (!optionalText(control.id) || !optionalText(control.label)) return null;
+  if (!optionalBoolean(control.allow_custom)) return null;
+  if (!validResourceRequest(control.requested_bytes, control.min_bytes, control.max_bytes)) return null;
+  if (!validOptionalPositiveInt(control.step_bytes)) return null;
+  if (!optionalList(control.options_bytes, positiveSafeInt)) return null;
+
+  const requestedBytes = control.requested_bytes;
+  const allowCustom = control.allow_custom === true;
+  const label = typeof control.label === "string" && control.label.trim()
+    ? control.label.trim()
+    : "Memory limit";
+
+  const rawOptionList = Array.isArray(control.options_bytes) ? control.options_bytes : [];
+  const optionMin = rawOptionList.length > 0 ? Math.min(...rawOptionList) : requestedBytes;
+  const optionMax = rawOptionList.length > 0 ? Math.max(...rawOptionList) : requestedBytes;
+  const hasExplicitMin = control.min_bytes !== undefined;
+  const hasExplicitMax = control.max_bytes !== undefined;
+  const minBytes = hasExplicitMin
+    ? control.min_bytes
+    : Math.max(1, Math.min(requestedBytes, optionMin, Math.floor(requestedBytes / 2)));
+  const maxBytes = hasExplicitMax
+    ? control.max_bytes
+    : Math.max(
+      optionMax,
+      Number.isSafeInteger(requestedBytes * 2) ? requestedBytes * 2 : Number.MAX_SAFE_INTEGER,
+    );
+  if (minBytes > maxBytes) return null;
+
+  const optionStops = rawOptionList.length > 0
+    ? [...new Set(rawOptionList.filter((v) => v >= minBytes && v <= maxBytes && v > 0))].sort((a, b) => a - b)
+    : [];
+
+  let stops;
+  let stepBytes;
+  if (optionStops.length > 0) {
+    const merged = allowCustom ? [...optionStops, requestedBytes] : optionStops;
+    stops = [...new Set(merged.filter((v) => v >= minBytes && v <= maxBytes && v > 0))].sort((a, b) => a - b);
+    stepBytes = control.step_bytes ?? deriveMemoryStepBytes(Math.max(0, maxBytes - minBytes));
+  } else {
+    stepBytes = control.step_bytes ?? deriveMemoryStepBytes(Math.max(0, maxBytes - minBytes));
+    stops = buildLinearRangeStops(minBytes, maxBytes, stepBytes, requestedBytes);
+  }
+  if (!stops.includes(requestedBytes) && optionStops.length === 0) {
+    stops = [...stops, requestedBytes].sort((a, b) => a - b);
+  }
+
+  return {
+    label,
+    allowCustom,
+    requestedBytes,
+    minBytes,
+    maxBytes,
+    stepBytes,
+    hasOptions: optionStops.length > 0,
+    stops,
+    sliderMinBytes: stops[0],
+    sliderMaxBytes: stops[stops.length - 1],
+  };
+}
+
+/**
+ * Resolve a Momento `cpu_slider` approval control.
+ * Supports `{ id, type: "cpu_slider", label, requested_milli, min_milli, max_milli, step_milli, options_milli[], allow_custom }`
+ * as well as legacy `requested_millis` / `min_millis` / `max_millis` / `step_millis` / `options_millis` aliases when consistent.
+ */
+export function resolveCpuControlSpec(control) {
+  if (control?.type !== "cpu_slider" || !isRecord(control)) return null;
+  if (!optionalText(control.id) || !optionalText(control.label)) return null;
+  if (!optionalBoolean(control.allow_custom)) return null;
+
+  const { min_milli: min = control.min_millis, max_milli: max = control.max_millis } = control;
+  if (control.requested_millis !== undefined && control.requested_millis !== control.requested_milli) return null;
+  if (control.min_millis !== undefined && control.min_millis !== min) return null;
+  if (control.max_millis !== undefined && control.max_millis !== max) return null;
+  if (!validResourceRequest(control.requested_milli, min, max)) return null;
+
+  const stepRaw = control.step_milli !== undefined ? control.step_milli : control.step_millis;
+  if (control.step_milli !== undefined && control.step_millis !== undefined && control.step_milli !== control.step_millis) {
+    return null;
+  }
+  if (!validOptionalPositiveInt(stepRaw)) return null;
+
+  const optsRaw = control.options_milli !== undefined ? control.options_milli : control.options_millis;
+  if (!optionalList(control.options_milli, positiveSafeInt) || !optionalList(control.options_millis, positiveSafeInt)) {
+    return null;
+  }
+
+  const requestedMilli = control.requested_milli;
+  const allowCustom = control.allow_custom === true;
+  const label = typeof control.label === "string" && control.label.trim()
+    ? control.label.trim()
+    : "CPU limit";
+
+  const rawOptionList = Array.isArray(optsRaw) ? optsRaw : [];
+  const optionMin = rawOptionList.length > 0 ? Math.min(...rawOptionList) : requestedMilli;
+  const optionMax = rawOptionList.length > 0 ? Math.max(...rawOptionList) : requestedMilli;
+  const hasExplicitMin = min !== undefined;
+  const hasExplicitMax = max !== undefined;
+  const minMilli = hasExplicitMin
+    ? min
+    : Math.max(1, Math.min(requestedMilli, optionMin, Math.floor(requestedMilli / 2)));
+  const maxMilli = hasExplicitMax
+    ? max
+    : Math.max(
+      optionMax,
+      Number.isSafeInteger(requestedMilli * 2) ? requestedMilli * 2 : Number.MAX_SAFE_INTEGER,
+    );
+  if (minMilli > maxMilli) return null;
+
+  const optionStops = rawOptionList.length > 0
+    ? [...new Set(rawOptionList.filter((v) => v >= minMilli && v <= maxMilli && v > 0))].sort((a, b) => a - b)
+    : [];
+
+  let stops;
+  let stepMilli;
+  if (optionStops.length > 0) {
+    const merged = allowCustom ? [...optionStops, requestedMilli] : optionStops;
+    stops = [...new Set(merged.filter((v) => v >= minMilli && v <= maxMilli && v > 0))].sort((a, b) => a - b);
+    stepMilli = stepRaw ?? deriveCpuStepMilli(Math.max(0, maxMilli - minMilli));
+  } else {
+    stepMilli = stepRaw ?? deriveCpuStepMilli(Math.max(0, maxMilli - minMilli));
+    stops = buildLinearRangeStops(minMilli, maxMilli, stepMilli, requestedMilli);
+  }
+  if (!stops.includes(requestedMilli) && optionStops.length === 0) {
+    stops = [...stops, requestedMilli].sort((a, b) => a - b);
+  }
+
+  return {
+    label,
+    allowCustom,
+    requestedMilli,
+    minMilli,
+    maxMilli,
+    stepMilli,
+    hasOptions: optionStops.length > 0,
+    stops,
+    sliderMinMilli: stops[0],
+    sliderMaxMilli: stops[stops.length - 1],
+  };
+}
+
 /**
  * Build the `POST /api/v1/questions/{id}/answer` body for a Momento approval question.
  * Supports structured `question.approval` requests (`approval_decision`, never `decision`)
@@ -3167,9 +3361,25 @@ export function buildApprovalAnswerBody(question, { decision = "approved", reaso
             granted.duration_seconds = overrideSecs ?? spec.requestedSecs;
           }
         } else if (control.type === "memory_slider") {
-          granted.memory_bytes = control.requested_bytes;
+          const spec = resolveMemoryControlSpec(control);
+          if (spec) {
+            const overrideBytes = parsePositiveOverrideInBounds(
+              grantedOverrides?.memory_bytes,
+              spec.minBytes,
+              spec.maxBytes,
+            );
+            granted.memory_bytes = overrideBytes ?? spec.requestedBytes;
+          }
         } else if (control.type === "cpu_slider") {
-          granted.cpu_millis = control.requested_milli;
+          const spec = resolveCpuControlSpec(control);
+          if (spec) {
+            const overrideMillis = parsePositiveOverrideInBounds(
+              grantedOverrides?.cpu_millis,
+              spec.minMilli,
+              spec.maxMilli,
+            );
+            granted.cpu_millis = overrideMillis ?? spec.requestedMilli;
+          }
         }
       }
     }

@@ -78,7 +78,9 @@ import {
   renderQuestionMarkdown,
   resolveActivityIconKind,
   resolveApprovalMetadata,
+  resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveMemoryControlSpec,
   resolvePromptOptionLayout,
   safePreviewHtml,
   safeQuestionLinkHref,
@@ -2601,6 +2603,123 @@ test("mo-2qrref: duration slider pre-positions, slides down and up past 60m, syn
   assert.equal(submitted[0].id, "q-dur-1");
   assert.equal(submitted[0].body.approval_decision.decision, "approved");
   assert.equal(submitted[0].body.approval_decision.granted.duration_seconds, 5700);
+
+  host.cleanup();
+});
+
+test("mo-f3t2jh: interactive memory_slider and cpu_slider controls render, stop propagation, and submit overrides", async () => {
+  const gib = 1024 ** 3;
+  const host = makeStatefulReact();
+  const submitted = [];
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async answerQuestion(id, body) {
+      submitted.push({ id, body });
+      return { ok: true };
+    },
+    startLiveUpdates() { return () => {}; },
+    async dismissQuestion() { return { ok: true }; },
+    async saveQuestionDraft() { return { ok: true }; },
+  };
+
+  const renderWith = (questions) => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      hostApprovalsStore: null,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: true,
+      initialQuestions: questions,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const baseQ = {
+    id: "q-res-ui-1",
+    status: "open",
+    thread_key: "hq0:t-1",
+    title: "Increase Pod Resources",
+    approval: {
+      title: "Increase pod resources",
+      summary: "Bump memory and CPU for build pod",
+      controls: [
+        {
+          type: "memory_slider",
+          label: "Memory limit",
+          requested_bytes: 4 * gib,
+          min_bytes: 1 * gib,
+          max_bytes: 16 * gib,
+          step_bytes: 1 * gib,
+        },
+        {
+          type: "cpu_slider",
+          label: "CPU limit",
+          requested_milli: 2000,
+          min_milli: 500,
+          max_milli: 8000,
+          step_milli: 500,
+        },
+      ],
+    },
+  };
+
+  const memSpec = resolveMemoryControlSpec(baseQ.approval.controls[0]);
+  const cpuSpec = resolveCpuControlSpec(baseQ.approval.controls[1]);
+  let tree = openApprovalRow(renderWith([baseQ]), () => renderWith([baseQ]), "momento:q-res-ui-1");
+
+  let memSlider = findOne(tree, (n) => n.props?.["data-t3-memory-slider"] === "q-res-ui-1");
+  let memBadge = findOne(tree, (n) => n.props?.["data-t3-memory-badge"] === "q-res-ui-1");
+  let cpuSlider = findOne(tree, (n) => n.props?.["data-t3-cpu-slider"] === "q-res-ui-1");
+  let cpuBadge = findOne(tree, (n) => n.props?.["data-t3-cpu-badge"] === "q-res-ui-1");
+
+  assert.ok(memSlider, "memory slider must render");
+  assert.ok(cpuSlider, "cpu slider must render");
+  assert.equal(memSlider.props.value, memSpec.stops.indexOf(4 * gib));
+  assert.equal(memBadge.props.children, "4 GiB");
+  assert.equal(cpuSlider.props.value, cpuSpec.stops.indexOf(2000));
+  assert.equal(cpuBadge.props.children, "2.0 cores");
+
+  // Slide memory UP above requested (8 GiB) and CPU UP above requested (4.0 cores)
+  memSlider.props.onChange({ target: { value: String(memSpec.stops.indexOf(8 * gib)) } });
+  cpuSlider.props.onChange({ target: { value: String(cpuSpec.stops.indexOf(4000)) } });
+  tree = renderWith([baseQ]);
+
+  memBadge = findOne(tree, (n) => n.props?.["data-t3-memory-badge"] === "q-res-ui-1");
+  cpuBadge = findOne(tree, (n) => n.props?.["data-t3-cpu-badge"] === "q-res-ui-1");
+  assert.equal(memBadge.props.children, "8 GiB");
+  assert.equal(memBadge.props["data-t3-memory-value"], String(8 * gib));
+  assert.equal(cpuBadge.props.children, "4.0 cores");
+  assert.equal(cpuBadge.props["data-t3-cpu-value"], "4000");
+
+  // Keyboard / click propagation stop checks
+  const memCtrl = findOne(tree, (n) => n.props?.["data-t3-memory-control"] === "q-res-ui-1");
+  const cpuCtrl = findOne(tree, (n) => n.props?.["data-t3-cpu-control"] === "q-res-ui-1");
+  memSlider = findOne(tree, (n) => n.props?.["data-t3-memory-slider"] === "q-res-ui-1");
+  cpuSlider = findOne(tree, (n) => n.props?.["data-t3-cpu-slider"] === "q-res-ui-1");
+  let stopped = 0;
+  const fakeEvent = { stopPropagation() { stopped += 1; }, preventDefault() {} };
+  memCtrl.props.onClick(fakeEvent);
+  memCtrl.props.onKeyDown(fakeEvent);
+  memSlider.props.onKeyDown(fakeEvent);
+  cpuCtrl.props.onClick(fakeEvent);
+  cpuCtrl.props.onKeyDown(fakeEvent);
+  cpuSlider.props.onKeyDown(fakeEvent);
+  assert.equal(stopped, 6);
+
+  // Submit Approve -> verifies grantedOverrides sent
+  const approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+  await approveBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].id, "q-res-ui-1");
+  assert.equal(submitted[0].body.approval_decision.decision, "approved");
+  assert.equal(submitted[0].body.approval_decision.granted.memory_bytes, 8 * gib);
+  assert.equal(submitted[0].body.approval_decision.granted.cpu_millis, 4000);
 
   host.cleanup();
 });

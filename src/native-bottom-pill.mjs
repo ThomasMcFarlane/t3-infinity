@@ -60,7 +60,9 @@ import {
   resolveAgentDisplayLabel,
   resolveApprovalOptions,
   resolveContextProjectIconUrl,
+  resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveMemoryControlSpec,
   sanitizeAspectRatio,
   sanitizeMarkdownReviewCommentOffsets,
   sanitizeMediaUrl,
@@ -101,7 +103,12 @@ import {
   subscribeTranscriptJump,
 } from "./transcript-cards.mjs";
 
-export { DEFAULT_DURATION_STOPS_SECS, resolveDurationControlSpec };
+export {
+  DEFAULT_DURATION_STOPS_SECS,
+  resolveCpuControlSpec,
+  resolveDurationControlSpec,
+  resolveMemoryControlSpec,
+};
 
 const QUESTION_TIME_MINUTE_MS = 60_000;
 const QUESTION_TIME_HOUR_MS = 3_600_000;
@@ -3750,6 +3757,22 @@ function getDurationControl(approval) {
   return null;
 }
 
+function getMemoryControl(approval) {
+  if (!approval || !Array.isArray(approval.controls)) return null;
+  for (const control of approval.controls) {
+    if (control?.type === "memory_slider") return control;
+  }
+  return null;
+}
+
+function getCpuControl(approval) {
+  if (!approval || !Array.isArray(approval.controls)) return null;
+  for (const control of approval.controls) {
+    if (control?.type === "cpu_slider") return control;
+  }
+  return null;
+}
+
 function parseNumericField(value) {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "string") {
@@ -3824,6 +3847,17 @@ function formatCpuLabel(milli) {
   const formatted = cores.toFixed(3).replace(/\.?0+$/, "");
   if (formatted === "0") return `${num}m`;
   return `${formatted} CPU`;
+}
+
+function formatCpuCoresLabel(milli) {
+  const num = parseNumericField(milli);
+  if (num === null || num <= 0) return null;
+  const cores = num / 1000;
+  if (cores < 0.01) return `${Math.round(num)}m`;
+  const formatted = Number.isInteger(cores)
+    ? `${cores.toFixed(1)}`
+    : cores.toFixed(3).replace(/\.?0+$/, "");
+  return `${formatted} ${cores === 1 ? "core" : "cores"}`;
 }
 
 function formatDetailKey(key) {
@@ -6386,6 +6420,8 @@ export function NativeBottomPill({
   const [durationSecsById, setDurationSecsById] = useState(() => ({}));
   const [durationInputById, setDurationInputById] = useState(() => ({}));
   const [durationErrorById, setDurationErrorById] = useState(() => ({}));
+  const [memoryBytesById, setMemoryBytesById] = useState(() => ({}));
+  const [cpuMillisById, setCpuMillisById] = useState(() => ({}));
   const [submittingById, setSubmittingById] = useState(() => ({}));
   const [submittingHostDecisionById, setSubmittingHostDecisionById] = useState(() => ({}));
   const [approvalError, setApprovalError] = useState(null);
@@ -11184,6 +11220,16 @@ export function NativeBottomPill({
     const selectedDurationSecs = durationSpec
       ? (durationSecsById[question.id] ?? durationSpec.requestedSecs)
       : null;
+    const memoryControl = getMemoryControl(question.approval);
+    const memorySpec = memoryControl ? resolveMemoryControlSpec(memoryControl) : null;
+    const selectedMemoryBytes = memorySpec
+      ? (memoryBytesById[question.id] ?? memorySpec.requestedBytes)
+      : null;
+    const cpuControl = getCpuControl(question.approval);
+    const cpuSpec = cpuControl ? resolveCpuControlSpec(cpuControl) : null;
+    const selectedCpuMillis = cpuSpec
+      ? (cpuMillisById[question.id] ?? cpuSpec.requestedMilli)
+      : null;
     const activeDurationError = durationSpec
       ? (question.id in durationErrorById
         ? durationErrorById[question.id]
@@ -11205,12 +11251,16 @@ export function NativeBottomPill({
     setApprovalError(null);
     try {
       const reason = approvalReasonsById[question.id] ?? "";
+      const grantedOverrides = {};
+      if (decision === "approved") {
+        if (selectedDurationSecs != null) grantedOverrides.duration_seconds = selectedDurationSecs;
+        if (selectedMemoryBytes != null) grantedOverrides.memory_bytes = selectedMemoryBytes;
+        if (selectedCpuMillis != null) grantedOverrides.cpu_millis = selectedCpuMillis;
+      }
       const body = buildApprovalAnswerBody(question, {
         decision,
         reason,
-        ...(decision === "approved" && selectedDurationSecs != null
-          ? { grantedOverrides: { duration_seconds: selectedDurationSecs } }
-          : {}),
+        ...(Object.keys(grantedOverrides).length > 0 ? { grantedOverrides } : {}),
       });
       await client.answerQuestion(question.id, body);
       recordSettledQuestion(question.id);
@@ -11257,6 +11307,18 @@ export function NativeBottomPill({
         delete next[question.id];
         return next;
       });
+      setMemoryBytesById((prev) => {
+        if (!(question.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
+      setCpuMillisById((prev) => {
+        if (!(question.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
     } catch (err) {
       if (activeChatKeyRef.current === opChatKey) {
         if (discardResolvedQuestion(err, question)) return;
@@ -11270,7 +11332,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, recordSettledQuestion, syncQuestionRemovalToAttention]);
+  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, memoryBytesById, cpuMillisById, recordSettledQuestion, syncQuestionRemovalToAttention]);
 
   const handleRetryLoad = useCallback(async (event) => {
     stopEvent(event);
@@ -12945,6 +13007,22 @@ export function NativeBottomPill({
                 const sliderIndex = durationSpec
                   ? nearestStopIndex(durationSpec.stops, selectedDurationSecs)
                   : 0;
+                const memoryControl = getMemoryControl(q.approval);
+                const memorySpec = memoryControl ? resolveMemoryControlSpec(memoryControl) : null;
+                const selectedMemoryBytes = memorySpec
+                  ? (memoryBytesById[q.id] ?? memorySpec.requestedBytes)
+                  : null;
+                const memorySliderIndex = memorySpec
+                  ? nearestStopIndex(memorySpec.stops, selectedMemoryBytes)
+                  : 0;
+                const cpuControl = getCpuControl(q.approval);
+                const cpuSpec = cpuControl ? resolveCpuControlSpec(cpuControl) : null;
+                const selectedCpuMillis = cpuSpec
+                  ? (cpuMillisById[q.id] ?? cpuSpec.requestedMilli)
+                  : null;
+                const cpuSliderIndex = cpuSpec
+                  ? nearestStopIndex(cpuSpec.stops, selectedCpuMillis)
+                  : 0;
                 const binaryPromptText = !q.approval && typeof q.prompts?.[0]?.prompt === "string" && q.prompts[0].prompt.trim()
                   ? q.prompts[0].prompt.trim()
                   : "";
@@ -13165,103 +13243,219 @@ export function NativeBottomPill({
                             ],
                           }, "tech-details")]
                           : []),
-                        ...(durationSpec
+                        ...(durationSpec || memorySpec || cpuSpec
                           ? [jsx("div", {
                             className: "mo-ap-controls",
-                            children: jsx("div", {
-                              className: "mo-ap-control",
-                              "data-t3-duration-control": q.id,
-                              onClick: (event) => { event?.stopPropagation?.(); },
-                              onKeyDown: (event) => { event?.stopPropagation?.(); },
-                              children: [
-                                jsx("div", {
-                                  className: "mo-ap-control-head",
-                                  children: [
-                                    jsx("span", { className: "mo-ap-control-label", children: durationSpec.label }, "dlbl"),
-                                    jsx("span", {
-                                      className: "mo-ap-control-readout",
-                                      children: [
-                                        jsx("span", {
-                                          className: "mo-ap-control-val",
-                                          "data-t3-duration-badge": q.id,
-                                          "data-t3-duration-value": String(selectedDurationSecs),
-                                          children: formatDurationLabel(selectedDurationSecs),
-                                        }, "dval"),
-                                        ...(durationSpec.allowCustom
-                                          ? [jsx("input", {
-                                            type: "text",
-                                            className: `mo-ap-input mo-ap-duration-input${durationError ? " is-invalid" : ""}`,
-                                            "data-t3-duration-input": q.id,
-                                            "aria-label": "Custom duration",
-                                            disabled: busy,
-                                            placeholder: "e.g. 90m",
-                                            value: durationInputText,
-                                            onChange: (event) => {
-                                              const val = event?.target?.value ?? "";
-                                              setDurationInputById((prev) => ({ ...prev, [q.id]: val }));
-                                              const parsed = parseCustomDurationInput(val, {
-                                                minSecs: durationSpec.minSecs,
-                                                maxSecs: durationSpec.maxSecs,
-                                                allowCustom: durationSpec.allowCustom,
-                                                allowedSecs: durationSpec.stops,
-                                              });
-                                              if (parsed.ok) {
-                                                setDurationSecsById((prev) => ({ ...prev, [q.id]: parsed.secs }));
-                                                setDurationErrorById((prev) => ({ ...prev, [q.id]: null }));
-                                              } else {
-                                                setDurationErrorById((prev) => ({ ...prev, [q.id]: parsed.error }));
-                                              }
-                                            },
-                                            onKeyDown: (event) => { event?.stopPropagation?.(); },
-                                          }, "custom-input")]
-                                          : []),
-                                      ],
-                                    }, "readout"),
-                                  ],
-                                }, "dur-header"),
-                                jsx("input", {
-                                  type: "range",
-                                  className: "mo-ap-range",
-                                  "data-t3-duration-slider": q.id,
-                                  "aria-label": "Duration slider",
-                                  "aria-valuetext": formatDurationLabel(selectedDurationSecs),
-                                  min: 0,
-                                  max: Math.max(0, durationSpec.stops.length - 1),
-                                  step: 1,
-                                  disabled: busy,
-                                  value: sliderIndex,
-                                  onChange: (event) => {
-                                    const rawIdx = Number.parseInt(String(event?.target?.value ?? ""), 10);
-                                    const clampedIdx = Number.isFinite(rawIdx)
-                                      ? Math.max(0, Math.min(durationSpec.stops.length - 1, rawIdx))
-                                      : 0;
-                                    const nextSecs = durationSpec.stops[clampedIdx];
-                                    if (typeof nextSecs === "number" && Number.isFinite(nextSecs)) {
-                                      setDurationSecsById((prev) => ({ ...prev, [q.id]: nextSecs }));
-                                      setDurationInputById((prev) => ({ ...prev, [q.id]: formatDurationInput(nextSecs) }));
-                                      setDurationErrorById((prev) => ({ ...prev, [q.id]: null }));
-                                    }
-                                  },
+                            children: [
+                              ...(durationSpec
+                                ? [jsx("div", {
+                                  className: "mo-ap-control",
+                                  "data-t3-duration-control": q.id,
+                                  onClick: (event) => { event?.stopPropagation?.(); },
                                   onKeyDown: (event) => { event?.stopPropagation?.(); },
-                                }, "dur-slider"),
-                                jsx("div", {
-                                  className: "mo-ap-range-meta",
                                   children: [
-                                    jsx("span", { children: formatDurationLabel(durationSpec.sliderMinSecs) }, "min"),
-                                    jsx("span", { children: `Requested: ${formatDurationLabel(durationSpec.requestedSecs)}` }, "req"),
-                                    jsx("span", { children: formatDurationLabel(durationSpec.sliderMaxSecs) }, "max"),
+                                    jsx("div", {
+                                      className: "mo-ap-control-head",
+                                      children: [
+                                        jsx("span", { className: "mo-ap-control-label", children: durationSpec.label }, "dlbl"),
+                                        jsx("span", {
+                                          className: "mo-ap-control-readout",
+                                          children: [
+                                            jsx("span", {
+                                              className: "mo-ap-control-val",
+                                              "data-t3-duration-badge": q.id,
+                                              "data-t3-duration-value": String(selectedDurationSecs),
+                                              children: formatDurationLabel(selectedDurationSecs),
+                                            }, "dval"),
+                                            ...(durationSpec.allowCustom
+                                              ? [jsx("input", {
+                                                type: "text",
+                                                className: `mo-ap-input mo-ap-duration-input${durationError ? " is-invalid" : ""}`,
+                                                "data-t3-duration-input": q.id,
+                                                "aria-label": "Custom duration",
+                                                disabled: busy,
+                                                placeholder: "e.g. 90m",
+                                                value: durationInputText,
+                                                onChange: (event) => {
+                                                  const val = event?.target?.value ?? "";
+                                                  setDurationInputById((prev) => ({ ...prev, [q.id]: val }));
+                                                  const parsed = parseCustomDurationInput(val, {
+                                                    minSecs: durationSpec.minSecs,
+                                                    maxSecs: durationSpec.maxSecs,
+                                                    allowCustom: durationSpec.allowCustom,
+                                                    allowedSecs: durationSpec.stops,
+                                                  });
+                                                  if (parsed.ok) {
+                                                    setDurationSecsById((prev) => ({ ...prev, [q.id]: parsed.secs }));
+                                                    setDurationErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                                  } else {
+                                                    setDurationErrorById((prev) => ({ ...prev, [q.id]: parsed.error }));
+                                                  }
+                                                },
+                                                onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                              }, "custom-input")]
+                                              : []),
+                                          ],
+                                        }, "readout"),
+                                      ],
+                                    }, "dur-header"),
+                                    jsx("input", {
+                                      type: "range",
+                                      className: "mo-ap-range",
+                                      "data-t3-duration-slider": q.id,
+                                      "aria-label": "Duration slider",
+                                      "aria-valuetext": formatDurationLabel(selectedDurationSecs),
+                                      min: 0,
+                                      max: Math.max(0, durationSpec.stops.length - 1),
+                                      step: 1,
+                                      disabled: busy,
+                                      value: sliderIndex,
+                                      onChange: (event) => {
+                                        const rawIdx = Number.parseInt(String(event?.target?.value ?? ""), 10);
+                                        const clampedIdx = Number.isFinite(rawIdx)
+                                          ? Math.max(0, Math.min(durationSpec.stops.length - 1, rawIdx))
+                                          : 0;
+                                        const nextSecs = durationSpec.stops[clampedIdx];
+                                        if (typeof nextSecs === "number" && Number.isFinite(nextSecs)) {
+                                          setDurationSecsById((prev) => ({ ...prev, [q.id]: nextSecs }));
+                                          setDurationInputById((prev) => ({ ...prev, [q.id]: formatDurationInput(nextSecs) }));
+                                          setDurationErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                        }
+                                      },
+                                      onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                    }, "dur-slider"),
+                                    jsx("div", {
+                                      className: "mo-ap-range-meta",
+                                      children: [
+                                        jsx("span", { children: formatDurationLabel(durationSpec.sliderMinSecs) }, "min"),
+                                        jsx("span", { children: `Requested: ${formatDurationLabel(durationSpec.requestedSecs)}` }, "req"),
+                                        jsx("span", { children: formatDurationLabel(durationSpec.sliderMaxSecs) }, "max"),
+                                      ],
+                                    }, "dur-bounds"),
+                                    ...(durationError
+                                      ? [jsx("div", {
+                                        className: "mo-ap-control-error",
+                                        role: "alert",
+                                        "data-t3-duration-error": q.id,
+                                        children: durationError,
+                                      }, "dur-err")]
+                                      : []),
                                   ],
-                                }, "dur-bounds"),
-                                ...(durationError
-                                  ? [jsx("div", {
-                                    className: "mo-ap-control-error",
-                                    role: "alert",
-                                    "data-t3-duration-error": q.id,
-                                    children: durationError,
-                                  }, "dur-err")]
-                                  : []),
-                              ],
-                            }, "duration-control"),
+                                }, "duration-control")]
+                                : []),
+                              ...(memorySpec
+                                ? [jsx("div", {
+                                  className: "mo-ap-control",
+                                  "data-t3-memory-control": q.id,
+                                  onClick: (event) => { event?.stopPropagation?.(); },
+                                  onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                  children: [
+                                    jsx("div", {
+                                      className: "mo-ap-control-head",
+                                      children: [
+                                        jsx("span", { className: "mo-ap-control-label", children: memorySpec.label }, "mlbl"),
+                                        jsx("span", {
+                                          className: "mo-ap-control-readout",
+                                          children: jsx("span", {
+                                            className: "mo-ap-control-val",
+                                            "data-t3-memory-badge": q.id,
+                                            "data-t3-memory-value": String(selectedMemoryBytes),
+                                            children: formatBytes(selectedMemoryBytes) ?? `${selectedMemoryBytes} B`,
+                                          }, "mval"),
+                                        }, "mreadout"),
+                                      ],
+                                    }, "mem-header"),
+                                    jsx("input", {
+                                      type: "range",
+                                      className: "mo-ap-range",
+                                      "data-t3-memory-slider": q.id,
+                                      "aria-label": "Memory slider",
+                                      "aria-valuetext": formatBytes(selectedMemoryBytes) ?? `${selectedMemoryBytes} B`,
+                                      min: 0,
+                                      max: Math.max(0, memorySpec.stops.length - 1),
+                                      step: 1,
+                                      disabled: busy,
+                                      value: memorySliderIndex,
+                                      onChange: (event) => {
+                                        const rawIdx = Number.parseInt(String(event?.target?.value ?? ""), 10);
+                                        const clampedIdx = Number.isFinite(rawIdx)
+                                          ? Math.max(0, Math.min(memorySpec.stops.length - 1, rawIdx))
+                                          : 0;
+                                        const nextBytes = memorySpec.stops[clampedIdx];
+                                        if (typeof nextBytes === "number" && Number.isFinite(nextBytes) && nextBytes > 0) {
+                                          setMemoryBytesById((prev) => ({ ...prev, [q.id]: nextBytes }));
+                                        }
+                                      },
+                                      onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                    }, "mem-slider"),
+                                    jsx("div", {
+                                      className: "mo-ap-range-meta",
+                                      children: [
+                                        jsx("span", { children: formatBytes(memorySpec.sliderMinBytes) ?? `${memorySpec.sliderMinBytes} B` }, "min"),
+                                        jsx("span", { children: `Requested: ${formatBytes(memorySpec.requestedBytes) ?? `${memorySpec.requestedBytes} B`}` }, "req"),
+                                        jsx("span", { children: formatBytes(memorySpec.sliderMaxBytes) ?? `${memorySpec.sliderMaxBytes} B` }, "max"),
+                                      ],
+                                    }, "mem-bounds"),
+                                  ],
+                                }, "memory-control")]
+                                : []),
+                              ...(cpuSpec
+                                ? [jsx("div", {
+                                  className: "mo-ap-control",
+                                  "data-t3-cpu-control": q.id,
+                                  onClick: (event) => { event?.stopPropagation?.(); },
+                                  onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                  children: [
+                                    jsx("div", {
+                                      className: "mo-ap-control-head",
+                                      children: [
+                                        jsx("span", { className: "mo-ap-control-label", children: cpuSpec.label }, "clbl"),
+                                        jsx("span", {
+                                          className: "mo-ap-control-readout",
+                                          children: jsx("span", {
+                                            className: "mo-ap-control-val",
+                                            "data-t3-cpu-badge": q.id,
+                                            "data-t3-cpu-value": String(selectedCpuMillis),
+                                            children: formatCpuCoresLabel(selectedCpuMillis) ?? `${selectedCpuMillis}m`,
+                                          }, "cval"),
+                                        }, "creadout"),
+                                      ],
+                                    }, "cpu-header"),
+                                    jsx("input", {
+                                      type: "range",
+                                      className: "mo-ap-range",
+                                      "data-t3-cpu-slider": q.id,
+                                      "aria-label": "CPU slider",
+                                      "aria-valuetext": formatCpuCoresLabel(selectedCpuMillis) ?? `${selectedCpuMillis}m`,
+                                      min: 0,
+                                      max: Math.max(0, cpuSpec.stops.length - 1),
+                                      step: 1,
+                                      disabled: busy,
+                                      value: cpuSliderIndex,
+                                      onChange: (event) => {
+                                        const rawIdx = Number.parseInt(String(event?.target?.value ?? ""), 10);
+                                        const clampedIdx = Number.isFinite(rawIdx)
+                                          ? Math.max(0, Math.min(cpuSpec.stops.length - 1, rawIdx))
+                                          : 0;
+                                        const nextMilli = cpuSpec.stops[clampedIdx];
+                                        if (typeof nextMilli === "number" && Number.isFinite(nextMilli) && nextMilli > 0) {
+                                          setCpuMillisById((prev) => ({ ...prev, [q.id]: nextMilli }));
+                                        }
+                                      },
+                                      onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                    }, "cpu-slider"),
+                                    jsx("div", {
+                                      className: "mo-ap-range-meta",
+                                      children: [
+                                        jsx("span", { children: formatCpuCoresLabel(cpuSpec.sliderMinMilli) ?? `${cpuSpec.sliderMinMilli}m` }, "min"),
+                                        jsx("span", { children: `Requested: ${formatCpuCoresLabel(cpuSpec.requestedMilli) ?? `${cpuSpec.requestedMilli}m`}` }, "req"),
+                                        jsx("span", { children: formatCpuCoresLabel(cpuSpec.sliderMaxMilli) ?? `${cpuSpec.sliderMaxMilli}m` }, "max"),
+                                      ],
+                                    }, "cpu-bounds"),
+                                  ],
+                                }, "cpu-control")]
+                                : []),
+                            ],
                           }, "controls")]
                           : []),
                         jsx("div", {
