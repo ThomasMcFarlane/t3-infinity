@@ -1,27 +1,23 @@
 --- a/apps/mobile/app.config.test.ts
 +++ b/apps/mobile/app.config.test.ts
-@@ -4,2 +4,3 @@
- import appleAppSiteAssociation from "../web/public/.well-known/apple-app-site-association.json";
+@@ -1,4 +1,6 @@
+ import { afterEach, expect, it, vi } from "vite-plus/test";
++import assetLinks from "../web/public/.well-known/assetlinks.json";
 +import brand from "./src/features/infinity/brand.json";
- import assetLinks from "../web/public/.well-known/assetlinks.json";
-@@ -31,15 +32,16 @@
- ])("keeps the iOS and Android identifiers for APP_VARIANT=%j", async (value, identifier) => {
+ 
+ // Keep config parsing independent of local env files and build credentials.
+ vi.mock("../../scripts/lib/public-config.ts", () => ({
+@@ -23,9 +25,12 @@
+ it.each([undefined, "production"])("uses Infinity identifiers for APP_VARIANT=%j", async (value) => {
    const config = await loadConfig(value);
-   expect(config.ios?.bundleIdentifier).toBe(identifier);
--  expect(config.android?.package).toBe(identifier);
-+  expect(config.android?.package).toBe(brand.applicationId);
+   expect(config.platforms).toEqual(["ios", "android"]);
+-  expect(config.ios?.bundleIdentifier).toBe("dev.dynacom.t3infinity");
++  expect(config.ios?.bundleIdentifier).toBe(brand.applicationId);
+   expect(config.android?.package).toBe(config.ios?.bundleIdentifier);
 +  expect(config.scheme).toBe(brand.scheme);
-   // Copied thread links open this app only while app.t3.codes lists it.
-   const host = new URL(DEFAULT_HOSTED_APP_URL).host;
-   expect(config.ios?.associatedDomains).toContain(`applinks:${host}`);
-   expect(appleAppSiteAssociation.applinks.details[0]?.appIDs).toContain(
-     `${config.ios?.appleTeamId}.${identifier}`,
-   );
--  expect(config.android?.intentFilters?.[0]?.data).toEqual([
--    { scheme: "https", host, pathPrefix: "/threads/" },
--  ]);
+   expect(config.ios?.appleTeamId).toBeUndefined();
+   expect(config.ios?.associatedDomains).toBeUndefined();
 +  // Infinity does not own the upstream Android app links.
-+  expect(config.android?.intentFilters).toBeUndefined();
+   expect(config.android?.intentFilters).toBeUndefined();
 +  expect(assetLinks.map((link) => link.target.package_name)).not.toContain(brand.applicationId);
-   expect(assetLinks.map((link) => link.target.package_name)).toContain(identifier);
  });

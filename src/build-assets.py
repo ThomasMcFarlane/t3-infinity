@@ -116,20 +116,6 @@ def main(argv=None):
         function trialPendingThreadKeys(requests) {
           return new Set(requests.map(({ ref }) => lc(Nd(ref.environmentId, ref.threadId))));
         }
-        function trialPendingApprovalThreadKeys(requests) {
-          return new Set(
-            requests
-              .filter(item => item?.kind === "approval" || item?.kind === "widget_approval" || item?.kind === "secret_request")
-              .map(({ ref }) => lc(Nd(ref.environmentId, ref.threadId))),
-          );
-        }
-        function trialPendingInputThreadKeys(requests) {
-          return new Set(
-            requests
-              .filter(item => item?.kind === "question" || item?.kind === "widget_attention" || item?.kind === "input" || ["link_request","feedback_request","handoff_request"].includes(item?.kind))
-              .map(({ ref }) => lc(Nd(ref.environmentId, ref.threadId))),
-          );
-        }
         function trialOpenQuestionThreadKeys(requests) {
           return new Set(
             requests
@@ -245,10 +231,7 @@ def main(argv=None):
         replace_once(
             't[9]!==y||t[10]!==a.thread?(b=y===null?a.thread:a.thread.runtime===null?y:Vv(y),t[9]=y,t[10]=a.thread,t[11]=b):b=t[11];let x=b,S;',
             't[9]!==y||t[10]!==a.thread?(b=y===null?a.thread:a.thread.runtime===null?y:Vv(y),t[9]=y,t[10]=a.thread,t[11]=b):b=t[11];'
-            'let x=b;'
-            'if(a.trialSuppressSubagentPending&&x.pendingSubagentRequest)x={...x,pendingSubagentRequest:null};'
-            'if(a.trialNeedsApproval&&!x.hasPendingApprovals)x={...x,hasPendingApprovals:!0};'
-            'if(a.trialNeedsInput&&!x.hasPendingUserInput)x={...x,hasPendingUserInput:!0};'
+            'let x=reconcileSidebarAttention(b,a);'
             'if(a.trialHideOrchestratorSuffix&&isOrchestratorThread(x))x={...x,title:formatOrchestratorDisplayTitle(x.title)};let S;',
         )
         # In xY, allow a dedicated row icon override (used by the top Inbox row, or null to omit
@@ -261,7 +244,7 @@ def main(argv=None):
         )
         replace_once(
             'In=N?(0,Q.jsx)(nY,{}):Ee?(0,Q.jsx)(bY,{topStatus:Ee,status:we,thread:C}):null',
-            'In=N?(0,Q.jsx)(nY,{}):(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):Ee?(0,Q.jsx)(bY,{topStatus:(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null,tooltip:Ee.label}:Ee,status:we,thread:C}):null',
+            'In=N?(0,Q.jsx)(nY,{}):(e.trialNeedsApproval||e.trialNeedsInput)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):Ee?(0,Q.jsx)(bY,{topStatus:(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null,tooltip:Ee.label}:Ee,status:we,thread:C}):null',
         )
         replace_once(
             'u=(0,Q.jsxs)(`span`,{className:s,children:[c,n.label,l]})',
@@ -273,15 +256,15 @@ def main(argv=None):
         )
         replace_once(
             '(o||Oe)&&Ee?(0,Q.jsxs)(`span`,{className:K(`inline-flex items-center gap-1 text-xs font-medium`,Ee.className),children:[(0,Q.jsx)(_Y,{icon:Ee.icon}),r?null:Ee.label]})',
-            '(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):(o||Oe||(Ee&&(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)))&&Ee?(0,Q.jsxs)(`span`,{className:K(`inline-flex items-center gap-1 text-xs font-medium`,Ee.className),title:Ee.label||void 0,"aria-label":Ee.label||void 0,children:[(0,Q.jsx)(_Y,{icon:Ee.icon}),r||e.trialRowIcon===null||Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`?null:Ee.label]})',
+            '(e.trialNeedsApproval||e.trialNeedsInput)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):(o||Oe||(Ee&&(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)))&&Ee?(0,Q.jsxs)(`span`,{className:K(`inline-flex items-center gap-1 text-xs font-medium`,Ee.className),title:Ee.label||void 0,"aria-label":Ee.label||void 0,children:[(0,Q.jsx)(_Y,{icon:Ee.icon}),r||e.trialRowIcon===null||Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`?null:Ee.label]})',
         )
         replace_once(
             '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,',
-            '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":(e.trialNeedsApproval||C.hasPendingApprovals)&&(e.trialNeedsInput||C.hasPendingUserInput)?`both`:(e.trialNeedsApproval||C.hasPendingApprovals)?`approval`:(e.trialNeedsInput||C.hasPendingUserInput)?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,',
+            '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":e.trialNeedsApproval&&e.trialNeedsInput?`both`:e.trialNeedsApproval?`approval`:e.trialNeedsInput?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,',
         )
         replace_once(
             'return t[339]!==e.section||t[340]!==Vt||t[341]!==gr||t[342]!==yr||t[343]!==xr||t[344]!==Vr||t[345]!==O?(Ur=(0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":hr,...Vt,...gr,className:yr,style:xr,children:Vr}),t[339]=e.section,t[340]=Vt,t[341]=gr,t[342]=yr,t[343]=xr,t[344]=Vr,t[345]=O,t[346]=Ur):Ur=t[346],Ur',
-            'return (0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":hr,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":(e.trialNeedsApproval||C.hasPendingApprovals)&&(e.trialNeedsInput||C.hasPendingUserInput)?`both`:(e.trialNeedsApproval||C.hasPendingApprovals)?`approval`:(e.trialNeedsInput||C.hasPendingUserInput)?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,...Vt,...gr,className:yr,style:xr,children:Vr})',
+            'return (0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":hr,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":e.trialNeedsApproval&&e.trialNeedsInput?`both`:e.trialNeedsApproval?`approval`:e.trialNeedsInput?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,...Vt,...gr,className:yr,style:xr,children:Vr})',
         )
         replace_once('t=(t,n,r)=>{let i=lc(Nd(t.environmentId,t.id)),a=n===`active`', 'trialBaseRow=(t,n,r,inTrialShelf=false,trialLayout=void 0,trialHideSuffix=false,trialSuppressSubagentPending=false,trialForceNeedsInput=false,trialForceNeedsApproval=false)=>{let i=lc(Nd(t.environmentId,t.id)),a=n===`active`')
         replace_once('isActive:nn===i,revealRef:nn===i?pn:void 0,isRouteThread:Vt===i,', 'isActive:trialActiveKey===i,revealRef:trialActiveKey===i?pn:void 0,isRouteThread:Vt===i,')
@@ -328,13 +311,13 @@ def main(argv=None):
             'const effectiveLayout=trialLayout??(rowCompact?orchestratorCardLayout:void 0);'
             'const key=RX(thread),grp=trialRowGroup(key);'
             'const suppressParentPending=Boolean(trialSuppressSubagentPending||(!inTrialShelf&&isOrchestratorThread(thread)&&shouldSuppressSubagentPending(grp,trialAllPendingKeys)));'
-            'const forceTopLevelNeedsInput=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialAllPendingKeys)&&hasDescendantKey(grp,trialPendingInputKeys));'
-            'const forceTopLevelNeedsApproval=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialAllPendingKeys)&&hasDescendantKey(grp,trialPendingApprovalKeys));'
+            'const forceTopLevelNeedsInput=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialPendingInputKeys)&&hasDescendantKey(grp,trialPendingInputKeys));'
+            'const forceTopLevelNeedsApproval=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialPendingApprovalKeys)&&hasDescendantKey(grp,trialPendingApprovalKeys));'
             'let el=trialBaseRow(thread,n,r,inTrialShelf,effectiveLayout,hideSuffix,suppressParentPending,forceTopLevelNeedsInput,forceTopLevelNeedsApproval);'
             'if(!isOrchestratorThread(thread))return el;'
             'if(hideSuffix)el=applyOrchestratorDisplayTitle(Z,el,thread,true);'
             'if(inTrialShelf)return el;'
-            'const parent=orchestratorParentRow(Q.jsx,key,el,{expanded:Boolean(grp?.expanded),childCount:grp?.children.length??0,originalTitle:thread.title,sectionId:effSec,compact:rowCompact,isActive:Boolean(grp?.isActive),hasActiveDescendant:Boolean(grp?.hasActiveDescendant),hasApproval:Boolean(forceTopLevelNeedsApproval||trialPendingApprovalKeys.has(key)||thread?.hasPendingApprovals),hasInput:Boolean(forceTopLevelNeedsInput||trialPendingInputKeys.has(key)||thread?.hasPendingUserInput)});'
+            'const parent=orchestratorParentRow(Q.jsx,key,el,{expanded:Boolean(grp?.expanded),childCount:grp?.children.length??0,originalTitle:thread.title,sectionId:effSec,compact:rowCompact,isActive:Boolean(grp?.isActive),hasActiveDescendant:Boolean(grp?.hasActiveDescendant),hasApproval:Boolean(forceTopLevelNeedsApproval||trialPendingApprovalKeys.has(key)),hasInput:Boolean(forceTopLevelNeedsInput||trialPendingInputKeys.has(key))});'
             'const tree=renderOrchestratorTree(Q.jsx,key,grp,(child,pKey)=>trialBaseRow(child.thread,child.section,undefined,"orch-child:"+pKey,nestedChildCardLayout,hideSuffix,shouldSuppressSubagentPending(child,trialAllPendingKeys)),{compact:rowCompact,pendingKeys:trialAllPendingKeys,approvalKeys:trialPendingApprovalKeys,inputKeys:trialPendingInputKeys});'
             'if(!tree)return parent;'
             'return [parent,tree];'
@@ -376,8 +359,7 @@ def main(argv=None):
             trialSearchSecExpanded=id=>!trialSearchCollapsed.has(id),
             trialToggleSearchSec=id=>setTrialSearchCollapsed(prev=>{const next=new Set(prev);next.has(id)?next.delete(id):next.add(id);return next;}),
             trialAllPendingKeys=trialPendingThreadKeys(trialPending),
-            trialPendingApprovalKeys=new Set(trialPending.filter(item=>item?.kind==="approval"||item?.kind==="widget_approval"||item?.kind==="secret_request").map(({ref})=>lc(Nd(ref.environmentId,ref.threadId)))),
-            trialPendingInputKeys=new Set(trialPending.filter(item=>item?.kind==="question"||item?.kind==="widget_attention"||item?.kind==="input"||["link_request","feedback_request","handoff_request"].includes(item?.kind)).map(({ref})=>lc(Nd(ref.environmentId,ref.threadId)))),
+            {approval:trialPendingApprovalKeys,input:trialPendingInputKeys}=sidebarRequestKeys(trialPending,ref=>lc(Nd(ref.environmentId,ref.threadId))),
             hasDescendantKey=(node,keySet)=>{if(!node||!keySet||!Array.isArray(node.children))return!1;for(const c of node.children){if(keySet.has(c.key)||hasDescendantKey(c,keySet))return!0;}return!1;},
             trialThreadByKey=new Map([...trialAllThreads,...$t].map(e=>[RX(e),e])),
             trialPendingDisplayGroups=buildPendingDisplayGroups(
@@ -549,7 +531,7 @@ def main(argv=None):
                   if(isOrchestratorThread(pendingThread)||(orchGroup&&orchGroup.children.length>0)){
                     const suppressParentPending=shouldSuppressSubagentPending(orchGroup,trialAllPendingKeys);
                     a.push(orchestratorParentRow(Q.jsx,key,t(pendingThread,"active",undefined,"pending",trialPendingLayout,suppressParentPending),{
-                      expanded:Boolean(orchGroup?.expanded),childCount:orchGroup?.children.length??0,originalTitle:pendingThread.title,sectionId:"pending",compact:trialPendingCompact,isActive:Boolean(orchGroup?.isActive),hasActiveDescendant:Boolean(orchGroup?.hasActiveDescendant),hasApproval:Boolean(trialPendingApprovalKeys.has(key)||pendingThread?.hasPendingApprovals),hasInput:Boolean(trialPendingInputKeys.has(key)||pendingThread?.hasPendingUserInput),
+                      expanded:Boolean(orchGroup?.expanded),childCount:orchGroup?.children.length??0,originalTitle:pendingThread.title,sectionId:"pending",compact:trialPendingCompact,isActive:Boolean(orchGroup?.isActive),hasActiveDescendant:Boolean(orchGroup?.hasActiveDescendant),hasApproval:Boolean(trialPendingApprovalKeys.has(key)),hasInput:Boolean(trialPendingInputKeys.has(key)),
                     }));
                     const pendingTree=renderOrchestratorTree(Q.jsx,key,orchGroup,(child,pKey)=>t(child.thread,child.section,undefined,"pending-child:"+pKey,nestedChildCardLayout,shouldSuppressSubagentPending(child,trialAllPendingKeys)),{compact:trialPendingCompact,pendingKeys:trialAllPendingKeys,approvalKeys:trialPendingApprovalKeys,inputKeys:trialPendingInputKeys});
                     if(pendingTree)a.push(pendingTree);
@@ -584,7 +566,7 @@ def main(argv=None):
                 if(isOrchestratorThread(thread)||(orchGroup&&orchGroup.children.length>0)){
                   const suppressParentPending=shouldSuppressSubagentPending(orchGroup,trialAllPendingKeys);
                   a.push(orchestratorParentRow(Q.jsx,key,t(thread,section,undefined,customSecId,customLayout,suppressParentPending),{
-                    expanded:Boolean(orchGroup?.expanded),childCount:orchGroup?.children.length??0,originalTitle:thread.title,customGroupId:customGroup.id,compact:customCompact,isActive:Boolean(orchGroup?.isActive),hasActiveDescendant:Boolean(orchGroup?.hasActiveDescendant),isPending:rowIsPending,hasApproval:Boolean(trialPendingApprovalKeys.has(key)||thread?.hasPendingApprovals),hasInput:Boolean(trialPendingInputKeys.has(key)||thread?.hasPendingUserInput),
+                    expanded:Boolean(orchGroup?.expanded),childCount:orchGroup?.children.length??0,originalTitle:thread.title,customGroupId:customGroup.id,compact:customCompact,isActive:Boolean(orchGroup?.isActive),hasActiveDescendant:Boolean(orchGroup?.hasActiveDescendant),isPending:rowIsPending,hasApproval:Boolean(trialPendingApprovalKeys.has(key)),hasInput:Boolean(trialPendingInputKeys.has(key)),
                   }));
                   const customTree=renderOrchestratorTree(Q.jsx,key,orchGroup,(child,pKey)=>t(child.thread,child.section,undefined,"custom-child:"+customGroup.id+":"+pKey,nestedChildCardLayout,shouldSuppressSubagentPending(child,trialAllPendingKeys)),{compact:customCompact,pendingKeys:trialAllPendingKeys,approvalKeys:trialPendingApprovalKeys,inputKeys:trialPendingInputKeys});
                   if(customTree)a.push(customTree);
@@ -596,9 +578,7 @@ def main(argv=None):
                 a.push(customGroupEmptyRow(Q.jsx,customGroup.id));
               }
             }
-            if(!trialSearchActive){
-              a.push(customGroupCreatorRow(Q.jsx,Z,s6.createPortal));
-            }
+            a.push(customGroupCreatorRow(Q.jsx,Z,s6.createPortal,{showFooter:!trialSearchActive}));
             if(trialSearchActive){
               if(trialSearchEverything.length>0){
                 trialSearchRenderedActive+=trialSearchEverything.length;
@@ -669,20 +649,6 @@ def main(argv=None):
         replace_once('function Ore(e)', '''const trialOrchestratorSortDisabled = { draggable: true, droppable: true };
     function trialPendingThreadKeys(requests) {
       return new Set(requests.map(({ ref }) => Hn(C(ref.environmentId, ref.threadId))));
-    }
-    function trialPendingApprovalThreadKeys(requests) {
-      return new Set(
-        requests
-          .filter(item => item?.kind === "approval" || item?.kind === "widget_approval" || item?.kind === "secret_request")
-          .map(({ ref }) => Hn(C(ref.environmentId, ref.threadId))),
-      );
-    }
-    function trialPendingInputThreadKeys(requests) {
-      return new Set(
-        requests
-          .filter(item => item?.kind === "question" || item?.kind === "widget_attention" || item?.kind === "input" || ["link_request","feedback_request","handoff_request"].includes(item?.kind))
-          .map(({ ref }) => Hn(C(ref.environmentId, ref.threadId))),
-      );
     }
     function trialOpenQuestionThreadKeys(requests) {
       return new Set(
@@ -796,10 +762,7 @@ def main(argv=None):
         replace_once(
             't[9]!==y||t[10]!==a.thread?(b=y===null?a.thread:a.thread.runtime===null?y:to(y),t[9]=y,t[10]=a.thread,t[11]=b):b=t[11];let x=b,S;',
             't[9]!==y||t[10]!==a.thread?(b=y===null?a.thread:a.thread.runtime===null?y:to(y),t[9]=y,t[10]=a.thread,t[11]=b):b=t[11];'
-            'let x=b;'
-            'if(a.trialSuppressSubagentPending&&x.pendingSubagentRequest)x={...x,pendingSubagentRequest:null};'
-            'if(a.trialNeedsApproval&&!x.hasPendingApprovals)x={...x,hasPendingApprovals:!0};'
-            'if(a.trialNeedsInput&&!x.hasPendingUserInput)x={...x,hasPendingUserInput:!0};'
+            'let x=reconcileSidebarAttention(b,a);'
             'if(a.trialHideOrchestratorSuffix&&isOrchestratorThread(x))x={...x,title:formatOrchestratorDisplayTitle(x.title)};let S;',
         )
         replace_once(
@@ -808,7 +771,7 @@ def main(argv=None):
         )
         replace_once(
             'Bn=N?(0,Q.jsx)(SG,{}):Te?(0,Q.jsx)(tK,{topStatus:Te,status:Ce,thread:S}):null',
-            'Bn=N?(0,Q.jsx)(SG,{}):(Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):Te?(0,Q.jsx)(tK,{topStatus:(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)?{...Te,label:null,tooltip:Te.label}:Te,status:Ce,thread:S}):null',
+            'Bn=N?(0,Q.jsx)(SG,{}):(e.trialNeedsApproval||e.trialNeedsInput)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):Te?(0,Q.jsx)(tK,{topStatus:(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)?{...Te,label:null,tooltip:Te.label}:Te,status:Ce,thread:S}):null',
         )
         replace_once(
             'u=(0,Q.jsxs)(`span`,{className:s,children:[c,n.label,l]})',
@@ -820,15 +783,15 @@ def main(argv=None):
         )
         replace_once(
             '(o||De)&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),children:[(0,Q.jsx)(QG,{icon:Te.icon}),r?null:Te.label]})',
-            '(Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):(o||De||(Te&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)))&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),title:Te.label||void 0,"aria-label":Te.label||void 0,children:[(0,Q.jsx)(QG,{icon:Te.icon}),r||e.trialRowIcon===null||Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`?null:Te.label]})',
+            '(e.trialNeedsApproval||e.trialNeedsInput)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):(o||De||(Te&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)))&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),title:Te.label||void 0,"aria-label":Te.label||void 0,children:[(0,Q.jsx)(QG,{icon:Te.icon}),r||e.trialRowIcon===null||Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`?null:Te.label]})',
         )
         replace_once(
             '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,',
-            '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":(e.trialNeedsApproval||S.hasPendingApprovals)&&(e.trialNeedsInput||S.hasPendingUserInput)?`both`:(e.trialNeedsApproval||S.hasPendingApprovals)?`approval`:(e.trialNeedsInput||S.hasPendingUserInput)?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,',
+            '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":e.trialNeedsApproval&&e.trialNeedsInput?`both`:e.trialNeedsApproval?`approval`:e.trialNeedsInput?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,',
         )
         replace_once(
             'return t[356]!==e.section||t[357]!==Ut||t[358]!==Er||t[359]!==kr||t[360]!==jr||t[361]!==Qr||t[362]!==O?($r=(0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":Tr,...Ut,...Er,className:kr,style:jr,children:Qr}),t[356]=e.section,t[357]=Ut,t[358]=Er,t[359]=kr,t[360]=jr,t[361]=Qr,t[362]=O,t[363]=$r):$r=t[363],$r',
-            'return (0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":Tr,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":(e.trialNeedsApproval||S.hasPendingApprovals)&&(e.trialNeedsInput||S.hasPendingUserInput)?`both`:(e.trialNeedsApproval||S.hasPendingApprovals)?`approval`:(e.trialNeedsInput||S.hasPendingUserInput)?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,...Ut,...Er,className:kr,style:jr,children:Qr})',
+            'return (0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":Tr,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":e.trialNeedsApproval&&e.trialNeedsInput?`both`:e.trialNeedsApproval?`approval`:e.trialNeedsInput?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,...Ut,...Er,className:kr,style:jr,children:Qr})',
         )
         replace_once('t=(t,n,r)=>{let i=Hn(C(t.environmentId,t.id)),a=n===`active`', 'trialBaseRow=(t,n,r,inTrialShelf=false,trialLayout=void 0,trialHideSuffix=false,trialSuppressSubagentPending=false,trialForceNeedsInput=false,trialForceNeedsApproval=false)=>{let i=Hn(C(t.environmentId,t.id)),a=n===`active`')
         replace_once('isActive:ln===i,revealRef:ln===i?Sn:void 0,isRouteThread:Ht===i,', 'isActive:trialActiveKey===i,revealRef:trialActiveKey===i?Sn:void 0,isRouteThread:Ht===i,')
@@ -869,13 +832,13 @@ def main(argv=None):
             'const effectiveLayout=trialLayout??(rowCompact?orchestratorCardLayout:void 0);'
             'const key=$Z(thread),grp=trialRowGroup(key);'
             'const suppressParentPending=Boolean(trialSuppressSubagentPending||(!inTrialShelf&&isOrchestratorThread(thread)&&shouldSuppressSubagentPending(grp,trialAllPendingKeys)));'
-            'const forceTopLevelNeedsInput=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialAllPendingKeys)&&hasDescendantKey(grp,trialPendingInputKeys));'
-            'const forceTopLevelNeedsApproval=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialAllPendingKeys)&&hasDescendantKey(grp,trialPendingApprovalKeys));'
+            'const forceTopLevelNeedsInput=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialPendingInputKeys)&&hasDescendantKey(grp,trialPendingInputKeys));'
+            'const forceTopLevelNeedsApproval=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialPendingApprovalKeys)&&hasDescendantKey(grp,trialPendingApprovalKeys));'
             'let el=trialBaseRow(thread,n,r,inTrialShelf,effectiveLayout,hideSuffix,suppressParentPending,forceTopLevelNeedsInput,forceTopLevelNeedsApproval);'
             'if(!isOrchestratorThread(thread))return el;'
             'if(hideSuffix)el=applyOrchestratorDisplayTitle(Z,el,thread,true);'
             'if(inTrialShelf)return el;'
-            'const parent=orchestratorParentRow(Q.jsx,key,el,{expanded:Boolean(grp?.expanded),childCount:grp?.children.length??0,originalTitle:thread.title,sectionId:effSec,compact:rowCompact,isActive:Boolean(grp?.isActive),hasActiveDescendant:Boolean(grp?.hasActiveDescendant),hasApproval:Boolean(forceTopLevelNeedsApproval||trialPendingApprovalKeys.has(key)||thread?.hasPendingApprovals),hasInput:Boolean(forceTopLevelNeedsInput||trialPendingInputKeys.has(key)||thread?.hasPendingUserInput)});'
+            'const parent=orchestratorParentRow(Q.jsx,key,el,{expanded:Boolean(grp?.expanded),childCount:grp?.children.length??0,originalTitle:thread.title,sectionId:effSec,compact:rowCompact,isActive:Boolean(grp?.isActive),hasActiveDescendant:Boolean(grp?.hasActiveDescendant),hasApproval:Boolean(forceTopLevelNeedsApproval||trialPendingApprovalKeys.has(key)),hasInput:Boolean(forceTopLevelNeedsInput||trialPendingInputKeys.has(key))});'
             'const tree=renderOrchestratorTree(Q.jsx,key,grp,(child,pKey)=>trialBaseRow(child.thread,child.section,undefined,"orch-child:"+pKey,nestedChildCardLayout,hideSuffix,shouldSuppressSubagentPending(child,trialAllPendingKeys)),{compact:rowCompact,pendingKeys:trialAllPendingKeys,approvalKeys:trialPendingApprovalKeys,inputKeys:trialPendingInputKeys});'
             'if(!tree)return parent;'
             'return [parent,tree];'
@@ -912,8 +875,7 @@ def main(argv=None):
             trialSearchSecExpanded=id=>!trialSearchCollapsed.has(id),
             trialToggleSearchSec=id=>setTrialSearchCollapsed(prev=>{const next=new Set(prev);next.has(id)?next.delete(id):next.add(id);return next;}),
             trialAllPendingKeys=trialPendingThreadKeys(trialPending),
-            trialPendingApprovalKeys=new Set(trialPending.filter(item=>item?.kind==="approval"||item?.kind==="widget_approval"||item?.kind==="secret_request").map(({ref})=>Hn(C(ref.environmentId,ref.threadId)))),
-            trialPendingInputKeys=new Set(trialPending.filter(item=>item?.kind==="question"||item?.kind==="widget_attention"||item?.kind==="input"||["link_request","feedback_request","handoff_request"].includes(item?.kind)).map(({ref})=>Hn(C(ref.environmentId,ref.threadId)))),
+            {approval:trialPendingApprovalKeys,input:trialPendingInputKeys}=sidebarRequestKeys(trialPending,ref=>Hn(C(ref.environmentId,ref.threadId))),
             hasDescendantKey=(node,keySet)=>{if(!node||!keySet||!Array.isArray(node.children))return!1;for(const c of node.children){if(keySet.has(c.key)||hasDescendantKey(c,keySet))return!0;}return!1;},
             trialThreadByKey=new Map([...trialAllThreads,...an].map(e=>[$Z(e),e])),
             trialPendingDisplayGroups=buildPendingDisplayGroups(
@@ -1087,7 +1049,7 @@ def main(argv=None):
               if(isOrchestratorThread(pendingThread)||(orchGroup&&orchGroup.children.length>0)){
                 const suppressParentPending=shouldSuppressSubagentPending(orchGroup,trialAllPendingKeys);
                 a.push(orchestratorParentRow(Q.jsx,key,t(pendingThread,"active",undefined,"pending",trialPendingLayout,suppressParentPending),{
-                  expanded:Boolean(orchGroup?.expanded),childCount:orchGroup?.children.length??0,originalTitle:pendingThread.title,sectionId:"pending",compact:trialPendingCompact,isActive:Boolean(orchGroup?.isActive),hasActiveDescendant:Boolean(orchGroup?.hasActiveDescendant),hasApproval:Boolean(trialPendingApprovalKeys.has(key)||pendingThread?.hasPendingApprovals),hasInput:Boolean(trialPendingInputKeys.has(key)||pendingThread?.hasPendingUserInput),
+                  expanded:Boolean(orchGroup?.expanded),childCount:orchGroup?.children.length??0,originalTitle:pendingThread.title,sectionId:"pending",compact:trialPendingCompact,isActive:Boolean(orchGroup?.isActive),hasActiveDescendant:Boolean(orchGroup?.hasActiveDescendant),hasApproval:Boolean(trialPendingApprovalKeys.has(key)),hasInput:Boolean(trialPendingInputKeys.has(key)),
                 }));
                 const pendingTree=renderOrchestratorTree(Q.jsx,key,orchGroup,(child,pKey)=>t(child.thread,child.section,undefined,"pending-child:"+pKey,nestedChildCardLayout,shouldSuppressSubagentPending(child,trialAllPendingKeys)),{compact:trialPendingCompact,pendingKeys:trialAllPendingKeys,approvalKeys:trialPendingApprovalKeys,inputKeys:trialPendingInputKeys});
                 if(pendingTree)a.push(pendingTree);
@@ -1122,7 +1084,7 @@ def main(argv=None):
             if(isOrchestratorThread(thread)||(orchGroup&&orchGroup.children.length>0)){
               const suppressParentPending=shouldSuppressSubagentPending(orchGroup,trialAllPendingKeys);
               a.push(orchestratorParentRow(Q.jsx,key,t(thread,section,undefined,customSecId,customLayout,suppressParentPending),{
-                expanded:Boolean(orchGroup?.expanded),childCount:orchGroup?.children.length??0,originalTitle:thread.title,customGroupId:customGroup.id,compact:customCompact,isActive:Boolean(orchGroup?.isActive),hasActiveDescendant:Boolean(orchGroup?.hasActiveDescendant),isPending:rowIsPending,hasApproval:Boolean(trialPendingApprovalKeys.has(key)||thread?.hasPendingApprovals),hasInput:Boolean(trialPendingInputKeys.has(key)||thread?.hasPendingUserInput),
+                expanded:Boolean(orchGroup?.expanded),childCount:orchGroup?.children.length??0,originalTitle:thread.title,customGroupId:customGroup.id,compact:customCompact,isActive:Boolean(orchGroup?.isActive),hasActiveDescendant:Boolean(orchGroup?.hasActiveDescendant),isPending:rowIsPending,hasApproval:Boolean(trialPendingApprovalKeys.has(key)),hasInput:Boolean(trialPendingInputKeys.has(key)),
               }));
               const customTree=renderOrchestratorTree(Q.jsx,key,orchGroup,(child,pKey)=>t(child.thread,child.section,undefined,"custom-child:"+customGroup.id+":"+pKey,nestedChildCardLayout,shouldSuppressSubagentPending(child,trialAllPendingKeys)),{compact:customCompact,pendingKeys:trialAllPendingKeys,approvalKeys:trialPendingApprovalKeys,inputKeys:trialPendingInputKeys});
               if(customTree)a.push(customTree);
@@ -1134,9 +1096,7 @@ def main(argv=None):
             a.push(customGroupEmptyRow(Q.jsx,customGroup.id));
           }
         }
-        if(!trialSearchActive){
-          a.push(customGroupCreatorRow(Q.jsx,Z,S3.createPortal));
-        }
+        a.push(customGroupCreatorRow(Q.jsx,Z,S3.createPortal,{showFooter:!trialSearchActive}));
         if(trialSearchActive){
           if(trialSearchEverything.length>0){
             trialSearchRenderedActive+=trialSearchEverything.length;
@@ -1274,9 +1234,16 @@ def main(argv=None):
         shutil.copyfile(Path(__file__).with_name(source), dist / "assets" / target)
 
 
-    for feature in ("pending", "provider-order", "reply-chips", "voice-reconnect", "reload-guard", "transcript-rail", "collapsed-links", "system-event-rows", "runtime-versions", "html-render-links", "timeline-order", "environments-drawer", "legacy-pill-toggle", "toast-upgrade", "auto-reauth", "resize-observer"):
+    for feature in ("pending", "provider-order", "reply-chips", "markdown-lists", "voice-reconnect", "reload-guard", "transcript-rail", "collapsed-links", "system-event-rows", "runtime-versions", "html-render-links", "timeline-order", "environments-drawer", "legacy-pill-toggle", "toast-upgrade", "auto-reauth", "resize-observer"):
         patch = runpy.run_path(str(Path(__file__).with_name(f"patch-{feature}.py")))
         patch[f"patch_{feature.replace('-', '_')}"](patch_bundle, add_module)
+
+    # Load the bounded renderer telemetry hook from the same trusted asset set as
+    # the patched application. It has no idle animation-frame loop and keeps all
+    # report data free of message content, credentials and source attribution.
+    add_module("perf-schema.mjs", "perf-schema.mjs")
+    add_module("perf-capture.mjs", "perf-capture.mjs")
+    write_changed(main_bundle, 'import "./perf-capture.mjs";\n' + main_bundle.read_text())
 
     for module in ("structured-envelopes", "transcript-card-common", "event-answers", "rail-source"):
         add_module(f"{module}.mjs", f"{module}.mjs")

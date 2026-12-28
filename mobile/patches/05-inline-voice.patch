@@ -1,0 +1,140 @@
+diff --git a/apps/mobile/src/features/voice-input/GlobalVoiceInputControl.tsx b/apps/mobile/src/features/voice-input/GlobalVoiceInputControl.tsx
+index 8357645..d30352a 100644
+--- a/apps/mobile/src/features/voice-input/GlobalVoiceInputControl.tsx
++++ b/apps/mobile/src/features/voice-input/GlobalVoiceInputControl.tsx
+@@ -1,6 +1,6 @@
+ import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
+ import { useGT, useMessages } from "gt-react-native";
+-import type { ReactNode } from "react";
++import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from "react";
+ import { Linking, Platform, Pressable, useWindowDimensions, View } from "react-native";
+ import Animated, { FadeIn, ReduceMotion } from "react-native-reanimated";
+ import { useSafeAreaInsets } from "react-native-safe-area-context";
+@@ -18,16 +18,38 @@ const ERROR_MAX_WIDTH = 280;
+ const IOS_BOTTOM_CHROME_CLEARANCE = 64;
+ const ENTERING = FadeIn.duration(180).reduceMotion(ReduceMotion.System);
+
+-export function GlobalVoiceInputControl(props: { readonly children: ReactNode }) {
++// A focused pill owns the dock, even when it has no alerts. Leave the edge
++// control available on screens without a pill (such as Settings).
++const VoiceDockContext = createContext<((change: (count: number) => number) => void) | null>(null);
++
++function useDockVisible() {
+   const voice = useGlobalVoiceInput();
+   const resolveMessage = useMessages();
+-  const visible =
++  return (
+     resolveVoiceComposerPresentation(voice.state, resolveMessage).statusLabel !== null &&
+-    !voice.ownerFocused;
+-  const pill = visible ? <EdgeDictationPill /> : null;
++    !voice.ownerFocused
++  );
++}
++
++export function useInlineVoiceDock(focused: boolean) {
++  const changeCount = useContext(VoiceDockContext);
++  const visible = useDockVisible();
++  useLayoutEffect(() => {
++    if (!focused || !changeCount) return;
++    changeCount((count) => count + 1);
++    return () => changeCount((count) => count - 1);
++  }, [focused, changeCount]);
++  return focused && visible ? <DictationPill inline /> : null;
++}
++
++export function GlobalVoiceInputControl(props: { readonly children: ReactNode }) {
++  const [dockCount, changeCount] = useState(0);
++  const pill = useDockVisible() && !dockCount ? <DictationPill /> : null;
+   return (
+     <>
+-      <View className="flex-1">{props.children}</View>
++      <VoiceDockContext.Provider value={changeCount}>
++        <View className="flex-1">{props.children}</View>
++      </VoiceDockContext.Provider>
+       {pill && Platform.OS === "ios" ? <FullWindowOverlay>{pill}</FullWindowOverlay> : pill}
+     </>
+   );
+@@ -38,7 +60,7 @@ export function GlobalVoiceInputControl(props: { readonly children: ReactNode })
+  * transcript is on its way. Tapping the level returns to the draft. An error names the draft and
+  * offers retry and dismiss.
+  */
+-function EdgeDictationPill() {
++function DictationPill({ inline }: { inline?: boolean }) {
+   const voice = useGlobalVoiceInput();
+   const insets = useSafeAreaInsets();
+   const { width } = useWindowDimensions();
+@@ -60,7 +82,7 @@ function EdgeDictationPill() {
+       ? insets.bottom + fabClearance + 16
+       : Math.max(insets.bottom, 12) + IOS_BOTTOM_CHROME_CLEARANCE;
+
+-  if (isError && voice.state.errorCode === "no-speech") {
++  if (!inline && isError && voice.state.errorCode === "no-speech") {
+     return (
+       <View pointerEvents="none" className="absolute inset-x-4 items-center" style={{ bottom }}>
+         <ComposerDictationError
+@@ -73,20 +95,8 @@ function EdgeDictationPill() {
+     );
+   }
+
+-  return (
+-    <View pointerEvents="box-none" className="absolute inset-0">
+-      <Animated.View
+-        entering={ENTERING}
+-        className="absolute flex-row items-center gap-1 overflow-hidden rounded-l-full border border-r-0 border-border bg-card pl-1 pr-1.5 shadow-md shadow-black/10"
+-        style={{
+-          bottom,
+-          right: insets.right,
+-          height: PILL_HEIGHT,
+-          ...(isError
+-            ? { width: Math.min(width - insets.left - insets.right - 32, ERROR_MAX_WIDTH) }
+-            : null),
+-        }}
+-      >
++  const controls = (
++    <>
+         <Pressable
+           accessibilityLabel={isError ? gt`Dismiss voice input error` : gt`Cancel dictation`}
+           accessibilityRole="button"
+@@ -142,7 +152,7 @@ function EdgeDictationPill() {
+             <Pressable
+               accessibilityLabel={label}
+               accessibilityRole="button"
+-              className="h-[30px] justify-center px-2 active:opacity-70"
++              className={inline ? "h-11 justify-center px-1" : "h-[30px] justify-center px-2 active:opacity-70"}
+               hitSlop={{ top: 6, bottom: 6, left: 6 }}
+               onPress={() => voice.session.openDraft()}
+             >
+@@ -167,6 +177,33 @@ function EdgeDictationPill() {
+             )}
+           </>
+         )}
++    </>
++  );
++  if (inline) {
++    return (
++      <View
++        className="h-11 flex-row items-center rounded-full bg-subtle"
++        style={isError ? { width: ERROR_MAX_WIDTH, flexShrink: 1, minWidth: 96 } : undefined}
++      >
++        {controls}
++      </View>
++    );
++  }
++  return (
++    <View pointerEvents="box-none" className="absolute inset-0">
++      <Animated.View
++        entering={ENTERING}
++        className="absolute flex-row items-center gap-1 overflow-hidden rounded-l-full border border-r-0 border-border bg-card pl-1 pr-1.5 shadow-md shadow-black/10"
++        style={{
++          bottom,
++          right: insets.right,
++          height: PILL_HEIGHT,
++          ...(isError
++            ? { width: Math.min(width - insets.left - insets.right - 32, ERROR_MAX_WIDTH) }
++            : null),
++        }}
++      >
++        {controls}
+       </Animated.View>
+     </View>
+   );

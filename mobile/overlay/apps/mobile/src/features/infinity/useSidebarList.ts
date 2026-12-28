@@ -74,7 +74,7 @@ export function useSidebarList(
 ) {
   const prefs = useSyncExternalStore(subscribe, read);
   const [menu, open] = useState<Menu | null>(null);
-  const { questions } = useMomento({}, visible);
+  const { questions } = useMomento({});
   const { threads, now, selectedThreadKey, searchQuery } = options;
   const [observe] = useState(createStatusObserver);
   const shells = useThreadShells();

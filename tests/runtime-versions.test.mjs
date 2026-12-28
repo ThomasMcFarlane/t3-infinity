@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { createRuntimeVersionsTelemetryAdapter, createEnvironmentTelemetryStore } from "../src/environments-drawer.mjs";
 
 import {
   RUNTIME_VERSIONS_PATH,
@@ -193,10 +194,10 @@ describe("getRuntimeStatus", () => {
     assert.deepEqual(status.outdatedComponents, ["cli:codex"]);
   });
 
-  test("returns Unknown when thread has no version data (eu2 fixture) or latest is empty", () => {
-    const emptyEu2 = {
-      podName: "agent-run-eu2",
-      node: "eu2",
+  test("returns Unknown when thread has no version data (node-c fixture) or latest is empty", () => {
+    const emptyNodeC = {
+      podName: "agent-run-node-c",
+      node: "node-c",
       agentRuntimeDigest: null,
       agentGuard: null,
       ais: null,
@@ -211,7 +212,7 @@ describe("getRuntimeStatus", () => {
       ais: "def456",
       clis: { codex: "1.2.3" },
     };
-    const statusNoVersions = getRuntimeStatus(emptyEu2, latest);
+    const statusNoVersions = getRuntimeStatus(emptyNodeC, latest);
     assert.equal(statusNoVersions.state, "unknown");
     assert.equal(statusNoVersions.label, "Unknown");
 
@@ -363,7 +364,7 @@ describe("createRuntimeVersionsStore", () => {
           threads: {
             "thread-1": {
               podName: "agent-run-abc",
-              node: "hq0",
+              node: "node-a",
               agentRuntimeDigest: "sha256:bbbbbbbbbbbb2222",
               agentGuard: "g1",
               ais: "a1",
@@ -600,7 +601,7 @@ describe("component factories", () => {
     assert.equal(Details({ threadId: "unknown-thread" }), null);
   });
 
-  test("renders populated .cluster #6605 fixtures including cli:codex, v1.2.3 vs 1.2.3, and empty eu2 entry", () => {
+  test("renders populated .cluster #6605 fixtures including cli:codex, v1.2.3 vs 1.2.3, and empty node-c entry", () => {
     const fixture = normalizeRuntimeVersionsPayload({
       latest: {
         agentRuntimeDigest: "sha256:abcdef01234567890000111122223333",
@@ -611,8 +612,8 @@ describe("component factories", () => {
       },
       threads: {
         "t-outdated": {
-          podName: "agent-run-hq0",
-          node: "hq0",
+          podName: "agent-run-node-a",
+          node: "node-a",
           provider: "codex",
           podStartedAt: "2026-12-26T08:00:00Z",
           agentRuntimeDigest: "sha256:99998888777766665555444433332222",
@@ -624,8 +625,8 @@ describe("component factories", () => {
           outdatedComponents: ["agentRuntimeDigest", "cli:codex"],
         },
         "t-vprefix": {
-          podName: "agent-run-hq1",
-          node: "hq1",
+          podName: "agent-run-node-b",
+          node: "node-b",
           provider: "codex",
           agentRuntimeDigest: "sha256:abcdef01234567890000111122223333",
           agentGuard: "1111222233334444",
@@ -635,9 +636,9 @@ describe("component factories", () => {
           restartRequired: false,
           outdatedComponents: [],
         },
-        "t-eu2-empty": {
-          podName: "agent-run-eu2",
-          node: "eu2",
+        "t-node-c-empty": {
+          podName: "agent-run-node-c",
+          node: "node-c",
           agentRuntimeDigest: null,
           agentGuard: null,
           ais: null,
@@ -687,11 +688,11 @@ describe("component factories", () => {
     const vprefixBadge = collectNodes(vprefixDetails, (n) => n.props?.["data-t3-runtime-status"]);
     assert.equal(vprefixBadge[0].props["data-t3-runtime-status"], "current");
 
-    // Empty eu2 entry renders Unknown (not green Up to date)
-    const eu2Details = Details({ threadId: "t-eu2-empty" });
-    const eu2Badge = collectNodes(eu2Details, (n) => n.props?.["data-t3-runtime-status"]);
-    assert.equal(eu2Badge[0].props["data-t3-runtime-status"], "unknown");
-    assert.equal(Tooltip({ threadId: "t-eu2-empty" }), null);
+    // Empty node-c entry renders Unknown (not green Up to date)
+    const emptyDetails = Details({ threadId: "t-node-c-empty" });
+    const emptyBadge = collectNodes(emptyDetails, (n) => n.props?.["data-t3-runtime-status"]);
+    assert.equal(emptyBadge[0].props["data-t3-runtime-status"], "unknown");
+    assert.equal(Tooltip({ threadId: "t-node-c-empty" }), null);
 
     // Malformed payload does not crash render
     const malDetails = Details({ threadId: "t-malformed" });
@@ -1082,7 +1083,7 @@ describe("activeGrants formatting, normalization, and UI (mo-z29pxn)", () => {
             {
               id: "grant-1",
               kind: "ssh",
-              target: "hq0",
+              target: "node-a",
               scope: "host-ssh",
               grantedAt: "2026-12-26T13:00:00Z",
               expiresAt: "2026-12-26T14:00:00Z",
@@ -1091,7 +1092,7 @@ describe("activeGrants formatting, normalization, and UI (mo-z29pxn)", () => {
             },
             {
               // Missing both id and kind -> filtered out
-              target: "hq1",
+              target: "node-b",
             },
             "not-an-object",
             null,
@@ -1108,7 +1109,7 @@ describe("activeGrants formatting, normalization, and UI (mo-z29pxn)", () => {
             {
               id: "grant-neg",
               kind: "ssh",
-              target: "hq1",
+              target: "node-b",
               remainingSeconds: -5,
             },
           ],
@@ -1126,7 +1127,7 @@ describe("activeGrants formatting, normalization, and UI (mo-z29pxn)", () => {
     assert.deepEqual(payload.threads["t-valid"].activeGrants[0], {
       id: "grant-1",
       kind: "ssh",
-      target: "hq0",
+      target: "node-a",
       scope: "host-ssh",
       grantedAt: "2026-12-26T13:00:00Z",
       expiresAt: "2026-12-26T14:00:00Z",
@@ -1162,7 +1163,7 @@ describe("activeGrants formatting, normalization, and UI (mo-z29pxn)", () => {
             {
               id: "g-old",
               kind: "ssh",
-              target: "hq0",
+              target: "node-a",
               expiresAt: "2026-12-26T14:00:00Z",
               durationSeconds: 3600,
             },
@@ -1173,7 +1174,7 @@ describe("activeGrants formatting, normalization, and UI (mo-z29pxn)", () => {
             {
               id: "g-old-only",
               kind: "ssh",
-              target: "hq0",
+              target: "node-a",
               expiresAt: "2026-12-26T14:00:00Z",
               durationSeconds: 3600,
             },
@@ -1202,7 +1203,7 @@ describe("activeGrants formatting, normalization, and UI (mo-z29pxn)", () => {
             {
               id: "grant-ssh-1",
               kind: "ssh",
-              target: "hq0",
+              target: "node-a",
               scope: "host-ssh",
               grantedAt: "2026-12-26T13:00:00Z",
               expiresAt: "2026-12-26T14:00:00Z",
@@ -1263,7 +1264,7 @@ describe("activeGrants formatting, normalization, and UI (mo-z29pxn)", () => {
     assert.equal(grantCount[0].props.children, "2");
 
     const chipLabels = collectNodes(out, (n) => n.props?.className === "t3-rt-grant-chip-label").map((n) => n.props.children);
-    assert.deepEqual(chipLabels, ["SSH · hq0", "DB · pg-read"]);
+    assert.deepEqual(chipLabels, ["SSH · node-a", "DB · pg-read"]);
 
     const chipTimes = collectNodes(out, (n) => String(n.props?.className ?? "").startsWith("t3-rt-grant-chip-time")).map((n) => n.props.children);
     assert.deepEqual(chipTimes, ["43m", "5m"]);
@@ -1282,7 +1283,7 @@ describe("activeGrants formatting, normalization, and UI (mo-z29pxn)", () => {
     assert.equal(popover0.length, 1);
     const bar0 = collectNodes(hovered0, (n) => n.props?.role === "progressbar");
     assert.equal(bar0.length, 1);
-    assert.equal(bar0[0].props["aria-label"], "SSH · hq0 remaining time");
+    assert.equal(bar0[0].props["aria-label"], "SSH · node-a remaining time");
     assert.equal(bar0[0].props["aria-valuenow"], 72);
     const fill0 = collectNodes(hovered0, (n) => String(n.props?.className ?? "").includes("t3-rt-res-fill"));
     assert.ok(fill0[0].props.className.includes("t3-rt-res-fill--normal"));
@@ -1348,7 +1349,7 @@ describe("activeGrants formatting, normalization, and UI (mo-z29pxn)", () => {
               {
                 id: "g-late",
                 kind: "ssh",
-                target: "hq0",
+                target: "node-a",
                 grantedAt: "2026-12-26T13:59:00Z",
                 expiresAt: "2026-12-26T14:29:00Z",
                 durationSeconds: 1800,
@@ -1364,5 +1365,448 @@ describe("activeGrants formatting, normalization, and UI (mo-z29pxn)", () => {
     } finally {
       Date.now = origDateNow;
     }
+  });
+});
+
+describe("desktop runtime telemetry", () => {
+  const local = "http://127.0.0.1:3773";
+  const a = "https://node-a.example.test";
+  const b = "https://node-b.example.test";
+  const win = {
+    location: { protocol: "t3code:" },
+    desktopBridge: {
+      getLocalEnvironmentBootstraps: () => [{ id: "primary", httpBaseUrl: local }],
+    },
+  };
+  const remote = (displayUrl) => ({
+    displayUrl,
+    entry: { enabled: true, target: { _tag: "BearerConnectionTarget" } },
+    connection: { phase: "connected" },
+  });
+  const resources = {
+    cpuUsedMillicores: 250, cpuLimitMillicores: 1000,
+    memoryUsedBytes: 512 * 1024 * 1024, memoryLimitBytes: 1024 * 1024 * 1024,
+  };
+  const payload = {
+    threads: { "mcp:launch:abc": { resources }, "thread:abc": {}, abc: {} },
+    nodes: { "node-a": { cpuPercent: 30, memoryPercent: 40 } },
+  };
+
+  const envA = { ...remote(a), environmentId: "env-a" };
+  const envB = { ...remote(b), environmentId: "env-b" };
+  const usageA = { ...resources, cpuUsedMillicores: 170, memoryUsedBytes: 310, memoryLimitBytes: 1000 };
+
+  function checkCards(store, threadId, environmentId, expected) {
+    const React = { useSyncExternalStore: () => store.getSnapshot() };
+    const usage = store.getThreadEntry(threadId, environmentId)?.thread.resources;
+    assert.deepEqual(usage ? [usage.cpuPercent, usage.memoryPercent] : [], expected);
+    for (const render of [
+      createRuntimeTooltipComponent(React, fakeJsx),
+      createRuntimeDetailsComponent(React, fakeJsx, fakeJsx, null),
+    ]) {
+      const bars = collectNodes(render({ threadId, environmentId }), node => node.props?.role === "progressbar");
+      assert.deepEqual(bars.map(bar => bar.props["aria-valuenow"]), expected);
+    }
+  }
+
+  test("both cards prefer the owning origin over a replica and reject another origin's bare ID", async () => {
+    let offline = false;
+    const store = createRuntimeVersionsStore({ win, fetchImpl: async url => {
+      if (url.startsWith(b) && offline) throw new Error("offline");
+      return Response.json({ threads: url.startsWith(a)
+        ? { abc: { resources: usageA }, replica: { node: "node-b", resources: usageA } }
+        : { abc: { resources }, replica: { node: "node-b", resources } },
+      });
+    } });
+    createRuntimeVersionsTelemetryAdapter(store).setEnvironments([envA, envB]);
+    await store.refresh();
+    checkCards(store, "abc", "env-a", [17, 31]);
+    checkCards(store, "abc", "env-b", [25, 50]);
+    checkCards(store, "replica", "env-b", [25, 50]);
+    checkCards(store, "replica", "env-a", []);
+    offline = true;
+    await store.refresh();
+    checkCards(store, "abc", "env-b", []);
+    checkCards(store, "abc", "env-a", [17, 31]);
+  });
+
+  for (const [name, first] of [
+    ["404", () => new Response(null, { status: 404 })],
+    ["HTML", () => new Response("<html>Fallback</html>")],
+    ["versions only", () => Response.json({ threads: { abc: { agentGuard: "1" } } })],
+  ]) {
+    test("both cards use a cluster response by node after " + name, async () => {
+      const store = createRuntimeVersionsStore({ win, fetchImpl: async url => url.startsWith(a)
+        ? first()
+        : Response.json({
+          nodes: { "node-a": { cpuPercent: 22 }, "node-b": { memoryPercent: 33 } },
+          threads: { abc: { node: "node-a", resources }, def: { node: "node-b", resources: usageA } },
+        }),
+      });
+      createRuntimeVersionsTelemetryAdapter(store).setEnvironments([envA, envB]);
+      await store.refresh();
+      checkCards(store, "abc", "env-a", [25, 50]);
+      checkCards(store, "abc", "env-b", []);
+      checkCards(store, "def", "env-a", []);
+    });
+  }
+
+  test("only the selected environment's prefix is interchangeable with a bare ID", async () => {
+    const store = createRuntimeVersionsStore({ win, fetchImpl: async () => Response.json({
+      threads: {
+        "env-a:abc": { resources: usageA },
+        "env-b:abc": { resources },
+        "env-b:mcp:launch:def": { resources },
+        ghi: { environmentId: "env-b", resources },
+      },
+    }) });
+    createRuntimeVersionsTelemetryAdapter(store).setEnvironments([envA, envB]);
+    await store.refresh();
+    checkCards(store, "abc", "env-a", [17, 31]);
+    checkCards(store, "abc", "env-b", [25, 50]);
+    checkCards(store, "env-a:abc", "env-b", []);
+    checkCards(store, "mcp:launch:def", "env-b", [25, 50]);
+    checkCards(store, "def", "env-b", []);
+    checkCards(store, "env-b:ghi", "env-b", [25, 50]);
+  });
+
+  test("clears both cards before and after a failed replacement, including URL reassignment", async () => {
+    for (const replacement of [[], [envB], [{ ...envB, displayUrl: a }]]) {
+      let offline = false;
+      const store = createRuntimeVersionsStore({ win: { location: { protocol: "t3code:" } },
+        pollIntervalMs: 0, fetchImpl: async () => {
+          if (offline) throw new Error("offline");
+          return Response.json({ threads: { abc: { resources: usageA } } });
+        },
+      });
+      const drawer = createRuntimeVersionsTelemetryAdapter(store);
+      drawer.setEnvironments([envA]);
+      const notifications = [];
+      const off = store.subscribe(() => notifications.push(store.getSnapshot()));
+      try {
+        await store.refresh();
+        checkCards(store, "abc", "env-a", [17, 31]);
+        offline = true;
+        drawer.setEnvironments(replacement);
+        assert.equal(notifications.at(-1), null);
+        checkCards(store, "abc", "env-b", []);
+        await store.refresh();
+        checkCards(store, "abc", "env-a", []);
+        checkCards(store, "abc", "env-b", []);
+      } finally {
+        off();
+      }
+    }
+  });
+
+  test("scopes duplicate thread IDs to their environment and visits every remote origin", async () => {
+    const calls = [];
+    const store = createRuntimeVersionsStore({
+      win,
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        calls.push(url);
+        const environmentId = url.includes("node-a") ? "env-a" : "env-b";
+        const cpu = environmentId === "env-a" ? 170 : 250;
+        const memory = environmentId === "env-a" ? 310 : 500;
+        return Response.json({
+          threads: {
+            abc: {
+              environmentId,
+              resources: {
+                cpuUsedMillicores: cpu,
+                cpuLimitMillicores: 1000,
+                memoryUsedBytes: memory,
+                memoryLimitBytes: 1000,
+              },
+            },
+          },
+        });
+      },
+    });
+    store.setRemoteOrigins([
+      { origin: a, environmentId: "env-a" },
+      { origin: b, environmentId: "env-b" },
+    ]);
+    await store.refresh();
+    assert.deepEqual(calls, [a + RUNTIME_VERSIONS_PATH, b + RUNTIME_VERSIONS_PATH]);
+    assert.equal(store.getThreadEntry("abc", "env-a").thread.resources.cpuPercent, 17);
+    assert.equal(store.getThreadEntry("abc", "env-a").thread.resources.memoryPercent, 31);
+    assert.equal(store.getThreadEntry("abc", "env-b").thread.resources.cpuPercent, 25);
+    assert.equal(store.getThreadEntry("abc", "env-b").thread.resources.memoryPercent, 50);
+  });
+
+  test("does not stop at node-only telemetry from an earlier origin", async () => {
+    const store = createRuntimeVersionsStore({
+      win,
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => url.includes("node-a")
+        ? Response.json({ nodes: { "node-a": { cpuPercent: 17, memoryPercent: 31 } } })
+        : Response.json({
+          threads: {
+            abc: {
+              environmentId: "env-b",
+              resources: {
+                cpuUsedMillicores: 250,
+                cpuLimitMillicores: 1000,
+                memoryUsedBytes: 500,
+                memoryLimitBytes: 1000,
+              },
+            },
+          },
+        }),
+    });
+    store.setRemoteOrigins([
+      { origin: a, environmentId: "env-a" },
+      { origin: b, environmentId: "env-b" },
+    ]);
+    await store.refresh();
+    assert.equal(store.getThreadEntry("abc", "env-b").thread.resources.cpuPercent, 25);
+    assert.equal(store.getThreadEntry("abc", "env-a"), null);
+  });
+
+  test("matches environment-prefixed API keys without collapsing intrinsic thread IDs", async () => {
+    const store = createRuntimeVersionsStore({
+      win,
+      pollIntervalMs: 0,
+      fetchImpl: async () => Response.json({
+        threads: {
+          "env-b:mcp:launch:abc": {
+            environmentId: "env-b",
+            resources: {
+              cpuUsedMillicores: 200,
+              cpuLimitMillicores: 1000,
+              memoryUsedBytes: 250,
+              memoryLimitBytes: 1000,
+            },
+          },
+          "env-b:abc": {
+            environmentId: "env-b",
+            resources: {
+              cpuUsedMillicores: 300,
+              cpuLimitMillicores: 1000,
+              memoryUsedBytes: 350,
+              memoryLimitBytes: 1000,
+            },
+          },
+        },
+      }),
+    });
+    store.setRemoteOrigins([{ origin: b, environmentId: "env-b" }]);
+    await store.refresh();
+    assert.equal(store.getThreadEntry("mcp:launch:abc", "env-b").thread.resources.cpuPercent, 20);
+    assert.equal(store.getThreadEntry("abc", "env-b").thread.resources.cpuPercent, 30);
+    assert.equal(store.getThreadEntry("mcp:launch:abc", "env-a"), null);
+  });
+
+  test("clears telemetry as soon as its origin is removed", async () => {
+    const store = createRuntimeVersionsStore({
+      win,
+      pollIntervalMs: 0,
+      fetchImpl: async () => Response.json({
+        threads: {
+          abc: {
+            environmentId: "env-a",
+            resources: { cpuPercent: 17, memoryPercent: 31 },
+          },
+        },
+      }),
+    });
+    store.setRemoteOrigins([{ origin: a, environmentId: "env-a" }]);
+    await store.refresh();
+    assert.ok(store.getThreadEntry("abc", "env-a"));
+    store.setRemoteOrigins([]);
+    assert.equal(store.getSnapshot(), null);
+    assert.equal(store.getThreadEntry("abc", "env-a"), null);
+  });
+
+  test("invalidates a subscription refresh when the last subscriber leaves", async () => {
+    let resolveFetch;
+    const fetchStarted = new Promise((resolve) => {
+      resolveFetch = resolve;
+    });
+    let calls = 0;
+    const store = createRuntimeVersionsStore({
+      win,
+      pollIntervalMs: 0,
+      fetchImpl: async (_url, { signal }) => {
+        calls += 1;
+        resolveFetch();
+        await new Promise((_, reject) => {
+          signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      },
+    });
+    store.setRemoteOrigins([{ origin: a, environmentId: "env-a" }]);
+    const unsubscribe = store.subscribe(() => {});
+    await fetchStarted;
+    unsubscribe();
+    store.stop();
+    assert.equal(store.getSnapshot(), null);
+    assert.equal(calls, 1);
+  });
+
+  test("the live environment list supplies one poll for the drawer, details and tooltip", async () => {
+    assert.equal(resolveRuntimeVersionsUrl(win, [local, a]), a + RUNTIME_VERSIONS_PATH);
+    const calls = [];
+    const store = createRuntimeVersionsStore({
+      win, pollIntervalMs: 0,
+      fetchImpl: async (url, options) => {
+        calls.push(url);
+        assert.equal(options.credentials, "omit");
+        return Response.json(payload);
+      },
+    });
+    const drawer = createRuntimeVersionsTelemetryAdapter(store);
+    const environments = [
+      remote(local), remote("http://[::1]"), remote("https://test.localhost."),
+      remote("ssh://example.test"), remote("https://user@example.test"),
+      { ...remote(b), connection: { phase: "offline" } },
+      { ...remote(b), entry: { enabled: false } },
+      { ...remote(b), isLocal: true },
+      remote(a + "/path?query=1#fragment"), remote(a),
+    ];
+    drawer.setEnvironments(environments);
+    const ref = { value: null };
+    const React = makeFakeReact(ref);
+    const components = [
+      createRuntimeTooltipComponent(React, fakeJsx),
+      createRuntimeDetailsComponent(React, fakeJsx, fakeJsx, null),
+    ];
+    const props = { threadId: "mcp:launch:abc" };
+    for (const render of components) assert.equal(render(props), null);
+    const unsubscribe = store.subscribe(() => { ref.value = store.getSnapshot(); });
+    try {
+      drawer.setEnvironments([...environments]);
+      const nodes = await drawer.refresh();
+      assert.deepEqual(calls, [a + RUNTIME_VERSIONS_PATH]);
+      assert.deepEqual(nodes.get("node-a"), { cpuPercent: 30, memoryPercent: 40 });
+      for (const render of components) {
+        const bars = collectNodes(render(props), node => node.props.role === "progressbar");
+        assert.deepEqual(bars.map(({ props }) => [props["aria-label"], props["aria-valuenow"]]),
+          [["CPU", 25], ["Memory", 50]]);
+      }
+      assert.equal(store.getThreadEntry("thread:abc").thread.resources, null);
+      assert.equal(store.getThreadEntry("abc").thread.resources, null);
+      assert.equal(store.getThreadEntry("thread:missing"), null);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  for (const [name, fail] of [
+    ["HTML", () => new Response("<!doctype html>", { headers: { "Content-Type": "text/html" } })],
+    ["404", () => new Response(null, { status: 404 })],
+    ["invalid schema", () => Response.json({})],
+    ["network error", () => { throw new Error("offline"); }],
+  ]) {
+    test(`fails over after ${name} and skips duplicate origins`, async () => {
+      const calls = [];
+      const store = createRuntimeVersionsStore({
+        win, fetchImpl: async url => {
+          calls.push(url);
+          return url.startsWith(a) ? fail() : Response.json(payload);
+        },
+      });
+      store.setRemoteOrigins([a, a + "/", b]);
+      await store.refresh();
+      assert.deepEqual(calls, [a, b].map(origin => origin + RUNTIME_VERSIONS_PATH));
+      assert.equal(store.getThreadEntry("mcp:launch:abc").thread.resources.cpuPercent, 25);
+    });
+  }
+
+  test("a late environment supersedes an in-flight bootstrap and ignores the old result", async () => {
+    let finish, signal;
+    const store = createRuntimeVersionsStore({
+      win, pollIntervalMs: 0,
+      fetchImpl: (url, options) => {
+        if (url === a + RUNTIME_VERSIONS_PATH) return Response.json(payload);
+        signal = options.signal;
+        return new Promise(resolve => { finish = resolve; });
+      },
+    });
+    const unsubscribe = store.subscribe(() => {});
+    try {
+      const pending = store.refresh();
+      store.setRemoteOrigins([a]);
+      assert.ok(signal.aborted);
+      await store.refresh();
+      finish(Response.json({ threads: {} }));
+      await pending;
+      assert.ok(store.getThreadEntry("mcp:launch:abc"));
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  test("falls back to primary on desktop and same origin on web", async () => {
+    for (const [client, fallback] of [[win, local], [{ location: { protocol: "https:" } }, ""]]) {
+      const calls = [];
+      const store = createRuntimeVersionsStore({
+        win: client, fetchImpl: async url => {
+          calls.push(url);
+          return url.startsWith(a) ? new Response(null, { status: 404 }) : Response.json(payload);
+        },
+      });
+      store.setRemoteOrigins([a]);
+      await store.refresh();
+      assert.deepEqual(calls, [a, fallback].map(origin => origin + RUNTIME_VERSIONS_PATH));
+    }
+  });
+});
+
+describe("runtime candidate quality and explicit URLs", () => {
+  test("continues after a schema-valid response with no telemetry", async () => {
+    const calls = [];
+    const store = createRuntimeVersionsStore({
+      win: { location: { protocol: "t3code:" } },
+      fetchImpl: async url => {
+        calls.push(url);
+        return url.startsWith("https://partial.example.test")
+          ? Response.json({ threads: {}, nodes: {} })
+          : Response.json({ threads: { abc: { resources: {
+            cpuUsedMillicores: 100, cpuLimitMillicores: 200,
+            memoryUsedBytes: 1, memoryLimitBytes: 2,
+          } } } });
+      },
+      candidateUrls: ["https://partial.example.test/api/runtime-versions", "https://full.example.test/api/runtime-versions"],
+      pollIntervalMs: 0,
+    });
+    await store.refresh();
+    assert.deepEqual(calls, [
+      "https://partial.example.test/api/runtime-versions",
+      "https://full.example.test/api/runtime-versions",
+    ]);
+    assert.equal(store.getThreadEntry("abc").thread.resources.cpuPercent, 50);
+  });
+
+  test("keeps the last snapshot while remote origins are refreshed", async () => {
+    let payload = { threads: { abc: { resources: {
+      cpuUsedMillicores: 100, cpuLimitMillicores: 200,
+      memoryUsedBytes: 1, memoryLimitBytes: 2,
+    } } } };
+    const store = createRuntimeVersionsStore({
+      win: { location: { protocol: "t3code:" } },
+      fetchImpl: async () => Response.json(payload),
+      pollIntervalMs: 0,
+    });
+    store.setRemoteOrigins(["https://primary.example.test"]);
+    await store.refresh();
+    store.setRemoteOrigins(["https://primary.example.test", "https://secondary.example.test"]);
+    assert.equal(store.getThreadEntry("abc").thread.resources.cpuPercent, 50);
+  });
+
+  test("explicit standalone URL is fetched unchanged", async () => {
+    const calls = [];
+    const store = createEnvironmentTelemetryStore({
+      url: "http://127.0.0.1:3773/custom/runtime-versions",
+      fetchImpl: async url => {
+        calls.push(url);
+        return Response.json({ threads: {}, nodes: {} });
+      },
+      pollIntervalMs: 0,
+    });
+    await store.refresh();
+    assert.deepEqual(calls, ["http://127.0.0.1:3773/custom/runtime-versions"]);
   });
 });

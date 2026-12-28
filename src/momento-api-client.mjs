@@ -24,7 +24,14 @@ export function isMomentoAuthError(err) {
   return err?.code === "auth_backoff" || status === 401 || status === 403;
 }
 
+class InvalidQuestionPageError extends Error {
+  constructor() {
+    super("Invalid Momento questions page");
+  }
+}
+
 export function isTransientMomentoSyncError(err) {
+  if (err instanceof InvalidQuestionPageError) return false;
   if (!err || isMomentoAuthError(err) || err?.name === "AbortError") return false;
   const status = typeof err?.status === "number" ? err.status : null;
   if (status === null) return true;
@@ -102,7 +109,10 @@ export const ALLOWED_VIDEO_MIME_TYPES = Object.freeze(new Set([
 ]));
 
 const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
-const MOMENTO_ATTACHMENT_PATH_RE = /^\/api\/v1\/projects\/[^/]+\/[^/]+\/attachments\/[^/]+$/;
+function isProjectAttachmentPath(path) {
+  const match = /^\/api\/v1\/projects\/([^/]+\/[^/]+)\/attachments\/[^/]+$/.exec(path);
+  return Boolean(match && isOwnerRepo(match[1]));
+}
 const FORBIDDEN_ENCODED_PATH_CHARS_RE = /%(?:2e|2f|5c)/i;
 const ASPECT_RATIO_RE = /^(\d{1,2})\s*\/\s*(\d{1,2})$/;
 const GENERIC_AGENT_SESSION_RE = /^momento[\s_-]+agent[\s_-]+session$/i;
@@ -976,6 +986,137 @@ export function hasConflictingQuestionEnvs(q, candRefs = null) {
   return extractQuestionDeclaredEnvs(q, candRefs).size > 1;
 }
 
+// Compact list rows may omit detail fields. Validate supplied values before
+// scoping so that a broken row cannot disappear as if it had been answered.
+const QUESTION_STATUSES = new Set(["open", "answered", "cancelled_by_agent", "dismissed_by_user", "expired"]);
+const nonBlank = (value) => typeof value === "string" && value.trim().length > 0;
+const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const optionalText = (value) => value == null || typeof value === "string";
+const optionalBoolean = (value) => value === undefined || typeof value === "boolean";
+const optionalList = (value, valid) => value === undefined || (Array.isArray(value) && value.every(valid));
+
+// Check the envelope before unwrapping it, even when the HTTP status is 200.
+export function isFailedQuestionEnvelope(value) {
+  return value != null && typeof value === "object"
+    && (value.partial === true || value.truncated === true || "error" in value
+      || (Array.isArray(value.errors) && value.errors.length > 0));
+}
+
+function expiryMs(value) {
+  return typeof value === "string" ? Date.parse(value) : value;
+}
+
+function validExpiryFields(value) {
+  return [value.expires_at, value.expiresAt, value.expiry]
+    .every((field) => field == null || Number.isFinite(expiryMs(field)));
+}
+
+export function isQuestionExpired(question, now = Date.now()) {
+  const approval = question.approval;
+  const expiry = approval?.expires_at ?? approval?.expiresAt ?? approval?.expiry
+    ?? question.expires_at ?? question.expiresAt ?? question.expiry;
+  return expiry != null && expiryMs(expiry) <= now;
+}
+
+function validQuestionOption(option) {
+  return isRecord(option) && nonBlank(option.id) && nonBlank(option.label)
+    && optionalText(option.description) && optionalText(option.warning)
+    && optionalBoolean(option.recommended);
+}
+
+function validQuestionPrompt(prompt) {
+  if (!isRecord(prompt)) return false;
+  const review = prompt.markdown_review;
+  return nonBlank(prompt.id)
+    && (prompt.prompt === undefined || nonBlank(prompt.prompt))
+    && optionalText(prompt.header)
+    && optionalBoolean(prompt.multi_select) && optionalBoolean(prompt.allow_free_text)
+    && (review == null || (isRecord(review) && nonBlank(review.content)
+      && optionalBoolean(review.allow_edit) && optionalBoolean(review.allow_comments)))
+    && optionalList(prompt.options, validQuestionOption);
+}
+
+const positiveSafeInt = (value) => Number.isSafeInteger(value) && value > 0;
+const validMinutes = (value) => positiveSafeInt(value) && Number.isSafeInteger(value * 60);
+
+function validLegacyDurationItem(item) {
+  if (positiveSafeInt(item)) return true;
+  if (!isRecord(item)) return false;
+  const seconds = [item.secs, item.seconds, item.value];
+  return (seconds.some(positiveSafeInt) || validMinutes(item.minutes))
+    && seconds.every((value) => value === undefined || positiveSafeInt(value))
+    && (item.minutes === undefined || validMinutes(item.minutes));
+}
+
+function validResourceRequest(requested, min, max) {
+  // Resource sliders can start at zero. Older questions can omit the bounds.
+  return positiveSafeInt(requested)
+    && (min === undefined || (Number.isSafeInteger(min) && min >= 0 && min <= requested))
+    && (max === undefined || (Number.isSafeInteger(max) && requested <= max));
+}
+
+function validApprovalControl(control) {
+  if (control?.type === "duration_select") return resolveDurationControlSpec(control) !== null;
+  if (!isRecord(control) || !optionalText(control.id) || !optionalText(control.label)) return false;
+  if (control.type === "memory_slider") {
+    return validResourceRequest(control.requested_bytes, control.min_bytes, control.max_bytes);
+  }
+  if (control.type === "cpu_slider") {
+    // Accept legacy CPU bounds, but require the same request the pill displays.
+    const { min_milli: min = control.min_millis, max_milli: max = control.max_millis } = control;
+    return (control.requested_millis === undefined || control.requested_millis === control.requested_milli)
+      && (control.min_millis === undefined || control.min_millis === min)
+      && (control.max_millis === undefined || control.max_millis === max)
+      && validResourceRequest(control.requested_milli, min, max);
+  }
+  return false;
+}
+
+function validDurationFields(control) {
+  return isRecord(control) && optionalText(control.id) && optionalText(control.label)
+    && optionalBoolean(control.allow_custom)
+    && optionalList(control.options_secs, positiveSafeInt)
+    && [control.requested_secs, control.default_secs, control.min_secs, control.max_secs]
+      .every((value) => value == null || positiveSafeInt(value))
+    && [control.requested_minutes, control.default_minutes, control.duration_minutes,
+      control.min_minutes, control.max_minutes].every((value) => value === undefined || validMinutes(value))
+    && optionalList(control.options, validLegacyDurationItem)
+    && optionalList(control.presets, validLegacyDurationItem);
+}
+
+function validQuestionApproval(approval) {
+  return isRecord(approval)
+    && [approval.action, approval.title, approval.summary].every(optionalText)
+    && validExpiryFields(approval)
+    && (approval.requested == null || isRecord(approval.requested))
+    && optionalList(approval.controls, validApprovalControl);
+}
+
+function validQuestionRow(row) {
+  return isRecord(row) && !isFailedQuestionEnvelope(row) && nonBlank(row.id)
+    && (row.status === undefined || QUESTION_STATUSES.has(row.status))
+    && (row.title === undefined || nonBlank(row.title))
+    && [row.project, row.issue_id, row.thread_key, row.thread_link, row.environment_id,
+      row.created_at, row.updated_at, row.context, row.severity, row.kind].every(optionalText)
+    && validExpiryFields(row)
+    && optionalList(row.prompts, validQuestionPrompt)
+    && (row.host_context == null || (isRecord(row.host_context)
+      && optionalText(row.host_context.chat_key) && optionalText(row.host_context.kind)))
+    && (row.approval == null || validQuestionApproval(row.approval));
+}
+
+export function isQuestionDetail(row, id) {
+  return validQuestionRow(row) && row.id === id && (row.status === undefined || row.status === "open")
+    && (row.approval != null || Boolean(row.prompts?.length));
+}
+
+function validateQuestionRows(items) {
+  if (!Array.isArray(items) || isFailedQuestionEnvelope(items)
+    || isFailedQuestionEnvelope(items.__fetchMeta) || !items.every(validQuestionRow)) {
+    throw new InvalidQuestionPageError();
+  }
+}
+
 /**
  * Fail-closed question scoping matching Momento's `filterQuestionsByScope`.
  * - `inbox` / `all`: returns all questions.
@@ -985,6 +1126,7 @@ export function hasConflictingQuestionEnvs(q, candRefs = null) {
  */
 export function filterQuestionsByScope(questions, {
   scope = "thread",
+  requireValidRows = false,
   projectKey = null,
   projectAliases = [],
   routedProjects = [],
@@ -995,6 +1137,7 @@ export function filterQuestionsByScope(questions, {
   subtaskThreadKeys = [],
   issueIds = undefined,
 } = {}) {
+  if (requireValidRows) validateQuestionRows(questions);
   if (!Array.isArray(questions) || questions.length === 0) return [];
   const normScope = typeof scope === "string" ? scope.trim().toLowerCase() : "thread";
   if (normScope === "inbox" || normScope === "all") {
@@ -1368,6 +1511,13 @@ function matchesAllowedOrigin(candidateOrigin, allowedOrigin) {
   return false;
 }
 
+function isValidProjectIconPath(path) {
+  if (!path.startsWith("/api/v1/projects/")) return true;
+  // Icons can carry the project as one encoded segment or two literal ones.
+  const match = /^\/api\/v1\/projects\/([^/]+(?:\/[^/]+)?)\/icon$/.exec(path);
+  return Boolean(match && isOwnerRepo(match[1].replace(/%2f/ig, "/")));
+}
+
 /**
  * Strictly validate a project icon URL or data URI.
  * Allows relative `/...` paths (excluding `//...`), safe base64 `data:image/...` URIs,
@@ -1380,7 +1530,7 @@ export function sanitizeProjectIconUrl(value, allowedOrigin = null) {
 
   if (trimmed.startsWith("/")) {
     if (trimmed.startsWith("//") || /\s/.test(trimmed)) return null;
-    return trimmed;
+    return isValidProjectIconPath(new URL(trimmed, "https://momento.invalid").pathname) ? trimmed : null;
   }
 
   const lower = trimmed.toLowerCase();
@@ -1392,7 +1542,7 @@ export function sanitizeProjectIconUrl(value, allowedOrigin = null) {
     try {
       const parsed = new URL(trimmed);
       if (matchesAllowedOrigin(parsed.origin, allowedOrigin) && !parsed.username && !parsed.password) {
-        return parsed.href;
+        return isValidProjectIconPath(parsed.pathname) ? parsed.href : null;
       }
     } catch {
       return null;
@@ -1501,7 +1651,7 @@ function resolveValidatedAttachmentUrl(trimmed, allowedOrigin = null) {
     if (!allowedOrigin && resolved.origin !== "https://momento.invalid") return null;
     if (resolved.search !== "" || resolved.hash !== "") return null;
     if (hasDotOrEncodedTraversalSegment(resolved.pathname)) return null;
-    if (!MOMENTO_ATTACHMENT_PATH_RE.test(resolved.pathname)) return null;
+    if (!isProjectAttachmentPath(resolved.pathname)) return null;
     return resolved.pathname;
   }
 
@@ -1521,7 +1671,7 @@ function resolveValidatedAttachmentUrl(trimmed, allowedOrigin = null) {
   if (!matchesAllowedOrigin(parsed.origin, allowedOrigin)) return null;
   if (parsed.search !== "" || parsed.hash !== "") return null;
   if (hasDotOrEncodedTraversalSegment(parsed.pathname)) return null;
-  if (!MOMENTO_ATTACHMENT_PATH_RE.test(parsed.pathname)) return null;
+  if (!isProjectAttachmentPath(parsed.pathname)) return null;
   return parsed.href;
 }
 
@@ -1726,8 +1876,10 @@ export function extractProjectFromWorkspace(workspacePath) {
 
 function isOwnerRepo(value) {
   if (typeof value !== "string") return false;
-  const parts = value.split("/");
-  return parts.length === 2 && Boolean(parts[0]) && Boolean(parts[1]);
+  const parts = value.trim().split("/");
+  return parts.length === 2 && parts.every((part) =>
+    /^[a-zA-Z0-9_.-]+$/.test(part) && part !== "." && part !== "..",
+  );
 }
 
 /** Resolve the Momento project key from host context and optional project list. */
@@ -1739,7 +1891,8 @@ export function resolveProjectKey(context = {}, knownProjects = null) {
     context.projectName,
   ].filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim());
 
-  if (Array.isArray(knownProjects) && knownProjects.length > 0) {
+  if (Array.isArray(knownProjects)) {
+    knownProjects = knownProjects.filter((p) => isOwnerRepo(p?.key ?? p?.slug));
     const projectAliasList = (p) => {
       if (!p || typeof p !== "object") return [];
       const out = [];
@@ -1828,8 +1981,7 @@ export function resolveProjectKey(context = {}, knownProjects = null) {
   if (isOwnerRepo(context.projectKey)) return context.projectKey.trim();
   if (isOwnerRepo(context.projectName)) return context.projectName.trim();
   const fromWorkspace = extractProjectFromWorkspace(context.workspacePath);
-  if (fromWorkspace) return fromWorkspace;
-  if (typeof context.projectKey === "string" && context.projectKey.trim()) return context.projectKey.trim();
+  if (isOwnerRepo(fromWorkspace)) return fromWorkspace;
   return null;
 }
 
@@ -2503,6 +2655,16 @@ export const MAX_MARKDOWN_REVIEW_CONTEXT_CHARS = 120;
 export const MAX_MARKDOWN_REVIEW_ID_CHARS = 64;
 export const GENERAL_COMMENT_QUOTE = "General comment";
 
+/**
+ * Keep Momento question records as structured data while normalising the
+ * container object. In particular, `created_at` must survive REST pagination,
+ * cache reads, and callers that add their own fields to a question record.
+ */
+export function normalizeMomentoQuestion(question) {
+  if (!question || typeof question !== "object" || Array.isArray(question)) return question;
+  return { ...question };
+}
+
 const SHARED_TEXT_ENCODER = typeof TextEncoder === "function" ? new TextEncoder() : null;
 
 /**
@@ -2891,7 +3053,7 @@ function toPositiveSafeInt(value) {
  * When `allow_custom === true`, `options_secs` are merged with `DEFAULT_DURATION_STOPS_SECS` and `requested_secs`.
  */
 export function resolveDurationControlSpec(control) {
-  if (!control || typeof control !== "object" || control.type !== "duration_select") return null;
+  if (control?.type !== "duration_select" || !validDurationFields(control)) return null;
 
   const allowCustom = control.allow_custom === true;
   const label = typeof control.label === "string" && control.label.trim()
@@ -2959,6 +3121,7 @@ export function resolveDurationControlSpec(control) {
   const sliderMaxSecs = uniqueSorted[uniqueSorted.length - 1];
   const minSecs = explicitMinSecs ?? (allowCustom ? Math.min(60, sliderMinSecs) : sliderMinSecs);
   const maxSecs = explicitMaxSecs ?? (allowCustom ? null : sliderMaxSecs);
+  if (maxSecs !== null && minSecs > maxSecs) return null;
 
   return {
     label,
@@ -2980,14 +3143,18 @@ export function resolveDurationControlSpec(control) {
  * silently grant a broader scope or submit an empty answer.
  */
 export function buildApprovalAnswerBody(question, { decision = "approved", reason = "", grantedOverrides = null } = {}) {
+  if (isFailedQuestionEnvelope(question)) throw new Error("Invalid Momento question detail.");
   const normDecision = decision === "approved" || decision === "accept" ? "approved" : "declined";
   const trimmedReason = typeof reason === "string" ? reason.trim() : "";
 
   if (question?.approval != null) {
+    if (!optionalList(question.approval.controls, validApprovalControl)) {
+      throw new Error("Invalid Momento approval controls.");
+    }
     const granted = {};
-    if (normDecision === "approved" && Array.isArray(question.approval.controls)) {
-      for (const control of question.approval.controls) {
-        if (control?.type === "duration_select") {
+    if (normDecision === "approved") {
+      for (const control of question.approval.controls ?? []) {
+        if (control.type === "duration_select") {
           const spec = resolveDurationControlSpec(control);
           if (spec) {
             const overrideSecs = grantedOverrides
@@ -2999,9 +3166,9 @@ export function buildApprovalAnswerBody(question, { decision = "approved", reaso
               : null;
             granted.duration_seconds = overrideSecs ?? spec.requestedSecs;
           }
-        } else if (control?.type === "memory_slider" && typeof control.requested_bytes === "number") {
+        } else if (control.type === "memory_slider") {
           granted.memory_bytes = control.requested_bytes;
-        } else if (control?.type === "cpu_slider" && typeof control.requested_milli === "number") {
+        } else if (control.type === "cpu_slider") {
           granted.cpu_millis = control.requested_milli;
         }
       }
@@ -3065,6 +3232,10 @@ function isRetryableNetworkError(err, signal) {
     return false;
   }
   return true;
+}
+
+function isStatusFetchFailure(err) {
+  return err?.name === "TypeError" && err.status == null && isRetryableNetworkError(err);
 }
 
 function isTerminalTokenAuthError(err) {
@@ -3194,6 +3365,7 @@ export function createMomentoApiClient({
   const reads = new Map();
   const lastTasks = new Map();
   let inboxSnapshot = null;
+  let projectDirectory = null;
   function sharedRead(key, signal, read, onEarlyError = null) {
     if (signal?.aborted) return Promise.reject(createAbortError(signal));
     let entry = reads.get(key);
@@ -3243,6 +3415,7 @@ export function createMomentoApiClient({
   function invalidateToken(expectedToken) {
     if (expectedToken === undefined || cachedToken === expectedToken) {
       inboxSnapshot = null;
+      projectDirectory = null;
       lastTasks.clear();
       cachedToken = null;
       expiresAtMs = 0;
@@ -3416,7 +3589,13 @@ export function createMomentoApiClient({
     return readJsonResponse(await authedFetch(path, options));
   }
 
-  async function readJsonResponse(response) {
+  async function readJsonResponse(response, expectedStatus) {
+    if (response.ok && expectedStatus !== undefined && response.status !== expectedStatus) {
+      const err = new Error(`HTTP ${response.status}`);
+      err.status = response.status;
+      try { await response.body?.cancel?.(); } catch { /* no usable response */ }
+      throw err;
+    }
     const raw = await response.text();
     let parsed = null;
     if (raw) {
@@ -3438,6 +3617,20 @@ export function createMomentoApiClient({
     return parsed ?? {};
   }
 
+  function questionPageItems(data) {
+    if (isFailedQuestionEnvelope(data)) throw new InvalidQuestionPageError();
+    const items = Array.isArray(data) ? data : data?.items;
+    validateQuestionRows(items);
+    if ([data.next_cursor, data.nextCursor].some((value) => value != null && !nonBlank(value))
+      || ![data.has_more, data.hasMore].every(optionalBoolean)
+      || (data.next_cursor !== undefined && data.nextCursor !== undefined && data.next_cursor !== data.nextCursor)
+      || (data.has_more !== undefined && data.hasMore !== undefined && data.has_more !== data.hasMore)
+      || (data.total !== undefined && (!Number.isSafeInteger(data.total) || data.total < 0))) {
+      throw new InvalidQuestionPageError();
+    }
+    return items;
+  }
+
   async function listQuestions({ status = "open", project = null, threadKey = null, limit = 100 } = {}, signal, onEarlyError = null) {
     const effectiveLimit = typeof limit === "number" && Number.isFinite(limit) && limit > 0
       ? Math.floor(limit)
@@ -3454,51 +3647,40 @@ export function createMomentoApiClient({
       const seenCursors = new Set();
       const collected = [];
       let cursor = null;
+      let total;
       let truncated = false;
 
       for (let page = 0; ; page += 1) {
         const params = new URLSearchParams(baseParams);
         if (cursor) params.set("cursor", cursor);
         const qs = params.toString();
-        const data = await authedJson(`/api/v1/questions${qs ? `?${qs}` : ""}`, {
+        const response = await authedFetch(`/api/v1/questions${qs ? `?${qs}` : ""}`, {
           method: "GET",
           signal: transport,
           onEarlyError: notifyEarlyError,
         });
-        const pageItems = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+        // Only a valid empty page can remove cached questions. Reject the
+        // whole read if even a later cursor returns a broken response.
+        const data = await readJsonResponse(response, 200);
+        const pageItems = questionPageItems(data);
+        total ??= data.total;
+        if (data.total !== undefined && data.total !== total) throw new InvalidQuestionPageError();
         let addedCount = 0;
         for (const item of pageItems) {
-          const id = item?.id;
-          if (id && seenIds.has(id)) continue;
-          if (id) seenIds.add(id);
-          collected.push(item);
+          if (seenIds.has(item.id)) continue;
+          seenIds.add(item.id);
+          collected.push(normalizeMomentoQuestion(item));
           addedCount += 1;
         }
-        const nextCursor = typeof data?.next_cursor === "string" && data.next_cursor.trim()
-          ? data.next_cursor.trim()
-          : (typeof data?.nextCursor === "string" && data.nextCursor.trim() ? data.nextCursor.trim() : null);
-        const hasExplicitTotal = typeof data?.total === "number" && Number.isFinite(data.total) && data.total >= 0;
-        const serverIndicatesMore = Boolean(
-          data?.has_more === true
-          || data?.hasMore === true
-          || (hasExplicitTotal && collected.length < data.total),
-        );
-        const serverExplicitlyDone = Boolean(
-          !serverIndicatesMore
-          && (
-            data?.has_more === false
-            || data?.hasMore === false
-            || (hasExplicitTotal && collected.length >= data.total)
-          ),
-        );
-        if (pageItems.length === 0) {
-          if (nextCursor || serverIndicatesMore) {
-            truncated = true;
-          }
-          break;
+        const nextCursor = (data.next_cursor ?? data.nextCursor)?.trim();
+        const hasMore = data.has_more ?? data.hasMore;
+        if ((nextCursor && hasMore === false)
+          || (total !== undefined && (collected.length > total
+            || (collected.length === total && (nextCursor || hasMore))))) {
+          throw new InvalidQuestionPageError();
         }
         if (nextCursor) {
-          if (nextCursor === cursor || seenCursors.has(nextCursor) || addedCount === 0) {
+          if (seenCursors.has(nextCursor) || addedCount === 0) {
             truncated = true;
             break;
           }
@@ -3506,14 +3688,11 @@ export function createMomentoApiClient({
           cursor = nextCursor;
           continue;
         }
-        if (
-          serverIndicatesMore
-          || (!serverExplicitlyDone && page === 0 && !nextCursor && pageItems.length >= effectiveLimit)
-        ) {
-          truncated = true;
-        }
+        truncated = hasMore === true
+          || (total === undefined && hasMore === undefined && page === 0 && pageItems.length >= effectiveLimit);
         break;
       }
+      if (total !== undefined && collected.length !== total) throw new InvalidQuestionPageError();
       Object.defineProperty(collected, "__fetchMeta", {
         value: Object.freeze({
           complete: !truncated,
@@ -3814,8 +3993,17 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     }, signal, onEarlyError);
   }
 
-  async function listProjects(signal, onEarlyError = null) {
+  function listProjects(signal, onEarlyError = null) {
+    return sharedRead("projects", signal, readProjects, onEarlyError);
+  }
+
+  async function readProjects(signal, onEarlyError) {
     const response = await authedFetch("/api/v1/projects", { method: "GET", signal, onEarlyError });
+    if (response.status === 401 || response.status === 403) {
+      projectDirectory = null;
+      inboxSnapshot = null;
+      lastTasks.clear();
+    }
     const data = await readJsonResponse(response);
     const projects = Array.isArray(data) ? data : data?.items;
     // An empty list confirms removal only after a complete, valid response.
@@ -3823,19 +4011,31 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       code: "invalid_projects_response",
     });
     if (response.status !== 200 || !Array.isArray(projects)) throw invalid();
-    return projects.map((project) => {
-      // Some project lists expose the canonical identifier as slug.
+    const valid = projects.map((project) => {
+      // Keep structural errors distinct from labels that have no REST route.
       const key = project?.key ?? project?.slug;
       if (typeof key !== "string" || !key.trim()) throw invalid();
-      return key === project.key ? project : { ...project, key };
-    });
+      return key.trim() === project.key ? project : { ...project, key: key.trim() };
+    }).filter(({ key }) => isOwnerRepo(key));
+    if (!signal.aborted) {
+      projectDirectory = { projects: valid, keys: new Set(valid.map(({ key }) => key.toLowerCase())), at: now() };
+    }
+    return valid;
   }
 
   async function getQuestion(id, signal) {
     if (typeof id !== "string" || !id.trim()) {
       throw new Error("Question ID is required.");
     }
-    return authedJson(`/api/v1/questions/${encodeURIComponent(id.trim())}`, { method: "GET", signal });
+    const data = await readJsonResponse(
+      await authedFetch(`/api/v1/questions/${encodeURIComponent(id.trim())}`, { method: "GET", signal }),
+      200,
+    );
+    if (!isRecord(data) || isFailedQuestionEnvelope(data)
+      || !validQuestionRow("question" in data ? data.question : data)) {
+      throw new Error("Invalid Momento question detail.");
+    }
+    return normalizeMomentoQuestion(data);
   }
 
   async function uploadQuestionAttachment(id, file, filename = undefined, signal = undefined) {
@@ -3904,8 +4104,8 @@ function validateMarkdownReviewPayloadSize(answersMap) {
   }
 
   async function getOrchestratorStatus(project, query = undefined, signal = undefined, onEarlyError = null) {
-    if (typeof project !== "string" || !project.trim()) {
-      throw new Error("Project key is required.");
+    if (!isOwnerRepo(project) || (projectDirectory && !projectDirectory.keys.has(project.trim().toLowerCase()))) {
+      return null;
     }
     const params = new URLSearchParams();
     if (query && typeof query === "object") {
@@ -3914,14 +4114,18 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       }
     }
     const qs = params.toString();
-    return authedJson(
-      `/api/v1/projects/${attachmentProjectPath(project.trim())}/orchestrator-status${qs ? `?${qs}` : ""}`,
-      { method: "GET", signal, onEarlyError },
-    );
+    const path = `/api/v1/projects/${attachmentProjectPath(project.trim())}/orchestrator-status${qs ? `?${qs}` : ""}`;
+    return sharedRead(path, signal, (transport, notify) => authedJson(path, {
+      method: "GET",
+      signal: transport,
+      // A failed CORS preflight looks like a network TypeError. It says
+      // nothing about the health of the questions or projects feeds.
+      onEarlyError: (err) => { if (!isStatusFetchFailure(err)) notify(err); },
+    }), onEarlyError);
   }
 
   async function listProjectLinks(project, signal = undefined, onEarlyError = null) {
-    if (typeof project !== "string" || !project.trim()) return [];
+    if (!isOwnerRepo(project)) return [];
     const data = await authedJson(`/api/v1/projects/${projectSegment(project.trim())}/links`, {
       method: "GET",
       signal,
@@ -4081,15 +4285,14 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         hasCompleteCounts: false,
       };
     }
-    const validProjects = projects.filter((proj) => Boolean(proj?.key));
     const errors = [];
     const notFoundProjects = [];
     const notFoundErrors = [];
     let succeededCount = 0;
     const chunks = await mapWithConcurrency(projects, INBOX_PROJECT_CONCURRENCY, async (proj) => {
-      if (!proj?.key) return [];
       try {
         const status = await getOrchestratorStatus(proj.key, undefined, signal, onEarlyError);
+        if (!status) return [];
         succeededCount += 1;
         if (status?.icon_url) {
           discoveredIcons[status.project ?? proj.key] = status.icon_url;
@@ -4099,6 +4302,10 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         return items;
       } catch (err) {
         if (signal.aborted) throw err;
+        if (err?.name === "AbortError" || isStatusFetchFailure(err)) {
+          unavailable++;
+          return lastTasks.get(proj.key) ?? [];
+        }
         if (err?.status === 404) {
           notFoundProjects.push(proj.key);
           notFoundErrors.push(err);
@@ -4117,9 +4324,9 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         return lastTasks.get(proj.key) ?? [];
       }
     });
-    const allProjects404 = validProjects.length > 0
+    const allProjects404 = projects.length > 0
       && succeededCount === 0
-      && notFoundProjects.length === validProjects.length;
+      && notFoundProjects.length === projects.length;
     if (allProjects404) {
       if (allowProjectRefresh) {
         const refreshedProjects = await listProjects(signal, onEarlyError);
@@ -4221,64 +4428,59 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       }, onEarlyError);
     }
 
-    // Project or Thread scope
+    // A host title alone is not a project identity. Only look up aliases
+    // when the host supplies an owner/repo or a recognised workspace path.
     const ctxObj = { projectKey, projectName, workspacePath };
     let resolvedProject = resolveProjectKey(ctxObj);
-    let knownProjects = null;
-    const ensureKnownProjects = async () => {
-      if (knownProjects !== null) return knownProjects;
-      knownProjects = await listProjects(signal, onEarlyError);
-      for (const proj of knownProjects) {
-        if (proj?.key && proj?.icon_url) {
-          discoveredIcons[proj.key] = proj.icon_url;
-        }
-      }
-      return knownProjects;
-    };
-    if (!resolvedProject && (projectName || projectKey || workspacePath)) {
-      const projects = await ensureKnownProjects();
+    if (resolvedProject) {
+      const projects = projectDirectory && now() - projectDirectory.at < (pollIntervalMs || DEFAULT_POLL_INTERVAL_MS)
+        ? projectDirectory.projects
+        : await listProjects(signal, onEarlyError);
       resolvedProject = resolveProjectKey(ctxObj, projects);
-    }
-
-    if (!resolvedProject) {
-      return {
-        project: null,
-        projectThreadLink: null,
-        allItems: [],
-        scopedItems: [],
-        runningTasks: [],
-        activeTasks: [],
-        waitingTasks: [],
-        projectIconUrls: discoveredIcons,
-        treeIssueIds: normScope === "thread" ? [] : undefined,
-        activeTreeIssueIds: normScope === "thread" ? [] : undefined,
-        treeThreadKeys: [],
-        hasCompleteCounts: false,
-      };
-    }
-
-    let status;
-    try {
-      status = await getOrchestratorStatus(resolvedProject, undefined, signal, onEarlyError);
-    } catch (err) {
-      if (err?.status === 401) throw err;
-      // If the worktree/repo key (e.g. ThomasMcFarlane/t3-infinity) is not a direct
-      // Momento project key (404), consult listProjects() to map aliases/repos/names
-      // to the canonical Momento project key (e.g. ThomasMcFarlane/t3-custom-frontend).
-      if (err?.status === 404) {
-        const projects = await ensureKnownProjects();
-        const remapped = resolveProjectKey(ctxObj, projects);
-        if (remapped && remapped.toLowerCase() !== resolvedProject.toLowerCase()) {
-          resolvedProject = remapped;
-          status = await getOrchestratorStatus(resolvedProject, undefined, signal, onEarlyError);
-        } else {
-          throw err;
-        }
-      } else {
-        throw err;
+      for (const proj of projects) {
+        if (proj.icon_url) discoveredIcons[proj.key] = proj.icon_url;
       }
     }
-    const canonicalProject = status?.project ?? resolvedProject;
+
+    const emptyFeed = () => ({
+      project: null,
+      projectThreadLink: null,
+      allItems: [],
+      scopedItems: [],
+      runningTasks: [],
+      activeTasks: [],
+      waitingTasks: [],
+      projectIconUrls: discoveredIcons,
+      treeIssueIds: normScope === "thread" ? [] : undefined,
+      activeTreeIssueIds: normScope === "thread" ? [] : undefined,
+      treeThreadKeys: [],
+      hasCompleteCounts: false,
+    });
+    if (!resolvedProject) return emptyFeed();
+
+    let unavailable = 0;
+    const readStatus = async (key) => {
+      try {
+        return await getOrchestratorStatus(key, undefined, signal, onEarlyError);
+      } catch (err) {
+        if (signal?.aborted || (err?.status !== 404 && !isStatusFetchFailure(err))) throw err;
+        if (isStatusFetchFailure(err)) unavailable++;
+        return undefined;
+      }
+    };
+    let status = await readStatus(resolvedProject);
+    if (status === undefined) {
+      // Reconcile a rename or removal without probing any unlisted key.
+      const remapped = resolveProjectKey(ctxObj, await listProjects(signal, onEarlyError));
+      if (!remapped) return emptyFeed();
+      if (remapped !== resolvedProject) {
+        resolvedProject = remapped;
+        status = await readStatus(resolvedProject);
+      }
+    }
+    if (status === null) return emptyFeed();
+    // A status-only 404 or opaque fetch failure can still use the issues feed.
+    const canonicalProject = resolvedProject;
     if (status?.icon_url) {
       discoveredIcons[canonicalProject] = status.icon_url;
     }
@@ -4291,6 +4493,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       hasCompleteCounts = listed.length < ISSUE_LIST_LIMIT;
     } catch (err) {
       if (isMomentoAuthError(err)) throw err;
+      if (isTransientMomentoSyncError(err)) unavailable++;
     }
 
     let projectLinks;
@@ -4298,6 +4501,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       projectLinks = await listProjectLinks(canonicalProject, signal, onEarlyError);
     } catch (err) {
       if (isMomentoAuthError(err)) throw err;
+      if (isTransientMomentoSyncError(err)) unavailable++;
     }
 
     const allItems = buildFeedItems(status?.issues, fullIssues, status?.workers, canonicalProject);
@@ -4326,6 +4530,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return {
       project: canonicalProject,
       projectThreadLink,
+      ...(unavailable ? { unavailable } : {}),
       allItems,
       scopedItems,
       runningTasks,
@@ -4365,7 +4570,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         eventTypes, intervalMs,
         onEvent: (...args) => notify("onEvent", ...args),
         onOpen: (...args) => notify("onOpen", ...args),
-        onRefresh: () => notify("onRefresh"),
+        onRefresh: (...args) => notify("onRefresh", ...args),
         onError: (error) => notify("onError", error),
       });
       group = { listeners, stop };
@@ -4522,7 +4727,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     if (typeof intervalMs === "number" && Number.isFinite(intervalMs) && intervalMs > 0) {
       pollTimer = setInterval(() => {
         if (!stopped) {
-          onRefresh?.();
+          onRefresh?.("poll");
         }
       }, intervalMs);
       pollTimer?.unref?.();

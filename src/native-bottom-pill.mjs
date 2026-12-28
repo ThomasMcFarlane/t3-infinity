@@ -88,6 +88,7 @@ import {
   WIDGET_PROTOCOL,
   getHostThreadIdResolver,
   getWidgetAttentionStore,
+  normaliseAttentionItemId,
 } from "./widget-attention.mjs";
 import {
   consumeTranscriptJump,
@@ -101,6 +102,149 @@ import {
 } from "./transcript-cards.mjs";
 
 export { DEFAULT_DURATION_STOPS_SECS, resolveDurationControlSpec };
+
+const QUESTION_TIME_MINUTE_MS = 60_000;
+const QUESTION_TIME_HOUR_MS = 3_600_000;
+const QUESTION_TIME_DAY_MS = 86_400_000;
+const MAX_QUESTION_DATE_MS = 8_640_000_000_000_000;
+
+function readDateDigits(value, start, count) {
+  if (start + count > value.length) return -1;
+  let result = 0;
+  for (let index = start; index < start + count; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 48 || code > 57) return -1;
+    result = result * 10 + code - 48;
+  }
+  return result;
+}
+
+function isLeapQuestionYear(year) {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+function daysInQuestionMonth(year, month) {
+  if (month === 2) return isLeapQuestionYear(year) ? 29 : 28;
+  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+  return 31;
+}
+
+function buildQuestionDateMs(year, month, day, hour, minute, second, millisecond, offsetMinutes) {
+  // setUTCFullYear preserves years 0000–0099, which Date.UTC maps to 1900–1999.
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, second, millisecond);
+  const timestamp = date.getTime() - offsetMinutes * QUESTION_TIME_MINUTE_MS;
+  return Number.isFinite(timestamp) && Math.abs(timestamp) <= MAX_QUESTION_DATE_MS ? timestamp : NaN;
+}
+
+function parseQuestionCreatedAtMs(value) {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || Math.abs(value) > MAX_QUESTION_DATE_MS) return NaN;
+    return new Date(value).getTime();
+  }
+  if (typeof value !== "string") return NaN;
+
+  const length = value.length;
+  if (length < 10) return NaN;
+  const year = readDateDigits(value, 0, 4);
+  const month = readDateDigits(value, 5, 2);
+  const day = readDateDigits(value, 8, 2);
+  if (
+    year < 0
+    || value[4] !== "-"
+    || value[7] !== "-"
+    || month < 1
+    || month > 12
+    || day < 1
+    || day > daysInQuestionMonth(year, month)
+  ) return NaN;
+  if (length === 10) return buildQuestionDateMs(year, month, day, 0, 0, 0, 0, 0);
+  if (value[10] !== "T" && value[10] !== " ") return NaN;
+  if (length < 17 || value[13] !== ":") return NaN;
+
+  const hour = readDateDigits(value, 11, 2);
+  const minute = readDateDigits(value, 14, 2);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return NaN;
+  let index = 16;
+  let second = 0;
+  let millisecond = 0;
+  if (value[index] === ":") {
+    second = readDateDigits(value, index + 1, 2);
+    if (second < 0 || second > 59) return NaN;
+    index += 3;
+    if (value[index] === ".") {
+      index += 1;
+      const fractionStart = index;
+      // Validate all digits, retaining only tenths, hundredths and thousandths.
+      let place = 100;
+      while (index < length) {
+        const code = value.charCodeAt(index);
+        if (code < 48 || code > 57) break;
+        if (place >= 1) {
+          millisecond += (code - 48) * place;
+          place /= 10;
+        }
+        index += 1;
+      }
+      if (index === fractionStart) return NaN;
+    }
+  }
+
+  let offsetMinutes = 0;
+  const zone = value[index];
+  if (zone === "Z") {
+    if (index + 1 !== length) return NaN;
+  } else if (zone === "+" || zone === "-") {
+    if (index + 6 !== length || value[index + 3] !== ":") return NaN;
+    const offsetHour = readDateDigits(value, index + 1, 2);
+    const offsetMinute = readDateDigits(value, index + 4, 2);
+    if (offsetHour < 0 || offsetHour > 23 || offsetMinute < 0 || offsetMinute > 59) return NaN;
+    offsetMinutes = offsetHour * 60 + offsetMinute;
+    if (zone === "-") offsetMinutes = -offsetMinutes;
+  } else {
+    return NaN;
+  }
+  return buildQuestionDateMs(year, month, day, hour, minute, second, millisecond, offsetMinutes);
+}
+
+function formatQuestionAskedTimeTitle(date) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Bangkok",
+    year: "numeric",
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(date);
+  return `Asked ${parts} ICT (${date.toISOString()} UTC)`;
+}
+
+/**
+ * Format structured Momento question creation time for the compact pill UI.
+ * Future timestamps are clamped to zero age to tolerate small clock skews.
+ */
+export function formatQuestionAskedTime(createdAt, nowMs = Date.now()) {
+  const createdMs = parseQuestionCreatedAtMs(createdAt);
+  if (!Number.isFinite(createdMs) || !Number.isFinite(nowMs)) return null;
+  const date = new Date(createdMs);
+  const ageMs = Math.max(0, nowMs - createdMs);
+  let label = "just now";
+  if (ageMs >= QUESTION_TIME_DAY_MS) {
+    label = `${Math.floor(ageMs / QUESTION_TIME_DAY_MS)}d ago`;
+  } else if (ageMs >= QUESTION_TIME_HOUR_MS) {
+    label = `${Math.floor(ageMs / QUESTION_TIME_HOUR_MS)}h ago`;
+  } else if (ageMs >= QUESTION_TIME_MINUTE_MS) {
+    label = `${Math.floor(ageMs / QUESTION_TIME_MINUTE_MS)}m ago`;
+  }
+  return {
+    label,
+    title: formatQuestionAskedTimeTitle(date),
+    iso: date.toISOString(),
+  };
+}
 
 const EMPTY_LIST = Object.freeze([]);
 const EMPTY_FEED_STATE = Object.freeze({
@@ -5955,8 +6099,6 @@ export function buildQuestionAttentionItems(questions, nowMs = Date.now()) {
     }
   }
   return [...groups.values()].map(({ hasInput, hasApproval, expiresAt, members, itemSourceThreadKeys, ...rest }) => {
-    const distinctSourceKeys = new Set(members.map((m) => m.sourceThreadKey ?? null));
-    const hasGroupedExpiries = members.length > 1 && (members.some((m) => m.expiresAt !== null) || distinctSourceKeys.size > 1);
     const hasItemSourceKeys = itemSourceThreadKeys && Object.keys(itemSourceThreadKeys).length > 0;
     const derivedSourceThreadKey = deriveGroupSourceThreadKey(
       hasItemSourceKeys ? itemSourceThreadKeys : null,
@@ -5967,7 +6109,7 @@ export function buildQuestionAttentionItems(questions, nowMs = Date.now()) {
       sourceThreadKey: derivedSourceThreadKey,
       ...(hasItemSourceKeys ? { itemSourceThreadKeys } : {}),
       ...(expiresAt !== null ? { expiresAt } : {}),
-      ...(hasGroupedExpiries ? { members } : {}),
+      ...(members.length > 1 ? { members } : {}),
     };
   });
 }
@@ -6024,8 +6166,6 @@ function buildQuestionAttentionItemForTarget(questions, baseTarget, nowMs = Date
   }
   if (count === 0) return null;
   const state = hasInput && hasApproval ? "both" : hasApproval ? "needs_approval" : "needs_input";
-  const distinctSourceKeys = new Set(members.map((m) => m.sourceThreadKey ?? null));
-  const hasGroupedExpiries = members.length > 1 && (members.some((m) => m.expiresAt !== null) || distinctSourceKeys.size > 1);
   const hasItemSourceKeys = Object.keys(itemSourceThreadKeys).length > 0;
   const derivedSourceThreadKey = deriveGroupSourceThreadKey(
     hasItemSourceKeys ? itemSourceThreadKeys : null,
@@ -6038,7 +6178,7 @@ function buildQuestionAttentionItemForTarget(questions, baseTarget, nowMs = Date
     state,
     count,
     ...(expiresAt !== null ? { expiresAt } : {}),
-    ...(hasGroupedExpiries ? { members } : {}),
+    ...(members.length > 1 ? { members } : {}),
     ...(label ? { label } : {}),
     ...primaryMeta,
   };
@@ -7488,7 +7628,7 @@ export function NativeBottomPill({
     };
   }, [hostApprovalsStore, chatKey]);
 
-  const publishAttentionPatch = useCallback((items) => {
+  const publishAttentionPatch = useCallback((items, { sourceIds = null, openedItemId = null } = {}) => {
     if (!effectiveAttentionStore || !Array.isArray(items) || items.length === 0) return;
     const message = {
       protocol: WIDGET_PROTOCOL,
@@ -7507,9 +7647,11 @@ export function NativeBottomPill({
         effectiveAttentionStore.patchTargetAcrossSources(message, {
           defaultChatKey: null,
           resolveThreadId: resolver,
-          fallbackSourceId: widgetId,
+          fallbackSourceId: sourceIds ? null : widgetId,
+          sourceIds,
+          openedItemId,
         });
-      } else if (typeof effectiveAttentionStore.applyMessage === "function") {
+      } else if (!sourceIds && typeof effectiveAttentionStore.applyMessage === "function") {
         effectiveAttentionStore.applyMessage(widgetId, message, {
           defaultChatKey: null,
           resolveThreadId: resolver,
@@ -7595,34 +7737,38 @@ export function NativeBottomPill({
     };
   }, [resolveThreadId, effectiveAttentionStore, threadId, chatKey]);
 
-  const syncQuestionRemovalToAttention = useCallback((removedQuestion, remainingQuestions) => {
+  const syncQuestionRemovalToAttention = useCallback((removedQuestion) => {
+    const itemId = normaliseAttentionItemId(removedQuestion?.id);
+    if (!itemId) return;
     const targetFields = resolveQuestionAttentionTargetFields(removedQuestion);
     const canonical = resolveCanonicalAttentionTarget(targetFields);
     if (!canonical) return;
-    const nowMsVal = Date.now();
-    const remainingForTarget = (Array.isArray(remainingQuestions) ? remainingQuestions : EMPTY_LIST).filter((q) => {
-      if (!q || (q.status && q.status !== "open")) return false;
-      if (isApprovalQuestion(q) && isApprovalExpired(q, nowMsVal)) return false;
-      const fields = resolveQuestionAttentionTargetFields(q);
-      return resolveCanonicalAttentionTarget(fields)?.key === canonical.key;
-    });
-    if (remainingForTarget.length > 0) {
-      const rebuilt = buildQuestionAttentionItemForTarget(remainingForTarget, canonical.baseTarget, nowMsVal);
-      if (rebuilt) {
-        publishAttentionPatch([rebuilt]);
-        return;
-      }
+    // Legacy feeds sometimes carry only a label and count. Supply member IDs
+    // solely to those sources when the local questions match that aggregate.
+    const legacy = effectiveAttentionStore?.getSnapshot?.().filter(entry =>
+      !entry.itemId && !entry.members && !entry.itemSourceThreadKeys
+      && entry.label && entry.label === removedQuestion.title
+      && resolveCanonicalAttentionTarget(entry)?.key === canonical.key);
+    if (legacy?.length) {
+      const others = rawQuestionsRef.current.filter(q => q.id !== itemId
+        && resolveCanonicalAttentionTarget(resolveQuestionAttentionTargetFields(q))?.key === canonical.key);
+      const group = buildQuestionAttentionItemForTarget([removedQuestion, ...others], canonical.baseTarget);
+      const sources = legacy.filter(entry => entry.count === group?.count && entry.state === group.state);
+      if (sources.length) publishAttentionPatch([group], { sourceIds: sources.map(entry => entry.sourceId) });
     }
+    // The attention feed can already contain siblings missing from the pill.
+    // Let each source remove just this member from its current snapshot.
     publishAttentionPatch([{
       ...canonical.baseTarget,
+      itemId,
       state: "none",
     }]);
-  }, [publishAttentionPatch, resolveCanonicalAttentionTarget]);
+  }, [effectiveAttentionStore, publishAttentionPatch, resolveCanonicalAttentionTarget]);
 
-  const syncQuestionOpenedToAttention = useCallback((openedQuestion, currentQuestions) => {
+  const syncQuestionOpenedToAttention = useCallback((openedQuestion, currentQuestions, openedItemId = null) => {
     const nowMsVal = Date.now();
     if (isApprovalQuestion(openedQuestion) && isApprovalExpired(openedQuestion, nowMsVal)) {
-      syncQuestionRemovalToAttention(openedQuestion, currentQuestions);
+      syncQuestionRemovalToAttention(openedQuestion);
       return;
     }
     const targetFields = resolveQuestionAttentionTargetFields(openedQuestion);
@@ -7639,7 +7785,7 @@ export function NativeBottomPill({
       : [openedQuestion, ...matching];
     const rebuilt = buildQuestionAttentionItemForTarget(combined, canonical.baseTarget, nowMsVal);
     if (rebuilt) {
-      publishAttentionPatch([rebuilt]);
+      publishAttentionPatch([rebuilt], { openedItemId });
     }
   }, [publishAttentionPatch, resolveCanonicalAttentionTarget, syncQuestionRemovalToAttention]);
 
@@ -8108,10 +8254,10 @@ export function NativeBottomPill({
 
     const qOk = qResult.status === "fulfilled" && Array.isArray(qResult.value);
     const iOk = iResult.status === "fulfilled" && (usePinnedFeed ? Boolean(iResult.value && typeof iResult.value === "object") : Array.isArray(iResult.value));
-    const qErr = qResult.status === "rejected" ? qResult.reason : null;
-    const iErr = iResult.status === "rejected" ? iResult.reason
-      : iResult.value?.unavailable
-        ? new Error(`Task updates unavailable for ${iResult.value.unavailable} project(s).`) : null;
+    // A cancelled read can reject independently of the outer signal. Keep
+    // the previous snapshot for that read and still report a real sibling error.
+    const qErr = qResult.status === "rejected" && qResult.reason?.name !== "AbortError" ? qResult.reason : null;
+    const iErr = iResult.status === "rejected" && iResult.reason?.name !== "AbortError" ? iResult.reason : null;
     const authErr = isMomentoAuthError(qErr)
       ? qErr
       : (isMomentoAuthError(iErr) ? iErr : null);
@@ -8508,8 +8654,6 @@ export function NativeBottomPill({
                   const primaryApprovalId = primaryKind === "approval" ? (primary?.approvalId ?? null) : null;
                   const primaryQuestionId = primary?.questionId ?? null;
                   const primaryItemId = primary?.itemId ?? primaryApprovalId ?? primaryQuestionId ?? null;
-                  const distinctKeptKeys = new Set(kept.map((m) => getMemberSourceKey(m) ?? null));
-                  const keepMembers = kept.length > 1 && (kept.some((m) => m.expiresAt !== null && m.expiresAt !== undefined) || distinctKeptKeys.size > 1);
                   reconcilePatches.push({
                     ...baseTarget,
                     sourceThreadKey: deriveGroupSourceThreadKey(hasKeptMap ? keptMap : null, getMemberSourceKey(primary)),
@@ -8517,7 +8661,7 @@ export function NativeBottomPill({
                     state: keptState,
                     count: keptCount,
                     ...(keptExpiresAt !== null ? { expiresAt: keptExpiresAt } : {}),
-                    ...(keepMembers ? { members: kept } : {}),
+                    ...(kept.length > 1 ? { members: kept } : {}),
                     ...(primary?.label ? { label: primary.label } : {}),
                     ...(primaryQuestionId ? { questionId: primaryQuestionId } : {}),
                     ...(primaryApprovalId ? { approvalId: primaryApprovalId } : {}),
@@ -8698,7 +8842,10 @@ export function NativeBottomPill({
       }
     }
 
-    if (qOk && iOk) {
+    if (!firstErr && (!qOk || !iOk)) {
+      // A retry may have armed the outage deadline before it was cancelled.
+      resetOutageGraceState();
+    } else if (qOk && iOk) {
       // A settlement during backoff bypasses the usual SSE pending flag.
       const shouldRunPending = !canApplySnapshot || pendingSseRefreshRef.current;
       resetOutageGraceState();
@@ -8831,7 +8978,7 @@ export function NativeBottomPill({
         requestLiveRefresh(ac.signal);
       },
       onError: (err) => {
-        if (ac.signal.aborted || !isMountedRef.current || !err) return;
+        if (ac.signal.aborted || !isMountedRef.current || !err || err.name === "AbortError") return;
         const status = typeof err?.status === "number" ? err.status : null;
         const isTerminal4xx = status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
         if ((isMomentoAuthError(err) || isTerminal4xx) && !isTransientMomentoSyncError(err) && err?.code !== "token_backoff") {
@@ -8946,7 +9093,7 @@ export function NativeBottomPill({
               return next;
             });
             if (removed && typeof removed === "object") {
-              syncQuestionRemovalToAttention(removed, nextList);
+              syncQuestionRemovalToAttention(removed);
             }
           }
           requestLiveRefresh(ac.signal, { questionsOnly: true });
@@ -8986,16 +9133,30 @@ export function NativeBottomPill({
         if (evtType === "question.opened" || evtType === "question.created") {
           if (qId) {
             settledQuestionIdsRef.current.delete(qId);
+            const candidateCreatedAt = Object.prototype.hasOwnProperty.call(mergedTarget, "created_at")
+              ? mergedTarget.created_at
+              : evt?.created_at;
+            const hasValidCreatedAt = Number.isFinite(parseQuestionCreatedAtMs(candidateCreatedAt));
             const syntheticQuestion = {
               status: "open",
               prompts: [],
               ...mergedTarget,
               id: qId,
             };
+            if (hasValidCreatedAt) syntheticQuestion.created_at = candidateCreatedAt;
+            else delete syntheticQuestion.created_at;
             const prevList = rawQuestionsRef.current;
-            const exists = prevList.some((item) => item?.id === qId);
-            const nextList = exists ? prevList : [syntheticQuestion, ...prevList];
-            if (!exists) {
+            const index = prevList.findIndex((item) => item?.id === qId);
+            let nextList = prevList;
+            if (index === -1) {
+              nextList = [syntheticQuestion, ...prevList];
+            } else {
+              // A repeat event may only carry a timestamp. Keep hydrated prompts and drafts.
+              if (hasValidCreatedAt && candidateCreatedAt !== prevList[index].created_at) {
+                nextList = prevList.with(index, { ...prevList[index], created_at: candidateCreatedAt });
+              }
+            }
+            if (nextList !== prevList) {
               rawQuestionsRef.current = nextList;
               setRawQuestions(nextList);
             }
@@ -9003,7 +9164,7 @@ export function NativeBottomPill({
             // in-flight refresh started before this SSE event cannot drop the
             // newly opened question, without superseding in-flight error handling.
             lastQuestionsSeqRef.current = Math.max(lastQuestionsSeqRef.current, refreshSeqRef.current);
-            syncQuestionOpenedToAttention(syntheticQuestion, nextList);
+            syncQuestionOpenedToAttention(syntheticQuestion, nextList, qId);
           } else if (mergedTarget.thread_key || mergedTarget.thread_link || mergedTarget.chat_key || mergedTarget.project) {
             syncQuestionOpenedToAttention(mergedTarget, rawQuestionsRef.current);
           }
@@ -9216,14 +9377,11 @@ export function NativeBottomPill({
       (q) => q?.id && isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs) && !clearedExpiredApprovalIdsRef.current.has(q.id),
     );
     if (expiredNow.length === 0) return;
-    const activeRemaining = rawQuestions.filter(
-      (q) => q && (!q.status || q.status === "open") && !(isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs)),
-    );
     for (const expired of expiredNow) {
       clearedExpiredApprovalIdsRef.current.add(expired.id);
-      syncQuestionRemovalToAttention(expired, activeRemaining);
+      syncQuestionRemovalToAttention(expired);
     }
-  }, [disableLiveUpdates, scopedQuestionsAll, rawQuestions, effectiveNowMs, syncQuestionRemovalToAttention]);
+  }, [disableLiveUpdates, scopedQuestionsAll, effectiveNowMs, syncQuestionRemovalToAttention]);
 
   const expiredMomentoApprovals = useMemoHook(
     () => visibleRawQuestions.filter((q) => isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs)),
@@ -10660,7 +10818,7 @@ export function NativeBottomPill({
     const remaining = rawQuestionsRef.current.filter((q) => q.id !== question.id);
     rawQuestionsRef.current = remaining;
     setRawQuestions(remaining);
-    syncQuestionRemovalToAttention(question, remaining);
+    syncQuestionRemovalToAttention(question);
     return true;
   }, [recordSettledQuestion, cancelDraftTimersForQuestion, syncQuestionRemovalToAttention]);
 
@@ -10811,7 +10969,7 @@ export function NativeBottomPill({
       const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
       rawQuestionsRef.current = nextQuestions;
       setRawQuestions(nextQuestions);
-      syncQuestionRemovalToAttention(question, nextQuestions);
+      syncQuestionRemovalToAttention(question);
       const qTarget = resolveQuestionThreadTarget(question);
       publishHostQuestionSync({
         kind: "answered",
@@ -10916,7 +11074,7 @@ export function NativeBottomPill({
       const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
       rawQuestionsRef.current = nextQuestions;
       setRawQuestions(nextQuestions);
-      syncQuestionRemovalToAttention(question, nextQuestions);
+      syncQuestionRemovalToAttention(question);
       const qTarget = resolveQuestionThreadTarget(question);
       publishHostQuestionSync({
         kind: "dismissed",
@@ -11064,7 +11222,7 @@ export function NativeBottomPill({
       const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
       rawQuestionsRef.current = nextQuestions;
       setRawQuestions(nextQuestions);
-      syncQuestionRemovalToAttention(question, nextQuestions);
+      syncQuestionRemovalToAttention(question);
       const qTarget = resolveQuestionThreadTarget(question);
       publishHostQuestionSync({
         kind: "answered",
@@ -11343,6 +11501,7 @@ export function NativeBottomPill({
               const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
               const qProject = question.project ?? projectKey ?? null;
               const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
+              const askedTime = formatQuestionAskedTime(question.created_at, effectiveNowMs);
               const openDetail = (event) => {
                 stopEvent(event);
                 lockedOpenTabRef.current = "input";
@@ -11382,7 +11541,17 @@ export function NativeBottomPill({
                   }, "main"),
                   jsx("span", {
                     className: "ast-row-meta",
-                    children: promptCount === 1 ? "1 question" : `${promptCount} questions`,
+                    children: [
+                      ...(askedTime
+                        ? [jsx("time", {
+                          className: "ast-question-asked-time",
+                          dateTime: askedTime.iso,
+                          title: askedTime.title,
+                          children: askedTime.label,
+                        }, "asked")]
+                        : []),
+                      promptCount === 1 ? "1 question" : `${promptCount} questions`,
+                    ],
                   }, "cnt"),
                 ],
               }, question.id);
@@ -11424,6 +11593,7 @@ export function NativeBottomPill({
         const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
         const qProject = question.project ?? projectKey ?? null;
         const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
+        const askedTime = formatQuestionAskedTime(question.created_at, effectiveNowMs);
         const effectiveQDrafts = { ...qDrafts };
         let hasOverLimitMarkdownCommentAny = false;
         let hasOverLimitMarkdownCommentCurrent = false;
@@ -11519,6 +11689,14 @@ export function NativeBottomPill({
                           jsx("span", { className: "ast-qmeta-sep", "aria-hidden": "true", children: "·" }, "sep"),
                           jsx("span", { className: "ast-qmeta-count", children: `Question ${stepIndex + 1} of ${qPrompts.length}` }, "step"),
                         ]
+                        : []),
+                      ...(askedTime
+                        ? [jsx("time", {
+                          className: "ast-question-asked-time ast-question-asked-time-detail",
+                          dateTime: askedTime.iso,
+                          title: askedTime.title,
+                          children: askedTime.label,
+                        }, "asked")]
                         : []),
                       jsx("span", {
                         className: "ast-qmeta-links",
@@ -13512,38 +13690,22 @@ export function NativeBottomPill({
     );
   }
 
-  const tabsWithPausedControl = pausedControl && !isDegradedOnly
-    ? (() => {
-      const questionTabIndex = tabItems.findIndex((item) => item?.props?.["data-t3-pill-tab"] === "input");
-      if (questionTabIndex < 0) return [...tabItems, pausedControl];
-      return [
-        ...tabItems.slice(0, questionTabIndex + 1),
-        pausedControl,
-        ...tabItems.slice(questionTabIndex + 1),
-      ];
-    })()
-    : tabItems;
-  const barChildren = isDegradedOnly
-    ? [
-      ...(pausedControl ? [pausedControl] : []),
-      voiceDockNode,
-    ]
-    : [
-      ...tabsWithPausedControl,
-      // Inline compact native voice dock: ALWAYS directly right of Approvals and left of collapse chevron.
-      voiceDockNode,
-      ...(tabItems.length ? [jsx("button", {
-        type: "button",
-        className: "ast-chev",
-        "data-close": effectiveExpanded ? "1" : undefined,
-        "data-t3-pill-toggle": "true",
-        "aria-expanded": effectiveExpanded ? "true" : "false",
-        "aria-label": effectiveExpanded ? "Collapse" : "Expand",
-        title: effectiveExpanded ? "Collapse" : "Expand",
-        onClick: handleToggleExpanded,
-        children: renderDownChevIcon(jsx, "chev"),
-      }, "pill-chevron")] : []),
-    ];
+  const barChildren = [
+    ...tabItems,
+    ...(pausedControl ? [pausedControl] : []),
+    voiceDockNode,
+    ...(tabItems.length ? [jsx("button", {
+      type: "button",
+      className: "ast-chev",
+      "data-close": effectiveExpanded ? "1" : undefined,
+      "data-t3-pill-toggle": "true",
+      "aria-expanded": effectiveExpanded ? "true" : "false",
+      "aria-label": effectiveExpanded ? "Collapse" : "Expand",
+      title: effectiveExpanded ? "Collapse" : "Expand",
+      onClick: handleToggleExpanded,
+      children: renderDownChevIcon(jsx, "chev"),
+    }, "pill-chevron")] : []),
+  ];
 
   return jsx("div", {
     className: `t3-native-bottom-pill${effectiveExpanded ? " is-expanded" : " is-collapsed"}`,

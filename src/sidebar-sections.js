@@ -2150,11 +2150,7 @@ function toTimestampMs(value) {
 // 2 = working / running
 // 3 = done / idle
 export function getThreadStatusBucket(thread, key, pendingKeys = null) {
-  if (
-    (pendingKeys && typeof pendingKeys.has === "function" && key && pendingKeys.has(key)) ||
-    Boolean(thread?.hasPendingApprovals) ||
-    Boolean(thread?.hasPendingUserInput)
-  ) {
+  if (pendingKeys ? pendingKeys.has(key) : thread?.hasPendingApprovals || thread?.hasPendingUserInput) {
     return 0;
   }
   const latestRunStatus = String(thread?.latestRun?.status ?? thread?.runtime?.latestRun?.status ?? "").toLowerCase();
@@ -3487,7 +3483,7 @@ export function partitionSidebarThreads({
   working = [],
   snoozed = [],
   settled = [],
-  allThreads = [],
+  allThreads = null,
   projects = null,
   connectedEnvironmentIds = null,
   isSnoozed = () => false,
@@ -3507,8 +3503,30 @@ export function partitionSidebarThreads({
   draftKeys = null,
   getKey = (thread) => `${thread.environmentId}:${thread.id}`,
 } = {}) {
-  const rawPendingSet = pendingKeys instanceof Set ? pendingKeys : new Set(pendingKeys);
-  const allList = Array.isArray(allThreads) ? allThreads : [];
+  const rawPendingSet = new Set(pendingKeys);
+  // Upstream section lists can lag the unfiltered snapshot. They supply
+  // ordering and section membership, never permission to revive a removed row.
+  const shells = new Map();
+  for (const thread of allThreads ?? []) {
+    if (thread) shells.set(getKey(thread), thread);
+  }
+  if (Array.isArray(allThreads)) {
+    for (const key of rawPendingSet) {
+      if (!shells.has(key) || isArchivedThread(shells.get(key))) rawPendingSet.delete(key);
+    }
+  }
+  const allList = [...shells.values()].filter(thread => !isArchivedThread(thread));
+  const current = (list, includeSettled = false) => (Array.isArray(list) ? list : []).filter(thread => {
+    if (!thread || isArchivedThread(thread)) return false;
+    if (!Array.isArray(allThreads)) return true;
+    const shell = shells.get(getKey(thread));
+    return shell && !isArchivedThread(shell) && (includeSettled || !isSettledThread(shell));
+  });
+  pinned = current(pinned);
+  active = current(active);
+  const workingList = current(working);
+  const snoozedList = current(snoozed);
+  const settledList = current(settled, true);
   const openQuestionSet = openQuestionKeys instanceof Set
     ? openQuestionKeys
     : Array.isArray(openQuestionKeys)
@@ -3519,14 +3537,7 @@ export function partitionSidebarThreads({
     : Array.isArray(draftKeys)
       ? new Set(draftKeys)
       : null;
-  const settledList = Array.isArray(settled) ? settled : [];
-  const snoozedList = Array.isArray(snoozed) ? snoozed : [];
-  const workingList = Array.isArray(working) ? working : [];
-  const allListByKey = new Map();
-  for (const thread of allList) {
-    if (!thread) continue;
-    allListByKey.set(getKey(thread), thread);
-  }
+  const allListByKey = new Map(allList.map(thread => [getKey(thread), thread]));
   function resolveIsOrchestrator(thread, key) {
     const title = typeof thread?.title === "string" ? thread.title.trim() : "";
     if (title) {
@@ -4447,7 +4458,7 @@ export function partitionSidebarThreads({
     const single = remainingPendingEntries[0];
     const allLookup = new Map();
     const keyOf = (t) => (t.environmentId && t.id ? `${t.environmentId}:${t.id}` : String(t.id ?? ""));
-    for (const t of allThreads) {
+    for (const t of allList) {
       if (!t) continue;
       const k = keyOf(t);
       if (k) allLookup.set(k, t);
@@ -4721,9 +4732,7 @@ export function partitionSidebarThreads({
         const entryPending = Boolean(
           rawPendingSet.has(entry.key) ||
           orchGrp?.isPending ||
-          orchGrp?.hasPendingDescendant ||
-          entry.thread?.hasPendingApprovals ||
-          entry.thread?.hasPendingUserInput,
+          orchGrp?.hasPendingDescendant,
         );
         if (entryPending) {
           pendingEntries.push({ ...entry, isPending: true });
@@ -4821,6 +4830,16 @@ export function partitionSidebarThreads({
   };
 
   const freshSnapshot = capturePartitionSnapshot(freshResult, getKey);
+  // Freeze ordering, but never retain a resolved request or its promoted
+  // ancestor. Rebase all shelves together when pending membership changes.
+  freshSnapshot.requestKeys = new Set(rawPendingSet);
+  if (hoverFrozen && frozenPartitionSnapshot && (
+    frozenPartitionSnapshot.requestKeys.size !== rawPendingSet.size ||
+    [...rawPendingSet].some(key => !frozenPartitionSnapshot.requestKeys.has(key))
+  )) {
+    frozenPartitionSnapshot = null;
+    frozenPendingKeysSnapshot = null;
+  }
   let outputResult = freshResult;
   if (hoverFrozen && frozenPartitionSnapshot && frozenPartitionSnapshot.version === hoverUserActionVersion) {
     if (freshSnapshot.signature !== frozenPartitionSnapshot.signature) {
@@ -4831,7 +4850,8 @@ export function partitionSidebarThreads({
       if (!Array.isArray(list)) continue;
       for (const thread of list) {
         if (!thread) continue;
-        liveByKey.set(getKey(thread), thread);
+        const key = getKey(thread);
+        if (freshResult.renderedThreadKeys.has(key)) liveByKey.set(key, thread);
       }
     }
     outputResult = reconstructFrozenPartition(
@@ -5328,7 +5348,6 @@ export function getVisibleCustomGroupEntries(
       if (entry.isPending) return true;
       if (pendingKeys?.has?.(key)) return true;
       if (orchGroup?.isPending || orchGroup?.hasPendingDescendant) return true;
-      if (entry.thread?.hasPendingApprovals || entry.thread?.hasPendingUserInput) return true;
     }
     return false;
   });
@@ -5610,6 +5629,32 @@ function renderNativeCutoutAttentionIcon(jsx, kind) {
   }, `icon-${kind}`);
 }
 
+// Apply the same scoped snapshot after the native row re-reads its store.
+// Clearing false values matters as much as setting true ones. Inherited
+// requests are represented by the visible tree, never by stale shell hints.
+export function reconcileSidebarAttention(thread, props) {
+  if (props.trialNeedsApproval === undefined && props.trialNeedsInput === undefined) return thread;
+  const hasPendingApprovals = Boolean(props.trialNeedsApproval);
+  const hasPendingUserInput = Boolean(props.trialNeedsInput);
+  if (thread.hasPendingApprovals === hasPendingApprovals &&
+      thread.hasPendingUserInput === hasPendingUserInput && !thread.pendingSubagentRequest) return thread;
+  return { ...thread, hasPendingApprovals, hasPendingUserInput, pendingSubagentRequest: null };
+}
+
+export function sidebarRequestKeys(requests, toKey) {
+  const approval = new Set();
+  const input = new Set();
+  for (const item of requests) {
+    const key = toKey(item.ref);
+    if (item.isApproval || ["approval", "widget_approval", "secret_request"].includes(item.kind)) {
+      approval.add(key);
+    } else if (["question", "input", "widget_attention", "link_request", "feedback_request", "handoff_request"].includes(item.kind)) {
+      input.add(key);
+    }
+  }
+  return { approval, input };
+}
+
 export function renderSidebarAttentionIcons(jsx, {
   hasApproval = false,
   hasInput = false,
@@ -5736,9 +5781,9 @@ export function subagentToggleRow(jsx, parentKey, expanded) {
 
 function isNodeDirectlyPending(node, pendingKeys = null) {
   if (!node) return false;
+  if (pendingKeys) return pendingKeys.has(node.key);
   return Boolean(
     node.isPending ||
-    pendingKeys?.has?.(node.key) ||
     node.thread?.hasPendingApprovals ||
     node.thread?.hasPendingUserInput ||
     Number(node.thread?.pendingRequestCount) > 0 ||
@@ -5759,7 +5804,7 @@ export function shouldSuppressSubagentPending(node, pendingKeys = null) {
   for (const child of node.visibleChildren) {
     if (
       isNodeDirectlyPending(child, pendingKeys) ||
-      Boolean(child.thread?.pendingSubagentRequest) ||
+      (!pendingKeys && child.thread?.pendingSubagentRequest) ||
       shouldSuppressSubagentPending(child, pendingKeys)
     ) {
       return true;
@@ -5783,14 +5828,8 @@ export function renderOrchestratorTree(jsx, parentKey, node, renderThreadRow, {
     const childCount = Array.isArray(child.children) ? child.children.length : 0;
     const isPending = isNodeDirectlyPending(child, pendingKeys);
     const hasPendingDescendant = Boolean(child.hasPendingDescendant);
-    const hasApproval = Boolean(
-      approvalKeys?.has?.(child.key) ||
-      child.thread?.hasPendingApprovals,
-    );
-    const hasInput = Boolean(
-      inputKeys?.has?.(child.key) ||
-      child.thread?.hasPendingUserInput,
-    );
+    const hasApproval = Boolean(approvalKeys?.has(child.key));
+    const hasInput = Boolean(inputKeys?.has(child.key));
     items.push(
       orchestratorChildRow(
         jsx,
@@ -6290,7 +6329,7 @@ function renderIconPickerGrid(jsx, selectedIcon, onSelect, {
   }, "icon-picker-wrap");
 }
 
-export function CustomGroupCreator({ React, jsx, createPortal = null }) {
+export function CustomGroupCreator({ React, jsx, createPortal = null, showFooter = true }) {
   const sidebarState = typeof React.useSyncExternalStore === "function"
     ? useSidebarSections(React)
     : getSidebarState();
@@ -6316,8 +6355,9 @@ export function CustomGroupCreator({ React, jsx, createPortal = null }) {
 
   const hiddenRuleCount = getHiddenWhenEmptyBuiltInSections(sidebarState.hideWhenEmpty).length;
 
+  // Search still needs the section menu portal, but hides the footer controls.
   React.useEffect(() => {
-    if (typeof document === "undefined") return;
+    if (!showFooter || typeof document === "undefined") return;
     let mountedEl = null;
     let mountedVisibilityEl = null;
     let menuObserver = null;
@@ -6394,10 +6434,10 @@ export function CustomGroupCreator({ React, jsx, createPortal = null }) {
       if (mountedVisibilityEl?.parentNode) mountedVisibilityEl.parentNode.removeChild(mountedVisibilityEl);
       if (mountedEl?.parentNode) mountedEl.parentNode.removeChild(mountedEl);
     };
-  }, []);
+  }, [showFooter]);
 
   React.useEffect(() => {
-    if (typeof document === "undefined") return;
+    if (!showFooter || typeof document === "undefined") return;
     const scope = anchorRef.current?.closest?.('[data-slot="sidebar"], [data-app-sidebar], aside') ?? document;
     const visBtn = scope.querySelector('[data-t3-section-visibility-btn="true"]');
     if (!visBtn) return;
@@ -6408,7 +6448,7 @@ export function CustomGroupCreator({ React, jsx, createPortal = null }) {
     visBtn.className = hiddenRuleCount > 0
       ? "t3-footer-new-group-btn t3-footer-visibility-btn t3-footer-visibility-active"
       : "t3-footer-new-group-btn t3-footer-visibility-btn";
-  }, [hiddenRuleCount]);
+  }, [showFooter, hiddenRuleCount]);
 
   React.useEffect(() => {
     if (!openMenu || typeof document === "undefined") return;
@@ -6793,8 +6833,8 @@ export function CustomGroupCreator({ React, jsx, createPortal = null }) {
   });
 }
 
-export function customGroupCreatorRow(jsx, React, createPortal = null) {
-  return jsx(CustomGroupCreator, { React, jsx, createPortal }, "t3-custom-group-creator");
+export function customGroupCreatorRow(jsx, React, createPortal = null, { showFooter = true } = {}) {
+  return jsx(CustomGroupCreator, { React, jsx, createPortal, showFooter }, "t3-custom-group-creator");
 }
 
 function sortFilterIcon(jsx) {
@@ -6834,62 +6874,13 @@ function threeDotMenuIcon(jsx) {
   }, "icon");
 }
 
-function inputLevelIcon(jsx, topLevelOnly) {
-  return jsx("svg", {
-    className: "t3-section-input-level-icon",
-    viewBox: "0 0 16 16",
-    width: 13,
-    height: 13,
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: 1.5,
-    strokeLinecap: "round",
-    strokeLinejoin: "round",
-    "aria-hidden": true,
-    children: topLevelOnly
-      ? [
-          jsx("rect", { x: 2.5, y: 3, width: 11, height: 4, rx: 1 }, "top"),
-          jsx("path", { d: "M4.5 11.5h7", opacity: 0.35 }, "dim"),
-        ]
-      : [
-          jsx("rect", { x: 2.5, y: 2.5, width: 11, height: 3.5, rx: 0.8 }, "parent"),
-          jsx("path", { d: "M5 6v6h2.5" }, "stem"),
-          jsx("rect", { x: 7.5, y: 9.5, width: 6, height: 3.5, rx: 0.8 }, "child"),
-        ],
-  }, "icon");
-}
-
 function sectionActionButtons(jsx, id) {
   const isOpen = state.openMenu?.id === id;
   const openKind = isOpen ? (state.openMenu?.kind ?? "options") : null;
-  const inputLevel = getSectionInputLevel(id);
-  const topLevelOnly = inputLevel === "top-level";
-  const inputLevelLabel = topLevelOnly
-    ? "Needs input: Top-level only (click for subthreads)"
-    : "Needs input: Subthreads (click for top-level only)";
   return jsx("span", {
     className: "t3-section-actions",
     "data-menu-open": isOpen ? "true" : "false",
-    "data-t3-input-level": inputLevel,
     children: [
-      jsx("button", {
-        type: "button",
-        className: topLevelOnly
-          ? "t3-section-action-btn t3-section-input-level-btn t3-section-input-level-top"
-          : "t3-section-action-btn t3-section-input-level-btn",
-        "data-t3-section-input-level-btn": id,
-        "data-t3-input-level": inputLevel,
-        "aria-pressed": topLevelOnly,
-        "aria-label": inputLevelLabel,
-        title: inputLevelLabel,
-        draggable: false,
-        onClick: (event) => {
-          event.stopPropagation();
-          event.currentTarget?.blur?.();
-          toggleSectionInputLevel(id);
-        },
-        children: inputLevelIcon(jsx, topLevelOnly),
-      }, "input-level"),
       jsx("button", {
         type: "button",
         className: "t3-section-action-btn t3-section-sort-btn",
@@ -6947,7 +6938,23 @@ export function sectionDragWrap(jsx, id, child) {
     "data-menu-open": menuOpen ? "true" : "false",
     draggable: !menuOpen,
     title: "Drag to reorder sections",
+    onPointerDownCapture: (event) => {
+      // Firefox can retain :focus-visible when a pointer reuses keyboard focus.
+      // Mark the header before pointer focus, without disturbing the tab order.
+      if (event.button === 0 && event.target.closest?.("button[data-sidebar-row]")) {
+        event.currentTarget.dataset.pointerToggle = "true";
+      }
+    },
     onClickCapture: revealStuckHeader,
+    onKeyDownCapture: (event) => {
+      delete event.currentTarget.dataset.pointerToggle;
+    },
+    onBlurCapture: (event) => {
+      // A focused action can blur between pointer down and header focus.
+      if (event.target === event.currentTarget.firstElementChild) {
+        delete event.currentTarget.dataset.pointerToggle;
+      }
+    },
     onDragStart: (event) => {
       draggedSection = id;
       draggedThread = null;

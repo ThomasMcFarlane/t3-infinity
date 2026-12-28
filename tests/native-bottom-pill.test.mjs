@@ -29,6 +29,7 @@ import {
   isMomentoAttachmentUrl,
   buildFeedItems,
   isMomentoBottomPillWidget,
+  normalizeMomentoQuestion,
   parseSseChunk,
   partitionScopedIssues,
   promptHasMarkdownReview,
@@ -66,6 +67,7 @@ import {
   formatElapsedClock,
   formatExpiryCountdown,
   formatFallbackThreadLabel,
+  formatQuestionAskedTime,
   formatGrantScope,
   isSyntheticProjectValue,
   mergeHydratedQuestions,
@@ -98,7 +100,8 @@ import {
 import { createHostApprovalsStore, serialiseHostApproval } from "../src/host-approvals.mjs";
 import { createVoiceDockStore } from "../src/voice-dock.mjs";
 import { executeOpenThreadRequest } from "../src/t3-composer-bridge.mjs";
-import { createWidgetAttentionStore } from "../src/widget-attention.mjs";
+import { renderSidebarAttentionIcons } from "../src/sidebar-sections.js";
+import { createWidgetAttentionStore, WIDGET_PROTOCOL } from "../src/widget-attention.mjs";
 import {
   cancelTranscriptJump,
   getPendingTranscriptJump,
@@ -196,6 +199,96 @@ function findNodes(tree, predicate, out = []) {
 function findOne(tree, predicate) {
   return findNodes(tree, predicate)[0] ?? null;
 }
+
+test("mo-o882kq: preserve structured created_at and format safe relative asked times", () => {
+  const createdAt = "2026-12-28T03:00:00.000Z";
+  const source = { id: "q-time", created_at: createdAt, title: "Question" };
+  const normalized = normalizeMomentoQuestion(source);
+  assert.notEqual(normalized, source);
+  assert.equal(normalized.created_at, createdAt);
+  assert.equal(normalized.id, source.id);
+
+  const now = Date.parse("2026-12-28T04:00:00.000Z");
+  assert.equal(formatQuestionAskedTime("2026-12-28T03:59:40.000Z", now)?.label, "just now");
+  assert.equal(formatQuestionAskedTime("2026-12-28T03:59:00.000Z", now)?.label, "1m ago");
+  assert.equal(formatQuestionAskedTime("2026-12-28T02:00:00.000Z", now)?.label, "2h ago");
+  assert.equal(formatQuestionAskedTime("2026-12-25T04:00:00.000Z", now)?.label, "3d ago");
+  assert.equal(formatQuestionAskedTime("2026-12-28T05:00:00.000Z", now)?.label, "just now");
+  assert.equal(formatQuestionAskedTime("not-a-date", now), null);
+  assert.equal(formatQuestionAskedTime(null, now), null);
+  assert.match(formatQuestionAskedTime(createdAt, now)?.title ?? "", /ICT/);
+  assert.match(formatQuestionAskedTime(createdAt, now)?.title ?? "", /UTC/);
+});
+
+test("mo-o882kq: reject calendar rollover before applying the timestamp offset", () => {
+  for (const invalid of [
+    "2026-2-30",
+    "2026/02/30",
+    "+002026-02-30T00:00:00Z",
+    "2026-02-30",
+    "2026-02-30T00:00:00Z",
+    "2026-02-30T12:34:56Z",
+    "2025-02-29T01:00:00+07:00",
+    "2026-04-31",
+  ]) {
+    assert.equal(formatQuestionAskedTime(invalid), null, invalid);
+  }
+  assert.equal(formatQuestionAskedTime("2024-02-29T01:00:00+07:00")?.iso, "2024-02-28T18:00:00.000Z");
+  assert.equal(formatQuestionAskedTime("2026-12-31T23:00:00-03:00")?.iso, "2027-01-01T02:00:00.000Z");
+  assert.equal(formatQuestionAskedTime("2026-12-31")?.iso, "2026-12-31T00:00:00.000Z");
+  assert.equal(formatQuestionAskedTime("2026-12-31 23:00+00:00")?.iso, "2026-12-31T23:00:00.000Z");
+  assert.equal(formatQuestionAskedTime("2026-12-31T23:00:00.123456Z")?.iso, "2026-12-31T23:00:00.123Z");
+});
+
+test("mo-o882kq: invalid timestamps omit the asked-time label", () => {
+  const now = Date.parse("2026-12-28T04:00:00.000Z");
+  for (const createdAt of [8640000000000001, -8640000000000001, NaN, Infinity, "not-a-date"]) {
+    assert.equal(formatQuestionAskedTime(createdAt, now), null, `invalid timestamp ${String(createdAt)} must be omitted`);
+  }
+});
+
+test("mo-o882kq: parse fractional seconds, early years and the inclusive Date limits", () => {
+  for (const [fraction, milliseconds] of [["1", "100"], ["09", "090"], ["003", "003"], ["999999", "999"]]) {
+    assert.equal(formatQuestionAskedTime(`2024-02-29T23:59:59.${fraction}-01:00`)?.iso,
+      `2024-03-01T00:59:59.${milliseconds}Z`);
+  }
+  assert.equal(formatQuestionAskedTime("0000-02-29")?.iso, "0000-02-29T00:00:00.000Z");
+  assert.equal(formatQuestionAskedTime("0099-12-31T23:59Z")?.iso, "0099-12-31T23:59:00.000Z");
+  for (const epoch of [-8.64e15, 0, 8.64e15]) {
+    assert.equal(formatQuestionAskedTime(epoch)?.iso, new Date(epoch).toISOString());
+  }
+});
+
+test("mo-o882kq: reject noncanonical dates, invalid clock fields and missing or malformed zones", () => {
+  for (const invalid of [
+    "2026-2-01", "2026-02-1", "2026/02/01", "-000001-01-01", "+002026-02-01",
+    "2026-00-01", "2026-13-01", "2026-01-00", "1900-02-29", "2026-01-01Z", " 2026-01-01",
+    "2026-01-01T00:00", "2026-01-01T24:00Z", "2026-01-01T00:60Z", "2026-01-01T00:00:60Z",
+    "2026-01-01T00:00.1Z", "2026-01-01T00:00:00.Z", "2026-01-01T00:00:00.123xZ",
+    "2026-01-01T00:00+24:00", "2026-01-01T00:00-00:60", "2026-01-01T00:00+0100",
+    "2026-01-01T00:00Z ", "2026-01-01T0x:00Z", "2026-01-01T00:00:0", "0",
+  ]) assert.equal(formatQuestionAskedTime(invalid), null, invalid);
+});
+
+test("mo-o882kq: reserve the full width of 100d ago and 1000d ago in question rows", () => {
+  for (const days of [100, 1000]) {
+    assert.equal(formatQuestionAskedTime(0, days * 86_400_000)?.label, days + "d ago");
+  }
+  const cssPath = path.join(__dirname, "../src/native-bottom-pill.css");
+  const css = fs.readFileSync(cssPath, "utf8");
+  assert.doesNotMatch(css, /\.ast-row\s+time\s*[,{}]/, "a descendant rule would also cap nested timestamps");
+  assert.match(css, /\.ast-row-main\s*\{[^}]*min-width:\s*0;/, "title and project must be able to shrink");
+  assert.match(
+    css,
+    /\.t3-native-bottom-pill \[data-t3-pill-question-row\] \.ast-row-meta\s*\{[^}]*flex-shrink:\s*0;[^}]*max-width:\s*none;/s,
+    "question row metadata must keep its intrinsic width",
+  );
+  assert.match(
+    css,
+    /\.t3-native-bottom-pill \.ast-question-asked-time\s*\{[^}]*flex:\s*none;[^}]*max-width:\s*none;[^}]*white-space:\s*nowrap/s,
+    "asked timestamps must stay unbroken and non-shrinking",
+  );
+});
 
 function openApprovalRow(tree, renderFn, key) {
   const row = key
@@ -1186,6 +1279,9 @@ test("mo-lsmwj9 R1 fixes: host approvals invoke real responder with single-objec
           text: async () => JSON.stringify({ items: exactMatchRows.filter((r) => !k || r.thread_key === k) }),
         };
       }
+      if (parsed.pathname === "/api/v1/projects") {
+        return Response.json([{ key: "ThomasMcFarlane/t3-infinity" }]);
+      }
       if (parsed.pathname.endsWith("/api/v1/issues")) {
         const rawStatus = parsed.searchParams.get("status") ?? "";
         const statuses = rawStatus.split(",").filter(Boolean);
@@ -1553,20 +1649,32 @@ test("mo-sempen: the rounded strip clips its contents and the fixed tooltip leav
   assert.match(css, /\.t3-np-paused-control\s*\{[^}]*flex: none;[^}]*width: 28px;[^}]*height: 28px;/);
 });
 
-test("mo-sempen: pause bars contrast with both theme fills by at least 4.5:1", () => {
+test("mo-z8aefy: paused circle uses the approval tint and solid, high-contrast bars and border", () => {
   const css = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
   const rule = css.match(/\.t3-np-paused-button\s*\{([^}]+)\}/)[1];
-  const [, light, dark] = rule.match(/background: light-dark\((#\w+), (#\w+)\)/);
-  const [, bars] = rule.match(/color: (#\w+);/);
-  const luminance = (hex) => {
-    const [r, g, b] = hex.slice(1).match(/../g).map((pair) => {
-      const c = parseInt(pair, 16) / 255;
+  assert.match(rule, /border: 1px solid currentColor;/);
+  assert.match(rule, /border-radius: 999px;/);
+  assert.match(rule, /background: color-mix\(in srgb, var\(--ast-amber\) 14%, transparent\);/);
+  assert.match(css, /\.t3-np-paused-button:hover:not\(:disabled\),\s*\.t3-native-bottom-pill \.t3-np-paused-button:focus-visible\s*\{\s*background: color-mix\(in srgb, var\(--ast-amber\) 18%, transparent\);/);
+  assert.match(css, /\.t3-np-paused-button:focus-visible,[^{]*\{\s*outline: 2px solid var\(--ast-blue\);/);
+  const [, light, dark] = rule.match(/color: light-dark\((#[\da-f]{6}), (#[\da-f]{6})\);/);
+  const rgb = (hex) => hex.slice(1).match(/../g).map((pair) => parseInt(pair, 16));
+  const luminance = (channels) => {
+    const [r, g, b] = channels.map((channel) => {
+      const c = channel / 255;
       return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
     });
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
   };
-  for (const fill of [light, dark]) {
-    assert.ok((luminance(fill) + 0.05) / (luminance(bars) + 0.05) >= 4.5, fill);
+  // Composite the normal and interactive tints over the pill's fallback card colours.
+  for (const [bars, amber, card] of [[light, "#d97706", "#ffffff"], [dark, "#d4b04a", "#18181b"]]) {
+    const base = rgb(card);
+    for (const alpha of [0.14, 0.18]) {
+      const fill = rgb(amber).map((c, i) => c * alpha + base[i] * (1 - alpha));
+      const a = luminance(rgb(bars));
+      const b = luminance(fill);
+      assert.ok((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 4.5, `${bars} on ${card} at ${alpha}`);
+    }
   }
 });
 
@@ -1812,6 +1920,13 @@ test("mo-1qcpsl: refresh failure with cached Momento items keeps items visible a
   const host = makeStatefulReact();
   let onRefresh;
   let shouldFail = false;
+  const hostApprovalsStore = createHostApprovalsStore();
+  hostApprovalsStore.publishThreadApprovals("hq0:t-1", [
+    serialiseHostApproval(
+      { requestId: "pending-1", requestKind: "command", detail: "git status", responseCapability: "live" },
+      { chatKey: "hq0:t-1", environmentId: "hq0", threadId: "t-1", canOperate: true },
+    ),
+  ], async () => ({ _tag: "Success" }));
   const cachedClient = {
     resetAuthBackoff() {},
     async listQuestions() {
@@ -1841,7 +1956,8 @@ test("mo-1qcpsl: refresh failure with cached Momento items keeps items visible a
       jsx,
       momentoOrigin: "https://momento.dynacom.dev",
       apiClient: cachedClient,
-      hostApprovalsStore: null,
+      hostApprovalsStore,
+      voiceDockActive: true,
       silentRetryDelays: [15, 25],
       silentRetryRandom: () => 0,
       context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
@@ -1874,7 +1990,11 @@ test("mo-1qcpsl: refresh failure with cached Momento items keeps items visible a
   assert.ok(findOne(errBar, (n) => n.props?.["data-t3-pill-retry"] === "true"));
 
   const tabs = findNodes(pausedTree, (n) => Boolean(n.props?.["data-t3-pill-tab"]));
-  assert.deepEqual(tabs.map((n) => n.props["data-t3-pill-tab"]), ["input"]);
+  assert.deepEqual(tabs.map((n) => n.props["data-t3-pill-tab"]), ["input", "approval"]);
+  const bar = findOne(pausedTree, (n) => n.props?.["data-t3-pill-bar"]);
+  assert.deepEqual(bar.props.children.map((n) => n.props["data-t3-pill-tab"] || n.props.className),
+    ["input", "approval", "t3-np-paused-control", "t3-composer-voice-dock t3-np-voice-dock", "ast-chev"],
+    "mo-b2j0lj: all attention controls precede pause, voice and chevron");
   host.cleanup();
 });
 
@@ -3354,7 +3474,8 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
   const questions = [
     {
       id: "q-md-1",
-      title: "Install Python extras for mo-f38sfu",
+      created_at: new Date(Date.now() - (2 * 60 * 60 * 1000)).toISOString(),
+      title: "Install Python extras for mo-f38sfu with a deliberately long question title that must yield to the asked timestamp metadata without clipping the timestamp",
       status: "open",
       project: "DynacomSolutions/.cluster",
       issue_id: "mo-f38sfu",
@@ -3373,6 +3494,7 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
     },
     {
       id: "q-md-2",
+      created_at: new Date(Date.now() - (3 * 24 * 60 * 60 * 1000)).toISOString(),
       title: "Second open question",
       status: "open",
       project: "DynacomSolutions/Momento",
@@ -3422,7 +3544,11 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
   const rows = findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-question-row"]));
   assert.equal(rows.length, 2);
   assert.ok(findOne(rows[0], (n) => n.type === "img" && n.props?.src === "data:image/png;base64,CLUSTER"), "Compact row renders real project favicon");
-  assert.equal(findOne(rows[0], (n) => n.props?.className === "ast-row-meta")?.props?.children, "1 question");
+  assert.match(collectText(findOne(rows[0], (n) => n.type === "b")), /deliberately long question title/);
+  const rowMeta = findOne(rows[0], (n) => n.props?.className === "ast-row-meta");
+  assert.equal(rowMeta?.props?.children?.[0]?.props?.children, "2h ago", "question list row renders asked age");
+  assert.equal(rowMeta?.props?.children?.[1], "1 question");
+  assert.match(rowMeta?.props?.children?.[0]?.props?.title ?? "", /ICT/);
 
   // 2. Click first question -> opens wide single detail view with < All (2) and Right panel button
   rows[0].props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -3432,6 +3558,8 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
   const backBtn = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
   assert.ok(backBtn);
   assert.match(JSON.stringify(backBtn), /All \(2\)/);
+  const detailAskedTime = findOne(tree, (n) => n.type === "time" && n.props?.className?.includes("ast-question-asked-time-detail"));
+  assert.equal(detailAskedTime?.props?.children, "2h ago", "question detail header renders asked age");
 
   const rpBtn = findOne(tree, (n) => n.props?.["data-t3-pill-right-panel"] === "true");
   assert.ok(rpBtn, "Right panel button must render in question detail view");
@@ -3745,12 +3873,15 @@ test("mo-pqkcym Req 10: SSE question.* events immediately update NativeBottomPil
         thread_key: "hq0:t-1",
         prompts: [{ id: "p-1", prompt: "Proceed?", options: [{ id: "yes", label: "Yes" }], allow_free_text: true }],
       },
+      created_at: "2099-01-01T00:00:00.000Z",
     },
     "10",
     "question.created",
   );
   tree = renderPill();
   assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "q-sse-new"), "question.created adds question immediately");
+  const sseAskedTime = findOne(tree, (n) => n.type === "time" && n.props?.className === "ast-question-asked-time");
+  assert.equal(sseAskedTime?.props?.dateTime, "2099-01-01T00:00:00.000Z", "flat SSE created_at must survive nested question payload merging");
   const createdEntries = attentionStore.getNeedsInputForChat("hq0:t-1");
   assert.equal(createdEntries.length, 1);
   assert.equal(createdEntries[0].state, "needs_input");
@@ -3766,6 +3897,50 @@ test("mo-pqkcym Req 10: SSE question.* events immediately update NativeBottomPil
   assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "q-sse-new"), null, "question.answered removes question immediately");
   assert.equal(attentionStore.getNeedsInputForChat("hq0:t-1").length, 0, "question.answered clears sidebar badge immediately");
   assert.ok(refreshCalls >= 2, "SSE lifecycle events also trigger background refresh");
+
+  const flatEvent = {
+    kind: "question.opened",
+    question_id: "q-flat",
+    title: "Choose a report",
+    thread_key: "hq0:t-1",
+    created_at: "2026-12-28T01:00:00.000Z",
+  };
+  capturedOnEvent(flatEvent, "12", "question.opened");
+  const flatRow = findOne(renderPill(), (n) => n.props?.["data-t3-pill-question-row"] === "q-flat");
+  assert.equal(findOne(flatRow, (n) => n.type === "time")?.props.dateTime, flatEvent.created_at);
+
+  const after = { question_id: "q-nested", created_at: "2026-12-28T00:00:00.000Z" };
+  capturedOnEvent({ ...flatEvent, question_id: after.question_id, after }, "13", "question.opened");
+  const nestedRow = findOne(renderPill(), (n) => n.props?.["data-t3-pill-question-row"] === after.question_id);
+  assert.equal(findOne(nestedRow, (n) => n.type === "time")?.props.dateTime, after.created_at);
+
+  // No refresh can resolve during this synchronous sequence. Keep the hydrated
+  // title and prompts even when the flat event only supplies a new timestamp.
+  const existing = {
+    id: "q-existing",
+    title: "Original title",
+    thread_key: flatEvent.thread_key,
+    prompts: [{ id: "a", prompt: "First?" }, { id: "b", prompt: "Second?" }],
+  };
+  capturedOnEvent({ question: existing }, "14", "question.opened");
+  const existingRow = () => {
+    const rows = findNodes(renderPill(), (n) => n.props?.["data-t3-pill-question-row"] === existing.id);
+    assert.equal(rows.length, 1);
+    assert.match(collectText(rows[0]), /Original title/);
+    assert.match(collectText(rows[0]), /2 questions/);
+    return rows[0];
+  };
+  const currentStamp = () => findOne(existingRow(), (n) => n.type === "time")?.props.dateTime;
+  assert.equal(currentStamp(), undefined);
+  const update = { question_id: existing.id, title: "Partial event" };
+  capturedOnEvent({ ...update, created_at: flatEvent.created_at }, "15", "question.opened");
+  assert.equal(currentStamp(), flatEvent.created_at);
+  capturedOnEvent({ ...update, created_at: after.created_at }, "16", "question.created");
+  assert.equal(currentStamp(), after.created_at);
+  capturedOnEvent(update, "17", "question.opened");
+  capturedOnEvent({ ...update, created_at: "2026-02-30" }, "18", "question.created");
+  capturedOnEvent({ ...update, created_at: 8640000000000001 }, "19", "question.opened");
+  assert.equal(currentStamp(), after.created_at);
 
   // Unmount cleanly aborts and calls stopLive() for every startLiveUpdates() call (zero leaked streams)
   host.cleanup();
@@ -7636,18 +7811,11 @@ test("mo-tda0su: expanded native bottom pill opens out of document flow as an up
   assert.match(pillCss, /@media\s*\(max-width:\s*400px\)\s*\{[\s\S]*?--t3-np-pad-top:\s*4px;[\s\S]*?--t3-np-pad-x:\s*4px;[\s\S]*?--t3-np-pad-bottom:\s*6px;/);
 });
 
-test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input, own, waiting) for 1 item and 2+ items, Back-to-list, and tab-switch reset", () => {
-  const fakeClient = {
-    async listQuestions() { return []; },
-    async listIssues() { return []; },
-    startLiveUpdates() { return () => {}; },
-    async answerQuestion() { return { ok: true }; },
-    async dismissQuestion() { return { ok: true }; },
-  };
-
+test("mo-ug8ly5 / mo-z8aefy / mo-o882kq: all tabs open lists first with one or multiple items and precede paused sync, voice and chevron", async () => {
   const makeQuestion = (id, title) => ({
     id,
     title,
+    created_at: "2026-12-28T01:00:00.000Z",
     status: "open",
     project: "ThomasMcFarlane/t3-infinity",
     thread_key: "hq0:t-lf",
@@ -7688,8 +7856,14 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
     lease: status === "blocked_on_owner" ? { principal: "worker-hq0", lease_id: `l-${id}` } : undefined,
   });
 
-  const runScenario = ({ label, questions, hostApprovals, issues, expectedApprovalCount, expectedQuestionCount }) => {
+  const runScenario = async ({ label, questions, hostApprovals, issues, expectedApprovalCount, expectedQuestionCount }) => {
     const host = makeStatefulReact();
+    let live;
+    const client = {
+      async listQuestions() { return questions; },
+      async listIssues() { return issues; },
+      startLiveUpdates(opts) { live = opts; return () => {}; },
+    };
     const hostApprovalsStore = createHostApprovalsStore();
     if (hostApprovals.length > 0) {
       hostApprovalsStore.publishThreadApprovals(
@@ -7706,22 +7880,31 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
         React: host.React,
         jsx,
         momentoOrigin: "https://momento.example.test",
-        apiClient: fakeClient,
+        apiClient: client,
+        voiceDockActive: true,
         hostApprovalsStore,
         openThread: (target) => opened.push(target),
         widgetId: `native-pill-list-first-${label}`,
-        context: { chatKey: "hq0:t-lf", threadId: "t-lf", environmentId: "hq0", projectKey: "ThomasMcFarlane/t3-infinity", scope: "thread" },
+        context: { chatKey: "hq0:t-lf", threadId: "t-lf", environmentId: "hq0", projectKey: "ThomasMcFarlane/t3-infinity", scope: "thread", currentActivity: "Working..." },
         initialExpanded: false,
-        initialQuestions: questions,
-        initialIssues: issues,
-        disableLiveUpdates: true,
       });
       host.flush();
       return out;
     };
 
+    render();
+    await new Promise(setImmediate);
+    live.onError(Object.assign(new Error("SSE HTTP 403"), { status: 403 }));
     let tree = render();
     assert.equal(tree.props["data-expanded"], "false", `${label}: starts collapsed`);
+    const bar = findOne(tree, (n) => n.props?.["data-t3-pill-bar"]);
+    const order = bar.props.children.map((child) =>
+      findOne(child, (n) => n.props?.["data-t3-pill-tab"])?.props["data-t3-pill-tab"] ?? child.props.className);
+    assert.deepEqual(order, [
+      "own", "ast-div", "waiting", "input", "approval",
+      "t3-np-paused-control", "t3-composer-voice-dock t3-np-voice-dock", "ast-chev",
+    ], label);
+    assert.equal(collectText(findOne(bar, (n) => n.props?.className === "lbl")), "Working...");
 
     // Exercise each counter from a fresh collapse before testing detail navigation.
     for (const [tab, list] of [["approval", "approvals"], ["input", "questions"], ["own", "tasks"], ["waiting", "tasks"]]) {
@@ -7731,10 +7914,35 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
       };
       clickTab();
       assert.ok(findOne(tree, (n) => n.props?.[`data-t3-pill-${list}-list`]), `${label}: ${tab} opens its list`);
+      if (tab === "input") {
+        assert.equal(findNodes(tree, (n) => n.props?.className === "ast-question-asked-time").length, expectedQuestionCount);
+        live.onEvent({ question_id: questions[0].id, created_at: "2026-12-27T10:00:00Z" }, "1", "question.opened");
+        tree = render();
+        assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-questions-list"]), "timestamp updates keep the list open");
+        const firstTime = () => {
+          const row = findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === questions[0].id);
+          return findOne(row, (n) => n.type === "time")?.props.dateTime;
+        };
+        assert.equal(firstTime(), "2026-12-27T10:00:00.000Z");
+        const invalidDates = ["2026-2-30", "2026/02/30", "+002026-02-30T00:00:00Z", "2026-02-30T00:00:00Z"];
+        for (const [index, created_at] of invalidDates.entries()) {
+          live.onEvent({ kind: "question.opened", question_id: questions[0].id, created_at }, String(index + 2), null);
+          tree = render();
+          assert.equal(firstTime(), "2026-12-27T10:00:00.000Z", `${label}: flat SSE must ignore ${created_at}`);
+        }
+      }
       assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]), null, "no detail was selected");
+      for (const detail of ["approval", "question", "task"]) {
+        assert.equal(findOne(tree, (n) => n.props?.[`data-t3-pill-${detail}-detail`]), null,
+          `${label}: ${tab} never auto-selects a ${detail}`);
+      }
       clickTab();
       assert.equal(tree.props["data-expanded"], "false");
     }
+
+    live.onOpen();
+    tree = render();
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-paused"]), null);
 
     // 1. Click Approvals tab -> ALWAYS renders list view first, NEVER detail
     findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "approval").props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -7879,7 +8087,7 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
   };
 
   // Scenario A: 1 item per tab (host approval)
-  runScenario({
+  await runScenario({
     label: "1-item-host",
     questions: [makeQuestion("q-single-1", "Single question")],
     hostApprovals: [makeHostApproval("req-single-1", "npm test")],
@@ -7892,7 +8100,7 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
   });
 
   // Scenario B: 1 item per tab (Momento approval)
-  runScenario({
+  await runScenario({
     label: "1-item-momento",
     questions: [
       makeQuestion("q-single-m1", "Single question M"),
@@ -7908,7 +8116,7 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
   });
 
   // Scenario C: 2+ items per tab (mixed host + Momento approvals)
-  runScenario({
+  await runScenario({
     label: "multi-item-mixed",
     questions: [
       makeQuestion("q-multi-1", "Question 1"),
@@ -15150,8 +15358,14 @@ test("mo-ajjo9e R2-1: switching projectName without projectKey clears previous p
   host.cleanup();
 });
 
-test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated onRefresh events arrive", async () => {
+test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated onRefresh events arrive", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+  const advance = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+  };
   const host = makeStatefulReact();
+  t.after(() => host.cleanup());
   let onRefresh;
   let shouldFail = false;
   let calls = 0;
@@ -15205,19 +15419,23 @@ test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated
   };
 
   renderPill();
-  await new Promise((r) => setTimeout(r, 15));
+  await advance(0);
   assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
 
   shouldFail = true;
   const callsBeforeOutage = calls;
   onRefresh();
-  await new Promise((r) => setTimeout(r, 5));
-  // Fire repeated unrelated onRefresh calls while silent retry backoff is active.
-  for (let i = 0; i < 6; i += 1) {
-    await new Promise((r) => setTimeout(r, 5));
-    onRefresh();
+  await advance(0);
+  // Deliver unrelated events strictly inside backoff, even on a busy runner.
+  for (const [attempt, delay] of retryDelays.entries()) {
+    for (let i = 0; i < 3; i++) {
+      await advance(delay / 4);
+      onRefresh();
+      await advance(0);
+      assert.equal(calls - callsBeforeOutage, attempt + 1, "no read before the retry deadline");
+    }
+    await advance(delay / 4);
   }
-  await new Promise((r) => setTimeout(r, 220));
   const callsDuringOutage = calls - callsBeforeOutage;
 
   assert.ok(
@@ -15229,7 +15447,6 @@ test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated
     3,
     `expected initial + 2 silent retries during active backoff window, got ${callsDuringOutage}`,
   );
-  host.cleanup();
 });
 
 test("mo-ajjo9e R2-3 (updated mo-0zt8p0 R1 #2): non-auth SSE 400/404/422 clear on REST sync while SSE 401/403 persist until SSE open", async () => {
@@ -15754,7 +15971,7 @@ test("mo-ajjo9e R3-3: loadPinnedFeedData propagates inbox 403/503 and project lo
       },
     });
     await assert.rejects(
-      () => projectClient.loadPinnedFeedData({ scope: "project", projectName: "alpha" }),
+      () => projectClient.loadPinnedFeedData({ scope: "project", projectName: "org/alpha" }),
       (err) => err?.status === status,
       `project lookup loadPinnedFeedData must propagate HTTP ${status}`,
     );
@@ -18329,19 +18546,19 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
         const parsed = new URL(url);
         if (parsed.pathname === "/api/v1/projects") {
           return new Response(JSON.stringify({
-            items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+            items: [{ key: "org/proj-a", name: "Alpha" }, { key: "org/proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
-        if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/org/proj-a/orchestrator-status") {
           return new Response(JSON.stringify({ error: "Service unavailable" }), {
             status: 503,
             headers: { "content-type": "application/json" },
           });
         }
-        if (parsed.pathname === "/api/v1/projects/proj-b/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/org/proj-b/orchestrator-status") {
           return new Response(JSON.stringify({
-            project: "proj-b",
-            issues: [{ id: "mo-beta1", title: "Beta task", status: "in_progress", project: "proj-b" }],
+            project: "org/proj-b",
+            issues: [{ id: "mo-beta1", title: "Beta task", status: "in_progress", project: "org/proj-b" }],
             workers: [{ issue_id: "mo-beta1", status: "running", thread_key: "hq0:t-beta1" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
@@ -18370,16 +18587,16 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
         const parsed = new URL(url);
         if (parsed.pathname === "/api/v1/projects") {
           return new Response(JSON.stringify({
-            items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+            items: [{ key: "org/proj-a", name: "Alpha" }, { key: "org/proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
-        if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/org/proj-a/orchestrator-status") {
           return new Response(JSON.stringify({ error: "Service unavailable" }), {
             status: 503,
             headers: { "content-type": "application/json" },
           });
         }
-        if (parsed.pathname === "/api/v1/projects/proj-b/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/org/proj-b/orchestrator-status") {
           return new Response(JSON.stringify({ error: `HTTP ${authStatus}` }), {
             status: authStatus,
             headers: { "content-type": "application/json" },
@@ -18410,7 +18627,7 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
         const parsed = new URL(url);
         if (parsed.pathname === "/api/v1/projects") {
           return new Response(JSON.stringify({
-            items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+            items: [{ key: "org/proj-a", name: "Alpha" }, { key: "org/proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
         return new Response(JSON.stringify({ error: "Service unavailable" }), {
@@ -18853,20 +19070,20 @@ test("mo-ajjo9e R5-2: slow 12s sibling requests do not delay 503 grace ceiling o
           const parsed = new URL(url);
           if (parsed.pathname === "/api/v1/projects") {
             return new Response(JSON.stringify({
-              items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+              items: [{ key: "org/proj-a", name: "Alpha" }, { key: "org/proj-b", name: "Beta" }],
             }), { status: 200, headers: { "content-type": "application/json" } });
           }
-          if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
+          if (parsed.pathname === "/api/v1/projects/org/proj-a/orchestrator-status") {
             return new Response(JSON.stringify({ error: `HTTP ${authStatus}` }), {
               status: authStatus,
               headers: { "content-type": "application/json" },
             });
           }
-          if (parsed.pathname === "/api/v1/projects/proj-b/orchestrator-status") {
+          if (parsed.pathname === "/api/v1/projects/org/proj-b/orchestrator-status") {
             return new Promise((resolve) => {
               setTimeout(() => {
                 resolve(new Response(JSON.stringify({
-                  project: "proj-b",
+                  project: "org/proj-b",
                   issues: [],
                   workers: [],
                 }), { status: 200, headers: { "content-type": "application/json" } }));
@@ -20301,6 +20518,7 @@ for (const scope of ["inbox", "project"]) {
       fetchImpl: async (url) => {
         const path = new URL(url).pathname;
         if (path.endsWith("/events/stream")) return new Promise(() => {});
+        if (path.endsWith("/projects")) return Response.json([{ key: "org/Alpha" }]);
         if (path.endsWith(scope === "inbox" ? "/questions" : "/orchestrator-status")) {
           if (++attempts === 1) return new Response(null, { status: 503 });
           if (attempts === 2) return new Promise((resolve) => { finishStalled = resolve; });
@@ -20315,7 +20533,7 @@ for (const scope of ["inbox", "project"]) {
         host.reset();
         const tree = NativeBottomPill({
           React: host.React, jsx, momentoOrigin: origin, apiClient: client,
-          hostApprovalsStore: null, context: { scope, projectKey: scope === "project" ? "Alpha" : null },
+          hostApprovalsStore: null, context: { scope, projectKey: scope === "project" ? "org/Alpha" : null },
         });
         if (mounting) host.flush();
         return findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
@@ -20576,3 +20794,313 @@ test("Working opens the Inbox list first for a delegated child alone, a turn alo
     host.cleanup();
   }
 });
+
+test("mo-b2j0lj: mobile pill tabs always open lists, reset on switch and reopen after collapse", async () => {
+  const { reconcile, selectTab } = await import("../mobile/overlay/apps/mobile/src/features/infinity/attention.ts");
+  const tabs = ["input", "approval", "own", "waiting"];
+  for (const count of [1, 3]) {
+    const rows = tabs.flatMap((tab) => Array.from({ length: count }, (_, i) => ({ tab, id: tab + i })));
+    for (const tab of tabs) {
+      const list = { tab };
+      assert.deepEqual(reconcile(selectTab(null, tab), rows), list);
+      const detail = { tab, selected: tab + "0" };
+      assert.deepEqual(selectTab(detail, tab), list);
+      for (const next of tabs) assert.deepEqual(selectTab(detail, next), { tab: next });
+      assert.equal(selectTab(list, tab), null);
+      assert.deepEqual(selectTab(selectTab(list, tab), tab), list);
+      assert.deepEqual(reconcile(detail, rows.filter((row) => row.id !== detail.selected)),
+        count === 1 ? null : { tab, all: undefined });
+    }
+  }
+});
+
+test("mo-okc1oe: a poll coalesces slow status reads and a cancelled refresh never pauses healthy questions", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+  const origin = "https://momento.example.test";
+  const calls = [];
+  const client = createMomentoApiClient({
+    origin,
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async (url, { signal }) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/events/stream")) return new Promise(() => {});
+      if (path.endsWith("/projects")) return Response.json([{ key: "org/repo" }]);
+      if (path.endsWith("/orchestrator-status")) {
+        if (!calls.length) return new Promise((resolve, reject) => calls.push({ signal, resolve, reject }));
+        calls.push({ signal });
+        return Response.json({ issues: [] });
+      }
+      return Response.json({ items: [] });
+    },
+  });
+  const host = makeStatefulReact();
+  t.after(() => host.cleanup());
+  const warning = (mount = false) => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React, jsx, apiClient: client, momentoOrigin: origin, hostApprovalsStore: null,
+      context: { scope: "project", projectKey: "org/repo" },
+    });
+    if (mount) host.flush();
+    return findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
+  };
+  const advance = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+    assert.equal(warning(), null);
+  };
+  assert.equal(warning(true), null);
+  await advance(0);
+  await advance(DEFAULT_POLL_INTERVAL_MS);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].signal.aborted, false, "the default poll must not reset an active read");
+  calls[0].reject(new DOMException("Cancelled by the browser", "AbortError"));
+  await advance(0);
+  await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+  await advance(DEFAULT_POLL_INTERVAL_MS);
+  assert.ok(calls.length >= 2, "polling resumes after cancellation");
+});
+
+test("mo-okc1oe: a cancelled sibling does not mask a genuine question failure or start its own outage", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+  for (const status of [null, 403]) {
+    const host = makeStatefulReact();
+    const client = {
+      async listQuestions() {
+        if (status) throw Object.assign(new Error("Access denied"), { status });
+        return [];
+      },
+      async loadPinnedFeedData({ onEarlyError }) {
+        onEarlyError(Object.assign(new Error("Retry"), { status: 503 }));
+        throw new DOMException("Cancelled", "AbortError");
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const warning = (mount = false) => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React, jsx, apiClient: client, momentoOrigin: "https://momento.example.test",
+        hostApprovalsStore: null, context: { scope: "inbox", projectName: "No project" },
+      });
+      if (mount) host.flush();
+      return Boolean(findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true"));
+    };
+    warning(true);
+    await new Promise(setImmediate);
+    assert.equal(warning(), status === 403);
+    t.mock.timers.tick(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+    assert.equal(warning(), status === 403);
+    host.cleanup();
+  }
+});
+
+test("mo-okc1oe: an opaque status failure cannot arm a global deadline while the Inbox fan-out is pending", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+  const origin = "https://momento.example.test";
+  const pending = [];
+  const client = createMomentoApiClient({
+    origin,
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async (url, { signal }) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/events/stream")) return new Promise(() => {});
+      if (path.endsWith("/projects")) {
+        return Response.json(["No-project", "phoenix-court-group", "org/a", "org/b", "org/c", "org/d"].map((key) => ({ key })));
+      }
+      if (path.endsWith("/org/a/orchestrator-status")) throw new TypeError("Failed to fetch");
+      if (path.endsWith("/orchestrator-status")) {
+        return new Promise((resolve) => pending.push({ signal, resolve, path }));
+      }
+      return Response.json({ items: [] });
+    },
+  });
+  const host = makeStatefulReact();
+  t.after(() => host.cleanup());
+  const render = () => {
+    host.reset();
+    return NativeBottomPill({
+      React: host.React, jsx, apiClient: client, momentoOrigin: origin, hostApprovalsStore: null,
+      context: { scope: "inbox", projectKey: "No-project" },
+    });
+  };
+  render();
+  host.flush();
+  const advance = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+    assert.equal(findOne(render(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+  };
+  await advance(0);
+  await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+  await advance(DEFAULT_POLL_INTERVAL_MS - REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+  assert.deepEqual(pending.map(({ path }) => path).sort(), ["b", "c", "d"].map((k) => `/api/v1/projects/org/${k}/orchestrator-status`));
+  for (const { signal, resolve } of pending) {
+    assert.equal(signal.aborted, false, "the next poll must not supersede a healthy sibling");
+    resolve(Response.json({ issues: [] }));
+  }
+  await advance(0);
+  await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+});
+
+test("grouped attention retains individual IDs even without expiry or distinct sources", () => {
+  const base = { thread_key: "one:a", status: "open" };
+  const [entry] = buildQuestionAttentionItems([
+    { ...base, id: "first", title: "First" },
+    { ...base, id: "second", title: "Second" },
+  ]);
+  assert.deepEqual(entry.members.map(m => m.itemId), ["first", "second"]);
+});
+
+for (const via of ["submit", "question.answered"]) {
+  for (const [first, last] of [["A", "C"], ["C", "A"]]) {
+    for (const [primary, approval] of [
+      ["A", null], ["C", null], // two questions
+      ["A", "A"], ["C", "C"], // approval is primary
+      ["A", "C"], ["C", "A"], // question is primary
+    ]) {
+      const group = approval ? `approval ${approval} and question` : "questions";
+      test(`legacy ${group}, primary ${primary}: ${via} of ${first} leaves ${last}`, async t => {
+        const chatKey = "env-alpha:work";
+        // The previous client saved only the primary request and a sorted ID map.
+        const label = `${primary === approval ? "Approval" : "Question"} ${primary}`;
+        let saved = JSON.stringify({ v: 1, items: [{
+          sourceId: "feed", chatKey, state: approval ? "both" : "needs_input", count: 2, label,
+          itemId: primary, questionId: primary, itemSourceThreadKeys: { A: null, C: null },
+          ...(primary === approval ? { itemKind: "approval", approvalId: primary } : { itemKind: "question" }),
+        }] });
+        const storage = {
+          getItem: () => saved,
+          setItem: (_, value) => { saved = value; },
+          removeItem: () => { saved = null; },
+        };
+        const attentionStore = createWidgetAttentionStore({ storage });
+        const [grouped] = attentionStore.getSnapshot();
+        assert.equal(grouped.count, 2);
+        assert.deepEqual(grouped.members.map(m => [m.itemId, m.count, m.label]), [
+          ["A", 1, primary === "A" ? label : undefined],
+          ["C", 1, primary === "C" ? label : undefined],
+        ]);
+        const id = first;
+        const host = makeStatefulReact();
+        t.after(() => host.cleanup());
+        const question = {
+          id, title: `Question ${id}`, thread_key: chatKey, status: "open",
+          ...(id === approval ? { kind: "approval", approval: { action: "permission" } } : {}),
+          prompts: [{ id: "p", prompt: "Choose", options: [{ id: "ok", label: "OK" }] }],
+        };
+        let receive, submitted;
+        const apiClient = {
+          listQuestions: () => new Promise(() => {}),
+          listIssues: async () => [],
+          startLiveUpdates({ onEvent }) { receive = onEvent; return () => {}; },
+          async answerQuestion(questionId) { submitted = questionId; return { ok: true }; },
+        };
+        const render = () => {
+          host.reset();
+          const tree = NativeBottomPill({
+            React: host.React, jsx, apiClient, attentionStore, momentoOrigin: "https://example.test",
+            context: { environmentId: "env-alpha", threadId: "work", chatKey, scope: "thread" },
+            initialQuestions: [question], initialExpanded: true, initialTab: id === approval ? "approval" : "input",
+          });
+          host.flush();
+          return tree;
+        };
+        const tree = render();
+        if (via === "submit") {
+          const event = { preventDefault() {}, stopPropagation() {} };
+          if (id === approval) {
+            const detail = openApprovalRow(tree, render, `momento:${id}`);
+            findOne(detail, n => n.props?.["data-t3-momento-decision"] === "approved").props.onClick(event);
+          } else {
+            const detail = openQuestionRow(tree, render, id);
+            findOne(detail, n => n.props?.["data-t3-pill-option-id"] === "ok").props.onClick(event);
+            findOne(render(), n => n.props?.["data-t3-pill-question-id"] === id).props.onSubmit(event);
+          }
+          await new Promise(setImmediate);
+          assert.equal(submitted, id);
+        } else {
+          receive({ type: via, question_id: id, thread_key: chatKey }, "2", via);
+        }
+        const remaining = attentionStore.getSnapshot();
+        assert.deepEqual(createWidgetAttentionStore({ storage }).getSnapshot(), remaining);
+        const [entry] = remaining;
+        assert.equal(remaining.length, 1);
+        const isApproval = last === approval;
+        assert.deepEqual([entry.itemId, entry.questionId, entry.count, entry.itemSourceThreadKeys],
+          [last, last, 1, { [last]: null }]);
+        assert.equal(entry.label, last === primary ? label : null);
+        assert.equal(entry.itemKind, isApproval ? "approval" : "question");
+        assert.equal(entry.approvalId, isApproval ? last : null);
+        assert.equal(entry.state, isApproval ? "needs_approval" : "needs_input");
+        const icons = renderSidebarAttentionIcons(jsx, {
+          hasApproval: entry.state === "needs_approval", hasInput: entry.state === "needs_input",
+        });
+        assert.equal(icons.props["data-t3-attention-kind"], isApproval ? "approval" : "input");
+        assert.match(icons.props.children[0].props.className, isApproval ? /text-warning-foreground/ : /text-indigo-600/);
+        attentionStore.applyMessage("feed", {
+          protocol: WIDGET_PROTOCOL, type: "t3:widget_attention", mode: "patch",
+          items: [{ chatKey, itemId: last, state: "none" }],
+        });
+        assert.deepEqual(attentionStore.getSnapshot(), []);
+        assert.equal(saved, null);
+      });
+    }
+  }
+
+  for (const replacement of ["sibling approval", "new question"]) {
+    test(`late ${via} preserves a ${replacement} missing from the pill's local list`, async t => {
+      const host = makeStatefulReact();
+      t.after(() => host.cleanup());
+      const chatKey = "env-alpha:work";
+      const attentionStore = createWidgetAttentionStore({ storage: null });
+      const replace = items => attentionStore.applyMessage("feed", {
+        protocol: WIDGET_PROTOCOL, type: "t3:widget_attention", mode: "replace", items,
+      });
+      const a = { chatKey, state: "needs_input", questionId: "a" };
+      const b = { chatKey, state: "needs_approval", approvalId: "b" };
+      const c = { ...a, questionId: "c" };
+      const question = {
+        id: "a", title: "Question", thread_key: chatKey, status: "open",
+        prompts: [{ id: "p", prompt: "Choose", options: [{ id: "ok", label: "OK" }], allow_free_text: true }],
+      };
+      const answer = Promise.withResolvers();
+      let receive;
+      const apiClient = {
+        listQuestions: () => new Promise(() => {}),
+        listIssues: async () => [],
+        startLiveUpdates({ onEvent }) { receive = onEvent; return () => {}; },
+        answerQuestion(id) { assert.equal(id, "a"); return answer.promise; },
+      };
+      const render = () => {
+        host.reset();
+        const tree = NativeBottomPill({
+          React: host.React, jsx, apiClient, attentionStore, momentoOrigin: "https://example.test",
+          context: { environmentId: "env-alpha", threadId: "work", chatKey, scope: "thread" },
+          initialQuestions: [question], initialExpanded: true, initialTab: "input",
+        });
+        host.flush();
+        return tree;
+      };
+      replace([a]);
+      const row = findOne(render(), n => n.props?.["data-t3-pill-question-row"] === "a");
+      assert.ok(row);
+      const event = { preventDefault() {}, stopPropagation() {} };
+      let submitted;
+      if (via === "submit") {
+        row.props.onClick(event);
+        findOne(render(), n => n.props?.["data-t3-pill-option-id"] === "ok").props.onClick(event);
+        submitted = findOne(render(), n => n.props?.["data-t3-pill-question-id"] === "a").props.onSubmit(event);
+      }
+      const sibling = replacement === "sibling approval";
+      replace(sibling ? [a, b] : [c]);
+      if (via === "submit") {
+        answer.resolve({ ok: true });
+        await submitted;
+      } else {
+        receive({ type: via, question_id: "a", thread_key: chatKey }, "2", via);
+      }
+      assert.deepEqual(attentionStore.getSnapshot().map(r => [r.itemId, r.state, r.count]),
+        [sibling ? ["b", "needs_approval", 1] : ["c", "needs_input", 1]]);
+    });
+  }
+}

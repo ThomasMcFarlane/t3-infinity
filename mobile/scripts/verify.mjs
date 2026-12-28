@@ -14,6 +14,9 @@ for (const { from, to } of json("shared.json").shared) {
   assert.deepEqual(readFileSync(join(repo, from)), readFileSync(join(out, to)), from);
 }
 const config = source("app.config.ts");
+assert.match(config, /platforms: \["ios", "android"\]/);
+assert.doesNotMatch(config, /appleTeamId:|associatedDomains:/);
+assert.ok(config.includes(': "dev.dynacom.t3infinity";'));
 assert.match(config, /package: "dev\.dynacom\.t3infinity"/);
 assert.match(config, /scheme: "t3infinity"/);
 assert.ok(
@@ -76,4 +79,4 @@ assert.deepEqual(
 );
 assert.deepEqual(api.collectAuthorizedMediaEntries(media, origin, { promptIndex: 1 }), []);
 
-console.log("Verified Android identity, native screens and shared Momento payloads");
+console.log("Verified Android and iOS identity, native screens and shared Momento payloads");

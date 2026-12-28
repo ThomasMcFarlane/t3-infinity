@@ -32,6 +32,8 @@ export function applyBrand(out, brand) {
     ["name: variant.appName,", "name: " + JSON.stringify(brand.name) + ","],
     ['slug: "t3-code",', 'slug: "t3-infinity",'],
     ["scheme: variant.scheme,", "scheme: " + JSON.stringify(brand.scheme) + ","],
+    ["  : variant.iosBundleIdentifier;", "  : " + JSON.stringify(brand.applicationId) + ";"],
+    ["    icon: variant.assets.iosIcon,", '    icon: "./branding/icon.png",'],
     ["package: variant.androidPackage,", "package: " + JSON.stringify(brand.applicationId) + ","],
     [
       "  icon: variant.assets.appIcon,\n  userInterfaceStyle",

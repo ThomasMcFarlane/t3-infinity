@@ -1,10 +1,12 @@
 # Agent-to-User Message Reply Chips
 
-Assistant responses can reference one or more prior user messages with line-level reply markers. The custom frontend renders each marker as a clickable reply chip above the following markdown block. Clicking a resolved chip scrolls the timeline to the referenced user message and applies a 2-second highlight pulse.
+Assistant responses can reference one or more prior user messages with reply markers. The web and desktop clients render each marker as a reply chip above the following Markdown block. Clicking a resolved chip scrolls the timeline to the referenced user message and applies a 2-second highlight pulse.
+
+The native Android and iOS clients need a separate patch. The pinned Expo app's `ThreadFeed.tsx` passes assistant text through `blankCodexQuestionFences` to `AssistantMarkdownContent` and `AssistantMarkdownBlocks`. The [mobile build manifest](../mobile/shared.json) does not include the reply parser. Native support requires a platform-independent parser and a React Native chip renderer at that point in the thread feed. Mobile-width web tests cover only the browser renderer.
 
 ## Marker Syntax
 
-Place each marker on its own line outside fenced code blocks (` ``` ` or `~~~`):
+Place markers on separate lines, next to one another or inline with prose.
 
 ```markdown
 [[reply:id=<messageId>]]
@@ -16,7 +18,7 @@ Place each marker on its own line outside fenced code blocks (` ``` ` or `~~~`):
 - `[[reply:"<short quote>"]]`: matches the newest prior user message whose normalised text contains `<short quote>` (case-insensitive, collapsed whitespace) and displays `<short quote>` verbatim on the chip. Escape double quotes inside the quote as `\"`.
 - `[[reply:id=<messageId> "<short quote>"]]`: treats `<messageId>` as authoritative and displays `<short quote>` verbatim on the chip (both when resolved and as the fallback label when that message is outside loaded history).
 
-Raw marker lines are removed from the rendered markdown. Markers inside fenced code blocks are ignored and stay literal. Incomplete trailing `[[reply:` lines are suppressed while the response streams.
+The parser accepts escaped delimiters such as `\[[reply:"quote"]]`, `\[\[reply:"quote"\]\]` and `[[reply:\"quote\"]]`. Use a code span or a fenced code block to show literal syntax. While a response streams, the client holds an incomplete trailing marker and keeps the preceding text and chips visible.
 
 ## Behaviour and Fallbacks
 

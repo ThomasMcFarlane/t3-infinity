@@ -11,18 +11,12 @@ CHAT_IMPORTS = (
 # In main-*.js, lY renders the sidebar per-thread hover tooltip card.
 # Anchor directly on the memoized JSX return inside lY where it builds the
 # vertical list of metadata rows ([E,D,O,k,A,j,M,N,P,F]).
-MAIN_TOOLTIP_DEF_ANCHOR = "function lY(e){"
-MAIN_TOOLTIP_DEF_REPLACEMENT = (
-    "const TrialRuntimeTooltipSummary=createRuntimeTooltipComponent(Z,Q.jsx);\n"
-    "function lY(e){"
-)
-
 MAIN_TOOLTIP_CHILDREN_ANCHOR = (
     "(0,Q.jsxs)(w,{title:n.title,footer:T,children:[E,D,O,k,A,j,M,N,P,F]})"
 )
 MAIN_TOOLTIP_CHILDREN_REPLACEMENT = (
     "(0,Q.jsxs)(w,{title:n.title,footer:T,children:[E,D,O,k,A,j,M,N,P,F,"
-    "(0,Q.jsx)(TrialRuntimeTooltipSummary,{threadId:n.id})]})"
+    "(0,Q.jsx)(TrialRuntimeTooltipSummary,{threadId:n.id,environmentId:n.environmentId})]})"
 )
 
 # In ChatView-*.js, zF renders the Context section and iL renders the
@@ -42,33 +36,35 @@ CHAT_DETAILS_CONTEXT_ANCHOR = (
 CHAT_DETAILS_CONTEXT_REPLACEMENT = (
     "context:(0,$.jsxs)($.Fragment,{children:["
     "n.context&&e.usage.contextWindow?(0,$.jsx)(zF,{usage:e.usage.contextWindow}):null,"
-    "!e.draftId&&e.threadId?(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:e.threadId}):null"
+    "!e.draftId&&e.threadId?(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:e.threadId,environmentId:e.environmentId}):null"
     "]}),"
 )
 
 
 def transform_main_tooltip(code: str) -> str:
     """Inject runtime version summary into the sidebar thread hover tooltip (lY in 0.1.17, MG in 0.1.19)."""
-    if code.count(MAIN_TOOLTIP_DEF_ANCHOR) == 1:
-        def_anchor = MAIN_TOOLTIP_DEF_ANCHOR
-        def_replacement = MAIN_TOOLTIP_DEF_REPLACEMENT
-    elif code.count("function MG(e){") == 1:
-        def_anchor = "function MG(e){"
-        def_replacement = (
-            "const TrialRuntimeTooltipSummary=createRuntimeTooltipComponent(Z,Q.jsx);\n"
-            "function MG(e){"
-        )
-    else:
-        raise ValueError(
-            f"Expected one tooltip definition anchor (lY or MG) in main bundle"
-        )
     if code.count(MAIN_TOOLTIP_CHILDREN_ANCHOR) != 1:
         raise ValueError(
             f"Expected one tooltip children anchor in main bundle, found {code.count(MAIN_TOOLTIP_CHILDREN_ANCHOR)}"
         )
-    code = code.replace(def_anchor, def_replacement, 1)
-    code = code.replace(MAIN_TOOLTIP_CHILDREN_ANCHOR, MAIN_TOOLTIP_CHILDREN_REPLACEMENT, 1)
-    return code
+    # Both names exist in 0.1.19. Identify the function that owns the JSX.
+    children = code.index(MAIN_TOOLTIP_CHILDREN_ANCHOR)
+    start = code.rfind("function ", 0, children)
+    if start < 0 or not code.startswith(("function lY(e){", "function MG(e){"), start):
+        raise ValueError("Expected the tooltip JSX inside lY or MG")
+    end = code.find("function ", children)
+    if end == -1:
+        end = len(code)
+    tooltip = code[start:end]
+    # Equal titles can refer to different threads or environments.
+    if "t[49]!==n.title?" in tooltip:
+        if "t[49]=n.title," not in tooltip:
+            raise ValueError("Missing tooltip memo assignment")
+        tooltip = tooltip.replace("t[49]!==n.title?", "t[49]!==n?", 1)
+        tooltip = tooltip.replace("t[49]=n.title,", "t[49]=n,", 1)
+    tooltip = tooltip.replace(MAIN_TOOLTIP_CHILDREN_ANCHOR, MAIN_TOOLTIP_CHILDREN_REPLACEMENT, 1)
+    definition = "const TrialRuntimeTooltipSummary=createRuntimeTooltipComponent(Z,Q.jsx);\n"
+    return code[:start] + definition + tooltip + code[end:]
 
 
 def transform_chat_details(code: str) -> str:
@@ -98,7 +94,7 @@ def transform_chat_details(code: str) -> str:
         ctx_0119,
         "context:(0,$.jsxs)($.Fragment,{children:["
         "e.context&&t.usage.contextWindow?(0,$.jsx)(yF,{usage:t.usage.contextWindow}):null,"
-        "!t.draftId&&t.threadId?(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:t.threadId}):null"
+        "!t.draftId&&t.threadId?(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:t.threadId,environmentId:t.environmentId}):null"
         "]}),",
         1,
     )

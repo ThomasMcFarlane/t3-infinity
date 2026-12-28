@@ -1002,6 +1002,7 @@ def apply_splits(dist: Path, write_changed) -> None:
         "composer-widget-slot.mjs",
         "composer-widget-slot.css",
         "html-render-thread-links.mjs",
+        "theme-store.mjs",
         "momento-api-client.mjs",
         "native-bottom-pill.mjs",
         "native-bottom-pill.css",

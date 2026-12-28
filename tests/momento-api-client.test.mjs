@@ -9,14 +9,31 @@ import {
   SSE_RETRY_BASE_MS,
   SSE_RETRY_JITTER_MS,
   SSE_RETRY_MAX_MS,
+  buildApprovalAnswerBody,
   buildFeedItems,
   createMomentoApiClient,
+  isQuestionDetail,
+  resolveDurationControlSpec,
+  normalizeMomentoQuestion,
   extractThreadIdFromLink,
   parseScopedThreadId,
+  resolveProjectKey,
   retryDelayMs,
   scopeItemsToThreadTree,
   sseRetryDelayMs,
 } from "../src/momento-api-client.mjs";
+
+test("mo-o882kq: question API normalisation preserves structured created_at", async () => {
+  const createdAt = "2026-12-28T03:00:00.000Z";
+  const client = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-time", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async () => new Response(JSON.stringify({ items: [{ id: "q-time", created_at: createdAt }] }), { status: 200 }),
+  });
+  const [question] = await client.listQuestions();
+  assert.equal(question.created_at, createdAt);
+  assert.equal(normalizeMomentoQuestion(question).created_at, createdAt);
+});
 
 test("mo-eij00q R4 #1: buildFeedItems preserves conflicting environments across lease, worker, and issue", () => {
   const items = buildFeedItems(
@@ -508,13 +525,13 @@ test("mo-io70lm R3-1: HTTP 401/403 invalidates cached project tasks and inbox sn
       fetchImpl: async (url) => {
         const u = String(url);
         if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
-          return new Response(JSON.stringify([{ key: "proj-a", name: "Proj A" }]), { status: 200 });
+          return new Response(JSON.stringify([{ key: "org/proj-a", name: "Proj A" }]), { status: 200 });
         }
-        if (u.includes("/api/v1/projects/proj-a/orchestrator-status") || u.includes("/orchestrator/status")) {
+        if (u.includes("/api/v1/projects/org/proj-a/orchestrator-status") || u.includes("/orchestrator/status")) {
           statusCalls += 1;
           if (statusMode === "ok") {
             return new Response(JSON.stringify({
-              project: "proj-a",
+              project: "org/proj-a",
               issues: [{ issue_id: "mo-cached-1", title: "Cached task", status: "in_progress" }],
               workers: [],
             }), { status: 200 });
@@ -576,23 +593,23 @@ test("mo-io70lm R5-2: project-list 403 clears lastTasks so stale cached tasks ne
           return new Response("Forbidden", { status: 403 });
         }
         return new Response(JSON.stringify([
-          { key: "proj-a", name: "Proj A" },
-          { key: "proj-b", name: "Proj B" },
+          { key: "org/proj-a", name: "Proj A" },
+          { key: "org/proj-b", name: "Proj B" },
         ]), { status: 200 });
       }
-      if (u.includes("/api/v1/projects/proj-a/orchestrator-status") || u.includes("/proj-a/orchestrator/status")) {
+      if (u.includes("/api/v1/projects/org/proj-a/orchestrator-status") || u.includes("/proj-a/orchestrator/status")) {
         if (statusMode === "partial_transient") {
           return new Response("Unavailable", { status: 503 });
         }
         return new Response(JSON.stringify({
-          project: "proj-a",
+          project: "org/proj-a",
           issues: [{ issue_id: "mo-stale-1", title: "Stale task before 403", status: "in_progress" }],
           workers: [],
         }), { status: 200 });
       }
-      if (u.includes("/api/v1/projects/proj-b/orchestrator-status") || u.includes("/proj-b/orchestrator/status")) {
+      if (u.includes("/api/v1/projects/org/proj-b/orchestrator-status") || u.includes("/proj-b/orchestrator/status")) {
         return new Response(JSON.stringify({
-          project: "proj-b",
+          project: "org/proj-b",
           issues: [{ issue_id: "mo-fresh-b", title: "Fresh proj-b task", status: "in_progress" }],
           workers: [],
         }), { status: 200 });
@@ -645,7 +662,7 @@ test("mo-0zt8p0 #1: authedFetch retries idempotent GET/HEAD on dead DNS network 
         if (getAttempts <= 4) {
           return new Response("Bad Gateway", { status: 502 });
         }
-        return new Response(JSON.stringify([{ key: "proj-a", name: "Proj A" }]), { status: 200 });
+        return new Response(JSON.stringify([{ key: "org/proj-a", name: "Proj A" }]), { status: 200 });
       }
       if (u.includes("/api/v1/events/stream")) {
         getAttempts += 1;
@@ -663,7 +680,7 @@ test("mo-0zt8p0 #1: authedFetch retries idempotent GET/HEAD on dead DNS network 
   // 502 on first 2 GET attempts retries and succeeds on 3rd.
   const projs = await client.listProjects();
   assert.equal(getAttempts, 5);
-  assert.deepEqual(projs.map((p) => p.key), ["proj-a"]);
+  assert.deepEqual(projs.map((p) => p.key), ["org/proj-a"]);
 
   // SSE stream (Accept: text/event-stream) must NOT use authedFetch GET retry loop.
   const sseErrors = [];
@@ -781,14 +798,14 @@ test("mo-0zt8p0 #4: loadInbox evicts per-project 404 without onEarlyError while 
       const u = String(url);
       if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
         return new Response(JSON.stringify([
-          { key: "proj-ok", name: "OK" },
-          { key: "proj-gone", name: "Gone" },
-          { key: "proj-500", name: "Flaky" },
+          { key: "org/proj-ok", name: "OK" },
+          { key: "org/proj-gone", name: "Gone" },
+          { key: "org/proj-500", name: "Flaky" },
         ]), { status: 200 });
       }
       if (u.includes("proj-ok")) {
         return new Response(JSON.stringify({
-          project: "proj-ok",
+          project: "org/proj-ok",
           issues: [{ issue_id: "mo-live", title: "Live task", status: "in_progress" }],
           workers: [],
         }), { status: 200 });
@@ -842,7 +859,7 @@ test("mo-0zt8p0 #4: loadInbox evicts per-project 404 without onEarlyError while 
     fetchImpl: async (url) => {
       const u = String(url);
       if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
-        return new Response(JSON.stringify([{ key: "proj-a", name: "A" }]), { status: 200 });
+        return new Response(JSON.stringify([{ key: "org/proj-a", name: "A" }]), { status: 200 });
       }
       return new Response("Forbidden", { status: 403 });
     },
@@ -910,8 +927,8 @@ test("mo-0zt8p0 R1 #1: stalled sibling or retry after 503 fires onEarlyError imm
       const u = String(url);
       if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
         return new Response(JSON.stringify([
-          { key: "proj-503", name: "503" },
-          { key: "proj-stall", name: "Stall" },
+          { key: "org/proj-503", name: "503" },
+          { key: "org/proj-stall", name: "Stall" },
         ]), { status: 200 });
       }
       if (u.includes("proj-503")) {
@@ -985,7 +1002,7 @@ test("mo-0zt8p0 R2: an invalid project list after all 404s never confirms remova
       fetchImpl: async (url) => {
         if (url.endsWith("/projects")) {
           if (++lists === 3) return new Response(body, { status: body === null ? 204 : 200 });
-          return Response.json([{ key: "A" }]);
+          return Response.json([{ key: "org/A" }]);
         }
         if (phase === "missing") return new Response(null, { status: 404 });
         return Response.json({ issues: [{ issue_id: phase, title: phase, status: "in_progress" }] });
@@ -1017,23 +1034,23 @@ test("mo-0zt8p0 R1 #3: all-project 404 reconciles project list instead of cachin
           return new Response("Service Unavailable", { status: 503 });
         }
         if (statusMode === "renamed" && projectCalls >= 6) {
-          return new Response(JSON.stringify([{ key: "proj-new", name: "New" }]), { status: 200 });
+          return new Response(JSON.stringify([{ key: "org/proj-new", name: "New" }]), { status: 200 });
         }
         if (statusMode === "empty") {
           return new Response(JSON.stringify([]), { status: 200 });
         }
-        return new Response(JSON.stringify([{ key: "proj-a", name: "A" }]), { status: 200 });
+        return new Response(JSON.stringify([{ key: "org/proj-a", name: "A" }]), { status: 200 });
       }
       if (u.includes("proj-new")) {
         return new Response(JSON.stringify({
-          project: "proj-new",
+          project: "org/proj-new",
           issues: [{ issue_id: "mo-new", title: "Renamed task", status: "in_progress" }],
           workers: [],
         }), { status: 200 });
       }
       if (statusMode === "ok") {
         return new Response(JSON.stringify({
-          project: "proj-a",
+          project: "org/proj-a",
           issues: [{ issue_id: "mo-a", title: "Live task", status: "in_progress" }],
           workers: [],
         }), { status: 200 });
@@ -1078,7 +1095,7 @@ test("mo-0zt8p0 R1 #3: all-project 404 reconciles project list instead of cachin
       if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
         refreshErrCalls += 1;
         if (refreshErrCalls === 1) {
-          return new Response(JSON.stringify([{ key: "proj-a", name: "A" }]), { status: 200 });
+          return new Response(JSON.stringify([{ key: "org/proj-a", name: "A" }]), { status: 200 });
         }
         return new Response("Service Unavailable", { status: 503 });
       }
@@ -1101,13 +1118,13 @@ test("mo-0zt8p0 R1 #3: all-project 404 reconciles project list instead of cachin
       if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
         renameProjectCalls += 1;
         if (renameProjectCalls === 1) {
-          return new Response(JSON.stringify([{ key: "proj-old", name: "Old" }]), { status: 200 });
+          return new Response(JSON.stringify([{ key: "org/proj-old", name: "Old" }]), { status: 200 });
         }
-        return new Response(JSON.stringify([{ key: "proj-new", name: "New" }]), { status: 200 });
+        return new Response(JSON.stringify([{ key: "org/proj-new", name: "New" }]), { status: 200 });
       }
       if (u.includes("proj-new")) {
         return new Response(JSON.stringify({
-          project: "proj-new",
+          project: "org/proj-new",
           issues: [{ issue_id: "mo-new", title: "Renamed task", status: "in_progress" }],
           workers: [],
         }), { status: 200 });
@@ -1118,4 +1135,415 @@ test("mo-0zt8p0 R1 #3: all-project 404 reconciles project list instead of cachin
   const renamed = await renameClient.loadPinnedFeedData({ scope: "inbox" });
   assert.deepEqual(renamed.allItems.map((i) => i.id), ["mo-new"]);
   assert.equal(renameProjectCalls, 2);
+});
+
+test("mo-okc1oe: invalid host keys never initiate token exchange or a project request", async () => {
+  const requests = [];
+  const client = createMomentoApiClient({
+    origin: "https://momento.example.test",
+    fetchImpl: async (url) => { requests.push(url); return Response.json([]); },
+  });
+  for (const key of [
+    "No-project", "No project", "phoenix-court-group", "Inbox", " ", "owner/", "/repo",
+    "owner//repo", "owner/repo/sub", "owner/..", "./repo", "owner/a b", "owner/a%2Fb",
+    "owner/repo?x", "owner/repo#x", "owner/a\\b", "owner/ repo", null, 42,
+  ]) {
+    assert.equal(resolveProjectKey({ projectKey: key }), null);
+    assert.equal(await client.getOrchestratorStatus(key), null);
+    assert.deepEqual(await client.listProjectLinks(key), []);
+    for (const scope of ["thread", "project"]) {
+      const feed = await client.loadPinnedFeedData({ scope, projectKey: key, projectName: key });
+      assert.equal(feed.project, null);
+      assert.deepEqual(feed.scopedItems, []);
+    }
+  }
+  for (const path of ["No-project/icon", "phoenix-court-group/icon", "owner/repo/extra/icon"]) {
+    assert.equal(await client.fetchProjectIconDataUri(`/api/v1/projects/${path}`), null);
+  }
+  assert.equal(await client.fetchAttachmentBlob("/api/v1/projects/org/a%20b/attachments/x", { kind: "image" }), null);
+  assert.deepEqual(requests, []);
+});
+
+test("mo-okc1oe: the latest directory, including an empty list, bounds Inbox and scoped status reads", async () => {
+  const project = "ThomasMcFarlane/t3-custom-frontend";
+  const projects = [{ slug: project }, { key: "No-project" }, { key: "No project" }, { key: "phoenix-court-group" }];
+  const paths = [];
+  const client = createMomentoApiClient({
+    origin: "https://momento.example.test",
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      const path = new URL(url).pathname;
+      paths.push(path);
+      if (path === "/api/v1/projects") return Response.json({ items: projects });
+      if (path.endsWith("/orchestrator-status")) return Response.json({ issues: [{ issue_id: "mo-live", status: "in_progress" }] });
+      return Response.json([]);
+    },
+  });
+  const inbox = await client.loadPinnedFeedData({ scope: "inbox" });
+  assert.deepEqual(inbox.allItems.map((item) => item.id), ["mo-live"]);
+  assert.deepEqual(paths, ["/api/v1/projects", `/api/v1/projects/${project}/orchestrator-status`]);
+  const thread = await client.loadPinnedFeedData({ scope: "thread", workspacePath: `/repositories/${project.toLowerCase()}` });
+  assert.equal(thread.project, project);
+  assert.equal(paths.at(-1), `/api/v1/projects/${encodeURIComponent(project)}/links`);
+  paths.length = 0;
+  for (const projectKey of ["unknown/repo", "phoenix-court-group", "No-project"]) {
+    assert.equal(await client.getOrchestratorStatus(projectKey), null);
+    assert.equal((await client.loadPinnedFeedData({ projectKey })).project, null);
+  }
+  assert.deepEqual(paths, []);
+  projects.length = 0;
+  await client.listProjects();
+  assert.equal(resolveProjectKey({ projectKey: project }, []), null);
+  assert.equal(await client.getOrchestratorStatus(project), null);
+  assert.equal((await client.loadPinnedFeedData({ projectKey: project })).project, null);
+  assert.deepEqual(paths, ["/api/v1/projects"]);
+});
+
+test("mo-okc1oe: concurrent panes share status until the last subscriber leaves", async () => {
+  const calls = [];
+  const client = createMomentoApiClient({
+    origin: "https://momento.example.test",
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async (url, { signal }) => new Promise((resolve) => calls.push({ url, signal, resolve })),
+  });
+  const a = new AbortController();
+  const b = new AbortController();
+  const first = client.getOrchestratorStatus("owner/repo", undefined, a.signal);
+  const second = client.getOrchestratorStatus("owner/repo", undefined, b.signal);
+  await new Promise(setImmediate);
+  assert.equal(calls.length, 1);
+  assert.equal(new URL(calls[0].url).pathname, "/api/v1/projects/owner/repo/orchestrator-status");
+  a.abort();
+  await assert.rejects(first, { name: "AbortError" });
+  assert.equal(calls[0].signal.aborted, false);
+  calls[0].resolve(Response.json({ project: "owner/repo" }));
+  assert.equal((await second).project, "owner/repo");
+  const next = client.getOrchestratorStatus("owner/repo", undefined, b.signal);
+  await new Promise(setImmediate);
+  b.abort();
+  await assert.rejects(next, { name: "AbortError" });
+  assert.equal(calls[1].signal.aborted, true);
+});
+
+test("mo-okc1oe: status-only CORS failure stays local and a real 403 still propagates", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const errors = [];
+  let mode = "cors";
+  const client = createMomentoApiClient({
+    origin: "https://momento.example.test",
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      if (url.endsWith("/projects")) return Response.json([{ key: "org/a" }, { key: "org/b" }]);
+      if (url.endsWith("/org/a/orchestrator-status")) {
+        if (mode === "cors") throw new TypeError("Failed to fetch");
+        if (mode === "abort") throw new DOMException("Superseded", "AbortError");
+        return new Response(null, { status: mode });
+      }
+      if (url.endsWith("/org/b/orchestrator-status")) return Response.json({ issues: [{ issue_id: "mo-b" }] });
+      if (url.includes("/issues?")) return Response.json([{ id: "mo-a", status: "in_progress" }]);
+      return Response.json([]);
+    },
+  });
+  const read = (scope) => client.loadPinnedFeedData({ scope, projectKey: "org/a", onEarlyError: (err) => errors.push(err) });
+  for (const scope of ["inbox", "project"]) {
+    const pending = read(scope);
+    await new Promise(setImmediate);
+    t.mock.timers.tick(GET_RETRY_BASE_MS);
+    await new Promise(setImmediate);
+    t.mock.timers.tick(2 * GET_RETRY_BASE_MS);
+    const feed = await pending;
+    assert.deepEqual(feed.allItems.map((i) => i.id), [scope === "inbox" ? "mo-b" : "mo-a"]);
+  }
+  mode = "abort";
+  assert.equal((await read("inbox")).unavailable, 1);
+  mode = 404;
+  assert.equal((await read("project")).allItems[0].id, "mo-a");
+  assert.deepEqual(errors, []);
+  mode = 403;
+  await assert.rejects(read("project"), { status: 403 });
+  await assert.rejects(read("inbox"), { status: 403 });
+  assert.equal(errors.at(-1).status, 403);
+});
+
+test("mo-b2j0lj: only well-formed question pages can complete an inbox read", async () => {
+  let page;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      if (new URL(url).searchParams.has("cursor")) return new Response("{");
+      return Response.json(page);
+    },
+  });
+  for (page of [
+    null, {}, { questions: [] }, { items: {} }, { error: "unavailable", items: [] }, { items: [null] },
+    [{ id: " " }], { items: [{ id: "one" }], next_cursor: "next" },
+    { items: [], next_cursor: 42 }, { items: [], nextCursor: {} }, { items: [], next_cursor: " " },
+    { items: [], has_more: "true" }, { items: [], hasMore: 0 }, { items: [], has_more: null },
+    { items: [], total: "2" }, { items: [], total: -1 }, { items: [], total: 0.5 },
+    ...[{}, null, 1, false, " ", "not-a-status"].map((status) => [{ id: "one", status }]),
+    ...[{}, null, 1, false, " "].map((title) => [{ id: "one", title }]),
+    ...[{ project: {} }, { thread_key: [] }, { created_at: 123 }, { prompts: {} },
+      { prompts: [{ id: "p", prompt: {} }] }, { prompts: [{ id: "p", options: [null] }] },
+      { approval: { controls: [null] } }].map((fields) => [{ id: "one", ...fields }]),
+  ]) {
+    await assert.rejects(client.listQuestions(), /Invalid Momento questions page/);
+  }
+  for (page of [[], { items: [] }, { items: [], nextCursor: null, hasMore: false, total: 0 }]) {
+    const questions = await client.listQuestions();
+    assert.deepEqual(questions, []);
+    assert.equal(questions.__fetchMeta.complete, true);
+  }
+});
+
+test("mo-b2j0lj: question pages accept epoch milliseconds and ISO approval deadlines", async () => {
+  const deadline = Date.now() + 60000;
+  let items;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async () => Response.json({ items }),
+  });
+  for (const value of [deadline, new Date(deadline).toISOString(), 0]) {
+    items = [
+      { id: "one", expiresAt: value },
+      { id: "two", approval: { action: "access_grant", expires_at: value } },
+    ];
+    assert.deepEqual(await client.listQuestions(), items);
+  }
+});
+
+test("mo-b2j0lj: malformed controls prevent both publication and approval decisions", async () => {
+  let items;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async () => Response.json({ items }),
+  });
+  const valid = {
+    id: "one",
+    status: "open",
+    approval: {
+      controls: [
+        { type: "memory_slider", requested_bytes: 4 * 1024 ** 3, min_bytes: 0, max_bytes: 4 * 1024 ** 3 },
+        { type: "cpu_slider", requested_milli: 4000, min_milli: 4000, max_milli: 4000 },
+        { type: "duration_select", requested_minutes: 20, presets: [{ minutes: 20 }, 1800],
+          min_minutes: 20, max_secs: 1800 },
+      ],
+    },
+  };
+  const second = { id: "two", status: "open", prompts: [{ id: "p", prompt: "Continue?" }] };
+  items = [valid, second];
+  assert.deepEqual((await client.listQuestions()).map(({ id }) => id), ["one", "two"]);
+  assert.ok(isQuestionDetail(valid, valid.id));
+  assert.deepEqual(buildApprovalAnswerBody(valid).approval_decision.granted, {
+    memory_bytes: 4 * 1024 ** 3, cpu_millis: 4000, duration_seconds: 1200,
+  });
+  const legacy = { ...valid, approval: { controls: [
+    { type: "cpu_slider", requested_milli: 1000, min_millis: 0, max_millis: 2000 },
+    { type: "duration_select", default_minutes: 1, min_secs: 60, max_minutes: 1 },
+  ] } };
+  assert.ok(isQuestionDetail(legacy, legacy.id));
+  assert.deepEqual(buildApprovalAnswerBody(legacy).approval_decision.granted, {
+    cpu_millis: 1000, duration_seconds: 60,
+  });
+
+  for (const control of [
+    { type: "invalid_control" },
+    { type: "memory_slider ", requested_bytes: {} },
+    { type: " cpu_slider", requested_milli: 1000 },
+    { type: "duration_select\t", requested_secs: 60 },
+    { type: "memory_slider", requested_bytes: 90, min_bytes: 120, max_bytes: 60 },
+    { type: "cpu_slider", requested_milli: 90, min_milli: 120, max_milli: 60 },
+    { type: "cpu_slider", requested_milli: 90, min_millis: 120, max_milli: 60 },
+    { type: "cpu_slider", requested_milli: 90, min_milli: 60, min_millis: 120 },
+    { type: "cpu_slider", requested_milli: 90, requested_millis: 91 },
+    { type: "memory_slider", requested_bytes: 90, min_bytes: 100, max_bytes: 120 },
+    { type: "cpu_slider", requested_milli: 90, min_milli: 10, max_milli: 80 },
+    { type: "duration_select", requested_secs: 90, min_secs: 120, max_secs: 60 },
+    { type: "duration_select", requested_secs: 90, min_minutes: 2, max_secs: 60 },
+    { type: "duration_select", requested_secs: 90, min_secs: 120, max_minutes: 1 },
+    { type: "duration_select", requested_minutes: 2, min_minutes: 3, max_minutes: 1 },
+    { type: "duration_select", requested_secs: 90, options_secs: [90], min_secs: 120 },
+    { type: "memory_slider", requested_bytes: {} },
+    { type: "memory_slider", requested_bytes: null },
+    { type: "memory_slider", requested_bytes: -1 },
+    { type: "cpu_slider", requested_milli: 1.5 },
+    { type: "cpu_slider" },
+    { type: "cpu_slider", requested_milli: [] },
+    { type: "duration_select", requested_minutes: {} },
+    { type: "duration_select", requested_minutes: null },
+    { type: "duration_select", requested_minutes: Number.MAX_SAFE_INTEGER },
+    { type: "duration_select", default_minutes: [] },
+    { type: "duration_select", duration_minutes: "15" },
+    { type: "duration_select", min_minutes: {} },
+    { type: "duration_select", max_minutes: [] },
+    { type: "duration_select", presets: [{}] },
+    { type: "duration_select", options: [{ minutes: "15" }] },
+  ]) {
+    const invalid = { ...valid, approval: { controls: [control] } };
+    items = [invalid];
+    await assert.rejects(client.listQuestions(), /Invalid Momento questions page/);
+    assert.equal(isQuestionDetail(invalid, invalid.id), false);
+    assert.equal(resolveDurationControlSpec(control), null);
+    for (const decision of ["approved", "denied"]) {
+      assert.throws(() => buildApprovalAnswerBody(invalid, { decision }), /Invalid Momento approval controls/);
+    }
+  }
+});
+
+test("mo-b2j0lj R6: reject incomplete HTTP 200 pages, envelopes and individual questions", async () => {
+  const question = { id: "one", approval: { title: "Lease" } };
+  let payload;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async () => Response.json(payload),
+  });
+  for (const failure of [
+    { partial: true }, { truncated: true }, { errors: [{ message: "incomplete" }] },
+    { error: "" }, { error: null }, { error: false },
+  ]) {
+    const row = { ...question, ...failure };
+    for (payload of [{ ...failure, items: [] }, { items: [row] }, [row]]) {
+      await assert.rejects(client.listQuestions(), /Invalid Momento questions page/);
+    }
+    for (payload of [{ ...failure, question }, { question: row }, row]) {
+      await assert.rejects(client.getQuestion(question.id), /Invalid Momento question detail/);
+    }
+    assert.equal(isQuestionDetail(row, question.id), false);
+    assert.throws(() => buildApprovalAnswerBody(row), /Invalid Momento question detail/);
+  }
+  const complete = { partial: false, truncated: false, errors: [] };
+  payload = { ...complete, items: [] };
+  assert.deepEqual(await client.listQuestions(), []);
+  payload = { ...complete, question };
+  assert.deepEqual(await client.getQuestion(question.id), payload);
+});
+
+test("mo-b2j0lj R5: question detail rejects partial responses and error envelopes", async () => {
+  const question = { id: "one", approval: { title: "Lease" } };
+  let response;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async () => response,
+  });
+  for (const data of [{ question }, question]) {
+    for (const status of [201, 206]) {
+      response = Response.json(data, { status });
+      await assert.rejects(client.getQuestion("one"), { status });
+    }
+    response = Response.json({ ...data, error: { message: "partial read" } });
+    await assert.rejects(client.getQuestion("one"), /Invalid Momento question detail/);
+    response = Response.json(data);
+    assert.deepEqual(await client.getQuestion("one"), data);
+  }
+});
+
+test("mo-b2j0lj: question reads require HTTP 200 and a consistent total across distinct ids", async () => {
+  const one = { id: "one", title: "First", project: null, status: "open" };
+  const two = { id: "two", title: "Second", status: "answered" };
+  const first = { items: [one], next_cursor: "next", total: 2 };
+  let pages;
+  let status = 200;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async () => Response.json(pages.shift(), { status: pages.length ? 200 : status }),
+  });
+  for (pages of [
+    [first, { items: [] }],
+    [first, { items: [one] }],
+    [first, { items: [two], total: 3 }],
+    [first, { items: [two], total: 1 }],
+    [{ items: [one], total: 0 }],
+    [{ items: [one], total: 2, has_more: false }],
+    [{ ...first, total: 1 }, { items: [] }],
+    [{ ...first, has_more: false }, { items: [two] }],
+  ]) {
+    await assert.rejects(client.listQuestions(), /Invalid Momento questions/);
+  }
+  for (status of [201, 206]) {
+    for (pages of [[{ items: [] }], [first, { items: [two] }]]) {
+      await assert.rejects(client.listQuestions(), { status });
+    }
+  }
+  status = 200;
+  pages = [first, { items: [one, two] }];
+  assert.deepEqual(await client.listQuestions(), [one, two]);
+  const terminal = ["answered", "cancelled_by_agent", "dismissed_by_user", "expired"]
+    .map((status) => ({ id: status, status }));
+  pages = [{ items: terminal }];
+  assert.deepEqual(await client.listQuestions(), terminal);
+});
+
+test("mo-b2j0lj: a busy stream cannot amplify question GET retries or erase mobile snapshots", async (t) => {
+  const { setImmediate: flush } = await import("node:timers/promises");
+  const { filterQuestionsByScope, isTransientMomentoSyncError } = await import("../src/momento-api-client.mjs");
+  const { createInbox } = await import("../mobile/overlay/apps/mobile/src/features/infinity/inbox.ts");
+  const { syncDelay } = await import("../mobile/overlay/apps/mobile/src/features/infinity/attention.ts");
+  t.mock.method(Math, "random", () => 0);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 100000 });
+  const rows = [{ id: "one", project: "org/a" }, { id: "two", project: "org/b" }];
+  for (const status of [429, 503]) {
+    const calls = [];
+    let stream;
+    let fail = false;
+    const client = createMomentoApiClient({
+      origin: "https://momento.example",
+      tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+      fetchImpl: async (url, { signal }) => {
+        if (url.includes("/events/stream")) {
+          return new Response(new ReadableStream({
+            start(controller) {
+              stream = controller;
+              signal.addEventListener("abort", () => controller.close(), { once: true });
+            },
+          }));
+        }
+        if (!fail) return Response.json({ items: rows });
+        calls.push(Date.now() - start);
+        return Response.json({ error: "outage" }, { status });
+      },
+    });
+    const inbox = createInbox(client, filterQuestionsByScope, (error, attempt) =>
+      syncDelay(error, isTransientMomentoSyncError(error), attempt));
+    const stop = inbox.start();
+    const start = Date.now();
+    try {
+      await flush();
+      assert.deepEqual(inbox.getSnapshot().questions, rows);
+      fail = true;
+      async function advance(duration) {
+        for (let ms = 0; ms < duration; ms += 50) {
+          if (ms % 200 === 0) {
+            stream.enqueue(new TextEncoder().encode('event: task.updated\ndata: {"id":"task"}\n\n'));
+            await flush();
+          }
+          t.mock.timers.tick(50);
+          await flush();
+        }
+      }
+      await advance(3000);
+      // A 503 also takes the shared client's two transport retries.
+      assert.deepEqual(calls, status === 503
+        ? [150, 300, 600, 850, 1000, 1300, 1800, 1950, 2250]
+        : [150, 400, 900, 1900]);
+      assert.deepEqual(inbox.getSnapshot(), { questions: rows });
+      // After the last silent retry, only the fallback poll may start a read.
+      await advance(9000);
+      assert.match(inbox.getSnapshot().paused, new RegExp(String(status)));
+      await advance(20000);
+      assert.deepEqual(calls.filter((ms) => ms >= 12000), status === 503
+        ? [15000, 15150, 15450, 30000, 30150, 30450]
+        : [15000, 30000]);
+      assert.deepEqual(inbox.getSnapshot().questions, rows);
+      fail = false;
+      await advance(13000);
+      assert.deepEqual(inbox.getSnapshot(), { questions: rows });
+    } finally {
+      stop();
+    }
+  }
 });

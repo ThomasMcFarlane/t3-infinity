@@ -65,9 +65,12 @@ for await (const chunk of document) {
   size += chunk.length;
 }
 const status = document.statusCode;
-const type = document.headers["content-type"];
+const type = document.headers["content-type"] ?? "";
 const assetProof = proof(assetChallenge, instance, "/", status, type, digest.digest("hex"));
-if (status !== 200 || document.headers[challengeHeader] !== instance || !size ||
+// During a remote cold start the relay can sign responses before it has assets.
+// Readiness still requires a complete bundle.
+const waiting = livenessOnly && process.env.BUNDLE_STORE_URL && status === 503 && size === 0;
+if ((!waiting && (status !== 200 || !size)) || document.headers[challengeHeader] !== instance ||
     !verify(null, assetProof, key, Buffer.from(document.headers[proofHeader], "base64url"))) {
   throw new Error("Desktop document verification failed");
 }
