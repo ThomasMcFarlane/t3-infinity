@@ -52,7 +52,7 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
   const [lastFeed, setFeed] = useState<{ scope: string; data: Feed }>();
   const feed = lastFeed?.scope === scope ? lastFeed.data : undefined;
   useEffect(() => {
-    if (!focused || shared || !active) return;
+    if (!focused) return;
     const context: Context = threadId
       ? {
           scope: "thread",
