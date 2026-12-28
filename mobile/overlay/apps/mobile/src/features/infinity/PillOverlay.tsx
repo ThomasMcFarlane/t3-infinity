@@ -17,6 +17,7 @@ export type Anchor = {
   windowWidth: number;
   windowHeight: number;
   bottom: number;
+  barHeight: number;
   left: number;
   width: number;
 };
@@ -25,12 +26,14 @@ export function PillOverlay({
   anchor,
   children,
   bar,
+  tooltip,
   back,
   close,
 }: {
   anchor: Anchor;
   children: ReactNode;
   bar: ReactNode;
+  tooltip?: ReactNode;
   back: () => void;
   close: () => void;
 }) {
@@ -58,9 +61,9 @@ export function PillOverlay({
       exiting={FadeOut}
     >
       <Pressable
-        className="absolute inset-0 bg-black/40"
+        className={children ? "absolute inset-0 bg-black/40" : "absolute inset-0"}
         accessibilityRole="button"
-        accessibilityLabel="Close alerts"
+        accessibilityLabel={tooltip ? "Dismiss pause reason" : "Close alerts"}
         onPress={close}
       />
       <Animated.View
@@ -73,14 +76,25 @@ export function PillOverlay({
           maxHeight: Math.min(height * 0.8, height - insets.top - bottom),
         }}
       >
-        <Animated.View
-          entering={ZoomIn}
-          exiting={ZoomOut}
-          className="min-h-0 min-w-0 shrink gap-2 overflow-hidden rounded-3xl border border-input-border bg-grouped-card px-3 py-3"
-          style={{ transformOrigin: "bottom center" }}
-        >
-          {children}
-        </Animated.View>
+        {children && (
+          <Animated.View
+            entering={ZoomIn}
+            exiting={ZoomOut}
+            className="min-h-0 min-w-0 shrink gap-2 overflow-hidden rounded-3xl border border-input-border bg-grouped-card px-3 py-3"
+            style={{ transformOrigin: "bottom center" }}
+          >
+            {children}
+          </Animated.View>
+        )}
+        {tooltip && children && (
+          <Pressable
+            className="absolute inset-0"
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss pause reason"
+            onPress={close}
+          />
+        )}
+        {tooltip}
         {bar}
       </Animated.View>
     </Animated.View>

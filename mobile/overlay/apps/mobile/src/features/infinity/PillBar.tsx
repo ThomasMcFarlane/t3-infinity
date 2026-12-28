@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, View } from "react-native";
 import { Circle, Path, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -70,6 +70,36 @@ function Timer({ start }: { start: string }) {
   return <Text className="text-xs text-foreground-muted">{elapsed(start, now)}</Text>;
 }
 
+type ActivityProps = {
+  running?: boolean;
+  provider?: string;
+  activity?: string | null;
+  startedAt?: string | null;
+};
+
+function ActivityLabel({ compact, running, provider, activity, startedAt }: ActivityProps & { compact: boolean }) {
+  const dark = useControlTheme().colorScheme === "dark";
+  if (running && compact) {
+    return <Text numberOfLines={1} className="min-w-0 shrink text-sm">Working…</Text>;
+  }
+  return (
+    <>
+      <View className="size-6 items-center justify-center rounded-full border border-emerald-500">
+        <ProviderIcon provider={provider} size={14} />
+      </View>
+      {running && (
+        <>
+          <ActivityIndicator size="small" color={dark ? "#39c678" : "#168042"} />
+          <Text numberOfLines={1} className="min-w-0 shrink text-sm">
+            {activity || "Working"}
+          </Text>
+          {startedAt && <Timer start={startedAt} />}
+        </>
+      )}
+    </>
+  );
+}
+
 export function PillBar({
   counts,
   current,
@@ -81,21 +111,23 @@ export function PillBar({
   expanded,
   toggle,
   onPause,
-}: {
+  voiceDock,
+  pauseVisible,
+}: ActivityProps & {
   counts: Record<Tab, number>;
   current?: Tab;
   select: (tab: Tab) => void;
-  running?: boolean;
-  provider?: string;
-  activity?: string | null;
-  startedAt?: string | null;
   expanded: boolean;
-  toggle: () => void;
+  toggle?: () => void;
+  voiceDock?: ReactNode;
+  pauseVisible: boolean;
   onPause?: () => void;
 }) {
   const { colors, colorScheme } = useControlTheme();
   const dark = colorScheme === "dark";
   const highlight = colors["--color-thread-selected"];
+  const compact = Boolean(voiceDock);
+  const button = compact ? "min-h-11 min-w-8" : "min-h-11 min-w-11";
   const yellow = dark ? "#facc15" : "#855600";
   return (
     <View className="max-w-full min-w-0 shrink-0 self-center flex-row items-center justify-center overflow-hidden rounded-full border border-input-border bg-grouped-card px-1">
@@ -105,21 +137,18 @@ export function PillBar({
           accessibilityLabel={running ? activity || "Running" : "Fleet"}
           accessibilityState={{ selected: current === "own" }}
           onPress={() => select("own")}
-          className="min-h-11 min-w-0 shrink flex-row items-center gap-1.5 rounded-full px-2"
+          className={compact
+            ? "min-h-11 min-w-0 shrink flex-row items-center rounded-full px-1"
+            : "min-h-11 min-w-0 shrink flex-row items-center gap-1.5 rounded-full px-2"}
           style={{ backgroundColor: current === "own" ? highlight : undefined }}
         >
-          <View className="size-6 items-center justify-center rounded-full border border-emerald-500">
-            <ProviderIcon provider={provider} size={14} />
-          </View>
-          {running && (
-            <>
-              <ActivityIndicator size="small" color={dark ? "#39c678" : "#168042"} />
-              <Text numberOfLines={1} className="min-w-0 shrink text-sm">
-                {activity || "Working"}
-              </Text>
-              {startedAt && <Timer start={startedAt} />}
-            </>
-          )}
+          <ActivityLabel
+            compact={compact}
+            running={running}
+            provider={provider}
+            activity={activity}
+            startedAt={startedAt}
+          />
         </Pressable>
       )}
       {segments.map(
@@ -131,7 +160,7 @@ export function PillBar({
               accessibilityLabel={counts[tab] + " " + titles[tab]}
               accessibilityState={{ selected: current === tab }}
               onPress={() => select(tab)}
-              className="min-h-11 min-w-11 flex-row items-center justify-center gap-1 rounded-full px-1"
+              className={`${button} flex-row items-center justify-center rounded-full ${compact ? "gap-0.5 px-0.5" : "gap-1 px-1"}`}
               style={{ backgroundColor: current === tab ? highlight : undefined }}
             >
               <SymbolIcon tab={tab} />
@@ -143,8 +172,9 @@ export function PillBar({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Momento sync paused. Show reason and retry"
+          accessibilityState={{ expanded: pauseVisible }}
           onPress={onPause}
-          className="min-h-11 min-w-11 items-center justify-center"
+          className={`${button} items-center justify-center`}
         >
           <Svg width={20} height={20} viewBox="0 0 24 24" stroke={yellow}>
             <Circle cx={12} cy={12} r={11} fill={yellow} fillOpacity={0.14} strokeWidth={1.5} />
@@ -152,23 +182,26 @@ export function PillBar({
           </Svg>
         </Pressable>
       )}
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={expanded ? "Collapse alerts" : "Expand alerts"}
-        accessibilityState={{ expanded }}
-        onPress={toggle}
-        className="min-h-11 min-w-11 items-center justify-center"
-      >
-        <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
-          <Path
-            d={expanded ? "M5 9l7 7 7-7" : "M5 15l7-7 7 7"}
-            stroke={colors["--color-foreground-muted"]}
-            strokeWidth={2}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </Svg>
-      </Pressable>
+      {voiceDock}
+      {toggle && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={expanded ? "Collapse alerts" : "Expand alerts"}
+          accessibilityState={{ expanded }}
+          onPress={toggle}
+          className={`${button} items-center justify-center`}
+        >
+          <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
+            <Path
+              d={expanded ? "M5 9l7 7 7-7" : "M5 15l7-7 7 7"}
+              stroke={colors["--color-foreground-muted"]}
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </Svg>
+        </Pressable>
+      )}
     </View>
   );
 }

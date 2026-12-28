@@ -13,6 +13,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { PillOverlay, type Anchor } from "./PillOverlay";
 import { Asked, QuestionText, ThreadLink } from "./QuestionText";
 import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
+import { useInlineVoiceDock } from "../voice-input/GlobalVoiceInputControl";
 import { useMomento } from "./useMomento";
 import {
   resolveProjectKey,
@@ -117,6 +118,8 @@ function FilterBar({
 
 export function InfinityPill(props: Props) {
   const { questions, feed, paused, retrying, focused, refresh, resolve } = useMomento(props);
+  const voiceDock = useInlineVoiceDock(focused);
+  const [showReason, setShowReason] = useState(false);
   const [drawer, setDrawer] = useState<Drawer>(null);
   const [filters, setFilters] = useState<Filters>({});
   const root = useRef<ViewInstance>(null);
@@ -176,14 +179,13 @@ export function InfinityPill(props: Props) {
     });
   const counts = { own: 0, waiting: 0, input: 0, approval: 0 };
   for (const row of rows) counts[row.tab]++;
-  const current =
-    !focused || anchor?.windowWidth !== width || anchor.windowHeight !== height
-      ? null
-      : paused && !rows.length && drawer?.all && !drawer.selected
-        ? drawer
-        : reconcile(drawer, rows);
+  const anchored = focused && anchor?.windowWidth === width && anchor.windowHeight === height;
+  const current = anchored ? reconcile(drawer, rows) : null;
+  const pauseVisible = Boolean(anchored && paused && showReason);
+  const overlay = Boolean(current || pauseVisible);
   if (current !== drawer) setDrawer(current);
-  if (!rows.length && !paused) return null;
+  if (showReason && !pauseVisible) setShowReason(false);
+  if (!rows.length && !paused && !voiceDock) return null;
   const selected = rows.find((row) => row.id === current?.selected);
   const visible = filterRows(
     current?.all ? rows : rows.filter((row) => row.tab === current?.tab),
@@ -191,6 +193,7 @@ export function InfinityPill(props: Props) {
     seen,
   );
   const close = () => {
+    setShowReason(false);
     Keyboard.dismiss();
     setDrawer(null);
   };
@@ -199,25 +202,27 @@ export function InfinityPill(props: Props) {
     Keyboard.dismiss();
     setDrawer({ tab: current.tab, all: current.all });
   };
-  function show(next: Drawer) {
-    setFilters({});
-    if (!next) return close();
-    if (current) {
-      Keyboard.dismiss();
-      setDrawer(next);
-      return;
-    }
+  function withAnchor(open: () => void) {
+    if (overlay) return open();
     root.current?.measureInWindow((left, top, measuredWidth, measuredHeight) => {
       if (!measuredWidth || !measuredHeight) return;
       setAnchor({
         left,
         width: measuredWidth,
         bottom: top + measuredHeight,
+        barHeight: measuredHeight,
         windowWidth: width,
         windowHeight: height,
       });
-      setDrawer(next);
+      open();
     });
+  }
+  function show(next: Drawer) {
+    setShowReason(false);
+    setFilters({});
+    if (!next) return close();
+    if (current) Keyboard.dismiss();
+    withAnchor(() => setDrawer(next));
   }
   const navigate: Props["onOpenThread"] = (params) => {
     close();
@@ -240,15 +245,18 @@ export function InfinityPill(props: Props) {
           : (task?.thread_key ?? selected?.question?.host_context?.chat_key ?? selected?.question?.thread_key),
         task?.environment_id ?? selected?.question?.environment_id ?? props.environmentId,
       );
+  const hideReason = () => setShowReason(false);
   const bar = (
     <PillBar
       {...props}
       counts={counts}
       expanded={Boolean(current)}
-      toggle={() => show(current ? null : { tab: "input", all: true })}
+      toggle={rows.length ? () => show(current ? null : { tab: "input", all: true }) : undefined}
+      voiceDock={voiceDock}
+      pauseVisible={pauseVisible}
       current={current?.all ? undefined : current?.tab}
       select={(tab) => show(selectTab(current, tab))}
-      onPause={paused ? () => show({ tab: "input", all: true }) : undefined}
+      onPause={paused ? () => withAnchor(() => setShowReason(!pauseVisible)) : undefined}
     />
   );
   return (
@@ -266,118 +274,113 @@ export function InfinityPill(props: Props) {
             }
       }
     >
-      <View
-        ref={root}
-        collapsable={false}
-        pointerEvents={current ? "none" : "box-none"}
-        accessibilityElementsHidden={!!current}
-        importantForAccessibility={current ? "no-hide-descendants" : "auto"}
-        className="min-w-0 shrink-0 px-2"
-        style={{ opacity: current ? 0 : 1 }}
-      >
-        {bar}
+      <View ref={root} collapsable={false} className="min-w-0 shrink-0 px-2">
+        {overlay ? <View style={{ height: anchor?.barHeight }} /> : bar}
       </View>
-      {current && anchor && (
-        <PillOverlay anchor={anchor} bar={bar} close={close} back={back}>
-          <ThreadLink.Provider value={navigate}>
-            <View className="flex-row items-center justify-between gap-2">
-              <Choice
-                label={selected ? "‹ All (" + visible.length + ")" : "Close"}
-                onPress={back}
-              />
-              <Text className="min-w-0 flex-1 text-center font-t3-bold">
-                {current?.all ? "All alerts" : current && titles[current.tab]}
+      {overlay && anchor && (
+        <PillOverlay
+          anchor={anchor}
+          bar={bar}
+          close={pauseVisible ? hideReason : close}
+          back={pauseVisible ? hideReason : back}
+          tooltip={pauseVisible && (
+            <View className="max-w-full shrink-0 flex-row items-center gap-2 self-center rounded-2xl border border-input-border bg-grouped-card p-2 shadow-md">
+              <Text accessibilityLiveRegion="polite" className="min-w-0 shrink text-sm">
+                Momento sync paused · {paused}
               </Text>
-              {!current.all && (
-                <Choice
-                  label="All alerts"
-                  onPress={() => {
-                    setFilters({});
-                    setDrawer({ tab: current?.tab ?? "input", all: true });
-                  }}
-                />
-              )}
+              <Choice label={retrying ? "Retrying…" : "Retry"} disabled={retrying} onPress={refresh} />
             </View>
-            <ScrollView
-              key={selected?.id ?? (current.all ? "all" : current.tab)}
-              keyboardShouldPersistTaps="handled"
-              contentContainerStyle={{ gap: 10, paddingVertical: 8 }}
-              style={{ flexGrow: 0, flexShrink: 1, minWidth: 0 }}
-            >
-              {paused && (
-                <View className="min-w-0 gap-1 rounded-2xl bg-warning p-3">
-                  <Text className="text-sm text-warning-foreground">
-                    Momento sync paused · {paused}
-                  </Text>
+          )}
+        >
+          {current && (
+            <ThreadLink.Provider value={navigate}>
+              <View className="flex-row items-center justify-between gap-2">
+                <Choice
+                  label={selected ? "‹ All (" + visible.length + ")" : "Close"}
+                  onPress={back}
+                />
+                <Text className="min-w-0 flex-1 text-center font-t3-bold">
+                  {current?.all ? "All alerts" : current && titles[current.tab]}
+                </Text>
+                {!current.all && (
                   <Choice
-                    label={retrying ? "Retrying…" : "Retry"}
-                    disabled={retrying}
-                    onPress={refresh}
+                    label="All alerts"
+                    onPress={() => {
+                      setFilters({});
+                      setDrawer({ tab: current?.tab ?? "input", all: true });
+                    }}
                   />
-                </View>
-              )}
-              {!selected && rows.length > 0 && (
-                <FilterBar rows={rows} filters={filters} change={setFilters} />
-              )}
-              {selected ? (
-                <>
-                  <Text className="text-sm text-foreground-muted">
-                    {selected.project} · {selected.severity}
-                  </Text>
-                  {selected.question && <Asked at={selected.question.created_at} exact />}
-                  <QuestionText className="font-t3-bold text-lg">{selected.title}</QuestionText>
-                  {selected.detail}
-                  {task && (
-                    <Text selectable>
-                      {[task.status, task.activityLabel, task.description]
-                        .filter(Boolean)
-                        .join("\n")}
+                )}
+              </View>
+              <ScrollView
+                key={selected?.id ?? (current.all ? "all" : current.tab)}
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ gap: 10, paddingVertical: 8 }}
+                style={{ flexGrow: 0, flexShrink: 1, minWidth: 0 }}
+              >
+                {!selected && rows.length > 0 && (
+                  <FilterBar rows={rows} filters={filters} change={setFilters} />
+                )}
+                {selected ? (
+                  <>
+                    <Text className="text-sm text-foreground-muted">
+                      {selected.project} · {selected.severity}
                     </Text>
-                  )}
-                  {selected.question && (
-                    <QuestionDetail
-                      question={selected.question}
-                      onResolved={() => {
-                        resolve(selected.question!.id);
-                        setDrawer((prev) =>
-                          prev?.selected === selected.id ? { tab: prev.tab, all: prev.all } : prev,
-                        );
-                      }}
-                    />
-                  )}
-                  {ref?.env && (
-                    <Choice
-                      label="Open thread"
-                      onPress={() => {
-                        setDrawer(null);
-                        props.onOpenThread({ environmentId: ref.env!, threadId: ref.bare });
-                      }}
-                    />
-                  )}
-                </>
-              ) : visible.length ? (
-                visible.map((row) => (
-                  <Pressable
-                    key={row.id}
-                    onPress={() => open(row)}
-                    accessibilityRole="button"
-                    className="gap-1 rounded-2xl bg-subtle px-4 py-3 active:opacity-70"
-                  >
-                    <Text className="text-xs text-foreground-muted" numberOfLines={2}>
-                      {row.project} · {titles[row.tab]} · {row.severity} ·{" "}
-                      {seen[row.id] === row.revision ? "Read" : "Unread"}
-                    </Text>
-                    {row.question && <Asked at={row.question.created_at} />}
-                    <Text className="font-t3-medium" numberOfLines={3}>
-                      {row.title}
-                    </Text>
-                  </Pressable>
-                ))
-              ) : rows.length ? (
-                <Text>No alerts match these filters.</Text>
-              ) : null}
-            </ScrollView>
-          </ThreadLink.Provider>
+                    {selected.question && <Asked at={selected.question.created_at} exact />}
+                    <QuestionText className="font-t3-bold text-lg">{selected.title}</QuestionText>
+                    {selected.detail}
+                    {task && (
+                      <Text selectable>
+                        {[task.status, task.activityLabel, task.description]
+                          .filter(Boolean)
+                          .join("\n")}
+                      </Text>
+                    )}
+                    {selected.question && (
+                      <QuestionDetail
+                        question={selected.question}
+                        onResolved={() => {
+                          resolve(selected.question!.id);
+                          setDrawer((prev) =>
+                            prev?.selected === selected.id ? { tab: prev.tab, all: prev.all } : prev,
+                          );
+                        }}
+                      />
+                    )}
+                    {ref?.env && (
+                      <Choice
+                        label="Open thread"
+                        onPress={() => {
+                          setDrawer(null);
+                          props.onOpenThread({ environmentId: ref.env!, threadId: ref.bare });
+                        }}
+                      />
+                    )}
+                  </>
+                ) : visible.length ? (
+                  visible.map((row) => (
+                    <Pressable
+                      key={row.id}
+                      onPress={() => open(row)}
+                      accessibilityRole="button"
+                      className="gap-1 rounded-2xl bg-subtle px-4 py-3 active:opacity-70"
+                    >
+                      <Text className="text-xs text-foreground-muted" numberOfLines={2}>
+                        {row.project} · {titles[row.tab]} · {row.severity} ·{" "}
+                        {seen[row.id] === row.revision ? "Read" : "Unread"}
+                      </Text>
+                      {row.question && <Asked at={row.question.created_at} />}
+                      <Text className="font-t3-medium" numberOfLines={3}>
+                        {row.title}
+                      </Text>
+                    </Pressable>
+                  ))
+                ) : rows.length ? (
+                  <Text>No alerts match these filters.</Text>
+                ) : null}
+              </ScrollView>
+            </ThreadLink.Provider>
+          )}
         </PillOverlay>
       )}
     </View>
