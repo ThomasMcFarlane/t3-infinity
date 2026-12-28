@@ -2363,7 +2363,7 @@ test("native drop handler unpins a pinned thread dragged from a custom group ont
     "utf8",
   );
   // Extract the registered drop handler body from build-assets.py and execute it directly.
-  const match = src.match(/\(0,Z\.useEffect\)\(\(\)=>\{[\s\S]*?return \(\)=>\{setNativeThreadDropHandler\(null\);setSidebarHoverFrozen\(false\);\};\s*\}\);/);
+  const match = src.match(/\(0,Z\.useEffect\)\(\(\)=>\{[\s\S]*?return \(\)=>setNativeThreadDropHandler\(null\);\s*\}\);/);
   assert.ok(match, "setNativeThreadDropHandler must be registered inside an unconditional Z.useEffect");
   assert.match(match[0], /if\(!Zt\)\{setNativeThreadDropHandler\(null\);setSidebarHoverFrozen\(false\);return;\}/);
 

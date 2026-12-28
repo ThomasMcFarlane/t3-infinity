@@ -1531,3 +1531,23 @@ test("mo-d0s0t9: ComposerWidgetSlot propagates host-viewport-gated voiceJoined w
   });
   assert.equal(voiceOff.registeredSlot.context.voiceJoined, false);
 });
+
+test("mo-io70lm: retry reuses the failed native destination and completion releases it", () => {
+  const store = createVoiceDockStore();
+  const chatKey = "env:first";
+  const targetId = "native-question:one:prompt";
+  const spoken = [];
+  store.setActiveVoiceTarget({
+    targetId, chatKey, surface: "native-pill",
+    onTranscript: (payload) => spoken.push(payload.text ?? payload.transcript),
+  });
+  assert.equal(store.beginVoiceSession(chatKey), true);
+  store.endVoiceSession(chatKey, { reason: "error", errorCode: "transcription-failed" });
+  assert.equal(store.getActiveVoiceTarget(), null);
+  assert.equal(store.beginVoiceSession(chatKey, targetId), true);
+  assert.equal(store.routeTranscript("retry", { chatKey, final: true }), true);
+  store.endVoiceSession(chatKey, { reason: "completed" });
+  assert.equal(store.beginVoiceSession(chatKey), false);
+  assert.equal(store.routeTranscript("composer", { chatKey, final: true }), false);
+  assert.deepEqual(spoken, ["retry"]);
+});
