@@ -62,7 +62,10 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
           chatKey: environmentId + ":" + threadId,
         }
       : { scope: "inbox" };
-    context.projectKey = resolveProjectKey(context);
+    if (context.scope === "thread") {
+      context.projectKey = resolveProjectKey(context);
+      if (!context.projectKey) return;
+    }
     let current: AbortController | undefined;
     const unsubscribe = inbox.watchFeed((signal) => {
       current?.abort();

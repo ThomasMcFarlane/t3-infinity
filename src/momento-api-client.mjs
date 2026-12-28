@@ -3483,7 +3483,13 @@ export function createMomentoApiClient({
           signal: transport,
           onEarlyError: notifyEarlyError,
         });
-        const pageItems = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+        // Only a valid empty page can remove cached questions. Reject the
+        // whole read if even a later cursor returns a broken response.
+        const pageItems = Array.isArray(data) ? data : data?.items;
+        if (data?.error || !Array.isArray(pageItems)
+          || pageItems.some((item) => typeof item?.id !== "string" || !item.id.trim())) {
+          throw new Error("Invalid Momento questions page");
+        }
         let addedCount = 0;
         for (const item of pageItems) {
           const id = item?.id;

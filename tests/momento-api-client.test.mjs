@@ -1248,3 +1248,26 @@ test("mo-okc1oe: status-only CORS failure stays local and a real 403 still propa
   await assert.rejects(read("inbox"), { status: 403 });
   assert.equal(errors.at(-1).status, 403);
 });
+
+test("mo-b2j0lj: only well-formed question pages can complete an inbox read", async () => {
+  let page;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      if (new URL(url).searchParams.has("cursor")) return new Response("{");
+      return Response.json(page);
+    },
+  });
+  for (page of [
+    null, {}, { items: {} }, { error: "unavailable", items: [] }, { items: [null] },
+    [{ id: " " }], { items: [{ id: "one" }], next_cursor: "next" },
+  ]) {
+    await assert.rejects(client.listQuestions(), /Invalid Momento questions page/);
+  }
+  for (page of [[], { items: [] }]) {
+    const questions = await client.listQuestions();
+    assert.deepEqual(questions, []);
+    assert.equal(questions.__fetchMeta.complete, true);
+  }
+});

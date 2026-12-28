@@ -222,3 +222,96 @@ test("an unauthorised event stream stays paused through successful polls until i
   events.onError({ status: 401 });
   assert.equal(f.store.getSnapshot().paused, undefined);
 });
+
+test("invalid reads across screens preserve the previous snapshot until a complete empty read", async () => {
+  let result = questions;
+  const f = fixture(() => result);
+  const stop = f.store.start();
+  try {
+    await flushed();
+    for (result of [null, {}, { error: "unavailable" }, [null], [{ id: "" }]]) {
+      f.live();
+      await flushed();
+      assert.deepEqual(f.store.getSnapshot().questions, questions);
+      assert.ok(f.store.getSnapshot().paused);
+    }
+    result = [];
+    f.store.retry();
+    await flushed();
+    assert.deepEqual(f.store.getSnapshot(), { questions: [] });
+  } finally {
+    stop();
+  }
+});
+
+test("stream events during a read and between retries respect the deadline until manual retry", async (t) => {
+  const { syncDelay } = await import("../overlay/apps/mobile/src/features/infinity/attention.ts");
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10000 });
+  t.mock.method(Math, "random", () => 0);
+  for (const status of [503, 429]) {
+    const calls = [];
+    const start = Date.now();
+    let events;
+    let failing = true;
+    const store = createInbox({
+      async listQuestions() {
+        calls.push(Date.now() - start);
+        if (failing) throw { status };
+        return questions;
+      },
+      startLiveUpdates(callbacks) {
+        events = callbacks;
+        return () => {};
+      },
+      resetAuthBackoff() {},
+    }, filterQuestionsByScope, (error, attempt) => syncDelay(error, true, attempt));
+    const feedCalls = [];
+    store.watchFeed(() => feedCalls.push(Date.now() - start));
+    const stop = store.start();
+    try {
+      events.onRefresh();
+      await flushed();
+      for (let i = 0; i < 20; i++) {
+        t.mock.timers.tick(50);
+        events.onOpen();
+        events.onRefresh();
+        await flushed();
+      }
+      assert.deepEqual(calls, [0, 250, 750]);
+      assert.deepEqual(feedCalls, calls);
+      failing = false;
+      store.retry();
+      await flushed();
+      t.mock.timers.tick(1000);
+      assert.deepEqual(calls, [0, 250, 750, 1000]);
+      assert.deepEqual(store.getSnapshot().questions, questions);
+    } finally {
+      stop();
+    }
+  }
+});
+
+test("mobile thread and inbox feeds request status only for valid owner/repo keys", async () => {
+  const { createMomentoApiClient, resolveProjectKey } = await import("../../src/momento-api-client.mjs");
+  const paths = [];
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      const { pathname } = new URL(url);
+      paths.push(pathname);
+      return Response.json(pathname.endsWith("/projects")
+        ? { items: [{ key: "Inbox" }, { key: "team/Bad Name" }, { key: "acme/ok" }] }
+        : { issues: [], workers: [] });
+    },
+  });
+  for (const workspacePath of ["Inbox", "/workspace/repositories/team/Bad Name"]) {
+    const context = { scope: "thread", workspacePath, threadId: "one", chatKey: "east:one" };
+    context.projectKey = resolveProjectKey(context);
+    assert.equal(context.projectKey, null);
+    await client.loadPinnedFeedData(context);
+  }
+  assert.deepEqual(paths, []);
+  await client.loadPinnedFeedData({ scope: "inbox" });
+  assert.deepEqual(paths, ["/api/v1/projects", "/api/v1/projects/acme/ok/orchestrator-status"]);
+});

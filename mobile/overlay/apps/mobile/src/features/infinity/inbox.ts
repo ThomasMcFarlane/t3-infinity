@@ -44,15 +44,13 @@ export function createInbox(
 
     async function read() {
       if (signal.aborted) return;
-      if (pending) {
-        queued = true;
-        return;
-      }
       pending = true;
-      clearTimeout(timer);
       try {
         const items = await client.listQuestions({ status: "open" }, signal);
         if (signal.aborted) return;
+        if (!Array.isArray(items) || items.some((q) => typeof q?.id !== "string" || !q.id.trim())) {
+          throw new Error("Invalid inbox");
+        }
         const open = filter(items, { scope: "inbox" }).filter(
           (q) => q.id && (!q.status || q.status === "open"),
         );
@@ -71,25 +69,39 @@ export function createInbox(
         publish(streamError ? { questions, paused: streamError } : { questions });
       } catch (error) {
         if (signal.aborted) return;
+        // A scheduled retry covers events received during the failed read
+        // and the backoff. Only a user retry can bring that deadline forward.
         const wait = delay(error, attempt++);
-        if (wait === null) publish({ questions: snapshot.questions, paused: reason(error) });
-        else timer = setTimeout(read, wait);
+        if (wait === null) {
+          queued = false;
+          publish({ questions: snapshot.questions, paused: reason(error) });
+        } else {
+          timer = setTimeout(() => {
+            timer = undefined;
+            if (queued) update();
+            else void read();
+          }, wait);
+        }
       } finally {
         pending = false;
-        if (queued && !signal.aborted) {
-          queued = false;
-          void read();
-        }
+        if (queued && timer === undefined) update();
       }
     }
 
     function update() {
       if (signal.aborted) return;
+      if (pending || timer !== undefined) {
+        queued = true;
+        return;
+      }
+      queued = false;
       void read();
       for (const feed of feeds) feed(signal);
     }
     refresh = (retry) => {
       if (retry) {
+        clearTimeout(timer);
+        timer = undefined;
         client.resetAuthBackoff();
         attempt = 0;
         if (snapshot.paused) publish({ ...snapshot, retrying: true });
