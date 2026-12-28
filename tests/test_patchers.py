@@ -1896,6 +1896,7 @@ assert.equal(toggles, 2);
             # Execute patched snippet against real voice-dock.mjs to prove raw-audio bypass is fixed.
             harness = (
                 patched_store.replace('./voice-dock.mjs', str(SRC / 'voice-dock.mjs'))
+                .replace('./voice-draft-persistence.mjs', str(SRC / 'voice-draft-persistence.mjs'))
                 .replace('./chat-splits.mjs', str(SRC / 'chat-splits.mjs'))
                 + '\nimport assert from "node:assert/strict";\n'
                 + f'import {{ getVoiceDockStore }} from {json.dumps(str(SRC / "voice-dock.mjs"))};\n'

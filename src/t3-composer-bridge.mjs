@@ -1,3 +1,5 @@
+import { installComposerDraftPersistence } from "./voice-draft-persistence.mjs";
+
 export const WIDGET_PROTOCOL = "t3.widget.v1";
 export const RUNTIME_CONFIG_PATH = "/t3-infinity-config.json";
 export const DEFAULT_WIDGETS_STORAGE_KEY = "t3-infinity.defaultWidgets";
@@ -2298,14 +2300,22 @@ export function createComposerMessageListener({
 }
 
 let activeComposerListener = null;
+let activeDraftPersistenceCleanup = null;
 export function installComposerBridge(options = {}) {
   if (activeComposerListener) {
     activeComposerListener.stop();
   }
+  activeDraftPersistenceCleanup?.();
   activeComposerListener = createComposerMessageListener(options);
   activeComposerListener.start();
+  activeDraftPersistenceCleanup = installComposerDraftPersistence({
+    windowImpl: options.windowImpl ?? globalThis.window ?? null,
+    documentImpl: options.documentImpl ?? globalThis.document ?? null,
+  });
   return () => {
     activeComposerListener?.stop();
     activeComposerListener = null;
+    activeDraftPersistenceCleanup?.();
+    activeDraftPersistenceCleanup = null;
   };
 }

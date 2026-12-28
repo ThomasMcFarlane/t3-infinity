@@ -150,6 +150,7 @@ def patch_right_panel_store(code: str) -> str:
         'import {findSplitFocusPane,isInSplitFocusScope} from "./chat-splits.mjs";\n'
         'import {beginActiveVoiceSession,endActiveVoiceSession,hasActiveVoiceSessionTarget,notifyActiveVoiceSessionState,routeActiveVoiceTranscript,updateActiveVoiceActivity}'
         ' from "./voice-dock.mjs";\n'
+        'import {getSharedVoiceAudioStore} from "./voice-draft-persistence.mjs";\n'
         + code
     )
     is_0117 = 'Lg=[`diff`,`files`,`file`,`preview`,`device`,`terminal`,`pull-request`,`pull-requests`,`subagents`,`issue`,`thread`,`linked-thread`,`workflow-run`]' in code
@@ -205,7 +206,7 @@ def patch_right_panel_store(code: str) -> str:
         code = replace_once(
             code,
             'getRecordingHandler:()=>{let e=this.target,t=e?.attachRecording;return!e||!t?null:async(n,r)=>{',
-            'getRecordingHandler:()=>{let e=this.target,t=e?.attachRecording;return!e||!t||hasActiveVoiceSessionTarget(e.ownerKey)?null:async(n,r)=>{',
+            'getRecordingHandler:()=>{let e=this.target,t=e?.attachRecording;return!e||!t||hasActiveVoiceSessionTarget(e.ownerKey)?null:async(n,r)=>{void getSharedVoiceAudioStore().persistBlob(e.ownerKey,n);',
         )
         code = replace_once(
             code,
@@ -278,7 +279,7 @@ def patch_right_panel_store(code: str) -> str:
         code = replace_once(
             code,
             'getRecordingHandler:()=>{let e=this.target,t=e?.attachRecording;return!e||!t?null:async(n,r)=>{',
-            'getRecordingHandler:()=>{let e=this.target,t=e?.attachRecording;return!e||!t||hasActiveVoiceSessionTarget(e.ownerKey)?null:async(n,r)=>{',
+            'getRecordingHandler:()=>{let e=this.target,t=e?.attachRecording;return!e||!t||hasActiveVoiceSessionTarget(e.ownerKey)?null:async(n,r)=>{void getSharedVoiceAudioStore().persistBlob(e.ownerKey,n);',
         )
         code = replace_once(
             code,
@@ -1012,6 +1013,7 @@ def apply_splits(dist: Path, write_changed) -> None:
         "t3-composer-bridge.mjs",
         "widget-attention.mjs",
         "voice-dock.mjs",
+        "voice-draft-persistence.mjs",
         "transcript-cards.mjs",
         "transcript-cards.css",
         "status-view-renderer.mjs",
