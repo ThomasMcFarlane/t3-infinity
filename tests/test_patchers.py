@@ -2324,15 +2324,20 @@ console.log("ok");
         self.assertRegex(css, r'\.t3-attention-icons\[data-t3-attention-kind="both"\]\s*\{[^}]*width: 21px;[^}]*height: 18px;')
         self.assertRegex(css, r'\.t3-attention-icon-approval\s*\{[^}]*inset: 0 0 auto auto;[^}]*z-index: 1;')
         self.assertIn(":has(.t3-attention-icons) > :first-child", css)
-        # mo-kmqbl4: keep attention icons visible on row/sidebar hover even when 0.1.19
-        # omits data-t3-attention-kind or hides via group-any-hover/sidebar-row:opacity-0.
+        # mo-kmqbl4: keep attention icons visible on row and thread-group hover even when 0.1.19
+        # omits data-t3-attention-kind or hides via group-any-hover/sidebar-row:opacity-0 or
+        # not-any-pointer-coarse:group-any-hover/thread-group:opacity-0.
         self.assertRegex(
             css,
-            r":is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :first-child\s*\{[^}]*position:\s*relative !important;[^}]*right:\s*auto !important;[^}]*opacity:\s*1 !important;",
+            r":is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\),\s*:is\(\.group\\/sidebar-row, \.group\\/thread-group\):hover :is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\)\s*\{[^}]*opacity:\s*1 !important;",
         )
         self.assertRegex(
             css,
-            r":is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) \.t3-attention-icons\s*\{[^}]*opacity:\s*1 !important;",
+            r":is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :first-child,\s*:is\(\.group\\/sidebar-row, \.group\\/thread-group\):hover :is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :first-child\s*\{[^}]*position:\s*relative !important;[^}]*right:\s*auto !important;[^}]*opacity:\s*1 !important;",
+        )
+        self.assertRegex(
+            css,
+            r":is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) \.t3-attention-icons,\s*:is\(\.group\\/sidebar-row, \.group\\/thread-group\):hover :is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) \.t3-attention-icons,\s*:is\(\.group\\/sidebar-row, \.group\\/thread-group\):hover :has\(> \.t3-attention-icons\)\s*\{[^}]*opacity:\s*1 !important;",
         )
         self.assertRegex(
             css,
