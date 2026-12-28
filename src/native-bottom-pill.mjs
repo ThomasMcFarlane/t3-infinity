@@ -9054,9 +9054,18 @@ export function NativeBottomPill({
               id: qId,
             };
             const prevList = rawQuestionsRef.current;
-            const exists = prevList.some((item) => item?.id === qId);
-            const nextList = exists ? prevList : [syntheticQuestion, ...prevList];
-            if (!exists) {
+            const index = prevList.findIndex((item) => item?.id === qId);
+            let nextList = prevList;
+            if (index === -1) {
+              nextList = [syntheticQuestion, ...prevList];
+            } else {
+              // A repeat event may only carry a timestamp. Keep hydrated prompts and drafts.
+              const createdAt = syntheticQuestion.created_at;
+              if (createdAt !== prevList[index].created_at && Number.isFinite(parseQuestionCreatedAtMs(createdAt))) {
+                nextList = prevList.with(index, { ...prevList[index], created_at: createdAt });
+              }
+            }
+            if (nextList !== prevList) {
               rawQuestionsRef.current = nextList;
               setRawQuestions(nextList);
             }

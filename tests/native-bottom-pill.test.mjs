@@ -3866,6 +3866,34 @@ test("mo-pqkcym Req 10: SSE question.* events immediately update NativeBottomPil
   const nestedRow = findOne(renderPill(), (n) => n.props?.["data-t3-pill-question-row"] === after.question_id);
   assert.equal(findOne(nestedRow, (n) => n.type === "time")?.props.dateTime, after.created_at);
 
+  // No refresh can resolve during this synchronous sequence. Keep the hydrated
+  // title and prompts even when the flat event only supplies a new timestamp.
+  const existing = {
+    id: "q-existing",
+    title: "Original title",
+    thread_key: flatEvent.thread_key,
+    prompts: [{ id: "a", prompt: "First?" }, { id: "b", prompt: "Second?" }],
+  };
+  capturedOnEvent({ question: existing }, "14", "question.opened");
+  const existingRow = () => {
+    const rows = findNodes(renderPill(), (n) => n.props?.["data-t3-pill-question-row"] === existing.id);
+    assert.equal(rows.length, 1);
+    assert.match(collectText(rows[0]), /Original title/);
+    assert.match(collectText(rows[0]), /2 questions/);
+    return rows[0];
+  };
+  const currentStamp = () => findOne(existingRow(), (n) => n.type === "time")?.props.dateTime;
+  assert.equal(currentStamp(), undefined);
+  const update = { question_id: existing.id, title: "Partial event" };
+  capturedOnEvent({ ...update, created_at: flatEvent.created_at }, "15", "question.opened");
+  assert.equal(currentStamp(), flatEvent.created_at);
+  capturedOnEvent({ ...update, created_at: after.created_at }, "16", "question.created");
+  assert.equal(currentStamp(), after.created_at);
+  capturedOnEvent(update, "17", "question.opened");
+  capturedOnEvent({ ...update, created_at: "2026-02-30" }, "18", "question.created");
+  capturedOnEvent({ ...update, created_at: 8640000000000001 }, "19", "question.opened");
+  assert.equal(currentStamp(), after.created_at);
+
   // Unmount cleanly aborts and calls stopLive() for every startLiveUpdates() call (zero leaked streams)
   host.cleanup();
   assert.ok(startCalls >= 1);
@@ -7735,7 +7763,7 @@ test("mo-tda0su: expanded native bottom pill opens out of document flow as an up
   assert.match(pillCss, /@media\s*\(max-width:\s*400px\)\s*\{[\s\S]*?--t3-np-pad-top:\s*4px;[\s\S]*?--t3-np-pad-x:\s*4px;[\s\S]*?--t3-np-pad-bottom:\s*6px;/);
 });
 
-test("mo-ug8ly5 / mo-z8aefy: all tabs open lists first with one or multiple items and precede paused sync, voice and chevron", async () => {
+test("mo-ug8ly5 / mo-z8aefy / mo-o882kq: all tabs open lists first with one or multiple items and precede paused sync, voice and chevron", async () => {
   const makeQuestion = (id, title) => ({
     id,
     title,
@@ -7840,6 +7868,10 @@ test("mo-ug8ly5 / mo-z8aefy: all tabs open lists first with one or multiple item
       assert.ok(findOne(tree, (n) => n.props?.[`data-t3-pill-${list}-list`]), `${label}: ${tab} opens its list`);
       if (tab === "input") {
         assert.equal(findNodes(tree, (n) => n.props?.className === "ast-question-asked-time").length, expectedQuestionCount);
+        live.onEvent({ question_id: questions[0].id, created_at: "2026-12-27T10:00:00Z" }, "1", "question.opened");
+        tree = render();
+        assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-questions-list"]), "timestamp updates keep the list open");
+        assert.ok(findOne(tree, (n) => n.type === "time" && n.props.dateTime === "2026-12-27T10:00:00.000Z"));
       }
       assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]), null, "no detail was selected");
       for (const detail of ["approval", "question", "task"]) {
