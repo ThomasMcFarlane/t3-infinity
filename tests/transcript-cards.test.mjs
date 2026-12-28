@@ -4601,3 +4601,25 @@ test("mo-uiy4ok: startTranscriptCardObserver ignores mutations and interactions 
     stop();
   }
 });
+
+test("mo-uiy4ok: startTranscriptCardObserver omits characterData so streaming text tokens do not trigger observer callbacks", () => {
+  const doc = makeFakeDoc();
+  let observedOptions = null;
+  const stop = startTranscriptCardObserver({
+    root: doc.createElement("section"),
+    doc,
+    chatKey: "env:stream-test",
+    MutationObserverImpl: class {
+      observe(_target, opts) { observedOptions = opts; }
+      disconnect() {}
+    },
+  });
+  try {
+    assert.ok(observedOptions);
+    assert.equal(Boolean(observedOptions.characterData), false);
+    assert.equal(observedOptions.childList, true);
+    assert.equal(observedOptions.attributes, true);
+  } finally {
+    stop();
+  }
+});

@@ -18,6 +18,7 @@ import {
   createEmbedWidgetStateCache,
   createViewportJoinStore,
   handleEmbedWidgetMessage,
+  measureNaturalVoiceDockWidth,
   normalisePinnedWidget,
   parseWidgetStateMessage,
 } from "../src/composer-widget-slot.mjs";
@@ -1550,4 +1551,74 @@ test("mo-io70lm: retry reuses the failed native destination and completion relea
   assert.equal(store.beginVoiceSession(chatKey), false);
   assert.equal(store.routeTranscript("composer", { chatKey, final: true }), false);
   assert.deepEqual(spoken, ["retry"]);
+});
+
+test("mo-uiy4ok: idle voice status entries do not leak and getVoiceStatus caches idle snapshots within a bounded cap", () => {
+  const store = createVoiceDockStore();
+  let notifies = 0;
+  store.subscribeVoiceStatus(() => { notifies += 1; });
+
+  // Setting plain idle for unknown chats is a no-op and does not notify.
+  store.setVoiceStatus("env:ephemeral-1", { active: false, phase: "idle" });
+  assert.equal(notifies, 0);
+
+  // Recording -> idle transitions notify and clear the active entry.
+  store.setVoiceStatus("env:ephemeral-1", { active: true, phase: "recording", recordingStartedAt: 100 });
+  assert.equal(store.getVoiceStatus("env:ephemeral-1").phase, "recording");
+  assert.equal(notifies, 1);
+  store.setVoiceStatus("env:ephemeral-1", { active: false, phase: "idle" });
+  assert.equal(store.getVoiceStatus("env:ephemeral-1").phase, "idle");
+  assert.equal(notifies, 2);
+
+  // Repeated idle reads for the same chat return the exact cached snapshot.
+  const first = store.getVoiceStatus("env:ephemeral-1");
+  const second = store.getVoiceStatus("env:ephemeral-1");
+  assert.equal(first, second);
+
+  // Reading more than 64 distinct idle chats evicts the oldest cached snapshot.
+  for (let i = 0; i < 80; i += 1) {
+    store.getVoiceStatus(`env:idle-${i}`);
+  }
+  assert.notEqual(store.getVoiceStatus("env:ephemeral-1"), first);
+});
+
+test("mo-uiy4ok: measureNaturalVoiceDockWidth reads getBoundingClientRect once per child and skips redundant style writes", () => {
+  let rectReads = 0;
+  let styleWrites = 0;
+  const styleObj = {
+    _maxWidth: "none",
+    _width: "max-content",
+    get maxWidth() { return this._maxWidth; },
+    set maxWidth(v) { styleWrites += 1; this._maxWidth = v; },
+    get width() { return this._width; },
+    set width(v) { styleWrites += 1; this._width = v; },
+  };
+  const dockEl = {
+    style: styleObj,
+    children: [
+      {
+        scrollWidth: 100,
+        firstElementChild: { scrollWidth: 96 },
+        getBoundingClientRect() { rectReads += 1; return { width: 102 }; },
+      },
+      {
+        scrollWidth: 40,
+        firstElementChild: null,
+        getBoundingClientRect() { rectReads += 1; return { width: 44 }; },
+      },
+    ],
+  };
+  const width = measureNaturalVoiceDockWidth(dockEl);
+  assert.equal(width, 160);
+  assert.equal(rectReads, 2, "must call getBoundingClientRect once per child");
+  assert.equal(styleWrites, 0, "must skip style writes when already unconstrained");
+
+  styleObj._maxWidth = "120px";
+  styleObj._width = "120px";
+  const widthAfter = measureNaturalVoiceDockWidth(dockEl);
+  assert.equal(widthAfter, 160);
+  assert.equal(rectReads, 4);
+  assert.equal(styleWrites, 4, "must set and restore style when constrained");
+  assert.equal(styleObj.maxWidth, "120px");
+  assert.equal(styleObj.width, "120px");
 });

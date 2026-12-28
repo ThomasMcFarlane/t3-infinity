@@ -1117,6 +1117,21 @@ export function createVoiceDockStore({
     return version;
   }
 
+  function isPlainIdleVoiceSnapshot(snapshot) {
+    return (
+      !snapshot.active
+      && snapshot.phase === "idle"
+      && snapshot.transcript === null
+      && snapshot.level === null
+      && snapshot.error === null
+      && snapshot.errorCode === null
+      && snapshot.errorAction === null
+      && snapshot.download === null
+      && snapshot.recordingStartedAt === null
+      && snapshot.elapsedMs === null
+    );
+  }
+
   function setVoiceStatus(chatKey, status = null) {
     if (typeof chatKey !== "string" || !chatKey) return;
     const raw = status && typeof status === "object" ? status : {};
@@ -1136,10 +1151,19 @@ export function createVoiceDockStore({
       ...(raw.level === undefined && activity?.level !== undefined ? { level: activity.level } : {}),
     };
     const snapshot = serialiseHostVoiceStatus(merged);
-    const signature = JSON.stringify(snapshot);
     const prev = voiceStatusByChat.get(chatKey);
     const prevSettingsFallback = prev?.snapshot?.errorAction === "settings";
     const nextSettingsFallback = snapshot.errorAction === "settings";
+    if (isPlainIdleVoiceSnapshot(snapshot)) {
+      if (!prev) return;
+      voiceStatusByChat.delete(chatKey);
+      notifyVoiceStatus();
+      if (prevSettingsFallback !== nextSettingsFallback) {
+        notify();
+      }
+      return;
+    }
+    const signature = JSON.stringify(snapshot);
     if (prev && prev.signature === signature) return;
     voiceStatusByChat.set(chatKey, { snapshot, signature });
     notifyVoiceStatus();
@@ -1191,25 +1215,47 @@ export function createVoiceDockStore({
     const prevSnap = existing.snapshot;
     if (prevSnap.phase !== "recording" && prevSnap.phase !== "transcribing") return;
 
+    const nextElapsedMs = prevSnap.recordingStartedAt !== null
+      ? Math.max(0, Math.round(currentTime - prevSnap.recordingStartedAt))
+      : prevSnap.elapsedMs;
+    if (
+      prevSnap.transcript === nextTranscript
+      && prevSnap.level === nextLevel
+      && prevSnap.elapsedMs === nextElapsedMs
+    ) {
+      return;
+    }
+
     const updatedSnap = Object.freeze({
       ...prevSnap,
       transcript: nextTranscript,
       level: nextLevel,
-      elapsedMs: prevSnap.recordingStartedAt !== null
-        ? Math.max(0, Math.round(currentTime - prevSnap.recordingStartedAt))
-        : prevSnap.elapsedMs,
+      elapsedMs: nextElapsedMs,
     });
-    const nextSig = JSON.stringify(updatedSnap);
-    if (nextSig === existing.signature) return;
-    voiceStatusByChat.set(resolvedChatKey, { snapshot: updatedSnap, signature: nextSig });
+    voiceStatusByChat.set(resolvedChatKey, { snapshot: updatedSnap, signature: null });
     notifyVoiceStatus();
+  }
+
+  const idleVoiceStatusCache = new Map();
+  const IDLE_VOICE_STATUS_CACHE_LIMIT = 64;
+
+  function getCachedIdleVoiceStatus(resolvedChatKey) {
+    let snap = idleVoiceStatusCache.get(resolvedChatKey);
+    if (snap) return snap;
+    snap = serialiseHostVoiceStatus({ chatKey: resolvedChatKey, now });
+    if (idleVoiceStatusCache.size >= IDLE_VOICE_STATUS_CACHE_LIMIT) {
+      const oldestKey = idleVoiceStatusCache.keys().next().value;
+      idleVoiceStatusCache.delete(oldestKey);
+    }
+    idleVoiceStatusCache.set(resolvedChatKey, snap);
+    return snap;
   }
 
   function getVoiceStatus(chatKey) {
     const resolvedChatKey = resolveChatKey(chatKey);
     if (!resolvedChatKey) return serialiseHostVoiceStatus({ chatKey: null, now });
     const entry = voiceStatusByChat.get(resolvedChatKey);
-    return entry ? entry.snapshot : serialiseHostVoiceStatus({ chatKey: resolvedChatKey, now });
+    return entry ? entry.snapshot : getCachedIdleVoiceStatus(resolvedChatKey);
   }
 
   function setInlineVoiceFrameStatus(frameId, { chatKey = null, ready = false, active = false } = {}) {
@@ -1288,6 +1334,7 @@ export function createVoiceDockStore({
     dockHostByChat.clear();
     activeDockByChat.clear();
     voiceStatusByChat.clear();
+    idleVoiceStatusCache.clear();
     voiceActivityByChat.clear();
     inlineVoiceFrames.clear();
     controllerByChat.clear();

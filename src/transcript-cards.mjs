@@ -1809,7 +1809,6 @@ export function startTranscriptCardObserver({
   observer.observe(root, {
     childList: true,
     subtree: true,
-    characterData: true,
     attributes: true,
     attributeFilter: [
       "data-tool-name",
