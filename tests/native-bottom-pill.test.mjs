@@ -14078,8 +14078,8 @@ test("mo-taxav0: superseded Inbox reads stay silent without masking a simultaneo
     origin: "https://momento.example",
     tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
     fetchImpl: async (url) => {
-      if (url.endsWith("/projects")) return Response.json([{ key: String(key) }]);
-      const previous = String(key++);
+      if (url.endsWith("/projects")) return Response.json([{ key: `Org/${key}` }]);
+      const previous = `Org/${key++}`;
       await client.listProjects();
       return Response.json({ items: { [previous]: { project: previous, issues: [] } } });
     },
@@ -14118,10 +14118,10 @@ test("mo-taxav0: project-list 403 in one pane clears another pane's open Inbox l
     tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
     fetchImpl: async (url) => {
       if (url.endsWith("/projects")) {
-        return denied ? new Response(null, { status: 403 }) : Response.json([{ key: "private" }]);
+        return denied ? new Response(null, { status: 403 }) : Response.json([{ key: "Org/private" }]);
       }
-      return Response.json({ items: { private: {
-        project: "private", issues: [{ issue_id: "mo-private", title: "Private task", status: "in_progress" }],
+      return Response.json({ items: { "Org/private": {
+        project: "Org/private", issues: [{ issue_id: "mo-private", title: "Private task", status: "in_progress" }],
       } } });
     },
   });
@@ -14165,9 +14165,9 @@ test("mo-taxav0: an Inbox feed waiting on questions cannot restore a project rem
     origin: "https://momento.example",
     tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
     fetchImpl: async (url) => {
-      if (url.endsWith("/projects")) return Response.json(visible ? [{ key: "private" }] : []);
-      return Response.json({ items: { private: {
-        project: "private", issues: [{ issue_id: "secret", title: "Private task", status: "in_progress" }],
+      if (url.endsWith("/projects")) return Response.json(visible ? [{ key: "Org/private" }] : []);
+      return Response.json({ items: { "Org/private": {
+        project: "Org/private", issues: [{ issue_id: "secret", title: "Private task", status: "in_progress" }],
       } } });
     },
   });
@@ -18530,22 +18530,22 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
         const parsed = new URL(url);
         if (parsed.pathname === "/api/v1/projects") {
           return new Response(JSON.stringify({
-            items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+            items: [{ key: "Org/proj-a", name: "Alpha" }, { key: "Org/proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
         if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
           return new Response("Not Found", { status: 404 });
         }
-        if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/Org/proj-a/orchestrator-status") {
           return new Response(JSON.stringify({ error: "Service unavailable" }), {
             status: 503,
             headers: { "content-type": "application/json" },
           });
         }
-        if (parsed.pathname === "/api/v1/projects/proj-b/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/Org/proj-b/orchestrator-status") {
           return new Response(JSON.stringify({
-            project: "proj-b",
-            issues: [{ id: "mo-beta1", title: "Beta task", status: "in_progress", project: "proj-b" }],
+            project: "Org/proj-b",
+            issues: [{ id: "mo-beta1", title: "Beta task", status: "in_progress", project: "Org/proj-b" }],
             workers: [{ issue_id: "mo-beta1", status: "running", thread_key: "hq0:t-beta1" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
@@ -18574,19 +18574,19 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
         const parsed = new URL(url);
         if (parsed.pathname === "/api/v1/projects") {
           return new Response(JSON.stringify({
-            items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+            items: [{ key: "Org/proj-a", name: "Alpha" }, { key: "Org/proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
         if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
           return new Response("Not Found", { status: 404 });
         }
-        if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/Org/proj-a/orchestrator-status") {
           return new Response(JSON.stringify({ error: "Service unavailable" }), {
             status: 503,
             headers: { "content-type": "application/json" },
           });
         }
-        if (parsed.pathname === "/api/v1/projects/proj-b/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/Org/proj-b/orchestrator-status") {
           return new Response(JSON.stringify({ error: `HTTP ${authStatus}` }), {
             status: authStatus,
             headers: { "content-type": "application/json" },
@@ -18617,7 +18617,7 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
         const parsed = new URL(url);
         if (parsed.pathname === "/api/v1/projects") {
           return new Response(JSON.stringify({
-            items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+            items: [{ key: "Org/proj-a", name: "Alpha" }, { key: "Org/proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
         return new Response(JSON.stringify({ error: "Service unavailable" }), {
@@ -19060,23 +19060,23 @@ test("mo-ajjo9e R5-2: slow 12s sibling requests do not delay 503 grace ceiling o
           const parsed = new URL(url);
           if (parsed.pathname === "/api/v1/projects") {
             return new Response(JSON.stringify({
-              items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+              items: [{ key: "Org/proj-a", name: "Alpha" }, { key: "Org/proj-b", name: "Beta" }],
             }), { status: 200, headers: { "content-type": "application/json" } });
           }
           if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
             return new Response("Not Found", { status: 404 });
           }
-          if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
+          if (parsed.pathname === "/api/v1/projects/Org/proj-a/orchestrator-status") {
             return new Response(JSON.stringify({ error: `HTTP ${authStatus}` }), {
               status: authStatus,
               headers: { "content-type": "application/json" },
             });
           }
-          if (parsed.pathname === "/api/v1/projects/proj-b/orchestrator-status") {
+          if (parsed.pathname === "/api/v1/projects/Org/proj-b/orchestrator-status") {
             return new Promise((resolve) => {
               setTimeout(() => {
                 resolve(new Response(JSON.stringify({
-                  project: "proj-b",
+                  project: "Org/proj-b",
                   issues: [],
                   workers: [],
                 }), { status: 200, headers: { "content-type": "application/json" } }));
@@ -20525,7 +20525,7 @@ for (const scope of ["inbox", "project"]) {
         host.reset();
         const tree = NativeBottomPill({
           React: host.React, jsx, momentoOrigin: origin, apiClient: client,
-          hostApprovalsStore: null, context: { scope, projectKey: scope === "project" ? "Alpha" : null },
+          hostApprovalsStore: null, context: { scope, projectKey: scope === "project" ? "Org/Alpha" : null },
         });
         if (mounting) host.flush();
         return findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");

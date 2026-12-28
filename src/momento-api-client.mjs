@@ -3900,11 +3900,11 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     const normalised = projects.map((project) => {
       const key = project?.key ?? project?.slug;
       if (typeof key !== "string" || !key.trim()) throw invalid();
-      return key === project.key ? project : { ...project, key };
+      return key.trim() === project.key ? project : { ...project, key: key.trim() };
     });
     if (!signal?.aborted) {
       // Other panes also discover projects. Only a membership change invalidates an Inbox read.
-      const visible = projectKeys(normalised);
+      const visible = projectKeys(normalised.filter(hasStatusRoute));
       if (!visibleProjectKeys || !sameProjectKeySet(visibleProjectKeys, visible)) {
         visibleProjectKeys = visible;
         projectListGeneration += 1;
@@ -3991,6 +3991,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     if (typeof project !== "string" || !project.trim()) {
       throw new Error("Project key is required.");
     }
+    if (!isOwnerRepo(project)) return null;
     const params = new URLSearchParams();
     if (query && typeof query === "object") {
       for (const [k, v] of Object.entries(query)) {
@@ -4013,7 +4014,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     for (const raw of projects) {
       if (typeof raw !== "string") continue;
       const trimmed = raw.trim();
-      if (!trimmed || seen.has(trimmed)) continue;
+      if (!isOwnerRepo(trimmed) || seen.has(trimmed)) continue;
       seen.add(trimmed);
       keys.push(trimmed);
     }
@@ -4184,6 +4185,11 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return blob;
   }
 
+  // Discovery also returns standalone slugs. Only owner/repo keys have status routes.
+  function hasStatusRoute(project) {
+    return isOwnerRepo(project.key);
+  }
+
   function projectKeys(projects) {
     return new Set(projects.map((project) => project.key));
   }
@@ -4200,7 +4206,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     preloadedProjects = null,
     allowProjectRefresh = true,
   } = {}) {
-    const projects = preloadedProjects ?? await listProjects(signal, onEarlyError);
+    const projects = preloadedProjects ?? (await listProjects(signal, onEarlyError)).filter(hasStatusRoute);
     const listGeneration = projectListGeneration;
     const assertCurrentProjectList = () => {
       if (listGeneration !== projectListGeneration
@@ -4230,7 +4236,6 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         hasCompleteCounts: false,
       };
     }
-    const validProjects = projects.filter((proj) => typeof proj?.key === "string" && proj.key.trim());
     const errors = [];
     const notFoundProjects = [];
     const notFoundErrors = [];
@@ -4239,8 +4244,8 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     if (batchOrchestratorStatusSupported) {
       const batchChunks = [];
       let fallbackToPerProject = false;
-      for (let i = 0; i < validProjects.length; i += ORCHESTRATOR_STATUS_BATCH_LIMIT) {
-        const projChunk = validProjects.slice(i, i + ORCHESTRATOR_STATUS_BATCH_LIMIT);
+      for (let i = 0; i < projects.length; i += ORCHESTRATOR_STATUS_BATCH_LIMIT) {
+        const projChunk = projects.slice(i, i + ORCHESTRATOR_STATUS_BATCH_LIMIT);
         try {
           const statuses = await readStatusChunk(
             projChunk.map((proj) => proj.key),
@@ -4327,12 +4332,10 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       });
     }
 
-    const allProjects404 = validProjects.length > 0
-      && succeededCount === 0
-      && notFoundProjects.length === validProjects.length;
+    const allProjects404 = succeededCount === 0 && notFoundProjects.length === projects.length;
     if (allProjects404) {
       if (allowProjectRefresh) {
-        const refreshedProjects = await listProjects(signal, onEarlyError);
+        const refreshedProjects = (await listProjects(signal, onEarlyError)).filter(hasStatusRoute);
         if (refreshedProjects.length === 0) {
           evictInboxProjects(notFoundProjects);
           return {
@@ -4451,7 +4454,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       resolvedProject = resolveProjectKey(ctxObj, projects);
     }
 
-    if (!resolvedProject) {
+    const emptyProjectFeed = () => {
       return {
         project: null,
         projectThreadLink: null,
@@ -4466,7 +4469,8 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         treeThreadKeys: [],
         hasCompleteCounts: false,
       };
-    }
+    };
+    if (!isOwnerRepo(resolvedProject)) return emptyProjectFeed();
 
     let status;
     try {
@@ -4479,6 +4483,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       if (err?.status === 404) {
         const projects = await ensureKnownProjects();
         const remapped = resolveProjectKey(ctxObj, projects);
+        if (remapped && !isOwnerRepo(remapped)) return emptyProjectFeed();
         if (remapped && remapped.toLowerCase() !== resolvedProject.toLowerCase()) {
           resolvedProject = remapped;
           status = await getOrchestratorStatus(resolvedProject, undefined, signal, onEarlyError);
