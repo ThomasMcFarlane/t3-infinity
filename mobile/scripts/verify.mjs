@@ -33,8 +33,11 @@ assert.ok(
 assert.doesNotMatch(source("src/features/observability/observe.ts"), /from\s+["']expo-observe["']/);
 assert.doesNotMatch(source("src/components/RenderErrorBoundary.tsx"), /from\s+["']expo-observe["']/);
 assert.match(source("src/features/home/HomeRouteScreen.tsx"), /<UnofficialNotice dismissible/);
+assert.doesNotMatch(source("src/features/home/HomeRouteScreen.tsx"), /<InfinityPill\b/);
 assert.match(source("src/features/settings/SettingsAboutRouteScreen.tsx"), /<UnofficialNotice/);
-assert.match(source("src/features/threads/ThreadDetailScreen.tsx"), /<InfinityPill/);
+assert.match(source("src/features/threads/ThreadDetailScreen.tsx"), /<InfinityPill\b/);
+assert.match(source("src/features/home/HomeScreen.tsx"), /useMomentoThreadAttentionMap/);
+assert.match(source("src/features/threads/thread-list-items.tsx"), /<ThreadRowAttentionBadges/);
 const api = await import(
   pathToFileURL(join(out, "apps/mobile/src/features/infinity/momento-api-client.mjs"))
 );

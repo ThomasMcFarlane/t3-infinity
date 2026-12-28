@@ -120,6 +120,7 @@ export function filterQuestionsByScope(
   options: Context & { subtaskThreadKeys?: string[]; issueIds?: string[]; requireValidRows?: boolean },
 ): Question[];
 export function isApprovalQuestion(question: Question): boolean;
+export function hasConflictingQuestionEnvs(question: Question): boolean;
 export function isTransientMomentoSyncError(error: unknown): boolean;
 export function isMomentoAuthError(error: unknown): boolean;
 export function pickHighestSeverityMomentoError(errors: unknown[]): unknown;
