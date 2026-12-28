@@ -1887,6 +1887,7 @@ function extractSpecFromNestedObject(rootValue, maxDepth = 4) {
   return null;
 }
 
+const MAX_SECTION_LABEL_LENGTH = 40;
 const INPUT_LABEL_RE = /^(input|args|arguments|params|parameters|request)\b/i;
 const OUTPUT_LABEL_RE = /^(output|result|response|structured\s*content)\b/i;
 const PARAM_KEY_LABEL_RE = /^[a-z][a-z0-9_.-]{0,31}$/i;
@@ -1947,7 +1948,7 @@ function isLikelyToolOutputNode(el) {
     const sib = getPreviousElementSibling(cur);
     if (sib) {
       const sibText = (sib.textContent ?? "").trim();
-      if (sibText && sibText.length <= 40) {
+      if (sibText && sibText.length <= MAX_SECTION_LABEL_LENGTH) {
         if (OUTPUT_LABEL_RE.test(sibText)) return true;
         if (INPUT_LABEL_RE.test(sibText)) return false;
       }
@@ -1966,7 +1967,7 @@ function hasNonOutputParameterLabel(el) {
     const sib = getPreviousElementSibling(cur);
     if (sib) {
       const sibText = (sib.textContent ?? "").trim().replace(/:$/, "");
-      if (sibText && sibText.length <= 40) {
+      if (sibText && sibText.length <= MAX_SECTION_LABEL_LENGTH) {
         if (OUTPUT_LABEL_RE.test(sibText)) return false;
         if (INPUT_LABEL_RE.test(sibText) || PARAM_KEY_LABEL_RE.test(sibText)) return true;
       }
@@ -2004,7 +2005,7 @@ function isLikelyToolInputNode(el) {
     const sib = getPreviousElementSibling(cur);
     if (sib) {
       const sibText = (sib.textContent ?? "").trim();
-      if (sibText && sibText.length <= 40) {
+      if (sibText && sibText.length <= MAX_SECTION_LABEL_LENGTH) {
         if (INPUT_LABEL_RE.test(sibText)) return true;
         if (OUTPUT_LABEL_RE.test(sibText)) return false;
       }
@@ -2308,7 +2309,16 @@ export function installStatusViewObserver(options = {}) {
     if (disposed) return;
     let removed = false;
     for (const record of records) {
-      const node = record.target;
+      let node = record.target;
+      if (record.type === "characterData") {
+        // React can reuse a label and change only its Text node. Reject
+        // streaming text before reading a subtree or walking ancestors.
+        if (node.length > MAX_SECTION_LABEL_LENGTH) continue;
+        const text = node.data.trim();
+        if (!INPUT_LABEL_RE.test(text) && !OUTPUT_LABEL_RE.test(text)) continue;
+        node = node.parentElement;
+        if (!node) continue;
+      }
       if (node.closest?.(`.${MOUNT_CLASS}`)) continue;
       if (!removed && record.removedNodes?.length) {
         removed = Array.from(record.removedNodes).some(n => n.nodeType === 1);
@@ -2328,6 +2338,7 @@ export function installStatusViewObserver(options = {}) {
         }
         continue;
       }
+      if (record.type === "characterData") continue;
       for (const selector of STATUS_SELECTORS) {
         const parent = node.closest?.(selector);
         if (parent && target.contains(parent)) dirty.add(parent);
@@ -2345,7 +2356,7 @@ export function installStatusViewObserver(options = {}) {
     if (frame !== null || (!prune && !dirty.size)) return;
     frame = win?.requestAnimationFrame ? win.requestAnimationFrame(flush) : setTimeout(flush, 16);
   });
-  observer.observe(target, { childList: true, subtree: true });
+  observer.observe(target, { childList: true, subtree: true, characterData: true });
 
   return () => {
     disposed = true;

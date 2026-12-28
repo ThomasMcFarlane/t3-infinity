@@ -22,6 +22,9 @@ class StubNode {
     this.childNodes = [];
     this.ownerDocument = null;
   }
+  get parentElement() {
+    return this.parentNode?.nodeType === 1 ? this.parentNode : null;
+  }
   get firstChild() {
     return this.childNodes[0] ?? null;
   }
@@ -73,6 +76,15 @@ class StubText extends StubNode {
   constructor(text) {
     super(3, "#text");
     this._text = String(text ?? "");
+  }
+  get data() {
+    return this._text;
+  }
+  get length() {
+    return this._text.length;
+  }
+  set data(value) {
+    this._text = String(value ?? "");
   }
 }
 
@@ -1172,6 +1184,13 @@ test("mo-t4owa4: status scans batch added roots, skip unrelated Fibers and relea
   const change = (target, addedNodes = [], removedNodes = []) => deliver([{ target, addedNodes, removedNodes }]);
   const p = doc.body.appendChild(doc.createElement("p"));
   change(p, [doc.createTextNode("stream")]);
+  const token = p.appendChild(doc.createTextNode("stream"));
+  Object.defineProperty(token, "parentElement", {
+    get() { assert.fail("unrelated tokens must not trigger ancestor lookups"); },
+  });
+  deliver([{ type: "characterData", target: token }]);
+  token.data = "Output " + "stream".repeat(100);
+  deliver([{ type: "characterData", target: token }]);
   assert.equal(count, 0);
   const pre = doc.body.appendChild(doc.createElement("pre"));
   pre.textContent = JSON.stringify(makeDashboardSpec());
@@ -1234,6 +1253,42 @@ test("mo-t4owa4: replacing a timeline label reveals the reused status output", (
     flush();
     assert.equal(row.querySelectorAll(".t3-sv-mount").length, 1);
     assert.equal(row.querySelector("pre"), pre);
+  } finally {
+    dispose();
+  }
+});
+
+test("mo-t4owa4: mutating a preserved timeline label text node reveals the reused status output", () => {
+  const doc = createStubDocument();
+  const row = doc.body.appendChild(doc.createElement("div"));
+  row.setAttribute("data-timeline-row-id", "out-character-data");
+  const label = row.appendChild(doc.createElement("span"));
+  label.textContent = "Input";
+  const pre = row.appendChild(doc.createElement("pre"));
+  pre.textContent = JSON.stringify(makeDashboardSpec());
+  let deliver;
+  let flush;
+  let observedOptions;
+  const win = {
+    MutationObserver: class {
+      constructor(cb) { deliver = cb; }
+      observe(_target, options) { observedOptions = options; }
+      disconnect() {}
+    },
+    requestAnimationFrame(cb) { flush = cb; return 1; },
+  };
+  const dispose = installStatusViewObserver({ document: doc, window: win });
+  try {
+    assert.equal(row.querySelector(".t3-sv-mount"), null);
+    assert.equal(observedOptions.characterData, true);
+    const labelText = label.firstChild;
+    label.firstChild.data = "Output";
+    deliver([{ type: "characterData", target: labelText }]);
+    flush();
+    assert.equal(row.firstChild, label);
+    assert.equal(label.firstChild, labelText);
+    assert.equal(row.querySelectorAll(".t3-sv-mount").length, 1);
+    assert.equal(row.querySelector("details").querySelector("pre"), pre);
   } finally {
     dispose();
   }
