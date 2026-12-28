@@ -1,34 +1,37 @@
 --- a/apps/mobile/app.config.ts
 +++ b/apps/mobile/app.config.ts
-@@ -19,12 +19,6 @@ const runtimeVersionPolicy =
+@@ -18,12 +18,6 @@
+
  const personalTeamBundleIdentifier = repoEnv.T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID?.trim();
  const IOS_BUNDLE_IDENTIFIER_PATTERN = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
- 
+-
 -// Compiled into the native project. Without a relay, Observe's native side could dispatch to
 -// Expo's own ingest before observe.ts turns it off; `.invalid` never resolves (RFC 6761).
 -const observeEndpointUrl = repoEnv.T3CODE_RELAY_URL?.trim()
 -  ? new URL("/v1/mobile/observe", repoEnv.T3CODE_RELAY_URL.trim()).toString()
 -  : "https://observe.invalid";
--
+
  const fromRepoRoot = (relativePath: string) => `../../${relativePath}`;
  const androidAdaptiveForeground = "./assets/android-icon-foreground.png";
- 
-@@ -234,12 +228,12 @@ const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
+@@ -112,8 +106,6 @@
+ }
+
+ const variant = VARIANT_CONFIG[APP_VARIANT];
+-// Copied thread links open the app. app.t3.codes/.well-known lists every variant's identifiers.
+-const HOSTED_APP_HOST = "app.t3.codes";
+ const iosBundleIdentifier = isIosPersonalTeamBuild
+   ? personalTeamBundleIdentifier!
+   : variant.iosBundleIdentifier;
+@@ -234,7 +226,7 @@
  // Match iOS PostScript names on Android so RN and the native composer share fonts before runtime loading.
- 
+
  const microphonePermission =
 -  "Allow T3 Code to use your microphone for voice input and video recording.";
 +  "Allow T3 Infinity to use your microphone for voice input and video recording.";
- 
+
  const config: ExpoConfig = {
    name: variant.appName,
-   slug: "t3-code",
--  platforms: ["ios", "android"],
-+  platforms: ["android"],
-   scheme: variant.scheme,
-   version: repoEnv.T3CODE_MOBILE_VERSION ?? "2.6.3",
-   runtimeVersion: {
-@@ -249,12 +243,7 @@ const config: ExpoConfig = {
+@@ -249,24 +241,12 @@
    orientation: "portrait",
    icon: variant.assets.appIcon,
    userInterfaceStyle: "automatic",
@@ -42,7 +45,19 @@
    ios: {
      icon: variant.assets.iosIcon,
      supportsTablet: true,
-@@ -280,11 +269,11 @@ const config: ExpoConfig = {
+     requireFullScreen: process.env.T3_SHOWCASE_CAPTURE_BUILD === "1",
+     bundleIdentifier: iosBundleIdentifier,
+-    // Avoid Personal Team fallback: it cannot sign App Groups, Apple sign-in or push entitlements.
+-    appleTeamId: "ARK85ZXQ4Z",
+-    associatedDomains: [
+-      `applinks:${variant.relyingParty}`,
+-      `webcredentials:${variant.relyingParty}`,
+-      `applinks:${HOSTED_APP_HOST}`,
+-    ],
+     entitlements: {
+       "keychain-access-groups": [`$(AppIdentifierPrefix)${iosBundleIdentifier}`],
+     },
+@@ -280,11 +260,11 @@
          NSAllowsArbitraryLoads: true,
        },
        NSLocalNetworkUsageDescription:
@@ -56,7 +71,7 @@
        // System picture in picture needs background audio to start and survive outside the app.
        UIBackgroundModes: ["audio"],
        ITSAppUsesNonExemptEncryption: false,
-@@ -304,29 +293,16 @@ const config: ExpoConfig = {
+@@ -304,29 +284,16 @@
    android: {
      icon: variant.assets.appIcon,
      package: variant.androidPackage,
@@ -87,7 +102,7 @@
    },
    web: {
      favicon: variant.assets.appIcon,
-@@ -419,7 +395,7 @@ const config: ExpoConfig = {
+@@ -419,7 +386,7 @@
        "expo-camera",
        {
          cameraPermission:
@@ -96,7 +111,7 @@
          microphonePermission,
          barcodeScannerEnabled: true,
          recordAudioAndroid: true,
-@@ -512,12 +488,7 @@ const config: ExpoConfig = {
+@@ -512,12 +479,7 @@
        tracesDataset: repoEnv.EXPO_PUBLIC_OTLP_TRACES_DATASET ?? null,
        tracesToken: repoEnv.EXPO_PUBLIC_OTLP_TRACES_TOKEN ?? null,
      },
@@ -104,14 +119,15 @@
 -      projectId: "d763fcb8-d37c-41ea-a773-b54a0ab4a454",
 -      observe: { endpointUrl: observeEndpointUrl },
 -    },
-   },
+-  },
 -  owner: "pingdotgg",
++  },
    experiments: {
      // Metro only runs babel-plugin-react-compiler when this is set; see src/reactCompilerCoverage.test.ts.
      reactCompiler: true,
 --- a/apps/mobile/package.json
 +++ b/apps/mobile/package.json
-@@ -188,6 +188,11 @@
+@@ -188,6 +188,12 @@
          "expo-network",
          "expo-sharing"
        ],
@@ -122,6 +138,7 @@
 +      },
        "ios": {
          "exclude": [
++          "expo-observe",
            "react-native-pdf-jsi"
 --- a/apps/mobile/src/components/RenderErrorBoundary.tsx
 +++ b/apps/mobile/src/components/RenderErrorBoundary.tsx
@@ -144,7 +161,7 @@
 @@ -1,63 +1,6 @@
 -import Constants from "expo-constants";
 -import { Observe } from "expo-observe";
-+// expo-observe is disabled in T3 Infinity Android builds because EAS projectId is removed.
++// expo-observe is disabled in T3 Infinity builds because EAS projectId is removed.
 +export const crashReportingAvailable = false;
  
 -// Importing expo-observe installs its global JS error handler; reports leave only through the relay.
@@ -333,3 +350,43 @@
        />
        <SettingsRow icon="internaldrive" label={gt`Client Storage`} target="SettingsClientStorage" />
        <SettingsRow icon="stethoscope" label={gt`Diagnostics`} target="SettingsDiagnostics" />
+--- a/apps/mobile/app.config.test.ts
++++ b/apps/mobile/app.config.test.ts
+@@ -1,8 +1,4 @@
+-import { DEFAULT_HOSTED_APP_URL } from "@t3tools/shared/connectAuth";
+ import { afterEach, expect, it, vi } from "vite-plus/test";
+-
+-import appleAppSiteAssociation from "../web/public/.well-known/apple-app-site-association.json";
+-import assetLinks from "../web/public/.well-known/assetlinks.json";
+
+ // Keep config parsing independent of local env files and build credentials.
+ vi.mock("../../scripts/lib/public-config.ts", () => ({
+@@ -25,21 +21,12 @@
+   );
+ });
+
+-it.each([
+-  [undefined, "com.t3tools.t3code"],
+-  ["production", "com.t3tools.t3code"],
+-])("keeps the iOS and Android identifiers for APP_VARIANT=%j", async (value, identifier) => {
++it.each([undefined, "production"])("uses Infinity identifiers for APP_VARIANT=%j", async (value) => {
+   const config = await loadConfig(value);
+-  expect(config.ios?.bundleIdentifier).toBe(identifier);
+-  expect(config.android?.package).toBe(identifier);
+-  // Copied thread links open this app only while app.t3.codes lists it.
+-  const host = new URL(DEFAULT_HOSTED_APP_URL).host;
+-  expect(config.ios?.associatedDomains).toContain(`applinks:${host}`);
+-  expect(appleAppSiteAssociation.applinks.details[0]?.appIDs).toContain(
+-    `${config.ios?.appleTeamId}.${identifier}`,
+-  );
+-  expect(config.android?.intentFilters?.[0]?.data).toEqual([
+-    { scheme: "https", host, pathPrefix: "/threads/" },
+-  ]);
+-  expect(assetLinks.map((link) => link.target.package_name)).toContain(identifier);
++  expect(config.platforms).toEqual(["ios", "android"]);
++  expect(config.ios?.bundleIdentifier).toBe("dev.dynacom.t3infinity");
++  expect(config.android?.package).toBe(config.ios?.bundleIdentifier);
++  expect(config.ios?.appleTeamId).toBeUndefined();
++  expect(config.ios?.associatedDomains).toBeUndefined();
++  expect(config.android?.intentFilters).toBeUndefined();
+ });
