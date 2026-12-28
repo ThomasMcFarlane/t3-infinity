@@ -3220,7 +3220,7 @@ export function createMomentoApiClient({
     inboxSnapshot = null;
     validInboxFeeds = new WeakSet();
     for (const listener of inboxInvalidationListeners) {
-      try { listener(removed); } catch { /* A pane cannot prevent eviction in another. */ }
+      try { listener(new Set(removed)); } catch { /* A pane cannot prevent eviction in another. */ }
     }
   }
 
@@ -3473,11 +3473,13 @@ export function createMomentoApiClient({
 
   async function authedJson(path, options = {}) {
     const response = await authedFetch(path, options);
-    if (response.status === 401 || response.status === 403) resetTaskAuth();
     return readJsonResponse(response);
   }
 
   async function readJsonResponse(response) {
+    // Revoke the shared feed for all panes as soon as headers arrive, even if
+    // the project list or batch error body stalls or fails to decode.
+    if (response.status === 401 || response.status === 403) resetTaskAuth();
     const raw = await response.text();
     let parsed = null;
     if (raw) {
@@ -3877,7 +3879,6 @@ function validateMarkdownReviewPayloadSize(answersMap) {
 
   async function listProjects(signal, onEarlyError = null) {
     const response = await authedFetch("/api/v1/projects", { method: "GET", signal, onEarlyError });
-    if (response.status === 401 || response.status === 403) resetTaskAuth();
     const data = await readJsonResponse(response);
     const projects = Array.isArray(data) ? data : data?.items;
     // An empty list confirms removal only after a complete, valid response.
@@ -4256,7 +4257,8 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             throw err;
           }
           if (generation !== authGeneration) throw err;
-          if (err?.status === 404 || err?.status === 405) {
+          // Only an unsupported endpoint warrants session-wide per-project polling.
+          if (err?.status === 404 || err?.status === 405 || err?.status === 501) {
             batchOrchestratorStatusSupported = false;
             fallbackToPerProject = true;
             break;

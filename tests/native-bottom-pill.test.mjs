@@ -13947,6 +13947,50 @@ test("mo-waz2ge/mo-rr0n3q: persistent transient failure exhausts silent retries 
   host.cleanup();
 });
 
+test("mo-taxav0: project-list 403 in one pane clears another pane's open Inbox list", async (t) => {
+  let denied = false;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      if (url.endsWith("/projects")) {
+        return denied ? new Response(null, { status: 403 }) : Response.json([{ key: "private" }]);
+      }
+      return Response.json({ items: { private: {
+        project: "private", issues: [{ issue_id: "mo-private", title: "Private task", status: "in_progress" }],
+      } } });
+    },
+  });
+  client.listQuestions = async () => [];
+  const refreshes = [];
+  client.startLiveUpdates = ({ onRefresh }) => { refreshes.push(onRefresh); return () => {}; };
+  const panes = ["inbox", "all"].map((scope) => {
+    const host = makeStatefulReact();
+    t.after(() => host.cleanup());
+    const render = () => {
+      host.reset();
+      return NativeBottomPill({ React: host.React, jsx, apiClient: client, context: { scope } });
+    };
+    render();
+    host.flush();
+    return render;
+  });
+  await new Promise(setImmediate);
+  const active = (tree) => findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "own");
+  for (const render of panes) {
+    active(render()).props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.ok(findOne(render(), (n) => n.props?.["data-t3-pill-task-row"] === "mo-private"));
+  }
+  denied = true;
+  refreshes[0]();
+  await new Promise(setImmediate);
+  for (const render of panes) {
+    const tree = render();
+    assert.equal(active(tree), null);
+    assert.doesNotMatch(JSON.stringify(tree), /Private task|mo-private/);
+  }
+});
+
 test("mo-taxav0: an Inbox feed waiting on questions cannot restore a project removed by another pane", async (t) => {
   const host = makeStatefulReact();
   t.after(() => host.cleanup());

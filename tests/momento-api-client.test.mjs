@@ -1361,6 +1361,68 @@ function batchFixture(keys, label = "task") {
   }])) });
 }
 
+test("mo-taxav0: project-list 403 revokes every pane's feed before the error body arrives", async () => {
+  const body = Promise.withResolvers();
+  const readingBody = Promise.withResolvers();
+  let denied = false;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      if (!url.endsWith("/projects")) return batchFixture(["A", "B"]);
+      if (!denied) return Response.json([{ key: "A" }, { key: "B" }]);
+      return { ok: false, status: 403, text() { readingBody.resolve(); return body.promise; } };
+    },
+  });
+  const load = () => client.loadPinnedFeedData({ scope: "inbox" });
+  const feed = await load();
+  const notifications = [];
+  for (const pane of ["left", "right"]) {
+    client.subscribeInboxInvalidation((removed) => {
+      notifications.push([pane, [...removed], client.isInboxFeedCurrent(feed)]);
+      removed.clear(); // A pane cannot consume the next pane's notification.
+    });
+  }
+  denied = true;
+  const rejected = assert.rejects(load(), { status: 403 });
+  await readingBody.promise;
+  const beforeBody = notifications.slice();
+  body.resolve("Forbidden");
+  await rejected;
+  assert.deepEqual(beforeBody, [["left", ["A", "B"], false], ["right", ["A", "B"], false]]);
+  assert.deepEqual(notifications, beforeBody, "each pane receives the revocation exactly once");
+});
+
+test("mo-taxav0: 425 ms batches keep 201 projects batched across three refreshes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const keys = Array.from({ length: 201 }, (_, i) => `project-${i}`);
+  const requests = [];
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/projects")) return Response.json(keys.map((key) => ({ key })));
+      const projects = JSON.parse(init.body ?? "{}").projects;
+      requests.push([init.method, new URL(url).pathname, projects?.length]);
+      if (!projects) return Response.json({ issues: [] });
+      await new Promise((resolve) => setTimeout(resolve, 425));
+      return batchFixture(projects);
+    },
+  });
+  for (let refresh = 0; refresh < 3; refresh++) {
+    const pending = client.loadPinnedFeedData({ scope: "inbox" });
+    await new Promise(setImmediate);
+    t.mock.timers.tick(425);
+    await new Promise(setImmediate);
+    t.mock.timers.tick(425);
+    assert.deepEqual((await pending).allItems.map((item) => item.id), keys);
+    assert.deepEqual(requests.splice(0), [
+      ["POST", "/api/v1/orchestrator-status/batch", 200],
+      ["POST", "/api/v1/orchestrator-status/batch", 1],
+    ]);
+  }
+});
+
 test("mo-taxav0: slow and malformed batches never switch the client to per-project requests", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const batch = Promise.withResolvers();
@@ -1451,22 +1513,27 @@ for (const inbox of [false, true]) {
   });
 }
 
-test("mo-taxav0: cold batch 503 propagates and the next read recovers without per-project polling", async () => {
-  let calls = 0;
-  const client = createMomentoApiClient({
-    origin: "https://momento.example",
-    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
-    fetchImpl: async (url) => {
-      if (url.endsWith("/projects")) return Response.json([{ key: "one" }]);
-      assert.ok(url.endsWith("/orchestrator-status/batch"));
-      return ++calls === 1 ? new Response(null, { status: 503 }) : batchFixture(["one"]);
-    },
+for (const failure of ["timeout", 408, 503, 504]) {
+  test(`mo-taxav0: batch ${failure} propagates and the next read recovers without per-project polling`, async () => {
+    let calls = 0;
+    const client = createMomentoApiClient({
+      origin: "https://momento.example",
+      tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+      fetchImpl: async (url) => {
+        if (url.endsWith("/projects")) return Response.json([{ key: "one" }]);
+        assert.ok(url.endsWith("/orchestrator-status/batch"));
+        if (++calls > 1) return batchFixture(["one"]);
+        if (failure === "timeout") throw new DOMException("Request timed out", "TimeoutError");
+        return new Response(null, { status: failure });
+      },
+    });
+    await assert.rejects(client.loadPinnedFeedData({ scope: "inbox" }),
+      failure === "timeout" ? { name: "TimeoutError" } : { status: failure });
+    const feed = await client.loadPinnedFeedData({ scope: "inbox", reuseInbox: true });
+    assert.deepEqual(feed.activeTasks.map((item) => item.id), ["one"]);
+    assert.equal(calls, 2);
   });
-  await assert.rejects(client.loadPinnedFeedData({ scope: "inbox" }), { status: 503 });
-  const feed = await client.loadPinnedFeedData({ scope: "inbox", reuseInbox: true });
-  assert.deepEqual(feed.activeTasks.map((item) => item.id), ["one"]);
-  assert.equal(calls, 2);
-});
+}
 
 for (const lastStatus of [200, 503]) {
   test(`mo-taxav0: overlapping Inbox refresh rejects a removed project before ${lastStatus} commit`, async () => {
@@ -1506,8 +1573,8 @@ for (const lastStatus of [200, 503]) {
   });
 }
 
-test("mo-taxav0: loadInbox falls back to per-project getOrchestratorStatus on 404/405 and remembers fallback", async () => {
-  for (const fallbackStatus of [404, 405]) {
+test("mo-taxav0: loadInbox remembers per-project fallback on HTTP 404, 405 or 501", async () => {
+  for (const fallbackStatus of [404, 405, 501]) {
     let batchCalls = 0;
     let perProjectCalls = 0;
     const client = createMomentoApiClient({
@@ -1543,7 +1610,7 @@ test("mo-taxav0: loadInbox falls back to per-project getOrchestratorStatus on 40
 
     // Second call skips batch endpoint entirely and uses per-project endpoint.
     const second = await client.loadPinnedFeedData({ scope: "inbox", reuseInbox: false });
-    assert.equal(batchCalls, 1, "client must remember 404/405 fallback for session");
+    assert.equal(batchCalls, 1, `client must remember HTTP ${fallbackStatus} fallback for session`);
     assert.equal(perProjectCalls, 2);
     assert.deepEqual(second.allItems.map((i) => i.id), ["mo-fb-1"]);
   }
