@@ -158,6 +158,7 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   margin-top: 2px;
 }
 .t3-section-drag {
+  position: relative;
   display: flex;
   align-items: center;
   width: 100%;
@@ -207,23 +208,28 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 }
 
 .t3-section-actions {
+  /* Keep the buttons in the tab order without reserving a flex item or gap. */
+  position: absolute;
+  inset-inline-end: 0;
   display: inline-flex;
   flex: none;
   align-items: center;
   gap: 2px;
-  /* Reserve the two buttons' natural width so hover never shifts the label. */
-  width: max-content;
-  overflow: hidden;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 120ms ease;
 }
 .t3-section-drag:hover .t3-section-actions,
+.t3-section-drag:focus-within:not([data-pointer-toggle]) .t3-section-actions,
 .t3-section-drag:has(:focus-visible) .t3-section-actions,
 .t3-section-drag[data-menu-open="true"] .t3-section-actions,
 .t3-section-actions[data-menu-open="true"] {
+  position: static;
   opacity: 1;
   pointer-events: auto;
+  /* Hide immediately on exit so fading buttons never cover the returning count. */
+  @media (prefers-reduced-motion: no-preference) {
+    transition: opacity 120ms ease;
+  }
 }
 .t3-section-drag,
 .t3-section-label {
@@ -912,8 +918,7 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 }
 @media (prefers-reduced-motion: reduce) {
   .t3-orchestrator-toggle,
-  .t3-orchestrator-chevron,
-  .t3-section-actions {
+  .t3-orchestrator-chevron {
     transition: none;
   }
 }
@@ -930,6 +935,7 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
     pointer-events: auto;
   }
   .t3-section-actions {
+    position: static;
     opacity: 0.85;
     pointer-events: auto;
   }

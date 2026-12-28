@@ -1189,13 +1189,11 @@ test("chat-splits.css removes tree guide lines, uses focus-visible, adds section
   assert.match(css, /\.t3-orchestrator-chevron\s*\{[^}]*transform:\s*rotate\(0deg\)/);
   assert.match(css, /\.t3-orchestrator-chevron\[data-expanded="true"\][\s\S]*?transform:\s*rotate\(90deg\)/);
 
-  // 6. Never use :focus-within to trap hover controls or chevron after click; use :focus-visible.
+  // 6. Thread rows should not retain hover controls after a pointer click.
   assert.doesNotMatch(css, /\.t3-orchestrator-row:focus-within/);
   assert.doesNotMatch(css, /\.t3-custom-thread-row:focus-within/);
-  assert.doesNotMatch(css, /\.t3-section-drag:focus-within/);
   assert.doesNotMatch(css, /\.t3-compact-row:focus-within/);
   assert.match(css, /\.t3-orchestrator-row:has\(:focus-visible\)\s+\.t3-orchestrator-toggle/);
-  assert.match(css, /\.t3-section-drag:has\(:focus-visible\)\s+\.t3-section-actions/);
 
   // 4. Permanent sticky Inbox row at top (native compact row, no custom blue dot).
   assert.match(css, /\.t3-inbox-row\s*\{[^}]*position:\s*sticky;[^}]*top:\s*0;/);
@@ -1572,6 +1570,40 @@ test("CustomGroupCreator modal includes Compact mode checkbox and persists initi
   });
 });
 
+test("section counts have the full row until hover, focus, or an open menu needs the actions", () => {
+  const css = readFileSync(new URL("../src/chat-splits.css", import.meta.url), "utf8");
+  const resting = css.match(/^\.t3-section-actions\s*\{([^}]+)\}/m)?.[1];
+  assert.match(css, /\.t3-section-drag\s*\{[^}]*position:\s*relative;/);
+  assert.match(resting, /position:\s*absolute;/);
+  assert.match(resting, /opacity:\s*0;/);
+  assert.match(resting, /pointer-events:\s*none;/);
+  assert.match(css, /\.t3-section-drag > :first-child \.tabular-nums\s*\{[^}]*flex-shrink:\s*0;/);
+
+  for (const state of [":hover", ":focus-within:not([data-pointer-toggle])", ":has(:focus-visible)", '[data-menu-open="true"]']) {
+    const selector = `.t3-section-drag${state} .t3-section-actions`;
+    const rule = css.split("}").find((block) => block.includes(selector));
+    assert.match(rule, /position:\s*static;/, selector);
+    assert.match(rule, /opacity:\s*1;/, selector);
+    assert.match(rule, /pointer-events:\s*auto;/, selector);
+  }
+  assert.match(css, /@media\s*\(hover:\s*none\)[\s\S]*?\.t3-section-actions\s*\{[^}]*position:\s*static;/);
+});
+
+test("section toggles distinguish pointer clicks from keyboard focus until blur", () => {
+  withMemoryStorage(() => {
+    const jsx = (type, props, key) => ({ type, props, key });
+    const wrap = sectionDragWrap(jsx, "working", "hdr");
+    const currentTarget = { dataset: {} };
+    const target = { closest: (selector) => selector === "button[data-sidebar-row]" };
+    wrap.props.onClickCapture({ currentTarget, target, detail: 0 });
+    assert.equal(currentTarget.dataset.pointerToggle, undefined);
+    wrap.props.onClickCapture({ currentTarget, target, detail: 1 });
+    assert.equal(currentTarget.dataset.pointerToggle, "true");
+    wrap.props.onBlurCapture({ currentTarget });
+    assert.equal(currentTarget.dataset.pointerToggle, undefined);
+  });
+});
+
 test("sectionDragWrap renders only sort and three-dot menu buttons across all sections", () => {
   withMemoryStorage(() => {
     const jsx = (type, props, key) => ({ type, props, key });
@@ -1581,6 +1613,7 @@ test("sectionDragWrap renders only sort and three-dot menu buttons across all se
     for (const id of allIds) {
       const wrap = sectionDragWrap(jsx, id, "hdr");
       const actions = wrap.props.children[1];
+      assert.equal(wrap.props["data-menu-open"], "false");
       assert.ok(actions, `expected action wrapper for section ${id}`);
       assert.equal(actions.props.children.length, 2);
       const [sortBtn, menuBtn] = actions.props.children;
@@ -1618,6 +1651,7 @@ test("sectionDragWrap renders only sort and three-dot menu buttons across all se
       assert.equal(stopped, true);
       assert.equal(blurred, true);
       assert.equal(getSidebarState().openMenu?.id, id);
+      assert.equal(sectionDragWrap(jsx, id, "hdr").props["data-menu-open"], "true");
 
       // Re-clicking closes the menu.
       toggleSectionMenu(id);
