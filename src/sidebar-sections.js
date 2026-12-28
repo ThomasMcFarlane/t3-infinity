@@ -6290,7 +6290,7 @@ function renderIconPickerGrid(jsx, selectedIcon, onSelect, {
   }, "icon-picker-wrap");
 }
 
-export function CustomGroupCreator({ React, jsx, createPortal = null }) {
+export function CustomGroupCreator({ React, jsx, createPortal = null, showFooter = true }) {
   const sidebarState = typeof React.useSyncExternalStore === "function"
     ? useSidebarSections(React)
     : getSidebarState();
@@ -6316,8 +6316,9 @@ export function CustomGroupCreator({ React, jsx, createPortal = null }) {
 
   const hiddenRuleCount = getHiddenWhenEmptyBuiltInSections(sidebarState.hideWhenEmpty).length;
 
+  // Search still needs the section menu portal, but hides the footer controls.
   React.useEffect(() => {
-    if (typeof document === "undefined") return;
+    if (!showFooter || typeof document === "undefined") return;
     let mountedEl = null;
     let mountedVisibilityEl = null;
     let menuObserver = null;
@@ -6394,10 +6395,10 @@ export function CustomGroupCreator({ React, jsx, createPortal = null }) {
       if (mountedVisibilityEl?.parentNode) mountedVisibilityEl.parentNode.removeChild(mountedVisibilityEl);
       if (mountedEl?.parentNode) mountedEl.parentNode.removeChild(mountedEl);
     };
-  }, []);
+  }, [showFooter]);
 
   React.useEffect(() => {
-    if (typeof document === "undefined") return;
+    if (!showFooter || typeof document === "undefined") return;
     const scope = anchorRef.current?.closest?.('[data-slot="sidebar"], [data-app-sidebar], aside') ?? document;
     const visBtn = scope.querySelector('[data-t3-section-visibility-btn="true"]');
     if (!visBtn) return;
@@ -6408,7 +6409,7 @@ export function CustomGroupCreator({ React, jsx, createPortal = null }) {
     visBtn.className = hiddenRuleCount > 0
       ? "t3-footer-new-group-btn t3-footer-visibility-btn t3-footer-visibility-active"
       : "t3-footer-new-group-btn t3-footer-visibility-btn";
-  }, [hiddenRuleCount]);
+  }, [showFooter, hiddenRuleCount]);
 
   React.useEffect(() => {
     if (!openMenu || typeof document === "undefined") return;
@@ -6793,8 +6794,8 @@ export function CustomGroupCreator({ React, jsx, createPortal = null }) {
   });
 }
 
-export function customGroupCreatorRow(jsx, React, createPortal = null) {
-  return jsx(CustomGroupCreator, { React, jsx, createPortal }, "t3-custom-group-creator");
+export function customGroupCreatorRow(jsx, React, createPortal = null, { showFooter = true } = {}) {
+  return jsx(CustomGroupCreator, { React, jsx, createPortal, showFooter }, "t3-custom-group-creator");
 }
 
 function sortFilterIcon(jsx) {
@@ -6834,62 +6835,13 @@ function threeDotMenuIcon(jsx) {
   }, "icon");
 }
 
-function inputLevelIcon(jsx, topLevelOnly) {
-  return jsx("svg", {
-    className: "t3-section-input-level-icon",
-    viewBox: "0 0 16 16",
-    width: 13,
-    height: 13,
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: 1.5,
-    strokeLinecap: "round",
-    strokeLinejoin: "round",
-    "aria-hidden": true,
-    children: topLevelOnly
-      ? [
-          jsx("rect", { x: 2.5, y: 3, width: 11, height: 4, rx: 1 }, "top"),
-          jsx("path", { d: "M4.5 11.5h7", opacity: 0.35 }, "dim"),
-        ]
-      : [
-          jsx("rect", { x: 2.5, y: 2.5, width: 11, height: 3.5, rx: 0.8 }, "parent"),
-          jsx("path", { d: "M5 6v6h2.5" }, "stem"),
-          jsx("rect", { x: 7.5, y: 9.5, width: 6, height: 3.5, rx: 0.8 }, "child"),
-        ],
-  }, "icon");
-}
-
 function sectionActionButtons(jsx, id) {
   const isOpen = state.openMenu?.id === id;
   const openKind = isOpen ? (state.openMenu?.kind ?? "options") : null;
-  const inputLevel = getSectionInputLevel(id);
-  const topLevelOnly = inputLevel === "top-level";
-  const inputLevelLabel = topLevelOnly
-    ? "Needs input: Top-level only (click for subthreads)"
-    : "Needs input: Subthreads (click for top-level only)";
   return jsx("span", {
     className: "t3-section-actions",
     "data-menu-open": isOpen ? "true" : "false",
-    "data-t3-input-level": inputLevel,
     children: [
-      jsx("button", {
-        type: "button",
-        className: topLevelOnly
-          ? "t3-section-action-btn t3-section-input-level-btn t3-section-input-level-top"
-          : "t3-section-action-btn t3-section-input-level-btn",
-        "data-t3-section-input-level-btn": id,
-        "data-t3-input-level": inputLevel,
-        "aria-pressed": topLevelOnly,
-        "aria-label": inputLevelLabel,
-        title: inputLevelLabel,
-        draggable: false,
-        onClick: (event) => {
-          event.stopPropagation();
-          event.currentTarget?.blur?.();
-          toggleSectionInputLevel(id);
-        },
-        children: inputLevelIcon(jsx, topLevelOnly),
-      }, "input-level"),
       jsx("button", {
         type: "button",
         className: "t3-section-action-btn t3-section-sort-btn",

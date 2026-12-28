@@ -1553,20 +1553,32 @@ test("mo-sempen: the rounded strip clips its contents and the fixed tooltip leav
   assert.match(css, /\.t3-np-paused-control\s*\{[^}]*flex: none;[^}]*width: 28px;[^}]*height: 28px;/);
 });
 
-test("mo-sempen: pause bars contrast with both theme fills by at least 4.5:1", () => {
+test("mo-z8aefy: paused circle uses the approval tint and solid, high-contrast bars and border", () => {
   const css = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
   const rule = css.match(/\.t3-np-paused-button\s*\{([^}]+)\}/)[1];
-  const [, light, dark] = rule.match(/background: light-dark\((#\w+), (#\w+)\)/);
-  const [, bars] = rule.match(/color: (#\w+);/);
-  const luminance = (hex) => {
-    const [r, g, b] = hex.slice(1).match(/../g).map((pair) => {
-      const c = parseInt(pair, 16) / 255;
+  assert.match(rule, /border: 1px solid currentColor;/);
+  assert.match(rule, /border-radius: 999px;/);
+  assert.match(rule, /background: color-mix\(in srgb, var\(--ast-amber\) 14%, transparent\);/);
+  assert.match(css, /\.t3-np-paused-button:hover:not\(:disabled\),\s*\.t3-native-bottom-pill \.t3-np-paused-button:focus-visible\s*\{\s*background: color-mix\(in srgb, var\(--ast-amber\) 18%, transparent\);/);
+  assert.match(css, /\.t3-np-paused-button:focus-visible,[^{]*\{\s*outline: 2px solid var\(--ast-blue\);/);
+  const [, light, dark] = rule.match(/color: light-dark\((#[\da-f]{6}), (#[\da-f]{6})\);/);
+  const rgb = (hex) => hex.slice(1).match(/../g).map((pair) => parseInt(pair, 16));
+  const luminance = (channels) => {
+    const [r, g, b] = channels.map((channel) => {
+      const c = channel / 255;
       return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
     });
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
   };
-  for (const fill of [light, dark]) {
-    assert.ok((luminance(fill) + 0.05) / (luminance(bars) + 0.05) >= 4.5, fill);
+  // Composite the normal and interactive tints over the pill's fallback card colours.
+  for (const [bars, amber, card] of [[light, "#d97706", "#ffffff"], [dark, "#d4b04a", "#18181b"]]) {
+    const base = rgb(card);
+    for (const alpha of [0.14, 0.18]) {
+      const fill = rgb(amber).map((c, i) => c * alpha + base[i] * (1 - alpha));
+      const a = luminance(rgb(bars));
+      const b = luminance(fill);
+      assert.ok((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 4.5, `${bars} on ${card} at ${alpha}`);
+    }
   }
 });
 
@@ -7636,15 +7648,7 @@ test("mo-tda0su: expanded native bottom pill opens out of document flow as an up
   assert.match(pillCss, /@media\s*\(max-width:\s*400px\)\s*\{[\s\S]*?--t3-np-pad-top:\s*4px;[\s\S]*?--t3-np-pad-x:\s*4px;[\s\S]*?--t3-np-pad-bottom:\s*6px;/);
 });
 
-test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input, own, waiting) for 1 item and 2+ items, Back-to-list, and tab-switch reset", () => {
-  const fakeClient = {
-    async listQuestions() { return []; },
-    async listIssues() { return []; },
-    startLiveUpdates() { return () => {}; },
-    async answerQuestion() { return { ok: true }; },
-    async dismissQuestion() { return { ok: true }; },
-  };
-
+test("mo-ug8ly5 / mo-z8aefy: all tabs open lists first with one or multiple items and precede paused sync, voice and chevron", async () => {
   const makeQuestion = (id, title) => ({
     id,
     title,
@@ -7688,8 +7692,14 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
     lease: status === "blocked_on_owner" ? { principal: "worker-hq0", lease_id: `l-${id}` } : undefined,
   });
 
-  const runScenario = ({ label, questions, hostApprovals, issues, expectedApprovalCount, expectedQuestionCount }) => {
+  const runScenario = async ({ label, questions, hostApprovals, issues, expectedApprovalCount, expectedQuestionCount }) => {
     const host = makeStatefulReact();
+    let live;
+    const client = {
+      async listQuestions() { return questions; },
+      async listIssues() { return issues; },
+      startLiveUpdates(opts) { live = opts; return () => {}; },
+    };
     const hostApprovalsStore = createHostApprovalsStore();
     if (hostApprovals.length > 0) {
       hostApprovalsStore.publishThreadApprovals(
@@ -7706,22 +7716,31 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
         React: host.React,
         jsx,
         momentoOrigin: "https://momento.example.test",
-        apiClient: fakeClient,
+        apiClient: client,
+        voiceDockActive: true,
         hostApprovalsStore,
         openThread: (target) => opened.push(target),
         widgetId: `native-pill-list-first-${label}`,
-        context: { chatKey: "hq0:t-lf", threadId: "t-lf", environmentId: "hq0", projectKey: "ThomasMcFarlane/t3-infinity", scope: "thread" },
+        context: { chatKey: "hq0:t-lf", threadId: "t-lf", environmentId: "hq0", projectKey: "ThomasMcFarlane/t3-infinity", scope: "thread", currentActivity: "Working..." },
         initialExpanded: false,
-        initialQuestions: questions,
-        initialIssues: issues,
-        disableLiveUpdates: true,
       });
       host.flush();
       return out;
     };
 
+    render();
+    await new Promise(setImmediate);
+    live.onError(Object.assign(new Error("SSE HTTP 403"), { status: 403 }));
     let tree = render();
     assert.equal(tree.props["data-expanded"], "false", `${label}: starts collapsed`);
+    const bar = findOne(tree, (n) => n.props?.["data-t3-pill-bar"]);
+    const order = bar.props.children.map((child) =>
+      findOne(child, (n) => n.props?.["data-t3-pill-tab"])?.props["data-t3-pill-tab"] ?? child.props.className);
+    assert.deepEqual(order, [
+      "own", "ast-div", "waiting", "input", "approval",
+      "t3-np-paused-control", "t3-composer-voice-dock t3-np-voice-dock", "ast-chev",
+    ], label);
+    assert.equal(collectText(findOne(bar, (n) => n.props?.className === "lbl")), "Working...");
 
     // Exercise each counter from a fresh collapse before testing detail navigation.
     for (const [tab, list] of [["approval", "approvals"], ["input", "questions"], ["own", "tasks"], ["waiting", "tasks"]]) {
@@ -7739,6 +7758,10 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
       clickTab();
       assert.equal(tree.props["data-expanded"], "false");
     }
+
+    live.onOpen();
+    tree = render();
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-paused"]), null);
 
     // 1. Click Approvals tab -> ALWAYS renders list view first, NEVER detail
     findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "approval").props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -7883,7 +7906,7 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
   };
 
   // Scenario A: 1 item per tab (host approval)
-  runScenario({
+  await runScenario({
     label: "1-item-host",
     questions: [makeQuestion("q-single-1", "Single question")],
     hostApprovals: [makeHostApproval("req-single-1", "npm test")],
@@ -7896,7 +7919,7 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
   });
 
   // Scenario B: 1 item per tab (Momento approval)
-  runScenario({
+  await runScenario({
     label: "1-item-momento",
     questions: [
       makeQuestion("q-single-m1", "Single question M"),
@@ -7912,7 +7935,7 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
   });
 
   // Scenario C: 2+ items per tab (mixed host + Momento approvals)
-  runScenario({
+  await runScenario({
     label: "multi-item-mixed",
     questions: [
       makeQuestion("q-multi-1", "Question 1"),
