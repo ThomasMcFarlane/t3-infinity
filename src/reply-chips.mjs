@@ -19,12 +19,11 @@ const LINK_WHITESPACE_RE = /\s/;
 const LINK_TEMPLATE_CHAR_RE = /[<>{}]/;
 const MAX_UNWRAP_HREF_LENGTH = 2048;
 const MAX_UNWRAP_LABEL_LENGTH = 512;
-const REPLY_ID_ONLY_RE = /^\s*\[\[reply:\s*id=([^\s"\]]+)\s*\]\]\s*$/;
-const REPLY_QUOTE_ONLY_RE = /^\s*\[\[reply:\s*"((?:\\.|[^"\\])+)"\s*\]\]\s*$/;
-const REPLY_ID_AND_QUOTE_RE = /^\s*\[\[reply:\s*id=([^\s"\]]+)\s+"((?:\\.|[^"\\])+)"\s*\]\]\s*$/;
-const LEADING_REPLY_ID_ONLY_RE = /^\s*\[\[reply:\s*id=([^\s"\]]+)\s*\]\](?:[ \t]*:[ \t]*|[ \t]+|$)(.*)$/;
-const LEADING_REPLY_QUOTE_ONLY_RE = /^\s*\[\[reply:\s*"((?:\\.|[^"\\])+)"\s*\]\](?:[ \t]*:[ \t]*|[ \t]+|$)(.*)$/;
-const LEADING_REPLY_ID_AND_QUOTE_RE = /^\s*\[\[reply:\s*id=([^\s"\]]+)\s+"((?:\\.|[^"\\])+)"\s*\]\](?:[ \t]*:[ \t]*|[ \t]+|$)(.*)$/;
+const LEADING_REPLY_ID_ONLY_RE = /^\s*\[\[reply:\s*id=([^\s"\]]+)\s*\]\]/;
+const LEADING_REPLY_QUOTE_ONLY_RE = /^\s*\[\[reply:\s*"((?:\\.|[^"\\])+)"\s*\]\]/;
+const LEADING_REPLY_ID_AND_QUOTE_RE = /^\s*\[\[reply:\s*id=([^\s"\]]+)\s+"((?:\\.|[^"\\])+)"\s*\]\]/;
+// U+0085 is the only Unicode White_Space character missing from JavaScript's \s.
+const REPLY_SEPARATOR_RE = /^(?:[\s\u0085]*:[\s\u0085]*|[\s\u0085]+|$)/;
 const INCOMPLETE_REPLY_RE = /^\s*\[\[reply:/;
 const WIDGET_DIRECTIVE_START_RE = /^\[\[(pin-widget|unpin-widget|register-attention-feed|unregister-attention-feed):/;
 const WIDGET_ATTR_RE = /\s*([A-Za-z_][\w-]*)\s*=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^\s"'\]=]+))/y;
@@ -526,9 +525,9 @@ function buildBacktickRunIndex(text) {
   return { runsByLen, cursors: new Map() };
 }
 
-function findMatchingBacktickRun(text, start, runLen, index) {
+function findMatchingBacktickRun(start, runLen, index) {
   const positions = index.runsByLen.get(runLen);
-  if (!positions || positions.length < 2) return -1;
+  if (!positions) return -1;
   let cursor = index.cursors.get(runLen) ?? 0;
   while (cursor < positions.length && positions[cursor] <= start) {
     cursor += 1;
@@ -547,48 +546,52 @@ function isPrecededByUnescapedBang(text, index) {
   return backslashes % 2 === 0;
 }
 
-function unwrapBacktickedLinksInText(text) {
-  if (!text.includes("`") || !text.includes("](")) {
-    return text;
-  }
-  const index = buildBacktickRunIndex(text);
-  const len = text.length;
-  let out = "";
-  let plainStart = 0;
-  let changed = false;
-  let i = 0;
-
-  while (i < len) {
+// An opener must start in the requested range. Its matching delimiter may
+// be on a later line of the same paragraph. Escapes only apply outside code.
+function* codeSpans(text, index, start = 0, end = text.length) {
+  let i = start;
+  while (i < end) {
     const ch = text[i];
-    if (ch === "\\" && i + 1 < len) {
+    if (ch === "\\" && i + 1 < end) {
       i += 2;
       continue;
     }
     if (ch === "`") {
       let runEnd = i + 1;
-      while (runEnd < len && text[runEnd] === "`") runEnd += 1;
+      while (runEnd < end && text[runEnd] === "`") runEnd += 1;
       const runLen = runEnd - i;
-      const closePos = findMatchingBacktickRun(text, i, runLen, index);
+      const closePos = findMatchingBacktickRun(i, runLen, index);
       if (closePos === -1) {
         i = runEnd;
         continue;
       }
-      const spanEnd = closePos + runLen;
-      if (runLen === 1 && !isPrecededByUnescapedBang(text, i)) {
-        const rawInner = text.slice(runEnd, closePos);
-        const trimmedInner = rawInner.trim();
-        const parsed = rawInner.includes("\n") || rawInner.includes("\r") ? null : parseFullMarkdownLink(trimmedInner);
-        if (parsed && isUnwrappableLinkHref(parsed.rawHref)) {
-          out += text.slice(plainStart, i);
-          out += trimmedInner;
-          plainStart = spanEnd;
-          changed = true;
-        }
-      }
-      i = spanEnd;
+      yield { start: i, length: runLen, end: closePos + runLen };
+      i = closePos + runLen;
       continue;
     }
     i += 1;
+  }
+}
+
+function unwrapBacktickedLinksInText(text) {
+  if (!text.includes("`") || !text.includes("](")) {
+    return text;
+  }
+  const index = buildBacktickRunIndex(text);
+  let out = "";
+  let plainStart = 0;
+  let changed = false;
+  for (const span of codeSpans(text, index)) {
+    if (span.length !== 1 || isPrecededByUnescapedBang(text, span.start)) continue;
+    const rawInner = text.slice(span.start + 1, span.end - 1);
+    const trimmedInner = rawInner.trim();
+    const parsed = rawInner.includes("\n") || rawInner.includes("\r") ? null : parseFullMarkdownLink(trimmedInner);
+    if (parsed && isUnwrappableLinkHref(parsed.rawHref)) {
+      out += text.slice(plainStart, span.start);
+      out += trimmedInner;
+      plainStart = span.end;
+      changed = true;
+    }
   }
 
   if (!changed) return text;
@@ -765,32 +768,33 @@ export function unwrapBacktickedLinks(text) {
   return changed ? lines.join(lineEnding) : text;
 }
 
-/**
- * Parse a single line for a `[[reply:...]]` marker.
- * Returns `{ id, quote }` or `null` if the line is not a valid marker.
- */
-export function parseReplyMarkerLine(line) {
-  if (typeof line !== "string") return null;
-
-  let match = REPLY_ID_AND_QUOTE_RE.exec(line);
+function parseReplyPrefix(line) {
+  let match = LEADING_REPLY_ID_AND_QUOTE_RE.exec(line);
   if (match) {
     const quote = unescapeQuote(match[2]).trim();
-    return { id: match[1], quote: quote.length > 0 ? quote : null };
+    return { marker: { id: match[1], quote: quote || null }, rest: line.slice(match[0].length) };
   }
 
-  match = REPLY_ID_ONLY_RE.exec(line);
+  match = LEADING_REPLY_ID_ONLY_RE.exec(line);
   if (match) {
-    return { id: match[1], quote: null };
+    return { marker: { id: match[1], quote: null }, rest: line.slice(match[0].length) };
   }
 
-  match = REPLY_QUOTE_ONLY_RE.exec(line);
+  match = LEADING_REPLY_QUOTE_ONLY_RE.exec(line);
   if (match) {
     const quote = unescapeQuote(match[1]).trim();
     if (quote.length === 0) return null;
-    return { id: null, quote };
+    return { marker: { id: null, quote }, rest: line.slice(match[0].length) };
   }
 
   return null;
+}
+
+/** Parse a standalone `[[reply:...]]` marker, without a colon or body. */
+export function parseReplyMarkerLine(line) {
+  if (typeof line !== "string") return null;
+  const prefix = parseReplyPrefix(line);
+  return prefix?.rest.trim() === "" ? prefix.marker : null;
 }
 
 function trimBlockMarkdown(lines) {
@@ -807,36 +811,32 @@ function trimBlockMarkdown(lines) {
  * Returns `{ marker: { id, quote }, rest }` or `null`.
  */
 export function parseLeadingReplyMarker(line) {
-  if (typeof line !== "string") return null;
+  if (typeof line !== "string" || /[\r\n]/.test(line)) return null;
 
-  let match = LEADING_REPLY_ID_AND_QUOTE_RE.exec(line);
-  if (match) {
-    const quote = unescapeQuote(match[2]).trim();
-    return {
-      marker: { id: match[1], quote: quote.length > 0 ? quote : null },
-      rest: match[3] ?? "",
-    };
+  const prefix = parseReplyPrefix(line);
+  if (!prefix) return null;
+  const separator = REPLY_SEPARATOR_RE.exec(prefix.rest);
+  if (!separator) return null;
+  return { marker: prefix.marker, rest: prefix.rest.slice(separator[0].length) };
+}
+
+// Only a matching run in this paragraph can open a multiline code span.
+// Index each paragraph once so unmatched delimiters never rescan the suffix.
+function replyParagraph(lines, start) {
+  let end = start + 1;
+  while (end < lines.length && lines[end].trim() && !FENCE_OPEN_RE.test(lines[end])) end += 1;
+  const text = lines.slice(start, end).join("\n");
+  return { end, text, index: buildBacktickRunIndex(text), offset: 0, spanEnd: 0 };
+}
+
+function scanReplyCodeSpans(paragraph, line, body) {
+  const lineEnd = paragraph.offset + line.length;
+  // Skip marker metadata and any continuation of a span from a previous line.
+  const start = Math.max(lineEnd - body.length, paragraph.spanEnd);
+  for (const span of codeSpans(paragraph.text, paragraph.index, start, lineEnd)) {
+    paragraph.spanEnd = span.end;
   }
-
-  match = LEADING_REPLY_ID_ONLY_RE.exec(line);
-  if (match) {
-    return {
-      marker: { id: match[1], quote: null },
-      rest: match[2] ?? "",
-    };
-  }
-
-  match = LEADING_REPLY_QUOTE_ONLY_RE.exec(line);
-  if (match) {
-    const quote = unescapeQuote(match[1]).trim();
-    if (quote.length === 0) return null;
-    return {
-      marker: { id: null, quote },
-      rest: match[2] ?? "",
-    };
-  }
-
-  return null;
+  paragraph.offset = lineEnd + 1;
 }
 
 /**
@@ -852,8 +852,8 @@ export function parseReplyBlocks(text, { isStreaming = false } = {}) {
   if (typeof text !== "string") {
     return [{ reply: null, markdown: "" }];
   }
-  if (text.length === 0) {
-    return [{ reply: null, markdown: "" }];
+  if (!text.includes("[[reply:")) {
+    return [{ reply: null, markdown: text }];
   }
 
   const lines = text.split(/\r?\n/);
@@ -863,6 +863,7 @@ export function parseReplyBlocks(text, { isStreaming = false } = {}) {
   let hasMarker = false;
   let suppressedTrailing = false;
   let activeFence = null;
+  let paragraph = null;
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
@@ -876,14 +877,9 @@ export function parseReplyBlocks(text, { isStreaming = false } = {}) {
       continue;
     }
 
-    const fenceMatch = FENCE_OPEN_RE.exec(line);
-    if (fenceMatch) {
-      activeFence = fenceMatch[1] ?? fenceMatch[2];
-      currentLines.push(line);
-      continue;
-    }
-
-    const leading = parseLeadingReplyMarker(line);
+    if (paragraph && i >= paragraph.end) paragraph = null;
+    const inSpan = paragraph && paragraph.offset < paragraph.spanEnd;
+    const leading = inSpan ? null : parseLeadingReplyMarker(line);
     if (leading) {
       hasMarker = true;
       if (currentReply !== null || currentLines.some((item) => item.trim().length > 0)) {
@@ -893,16 +889,22 @@ export function parseReplyBlocks(text, { isStreaming = false } = {}) {
         });
       }
       currentReply = leading.marker;
-      currentLines = leading.rest.trim().length > 0 ? [leading.rest] : [];
-      continue;
-    }
-
-    if (isStreaming && isLastLine && INCOMPLETE_REPLY_RE.test(line)) {
+      currentLines = [];
+    } else if (!inSpan && isStreaming && isLastLine && INCOMPLETE_REPLY_RE.test(line)) {
       suppressedTrailing = true;
       continue;
     }
 
-    currentLines.push(line);
+    const body = leading?.rest ?? line;
+    if (!leading || body) currentLines.push(body);
+    const fenceMatch = FENCE_OPEN_RE.exec(body);
+    if (fenceMatch) {
+      activeFence = fenceMatch[1] ?? fenceMatch[2];
+      paragraph = null;
+    } else if (paragraph || body.includes("`")) {
+      paragraph ??= replyParagraph(lines, i);
+      scanReplyCodeSpans(paragraph, line, body);
+    }
   }
 
   if (!hasMarker && !suppressedTrailing) {

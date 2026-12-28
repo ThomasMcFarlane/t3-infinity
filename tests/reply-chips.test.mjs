@@ -77,6 +77,92 @@ test("parseLeadingReplyMarker parses standalone and inline leading markers with 
   assert.equal(parseLeadingReplyMarker("[[reply:id=msg-42"), null);
 });
 
+test("reply markers accept Unicode whitespace before a body, colon or line ending", () => {
+  for (const raw of ['[[reply:"And T3"]]', "[[reply:id=u-1]]", '[[reply:id=u-2 "And T3"]]']) {
+    const marker = parseReplyMarkerLine(raw);
+    for (const space of ["\u0085", "\u00a0", "\u2003", "\u2009", "\u202f", "\u3000", "\t\u00a0 "]) {
+      for (const separator of [space, space + ":" + space]) {
+        assert.deepEqual(parseLeadingReplyMarker(raw + separator + "Body: text"), { marker, rest: "Body: text" });
+      }
+      assert.deepEqual(parseReplyBlocks(raw + space + "\r\nIncluded ..."), [
+        { reply: marker, markdown: "Included ..." },
+      ]);
+    }
+    for (const separator of ["", "\u200b", "\n", "\r\n"]) {
+      assert.equal(parseLeadingReplyMarker(raw + separator + "Body"), null);
+    }
+  }
+});
+
+test("reply bodies starting with a fence protect examples until a matching close", () => {
+  for (const fence of ["```", "~~~~"]) {
+    const example = [
+      fence + "md",
+      '[[reply:"sample"]] example',
+      fence.slice(1),
+      fence[0] === "`" ? "~~~" : "```",
+      "[[reply:id=still-code]] example",
+      fence + fence[0],
+    ].join("\n");
+    const expected = [
+      { reply: { id: null, quote: "topic" }, markdown: example },
+      { reply: { id: "next", quote: null }, markdown: "After" },
+    ];
+    for (const separator of [" ", "\n", "\u00a0:\u2003"]) {
+      const text = '[[reply:"topic"]]' + separator + example + "\n[[reply:id=next]] After";
+      assert.deepEqual(parseReplyBlocks(text), expected);
+    }
+    const partial = fence + "md\n[[reply:id=in-progress";
+    assert.deepEqual(parseReplyBlocks("[[reply:id=topic]] " + partial, { isStreaming: true }), [
+      { reply: { id: "topic", quote: null }, markdown: partial },
+    ]);
+  }
+});
+
+test("multiline code spans protect leading markers and resume replies after the exact closer", () => {
+  for (const example of [
+    '`code\n[[reply:"sample"]] example\nend`',
+    'Use ``a `\n[[reply:"sample"]] ` still code\n[[reply:id=sample]] end`` here.',
+    "Use ```code\n[[reply:id=example]] end```, then `start\n[[reply:id=example]] end`",
+    "Use `code\n[[reply:id=sample]] end\\`",
+    "Use \\``code\n[[reply:id=sample]] end`",
+  ]) {
+    assert.deepEqual(parseReplyBlocks(example), [{ reply: null, markdown: example }]);
+    const text = '[[reply:id=u-1 "quote `"]]\u202f' + example + "\n[[reply:id=next]] After";
+    assert.deepEqual(parseReplyBlocks(text.replaceAll("\n", "\r\n")), [
+      { reply: { id: "u-1", quote: "quote `" }, markdown: example },
+      { reply: { id: "next", quote: null }, markdown: "After" },
+    ]);
+  }
+});
+
+test("escaped, unmatched and paragraph-separated backticks do not consume real replies", () => {
+  for (const [before, body] of [
+    ["Escaped \\`", "Body `"],
+    ["Unmatched ``", "Body `"],
+    ["Unmatched `", "Body"],
+    ["Previous `\n\n", "Body `"],
+    ["Previous `\n~~~\n`\n~~~", "Body"],
+  ]) {
+    assert.deepEqual(parseReplyBlocks(before + "\n[[reply:id=real]] " + body), [
+      { reply: null, markdown: before.trimEnd() },
+      { reply: { id: "real", quote: null }, markdown: body },
+    ]);
+  }
+});
+
+test("mixed code, Unicode separators and streaming text preserve only genuine replies", () => {
+  const span = "Use ``example\n[[reply:id=literal]] `\nend``";
+  const fence = "~~~md\n[[reply:id=literal]] `example\n~~~";
+  const text = "[[reply:id=one]]\u00a0" + span + "\n[[reply:id=two]]:\u2003" + fence
+    + "\n[[reply:id=three]] Done\n[[reply:partial";
+  assert.deepEqual(parseReplyBlocks(text, { isStreaming: true }), [
+    { reply: { id: "one", quote: null }, markdown: span },
+    { reply: { id: "two", quote: null }, markdown: fence },
+    { reply: { id: "three", quote: null }, markdown: "Done" },
+  ]);
+});
+
 test("parseReplyBlocks splits inline leading markers including consecutive Inbox-style paragraphs", () => {
   const inline = [
     '[[reply:"Back in k3s - need my artifacts login shit restored ASAP"]] Steered both pods back onto the cluster.',
