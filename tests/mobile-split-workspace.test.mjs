@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  canFitTree,
   close,
   dragRatio,
   edgeAt,
@@ -82,6 +83,15 @@ const stacked = place(a, b, a, "bottom");
 for (const height of [600, 800, 900]) {
   test(`vertical drags at ${height} dp leave both feeds and composers usable`, () => {
     const bounds = { ...box, height };
+    // When the full vertical stack cannot reserve a transcript, the workspace shows
+    // the active pane and retains the tree for the next larger viewport.
+    if (!canFitTree(stacked, bounds)) {
+      const active = visibleTree(stacked, b, false);
+      const { panes } = layoutTree(active, bounds);
+      assert.equal(panes.length, 1);
+      assert.ok(panes[0].box.height > 0);
+      return;
+    }
     const [line] = layoutTree(stacked, bounds).dividers;
     // Split controls and border, default Android AppBar, collapsed tablet composer.
     const headers = grip + 2 + (12 + 56 + 7);

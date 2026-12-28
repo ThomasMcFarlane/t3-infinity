@@ -1,6 +1,8 @@
 import { useLayoutEffect, useRef, useState, type ComponentRef, type ReactNode } from "react";
 import { PanResponder, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { PaneVisibleContext } from "./paneVisits";
 import {
+  canFitTree,
   close,
   dragRatio,
   edgeAt,
@@ -277,7 +279,10 @@ export function MobileSplitWorkspace({
   }
 
   // Keep the same keyed preview routes mounted across folds, including inactive drafts.
-  const { panes, dividers } = layoutTree(tree, { left: 0, top: 0, ...size });
+  // A vertical stack needs room for each pane header, composer and a transcript line.
+  // If the viewport cannot provide that, show the active pane while retaining the tree state.
+  const layoutTreeState = !expanded || size.width <= 0 || size.height <= 0 || canFitTree(tree, size) ? tree : state.current;
+  const { panes, dividers } = layoutTree(layoutTreeState, { left: 0, top: 0, ...size });
   const titles = new Map(choices.map((t) => [keyOf(t), t.title]));
   const multi = panes.length > 1;
   const cancel = () => setDragging(null);
@@ -384,10 +389,12 @@ export function MobileSplitWorkspace({
               </View>
             )}
             <View style={styles.flex} onTouchStart={() => !selected && onSelect(thread)}>
+              <PaneVisibleContext value={visiblePane}>
               {renderThread(thread, multi, (target) => {
                 // Accessibility actions can fire without a preceding touch to focus this pane.
                 commit(navigate(tree, thread, target), target);
               })}
+              </PaneVisibleContext>
             </View>
             {edge && (
               <View

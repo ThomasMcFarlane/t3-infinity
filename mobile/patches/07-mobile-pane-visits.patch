@@ -1,0 +1,37 @@
+--- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
++++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+@@ -20,7 +20,7 @@
+ import { useAtomMount, useAtomValue } from "@effect/atom-react";
+ import { mobilePreferencesAtom } from "../../state/preferences";
+ import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
+-import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-visits";
++import { createPaneVisits } from "../infinity/paneVisits";
+ import {
+   useChildThreadInputs,
+   useEnvironmentServerConfig,
+@@ -460,7 +460,7 @@
+   }).pipe(Atom.withLabel(`mobile-thread-visit-shell:${key}`));
+ });
+
+-const threadVisitTracker = createThreadVisitTracker({
++const useThreadVisit = createPaneVisits({
+   threadOpens,
+   threadShellAtom: (ref) => wakeAwareVisitShell(threadKey(ref)),
+   sessionGenerationAtom: environmentCatalog.sessionGenerationAtom,
+@@ -1515,12 +1515,10 @@
+   };
+   const showContent = props.showContent ?? true;
+   // Showing the thread counts as viewing it, before its live shell arrives too.
+-  useAtomMount(
+-    threadVisitTracker(
+-      showContent && !props.draftMode
+-        ? { environmentId: props.environmentId, threadId: props.selectedThread.id }
+-        : null,
+-    ),
++  useThreadVisit(
++    showContent && !props.draftMode
++      ? { environmentId: props.environmentId, threadId: props.selectedThread.id }
++      : null,
+   );
+   const layoutVariant = props.layoutVariant ?? "compact";
+   const isSplitLayout = layoutVariant !== "compact";

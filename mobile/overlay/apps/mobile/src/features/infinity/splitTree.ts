@@ -77,9 +77,9 @@ export function edgeAt(box: Box, x: number, y: number): Edge | null {
 }
 
 export const grip = 44;
-// One touch row each for split controls and transcript, two each for the
-// padded AppBar and collapsed tablet composer including its bottom inset.
-const minimumPaneHeight = 6 * grip;
+// Reserve the split controls, pane header, composer chrome and one transcript line.
+// The expanded editor can reach four lines, so its 184 dp row is included here.
+export const minimumPaneHeight = 46 + 75 + 184 + 1;
 const divider = 12;
 type Pane = { thread: Thread; box: Box };
 export type Divider = {
@@ -99,6 +99,10 @@ function minimum(tree: Tree, axis: "x" | "y"): number {
   const a = minimum(tree.first, axis);
   const b = minimum(tree.second, axis);
   return tree.axis === axis ? a + b + divider : Math.max(a, b);
+}
+
+export function canFitTree(tree: Tree, bounds: Box): boolean {
+  return minimum(tree, "y") <= bounds.height && minimum(tree, "x") <= bounds.width;
 }
 
 export function layoutTree(tree: Tree, bounds: Box) {
