@@ -1570,15 +1570,17 @@ test("CustomGroupCreator modal includes Compact mode checkbox and persists initi
   });
 });
 
-test("section actions reserve flow width so hover never shifts the chevron or count (mo-eovmwk)", () => {
+test("section actions overlay out of flow so counts stay flush right and hover never shifts the chevron (mo-f2hsst, mo-eovmwk)", () => {
   const css = readFileSync(new URL("../src/chat-splits.css", import.meta.url), "utf8");
   const resting = css.match(/^\.t3-section-actions\s*\{([^}]+)\}/m)?.[1];
+  assert.ok(resting, "expected .t3-section-actions rule");
   assert.match(css, /\.t3-section-drag\s*\{[^}]*position:\s*relative;/);
-  assert.match(resting, /position:\s*static;/);
-  assert.match(resting, /width:\s*max-content;/);
+  assert.match(resting, /position:\s*absolute;/);
+  assert.match(resting, /inset-inline-end:\s*20px;/);
   assert.match(resting, /opacity:\s*0;/);
   assert.match(resting, /pointer-events:\s*none;/);
-  assert.doesNotMatch(resting, /position:\s*absolute;/);
+  assert.doesNotMatch(resting, /position:\s*static;/);
+  assert.doesNotMatch(resting, /width:\s*max-content;/);
   assert.doesNotMatch(css, /@keyframes\s+t3-section-actions-reveal/);
   assert.match(css, /\.t3-section-drag > :first-child \.tabular-nums\s*\{[^}]*flex-shrink:\s*0;/);
   assert.match(css, /:has\(> \.tabular-nums:last-child\)::after\s*\{[^}]*content: "";[^}]*flex: 0 0 calc\(var\(--spacing\) \* 3\);/);
@@ -1590,9 +1592,13 @@ test("section actions reserve flow width so hover never shifts the chevron or co
     assert.ok(rule, selector);
     assert.match(rule, /opacity:\s*1;/, selector);
     assert.match(rule, /pointer-events:\s*auto;/, selector);
+    assert.doesNotMatch(rule, /position:\s*static;/, `${selector} must stay out of flow so chevron never shifts`);
+    const countSelector = `.t3-section-drag${state} > :first-child .tabular-nums`;
+    const countRule = css.split("}").find((block) => block.includes(countSelector) && block.includes("opacity: 0"));
+    assert.ok(countRule, `${countSelector} should fade out while overlaid`);
   }
   assert.match(css, /@media\s*\(hover:\s*none\)[\s\S]*?\.t3-section-actions\s*\{[^}]*position:\s*static;/);
-  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?\.t3-section-actions\s*\{[^}]*transition:\s*none;/);
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?\.t3-section-actions[\s\S]*?transition:\s*none;/);
 });
 
 test("orchestrator chevron toggle disables drag and stops pointerdown propagation inside draggable rows (mo-eovmwk)", () => {

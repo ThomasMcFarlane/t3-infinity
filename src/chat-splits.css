@@ -213,14 +213,16 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 }
 
 .t3-section-actions {
-  /* Reserve the two buttons' natural width so hover never shifts the chevron or count. */
-  position: static;
+  /* Keep action buttons out of flex flow at rest so counts and chevrons sit flush right. */
+  position: absolute;
+  inset-inline-end: 20px;
+  inset-block: 0;
   display: inline-flex;
   flex: none;
   align-items: center;
   gap: 2px;
-  width: max-content;
-  overflow: hidden;
+  padding-inline: 4px 2px;
+  background: linear-gradient(to right, transparent 0, var(--sidebar) 8px, var(--sidebar) 100%);
   opacity: 0;
   pointer-events: none;
   transition: opacity 120ms ease;
@@ -231,6 +233,15 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 .t3-section-actions[data-menu-open="true"] {
   opacity: 1;
   pointer-events: auto;
+}
+/* Hide the count visually when actions overlay it so digits never bleed through. */
+.t3-section-drag:hover > :first-child .tabular-nums,
+.t3-section-drag:focus-within:not([data-pointer-toggle]) > :first-child .tabular-nums,
+.t3-section-drag[data-menu-open="true"] > :first-child .tabular-nums {
+  opacity: 0;
+}
+.t3-section-drag > :first-child .tabular-nums {
+  transition: opacity 120ms ease;
 }
 .t3-section-drag,
 .t3-section-label {
@@ -920,7 +931,8 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 @media (prefers-reduced-motion: reduce) {
   .t3-orchestrator-toggle,
   .t3-orchestrator-chevron,
-  .t3-section-actions {
+  .t3-section-actions,
+  .t3-section-drag > :first-child .tabular-nums {
     transition: none;
   }
 }
@@ -938,8 +950,17 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   }
   .t3-section-actions {
     position: static;
+    inset-inline-end: auto;
+    inset-block: auto;
+    padding-inline: 0;
+    background: none;
     opacity: 0.85;
     pointer-events: auto;
+  }
+  .t3-section-drag:hover > :first-child .tabular-nums,
+  .t3-section-drag:focus-within:not([data-pointer-toggle]) > :first-child .tabular-nums,
+  .t3-section-drag[data-menu-open="true"] > :first-child .tabular-nums {
+    opacity: 1;
   }
 }
 
