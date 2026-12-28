@@ -48,6 +48,15 @@ class RuntimeVersionsPatcherTest(unittest.TestCase):
         self.assertIn("createRuntimeDetailsComponent(Z,$.jsx,$.jsxs,KP)", out)
         self.assertIn("(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:t.threadId,environmentId:t.environmentId})", out)
 
+    def test_tooltip_memo_tracks_the_thread_when_the_title_is_unchanged(self):
+        sample = (
+            "function MG(e){return t[49]!==n.title?(I=(0,Q.jsxs)(w,{title:n.title,footer:T,"
+            "children:[E,D,O,k,A,j,M,N,P,F]}),t[49]=n.title,t[50]=I):I=t[50]}"
+        )
+        out = PATCHER["transform_main_tooltip"](sample)
+        self.assertIn("t[49]!==n?", out)
+        self.assertIn("t[49]=n,", out)
+
     def test_transform_errors_on_missing_anchor(self):
         with self.assertRaises(ValueError):
             PATCHER["transform_main_tooltip"]("function other(){}")

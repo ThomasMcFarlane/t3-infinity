@@ -66,6 +66,19 @@ def transform_main_tooltip(code: str) -> str:
         raise ValueError(
             f"Expected one tooltip children anchor in main bundle, found {code.count(MAIN_TOOLTIP_CHILDREN_ANCHOR)}"
         )
+    # The tooltip now reads the thread's ID and environment as well as the
+    # title. Invalidate its compiled JSX cache when the thread changes.
+    start = code.index(def_anchor)
+    end = code.find("function ", code.index(MAIN_TOOLTIP_CHILDREN_ANCHOR))
+    if end == -1:
+        end = len(code)
+    tooltip = code[start:end]
+    if "t[49]!==n.title?" in tooltip:
+        if "t[49]=n.title," not in tooltip:
+            raise ValueError("Missing tooltip memo assignment")
+        tooltip = tooltip.replace("t[49]!==n.title?", "t[49]!==n?", 1)
+        tooltip = tooltip.replace("t[49]=n.title,", "t[49]=n,", 1)
+        code = code[:start] + tooltip + code[end:]
     code = code.replace(def_anchor, def_replacement, 1)
     code = code.replace(MAIN_TOOLTIP_CHILDREN_ANCHOR, MAIN_TOOLTIP_CHILDREN_REPLACEMENT, 1)
     return code

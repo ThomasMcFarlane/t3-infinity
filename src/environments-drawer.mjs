@@ -392,11 +392,7 @@ export function extractEnvironmentTelemetryMap(payload) {
   const map = new Map();
   if (!payload || typeof payload !== "object") return map;
 
-  const sources = [payload.nodes, payload.environments];
-  if (payload.environmentTelemetry && typeof payload.environmentTelemetry === "object") {
-    sources.push(payload.environmentTelemetry);
-  }
-  for (const source of sources) {
+  for (const source of [payload.nodes, payload.environments]) {
     if (!source || typeof source !== "object") continue;
     if (Array.isArray(source)) {
       for (const entry of source) {
@@ -700,11 +696,16 @@ function connectedOrigins(environments, primaryEnvironmentId) {
     if (!isEnvironmentEnabled(env) || isLocalEnvironmentEntry(env, primaryEnvironmentId)
         || !getEnvironmentConnectionStatus(env).connected) continue;
     const target = env.entry?.target ?? env.target;
-    const environmentId = [env.environmentId, env.id, env.entry?.environmentId]
-      .find(value => typeof value === "string" && value.trim())?.trim() ?? "";
+    const value = env.displayUrl || target?.httpBaseUrl;
+    const environmentId = env.environmentId ?? env.id ?? env.entry?.environmentId;
+    const label = env.label ?? env.environmentLabel ?? target?.label;
     origins.push({
+      origin: value,
       environmentId,
-      origin: env.displayUrl || target?.httpBaseUrl,
+      nodes: [
+        ...(typeof label === "string" && label.trim() ? [label.trim().toLowerCase()] : []),
+        ...extractHostnameNodeCandidates(value),
+      ],
     });
   }
   return origins;
