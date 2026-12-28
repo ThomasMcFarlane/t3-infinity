@@ -105,20 +105,102 @@ export { DEFAULT_DURATION_STOPS_SECS, resolveDurationControlSpec };
 const QUESTION_TIME_MINUTE_MS = 60_000;
 const QUESTION_TIME_HOUR_MS = 3_600_000;
 const QUESTION_TIME_DAY_MS = 86_400_000;
+const MAX_QUESTION_DATE_MS = 8_640_000_000_000_000;
+
+function readDateDigits(value, start, count) {
+  let result = 0;
+  for (let index = start; index < start + count; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 48 || code > 57) return -1;
+    result = result * 10 + code - 48;
+  }
+  return result;
+}
+
+function isLeapQuestionYear(year) {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+function daysInQuestionMonth(year, month) {
+  if (month === 2) return isLeapQuestionYear(year) ? 29 : 28;
+  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+  return 31;
+}
+
+function buildQuestionDateMs(year, month, day, hour, minute, second, millisecond, offsetMinutes) {
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, second, millisecond);
+  const timestamp = date.getTime() - offsetMinutes * 60_000;
+  return Number.isFinite(timestamp) && Math.abs(timestamp) <= MAX_QUESTION_DATE_MS ? timestamp : NaN;
+}
 
 function parseQuestionCreatedAtMs(createdAt) {
   if (typeof createdAt === "number") {
+    if (!Number.isFinite(createdAt) || Math.abs(createdAt) > MAX_QUESTION_DATE_MS) return NaN;
     return new Date(createdAt).getTime();
   }
-  if (typeof createdAt !== "string" || !createdAt.trim()) return NaN;
-  // Validate the written date separately. Applying an offset first can move
-  // a valid timestamp to a different UTC day, and Date rolls 30 Feb into March.
-  const calendar = createdAt.trim().match(/^\d{4}-\d{2}-\d{2}/)?.[0];
-  if (calendar) {
-    const midnight = new Date(calendar + "T00:00:00Z");
-    if (!Number.isFinite(midnight.getTime()) || !midnight.toISOString().startsWith(calendar)) return NaN;
+  if (typeof createdAt !== "string") return NaN;
+
+  const value = createdAt;
+  const length = value.length;
+  if (length < 10) return NaN;
+  const year = readDateDigits(value, 0, 4);
+  const month = readDateDigits(value, 5, 2);
+  const day = readDateDigits(value, 8, 2);
+  if (
+    year < 0
+    || value.charCodeAt(4) !== 45
+    || value.charCodeAt(7) !== 45
+    || month < 1
+    || month > 12
+    || day < 1
+    || day > daysInQuestionMonth(year, month)
+  ) return NaN;
+  if (length === 10) return buildQuestionDateMs(year, month, day, 0, 0, 0, 0, 0);
+  if (value.charCodeAt(10) !== 84 && value.charCodeAt(10) !== 32) return NaN;
+  if (length < 16 || value.charCodeAt(13) !== 58) return NaN;
+
+  const hour = readDateDigits(value, 11, 2);
+  const minute = readDateDigits(value, 14, 2);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return NaN;
+  let index = 16;
+  let second = 0;
+  let millisecond = 0;
+  if (value.charCodeAt(index) === 58) {
+    second = readDateDigits(value, index + 1, 2);
+    if (second < 0 || second > 59) return NaN;
+    index += 3;
+    if (value.charCodeAt(index) === 46) {
+      index += 1;
+      const fractionStart = index;
+      while (index < length) {
+        const code = value.charCodeAt(index);
+        if (code < 48 || code > 57) break;
+        if (index - fractionStart < 3) millisecond = millisecond * 10 + code - 48;
+        index += 1;
+      }
+      const fractionLength = index - fractionStart;
+      if (fractionLength < 1) return NaN;
+      while (index - fractionStart < 3) millisecond *= 10;
+    }
   }
-  return Date.parse(createdAt);
+
+  let offsetMinutes = 0;
+  const zone = value.charCodeAt(index);
+  if (zone === 90) {
+    if (index + 1 !== length) return NaN;
+  } else if (zone === 43 || zone === 45) {
+    if (index + 6 !== length || value.charCodeAt(index + 3) !== 58) return NaN;
+    const offsetHour = readDateDigits(value, index + 1, 2);
+    const offsetMinute = readDateDigits(value, index + 4, 2);
+    if (offsetHour < 0 || offsetHour > 23 || offsetMinute < 0 || offsetMinute > 59) return NaN;
+    offsetMinutes = offsetHour * 60 + offsetMinute;
+    if (zone === 45) offsetMinutes = -offsetMinutes;
+  } else {
+    return NaN;
+  }
+  return buildQuestionDateMs(year, month, day, hour, minute, second, millisecond, offsetMinutes);
 }
 
 function formatQuestionAskedTimeTitle(date) {
@@ -9046,13 +9128,18 @@ export function NativeBottomPill({
         if (evtType === "question.opened" || evtType === "question.created") {
           if (qId) {
             settledQuestionIdsRef.current.delete(qId);
+            const candidateCreatedAt = Object.prototype.hasOwnProperty.call(mergedTarget, "created_at")
+              ? mergedTarget.created_at
+              : evt?.created_at;
+            const hasValidCreatedAt = Number.isFinite(parseQuestionCreatedAtMs(candidateCreatedAt));
             const syntheticQuestion = {
               status: "open",
               prompts: [],
-              created_at: evt?.created_at,
               ...mergedTarget,
               id: qId,
             };
+            if (hasValidCreatedAt) syntheticQuestion.created_at = candidateCreatedAt;
+            else delete syntheticQuestion.created_at;
             const prevList = rawQuestionsRef.current;
             const index = prevList.findIndex((item) => item?.id === qId);
             let nextList = prevList;
@@ -9060,9 +9147,8 @@ export function NativeBottomPill({
               nextList = [syntheticQuestion, ...prevList];
             } else {
               // A repeat event may only carry a timestamp. Keep hydrated prompts and drafts.
-              const createdAt = syntheticQuestion.created_at;
-              if (createdAt !== prevList[index].created_at && Number.isFinite(parseQuestionCreatedAtMs(createdAt))) {
-                nextList = prevList.with(index, { ...prevList[index], created_at: createdAt });
+              if (hasValidCreatedAt && candidateCreatedAt !== prevList[index].created_at) {
+                nextList = prevList.with(index, { ...prevList[index], created_at: candidateCreatedAt });
               }
             }
             if (nextList !== prevList) {
