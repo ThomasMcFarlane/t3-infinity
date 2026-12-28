@@ -187,11 +187,16 @@ test("detectTranscriptCard recognises approval requests and statuses", () => {
   assert.equal(approval.entryKey, "momento:moa-sec999");
   assert.equal(formatCardLabel(approval), "Approval requested: Rotate staging API key");
 
-  const denied = detectTranscriptCard("Approval denied for agent-resource raise to 16GiB");
+  const denied = detectTranscriptCard(
+    "Approval denied for agent-resource raise to 16GiB",
+    { toolName: "agent-resource raise", explicitId: "req_deny1" },
+  );
   assert.ok(denied);
   assert.equal(denied.kind, "approval");
+  assert.equal(denied.id, "req_deny1");
   assert.equal(denied.status, "Declined");
 
+  assert.equal(detectTranscriptCard("Approval denied for agent-resource raise to 16GiB"), null);
   assert.equal(detectTranscriptCard("Normal shell command ls -la"), null);
 });
 
@@ -1080,7 +1085,7 @@ test("mo-ehbysv R3 #8: updateTranscriptCardStatus updates aria-label alongside t
   );
 });
 
-test("mo-ehbysv R3 #1: collapsed card resolves exact ID from liveState when title uniquely matches", () => {
+test("mo-ehbysv R3 #1 / mo-v9mt61 R10: collapsed ID-less card never binds to liveState purely by title", () => {
   const doc = makeFakeDoc();
   const root = doc.createElement("div");
 
@@ -1107,7 +1112,8 @@ test("mo-ehbysv R3 #1: collapsed card resolves exact ID from liveState when titl
 
   const card = root.querySelector("[data-t3-transcript-card]");
   assert.ok(card);
-  assert.equal(card.getAttribute("data-t3-card-id"), "moq-exact-42");
+  assert.equal(card.getAttribute("data-t3-card-id"), null);
+  assert.equal(card.getAttribute("data-t3-card-openable"), "false");
   assert.equal(card.getAttribute("data-t3-transcript-card"), "question");
 });
 
@@ -1193,18 +1199,18 @@ test("mo-ehbysv R4 #1: collapsed question row extracts real ID from React Fiber 
   const card2 = rowSharedBoth.querySelector("[data-t3-transcript-card]");
   assert.ok(card2);
   assert.equal(card2.getAttribute("data-t3-transcript-card"), "question");
-  assert.equal(card2.getAttribute("data-t3-card-id"), "moq-q-cutover");
+  assert.equal(card2.getAttribute("data-t3-card-id"), null, "ID-less card must never bind to a live question by title alone");
+  assert.equal(card2.getAttribute("data-t3-card-openable"), "false");
   card2.dispatch("click");
-  assert.equal(opened[1].kind, "question");
-  assert.equal(opened[1].id, "moq-q-cutover");
+  assert.equal(opened.length, 1);
 
   const card3 = rowSharedApprovalOnly.querySelector("[data-t3-transcript-card]");
   assert.ok(card3);
   assert.equal(card3.getAttribute("data-t3-transcript-card"), "question");
   assert.equal(card3.getAttribute("data-t3-card-id"), null);
+  assert.equal(card3.getAttribute("data-t3-card-openable"), "false", "ID-less question card must not be openable");
   card3.dispatch("click");
-  assert.equal(opened[2].kind, "question");
-  assert.equal(opened[2].id, null, "must never adopt unrelated approval ID");
+  assert.equal(opened.length, 1, "clicking ID-less question card must not dispatch a null target or open an unrelated list");
 
   const card4 = rowApprSharedQOnly.querySelector("[data-t3-transcript-card]");
   assert.ok(card4);
@@ -1685,6 +1691,1852 @@ test("mo-ehbysv R6: collapsing to a requirement within baseline CSS paddingBotto
   stopHighlight();
   assert.equal(scrollContainer.style.paddingBottom, "");
   assert.equal(scrollContainer.getAttribute("data-t3-highlight-clearance"), null);
+});
+
+test("mo-v9mt61: ordinary assistant prose mentioning agent-resource-broker, approval, secret_request, T3 Code, mo-xxxxxx produces zero banners", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // Exact shape of the owner screenshot message.
+  const assistantRow = doc.createElement("div");
+  assistantRow.setAttribute("data-timeline-row-id", "row-assistant-1");
+  assistantRow.setAttribute("data-message-role", "assistant");
+  assistantRow.setAttribute("aria-label", "T3 Code");
+  const p = doc.createElement("p");
+  p.textContent = "blacksky Orchestrator dispatched both UE 5.9 Shipping releases on the new 16 CPU / 48Gi runners: Windows x64 (mo-lqxlu0) and macOS Apple Silicon (mo-knw2db). .cluster Orchestrator also dispatched mo-usyjhk to emit human-readable project, thread, lineage links, and 4 GiB -> 16 GiB labels from agent-resource-broker.";
+  assistantRow.appendChild(p);
+  root.appendChild(assistantRow);
+
+  // Assistant prose mentioning approval requested, secret_request, and T3 Code.
+  const assistantRow2 = doc.createElement("div");
+  assistantRow2.setAttribute("data-message-role", "assistant");
+  const p2 = doc.createElement("p");
+  p2.textContent = "That approval requested in T3 Code uses secret_request and agent-resource-broker to track mo-abc123.";
+  assistantRow2.appendChild(p2);
+  root.appendChild(assistantRow2);
+
+  // Code block inside assistant message containing prose (not a JSON approval payload).
+  const codePre = doc.createElement("pre");
+  codePre.textContent = "agent-resource-broker status --task mo-usyjhk # approval requested";
+  assistantRow2.appendChild(codePre);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-prose" });
+  assert.equal(count, 0);
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
+
+  // Direct detectTranscriptCard checks on prose strings.
+  assert.equal(detectTranscriptCard(p.textContent), null);
+  assert.equal(detectTranscriptCard(p2.textContent), null);
+  assert.equal(detectTranscriptCard("Approval requested: T3 Code blacksky Orchestrator dispatched"), null);
+});
+
+test("mo-v9mt61: steer and peer-agent message rows produce zero inline approval/question banners", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // Steer row with collapsible toggle button mentioning agent-resource-broker.
+  const steerRow = doc.createElement("div");
+  steerRow.setAttribute("data-timeline-row-id", "row-steer-1");
+  const steerBtn = doc.createElement("button");
+  steerBtn.setAttribute("aria-expanded", "false");
+  steerBtn.textContent = ".cluster Orchestrator [P0 Update — mo-usyjhk (agent-resource-broker human-readable labels)]";
+  steerRow.appendChild(steerBtn);
+  root.appendChild(steerRow);
+
+  // Peer-agent message prefixed with [T3 Code: ...]
+  const peerRow = doc.createElement("div");
+  peerRow.setAttribute("data-steer-row", "true");
+  const peerBtn = doc.createElement("button");
+  peerBtn.setAttribute("aria-expanded", "false");
+  peerBtn.textContent = "[T3 Code: the agent in T3 thread \"mcp:launch:abc\" sent this message] Approval requested via secret_request";
+  peerRow.appendChild(peerBtn);
+  root.appendChild(peerRow);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-steer" });
+  assert.equal(count, 0);
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
+
+  assert.equal(
+    detectTranscriptCard("[T3 Code: peer agent] approval requested for secret_request mo-usyjhk"),
+    null,
+  );
+});
+
+test("mo-v9mt61: legitimate Momento ask_user_question and secret_request tool rows with real IDs still render and open exact item", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const qPre = doc.createElement("pre");
+  qPre.setAttribute("data-tool-name", "momento__ask_user_question");
+  qPre.textContent = JSON.stringify({
+    question_id: "moq-valid1",
+    title: "Choose build target",
+    status: "open",
+  });
+  root.appendChild(qPre);
+
+  const aPre = doc.createElement("pre");
+  aPre.setAttribute("data-tool-name", "secret_request");
+  aPre.textContent = JSON.stringify({
+    request_id: "req_valid2",
+    reason: "Rotate staging token",
+    status: "open",
+  });
+  root.appendChild(aPre);
+
+  const opened = [];
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-legit",
+    onOpenItem: (p) => opened.push(p),
+  });
+  assert.equal(count, 2);
+
+  const cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-valid1");
+  assert.equal(cards[0].getAttribute("data-t3-card-openable"), "true");
+  assert.equal(cards[1].getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(cards[1].getAttribute("data-t3-card-id"), "req_valid2");
+  assert.equal(cards[1].getAttribute("data-t3-card-openable"), "true");
+
+  cards[0].dispatch("click");
+  cards[1].dispatch("click");
+  assert.equal(opened.length, 2);
+  assert.equal(opened[0].kind, "question");
+  assert.equal(opened[0].id, "moq-valid1");
+  assert.equal(opened[1].kind, "approval");
+  assert.equal(opened[1].id, "req_valid2");
+  assert.equal(opened[1].entryKey, "host:req_valid2");
+});
+
+test("mo-v9mt61: clicking an ID-less approval card does not dispatch open event", () => {
+  const doc = makeFakeDoc();
+  const opened = [];
+  const unsub = subscribeOpenPillItem((p) => opened.push(p));
+  try {
+    const el = buildTranscriptCardElement(doc, {
+      kind: "approval",
+      id: null,
+      entryKey: null,
+      title: "Phantom approval",
+      status: "Open",
+    });
+    assert.equal(el.getAttribute("data-t3-card-openable"), "false");
+    el.dispatch("click");
+    assert.equal(opened.length, 0);
+  } finally {
+    unsub();
+  }
+});
+
+test("mo-v9mt61 R1 #1: hyphenated agent-resource approvals stay classified as approval and ID-less/expired rows are non-openable", () => {
+  const raiseCard = detectTranscriptCard("agent-resource raise · Increase memory to 16 GiB");
+  assert.ok(raiseCard);
+  assert.equal(raiseCard.kind, "approval");
+
+  const bareResourceCard = detectTranscriptCard("agent-resource: Increase memory to 16 GiB");
+  assert.ok(bareResourceCard);
+  assert.equal(bareResourceCard.kind, "approval");
+
+  const underscoreCard = detectTranscriptCard("agent_resource raise: Increase memory to 16 GiB");
+  assert.ok(underscoreCard);
+  assert.equal(underscoreCard.kind, "approval");
+
+  assert.equal(detectTranscriptCard("agent-resource-broker: emit human-readable labels"), null);
+
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  // ID-less native agent-resource approval toggle row must render as approval with openable=false.
+  const idlessRow = doc.createElement("div");
+  idlessRow.setAttribute("data-timeline-row-id", "row-r1-idless");
+  const idlessBtn = doc.createElement("button");
+  idlessBtn.setAttribute("aria-expanded", "false");
+  idlessBtn.textContent = "agent-resource raise · Request 16 GiB RAM";
+  idlessRow.appendChild(idlessBtn);
+  root.appendChild(idlessRow);
+
+  // Expired native approval card with real ID must render non-openable and never dispatch.
+  const expiredRow = doc.createElement("div");
+  expiredRow.setAttribute("data-timeline-row-id", "row-r1-expired");
+  const expiredPre = doc.createElement("pre");
+  expiredPre.setAttribute("data-tool-name", "agent-resource raise");
+  expiredPre.textContent = JSON.stringify({
+    request_id: "req_expired_r1",
+    reason: "Old memory raise",
+    status: "expired",
+  });
+  expiredRow.appendChild(expiredPre);
+  root.appendChild(expiredRow);
+
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r1-resource",
+    onOpenItem: (p) => opened.push(p),
+  });
+  assert.equal(count, 2);
+
+  const cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 2);
+
+  assert.equal(cards[0].getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(cards[0].getAttribute("data-t3-card-openable"), "false");
+  cards[0].dispatch("click");
+
+  assert.equal(cards[1].getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(cards[1].getAttribute("data-t3-card-id"), "req_expired_r1");
+  assert.equal(cards[1].getAttribute("data-t3-card-status"), "Expired");
+  assert.equal(cards[1].getAttribute("data-t3-card-openable"), "false");
+  cards[1].dispatch("click");
+
+  assert.equal(opened.length, 0);
+
+  // Transitioning a live open approval card to Expired must disable openability.
+  const liveExpiredEl = buildTranscriptCardElement(doc, {
+    kind: "approval",
+    id: "req_live_then_exp",
+    entryKey: "host:req_live_then_exp",
+    title: "Live approval",
+    status: "Open",
+  }, { onOpenItem: (p) => opened.push(p) });
+  assert.equal(liveExpiredEl.getAttribute("data-t3-card-openable"), "true");
+  updateTranscriptCardStatus(liveExpiredEl, "Expired");
+  assert.equal(liveExpiredEl.getAttribute("data-t3-card-openable"), "false");
+  liveExpiredEl.dispatch("click");
+  assert.equal(opened.length, 0);
+});
+
+test("mo-v9mt61 R1 #3: routine system events build.finished and issue.updated never create question cards", () => {
+  assert.equal(detectTranscriptCard("Build succeeded for release 2.4", { eventType: "build.finished" }), null);
+  assert.equal(detectTranscriptCard("Issue status moved to done", { eventType: "issue.updated" }), null);
+  assert.equal(detectTranscriptCard("Worker heartbeat ok", { eventType: "worker.heartbeat" }), null);
+
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const buildRow = doc.createElement("div");
+  buildRow.setAttribute("data-t3-system-event", "build.finished");
+  buildRow.textContent = "build.finished: green CI";
+  root.appendChild(buildRow);
+
+  const issueRow = doc.createElement("div");
+  issueRow.setAttribute("data-t3-system-event", "issue.updated");
+  issueRow.textContent = "issue.updated: assigned to owner";
+  root.appendChild(issueRow);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r1-sys" });
+  assert.equal(count, 0);
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
+});
+
+test("mo-v9mt61 R3: structured JSON secret_request tool_name classifies as approval with or without ID", () => {
+  const expiredWithMoqId = detectTranscriptCard(JSON.stringify({
+    tool_name: "secret_request",
+    request_id: "moq-json-approval",
+    status: "expired",
+  }));
+  assert.ok(expiredWithMoqId);
+  assert.equal(expiredWithMoqId.kind, "approval");
+  assert.equal(expiredWithMoqId.id, "moq-json-approval");
+  assert.equal(expiredWithMoqId.entryKey, "momento:moq-json-approval");
+  assert.equal(expiredWithMoqId.status, "Expired");
+
+  const idlessSecretRequest = detectTranscriptCard(JSON.stringify({
+    tool_name: "secret_request",
+    reason: "Rotate staging API key",
+    status: "open",
+  }));
+  assert.ok(idlessSecretRequest);
+  assert.equal(idlessSecretRequest.kind, "approval");
+  assert.equal(idlessSecretRequest.id, null);
+  assert.equal(idlessSecretRequest.entryKey, null);
+  assert.equal(idlessSecretRequest.status, "Open");
+
+  // Non-approval JSON tool names stay unaffected.
+  assert.equal(detectTranscriptCard(JSON.stringify({
+    tool_name: "shell_exec",
+    reason: "Run ls",
+    status: "open",
+  })), null);
+
+  const nonApprovalWithId = detectTranscriptCard(JSON.stringify({
+    tool_name: "shell_exec",
+    request_id: "moq-non-approval",
+    status: "expired",
+  }));
+  assert.ok(nonApprovalWithId);
+  assert.equal(nonApprovalWithId.kind, "question");
+
+  const questionJsonWithDecision = detectTranscriptCard(JSON.stringify({
+    tool_name: "momento__ask_user_question",
+    question_id: "moq-q-dec",
+    decision: "expired",
+  }));
+  assert.ok(questionJsonWithDecision);
+  assert.equal(questionJsonWithDecision.kind, "question");
+
+  // DOM card for expired moq-prefixed JSON secret_request must be non-openable approval.
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+  const row1 = doc.createElement("div");
+  row1.setAttribute("data-timeline-row-id", "row-r3-expired");
+  const pre = doc.createElement("pre");
+  pre.textContent = JSON.stringify({
+    tool_name: "secret_request",
+    request_id: "moq-json-approval",
+    status: "expired",
+  });
+  row1.appendChild(pre);
+  root.appendChild(row1);
+
+  const row2 = doc.createElement("div");
+  row2.setAttribute("data-timeline-row-id", "row-r3-idless");
+  const idlessPre = doc.createElement("pre");
+  idlessPre.textContent = JSON.stringify({
+    tool_name: "secret_request",
+    reason: "Rotate staging API key",
+    status: "open",
+  });
+  row2.appendChild(idlessPre);
+  root.appendChild(row2);
+
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r3-json",
+    onOpenItem: (p) => opened.push(p),
+  });
+  assert.equal(count, 2);
+
+  const cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-json-approval");
+  assert.equal(cards[0].getAttribute("data-t3-card-status"), "Expired");
+  assert.equal(cards[0].getAttribute("data-t3-card-openable"), "false");
+  cards[0].dispatch("click");
+
+  assert.equal(cards[1].getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(cards[1].getAttribute("data-t3-card-openable"), "false");
+  cards[1].dispatch("click");
+
+  assert.equal(opened.length, 0);
+});
+
+test("mo-v9mt61 R4: collapsed secret_request timeline work rows preserve tool metadata and classify as approval, never question", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  // 1. Collapsed button inside [data-tool-row][data-tool-name="secret_request"] wrapper
+  //    whose own button text has no `secret_request` prefix.
+  const row1 = doc.createElement("div");
+  row1.setAttribute("data-timeline-row-id", "row-r4-wrapper");
+  const wrap1 = doc.createElement("div");
+  wrap1.setAttribute("data-tool-row", "true");
+  wrap1.setAttribute("data-tool-name", "secret_request");
+  const btn1 = doc.createElement("button");
+  btn1.setAttribute("aria-expanded", "false");
+  btn1.textContent = "Rotate staging API key";
+  wrap1.appendChild(btn1);
+  row1.appendChild(wrap1);
+  root.appendChild(row1);
+
+  // 2. Collapsed button with React Fiber toolCall.name = "secret_request" and moq-prefixed ID
+  //    (plus status = "expired" -> non-openable approval, never opens Questions list).
+  const row2 = doc.createElement("div");
+  row2.setAttribute("data-timeline-row-id", "row-r4-fiber-expired");
+  const btn2 = doc.createElement("button");
+  btn2.setAttribute("aria-expanded", "false");
+  btn2.textContent = "Rotate production token";
+  btn2.__reactFiber$test = {
+    memoizedProps: {
+      toolCall: {
+        name: "secret_request",
+        output: JSON.stringify({ request_id: "moq-fiber-appr-exp", status: "expired" }),
+      },
+    },
+    return: null,
+  };
+  row2.appendChild(btn2);
+  root.appendChild(row2);
+
+  // 3. Collapsed button whose own fiber only has output JSON with moq- ID,
+  //    while the parent fiber frame holds tool_name = "secret_request".
+  const row3 = doc.createElement("div");
+  row3.setAttribute("data-timeline-row-id", "row-r4-fiber-parent-tool");
+  const btn3 = doc.createElement("button");
+  btn3.setAttribute("aria-expanded", "false");
+  btn3.textContent = "Grant deploy secret";
+  btn3.__reactFiber$test = {
+    memoizedProps: {
+      output: JSON.stringify({ request_id: "moq-fiber-appr-open", status: "open" }),
+    },
+    return: {
+      memoizedProps: {
+        tool_name: "secret_request",
+      },
+      return: null,
+    },
+  };
+  row3.appendChild(btn3);
+  root.appendChild(row3);
+
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r4-collapsed",
+    onOpenItem: (payload) => opened.push(payload),
+  });
+  assert.equal(count, 3);
+
+  const card1 = row1.querySelector("[data-t3-transcript-card]");
+  assert.ok(card1);
+  assert.equal(card1.getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(card1.getAttribute("data-t3-card-openable"), "false");
+  card1.dispatch("click");
+
+  const card2 = row2.querySelector("[data-t3-transcript-card]");
+  assert.ok(card2);
+  assert.equal(card2.getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(card2.getAttribute("data-t3-card-id"), "moq-fiber-appr-exp");
+  assert.equal(card2.getAttribute("data-t3-card-status"), "Expired");
+  assert.equal(card2.getAttribute("data-t3-card-openable"), "false");
+  card2.dispatch("click");
+
+  const card3 = row3.querySelector("[data-t3-transcript-card]");
+  assert.ok(card3);
+  assert.equal(card3.getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(card3.getAttribute("data-t3-card-id"), "moq-fiber-appr-open");
+  assert.equal(card3.getAttribute("data-t3-card-entry-key"), "momento:moq-fiber-appr-open");
+  assert.equal(card3.getAttribute("data-t3-card-openable"), "true");
+  card3.dispatch("click");
+
+  // Only the genuinely open, ID-backed approval emits an open event — strictly kind="approval",
+  // never kind="question" / Questions list.
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].kind, "approval");
+  assert.equal(opened[0].id, "moq-fiber-appr-open");
+  assert.equal(opened[0].entryKey, "momento:moq-fiber-appr-open");
+});
+
+test("mo-v9mt61 R5: list_tools/tool_search describing secret_request never create phantom approval banners", () => {
+  // 1. Direct detectTranscriptCard with discovery tool names.
+  assert.equal(
+    detectTranscriptCard('{"tool_name":"secret_request","description":"Request a secret"}', { toolName: "list_tools" }),
+    null,
+  );
+  assert.equal(
+    detectTranscriptCard('{"tool_name":"secret_request","description":"Request a secret"}', { toolName: "tool_search" }),
+    null,
+  );
+  assert.equal(
+    detectTranscriptCard(JSON.stringify({
+      tool_name: "tool_search",
+      result: { name: "secret_request", description: "Ask the user for a secret", inputSchema: { type: "object" } },
+    })),
+    null,
+  );
+  assert.equal(
+    detectTranscriptCard(JSON.stringify({
+      tool: "ais-mcp__list_tools",
+      tools: [{ name: "secret_request", description: "Ask the user for a secret" }],
+    })),
+    null,
+  );
+
+  // 2. DOM enhancement: collapsed buttons with discovery tool fibers or schema descriptors,
+  //    plus a <pre> block containing a tool_search JSON result mentioning secret_request.
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const row1 = doc.createElement("div");
+  row1.setAttribute("data-timeline-row-id", "row-r5-tool-search");
+  const btn1 = doc.createElement("button");
+  btn1.setAttribute("aria-expanded", "false");
+  btn1.textContent = "Search tools: secret_request";
+  btn1.__reactFiber$test = {
+    memoizedProps: {
+      toolCall: {
+        name: "tool_search",
+        result: {
+          tool_name: "secret_request",
+          description: "Request a secret from Cloudwarden",
+          inputSchema: { type: "object", properties: {} },
+        },
+      },
+    },
+    return: null,
+  };
+  row1.appendChild(btn1);
+  root.appendChild(row1);
+
+  const row2 = doc.createElement("div");
+  row2.setAttribute("data-timeline-row-id", "row-r5-list-tools");
+  const btn2 = doc.createElement("button");
+  btn2.setAttribute("aria-expanded", "false");
+  btn2.textContent = "List tools";
+  btn2.__reactFiber$test = {
+    memoizedProps: {
+      toolName: "list_tools",
+      output: JSON.stringify({
+        tools: [{ name: "secret_request", description: "Request a secret" }],
+      }),
+    },
+    return: null,
+  };
+  row2.appendChild(btn2);
+  root.appendChild(row2);
+
+  const row3 = doc.createElement("div");
+  row3.setAttribute("data-timeline-row-id", "row-r5-schema-descriptor");
+  const btn3 = doc.createElement("button");
+  btn3.setAttribute("aria-expanded", "false");
+  btn3.textContent = "secret_request schema";
+  btn3.__reactFiber$test = {
+    memoizedProps: {
+      result: {
+        name: "secret_request",
+        description: "Ask the user for a secret value",
+        inputSchema: { type: "object" },
+      },
+    },
+    return: null,
+  };
+  row3.appendChild(btn3);
+  root.appendChild(row3);
+
+  const row4 = doc.createElement("div");
+  row4.setAttribute("data-timeline-row-id", "row-r5-pre-tool-search");
+  const pre4 = doc.createElement("pre");
+  pre4.textContent = JSON.stringify({
+    tool_name: "tool_search",
+    results: [{ name: "secret_request", description: "Ask the user for a secret" }],
+  });
+  row4.appendChild(pre4);
+  root.appendChild(row4);
+
+  const row5 = doc.createElement("div");
+  row5.setAttribute("data-timeline-row-id", "row-r5-wrapper-list-tools");
+  const wrap5 = doc.createElement("div");
+  wrap5.setAttribute("data-tool-row", "true");
+  wrap5.setAttribute("data-tool-name", "list_tools");
+  const btn5 = doc.createElement("button");
+  btn5.setAttribute("aria-expanded", "false");
+  btn5.textContent = "secret_request description";
+  wrap5.appendChild(btn5);
+  row5.appendChild(wrap5);
+  root.appendChild(row5);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r5-discovery" });
+  assert.equal(count, 0);
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
+});
+
+test("mo-v9mt61 R5: request_approval · Deploy build classifies as approval and never opens Questions", () => {
+  const detected = detectTranscriptCard("request_approval · Deploy build");
+  assert.ok(detected);
+  assert.equal(detected.kind, "approval");
+
+  const detectedJson = detectTranscriptCard(JSON.stringify({
+    tool_name: "request_approval",
+    title: "Deploy build",
+    status: "open",
+  }));
+  assert.ok(detectedJson);
+  assert.equal(detectedJson.kind, "approval");
+
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+  const row = doc.createElement("div");
+  row.setAttribute("data-timeline-row-id", "row-r5-req-approval");
+  const btn = doc.createElement("button");
+  btn.setAttribute("aria-expanded", "false");
+  btn.textContent = "request_approval · Deploy build";
+  row.appendChild(btn);
+  root.appendChild(row);
+
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r5-req-approval",
+    onOpenItem: (payload) => opened.push(payload),
+  });
+  assert.equal(count, 1);
+
+  const card = row.querySelector("[data-t3-transcript-card]");
+  assert.ok(card);
+  assert.equal(card.getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(card.getAttribute("data-t3-card-openable"), "false");
+  card.dispatch("click");
+  assert.equal(opened.length, 0);
+});
+
+test("mo-v9mt61 R5: routine build events and generic JSON with request_id job-123 never create false question cards", () => {
+  assert.equal(
+    detectTranscriptCard("build.finished request_id: job-123"),
+    null,
+  );
+  assert.equal(
+    detectTranscriptCard(JSON.stringify({
+      event: "build.finished",
+      request_id: "job-123",
+      status: "completed",
+    })),
+    null,
+  );
+  assert.equal(
+    detectTranscriptCard(JSON.stringify({
+      request_id: "job-123",
+      title: "Run CI pipeline",
+      state: "pending",
+    })),
+    null,
+  );
+
+  // Genuine Momento IDs (moq-* / moa-*) still pass as before.
+  const realQuestion = detectTranscriptCard(JSON.stringify({
+    request_id: "moq-real-q1",
+    question: "Deploy now?",
+    status: "open",
+  }));
+  assert.ok(realQuestion);
+  assert.equal(realQuestion.kind, "question");
+  assert.equal(realQuestion.id, "moq-real-q1");
+
+  const realApproval = detectTranscriptCard(JSON.stringify({
+    request_id: "moa-real-a1",
+    title: "Approve production deploy",
+    status: "open",
+  }));
+  assert.ok(realApproval);
+  assert.equal(realApproval.kind, "approval");
+  assert.equal(realApproval.id, "moa-real-a1");
+
+  // DOM check: neither <pre> JSON nor fiber metadata with generic request_id: "job-123" creates a card.
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  const row1 = doc.createElement("div");
+  row1.setAttribute("data-timeline-row-id", "row-r5-build-json");
+  const pre1 = doc.createElement("pre");
+  pre1.textContent = JSON.stringify({
+    event: "build.finished",
+    request_id: "job-123",
+    status: "completed",
+  });
+  row1.appendChild(pre1);
+  root.appendChild(row1);
+
+  const row2 = doc.createElement("div");
+  row2.setAttribute("data-timeline-row-id", "row-r5-build-fiber");
+  const btn2 = doc.createElement("button");
+  btn2.setAttribute("aria-expanded", "false");
+  btn2.textContent = "Build job finished";
+  btn2.__reactFiber$test = {
+    memoizedProps: {
+      result: { request_id: "job-123", status: "completed" },
+    },
+    return: null,
+  };
+  row2.appendChild(btn2);
+  root.appendChild(row2);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r5-job-id" });
+  assert.equal(count, 0);
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
+});
+
+test("mo-v9mt61 R6 #1: nested tool metadata in list_files and list_events results never creates phantom cards", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 1. list_files result containing nested object mentioning secret_request
+  const row1 = doc.createElement("div");
+  row1.setAttribute("data-timeline-row-id", "row-r6-list-files-secret");
+  const btn1 = doc.createElement("button");
+  btn1.setAttribute("aria-expanded", "false");
+  btn1.textContent = "list_files · src/";
+  btn1.__reactFiber$test = {
+    memoizedProps: {
+      toolCall: {
+        name: "list_files",
+        result: {
+          files: [{ path: "src/secret_request.mjs", tool_name: "secret_request", kind: "approval" }],
+        },
+      },
+    },
+    return: null,
+  };
+  row1.appendChild(btn1);
+  root.appendChild(row1);
+
+  // 2. list_events result containing nested event referencing ask_user_question and request_approval
+  const row2 = doc.createElement("div");
+  row2.setAttribute("data-timeline-row-id", "row-r6-list-events");
+  const btn2 = doc.createElement("button");
+  btn2.setAttribute("aria-expanded", "false");
+  btn2.textContent = "list_events";
+  btn2.__reactFiber$test = {
+    memoizedProps: {
+      toolName: "list_events",
+      events: [{ tool_name: "ask_user_question", question_id: "moq-nested-evt", status: "open" }],
+      items: [{ tool_name: "request_approval", approval_id: "moa-nested-evt", status: "open" }],
+    },
+    return: null,
+  };
+  row2.appendChild(btn2);
+  root.appendChild(row2);
+
+  // 3. list_files with single-element result object (not even an array) containing tool_name: secret_request
+  const row3 = doc.createElement("div");
+  row3.setAttribute("data-timeline-row-id", "row-r6-list-files-obj");
+  const btn3 = doc.createElement("button");
+  btn3.setAttribute("aria-expanded", "false");
+  btn3.textContent = "list_files";
+  btn3.__reactFiber$test = {
+    memoizedProps: {
+      tool_name: "list_files",
+      output: { tool_name: "secret_request", description: "Request a secret" },
+    },
+    return: null,
+  };
+  row3.appendChild(btn3);
+  root.appendChild(row3);
+
+  // 4. <pre> JSON from list_events with nested items mentioning request_approval / ask_user_question
+  const row4 = doc.createElement("div");
+  row4.setAttribute("data-timeline-row-id", "row-r6-pre-list-events");
+  const pre4 = doc.createElement("pre");
+  pre4.textContent = JSON.stringify({
+    tool_name: "list_events",
+    events: [{ tool_name: "request_approval", approval_id: "moa-pre-evt" }],
+  });
+  row4.appendChild(pre4);
+  root.appendChild(row4);
+
+  // 5. Genuine open secret_request and ask_user_question rows in the same container still work.
+  const row5 = doc.createElement("div");
+  row5.setAttribute("data-timeline-row-id", "row-r6-real-q");
+  const btn5 = doc.createElement("button");
+  btn5.setAttribute("aria-expanded", "false");
+  btn5.textContent = "momento__ask_user_question · Ship release?";
+  btn5.__reactFiber$test = {
+    memoizedProps: {
+      toolCall: {
+        name: "momento__ask_user_question",
+        output: JSON.stringify({ question_id: "moq-r6-real", status: "open" }),
+      },
+    },
+    return: null,
+  };
+  row5.appendChild(btn5);
+  root.appendChild(row5);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r6-nested" });
+  assert.equal(count, 1);
+  const cards = root.querySelectorAll("[data-t3-transcript-card]");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(cards[0].getAttribute("data-t3-card-id"), "moq-r6-real");
+});
+
+test("mo-v9mt61 R6 #2: collapsed shell_exec rows with request_id job-123 never create false question cards", () => {
+  assert.equal(
+    detectTranscriptCard("request_id: job-123", { toolName: "shell_exec", explicitId: "job-123" }),
+    null,
+  );
+  assert.equal(
+    detectTranscriptCard(JSON.stringify({ tool_name: "shell_exec", request_id: "job-123", status: "completed" })),
+    null,
+  );
+
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 1. Collapsed shell_exec button with request_id: "job-123" in React Fiber
+  const row1 = doc.createElement("div");
+  row1.setAttribute("data-timeline-row-id", "row-r6-shell-fiber");
+  const btn1 = doc.createElement("button");
+  btn1.setAttribute("aria-expanded", "false");
+  btn1.textContent = "shell_exec · run build";
+  btn1.__reactFiber$test = {
+    memoizedProps: {
+      toolCall: {
+        name: "shell_exec",
+        output: JSON.stringify({ request_id: "job-123", status: "completed" }),
+      },
+    },
+    return: null,
+  };
+  row1.appendChild(btn1);
+  root.appendChild(row1);
+
+  // 2. Collapsed shell_exec with data-request-id="job-123" and data-tool-name="shell_exec"
+  const row2 = doc.createElement("div");
+  row2.setAttribute("data-timeline-row-id", "row-r6-shell-attr");
+  const btn2 = doc.createElement("button");
+  btn2.setAttribute("aria-expanded", "false");
+  btn2.setAttribute("data-tool-name", "shell_exec");
+  btn2.setAttribute("data-request-id", "job-123");
+  btn2.textContent = "shell_exec · finished";
+  row2.appendChild(btn2);
+  root.appendChild(row2);
+
+  // 3. Collapsed row with NO tool name and data-request-id="job-123"
+  const row3 = doc.createElement("div");
+  row3.setAttribute("data-timeline-row-id", "row-r6-generic-attr");
+  const btn3 = doc.createElement("button");
+  btn3.setAttribute("aria-expanded", "false");
+  btn3.setAttribute("data-request-id", "job-123");
+  btn3.textContent = "Request completed";
+  row3.appendChild(btn3);
+  root.appendChild(row3);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r6-shell" });
+  assert.equal(count, 0);
+  assert.equal(root.querySelectorAll("[data-t3-transcript-card]").length, 0);
+});
+
+test("mo-v9mt61 R6 #3: answered/resolved/closed/expired question cards are non-openable and never emit open events", () => {
+  const doc = makeFakeDoc();
+  const opened = [];
+
+  for (const terminalStatus of ["Answered", "Closed", "Expired", "Approved", "Declined"]) {
+    const el = buildTranscriptCardElement(doc, {
+      kind: "question",
+      id: `moq-term-${terminalStatus.toLowerCase()}`,
+      title: `Question ${terminalStatus}`,
+      status: terminalStatus,
+    }, { onOpenItem: (p) => opened.push(p) });
+    assert.equal(el.getAttribute("data-t3-card-openable"), "false", `${terminalStatus} question must be non-openable`);
+    el.dispatch("click");
+  }
+  assert.equal(opened.length, 0);
+
+  // Transitioning an initially open question card to Answered marks it non-openable and suppresses click.
+  const liveQ = buildTranscriptCardElement(doc, {
+    kind: "question",
+    id: "moq-live-to-answered",
+    title: "Live question",
+    status: "Open",
+  }, { onOpenItem: (p) => opened.push(p) });
+  assert.equal(liveQ.getAttribute("data-t3-card-openable"), "true");
+  updateTranscriptCardStatus(liveQ, "Answered");
+  assert.equal(liveQ.getAttribute("data-t3-card-openable"), "false");
+  liveQ.dispatch("click");
+  assert.equal(opened.length, 0);
+
+  // Genuine open question card still opens cleanly.
+  const openQ = buildTranscriptCardElement(doc, {
+    kind: "question",
+    id: "moq-still-open",
+    title: "Still open",
+    status: "Open",
+  }, { onOpenItem: (p) => opened.push(p) });
+  assert.equal(openQ.getAttribute("data-t3-card-openable"), "true");
+  openQ.dispatch("click");
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].kind, "question");
+  assert.equal(opened[0].id, "moq-still-open");
+});
+
+test("mo-v9mt61 R7 #1 & #2: genuine structured tool results preserve IDs and terminal request status beats outer tool lifecycle status", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 1. Genuine ask_user_question with structured object result + outer lifecycle status="completed"
+  const qRow = doc.createElement("div");
+  qRow.setAttribute("data-timeline-row-id", "row-r7-q-open");
+  const qBtn = doc.createElement("button");
+  qBtn.setAttribute("aria-expanded", "false");
+  qBtn.textContent = "momento__ask_user_question · Choose deployment plan";
+  qBtn.__reactProps$test = {
+    item: {
+      toolName: "momento__ask_user_question",
+      status: "completed",
+      result: { question_id: "moq-plans02", status: "open" },
+    },
+  };
+  qRow.appendChild(qBtn);
+  root.appendChild(qRow);
+
+  // 2. Genuine secret_request with structured object output + outer status="completed"
+  const sRow = doc.createElement("div");
+  sRow.setAttribute("data-timeline-row-id", "row-r7-secret-open");
+  const sBtn = doc.createElement("button");
+  sBtn.setAttribute("aria-expanded", "false");
+  sBtn.textContent = "secret_request · AWS_TOKEN";
+  sBtn.__reactProps$test = {
+    toolCall: {
+      name: "secret_request",
+      status: "completed",
+      output: { approval_id: "apr-sec01", status: "open" },
+    },
+  };
+  sRow.appendChild(sBtn);
+  root.appendChild(sRow);
+
+  // 3. Genuine request_approval with MCP content-block array result + outer status="completed" and inner status="expired"
+  const aRow = doc.createElement("div");
+  aRow.setAttribute("data-timeline-row-id", "row-r7-approval-expired");
+  const aBtn = doc.createElement("button");
+  aBtn.setAttribute("aria-expanded", "false");
+  aBtn.textContent = "request_approval · Production deploy";
+  aBtn.__reactProps$test = {
+    toolCall: {
+      name: "momento__request_approval",
+      status: "completed",
+      result: {
+        content: [{ type: "text", text: JSON.stringify({ approval_id: "apr-exp09", status: "expired" }) }],
+      },
+    },
+  };
+  aRow.appendChild(aBtn);
+  root.appendChild(aRow);
+
+  // 4. Answered question with outer lifecycle status="completed" and serialised inner status="answered"
+  const ansRow = doc.createElement("div");
+  ansRow.setAttribute("data-timeline-row-id", "row-r7-q-answered");
+  const ansBtn = doc.createElement("button");
+  ansBtn.setAttribute("aria-expanded", "false");
+  ansBtn.textContent = "momento__ask_user_question · Pick region";
+  ansBtn.__reactProps$test = {
+    item: {
+      toolName: "momento__ask_user_question",
+      status: "completed",
+      output: JSON.stringify({ question_id: "moq-closed10", status: "answered" }),
+    },
+  };
+  ansRow.appendChild(ansBtn);
+  root.appendChild(ansRow);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r7" });
+  assert.equal(count, 4);
+
+  const qCard = qRow.querySelector("[data-t3-transcript-card]");
+  assert.ok(qCard, "expected question card");
+  assert.equal(qCard.getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(qCard.getAttribute("data-t3-card-id"), "moq-plans02");
+  assert.equal(qCard.getAttribute("data-t3-card-status"), "Open");
+  assert.equal(qCard.getAttribute("data-t3-card-openable"), "true");
+
+  const sCard = sRow.querySelector("[data-t3-transcript-card]");
+  assert.ok(sCard, "expected secret_request approval card");
+  assert.equal(sCard.getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(sCard.getAttribute("data-t3-card-id"), "apr-sec01");
+  assert.equal(sCard.getAttribute("data-t3-card-status"), "Open");
+  assert.equal(sCard.getAttribute("data-t3-card-openable"), "true");
+
+  const aCard = aRow.querySelector("[data-t3-transcript-card]");
+  assert.ok(aCard, "expected expired approval card");
+  assert.equal(aCard.getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(aCard.getAttribute("data-t3-card-id"), "apr-exp09");
+  assert.equal(aCard.getAttribute("data-t3-card-status"), "Expired");
+  assert.equal(aCard.getAttribute("data-t3-card-openable"), "false");
+
+  const ansCard = ansRow.querySelector("[data-t3-transcript-card]");
+  assert.ok(ansCard, "expected answered question card");
+  assert.equal(ansCard.getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(ansCard.getAttribute("data-t3-card-id"), "moq-closed10");
+  assert.equal(ansCard.getAttribute("data-t3-card-status"), "Answered");
+  assert.equal(ansCard.getAttribute("data-t3-card-openable"), "false");
+});
+
+test("mo-v9mt61 R8: result ID beats earlier input ID, 5-block MCP results preserve ID/status, and pending wrappers never mask nested answered/expired status", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 1. Earlier ID in input/args must NOT beat the live request ID returned in result/output
+  const r1 = doc.createElement("div");
+  r1.setAttribute("data-timeline-row-id", "row-r8-input-vs-result");
+  const b1 = doc.createElement("button");
+  b1.setAttribute("aria-expanded", "false");
+  b1.textContent = "momento__request_approval · Deploy release";
+  b1.__reactProps$test = {
+    toolCall: {
+      name: "momento__request_approval",
+      status: "completed",
+      input: { parent_request_id: "apr-old001", note: "retrying apr-old001" },
+      output: JSON.stringify({ approval_id: "apr-live999", status: "open" }),
+    },
+  };
+  r1.appendChild(b1);
+  root.appendChild(r1);
+
+  // 2. Five-block MCP content array preserves answered question ID and terminal status
+  const r2 = doc.createElement("div");
+  r2.setAttribute("data-timeline-row-id", "row-r8-five-block");
+  const b2 = doc.createElement("button");
+  b2.setAttribute("aria-expanded", "false");
+  b2.textContent = "momento__ask_user_question · Pick colour";
+  b2.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      status: "completed",
+      result: {
+        content: [
+          { type: "text", text: "Block 1" },
+          { type: "text", text: "Block 2" },
+          { type: "text", text: "Block 3" },
+          { type: "text", text: "Block 4" },
+          { type: "text", text: JSON.stringify({ question_id: "moq-five05", status: "answered" }) },
+        ],
+      },
+    },
+  };
+  r2.appendChild(b2);
+  root.appendChild(r2);
+
+  // 3. Serialised pending wrapper around nested answered/expired status resolves to terminal status
+  const r3 = doc.createElement("div");
+  r3.setAttribute("data-timeline-row-id", "row-r8-pending-answered");
+  const b3 = doc.createElement("button");
+  b3.setAttribute("aria-expanded", "false");
+  b3.textContent = "momento__ask_user_question · Confirm region";
+  b3.__reactProps$test = {
+    item: {
+      toolName: "momento__ask_user_question",
+      output: JSON.stringify({
+        status: "pending",
+        result: { question_id: "moq-wrap01", status: "answered" },
+      }),
+    },
+  };
+  r3.appendChild(b3);
+  root.appendChild(r3);
+
+  const r4 = doc.createElement("div");
+  r4.setAttribute("data-timeline-row-id", "row-r8-pending-expired");
+  const b4 = doc.createElement("button");
+  b4.setAttribute("aria-expanded", "false");
+  b4.textContent = "secret_request · PROD_KEY";
+  b4.__reactProps$test = {
+    item: {
+      toolName: "secret_request",
+      output: JSON.stringify({
+        status: "pending",
+        approval: { approval_id: "apr-wrap02", status: "expired" },
+      }),
+    },
+  };
+  r4.appendChild(b4);
+  root.appendChild(r4);
+
+  const count = enhanceTranscriptContainer(root, { doc, chatKey: "hq0:thr-r8" });
+  assert.equal(count, 4);
+
+  const c1 = r1.querySelector("[data-t3-transcript-card]");
+  assert.equal(c1.getAttribute("data-t3-card-id"), "apr-live999");
+  assert.equal(c1.getAttribute("data-t3-card-openable"), "true");
+
+  const c2 = r2.querySelector("[data-t3-transcript-card]");
+  assert.equal(c2.getAttribute("data-t3-card-id"), "moq-five05");
+  assert.equal(c2.getAttribute("data-t3-card-status"), "Answered");
+  assert.equal(c2.getAttribute("data-t3-card-openable"), "false");
+
+  const c3 = r3.querySelector("[data-t3-transcript-card]");
+  assert.equal(c3.getAttribute("data-t3-card-id"), "moq-wrap01");
+  assert.equal(c3.getAttribute("data-t3-card-status"), "Answered");
+  assert.equal(c3.getAttribute("data-t3-card-openable"), "false");
+
+  const c4 = r4.querySelector("[data-t3-transcript-card]");
+  assert.equal(c4.getAttribute("data-t3-card-id"), "apr-wrap02");
+  assert.equal(c4.getAttribute("data-t3-card-status"), "Expired");
+  assert.equal(c4.getAttribute("data-t3-card-openable"), "false");
+});
+
+test("mo-v9mt61 R9: ID-less questions, deferred missing approvals, terminal Approved/Declined approvals, and prose status guard", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  // 1. ID-less question card must not be openable, must not dispatch null target, and becomes Closed once loaded
+  const r1 = doc.createElement("div");
+  r1.setAttribute("data-timeline-row-id", "row-r9-idless-q");
+  const b1 = doc.createElement("button");
+  b1.setAttribute("aria-expanded", "false");
+  b1.textContent = "momento__ask_user_question · Unmatched prompt";
+  r1.appendChild(b1);
+  root.appendChild(r1);
+
+  // 2. Missing approval transitions to Expired and non-openable after deferred questionsLoaded: true
+  const r2 = doc.createElement("div");
+  r2.setAttribute("data-timeline-row-id", "row-r9-missing-apr");
+  const b2 = doc.createElement("button");
+  b2.setAttribute("aria-expanded", "false");
+  b2.textContent = "request_approval · Deploy release";
+  b2.__reactProps$test = {
+    item: {
+      toolName: "request_approval",
+      output: JSON.stringify({ approval_id: "apr-missing-99", status: "open" }),
+    },
+  };
+  r2.appendChild(b2);
+  root.appendChild(r2);
+
+  // 3. Approved and Declined approvals are non-openable and never dispatch click events
+  const r3 = doc.createElement("div");
+  r3.setAttribute("data-timeline-row-id", "row-r9-approved");
+  const b3 = doc.createElement("button");
+  b3.setAttribute("aria-expanded", "false");
+  b3.textContent = "request_approval · Approved deploy";
+  b3.__reactProps$test = {
+    item: {
+      toolName: "request_approval",
+      output: JSON.stringify({ approval_id: "apr-ok-1", status: "approved" }),
+    },
+  };
+  r3.appendChild(b3);
+  root.appendChild(r3);
+
+  const r4 = doc.createElement("div");
+  r4.setAttribute("data-timeline-row-id", "row-r9-declined");
+  const b4 = doc.createElement("button");
+  b4.setAttribute("aria-expanded", "false");
+  b4.textContent = "request_approval · Declined deploy";
+  b4.__reactProps$test = {
+    item: {
+      toolName: "request_approval",
+      output: JSON.stringify({ approval_id: "apr-no-2", status: "declined" }),
+    },
+  };
+  r4.appendChild(b4);
+  root.appendChild(r4);
+
+  // 4. Prose "Previous status: answered" in title or reason must not parse as terminal status
+  const proseQ = detectTranscriptCard(
+    'momento__ask_user_question {"question_id":"moq-prose1","title":"Previous status: answered — confirm retry","status":"open"}',
+  );
+  assert.ok(proseQ);
+  assert.equal(proseQ.status, "Open");
+  const prosePlain = detectTranscriptCard(
+    "momento__ask_user_question\nquestion_id: moq-prose2\nreason: Previous status: answered during earlier run",
+  );
+  assert.ok(prosePlain);
+  assert.equal(prosePlain.status, "Open");
+
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r9",
+    onOpenItem: (item) => opened.push(item),
+    liveState: {
+      regularQuestions: [],
+      momentoApprovals: [],
+      hostApprovals: [],
+      questionsLoaded: true,
+      hasLoadError: false,
+    },
+  });
+  assert.equal(count, 4);
+
+  const c1 = r1.querySelector("[data-t3-transcript-card]");
+  assert.equal(c1.getAttribute("data-t3-card-status"), "Closed");
+  assert.equal(c1.getAttribute("data-t3-card-openable"), "false");
+  c1.dispatch("click");
+
+  const c2 = r2.querySelector("[data-t3-transcript-card]");
+  assert.equal(c2.getAttribute("data-t3-card-status"), "Expired");
+  assert.equal(c2.getAttribute("data-t3-card-openable"), "false");
+  c2.dispatch("click");
+
+  const c3 = r3.querySelector("[data-t3-transcript-card]");
+  assert.equal(c3.getAttribute("data-t3-card-status"), "Approved");
+  assert.equal(c3.getAttribute("data-t3-card-openable"), "false");
+  c3.dispatch("click");
+
+  const c4 = r4.querySelector("[data-t3-transcript-card]");
+  assert.equal(c4.getAttribute("data-t3-card-status"), "Declined");
+  assert.equal(c4.getAttribute("data-t3-card-openable"), "false");
+  c4.dispatch("click");
+
+  assert.equal(opened.length, 0, "none of ID-less, missing, approved, or declined cards may dispatch open events");
+});
+
+test("mo-v9mt61 R10: structured results ignore prose IDs, no title fallback matching, missing questions close after load, and comma prose never triggers terminal status", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  // 1. P0: Structured JSON result that intentionally omits ID must NOT pick up moq-/apr- from prose fields.
+  const r1 = doc.createElement("div");
+  r1.setAttribute("data-timeline-row-id", "row-r10-json-no-id");
+  const b1 = doc.createElement("button");
+  b1.setAttribute("aria-expanded", "false");
+  b1.textContent = "momento__ask_user_question · Follow up";
+  b1.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: JSON.stringify({
+        title: "Follow up on moq-old123 and apr-old456, status: answered",
+        status: "open",
+      }),
+    },
+  };
+  r1.appendChild(b1);
+  root.appendChild(r1);
+
+  // 2. P0: Companion prose MCP text block mentioning old ID must NOT override or supply ID when JSON block omits or has its own ID.
+  const r2 = doc.createElement("div");
+  r2.setAttribute("data-timeline-row-id", "row-r10-mcp-prose-before-json");
+  const b2 = doc.createElement("button");
+  b2.setAttribute("aria-expanded", "false");
+  b2.textContent = "momento__request_approval · Deploy release";
+  b2.__reactProps$test = {
+    toolCall: {
+      name: "momento__request_approval",
+      result: {
+        content: [
+          { type: "text", text: "Retrying after apr-stale01 failed earlier" },
+          { type: "text", text: JSON.stringify({ approval_id: "apr-real02", status: "open" }) },
+        ],
+      },
+    },
+  };
+  r2.appendChild(b2);
+  root.appendChild(r2);
+
+  const r3 = doc.createElement("div");
+  r3.setAttribute("data-timeline-row-id", "row-r10-mcp-prose-json-no-id");
+  const b3 = doc.createElement("button");
+  b3.setAttribute("aria-expanded", "false");
+  b3.textContent = "momento__ask_user_question · Retry choice";
+  b3.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      result: {
+        content: [
+          { type: "text", text: "Related to previous moq-stale99" },
+          { type: "text", text: JSON.stringify({ title: "Pick option", status: "open" }) },
+        ],
+      },
+    },
+  };
+  r3.appendChild(b3);
+  root.appendChild(r3);
+
+  // 3. P0: Historical card without matching ID must NOT bind to live question/approval sharing the exact same title.
+  const r4 = doc.createElement("div");
+  r4.setAttribute("data-timeline-row-id", "row-r10-title-collision");
+  const b4 = doc.createElement("button");
+  b4.setAttribute("aria-expanded", "false");
+  b4.textContent = "momento__ask_user_question · Confirm production deploy";
+  r4.appendChild(b4);
+  root.appendChild(r4);
+
+  // 4. P1: Missing question with a real ID stays Open while loading or on error, and closes once loaded without error.
+  const r5 = doc.createElement("div");
+  r5.setAttribute("data-timeline-row-id", "row-r10-missing-q");
+  const b5 = doc.createElement("button");
+  b5.setAttribute("aria-expanded", "false");
+  b5.textContent = "momento__ask_user_question · Missing question";
+  b5.__reactProps$test = {
+    item: {
+      toolName: "momento__ask_user_question",
+      output: JSON.stringify({ question_id: "moq-missing-77", status: "open" }),
+    },
+  };
+  r5.appendChild(b5);
+  root.appendChild(r5);
+
+  // Verify before questionsLoaded: missing question remains Open.
+  assert.equal(
+    resolveCardStatus(
+      { kind: "question", id: "moq-missing-77", status: "Open" },
+      { regularQuestions: [], questionsLoaded: false, hasLoadError: false },
+    ),
+    "Open",
+  );
+  assert.equal(
+    resolveCardStatus(
+      { kind: "question", id: "moq-missing-77", status: "Open" },
+      { regularQuestions: [], questionsLoaded: true, hasLoadError: true },
+    ),
+    "Open",
+  );
+  assert.equal(
+    resolveCardStatus(
+      { kind: "question", id: "moq-missing-77", status: "Open" },
+      { regularQuestions: [], questionsLoaded: true, hasLoadError: false },
+    ),
+    "Closed",
+  );
+
+  // 5. P1: Comma-delimited prose inside title/reason must NOT trigger terminal status.
+  const commaQ = detectTranscriptCard(
+    "momento__ask_user_question\nquestion_id: moq-comma-1\ntitle: Deploy service, status: answered",
+  );
+  assert.ok(commaQ);
+  assert.equal(commaQ.status, "Open");
+
+  const commaAppr = detectTranscriptCard(
+    "request_approval\napproval_id: apr-comma-2\nreason: Check rollback, decision: approved",
+  );
+  assert.ok(commaAppr);
+  assert.equal(commaAppr.status, "Open");
+
+  const commaDecline = detectTranscriptCard(
+    "request_approval\napproval_id: apr-comma-3\nreason: Review diff, decision: declined",
+  );
+  assert.ok(commaDecline);
+  assert.equal(commaDecline.status, "Open");
+
+  // Genuine start-of-line key-value field still triggers terminal status.
+  const realLineStatus = detectTranscriptCard(
+    "momento__ask_user_question\nquestion_id: moq-line-1\ntitle: Deploy service\nstatus: answered",
+  );
+  assert.ok(realLineStatus);
+  assert.equal(realLineStatus.status, "Answered");
+
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r10",
+    onOpenItem: (item) => opened.push(item),
+    liveState: {
+      regularQuestions: [
+        { id: "moq-unrelated-live", title: "Confirm production deploy", status: "open" },
+      ],
+      momentoApprovals: [
+        { id: "apr-real02", title: "Deploy release", status: "open" },
+      ],
+      hostApprovals: [],
+      questionsLoaded: true,
+      hasLoadError: false,
+    },
+  });
+  assert.equal(count, 5);
+
+  const c1 = r1.querySelector("[data-t3-transcript-card]");
+  assert.equal(c1.getAttribute("data-t3-card-id"), null);
+  assert.equal(c1.getAttribute("data-t3-card-status"), "Closed");
+  assert.equal(c1.getAttribute("data-t3-card-openable"), "false");
+
+  const c2 = r2.querySelector("[data-t3-transcript-card]");
+  assert.equal(c2.getAttribute("data-t3-card-id"), "apr-real02");
+  assert.equal(c2.getAttribute("data-t3-card-status"), "Open");
+  assert.equal(c2.getAttribute("data-t3-card-openable"), "true");
+
+  const c3 = r3.querySelector("[data-t3-transcript-card]");
+  assert.equal(c3.getAttribute("data-t3-card-id"), null);
+  assert.equal(c3.getAttribute("data-t3-card-status"), "Closed");
+  assert.equal(c3.getAttribute("data-t3-card-openable"), "false");
+
+  const c4 = r4.querySelector("[data-t3-transcript-card]");
+  assert.equal(c4.getAttribute("data-t3-card-id"), null);
+  assert.equal(c4.getAttribute("data-t3-card-status"), "Closed");
+  assert.equal(c4.getAttribute("data-t3-card-openable"), "false");
+
+  const c5 = r5.querySelector("[data-t3-transcript-card]");
+  assert.equal(c5.getAttribute("data-t3-card-id"), "moq-missing-77");
+  assert.equal(c5.getAttribute("data-t3-card-status"), "Closed");
+  assert.equal(c5.getAttribute("data-t3-card-openable"), "false");
+
+  c1.dispatch("click");
+  c3.dispatch("click");
+  c4.dispatch("click");
+  c5.dispatch("click");
+  assert.equal(opened.length, 0);
+
+  c2.dispatch("click");
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].id, "apr-real02");
+});
+
+test("mo-v9mt61 R11: title IDs never bind unrelated requests, serialised MCP envelopes unwrap nested JSON, and approval wording never flips questions into expired approvals", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const opened = [];
+
+  // 1. P0: Question/approval JSON whose title/prompt/reason mentions unrelated moq-/apv-/moa-/apr- IDs
+  //    keeps its own explicit ID (or null if ID-less) and NEVER opens the prose-referenced ID.
+  const idlessWithRefs = detectTranscriptCard(
+    JSON.stringify({
+      title: "Follow up on moq-other123, apv-other456, moa-other789, apr-other000?",
+      prompt: "Related to moq-prompt1 and moa-prompt2",
+      reason: "Replacing apr-reason9",
+      status: "open",
+    }),
+    { toolName: "momento__ask_user_question" },
+  );
+  assert.ok(idlessWithRefs);
+  assert.equal(idlessWithRefs.kind, "question");
+  assert.equal(idlessWithRefs.id, null, "ID-less JSON must never extract IDs from title/prompt/reason prose");
+
+  const ownIdWithRefs = detectTranscriptCard(
+    JSON.stringify({
+      question_id: "moq-own001",
+      title: "Approve moa-unrelated9 and apv-unrelated8?",
+      reason: "References apr-unrelated7 in prose",
+      status: "open",
+    }),
+    { toolName: "momento__ask_user_question" },
+  );
+  assert.ok(ownIdWithRefs);
+  assert.equal(ownIdWithRefs.kind, "question");
+  assert.equal(ownIdWithRefs.id, "moq-own001");
+
+  const approvalWithSecretRequestId = detectTranscriptCard(
+    JSON.stringify({
+      secret_request_id: "apr-secret123",
+      title: "Rotate key referenced by moq-other555",
+      status: "open",
+    }),
+  );
+  assert.ok(approvalWithSecretRequestId);
+  assert.equal(approvalWithSecretRequestId.kind, "approval");
+  assert.equal(approvalWithSecretRequestId.id, "apr-secret123");
+
+  // 2. P1: Serialised MCP JSON envelope string (`JSON.stringify({ content: [{ type: "text", text: JSON.stringify(...) }] })`)
+  //    and multi-block MCP envelope with companion prose preserve structured id, kind, title, and status.
+  const mcpSingleSerialized = JSON.stringify({
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          question_id: "moq-mcp-ser-1",
+          title: "Pick deployment target",
+          status: "open",
+        }),
+      },
+    ],
+  });
+  const mcpSingleCard = detectTranscriptCard(mcpSingleSerialized, { toolName: "momento__ask_user_question" });
+  assert.ok(mcpSingleCard);
+  assert.equal(mcpSingleCard.kind, "question");
+  assert.equal(mcpSingleCard.id, "moq-mcp-ser-1");
+  assert.equal(mcpSingleCard.title, "Pick deployment target");
+  assert.equal(mcpSingleCard.status, "Open");
+
+  const mcpMultiSerialized = JSON.stringify({
+    content: [
+      {
+        type: "text",
+        text: "Companion prose mentioning stale moq-stale99 and apr-stale88",
+      },
+      {
+        type: "text",
+        text: JSON.stringify({
+          question_id: "moq-mcp-multi-2",
+          title: "Confirm approval wording for apv-prose77 and moa-prose66",
+          status: "answered",
+        }),
+      },
+    ],
+  });
+  const mcpMultiCard = detectTranscriptCard(mcpMultiSerialized, { toolName: "momento__ask_user_question" });
+  assert.ok(mcpMultiCard);
+  assert.equal(mcpMultiCard.kind, "question");
+  assert.equal(mcpMultiCard.id, "moq-mcp-multi-2");
+  assert.equal(mcpMultiCard.title, "Confirm approval wording for apv-prose77 and moa-prose66");
+  assert.equal(mcpMultiCard.status, "Answered");
+
+  // Via React Fiber stringified MCP result (exercises inspectFiberStringForIdAndStatus).
+  const rMcpFiber = doc.createElement("div");
+  rMcpFiber.setAttribute("data-timeline-row-id", "row-r11-mcp-fiber");
+  const bMcpFiber = doc.createElement("button");
+  bMcpFiber.setAttribute("aria-expanded", "false");
+  bMcpFiber.textContent = "momento__ask_user_question · Pick deployment target";
+  bMcpFiber.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      result: mcpSingleSerialized,
+    },
+  };
+  rMcpFiber.appendChild(bMcpFiber);
+  root.appendChild(rMcpFiber);
+
+  const rMcpMultiFiber = doc.createElement("div");
+  rMcpMultiFiber.setAttribute("data-timeline-row-id", "row-r11-mcp-multi-fiber");
+  const bMcpMultiFiber = doc.createElement("button");
+  bMcpMultiFiber.setAttribute("aria-expanded", "false");
+  bMcpMultiFiber.textContent = "momento__ask_user_question · Confirm approval wording";
+  bMcpMultiFiber.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: mcpMultiSerialized,
+    },
+  };
+  rMcpMultiFiber.appendChild(bMcpMultiFiber);
+  root.appendChild(rMcpMultiFiber);
+
+  // 3. P1: Valid ask_user_question mentioning apv-... / moa-... / "approval" in title/prompt
+  //    stays kind="question" and NEVER becomes an Expired approval.
+  const rQuestionWithApprovalProse = doc.createElement("div");
+  rQuestionWithApprovalProse.setAttribute("data-timeline-row-id", "row-r11-q-approval-prose");
+  const bQuestionWithApprovalProse = doc.createElement("button");
+  bQuestionWithApprovalProse.setAttribute("aria-expanded", "false");
+  bQuestionWithApprovalProse.textContent = "momento__ask_user_question · Approval check for apv-123";
+  bQuestionWithApprovalProse.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      output: JSON.stringify({
+        question_id: "moq-q-still-q",
+        title: "Need your approval decision on apv-123 / moa-456 / apr-789?",
+        status: "open",
+      }),
+    },
+  };
+  rQuestionWithApprovalProse.appendChild(bQuestionWithApprovalProse);
+  root.appendChild(rQuestionWithApprovalProse);
+
+  const count = enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r11",
+    onOpenItem: (item) => opened.push(item),
+    liveState: {
+      regularQuestions: [
+        { id: "moq-mcp-ser-1", title: "Pick deployment target", status: "open" },
+        { id: "moq-q-still-q", title: "Need your approval decision on apv-123 / moa-456 / apr-789?", status: "open" },
+      ],
+      momentoApprovals: [],
+      hostApprovals: [],
+      questionsLoaded: true,
+      hasLoadError: false,
+    },
+  });
+  assert.equal(count, 3);
+
+  const c1 = rMcpFiber.querySelector("[data-t3-transcript-card]");
+  assert.equal(c1.getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(c1.getAttribute("data-t3-card-id"), "moq-mcp-ser-1");
+  assert.equal(c1.getAttribute("data-t3-card-status"), "Open");
+  assert.equal(c1.getAttribute("data-t3-card-openable"), "true");
+
+  const c2 = rMcpMultiFiber.querySelector("[data-t3-transcript-card]");
+  assert.equal(c2.getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(c2.getAttribute("data-t3-card-id"), "moq-mcp-multi-2");
+  assert.equal(c2.getAttribute("data-t3-card-status"), "Answered");
+  assert.equal(c2.getAttribute("data-t3-card-openable"), "false");
+
+  const c3 = rQuestionWithApprovalProse.querySelector("[data-t3-transcript-card]");
+  assert.equal(c3.getAttribute("data-t3-transcript-card"), "question");
+  assert.equal(c3.getAttribute("data-t3-card-id"), "moq-q-still-q");
+  assert.equal(c3.getAttribute("data-t3-card-status"), "Open");
+  assert.equal(c3.getAttribute("data-t3-card-openable"), "true");
+
+  c1.dispatch("click");
+  c2.dispatch("click");
+  c3.dispatch("click");
+  assert.equal(opened.length, 2);
+  assert.equal(opened[0].kind, "question");
+  assert.equal(opened[0].id, "moq-mcp-ser-1");
+  assert.equal(opened[1].kind, "question");
+  assert.equal(opened[1].id, "moq-q-still-q");
+});
+
+test("R12 regression: companion prose with quoted JSON never overrides or supplies request IDs", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 1a. Prose block quoting fake JSON BEFORE real JSON block (serialized + live object).
+  const proseBeforeRealObj = {
+    content: [
+      { type: "text", text: 'Example payload: {"question_id":"moq-fake-1","status":"answered"}' },
+      { type: "text", text: JSON.stringify({ question_id: "moq-real-1", title: "Real choice", status: "open" }) },
+    ],
+  };
+  const proseBeforeRealStr = JSON.stringify(proseBeforeRealObj);
+
+  const cardBefore = detectTranscriptCard(proseBeforeRealStr, { toolName: "momento__ask_user_question" });
+  assert.ok(cardBefore);
+  assert.equal(cardBefore.id, "moq-real-1");
+  assert.equal(cardBefore.status, "Open");
+  assert.equal(cardBefore.title, "Real choice");
+
+  // 1b. Real JSON block BEFORE prose block quoting fake JSON.
+  const realBeforeProseObj = {
+    content: [
+      { type: "text", text: JSON.stringify({ question_id: "moq-real-2", title: "Second real", status: "open" }) },
+      { type: "text", text: 'See docs: {"question_id":"moq-fake-2","decision":"approved"}' },
+    ],
+  };
+  const cardAfter = detectTranscriptCard(JSON.stringify(realBeforeProseObj), { toolName: "momento__ask_user_question" });
+  assert.ok(cardAfter);
+  assert.equal(cardAfter.id, "moq-real-2");
+  assert.equal(cardAfter.kind, "question");
+  assert.equal(cardAfter.status, "Open");
+
+  // 1c. Prose block ONLY with quoted JSON returns id: null.
+  const proseOnlyStr = JSON.stringify({
+    content: [
+      { type: "text", text: 'Example payload: {"question_id":"moq-only-fake","status":"open"}' },
+    ],
+  });
+  const cardProseOnly = detectTranscriptCard(proseOnlyStr, { toolName: "momento__ask_user_question" });
+  assert.ok(cardProseOnly);
+  assert.equal(cardProseOnly.id, null);
+
+  // Also test raw prose string directly with quoted JSON.
+  const directProseCard = detectTranscriptCard(
+    'Example payload: {"question_id":"moq-direct-fake","status":"open"}',
+    { toolName: "momento__ask_user_question" },
+  );
+  assert.ok(directProseCard);
+  assert.equal(directProseCard.id, null);
+
+  // 1d. Via React Fiber live MCP array with prose-quoted fake JSON before real JSON.
+  const rFiber = doc.createElement("div");
+  rFiber.setAttribute("data-timeline-row-id", "row-r12-quoted-json");
+  const bFiber = doc.createElement("button");
+  bFiber.setAttribute("aria-expanded", "false");
+  bFiber.textContent = "momento__ask_user_question · Real choice";
+  bFiber.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      result: proseBeforeRealObj,
+    },
+  };
+  rFiber.appendChild(bFiber);
+  root.appendChild(rFiber);
+
+  enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r12-quoted",
+    liveState: {
+      regularQuestions: [{ id: "moq-real-1", title: "Real choice", status: "open" }],
+      momentoApprovals: [],
+      hostApprovals: [],
+      questionsLoaded: true,
+      hasLoadError: false,
+    },
+  });
+  const cFiber = rFiber.querySelector("[data-t3-transcript-card]");
+  assert.ok(cFiber);
+  assert.equal(cFiber.getAttribute("data-t3-card-id"), "moq-real-1");
+  assert.equal(cFiber.getAttribute("data-t3-card-status"), "Open");
+});
+
+test("R12 regression: rendered event titles and ID-only input titles never bind unrelated requests", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 2a. Recognized event with bare ID title or prose title containing ID must NOT bind it.
+  const bareEvent = detectTranscriptCard("moq-unrelated", { eventType: "question.answered" });
+  assert.ok(bareEvent);
+  assert.equal(bareEvent.id, null);
+
+  const proseEvent = detectTranscriptCard("Confirm moq-unrelated now", { eventType: "question.answered" });
+  assert.ok(proseEvent);
+  assert.equal(proseEvent.id, null);
+
+  const titleLineEvent = detectTranscriptCard(
+    "question.answered\ntitle: moq-unrelated\nstatus: answered",
+    { eventType: "question.answered" },
+  );
+  assert.ok(titleLineEvent);
+  assert.equal(titleLineEvent.id, null);
+
+  // Explicit structured key-value line `id: moq-real-ev` MUST still bind.
+  const explicitKvEvent = detectTranscriptCard(
+    "question.answered\nid: moq-real-ev\ntitle: moq-unrelated\nstatus: answered",
+    { eventType: "question.answered" },
+  );
+  assert.ok(explicitKvEvent);
+  assert.equal(explicitKvEvent.id, "moq-real-ev");
+  assert.equal(explicitKvEvent.status, "Answered");
+
+  // 2b. Tool input whose `title` / `prompt` / `question` / `reason` / `summary` literally IS an ID.
+  const rInputTitle = doc.createElement("div");
+  rInputTitle.setAttribute("data-timeline-row-id", "row-r12-input-title");
+  const bInputTitle = doc.createElement("button");
+  bInputTitle.setAttribute("aria-expanded", "false");
+  bInputTitle.textContent = "momento__ask_user_question · moq-unrelated";
+  bInputTitle.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      title: "moq-unrelated",
+      input: {
+        title: "moq-unrelated",
+        prompt: "moq-unrelated",
+        question: "moq-unrelated",
+        reason: "moa-unrelated",
+        summary: "apr-unrelated",
+      },
+    },
+  };
+  rInputTitle.appendChild(bInputTitle);
+  root.appendChild(rInputTitle);
+
+  enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r12-titles",
+    liveState: {
+      regularQuestions: [{ id: "moq-unrelated", title: "Completely different question", status: "open" }],
+      momentoApprovals: [{ id: "moa-unrelated", title: "Completely different approval", status: "open" }],
+      hostApprovals: [],
+      questionsLoaded: true,
+      hasLoadError: false,
+    },
+  });
+  const cInput = rInputTitle.querySelector("[data-t3-transcript-card]");
+  assert.ok(cInput);
+  assert.equal(cInput.getAttribute("data-t3-card-id"), null);
+});
+
+test("R12 regression: equivalent live JS objects and JSON.stringify forms extract identical metadata", () => {
+  const shapes = [
+    { name: "top-level", payload: { question_id: "moq-eq-top", title: "Top", status: "open" }, expectedId: "moq-eq-top", expectedKind: "question", expectedStatus: "Open" },
+    { name: "result", payload: { result: { question_id: "moq-eq-res", title: "Res", status: "answered" } }, expectedId: "moq-eq-res", expectedKind: "question", expectedStatus: "Answered" },
+    { name: "output", payload: { output: { secret_request_id: "moa-eq-out", reason: "Secret", decision: "approved" } }, expectedId: "moa-eq-out", expectedKind: "approval", expectedStatus: "Approved" },
+    { name: "data", payload: { data: { request_id: "req_eq_data", reason: "Data", decision: "declined" } }, expectedId: "req_eq_data", expectedKind: "approval", expectedStatus: "Declined" },
+    { name: "payload", payload: { payload: { question_id: "moq-eq-pay", title: "Pay", status: "open" } }, expectedId: "moq-eq-pay", expectedKind: "question", expectedStatus: "Open" },
+    { name: "structuredContent", payload: { structuredContent: { approval_id: "moa-eq-sc", reason: "SC", status: "pending" } }, expectedId: "moa-eq-sc", expectedKind: "approval", expectedStatus: "Open" },
+    { name: "content-array", payload: { content: [{ type: "text", text: JSON.stringify({ question_id: "moq-eq-cnt", title: "Cnt", status: "open" }) }] }, expectedId: "moq-eq-cnt", expectedKind: "question", expectedStatus: "Open" },
+  ];
+
+  for (const shape of shapes) {
+    const doc = makeFakeDoc();
+    const rootObj = doc.createElement("div");
+    const rootStr = doc.createElement("div");
+
+    const makeRow = (resultValue, rowId) => {
+      const r = doc.createElement("div");
+      r.setAttribute("data-timeline-row-id", rowId);
+      const b = doc.createElement("button");
+      b.setAttribute("aria-expanded", "false");
+      b.textContent = shape.expectedKind === "approval"
+        ? `secret_request · ${shape.name}`
+        : `momento__ask_user_question · ${shape.name}`;
+      b.__reactProps$test = {
+        toolCall: {
+          name: shape.expectedKind === "approval" ? "secret_request" : "momento__ask_user_question",
+          result: resultValue,
+        },
+      };
+      r.appendChild(b);
+      return r;
+    };
+
+    rootObj.appendChild(makeRow(shape.payload, `row-obj-${shape.name}`));
+    rootStr.appendChild(makeRow(JSON.stringify(shape.payload), `row-str-${shape.name}`));
+
+    enhanceTranscriptContainer(rootObj, { doc });
+    enhanceTranscriptContainer(rootStr, { doc });
+
+    const cObj = rootObj.querySelector("[data-t3-transcript-card]");
+    const cStr = rootStr.querySelector("[data-t3-transcript-card]");
+    assert.ok(cObj, `object form should render card for ${shape.name}`);
+    assert.ok(cStr, `string form should render card for ${shape.name}`);
+
+    assert.equal(cObj.getAttribute("data-t3-card-id"), shape.expectedId, `object id for ${shape.name}`);
+    assert.equal(cStr.getAttribute("data-t3-card-id"), shape.expectedId, `string id for ${shape.name}`);
+    assert.equal(cObj.getAttribute("data-t3-transcript-card"), shape.expectedKind, `object kind for ${shape.name}`);
+    assert.equal(cStr.getAttribute("data-t3-transcript-card"), shape.expectedKind, `string kind for ${shape.name}`);
+    assert.equal(cObj.getAttribute("data-t3-card-status"), shape.expectedStatus, `object status for ${shape.name}`);
+    assert.equal(cStr.getAttribute("data-t3-card-status"), shape.expectedStatus, `string status for ${shape.name}`);
+  }
+});
+
+test("R13 regression: deep live JS MCP result object keeps verified ID while input prose IDs never override", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 1. Live JS MCP result nested at Fiber depth 3+ alongside input containing earlier prose ID
+  const row1 = doc.createElement("div");
+  row1.setAttribute("data-timeline-row-id", "row-r13-live-mcp");
+  const btn1 = doc.createElement("button");
+  btn1.setAttribute("aria-expanded", "false");
+  btn1.textContent = "momento__ask_user_question · Choose deployment plan";
+  btn1.__reactFiber$test = {
+    memoizedProps: {
+      entry: {
+        workEntry: {
+          toolCall: {
+            name: "momento__ask_user_question",
+            input: {
+              title: "Follow-up on previous plan",
+              notes: "question_id: moq-plans01",
+              question: { text: "question_id: moq-plans01" },
+            },
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({ question_id: "moq-plans02", status: "open" }),
+                },
+              ],
+            },
+          },
+        },
+      },
+    },
+    return: null,
+  };
+  row1.appendChild(btn1);
+  root.appendChild(row1);
+
+  // 2. Question object containing prose `question_id: moq-plans01` alongside real outer `question_id: moq-plans02`
+  const row2 = doc.createElement("div");
+  row2.setAttribute("data-timeline-row-id", "row-r13-question-obj");
+  const btn2 = doc.createElement("button");
+  btn2.setAttribute("aria-expanded", "false");
+  btn2.textContent = "momento__ask_user_question · Confirm rollout";
+  btn2.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      question: {
+        text: "question_id: moq-plans01",
+        body: "Earlier question_id: moq-plans01",
+      },
+      question_id: "moq-plans02",
+      status: "open",
+    },
+  };
+  row2.appendChild(btn2);
+  root.appendChild(row2);
+
+  // 3. Question object inside input with no outer ID must NOT extract moq-plans01 from prose
+  const row3 = doc.createElement("div");
+  row3.setAttribute("data-timeline-row-id", "row-r13-input-only-prose");
+  const btn3 = doc.createElement("button");
+  btn3.setAttribute("aria-expanded", "false");
+  btn3.textContent = "momento__ask_user_question · Pending call";
+  btn3.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      input: {
+        question_id: "moq-plans01",
+        text: "question_id: moq-plans01",
+      },
+    },
+  };
+  row3.appendChild(btn3);
+  root.appendChild(row3);
+
+  const opened = [];
+  enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r13",
+    onOpenItem: (p) => opened.push(p),
+    liveState: {
+      regularQuestions: [
+        { id: "moq-plans01", title: "Old plan", status: "open" },
+        { id: "moq-plans02", title: "Choose deployment plan", status: "open" },
+      ],
+      momentoApprovals: [],
+      hostApprovals: [],
+      questionsLoaded: true,
+      hasLoadError: false,
+    },
+  });
+
+  const c1 = row1.querySelector("[data-t3-transcript-card]");
+  assert.ok(c1);
+  assert.equal(c1.getAttribute("data-t3-card-id"), "moq-plans02", "live JS MCP result preserves moq-plans02");
+  c1.dispatch("click");
+
+  const c2 = row2.querySelector("[data-t3-transcript-card]");
+  assert.ok(c2);
+  assert.equal(c2.getAttribute("data-t3-card-id"), "moq-plans02", "question object prose never overrides outer moq-plans02");
+  c2.dispatch("click");
+
+  const c3 = row3.querySelector("[data-t3-transcript-card]");
+  assert.ok(c3);
+  assert.equal(c3.getAttribute("data-t3-card-id"), null, "input-only ID/prose never binds earlier question");
+
+  assert.deepEqual(opened.map((o) => o.id), ["moq-plans02", "moq-plans02"]);
 });
 
 test("mo-io70lm: nested question payloads keep the complete ID, title and terminal decision", () => {
@@ -2302,4 +4154,144 @@ test("mo-io70lm R6: terminal cards (Approved/Declined/Answered) never dispatch o
   const updatedCardC = rowC.querySelector("[data-t3-transcript-card]");
   assert.equal(updatedCardC.getAttribute("data-t3-card-status"), "Approved");
   assert.equal(updatedCardC.getAttribute("data-t3-card-openable"), "false");
+});
+
+test("R14: unchanged collapsed row without data-tool-name does not replace card on repeated scans", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const row = doc.createElement("div");
+  const toggle = doc.createElement("button");
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.textContent = "Tool call";
+  toggle.__reactFiber$r14 = {
+    memoizedProps: {
+      toolCall: {
+        name: "ask_user_question",
+        result: { question_id: "moq-plans02", title: "Pick rollout plan", status: "open" },
+      },
+    },
+    return: null,
+  };
+  row.appendChild(toggle);
+  root.appendChild(row);
+
+  const firstCount = enhanceTranscriptContainer(root, { doc });
+  assert.equal(firstCount, 1);
+  const firstCard = row.querySelector("[data-t3-transcript-card]");
+  assert.ok(firstCard);
+  assert.equal(firstCard.getAttribute("data-t3-card-id"), "moq-plans02");
+
+  // Subsequent scans on the unchanged row must NOT retire/recreate the card.
+  for (let i = 0; i < 5; i += 1) {
+    const count = enhanceTranscriptContainer(root, { doc });
+    assert.equal(count, 0, `scan ${i + 1} must not replace unchanged Fiber-only collapsed card`);
+    assert.strictEqual(row.querySelector("[data-t3-transcript-card]"), firstCard);
+  }
+});
+
+test("R14: singleton array inside args/input preserves allowIdAndStatus=false and never extracts input IDs", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const row = doc.createElement("div");
+  const pre = doc.createElement("pre");
+  pre.setAttribute("data-tool-result", "true");
+  pre.textContent = "Approval request";
+  pre.__reactFiber$r14 = {
+    memoizedProps: {
+      toolCall: {
+        name: "request_approval",
+        args: {
+          questions: [{ approval_id: "moa-review01", status: "open" }],
+        },
+        result: { status: "open" },
+      },
+    },
+    return: null,
+  };
+  row.appendChild(pre);
+  root.appendChild(row);
+
+  const opened = [];
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (p) => opened.push(p) });
+  const card = row.querySelector("[data-t3-transcript-card]");
+  if (card) {
+    assert.notEqual(
+      card.getAttribute("data-t3-card-id"),
+      "moa-review01",
+      "singleton array inside args must not leak input approval_id",
+    );
+    card.click();
+    assert.equal(opened.length, 0, "ID-less card must not dispatch an unrelated approval open");
+  }
+});
+
+test("R15: quoted JSON inside question string never overrides outer request ID or supplies missing ID", () => {
+  const quoted = JSON.stringify({ question_id: "moq-plans01", status: "open" });
+
+  // 1. Serialized JSON with explicit outer question_id + quoted JSON in `question` string
+  const cardWithOuter = detectTranscriptCard(JSON.stringify({
+    question_id: "moq-plans02",
+    status: "open",
+    question: quoted,
+  }));
+  assert.ok(cardWithOuter);
+  assert.equal(cardWithOuter.id, "moq-plans02", "quoted JSON in question string must not override outer question_id");
+
+  // 2. Serialized ID-less outer payload with quoted JSON in `question` string
+  const cardIdless = detectTranscriptCard(JSON.stringify({
+    status: "open",
+    question: quoted,
+  }), { toolName: "momento__ask_user_question" });
+  assert.ok(cardIdless);
+  assert.equal(cardIdless.id, null, "quoted JSON in question string must not fabricate ID on ID-less payload");
+
+  // 3. Real nested `question` plain object still extracts its structured ID
+  const cardNestedObj = detectTranscriptCard(JSON.stringify({
+    question: { id: "moq-plans02", title: "Pick rollout plan", status: "open" },
+  }));
+  assert.ok(cardNestedObj);
+  assert.equal(cardNestedObj.id, "moq-plans02");
+
+  // 4. Live React Fiber object with quoted JSON in `question` string
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const row1 = doc.createElement("div");
+  const btn1 = doc.createElement("button");
+  btn1.setAttribute("aria-expanded", "false");
+  btn1.textContent = "momento__ask_user_question · Compare plans";
+  btn1.__reactFiber$r15a = {
+    memoizedProps: {
+      toolCall: {
+        name: "momento__ask_user_question",
+        result: { question_id: "moq-plans02", status: "open", question: quoted },
+      },
+    },
+    return: null,
+  };
+  row1.appendChild(btn1);
+  root.appendChild(row1);
+
+  const row2 = doc.createElement("div");
+  const btn2 = doc.createElement("button");
+  btn2.setAttribute("aria-expanded", "false");
+  btn2.textContent = "momento__ask_user_question · ID-less quoted";
+  btn2.__reactFiber$r15b = {
+    memoizedProps: {
+      toolCall: {
+        name: "momento__ask_user_question",
+        result: { status: "open", question: quoted },
+      },
+    },
+    return: null,
+  };
+  row2.appendChild(btn2);
+  root.appendChild(row2);
+
+  enhanceTranscriptContainer(root, { doc });
+  const c1 = row1.querySelector("[data-t3-transcript-card]");
+  const c2 = row2.querySelector("[data-t3-transcript-card]");
+  assert.ok(c1);
+  assert.equal(c1.getAttribute("data-t3-card-id"), "moq-plans02");
+  assert.ok(c2);
+  assert.equal(c2.getAttribute("data-t3-card-id") || null, null);
 });
