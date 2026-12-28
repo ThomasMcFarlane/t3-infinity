@@ -275,17 +275,24 @@ Set the same `BUNDLE_STORE_URL` on the relay and optionally specify
 `BUNDLE_REQUEST_TIMEOUT_MS` defaults to 15000 per request on both sides.
 Redirects are disabled.
 
-The relay keeps only verified manifest metadata for an active release. It
-streams every candidate asset through SHA-256 verification before activation.
-Requests use a verified byte LRU cache capped at 48 MiB by default. Set
-`BUNDLE_CACHE_MAX_BYTES` to change the cap. Each snapshot can contain up to
+The relay checks the exact manifest bytes against `manifestSha256`, checks
+`assetCount` and requires `index.html` and its local asset references. It
+streams each file through SHA-256 verification before it switches releases.
+The relay retains the manifest and discards the old release's cached files.
+It fetches each uncached file again and verifies its size and digest before
+signing the response. Keep active release objects available. If a read fails
+or the bytes have changed, the relay returns HTTP 502 for that request.
+
+The least recently used cache holds up to 48 MiB of verified files by default.
+Set `BUNDLE_CACHE_MAX_BYTES` to change the byte budget or use zero to disable
+caching. Allow memory for in-flight responses as well. Each release can contain up to
 4096 assets, 64 MiB per file and 256 MiB in total. The pointer and manifest
 limits are 8 KiB and 2 MiB. No cache directory is needed.
 The relay keeps serving the previous snapshot on failure and retries on the
 next poll. A verified local build can serve during startup. Otherwise
 `/readyz` on the metrics port returns 503 until the first successful sync.
 
-Both listeners switch together. The Desktop watch stays open and
+The Desktop watch stays open and
 `/t3-infinity-version.json` returns the new build in its `version` field for
 the manual refresh prompt. On the metrics port, `/metrics` reports
 `t3_bundle_reload_total` by result (`ok`, `error`, `noop`),
