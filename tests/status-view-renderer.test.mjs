@@ -1204,3 +1204,37 @@ test("mo-t4owa4: status scans batch added roots, skip unrelated Fibers and relea
   assert.equal(doc.body.querySelector(".t3-sv-mount"), null);
   assert.equal(reads, 0);
 });
+
+test("mo-t4owa4: replacing a timeline label reveals the reused status output", () => {
+  const doc = createStubDocument();
+  const row = doc.body.appendChild(doc.createElement("div"));
+  row.setAttribute("data-timeline-row-id", "out0");
+  const input = row.appendChild(doc.createElement("span"));
+  input.textContent = "Input";
+  const pre = row.appendChild(doc.createElement("pre"));
+  pre.textContent = JSON.stringify(makeDashboardSpec());
+  let deliver;
+  let flush;
+  const win = {
+    MutationObserver: class {
+      constructor(cb) { deliver = cb; }
+      observe() {}
+      disconnect() {}
+    },
+    requestAnimationFrame(cb) { flush = cb; return 1; },
+  };
+  const dispose = installStatusViewObserver({ document: doc, window: win });
+  try {
+    assert.equal(row.querySelector(".t3-sv-mount"), null);
+    row.removeChild(input);
+    const output = doc.createElement("span");
+    output.textContent = "Output";
+    row.insertBefore(output, pre);
+    deliver([{ target: row, addedNodes: [output], removedNodes: [input] }]);
+    flush();
+    assert.equal(row.querySelectorAll(".t3-sv-mount").length, 1);
+    assert.equal(row.querySelector("pre"), pre);
+  } finally {
+    dispose();
+  }
+});

@@ -2318,7 +2318,10 @@ export function installStatusViewObserver(options = {}) {
 
       // A changed input/output label can affect the ranking of siblings
       // sharing a tool Fiber. Re-evaluate that call as a unit.
-      const scope = findToolCallScope(node);
+      // A reused timeline row can also have a label and payload without
+      // a tool wrapper. Limit discovery to that row without grouping its
+      // independent tool calls for surface deduplication.
+      const scope = findToolCallScope(node) ?? node.closest?.("[data-timeline-row-id]");
       if (scope && target.contains(scope)) {
         if (!scope.matches || scope.matches(STATUS_CANDIDATE) || scope.querySelector(STATUS_CANDIDATE)) {
           dirty.add(scope);
