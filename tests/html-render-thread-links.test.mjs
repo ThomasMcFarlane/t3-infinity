@@ -400,6 +400,112 @@ test("ui/open-link guard injects before any guest script and neutralises non-opa
   assert.equal(topLevel.listeners.length, 0);
 });
 
+function createThemeBridgeHarness(scriptTag) {
+  const listeners = [];
+  const parent = {};
+  const root = {
+    dataset: {},
+    style: {},
+    attrs: new Map(),
+    setAttribute(name, value) { this.attrs.set(name, value); },
+    getAttribute(name) { return this.attrs.get(name) ?? null; },
+  };
+  const metas = [];
+  const styles = new Map();
+  const makeElement = (tag) => ({
+    tagName: tag.toUpperCase(),
+    id: "",
+    textContent: "",
+    attrs: new Map(),
+    setAttribute(name, value) { this.attrs.set(name, value); if (name === "id") this.id = value; },
+    getAttribute(name) { return this.attrs.get(name) ?? null; },
+  });
+  const head = {
+    appendChild(element) {
+      if (element.tagName === "META") metas.push(element);
+      if (element.tagName === "STYLE") styles.set(element.id, element);
+      return element;
+    },
+  };
+  const document = {
+    documentElement: root,
+    head,
+    addEventListener() {},
+    getElementsByTagName(name) { return name.toLowerCase() === "meta" ? metas : []; },
+    getElementById(id) { return styles.get(id) ?? null; },
+    createElement: makeElement,
+  };
+  const window = {
+    origin: "null",
+    parent,
+    addEventListener(type, fn) { listeners.push({ type, fn }); },
+  };
+  window.self = window;
+  window.top = parent;
+  const context = vm.createContext({ window, document });
+  vm.runInContext(extractInlineScriptSource(scriptTag), context);
+  return { root, metas, styles, parent, listeners, document, window };
+}
+
+function extractBridgeTag(html) {
+  const start = html.indexOf("<script>");
+  const end = html.indexOf("</script>", start);
+  assert.ok(start >= 0 && end >= 0);
+  return html.slice(start, end + "</script>".length);
+}
+
+test("html_render theme injection includes canonical and semantic CSS variables with safe </style> escaping", () => {
+  const injected = injectHtmlRenderThreadLinkBridge(
+    "<!doctype html><html><head></head><body></body></html>",
+    {
+      mode: "ui/open-link",
+      theme: "light",
+      cssVars: {
+        "--background": "#fff",
+        "--foreground": "#111",
+        "--muted": "#eee",
+        "--border": "1px solid #ddd",
+        "--sidebar-border": "#aaa",
+        "--font-sans": "Inter",
+        "--danger": "</style><script>window.pwned=1</script>",
+      },
+    },
+  );
+  assert.ok(injected.startsWith(`<!doctype html>${HTML_RENDER_OPEN_LINK_BRIDGE_SCRIPT.slice(0, 8)}`));
+  assert.ok(injected.includes("t3-host-theme"));
+  assert.ok(injected.includes('color-scheme'));
+  assert.ok(!injected.includes("</style><script>window.pwned=1</script>"));
+
+  const harness = createThemeBridgeHarness(extractBridgeTag(injectHtmlRenderThreadLinkBridge(
+    "<html><head></head><body></body></html>",
+    { mode: "ui/open-link", theme: "light", cssVars: { "--background": "#fff", "--foreground": "#111", "--muted": "#eee", "--border": "#ddd" } },
+  )));
+  assert.equal(harness.root.dataset.theme, "light");
+  assert.equal(harness.root.style.colorScheme, "light");
+  assert.equal(harness.metas.length, 1);
+  assert.equal(harness.metas[0].getAttribute("content"), "light dark");
+  assert.match(harness.styles.get("t3-host-theme").textContent, /--surface-1:#fff/);
+  assert.match(harness.styles.get("t3-host-theme").textContent, /--text-primary:#111/);
+  assert.match(harness.styles.get("t3-host-theme").textContent, /--border-subtle:#ddd/);
+});
+
+test("html_render bridge applies trusted live t3:theme messages without reloading", () => {
+  const script = injectHtmlRenderThreadLinkBridge("<html><head></head><body></body></html>", {
+    mode: "ui/open-link",
+    theme: "dark",
+    cssVars: { "--background": "#000", "--foreground": "#fff" },
+  });
+  const harness = createThemeBridgeHarness(extractBridgeTag(script));
+  const messageListener = harness.listeners.find((entry) => entry.type === "message").fn;
+  messageListener({ source: {}, data: { type: "t3:theme", theme: "light", cssVars: { "--card": "#fafafa", "--text": "#222" } } });
+  assert.equal(harness.root.dataset.theme, "dark");
+  messageListener({ source: harness.parent, data: { type: "t3:theme", theme: "light", cssVars: { "--card": "#fafafa", "--text": "#222" } } });
+  assert.equal(harness.root.dataset.theme, "light");
+  assert.equal(harness.root.style.colorScheme, "light");
+  assert.match(harness.styles.get("t3-host-theme").textContent, /--surface-1:#fafafa/);
+  assert.match(harness.styles.get("t3-host-theme").textContent, /--text-primary:#222/);
+});
+
 test("regression: blob URL + fragment preserves all 5 upstream html_render guest behaviours", async () => {
   const createdBlobs = [];
   let blobSeq = 0;

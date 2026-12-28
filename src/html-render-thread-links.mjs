@@ -1,8 +1,59 @@
 import { getHostOpenThreadHandler, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { openRightPanelDeepLink } from "./right-panel-slot.mjs";
+import {
+  HOST_THEME_CSS_VARS,
+  getThemeStore,
+  readHostThemeCssVars,
+} from "./theme-store.mjs";
 
 const T3_THREAD_SCHEME_PREFIX = "t3-thread://";
 const BRIDGE_MARKER = "__t3ThreadLinkBridgeInstalled";
+const THEME_CSS_VAR_ALIASES = Object.freeze({
+  "--surface-1": ["--card", "--background"],
+  "--surface-3": ["--muted", "--secondary"],
+  "--text-primary": ["--text", "--foreground"],
+  "--text-secondary": ["--text-muted", "--muted-foreground"],
+  "--border-subtle": ["--border"],
+  "--border-strong": ["--sidebar-border", "--border"],
+});
+const THEME_CSS_VAR_NAMES = Object.freeze([
+  ...HOST_THEME_CSS_VARS,
+  ...Object.keys(THEME_CSS_VAR_ALIASES),
+]);
+const THEME_CSS_VALUE_RE = /[\u0000-\u001f\u007f{};]/;
+
+function sanitiseThemeCssValue(value) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed || THEME_CSS_VALUE_RE.test(trimmed) || /<\/?style\b/i.test(trimmed)) return "";
+  return trimmed;
+}
+
+function normaliseThemeCssVars(cssVars) {
+  const input = cssVars && typeof cssVars === "object" && !Array.isArray(cssVars) ? cssVars : {};
+  const output = {};
+  for (const name of HOST_THEME_CSS_VARS) {
+    const value = sanitiseThemeCssValue(input[name]);
+    if (value) output[name] = value;
+  }
+  for (const [alias, sources] of Object.entries(THEME_CSS_VAR_ALIASES)) {
+    for (const source of sources) {
+      if (output[source]) {
+        output[alias] = output[source];
+        break;
+      }
+    }
+  }
+  return output;
+}
+
+function serialiseThemePayload(theme = "dark", cssVars = null) {
+  const payload = {
+    theme: theme === "light" ? "light" : "dark",
+    cssVars: normaliseThemeCssVars(cssVars),
+  };
+  return JSON.stringify(payload).replace(/[<>&]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
 
 /**
  * Returns true when `rawHref` starts with `t3-thread://` (case-insensitive, trimmed).
@@ -12,7 +63,7 @@ export function isT3ThreadSchemeHref(rawHref) {
   return rawHref.trim().toLowerCase().startsWith(T3_THREAD_SCHEME_PREFIX);
 }
 
-function buildBridgeScript(mode) {
+function buildBridgeScript(mode, { theme = "dark", cssVars = null } = {}) {
   const isOpenLink = mode === "ui/open-link";
   const postExpr = isOpenLink
     ? 'window.parent.postMessage({jsonrpc:"2.0",id:"t3-thread-link-"+(++seq),method:"ui/open-link",params:{url:trimmed,metaKey:Boolean(e.metaKey),ctrlKey:Boolean(e.ctrlKey)}},"*")'
@@ -69,11 +120,22 @@ function buildBridgeScript(mode) {
         "}",
       ].join("")
     : "";
+  const themeBootstrap = isOpenLink
+    ? [
+        `var themePayload=${serialiseThemePayload(theme, cssVars)};`,
+        `var themeCssVarNames=${JSON.stringify(THEME_CSS_VAR_NAMES)};`,
+        `var themeCssVarAliases=${JSON.stringify(THEME_CSS_VAR_ALIASES)};`,
+        'function cleanThemeCssValue(value){if(typeof value!=="string")return "";value=value.trim();if(!value||/[\\u0000-\\u001f\\u007f{};]/.test(value)||/<\\/?style\\b/i.test(value))return "";return value;}',
+        'function applyTheme(nextTheme,nextVars){var root=document.documentElement;var safeTheme=nextTheme==="light"?"light":"dark";if(root){if(root.dataset)root.dataset.theme=safeTheme;else if(typeof root.setAttribute==="function")root.setAttribute("data-theme",safeTheme);if(root.style)root.style.colorScheme=safeTheme;}var metas=typeof document.getElementsByTagName==="function"?document.getElementsByTagName("meta"):[];var meta=null;for(var i=0;i<metas.length;i++){var name=metas[i].getAttribute&&metas[i].getAttribute("name");if(typeof name==="string"&&name.toLowerCase()==="color-scheme"){meta=metas[i];break;}}if(!meta&&typeof document.createElement==="function"){meta=document.createElement("meta");meta.setAttribute("name","color-scheme");var parent=document.head||root||document.body;if(parent&&typeof parent.appendChild==="function")parent.appendChild(meta);}if(meta&&typeof meta.setAttribute==="function")meta.setAttribute("content","light dark");var style=typeof document.getElementById==="function"?document.getElementById("t3-host-theme"):null;if(!style&&typeof document.createElement==="function"){style=document.createElement("style");style.id="t3-host-theme";var styleParent=document.head||root||document.body;if(styleParent&&typeof styleParent.appendChild==="function")styleParent.appendChild(style);}var vars=nextVars&&typeof nextVars==="object"?nextVars:{};for(var alias in themeCssVarAliases){if(!cleanThemeCssValue(vars[alias])){var sources=themeCssVarAliases[alias]||[];for(var k=0;k<sources.length;k++){var sourceValue=cleanThemeCssValue(vars[sources[k]]);if(sourceValue){vars[alias]=sourceValue;break;}}}}var css=":root{";for(var j=0;j<themeCssVarNames.length;j++){var key=themeCssVarNames[j];var value=cleanThemeCssValue(vars[key]);if(value)css+=key+":"+value+";";}css+="}";if(style)style.textContent=css;}applyTheme(themePayload.theme,themePayload.cssVars);',
+        'if(typeof window.addEventListener==="function"){window.addEventListener("message",function(event){if(!event||event.source!==window.parent)return;var data=event.data;if(!data||data.type!=="t3:theme")return;applyTheme(data.theme,data.cssVars);});}',
+      ].join("")
+    : "";
   return [
     "<script>(function(){",
     originGuard,
     `if(window.${BRIDGE_MARKER})return;`,
     `window.${BRIDGE_MARKER}=true;`,
+    themeBootstrap,
     "var seq=0;",
     'document.addEventListener("click",function(e){',
     "if(e.defaultPrevented||e.button!==0)return;",
@@ -232,12 +294,12 @@ function findLeadingGuardInsertionIndex(html) {
  */
 export function injectHtmlRenderThreadLinkBridge(
   html,
-  { mode = "t3:open_thread" } = {},
+  { mode = "t3:open_thread", theme = "dark", cssVars = null } = {},
 ) {
   if (typeof html !== "string" || !html) return html;
   const isOpenLink = mode === "ui/open-link";
   const script = isOpenLink
-    ? HTML_RENDER_OPEN_LINK_BRIDGE_SCRIPT
+    ? buildBridgeScript("ui/open-link", { theme, cssVars })
     : HTML_RENDER_THREAD_LINK_BRIDGE_SCRIPT;
 
   if (isOpenLink) {
@@ -302,6 +364,8 @@ export async function fetchHtmlRenderBlobUrl(
     signal = undefined,
     urlImpl = globalThis.URL,
     BlobImpl = globalThis.Blob,
+    theme = "dark",
+    cssVars = null,
   } = {},
 ) {
   if (typeof fetchImpl !== "function") return null;
@@ -325,7 +389,7 @@ export async function fetchHtmlRenderBlobUrl(
     }
     const html = await response.text();
     if (typeof html !== "string" || !html) return null;
-    const injected = injectHtmlRenderThreadLinkBridge(html, { mode: "ui/open-link" });
+    const injected = injectHtmlRenderThreadLinkBridge(html, { mode: "ui/open-link", theme, cssVars });
     const blob = new BlobImpl([injected], { type: "text/html;charset=utf-8" });
     const blobUrl = urlImpl.createObjectURL(blob);
     if (typeof blobUrl !== "string" || !blobUrl) return null;
@@ -375,15 +439,30 @@ export function HtmlRenderThreadLinkIframe({
   className,
   style,
 }) {
+  const themeStore = getThemeStore();
+  const postTheme = () => {
+    const contentWindow = iframeRef?.current?.contentWindow;
+    if (!contentWindow || typeof contentWindow.postMessage !== "function") return;
+    try {
+      contentWindow.postMessage({
+        type: "t3:theme",
+        theme: themeStore.getSnapshot(),
+        cssVars: readHostThemeCssVars(),
+      }, "*");
+    } catch {
+      // Ignore postMessage errors during iframe teardown.
+    }
+  };
   const [resolved, setResolved] = React.useState(() => {
     const canUpgrade = canUseBlobUpgrade(src);
     return { src, url: canUpgrade ? null : src, fallback: !canUpgrade };
   });
 
   React.useEffect(() => {
+    const unsubscribe = themeStore.subscribe(postTheme);
     if (!canUseBlobUpgrade(src)) {
       setResolved({ src, url: src, fallback: true });
-      return undefined;
+      return unsubscribe;
     }
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     let active = true;
@@ -392,6 +471,8 @@ export function HtmlRenderThreadLinkIframe({
 
     void fetchHtmlRenderBlobUrl(src, {
       signal: controller ? controller.signal : undefined,
+      theme: themeStore.getSnapshot(),
+      cssVars: readHostThemeCssVars(),
     }).then((result) => {
       if (!active) {
         if (result?.blobUrl) safeRevokeObjectURL(result.blobUrl);
@@ -406,6 +487,7 @@ export function HtmlRenderThreadLinkIframe({
     });
 
     return () => {
+      unsubscribe();
       active = false;
       controller?.abort();
       if (ownedBlobUrl) {
@@ -413,7 +495,7 @@ export function HtmlRenderThreadLinkIframe({
         ownedBlobUrl = null;
       }
     };
-  }, [src]);
+  }, [src, themeStore]);
 
   const current = resolved.src === src
     ? resolved
@@ -425,9 +507,12 @@ export function HtmlRenderThreadLinkIframe({
     sandbox,
     allow,
     loading,
-    onLoad,
+    onLoad: (event) => {
+      postTheme();
+      onLoad?.(event);
+    },
     className,
-    style,
+    style: { ...(style ?? {}), colorScheme: themeStore.getSnapshot() },
   };
   if (current.url !== null) {
     iframeProps.src = current.url;
