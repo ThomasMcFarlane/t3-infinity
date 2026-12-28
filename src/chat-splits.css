@@ -186,6 +186,11 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 .t3-section-drag > :first-child .tabular-nums {
   flex-shrink: 0;
 }
+/* Non-expandable headers (empty Settled on 0.1.19) omit the size-3 chevron. */
+.t3-section-drag > :first-child:has(> .tabular-nums:last-child)::after {
+  content: "";
+  flex: 0 0 calc(var(--spacing) * 3);
+}
 .t3-section-drag[data-t3-section-drop="before"] { box-shadow: inset 0 2px 0 var(--ring); }
 .t3-section-drag[data-t3-section-drop="after"] { box-shadow: inset 0 -2px 0 var(--ring); }
 .t3-section-drag[data-t3-thread-drop="into"],

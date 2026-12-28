@@ -1578,6 +1578,7 @@ test("section counts have the full row until hover, focus, or an open menu needs
   assert.match(resting, /opacity:\s*0;/);
   assert.match(resting, /pointer-events:\s*none;/);
   assert.match(css, /\.t3-section-drag > :first-child \.tabular-nums\s*\{[^}]*flex-shrink:\s*0;/);
+  assert.match(css, /:has\(> \.tabular-nums:last-child\)::after\s*\{[^}]*content: "";[^}]*flex: 0 0 calc\(var\(--spacing\) \* 3\);/);
 
   for (const state of [":hover", ":focus-within:not([data-pointer-toggle])", ":has(:focus-visible)", '[data-menu-open="true"]']) {
     const selector = `.t3-section-drag${state} .t3-section-actions`;
