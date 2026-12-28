@@ -1430,7 +1430,7 @@ test("mo-apx9sr: scoped EmbedWidgetFrame replace snapshots never wipe global Att
   assert.equal(store.getSnapshot().length, 0);
 });
 
-test("moq-e0zqpn8y: createTrialPendingAtom resolves delegated sub-thread attention via resolveShellKey when environmentId differs", () => {
+test("moq-e0zqpn8y + mo-8dwwz6: createTrialPendingAtom isolates mismatched explicit environmentId and resolves bare delegated sub-thread via resolveShellKey", () => {
   const atoms = new Map();
   const makeAtom = (initial) => {
     const atom = typeof initial === "function" ? { compute: initial } : { value: initial };
@@ -1461,6 +1461,7 @@ test("moq-e0zqpn8y: createTrialPendingAtom resolves delegated sub-thread attenti
   const knownIdsAtom = makeAtom(new Set(["hq1:thread:delegated-task:inix-audit-1"]));
 
   const store = createWidgetAttentionStore();
+  // Explicit mismatched environmentId must NOT cross-bind to hq1 (mo-8dwwz6 strict env isolation).
   store.applyMessage("momento-attention", {
     protocol: WIDGET_PROTOCOL,
     type: "t3:widget_attention",
@@ -1485,6 +1486,22 @@ test("moq-e0zqpn8y: createTrialPendingAtom resolves delegated sub-thread attenti
     knownIdsAtom,
     store,
   );
+  assert.equal(get(pendingAtom).length, 0);
+
+  // Bare delegated threadId (no explicit environmentId) resolves via resolveShellKey to hq1.
+  store.applyMessage("momento-attention", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        threadId: "thread:delegated-task:inix-audit-1",
+        state: "needs_input",
+        count: 1,
+        label: "iNIX Audit Triage",
+      },
+    ],
+  });
   const pending = get(pendingAtom);
   assert.equal(pending.length, 1);
   assert.equal(pending[0].ref.environmentId, "hq1");
@@ -3000,4 +3017,60 @@ test("mo-rks9me R1: multiple projects on the same thread (Inbox) preserve distin
   assert.equal(pending.find((r) => r.threadKey === `hq0:${waltLiveWorker.id}`)?.count, 2, "falls back to live thread when no orchestrator exists");
 
   pendingAtom.dispose?.();
+});
+
+test("mo-8dwwz6 R7 #2: attentionStore mixed-key cancellation evicts scoped and bare entries while sparing foreign environments", () => {
+  const store = createWidgetAttentionStore({ storage: makeMemoryStorage() });
+
+  // Case 1: bare entry in store, cancelled via scoped hq0:worker-a; foreign hq1:worker-a survives.
+  store.applyMessage("momento-dock", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      { threadId: "worker-a", state: "needs_input", count: 1, label: "Bare worker" },
+      { chatKey: "hq1:worker-a", state: "needs_input", count: 1, label: "Foreign hq1 worker" },
+    ],
+  });
+  assert.equal(store.getSnapshot().length, 2);
+
+  store.applyMessage("momento-dock", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "patch",
+    items: [{ chatKey: "hq0:worker-a", state: "none", count: 0 }],
+  });
+  let snap = store.getSnapshot();
+  assert.equal(snap.length, 1, "scoped hq0:worker-a patch evicts bare worker-a entry");
+  assert.equal(snap[0].chatKey, "hq1:worker-a", "foreign hq1:worker-a entry is spared");
+
+  // Case 2: scoped hq0:worker-b in store, cancelled via bare threadId: "worker-b".
+  store.applyMessage("momento-dock", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "patch",
+    items: [{ chatKey: "hq0:worker-b", state: "needs_input", count: 1, label: "Scoped hq0 worker" }],
+  });
+  assert.equal(store.getSnapshot().length, 2);
+
+  store.applyMessage("momento-dock", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "patch",
+    items: [{ threadId: "worker-b", state: "none", count: 0 }],
+  });
+  snap = store.getSnapshot();
+  assert.equal(snap.length, 1, "bare worker-b patch evicts scoped hq0:worker-b entry");
+  assert.equal(snap[0].chatKey, "hq1:worker-a", "unrelated hq1:worker-a entry remains");
+
+  // Case 3: cross-env scoped cancellation (hq0:worker-a) must NEVER evict hq1:worker-a.
+  store.applyMessage("momento-dock", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "patch",
+    items: [{ chatKey: "hq0:worker-a", state: "none", count: 0 }],
+  });
+  snap = store.getSnapshot();
+  assert.equal(snap.length, 1);
+  assert.equal(snap[0].chatKey, "hq1:worker-a");
 });
