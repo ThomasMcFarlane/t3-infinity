@@ -72,18 +72,18 @@
 +    .mockResolvedValue({ ok: true, error: null });
 +  try {
 +    act(() => root.render(<ConnectionsNewRouteScreen route={{ params: { routeFor } }} />));
-+    act(() => scan("eu2"));
-+    expect(button("Pair eu2")).toBeTruthy();
++    act(() => scan("node-a.invalid"));
++    expect(button("Pair node-a.invalid")).toBeTruthy();
 +    expect(container.querySelector("[data-camera]")).toBeTruthy();
 +    act(() => {
-+      scan("EU2");
-+      scan("eu3");
-+      scan("eu4");
++      scan("NODE-A.INVALID");
++      scan("node-b.invalid");
++      scan("node-c.invalid");
 +      harness.scan({ data: "not a code" });
 +    });
 +    expect(button("Pair 3 environments")).toBeTruthy();
 +    expect(harness.connectPress).not.toHaveBeenCalled();
-+    act(() => button("Remove eu4").click());
++    act(() => button("Remove node-c.invalid").click());
 +    expect(container.innerHTML).not.toContain("private-code");
 +    await act(async () => button("Pair 2 environments").click());
 +    expect(harness.connectPress).toHaveBeenCalledTimes(2);
@@ -91,7 +91,7 @@
 +    expect(container.textContent).toContain("Paired");
 +    expect(container.textContent).toContain("Failed: Check the connection");
 +    expect(container.innerHTML).not.toContain("private-code");
-+    await act(async () => button("Retry eu2").click());
++    await act(async () => button("Retry node-a.invalid").click());
 +    expect(harness.connectPress).toHaveBeenCalledTimes(3);
 +    expect(harness.connectPress.mock.calls[2]).toEqual(harness.connectPress.mock.calls[0]);
 +    expect(button("Done")).toBeTruthy();
@@ -110,8 +110,8 @@
 +  const button = (label: string) =>
 +    container.querySelector<HTMLButtonElement>('button[aria-label="' + label + '"]')!;
 +  const scan = (data: string) => act(() => harness.scan({ data }));
-+  const expired = "https://eu2/pair#token=expired";
-+  const fresh = "https://eu2/pair#token=fresh";
++  const expired = "https://node-a.invalid/pair#token=expired";
++  const fresh = "https://node-a.invalid/pair#token=fresh";
 +  const routeFor = "machine" as import("@t3tools/contracts/baseSchemas").EnvironmentId;
 +  harness.connectPress.mockReset();
 +  try {
@@ -119,26 +119,26 @@
 +    scan(expired);
 +    if (state === "failed") {
 +      harness.connectPress.mockResolvedValueOnce({ ok: false, error: "expired" });
-+      await act(async () => button("Pair eu2").click());
++      await act(async () => button("Pair node-a.invalid").click());
 +      expect(harness.connectPress.mock.calls).toEqual([[expired, routeFor, "scanner"]]);
 +      harness.connectPress.mockClear();
 +      await act(async () => button("Scan QR code").click());
 +      scan(expired);
-+      expect(button("Retry eu2")).toBeTruthy();
++      expect(button("Retry node-a.invalid")).toBeTruthy();
 +    }
-+    scan("https://EU2:443/pair#token=fresh");
++    scan("https://NODE-A.INVALID:443/pair#token=fresh");
 +    scan(fresh);
-+    expect(container.querySelectorAll('[aria-label="Remove eu2"]')).toHaveLength(1);
++    expect(container.querySelectorAll('[aria-label="Remove node-a.invalid"]')).toHaveLength(1);
 +    expect(container.textContent).not.toContain("Failed");
 +    expect(container.innerHTML).not.toMatch(/expired|fresh/);
 +    expect(harness.connectPress).not.toHaveBeenCalled();
 +    harness.connectPress
 +      .mockResolvedValueOnce({ ok: false, error: "offline" })
 +      .mockResolvedValueOnce({ ok: true, error: null });
-+    await act(async () => button("Pair eu2").click());
++    await act(async () => button("Pair node-a.invalid").click());
 +    const expected = [fresh, routeFor, "scanner"];
 +    expect(harness.connectPress.mock.calls).toEqual([expected]);
-+    await act(async () => button("Retry eu2").click());
++    await act(async () => button("Retry node-a.invalid").click());
 +    expect(harness.connectPress.mock.calls).toEqual([expected, expected]);
 +    expect(button("Done")).toBeTruthy();
 +  } finally {
@@ -160,41 +160,41 @@
 +    harness.connectPress.mockReset().mockResolvedValue({ ok: true, error: null });
 +    try {
 +      act(() => root.render(<ConnectionsNewRouteScreen route={{ params: undefined }} />));
-+      act(() => scan("eu2"));
++      act(() => scan("node-a.invalid"));
 +      if (action === "confirm") {
 +        await act(async () => {
-+          scan("eu3");
-+          expect(button("Remove eu3")).toBeNull();
-+          button("Pair eu2").click();
-+          scan("eu4");
++          scan("node-b.invalid");
++          expect(button("Remove node-b.invalid")).toBeNull();
++          button("Pair node-a.invalid").click();
++          scan("node-c.invalid");
 +        });
 +        expect(harness.connectPress.mock.calls).toEqual([
-+          ["https://eu2/pair#token=first", undefined, "scanner"],
++          ["https://node-a.invalid/pair#token=first", undefined, "scanner"],
 +        ]);
-+        expect(button("Pair eu3")).toBeTruthy();
-+        expect(button("Remove eu4")).toBeNull();
++        expect(button("Pair node-b.invalid")).toBeTruthy();
++        expect(button("Remove node-c.invalid")).toBeNull();
 +      } else {
-+        act(() => scan("eu3"));
-+        const retained = button("Remove eu3");
++        act(() => scan("node-b.invalid"));
++        const retained = button("Remove node-b.invalid");
 +        act(() => {
-+          if (action === "replace then remove") scan("EU2:443", "rotated");
-+          button("Remove eu2").click();
-+          if (action === "remove") scan("eu2");
++          if (action === "replace then remove") scan("NODE-A.INVALID:443", "rotated");
++          button("Remove node-a.invalid").click();
++          if (action === "remove") scan("node-a.invalid");
 +        });
-+        expect(button("Remove eu2")).toBeNull();
-+        expect(button("Pair eu3")).toBeTruthy();
-+        expect(button("Remove eu3")).toBe(retained);
++        expect(button("Remove node-a.invalid")).toBeNull();
++        expect(button("Pair node-b.invalid")).toBeTruthy();
++        expect(button("Remove node-b.invalid")).toBe(retained);
 +        expect(harness.connectPress).not.toHaveBeenCalled();
 +      }
 +      expect(container.querySelector("[data-camera]")).toBeNull();
-+      act(() => scan("eu5"));
-+      expect(button("Remove eu5")).toBeNull();
++      act(() => scan("node-d.invalid"));
++      expect(button("Remove node-d.invalid")).toBeNull();
 +      const staleScan = harness.scan;
 +      await act(async () => button("Scan QR code").click());
-+      act(() => staleScan({ data: "https://eu2/pair#token=late" }));
-+      expect(button("Remove eu2")).toBeNull();
-+      act(() => scan("eu5"));
-+      expect(button("Remove eu5")).toBeTruthy();
++      act(() => staleScan({ data: "https://node-a.invalid/pair#token=late" }));
++      expect(button("Remove node-a.invalid")).toBeNull();
++      act(() => scan("node-d.invalid"));
++      expect(button("Remove node-d.invalid")).toBeTruthy();
 +    } finally {
 +      act(() => root.unmount());
 +    }
