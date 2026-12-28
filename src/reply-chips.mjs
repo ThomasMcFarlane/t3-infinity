@@ -820,11 +820,38 @@ export function parseLeadingReplyMarker(line) {
   return { marker: prefix.marker, rest: prefix.rest.slice(separator[0].length) };
 }
 
+// CommonMark blank lines and block indentation use spaces and tabs only.
+// Unicode whitespace still separates a reply marker from its body.
+const MARKDOWN_BLANK_RE = /^[ \t]*$/;
+const HEADING_RE = /^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:=+|-+)[ \t]*$)/;
+const THEMATIC_BREAK_RE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const REPLY_FENCE_RE = /^ {0,3}(?:(`{3,})[^`]*$|(~{3,}))/;
+const REPLY_FENCE_CLOSE_RE = /^(`{3,}|~{3,})[ \t]*$/;
+
+function markdownColumns(prefix) {
+  let columns = 0;
+  for (const ch of prefix) columns += ch === "\t" ? 4 - columns % 4 : 1;
+  return columns;
+}
+
+function replyFence(line) {
+  const content = stripListMarker(line);
+  const match = REPLY_FENCE_RE.exec(content);
+  if (!match) return null;
+  // The list prefix sets the continuation indent. Keep it in the rendered body.
+  const prefix = line.slice(0, line.length - content.length);
+  return { marker: match[1] ?? match[2], indent: markdownColumns(prefix) };
+}
+
+function isReplyBlockBoundary(line) {
+  return MARKDOWN_BLANK_RE.test(line) || HEADING_RE.test(line) || THEMATIC_BREAK_RE.test(line);
+}
+
 // Only a matching run in this paragraph can open a multiline code span.
 // Index each paragraph once so unmatched delimiters never rescan the suffix.
 function replyParagraph(lines, start) {
   let end = start + 1;
-  while (end < lines.length && lines[end].trim() && !FENCE_OPEN_RE.test(lines[end])) end += 1;
+  while (end < lines.length && !isReplyBlockBoundary(lines[end]) && !replyFence(lines[end])) end += 1;
   const text = lines.slice(start, end).join("\n");
   return { end, text, index: buildBacktickRunIndex(text), offset: 0, spanEnd: 0 };
 }
@@ -843,7 +870,7 @@ function scanReplyCodeSpans(paragraph, line, body) {
  * Split assistant markdown on standalone or leading inline `[[reply:...]]`
  * markers into ordered `{ reply, markdown }` blocks.
  *
- * Markers inside fenced code blocks (``` or ~~~) and inline backtick spans are
+ * Markers inside fenced or indented code blocks and inline backtick spans are
  * ignored. When `isStreaming` is true, an incomplete trailing `[[reply:` line
  * outside a code fence is suppressed so raw partial syntax does not flash in
  * the UI.
@@ -864,16 +891,31 @@ export function parseReplyBlocks(text, { isStreaming = false } = {}) {
   let suppressedTrailing = false;
   let activeFence = null;
   let paragraph = null;
+  // A paragraph can continue with four spaces even before its first backtick.
+  let inParagraph = false;
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     const isLastLine = i === lines.length - 1;
 
     if (activeFence !== null) {
-      currentLines.push(line);
-      if (isClosingFence(line, activeFence)) {
-        activeFence = null;
+      const [prefix] = /^[ \t]*/.exec(line);
+      const indent = markdownColumns(prefix);
+      // Dedenting out of a list ends even an unclosed fence. Reprocess the
+      // first line outside the item as ordinary Markdown.
+      if (indent >= activeFence.indent || prefix.length === line.length) {
+        currentLines.push(line);
+        const close = REPLY_FENCE_CLOSE_RE.exec(line.slice(prefix.length));
+        if (indent <= activeFence.indent + 3 && close?.[1].startsWith(activeFence.marker)) {
+          activeFence = null;
+        }
+        continue;
       }
+      activeFence = null;
+    }
+
+    if (!inParagraph && hasIndentedCodeIndent(line)) {
+      currentLines.push(line);
       continue;
     }
 
@@ -897,9 +939,9 @@ export function parseReplyBlocks(text, { isStreaming = false } = {}) {
 
     const body = leading?.rest ?? line;
     if (!leading || body) currentLines.push(body);
-    const fenceMatch = FENCE_OPEN_RE.exec(body);
-    if (fenceMatch) {
-      activeFence = fenceMatch[1] ?? fenceMatch[2];
+    activeFence = replyFence(body);
+    inParagraph = !activeFence && !isReplyBlockBoundary(body);
+    if (!inParagraph) {
       paragraph = null;
     } else if (paragraph || body.includes("`")) {
       paragraph ??= replyParagraph(lines, i);

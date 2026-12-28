@@ -151,6 +151,77 @@ test("escaped, unmatched and paragraph-separated backticks do not consume real r
   }
 });
 
+test("R2-01 list fences keep examples literal and release the next reply", () => {
+  for (const prefix of ["- ", "1. ", "+ ", "2) ", "- - "]) {
+    const indent = " ".repeat(prefix.length);
+    for (const fence of ["```", "~~~"]) {
+      const example = [prefix + fence + "text", indent + '[[reply:"sample"]] example', indent + fence].join("\n");
+      for (const separator of [" ", "\n"]) {
+        const input = '[[reply:"topic"]]' + separator + example + '\n[[reply:"next"]] After';
+        assert.deepEqual(parseReplyBlocks(input), [
+          { reply: { id: null, quote: "topic" }, markdown: example },
+          { reply: { id: null, quote: "next" }, markdown: "After" },
+        ]);
+      }
+    }
+  }
+});
+
+test("list fences end on dedent or a matching close within the list item", () => {
+  const code = "- ~~~~\n  ~~~\n  ```\n      ~~~~\n\n  [[reply:id=literal]] example";
+  for (const ending of ["", "\n     ~~~~~\t"]) {
+    assert.deepEqual(parseReplyBlocks(code + ending + "\n[[reply:id=next]] After"), [
+      { reply: null, markdown: code + ending },
+      { reply: { id: "next", quote: null }, markdown: "After" },
+    ]);
+  }
+});
+
+test("R2-02 heading and paragraph backticks cannot pair across Markdown blocks", () => {
+  for (const before of [
+    "# How to type `", "Type ` here\n***", "Type ` here\n  - - -", "Type ` here\n___",
+    "Type ` here\n## Commands", "Type ` here\n===", "Type ` here\n \t",
+  ]) {
+    assert.deepEqual(parseReplyBlocks(before + '\n[[reply:"And T3"]]\nRun `npm test`.'), [
+      { reply: null, markdown: before.trimEnd() },
+      { reply: { id: null, quote: "And T3" }, markdown: "Run `npm test`." },
+    ]);
+  }
+  assert.deepEqual(parseReplyBlocks('[[reply:id=a]] # Type `\n[[reply:id=b]] Run `npm test`.'), [
+    { reply: { id: "a", quote: null }, markdown: "# Type `" },
+    { reply: { id: "b", quote: null }, markdown: "Run `npm test`." },
+  ]);
+});
+
+test("R2-03 Unicode spaces are content inside multiline code spans", () => {
+  for (const middle of ["\u00a0", "\u2003", " \u0085\t", "#no-space", "___\u00a0"]) {
+    const example = ["`code", middle, '[[reply:"sample"]] example', "end`"].join("\n");
+    assert.deepEqual(parseReplyBlocks(example), [{ reply: null, markdown: example }]);
+    assert.deepEqual(parseReplyBlocks(example + '\n[[reply:"next"]]\u2003After'), [
+      { reply: null, markdown: example },
+      { reply: { id: null, quote: "next" }, markdown: "After" },
+    ]);
+  }
+});
+
+test("R2-04 indented code protects complete and streaming markers at block starts", () => {
+  for (const indent of ["    ", "\t", "  \t"]) {
+    const example = indent + '[[reply:"sample"]] example';
+    for (const before of ["", "Intro\n\n", "# Heading\n", "```\n```\n", "    code\n"]) {
+      assert.deepEqual(parseReplyBlocks(before + example + '\n\n[[reply:"next"]] After'), [
+        { reply: null, markdown: before + example },
+        { reply: { id: null, quote: "next" }, markdown: "After" },
+      ]);
+    }
+    const partial = example + "\n\n" + indent + "[[reply:partial";
+    assert.deepEqual(parseReplyBlocks(partial, { isStreaming: true }), [{ reply: null, markdown: partial }]);
+  }
+  for (const before of ["   ", "Prose\n    "]) {
+    const result = parseReplyBlocks(before + "[[reply:id=real]] After");
+    assert.deepEqual(result.at(-1), { reply: { id: "real", quote: null }, markdown: "After" });
+  }
+});
+
 test("mixed code, Unicode separators and streaming text preserve only genuine replies", () => {
   const span = "Use ``example\n[[reply:id=literal]] `\nend``";
   const fence = "~~~md\n[[reply:id=literal]] `example\n~~~";
