@@ -6290,7 +6290,7 @@ function renderIconPickerGrid(jsx, selectedIcon, onSelect, {
   }, "icon-picker-wrap");
 }
 
-export function CustomGroupCreator({ React, jsx, createPortal = null }) {
+export function CustomGroupCreator({ React, jsx, createPortal = null, showFooter = true }) {
   const sidebarState = typeof React.useSyncExternalStore === "function"
     ? useSidebarSections(React)
     : getSidebarState();
@@ -6316,8 +6316,9 @@ export function CustomGroupCreator({ React, jsx, createPortal = null }) {
 
   const hiddenRuleCount = getHiddenWhenEmptyBuiltInSections(sidebarState.hideWhenEmpty).length;
 
+  // Search still needs the section menu portal, but hides the footer controls.
   React.useEffect(() => {
-    if (typeof document === "undefined") return;
+    if (!showFooter || typeof document === "undefined") return;
     let mountedEl = null;
     let mountedVisibilityEl = null;
     let menuObserver = null;
@@ -6394,10 +6395,10 @@ export function CustomGroupCreator({ React, jsx, createPortal = null }) {
       if (mountedVisibilityEl?.parentNode) mountedVisibilityEl.parentNode.removeChild(mountedVisibilityEl);
       if (mountedEl?.parentNode) mountedEl.parentNode.removeChild(mountedEl);
     };
-  }, []);
+  }, [showFooter]);
 
   React.useEffect(() => {
-    if (typeof document === "undefined") return;
+    if (!showFooter || typeof document === "undefined") return;
     const scope = anchorRef.current?.closest?.('[data-slot="sidebar"], [data-app-sidebar], aside') ?? document;
     const visBtn = scope.querySelector('[data-t3-section-visibility-btn="true"]');
     if (!visBtn) return;
@@ -6408,7 +6409,7 @@ export function CustomGroupCreator({ React, jsx, createPortal = null }) {
     visBtn.className = hiddenRuleCount > 0
       ? "t3-footer-new-group-btn t3-footer-visibility-btn t3-footer-visibility-active"
       : "t3-footer-new-group-btn t3-footer-visibility-btn";
-  }, [hiddenRuleCount]);
+  }, [showFooter, hiddenRuleCount]);
 
   React.useEffect(() => {
     if (!openMenu || typeof document === "undefined") return;
@@ -6793,8 +6794,8 @@ export function CustomGroupCreator({ React, jsx, createPortal = null }) {
   });
 }
 
-export function customGroupCreatorRow(jsx, React, createPortal = null) {
-  return jsx(CustomGroupCreator, { React, jsx, createPortal }, "t3-custom-group-creator");
+export function customGroupCreatorRow(jsx, React, createPortal = null, { showFooter = true } = {}) {
+  return jsx(CustomGroupCreator, { React, jsx, createPortal, showFooter }, "t3-custom-group-creator");
 }
 
 function sortFilterIcon(jsx) {

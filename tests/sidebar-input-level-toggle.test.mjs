@@ -43,7 +43,7 @@ const {
   reloadSidebarState,
   partitionSidebarThreads,
   shouldSuppressSubagentPending,
-  sectionMenuItems,
+  customGroupCreatorRow,
   sectionDragWrap,
   getSidebarState,
 } = await import("../src/sidebar-sections.js");
@@ -385,10 +385,36 @@ test("partitionSidebarThreads: settled child with open question rolls up to top-
   assert.deepEqual(subGrp.visibleChildren.map((c) => c.key), ["hq0:child-s"]);
 });
 
-test("only the section options menu toggles the persisted input level in both directions", () => {
+function checkSectionOptions(searchActive, t) {
   storage.clear();
   reloadSidebarState();
   const jsx = makeJsx();
+  const body = {};
+  const previousDocument = globalThis.document;
+  t.after(() => { globalThis.document = previousDocument; });
+  let footerLookups = 0;
+  globalThis.document = {
+    body,
+    querySelector(selector) {
+      if (selector.includes("sidebar-footer")) footerLookups++;
+      return null;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const React = {
+    useState: (value) => [value, () => {}],
+    useRef: (current) => ({ current }),
+    useEffect(effect) {
+      const cleanup = effect();
+      if (cleanup) cleanup();
+    },
+  };
+  const createPortal = (content, target) => ({ content, target });
+  const host = customGroupCreatorRow(jsx, React, createPortal, { showFooter: !searchActive });
+  const render = () => host.type(host.props).props.children;
+  assert.equal(render(), null);
+  assert.equal(footerLookups, searchActive ? 0 : 1);
 
   for (const sectionId of [...sectionIds, "custom:orchestrators", customSectionId(createCustomGroup("Triage").id)]) {
     for (const [current, next] of [["subthreads", "top-level"], ["top-level", "subthreads"]]) {
@@ -405,8 +431,11 @@ test("only the section options menu toggles the persisted input level in both di
       const { openMenu } = getSidebarState();
       assert.equal(openMenu.kind, "options");
       assert.equal(openMenu.id, sectionId);
-      const items = sectionMenuItems(jsx, openMenu.id);
-      const toggles = findNodes(items, (node) => node.props?.["data-t3-menu-action"] === "input-display-level");
+      const portal = render();
+      assert.equal(portal.target, body);
+      assert.equal(portal.content.props["data-t3-section-menu-popover"], sectionId);
+      assert.equal(portal.content.props["data-t3-section-menu-kind"], "options");
+      const toggles = findNodes(portal.content, (node) => node.props?.["data-t3-menu-action"] === "input-display-level");
       assert.equal(toggles.length, 1);
       const [toggle] = toggles;
       assert.equal(toggle.props.role, "menuitemcheckbox");
@@ -414,12 +443,16 @@ test("only the section options menu toggles the persisted input level in both di
       assert.equal(toggle.props["data-t3-input-level"], current);
       toggle.props.onClick({ stopPropagation() {} });
       assert.equal(getSidebarState().openMenu, null);
+      assert.equal(render(), null);
       assert.equal(JSON.parse(storage.getItem(sectionInputLevelKey))[sectionId], next);
       reloadSidebarState();
       assert.equal(getSectionInputLevel(sectionId), next);
     }
   }
-});
+}
+
+test("Section options toggles the persisted input level both ways without a filter", (t) => checkSectionOptions(false, t));
+test("Section options toggles the persisted input level both ways during search without mounting New group", (t) => checkSectionOptions(true, t));
 
 test("build-assets.py and patch-pending.py wire sectionInputLevels for both 0.1.17 and 0.1.19", () => {
   const buildAssets = readFileSync(new URL("../src/build-assets.py", import.meta.url), "utf8");

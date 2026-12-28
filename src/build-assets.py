@@ -596,9 +596,7 @@ def main(argv=None):
                 a.push(customGroupEmptyRow(Q.jsx,customGroup.id));
               }
             }
-            if(!trialSearchActive){
-              a.push(customGroupCreatorRow(Q.jsx,Z,s6.createPortal));
-            }
+            a.push(customGroupCreatorRow(Q.jsx,Z,s6.createPortal,{showFooter:!trialSearchActive}));
             if(trialSearchActive){
               if(trialSearchEverything.length>0){
                 trialSearchRenderedActive+=trialSearchEverything.length;
@@ -1134,9 +1132,7 @@ def main(argv=None):
             a.push(customGroupEmptyRow(Q.jsx,customGroup.id));
           }
         }
-        if(!trialSearchActive){
-          a.push(customGroupCreatorRow(Q.jsx,Z,S3.createPortal));
-        }
+        a.push(customGroupCreatorRow(Q.jsx,Z,S3.createPortal,{showFooter:!trialSearchActive}));
         if(trialSearchActive){
           if(trialSearchEverything.length>0){
             trialSearchRenderedActive+=trialSearchEverything.length;
