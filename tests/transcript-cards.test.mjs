@@ -280,6 +280,8 @@ test("buildTranscriptCardElement creates XSS-safe question and approval cards wi
   assert.equal(aEl.querySelector("[data-t3-card-status-badge]").textContent, "Approved");
 });
 
+const questionCatalogue = { momentoOrigin: "https://momento.example.test" };
+
 test("mo-b872l4: open question cards render project fallback, distinct thread links, and safe Momento link", () => {
   const doc = makeFakeDoc();
   const card = buildTranscriptCardElement(doc, {
@@ -292,16 +294,16 @@ test("mo-b872l4: open question cards render project fallback, distinct thread li
       environmentId: "hq0",
       orchestrator_thread_id: "orch-1",
       thread_id: "child-1",
-      question_url: "https://momento.dynacom.dev/questions/moq-open",
+      question_url: "https://momento.example.test/questions/moq-open",
     },
-  });
+  }, { catalogue: questionCatalogue });
   assert.ok(card.querySelector(".t3-question-block-project-fallback"));
   assert.equal(card.querySelector(".t3-question-block-project-name").textContent, "Infinity");
   const links = card.querySelectorAll(".t3-question-block-link");
   assert.equal(links.length, 3);
   assert.equal(links[0].getAttribute("href"), "t3-thread://v2/hq0/orch-1");
   assert.equal(links[1].getAttribute("href"), "t3-thread://v2/hq0/child-1");
-  assert.equal(links[2].getAttribute("href"), "https://momento.dynacom.dev/questions/moq-open");
+  assert.equal(links[2].getAttribute("href"), "https://momento.example.test/questions/moq-open");
   assert.equal(links[2].getAttribute("rel"), "noopener noreferrer");
 });
 
@@ -322,6 +324,7 @@ test("mo-b872l4: actual card observer hydrates the project cache and routes link
   const reset = setHostOpenThreadHandler(target => opened.push(target));
   const projectLookup = buildProjectLookup([{ id: "p1", title: "Infinity", environmentId: "east", workspaceRoot: "/repo" }]);
   const release = registerInboxCatalogue({
+    ...questionCatalogue,
     projectLookup,
     faviconCache: { peek: ({ cwd }) => cwd === "/repo" ? "https://example.org/logo.png" : null },
   });
@@ -339,7 +342,7 @@ test("mo-b872l4: actual card observer hydrates the project cache and routes link
       { environmentId: "east", threadId: "controller" },
       { environmentId: "west", threadId: "thread:child%3A1" },
     ]);
-    assert.equal(question.getAttribute("href"), "https://momento.dynacom.dev/questions/moq-linked");
+    assert.equal(question.getAttribute("href"), "https://momento.example.test/questions/moq-linked");
   } finally {
     stop();
     release();
@@ -378,15 +381,15 @@ test("mo-b872l4: same orchestrator and child thread deduplicate, unsafe Momento 
 });
 
 test("mo-b872l4 R1: Momento links require the configured origin and exact question path", () => {
-  const valid = normaliseQuestionBlockMetadata({ question_url: "https://momento.dynacom.dev/questions/moq-valid" });
-  assert.equal(valid.questionUrl, "https://momento.dynacom.dev/questions/moq-valid");
+  const valid = normaliseQuestionBlockMetadata({ question_url: "https://momento.example.test/questions/moq-valid" }, questionCatalogue);
+  assert.equal(valid.questionUrl, "https://momento.example.test/questions/moq-valid");
   for (const question_url of [
     "https://evil.example/questions/moq-evil",
-    "https://momento.dynacom.dev/threads/moq-wrong",
-    "https://momento.dynacom.dev/questions/moq-extra/child",
+    "https://momento.example.test/threads/moq-wrong",
+    "https://momento.example.test/questions/moq-extra/child",
     "data:text/html,alert(1)",
   ]) {
-    assert.equal(normaliseQuestionBlockMetadata({ question_url }).questionUrl, null, question_url);
+    assert.equal(normaliseQuestionBlockMetadata({ question_url }, questionCatalogue).questionUrl, null, question_url);
   }
 });
 
@@ -397,7 +400,7 @@ test("mo-b872l4 R2: Momento links use the configured Inbox origin for explicit a
   }, catalogue);
   assert.equal(explicit.questionUrl, "https://review.momento.example.test/questions/moq-custom");
   assert.equal(normaliseQuestionBlockMetadata({
-    question_url: "https://momento.dynacom.dev/questions/moq-foreign",
+    question_url: "https://momento.example.test/questions/moq-foreign",
   }, catalogue).questionUrl, null);
   assert.equal(normaliseQuestionBlockMetadata({ question_id: "moq-derived" }, catalogue).questionUrl,
     "https://review.momento.example.test/questions/moq-derived");
@@ -637,29 +640,29 @@ test("mo-b872l4 R1: partial answer fields provide the shared question ID", () =>
   const metadata = normaliseQuestionBlockMetadata({
     id: "moq-partial",
     fields: { decision: "approve", id: "answer-field-id" },
-  });
-  assert.equal(metadata.questionUrl, "https://momento.dynacom.dev/questions/answer-field-id");
+  }, questionCatalogue);
+  assert.equal(metadata.questionUrl, "https://momento.example.test/questions/answer-field-id");
 });
 
 test("mo-b872l4 R2: partial answer ID precedence keeps the displayed and linked IDs aligned", () => {
   const metadata = normaliseQuestionBlockMetadata({
     question_id: "moq-report",
     fields: { question_id: "moq-older", decision: "approve" },
-  });
-  assert.equal(metadata.questionUrl, "https://momento.dynacom.dev/questions/moq-older");
+  }, questionCatalogue);
+  assert.equal(metadata.questionUrl, "https://momento.example.test/questions/moq-older");
 });
 
 test("mo-b872l4 R3: conflicting URLs cannot bypass origin, ID or legacy checks", () => {
-  const question_url = "https://momento.dynacom.dev/questions/moq-report";
+  const question_url = "https://momento.example.test/questions/moq-report";
   const fields = { question_id: "moq-older", question_url };
   for (const question_id of [".", "..", "two/parts", "\ud800"]) {
-    assert.equal(normaliseQuestionBlockMetadata({ ...fields, question_id }).questionUrl, null);
+    assert.equal(normaliseQuestionBlockMetadata({ ...fields, question_id }, questionCatalogue).questionUrl, null);
   }
-  assert.equal(normaliseQuestionBlockMetadata(fields, {}, { allowQuestionId: false }).questionUrl, null);
-  assert.equal(normaliseQuestionBlockMetadata({ question_url }, {}, { displayedQuestionId: "moq-older" }).questionUrl, null);
-  assert.equal(normaliseQuestionBlockMetadata({ ...fields, question_url: "https://other.example/questions/moq-report" }).questionUrl, null);
-  const encoded = "https://momento.dynacom.dev/questions/moq-%6Flder";
-  assert.equal(normaliseQuestionBlockMetadata({ ...fields, question_url: encoded }).questionUrl, encoded);
+  assert.equal(normaliseQuestionBlockMetadata(fields, questionCatalogue, { allowQuestionId: false }).questionUrl, null);
+  assert.equal(normaliseQuestionBlockMetadata({ question_url }, questionCatalogue, { displayedQuestionId: "moq-older" }).questionUrl, null);
+  assert.equal(normaliseQuestionBlockMetadata({ ...fields, question_url: "https://other.example/questions/moq-report" }, questionCatalogue).questionUrl, null);
+  const encoded = "https://momento.example.test/questions/moq-%6Flder";
+  assert.equal(normaliseQuestionBlockMetadata({ ...fields, question_url: encoded }, questionCatalogue).questionUrl, encoded);
 });
 
 test("mo-b872l4 R2: project icons allow safe cached PNG and favicon URLs while rejecting unsafe schemes", () => {
@@ -682,9 +685,9 @@ test("mo-b872l4 R1: legacy prose IDs never create Momento links without a live r
   assert.equal(legacy.querySelectorAll(".t3-question-block-link").length, 0);
   const live = buildTranscriptCardElement(doc, {
     kind: "question", id: "moq-live", title: "Live", status: "Open",
-  }, { liveState: { regularQuestions: [{ id: "moq-live" }] } });
+  }, { catalogue: questionCatalogue, liveState: { regularQuestions: [{ id: "moq-live" }] } });
   assert.equal(live.querySelector(".t3-question-block-link--momento").getAttribute("href"),
-    "https://momento.dynacom.dev/questions/moq-live");
+    "https://momento.example.test/questions/moq-live");
 });
 
 test("mo-b872l4 R1: long project names wrap in transcript card links", () => {

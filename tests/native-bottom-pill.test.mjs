@@ -1,4 +1,5 @@
 import { getInboxCatalogue, registerInboxCatalogue } from "../src/t3-transcript-rail.mjs";
+import { DEFAULT_MOMENTO_BASE_URL } from "../src/momento-bridge.mjs";
 import { normaliseQuestionBlockMetadata } from "../src/question-block-links.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -953,7 +954,6 @@ test("mo-b872l4 R3: mounted Inbox widgets supply and release the transcript link
   const first = makeStatefulReact();
   const second = makeStatefulReact();
   const custom = "https://widget.momento.example.test";
-  const fallback = "https://momento.dynacom.dev";
   function render(host, origin, threadTitle = "Inbox") {
     host.reset();
     ComposerWidgetSlot({
@@ -974,14 +974,14 @@ test("mo-b872l4 R3: mounted Inbox widgets supply and release the transcript link
     const link = question_url => normaliseQuestionBlockMetadata({ question_id: "moq-widget", question_url }).questionUrl;
     assert.equal(link(), custom + "/questions/moq-widget");
     assert.equal(link(custom + "/questions/moq-widget"), custom + "/questions/moq-widget");
-    assert.equal(link(fallback + "/questions/moq-widget"), null);
+    assert.equal(link(DEFAULT_MOMENTO_BASE_URL + "/questions/moq-widget"), null);
     render(second, custom);
     first.cleanup();
     assert.equal(link(), custom + "/questions/moq-widget");
     render(second, "https://changed.example.test");
     assert.equal(link(), "https://changed.example.test/questions/moq-widget");
     render(second, custom, "Other thread");
-    assert.equal(link(), fallback + "/questions/moq-widget");
+    assert.equal(link(), DEFAULT_MOMENTO_BASE_URL + "/questions/moq-widget");
     render(second, custom);
     render(second, null);
     assert.equal(getInboxCatalogue().momentoOrigin, null);

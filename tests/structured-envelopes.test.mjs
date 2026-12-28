@@ -268,20 +268,25 @@ test("timeline, queue, predicate and rail use persisted data without accessing m
   }
 });
 
+const answerReact = {
+  useState: value => [value, () => {}],
+  useSyncExternalStore: () => ({ momentoOrigin: "https://momento.example.test" }),
+};
+
 test("mo-b872l4: answered question blocks expose project, orchestrator, subthread, and Momento links", () => {
   const jsx = { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
   const parsed = parseSystemEventMessage("", { envelope: {
     ...event,
     fields: { ...event.fields, project: { name: "Infinity" }, orchestrator_thread_id: "orch-2" },
   } });
-  const tree = SystemEventRow({ React: { useState: value => [value, () => {}] }, jsx, parsed });
+  const tree = SystemEventRow({ React: answerReact, jsx, parsed });
   const [toggle, metadata] = tree.props.children[0].props.children;
   assert.equal(toggle.type, "button");
   const [project, parent, child, question] = metadata.props.children;
   assert.equal(project.props.title, "Infinity");
   assert.equal(parent.props.href, "t3-thread://v2/hq0/orch-2");
   assert.equal(child.props.href, "t3-thread://v2/hq0/thread-123");
-  assert.equal(question.props.href, "https://momento.dynacom.dev/questions/moq-abc123");
+  assert.equal(question.props.href, "https://momento.example.test/questions/moq-abc123");
   assert.equal(question.props.rel, "noopener noreferrer");
   assert.equal(question.props.target, "_blank");
   for (const anchor of [parent, child, question]) assert.equal(anchor.props.children[0].type, "svg");
@@ -293,14 +298,14 @@ test("mo-b872l4 R3: partial answers link to the displayed nested ID even with a 
     schema: "t3.event.v1", eventType: "question.answered", question_id: "moq-report",
     fields: {
       title: "Which tests?", question_id: "moq-older",
-      question_url: "https://momento.dynacom.dev/questions/moq-report",
+      question_url: "https://momento.example.test/questions/moq-report",
     },
     answers: { tests: "Firefox" },
   } });
   assert.equal(parsed.questionId, "moq-older");
-  const tree = SystemEventRow({ React: { useState: value => [value, () => {}] }, jsx, parsed });
+  const tree = SystemEventRow({ React: answerReact, jsx, parsed });
   const [, metadata] = tree.props.children[0].props.children;
-  assert.equal(metadata.props.children[0].props.href, "https://momento.dynacom.dev/questions/" + parsed.questionId);
+  assert.equal(metadata.props.children[0].props.href, "https://momento.example.test/questions/" + parsed.questionId);
 });
 
 test("mo-b872l4: preserve project strings, reject malformed or unsafe structured metadata", () => {
