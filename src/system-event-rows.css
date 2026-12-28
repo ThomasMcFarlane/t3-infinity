@@ -117,7 +117,8 @@
 }
 
 @media (max-width: 640px) {
-  .t3-system-event-id {
+  .t3-system-event-id,
+  .t3-answered .t3-system-event-answer {
     display: none;
   }
 }
@@ -173,43 +174,6 @@
   color: color-mix(in srgb, var(--message-foreground, var(--foreground, #18181b)) 72%, var(--muted-foreground, #52525b));
 }
 
-.t3-system-event-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 0.125rem;
-  margin: 0;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.t3-system-event-meta-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.375rem;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.t3-system-event-meta-key {
-  margin: 0;
-  flex: 0 0 auto;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.6875rem;
-  color: var(--muted-foreground, inherit);
-}
-
-:root:not(.dark) .t3-system-event-meta-key {
-  color: color-mix(in srgb, var(--message-foreground, var(--foreground, #18181b)) 72%, var(--muted-foreground, #52525b));
-}
-
-.t3-system-event-meta-value {
-  margin: 0;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  color: var(--message-foreground, var(--foreground, inherit));
-}
-
 .t3-system-event-raw {
   margin: 0;
   min-width: 0;
@@ -231,4 +195,161 @@
   max-width: 80%;
   padding-inline-end: 0.25rem;
   padding-top: 0.25rem;
+}
+
+/* Answered questions share the transcript card surface and icon geometry. */
+.t3-answered {
+  --answer-ink: var(--card-foreground, var(--foreground, currentColor));
+  --answer-secondary: color-mix(in srgb, var(--answer-ink) 65%, var(--muted-foreground, currentColor));
+  --answer-line: var(--border, color-mix(in srgb, currentColor 16%, transparent));
+  border: 1px solid var(--answer-line);
+  border-radius: 0.75rem;
+  background: var(--card, var(--background, transparent));
+  color: var(--answer-ink);
+}
+
+.t3-answered-icon {
+  background: rgb(16 185 129 / 14%);
+  color: #046343;
+}
+
+:is(.dark, [data-theme="dark"]) .t3-answered-icon {
+  color: #6ee7b7;
+}
+
+.t3-answered .t3-system-event-toggle {
+  font-family: inherit;
+  border-radius: inherit;
+  padding-block: 0.5625rem;
+  overflow-wrap: anywhere;
+}
+
+.t3-answered .t3-system-event-toggle[aria-expanded="true"] {
+  flex-wrap: wrap;
+}
+
+.t3-answered .t3-system-event-toggle > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.t3-answered .t3-system-event-summary {
+  flex-basis: 0;
+}
+
+.t3-answered .t3-system-event-answer {
+  flex-basis: 30%;
+}
+
+.t3-answered .t3-system-event-chevron {
+  margin-inline-start: auto;
+}
+
+.t3-answered .t3-system-event-summary,
+.t3-answered .t3-system-event-raw,
+.t3-answered .t3-system-event-toggle .t3-system-event-badge {
+  color: inherit;
+}
+
+.t3-answered .t3-system-event-badge,
+.t3-answered-title {
+  font-weight: 600;
+}
+
+.t3-answered .t3-system-event-toggle :is(.t3-system-event-id, .t3-system-event-answer, .t3-system-event-state),
+.t3-answered-by,
+.t3-answered-id,
+.t3-answered-row dt,
+.t3-answered-debug summary {
+  color: var(--answer-secondary);
+}
+
+.t3-answered-by,
+.t3-answered-id {
+  font-size: 0.75rem;
+}
+
+.t3-answered-id,
+.t3-answered-label {
+  padding: 0.125rem 0.4375rem;
+  background: color-mix(in srgb, var(--answer-ink) 6%, transparent);
+  border-radius: 0.375rem;
+}
+
+.t3-answered.t3-system-event-pill .t3-system-event-details {
+  container-type: inline-size;
+  gap: 0.625rem;
+  padding-top: 0.75rem;
+  border-color: var(--answer-line);
+  color: inherit;
+  font-size: 0.84375rem;
+  line-height: 1.5;
+}
+
+.t3-answered-title {
+  font-size: 0.9375rem;
+}
+
+.t3-answered-list,
+.t3-answered-row :is(dt, dd) {
+  margin: 0;
+  min-width: 0;
+}
+
+.t3-answered-list,
+.t3-answered-row {
+  display: grid;
+  gap: 0.625rem;
+}
+
+.t3-answered-row {
+  grid-template-columns: minmax(0, 30%) minmax(0, 1fr);
+  align-items: baseline;
+}
+
+@container (width < 25rem) {
+  .t3-answered-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.25rem;
+  }
+}
+
+.t3-answered-row dt {
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+.t3-answered-row dd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+
+.t3-answered-row dd > * {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.t3-answered-text {
+  flex-basis: 100%;
+  white-space: pre-wrap;
+}
+
+.t3-answered-debug {
+  min-width: 0;
+  border-top: 1px solid var(--answer-line);
+  padding-top: 0.5rem;
+  font-size: 0.75rem;
+}
+
+.t3-answered-debug summary {
+  cursor: pointer;
+  width: fit-content;
+}
+
+.t3-answered-debug pre {
+  margin-top: 0.5rem;
+  overflow-x: auto;
+  opacity: 1;
 }

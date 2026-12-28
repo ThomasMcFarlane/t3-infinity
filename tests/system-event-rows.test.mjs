@@ -82,7 +82,7 @@ test("parseSystemEventMessage parses [momento-bridge] question.answered with mul
   assert.equal(parsed.title, "Deploy strategy");
   assert.equal(parsed.answeredBy, "Thomas");
   assert.deepEqual(parsed.answers, { strategy: "canary", rollback: true });
-  assert.equal(parsed.answerSummary, "strategy: canary, rollback: true");
+  assert.equal(parsed.answerSummary, "Strategy: canary, Rollback: true");
   assert.equal(parsed.answersJson, JSON.stringify({ strategy: "canary", rollback: true }, null, 2));
 });
 
@@ -123,7 +123,7 @@ test("parseSystemEventMessage formats real Momento widget answer objects (select
   assert.equal(parsed.hasTrailingSection, true);
   assert.equal(
     parsed.answerSummary,
-    "approve · deploy_mode: Canary 10% · watch eu3, region: eu3, hq0, note: ship now",
+    "approve · Deploy mode: Canary 10% · watch eu3, Note: ship now",
   );
   assert.ok(!parsed.answerSummary.includes("selected_option_ids"));
 });
@@ -137,7 +137,7 @@ test("parseSystemEventMessage handles inline JSON answers and invalid JSON fallb
     'answers: {"env": "staging"}',
   ].join("\n");
   const parsedInline = parseSystemEventMessage(inline, MCP_OPTS);
-  assert.equal(parsedInline.answerSummary, "env: staging");
+  assert.equal(parsedInline.answerSummary, "Env: staging");
   assert.equal(parsedInline.questionId, "mo-123456");
 
   const invalid = [
@@ -301,10 +301,10 @@ test("SystemEventRow renders compact single-line summary and toggles expanded de
   const toggles = collectByClass(collapsed, "t3-system-event-toggle");
   assert.equal(toggles.length, 1);
   assert.equal(toggles[0].props["aria-expanded"], false);
-  assert.equal(collectByClass(collapsed, "t3-system-event-badge")[0].props.children, "Momento");
+  assert.equal(collectByClass(collapsed, "t3-system-event-badge")[0].props.children, "Answered");
   assert.equal(collectByClass(collapsed, "t3-system-event-summary")[0].props.children, "Release target");
   assert.equal(collectByClass(collapsed, "t3-system-event-id")[0].props.children, "q_42");
-  assert.equal(collectByClass(collapsed, "t3-system-event-answer")[0].props.children, "approve · env: prod, region: eu");
+  assert.equal(collectByClass(collapsed, "t3-system-event-answer")[0].props.children, "approve · Env: prod, Region: eu");
   assert.equal(collectByClass(collapsed, "t3-system-event-details").length, 0);
 
   // Click toggle to expand
@@ -320,8 +320,10 @@ test("SystemEventRow renders compact single-line summary and toggles expanded de
   assert.ok(pre.props.children.includes('"env": "prod"'));
   assert.ok(pre.props.children.includes('"region": "eu"'));
 
-  const metaValues = collectByClass(details[0], "t3-system-event-meta-value").map((n) => n.props.children);
-  assert.deepEqual(metaValues, ["q_42", "Thomas", "approve", "widget", "Release target"]);
+  assert.equal(collectByClass(expanded, "t3-answered-by")[0].props.children, "by Thomas");
+  assert.equal(collectByClass(expanded, "t3-answered-id")[0].props.children, "q_42");
+  assert.equal(collectByClass(expanded, "t3-answered-title")[0].props.children, "Release target");
+  assert.equal(collectByClass(expanded, "t3-answered-label")[0].props.children, "approve");
 
   // Click toggle again to collapse
   expandedToggle.props.onClick();
@@ -361,7 +363,7 @@ test("mo-l5zkts: [momento-bridge: automated delivery, ...] unwraps nested [momen
     assert.equal(parsed.answeredBy, "owner@example.com (human)");
     assert.equal(
       parsed.answerSummary,
-      "desktop_reload_strategy: Keep non-blocking state · No proxy needed",
+      "Desktop reload strategy: Keep non-blocking state · No proxy needed",
     );
   }
 
@@ -1112,11 +1114,131 @@ test("mo-514hua R6: structured bridge deliveries with image attachments preserve
 
 test("summariseAnswers handles arrays, empty objects, primitives, and truncation", () => {
   assert.equal(summariseAnswers(["a", "b", "c"]), "a, b, c");
-  assert.equal(summariseAnswers({}), "{}");
+  assert.equal(summariseAnswers({}), "");
   assert.equal(summariseAnswers(true), "true");
   assert.equal(summariseAnswers(42), "42");
   const longText = "x".repeat(250);
   const truncated = summariseAnswers(longText);
   assert.ok(truncated.length <= 180);
   assert.ok(truncated.endsWith("…"));
+});
+
+function renderAnswer(parsed, defaultExpanded = true) {
+  return SystemEventRow({ React: createFakeReact(), jsx: createFakeJsx(), parsed, defaultExpanded });
+}
+
+function visibleText(node) {
+  if (Array.isArray(node)) return node.map(visibleText).join("");
+  if (typeof node === "string") return node;
+  if (!node?.props || (node.type === "details" && !node.props.open)) return "";
+  return visibleText(node.props.children);
+}
+
+const answerHeader = "[momento-bridge] question.answered\nquestion_id: moq-test\ntitle: Release plan";
+
+test("Answered pairs prompts with labels and free text, keeping IDs in closed Raw JSON", () => {
+  const answers = {
+    rollout_plan: { selected_labels: ["Canary"], selected_option_ids: ["internal-1"], free_text: "Wait\nfor sign-off" },
+    target_regions: { selected_labels: ["London", "Paris"] },
+    notes: { text: "Check metrics" },
+    follow_up: { value: "Tomorrow" },
+    unknown: { selected_option_ids: ["internal-2"] },
+  };
+  const parsed = parseSystemEventMessage(`${answerHeader}\nanswers: ${JSON.stringify(answers)}\nattachments:\nnone`);
+  const tree = renderAnswer(parsed);
+  const rows = collectByClass(tree, "t3-answered-row");
+  assert.deepEqual(rows.map(visibleText), [
+    "Rollout planCanaryWait\nfor sign-off", "Target regionsLondonParis",
+    "NotesCheck metrics", "Follow upTomorrow", "UnknownAnswer unavailable",
+  ]);
+  assert.deepEqual(collectByClass(tree, "t3-answered-label").map(visibleText), ["Canary", "London", "Paris"]);
+  for (const view of [tree, renderAnswer(parsed, false)]) {
+    assert.doesNotMatch(visibleText(view), /internal-|selected_|rollout_plan|question_id/);
+  }
+  const [debug] = collectByClass(tree, "t3-answered-debug");
+  assert.equal(debug.type, "details");
+  assert.ok(!debug.props.open);
+  assert.equal(debug.props.children[0].type, "summary");
+  assert.equal(visibleText(debug.props.children[0]), "Raw JSON");
+  const [json, attachments] = collectByClass(debug, "t3-system-event-raw");
+  assert.deepEqual(JSON.parse(visibleText(json)), answers);
+  assert.equal(visibleText(attachments), "attachments:\nnone");
+});
+
+test("Answered handles missing, malformed and plain legacy answers without exposing broken JSON", () => {
+  for (const suffix of ["", "\nanswers: {}", '\nanswers: {"selected_option_ids": [']) {
+    const parsed = parseSystemEventMessage(answerHeader + suffix);
+    const tree = renderAnswer(parsed);
+    assert.match(visibleText(tree), /Answer unavailable/);
+    assert.doesNotMatch(visibleText(tree) + parsed.answerSummary, /[{}]|selected_option_ids/);
+    const raw = collectByClass(tree, "t3-system-event-raw");
+    assert.equal(raw.length, suffix ? 1 : 0);
+    if (suffix) assert.equal(visibleText(raw[0]), suffix.split("answers: ")[1]);
+  }
+  const plain = parseSystemEventMessage(answerHeader + "\nanswers: Send on Monday");
+  assert.match(visibleText(renderAnswer(plain)), /Send on Monday/);
+});
+
+test("t3.event.v1 answers work without legacy text on timeline, projection and queue", () => {
+  const envelope = {
+    schema: "t3.event.v1", kind: "momento.question.answered",
+    fields: { question_id: "moq-abc", answered_by: "Sam", title: "Target" },
+    answers: { target_region: { selected_labels: ["West"] }, retry: { value: false } },
+  };
+  const React = createFakeReact();
+  const jsx = createFakeJsx();
+  for (const row of [{ envelope }, { message: { envelope } }, { projectedItem: { item: { envelope } } }]) {
+    const rendered = renderSystemEventOrUserRow({ React, jsx, row });
+    assert.equal(rendered.type, SystemEventRow);
+    const tree = renderAnswer(rendered.props.parsed);
+    assert.match(visibleText(tree), /by Sammoq-abcTargetTarget regionWestRetryfalse/);
+  }
+  const queued = renderQueuedSystemEventOrBubble({ React, jsx, message: { envelope } });
+  assert.equal(queued.props.children[0].props.parsed.questionId, "moq-abc");
+  assert.equal(parseSystemEventMessage("", { envelope: { ...envelope, schema: "unknown" } }), null);
+  assert.equal(parseSystemEventMessage("", { envelope: { ...envelope, kind: "t3.relay" } }), null);
+  assert.equal(parseSystemEventMessage(JSON.stringify(envelope)), null);
+});
+
+test("Answered preserves native image previews and queued thumbnails before dispatch", () => {
+  const image = { type: "image", name: "diagram.png" };
+  const message = { text: answerHeader, envelope: { schema: "t3.event.v1", eventType: "question.answered", answers: {} } };
+  const preview = { image };
+  for (const attribution of ["automation", "user"]) {
+    const row = { message, projectedItem: { item: { attachments: [image] } } };
+    const render = () => preview;
+    assert.equal(renderSystemEventOrUserRow({
+      row, parsedMessage: { attribution },
+      renderAutomation: attribution === "automation" ? render : assert.fail,
+      renderUser: attribution === "user" ? render : assert.fail,
+    }), preview);
+  }
+  assert.equal(renderQueuedSystemEventOrBubble({ message, thumbnails: [image], renderBubble: () => preview }), preview);
+});
+
+test("Answered treats untrusted metadata, prompts, labels, text and raw payload as text nodes", () => {
+  const input = '<img src=x onerror="alert(1)">';
+  const parsed = parseSystemEventMessage("", { envelope: {
+    schema: "t3.event.v1", eventType: "question.answered",
+    title: input, answered_by: input, question_id: input,
+    answers: { [input]: { selected_labels: [input], free_text: input } },
+  } });
+  const tree = renderAnswer(parsed);
+  assert.equal(visibleText(tree).split(input).length - 1, 6);
+  assert.match(visibleText(collectByClass(tree, "t3-system-event-raw")[0]), /<img src=/);
+  assert.doesNotMatch(JSON.stringify(tree), /dangerouslySetInnerHTML|"type":"img"|"onerror":/);
+});
+
+test("structured answers supersede stale bridge answers without dropping legacy metadata", () => {
+  const envelope = {
+    schema: "t3.event.v1", eventType: "question.answered",
+    answers: JSON.stringify({ rollout_plan: { text: "Ship today" } }),
+  };
+  const parsed = parseSystemEventMessage(answerHeader + '\nanswered_by: Sam\nanswers: {"plan":"Wait"}', { envelope });
+  assert.equal(parsed.questionId, "moq-test");
+  assert.equal(parsed.title, "Release plan");
+  assert.equal(parsed.answeredBy, "Sam");
+  assert.equal(parsed.answerSummary, "Rollout plan: Ship today");
+  assert.doesNotMatch(visibleText(renderAnswer(parsed)), /Wait/);
+  assert.equal(summariseAnswers({ selected_option_ids: "internal" }), "");
 });
