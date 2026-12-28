@@ -29,6 +29,7 @@ import {
   isMomentoAttachmentUrl,
   buildFeedItems,
   isMomentoBottomPillWidget,
+  normalizeMomentoQuestion,
   parseSseChunk,
   partitionScopedIssues,
   promptHasMarkdownReview,
@@ -66,6 +67,7 @@ import {
   formatElapsedClock,
   formatExpiryCountdown,
   formatFallbackThreadLabel,
+  formatQuestionAskedTime,
   formatGrantScope,
   isSyntheticProjectValue,
   mergeHydratedQuestions,
@@ -196,6 +198,26 @@ function findNodes(tree, predicate, out = []) {
 function findOne(tree, predicate) {
   return findNodes(tree, predicate)[0] ?? null;
 }
+
+test("mo-o882kq: preserve structured created_at and format safe relative asked times", () => {
+  const createdAt = "2026-12-28T03:00:00.000Z";
+  const source = { id: "q-time", created_at: createdAt, title: "Question" };
+  const normalized = normalizeMomentoQuestion(source);
+  assert.notEqual(normalized, source);
+  assert.equal(normalized.created_at, createdAt);
+  assert.equal(normalized.id, source.id);
+
+  const now = Date.parse("2026-12-28T04:00:00.000Z");
+  assert.equal(formatQuestionAskedTime("2026-12-28T03:59:40.000Z", now)?.label, "just now");
+  assert.equal(formatQuestionAskedTime("2026-12-28T03:59:00.000Z", now)?.label, "1m ago");
+  assert.equal(formatQuestionAskedTime("2026-12-28T02:00:00.000Z", now)?.label, "2h ago");
+  assert.equal(formatQuestionAskedTime("2026-12-25T04:00:00.000Z", now)?.label, "3d ago");
+  assert.equal(formatQuestionAskedTime("2026-12-28T05:00:00.000Z", now)?.label, "just now");
+  assert.equal(formatQuestionAskedTime("not-a-date", now), null);
+  assert.equal(formatQuestionAskedTime(null, now), null);
+  assert.match(formatQuestionAskedTime(createdAt, now)?.title ?? "", /ICT/);
+  assert.match(formatQuestionAskedTime(createdAt, now)?.title ?? "", /UTC/);
+});
 
 function openApprovalRow(tree, renderFn, key) {
   const row = key
@@ -3250,6 +3272,7 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
   const questions = [
     {
       id: "q-md-1",
+      created_at: new Date(Date.now() - (2 * 60 * 60 * 1000)).toISOString(),
       title: "Install Python extras for mo-f38sfu",
       status: "open",
       project: "DynacomSolutions/.cluster",
@@ -3269,6 +3292,7 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
     },
     {
       id: "q-md-2",
+      created_at: new Date(Date.now() - (3 * 24 * 60 * 60 * 1000)).toISOString(),
       title: "Second open question",
       status: "open",
       project: "DynacomSolutions/Momento",
@@ -3318,7 +3342,10 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
   const rows = findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-question-row"]));
   assert.equal(rows.length, 2);
   assert.ok(findOne(rows[0], (n) => n.type === "img" && n.props?.src === "data:image/png;base64,CLUSTER"), "Compact row renders real project favicon");
-  assert.equal(findOne(rows[0], (n) => n.props?.className === "ast-row-meta")?.props?.children, "1 question");
+  const rowMeta = findOne(rows[0], (n) => n.props?.className === "ast-row-meta");
+  assert.equal(rowMeta?.props?.children?.[0]?.props?.children, "2h ago", "question list row renders asked age");
+  assert.equal(rowMeta?.props?.children?.[1], "1 question");
+  assert.match(rowMeta?.props?.children?.[0]?.props?.title ?? "", /ICT/);
 
   // 2. Click first question -> opens wide single detail view with < All (2) and Right panel button
   rows[0].props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -3328,6 +3355,8 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
   const backBtn = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
   assert.ok(backBtn);
   assert.match(JSON.stringify(backBtn), /All \(2\)/);
+  const detailAskedTime = findOne(tree, (n) => n.type === "time" && n.props?.className?.includes("ast-question-asked-time-detail"));
+  assert.equal(detailAskedTime?.props?.children, "2h ago", "question detail header renders asked age");
 
   const rpBtn = findOne(tree, (n) => n.props?.["data-t3-pill-right-panel"] === "true");
   assert.ok(rpBtn, "Right panel button must render in question detail view");

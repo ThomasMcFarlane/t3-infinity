@@ -11,12 +11,25 @@ import {
   SSE_RETRY_MAX_MS,
   buildFeedItems,
   createMomentoApiClient,
+  normalizeMomentoQuestion,
   extractThreadIdFromLink,
   parseScopedThreadId,
   retryDelayMs,
   scopeItemsToThreadTree,
   sseRetryDelayMs,
 } from "../src/momento-api-client.mjs";
+
+test("mo-o882kq: question API normalisation preserves structured created_at", async () => {
+  const createdAt = "2026-12-28T03:00:00.000Z";
+  const client = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-time", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async () => new Response(JSON.stringify({ items: [{ id: "q-time", created_at: createdAt }] }), { status: 200 }),
+  });
+  const [question] = await client.listQuestions();
+  assert.equal(question.created_at, createdAt);
+  assert.equal(normalizeMomentoQuestion(question).created_at, createdAt);
+});
 
 test("mo-eij00q R4 #1: buildFeedItems preserves conflicting environments across lease, worker, and issue", () => {
   const items = buildFeedItems(

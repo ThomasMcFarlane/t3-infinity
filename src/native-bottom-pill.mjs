@@ -102,6 +102,56 @@ import {
 
 export { DEFAULT_DURATION_STOPS_SECS, resolveDurationControlSpec };
 
+const QUESTION_TIME_MINUTE_MS = 60_000;
+const QUESTION_TIME_HOUR_MS = 3_600_000;
+const QUESTION_TIME_DAY_MS = 86_400_000;
+
+function parseQuestionCreatedAtMs(createdAt) {
+  if (typeof createdAt === "number") {
+    return Number.isFinite(createdAt) ? createdAt : NaN;
+  }
+  if (typeof createdAt !== "string" || !createdAt.trim()) return NaN;
+  return Date.parse(createdAt);
+}
+
+function formatQuestionAskedTimeTitle(date) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Bangkok",
+    year: "numeric",
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(date);
+  return `Asked ${parts} ICT (${date.toISOString()} UTC)`;
+}
+
+/**
+ * Format structured Momento question creation time for the compact pill UI.
+ * Future timestamps are clamped to zero age to tolerate small clock skews.
+ */
+export function formatQuestionAskedTime(createdAt, nowMs = Date.now()) {
+  const createdMs = parseQuestionCreatedAtMs(createdAt);
+  if (!Number.isFinite(createdMs) || !Number.isFinite(nowMs)) return null;
+  const ageMs = Math.max(0, nowMs - createdMs);
+  let label = "just now";
+  if (ageMs >= QUESTION_TIME_DAY_MS) {
+    label = `${Math.floor(ageMs / QUESTION_TIME_DAY_MS)}d ago`;
+  } else if (ageMs >= QUESTION_TIME_HOUR_MS) {
+    label = `${Math.floor(ageMs / QUESTION_TIME_HOUR_MS)}h ago`;
+  } else if (ageMs >= QUESTION_TIME_MINUTE_MS) {
+    label = `${Math.floor(ageMs / QUESTION_TIME_MINUTE_MS)}m ago`;
+  }
+  const date = new Date(createdMs);
+  return {
+    label,
+    title: formatQuestionAskedTimeTitle(date),
+    iso: date.toISOString(),
+  };
+}
+
 const EMPTY_LIST = Object.freeze([]);
 const EMPTY_FEED_STATE = Object.freeze({
   loaded: false,
@@ -11247,6 +11297,7 @@ export function NativeBottomPill({
               const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
               const qProject = question.project ?? projectKey ?? null;
               const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
+              const askedTime = formatQuestionAskedTime(question.created_at, effectiveNowMs);
               const openDetail = (event) => {
                 stopEvent(event);
                 lockedOpenTabRef.current = "input";
@@ -11286,7 +11337,17 @@ export function NativeBottomPill({
                   }, "main"),
                   jsx("span", {
                     className: "ast-row-meta",
-                    children: promptCount === 1 ? "1 question" : `${promptCount} questions`,
+                    children: [
+                      ...(askedTime
+                        ? [jsx("time", {
+                          className: "ast-question-asked-time",
+                          dateTime: askedTime.iso,
+                          title: askedTime.title,
+                          children: askedTime.label,
+                        }, "asked")]
+                        : []),
+                      promptCount === 1 ? "1 question" : `${promptCount} questions`,
+                    ],
                   }, "cnt"),
                 ],
               }, question.id);
@@ -11328,6 +11389,7 @@ export function NativeBottomPill({
         const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
         const qProject = question.project ?? projectKey ?? null;
         const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
+        const askedTime = formatQuestionAskedTime(question.created_at, effectiveNowMs);
         const effectiveQDrafts = { ...qDrafts };
         let hasOverLimitMarkdownCommentAny = false;
         let hasOverLimitMarkdownCommentCurrent = false;
@@ -11424,6 +11486,14 @@ export function NativeBottomPill({
                           jsx("span", { className: "ast-qmeta-sep", "aria-hidden": "true", children: "·" }, "sep"),
                           jsx("span", { className: "ast-qmeta-count", children: `Question ${stepIndex + 1} of ${qPrompts.length}` }, "step"),
                         ]
+                        : []),
+                      ...(askedTime
+                        ? [jsx("time", {
+                          className: "ast-question-asked-time ast-question-asked-time-detail",
+                          dateTime: askedTime.iso,
+                          title: askedTime.title,
+                          children: askedTime.label,
+                        }, "asked")]
                         : []),
                       jsx("span", {
                         className: "ast-qmeta-links",

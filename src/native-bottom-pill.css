@@ -781,6 +781,24 @@
   white-space: nowrap;
 }
 
+.t3-native-bottom-pill .ast-row-meta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.t3-native-bottom-pill .ast-question-asked-time {
+  display: inline-block;
+  flex: none;
+  max-width: 100%;
+  color: var(--ast-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
 /* ---- Calm T3-style expanded question / approval view ---- */
 .t3-native-bottom-pill .ast-qview {
   display: flex;
@@ -872,6 +890,11 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   flex: none;
+}
+
+.t3-native-bottom-pill .ast-question-asked-time-detail {
+  flex: none;
+  color: var(--ast-muted);
 }
 
 .t3-native-bottom-pill .ast-qmeta-back {
