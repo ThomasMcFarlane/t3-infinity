@@ -234,6 +234,30 @@ In T3 Desktop, select **View → Use Custom Frontend** and enter
 `http://<host>:5173`. Compare the dialog fingerprint with the fingerprint in
 the server startup log before trusting the server.
 
+## Renderer diagnostics
+
+Use `?t3PerfCapture=1` to show the snapshot button. The console hook
+`await window.__t3InfinityPerfCapture()` captures five seconds and returns the
+report and delivery status. Loading the module starts no observers. Calling
+`window.__t3InfinityPerfCapture.start()` arms one two-second long-task
+detection window. More than 300 ms of distinct long tasks triggers a snapshot,
+with a five-minute cooldown. A visibility change cancels detection.
+
+Set `PERF_REPORT_ORIGIN` to the exact browser origin and `PERF_REPORT_TOKEN`
+to a private bearer of at least 16 characters. Supply the matching token at
+runtime in `window.__T3_INFINITY_PERF_TOKEN` only in a trusted diagnostic
+session. Keep it out of assets and URLs. Without a client token, capture stays
+local. The web listener accepts authenticated JSON submissions at
+`POST /t3-infinity-perf-report`. To use the private metrics listener directly,
+set `window.__T3_INFINITY_PERF_REPORT_URL` to its full submission URL.
+
+Only the metrics listener serves `GET /t3-infinity-perf-reports`. Reads and
+writes require the configured origin and bearer. Each has its own five-second
+default interval per address. The process retains the newest 20 reports in
+memory. Sampled self time estimates use the profiler interval and the leaf
+frame of each sample. Frame and resource IDs apply within one trace. Browsers
+without these performance APIs still report frame timing and active animations.
+
 ## Testing
 
 ```bash

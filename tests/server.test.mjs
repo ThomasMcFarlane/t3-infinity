@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { createPerfCapture } from "../src/perf-capture.mjs";
 
 import {
   challengeHeader,
@@ -1030,4 +1031,61 @@ test("perf invalid JSON consumes the write slot before later body size or parsin
     assert.deepEqual((await (await read()).json()).reports, []);
     assert.equal((await read()).status, 429);
   });
+});
+
+test("perf capture posts non-empty measurements to the default web route and stores the exact report", async () => {
+  await withWebServer(({ webPort }) => ({ WEB_PORT: String(webPort), PERF_REPORT_ORIGIN: 'http://127.0.0.1:' + webPort }),
+    async ({ webUrl, metricsUrl }) => {
+      const observers = new Map();
+      let clock = 0, finish;
+      const token = "test-perf-token-0123456789";
+      const capture = createPerfCapture({
+        windowImpl: {
+          __T3_INFINITY_PERF_TOKEN: token,
+          PerformanceObserver: class {
+            constructor(callback) { this.callback = callback; }
+            observe({ type }) { observers.set(type, entry => this.callback({ getEntries: () => [entry] })); }
+            disconnect() {}
+          },
+          Profiler: class {
+            sampleInterval = 10;
+            async stop() {
+              return {
+                resources: ["private"],
+                frames: [{ resourceId: 0, line: 12 }, { resourceId: 0, line: 34, column: 5, name: "private" }],
+                stacks: [{ frameId: 0 }, { frameId: 1, parentId: 0 }],
+                samples: [{ timestamp: 1, stackId: 1 }, { timestamp: 11, stackId: 1 }, { timestamp: 21, stackId: 0 }],
+              };
+            }
+          },
+        },
+        documentImpl: { getAnimations: () => [{ playState: "running", animationName: "private",
+          effect: { target: { getBoundingClientRect: () => ({ width: 10, height: 20 }) } } }] },
+        now: () => clock, setTimeoutImpl(callback) { finish = callback; },
+        fetchImpl: (path, init) => fetch(new URL(path, webUrl), { ...init, headers: { ...init.headers, origin: webUrl } }),
+      });
+      const pending = capture.trigger();
+      clock = 500;
+      observers.get("longtask")({ startTime: 10, duration: 60 });
+      observers.get("long-animation-frame")({ startTime: 10, duration: 80, blockingDuration: 30,
+        scripts: [{ duration: 60, sourceCharPosition: 123, sourceURL: "private" }] });
+      clock = 5000;
+      finish();
+      const { delivery, ...report } = await pending;
+      capture.dispose();
+      assert.equal(delivery, "accepted");
+      assert.deepEqual(report.animations, [{ playState: "running", width: 10, height: 20 }]);
+      assert.equal(report.longTasks[0].duration, 60);
+      assert.deepEqual(report.longAnimationFrames[0].scripts, [{ duration: 60, sourceCharPosition: 123 }]);
+      assert.deepEqual(report.profiler.samples[0].stack, [1, 0]);
+      assert.deepEqual(report.profiler.frames[0], { frameId: 1, resourceId: 0, line: 34, column: 5 });
+      assert.deepEqual(report.profiler.topSelfTime, [
+        { frameId: 1, line: 34, selfTimeMs: 20 }, { frameId: 0, line: 12, selfTimeMs: 10 },
+      ]);
+      assert.equal(JSON.stringify(report).includes("private"), false);
+      const read = await fetch(metricsUrl + "/t3-infinity-perf-reports", {
+        headers: { origin: webUrl, authorization: "Bearer " + token },
+      });
+      assert.deepEqual((await read.json()).reports[0].report, report);
+    });
 });

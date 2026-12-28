@@ -1277,6 +1277,7 @@ def main(argv=None):
     # Load the bounded renderer telemetry hook from the same trusted asset set as
     # the patched application. It has no idle animation-frame loop and keeps all
     # report data free of message content, credentials and source attribution.
+    add_module("perf-schema.mjs", "perf-schema.mjs")
     add_module("perf-capture.mjs", "perf-capture.mjs")
     write_changed(main_bundle, 'import "./perf-capture.mjs";\n' + main_bundle.read_text())
 

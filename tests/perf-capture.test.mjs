@@ -17,7 +17,7 @@ function payload(overrides = {}) {
 
 test("perf capture sanitises sources and excludes message-like fields", () => {
   const report = sanitizePerfPayload(payload({ longAnimationFrames: [{ sourceURL: "https://example.test/app.js?token=secret#message", sourceFunctionName: "render", invoker: "requestAnimationFrame", duration: 12 }] }));
-  assert.equal(report.longAnimationFrames[0].sourceURL, "");
+  assert.equal(Object.hasOwn(report.longAnimationFrames[0], "sourceURL"), false);
   assert.equal(Object.hasOwn(report, "message"), false);
   assert.equal(Object.hasOwn(report.longAnimationFrames[0], "text"), false);
   assert.equal(JSON.stringify(report).includes("secret"), false);
@@ -38,6 +38,7 @@ test("perf capture manual hook records a bounded snapshot and posts it", async (
   };
   let clock = 0;
   const fakeWindow = {
+    __T3_INFINITY_PERF_TOKEN: "test-perf-token-0123456789",
     innerWidth: 100, innerHeight: 80, devicePixelRatio: 2, navigator: { userAgent: "ua", platform: "platform" },
     requestAnimationFrame(callback) { callbacks.push(callback); return callbacks.length; },
     cancelAnimationFrame() {},
@@ -87,4 +88,164 @@ test("perf sanitisation removes every free-text attribution, URL and profiler la
   assert.deepEqual(report.environment, {});
   assert.equal(JSON.stringify(report).includes("private"), false);
   assert.equal(JSON.stringify(report).includes("private.test"), false);
+});
+
+test("non-empty reports round-trip with numeric attribution and no source or DOM labels", () => {
+  const entry = { startTime: 1, duration: 75, sourceURL: "private", invoker: "private",
+    scripts: [{ duration: 55, sourceCharPosition: 7, sourceFunctionName: "private" }] };
+  const report = sanitizePerfPayload({
+    buildVersion: "0.1.19-private", longAnimationFrames: [entry], longTasks: [entry],
+    animations: [{ playState: "running", animationName: "private", targetClass: "private", width: 10, height: 20 }],
+    profiler: { frames: [{ frameId: 1, resourceId: 0, name: "private", line: 2, column: 3 }],
+      samples: [{ timestamp: 10, stack: [1] }], topSelfTime: [{ frameId: 1, line: 2, selfTimeMs: 10 }] },
+  });
+  assert.deepEqual(sanitizePerfReport(report), report);
+  assert.equal(JSON.stringify(report).includes("private"), false);
+  assert.deepEqual(report.longAnimationFrames[0].scripts, [{ duration: 55, sourceCharPosition: 7 }]);
+  report.profiler.frames[0].name = "";
+  assert.throws(() => sanitizePerfReport(report), /unknown profiler frame/);
+});
+
+test("a dense sample trace stays within the wire limit and preserves summary attribution", () => {
+  const report = sanitizePerfPayload({ profiler: {
+    frames: [{ frameId: 1 }, { frameId: 2 }],
+    samples: Array.from({ length: 10_000 }, (_, timestamp) => ({ timestamp, stack: Array(32).fill(1) })),
+    topSelfTime: [{ frameId: 2, selfTimeMs: 50 }],
+  } });
+  assert.ok(report.profiler.samples.length > 0 && report.profiler.samples.length < 10_000);
+  assert.deepEqual(report.profiler.frames.map(f => f.frameId), [1, 2]);
+  assert.deepEqual(sanitizePerfReport(report), report);
+});
+
+function captureFixture({ stop, fetchImpl } = {}) {
+  const counts = { starts: 0, stops: 0, posts: 0, disconnected: 0 };
+  const performanceObservers = new Map();
+  let clock = 10_000, tick, frame;
+  const doc = new EventTarget();
+  doc.documentElement = {};
+  class Observer {
+    constructor(callback) { this.callback = callback; }
+    observe() {}
+    disconnect() { counts.disconnected++; }
+  }
+  const win = {
+    __T3_INFINITY_PERF_TOKEN: "test-perf-token-0123456789",
+    PerformanceObserver: class extends Observer {
+      observe({ type, buffered }) {
+        performanceObservers.set(type, { buffered, fire: entries => this.callback({ getEntries: () => entries }) });
+      }
+    },
+    MutationObserver: Observer, ResizeObserver: Observer,
+    Profiler: class {
+      constructor() { counts.starts++; }
+      stop() { counts.stops++; return stop?.(); }
+    },
+    requestAnimationFrame(callback) { frame = callback; return 1; },
+    cancelAnimationFrame() { frame = null; },
+  };
+  const capture = createPerfCapture({
+    windowImpl: win, documentImpl: doc, now: () => clock,
+    setTimeoutImpl(callback) { tick = callback; return 1; },
+    clearTimeoutImpl() { tick = null; },
+    fetchImpl: (...args) => { counts.posts++; return fetchImpl?.(...args) ?? { status: 202 }; },
+  });
+  return {
+    counts, win, doc, capture, performanceObservers,
+    advance(ms) { clock += ms; },
+    finish() { clock += 5_000; tick(); },
+    frame(ts) { frame(ts); },
+    idle() { return !tick && !frame; },
+  };
+}
+
+test("perf detection is opt-in, ignores historical or overlapping tasks and expires on visibility or timeout", () => {
+  const f = captureFixture();
+  assert.equal(f.performanceObservers.size, 0);
+  assert.ok(f.idle());
+  f.capture.start();
+  const first = f.performanceObservers.get("longtask");
+  assert.equal(first.buffered, false);
+  f.advance(500);
+  first.fire([{ startTime: 0, duration: 180 }, { startTime: 5100, duration: 160 },
+    { startTime: 10_000, duration: 180 }, { startTime: 10_000, duration: 180 }]);
+  assert.equal(f.counts.starts, 0);
+  f.doc.dispatchEvent(new Event("visibilitychange"));
+  assert.ok(f.idle());
+  first.fire([{ startTime: 10_200, duration: 200 }]);
+  f.capture.start();
+  f.advance(2100);
+  f.performanceObservers.get("longtask").fire([{ startTime: 10_500, duration: 400 }]);
+  assert.ok(f.idle());
+  assert.equal(f.counts.starts, 0);
+  f.capture.start();
+  f.advance(500);
+  f.performanceObservers.get("longtask").fire([{ startTime: 12_600, duration: 180 }, { startTime: 12_900, duration: 160 }]);
+  assert.equal(f.counts.starts, 1);
+  f.capture.dispose();
+  assert.ok(f.idle());
+});
+
+test("perf observer data is window-local, capped during collection and counts the first frame", async () => {
+  const f = captureFixture();
+  const pending = f.capture.trigger();
+  f.frame(10); f.frame(20); f.frame(40);
+  f.advance(1000);
+  const tasks = f.performanceObservers.get("longtask");
+  const entries = Array.from({ length: 200 }, () => ({ startTime: 10_001, duration: 55 }));
+  tasks.fire([{ startTime: 9990, duration: 500 }, ...entries,
+    { get startTime() { throw new Error("accessed an entry past the cap"); } }]);
+  f.finish();
+  const first = await pending;
+  assert.equal(first.longTasks.length, 200);
+  assert.equal(first.longTasks[0].duration, 55);
+  assert.equal(first.raf.callbackCount, 3);
+  assert.equal(first.raf.averageFrameMs, 15);
+  assert.equal(f.counts.disconnected, 4);
+  assert.ok(f.idle());
+  const second = f.capture.trigger();
+  tasks.fire(entries);
+  f.finish();
+  const result = await second;
+  assert.equal(result.raf.callbackCount, 0);
+  assert.deepEqual(result.longTasks, []);
+  f.capture.dispose();
+});
+
+test("perf disposal stops all observers, timer, frame and profiler once before timeout", async () => {
+  const f = captureFixture();
+  const pending = f.capture.trigger();
+  f.capture.dispose();
+  f.capture.dispose();
+  assert.equal(await pending, null);
+  assert.ok(f.idle());
+  assert.deepEqual(f.counts, { starts: 1, stops: 1, posts: 0, disconnected: 4 });
+  assert.equal("__t3InfinityPerfCaptureButton" in f.win, false);
+  assert.equal("__t3InfinityPerfCapture" in f.win, false);
+});
+
+test("perf disposal during profiler shutdown suppresses delivery", async () => {
+  const stopping = Promise.withResolvers();
+  const trace = Promise.withResolvers();
+  const f = captureFixture({ stop() { stopping.resolve(); return trace.promise; } });
+  const pending = f.capture.trigger();
+  f.finish();
+  await stopping.promise;
+  f.capture.dispose();
+  trace.resolve({ samples: [] });
+  assert.equal(await pending, null);
+  assert.deepEqual(f.counts, { starts: 1, stops: 1, posts: 0, disconnected: 4 });
+});
+
+test("perf disposal aborts in-flight delivery and suppresses late success", async () => {
+  const uploading = Promise.withResolvers();
+  const response = Promise.withResolvers();
+  const f = captureFixture({ fetchImpl(url, init) { uploading.resolve(init.signal); return response.promise; } });
+  const pending = f.capture.trigger();
+  f.finish();
+  const signal = await uploading.promise;
+  f.capture.dispose();
+  assert.equal(signal.aborted, true);
+  response.resolve({ status: 202 });
+  assert.equal(await pending, null);
+  assert.equal(f.counts.stops, 1);
 });

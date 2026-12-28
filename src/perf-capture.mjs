@@ -1,40 +1,312 @@
-const CAPTURE_DURATION_MS=5_000;
-const AUTO_COOLDOWN_MS=5*60_000;
-const BURST_WINDOW_MS=2_000;
-const BURST_BLOCKING_MS=300;
-const MAX_ENTRIES=200;
-const finite=(v,f=0)=>typeof v==="number"&&Number.isFinite(v)?v:f;
-const cleanSourceUrl=()=>""; const cleanText=(v,max)=>typeof v==="string"?v.slice(0,max):"";
-function safeEntry(e){return {startTime:finite(e.startTime),duration:finite(e.duration),blockingDuration:finite(e.blockingDuration),styleAndLayoutStart:finite(e.styleAndLayoutStart),renderStart:finite(e.renderStart),sourceURL:"",sourceFunctionName:"",sourceCharPosition:finite(e.sourceCharPosition),invoker:"",invokerType:"",scripts:Array.isArray(e.scripts)?e.scripts.slice(0,32).map(s=>({sourceURL:"",sourceFunctionName:"",sourceCharPosition:finite(s.sourceCharPosition),invoker:"",invokerType:"",duration:finite(s.duration)})):[]};}
-export function sanitizePerfPayload(payload){
- const entries=values=>Array.isArray(values)?values.slice(0,MAX_ENTRIES).map(safeEntry):[];
- return {schemaVersion:1,capturedAt:finite(payload.capturedAt),trigger:payload.trigger==="auto"?"auto":"manual",durationMs:Math.min(10000,Math.max(0,finite(payload.durationMs))),buildVersion:typeof payload.buildVersion==="string"&&/^(?:[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9]+)*|[a-f0-9]{64})$/.test(payload.buildVersion)?payload.buildVersion:"unknown",viewport:{cssWidth:finite(payload.viewport?.cssWidth),cssHeight:finite(payload.viewport?.cssHeight),physicalWidth:finite(payload.viewport?.physicalWidth),physicalHeight:finite(payload.viewport?.physicalHeight),devicePixelRatio:Math.min(8,Math.max(.1,finite(payload.viewport?.devicePixelRatio,1)))},environment:{},longAnimationFrames:entries(payload.longAnimationFrames),longTasks:entries(payload.longTasks),profiler:payload.profiler?{sampleInterval:finite(payload.profiler.sampleInterval,10),samples:Array.isArray(payload.profiler.samples)?payload.profiler.samples.slice(0,10000).map(s=>({timestamp:finite(s.timestamp),stack:Array.isArray(s.stack)?s.stack.slice(0,32).map(f=>finite(f)):[]})):[],topSelfTime:Array.isArray(payload.profiler.topSelfTime)?payload.profiler.topSelfTime.slice(0,100).map(f=>({line:finite(f.line),selfTimeMs:finite(f.selfTimeMs)})):[]}:null,raf:{callbackCount:finite(payload.raf?.callbackCount),elapsedMs:finite(payload.raf?.elapsedMs),averageFrameMs:finite(payload.raf?.averageFrameMs),maxFrameMs:finite(payload.raf?.maxFrameMs)},animations:Array.isArray(payload.animations)?payload.animations.slice(0,200).map(a=>({playState:["idle","running","paused","finished"].includes(a.playState)?a.playState:"idle",animationName:"",targetTag:"",targetClass:"",width:finite(a.width),height:finite(a.height)})):[],backdropFilterCount:finite(payload.backdropFilterCount),willChangeCount:finite(payload.willChangeCount),domNodeCount:finite(payload.domNodeCount),iframeCount:finite(payload.iframeCount),observers:{mutationCallbacks:finite(payload.observers?.mutationCallbacks),resizeCallbacks:finite(payload.observers?.resizeCallbacks)}};
+import {
+  MAX_ENTRIES, MAX_PERF_REPORT_BYTES, MAX_SAMPLES, MAX_SELF_TIME, MAX_STACK_DEPTH,
+  PERF_REPORT_PATH, projectEntry, projectPerfReport,
+} from "./perf-schema.mjs";
+
+const CAPTURE_DURATION_MS = 5_000;
+const AUTO_COOLDOWN_MS = 5 * 60_000;
+const BURST_WINDOW_MS = 2_000;
+const BURST_BLOCKING_MS = 300;
+const SAMPLE_INTERVAL = 10;
+
+function resolveProfile(trace, sampleInterval) {
+  if (!Array.isArray(trace?.samples)) return null;
+  const frames = new Map();
+  const selfTime = new Map();
+  const samples = trace.samples.slice(0, MAX_SAMPLES).map(sample => {
+    const stack = [];
+    // A stack id indexes a linked list, starting at the executing frame.
+    // Keep numeric frame/resource identities only, never names or URLs.
+    let id = sample.stackId;
+    while (Number.isInteger(id) && stack.length < MAX_STACK_DEPTH) {
+      const link = trace.stacks?.[id];
+      const frameId = link?.frameId;
+      const frame = trace.frames?.[frameId];
+      if (!Number.isInteger(frameId) || !frame) break;
+      if (!frames.has(frameId)) {
+        if (frames.size >= MAX_SAMPLES) break;
+        const { resourceId, line, column } = frame;
+        frames.set(frameId, { frameId, resourceId, line, column });
+      }
+      stack.push(frameId);
+      id = link.parentId;
+    }
+    const leaf = stack[0];
+    if (leaf !== undefined) selfTime.set(leaf, (selfTime.get(leaf) ?? 0) + sampleInterval);
+    return { timestamp: sample.timestamp, stack };
+  });
+  const topSelfTime = [...selfTime].sort((a, b) => b[1] - a[1]).slice(0, MAX_SELF_TIME)
+    .map(([frameId, selfTimeMs]) => ({ frameId, line: frames.get(frameId).line, selfTimeMs }));
+  return { sampleInterval, samples, frames: [...frames.values()], topSelfTime };
 }
-function readAnimations(doc){try{return Array.from(doc.getAnimations?.()??[]).slice(0,200).map(a=>{const r=a.effect?.target?.getBoundingClientRect?.();return {playState:a.playState,width:finite(r?.width),height:finite(r?.height)}})}catch{return []}}
-function readVisualCounts(doc,win){let backdropFilterCount=0,willChangeCount=0;try{for(const el of Array.from(doc.querySelectorAll?.("*")??[])){const s=win.getComputedStyle?.(el);if(s?.backdropFilter&&s.backdropFilter!=="none")backdropFilterCount++;if(s?.willChange&&s.willChange!=="auto")willChangeCount++;}}catch{}return {backdropFilterCount,willChangeCount};}
-export function createPerfCapture({windowImpl=globalThis.window,documentImpl=globalThis.document,fetchImpl=globalThis.fetch,now=()=>globalThis.performance?.now?.()??Date.now(),wallNow=()=>Date.now(),setTimeoutImpl=globalThis.setTimeout,clearTimeoutImpl=globalThis.clearTimeout}={}){
- if(!windowImpl||!documentImpl)return{start(){},trigger(){return Promise.resolve(null)},dispose(){}};
- let disposed=false,active=null,lastAuto=-Infinity,rafId=null,observer=null,timer=null;
- const blocking=[];
- const maybeAutoCapture=d=>{const t=now();blocking.push({at:t,duration:d});while(blocking.length&&t-blocking[0].at>BURST_WINDOW_MS)blocking.shift();if(blocking.reduce((a,x)=>a+x.duration,0)>BURST_BLOCKING_MS&&t-lastAuto>=AUTO_COOLDOWN_MS){lastAuto=t;void trigger("auto");}};
- const readEntry=e=>safeEntry(e);
- if(typeof windowImpl.PerformanceObserver==="function"){try{observer=new windowImpl.PerformanceObserver(list=>{for(const e of list.getEntries()){const d=finite(e.blockingDuration,finite(e.duration));maybeAutoCapture(d);if(active)active.longTasks.push(readEntry(e));}});observer.observe({type:"longtask",buffered:true});}catch{observer=null;}}
- function frame(ts){if(!active||disposed)return; if(active.lastFrame!=null){const d=ts-active.lastFrame;active.rafCount++;active.frameTotal+=d;active.frameMax=Math.max(active.frameMax,d);if(d>100)maybeAutoCapture(d);}active.lastFrame=ts;rafId=windowImpl.requestAnimationFrame?.(frame);}
- function makeProfiler(){if(typeof windowImpl.Profiler!=="function")return null;try{return new windowImpl.Profiler({sampleInterval:10,maxBufferSize:10000});}catch{return null;}}
- async function trigger(triggerType="manual"){
-  if(disposed||active)return null; const started=now(); const state={longAnimationFrames:[],longTasks:[],rafCount:0,frameTotal:0,frameMax:0,lastFrame:null,profiler:makeProfiler()}; active=state; let resolveDone; const done=new Promise(r=>{resolveDone=r}); state.resolveDone=resolveDone;
-  const mutation=typeof windowImpl.MutationObserver==="function"?new windowImpl.MutationObserver(()=>{state.mutationCallbacks=(state.mutationCallbacks??0)+1}):null;
-  const resize=typeof windowImpl.ResizeObserver==="function"?new windowImpl.ResizeObserver(()=>{state.resizeCallbacks=(state.resizeCallbacks??0)+1}):null;
-  try{mutation?.observe(documentImpl.documentElement??documentImpl,{subtree:true,childList:true,attributes:true,characterData:true});resize?.observe(documentImpl.documentElement??documentImpl.body);}catch{}
-  rafId=windowImpl.requestAnimationFrame?.(frame);
-  timer=setTimeoutImpl(()=>resolveDone("timeout"),CAPTURE_DURATION_MS); await done; if(timer!=null)clearTimeoutImpl?.(timer);timer=null;
-  if(disposed){mutation?.disconnect?.();resize?.disconnect?.();return null;}
-  let profile=null;try{profile=state.profiler?.stop?await state.profiler.stop():null}catch{}
-  mutation?.disconnect?.();resize?.disconnect?.();if(rafId!=null)windowImpl.cancelAnimationFrame?.(rafId);rafId=null;
-  const payload=sanitizePerfPayload({capturedAt:wallNow(),trigger:triggerType,durationMs:now()-started,buildVersion:documentImpl.querySelector?.('meta[name="t3-infinity-build-version"]')?.content??windowImpl.__T3_INFINITY_BUILD_VERSION??"unknown",viewport:{cssWidth:windowImpl.innerWidth,cssHeight:windowImpl.innerHeight,physicalWidth:windowImpl.innerWidth*(windowImpl.devicePixelRatio??1),physicalHeight:windowImpl.innerHeight*(windowImpl.devicePixelRatio??1),devicePixelRatio:windowImpl.devicePixelRatio},longAnimationFrames:state.longAnimationFrames,longTasks:state.longTasks,profiler:profile?{sampleInterval:10,samples:Array.isArray(profile.samples)?profile.samples.map(x=>({timestamp:finite(x.timestamp),stack:[finite(x.stackId)]})):[],topSelfTime:[]}:null,raf:{callbackCount:state.rafCount,elapsedMs:now()-started,averageFrameMs:state.rafCount?state.frameTotal/state.rafCount:0,maxFrameMs:state.frameMax},animations:readAnimations(documentImpl),...readVisualCounts(documentImpl,windowImpl),domNodeCount:documentImpl.getElementsByTagName?.("*")?.length??0,iframeCount:documentImpl.querySelectorAll?.("iframe")?.length??0,observers:{mutationCallbacks:state.mutationCallbacks??0,resizeCallbacks:state.resizeCallbacks??0}});
-  active=null;let delivery="disabled";if(typeof fetchImpl==="function"){try{const response=await fetchImpl(windowImpl.__T3_INFINITY_PERF_REPORT_URL??"/t3-infinity-perf-report",{method:"POST",headers:{"Content-Type":"application/json",...(windowImpl.__T3_INFINITY_PERF_TOKEN?{Authorization:`Bearer ${windowImpl.__T3_INFINITY_PERF_TOKEN}`}:{})},body:JSON.stringify(payload)});delivery=response?.status===202?"accepted":response?.status===429?"rate_limited":"failed";}catch{delivery="failed";}}return Object.assign(payload,{delivery});}
- const button=documentImpl.createElement?.("button");if(button){button.type="button";button.textContent="Capture perf snapshot";button.setAttribute("aria-label","Capture perf snapshot");button.dataset.t3PerfCapture="true";const enabled=/(?:^|&)t3PerfCapture=1(?:&|$)/.test(windowImpl.location?.search?.slice(1)??"");Object.assign(button.style,{position:"fixed",right:"10px",bottom:"10px",zIndex:"2147483647",opacity:"0.45",font:"11px system-ui",padding:"4px 7px",borderRadius:"5px",display:enabled?"block":"none"});button.addEventListener?.("click",()=>void trigger("manual"));documentImpl.body?.appendChild?.(button);}
- windowImpl.__t3InfinityPerfCapture=()=>trigger("manual");windowImpl.__t3InfinityPerfCaptureButton=button??null;
- return{start(){},trigger,dispose(){if(disposed)return;disposed=true;if(timer!=null){clearTimeoutImpl?.(timer);timer=null;}if(rafId!=null)windowImpl.cancelAnimationFrame?.(rafId);observer?.disconnect?.();button?.remove?.();if(windowImpl.__t3InfinityPerfCapture)delete windowImpl.__t3InfinityPerfCapture;if(active){active.resolveDone?.("disposed");active=null;}}};
+
+export function sanitizePerfPayload(payload) {
+  const report = projectPerfReport(payload);
+  const { profiler, longAnimationFrames, longTasks } = report;
+  // The projection contains only ASCII enums, build ids and numbers. Retain
+  // the full summary and its frame mappings even when raw traces need thinning.
+  while (JSON.stringify(report).length > MAX_PERF_REPORT_BYTES) {
+    if (profiler?.samples.length) {
+      profiler.samples.length = Math.floor(profiler.samples.length / 2);
+      const used = new Set(profiler.topSelfTime.map(row => row.frameId));
+      for (const sample of profiler.samples) for (const id of sample.stack) used.add(id);
+      profiler.frames = profiler.frames.filter(frame => used.has(frame.frameId));
+    } else if (longAnimationFrames.length > 1 || longTasks.length > 1) {
+      longAnimationFrames.length = Math.ceil(longAnimationFrames.length / 2);
+      longTasks.length = Math.ceil(longTasks.length / 2);
+    } else {
+      throw new Error("perf report exceeds size limit");
+    }
+  }
+  return report;
 }
-if(typeof window!=="undefined"&&typeof document!=="undefined")createPerfCapture();
+
+function readAnimations(doc) {
+  try {
+    return (doc.getAnimations?.() ?? []).slice(0, MAX_ENTRIES).map(animation => {
+      const rect = animation.effect?.target?.getBoundingClientRect?.();
+      return { playState: animation.playState, width: rect?.width, height: rect?.height };
+    });
+  } catch { return []; }
+}
+
+function readVisualCounts(doc, win) {
+  let backdropFilterCount = 0, willChangeCount = 0;
+  for (const element of doc.querySelectorAll?.("*") ?? []) {
+    const style = win.getComputedStyle?.(element);
+    if (style?.backdropFilter && style.backdropFilter !== "none") backdropFilterCount++;
+    if (style?.willChange && style.willChange !== "auto") willChangeCount++;
+  }
+  return { backdropFilterCount, willChangeCount };
+}
+
+function observePerformance(win, type, receive) {
+  const Observer = win.PerformanceObserver;
+  if (!Observer || (Observer.supportedEntryTypes && !Observer.supportedEntryTypes.includes(type))) return null;
+  let observer;
+  try {
+    observer = new Observer(list => receive(list.getEntries()));
+    observer.observe({ type, buffered: false });
+    return observer;
+  } catch {
+    observer?.disconnect();
+    return null;
+  }
+}
+
+function makeProfiler(win) {
+  if (!win.Profiler) return null;
+  try {
+    return new win.Profiler({ sampleInterval: SAMPLE_INTERVAL, maxBufferSize: MAX_SAMPLES });
+  } catch { return null; } // Unsupported or disabled by document policy.
+}
+
+async function deliver(win, fetchImpl, payload, signal) {
+  const token = win.__T3_INFINITY_PERF_TOKEN;
+  if (!token || typeof fetchImpl !== "function") return "disabled";
+  try {
+    const response = await fetchImpl(win.__T3_INFINITY_PERF_REPORT_URL ?? PERF_REPORT_PATH, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+      body: JSON.stringify(payload),
+      signal,
+      redirect: "error",
+    });
+    return response.status === 202 ? "accepted" : response.status === 429 ? "rate_limited" : "failed";
+  } catch { return "failed"; }
+}
+
+export function createPerfCapture({
+  windowImpl: win = globalThis.window,
+  documentImpl: doc = globalThis.document,
+  fetchImpl = globalThis.fetch,
+  now = () => globalThis.performance?.now?.() ?? Date.now(),
+  wallNow = () => Date.now(),
+  setTimeoutImpl = globalThis.setTimeout,
+  clearTimeoutImpl = globalThis.clearTimeout,
+} = {}) {
+  if (!win || !doc) return { start() {}, async trigger() { return null; }, dispose() {} };
+  let disposed = false;
+  let active = null;
+  let disarm = null;
+  let lastAuto = -Infinity;
+
+  // Only explicit start() arms a single detection window. Loading the hook
+  // alone, even with a visible button, registers no performance observers.
+  function start() {
+    if (disposed || active || disarm || doc.hidden || now() - lastAuto < AUTO_COOLDOWN_MS) return;
+    const started = now();
+    const deadline = started + BURST_WINDOW_MS;
+    let timer;
+    let through = started;
+    let blocking = 0;
+    const observer = observePerformance(win, "longtask", entries => {
+      if (disarm !== stop || doc.hidden) return;
+      const time = now();
+      if (time > deadline) return stop();
+      for (const { startTime, duration } of entries) {
+        const end = startTime + duration;
+        if (!Number.isFinite(end) || startTime < started || end > time || end <= through) continue;
+        // Long tasks arrive in chronological order. Count each interval once.
+        blocking += end - Math.max(startTime, through);
+        through = end;
+        if (blocking > BURST_BLOCKING_MS) {
+          stop();
+          lastAuto = time;
+          void trigger("auto");
+          return;
+        }
+      }
+    });
+    if (!observer) return;
+    function stop() {
+      if (disarm !== stop) return;
+      disarm = null;
+      observer.disconnect();
+      doc.removeEventListener?.("visibilitychange", stop);
+      clearTimeoutImpl(timer);
+    }
+    disarm = stop;
+    doc.addEventListener?.("visibilitychange", stop);
+    timer = setTimeoutImpl(stop, BURST_WINDOW_MS);
+  }
+
+  async function trigger(triggerType = "manual") {
+    if (disposed || active) return null;
+    disarm?.();
+    const started = now();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const cancelled = new Promise(resolve => signal.addEventListener("abort", () => resolve(null), { once: true }));
+    const longTasks = [];
+    const longAnimationFrames = [];
+    const observers = [];
+    const profiler = makeProfiler(win);
+    let timer, rafId, stopped;
+    let mutationCallbacks = 0, resizeCallbacks = 0;
+    let callbackCount = 0, frameTotal = 0, maxFrameMs = 0, lastFrame = null;
+
+    function frame(ts) {
+      if (signal.aborted || stopped) return;
+      callbackCount++;
+      if (lastFrame !== null) {
+        const elapsed = ts - lastFrame;
+        frameTotal += elapsed;
+        maxFrameMs = Math.max(maxFrameMs, elapsed);
+      }
+      lastFrame = ts;
+      rafId = win.requestAnimationFrame(frame);
+    }
+
+    function collect(type, target) {
+      const observer = observePerformance(win, type, entries => {
+        if (signal.aborted || stopped) return;
+        const until = Math.min(now(), started + CAPTURE_DURATION_MS);
+        for (const entry of entries) {
+          if (target.length >= MAX_ENTRIES) break;
+          if (entry.startTime >= started && entry.startTime <= until) target.push(projectEntry(entry));
+        }
+      });
+      if (observer) observers.push(observer);
+    }
+
+    function stop() {
+      if (stopped) return stopped;
+      if (timer != null) clearTimeoutImpl(timer);
+      if (rafId != null) win.cancelAnimationFrame?.(rafId);
+      for (const observer of observers) observer.disconnect();
+      // Construction starts the profiler. Stop exactly once on all exits,
+      // including cancellation while the capture timer is pending.
+      try {
+        stopped = Promise.resolve(profiler?.stop()).catch(() => null);
+      } catch { stopped = Promise.resolve(null); }
+      return stopped;
+    }
+
+    active = { cancel() { controller.abort(); stop(); } };
+    try {
+      collect("longtask", longTasks);
+      collect("long-animation-frame", longAnimationFrames);
+      if (win.MutationObserver) {
+        const mutation = new win.MutationObserver(() => { mutationCallbacks++; });
+        observers.push(mutation);
+        mutation.observe(doc.documentElement ?? doc, {
+          subtree: true, childList: true, attributes: true, characterData: true,
+        });
+      }
+      if (win.ResizeObserver) {
+        const resize = new win.ResizeObserver(() => { resizeCallbacks++; });
+        observers.push(resize);
+        resize.observe(doc.documentElement ?? doc.body);
+      }
+      rafId = win.requestAnimationFrame?.(frame);
+      const elapsed = new Promise(resolve => { timer = setTimeoutImpl(resolve, CAPTURE_DURATION_MS); });
+      await Promise.race([elapsed, cancelled]);
+      if (signal.aborted) return null;
+      const durationMs = now() - started;
+      const trace = await Promise.race([stop(), cancelled]);
+      if (signal.aborted) return null;
+      const ratio = win.devicePixelRatio ?? 1;
+      const payload = sanitizePerfPayload({
+        capturedAt: wallNow(), trigger: triggerType, durationMs,
+        buildVersion: doc.querySelector?.('meta[name="t3-infinity-build-version"]')?.content ??
+          win.__T3_INFINITY_BUILD_VERSION,
+        viewport: {
+          cssWidth: win.innerWidth, cssHeight: win.innerHeight, devicePixelRatio: ratio,
+          physicalWidth: win.innerWidth * ratio, physicalHeight: win.innerHeight * ratio,
+        },
+        longAnimationFrames, longTasks,
+        profiler: resolveProfile(trace, profiler?.sampleInterval ?? SAMPLE_INTERVAL),
+        raf: {
+          callbackCount, elapsedMs: durationMs, maxFrameMs,
+          averageFrameMs: callbackCount > 1 ? frameTotal / (callbackCount - 1) : 0,
+        },
+        animations: readAnimations(doc),
+        ...readVisualCounts(doc, win),
+        domNodeCount: doc.getElementsByTagName?.("*")?.length,
+        iframeCount: doc.querySelectorAll?.("iframe")?.length,
+        observers: { mutationCallbacks, resizeCallbacks },
+      });
+      if (signal.aborted) return null;
+      const delivery = await Promise.race([deliver(win, fetchImpl, payload, signal), cancelled]);
+      return signal.aborted ? null : { ...payload, delivery };
+    } finally {
+      stop();
+      active = null;
+    }
+  }
+
+  const manual = () => trigger("manual");
+  manual.start = start;
+  const button = doc.createElement?.("button");
+  if (button) {
+    button.type = "button";
+    button.textContent = "Capture perf snapshot";
+    button.setAttribute("aria-label", button.textContent);
+    button.dataset.t3PerfCapture = "true";
+    const enabled = new URLSearchParams(win.location?.search).get("t3PerfCapture") === "1";
+    Object.assign(button.style, {
+      position: "fixed", right: "10px", bottom: "10px", zIndex: "2147483647", opacity: "0.45",
+      font: "11px system-ui", padding: "4px 7px", borderRadius: "5px", display: enabled ? "block" : "none",
+    });
+    button.addEventListener?.("click", manual);
+    doc.body?.appendChild?.(button);
+  }
+  win.__t3InfinityPerfCapture = manual;
+  win.__t3InfinityPerfCaptureButton = button ?? null;
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    disarm?.();
+    active?.cancel();
+    button?.removeEventListener?.("click", manual);
+    button?.remove?.();
+    if (win.__t3InfinityPerfCapture === manual) {
+      delete win.__t3InfinityPerfCapture;
+      delete win.__t3InfinityPerfCaptureButton;
+    }
+  }
+  return { start, trigger, dispose };
+}
+
+if (typeof window !== "undefined" && typeof document !== "undefined") createPerfCapture();
