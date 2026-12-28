@@ -123,10 +123,10 @@ function writeJson(response, status, payload) {
   response.end(body);
 }
 
-function readJsonBody(request, onResult) {
+function readJsonBody(request, response, onResult) {
   const declaredLength = Number(request.headers["content-length"] ?? 0);
   if (Number.isFinite(declaredLength) && declaredLength > MAX_PERF_REPORT_BYTES) {
-    writeError(request._t3PerfResponse, 413);
+    writeError(response, 413);
     request.resume();
     return;
   }
@@ -136,7 +136,7 @@ function readJsonBody(request, onResult) {
   const fail = (status) => {
     if (finished) return;
     finished = true;
-    writeError(request._t3PerfResponse, status);
+    writeError(response, status);
     request.resume();
   };
   request.on("data", (chunk) => {
@@ -153,7 +153,7 @@ function readJsonBody(request, onResult) {
     try {
       onResult(JSON.parse(Buffer.concat(chunks).toString("utf8")));
     } catch {
-      writeError(request._t3PerfResponse, 400);
+      writeError(response, 400);
     }
   });
   request.on("error", () => fail(400));
@@ -162,26 +162,52 @@ function readJsonBody(request, onResult) {
 function handlePerfRequest(request, response) {
   const path = request.url?.split("?", 1)[0];
   if (path !== PERF_REPORT_PATH && path !== PERF_REPORTS_PATH) return false;
-  const auth = typeof PERF_REPORT_TOKEN === "string" && PERF_REPORT_TOKEN.length >= 16 &&
-    request.headers.authorization === ("Bearer " + PERF_REPORT_TOKEN);
-  const origin = typeof PERF_REPORT_ORIGIN === "string" && PERF_REPORT_ORIGIN.trim() !== "" &&
-    request.headers.origin === PERF_REPORT_ORIGIN.trim();
-  if (request.method === "OPTIONS" && auth && origin) {
-    response.writeHead(204, { "Access-Control-Allow-Origin": origin, "Access-Control-Allow-Headers": "authorization, content-type", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Cache-Control": "no-store" }).end(); return true;
+  const origin = PERF_REPORT_ORIGIN?.trim();
+  if (!origin || origin !== request.headers.origin || !PERF_REPORT_TOKEN || PERF_REPORT_TOKEN.length < 16) {
+    writeError(response, 404);
+    return true;
   }
-  if (!auth || !origin) { writeError(response, 404); return true; }
+
+  const method = path === PERF_REPORT_PATH ? "POST" : "GET";
   response.setHeader("Access-Control-Allow-Origin", origin);
-  if (request.method === "GET" && path === PERF_REPORTS_PATH) {
-    response.setHeader("Access-Control-Allow-Origin", origin); writeJson(response, 200, { reports: perfReports.list() }); return true;
+  response.setHeader("Vary", "Origin");
+  // Browsers declare the header names on preflight and send the bearer only
+  // on the actual request. OPTIONS never grants access to the report store.
+  if (request.method === "OPTIONS") {
+    if (request.headers["access-control-request-method"] !== method) {
+      writeError(response, 405);
+      return true;
+    }
+    response.writeHead(204, {
+      "Access-Control-Allow-Headers": "authorization, content-type",
+      "Access-Control-Allow-Methods": method,
+      "Cache-Control": "no-store",
+    }).end();
+    return true;
   }
-  if (path !== PERF_REPORT_PATH || request.method !== "POST") { writeError(response, 405); return true; }
-  if (request.headers["content-type"] !== "application/json") { writeError(response, 415); return true; }
-  request._t3PerfResponse = response;
-  readJsonBody(request, (payload) => {
+  if (request.headers.authorization !== "Bearer " + PERF_REPORT_TOKEN) {
+    writeError(response, 404);
+    return true;
+  }
+  if (request.method !== method) { writeError(response, 405); return true; }
+  if (method === "POST" && request.headers["content-type"] !== "application/json") {
+    writeError(response, 415);
+    return true;
+  }
+
+  // Reserve synchronously, including for malformed bodies and concurrent requests.
+  if (!perfReports.reserve(request.socket.remoteAddress, Date.now(), method)) {
+    writeJson(response, 429, { error: "rate_limited" });
+    return true;
+  }
+  if (method === "GET") {
+    writeJson(response, 200, { reports: perfReports.list() });
+    return true;
+  }
+  readJsonBody(request, response, (payload) => {
     try {
-      const result = perfReports.add(payload, request.socket.remoteAddress ?? "unknown");
-      if (result.rateLimited) { writeJson(response, 429, { error: "rate_limited" }); return; }
-      response.setHeader("Access-Control-Allow-Origin", origin); writeJson(response, 202, { accepted: true, receivedAt: result.stored.receivedAt });
+      const { receivedAt } = perfReports.store(payload);
+      writeJson(response, 202, { accepted: true, receivedAt });
     } catch { writeJson(response, 400, { error: "invalid_perf_report" }); }
   });
   return true;
@@ -453,12 +479,17 @@ let web = null;
 if (webPort !== null) {
   web = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 }, (request, response) => {
     const target = request.url;
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      writeError(response, 405);
-      return;
-    }
     if (!isAllowedWebHost(request.headers.host) || !target?.startsWith("/") || target.startsWith("//")) {
       writeError(response, 404);
+      return;
+    }
+    // Only the authenticated submission endpoint is available on the web
+    // listener. Reads stay on the private metrics listener, even for SPA URLs.
+    const route = target.split("?", 1)[0];
+    if (route === PERF_REPORT_PATH) return handlePerfRequest(request, response);
+    if (route === PERF_REPORTS_PATH) return writeError(response, 404);
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      writeError(response, 405);
       return;
     }
     let path;

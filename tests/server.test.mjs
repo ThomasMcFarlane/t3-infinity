@@ -984,3 +984,50 @@ test("perf report routes require metrics listener auth, exact origin, and JSON",
     assert.equal((await fetch(`${metricsUrl}/t3-infinity-perf-report`, { method: "POST", headers: { authorization: "Bearer test-perf-token-0123456789", origin: "https://perf.example.test", "content-type": "application/json" }, body })).status, 202);
   });
 });
+
+test("perf preflight needs an exact origin and method, writes need a bearer and reads stay private", async () => {
+  await withWebServer(({ webPort }) => ({ WEB_PORT: String(webPort), PERF_REPORT_RATE_LIMIT_MS: "0" }),
+    async ({ webUrl, metricsUrl }) => {
+      const origin = "https://perf.example.test";
+      const headers = { origin, authorization: "Bearer test-perf-token-0123456789", "content-type": "application/json" };
+      for (const url of [webUrl, metricsUrl]) {
+        const endpoint = url + "/t3-infinity-perf-report";
+        const preflight = (method, from = origin) => fetch(endpoint, {
+          method: "OPTIONS",
+          headers: { origin: from, "access-control-request-method": method,
+            "access-control-request-headers": "authorization,content-type" },
+        });
+        assert.equal((await preflight("POST", "https://wrong.example.test")).status, 404);
+        assert.equal((await preflight("DELETE")).status, 405);
+        const options = await preflight("POST");
+        assert.equal(options.status, 204);
+        assert.equal(options.headers.get("access-control-allow-origin"), origin);
+        assert.equal(options.headers.get("access-control-allow-methods"), "POST");
+        assert.equal(options.headers.get("access-control-allow-headers"), "authorization, content-type");
+        const post = { method: "POST", body: JSON.stringify(perfReport()) };
+        assert.equal((await fetch(endpoint, { ...post, headers: { origin } })).status, 404);
+        const accepted = await fetch(endpoint, { ...post, headers });
+        assert.equal(accepted.status, 202);
+        assert.equal(accepted.headers.get("access-control-allow-origin"), origin);
+      }
+      assert.equal((await fetch(webUrl + "/t3-infinity-perf-reports", { headers })).status, 404);
+      const read = await fetch(metricsUrl + "/t3-infinity-perf-reports", { headers });
+      assert.equal(read.status, 200);
+      assert.equal((await read.json()).reports.length, 2);
+    });
+});
+
+test("perf invalid JSON consumes the write slot before later body size or parsing checks", async () => {
+  await withServer(() => ({}), async ({ metricsUrl }) => {
+    const headers = { origin: "https://perf.example.test", authorization: "Bearer test-perf-token-0123456789",
+      "content-type": "application/json" };
+    const endpoint = metricsUrl + "/t3-infinity-perf-report";
+    const post = body => fetch(endpoint, { method: "POST", headers, body });
+    assert.equal((await post("{")).status, 400);
+    assert.equal((await post("{")).status, 429);
+    assert.equal((await post("x".repeat(300_000))).status, 429);
+    const read = () => fetch(endpoint + "s", { headers });
+    assert.deepEqual((await (await read()).json()).reports, []);
+    assert.equal((await read()).status, 429);
+  });
+});

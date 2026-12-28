@@ -29,6 +29,25 @@ export function sanitizePerfReport(value) {
 export class PerfReportStore {
   #reports=[]; #lastByAddress=new Map();
   constructor({maxReports=MAX_PERF_REPORTS,rateLimitMs=PERF_REPORT_RATE_LIMIT_MS}={}) { this.maxReports=Math.min(Math.max(1,maxReports),MAX_PERF_REPORTS); this.rateLimitMs=Math.max(0,rateLimitMs); }
-  add(value,address="unknown",now=Date.now()) { for (const [key,time] of this.#lastByAddress) if (now-time > PERF_CLIENT_TTL_MS) this.#lastByAddress.delete(key); if (!this.#lastByAddress.has(address) && this.#lastByAddress.size >= MAX_PERF_CLIENTS) return {accepted:false,rateLimited:true}; const last=this.#lastByAddress.get(address) ?? 0; if (now-last < this.rateLimitMs) return {accepted:false,rateLimited:true}; const report=sanitizePerfReport(value); this.#lastByAddress.set(address,now); const stored={receivedAt:now,report}; this.#reports.push(stored); while (this.#reports.length > this.maxReports) this.#reports.shift(); return {accepted:true,stored}; }
+  reserve(address = "unknown", now = Date.now(), method = "POST") {
+    for (const [key, client] of this.#lastByAddress) {
+      if (now - client.lastSeen >= PERF_CLIENT_TTL_MS) this.#lastByAddress.delete(key);
+    }
+    const client = this.#lastByAddress.get(address);
+    if (!client && this.#lastByAddress.size >= MAX_PERF_CLIENTS) return false;
+    if (client?.[method] !== undefined && now - client[method] < this.rateLimitMs) return false;
+    this.#lastByAddress.set(address, { ...client, lastSeen: now, [method]: now });
+    return true;
+  }
+  store(value, now = Date.now()) {
+    const stored = { receivedAt: now, report: sanitizePerfReport(value) };
+    this.#reports.push(stored);
+    while (this.#reports.length > this.maxReports) this.#reports.shift();
+    return stored;
+  }
+  add(value, address, now = Date.now()) {
+    if (!this.reserve(address, now)) return { accepted: false, rateLimited: true };
+    return { accepted: true, stored: this.store(value, now) };
+  }
   list() { return this.#reports.slice().reverse(); }
 }
