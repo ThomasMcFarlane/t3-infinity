@@ -60,13 +60,17 @@ class MarkdownListPatcherTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ChatMarkdown"):
                 patch(source)
 
-    def test_only_the_trailing_streaming_list_requests_a_transform_layer(self):
+    def test_appending_a_following_paragraph_keeps_the_last_list_item_at_zero_shift(self):
         css = (SRC / "reply-chips.css").read_text(encoding="utf-8")
         rules = re.findall(r"([^{}]+)\{([^{}]+)\}", re.sub(r"/\*.*?\*/", "", css, flags=re.S))
-        selectors = [
-            selector.strip() for selector, body in rules
-            if re.search(r"will-change\s*:\s*transform\b", body) and "chat-markdown" in selector
+        streaming_list_rules = [
+            (selector.strip(), body)
+            for selector, body in rules
+            if "chat-markdown[data-streaming]" in selector
+            and re.search(r">\s*:is\(ul, ol\):last-child", selector)
         ]
-        self.assertEqual(selectors, [
-            ".messages-timeline-scroll .chat-markdown[data-streaming] > :is(ul, ol):last-child"
-        ])
+        self.assertEqual(streaming_list_rules, [])
+        self.assertNotRegex(
+            css,
+            r"\.chat-markdown\[data-streaming\][^{]*\{[^}]*will-change\s*:\s*transform\b",
+        )

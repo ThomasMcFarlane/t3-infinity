@@ -84,9 +84,3 @@
     background-color: color-mix(in srgb, var(--ring, #6366f1) 12%, transparent);
   }
 }
-
-/* Keep the growing list on its own layer while the transcript follows it.
-   ChatMarkdown removes data-streaming once the reply is complete. */
-.messages-timeline-scroll .chat-markdown[data-streaming] > :is(ul, ol):last-child {
-  will-change: transform;
-}
