@@ -4,6 +4,7 @@ import {
   close,
   dragRatio,
   edgeAt,
+  grip,
   keyOf,
   layoutTree,
   navigate,
@@ -75,6 +76,38 @@ test("folds preserve the resized tree and compact navigation changes only the ac
   const next = navigate(pair, a, c);
   assert.equal(visibleTree(next, c, false), c);
   assert.deepEqual(threads(visibleTree(next, c, true)), [c, b]);
+});
+
+const stacked = place(a, b, a, "bottom");
+for (const height of [600, 800, 900]) {
+  test(`vertical drags at ${height} dp leave both feeds and composers usable`, () => {
+    const bounds = { ...box, height };
+    const [line] = layoutTree(stacked, bounds).dividers;
+    // Split controls and border, default Android AppBar, collapsed tablet composer.
+    const headers = grip + 2 + (12 + 56 + 7);
+    const composer = 60 + 14 + 12; // Chrome, tablet spacing and minimum bottom inset.
+    for (const dy of [-height, height]) {
+      const ratio = dragRatio(line, 0, dy);
+      const { panes, dividers } = layoutTree(resize(stacked, [], ratio), bounds);
+      const [top, bottom] = panes.map((pane) => pane.box.height);
+      assert.ok(Math.min(top, bottom) - headers - composer >= grip);
+      assert.ok(dy < 0 ? top < bottom : bottom < top);
+      assert.equal(top + dividers[0].box.height + bottom, height);
+    }
+  });
+}
+
+test("short viewports share the available height even after an extreme resize", () => {
+  for (const height of [480, 400, 320, 12, 0]) {
+    const bounds = { ...box, height };
+    for (const ratio of [0, 1]) {
+      const { dividers: [line], panes } = layoutTree(resize(stacked, [], ratio), bounds);
+      const available = height - line.box.height;
+      assert.ok(available >= 0);
+      assert.deepEqual(panes.map((p) => p.box.height), [available / 2, available / 2]);
+      assert.equal(dragRatio(line, 0, height), 0.5);
+    }
+  }
 });
 
 test("nested dividers use local travel, clamp both sides and keep every pane in its bounds", () => {

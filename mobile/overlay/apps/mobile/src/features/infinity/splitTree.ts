@@ -77,6 +77,9 @@ export function edgeAt(box: Box, x: number, y: number): Edge | null {
 }
 
 export const grip = 44;
+// One touch row each for split controls and transcript, two each for the
+// padded AppBar and collapsed tablet composer including its bottom inset.
+const minimumPaneHeight = 6 * grip;
 const divider = 12;
 type Pane = { thread: Thread; box: Box };
 export type Divider = {
@@ -90,10 +93,9 @@ export type Divider = {
 };
 
 // Lay out flat keyed siblings so moves and nested resizes do not remount other feeds.
-// Reserve the header controls and a composer row per leaf, sharing the remaining
-// room proportionately if a rotation makes those minimums impossible.
+// Share space proportionately if rotation makes the subtree minimums impossible.
 function minimum(tree: Tree, axis: "x" | "y"): number {
-  if (!("axis" in tree)) return axis === "x" ? 3 * grip : 2 * grip;
+  if (!("axis" in tree)) return axis === "x" ? 3 * grip : minimumPaneHeight;
   const a = minimum(tree.first, axis);
   const b = minimum(tree.second, axis);
   return tree.axis === axis ? a + b + divider : Math.max(a, b);
@@ -114,9 +116,9 @@ export function layoutTree(tree: Tree, bounds: Box) {
     const span = box[length] - gap;
     const a = minimum(first, axis);
     const b = minimum(second, axis);
-    const scale = Math.min(1, span / (a + b));
-    const min = a * scale;
-    const max = span - b * scale;
+    const fits = span >= a + b;
+    const min = fits ? a : span * (a / (a + b));
+    const max = fits ? span - b : min;
     const offset = Math.max(min, Math.min(max, node.ratio * span));
     const line = box[start] + offset;
     dividers.push({
