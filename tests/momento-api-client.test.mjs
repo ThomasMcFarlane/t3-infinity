@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   GET_RETRY_BASE_MS,
   ORCHESTRATOR_STATUS_BATCH_LIMIT,
+  REFRESH_SILENT_RETRY_HARD_CEILING_MS,
   RETRY_BASE_MS,
   RETRY_MAX_MS,
   SSE_MIN_HEALTHY_MS,
@@ -1895,6 +1896,70 @@ test("mo-taxav0 R5: stale batch HTTP failures are ignored after a project-list g
     assert.equal(recovered.unavailable ?? 0, 0);
     assert.ok(batchCalls >= 3);
   }
+});
+
+for (const status of [400, 503]) {
+  test(`mo-taxav0 R6: a superseded HTTP ${status} chunk stays private to its attempt`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+    const last = Promise.withResolvers();
+    let projects = Array.from({ length: 201 }, (_, i) => ({ key: `Org/p${i}` }));
+    const batches = [];
+    const notices = [];
+    const client = createMomentoApiClient({
+      origin: "https://momento.example",
+      tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+      fetchImpl: async (url, init) => {
+        if (url.endsWith("/projects")) return Response.json(projects);
+        const keys = JSON.parse(init.body).projects;
+        batches.push([keys[0], keys.length]);
+        if (keys.length === 200) return new Response(null, { status });
+        return keys[0] === "Org/p200" ? last.promise : batchFixture(keys);
+      },
+    });
+    const read = (pane) => client.loadPinnedFeedData({
+      scope: "inbox", onEarlyError: (err) => notices.push([pane, err.status]),
+    });
+    const first = read("first");
+    await new Promise(setImmediate);
+    assert.deepEqual(batches, [["Org/p0", 200], ["Org/p200", 1]]);
+    projects = [{ key: "Org/latest" }];
+    await client.listProjects();
+    const late = read("late");
+    t.mock.timers.tick(REFRESH_SILENT_RETRY_HARD_CEILING_MS + 1);
+    last.resolve(batchFixture(["Org/p200"]));
+    const [feed, joined] = await Promise.all([first, late]);
+    assert.deepEqual(notices, []);
+    assert.equal(feed, joined);
+    assert.deepEqual(feed.activeTasks.map((task) => task.id), ["Org/latest"]);
+    assert.deepEqual(batches.slice(2), [["Org/latest", 1]]);
+  });
+}
+
+test("mo-taxav0 R6: a current 503 still reaches both readers when the next chunk stalls", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+  const last = Promise.withResolvers();
+  const notices = [];
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/projects")) return Response.json(Array.from({ length: 201 }, (_, i) => ({ key: `Org/p${i}` })));
+      return JSON.parse(init.body).projects.length === 200 ? new Response(null, { status: 503 }) : last.promise;
+    },
+  });
+  const read = () => client.loadPinnedFeedData({
+    scope: "inbox", onEarlyError: (err, at) => notices.push([err.status, at]),
+  });
+  const first = read();
+  await new Promise(setImmediate);
+  t.mock.timers.tick(REFRESH_SILENT_RETRY_HARD_CEILING_MS - 1);
+  const late = read();
+  assert.deepEqual(notices, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(notices, [[503, 10_000], [503, 10_000]]);
+  last.resolve(batchFixture(["Org/p200"]));
+  await Promise.all([first, late]);
+  assert.equal(notices.length, 2);
 });
 
 test("mo-taxav0 R5: batch-only opaque failure stays local while sustained HTTP 503 remains global", async () => {

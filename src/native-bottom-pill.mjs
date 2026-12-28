@@ -30,6 +30,7 @@ import {
   MAX_PROMPT_MEDIA_ITEMS,
   MAX_QUESTION_MEDIA_ITEMS,
   MomentoRefreshSupersededError,
+  REFRESH_SILENT_RETRY_HARD_CEILING_MS,
   RUNNING_TASK_STATUSES,
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
@@ -120,7 +121,7 @@ const SETTLED_QUESTION_TTL_MS = 60_000;
 export const REFRESH_SILENT_RETRY_DELAYS_MS = Object.freeze([250, 500, 1000, 1500, 2000, 2500]);
 export const REFRESH_SILENT_RETRY_JITTER_MS = 250;
 export const REFRESH_SILENT_RETRY_MIN_GRACE_MS = 8000;
-export const REFRESH_SILENT_RETRY_HARD_CEILING_MS = 9500;
+export { REFRESH_SILENT_RETRY_HARD_CEILING_MS };
 export const REFRESH_SILENT_RETRY_MAX_GRACE_MS = 10000;
 
 export function computeSilentRetryDelayMs(attempt, {
@@ -7262,8 +7263,12 @@ export function NativeBottomPill({
     // A later chunk may fail or stall, so prune every mounted pane immediately.
     return client?.subscribeInboxInvalidation?.((removed) => {
       const keep = (item) => !removed.has(item.project_key ?? item.project);
+      // Evict revoked rows immediately. An empty list during directory
+      // replacement must not close the user's open tab before the next feed.
+      const awaitingReplacement = Boolean(refreshInFlightRef.current);
       setFeedState((prev) => ({
         ...prev,
+        awaitingReplacement,
         scopedItems: prev.scopedItems.filter(keep),
         activeTasks: prev.activeTasks.filter(keep),
         waitingTasks: prev.waitingTasks.filter(keep),
@@ -8134,13 +8139,13 @@ export function NativeBottomPill({
     const superseded = iResult.status === "rejected" && iResult.reason instanceof MomentoRefreshSupersededError;
     const revoked = (scope === "inbox" || scope === "all") && usePinnedFeed && iResult.status === "fulfilled"
       && client.isInboxFeedCurrent?.(iResult.value) === false;
-    if (revoked || (superseded && qResult.status === "fulfilled")) {
-      // Another pane invalidated the feed. Consume the single coalesced
-      // refresh marker before starting its follow-up, otherwise each
-      // superseded response can recursively replay the same queue.
-      if (seq === refreshSeqRef.current && pendingSseRefreshRef.current) {
-        pendingSseRefreshRef.current = false;
-        void refreshData(signal);
+    if ((revoked || superseded) && qResult.status === "fulfilled") {
+      // Drop this attempt's deadline even if the replay was superseded too.
+      // Reset also consumes the queued refresh, so remember it first.
+      if (seq === refreshSeqRef.current) {
+        const pending = pendingSseRefreshRef.current;
+        resetOutageGraceState();
+        if (pending) void refreshData(signal);
       }
       return;
     }
@@ -8148,11 +8153,11 @@ export function NativeBottomPill({
       && hasCachedMomentoItemsForScopeRef.current;
 
     const qOk = qResult.status === "fulfilled" && Array.isArray(qResult.value);
-    const iOk = iResult.status === "fulfilled" && (usePinnedFeed ? Boolean(iResult.value && typeof iResult.value === "object") : Array.isArray(iResult.value));
+    const iOk = !revoked && iResult.status === "fulfilled" && (usePinnedFeed ? Boolean(iResult.value && typeof iResult.value === "object") : Array.isArray(iResult.value));
     // A cancelled read can reject independently of the outer signal. Keep
     // the previous snapshot for that read and still report a real sibling error.
     const qErr = qResult.status === "rejected" && qResult.reason?.name !== "AbortError" ? qResult.reason : null;
-    const unavailable = (iResult.value?.unavailable ?? 0) - (iResult.value?.localFailures ?? 0);
+    const unavailable = revoked ? 0 : (iResult.value?.unavailable ?? 0) - (iResult.value?.localFailures ?? 0);
     const iErr = iResult.status === "rejected" && iResult.reason?.name !== "AbortError" ? iResult.reason
       : unavailable > 0 ? new Error(`Task updates unavailable for ${unavailable} project(s).`) : null;
     const authErr = isMomentoAuthError(qErr)
@@ -9458,10 +9463,10 @@ export function NativeBottomPill({
   const effectiveExpanded = isDegradedOnly ? false : expanded;
 
   useEffect(() => {
-    if ((isDegradedOnly || (!totalCount && !isCurrentThreadActive && questionsLoaded)) && expanded) {
+    if ((isDegradedOnly || (!totalCount && !isCurrentThreadActive && questionsLoaded && !visibleFeedState.awaitingReplacement)) && expanded) {
       setExpanded(false);
     }
-  }, [isDegradedOnly, expanded, totalCount, isCurrentThreadActive, questionsLoaded]);
+  }, [isDegradedOnly, expanded, totalCount, isCurrentThreadActive, questionsLoaded, visibleFeedState.awaitingReplacement]);
 
   // Never let incoming approvals or new questions steal focus/tab away from an
   // already-open popover tab or open question/approval detail (mo-58bvcr).

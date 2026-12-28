@@ -14144,6 +14144,81 @@ test("mo-taxav0: superseded Inbox reads stay silent without masking a simultaneo
   assert.ok(paused(), "the genuine 503 must still surface");
 });
 
+for (const status of [400, 503]) {
+  for (const twice of [false, true]) {
+    test(`mo-taxav0 R6: HTTP ${status} cannot pause the ${twice ? "next poll after a cancelled replay" : "replacement Inbox"}`, async (t) => {
+      t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+      const host = makeStatefulReact();
+      // Flush the intermediate empty render without restarting live updates.
+      host.React.useCallback = (fn, deps) => {
+        const memo = host.React.useRef(null);
+        if (!deps || memo.current?.deps?.length !== deps.length || deps.some((d, i) => !Object.is(d, memo.current.deps[i]))) {
+          memo.current = { fn, deps };
+        }
+        return memo.current.fn;
+      };
+      t.after(() => host.cleanup());
+      let live;
+      let phase = "initial";
+      const batches = [];
+      const secondChunk = Promise.withResolvers();
+      const many = Array.from({ length: 201 }, (_, i) => ({ key: `Org/p${i}` }));
+      const client = createMomentoApiClient({
+        origin: "https://momento.example",
+        tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+        fetchImpl: async (url, init) => {
+          if (url.endsWith("/projects")) return Response.json(phase === "many" ? many : [{ key: `Org/${phase}` }]);
+          const keys = JSON.parse(init.body).projects;
+          const key = keys[0];
+          batches.push([key, keys.length]);
+          if (keys.length === 200) return new Response(null, { status });
+          if (key === "Org/p200") await secondChunk.promise;
+          if (phase === "many" || phase === "middle") {
+            phase = twice && phase === "many" ? "middle" : "latest";
+            await client.listProjects();
+          }
+          const issues = [{ issue_id: `mo-${key.slice(4)}`, title: key, status: "in_progress" }];
+          return Response.json({ items: { [key]: { project: key, issues } } });
+        },
+      });
+      client.listQuestions = async () => [];
+      client.startLiveUpdates = (callbacks) => { live = callbacks; return () => {}; };
+      const render = () => {
+        host.reset();
+        return NativeBottomPill({ React: host.React, jsx, apiClient: client, context: { scope: "inbox" } });
+      };
+      const assertHealthy = () => {
+        const tree = render();
+        host.flush();
+        assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-load-error"]), null);
+        return findNodes(tree, (n) => n.props?.["data-t3-pill-task-row"]).map((n) => n.props["data-t3-pill-task-row"]);
+      };
+      render();
+      host.flush();
+      await new Promise(setImmediate);
+      findOne(render(), (n) => n.props?.["data-t3-pill-tab"] === "own").props.onClick({ preventDefault() {}, stopPropagation() {} });
+      assert.deepEqual(assertHealthy(), ["mo-initial"]);
+      phase = "many";
+      live.onRefresh();
+      await new Promise(setImmediate);
+      assert.deepEqual(assertHealthy(), [], "prune the old project while the replacement is pending");
+      secondChunk.resolve();
+      await new Promise(setImmediate);
+      assert.deepEqual(batches, [["Org/initial", 1], ["Org/p0", 200], ["Org/p200", 1], [twice ? "Org/middle" : "Org/latest", 1]]);
+      if (twice) {
+        assert.deepEqual(assertHealthy(), []);
+        live.onRefresh();
+        await new Promise(setImmediate);
+        assert.deepEqual(batches.slice(4), [["Org/latest", 1]], "accept the very next live poll");
+      }
+      assert.deepEqual(assertHealthy(), ["mo-latest"]);
+      t.mock.timers.tick(REFRESH_SILENT_RETRY_HARD_CEILING_MS + 1);
+      await new Promise(setImmediate);
+      assert.deepEqual(assertHealthy(), ["mo-latest"]);
+    });
+  }
+}
+
 test("mo-taxav0 R5: six rapid membership changes coalesce to one queued Inbox refresh", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
   const host = makeStatefulReact();

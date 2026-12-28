@@ -16,6 +16,7 @@ import {
 } from "./momento-bridge.mjs";
 
 export const DEFAULT_POLL_INTERVAL_MS = 15_000;
+export const REFRESH_SILENT_RETRY_HARD_CEILING_MS = 9500;
 export const DEFAULT_SSE_DEBOUNCE_MS = 150;
 export const DEFAULT_DRAFT_SAVE_DEBOUNCE_MS = 400;
 
@@ -3289,10 +3290,13 @@ export function createMomentoApiClient({
       const controller = new AbortController();
       entry = { controller, readers: 0, earlyErrorListeners: new Set(), earlyError: null, startedAtMs: now() };
       reads.set(key, entry);
-      const notifyEarlyError = (err) => {
+      const notifyEarlyError = (err, { isCurrent } = {}) => {
         // Keep the first failure unless a more serious one supersedes it.
         // Every subscriber uses the same request start for the grace deadline.
-        entry.earlyError = pickHighestSeverityMomentoError([entry.earlyError, err]);
+        if (entry.earlyError?.isCurrent?.() === false) entry.earlyError = null;
+        if (pickHighestSeverityMomentoError([entry.earlyError?.err, err]) === err) {
+          entry.earlyError = { err, isCurrent };
+        }
         for (const listener of entry.earlyErrorListeners) {
           try { listener(err, entry.startedAtMs); } catch { /* ignore listener errors */ }
         }
@@ -3322,8 +3326,8 @@ export function createMomentoApiClient({
       const abort = () => { release(); reject(createAbortError(signal)); };
       signal?.addEventListener("abort", abort, { once: true });
       entry.promise.then(resolve, reject).finally(release);
-      if (entry.earlyError && typeof onEarlyError === "function") {
-        try { onEarlyError(entry.earlyError, entry.startedAtMs); } catch { /* ignore listener errors */ }
+      if (entry.earlyError && entry.earlyError.isCurrent?.() !== false && typeof onEarlyError === "function") {
+        try { onEarlyError(entry.earlyError.err, entry.startedAtMs); } catch { /* ignore listener errors */ }
       }
     });
   }
@@ -4228,8 +4232,10 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     preloadedProjects = null,
     allowProjectRefresh = true,
   } = {}) {
+    const startedAtMs = now();
     const projects = preloadedProjects ?? await listProjects(signal, onEarlyError);
     const listGeneration = projectListGeneration;
+    const isCurrentBatch = () => !signal.aborted && generation === authGeneration && listGeneration === projectListGeneration;
     const assertCurrentProjectList = () => {
       if (listGeneration !== projectListGeneration
         || (visibleProjectKeys && projects.some((project) => project?.key && !visibleProjectKeys.has(project.key)))) {
@@ -4267,8 +4273,20 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     if (batchOrchestratorStatusSupported) {
       const batchChunks = [];
       let fallbackToPerProject = false;
+      // Keep chunk failures private until the directory is stable. If a later
+      // chunk stalls, a real outage must still surface at the original deadline.
+      let reportedError = null;
+      let pendingTransient = null;
+      const reportBatchError = (err) => {
+        if (!err || err === reportedError || err.name === "AbortError" || !isCurrentBatch()) return;
+        reportedError = err;
+        onEarlyError?.(err, { isCurrent: isCurrentBatch });
+      };
       for (let i = 0; i < projects.length; i += ORCHESTRATOR_STATUS_BATCH_LIMIT) {
         const projChunk = projects.slice(i, i + ORCHESTRATOR_STATUS_BATCH_LIMIT);
+        const deadline = pendingTransient && !reportedError
+          ? setTimeout(() => reportBatchError(pendingTransient), Math.max(0, startedAtMs + REFRESH_SILENT_RETRY_HARD_CEILING_MS - now()))
+          : null;
         try {
           const statuses = await readStatusChunk(
             projChunk.map((proj) => proj.key),
@@ -4318,14 +4336,19 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             localFailures += projChunk.length;
           } else {
             errors.push(err);
-            if (err?.name !== "AbortError") onEarlyError?.(err);
+            if (isTransientMomentoSyncError(err)) pendingTransient ??= err;
           }
           unavailable += projChunk.length;
           for (const proj of projChunk) batchChunks.push(lastTasks.get(proj.key) ?? []);
+        } finally {
+          if (deadline !== null) clearTimeout(deadline);
         }
       }
-      if (!fallbackToPerProject) chunks = batchChunks;
-      else {
+      if (!fallbackToPerProject) {
+        assertCurrentProjectList();
+        reportBatchError(pickHighestSeverityMomentoError(errors));
+        chunks = batchChunks;
+      } else {
         succeededCount = 0;
         unavailable = 0;
         errors.length = 0;
