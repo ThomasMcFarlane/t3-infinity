@@ -228,6 +228,63 @@ Verify health and signature handshake:
 FRONTEND_HOST="<host>:5173" FRONTEND_PORT=5173 node src/health.mjs
 ```
 
+### Optional remote bundles
+
+Leave `BUNDLE_STORE_URL` unset to serve local files as above. To update the UI
+without restarting the relay, publish a built directory to an HTTP(S) bucket.
+Use HTTPS outside trusted networks. Only trusted publishers should have write
+access. The relay signs assets which match the store's manifest.
+
+```bash
+ASSET_DIR=./dist \
+BUNDLE_STORE_URL=https://store.example.com/bundles \
+BUNDLE_VERSION=release-123 \
+BUNDLE_AUTH_TOKEN_FILE=./write-token \
+node src/publish-bundle.mjs
+```
+
+Use a fresh release ID for each attempt. The ID accepts letters, digits, dots,
+underscores and hyphens, except for `.` and `..`. The publisher accepts
+`BUNDLE_AUTH_TOKEN` when no token file is set. It reads the current pointer's
+ETag before upload, puts each file from `ASSET_DIR/client` under
+`releases/<version>/client/`, then writes `releases/<version>/manifest.json`.
+The manifest contains `buildVersion` from the HTML metadata (or the release ID)
+and an `assets` array of relative `name`, byte `size` and hex SHA-256 `digest`.
+
+The final PUT replaces `current.json` atomically. For example, the pointer
+for this release is
+
+```json
+{"version":"release-123","manifest":"releases/release-123/manifest.json"}
+```
+
+The bucket must support GET, PUT, strong ETags and conditional writes.
+New objects use `If-None-Match: *`. Updates to the pointer use `If-Match`.
+If another writer wins, check the active release before publishing again.
+An interrupted upload can leave unreferenced objects in the bucket.
+
+Set the same `BUNDLE_STORE_URL` on the relay and optionally specify
+`BUNDLE_AUTH_TOKEN_FILE` with a read-only Bearer token. The relay checks
+`current.json` at startup and uses `If-None-Match` on subsequent polls.
+`BUNDLE_POLL_INTERVAL_MS` defaults to 15000 with a minimum of 1000.
+`BUNDLE_REQUEST_TIMEOUT_MS` defaults to 15000 per request on both sides.
+Redirects are disabled.
+
+The relay caches verified bytes in memory. Allow space for two snapshots
+during a reload, plus active responses and runtime overhead. Each snapshot
+can contain up to 4096 assets, 64 MiB per file and 256 MiB in total. The
+pointer and manifest limits are 8 KiB and 2 MiB. No cache directory is needed.
+The relay keeps serving the previous snapshot on failure and retries on the
+next poll. A verified local build can serve during startup. Otherwise
+`/readyz` on the metrics port returns 503 until the first successful sync.
+
+Both listeners switch together. The Desktop watch stays open and
+`/t3-infinity-version.json` returns the new build in its `version` field for
+the manual refresh prompt. On the metrics port, `/metrics` reports
+`t3_bundle_reload_total` by result (`ok`, `error`, `noop`),
+`t3_bundle_last_reload_timestamp_seconds` for the last successful swap and
+`t3_bundle_active_assets`.
+
 ### 4. Connect T3 Desktop
 
 In T3 Desktop, select **View → Use Custom Frontend** and enter

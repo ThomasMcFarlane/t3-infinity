@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createHash, generateKeyPairSync, randomBytes, verify } from "node:crypto";
+import { createHash, generateKeyPairSync, hash, randomBytes, verify } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, mkdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { get } from "node:http";
@@ -8,6 +8,8 @@ import { connect as connectNet, createServer as createNetServer } from "node:net
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { objectStore } from "./bundle-store-fixture.mjs";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -123,6 +125,165 @@ async function withServer(extraEnv, run, {
     rmSync(workDir, { recursive: true, force: true });
   }
 }
+
+async function waitForMetric(metricsUrl, pattern) {
+  const deadline = AbortSignal.timeout(12_000);
+  for (;;) {
+    const text = await (await fetch(metricsUrl + "/metrics", { signal: deadline })).text();
+    if (pattern.test(text)) return text;
+    await delay(25, undefined, { signal: deadline });
+  }
+}
+
+test("remote publisher and relay swap complete signed snapshots without disconnecting the watch", async (t) => {
+  const store = await objectStore(t);
+  const webUrl = `http://127.0.0.1:${await freePort()}`;
+  await withServer((dir) => ({
+    ...store.env(dir), ASSET_DIR: join(dir, "missing"), WEB_PORT: new URL(webUrl).port,
+  }), async ({ workDir, env, publicKey, metricsUrl, baseUrl, getStderr, serverProc }) => {
+    const ready = async () => (await fetch(metricsUrl + "/readyz")).status;
+    const versionPath = "/t3-infinity-version.json";
+    const directory = join(workDir, "publish");
+    assert.equal(await ready(), 503);
+    assert.equal((await fetch(webUrl + versionPath)).status, 503);
+    assert.equal((await runHealthProbe(["--liveness"], env)).code, 0);
+    await store.publish(directory, "v1");
+    await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 1\n/);
+    assert.equal(await ready(), 200);
+
+    const nonce = randomBytes(16).toString("hex");
+    const watch = await fetch(baseUrl + watchPath, { headers: { [challengeHeader]: nonce } });
+    const encodedKey = publicKey.export({ format: "der", type: "spki" }).toString("base64url");
+    const instance = hash("sha256", encodedKey);
+    assert.equal(watch.headers.get(challengeHeader), instance);
+    assert.equal(watch.headers.get(keyHeader), encodedKey);
+    assert.ok(verify(null, proof(nonce, instance), publicKey, Buffer.from(watch.headers.get(proofHeader), "base64url")));
+    const reader = watch.body.getReader();
+    let disconnects = 0;
+    reader.closed.then(() => disconnects++, () => disconnects++);
+    assert.match(Buffer.from((await reader.read()).value).toString(), /connected/);
+
+    async function signed(path) {
+      const challenge = randomBytes(16).toString("hex");
+      const response = await fetch(baseUrl + path, { headers: { [challengeHeader]: challenge } });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get(challengeHeader), instance);
+      const body = await response.text();
+      const message = proof(challenge, instance, path, 200, response.headers.get("content-type"), hash("sha256", body));
+      assert.ok(verify(null, message, publicKey, Buffer.from(response.headers.get(proofHeader), "base64url")));
+      return body;
+    }
+
+    async function check(version) {
+      assert.equal(await signed("/assets/app.js"), "app-" + version);
+      assert.equal(await signed("/"), `<meta name="t3-infinity-build-version" content="${version}">`);
+      assert.deepEqual(JSON.parse(await signed(versionPath)), { version });
+      assert.deepEqual(await (await fetch(webUrl + versionPath)).json(), { version });
+      assert.equal(await (await fetch(webUrl + "/assets/app.js")).text(), "app-" + version);
+      assert.match(await (await fetch(metricsUrl + "/metrics")).text(), /t3_sidebar_watch_connections 1\n/);
+      assert.equal(disconnects, 0);
+    }
+
+    await check("v1");
+    await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="noop"\} [1-9]/);
+    assert.ok(store.requests.some((r) => r.unchanged && r.path === "current.json"));
+
+    // Delay the last asset, after the first has already passed verification.
+    const held = Promise.withResolvers();
+    const blockLastAsset = ({ method, path }, response) => {
+      if (method === "GET" && path.endsWith("/index.html")) {
+        held.resolve(() => response.end(store.objects.get(path)));
+        return true;
+      }
+    };
+    store.intercept = blockLastAsset;
+    await store.publish(directory, "v2", true);
+    const release = await Promise.race([held.promise, once(AbortSignal.timeout(10_000), "abort").then(() => {
+      throw new Error("No request for index.html");
+    })]);
+    await check("v1");
+    store.intercept = null;
+    release();
+    const text = await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 2\n/);
+    assert.match(text, /t3_bundle_active_assets 2\n/);
+    assert.match(text, /t3_bundle_last_reload_timestamp_seconds [1-9]/);
+    await check("v2");
+    assert.doesNotMatch(getStderr(), /mock-bundle-token/);
+    assert.equal(serverProc.exitCode, null);
+    await reader.cancel();
+  });
+});
+
+test("failed releases keep v1 and the same SSE connection until an unchanged pointer succeeds", async (t) => {
+  const store = await objectStore(t);
+  await withServer((dir) => store.env(dir), async ({ baseUrl, metricsUrl, workDir, manifest, getStderr }) => {
+    const directory = join(workDir, "publish");
+    const version = async () => (await (await fetch(baseUrl + "/t3-infinity-version.json", {
+      headers: { [challengeHeader]: randomBytes(16).toString("hex") },
+    })).json()).version;
+    await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="error"\} [1-9]/);
+    assert.equal(await version(), hash("sha256", manifest));
+    assert.equal((await fetch(metricsUrl + "/readyz")).status, 200);
+    await store.publish(directory, "v1");
+    const initial = await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 1\n/);
+    let errors = Number(initial.match(/t3_bundle_reload_total\{result="error"\} (\d+)/)[1]);
+    const timestamp = initial.match(/t3_bundle_last_reload_timestamp_seconds .+/)[0];
+    const headers = { [challengeHeader]: randomBytes(16).toString("hex") };
+    const watch = await fetch(baseUrl + watchPath, { headers });
+    const reader = watch.body.getReader();
+    await reader.read();
+    let disconnected = false;
+    reader.closed.then(() => { disconnected = true; }, () => { disconnected = true; });
+
+    const failures = [
+      ["digest", (asset) => { asset.digest = "0".repeat(64); }],
+      ["path", (asset) => { asset.name = "../escape"; }],
+      ["oversize", (asset) => { asset.size = maxAssetBytes + 1; }],
+      ["500"], ["timeout"], ["overflow"], ["pointer"],
+    ];
+    let failure;
+    store.intercept = ({ path, method }, res) => {
+      if (method !== "GET") return;
+      const [kind, change] = failure;
+      if (kind === "pointer" && path === "current.json") {
+        res.end(JSON.stringify({ version: "release-v2", manifest: "../manifest.json" }));
+        return true;
+      }
+      if (!path.startsWith("releases/release-v2/")) return;
+      if (path.endsWith("manifest.json") && change) {
+        const data = JSON.parse(store.objects.get(path));
+        change(data.assets[0]);
+        res.end(JSON.stringify(data));
+        return true;
+      }
+      if (path.endsWith("app.js") && !change) {
+        if (kind === "500") res.writeHead(500).end();
+        if (kind === "timeout") res.write("a");
+        if (kind === "overflow") {
+          res.write("app-v2");
+          res.end("excess");
+        }
+        return true;
+      }
+    };
+    failure = failures[0];
+    await store.publish(directory, "v2");
+    for (failure of failures) {
+      const metrics = await waitForMetric(metricsUrl, new RegExp(`result="error"} ${++errors}\\n`));
+      assert.ok(metrics.includes(timestamp), failure[0]);
+      assert.match(metrics, /t3_sidebar_watch_connections 1\n/);
+      assert.equal(await version(), "v1");
+      assert.equal(await (await fetch(baseUrl + "/assets/app.js", { headers })).text(), "app-v1");
+      assert.equal(disconnected, false);
+    }
+    store.intercept = null;
+    await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 2\n/);
+    assert.equal(await version(), "v2");
+    assert.equal(disconnected, false);
+    assert.doesNotMatch(getStderr(), /mock-bundle-token/);
+    await reader.cancel();
+  });
+});
 
 test("GET /t3-infinity-version.json returns a manifest build version and stable instance", async () => {
   await withServer(() => ({}), async ({ baseUrl, manifest, publicKey }) => {
