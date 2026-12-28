@@ -197,3 +197,69 @@ test("ThreadRowAttentionBadges matches Desktop amber approval and blue/indigo in
   assert.match(badgesSource, /min-w-0 shrink-0/);
   assert.match(badgesSource, /numberOfLines=\{1\}/);
 });
+
+test("mo-9i6m65: secret_request approval rolls up to project orchestrator and Inbox row alongside questions", () => {
+  const now = Date.parse("2026-12-29T00:00:00Z");
+  const threads = [
+    { environmentId: "hq0", id: "inbox-thread", title: "Inbox", projectId: "No project" },
+    { environmentId: "hq0", id: "otherkin-orch", title: "Otherkin Orchestrator", projectName: "PsychoZone/Otherkin" },
+    { environmentId: "hq0", id: "unrelated-thread", title: "Unrelated", projectName: "DynacomSolutions/Ergo" },
+  ];
+  const questions = [
+    {
+      id: "q-otherkin-input",
+      status: "open",
+      project: "PsychoZone/Otherkin",
+      host_context: { chatKey: "hq0:otherkin-orch" },
+      prompts: [{ id: "p1", prompt: "Which option?" }],
+    },
+    {
+      id: "q-otherkin-secret",
+      status: "open",
+      project: "PsychoZone/Otherkin",
+      kind: "approval",
+      approval: { action: "secret_read", subject: { thread: "hq0:inbox-thread" } },
+      title: "Secret read for psychozone",
+    },
+  ];
+
+  const map = buildThreadAttentionMap(questions, threads, deps, now);
+  const otherkin = map.get("hq0:otherkin-orch");
+  assert.equal(otherkin.kind, "both");
+  assert.equal(otherkin.totalInput, 1);
+  assert.equal(otherkin.totalApproval, 1);
+
+  const inbox = map.get("hq0:inbox-thread");
+  assert.equal(inbox.kind, "both");
+  assert.equal(inbox.totalInput, 1);
+  assert.equal(inbox.totalApproval, 1);
+
+  assert.equal(map.has("hq0:unrelated-thread"), false);
+});
+
+test("mo-9i6m65: project-only secret_request routes to orchestrator and Inbox without phantom icons when empty", () => {
+  const now = Date.parse("2026-12-29T00:00:00Z");
+  const threads = [
+    { environmentId: "hq0", id: "inbox-thread", title: "Inbox" },
+    { environmentId: "hq0", id: "otherkin-orch", title: "Otherkin Orchestrator", projectName: "PsychoZone/Otherkin" },
+    { environmentId: "hq0", id: "otherkin-worker", title: "Worker task", projectName: "PsychoZone/Otherkin" },
+  ];
+  const mapEmpty = buildThreadAttentionMap([], threads, deps, now);
+  assert.equal(mapEmpty.size, 0);
+
+  const map = buildThreadAttentionMap([
+    {
+      id: "q-secret-project-only",
+      status: "open",
+      project: "PsychoZone/Otherkin",
+      approval: { action: "secret_read" },
+      title: "Secret read for psychozone",
+    },
+  ], threads, deps, now);
+
+  assert.equal(map.get("hq0:otherkin-orch")?.kind, "approval");
+  assert.equal(map.get("hq0:otherkin-orch")?.totalApproval, 1);
+  assert.equal(map.get("hq0:inbox-thread")?.kind, "approval");
+  assert.equal(map.get("hq0:inbox-thread")?.totalApproval, 1);
+  assert.equal(map.has("hq0:otherkin-worker"), false);
+});

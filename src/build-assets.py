@@ -511,6 +511,8 @@ def main(argv=None):
               a.push(inboxTopRow(Q.jsx,trialInboxThread,{
                 key:trialInboxKey,
                 hasPending:shouldShowNeedsInputIndicator(trialInboxKey,trialAllPendingKeys,{inTrialShelf:"inbox"}),
+                hasApproval:shouldShowNeedsInputIndicator(trialInboxKey,trialPendingApprovalKeys,{inTrialShelf:"inbox"}),
+                hasInput:shouldShowNeedsInputIndicator(trialInboxKey,trialPendingInputKeys,{inTrialShelf:"inbox"}),
                 row:trialBaseRow(trialInboxThread,"active",undefined,"inbox",orchestratorCardLayout),
               }));
             }
@@ -1029,6 +1031,8 @@ def main(argv=None):
           a.push(inboxTopRow(Q.jsx,trialInboxThread,{
             key:trialInboxKey,
             hasPending:shouldShowNeedsInputIndicator(trialInboxKey,trialAllPendingKeys,{inTrialShelf:"inbox"}),
+            hasApproval:shouldShowNeedsInputIndicator(trialInboxKey,trialPendingApprovalKeys,{inTrialShelf:"inbox"}),
+            hasInput:shouldShowNeedsInputIndicator(trialInboxKey,trialPendingInputKeys,{inTrialShelf:"inbox"}),
             row:trialBaseRow(trialInboxThread,"active",undefined,"inbox",orchestratorCardLayout),
           }));
         }

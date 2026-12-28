@@ -346,3 +346,43 @@ test("individual patches retain all live members and stale snapshots cannot rest
   f.send([{ ...b, status: "resolved" }], "patch");
   assert.deepEqual(f.read().map(r => r.questionId), ["new"]);
 });
+
+test("mo-9i6m65: question and secret_request approval for same orchestrator yield both icons and Inbox attrs", async t => {
+  const { inboxTopRow, renderSidebarAttentionIcons } = await import("../src/sidebar-sections.js");
+  const f = fixture(t);
+  f.send([
+    { chatKey: "one:a", state: "needs_input", questionId: "q-1", label: "Need decision" },
+    { chatKey: "one:a", state: "needs_approval", kind: "secret_request", approvalId: "sec-1", label: "Secret read for psychozone" },
+  ]);
+  const keys = sidebarRequestKeys(f.read(), ref => `${ref.environmentId}:${ref.threadId}`);
+  assert.equal(keys.approval.has("one:a"), true);
+  assert.equal(keys.input.has("one:a"), true);
+  assert.equal(shouldShowNeedsInputIndicator("one:inbox", keys.approval, { inTrialShelf: "inbox" }), true);
+  assert.equal(shouldShowNeedsInputIndicator("one:inbox", keys.input, { inTrialShelf: "inbox" }), true);
+
+  const jsx = (type, props, key) => ({ type, props, key });
+  const icons = renderSidebarAttentionIcons(jsx, {
+    hasApproval: keys.approval.has("one:a"),
+    hasInput: keys.input.has("one:a"),
+  });
+  assert.equal(icons.props["data-t3-attention-kind"], "both");
+  assert.equal(icons.props.children.length, 2);
+
+  const inboxRow = inboxTopRow(jsx, { id: "inbox", title: "Inbox" }, {
+    key: "one:inbox",
+    hasPending: true,
+    hasApproval: shouldShowNeedsInputIndicator("one:inbox", keys.approval, { inTrialShelf: "inbox" }),
+    hasInput: shouldShowNeedsInputIndicator("one:inbox", keys.input, { inTrialShelf: "inbox" }),
+  });
+  assert.equal(inboxRow.props["data-t3-inbox-needs-approval"], "true");
+  assert.equal(inboxRow.props["data-t3-inbox-attention-kind"], "both");
+
+  const emptyInboxRow = inboxTopRow(jsx, { id: "inbox", title: "Inbox" }, {
+    key: "one:inbox",
+    hasPending: false,
+    hasApproval: false,
+    hasInput: false,
+  });
+  assert.equal(emptyInboxRow.props["data-t3-inbox-needs-approval"], undefined);
+  assert.equal(emptyInboxRow.props["data-t3-inbox-attention-kind"], undefined);
+});
