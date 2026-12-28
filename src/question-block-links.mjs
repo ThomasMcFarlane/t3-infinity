@@ -1,21 +1,35 @@
 import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
 import { parseThreadTarget, getHostOpenThreadHandler } from "./t3-composer-bridge.mjs";
 import { getInboxCatalogue, resolveProjectIconUrl } from "./t3-transcript-rail.mjs";
+import { isSafeIconUrl } from "./transcript-rail-core.mjs";
 import { renderMomentoIcon, renderT3Icon } from "./question-link-icons.mjs";
 import { normaliseKeyPart as clean } from "./transcript-card-common.mjs";
 
+function configuredMomentoOrigin(value) {
+  try {
+    const parsed = new URL(value ?? DEFAULT_MOMENTO_BASE_URL);
+    if (!["https:", "http:"].includes(parsed.protocol) || parsed.username || parsed.password) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 function questionHref(fields, { allowId = true } = {}) {
   const url = fields.question_url ?? fields.questionUrl ?? fields.momento_url ?? fields.momentoUrl ?? fields.url;
+  const configuredOrigin = configuredMomentoOrigin(fields.momentoOrigin);
+  if (!configuredOrigin) return null;
   if (url != null) {
     try {
       const parsed = new URL(clean(url));
-      const configured = new URL(DEFAULT_MOMENTO_BASE_URL);
-      const path = /^\/questions\/([^/]+)$/.exec(parsed.pathname);
-      if (parsed.origin !== configured.origin || !["https:", "http:"].includes(parsed.protocol)
-        || parsed.username || parsed.password || !path || parsed.search || parsed.hash) return null;
+      const pathParts = parsed.pathname.split("/");
+      const path = pathParts.length === 3 && pathParts[1] === "questions" && pathParts[2]
+        ? pathParts[2] : null;
+      if (parsed.origin !== configuredOrigin || !["https:", "http:"].includes(parsed.protocol)
+        || parsed.username || parsed.password || !path || path.includes("/") || parsed.search || parsed.hash) return null;
       let questionId;
       try {
-        questionId = decodeURIComponent(path[1]);
+        questionId = decodeURIComponent(path);
       } catch {
         return null;
       }
@@ -28,7 +42,7 @@ function questionHref(fields, { allowId = true } = {}) {
   if (!allowId) return null;
   const id = clean(fields.question_id ?? fields.questionId ?? fields.id);
   return id && id !== "." && id !== ".." && id.isWellFormed()
-    ? `${DEFAULT_MOMENTO_BASE_URL}/questions/${encodeURIComponent(id)}` : null;
+    ? `${configuredOrigin}/questions/${encodeURIComponent(id)}` : null;
 }
 
 // Use T3's parser for both stored links and ID pairs. A bare ID can only
@@ -51,7 +65,8 @@ function parentTargetsFromShell(shell, childEnvironmentId) {
     if (typeof value === "string" && value.trim()) {
       const trimmed = value.trim();
       const bareThread = !trimmed.includes(":")
-        || (/^(?:mcp|thread|draft):/i.test(trimmed) && !trimmed.startsWith("t3-thread:"));
+        || (["mcp:", "thread:", "draft:"].some(prefix => trimmed.toLowerCase().startsWith(prefix))
+          && !trimmed.startsWith("t3-thread:"));
       out.push(bareThread ? { threadId: trimmed, environmentId } : { threadKey: trimmed, environmentId });
     }
   };
@@ -72,7 +87,8 @@ function parentTargetsFromShell(shell, childEnvironmentId) {
     else addObject(value);
   }
   for (const value of [shell?.parentThreadId, shell?.parent_thread_id,
-    shell?.source?.parentThreadId, shell?.source?.parent_thread_id]) add(value);
+    shell?.source?.parentThreadId, shell?.source?.parent_thread_id,
+    shell?.rootThreadId, shell?.root_thread_id, shell?.source?.rootThreadId, shell?.source?.root_thread_id]) add(value);
   for (const lineage of [shell?.lineage, shell?.source?.lineage,
     shell?.metadata?.lineage, shell?.source?.metadata?.lineage]) {
     if (Array.isArray(lineage)) {
@@ -100,9 +116,7 @@ function resolveCatalogueParent(originThread, lookup) {
   while (shell && !seen.has(current.chatKey ?? `${current.environmentId}:${current.threadId}`)) {
     seen.add(current.chatKey ?? `${current.environmentId}:${current.threadId}`);
     const candidate = parentTargetsFromShell(shell, current.environmentId).map((value) =>
-      threadTarget(value, lookup)).find((target) => target.ok
-        && target.chatKey !== current.chatKey
-        && (lookup.byKey?.has(target.chatKey) || lookup.byId?.has(target.threadId)));
+      threadTarget(value, lookup)).find((target) => target.ok && target.chatKey !== current.chatKey);
     if (!candidate) break;
     parent = candidate;
     current = candidate;
@@ -113,15 +127,16 @@ function resolveCatalogueParent(originThread, lookup) {
 
 function safeQuestionIconUrl(value) {
   const url = clean(value);
-  if (!url || /[\u0000-\u001f\u007f]/.test(url)) return null;
-  if (url.startsWith("/") && !url.startsWith("//")) return url;
-  try {
-    const parsed = new URL(url);
-    return ["https:", "http:"].includes(parsed.protocol) && !parsed.username && !parsed.password
-      ? parsed.href : null;
-  } catch {
-    return null;
+  if (!url) return null;
+  if (url.toLowerCase().startsWith("blob:")) {
+    try {
+      const source = new URL(url.slice(5));
+      if (!["https:", "http:"].includes(source.protocol) || source.username || source.password) return null;
+    } catch {
+      return null;
+    }
   }
+  return isSafeIconUrl(url) ? url : null;
 }
 
 export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatalogue(), { allowQuestionId = true } = {}) {
@@ -130,7 +145,6 @@ export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatal
   const fields = envelope.fields && typeof envelope.fields === "object"
     ? { ...envelope, ...envelope.fields }
     : envelope;
-  const topLevelQuestionId = envelope.question_id ?? envelope.questionId ?? envelope.id;
   const origin = envelope.source ?? fields.host_context;
   const project = fields.project;
   const projectKey = clean(fields.project_key ?? fields.projectKey ?? project?.key ?? project?.slug ?? project);
@@ -175,9 +189,9 @@ export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatal
   if (orchestrator.ok && originThread.ok && originThread.chatKey !== orchestrator.chatKey) {
     addThread("Subthread", originThread);
   }
-  const questionUrl = questionHref(topLevelQuestionId
-    ? { ...fields, question_id: topLevelQuestionId }
-    : fields, { allowId: allowQuestionId });
+  const questionId = fields.question_id ?? fields.questionId ?? fields.id;
+  const questionUrl = questionHref({ ...fields, momentoOrigin: catalogue?.momentoOrigin,
+    ...(questionId ? { question_id: questionId } : {}) }, { allowId: allowQuestionId });
   if (questionUrl) links.push({ kind: "momento", label: "Momento question", href: questionUrl });
   return { projectName, projectIconUrl, links, questionUrl };
 }
@@ -235,7 +249,9 @@ export function buildQuestionBlockLinks(doc, metadata) {
     if (onClick) node.addEventListener("click", onClick);
     if (onError) node.addEventListener("error", onError);
     for (const [name, value] of Object.entries(attrs)) {
-      node.setAttribute(name.replace(/^stroke([A-Z])/, (_, ch) => "stroke-" + ch.toLowerCase()), value);
+      const attributeName = name.startsWith("stroke") && name.length > 6
+        ? `stroke-${name.slice(6).toLowerCase()}` : name;
+      node.setAttribute(attributeName, value);
     }
     if (typeof children === "string") node.textContent = children;
     else for (const child of [children].flat()) if (child) node.appendChild(child);

@@ -390,6 +390,19 @@ test("mo-b872l4 R1: Momento links require the configured origin and exact questi
   }
 });
 
+test("mo-b872l4 R2: Momento links use the configured Inbox origin for explicit and ID-derived URLs", () => {
+  const catalogue = { momentoOrigin: "https://review.momento.example.test" };
+  const explicit = normaliseQuestionBlockMetadata({
+    question_url: "https://review.momento.example.test/questions/moq-custom",
+  }, catalogue);
+  assert.equal(explicit.questionUrl, "https://review.momento.example.test/questions/moq-custom");
+  assert.equal(normaliseQuestionBlockMetadata({
+    question_url: "https://momento.dynacom.dev/questions/moq-foreign",
+  }, catalogue).questionUrl, null);
+  assert.equal(normaliseQuestionBlockMetadata({ question_id: "moq-derived" }, catalogue).questionUrl,
+    "https://review.momento.example.test/questions/moq-derived");
+});
+
 test("mo-b872l4 R1: catalogue lineage resolves an orchestrator and child subthread without explicit parent fields", () => {
   const catalogue = {
     threadLookup: buildThreadLookup([
@@ -405,16 +418,43 @@ test("mo-b872l4 R1: catalogue lineage resolves an orchestrator and child subthre
   assert.equal(metadata.links[1].href, "t3-thread://v2/west/child-1");
 });
 
-test("mo-b872l4 R1: top-level question IDs survive partial answer fields", () => {
+test("mo-b872l4 R2: child lineage keeps the child label when the parent shell is not catalogued", () => {
+  const catalogue = {
+    threadLookup: buildThreadLookup([
+      { id: "child-1", environmentId: "west", title: "Worker", lineage: {
+        parentThreadId: "orch-1", parentEnvironmentId: "east",
+      } },
+    ]),
+  };
+  const metadata = normaliseQuestionBlockMetadata({ environmentId: "west", thread_id: "child-1" }, catalogue);
+  assert.deepEqual(metadata.links.map(link => link.label), ["Orchestrator", "Subthread"]);
+  assert.equal(metadata.links[0].href, "t3-thread://v2/east/orch-1");
+  assert.equal(metadata.links[1].href, "t3-thread://v2/west/child-1");
+});
+
+test("mo-b872l4 R1: partial answer fields provide the shared question ID", () => {
   const metadata = normaliseQuestionBlockMetadata({
     id: "moq-partial",
     fields: { decision: "approve", id: "answer-field-id" },
   });
-  assert.equal(metadata.questionUrl, "https://momento.dynacom.dev/questions/moq-partial");
+  assert.equal(metadata.questionUrl, "https://momento.dynacom.dev/questions/answer-field-id");
 });
 
-test("mo-b872l4 R1: project icons reject data URLs from live question metadata", () => {
-  const unsafe = normaliseQuestionBlockMetadata({ project: { name: "Infinity", iconUrl: "data:image/png;base64,AAAA" } });
+test("mo-b872l4 R2: partial answer ID precedence keeps the displayed and linked IDs aligned", () => {
+  const metadata = normaliseQuestionBlockMetadata({
+    question_id: "moq-report",
+    fields: { question_id: "moq-older", decision: "approve" },
+  });
+  assert.equal(metadata.questionUrl, "https://momento.dynacom.dev/questions/moq-older");
+});
+
+test("mo-b872l4 R2: project icons allow safe cached PNG and favicon URLs while rejecting unsafe schemes", () => {
+  const cached = normaliseQuestionBlockMetadata({ project: { name: "Infinity", iconUrl: "data:image/png;base64,AAAA" } });
+  assert.equal(cached.projectIconUrl, "data:image/png;base64,AAAA");
+  const blob = normaliseQuestionBlockMetadata({ project: { name: "Infinity", iconUrl: "blob:https://review.momento.example.test/icon" } });
+  assert.equal(blob.projectIconUrl, "blob:https://review.momento.example.test/icon");
+  assert.equal(normaliseQuestionBlockMetadata({ project: { name: "Infinity", iconUrl: "blob:javascript:alert(1)" } }).projectIconUrl, null);
+  const unsafe = normaliseQuestionBlockMetadata({ project: { name: "Infinity", iconUrl: "javascript:alert(1)" } });
   assert.equal(unsafe.projectIconUrl, null);
   const safe = normaliseQuestionBlockMetadata({ project: { name: "Infinity", iconUrl: "/api/project-favicon/infinity.svg" } });
   assert.equal(safe.projectIconUrl, "/api/project-favicon/infinity.svg");

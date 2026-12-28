@@ -571,6 +571,7 @@ export function T3TranscriptRail({
   onWheel = null,
   markerCache = getSharedMarkerCache(),
   attentionStore = getWidgetAttentionStore(),
+  momentoOrigin = globalThis.__t3MomentoConfig?.baseUrl ?? null,
 }) {
   const {
     useCallback,
@@ -644,8 +645,9 @@ export function T3TranscriptRail({
     if (!isInbox) return;
     return registerInboxCatalogue({
       projectLookup, threadLookup, faviconCache, resolvedFavicons: resolvedFaviconsRef.current,
+      momentoOrigin,
     });
-  }, [isInbox, projectLookup, threadLookup, faviconCache, faviconRevision]);
+  }, [isInbox, projectLookup, threadLookup, faviconCache, faviconRevision, momentoOrigin]);
 
   // Hydrate IndexedDB-backed favicon cache on mount so cached project logos resolve immediately.
   useEffect(() => {
