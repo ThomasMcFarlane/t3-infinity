@@ -40,11 +40,12 @@ export function badge(doc, key, label) {
   return el(doc, "span", "gh-badge gh-" + tone, glyph, label ?? name);
 }
 
-function link(doc, name, raw) {
+function link(doc, name, raw, path = []) {
   const href = githubLink(raw);
   if (!href) return el(doc, "span", "", name);
   const a = el(doc, "a", "", name, " ↗");
   a.href = href;
+  a.dataset.focusKey = JSON.stringify(["link", path, href]);
   a.target = "_blank";
   a.rel = "noopener noreferrer";
   a.setAttribute("aria-label", name + " on GitHub");
@@ -94,14 +95,15 @@ function checkList(doc, items, level = 0, expand = false, parent = []) {
   const sorted = level ? items : [...items].sort((a, b) => states.indexOf(a.state) - states.indexOf(b.state));
   for (const item of sorted) {
     const children = level === 0 ? item.jobs : level === 1 ? item.steps : null;
-    const line = el(doc, "span", "gh-check", badge(doc, item.state), link(doc, item.name, item.url));
+    const key = [...parent, item.id || githubLink(item.url) || item.name];
+    const line = el(doc, "span", "gh-check", badge(doc, item.state), link(doc, item.name, item.url, key));
     if (level === 0 && ["workflow", "check", "status"].includes(item.kind)) line.append(el(doc, "small", "", item.kind));
     if (item.conclusion && item.conclusion !== item.state) line.append(el(doc, "small", "", item.conclusion.replaceAll("_", " ")));
     if (level < 2) line.append(el(doc, "small", "gh-duration", itemDuration(item)));
     const li = el(doc, "li");
     if (children?.length) {
       const toggle = el(doc, "summary", "", line);
-      const key = [...parent, item.id ?? item.name];
+      toggle.dataset.focusKey = JSON.stringify(["summary", key]);
       const details = el(doc, "details", "", toggle, checkList(doc, children, level + 1, expand, key));
       details.dataset.key = JSON.stringify(key);
       details.open = expand || item.state === "failed";

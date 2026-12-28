@@ -71,7 +71,7 @@ export function documentFixture() {
       querySelectorAll(selector) {
         return this.children.flatMap(child => {
           if (!child.tag) return [];
-          const match = selector === child.tag || child.className?.split(" ").includes(selector.slice(1));
+          const match = selector.split(", ").includes(child.tag) || child.className?.split(" ").includes(selector.slice(1));
           return [...(match ? [child] : []), ...child.querySelectorAll(selector)];
         });
       },

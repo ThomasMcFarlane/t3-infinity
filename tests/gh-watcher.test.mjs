@@ -342,6 +342,41 @@ test("two panes share one source, batch a frame and close on the last unmount", 
   assert.equal(stream.closed, true);
 });
 
+test("workflow focus follows the same link or disclosure across status sorting and removal", () => {
+  const doc = documentFixture();
+  const root = doc.createElement("div");
+  const initial = workflowSnapshot();
+  const [build, deploy] = initial.rows[0].github.checks.items;
+  let update;
+  const stop = mountGhWatcher(root, "/events", (_url, _win, render) => {
+    update = render;
+    render("Live", initial);
+    return () => {};
+  });
+  root.querySelector(".gh-pill").onclick();
+  const header = root.querySelector(".gh-row");
+  header.onclick();
+  const sorted = structuredClone(initial);
+  sorted.rows[0].github.checks.items[0].state = "passed";
+  root.querySelector("a").focus();
+  update("Live", sorted);
+  assert.equal(root.querySelector("a").href, deploy.url);
+  assert.ok(root.contains(doc.activeElement));
+  assert.equal(doc.activeElement.href, build.url);
+  const opened = [];
+  doc.defaultView.desktopBridge = { openExternal: href => opened.push(href) };
+  doc.activeElement.listeners.click({ preventDefault() {} });
+  assert.deepEqual(opened, [build.url]);
+  root.querySelectorAll("summary").find(node => node.textContent.includes(build.name)).focus();
+  update("Live", initial);
+  assert.equal(doc.activeElement, root.querySelector("summary"));
+  const removed = structuredClone(initial);
+  removed.rows[0].github.checks.items.shift();
+  update("Live", removed);
+  assert.equal(doc.activeElement, header);
+  stop();
+});
+
 test("open rows remain selected across head changes, hide old results, and release focus on removal", () => {
   const doc = documentFixture();
   const root = doc.createElement("div");

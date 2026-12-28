@@ -116,15 +116,12 @@ export function GhStatusPill(pill, status, data) {
 // and focus when the selected row receives fresh details.
 function updateDetail(node, row) {
   const doc = node.ownerDocument;
-  const controls = "summary, a";
-  const index = [...node.querySelectorAll(controls)].indexOf(doc.activeElement);
   const old = new Map([...node.querySelectorAll("details")].map(d => [d.dataset.key, d.open]));
   const panel = rowDetail(doc, row);
   for (const details of panel.querySelectorAll("details")) {
     if (old.has(details.dataset.key)) details.open = old.get(details.dataset.key);
   }
   node.replaceChildren(panel);
-  if (index >= 0) (node.querySelectorAll(controls)[index] ?? node.previousElementSibling).focus({ preventScroll: true });
 }
 
 export function GhStatusDrawer(drawer, collapse) {
@@ -199,6 +196,7 @@ export function GhStatusDrawer(drawer, collapse) {
     list.setAttribute("aria-busy", String(!data && status === "Connecting"));
     const previous = rows;
     const focused = previous.findIndex(row => entries.get(row.rowKey).li.contains(doc.activeElement));
+    const focusKey = doc.activeElement?.dataset?.focusKey;
     const latest = new Map((data?.rows ?? []).map(row => [row.rowKey, row]));
     const pinned = new Set(expanded);
     if (focused >= 0) pinned.add(previous[focused].rowKey);
@@ -232,8 +230,13 @@ export function GhStatusDrawer(drawer, collapse) {
     back.hidden = !expanded.size;
     back.textContent = "‹ All (" + rows.length + ")";
     if (focused >= 0 && !list.contains(doc.activeElement)) {
-      const next = entries.get(previous[focused].rowKey) ?? entries.get(rows[focused]?.rowKey);
-      (next?.header ?? heading).focus({ preventScroll: true });
+      // Rebuilding details and moving rows can both detach the focused node.
+      // Never use a control's position after a status change has sorted checks.
+      const entry = entries.get(previous[focused].rowKey);
+      const matches = entry && focusKey ? [...entry.detail.querySelectorAll("summary, a")]
+        .filter(control => control.dataset.focusKey === focusKey) : [];
+      const target = matches.length === 1 ? matches[0] : entry?.header ?? entries.get(rows[focused]?.rowKey)?.header;
+      (target ?? heading).focus({ preventScroll: true });
     }
   };
 }
