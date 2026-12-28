@@ -4038,8 +4038,6 @@ function parseThreadRefIdentity(rawId) {
 
 function extractApprovalEnvId(question, { primaryThreadId = null, includeThreadLinks = true } = {}) {
   if (!question || typeof question !== "object") return null;
-  const primaryEnv = parseThreadRefIdentity(primaryThreadId)?.envId ?? null;
-  if (primaryEnv) return primaryEnv;
 
   const approval = question.approval && typeof question.approval === "object" ? question.approval : null;
   const subject = approval?.subject && typeof approval.subject === "object" ? approval.subject : null;
@@ -4047,18 +4045,38 @@ function extractApprovalEnvId(question, { primaryThreadId = null, includeThreadL
   const hostContext = question.host_context && typeof question.host_context === "object" && !Array.isArray(question.host_context)
     ? question.host_context
     : null;
+  const subjectHostContext = subject?.host_context && typeof subject.host_context === "object" && !Array.isArray(subject.host_context)
+    ? subject.host_context
+    : null;
+  const approvalHostContext = approval?.host_context && typeof approval.host_context === "object" && !Array.isArray(approval.host_context)
+    ? approval.host_context
+    : null;
 
   const explicitEnvCandidates = [
     subject?.environment_id,
     subject?.environmentId,
+    subject?.env,
+    subject?.environment,
     approval?.environment_id,
     approval?.environmentId,
+    approval?.env,
+    approval?.environment,
     question.environment_id,
     question.environmentId,
+    question.env,
+    question.environment,
     hostContext?.environment_id,
     hostContext?.environmentId,
+    hostContext?.env,
+    hostContext?.environment,
+    subjectHostContext?.environment_id,
+    subjectHostContext?.environmentId,
+    approvalHostContext?.environment_id,
+    approvalHostContext?.environmentId,
     target?.environment_id,
     target?.environmentId,
+    target?.env,
+    target?.environment,
   ];
   for (const candidate of explicitEnvCandidates) {
     if (typeof candidate === "string" && candidate.trim()) {
@@ -4066,22 +4084,44 @@ function extractApprovalEnvId(question, { primaryThreadId = null, includeThreadL
     }
   }
 
+  const primaryEnv = parseThreadRefIdentity(primaryThreadId)?.envId ?? null;
+  if (primaryEnv) return primaryEnv;
+
   const scopedRefCandidates = [
     subject?.chat_key,
     subject?.thread_key,
     subject?.parent_thread_key,
+    subject?.thread_id,
+    subject?.thread,
     approval?.chat_key,
     approval?.thread_key,
     approval?.parent_thread_key,
+    approval?.thread_id,
     question.chat_key,
     question.thread_key,
     question.parent_thread_key,
+    question.thread_id,
     hostContext?.chat_key,
     hostContext?.chatKey,
     hostContext?.thread_key,
     hostContext?.threadKey,
+    hostContext?.thread_id,
+    hostContext?.threadId,
+    subjectHostContext?.chat_key,
+    subjectHostContext?.chatKey,
+    subjectHostContext?.thread_key,
+    subjectHostContext?.threadKey,
+    subjectHostContext?.thread_id,
+    subjectHostContext?.threadId,
+    approvalHostContext?.chat_key,
+    approvalHostContext?.chatKey,
+    approvalHostContext?.thread_key,
+    approvalHostContext?.threadKey,
+    approvalHostContext?.thread_id,
+    approvalHostContext?.threadId,
     target?.chat_key,
     target?.thread_key,
+    target?.thread_id,
     ...(includeThreadLinks
       ? [
         subject?.thread_link,
@@ -4096,6 +4136,39 @@ function extractApprovalEnvId(question, { primaryThreadId = null, includeThreadL
   for (const candidate of scopedRefCandidates) {
     const envId = parseThreadRefIdentity(candidate)?.envId ?? null;
     if (envId) return envId;
+  }
+
+  const lineageArrays = [
+    subject?.lineage,
+    approval?.lineage,
+    question.lineage,
+    subject?.lineage_entries,
+    approval?.lineage_entries,
+    question.lineage_entries,
+  ];
+  for (const arr of lineageArrays) {
+    if (!Array.isArray(arr)) continue;
+    for (const entry of arr) {
+      if (typeof entry === "string") {
+        const envId = parseThreadRefIdentity(entry)?.envId ?? null;
+        if (envId) return envId;
+      } else if (entry && typeof entry === "object") {
+        const directEnv = [entry.environment_id, entry.environmentId, entry.env]
+          .find((v) => typeof v === "string" && v.trim());
+        if (directEnv) return directEnv.trim();
+        const entryRefs = [
+          entry.chat_key,
+          entry.thread_key,
+          entry.thread_id,
+          entry.thread,
+          ...(includeThreadLinks ? [entry.thread_link, entry.href] : []),
+        ];
+        for (const ref of entryRefs) {
+          const envId = parseThreadRefIdentity(ref)?.envId ?? null;
+          if (envId) return envId;
+        }
+      }
+    }
   }
 
   return null;
@@ -4169,11 +4242,16 @@ export function resolveApprovalMetadata(question, context = {}) {
     subject?.thread,
     subject?.thread_id,
     subject?.thread_key,
+    subject?.chat_key,
+    approval?.thread_id,
+    approval?.thread_key,
+    approval?.chat_key,
     question.thread_key,
     question.thread_id,
     question.chat_key,
     target?.thread_id,
     target?.thread_key,
+    target?.chat_key,
   ]
     .filter((v) => typeof v === "string" && v.trim())
     .map((v) => v.trim());
@@ -4975,21 +5053,35 @@ function formatShortProject(projectKey) {
   return slash >= 0 && slash < trimmed.length - 1 ? trimmed.slice(slash + 1) : trimmed;
 }
 
-function resolveQuestionThreadTarget(question) {
+function resolveQuestionThreadTarget(question, context = null) {
   if (!question || typeof question !== "object") return null;
   const approval = question.approval && typeof question.approval === "object" ? question.approval : null;
   const subject = approval?.subject && typeof approval.subject === "object" ? approval.subject : null;
+  const target = approval?.target && typeof approval.target === "object" ? approval.target : null;
   const hostChatKey = extractHostChatKey(question);
-  const threadKey = typeof question.thread_key === "string" && question.thread_key.trim()
-    ? question.thread_key.trim()
-    : null;
+  const threadKey = [
+    question.thread_key,
+    subject?.chat_key,
+    subject?.thread_key,
+    subject?.thread_id,
+    subject?.thread,
+    approval?.chat_key,
+    approval?.thread_key,
+    approval?.thread_id,
+    question.thread_id,
+    question.chat_key,
+    target?.chat_key,
+    target?.thread_key,
+    target?.thread_id,
+  ].find((v) => typeof v === "string" && v.trim())?.trim() ?? null;
   const rawHref = [subject?.thread_link, approval?.thread_link, question.thread_link]
     .find((v) => typeof v === "string" && v.trim())
     ?.trim() ?? null;
   const safeHref = rawHref ? sanitizeApprovalLinkUrl(rawHref) : null;
   const parsedHrefIdentity = safeHref ? parseV2ThreadLinkIdentity(safeHref) : null;
+  const primaryCandidate = hostChatKey ?? threadKey;
   const approvalEnvId = extractApprovalEnvId(question, {
-    primaryThreadId: hostChatKey ?? threadKey,
+    primaryThreadId: primaryCandidate,
     includeThreadLinks: false,
   });
   const isHrefEnvConflict = Boolean(
@@ -11248,7 +11340,7 @@ export function NativeBottomPill({
                 const qProject = resolvedMeta.project?.projectKey ?? resolvedMeta.project?.projectName ?? null;
                 const qProjectName = resolvedMeta.project?.projectName ?? null;
                 const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles, context);
-                const qThreadTarget = resolveQuestionThreadTarget(q);
+                const qThreadTarget = resolveQuestionThreadTarget(q, context);
                 const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, q.id);
                 const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : "Approval";
                 const scopeLabel = q.approval

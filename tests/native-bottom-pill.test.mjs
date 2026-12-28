@@ -18846,3 +18846,132 @@ test("Android counter tabs render only the icon and number, with labels for scre
   assert.deepEqual([...counters.matchAll(/<Text\b[^>]*>(.*?)<\/Text>/gs)].map(m => m[1]), ["{counts[tab]}"]);
   assert.match(bar, /activity \|\| "Working"/);
 });
+
+test("mo-xhe8u7 R12: bare subject.thread_id with hq0 lineage/thread_id rejects conflicting hq1 thread_link and subject.chat_key populates Thread row + navigation", () => {
+  const threadTitles = {
+    "hq0:thr-same-local": "HQ0 Local Same-ID Thread",
+    "hq1:thr-same-local": "HQ1 Foreign Same-ID Thread",
+    "hq0:thr-chatkey-only": "HQ0 ChatKey Only Thread",
+  };
+  const threadProjectMeta = new Map([
+    ["hq0:thr-same-local", { projectKey: "ThomasMcFarlane/local-app", projectName: "Local App" }],
+    ["hq1:thr-same-local", { projectKey: "ThomasMcFarlane/foreign-app", projectName: "Foreign App" }],
+    ["hq0:thr-chatkey-only", { projectKey: "ThomasMcFarlane/local-app", projectName: "Local App" }],
+  ]);
+
+  // 1. Bare subject.thread_id with hq0 lineage / question.thread_id and conflicting hq1 thread_link
+  const localSameIdQuestion = {
+    id: "q-r12-same-local",
+    title: "Approve local bare thread",
+    asked_by: "agent-resource-broker",
+    thread_id: "hq0:parent-r12",
+    approval: {
+      action: "resource.raise",
+      title: "Approve local bare thread",
+      subject: {
+        thread_id: "thr-same-local",
+        thread_link: "t3-thread://v2/hq1/thr-same-local",
+      },
+    },
+  };
+  const ctx = {
+    chatKey: "hq0:active-r12",
+    threadId: "active-r12",
+    environmentId: "hq0",
+    scope: "inbox",
+    threadTitles,
+    threadProjectMeta,
+  };
+  const meta1 = resolveApprovalMetadata(localSameIdQuestion, ctx);
+  assert.equal(meta1.thread?.label, "HQ0 Local Same-ID Thread");
+  assert.equal(meta1.thread?.href, null, "conflicting hq1 thread_link must be dropped");
+  assert.equal(meta1.thread?.target?.environmentId, "hq0");
+  assert.equal(meta1.thread?.target?.threadId, "thr-same-local");
+  assert.equal(meta1.project?.projectName, "Local App");
+
+  // Also verify lineage-only hq0 scoping rejects conflicting hq1 thread_link
+  const lineageSameIdQuestion = {
+    id: "q-r12-lineage-same-local",
+    title: "Approve lineage bare thread",
+    asked_by: "agent-resource-broker",
+    lineage: ["hq0:parent-lineage-r12"],
+    approval: {
+      action: "resource.raise",
+      title: "Approve lineage bare thread",
+      subject: {
+        thread_id: "thr-same-local",
+        thread_link: "t3-thread://v2/hq1/thr-same-local",
+      },
+    },
+  };
+  const metaLineage = resolveApprovalMetadata(lineageSameIdQuestion, ctx);
+  assert.equal(metaLineage.thread?.label, "HQ0 Local Same-ID Thread");
+  assert.equal(metaLineage.thread?.href, null);
+  assert.equal(metaLineage.thread?.target?.environmentId, "hq0");
+
+  // Render in NativeBottomPill and verify both header and Thread row click navigate to hq0, never hq1
+  const opened1 = [];
+  const host1 = makeStatefulReact();
+  const render1 = () => {
+    host1.reset();
+    const t = NativeBottomPill({
+      React: host1.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        async listIssues() { return []; },
+        async listQuestions() { return [localSameIdQuestion]; },
+        async answerQuestion() { return { ok: true }; },
+        async dismissQuestion() { return { ok: true }; },
+      },
+      openThread: (target) => opened1.push(target),
+      context: ctx,
+      initialIssues: [],
+      initialQuestions: [localSameIdQuestion],
+      disableLiveUpdates: true,
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    host1.flush();
+    return t;
+  };
+  const listTree1 = render1();
+  const row1 = findOne(listTree1, (n) => n.props?.["data-t3-pill-approval-row"] === "momento:q-r12-same-local");
+  assert.ok(row1);
+  assert.match(collectText(row1), /HQ0 Local Same-ID Thread/);
+  assert.doesNotMatch(collectText(row1), /HQ1 Foreign Same-ID Thread/);
+  const detailTree1 = openApprovalRow(listTree1, render1, "momento:q-r12-same-local");
+  const card1 = findOne(detailTree1, (n) => n.props?.["data-t3-momento-approval-id"] === "q-r12-same-local");
+  assert.ok(card1);
+  assert.doesNotMatch(collectText(card1), /HQ1 Foreign Same-ID Thread|Foreign App/);
+  const navBtns1 = findNodes(card1, (n) => n.props?.["data-t3-approval-thread-link"] === "true" || n.props?.["data-t3-pill-thread-jump"] === "true");
+  assert.ok(navBtns1.length >= 1);
+  for (const btn of navBtns1) {
+    btn.props.onClick?.({ preventDefault() {}, stopPropagation() {} });
+  }
+  assert.ok(opened1.length >= 1);
+  for (const target of opened1) {
+    assert.equal(target.environmentId, "hq0", "must never navigate to hq1");
+    assert.equal(target.threadId, "thr-same-local");
+  }
+  host1.cleanup();
+
+  // 2. subject.chat_key-only approval populates Thread row and navigation
+  const chatKeyOnlyQuestion = {
+    id: "q-r12-chatkey-only",
+    title: "Approve chat_key only",
+    asked_by: "agent-resource-broker",
+    approval: {
+      action: "resource.raise",
+      title: "Approve chat_key only",
+      subject: {
+        chat_key: "hq0:thr-chatkey-only",
+      },
+    },
+  };
+  const meta2 = resolveApprovalMetadata(chatKeyOnlyQuestion, ctx);
+  assert.equal(meta2.thread?.label, "HQ0 ChatKey Only Thread");
+  assert.equal(meta2.thread?.target?.environmentId, "hq0");
+  assert.equal(meta2.thread?.target?.threadId, "thr-chatkey-only");
+  assert.equal(meta2.project?.projectName, "Local App");
+});
