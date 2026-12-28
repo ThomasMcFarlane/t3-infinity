@@ -20900,3 +20900,12 @@ test("mo-okc1oe: an opaque status failure cannot arm a global deadline while the
   await advance(0);
   await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
 });
+
+test("grouped attention retains individual IDs even without expiry or distinct sources", () => {
+  const base = { thread_key: "one:a", status: "open" };
+  const [entry] = buildQuestionAttentionItems([
+    { ...base, id: "first", title: "First" },
+    { ...base, id: "second", title: "Second" },
+  ]);
+  assert.deepEqual(entry.members.map(m => m.itemId), ["first", "second"]);
+});

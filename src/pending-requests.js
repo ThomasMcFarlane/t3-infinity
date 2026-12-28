@@ -1,4 +1,5 @@
 import {
+  attentionExpiry,
   getWidgetAttentionStore,
   isAttentionEntryExpired,
   setHostThreadIdResolver,
@@ -31,7 +32,7 @@ const empty = Object.freeze([]);
 let selectedRequest = null;
 let latestRequests = empty;
 
-const millis = date => date?.epochMilliseconds ?? Date.parse(date);
+const millis = date => typeof date === "number" ? date : date?.epochMilliseconds ?? Date.parse(date);
 const keyFor = ({ environmentId, threadId }) => `${environmentId}:${threadId}`;
 const sortRequests = (a, b) => b.createdAt - a.createdAt || a.key.localeCompare(b.key);
 
@@ -437,21 +438,27 @@ function waitingCardKind(item, liveRunIds, lastUserAction) {
   return null;
 }
 
-function readThreadRequests(thread, projection) {
+function readThreadRequests(thread, projection, expired, closedId) {
   const sources = new Map();
   const add = (id, kind, createdAt) => {
     if (kind) sources.set(id, { id, kind, createdAt: millis(createdAt) || 0 });
   };
-  if (!projection) {
-    // Keep the shell's leading request visible while the detail subscription starts.
-    const summary = thread.source?.pendingRuntimeRequest;
-    if (summary?.id && (!summary.status || summary.status === "pending") && !isAttentionEntryExpired(summary)) {
-      add(summary.id, runtimeKind(summary), summary.createdAt);
-    }
-    return sources;
+  const summary = thread.source?.pendingRuntimeRequest;
+  // An omission is meaningful only once detail has caught up. A matching
+  // explicit response takes precedence even if the snapshots have no dates.
+  const detailTime = millis(projection?.updatedAt ?? projection?.thread?.updatedAt);
+  const requestTime = millis(summary?.createdAt ?? summary?.updatedAt ?? thread.updatedAt);
+  if (summary?.id && summary.id !== closedId && (!summary.status || summary.status === "pending")
+    && (!projection || (requestTime > detailTime && !projection.runtimeRequests.some(r => r.id === summary.id)))
+    && !expired(summary)) {
+    add(summary.id, runtimeKind(summary), summary.createdAt);
   }
+  if (!projection) return sources;
   for (const request of projection.runtimeRequests) {
-    if (request.id && request.status === "pending" && !isAttentionEntryExpired(request)) add(request.id, runtimeKind(request), request.createdAt);
+    if (request.id && request.status === "pending" && !expired(request)
+      && (request.id !== summary?.id || !expired(summary))) {
+      add(request.id, runtimeKind(request), request.createdAt);
+    }
   }
   const lastUserMessage = projection.messages.reduce((latest, message) =>
     message.role === "user" && message.createdBy === "user" && message.scheduledTaskId === undefined
@@ -461,9 +468,9 @@ function readThreadRequests(thread, projection) {
   const liveRunIds = new Set(projection.runs.filter(run => activeRunStatuses.has(run.status)).map(run => run.id));
   for (const item of projection.turnItems) {
     // Forks can show inherited cards. The owning thread holds the response action.
-    if (item.threadId !== thread.id || isAttentionEntryExpired(item)) continue;
-    add(item.id, waitingCardKind(item, liveRunIds, Math.max(lastUserMessage, lastCompletedRun)),
-      item.startedAt ?? item.updatedAt);
+    if (item.threadId !== thread.id) continue;
+    const kind = waitingCardKind(item, liveRunIds, Math.max(lastUserMessage, lastCompletedRun));
+    if (kind && !expired(item)) add(item.id, kind, item.startedAt ?? item.updatedAt);
   }
   return sources;
 }
@@ -494,8 +501,29 @@ export function createTrialPendingAtom(
   const openCards = new Map();
   const openCardsAtom = makeAtom(empty);
   const widgetAttentionAtom = makeAtom(attentionStore?.getSnapshot?.() ?? empty);
+  // One deadline for all native requests. A quiet detail stream produces
+  // no event at expiry, so wake the derived atom even when the shell is idle.
+  const expiryAtom = makeAtom(0);
+  let expiryTimer = null;
+  let expiryDeadline = Infinity;
+  let expiryRevision = 0;
+  const scheduleExpiry = deadline => {
+    if (deadline === expiryDeadline) return;
+    clearTimeout(expiryTimer);
+    expiryDeadline = deadline;
+    if (!Number.isFinite(deadline)) return;
+    // Browsers store timer delays as signed 32-bit milliseconds.
+    const delay = Math.max(0, Math.min(2_147_483_647, deadline - Date.now()));
+    expiryTimer = setTimeout(() => {
+      expiryDeadline = Infinity;
+      expiryTimer = null;
+      registry.set(expiryAtom, ++expiryRevision);
+    }, delay);
+    expiryTimer?.unref?.();
+  };
   let unsubscribeAttention = null;
   const dispose = () => {
+    scheduleExpiry(Infinity);
     if (!unsubscribeAttention) return;
     const unsub = unsubscribeAttention;
     unsubscribeAttention = null;
@@ -607,6 +635,16 @@ export function createTrialPendingAtom(
   const closedSummaries = new Map();
   let previous = [];
   const pendingAtom = makeAtom(get => {
+    get(expiryAtom);
+    const nowMs = Date.now();
+    let nextExpiry = Infinity;
+    const expired = entry => {
+      const deadline = attentionExpiry(entry);
+      if (deadline === null) return false;
+      if (deadline <= nowMs) return true;
+      nextExpiry = Math.min(nextExpiry, deadline);
+      return false;
+    };
     const connected = new Set(get(connectedIdsAtom));
     const known = new Set(get(knownIdsAtom));
     const visibleCards = get(openCardsAtom).filter(card => connected.has(card.ref.environmentId));
@@ -675,28 +713,30 @@ export function createTrialPendingAtom(
           title: thread.title,
           source: thread.source,
           settledOverride: thread.settledOverride,
+          updatedAt: thread.updatedAt ?? thread.source?.updatedAt,
         });
       }
     }
     if (metadataChanged) notifyThreadMetadataChanged();
     for (const [key, { id, environmentId }] of closedSummaries) {
-      // A disconnected node can briefly disappear from the shell snapshot.
-      if (!connected.has(environmentId) && known.has(environmentId)) continue;
-      if (shellByKey.get(key)?.source?.pendingRuntimeRequest?.id !== id) closedSummaries.delete(key);
+      // Connectivity and list membership arrive independently. Only a
+      // returned shell can acknowledge that its advertised request changed.
+      const shell = shellByKey.get(key);
+      if (connected.has(environmentId) && shell?.source && "pendingRuntimeRequest" in shell.source
+        && shell.source.pendingRuntimeRequest?.id !== id) closedSummaries.delete(key);
     }
     const cardsByThread = Map.groupBy(visibleCards, card => card.threadKey);
     const globalApprovalEntries = [];
     for (const [key, thread] of watched) {
+      if (isShellSettled(thread)) continue;
       const projection = get(detailAtom(thread.ref))?.projection;
       const summaryId = thread.source?.pendingRuntimeRequest?.id;
-      const threadReqs = readThreadRequests(thread, projection);
+      const threadReqs = readThreadRequests(thread, projection, expired, closedSummaries.get(key)?.id);
       if (!projection) {
         // Flags start a detail subscription. Only a concrete request or a
         // mounted actionable card can make the thread pending.
-        const settled = isShellSettled(thread);
-        if (settled || closedSummaries.has(key)) threadReqs.clear();
-        if (!settled) {
-          for (const card of cardsByThread.get(key) ?? empty) requests.set(card.key, card);
+        for (const card of cardsByThread.get(key) ?? empty) {
+          if (!expired(card)) requests.set(card.key, card);
         }
       } else {
         const extracted = extractProjectionApprovals(projection);
@@ -711,7 +751,7 @@ export function createTrialPendingAtom(
           isResponding: false,
         };
         for (const approval of extracted.approvals) {
-          if (isAttentionEntryExpired(approval)) {
+          if (!threadReqs.has(approval.requestId) || expired(approval)) {
             threadReqs.delete(approval.requestId);
             continue;
           }
@@ -720,7 +760,7 @@ export function createTrialPendingAtom(
         }
         for (const userInput of extracted.userInputs) {
           const bridged = serialiseApprovalUserInput(userInput, baseMeta);
-          if (isAttentionEntryExpired(userInput)) {
+          if (!threadReqs.has(userInput.requestId) || expired(userInput)) {
             threadReqs.delete(userInput.requestId);
             continue;
           }
@@ -742,6 +782,7 @@ export function createTrialPendingAtom(
         requests.set(scoped.key, scoped);
       }
     }
+    scheduleExpiry(nextExpiry);
     scheduleGlobalApprovalsPublish(globalApprovalEntries);
     const metadataMap = getThreadMetadataMap();
     const projectById = buildProjectMap(projectsAtom ? get(projectsAtom) : null);
@@ -945,7 +986,6 @@ export function createTrialPendingAtom(
       list.push(target);
     };
 
-    const nowMs = Date.now();
     for (const entry of attentionEntries) {
       if (!entry || (entry.state !== "needs_input" && entry.state !== "needs_approval" && entry.state !== "both")) continue;
       if (isAttentionEntryExpired(entry, nowMs)) continue;
@@ -1171,7 +1211,7 @@ export function createTrialPendingAtom(
 export function watchTrialOpenCards(React, environmentId, threadId, projection) {
   const metadata = JSON.stringify((projection?.turnItems ?? []).flatMap(item => {
     const kind = item.threadId === threadId && !isAttentionEntryExpired(item) ? optionalCardKind(item) : null;
-    return kind ? [{ kind, id: item.id, createdAt: millis(item.startedAt ?? item.updatedAt) || 0 }] : [];
+    return kind ? [{ kind, id: item.id, expiresAt: attentionExpiry(item), createdAt: millis(item.startedAt ?? item.updatedAt) || 0 }] : [];
   }));
   const title = projection?.thread?.title;
   const threadMeta = extractThreadMetadata(projection?.thread, projection);

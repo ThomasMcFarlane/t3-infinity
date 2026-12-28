@@ -6098,8 +6098,6 @@ export function buildQuestionAttentionItems(questions, nowMs = Date.now()) {
     }
   }
   return [...groups.values()].map(({ hasInput, hasApproval, expiresAt, members, itemSourceThreadKeys, ...rest }) => {
-    const distinctSourceKeys = new Set(members.map((m) => m.sourceThreadKey ?? null));
-    const hasGroupedExpiries = members.length > 1 && (members.some((m) => m.expiresAt !== null) || distinctSourceKeys.size > 1);
     const hasItemSourceKeys = itemSourceThreadKeys && Object.keys(itemSourceThreadKeys).length > 0;
     const derivedSourceThreadKey = deriveGroupSourceThreadKey(
       hasItemSourceKeys ? itemSourceThreadKeys : null,
@@ -6110,7 +6108,7 @@ export function buildQuestionAttentionItems(questions, nowMs = Date.now()) {
       sourceThreadKey: derivedSourceThreadKey,
       ...(hasItemSourceKeys ? { itemSourceThreadKeys } : {}),
       ...(expiresAt !== null ? { expiresAt } : {}),
-      ...(hasGroupedExpiries ? { members } : {}),
+      ...(members.length > 1 ? { members } : {}),
     };
   });
 }
@@ -6167,8 +6165,6 @@ function buildQuestionAttentionItemForTarget(questions, baseTarget, nowMs = Date
   }
   if (count === 0) return null;
   const state = hasInput && hasApproval ? "both" : hasApproval ? "needs_approval" : "needs_input";
-  const distinctSourceKeys = new Set(members.map((m) => m.sourceThreadKey ?? null));
-  const hasGroupedExpiries = members.length > 1 && (members.some((m) => m.expiresAt !== null) || distinctSourceKeys.size > 1);
   const hasItemSourceKeys = Object.keys(itemSourceThreadKeys).length > 0;
   const derivedSourceThreadKey = deriveGroupSourceThreadKey(
     hasItemSourceKeys ? itemSourceThreadKeys : null,
@@ -6181,7 +6177,7 @@ function buildQuestionAttentionItemForTarget(questions, baseTarget, nowMs = Date
     state,
     count,
     ...(expiresAt !== null ? { expiresAt } : {}),
-    ...(hasGroupedExpiries ? { members } : {}),
+    ...(members.length > 1 ? { members } : {}),
     ...(label ? { label } : {}),
     ...primaryMeta,
   };
@@ -8651,8 +8647,6 @@ export function NativeBottomPill({
                   const primaryApprovalId = primaryKind === "approval" ? (primary?.approvalId ?? null) : null;
                   const primaryQuestionId = primary?.questionId ?? null;
                   const primaryItemId = primary?.itemId ?? primaryApprovalId ?? primaryQuestionId ?? null;
-                  const distinctKeptKeys = new Set(kept.map((m) => getMemberSourceKey(m) ?? null));
-                  const keepMembers = kept.length > 1 && (kept.some((m) => m.expiresAt !== null && m.expiresAt !== undefined) || distinctKeptKeys.size > 1);
                   reconcilePatches.push({
                     ...baseTarget,
                     sourceThreadKey: deriveGroupSourceThreadKey(hasKeptMap ? keptMap : null, getMemberSourceKey(primary)),
@@ -8660,7 +8654,7 @@ export function NativeBottomPill({
                     state: keptState,
                     count: keptCount,
                     ...(keptExpiresAt !== null ? { expiresAt: keptExpiresAt } : {}),
-                    ...(keepMembers ? { members: kept } : {}),
+                    ...(kept.length > 1 ? { members: kept } : {}),
                     ...(primary?.label ? { label: primary.label } : {}),
                     ...(primaryQuestionId ? { questionId: primaryQuestionId } : {}),
                     ...(primaryApprovalId ? { approvalId: primaryApprovalId } : {}),

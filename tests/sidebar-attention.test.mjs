@@ -16,7 +16,8 @@ const projection = (runtimeRequests = [], turnItems = []) => ({
 function fixture(t, initial = [row]) {
   const atom = value => ({ value });
   const get = token => typeof token.value === "function" ? token.value(get) : token.value;
-  const registry = { get, set(token, value) { token.value = value; } };
+  const writes = [];
+  const registry = { get, set(token, value) { token.value = value; writes.push(token); } };
   const shells = atom(initial);
   const connected = atom(["one", "two"]);
   const detail = atom(null);
@@ -25,7 +26,7 @@ function fixture(t, initial = [row]) {
     atom(["one", "two"]), store, null, null);
   t.after(() => pending.dispose());
   return {
-    shells, connected, detail, read: () => get(pending),
+    shells, connected, detail, store, pending, writes, read: () => get(pending),
     send(items, mode = "replace") {
       store.applyMessage("feed", { protocol: WIDGET_PROTOCOL, type: "t3:widget_attention", items, mode });
     },
@@ -120,4 +121,126 @@ test("hover preserves ordering without pinning a removed row or resolved request
   assert.equal(gone.pendingKeys.size, 0);
   assert.equal(gone.active.length, 0);
   assert.equal(gone.renderedThreadKeys.has("one:a"), false);
+});
+
+const summaryRow = (id, extra = {}) => ({
+  ...row, source: { pendingRuntimeRequest: { id, kind: "user_input", ...extra } },
+});
+
+test("connection and partial list updates do not acknowledge closed request IDs", t => {
+  for (const offline of [true, false]) {
+    const f = fixture(t, [summaryRow("old")]);
+    f.detail.value = projection([{ id: "old", kind: "user_input", status: "answered" }]);
+    assert.deepEqual(f.read(), []);
+    f.detail.value = null;
+    if (offline) f.connected.value = [];
+    f.shells.value = [];
+    assert.deepEqual(f.read(), []);
+    f.connected.value = ["one"];
+    assert.deepEqual(f.read(), []);
+    f.shells.value = [summaryRow("old")];
+    assert.deepEqual(f.read(), []);
+    f.shells.value = [summaryRow("next")];
+    assert.equal(f.read()[0].id, "next");
+  }
+});
+
+test("older detail cannot close a later request or hide it when the stream stops", t => {
+  const f = fixture(t, [summaryRow("next", { createdAt: "2026-02-01T12:00:02Z" })]);
+  const old = { id: "other", kind: "approval", status: "pending" };
+  f.detail.value = projection([old]);
+  f.detail.value.projection.updatedAt = "2026-02-01T12:00:01Z";
+  assert.deepEqual(f.read().map(r => r.id), ["next", "other"]);
+  f.detail.value = null;
+  assert.deepEqual(f.read().map(r => r.id), ["next"]);
+  f.detail.value = projection();
+  f.detail.value.projection.thread = { updatedAt: "2026-02-01T12:00:03Z" };
+  assert.deepEqual(f.read(), []);
+  f.detail.value = null;
+  assert.deepEqual(f.read(), []);
+});
+
+test("settlement suppresses stale loaded detail including request cards", t => {
+  const f = fixture(t, [summaryRow("a")]);
+  f.detail.value = projection([{ id: "a", kind: "user_input", status: "pending" }],
+    [{ threadId: "a", id: "card", type: "feedback_request", feedbackStatus: "pending" }]);
+  assert.equal(f.read().length, 2);
+  f.shells.value = [{ ...f.shells.value[0], settledOverride: "settled" }];
+  assert.deepEqual(f.read(), []);
+});
+
+test("the next expiry invalidates pending without another shell or detail update", t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  const f = fixture(t, [summaryRow("a")]);
+  f.detail.value = projection([
+    { id: "a", kind: "user_input", status: "pending", expiresAt: 1100 },
+    { id: "b", kind: "approval", status: "pending" },
+  ], [{ type: "approval_request", requestId: "b", expires_at: 1200 }]);
+  assert.equal(f.read().length, 2);
+  t.mock.timers.tick(100);
+  assert.equal(f.writes.length, 1);
+  assert.deepEqual(f.read().map(r => r.id), ["b"]);
+  t.mock.timers.tick(100);
+  assert.equal(f.writes.length, 2);
+  assert.deepEqual(f.read(), []);
+  f.detail.value = null;
+  assert.deepEqual(f.read(), []);
+  f.shells.value = [summaryRow("later", { expiresAt: 1300 })];
+  assert.equal(f.read().length, 1);
+  f.pending.dispose();
+  t.mock.timers.tick(100);
+  assert.equal(f.writes.length, 2);
+});
+
+test("answering one widget question preserves its sibling approval and newer question", t => {
+  const f = fixture(t);
+  const a = { chatKey: "one:a", state: "needs_input", questionId: "old" };
+  const b = { chatKey: "one:a", state: "needs_approval", approvalId: "approve" };
+  const answer = { ...a, status: "answered" };
+  for (const items of [[a, b], [b, a]]) {
+    f.send([]);
+    f.send(items);
+    assert.equal(f.read().length, 2);
+    f.send([answer], "patch");
+    assert.deepEqual(f.read().map(r => r.approvalId), ["approve"]);
+    assert.equal(f.store.getSnapshot()[0].count, 1);
+  }
+  f.send([{ ...a, questionId: "new" }]);
+  f.send([answer], "patch");
+  assert.deepEqual(f.read().map(r => r.questionId), ["new"]);
+  f.send([a], "patch");
+  assert.deepEqual(f.read().map(r => r.questionId), ["new"]);
+});
+
+test("a terminal widget event before its pending replay is scoped to its source and target", t => {
+  const f = fixture(t);
+  const a = { chatKey: "one:a", state: "needs_input", questionId: "q" };
+  f.send([{ ...a, status: "answered" }], "patch");
+  f.send([a], "patch");
+  assert.deepEqual(f.read(), []);
+  f.send([{ ...a, chatKey: "one:b" }], "patch");
+  assert.equal(f.store.getSnapshot()[0].chatKey, "one:b");
+  f.store.applyMessage("second", { protocol: WIDGET_PROTOCOL, type: "t3:widget_attention", ...a });
+  assert.equal(f.read()[0].questionId, "q");
+});
+
+test("an expiry on the summary also applies to undated live detail", t => {
+  const f = fixture(t, [summaryRow("a", { expiresAt: "2000-01-01T00:00:00Z" })]);
+  f.detail.value = projection([{ id: "a", kind: "user_input", status: "pending" }]);
+  assert.deepEqual(f.read(), []);
+});
+
+test("individual patches retain all live members and stale snapshots cannot restore answers", t => {
+  const f = fixture(t);
+  const a = { chatKey: "one:a", state: "needs_input", questionId: "old" };
+  const b = { chatKey: "one:a", state: "needs_approval", approvalId: "approve" };
+  const c = { ...a, questionId: "new" };
+  for (const item of [a, b, c]) f.send([item], "patch");
+  assert.equal(f.store.getSnapshot()[0].count, 3);
+  f.send([{ ...a, status: "answered" }], "patch");
+  assert.equal(f.store.getSnapshot()[0].count, 2);
+  f.send([a, b, c]);
+  assert.equal(f.store.getSnapshot()[0].count, 2);
+  f.send([{ ...b, status: "resolved" }], "patch");
+  assert.deepEqual(f.read().map(r => r.questionId), ["new"]);
 });
