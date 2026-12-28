@@ -3,12 +3,13 @@ import { EventEmitter, once } from "node:events";
 import { Writable } from "node:stream";
 import test from "node:test";
 import { heartbeatMs } from "../src/protocol.mjs";
+import { WatchHub } from "../src/watch-hub.mjs";
 import { subscribeWatch } from "../src/watch-stream.mjs";
 
 function blockedWatch(t, alreadyBlocked = false) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const request = new EventEmitter();
-  const watches = new Set();
+  const watches = new WatchHub();
   // Hold the write callback to simulate a socket that cannot flush a frame.
   let flush;
   const response = new Writable({
@@ -64,3 +65,99 @@ test("mo-wf36ih: a disconnect cancels the pending drain deadline", (t) => {
   assert.equal(response.destroyed, false);
   response.destroy();
 });
+
+const connected = ": connected\n\n";
+const ping = ": ping\n\n";
+
+function openWatch(t, write) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const logs = [];
+  t.mock.method(console, "log", (line) => logs.push(JSON.parse(line)));
+  const watches = new WatchHub();
+  const socket = Object.assign(new EventEmitter(), { setTimeout() {}, setKeepAlive: t.mock.fn() });
+  const request = Object.assign(new EventEmitter(), { setTimeout() {} });
+  const response = Object.assign(new EventEmitter(), {
+    socket, write: t.mock.fn(write), setTimeout() {}, end: t.mock.fn(), destroy: t.mock.fn(),
+  });
+  subscribeWatch(watches, request, response, 100);
+  assert.deepEqual(socket.setKeepAlive.mock.calls[0].arguments, [true, heartbeatMs]);
+  const [watch] = watches;
+
+  function checkDisconnect(reason, errorCode) {
+    response.emit("close");
+    watch?.close();
+    t.mock.timers.tick(200);
+    assert.equal(watches.size, 0);
+    for (const emitter of [request, response, socket]) assert.deepEqual(emitter.eventNames(), []);
+    assert.ok(Number.isInteger(logs[0].durationMs) && logs[0].durationMs >= 0);
+    assert.deepEqual(logs, [{
+      event: "sse_watch_disconnect", reason, durationMs: logs[0].durationMs, activeWatches: 0,
+      ...(errorCode ? { errorCode } : {}),
+    }]);
+    const [type, ...samples] = watches.disconnectMetrics();
+    assert.equal(type, "# TYPE t3_sidebar_watch_disconnects_total counter");
+    assert.equal(samples.length, 7);
+    assert.deepEqual(samples.filter((line) => !line.endsWith(" 0")), [
+      `t3_sidebar_watch_disconnects_total{reason="${reason}"} 1`,
+    ]);
+  }
+  return { watch, response, socket, logs, checkDisconnect };
+}
+
+for (const frame of [connected, ping]) {
+  test(`transient pressure on ${frame.trim()} skips pings until drain`, (t) => {
+    let blocked = true;
+    const { watch, response, logs } = openWatch(t, (data) => data !== frame || !blocked);
+    if (frame === ping) watch.send(ping);
+    const expected = frame === ping ? [connected, ping] : [connected];
+    watch.send(ping);
+    assert.equal(response.listenerCount("drain"), 1);
+    blocked = false;
+    response.emit("drain");
+    t.mock.timers.tick(200);
+    watch.send(ping);
+    assert.deepEqual(response.write.mock.calls.map(({ arguments: [data] }) => data), [...expected, ping]);
+    assert.equal(response.listenerCount("drain"), 0);
+    assert.equal(response.destroy.mock.callCount(), 0);
+    assert.deepEqual(logs, []);
+    watch.close();
+    assert.equal(response.end.mock.callCount(), 1);
+  });
+
+  test(`synchronous write failure on ${frame.trim()} records only the code`, (t) => {
+    const { watch, response, checkDisconnect } = openWatch(t, (data) => {
+      if (data === frame) throw Object.assign(new Error("private details"), { code: "EPIPE" });
+      return true;
+    });
+    if (frame === ping) watch.send(ping);
+    checkDisconnect("write_error", "EPIPE");
+    assert.equal(response.destroy.mock.callCount(), 1);
+  });
+}
+
+test("skipped pings do not extend the drain deadline", (t) => {
+  const { watch, response, checkDisconnect } = openWatch(t, (data) => data !== ping);
+  watch.send(ping);
+  t.mock.timers.tick(99);
+  watch.send(ping);
+  assert.equal(response.destroy.mock.callCount(), 0);
+  t.mock.timers.tick(1);
+  assert.equal(response.destroy.mock.callCount(), 1);
+  checkDisconnect("backpressure_timeout");
+});
+
+for (const [reason, target, event] of [
+  ["client_close", "response", "close"],
+  ["socket_timeout", "socket", "timeout"],
+  ["socket_error", "socket", "error"],
+  ["response_error", "response", "error"],
+  ["server_shutdown", "watch", "close"],
+]) {
+  test(`${reason} during drain removes all listeners and records one reason`, (t) => {
+    const state = openWatch(t, () => false);
+    if (target === "watch") state.watch.close();
+    else state[target].emit(event, Object.assign(new Error("private details"), { code: "ECONNRESET" }));
+    state.checkDisconnect(reason, event === "error" ? "ECONNRESET" : undefined);
+    assert.equal(state.response.destroy.mock.callCount(), reason === "client_close" ? 0 : 1);
+  });
+}
