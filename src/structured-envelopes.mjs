@@ -55,21 +55,22 @@ function strings(value, keys) {
 export function validateCardEnvelope(value) {
   try {
     const card = copyData(value, new WeakSet());
-    const optional = ["entryKey", "project", "environmentId", "environment_id", "project_id", "projectId",
+    const optional = ["entryKey", "project", "environmentId"];
+    if (card?.kind === "question") optional.push("environment_id", "project_id", "projectId",
       "project_key", "projectKey", "project_name", "projectName", "project_icon_url", "projectIconUrl",
       "orchestrator_thread_id", "orchestratorThreadId", "orchestrator_environment_id", "orchestratorEnvironmentId",
       "orchestrator_thread_url", "orchestratorThreadUrl", "parent_thread_id", "parentThreadId",
       "parent_environment_id", "parentEnvironmentId", "parent_thread_url", "parentThreadUrl",
       "thread_id", "threadId", "thread_environment_id", "threadEnvironmentId", "thread_url", "threadUrl",
       "subthread_id", "subthreadId", "subthread_environment_id", "subthreadEnvironmentId", "subthread_url", "subthreadUrl",
-      "question_id", "questionId", "question_url", "questionUrl", "momento_url", "momentoUrl", "url"];
+      "question_id", "questionId", "question_url", "questionUrl", "momento_url", "momentoUrl", "url", "thread_key", "threadKey",
+      "chat_key", "thread_link", "threadLink", "parent_thread_link", "parent_thread_key",
+      "orchestrator_thread_link", "orchestrator_thread_key", "subthread_key");
     if (!matches(card, ["schema", "kind", "id", "title", "status", "toolName"], optional)
       || card.schema !== "t3.card.v1" || (card.kind !== "question" && card.kind !== "approval")
-      || !Object.keys(card).every(key => key === "project" || typeof card[key] === "string" && card[key].trim())) return null;
-    if (Object.hasOwn(card, "project")) {
-      if (!plain(card.project) || !Object.keys(card.project).every(key => typeof card.project[key] === "string" && card.project[key].trim())) {
-        return null;
-      }
+      || !strings(card, Object.keys(card).filter(key => key !== "project"))) return null;
+    if (Object.hasOwn(card, "project") && !strings(card, ["project"])) {
+      if (card.kind !== "question" || !plain(card.project) || !strings(card.project, Object.keys(card.project))) return null;
     }
     return card;
   } catch {

@@ -7732,6 +7732,10 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
       clickTab();
       assert.ok(findOne(tree, (n) => n.props?.[`data-t3-pill-${list}-list`]), `${label}: ${tab} opens its list`);
       assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]), null, "no detail was selected");
+      for (const kind of ["approval", "question", "task"]) {
+        assert.equal(findOne(tree, (n) => n.props?.[`data-t3-pill-${kind}-detail`]), null,
+          `${label}: ${tab} counter must never auto-select a ${kind}`);
+      }
       clickTab();
       assert.equal(tree.props["data-expanded"], "false");
     }

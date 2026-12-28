@@ -270,30 +270,30 @@ test("timeline, queue, predicate and rail use persisted data without accessing m
 
 test("mo-b872l4: answered question blocks expose project, orchestrator, subthread, and Momento links", () => {
   const jsx = { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
-  const parsed = {
-    kind: "momento-question-answered",
-    title: "Choose a rollout",
-    questionId: "moq-answered",
-    answerSummary: "eu3",
-    envelope: {
-      schema: "t3.event.v1",
-      kind: "momento.question.answered",
-      fields: {
-        project: { name: "Infinity" },
-        environmentId: "hq0",
-        orchestrator_thread_id: "orch-2",
-        thread_id: "child-2",
-        question_url: "https://momento.example/questions/moq-answered",
-      },
-    },
-    rows: [],
-  };
-  const tree = SystemEventRow({ React: { useState: (value) => [value, () => {}] }, jsx, parsed });
-  const output = JSON.stringify(tree);
-  assert.match(output, /Infinity/);
-  assert.match(output, /orch-2/);
-  assert.match(output, /child-2/);
-  assert.match(output, /momento\.example/);
+  const parsed = parseSystemEventMessage("", { envelope: {
+    ...event,
+    fields: { ...event.fields, project: { name: "Infinity" }, orchestrator_thread_id: "orch-2" },
+  } });
+  const tree = SystemEventRow({ React: { useState: value => [value, () => {}] }, jsx, parsed });
+  const [toggle, metadata] = tree.props.children[0].props.children;
+  assert.equal(toggle.type, "button");
+  const [project, parent, child, question] = metadata.props.children;
+  assert.equal(project.props.title, "Infinity");
+  assert.equal(parent.props.href, "t3-thread://v2/hq0/orch-2");
+  assert.equal(child.props.href, "t3-thread://v2/hq0/thread-123");
+  assert.equal(question.props.href, "https://momento.dynacom.dev/questions/moq-abc123");
+  assert.equal(question.props.rel, "noopener noreferrer");
+  assert.equal(question.props.target, "_blank");
+  for (const anchor of [parent, child, question]) assert.equal(anchor.props.children[0].type, "svg");
+});
+
+test("mo-b872l4: preserve project strings, reject malformed or unsafe structured metadata", () => {
+  assert.equal(validateCardEnvelope({ ...card, project: "Org/Repo" }).project, "Org/Repo");
+  assert.equal(validateCardEnvelope({ ...card, project: { title: 42 } }), null);
+  for (const url of ["javascript:alert(1)", "data:text/html,x"]) {
+    assert.equal(validateCardEnvelope({ ...card, url }), null);
+    assert.equal(validateEventEnvelope({ ...event, fields: { ...event.fields, url } }), null);
+  }
 });
 
 test("R1: row metadata wins over conflicting message data before upstream attribution", () => {

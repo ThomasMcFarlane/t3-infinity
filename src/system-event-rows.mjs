@@ -3,6 +3,7 @@
 import { readEventEnvelope, readPartialAnswer } from "./structured-envelopes.mjs";
 import { parseLegacyEvent, parsePartialAnswer } from "./legacy/system-event-rows.mjs";
 import { answeredEvent, promptLabel, summariseAnswers } from "./event-answers.mjs";
+import { getInboxCatalogue, subscribeInboxCatalogue } from "./t3-transcript-rail.mjs";
 import { normaliseQuestionBlockMetadata, questionBlockLinksJsx } from "./question-block-links.mjs";
 
 export { getMessageOriginMeta } from "./legacy/system-event-rows.mjs";
@@ -23,7 +24,7 @@ function parseDelivery(options, legacyText) {
   if (envelope === undefined) return parseLegacyEvent(legacyText(), options);
   if (envelope) return eventFromEnvelope(envelope);
   const partial = readPartialAnswer(options);
-  return partial ? parsePartialAnswer(legacyText(), options, partial) : null;
+  return partial ? { ...parsePartialAnswer(legacyText(), options, partial), questionMetadata: partial } : null;
 }
 
 export function parseSystemEventMessage(text, options = {}) {
@@ -102,8 +103,9 @@ export function SystemEventRow({
     ? parsed.questionId
     : "";
   const answerSummary = isQuestionAnswered ? parsed.answerSummary : "";
+  const catalogue = React.useSyncExternalStore?.(subscribeInboxCatalogue, getInboxCatalogue, getInboxCatalogue);
   const questionLinks = isQuestionAnswered
-    ? questionBlockLinksJsx(jsx, normaliseQuestionBlockMetadata(parsed))
+    ? questionBlockLinksJsx(jsx, normaliseQuestionBlockMetadata(parsed.envelope ?? parsed.questionMetadata, catalogue))
     : null;
 
   const iconNode = isQuestionAnswered ? jsxFn("span", {

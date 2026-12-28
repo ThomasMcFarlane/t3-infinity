@@ -1,277 +1,139 @@
-import { parseT3ThreadHref, getHostOpenThreadHandler } from "./t3-composer-bridge.mjs";
-import { resolveProjectIconUrl } from "./t3-transcript-rail.mjs";
-import { isSafeIconUrl } from "./transcript-rail-core.mjs";
+import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
+import { parseThreadTarget, getHostOpenThreadHandler } from "./t3-composer-bridge.mjs";
+import { getInboxCatalogue, resolveProjectIconUrl } from "./t3-transcript-rail.mjs";
+import { renderMomentoIcon, renderT3Icon } from "./question-link-icons.mjs";
+import { normaliseKeyPart as clean } from "./transcript-card-common.mjs";
 
-const SAFE_WEB_SCHEMES = new Set(["http:", "https:"]);
-
-function clean(value) {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function own(source, key) {
-  return source && typeof source === "object" ? source[key] : undefined;
-}
-
-function firstString(...values) {
-  for (const value of values) {
-    const result = clean(value);
-    if (result) return result;
-  }
-  return null;
-}
-
-function safeWebUrl(value) {
-  const candidate = clean(value);
-  if (!candidate) return null;
-  try {
-    const url = new URL(candidate);
-    return SAFE_WEB_SCHEMES.has(url.protocol) && url.hostname ? candidate : null;
-  } catch {
-    return null;
-  }
-}
-
-function safeThreadHref(value) {
-  const candidate = clean(value);
-  if (!candidate) return null;
-  return parseT3ThreadHref(candidate).ok ? candidate : null;
-}
-
-function threadHref(id, environmentId) {
-  const threadId = clean(id);
-  const environment = clean(environmentId);
-  if (!threadId || !environment || /[/\\\u0000-\u001f\u007f]/.test(threadId)
-    || /[/\\\u0000-\u001f\u007f:]/.test(environment)) return null;
-  return `t3-thread://v2/${encodeURIComponent(environment)}/${encodeURIComponent(threadId)}`;
-}
-
-function projectFromMetadata(source) {
-  const value = own(source, "project");
-  if (value && typeof value === "object" && !Array.isArray(value)) return value;
-  return null;
-}
-
-export function normaliseQuestionBlockMetadata(source, {
-  projectLookup = null,
-  faviconCache = null,
-  resolvedFavicons = null,
-} = {}) {
-  const rawEnvelope = source?.envelope && typeof source.envelope === "object" ? source.envelope : source;
-  if (!rawEnvelope || typeof rawEnvelope !== "object") return null;
-  const envelope = {
-    ...rawEnvelope,
-    ...(rawEnvelope.fields && typeof rawEnvelope.fields === "object" ? rawEnvelope.fields : {}),
-    ...(rawEnvelope.source && typeof rawEnvelope.source === "object" ? rawEnvelope.source : {}),
-  };
-  const project = projectFromMetadata(envelope);
-  const environmentId = firstString(
-    envelope.environmentId,
-    envelope.environment_id,
-    project?.environmentId,
-  );
-  const projectId = firstString(envelope.project_id, envelope.projectId, project?.id);
-  const projectKey = firstString(
-    envelope.project_key,
-    envelope.projectKey,
-    project?.key,
-    project?.slug,
-    project?.repositoryIdentity?.nameWithOwner,
-  );
-  const projectName = firstString(
-    project?.name,
-    project?.title,
-    project?.displayName,
-    envelope.project_name,
-    envelope.projectName,
-    projectKey,
-  );
-  const iconSource = {
-    environmentId,
-    projectId,
-    projectKey,
-    sourceId: projectId ?? projectKey,
-    label: projectName,
-    iconUrl: firstString(project?.iconUrl, project?.icon_url, envelope.project_icon_url, envelope.projectIconUrl),
-  };
-  let projectIconUrl = null;
-  try {
-    const effectiveLookup = projectLookup ?? (project ? { findAll: () => [project] } : null);
-    projectIconUrl = resolveProjectIconUrl({
-      source: iconSource,
-      projectLookup: effectiveLookup,
-      faviconCache,
-      resolvedFavicons,
-    });
-  } catch {
-    projectIconUrl = null;
-  }
-  if (!projectIconUrl && isSafeIconUrl(iconSource.iconUrl)) projectIconUrl = iconSource.iconUrl;
-
-  const orchestratorEnvironmentId = firstString(
-    envelope.orchestrator_environment_id,
-    envelope.orchestratorEnvironmentId,
-    envelope.parent_environment_id,
-    envelope.parentEnvironmentId,
-    environmentId,
-  );
-  const subthreadEnvironmentId = firstString(
-    envelope.subthread_environment_id,
-    envelope.subthreadEnvironmentId,
-    envelope.thread_environment_id,
-    envelope.threadEnvironmentId,
-    environmentId,
-  );
-  const orchestratorId = firstString(envelope.orchestrator_thread_id, envelope.orchestratorThreadId,
-    envelope.parent_thread_id, envelope.parentThreadId);
-  const subthreadId = firstString(envelope.subthread_id, envelope.subthreadId, envelope.thread_id, envelope.threadId);
-  const orchestratorHref = safeThreadHref(firstString(
-    envelope.orchestrator_thread_url,
-    envelope.orchestratorThreadUrl,
-    envelope.parent_thread_url,
-    envelope.parentThreadUrl,
-  )) ?? threadHref(orchestratorId, orchestratorEnvironmentId);
-  const subthreadHref = safeThreadHref(firstString(
-    envelope.subthread_url,
-    envelope.subthreadUrl,
-    envelope.thread_url,
-    envelope.threadUrl,
-  )) ?? threadHref(subthreadId, subthreadEnvironmentId);
-  const links = [];
-  const seenThreads = new Set();
-  const addThread = (label, href, id) => {
-    if (!href || seenThreads.has(href)) return;
-    seenThreads.add(href);
-    links.push({ kind: "thread", label, href, id: clean(id) });
-  };
-  addThread("Orchestrator", orchestratorHref, orchestratorId);
-  if (subthreadHref && subthreadHref !== orchestratorHref) addThread("Subthread", subthreadHref, subthreadId);
-  const questionUrl = safeWebUrl(firstString(
-    envelope.question_url,
-    envelope.questionUrl,
-    envelope.momento_url,
-    envelope.momentoUrl,
-    envelope.url,
-  ));
-  if (questionUrl) links.push({ kind: "momento", label: "Momento question", href: questionUrl });
-  return {
-    projectName,
-    projectIconUrl,
-    projectKey,
-    links,
-    questionUrl,
-  };
-}
-
-function createLinkIcon(doc, kind) {
-  const svg = doc.createElementNS?.("http://www.w3.org/2000/svg", "svg") ?? doc.createElement("span");
-  svg.setAttribute?.("class", `t3-question-block-link-icon t3-question-block-link-icon--${kind}`);
-  svg.setAttribute?.("viewBox", "0 0 16 16");
-  svg.setAttribute?.("width", "14");
-  svg.setAttribute?.("height", "14");
-  svg.setAttribute?.("aria-hidden", "true");
-  if (svg.tagName?.toLowerCase() === "svg") {
-    const path = doc.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", kind === "momento" ? "M3 3h10v8H8l-3 2v-2H3z" : "M6 4h7v7M10 13H3V6m4-1 6 6");
-    path.setAttribute("fill", "none");
-    path.setAttribute("stroke", "currentColor");
-    path.setAttribute("stroke-width", "1.4");
-    path.setAttribute("stroke-linejoin", "round");
-    svg.appendChild(path);
-  }
-  return svg;
-}
-
-function openThreadInApp(event, href) {
-  const handler = getHostOpenThreadHandler();
-  const parsed = parseT3ThreadHref(href);
-  if (!handler || !parsed.ok) return;
-  event?.preventDefault?.();
-  event?.stopPropagation?.();
-  try {
-    handler({ environmentId: parsed.environmentId, threadId: parsed.threadId });
-  } catch {
-    // Keep a failed host router from breaking transcript interaction.
-  }
-}
-
-export function appendQuestionBlockLinks(doc, parent, metadata, { stopPropagation = true } = {}) {
-  if (!doc || !parent || !metadata) return null;
-  const wrap = doc.createElement("span");
-  wrap.className = "t3-question-block-links";
-  if (metadata.projectName || metadata.projectIconUrl) {
-    const project = doc.createElement("span");
-    project.className = "t3-question-block-project";
-    if (metadata.projectIconUrl) {
-      const image = doc.createElement("img");
-      image.className = "t3-question-block-project-icon";
-      image.src = metadata.projectIconUrl;
-      image.alt = "";
-      image.setAttribute("aria-hidden", "true");
-      image.addEventListener?.("error", () => image.remove());
-      project.appendChild(image);
-    } else {
-      const fallback = doc.createElement("span");
-      fallback.className = "t3-question-block-project-fallback";
-      fallback.setAttribute("aria-hidden", "true");
-      fallback.textContent = (metadata.projectName ?? "?").slice(0, 1).toUpperCase();
-      project.appendChild(fallback);
+function questionHref(fields) {
+  const url = fields.question_url ?? fields.questionUrl ?? fields.momento_url ?? fields.momentoUrl ?? fields.url;
+  if (url != null) {
+    try {
+      const parsed = new URL(clean(url));
+      return ["https:", "http:"].includes(parsed.protocol) && !parsed.username && !parsed.password ? parsed.href : null;
+    } catch {
+      return null;
     }
-    const name = doc.createElement("span");
-    name.className = "t3-question-block-project-name";
-    name.textContent = metadata.projectName ?? "Project";
-    project.appendChild(name);
-    wrap.appendChild(project);
   }
-  for (const link of metadata.links ?? []) {
-    const anchor = doc.createElement("a");
-    anchor.className = `t3-question-block-link t3-question-block-link--${link.kind}`;
-    anchor.href = link.href;
-    anchor.setAttribute("href", link.href);
-    anchor.setAttribute("aria-label", link.label);
-    anchor.setAttribute("title", link.label);
-    if (link.kind === "momento") anchor.setAttribute("target", "_blank");
-    if (link.kind === "momento") anchor.setAttribute("rel", "noopener noreferrer");
-    anchor.appendChild(createLinkIcon(doc, link.kind));
-    const label = doc.createElement("span");
-    label.textContent = link.label;
-    anchor.appendChild(label);
-    anchor.addEventListener?.("click", (event) => {
-      if (link.kind === "thread") openThreadInApp(event, link.href);
-      else if (stopPropagation) event.stopPropagation?.();
-    });
-    wrap.appendChild(anchor);
-  }
-  if (!wrap.children?.length) return null;
-  parent.appendChild(wrap);
-  return wrap;
+  const id = clean(fields.question_id ?? fields.questionId ?? fields.id);
+  return id && id !== "." && id !== ".." && id.isWellFormed()
+    ? `${DEFAULT_MOMENTO_BASE_URL}/questions/${encodeURIComponent(id)}` : null;
 }
 
-export function questionBlockLinksJsx(jsx, metadata) {
-  if (!jsx || !metadata) return null;
-  const el = jsx.jsx;
-  const group = jsx.jsxs ?? jsx.jsx;
-  const project = metadata.projectName || metadata.projectIconUrl
-    ? group("span", {
-      className: "t3-question-block-project",
+// Use T3's parser for both stored links and ID pairs. A bare ID can only
+// select a shell when the thread lookup has a unique environment for it.
+function threadTarget({ href, threadKey, threadId, environmentId }, lookup) {
+  const explicit = parseThreadTarget({ href, threadKey });
+  if (explicit.ok) return explicit;
+  return parseThreadTarget({ threadId, environmentId: environmentId ?? lookup?.byId.get(threadId)?.environmentId });
+}
+
+export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatalogue()) {
+  const envelope = source?.envelope ?? source;
+  if (!envelope) return null;
+  const fields = envelope.fields ?? envelope;
+  const origin = envelope.source ?? fields.host_context;
+  const project = fields.project;
+  const projectKey = clean(fields.project_key ?? fields.projectKey ?? project?.key ?? project?.slug ?? project);
+  const projectId = clean(fields.project_id ?? fields.projectId ?? project?.id ?? origin?.projectId);
+  const environmentId = clean(fields.environment_id ?? fields.environmentId ?? project?.environmentId ?? origin?.environmentId);
+  const name = clean(project?.name ?? project?.title ?? project?.displayName ?? fields.project_name ?? fields.projectName);
+  const query = {
+    environmentId, projectId, projectKey, label: name,
+    iconUrl: clean(project?.iconUrl ?? project?.icon_url ?? fields.project_icon_url ?? fields.projectIconUrl),
+  };
+  const known = catalogue.projectLookup?.find(query);
+  const projectName = name ?? clean(known?.title ?? known?.name) ?? projectKey ?? projectId;
+  const projectIconUrl = resolveProjectIconUrl({ ...catalogue, source: query });
+
+  const childId = fields.subthread_id ?? fields.subthreadId;
+  const originThread = threadTarget({
+    href: fields.subthread_url ?? fields.subthreadUrl ?? (childId ? null :
+      fields.thread_url ?? fields.threadUrl ?? fields.thread_link ?? fields.threadLink ?? origin?.thread_link),
+    threadKey: fields.subthread_key ?? (childId ? null :
+      fields.thread_key ?? fields.threadKey ?? fields.chat_key ?? origin?.chat_key),
+    threadId: childId ?? fields.thread_id ?? fields.threadId ?? origin?.threadId ?? origin?.thread_id,
+    environmentId: fields.subthread_environment_id ?? fields.subthreadEnvironmentId
+      ?? fields.thread_environment_id ?? fields.threadEnvironmentId ?? environmentId,
+  }, catalogue.threadLookup);
+  const parent = threadTarget({
+    href: fields.orchestrator_thread_url ?? fields.orchestratorThreadUrl ?? fields.parent_thread_url ?? fields.parentThreadUrl
+      ?? fields.orchestrator_thread_link ?? fields.parent_thread_link,
+    threadKey: fields.orchestrator_thread_key ?? fields.parent_thread_key,
+    threadId: fields.orchestrator_thread_id ?? fields.orchestratorThreadId ?? fields.parent_thread_id ?? fields.parentThreadId,
+    environmentId: fields.orchestrator_environment_id ?? fields.orchestratorEnvironmentId
+      ?? fields.parent_environment_id ?? fields.parentEnvironmentId ?? environmentId ?? originThread.environmentId,
+  }, catalogue.threadLookup);
+  const links = [];
+  function addThread(label, { ok, environmentId, threadId }) {
+    if (!ok || !environmentId?.isWellFormed() || !threadId?.isWellFormed()) return;
+    const href = `t3-thread://v2/${encodeURIComponent(environmentId)}/${encodeURIComponent(threadId)}`;
+    links.push({ kind: "thread", label, href, target: { environmentId, threadId } });
+  }
+  addThread("Orchestrator", parent.ok ? parent : originThread);
+  if (parent.ok && originThread.chatKey !== parent.chatKey) addThread("Subthread", originThread);
+  const questionUrl = questionHref(fields);
+  if (questionUrl) links.push({ kind: "momento", label: "Momento question", href: questionUrl });
+  return { projectName, projectIconUrl, links, questionUrl };
+}
+
+function handleLinkClick(event, link) {
+  event.stopPropagation();
+  if (link.kind === "thread") {
+    event.preventDefault();
+    getHostOpenThreadHandler()?.(link.target);
+  }
+}
+
+// Both renderers use the same link text, SVGs and click behaviour.
+export function questionBlockLinksJsx({ jsx: el, jsxs = el }, metadata) {
+  if (!metadata) return null;
+  const { projectName, projectIconUrl, links } = metadata;
+  const children = [];
+  if (projectName) {
+    children.push(jsxs("span", {
+      className: "t3-question-block-project", title: projectName,
       children: [
-        metadata.projectIconUrl
-          ? el("img", { className: "t3-question-block-project-icon", src: metadata.projectIconUrl, alt: "" })
-          : el("span", { className: "t3-question-block-project-fallback", "aria-hidden": true,
-            children: (metadata.projectName ?? "?").slice(0, 1).toUpperCase() }),
-        el("span", { className: "t3-question-block-project-name", children: metadata.projectName ?? "Project" }),
+        el("span", {
+          className: "t3-question-block-project-fallback", "aria-hidden": "true",
+          children: Array.from(projectName)[0].toUpperCase(),
+        }),
+        projectIconUrl && el("img", {
+          className: "t3-question-block-project-icon", alt: "", src: projectIconUrl,
+          onError: event => { event.currentTarget.hidden = true; },
+        }, projectIconUrl),
+        el("span", { className: "t3-question-block-project-name", children: projectName }),
       ],
-    }) : null;
-  const links = (metadata.links ?? []).map((link) => el("a", {
-    className: `t3-question-block-link t3-question-block-link--${link.kind}`,
-    href: link.href,
-    target: link.kind === "momento" ? "_blank" : undefined,
-    rel: link.kind === "momento" ? "noopener noreferrer" : undefined,
-    "aria-label": link.label,
-    title: link.label,
-    onClick: link.kind === "thread" ? (event) => openThreadInApp(event, link.href) : undefined,
-    children: [el("span", { className: `t3-question-block-link-icon t3-question-block-link-icon--${link.kind}`, "aria-hidden": true,
-      children: link.kind === "momento" ? "◌" : "↗" }), el("span", { children: link.label })],
-  }));
-  if (!project && links.length === 0) return null;
-  return group("span", { className: "t3-question-block-links", children: [project, ...links].filter(Boolean) });
+    }, "project"));
+  }
+  for (const link of links) {
+    const external = link.kind === "momento";
+    children.push(jsxs("a", {
+      className: `t3-question-block-link t3-question-block-link--${link.kind}`,
+      href: link.href, title: link.label,
+      ...(external ? { target: "_blank", rel: "noopener noreferrer" } : {}),
+      onClick: event => handleLinkClick(event, link),
+      children: [external ? renderMomentoIcon(el) : renderT3Icon(el), el("span", { children: link.label })],
+    }, link.href));
+  }
+  return children.length ? el("span", { className: "t3-question-block-links", children }, "links") : null;
+}
+
+// The transcript observer mounts plain DOM nodes outside React. Only this
+// module's fixed tag and attribute names reach the adapter.
+export function buildQuestionBlockLinks(doc, metadata) {
+  function create(tag, { children, className, onClick, onError, ...attrs }) {
+    const svg = !["span", "img", "a"].includes(tag);
+    const node = svg ? doc.createElementNS("http://www.w3.org/2000/svg", tag) : doc.createElement(tag);
+    if (className && !svg) node.className = className;
+    if (className && svg) node.setAttribute("class", className);
+    if (onClick) node.addEventListener("click", onClick);
+    if (onError) node.addEventListener("error", onError);
+    for (const [name, value] of Object.entries(attrs)) {
+      node.setAttribute(name.replace(/^stroke([A-Z])/, (_, ch) => "stroke-" + ch.toLowerCase()), value);
+    }
+    if (typeof children === "string") node.textContent = children;
+    else for (const child of [children].flat()) if (child) node.appendChild(child);
+    return node;
+  }
+  return questionBlockLinksJsx({ jsx: create }, metadata);
 }

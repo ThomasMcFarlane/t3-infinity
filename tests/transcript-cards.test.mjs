@@ -32,6 +32,8 @@ import {
   subscribeTranscriptJump,
   updateTranscriptCardStatus,
 } from "../src/transcript-cards.mjs";
+import { setHostOpenThreadHandler } from "../src/t3-composer-bridge.mjs";
+import { buildProjectLookup, registerInboxCatalogue } from "../src/t3-transcript-rail.mjs";
 import { normaliseQuestionBlockMetadata } from "../src/question-block-links.mjs";
 
 function makeFakeDoc() {
@@ -300,6 +302,63 @@ test("mo-b872l4: open question cards render project fallback, distinct thread li
   assert.equal(links[1].getAttribute("href"), "t3-thread://v2/hq0/child-1");
   assert.equal(links[2].getAttribute("href"), "https://momento.example/questions/moq-open");
   assert.equal(links[2].getAttribute("rel"), "noopener noreferrer");
+});
+
+test("mo-b872l4: actual card observer hydrates the project cache and routes links without opening the pill", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const node = doc.createElement("div");
+  node.setAttribute("data-v2-item-type", "dynamic_tool");
+  const structuredContent = {
+    schema: "t3.card.v1", kind: "question", status: "open", toolName: "momento__ask_user_question",
+    id: "moq-linked", title: "Choose", project_id: "p1", environmentId: "east",
+    parent_thread_id: "controller", subthread_id: "thread:child%3A1", subthread_environment_id: "west",
+  };
+  node.__reactFiber$test = { memoizedProps: { workEntry: { projectedItem: { item: { output: { structuredContent } } } } } };
+  root.appendChild(node);
+  const opened = [];
+  const stop = startTranscriptCardObserver({ doc, root, onOpenItem: () => assert.fail("opened pill") });
+  const reset = setHostOpenThreadHandler(target => opened.push(target));
+  const projectLookup = buildProjectLookup([{ id: "p1", title: "Infinity", environmentId: "east", workspaceRoot: "/repo" }]);
+  const release = registerInboxCatalogue({
+    projectLookup,
+    faviconCache: { peek: ({ cwd }) => cwd === "/repo" ? "https://example.org/logo.png" : null },
+  });
+  try {
+    assert.equal(root.querySelector(".t3-question-block-project-name").textContent, "Infinity");
+    assert.equal(root.querySelector("img").getAttribute("src"), "https://example.org/logo.png");
+    assert.equal(root.querySelector(".t3-transcript-question-action").querySelector("a"), null);
+    const [parent, child, question] = root.querySelectorAll(".t3-question-block-link");
+    for (const link of [parent, child]) {
+      let prevented = false;
+      link.dispatch("click", { preventDefault() { prevented = true; }, stopPropagation() {} });
+      assert.ok(prevented);
+    }
+    assert.deepEqual(opened, [
+      { environmentId: "east", threadId: "controller" },
+      { environmentId: "west", threadId: "thread:child%3A1" },
+    ]);
+    assert.equal(question.getAttribute("href"), "https://momento.dynacom.dev/questions/moq-linked");
+  } finally {
+    stop();
+    release();
+    reset();
+  }
+});
+
+test("mo-b872l4: only the exact live Momento ID may supply missing project and thread metadata", () => {
+  const doc = makeFakeDoc();
+  const card = buildTranscriptCardElement(doc, { kind: "question", title: "Choose", id: "moq-live" }, {
+    liveState: { regularQuestions: [
+      { id: "moq-wrong", title: "Choose", project: "Wrong" },
+      { id: "moq-live", project: "Org/Repo", environment_id: "east", orchestrator_thread_id: "parent" },
+    ] },
+  });
+  assert.equal(card.querySelector(".t3-question-block-project-name").textContent, "Org/Repo");
+  const anchors = card.querySelectorAll(".t3-question-block-link");
+  assert.equal(anchors.length, 2);
+  assert.equal(anchors[0].getAttribute("title"), "Orchestrator");
+  assert.equal(anchors[1].getAttribute("target"), "_blank");
 });
 
 test("mo-b872l4: same orchestrator and child thread deduplicate, unsafe Momento URLs are rejected", () => {
@@ -4609,4 +4668,11 @@ test("mo-t4owa4: a pane live-state change stays local and a global resolution st
   } finally {
     stops.forEach(stop => stop());
   }
+});
+
+test("mo-b872l4: canonical scoped keys deduplicate encoded T3 links and preserve cross-environment children", () => {
+  const parent = { parent_thread_key: "east:main", thread_link: "t3-thread://v2/east/%6Dain" };
+  assert.deepEqual(normaliseQuestionBlockMetadata(parent).links.map(link => link.label), ["Orchestrator"]);
+  const child = { ...parent, thread_link: "t3-thread://v2/west/main" };
+  assert.deepEqual(normaliseQuestionBlockMetadata(child).links.map(link => link.label), ["Orchestrator", "Subthread"]);
 });

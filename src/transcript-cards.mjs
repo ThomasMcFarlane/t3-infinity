@@ -17,7 +17,8 @@ import {
   STATUS_TONE_MAP, TERMINAL_STATUS_LABELS, normaliseStatusLabel, normaliseKeyPart,
   isGroupedListProps, isToolToggleElement, currentFiber,
 } from "./transcript-card-common.mjs";
-import { appendQuestionBlockLinks, normaliseQuestionBlockMetadata } from "./question-block-links.mjs";
+import { getInboxCatalogue, subscribeInboxCatalogue } from "./t3-transcript-rail.mjs";
+import { buildQuestionBlockLinks, normaliseQuestionBlockMetadata } from "./question-block-links.mjs";
 
 const DEFAULT_JUMP_TTL_MS = 12_000;
 const DEFAULT_JUMP_TIMEOUT_MS = 8_000;
@@ -226,17 +227,28 @@ function createSvgIcon(doc, kind) {
   return svg;
 }
 
-/**
- * Build a compact, accessible, XSS-safe DOM button for a transcript card.
- */
 const cardClickMeta = new WeakMap();
+const questionMetadata = new WeakMap();
+
+// Exact IDs only. Never infer a project or thread from the title or raw text.
+function refreshQuestionLinks(doc, card, envelope, liveState, catalogue) {
+  const id = card.getAttribute("data-t3-card-id");
+  const live = id && liveState?.regularQuestions?.find(q => q?.id === id);
+  const source = live ? { ...live, ...envelope } : envelope ?? (id ? { id } : null);
+  const metadata = normaliseQuestionBlockMetadata(source, catalogue);
+  const key = JSON.stringify(metadata);
+  if (questionMetadata.get(card) === key) return;
+  questionMetadata.set(card, key);
+  card.querySelector(".t3-question-block-links")?.remove();
+  const links = buildQuestionBlockLinks(doc, metadata);
+  if (links) card.appendChild(links);
+}
 
 export function buildTranscriptCardElement(doc, card, {
   onOpenItem = null,
   chatKey = null,
-  projectLookup = null,
-  faviconCache = null,
-  resolvedFavicons = null,
+  liveState = null,
+  catalogue = getInboxCatalogue(),
 } = {}) {
   if (!doc || !card) return null;
   const kind = card.kind === "approval" ? "approval" : "question";
@@ -245,22 +257,27 @@ export function buildTranscriptCardElement(doc, card, {
   const label = formatCardLabel(card);
   const initialChatKey = normaliseKeyPart(chatKey ?? card.chatKey);
 
-  const button = doc.createElement("button");
-  button.type = "button";
-  button.className = `t3-transcript-card t3-transcript-card--${kind}`;
-  button.setAttribute("data-t3-transcript-card", kind);
-  button.setAttribute("data-t3-card-status", status);
-  button.setAttribute("data-t3-card-status-tone", statusTone);
+  const action = doc.createElement("button");
+  action.type = "button";
+  const cardEl = kind === "question" ? doc.createElement("div") : action;
+  if (action !== cardEl) {
+    action.className = "t3-transcript-question-action";
+    cardEl.appendChild(action);
+  }
+  cardEl.className = `t3-transcript-card t3-transcript-card--${kind}`;
+  cardEl.setAttribute("data-t3-transcript-card", kind);
+  cardEl.setAttribute("data-t3-card-status", status);
+  cardEl.setAttribute("data-t3-card-status-tone", statusTone);
   if (card.id) {
-    button.setAttribute("data-t3-card-id", card.id);
+    cardEl.setAttribute("data-t3-card-id", card.id);
   }
   if (card.entryKey) {
-    button.setAttribute("data-t3-card-entry-key", card.entryKey);
+    cardEl.setAttribute("data-t3-card-entry-key", card.entryKey);
   }
   if (initialChatKey) {
-    button.setAttribute("data-t3-chat-key", initialChatKey);
+    cardEl.setAttribute("data-t3-chat-key", initialChatKey);
   }
-  button.setAttribute("aria-label", `${label} (${status})`);
+  cardEl.setAttribute("aria-label", `${label} (${status})`);
 
   const iconWrap = doc.createElement("span");
   iconWrap.className = `t3-transcript-card-icon t3-transcript-card-icon--${kind}`;
@@ -283,30 +300,25 @@ export function buildTranscriptCardElement(doc, card, {
     body.appendChild(idEl);
   }
 
-  if (kind === "question") {
-    appendQuestionBlockLinks(doc, body, normaliseQuestionBlockMetadata(card, {
-      projectLookup,
-      faviconCache,
-      resolvedFavicons,
-    }));
-  }
-
   const badgeEl = doc.createElement("span");
   badgeEl.className = `t3-transcript-card-status t3-transcript-card-status--${statusTone}`;
   badgeEl.setAttribute("data-t3-card-status-badge", "true");
   badgeEl.textContent = status;
 
-  button.appendChild(iconWrap);
-  button.appendChild(body);
-  button.appendChild(badgeEl);
+  action.appendChild(iconWrap);
+  action.appendChild(body);
+  action.appendChild(badgeEl);
+  if (kind === "question") {
+    refreshQuestionLinks(doc, cardEl, card.envelope, liveState, catalogue);
+  }
 
   const hasTarget = Boolean(card.id || card.entryKey);
   const isOpenable = typeof card.openable === "boolean"
     ? (card.openable && hasTarget && !TERMINAL_STATUS_LABELS.has(status))
     : (hasTarget && !TERMINAL_STATUS_LABELS.has(status));
-  button.setAttribute("data-t3-card-openable", isOpenable ? "true" : "false");
+  cardEl.setAttribute("data-t3-card-openable", isOpenable ? "true" : "false");
 
-  cardClickMeta.set(button, {
+  cardClickMeta.set(cardEl, {
     title: card.title ?? "",
     envelope: card.envelope,
     openable: typeof card.openable === "boolean"
@@ -316,7 +328,7 @@ export function buildTranscriptCardElement(doc, card, {
 
   const handleClick = (event) => {
     event?.stopPropagation?.();
-    const reconciler = cardReconcilers.get(button);
+    const reconciler = cardReconcilers.get(cardEl);
     if (typeof reconciler === "function") {
       const reconciled = reconciler();
       if (reconciled?.handled) {
@@ -330,19 +342,19 @@ export function buildTranscriptCardElement(doc, card, {
         return;
       }
     }
-    if (!isCardElementOpenable(button)) return;
-    const resolvedChatKey = resolveCardChatKey(button, initialChatKey);
-    const liveKind = button.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : kind;
-    const liveId = normaliseKeyPart(button.getAttribute?.("data-t3-card-id")) ?? card.id ?? null;
-    const liveEntryKey = normaliseKeyPart(button.getAttribute?.("data-t3-card-entry-key")) ?? card.entryKey ?? null;
-    const liveStatus = button.getAttribute?.("data-t3-card-status") ?? status;
+    if (!isCardElementOpenable(cardEl)) return;
+    const resolvedChatKey = resolveCardChatKey(cardEl, initialChatKey);
+    const liveKind = cardEl.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : kind;
+    const liveId = normaliseKeyPart(cardEl.getAttribute?.("data-t3-card-id")) ?? card.id ?? null;
+    const liveEntryKey = normaliseKeyPart(cardEl.getAttribute?.("data-t3-card-entry-key")) ?? card.entryKey ?? null;
+    const liveStatus = cardEl.getAttribute?.("data-t3-card-status") ?? status;
     // Never dispatch an open event without a real ID/entryKey or when already in a terminal status
     // (Answered, Approved, Declined, Denied, Expired, Closed), so clicking a stale, terminal, or
     // ID-less card can never fall back to an unrelated Questions list or dispatch a null target.
     if ((!liveId && !liveEntryKey) || TERMINAL_STATUS_LABELS.has(liveStatus)) {
       return;
     }
-    const meta = cardClickMeta.get(button);
+    const meta = cardClickMeta.get(cardEl);
     const payload = {
       kind: liveKind,
       id: liveId,
@@ -356,13 +368,13 @@ export function buildTranscriptCardElement(doc, card, {
       requestOpenPillItem(payload);
     }
   };
-  if (typeof button.addEventListener === "function") {
-    button.addEventListener("click", handleClick);
+  if (typeof cardEl.addEventListener === "function") {
+    cardEl.addEventListener("click", handleClick);
   } else {
-    button.onclick = handleClick;
+    cardEl.onclick = handleClick;
   }
 
-  return button;
+  return cardEl;
 }
 
 function isCardElementOpenable(el) {
@@ -997,6 +1009,7 @@ const CANDIDATE_SELECTOR = [
   "[data-tool-name]",
   "[data-tool-result]",
   "[data-tool-row]",
+  "[data-v2-item-type='dynamic_tool']",
   "[data-tool-summary]",
   "[data-t3-system-event]",
   "[data-message-role='tool']",
@@ -1012,7 +1025,8 @@ function shouldCollapseRawNode(node) {
   if (tag === "PRE") return true;
   if (typeof node.getAttribute === "function") {
     if (
-      node.getAttribute("data-tool-call") !== null
+      node.getAttribute("data-v2-item-type") === "dynamic_tool"
+      || node.getAttribute("data-tool-call") !== null
       || node.getAttribute("data-tool-result") !== null
       || node.getAttribute("data-tool-name") !== null
       || node.getAttribute("data-tool-row") !== null
@@ -1073,12 +1087,13 @@ function bindRawJsonTarget(rawToggle, node, root = null) {
 }
 
 function attachRawJsonToggle(doc, host, node, root = null) {
+  const label = node.getAttribute?.("data-v2-item-type") === "dynamic_tool" ? "tool details" : "raw JSON";
   const rawToggle = doc.createElement("button");
   rawToggle.type = "button";
   rawToggle.className = "t3-transcript-card-raw-toggle";
   rawToggle.setAttribute("data-t3-card-raw-toggle", "true");
   rawToggle.setAttribute("aria-expanded", "false");
-  rawToggle.textContent = "Show raw JSON";
+  rawToggle.textContent = `Show ${label}`;
   bindRawJsonTarget(rawToggle, node, root);
   const onToggleRaw = (event) => {
     event?.stopPropagation?.();
@@ -1092,10 +1107,10 @@ function attachRawJsonToggle(doc, host, node, root = null) {
     }
     if (isHidden) {
       rawToggle.setAttribute("aria-expanded", "true");
-      rawToggle.textContent = "Hide raw JSON";
+      rawToggle.textContent = `Hide ${label}`;
     } else {
       rawToggle.setAttribute("aria-expanded", "false");
-      rawToggle.textContent = "Show raw JSON";
+      rawToggle.textContent = `Show ${label}`;
     }
   };
   if (typeof rawToggle.addEventListener === "function") {
@@ -1247,7 +1262,7 @@ function findMatchingExistingCardHostForRawNode(node, detected, root = null) {
   return hostMatches(candidateHost, { allowAdditionalRawNode: true }) ? candidateHost : null;
 }
 
-function enrichExistingRowCard(cardEl, detected, linkOptions = {}) {
+function enrichExistingRowCard(cardEl, detected, { doc, liveState, catalogue }) {
   if (!cardEl || !detected) return;
   const nextKind = detected.kind === "approval" ? "approval" : (detected.kind === "question" ? "question" : null);
   const currentKind = cardEl.getAttribute?.("data-t3-transcript-card") ?? null;
@@ -1311,10 +1326,8 @@ function enrichExistingRowCard(cardEl, detected, linkOptions = {}) {
       openable: typeof detected.openable === "boolean" ? detected.openable : (prevMeta?.openable ?? null),
     });
   }
-  if (nextKind === "question" && !cardEl.querySelector?.(".t3-question-block-links")) {
-    const bodyEl = cardEl.querySelector?.(".t3-transcript-card-body");
-    if (bodyEl) appendQuestionBlockLinks(cardEl.ownerDocument ?? globalThis.document, bodyEl,
-      normaliseQuestionBlockMetadata(detected, linkOptions));
+  if (nextKind === "question" && detected.envelope) {
+    refreshQuestionLinks(doc, cardEl, detected.envelope, liveState, catalogue);
   }
   const currentStatus = cardEl.getAttribute?.("data-t3-card-status") || "Open";
   if (detected.status && detected.status !== currentStatus && (currentStatus === "Open" || TERMINAL_STATUS_LABELS.has(detected.status))) {
@@ -1400,7 +1413,7 @@ function getCardSourceKeyFromNode(node, root) {
  */
 export function enhanceTranscriptContainer(root, {
   doc = globalThis.document, liveState = null, onOpenItem = null, chatKey = null, dirtyRows = null,
-  projectLookup = null, faviconCache = null, resolvedFavicons = null,
+  catalogue = getInboxCatalogue(),
 } = {}) {
   if (!root || !doc || typeof root.querySelectorAll !== "function") return 0;
   let enhancedCount = 0;
@@ -1488,6 +1501,7 @@ export function enhanceTranscriptContainer(root, {
       cardsById.get(id).push(cardEl);
     }
     const envelope = cardClickMeta.get(cardEl)?.envelope;
+    if (kind === "question" && !dirtyRows) refreshQuestionLinks(doc, cardEl, envelope, liveState, catalogue);
     const nextStatus = resolveCardStatus({ kind, id, entryKey, status: currentStatus, envelope }, liveState);
     if (nextStatus !== currentStatus) {
       updateTranscriptCardStatus(cardEl, nextStatus);
@@ -1557,6 +1571,9 @@ export function enhanceTranscriptContainer(root, {
 
     const nodeChatKey = resolveCardChatKey(node, chatKey);
     const envelope = readNodeEnvelope(node, root);
+    // V2 tool wrappers can contain arbitrary prose. Only enhance a wrapper
+    // that owns a structured question. Keep legacy detection on its children.
+    if (node.getAttribute?.("data-v2-item-type") === "dynamic_tool" && envelope?.kind !== "question") continue;
     const source = envelope === undefined
       ? detectLegacyNode(node, root, nodeChatKey)
       : { card: cardFromEnvelope(envelope, nodeChatKey), key: JSON.stringify(envelope) };
@@ -1585,7 +1602,7 @@ export function enhanceTranscriptContainer(root, {
     const existingRowHost = findMatchingExistingCardHostForRawNode(node, detected, root);
     if (existingRowHost) {
       const existingRowCard = existingRowHost.querySelector?.("[data-t3-transcript-card]") ?? null;
-      enrichExistingRowCard(existingRowCard, detected, { projectLookup, faviconCache, resolvedFavicons });
+      enrichExistingRowCard(existingRowCard, detected, { doc, liveState, catalogue });
       if (existingRowCard && detected.id) {
         if (!cardsById.has(detected.id)) cardsById.set(detected.id, []);
         if (!cardsById.get(detected.id).includes(existingRowCard)) {
@@ -1606,9 +1623,8 @@ export function enhanceTranscriptContainer(root, {
     const cardEl = buildTranscriptCardElement(doc, detected, {
       onOpenItem,
       chatKey: nodeChatKey,
-      projectLookup,
-      faviconCache,
-      resolvedFavicons,
+      liveState,
+      catalogue,
     });
     if (!cardEl) continue;
 
@@ -1742,6 +1758,12 @@ export function startTranscriptCardObserver({
 
   runScan();
 
+  const unsubCatalogue = subscribeInboxCatalogue(() => {
+    const liveState = getLiveState();
+    for (const card of root.querySelectorAll('[data-t3-transcript-card="question"]')) {
+      refreshQuestionLinks(doc, card, cardClickMeta.get(card)?.envelope, liveState, getInboxCatalogue());
+    }
+  });
   const unsubLive = subscribeTranscriptCardsLiveState((changedChatKey) => {
     if (!changedChatKey || !chatKey || changedChatKey === chatKey) runScan();
   });
@@ -1766,6 +1788,7 @@ export function startTranscriptCardObserver({
     }
   }
   const removeRootListeners = () => {
+    unsubCatalogue();
     if (!hasRootEvents || typeof root.removeEventListener !== "function") return;
     for (const type of interactionEvents) {
       root.removeEventListener(type, onInteraction, true);
