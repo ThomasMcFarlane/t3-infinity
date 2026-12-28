@@ -11,12 +11,6 @@ CHAT_IMPORTS = (
 # In main-*.js, lY renders the sidebar per-thread hover tooltip card.
 # Anchor directly on the memoized JSX return inside lY where it builds the
 # vertical list of metadata rows ([E,D,O,k,A,j,M,N,P,F]).
-MAIN_TOOLTIP_DEF_ANCHOR = "function lY(e){"
-MAIN_TOOLTIP_DEF_REPLACEMENT = (
-    "const TrialRuntimeTooltipSummary=createRuntimeTooltipComponent(Z,Q.jsx);\n"
-    "function lY(e){"
-)
-
 MAIN_TOOLTIP_CHILDREN_ANCHOR = (
     "(0,Q.jsxs)(w,{title:n.title,footer:T,children:[E,D,O,k,A,j,M,N,P,F]})"
 )
@@ -49,39 +43,28 @@ CHAT_DETAILS_CONTEXT_REPLACEMENT = (
 
 def transform_main_tooltip(code: str) -> str:
     """Inject runtime version summary into the sidebar thread hover tooltip (lY in 0.1.17, MG in 0.1.19)."""
-    if code.count(MAIN_TOOLTIP_DEF_ANCHOR) == 1:
-        def_anchor = MAIN_TOOLTIP_DEF_ANCHOR
-        def_replacement = MAIN_TOOLTIP_DEF_REPLACEMENT
-    elif code.count("function MG(e){") == 1:
-        def_anchor = "function MG(e){"
-        def_replacement = (
-            "const TrialRuntimeTooltipSummary=createRuntimeTooltipComponent(Z,Q.jsx);\n"
-            "function MG(e){"
-        )
-    else:
-        raise ValueError(
-            f"Expected one tooltip definition anchor (lY or MG) in main bundle"
-        )
     if code.count(MAIN_TOOLTIP_CHILDREN_ANCHOR) != 1:
         raise ValueError(
             f"Expected one tooltip children anchor in main bundle, found {code.count(MAIN_TOOLTIP_CHILDREN_ANCHOR)}"
         )
-    # The tooltip now reads the thread's ID and environment as well as the
-    # title. Invalidate its compiled JSX cache when the thread changes.
-    start = code.index(def_anchor)
-    end = code.find("function ", code.index(MAIN_TOOLTIP_CHILDREN_ANCHOR))
+    # Both names exist in 0.1.19. Identify the function that owns the JSX.
+    children = code.index(MAIN_TOOLTIP_CHILDREN_ANCHOR)
+    start = code.rfind("function ", 0, children)
+    if start < 0 or not code.startswith(("function lY(e){", "function MG(e){"), start):
+        raise ValueError("Expected the tooltip JSX inside lY or MG")
+    end = code.find("function ", children)
     if end == -1:
         end = len(code)
     tooltip = code[start:end]
+    # Equal titles can refer to different threads or environments.
     if "t[49]!==n.title?" in tooltip:
         if "t[49]=n.title," not in tooltip:
             raise ValueError("Missing tooltip memo assignment")
         tooltip = tooltip.replace("t[49]!==n.title?", "t[49]!==n?", 1)
         tooltip = tooltip.replace("t[49]=n.title,", "t[49]=n,", 1)
-        code = code[:start] + tooltip + code[end:]
-    code = code.replace(def_anchor, def_replacement, 1)
-    code = code.replace(MAIN_TOOLTIP_CHILDREN_ANCHOR, MAIN_TOOLTIP_CHILDREN_REPLACEMENT, 1)
-    return code
+    tooltip = tooltip.replace(MAIN_TOOLTIP_CHILDREN_ANCHOR, MAIN_TOOLTIP_CHILDREN_REPLACEMENT, 1)
+    definition = "const TrialRuntimeTooltipSummary=createRuntimeTooltipComponent(Z,Q.jsx);\n"
+    return code[:start] + definition + tooltip + code[end:]
 
 
 def transform_chat_details(code: str) -> str:

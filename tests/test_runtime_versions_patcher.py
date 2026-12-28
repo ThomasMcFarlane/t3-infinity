@@ -52,8 +52,10 @@ class RuntimeVersionsPatcherTest(unittest.TestCase):
         sample = (
             "function MG(e){return t[49]!==n.title?(I=(0,Q.jsxs)(w,{title:n.title,footer:T,"
             "children:[E,D,O,k,A,j,M,N,P,F]}),t[49]=n.title,t[50]=I):I=t[50]}"
+            "function lY(e){return e.split(' ')}"
         )
         out = PATCHER["transform_main_tooltip"](sample)
+        self.assertIn("createRuntimeTooltipComponent(Z,Q.jsx);\nfunction MG(e)", out)
         self.assertIn("t[49]!==n?", out)
         self.assertIn("t[49]=n,", out)
 

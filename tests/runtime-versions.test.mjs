@@ -1392,6 +1392,113 @@ describe("desktop runtime telemetry", () => {
     nodes: { "node-a": { cpuPercent: 30, memoryPercent: 40 } },
   };
 
+  const envA = { ...remote(a), environmentId: "env-a" };
+  const envB = { ...remote(b), environmentId: "env-b" };
+  const usageA = { ...resources, cpuUsedMillicores: 170, memoryUsedBytes: 310, memoryLimitBytes: 1000 };
+
+  function checkCards(store, threadId, environmentId, expected) {
+    const React = { useSyncExternalStore: () => store.getSnapshot() };
+    const usage = store.getThreadEntry(threadId, environmentId)?.thread.resources;
+    assert.deepEqual(usage ? [usage.cpuPercent, usage.memoryPercent] : [], expected);
+    for (const render of [
+      createRuntimeTooltipComponent(React, fakeJsx),
+      createRuntimeDetailsComponent(React, fakeJsx, fakeJsx, null),
+    ]) {
+      const bars = collectNodes(render({ threadId, environmentId }), node => node.props?.role === "progressbar");
+      assert.deepEqual(bars.map(bar => bar.props["aria-valuenow"]), expected);
+    }
+  }
+
+  test("both cards prefer the owning origin over a replica and reject another origin's bare ID", async () => {
+    let offline = false;
+    const store = createRuntimeVersionsStore({ win, fetchImpl: async url => {
+      if (url.startsWith(b) && offline) throw new Error("offline");
+      return Response.json({ threads: url.startsWith(a)
+        ? { abc: { resources: usageA }, replica: { node: "node-b", resources: usageA } }
+        : { abc: { resources }, replica: { node: "node-b", resources } },
+      });
+    } });
+    createRuntimeVersionsTelemetryAdapter(store).setEnvironments([envA, envB]);
+    await store.refresh();
+    checkCards(store, "abc", "env-a", [17, 31]);
+    checkCards(store, "abc", "env-b", [25, 50]);
+    checkCards(store, "replica", "env-b", [25, 50]);
+    checkCards(store, "replica", "env-a", []);
+    offline = true;
+    await store.refresh();
+    checkCards(store, "abc", "env-b", []);
+    checkCards(store, "abc", "env-a", [17, 31]);
+  });
+
+  for (const [name, first] of [
+    ["404", () => new Response(null, { status: 404 })],
+    ["HTML", () => new Response("<html>Fallback</html>")],
+    ["versions only", () => Response.json({ threads: { abc: { agentGuard: "1" } } })],
+  ]) {
+    test("both cards use a cluster response by node after " + name, async () => {
+      const store = createRuntimeVersionsStore({ win, fetchImpl: async url => url.startsWith(a)
+        ? first()
+        : Response.json({
+          nodes: { "node-a": { cpuPercent: 22 }, "node-b": { memoryPercent: 33 } },
+          threads: { abc: { node: "node-a", resources }, def: { node: "node-b", resources: usageA } },
+        }),
+      });
+      createRuntimeVersionsTelemetryAdapter(store).setEnvironments([envA, envB]);
+      await store.refresh();
+      checkCards(store, "abc", "env-a", [25, 50]);
+      checkCards(store, "abc", "env-b", []);
+      checkCards(store, "def", "env-a", []);
+    });
+  }
+
+  test("only the selected environment's prefix is interchangeable with a bare ID", async () => {
+    const store = createRuntimeVersionsStore({ win, fetchImpl: async () => Response.json({
+      threads: {
+        "env-a:abc": { resources: usageA },
+        "env-b:abc": { resources },
+        "env-b:mcp:launch:def": { resources },
+        ghi: { environmentId: "env-b", resources },
+      },
+    }) });
+    createRuntimeVersionsTelemetryAdapter(store).setEnvironments([envA, envB]);
+    await store.refresh();
+    checkCards(store, "abc", "env-a", [17, 31]);
+    checkCards(store, "abc", "env-b", [25, 50]);
+    checkCards(store, "env-a:abc", "env-b", []);
+    checkCards(store, "mcp:launch:def", "env-b", [25, 50]);
+    checkCards(store, "def", "env-b", []);
+    checkCards(store, "env-b:ghi", "env-b", [25, 50]);
+  });
+
+  test("clears both cards before and after a failed replacement, including URL reassignment", async () => {
+    for (const replacement of [[], [envB], [{ ...envB, displayUrl: a }]]) {
+      let offline = false;
+      const store = createRuntimeVersionsStore({ win: { location: { protocol: "t3code:" } },
+        pollIntervalMs: 0, fetchImpl: async () => {
+          if (offline) throw new Error("offline");
+          return Response.json({ threads: { abc: { resources: usageA } } });
+        },
+      });
+      const drawer = createRuntimeVersionsTelemetryAdapter(store);
+      drawer.setEnvironments([envA]);
+      const notifications = [];
+      const off = store.subscribe(() => notifications.push(store.getSnapshot()));
+      try {
+        await store.refresh();
+        checkCards(store, "abc", "env-a", [17, 31]);
+        offline = true;
+        drawer.setEnvironments(replacement);
+        assert.equal(notifications.at(-1), null);
+        checkCards(store, "abc", "env-b", []);
+        await store.refresh();
+        checkCards(store, "abc", "env-a", []);
+        checkCards(store, "abc", "env-b", []);
+      } finally {
+        off();
+      }
+    }
+  });
+
   test("scopes duplicate thread IDs to their environment and visits every remote origin", async () => {
     const calls = [];
     const store = createRuntimeVersionsStore({
