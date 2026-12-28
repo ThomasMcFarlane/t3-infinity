@@ -20167,7 +20167,7 @@ test("mo-0zt8p0 #3/#5: surfaced outage clears loadError and non-auth streamError
   host.cleanup();
 });
 
-test("mo-0zt8p0 R1 #2: healthy REST responses preserve SSE 401/403/auth_backoff errors until onOpen", async () => {
+test("mo-0zt8p0 R2: SSE 401/403/auth_backoff survives 410, 503 and healthy REST until onOpen", async () => {
   const authErrors = [
     Object.assign(new Error("SSE HTTP 401"), { status: 401 }),
     Object.assign(new Error("SSE HTTP 403"), { status: 403 }),
@@ -20179,6 +20179,7 @@ test("mo-0zt8p0 R1 #2: healthy REST responses preserve SSE 401/403/auth_backoff 
     let onRefresh;
     let onError;
     let onOpen;
+    let onEvent;
 
     const client = {
       resetAuthBackoff() {},
@@ -20188,6 +20189,7 @@ test("mo-0zt8p0 R1 #2: healthy REST responses preserve SSE 401/403/auth_backoff 
         onRefresh = opts.onRefresh;
         onError = opts.onError;
         onOpen = opts.onOpen;
+        onEvent = opts.onEvent;
         return () => {};
       },
     };
@@ -20207,7 +20209,7 @@ test("mo-0zt8p0 R1 #2: healthy REST responses preserve SSE 401/403/auth_backoff 
     };
 
     renderPill();
-    await new Promise((r) => setTimeout(r, 20));
+    await new Promise(setImmediate);
     assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
 
     onError(err);
@@ -20216,23 +20218,19 @@ test("mo-0zt8p0 R1 #2: healthy REST responses preserve SSE 401/403/auth_backoff 
       `${err.message}: SSE auth error must surface immediately`,
     );
 
-    // Two consecutive healthy REST refreshes must NOT clear the SSE auth error.
-    onRefresh();
-    await new Promise((r) => setTimeout(r, 20));
-    onRefresh();
-    await new Promise((r) => setTimeout(r, 20));
-    assert.ok(
-      findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
-      `${err.message}: healthy REST polls must NOT clear active SSE auth error`,
-    );
+    for (const status of [410, 503]) {
+      onError(Object.assign(new Error(`SSE HTTP ${status}`), { status }));
+      onRefresh();
+      await new Promise(setImmediate);
+      assert.ok(findOne(renderPill(), (n) => n.props?.title === err.message),
+        `SSE ${status} and healthy REST must preserve the original ${err.message}`);
+    }
 
-    // Stream authorization succeeding clears the warning.
     onOpen();
-    assert.equal(
-      findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"),
-      null,
-      `${err.message}: onOpen must clear active SSE auth error`,
-    );
+    assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+    onError(err);
+    onEvent({ kind: "heartbeat" });
+    assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
     host.cleanup();
   }
 });

@@ -8661,16 +8661,17 @@ export function NativeBottomPill({
         const status = typeof err?.status === "number" ? err.status : null;
         const isTerminal4xx = status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
         if ((isMomentoAuthError(err) || isTerminal4xx) && !isTransientMomentoSyncError(err) && err?.code !== "token_backoff") {
-          resetOutageGraceState();
-          const msg = err instanceof Error && err.message
-            ? err.message
-            : "Unable to load Momento updates.";
+          if (streamErrorIsAuthRef.current) return;
           streamErrorIsAuthRef.current = isMomentoAuthError(err);
-          setStreamError(msg);
+          setStreamError(err.message || "Unable to load Momento updates.");
         }
       },
       onEvent: (evt, _id, eventName) => {
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted || !isMountedRef.current) return;
+        if (streamErrorIsAuthRef.current) {
+          streamErrorIsAuthRef.current = false;
+          setStreamError(null);
+        }
         const rawType = (typeof evt?.kind === "string" && evt.kind.trim())
           || (typeof evt?.type === "string" && evt.type.trim())
           || (typeof eventName === "string" ? eventName.trim() : "");
