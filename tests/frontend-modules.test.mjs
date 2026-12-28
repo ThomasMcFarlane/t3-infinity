@@ -51,6 +51,7 @@ import {
   toggleSectionVisibilityMenu,
   searchGroupIcons,
   getSectionForThread,
+  getThreadStatusChangedAt,
   notifySidebarUserAction,
   resolveActiveHighlightKey,
   applyManualThreadOrder,
@@ -7711,4 +7712,20 @@ test("mo-1afsq9: Inbox sidebar row rolls up needing-input badge from any live pe
   assert.equal(part.pendingKeys.has(inboxKey), false);
   assert.equal(part.pendingKeys.has(roamoraKey), true);
   assert.equal(part.active.some((t) => t.id === "inbox-thread"), false);
+});
+
+test("mo-t4owa4: sidebar keeps live and reconnect entries and releases departed status keys", () => {
+  const thread = { environmentId: "perf", id: "one", updatedAt: 1000, title: "First" };
+  const other = { ...thread, id: "two", title: "Second" };
+  const updated = { ...thread, updatedAt: 2000 };
+  const key = "perf:one";
+  const first = getThreadStatusChangedAt(thread, key, 3);
+  partitionSidebarThreads({ allThreads: [thread, other], active: [other] });
+  assert.equal(getThreadStatusChangedAt(updated, key, 3), first);
+  partitionSidebarThreads({ allThreads: [], connectedEnvironmentIds: [] });
+  assert.equal(getThreadStatusChangedAt(updated, key, 3), first);
+  partitionSidebarThreads({ allThreads: [other], connectedEnvironmentIds: ["external"] });
+  assert.equal(getThreadStatusChangedAt(updated, key, 3), first);
+  partitionSidebarThreads({ allThreads: [other], active: [other], connectedEnvironmentIds: ["perf"] });
+  assert.notEqual(getThreadStatusChangedAt(updated, key, 3), first);
 });
