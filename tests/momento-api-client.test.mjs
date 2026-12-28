@@ -622,3 +622,234 @@ test("mo-io70lm R5-2: project-list 403 clears lastTasks so stale cached tasks ne
   );
   assert.deepEqual(recovered.allItems.map((i) => i.id), ["mo-fresh-b"]);
 });
+
+test("mo-0zt8p0 #1: authedFetch retries idempotent GET/HEAD on dead DNS network error and 502/503/504, excludes SSE and POST", async () => {
+  const { isMomentoAuthError, isTransientMomentoSyncError } = await import("../src/momento-api-client.mjs");
+  // Simulate 1-of-3 dead DNS A records: first call throws connection refused, second succeeds.
+  let getAttempts = 0;
+  const client = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-dns", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes("/api/v1/questions") && (init?.method || "GET") === "GET") {
+        getAttempts += 1;
+        if (getAttempts === 1) {
+          throw new TypeError("fetch failed (ECONNREFUSED)");
+        }
+        return new Response(JSON.stringify({ items: [{ id: "q-ok" }] }), { status: 200 });
+      }
+      if (u.includes("/api/v1/projects")) {
+        getAttempts += 1;
+        if (getAttempts <= 4) {
+          return new Response("Bad Gateway", { status: 502 });
+        }
+        return new Response(JSON.stringify([{ key: "proj-a", name: "Proj A" }]), { status: 200 });
+      }
+      if (u.includes("/api/v1/events/stream")) {
+        getAttempts += 1;
+        return new Response("Service Unavailable", { status: 503 });
+      }
+      return new Response("Bad Gateway", { status: 502 });
+    },
+  });
+
+  // Network error on 1st GET attempt retries and succeeds on 2nd.
+  const qs = await client.listQuestions();
+  assert.equal(getAttempts, 2);
+  assert.deepEqual(qs.map((q) => q.id), ["q-ok"]);
+
+  // 502 on first 2 GET attempts retries and succeeds on 3rd.
+  const projs = await client.listProjects();
+  assert.equal(getAttempts, 5);
+  assert.deepEqual(projs.map((p) => p.key), ["proj-a"]);
+
+  // SSE stream (Accept: text/event-stream) must NOT use authedFetch GET retry loop.
+  const sseErrors = [];
+  const stop = client.startLiveUpdates({
+    intervalMs: 0,
+    onError: (err) => sseErrors.push(err),
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  stop();
+  assert.equal(getAttempts, 6, "SSE 503 must fail immediately to connectLiveUpdates without authedFetch retries");
+  assert.equal(sseErrors[0]?.status, 503);
+
+  // POST must NOT be retried on 502.
+  let postAttempts = 0;
+  const postClient = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-post", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async () => {
+      postAttempts += 1;
+      return new Response("Bad Gateway", { status: 502 });
+    },
+  });
+  await assert.rejects(() => postClient.answerQuestion("q-1", { answers: {} }), (err) => err?.status === 502);
+  assert.equal(postAttempts, 1, "non-idempotent POST must not retry on 502");
+
+  // Respect signal.aborted during retry backoff.
+  let abortAttempts = 0;
+  const ac = new AbortController();
+  const abortClient = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-abort", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async () => {
+      abortAttempts += 1;
+      setTimeout(() => ac.abort(), 10);
+      throw new TypeError("fetch failed");
+    },
+  });
+  await assert.rejects(() => abortClient.listQuestions({}, ac.signal), { name: "AbortError" });
+  assert.equal(abortAttempts, 1, "aborted GET must stop retrying immediately");
+
+  // HTTP 500 is transient.
+  const err500 = new Error("Internal Server Error");
+  err500.status = 500;
+  assert.equal(isMomentoAuthError(err500), false);
+  assert.equal(isTransientMomentoSyncError(err500), true);
+});
+
+test("mo-0zt8p0 #2: transient token-exchange backoff is NOT misclassified as fatal auth error", async () => {
+  const { isMomentoAuthError, isTransientMomentoSyncError } = await import("../src/momento-api-client.mjs");
+  let fakeNow = 10_000;
+  let attempts = 0;
+  const transientClient = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    now: () => fakeNow,
+    tokenExchangeImpl: async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        const err = new Error("Upstream 503");
+        err.status = 503;
+        throw err;
+      }
+      return { token: "tok-recovered", expiresAt: new Date(fakeNow + 600_000).toISOString() };
+    },
+    fetchImpl: async () => new Response("[]", { status: 200 }),
+  });
+
+  await assert.rejects(() => transientClient.ensureToken(), (err) => err?.status === 503);
+  fakeNow += 250;
+  await assert.rejects(
+    () => transientClient.ensureToken(),
+    (err) => {
+      assert.equal(err?.code, "token_backoff");
+      assert.equal(err?.transient, true);
+      assert.equal(isMomentoAuthError(err), false, "transient token backoff must NOT be treated as fatal auth error");
+      assert.equal(isTransientMomentoSyncError(err), true, "transient token backoff must be treated as transient");
+      return true;
+    },
+  );
+  fakeNow += 5_000;
+  assert.equal(await transientClient.ensureToken(), "tok-recovered");
+
+  // Real 401/403 token-exchange failure STILL produces auth_backoff with isMomentoAuthError === true.
+  let authAttempts = 0;
+  const authClient = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    now: () => fakeNow,
+    tokenExchangeImpl: async () => {
+      authAttempts += 1;
+      const err = new Error("Forbidden");
+      err.status = 403;
+      throw err;
+    },
+    fetchImpl: async () => new Response("[]", { status: 200 }),
+  });
+  await assert.rejects(() => authClient.ensureToken(), (err) => err?.status === 403);
+  fakeNow += 250;
+  await assert.rejects(
+    () => authClient.ensureToken(),
+    (err) => {
+      assert.equal(err?.code, "auth_backoff");
+      assert.equal(isMomentoAuthError(err), true);
+      assert.equal(isTransientMomentoSyncError(err), false);
+      return true;
+    },
+  );
+});
+
+test("mo-0zt8p0 #4: loadInbox evicts per-project 404 cleanly and suppresses onEarlyError for non-auth sub-request errors", async () => {
+  const earlyErrors = [];
+  const client = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    pollIntervalMs: 60_000,
+    tokenExchangeImpl: async () => ({ token: "tok-inbox", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
+        return new Response(JSON.stringify([
+          { key: "proj-ok", name: "OK" },
+          { key: "proj-gone", name: "Gone" },
+          { key: "proj-500", name: "Flaky" },
+        ]), { status: 200 });
+      }
+      if (u.includes("proj-ok")) {
+        return new Response(JSON.stringify({
+          project: "proj-ok",
+          issues: [{ issue_id: "mo-live", title: "Live task", status: "in_progress" }],
+          workers: [],
+        }), { status: 200 });
+      }
+      if (u.includes("proj-gone")) {
+        return new Response("Not Found", { status: 404 });
+      }
+      if (u.includes("proj-500")) {
+        return new Response("Internal Server Error", { status: 500 });
+      }
+      return new Response("[]", { status: 200 });
+    },
+  });
+
+  const data = await client.loadPinnedFeedData({
+    scope: "inbox",
+    onEarlyError: (err) => earlyErrors.push(err),
+  });
+  assert.deepEqual(data.allItems.map((i) => i.id), ["mo-live"]);
+  assert.equal(earlyErrors.length, 0, "per-project 404 and transient 500 must NOT call onEarlyError");
+
+  // listQuestionsForThread also suppresses onEarlyError for transient sub-request errors.
+  const qEarlyErrors = [];
+  const qClient = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-q", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes("thread_key=")) {
+        return new Response("Internal Server Error", { status: 500 });
+      }
+      return new Response(JSON.stringify({ items: [{ id: "q-global" }] }), { status: 200 });
+    },
+  });
+  const qs = await qClient.listQuestionsForThread({
+    chatKey: "hq0:t-1",
+    threadId: "t-1",
+    environmentId: "hq0",
+    onEarlyError: (err) => qEarlyErrors.push(err),
+  });
+  assert.deepEqual(qs.map((q) => q.id), ["q-global"]);
+  assert.equal(qEarlyErrors.length, 0, "transient sub-request 500 in listQuestionsForThread must NOT call onEarlyError");
+
+  // Fatal auth 403 in loadInbox STILL calls onEarlyError immediately.
+  const authEarlyErrors = [];
+  const authInboxClient = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-auth", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
+        return new Response(JSON.stringify([{ key: "proj-a", name: "A" }]), { status: 200 });
+      }
+      return new Response("Forbidden", { status: 403 });
+    },
+  });
+  await assert.rejects(
+    () => authInboxClient.loadPinnedFeedData({
+      scope: "inbox",
+      onEarlyError: (err) => authEarlyErrors.push(err),
+    }),
+    (err) => err?.status === 403,
+  );
+  assert.equal(authEarlyErrors.length, 1, "fatal auth error must still notify onEarlyError immediately");
+});

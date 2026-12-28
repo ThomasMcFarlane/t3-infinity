@@ -8527,6 +8527,7 @@ export function NativeBottomPill({
       const shouldRunPending = pendingSseRefreshRef.current;
       resetOutageGraceState();
       setLoadError(null);
+      setStreamError(null);
       if (
         shouldRunPending
         && isMountedRef.current
@@ -8653,7 +8654,7 @@ export function NativeBottomPill({
         if (ac.signal.aborted || !isMountedRef.current || !err) return;
         const status = typeof err?.status === "number" ? err.status : null;
         const isTerminal4xx = status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
-        if (isMomentoAuthError(err) || isTerminal4xx) {
+        if ((isMomentoAuthError(err) || isTerminal4xx) && !isTransientMomentoSyncError(err) && err?.code !== "token_backoff") {
           resetOutageGraceState();
           const msg = err instanceof Error && err.message
             ? err.message

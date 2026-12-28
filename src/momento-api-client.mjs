@@ -28,7 +28,7 @@ export function isTransientMomentoSyncError(err) {
   if (!err || isMomentoAuthError(err) || err?.name === "AbortError") return false;
   const status = typeof err?.status === "number" ? err.status : null;
   if (status === null) return true;
-  return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
+  return status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
 }
 
 function getMomentoSyncErrorSeverity(err) {
@@ -3037,6 +3037,41 @@ export function buildApprovalAnswerBody(question, { decision = "approved", reaso
   };
 }
 
+export const GET_RETRY_MAX_ATTEMPTS = 2;
+export const GET_RETRY_BASE_MS = 150;
+export const GET_RETRY_BACKOFF_STEP_MS = 150;
+const RETRYABLE_GET_STATUSES = new Set([502, 503, 504]);
+
+function sleepWithSignal(ms, signal) {
+  if (signal?.aborted) return Promise.reject(createAbortError(signal));
+  if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, ms);
+    timer?.unref?.();
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+}
+
+function isRetryableNetworkError(err, signal) {
+  if (!err || signal?.aborted || err?.name === "AbortError") return false;
+  if (typeof err?.status === "number" || err?.code === "auth_backoff" || err?.code === "token_backoff") {
+    return false;
+  }
+  return true;
+}
+
+function isTerminalTokenAuthError(err) {
+  const status = typeof err?.status === "number" ? err.status : null;
+  return status === 401 || status === 403;
+}
+
 function createAbortError(signal) {
   if (signal?.reason !== undefined) return signal.reason;
   if (typeof DOMException === "function") {
@@ -3152,6 +3187,7 @@ export function createMomentoApiClient({
   let consecutiveTokenFailures = 0;
   let nextTokenRetryAtMs = 0;
   let lastTokenError = null;
+  let lastTokenFailureWasAuth = false;
 
   // Split panes share a client. Share identical reads too, but abort the transport
   // only when the last subscriber leaves. Never cache question responses.
@@ -3211,6 +3247,7 @@ export function createMomentoApiClient({
     consecutiveTokenFailures = 0;
     nextTokenRetryAtMs = 0;
     lastTokenError = null;
+    lastTokenFailureWasAuth = false;
   }
 
   function hasFreshToken() {
@@ -3229,8 +3266,15 @@ export function createMomentoApiClient({
     }
     const currentNow = now();
     if (!forceRefresh && nextTokenRetryAtMs > currentNow) {
-      const err = new Error("Momento authentication temporarily unavailable (backing off).");
-      err.code = "auth_backoff";
+      if (lastTokenFailureWasAuth) {
+        const err = new Error("Momento authentication temporarily unavailable (backing off).");
+        err.code = "auth_backoff";
+        err.retryAfterMs = nextTokenRetryAtMs - currentNow;
+        throw err;
+      }
+      const err = new Error("Momento token exchange temporarily unavailable (backing off).");
+      err.code = "token_backoff";
+      err.transient = true;
       err.retryAfterMs = nextTokenRetryAtMs - currentNow;
       throw err;
     }
@@ -3261,12 +3305,14 @@ export function createMomentoApiClient({
           consecutiveTokenFailures = 0;
           nextTokenRetryAtMs = 0;
           lastTokenError = null;
+          lastTokenFailureWasAuth = false;
           return token;
         } catch (err) {
           invalidateToken();
           const delay = retryDelayMs(consecutiveTokenFailures);
           consecutiveTokenFailures += 1;
           nextTokenRetryAtMs = now() + delay;
+          lastTokenFailureWasAuth = isTerminalTokenAuthError(err);
           lastTokenError = err instanceof Error ? err.message : String(err);
           throw err;
         } finally {
@@ -3287,6 +3333,9 @@ export function createMomentoApiClient({
     const resolvedUrl = path.startsWith("http://") || path.startsWith("https://")
       ? path
       : `${validOrigin}${path}`;
+    const normalizedMethod = String(method || "GET").toUpperCase();
+    const isSseAccept = String(accept || "").toLowerCase().includes("text/event-stream");
+    const canRetryIdempotentGet = (normalizedMethod === "GET" || normalizedMethod === "HEAD") && !isSseAccept;
     const execute = async (token) => {
       const headers = {
         Accept: accept,
@@ -3309,7 +3358,31 @@ export function createMomentoApiClient({
         headers["Content-Type"] = "application/json";
         init.body = JSON.stringify(body);
       }
-      return fetchImpl(resolvedUrl, init);
+      if (!canRetryIdempotentGet) {
+        return fetchImpl(resolvedUrl, init);
+      }
+      let attempt = 0;
+      for (;;) {
+        try {
+          const res = await fetchImpl(resolvedUrl, init);
+          if (RETRYABLE_GET_STATUSES.has(res.status) && attempt < GET_RETRY_MAX_ATTEMPTS && !signal?.aborted) {
+            try { await res.body?.cancel?.(); } catch { /* ignore body cancel errors */ }
+            const delayMs = GET_RETRY_BASE_MS + attempt * GET_RETRY_BACKOFF_STEP_MS;
+            attempt += 1;
+            await sleepWithSignal(delayMs, signal);
+            continue;
+          }
+          return res;
+        } catch (err) {
+          if (attempt < GET_RETRY_MAX_ATTEMPTS && isRetryableNetworkError(err, signal)) {
+            const delayMs = GET_RETRY_BASE_MS + attempt * GET_RETRY_BACKOFF_STEP_MS;
+            attempt += 1;
+            await sleepWithSignal(delayMs, signal);
+            continue;
+          }
+          throw err;
+        }
+      }
     };
 
     let token = await ensureToken({ signal });
@@ -3486,22 +3559,40 @@ export function createMomentoApiClient({
       ...projectQueries.map((proj) => ({ kind: "project", project: proj, threadKey: null })),
       { kind: "global", project: null, threadKey: null },
     ];
-    const results = await Promise.allSettled(
-      descriptors.map((desc) => {
-        const p = listQuestions({
-          status,
-          project: desc.project,
-          threadKey: desc.threadKey,
-          limit,
-        }, signal);
-        if (typeof onEarlyError === "function") {
+    const subAc = typeof AbortController === "function" ? new AbortController() : null;
+    const onOuterAbort = () => subAc?.abort(signal?.reason);
+    if (subAc && signal) {
+      if (signal.aborted) {
+        subAc.abort(signal.reason);
+      } else {
+        signal.addEventListener("abort", onOuterAbort, { once: true });
+      }
+    }
+    const subSignal = subAc?.signal ?? signal;
+    let results;
+    try {
+      results = await Promise.allSettled(
+        descriptors.map((desc) => {
+          const p = listQuestions({
+            status,
+            project: desc.project,
+            threadKey: desc.threadKey,
+            limit,
+          }, subSignal);
           p.then(undefined, (err) => {
-            if (err && err?.name !== "AbortError") onEarlyError(err);
+            if (err && err?.name !== "AbortError" && isMomentoAuthError(err)) {
+              subAc?.abort(err);
+              if (typeof onEarlyError === "function") onEarlyError(err);
+            }
           });
-        }
-        return p;
-      }),
-    );
+          return p;
+        }),
+      );
+    } finally {
+      if (subAc && signal) {
+        signal.removeEventListener("abort", onOuterAbort);
+      }
+    }
     const seen = new Set();
     const merged = [];
     const errors = [];
@@ -3952,14 +4043,18 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         return items;
       } catch (err) {
         if (signal.aborted) throw err;
+        if (err?.status === 404) {
+          lastTasks.delete(proj.key);
+          return [];
+        }
         errors.push(err);
-        if (typeof onEarlyError === "function" && err && err?.name !== "AbortError") {
+        if (typeof onEarlyError === "function" && err && err?.name !== "AbortError" && isMomentoAuthError(err)) {
           onEarlyError(err);
         }
         unavailable++;
-        if (err?.status === 404 || isMomentoAuthError(err)) {
+        if (isMomentoAuthError(err)) {
           lastTasks.delete(proj.key);
-          if (isMomentoAuthError(err)) inboxSnapshot = null;
+          inboxSnapshot = null;
           return [];
         }
         return lastTasks.get(proj.key) ?? [];
