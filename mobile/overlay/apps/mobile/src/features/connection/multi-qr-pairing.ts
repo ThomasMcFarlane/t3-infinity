@@ -78,7 +78,9 @@ function parse(payload: string): ParsedTarget | null {
 
 // A server or exception can echo the entire request. Only return known categories.
 function failureReason(error: unknown): Failure {
-  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  // A host or token in an echoed URL can contain words such as "invalid" or "expired".
+  const message = raw.replace(/https?:\/\/\S+/gi, "");
   if (/unsupported|not supported/i.test(message)) return "unsupported";
   if (/expired|invalid|unauthori[sz]ed|rejected/i.test(message)) return "code";
   if (/network|offline|connect|timeout|timed out|unreachable/i.test(message)) return "connection";
