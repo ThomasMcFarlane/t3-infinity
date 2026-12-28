@@ -12,17 +12,21 @@ import {
   RECOVERY_BANNER_ID,
   RECOVERY_TTL_MS,
   VOICE_AUDIO_STORE_NAME,
+  VOICE_RECOVERY_INDEX_KEY,
   VOICE_TRANSCRIPT_KEY_PREFIX,
   clearComposerDraft,
   clearThreadAllDraftRecovery,
   clearVoiceTranscript,
   createVoiceAudioStore,
+  flushAllPendingVoiceTranscripts,
+  flushVoiceTranscript,
   installComposerDraftPersistence,
   loadComposerDraft,
   loadThreadRecoverySnapshot,
   loadVoiceTranscript,
   persistComposerDraft,
   persistVoiceTranscript,
+  schedulePersistVoiceTranscript,
 } from "../src/voice-draft-persistence.mjs";
 import { createVoiceDockStore } from "../src/voice-dock.mjs";
 
@@ -47,8 +51,10 @@ function createMemoryStorage() {
   };
 }
 
-function createFakeIndexedDB() {
+function createFakeIndexedDB({ shouldFailPut = null } = {}) {
   const stores = new Map();
+  const putLog = [];
+  const deleteLog = [];
   const makeRequest = (executor) => {
     const req = { result: undefined, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
     queueMicrotask(() => executor(req));
@@ -56,6 +62,8 @@ function createFakeIndexedDB() {
   };
   return {
     stores,
+    putLog,
+    deleteLog,
     open(_name, _version) {
       const req = { result: undefined, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
       queueMicrotask(() => {
@@ -73,6 +81,14 @@ function createFakeIndexedDB() {
             tx.objectStore = () => ({
               put(record) {
                 return makeRequest((r) => {
+                  if (shouldFailPut?.(record)) {
+                    const err = new Error("QuotaExceededError");
+                    err.name = "QuotaExceededError";
+                    r.error = err;
+                    r.onerror?.({ target: r });
+                    return;
+                  }
+                  putLog.push(record);
                   map.set(record.ownerKey, record);
                   r.result = record.ownerKey;
                   r.onsuccess?.({ target: r });
@@ -84,8 +100,15 @@ function createFakeIndexedDB() {
                   r.onsuccess?.({ target: r });
                 });
               },
+              getAll() {
+                return makeRequest((r) => {
+                  r.result = [...map.values()];
+                  r.onsuccess?.({ target: r });
+                });
+              },
               delete(key) {
                 return makeRequest((r) => {
+                  deleteLog.push(key);
                   map.delete(key);
                   r.result = undefined;
                   r.onsuccess?.({ target: r });
@@ -107,11 +130,157 @@ function createFakeIndexedDB() {
 }
 
 function stripCommentsAndStringsForDebuggerScan(source) {
-  // Remove block comments and single-line // comments while preserving code structure.
-  let out = source.replace(/\/\*[\s\S]*?\*\//g, "");
-  out = out.replace(/(^|[^:\\])\/\/[^\n]*/g, "$1");
+  let out = "";
+  let i = 0;
+  const len = source.length;
+  // Stack of brace depths for nested template literal `${ ... }` expressions.
+  const templateBraceStack = [];
+  let state = "code"; // "code" | "lineComment" | "blockComment" | "single" | "double" | "template"
+
+  while (i < len) {
+    const ch = source[i];
+    const next = i + 1 < len ? source[i + 1] : "";
+
+    if (state === "code") {
+      if (ch === "/" && next === "/") {
+        state = "lineComment";
+        i += 2;
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        state = "blockComment";
+        i += 2;
+        continue;
+      }
+      if (ch === "'") {
+        state = "single";
+        out += " ";
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        state = "double";
+        out += " ";
+        i += 1;
+        continue;
+      }
+      if (ch === "`") {
+        state = "template";
+        out += " ";
+        i += 1;
+        continue;
+      }
+      if (ch === "{" && templateBraceStack.length > 0) {
+        templateBraceStack[templateBraceStack.length - 1] += 1;
+        out += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === "}" && templateBraceStack.length > 0) {
+        const depth = templateBraceStack[templateBraceStack.length - 1] - 1;
+        if (depth === 0) {
+          templateBraceStack.pop();
+          state = "template";
+          out += " ";
+          i += 1;
+          continue;
+        }
+        templateBraceStack[templateBraceStack.length - 1] = depth;
+        out += ch;
+        i += 1;
+        continue;
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (state === "lineComment") {
+      if (ch === "\n") {
+        out += "\n";
+        state = "code";
+      }
+      i += 1;
+      continue;
+    }
+
+    if (state === "blockComment") {
+      if (ch === "*" && next === "/") {
+        state = "code";
+        out += " ";
+        i += 2;
+        continue;
+      }
+      if (ch === "\n") out += "\n";
+      i += 1;
+      continue;
+    }
+
+    if (state === "single" || state === "double") {
+      const quote = state === "single" ? "'" : '"';
+      if (ch === "\\") {
+        if (next === "\n") out += "\n";
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        out += " ";
+        state = "code";
+        i += 1;
+        continue;
+      }
+      if (ch === "\n") out += "\n";
+      i += 1;
+      continue;
+    }
+
+    if (state === "template") {
+      if (ch === "\\") {
+        if (next === "\n") out += "\n";
+        i += 2;
+        continue;
+      }
+      if (ch === "$" && next === "{") {
+        templateBraceStack.push(1);
+        out += " ";
+        state = "code";
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        out += " ";
+        state = "code";
+        i += 1;
+        continue;
+      }
+      if (ch === "\n") out += "\n";
+      i += 1;
+      continue;
+    }
+  }
+
   return out;
 }
+
+function findDebuggerStatements(source, fileLabel = "<input>") {
+  const cleaned = stripCommentsAndStringsForDebuggerScan(source);
+  const hits = [];
+  const lines = cleaned.split("\n");
+  lines.forEach((line, idx) => {
+    if (/(?:^|[;{}()\s])debugger\s*;/.test(line)) {
+      hits.push(`${fileLabel}:${idx + 1}: ${line.trim()}`);
+    }
+  });
+  return hits;
+}
+
+test("mo-6kuonr: debugger scanner catches debugger; after strings containing // and ignores comments/strings", () => {
+  assert.equal(findDebuggerStatements('const url = "a//b"; debugger;', "case1.mjs").length, 1);
+  assert.equal(findDebuggerStatements("const s = 'it\\'s // ok'; debugger;", "case2.mjs").length, 1);
+  assert.equal(findDebuggerStatements("const t = `x//y`; debugger;", "case3.mjs").length, 1);
+  assert.equal(findDebuggerStatements("const t = `${debugger;}`;", "case4.mjs").length, 1);
+  assert.equal(findDebuggerStatements("// debugger;\n/* debugger; */\nconst s = \"debugger;\";\nconst t = `debugger;`;", "clean.mjs").length, 0);
+});
 
 test("mo-6kuonr: zero executable debugger; statements in src/*.mjs, src/*.js, and src/*.py", () => {
   const srcDir = path.join(REPO_ROOT, "src");
@@ -131,13 +300,7 @@ test("mo-6kuonr: zero executable debugger; statements in src/*.mjs, src/*.js, an
         }
       });
     } else {
-      const cleaned = stripCommentsAndStringsForDebuggerScan(content);
-      const lines = cleaned.split("\n");
-      lines.forEach((line, idx) => {
-        if (/(?:^|[;{}()\s])debugger\s*;/.test(line)) {
-          hits.push(`${file}:${idx + 1}: ${line.trim()}`);
-        }
-      });
+      hits.push(...findDebuggerStatements(content, file));
     }
   }
 
@@ -357,9 +520,17 @@ test("mo-6kuonr: installComposerDraftPersistence saves on input/pagehide, restor
   cleanup();
 });
 
-test("mo-6kuonr: voice-dock persists live transcript updates and clears on complete/cancel", async () => {
+test("mo-6kuonr: voice-dock debounces live transcript updates, flushes final immediately, and clears on complete/cancel", async () => {
   const prevStorage = globalThis.localStorage;
-  const storage = createMemoryStorage();
+  let setItemCalls = 0;
+  const baseStorage = createMemoryStorage();
+  const storage = {
+    ...baseStorage,
+    setItem(k, v) {
+      setItemCalls += 1;
+      baseStorage.setItem(k, v);
+    },
+  };
   globalThis.localStorage = storage;
   try {
     const store = createVoiceDockStore({ documentImpl: null });
@@ -372,9 +543,13 @@ test("mo-6kuonr: voice-dock persists live transcript updates and clears on compl
     });
     store.beginVoiceSession("hq0:vd-1");
 
+    // Multiple rapid interim updates should NOT write synchronously.
+    store.updateVoiceActivity("hq0:vd-1", { transcript: "Live" });
+    store.updateVoiceActivity("hq0:vd-1", { transcript: "Live partial" });
     store.updateVoiceActivity("hq0:vd-1", { transcript: "Live partial note" });
-    assert.equal(loadVoiceTranscript("hq0:vd-1", { storageImpl: storage })?.text, "Live partial note");
+    assert.equal(setItemCalls, 0, "Interim updates must be debounced, not written synchronously");
 
+    // Final transcript writes immediately and cancels pending interim timer.
     store.routeTranscript("Live partial note completed", { chatKey: "hq0:vd-1", final: true });
     assert.equal(received.length, 1);
     assert.equal(loadVoiceTranscript("hq0:vd-1", { storageImpl: storage })?.text, "Live partial note completed");
@@ -385,4 +560,221 @@ test("mo-6kuonr: voice-dock persists live transcript updates and clears on compl
   } finally {
     globalThis.localStorage = prevStorage;
   }
+});
+
+test("mo-6kuonr: schedulePersistVoiceTranscript debounces, flushes, and clears pending timer", async () => {
+  const storage = createMemoryStorage();
+  let setItemCalls = 0;
+  const tracked = {
+    getItem: (k) => storage.getItem(k),
+    removeItem: (k) => storage.removeItem(k),
+    clear: () => storage.clear(),
+    setItem: (k, v) => {
+      setItemCalls += 1;
+      storage.setItem(k, v);
+    },
+  };
+
+  schedulePersistVoiceTranscript("hq0:deb-1", "a", { storageImpl: tracked, debounceMs: 40 });
+  schedulePersistVoiceTranscript("hq0:deb-1", "ab", { storageImpl: tracked, debounceMs: 40 });
+  schedulePersistVoiceTranscript("hq0:deb-1", "abc", { storageImpl: tracked, debounceMs: 40 });
+  assert.equal(setItemCalls, 0);
+
+  // Explicit flush writes latest value immediately.
+  assert.equal(flushVoiceTranscript("hq0:deb-1"), true);
+  assert.equal(loadVoiceTranscript("hq0:deb-1", { storageImpl: tracked })?.text, "abc");
+  const callsAfterFlush = setItemCalls;
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(setItemCalls, callsAfterFlush, "Timer should not fire again after flush");
+
+  // clearVoiceTranscript cancels pending timer so it cannot resurrect.
+  schedulePersistVoiceTranscript("hq0:deb-2", "will be cleared", { storageImpl: tracked, debounceMs: 40 });
+  clearVoiceTranscript("hq0:deb-2", { storageImpl: tracked });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(loadVoiceTranscript("hq0:deb-2", { storageImpl: tracked }), null);
+
+  // flushAllPendingVoiceTranscripts works for pagehide/beforeunload.
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = tracked;
+  try {
+    schedulePersistVoiceTranscript("hq0:deb-3", "flushed on unload", { debounceMs: 500 });
+    flushAllPendingVoiceTranscripts();
+    assert.equal(loadVoiceTranscript("hq0:deb-3", { storageImpl: tracked })?.text, "flushed on unload");
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+test("mo-6kuonr: audio store writes chunks incrementally in O(1), rolls back failed writes, and bounds active sessions", async () => {
+  const storage = createMemoryStorage();
+  let failNextMeta = false;
+  let failNextChunk = false;
+  const indexedDbImpl = createFakeIndexedDB({
+    shouldFailPut(record) {
+      if (failNextChunk && record.kind === "chunk") return true;
+      if (failNextMeta && record.kind === "meta") return true;
+      return false;
+    },
+  });
+  const audioStore = createVoiceAudioStore({
+    indexedDbImpl,
+    storageImpl: storage,
+    maxBytes: 1024,
+    maxActiveSessions: 3,
+  });
+
+  await audioStore.appendChunk("hq0:inc", new Blob(["one-"], { type: "audio/webm" }));
+  await audioStore.appendChunk("hq0:inc", new Blob(["two-"], { type: "audio/webm" }));
+  await audioStore.appendChunk("hq0:inc", new Blob(["three"], { type: "audio/webm" }));
+
+  // Each appendChunk writes exactly 1 chunk record + 1 meta record (never rewriting old chunks).
+  const chunkPuts = indexedDbImpl.putLog.filter((r) => r.kind === "chunk");
+  const metaPuts = indexedDbImpl.putLog.filter((r) => r.kind === "meta");
+  assert.equal(chunkPuts.length, 3);
+  assert.equal(metaPuts.length, 3);
+  assert.equal(metaPuts[2].chunks, undefined, "Metadata record must not duplicate chunks array");
+
+  // Failed chunk write leaves state intact.
+  failNextChunk = true;
+  assert.equal(await audioStore.appendChunk("hq0:inc", new Blob(["fail"], { type: "audio/webm" })), false);
+  failNextChunk = false;
+
+  // Failed meta write rolls back the chunk record and leaves state intact.
+  const deletesBefore = indexedDbImpl.deleteLog.length;
+  failNextMeta = true;
+  assert.equal(await audioStore.appendChunk("hq0:inc", new Blob(["meta-fail"], { type: "audio/webm" })), false);
+  failNextMeta = false;
+  assert.ok(indexedDbImpl.deleteLog.length > deletesBefore, "Orphaned chunk should be deleted on meta write failure");
+
+  // Subsequent chunk still succeeds with sequential index and exact size.
+  assert.equal(await audioStore.appendChunk("hq0:inc", new Blob(["-four"], { type: "audio/webm" })), true);
+  const rec = await audioStore.getRecording("hq0:inc");
+  assert.equal(rec?.chunkCount, 4);
+  assert.equal(rec?.size, 18);
+  assert.equal(await rec?.blob?.text(), "one-two-three-four");
+
+  // Active sessions map stays bounded.
+  audioStore.startSession("hq0:s1");
+  audioStore.startSession("hq0:s2");
+  audioStore.startSession("hq0:s3");
+  audioStore.startSession("hq0:s4");
+  assert.ok(audioStore._activeSessionCount() <= 3);
+});
+
+test("mo-6kuonr: touchIndex eviction deletes matching IndexedDB recording and sweepExpired removes stale records", async () => {
+  const storage = createMemoryStorage();
+  const indexedDbImpl = createFakeIndexedDB();
+  let t = 5_000_000;
+  const now = () => t;
+  const audioStore = createVoiceAudioStore({ indexedDbImpl, storageImpl: storage, now });
+
+  for (let i = 0; i < MAX_PERSISTED_THREADS + 2; i += 1) {
+    t += 1;
+    await audioStore.persistBlob(`hq0:ev-${i}`, new Blob([`audio-${i}`], { type: "audio/webm" }));
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(await audioStore.getRecording("hq0:ev-0"), null, "Oldest evicted thread recording should be removed from IDB");
+  assert.ok(await audioStore.getRecording(`hq0:ev-${MAX_PERSISTED_THREADS + 1}`));
+
+  // Expire all existing records and verify sweepExpired cleans them up automatically on open.
+  t += RECOVERY_TTL_MS + 10;
+  const audioStore2 = createVoiceAudioStore({ indexedDbImpl, storageImpl: storage, now });
+  await audioStore2.getRecording("hq0:ev-nonexistent");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(indexedDbImpl.stores.get(VOICE_AUDIO_STORE_NAME)?.size ?? 0, 0);
+
+  // Also verify explicit sweepExpired() returns count of deleted records.
+  await audioStore2.persistBlob("hq0:sweep-explicit", new Blob(["expire-me"], { type: "audio/webm" }));
+  t += RECOVERY_TTL_MS + 10;
+  const swept = await audioStore2.sweepExpired();
+  assert.ok(swept > 0, "Expected explicit sweepExpired() to delete expired records");
+  assert.equal(indexedDbImpl.stores.get(VOICE_AUDIO_STORE_NAME)?.size ?? 0, 0);
+});
+
+test("mo-6kuonr: writeJson evicts oldest thread on QuotaExceededError and retries once", () => {
+  const data = new Map();
+  let thrown = false;
+  const evicted = [];
+  const storage = {
+    getItem: (k) => (data.has(k) ? data.get(k) : null),
+    removeItem: (k) => data.delete(k),
+    setItem: (k, v) => {
+      if (!thrown && k === `${COMPOSER_DRAFT_KEY_PREFIX}hq0:new`) {
+        thrown = true;
+        const err = new Error("quota");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      data.set(k, String(v));
+    },
+  };
+
+  data.set(`${COMPOSER_DRAFT_KEY_PREFIX}hq0:oldest`, JSON.stringify({ ownerKey: "hq0:oldest", text: "old", updatedAt: 100 }));
+  data.set(VOICE_RECOVERY_INDEX_KEY, JSON.stringify({ entries: [{ ownerKey: "hq0:oldest", updatedAt: 100 }] }));
+
+  const ok = persistComposerDraft("hq0:new", "fresh draft", {
+    storageImpl: storage,
+    now: () => 200,
+    onEvict: (k) => evicted.push(k),
+  });
+  assert.equal(ok, true);
+  assert.deepEqual(evicted, ["hq0:oldest"]);
+  assert.equal(data.has(`${COMPOSER_DRAFT_KEY_PREFIX}hq0:oldest`), false);
+  assert.equal(loadComposerDraft("hq0:new", { storageImpl: storage, now: () => 200 })?.text, "fresh draft");
+});
+
+test("mo-6kuonr: latestTextByOwner is deleted after debounce flush so pagehide cannot resurrect cleared draft", async () => {
+  const storage = createMemoryStorage();
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const pane = {
+    dataset: { t3SplitChat: "hq0:resurrect-test" },
+    getAttribute(k) { return k === "data-t3-split-chat" ? "hq0:resurrect-test" : null; },
+  };
+  const composer = {
+    tagName: "TEXTAREA",
+    value: "initial draft",
+    isContentEditable: false,
+    closest(sel) {
+      if (sel.includes("data-t3-split-chat")) return pane;
+      if (sel.includes("data-chat-composer-form")) return pane;
+      return null;
+    },
+    matches() { return false; },
+    dispatchEvent() {},
+  };
+  const doc = {
+    body: { appendChild() {} },
+    createElement: () => ({ style: {}, setAttribute() {}, addEventListener() {}, appendChild() {}, remove() {} }),
+    getElementById: () => null,
+    addEventListener(k, fn) { docListeners.set(k, fn); },
+    removeEventListener(k) { docListeners.delete(k); },
+    querySelectorAll: () => [],
+  };
+  const win = {
+    location: { pathname: "/threads/resurrect-test" },
+    addEventListener(k, fn) { winListeners.set(k, fn); },
+    removeEventListener(k) { winListeners.delete(k); },
+  };
+
+  const cleanup = installComposerDraftPersistence({
+    windowImpl: win,
+    documentImpl: doc,
+    storageImpl: storage,
+    debounceMs: 25,
+  });
+
+  docListeners.get("input")({ target: composer });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(loadComposerDraft("hq0:resurrect-test", { storageImpl: storage })?.text, "initial draft");
+
+  // Simulate another tab clearing the draft.
+  clearComposerDraft("hq0:resurrect-test", { storageImpl: storage });
+  assert.equal(loadComposerDraft("hq0:resurrect-test", { storageImpl: storage }), null);
+
+  // pagehide must NOT resurrect the already-flushed draft.
+  winListeners.get("pagehide")();
+  assert.equal(loadComposerDraft("hq0:resurrect-test", { storageImpl: storage }), null);
+
+  cleanup();
 });

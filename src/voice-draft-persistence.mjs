@@ -24,7 +24,15 @@ export const MAX_VOICE_AUDIO_BYTES = 50 * 1024 * 1024; // 50 MiB per thread
 export const MAX_PERSISTED_THREADS = 30;
 export const RECOVERY_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export const DRAFT_SAVE_DEBOUNCE_MS = 250;
+export const VOICE_TRANSCRIPT_SAVE_DEBOUNCE_MS = 400;
 export const RECOVERY_BANNER_ID = "t3-voice-draft-recovery-banner";
+const AUDIO_CHUNK_KEY_SEP = "::chunk::";
+
+const pendingTranscriptsByOwner = new Map();
+
+function audioChunkKey(ownerKey, seq) {
+  return `${ownerKey}${AUDIO_CHUNK_KEY_SEP}${seq}`;
+}
 
 function getSafeStorage(storageImpl = undefined) {
   if (storageImpl !== undefined) return storageImpl;
@@ -69,13 +77,81 @@ function readJson(storage, key) {
   }
 }
 
-function writeJson(storage, key, value) {
-  if (!storage || typeof storage.setItem !== "function") return false;
+function isQuotaExceededError(err) {
+  if (!err) return false;
+  return (
+    err.name === "QuotaExceededError"
+    || err.name === "NS_ERROR_DOM_QUOTA_REACHED"
+    || err.code === 22
+    || err.code === 1014
+  );
+}
+
+function evictOldestFromIndex(storage, { onEvict = null, excludeKey = null } = {}) {
+  const raw = readJson(storage, VOICE_RECOVERY_INDEX_KEY);
+  const entries = Array.isArray(raw?.entries) ? raw.entries : [];
+  if (entries.length === 0) return false;
+
+  const idx = entries.findIndex(
+    (item) =>
+      item
+      && typeof item.ownerKey === "string"
+      && `${COMPOSER_DRAFT_KEY_PREFIX}${item.ownerKey}` !== excludeKey
+      && `${VOICE_TRANSCRIPT_KEY_PREFIX}${item.ownerKey}` !== excludeKey,
+  );
+  if (idx < 0) return false;
+
+  const [oldest] = entries.splice(idx, 1);
+  if (oldest?.ownerKey) {
+    removeKey(storage, `${COMPOSER_DRAFT_KEY_PREFIX}${oldest.ownerKey}`);
+    removeKey(storage, `${VOICE_TRANSCRIPT_KEY_PREFIX}${oldest.ownerKey}`);
+    notifyEvict(oldest.ownerKey, onEvict);
+  }
   try {
-    storage.setItem(key, JSON.stringify(value));
-    return true;
+    storage.setItem(VOICE_RECOVERY_INDEX_KEY, JSON.stringify({ entries }));
+  } catch {
+    // Best-effort index update under quota pressure.
+  }
+  return true;
+}
+
+function notifyEvict(ownerKey, onEvict) {
+  if (typeof onEvict === "function") {
+    try {
+      onEvict(ownerKey);
+    } catch {
+      // Ignore eviction callback errors.
+    }
+    return;
+  }
+  if (sharedVoiceAudioStore) {
+    void sharedVoiceAudioStore.clearRecording(ownerKey).catch?.(() => {});
+  }
+}
+
+function writeJson(storage, key, value, { onEvict = null } = {}) {
+  if (!storage || typeof storage.setItem !== "function") return false;
+  let serialised;
+  try {
+    serialised = JSON.stringify(value);
   } catch {
     return false;
+  }
+  try {
+    storage.setItem(key, serialised);
+    return true;
+  } catch (err) {
+    if (!isQuotaExceededError(err) || key === VOICE_RECOVERY_INDEX_KEY) {
+      return false;
+    }
+    const evicted = evictOldestFromIndex(storage, { onEvict, excludeKey: key });
+    if (!evicted) return false;
+    try {
+      storage.setItem(key, serialised);
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -96,7 +172,7 @@ function isExpired(record, nowMs) {
   return nowMs - record.updatedAt > RECOVERY_TTL_MS;
 }
 
-function touchIndex(storage, ownerKey, nowMs) {
+function touchIndex(storage, ownerKey, nowMs, { onEvict = null } = {}) {
   const raw = readJson(storage, VOICE_RECOVERY_INDEX_KEY);
   const entries = Array.isArray(raw?.entries) ? raw.entries : [];
   const filtered = entries.filter(
@@ -117,14 +193,15 @@ function touchIndex(storage, ownerKey, nowMs) {
   for (const oldKey of evicted) {
     removeKey(storage, `${COMPOSER_DRAFT_KEY_PREFIX}${oldKey}`);
     removeKey(storage, `${VOICE_TRANSCRIPT_KEY_PREFIX}${oldKey}`);
+    notifyEvict(oldKey, onEvict);
   }
-  writeJson(storage, VOICE_RECOVERY_INDEX_KEY, { entries: filtered });
+  writeJson(storage, VOICE_RECOVERY_INDEX_KEY, { entries: filtered }, { onEvict });
 }
 
 export function persistComposerDraft(
   ownerKey,
   text,
-  { storageImpl = undefined, now = () => Date.now() } = {},
+  { storageImpl = undefined, now = () => Date.now(), onEvict = null } = {},
 ) {
   const key = normaliseOwnerKey(ownerKey);
   const storage = getSafeStorage(storageImpl);
@@ -139,8 +216,8 @@ export function persistComposerDraft(
     ownerKey: key,
     text: bounded,
     updatedAt: nowMs,
-  });
-  if (ok) touchIndex(storage, key, nowMs);
+  }, { onEvict });
+  if (ok) touchIndex(storage, key, nowMs, { onEvict });
   return ok;
 }
 
@@ -172,6 +249,78 @@ export function clearComposerDraft(ownerKey, { storageImpl = undefined } = {}) {
   return removeKey(storage, `${COMPOSER_DRAFT_KEY_PREFIX}${key}`);
 }
 
+function extractTranscriptText(text) {
+  if (typeof text === "string") return text;
+  if (text && typeof text === "object") {
+    return `${typeof text.committed === "string" ? text.committed : ""}${typeof text.tentative === "string" ? text.tentative : ""}`;
+  }
+  return "";
+}
+
+function cancelPendingVoiceTranscript(ownerKey) {
+  const pending = pendingTranscriptsByOwner.get(ownerKey);
+  if (!pending) return;
+  if (pending.timer !== undefined) clearTimeout(pending.timer);
+  pendingTranscriptsByOwner.delete(ownerKey);
+}
+
+export function schedulePersistVoiceTranscript(
+  ownerKey,
+  text,
+  {
+    storageImpl = undefined,
+    now = () => Date.now(),
+    phase = "recording",
+    mimeType = null,
+    hasAudio = null,
+    force = false,
+    onEvict = null,
+    debounceMs = VOICE_TRANSCRIPT_SAVE_DEBOUNCE_MS,
+  } = {},
+) {
+  const key = normaliseOwnerKey(ownerKey);
+  if (!key) return false;
+  const rawText = extractTranscriptText(text);
+  if (!rawText.trim() && !force) return false;
+
+  const existing = pendingTranscriptsByOwner.get(key);
+  if (existing?.timer !== undefined) {
+    clearTimeout(existing.timer);
+  }
+  const entry = {
+    text: rawText,
+    options: { storageImpl, now, phase, mimeType, hasAudio, force, onEvict },
+    timer: undefined,
+  };
+  entry.timer = setTimeout(() => {
+    const current = pendingTranscriptsByOwner.get(key);
+    if (current !== entry) return;
+    pendingTranscriptsByOwner.delete(key);
+    persistVoiceTranscript(key, entry.text, entry.options);
+  }, Math.max(0, debounceMs));
+  pendingTranscriptsByOwner.set(key, entry);
+  return true;
+}
+
+export function flushVoiceTranscript(ownerKey, { storageImpl = undefined } = {}) {
+  const key = normaliseOwnerKey(ownerKey);
+  if (!key) return false;
+  const pending = pendingTranscriptsByOwner.get(key);
+  if (!pending) return false;
+  if (pending.timer !== undefined) clearTimeout(pending.timer);
+  pendingTranscriptsByOwner.delete(key);
+  const opts = storageImpl !== undefined
+    ? { ...pending.options, storageImpl }
+    : pending.options;
+  return persistVoiceTranscript(key, pending.text, opts);
+}
+
+export function flushAllPendingVoiceTranscripts() {
+  for (const ownerKey of [...pendingTranscriptsByOwner.keys()]) {
+    flushVoiceTranscript(ownerKey);
+  }
+}
+
 export function persistVoiceTranscript(
   ownerKey,
   text,
@@ -182,17 +331,17 @@ export function persistVoiceTranscript(
     mimeType = null,
     hasAudio = null,
     force = false,
+    onEvict = null,
   } = {},
 ) {
   const key = normaliseOwnerKey(ownerKey);
   const storage = getSafeStorage(storageImpl);
   if (!key || !storage) return false;
-  const rawText = typeof text === "string"
-    ? text
-    : (text && typeof text === "object"
-      ? `${typeof text.committed === "string" ? text.committed : ""}${typeof text.tentative === "string" ? text.tentative : ""}`
-      : "");
+  const rawText = extractTranscriptText(text);
   if (!rawText.trim() && !force) return false;
+
+  // Cancel any stale pending interim write so it cannot overwrite this write.
+  cancelPendingVoiceTranscript(key);
 
   const existing = readJson(storage, `${VOICE_TRANSCRIPT_KEY_PREFIX}${key}`);
   const effectiveText = rawText.trim()
@@ -208,8 +357,8 @@ export function persistVoiceTranscript(
     hasAudio: typeof hasAudio === "boolean" ? hasAudio : Boolean(existing?.hasAudio),
     updatedAt: nowMs,
   };
-  const ok = writeJson(storage, `${VOICE_TRANSCRIPT_KEY_PREFIX}${key}`, payload);
-  if (ok) touchIndex(storage, key, nowMs);
+  const ok = writeJson(storage, `${VOICE_TRANSCRIPT_KEY_PREFIX}${key}`, payload, { onEvict });
+  if (ok) touchIndex(storage, key, nowMs, { onEvict });
   return ok;
 }
 
@@ -240,8 +389,10 @@ export function loadVoiceTranscript(
 
 export function clearVoiceTranscript(ownerKey, { storageImpl = undefined } = {}) {
   const key = normaliseOwnerKey(ownerKey);
+  if (!key) return false;
+  cancelPendingVoiceTranscript(key);
   const storage = getSafeStorage(storageImpl);
-  if (!key || !storage) return false;
+  if (!storage) return false;
   return removeKey(storage, `${VOICE_TRANSCRIPT_KEY_PREFIX}${key}`);
 }
 
@@ -290,20 +441,116 @@ export function createVoiceAudioStore({
   storageImpl = undefined,
   now = () => Date.now(),
   maxBytes = MAX_VOICE_AUDIO_BYTES,
+  maxActiveSessions = MAX_PERSISTED_THREADS,
 } = {}) {
   let dbPromise = null;
+  let sweptOnOpen = false;
   const activeChunksByOwner = new Map();
+
+  function getAllRecords(db) {
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(VOICE_AUDIO_STORE_NAME, "readonly");
+        const store = tx.objectStore(VOICE_AUDIO_STORE_NAME);
+        if (typeof store.getAll === "function") {
+          const req = store.getAll();
+          req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+          req.onerror = () => resolve([]);
+          tx.onerror = () => resolve([]);
+          return;
+        }
+        resolve([]);
+      } catch {
+        resolve([]);
+      }
+    });
+  }
+
+  async function deleteKeys(db, keys) {
+    if (!keys.length) return true;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(VOICE_AUDIO_STORE_NAME, "readwrite");
+        const store = tx.objectStore(VOICE_AUDIO_STORE_NAME);
+        let remaining = keys.length;
+        let ok = true;
+        const done = () => {
+          remaining -= 1;
+          if (remaining === 0) resolve(ok);
+        };
+        for (const k of keys) {
+          const req = store.delete(k);
+          req.onsuccess = done;
+          req.onerror = () => {
+            ok = false;
+            done();
+          };
+        }
+        tx.onerror = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  }
+
+  async function sweepExpiredInternal(db) {
+    const records = await getAllRecords(db);
+    if (!records.length) return 0;
+    const nowMs = now();
+    const toDelete = new Set();
+    for (const record of records) {
+      if (!record || typeof record.ownerKey !== "string") continue;
+      if (!isExpired(record, nowMs)) continue;
+      toDelete.add(record.ownerKey);
+      if (record.kind !== "chunk" && typeof record.chunkCount === "number" && record.chunkCount > 0) {
+        for (let i = 0; i < record.chunkCount; i += 1) {
+          toDelete.add(audioChunkKey(record.ownerKey, i));
+        }
+      }
+    }
+    if (toDelete.size === 0) return 0;
+    await deleteKeys(db, [...toDelete]);
+    return toDelete.size;
+  }
 
   function getDb() {
     if (!dbPromise) {
       const idb = getSafeIndexedDb(indexedDbImpl);
       if (!idb) return Promise.resolve(null);
-      dbPromise = openAudioDatabase(idb).catch(() => {
-        dbPromise = null;
-        return null;
-      });
+      dbPromise = openAudioDatabase(idb)
+        .then((db) => {
+          if (db && !sweptOnOpen) {
+            sweptOnOpen = true;
+            void sweepExpiredInternal(db).catch(() => {});
+          }
+          return db;
+        })
+        .catch(() => {
+          dbPromise = null;
+          return null;
+        });
     }
     return dbPromise;
+  }
+
+  async function sweepExpired() {
+    const db = await getDb();
+    if (!db) return 0;
+    return sweepExpiredInternal(db);
+  }
+
+  function boundActiveSessions(keepKey) {
+    if (activeChunksByOwner.has(keepKey)) {
+      const existing = activeChunksByOwner.get(keepKey);
+      activeChunksByOwner.delete(keepKey);
+      activeChunksByOwner.set(keepKey, existing);
+      return;
+    }
+    while (activeChunksByOwner.size >= maxActiveSessions) {
+      const oldestKey = activeChunksByOwner.keys().next().value;
+      if (oldestKey === undefined) break;
+      activeChunksByOwner.delete(oldestKey);
+    }
   }
 
   async function writeRecord(record) {
@@ -343,27 +590,28 @@ export function createVoiceAudioStore({
   async function deleteRecord(ownerKey) {
     const db = await getDb();
     if (!db) return false;
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction(VOICE_AUDIO_STORE_NAME, "readwrite");
-        const store = tx.objectStore(VOICE_AUDIO_STORE_NAME);
-        const req = store.delete(ownerKey);
-        req.onsuccess = () => resolve(true);
-        req.onerror = () => resolve(false);
-        tx.onerror = () => resolve(false);
-      } catch {
-        resolve(false);
-      }
-    });
+    return deleteKeys(db, [ownerKey]);
+  }
+
+  async function deleteRecordingAndChunks(ownerKey, knownChunkCount = 0) {
+    const db = await getDb();
+    if (!db) return false;
+    const keys = [ownerKey];
+    for (let i = 0; i < knownChunkCount; i += 1) {
+      keys.push(audioChunkKey(ownerKey, i));
+    }
+    return deleteKeys(db, keys);
   }
 
   function startSession(ownerKey, { mimeType = "audio/webm" } = {}) {
     const key = normaliseOwnerKey(ownerKey);
     if (!key) return false;
+    boundActiveSessions(key);
     activeChunksByOwner.set(key, {
-      chunks: [],
+      nextSeq: 0,
       size: 0,
       mimeType: typeof mimeType === "string" && mimeType ? mimeType : "audio/webm",
+      updatedAt: now(),
     });
     return true;
   }
@@ -378,43 +626,72 @@ export function createVoiceAudioStore({
 
     let session = activeChunksByOwner.get(key);
     if (!session) {
+      boundActiveSessions(key);
       session = {
-        chunks: [],
+        nextSeq: 0,
         size: 0,
         mimeType: mimeType || chunk.type || "audio/webm",
+        updatedAt: now(),
       };
       activeChunksByOwner.set(key, session);
+    } else {
+      // Refresh LRU position.
+      boundActiveSessions(key);
     }
-    if (mimeType) session.mimeType = mimeType;
-    else if (chunk.type) session.mimeType = chunk.type;
-
-    if (session.size + chunkSize > maxBytes) {
+    const resolvedMime = mimeType || chunk.type || session.mimeType || "audio/webm";
+    const nextSize = session.size + chunkSize;
+    if (nextSize > maxBytes) {
       return false;
     }
 
-    session.chunks.push(chunk);
-    session.size += chunkSize;
-
+    const seq = session.nextSeq;
     const nowMs = now();
-    const record = {
-      ownerKey: key,
-      mimeType: session.mimeType,
-      size: session.size,
-      chunkCount: session.chunks.length,
-      chunks: session.chunks.slice(),
+    const chunkKey = audioChunkKey(key, seq);
+    const chunkRecord = {
+      ownerKey: chunkKey,
+      kind: "chunk",
+      parentOwnerKey: key,
+      seq,
+      data: chunk,
+      size: chunkSize,
       updatedAt: nowMs,
     };
-    const saved = await writeRecord(record);
-    if (saved) {
-      persistVoiceTranscript(key, "", {
-        storageImpl,
-        now,
-        mimeType: session.mimeType,
-        hasAudio: true,
-        force: true,
-      });
+    const chunkSaved = await writeRecord(chunkRecord);
+    if (!chunkSaved) {
+      return false;
     }
-    return saved;
+
+    const metaRecord = {
+      ownerKey: key,
+      kind: "meta",
+      mimeType: resolvedMime,
+      size: nextSize,
+      chunkCount: seq + 1,
+      updatedAt: nowMs,
+    };
+    const metaSaved = await writeRecord(metaRecord);
+    if (!metaSaved) {
+      // Roll back the orphaned chunk write and leave in-memory session untouched.
+      await deleteRecord(chunkKey);
+      return false;
+    }
+
+    session.nextSeq = seq + 1;
+    session.size = nextSize;
+    session.mimeType = resolvedMime;
+    session.updatedAt = nowMs;
+
+    persistVoiceTranscript(key, "", {
+      storageImpl,
+      now,
+      mimeType: resolvedMime,
+      hasAudio: true,
+      force: true,
+      onEvict: (oldKey) => {
+        void clearRecording(oldKey);
+      },
+    });
+    return true;
   }
 
   async function persistBlob(ownerKey, blob, { mimeType = null } = {}) {
@@ -426,25 +703,64 @@ export function createVoiceAudioStore({
     if (size <= 0 || size > maxBytes) return false;
     const resolvedMime = mimeType || blob.type || "audio/webm";
     const nowMs = now();
-    const record = {
+    const prevMeta = await readRecord(key);
+    const prevChunkCount = typeof prevMeta?.chunkCount === "number" ? prevMeta.chunkCount : 0;
+
+    const chunkKey = audioChunkKey(key, 0);
+    const chunkSaved = await writeRecord({
+      ownerKey: chunkKey,
+      kind: "chunk",
+      parentOwnerKey: key,
+      seq: 0,
+      data: blob,
+      size,
+      updatedAt: nowMs,
+    });
+    if (!chunkSaved) return false;
+
+    const metaSaved = await writeRecord({
       ownerKey: key,
+      kind: "meta",
       mimeType: resolvedMime,
       size,
       chunkCount: 1,
-      chunks: [blob],
       updatedAt: nowMs,
-    };
-    const saved = await writeRecord(record);
-    if (saved) {
-      persistVoiceTranscript(key, "", {
-        storageImpl,
-        now,
-        mimeType: resolvedMime,
-        hasAudio: true,
-        force: true,
-      });
+    });
+    if (!metaSaved) {
+      await deleteRecord(chunkKey);
+      return false;
     }
-    return saved;
+
+    if (prevChunkCount > 1) {
+      const db = await getDb();
+      if (db) {
+        const extraKeys = [];
+        for (let i = 1; i < prevChunkCount; i += 1) {
+          extraKeys.push(audioChunkKey(key, i));
+        }
+        void deleteKeys(db, extraKeys);
+      }
+    }
+
+    boundActiveSessions(key);
+    activeChunksByOwner.set(key, {
+      nextSeq: 1,
+      size,
+      mimeType: resolvedMime,
+      updatedAt: nowMs,
+    });
+
+    persistVoiceTranscript(key, "", {
+      storageImpl,
+      now,
+      mimeType: resolvedMime,
+      hasAudio: true,
+      force: true,
+      onEvict: (oldKey) => {
+        void clearRecording(oldKey);
+      },
+    });
+    return true;
   }
 
   async function getRecording(ownerKey) {
@@ -452,18 +768,32 @@ export function createVoiceAudioStore({
     if (!key) return null;
     const record = await readRecord(key);
     if (!record) return null;
+    const expectedCount = typeof record.chunkCount === "number" ? record.chunkCount : 0;
     if (isExpired(record, now())) {
-      await deleteRecord(key);
+      await deleteRecordingAndChunks(key, expectedCount);
       return null;
     }
-    const chunks = Array.isArray(record.chunks) ? record.chunks : [];
+    let chunks;
+    if (Array.isArray(record.chunks)) {
+      // Legacy inline-chunk record compatibility.
+      chunks = record.chunks;
+    } else {
+      const reads = [];
+      for (let i = 0; i < expectedCount; i += 1) {
+        reads.push(readRecord(audioChunkKey(key, i)));
+      }
+      const chunkRecords = await Promise.all(reads);
+      chunks = chunkRecords
+        .filter((item) => item && item.data !== undefined)
+        .map((item) => item.data);
+    }
     const blob = buildBlobFromChunks(chunks, record.mimeType || "audio/webm")
       ?? (chunks.length === 1 ? chunks[0] : null);
     return {
       ownerKey: key,
       mimeType: record.mimeType || "audio/webm",
       size: typeof record.size === "number" ? record.size : 0,
-      chunkCount: typeof record.chunkCount === "number" ? record.chunkCount : chunks.length,
+      chunkCount: expectedCount || chunks.length,
       chunks,
       blob,
       updatedAt: record.updatedAt,
@@ -473,8 +803,13 @@ export function createVoiceAudioStore({
   async function clearRecording(ownerKey) {
     const key = normaliseOwnerKey(ownerKey);
     if (!key) return false;
+    const session = activeChunksByOwner.get(key);
     activeChunksByOwner.delete(key);
-    return deleteRecord(key);
+    const meta = await readRecord(key);
+    const metaCount = typeof meta?.chunkCount === "number" ? meta.chunkCount : 0;
+    const sessionCount = typeof session?.nextSeq === "number" ? session.nextSeq : 0;
+    const maxCount = Math.max(metaCount, sessionCount);
+    return deleteRecordingAndChunks(key, maxCount);
   }
 
   function attachMediaRecorder(ownerKey, recorder) {
@@ -500,7 +835,9 @@ export function createVoiceAudioStore({
     persistBlob,
     getRecording,
     clearRecording,
+    sweepExpired,
     attachMediaRecorder,
+    _activeSessionCount: () => activeChunksByOwner.size,
     _toUint8Array: toUint8Array,
   };
 }
@@ -739,6 +1076,7 @@ export function installComposerDraftPersistence({
     }
     if (!latestTextByOwner.has(ownerKey)) return;
     const text = latestTextByOwner.get(ownerKey);
+    latestTextByOwner.delete(ownerKey);
     persistComposerDraft(ownerKey, text, { storageImpl, now });
   }
 
@@ -746,6 +1084,7 @@ export function installComposerDraftPersistence({
     for (const ownerKey of [...latestTextByOwner.keys()]) {
       flushOwner(ownerKey);
     }
+    flushAllPendingVoiceTranscripts();
   }
 
   function scheduleSave(ownerKey, text) {
@@ -754,7 +1093,11 @@ export function installComposerDraftPersistence({
     if (prev !== undefined) clearTimeout(prev);
     const timer = setTimeout(() => {
       timersByOwner.delete(ownerKey);
-      persistComposerDraft(ownerKey, text, { storageImpl, now });
+      const pendingText = latestTextByOwner.get(ownerKey);
+      latestTextByOwner.delete(ownerKey);
+      if (pendingText !== undefined) {
+        persistComposerDraft(ownerKey, pendingText, { storageImpl, now });
+      }
     }, Math.max(0, debounceMs));
     timersByOwner.set(ownerKey, timer);
   }

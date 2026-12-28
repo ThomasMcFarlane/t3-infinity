@@ -13,7 +13,9 @@
 import { WIDGET_PROTOCOL } from "./t3-composer-bridge.mjs";
 import {
   clearThreadVoiceRecovery,
+  flushVoiceTranscript,
   persistVoiceTranscript,
+  schedulePersistVoiceTranscript,
 } from "./voice-draft-persistence.mjs";
 
 export const ALLOWED_VOICE_REQUEST_ACTIONS = Object.freeze(["toggle", "start", "stop"]);
@@ -897,6 +899,8 @@ export function createVoiceDockStore({
         && bound.targetId === activeTarget.targetId) clearActiveVoiceTarget("completed");
     if (reason === "completed" || reason === "cancelled") {
       void clearThreadVoiceRecovery(resolvedChatKey);
+    } else {
+      flushVoiceTranscript(resolvedChatKey);
     }
     return postVoiceStateToTarget(bound, {
       phase,
@@ -1072,11 +1076,18 @@ export function createVoiceDockStore({
     if (typeof resolvedText !== "string") return false;
     const trimmed = final ? resolvedText.trim() : resolvedText;
     if (!trimmed) return false;
-    // Persist live/final voice transcript durably so reloads never lose it.
-    persistVoiceTranscript(resolvedChatKey, trimmed, {
-      phase: final ? "transcribing" : "recording",
-      now,
-    });
+    // Persist final transcripts immediately; debounce interim streaming updates.
+    if (final) {
+      persistVoiceTranscript(resolvedChatKey, trimmed, {
+        phase: "transcribing",
+        now,
+      });
+    } else {
+      schedulePersistVoiceTranscript(resolvedChatKey, trimmed, {
+        phase: "recording",
+        now,
+      });
+    }
 
     if (target.isNative) {
       try {
@@ -1183,7 +1194,7 @@ export function createVoiceDockStore({
     const levelChanged = nextLevel !== prevAct.level;
     if (!transcriptChanged && !levelChanged) return;
     if (transcriptChanged && nextTranscript) {
-      persistVoiceTranscript(resolvedChatKey, nextTranscript, {
+      schedulePersistVoiceTranscript(resolvedChatKey, nextTranscript, {
         phase: voiceStatusByChat.get(resolvedChatKey)?.snapshot?.phase ?? "recording",
         now,
       });
