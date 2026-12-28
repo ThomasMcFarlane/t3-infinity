@@ -85,6 +85,7 @@ def transform_html_render_open_link(code: str) -> str:
 
 def patch_html_render_links(patch, add_module):
     add_module("html-render-thread-links.mjs", "html-render-thread-links.mjs")
+    add_module("theme-store.mjs", "theme-store.mjs")
     patch(
         "pageScrollController",
         [transform_html_render_open_link],

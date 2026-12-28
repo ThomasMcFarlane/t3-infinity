@@ -1572,7 +1572,7 @@ test("CustomGroupCreator modal includes Compact mode checkbox and persists initi
   });
 });
 
-test("sectionDragWrap renders hover three-dot menu button with no star icon across ALL sections", () => {
+test("sectionDragWrap renders only sort and three-dot menu buttons across all sections", () => {
   withMemoryStorage(() => {
     const jsx = (type, props, key) => ({ type, props, key });
     const grp = createCustomGroup("Triage");
@@ -1582,11 +1582,8 @@ test("sectionDragWrap renders hover three-dot menu button with no star icon acro
       const wrap = sectionDragWrap(jsx, id, "hdr");
       const actions = wrap.props.children[1];
       assert.ok(actions, `expected action wrapper for section ${id}`);
-      const [inputLevelBtn, sortBtn, menuBtn] = actions.props.children;
-      assert.equal(inputLevelBtn.type, "button");
-      assert.equal(inputLevelBtn.props["data-t3-section-input-level-btn"], id);
-      assert.equal(inputLevelBtn.props["aria-pressed"], false);
-      assert.match(inputLevelBtn.props.className, /\bt3-section-input-level-btn\b/);
+      assert.equal(actions.props.children.length, 2);
+      const [sortBtn, menuBtn] = actions.props.children;
       assert.equal(sortBtn.type, "button");
       assert.equal(sortBtn.props["data-t3-section-sort"], id);
       assert.equal(sortBtn.props["aria-haspopup"], "menu");
@@ -1645,7 +1642,7 @@ test("sectionDragWrap renders hover three-dot menu button with no star icon acro
 
     // Verify sort button click handler opens sort popover, sets aria-expanded, and re-click closes it.
     const wrap = sectionDragWrap(jsx, "everything", "hdr");
-    const [, sortBtn] = wrap.props.children[1].props.children;
+    const [sortBtn] = wrap.props.children[1].props.children;
     let sortStopped = false;
     let sortBlurred = false;
     sortBtn.props.onClick({
@@ -1660,7 +1657,7 @@ test("sectionDragWrap renders hover three-dot menu button with no star icon acro
     assert.equal(getSidebarState().openMenu?.id, "everything");
     assert.equal(getSidebarState().openMenu?.kind, "sort");
     const wrapOpen = sectionDragWrap(jsx, "everything", "hdr");
-    const [, sortBtnOpen, menuBtnOpen] = wrapOpen.props.children[1].props.children;
+    const [sortBtnOpen, menuBtnOpen] = wrapOpen.props.children[1].props.children;
     assert.equal(sortBtnOpen.props["aria-expanded"], true);
     assert.equal(menuBtnOpen.props["aria-expanded"], false);
     toggleSectionSortMenu("everything");
