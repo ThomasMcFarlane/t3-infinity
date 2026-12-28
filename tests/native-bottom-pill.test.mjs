@@ -29,6 +29,7 @@ import {
   isMomentoAttachmentUrl,
   buildFeedItems,
   isMomentoBottomPillWidget,
+  normalizeMomentoQuestion,
   parseSseChunk,
   partitionScopedIssues,
   promptHasMarkdownReview,
@@ -66,6 +67,7 @@ import {
   formatElapsedClock,
   formatExpiryCountdown,
   formatFallbackThreadLabel,
+  formatQuestionAskedTime,
   formatGrantScope,
   isSyntheticProjectValue,
   mergeHydratedQuestions,
@@ -196,6 +198,61 @@ function findNodes(tree, predicate, out = []) {
 function findOne(tree, predicate) {
   return findNodes(tree, predicate)[0] ?? null;
 }
+
+test("mo-o882kq: preserve structured created_at and format safe relative asked times", () => {
+  const createdAt = "2026-12-28T03:00:00.000Z";
+  const source = { id: "q-time", created_at: createdAt, title: "Question" };
+  const normalized = normalizeMomentoQuestion(source);
+  assert.notEqual(normalized, source);
+  assert.equal(normalized.created_at, createdAt);
+  assert.equal(normalized.id, source.id);
+
+  const now = Date.parse("2026-12-28T04:00:00.000Z");
+  assert.equal(formatQuestionAskedTime("2026-12-28T03:59:40.000Z", now)?.label, "just now");
+  assert.equal(formatQuestionAskedTime("2026-12-28T03:59:00.000Z", now)?.label, "1m ago");
+  assert.equal(formatQuestionAskedTime("2026-12-28T02:00:00.000Z", now)?.label, "2h ago");
+  assert.equal(formatQuestionAskedTime("2026-12-25T04:00:00.000Z", now)?.label, "3d ago");
+  assert.equal(formatQuestionAskedTime("2026-12-28T05:00:00.000Z", now)?.label, "just now");
+  assert.equal(formatQuestionAskedTime("not-a-date", now), null);
+  assert.equal(formatQuestionAskedTime(null, now), null);
+  assert.match(formatQuestionAskedTime(createdAt, now)?.title ?? "", /ICT/);
+  assert.match(formatQuestionAskedTime(createdAt, now)?.title ?? "", /UTC/);
+});
+
+test("mo-o882kq: reject calendar rollover before applying the timestamp offset", () => {
+  for (const invalid of ["2026-02-30", "2026-02-30T12:34:56Z", "2025-02-29T01:00:00+07:00", "2026-04-31"]) {
+    assert.equal(formatQuestionAskedTime(invalid), null, invalid);
+  }
+  assert.equal(formatQuestionAskedTime("2024-02-29T01:00:00+07:00")?.iso, "2024-02-28T18:00:00.000Z");
+  assert.equal(formatQuestionAskedTime("2026-12-31T23:00:00-03:00")?.iso, "2027-01-01T02:00:00.000Z");
+});
+
+test("mo-o882kq: invalid timestamps omit the asked-time label", () => {
+  const now = Date.parse("2026-12-28T04:00:00.000Z");
+  for (const createdAt of [8640000000000001, -8640000000000001, NaN, Infinity, "not-a-date"]) {
+    assert.equal(formatQuestionAskedTime(createdAt, now), null, `invalid timestamp ${String(createdAt)} must be omitted`);
+  }
+});
+
+test("mo-o882kq: reserve the full width of 100d ago and 1000d ago in question rows", () => {
+  for (const days of [100, 1000]) {
+    assert.equal(formatQuestionAskedTime(0, days * 86_400_000)?.label, days + "d ago");
+  }
+  const cssPath = path.join(__dirname, "../src/native-bottom-pill.css");
+  const css = fs.readFileSync(cssPath, "utf8");
+  assert.doesNotMatch(css, /\.ast-row\s+time\s*[,{}]/, "a descendant rule would also cap nested timestamps");
+  assert.match(css, /\.ast-row-main\s*\{[^}]*min-width:\s*0;/, "title and project must be able to shrink");
+  assert.match(
+    css,
+    /\.t3-native-bottom-pill \[data-t3-pill-question-row\] \.ast-row-meta\s*\{[^}]*flex-shrink:\s*0;[^}]*max-width:\s*none;/s,
+    "question row metadata must keep its intrinsic width",
+  );
+  assert.match(
+    css,
+    /\.t3-native-bottom-pill \.ast-question-asked-time\s*\{[^}]*flex:\s*none;[^}]*max-width:\s*none;[^}]*white-space:\s*nowrap/s,
+    "asked timestamps must stay unbroken and non-shrinking",
+  );
+});
 
 function openApprovalRow(tree, renderFn, key) {
   const row = key
@@ -3369,7 +3426,8 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
   const questions = [
     {
       id: "q-md-1",
-      title: "Install Python extras for mo-f38sfu",
+      created_at: new Date(Date.now() - (2 * 60 * 60 * 1000)).toISOString(),
+      title: "Install Python extras for mo-f38sfu with a deliberately long question title that must yield to the asked timestamp metadata without clipping the timestamp",
       status: "open",
       project: "DynacomSolutions/.cluster",
       issue_id: "mo-f38sfu",
@@ -3388,6 +3446,7 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
     },
     {
       id: "q-md-2",
+      created_at: new Date(Date.now() - (3 * 24 * 60 * 60 * 1000)).toISOString(),
       title: "Second open question",
       status: "open",
       project: "DynacomSolutions/Momento",
@@ -3437,7 +3496,11 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
   const rows = findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-question-row"]));
   assert.equal(rows.length, 2);
   assert.ok(findOne(rows[0], (n) => n.type === "img" && n.props?.src === "data:image/png;base64,CLUSTER"), "Compact row renders real project favicon");
-  assert.equal(findOne(rows[0], (n) => n.props?.className === "ast-row-meta")?.props?.children, "1 question");
+  assert.match(collectText(findOne(rows[0], (n) => n.type === "b")), /deliberately long question title/);
+  const rowMeta = findOne(rows[0], (n) => n.props?.className === "ast-row-meta");
+  assert.equal(rowMeta?.props?.children?.[0]?.props?.children, "2h ago", "question list row renders asked age");
+  assert.equal(rowMeta?.props?.children?.[1], "1 question");
+  assert.match(rowMeta?.props?.children?.[0]?.props?.title ?? "", /ICT/);
 
   // 2. Click first question -> opens wide single detail view with < All (2) and Right panel button
   rows[0].props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -3447,6 +3510,8 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
   const backBtn = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
   assert.ok(backBtn);
   assert.match(JSON.stringify(backBtn), /All \(2\)/);
+  const detailAskedTime = findOne(tree, (n) => n.type === "time" && n.props?.className?.includes("ast-question-asked-time-detail"));
+  assert.equal(detailAskedTime?.props?.children, "2h ago", "question detail header renders asked age");
 
   const rpBtn = findOne(tree, (n) => n.props?.["data-t3-pill-right-panel"] === "true");
   assert.ok(rpBtn, "Right panel button must render in question detail view");
@@ -3760,12 +3825,15 @@ test("mo-pqkcym Req 10: SSE question.* events immediately update NativeBottomPil
         thread_key: "hq0:t-1",
         prompts: [{ id: "p-1", prompt: "Proceed?", options: [{ id: "yes", label: "Yes" }], allow_free_text: true }],
       },
+      created_at: "2099-01-01T00:00:00.000Z",
     },
     "10",
     "question.created",
   );
   tree = renderPill();
   assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "q-sse-new"), "question.created adds question immediately");
+  const sseAskedTime = findOne(tree, (n) => n.type === "time" && n.props?.className === "ast-question-asked-time");
+  assert.equal(sseAskedTime?.props?.dateTime, "2099-01-01T00:00:00.000Z", "flat SSE created_at must survive nested question payload merging");
   const createdEntries = attentionStore.getNeedsInputForChat("hq0:t-1");
   assert.equal(createdEntries.length, 1);
   assert.equal(createdEntries[0].state, "needs_input");
@@ -3781,6 +3849,50 @@ test("mo-pqkcym Req 10: SSE question.* events immediately update NativeBottomPil
   assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "q-sse-new"), null, "question.answered removes question immediately");
   assert.equal(attentionStore.getNeedsInputForChat("hq0:t-1").length, 0, "question.answered clears sidebar badge immediately");
   assert.ok(refreshCalls >= 2, "SSE lifecycle events also trigger background refresh");
+
+  const flatEvent = {
+    kind: "question.opened",
+    question_id: "q-flat",
+    title: "Choose a report",
+    thread_key: "hq0:t-1",
+    created_at: "2026-12-28T01:00:00.000Z",
+  };
+  capturedOnEvent(flatEvent, "12", "question.opened");
+  const flatRow = findOne(renderPill(), (n) => n.props?.["data-t3-pill-question-row"] === "q-flat");
+  assert.equal(findOne(flatRow, (n) => n.type === "time")?.props.dateTime, flatEvent.created_at);
+
+  const after = { question_id: "q-nested", created_at: "2026-12-28T00:00:00.000Z" };
+  capturedOnEvent({ ...flatEvent, question_id: after.question_id, after }, "13", "question.opened");
+  const nestedRow = findOne(renderPill(), (n) => n.props?.["data-t3-pill-question-row"] === after.question_id);
+  assert.equal(findOne(nestedRow, (n) => n.type === "time")?.props.dateTime, after.created_at);
+
+  // No refresh can resolve during this synchronous sequence. Keep the hydrated
+  // title and prompts even when the flat event only supplies a new timestamp.
+  const existing = {
+    id: "q-existing",
+    title: "Original title",
+    thread_key: flatEvent.thread_key,
+    prompts: [{ id: "a", prompt: "First?" }, { id: "b", prompt: "Second?" }],
+  };
+  capturedOnEvent({ question: existing }, "14", "question.opened");
+  const existingRow = () => {
+    const rows = findNodes(renderPill(), (n) => n.props?.["data-t3-pill-question-row"] === existing.id);
+    assert.equal(rows.length, 1);
+    assert.match(collectText(rows[0]), /Original title/);
+    assert.match(collectText(rows[0]), /2 questions/);
+    return rows[0];
+  };
+  const currentStamp = () => findOne(existingRow(), (n) => n.type === "time")?.props.dateTime;
+  assert.equal(currentStamp(), undefined);
+  const update = { question_id: existing.id, title: "Partial event" };
+  capturedOnEvent({ ...update, created_at: flatEvent.created_at }, "15", "question.opened");
+  assert.equal(currentStamp(), flatEvent.created_at);
+  capturedOnEvent({ ...update, created_at: after.created_at }, "16", "question.created");
+  assert.equal(currentStamp(), after.created_at);
+  capturedOnEvent(update, "17", "question.opened");
+  capturedOnEvent({ ...update, created_at: "2026-02-30" }, "18", "question.created");
+  capturedOnEvent({ ...update, created_at: 8640000000000001 }, "19", "question.opened");
+  assert.equal(currentStamp(), after.created_at);
 
   // Unmount cleanly aborts and calls stopLive() for every startLiveUpdates() call (zero leaked streams)
   host.cleanup();
@@ -7651,10 +7763,11 @@ test("mo-tda0su: expanded native bottom pill opens out of document flow as an up
   assert.match(pillCss, /@media\s*\(max-width:\s*400px\)\s*\{[\s\S]*?--t3-np-pad-top:\s*4px;[\s\S]*?--t3-np-pad-x:\s*4px;[\s\S]*?--t3-np-pad-bottom:\s*6px;/);
 });
 
-test("mo-ug8ly5 / mo-z8aefy: all tabs open lists first with one or multiple items and precede paused sync, voice and chevron", async () => {
+test("mo-ug8ly5 / mo-z8aefy / mo-o882kq: all tabs open lists first with one or multiple items and precede paused sync, voice and chevron", async () => {
   const makeQuestion = (id, title) => ({
     id,
     title,
+    created_at: "2026-12-28T01:00:00.000Z",
     status: "open",
     project: "ThomasMcFarlane/t3-infinity",
     thread_key: "hq0:t-lf",
@@ -7753,6 +7866,13 @@ test("mo-ug8ly5 / mo-z8aefy: all tabs open lists first with one or multiple item
       };
       clickTab();
       assert.ok(findOne(tree, (n) => n.props?.[`data-t3-pill-${list}-list`]), `${label}: ${tab} opens its list`);
+      if (tab === "input") {
+        assert.equal(findNodes(tree, (n) => n.props?.className === "ast-question-asked-time").length, expectedQuestionCount);
+        live.onEvent({ question_id: questions[0].id, created_at: "2026-12-27T10:00:00Z" }, "1", "question.opened");
+        tree = render();
+        assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-questions-list"]), "timestamp updates keep the list open");
+        assert.ok(findOne(tree, (n) => n.type === "time" && n.props.dateTime === "2026-12-27T10:00:00.000Z"));
+      }
       assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]), null, "no detail was selected");
       for (const detail of ["approval", "question", "task"]) {
         assert.equal(findOne(tree, (n) => n.props?.[`data-t3-pill-${detail}-detail`]), null,
