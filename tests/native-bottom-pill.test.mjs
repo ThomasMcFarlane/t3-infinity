@@ -15153,7 +15153,12 @@ test("mo-ajjo9e R2-1: switching projectName without projectKey clears previous p
   host.cleanup();
 });
 
-test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated onRefresh events arrive", async () => {
+test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated onRefresh events arrive", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+  const advance = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+  };
   const host = makeStatefulReact();
   let onRefresh;
   let shouldFail = false;
@@ -15208,19 +15213,19 @@ test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated
   };
 
   renderPill();
-  await new Promise((r) => setTimeout(r, 15));
+  await advance(0);
   assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
 
   shouldFail = true;
   const callsBeforeOutage = calls;
   onRefresh();
-  await new Promise((r) => setTimeout(r, 5));
+  await advance(5);
   // Fire repeated unrelated onRefresh calls while silent retry backoff is active.
   for (let i = 0; i < 6; i += 1) {
-    await new Promise((r) => setTimeout(r, 5));
+    await advance(5);
     onRefresh();
   }
-  await new Promise((r) => setTimeout(r, 220));
+  for (const delay of retryDelays) await advance(delay);
   const callsDuringOutage = calls - callsBeforeOutage;
 
   assert.ok(
