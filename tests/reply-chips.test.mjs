@@ -269,6 +269,77 @@ test("parseReplyBlocks splits inline leading markers including consecutive Inbox
   ]);
 });
 
+test("parseReplyBlocks consumes consecutive reply markers without leaking raw syntax", () => {
+  const ownerRepro = '[[reply:"Is INIX just that much fucking slower"]] [[reply:"caching everything moving forward"]] iNIX Orchestrator is auditing...';
+  const expected = [
+    { reply: { id: null, quote: "Is INIX just that much fucking slower" }, markdown: "" },
+    { reply: { id: null, quote: "caching everything moving forward" }, markdown: "iNIX Orchestrator is auditing..." },
+  ];
+  assert.deepEqual(parseReplyBlocks(ownerRepro), expected);
+  assert.deepEqual(parseReplyBlocks('[[reply:"a"]]\n[[reply:"b"]]\n[[reply:"c"]]\nbody'), [
+    { reply: { id: null, quote: "a" }, markdown: "" },
+    { reply: { id: null, quote: "b" }, markdown: "" },
+    { reply: { id: null, quote: "c" }, markdown: "body" },
+  ]);
+  assert.deepEqual(parseReplyBlocks('[[reply:"a"]][[reply:"b"]][[reply:"c"]]body'), [
+    { reply: { id: null, quote: "a" }, markdown: "" },
+    { reply: { id: null, quote: "b" }, markdown: "" },
+    { reply: { id: null, quote: "c" }, markdown: "body" },
+  ]);
+});
+
+test("parseReplyBlocks handles inline, escaped, smart and single-quoted markers", () => {
+  assert.deepEqual(parseReplyBlocks('Before [[reply:"middle"]] after'), [
+    { reply: null, markdown: "Before" },
+    { reply: { id: null, quote: "middle" }, markdown: "after" },
+  ]);
+  assert.deepEqual(parseReplyBlocks('[[reply:\"escaped\"]] [[reply:“smart quotes”]] [[reply:\'single quotes\']] body'), [
+    { reply: { id: null, quote: "escaped" }, markdown: "" },
+    { reply: { id: null, quote: "smart quotes" }, markdown: "" },
+    { reply: { id: null, quote: "single quotes" }, markdown: "body" },
+  ]);
+  assert.deepEqual(parseReplyBlocks('\\[[reply:"markdown escaped"]] body'), [
+    { reply: { id: null, quote: "markdown escaped" }, markdown: "body" },
+  ]);
+});
+
+test("parseReplyBlocks preserves literal inline and fenced code examples", () => {
+  const text = [
+    'Use `[[reply:"inline example"]]` here.',
+    "```markdown",
+    '[[reply:"fenced example"]]',
+    "```",
+    '[[reply:"real reply"]] Done.',
+  ].join("\n");
+  assert.deepEqual(parseReplyBlocks(text), [
+    {
+      reply: null,
+      markdown: [
+        'Use `[[reply:"inline example"]]` here.',
+        "```markdown",
+        '[[reply:"fenced example"]]',
+        "```",
+      ].join("\n"),
+    },
+    { reply: { id: null, quote: "real reply" }, markdown: "Done." },
+  ]);
+});
+
+test("AssistantReplyBlocks renders one chip per consecutive token and no raw marker text", () => {
+  const markdown = [];
+  const tree = AssistantReplyBlocks({
+    text: '[[reply:"a"]] [[reply:"b"]] body',
+    timelineEntries: [],
+    renderMarkdown: (value) => {
+      markdown.push(value);
+      return { type: "ChatMarkdown", props: { text: value } };
+    },
+  });
+  assert.equal(tree.props.children.length, 2);
+  assert.equal(tree.props.children.filter((child) => child.props.children?.[0]?.type === "button").length, 2);
+  assert.equal(markdown.join("\n").includes("[[reply:"), false);
+});
+
 test("parseReplyBlocks ignores inline markers inside fenced code blocks and backtick spans", () => {
   const md = [
     "```markdown",

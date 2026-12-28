@@ -19,9 +19,6 @@ const LINK_WHITESPACE_RE = /\s/;
 const LINK_TEMPLATE_CHAR_RE = /[<>{}]/;
 const MAX_UNWRAP_HREF_LENGTH = 2048;
 const MAX_UNWRAP_LABEL_LENGTH = 512;
-const LEADING_REPLY_ID_ONLY_RE = /^\s*\[\[reply:\s*id=([^\s"\]]+)\s*\]\]/;
-const LEADING_REPLY_QUOTE_ONLY_RE = /^\s*\[\[reply:\s*"((?:\\.|[^"\\])+)"\s*\]\]/;
-const LEADING_REPLY_ID_AND_QUOTE_RE = /^\s*\[\[reply:\s*id=([^\s"\]]+)\s+"((?:\\.|[^"\\])+)"\s*\]\]/;
 // U+0085 is the only Unicode White_Space character missing from JavaScript's \s.
 const REPLY_SEPARATOR_RE = /^(?:[\s\u0085]*:[\s\u0085]*|[\s\u0085]+|$)/;
 const INCOMPLETE_REPLY_RE = /^\s*\[\[reply:/;
@@ -768,26 +765,83 @@ export function unwrapBacktickedLinks(text) {
   return changed ? lines.join(lineEnding) : text;
 }
 
+const REPLY_QUOTE_PAIRS = new Map([
+  ['"', '"'],
+  ["'", "'"],
+  ["“", "”"],
+]);
+
+function parseReplyTokenAt(text, start) {
+  if (typeof text !== "string" || start < 0 || start >= text.length) return null;
+  const originalStart = start;
+  let tokenStart = start;
+  if (text[tokenStart] === "\\" && text[tokenStart + 1] === "[" && text[tokenStart + 2] === "[") {
+    tokenStart += 1;
+  }
+  if (text.slice(tokenStart, tokenStart + 8).toLowerCase() !== "[[reply:") return null;
+
+  let cursor = tokenStart + 8;
+  while (/\s/.test(text[cursor] ?? "")) cursor += 1;
+  let id = null;
+  if (text.slice(cursor, cursor + 3).toLowerCase() === "id=") {
+    cursor += 3;
+    const idStart = cursor;
+    while (cursor < text.length && !/[\s"'\]“”]/.test(text[cursor])) cursor += 1;
+    if (cursor === idStart) return null;
+    id = text.slice(idStart, cursor);
+    while (/\s/.test(text[cursor] ?? "")) cursor += 1;
+  }
+
+  const escapedQuote = text[cursor] === "\\" && REPLY_QUOTE_PAIRS.has(text[cursor + 1]);
+  const quoteStart = escapedQuote ? cursor + 1 : cursor;
+  const opening = text[quoteStart];
+  const closing = REPLY_QUOTE_PAIRS.get(opening);
+  let quote = null;
+  if (closing) {
+    cursor = quoteStart + 1;
+    let value = "";
+    let escaped = false;
+    while (cursor < text.length) {
+      const ch = text[cursor];
+      if (escaped) {
+        value += `\\${ch}`;
+        escaped = false;
+        cursor += 1;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        cursor += 1;
+        continue;
+      }
+      if (ch === closing) break;
+      if (ch === "\n" || ch === "\r") return null;
+      value += ch;
+      cursor += 1;
+    }
+    if (text[cursor] !== closing) return null;
+    quote = unescapeQuote(value).trim() || null;
+    if (!quote) return null;
+    cursor += 1;
+  } else if (id === null) {
+    return null;
+  }
+
+  while (/\s/.test(text[cursor] ?? "")) cursor += 1;
+  if (text[cursor] !== "]" || text[cursor + 1] !== "]") return null;
+  return {
+    start: originalStart,
+    end: cursor + 2,
+    marker: { id, quote },
+  };
+}
+
 function parseReplyPrefix(line) {
-  let match = LEADING_REPLY_ID_AND_QUOTE_RE.exec(line);
-  if (match) {
-    const quote = unescapeQuote(match[2]).trim();
-    return { marker: { id: match[1], quote: quote || null }, rest: line.slice(match[0].length) };
-  }
-
-  match = LEADING_REPLY_ID_ONLY_RE.exec(line);
-  if (match) {
-    return { marker: { id: match[1], quote: null }, rest: line.slice(match[0].length) };
-  }
-
-  match = LEADING_REPLY_QUOTE_ONLY_RE.exec(line);
-  if (match) {
-    const quote = unescapeQuote(match[1]).trim();
-    if (quote.length === 0) return null;
-    return { marker: { id: null, quote }, rest: line.slice(match[0].length) };
-  }
-
-  return null;
+  if (typeof line !== "string") return null;
+  const leading = /^\s*/.exec(line)?.[0].length ?? 0;
+  const token = parseReplyTokenAt(line, leading);
+  if (!token || token.start !== leading) return null;
+  return { marker: token.marker, rest: line.slice(token.end) };
 }
 
 /** Parse a standalone `[[reply:...]]` marker, without a colon or body. */
@@ -853,7 +907,14 @@ function replyParagraph(lines, start) {
   let end = start + 1;
   while (end < lines.length && !isReplyBlockBoundary(lines[end]) && !replyFence(lines[end])) end += 1;
   const text = lines.slice(start, end).join("\n");
-  return { end, text, index: buildBacktickRunIndex(text), offset: 0, spanEnd: 0 };
+  const index = buildBacktickRunIndex(text);
+  const masked = [...text.matchAll(/\\?\[\[reply:/gi)].reduce((value, match) => {
+    const token = parseReplyTokenAt(text, match.index);
+    if (!token) return value;
+    return value.slice(0, token.start) + " ".repeat(token.end - token.start) + value.slice(token.end);
+  }, text);
+  const protectedSpans = [...codeSpans(masked, buildBacktickRunIndex(masked))];
+  return { end, text, index, protectedSpans, offset: 0, spanEnd: 0 };
 }
 
 function scanReplyCodeSpans(paragraph, line, body) {
@@ -864,6 +925,44 @@ function scanReplyCodeSpans(paragraph, line, body) {
     paragraph.spanEnd = span.end;
   }
   paragraph.offset = lineEnd + 1;
+}
+
+function replyTokenIsProtected(token, spans) {
+  return spans.some((span) => token.start >= span.start && token.start < span.end);
+}
+
+function consumeReplySeparator(text, end) {
+  let cursor = end;
+  while (/[\s\u0085]/.test(text[cursor] ?? "")) cursor += 1;
+  if (text[cursor] === ":") {
+    cursor += 1;
+    while (/[\s\u0085]/.test(text[cursor] ?? "")) cursor += 1;
+  }
+  return cursor;
+}
+
+function findReplyTokens(text, start, end, spans) {
+  const tokens = [];
+  let cursor = start;
+  while (cursor < end) {
+    const markerIndex = text.indexOf("[[reply:", cursor);
+    const escapedIndex = text.indexOf("\\[[reply:", cursor);
+    let candidate = markerIndex;
+    if (candidate < 0 || (escapedIndex >= 0 && escapedIndex < candidate)) candidate = escapedIndex;
+    if (candidate < 0 || candidate >= end) break;
+    const token = parseReplyTokenAt(text, candidate);
+    if (!token || token.end > end) {
+      cursor = candidate + 2;
+      continue;
+    }
+    if (!replyTokenIsProtected(token, spans)) {
+      tokens.push(token);
+      cursor = token.end;
+    } else {
+      cursor = token.end;
+    }
+  }
+  return tokens;
 }
 
 /**
@@ -920,32 +1019,50 @@ export function parseReplyBlocks(text, { isStreaming = false } = {}) {
     }
 
     if (paragraph && i >= paragraph.end) paragraph = null;
-    const inSpan = paragraph && paragraph.offset < paragraph.spanEnd;
-    const leading = inSpan ? null : parseLeadingReplyMarker(line);
-    if (leading) {
-      hasMarker = true;
+    if (!paragraph) paragraph = replyParagraph(lines, i);
+    const lineStart = paragraph.offset;
+    const lineEnd = lineStart + line.length;
+    const tokens = findReplyTokens(paragraph.text, lineStart, lineEnd, paragraph.protectedSpans);
+    if (tokens.length === 0 && isStreaming && isLastLine && INCOMPLETE_REPLY_RE.test(line)) {
+      suppressedTrailing = true;
+      continue;
+    }
+
+    let cursor = 0;
+    for (const token of tokens) {
+      const tokenStart = token.start - lineStart;
+      const tokenEnd = token.end - lineStart;
+      const before = line.slice(cursor, tokenStart);
+      if (before) currentLines.push(before.replace(/[\s\u0085]+$/u, ""));
       if (currentReply !== null || currentLines.some((item) => item.trim().length > 0)) {
         blocks.push({
           reply: currentReply,
           markdown: trimBlockMarkdown(currentLines),
         });
       }
-      currentReply = leading.marker;
+      currentReply = token.marker;
       currentLines = [];
-    } else if (!inSpan && isStreaming && isLastLine && INCOMPLETE_REPLY_RE.test(line)) {
-      suppressedTrailing = true;
-      continue;
+      hasMarker = true;
+      cursor = consumeReplySeparator(line, tokenEnd);
+    }
+    if (tokens.length === 0) {
+      currentLines.push(line);
+    } else if (cursor < line.length) {
+      currentLines.push(line.slice(cursor));
     }
 
-    const body = leading?.rest ?? line;
-    if (!leading || body) currentLines.push(body);
+    const firstToken = tokens[0];
+    const firstTokenStart = firstToken ? firstToken.start - lineStart : -1;
+    const firstTokenIsLeading = firstToken && /^\s*$/.test(line.slice(0, firstTokenStart));
+    const body = firstTokenIsLeading
+      ? line.slice(consumeReplySeparator(line, firstToken.end - lineStart))
+      : line;
     activeFence = replyFence(body);
     inParagraph = !activeFence && !isReplyBlockBoundary(body);
     if (!inParagraph) {
       paragraph = null;
-    } else if (paragraph || body.includes("`")) {
-      paragraph ??= replyParagraph(lines, i);
-      scanReplyCodeSpans(paragraph, line, body);
+    } else {
+      scanReplyCodeSpans(paragraph, line, line);
     }
   }
 
