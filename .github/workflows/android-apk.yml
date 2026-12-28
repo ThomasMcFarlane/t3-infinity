@@ -42,9 +42,29 @@ jobs:
           fi
           bash mobile/scripts/select-apk.sh >> "$GITHUB_OUTPUT"
 
-  apk:
+  test:
+    name: Android prerequisites
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.18.0
+          package-manager-cache: false
+      - name: Run unit and mobile tests
+        run: |
+          npm test
+          python3 -m unittest discover -s tests
+          node --test mobile/tests/*.test.mjs
+
+  apk:
+    needs: [changes, test]
+    if: needs.changes.outputs.mobile == 'true' && needs.test.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -64,9 +84,8 @@ jobs:
         with:
           node-version: 24.18.0
           package-manager-cache: false
-      - name: Test overlay and prepare pinned mobile sources
+      - name: Prepare pinned mobile sources
         run: |
-          node --test mobile/tests/*.test.mjs
           node mobile/scripts/prepare.mjs --out "$WORK"
           node mobile/scripts/verify.mjs "$WORK"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
@@ -142,7 +161,7 @@ jobs:
 
   ci-gate:
     if: ${{ always() }}
-    needs: [changes, apk]
+    needs: [changes, test, apk]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -150,11 +169,17 @@ jobs:
         env:
           CHANGES: ${{ needs.changes.result }}
           MOBILE: ${{ needs.changes.outputs.mobile }}
+          TEST: ${{ needs.test.result }}
           APK: ${{ needs.apk.result }}
         run: |
           test "$CHANGES" = success
-          if [[ "$MOBILE" == true ]]; then test "$APK" = success
-          else test "$MOBILE" = false && test "$APK" = skipped
+          if [[ "$MOBILE" == true ]]; then
+            test "$TEST" = success
+            test "$APK" = success
+          else
+            test "$MOBILE" = false
+            test "$TEST" = skipped
+            test "$APK" = skipped
           fi
 
   release:
