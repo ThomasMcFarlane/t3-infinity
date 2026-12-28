@@ -2837,24 +2837,7 @@ function renderModelIcon(jsx, { model, provider, size = 12, className = "" } = {
       ],
     }, key);
   }
-  return jsx("svg", {
-    className: cls,
-    "data-ico": "agent",
-    width: size,
-    height: size,
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: "2",
-    strokeLinecap: "round",
-    strokeLinejoin: "round",
-    "aria-hidden": "true",
-    focusable: "false",
-    children: [
-      jsx("path", { d: "M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.4l-1.9-5.3L5 10.2l5.1-1.9L12 3z" }, "p1"),
-      jsx("path", { d: "M18.5 16.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7.7-1.8z" }, "p2"),
-    ],
-  }, key);
+  return renderProviderIcon(jsx, { provider: null, model: null, size, className: cls }, key);
 }
 
 const ACTIVITY_ICON_RULES = [
@@ -6356,6 +6339,7 @@ export function NativeBottomPill({
     (Array.isArray(initialQuestions) && initialQuestions.length > 0) || Boolean(disableLiveUpdates)
   ));
   const pendingOpenTargetRef = useRef(null);
+  const lastKnownThreadIdentityRef = useRef({ key: null, provider: null, model: null });
   const [hydratingQuestionIds, setHydratingQuestionIds] = useState(() => ({}));
   const [hydrationFailedById, setHydrationFailedById] = useState(() => ({}));
   const [hydrationRetryNonce, setHydrationRetryNonce] = useState(0);
@@ -11390,6 +11374,32 @@ export function NativeBottomPill({
   const ownTask = isCurrentThreadActive ? currentThreadActiveTask : null;
   const ownActivitySource = mergeActivitySources(currentThreadActivity, ownTask);
   const primaryTask = isCurrentThreadActive ? currentThreadActiveTask : (activeTasks[0] ?? null);
+  const identityKey = chatKey ?? threadId ?? null;
+  const rawOwnProvider = [
+    context.provider,
+    context.threadProvider,
+    ownTask?.provider,
+    currentThreadActivity?.provider,
+  ].find((value) => typeof value === "string" && value.trim())?.trim() ?? null;
+  const rawOwnModel = [
+    context.model,
+    context.threadModel,
+    ownTask?.model,
+    currentThreadActivity?.model,
+  ].find((value) => typeof value === "string" && value.trim())?.trim() ?? null;
+  const prevIdentity = lastKnownThreadIdentityRef.current;
+  const sameThreadIdentity = identityKey !== null && prevIdentity.key === identityKey;
+  const resolvedOwnProvider = rawOwnProvider ?? (sameThreadIdentity ? prevIdentity.provider : null);
+  const resolvedOwnModel = rawOwnModel ?? (sameThreadIdentity ? prevIdentity.model : null);
+  if (identityKey !== null) {
+    lastKnownThreadIdentityRef.current = {
+      key: identityKey,
+      provider: resolvedOwnProvider,
+      model: resolvedOwnModel,
+    };
+  }
+  const activeRingProvider = isCurrentThreadActive ? (resolvedOwnProvider ?? primaryTask?.provider ?? null) : (primaryTask?.provider ?? null);
+  const activeRingModel = isCurrentThreadActive ? (resolvedOwnModel ?? primaryTask?.model ?? null) : (primaryTask?.model ?? null);
   const primaryDurationMs = ownTask ? computeTaskDurationMs(ownTask, effectiveNowMs) : null;
   const primaryElapsed = primaryDurationMs !== null ? formatElapsedDurationMs(primaryDurationMs) : null;
   const ownLabel = resolveOwnActivityLabel(currentThreadActivity, ownTask);
@@ -11397,10 +11407,10 @@ export function NativeBottomPill({
     ? (feedState.project ?? null)
     : (feedState.project ?? primaryTask?.project ?? primaryTask?.project_key ?? projectKey ?? null);
   const headAgentLabel = resolveAgentDisplayLabel(
-    primaryTask?.model,
+    activeRingModel,
     primaryTask?.runtimeLabel,
     primaryTask?.leasePrincipal,
-    primaryTask?.provider,
+    activeRingProvider,
     primaryProjectKey,
   ) ?? "Running";
 
@@ -13345,7 +13355,7 @@ export function NativeBottomPill({
             jsx("div", {
               className: "ast-head mo-project-header",
               children: [
-                renderModelIcon(jsx, { model: primaryTask?.model, provider: primaryTask?.provider, size: 14, className: "ast-head-ico" }, "ico"),
+                renderModelIcon(jsx, { model: activeRingModel, provider: activeRingProvider, size: 14, className: "ast-head-ico" }, "ico"),
                 jsx("span", { className: "ast-head-title", title: headAgentLabel, children: headAgentLabel }, "title"),
                 jsx("span", { className: "n", children: planSummaryLabel }, "n"),
                 ...(headerMomentoHref || headerThreadTarget
@@ -13609,8 +13619,8 @@ export function NativeBottomPill({
             ]
             : [
               renderActiveAgentRing(jsx, {
-                model: primaryTask?.model,
-                provider: primaryTask?.provider,
+                model: activeRingModel,
+                provider: activeRingProvider,
                 paused: false,
                 staticFleet: false,
               }, "ring"),

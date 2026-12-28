@@ -21104,3 +21104,79 @@ for (const via of ["submit", "question.answered"]) {
     });
   }
 }
+
+test("mo-bbms69: Working pill renders real provider logo and persists across transient metadata drops", (t) => {
+  const makeApi = () => ({
+    listQuestions: async () => [],
+    loadPinnedFeedData: async () => ({
+      activeTasks: [], waitingTasks: [], scopedIssues: [], unavailable: false, hasCompleteCounts: true,
+    }),
+    startLiveUpdates: () => () => {},
+  });
+  const cases = [
+    { provider: "antigravity", model: "gemini-4-neon", expected: "antigravity" },
+    { provider: "claude", model: "claude-opus-5-5", expected: "claude" },
+    { provider: "codex", model: "gpt-6.2-sol", expected: "codex" },
+  ];
+  for (const { provider, model, expected } of cases) {
+    const host = makeStatefulReact();
+    t.after(() => host.cleanup());
+    const apiClient = makeApi();
+    const render = (ctx) => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx,
+        apiClient,
+        momentoOrigin: "https://example.test",
+        disableLiveUpdates: true,
+        context: {
+          environmentId: "hq0",
+          threadId: `thr-${expected}`,
+          chatKey: `hq0:thr-${expected}`,
+          scope: "thread",
+          isThreadRunning: true,
+          ...ctx,
+        },
+        initialQuestions: [],
+        initialExpanded: false,
+      });
+      host.flush();
+      return tree;
+    };
+    const first = render({ provider, model });
+    const icon1 = findOne(first, (n) => n.props?.["data-provider-icon"] === expected);
+    assert.ok(icon1, `expected data-provider-icon="${expected}" in initial Working pill`);
+    assert.equal(findOne(first, (n) => n.props?.["data-ico"] === "agent"), null);
+
+    // Simulate a subsequent stream/state update where provider & model transiently clear.
+    const second = render({ provider: null, model: null });
+    const icon2 = findOne(second, (n) => n.props?.["data-provider-icon"] === expected);
+    assert.ok(icon2, `expected data-provider-icon="${expected}" to persist while working`);
+    assert.equal(findOne(second, (n) => n.props?.["data-ico"] === "agent"), null);
+  }
+
+  // Unknown provider uses the clean unknown fallback, never the diamond/sparkle data-ico="agent".
+  const unknownHost = makeStatefulReact();
+  t.after(() => unknownHost.cleanup());
+  unknownHost.reset();
+  const unknownTree = NativeBottomPill({
+    React: unknownHost.React,
+    jsx,
+    apiClient: makeApi(),
+    momentoOrigin: "https://example.test",
+    disableLiveUpdates: true,
+    context: {
+      environmentId: "hq0",
+      threadId: "thr-unknown",
+      chatKey: "hq0:thr-unknown",
+      scope: "thread",
+      isThreadRunning: true,
+    },
+    initialQuestions: [],
+    initialExpanded: false,
+  });
+  unknownHost.flush();
+  assert.ok(findOne(unknownTree, (n) => n.props?.["data-provider-icon"] === "unknown"));
+  assert.equal(findOne(unknownTree, (n) => n.props?.["data-ico"] === "agent"), null);
+});
