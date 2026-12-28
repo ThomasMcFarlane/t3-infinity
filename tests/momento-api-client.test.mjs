@@ -1146,7 +1146,7 @@ test("mo-0zt8p0 R1 #3: all-project 404 reconciles project list instead of cachin
 test("mo-taxav0: getOrchestratorStatusBatch deduplicates, forwards only allowed thresholds, and merges items", async () => {
   const requests = [];
   const client = createMomentoApiClient({
-    origin: "https://momento.dynacom.dev",
+    origin: "https://momento.example.test",
     tokenExchangeImpl: async () => ({ token: "tok-batch-1", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
     fetchImpl: async (url, init) => {
       const u = String(url);
@@ -1192,7 +1192,7 @@ test("mo-taxav0: getOrchestratorStatusBatch chunks >200 projects into batches of
   const projectKeys = Array.from({ length: 205 }, (_, i) => `org/repo-${i}`);
   const batchSizes = [];
   const client = createMomentoApiClient({
-    origin: "https://momento.dynacom.dev",
+    origin: "https://momento.example.test",
     tokenExchangeImpl: async () => ({ token: "tok-batch-chunk", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
     fetchImpl: async (url, init) => {
       assert.ok(String(url).endsWith("/api/v1/orchestrator-status/batch"));
@@ -1220,7 +1220,7 @@ test("mo-taxav0: loadInbox uses batch endpoint, normalises items/icons, and evic
   let batchCalls = 0;
   let perProjectCalls = 0;
   const client = createMomentoApiClient({
-    origin: "https://momento.dynacom.dev",
+    origin: "https://momento.example.test",
     pollIntervalMs: 60_000,
     tokenExchangeImpl: async () => ({ token: "tok-batch-inbox", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
     fetchImpl: async (url) => {
@@ -1278,7 +1278,7 @@ test("mo-taxav0: loadInbox preserves lastTasks for transiently failing batch chu
   const projects = Array.from({ length: 205 }, (_, i) => ({ key: `org/repo-${i}`, name: `Repo ${i}` }));
   let failSecondChunk = false;
   const client = createMomentoApiClient({
-    origin: "https://momento.dynacom.dev",
+    origin: "https://momento.example.test",
     pollIntervalMs: 60_000,
     tokenExchangeImpl: async () => ({ token: "tok-batch-partial", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
     fetchImpl: async (url, init) => {
@@ -1320,7 +1320,7 @@ test("mo-taxav0: batch 401/403 auth error clears lastTasks and inboxSnapshot and
     let mode = "ok";
     let batchCalls = 0;
     const client = createMomentoApiClient({
-      origin: "https://momento.dynacom.dev",
+      origin: "https://momento.example.test",
       pollIntervalMs: 60_000,
       tokenExchangeImpl: async () => ({ token: `tok-batch-auth-${authStatus}`, expiresAt: new Date(Date.now() + 600_000).toISOString() }),
       fetchImpl: async (url) => {
@@ -1707,7 +1707,7 @@ test("mo-taxav0: loadInbox remembers per-project fallback on HTTP 404, 405 or 50
     let batchCalls = 0;
     let perProjectCalls = 0;
     const client = createMomentoApiClient({
-      origin: "https://momento.dynacom.dev",
+      origin: "https://momento.example.test",
       pollIntervalMs: 60_000,
       tokenExchangeImpl: async () => ({ token: `tok-fallback-${fallbackStatus}`, expiresAt: new Date(Date.now() + 600_000).toISOString() }),
       fetchImpl: async (url) => {
