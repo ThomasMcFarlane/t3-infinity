@@ -770,7 +770,7 @@
 
 .t3-native-bottom-pill .ast-row time,
 .t3-native-bottom-pill .ast-row-meta {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   max-width: 45%;
   min-width: 0;
   overflow: hidden;
@@ -790,7 +790,8 @@
 
 .t3-native-bottom-pill .ast-question-asked-time {
   display: inline-block;
-  flex: none;
+  flex: 0 0 auto;
+  min-width: max-content;
   max-width: 100%;
   color: var(--ast-muted);
   font-size: 10.5px;

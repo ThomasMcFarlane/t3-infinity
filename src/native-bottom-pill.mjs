@@ -145,6 +145,8 @@ export function formatQuestionAskedTime(createdAt, nowMs = Date.now()) {
     label = `${Math.floor(ageMs / QUESTION_TIME_MINUTE_MS)}m ago`;
   }
   const date = new Date(createdMs);
+  const dateMs = date.getTime();
+  if (!Number.isFinite(dateMs) || Math.abs(dateMs) > 8_640_000_000_000_000) return null;
   return {
     label,
     title: formatQuestionAskedTimeTitle(date),
@@ -8937,6 +8939,12 @@ export function NativeBottomPill({
             : {}),
           ...(typeof evt?.title === "string" && evt.title.trim() && !(afterObj?.title || beforeObj?.title || evt?.question?.title)
             ? { title: evt.title.trim() }
+            : {}),
+          ...(Object.prototype.hasOwnProperty.call(evt ?? {}, "created_at")
+            && !Object.prototype.hasOwnProperty.call(afterObj ?? {}, "created_at")
+            && !Object.prototype.hasOwnProperty.call(beforeObj ?? {}, "created_at")
+            && !Object.prototype.hasOwnProperty.call(evt?.question ?? {}, "created_at")
+            ? { created_at: evt.created_at }
             : {}),
         };
 

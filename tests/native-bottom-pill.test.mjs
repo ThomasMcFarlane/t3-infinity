@@ -219,6 +219,27 @@ test("mo-o882kq: preserve structured created_at and format safe relative asked t
   assert.match(formatQuestionAskedTime(createdAt, now)?.title ?? "", /UTC/);
 });
 
+test("mo-o882kq R1: invalid timestamps omit the asked-time label and metadata cannot shrink away", () => {
+  const now = Date.parse("2026-12-28T04:00:00.000Z");
+  for (const createdAt of [8640000000000001, NaN, Infinity, "not-a-date"]) {
+    assert.doesNotThrow(() => formatQuestionAskedTime(createdAt, now));
+    assert.equal(formatQuestionAskedTime(createdAt, now), null, `invalid timestamp ${String(createdAt)} must be omitted`);
+  }
+
+  const cssPath = path.join(__dirname, "../src/native-bottom-pill.css");
+  const css = fs.readFileSync(cssPath, "utf8");
+  assert.match(
+    css,
+    /\.t3-native-bottom-pill \.ast-row time,\s*\.t3-native-bottom-pill \.ast-row-meta\s*\{[^}]*flex:\s*0 0 auto/s,
+    "question row metadata must keep its intrinsic width",
+  );
+  assert.match(
+    css,
+    /\.t3-native-bottom-pill \.ast-question-asked-time\s*\{[^}]*flex:\s*0 0 auto;[^}]*min-width:\s*max-content;[^}]*white-space:\s*nowrap/s,
+    "asked timestamps must stay unbroken and non-shrinking",
+  );
+});
+
 function openApprovalRow(tree, renderFn, key) {
   const row = key
     ? findOne(tree, (n) => n.props?.["data-t3-pill-approval-row"] === key)
@@ -3377,7 +3398,7 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
     {
       id: "q-md-1",
       created_at: new Date(Date.now() - (2 * 60 * 60 * 1000)).toISOString(),
-      title: "Install Python extras for mo-f38sfu",
+      title: "Install Python extras for mo-f38sfu with a deliberately long question title that must yield to the asked timestamp metadata without clipping the timestamp",
       status: "open",
       project: "DynacomSolutions/.cluster",
       issue_id: "mo-f38sfu",
@@ -3446,6 +3467,7 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
   const rows = findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-question-row"]));
   assert.equal(rows.length, 2);
   assert.ok(findOne(rows[0], (n) => n.type === "img" && n.props?.src === "data:image/png;base64,CLUSTER"), "Compact row renders real project favicon");
+  assert.match(collectText(findOne(rows[0], (n) => n.type === "b")), /deliberately long question title/);
   const rowMeta = findOne(rows[0], (n) => n.props?.className === "ast-row-meta");
   assert.equal(rowMeta?.props?.children?.[0]?.props?.children, "2h ago", "question list row renders asked age");
   assert.equal(rowMeta?.props?.children?.[1], "1 question");
@@ -3774,12 +3796,15 @@ test("mo-pqkcym Req 10: SSE question.* events immediately update NativeBottomPil
         thread_key: "hq0:t-1",
         prompts: [{ id: "p-1", prompt: "Proceed?", options: [{ id: "yes", label: "Yes" }], allow_free_text: true }],
       },
+      created_at: "2099-01-01T00:00:00.000Z",
     },
     "10",
     "question.created",
   );
   tree = renderPill();
   assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "q-sse-new"), "question.created adds question immediately");
+  const sseAskedTime = findOne(tree, (n) => n.type === "time" && n.props?.className === "ast-question-asked-time");
+  assert.equal(sseAskedTime?.props?.dateTime, "2099-01-01T00:00:00.000Z", "flat SSE created_at must survive nested question payload merging");
   const createdEntries = attentionStore.getNeedsInputForChat("hq0:t-1");
   assert.equal(createdEntries.length, 1);
   assert.equal(createdEntries[0].state, "needs_input");
