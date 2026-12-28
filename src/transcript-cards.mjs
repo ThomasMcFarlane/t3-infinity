@@ -104,19 +104,21 @@ function tryExtractTitleFromJson(text) {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const candidate = parsed.title
       ?? parsed.summary
+      ?? parsed.question?.title
       ?? parsed.question
       ?? parsed.label
       ?? parsed.reason
       ?? (Array.isArray(parsed.prompts) ? parsed.prompts[0]?.question ?? parsed.prompts[0]?.title : null)
       ?? (Array.isArray(parsed.questions) ? parsed.questions[0]?.question ?? parsed.questions[0]?.title : null);
-    const id = parsed.question_id
+    const id = parsed.question?.id
+      ?? parsed.question_id
       ?? parsed.questionId
       ?? parsed.request_id
       ?? parsed.requestId
       ?? parsed.approval_id
       ?? parsed.approvalId
       ?? (typeof parsed.id === "string" && (QUESTION_ID_RE.test(parsed.id) || APPROVAL_ID_RE.test(parsed.id)) ? parsed.id : null);
-    const status = parsed.decision ?? parsed.status ?? parsed.state ?? null;
+    const status = parsed.question?.status ?? parsed.decision ?? parsed.status ?? parsed.state ?? null;
     const rawKind = String(
       parsed.kind
       ?? parsed.type
@@ -352,7 +354,8 @@ export function resolveCardStatus(card, liveState = null) {
         ? resolvedStatuses.get(key)
         : resolvedStatuses[key];
       if (typeof resolved === "string" && resolved.trim()) {
-        return normaliseStatusLabel(resolved, card.status);
+        const status = normaliseStatusLabel(resolved, card.status);
+        return status === "Answered" && TERMINAL_STATUS_LABELS.has(card.status) ? card.status : status;
       }
     }
   }
@@ -453,6 +456,8 @@ function createSvgIcon(doc, kind) {
 /**
  * Build a compact, accessible, XSS-safe DOM button for a transcript card.
  */
+const cardClickMeta = new WeakMap();
+
 export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatKey = null } = {}) {
   if (!doc || !card) return null;
   const kind = card.kind === "approval" ? "approval" : "question";
@@ -508,18 +513,45 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
   button.appendChild(body);
   button.appendChild(badgeEl);
 
+  if (TERMINAL_STATUS_LABELS.has(status)) {
+    button.setAttribute("data-t3-card-openable", "false");
+  }
+
+  cardClickMeta.set(button, {
+    title: card.title ?? "",
+    openable: typeof card.openable === "boolean"
+      ? card.openable
+      : (TERMINAL_STATUS_LABELS.has(status) ? false : null),
+  });
+
   const handleClick = (event) => {
     event?.stopPropagation?.();
+    const reconciler = cardReconcilers.get(button);
+    if (typeof reconciler === "function") {
+      const reconciled = reconciler();
+      if (reconciled?.handled) {
+        if (reconciled.payload) {
+          if (typeof onOpenItem === "function") {
+            onOpenItem(reconciled.payload);
+          } else {
+            requestOpenPillItem(reconciled.payload);
+          }
+        }
+        return;
+      }
+    }
+    if (!isCardElementOpenable(button)) return;
     const resolvedChatKey = resolveCardChatKey(button, initialChatKey);
     const liveKind = button.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : kind;
     const liveId = normaliseKeyPart(button.getAttribute?.("data-t3-card-id")) ?? card.id ?? null;
     const liveEntryKey = normaliseKeyPart(button.getAttribute?.("data-t3-card-entry-key")) ?? card.entryKey ?? null;
+    const meta = cardClickMeta.get(button);
     const payload = {
       kind: liveKind,
       id: liveId,
       entryKey: liveEntryKey,
       chatKey: resolvedChatKey,
-      title: card.title ?? "",
+      title: meta?.title ?? card.title ?? "",
     };
     if (typeof onOpenItem === "function") {
       onOpenItem(payload);
@@ -536,6 +568,16 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
   return button;
 }
 
+function isCardElementOpenable(el) {
+  if (!el) return false;
+  const meta = cardClickMeta.get(el);
+  if (meta?.openable === false) return false;
+  if (el.getAttribute?.("data-t3-card-openable") === "false") return false;
+  const statusAttr = el.getAttribute?.("data-t3-card-status");
+  if (statusAttr && TERMINAL_STATUS_LABELS.has(statusAttr)) return false;
+  return true;
+}
+
 /**
  * Update an already-rendered transcript card element's explicit status badge in place.
  */
@@ -545,6 +587,13 @@ export function updateTranscriptCardStatus(el, status) {
   const tone = STATUS_TONE_MAP[label] ?? "open";
   el.setAttribute("data-t3-card-status", label);
   el.setAttribute("data-t3-card-status-tone", tone);
+  if (TERMINAL_STATUS_LABELS.has(label)) {
+    el.setAttribute("data-t3-card-openable", "false");
+    const prevMeta = cardClickMeta.get(el);
+    if (prevMeta) {
+      cardClickMeta.set(el, { ...prevMeta, openable: false });
+    }
+  }
   const badge = typeof el.querySelector === "function"
     ? el.querySelector("[data-t3-card-status-badge]")
     : null;
@@ -1166,6 +1215,8 @@ function shouldCollapseRawNode(node) {
 }
 
 const rawToggleTargets = new WeakMap();
+const rawToggleTargetKeys = new WeakMap();
+const rawNodePriorHidden = new WeakMap();
 
 function getConnectedRawTargets(rawToggle, root = null) {
   const existing = rawToggleTargets.get(rawToggle);
@@ -1173,12 +1224,29 @@ function getConnectedRawTargets(rawToggle, root = null) {
   const list = existing instanceof Set ? [...existing] : [existing];
   const connected = list.filter((target) => isNodeConnected(target, root));
   if (existing instanceof Set && connected.length !== existing.size) {
-    rawToggleTargets.set(rawToggle, new Set(connected));
+    const connectedSet = new Set(connected);
+    rawToggleTargets.set(rawToggle, connectedSet);
+    const keyMap = rawToggleTargetKeys.get(rawToggle);
+    if (keyMap) {
+      for (const target of keyMap.keys()) {
+        if (!connectedSet.has(target)) keyMap.delete(target);
+      }
+    }
   }
   return connected;
 }
 
 function bindRawJsonTarget(rawToggle, node, root = null) {
+  if (!rawNodePriorHidden.has(node) && node.getAttribute?.("data-t3-card-raw-hidden") === null) {
+    const hasAttr = typeof node.hasAttribute === "function"
+      ? node.hasAttribute("hidden")
+      : (node.getAttribute?.("hidden") !== null && node.getAttribute?.("hidden") !== undefined);
+    rawNodePriorHidden.set(node, {
+      hidden: Boolean(node.hidden),
+      hasAttr,
+      attrValue: hasAttr ? (node.getAttribute?.("hidden") ?? "") : null,
+    });
+  }
   const isExpanded = rawToggle.getAttribute?.("aria-expanded") === "true";
   node.setAttribute?.("data-t3-card-raw-hidden", isExpanded ? "false" : "true");
   node.hidden = !isExpanded;
@@ -1186,6 +1254,12 @@ function bindRawJsonTarget(rawToggle, node, root = null) {
   const nextSet = new Set(connected);
   nextSet.add(node);
   rawToggleTargets.set(rawToggle, nextSet);
+  let keyMap = rawToggleTargetKeys.get(rawToggle);
+  if (!keyMap) {
+    keyMap = new Map();
+    rawToggleTargetKeys.set(rawToggle, keyMap);
+  }
+  keyMap.set(node, getCardSourceKeyFromNode(node, root));
 }
 
 function attachRawJsonToggle(doc, host, node, root = null) {
@@ -1328,6 +1402,21 @@ function inspectFiberValue(val, depth, seen, out) {
     return;
   }
 
+  // Command output and API request IDs are not approval requests. Read the
+  // result of the specific tool first, before its generic lifecycle status.
+  if (val.type === "command_execution") return;
+  if (val.type === "dynamic_tool") {
+    const tool = String(val.toolName || "").split("__").at(-1);
+    if (!QUESTION_TOOL_RE.test(tool) && !APPROVAL_TOOL_RE.test(tool)) return;
+    if (APPROVAL_TOOL_RE.test(tool)) out.isApproval = true;
+    const result = val.output?.question ?? val.output;
+    out.title = result?.title ?? val.input?.title;
+    const decision = result?.decision ?? result?.status;
+    if (typeof decision === "string" && Object.hasOwn(STATUS_MAP, decision.toLowerCase())) out.status = decision;
+    inspectFiberValue(val.output, depth + 1, seen, out);
+    inspectFiberValue(val.input, depth + 1, seen, out);
+    return;
+  }
   const directId = normaliseKeyPart(
     val.question_id
     ?? val.questionId
@@ -1402,27 +1491,39 @@ function isGroupedListProps(props) {
   return false;
 }
 
-function extractReactFiberMetadata(node) {
-  const out = { id: null, isApproval: false, status: null };
-  if (!node || typeof node !== "object") return out;
-  const seen = new WeakSet();
+function extractReactFiberMetadataFromSingleNode(node, seen, out) {
+  if (!node || typeof node !== "object") return;
   const ownKeys = Object.keys(node);
 
   for (const key of ownKeys) {
     if (/^__reactProps(?:\$|$)/.test(key)) {
+      if (isGroupedListProps(node[key])) continue;
       inspectFiberValue(node[key], 0, seen, out);
     }
   }
-  if (out.id) return out;
+  if (out.id) return;
 
   for (const key of ownKeys) {
     if (/^__react(?:Fiber|InternalInstance)(?:\$|$)/.test(key)) {
       let fiber = node[key];
+      // The host node can still point at the previous commit after React
+      // reuses a live activity row. Read the current side of the tree.
+      if (fiber?.alternate) {
+        let rootFiber = fiber;
+        while (rootFiber.return) rootFiber = rootFiber.return;
+        if (rootFiber.stateNode?.current === rootFiber.alternate) fiber = fiber.alternate;
+      }
       let hops = 0;
       while (fiber && typeof fiber === "object" && hops < 12 && !out.id) {
         const props = fiber.memoizedProps;
         if (isGroupedListProps(props)) break;
         if (props && typeof props === "object") {
+          const work = props.workEntry ?? props.entry;
+          const item = work?.projectedItem?.item ?? work?.structuredPayload;
+          if (item?.type === "command_execution" || item?.type === "dynamic_tool") {
+            inspectFiberValue(item, 0, seen, out);
+            return;
+          }
           inspectFiberValue(props, 0, seen, out);
         }
         if (!out.id && fiber.pendingProps && fiber.pendingProps !== props && !isGroupedListProps(fiber.pendingProps)) {
@@ -1432,6 +1533,31 @@ function extractReactFiberMetadata(node) {
         hops += 1;
       }
     }
+  }
+}
+
+function extractReactFiberMetadata(node, root = null) {
+  const out = { id: null, isApproval: false, status: null };
+  if (!node || typeof node !== "object") return out;
+  const seen = new WeakSet();
+  extractReactFiberMetadataFromSingleNode(node, seen, out);
+  if (out.id) return out;
+
+  // Walk up bounded single-tool ancestors when React attaches updated fiber/props
+  // on the row wrapper rather than the leaf element. Never cross grouped rows.
+  let cur = node.parentNode ?? null;
+  let depth = 0;
+  while (cur && cur !== root && depth < 4 && !out.id) {
+    if (typeof cur.querySelectorAll === "function") {
+      const toggles = [...cur.querySelectorAll("button[aria-expanded], [role='button'][aria-expanded]")].filter(
+        (btn) => !btn.closest?.("[data-t3-card-host]"),
+      );
+      if (toggles.length > 1) break;
+    }
+    extractReactFiberMetadataFromSingleNode(cur, seen, out);
+    if (cur.getAttribute?.("data-timeline-row-id") !== null) break;
+    cur = cur.parentNode ?? null;
+    depth += 1;
   }
   return out;
 }
@@ -1621,22 +1747,45 @@ function findMatchingExistingCardHostForRawNode(node, detected, root = null) {
 
 function enrichExistingRowCard(cardEl, detected) {
   if (!cardEl || !detected) return;
+  const nextKind = detected.kind === "approval" ? "approval" : (detected.kind === "question" ? "question" : null);
+  const currentKind = cardEl.getAttribute?.("data-t3-transcript-card") ?? null;
+  if (nextKind && nextKind !== currentKind) {
+    cardEl.setAttribute("data-t3-transcript-card", nextKind);
+    cardEl.className = `t3-transcript-card t3-transcript-card--${nextKind}`;
+    const iconWrap = cardEl.querySelector?.("[data-t3-card-icon]");
+    if (iconWrap) {
+      iconWrap.className = `t3-transcript-card-icon t3-transcript-card-icon--${nextKind}`;
+      iconWrap.setAttribute?.("data-t3-card-icon", nextKind);
+    }
+  }
   const existingId = cardEl.getAttribute?.("data-t3-card-id");
-  if (!existingId && detected.id) {
+  if (detected.id && detected.id !== existingId) {
     cardEl.setAttribute("data-t3-card-id", detected.id);
-    if (typeof cardEl.querySelector === "function" && !cardEl.querySelector(".t3-transcript-card-id")) {
-      const bodyEl = cardEl.querySelector(".t3-transcript-card-body");
-      const ownerDoc = cardEl.ownerDocument ?? globalThis.document;
-      if (bodyEl && ownerDoc && typeof ownerDoc.createElement === "function") {
-        const idEl = ownerDoc.createElement("span");
-        idEl.className = "t3-transcript-card-id";
-        idEl.textContent = detected.id;
-        bodyEl.appendChild(idEl);
+    if (typeof cardEl.querySelector === "function") {
+      const existingIdEl = cardEl.querySelector(".t3-transcript-card-id");
+      if (existingIdEl) {
+        existingIdEl.textContent = detected.id;
+      } else {
+        const bodyEl = cardEl.querySelector(".t3-transcript-card-body");
+        const ownerDoc = cardEl.ownerDocument ?? globalThis.document;
+        if (bodyEl && ownerDoc && typeof ownerDoc.createElement === "function") {
+          const idEl = ownerDoc.createElement("span");
+          idEl.className = "t3-transcript-card-id";
+          idEl.textContent = detected.id;
+          bodyEl.appendChild(idEl);
+        }
       }
     }
   }
-  if (!cardEl.getAttribute?.("data-t3-card-entry-key") && detected.entryKey) {
-    cardEl.setAttribute("data-t3-card-entry-key", detected.entryKey);
+  if (detected.entryKey) {
+    if (cardEl.getAttribute?.("data-t3-card-entry-key") !== detected.entryKey) {
+      cardEl.setAttribute("data-t3-card-entry-key", detected.entryKey);
+    }
+  } else if (detected.id && detected.id !== existingId && cardEl.getAttribute?.("data-t3-card-entry-key") !== null) {
+    cardEl.removeAttribute?.("data-t3-card-entry-key");
+  }
+  if (typeof detected.openable === "boolean") {
+    cardEl.setAttribute?.("data-t3-card-openable", detected.openable ? "true" : "false");
   }
   if (detected.title && typeof cardEl.querySelector === "function") {
     const titleEl = cardEl.querySelector(".t3-transcript-card-title");
@@ -1647,11 +1796,148 @@ function enrichExistingRowCard(cardEl, detected) {
       const status = cardEl.getAttribute?.("data-t3-card-status") || detected.status || "Open";
       cardEl.setAttribute?.("aria-label", `${nextLabel} (${status})`);
     }
+    const prevMeta = cardClickMeta.get(cardEl);
+    cardClickMeta.set(cardEl, {
+      title: detected.title,
+      openable: typeof detected.openable === "boolean" ? detected.openable : (prevMeta?.openable ?? null),
+    });
   }
   const currentStatus = cardEl.getAttribute?.("data-t3-card-status") || "Open";
   if (detected.status && detected.status !== currentStatus && (currentStatus === "Open" || TERMINAL_STATUS_LABELS.has(detected.status))) {
     updateTranscriptCardStatus(cardEl, detected.status);
   }
+}
+
+const cardSources = new WeakMap();
+const cardReconcilers = new WeakMap();
+const sourceNodeCardEls = new WeakMap();
+
+function buildCardPayloadFromElement(button, fallbackChatKey = null) {
+  if (!button) return null;
+  const resolvedChatKey = resolveCardChatKey(button, fallbackChatKey);
+  const liveKind = button.getAttribute?.("data-t3-transcript-card") === "approval" ? "approval" : "question";
+  const liveId = normaliseKeyPart(button.getAttribute?.("data-t3-card-id")) ?? null;
+  const liveEntryKey = normaliseKeyPart(button.getAttribute?.("data-t3-card-entry-key")) ?? null;
+  const meta = cardClickMeta.get(button);
+  return {
+    kind: liveKind,
+    id: liveId,
+    entryKey: liveEntryKey,
+    chatKey: resolvedChatKey,
+    title: meta?.title ?? "",
+  };
+}
+
+function hasConnectedSameKeyReplacement(host, node, targetNode, savedKey, root) {
+  const rowScope = host?.closest?.("[data-timeline-row-id]") ?? host?.parentNode ?? null;
+  if (!rowScope || typeof rowScope.querySelectorAll !== "function") return false;
+  for (const cand of rowScope.querySelectorAll(CANDIDATE_SELECTOR)) {
+    if (!cand || cand === node || cand === targetNode) continue;
+    if (cand.closest?.("[data-t3-card-host]")) continue;
+    if (typeof root.contains === "function" && !root.contains(cand)) continue;
+    if (getCardSourceKeyFromNode(cand, root) === savedKey) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventType, fiberTitle, explicitStatus) {
+  return JSON.stringify([
+    cleanText ?? "",
+    ariaLabel ?? "",
+    toolName ?? "",
+    explicitId ?? "",
+    eventType ?? "",
+    fiberTitle ?? "",
+    explicitStatus ?? "",
+  ]);
+}
+
+function getCardSourceKeyFromNode(node, root) {
+  const toolName = node.getAttribute?.("data-tool-name")
+    ?? node.getAttribute?.("data-tool-title")
+    ?? "";
+  const fiberMeta = extractReactFiberMetadata(node, root);
+  const explicitId = extractExplicitIdFromNodeAndAncestors(node, root)
+    ?? fiberMeta.id
+    ?? null;
+  const explicitStatus = node.getAttribute?.("data-decision")
+    ?? fiberMeta.status
+    ?? node.getAttribute?.("data-status")
+    ?? null;
+  const eventType = node.getAttribute?.("data-event-type")
+    ?? node.getAttribute?.("data-t3-system-event")
+    ?? (fiberMeta.isApproval ? "approval_request" : null);
+  const ariaLabel = node.getAttribute?.("aria-label") ?? "";
+  const cleanText = extractCleanNodeText(node);
+  return computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventType, fiberMeta.title, explicitStatus);
+}
+
+const RAW_PAYLOAD_SELECTOR = "pre, [data-tool-result], [data-tool-call]";
+
+function isRawPayloadNode(el) {
+  if (!el) return false;
+  if (String(el.tagName ?? "").toUpperCase() === "PRE") return true;
+  if (typeof el.getAttribute === "function") {
+    return el.getAttribute("data-tool-result") !== null || el.getAttribute("data-tool-call") !== null;
+  }
+  return false;
+}
+
+function hasOnlyNonCardSiblingPayloads(node, root) {
+  if (!node || isRawPayloadNode(node)) return false;
+  const tag = String(node.tagName ?? "").toUpperCase();
+  const isHeaderLike = tag === "BUTTON" || tag === "SUMMARY" || node.getAttribute?.("role") === "button";
+  if (!isHeaderLike) return false;
+  const parent = node.parentNode;
+  if (!parent || typeof parent.querySelectorAll !== "function") return false;
+
+  const payloadNodes = [];
+  const childList = [...(parent.children ?? parent.childNodes ?? [])];
+  const idx = childList.indexOf(node);
+  if (idx >= 0) {
+    for (let i = idx + 1; i < childList.length; i += 1) {
+      const sibling = childList[i];
+      if (!sibling) continue;
+      if (sibling.getAttribute?.("data-t3-card-host") === "true") continue;
+      if (isToolToggleElement(sibling)) break;
+      if (isRawPayloadNode(sibling)) {
+        payloadNodes.push(sibling);
+      } else if (typeof sibling.querySelectorAll === "function") {
+        for (const inner of sibling.querySelectorAll(RAW_PAYLOAD_SELECTOR)) {
+          if (!inner.closest?.("[data-t3-card-host]")) {
+            payloadNodes.push(inner);
+          }
+        }
+      }
+    }
+  }
+  if (payloadNodes.length === 0) return false;
+
+  for (const payload of payloadNodes) {
+    const pText = extractCleanNodeText(payload);
+    if (!pText.trim()) continue;
+    const pFiber = extractReactFiberMetadata(payload, root);
+    const pExplicitId = extractExplicitIdFromNodeAndAncestors(payload, root) ?? pFiber.id ?? null;
+    const pExplicitStatus = payload.getAttribute?.("data-decision")
+      ?? pFiber.status
+      ?? payload.getAttribute?.("data-status")
+      ?? null;
+    const pEventType = payload.getAttribute?.("data-event-type")
+      ?? payload.getAttribute?.("data-t3-system-event")
+      ?? (pFiber.isApproval ? "approval_request" : null);
+    const pDetected = detectTranscriptCard(pText, {
+      toolName: "",
+      explicitId: pExplicitId,
+      explicitStatus: pExplicitStatus,
+      eventType: pEventType,
+    });
+    if (pDetected) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -1661,6 +1947,73 @@ function enrichExistingRowCard(cardEl, detected) {
 export function enhanceTranscriptContainer(root, { doc = globalThis.document, liveState = null, onOpenItem = null, chatKey = null } = {}) {
   if (!root || !doc || typeof root.querySelectorAll !== "function") return 0;
   let enhancedCount = 0;
+
+  // React reuses live tool rows. Retire the previous tool's card as soon as
+  // the source text, bound payload, or identity changes, including transitions
+  // to non-interactive rows.
+  for (const host of root.querySelectorAll("[data-t3-card-host]")) {
+    const source = cardSources.get(host);
+    if (!source) continue;
+    const { node, key } = source;
+    const rawToggle = host.querySelector?.("[data-t3-card-raw-toggle]");
+    let boundPayloadChanged = false;
+    if (rawToggle) {
+      const targetKeys = rawToggleTargetKeys.get(rawToggle);
+      if (targetKeys) {
+        for (const [targetNode, savedKey] of targetKeys.entries()) {
+          if (targetNode === node) continue;
+          if (!root.contains(targetNode)) {
+            if (hasConnectedSameKeyReplacement(host, node, targetNode, savedKey, root)) {
+              targetKeys.delete(targetNode);
+              continue;
+            }
+            boundPayloadChanged = true;
+            break;
+          }
+          if (getCardSourceKeyFromNode(targetNode, root) !== savedKey) {
+            boundPayloadChanged = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!boundPayloadChanged && root.contains(node) && getCardSourceKeyFromNode(node, root) === key) continue;
+    const restoreRawNode = (target) => {
+      if (!target) return;
+      if (target.getAttribute?.("data-t3-card-raw-hidden") !== null) {
+        target.removeAttribute?.("data-t3-card-raw-hidden");
+        const prior = rawNodePriorHidden.get(target);
+        if (prior) {
+          target.hidden = prior.hidden;
+          if (prior.hasAttr) {
+            target.setAttribute?.("hidden", prior.attrValue ?? "");
+          } else {
+            target.removeAttribute?.("hidden");
+          }
+          rawNodePriorHidden.delete(target);
+        } else {
+          target.hidden = false;
+          target.removeAttribute?.("hidden");
+        }
+      }
+      target.removeAttribute?.("data-t3-card-enhanced");
+    };
+    restoreRawNode(node);
+    if (rawToggle) {
+      const boundTargets = rawToggleTargets.get(rawToggle);
+      const targetList = boundTargets instanceof Set ? [...boundTargets] : (boundTargets ? [boundTargets] : []);
+      for (const targetNode of targetList) {
+        restoreRawNode(targetNode);
+      }
+      rawToggleTargets.delete(rawToggle);
+      rawToggleTargetKeys.delete(rawToggle);
+    }
+    cardSources.delete(host);
+    if (sourceNodeCardEls.get(node) === host.querySelector?.("[data-t3-transcript-card]")) {
+      sourceNodeCardEls.delete(node);
+    }
+    host.remove();
+  }
 
   // Refresh status badges (and backfill exact IDs from liveState when uniquely matched by kind)
   // on already-rendered cards.
@@ -1694,6 +2047,7 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
   const candidates = root.querySelectorAll(CANDIDATE_SELECTOR);
   for (const node of candidates) {
     if (!node || node.getAttribute?.("data-t3-card-enhanced") === "true") continue;
+    if (node.closest?.(".t3-system-event-row") || node.querySelector?.(".t3-system-event-row")) continue;
     if (hasEnhancedAncestor(node, root)) continue;
     if (
       node.closest?.("[data-t3-transcript-card]")
@@ -1750,13 +2104,13 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
     const toolName = node.getAttribute?.("data-tool-name")
       ?? node.getAttribute?.("data-tool-title")
       ?? "";
-    const fiberMeta = extractReactFiberMetadata(node);
+    const fiberMeta = extractReactFiberMetadata(node, root);
     const explicitId = extractExplicitIdFromNodeAndAncestors(node, root)
       ?? fiberMeta.id
       ?? null;
     const explicitStatus = node.getAttribute?.("data-decision")
-      ?? node.getAttribute?.("data-status")
       ?? fiberMeta.status
+      ?? node.getAttribute?.("data-status")
       ?? null;
     const eventType = node.getAttribute?.("data-event-type")
       ?? node.getAttribute?.("data-t3-system-event")
@@ -1776,6 +2130,8 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
       chatKey: nodeChatKey,
     });
     if (!detectedRaw) continue;
+    if (!detectedRaw.id && hasOnlyNonCardSiblingPayloads(node, root)) continue;
+    if (typeof fiberMeta.title === "string" && fiberMeta.title.trim()) detectedRaw.title = truncateText(fiberMeta.title);
     const detected = resolveCardIdentityFromLiveState(detectedRaw, liveState);
 
     // Reconcile terminal statuses discovered in later transcript events back onto earlier cards.
@@ -1822,6 +2178,31 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
     if (!cardEl) continue;
 
     const host = doc.createElement("div");
+    if (typeof root.contains === "function") {
+      const sourceKey = computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventType, fiberMeta.title, explicitStatus);
+      cardSources.set(host, {
+        node,
+        key: sourceKey,
+      });
+      sourceNodeCardEls.set(node, cardEl);
+      cardReconcilers.set(cardEl, () => {
+        const hostConnected = typeof root.contains === "function" ? root.contains(host) : true;
+        const nodeConnected = typeof root.contains === "function" ? root.contains(node) : true;
+        const keyChanged = nodeConnected && getCardSourceKeyFromNode(node, root) !== sourceKey;
+        if (hostConnected && nodeConnected && !keyChanged) {
+          return { handled: false, payload: null };
+        }
+        enhanceTranscriptContainer(root, { doc, liveState, onOpenItem, chatKey });
+        const replacement = sourceNodeCardEls.get(node) ?? null;
+        if (replacement && replacement !== cardEl && (typeof root.contains !== "function" || root.contains(replacement))) {
+          if (!isCardElementOpenable(replacement)) {
+            return { handled: true, payload: null };
+          }
+          return { handled: true, payload: buildCardPayloadFromElement(replacement, nodeChatKey) };
+        }
+        return { handled: true, payload: null };
+      });
+    }
     host.className = "t3-transcript-card-host";
     host.setAttribute("data-t3-card-host", "true");
     if (nodeChatKey) {
@@ -1886,9 +2267,36 @@ export function startTranscriptCardObserver({
 
   const unsubLive = subscribeTranscriptCardsLiveState(runScan);
 
+  const interactionEvents = ["pointerdown", "focusin", "click"];
+  const onInteraction = (event) => {
+    const targetCard = typeof event?.target?.closest === "function"
+      ? event.target.closest("[data-t3-transcript-card]")
+      : null;
+    // Never detach/replace an active card button during pointerdown, focusin, or
+    // capture-phase click; doing so drops the first pointer click and keyboard focus.
+    // The card's own handleClick runs cardReconcilers.get(button)() synchronously.
+    if (targetCard && cardReconcilers.has(targetCard)) {
+      return;
+    }
+    runScan();
+  };
+  const hasRootEvents = typeof root.addEventListener === "function";
+  if (hasRootEvents) {
+    for (const type of interactionEvents) {
+      root.addEventListener(type, onInteraction, true);
+    }
+  }
+  const removeRootListeners = () => {
+    if (!hasRootEvents || typeof root.removeEventListener !== "function") return;
+    for (const type of interactionEvents) {
+      root.removeEventListener(type, onInteraction, true);
+    }
+  };
+
   if (typeof MutationObserverImpl !== "function") {
     return () => {
       unsubLive();
+      removeRootListeners();
     };
   }
 
@@ -1901,10 +2309,39 @@ export function startTranscriptCardObserver({
       runScan();
     });
   });
-  observer.observe(root, { childList: true, subtree: true });
+  observer.observe(root, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: [
+      "data-tool-name",
+      "data-tool-title",
+      "data-question-id",
+      "data-approval-id",
+      "data-request-id",
+      "data-card-id",
+      "data-item-id",
+      "data-tool-call-id",
+      "data-id",
+      "data-event-type",
+      "data-t3-system-event",
+      "data-decision",
+      "data-status",
+      "aria-label",
+      "data-tool-call",
+      "data-tool-result",
+      "data-tool-row",
+      "data-tool-summary",
+      "data-message-role",
+      "data-timeline-row-id",
+      "aria-expanded",
+    ],
+  });
 
   return () => {
     unsubLive();
+    removeRootListeners();
     observer.disconnect();
   };
 }

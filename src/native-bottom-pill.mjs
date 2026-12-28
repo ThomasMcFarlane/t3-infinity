@@ -1445,6 +1445,9 @@ function renderMarkdownReviewSection(jsx, {
                 type: "text",
                 className: "mo-mdr-quote-input",
                 "data-t3-pill-mdr-quote-input": "true",
+                onKeyDown: (event) => {
+                  if (event.key === "Enter" && !event.nativeEvent?.isComposing) event.preventDefault();
+                },
                 "aria-label": "Quoted passage (optional)",
                 placeholder: "Quoted passage (optional)",
                 value: generalQuote,
@@ -1933,7 +1936,13 @@ function renderInlineMarkdown(jsx, source, {
 
     // Markdown link: [label](href)
     if (text[cursor] === "[") {
-      const closeBracket = text.indexOf("]", cursor + 1);
+      let depth = 1;
+      let closeBracket = cursor;
+      while (++closeBracket < text.length) {
+        if (text[closeBracket] === "\\") closeBracket++;
+        else if (text[closeBracket] === "[") depth++;
+        else if (text[closeBracket] === "]" && --depth === 0) break;
+      }
       if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
         const closeParen = scanMarkdownLinkDestinationCloseParen(text, closeBracket + 1);
         if (closeParen !== -1) {
@@ -2018,6 +2027,7 @@ function renderInlineMarkdown(jsx, source, {
       (text[cursor] === "*" || text[cursor] === "_")
       && text[cursor + 1] !== text[cursor]
       && text[cursor + 1] !== " "
+      && text[cursor - 1] !== "/"
       && (text[cursor] === "*" || cursor === 0 || !/[A-Za-z0-9]/.test(text[cursor - 1]))
     ) {
       const delim = text[cursor];
@@ -2061,11 +2071,12 @@ function isTableSeparatorLine(line) {
   const trimmed = line.trim();
   if (!trimmed.includes("|")) return false;
   const cells = trimmed.replace(/^\|/, "").replace(/\|$/, "").split("|");
-  return cells.length >= 2 && cells.every((cell) => /^\s*:?-{3,}:?\s*$/.test(cell));
+  return cells.length >= 2 && cells.every((cell) => /^\s*:?-+:?\s*$/.test(cell));
 }
 
 function splitTableRow(line) {
-  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+  return line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "")
+    .split(/(?<!\\)\|/).map((cell) => cell.replace(/\\\|/g, "|").replace(/<br\s*\/?>/gi, "\n").trim());
 }
 
 function measureListIndent(line) {
@@ -2085,9 +2096,9 @@ function parseListLine(line) {
   if (ulMatch) {
     return { type: "ul", indent: measureListIndent(line), text: ulMatch[1] };
   }
-  const olMatch = trimmedStart.match(/^\d+\.\s+(.*)$/);
+  const olMatch = trimmedStart.match(/^(\d+)[.)]\s+(.*)$/);
   if (olMatch) {
-    return { type: "ol", indent: measureListIndent(line), text: olMatch[1] };
+    return { type: "ol", start: Number(olMatch[1]), indent: measureListIndent(line), text: olMatch[2] };
   }
   return null;
 }
@@ -2117,7 +2128,10 @@ export function renderQuestionMarkdown(jsx, text, {
     }, key);
   }
 
-  const lines = raw.split("\n");
+  // Some bridge payloads encode every Markdown line break twice. Only
+  // decode that form for a single line with explicit list markers.
+  const lines = !raw.includes("\n") && !raw.includes("```") && /\\n(?:\d+[.)]|[-*])\s/.test(raw)
+    ? raw.split("\\n") : raw.split("\n");
   const blocks = [];
   let i = 0;
   let bIdx = 0;
@@ -2145,6 +2159,8 @@ export function renderQuestionMarkdown(jsx, text, {
     let cursor = startIdx;
 
     while (cursor < lines.length) {
+      while (cursor < lines.length && !lines[cursor].trim()) cursor++;
+      if (cursor === lines.length) break;
       const parsed = parseListLine(lines[cursor]);
       if (!parsed) break;
       if (parsed.indent < baseIndent) break;
@@ -2165,6 +2181,11 @@ export function renderQuestionMarkdown(jsx, text, {
 
       while (cursor < lines.length) {
         const nextParsed = parseListLine(lines[cursor]);
+        if (!nextParsed && lines[cursor].trim() && measureListIndent(lines[cursor]) > baseIndent
+          && !isBlockStart(cursor)) {
+          items.at(-1).text += "\n" + lines[cursor++].trimStart();
+          continue;
+        }
         if (!nextParsed || nextParsed.indent <= baseIndent) break;
         const nested = parseListBlock(cursor, `${listKeyPrefix}-sub-${items.length - 1}-${cursor}`);
         if (!nested.node) break;
@@ -2174,6 +2195,7 @@ export function renderQuestionMarkdown(jsx, text, {
     }
 
     const node = jsx(listType, {
+      ...(first.type === "ol" && Number.isSafeInteger(first.start) ? { start: first.start } : {}),
       children: items.map((item, li) => {
         const inlineContent = renderInlineMarkdown(jsx, item.text, {
           ...inlineOpts,
@@ -2198,13 +2220,14 @@ export function renderQuestionMarkdown(jsx, text, {
     }
 
     // Fenced code block
-    const fenceMatch = trimmed.match(/^(```|~~~)\s*([A-Za-z0-9_+#.-]*)/);
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})\s*([A-Za-z0-9_+#.-]*)[^~`]*$/);
     if (fenceMatch) {
       const fence = fenceMatch[1];
       const lang = fenceMatch[2] || "";
       i += 1;
       const codeLines = [];
-      while (i < lines.length && !lines[i].trim().startsWith(fence)) {
+      const closingFence = new RegExp(`^${fence[0]}{${fence.length},}$`);
+      while (i < lines.length && !closingFence.test(lines[i].trim())) {
         codeLines.push(lines[i]);
         i += 1;
       }
@@ -2229,7 +2252,7 @@ export function renderQuestionMarkdown(jsx, text, {
                   onClick: (event) => {
                     event?.stopPropagation?.();
                     try {
-                      void globalThis?.navigator?.clipboard?.writeText?.(codeText);
+                      void globalThis?.navigator?.clipboard?.writeText?.(codeText)?.catch?.(() => {});
                     } catch {
                       // Best-effort clipboard write.
                     }
@@ -2659,7 +2682,7 @@ const ACTIVITY_ICON_RULES = [
   },
   {
     kind: "terminal",
-    pattern: /\b(bash|shell|terminal|command|cmd|exec|exec_command|run_command|run_shell_command|shell_command|run\b|build|compile|install|deploy|git\b|npm\b|cargo\b|docker\b|kubectl\b|ssh\b)\b/i,
+    pattern: /\b(bash|shell|terminal|command_execution|command|cmd|exec|exec_command|run_command|run_shell_command|shell_command|run\b|build|compile|install|deploy|git\b|npm\b|cargo\b|docker\b|kubectl\b|ssh\b)\b/i,
   },
   {
     kind: "review",
@@ -2667,11 +2690,11 @@ const ACTIVITY_ICON_RULES = [
   },
   {
     kind: "edit",
-    pattern: /\b(edit|write|patch|create|update|modify|refactor|replace|apply_patch|edit_file|write_file|delete|remove|rename|commit|push|merge)\b/i,
+    pattern: /\b(edit|editing|file_change|write|patch|create|update|modify|refactor|replace|apply_patch|edit_file|write_file|delete|remove|rename|commit|push|merge)\b/i,
   },
   {
     kind: "read",
-    pattern: /\b(read|grep|glob|find|search|tool_search|lookup|list|explore|scan|view|open|read_file|list_dir|rg\b|ls\b)\b/i,
+    pattern: /\b(read|reading|file_search|grep|glob|find|search|tool_search|lookup|list|explore|scan|view|open|read_file|list_dir|rg\b|ls\b)\b/i,
   },
 ];
 
@@ -4921,7 +4944,7 @@ function buildPlanSegments(doneCount, totalCount, progressFallback) {
   }
   const pct = typeof progressFallback === "number" && Number.isFinite(progressFallback)
     ? Math.max(0, Math.min(100, progressFallback))
-    : 50;
+    : 0;
   const doneSegs = Math.max(0, Math.min(4, Math.round((pct / 100) * 4)));
   return Array.from({ length: 4 }, (_, idx) => idx < doneSegs);
 }
@@ -4930,8 +4953,8 @@ function waitingBarsForProgress(progress) {
   const total = 6;
   const pct = typeof progress === "number" && Number.isFinite(progress)
     ? Math.max(0, Math.min(100, progress))
-    : 50;
-  const onCount = Math.max(1, Math.min(total, Math.round((pct / 100) * total)));
+    : 0;
+  const onCount = Math.round((pct / 100) * total);
   return Array.from({ length: total }, (_, idx) => idx < onCount);
 }
 
@@ -5670,6 +5693,7 @@ export function NativeBottomPill({
   const [failedIconUrls, setFailedIconUrls] = useState(() => new Set());
   const [mediaObjectUrls, setMediaObjectUrls] = useState(() => ({}));
   const [mediaLoadState, setMediaLoadState] = useState(() => ({}));
+  const [taskSelection, setTaskSelection] = useState(null);
   const [expandedInputId, setExpandedInputId] = useState(null);
   const [expandedApprovalKey, setExpandedApprovalKey] = useState(null);
   const [questionsLoaded, setQuestionsLoaded] = useState(() => (
@@ -5683,6 +5707,7 @@ export function NativeBottomPill({
   const [stepIndexByQuestionId, setStepIndexByQuestionId] = useState(() => ({}));
   const [attachmentsByQuestionId, setAttachmentsByQuestionId] = useState(() => ({}));
   const [dragActiveQuestionId, setDragActiveQuestionId] = useState(null);
+  const [voicePendingId, setVoicePendingId] = useState(null);
   const [voiceRecordingTargetId, setVoiceRecordingTargetId] = useState(null);
   const [rightPanelAvailable, setRightPanelAvailable] = useState(() => {
     if (typeof onOpenRightPanel === "function") return true;
@@ -5707,7 +5732,8 @@ export function NativeBottomPill({
   const [durationErrorById, setDurationErrorById] = useState(() => ({}));
   const [submittingById, setSubmittingById] = useState(() => ({}));
   const [submittingHostDecisionById, setSubmittingHostDecisionById] = useState(() => ({}));
-  const [errorMessage, setErrorMessage] = useState(null);
+  const [approvalError, setApprovalError] = useState(null);
+  const errorMessage = approvalError?.key === expandedApprovalKey ? approvalError?.message : null;
   const [loadError, setLoadError] = useState(null);
   const [streamError, setStreamError] = useState(null);
   const effectiveLoadError = loadError ?? streamError;
@@ -5734,6 +5760,7 @@ export function NativeBottomPill({
   const mediaAbortByUrlRef = useRef(new Map());
   const mediaLoadStateRef = useRef(new Map());
   const voiceTargetIdRef = useRef(null);
+  const failedVoiceTargetRef = useRef(null);
   const draftSaveTimersRef = useRef(new Map());
   const draftRetryTimersRef = useRef(new Map());
   const draftSaveQueueByQuestionRef = useRef(new Map());
@@ -5753,7 +5780,18 @@ export function NativeBottomPill({
   const draftsByQuestionIdRef = useRef(draftsByQuestionId);
   draftsByQuestionIdRef.current = draftsByQuestionId;
 
+  // A route change can unmount the pane before blur, pagehide or a PUT resolves.
+  // Keep unsent edits in this tab until the matching save is acknowledged.
+  const preservePendingDrafts = useCallback(() => {
+    for (const [key, { question, prompt }] of pendingDraftMetaByPromptRef.current) {
+      if (!dirtyPromptsRef.current.has(key) || terminalDraftQuestionIdsRef.current.has(question.id)) continue;
+      const draft = draftsByQuestionIdRef.current[question.id]?.[prompt.id];
+      if (draft) writeLocalDraftFallback(question.id, prompt.id, draft);
+    }
+  }, []);
+
   useEffect(() => () => {
+    preservePendingDrafts();
     for (const timerId of draftSaveTimersRef.current.values()) {
       clearTimeout(timerId);
     }
@@ -6139,6 +6177,7 @@ export function NativeBottomPill({
           }
           entry.retriesExhausted = true;
           entry.authBlocked = true;
+          entry.blockedAtRefresh = refreshSeqRef.current;
           return;
         }
         if (status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429) {
@@ -6185,6 +6224,7 @@ export function NativeBottomPill({
           draftRetryTimersRef.current.set(questionId, retryId);
         } else {
           entry.retriesExhausted = true;
+          entry.blockedAtRefresh = refreshSeqRef.current;
         }
       })
       .finally(() => {
@@ -6444,7 +6484,10 @@ export function NativeBottomPill({
           });
       }
     };
-    const handlePageHide = () => flushPendingDrafts({ keepalive: true, abortInFlight: true });
+    const handlePageHide = () => {
+      preservePendingDrafts();
+      flushPendingDrafts({ keepalive: true, abortInFlight: true });
+    };
     const handleVisibilityChange = () => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") {
         flushPendingDrafts({ keepalive: true, abortInFlight: false });
@@ -6466,7 +6509,7 @@ export function NativeBottomPill({
         document.removeEventListener("visibilitychange", handleVisibilityChange);
       }
     };
-  }, [cancelDraftTimersForQuestion, client, drainQuestionDraftQueue, persistPromptDraft]);
+  }, [cancelDraftTimersForQuestion, client, drainQuestionDraftQueue, persistPromptDraft, preservePendingDrafts]);
 
   useEffect(() => {
     if (!Array.isArray(initialQuestions) || initialQuestions.length === 0) return;
@@ -6643,6 +6686,7 @@ export function NativeBottomPill({
   const instanceIdRef = useRef(`native-pill:${widgetId}:${Math.random().toString(36).slice(2, 10)}`);
   const selfUpdatingAttentionRef = useRef(false);
   const refreshSeqRef = useRef(0);
+  const lastQuestionsSeqRef = useRef(0);
   const lastAppliedSeqRef = useRef(0);
   const lastSettledSeqRef = useRef(0);
   const settledQuestionIdsRef = useRef(new Map());
@@ -6773,6 +6817,8 @@ export function NativeBottomPill({
     const map = resolvedCardStatusesRef.current;
     const keys = [id, entryKey].filter(Boolean);
     for (const key of keys) {
+      // A generic SSE echo must not replace a known approval decision.
+      if (status === "Answered" && ["Declined", "Approved", "Expired"].includes(map.get(key))) continue;
       map.delete(key);
       map.set(key, status);
     }
@@ -6843,7 +6889,10 @@ export function NativeBottomPill({
       setStepIndexByQuestionId({});
       setErrorByQuestionId({});
       setDraftErrorByQuestionId({});
-      setErrorMessage(null);
+      setVoicePendingId(null);
+      setVoiceRecordingTargetId(null);
+      setTaskSelection(null);
+      setApprovalError(null);
       setLoadError(null);
       setStreamError(null);
       setRetrying(false);
@@ -6874,7 +6923,7 @@ export function NativeBottomPill({
       setExpandedApprovalKey(null);
       setErrorByQuestionId({});
       setDraftErrorByQuestionId({});
-      setErrorMessage(null);
+      setApprovalError(null);
       setLoadError(null);
       setStreamError(null);
       setRetrying(false);
@@ -6900,13 +6949,15 @@ export function NativeBottomPill({
     return effectiveRightPanelBridge.subscribe(syncAvailability);
   }, [effectiveRightPanelBridge, onOpenRightPanel, chatKey, momentoOrigin]);
 
-  // Clear active native voice target on unmount.
+  // Release the old pane’s recording target before accepting dictation in the next thread.
   useEffect(() => () => {
-    if (voiceTargetIdRef.current) {
-      effectiveVoiceDockStore?.clearNativeVoiceTarget?.(voiceTargetIdRef.current, { reason: "unmount" });
+    const target = voiceTargetIdRef.current ?? failedVoiceTargetRef.current;
+    if (target) {
+      effectiveVoiceDockStore?.clearNativeVoiceTarget?.(target, { reason: "unmount" });
+      failedVoiceTargetRef.current = null;
       voiceTargetIdRef.current = null;
     }
-  }, [effectiveVoiceDockStore]);
+  }, [effectiveVoiceDockStore, chatKey]);
 
   // Abort all in-flight media fetches and revoke all created media object URLs on unmount.
   useEffect(() => () => {
@@ -7094,7 +7145,8 @@ export function NativeBottomPill({
       }
     }
   }
-  const hostDescendantThreadKeysSig = hostThreadChainKeyList.join("\0");
+  const orchestratorLink = scope === "inbox" ? null : context.orchestratorThreadLink ?? null;
+  const hostDescendantThreadKeysSig = scope === "inbox" ? "" : hostThreadChainKeyList.join("\0");
   const hostDescendantThreadKeys = useMemoHook(
     () => (hostDescendantThreadKeysSig ? hostDescendantThreadKeysSig.split("\0") : EMPTY_LIST),
     [hostDescendantThreadKeysSig],
@@ -7242,7 +7294,8 @@ export function NativeBottomPill({
           threadId,
           environmentId,
           subtaskThreadKeys,
-          orchestratorThreadLink: context.orchestratorThreadLink ?? null,
+          reuseInbox: opts?.questionsOnly === true,
+          orchestratorThreadLink: orchestratorLink,
           onEarlyError: handleEarlySubError,
         }, signal)
         : (typeof client.listActiveAndWaitingIssues === "function"
@@ -7260,10 +7313,40 @@ export function NativeBottomPill({
           : Promise.resolve(EMPTY_LIST)),
     );
 
+    // Show questions without waiting for the slowest task project. An older
+    // response must never replace edits or resurrect a locally settled item.
+    let filteredQuestions = null;
+    const applyQuestions = Promise.resolve(questionsPromise).then((questions) => {
+      if (!Array.isArray(questions) || signal?.aborted || !isMountedRef.current
+        || activeChatKeyRef.current !== opChatKey || activeScopeKeyRef.current !== opScopeKey
+        || seq <= lastQuestionsSeqRef.current || seq <= lastSettledSeqRef.current) return questions;
+      lastQuestionsSeqRef.current = seq;
+      filteredQuestions = mergeHydratedQuestions(
+        filterOutSettledQuestions(questions),
+        rawQuestionsRef.current,
+      );
+      // An opened event can lack approval metadata. Correct the provisional
+      // sidebar target when the authoritative question arrives.
+      const previous = new Map(rawQuestionsRef.current.map((q) => [q.id, q]));
+      for (const question of filteredQuestions) {
+        const old = previous.get(question.id);
+        if (old && isApprovalQuestion(old) !== isApprovalQuestion(question)) {
+          syncQuestionOpenedToAttention(question, filteredQuestions);
+        }
+      }
+      rawQuestionsRef.current = filteredQuestions;
+      setRawQuestions(filteredQuestions);
+      setQuestionsLoaded(true);
+      mergeServerDraftsIntoState(filteredQuestions, {
+        forceClear: typeof client.saveQuestionDraft === "function",
+        minPromptSeq: refreshDraftSeq,
+      });
+      return questions;
+    });
     let qResult;
     let iResult;
     try {
-      [qResult, iResult] = await Promise.allSettled([questionsPromise, feedPromise]);
+      [qResult, iResult] = await Promise.allSettled([applyQuestions, feedPromise]);
     } finally {
       if (seq === refreshSeqRef.current) {
         refreshInFlightRef.current = false;
@@ -7292,7 +7375,9 @@ export function NativeBottomPill({
     const qOk = qResult.status === "fulfilled" && Array.isArray(qResult.value);
     const iOk = iResult.status === "fulfilled" && (usePinnedFeed ? Boolean(iResult.value && typeof iResult.value === "object") : Array.isArray(iResult.value));
     const qErr = qResult.status === "rejected" ? qResult.reason : null;
-    const iErr = iResult.status === "rejected" ? iResult.reason : null;
+    const iErr = iResult.status === "rejected" ? iResult.reason
+      : iResult.value?.unavailable
+        ? new Error(`Task updates unavailable for ${iResult.value.unavailable} project(s).`) : null;
     const authErr = isMomentoAuthError(qErr)
       ? qErr
       : (isMomentoAuthError(iErr) ? iErr : null);
@@ -7305,20 +7390,6 @@ export function NativeBottomPill({
     }
     lastAppliedSeqRef.current = seq;
 
-    let filteredQuestions = null;
-    if (qOk) {
-      filteredQuestions = mergeHydratedQuestions(
-        filterOutSettledQuestions(qResult.value),
-        rawQuestionsRef.current,
-      );
-      rawQuestionsRef.current = filteredQuestions;
-      setRawQuestions(filteredQuestions);
-      setQuestionsLoaded(true);
-      mergeServerDraftsIntoState(filteredQuestions, {
-        forceClear: typeof client.saveQuestionDraft === "function",
-        minPromptSeq: refreshDraftSeq,
-      });
-    }
     if (iOk) {
       if (usePinnedFeed) {
         const feed = iResult.value;
@@ -7382,7 +7453,7 @@ export function NativeBottomPill({
           ? iResult.value.activeTreeIssueIds
           : (iResult.value.activeTreeIssueIds instanceof Set ? [...iResult.value.activeTreeIssueIds] : null))
         : currentFeedState.activeTreeIssueIds;
-      const loadedQuestionsHaveItems = qOk
+      const loadedQuestionsHaveItems = qOk && Array.isArray(filteredQuestions)
         && filterQuestionsByScope(filteredQuestions, {
           scope,
           projectKey: resolvedProjectKey,
@@ -7424,11 +7495,12 @@ export function NativeBottomPill({
     if (qOk) {
       for (const [questionId, entry] of draftSaveQueueByQuestionRef.current.entries()) {
         if (
-          entry?.authBlocked
+          entry?.retriesExhausted && seq > entry.blockedAtRefresh
           && entry.pendingPrompts.size > 0
           && !terminalDraftQuestionIdsRef.current.has(questionId)
           && !inFlightSubmitIdsRef.current.has(questionId)
         ) {
+          entry.blockedAtRefresh = undefined;
           entry.authBlocked = false;
           entry.retriesExhausted = false;
           entry.retryAttempts = 0;
@@ -7529,9 +7601,9 @@ export function NativeBottomPill({
       pendingSseRefreshRef.current = false;
       setLoadError(msg);
     }
-  }, [client, scope, projectKey, context.projectName, context.workspacePath, context.orchestratorThreadLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer, cancelOutageDeadlineTimer, resetOutageGraceState, silentRetryDelays, silentRetryJitterMs, silentRetryRandom]);
+  }, [client, scope, projectKey, context.projectName, context.workspacePath, orchestratorLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, syncQuestionOpenedToAttention, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer, cancelOutageDeadlineTimer, resetOutageGraceState, silentRetryDelays, silentRetryJitterMs, silentRetryRandom]);
 
-  const requestLiveRefresh = useCallback((signal) => {
+  const requestLiveRefresh = useCallback((signal, opts) => {
     if (!client) return;
     // Never let SSE/sync/attention bursts abort, reset, or delay an active
     // silent-retry outage grace window.
@@ -7548,7 +7620,7 @@ export function NativeBottomPill({
       pendingSseRefreshRef.current = true;
       return;
     }
-    void refreshData(signal);
+    void refreshData(signal, opts);
   }, [client, refreshData]);
 
   useEffect(() => {
@@ -7581,7 +7653,7 @@ export function NativeBottomPill({
           || (typeof evt?.type === "string" && evt.type.trim())
           || (typeof eventName === "string" ? eventName.trim() : "");
         const evtType = rawType.toLowerCase();
-        if (!evtType.startsWith("question.")) return;
+        if (!evtType.startsWith("question.") && evtType !== "approval.expired") return;
 
         const afterObj = evt?.after && typeof evt.after === "object" ? evt.after : null;
         const beforeObj = evt?.before && typeof evt.before === "object" ? evt.before : null;
@@ -7633,7 +7705,9 @@ export function NativeBottomPill({
             const prevList = rawQuestionsRef.current;
             const removed = prevList.find((item) => item?.id === qId) ?? mergedTarget;
             const rawDecision = String(
-              afterObj?.decision
+              afterObj?.approval_decision?.decision
+              ?? afterObj?.approval?.decision
+              ?? afterObj?.decision
               ?? evt?.decision
               ?? afterObj?.status
               ?? evt?.status
@@ -7667,7 +7741,7 @@ export function NativeBottomPill({
             rawQuestionsRef.current = nextList;
             setRawQuestions(nextList);
             setExpandedInputId((cur) => (cur === qId ? null : cur));
-      setDraftsByQuestionId((prev) => {
+            setDraftsByQuestionId((prev) => {
               if (!(qId in prev)) return prev;
               const next = { ...prev };
               delete next[qId];
@@ -7678,8 +7752,8 @@ export function NativeBottomPill({
               syncQuestionRemovalToAttention(removed, nextList);
             }
           }
-          requestLiveRefresh(ac.signal);
-          return;
+          requestLiveRefresh(ac.signal, { questionsOnly: true });
+          return true;
         }
 
         if (evtType === "question.draft_updated") {
@@ -7706,10 +7780,10 @@ export function NativeBottomPill({
                 mergeServerDraftsIntoState([updatedQuestion], { forceClear: true });
               }
             } else {
-              requestLiveRefresh(ac.signal);
+              requestLiveRefresh(ac.signal, { questionsOnly: true });
             }
           }
-          return;
+          return true;
         }
 
         if (evtType === "question.opened" || evtType === "question.created") {
@@ -7728,11 +7802,16 @@ export function NativeBottomPill({
               rawQuestionsRef.current = nextList;
               setRawQuestions(nextList);
             }
+            // Advance lastQuestionsSeqRef to the latest started refresh so any
+            // in-flight refresh started before this SSE event cannot drop the
+            // newly opened question, without superseding in-flight error handling.
+            lastQuestionsSeqRef.current = Math.max(lastQuestionsSeqRef.current, refreshSeqRef.current);
             syncQuestionOpenedToAttention(syntheticQuestion, nextList);
           } else if (mergedTarget.thread_key || mergedTarget.thread_link || mergedTarget.chat_key || mergedTarget.project) {
             syncQuestionOpenedToAttention(mergedTarget, rawQuestionsRef.current);
           }
-          requestLiveRefresh(ac.signal);
+          requestLiveRefresh(ac.signal, { questionsOnly: true });
+          return true;
         }
       },
     });
@@ -7764,7 +7843,7 @@ export function NativeBottomPill({
               : event.kind === "answered"
                 ? "Answered"
                 : "Closed";
-        recordResolvedCardStatus(event.questionId, syncStatus);
+        recordResolvedCardStatus(event.questionId, syncStatus, `momento:${event.questionId}`);
         cancelDraftTimersForQuestion(event.questionId);
         const prevList = rawQuestionsRef.current;
         const nextList = prevList.filter((item) => item?.id !== event.questionId);
@@ -7773,7 +7852,7 @@ export function NativeBottomPill({
           setRawQuestions(nextList);
           setExpandedInputId((cur) => (cur === event.questionId ? null : cur));
         }
-      setDraftsByQuestionId((prev) => {
+        setDraftsByQuestionId((prev) => {
           if (!(event.questionId in prev)) return prev;
           const next = { ...prev };
           delete next[event.questionId];
@@ -7782,7 +7861,7 @@ export function NativeBottomPill({
         });
       }
       if (client) {
-        requestLiveRefresh(ac.signal);
+        requestLiveRefresh(ac.signal, { questionsOnly: true });
       }
     });
 
@@ -7794,7 +7873,7 @@ export function NativeBottomPill({
         if (nextSnapshot === lastAttentionSnapshot) return;
         lastAttentionSnapshot = nextSnapshot;
         if (client && !disableLiveUpdates) {
-          requestLiveRefresh(ac.signal);
+          requestLiveRefresh(ac.signal, { questionsOnly: true });
         }
       })
       : null;
@@ -8017,10 +8096,10 @@ export function NativeBottomPill({
   const effectiveExpanded = isDegradedOnly ? false : expanded;
 
   useEffect(() => {
-    if (isDegradedOnly && expanded) {
+    if ((isDegradedOnly || (!totalCount && !isCurrentThreadActive && questionsLoaded)) && expanded) {
       setExpanded(false);
     }
-  }, [isDegradedOnly, expanded]);
+  }, [isDegradedOnly, expanded, totalCount, isCurrentThreadActive, questionsLoaded]);
 
   // Never let incoming approvals or new questions steal focus/tab away from an
   // already-open popover tab or open question/approval detail (mo-58bvcr).
@@ -8053,9 +8132,12 @@ export function NativeBottomPill({
     currentThreadRunning: Boolean(isCurrentThreadActive),
     hasOpenDetail: Boolean(detailPinnedTab),
   });
-  if (effectiveExpanded && !lockedOpenTabRef.current && effectiveTab) {
-    lockedOpenTabRef.current = effectiveTab;
-  }
+  useEffect(() => {
+    // Keep the fallback tab stable if the last item disappears and later returns.
+    if (effectiveExpanded && effectiveTab && effectiveTab !== activeTab && !pendingOpenTargetRef.current) {
+      setActiveTab(effectiveTab);
+    }
+  }, [effectiveExpanded, effectiveTab, activeTab]);
 
   // Lazily resolve Bearer-authenticated Momento attachment images only when the pill is
   // expanded on the input tab with an explicitly selected question (list-first rule).
@@ -8539,6 +8621,70 @@ export function NativeBottomPill({
     };
   }, [needsLiveTick]);
 
+  const taskRows = effectiveTab === "own" ? activeTasks : effectiveTab === "waiting" ? waitingTasks : EMPTY_LIST;
+  const selectedTask = taskSelection?.tab === effectiveTab
+    ? taskRows.find((task) => task.id === taskSelection.id) : null;
+  const detailId = effectiveTab === "input" && hasOpenQuestionDetail ? expandedInputId
+    : effectiveTab === "approval" && hasOpenApprovalDetail ? expandedApprovalKey : selectedTask?.id;
+  const activeStep = stepIndexByQuestionId[expandedInputId] ?? 0;
+  const listScroll = useRef(0);
+  useEffect(() => {
+    const id = failedVoiceTargetRef.current;
+    if (!id || (effectiveExpanded && hasOpenQuestionDetail && id.startsWith(`native-question:${expandedInputId}:`))) return;
+    effectiveVoiceDockStore?.clearNativeVoiceTarget?.(id, { reason: "dismiss" });
+    failedVoiceTargetRef.current = null;
+  }, [effectiveExpanded, hasOpenQuestionDetail, expandedInputId, effectiveVoiceDockStore]);
+
+  const lastView = useRef(null);
+  useLayoutEffectHook(() => {
+    if (taskSelection && !selectedTask && !isCollapsing) setTaskSelection(null);
+    const shell = shellRef.current;
+    const prev = lastView.current;
+    lastView.current = { effectiveExpanded, effectiveTab, detailId };
+    if (!shell?.querySelector || !prev) return;
+    const tab = shell.querySelector(`[data-t3-pill-tab="${effectiveTab}"]`);
+    if (!effectiveExpanded) {
+      if (prev.effectiveExpanded) tab?.focus({ preventScroll: true });
+      return;
+    }
+    if (detailId) {
+      const body = shell.querySelector(".ast-qbody");
+      if (body) body.scrollTop = 0;
+      const target = composerTextareaRef.current ?? shell.querySelector("[data-t3-pill-back-list]");
+      target?.focus({ preventScroll: true });
+    } else if (prev.detailId && prev.effectiveTab === effectiveTab) {
+      const list = shell.querySelector(".ast-qlist, .ast-list, .ast-steps");
+      if (list) list.scrollTop = listScroll.current;
+      const row = [...shell.querySelectorAll("[data-t3-pill-question-row], [data-t3-pill-approval-row], [data-t3-pill-task-row]")]
+        .find((el) => Object.values(el.dataset).includes(prev.detailId));
+      (row ?? tab)?.focus({ preventScroll: true });
+      row?.scrollIntoView?.({ block: "nearest" });
+    } else if (prev.effectiveTab !== effectiveTab || !prev.effectiveExpanded) {
+      listScroll.current = 0;
+      tab?.focus({ preventScroll: true });
+    }
+  }, [effectiveExpanded, effectiveTab, detailId, activeStep, chatKey]);
+
+  // A draft can change on hydration, voice input and step changes without an input event.
+  useLayoutEffectHook(() => {
+    const el = composerTextareaRef.current;
+    if (!el?.style) return;
+    const resize = () => {
+      el.style.height = "auto";
+      el.style.height = `${el.scrollHeight}px`;
+    };
+    resize();
+    if (typeof ResizeObserver !== "function") return;
+    let width = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (width === el.clientWidth) return;
+      width = el.clientWidth;
+      resize();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [effectiveExpanded, expandedInputId, activeStep, draftsByQuestionId]);
+
   // Animate .ast-shell height smoothly on expand and collapse (matching Momento task-feed-embed.tsx).
   useLayoutEffectHook(() => {
     const prevExpanded = prevExpandedRef.current;
@@ -8703,6 +8849,7 @@ export function NativeBottomPill({
   // (covers reduced-motion and non-animated collapse paths while preserving smooth collapse).
   useEffect(() => {
     if (!effectiveExpanded && !isCollapsing) {
+      setTaskSelection(null);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
     }
@@ -8714,7 +8861,7 @@ export function NativeBottomPill({
   const openPillItem = useCallback((payload) => {
     if (!payload || typeof payload !== "object") return false;
     if (payload.chatKey && chatKey && payload.chatKey !== chatKey) return false;
-    setErrorMessage(null);
+    setApprovalError(null);
     captureLiveShellHeight();
     const targetId = typeof payload.id === "string" && payload.id.trim() ? payload.id.trim() : null;
     const targetEntryKey = typeof payload.entryKey === "string" && payload.entryKey.trim()
@@ -8947,8 +9094,9 @@ export function NativeBottomPill({
   }, [openThread, resolveThreadId]);
 
   const handleSelectTab = useCallback((tab, event) => {
+    setTaskSelection(null);
     stopEvent(event);
-    setErrorMessage(null);
+    setApprovalError(null);
     captureLiveShellHeight();
     if (effectiveExpanded && effectiveTab === tab) {
       // Preserve detail selection until collapse finishes so the shell animates
@@ -8967,8 +9115,9 @@ export function NativeBottomPill({
   }, [effectiveExpanded, effectiveTab, captureLiveShellHeight]);
 
   const handleToggleExpanded = useCallback((event) => {
+    setTaskSelection(null);
     stopEvent(event);
-    setErrorMessage(null);
+    setApprovalError(null);
     captureLiveShellHeight();
     if (!effectiveExpanded) {
       lockedOpenTabRef.current = effectiveTab;
@@ -8989,7 +9138,7 @@ export function NativeBottomPill({
   const handleOptionToggle = useCallback((question, prompt, optionId, event) => {
     stopEvent(event);
     if (!question?.id || !prompt?.id || inFlightSubmitIdsRef.current.has(question.id)) return;
-    setErrorMessage(null);
+    setApprovalError(null);
     setErrorByQuestionId((prev) => {
       if (!(question.id in prev)) return prev;
       const next = { ...prev };
@@ -9025,7 +9174,7 @@ export function NativeBottomPill({
 
   const handleFreeTextChange = useCallback((question, prompt, nextValue) => {
     if (!question?.id || !prompt?.id || inFlightSubmitIdsRef.current.has(question.id)) return;
-    setErrorMessage(null);
+    setApprovalError(null);
     setErrorByQuestionId((prev) => {
       if (!(question.id in prev)) return prev;
       const next = { ...prev };
@@ -9053,7 +9202,7 @@ export function NativeBottomPill({
 
   const handleMarkdownReviewChange = useCallback((question, prompt, nextReviewValue, { immediate = false } = {}) => {
     if (!question?.id || !prompt?.id || inFlightSubmitIdsRef.current.has(question.id)) return;
-    setErrorMessage(null);
+    setApprovalError(null);
     setErrorByQuestionId((prev) => {
       if (!(question.id in prev)) return prev;
       const next = { ...prev };
@@ -9198,10 +9347,17 @@ export function NativeBottomPill({
     stopEvent(event);
     if (!question?.id || !prompt?.id) return;
     const targetId = `native-question:${question.id}:${prompt.id}`;
+    const finishVoice = () => {
+      if (voiceTargetIdRef.current === targetId) voiceTargetIdRef.current = null;
+      setVoiceRecordingTargetId((cur) => cur === targetId ? null : cur);
+      setVoicePendingId((cur) => cur === targetId ? null : cur);
+    };
     const onTranscript = (spokenPayload) => {
       if (spokenPayload && typeof spokenPayload === "object" && spokenPayload.final === false) {
         return;
       }
+      if (activeChatKeyRef.current !== chatKey || voiceTargetIdRef.current !== targetId) return;
+      finishVoice();
       const rawSpoken = typeof spokenPayload === "string"
         ? spokenPayload
         : (typeof spokenPayload?.text === "string" ? spokenPayload.text : "");
@@ -9228,14 +9384,27 @@ export function NativeBottomPill({
       flushPromptDraftSave(question, prompt, nextPromptDraft);
     };
     const onState = (statePayload) => {
+      if (statePayload?.reason === "retry" && failedVoiceTargetRef.current === targetId) {
+        failedVoiceTargetRef.current = null;
+        voiceTargetIdRef.current = targetId;
+        setVoicePendingId(targetId);
+        setErrorByQuestionId((prev) => ({ ...prev, [question.id]: null }));
+      }
+      if (voiceTargetIdRef.current !== targetId) return;
       const phase = typeof statePayload?.phase === "string" ? statePayload.phase.toLowerCase() : "";
+      if (phase === "idle" || phase === "error" || phase === "cancelled") finishVoice();
       const isActiveRecording =
         phase === "recording"
         || phase === "listening"
         || phase === "starting"
         || Boolean(statePayload?.active && statePayload?.recording);
-      if (!isActiveRecording) {
-        setVoiceRecordingTargetId((cur) => (cur === targetId ? null : cur));
+      if (isActiveRecording) setVoiceRecordingTargetId(targetId);
+      else if (phase !== "preparing") setVoiceRecordingTargetId((cur) => cur === targetId ? null : cur);
+      if (statePayload?.errorCode === "transcription-failed") failedVoiceTargetRef.current = targetId;
+      if (statePayload?.error || statePayload?.errorCode) {
+        setErrorByQuestionId((prev) => ({
+          ...prev, [question.id]: String(statePayload.error?.message || statePayload.error || "Dictation failed. Try again."),
+        }));
       }
     };
     if (voiceRecordingTargetId === targetId) {
@@ -9254,24 +9423,37 @@ export function NativeBottomPill({
       }
       return;
     }
+    if (voiceTargetIdRef.current) return;
+    failedVoiceTargetRef.current = null;
+    setErrorByQuestionId((prev) => ({ ...prev, [question.id]: null }));
     voiceTargetIdRef.current = targetId;
+    setVoicePendingId(targetId);
     setVoiceRecordingTargetId(targetId);
     const startResult = effectiveVoiceDockStore?.requestNativeVoice?.({
       targetId,
-      action: "toggle",
+      action: "start",
       label: question.title || "Question reply",
       chatKey,
       widgetId,
       onTranscript,
       onState,
     });
-    if (startResult === false || startResult?.ok === false) {
-      if (voiceTargetIdRef.current === targetId) {
-        voiceTargetIdRef.current = null;
-      }
-      setVoiceRecordingTargetId((cur) => (cur === targetId ? null : cur));
+    if (!startResult || startResult?.ok === false) {
+      finishVoice();
+      if (startResult?.error) setErrorByQuestionId((prev) => ({ ...prev, [question.id]: startResult.error }));
     }
   }, [voiceRecordingTargetId, effectiveVoiceDockStore, chatKey, widgetId]);
+
+  const discardResolvedQuestion = useCallback((err, question) => {
+    if (err?.status !== 409 || !/already (?:been )?(?:answered|closed|resolved|dismissed)|no longer open/i.test(err.message)) return false;
+    recordSettledQuestion(question.id);
+    cancelDraftTimersForQuestion(question.id);
+    const remaining = rawQuestionsRef.current.filter((q) => q.id !== question.id);
+    rawQuestionsRef.current = remaining;
+    setRawQuestions(remaining);
+    syncQuestionRemovalToAttention(question, remaining);
+    return true;
+  }, [recordSettledQuestion, cancelDraftTimersForQuestion, syncQuestionRemovalToAttention]);
 
   const handleSubmitQuestion = useCallback(async (question, event) => {
     stopEvent(event);
@@ -9364,6 +9546,8 @@ export function NativeBottomPill({
       };
     }
     const qAttachments = attachmentsByQuestionId[question.id] ?? EMPTY_LIST;
+    if (voiceTargetIdRef.current?.startsWith(`native-question:${question.id}:`)
+        || qAttachments.some((item) => item.status === "error")) return;
     if (qAttachments.some((item) => item.status === "uploading")) {
       setErrorByQuestionId((prev) => ({ ...prev, [question.id]: "Wait for attachments to finish uploading." }));
       return;
@@ -9474,6 +9658,7 @@ export function NativeBottomPill({
       });
     } catch (err) {
       inFlightSubmitIdsRef.current.delete(question.id);
+      if (activeChatKeyRef.current === opChatKey && discardResolvedQuestion(err, question)) return;
       for (const item of pausedDrafts) {
         persistPromptDraft(item.question, item.prompt);
       }
@@ -9535,6 +9720,7 @@ export function NativeBottomPill({
       });
     } catch (err) {
       inFlightSubmitIdsRef.current.delete(question.id);
+      if (activeChatKeyRef.current === opChatKey && discardResolvedQuestion(err, question)) return;
       for (const item of pausedDrafts) {
         persistPromptDraft(item.question, item.prompt);
       }
@@ -9557,7 +9743,7 @@ export function NativeBottomPill({
     if (!approval?.requestId) return;
     const isDecline = decision === "decline" || decision === "deny" || decision === "cancel";
     if (!isDecline && isApprovalExpired(approval, Date.now())) {
-      setErrorMessage("This approval request has expired.");
+      setApprovalError({ key: `host:${approval.requestId}`, message: "This approval request has expired." });
       return;
     }
     const key = `host:${approval.requestId}`;
@@ -9566,7 +9752,7 @@ export function NativeBottomPill({
     inFlightSubmitIdsRef.current.add(key);
     setSubmittingById((prev) => ({ ...prev, [key]: true }));
     setSubmittingHostDecisionById((prev) => ({ ...prev, [key]: decision }));
-    setErrorMessage(null);
+    setApprovalError(null);
     try {
       const targetChatKey = approval.chatKey ?? chatKey;
       const payload = {
@@ -9593,7 +9779,7 @@ export function NativeBottomPill({
           decision,
         });
         if (result && result.ok === false && result.error && activeChatKeyRef.current === opChatKey) {
-          setErrorMessage(result.error);
+          setApprovalError({ key: `host:${approval.requestId}`, message: result.error });
         } else if (!result || result.ok !== false) {
           recordResolvedCardStatus(
             approval.requestId,
@@ -9604,7 +9790,7 @@ export function NativeBottomPill({
       }
     } catch (err) {
       if (activeChatKeyRef.current === opChatKey) {
-        setErrorMessage(err instanceof Error ? err.message : "Failed to submit approval decision.");
+        setApprovalError({ key: `host:${approval.requestId}`, message: err instanceof Error ? err.message : "Failed to submit approval decision." });
       }
     } finally {
       inFlightSubmitIdsRef.current.delete(key);
@@ -9639,7 +9825,7 @@ export function NativeBottomPill({
     if (decision === "approved") {
       const currentExpiry = formatExpiryCountdown(getApprovalExpiryValue(question), Date.now());
       if (currentExpiry.expired) {
-        setErrorMessage("This approval request has expired. You can still decline it.");
+        setApprovalError({ key: `momento:${question.id}`, message: "This approval request has expired. You can still decline it." });
         return;
       }
     }
@@ -9649,7 +9835,7 @@ export function NativeBottomPill({
     const opChatKey = chatKey;
     inFlightSubmitIdsRef.current.add(question.id);
     setSubmittingById((prev) => ({ ...prev, [question.id]: true }));
-    setErrorMessage(null);
+    setApprovalError(null);
     try {
       const reason = approvalReasonsById[question.id] ?? "";
       const body = buildApprovalAnswerBody(question, {
@@ -9706,7 +9892,8 @@ export function NativeBottomPill({
       });
     } catch (err) {
       if (activeChatKeyRef.current === opChatKey) {
-        setErrorMessage(err instanceof Error ? err.message : "Failed to submit approval.");
+        if (discardResolvedQuestion(err, question)) return;
+        setApprovalError({ key: `momento:${question.id}`, message: err instanceof Error ? err.message : "Failed to submit approval." });
       }
     } finally {
       inFlightSubmitIdsRef.current.delete(question.id);
@@ -9736,6 +9923,20 @@ export function NativeBottomPill({
   const handleContainerKeyDown = useCallback((event) => {
     event?.stopPropagation?.();
     const key = event?.key;
+    if (event?.isComposing || event?.nativeEvent?.isComposing || event?.keyCode === 229) return;
+    if (event?.target?.hasAttribute?.("data-t3-pill-tab") && ["ArrowRight", "ArrowLeft", "Home", "End"].includes(key)) {
+      event.preventDefault();
+      const tabs = [...shellRef.current.querySelectorAll("[data-t3-pill-tab]")];
+      const index = tabs.indexOf(event.target);
+      const target = key === "Home" ? 0 : key === "End" ? tabs.length - 1
+        : (index + (key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+      const next = tabs[target];
+      if (next && next !== event.target) {
+        next.focus({ preventScroll: true });
+        if (effectiveExpanded) handleSelectTab(next.dataset.t3PillTab, event);
+      }
+      return;
+    }
     if (lightbox) {
       if (key === "Escape") {
         event?.preventDefault?.();
@@ -9761,7 +9962,7 @@ export function NativeBottomPill({
         setExpanded(false);
       }
     }
-  }, [lightbox, effectiveExpanded, captureLiveShellHeight]);
+  }, [lightbox, effectiveExpanded, captureLiveShellHeight, handleSelectTab]);
 
   const handleContainerStopPropagation = useCallback((event) => {
     event?.stopPropagation?.();
@@ -9867,8 +10068,50 @@ export function NativeBottomPill({
   /* ---- Render Expanded Panel Content ---- */
   let panelChildren = null;
   if (!visuallyClosed) {
-
-    if (renderTab === "input") {
+    const taskRowProps = (issue) => ({
+      type: "button",
+      "data-t3-pill-task-row": issue.id,
+      onClick: (event) => {
+        stopEvent(event);
+        setTaskSelection({ tab: renderTab, id: issue.id });
+      },
+    });
+    if (selectedTask) {
+      const project = selectedTask.project_key ?? selectedTask.project ?? projectKey;
+      const taskTitle = selectedTask.title || selectedTask.id;
+      panelChildren = [
+        ...(staleBanner ? [staleBanner] : []),
+        jsx("div", {
+          className: "ast-qmeta-row",
+          children: [
+            jsx("button", {
+              type: "button",
+              className: "ast-qmeta-back",
+              "data-t3-pill-back-list": "true",
+              onClick: (event) => { stopEvent(event); setTaskSelection(null); },
+              children: [renderBackChevIcon(jsx, "bc"), `All (${taskRows.length})`],
+            }, "back"),
+            renderRowIconLinks(jsx, {
+              momentoHref: project && !String(selectedTask.id).startsWith("worker-")
+                ? buildCanonicalIssueUrl(momentoOrigin, project, selectedTask.id) : null,
+              momentoLabel: `Open ${selectedTask.id} in Momento`,
+              threadTarget: resolveIssueThreadTarget(selectedTask, context),
+              t3Label: "Open thread in T3",
+              onOpenThread: handleOpenThread,
+            }, "links"),
+          ],
+        }, "task-nav"),
+        jsx("div", {
+          className: "ast-list",
+          "data-t3-pill-task-detail": selectedTask.id,
+          children: [
+            jsx("strong", { children: taskTitle }, "title"),
+            jsx("span", { children: [project, selectedTask.ref ?? selectedTask.id, selectedTask.status?.replaceAll("_", " ")].filter(Boolean).join(" · ") }, "meta"),
+            ...(selectedTask.description ? [jsx("p", { children: selectedTask.description }, "description")] : []),
+          ],
+        }, "task"),
+      ];
+    } else if (renderTab === "input") {
       if (regularQuestions.length === 0) {
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
@@ -9962,7 +10205,10 @@ export function NativeBottomPill({
         );
         const promptLayout = resolvePromptOptionLayout(activePrompt, momentoOrigin);
         const isSubmitting = Boolean(submittingById[question.id]);
-        const qError = errorByQuestionId[question.id] ?? draftErrorByQuestionId[question.id] ?? null;
+        const voiceBusy = Boolean(voicePendingId?.startsWith(`native-question:${question.id}:`));
+        const failedUpload = attachmentsByQuestionId[question.id]?.some((a) => a.status === "error" || (a.status === "ready" && !a.attachmentId));
+        const qError = failedUpload ? "Retry or remove failed attachments before submitting."
+          : errorByQuestionId[question.id] ?? draftErrorByQuestionId[question.id] ?? null;
         const threadTarget = resolveQuestionThreadTarget(question);
         const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
         const qProject = question.project ?? projectKey ?? null;
@@ -10008,21 +10254,15 @@ export function NativeBottomPill({
             },
           };
         }
-        const effectivePromptDraft = activePrompt ? (effectiveQDrafts[activePrompt.id] ?? promptDraft) : promptDraft;
         const validation = validateQuestionDrafts(question, effectiveQDrafts);
         const qAttachments = attachmentsByQuestionId[question.id] ?? EMPTY_LIST;
         const uploadingAttachments = qAttachments.some((a) => a.status === "uploading");
         const readyAttachmentsCount = qAttachments.filter((a) => a.status === "ready").length;
         const attachmentSatisfiesFreeText = readyAttachmentsCount > 0 && qPrompts.length === 1 && allowFreeText;
-        const canSubmit = !hasOverLimitMarkdownCommentAny && (validation.valid || attachmentSatisfiesFreeText);
-        const currentPromptValid = !hasOverLimitMarkdownCommentCurrent && (
-          !activePrompt
-          || activePrompt.required === false
-          || (promptDraft.selectedOptionIds?.length ?? 0) > 0
-          || Boolean(promptDraft.freeText?.trim())
-          || hasMarkdownReviewDraftContent(activePrompt, effectivePromptDraft)
-          || (allowFreeText && readyAttachmentsCount > 0)
-        );
+        const canSubmit = !voiceBusy && !failedUpload && !hasOverLimitMarkdownCommentAny
+          && (validation.valid || attachmentSatisfiesFreeText);
+        const currentPromptValid = !voiceBusy && !hasOverLimitMarkdownCommentCurrent
+          && Boolean(activePrompt) && validateQuestionDrafts({ prompts: [activePrompt] }, effectiveQDrafts).valid;
         const voiceTargetId = activePrompt ? `native-question:${question.id}:${activePrompt.id}` : null;
         const isMicListening = Boolean(voiceTargetId && voiceRecordingTargetId === voiceTargetId);
         const canOpenRightPanel = Boolean(qMomentoHref && (rightPanelAvailable || typeof onOpenRightPanel === "function"));
@@ -10113,6 +10353,8 @@ export function NativeBottomPill({
               jsx("div", {
                 className: "ast-qbody",
                 children: [
+                  ...(question.title && question.title !== activePrompt?.prompt
+                    ? [jsx("strong", { className: "ast-qtitle", children: question.title }, "title")] : []),
                   ...(question.context
                     ? [jsx("div", {
                       className: "ast-qcontext",
@@ -10285,7 +10527,7 @@ export function NativeBottomPill({
                           ? (() => {
                             const mdrKey = `${question.id}:${activePrompt.id}`;
                             const clearQuestionSubmitError = () => {
-                              setErrorMessage(null);
+                              setApprovalError(null);
                               setErrorByQuestionId((prev) => {
                                 if (!(question.id in prev)) return prev;
                                 const next = { ...prev };
@@ -10682,12 +10924,6 @@ export function NativeBottomPill({
                             activeFocusedPromptRef.current = { questionId: question.id, promptId: activePrompt.id };
                             const el = event?.target;
                             handleFreeTextChange(question, activePrompt, el?.value ?? "");
-                            if (el && el.style) {
-                              el.style.height = "auto";
-                              if (typeof el.scrollHeight === "number" && el.scrollHeight > 0) {
-                                el.style.height = `${Math.min(152, el.scrollHeight)}px`;
-                              }
-                            }
                           },
                           onFocus: () => {
                             activeFocusedPromptRef.current = { questionId: question.id, promptId: activePrompt.id };
@@ -10709,8 +10945,9 @@ export function NativeBottomPill({
                             }
                           },
                           onKeyDown: (event) => {
+                            if (event?.key === "Escape") return;
                             event?.stopPropagation?.();
-                            if (event?.key === "Enter" && !event.shiftKey && !event.isComposing) {
+                            if (event?.key === "Enter" && !event.shiftKey && !event.isComposing && !event.nativeEvent?.isComposing && event.keyCode !== 229) {
                               event?.preventDefault?.();
                               if (!isLastStep) {
                                 if (currentPromptValid) {
@@ -10779,7 +11016,7 @@ export function NativeBottomPill({
                                 "aria-label": isMicListening ? "Stop dictation" : "Dictate reply",
                                 "aria-pressed": isMicListening ? "true" : "false",
                                 title: isMicListening ? "Stop dictation" : "Dictate reply",
-                                disabled: isSubmitting,
+                                disabled: isSubmitting || Boolean(voicePendingId && !isMicListening),
                                 onClick: (event) => handleToggleComposerVoice(question, activePrompt, event),
                                 children: renderMicIcon(jsx, "mic"),
                               }, "mic"),
@@ -10796,7 +11033,7 @@ export function NativeBottomPill({
                         type: "button",
                         className: "ast-btn is-ghost",
                         "data-t3-pill-action": "dismiss",
-                        disabled: isSubmitting,
+                        disabled: isSubmitting || voiceBusy,
                         onClick: (event) => void handleDismissQuestion(question, event),
                         children: "Dismiss",
                       }, "dismiss"),
@@ -11419,16 +11656,16 @@ export function NativeBottomPill({
                           children: [
                             jsx("div", { className: "mo-ap-title", children: cardTitle }, "t"),
                             ...(summaryText
-                              ? [jsx("div", { className: "mo-ap-summary", children: summaryText }, "s")]
+                              ? [jsx("div", { className: "mo-ap-summary", children: renderQuestionMarkdown(jsx, summaryText, { momentoOrigin, onOpenThread: handleOpenThread }) }, "s")]
                               : []),
                             ...(approvalReasonText
-                              ? [jsx("div", { className: "mo-ap-reason", children: approvalReasonText }, "r")]
+                              ? [jsx("div", { className: "mo-ap-reason", children: renderQuestionMarkdown(jsx, approvalReasonText, { momentoOrigin, onOpenThread: handleOpenThread }) }, "r")]
                               : []),
                             ...(binaryPromptText
                               ? [jsx("div", {
                                 className: "mo-ap-summary",
                                 "data-t3-approval-prompt": "true",
-                                children: binaryPromptText,
+                                children: renderQuestionMarkdown(jsx, binaryPromptText, { momentoOrigin, onOpenThread: handleOpenThread }),
                               }, "bp")]
                               : []),
                           ],
@@ -11790,10 +12027,10 @@ export function NativeBottomPill({
               return jsx("li", {
                 className: "ast-step-item",
                 "data-t3-pill-issue-id": issue.id,
-                children: jsx("details", {
+                children: jsx("div", {
                   className: `ast-step${isLive ? " is-live" : ""}`,
                   children: [
-                    jsx("summary", {
+                    jsx("div", {
                       className: "ast-step-row",
                       children: [
                         jsx("span", {
@@ -11812,7 +12049,8 @@ export function NativeBottomPill({
                             jsx("span", { className: `ast-step-line${isLast ? " is-hidden" : ""}${isDone ? " is-done" : ""}` }, "bot"),
                           ],
                         }, "rail"),
-                        jsx("span", {
+                        jsx("button", {
+                          ...taskRowProps(issue),
                           className: "ast-step-text",
                           children: [
                             jsx("span", { className: "lbl", title: issue.title || issue.id, children: issue.title || issue.id }, "lbl"),
@@ -11838,37 +12076,6 @@ export function NativeBottomPill({
                           : []),
                       ],
                     }, "sum"),
-                    jsx("div", {
-                      className: "ast-step-detail-row",
-                      children: [
-                        jsx("span", {
-                          className: "ast-step-detail-rail",
-                          "aria-hidden": "true",
-                          children: jsx("span", { className: `ast-step-line${isLast ? " is-hidden" : ""}` }, "line"),
-                        }, "drail"),
-                        jsx("div", {
-                          className: "mo-detail",
-                          children: [
-                            jsx("div", {
-                              className: "mo-kv",
-                              children: [
-                                jsx("span", { className: "mo-k", children: "ID" }, "k"),
-                                jsx("span", { className: "mo-v mo-id", children: issue.id }, "v"),
-                              ],
-                            }, "kv-id"),
-                            ...(issue.status
-                              ? [jsx("div", {
-                                className: "mo-kv",
-                                children: [
-                                  jsx("span", { className: "mo-k", children: "Status" }, "k"),
-                                  jsx("span", { className: "mo-v", children: String(issue.status) }, "v"),
-                                ],
-                              }, "kv-st")]
-                              : []),
-                          ],
-                        }, "detail"),
-                      ],
-                    }, "drow"),
                   ],
                 }, "det"),
               }, issue.id);
@@ -11916,7 +12123,8 @@ export function NativeBottomPill({
                     "aria-hidden": "true",
                     children: renderModelIcon(jsx, { model: issue.model, provider: issue.provider, size: 15 }, "ico"),
                   }, "ico"),
-                  jsx("span", {
+                  jsx("button", {
+                    ...taskRowProps(issue),
                     className: "ast-row-main",
                     children: [
                       jsx("b", { title: issue.title || issue.id, children: issue.title || issue.id }, "b"),
@@ -11995,6 +12203,7 @@ export function NativeBottomPill({
           "data-t3-pill-spinning": isFleetStatic ? "false" : "true",
           "data-t3-pill-active-state": isFleetStatic ? "fleet-active" : "thread-running",
           role: "tab",
+          tabIndex: effectiveTab === "own" ? 0 : -1,
           "aria-selected": renderTab === "own" ? "true" : "false",
           "aria-label": ownAriaLabel,
           title: isFleetStatic ? "Fleet active" : ownLabel,
@@ -12034,6 +12243,7 @@ export function NativeBottomPill({
         "data-segment": "waiting",
         "data-t3-pill-tab": "waiting",
         role: "tab",
+        tabIndex: effectiveTab === "waiting" ? 0 : -1,
         "aria-selected": renderTab === "waiting" ? "true" : "false",
         "aria-label": `${waitingCount} waiting`,
         title: `${waitingCount} waiting`,
@@ -12054,9 +12264,10 @@ export function NativeBottomPill({
         "data-segment": "needs",
         "data-t3-pill-tab": "input",
         role: "tab",
+        tabIndex: effectiveTab === "input" ? 0 : -1,
         "aria-selected": renderTab === "input" ? "true" : "false",
-        "aria-label": `${questionCount} needs you`,
-        title: `${questionCount} needs you`,
+        "aria-label": `${questionCount} question${questionCount === 1 ? "" : "s"}`,
+        title: `${questionCount} question${questionCount === 1 ? "" : "s"}`,
         onClick: (event) => handleSelectTab("input", event),
         children: [
           renderQuestionIcon(jsx, "ico"),
@@ -12075,6 +12286,7 @@ export function NativeBottomPill({
         "data-t3-pill-tab": "approval",
         "data-t3-pill-approval-amber": "true",
         role: "tab",
+        tabIndex: effectiveTab === "approval" ? 0 : -1,
         "aria-selected": renderTab === "approval" ? "true" : "false",
         "aria-label": `${approvalCount} needs approval`,
         title: `${approvalCount} needs approval`,
@@ -12163,15 +12375,21 @@ export function NativeBottomPill({
               className: `ast-panel${renderIsWide ? " is-qview" : " is-fixed-h"}${effectiveExpanded ? " is-fade" : ""}`,
               role: "region",
               "aria-label": panelAriaLabel,
+              onScrollCapture: (event) => {
+                if (!detailId) listScroll.current = event.target.scrollTop;
+              },
               "aria-hidden": !effectiveExpanded && holdOpen ? "true" : undefined,
+              inert: !effectiveExpanded && holdOpen ? true : undefined,
               "data-t3-pill-popover": "true",
               "data-t3-pill-active-tab": renderTab,
               children: panelChildren,
-            }, "pill-panel")]
+            }, `pill-panel-${renderTab}`)]
             : []),
           jsx("div", {
             className: "ast-tabs-wrap",
             children: jsx("div", {
+              role: isDegradedOnly ? undefined : "tablist",
+              "aria-label": isDegradedOnly ? undefined : "Agent status",
               className: `ast-tabs${isDegradedOnly ? " is-degraded" : ""}`,
               role: isDegradedOnly ? undefined : "tablist",
               "aria-label": isDegradedOnly ? undefined : "Agent status",

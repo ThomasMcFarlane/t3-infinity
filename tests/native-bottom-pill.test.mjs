@@ -1374,7 +1374,7 @@ test("mo-lsmwj9 R2 fixes: two-option approval card shows prompt & option descrip
   };
   const twoOptTree = openApprovalRow(renderTwoOpt(), renderTwoOpt, "momento:q-two-opt");
   const promptNode = findOne(twoOptTree, (n) => n.props?.["data-t3-approval-prompt"] === "true");
-  assert.equal(promptNode?.props?.children, "Grant prod-db write access for 1 hour?");
+  assert.equal(collectText(promptNode), "Grant prod-db write access for 1 hour?");
   const optDescNode = findOne(twoOptTree, (n) => n.props?.["data-t3-approval-option-descriptions"] === "true");
   const optDescText = JSON.stringify(optDescNode);
   assert.match(optDescText, /Approve/);
@@ -4141,7 +4141,7 @@ test("NativeBottomPill voice stop works against real createVoiceDockStore and pr
   const rejectHost = makeStatefulReact();
   const rejectStore = {
     requestNativeVoice({ action }) {
-      if (action === "toggle") return { handled: true, ok: true, action };
+      if (action === "start") return { handled: true, ok: true, action };
       return { handled: true, ok: false, error: "Stop rejected" };
     },
   };
@@ -5500,6 +5500,10 @@ test("mo-ftoz84: failed image URL is cleared when inactive and retried cleanly w
     // New question reusing same URL arrives -> open row -> retries cleanly and renders image
     emitQuestions([q2]);
     await new Promise((r) => setTimeout(r, 15));
+    // The empty pill must stay collapsed when new questions arrive.
+    const reopened = render();
+    assert.equal(findOne(reopened, (n) => n.props?.["data-t3-pill-question-row"]), null);
+    findOne(reopened, (n) => n.props?.["data-t3-pill-tab"] === "input").props.onClick({ preventDefault() {}, stopPropagation() {} });
     openQuestionRow(render(), render, "moq-retry-2");
     await new Promise((r) => setTimeout(r, 15));
     tree = render();
@@ -7649,19 +7653,44 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
     tree = render();
     assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"), null, `${label}: reopening approval after collapse resets to list view`);
 
-    // 3. Click Active ("own") tab -> renders list view directly, never detail
-    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "own").props.onClick({ preventDefault() {}, stopPropagation() {} });
-    tree = render();
-    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"), null);
-    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"), null);
-    assert.ok(findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-issue-id"])).length >= 1, `${label}: own tab renders issue list rows`);
+    // Check all visible children, including nested spans, independently of aria labels.
+    const perTab = issues.length / 2;
+    for (const [name, count] of [["input", expectedQuestionCount], ["approval", expectedApprovalCount], ["waiting", perTab]]) {
+      const button = findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === name);
+      assert.ok(button.props["aria-label"]);
+      assert.ok(findOne(button, (n) => n.type === "svg"));
+      assert.equal(collectText(button).trim(), String(count), name);
+    }
 
-    // 4. Click Waiting ("waiting") tab -> renders list view directly, never detail
-    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "waiting").props.onClick({ preventDefault() {}, stopPropagation() {} });
-    tree = render();
-    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"), null);
-    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"] === "true"), null);
-    assert.ok(findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-issue-id"])).length >= 1, `${label}: waiting tab renders issue list rows`);
+    const click = (node) => {
+      node.props.onClick({ preventDefault() {}, stopPropagation() {} });
+      tree = render();
+    };
+    const select = (tab) => click(findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === tab));
+    const rows = () => findNodes(tree, (n) => n.props?.["data-t3-pill-task-row"]);
+    const open = () => {
+      assert.equal(rows().length, perTab);
+      assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-task-detail"]), null);
+      const row = rows().at(-1);
+      click(row);
+      assert.equal(rows().length, 0);
+      assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-task-detail"] === row.props["data-t3-pill-task-row"]));
+    };
+    for (const tab of ["own", "waiting"]) {
+      select(tab);
+      open();
+      const back = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]);
+      assert.equal(collectText(back), `All (${perTab})`);
+      click(back);
+      open();
+      select("input");
+      select(tab);
+      open();
+      select(tab);
+      assert.equal(tree.props["data-expanded"], "false");
+      select(tab);
+      assert.equal(rows().length, perTab);
+    }
 
     host.cleanup();
   };
@@ -17323,6 +17352,156 @@ test("mo-xhe8u7 R6-3 (subjectTarget): extracts and renders target project from s
     assert.ok(detailText.includes(tc.expected), `${tc.name}: target project value must render`);
     localHost.cleanup();
   }
+});
+
+test("mo-io70lm R1: running tab stays expanded when only the current thread is active", async () => {
+  const host = makeStatefulReact();
+  const renderPill = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: {
+        listQuestions: async () => [],
+        listIssues: async () => [],
+        listWaitingIssues: async () => [],
+        listProjects: async () => [],
+        startLiveUpdates: () => () => {},
+      },
+      context: {
+        chatKey: "hq0:t-live-only",
+        threadId: "t-live-only",
+        environmentId: "hq0",
+        scope: "thread",
+        isThreadRunning: true,
+      },
+      initialExpanded: false,
+      initialTab: null,
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return tree;
+  };
+
+  let tree = renderPill();
+  // Let initial refresh resolve so questionsLoaded becomes true with totalCount === 0.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  tree = renderPill();
+
+  const ownTab = findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "own");
+  assert.ok(ownTab, "running tab is rendered when only the current thread is active");
+  ownTab.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = renderPill();
+  // Re-render to verify the auto-collapse effect does not close it.
+  tree = renderPill();
+
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-tasks-list"] === "own"),
+    "running panel must stay expanded when only the current thread is active",
+  );
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-current-thread"] === "true"),
+    "current thread live row is displayed inside expanded running tab",
+  );
+
+  host.cleanup();
+});
+
+test("mo-io70lm R1: older in-flight refresh resolving after question.opened SSE does not lose the new question", async () => {
+  const host = makeStatefulReact();
+  let capturedOnEvent = null;
+  const deferredResolvers = [];
+
+  const apiClient = {
+    listQuestions: () => new Promise((resolve) => {
+      deferredResolvers.push(resolve);
+    }),
+    listIssues: async () => [],
+    listWaitingIssues: async () => [],
+    listProjects: async () => [],
+    startLiveUpdates: ({ onEvent }) => {
+      capturedOnEvent = onEvent;
+      return () => {};
+    },
+  };
+
+  const renderPill = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient,
+      context: {
+        chatKey: "hq0:t-sse-race",
+        threadId: "t-sse-race",
+        environmentId: "hq0",
+        scope: "thread",
+      },
+      initialExpanded: false,
+      initialTab: null,
+      disableLiveUpdates: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  // 1. Initial mount kicks off stale in-flight refresh(es).
+  renderPill();
+  assert.ok(typeof capturedOnEvent === "function", "SSE listener registered");
+  const preEventCount = deferredResolvers.length;
+  assert.ok(preEventCount >= 1, "initial refresh is in flight");
+
+  // 2. SSE question.opened arrives while initial refresh is still in flight; triggers follow-up refresh.
+  capturedOnEvent({
+    kind: "question.opened",
+    after: {
+      question_id: "moq-sse-race-1",
+      title: "Race question?",
+      thread_key: "hq0:t-sse-race",
+    },
+  }, "evt-race-1", null);
+  let tree = renderPill();
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input"),
+    "new question tab appears immediately on question.opened SSE",
+  );
+  // 3. Stale in-flight refresh(es) resolve with [] AFTER question.opened arrived.
+  // The coalesced follow-up refresh kicks off once the in-flight refresh settles.
+  for (let i = 0; i < preEventCount; i += 1) {
+    deferredResolvers[i]([]);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  tree = renderPill();
+
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input"),
+    "stale Refresh A must NOT overwrite or drop the newly opened SSE question",
+  );
+  assert.ok(deferredResolvers.length > preEventCount, "coalesced follow-up refresh triggered after stale refresh settles");
+
+  // 4. Newer follow-up refresh resolves with the authoritative question.
+  for (let i = preEventCount; i < deferredResolvers.length; i += 1) {
+    deferredResolvers[i]([
+      {
+        id: "moq-sse-race-1",
+        title: "Race question?",
+        status: "open",
+        thread_key: "hq0:t-sse-race",
+        prompts: [{ id: "p-1", prompt: "Answer?", type: "text" }],
+      },
+    ]);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  tree = renderPill();
+
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input"),
+    "authoritative Refresh B preserves the newly opened question",
+  );
+
+  host.cleanup();
 });
 
 test("mo-ra0rim R8: lightbox saves opener focus before showModal, closes retained dialog ref on teardown, and restores focus to opener", () => {
