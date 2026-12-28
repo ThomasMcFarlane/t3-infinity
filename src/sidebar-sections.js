@@ -6899,13 +6899,16 @@ export function sectionDragWrap(jsx, id, child) {
     "data-menu-open": menuOpen ? "true" : "false",
     draggable: !menuOpen,
     title: "Drag to reorder sections",
-    onClickCapture: (event) => {
-      // The sidebar can restore focus after a toggle. Keep that focus for
-      // navigation without pinning the actions after a pointer click.
-      if (event.detail > 0 && event.target.closest?.("button[data-sidebar-row]")) {
+    onPointerDownCapture: (event) => {
+      // Firefox can retain :focus-visible when a pointer reuses keyboard focus.
+      // Mark the header before pointer focus, without disturbing the tab order.
+      if (event.button === 0 && event.target.closest?.("button[data-sidebar-row]")) {
         event.currentTarget.dataset.pointerToggle = "true";
       }
-      revealStuckHeader(event);
+    },
+    onClickCapture: revealStuckHeader,
+    onKeyDownCapture: (event) => {
+      delete event.currentTarget.dataset.pointerToggle;
     },
     onBlurCapture: (event) => {
       delete event.currentTarget.dataset.pointerToggle;

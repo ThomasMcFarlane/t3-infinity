@@ -225,16 +225,11 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 }
 .t3-section-drag:hover .t3-section-actions,
 .t3-section-drag:focus-within:not([data-pointer-toggle]) .t3-section-actions,
-.t3-section-drag:has(:focus-visible) .t3-section-actions,
 .t3-section-drag[data-menu-open="true"] .t3-section-actions,
 .t3-section-actions[data-menu-open="true"] {
   position: static;
   opacity: 1;
   pointer-events: auto;
-  /* Hide immediately on exit so fading buttons never cover the returning count. */
-  @media (prefers-reduced-motion: no-preference) {
-    transition: opacity 120ms ease;
-  }
 }
 .t3-section-drag,
 .t3-section-label {

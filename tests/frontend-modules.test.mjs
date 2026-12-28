@@ -1580,7 +1580,8 @@ test("section counts have the full row until hover, focus, or an open menu needs
   assert.match(css, /\.t3-section-drag > :first-child \.tabular-nums\s*\{[^}]*flex-shrink:\s*0;/);
   assert.match(css, /:has\(> \.tabular-nums:last-child\)::after\s*\{[^}]*content: "";[^}]*flex: 0 0 calc\(var\(--spacing\) \* 3\);/);
 
-  for (const state of [":hover", ":focus-within:not([data-pointer-toggle])", ":has(:focus-visible)", '[data-menu-open="true"]']) {
+  assert.doesNotMatch(css, /\.t3-section-drag:has\(:focus-visible\)\s+\.t3-section-actions/);
+  for (const state of [":hover", ":focus-within:not([data-pointer-toggle])", '[data-menu-open="true"]']) {
     const selector = `.t3-section-drag${state} .t3-section-actions`;
     const rule = css.split("}").find((block) => block.includes(selector));
     assert.match(rule, /position:\s*static;/, selector);
@@ -1590,16 +1591,22 @@ test("section counts have the full row until hover, focus, or an open menu needs
   assert.match(css, /@media\s*\(hover:\s*none\)[\s\S]*?\.t3-section-actions\s*\{[^}]*position:\s*static;/);
 });
 
-test("section toggles distinguish pointer clicks from keyboard focus until blur", () => {
+test("pointer down on a keyboard-focused header suppresses actions until the next key or blur", () => {
   withMemoryStorage(() => {
     const jsx = (type, props, key) => ({ type, props, key });
     const wrap = sectionDragWrap(jsx, "working", "hdr");
     const currentTarget = { dataset: {} };
     const target = { closest: (selector) => selector === "button[data-sidebar-row]" };
-    wrap.props.onClickCapture({ currentTarget, target, detail: 0 });
+    wrap.props.onKeyDownCapture({ currentTarget, key: "Tab" });
+    wrap.props.onPointerDownCapture({ currentTarget, target, button: 2 });
+    wrap.props.onPointerDownCapture({ currentTarget, target: { closest: () => null }, button: 0 });
     assert.equal(currentTarget.dataset.pointerToggle, undefined);
+    wrap.props.onPointerDownCapture({ currentTarget, target, button: 0 });
     wrap.props.onClickCapture({ currentTarget, target, detail: 1 });
     assert.equal(currentTarget.dataset.pointerToggle, "true");
+    wrap.props.onKeyDownCapture({ currentTarget, key: "Enter" });
+    assert.equal(currentTarget.dataset.pointerToggle, undefined);
+    wrap.props.onPointerDownCapture({ currentTarget, target, button: 0 });
     wrap.props.onBlurCapture({ currentTarget });
     assert.equal(currentTarget.dataset.pointerToggle, undefined);
   });
