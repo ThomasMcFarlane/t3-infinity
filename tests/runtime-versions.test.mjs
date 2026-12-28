@@ -1392,6 +1392,153 @@ describe("desktop runtime telemetry", () => {
     nodes: { "node-a": { cpuPercent: 30, memoryPercent: 40 } },
   };
 
+  test("scopes duplicate thread IDs to their environment and visits every remote origin", async () => {
+    const calls = [];
+    const store = createRuntimeVersionsStore({
+      win,
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        calls.push(url);
+        const environmentId = url.includes("node-a") ? "env-a" : "env-b";
+        const cpu = environmentId === "env-a" ? 170 : 250;
+        const memory = environmentId === "env-a" ? 310 : 500;
+        return Response.json({
+          threads: {
+            abc: {
+              environmentId,
+              resources: {
+                cpuUsedMillicores: cpu,
+                cpuLimitMillicores: 1000,
+                memoryUsedBytes: memory,
+                memoryLimitBytes: 1000,
+              },
+            },
+          },
+        });
+      },
+    });
+    store.setRemoteOrigins([
+      { origin: a, environmentId: "env-a" },
+      { origin: b, environmentId: "env-b" },
+    ]);
+    await store.refresh();
+    assert.deepEqual(calls, [a + RUNTIME_VERSIONS_PATH, b + RUNTIME_VERSIONS_PATH]);
+    assert.equal(store.getThreadEntry("abc", "env-a").thread.resources.cpuPercent, 17);
+    assert.equal(store.getThreadEntry("abc", "env-a").thread.resources.memoryPercent, 31);
+    assert.equal(store.getThreadEntry("abc", "env-b").thread.resources.cpuPercent, 25);
+    assert.equal(store.getThreadEntry("abc", "env-b").thread.resources.memoryPercent, 50);
+  });
+
+  test("does not stop at node-only telemetry from an earlier origin", async () => {
+    const store = createRuntimeVersionsStore({
+      win,
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => url.includes("node-a")
+        ? Response.json({ nodes: { "node-a": { cpuPercent: 17, memoryPercent: 31 } } })
+        : Response.json({
+          threads: {
+            abc: {
+              environmentId: "env-b",
+              resources: {
+                cpuUsedMillicores: 250,
+                cpuLimitMillicores: 1000,
+                memoryUsedBytes: 500,
+                memoryLimitBytes: 1000,
+              },
+            },
+          },
+        }),
+    });
+    store.setRemoteOrigins([
+      { origin: a, environmentId: "env-a" },
+      { origin: b, environmentId: "env-b" },
+    ]);
+    await store.refresh();
+    assert.equal(store.getThreadEntry("abc", "env-b").thread.resources.cpuPercent, 25);
+    assert.equal(store.getThreadEntry("abc", "env-a"), null);
+  });
+
+  test("matches environment-prefixed API keys without collapsing intrinsic thread IDs", async () => {
+    const store = createRuntimeVersionsStore({
+      win,
+      pollIntervalMs: 0,
+      fetchImpl: async () => Response.json({
+        threads: {
+          "env-b:mcp:launch:abc": {
+            environmentId: "env-b",
+            resources: {
+              cpuUsedMillicores: 200,
+              cpuLimitMillicores: 1000,
+              memoryUsedBytes: 250,
+              memoryLimitBytes: 1000,
+            },
+          },
+          "env-b:abc": {
+            environmentId: "env-b",
+            resources: {
+              cpuUsedMillicores: 300,
+              cpuLimitMillicores: 1000,
+              memoryUsedBytes: 350,
+              memoryLimitBytes: 1000,
+            },
+          },
+        },
+      }),
+    });
+    store.setRemoteOrigins([{ origin: b, environmentId: "env-b" }]);
+    await store.refresh();
+    assert.equal(store.getThreadEntry("mcp:launch:abc", "env-b").thread.resources.cpuPercent, 20);
+    assert.equal(store.getThreadEntry("abc", "env-b").thread.resources.cpuPercent, 30);
+    assert.equal(store.getThreadEntry("mcp:launch:abc", "env-a"), null);
+  });
+
+  test("clears telemetry as soon as its origin is removed", async () => {
+    const store = createRuntimeVersionsStore({
+      win,
+      pollIntervalMs: 0,
+      fetchImpl: async () => Response.json({
+        threads: {
+          abc: {
+            environmentId: "env-a",
+            resources: { cpuPercent: 17, memoryPercent: 31 },
+          },
+        },
+      }),
+    });
+    store.setRemoteOrigins([{ origin: a, environmentId: "env-a" }]);
+    await store.refresh();
+    assert.ok(store.getThreadEntry("abc", "env-a"));
+    store.setRemoteOrigins([]);
+    assert.equal(store.getSnapshot(), null);
+    assert.equal(store.getThreadEntry("abc", "env-a"), null);
+  });
+
+  test("invalidates a subscription refresh when the last subscriber leaves", async () => {
+    let resolveFetch;
+    const fetchStarted = new Promise((resolve) => {
+      resolveFetch = resolve;
+    });
+    let calls = 0;
+    const store = createRuntimeVersionsStore({
+      win,
+      pollIntervalMs: 0,
+      fetchImpl: async (_url, { signal }) => {
+        calls += 1;
+        resolveFetch();
+        await new Promise((_, reject) => {
+          signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      },
+    });
+    store.setRemoteOrigins([{ origin: a, environmentId: "env-a" }]);
+    const unsubscribe = store.subscribe(() => {});
+    await fetchStarted;
+    unsubscribe();
+    store.stop();
+    assert.equal(store.getSnapshot(), null);
+    assert.equal(calls, 1);
+  });
+
   test("the live environment list supplies one poll for the drawer, details and tooltip", async () => {
     assert.equal(resolveRuntimeVersionsUrl(win, [local, a]), a + RUNTIME_VERSIONS_PATH);
     const calls = [];

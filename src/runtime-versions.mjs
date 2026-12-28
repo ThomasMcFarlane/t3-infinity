@@ -202,27 +202,88 @@ function httpOrigin(value, remoteOnly = false) {
   }
 }
 
+function candidateOrigin(value) {
+  if (typeof value === "string") return value;
+  if (!value || typeof value !== "object") return null;
+  return value.origin ?? value.url ?? value.displayUrl ?? value.httpBaseUrl ?? null;
+}
+
+function candidateEnvironmentIds(value) {
+  if (!value || typeof value !== "object") return [];
+  const values = Array.isArray(value.environmentIds)
+    ? value.environmentIds
+    : [value.environmentId];
+  return [...new Set(values.map(nonEmptyString).filter(Boolean))];
+}
+
+function normaliseRuntimeCandidate(value, { fallback = false, explicit = false } = {}) {
+  const rawOrigin = candidateOrigin(value);
+  if (!nonEmptyString(rawOrigin)) return null;
+  const origin = explicit ? nonEmptyString(rawOrigin) : httpOrigin(rawOrigin, true);
+  if (!origin) return null;
+  return {
+    url: explicit ? origin : origin + RUNTIME_VERSIONS_PATH,
+    origin: explicit ? null : origin,
+    environmentIds: candidateEnvironmentIds(value),
+    fallback: Boolean(fallback),
+  };
+}
+
+function mergeRuntimeCandidates(values, options = {}) {
+  const byUrl = new Map();
+  for (const value of values) {
+    const candidate = normaliseRuntimeCandidate(value, options);
+    if (!candidate) continue;
+    const existing = byUrl.get(candidate.url);
+    if (existing) {
+      existing.environmentIds = [...new Set([...existing.environmentIds, ...candidate.environmentIds])];
+      existing.fallback = existing.fallback && candidate.fallback;
+      continue;
+    }
+    byUrl.set(candidate.url, candidate);
+  }
+  return [...byUrl.values()];
+}
+
 function remoteOrigins(values) {
-  return [...new Set(values.map(value => httpOrigin(value, true)).filter(Boolean))];
+  return mergeRuntimeCandidates(values).map(candidate => candidate.origin);
 }
 
 // Never resolve a relative URL against the desktop custom protocol.
-function runtimeUrls(win, origins) {
-  const urls = origins.map(origin => origin + RUNTIME_VERSIONS_PATH);
+function runtimeCandidates(win, origins) {
+  const candidates = mergeRuntimeCandidates(origins);
   const location = win?.location;
   if (location?.protocol === "http:" || location?.protocol === "https:") {
-    if (!origins.includes(location.origin)) urls.push(RUNTIME_VERSIONS_PATH);
+    if (!candidates.some(candidate => candidate.origin === location.origin)) {
+      candidates.push({ url: RUNTIME_VERSIONS_PATH, origin: null, environmentIds: [], fallback: true });
+    }
   } else {
     try {
       const entries = win?.desktopBridge?.getLocalEnvironmentBootstraps?.();
       const primary = Array.isArray(entries) && entries.find(entry => entry?.id === "primary");
       const origin = httpOrigin(primary?.httpBaseUrl);
-      if (origin && !origins.includes(origin)) urls.push(origin + RUNTIME_VERSIONS_PATH);
+      if (origin && !candidates.some(candidate => candidate.origin === origin)) {
+        candidates.push({
+          url: origin + RUNTIME_VERSIONS_PATH,
+          origin,
+          environmentIds: [],
+          fallback: true,
+        });
+      }
     } catch {
       // A missing or unavailable bridge must not suppress remote candidates.
     }
   }
-  return urls;
+  const seen = new Set();
+  return candidates.filter(candidate => {
+    if (!candidate || !candidate.url || seen.has(candidate.url)) return false;
+    seen.add(candidate.url);
+    return true;
+  });
+}
+
+function runtimeUrls(win, origins) {
+  return runtimeCandidates(win, origins).map(candidate => candidate.url);
 }
 
 export function resolveRuntimeVersionsUrl(win = globalThis.window, origins = []) {
@@ -671,6 +732,72 @@ export function formatStartedAt(isoString) {
   }
 }
 
+function normaliseEnvironmentId(value) {
+  return nonEmptyString(value);
+}
+
+function lookupThreadInPayload(payload, threadId, environmentId, candidate) {
+  if (!payload || !isPlainObject(payload.threads)) return null;
+  const rawId = nonEmptyString(threadId);
+  if (!rawId) return null;
+  const targetEnvironment = normaliseEnvironmentId(environmentId);
+  const candidateEnvironments = Array.isArray(candidate?.environmentIds)
+    ? candidate.environmentIds
+    : [];
+  const prefix = targetEnvironment ? `${targetEnvironment}:` : "";
+  const unprefixedId = targetEnvironment && rawId.startsWith(prefix)
+    ? rawId.slice(prefix.length)
+    : rawId;
+  const keys = [rawId];
+  if (unprefixedId !== rawId) keys.push(unprefixedId);
+  if (targetEnvironment && !rawId.startsWith(prefix)) keys.push(`${prefix}${rawId}`);
+  if (targetEnvironment && unprefixedId !== rawId) keys.push(`${prefix}${unprefixedId}`);
+
+  for (const key of [...new Set(keys)]) {
+    const entry = payload.threads[key];
+    if (!isPlainObject(entry)) continue;
+    const entryEnvironment = normaliseEnvironmentId(entry.environmentId);
+    const keyHasTargetPrefix = targetEnvironment && key.startsWith(prefix);
+    const keyHasKnownForeignPrefix = candidateEnvironments.some(
+      id => id !== targetEnvironment && key.startsWith(`${id}:`),
+    );
+    if (targetEnvironment) {
+      if (entryEnvironment && entryEnvironment !== targetEnvironment) continue;
+      if (keyHasKnownForeignPrefix) continue;
+      // A bare entry is scoped to the candidate that supplied it only when
+      // that candidate is explicitly associated with the requested environment.
+      if (!entryEnvironment && !keyHasTargetPrefix && !candidateEnvironments.includes(targetEnvironment)) {
+        continue;
+      }
+    }
+    return entry;
+  }
+  return null;
+}
+
+function resolveThreadEntryFromRecords(candidates, records, threadId, environmentId = null, receivedAtMs = null) {
+  const targetEnvironment = normaliseEnvironmentId(environmentId);
+  const ordered = [];
+  for (const candidate of candidates) {
+    const record = records.get(candidate?.url ?? "");
+    if (!record) continue;
+    const preferred = targetEnvironment && candidate.environmentIds?.includes(targetEnvironment) ? 0 : 1;
+    ordered.push({ candidate, record, preferred });
+  }
+  ordered.sort((a, b) => a.preferred - b.preferred);
+  for (const { candidate, record } of ordered) {
+    const entry = lookupThreadInPayload(record.payload, threadId, targetEnvironment, candidate);
+    if (!entry) continue;
+    return {
+      thread: entry,
+      latest: record.payload.latest,
+      status: getRuntimeStatus(entry, record.payload.latest),
+      receivedAtMs: typeof receivedAtMs === "number" && Number.isFinite(receivedAtMs) ? receivedAtMs : null,
+    };
+  }
+  return null;
+}
+
 /**
  * Build a singleton runtime-versions store.
  */
@@ -694,10 +821,95 @@ export function createRuntimeVersionsStore({
   let lastAttemptAt = 0;
   let consecutiveFailures = 0;
   let origins = [];
+  let candidateSnapshots = new Map();
   let inFlight = null;
   let timer = null;
   let visibilityBound = false;
   const listeners = new Set();
+
+  const explicitCandidates = mergeRuntimeCandidates(candidateUrls, { explicit: true });
+
+  function candidateKey(candidate) {
+    return candidate?.url ?? "";
+  }
+
+  function candidateList() {
+    return explicitCandidates.length ? explicitCandidates : runtimeCandidates(win, origins);
+  }
+
+  function candidateListChanged(next) {
+    if (next.length !== origins.length) return true;
+    return next.some((candidate, index) => {
+      const current = origins[index];
+      return candidate.url !== current?.url
+        || candidate.fallback !== current?.fallback
+        || candidate.environmentIds.length !== current?.environmentIds?.length
+        || candidate.environmentIds.some((id, i) => id !== current.environmentIds[i]);
+    });
+  }
+
+  function resourceTelemetry(resources) {
+    if (!isPlainObject(resources)) return null;
+    const cpuPercent = resolvePercent(
+      resources.cpuPercent,
+      toNonNegativeNumber(resources.cpuUsedMillicores),
+      toNonNegativeNumber(resources.cpuLimitMillicores),
+    );
+    const memoryPercent = resolvePercent(
+      resources.memoryPercent,
+      toNonNegativeNumber(resources.memoryUsedBytes),
+      toNonNegativeNumber(resources.memoryLimitBytes),
+    );
+    if (cpuPercent === null && memoryPercent === null) return null;
+    return {
+      cpuPercent,
+      memoryPercent,
+    };
+  }
+
+  function rebuildSnapshot(receivedAtMs = null) {
+    const records = candidateList()
+      .map(candidate => candidateSnapshots.get(candidateKey(candidate)))
+      .filter(Boolean);
+    if (records.length === 0) {
+      snapshot = null;
+      return null;
+    }
+
+    const threads = Object.create(null);
+    const nodes = Object.create(null);
+    const environmentTelemetry = Object.create(null);
+    let latest = null;
+    for (const record of records) {
+      const payload = record.payload;
+      latest ??= payload.latest;
+      for (const [threadId, entry] of Object.entries(payload.threads ?? {})) {
+        if (!Object.hasOwn(threads, threadId)) threads[threadId] = entry;
+        const environmentId = nonEmptyString(entry?.environmentId);
+        const telemetry = resourceTelemetry(entry?.resources);
+        if (environmentId && telemetry && !Object.hasOwn(environmentTelemetry, environmentId)) {
+          environmentTelemetry[environmentId] = telemetry;
+        }
+      }
+      for (const [nodeId, entry] of Object.entries(payload.nodes ?? {})) {
+        if (!Object.hasOwn(nodes, nodeId)) nodes[nodeId] = entry;
+      }
+    }
+
+    const next = {
+      latest,
+      threads,
+      ...(Object.keys(nodes).length > 0 ? { nodes } : {}),
+      ...(Object.keys(environmentTelemetry).length > 0 ? { environmentTelemetry } : {}),
+    };
+    if (typeof receivedAtMs === "number" && Number.isFinite(receivedAtMs)) {
+      next.receivedAtMs = receivedAtMs;
+    } else if (typeof snapshot?.receivedAtMs === "number") {
+      next.receivedAtMs = snapshot.receivedAtMs;
+    }
+    snapshot = next;
+    return snapshot;
+  }
 
   function notify() {
     for (const listener of listeners) {
@@ -732,6 +944,7 @@ export function createRuntimeVersionsStore({
       && consecutiveFailures >= maxConsecutiveFailures
     ) {
       snapshot = null;
+      candidateSnapshots = new Map();
       lastSuccessAt = 0;
       notify();
     }
@@ -760,40 +973,48 @@ export function createRuntimeVersionsStore({
   async function refresh() {
     if (inFlight) return inFlight.promise;
     if (!fetchImpl) return snapshot;
-    const urls = candidateUrls.length ? candidateUrls : runtimeUrls(win, origins);
-    if (!urls.length) return snapshot;
+    const candidates = candidateList();
+    if (!candidates.length) {
+      if (snapshot !== null || candidateSnapshots.size > 0) {
+        candidateSnapshots = new Map();
+        snapshot = null;
+        lastSuccessAt = 0;
+        notify();
+      }
+      consecutiveFailures = 0;
+      return null;
+    }
 
     lastAttemptAt = nowImpl();
     const request = {};
     inFlight = request;
     request.promise = (async () => {
-      let fallback = null;
-      for (const url of urls) {
-        const normalized = await fetchCandidate(url, request);
+      let successful = false;
+      let remoteSuccessful = false;
+      for (const candidate of candidates) {
+        // A desktop primary or web same-origin endpoint is a fallback. Once a
+        // remote candidate succeeds, its data is preferred and the fallback is
+        // unnecessary. Remote candidates are all visited so each environment
+        // keeps its own scoped snapshot.
+        if (candidate.fallback && remoteSuccessful) break;
+        const normalized = await fetchCandidate(candidate.url, request);
         if (request !== inFlight) return snapshot;
+        const key = candidateKey(candidate);
         if (!normalized) continue;
-        fallback ??= normalized;
-        const hasTelemetry = Object.values(normalized.threads).some(entry =>
-          entry?.resources?.cpuPercent != null
-          || entry?.resources?.memoryPercent != null
-        ) || Object.values(normalized.nodes ?? {}).some(entry =>
-          entry?.cpuPercent != null || entry?.memoryPercent != null
-        );
-        if (!hasTelemetry) continue;
-        consecutiveFailures = 0;
-        lastSuccessAt = nowImpl();
-        snapshot = { ...normalized, receivedAtMs: lastSuccessAt };
-        notify();
-        return snapshot;
+        successful = true;
+        if (!candidate.fallback) remoteSuccessful = true;
+        candidateSnapshots.set(key, { candidate, payload: normalized });
       }
-      if (fallback) {
+      if (request !== inFlight) return snapshot;
+      if (successful) {
         consecutiveFailures = 0;
         lastSuccessAt = nowImpl();
-        snapshot = { ...fallback, receivedAtMs: lastSuccessAt };
+        rebuildSnapshot(lastSuccessAt);
         notify();
         return snapshot;
       }
       // Back off once per failed poll, even when several origins failed.
+      rebuildSnapshot();
       recordFailure();
       return snapshot;
     })().finally(() => {
@@ -803,12 +1024,24 @@ export function createRuntimeVersionsStore({
   }
 
   function setRemoteOrigins(values) {
-    const next = remoteOrigins(values);
-    if (next.length === origins.length && next.every((value, i) => value === origins[i])) return;
+    const next = mergeRuntimeCandidates(Array.isArray(values) ? values : []);
+    if (!candidateListChanged(next)) return;
     origins = next;
     // The environment catalogue can arrive after a loopback request has started.
     inFlight?.controller?.abort();
     inFlight = null;
+    const eligible = new Set(next.map(candidateKey));
+    let changed = false;
+    for (const key of candidateSnapshots.keys()) {
+      if (!eligible.has(key)) {
+        candidateSnapshots.delete(key);
+        changed = true;
+      }
+    }
+    if (changed || snapshot !== null) {
+      rebuildSnapshot();
+      notify();
+    }
     consecutiveFailures = 0;
     if (listeners.size && !isHidden()) void refresh();
   }
@@ -848,6 +1081,11 @@ export function createRuntimeVersionsStore({
       doc.removeEventListener("visibilitychange", onVisibilityChange);
       visibilityBound = false;
     }
+    inFlight?.controller?.abort();
+    inFlight = null;
+    // The in-flight generation is invalidated above. A fetch implementation
+    // that ignores AbortSignal will still be ignored by refresh's generation
+    // check and cannot notify a store with no subscribers.
   }
 
   function subscribe(listener) {
@@ -867,15 +1105,14 @@ export function createRuntimeVersionsStore({
     return snapshot;
   }
 
-  function getThreadEntry(threadId) {
-    if (!threadId || !snapshot || !snapshot.threads) return null;
-    const entry = Object.hasOwn(snapshot.threads, threadId) ? snapshot.threads[threadId] : null;
-    if (!entry || typeof entry !== "object") return null;
-    return {
-      thread: entry,
-      latest: snapshot.latest,
-      status: getRuntimeStatus(entry, snapshot.latest),
-    };
+  function getThreadEntry(threadId, environmentId = null) {
+    return resolveThreadEntryFromRecords(
+      candidateList(),
+      candidateSnapshots,
+      threadId,
+      environmentId,
+      snapshot?.receivedAtMs ?? null,
+    );
   }
 
   return {
@@ -901,7 +1138,7 @@ export function getRuntimeVersionsStore() {
  * React hook returning { thread, latest, status } for threadId, or null.
  * Uses React.useSyncExternalStore when passed React namespace.
  */
-export function useThreadRuntimeVersion(React, threadId) {
+export function useThreadRuntimeVersion(React, threadId, environmentId = null) {
   const store = getRuntimeVersionsStore();
   const snapshot = React.useSyncExternalStore(
     store.subscribe,
@@ -909,16 +1146,24 @@ export function useThreadRuntimeVersion(React, threadId) {
     () => null,
   );
   if (!threadId || !snapshot || !snapshot.threads) return null;
-  const entry = Object.hasOwn(snapshot.threads, threadId) ? snapshot.threads[threadId] : null;
-  if (!entry || typeof entry !== "object") return null;
-  return {
-    thread: entry,
-    latest: snapshot.latest,
-    status: getRuntimeStatus(entry, snapshot.latest),
-    receivedAtMs: typeof snapshot.receivedAtMs === "number" && Number.isFinite(snapshot.receivedAtMs)
-      ? snapshot.receivedAtMs
-      : null,
-  };
+  const liveSnapshot = store.getSnapshot();
+  const info = snapshot === liveSnapshot
+    ? store.getThreadEntry(threadId, environmentId)
+    : (() => {
+      const entry = lookupThreadInPayload(snapshot, threadId, environmentId, {
+        environmentIds: environmentId ? [environmentId] : [],
+      });
+      if (!entry) return null;
+      return {
+        thread: entry,
+        latest: snapshot.latest,
+        status: getRuntimeStatus(entry, snapshot.latest),
+        receivedAtMs: typeof snapshot.receivedAtMs === "number" && Number.isFinite(snapshot.receivedAtMs)
+          ? snapshot.receivedAtMs
+          : null,
+      };
+    })();
+  return info;
 }
 
 function renderStatusBadge(jsx, status, compact = false, key = undefined) {
@@ -1050,8 +1295,8 @@ function renderResourceBar(jsx, item, { compact = false } = {}) {
   }, item.id);
 }
 
-function renderTooltipSummary(React, jsx, threadId) {
-  const info = useThreadRuntimeVersion(React, threadId);
+function renderTooltipSummary(React, jsx, threadId, environmentId = null) {
+  const info = useThreadRuntimeVersion(React, threadId, environmentId);
   if (!info) return null;
   const { thread, status } = info;
   const shortDigest = formatShortDigest(thread.agentRuntimeDigest);
@@ -1313,8 +1558,8 @@ function renderGrantDetailCard(jsx, jsxs, item) {
   }, `detail-${item.key}`);
 }
 
-function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, nowOverride = null) {
-  const info = useThreadRuntimeVersion(React, threadId);
+function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environmentId = null, nowOverride = null) {
+  const info = useThreadRuntimeVersion(React, threadId, environmentId);
   const rawGrants = info?.thread?.activeGrants ?? [];
   const hasExpiringGrant = rawGrants.some(
     (grant) => Boolean(grant.expiresAt) || typeof grant.remainingSeconds === "number",
@@ -1470,7 +1715,7 @@ function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, nowOverri
  */
 export function createRuntimeTooltipComponent(React, jsx) {
   return function RuntimeTooltipSummary(props) {
-    return renderTooltipSummary(React, jsx, props?.threadId ?? null);
+    return renderTooltipSummary(React, jsx, props?.threadId ?? null, props?.environmentId ?? null);
   };
 }
 
@@ -1479,6 +1724,14 @@ export function createRuntimeTooltipComponent(React, jsx) {
  */
 export function createRuntimeDetailsComponent(React, jsx, jsxs, SectionComp) {
   return function RuntimeDetailsSection(props) {
-    return renderDetailsSection(React, jsx, jsxs, SectionComp, props?.threadId ?? null, props?.now ?? null);
+    return renderDetailsSection(
+      React,
+      jsx,
+      jsxs,
+      SectionComp,
+      props?.threadId ?? null,
+      props?.environmentId ?? null,
+      props?.now ?? null,
+    );
   };
 }

@@ -393,6 +393,9 @@ export function extractEnvironmentTelemetryMap(payload) {
   if (!payload || typeof payload !== "object") return map;
 
   const sources = [payload.nodes, payload.environments];
+  if (payload.environmentTelemetry && typeof payload.environmentTelemetry === "object") {
+    sources.push(payload.environmentTelemetry);
+  }
   for (const source of sources) {
     if (!source || typeof source !== "object") continue;
     if (Array.isArray(source)) {
@@ -697,7 +700,12 @@ function connectedOrigins(environments, primaryEnvironmentId) {
     if (!isEnvironmentEnabled(env) || isLocalEnvironmentEntry(env, primaryEnvironmentId)
         || !getEnvironmentConnectionStatus(env).connected) continue;
     const target = env.entry?.target ?? env.target;
-    origins.push(env.displayUrl || target?.httpBaseUrl);
+    const environmentId = [env.environmentId, env.id, env.entry?.environmentId]
+      .find(value => typeof value === "string" && value.trim())?.trim() ?? "";
+    origins.push({
+      environmentId,
+      origin: env.displayUrl || target?.httpBaseUrl,
+    });
   }
   return origins;
 }

@@ -22,7 +22,7 @@ MAIN_TOOLTIP_CHILDREN_ANCHOR = (
 )
 MAIN_TOOLTIP_CHILDREN_REPLACEMENT = (
     "(0,Q.jsxs)(w,{title:n.title,footer:T,children:[E,D,O,k,A,j,M,N,P,F,"
-    "(0,Q.jsx)(TrialRuntimeTooltipSummary,{threadId:n.id})]})"
+    "(0,Q.jsx)(TrialRuntimeTooltipSummary,{threadId:n.id,environmentId:n.environmentId})]})"
 )
 
 # In ChatView-*.js, zF renders the Context section and iL renders the
@@ -42,7 +42,7 @@ CHAT_DETAILS_CONTEXT_ANCHOR = (
 CHAT_DETAILS_CONTEXT_REPLACEMENT = (
     "context:(0,$.jsxs)($.Fragment,{children:["
     "n.context&&e.usage.contextWindow?(0,$.jsx)(zF,{usage:e.usage.contextWindow}):null,"
-    "!e.draftId&&e.threadId?(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:e.threadId}):null"
+    "!e.draftId&&e.threadId?(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:e.threadId,environmentId:e.environmentId}):null"
     "]}),"
 )
 
@@ -98,7 +98,7 @@ def transform_chat_details(code: str) -> str:
         ctx_0119,
         "context:(0,$.jsxs)($.Fragment,{children:["
         "e.context&&t.usage.contextWindow?(0,$.jsx)(yF,{usage:t.usage.contextWindow}):null,"
-        "!t.draftId&&t.threadId?(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:t.threadId}):null"
+        "!t.draftId&&t.threadId?(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:t.threadId,environmentId:t.environmentId}):null"
         "]}),",
         1,
     )
