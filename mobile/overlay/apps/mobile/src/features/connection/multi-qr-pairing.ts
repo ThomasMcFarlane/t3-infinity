@@ -20,11 +20,16 @@ type ParsedTarget = {
 type Entry = {
   readonly origin: string;
   readonly label: string;
-  // Keep the comparison token private and release it when pairing succeeds.
+  // Keep the comparison token only while the sealed credential can be used.
   token: string | null;
   credential: Promise<Open | null> | null;
   item: PairingItem;
 };
+
+function releaseCredential(entry: Entry) {
+  entry.credential = null;
+  entry.token = null;
+}
 
 const appProtocols = new Set([
   "t3code:",
@@ -121,6 +126,7 @@ export function createPairingBatch(seal: Seal) {
       if (index >= 0) entries.splice(index, 1);
     },
     clear() {
+      for (const entry of entries) releaseCredential(entry);
       entries.splice(0);
     },
     async pair(
@@ -142,12 +148,14 @@ export function createPairingBatch(seal: Seal) {
         await Promise.all(
           pending.map(async (entry) => {
             const current = entry.item;
+            const isCurrent = () => entries.includes(entry) && entry.item === current;
             let failure: Failure | undefined;
             try {
               const open = entry.credential ? await entry.credential : null;
+              if (!isCurrent()) return;
               if (!open) throw new Error();
               const url = await open();
-              if (!entries.includes(entry) || entry.item !== current) return;
+              if (!isCurrent()) return;
               try {
                 const outcome = await connect(url);
                 if (!outcome.ok) failure = failureReason(outcome.error);
@@ -157,9 +165,8 @@ export function createPairingBatch(seal: Seal) {
             } catch {
               failure = "storage";
             }
-            if (!entries.includes(entry) || entry.item !== current) return;
-            if (!failure || failure === "storage") entry.credential = null;
-            if (!failure) entry.token = null;
+            if (!isCurrent()) return;
+            if (!failure || failure === "storage") releaseCredential(entry);
             entry.item = failure
               ? { ...current, status: "failed", failure }
               : { ...current, status: "paired" };
