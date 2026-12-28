@@ -19,6 +19,7 @@ import {
   computeTaskDurationMs,
   createMomentoApiClient,
   DEFAULT_POLL_INTERVAL_MS,
+  GET_RETRY_BASE_MS,
   filterIssuesByScope,
   filterQuestionsByScope,
   hasMarkdownReviewDraftContent,
@@ -7694,6 +7695,8 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
       assert.equal(tree.props["data-expanded"], "false");
       select(tab);
       assert.equal(rows().length, perTab);
+      assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-task-detail"]), null,
+        `${label}: reopening ${tab} after collapse shows only the list`);
     }
 
     host.cleanup();
@@ -20297,5 +20300,82 @@ for (const scope of ["inbox", "project"]) {
     await advance(0);
     await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
     assert.equal(first(), null, "late failure of a superseded retry cannot restore the banner");
+  });
+}
+
+for (const { before, newOutage = false } of [
+  { before: true },
+  { before: false },
+  { before: false, newOutage: true },
+]) {
+  const scenario = before ? "before 503, stalled retry" : newOutage ? "after 503, new outage" : "after 503, healthy retry";
+  test(`mo-0zt8p0 R3: question.answered ${scenario}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+    const first = Promise.withResolvers();
+    const retry = Promise.withResolvers();
+    const origin = "https://momento.dynacom.dev";
+    let attempts = 0;
+    let onEvent;
+    const core = createMomentoApiClient({
+      origin,
+      tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+      fetchImpl: async (url) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith("/events/stream")) return new Promise(() => {});
+        if (path.endsWith("/questions")) {
+          attempts++;
+          if (attempts === 1) return first.promise;
+          if (attempts === 2) return retry.promise;
+          if (newOutage && attempts === 3) return new Response(null, { status: 503 });
+          if (newOutage && attempts === 4) return new Promise(() => {});
+        }
+        return Response.json({ items: [] });
+      },
+    });
+    const apiClient = {
+      ...core,
+      startLiveUpdates(opts) {
+        onEvent = opts.onEvent;
+        return core.startLiveUpdates(opts);
+      },
+    };
+    const host = makeStatefulReact();
+    t.after(() => host.cleanup());
+    const warning = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React, jsx, momentoOrigin: origin, apiClient,
+        hostApprovalsStore: null, context: { scope: "inbox" },
+      });
+      return Boolean(findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true"));
+    };
+    const advance = async (ms) => {
+      t.mock.timers.tick(ms);
+      await new Promise(setImmediate);
+    };
+    const answer = () => onEvent({ kind: "question.answered", question_id: "q-race" });
+    assert.equal(warning(), false);
+    host.flush();
+    await advance(0);
+    assert.equal(attempts, 1);
+    if (before) answer();
+    first.resolve(new Response(null, { status: 503 }));
+    await advance(0);
+    await advance(GET_RETRY_BASE_MS);
+    assert.equal(attempts, 2);
+    if (!before) {
+      answer();
+      retry.resolve(Response.json({ items: [] }));
+      await advance(0);
+      assert.equal(attempts, 3, "recovery triggers one fresh snapshot after the answer");
+    }
+    await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS - GET_RETRY_BASE_MS - 1);
+    assert.equal(warning(), false);
+    await advance(1);
+    assert.equal(warning(), before, "only the original stalled read should warn at its deadline");
+    await advance(GET_RETRY_BASE_MS);
+    assert.equal(warning(), before || newOutage, "a fresh 503 has its own deadline");
+    await advance(DEFAULT_POLL_INTERVAL_MS - REFRESH_SILENT_RETRY_HARD_CEILING_MS - GET_RETRY_BASE_MS);
+    assert.equal(warning(), false, "the default poll can replace a stalled retry");
   });
 }

@@ -7181,7 +7181,9 @@ export function NativeBottomPill({
       if (oldestKey === undefined) break;
       map.delete(oldestKey);
     }
-    lastSettledSeqRef.current = ++refreshSeqRef.current;
+    // The snapshot is stale, but this is still the active read. Its early
+    // errors, retries and recovery must keep ownership of the outage deadline.
+    lastSettledSeqRef.current = refreshSeqRef.current;
   }, []);
 
   const filterOutSettledQuestions = useCallback((questions) => {
@@ -7951,7 +7953,6 @@ export function NativeBottomPill({
       !isMountedRef.current
       || activeChatKeyRef.current !== opChatKey
       || activeScopeKeyRef.current !== opScopeKey
-      || seq <= lastSettledSeqRef.current
       || seq <= lastAppliedSeqRef.current
     ) {
       return;
@@ -7977,8 +7978,9 @@ export function NativeBottomPill({
       return;
     }
     lastAppliedSeqRef.current = seq;
+    const canApplySnapshot = seq > lastSettledSeqRef.current;
 
-    if (qOk) {
+    if (canApplySnapshot && qOk) {
       const qFetchMeta = qResult.value.__fetchMeta ?? null;
       const fetchHadFailure = Boolean(qFetchMeta && qFetchMeta.failedCount > 0);
       const fetchTruncated = Boolean(qFetchMeta ? qFetchMeta.truncated : qResult.value.length >= 100);
@@ -8427,7 +8429,7 @@ export function NativeBottomPill({
         }
       }
     }
-    if (iOk) {
+    if (canApplySnapshot && iOk) {
       if (usePinnedFeed) {
         const feed = iResult.value;
         setFeedState({
@@ -8463,7 +8465,7 @@ export function NativeBottomPill({
       }
     }
 
-    if (qOk || iOk) {
+    if (canApplySnapshot && (qOk || iOk)) {
       const currentFeedState = feedStateRef.current;
       const resolvedProjectKey = (iOk && usePinnedFeed)
         ? (iResult.value.project ?? projectKey)
@@ -8534,7 +8536,7 @@ export function NativeBottomPill({
       return;
     }
 
-    if (qOk) {
+    if (canApplySnapshot && qOk) {
       for (const [questionId, entry] of draftSaveQueueByQuestionRef.current.entries()) {
         if (
           entry?.retriesExhausted && seq > entry.blockedAtRefresh
@@ -8552,7 +8554,8 @@ export function NativeBottomPill({
     }
 
     if (qOk && iOk) {
-      const shouldRunPending = pendingSseRefreshRef.current;
+      // A settlement during backoff bypasses the usual SSE pending flag.
+      const shouldRunPending = !canApplySnapshot || pendingSseRefreshRef.current;
       resetOutageGraceState();
       setLoadError(null);
       if (!streamErrorIsAuthRef.current) {
