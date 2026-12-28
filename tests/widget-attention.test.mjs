@@ -2440,7 +2440,7 @@ test("mo-kk423f R3: orchestrator/parent node disconnect preserves rolled-up and 
   assert.equal(largeProjectEntry?.count, 1505, "project-only sums are not arbitrarily capped at 999");
 });
 
-test("mo-6do47f: pending atom preserves shell hasPendingUserInput/hasPendingApprovals before projection loads and parses nested delegatedFrom", () => {
+test("mo-6do47f: pending atom treats shell flags as subscription hints and parses nested delegatedFrom", () => {
   const atomStore = new Map();
   const makeAtom = (val) => {
     const token = { val };
@@ -2508,9 +2508,9 @@ test("mo-6do47f: pending atom preserves shell hasPendingUserInput/hasPendingAppr
     projectsAtom,
   );
 
-  // Worker g-1 has hasPendingUserInput=true with no loaded projection yet -> must appear in Pending.
+  // The flag alone does not identify a request the user can answer.
   const first = registry.get(pendingAtom);
-  assert.equal(first.some((r) => r.threadKey === "hq0:mcp:launch:g-1" && r.kind === "question"), true);
+  assert.equal(first.some((r) => r.threadKey === "hq0:mcp:launch:g-1" && r.kind === "question"), false);
 
   // Open Momento question on settled worker g-2 with lineage.delegatedFrom string -> rolls up to hq1:orch-gamma.
   attention.applyMessage("feed:mo-6do47f", {
@@ -2528,7 +2528,7 @@ test("mo-6do47f: pending atom preserves shell hasPendingUserInput/hasPendingAppr
   });
   const second = registry.get(pendingAtom);
   assert.equal(second.some((r) => r.threadKey === "hq1:orch-gamma" && r.kind === "widget_attention"), true);
-  assert.equal(second.some((r) => r.threadKey === "hq0:mcp:launch:g-1" && r.kind === "question"), true);
+  assert.equal(second.some((r) => r.threadKey === "hq0:mcp:launch:g-1" && r.kind === "question"), false);
 
   // M2: Synthetic shell-pending entry must NOT trigger hasOpenPendingQuestion (never blocks settle).
   assert.equal(hasOpenPendingQuestion("hq0:mcp:launch:g-1"), false);

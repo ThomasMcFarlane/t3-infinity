@@ -548,6 +548,15 @@ function extractAttentionItemMeta(rawItem) {
   };
 }
 
+// A terminal update can still carry the previous presentation state. Treat
+// it as a targeted clear in patch mode as well as in a complete snapshot.
+function attentionState(item) {
+  if (["answered", "resolved", "cancelled", "closed", "expired", "dismissed"].includes(item.status)) {
+    return "none";
+  }
+  return ALLOWED_ATTENTION_STATES.includes(item.state) ? item.state : null;
+}
+
 export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resolveThreadId = null } = {}) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   if (data.protocol !== WIDGET_PROTOCOL || data.type !== "t3:widget_attention") return null;
@@ -559,7 +568,7 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
     const items = [];
     for (const rawItem of data.items) {
       if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
-      const nextState = ALLOWED_ATTENTION_STATES.includes(rawItem.state) ? rawItem.state : null;
+      const nextState = attentionState(rawItem);
       if (!nextState) continue;
       const target = resolveTarget(rawItem, { defaultChatKey: null, resolveThreadId });
       if (!target) continue;
@@ -589,7 +598,8 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
     return { kind: "batch", mode, items };
   }
 
-  if (!ALLOWED_ATTENTION_STATES.includes(data.state)) return null;
+  const state = attentionState(data);
+  if (!state) return null;
   const target = resolveTarget(data, { defaultChatKey, resolveThreadId });
   if (!target) return null;
   const hasExplicitNullProject =
@@ -608,8 +618,8 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
       ...(itemSourceThreadKeys ? { itemSourceThreadKeys } : {}),
       exactProject: hasExplicitNullProject,
       ...extractAttentionItemMeta(data),
-      state: data.state,
-      count: normaliseAttentionCount(data.count, data.state),
+      state,
+      count: normaliseAttentionCount(data.count, state),
       label: normaliseAttentionLabel(data.label),
       expiresAt: normaliseAttentionExpiresAt(
         data.expiresAt ?? data.expires_at ?? data.expiry ?? data.approval?.expires_at ?? data.approval?.expiry,
@@ -795,7 +805,7 @@ export function createWidgetAttentionStore({
 
     for (const item of parsed.items) {
       if (!item || typeof item !== "object") continue;
-      if (!isActiveAttentionState(item.state)) continue;
+      if (!isActiveAttentionState(attentionState(item))) continue;
       const expiresAt = normaliseAttentionExpiresAt(item.expiresAt ?? item.expires_at ?? item.expiry);
       if (expiresAt !== null && expiresAt <= now()) continue;
       const sourceId = normaliseAttentionSourceId(item.sourceId);
