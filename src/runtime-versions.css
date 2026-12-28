@@ -300,6 +300,9 @@
 
 .t3-rt-res-label {
   flex-shrink: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 0.6875rem;
   color: color-mix(in srgb, var(--foreground, currentColor) 72%, var(--background, transparent));
   white-space: nowrap;
@@ -387,6 +390,18 @@
 
 .t3-rt-res-fill--unknown {
   background: transparent;
+}
+
+.t3-rt-res-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.625rem;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  color: color-mix(in srgb, var(--foreground, currentColor) 72%, var(--background, transparent));
 }
 
 /* Active permissions / grants (mo-z29pxn).

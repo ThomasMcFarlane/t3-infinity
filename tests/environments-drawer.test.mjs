@@ -906,4 +906,126 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
     assert.match(css, /\.t3i-env-drawer__retry-link\s*\{[^}]*background:\s*transparent/);
     assert.match(css, /\.t3i-env-drawer__retry-link\s*\{[^}]*text-decoration:\s*underline/);
   });
+
+  test("mo-p9c4y9: renders disk / agent disk bars (used/free/total/%) and t3Version badge", () => {
+    const storage = makeMemoryStorage({ [STORAGE_KEY_OPEN]: "true" });
+    const controller = createDrawerStateController(storage);
+    const gib = 1024 * 1024 * 1024;
+    const telemetryMap = extractEnvironmentTelemetryMap({
+      nodes: {
+        hq0: {
+          cpuPercent: 34,
+          memoryPercent: 62,
+          diskUsedBytes: 180 * gib,
+          diskAvailableBytes: 320 * gib,
+          diskTotalBytes: 500 * gib,
+          diskPercent: 36,
+          diskMountpoint: "/home/Storage/Projects/repositories",
+          disks: [
+            {
+              mountpoint: "/home/Storage/Projects/repositories",
+              usedBytes: 180 * gib,
+              availableBytes: 320 * gib,
+              totalBytes: 500 * gib,
+              percent: 36,
+            },
+            {
+              mountpoint: "/",
+              usedBytes: 85 * gib,
+              availableBytes: 15 * gib,
+              totalBytes: 100 * gib,
+              percent: 85,
+            },
+          ],
+          t3Version: "0.1.19",
+          t3Image: "ghcr.io/pingdotgg/t3code:0.1.19",
+        },
+        hq1: {
+          diskUsedBytes: 92 * gib,
+          diskAvailableBytes: 8 * gib,
+          diskTotalBytes: 100 * gib,
+          diskPercent: 92,
+          diskMountpoint: "/",
+        },
+      },
+    });
+    const fakeStore = {
+      getSnapshot: () => telemetryMap,
+      subscribe: () => () => {},
+      refresh: async () => telemetryMap,
+    };
+    const { React, jsx, jsxs } = makeFakeReact();
+    const { PersistentEnvironmentsPanel } = createEnvironmentsDrawerComponents({
+      React,
+      jsx,
+      jsxs,
+      useEnvironments: () => ({
+        environments: [
+          {
+            environmentId: "env-hq0",
+            label: "hq0",
+            displayUrl: "https://t3.hq0.dynacom.dev",
+            entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:hq0" } },
+            connection: { phase: "connected" },
+          },
+          {
+            environmentId: "env-hq1",
+            label: "hq1",
+            displayUrl: "https://t3.hq1.dynacom.dev",
+            entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:hq1" } },
+            connection: { phase: "connected" },
+          },
+        ],
+      }),
+      usePrimaryEnvironmentId: () => "env-local",
+      controller,
+      telemetryStore: fakeStore,
+    });
+
+    const tree = PersistentEnvironmentsPanel();
+    const hq0Row = findAll(tree, (n) => n.props["data-t3i-env-row"] === "env-hq0")[0];
+    assert.ok(hq0Row);
+
+    // T3 server version badge
+    const versionBadge = findAll(hq0Row, (n) => n.props["data-t3i-env-version"] === "env-hq0")[0];
+    assert.ok(versionBadge);
+    assert.equal(versionBadge.props.children, "0.1.19");
+    assert.match(versionBadge.props.title, /ghcr\.io\/pingdotgg\/t3code:0\.1\.19/);
+
+    // Primary agent disk + root disk bars with used / total · free detail text
+    const hq0Metrics = findAll(hq0Row, (n) => n.props["data-t3i-env-metric"] !== undefined);
+    const metricIds = hq0Metrics.map((m) => m.props["data-t3i-env-metric"]);
+    assert.deepEqual(metricIds, ["cpu", "ram", "disk-agent-disk", "disk-disk"]);
+
+    const collectText = (n) => {
+      if (n === null || n === undefined || typeof n === "boolean") return "";
+      if (typeof n === "string" || typeof n === "number") return String(n);
+      if (Array.isArray(n)) return n.map(collectText).join(" ");
+      if (n.props && n.props.children !== undefined) return collectText(n.props.children);
+      return "";
+    };
+
+    const agentBar = hq0Metrics[2];
+    const agentText = collectText(agentBar);
+    assert.match(agentText, /Agent/);
+    assert.match(agentText, /36%/);
+    assert.match(agentText, /180 \/ 500 GiB · 320 GiB free/);
+    assert.match(agentBar.props.title, /\/home\/Storage\/Projects\/repositories/);
+
+    const rootBar = hq0Metrics[3];
+    const rootText = collectText(rootBar);
+    assert.match(rootText, /Disk/);
+    assert.match(rootText, /85%/);
+    assert.match(rootText, /85 \/ 100 GiB · 15 GiB free/);
+    const rootFill = findAll(rootBar, (n) => /metric-fill--warning/.test(n.props.className || ""))[0];
+    assert.ok(rootFill);
+
+    // hq1 has disk-only telemetry (no cpu/ram) and critical 92% fill
+    const hq1Row = findAll(tree, (n) => n.props["data-t3i-env-row"] === "env-hq1")[0];
+    const hq1Metrics = findAll(hq1Row, (n) => n.props["data-t3i-env-metric"] !== undefined);
+    assert.equal(hq1Metrics.length, 1);
+    assert.equal(hq1Metrics[0].props["data-t3i-env-metric"], "disk-disk");
+    const hq1Fill = findAll(hq1Metrics[0], (n) => /metric-fill--critical/.test(n.props.className || ""))[0];
+    assert.ok(hq1Fill);
+  });
 });

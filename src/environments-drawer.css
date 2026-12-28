@@ -193,6 +193,23 @@
   font-weight: 600;
 }
 
+.t3i-env-drawer__version {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
 .t3i-env-drawer__retry-link {
   flex-shrink: 0;
   margin-left: auto;
@@ -243,6 +260,15 @@
   min-width: 0;
 }
 
+.t3i-env-drawer__metric-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: clip;
+}
+
 .t3i-env-drawer__metric {
   display: flex;
   align-items: center;
@@ -253,9 +279,29 @@
 }
 
 .t3i-env-drawer__metric-label {
-  flex: 0 0 26px;
+  flex: 0 0 36px;
   font-weight: 600;
   opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.t3i-env-drawer__metric-label--wide {
+  flex: 0 0 36px;
+}
+
+.t3i-env-drawer__metric-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 9.5px;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.72;
+  padding-left: 1px;
 }
 
 .t3i-env-drawer__metric-track {
