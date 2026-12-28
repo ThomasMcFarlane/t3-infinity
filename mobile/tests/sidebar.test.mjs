@@ -55,6 +55,22 @@ test("server groups override stale device membership and never cross machine IDs
   assert.equal(owners.get(keyOf(b)).key, "everything");
   assert.equal(owners.size, 2);
 });
+test("Everything else cannot claim group members by moving or pinning above them", () => {
+  const local = thread("local");
+  const synced = thread("synced", { group, hasPendingUserInput: true });
+  const other = thread("other");
+  for (const pinned of [false, true]) {
+    const { ordered, owners } = build([local, synced, other], {
+      assignments: { [keyOf(local)]: group.id },
+      order: pinned ? [] : ["pending", "everything", "custom:games"],
+      sections: { everything: { pinned }, "custom:games": { keepPending: true } },
+    });
+    assert.equal(ordered[0].key, "everything");
+    assert.equal(owners.get(keyOf(other)).key, "everything");
+    assert.equal(owners.get(keyOf(local)).key, "custom:games");
+    assert.equal(owners.get(keyOf(synced)).key, "custom:games");
+  }
+});
 test("create, rename, assign, remove and delete retain chats and clean saved group settings", () => {
   const a = thread("a");
   let prefs = editGroup(defaults(), group.id, group);

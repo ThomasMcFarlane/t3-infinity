@@ -357,7 +357,7 @@ export function organise(
       } else {
         const id = membership(prefs, thread);
         const custom = id && sections.get("custom:" + id);
-        if (custom && compare(custom, section) <= 0) section = custom;
+        if (custom) section = custom;
       }
     }
     if (

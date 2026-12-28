@@ -5,6 +5,7 @@ import { useMemo, useState, useSyncExternalStore } from "react";
 import Storage from "expo-sqlite/kv-store";
 import { buildThreadListRowItems } from "@t3tools/client-runtime/state/thread-list";
 import { useMessages } from "gt-react-native";
+import { scopedProjectKey } from "../../lib/scopedEntities";
 import { useThreadShells, useVisibleThreadShells } from "../../state/entities";
 import { useThreadList } from "../threads/useThreadList";
 import { useMomento } from "./useMomento";
@@ -153,9 +154,17 @@ export function useSidebarList(
   }, [scopes, threads, options.pendingTasks, prefs.mode, view]);
   const children = useMemo(() => {
     if (!custom || !prefs.needsInput) return [];
+    // Resolve attention across environments, but scope each additional row like the native list.
+    const projectKeys = options.projectRefs
+      ? new Set(
+          options.projectRefs.map((ref) => scopedProjectKey(ref.environmentId, ref.projectId)),
+        )
+      : null;
     const delegated = visibleShells.filter(
       (t) =>
         !t.archivedAt &&
+        (options.environmentId === null || t.environmentId === options.environmentId) &&
+        (projectKeys === null || projectKeys.has(scopedProjectKey(t.environmentId, t.projectId))) &&
         attention.has(keyOf(t)) &&
         !byKey.has(keyOf(t)) &&
         (t.delegatedFrom || t.lineage.relationshipToParent === "subagent"),
@@ -179,6 +188,8 @@ export function useSidebarList(
     visibleShells,
     attention,
     byKey,
+    options.environmentId,
+    options.projectRefs,
     options.queuedThreadKeys,
     resolve,
   ]);

@@ -4,19 +4,17 @@ import {
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 import type { OlderSettledShelfEnvironment } from "@t3tools/client-runtime/state/threads";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { act, type ReactNode } from "react";
-import { SidebarBar, SectionHeader } from "./SidebarControls";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
 import { olderSettledThreads } from "../../state/threads";
 import { makeRawThreadShell } from "../../test-fixtures";
 import { defaults } from "./sidebar";
-import { update, useSidebarList } from "./useSidebarList";
 
 vi.mock("react-native", () => {
   const box = ({ children }: { children?: ReactNode }) => <div>{children}</div>;
@@ -51,7 +49,11 @@ vi.mock("../../lib/uuid", () => ({ uuidv4: () => "new" }));
 vi.mock("../threads/threadGroupActions", () => ({ setThreadGroups: vi.fn() }));
 vi.mock("./PillBar", () => ({ SymbolIcon: () => null }));
 
-const fixture = vi.hoisted(() => ({ shells: [] as EnvironmentThreadShell[] }));
+const fixture = vi.hoisted(() => ({
+  shells: [] as EnvironmentThreadShell[],
+  storage: new Map<string, string>(),
+  childEnvironment: "two",
+}));
 vi.mock("../../state/entities", () => ({
   useThreadShells: () => fixture.shells,
   useVisibleThreadShells: () => fixture.shells,
@@ -62,20 +64,24 @@ vi.mock("../../state/threads", () => ({
 }));
 vi.mock("../../state/atom-registry", () => ({ appAtomRegistry: undefined }));
 vi.mock("expo-sqlite/kv-store", () => ({
-  default: { getItemSync: () => null, setItemSync: vi.fn() },
+  default: {
+    getItemSync: (key: string) => fixture.storage.get(key) ?? null,
+    setItemSync: (key: string, value: string) => fixture.storage.set(key, value),
+  },
 }));
 vi.mock("./QuestionDetail", () => ({ expired: () => false }));
 vi.mock("./useMomento", () => ({
   useMomento: () => ({
-    questions: [{ status: "open", thread_id: "child", environment_id: "two" }],
+    questions: [{ status: "open", thread_id: "child", environment_id: fixture.childEnvironment }],
   }),
 }));
 
-it("expands a single settled chat and resolves a delegated question outside navigation", async () => {
+async function mountSidebar({ restart = false, sameEnvironment = false } = {}) {
+  if (restart) vi.resetModules();
+  const { update, useSidebarList } = await import("./useSidebarList");
+  const { SidebarBar, SectionHeader } = await import("./SidebarControls");
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
   const registry = AtomRegistry.make();
-  using _registry = { [Symbol.dispose]: () => registry.dispose() };
   const shelf = Atom.make<ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment>>(new Map());
   vi.mocked(olderSettledThreads.shelfAtom).mockReturnValue(shelf);
   const one = EnvironmentId.make("one");
@@ -88,7 +94,13 @@ it("expands a single settled chat and resolves a delegated question outside navi
     }),
   );
   const child = {
-    ...presentThreadShell(two, makeRawThreadShell({ id: ThreadId.make("child") })),
+    ...presentThreadShell(
+      sameEnvironment ? one : two,
+      makeRawThreadShell({
+        id: ThreadId.make("child"),
+        projectId: sameEnvironment ? ProjectId.make("elsewhere") : parent.projectId,
+      }),
+    ),
     delegatedFrom: { environmentId: one, threadId: parent.id, title: parent.title },
   };
   const settled = presentThreadShell(
@@ -99,9 +111,14 @@ it("expands a single settled chat and resolves a delegated question outside navi
       settledAt: DateTime.makeUnsafe("2026-01-01T00:00:00Z"),
     }),
   );
-  fixture.shells = [parent, child, settled];
+  const other = presentThreadShell(
+    one,
+    makeRawThreadShell({ id: ThreadId.make("other"), settledOverride: "active" }),
+  );
+  fixture.childEnvironment = child.environmentId;
+  fixture.shells = [parent, child, settled, other];
   const input: Parameters<typeof useSidebarList>[0] = {
-    threads: [parent, settled],
+    threads: [parent, settled, other],
     pendingTasks: [],
     environmentId: null,
     projectRefs: null,
@@ -121,8 +138,9 @@ it("expands a single settled chat and resolves a delegated question outside navi
     settledShelfExpanded: false,
     selectedThreadKey: null,
   };
-  function List() {
-    const { items, sidebar } = useSidebarList(input, [], true);
+  type Filters = Pick<typeof input, "environmentId" | "projectRefs">;
+  function List(filters: Filters) {
+    const { items, sidebar } = useSidebarList({ ...input, ...filters }, [], true);
     return (
       <>
         <SidebarBar sidebar={sidebar} permissions={new Map()} />
@@ -143,21 +161,41 @@ it("expands a single settled chat and resolves a delegated question outside navi
   }
   const element = document.createElement("div");
   const root = createRoot(element);
-  using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
-  update(defaults);
-  await act(async () =>
-    root.render(
-      <RegistryContext value={registry}>
-        <List />
-      </RegistryContext>,
-    ),
-  );
+  if (!restart) update(defaults);
+  async function render(filters: Filters = input) {
+    await act(async () =>
+      root.render(
+        <RegistryContext value={registry}>
+          <List {...filters} />
+        </RegistryContext>,
+      ),
+    );
+  }
+  await render();
   async function tap(name: string) {
     const button = element.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`);
     expect(button, name).toBeTruthy();
     await act(async () => button!.click());
   }
   const list = () => element.querySelector("output")?.textContent;
+  return {
+    list,
+    tap,
+    render,
+    update,
+    parent,
+    child,
+    [Symbol.dispose]() {
+      act(() => root.unmount());
+      registry.dispose();
+      vi.unstubAllGlobals();
+    },
+  };
+}
+
+it("expands a single settled chat and resolves a delegated question outside navigation", async () => {
+  using sidebar = await mountSidebar();
+  const { list, tap, update } = sidebar;
   expect(list()).toContain("Settled(1)");
   await tap("Settled, 1");
   expect(list()).toContain("Settled(1) settled");
@@ -182,4 +220,52 @@ it("expands a single settled chat and resolves a delegated question outside navi
   expect(list()).toBe("QA(1) parent");
   await tap("Needs input: Top-level only");
   expect(list()).toBe("QA(2) parent child");
+});
+
+it("keeps a pending parent in its top-level group below Everything else after restart", async () => {
+  {
+    using sidebar = await mountSidebar();
+    const { list, tap, update } = sidebar;
+    await act(async () =>
+      update((p) => ({
+        ...p,
+        groups: [{ id: "qa", name: "QA" }],
+        assignments: { "one:parent": "qa" },
+        sections: { "custom:qa": { keepPending: true, inputLevel: "top-level", collapsed: true } },
+      })),
+    );
+    expect(list()).toBe("QA(1) parent Everything else(1) other Settled(1)");
+    await tap("Options for QA");
+    await tap("Move down");
+    expect(list()).toBe("Everything else(1) other QA(1) parent Settled(1)");
+    await tap("Needs input");
+    expect(list()).toBe("QA(1) parent");
+  }
+  using restored = await mountSidebar({ restart: true });
+  expect(restored.list()).toBe("QA(1) parent");
+  await restored.tap("Needs input");
+  expect(restored.list()).toBe("Everything else(1) other QA(1) parent Settled(1)");
+});
+
+it("filters a delegated row by environment without losing the parent's question", async () => {
+  using sidebar = await mountSidebar();
+  const { list, tap, render, parent } = sidebar;
+  await tap("Needs input");
+  expect(list()).toBe("Pending(2) parent child");
+  await render({ environmentId: parent.environmentId, projectRefs: null });
+  expect(list()).toBe("Pending(1) parent");
+  await render({ environmentId: null, projectRefs: [parent] });
+  expect(list()).toBe("Pending(1) parent");
+  await render();
+  expect(list()).toBe("Pending(2) parent child");
+});
+
+it("filters delegated rows by project within the same environment", async () => {
+  using sidebar = await mountSidebar({ sameEnvironment: true });
+  const { list, tap, render, parent, child } = sidebar;
+  await tap("Needs input");
+  await render({ environmentId: null, projectRefs: [parent] });
+  expect(list()).toBe("Pending(1) parent");
+  await render({ environmentId: parent.environmentId, projectRefs: [parent, child] });
+  expect(list()).toBe("Pending(2) parent child");
 });
