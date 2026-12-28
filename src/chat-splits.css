@@ -223,6 +223,23 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   opacity: 0;
   pointer-events: none;
 }
+/* Keep the entire header clickable for the reveal interval. Moving the buttons
+   into the flex row any earlier would leave a dead area over the old count. */
+@keyframes t3-section-actions-reveal {
+  from {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+@media (hover: hover) {
+  .t3-section-drag:hover .t3-section-actions {
+    animation: t3-section-actions-reveal 120ms step-end;
+  }
+  .t3-section-drag:has(> button:active) .t3-section-actions {
+    animation-play-state: paused;
+  }
+}
 .t3-section-drag:hover .t3-section-actions,
 .t3-section-drag:focus-within:not([data-pointer-toggle]) .t3-section-actions,
 .t3-section-drag[data-menu-open="true"] .t3-section-actions,
@@ -230,6 +247,10 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   position: static;
   opacity: 1;
   pointer-events: auto;
+}
+.t3-section-drag:focus-within:not([data-pointer-toggle]) .t3-section-actions,
+.t3-section-drag[data-menu-open="true"] .t3-section-actions {
+  animation: none;
 }
 .t3-section-drag,
 .t3-section-label {

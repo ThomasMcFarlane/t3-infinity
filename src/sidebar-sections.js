@@ -6911,7 +6911,10 @@ export function sectionDragWrap(jsx, id, child) {
       delete event.currentTarget.dataset.pointerToggle;
     },
     onBlurCapture: (event) => {
-      delete event.currentTarget.dataset.pointerToggle;
+      // A focused action can blur between pointer down and header focus.
+      if (event.target === event.currentTarget.firstElementChild) {
+        delete event.currentTarget.dataset.pointerToggle;
+      }
     },
     onDragStart: (event) => {
       draggedSection = id;

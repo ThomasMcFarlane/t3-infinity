@@ -1583,7 +1583,7 @@ test("section counts have the full row until hover, focus, or an open menu needs
   assert.doesNotMatch(css, /\.t3-section-drag:has\(:focus-visible\)\s+\.t3-section-actions/);
   for (const state of [":hover", ":focus-within:not([data-pointer-toggle])", '[data-menu-open="true"]']) {
     const selector = `.t3-section-drag${state} .t3-section-actions`;
-    const rule = css.split("}").find((block) => block.includes(selector));
+    const rule = css.split("}").find((block) => block.includes(selector) && block.includes("position: static"));
     assert.match(rule, /position:\s*static;/, selector);
     assert.match(rule, /opacity:\s*1;/, selector);
     assert.match(rule, /pointer-events:\s*auto;/, selector);
@@ -1591,12 +1591,23 @@ test("section counts have the full row until hover, focus, or an open menu needs
   assert.match(css, /@media\s*\(hover:\s*none\)[\s\S]*?\.t3-section-actions\s*\{[^}]*position:\s*static;/);
 });
 
+test("quick clicks keep the resting count and chevron on the header until hover actions are ready", () => {
+  const css = readFileSync(new URL("../src/chat-splits.css", import.meta.url), "utf8");
+  const hold = css.match(/@keyframes t3-section-actions-reveal\s*\{\s*from\s*\{([^}]+)\}/)?.[1];
+  assert.match(hold, /position:\s*absolute;/, "the header still spans the row");
+  assert.match(hold, /opacity:\s*0;/);
+  assert.match(hold, /pointer-events:\s*none;/, "neither action can intercept a click");
+  assert.match(css, /@media \(hover: hover\)\s*\{\s*\.t3-section-drag:hover \.t3-section-actions\s*\{\s*animation: t3-section-actions-reveal \d+ms step-end;/);
+  assert.match(css, /:has\(> button:active\) \.t3-section-actions\s*\{\s*animation-play-state: paused;/);
+  assert.match(css, /:focus-within:not\(\[data-pointer-toggle\]\) \.t3-section-actions,[^{]+\{\s*animation: none;/);
+});
+
 test("pointer down on a keyboard-focused header suppresses actions until the next key or blur", () => {
   withMemoryStorage(() => {
     const jsx = (type, props, key) => ({ type, props, key });
     const wrap = sectionDragWrap(jsx, "working", "hdr");
-    const currentTarget = { dataset: {} };
     const target = { closest: (selector) => selector === "button[data-sidebar-row]" };
+    const currentTarget = { dataset: {}, firstElementChild: target };
     wrap.props.onKeyDownCapture({ currentTarget, key: "Tab" });
     wrap.props.onPointerDownCapture({ currentTarget, target, button: 2 });
     wrap.props.onPointerDownCapture({ currentTarget, target: { closest: () => null }, button: 0 });
@@ -1607,7 +1618,9 @@ test("pointer down on a keyboard-focused header suppresses actions until the nex
     wrap.props.onKeyDownCapture({ currentTarget, key: "Enter" });
     assert.equal(currentTarget.dataset.pointerToggle, undefined);
     wrap.props.onPointerDownCapture({ currentTarget, target, button: 0 });
-    wrap.props.onBlurCapture({ currentTarget });
+    wrap.props.onBlurCapture({ currentTarget, target: wrap.props.children[1] });
+    assert.equal(currentTarget.dataset.pointerToggle, "true");
+    wrap.props.onBlurCapture({ currentTarget, target });
     assert.equal(currentTarget.dataset.pointerToggle, undefined);
   });
 });
