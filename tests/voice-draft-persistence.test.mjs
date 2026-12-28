@@ -21,6 +21,7 @@ import {
   flushAllPendingVoiceTranscripts,
   flushVoiceTranscript,
   installComposerDraftPersistence,
+  isNonChatVoiceTarget,
   loadComposerDraft,
   loadThreadRecoverySnapshot,
   loadVoiceTranscript,
@@ -919,4 +920,16 @@ test("mo-6kuonr: latestTextByOwner is deleted after debounce flush so pagehide c
   assert.equal(loadComposerDraft("hq0:resurrect-test", { storageImpl: storage }), null);
 
   cleanup();
+});
+
+test("mo-2dh7pq: right-panel surface is treated as non-chat and clearNativeVoiceTarget clears activeTarget/recentlyBlurredTarget chatKeys", () => {
+  const storage = createMemoryStorage();
+  assert.equal(isNonChatVoiceTarget({ surface: "right-panel", targetId: "momento-panel-input" }), true);
+  const saved = persistVoiceTranscript("hq0:right-panel-thread", "Should not leak to chat", {
+    storageImpl: storage,
+    surface: "right-panel",
+    targetId: "momento-panel-input",
+  });
+  assert.equal(saved, false);
+  assert.equal(loadVoiceTranscript("hq0:right-panel-thread", { storageImpl: storage }), null);
 });

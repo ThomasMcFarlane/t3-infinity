@@ -661,8 +661,16 @@ export function createVoiceDockStore({
           cleared = true;
         }
       }
-      if (clearRecentlyBlurred(matches)) {
-        cleared = true;
+      if (recentlyBlurredTarget && matches(recentlyBlurredTarget.target)) {
+        if (recentlyBlurredTarget.target?.chatKey) {
+          affectedChatKeys.add(recentlyBlurredTarget.target.chatKey);
+        }
+        if (clearRecentlyBlurred(matches)) {
+          cleared = true;
+        }
+      }
+      if (matches(activeTarget) && activeTarget?.chatKey) {
+        affectedChatKeys.add(activeTarget.chatKey);
       }
       for (const affectedKey of affectedChatKeys) {
         cancelPendingVoiceTranscript(affectedKey);

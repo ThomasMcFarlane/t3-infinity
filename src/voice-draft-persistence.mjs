@@ -36,6 +36,7 @@ export const NON_CHAT_VOICE_TARGET_PREFIXES = Object.freeze([
 export const NON_CHAT_VOICE_SURFACES = Object.freeze([
   "native-pill",
   "composer-embed",
+  "right-panel",
 ]);
 
 export function isNonChatVoiceTargetId(targetId) {
