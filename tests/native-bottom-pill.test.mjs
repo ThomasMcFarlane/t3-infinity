@@ -14249,10 +14249,7 @@ test("mo-rr0n3q R1-1: feed auth failure (401/403/auth_backoff) is never masked b
     const tree = renderPill();
     const errBar = findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
     assert.ok(errBar, "questions 503 + feed 403 must immediately surface auth banner");
-    assert.equal(
-      pausedReason(tree),
-      "Feed HTTP 403",
-    );
+    assert.equal(pausedReason(tree), "Feed HTTP 403");
     await new Promise((r) => setTimeout(r, 20));
     const callsAfterRender = qCalls;
     await new Promise((r) => setTimeout(r, 650));
@@ -14311,10 +14308,7 @@ test("mo-rr0n3q R1-1: feed auth failure (401/403/auth_backoff) is never masked b
     const tree401 = renderPill();
     const errBar401 = findOne(tree401, (n) => n.props?.["data-t3-pill-load-error"] === "true");
     assert.ok(errBar401, "questions 200 + feed 401 must surface auth banner");
-    assert.equal(
-      pausedReason(tree401),
-      "Feed HTTP 401",
-    );
+    assert.equal(pausedReason(tree401), "Feed HTTP 401");
 
     // Click manual Retry while feed returns 403 and questions returns 200.
     const err403 = new Error("Feed HTTP 403");
@@ -14327,10 +14321,7 @@ test("mo-rr0n3q R1-1: feed auth failure (401/403/auth_backoff) is never masked b
     const tree403 = renderPill();
     const errBar403 = findOne(tree403, (n) => n.props?.["data-t3-pill-load-error"] === "true");
     assert.ok(errBar403, "manual Retry with questions 200 + feed 403 must keep auth banner visible");
-    assert.equal(
-      pausedReason(tree403),
-      "Feed HTTP 403",
-    );
+    assert.equal(pausedReason(tree403), "Feed HTTP 403");
     // Also verify feed auth_backoff with questions 200 surfaces immediately.
     // Wait for any re-render-triggered fetch from non-memoized makeStatefulReact to settle first.
     await new Promise((r) => setTimeout(r, 20));
@@ -14342,10 +14333,7 @@ test("mo-rr0n3q R1-1: feed auth failure (401/403/auth_backoff) is never masked b
     const treeBackoff = renderPill();
     const errBarBackoff = findOne(treeBackoff, (n) => n.props?.["data-t3-pill-load-error"] === "true");
     assert.ok(errBarBackoff, "questions 200 + feed auth_backoff must surface auth banner immediately");
-    assert.equal(
-      pausedReason(treeBackoff),
-      "auth_backoff",
-    );
+    assert.equal(pausedReason(treeBackoff), "auth_backoff");
     host.cleanup();
   }
 });
@@ -14442,10 +14430,7 @@ test("mo-rr0n3q R1-2: overlapping refresh race where older 503 finishes before s
   const tree = renderPill();
   const errBar = findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
   assert.ok(errBar, "newer 403 must surface Momento sync paused banner");
-  assert.equal(
-    pausedReason(tree),
-    "Questions HTTP 403",
-  );
+  assert.equal(pausedReason(tree), "Questions HTTP 403");
   host.cleanup();
 });
 
@@ -14771,10 +14756,7 @@ test("mo-ajjo9e: non-transient 4xx errors (400/404/422) surface immediately with
     const tree = renderPill();
     const errBar = findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
     assert.ok(errBar, `${status} must surface Momento sync paused immediately`);
-    assert.equal(
-      pausedReason(tree),
-      `HTTP ${status}`,
-    );
+    assert.equal(pausedReason(tree), `HTTP ${status}`);
     const callsAfterErr = calls;
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(calls, callsAfterErr, `${status} must not schedule delayed retries`);
@@ -20294,7 +20276,7 @@ test("mo-0zt8p0 R2: SSE 401/403/auth_backoff survives 410, 503 and healthy REST 
       onError(Object.assign(new Error(`SSE HTTP ${status}`), { status }));
       onRefresh();
       await new Promise(setImmediate);
-      assert.ok(findOne(renderPill(), (n) => n.props?.title === err.message),
+      assert.equal(pausedReason(renderPill()), err.message,
         `SSE ${status} and healthy REST must preserve the original ${err.message}`);
     }
 
