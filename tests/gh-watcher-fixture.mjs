@@ -27,6 +27,23 @@ export function snapshot(count = 1) {
   };
 }
 
+export function workflowSnapshot() {
+  const data = snapshot(3);
+  data.generation = "r2";
+  const checks = data.rows[0].github.checks;
+  checks.counts = { failed: 1, pending: 1, passed: 0, skipped: 0, neutral: 0 };
+  checks.items = ["Build and test", "Deploy"].map((name, index) => {
+    const run = 100 + index;
+    const url = "https://github.com/octo/examples/actions/runs/" + run;
+    const state = index ? "pending" : "failed";
+    return {
+      id: "run:" + run, kind: "workflow", name, state, url,
+      jobs: [{ id: "linux", name: "Linux runner", state, url: url + "/job/5", steps: [{ name: "Lint", state }] }],
+    };
+  });
+  return data;
+}
+
 // Only the DOM surface used by the card and footer. Browser tests cover CSS,
 // native summary toggles and keyboard navigation.
 export function documentFixture() {

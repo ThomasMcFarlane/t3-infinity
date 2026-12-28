@@ -153,7 +153,7 @@ export function applyDashboardEvent(previous, kind, data) {
     || !timestamp(data.observedAt) || (data.type !== undefined && data.type !== kind)
     || (data.kind !== undefined && data.kind !== kind)) return null;
   if (kind === "snapshot") {
-    if (previous?.generation === data.generation && previous.sequence > data.sequence) return null;
+    if (previous?.generation === data.generation && previous.sequence >= data.sequence) return null;
     return validSnapshot(data) ? data : null;
   }
   if (!previous || previous.generation !== data.generation || previous.sequence + 1 !== data.sequence
@@ -205,7 +205,7 @@ export function connectDashboard(url, notify, win = globalThis.window) {
       return;
     }
     channel = stream;
-    let current;
+    let hasSnapshot = false;
     stream.onerror = () => { if (channel === stream) retry(); };
     stream.onopen = () => { if (channel === stream && last) notify("Refreshing", last); };
     for (const kind of ["snapshot", "upsert", "remove"]) {
@@ -216,16 +216,19 @@ export function connectDashboard(url, notify, win = globalThis.window) {
           // Reject huge strings before allocating an encoded copy. Three bytes
           // per UTF-16 unit is the worst case for smaller strings.
           const raw = event.data;
-          if (typeof raw === "string" && raw.length <= ciLimits.bytes
+          // Keep the last accepted sequence across connections, but never
+          // apply a delta until this stream supplies its own snapshot.
+          if ((hasSnapshot || kind === "snapshot") && typeof raw === "string" && raw.length <= ciLimits.bytes
             && (raw.length * 3 <= ciLimits.bytes || utf8.encode(raw).length <= ciLimits.bytes)) {
-            next = applyDashboardEvent(current, kind, JSON.parse(raw));
+            next = applyDashboardEvent(last, kind, JSON.parse(raw));
           }
         } catch { /* Never show the raw event or error. */ }
         if (!next || (event.lastEventId && event.lastEventId !== next.generation + ":" + next.sequence)) {
           retry();
           return;
         }
-        current = last = next;
+        hasSnapshot = true;
+        last = next;
         delay = initialDelay;
         notify("Live", last);
       });

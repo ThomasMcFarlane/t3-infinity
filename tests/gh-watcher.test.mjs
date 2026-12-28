@@ -7,7 +7,7 @@ import { dualTime, duration, waitSummary } from "../src/gh-watcher-view.mjs";
 import { createStickyWidgetRegistry, mountGhWatcher } from "../src/gh-watcher-widget.mjs";
 import { createRuntimeConfigStore } from "../src/composer-widget-slot.mjs";
 import { buildTranscriptCardElement, detectTranscriptCard } from "../src/transcript-cards.mjs";
-import { documentFixture, snapshot } from "./gh-watcher-fixture.mjs";
+import { documentFixture, snapshot, workflowSnapshot } from "./gh-watcher-fixture.mjs";
 
 function card() {
   const { observedAt, scope, source, rows } = snapshot();
@@ -220,12 +220,12 @@ test("SSE checks UTF-8 bytes before JSON.parse and keeps the last good snapshot 
     win.retry();
   }
   const next = win.streams.at(-1);
-  next.snapshot({ data: JSON.stringify(snapshot()) });
+  next.snapshot({ data: JSON.stringify({ ...snapshot(), sequence: 2 }) });
   const restored = seen.at(-1)[1];
   assert.equal(seen.at(-1)[0], "Live");
   const row = snapshot().rows[0];
   row.github.pr.title = "x".repeat(ciLimits.text + 1);
-  next.upsert({ data: JSON.stringify(upsert(row)) });
+  next.upsert({ data: JSON.stringify({ ...upsert(row), sequence: 3 }) });
   assert.equal(seen.at(-1)[0], "Offline");
   assert.equal(seen.at(-1)[1], restored);
   stop();
@@ -258,6 +258,41 @@ test("disabled without configuration, registry changes via runtime config and ho
   assert.equal(win.streams.length, 0);
 });
 
+test("reconnect rejects replayed snapshots and requires a fresh baseline before deltas", () => {
+  const win = fakeWindow();
+  const seen = [];
+  const stop = connectDashboard("/events", (...args) => seen.push(args), win);
+  const send = event => win.streams.at(-1)[event.type]({
+    data: JSON.stringify(event), lastEventId: event.generation + ":" + event.sequence,
+  });
+  const original = workflowSnapshot();
+  send(original);
+  const newer = { ...snapshot(2), generation: "r2", sequence: 5 };
+  newer.rows[0].github.pr.headSha = "12345678";
+  send(newer);
+  const remove = { schemaVersion: 1, type: "remove", generation: "r2", sequence: 6,
+    observedAt: newer.observedAt, rowKey: newer.rows[1].rowKey };
+  send(remove);
+  const [status, latest] = seen.at(-1);
+  assert.equal(status, "Live");
+  assert.equal(latest.sequence, 6);
+  assert.equal(latest.rows.length, 1);
+  assert.equal(checksFor(latest.rows[0]).state, "unverified");
+  win.streams.at(-1).onerror();
+  for (const replay of [original, { ...original, sequence: 6 }, remove, { ...remove, sequence: 7 }]) {
+    win.retry();
+    win.streams.at(-1).onopen();
+    send(replay);
+    assert.equal(seen.at(-1)[0], "Offline");
+    assert.equal(seen.at(-1)[1], latest);
+  }
+  win.retry();
+  const restart = { ...snapshot(0), generation: "r3" };
+  send(restart);
+  assert.deepEqual(seen.at(-1), ["Live", restart]);
+  stop();
+});
+
 test("bounded retries keep last good rows, ignore old callbacks and require a fresh snapshot", () => {
   const win = fakeWindow();
   const seen = [];
@@ -280,7 +315,7 @@ test("bounded retries keep last good rows, ignore old callbacks and require a fr
   }
   win.retry();
   const last = win.streams.at(-1);
-  last.snapshot({ data: JSON.stringify(snapshot(0)) });
+  last.snapshot({ data: JSON.stringify({ ...snapshot(0), sequence: 2 }) });
   assert.equal(seen.at(-1)[0], "Live");
   last.snapshot({ data: "bad" });
   assert.deepEqual([...win.timers.values()], [1000]);
