@@ -3,6 +3,7 @@ import { createReadStream, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join } from "node:path";
 import { pipeline } from "node:stream";
+import { subscribeWatch } from "./watch-stream.mjs";
 import {
   challengeHeader, heartbeatMs, isBackendPath, keyHeader, keyType, maxAssetBytes,
   proof, proofHeader, watchPath,
@@ -99,28 +100,35 @@ function writeError(response, status, counted = true) {
   response.writeHead(status, draining ? { Connection: "close" } : undefined).end();
 }
 
-function openWatch(response, challenge) {
+function openWatch(request, response, challenge) {
   if (draining || watches.size >= watchLimit) {
     writeError(response, 503);
     return;
   }
+  // A pipelined watch must not disable the preceding asset's idle timeout.
+  function configureSocket(socket) {
+    request.setTimeout(0);
+    response.setTimeout(0);
+    socket.setTimeout(0);
+    socket.setKeepAlive(true, heartbeatMs);
+  }
+  if (response.socket) configureSocket(response.socket);
+  else response.once("socket", configureSocket);
   response.writeHead(200, {
     [challengeHeader]: instance,
     [keyHeader]: publicKey,
     [proofHeader]: signature(challenge, instance),
-    "Cache-Control": "no-store, no-transform",
-    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache, no-transform",
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "X-Accel-Buffering": "no",
   });
+  response.flushHeaders?.();
   count(200);
-  response.write(": connected\n\n");
-  watches.add(response);
-  response.once("close", () => watches.delete(response));
+  subscribeWatch(watches, request, response);
 }
 
 const heartbeat = setInterval(() => {
-  for (const response of watches) {
-    if (!response.write(": ping\n\n")) response.destroy();
-  }
+  for (const watch of watches) watch.send(": ping\n\n");
 }, heartbeatMs);
 heartbeat.unref();
 
@@ -246,7 +254,7 @@ const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 },
     return;
   }
   if (target === watchPath) {
-    openWatch(response, challenge);
+    openWatch(request, response, challenge);
     return;
   }
   if (path === RUNTIME_CONFIG_PATH) {
@@ -260,7 +268,7 @@ const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 },
   sendAsset(request, response, challenge, target, path);
 });
 frontend.maxConnections = 256;
-// Bound stalled transfers and dead watches. Valid SSE emits data every 15 seconds.
+// requestTimeout bounds receipt of the request. Bound stalled responses too.
 frontend.setTimeout(60_000);
 
 function isAllowedWebHost(hostHeader) {
@@ -440,14 +448,11 @@ function beginGracefulShutdown() {
   draining = true;
   // End active SSE watches immediately so T3 Desktop reconnects to the surge pod
   // and picks up its new instance hash before keep-alive closes on asset fetches.
-  for (const response of watches) response.end();
-  watches.clear();
+  for (const watch of watches) watch.close();
   const finishShutdown = () => {
     frontend.close();
     web?.close();
     metrics.close();
-    for (const response of watches) response.end();
-    watches.clear();
     frontend.closeIdleConnections?.();
     web?.closeIdleConnections?.();
     metrics.closeIdleConnections?.();
