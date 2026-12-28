@@ -6,7 +6,7 @@ import { PerfReportStore, sanitizePerfReport } from "../src/perf-report.mjs";
 
 function payload(overrides = {}) {
   return {
-    schemaVersion: 1, capturedAt: new Date(0).toISOString(), trigger: "manual", durationMs: 5000,
+    schemaVersion: 1, capturedAt: 0, trigger: "manual", durationMs: 5000,
     buildVersion: "0.1.19", viewport: { cssWidth: 100, cssHeight: 80, physicalWidth: 200, physicalHeight: 160, devicePixelRatio: 2 },
     environment: { userAgent: "test", platform: "test" }, longAnimationFrames: [], longTasks: [], profiler: null,
     raf: { callbackCount: 1, elapsedMs: 5, averageFrameMs: 5, maxFrameMs: 5 }, animations: [],
@@ -17,7 +17,7 @@ function payload(overrides = {}) {
 
 test("perf capture sanitises sources and excludes message-like fields", () => {
   const report = sanitizePerfPayload(payload({ longAnimationFrames: [{ sourceURL: "https://example.test/app.js?token=secret#message", sourceFunctionName: "render", invoker: "requestAnimationFrame", duration: 12 }] }));
-  assert.equal(report.longAnimationFrames[0].sourceURL, "https://example.test/app.js");
+  assert.equal(report.longAnimationFrames[0].sourceURL, "");
   assert.equal(Object.hasOwn(report, "message"), false);
   assert.equal(Object.hasOwn(report.longAnimationFrames[0], "text"), false);
   assert.equal(JSON.stringify(report).includes("secret"), false);
@@ -61,4 +61,30 @@ test("perf report store validates strict payloads, rate limits and keeps a ring"
   assert.equal(store.add(payload(), "client", 1100).accepted, true);
   assert.equal(store.add(payload(), "client", 1200).accepted, true);
   assert.equal(store.list().length, 2);
+});
+
+test("perf capture has zero idle rAF work, isolates capture windows, and disposes active work", async () => {
+  let rafCalls = 0;
+  let timerResolve;
+  const documentImpl = { body: { appendChild() {} }, documentElement: {}, createElement() { return { style: {}, dataset: {}, setAttribute() {}, addEventListener() {}, remove() {} }; }, querySelector() { return { content: "0.1.19" }; }, querySelectorAll() { return []; }, getElementsByTagName() { return []; }, getAnimations() { return []; } };
+  const windowImpl = { innerWidth: 1, innerHeight: 1, devicePixelRatio: 1, location: { search: "" }, requestAnimationFrame() { rafCalls += 1; return 1; }, cancelAnimationFrame() {}, PerformanceObserver: class { observe() {} disconnect() {} }, MutationObserver: class { observe() {} disconnect() {} }, ResizeObserver: class { observe() {} disconnect() {} } };
+  const capture = createPerfCapture({ windowImpl, documentImpl, fetchImpl: async () => ({ status: 202 }), setTimeoutImpl: (resolve) => { timerResolve = resolve; return 1; }, clearTimeoutImpl() {} });
+  assert.equal(rafCalls, 0);
+  const pending = windowImpl.__t3InfinityPerfCapture();
+  assert.equal(rafCalls, 1);
+  capture.dispose();
+  assert.equal(await pending, null);
+  assert.equal(rafCalls, 1);
+});
+
+test("perf sanitisation removes every free-text attribution, URL and profiler label", () => {
+  const report = sanitizePerfPayload(payload({
+    environment: { userAgent: "private", platform: "private" },
+    longTasks: [{ sourceURL: "https://private.test/a?secret=x", sourceFunctionName: "private", invoker: "private", invokerType: "private", scripts: [{ sourceURL: "https://private.test/b", sourceFunctionName: "private", invoker: "private" }] }],
+    profiler: { sampleInterval: 10, samples: [{ timestamp: 1, stack: [{ file: "private", function: "private", line: 4 }] }], topSelfTime: [{ file: "private", function: "private", line: 4, selfTimeMs: 1 }] },
+    animations: [{ playState: "running", animationName: "private", targetTag: "DIV", targetClass: "private", width: 1, height: 2 }],
+  }));
+  assert.deepEqual(report.environment, {});
+  assert.equal(JSON.stringify(report).includes("private"), false);
+  assert.equal(JSON.stringify(report).includes("private.test"), false);
 });

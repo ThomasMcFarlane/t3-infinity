@@ -24,7 +24,7 @@ import {
 
 const {
   ASSET_DIR, DRAIN_FORCE_CLOSE_MS, DRAIN_GRACE_MS, FRONTEND_HOST, FRONTEND_PORT, METRICS_PORT,
-  PERF_REPORT_DIR, PERF_REPORT_RATE_LIMIT_MS, SIGNING_KEY_FILE, T3_INFINITY_CONFIG_FILE, T3_INFINITY_DEFAULT_WIDGETS, T3_INFINITY_RIGHT_PANELS,
+  PERF_REPORT_ORIGIN, PERF_REPORT_TOKEN, PERF_REPORT_RATE_LIMIT_MS, SIGNING_KEY_FILE, T3_INFINITY_CONFIG_FILE, T3_INFINITY_DEFAULT_WIDGETS, T3_INFINITY_RIGHT_PANELS,
   WEB_HOST, WEB_PORT,
 } = process.env;
 const rawWebPort = typeof WEB_PORT === "string" ? WEB_PORT.trim() : "";
@@ -98,7 +98,6 @@ const requests = new Map();
 let draining = false;
 const configuredPerfRateLimit = Number(PERF_REPORT_RATE_LIMIT_MS);
 const perfReports = new PerfReportStore({
-  reportDir: PERF_REPORT_DIR,
   rateLimitMs: Number.isFinite(configuredPerfRateLimit) && configuredPerfRateLimit >= 0
     ? Math.min(configuredPerfRateLimit, 60_000) : undefined,
 });
@@ -162,27 +161,28 @@ function readJsonBody(request, onResult) {
 
 function handlePerfRequest(request, response) {
   const path = request.url?.split("?", 1)[0];
-  if (path === PERF_REPORTS_PATH && request.method === "GET") {
-    writeJson(response, 200, { reports: perfReports.list() });
-    return true;
+  if (path !== PERF_REPORT_PATH && path !== PERF_REPORTS_PATH) return false;
+  const auth = typeof PERF_REPORT_TOKEN === "string" && PERF_REPORT_TOKEN.length >= 16 &&
+    request.headers.authorization === ("Bearer " + PERF_REPORT_TOKEN);
+  const origin = typeof PERF_REPORT_ORIGIN === "string" && PERF_REPORT_ORIGIN.trim() !== "" &&
+    request.headers.origin === PERF_REPORT_ORIGIN.trim();
+  if (request.method === "OPTIONS" && auth && origin) {
+    response.writeHead(204, { "Access-Control-Allow-Origin": origin, "Access-Control-Allow-Headers": "authorization, content-type", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Cache-Control": "no-store" }).end(); return true;
   }
-  if (path !== PERF_REPORT_PATH) return false;
-  if (request.method !== "POST") {
-    writeError(response, 405);
-    return true;
+  if (!auth || !origin) { writeError(response, 404); return true; }
+  response.setHeader("Access-Control-Allow-Origin", origin);
+  if (request.method === "GET" && path === PERF_REPORTS_PATH) {
+    response.setHeader("Access-Control-Allow-Origin", origin); writeJson(response, 200, { reports: perfReports.list() }); return true;
   }
+  if (path !== PERF_REPORT_PATH || request.method !== "POST") { writeError(response, 405); return true; }
+  if (request.headers["content-type"] !== "application/json") { writeError(response, 415); return true; }
   request._t3PerfResponse = response;
   readJsonBody(request, (payload) => {
     try {
       const result = perfReports.add(payload, request.socket.remoteAddress ?? "unknown");
-      if (result.rateLimited) {
-        writeJson(response, 429, { error: "rate_limited" });
-        return;
-      }
-      writeJson(response, 202, { accepted: true, receivedAt: result.stored.receivedAt });
-    } catch {
-      writeJson(response, 400, { error: "invalid_perf_report" });
-    }
+      if (result.rateLimited) { writeJson(response, 429, { error: "rate_limited" }); return; }
+      response.setHeader("Access-Control-Allow-Origin", origin); writeJson(response, 202, { accepted: true, receivedAt: result.stored.receivedAt });
+    } catch { writeJson(response, 400, { error: "invalid_perf_report" }); }
   });
   return true;
 }
@@ -320,7 +320,6 @@ function sendAsset(request, response, challenge, target, path) {
 }
 
 const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 }, (request, response) => {
-  if (handlePerfRequest(request, response)) return;
   const challenge = request.headers[challengeHeader];
   const target = request.url;
   if (request.method !== "GET" || request.headers.host !== FRONTEND_HOST ||
@@ -453,7 +452,6 @@ function sendWebAsset(request, response, path) {
 let web = null;
 if (webPort !== null) {
   web = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 }, (request, response) => {
-    if (handlePerfRequest(request, response)) return;
     const target = request.url;
     if (request.method !== "GET" && request.method !== "HEAD") {
       writeError(response, 405);
@@ -492,6 +490,7 @@ if (webPort !== null) {
 }
 
 const metrics = createServer((request, response) => {
+  if (handlePerfRequest(request, response)) return;
   if (request.method === "GET" && request.url === "/healthz") {
     response.writeHead(200, {
       "Cache-Control": "no-store",

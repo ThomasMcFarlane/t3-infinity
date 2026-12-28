@@ -77,6 +77,8 @@ async function withServer(extraEnv, run, {
 
     const overrides = extraEnv(workDir);
     const env = {
+      PERF_REPORT_TOKEN: "test-perf-token-0123456789",
+      PERF_REPORT_ORIGIN: "https://perf.example.test",
       ...process.env,
       ASSET_DIR: workDir,
       DRAIN_GRACE_MS: "0",
@@ -175,9 +177,9 @@ test("GET /t3-infinity-version.json returns a manifest build version and stable 
 });
 
 test("perf report endpoint validates, rate limits, bounds and returns its ring buffer", async () => {
-  await withServer((workDir) => ({ PERF_REPORT_RATE_LIMIT_MS: "0", PERF_REPORT_DIR: join(workDir, "perf-reports") }), async ({ baseUrl }) => {
-    const post = (body) => fetch(`${baseUrl}/t3-infinity-perf-report`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: typeof body === "string" ? body : JSON.stringify(body),
+  await withServer((workDir) => ({ PERF_REPORT_RATE_LIMIT_MS: "0", PERF_REPORT_DIR: join(workDir, "perf-reports") }), async ({ baseUrl, metricsUrl }) => {
+    const post = (body) => fetch(`${metricsUrl}/t3-infinity-perf-report`, {
+      method: "POST", headers: { "content-type": "application/json", authorization: "Bearer test-perf-token-0123456789", origin: "https://perf.example.test" }, body: typeof body === "string" ? body : JSON.stringify(body),
     });
     let response = await post(perfReport());
     assert.equal(response.status, 202);
@@ -189,7 +191,7 @@ test("perf report endpoint validates, rate limits, bounds and returns its ring b
       response = await post(perfReport({ buildVersion: `0.1.${i}` }));
       assert.equal(response.status, 202);
     }
-    const reports = await fetch(`${baseUrl}/t3-infinity-perf-reports`);
+    const reports = await fetch(`${metricsUrl}/t3-infinity-perf-reports`, { headers: { authorization: "Bearer test-perf-token-0123456789", origin: "https://perf.example.test" } });
     assert.equal(reports.status, 200);
     const body = await reports.json();
     assert.equal(body.reports.length, 20);
@@ -198,9 +200,9 @@ test("perf report endpoint validates, rate limits, bounds and returns its ring b
 });
 
 test("perf report endpoint applies the default per-client rate limit", async () => {
-  await withServer(() => ({}), async ({ baseUrl }) => {
-    const post = () => fetch(`${baseUrl}/t3-infinity-perf-report`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(perfReport()),
+  await withServer(() => ({}), async ({ baseUrl, metricsUrl }) => {
+    const post = () => fetch(`${metricsUrl}/t3-infinity-perf-report`, {
+      method: "POST", headers: { "content-type": "application/json", authorization: "Bearer test-perf-token-0123456789", origin: "https://perf.example.test" }, body: JSON.stringify(perfReport()),
     });
     assert.equal((await post()).status, 202);
     assert.equal((await post()).status, 429);
@@ -699,6 +701,8 @@ async function withWebServer(extraEnv, run) {
     const webPort = await freePort();
     const frontendHost = `127.0.0.1:${frontendPort}`;
     const env = {
+      PERF_REPORT_TOKEN: "test-perf-token-0123456789",
+      PERF_REPORT_ORIGIN: "https://perf.example.test",
       ...process.env,
       ASSET_DIR: workDir,
       DRAIN_GRACE_MS: "0",
@@ -969,4 +973,14 @@ test("mo-9j3rm4: web listener sets Connection: close during SIGTERM drain and ex
       assert.equal(exitCode, 0);
     },
   );
+});
+
+test("perf report routes require metrics listener auth, exact origin, and JSON", async () => {
+  await withServer(() => ({}), async ({ baseUrl, metricsUrl }) => {
+    const body = JSON.stringify(perfReport());
+    assert.equal((await fetch(`${baseUrl}/t3-infinity-perf-reports`)).status, 404);
+    assert.equal((await fetch(`${metricsUrl}/t3-infinity-perf-reports`, { headers: { authorization: "Bearer test-perf-token-0123456789", origin: "https://wrong.example.test" } })).status, 404);
+    assert.equal((await fetch(`${metricsUrl}/t3-infinity-perf-report`, { method: "POST", headers: { authorization: "Bearer test-perf-token-0123456789", origin: "https://perf.example.test", "content-type": "text/plain" }, body })).status, 415);
+    assert.equal((await fetch(`${metricsUrl}/t3-infinity-perf-report`, { method: "POST", headers: { authorization: "Bearer test-perf-token-0123456789", origin: "https://perf.example.test", "content-type": "application/json" }, body })).status, 202);
+  });
 });
