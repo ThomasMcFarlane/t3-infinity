@@ -1186,6 +1186,9 @@ test("mo-lsmwj9 R1 fixes: host approvals invoke real responder with single-objec
           text: async () => JSON.stringify({ items: exactMatchRows.filter((r) => !k || r.thread_key === k) }),
         };
       }
+      if (parsed.pathname === "/api/v1/projects") {
+        return Response.json([{ key: "ThomasMcFarlane/t3-infinity" }]);
+      }
       if (parsed.pathname.endsWith("/api/v1/issues")) {
         const rawStatus = parsed.searchParams.get("status") ?? "";
         const statuses = rawStatus.split(",").filter(Boolean);
@@ -15781,7 +15784,7 @@ test("mo-ajjo9e R3-3: loadPinnedFeedData propagates inbox 403/503 and project lo
       },
     });
     await assert.rejects(
-      () => projectClient.loadPinnedFeedData({ scope: "project", projectName: "alpha" }),
+      () => projectClient.loadPinnedFeedData({ scope: "project", projectName: "org/alpha" }),
       (err) => err?.status === status,
       `project lookup loadPinnedFeedData must propagate HTTP ${status}`,
     );
@@ -18356,19 +18359,19 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
         const parsed = new URL(url);
         if (parsed.pathname === "/api/v1/projects") {
           return new Response(JSON.stringify({
-            items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+            items: [{ key: "org/proj-a", name: "Alpha" }, { key: "org/proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
-        if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/org/proj-a/orchestrator-status") {
           return new Response(JSON.stringify({ error: "Service unavailable" }), {
             status: 503,
             headers: { "content-type": "application/json" },
           });
         }
-        if (parsed.pathname === "/api/v1/projects/proj-b/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/org/proj-b/orchestrator-status") {
           return new Response(JSON.stringify({
-            project: "proj-b",
-            issues: [{ id: "mo-beta1", title: "Beta task", status: "in_progress", project: "proj-b" }],
+            project: "org/proj-b",
+            issues: [{ id: "mo-beta1", title: "Beta task", status: "in_progress", project: "org/proj-b" }],
             workers: [{ issue_id: "mo-beta1", status: "running", thread_key: "hq0:t-beta1" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
@@ -18397,16 +18400,16 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
         const parsed = new URL(url);
         if (parsed.pathname === "/api/v1/projects") {
           return new Response(JSON.stringify({
-            items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+            items: [{ key: "org/proj-a", name: "Alpha" }, { key: "org/proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
-        if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/org/proj-a/orchestrator-status") {
           return new Response(JSON.stringify({ error: "Service unavailable" }), {
             status: 503,
             headers: { "content-type": "application/json" },
           });
         }
-        if (parsed.pathname === "/api/v1/projects/proj-b/orchestrator-status") {
+        if (parsed.pathname === "/api/v1/projects/org/proj-b/orchestrator-status") {
           return new Response(JSON.stringify({ error: `HTTP ${authStatus}` }), {
             status: authStatus,
             headers: { "content-type": "application/json" },
@@ -18437,7 +18440,7 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
         const parsed = new URL(url);
         if (parsed.pathname === "/api/v1/projects") {
           return new Response(JSON.stringify({
-            items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+            items: [{ key: "org/proj-a", name: "Alpha" }, { key: "org/proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
         return new Response(JSON.stringify({ error: "Service unavailable" }), {
@@ -18880,20 +18883,20 @@ test("mo-ajjo9e R5-2: slow 12s sibling requests do not delay 503 grace ceiling o
           const parsed = new URL(url);
           if (parsed.pathname === "/api/v1/projects") {
             return new Response(JSON.stringify({
-              items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
+              items: [{ key: "org/proj-a", name: "Alpha" }, { key: "org/proj-b", name: "Beta" }],
             }), { status: 200, headers: { "content-type": "application/json" } });
           }
-          if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
+          if (parsed.pathname === "/api/v1/projects/org/proj-a/orchestrator-status") {
             return new Response(JSON.stringify({ error: `HTTP ${authStatus}` }), {
               status: authStatus,
               headers: { "content-type": "application/json" },
             });
           }
-          if (parsed.pathname === "/api/v1/projects/proj-b/orchestrator-status") {
+          if (parsed.pathname === "/api/v1/projects/org/proj-b/orchestrator-status") {
             return new Promise((resolve) => {
               setTimeout(() => {
                 resolve(new Response(JSON.stringify({
-                  project: "proj-b",
+                  project: "org/proj-b",
                   issues: [],
                   workers: [],
                 }), { status: 200, headers: { "content-type": "application/json" } }));
@@ -20328,6 +20331,7 @@ for (const scope of ["inbox", "project"]) {
       fetchImpl: async (url) => {
         const path = new URL(url).pathname;
         if (path.endsWith("/events/stream")) return new Promise(() => {});
+        if (path.endsWith("/projects")) return Response.json([{ key: "org/Alpha" }]);
         if (path.endsWith(scope === "inbox" ? "/questions" : "/orchestrator-status")) {
           if (++attempts === 1) return new Response(null, { status: 503 });
           if (attempts === 2) return new Promise((resolve) => { finishStalled = resolve; });
@@ -20342,7 +20346,7 @@ for (const scope of ["inbox", "project"]) {
         host.reset();
         const tree = NativeBottomPill({
           React: host.React, jsx, momentoOrigin: origin, apiClient: client,
-          hostApprovalsStore: null, context: { scope, projectKey: scope === "project" ? "Alpha" : null },
+          hostApprovalsStore: null, context: { scope, projectKey: scope === "project" ? "org/Alpha" : null },
         });
         if (mounting) host.flush();
         return findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
