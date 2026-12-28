@@ -111,9 +111,73 @@ function checkIndex(assets, html) {
   }
 }
 
+// Copy spans between comments so literals stay intact and adjacent tokens
+// never join. Only JavaScript has line comments (CSS URLs can start with //).
+function stripComments(text, javascript) {
+  let result = "", start = 0;
+  // Jump between delimiters without allocating a match per character.
+  const syntax = javascript ? /[\\'"`$/{}[\]\r\n\u2028\u2029]/g : /[\\'"/]/g;
+  // Quotes in a regexp can otherwise hide the rest of a minified line.
+  // Inspect only the whitespace and expression prefix before a slash.
+  const regexPrefix = /(?<=(?:^|[=(:,!?;[{&|+*~<>%^-]|\b(?:return|case|throw|yield|await|typeof|void|delete|in|of|instanceof))\s*)/y;
+  const lineBreaks = "\r\n\u2028\u2029";
+  let quote, inClass = false;
+  // Count braces inside each template expression so nested literals retain
+  // their own quotes, including URLs and MIME types such as image/*.
+  const templates = [];
+  while (syntax.test(text)) {
+    const i = syntax.lastIndex - 1;
+    const ch = text[i];
+    if (ch === "\\") {
+      syntax.lastIndex++;
+    } else if (quote) {
+      if (quote === "`" && ch === "$" && text[i + 1] === "{") {
+        templates.push(0);
+        quote = undefined;
+        syntax.lastIndex++;
+      } else if (quote === "/" && ch === "[") {
+        inClass = true;
+      } else if (quote === "/" && ch === "]") {
+        inClass = false;
+      } else if (quote === "/" && lineBreaks.includes(ch)) {
+        quote = undefined;
+        inClass = false;
+      } else if (ch === quote && !inClass) {
+        quote = undefined;
+      }
+    } else if (ch === '"' || ch === "'" || (javascript && ch === "`")) {
+      quote = ch;
+    } else if (templates.length && ch === "{") {
+      templates[templates.length - 1]++;
+    } else if (templates.length && ch === "}") {
+      if (templates[templates.length - 1]-- === 0) {
+        templates.pop();
+        quote = "`";
+      }
+    } else if (ch === "/" && text[i + 1] === "*") {
+      result += text.slice(start, i) + " ";
+      const end = text.indexOf("*/", i + 2);
+      if (end === -1) return result;
+      start = end + 2;
+      syntax.lastIndex = start;
+    } else if (javascript && ch === "/" && text[i + 1] === "/") {
+      result += text.slice(start, i) + " ";
+      start = i + 2;
+      while (start < text.length && !lineBreaks.includes(text[start])) start++;
+      syntax.lastIndex = start;
+    } else if (javascript && ch === "/") {
+      regexPrefix.lastIndex = i;
+      if (regexPrefix.test(text)) quote = "/";
+    }
+  }
+  return result + text.slice(start);
+}
+
 export function checkDependencies(assets, source, text) {
   if (source === "index.html") return checkIndex(assets, text);
-  if (/\.css$/i.test(source)) {
+  const stylesheet = /\.css$/i.test(source);
+  text = stripComments(text, !stylesheet);
+  if (stylesheet) {
     // Consume quoted URLs in full, including parentheses in embedded data.
     const css = /@import\s*(?:"([^"]*)"|'([^']*)')|\burl\(\s*(?:"([^"]*)"|'([^']*)'|([^\s"'()]+))\s*\)/gi;
     for (const match of text.matchAll(css)) {

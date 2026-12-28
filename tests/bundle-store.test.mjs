@@ -45,6 +45,53 @@ test("module dependencies include compact declarations and literal dynamic impor
   ].join("\n"));
 });
 
+test("comments between module tokens still require the referenced asset", () => {
+  for (const statement of [
+    'import /* c */ "./missing.mjs"',
+    'import(/* c */ "./missing.mjs")',
+    'export { a } /* c */ from /* c */ "./missing.mjs"',
+    'import // line comment\n "./missing.mjs"',
+    'import // line comment\n { a } from // another\r\n "./missing.mjs"',
+    'import/**/defaultExport/**/from/**/"./missing.mjs"',
+    'import /* ( */ (// comment\n`./missing.mjs` /* ) */ )',
+    'import(\n/* @vite-ignore */\n`./missing.mjs`)',
+  ]) {
+    assert.throws(() => checkDependencies(new Set(), "app.js", statement), /Missing referenced asset/, statement);
+    checkDependencies(new Set(["/missing.mjs"]), "app.mjs", statement);
+  }
+  assert.throws(() => checkDependencies(new Set(), "app.js", 'import(/* c */ "../missing.mjs")'), /outside bundle/);
+});
+
+test("commented-out dependencies are ignored", () => {
+  checkDependencies(new Set(), "app.js", [
+    '// import "./not-real.mjs"',
+    '/* import "./not-real.mjs" */',
+    '/* export { a } from "./not-real.mjs";\nimport(`./not-real.mjs`) */',
+  ].join("\n"));
+  checkDependencies(new Set(), "app.css", '/* @import "./not-real.css"; */ /* url(not-real.png) */');
+});
+
+test("comment markers in literals do not change paths or hide later imports", () => {
+  const assets = new Set(["/path/*literal*/chunk.js"]);
+  for (const source of [
+    'import "./path/*literal*/chunk.js"',
+    "import './path/*literal*/chunk.js'",
+    'import(`./path/*literal*/chunk.js`)',
+  ]) {
+    checkDependencies(assets, "app.js", source);
+    assert.throws(() => checkDependencies(new Set(), "app.js", source), /Missing referenced asset/);
+  }
+  checkDependencies(assets, "app.css", 'a{background:url("./path/*literal*/chunk.js")}');
+  for (const prefix of [
+    'const marker = "escaped \\" //";',
+    'const label = `type: ${value ?? `image/*`}`;',
+    'function matches(s) { return /["/]/.test(s) } const url = "https://example.org";',
+  ]) {
+    const code = prefix + 'import /* c */ "./missing.mjs"';
+    assert.throws(() => checkDependencies(new Set(), "app.js", code), /Missing referenced asset/, prefix);
+  }
+});
+
 test("a long named import cannot lose its specifier across store reads", () => {
   const bindings = Array.from({ length: 12000 }, (_, i) => "name" + i);
   const source = `import{${bindings.join(",")}}from"./chunk.js"`;
@@ -55,6 +102,9 @@ test("a long named import cannot lose its specifier across store reads", () => {
 test("stylesheet imports and URLs resolve against the source directory or the bundle root", () => {
   for (const [source, expected] of [
     ['@import "./missing.css";', "/css/missing.css"],
+    ['@import /* c */ "./missing.css";', "/css/missing.css"],
+    ['a{background:url(/* c */ "./missing.png")}', "/css/missing.png"],
+    ['a{background:url(//cdn.example/a),url(/**/missing.png/**/)}', "/css/missing.png"],
     ["@import 'missing.css' screen;", "/css/missing.css"],
     ['@import url("./missing.css");', "/css/missing.css"],
     ["@import url(/missing.css);", "/missing.css"],
