@@ -966,6 +966,35 @@ class PatcherTests(unittest.TestCase):
             route_res = subprocess.run(["node", str(route_harness)], capture_output=True, text=True)
             self.assertEqual(route_res.returncode, 0, route_res.stderr + route_res.stdout)
 
+            # Exercise both generated handlers with the real guard. The original
+            # TanStack load must receive the recovered module without a new load.
+            (Path(tmp) / "settings.js").write_text(
+                'globalThis.requests.push(import.meta.url);\n'
+                'if (requests.length <= 4) throw new TypeError("HTTP 503");\n'
+                'export const component = "settings-ready";\n'
+            )
+            recovery = Path(tmp) / "recover-vite-route.mjs"
+            recovery.write_text(
+                'import assert from "node:assert/strict";\n'
+                f'import * as api from "{(SRC / "reload-guard.mjs").as_uri()}";\n'
+                'globalThis.window=new EventTarget(); globalThis.requests=[];\n'
+                'const guard=api.createReloadGuard({initialVersion:"v1",fetchImpl:async()=>Response.json({version:"v1"})});\n'
+                'const trialGetSharedReloadGuard=()=>guard,trialGuardedReload=guard.requestReload;\n'
+                'const trialRetryTransientImport=(load,opts)=>api.retryTransientImport(load,{...opts,sleep:async()=>{}});\n'
+                'const Io=e=>e instanceof TypeError;\n'
+                + preload_body
+                + '\nf(); const deferred=Promise.withResolvers();\n'
+                + 'const vite=load=>load().catch(error=>{const result=p(error);deferred.resolve();return result});\n'
+                + ns["patch_router_lazy_reload"](route_fixture)
+                + 'const original=settings.load(); await deferred.promise;\n'
+                + 'assert.equal(requests.length,4); assert.ok(guard.hasPendingReload());\n'
+                + 'assert.equal((await guard.checkForNewVersion()).cleared,true); await original;\n'
+                + 'assert.equal(settings.component(),"settings-ready"); assert.equal(guard.hasPendingReload(),false);\n'
+                + 'assert.equal(requests.length,5); assert.equal(new Set(requests).size,5); guard.uninstall();\n'
+            )
+            recovered = subprocess.run(["node", str(recovery)], capture_output=True, text=True)
+            self.assertEqual(recovered.returncode, 0, recovered.stderr + recovered.stdout)
+
             router_harness = Path(tmp) / "verify-router.mjs"
             router_body = ns["patch_router_lazy_reload"](router_sample)
             router_harness.write_text(

@@ -1399,6 +1399,76 @@ test("mo-k52epx: lazy imports retry in place before a manual prompt", async () =
   assert.equal(attempts, 4, "do not retry application errors");
 });
 
+for (const trigger of ["online", "visibilitychange", "version poll"]) {
+  test(`mo-k52epx: ${trigger} resumes a versionless Vite import after four 503s`, async (t) => {
+    const { documentImpl, windowImpl, body } = makeFakeDom();
+    const clock = makeFakeClock();
+    const guard = createReloadGuard({
+      windowImpl, documentImpl, ...clock, initialVersion: "v1", enableVersionCheck: true,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ version: "v1" }) }),
+    });
+    guard.install();
+    t.after(() => guard.uninstall());
+    const urls = [];
+    const module = { component: "chat" };
+    const pending = retryTransientImport(async suffix => {
+      urls.push("chat.js" + suffix);
+      if (urls.length <= 4) throw new TypeError("HTTP 503");
+      return module;
+    }, { isChunkError: e => e instanceof TypeError, sleep: async () => {}, retryOnRecovery: true })
+      .catch(error => {
+        guard.requestReload(undefined, { reason: "vite:preloadError" });
+        return guard.createDeferredErrorPromise(error);
+      });
+    await new Promise(setImmediate);
+    assert.equal(urls.length, 4);
+    assert.equal(body.children.length, 1);
+    if (trigger === "online") windowImpl.dispatch(trigger);
+    else if (trigger === "visibilitychange") {
+      documentImpl.visibilityState = "visible";
+      documentImpl.dispatch(trigger);
+    } else clock.advance(60_000);
+    await new Promise(setImmediate);
+    assert.equal(urls.length, 5);
+    assert.equal(new Set(urls).size, 5);
+    assert.equal(body.children.length, 0);
+    assert.equal(guard.hasPendingReload(), false);
+    assert.equal(await pending, module);
+    assert.equal(windowImpl.reloadCount, 0);
+  });
+}
+
+test("mo-k52epx: a healthy version endpoint cannot dismiss a still-failing import or a real update", async () => {
+  const { documentImpl, windowImpl, body } = makeFakeDom();
+  let version = "v1";
+  const guard = createReloadGuard({
+    windowImpl, documentImpl, initialVersion: version,
+    fetchImpl: async () => ({ ok: true, json: async () => ({ version }) }),
+  });
+  const error = new TypeError("HTTP 503");
+  let attempts = 0;
+  const pending = retryTransientImport(() => {
+    attempts++;
+    throw error;
+  }, { isChunkError: () => true, delaysMs: [], retryOnRecovery: true }).catch(cause => {
+    guard.requestReload(undefined, { reason: "vite:preloadError" });
+    return guard.createDeferredErrorPromise(cause);
+  });
+  await new Promise(setImmediate);
+  const banner = body.children[0];
+  await guard.checkForNewVersion({ force: true });
+  assert.equal(attempts, 2);
+  assert.equal(body.children[0], banner);
+  version = "v2";
+  await guard.checkForNewVersion({ force: true });
+  assert.equal(attempts, 2);
+  assert.equal(guard.hasPendingReload(), true);
+  guard.dismissPendingReload();
+  await assert.rejects(pending, e => e === error);
+  assert.equal(guard.consumeRollbackClearedError(error), false);
+  guard.uninstall();
+});
+
 test("mo-nfr1m4 R2-2: https web with active voice or draft still blocks beforeunload after Ctrl+R / Ctrl+W", () => {
   const composer = makeFakeElement({ tagName: "TEXTAREA", value: "" });
   const { documentImpl, windowImpl } = makeFakeDom({ editors: [composer] });

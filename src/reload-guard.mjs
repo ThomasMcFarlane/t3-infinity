@@ -60,11 +60,15 @@ const MAX_FAILED_CHUNK_KEYS = 20;
 
 // Vite catches failed imports before TanStack sees them. An exhausted import
 // must not start a second retry cycle when the preload prompt is dismissed.
-const exhaustedImports = new WeakSet();
+// Only the inner import can bypass the browser's cached rejection. Keep its
+// loader with the error Vite dispatches, never the outer router factory.
+const exhaustedImports = new WeakMap();
 let retrySequence = 0;
+const nextRetrySuffix = () => `?t3-retry=${++retrySequence}`;
 
 export async function retryTransientImport(importer, {
   isChunkError,
+  retryOnRecovery = false,
   delaysMs = [250, 500, 1000],
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 } = {}) {
@@ -72,11 +76,11 @@ export async function retryTransientImport(importer, {
     try {
       // Browsers cache rejected module loads by URL for the page lifetime.
       // The first request must still share the original modulepreload URL.
-      return await importer(attempt === 0 ? "" : `?t3-retry=${++retrySequence}`);
+      return await importer(attempt === 0 ? "" : nextRetrySuffix());
     } catch (error) {
       if (!isChunkError(error) || exhaustedImports.has(error)) throw error;
       if (attempt >= delaysMs.length) {
-        if (error instanceof Error) exhaustedImports.add(error);
+        if (error instanceof Error) exhaustedImports.set(error, retryOnRecovery ? importer : null);
         throw error;
       }
       await sleep(delaysMs[attempt]);
@@ -1382,10 +1386,21 @@ export function createReloadGuard({
       rejected.catch(() => {});
       return rejected;
     }
-    const deferred = new Promise((_resolve, reject) => {
+    const deferred = new Promise((resolve, reject) => {
+      const importer = exhaustedImports.get(error);
+      let inFlight;
       const entry = {
         error,
         reason,
+        retry: importer && (() => {
+          // Overlapping online/visibility checks share one fresh module load.
+          inFlight ??= Promise.resolve().then(() => importer(nextRetrySuffix())).then(module => {
+            if (!pendingDeferredErrors.delete(entry)) return;
+            unsubscribe();
+            resolve(module);
+          }).finally(() => { inFlight = null; });
+          return inFlight;
+        }),
         settle(detail = null) {
           if (!pendingDeferredErrors.delete(entry)) return;
           unsubscribe();
@@ -1555,12 +1570,30 @@ export function createReloadGuard({
       if (baselineVersion === null) {
         baselineVersion = version;
         dismissedPendingDesktopVersion = false;
-        return { changed: false, version };
+        if (pendingReload?.reason !== "vite:preloadError") return { changed: false, version };
       }
       if (version === baselineVersion) {
         dismissedPendingDesktopVersion = false;
         let cleared = false;
-        if (pendingReload && (pendingReload.version !== null || pendingReload.reason === "desktop-reload-blocked")) {
+        const vitePrompt =
+          pendingReload?.reason === "vite:preloadError" &&
+          pendingReload.version === null &&
+          !pendingReload.dismissed;
+        if (pendingReload && (pendingReload.version !== null || pendingReload.reason === "desktop-reload-blocked" || vitePrompt)) {
+          // A healthy version endpoint does not prove the chunk is available.
+          // Retry once per recovery signal and keep the same banner on failure.
+          const retries = [...pendingDeferredErrors].filter(entry => entry.retry);
+          if (vitePrompt && retries.length === 0) {
+            return { changed: false, version };
+          }
+          if (retries.length) {
+            const prompt = pendingReload;
+            const results = await Promise.allSettled(retries.map(entry => entry.retry()));
+            if (versionCheckInFlight !== request || pendingReload !== prompt || prompt.dismissed ||
+                results.some(result => result.status === "rejected")) {
+              return { changed: false, version };
+            }
+          }
           const clearedReason = pendingReload.reason ?? null;
           const clearedVersion = pendingReload.version ?? null;
           clearIdleTimer();

@@ -187,8 +187,11 @@ def patch_router_lazy_reload(code: str) -> str:
     lazy_import = re.compile(
         rf"((?:{'|'.join(starts)})\(\)=>{IDENT}\(\(\)=>)import\((`\./[\w.$-]+\.js`)\)"
     )
+    # Pass the real module back to Vite's deferred promise after recovery.
+    # Retrying the enclosing factory would dispatch another preload error.
     return lazy_import.sub(
-        lambda m: f"{m[1]}trialRetryTransientImport(trialSuffix=>import({m[2]}+trialSuffix),{retry_options})",
+        lambda m: f"{m[1]}trialRetryTransientImport(trialSuffix=>import({m[2]}+trialSuffix),"
+                  f"{{isChunkError:{is_chunk_err_fn},retryOnRecovery:!0}})",
         code,
     )
 
