@@ -1792,7 +1792,11 @@ function waitForTargetComposer(targetChatKey, {
       }, Math.max(10, pollIntervalMs));
     };
 
-    const check = () => {
+    const check = (records) => {
+      // A transcript token cannot create or reveal a composer. Keep the
+      // existing timeout and polling fallback for non-DOM readiness changes.
+      if (settled || (records?.length && records.every(record => record.type === "childList"
+        && !Array.from(record.addedNodes).some(node => node.nodeType === 1)))) return;
       const located = findComposerForChatKey(targetChatKey, documentImpl);
       if (located) finish(located);
     };
@@ -1802,7 +1806,13 @@ function waitForTargetComposer(targetChatKey, {
     if (root && typeof ObserverCtor === "function") {
       try {
         observer = new ObserverCtor(check);
-        observer.observe(root, { childList: true, subtree: true, attributes: true });
+        observer.observe(root, {
+          childList: true, subtree: true, attributes: true,
+          attributeFilter: [
+            "data-t3-split-chat", "data-split-hidden", "hidden", "inert", "aria-hidden",
+            "contenteditable", "role", "aria-disabled", "disabled", "readonly", "class", "style",
+          ],
+        });
       } catch {
         observer = null;
       }
