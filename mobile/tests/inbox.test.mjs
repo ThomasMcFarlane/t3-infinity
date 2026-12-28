@@ -68,6 +68,43 @@ test("Chats and other projects share one live inbox even while the scoped feed i
   assert.equal(f.connections(), 0);
 });
 
+test("Chats and thread feeds keep polling through a 62 second question read", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 0 });
+  const slow = Promise.withResolvers();
+  let reads = 0;
+  const f = fixture(() => ++reads === 1 ? slow.promise : questions);
+  const chats = [];
+  const thread = [];
+  f.store.watchFeed(async () => { chats.push(Date.now()); });
+  f.store.watchFeed(async () => { thread.push(Date.now()); });
+  const stop = f.store.start();
+  const poll = setInterval(f.poll, 15000);
+  try {
+    await flushed();
+    for (let i = 0; i < 4; i++) {
+      t.mock.timers.tick(1000);
+      f.live();
+      await flushed();
+      t.mock.timers.tick(14000);
+      await flushed();
+    }
+    t.mock.timers.tick(2000);
+    const expected = [0, 1000, 15000, 16000, 30000, 31000, 45000, 46000, 60000];
+    assert.deepEqual(chats, expected);
+    assert.deepEqual(thread, expected);
+    assert.equal(reads, 1);
+    slow.resolve([]);
+    await flushed();
+    assert.equal(reads, 2, "coalesce queued question reads into a single follow-up");
+    assert.deepEqual(f.store.getSnapshot(), { questions });
+    assert.deepEqual(chats, expected, "question completion must not dispatch a task refresh");
+    assert.deepEqual(thread, expected);
+  } finally {
+    clearInterval(poll);
+    stop();
+  }
+});
+
 test("a paused or truncated sync preserves the global count and retry uses a fresh read", async () => {
   let result = questions;
   const f = fixture(() => result);
@@ -340,7 +377,7 @@ test("stream events during a read and between retries respect the deadline until
         await flushed();
       }
       assert.deepEqual(calls, [0, 250, 750]);
-      assert.deepEqual(feedCalls, calls);
+      assert.equal(feedCalls.at(-1), 1000, "tasks refresh during question backoff");
       for (let i = 0; i < 180; i++) {
         t.mock.timers.tick(50);
         events.onOpen();
@@ -350,7 +387,7 @@ test("stream events during a read and between retries respect the deadline until
       assert.ok(store.getSnapshot().paused);
       const attempts = [0, 250, 750, 1750, 3250, 5250, 7750];
       assert.deepEqual(calls, attempts);
-      assert.deepEqual(feedCalls, attempts);
+      assert.equal(feedCalls.at(-1), 10000, "tasks refresh after question retries pause");
       failing = false;
       store.retry();
       await flushed();

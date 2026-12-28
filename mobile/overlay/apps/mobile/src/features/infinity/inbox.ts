@@ -44,8 +44,13 @@ export function createInbox(
     let waitingForPoll = false;
     let retryRequested = false;
 
-    async function read() {
-      if (signal.aborted) return;
+    async function readQuestions() {
+      if (signal.aborted || waitingForPoll || timer !== undefined) return;
+      if (pending) {
+        queued = true;
+        return;
+      }
+      queued = false;
       pending = true;
       try {
         const items = await client.listQuestions({ status: "open" }, signal);
@@ -76,37 +81,31 @@ export function createInbox(
         if (signal.aborted || retryRequested) return;
         // A scheduled retry covers events received during the failed read
         // and the backoff. Only a user retry can bring that deadline forward.
+        queued = false;
         const wait = delay(error, attempt++);
         if (wait === null) {
           // The live client's periodic poll is the recovery deadline. Neither
           // events nor reconnects can restart the exhausted retry sequence.
           waitingForPoll = true;
-          queued = false;
           publish({ questions: snapshot.questions, paused: reason(error) });
         } else {
           timer = setTimeout(() => {
             timer = undefined;
-            if (queued) update();
-            else void read();
+            void readQuestions();
           }, wait);
         }
       } finally {
         pending = false;
         retryRequested = false;
-        if (queued && timer === undefined) update();
+        if (queued) void readQuestions();
       }
     }
 
     function update(source?: "poll") {
       if (signal.aborted) return;
       if (source === "poll") waitingForPoll = false;
-      if (waitingForPoll) return;
-      if (pending || timer !== undefined) {
-        queued = true;
-        return;
-      }
-      queued = false;
-      void read();
+      // Each scope coalesces its own reads, independently of question retries.
+      void readQuestions();
       for (const feed of feeds) feed(signal);
     }
     refresh = (retry) => {
