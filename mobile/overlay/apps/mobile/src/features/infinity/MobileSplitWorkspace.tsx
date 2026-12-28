@@ -281,7 +281,7 @@ export function MobileSplitWorkspace({
   // Keep the same keyed preview routes mounted across folds, including inactive drafts.
   // A vertical stack needs room for each pane header, composer and a transcript line.
   // If the viewport cannot provide that, show the active pane while retaining the tree state.
-  const layoutTreeState = !expanded || size.width <= 0 || size.height <= 0 || canFitTree(tree, size) ? tree : state.current;
+  const layoutTreeState = !expanded || size.width <= 0 || size.height <= 0 || canFitTree(tree, { left: 0, top: 0, ...size }) ? tree : state.current;
   const { panes, dividers } = layoutTree(layoutTreeState, { left: 0, top: 0, ...size });
   const titles = new Map(choices.map((t) => [keyOf(t), t.title]));
   const multi = panes.length > 1;
