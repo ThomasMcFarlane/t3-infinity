@@ -73,6 +73,7 @@ export const RUNNING_TASK_STATUSES = new Set(["in_progress", "running", "working
 export const INACTIVE_TASK_STATUSES = new Set(["done", "dropped", "superseded", "deferred", "parked"]);
 export const INBOX_PROJECT_CONCURRENCY = 4;
 export const ORCHESTRATOR_STATUS_BATCH_LIMIT = 200;
+const ORCHESTRATOR_STATUS_BATCH_FALLBACK_MS = 250;
 export const ISSUE_LIST_LIMIT = 200;
 
 const BATCH_ORCHESTRATOR_STATUS_THRESHOLD_KEYS = Object.freeze([
@@ -3473,6 +3474,11 @@ export function createMomentoApiClient({
 
   async function authedJson(path, options = {}) {
     const response = await authedFetch(path, options);
+    if ((response.status === 401 || response.status === 403
+      || (options.method === "POST" && response.status >= 500))
+      && typeof options.onEarlyError === "function") {
+      try { options.onEarlyError(Object.assign(new Error(`HTTP ${response.status}`), { status: response.status })); } catch { /* ignore listener errors */ }
+    }
     if (response.status === 401 || response.status === 403) resetTaskAuth();
     return readJsonResponse(response);
   }
@@ -3878,7 +3884,9 @@ function validateMarkdownReviewPayloadSize(answersMap) {
   async function listProjects(signal, onEarlyError = null) {
     const response = await authedFetch("/api/v1/projects", { method: "GET", signal, onEarlyError });
     const data = await readJsonResponse(response);
-    const projects = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+    const projects = Array.isArray(data)
+      ? data
+      : (Array.isArray(data?.items) ? data.items : null);
     const invalid = () => Object.assign(new Error("Invalid Momento projects response."), {
       code: "invalid_projects_response",
     });
@@ -4025,11 +4033,12 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     }, signal);
   }
 
-  async function readStatusChunk(projects, thresholds, signal, generation) {
+  async function readStatusChunk(projects, thresholds, signal, generation, onEarlyError = null) {
     const data = await authedJson("/api/v1/orchestrator-status/batch", {
       method: "POST",
       body: { projects, ...thresholds },
       signal,
+      onEarlyError,
     });
     const items = data?.items;
     if (!items || typeof items !== "object" || Array.isArray(items)) {
@@ -4212,7 +4221,12 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       for (let i = 0; i < validProjects.length; i += ORCHESTRATOR_STATUS_BATCH_LIMIT) {
         const projChunk = validProjects.slice(i, i + ORCHESTRATOR_STATUS_BATCH_LIMIT);
         try {
-          const statuses = await readStatusChunk(projChunk.map((proj) => proj.key), {}, signal, generation);
+          const statuses = await Promise.race([
+            readStatusChunk(projChunk.map((proj) => proj.key), {}, signal, generation, onEarlyError),
+            new Promise((_, reject) => setTimeout(() => reject(Object.assign(
+              new Error("Batch orchestrator-status request timed out."), { status: 503 },
+            )), ORCHESTRATOR_STATUS_BATCH_FALLBACK_MS)),
+          ]);
           if (generation !== authGeneration) return;
           assertCurrentProjectList();
           for (const proj of projChunk) {
@@ -4234,13 +4248,19 @@ function validateMarkdownReviewPayloadSize(answersMap) {
           }
         } catch (err) {
           if (signal.aborted || generation !== authGeneration) throw err;
-          if (err?.status === 404 || err?.status === 405) {
+          if (err?.status !== 404 && err?.status !== 405
+            && err?.message !== "Invalid batch orchestrator-status response."
+            && typeof onEarlyError === "function" && err?.name !== "AbortError") {
+            onEarlyError(err);
+          }
+          if (err?.status === 404 || err?.status === 405
+            || err?.message === "Invalid batch orchestrator-status response."
+            || err?.message === "Batch orchestrator-status request timed out.") {
             batchOrchestratorStatusSupported = false;
             fallbackToPerProject = true;
             break;
           }
           errors.push(err);
-          if (typeof onEarlyError === "function" && err?.name !== "AbortError") onEarlyError(err);
           if (isMomentoAuthError(err)) throw err;
           unavailable += projChunk.length;
           assertCurrentProjectList();
