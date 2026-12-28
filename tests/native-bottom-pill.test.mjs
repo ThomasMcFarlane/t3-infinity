@@ -75,6 +75,7 @@ import {
   resolveDurationControlSpec,
   resolvePromptOptionLayout,
   safePreviewHtml,
+  safeQuestionLinkHref,
   safeQuestionImageUrl,
   sanitizeApprovalLinkUrl,
   scanHiddenChars,
@@ -209,6 +210,53 @@ function openQuestionRow(tree, renderFn, id) {
   row.props.onClick({ preventDefault() {}, stopPropagation() {} });
   return renderFn();
 }
+
+test("mo-mwg5oe: bare web links retain their text and leave punctuation outside the anchor", () => {
+  const url = "https://artifacts.example.test/project/reports/deep-dive/";
+  const example = renderQuestionMarkdown(jsx, "Report: " + url);
+  const link = findOne(example, (node) => node.type === "a");
+  assert.equal(link.props.href, url);
+  assert.equal(link.props.target, "_blank");
+  assert.equal(link.props.rel, "noopener noreferrer");
+  assert.equal(collectText(link), url);
+
+  for (const suffix of [".", ",", ";", ":", ")", "]", "!", "?", ".,)]!"]) {
+    const path = "http://example.test/wiki/a_(b_(c))";
+    const text = "See (" + path + suffix;
+    const rendered = renderQuestionMarkdown(jsx, text, { inline: true });
+    const anchor = findOne(rendered, (node) => node.type === "a");
+    assert.equal(anchor.props.href, path);
+    assert.equal(collectText(anchor), path);
+    assert.equal(collectText(rendered), text);
+  }
+});
+
+test("mo-mwg5oe: skip code and never create nested links in Markdown labels", () => {
+  const source = [
+    "`https://code.test/` and ``t3-thread://v2/hq0/code``",
+    "```md", "https://fenced.test/", "```",
+    "~~~", "http://example.test/", "~~~",
+    "[**https://label.test/**](https://explicit.test/a_(b)) and https://live.test/?a=1&b=2.",
+  ].join("\n");
+  const tree = renderQuestionMarkdown(jsx, source);
+  const links = findNodes(tree, (node) => node.type === "a");
+  assert.deepEqual(links.map((node) => node.props.href), [
+    "https://explicit.test/a_(b)", "https://live.test/?a=1&b=2",
+  ]);
+  assert.equal(collectText(links[0]), "https://label.test/");
+});
+
+test("mo-mwg5oe: reject unsafe schemes, credentials, and malformed thread links", () => {
+  for (const url of [
+    "javascript:alert(1)", "JaVaScRiPt://example.test", "data:text/html;base64,SGk=",
+    "vbscript:msgbox(1)", "https://user:pass@example.test", "t3-thread://v2/hq0",
+    "t3-thread://v2/hq0/%00", "t3-thread://v2/hq0/bad/path",
+  ]) {
+    assert.equal(safeQuestionLinkHref(url), null);
+    const tree = renderQuestionMarkdown(jsx, `${url} [unsafe](${url})`);
+    assert.equal(findOne(tree, (node) => node.type === "a"), null);
+  }
+});
 
 test("mo-lsmwj9: validateMomentoOrigin and isMomentoBottomPillWidget enforce strict origin and widget routing", () => {
   assert.equal(validateMomentoOrigin("https://momento.dynacom.dev/embed/pinned-feed"), "https://momento.dynacom.dev");
@@ -7495,7 +7543,12 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
     status: "open",
     project: "ThomasMcFarlane/t3-infinity",
     thread_key: "hq0:t-lf",
-    prompts: [{ id: `p-${id}`, prompt: `Prompt for ${id}?`, options: [{ id: "yes", label: "Yes" }], allow_free_text: true }],
+    context: "[Thread](t3-thread://v2/hq0/t-1)",
+    prompts: [{
+      id: `p-${id}`, prompt: "Report: https://example.test/report",
+      options: [{ id: "yes", label: "Yes", description: "See http://example.test/ or t3-thread://v2/hq0/t-2." }],
+      allow_free_text: true,
+    }],
   });
 
   const makeMomentoApproval = (id, title) => ({
@@ -7538,6 +7591,7 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
         `owner-${label}`,
       );
     }
+    const opened = [];
     const render = () => {
       host.reset();
       const out = NativeBottomPill({
@@ -7546,6 +7600,7 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
         momentoOrigin: "https://momento.example.test",
         apiClient: fakeClient,
         hostApprovalsStore,
+        openThread: (target) => opened.push(target),
         widgetId: `native-pill-list-first-${label}`,
         context: { chatKey: "hq0:t-lf", threadId: "t-lf", environmentId: "hq0", projectKey: "ThomasMcFarlane/t3-infinity", scope: "thread" },
         initialExpanded: false,
@@ -7595,6 +7650,10 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
     const qRows = findNodes(tree, (n) => Boolean(n.props?.["data-t3-pill-question-row"]));
     assert.equal(qRows.length, expectedQuestionCount, `${label}: input list renders ${expectedQuestionCount} row(s)`);
 
+    // mo-mwg5oe: links must only appear after the user selects a question.
+    const reportLink = (n) => n.type === "a" && n.props.href === "https://example.test/report";
+    assert.equal(findOne(tree, reportLink), null);
+
     // Click first question row -> opens detail with < All (N) Back-to-list button (even when N === 1)
     qRows[0].props.onClick({ preventDefault() {}, stopPropagation() {} });
     tree = render();
@@ -7602,6 +7661,22 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
     const qBackBtn = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
     assert.ok(qBackBtn, `${label}: question detail shows Back-to-list button`);
     assert.match(collectText(qBackBtn), new RegExp(`All \\(${expectedQuestionCount}\\)`));
+
+    assert.ok(findOne(tree, reportLink));
+    const option = findOne(tree, (n) => n.props?.["data-t3-pill-option-id"] === "yes");
+    let stopped = false;
+    findOne(option, (n) => n.props?.href === "http://example.test/").props.onClick({
+      stopPropagation() { stopped = true; },
+    });
+    assert.ok(stopped, "external link does not select the option");
+    for (const id of ["t-1", "t-2"]) {
+      const anchor = findOne(tree, (n) => n.props?.href === `t3-thread://v2/hq0/${id}`);
+      assert.equal(anchor.props.target, undefined);
+      let prevented = false;
+      anchor.props.onClick({ preventDefault() { prevented = true; }, stopPropagation() {} });
+      assert.ok(prevented);
+      assert.deepEqual(opened.pop(), { environmentId: "hq0", threadId: id });
+    }
 
     // Clicking Back-to-list returns to question list view
     qBackBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
