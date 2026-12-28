@@ -100,7 +100,8 @@ import {
 import { createHostApprovalsStore, serialiseHostApproval } from "../src/host-approvals.mjs";
 import { createVoiceDockStore } from "../src/voice-dock.mjs";
 import { executeOpenThreadRequest } from "../src/t3-composer-bridge.mjs";
-import { createWidgetAttentionStore } from "../src/widget-attention.mjs";
+import { renderSidebarAttentionIcons } from "../src/sidebar-sections.js";
+import { createWidgetAttentionStore, WIDGET_PROTOCOL } from "../src/widget-attention.mjs";
 import {
   cancelTranscriptJump,
   getPendingTranscriptJump,
@@ -20900,3 +20901,166 @@ test("mo-okc1oe: an opaque status failure cannot arm a global deadline while the
   await advance(0);
   await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
 });
+
+test("grouped attention retains individual IDs even without expiry or distinct sources", () => {
+  const base = { thread_key: "one:a", status: "open" };
+  const [entry] = buildQuestionAttentionItems([
+    { ...base, id: "first", title: "First" },
+    { ...base, id: "second", title: "Second" },
+  ]);
+  assert.deepEqual(entry.members.map(m => m.itemId), ["first", "second"]);
+});
+
+for (const via of ["submit", "question.answered"]) {
+  for (const [first, last] of [["A", "C"], ["C", "A"]]) {
+    for (const [primary, approval] of [
+      ["A", null], ["C", null], // two questions
+      ["A", "A"], ["C", "C"], // approval is primary
+      ["A", "C"], ["C", "A"], // question is primary
+    ]) {
+      const group = approval ? `approval ${approval} and question` : "questions";
+      test(`legacy ${group}, primary ${primary}: ${via} of ${first} leaves ${last}`, async t => {
+        const chatKey = "env-alpha:work";
+        // The previous client saved only the primary request and a sorted ID map.
+        const label = `${primary === approval ? "Approval" : "Question"} ${primary}`;
+        let saved = JSON.stringify({ v: 1, items: [{
+          sourceId: "feed", chatKey, state: approval ? "both" : "needs_input", count: 2, label,
+          itemId: primary, questionId: primary, itemSourceThreadKeys: { A: null, C: null },
+          ...(primary === approval ? { itemKind: "approval", approvalId: primary } : { itemKind: "question" }),
+        }] });
+        const storage = {
+          getItem: () => saved,
+          setItem: (_, value) => { saved = value; },
+          removeItem: () => { saved = null; },
+        };
+        const attentionStore = createWidgetAttentionStore({ storage });
+        const [grouped] = attentionStore.getSnapshot();
+        assert.equal(grouped.count, 2);
+        assert.deepEqual(grouped.members.map(m => [m.itemId, m.count, m.label]), [
+          ["A", 1, primary === "A" ? label : undefined],
+          ["C", 1, primary === "C" ? label : undefined],
+        ]);
+        const id = first;
+        const host = makeStatefulReact();
+        t.after(() => host.cleanup());
+        const question = {
+          id, title: `Question ${id}`, thread_key: chatKey, status: "open",
+          ...(id === approval ? { kind: "approval", approval: { action: "permission" } } : {}),
+          prompts: [{ id: "p", prompt: "Choose", options: [{ id: "ok", label: "OK" }] }],
+        };
+        let receive, submitted;
+        const apiClient = {
+          listQuestions: () => new Promise(() => {}),
+          listIssues: async () => [],
+          startLiveUpdates({ onEvent }) { receive = onEvent; return () => {}; },
+          async answerQuestion(questionId) { submitted = questionId; return { ok: true }; },
+        };
+        const render = () => {
+          host.reset();
+          const tree = NativeBottomPill({
+            React: host.React, jsx, apiClient, attentionStore, momentoOrigin: "https://example.test",
+            context: { environmentId: "env-alpha", threadId: "work", chatKey, scope: "thread" },
+            initialQuestions: [question], initialExpanded: true, initialTab: id === approval ? "approval" : "input",
+          });
+          host.flush();
+          return tree;
+        };
+        const tree = render();
+        if (via === "submit") {
+          const event = { preventDefault() {}, stopPropagation() {} };
+          if (id === approval) {
+            const detail = openApprovalRow(tree, render, `momento:${id}`);
+            findOne(detail, n => n.props?.["data-t3-momento-decision"] === "approved").props.onClick(event);
+          } else {
+            const detail = openQuestionRow(tree, render, id);
+            findOne(detail, n => n.props?.["data-t3-pill-option-id"] === "ok").props.onClick(event);
+            findOne(render(), n => n.props?.["data-t3-pill-question-id"] === id).props.onSubmit(event);
+          }
+          await new Promise(setImmediate);
+          assert.equal(submitted, id);
+        } else {
+          receive({ type: via, question_id: id, thread_key: chatKey }, "2", via);
+        }
+        const remaining = attentionStore.getSnapshot();
+        assert.deepEqual(createWidgetAttentionStore({ storage }).getSnapshot(), remaining);
+        const [entry] = remaining;
+        assert.equal(remaining.length, 1);
+        const isApproval = last === approval;
+        assert.deepEqual([entry.itemId, entry.questionId, entry.count, entry.itemSourceThreadKeys],
+          [last, last, 1, { [last]: null }]);
+        assert.equal(entry.label, last === primary ? label : null);
+        assert.equal(entry.itemKind, isApproval ? "approval" : "question");
+        assert.equal(entry.approvalId, isApproval ? last : null);
+        assert.equal(entry.state, isApproval ? "needs_approval" : "needs_input");
+        const icons = renderSidebarAttentionIcons(jsx, {
+          hasApproval: entry.state === "needs_approval", hasInput: entry.state === "needs_input",
+        });
+        assert.equal(icons.props["data-t3-attention-kind"], isApproval ? "approval" : "input");
+        assert.match(icons.props.children[0].props.className, isApproval ? /text-warning-foreground/ : /text-indigo-600/);
+        attentionStore.applyMessage("feed", {
+          protocol: WIDGET_PROTOCOL, type: "t3:widget_attention", mode: "patch",
+          items: [{ chatKey, itemId: last, state: "none" }],
+        });
+        assert.deepEqual(attentionStore.getSnapshot(), []);
+        assert.equal(saved, null);
+      });
+    }
+  }
+
+  for (const replacement of ["sibling approval", "new question"]) {
+    test(`late ${via} preserves a ${replacement} missing from the pill's local list`, async t => {
+      const host = makeStatefulReact();
+      t.after(() => host.cleanup());
+      const chatKey = "env-alpha:work";
+      const attentionStore = createWidgetAttentionStore({ storage: null });
+      const replace = items => attentionStore.applyMessage("feed", {
+        protocol: WIDGET_PROTOCOL, type: "t3:widget_attention", mode: "replace", items,
+      });
+      const a = { chatKey, state: "needs_input", questionId: "a" };
+      const b = { chatKey, state: "needs_approval", approvalId: "b" };
+      const c = { ...a, questionId: "c" };
+      const question = {
+        id: "a", title: "Question", thread_key: chatKey, status: "open",
+        prompts: [{ id: "p", prompt: "Choose", options: [{ id: "ok", label: "OK" }], allow_free_text: true }],
+      };
+      const answer = Promise.withResolvers();
+      let receive;
+      const apiClient = {
+        listQuestions: () => new Promise(() => {}),
+        listIssues: async () => [],
+        startLiveUpdates({ onEvent }) { receive = onEvent; return () => {}; },
+        answerQuestion(id) { assert.equal(id, "a"); return answer.promise; },
+      };
+      const render = () => {
+        host.reset();
+        const tree = NativeBottomPill({
+          React: host.React, jsx, apiClient, attentionStore, momentoOrigin: "https://example.test",
+          context: { environmentId: "env-alpha", threadId: "work", chatKey, scope: "thread" },
+          initialQuestions: [question], initialExpanded: true, initialTab: "input",
+        });
+        host.flush();
+        return tree;
+      };
+      replace([a]);
+      const row = findOne(render(), n => n.props?.["data-t3-pill-question-row"] === "a");
+      assert.ok(row);
+      const event = { preventDefault() {}, stopPropagation() {} };
+      let submitted;
+      if (via === "submit") {
+        row.props.onClick(event);
+        findOne(render(), n => n.props?.["data-t3-pill-option-id"] === "ok").props.onClick(event);
+        submitted = findOne(render(), n => n.props?.["data-t3-pill-question-id"] === "a").props.onSubmit(event);
+      }
+      const sibling = replacement === "sibling approval";
+      replace(sibling ? [a, b] : [c]);
+      if (via === "submit") {
+        answer.resolve({ ok: true });
+        await submitted;
+      } else {
+        receive({ type: via, question_id: "a", thread_key: chatKey }, "2", via);
+      }
+      assert.deepEqual(attentionStore.getSnapshot().map(r => [r.itemId, r.state, r.count]),
+        [sibling ? ["b", "needs_approval", 1] : ["c", "needs_input", 1]]);
+    });
+  }
+}
