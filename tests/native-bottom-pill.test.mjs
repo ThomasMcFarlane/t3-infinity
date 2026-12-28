@@ -13922,6 +13922,105 @@ test("mo-waz2ge/mo-rr0n3q: persistent transient failure exhausts silent retries 
   host.cleanup();
 });
 
+test("mo-taxav0: an Inbox feed waiting on questions cannot restore a project removed by another pane", async (t) => {
+  const host = makeStatefulReact();
+  t.after(() => host.cleanup());
+  const questions = Promise.withResolvers();
+  let visible = true;
+  let live;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      if (url.endsWith("/projects")) return Response.json(visible ? [{ key: "private" }] : []);
+      return Response.json({ items: { private: {
+        project: "private", issues: [{ issue_id: "secret", title: "Private task", status: "in_progress" }],
+      } } });
+    },
+  });
+  client.startLiveUpdates = (callbacks) => { live = callbacks; return () => {}; };
+  client.listQuestions = async () => [];
+  const render = () => {
+    host.reset();
+    return NativeBottomPill({ React: host.React, jsx, apiClient: client, context: { scope: "inbox" } });
+  };
+  const active = () => findOne(render(), (n) => n.props?.["data-t3-pill-tab"] === "own");
+  render();
+  host.flush();
+  await new Promise(setImmediate);
+  assert.ok(active());
+  client.listQuestions = () => questions.promise;
+  live.onRefresh();
+  await new Promise(setImmediate);
+  visible = false;
+  await client.listProjects();
+  assert.equal(active(), null);
+  questions.resolve([]);
+  await new Promise(setImmediate);
+  assert.equal(active(), null);
+});
+
+for (const status of [401, 403]) {
+  test(`mo-taxav0: terminal ${status} removes Inbox rows, detail links and counts before questions settle`, async (t) => {
+    const host = makeStatefulReact();
+    t.after(() => host.cleanup());
+    const questions = Promise.withResolvers();
+    const task = {
+      id: "mo-private", title: "Private task", status: "in_progress", project: "private",
+      leaseThreadLink: "t3-thread://v2/hq0/private-thread",
+    };
+    const feed = {
+      activeTasks: [task], waitingTasks: [{ ...task, id: "mo-wait", status: "blocked" }],
+      scopedItems: [task],
+    };
+    let live;
+    let denied = false;
+    const client = {
+      async listQuestions() { return denied ? questions.promise : []; },
+      async loadPinnedFeedData({ onEarlyError }) {
+        if (!denied) return feed;
+        const error = Object.assign(new Error("Access lost"), { status });
+        if (status === 403) onEarlyError(error);
+        throw error;
+      },
+      startLiveUpdates(callbacks) { live = callbacks; return () => {}; },
+    };
+    const render = () => {
+      host.reset();
+      return NativeBottomPill({
+        React: host.React, jsx, apiClient: client, context: { scope: "inbox" },
+        momentoOrigin: "https://momento.example",
+      });
+    };
+    render();
+    host.flush();
+    await new Promise(setImmediate);
+    const tab = (tree, name) => findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === name);
+    const click = (node) => node.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.ok(tab(render(), "waiting"));
+    click(tab(render(), "own"));
+    const list = render();
+    assert.equal(findOne(list, (n) => n.props?.["data-t3-pill-task-detail"]), null);
+    click(findOne(list, (n) => n.props?.["data-t3-pill-task-row"] === task.id));
+    const detail = render();
+    assert.ok(findOne(detail, (n) => n.props?.["data-t3-pill-task-detail"] === task.id));
+    assert.match(collectText(detail), /Private task/);
+    denied = true;
+    live.onRefresh();
+    await new Promise(setImmediate);
+    const assertPurged = (tree) => {
+      assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-load-error"]));
+      assert.equal(tab(tree, "own"), null);
+      assert.equal(tab(tree, "waiting"), null);
+      assert.doesNotMatch(JSON.stringify(tree), /Private task|private-thread|mo-private|mo-wait/);
+    };
+    assertPurged(render());
+    questions.resolve([]);
+    await new Promise(setImmediate);
+    assertPurged(render());
+  });
+}
+
 test("mo-waz2ge/mo-rr0n3q: auth errors (401/403) surface immediately without silent retry", async () => {
   for (const status of [401, 403]) {
     const host = makeStatefulReact();

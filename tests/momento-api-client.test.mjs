@@ -856,6 +856,93 @@ test("mo-taxav0: batch 401/403 auth error clears lastTasks and inboxSnapshot and
   }
 });
 
+function batchFixture(keys, label = "task") {
+  return Response.json({ items: Object.fromEntries(keys.map((key) => [key, {
+    project: key,
+    issues: [{ issue_id: key, title: label, status: "in_progress" }],
+  }])) });
+}
+
+for (const source of ["project list", "first chunk"]) {
+  test(`mo-taxav0: ${source} omission survives a later 503 and questions-only refresh`, async () => {
+    const keys = Array.from({ length: ORCHESTRATOR_STATUS_BATCH_LIMIT + 1 }, (_, i) => `p${i}`);
+    const kept = keys.at(-1);
+    let phase = "prime";
+    const client = createMomentoApiClient({
+      origin: "https://momento.example",
+      now: () => 1000,
+      tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+      fetchImpl: async (url, init) => {
+        if (url.endsWith("/projects")) {
+          const visible = phase === "loss" && source === "project list" ? [kept] : keys;
+          return Response.json(visible.map((key) => ({ key })));
+        }
+        const { projects } = JSON.parse(init.body);
+        if (phase === "prime") return batchFixture(projects);
+        if (phase === "loss" && !projects.includes(kept)) return batchFixture([]);
+        if (phase === "partial" && projects.includes(kept)) return batchFixture([kept]);
+        return new Response(null, { status: 503 });
+      },
+    });
+    const read = (reuseInbox = false) => client.loadPinnedFeedData({ scope: "inbox", reuseInbox });
+    assert.equal((await read()).activeTasks.length, keys.length);
+    phase = "loss";
+    await assert.rejects(read(), { status: 503 });
+    await assert.rejects(read(true), { status: 503 });
+    phase = "partial";
+    assert.deepEqual((await read(true)).allItems.map((item) => item.id), [kept]);
+  });
+}
+
+for (const inbox of [false, true]) {
+  test(`mo-taxav0: ${inbox ? "Inbox" : "batch helper"} restarts after a second-chunk 401 narrows access`, async () => {
+    const keys = Array.from({ length: ORCHESTRATOR_STATUS_BATCH_LIMIT + 1 }, (_, i) => `p${i}`);
+    const kept = keys.at(-1);
+    const batches = [];
+    let exchanges = 0;
+    let lists = 0;
+    const client = createMomentoApiClient({
+      origin: "https://momento.example",
+      tokenExchangeImpl: async () => ({ token: ++exchanges === 1 ? "old" : "new", ttl_seconds: 3600 }),
+      fetchImpl: async (url, init) => {
+        if (url.endsWith("/projects")) {
+          lists++;
+          return Response.json(keys.map((key) => ({ key })));
+        }
+        const { projects } = JSON.parse(init.body);
+        const old = init.headers.Authorization === "Bearer old";
+        batches.push([old, projects[0]]);
+        if (old && projects.includes(kept)) return new Response(null, { status: 401 });
+        return batchFixture(old ? projects : projects.filter((key) => key === kept));
+      },
+    });
+    const ids = inbox
+      ? (await client.loadPinnedFeedData({ scope: "inbox" })).allItems.map((item) => item.id)
+      : Object.keys((await client.getOrchestratorStatusBatch(keys)).items);
+    assert.deepEqual(ids, [kept]);
+    assert.equal(exchanges, 2);
+    assert.equal(lists, inbox ? 2 : 0);
+    assert.ok(batches.some(([old, first]) => !old && first === keys[0]));
+  });
+}
+
+test("mo-taxav0: cold batch 503 propagates and the next read recovers without per-project polling", async () => {
+  let calls = 0;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      if (url.endsWith("/projects")) return Response.json([{ key: "one" }]);
+      assert.ok(url.endsWith("/orchestrator-status/batch"));
+      return ++calls === 1 ? new Response(null, { status: 503 }) : batchFixture(["one"]);
+    },
+  });
+  await assert.rejects(client.loadPinnedFeedData({ scope: "inbox" }), { status: 503 });
+  const feed = await client.loadPinnedFeedData({ scope: "inbox", reuseInbox: true });
+  assert.deepEqual(feed.activeTasks.map((item) => item.id), ["one"]);
+  assert.equal(calls, 2);
+});
+
 test("mo-taxav0: loadInbox falls back to per-project getOrchestratorStatus on 404/405 and remembers fallback", async () => {
   for (const fallbackStatus of [404, 405]) {
     let batchCalls = 0;
