@@ -534,29 +534,171 @@ test("mo-6kuonr: voice-dock debounces live transcript updates, flushes final imm
   globalThis.localStorage = storage;
   try {
     const store = createVoiceDockStore({ documentImpl: null });
-    const received = [];
-    store.setActiveVoiceTarget({
-      targetId: "t1",
-      chatKey: "hq0:vd-1",
-      surface: "native-pill",
-      onTranscript: (msg) => received.push(msg),
-    });
-    store.beginVoiceSession("hq0:vd-1");
 
-    // Multiple rapid interim updates should NOT write synchronously.
+    // Multiple rapid interim updates for a main-chat session should NOT write synchronously.
     store.updateVoiceActivity("hq0:vd-1", { transcript: "Live" });
     store.updateVoiceActivity("hq0:vd-1", { transcript: "Live partial" });
     store.updateVoiceActivity("hq0:vd-1", { transcript: "Live partial note" });
     assert.equal(setItemCalls, 0, "Interim updates must be debounced, not written synchronously");
 
-    // Final transcript writes immediately and cancels pending interim timer.
-    store.routeTranscript("Live partial note completed", { chatKey: "hq0:vd-1", final: true });
-    assert.equal(received.length, 1);
-    assert.equal(loadVoiceTranscript("hq0:vd-1", { storageImpl: storage })?.text, "Live partial note completed");
+    // Flushing persists the latest interim transcript immediately for main chat.
+    store.endVoiceSession("hq0:vd-1", { phase: "idle", reason: "error" });
+    assert.equal(loadVoiceTranscript("hq0:vd-1", { storageImpl: storage })?.text, "Live partial note");
 
+    // Completing/cancelling cancels any pending timer and clears recovery state.
     store.endVoiceSession("hq0:vd-1", { phase: "idle", reason: "completed" });
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(loadVoiceTranscript("hq0:vd-1", { storageImpl: storage }), null);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+test("mo-2dh7pq: voice note recorded in a Momento question answer never leaks into main chat composer on reload", async () => {
+  const prevStorage = globalThis.localStorage;
+  const storage = createMemoryStorage();
+  globalThis.localStorage = storage;
+  try {
+    const store = createVoiceDockStore({ documentImpl: null });
+    const questionReceived = [];
+    const chatKey = "hq0:main-chat-1";
+    const targetId = "native-question:q-123:p-456";
+
+    store.setActiveVoiceTarget({
+      targetId,
+      chatKey,
+      surface: "native-pill",
+      onTranscript: (msg) => questionReceived.push(msg),
+    });
+    store.beginVoiceSession(chatKey);
+
+    // Interim streaming updates during Momento question dictation.
+    store.updateVoiceActivity(chatKey, { transcript: "Private question answer" });
+    store.routeTranscript("Private question answer so far", { chatKey, final: false });
+
+    // Final transcript delivered to Momento question answer handler.
+    const routed = store.routeTranscript("Private question answer final", { chatKey, final: true });
+    assert.equal(routed, true);
+    const finals = questionReceived.filter((m) => m.final);
+    assert.equal(finals.length, 1);
+    assert.equal(finals[0]?.text, "Private question answer final");
+
+    // Must never persist under the main chat composer's recovery key.
+    assert.equal(loadVoiceTranscript(chatKey, { storageImpl: storage }), null);
+
+    // Even after the debounce window AND a simulated pagehide flush, nothing leaks.
+    await new Promise((r) => setTimeout(r, 450));
+    flushAllPendingVoiceTranscripts();
+    assert.equal(loadVoiceTranscript(chatKey, { storageImpl: storage }), null);
+
+    // Simulated reload of the main chat composer must remain empty.
+    const audioStore = createVoiceAudioStore({ indexedDbImpl: createFakeIndexedDB(), storageImpl: storage });
+    const snap = await loadThreadRecoverySnapshot(chatKey, { storageImpl: storage, audioStore });
+    assert.equal(snap, null);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+test("mo-2dh7pq: non-chat target guards reject writes, cancel pending timers, and self-heal legacy leaked records", async () => {
+  const storage = createMemoryStorage();
+  const chatKey = "hq0:main-chat-2";
+
+  // Schedule a pending main-chat transcript write.
+  schedulePersistVoiceTranscript(chatKey, "stale interim", {
+    storageImpl: storage,
+    debounceMs: 120,
+  });
+
+  // Attempting to persist/schedule a non-chat target must reject and cancel pending timer.
+  assert.equal(
+    persistVoiceTranscript(chatKey, "question text", {
+      storageImpl: storage,
+      surface: "native-pill",
+      targetId: "native-question:q1:p1",
+    }),
+    false,
+  );
+  assert.equal(
+    schedulePersistVoiceTranscript("momento-question:q1:p1", "question text", {
+      storageImpl: storage,
+      debounceMs: 20,
+    }),
+    false,
+  );
+  assert.equal(
+    persistVoiceTranscript(chatKey, "embed text", {
+      storageImpl: storage,
+      surface: "composer-embed",
+    }),
+    false,
+  );
+  assert.equal(
+    persistVoiceTranscript(chatKey, "native text", {
+      storageImpl: storage,
+      isNative: true,
+    }),
+    false,
+  );
+
+  await new Promise((r) => setTimeout(r, 180));
+  assert.equal(loadVoiceTranscript(chatKey, { storageImpl: storage }), null);
+
+  // Legacy leaked record with non-chat metadata is ignored and removed on load.
+  storage.setItem(
+    `${VOICE_TRANSCRIPT_KEY_PREFIX}${chatKey}`,
+    JSON.stringify({
+      ownerKey: chatKey,
+      text: "legacy leaked question voice note",
+      phase: "recording",
+      surface: "native-pill",
+      targetId: "native-question:q-old:p-old",
+      updatedAt: Date.now(),
+    }),
+  );
+  assert.equal(loadVoiceTranscript(chatKey, { storageImpl: storage }), null);
+  assert.equal(storage.data.has(`${VOICE_TRANSCRIPT_KEY_PREFIX}${chatKey}`), false);
+});
+
+test("mo-2dh7pq: submitting or completing voice notes cancels pending 400ms timer and clears recovery state", async () => {
+  const prevStorage = globalThis.localStorage;
+  const storage = createMemoryStorage();
+  globalThis.localStorage = storage;
+  try {
+    const store = createVoiceDockStore({ documentImpl: null });
+    const chatKey = "hq0:main-chat-3";
+
+    // Case 1: Momento question submitted / ended with error cancels pending timer and never writes.
+    store.setActiveVoiceTarget({
+      targetId: "native-question:q-sub:p-1",
+      chatKey,
+      surface: "native-pill",
+      onTranscript: () => {},
+    });
+    store.beginVoiceSession(chatKey);
+    schedulePersistVoiceTranscript(chatKey, "pending before question submit", {
+      storageImpl: storage,
+      debounceMs: 80,
+    });
+    store.clearNativeVoiceTarget("native-question:q-sub:p-1", { reason: "question-submitted" });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(loadVoiceTranscript(chatKey, { storageImpl: storage }), null);
+
+    // Case 2: Main-chat voice note completed without sessionTargetByChat entry still clears recovery.
+    persistVoiceTranscript(chatKey, "already sent main chat voice note", { storageImpl: storage });
+    schedulePersistVoiceTranscript(chatKey, "trailing interim after send", {
+      storageImpl: storage,
+      debounceMs: 80,
+    });
+    store.endVoiceSession(chatKey, { phase: "idle", reason: "completed" });
+    await new Promise((r) => setTimeout(r, 120));
+    flushAllPendingVoiceTranscripts();
+    assert.equal(loadVoiceTranscript(chatKey, { storageImpl: storage }), null);
+
+    // Case 3: Normal unsent main-chat composer voice draft still restores cleanly.
+    persistVoiceTranscript(chatKey, "unsent main chat voice draft", { storageImpl: storage });
+    const restored = loadVoiceTranscript(chatKey, { storageImpl: storage });
+    assert.equal(restored?.text, "unsent main chat voice draft");
   } finally {
     globalThis.localStorage = prevStorage;
   }
