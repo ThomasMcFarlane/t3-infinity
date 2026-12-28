@@ -3407,7 +3407,10 @@ export function createMomentoApiClient({
   }
 
   async function authedJson(path, options = {}) {
-    const response = await authedFetch(path, options);
+    return readJsonResponse(await authedFetch(path, options));
+  }
+
+  async function readJsonResponse(response) {
     const raw = await response.text();
     let parsed = null;
     if (raw) {
@@ -3802,8 +3805,20 @@ function validateMarkdownReviewPayloadSize(answersMap) {
   }
 
   async function listProjects(signal, onEarlyError = null) {
-    const data = await authedJson("/api/v1/projects", { method: "GET", signal, onEarlyError });
-    return Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+    const response = await authedFetch("/api/v1/projects", { method: "GET", signal, onEarlyError });
+    const data = await readJsonResponse(response);
+    const projects = Array.isArray(data) ? data : data?.items;
+    // An empty list confirms removal only after a complete, valid response.
+    const invalid = () => Object.assign(new Error("Invalid Momento projects response."), {
+      code: "invalid_projects_response",
+    });
+    if (response.status !== 200 || !Array.isArray(projects)) throw invalid();
+    return projects.map((project) => {
+      // Some project lists expose the canonical identifier as slug.
+      const key = project?.key ?? project?.slug;
+      if (typeof key !== "string" || !key.trim()) throw invalid();
+      return key === project.key ? project : { ...project, key };
+    });
   }
 
   async function getQuestion(id, signal) {
@@ -4096,13 +4111,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       && notFoundProjects.length === validProjects.length;
     if (allProjects404) {
       if (allowProjectRefresh) {
-        let refreshedProjects;
-        try {
-          refreshedProjects = await listProjects(signal, onEarlyError);
-        } catch (refreshErr) {
-          inboxSnapshot = null;
-          throw refreshErr;
-        }
+        const refreshedProjects = await listProjects(signal, onEarlyError);
         if (refreshedProjects.length === 0) {
           for (const key of notFoundProjects) lastTasks.delete(key);
           return {
@@ -4192,9 +4201,9 @@ function validateMarkdownReviewPayloadSize(answersMap) {
           if (!transport.aborted) inboxSnapshot = data.unavailable ? null : { at: now(), data };
           return data;
         } catch (err) {
-          if (!transport.aborted && isMomentoAuthError(err)) {
-            lastTasks.clear();
+          if (!transport.aborted) {
             inboxSnapshot = null;
+            if (isMomentoAuthError(err)) lastTasks.clear();
           }
           throw err;
         }

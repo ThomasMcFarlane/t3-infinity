@@ -941,6 +941,32 @@ test("mo-0zt8p0 R1 #1: stalled sibling or retry after 503 fires onEarlyError imm
   await assert.rejects(() => iTask);
 });
 
+test("mo-0zt8p0 R2: an invalid project list after all 404s never confirms removal or poisons reuseInbox", async () => {
+  for (const body of ["{", "", null, "null", '{"items":false}', '{"projects":[]}', '[{}]', '{"items":[{"key":" "}]}', '[{"key":"A"},null]']) {
+    let phase = "warm";
+    let lists = 0;
+    const client = createMomentoApiClient({
+      origin: "https://momento.dynacom.dev",
+      tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+      fetchImpl: async (url) => {
+        if (url.endsWith("/projects")) {
+          if (++lists === 3) return new Response(body, { status: body === null ? 204 : 200 });
+          return Response.json([{ key: "A" }]);
+        }
+        if (phase === "missing") return new Response(null, { status: 404 });
+        return Response.json({ issues: [{ issue_id: phase, title: phase, status: "in_progress" }] });
+      },
+    });
+    const read = (reuseInbox = false) => client.loadPinnedFeedData({ scope: "inbox", reuseInbox });
+    assert.equal((await read()).allItems[0].id, "warm");
+    phase = "missing";
+    await assert.rejects(read(), { code: "invalid_projects_response" }, String(body));
+    phase = "recovered";
+    assert.equal((await read(true)).allItems[0].id, "recovered");
+    assert.equal(lists, 4);
+  }
+});
+
 test("mo-0zt8p0 R1 #3: all-project 404 reconciles project list instead of caching healthy empty Inbox", async () => {
   // Sub-case 1: All advertised projects 404 and fresh project list still advertises the same project.
   let projectCalls = 0;
