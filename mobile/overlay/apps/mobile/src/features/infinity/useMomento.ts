@@ -69,7 +69,7 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
           r.status === "rejected" ? [r.reason] : [],
         );
         const error = pickHighestSeverityMomentoError(errors);
-        const failed = questions.status === "rejected" || isMomentoAuthError(error);
+        const failed = errors.length > 0 || isMomentoAuthError(error);
         const delay = failed
           ? syncDelay(error, isTransientMomentoSyncError(error), attempt++)
           : null;
@@ -78,13 +78,14 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
           const feed = tasks.status === "fulfilled" ? tasks.value : previous.feed;
           return {
             feed,
+            // Questions are a global Momento attention stream. The desktop pill
+            // keeps one shared stream and bubbles every open question to the
+            // inbox and every thread. Tasks remain scoped by the feed below.
+            // Drop only contradictory environment records here. Thread routing
+            // is still available from each question's structured link fields.
             questions:
               questions.status === "fulfilled"
-                ? filterQuestionsByScope(questions.value, {
-                    ...context,
-                    subtaskThreadKeys: feed?.treeThreadKeys,
-                    issueIds: feed?.activeTreeIssueIds,
-                  })
+                ? filterQuestionsByScope(questions.value, { scope: "inbox" })
                 : previous.questions,
             paused: failed && (delay === null || previous.paused),
           };

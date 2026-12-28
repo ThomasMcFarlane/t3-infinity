@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Pressable, View } from "react-native";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Alert, Linking, Pressable, View } from "react-native";
 import { AppText as Text, AppTextInput as Input } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
 import { File } from "expo-file-system";
@@ -55,6 +55,69 @@ export function expired(q: Question) {
   return Boolean(expiry && Date.parse(expiry) <= Date.now());
 }
 
+const QUESTION_LINK_RE = /\[([^\]]+)\]\(((?:https?|t3-thread):\/\/[^)\s]+)\)|((?:https?|t3-thread):\/\/[^\s<>"`]+)/gi;
+
+function safeQuestionLink(raw: string) {
+  const value = raw.trim().replace(/[.,;:!?\])}]+$/, "");
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.href;
+    if (parsed.protocol === "t3-thread:" && parsed.hostname && parsed.pathname.length > 1) return value;
+  } catch {
+    // Keep malformed prose inert.
+  }
+  return null;
+}
+
+function RichQuestionText({ value }: { value: string }) {
+  const children: ReactNode[] = [];
+  let cursor = 0;
+  for (const match of value.matchAll(QUESTION_LINK_RE)) {
+    const index = match.index ?? cursor;
+    if (index > cursor) children.push(value.slice(cursor, index));
+    const href = safeQuestionLink(match[2] ?? match[3] ?? "");
+    const label = match[1] ?? match[3] ?? match[2] ?? "";
+    if (!href) children.push(match[0]);
+    else {
+      children.push(
+        <Text
+          key={`${href}:${index}`}
+          accessibilityRole="link"
+          accessibilityLabel={label}
+          className="text-blue-500 underline"
+          onPress={() => void Linking.openURL(href)}
+        >
+          {label}
+        </Text>,
+      );
+    }
+    cursor = index + match[0].length;
+  }
+  if (cursor < value.length) children.push(value.slice(cursor));
+  return <Text selectable>{children}</Text>;
+}
+
+function AskedAt({ question }: { question: Question }) {
+  const raw = question.created_at ?? question.createdAt;
+  if (!raw) return null;
+  const timestamp = Date.parse(raw);
+  if (!Number.isFinite(timestamp)) return null;
+  const exact = new Date(timestamp).toLocaleString();
+  const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  const relative = seconds < 60 ? `${seconds}s ago` : seconds < 3600
+    ? `${Math.floor(seconds / 60)}m ago`
+    : `${Math.floor(seconds / 3600)}h ago`;
+  return (
+    <Text
+      className="text-xs text-foreground-muted"
+      accessibilityLabel={`Asked ${relative}. Exact timestamp ${exact}`}
+      accessibilityHint={`Asked at ${exact}`}
+    >
+      Asked {relative} · {exact}
+    </Text>
+  );
+}
+
 function PromptEditor({
   prompt,
   draft,
@@ -70,9 +133,9 @@ function PromptEditor({
   const selected = draft.selectedOptionIds;
   return (
     <View className="gap-2">
-      <Text selectable className="font-t3-bold">
-        {prompt.prompt ?? prompt.header}
-      </Text>
+      <View>
+        <RichQuestionText value={prompt.prompt ?? prompt.header ?? ""} />
+      </View>
       {review && (
         <>
           <Input
@@ -156,11 +219,9 @@ function PromptEditor({
               update({ ...draft, selectedOptionIds: ids });
             }}
           />
-          {option.description && <Text selectable>{option.description}</Text>}
+          {option.description && <RichQuestionText value={option.description} />}
           {option.warning && (
-            <Text selectable className="font-t3-bold">
-              {option.warning}
-            </Text>
+            <View><RichQuestionText value={option.warning} /></View>
           )}
         </View>
       ))}
@@ -318,16 +379,17 @@ export function QuestionDetail({
   }
   return (
     <View className="gap-3" pointerEvents={busy ? "none" : "auto"}>
-      {q.context && <Text selectable>{q.context}</Text>}
+      <AskedAt question={q} />
+      {q.context && <RichQuestionText value={q.context} />}
       {approval ? (
         <>
           {q.prompts?.map((p, index) => (
             <View key={p.id}>
-              <Text selectable>{p.prompt}</Text>
+              <RichQuestionText value={p.prompt ?? p.header ?? ""} />
               <QuestionMedia question={q} index={index} />
               {p.options?.map((o) => (
                 <Text selectable key={o.id}>
-                  {[o.label, o.description, o.warning].filter(Boolean).join(" · ")}
+                    {[o.label, o.description, o.warning].filter(Boolean).join(" · ")}
                 </Text>
               ))}
             </View>

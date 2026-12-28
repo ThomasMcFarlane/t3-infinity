@@ -35,6 +35,7 @@ export interface Task {
   environment_id?: string;
   agent_status?: string;
   created_at?: string;
+  createdAt?: string;
   updated_at?: string;
   lease?: { t3_thread_link?: string };
   priority?: number;

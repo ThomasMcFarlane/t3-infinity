@@ -74,6 +74,8 @@ export function PillBar({
   counts,
   current,
   select,
+  paused = false,
+  refresh,
   running,
   provider,
   activity,
@@ -82,6 +84,8 @@ export function PillBar({
   counts: Record<Tab, number>;
   current?: Tab;
   select: (tab: Tab) => void;
+  paused?: boolean;
+  refresh?: () => void;
   running?: boolean;
   provider?: string;
   activity?: string | null;
@@ -90,12 +94,22 @@ export function PillBar({
   const dark = useControlTheme().colorScheme === "dark";
   const highlight = dark ? "#34343a" : "#e5e5eb";
   return (
-    <View className="max-w-full self-center rounded-full border border-input-border bg-screen px-1">
+    <View
+      className="max-w-full self-center rounded-full border border-input-border bg-subtle px-1"
+      style={{
+        flexGrow: 0,
+        flexShrink: 1,
+        alignSelf: "center",
+        maxHeight: 44,
+        backgroundColor: dark && running ? "#000000" : undefined,
+      }}
+    >
       <ScrollView
         horizontal
         keyboardShouldPersistTaps="handled"
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={{ alignItems: "center" }}
+        style={{ flexGrow: 0, flexShrink: 1, height: 44, maxHeight: 44 }}
       >
         {counts.own > 0 && (
           <Pressable
@@ -137,6 +151,24 @@ export function PillBar({
               </Pressable>
             ),
         )}
+        {paused && refresh ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Retry Momento sync"
+            accessibilityHint="Momento sync is paused"
+            onPress={refresh}
+            className="mx-1 size-7 items-center justify-center rounded-full border"
+            style={{
+              backgroundColor: dark ? "rgba(234, 179, 8, 0.16)" : "rgba(202, 138, 4, 0.14)",
+              borderColor: dark ? "#facc15" : "#ca8a04",
+            }}
+          >
+            <View className="flex-row gap-1">
+              <View className="h-3 w-0.5 rounded-full" style={{ backgroundColor: dark ? "#facc15" : "#ca8a04" }} />
+              <View className="h-3 w-0.5 rounded-full" style={{ backgroundColor: dark ? "#facc15" : "#ca8a04" }} />
+            </View>
+          </Pressable>
+        ) : null}
       </ScrollView>
     </View>
   );

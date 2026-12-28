@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Modal, Pressable, ScrollView, View, useWindowDimensions } from "react-native";
+import { KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, View, useWindowDimensions } from "react-native";
 import Storage from "expo-sqlite/kv-store";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -189,14 +189,16 @@ export function InfinityPill(props: Props) {
     />
   ) : null;
   const bar =
-    rows.length > 0 ? (
+    rows.length > 0 || paused ? (
       <PillBar
         {...props}
         counts={counts}
         current={current?.tab}
+        paused={paused}
+        refresh={refresh}
         select={(tab) => {
           setFilters({});
-          setDrawer(selectTab(current, tab));
+          setDrawer(current?.tab === tab ? { tab } : selectTab(current, tab));
         }}
       />
     ) : null;
@@ -208,7 +210,11 @@ export function InfinityPill(props: Props) {
       {banner}
       {bar}
       <Modal visible={!!current} transparent animationType="slide" onRequestClose={back}>
-        <View className="flex-1 justify-end">
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+          className="flex-1 justify-end"
+          style={{ flexGrow: 1, flexShrink: 1 }}
+        >
           <Pressable
             className="absolute inset-0 bg-black/40"
             accessibilityLabel="Close alerts"
@@ -216,8 +222,14 @@ export function InfinityPill(props: Props) {
             onPress={() => setDrawer(null)}
           />
           <View
-            className="gap-2 rounded-t-3xl bg-screen px-4 pt-3"
-            style={{ maxHeight: height - insets.top, paddingBottom: insets.bottom + 8 }}
+            className="w-full gap-2 rounded-t-3xl bg-screen px-4 pt-3"
+            style={{
+              alignSelf: "stretch",
+              flexGrow: 0,
+              flexShrink: 1,
+              maxHeight: Math.max(1, height * 0.8),
+              paddingBottom: insets.bottom + 8,
+            }}
           >
             <View className="flex-row items-center justify-between gap-2">
               <Choice label={selected ? "Back" : "Close"} onPress={back} />
@@ -301,7 +313,7 @@ export function InfinityPill(props: Props) {
             </ScrollView>
             {bar}
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
     </View>
   );

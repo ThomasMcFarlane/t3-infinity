@@ -13512,16 +13512,10 @@ export function NativeBottomPill({
     );
   }
 
+  // Keep the sync state after every input or attention badge. The voice dock
+  // and collapse chevron are the only controls that may follow it.
   const tabsWithPausedControl = pausedControl && !isDegradedOnly
-    ? (() => {
-      const questionTabIndex = tabItems.findIndex((item) => item?.props?.["data-t3-pill-tab"] === "input");
-      if (questionTabIndex < 0) return [...tabItems, pausedControl];
-      return [
-        ...tabItems.slice(0, questionTabIndex + 1),
-        pausedControl,
-        ...tabItems.slice(questionTabIndex + 1),
-      ];
-    })()
+    ? [...tabItems, pausedControl]
     : tabItems;
   const barChildren = isDegradedOnly
     ? [
