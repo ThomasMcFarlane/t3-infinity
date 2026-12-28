@@ -1553,20 +1553,32 @@ test("mo-sempen: the rounded strip clips its contents and the fixed tooltip leav
   assert.match(css, /\.t3-np-paused-control\s*\{[^}]*flex: none;[^}]*width: 28px;[^}]*height: 28px;/);
 });
 
-test("mo-sempen: pause bars contrast with both theme fills by at least 4.5:1", () => {
+test("mo-z8aefy: paused circle uses the approval tint and solid, high-contrast bars and border", () => {
   const css = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
   const rule = css.match(/\.t3-np-paused-button\s*\{([^}]+)\}/)[1];
-  const [, light, dark] = rule.match(/background: light-dark\((#\w+), (#\w+)\)/);
-  const [, bars] = rule.match(/color: (#\w+);/);
-  const luminance = (hex) => {
-    const [r, g, b] = hex.slice(1).match(/../g).map((pair) => {
-      const c = parseInt(pair, 16) / 255;
+  assert.match(rule, /border: 1px solid currentColor;/);
+  assert.match(rule, /border-radius: 999px;/);
+  assert.match(rule, /background: color-mix\(in srgb, var\(--ast-amber\) 14%, transparent\);/);
+  assert.match(css, /\.t3-np-paused-button:hover:not\(:disabled\),\s*\.t3-native-bottom-pill \.t3-np-paused-button:focus-visible\s*\{\s*background: color-mix\(in srgb, var\(--ast-amber\) 18%, transparent\);/);
+  assert.match(css, /\.t3-np-paused-button:focus-visible,[^{]*\{\s*outline: 2px solid var\(--ast-blue\);/);
+  const [, light, dark] = rule.match(/color: light-dark\((#[\da-f]{6}), (#[\da-f]{6})\);/);
+  const rgb = (hex) => hex.slice(1).match(/../g).map((pair) => parseInt(pair, 16));
+  const luminance = (channels) => {
+    const [r, g, b] = channels.map((channel) => {
+      const c = channel / 255;
       return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
     });
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
   };
-  for (const fill of [light, dark]) {
-    assert.ok((luminance(fill) + 0.05) / (luminance(bars) + 0.05) >= 4.5, fill);
+  // Composite the normal and interactive tints over the pill's fallback card colours.
+  for (const [bars, amber, card] of [[light, "#d97706", "#ffffff"], [dark, "#d4b04a", "#18181b"]]) {
+    const base = rgb(card);
+    for (const alpha of [0.14, 0.18]) {
+      const fill = rgb(amber).map((c, i) => c * alpha + base[i] * (1 - alpha));
+      const a = luminance(rgb(bars));
+      const b = luminance(fill);
+      assert.ok((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 4.5, `${bars} on ${card} at ${alpha}`);
+    }
   }
 });
 
