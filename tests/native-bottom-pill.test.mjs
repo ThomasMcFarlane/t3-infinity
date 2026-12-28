@@ -20911,6 +20911,73 @@ test("grouped attention retains individual IDs even without expiry or distinct s
 });
 
 for (const via of ["submit", "question.answered"]) {
+  for (const [first, last] of [["A", "C"], ["C", "A"]]) {
+    test(`legacy grouped questions survive ${via} of ${first} until ${last} is answered`, async t => {
+      const chatKey = "env-alpha:work";
+      // The previous client saved only the primary question and a map of all IDs.
+      let saved = JSON.stringify({ v: 1, items: [{
+        sourceId: "feed", chatKey, state: "needs_input", count: 2, label: "Question A",
+        itemId: "A", questionId: "A", itemKind: "question", itemSourceThreadKeys: { A: null, C: null },
+      }] });
+      const storage = {
+        getItem: () => saved,
+        setItem: (_, value) => { saved = value; },
+        removeItem: () => { saved = null; },
+      };
+      const attentionStore = createWidgetAttentionStore({ storage });
+      assert.deepEqual(attentionStore.getSnapshot()[0].members.map(member => member.itemId), ["A", "C"]);
+      assert.deepEqual(attentionStore.getSnapshot()[0].members.map(member => member.count), [1, 1]);
+      assert.equal(attentionStore.getSnapshot()[0].count, 2);
+      {
+        const id = first;
+        const host = makeStatefulReact();
+        t.after(() => host.cleanup());
+        const question = {
+          id, title: `Question ${id}`, thread_key: chatKey, status: "open",
+          prompts: [{ id: "p", prompt: "Choose", options: [{ id: "ok", label: "OK" }] }],
+        };
+        let receive, submitted;
+        const apiClient = {
+          listQuestions: () => new Promise(() => {}),
+          listIssues: async () => [],
+          startLiveUpdates({ onEvent }) { receive = onEvent; return () => {}; },
+          async answerQuestion(questionId) { submitted = questionId; return { ok: true }; },
+        };
+        const render = () => {
+          host.reset();
+          const tree = NativeBottomPill({
+            React: host.React, jsx, apiClient, attentionStore, momentoOrigin: "https://example.test",
+            context: { environmentId: "env-alpha", threadId: "work", chatKey, scope: "thread" },
+            initialQuestions: [question], initialExpanded: true, initialTab: "input",
+          });
+          host.flush();
+          return tree;
+        };
+        const row = findOne(render(), n => n.props?.["data-t3-pill-question-row"] === id);
+        assert.ok(row);
+        if (via === "submit") {
+          const event = { preventDefault() {}, stopPropagation() {} };
+          row.props.onClick(event);
+          findOne(render(), n => n.props?.["data-t3-pill-option-id"] === "ok").props.onClick(event);
+          findOne(render(), n => n.props?.["data-t3-pill-question-id"] === id).props.onSubmit(event);
+          await new Promise(setImmediate);
+          assert.equal(submitted, id);
+        } else {
+          receive({ type: via, question_id: id, thread_key: chatKey }, "2", via);
+        }
+        const entries = attentionStore.getSnapshot();
+        assert.deepEqual(entries.map(r => [r.itemId, r.questionId, r.state, r.count, r.itemSourceThreadKeys]),
+          [[last, last, "needs_input", 1, { [last]: null }]]);
+      }
+      attentionStore.applyMessage("feed", {
+        protocol: WIDGET_PROTOCOL, type: "t3:widget_attention", mode: "patch",
+        items: [{ chatKey, itemId: last, state: "none" }],
+      });
+      assert.deepEqual(attentionStore.getSnapshot(), []);
+      assert.equal(saved, null);
+    });
+  }
+
   for (const replacement of ["sibling approval", "new question"]) {
     test(`late ${via} preserves a ${replacement} missing from the pill's local list`, async t => {
       const host = makeStatefulReact();

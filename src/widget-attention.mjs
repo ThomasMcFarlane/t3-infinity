@@ -194,6 +194,39 @@ function normaliseAttentionMembers(rawMembers) {
   return out.length > 0 ? Object.freeze(out) : null;
 }
 
+// v1 persisted grouped items predate the `members` array. Recreate the
+// individual entries from their stable ID map so a targeted response can
+// remove one sibling at a time after hydration.
+function reconstructLegacyAttentionMembers(item, itemSourceThreadKeys, state) {
+  if (Array.isArray(item?.members) && item.members.length > 0) return normaliseAttentionMembers(item.members);
+  if (!itemSourceThreadKeys || typeof itemSourceThreadKeys !== "object" || Array.isArray(itemSourceThreadKeys)) return null;
+  const itemIds = Object.keys(itemSourceThreadKeys);
+  if (itemIds.length < 2) return null;
+  const totalCount = normaliseAttentionCount(item.count, state);
+  const itemKind = item.itemKind ?? (item.approvalId ? "approval" : item.questionId ? "question" : null);
+  const memberState = state === "both" ? null : state;
+  const expiresAt = normaliseAttentionExpiresAt(item.expiresAt ?? item.expires_at ?? item.expiry);
+  let remainingCount = Math.max(totalCount, itemIds.length);
+  const members = itemIds.map((itemId, index) => {
+    const count = index === 0 ? remainingCount - (itemIds.length - 1) : 1;
+    remainingCount -= count;
+    const meta = itemKind === "approval"
+      ? { approvalId: itemId, questionId: itemId, itemId, itemKind }
+      : itemKind === "question"
+        ? { questionId: itemId, itemId, itemKind }
+        : { itemId };
+    return {
+      state: memberState ?? (index === 0 ? "needs_input" : "needs_approval"),
+      expiresAt,
+      count,
+      ...(index === 0 && item.label ? { label: item.label } : {}),
+      ...meta,
+      sourceThreadKey: normaliseSourceThreadKeyValue(itemSourceThreadKeys[itemId]),
+    };
+  });
+  return normaliseAttentionMembers(members);
+}
+
 function membersEqual(a, b) {
   const listA = Array.isArray(a) && a.length > 0 ? a : null;
   const listB = Array.isArray(b) && b.length > 0 ? b : null;
@@ -854,6 +887,8 @@ export function createWidgetAttentionStore({
       const itemMeta = extractAttentionItemMeta(item);
       const storedState = normalizeStoredAttentionState(item.state);
       const resolvedSourceFallback = target.sourceThreadKey ?? persistedSourceThreadKey ?? null;
+      const storedMembers = normaliseAttentionMembers(item.members)
+        ?? reconstructLegacyAttentionMembers(item, persistedItemSourceThreadKeys, storedState);
       const rawEntry = Object.freeze({
         sourceId,
         chatKey: target.chatKey,
@@ -864,7 +899,7 @@ export function createWidgetAttentionStore({
         itemSourceThreadKeys: persistedItemSourceThreadKeys,
         project: target.project ?? null,
         expiresAt,
-        members: normaliseAttentionMembers(item.members),
+        members: storedMembers,
         questionId: itemMeta.questionId ?? null,
         approvalId: itemMeta.approvalId ?? null,
         itemId: itemMeta.itemId ?? null,
