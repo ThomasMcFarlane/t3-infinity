@@ -211,6 +211,17 @@ node src/server.mjs
 The server prints the ML-DSA-44 public key fingerprint on startup and exposes
 Prometheus metrics at `http://0.0.0.0:9464/metrics`.
 
+Use the same signing key on all replicas. Desktop checks each signed asset
+against the instance ID from its watch. The server hashes the public key for
+this ID so that a request can reach a different replica during a rollout.
+The update prompt reads `/t3-infinity-version.json` separately. Its version
+comes from the build metadata in `index.html` or the SHA-256 of `assets.json`.
+
+On SIGTERM the server closes its watches so the pod can drain.
+[T3 Desktop 0.1.17](https://github.com/pingdotgg/t3code/blob/6da2eccc26c15a661ef1247c0630867f341a4308/apps/desktop/src/app/DesktopCustomFrontend.ts#L121-L136)
+and [0.1.19](https://github.com/pingdotgg/t3code/blob/1be7e267b44342544bbde1aceb999282330f6e98/apps/desktop/src/app/DesktopCustomFrontend.ts#L121-L136)
+request a window reload after a successful reconnect even if the ID is unchanged.
+
 Verify health and signature handshake:
 
 ```bash
