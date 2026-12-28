@@ -11,6 +11,12 @@
  */
 
 import { WIDGET_PROTOCOL } from "./t3-composer-bridge.mjs";
+import {
+  clearThreadVoiceRecovery,
+  flushVoiceTranscript,
+  persistVoiceTranscript,
+  schedulePersistVoiceTranscript,
+} from "./voice-draft-persistence.mjs";
 
 export const ALLOWED_VOICE_REQUEST_ACTIONS = Object.freeze(["toggle", "start", "stop"]);
 export const ALLOWED_VOICE_ACTIONS = Object.freeze([
@@ -891,6 +897,11 @@ export function createVoiceDockStore({
     // editors. The next composer recording must start with a clean destination.
     if (bound?.isNative && activeTarget?.isNative && bound.chatKey === activeTarget.chatKey
         && bound.targetId === activeTarget.targetId) clearActiveVoiceTarget("completed");
+    if (reason === "completed" || reason === "cancelled") {
+      void clearThreadVoiceRecovery(resolvedChatKey);
+    } else {
+      flushVoiceTranscript(resolvedChatKey);
+    }
     return postVoiceStateToTarget(bound, {
       phase,
       reason,
@@ -1065,6 +1076,18 @@ export function createVoiceDockStore({
     if (typeof resolvedText !== "string") return false;
     const trimmed = final ? resolvedText.trim() : resolvedText;
     if (!trimmed) return false;
+    // Persist final transcripts immediately; debounce interim streaming updates.
+    if (final) {
+      persistVoiceTranscript(resolvedChatKey, trimmed, {
+        phase: "transcribing",
+        now,
+      });
+    } else {
+      schedulePersistVoiceTranscript(resolvedChatKey, trimmed, {
+        phase: "recording",
+        now,
+      });
+    }
 
     if (target.isNative) {
       try {
@@ -1170,6 +1193,12 @@ export function createVoiceDockStore({
     const transcriptChanged = nextTranscript !== prevAct.transcript;
     const levelChanged = nextLevel !== prevAct.level;
     if (!transcriptChanged && !levelChanged) return;
+    if (transcriptChanged && nextTranscript) {
+      schedulePersistVoiceTranscript(resolvedChatKey, nextTranscript, {
+        phase: voiceStatusByChat.get(resolvedChatKey)?.snapshot?.phase ?? "recording",
+        now,
+      });
+    }
 
     const currentTime = now();
     const levelOnlyThrottled = !transcriptChanged && levelChanged && (currentTime - prevAct.lastLevelNotifyAt) < 50;

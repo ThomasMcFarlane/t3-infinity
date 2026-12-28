@@ -3,6 +3,12 @@ name: Image
 on:
   push:
     branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - src/**
+      - package.json
+      - .github/workflows/image.yml
   pull_request:
     paths:
       - Dockerfile

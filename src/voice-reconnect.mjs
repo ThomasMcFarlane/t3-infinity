@@ -3,6 +3,12 @@
  * reconnects when `disabled` flips true or `prepared` temporarily turns null.
  */
 
+import {
+  clearThreadVoiceRecovery,
+  getSharedVoiceAudioStore,
+  persistVoiceTranscript,
+} from "./voice-draft-persistence.mjs";
+
 export const ACTIVE_VOICE_PHASES = new Set([
   "preparing",
   "recording",
@@ -40,6 +46,22 @@ export function getActiveVoiceSessionPhases(sessionMaps = trackedSessionMaps) {
 
 export function resetTrackedVoiceSessionsForTests() {
   trackedSessionMaps.clear();
+}
+
+export function persistVoiceReconnectTranscript(ownerKey, text, options = {}) {
+  return persistVoiceTranscript(ownerKey, text, options);
+}
+
+export function persistVoiceReconnectRecording(ownerKey, blob, options = {}) {
+  return getSharedVoiceAudioStore().persistBlob(ownerKey, blob, options);
+}
+
+export function attachVoiceReconnectMediaRecorder(ownerKey, recorder) {
+  return getSharedVoiceAudioStore().attachMediaRecorder(ownerKey, recorder);
+}
+
+export function clearVoiceReconnectRecovery(ownerKey, options = {}) {
+  return clearThreadVoiceRecovery(ownerKey, options);
 }
 
 globalThis[VOICE_ACTIVE_REGISTRY_KEY] = () => hasActiveVoiceSession();
