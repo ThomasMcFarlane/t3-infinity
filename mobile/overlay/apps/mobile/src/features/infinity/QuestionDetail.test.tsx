@@ -8,8 +8,18 @@ const getQuestion = vi.hoisted(() => vi.fn());
 vi.mock("./useMomento", () => ({ client: { getQuestion } }));
 vi.mock("react-native", () => ({
   View: "div",
-  Pressable: ({ children, disabled }: { children: ReactNode; disabled?: boolean }) => (
-    <button disabled={disabled}>{children}</button>
+  Pressable: ({
+    children,
+    disabled,
+    onPress,
+  }: {
+    children: ReactNode;
+    disabled?: boolean;
+    onPress: () => void;
+  }) => (
+    <button disabled={disabled} onClick={onPress}>
+      {children}
+    </button>
   ),
 }));
 vi.mock("../../components/ui/AppText", () => ({ AppText: "span", AppTextInput: "input" }));
@@ -23,17 +33,18 @@ vi.mock("./QuestionText", () => ({ QuestionText: "span" }));
 const summary = { id: "one", title: "Choose" };
 let root: ReturnType<typeof createRoot>;
 
-async function renderDetail(response: unknown) {
+async function renderDetail(response: unknown, question = summary) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   getQuestion.mockResolvedValue(response);
   const container = document.createElement("div");
   root = createRoot(container);
-  await act(async () => root.render(<QuestionDetail question={summary} onResolved={vi.fn()} />));
+  await act(async () => root.render(<QuestionDetail question={question} onResolved={vi.fn()} />));
   return container;
 }
 
 afterEach(() => {
   act(() => root.unmount());
+  getQuestion.mockReset();
   vi.unstubAllGlobals();
 });
 
@@ -45,6 +56,37 @@ it.each([
 ])("offers Retry for malformed matching detail %j", async (fields) => {
   const container = await renderDetail({ question: { ...summary, ...fields } });
   expect(container.querySelector("button")?.textContent).toContain("Retry");
+});
+
+for (const source of ["inline", "fetched"]) {
+  it.each([
+    { type: "memory_slider", requested_bytes: {} },
+    { type: "cpu_slider", requested_milli: [] },
+    { type: "duration_select", requested_minutes: {} },
+  ])(`blocks malformed ${source} controls %j`, async (control) => {
+    const question = { ...summary, approval: { controls: [control] } };
+    const container = await renderDetail({ question }, source === "inline" ? question : summary);
+    expect(getQuestion).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("Retry");
+    expect(container.textContent).not.toContain("Approve");
+  });
+}
+
+it.each(["HTTP 206", "error envelope"])("retries %s before enabling Approve", async (failure) => {
+  const question = { ...summary, approval: { title: "Lease" } };
+  if (failure === "HTTP 206") getQuestion.mockRejectedValueOnce(new Error("HTTP 206"));
+  else getQuestion.mockResolvedValueOnce({ error: { message: "partial read" }, question });
+  const container = await renderDetail({ question });
+  const retry = container.querySelector("button");
+  expect(retry?.textContent).toContain("Retry");
+  expect(container.textContent).not.toContain("Approve");
+  await act(async () => retry?.click());
+  expect(getQuestion).toHaveBeenCalledTimes(2);
+  expect(container.textContent).not.toContain("Retry");
+  const approve = Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent === "Approve",
+  );
+  expect(approve?.disabled).toBe(false);
 });
 
 it.each([

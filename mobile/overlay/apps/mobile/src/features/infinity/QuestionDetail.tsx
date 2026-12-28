@@ -218,6 +218,10 @@ function LoadQuestion({ question, onResolved }: DetailProps) {
       .getQuestion(question.id, controller.signal)
       .then((data) => {
         if (controller.signal.aborted) return;
+        if (data && typeof data === "object" && "error" in data && data.error != null) {
+          setFailed(true);
+          return;
+        }
         const item = data && typeof data === "object" && "question" in data ? data.question : data;
         if (!isQuestionDetail(item, question.id) || (expired(item) && !isApprovalQuestion(item)))
           setFailed(true);

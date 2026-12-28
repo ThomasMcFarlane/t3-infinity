@@ -9,8 +9,11 @@ import {
   SSE_RETRY_BASE_MS,
   SSE_RETRY_JITTER_MS,
   SSE_RETRY_MAX_MS,
+  buildApprovalAnswerBody,
   buildFeedItems,
   createMomentoApiClient,
+  isQuestionDetail,
+  resolveDurationControlSpec,
   normalizeMomentoQuestion,
   extractThreadIdFromLink,
   parseScopedThreadId,
@@ -1307,6 +1310,78 @@ test("mo-b2j0lj: question pages accept epoch milliseconds and ISO approval deadl
       { id: "two", approval: { action: "access_grant", expires_at: value } },
     ];
     assert.deepEqual(await client.listQuestions(), items);
+  }
+});
+
+test("mo-b2j0lj R5: malformed approval controls reject the complete page", async () => {
+  let items;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async () => Response.json({ items }),
+  });
+  const valid = {
+    id: "one",
+    status: "open",
+    approval: {
+      controls: [
+        { type: "memory_slider", requested_bytes: 4 * 1024 ** 3 },
+        { type: "cpu_slider", requested_milli: 4000 },
+        { type: "duration_select", requested_minutes: 20, presets: [{ minutes: 20 }, 1800] },
+      ],
+    },
+  };
+  const second = { id: "two", status: "open", prompts: [{ id: "p", prompt: "Continue?" }] };
+  items = [valid, second];
+  assert.deepEqual((await client.listQuestions()).map(({ id }) => id), ["one", "two"]);
+  assert.ok(isQuestionDetail(valid, valid.id));
+  assert.deepEqual(buildApprovalAnswerBody(valid).approval_decision.granted, {
+    memory_bytes: 4 * 1024 ** 3, cpu_millis: 4000, duration_seconds: 1200,
+  });
+
+  for (const control of [
+    { type: "memory_slider", requested_bytes: {} },
+    { type: "memory_slider", requested_bytes: null },
+    { type: "memory_slider", requested_bytes: -1 },
+    { type: "cpu_slider", requested_milli: 1.5 },
+    { type: "cpu_slider" },
+    { type: "cpu_slider", requested_milli: [] },
+    { type: "duration_select", requested_minutes: {} },
+    { type: "duration_select", requested_minutes: null },
+    { type: "duration_select", requested_minutes: Number.MAX_SAFE_INTEGER },
+    { type: "duration_select", default_minutes: [] },
+    { type: "duration_select", duration_minutes: "15" },
+    { type: "duration_select", min_minutes: {} },
+    { type: "duration_select", max_minutes: [] },
+    { type: "duration_select", presets: [{}] },
+    { type: "duration_select", options: [{ minutes: "15" }] },
+  ]) {
+    const invalid = { ...valid, approval: { controls: [control] } };
+    items = [invalid];
+    await assert.rejects(client.listQuestions(), /Invalid Momento questions page/);
+    assert.equal(isQuestionDetail(invalid, invalid.id), false);
+    assert.equal(resolveDurationControlSpec(control), null);
+    assert.throws(() => buildApprovalAnswerBody(invalid), /Invalid Momento approval controls/);
+  }
+});
+
+test("mo-b2j0lj R5: question detail rejects partial responses and error envelopes", async () => {
+  const question = { id: "one", approval: { title: "Lease" } };
+  let response;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async () => response,
+  });
+  for (const data of [{ question }, question]) {
+    for (const status of [201, 206]) {
+      response = Response.json(data, { status });
+      await assert.rejects(client.getQuestion("one"), { status });
+    }
+    response = Response.json({ ...data, error: { message: "partial read" } });
+    await assert.rejects(client.getQuestion("one"), /Invalid Momento question detail/);
+    response = Response.json(data);
+    assert.deepEqual(await client.getQuestion("one"), data);
   }
 });
 

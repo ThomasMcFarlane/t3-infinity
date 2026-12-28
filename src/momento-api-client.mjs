@@ -1029,15 +1029,32 @@ function validQuestionPrompt(prompt) {
     && optionalList(prompt.options, validQuestionOption);
 }
 
+const positiveSafeInt = (value) => Number.isSafeInteger(value) && value > 0;
+const validMinutes = (value) => positiveSafeInt(value) && Number.isSafeInteger(value * 60);
+
+function validLegacyDurationItem(item) {
+  if (positiveSafeInt(item)) return true;
+  if (!isRecord(item)) return false;
+  const seconds = [item.secs, item.seconds, item.value];
+  return (seconds.some(positiveSafeInt) || validMinutes(item.minutes))
+    && seconds.every((value) => value === undefined || positiveSafeInt(value))
+    && (item.minutes === undefined || validMinutes(item.minutes));
+}
+
 function validApprovalControl(control) {
   if (!isRecord(control) || !nonBlank(control.type)
     || !optionalText(control.id) || !optionalText(control.label)) return false;
+  if (control.type === "memory_slider") return positiveSafeInt(control.requested_bytes);
+  if (control.type === "cpu_slider") return positiveSafeInt(control.requested_milli);
   if (control.type !== "duration_select") return true;
-  const seconds = (value) => Number.isSafeInteger(value) && value > 0;
   return optionalBoolean(control.allow_custom)
-    && optionalList(control.options_secs, seconds)
+    && optionalList(control.options_secs, positiveSafeInt)
     && [control.requested_secs, control.default_secs, control.min_secs, control.max_secs]
-      .every((value) => value == null || seconds(value));
+      .every((value) => value == null || positiveSafeInt(value))
+    && [control.requested_minutes, control.default_minutes, control.duration_minutes,
+      control.min_minutes, control.max_minutes].every((value) => value === undefined || validMinutes(value))
+    && optionalList(control.options, validLegacyDurationItem)
+    && optionalList(control.presets, validLegacyDurationItem);
 }
 
 function validQuestionApproval(approval) {
@@ -1049,7 +1066,7 @@ function validQuestionApproval(approval) {
 }
 
 function validQuestionRow(row) {
-  return isRecord(row) && nonBlank(row.id)
+  return isRecord(row) && row.error == null && nonBlank(row.id)
     && (row.status === undefined || QUESTION_STATUSES.has(row.status))
     && (row.title === undefined || nonBlank(row.title))
     && [row.project, row.issue_id, row.thread_key, row.thread_link, row.environment_id,
@@ -3006,7 +3023,7 @@ function toPositiveSafeInt(value) {
  * When `allow_custom === true`, `options_secs` are merged with `DEFAULT_DURATION_STOPS_SECS` and `requested_secs`.
  */
 export function resolveDurationControlSpec(control) {
-  if (!control || typeof control !== "object" || control.type !== "duration_select") return null;
+  if (control?.type !== "duration_select" || !validApprovalControl(control)) return null;
 
   const allowCustom = control.allow_custom === true;
   const label = typeof control.label === "string" && control.label.trim()
@@ -3100,9 +3117,12 @@ export function buildApprovalAnswerBody(question, { decision = "approved", reaso
 
   if (question?.approval != null) {
     const granted = {};
-    if (normDecision === "approved" && Array.isArray(question.approval.controls)) {
-      for (const control of question.approval.controls) {
-        if (control?.type === "duration_select") {
+    if (normDecision === "approved") {
+      if (!optionalList(question.approval.controls, validApprovalControl)) {
+        throw new Error("Invalid Momento approval controls.");
+      }
+      for (const control of question.approval.controls ?? []) {
+        if (control.type === "duration_select") {
           const spec = resolveDurationControlSpec(control);
           if (spec) {
             const overrideSecs = grantedOverrides
@@ -3114,9 +3134,9 @@ export function buildApprovalAnswerBody(question, { decision = "approved", reaso
               : null;
             granted.duration_seconds = overrideSecs ?? spec.requestedSecs;
           }
-        } else if (control?.type === "memory_slider" && typeof control.requested_bytes === "number") {
+        } else if (control.type === "memory_slider") {
           granted.memory_bytes = control.requested_bytes;
-        } else if (control?.type === "cpu_slider" && typeof control.requested_milli === "number") {
+        } else if (control.type === "cpu_slider") {
           granted.cpu_millis = control.requested_milli;
         }
       }
@@ -3975,7 +3995,14 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     if (typeof id !== "string" || !id.trim()) {
       throw new Error("Question ID is required.");
     }
-    return normalizeMomentoQuestion(await authedJson(`/api/v1/questions/${encodeURIComponent(id.trim())}`, { method: "GET", signal }));
+    const data = await readJsonResponse(
+      await authedFetch(`/api/v1/questions/${encodeURIComponent(id.trim())}`, { method: "GET", signal }),
+      200,
+    );
+    if (data.error != null || !validQuestionRow(data.question ?? data)) {
+      throw new Error("Invalid Momento question detail.");
+    }
+    return normalizeMomentoQuestion(data);
   }
 
   async function uploadQuestionAttachment(id, file, filename = undefined, signal = undefined) {
