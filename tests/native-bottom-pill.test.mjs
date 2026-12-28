@@ -1560,6 +1560,93 @@ test("mo-lsmwj9 R2 fixes: two-option approval card shows prompt & option descrip
   hostLive.cleanup();
 });
 
+function pausedReason(tree) {
+  const tip = findOne(tree, (n) => n.props?.role === "tooltip");
+  return findOne(tip, (n) => n.props?.className === "t3-np-paused-reason")?.props.children.replace(/^Reason: /, "");
+}
+
+test("mo-sempen: the rounded strip clips its contents and the fixed tooltip leaves the dock in flow", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
+  assert.match(css, /\.ast-shell\s*\{[^}]*border-radius:[^}]*overflow: hidden;/);
+  assert.match(css, /\.ast-shell\.is-closed\s*\{[^}]*border-radius: 999px;/);
+  assert.match(css, /\.ast-tabs-wrap\s*\{[^}]*overflow-x: hidden;/);
+  assert.match(css, /\.ast-tabs\s*\{[^}]*overflow-x: clip;[^}]*overflow-y: hidden;/);
+  assert.match(css, /\.t3-np-paused-tooltip\s*\{[^}]*position: fixed;[^}]*calc\(100vw - 16px\)/);
+  assert.match(css, /\.t3-np-paused-control\s*\{[^}]*flex: none;[^}]*width: 28px;[^}]*height: 28px;/);
+});
+
+test("mo-sempen: pause bars contrast with both theme fills by at least 4.5:1", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
+  const rule = css.match(/\.t3-np-paused-button\s*\{([^}]+)\}/)[1];
+  const [, light, dark] = rule.match(/background: light-dark\((#\w+), (#\w+)\)/);
+  const [, bars] = rule.match(/color: (#\w+);/);
+  const luminance = (hex) => {
+    const [r, g, b] = hex.slice(1).match(/../g).map((pair) => {
+      const c = parseInt(pair, 16) / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  for (const fill of [light, dark]) {
+    assert.ok((luminance(fill) + 0.05) / (luminance(bars) + 0.05) >= 4.5, fill);
+  }
+});
+
+test("mo-sempen: empty pill tooltip follows the anchor and clamps to both viewport edges", async () => {
+  const host = makeStatefulReact();
+  const view = Object.assign(new EventTarget(), {
+    innerHeight: 844,
+    ResizeObserver: class { observe() {} disconnect() {} },
+  });
+  const doc = { defaultView: view, documentElement: { clientWidth: 390 } };
+  const anchor = { left: 181, width: 24, top: 690, bottom: 714 };
+  const button = Object.assign(new EventTarget(), {
+    ownerDocument: doc, closest: () => ({}), getBoundingClientRect: () => anchor,
+    contains: () => false, matches: () => false,
+  });
+  const tip = Object.assign(new EventTarget(), {
+    hidden: true, style: {}, dataset: {}, getBoundingClientRect: () => ({ width: 238, height: 72 }),
+    contains: () => false, matches: () => false,
+  });
+  const fail = async () => { throw new Error("Offline"); };
+  const apiClient = { listQuestions: fail, listIssues: fail, startLiveUpdates: () => () => {} };
+  const render = () => {
+    host.reset();
+    NativeBottomPill({
+      React: host.React, apiClient, silentRetryDelays: [],
+      momentoOrigin: "https://momento.example.test",
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      jsx(type, props, key) {
+        if (props?.["data-t3-pill-paused"]) props.ref.current = button;
+        if (props?.["data-t3-pill-paused-tooltip"]) props.ref.current = tip;
+        return jsx(type, props, key);
+      },
+    });
+    host.flush();
+  };
+  render();
+  await new Promise((resolve) => setImmediate(resolve));
+  render();
+  button.dispatchEvent(new Event("mouseenter"));
+  assert.equal(tip.hidden, false);
+  assert.deepEqual(tip.style, { left: "74px", top: "610px" });
+  for (const width of [390, 1280]) {
+    doc.documentElement.clientWidth = width;
+    anchor.left = 0;
+    view.dispatchEvent(new Event("resize"));
+    assert.equal(tip.style.left, "8px");
+    anchor.left = width - anchor.width;
+    view.dispatchEvent(new Event("scroll"));
+    assert.equal(parseFloat(tip.style.left) + 238, width - 8);
+  }
+  button.dispatchEvent(new Event("mouseleave"));
+  assert.equal(tip.hidden, true);
+  button.dispatchEvent(new Event("focus"));
+  assert.equal(tip.hidden, false);
+  host.cleanup();
+  assert.equal(tip.hidden, true);
+});
+
 test("mo-1qcpsl: degraded-only mode hides 0-count tabs/chevron/popover, keeps inline voice dock, and Retry resets backoff and recovers", async () => {
   const host = makeStatefulReact();
   let shouldFail = true;
@@ -1622,21 +1709,29 @@ test("mo-1qcpsl: degraded-only mode hides 0-count tabs/chevron/popover, keeps in
   assert.match(bar.props.className, /\bis-degraded\b/);
   assert.equal(bar.props["data-t3-pill-degraded"], "true");
 
-  const statusNode = findOne(bar, (n) => n.props?.["data-t3-pill-load-error"] === "true");
-  assert.ok(statusNode);
-  assert.equal(statusNode.props.role, "status");
-  assert.ok(findOne(statusNode, (n) => n.props?.className === "t3-np-degraded-dot"));
-  const labelNode = findOne(statusNode, (n) => n.props?.className === "t3-np-degraded-label");
-  assert.equal(labelNode?.props?.children, "Momento unavailable");
-  assert.equal(labelNode?.props?.title, "Failed to fetch");
+  const pausedControl = findOne(bar, (n) => n.props?.className === "t3-np-paused-control");
+  assert.ok(pausedControl);
+  assert.equal(pausedControl.props.role, "status");
+  const pausedButton = findOne(pausedControl, (n) => n.props?.["data-t3-pill-paused"] === "true");
+  assert.ok(pausedButton);
+  assert.equal(findOne(pausedButton, (n) => n.type === "svg")?.props?.children?.length, 2);
+  const pausedTooltip = findOne(degradedTree, (n) => n.props?.["data-t3-pill-paused-tooltip"] === "true");
+  assert.ok(degradedTree.props.children.includes(pausedTooltip), "the empty pill tooltip is a sibling of the clipped shell");
+  assert.equal(pausedTooltip.props.id, pausedButton.props["aria-describedby"]);
+  assert.equal(pausedTooltip.props.popover, "manual");
+  assert.equal(pausedTooltip.props.role, "tooltip");
+  assert.equal(pausedButton.props.children.props.stroke, "currentColor");
+  assert.equal(findOne(pausedTooltip, (n) => n.type === "strong")?.props?.children, "Momento sync paused");
+  assert.equal(findOne(pausedTooltip, (n) => n.props?.className === "t3-np-paused-action")?.props?.children, "Click to retry");
+  assert.equal(findOne(pausedTooltip, (n) => n.props?.className === "t3-np-paused-reason")?.props?.children, "Reason: Failed to fetch");
 
   const voiceDock = findOne(bar, (n) => n.props?.["data-t3-native-voice-dock"] === "true");
   assert.ok(voiceDock, "inline voice dock must remain mounted in degraded-only mode");
   assert.equal(voiceDock.props["data-voice-dock-active"], "true");
 
-  const retryBtn = findOne(statusNode, (n) => n.props?.["data-t3-pill-retry"] === "true");
+  const retryBtn = findOne(pausedControl, (n) => n.props?.["data-t3-pill-retry"] === "true");
   assert.ok(retryBtn);
-  assert.equal(retryBtn.props.children, "Retry");
+  assert.equal(retryBtn.props["aria-label"], "Retry Momento sync");
 
   // Retry resets auth backoff and recovers to non-zero Momento tabs (Momento hides 0-count tabs).
   shouldFail = false;
@@ -1658,7 +1753,7 @@ test("mo-1qcpsl: degraded-only mode hides 0-count tabs/chevron/popover, keeps in
   host.cleanup();
 });
 
-test("mo-1qcpsl: mixed degraded + local T3 host approvals renders only Approvals tab, inline Retry Momento, voice dock, and chevron", async () => {
+test("mo-1qcpsl: mixed degraded + local T3 host approvals renders only Approvals tab, paused circle, voice dock, and chevron", async () => {
   const host = makeStatefulReact();
   const hostApprovalsStore = createHostApprovalsStore();
   hostApprovalsStore.publishThreadApprovals(
@@ -1707,18 +1802,26 @@ test("mo-1qcpsl: mixed degraded + local T3 host approvals renders only Approvals
   assert.deepEqual(tabs.map((n) => n.props["data-t3-pill-tab"]), ["approval"], "0-count Momento tabs must be hidden");
   assert.equal(tabs[0].props["data-t3-pill-approval-amber"], "true");
 
-  const retryBtn = findOne(bar, (n) => n.props?.["data-t3-pill-retry"] === "true");
+  const pausedControl = findOne(bar, (n) => n.props?.className === "t3-np-paused-control");
+  assert.ok(pausedControl);
+  const retryBtn = findOne(pausedControl, (n) => n.props?.["data-t3-pill-retry"] === "true");
   assert.ok(retryBtn);
   assert.equal(retryBtn.props["data-t3-pill-load-error"], "true");
-  assert.equal(retryBtn.props.children, "Retry Momento");
-  assert.equal(retryBtn.props.title, "Momento unavailable: Failed to fetch");
+  assert.equal(retryBtn.props.children.type, "svg");
+  assert.equal(findOne(mixedTree, (n) => n.props?.className === "t3-np-paused-reason")?.props?.children, "Reason: Failed to fetch");
 
   assert.ok(findOne(bar, (n) => n.props?.["data-t3-native-voice-dock"] === "true"));
   assert.equal(findOne(bar, (n) => n.props?.["data-t3-pill-toggle"] === "true").props["aria-expanded"], "false");
 
+  const stripOrder = (tree) => findOne(tree, (n) => n.props?.["data-t3-pill-bar"]).props.children
+    .map((n) => n.props["data-t3-pill-tab"] || n.props.className);
+  assert.deepEqual(stripOrder(mixedTree), ["approval", "t3-np-paused-control", "t3-composer-voice-dock t3-np-voice-dock", "ast-chev"]);
+  assert.ok(mixedTree.props.children.some((n) => n.props.role === "tooltip"));
+
   // Expanding via Approvals tab opens the Approvals list first; clicking the row opens the local host approval card.
   tabs[0].props.onClick({ preventDefault() {}, stopPropagation() {} });
   const expandedTree = renderPill();
+  assert.deepEqual(stripOrder(expandedTree), stripOrder(mixedTree), "expansion keeps the same in-flow dock and chevron");
   assert.equal(expandedTree.props["data-expanded"], "true");
   assert.ok(findOne(expandedTree, (n) => n.props?.["data-t3-pill-toggle"] === "true"));
   const detailTree = openApprovalRow(expandedTree, renderPill, "host:req-local-1");
@@ -1786,10 +1889,10 @@ test("mo-1qcpsl: refresh failure with cached Momento items keeps items visible a
   const pausedTree = renderPill();
 
   const errBar = findOne(pausedTree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
-  assert.ok(errBar, "compact sync paused banner must appear when cached items exist");
-  const errTxt = findOne(errBar, (n) => n.props?.className?.includes("t3-np-load-error-text"));
+  assert.ok(errBar, "compact sync paused control must appear when cached items exist");
+  const errTxt = findOne(pausedTree, (n) => n.props?.className?.includes("t3-np-load-error-text"));
   assert.equal(errTxt?.props?.children, "Momento sync paused");
-  assert.equal(errTxt?.props?.title, "Network lost");
+  assert.equal(findOne(pausedTree, (n) => n.props?.className === "t3-np-paused-reason")?.props?.children, "Reason: Network lost");
   assert.ok(findOne(errBar, (n) => n.props?.["data-t3-pill-retry"] === "true"));
 
   const tabs = findNodes(pausedTree, (n) => Boolean(n.props?.["data-t3-pill-tab"]));
@@ -1856,7 +1959,8 @@ test("mo-1qcpsl R1: Retry in flight stays degraded with disabled Retrying button
     assert.equal(bar?.props?.["data-t3-pill-degraded"], "true");
     const inFlightRetryBtn = findOne(inFlightTree, (n) => n.props?.["data-t3-pill-retry"] === "true");
     assert.equal(inFlightRetryBtn?.props?.disabled, true);
-    assert.equal(inFlightRetryBtn?.props?.children, "Retrying…");
+    assert.equal(inFlightRetryBtn?.props?.["aria-label"], "Retrying Momento sync");
+    assert.equal(inFlightRetryBtn?.props?.["aria-busy"], true);
 
     // Settle Retry with partial failure (questions succeed empty, issues fail) -> stale loadError clears.
     mode = "recover";
@@ -7647,6 +7751,19 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
 
     let tree = render();
     assert.equal(tree.props["data-expanded"], "false", `${label}: starts collapsed`);
+
+    // Exercise each counter from a fresh collapse before testing detail navigation.
+    for (const [tab, list] of [["approval", "approvals"], ["input", "questions"], ["own", "tasks"], ["waiting", "tasks"]]) {
+      const clickTab = () => {
+        findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === tab).props.onClick({ preventDefault() {}, stopPropagation() {} });
+        tree = render();
+      };
+      clickTab();
+      assert.ok(findOne(tree, (n) => n.props?.[`data-t3-pill-${list}-list`]), `${label}: ${tab} opens its list`);
+      assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]), null, "no detail was selected");
+      clickTab();
+      assert.equal(tree.props["data-expanded"], "false");
+    }
 
     // 1. Click Approvals tab -> ALWAYS renders list view first, NEVER detail
     findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "approval").props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -13962,7 +14079,7 @@ test("mo-waz2ge/mo-rr0n3q: persistent transient failure exhausts silent retries 
   const pausedTree = renderPill();
   const errBar = findOne(pausedTree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
   assert.ok(errBar);
-  assert.equal(findOne(errBar, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.children, "Momento sync paused");
+  assert.equal(findOne(pausedTree, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.children, "Momento sync paused");
 
   // Recovery clears both the banner and the retry counter.
   shouldFail = false;
@@ -14031,7 +14148,7 @@ test("mo-waz2ge/mo-rr0n3q: auth errors (401/403) surface immediately without sil
     const pausedTree = renderPill();
     const errBar = findOne(pausedTree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
     assert.ok(errBar, `${status} must surface Momento sync paused immediately`);
-    assert.equal(findOne(errBar, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.title, `HTTP ${status}`);
+    assert.equal(pausedReason(pausedTree), `HTTP ${status}`);
 
     host.cleanup();
   }
@@ -14161,10 +14278,7 @@ test("mo-rr0n3q R1-1: feed auth failure (401/403/auth_backoff) is never masked b
     const tree = renderPill();
     const errBar = findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
     assert.ok(errBar, "questions 503 + feed 403 must immediately surface auth banner");
-    assert.equal(
-      findOne(errBar, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.title,
-      "Feed HTTP 403",
-    );
+    assert.equal(pausedReason(tree), "Feed HTTP 403");
     await new Promise((r) => setTimeout(r, 20));
     const callsAfterRender = qCalls;
     await new Promise((r) => setTimeout(r, 650));
@@ -14223,10 +14337,7 @@ test("mo-rr0n3q R1-1: feed auth failure (401/403/auth_backoff) is never masked b
     const tree401 = renderPill();
     const errBar401 = findOne(tree401, (n) => n.props?.["data-t3-pill-load-error"] === "true");
     assert.ok(errBar401, "questions 200 + feed 401 must surface auth banner");
-    assert.equal(
-      findOne(errBar401, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.title,
-      "Feed HTTP 401",
-    );
+    assert.equal(pausedReason(tree401), "Feed HTTP 401");
 
     // Click manual Retry while feed returns 403 and questions returns 200.
     const err403 = new Error("Feed HTTP 403");
@@ -14239,10 +14350,7 @@ test("mo-rr0n3q R1-1: feed auth failure (401/403/auth_backoff) is never masked b
     const tree403 = renderPill();
     const errBar403 = findOne(tree403, (n) => n.props?.["data-t3-pill-load-error"] === "true");
     assert.ok(errBar403, "manual Retry with questions 200 + feed 403 must keep auth banner visible");
-    assert.equal(
-      findOne(errBar403, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.title,
-      "Feed HTTP 403",
-    );
+    assert.equal(pausedReason(tree403), "Feed HTTP 403");
     // Also verify feed auth_backoff with questions 200 surfaces immediately.
     // Wait for any re-render-triggered fetch from non-memoized makeStatefulReact to settle first.
     await new Promise((r) => setTimeout(r, 20));
@@ -14254,10 +14362,7 @@ test("mo-rr0n3q R1-1: feed auth failure (401/403/auth_backoff) is never masked b
     const treeBackoff = renderPill();
     const errBarBackoff = findOne(treeBackoff, (n) => n.props?.["data-t3-pill-load-error"] === "true");
     assert.ok(errBarBackoff, "questions 200 + feed auth_backoff must surface auth banner immediately");
-    assert.equal(
-      findOne(errBarBackoff, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.title,
-      "auth_backoff",
-    );
+    assert.equal(pausedReason(treeBackoff), "auth_backoff");
     host.cleanup();
   }
 });
@@ -14354,10 +14459,7 @@ test("mo-rr0n3q R1-2: overlapping refresh race where older 503 finishes before s
   const tree = renderPill();
   const errBar = findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
   assert.ok(errBar, "newer 403 must surface Momento sync paused banner");
-  assert.equal(
-    findOne(errBar, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.title,
-    "Questions HTTP 403",
-  );
+  assert.equal(pausedReason(tree), "Questions HTTP 403");
   host.cleanup();
 });
 
@@ -14683,10 +14785,7 @@ test("mo-ajjo9e: non-transient 4xx errors (400/404/422) surface immediately with
     const tree = renderPill();
     const errBar = findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
     assert.ok(errBar, `${status} must surface Momento sync paused immediately`);
-    assert.equal(
-      findOne(errBar, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.title,
-      `HTTP ${status}`,
-    );
+    assert.equal(pausedReason(tree), `HTTP ${status}`);
     const callsAfterErr = calls;
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(calls, callsAfterErr, `${status} must not schedule delayed retries`);
@@ -15925,8 +16024,7 @@ test("mo-rr0n3q R2: listQuestionsForThread prioritizes auth and non-transient 4x
     const pausedTree = renderPill();
     const errBar = findOne(pausedTree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
     assert.ok(errBar, `${tc.name}: must surface banner immediately`);
-    const title = findOne(errBar, (n) => n.props?.className?.includes("t3-np-load-error-text"))?.props?.title;
-    assert.equal(title, `HTTP ${tc.expectedStatus}`, `${tc.name}: expected HTTP ${tc.expectedStatus}`);
+    assert.equal(pausedReason(pausedTree), `HTTP ${tc.expectedStatus}`, `${tc.name}: expected HTTP ${tc.expectedStatus}`);
 
     // Flush any effect triggered by renderPill() (makeStatefulReact returns a fresh useCallback ref),
     // then verify no 500ms silent retry timer fires afterward.
@@ -20207,7 +20305,7 @@ test("mo-0zt8p0 R2: SSE 401/403/auth_backoff survives 410, 503 and healthy REST 
       onError(Object.assign(new Error(`SSE HTTP ${status}`), { status }));
       onRefresh();
       await new Promise(setImmediate);
-      assert.ok(findOne(renderPill(), (n) => n.props?.title === err.message),
+      assert.equal(pausedReason(renderPill()), err.message,
         `SSE ${status} and healthy REST must preserve the original ${err.message}`);
     }
 
