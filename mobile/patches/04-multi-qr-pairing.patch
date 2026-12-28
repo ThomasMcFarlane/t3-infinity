@@ -1,0 +1,184 @@
+--- a/apps/mobile/src/features/connection/ConnectionsNewRouteScreen.tsx
++++ b/apps/mobile/src/features/connection/ConnectionsNewRouteScreen.tsx
+@@ -1,5 +1,4 @@
+-import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+-import { useMessages, T, useGT } from "gt-react-native";
++import { T, useGT } from "gt-react-native";
+ import { Button } from "../../components/ui/Button";
+ import { ListRow } from "../../components/ui/ListRow";
+ import * as Dialog from "../../components/ui/Dialog";
+@@ -25,7 +24,8 @@
+ import { SettingsScreen } from "../settings/components/SettingsScreen";
+ import { AppText as Text, AppTextInput, type AppTextInputProps } from "../../components/ui/AppText";
+ import { FrostedCutout } from "../../components/ui/FrostedCutout";
+-import { buildPairingUrl, extractPairingUrlFromQrPayload, parsePairingUrl } from "./pairing";
++import { buildPairingUrl, parsePairingUrl } from "./pairing";
++import { addPairingQrPayloads, pairQueuedEnvironments, publicPairingItems } from "./multi-qr-pairing.mjs";
+ import { useRemoteConnections } from "../../state/use-remote-environment-registry";
+ import { SymbolView } from "../../components/ui/AppSymbol";
+ import { hasCloudPublicConfig } from "../cloud/publicConfig";
+@@ -41,6 +41,13 @@
+ import { workspaceHasColumns } from "../layout/workspace/workspace-selection-store";
+ import { openAccount } from "../layout/account-presentation";
+ 
++type BatchPairingItem = {
++  readonly key: string;
++  readonly label: string;
++  readonly status: "queued" | "pairing" | "paired" | "failed";
++  readonly error: string | null;
++};
++
+ type ConnectionsNewRouteParams = {
+   readonly mode?: string;
+   readonly pairingUrl?: string;
+@@ -92,7 +99,6 @@
+   linked,
+   account,
+ }: PairingFormProps & { readonly account?: "loading" | "signed-in" | "signed-out" }) {
+-  const m = useMessages();
+   const gt = useGT();
+   const { connectionPairingUrl, onChangeConnectionPairingUrl, onConnectPress } =
+     useRemoteConnections();
+@@ -122,7 +128,9 @@
+       mountedRef.current = false;
+     };
+   }, []);
+-  const [scannerLocked, setScannerLocked] = useState(false);
++  const [batchItems, setBatchItems] = useState<ReadonlyArray<BatchPairingItem>>([]);
++  const [batchPairing, setBatchPairing] = useState(false);
++  const batchSecretsRef = useRef<Map<string, string>>(new Map());
+   const showSignIn = account === "signed-out" || account === "loading";
+   const signInFirst = showSignIn && !routeFor && !routePairingUrl;
+   // Wait for a tap when sign-in comes first, and park the camera after a good scan.
+@@ -171,33 +179,37 @@
+     );
+   };
+ 
+-  const handleQrScan = ({ data }: { readonly data: string }) => {
+-    if (scannerLocked) {
+-      return;
+-    }
+-
+-    setScannerLocked(true);
++  const handleQrScan = (result: {
++    readonly data?: string;
++    readonly barcodes?: ReadonlyArray<{ readonly data?: string }>;
++    readonly results?: ReadonlyArray<{ readonly data?: string }>;
++  }) => {
++    const values = result.barcodes ?? result.results ?? (result.data ? [result.data] : []);
++    setBatchItems((current) => {
++      const next = addPairingQrPayloads(current, values);
++      for (const item of next) {
++        if (item.pairingUrl) batchSecretsRef.current.set(item.key, item.pairingUrl);
++      }
++      return publicPairingItems(next) as ReadonlyArray<BatchPairingItem>;
++    });
++  };
+ 
+-    try {
+-      const pairingUrl = extractPairingUrlFromQrPayload(data);
+-      const { host, code } = parsePairingUrl(pairingUrl);
+-      setHostInput(host);
+-      setCodeInput(code);
+-      onChangeConnectionPairingUrl(pairingUrl);
+-      setScannerPaused(true);
+-      setScannerLocked(false);
+-    } catch (error) {
+-      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+-      Dialog.alert(
+-        gt`Invalid QR code`,
+-        error instanceof Error
+-          ? (errorDisplayMessage(error, m) ?? error.message)
+-          : gt`Scanned QR code was not recognized.`,
+-      );
+-      setTimeout(() => {
+-        setScannerLocked(false);
+-      }, 600);
+-    }
++  const handleBatchPair = async () => {
++    if (batchPairing || batchItems.every((item) => item.status === "paired")) return;
++    setBatchPairing(true);
++    setScannerPaused(true);
++    await pairQueuedEnvironments(
++      batchItems.map((item) => ({
++        ...item,
++        pairingUrl: batchSecretsRef.current.get(item.key) ?? "",
++      })),
++      (pairingUrl) => onConnectPress(pairingUrl),
++      (key, update) => {
++        if (update.status === "paired") batchSecretsRef.current.delete(key);
++        setBatchItems((current) => current.map((item) => (item.key === key ? { ...item, ...update } : item)));
++      },
++    );
++    if (mountedRef.current) setBatchPairing(false);
+   };
+ 
+   const handleSubmit = async () => {
+@@ -281,6 +293,15 @@
+             onScan={handleQrScan}
+             onScanPress={() => void handleScanPress()}
+           />
++          <BatchPairingPanel
++            items={batchItems}
++            pairing={batchPairing}
++            onRemove={(key) => {
++              batchSecretsRef.current.delete(key);
++              setBatchItems((current) => current.filter((item) => item.key !== key));
++            }}
++            onPair={() => void handleBatchPair()}
++          />
+ 
+           <View collapsable={false} className="gap-2">
+             <Text className="px-4 text-sm font-t3-medium text-foreground-muted">
+@@ -342,7 +363,11 @@
+ function PairingScanCard(props: {
+   readonly compact: boolean;
+   readonly cameraActive: boolean;
+-  readonly onScan: (result: { readonly data: string }) => void;
++  readonly onScan: (result: {
++    readonly data?: string;
++    readonly barcodes?: ReadonlyArray<{ readonly data?: string }>;
++    readonly results?: ReadonlyArray<{ readonly data?: string }>;
++  }) => void;
+   readonly onScanPress: () => void;
+ }) {
+   const gt = useGT();
+@@ -441,6 +466,38 @@
+   );
+ }
+ 
++function BatchPairingPanel(props: {
++  readonly items: ReadonlyArray<BatchPairingItem>;
++  readonly pairing: boolean;
++  readonly onRemove: (key: string) => void;
++  readonly onPair: () => void;
++}) {
++  const gt = useGT();
++  if (props.items.length === 0) return null;
++  const pending = props.items.filter((item) => item.status !== "paired").length;
++  const label = pending === 0 ? gt`Paired ${props.items.length} environments` : pending === 1 ? gt`Pair 1 environment` : gt`Pair ${pending} environments`;
++  return (
++    <View collapsable={false} className="gap-2 rounded-[22px] bg-grouped-card px-4 py-3">
++      <View className="flex-row flex-wrap gap-2">
++        {props.items.map((item) => (
++          <View key={item.key} className="min-w-0 max-w-full flex-row items-center gap-1 rounded-full bg-secondary px-2.5 py-1">
++            <Text numberOfLines={1} ellipsizeMode="tail" className="max-w-[220px] text-sm text-foreground">{item.label}</Text>
++            <Pressable accessibilityRole="button" accessibilityLabel={gt`Remove ${{ name: item.label }}`} hitSlop={8} onPress={() => props.onRemove(item.key)}>
++              <Text className="text-base text-foreground-muted">×</Text>
++            </Pressable>
++            {item.status === "pairing" ? <Text className="text-xs text-foreground-muted">{gt`Pairing…`}</Text> : null}
++            {item.status === "paired" ? <Text className="text-xs text-positive-foreground">{gt`Paired`}</Text> : null}
++            {item.status === "failed" ? <Text className="max-w-[160px] text-xs text-danger-foreground" numberOfLines={1}>{gt`Failed: ${item.error ?? gt`Unknown error`}`}</Text> : null}
++          </View>
++        ))}
++      </View>
++      <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={props.pairing || pending === 0} onPress={props.onPair} className={cn("items-center rounded-full px-4 py-3", props.pairing || pending === 0 ? "bg-secondary opacity-60" : "bg-accent")}>
++        <Text className={cn("font-t3-medium text-sm", props.pairing || pending === 0 ? "text-foreground-muted" : "text-accent-foreground")}>{label}</Text>
++      </Pressable>
++    </View>
++  );
++}
++
+ function T3ConnectSection() {
+   const { connectedEnvironments, onSetEnvironmentEnabled, onRemoveEnvironmentPress } =
+     useRemoteConnections();
