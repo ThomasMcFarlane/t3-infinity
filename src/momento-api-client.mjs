@@ -2536,6 +2536,16 @@ export const MAX_MARKDOWN_REVIEW_CONTEXT_CHARS = 120;
 export const MAX_MARKDOWN_REVIEW_ID_CHARS = 64;
 export const GENERAL_COMMENT_QUOTE = "General comment";
 
+/**
+ * Keep Momento question records as structured data while normalising the
+ * container object. In particular, `created_at` must survive REST pagination,
+ * cache reads, and callers that add their own fields to a question record.
+ */
+export function normalizeMomentoQuestion(question) {
+  if (!question || typeof question !== "object" || Array.isArray(question)) return question;
+  return { ...question };
+}
+
 const SHARED_TEXT_ENCODER = typeof TextEncoder === "function" ? new TextEncoder() : null;
 
 /**
@@ -3567,7 +3577,7 @@ export function createMomentoApiClient({
           const id = item?.id;
           if (id && seenIds.has(id)) continue;
           if (id) seenIds.add(id);
-          collected.push(item);
+          collected.push(normalizeMomentoQuestion(item));
           addedCount += 1;
         }
         const nextCursor = typeof data?.next_cursor === "string" && data.next_cursor.trim()
@@ -3947,7 +3957,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     if (typeof id !== "string" || !id.trim()) {
       throw new Error("Question ID is required.");
     }
-    return authedJson(`/api/v1/questions/${encodeURIComponent(id.trim())}`, { method: "GET", signal });
+    return normalizeMomentoQuestion(await authedJson(`/api/v1/questions/${encodeURIComponent(id.trim())}`, { method: "GET", signal }));
   }
 
   async function uploadQuestionAttachment(id, file, filename = undefined, signal = undefined) {
