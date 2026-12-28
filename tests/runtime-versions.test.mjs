@@ -1810,3 +1810,202 @@ describe("runtime candidate quality and explicit URLs", () => {
     assert.deepEqual(calls, ["http://127.0.0.1:3773/custom/runtime-versions"]);
   });
 });
+
+describe("node disk usage, multi-disk array, and t3Version (mo-p9c4y9)", () => {
+  const GiB = 1024 * 1024 * 1024;
+  const TiB = 1024 * GiB;
+
+  test("normalizes backend contract fields (diskMountpoint, diskAvailableBytes, disks[], t3Version, t3Image)", () => {
+    const payload = normalizeRuntimeVersionsPayload({
+      latest: { agentRuntimeDigest: null, agentGuard: null, ais: null, clis: {}, updatedAt: null },
+      threads: {},
+      nodes: {
+        hq0: {
+          cpuPercent: 25,
+          memoryPercent: 50,
+          diskUsedBytes: 400 * GiB,
+          diskAvailableBytes: 600 * GiB,
+          diskTotalBytes: 1000 * GiB,
+          diskPercent: 40,
+          diskMountpoint: "/home/Storage/Projects/repositories",
+          disks: [
+            {
+              mountpoint: "/home/Storage/Projects/repositories",
+              usedBytes: 400 * GiB,
+              availableBytes: 600 * GiB,
+              totalBytes: 1000 * GiB,
+              percent: 40,
+            },
+            {
+              mountpoint: "/",
+              usedBytes: 45 * GiB,
+              availableBytes: 55 * GiB,
+              totalBytes: 100 * GiB,
+              percent: 45,
+            },
+          ],
+          t3Version: "0.1.19",
+          t3Image: "ghcr.io/pingdotgg/t3code:0.1.19",
+        },
+        // Deduplicates duplicate mountpoint from flat + disks array
+        hq1: {
+          diskUsedBytes: 20 * GiB,
+          diskAvailableBytes: 80 * GiB,
+          diskTotalBytes: 100 * GiB,
+          diskPercent: 20,
+          diskMountpoint: "/",
+          disks: [
+            { mountpoint: "/", usedBytes: 20 * GiB, availableBytes: 80 * GiB, totalBytes: 100 * GiB, percent: 20 },
+          ],
+        },
+        // Derives total/percent from used + freeBytes fallback and supports TiB formatting
+        hq2: {
+          agentDisk: {
+            mount: "/data/agents",
+            label: "Agent Pool",
+            usedBytes: 1.5 * TiB,
+            freeBytes: 0.5 * TiB,
+          },
+          serverVersion: "0.1.17",
+        },
+        // Partial free-only disk keeps record without crashing
+        hq3: {
+          diskFreeBytes: 12 * GiB,
+        },
+      },
+    });
+
+    assert.ok(payload.nodes);
+    const hq0 = payload.nodes.hq0;
+    assert.equal(hq0.t3Version, "0.1.19");
+    assert.equal(hq0.t3Image, "ghcr.io/pingdotgg/t3code:0.1.19");
+    assert.equal(hq0.disks.length, 2);
+    assert.equal(hq0.agentDisk.label, "Agent Disk");
+    assert.equal(hq0.agentDisk.mountpoint, "/home/Storage/Projects/repositories");
+    assert.equal(hq0.agentDisk.percent, 40);
+    assert.equal(hq0.disk.label, "Disk");
+    assert.equal(hq0.disk.mountpoint, "/");
+    assert.equal(hq0.disk.percent, 45);
+
+    assert.equal(payload.nodes.hq1.disks.length, 1);
+    assert.equal(payload.nodes.hq1.disk.mountpoint, "/");
+
+    assert.equal(payload.nodes.hq2.t3Version, "0.1.17");
+    assert.equal(payload.nodes.hq2.agentDisk.label, "Agent Pool");
+    assert.equal(payload.nodes.hq2.agentDisk.totalBytes, 2 * TiB);
+    assert.equal(payload.nodes.hq2.agentDisk.percent, 75);
+
+    assert.equal(payload.nodes.hq3.disks.length, 1);
+    assert.equal(payload.nodes.hq3.disks[0].freeBytes, 12 * GiB);
+    assert.equal(payload.nodes.hq3.disks[0].percent, null);
+  });
+
+  test("Thread Details and sidebar tooltip render node disk bars, t3Version, and digest/provider fallback", async () => {
+    const payload = {
+      latest: { agentRuntimeDigest: null, agentGuard: null, ais: null, clis: {}, updatedAt: null },
+      nodes: {
+        hq0: {
+          cpuPercent: 18,
+          memoryPercent: 42,
+          diskUsedBytes: 180 * GiB,
+          diskAvailableBytes: 320 * GiB,
+          diskTotalBytes: 500 * GiB,
+          diskPercent: 36,
+          diskMountpoint: "/home/Storage/Projects/repositories",
+          disks: [
+            {
+              mountpoint: "/home/Storage/Projects/repositories",
+              usedBytes: 180 * GiB,
+              availableBytes: 320 * GiB,
+              totalBytes: 500 * GiB,
+              percent: 36,
+            },
+            {
+              mountpoint: "/",
+              usedBytes: 91 * GiB,
+              availableBytes: 9 * GiB,
+              totalBytes: 100 * GiB,
+              percent: 91,
+            },
+          ],
+          t3Version: "0.1.19",
+          t3Image: "ghcr.io/pingdotgg/t3code:0.1.19",
+        },
+      },
+      threads: {
+        "thread-disk": {
+          podName: "agent-run-c398059640",
+          node: "hq0",
+          provider: "gemini",
+          podStartedAt: "2026-12-28T18:41:49Z",
+          agentRuntimeDigest: "sha256:91b04a167bee65520886d51dc940a8592d4f7772d8c70ed71821d42034684fe4",
+          agentGuard: null,
+          ais: null,
+          cli: { name: "agy", version: null },
+          updateAvailable: false,
+          restartRequired: false,
+          outdatedComponents: [],
+          resources: {
+            cpuUsedMillicores: 250,
+            cpuLimitMillicores: 4000,
+            cpuPercent: 6.25,
+            memoryUsedBytes: 716595200,
+            memoryLimitBytes: 4294967296,
+            memoryPercent: 16.68,
+            raised: false,
+            updatedAt: "2026-12-28T18:59:56Z",
+          },
+        },
+      },
+    };
+
+    const store = getRuntimeVersionsStore();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => Response.json(payload);
+    try {
+      store.setRemoteOrigins(["https://t3.hq0.dynacom.dev"]);
+      await store.refresh();
+
+      const fakeReact = {
+        useSyncExternalStore: (_sub, getSnap) => getSnap(),
+        useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+        useEffect: () => {},
+      };
+      const mkEl = (type, props, key) => ({ type, props: props || {}, key });
+      const Tooltip = createRuntimeTooltipComponent(fakeReact, mkEl);
+      const Details = createRuntimeDetailsComponent(fakeReact, mkEl, mkEl, null);
+
+      const collectAllText = (n) => {
+        if (n === null || n === undefined || typeof n === "boolean") return "";
+        if (typeof n === "string" || typeof n === "number") return String(n);
+        if (Array.isArray(n)) return n.map(collectAllText).join(" ");
+        if (n.props && n.props.children !== undefined) return collectAllText(n.props.children);
+        return "";
+      };
+
+      const tip = Tooltip({ threadId: "thread-disk" });
+      assert.ok(tip);
+      const tipText = collectAllText(tip);
+      assert.match(tipText, /T3 0\.1\.19/);
+      assert.match(tipText, /img 91b04a167bee/);
+      assert.match(tipText, /agy/);
+      assert.match(tipText, /Agent Disk/);
+      assert.match(tipText, /180 GiB · 320 GiB free/);
+      assert.match(tipText, /91 GiB · 9 GiB free/);
+
+      const details = Details({ threadId: "thread-disk" });
+      assert.ok(details);
+      const detText = collectAllText(details);
+      assert.match(detText, /T3 server/);
+      assert.match(detText, /0\.1\.19/);
+      assert.match(detText, /91b04a167bee/);
+      assert.match(detText, /180 \/ 500 GiB · 320 GiB free/);
+      assert.match(detText, /91 \/ 100 GiB · 9 GiB free/);
+      assert.match(detText, /91%/);
+    } finally {
+      globalThis.fetch = origFetch;
+      store.stop();
+      store.setRemoteOrigins([]);
+    }
+  });
+});

@@ -28,6 +28,12 @@ import {
   isLoopbackHost,
   getResourceBarState,
   formatResourcePercent,
+  formatDiskSummary,
+  formatDiskUsage,
+  formatBytes,
+  normalizeNodeDisks,
+  resolveNodeT3Version,
+  resolveNodeT3Image,
 } from "./runtime-versions.mjs";
 
 export const STORAGE_KEY_OPEN = "t3-infinity:environments-drawer:open";
@@ -322,7 +328,8 @@ function computePercent(used, total) {
 }
 
 /**
- * Extract normalized CPU/RAM usage metrics from a single node/environment telemetry record.
+ * Extract normalized CPU/RAM/Disk/version metrics from a single node/environment telemetry record.
+ * Omits disk/version keys when absent to keep legacy CPU/RAM-only records minimal.
  */
 export function normalizeNodeTelemetry(raw) {
   if (!raw || typeof raw !== "object") return null;
@@ -346,12 +353,31 @@ export function normalizeNodeTelemetry(raw) {
     computePercent(raw.memory?.usedBytes, raw.memory?.totalBytes) ??
     computePercent(raw.ram?.usedBytes, raw.ram?.totalBytes);
 
-  if (cpuPercent === null && memoryPercent === null) return null;
+  const disks = normalizeNodeDisks(raw);
+  const t3Version = resolveNodeT3Version(raw);
+  const t3Image = resolveNodeT3Image(raw);
 
-  return {
+  if (cpuPercent === null && memoryPercent === null && disks.length === 0 && !t3Version && !t3Image) {
+    return null;
+  }
+
+  const result = {
     cpuPercent,
     memoryPercent,
   };
+  if (disks.length > 0) {
+    result.disks = disks;
+    const agentDisk = disks.find((d) =>
+      d.id === "agent-disk" || /agent/i.test(d.id) || /agent/i.test(d.label),
+    ) ?? null;
+    result.disk = disks.find((d) => d !== agentDisk) ?? disks[0] ?? null;
+    if (agentDisk) {
+      result.agentDisk = agentDisk;
+    }
+  }
+  if (t3Version) result.t3Version = t3Version;
+  if (t3Image) result.t3Image = t3Image;
+  return result;
 }
 
 /**
@@ -1043,32 +1069,67 @@ export function createEnvironmentsDrawerComponents({
     });
   }
 
-  function renderMetricBar(labelText, percent, testId) {
+  function renderMetricBar(labelText, percent, testId, { detailText = null, title = undefined, compactLabel = false } = {}) {
     const tone = getMetricBarTone(percent);
     const pctText = formatMetricPercent(percent);
     const widthPct = percent === null ? 0 : Math.min(100, Math.max(0, Math.round(percent)));
     return jsxs("div", {
-      className: "t3i-env-drawer__metric",
+      className: `t3i-env-drawer__metric-group${detailText ? " t3i-env-drawer__metric-group--detailed" : ""}`,
       "data-t3i-env-metric": testId,
+      title,
       children: [
-        jsx("span", { className: "t3i-env-drawer__metric-label", children: labelText }),
-        jsx("span", {
-          className: "t3i-env-drawer__metric-track",
-          role: percent === null ? undefined : "progressbar",
-          "aria-label": percent === null ? undefined : `${labelText} usage`,
-          "aria-valuenow": percent === null ? undefined : widthPct,
-          "aria-valuemin": percent === null ? undefined : 0,
-          "aria-valuemax": percent === null ? undefined : 100,
-          children: jsx("span", {
-            className: `t3i-env-drawer__metric-fill t3i-env-drawer__metric-fill--${tone}`,
-            style: { width: `${widthPct}%` },
-          }),
+        jsxs("div", {
+          className: "t3i-env-drawer__metric",
+          children: [
+            jsx("span", {
+              className: `t3i-env-drawer__metric-label${compactLabel ? " t3i-env-drawer__metric-label--wide" : ""}`,
+              children: labelText,
+            }),
+            jsx("span", {
+              className: "t3i-env-drawer__metric-track",
+              role: percent === null ? undefined : "progressbar",
+              "aria-label": percent === null ? undefined : `${labelText} usage`,
+              "aria-valuenow": percent === null ? undefined : widthPct,
+              "aria-valuemin": percent === null ? undefined : 0,
+              "aria-valuemax": percent === null ? undefined : 100,
+              children: jsx("span", {
+                className: `t3i-env-drawer__metric-fill t3i-env-drawer__metric-fill--${tone}`,
+                style: { width: `${widthPct}%` },
+              }),
+            }),
+            jsx("span", {
+              className: "t3i-env-drawer__metric-value",
+              children: pctText,
+            }),
+          ],
         }),
-        jsx("span", {
-          className: "t3i-env-drawer__metric-value",
-          children: pctText,
-        }),
+        detailText
+          ? jsx("div", {
+              className: "t3i-env-drawer__metric-detail",
+              children: detailText,
+            })
+          : null,
       ],
+    });
+  }
+
+  function renderDiskMetricBars(disks) {
+    if (!Array.isArray(disks) || disks.length === 0) return [];
+    return disks.map((disk) => {
+      const label = disk.label || "Disk";
+      const shortLabel = /^agent disk$/i.test(label) ? "Agent" : (label.length > 8 ? label.slice(0, 8) : label);
+      const detailText = formatDiskSummary(disk, { compact: false });
+      const usageStr = formatDiskUsage(disk);
+      const freeStr = disk.freeBytes !== null ? `${formatBytes(disk.freeBytes)} free` : null;
+      const pctStr = disk.percent !== null ? `${Math.round(disk.percent)}%` : "unknown";
+      const mountPart = disk.mount ? ` [${disk.mount}]` : "";
+      const titleParts = [usageStr, freeStr].filter(Boolean).join(", ");
+      const title = `${label}${mountPart}: ${titleParts || "unknown"} (${pctStr})`;
+      return renderMetricBar(shortLabel, disk.percent, `disk-${disk.id}`, {
+        detailText,
+        title,
+        compactLabel: shortLabel.length > 3,
+      });
     });
   }
 
@@ -1201,6 +1262,16 @@ export function createEnvironmentsDrawerComponents({
                                 className: "t3i-env-drawer__label",
                                 children: item.label,
                               }),
+                              item.connected && item.telemetry?.t3Version
+                                ? jsx("span", {
+                                    className: "t3i-env-drawer__version",
+                                    "data-t3i-env-version": item.environmentId,
+                                    title: item.telemetry.t3Image
+                                      ? `T3 server ${item.telemetry.t3Version} (${item.telemetry.t3Image})`
+                                      : `T3 server ${item.telemetry.t3Version}`,
+                                    children: item.telemetry.t3Version,
+                                  })
+                                : null,
                               showRetryLink
                                 ? jsx("button", {
                                     type: "button",
@@ -1219,8 +1290,13 @@ export function createEnvironmentsDrawerComponents({
                             ? jsxs("div", {
                                 className: "t3i-env-drawer__metrics",
                                 children: [
-                                  renderMetricBar("CPU", item.telemetry.cpuPercent, "cpu"),
-                                  renderMetricBar("RAM", item.telemetry.memoryPercent, "ram"),
+                                  item.telemetry.cpuPercent !== null
+                                    ? renderMetricBar("CPU", item.telemetry.cpuPercent, "cpu")
+                                    : null,
+                                  item.telemetry.memoryPercent !== null
+                                    ? renderMetricBar("RAM", item.telemetry.memoryPercent, "ram")
+                                    : null,
+                                  ...renderDiskMetricBars(item.telemetry.disks),
                                 ],
                               })
                             : null,

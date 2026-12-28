@@ -76,11 +76,13 @@ function resolvePercent(rawPercent, used, limit) {
 }
 
 function trimDecimal(value, maxDecimals) {
-  return value.toFixed(maxDecimals).replace(/\.?0+$/, "");
+  const fixed = value.toFixed(maxDecimals);
+  return maxDecimals > 0 ? fixed.replace(/\.?0+$/, "") : fixed;
 }
 
 const BYTES_PER_MIB = 1024 * 1024;
 const BYTES_PER_GIB = 1024 * 1024 * 1024;
+const BYTES_PER_TIB = 1024 * 1024 * 1024 * 1024;
 
 function formatCpuCoresValue(millicores) {
   const cores = millicores / 1000;
@@ -103,14 +105,103 @@ export function formatCpuUsage(usedMillicores, limitMillicores) {
 }
 
 function formatMemoryValue(bytes) {
+  if (bytes >= BYTES_PER_TIB) {
+    const tib = bytes / BYTES_PER_TIB;
+    return `${trimDecimal(tib, tib >= 10 ? 1 : 2)} TiB`;
+  }
   if (bytes >= BYTES_PER_GIB) {
     const gib = bytes / BYTES_PER_GIB;
-    return `${trimDecimal(gib, gib >= 10 ? 1 : 2)} GiB`;
+    return `${trimDecimal(gib, gib >= 100 ? 0 : gib >= 10 ? 1 : 2)} GiB`;
   }
   if (bytes > 0 && bytes < BYTES_PER_MIB) {
     return "<1 MiB";
   }
+  if (bytes === 0) {
+    return "0 B";
+  }
   return `${Math.round(bytes / BYTES_PER_MIB)} MiB`;
+}
+
+/**
+ * Format a byte count compactly using binary units (TiB, GiB, MiB, B).
+ */
+export function formatBytes(bytes) {
+  const value = toNonNegativeNumber(bytes);
+  if (value === null) return null;
+  return formatMemoryValue(value);
+}
+
+function formatBytePair(usedBytes, totalBytes) {
+  if (totalBytes >= BYTES_PER_TIB && usedBytes >= BYTES_PER_TIB) {
+    const u = usedBytes / BYTES_PER_TIB;
+    const t = totalBytes / BYTES_PER_TIB;
+    return `${trimDecimal(u, u >= 10 ? 1 : 2)} / ${trimDecimal(t, t >= 10 ? 1 : 2)} TiB`;
+  }
+  if (
+    totalBytes >= BYTES_PER_GIB && usedBytes >= BYTES_PER_GIB
+    && totalBytes < BYTES_PER_TIB && usedBytes < BYTES_PER_TIB
+  ) {
+    const u = usedBytes / BYTES_PER_GIB;
+    const t = totalBytes / BYTES_PER_GIB;
+    return `${trimDecimal(u, u >= 100 ? 0 : u >= 10 ? 1 : 2)} / ${trimDecimal(t, t >= 100 ? 0 : t >= 10 ? 1 : 2)} GiB`;
+  }
+  if (totalBytes < BYTES_PER_GIB && usedBytes < BYTES_PER_GIB && totalBytes >= BYTES_PER_MIB) {
+    const u = usedBytes > 0 && usedBytes < BYTES_PER_MIB ? "<1" : String(Math.round(usedBytes / BYTES_PER_MIB));
+    const t = String(Math.round(totalBytes / BYTES_PER_MIB));
+    return `${u} / ${t} MiB`;
+  }
+  return `${formatMemoryValue(usedBytes)} / ${formatMemoryValue(totalBytes)}`;
+}
+
+/**
+ * Format disk usage as "used / total" (or whichever fields are available).
+ */
+export function formatDiskUsage(disk) {
+  if (!isPlainObject(disk)) return null;
+  const used = toNonNegativeNumber(disk.usedBytes);
+  const total = toNonNegativeNumber(disk.totalBytes);
+  const free = toNonNegativeNumber(disk.freeBytes);
+  if (total !== null && total > 0) {
+    if (used !== null) {
+      return formatBytePair(used, total);
+    }
+    return `— / ${formatMemoryValue(total)}`;
+  }
+  if (used !== null) {
+    return `${formatMemoryValue(used)} used`;
+  }
+  if (free !== null) {
+    return `${formatMemoryValue(free)} free`;
+  }
+  return null;
+}
+
+/**
+ * Format a compact disk summary string containing used / free / total when present.
+ * Example: "142 / 500 GiB · 358 GiB free"
+ */
+export function formatDiskSummary(disk, { compact = false } = {}) {
+  if (!isPlainObject(disk)) return null;
+  const used = toNonNegativeNumber(disk.usedBytes);
+  const total = toNonNegativeNumber(disk.totalBytes);
+  const free = toNonNegativeNumber(disk.freeBytes);
+  const usage = formatDiskUsage(disk);
+  const freeText = free !== null ? `${formatMemoryValue(free)} free` : null;
+  if (compact) {
+    if (used !== null && free !== null) {
+      return `${formatMemoryValue(used)} · ${freeText}`;
+    }
+    if (usage) return usage;
+    if (freeText) return freeText;
+    return null;
+  }
+  if (usage && freeText && (total !== null && total > 0)) {
+    return `${usage} · ${freeText}`;
+  }
+  if (used !== null && free !== null) {
+    return `${formatMemoryValue(used)} used · ${freeText}`;
+  }
+  return usage ?? freeText ?? null;
 }
 
 /**
@@ -595,6 +686,212 @@ function normalizeThreadEntry(raw) {
   };
 }
 
+function slugifyDiskId(value, fallback = "disk") {
+  const cleaned = String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned || fallback;
+}
+
+/**
+ * Normalize a single disk telemetry object, deriving missing used/free/total
+ * when two of the three byte counts are present.
+ */
+export function normalizeDiskEntry(raw, defaults = {}) {
+  if (!isPlainObject(raw)) return null;
+  const rawUsed = toNonNegativeNumber(raw.usedBytes);
+  const rawFree = toNonNegativeNumber(raw.freeBytes) ?? toNonNegativeNumber(raw.availableBytes);
+  const rawTotal =
+    toNonNegativeNumber(raw.totalBytes)
+    ?? toNonNegativeNumber(raw.limitBytes)
+    ?? toNonNegativeNumber(raw.sizeBytes);
+
+  let totalBytes = rawTotal !== null && rawTotal > 0 ? rawTotal : null;
+  if (totalBytes === null && rawUsed !== null && rawFree !== null && rawUsed + rawFree > 0) {
+    totalBytes = rawUsed + rawFree;
+  }
+  const freeBytes =
+    rawFree !== null
+      ? rawFree
+      : totalBytes !== null && rawUsed !== null
+        ? Math.max(0, totalBytes - rawUsed)
+        : null;
+  const usedBytes =
+    rawUsed !== null
+      ? rawUsed
+      : totalBytes !== null && freeBytes !== null
+        ? Math.max(0, totalBytes - freeBytes)
+        : null;
+
+  const percent = resolvePercent(raw.percent ?? raw.usedPercent, usedBytes, totalBytes);
+
+  if (percent === null && usedBytes === null && freeBytes === null && totalBytes === null) {
+    return null;
+  }
+
+  const mount =
+    nonEmptyString(raw.mountpoint)
+    ?? nonEmptyString(raw.mount)
+    ?? nonEmptyString(raw.mountPath)
+    ?? nonEmptyString(raw.path)
+    ?? nonEmptyString(defaults.mount);
+  const label =
+    nonEmptyString(raw.label)
+    ?? nonEmptyString(raw.name)
+    ?? nonEmptyString(defaults.label)
+    ?? (mount === "/" ? "Disk" : mount)
+    ?? "Disk";
+  const id =
+    nonEmptyString(raw.id)
+    ?? nonEmptyString(defaults.id)
+    ?? slugifyDiskId(label !== "Disk" ? label : (mount ?? "disk"));
+
+  return {
+    id,
+    label,
+    mount,
+    mountpoint: mount,
+    usedBytes,
+    freeBytes,
+    totalBytes,
+    percent,
+  };
+}
+
+function defaultLabelForMount(mount, primaryMountpoint) {
+  if (primaryMountpoint && mount && mount.toLowerCase() === primaryMountpoint.toLowerCase()) {
+    return mount === "/" ? "Disk" : "Agent Disk";
+  }
+  if (mount === "/") return "Disk";
+  if (mount) {
+    const parts = mount.split("/").filter(Boolean);
+    const tail = parts[parts.length - 1];
+    if (tail) return tail;
+  }
+  return "Disk";
+}
+
+/**
+ * Normalize primary disk, agentDisk, flat disk* / agentDisk* fields, and multi-disk
+ * arrays from a node telemetry object without hardcoding mount paths or caps.
+ */
+export function normalizeNodeDisks(raw) {
+  if (!isPlainObject(raw)) return [];
+  const primaryMountpoint =
+    nonEmptyString(raw.diskMountpoint)
+    ?? nonEmptyString(raw.diskMount)
+    ?? nonEmptyString(raw.disk?.mountpoint)
+    ?? nonEmptyString(raw.disk?.mount);
+
+  const disks = [];
+  const seenMounts = new Set();
+  const seenIds = new Set();
+
+  function addDisk(entry) {
+    if (!entry) return;
+    const mountKey = entry.mount ? entry.mount.toLowerCase() : null;
+    if (mountKey && seenMounts.has(mountKey)) return;
+    const idKey = entry.id.toLowerCase();
+    if (!mountKey && seenIds.has(idKey)) return;
+    if (mountKey) seenMounts.add(mountKey);
+    seenIds.add(idKey);
+    disks.push(entry);
+  }
+
+  // Prefer explicit per-disk array order when provided, using primaryMountpoint
+  // to label the primary agent storage mount cleanly without hardcoding paths.
+  if (isPlainObject(raw.disk)) {
+    const m = nonEmptyString(raw.disk.mountpoint) ?? nonEmptyString(raw.disk.mount) ?? primaryMountpoint;
+    addDisk(normalizeDiskEntry(raw.disk, {
+      id: "disk",
+      label: defaultLabelForMount(m, primaryMountpoint),
+      mount: m,
+    }));
+  }
+
+  const flatDiskMount = nonEmptyString(raw.diskMountpoint) ?? nonEmptyString(raw.diskMount);
+  const flatDisk = normalizeDiskEntry({
+    usedBytes: raw.diskUsedBytes,
+    freeBytes: raw.diskFreeBytes,
+    availableBytes: raw.diskAvailableBytes,
+    totalBytes: raw.diskTotalBytes,
+    limitBytes: raw.diskLimitBytes,
+    percent: raw.diskPercent,
+    usedPercent: raw.diskUsedPercent,
+    mountpoint: flatDiskMount,
+    label: nonEmptyString(raw.diskLabel) ?? defaultLabelForMount(flatDiskMount, primaryMountpoint),
+  }, {
+    id: flatDiskMount && flatDiskMount !== "/" ? "agent-disk" : "disk",
+    label: defaultLabelForMount(flatDiskMount, primaryMountpoint),
+    mount: flatDiskMount,
+  });
+  addDisk(flatDisk);
+
+  if (isPlainObject(raw.agentDisk)) {
+    addDisk(normalizeDiskEntry(raw.agentDisk, { id: "agent-disk", label: "Agent Disk" }));
+  }
+  const flatAgentDisk = normalizeDiskEntry({
+    usedBytes: raw.agentDiskUsedBytes,
+    freeBytes: raw.agentDiskFreeBytes,
+    availableBytes: raw.agentDiskAvailableBytes,
+    totalBytes: raw.agentDiskTotalBytes,
+    limitBytes: raw.agentDiskLimitBytes,
+    percent: raw.agentDiskPercent,
+    usedPercent: raw.agentDiskUsedPercent,
+    mountpoint: raw.agentDiskMountpoint ?? raw.agentDiskMount,
+    label: raw.agentDiskLabel,
+  }, { id: "agent-disk", label: "Agent Disk" });
+  addDisk(flatAgentDisk);
+
+  if (Array.isArray(raw.disks)) {
+    for (let i = 0; i < raw.disks.length; i += 1) {
+      const item = raw.disks[i];
+      if (!isPlainObject(item)) continue;
+      const itemMount = nonEmptyString(item.mountpoint) ?? nonEmptyString(item.mount) ?? nonEmptyString(item.mountPath) ?? nonEmptyString(item.path);
+      const isPrimary = Boolean(primaryMountpoint && itemMount && itemMount.toLowerCase() === primaryMountpoint.toLowerCase());
+      const defaultLabel = nonEmptyString(item.label) ?? nonEmptyString(item.name) ?? defaultLabelForMount(itemMount, primaryMountpoint);
+      const defaultId = isPrimary && itemMount !== "/"
+        ? "agent-disk"
+        : itemMount === "/"
+          ? "disk"
+          : slugifyDiskId(item.label ?? item.name ?? itemMount ?? `disk-${i + 1}`, `disk-${i + 1}`);
+      addDisk(normalizeDiskEntry(item, { label: defaultLabel, id: defaultId, mount: itemMount }));
+    }
+  }
+
+  return disks;
+}
+
+/**
+ * Extract an optional T3 server version string from a node telemetry object.
+ */
+export function resolveNodeT3Version(raw) {
+  if (!isPlainObject(raw)) return null;
+  return (
+    nonEmptyString(raw.t3Version)
+    ?? nonEmptyString(raw.serverVersion)
+    ?? nonEmptyString(raw.version)
+  );
+}
+
+/**
+ * Extract an optional T3 server image string from a node telemetry object.
+ */
+export function resolveNodeT3Image(raw) {
+  if (!isPlainObject(raw)) return null;
+  return nonEmptyString(raw.t3Image) ?? nonEmptyString(raw.serverImage);
+}
+
+function findAgentDisk(disks) {
+  return disks.find((d) =>
+    d.id === "agent-disk"
+    || /agent/i.test(d.id)
+    || /agent/i.test(d.label),
+  ) ?? null;
+}
+
 function normalizeNodes(raw) {
   if (!isPlainObject(raw)) return null;
   const nodes = Object.create(null);
@@ -624,7 +921,13 @@ function normalizeNodes(raw) {
           ? clampPercent((memoryUsedBytes / memoryLimitBytes) * 100)
           : null;
 
-    if (cpuPercent === null && memoryPercent === null) continue;
+    const disks = normalizeNodeDisks(entry);
+    const t3Version = resolveNodeT3Version(entry);
+    const t3Image = resolveNodeT3Image(entry);
+
+    if (cpuPercent === null && memoryPercent === null && disks.length === 0 && !t3Version && !t3Image) continue;
+    const agentDisk = findAgentDisk(disks);
+    const disk = disks.find((d) => d !== agentDisk) ?? disks[0] ?? null;
     nodes[trimmedKey] = {
       cpuPercent,
       cpuUsedMillicores: hasCpuLimits ? cpuUsedMillicores : null,
@@ -632,6 +935,11 @@ function normalizeNodes(raw) {
       memoryPercent,
       memoryUsedBytes: hasMemLimits ? memoryUsedBytes : null,
       memoryLimitBytes: hasMemLimits ? memoryLimitBytes : null,
+      disks,
+      disk,
+      agentDisk,
+      t3Version,
+      t3Image,
       updatedAt: nonEmptyString(entry.updatedAt),
     };
     count += 1;
@@ -770,8 +1078,33 @@ function resolveThreadEntry(snapshot, threadId, environmentId) {
   if (!match) return null;
   const { thread, source } = match;
   const { latest } = source.payload;
+  const nodeKey = nonEmptyString(thread.node);
+  const envKey = nonEmptyString(thread.environmentId) ?? target;
+  const nodeMaps = [source.payload.nodes, snapshot.nodes].filter(isPlainObject);
+  let node = null;
+  for (const map of nodeMaps) {
+    for (const candidate of [nodeKey, envKey]) {
+      if (!candidate) continue;
+      if (Object.hasOwn(map, candidate)) {
+        node = map[candidate];
+        break;
+      }
+      const lower = candidate.toLowerCase();
+      for (const k of Object.keys(map)) {
+        if (k.toLowerCase() === lower) {
+          node = map[k];
+          break;
+        }
+      }
+      if (node) break;
+    }
+    if (node) break;
+  }
   return {
-    thread, latest, status: getRuntimeStatus(thread, latest),
+    thread,
+    latest,
+    node,
+    status: getRuntimeStatus(thread, latest),
     receivedAtMs: source.receivedAtMs ?? snapshot.receivedAtMs ?? null,
   };
 }
@@ -1099,6 +1432,35 @@ function buildResourceItems(resources) {
   return items;
 }
 
+function buildNodeDiskItems(node, { compact = false } = {}) {
+  const disks = Array.isArray(node?.disks) ? node.disks : [];
+  if (disks.length === 0) return [];
+  const items = [];
+  for (const disk of disks) {
+    if (!isPlainObject(disk)) continue;
+    const usageText = compact ? (formatDiskSummary(disk, { compact: true }) ?? "—") : null;
+    const detailText = compact ? null : (formatDiskSummary(disk, { compact: false }) ?? "—");
+    const pct = disk.percent;
+    const pctExact = pct !== null ? `${trimDecimal(pct, 2)}%` : "unknown";
+    const detailParts = [formatDiskUsage(disk)];
+    if (disk.freeBytes !== null) detailParts.push(`${formatMemoryValue(disk.freeBytes)} free`);
+    const detailStr = detailParts.filter(Boolean).join(", ");
+    const mountSuffix = disk.mount ? ` [${disk.mount}]` : "";
+    items.push({
+      id: `disk-${disk.id}`,
+      label: disk.label || "Disk",
+      usageText,
+      detailText,
+      percent: pct,
+      percentText: formatResourcePercent(pct),
+      state: getResourceBarState(pct),
+      title: `${disk.label || "Disk"}${mountSuffix}: ${detailStr || "unknown"} (${pctExact})`,
+      mount: disk.mount ?? null,
+    });
+  }
+  return items;
+}
+
 function renderRaisedBadge(jsx, compact = false, key = undefined) {
   return jsx("span", {
     className: compact ? "t3-rt-raised-badge t3-rt-raised-badge--compact" : "t3-rt-raised-badge",
@@ -1129,7 +1491,9 @@ function renderResourceBar(jsx, item, { compact = false } = {}) {
           jsx("span", {
             className: "t3-rt-res-meta",
             children: [
-              jsx("span", { className: "t3-rt-res-usage", children: item.usageText }, "usage"),
+              item.usageText
+                ? jsx("span", { className: "t3-rt-res-usage", children: item.usageText }, "usage")
+                : null,
               !compact && item.percentText
                 ? jsx("span", { className: `t3-rt-res-pct t3-rt-res-pct--${item.state}`, children: item.percentText }, "pct")
                 : null,
@@ -1145,6 +1509,9 @@ function renderResourceBar(jsx, item, { compact = false } = {}) {
           style: { width: widthPct },
         }, "fill"),
       }, "track"),
+      !compact && item.detailText
+        ? jsx("div", { className: "t3-rt-res-detail", children: item.detailText }, "detail")
+        : null,
     ],
   }, item.id);
 }
@@ -1152,16 +1519,28 @@ function renderResourceBar(jsx, item, { compact = false } = {}) {
 function renderTooltipSummary(React, jsx, threadId, environmentId = null) {
   const info = useThreadRuntimeVersion(React, threadId, environmentId);
   if (!info) return null;
-  const { thread, status } = info;
+  const { thread, node, status } = info;
   const shortDigest = formatShortDigest(thread.agentRuntimeDigest);
   const shortGuard = formatShortVersion(thread.agentGuard);
   const cliText = formatCliVersion(thread.cli);
+  const providerText = !cliText ? nonEmptyString(thread.provider) : null;
   const shortAis = formatShortVersion(thread.ais);
+  const nodeT3Version = formatShortVersion(node?.t3Version);
   const resourceItems = buildResourceItems(thread.resources);
-  const hasVersions = Boolean(shortDigest || shortGuard || cliText || shortAis);
-  if (!hasVersions && resourceItems.length === 0) return null;
+  const nodeDiskItems = buildNodeDiskItems(node, { compact: true });
+  const allResourceItems = [...resourceItems, ...nodeDiskItems];
+  const hasVersions = Boolean(shortDigest || shortGuard || cliText || providerText || shortAis || nodeT3Version);
+  if (!hasVersions && allResourceItems.length === 0) return null;
 
   const chips = [];
+  if (nodeT3Version) {
+    const t3Title = node?.t3Image ? `T3 server: ${node.t3Version} (${node.t3Image})` : `T3 server: ${node.t3Version}`;
+    chips.push(jsx("span", {
+      className: "t3-rt-tip-chip",
+      title: t3Title,
+      children: `T3 ${nodeT3Version}`,
+    }, "t3"));
+  }
   if (shortDigest) {
     chips.push(jsx("span", {
       className: "t3-rt-tip-chip",
@@ -1182,6 +1561,12 @@ function renderTooltipSummary(React, jsx, threadId, environmentId = null) {
       title: `CLI: ${cliText}`,
       children: cliText,
     }, "cli"));
+  } else if (providerText) {
+    chips.push(jsx("span", {
+      className: "t3-rt-tip-chip",
+      title: `Provider: ${providerText}`,
+      children: providerText,
+    }, "provider"));
   }
   if (shortAis) {
     chips.push(jsx("span", {
@@ -1208,7 +1593,7 @@ function renderTooltipSummary(React, jsx, threadId, environmentId = null) {
       children: chips,
     }, "chips"));
   }
-  if (resourceItems.length > 0) {
+  if (allResourceItems.length > 0) {
     children.push(jsx("div", {
       className: "t3-rt-tooltip-resources",
       "data-t3-runtime-resources": threadId,
@@ -1222,7 +1607,7 @@ function renderTooltipSummary(React, jsx, threadId, environmentId = null) {
             ],
           }, "rhdr")
           : null,
-        ...resourceItems.map((item) => renderResourceBar(jsx, item, { compact: true })),
+        ...allResourceItems.map((item) => renderResourceBar(jsx, item, { compact: true })),
       ],
     }, "resources"));
   }
@@ -1424,7 +1809,7 @@ function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environme
   const [focusedKey, setFocusedKey] = hasStateHook ? React.useState(null) : [null, () => {}];
   const [pinnedKey, setPinnedKey] = hasStateHook ? React.useState(null) : [null, () => {}];
   if (!info) return null;
-  const { thread, latest, status, receivedAtMs = null } = info;
+  const { thread, latest, node, status, receivedAtMs = null } = info;
   const nowMs = typeof nowOverride === "number" && Number.isFinite(nowOverride) ? nowOverride : clockNow;
   const outdatedSet = new Set(status?.outdatedComponents ?? []);
 
@@ -1434,11 +1819,13 @@ function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environme
   const latestGuard = latest ? formatShortVersion(latest.agentGuard) : null;
   const cliText = formatCliVersion(thread.cli);
   const cliName = thread.cli ? nonEmptyString(thread.cli.name) : null;
+  const providerText = !cliText ? nonEmptyString(thread.provider) : null;
   const latestCli = cliName && latest?.clis && Object.hasOwn(latest.clis, cliName)
     ? nonEmptyString(latest.clis[cliName])
     : null;
   const shortAis = formatShortVersion(thread.ais);
   const latestAis = latest ? formatShortVersion(latest.ais) : null;
+  const nodeT3Version = formatShortVersion(node?.t3Version);
   const startedLabel = formatStartedAt(thread.podStartedAt);
 
   const outdatedLabels = status ? deduplicateOutdatedLabels(status.outdatedComponents) : [];
@@ -1447,6 +1834,9 @@ function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environme
     : null;
 
   const rows = [
+    renderVersionRow(jsx, jsxs, "t3", "T3 server", nodeT3Version, {
+      title: node?.t3Image ? `${node.t3Version} (${node.t3Image})` : node?.t3Version,
+    }),
     renderVersionRow(jsx, jsxs, "image", "Pod image", shortDigest, {
       title: thread.agentRuntimeDigest,
       outdated: outdatedSet.has("agentRuntimeDigest"),
@@ -1462,6 +1852,9 @@ function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environme
       outdated: isCliOutdated(outdatedSet, cliName),
       latestHint: latestCli,
     }),
+    renderVersionRow(jsx, jsxs, "provider", "Provider", providerText, {
+      title: providerText,
+    }),
     renderVersionRow(jsx, jsxs, "ais", ".ais", shortAis, {
       title: thread.ais,
       outdated: outdatedSet.has("ais"),
@@ -1473,13 +1866,15 @@ function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environme
   ].filter(Boolean);
 
   const resourceItems = buildResourceItems(thread.resources);
+  const nodeDiskItems = buildNodeDiskItems(node, { compact: false });
+  const allResourceItems = [...resourceItems, ...nodeDiskItems];
   const grantItems = buildActiveGrantItems(rawGrants, nowMs, receivedAtMs);
   const activeGrantKey = hoveredKey ?? focusedKey ?? pinnedKey;
   const activeGrantItem = activeGrantKey
     ? grantItems.find((item) => item.key === activeGrantKey) ?? null
     : null;
 
-  if (rows.length === 0 && resourceItems.length === 0 && grantItems.length === 0) return null;
+  if (rows.length === 0 && allResourceItems.length === 0 && grantItems.length === 0) return null;
 
   const detailsChildren = [];
   if (rows.length > 0) {
@@ -1496,7 +1891,7 @@ function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environme
     );
     detailsChildren.push(jsx("div", { className: "t3-rt-rows", children: rows }, "rows"));
   }
-  if (resourceItems.length > 0) {
+  if (allResourceItems.length > 0) {
     detailsChildren.push(
       jsx("div", {
         className: "t3-rt-details-resources",
@@ -1509,7 +1904,7 @@ function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environme
               thread.resources?.raised ? renderRaisedBadge(jsx, false, "raised") : null,
             ],
           }, "rhdr"),
-          ...resourceItems.map((item) => renderResourceBar(jsx, item, { compact: false })),
+          ...allResourceItems.map((item) => renderResourceBar(jsx, item, { compact: false })),
         ],
       }, "resources"),
     );
