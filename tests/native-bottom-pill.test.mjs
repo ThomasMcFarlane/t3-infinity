@@ -18992,9 +18992,11 @@ test("mo-xhe8u7 R11: subject-only thread_id approval resolves thread title in li
     initialTab: "approval",
   });
   conflictHost.flush();
+  // With mo-8dwwz6 (PR #154) fail-closed env parity, contradictory-env approvals
+  // (hq0 + hq1) are dropped at scope filtering and never leak hq1 titles in Inbox.
   const conflictRow = findOne(conflictTree, (n) => n.props?.["data-t3-pill-approval-row"] === `momento:${conflictingSubject.id}`);
-  assert.ok(conflictRow);
-  assert.doesNotMatch(collectText(conflictRow), /HQ1 Conflicting Subject Title/, "conflicting hq1 subject.thread_id must never leak into hq0 header");
+  assert.equal(conflictRow, null, "contradictory-env approval is dropped fail-closed by Inbox scope");
+  assert.doesNotMatch(collectText(conflictTree), /HQ1 Conflicting Subject Title/, "conflicting hq1 subject.thread_id must never leak into hq0 header");
 });
 
 test("Android tabs always open lists and a feed refresh never selects a new detail", async () => {
@@ -19115,24 +19117,12 @@ test("mo-xhe8u7 R12: bare subject.thread_id with hq0 lineage/thread_id rejects c
     return t;
   };
   const listTree1 = render1();
+  // With mo-8dwwz6 (PR #154) fail-closed env parity, contradictory-env approvals
+  // (hq0 lineage + hq1 link) are dropped at Inbox scope filtering (zero hq1 leakage),
+  // while resolveApprovalMetadata above still provides hq0-safe defense-in-depth.
   const row1 = findOne(listTree1, (n) => n.props?.["data-t3-pill-approval-row"] === "momento:q-r12-same-local");
-  assert.ok(row1);
-  assert.match(collectText(row1), /HQ0 Local Same-ID Thread/);
-  assert.doesNotMatch(collectText(row1), /HQ1 Foreign Same-ID Thread/);
-  const detailTree1 = openApprovalRow(listTree1, render1, "momento:q-r12-same-local");
-  const card1 = findOne(detailTree1, (n) => n.props?.["data-t3-momento-approval-id"] === "q-r12-same-local");
-  assert.ok(card1);
-  assert.doesNotMatch(collectText(card1), /HQ1 Foreign Same-ID Thread|Foreign App/);
-  const navBtns1 = findNodes(card1, (n) => n.props?.["data-t3-approval-thread-link"] === "true" || n.props?.["data-t3-pill-thread-jump"] === "true");
-  assert.ok(navBtns1.length >= 1);
-  for (const btn of navBtns1) {
-    btn.props.onClick?.({ preventDefault() {}, stopPropagation() {} });
-  }
-  assert.ok(opened1.length >= 1);
-  for (const target of opened1) {
-    assert.equal(target.environmentId, "hq0", "must never navigate to hq1");
-    assert.equal(target.threadId, "thr-same-local");
-  }
+  assert.equal(row1, null);
+  assert.doesNotMatch(collectText(listTree1), /HQ1 Foreign Same-ID Thread|Foreign App/);
   host1.cleanup();
 
   // 2. subject.chat_key-only approval populates Thread row and navigation
@@ -19229,18 +19219,16 @@ test("mo-xhe8u7 R13: explicit env beats conflicting scoped subject/host_context,
     hostA.flush();
     return t;
   };
-  const detailHostA = openApprovalRow(renderHostA(), renderHostA, "momento:moq-r13-host-conflict");
-  const cardHostA = findOne(detailHostA, (n) => n.props?.["data-t3-momento-approval-id"] === "moq-r13-host-conflict");
-  assert.ok(cardHostA);
-  assert.doesNotMatch(collectText(cardHostA), /HQ1 Conflicting Subject Title/);
-  for (const btn of findNodes(cardHostA, (n) => n.props?.["data-t3-approval-thread-link"] === "true" || n.props?.["data-t3-pill-thread-jump"] === "true")) {
-    btn.props.onClick?.({ preventDefault() {}, stopPropagation() {} });
-  }
-  assert.ok(openedHost.length >= 1);
-  for (const t of openedHost) {
-    assert.equal(t.environmentId, "hq0");
-    assert.equal(t.threadId, "thr-local");
-  }
+  const metaHostA = resolveApprovalMetadata(conflictingHostCtx, ctx);
+  assert.equal(metaHostA.thread?.target?.environmentId, "hq0");
+  assert.equal(metaHostA.thread?.target?.threadId, "thr-local");
+  const listHostA = renderHostA();
+  assert.equal(
+    findOne(listHostA, (n) => n.props?.["data-t3-pill-approval-row"] === "momento:moq-r13-host-conflict"),
+    null,
+    "contradictory-env approval is dropped fail-closed at Inbox scope",
+  );
+  assert.doesNotMatch(collectText(listHostA), /HQ1 Conflicting Subject Title/);
   hostA.cleanup();
 
   // 2. Conflicting thread IDs (thread_id: "worker-7", thread_link: "/threads/v2/hq1/worker-8") navigate identically
@@ -19418,6 +19406,7 @@ test("mo-xhe8u7 R14: header label, Thread row, project metadata, and both naviga
       expectProject: "Releases",
       expectEnv: "hq1",
       expectThreadId: "worker-7",
+      expectFilteredByParity: true,
     },
     {
       name: "subject.thread_id aligns header and Thread row over conflicting host_context.chat_key",
@@ -19435,6 +19424,7 @@ test("mo-xhe8u7 R14: header label, Thread row, project metadata, and both naviga
       expectProject: "Releases",
       expectEnv: "hq1",
       expectThreadId: "worker-7",
+      expectFilteredByParity: true,
     },
   ];
 
@@ -19480,6 +19470,10 @@ test("mo-xhe8u7 R14: header label, Thread row, project metadata, and both naviga
 
     const listTree = render();
     const listRow = findOne(listTree, (n) => n.props?.["data-t3-pill-approval-row"] === `momento:${tc.question.id}`);
+    if (tc.expectFilteredByParity) {
+      assert.equal(listRow, null, `${tc.name}: contradictory-env approval dropped fail-closed in Inbox scope`);
+      continue;
+    }
     assert.ok(listRow, `${tc.name}: list row`);
     assert.match(collectText(listRow), new RegExp(tc.expectTitle), `${tc.name}: list header title`);
 

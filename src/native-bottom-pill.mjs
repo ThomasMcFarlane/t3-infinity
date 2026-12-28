@@ -5236,6 +5236,58 @@ function extractSubjectThreadTarget(question) {
   return { chatKey, threadKey, href };
 }
 
+function resolveQuestionAttentionThreadTarget(question) {
+  if (!question || typeof question !== "object") return null;
+  const hostChatKey = extractHostChatKey(question);
+  const subjectTarget = extractSubjectThreadTarget(question);
+  const pickStr = (...vals) => {
+    for (const v of vals) {
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return null;
+  };
+  const topChatKey = pickStr(question.chat_key, question.chatKey);
+  const effectiveHostChatKey = hostChatKey ?? topChatKey ?? subjectTarget?.chatKey ?? null;
+  const threadKey = pickStr(
+    question.thread_key,
+    question.threadKey,
+    question.thread_id,
+    question.threadId,
+  ) ?? subjectTarget?.threadKey ?? null;
+  const href = pickStr(question.thread_link, question.threadLink) ?? subjectTarget?.href ?? null;
+  if (!effectiveHostChatKey && !threadKey && !href) return null;
+  const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(question));
+  const declaredEnvs = extractQuestionDeclaredEnvs(question, candRefs);
+  const parsedHostChat = effectiveHostChatKey ? parseScopedThreadId(effectiveHostChatKey) : null;
+  const parsedThreadKey = threadKey ? parseScopedThreadId(threadKey) : null;
+  const parsedHref = href ? parseScopedThreadId(href) : null;
+  if (parsedHostChat?.envId) declaredEnvs.add(parsedHostChat.envId);
+  if (parsedThreadKey?.envId) declaredEnvs.add(parsedThreadKey.envId);
+  if (parsedHref?.envId) declaredEnvs.add(parsedHref.envId);
+  if (declaredEnvs.size > 1) return null;
+  const explicitEnv = declaredEnvs.size === 1 ? [...declaredEnvs][0] : null;
+  let chatKey = effectiveHostChatKey;
+  if (!chatKey && parsedThreadKey?.envId && parsedThreadKey?.threadId) {
+    chatKey = `${parsedThreadKey.envId}:${parsedThreadKey.threadId}`;
+  } else if (!chatKey && parsedHref?.envId && parsedHref?.threadId) {
+    chatKey = `${parsedHref.envId}:${parsedHref.threadId}`;
+  }
+  if (explicitEnv) {
+    if (chatKey && !parseScopedThreadId(chatKey)?.envId) {
+      chatKey = `${explicitEnv}:${chatKey}`;
+    } else if (!chatKey && threadKey && !parsedThreadKey?.envId) {
+      chatKey = `${explicitEnv}:${threadKey}`;
+    } else if (!chatKey && parsedHref?.threadId && !parsedHref?.envId) {
+      chatKey = `${explicitEnv}:${parsedHref.threadId}`;
+    }
+  }
+  return {
+    ...(chatKey ? { chatKey } : {}),
+    ...(threadKey ? { threadKey } : {}),
+    ...(href ? { href } : {}),
+  };
+}
+
 function resolveQuestionThreadTarget(question, context = null) {
   if (!question || typeof question !== "object") return null;
   const primary = resolveApprovalPrimaryThreadIdentity(question);
@@ -5584,7 +5636,7 @@ function resolveQuestionAttentionTargetFields(question) {
     || (typeof question.threadLink === "string" && question.threadLink.trim())
     || null;
   const hasThreadTarget = Boolean(hostChatKey || topChatKey || threadKey || href || subjectTarget);
-  const target = resolveQuestionThreadTarget(question);
+  const target = resolveQuestionAttentionThreadTarget(question);
   const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(question));
   const declaredEnvs = extractQuestionDeclaredEnvs(question, candRefs);
   // Fail closed when a question has thread metadata with self-conflicting environments:
