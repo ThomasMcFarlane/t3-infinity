@@ -1309,18 +1309,32 @@ test("mo-b2j0lj: a busy stream cannot amplify question GET retries or erase mobi
       await flush();
       assert.deepEqual(inbox.getSnapshot().questions, rows);
       fail = true;
-      for (let ms = 0; ms < 3000; ms += 50) {
-        if (ms % 200 === 0) {
-          stream.enqueue(new TextEncoder().encode('event: task.updated\ndata: {"id":"task"}\n\n'));
+      async function advance(duration) {
+        for (let ms = 0; ms < duration; ms += 50) {
+          if (ms % 200 === 0) {
+            stream.enqueue(new TextEncoder().encode('event: task.updated\ndata: {"id":"task"}\n\n'));
+            await flush();
+          }
+          t.mock.timers.tick(50);
           await flush();
         }
-        t.mock.timers.tick(50);
-        await flush();
       }
+      await advance(3000);
       // A 503 also takes the shared client's two transport retries.
       assert.deepEqual(calls, status === 503
         ? [150, 300, 600, 850, 1000, 1300, 1800, 1950, 2250]
         : [150, 400, 900, 1900]);
+      assert.deepEqual(inbox.getSnapshot(), { questions: rows });
+      // After the last silent retry, only the fallback poll may start a read.
+      await advance(9000);
+      assert.match(inbox.getSnapshot().paused, new RegExp(String(status)));
+      await advance(20000);
+      assert.deepEqual(calls.filter((ms) => ms >= 12000), status === 503
+        ? [15000, 15150, 15450, 30000, 30150, 30450]
+        : [15000, 30000]);
+      assert.deepEqual(inbox.getSnapshot().questions, rows);
+      fail = false;
+      await advance(13000);
       assert.deepEqual(inbox.getSnapshot(), { questions: rows });
     } finally {
       stop();

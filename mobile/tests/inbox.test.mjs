@@ -36,6 +36,7 @@ function fixture(read) {
   return {
     store,
     live: () => events.onRefresh(),
+    poll: () => events.onRefresh("poll"),
     stream: () => events,
     connections: () => connections,
     resets: () => resets,
@@ -78,7 +79,7 @@ test("a paused or truncated sync preserves the global count and retry uses a fre
   assert.ok(f.store.getSnapshot().paused);
   assert.deepEqual(f.store.getSnapshot().questions, questions);
   result = Promise.reject({ status: 403 });
-  f.live();
+  f.poll();
   await flushed();
   assert.match(f.store.getSnapshot().paused, /authorise/);
   result = [];
@@ -88,6 +89,26 @@ test("a paused or truncated sync preserves the global count and retry uses a fre
   assert.equal(f.resets(), 1);
   assert.deepEqual(f.store.getSnapshot(), { questions: [] });
   stop();
+});
+
+test("Retry during a recovery poll survives a late failure from that poll", async () => {
+  let result = null;
+  const f = fixture(() => result);
+  const stop = f.store.start();
+  try {
+    await flushed();
+    assert.ok(f.store.getSnapshot().paused);
+    const poll = Promise.withResolvers();
+    result = poll.promise;
+    f.poll();
+    result = questions;
+    f.store.retry();
+    poll.reject({ status: 503 });
+    await flushed();
+    assert.deepEqual(f.store.getSnapshot(), { questions });
+  } finally {
+    stop();
+  }
 });
 
 test("a resolved question stays gone through stale responses, navigation and backgrounding", async () => {
@@ -230,7 +251,7 @@ test("invalid reads across screens preserve the previous snapshot until a comple
   try {
     await flushed();
     for (result of [null, {}, { error: "unavailable" }, [null], [{ id: "" }]]) {
-      f.live();
+      f.poll();
       await flushed();
       assert.deepEqual(f.store.getSnapshot().questions, questions);
       assert.ok(f.store.getSnapshot().paused);
@@ -279,11 +300,21 @@ test("stream events during a read and between retries respect the deadline until
       }
       assert.deepEqual(calls, [0, 250, 750]);
       assert.deepEqual(feedCalls, calls);
+      for (let i = 0; i < 180; i++) {
+        t.mock.timers.tick(50);
+        events.onOpen();
+        events.onRefresh();
+        await flushed();
+      }
+      assert.ok(store.getSnapshot().paused);
+      const attempts = [0, 250, 750, 1750, 3250, 5250, 7750];
+      assert.deepEqual(calls, attempts);
+      assert.deepEqual(feedCalls, attempts);
       failing = false;
       store.retry();
       await flushed();
       t.mock.timers.tick(1000);
-      assert.deepEqual(calls, [0, 250, 750, 1000]);
+      assert.deepEqual(calls, [...attempts, 10000]);
       assert.deepEqual(store.getSnapshot().questions, questions);
     } finally {
       stop();

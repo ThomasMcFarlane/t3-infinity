@@ -96,7 +96,7 @@ export function createMomentoApiClient(options: { origin: string; fetchImpl: unk
   getQuestion(id: string, signal: AbortSignal): Promise<Question | { question: Question }>;
   loadPinnedFeedData(context: Context, signal: AbortSignal): Promise<Feed>;
   startLiveUpdates(options: {
-    onRefresh(): void;
+    onRefresh(source?: "poll"): void;
     onOpen(): void;
     onError(error: { status?: number }): void;
   }): () => void;

@@ -4402,7 +4402,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         eventTypes, intervalMs,
         onEvent: (...args) => notify("onEvent", ...args),
         onOpen: (...args) => notify("onOpen", ...args),
-        onRefresh: () => notify("onRefresh"),
+        onRefresh: (...args) => notify("onRefresh", ...args),
         onError: (error) => notify("onError", error),
       });
       group = { listeners, stop };
@@ -4559,7 +4559,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     if (typeof intervalMs === "number" && Number.isFinite(intervalMs) && intervalMs > 0) {
       pollTimer = setInterval(() => {
         if (!stopped) {
-          onRefresh?.();
+          onRefresh?.("poll");
         }
       }, intervalMs);
       pollTimer?.unref?.();

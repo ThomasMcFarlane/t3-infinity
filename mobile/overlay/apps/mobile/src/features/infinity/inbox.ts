@@ -41,6 +41,8 @@ export function createInbox(
     let streamError: string | undefined;
     let pending = false;
     let queued = false;
+    let waitingForPoll = false;
+    let retryRequested = false;
 
     async function read() {
       if (signal.aborted) return;
@@ -68,11 +70,14 @@ export function createInbox(
         const questions = open.filter((q) => !settled.has(q.id));
         publish(streamError ? { questions, paused: streamError } : { questions });
       } catch (error) {
-        if (signal.aborted) return;
+        if (signal.aborted || retryRequested) return;
         // A scheduled retry covers events received during the failed read
         // and the backoff. Only a user retry can bring that deadline forward.
         const wait = delay(error, attempt++);
         if (wait === null) {
+          // The live client's periodic poll is the recovery deadline. Neither
+          // events nor reconnects can restart the exhausted retry sequence.
+          waitingForPoll = true;
           queued = false;
           publish({ questions: snapshot.questions, paused: reason(error) });
         } else {
@@ -84,12 +89,15 @@ export function createInbox(
         }
       } finally {
         pending = false;
+        retryRequested = false;
         if (queued && timer === undefined) update();
       }
     }
 
-    function update() {
+    function update(source?: "poll") {
       if (signal.aborted) return;
+      if (source === "poll") waitingForPoll = false;
+      if (waitingForPoll) return;
       if (pending || timer !== undefined) {
         queued = true;
         return;
@@ -100,6 +108,8 @@ export function createInbox(
     }
     refresh = (retry) => {
       if (retry) {
+        waitingForPoll = false;
+        retryRequested = pending;
         clearTimeout(timer);
         timer = undefined;
         client.resetAuthBackoff();
