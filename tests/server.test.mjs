@@ -194,7 +194,7 @@ test("remote publisher and relay swap complete signed snapshots without disconne
     // Delay the last asset, after the first has already passed verification.
     const held = Promise.withResolvers();
     const blockLastAsset = ({ method, path }, response) => {
-      if (method === "GET" && path.endsWith("/index.html")) {
+      if (method === "GET" && path.endsWith("/assets/app.js")) {
         held.resolve(() => response.end(store.objects.get(path)));
         return true;
       }
@@ -202,7 +202,7 @@ test("remote publisher and relay swap complete signed snapshots without disconne
     store.intercept = blockLastAsset;
     await store.publish(directory, "v2", true);
     const release = await Promise.race([held.promise, once(AbortSignal.timeout(10_000), "abort").then(() => {
-      throw new Error("No request for index.html");
+      throw new Error("No request for app.js");
     })]);
     await check("v1");
     store.intercept = null;
@@ -244,7 +244,7 @@ test("failed releases keep v1 and the same SSE connection until an unchanged poi
       ["oversize", (asset) => { asset.size = maxAssetBytes + 1; }],
       ["500"], ["timeout"], ["overflow"], ["pointer"],
     ];
-    let failure;
+    let failure = failures[0];
     store.intercept = ({ path, method }, res) => {
       if (method !== "GET") return;
       const [kind, change] = failure;
@@ -252,14 +252,18 @@ test("failed releases keep v1 and the same SSE connection until an unchanged poi
         res.end(JSON.stringify({ version: "release-v2", manifest: "../manifest.json" }));
         return true;
       }
-      if (!path.startsWith("releases/release-v2/")) return;
-      if (path.endsWith("manifest.json") && change) {
-        const data = JSON.parse(store.objects.get(path));
+      if (change && store.objects.has("releases/release-v2/manifest.json") &&
+          (path === "current.json" || path === "releases/release-v2/manifest.json")) {
+        const pointer = JSON.parse(store.objects.get("current.json"));
+        if (pointer.version !== "release-v2") return;
+        const data = JSON.parse(store.objects.get(pointer.manifest));
         change(data.assets[0]);
-        res.end(JSON.stringify(data));
+        const encoded = JSON.stringify(data);
+        pointer.manifestSha256 = hash("sha256", encoded);
+        res.end(path === "current.json" ? JSON.stringify(pointer) : encoded);
         return true;
       }
-      if (path.endsWith("app.js") && !change) {
+      if (path === "releases/release-v2/client/assets/app.js" && !change) {
         if (kind === "500") res.writeHead(500).end();
         if (kind === "timeout") res.write("a");
         if (kind === "overflow") {
@@ -269,7 +273,6 @@ test("failed releases keep v1 and the same SSE connection until an unchanged poi
         return true;
       }
     };
-    failure = failures[0];
     await store.publish(directory, "v2");
     for (failure of failures) {
       const metrics = await waitForMetric(metricsUrl, new RegExp(`result="error"} ${++errors}\\n`));
@@ -297,31 +300,100 @@ test("incomplete manifest is rejected and the healthy snapshot remains active", 
     })).json()).version;
     await store.publish(directory, "v1");
     const first = await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 1\n/);
-    const initialErrors = Number(first.match(/t3_bundle_reload_total\{result="error"\} (\d+)/)?.[1] ?? 0);
+    let errors = Number(first.match(/result="error"} (\d+)/)[1]);
+    // Expose the candidate only after the test has removed the app entry.
+    store.intercept = ({ method, path, headers }, response) => {
+      if (method === "GET" && path === "current.json" && headers["if-none-match"]) {
+        response.writeHead(304).end();
+        return true;
+      }
+    };
     await store.publish(directory, "v2");
-    const v2ManifestPath = "releases/release-v2/manifest.json";
-    const healthyManifest = store.objects.get(v2ManifestPath);
-    const parsed = JSON.parse(healthyManifest);
-    const incomplete = Buffer.from(JSON.stringify({ buildVersion: parsed.buildVersion, assets: [parsed.assets[0]] }));
-    store.objects.set(v2ManifestPath, incomplete);
-    const pointerPath = "current.json";
-    const healthyPointer = store.objects.get(pointerPath);
-    const pointer = JSON.parse(healthyPointer);
-    pointer.manifestSha256 = hash("sha256", incomplete);
-    pointer.assetCount = 1;
-    store.objects.set(pointerPath, Buffer.from(JSON.stringify(pointer)));
-
-    await waitForMetric(metricsUrl, new RegExp(`result="error"} ${initialErrors + 1}\\n`));
-    assert.equal(await version(), "v1");
-    assert.equal(await (await fetch(baseUrl + "/assets/app.js", {
-      headers: { [challengeHeader]: randomBytes(16).toString("hex") },
-    })).text(), "app-v1");
-
-    store.objects.set(v2ManifestPath, healthyManifest);
-    store.objects.set(pointerPath, healthyPointer);
+    const pointerBytes = store.objects.get("current.json");
+    const pointer = JSON.parse(pointerBytes);
+    const original = store.objects.get(pointer.manifest);
+    const manifest = JSON.parse(original);
+    manifest.assets = manifest.assets.filter(({ name }) => name === "index.html");
+    assert.equal(manifest.assets.length, 1);
+    const incomplete = Buffer.from(JSON.stringify(manifest));
+    const digest = hash("sha256", incomplete);
+    store.objects.set(pointer.manifest, incomplete);
+    store.intercept = null;
+    for (const candidate of [
+      { ...pointer, assetCount: 1 }, // Wrong digest alone.
+      { ...pointer, manifestSha256: digest }, // Wrong count alone.
+      { ...pointer, manifestSha256: digest, assetCount: 1 }, // Missing referenced JS.
+    ]) {
+      store.objects.set("current.json", Buffer.from(JSON.stringify(candidate)));
+      await waitForMetric(metricsUrl, new RegExp(`result="error"} ${++errors}\\n`));
+      assert.equal(await version(), "v1");
+      assert.equal(await (await fetch(baseUrl + "/assets/app.js", {
+        headers: { [challengeHeader]: randomBytes(16).toString("hex") },
+      })).text(), "app-v1");
+    }
+    store.objects.set(pointer.manifest, original);
+    store.objects.set("current.json", pointerBytes);
     await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 2\n/);
     assert.equal(await version(), "v2");
   });
+});
+
+test("cache misses reject changed bytes and redirects, and verified entries obey the byte budget", async (t) => {
+  const store = await objectStore(t);
+  await withServer((dir) => ({ ...store.env(dir), BUNDLE_CACHE_MAX_BYTES: "6" }),
+    async ({ baseUrl, workDir, metricsUrl }) => {
+      const path = "releases/release-v1/client/assets/app.js";
+      const get = (name) => fetch(baseUrl + name, { headers: { [challengeHeader]: randomBytes(16).toString("hex") } });
+      await store.publish(join(workDir, "publish"), "v1");
+      await waitForMetric(metricsUrl, /result="ok"} 1\n/);
+      const original = store.objects.get(path);
+      store.objects.set(path, Buffer.from("broken"));
+      for (const redirect of [false, true]) {
+        if (redirect) store.intercept = (request, response) => {
+          if (request.path !== path) return;
+          response.writeHead(302, { Location: "/redirected" }).end();
+          return true;
+        };
+        const failure = await get("/assets/app.js");
+        assert.equal(failure.status, 502);
+        assert.equal(failure.headers.get(proofHeader), null);
+        assert.equal(await failure.text(), "");
+      }
+      assert.ok(!store.requests.some((request) => request.path === "redirected"));
+      store.intercept = null;
+      store.objects.set(path, original);
+      const reads = (name) => store.requests.filter((r) => r.method === "GET" && r.path.endsWith(name)).length;
+      const before = reads("/app.js");
+      for (let i = 0; i < 2; i++) {
+        assert.equal(await (await get("/assets/app.js")).text(), "app-v1");
+        assert.match(await (await get("/")).text(), /app\.js/);
+      }
+      assert.equal(reads("/app.js"), before + 1);
+      assert.equal(reads("/index.html"), 3); // Activation and two uncached requests.
+    });
+});
+
+test("a cache hit protects the most recently used asset from eviction", async (t) => {
+  const store = await objectStore(t);
+  await withServer((dir) => ({ ...store.env(dir), BUNDLE_CACHE_MAX_BYTES: "10" }),
+    async ({ baseUrl, workDir, metricsUrl }) => {
+      const directory = join(workDir, "publish");
+      const assets = join(directory, "client", "assets");
+      mkdirSync(assets, { recursive: true });
+      for (const name of ["a.js", "b.js"]) writeFileSync(join(assets, name), name);
+      await store.publish(directory, "v1");
+      await waitForMetric(metricsUrl, /result="ok"} 1\n/);
+      const reads = () => store.requests.filter((r) => r.method === "GET" && r.path.endsWith(".js"));
+      const initial = reads().length;
+      for (const name of ["app.js", "a.js", "app.js", "b.js", "app.js", "a.js"]) {
+        const response = await fetch(baseUrl + "/assets/" + name, {
+          headers: { [challengeHeader]: randomBytes(16).toString("hex") },
+        });
+        assert.equal(await response.text(), name === "app.js" ? "app-v1" : name);
+      }
+      assert.deepEqual(reads().slice(initial).map((r) => r.path.split("/").at(-1)),
+        ["app.js", "a.js", "b.js", "a.js"]);
+    });
 });
 
 test("GET /t3-infinity-version.json returns a manifest build version and stable instance", async () => {
