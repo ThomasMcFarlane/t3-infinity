@@ -58,8 +58,7 @@ export function validateCardEnvelope(value) {
   try {
     if (own(value, "kind") === "ci_watch") {
       // GitHub titles and job names can contain markup. Only render as text.
-      const card = copyData(value, new WeakSet(), () => true);
-      return isCiWatchCard(card) ? card : null;
+      return isCiWatchCard(value) ? copyData(value, new WeakSet(), () => true) : null;
     }
     const card = copyData(value, new WeakSet());
     if (!matches(card, ["schema", "kind", "id", "title", "status", "toolName"], ["entryKey", "project", "environmentId"])

@@ -55,6 +55,25 @@ disconnect retains the last snapshot until the next connection sends a new
 one. The drawer shows GitHub checks and command waits separately. Press Escape
 to close it and return focus to the pill.
 
+The client checks the UTF-8 size of each EventSource data string before it
+parses JSON. The limit is 2 MiB. The same limit applies to the compact JSON
+of a transcript card and the full dashboard after each update. This prevents
+small updates from accumulating an oversized dashboard. The browser buffers
+the event before delivery, so the relay must also limit outgoing events.
+
+- Each dashboard or card can contain 128 rows. Each list can contain 256
+  entries, including checks, jobs, steps, watch names, waits and reviews.
+  Each logs or errors list can contain 64 entries.
+- Titles, repository names, branches, check names and other strings can use
+  1,024 UTF-16 code units each. URLs, messages, logs, errors and warnings
+  can use 4,096 each.
+- The full object, including extension fields, can contain 32,768 values
+  across 16 levels below the root. Each object can have 64 fields with keys
+  of up to 128 UTF-16 code units.
+
+The transcript skips oversized cards. The live widget keeps its last valid
+snapshot and reconnects for a fresh snapshot if an event exceeds a limit.
+
 ### Unified reorderable sidebar groups, hover menu, and line-art icons
 
 - **Permanent top `Inbox` row**: stays pinned at the top of the sidebar with a

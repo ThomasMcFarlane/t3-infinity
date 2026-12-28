@@ -1,5 +1,61 @@
 // Shared by the transcript (immutable snapshots) and the live composer widget.
 export const states = ["failed", "pending", "passed", "skipped", "neutral"];
+
+// One budget for a wire event, a transcript card and the entire retained
+// dashboard. Per-list limits alone multiply across rows, checks, jobs and steps.
+export const ciLimits = Object.freeze({
+  bytes: 2 * 1024 * 1024, values: 32768, depth: 16, fields: 64, key: 128,
+  rows: 128, items: 256, diagnostics: 64, text: 1024, longText: 4096,
+});
+const longFields = new Set(["url", "message", "error", "errors", "log", "logs", "warning"]);
+const utf8 = new TextEncoder();
+// JSON escapes can expand a code unit to six ASCII bytes, plus the quotes.
+const stringBuffer = new Uint8Array(6 * ciLimits.longText + 2);
+const stringBytes = value => utf8.encodeInto(JSON.stringify(value), stringBuffer).written;
+
+// Inspect data descriptors before the transcript makes its immutable copy.
+// Include extension fields in the budget without invoking getters or toJSON.
+function withinCiLimits(data) {
+  let bytes = ciLimits.bytes;
+  let values = ciLimits.values;
+  function visit(value, field, depth) {
+    if (--values < 0 || depth > ciLimits.depth) return false;
+    if (typeof value === "string") {
+      const max = longFields.has(field) ? ciLimits.longText : ciLimits.text;
+      if (value.length > max) return false;
+      bytes -= stringBytes(value);
+      return bytes >= 0;
+    }
+    if (value == null || typeof value === "boolean" || Number.isFinite(value)) {
+      bytes -= String(value).length;
+      return bytes >= 0;
+    }
+    const array = Array.isArray(value);
+    const prototype = array ? Array.prototype : Object.prototype;
+    if (typeof value !== "object" || Object.getPrototypeOf(value) !== prototype) return false;
+    if (array) {
+      const max = field === "rows" ? ciLimits.rows
+        : field === "logs" || field === "errors" ? ciLimits.diagnostics : ciLimits.items;
+      if (value.length > max) return false;
+    }
+    const keys = Reflect.ownKeys(value);
+    if (array ? keys.length !== value.length + 1 : keys.length > ciLimits.fields) return false;
+    bytes -= 2 + Math.max(0, (array ? value.length : keys.length) - 1); // brackets and commas
+    let index = 0;
+    for (const key of keys) {
+      if (array && key === "length") continue;
+      if (typeof key !== "string" || key.length > ciLimits.key) return false;
+      if (array && key !== String(index++)) return false;
+      if (!array) bytes -= stringBytes(key) + 1;
+      const prop = Object.getOwnPropertyDescriptor(value, key);
+      if (bytes < 0 || !prop?.enumerable || !Object.hasOwn(prop, "value")
+        || !visit(prop.value, array ? field : key, depth + 1)) return false;
+    }
+    return bytes >= 0;
+  }
+  return visit(data, "", 0);
+}
+
 const text = value => typeof value === "string" && value.trim().length > 0;
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const timestamp = value => text(value) && Number.isFinite(Date.parse(value));
@@ -39,14 +95,14 @@ function validSnapshot(data) {
 
 export function isCiWatchCard(card) {
   // Phase 1 emits schema; some hosts expose type plus an explicit schemaVersion.
-  return card?.kind === "ci_watch" && (card.schema ?? card.type) === "t3.card.v1"
+  return withinCiLimits(card) && card?.kind === "ci_watch" && (card.schema ?? card.type) === "t3.card.v1"
     && (card.type === undefined || card.type === "t3.card.v1")
     && (card.schemaVersion === 1 || (card.schema === "t3.card.v1" && card.schemaVersion === undefined))
     && validSnapshot(card);
 }
 
 export function githubLink(raw) {
-  if (typeof raw !== "string" || !raw.startsWith("https://github.com/")) return null;
+  if (typeof raw !== "string" || raw.length > ciLimits.longText || !raw.startsWith("https://github.com/")) return null;
   try {
     const url = new URL(raw);
     return url.origin === "https://github.com" && !url.username && !url.password ? url.href : null;
@@ -93,7 +149,7 @@ export function rowPriority(row) {
 // A new EventSource always starts with a full snapshot. Refuse to combine
 // deltas from different connections, scopes or generations.
 export function applyDashboardEvent(previous, kind, data) {
-  if (data?.schemaVersion !== 1 || !text(data.generation) || !count(data.sequence)
+  if (!withinCiLimits(data) || data?.schemaVersion !== 1 || !text(data.generation) || !count(data.sequence)
     || !timestamp(data.observedAt) || (data.type !== undefined && data.type !== kind)
     || (data.kind !== undefined && data.kind !== kind)) return null;
   if (kind === "snapshot") {
@@ -109,12 +165,14 @@ export function applyDashboardEvent(previous, kind, data) {
   if (kind === "upsert" && validRow(data.row) && data.row.rowKey === key) rows.set(key, data.row);
   else if (kind === "remove" && text(data.rowKey)) rows.delete(data.rowKey);
   else return null;
-  return { ...previous, rows: [...rows.values()], sequence: data.sequence,
+  const next = { ...previous, rows: [...rows.values()], sequence: data.sequence,
     observedAt: data.observedAt, source: data.source ?? previous.source };
+  return withinCiLimits(next) ? next : null;
 }
 
 export function eventsUrl(value, base = globalThis.location?.href) {
-  if (!text(value) || value.includes("\\") || !(value.startsWith("https://") || value.startsWith("http://")
+  if (typeof value !== "string" || value.length > ciLimits.longText || !text(value) || value.includes("\\")
+    || !(value.startsWith("https://") || value.startsWith("http://")
     || (value.startsWith("/") && !value.startsWith("//")))) return null;
   try {
     const url = new URL(value, base);
@@ -155,7 +213,13 @@ export function connectDashboard(url, notify, win = globalThis.window) {
         if (channel !== stream) return;
         let next;
         try {
-          next = applyDashboardEvent(current, kind, JSON.parse(event.data));
+          // Reject huge strings before allocating an encoded copy. Three bytes
+          // per UTF-16 unit is the worst case for smaller strings.
+          const raw = event.data;
+          if (typeof raw === "string" && raw.length <= ciLimits.bytes
+            && (raw.length * 3 <= ciLimits.bytes || utf8.encode(raw).length <= ciLimits.bytes)) {
+            next = applyDashboardEvent(current, kind, JSON.parse(raw));
+          }
         } catch { /* Never show the raw event or error. */ }
         if (!next || (event.lastEventId && event.lastEventId !== next.generation + ":" + next.sequence)) {
           retry();

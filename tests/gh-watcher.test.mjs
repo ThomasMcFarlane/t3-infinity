@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyDashboardEvent, checksFor, connectDashboard, eventsUrl, githubLink, rowPriority, summary } from "../src/gh-watcher-model.mjs";
+import {
+  applyDashboardEvent, checksFor, ciLimits, connectDashboard, eventsUrl, githubLink, isCiWatchCard, rowPriority, summary,
+} from "../src/gh-watcher-model.mjs";
 import { dualTime, duration, waitSummary } from "../src/gh-watcher-view.mjs";
 import { createStickyWidgetRegistry, mountGhWatcher } from "../src/gh-watcher-widget.mjs";
 import { createRuntimeConfigStore } from "../src/composer-widget-slot.mjs";
@@ -11,6 +13,84 @@ function card() {
   const { observedAt, scope, source, rows } = snapshot();
   return { schema: "t3.card.v1", kind: "ci_watch", observedAt, scope, source, rows };
 }
+
+function upsert(row) {
+  return { type: "upsert", row, observedAt: snapshot().observedAt, schemaVersion: 1, generation: "a", sequence: 2 };
+}
+
+test("CI cards, snapshots and upserts reject oversized row fields and lists", () => {
+  const base = snapshot();
+  const tooLong = "x".repeat(ciLimits.text + 1);
+  const tooMany = () => Array.from({ length: ciLimits.items + 1 }, () => ({ name: "Lint", state: "passed" }));
+  for (const mutate of [
+    row => { row.github.pr.title = "x".repeat(10_000_000); },
+    row => { row.target.repo = tooLong; },
+    row => { row.github.pr.headRef = tooLong; },
+    row => { row.github.checks.items[0].name = tooLong; },
+    row => { row.github.pr.url = "https://github.com/" + "x".repeat(ciLimits.longText); },
+    row => { row.source.message = "x".repeat(ciLimits.longText + 1); },
+    row => { row.github.checks.items = tooMany(); },
+    row => { row.github.checks.items[0].jobs = tooMany(); },
+    row => { row.github.checks.items[0].jobs[0].steps = tooMany(); },
+    row => { row.github.pr.reviews = tooMany(); },
+    row => { row.target.watchNames = Array(ciLimits.items + 1).fill("main"); },
+    row => { row.wait.items = Array.from({ length: ciLimits.items + 1 }, () => ({ ...row.wait.items[0] })); },
+    row => { row.source.logs = Array(ciLimits.diagnostics + 1).fill("line"); },
+    row => { row.source.errors = Array(ciLimits.diagnostics + 1).fill("error"); },
+    row => { row.extra = { nested: tooLong }; },
+  ]) {
+    const data = card();
+    mutate(data.rows[0]);
+    assert.equal(isCiWatchCard(data), false, String(mutate));
+    assert.equal(detectTranscriptCard("", { envelope: data }), null);
+    assert.equal(applyDashboardEvent(null, "snapshot", { ...snapshot(), rows: data.rows }), null);
+    assert.equal(applyDashboardEvent(base, "upsert", upsert(data.rows[0])), null);
+  }
+  assert.deepEqual(base, snapshot());
+});
+
+test("a realistic workflow matrix passes and extension fields share the card budget", () => {
+  const data = card();
+  const row = data.rows[0];
+  row.github.pr.title = "Release frontend for Android, iOS and desktop 🚀";
+  row.github.pr.headRef = "release/v2";
+  row.github.pr.reviews = [{ state: "approved", author: "octocat" }];
+  row.github.checks.items[0].jobs = Array.from({ length: 32 }, (_, i) => ({
+    name: "Integration shard " + i, state: "passed",
+    steps: Array.from({ length: 12 }, (_, j) => ({ name: "Step " + j, state: "passed" })),
+  }));
+  assert.ok(detectTranscriptCard("", { structuredContent: data }));
+  assert.ok(applyDashboardEvent(null, "snapshot", { ...snapshot(), rows: data.rows }));
+  assert.ok(applyDashboardEvent(snapshot(), "upsert", upsert(row)));
+  data.extra = Array.from({ length: ciLimits.depth + 1 }).reduce(nested => ({ nested }), {});
+  assert.equal(isCiWatchCard(data), false);
+  data.extra = Array.from({ length: ciLimits.items }, () => Array(ciLimits.items).fill(0));
+  assert.equal(isCiWatchCard(data), false);
+});
+
+test("successive deltas cannot exceed the snapshot row count or aggregate byte budget", () => {
+  const full = snapshot(ciLimits.rows);
+  assert.ok(applyDashboardEvent(null, "snapshot", full));
+  assert.ok(applyDashboardEvent(full, "upsert", upsert(full.rows[0])));
+  const extra = { ...snapshot().rows[0], rowKey: "one-more" };
+  assert.equal(applyDashboardEvent(full, "upsert", upsert(extra)), null);
+  assert.equal(full.rows.length, ciLimits.rows);
+  const rows = [...full.rows, extra];
+  assert.equal(applyDashboardEvent(null, "snapshot", { ...full, rows }), null);
+  assert.equal(isCiWatchCard({ ...card(), rows }), false);
+
+  const large = snapshot(2);
+  for (const row of large.rows) {
+    row.source.logs = Array(ciLimits.diagnostics).fill("界".repeat(ciLimits.longText));
+    row.source.errors = row.source.logs.slice();
+  }
+  const first = applyDashboardEvent(null, "snapshot", { ...large, rows: large.rows.slice(0, 1) });
+  assert.ok(first);
+  assert.ok(applyDashboardEvent(snapshot(0), "upsert", upsert(large.rows[1])));
+  assert.equal(applyDashboardEvent(first, "upsert", upsert(large.rows[1])), null);
+  assert.equal(first.rows.length, 1);
+  assert.equal(isCiWatchCard({ ...card(), rows: large.rows }), false);
+});
 
 test("recognises both structured CI shapes without interpreting prose or reading accessors", () => {
   const data = card();
@@ -119,6 +199,37 @@ function fakeWindow() {
     retry() { const [fn] = timers.keys(); timers.delete(fn); fn(); },
   });
 }
+
+test("SSE checks UTF-8 bytes before JSON.parse and keeps the last good snapshot through recovery", t => {
+  const win = fakeWindow();
+  const seen = [];
+  const stop = connectDashboard("/events", (...args) => seen.push(args), win);
+  const parse = t.mock.method(JSON, "parse");
+  const good = JSON.stringify(snapshot()).padEnd(ciLimits.bytes);
+  win.streams[0].snapshot({ data: good });
+  const [status, healthy] = seen[0];
+  assert.equal(status, "Live");
+  assert.equal(parse.mock.callCount(), 1);
+  for (const raw of [good + " ", JSON.stringify({ title: "界".repeat(Math.ceil(ciLimits.bytes / 3)) })]) {
+    const stream = win.streams.at(-1);
+    stream.snapshot({ data: raw });
+    assert.equal(parse.mock.callCount(), 1);
+    assert.equal(stream.closed, true);
+    assert.equal(seen.at(-1)[0], "Offline");
+    assert.equal(seen.at(-1)[1], healthy);
+    win.retry();
+  }
+  const next = win.streams.at(-1);
+  next.snapshot({ data: JSON.stringify(snapshot()) });
+  const restored = seen.at(-1)[1];
+  assert.equal(seen.at(-1)[0], "Live");
+  const row = snapshot().rows[0];
+  row.github.pr.title = "x".repeat(ciLimits.text + 1);
+  next.upsert({ data: JSON.stringify(upsert(row)) });
+  assert.equal(seen.at(-1)[0], "Offline");
+  assert.equal(seen.at(-1)[1], restored);
+  stop();
+});
 
 test("disabled without configuration, registry changes via runtime config and host events only", async () => {
   const win = fakeWindow();
