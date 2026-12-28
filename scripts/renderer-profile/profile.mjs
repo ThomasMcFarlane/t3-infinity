@@ -86,6 +86,7 @@ async function capture(browser, mode) {
         document.querySelectorAll("[data-t3-split-chat] iframe").length>=2 &&
         (!stream||document.body.innerText.includes("Processing 3."));
     },mode.includes("stream"));
+    if (mode.endsWith("-css-auto")) await page.addStyleTag({content:".messages-timeline-scroll { scroll-behavior: auto !important; }"});
     await wait(2500);
     const state = await page.evaluate(()=>{
       function describe(node) {
