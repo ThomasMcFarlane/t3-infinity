@@ -72,7 +72,17 @@ export const ACTIVE_AND_WAITING_QUERY_STATUSES = Object.freeze([
 export const RUNNING_TASK_STATUSES = new Set(["in_progress", "running", "working"]);
 export const INACTIVE_TASK_STATUSES = new Set(["done", "dropped", "superseded", "deferred", "parked"]);
 export const INBOX_PROJECT_CONCURRENCY = 4;
+export const ORCHESTRATOR_STATUS_BATCH_LIMIT = 200;
 export const ISSUE_LIST_LIMIT = 200;
+
+const BATCH_ORCHESTRATOR_STATUS_THRESHOLD_KEYS = Object.freeze([
+  "stale_after_seconds",
+  "lease_expiring_within_seconds",
+  "orchestrator_stale_after_seconds",
+  "orchestrator_response_grace_seconds",
+  "todo_stale_after_seconds",
+  "orchestrator_stalled_cooldown_seconds",
+]);
 
 const ALLOWED_ICON_MEDIA_TYPES = new Set([
   "image/png",
@@ -3158,6 +3168,7 @@ export function createMomentoApiClient({
   const reads = new Map();
   const lastTasks = new Map();
   let inboxSnapshot = null;
+  let batchOrchestratorStatusSupported = true;
   function sharedRead(key, signal, read, onEarlyError = null) {
     if (signal?.aborted) return Promise.reject(createAbortError(signal));
     let entry = reads.get(key);
@@ -3787,6 +3798,58 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     );
   }
 
+  async function getOrchestratorStatusBatch(projects, options = undefined, signal = undefined) {
+    if (!Array.isArray(projects) || projects.length === 0) {
+      return { items: {} };
+    }
+    const seen = new Set();
+    const keys = [];
+    for (const raw of projects) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      keys.push(trimmed);
+    }
+    if (keys.length === 0) {
+      return { items: {} };
+    }
+
+    const bodyBase = {};
+    if (options && typeof options === "object") {
+      for (const k of BATCH_ORCHESTRATOR_STATUS_THRESHOLD_KEYS) {
+        const v = options[k];
+        if (v !== undefined && v !== null && v !== "") {
+          bodyBase[k] = v;
+        }
+      }
+    }
+
+    const items = {};
+    for (let i = 0; i < keys.length; i += ORCHESTRATOR_STATUS_BATCH_LIMIT) {
+      const chunk = keys.slice(i, i + ORCHESTRATOR_STATUS_BATCH_LIMIT);
+      const data = await authedJson("/api/v1/orchestrator-status/batch", {
+        method: "POST",
+        body: { projects: chunk, ...bodyBase },
+        signal,
+      });
+      if (
+        !data
+        || typeof data !== "object"
+        || Array.isArray(data)
+        || !data.items
+        || typeof data.items !== "object"
+        || Array.isArray(data.items)
+      ) {
+        throw new Error("Invalid batch orchestrator-status response.");
+      }
+      for (const [k, v] of Object.entries(data.items)) {
+        items[k] = v;
+      }
+    }
+    return { items };
+  }
+
   async function listProjectLinks(project, signal = undefined) {
     if (typeof project !== "string" || !project.trim()) return [];
     const data = await authedJson(`/api/v1/projects/${projectSegment(project.trim())}/links`, {
@@ -3939,32 +4002,96 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     }
     const errors = [];
     let succeededCount = 0;
-    const chunks = await mapWithConcurrency(projects, INBOX_PROJECT_CONCURRENCY, async (proj) => {
-      if (!proj?.key) return [];
-      try {
-        const status = await getOrchestratorStatus(proj.key, undefined, signal);
-        succeededCount += 1;
-        if (status?.icon_url) {
-          discoveredIcons[status.project ?? proj.key] = status.icon_url;
+    let chunks = null;
+    if (batchOrchestratorStatusSupported) {
+      const batchChunks = [];
+      let fallbackToPerProject = false;
+      const validProjects = projects.filter((proj) => typeof proj?.key === "string" && proj.key.trim());
+      for (let i = 0; i < validProjects.length; i += ORCHESTRATOR_STATUS_BATCH_LIMIT) {
+        const projChunk = validProjects.slice(i, i + ORCHESTRATOR_STATUS_BATCH_LIMIT);
+        try {
+          const batch = await getOrchestratorStatusBatch(
+            projChunk.map((proj) => proj.key),
+            undefined,
+            signal,
+          );
+          for (const proj of projChunk) {
+            const status = Object.prototype.hasOwnProperty.call(batch.items, proj.key)
+              ? batch.items[proj.key]
+              : undefined;
+            if (status && typeof status === "object") {
+              succeededCount += 1;
+              if (status?.icon_url) {
+                discoveredIcons[status.project ?? proj.key] = status.icon_url;
+              }
+              const items = buildFeedItems(status?.issues, undefined, status?.workers, status?.project ?? proj.key);
+              if (!signal.aborted) lastTasks.set(proj.key, items);
+              batchChunks.push(items);
+            } else {
+              // Momento omits NotFound and Forbidden projects from `items`.
+              unavailable += 1;
+              lastTasks.delete(proj.key);
+              batchChunks.push([]);
+            }
+          }
+        } catch (err) {
+          if (signal.aborted) throw err;
+          if (err?.status === 404 || err?.status === 405) {
+            batchOrchestratorStatusSupported = false;
+            fallbackToPerProject = true;
+            break;
+          }
+          errors.push(err);
+          if (typeof onEarlyError === "function" && err && err?.name !== "AbortError") {
+            onEarlyError(err);
+          }
+          if (isMomentoAuthError(err)) {
+            lastTasks.clear();
+            inboxSnapshot = null;
+            throw err;
+          }
+          unavailable += projChunk.length;
+          for (const proj of projChunk) {
+            batchChunks.push(lastTasks.get(proj.key) ?? []);
+          }
         }
-        const items = buildFeedItems(status?.issues, undefined, status?.workers, status?.project ?? proj.key);
-        if (!signal.aborted) lastTasks.set(proj.key, items);
-        return items;
-      } catch (err) {
-        if (signal.aborted) throw err;
-        errors.push(err);
-        if (typeof onEarlyError === "function" && err && err?.name !== "AbortError") {
-          onEarlyError(err);
-        }
-        unavailable++;
-        if (err?.status === 404 || isMomentoAuthError(err)) {
-          lastTasks.delete(proj.key);
-          if (isMomentoAuthError(err)) inboxSnapshot = null;
-          return [];
-        }
-        return lastTasks.get(proj.key) ?? [];
       }
-    });
+      if (!fallbackToPerProject) {
+        chunks = batchChunks;
+      } else {
+        succeededCount = 0;
+        unavailable = 0;
+        errors.length = 0;
+      }
+    }
+    if (chunks === null) {
+      chunks = await mapWithConcurrency(projects, INBOX_PROJECT_CONCURRENCY, async (proj) => {
+        if (!proj?.key) return [];
+        try {
+          const status = await getOrchestratorStatus(proj.key, undefined, signal);
+          succeededCount += 1;
+          if (status?.icon_url) {
+            discoveredIcons[status.project ?? proj.key] = status.icon_url;
+          }
+          const items = buildFeedItems(status?.issues, undefined, status?.workers, status?.project ?? proj.key);
+          if (!signal.aborted) lastTasks.set(proj.key, items);
+          return items;
+        } catch (err) {
+          if (signal.aborted) throw err;
+          errors.push(err);
+          if (typeof onEarlyError === "function" && err && err?.name !== "AbortError") {
+            onEarlyError(err);
+          }
+          unavailable++;
+          if (err?.status === 404 || isMomentoAuthError(err)) {
+            lastTasks.delete(proj.key);
+            if (isMomentoAuthError(err)) inboxSnapshot = null;
+            return [];
+          }
+          return lastTasks.get(proj.key) ?? [];
+        }
+      });
+    }
     const prioritizedErr = pickHighestSeverityMomentoError(errors);
     if (prioritizedErr && (isMomentoAuthError(prioritizedErr) || !isTransientMomentoSyncError(prioritizedErr))) {
       if (isMomentoAuthError(prioritizedErr)) {
@@ -4387,6 +4514,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     listActiveAndWaitingIssues,
     listProjects,
     getOrchestratorStatus,
+    getOrchestratorStatusBatch,
     listProjectLinks,
     fetchProjectIconDataUri,
     fetchAttachmentBlob,

@@ -3423,6 +3423,9 @@ test("mo-pqkcym #5 & #6: inbox multi-project loadPinnedFeedData parity (Running 
           }),
         };
       }
+      if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
+        return { ok: false, status: 404, text: async () => "Not Found" };
+      }
       if (parsed.pathname.includes("/orchestrator-status")) {
         if (parsed.pathname.includes(".cluster")) {
           return {
@@ -15569,7 +15572,10 @@ test("mo-ajjo9e R3-3: loadPinnedFeedData propagates inbox 403/503 and project lo
             headers: { "content-type": "application/json" },
           });
         }
-        if (parsed.pathname.includes("/orchestrator-status")) {
+        if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
+        return { ok: false, status: 404, text: async () => "Not Found" };
+      }
+      if (parsed.pathname.includes("/orchestrator-status")) {
           return new Response(JSON.stringify({ error: `HTTP ${status}` }), {
             status,
             headers: { "content-type": "application/json" },
@@ -18177,6 +18183,9 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
             items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
+        if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
+          return new Response("Not Found", { status: 404 });
+        }
         if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
           return new Response(JSON.stringify({ error: "Service unavailable" }), {
             status: 503,
@@ -18217,6 +18226,9 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
           return new Response(JSON.stringify({
             items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
+          return new Response("Not Found", { status: 404 });
         }
         if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
           return new Response(JSON.stringify({ error: "Service unavailable" }), {
@@ -18700,6 +18712,9 @@ test("mo-ajjo9e R5-2: slow 12s sibling requests do not delay 503 grace ceiling o
             return new Response(JSON.stringify({
               items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
             }), { status: 200, headers: { "content-type": "application/json" } });
+          }
+          if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
+            return new Response("Not Found", { status: 404 });
           }
           if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
             return new Response(JSON.stringify({ error: `HTTP ${authStatus}` }), {

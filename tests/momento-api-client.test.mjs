@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  ORCHESTRATOR_STATUS_BATCH_LIMIT,
   RETRY_BASE_MS,
   RETRY_MAX_MS,
   SSE_MIN_HEALTHY_MS,
@@ -509,6 +510,9 @@ test("mo-io70lm R3-1: HTTP 401/403 invalidates cached project tasks and inbox sn
         if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
           return new Response(JSON.stringify([{ key: "proj-a", name: "Proj A" }]), { status: 200 });
         }
+        if (u.includes("/api/v1/orchestrator-status/batch")) {
+          return new Response("Not Found", { status: 404 });
+        }
         if (u.includes("/api/v1/projects/proj-a/orchestrator-status") || u.includes("/orchestrator/status")) {
           statusCalls += 1;
           if (statusMode === "ok") {
@@ -579,6 +583,9 @@ test("mo-io70lm R5-2: project-list 403 clears lastTasks so stale cached tasks ne
           { key: "proj-b", name: "Proj B" },
         ]), { status: 200 });
       }
+      if (u.includes("/api/v1/orchestrator-status/batch")) {
+        return new Response("Not Found", { status: 404 });
+      }
       if (u.includes("/api/v1/projects/proj-a/orchestrator-status") || u.includes("/proj-a/orchestrator/status")) {
         if (statusMode === "partial_transient") {
           return new Response("Unavailable", { status: 503 });
@@ -621,4 +628,273 @@ test("mo-io70lm R5-2: project-list 403 clears lastTasks so stale cached tasks ne
     "stale cached tasks from before project-list 403 must never reappear on partial refresh",
   );
   assert.deepEqual(recovered.allItems.map((i) => i.id), ["mo-fresh-b"]);
+});
+
+test("mo-taxav0: getOrchestratorStatusBatch deduplicates, forwards only allowed thresholds, and merges items", async () => {
+  const requests = [];
+  const client = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-batch-1", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.endsWith("/api/v1/orchestrator-status/batch")) {
+        const body = JSON.parse(init.body);
+        requests.push({ method: init.method, body });
+        return new Response(JSON.stringify({
+          items: {
+            "org/alpha": {
+              project: "org/alpha",
+              icon_url: "/api/v1/projects/org%2Falpha/icon",
+              issues: [{ issue_id: "mo-a1", title: "Alpha task", status: "in_progress" }],
+              workers: [],
+            },
+            "org/beta": {
+              project: "org/beta",
+              issues: [{ issue_id: "mo-b1", title: "Beta task", status: "blocked" }],
+              workers: [],
+            },
+          },
+        }), { status: 200 });
+      }
+      return new Response("Unexpected", { status: 500 });
+    },
+  });
+
+  const result = await client.getOrchestratorStatusBatch(
+    [" org/alpha ", "org/beta", "org/alpha", "", null],
+    { stale_after_seconds: 300, unknown_field: 999 },
+  );
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].method, "POST");
+  assert.deepEqual(requests[0].body, {
+    projects: ["org/alpha", "org/beta"],
+    stale_after_seconds: 300,
+  });
+  assert.deepEqual(Object.keys(result.items).sort(), ["org/alpha", "org/beta"]);
+});
+
+test("mo-taxav0: getOrchestratorStatusBatch chunks >200 projects into batches of 200", async () => {
+  assert.equal(ORCHESTRATOR_STATUS_BATCH_LIMIT, 200);
+  const projectKeys = Array.from({ length: 205 }, (_, i) => `org/repo-${i}`);
+  const batchSizes = [];
+  const client = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-batch-chunk", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url, init) => {
+      assert.ok(String(url).endsWith("/api/v1/orchestrator-status/batch"));
+      const body = JSON.parse(init.body);
+      batchSizes.push(body.projects.length);
+      const items = {};
+      for (const key of body.projects) {
+        items[key] = {
+          project: key,
+          issues: [{ issue_id: `mo-${key}`, title: `Task ${key}`, status: "in_progress" }],
+          workers: [],
+        };
+      }
+      return new Response(JSON.stringify({ items }), { status: 200 });
+    },
+  });
+
+  const res = await client.getOrchestratorStatusBatch(projectKeys);
+  assert.deepEqual(batchSizes, [200, 5]);
+  assert.equal(Object.keys(res.items).length, 205);
+});
+
+test("mo-taxav0: loadInbox uses batch endpoint, normalises items/icons, and evicts omitted projects without failing", async () => {
+  let omitBeta = false;
+  let batchCalls = 0;
+  let perProjectCalls = 0;
+  const client = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    pollIntervalMs: 60_000,
+    tokenExchangeImpl: async () => ({ token: "tok-batch-inbox", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.endsWith("/api/v1/projects")) {
+        return new Response(JSON.stringify([
+          { key: "org/alpha", name: "Alpha" },
+          { key: "org/beta", name: "Beta" },
+        ]), { status: 200 });
+      }
+      if (u.endsWith("/api/v1/orchestrator-status/batch")) {
+        batchCalls += 1;
+        const items = {
+          "org/alpha": {
+            project: "org/alpha",
+            icon_url: "/api/v1/projects/org%2Falpha/icon",
+            issues: [{ issue_id: "mo-a1", title: "Alpha task", status: "in_progress" }],
+            workers: [],
+          },
+        };
+        if (!omitBeta) {
+          items["org/beta"] = {
+            project: "org/beta",
+            issues: [{ issue_id: "mo-b1", title: "Beta task", status: "in_progress" }],
+            workers: [],
+          };
+        }
+        return new Response(JSON.stringify({ items }), { status: 200 });
+      }
+      if (u.includes("/orchestrator-status")) {
+        perProjectCalls += 1;
+        return new Response("Should not be called", { status: 500 });
+      }
+      return new Response("[]", { status: 200 });
+    },
+  });
+
+  const first = await client.loadPinnedFeedData({ scope: "inbox" });
+  assert.equal(batchCalls, 1);
+  assert.equal(perProjectCalls, 0);
+  assert.equal(first.unavailable, 0);
+  assert.deepEqual(first.allItems.map((i) => i.id).sort(), ["mo-a1", "mo-b1"]);
+  assert.equal(first.projectIconUrls["org/alpha"], "/api/v1/projects/org%2Falpha/icon");
+
+  // Beta is omitted by Momento (404 NotFound or 403 Forbidden) -> evict lastTasks, increment unavailable, keep Alpha.
+  omitBeta = true;
+  const second = await client.loadPinnedFeedData({ scope: "inbox", reuseInbox: false });
+  assert.equal(batchCalls, 2);
+  assert.equal(perProjectCalls, 0);
+  assert.equal(second.unavailable, 1);
+  assert.deepEqual(second.allItems.map((i) => i.id), ["mo-a1"]);
+});
+
+test("mo-taxav0: loadInbox preserves lastTasks for transiently failing batch chunk while updating healthy chunk", async () => {
+  const projects = Array.from({ length: 205 }, (_, i) => ({ key: `org/repo-${i}`, name: `Repo ${i}` }));
+  let failSecondChunk = false;
+  const client = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    pollIntervalMs: 60_000,
+    tokenExchangeImpl: async () => ({ token: "tok-batch-partial", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.endsWith("/api/v1/projects")) {
+        return new Response(JSON.stringify(projects), { status: 200 });
+      }
+      if (u.endsWith("/api/v1/orchestrator-status/batch")) {
+        const body = JSON.parse(init.body);
+        if (failSecondChunk && body.projects.length === 5) {
+          return new Response("Unavailable", { status: 503 });
+        }
+        const items = {};
+        for (const key of body.projects) {
+          items[key] = {
+            project: key,
+            issues: [{ issue_id: `mo-${key}`, title: `Task ${key}`, status: "in_progress" }],
+            workers: [],
+          };
+        }
+        return new Response(JSON.stringify({ items }), { status: 200 });
+      }
+      return new Response("[]", { status: 200 });
+    },
+  });
+
+  const first = await client.loadPinnedFeedData({ scope: "inbox" });
+  assert.equal(first.unavailable, 0);
+  assert.equal(first.allItems.length, 205);
+
+  failSecondChunk = true;
+  const second = await client.loadPinnedFeedData({ scope: "inbox", reuseInbox: false });
+  assert.equal(second.unavailable, 5);
+  assert.equal(second.allItems.length, 205);
+});
+
+test("mo-taxav0: batch 401/403 auth error clears lastTasks and inboxSnapshot and throws", async () => {
+  for (const authStatus of [401, 403]) {
+    let mode = "ok";
+    let batchCalls = 0;
+    const client = createMomentoApiClient({
+      origin: "https://momento.dynacom.dev",
+      pollIntervalMs: 60_000,
+      tokenExchangeImpl: async () => ({ token: `tok-batch-auth-${authStatus}`, expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith("/api/v1/projects")) {
+          return new Response(JSON.stringify([{ key: "org/alpha", name: "Alpha" }]), { status: 200 });
+        }
+        if (u.endsWith("/api/v1/orchestrator-status/batch")) {
+          batchCalls += 1;
+          if (mode === "ok") {
+            return new Response(JSON.stringify({
+              items: {
+                "org/alpha": {
+                  project: "org/alpha",
+                  issues: [{ issue_id: "mo-a1", title: "Alpha task", status: "in_progress" }],
+                  workers: [],
+                },
+              },
+            }), { status: 200 });
+          }
+          if (mode === "auth") {
+            return new Response("Denied", { status: authStatus });
+          }
+          return new Response("Unavailable", { status: 503 });
+        }
+        return new Response("[]", { status: 200 });
+      },
+    });
+
+    const initial = await client.loadPinnedFeedData({ scope: "inbox" });
+    assert.deepEqual(initial.allItems.map((i) => i.id), ["mo-a1"]);
+
+    mode = "auth";
+    await assert.rejects(
+      () => client.loadPinnedFeedData({ scope: "inbox", reuseInbox: false }),
+      (err) => err?.status === authStatus,
+    );
+
+    const callsBeforeTransient = batchCalls;
+    mode = "transient";
+    await assert.rejects(
+      () => client.loadPinnedFeedData({ scope: "inbox", reuseInbox: true }),
+      (err) => err?.status === 503,
+    );
+    assert.ok(batchCalls > callsBeforeTransient, "auth error must clear inboxSnapshot");
+  }
+});
+
+test("mo-taxav0: loadInbox falls back to per-project getOrchestratorStatus on 404/405 and remembers fallback", async () => {
+  for (const fallbackStatus of [404, 405]) {
+    let batchCalls = 0;
+    let perProjectCalls = 0;
+    const client = createMomentoApiClient({
+      origin: "https://momento.dynacom.dev",
+      pollIntervalMs: 60_000,
+      tokenExchangeImpl: async () => ({ token: `tok-fallback-${fallbackStatus}`, expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith("/api/v1/projects")) {
+          return new Response(JSON.stringify([{ key: "proj-a", name: "Proj A" }]), { status: 200 });
+        }
+        if (u.endsWith("/api/v1/orchestrator-status/batch")) {
+          batchCalls += 1;
+          return new Response("Not supported", { status: fallbackStatus });
+        }
+        if (u.includes("/api/v1/projects/proj-a/orchestrator-status")) {
+          perProjectCalls += 1;
+          return new Response(JSON.stringify({
+            project: "proj-a",
+            issues: [{ issue_id: "mo-fb-1", title: "Fallback task", status: "in_progress" }],
+            workers: [],
+          }), { status: 200 });
+        }
+        return new Response("[]", { status: 200 });
+      },
+    });
+
+    const first = await client.loadPinnedFeedData({ scope: "inbox" });
+    assert.equal(batchCalls, 1);
+    assert.equal(perProjectCalls, 1);
+    assert.equal(first.unavailable, 0);
+    assert.deepEqual(first.allItems.map((i) => i.id), ["mo-fb-1"]);
+
+    // Second call skips batch endpoint entirely and uses per-project endpoint.
+    const second = await client.loadPinnedFeedData({ scope: "inbox", reuseInbox: false });
+    assert.equal(batchCalls, 1, "client must remember 404/405 fallback for session");
+    assert.equal(perProjectCalls, 2);
+    assert.deepEqual(second.allItems.map((i) => i.id), ["mo-fb-1"]);
+  }
 });
