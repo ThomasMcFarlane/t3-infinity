@@ -24,6 +24,11 @@ import {
   PerfReportStore,
 } from "./perf-report.mjs";
 import { parsePerfReportUrl } from "./perf-schema.mjs";
+import {
+  RendererTelemetryStore,
+  TELEMETRY_ENDPOINT,
+  createRendererTelemetryHandler,
+} from "./renderer-telemetry-server.mjs";
 
 const {
   ASSET_DIR, DRAIN_FORCE_CLOSE_MS, DRAIN_GRACE_MS, FRONTEND_HOST, FRONTEND_PORT, METRICS_PORT,
@@ -127,6 +132,11 @@ const configuredPerfRateLimit = Number(PERF_REPORT_RATE_LIMIT_MS);
 const perfReports = new PerfReportStore({
   rateLimitMs: Number.isFinite(configuredPerfRateLimit) && configuredPerfRateLimit >= 0
     ? Math.min(configuredPerfRateLimit, 60_000) : undefined,
+});
+const rendererTelemetry = new RendererTelemetryStore();
+const handleRendererTelemetryRequest = createRendererTelemetryHandler(rendererTelemetry, {
+  countStatus: count,
+  isDraining: () => draining,
 });
 
 function count(status) {
@@ -405,7 +415,8 @@ const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 },
     return;
   }
   if (path.includes("\\") || path.includes("\0") || /(?:^|\/)\.{1,2}(?:\/|$)/.test(path) ||
-      isBackendPath(path) || path === PERF_REPORT_PATH || path === PERF_REPORTS_PATH) {
+      isBackendPath(path) || path === PERF_REPORT_PATH || path === PERF_REPORTS_PATH ||
+      path === TELEMETRY_ENDPOINT) {
     writeError(response, 404);
     return;
   }
@@ -429,6 +440,7 @@ frontend.setTimeout(60_000);
 
 const metrics = createServer((request, response) => {
   if (handlePerfRequest(request, response)) return;
+  if (handleRendererTelemetryRequest(request, response)) return;
   if (request.method === "GET" && request.url === "/healthz") {
     response.writeHead(200, {
       "Cache-Control": "no-store",
@@ -463,6 +475,7 @@ const metrics = createServer((request, response) => {
     `t3_bundle_last_reload_timestamp_seconds ${reloads.lastSuccess}`,
     "# TYPE t3_bundle_active_assets gauge",
     `t3_bundle_active_assets ${bundle?.assets.size ?? 0}`,
+    ...rendererTelemetry.prometheusMetrics(),
     "",
   ].join("\n"));
 });
