@@ -71,9 +71,9 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
         const error = pickHighestSeverityMomentoError(errors);
         const failed = questions.status === "rejected" || isMomentoAuthError(error);
         const delay = failed
-          ? syncDelay(error, isTransientMomentoSyncError(error), attempt++)
+          ? syncDelay(error, isTransientMomentoSyncError(error), attempt)
           : null;
-        if (!failed) attempt = 0;
+        attempt = failed ? attempt + 1 : 0;
         setSnapshot((previous) => {
           const feed = tasks.status === "fulfilled" ? tasks.value : previous.feed;
           return {
@@ -111,8 +111,9 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
     }
     let stop = AppState.currentState === "active" ? start() : undefined;
     const subscription = AppState.addEventListener("change", (state) => {
-      if (state === "active") stop ??= start();
-      else {
+      if (state === "active") {
+        if (!stop) stop = start();
+      } else {
         stop?.();
         stop = undefined;
       }

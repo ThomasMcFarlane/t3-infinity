@@ -284,6 +284,10 @@ export function QuestionDetail({
     lock.current = true;
     setBusy(true);
     setError("");
+    const attachments = files.length ? { attachments: files } : {};
+    const overrides = action === "approved" && spec
+      ? { grantedOverrides: { duration_seconds: seconds } }
+      : {};
     try {
       flush();
       await saves.get(q.id);
@@ -293,7 +297,7 @@ export function QuestionDetail({
         await client.answerQuestion(q.id, {
           answers: buildStructuredAnswers(q, drafts),
           answer_source: null,
-          ...(files.length ? { attachments: files } : {}),
+          ...attachments,
         });
       } else {
         await client.answerQuestion(
@@ -301,9 +305,7 @@ export function QuestionDetail({
           buildApprovalAnswerBody(q, {
             reason,
             decision: action,
-            ...(action === "approved" && spec
-              ? { grantedOverrides: { duration_seconds: seconds } }
-              : {}),
+            ...overrides,
           }),
         );
       }

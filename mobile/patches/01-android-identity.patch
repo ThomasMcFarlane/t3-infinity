@@ -56,7 +56,7 @@
        // System picture in picture needs background audio to start and survive outside the app.
        UIBackgroundModes: ["audio"],
        ITSAppUsesNonExemptEncryption: false,
-@@ -304,29 +293,16 @@ const config: ExpoConfig = {
+@@ -304,18 +293,13 @@ const config: ExpoConfig = {
    android: {
      icon: variant.assets.appIcon,
      package: variant.androidPackage,
@@ -76,18 +76,7 @@
      predictiveBackGestureEnabled: true,
      // expo-sensors declares this for its pedometer, which the app does not use.
      blockedPermissions: ["android.permission.ACTIVITY_RECOGNITION"],
--    intentFilters: [
--      {
--        action: "VIEW",
--        autoVerify: true,
--        data: [{ scheme: "https", host: HOSTED_APP_HOST, pathPrefix: "/threads/" }],
--        category: ["BROWSABLE", "DEFAULT"],
--      },
--    ],
-   },
-   web: {
-     favicon: variant.assets.appIcon,
-@@ -419,7 +395,7 @@ const config: ExpoConfig = {
+@@ -419,7 +403,7 @@ const config: ExpoConfig = {
        "expo-camera",
        {
          cameraPermission:
@@ -96,7 +85,7 @@
          microphonePermission,
          barcodeScannerEnabled: true,
          recordAudioAndroid: true,
-@@ -512,12 +488,7 @@ const config: ExpoConfig = {
+@@ -512,12 +496,7 @@ const config: ExpoConfig = {
        tracesDataset: repoEnv.EXPO_PUBLIC_OTLP_TRACES_DATASET ?? null,
        tracesToken: repoEnv.EXPO_PUBLIC_OTLP_TRACES_TOKEN ?? null,
      },
