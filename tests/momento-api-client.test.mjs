@@ -1535,6 +1535,80 @@ for (const failure of ["timeout", 408, 503, 504]) {
   });
 }
 
+test("mo-taxav0: equivalent project reads leave an in-flight Inbox batch and its snapshot intact", async () => {
+  const keys = ["Studio/Atlas", "Studio/Ledger"];
+  const early = [];
+  let batches = 0;
+  let projects = keys.map((key) => ({ key }));
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      if (url.endsWith("/projects")) return Response.json({ items: projects });
+      batches++;
+      await client.listProjects();
+      projects = [{ slug: keys[1] }, { key: keys[0], name: "Renamed" }, { key: keys[1] }];
+      await client.listProjects();
+      return batchFixture(keys);
+    },
+  });
+  const feed = await client.loadPinnedFeedData({ scope: "inbox", onEarlyError: (err) => early.push(err) });
+  assert.deepEqual(feed.activeTasks.map((task) => task.id), keys);
+  assert.equal(await client.loadPinnedFeedData({ scope: "inbox", reuseInbox: true }), feed);
+  assert.equal(batches, 1);
+  assert.deepEqual(early, []);
+});
+
+for (const fallback of [false, true]) {
+  test(`mo-taxav0: repeated membership changes cancel ${fallback ? "fallback" : "batch"} reads silently`, async () => {
+    let key = "A";
+    const early = [];
+    const requests = [];
+    const client = createMomentoApiClient({
+      origin: "https://momento.example",
+      tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+      fetchImpl: async (url) => {
+        if (url.endsWith("/projects")) return Response.json([{ key }]);
+        if (fallback && url.endsWith("/batch")) return new Response(null, { status: 405 });
+        const previous = key;
+        requests.push(previous);
+        if (key !== "C") {
+          key = key === "A" ? "B" : "C";
+          await client.listProjects();
+        }
+        const response = batchFixture([previous]);
+        return fallback ? Response.json((await response.json()).items[previous]) : response;
+      },
+    });
+    const read = () => client.loadPinnedFeedData({ scope: "inbox", reuseInbox: true, onEarlyError: (err) => early.push(err) });
+    await assert.rejects(read(), { name: "AbortError", code: "project_list_superseded" });
+    assert.deepEqual(early, []);
+    assert.deepEqual((await read()).activeTasks.map((task) => task.id), ["C"]);
+    assert.deepEqual(requests, ["A", "B", "C"]);
+  });
+}
+
+test("mo-taxav0: task authorisation churn cancels stale successes but preserves a real denial", async () => {
+  let denied = false;
+  let batches = 0;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      if (url.endsWith("/projects")) return Response.json([{ key: "A" }]);
+      batches++;
+      client.invalidateToken();
+      return denied ? new Response(null, { status: 403 }) : batchFixture(["A"]);
+    },
+  });
+  const read = () => client.loadPinnedFeedData({ scope: "inbox", reuseInbox: true });
+  await assert.rejects(read(), { name: "AbortError", code: "task_auth_superseded" });
+  assert.equal(batches, 2);
+  denied = true;
+  await assert.rejects(read(), { status: 403 });
+  assert.equal(batches, 3);
+});
+
 for (const lastStatus of [200, 503]) {
   test(`mo-taxav0: overlapping Inbox refresh rejects a removed project before ${lastStatus} commit`, async () => {
     const gate = Promise.withResolvers();

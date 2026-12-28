@@ -7734,6 +7734,9 @@ test("mo-ug8ly5: universal list-first rule across ALL pill tabs (approval, input
       };
       clickTab();
       assert.ok(findOne(tree, (n) => n.props?.[`data-t3-pill-${list}-list`]), `${label}: ${tab} opens its list`);
+      assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-approval-detail"]
+        || n.props?.["data-t3-pill-question-detail"] || n.props?.["data-t3-pill-task-detail"]), null,
+        `${label}: ${tab} never opens a detail when selected`);
       assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]), null, "no detail was selected");
       clickTab();
       assert.equal(tree.props["data-expanded"], "false");
@@ -14062,6 +14065,50 @@ test("mo-waz2ge/mo-rr0n3q: persistent transient failure exhausts silent retries 
   assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
 
   host.cleanup();
+});
+
+test("mo-taxav0: superseded Inbox reads stay silent without masking a simultaneous questions outage", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+  const host = makeStatefulReact();
+  t.after(() => host.cleanup());
+  let key = 0;
+  let live;
+  let outage = false;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      if (url.endsWith("/projects")) return Response.json([{ key: String(key) }]);
+      const previous = String(key++);
+      await client.listProjects();
+      return Response.json({ items: { [previous]: { project: previous, issues: [] } } });
+    },
+  });
+  client.startLiveUpdates = (callbacks) => { live = callbacks; return () => {}; };
+  client.listQuestions = async () => {
+    if (outage) throw Object.assign(new Error("Questions unavailable"), { status: 503 });
+    return [];
+  };
+  const paused = () => {
+    host.reset();
+    const tree = NativeBottomPill({ React: host.React, jsx, apiClient: client, context: { scope: "inbox" } });
+    return findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
+  };
+  paused();
+  host.flush();
+  await new Promise(setImmediate);
+  assert.equal(key, 2, "one replay before cancellation");
+  t.mock.timers.tick(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+  await new Promise(setImmediate);
+  assert.equal(paused(), null);
+  assert.equal(key, 2, "cancellation never schedules outage retries");
+  outage = true;
+  live.onRefresh();
+  await new Promise(setImmediate);
+  assert.equal(paused(), null);
+  t.mock.timers.tick(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+  await new Promise(setImmediate);
+  assert.ok(paused(), "the genuine 503 must still surface");
 });
 
 test("mo-taxav0: project-list 403 in one pane clears another pane's open Inbox list", async (t) => {

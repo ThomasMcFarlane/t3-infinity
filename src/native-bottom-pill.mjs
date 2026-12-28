@@ -29,6 +29,7 @@ import {
   MAX_MARKDOWN_REVIEW_QUOTE_CHARS,
   MAX_PROMPT_MEDIA_ITEMS,
   MAX_QUESTION_MEDIA_ITEMS,
+  MomentoRefreshSupersededError,
   RUNNING_TASK_STATUSES,
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
@@ -8130,9 +8131,11 @@ export function NativeBottomPill({
       return;
     }
     const isLatestRefresh = seq === refreshSeqRef.current && !pendingSseRefreshRef.current;
-    if ((scope === "inbox" || scope === "all") && usePinnedFeed && iResult.status === "fulfilled"
-      && client.isInboxFeedCurrent?.(iResult.value) === false) {
-      // Another pane revoked this result while we waited for questions.
+    const superseded = iResult.status === "rejected" && iResult.reason instanceof MomentoRefreshSupersededError;
+    const revoked = (scope === "inbox" || scope === "all") && usePinnedFeed && iResult.status === "fulfilled"
+      && client.isInboxFeedCurrent?.(iResult.value) === false;
+    if (revoked || (superseded && qResult.status === "fulfilled")) {
+      // Another pane invalidated the feed. Honour any queued refresh without starting an outage.
       if (seq === refreshSeqRef.current && pendingSseRefreshRef.current) void refreshData(signal);
       return;
     }
@@ -8142,7 +8145,7 @@ export function NativeBottomPill({
     const qOk = qResult.status === "fulfilled" && Array.isArray(qResult.value);
     const iOk = iResult.status === "fulfilled" && (usePinnedFeed ? Boolean(iResult.value && typeof iResult.value === "object") : Array.isArray(iResult.value));
     const qErr = qResult.status === "rejected" ? qResult.reason : null;
-    const iErr = iResult.status === "rejected" ? iResult.reason
+    const iErr = iResult.status === "rejected" ? (superseded ? null : iResult.reason)
       : iResult.value?.unavailable
         ? new Error(`Task updates unavailable for ${iResult.value.unavailable} project(s).`) : null;
     const authErr = isMomentoAuthError(qErr)

@@ -19,6 +19,16 @@ export const DEFAULT_POLL_INTERVAL_MS = 15_000;
 export const DEFAULT_SSE_DEBOUNCE_MS = 150;
 export const DEFAULT_DRAFT_SAVE_DEBOUNCE_MS = 400;
 
+// A newer permission or membership snapshot made this read unsafe to publish.
+export class MomentoRefreshSupersededError extends Error {
+  name = "AbortError";
+
+  constructor(message, code) {
+    super(message);
+    this.code = code;
+  }
+}
+
 export function isMomentoAuthError(err) {
   const status = typeof err?.status === "number" ? err.status : null;
   return err?.code === "auth_backoff" || status === 401 || status === 403;
@@ -3226,6 +3236,7 @@ export function createMomentoApiClient({
 
   function resetTaskAuth() {
     authGeneration++;
+    visibleProjectKeys = null;
     inboxSnapshot = null;
     evictInboxProjects(lastTasks.keys());
   }
@@ -3242,12 +3253,12 @@ export function createMomentoApiClient({
           return result;
         }
       } catch (err) {
-        if (err?.code === "project_list_superseded" && !retry) continue;
-        if (generation === authGeneration || signal?.aborted || isMomentoAuthError(err) || !cachedToken) throw err;
+        if (err instanceof MomentoRefreshSupersededError && !retry && !signal?.aborted) continue;
+        if (retry || generation === authGeneration || signal?.aborted || isMomentoAuthError(err) || !cachedToken) throw err;
       }
       if (signal?.aborted) throw createAbortError(signal);
       if (retry) {
-        throw Object.assign(new Error("Momento authorisation changed during task refresh."), { status: 401 });
+        throw new MomentoRefreshSupersededError("Momento authorisation changed during task refresh.", "task_auth_superseded");
       }
     }
   }
@@ -3892,10 +3903,14 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       return key === project.key ? project : { ...project, key };
     });
     if (!signal?.aborted) {
-      const visible = new Set(normalised.map((project) => project?.key));
-      visibleProjectKeys = visible;
-      projectListGeneration += 1;
-      evictInboxProjects([...lastTasks.keys()].filter((key) => !visible.has(key)));
+      // Other panes also discover projects. Only a membership change invalidates an Inbox read.
+      const visible = projectKeys(normalised);
+      if (!visibleProjectKeys || !sameProjectKeySet(visibleProjectKeys, visible)) {
+        visibleProjectKeys = visible;
+        projectListGeneration += 1;
+        inboxSnapshot = null;
+        evictInboxProjects([...lastTasks.keys()].filter((key) => !visible.has(key)));
+      }
     }
     return normalised;
   }
@@ -4169,9 +4184,11 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return blob;
   }
 
-  function sameProjectKeySet(a, b) {
-    const keysA = new Set(a.map((p) => p?.key).filter(Boolean));
-    const keysB = new Set(b.map((p) => p?.key).filter(Boolean));
+  function projectKeys(projects) {
+    return new Set(projects.map((project) => project.key));
+  }
+
+  function sameProjectKeySet(keysA, keysB) {
     if (keysA.size !== keysB.size) return false;
     for (const k of keysA) {
       if (!keysB.has(k)) return false;
@@ -4188,7 +4205,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     const assertCurrentProjectList = () => {
       if (listGeneration !== projectListGeneration
         || (visibleProjectKeys && projects.some((project) => project?.key && !visibleProjectKeys.has(project.key)))) {
-        throw Object.assign(new Error("Project list changed during Inbox refresh."), { code: "project_list_superseded" });
+        throw new MomentoRefreshSupersededError("Project list changed during Inbox refresh.", "project_list_superseded");
       }
     };
     if (generation !== authGeneration) return;
@@ -4251,7 +4268,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             }
           }
         } catch (err) {
-          if (signal.aborted) throw err;
+          if (signal.aborted || err instanceof MomentoRefreshSupersededError) throw err;
           if (isMomentoAuthError(err)) {
             onEarlyError?.(err);
             throw err;
@@ -4291,7 +4308,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
           if (!signal.aborted) lastTasks.set(proj.key, items);
           return items;
         } catch (err) {
-          if (signal.aborted) throw err;
+          if (signal.aborted || err instanceof MomentoRefreshSupersededError) throw err;
           if (err?.status === 404) {
             notFoundProjects.push(proj.key);
             notFoundErrors.push(err);
@@ -4334,7 +4351,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             hasCompleteCounts: false,
           };
         }
-        if (!sameProjectKeySet(projects, refreshedProjects)) {
+        if (!sameProjectKeySet(projectKeys(projects), projectKeys(refreshedProjects))) {
           return loadInbox(signal, onEarlyError, generation, {
             preloadedProjects: refreshedProjects,
             allowProjectRefresh: false,
