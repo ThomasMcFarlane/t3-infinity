@@ -1,5 +1,6 @@
 import { act, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { expect, it, vi } from "vite-plus/test";
 import { deriveFileInspectorPaneLayout, deriveLayout } from "../../lib/layout";
 import { SplitThreadRoute } from "./SplitThreadRoute";
@@ -9,8 +10,16 @@ const host = vi.hoisted(() => ({
   width: 840,
   setParams: vi.fn<(thread: Thread) => void>(),
   dispatch: vi.fn(),
+  navigate: vi.fn(),
+  getState: () => ({
+    routes: [{ name: "Thread", params: { environmentId: "local", threadId: "B" } }],
+  }),
 }));
 vi.mock("@react-navigation/native", () => ({
+  StackActions: {
+    push: (name: string, params: object) => ({ type: "PUSH", payload: { name, params } }),
+    popTo: vi.fn(),
+  },
   useNavigation: () => host,
   useRoute: () => ({ name: "Thread", params: { environmentId: "local", threadId: "B" } }),
 }));
@@ -55,19 +64,48 @@ vi.mock("../threads/thread-inspector-preview", () => ({ InspectorContentScope: "
 vi.mock("../threads/thread-preview-route", () => ({
   ThreadPreviewRoute: ({
     children,
-    ...params
-  }: Thread & { children: (route: { params: Thread }) => ReactNode }) => children({ params }),
+    environmentId,
+    threadId,
+  }: Thread & { children: (route: { params: Thread }) => ReactNode }) =>
+    children({ params: { environmentId, threadId } }),
 }));
 vi.mock("../threads/ThreadRouteScreen", async () => {
-  const { useOpenLinkedThread } = await import("../threads/useOpenLinkedThread");
+  const { useOpenLinkedThread, useOpenLinkedThreadRead } =
+    await import("../threads/useOpenLinkedThread");
+  const { useOpenLocalPreview } = await import("../browser/useOpenLocalPreview");
   const { useOpenThreadInspector } = await import("../threads/thread-inspector-navigation");
   return {
     ThreadRouteScreen: ({ route: { params } }: { route: { params: Thread } }) => {
       const open = useOpenLinkedThread();
+      const read = useOpenLinkedThreadRead();
+      const preview = useOpenLocalPreview();
       const inspect = useOpenThreadInspector();
       const target = { environmentId: "local", threadId: "C" };
       return (
         <article data-id={params.threadId}>
+          <button
+            onClick={() =>
+              read(
+                { environmentId: EnvironmentId.make("remote"), threadId: ThreadId.make("sub:1") },
+                { viaEnvironmentId: EnvironmentId.make("local"), label: "Linked VM" },
+                "Remote task",
+              )
+            }
+          >
+            Read {params.threadId}
+          </button>
+          <button onClick={() => preview(params, "http://localhost:3000/")}>
+            Preview {params.threadId}
+          </button>
+          <button
+            onClick={() => {
+              if (!inspect(params, { type: "device", ...params })) {
+                host.navigate("ThreadDevicePreview", params);
+              }
+            }}
+          >
+            Device {params.threadId}
+          </button>
           <button onClick={() => open(target)}>Link {params.threadId}</button>
           <button onClick={() => inspect(params, { type: "thread", ...target })}>
             Inspect {params.threadId}
@@ -84,29 +122,41 @@ function Host() {
   return <SplitThreadRoute route={{ params }} />;
 }
 
-it.each([760, 840])("routes linked actions from the originating pane at %i px", (width) => {
+function setup(width: number) {
+  vi.clearAllMocks();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
   host.width = width;
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const press = (name: string) =>
+    act(() => {
+      const button = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === name || b.firstElementChild?.textContent === name,
+      );
+      expect(button, name).toBeDefined();
+      button!.click();
+    });
+  act(() => root.render(<Host />));
+  press("◫");
+  press("B");
+  press("Open in Right");
+  return {
+    container,
+    press,
+    [Symbol.dispose]() {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    },
+  };
+}
+
+it.each([760, 840])("routes linked actions from the originating pane at %i px", (width) => {
   for (const [action, order] of [
     ["Link B", "AC"],
     ["Inspect A", "CB"],
   ] as const) {
-    const container = document.createElement("div");
-    const root = createRoot(container);
-    using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
-    const press = (name: string) =>
-      act(() => {
-        const button = [...container.querySelectorAll("button")].find(
-          (b) => b.textContent === name || b.firstElementChild?.textContent === name,
-        );
-        expect(button, name).toBeDefined();
-        button!.click();
-      });
-    act(() => root.render(<Host />));
-    press("◫");
-    press("B");
-    press("Open in Right");
+    using screen = setup(width);
+    const { container, press } = screen;
     press(action);
     expect(host.setParams).toHaveBeenLastCalledWith({
       environmentId: "local",
@@ -119,4 +169,35 @@ it.each([760, 840])("routes linked actions from the originating pane at %i px", 
       order,
     );
   }
+});
+
+it.each([760, 840])("opens read-only links and previews on the host stack at %i px", (width) => {
+  using screen = setup(width);
+  host.setParams.mockClear();
+  screen.press("Read B");
+  expect(host.dispatch).toHaveBeenCalledWith({
+    type: "PUSH",
+    payload: {
+      name: "LinkedThread",
+      params: {
+        environmentId: "remote",
+        threadId: "sub:1",
+        viaEnvironmentId: "local",
+        label: "Linked VM",
+        title: "Remote task",
+      },
+    },
+  });
+  screen.press("Device B");
+  expect(host.navigate).toHaveBeenCalledWith("ThreadDevicePreview", {
+    environmentId: "local",
+    threadId: "B",
+  });
+  screen.press("Preview B");
+  expect(host.navigate).toHaveBeenCalledWith("ThreadLocalPreview", {
+    environmentId: "local",
+    url: "http://localhost:3000/",
+  });
+  expect(host.dispatch).toHaveBeenCalledTimes(1);
+  expect(host.setParams).not.toHaveBeenCalled();
 });

@@ -1,5 +1,5 @@
 diff --git a/apps/mobile/src/features/threads/thread-inspector-navigation.ts b/apps/mobile/src/features/threads/thread-inspector-navigation.ts
-index db8da28..962a092 100644
+index db8da28..46abccc 100644
 --- a/apps/mobile/src/features/threads/thread-inspector-navigation.ts
 +++ b/apps/mobile/src/features/threads/thread-inspector-navigation.ts
 @@ -3,6 +3,7 @@ import { createContext, use } from "react";
@@ -10,7 +10,7 @@ index db8da28..962a092 100644
  import { useWorkspacePaneState } from "../layout/AdaptiveWorkspaceLayout";
 
  export type ThreadInspectorMode = "route" | "git" | "files" | "agents" | "preview";
-@@ -31,11 +32,17 @@ export const ThreadInspectorNavigationContext = createContext<
+@@ -31,11 +32,19 @@ export const ThreadInspectorNavigationContext = createContext<
  export function useOpenThreadInspector() {
    const navigation = useNavigation();
    const { fileInspector } = useWorkspacePaneState();
@@ -20,8 +20,10 @@ index db8da28..962a092 100644
      source: { readonly environmentId: string; readonly threadId: string },
      target: ThreadInspectorTarget,
    ) => {
-+    // Linked-environment reads and non-thread targets retain their own presentations.
-+    if (selectInWorkspace && target.type === "thread") {
++    if (selectInWorkspace) {
++      // Embedded routes have no inspector, even on tablets. Let callers open the
++      // native read-only or preview screen with the original route parameters.
++      if (target.type !== "thread") return false;
 +      selectInWorkspace({ environmentId: target.environmentId, threadId: target.threadId });
 +      return true;
 +    }
