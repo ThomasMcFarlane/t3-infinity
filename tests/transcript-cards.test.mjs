@@ -4569,3 +4569,35 @@ test("mo-t4owa4: a pane live-state change stays local and a global resolution st
     stops.forEach(stop => stop());
   }
 });
+
+test("mo-uiy4ok: startTranscriptCardObserver ignores mutations and interactions inside editable composers", async () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("section");
+  const composer = doc.createElement("div");
+  composer.setAttribute("contenteditable", "true");
+  composer.isContentEditable = true;
+  root.appendChild(composer);
+  const observers = [];
+  let scans = 0;
+  const stop = startTranscriptCardObserver({
+    root,
+    doc,
+    chatKey: "env:composer-test",
+    getLiveState() { scans += 1; return null; },
+    MutationObserverImpl: class {
+      constructor(cb) { this.cb = cb; observers.push(this); }
+      observe() {}
+      disconnect() {}
+    },
+  });
+  try {
+    scans = 0;
+    const textNode = { nodeType: 3, parentNode: composer, parentElement: composer, textContent: "typing" };
+    observers[0].cb([{ type: "childList", target: composer, addedNodes: [textNode], removedNodes: [] }]);
+    observers[0].cb([{ type: "characterData", target: textNode, addedNodes: [], removedNodes: [] }]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(scans, 0, "composer mutations must not trigger transcript card rescans");
+  } finally {
+    stop();
+  }
+});

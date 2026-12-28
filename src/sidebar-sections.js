@@ -6417,9 +6417,18 @@ export function CustomGroupCreator({ React, jsx, createPortal = null, showFooter
         // Mobile can leave the sidebar unmounted while a transcript streams.
         // Only a newly inserted menu (or its wrapper) can satisfy the lookup.
         const menu = '[data-sidebar="menu"]';
-        const inserted = records.some(record => Array.from(record.addedNodes).some(
-          node => node.matches?.(menu) || node.querySelector?.(menu),
-        ));
+        const inserted = records.some(record => {
+          const target = record.target;
+          const el = target?.nodeType === 1 ? target : target?.parentElement ?? null;
+          const tag = el?.tagName?.toUpperCase();
+          if (el && (tag === "TEXTAREA" || tag === "INPUT" || el.isContentEditable === true
+            || el.closest?.('textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'))) {
+            return false;
+          }
+          return Array.from(record.addedNodes).some(
+            node => node.matches?.(menu) || node.querySelector?.(menu),
+          );
+        });
         if (inserted && mountButton()) {
           bodyObserver?.disconnect();
           bodyObserver = null;

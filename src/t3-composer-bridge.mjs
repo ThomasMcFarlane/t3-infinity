@@ -1795,8 +1795,19 @@ function waitForTargetComposer(targetChatKey, {
     const check = (records) => {
       // A transcript token cannot create or reveal a composer. Keep the
       // existing timeout and polling fallback for non-DOM readiness changes.
-      if (settled || (records?.length && records.every(record => record.type === "childList"
-        && !Array.from(record.addedNodes).some(node => node.nodeType === 1)))) return;
+      if (settled || (records?.length && records.every(record => {
+        if (record.type === "childList") {
+          const target = record.target;
+          const el = target?.nodeType === 1 ? target : target?.parentElement ?? null;
+          const tag = el?.tagName?.toUpperCase();
+          if (el && (tag === "TEXTAREA" || tag === "INPUT" || el.isContentEditable === true
+            || el.closest?.('textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'))) {
+            return true;
+          }
+          return !Array.from(record.addedNodes).some(node => node.nodeType === 1);
+        }
+        return false;
+      }))) return;
       const located = findComposerForChatKey(targetChatKey, documentImpl);
       if (located) finish(located);
     };

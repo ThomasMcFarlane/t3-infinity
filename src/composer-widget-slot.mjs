@@ -3345,9 +3345,22 @@ function WarmEmbedOverlayItem({
     if (mutationTarget && typeof MutationObserverCtor === "function") {
       mutationObserver = new MutationObserverCtor((records) => {
         const layerEl = layerRef.current;
-        if (layerEl && Array.isArray(records) && records.length > 0) {
-          const hasExternalMutation = records.some((record) => !layerEl.contains?.(record?.target));
-          if (!hasExternalMutation) return;
+        if (Array.isArray(records) && records.length > 0) {
+          const hasRelevantMutation = records.some((record) => {
+            const target = record?.target ?? null;
+            if (!target) return true;
+            if (layerEl?.contains?.(target)) return false;
+            const el = target.nodeType === 1 ? target : target.parentElement ?? null;
+            if (el) {
+              const tag = String(el.tagName ?? "").toUpperCase();
+              if (tag === "TEXTAREA" || tag === "INPUT" || el.isContentEditable === true
+                || el.closest?.('textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]')) {
+                return false;
+              }
+            }
+            return true;
+          });
+          if (!hasRelevantMutation) return;
         }
         scheduleMeasure();
       });
