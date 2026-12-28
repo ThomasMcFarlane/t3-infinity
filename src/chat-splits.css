@@ -1135,8 +1135,8 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) .t3-attention-icons {
   opacity: 1 !important;
 }
-:is([data-thread-item], .t3-compact-row, .group\/sidebar-row):is(:hover, :focus-within, :has(:focus-visible)) :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :nth-child(2):not([data-jump-hint]),
-:is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons):is(:hover, :focus-within, :has(:focus-visible)) > :nth-child(2):not([data-jump-hint]) {
+:is([data-thread-item], .t3-compact-row, .group\/sidebar-row):is(:hover, :has(:focus-visible)) :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :nth-child(2):not([data-jump-hint]),
+:is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons):is(:hover, :has(:focus-visible)) > :nth-child(2):not([data-jump-hint]) {
   position: static !important;
   opacity: 1 !important;
   pointer-events: auto !important;
