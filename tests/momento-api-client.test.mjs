@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  DEFAULT_SSE_DEBOUNCE_MS,
   GET_RETRY_BASE_MS,
   ORCHESTRATOR_STATUS_BATCH_LIMIT,
   REFRESH_SILENT_RETRY_HARD_CEILING_MS,
@@ -1911,10 +1912,11 @@ test("mo-taxav0 R5: stale batch HTTP failures are ignored after a project-list g
   }
 });
 
-for (const status of [400, 503]) {
-  test(`mo-taxav0 R6: a superseded HTTP ${status} chunk stays private to its attempt`, async (t) => {
+for (const status of [200, 400, 503]) {
+  test(`mo-taxav0: superseding a stalled batch after HTTP ${status} releases both readers immediately`, async (t) => {
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
     const last = Promise.withResolvers();
+    let stalled;
     let projects = Array.from({ length: 201 }, (_, i) => ({ key: `Org/p${i}` }));
     const batches = [];
     const notices = [];
@@ -1925,8 +1927,12 @@ for (const status of [400, 503]) {
         if (url.endsWith("/projects")) return Response.json(projects);
         const keys = JSON.parse(init.body).projects;
         batches.push([keys[0], keys.length]);
-        if (keys.length === 200) return new Response(null, { status });
-        return keys[0] === "Org/p200" ? last.promise : batchFixture(keys);
+        if (keys.length === 200 && status !== 200) return new Response(null, { status });
+        if (keys[0] === "Org/p200") {
+          stalled = init.signal;
+          return last.promise; // Ignore abort like a transport with a stalled body.
+        }
+        return batchFixture(keys);
       },
     });
     const read = (pane) => client.loadPinnedFeedData({
@@ -1938,15 +1944,81 @@ for (const status of [400, 503]) {
     projects = [{ key: "Org/latest" }];
     await client.listProjects();
     const late = read("late");
-    t.mock.timers.tick(REFRESH_SILENT_RETRY_HARD_CEILING_MS + 1);
-    last.resolve(batchFixture(["Org/p200"]));
+    await new Promise(setImmediate);
+    assert.equal(stalled.aborted, true);
+    assert.deepEqual(batches.slice(2), [["Org/latest", 1]]);
     const [feed, joined] = await Promise.all([first, late]);
+    last.resolve(batchFixture(["Org/p200"]));
+    t.mock.timers.tick(REFRESH_SILENT_RETRY_HARD_CEILING_MS + 1);
+    await new Promise(setImmediate);
     assert.deepEqual(notices, []);
     assert.equal(feed, joined);
     assert.deepEqual(feed.activeTasks.map((task) => task.id), ["Org/latest"]);
-    assert.deepEqual(batches.slice(2), [["Org/latest", 1]]);
+    assert.equal(await client.loadPinnedFeedData({ scope: "inbox", reuseInbox: true }), feed);
   });
 }
+
+test("mo-taxav0: a current 400 aborts a stalled sibling and rejects all readers before the next poll", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+  const projects = Array.from({ length: ORCHESTRATOR_STATUS_BATCH_LIMIT + 1 }, (_, i) => ({ key: `Org/p${i}` }));
+  const notices = [];
+  let stalled;
+  let healthy = false;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example.test",
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/projects")) return Response.json(projects);
+      const keys = JSON.parse(init.body).projects;
+      if (healthy) return batchFixture(keys);
+      if (keys.length > 1) return new Response(null, { status: 400 });
+      stalled = init.signal;
+      return new Promise(() => {});
+    },
+  });
+  const read = () => client.loadPinnedFeedData({ scope: "inbox", onEarlyError: (err) => notices.push(err.status) });
+  const first = assert.rejects(read(), { status: 400 });
+  const second = assert.rejects(read(), { status: 400 });
+  await new Promise(setImmediate);
+  assert.equal(stalled.aborted, true);
+  t.mock.timers.tick(DEFAULT_SSE_DEBOUNCE_MS);
+  await new Promise(setImmediate);
+  assert.deepEqual(notices, [400, 400]);
+  await Promise.all([first, second]);
+  healthy = true;
+  assert.equal((await read()).activeTasks.length, projects.length);
+});
+
+test("mo-taxav0: refreshed credentials supersede a stalled sibling without revoking the new feed on late headers", async () => {
+  const projects = Array.from({ length: ORCHESTRATOR_STATUS_BATCH_LIMIT + 1 }, (_, i) => ({ key: `Org/p${i}` }));
+  const last = Promise.withResolvers();
+  let stalled;
+  let exchanges = 0;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example.test",
+    tokenExchangeImpl: async () => ({ token: String(++exchanges), ttl_seconds: 3600 }),
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/projects")) return Response.json(exchanges === 1 ? projects : [{ key: "Org/latest" }]);
+      const keys = JSON.parse(init.body).projects;
+      if (keys[0] === projects.at(-1).key) {
+        stalled = init.signal;
+        return last.promise;
+      }
+      if (exchanges === 1) return new Response(null, { status: 401 });
+      return batchFixture(keys);
+    },
+  });
+  const read = () => client.loadPinnedFeedData({ scope: "inbox", reuseInbox: true });
+  const first = read();
+  await new Promise(setImmediate);
+  assert.equal(stalled.aborted, true);
+  const feed = await first;
+  assert.deepEqual(feed.activeTasks.map((task) => task.id), ["Org/latest"]);
+  last.resolve(new Response(null, { status: 403 }));
+  await new Promise(setImmediate);
+  assert.equal(await read(), feed);
+  assert.equal(exchanges, 2);
+});
 
 test("mo-taxav0 R6: a current 503 still reaches both readers when the next chunk stalls", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });

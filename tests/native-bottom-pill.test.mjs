@@ -14384,6 +14384,53 @@ for (const status of [400, 503]) {
   }
 }
 
+test("mo-taxav0: the next scheduled Inbox poll runs while the obsolete second chunk is still pending", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+  const host = makeStatefulReact();
+  t.after(() => host.cleanup());
+  let projects = Array.from({ length: 201 }, (_, i) => ({ key: `Org/p${i}` }));
+  const requests = [];
+  let stalled;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example.test",
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async (url, init) => {
+      if (url.includes("/events/stream")) return new Promise(() => {});
+      if (url.includes("/questions")) return Response.json({ items: [] });
+      if (url.endsWith("/projects")) return Response.json(projects);
+      const [key] = JSON.parse(init.body).projects;
+      requests.push(key);
+      if (key === "Org/p200") {
+        stalled = init.signal;
+        return new Promise(() => {});
+      }
+      const issues = [{ issue_id: `mo-${requests.length}`, title: key, status: "in_progress" }];
+      return Response.json({ items: { [key]: { project: key, issues } } });
+    },
+  });
+  const render = () => {
+    host.reset();
+    return NativeBottomPill({ React: host.React, jsx, apiClient: client, context: { scope: "inbox" } });
+  };
+  const rows = () => findNodes(render(), (n) => n.props?.["data-t3-pill-task-row"]).map((n) => n.props["data-t3-pill-task-row"]);
+  render();
+  host.flush();
+  await new Promise(setImmediate);
+  await client.listProjects();
+  assert.equal(stalled.aborted, false, "unchanged membership leaves a healthy slow request alone");
+  projects = [{ key: "Org/latest" }];
+  await client.listProjects();
+  await new Promise(setImmediate);
+  assert.equal(stalled.aborted, true);
+  findOne(render(), (n) => n.props?.["data-t3-pill-tab"] === "own").props.onClick({ preventDefault() {}, stopPropagation() {} });
+  assert.deepEqual(rows(), ["mo-3"]);
+  t.mock.timers.tick(DEFAULT_POLL_INTERVAL_MS);
+  await new Promise(setImmediate);
+  assert.deepEqual(requests, ["Org/p0", "Org/p200", "Org/latest", "Org/latest"]);
+  assert.deepEqual(rows(), ["mo-4"]);
+  assert.equal(findOne(render(), (n) => n.props?.["data-t3-pill-load-error"]), null);
+});
+
 test("mo-taxav0 R5: six rapid membership changes coalesce to one queued Inbox refresh", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
   const host = makeStatefulReact();

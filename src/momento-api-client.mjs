@@ -3244,7 +3244,7 @@ export function createMomentoApiClient({
   // A pane can hold a completed feed while its questions request is pending.
   let validInboxFeeds = new WeakSet();
   let authGeneration = 0;
-  let projectListGeneration = 0;
+  let projectListController = new AbortController();
   let visibleProjectKeys = null;
   const inboxInvalidationListeners = new Set();
 
@@ -3507,6 +3507,7 @@ export function createMomentoApiClient({
     let token = await ensureToken({ signal });
     let response = await execute(token);
     if (response.status === 401) {
+      if (signal?.aborted) throw createAbortError(signal);
       invalidateToken(token);
       token = await ensureToken({ forceRefresh: !cachedToken, signal });
       response = await execute(token);
@@ -3944,7 +3945,9 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       const visible = projectKeys(valid);
       if (!visibleProjectKeys || !sameProjectKeySet(visibleProjectKeys, visible)) {
         visibleProjectKeys = visible;
-        projectListGeneration += 1;
+        const previous = projectListController;
+        projectListController = new AbortController();
+        previous.abort(new MomentoRefreshSupersededError("Project list changed during Inbox refresh.", "project_list_superseded"));
         inboxSnapshot = null;
         evictInboxProjects([...lastTasks.keys()].filter((key) => !visible.has(key)));
       }
@@ -4086,11 +4089,14 @@ function validateMarkdownReviewPayloadSize(answersMap) {
   }
 
   async function readStatusChunk(projects, thresholds, signal, generation) {
-    const data = await authedJson("/api/v1/orchestrator-status/batch", {
+    const response = await authedFetch("/api/v1/orchestrator-status/batch", {
       method: "POST",
       body: { projects, ...thresholds },
       signal,
     });
+    // A transport can deliver late headers even after cancellation.
+    if (signal?.aborted) throw createAbortError(signal);
+    const data = await readJsonResponse(response);
     const items = data?.items;
     if (!items || typeof items !== "object" || Array.isArray(items)) {
       throw new Error("Invalid batch orchestrator-status response.");
@@ -4244,11 +4250,11 @@ function validateMarkdownReviewPayloadSize(answersMap) {
   } = {}) {
     const startedAtMs = now();
     const projects = preloadedProjects ?? await listProjects(signal, onEarlyError);
-    const listGeneration = projectListGeneration;
-    const isCurrentBatch = () => !signal.aborted && generation === authGeneration && listGeneration === projectListGeneration;
+    const directory = projectListController.signal;
+    const isCurrentBatch = () => !signal.aborted && generation === authGeneration && !directory.aborted;
     const assertCurrentProjectList = () => {
-      if (listGeneration !== projectListGeneration
-        || (visibleProjectKeys && projects.some((project) => project?.key && !visibleProjectKeys.has(project.key)))) {
+      directory.throwIfAborted();
+      if (visibleProjectKeys && projects.some((project) => project?.key && !visibleProjectKeys.has(project.key))) {
         throw new MomentoRefreshSupersededError("Project list changed during Inbox refresh.", "project_list_superseded");
       }
     };
@@ -4281,87 +4287,104 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     let succeededCount = 0;
     let chunks = null;
     if (batchOrchestratorStatusSupported) {
-      const batchChunks = [];
-      let fallbackToPerProject = false;
-      // Keep chunk failures private until the directory is stable. If a later
-      // chunk stalls, a real outage must still surface at the original deadline.
+      const groups = [];
+      for (let i = 0; i < projects.length; i += ORCHESTRATOR_STATUS_BATCH_LIMIT) {
+        groups.push(projects.slice(i, i + ORCHESTRATOR_STATUS_BATCH_LIMIT));
+      }
+      // A directory change cancels this attempt, not the shared read. All panes
+      // stay subscribed to its single replay against the new directory.
+      const attempt = AbortSignal.any([signal, directory]);
+      const siblings = new AbortController();
+      const transport = AbortSignal.any([attempt, siblings.signal]);
+      let deadline = null;
       let reportedError = null;
-      let pendingTransient = null;
+      let pending = 0;
       const reportBatchError = (err) => {
         if (!err || err === reportedError || err.name === "AbortError" || !isCurrentBatch()) return;
         reportedError = err;
         onEarlyError?.(err, { isCurrent: isCurrentBatch });
       };
-      for (let i = 0; i < projects.length; i += ORCHESTRATOR_STATUS_BATCH_LIMIT) {
-        const projChunk = projects.slice(i, i + ORCHESTRATOR_STATUS_BATCH_LIMIT);
-        const deadline = pendingTransient && !reportedError
-          ? setTimeout(() => reportBatchError(pendingTransient), Math.max(0, startedAtMs + REFRESH_SILENT_RETRY_HARD_CEILING_MS - now()))
-          : null;
+      const readGroup = async (group) => {
+        transport.throwIfAborted();
+        pending++;
         try {
-          const statuses = await readStatusChunk(
-            projChunk.map((proj) => proj.key),
-            {},
-            signal,
-            generation,
+          // Also release the reader if a fetch adapter ignores abort or stalls
+          // while consuming the response body.
+          const statuses = await raceWithSignal(
+            readStatusChunk(group.map((proj) => proj.key), {}, transport, generation),
+            transport,
           );
-          if (generation !== authGeneration) return;
+          transport.throwIfAborted();
+          if (generation !== authGeneration) {
+            throw new MomentoRefreshSupersededError("Momento authorisation changed during task refresh.", "task_auth_superseded");
+          }
           assertCurrentProjectList();
-          for (const proj of projChunk) {
+          return group.map((proj) => {
             const status = Object.hasOwn(statuses, proj.key) ? statuses[proj.key] : undefined;
-            if (status && typeof status === "object") {
-              succeededCount += 1;
-              if (status.icon_url) discoveredIcons[status.project ?? proj.key] = status.icon_url;
-              const items = buildFeedItems(status.issues, undefined, status.workers, status.project ?? proj.key);
-              if (!signal.aborted) {
-                assertCurrentProjectList();
-                lastTasks.set(proj.key, items);
-              }
-              batchChunks.push(items);
-            } else {
+            if (!status || typeof status !== "object") {
               unavailable += 1;
               delete discoveredIcons[proj.key];
-              batchChunks.push([]);
+              return [];
             }
-          }
+            succeededCount += 1;
+            if (status.icon_url) discoveredIcons[status.project ?? proj.key] = status.icon_url;
+            const items = buildFeedItems(status.issues, undefined, status.workers, status.project ?? proj.key);
+            lastTasks.set(proj.key, items);
+            return items;
+          });
         } catch (err) {
-          if (signal.aborted || err instanceof MomentoRefreshSupersededError) throw err;
-          // A project-list change supersedes this batch read. Check before
-          // recording or reporting the late outcome so stale failures cannot
-          // poison the newer refresh.
+          transport.throwIfAborted();
           assertCurrentProjectList();
-          if (isMomentoAuthError(err)) {
-            onEarlyError?.(err);
-            throw err;
-          }
-          if (generation !== authGeneration) throw err;
-          // Only an unsupported endpoint warrants session-wide per-project polling.
-          if (err?.status === 404 || err?.status === 405 || err?.status === 501) {
-            batchOrchestratorStatusSupported = false;
-            fallbackToPerProject = true;
-            break;
-          }
+          if (generation !== authGeneration || !isTransientMomentoSyncError(err)) throw err;
           if (isStatusFetchFailure(err)) {
-            // A batch-only CORS/opaque failure is local to this feed. Keep the
-            // global sync state healthy while other Momento feeds succeed.
-            localFailures += projChunk.length;
+            // A batch-only CORS/opaque failure is local to this feed.
+            localFailures += group.length;
           } else {
             errors.push(err);
-            if (isTransientMomentoSyncError(err)) pendingTransient ??= err;
+            if (groups.length > 1 && deadline === null) {
+              const remaining = startedAtMs + REFRESH_SILENT_RETRY_HARD_CEILING_MS - now();
+              deadline = setTimeout(() => reportBatchError(err), Math.max(0, remaining));
+            }
           }
-          unavailable += projChunk.length;
-          for (const proj of projChunk) batchChunks.push(lastTasks.get(proj.key) ?? []);
+          unavailable += group.length;
+          return group.map((proj) => lastTasks.get(proj.key) ?? []);
         } finally {
-          if (deadline !== null) clearTimeout(deadline);
+          pending--;
         }
-      }
-      if (!fallbackToPerProject) {
+      };
+      try {
+        const results = await mapWithConcurrency(groups, INBOX_PROJECT_CONCURRENCY, readGroup);
         assertCurrentProjectList();
         reportBatchError(pickHighestSeverityMomentoError(errors));
-        chunks = batchChunks;
-      } else {
-        succeededCount = 0;
-        unavailable = 0;
-        errors.length = 0;
+        chunks = results.flat();
+      } catch (err) {
+        siblings.abort();
+        attempt.throwIfAborted();
+        assertCurrentProjectList();
+        if (isMomentoAuthError(err)) {
+          onEarlyError?.(err);
+          throw err;
+        }
+        if (generation !== authGeneration) throw err;
+        // Only an unsupported endpoint warrants session-wide per-project polling.
+        if (err?.status === 404 || err?.status === 405 || err?.status === 501) {
+          batchOrchestratorStatusSupported = false;
+          succeededCount = 0;
+          unavailable = 0;
+          localFailures = 0;
+          errors.length = 0;
+        } else {
+          // Stop sibling I/O immediately. Coalesce the warning with directory
+          // updates in the same live event burst, independently of sibling I/O.
+          if (pending && err?.status) {
+            if (deadline !== null) clearTimeout(deadline);
+            await sleepWithSignal(sseDebounceMs, attempt);
+          }
+          reportBatchError(err);
+          throw err;
+        }
+      } finally {
+        if (deadline !== null) clearTimeout(deadline);
       }
     }
     if (chunks === null) {
