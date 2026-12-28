@@ -7120,6 +7120,32 @@ export function NativeBottomPill({
   const cachedMomentoScopeKeyRef = useRef(null);
   const hasCachedMomentoItemsForScopeRef = useRef(false);
 
+  const clearDeniedTasks = useCallback(() => {
+    // A stream denial may arrive while a successful older feed is still pending.
+    lastAppliedSeqRef.current = refreshSeqRef.current;
+    cachedMomentoScopeKeyRef.current = null;
+    hasCachedMomentoItemsForScopeRef.current = false;
+    feedStateRef.current = EMPTY_FEED_STATE;
+    setFeedState(EMPTY_FEED_STATE);
+    setRawIssues(EMPTY_LIST);
+    setTaskSelection(null);
+    setServerProjectIcons({});
+  }, []);
+
+  useEffect(() => {
+    if (scope !== "inbox" && scope !== "all") return;
+    // A later chunk may fail or stall, so prune every mounted pane immediately.
+    return client?.subscribeInboxInvalidation?.((removed) => {
+      const keep = (item) => !removed.has(item.project_key ?? item.project);
+      setFeedState((prev) => ({
+        ...prev,
+        scopedItems: prev.scopedItems.filter(keep),
+        activeTasks: prev.activeTasks.filter(keep),
+        waitingTasks: prev.waitingTasks.filter(keep),
+      }));
+    });
+  }, [client, scope]);
+
   const cancelRefreshRetryTimer = useCallback(() => {
     if (refreshRetryAbortCleanupRef.current) {
       refreshRetryAbortCleanupRef.current();
@@ -7668,7 +7694,7 @@ export function NativeBottomPill({
       if (
         !err
         || err?.name === "AbortError"
-        || earlySettledFatal
+        || (earlySettledFatal && !isMomentoAuthError(err))
         || signal?.aborted
         || !isMountedRef.current
         || activeChatKeyRef.current !== opChatKey
@@ -7681,6 +7707,7 @@ export function NativeBottomPill({
         ? err.message
         : "Unable to load Momento updates.";
       if (isMomentoAuthError(err) || !isTransientMomentoSyncError(err)) {
+        if (isMomentoAuthError(err)) clearDeniedTasks();
         earlySettledFatal = true;
         if (refreshInFlightRef.current) refreshInFlightRef.current.replaceable = true;
         resetOutageGraceState();
@@ -7972,6 +7999,12 @@ export function NativeBottomPill({
       return;
     }
     const isLatestRefresh = seq === refreshSeqRef.current && !pendingSseRefreshRef.current;
+    if ((scope === "inbox" || scope === "all") && usePinnedFeed && iResult.status === "fulfilled"
+      && client.isInboxFeedCurrent?.(iResult.value) === false) {
+      // Another pane revoked this result while we waited for questions.
+      if (seq === refreshSeqRef.current && pendingSseRefreshRef.current) void refreshData(signal);
+      return;
+    }
     const hadScopedCachedItems = cachedMomentoScopeKeyRef.current === opScopeKey
       && hasCachedMomentoItemsForScopeRef.current;
 
@@ -8542,6 +8575,7 @@ export function NativeBottomPill({
     }
 
     if (authErr) {
+      clearDeniedTasks();
       resetOutageGraceState();
       const msg = authErr instanceof Error && authErr.message
         ? authErr.message
@@ -8663,7 +8697,7 @@ export function NativeBottomPill({
       pendingSseRefreshRef.current = false;
       setLoadError(msg);
     }
-  }, [client, scope, projectKey, context.projectName, context.workspacePath, orchestratorLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, syncQuestionOpenedToAttention, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer, cancelOutageDeadlineTimer, resetOutageGraceState, silentRetryDelays, silentRetryJitterMs, silentRetryRandom]);
+  }, [client, scope, projectKey, context.projectName, context.workspacePath, orchestratorLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, syncQuestionOpenedToAttention, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer, cancelOutageDeadlineTimer, resetOutageGraceState, clearDeniedTasks, silentRetryDelays, silentRetryJitterMs, silentRetryRandom]);
 
   const requestLiveRefresh = useCallback((signal, opts) => {
     if (!client) return;
@@ -8704,9 +8738,14 @@ export function NativeBottomPill({
         const status = typeof err?.status === "number" ? err.status : null;
         const isTerminal4xx = status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
         if ((isMomentoAuthError(err) || isTerminal4xx) && !isTransientMomentoSyncError(err) && err?.code !== "token_backoff") {
+          if (isMomentoAuthError(err)) clearDeniedTasks();
+          resetOutageGraceState();
           if (streamErrorIsAuthRef.current) return;
+          const msg = err instanceof Error && err.message
+            ? err.message
+            : "Unable to load Momento updates.";
           streamErrorIsAuthRef.current = isMomentoAuthError(err);
-          setStreamError(err.message || "Unable to load Momento updates.");
+          setStreamError(msg);
         }
       },
       onEvent: (evt, _id, eventName) => {
@@ -8886,7 +8925,7 @@ export function NativeBottomPill({
       resetOutageGraceState();
       stopLive?.();
     };
-  }, [client, refreshData, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, cancelDraftTimersForQuestion, mergeServerDraftsIntoState, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention, resetOutageGraceState]);
+  }, [client, refreshData, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, cancelDraftTimersForQuestion, mergeServerDraftsIntoState, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention, resetOutageGraceState, clearDeniedTasks]);
 
   // Instant cross-pill sync: react immediately when another pill (legacy Momento iframe,
   // another split pane, or same-origin BroadcastChannel) answers, dismisses, or opens a question.

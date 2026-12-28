@@ -3425,6 +3425,9 @@ test("mo-pqkcym #5 & #6: inbox multi-project loadPinnedFeedData parity (Running 
           }),
         };
       }
+      if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
+        return { ok: false, status: 404, text: async () => "Not Found" };
+      }
       if (parsed.pathname.includes("/orchestrator-status")) {
         if (parsed.pathname.includes(".cluster")) {
           return {
@@ -13869,6 +13872,105 @@ test("mo-waz2ge/mo-rr0n3q: persistent transient failure exhausts silent retries 
   host.cleanup();
 });
 
+test("mo-taxav0: an Inbox feed waiting on questions cannot restore a project removed by another pane", async (t) => {
+  const host = makeStatefulReact();
+  t.after(() => host.cleanup());
+  const questions = Promise.withResolvers();
+  let visible = true;
+  let live;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      if (url.endsWith("/projects")) return Response.json(visible ? [{ key: "private" }] : []);
+      return Response.json({ items: { private: {
+        project: "private", issues: [{ issue_id: "secret", title: "Private task", status: "in_progress" }],
+      } } });
+    },
+  });
+  client.startLiveUpdates = (callbacks) => { live = callbacks; return () => {}; };
+  client.listQuestions = async () => [];
+  const render = () => {
+    host.reset();
+    return NativeBottomPill({ React: host.React, jsx, apiClient: client, context: { scope: "inbox" } });
+  };
+  const active = () => findOne(render(), (n) => n.props?.["data-t3-pill-tab"] === "own");
+  render();
+  host.flush();
+  await new Promise(setImmediate);
+  assert.ok(active());
+  client.listQuestions = () => questions.promise;
+  live.onRefresh();
+  await new Promise(setImmediate);
+  visible = false;
+  await client.listProjects();
+  assert.equal(active(), null);
+  questions.resolve([]);
+  await new Promise(setImmediate);
+  assert.equal(active(), null);
+});
+
+for (const status of [401, 403]) {
+  test(`mo-taxav0: terminal ${status} removes Inbox rows, detail links and counts before questions settle`, async (t) => {
+    const host = makeStatefulReact();
+    t.after(() => host.cleanup());
+    const questions = Promise.withResolvers();
+    const task = {
+      id: "mo-private", title: "Private task", status: "in_progress", project: "private",
+      leaseThreadLink: "t3-thread://v2/hq0/private-thread",
+    };
+    const feed = {
+      activeTasks: [task], waitingTasks: [{ ...task, id: "mo-wait", status: "blocked" }],
+      scopedItems: [task],
+    };
+    let live;
+    let denied = false;
+    const client = {
+      async listQuestions() { return denied ? questions.promise : []; },
+      async loadPinnedFeedData({ onEarlyError }) {
+        if (!denied) return feed;
+        const error = Object.assign(new Error("Access lost"), { status });
+        if (status === 403) onEarlyError(error);
+        throw error;
+      },
+      startLiveUpdates(callbacks) { live = callbacks; return () => {}; },
+    };
+    const render = () => {
+      host.reset();
+      return NativeBottomPill({
+        React: host.React, jsx, apiClient: client, context: { scope: "inbox" },
+        momentoOrigin: "https://momento.example",
+      });
+    };
+    render();
+    host.flush();
+    await new Promise(setImmediate);
+    const tab = (tree, name) => findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === name);
+    const click = (node) => node.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.ok(tab(render(), "waiting"));
+    click(tab(render(), "own"));
+    const list = render();
+    assert.equal(findOne(list, (n) => n.props?.["data-t3-pill-task-detail"]), null);
+    click(findOne(list, (n) => n.props?.["data-t3-pill-task-row"] === task.id));
+    const detail = render();
+    assert.ok(findOne(detail, (n) => n.props?.["data-t3-pill-task-detail"] === task.id));
+    assert.match(collectText(detail), /Private task/);
+    denied = true;
+    live.onRefresh();
+    await new Promise(setImmediate);
+    const assertPurged = (tree) => {
+      assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-load-error"]));
+      assert.equal(tab(tree, "own"), null);
+      assert.equal(tab(tree, "waiting"), null);
+      assert.doesNotMatch(JSON.stringify(tree), /Private task|private-thread|mo-private|mo-wait/);
+    };
+    assertPurged(render());
+    questions.resolve([]);
+    await new Promise(setImmediate);
+    assertPurged(render());
+  });
+}
+
 test("mo-waz2ge/mo-rr0n3q: auth errors (401/403) surface immediately without silent retry", async () => {
   for (const status of [401, 403]) {
     const host = makeStatefulReact();
@@ -15546,7 +15648,10 @@ test("mo-ajjo9e R3-3: loadPinnedFeedData propagates inbox 403/503 and project lo
             headers: { "content-type": "application/json" },
           });
         }
-        if (parsed.pathname.includes("/orchestrator-status")) {
+        if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
+        return { ok: false, status: 404, text: async () => "Not Found" };
+      }
+      if (parsed.pathname.includes("/orchestrator-status")) {
           return new Response(JSON.stringify({ error: `HTTP ${status}` }), {
             status,
             headers: { "content-type": "application/json" },
@@ -18159,6 +18264,9 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
             items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
         }
+        if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
+          return new Response("Not Found", { status: 404 });
+        }
         if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
           return new Response(JSON.stringify({ error: "Service unavailable" }), {
             status: 503,
@@ -18199,6 +18307,9 @@ test("mo-ajjo9e R4-2: inbox multi-project fetch preserves healthy projects on 50
           return new Response(JSON.stringify({
             items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
           }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
+          return new Response("Not Found", { status: 404 });
         }
         if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
           return new Response(JSON.stringify({ error: "Service unavailable" }), {
@@ -18682,6 +18793,9 @@ test("mo-ajjo9e R5-2: slow 12s sibling requests do not delay 503 grace ceiling o
             return new Response(JSON.stringify({
               items: [{ key: "proj-a", name: "Alpha" }, { key: "proj-b", name: "Beta" }],
             }), { status: 200, headers: { "content-type": "application/json" } });
+          }
+          if (parsed.pathname === "/api/v1/orchestrator-status/batch") {
+            return new Response("Not Found", { status: 404 });
           }
           if (parsed.pathname === "/api/v1/projects/proj-a/orchestrator-status") {
             return new Response(JSON.stringify({ error: `HTTP ${authStatus}` }), {
