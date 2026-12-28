@@ -513,6 +513,74 @@ test("mo-b872l4 R5 host_context.environment_id scopes both card routes", () => {
   }
 });
 
+test("mo-b872l4 R6: host and event source routes stay paired on open and answered cards", () => {
+  const source = { environmentId: "east", threadId: "inbox" };
+  const host_context = { environment_id: "west", thread_id: "work" };
+  const catalogue = { threadLookup: buildThreadLookup([
+    { id: "work", environmentId: "east" },
+    { id: "inbox", environmentId: "west" },
+  ]) };
+  for (const record of [
+    { host_context },
+    { source, fields: { host_context } },
+    { source, fields: { host_context, thread_key: "work" } },
+    { source, fields: { host_context, environment_id: "north" } },
+  ]) {
+    assert.deepEqual(normaliseQuestionBlockMetadata(record, catalogue).links.map(link => link.href),
+      ["t3-thread://v2/west/work"]);
+  }
+  const incomplete = { source, fields: { host_context: { environment_id: "west" } } };
+  assert.deepEqual(normaliseQuestionBlockMetadata(incomplete, catalogue).links.map(link => link.href),
+    ["t3-thread://v2/east/inbox"]);
+});
+
+test("mo-b872l4 R6: an open envelope cannot change the environment of a live thread", () => {
+  const card = buildTranscriptCardElement(makeFakeDoc(), {
+    kind: "question", id: "moq-live", title: "Choose", envelope: { environmentId: "east" },
+  }, {
+    liveState: { regularQuestions: [{ id: "moq-live", environmentId: "west", threadId: "work" }] },
+  });
+  assert.equal(card.querySelector(".t3-question-block-link--thread").getAttribute("href"),
+    "t3-thread://v2/west/work");
+});
+
+test("mo-b872l4 R6: nested bare host keys resolve on live questions and partial and full answers", () => {
+  const catalogue = { threadLookup: buildThreadLookup([
+    { id: "work", environmentId: "east" }, { id: "work", environmentId: "west" },
+  ]) };
+  for (const host_context of [
+    { environment_id: "west", thread_key: "work" },
+    { environmentId: "west", threadKey: "work" },
+  ]) {
+    const fields = { host_context };
+    for (const record of [fields, { fields }, { fields, source: { environmentId: "east", threadId: "inbox" } }]) {
+      assert.deepEqual(normaliseQuestionBlockMetadata(record, catalogue).links.map(link => link.href),
+        ["t3-thread://v2/west/work"]);
+    }
+  }
+});
+
+test("mo-b872l4 R6: the card scopes a parent ID supplied by the catalogue on both cards", () => {
+  const fields = { environment_id: "east", thread_id: "work", parent_environment_id: "west" };
+  for (const shell of [
+    { lineage: { parentThreadId: "task-3", rootThreadId: "task-3" } },
+    { lineage: { parentThreadId: "task-3" } },
+    { parent_thread_id: "task-3" },
+  ]) {
+    const catalogue = { threadLookup: buildThreadLookup([
+      { id: "work", environmentId: "east", ...shell },
+      { id: "task-3", environmentId: "east", lineage: { rootThreadId: "task-2" } },
+      { id: "task-3", environmentId: "west" },
+    ]) };
+    for (const record of [fields, { fields, source: { environmentId: "east", threadId: "inbox" } }]) {
+      assert.deepEqual(normaliseQuestionBlockMetadata(record, catalogue).links.map(link => [link.label, link.href]), [
+        ["Orchestrator", "t3-thread://v2/west/task-3"],
+        ["Subthread", "t3-thread://v2/east/work"],
+      ]);
+    }
+  }
+});
+
 test("mo-b872l4 R5 explicit parent environment scopes a matching root", () => {
   const catalogue = { threadLookup: buildThreadLookup([
     { id: "work", environmentId: "east", lineage: { rootThreadId: "task-3", parentThreadId: "task-3" } },

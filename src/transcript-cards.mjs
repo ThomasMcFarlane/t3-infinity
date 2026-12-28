@@ -237,8 +237,8 @@ function refreshQuestionLinks(doc, card, envelope, liveState, catalogue) {
   // Legacy card IDs come from prose and are never sufficient to create a
   // Momento URL. A structured card envelope or an exact live question record
   // is required before question metadata can produce external links.
-  const source = live ? { ...live, ...envelope } : envelope;
-  const metadata = normaliseQuestionBlockMetadata(source, catalogue, {
+  const metadata = normaliseQuestionBlockMetadata(envelope ?? live, catalogue, {
+    liveQuestion: live,
     allowQuestionId: Boolean(live || envelope),
     displayedQuestionId: id,
   });

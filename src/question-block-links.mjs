@@ -68,15 +68,40 @@ function threadTarget({ href, threadKey, threadId, environmentId }, lookup) {
   // environment before consulting the catalogue. This keeps a same-ID shell
   // in another environment from being selected by accident.
   const bareKey = parseThreadTarget({ threadKey }, { allowBareThreadId: true });
-  const resolvedEnvironmentId = environmentId ?? lookup?.byId?.get(threadId)?.environmentId;
-  if (bareKey.ok && bareKey.threadId && !bareKey.environmentId && resolvedEnvironmentId) {
-    return parseThreadTarget({ threadId: bareKey.threadId, environmentId: resolvedEnvironmentId });
-  }
-  const resolvedThreadId = threadId ?? (bareKey.ok ? bareKey.threadId : null);
+  const resolvedThreadId = bareKey.ok ? bareKey.threadId : threadId;
   return parseThreadTarget({
     threadId: resolvedThreadId,
     environmentId: environmentId ?? lookup?.byId?.get(resolvedThreadId)?.environmentId,
   });
+}
+
+// A question's host can differ from the Inbox that received its answer.
+// Prefer a complete route over a bare ID, even when the catalogue happens to
+// contain a unique match for that ID in a different environment.
+function originThreadFor(records, lookup) {
+  let fallback = { ok: false };
+  for (const record of records) {
+    if (!record) continue;
+    const environmentId = clean(record.thread_environment_id ?? record.threadEnvironmentId
+      ?? record.environment_id ?? record.environmentId ?? record.project?.environmentId);
+    const child = {
+      href: record.subthread_url ?? record.subthreadUrl,
+      threadKey: record.subthread_key,
+      threadId: record.subthread_id ?? record.subthreadId,
+      environmentId: record.subthread_environment_id ?? record.subthreadEnvironmentId ?? environmentId,
+    };
+    const candidate = child.href || child.threadKey || child.threadId ? child : {
+      href: record.thread_url ?? record.threadUrl ?? record.thread_link ?? record.threadLink,
+      threadKey: record.thread_key ?? record.threadKey ?? record.chat_key ?? record.chatKey,
+      threadId: record.thread_id ?? record.threadId,
+      environmentId,
+    };
+    if (!candidate.href && !candidate.threadKey && !candidate.threadId) continue;
+    const target = threadTarget(candidate);
+    if (target.ok) return target;
+    if (!fallback.ok && !candidate.environmentId) fallback = threadTarget(candidate, lookup);
+  }
+  return fallback;
 }
 
 function threadShellFor(target, lookup) {
@@ -102,27 +127,28 @@ function parentTargetsFromShell(shell, childEnvironmentId, immediateParent) {
   // root before attempting to walk the chain of direct parents.
   const lineages = [shell?.lineage, shell?.source?.lineage,
     shell?.metadata?.lineage, shell?.source?.metadata?.lineage];
+  const parentEnvironment = value => immediateParent?.environmentId
+    ?? value?.parentEnvironmentId ?? value?.parent_environment_id ?? childEnvironmentId;
   for (const value of [...lineages, shell, shell?.source]) {
     const rootId = value?.rootThreadId ?? value?.root_thread_id;
     const parentId = value?.parentThreadId ?? value?.parent_thread_id;
-    const parentEnvironmentId = value?.parentEnvironmentId ?? value?.parent_environment_id
-      ?? immediateParent?.environmentId;
     add(rootId, value?.rootEnvironmentId ?? value?.root_environment_id
       // When the declared root is the named parent, the parent's explicit
       // environment is authoritative. Do not resolve that ID in the child
       // environment first.
-      ?? (rootId && immediateParent?.threadId === rootId ? parentEnvironmentId : null)
-      ?? (rootId === parentId ? parentEnvironmentId : null) ?? childEnvironmentId);
+      ?? (rootId === (immediateParent?.threadId ?? parentId) ? parentEnvironment(value) : childEnvironmentId));
   }
   // A card can name a direct parent even if the child shell is unavailable.
   // Follow that parent only when the child has no usable root.
   if (immediateParent?.ok) out.push(immediateParent);
-  const addObject = (value) => {
+  const addObject = (value, defaultEnvironmentId = childEnvironmentId) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const environmentId = value.environmentId ?? value.environment_id
+      ?? value.parentEnvironmentId ?? value.parent_environment_id ?? defaultEnvironmentId;
     add(value.threadKey ?? value.thread_key ?? value.chatKey ?? value.chat_key
-      ?? value.threadLink ?? value.thread_link, value.environmentId ?? value.parentEnvironmentId ?? childEnvironmentId);
+      ?? value.threadLink ?? value.thread_link, environmentId);
     add(value.threadId ?? value.thread_id ?? value.parentThreadId ?? value.parent_thread_id
-      ?? value.id, value.environmentId ?? value.parentEnvironmentId ?? childEnvironmentId);
+      ?? value.id, environmentId);
   };
   for (const value of [
     shell?.delegatedFrom, shell?.source?.delegatedFrom,
@@ -133,8 +159,9 @@ function parentTargetsFromShell(shell, childEnvironmentId, immediateParent) {
     if (typeof value === "string") add(value);
     else addObject(value);
   }
-  for (const value of [shell?.parentThreadId, shell?.parent_thread_id,
-    shell?.source?.parentThreadId, shell?.source?.parent_thread_id]) add(value);
+  for (const value of [shell, shell?.source]) {
+    add(value?.parentThreadId ?? value?.parent_thread_id, parentEnvironment(value));
+  }
   for (const lineage of lineages) {
     if (Array.isArray(lineage)) {
       for (const value of lineage) {
@@ -142,7 +169,7 @@ function parentTargetsFromShell(shell, childEnvironmentId, immediateParent) {
         else addObject(value);
       }
     } else if (lineage && typeof lineage === "object") {
-      addObject(lineage);
+      addObject(lineage, parentEnvironment(lineage));
       for (const value of Array.isArray(lineage.ancestors) ? lineage.ancestors : []) {
         if (typeof value === "string") add(value);
         else addObject(value);
@@ -182,13 +209,12 @@ function safeQuestionIconUrl(value) {
 }
 
 export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatalogue(), {
-  allowQuestionId = true, displayedQuestionId = null,
+  allowQuestionId = true, displayedQuestionId = null, liveQuestion = null,
 } = {}) {
   const envelope = source?.envelope ?? source;
   if (!envelope) return null;
-  const fields = envelope.fields && typeof envelope.fields === "object"
-    ? { ...envelope, ...envelope.fields }
-    : envelope;
+  const answerFields = envelope.fields && typeof envelope.fields === "object" ? envelope.fields : null;
+  const fields = { ...liveQuestion, ...envelope, ...answerFields };
   const hostContext = fields.host_context && typeof fields.host_context === "object"
     ? fields.host_context : null;
   const origin = envelope.source ?? hostContext;
@@ -207,16 +233,8 @@ export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatal
   const projectName = name ?? clean(known?.title ?? known?.name) ?? projectKey ?? projectId;
   const projectIconUrl = safeQuestionIconUrl(resolveProjectIconUrl({ ...catalogue, source: query }));
 
-  const childId = fields.subthread_id ?? fields.subthreadId;
-  const originThread = threadTarget({
-    href: fields.subthread_url ?? fields.subthreadUrl ?? (childId ? null :
-      fields.thread_url ?? fields.threadUrl ?? fields.thread_link ?? fields.threadLink ?? origin?.thread_link),
-    threadKey: fields.subthread_key ?? (childId ? null :
-      fields.thread_key ?? fields.threadKey ?? fields.chat_key ?? origin?.chat_key),
-    threadId: childId ?? fields.thread_id ?? fields.threadId ?? origin?.threadId ?? origin?.thread_id,
-    environmentId: fields.subthread_environment_id ?? fields.subthreadEnvironmentId
-      ?? fields.thread_environment_id ?? fields.threadEnvironmentId ?? environmentId,
-  }, catalogue.threadLookup);
+  const originThread = originThreadFor([answerFields, envelope, liveQuestion, hostContext, envelope.source],
+    catalogue.threadLookup);
   const explicitOrchestrator = threadTarget({
     href: fields.orchestrator_thread_url ?? fields.orchestratorThreadUrl ?? fields.orchestrator_thread_link,
     threadKey: fields.orchestrator_thread_key,
@@ -224,12 +242,16 @@ export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatal
     environmentId: fields.orchestrator_environment_id ?? fields.orchestratorEnvironmentId
       ?? environmentId ?? originThread.environmentId,
   }, catalogue.threadLookup);
-  const immediateParent = threadTarget({
+  const parentEnvironmentId = clean(fields.parent_environment_id ?? fields.parentEnvironmentId);
+  const parentTarget = threadTarget({
     href: fields.parent_thread_url ?? fields.parentThreadUrl ?? fields.parent_thread_link,
     threadKey: fields.parent_thread_key,
     threadId: fields.parent_thread_id ?? fields.parentThreadId,
-    environmentId: fields.parent_environment_id ?? fields.parentEnvironmentId ?? environmentId ?? originThread.environmentId,
+    environmentId: parentEnvironmentId ?? environmentId ?? originThread.environmentId,
   }, catalogue.threadLookup);
+  // Keep an explicit parent environment for the first lineage step even
+  // when only the catalogue knows the ID. Never infer this hint from the child.
+  const immediateParent = parentTarget.ok ? parentTarget : { ok: false, environmentId: parentEnvironmentId };
   const links = [];
   function addThread(label, { ok, environmentId, threadId }) {
     if (!ok || !environmentId?.isWellFormed() || !threadId?.isWellFormed()) return;
