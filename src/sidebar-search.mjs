@@ -2,9 +2,8 @@
  * Left sidebar search overhaul (mo-vjkx3m):
  * - Filters the existing left sidebar in place, preserving groups/sections
  *   (including threads inside currently collapsed/minimised sections).
- * - Default search view shows ONLY top-level active threads (hiding settled,
- *   archived, and subthread/nested-child matches).
- * - Matching top-level threads and sections remain expandable as normal.
+ * - Ordinary queries match titles of active top-level threads and projects.
+ *   Matching children appear separately, even when their parent was expanded.
  * - Provides a clear toggle to reveal settled, subthread, and archived matches
  *   in separate collapsible sections.
  * - Drives keyboard navigation (ArrowUp/ArrowDown/Enter) strictly from the
@@ -162,27 +161,24 @@ export function filterSearchCandidatePool(threads, { scopedProjectKeys = null } 
   return out;
 }
 
-function tokenizeQuery(query) {
-  if (typeof query !== "string") return [];
-  return query
-    .trim()
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean);
+function titleMatcher(query) {
+  const text = typeof query === "string" ? query.trim().toLowerCase().replace(/\s+/g, " ") : "";
+  const phrase = /^"(.+)"$/.exec(text);
+  const tokens = phrase ? [phrase[1].trim()] : text.split(" ");
+  if (!tokens[0]) return null;
+  return (title) => {
+    if (typeof title !== "string") return false;
+    const normalized = title.toLowerCase().replace(/\s+/g, " ");
+    return tokens.every((token) => normalized.includes(token));
+  };
 }
 
-function matchesQueryLocally(thread, tokens, { getProjectTitle = null, getEnvironmentLabel = null } = {}) {
-  if (!thread || tokens.length === 0) return false;
-  const parts = [];
-  if (typeof thread.title === "string") parts.push(thread.title);
-  const projectTitle = typeof getProjectTitle === "function" ? getProjectTitle(thread) : null;
-  if (typeof projectTitle === "string" && projectTitle) parts.push(projectTitle);
-  const envLabel = typeof getEnvironmentLabel === "function" ? getEnvironmentLabel(thread) : null;
-  if (typeof envLabel === "string" && envLabel) parts.push(envLabel);
-  if (typeof thread.branch === "string" && thread.branch) parts.push(thread.branch);
-  const haystack = parts.join(" ").toLowerCase();
-  if (!haystack) return false;
-  return tokens.every((tok) => haystack.includes(tok));
+// Leave explicit PR, issue and link lookups to the upstream reference scorer.
+// Plain text (including bare numbers) must never opt into its metadata matches.
+export function sidebarReferenceQuery(query) {
+  return typeof query === "string" &&
+    /^(?:(?:pr|pull(?: request)?|issue)\s*#?\s*\d+|#\s*\d+|[a-z][\w]*-\d+|[\w.-]+(?:\/[\w.-]+)+#\d+|https?:\/\/\S+)$/i.test(query.trim())
+    ? query : "";
 }
 
 function defaultThreadKey(thread) {
@@ -197,80 +193,34 @@ function defaultThreadKey(thread) {
  * - subthreads: non-archived, non-settled subthread or nested-child matches
  * - archived: archived thread matches
  *
- * Uses `allThreads` (upstream's filtered searchableThreads `Zr`) as the primary
- * candidate pool so active project/environment/tag filters are respected, and
- * optionally merges `archivedThreads` (archived threads passing the same scope).
+ * Search only within the scoped pools. An upstream hit is evidence for an
+ * explicit reference lookup, never for a plain title query. Project names
+ * match project rows independently of the threads that belong to them.
  */
 export function classifySidebarSearchMatches({
   query = "",
   matchedThreads = [],
   allThreads = [],
   archivedThreads = [],
+  projectGroups = [],
   settledKeys = null,
-  contentMatchKeys = null,
   nestedChildKeys = null,
   isOrchestrator = null,
   isFork = null,
   isSubagent = null,
   getKey = defaultThreadKey,
-  getContentKey = null,
-  getProjectTitle = null,
-  getEnvironmentLabel = null,
 } = {}) {
-  const tokens = tokenizeQuery(query);
+  const matchesTitle = titleMatcher(query);
   const activeTopLevel = [];
   const activeTopLevelKeys = new Set();
   const settled = [];
   const subthreads = [];
   const archived = [];
-
-  if (tokens.length === 0) {
-    return {
-      activeTopLevel,
-      activeTopLevelKeys,
-      settled,
-      subthreads,
-      archived,
-      extraCount: 0,
-      totalCount: 0,
-    };
-  }
-
+  const projects = [];
+  const referenceKeys = sidebarReferenceQuery(query) && Array.isArray(matchedThreads)
+    ? new Set(matchedThreads.map(getKey))
+    : null;
   const seen = new Set();
-  const orderedCandidates = [];
-
-  const pushCandidate = (thread) => {
-    if (!thread || typeof thread !== "object") return;
-    const key = getKey(thread);
-    if (!key || seen.has(key)) return;
-    seen.add(key);
-    orderedCandidates.push({ thread, key });
-  };
-
-  if (Array.isArray(matchedThreads)) {
-    for (const thread of matchedThreads) {
-      pushCandidate(thread);
-    }
-  }
-
-  const scanPool = (pool) => {
-    if (!Array.isArray(pool)) return;
-    for (const thread of pool) {
-      if (!thread || typeof thread !== "object") continue;
-      const key = getKey(thread);
-      if (!key || seen.has(key)) continue;
-      const contentKey = typeof getContentKey === "function" ? getContentKey(thread) : key;
-      const isContentMatch = Boolean(contentMatchKeys && contentKey && contentMatchKeys.has(contentKey));
-      if (isContentMatch || matchesQueryLocally(thread, tokens, { getProjectTitle, getEnvironmentLabel })) {
-        seen.add(key);
-        orderedCandidates.push({ thread, key });
-      }
-    }
-  };
-
-  scanPool(allThreads);
-  scanPool(archivedThreads);
-
   const subthreadOpts = {
     isOrchestrator,
     isFork,
@@ -278,16 +228,40 @@ export function classifySidebarSearchMatches({
     nestedChildKeys,
   };
 
-  for (const { thread, key } of orderedCandidates) {
-    if (isSearchArchivedThread(thread)) {
-      archived.push({ thread, key });
-    } else if (isSearchSettledThread(thread, key, settledKeys)) {
-      settled.push({ thread, key });
-    } else if (isSearchSubthread(thread, key, subthreadOpts)) {
-      subthreads.push({ thread, key });
-    } else {
-      activeTopLevel.push({ thread, key });
-      activeTopLevelKeys.add(key);
+  for (const pool of [allThreads, archivedThreads]) {
+    if (!matchesTitle || !Array.isArray(pool)) continue;
+    for (const thread of pool) {
+      if (!thread) continue;
+      const key = getKey(thread);
+      if (!key || seen.has(key)) continue;
+      if (!matchesTitle(thread.title) && !referenceKeys?.has(key)) continue;
+      seen.add(key);
+      const item = { thread, key };
+      if (isSearchArchivedThread(thread)) {
+        archived.push(item);
+      } else if (isSearchSettledThread(thread, key, settledKeys)) {
+        settled.push(item);
+      } else if (isSearchSubthread(thread, key, subthreadOpts)) {
+        subthreads.push(item);
+      } else {
+        activeTopLevel.push(item);
+        activeTopLevelKeys.add(key);
+      }
+    }
+  }
+
+  if (matchesTitle && projectGroups.length) {
+    // A project often already has a visible "<name> Orchestrator" row.
+    const represented = new Set(activeTopLevel.map(({ thread }) =>
+      `${thread.environmentId}:${thread.projectId}:${thread.title?.replace(/\s+Orchestrator$/i, "").trim().toLowerCase()}`,
+    ));
+    for (const group of projectGroups) {
+      const title = group.displayName || group.title;
+      if (!matchesTitle(title)) continue;
+      if (group.memberProjectRefs.some(({ environmentId, projectId }) =>
+        represented.has(`${environmentId}:${projectId}:${title.trim().toLowerCase()}`),
+      )) continue;
+      projects.push(group);
     }
   }
 
@@ -299,7 +273,8 @@ export function classifySidebarSearchMatches({
     subthreads,
     archived,
     extraCount,
-    totalCount: activeTopLevel.length + extraCount,
+    projects,
+    totalCount: activeTopLevel.length + extraCount + projects.length,
   };
 }
 
@@ -443,8 +418,8 @@ export function renderSidebarSearchFooter(
     archived = [],
     showExtra = false,
     onToggleShowExtra = null,
-    isPending = false,
-    failed = false,
+    projects = [],
+    onOpenProject = null,
     isSectionExpanded = () => true,
     onToggleSection = null,
     renderHeader = null,
@@ -457,12 +432,22 @@ export function renderSidebarSearchFooter(
   const extraCount = settled.length + subthreads.length + archived.length;
   const nodes = [];
 
-  if (activeCount === 0 && extraCount === 0) {
-    const emptyText = isPending
-      ? "Searching thread messages…"
-      : failed
-        ? "Couldn't search thread messages"
-        : "No threads found";
+  for (const project of projects) {
+    const title = project.displayName || project.title;
+    nodes.push(jsx("li", {
+      "data-t3-search-footer": "true",
+      className: "list-none min-w-0",
+      children: jsx("button", {
+        type: "button",
+        className: "w-full truncate rounded-md px-2 py-2 text-left text-sm hover:bg-sidebar-accent",
+        title,
+        onClick: () => onOpenProject(project),
+        children: `Project · ${title}`,
+      }),
+    }, `search-project:${project.projectKey}`));
+  }
+
+  if (activeCount === 0 && projects.length === 0 && extraCount === 0) {
     nodes.push(
       jsx(
         "li",
@@ -471,7 +456,7 @@ export function renderSidebarSearchFooter(
           className: "list-none px-2 py-6 text-center text-xs text-sidebar-muted-foreground",
           "data-t3-search-footer": "true",
           "data-t3-search-empty": "true",
-          children: emptyText,
+          children: "No threads found",
         },
         "t3-search-empty",
       ),
@@ -479,7 +464,7 @@ export function renderSidebarSearchFooter(
     return nodes;
   }
 
-  if (activeCount === 0 && extraCount > 0 && !showExtra) {
+  if (activeCount === 0 && projects.length === 0 && extraCount > 0 && !showExtra) {
     nodes.push(
       jsx(
         "li",
@@ -488,7 +473,7 @@ export function renderSidebarSearchFooter(
           className: "list-none px-2 pt-4 pb-1 text-center text-xs text-sidebar-muted-foreground",
           "data-t3-search-footer": "true",
           "data-t3-search-no-active": "true",
-          children: isPending ? "Searching active threads…" : "No active top-level threads match",
+          children: "No active top-level threads match",
         },
         "t3-search-no-active",
       ),

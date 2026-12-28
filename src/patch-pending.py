@@ -262,7 +262,7 @@ def patch_pending(patch, add_module):
     'freezeSidebarPendingGroups,buildPendingDisplayGroups,resolveActiveHighlightKey,'
     'getVisibleCustomGroupEntries,useDraftThreadKeys,mergeDraftVisibleThreads}'
     ' from "./trial-sidebar-sections.js";\n'
-    'import {classifySidebarSearchMatches,collectNestedChildKeys,filterSearchCandidatePool,buildVisibleSearchNavThreads,renderSidebarSearchFooter}'
+    'import {sidebarReferenceQuery,classifySidebarSearchMatches,collectNestedChildKeys,filterSearchCandidatePool,buildVisibleSearchNavThreads,renderSidebarSearchFooter}'
     ' from "./trial-sidebar-search.mjs";\n')
 
     patch("ChatView", [_patch_chat_view], prefix='import {useTrialPendingTarget,watchTrialOpenCards,prioritizeTrialQuestion,'

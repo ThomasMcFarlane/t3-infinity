@@ -12,6 +12,7 @@ import {
   isSearchSettledThread,
   isSearchSubthread,
   renderSidebarSearchFooter,
+  sidebarReferenceQuery,
 } from "../src/sidebar-search.mjs";
 import {
   isForkThread,
@@ -59,20 +60,18 @@ test("mo-vjkx3m: classifySidebarSearchMatches keeps only active top-level thread
 
   const result = classifySidebarSearchMatches({
     query: "auth",
-    matchedThreads: [activeTop, settledThread],
+    matchedThreads: [activeTop, activeViaContent, settledThread],
     allThreads: [activeTop, activeViaContent, settledThread, settledBySet, subthread, archivedThread, unrelated],
     settledKeys: new Set(["hq0:t-settled-set"]),
-    contentMatchKeys: new Set(["hq0:t-content"]),
     getKey: (t) => `${t.environmentId}:${t.id}`,
-    getContentKey: (t) => `${t.environmentId}:${t.id}`,
   });
 
   assert.deepEqual(
     result.activeTopLevel.map((x) => x.key),
-    ["hq0:t-active", "hq0:t-content"],
+    ["hq0:t-active"],
   );
   assert.equal(result.activeTopLevelKeys.has("hq0:t-active"), true);
-  assert.equal(result.activeTopLevelKeys.has("hq0:t-content"), true);
+  assert.equal(result.activeTopLevelKeys.has("hq0:t-content"), false);
   assert.equal(result.activeTopLevelKeys.has("hq0:t-settled"), false);
   assert.equal(result.activeTopLevelKeys.has("hq0:t-settled-set"), false);
   assert.equal(result.activeTopLevelKeys.has("hq0:t-sub"), false);
@@ -91,23 +90,81 @@ test("mo-vjkx3m: classifySidebarSearchMatches keeps only active top-level thread
     ["hq0:t-arch"],
   );
   assert.equal(result.extraCount, 4);
-  assert.equal(result.totalCount, 6);
+  assert.equal(result.totalCount, 5);
 });
 
-test("mo-vjkx3m: multi-token query matches across project title, environment label, and branch", () => {
-  const t1 = { environmentId: "hq1", id: "t1", title: "Fix login", branch: "thomas/fix/oauth" };
-  const res = classifySidebarSearchMatches({
-    query: "momento hq1 oauth",
-    matchedThreads: [],
-    allThreads: [t1],
-    getProjectTitle: () => "Momento",
-    getEnvironmentLabel: () => "hq1",
+test("burns excludes upstream message hits, pinned rows, hidden metadata and non-matching children", () => {
+  const titles = [
+    "Inbox", "HQ0 Resource Pressure Diagnosis", "IncrediblesClassified", ".cluster",
+    "iNIX", "Momento", "HoardDB", "burnstick",
+  ];
+  const threads = titles.map((title, index) => ({
+    title, id: String(index), environmentId: "hq0", projectId: "burn",
+    branch: "fix/burns", worktreePath: "/projects/burns", pinnedAt: 1,
+  }));
+  const result = classifySidebarSearchMatches({
+    query: "burns",
+    matchedThreads: threads.slice(0, -1),
+    allThreads: threads,
+    nestedChildKeys: new Set(["hq0:5"]),
+    settledKeys: new Set(["hq0:6"]),
+    archivedThreads: [{ id: "old", title: "Old", archivedAt: 1, branch: "burns" }],
   });
-  assert.equal(res.activeTopLevel.length, 1);
-  assert.equal(res.activeTopLevel[0].key, "hq1:t1");
+  assert.deepEqual(result.activeTopLevel.map(({ thread }) => thread.title), ["burnstick"]);
+  assert.deepEqual([...result.activeTopLevelKeys], ["hq0:7"]);
+  assert.equal(result.extraCount, 0);
+});
 
-  const empty = classifySidebarSearchMatches({ query: "   ", allThreads: [t1] });
-  assert.equal(empty.totalCount, 0);
+test("tokens must match one title, with quotes preserving phrase order", () => {
+  const allThreads = [
+    { id: "one", title: "Burnstick USB repair" },
+    { id: "two", title: "Repair the stick", branch: "burns" },
+    { id: "three", title: "Build urgent release notes soon" },
+  ];
+  const hits = (query) => classifySidebarSearchMatches({ query, allThreads }).activeTopLevel.map(x => x.thread.id);
+  assert.deepEqual(hits("  REPAIR  BuRnS "), ["one"]);
+  assert.deepEqual(hits('"burnstick usb"'), ["one"]);
+  assert.deepEqual(hits('"repair burnstick"'), []);
+  assert.deepEqual(hits("burns"), ["one"]);
+  assert.deepEqual(hits("   "), []);
+});
+
+test("a project hit opens the project without listing unrelated member threads", () => {
+  const project = {
+    projectKey: "burn", displayName: "Burnstick",
+    memberProjectRefs: [{ environmentId: "hq0", projectId: "burn" }],
+  };
+  const thread = { environmentId: "hq0", projectId: "burn", id: "a", title: "Inbox" };
+  const search = (row) => classifySidebarSearchMatches({
+    query: "burns", allThreads: [row],
+    projectGroups: [project, { ...project, displayName: "Momento" }],
+  });
+  const result = search(thread);
+  assert.deepEqual(result.projects, [project]);
+  assert.equal(result.totalCount, 1);
+  assert.equal(result.activeTopLevel.length, 0);
+  const jsx = (type, props, key) => ({ type, props, key });
+  let opened;
+  const rows = renderSidebarSearchFooter(jsx, jsx, {
+    projects: result.projects, onOpenProject: group => { opened = group; },
+  });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].props.children.props.title, "Burnstick");
+  rows[0].props.children.props.onClick();
+  assert.equal(opened, project);
+  assert.deepEqual(search({ ...thread, title: "Burnstick Orchestrator" }).projects, []);
+});
+
+test("explicit reference matches respect project scope and plain queries ignore broad hits", () => {
+  const thread = { id: "one", title: "Review" };
+  const outside = { id: "two", title: "Outside" };
+  for (const query of ["#42", "PR 42", "issue #42", "org/repo#42", "ENG-42", "https://example.org/issues/42"]) {
+    assert.equal(sidebarReferenceQuery(query), query);
+    const result = classifySidebarSearchMatches({ query, allThreads: [thread], matchedThreads: [thread, outside] });
+    assert.deepEqual(result.activeTopLevel.map(x => x.thread), [thread]);
+  }
+  assert.equal(sidebarReferenceQuery("burns"), "");
+  assert.equal(sidebarReferenceQuery("42"), "");
 });
 
 test("mo-vjkx3m: formatSearchExtraToggleLabel formats single-category, mixed, and expanded labels", () => {
@@ -142,9 +199,6 @@ test("mo-vjkx3m: renderSidebarSearchFooter renders empty state, toggle button, a
   assert.equal(emptyNodes.length, 1);
   assert.equal(emptyNodes[0].props["data-t3-search-empty"], "true");
   assert.equal(emptyNodes[0].props.children, "No threads found");
-
-  const pendingNodes = renderSidebarSearchFooter(jsx, jsx, { activeCount: 0, isPending: true });
-  assert.equal(pendingNodes[0].props.children, "Searching thread messages…");
 
   // 2. Zero active matches, collapsed extra matches
   let toggled = 0;
