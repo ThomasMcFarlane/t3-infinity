@@ -4642,7 +4642,26 @@ export function resolveApprovalMetadata(question, context = {}) {
         ?.trim() ?? null;
     }
     const mappedLink = rawId ? resolveLineageLookupValue(lineageLinksMap, rawId, idx) : null;
-    const safeHref = sanitizeApprovalLinkUrl(explicitHref ?? mappedLink);
+    const rawSafeHref = sanitizeApprovalLinkUrl(explicitHref ?? mappedLink);
+    const rawHrefIdentity = rawSafeHref ? parseV2ThreadLinkIdentity(rawSafeHref) : null;
+    const rawIdParsed = rawId ? parseThreadRefIdentity(rawId) : null;
+    const entryExplicitEnvIdFromEntry = rawIdParsed?.envId
+      ?? (entry && typeof entry === "object"
+        ? [entry.environment_id, entry.environmentId]
+          .find((v) => typeof v === "string" && v.trim())
+          ?.trim() ?? null
+        : null)
+      ?? approvalExplicitEnvId;
+    const isLineageHrefEnvConflict = Boolean(
+      entryExplicitEnvIdFromEntry && rawHrefIdentity?.envId && rawHrefIdentity.envId !== entryExplicitEnvIdFromEntry,
+    );
+    const isLineageHrefIdConflict = Boolean(
+      rawIdParsed?.envId
+      && rawIdParsed?.threadId
+      && rawHrefIdentity?.threadId
+      && rawHrefIdentity.threadId !== rawIdParsed.threadId,
+    );
+    const safeHref = (isLineageHrefEnvConflict || isLineageHrefIdConflict) ? null : rawSafeHref;
     if (!rawId && safeHref) {
       const hrefIdentity = parseV2ThreadLinkIdentity(safeHref);
       if (hrefIdentity?.threadId) {
@@ -4652,14 +4671,9 @@ export function resolveApprovalMetadata(question, context = {}) {
       }
     }
     if (!rawId && !explicitTitle && !safeHref) return;
-    const entryExplicitEnvId = parseThreadRefIdentity(rawId)?.envId
+    const entryExplicitEnvId = entryExplicitEnvIdFromEntry
       ?? parseThreadRefIdentity(safeHref)?.envId
-      ?? (entry && typeof entry === "object"
-        ? [entry.environment_id, entry.environmentId]
-          .find((v) => typeof v === "string" && v.trim())
-          ?.trim() ?? null
-        : null)
-      ?? approvalExplicitEnvId;
+      ?? null;
     const mappedTitle = rawId ? resolveLineageLookupValue(lineageTitlesMap, rawId, idx) : null;
     const safeMappedTitle = mappedTitle && !isOpaqueThreadId(mappedTitle) ? mappedTitle : null;
     const title = explicitTitle ?? safeMappedTitle ?? lookupThreadTitleInMap(
@@ -5254,35 +5268,63 @@ function resolveQuestionAttentionThreadTarget(question) {
     return null;
   };
   const topChatKey = pickStr(question.chat_key, question.chatKey);
-  const effectiveHostChatKey = hostChatKey ?? topChatKey ?? subjectTarget?.chatKey ?? null;
-  const threadKey = pickStr(
+  const topThreadKey = pickStr(
     question.thread_key,
     question.threadKey,
     question.thread_id,
     question.threadId,
-  ) ?? subjectTarget?.threadKey ?? null;
-  const href = pickStr(question.thread_link, question.threadLink) ?? subjectTarget?.href ?? null;
-  if (!effectiveHostChatKey && !threadKey && !href) return null;
+  );
+  const effectiveHostChatKey = hostChatKey ?? topChatKey ?? subjectTarget?.chatKey ?? null;
+  const rawThreadKey = topThreadKey ?? subjectTarget?.threadKey ?? null;
+  const rawHref = pickStr(question.thread_link, question.threadLink) ?? subjectTarget?.href ?? null;
+  const primary = resolveApprovalPrimaryThreadIdentity(question);
+  if (!effectiveHostChatKey && !rawThreadKey && !rawHref && !primary.effectiveThreadId && !primary.safeThreadHref) {
+    return null;
+  }
   const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(question));
   const declaredEnvs = extractQuestionDeclaredEnvs(question, candRefs);
   const parsedHostChat = effectiveHostChatKey ? parseScopedThreadId(effectiveHostChatKey) : null;
-  const parsedThreadKey = threadKey ? parseScopedThreadId(threadKey) : null;
-  const parsedHref = href ? parseScopedThreadId(href) : null;
+  const parsedRawThreadKey = rawThreadKey ? parseScopedThreadId(rawThreadKey) : null;
+  const parsedRawHref = rawHref ? parseScopedThreadId(rawHref) : null;
   if (parsedHostChat?.envId) declaredEnvs.add(parsedHostChat.envId);
-  if (parsedThreadKey?.envId) declaredEnvs.add(parsedThreadKey.envId);
-  if (parsedHref?.envId) declaredEnvs.add(parsedHref.envId);
+  if (parsedRawThreadKey?.envId) declaredEnvs.add(parsedRawThreadKey.envId);
+  if (parsedRawHref?.envId) declaredEnvs.add(parsedRawHref.envId);
   if (declaredEnvs.size > 1) return null;
-  const explicitEnv = declaredEnvs.size === 1 ? [...declaredEnvs][0] : null;
-  let chatKey = effectiveHostChatKey;
-  if (!chatKey && parsedThreadKey?.envId && parsedThreadKey?.threadId) {
-    chatKey = `${parsedThreadKey.envId}:${parsedThreadKey.threadId}`;
-  } else if (!chatKey && parsedHref?.envId && parsedHref?.threadId) {
+
+  const explicitEnv = declaredEnvs.size === 1 ? [...declaredEnvs][0] : (primary.approvalExplicitEnvId ?? null);
+  const hasExplicitTopLevelThread = Boolean(hostChatKey || topChatKey || topThreadKey);
+  const primaryThreadId = primary.effectiveThreadId ?? null;
+  const parsedPrimary = primaryThreadId ? parseScopedThreadId(primaryThreadId) : null;
+  const href = primary.safeThreadHref ?? rawHref ?? null;
+  const parsedHref = href ? parseScopedThreadId(href) : null;
+
+  // Preserve explicit top-level routing keys (host_context.chat_key / question.chat_key /
+  // question.thread_key) for sidebar badges when present; otherwise align with the exact
+  // worker resolved by resolveApprovalPrimaryThreadIdentity (so subject bare-id + v2 link
+  // and relative delegated links badge the same worker the approval card opens).
+  let chatKey = null;
+  if (hasExplicitTopLevelThread) {
+    chatKey = hostChatKey ?? topChatKey ?? null;
+    if (!chatKey && parsedRawThreadKey?.envId && parsedRawThreadKey?.threadId) {
+      chatKey = `${parsedRawThreadKey.envId}:${parsedRawThreadKey.threadId}`;
+    }
+  } else if (parsedPrimary?.envId && parsedPrimary?.threadId) {
+    chatKey = `${parsedPrimary.envId}:${parsedPrimary.threadId}`;
+  } else if (primaryThreadId && explicitEnv) {
+    chatKey = `${explicitEnv}:${primaryThreadId}`;
+  } else if (parsedHref?.envId && parsedHref?.threadId) {
     chatKey = `${parsedHref.envId}:${parsedHref.threadId}`;
+  } else if (effectiveHostChatKey) {
+    chatKey = effectiveHostChatKey;
+  } else if (parsedRawThreadKey?.envId && parsedRawThreadKey?.threadId) {
+    chatKey = `${parsedRawThreadKey.envId}:${parsedRawThreadKey.threadId}`;
   }
+
+  const threadKey = hasExplicitTopLevelThread ? (topThreadKey ?? rawThreadKey) : (primaryThreadId ?? rawThreadKey ?? null);
   if (explicitEnv) {
     if (chatKey && !parseScopedThreadId(chatKey)?.envId) {
       chatKey = `${explicitEnv}:${chatKey}`;
-    } else if (!chatKey && threadKey && !parsedThreadKey?.envId) {
+    } else if (!chatKey && threadKey && !parseScopedThreadId(threadKey)?.envId) {
       chatKey = `${explicitEnv}:${threadKey}`;
     } else if (!chatKey && parsedHref?.threadId && !parsedHref?.envId) {
       chatKey = `${explicitEnv}:${parsedHref.threadId}`;

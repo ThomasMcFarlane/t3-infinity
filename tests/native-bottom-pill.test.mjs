@@ -49,6 +49,7 @@ import {
   NativeBottomPill,
   REFRESH_SILENT_RETRY_DELAYS_MS,
   buildCanonicalIssueUrl,
+  buildQuestionAttentionItems,
   clearSharedMomentoApiClients,
   collectMarkdownImageUrls,
   computeSilentRetryDelayMs,
@@ -19945,4 +19946,73 @@ test("mo-xhe8u7 R15: live title beats stale thread_title, conflicting same-env l
   const row = findOne(listTree, (n) => n.props?.["data-t3-pill-approval-row"] === "momento:moq-r15-rel-delegated");
   assert.ok(row, "valid relative delegated-thread link must remain visible in Inbox scope");
   assert.match(collectText(row), /HQ0 Delegated Worker/);
+});
+
+test("mo-xhe8u7 R16: short relative link filtering, relative delegated worker badge, sidebar/card worker alignment, and lineage href conflict fallback", () => {
+  // 1. Short relative link (/v2/hq1/worker-7) with hq0 host is dropped fail-closed in Inbox scope.
+  const shortRelConflict = {
+    id: "moq-r16-short-rel",
+    title: "Short relative link conflict",
+    host_context: { environment_id: "hq0", chat_key: "hq0:worker-7" },
+    approval: {
+      action: "resource.raise",
+      subject: { thread_id: "worker-7", thread_link: "/v2/hq1/worker-7" },
+    },
+  };
+  assert.equal(
+    filterQuestionsByScope([shortRelConflict], { scope: "inbox", environmentId: "hq0" }).length,
+    0,
+    "short relative conflicting-env link /v2/hq1/worker-7 must be omitted in Inbox scope",
+  );
+
+  // 2. Valid relative delegated link produces a worker badge chatKey in buildQuestionAttentionItems.
+  const delegatedId = "thread:delegated-task:command%3Amcp%3Aabc";
+  const relDelegatedOnly = {
+    id: "moq-r16-rel-badge",
+    title: "Relative delegated link only",
+    approval: {
+      action: "resource.raise",
+      subject: { thread_link: `/threads/v2/hq0/${delegatedId}` },
+    },
+  };
+  const relBadgeItems = buildQuestionAttentionItems([relDelegatedOnly]);
+  assert.equal(relBadgeItems.length, 1);
+  assert.equal(relBadgeItems[0].chatKey, `hq0:${delegatedId}`, "relative delegated link must assign worker badge chatKey");
+
+  // 3. Approval card and sidebar badge target the exact same worker for subject bare-id + v2 link.
+  const barePlusV2Link = {
+    id: "moq-r16-worker-align-2",
+    title: "Bare id + v2 link",
+    approval: {
+      action: "resource.raise",
+      subject: { thread_id: "worker-7", thread_link: "/threads/v2/hq1/worker-8" },
+    },
+  };
+  const badge2 = buildQuestionAttentionItems([barePlusV2Link]);
+  assert.equal(badge2.length, 1);
+  assert.equal(badge2[0].chatKey, "hq1:worker-8", "sidebar badge must target hq1:worker-8 matching approval card");
+
+  // 4. Lineage entry with conflicting href drops href so Firefox cannot fall back to another thread.
+  const lineageConflictQ = {
+    id: "moq-r16-lineage-href",
+    title: "Lineage conflicting link",
+    approval: {
+      action: "resource.raise",
+      subject: {
+        thread_id: "hq1:leaf-9",
+        lineage: [
+          { id: "hq1:worker-7", title: "Worker Seven", link: "/threads/v2/hq1/worker-8" },
+          { id: "hq0:parent-1", title: "Parent One", link: "/threads/v2/hq1/parent-1" },
+        ],
+      },
+    },
+  };
+  const meta = resolveApprovalMetadata(lineageConflictQ);
+  assert.equal(meta.lineage.length, 2);
+  assert.equal(meta.lineage[0].target?.environmentId, "hq1");
+  assert.equal(meta.lineage[0].target?.threadId, "worker-7");
+  assert.equal(meta.lineage[0].href, null, "lineage entry with conflicting threadId link must drop href");
+  assert.equal(meta.lineage[1].target?.environmentId, "hq0");
+  assert.equal(meta.lineage[1].target?.threadId, "parent-1");
+  assert.equal(meta.lineage[1].href, null, "lineage entry with conflicting envId link must drop href");
 });
