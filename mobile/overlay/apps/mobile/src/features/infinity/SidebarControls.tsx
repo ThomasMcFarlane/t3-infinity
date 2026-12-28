@@ -2,6 +2,7 @@ import { threadGroupName } from "@t3tools/client-runtime/state/thread-groups";
 import type { EnvironmentThreadShell as Thread } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
+import { useGT } from "gt-react-native";
 import { useState, type ReactNode } from "react";
 import {
   Alert,
@@ -19,6 +20,7 @@ import { uuidv4 } from "../../lib/uuid";
 import { setThreadGroups } from "../threads/threadGroupActions";
 import { SymbolIcon } from "./PillBar";
 import {
+  assignGroup,
   editGroup,
   keyOf,
   membership,
@@ -153,6 +155,7 @@ export function SidebarBar({ sidebar, permissions }: Props) {
 }
 
 function Options({ menu, sidebar, permissions }: Props & { menu: Menu }) {
+  const gt = useGT();
   const insets = useSafeAreaInsets();
   const { prefs, open, byKey, groups, owners, ordered, view } = sidebar;
   const close = () => open(null);
@@ -194,10 +197,7 @@ function Options({ menu, sidebar, permissions }: Props & { menu: Menu }) {
         result = editGroup({ ...p, view: "groups" }, next.id, next);
       else if (!thread && group) result = editGroup(p, group.id, next);
       if (!thread || !threadKey) return result;
-      const assignments = { ...result.assignments };
-      if (canSync(thread) && next) delete assignments[threadKey];
-      else assignments[threadKey] = next?.id ?? null;
-      return { ...result, assignments, view: next ? "groups" : result.view };
+      return assignGroup(result, threadKey, next, canSync(thread));
     });
     close();
   }
@@ -394,6 +394,19 @@ function Options({ menu, sidebar, permissions }: Props & { menu: Menu }) {
                         />
                       </>
                     ) : null}
+                    <Action
+                      label={
+                        settings.inputLevel === "top-level"
+                          ? gt`Needs input: Top-level only`
+                          : gt`Needs input: Subthreads`
+                      }
+                      press={() =>
+                        configure(section.key, (s) => ({
+                          ...s,
+                          inputLevel: s.inputLevel === "top-level" ? "subthreads" : "top-level",
+                        }))
+                      }
+                    />
                     {modesList}
                   </>
                 ) : null}

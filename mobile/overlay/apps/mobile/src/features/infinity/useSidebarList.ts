@@ -3,6 +3,9 @@ import type { HomeProjectScope } from "../home/homeThreadList";
 import { sortHomeProjectScopes } from "../home/homeThreadList";
 import { useMemo, useState, useSyncExternalStore } from "react";
 import Storage from "expo-sqlite/kv-store";
+import { buildThreadListRowItems } from "@t3tools/client-runtime/state/thread-list";
+import { useMessages } from "gt-react-native";
+import { useThreadShells, useVisibleThreadShells } from "../../state/entities";
 import { useThreadList } from "../threads/useThreadList";
 import { useMomento } from "./useMomento";
 import {
@@ -14,6 +17,7 @@ import {
 import { expired } from "./QuestionDetail";
 import {
   attentionIndex,
+  createStatusObserver,
   defaults,
   groupsFor,
   keyOf,
@@ -71,12 +75,17 @@ export function useSidebarList(
   const [menu, open] = useState<Menu | null>(null);
   const { questions } = useMomento({}, visible);
   const { threads, now, selectedThreadKey, searchQuery } = options;
+  const [observe] = useState(createStatusObserver);
+  const shells = useThreadShells();
+  const visibleShells = useVisibleThreadShells(visible && !!prefs.needsInput);
+  const resolve = useMessages();
   const byKey = useMemo(() => new Map(threads.map((t) => [keyOf(t), t])), [threads]);
   const groups = useMemo(() => groupsFor(prefs, threads), [prefs, threads]);
   const attention = useMemo(() => {
     const refs = [];
+    const at = Date.parse(now);
     for (const q of questions) {
-      if ((q.status && q.status !== "open") || expired(q)) continue;
+      if ((q.status && q.status !== "open") || expired(q, at)) continue;
       const environments = extractQuestionDeclaredEnvs(q);
       if (environments.size > 1) continue;
       const [env] = environments;
@@ -87,8 +96,11 @@ export function useSidebarList(
         refs.push({ ...ref, approval });
       }
     }
-    return attentionIndex(byKey, refs);
-  }, [byKey, questions, now]);
+    // Navigation omits delegated shells. Resolve questions before restricting rows to navigation.
+    const all = new Map(shells.map((thread) => [keyOf(thread), thread]));
+    for (const [key, thread] of byKey) if (!all.has(key)) all.set(key, thread);
+    return attentionIndex(all, refs);
+  }, [shells, byKey, questions, now]);
   const view = prefs.view ?? (options.projectFolders ? "native" : "groups");
   const searching = !!searchQuery.trim();
   const custom = !searching && (view !== "native" || prefs.needsInput === true);
@@ -139,6 +151,37 @@ export function useSidebarList(
     }
     return map;
   }, [scopes, threads, options.pendingTasks, prefs.mode, view]);
+  const children = useMemo(() => {
+    if (!custom || !prefs.needsInput) return [];
+    const delegated = visibleShells.filter(
+      (t) =>
+        !t.archivedAt &&
+        attention.has(keyOf(t)) &&
+        !byKey.has(keyOf(t)) &&
+        (t.delegatedFrom || t.lineage.relationshipToParent === "subagent"),
+    );
+    return buildThreadListRowItems({
+      items: delegated.map((thread) => ({
+        thread,
+        variant: "card",
+        pinned: false,
+        snoozed: false,
+        isLast: false,
+        wokeAt: null,
+      })),
+      pendingTasks: [],
+      queuedThreadKeys: options.queuedThreadKeys,
+      resolve,
+    });
+  }, [
+    custom,
+    prefs.needsInput,
+    visibleShells,
+    attention,
+    byKey,
+    options.queuedThreadKeys,
+    resolve,
+  ]);
   const { rows, owners, ordered } = useMemo(
     () =>
       custom
@@ -150,7 +193,9 @@ export function useSidebarList(
             attention,
             projects,
             selectedThreadKey,
-            native.layout.hiddenSettledCount,
+            native.layout.settledCount,
+            children,
+            observe,
           )
         : { rows: native.items, owners: new Map<string, Section>(), ordered: [] },
     [
@@ -162,7 +207,9 @@ export function useSidebarList(
       attention,
       projects,
       selectedThreadKey,
-      native.layout.hiddenSettledCount,
+      native.layout.settledCount,
+      children,
+      observe,
     ],
   );
   const sidebar = {

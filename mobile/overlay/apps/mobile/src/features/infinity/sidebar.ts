@@ -15,6 +15,7 @@ type SectionSettings = {
   collapsed?: boolean;
   pinned?: boolean;
   keepPending?: boolean;
+  inputLevel?: "subthreads" | "top-level";
   order?: string[];
   pins?: string[];
 };
@@ -125,6 +126,19 @@ export function membership(prefs: Preferences, thread: Thread) {
   // The desktop seeds orchestrators by title once. Explicit removals opt out.
   return /\bOrchestrator$/i.test(thread.title.trim()) ? "orchestrators" : null;
 }
+export function assignGroup(
+  prefs: Preferences,
+  key: string,
+  group: ThreadGroup | null,
+  synced: boolean,
+): Preferences {
+  // Keep the destination even if the last server-backed member leaves this device.
+  const next = group && !synced ? editGroup(prefs, group.id, group) : prefs;
+  const assignments = { ...next.assignments };
+  if (group && synced) delete assignments[key];
+  else assignments[key] = group?.id ?? null;
+  return { ...next, assignments, view: group ? "groups" : next.view };
+}
 export function editGroup(prefs: Preferences, id: string, group: ThreadGroup | null): Preferences {
   const groups = prefs.groups.filter((g) => g.id !== id);
   if (group)
@@ -183,17 +197,69 @@ function rank(keys: string[]) {
   const positions = new Map(keys.map((k, i) => [k, i]));
   return (key: string) => positions.get(key) ?? keys.length;
 }
-function status(t: Thread, attention: Map<string, Attention>) {
-  if (attention.has(keyOf(t))) return 0;
-  const state = t.runtime?.status ?? t.latestRun?.status;
-  if (state === "failed") return 1;
-  if (t.remoteWorking || state === "running" || t.runtime?.activeRunId != null) return 2;
+// Some desktop-compatible servers supply more precise status fields than the mobile shell.
+type StatusThread = Thread & {
+  statusChangedAt?: string | number;
+  latestRun?: { updatedAt?: string | number } | null;
+  latestTurn?: { completedAt?: string | number } | null;
+  status?: string;
+  activeRunId?: string | null;
+  runtime?: { latestRun?: { status?: string } | null } | null;
+};
+function timestamp(value?: string | number | null) {
+  const ms = typeof value === "number" ? value : Date.parse(value ?? "");
+  return Number.isFinite(ms) ? ms : 0;
+}
+function status(t: StatusThread, attention: Map<string, Attention>) {
+  if (attention.has(keyOf(t)) || t.hasPendingApprovals || t.hasPendingUserInput) return 0;
+  const states = [
+    String(t.latestRun?.status ?? t.runtime?.latestRun?.status ?? "").toLowerCase(),
+    String(t.status ?? t.runtime?.status ?? "").toLowerCase(),
+  ];
+  if (states.some((s) => s === "failed" || s === "error")) return 1;
+  if (
+    (t.activeRunId ?? t.runtime?.activeRunId) != null ||
+    states.some((s) => s === "running" || s === "working" || s === "in_progress")
+  )
+    return 2;
   return 3;
 }
-function changedAt(thread: Thread) {
-  return Date.parse(thread.latestRun?.completedAt ?? thread.updatedAt);
+
+type StatusTimes = Map<string, { bucket: number; changedAt: number }>;
+// Match desktop's observed transition time. A later title edit must not move a chat
+// within its current bucket. Run completion is not the thread's status timestamp.
+function statusTimes(
+  threads: readonly StatusThread[],
+  attention: Map<string, Attention>,
+  previous: StatusTimes = new Map(),
+) {
+  const next: StatusTimes = new Map();
+  for (const thread of threads) {
+    const key = keyOf(thread);
+    const bucket = status(thread, attention);
+    const last = previous.get(key);
+    const changedAt =
+      timestamp(thread.statusChangedAt) ||
+      (last?.bucket === bucket && last.changedAt) ||
+      timestamp(thread.latestRun?.updatedAt) ||
+      timestamp(thread.latestTurn?.completedAt) ||
+      timestamp(thread.updatedAt) ||
+      timestamp(thread.createdAt) ||
+      Date.now();
+    next.set(key, { bucket, changedAt });
+  }
+  return next;
 }
-function sortRows(section: Section, settings: SectionSettings, attention: Map<string, Attention>) {
+
+export function createStatusObserver() {
+  let previous: StatusTimes | undefined;
+  return (threads: readonly StatusThread[], attention: Map<string, Attention>) => {
+    previous = statusTimes(threads, attention, previous);
+    return previous;
+  };
+}
+
+function sortRows(section: Section, settings: SectionSettings, times: StatusTimes) {
   const pin = rank(settings.pins ?? []);
   const manual = rank(settings.order ?? []);
   section.rows.sort(({ item: a }, { item: b }) => {
@@ -212,8 +278,9 @@ function sortRows(section: Section, settings: SectionSettings, attention: Map<st
         tie()
       );
     if (section.mode === "status") {
-      const diff = status(left, attention) - status(right, attention);
-      return diff || changedAt(right) - changedAt(left) || tie();
+      const first = times.get(x)!;
+      const second = times.get(y)!;
+      return first.bucket - second.bucket || second.changedAt - first.changedAt || tie();
     }
     const field = section.mode === "created_at" ? "createdAt" : "updatedAt";
     return Date.parse(right[field]) - Date.parse(left[field]) || tie();
@@ -228,7 +295,9 @@ export function organise(
   attention: Map<string, Attention>,
   projects: Map<string, Project> | null,
   selected: string | null,
-  hiddenSettled: number,
+  settledCount: number,
+  children: readonly ThreadListRowItem[] = [],
+  observe = statusTimes,
 ) {
   const sections = new Map<string, Section>();
   function add(key: string, name: string, group?: ThreadGroup) {
@@ -300,20 +369,57 @@ export function organise(
       section = pending;
     section.rows.push({ ...item, item: { ...item.item, thread } });
   }
+  // Only attach children to a parent that survived the native scope and tag filters.
+  // The parent keeps its alert in both display modes.
+  if (prefs.needsInput && children.length) {
+    const nested = new Map<string, Row[]>();
+    for (const row of children) {
+      if (row.type !== "list-thread") continue;
+      const child = row.item.thread;
+      const remote = child.delegatedFrom;
+      const parent = remote
+        ? remote.environmentId + ":" + remote.threadId
+        : child.environmentId + ":" + child.lineage.parentThreadId;
+      const entries = nested.get(parent) ?? [];
+      entries.push(row);
+      nested.set(parent, entries);
+    }
+    const listed = new Set<string>();
+    for (const section of sections.values()) {
+      for (const row of section.rows) listed.add(keyOf(row.item.thread));
+    }
+    for (const section of sections.values()) {
+      if (prefs.sections[section.key]?.inputLevel === "top-level") continue;
+      for (const row of section.rows) {
+        for (const child of nested.get(keyOf(row.item.thread)) ?? []) {
+          const key = keyOf(child.item.thread);
+          if (listed.has(key)) continue;
+          listed.add(key);
+          section.rows.push(child);
+        }
+      }
+    }
+  }
   const ordered = [...sections.values()]
     .filter(
       (section) =>
         section.rows.length ||
-        (section.key === "settled" && hiddenSettled && !prefs.needsInput) ||
+        (section.key === "settled" && settledCount > 0 && !prefs.needsInput) ||
         (section.group && !prefs.needsInput),
     )
     .sort(compare);
   const rows: (ThreadListRowItem | Section)[] = [...leading];
   const owners = new Map<string, Section>();
+  const times = observe(
+    ordered.flatMap((section) =>
+      section.mode === "status" ? section.rows.map((row) => row.item.thread) : [],
+    ),
+    attention,
+  );
   for (const s of ordered) {
-    s.count = s.rows.length + (s.key === "settled" && !prefs.needsInput ? hiddenSettled : 0);
+    s.count = s.key === "settled" && !prefs.needsInput ? settledCount : s.rows.length;
     const settings = prefs.sections[s.key] ?? {};
-    sortRows(s, settings, attention);
+    sortRows(s, settings, times);
     rows.push(s);
     for (const row of s.rows) {
       const key = keyOf(row.item.thread);

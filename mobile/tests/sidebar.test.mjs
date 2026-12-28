@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  assignGroup,
+  createStatusObserver,
   attentionFor,
   attentionIndex,
   defaults,
@@ -136,4 +138,91 @@ test("ambiguous question keys fail closed and delegated attention reaches the co
   assert.equal(live.get(keyOf(a)).input, true);
   assert.deepEqual(live.get(keyOf(parent)), { input: true, approval: true, question: true });
   assert.equal(attentionIndex(map, []).get(keyOf(parent)).input, false);
+});
+
+test("the settled total includes the visible page, selected exceptions and unloaded chats once", () => {
+  const chat = thread("settled");
+  const map = new Map([[keyOf(chat), chat]]);
+  function shelf(total, expanded, selected = null) {
+    const prefs = { ...defaults(), sections: { settled: { collapsed: !expanded } } };
+    const items = [{ type: "list-settled-shelf", count: total }];
+    if (expanded || selected) items.push(row(chat));
+    return organise(items, map, prefs, new Map(), new Map(), null, selected, total);
+  }
+  assert.deepEqual(shelf(0, false).ordered, []);
+  assert.equal(shelf(1, false).ordered[0].count, 1);
+  assert.deepEqual(titles(shelf(1, true)), ["settled"]);
+  assert.equal(shelf(5, true).ordered[0].count, 5);
+  const selected = shelf(1, false, keyOf(chat));
+  assert.equal(selected.ordered[0].count, 1);
+  assert.deepEqual(titles(selected), ["settled"]);
+});
+
+test("Needs input keeps the navigation parent and obeys each group's display level", () => {
+  const parent = thread("parent", { group });
+  const remote = thread("remote", {
+    environmentId: "two",
+    delegatedFrom: { environmentId: "one", threadId: "parent" },
+  });
+  const child = thread("child", {
+    environmentId: "two",
+    lineage: { relationshipToParent: "subagent", parentThreadId: "remote" },
+  });
+  const peer = thread("peer", { hasPendingApprovals: true });
+  const nav = [parent, peer];
+  const all = new Map([...nav, remote, child].map((t) => [keyOf(t), t]));
+  const attention = attentionIndex(all, [{ env: "two", bare: "child", approval: false }]);
+  const filtered = nav.filter((t) => attention.has(keyOf(t)));
+  function show(inputLevel, entries = filtered) {
+    const prefs = {
+      ...defaults(),
+      needsInput: true,
+      sections: { "custom:games": { inputLevel, keepPending: true } },
+    };
+    return organise(
+      entries.map(row), new Map(nav.map((t) => [keyOf(t), t])), prefs, groupsFor(prefs, nav),
+      attention, null, null, 0, [row(child), row(remote), row(remote)],
+    );
+  }
+  assert.deepEqual(titles(show("subthreads")), ["peer", "parent", "remote", "child"]);
+  assert.deepEqual(titles(show("top-level")), ["peer", "parent"]);
+  assert.deepEqual(titles(show("subthreads", [peer])), ["peer"]);
+});
+
+test("status order follows the desktop comparator across completion, edits and transitions", async () => {
+  const { applySectionSortMode } = await import("../../src/sidebar-sections.js");
+  const observe = createStatusObserver();
+  const statusChangedMap = new Map();
+  const prefs = { ...defaults(), mode: "status" };
+  const chats = [
+    thread("a", { latestRun: { status: "completed", completedAt: "2026-02-03" }, updatedAt: "2026-02-04" }),
+    thread("B", { latestRun: { status: "completed", completedAt: "2026-02-02" }, updatedAt: "2026-02-05" }),
+    thread("b", { statusChangedAt: "2026-02-05", updatedAt: "2026-02-09" }),
+    thread("c", { latestRun: { status: "failed" }, runtime: { status: "running" } }),
+    thread("d", { latestRun: { status: "running", updatedAt: "2026-02-08" } }),
+    thread("e", { latestTurn: { completedAt: "2026-02-07" }, updatedAt: "2026-02-10" }),
+  ];
+  function checkOrder() {
+    const desktop = applySectionSortMode(chats, "everything", { sortMode: "status", statusChangedMap });
+    const mobile = organise(chats.map(row), new Map(), prefs, new Map(), new Map(), null, null, 0, [], observe);
+    assert.deepEqual(titles(mobile), desktop.map((t) => t.title));
+  }
+  checkOrder();
+  chats[0].updatedAt = "2026-02-11";
+  checkOrder();
+  chats[0].latestRun.status = "running";
+  checkOrder();
+});
+
+test("a local assignment keeps server group metadata after the remote member disappears", () => {
+  const local = thread("local");
+  const remote = thread("server", { group });
+  const destination = groupsFor(defaults(), [remote]).get(group.id);
+  const prefs = JSON.parse(JSON.stringify(assignGroup(defaults(), keyOf(local), destination, false)));
+  assert.equal(build([local], prefs).owners.get(keyOf(local)).name, "Games");
+  const renamed = assignGroup(prefs, keyOf(local), { ...group, name: "New name" }, false);
+  assert.equal(renamed.groups.filter((g) => g.id === group.id).length, 1);
+  assert.equal(build([local], renamed).owners.get(keyOf(local)).name, "New name");
+  assert.equal(membership(assignGroup(renamed, keyOf(local), null, false), local), null);
+  assert.equal(Object.hasOwn(assignGroup(renamed, keyOf(local), group, true).assignments, keyOf(local)), false);
 });
