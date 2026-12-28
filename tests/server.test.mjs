@@ -33,6 +33,23 @@ function freePort() {
   });
 }
 
+function perfReport(overrides = {}) {
+  return {
+    schemaVersion: 1,
+    capturedAt: new Date(0).toISOString(),
+    trigger: "manual",
+    durationMs: 5000,
+    buildVersion: "0.1.19",
+    viewport: { cssWidth: 100, cssHeight: 80, physicalWidth: 200, physicalHeight: 160, devicePixelRatio: 2 },
+    environment: { userAgent: "test", platform: "test" },
+    longAnimationFrames: [], longTasks: [], profiler: null,
+    raf: { callbackCount: 1, elapsedMs: 5000, averageFrameMs: 16, maxFrameMs: 16 },
+    animations: [], backdropFilterCount: 0, willChangeCount: 0, domNodeCount: 1, iframeCount: 0,
+    observers: { mutationCallbacks: 0, resizeCallbacks: 0 },
+    ...overrides,
+  };
+}
+
 async function withServer(extraEnv, run, {
   keyPair = generateKeyPairSync(keyType),
   html = "<!doctype html><html><body>ok</body></html>\n",
@@ -154,6 +171,39 @@ test("GET /t3-infinity-version.json returns a manifest build version and stable 
       ),
       true,
     );
+  });
+});
+
+test("perf report endpoint validates, rate limits, bounds and returns its ring buffer", async () => {
+  await withServer((workDir) => ({ PERF_REPORT_RATE_LIMIT_MS: "0", PERF_REPORT_DIR: join(workDir, "perf-reports") }), async ({ baseUrl }) => {
+    const post = (body) => fetch(`${baseUrl}/t3-infinity-perf-report`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: typeof body === "string" ? body : JSON.stringify(body),
+    });
+    let response = await post(perfReport());
+    assert.equal(response.status, 202);
+    response = await post({ ...perfReport(), message: "must be rejected" });
+    assert.equal(response.status, 400);
+    response = await post("x".repeat(300_000));
+    assert.equal(response.status, 413);
+    for (let i = 0; i < 21; i += 1) {
+      response = await post(perfReport({ buildVersion: `0.1.${i}` }));
+      assert.equal(response.status, 202);
+    }
+    const reports = await fetch(`${baseUrl}/t3-infinity-perf-reports`);
+    assert.equal(reports.status, 200);
+    const body = await reports.json();
+    assert.equal(body.reports.length, 20);
+    assert.equal(body.reports[0].report.buildVersion, "0.1.20");
+  });
+});
+
+test("perf report endpoint applies the default per-client rate limit", async () => {
+  await withServer(() => ({}), async ({ baseUrl }) => {
+    const post = () => fetch(`${baseUrl}/t3-infinity-perf-report`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(perfReport()),
+    });
+    assert.equal((await post()).status, 202);
+    assert.equal((await post()).status, 429);
   });
 });
 

@@ -15,10 +15,16 @@ import {
   mergeDefaultWidgetLists,
   mergeRightPanelLists,
 } from "./t3-composer-bridge.mjs";
+import {
+  MAX_PERF_REPORT_BYTES,
+  PERF_REPORT_PATH,
+  PERF_REPORTS_PATH,
+  PerfReportStore,
+} from "./perf-report.mjs";
 
 const {
   ASSET_DIR, DRAIN_FORCE_CLOSE_MS, DRAIN_GRACE_MS, FRONTEND_HOST, FRONTEND_PORT, METRICS_PORT,
-  SIGNING_KEY_FILE, T3_INFINITY_CONFIG_FILE, T3_INFINITY_DEFAULT_WIDGETS, T3_INFINITY_RIGHT_PANELS,
+  PERF_REPORT_DIR, PERF_REPORT_RATE_LIMIT_MS, SIGNING_KEY_FILE, T3_INFINITY_CONFIG_FILE, T3_INFINITY_DEFAULT_WIDGETS, T3_INFINITY_RIGHT_PANELS,
   WEB_HOST, WEB_PORT,
 } = process.env;
 const rawWebPort = typeof WEB_PORT === "string" ? WEB_PORT.trim() : "";
@@ -90,6 +96,12 @@ const watches = new Set();
 const watchLimit = 64;
 const requests = new Map();
 let draining = false;
+const configuredPerfRateLimit = Number(PERF_REPORT_RATE_LIMIT_MS);
+const perfReports = new PerfReportStore({
+  reportDir: PERF_REPORT_DIR,
+  rateLimitMs: Number.isFinite(configuredPerfRateLimit) && configuredPerfRateLimit >= 0
+    ? Math.min(configuredPerfRateLimit, 60_000) : undefined,
+});
 
 function count(status) {
   requests.set(status, (requests.get(status) ?? 0) + 1);
@@ -98,6 +110,81 @@ function count(status) {
 function writeError(response, status, counted = true) {
   if (counted) count(status);
   response.writeHead(status, draining ? { Connection: "close" } : undefined).end();
+}
+
+function writeJson(response, status, payload) {
+  const body = Buffer.from(JSON.stringify(payload), "utf8");
+  response.writeHead(status, {
+    "Cache-Control": "no-store",
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": body.byteLength,
+    ...(draining ? { Connection: "close" } : {}),
+  });
+  count(status);
+  response.end(body);
+}
+
+function readJsonBody(request, onResult) {
+  const declaredLength = Number(request.headers["content-length"] ?? 0);
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_PERF_REPORT_BYTES) {
+    writeError(request._t3PerfResponse, 413);
+    request.resume();
+    return;
+  }
+  const chunks = [];
+  let size = 0;
+  let finished = false;
+  const fail = (status) => {
+    if (finished) return;
+    finished = true;
+    writeError(request._t3PerfResponse, status);
+    request.resume();
+  };
+  request.on("data", (chunk) => {
+    size += chunk.length;
+    if (size > MAX_PERF_REPORT_BYTES) {
+      fail(413);
+      return;
+    }
+    chunks.push(chunk);
+  });
+  request.on("end", () => {
+    if (finished) return;
+    finished = true;
+    try {
+      onResult(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    } catch {
+      writeError(request._t3PerfResponse, 400);
+    }
+  });
+  request.on("error", () => fail(400));
+}
+
+function handlePerfRequest(request, response) {
+  const path = request.url?.split("?", 1)[0];
+  if (path === PERF_REPORTS_PATH && request.method === "GET") {
+    writeJson(response, 200, { reports: perfReports.list() });
+    return true;
+  }
+  if (path !== PERF_REPORT_PATH) return false;
+  if (request.method !== "POST") {
+    writeError(response, 405);
+    return true;
+  }
+  request._t3PerfResponse = response;
+  readJsonBody(request, (payload) => {
+    try {
+      const result = perfReports.add(payload, request.socket.remoteAddress ?? "unknown");
+      if (result.rateLimited) {
+        writeJson(response, 429, { error: "rate_limited" });
+        return;
+      }
+      writeJson(response, 202, { accepted: true, receivedAt: result.stored.receivedAt });
+    } catch {
+      writeJson(response, 400, { error: "invalid_perf_report" });
+    }
+  });
+  return true;
 }
 
 function openWatch(request, response, challenge) {
@@ -233,6 +320,7 @@ function sendAsset(request, response, challenge, target, path) {
 }
 
 const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 }, (request, response) => {
+  if (handlePerfRequest(request, response)) return;
   const challenge = request.headers[challengeHeader];
   const target = request.url;
   if (request.method !== "GET" || request.headers.host !== FRONTEND_HOST ||
@@ -365,6 +453,7 @@ function sendWebAsset(request, response, path) {
 let web = null;
 if (webPort !== null) {
   web = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 }, (request, response) => {
+    if (handlePerfRequest(request, response)) return;
     const target = request.url;
     if (request.method !== "GET" && request.method !== "HEAD") {
       writeError(response, 405);

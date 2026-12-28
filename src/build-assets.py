@@ -1274,6 +1274,12 @@ def main(argv=None):
         patch = runpy.run_path(str(Path(__file__).with_name(f"patch-{feature}.py")))
         patch[f"patch_{feature.replace('-', '_')}"](patch_bundle, add_module)
 
+    # Load the bounded renderer telemetry hook from the same trusted asset set as
+    # the patched application. It installs only lightweight observers while idle
+    # and keeps all report data free of message content and credentials.
+    add_module("perf-capture.mjs", "perf-capture.mjs")
+    write_changed(main_bundle, 'import "./perf-capture.mjs";\n' + main_bundle.read_text())
+
     for module in ("structured-envelopes", "transcript-card-common", "event-answers", "rail-source"):
         add_module(f"{module}.mjs", f"{module}.mjs")
     legacy = dist / "assets" / "legacy"
