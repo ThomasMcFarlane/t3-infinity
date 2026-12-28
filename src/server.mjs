@@ -24,12 +24,17 @@ import {
   PerfReportStore,
 } from "./perf-report.mjs";
 import { parsePerfReportUrl } from "./perf-schema.mjs";
+import {
+  RendererTelemetryStore,
+  TELEMETRY_ENDPOINT,
+  createRendererTelemetryHandler,
+} from "./renderer-telemetry-server.mjs";
 
 const {
   ASSET_DIR, DRAIN_FORCE_CLOSE_MS, DRAIN_GRACE_MS, FRONTEND_HOST, FRONTEND_PORT, METRICS_PORT,
   PERF_REPORT_ORIGIN, PERF_REPORT_TOKEN, PERF_REPORT_RATE_LIMIT_MS,
   SIGNING_KEY_FILE, T3_INFINITY_CONFIG_FILE, T3_INFINITY_DEFAULT_WIDGETS, T3_INFINITY_RIGHT_PANELS,
-  T3_INFINITY_PERF_REPORT_URL,
+  T3_INFINITY_PERF_REPORT_URL, T3_INFINITY_TELEMETRY_URL, TELEMETRY_ORIGIN,
 } = process.env;
 const rawDrainGrace = typeof DRAIN_GRACE_MS === "string" ? DRAIN_GRACE_MS.trim() : "";
 const parsedDrainGraceMs = rawDrainGrace === "" ? Number.NaN : Number(rawDrainGrace);
@@ -127,6 +132,12 @@ const configuredPerfRateLimit = Number(PERF_REPORT_RATE_LIMIT_MS);
 const perfReports = new PerfReportStore({
   rateLimitMs: Number.isFinite(configuredPerfRateLimit) && configuredPerfRateLimit >= 0
     ? Math.min(configuredPerfRateLimit, 60_000) : undefined,
+});
+const rendererTelemetry = new RendererTelemetryStore();
+const handleRendererTelemetryRequest = createRendererTelemetryHandler(rendererTelemetry, {
+  countStatus: count,
+  isDraining: () => draining,
+  allowedOrigins: [TELEMETRY_ORIGIN, PERF_REPORT_ORIGIN].filter(Boolean),
 });
 
 function count(status) {
@@ -267,11 +278,13 @@ function loadRuntimeConfig() {
   let fileWidgets = [];
   let fileRightPanels = [];
   let filePerfReportUrl;
+  let fileTelemetryUrl;
   if (configFilePath) {
     try {
       const rawFile = readFileSync(configFilePath, "utf8");
       const parsedFile = JSON.parse(rawFile);
       filePerfReportUrl = parsedFile?.perfReportUrl;
+      fileTelemetryUrl = parsedFile?.telemetryUrl;
       fileWidgets = extractDefaultWidgetsFromPayload(parsedFile);
       fileRightPanels = extractRightPanelsFromPayload(parsedFile);
     } catch (error) {
@@ -302,7 +315,8 @@ function loadRuntimeConfig() {
   const defaultWidgets = mergeDefaultWidgetLists(fileWidgets, envWidgets);
   const rightPanels = mergeRightPanelLists(fileRightPanels, envRightPanels);
   const perfReportUrl = parsePerfReportUrl(T3_INFINITY_PERF_REPORT_URL ?? filePerfReportUrl);
-  return { defaultWidgets, rightPanels, perfReportUrl };
+  const telemetryUrl = parsePerfReportUrl(T3_INFINITY_TELEMETRY_URL ?? fileTelemetryUrl);
+  return { defaultWidgets, rightPanels, perfReportUrl, telemetryUrl };
 }
 
 function sendRuntimeConfig(response, challenge, target) {
@@ -389,6 +403,14 @@ async function sendAsset(request, response, challenge, target, path) {
 const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 }, (request, response) => {
   const challenge = request.headers[challengeHeader];
   const target = request.url;
+  const rawPath = target?.split("?", 1)[0];
+  if (rawPath === TELEMETRY_ENDPOINT && (request.method === "POST" || request.method === "OPTIONS")) {
+    if (request.headers.host && request.headers.host !== FRONTEND_HOST) {
+      writeError(response, 404);
+      return;
+    }
+    if (handleRendererTelemetryRequest(request, response)) return;
+  }
   if (request.headers.host !== FRONTEND_HOST || !target?.startsWith("/") || target.startsWith("//")) {
     writeError(response, 404);
     return;
@@ -405,7 +427,8 @@ const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 },
     return;
   }
   if (path.includes("\\") || path.includes("\0") || /(?:^|\/)\.{1,2}(?:\/|$)/.test(path) ||
-      isBackendPath(path) || path === PERF_REPORT_PATH || path === PERF_REPORTS_PATH) {
+      isBackendPath(path) || path === PERF_REPORT_PATH || path === PERF_REPORTS_PATH ||
+      path === TELEMETRY_ENDPOINT) {
     writeError(response, 404);
     return;
   }
@@ -429,6 +452,7 @@ frontend.setTimeout(60_000);
 
 const metrics = createServer((request, response) => {
   if (handlePerfRequest(request, response)) return;
+  if (handleRendererTelemetryRequest(request, response)) return;
   if (request.method === "GET" && request.url === "/healthz") {
     response.writeHead(200, {
       "Cache-Control": "no-store",
@@ -463,6 +487,7 @@ const metrics = createServer((request, response) => {
     `t3_bundle_last_reload_timestamp_seconds ${reloads.lastSuccess}`,
     "# TYPE t3_bundle_active_assets gauge",
     `t3_bundle_active_assets ${bundle?.assets.size ?? 0}`,
+    ...rendererTelemetry.prometheusMetrics(),
     "",
   ].join("\n"));
 });
