@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Keyboard,
   Pressable,
@@ -189,7 +189,7 @@ export function InfinityPill(props: Props) {
   const [drawer, setDrawer] = useState<Drawer>(null);
   const [filters, setFilters] = useState<Filters>({});
   const [showFilters, setShowFilters] = useState(false);
-  const workingLatchRef = useRef<ThreadWorkingLatch>({ key: null });
+  const [latchedWorking, setLatchedWorking] = useState<ThreadWorkingLatch>({ key: null });
   const root = useRef<ViewInstance>(null);
   const [anchor, setAnchor] = useState<Anchor>();
   const [seen, setSeen] = useState<Seen>(() => JSON.parse(Storage.getItemSync(seenKey) ?? "{}"));
@@ -198,16 +198,31 @@ export function InfinityPill(props: Props) {
   const { colors, colorScheme } = useControlTheme();
   const dark = colorScheme === "dark";
   const threadKey = props.threadId ? `${props.environmentId ?? ""}:${props.threadId}` : null;
-  const latchedWorking = latchWorkingIdentity(workingLatchRef.current, {
-    key: threadKey,
-    provider: props.provider,
-    running: props.running,
-    startedAt: props.startedAt,
-    nowIso: props.running ? new Date().toISOString() : undefined,
-  });
-  workingLatchRef.current = latchedWorking;
-  const activeProvider = latchedWorking.provider ?? props.provider;
-  const activeStartedAt = latchedWorking.startedAt ?? props.startedAt;
+  useEffect(() => {
+    setLatchedWorking((prev) => {
+      const next = latchWorkingIdentity(prev, {
+        key: threadKey,
+        provider: props.provider,
+        running: props.running,
+        startedAt: props.startedAt,
+        nowIso: props.running ? new Date().toISOString() : undefined,
+      });
+      if (
+        prev.key === next.key &&
+        prev.provider === next.provider &&
+        prev.startedAt === next.startedAt
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [threadKey, props.provider, props.running, props.startedAt]);
+  const activeProvider =
+    (typeof props.provider === "string" && props.provider.trim() ? props.provider.trim() : undefined) ??
+    (latchedWorking.key === threadKey ? latchedWorking.provider : undefined);
+  const activeStartedAt = props.running
+    ? props.startedAt || (latchedWorking.key === threadKey ? latchedWorking.startedAt : undefined)
+    : undefined;
   const project =
     resolveProjectKey({ ...props, scope: props.threadId ? "thread" : "inbox" }) ?? "T3";
   const rows: Item[] = [];
