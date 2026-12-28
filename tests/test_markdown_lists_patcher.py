@@ -1,11 +1,11 @@
+import re
 import runpy
 import subprocess
 import unittest
 from pathlib import Path
 
-patch = runpy.run_path(str(Path(__file__).resolve().parents[1] / "src/patch-markdown-lists.py"))[
-    "reconcile_list_items"
-]
+SRC = Path(__file__).resolve().parents[1] / "src"
+patch = runpy.run_path(str(SRC / "patch-markdown-lists.py"))["reconcile_list_items"]
 
 # Mirror the two paths in ChatMarkdown. Static nodes use a single HTML payload,
 # while ancestors of interactive elements already have keyed React children.
@@ -41,6 +41,13 @@ class MarkdownListPatcherTest(unittest.TestCase):
             assert.equal(next.children[1],"\\n");
             assert.equal(next.children[2].props.key,2);
             assert.equal(next.children[2].props.dangerouslySetInnerHTML.__html,"next");
+            const edited = render({...list,children:[first,space,item("edited")]},0,options,state);
+            assert.deepEqual(edited.children[0],next.children[0]);
+            assert.equal(edited.children[2].props.dangerouslySetInnerHTML.__html,"edited");
+            state.ancestors.add(first);
+            const interactive = render(list,0,options,state);
+            assert.equal(interactive.children[0].props.dangerouslySetInnerHTML,undefined);
+            state.ancestors.delete(first);
           }
           const block = {tagName:"p",html:"hello",children:[first]};
           assert.equal(render(block,0,options,state).props.dangerouslySetInnerHTML.__html,"hello");
@@ -52,3 +59,14 @@ class MarkdownListPatcherTest(unittest.TestCase):
         for source in ("", RENDER * 2, patch(RENDER)):
             with self.assertRaisesRegex(ValueError, "ChatMarkdown"):
                 patch(source)
+
+    def test_only_the_trailing_streaming_list_requests_a_transform_layer(self):
+        css = (SRC / "reply-chips.css").read_text(encoding="utf-8")
+        rules = re.findall(r"([^{}]+)\{([^{}]+)\}", re.sub(r"/\*.*?\*/", "", css, flags=re.S))
+        selectors = [
+            selector.strip() for selector, body in rules
+            if re.search(r"will-change\s*:\s*transform\b", body) and "chat-markdown" in selector
+        ]
+        self.assertEqual(selectors, [
+            ".messages-timeline-scroll .chat-markdown[data-streaming] > :is(ul, ol):last-child"
+        ])
