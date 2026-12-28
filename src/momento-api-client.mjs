@@ -102,7 +102,10 @@ export const ALLOWED_VIDEO_MIME_TYPES = Object.freeze(new Set([
 ]));
 
 const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
-const MOMENTO_ATTACHMENT_PATH_RE = /^\/api\/v1\/projects\/[^/]+\/[^/]+\/attachments\/[^/]+$/;
+function isProjectAttachmentPath(path) {
+  const match = /^\/api\/v1\/projects\/([^/]+\/[^/]+)\/attachments\/[^/]+$/.exec(path);
+  return Boolean(match && isOwnerRepo(match[1]));
+}
 const FORBIDDEN_ENCODED_PATH_CHARS_RE = /%(?:2e|2f|5c)/i;
 const ASPECT_RATIO_RE = /^(\d{1,2})\s*\/\s*(\d{1,2})$/;
 const GENERIC_AGENT_SESSION_RE = /^momento[\s_-]+agent[\s_-]+session$/i;
@@ -1368,6 +1371,13 @@ function matchesAllowedOrigin(candidateOrigin, allowedOrigin) {
   return false;
 }
 
+function isValidProjectIconPath(path) {
+  if (!path.startsWith("/api/v1/projects/")) return true;
+  // Icons can carry the project as one encoded segment or two literal ones.
+  const match = /^\/api\/v1\/projects\/([^/]+(?:\/[^/]+)?)\/icon$/.exec(path);
+  return Boolean(match && isOwnerRepo(match[1].replace(/%2f/ig, "/")));
+}
+
 /**
  * Strictly validate a project icon URL or data URI.
  * Allows relative `/...` paths (excluding `//...`), safe base64 `data:image/...` URIs,
@@ -1380,7 +1390,7 @@ export function sanitizeProjectIconUrl(value, allowedOrigin = null) {
 
   if (trimmed.startsWith("/")) {
     if (trimmed.startsWith("//") || /\s/.test(trimmed)) return null;
-    return trimmed;
+    return isValidProjectIconPath(new URL(trimmed, "https://momento.invalid").pathname) ? trimmed : null;
   }
 
   const lower = trimmed.toLowerCase();
@@ -1392,7 +1402,7 @@ export function sanitizeProjectIconUrl(value, allowedOrigin = null) {
     try {
       const parsed = new URL(trimmed);
       if (matchesAllowedOrigin(parsed.origin, allowedOrigin) && !parsed.username && !parsed.password) {
-        return parsed.href;
+        return isValidProjectIconPath(parsed.pathname) ? parsed.href : null;
       }
     } catch {
       return null;
@@ -1501,7 +1511,7 @@ function resolveValidatedAttachmentUrl(trimmed, allowedOrigin = null) {
     if (!allowedOrigin && resolved.origin !== "https://momento.invalid") return null;
     if (resolved.search !== "" || resolved.hash !== "") return null;
     if (hasDotOrEncodedTraversalSegment(resolved.pathname)) return null;
-    if (!MOMENTO_ATTACHMENT_PATH_RE.test(resolved.pathname)) return null;
+    if (!isProjectAttachmentPath(resolved.pathname)) return null;
     return resolved.pathname;
   }
 
@@ -1521,7 +1531,7 @@ function resolveValidatedAttachmentUrl(trimmed, allowedOrigin = null) {
   if (!matchesAllowedOrigin(parsed.origin, allowedOrigin)) return null;
   if (parsed.search !== "" || parsed.hash !== "") return null;
   if (hasDotOrEncodedTraversalSegment(parsed.pathname)) return null;
-  if (!MOMENTO_ATTACHMENT_PATH_RE.test(parsed.pathname)) return null;
+  if (!isProjectAttachmentPath(parsed.pathname)) return null;
   return parsed.href;
 }
 
@@ -1726,8 +1736,10 @@ export function extractProjectFromWorkspace(workspacePath) {
 
 function isOwnerRepo(value) {
   if (typeof value !== "string") return false;
-  const parts = value.split("/");
-  return parts.length === 2 && Boolean(parts[0]) && Boolean(parts[1]);
+  const parts = value.trim().split("/");
+  return parts.length === 2 && parts.every((part) =>
+    /^[a-zA-Z0-9_.-]+$/.test(part) && part !== "." && part !== "..",
+  );
 }
 
 /** Resolve the Momento project key from host context and optional project list. */
@@ -1739,7 +1751,8 @@ export function resolveProjectKey(context = {}, knownProjects = null) {
     context.projectName,
   ].filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim());
 
-  if (Array.isArray(knownProjects) && knownProjects.length > 0) {
+  if (Array.isArray(knownProjects)) {
+    knownProjects = knownProjects.filter((p) => isOwnerRepo(p?.key ?? p?.slug));
     const projectAliasList = (p) => {
       if (!p || typeof p !== "object") return [];
       const out = [];
@@ -1828,8 +1841,7 @@ export function resolveProjectKey(context = {}, knownProjects = null) {
   if (isOwnerRepo(context.projectKey)) return context.projectKey.trim();
   if (isOwnerRepo(context.projectName)) return context.projectName.trim();
   const fromWorkspace = extractProjectFromWorkspace(context.workspacePath);
-  if (fromWorkspace) return fromWorkspace;
-  if (typeof context.projectKey === "string" && context.projectKey.trim()) return context.projectKey.trim();
+  if (isOwnerRepo(fromWorkspace)) return fromWorkspace;
   return null;
 }
 
@@ -3077,6 +3089,10 @@ function isRetryableNetworkError(err, signal) {
   return true;
 }
 
+function isStatusFetchFailure(err) {
+  return err?.name === "TypeError" && err.status == null && isRetryableNetworkError(err);
+}
+
 function isTerminalTokenAuthError(err) {
   const status = typeof err?.status === "number" ? err.status : null;
   return status === 401 || status === 403;
@@ -3204,6 +3220,7 @@ export function createMomentoApiClient({
   const reads = new Map();
   const lastTasks = new Map();
   let inboxSnapshot = null;
+  let projectDirectory = null;
   function sharedRead(key, signal, read, onEarlyError = null) {
     if (signal?.aborted) return Promise.reject(createAbortError(signal));
     let entry = reads.get(key);
@@ -3253,6 +3270,7 @@ export function createMomentoApiClient({
   function invalidateToken(expectedToken) {
     if (expectedToken === undefined || cachedToken === expectedToken) {
       inboxSnapshot = null;
+      projectDirectory = null;
       lastTasks.clear();
       cachedToken = null;
       expiresAtMs = 0;
@@ -3824,8 +3842,17 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     }, signal, onEarlyError);
   }
 
-  async function listProjects(signal, onEarlyError = null) {
+  function listProjects(signal, onEarlyError = null) {
+    return sharedRead("projects", signal, readProjects, onEarlyError);
+  }
+
+  async function readProjects(signal, onEarlyError) {
     const response = await authedFetch("/api/v1/projects", { method: "GET", signal, onEarlyError });
+    if (response.status === 401 || response.status === 403) {
+      projectDirectory = null;
+      inboxSnapshot = null;
+      lastTasks.clear();
+    }
     const data = await readJsonResponse(response);
     const projects = Array.isArray(data) ? data : data?.items;
     // An empty list confirms removal only after a complete, valid response.
@@ -3833,12 +3860,16 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       code: "invalid_projects_response",
     });
     if (response.status !== 200 || !Array.isArray(projects)) throw invalid();
-    return projects.map((project) => {
-      // Some project lists expose the canonical identifier as slug.
+    const valid = projects.map((project) => {
+      // Keep structural errors distinct from labels that have no REST route.
       const key = project?.key ?? project?.slug;
       if (typeof key !== "string" || !key.trim()) throw invalid();
-      return key === project.key ? project : { ...project, key };
-    });
+      return key.trim() === project.key ? project : { ...project, key: key.trim() };
+    }).filter(({ key }) => isOwnerRepo(key));
+    if (!signal.aborted) {
+      projectDirectory = { projects: valid, keys: new Set(valid.map(({ key }) => key.toLowerCase())), at: now() };
+    }
+    return valid;
   }
 
   async function getQuestion(id, signal) {
@@ -3914,8 +3945,8 @@ function validateMarkdownReviewPayloadSize(answersMap) {
   }
 
   async function getOrchestratorStatus(project, query = undefined, signal = undefined, onEarlyError = null) {
-    if (typeof project !== "string" || !project.trim()) {
-      throw new Error("Project key is required.");
+    if (!isOwnerRepo(project) || (projectDirectory && !projectDirectory.keys.has(project.trim().toLowerCase()))) {
+      return null;
     }
     const params = new URLSearchParams();
     if (query && typeof query === "object") {
@@ -3924,14 +3955,18 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       }
     }
     const qs = params.toString();
-    return authedJson(
-      `/api/v1/projects/${attachmentProjectPath(project.trim())}/orchestrator-status${qs ? `?${qs}` : ""}`,
-      { method: "GET", signal, onEarlyError },
-    );
+    const path = `/api/v1/projects/${attachmentProjectPath(project.trim())}/orchestrator-status${qs ? `?${qs}` : ""}`;
+    return sharedRead(path, signal, (transport, notify) => authedJson(path, {
+      method: "GET",
+      signal: transport,
+      // A failed CORS preflight looks like a network TypeError. It says
+      // nothing about the health of the questions or projects feeds.
+      onEarlyError: (err) => { if (!isStatusFetchFailure(err)) notify(err); },
+    }), onEarlyError);
   }
 
   async function listProjectLinks(project, signal = undefined, onEarlyError = null) {
-    if (typeof project !== "string" || !project.trim()) return [];
+    if (!isOwnerRepo(project)) return [];
     const data = await authedJson(`/api/v1/projects/${projectSegment(project.trim())}/links`, {
       method: "GET",
       signal,
@@ -4091,15 +4126,14 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         hasCompleteCounts: false,
       };
     }
-    const validProjects = projects.filter((proj) => Boolean(proj?.key));
     const errors = [];
     const notFoundProjects = [];
     const notFoundErrors = [];
     let succeededCount = 0;
     const chunks = await mapWithConcurrency(projects, INBOX_PROJECT_CONCURRENCY, async (proj) => {
-      if (!proj?.key) return [];
       try {
         const status = await getOrchestratorStatus(proj.key, undefined, signal, onEarlyError);
+        if (!status) return [];
         succeededCount += 1;
         if (status?.icon_url) {
           discoveredIcons[status.project ?? proj.key] = status.icon_url;
@@ -4109,6 +4143,10 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         return items;
       } catch (err) {
         if (signal.aborted) throw err;
+        if (err?.name === "AbortError" || isStatusFetchFailure(err)) {
+          unavailable++;
+          return lastTasks.get(proj.key) ?? [];
+        }
         if (err?.status === 404) {
           notFoundProjects.push(proj.key);
           notFoundErrors.push(err);
@@ -4127,9 +4165,9 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         return lastTasks.get(proj.key) ?? [];
       }
     });
-    const allProjects404 = validProjects.length > 0
+    const allProjects404 = projects.length > 0
       && succeededCount === 0
-      && notFoundProjects.length === validProjects.length;
+      && notFoundProjects.length === projects.length;
     if (allProjects404) {
       if (allowProjectRefresh) {
         const refreshedProjects = await listProjects(signal, onEarlyError);
@@ -4231,64 +4269,57 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       }, onEarlyError);
     }
 
-    // Project or Thread scope
+    // A host title alone is not a project identity. Only look up aliases
+    // when the host supplies an owner/repo or a recognised workspace path.
     const ctxObj = { projectKey, projectName, workspacePath };
     let resolvedProject = resolveProjectKey(ctxObj);
-    let knownProjects = null;
-    const ensureKnownProjects = async () => {
-      if (knownProjects !== null) return knownProjects;
-      knownProjects = await listProjects(signal, onEarlyError);
-      for (const proj of knownProjects) {
-        if (proj?.key && proj?.icon_url) {
-          discoveredIcons[proj.key] = proj.icon_url;
-        }
-      }
-      return knownProjects;
-    };
-    if (!resolvedProject && (projectName || projectKey || workspacePath)) {
-      const projects = await ensureKnownProjects();
+    if (resolvedProject) {
+      const projects = projectDirectory && now() - projectDirectory.at < (pollIntervalMs || DEFAULT_POLL_INTERVAL_MS)
+        ? projectDirectory.projects
+        : await listProjects(signal, onEarlyError);
       resolvedProject = resolveProjectKey(ctxObj, projects);
-    }
-
-    if (!resolvedProject) {
-      return {
-        project: null,
-        projectThreadLink: null,
-        allItems: [],
-        scopedItems: [],
-        runningTasks: [],
-        activeTasks: [],
-        waitingTasks: [],
-        projectIconUrls: discoveredIcons,
-        treeIssueIds: normScope === "thread" ? [] : undefined,
-        activeTreeIssueIds: normScope === "thread" ? [] : undefined,
-        treeThreadKeys: [],
-        hasCompleteCounts: false,
-      };
-    }
-
-    let status;
-    try {
-      status = await getOrchestratorStatus(resolvedProject, undefined, signal, onEarlyError);
-    } catch (err) {
-      if (err?.status === 401) throw err;
-      // If the worktree/repo key (e.g. ThomasMcFarlane/t3-infinity) is not a direct
-      // Momento project key (404), consult listProjects() to map aliases/repos/names
-      // to the canonical Momento project key (e.g. ThomasMcFarlane/t3-custom-frontend).
-      if (err?.status === 404) {
-        const projects = await ensureKnownProjects();
-        const remapped = resolveProjectKey(ctxObj, projects);
-        if (remapped && remapped.toLowerCase() !== resolvedProject.toLowerCase()) {
-          resolvedProject = remapped;
-          status = await getOrchestratorStatus(resolvedProject, undefined, signal, onEarlyError);
-        } else {
-          throw err;
-        }
-      } else {
-        throw err;
+      for (const proj of projects) {
+        if (proj.icon_url) discoveredIcons[proj.key] = proj.icon_url;
       }
     }
-    const canonicalProject = status?.project ?? resolvedProject;
+
+    const emptyFeed = () => ({
+      project: null,
+      projectThreadLink: null,
+      allItems: [],
+      scopedItems: [],
+      runningTasks: [],
+      activeTasks: [],
+      waitingTasks: [],
+      projectIconUrls: discoveredIcons,
+      treeIssueIds: normScope === "thread" ? [] : undefined,
+      activeTreeIssueIds: normScope === "thread" ? [] : undefined,
+      treeThreadKeys: [],
+      hasCompleteCounts: false,
+    });
+    if (!resolvedProject) return emptyFeed();
+
+    const readStatus = async (key) => {
+      try {
+        return await getOrchestratorStatus(key, undefined, signal, onEarlyError);
+      } catch (err) {
+        if (signal?.aborted || (err?.status !== 404 && !isStatusFetchFailure(err))) throw err;
+        return undefined;
+      }
+    };
+    let status = await readStatus(resolvedProject);
+    if (status === undefined) {
+      // Reconcile a rename or removal without probing any unlisted key.
+      const remapped = resolveProjectKey(ctxObj, await listProjects(signal, onEarlyError));
+      if (!remapped) return emptyFeed();
+      if (remapped !== resolvedProject) {
+        resolvedProject = remapped;
+        status = await readStatus(resolvedProject);
+      }
+    }
+    if (status === null) return emptyFeed();
+    // A status-only 404 or opaque fetch failure can still use the issues feed.
+    const canonicalProject = resolvedProject;
     if (status?.icon_url) {
       discoveredIcons[canonicalProject] = status.icon_url;
     }

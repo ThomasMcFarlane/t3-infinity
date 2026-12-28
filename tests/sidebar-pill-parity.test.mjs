@@ -354,7 +354,7 @@ test("mo-8dwwz6: repo-path vs Momento-slug mismatch resolves across filterQuesti
     "ThomasMcFarlane/t3-custom-frontend",
   );
 
-  // loadPinnedFeedData falls back to listProjects() on 404 for worktree repo slug.
+  // Resolve the worktree alias before the first status read.
   const requestedUrls = [];
   const makeResp = (status, body) => ({
     ok: status >= 200 && status < 300,
@@ -391,9 +391,10 @@ test("mo-8dwwz6: repo-path vs Momento-slug mismatch resolves across filterQuesti
     projectKey: "ThomasMcFarlane/t3-infinity",
   });
   assert.ok(
-    requestedUrls.some((u) => u.includes("/api/v1/projects")),
-    "loadPinnedFeedData queries /api/v1/projects after 404 on worktree slug",
+    requestedUrls.some((u) => u.endsWith("/api/v1/projects")),
+    "loadPinnedFeedData queries the authoritative directory",
   );
+  assert.ok(!requestedUrls.some((u) => u.includes("t3-infinity/orchestrator-status")));
   assert.equal(feedData.project, "ThomasMcFarlane/t3-custom-frontend");
   assert.equal(feedData.allItems?.length >= 0, true);
 
