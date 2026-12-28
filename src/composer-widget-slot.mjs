@@ -2138,7 +2138,7 @@ export function collectThreadChainKeys(threadShells, {
   return [...chain].filter(Boolean);
 }
 
-export function resolveCurrentThreadRunning(threadShells, { chatKey = null, threadId = null, environmentId = null } = {}) {
+function resolveCurrentThreadShell(threadShells, { chatKey = null, threadId = null, environmentId = null } = {}) {
   if (!Array.isArray(threadShells) || threadShells.length === 0) return null;
   const cleanChatKey = typeof chatKey === "string" && chatKey.trim() ? chatKey.trim() : null;
   const cleanThreadId = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
@@ -2162,6 +2162,11 @@ export function resolveCurrentThreadRunning(threadShells, { chatKey = null, thre
       matched = thread;
     }
   }
+  return matched;
+}
+
+export function resolveCurrentThreadRunning(threadShells, identity) {
+  const matched = resolveCurrentThreadShell(threadShells, identity);
   return matched ? isThreadShellActive(matched) : null;
 }
 
@@ -4705,6 +4710,11 @@ export function ComposerWidgetSlot({
   projectsAtom = null,
   threadShellsAtom = null,
   currentActivity = null,
+  pendingBackgroundTasks = EMPTY_LIST,
+  projectedSubagents = EMPTY_LIST,
+  childSubagentShells = EMPTY_LIST,
+  reopenedRemoteTaskIds = null,
+  isWorking = false,
   useAtomValue = null,
   faviconCache = null,
   faviconAtomFamily = null,
@@ -5124,9 +5134,10 @@ export function ComposerWidgetSlot({
     };
   }, [threadShells, projectMetaById]);
 
+  const currentShell = resolveCurrentThreadShell(threadShells, { chatKey, threadId, environmentId });
   const resolvedIsThreadRunning = typeof isThreadRunning === "boolean"
     ? isThreadRunning
-    : resolveCurrentThreadRunning(threadShells, { chatKey, threadId, environmentId });
+    : isWorking || (currentShell ? isThreadShellActive(currentShell) : null);
 
   const threadChainKeys = useMemoHook(
     () => collectThreadChainKeys(threadShells, { chatKey, threadId, environmentId }),
@@ -5401,7 +5412,16 @@ export function ComposerWidgetSlot({
         jsx,
         widgetId: widget.widgetId,
         momentoOrigin: extractMomentoOriginFromWidget(widget),
-        context,
+        // Keep host work out of the shared context sent to embedded widgets.
+        context: {
+          ...context,
+          pendingBackgroundTasks: [...(currentShell?.pendingBackgroundTasks ?? []), ...(pendingBackgroundTasks ?? [])],
+          projectedSubagents,
+          childSubagentShells,
+          reopenedRemoteTaskIds,
+          runningSubagentCount: currentShell?.runningSubagentCount,
+          turnStatus: currentShell?.runtime?.status,
+        },
         hostApprovalsStore,
         voiceDockStore,
         attentionStore,

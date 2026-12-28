@@ -5944,6 +5944,59 @@ export function selectDefaultPillTab({
   return currentTab ?? "input";
 }
 
+// ChatView exposes the same work through its projection, background queue and
+// active child shells. A task can acquire a child ID after it first appears.
+const HOST_WORK_STATUSES = new Map([
+  ["pending", "Pending"], ["preparing", "Preparing"], ["starting", "Starting"], ["queued", "Queued"],
+  ["running", "Running"], ["in_progress", "Running"], ["waiting", "Waiting"], ["blocked", "Waiting"],
+]);
+
+export function collectHostWork(context) {
+  const rows = new Map();
+  const taskKeys = new Map();
+  const kinds = { subagent: "Subagent", command: "Command", monitor: "Monitor", background_task: "Background task" };
+  const add = (task, kind, taskId, childId, environmentId, title, status) => {
+    const targetId = childId ?? task.sourceThreadId ?? context.threadId;
+    const target = targetId && environmentId ? { environmentId, threadId: targetId } : null;
+    const id = childId ? `host:child:${environmentId}:${childId}` : `host:task:${taskId}`;
+    const previous = rows.get(id);
+    if (taskId) taskKeys.set(taskId, id);
+    const label = previous?.title || (typeof title === "string" ? title.trim() : "") || kinds[kind] || "Background task";
+    const meta = [status, kinds[kind] ?? "Background task", environmentId].filter(Boolean).join(" · ");
+    rows.set(id, { id, title: label, status, kind, hostWork: { meta, target } });
+  };
+
+  for (const agent of context.projectedSubagents ?? []) {
+    const reopened = context.reopenedRemoteTaskIds?.has?.(agent.id) === true;
+    const status = reopened ? "Running" : HOST_WORK_STATUSES.get(agent.status);
+    if (!status) continue;
+    add(agent, "subagent", agent.id, agent.remoteChild?.threadId ?? agent.childThreadId,
+      agent.remoteChild?.environmentId ?? context.environmentId, agent.title || agent.remoteChild?.label, status);
+    for (const member of agent.workflow?.agents ?? []) {
+      if (member.state !== "running" && member.state !== "queued") continue;
+      add(member, "subagent", `${agent.id}:${member.index}`, member.childThreadId,
+        context.environmentId, member.label, member.state === "queued" ? "Queued" : "Running");
+    }
+  }
+  for (const child of context.childSubagentShells ?? []) {
+    const status = HOST_WORK_STATUSES.get(child.activityRunStatus ?? child.status ?? child.runtime?.status);
+    if (status) add(child, "subagent", null, child.id, child.environmentId ?? context.environmentId, child.title, status);
+  }
+  for (const task of context.pendingBackgroundTasks ?? []) {
+    const previous = rows.get(taskKeys.get(task.taskId));
+    if (previous && (!task.childThreadId || previous.id.startsWith("host:child:"))) continue;
+    if (previous) rows.delete(previous.id);
+    add(task, task.kind, task.taskId, task.childThreadId, context.environmentId,
+      previous?.title || task.description || task.command, task.needsUserAction ? "Waiting" : "Running");
+  }
+  const missing = (context.runningSubagentCount ?? 0) - [...rows.values()].filter((row) => row.kind === "subagent").length;
+  if (missing > 0) {
+    add({}, "subagent", "unresolved", null, context.environmentId,
+      missing === 1 ? "1 active subagent" : `${missing} active subagents`, "Running");
+  }
+  return [...rows.values()];
+}
+
 /**
  * NativeBottomPill React component (hook-compatible with T3's React + jsx runtime).
  */
@@ -9190,9 +9243,25 @@ export function NativeBottomPill({
     return activeTasks.find((task) => doesTaskMatchThread(task, { threadId, chatKey, environmentId })) ?? null;
   }, [activeTasks, threadId, chatKey, environmentId]);
 
-  const isCurrentThreadActive = typeof context.isThreadRunning === "boolean"
+  const hasActiveTurn = typeof context.isThreadRunning === "boolean"
     ? context.isThreadRunning
     : Boolean(currentThreadActiveTask);
+  const hostWork = collectHostWork(context);
+  const isCurrentThreadActive = hasActiveTurn || hostWork.length > 0;
+  const currentThreadActivity = extractCurrentThreadActivityFromContext(context);
+  if (context.isThreadRunning === true) {
+    const activity = resolveOwnActivityLabel(currentThreadActivity, null);
+    const title = activity === "Working..." ? context.threadTitle?.trim() || "Current thread" : activity;
+    const status = HOST_WORK_STATUSES.get(context.turnStatus) ?? "Running";
+    hostWork.push({
+      id: `host:turn:${chatKey ?? threadId}`, title, kind: "turn", status,
+      hostWork: {
+        meta: [status, "Current turn", environmentId].filter(Boolean).join(" · "),
+        target: threadId && environmentId ? { threadId, environmentId } : null,
+      },
+    });
+  }
+  const workingRows = hostWork.length ? [...hostWork, ...activeTasks] : activeTasks;
 
   const hostApprovalCount = enrichedHostApprovals.length;
   const questionCount = regularQuestions.length;
@@ -9736,7 +9805,7 @@ export function NativeBottomPill({
     };
   }, [needsLiveTick]);
 
-  const taskRows = effectiveTab === "own" ? activeTasks : effectiveTab === "waiting" ? waitingTasks : EMPTY_LIST;
+  const taskRows = effectiveTab === "own" ? workingRows : effectiveTab === "waiting" ? waitingTasks : EMPTY_LIST;
   const selectedTask = taskSelection?.tab === effectiveTab
     ? taskRows.find((task) => task.id === taskSelection.id) : null;
   const detailId = effectiveTab === "input" && hasOpenQuestionDetail ? expandedInputId
@@ -11161,13 +11230,13 @@ export function NativeBottomPill({
   const visuallyClosed = !effectiveExpanded && !holdOpen;
   const renderTab = effectiveExpanded ? effectiveTab : (holdOpen ? lastOpenTabRef.current : null);
   const renderIsWide = !effectiveExpanded && holdOpen ? lastOpenIsWideRef.current : isWideTab;
+  const isWorkingList = !visuallyClosed && renderTab === "own" && !selectedTask;
   if (effectiveExpanded) {
     lastOpenTabRef.current = effectiveTab;
     lastOpenIsWideRef.current = isWideTab;
   }
 
   // NEVER fall back to another thread's task (activeTasks[0]) for current-thread Running state.
-  const currentThreadActivity = extractCurrentThreadActivityFromContext(context);
   const ownTask = isCurrentThreadActive ? currentThreadActiveTask : null;
   const ownActivitySource = mergeActivitySources(currentThreadActivity, ownTask);
   const primaryTask = isCurrentThreadActive ? currentThreadActiveTask : (activeTasks[0] ?? null);
@@ -11239,10 +11308,10 @@ export function NativeBottomPill({
               children: [renderBackChevIcon(jsx, "bc"), `All (${taskRows.length})`],
             }, "back"),
             renderRowIconLinks(jsx, {
-              momentoHref: project && !String(selectedTask.id).startsWith("worker-")
+              momentoHref: !selectedTask.hostWork && project && !String(selectedTask.id).startsWith("worker-")
                 ? buildCanonicalIssueUrl(momentoOrigin, project, selectedTask.id) : null,
               momentoLabel: `Open ${selectedTask.id} in Momento`,
-              threadTarget: resolveIssueThreadTarget(selectedTask, context),
+              threadTarget: selectedTask.hostWork ? selectedTask.hostWork.target : resolveIssueThreadTarget(selectedTask, context),
               t3Label: "Open thread in T3",
               onOpenThread: handleOpenThread,
             }, "links"),
@@ -11253,7 +11322,7 @@ export function NativeBottomPill({
           "data-t3-pill-task-detail": selectedTask.id,
           children: [
             jsx("strong", { children: taskTitle }, "title"),
-            jsx("span", { children: [project, selectedTask.ref ?? selectedTask.id, selectedTask.status?.replaceAll("_", " ")].filter(Boolean).join(" · ") }, "meta"),
+            jsx("span", { children: selectedTask.hostWork?.meta ?? [project, selectedTask.ref ?? selectedTask.id, selectedTask.status?.replaceAll("_", " ")].filter(Boolean).join(" · ") }, "meta"),
             ...(selectedTask.description ? [jsx("p", { children: selectedTask.description }, "description")] : []),
           ],
         }, "task"),
@@ -13072,39 +13141,10 @@ export function NativeBottomPill({
         ];
       }
     } else if (renderTab === "own") {
-      if (activeTasks.length === 0) {
+      if (workingRows.length === 0) {
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
-          isCurrentThreadActive
-            ? jsx("ol", {
-              className: "ast-steps",
-              "data-t3-pill-tasks-list": "own",
-              children: jsx("li", {
-                className: "ast-step-item",
-                "data-t3-pill-current-thread": "true",
-                children: jsx("div", {
-                  className: "ast-step is-live",
-                  children: jsx("div", {
-                    className: "ast-step-row",
-                    children: [
-                      jsx("span", {
-                        className: "ast-step-rail",
-                        "aria-hidden": "true",
-                        children: jsx("span", {
-                          className: "ast-step-ico",
-                          children: renderRunIcon(jsx, "c-green", "r", ownActivitySource),
-                        }, "ico"),
-                      }, "rail"),
-                      jsx("span", {
-                        className: "ast-step-text",
-                        children: jsx("span", { className: "lbl", title: ownLabel, children: ownLabel }, "lbl"),
-                      }, "txt"),
-                    ],
-                  }, "sum"),
-                }, "step"),
-              }, "current-thread-live"),
-            }, "own-current")
-            : jsx("div", { className: "ast-empty", children: "No active tasks in this scope." }, "own-empty"),
+          jsx("div", { className: "ast-empty", children: "No active tasks in this scope." }, "own-empty"),
         ];
       } else {
         const trackedItems = scopedIssues.filter(
@@ -13130,39 +13170,74 @@ export function NativeBottomPill({
           : resolveIssueThreadTarget(primaryTask, context);
         panelChildren = [
           ...(staleBanner ? [staleBanner] : []),
-          jsx("div", {
-            className: "ast-head mo-project-header",
-            children: [
-              renderModelIcon(jsx, { model: primaryTask?.model, provider: primaryTask?.provider, size: 14, className: "ast-head-ico" }, "ico"),
-              jsx("span", { className: "ast-head-title", title: headAgentLabel, children: headAgentLabel }, "title"),
-              jsx("span", { className: "n", children: planSummaryLabel }, "n"),
-              ...(headerMomentoHref || headerThreadTarget
-                ? [jsx("span", {
-                  className: "ast-qmeta-links",
-                  children: renderRowIconLinks(jsx, {
-                    momentoHref: headerMomentoHref,
-                    momentoLabel: primaryProj ? `Open ${primaryProj} in Momento` : "Open in Momento",
-                    threadTarget: headerThreadTarget,
-                    t3Label: "Open thread in T3",
-                    onOpenThread: handleOpenThread,
-                  }, "hlinks"),
-                }, "links")]
-                : []),
-            ],
-          }, "head"),
-          jsx("div", {
-            className: "ast-bar",
-            "aria-hidden": "true",
-            children: segments.map((isDone, idx) => jsx("i", { className: isDone ? "done" : undefined }, `seg-${idx}`)),
-          }, "bar"),
+          ...(activeTasks.length ? [
+            jsx("div", {
+              className: "ast-head mo-project-header",
+              children: [
+                renderModelIcon(jsx, { model: primaryTask?.model, provider: primaryTask?.provider, size: 14, className: "ast-head-ico" }, "ico"),
+                jsx("span", { className: "ast-head-title", title: headAgentLabel, children: headAgentLabel }, "title"),
+                jsx("span", { className: "n", children: planSummaryLabel }, "n"),
+                ...(headerMomentoHref || headerThreadTarget
+                  ? [jsx("span", {
+                    className: "ast-qmeta-links",
+                    children: renderRowIconLinks(jsx, {
+                      momentoHref: headerMomentoHref,
+                      momentoLabel: primaryProj ? `Open ${primaryProj} in Momento` : "Open in Momento",
+                      threadTarget: headerThreadTarget,
+                      t3Label: "Open thread in T3",
+                      onOpenThread: handleOpenThread,
+                    }, "hlinks"),
+                  }, "links")]
+                  : []),
+              ],
+            }, "head"),
+            jsx("div", {
+              className: "ast-bar",
+              "aria-hidden": "true",
+              children: segments.map((isDone, idx) => jsx("i", { className: isDone ? "done" : undefined }, `seg-${idx}`)),
+            }, "bar"),
+          ] : []),
           jsx("ol", {
             className: "ast-steps",
             "data-t3-pill-tasks-list": "own",
-            children: activeTasks.map((issue, idx) => {
-              const isLive = RUNNING_TASK_STATUSES.has(String(issue.status ?? "").toLowerCase()) || idx === 0;
+            children: workingRows.map((issue, idx) => {
+              if (issue.hostWork) {
+                const { meta, target } = issue.hostWork;
+                return jsx("li", {
+                  className: "ast-step-item",
+                  "data-t3-pill-host-work": issue.kind,
+                  "data-t3-pill-current-thread": issue.kind === "turn" ? "true" : undefined,
+                  children: jsx("div", {
+                    className: "ast-step is-live",
+                    children: jsx("div", {
+                      className: "ast-step-row",
+                      children: [
+                        jsx("span", {
+                          className: "ast-step-ico",
+                          children: renderRunIcon(jsx, "c-green", "icon", issue.kind === "turn" ? ownActivitySource : issue),
+                        }, "icon"),
+                        jsx("button", {
+                          ...taskRowProps(issue),
+                          className: "ast-step-text",
+                          children: [
+                            jsx("span", { className: "lbl", children: issue.title }, "title"),
+                            jsx("span", { className: "ast-meta-line ast-step-meta-line", children: meta }, "meta"),
+                          ],
+                        }, "task"),
+                        renderRowIconLinks(jsx, {
+                          threadTarget: target,
+                          t3Label: `Open thread for ${issue.title}`,
+                          onOpenThread: handleOpenThread,
+                        }),
+                      ],
+                    }, "row"),
+                  }, "step"),
+                }, issue.id);
+              }
+              const isLive = RUNNING_TASK_STATUSES.has(String(issue.status ?? "").toLowerCase()) || idx === hostWork.length;
               const isDone = issue.status === "done";
-              const isFirst = idx === 0;
-              const isLast = idx === activeTasks.length - 1;
+              const isFirst = idx === hostWork.length;
+              const isLast = idx === workingRows.length - 1;
               const issueProj = issue.project_key ?? issue.project ?? (scope === "inbox" || scope === "all" ? null : projectKey) ?? null;
               const stepDurationMs = computeTaskDurationMs(issue, effectiveNowMs);
               const elapsed = stepDurationMs !== null ? formatElapsedDurationMs(stepDurationMs) : null;
@@ -13514,12 +13589,12 @@ export function NativeBottomPill({
     children: [
       jsx("div", {
         ref: shellRef,
-        className: `ast-shell${visuallyClosed ? " is-closed" : ""}${isHeightAnim ? " is-height-anim" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
+        className: `ast-shell${isWorkingList ? " is-working-list" : ""}${visuallyClosed ? " is-closed" : ""}${isHeightAnim ? " is-height-anim" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
         children: [
           ...(visuallyClosed && staleBanner ? [staleBanner] : []),
           ...(!visuallyClosed
             ? [jsx("div", {
-              className: `ast-panel${renderIsWide ? " is-qview" : " is-fixed-h"}${effectiveExpanded ? " is-fade" : ""}`,
+              className: `ast-panel${renderIsWide ? " is-qview" : isWorkingList ? "" : " is-fixed-h"}${effectiveExpanded ? " is-fade" : ""}`,
               role: "region",
               "aria-label": panelAriaLabel,
               onScrollCapture: (event) => {

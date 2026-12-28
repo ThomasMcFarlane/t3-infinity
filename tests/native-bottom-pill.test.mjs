@@ -80,6 +80,7 @@ import {
   scanHiddenChars,
   selectDefaultPillTab,
   validateDurationValue,
+  collectHostWork,
 } from "../src/native-bottom-pill.mjs";
 import {
   ComposerWidgetSlot,
@@ -12588,12 +12589,12 @@ test("mo-eij00q & mo-1j2mzu: voice-active CSS keeps open pill shell and working 
   );
   assert.match(
     nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s+\.ast-tab-group\.is-own,\s*\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tab-group\.is-own\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*min-width:\s*72px;[^}]*max-width:\s*240px;/s,
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-shell:not\(\.is-closed\)\s+\.ast-tab-group\.is-own,\s*\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tab-group\.is-own\s*\{[^}]*flex:\s*0\s+1\s+auto;[^}]*min-width:\s*72px;[^}]*max-width:\s*240px;/s,
     "open voice-active working tab group selector outranks base min-width: 0 rule (mo-1j2mzu R2)",
   );
   assert.match(
     nativeCss,
-    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tab-group\.is-own\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*min-width:\s*72px;[^}]*max-width:\s*240px;/s,
+    /\.t3-native-bottom-pill\[data-voice-dock-active="true"\]\s+\.ast-tab-group\.is-own\s*\{[^}]*flex:\s*0\s+1\s+auto;[^}]*min-width:\s*72px;[^}]*max-width:\s*240px;/s,
     "working tab group keeps readable width and 240px cap when voice dock is active (mo-1j2mzu)",
   );
   assert.match(
@@ -20015,4 +20016,84 @@ test("mo-xhe8u7 R16: short relative link filtering, relative delegated worker ba
   assert.equal(meta.lineage[1].target?.environmentId, "hq0");
   assert.equal(meta.lineage[1].target?.threadId, "parent-1");
   assert.equal(meta.lineage[1].href, null, "lineage entry with conflicting envId link must drop href");
+});
+
+test("bottom pill host work list includes active delegated subagents and background tasks", () => {
+  const rows = collectHostWork({
+    environmentId: "hq0",
+    threadId: "parent",
+    runningSubagentCount: 1,
+    projectedSubagents: [{ id: "delegate-1", title: "Fleet audit", status: "running", childThreadId: "child-1", remoteChild: { environmentId: "hq1", threadId: "child-1" } }],
+    pendingBackgroundTasks: [{ taskId: "command-1", kind: "command", description: "Collect logs" }],
+  });
+  assert.deepEqual(rows.map((row) => row.title), ["Fleet audit", "Collect logs"]);
+  assert.deepEqual(rows[0].hostWork.target, { environmentId: "hq1", threadId: "child-1" });
+  assert.match(rows[1].hostWork.meta, /Command/);
+});
+
+test("bottom pill host work falls back for an active count and de-duplicates child shells", () => {
+  const rows = collectHostWork({
+    environmentId: "hq0",
+    runningSubagentCount: 2,
+    projectedSubagents: [{ id: "delegate-1", title: "Fleet audit", status: "running", childThreadId: "child-1" }],
+    childSubagentShells: [{ id: "child-1", title: "Fleet audit", status: "running", environmentId: "hq0" }],
+  });
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].id, "host:child:hq0:child-1");
+  assert.equal(rows[1].title, "1 active subagent");
+});
+
+test("bottom pill CSS keeps compact centred tab width and working rows bounded", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
+  assert.match(css, /\.ast-shell\.is-closed\s*\{[^}]*width:\s*fit-content;/s);
+  assert.match(css, /\.ast-tabs\s*\{[^}]*width:\s*fit-content;/s);
+  assert.match(css, /\.ast-shell\.is-working-list\s*\{[^}]*max-width:\s*min\(420px,\s*calc\(100%\s*-\s*\(var\(--t3-np-pad-x\)\s*\*\s*2\)\)\);/s);
+  assert.match(css, /\.ast-tabs-wrap\s*\{[^}]*justify-content:\s*center;/s);
+});
+
+test("Working opens the Inbox list first for a delegated child alone, a turn alone, or both with a command", () => {
+  const agent = { id: "agent", title: "Fleet audit", status: "running", childThreadId: "child" };
+  const queue = [
+    { taskId: "agent", kind: "subagent", childThreadId: "child" },
+    { taskId: "command", kind: "command", description: "Check report" },
+  ];
+  for (const [running, delegates, pending, expected] of [
+    [false, [agent], [], ["Fleet audit"]],
+    [true, [], [], ["Inbox"]],
+    [true, [agent], queue, ["Fleet audit", "Check report", "Inbox"]],
+  ]) {
+    const host = makeStatefulReact();
+    const targets = [];
+    const props = {
+      React: host.React, jsx, momentoOrigin: "https://momento.example.test",
+      apiClient: { listQuestions: async () => [], listIssues: async () => [] },
+      context: {
+        scope: "inbox", environmentId: "hq0", threadId: "parent", chatKey: "hq0:parent", threadTitle: "Inbox",
+        isThreadRunning: running, projectedSubagents: delegates, pendingBackgroundTasks: pending,
+      },
+      initialQuestions: [], initialIssues: [], disableLiveUpdates: true,
+      openThread: (target) => targets.push(target),
+    };
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill(props);
+      host.flush();
+      return tree;
+    };
+    const click = (node) => node.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    const rows = (tree) => findNodes(tree, (n) => n.props?.["data-t3-pill-task-row"]);
+    click(findOne(render(), (n) => n.props?.["data-t"] === "own"));
+    let tree = render();
+    assert.deepEqual(rows(tree).map((n) => collectText(n.props.children[0])), expected);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-task-detail"]), null);
+    click(rows(tree)[0]);
+    tree = render();
+    assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-task-detail"]));
+    click(findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]));
+    tree = render();
+    assert.equal(rows(tree).length, expected.length);
+    click(findOne(tree, (n) => n.props?.["data-t3-pill-open-thread"]));
+    assert.deepEqual(targets, [{ environmentId: "hq0", threadId: delegates.length ? "child" : "parent" }]);
+    host.cleanup();
+  }
 });
