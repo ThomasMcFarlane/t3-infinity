@@ -1,7 +1,8 @@
 (() => {
   const environmentId = "11111111-1111-4111-8111-111111111111";
   const projectId = "sample-project";
-  const running = location.search.includes("stream");
+  const running = !location.search.includes("idle");
+  const both = location.search.includes("two-streams");
   const now = new Date(Date.now() - 60000).toISOString();
   const stamp = { createdAt:now, updatedAt:now };
   const user = { createdBy:"user", creationSource:"web" };
@@ -15,13 +16,14 @@
   localStorage.setItem("t3code:hosted-chat-splits:v1", JSON.stringify({ tree:{axis:"x",ratio:0.5,first:leaf("inbox"),second:leaf("work")},active:key("work") }));
   const threads=Array.from({length:64},(_,i)=>{
     const id=["inbox","work"][i]||"task-"+i;
-    const active=running && (i===1||i===3);
+    const active=running && (i===1||i===(both?0:3));
     return {id,projectId,title:["Inbox","Active thread"][i]||"Review task "+i,providerInstanceId:"codex",modelSelection,runtimeMode:"full-access",interactionMode:"default",branch:null,worktreePath:null,activeProviderThreadId:null,lineage:{parentThreadId:null,relationshipToParent:null,rootThreadId:id},settledOverride:null,settledAt:null,lastVisitedAt:null,forkedFrom:null,...stamp,...user,
       updatedAt:new Date(Date.parse(now)-i*1000).toISOString(),archivedAt:null,deletedAt:null,latestRunId:"run-"+id,activeRunId:active?"run-"+id:null,status:active?"running":"completed",latestRunStartedAt:now,latestRunRequestedAt:now,latestRunCompletedAt:active?null:now,pendingRuntimeRequest:null,latestVisibleMessage:null,latestUserMessageAt:now,hasActionableProposedPlan:false,itemCount:3,visibleItemCount:3};
   });
   const shell = { schemaVersion:2,snapshotSequence:1,projects:[project],threads,archivedThreads:[] };
   const outbound = window.outbound = [];
   const bodyText="The deployment summary is ready. All systems are healthy.";
+  const history = Array.from({length:24},(_,i)=>"### Deployment "+(i+1)+"\n\n- **Worker** ready, check `widget-"+i+"` passed.\n- **Service** ready, no errors in the last hour.\n\n").join("");
   function projection(thread) {
     const threadId=thread.id, runId=thread.latestRunId, streaming=!!thread.activeRunId;
     const common = {threadId,runId,nodeId:null,attachments:[],...stamp};
@@ -36,7 +38,26 @@
       {...base,id:"report-"+threadId,ordinal:2,type:"dynamic_tool",title:"Report",toolName:"html_render",input:{},output:{htmlRender:{attachmentId:"report-"+threadId+".html",title:"Deployment",height:110}}},
       {...base,id:"reply-"+threadId,ordinal:3,type:"assistant_message",messageId:messages[1].id,text:bodyText,streaming,status:thread.status,completedAt:run.completedAt}
     ];
-    return {thread,runs:[run],messages,turnItems,attempts:[],nodes:[],subagents:[],providerSessions:[],providerThreads:[],providerTurns:[],runtimeRequests:[],plans:[],checkpointScopes:[],checkpoints:[],contextHandoffs:[],contextTransfers:[],visibleTurnItems:turnItems.map((item,i)=>({position:i+1,visibility:"local",sourceThreadId:threadId,sourceItemId:item.id,item})),updatedAt:now};
+    const runs=[run];
+    if (both || location.search.includes("working")) {
+      // A normal workspace has completed turns before the active one.
+      const olderItems=[],olderMessages=[],olderRuns=[];
+      for(let i=0;i<24;i++){
+        const previous=new Date(Date.parse(now)-(24-i)*60000).toISOString();
+        const dates={createdAt:previous,updatedAt:previous,completedAt:previous,startedAt:previous};
+        const suffix="-"+i, id=runId+suffix;
+        const prompt=messages[0].id+suffix, answer=messages[1].id+suffix;
+        const text=history.split("### Deployment ")[i+1];
+        olderRuns.push({...run,...dates,id,requestedAt:previous,ordinal:i+1,status:"completed",userMessageId:prompt});
+        olderMessages.push({...messages[0],...dates,id:prompt,runId:id},{...messages[1],...dates,id:answer,runId:id,text,streaming:false});
+        olderItems.push({...turnItems[0],...dates,id:"request-"+id,runId:id,messageId:prompt,ordinal:i*2+1},
+          {...turnItems[2],...dates,id:"reply-"+id,runId:id,messageId:answer,ordinal:i*2+2,status:"completed",streaming:false,text});
+      }
+      run.ordinal=25;
+      for(const item of turnItems)item.ordinal+=olderItems.length;
+      turnItems.unshift(...olderItems);messages.unshift(...olderMessages);runs.unshift(...olderRuns);
+    }
+    return {thread,runs,messages,turnItems,attempts:[],nodes:[],subagents:[],providerSessions:[],providerThreads:[],providerTurns:[],runtimeRequests:[],plans:[],checkpointScopes:[],checkpoints:[],contextHandoffs:[],contextTransfers:[],visibleTurnItems:turnItems.map((item,i)=>({position:i+1,visibility:"local",sourceThreadId:threadId,sourceItemId:item.id,item})),updatedAt:now};
   }
   window.WebSocket = class extends EventTarget {
     static CONNECTING=0;static OPEN=1;static CLOSING=2;static CLOSED=3;
@@ -66,14 +87,14 @@
       if(tag==="orchestration.subscribeThread"){
         const thread=threads.find(t=>t.id===payload.threadId);
         event({kind:"snapshot",snapshotSequence:1,projection:projection(thread)});
-        if(thread.activeRunId){
+        if(thread.activeRunId && location.search.includes("stream")){
           let offset=bodyText.length, sequence=1;
           const timer=setInterval(()=>{
             if(this.readyState!==1)return clearInterval(timer);
-            const chunk=" Processing "+sequence+".";
+            const chunk=both?"\n- Processing "+sequence+". Check `worker-"+sequence+"` passed.":" Processing "+sequence+".";
             event({kind:"text-delta",sequence:++sequence,target:"message",id:"answer-"+thread.id,mirrorItemId:"reply-"+thread.id,offset,chunk,occurredAt:new Date().toISOString()});
             offset+=chunk.length;
-          },125);
+          },both?65:125);
         }
         return;
       }

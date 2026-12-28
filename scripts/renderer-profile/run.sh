@@ -8,7 +8,7 @@ cp scripts/renderer-profile/{counters.js,replay.js,profile.mjs} "$work/"
 google-chrome --version
 node --version
 failed=0
-for version in 0.1.17-nightly.20261218.6431 0.1.19-nightly.20261226.6820; do
+for version in "${1:?}"; do
   case "$version" in
     0.1.17-*) digest=4d12e95c1187e394977fe4f2b7ad28528623f7e92cfdb597de445e3bb6194ea6 ;;
     0.1.19-*) digest=da6d0bbd351447e892247d8a1afdb8f1ccf1874c3bb6b01fe105f2a072bc8d49 ;;
