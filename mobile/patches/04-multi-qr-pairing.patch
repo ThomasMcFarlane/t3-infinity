@@ -51,7 +51,7 @@
  }));
  vi.mock("expo-haptics", () => ({
    notificationAsync: harness.haptics,
-@@ -168,3 +192,93 @@ it("splits a pasted pairing link and preserves the code during address edits", (
+@@ -168,3 +192,196 @@ it("splits a pasted pairing link and preserves the code during address edits", (
      act(() => root.unmount());
    }
  });
@@ -145,6 +145,109 @@
 +    act(() => root.unmount());
 +  }
 +});
++
++it.each(["confirm", "remove", "replace then remove"])(
++  "honours the displayed selection when camera events overlap %s",
++  async (action) => {
++    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
++    vi.stubGlobal("__DEV__", false);
++    const container = document.createElement("div");
++    const root = createRoot(container);
++    const scan = (host: string, token = "first") =>
++      harness.scan({ data: `https://${host}/pair#token=${token}` });
++    const button = (label: string) =>
++      container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
++    harness.connectPress.mockReset().mockResolvedValue({ ok: true, error: null });
++    try {
++      act(() => root.render(<ConnectionsNewRouteScreen route={{ params: undefined }} />));
++      act(() => scan("eu2"));
++      if (action === "confirm") {
++        await act(async () => {
++          scan("eu3");
++          expect(button("Remove eu3")).toBeNull();
++          button("Pair eu2").click();
++          scan("eu4");
++        });
++        expect(harness.connectPress.mock.calls).toEqual([
++          ["https://eu2/pair#token=first", undefined, "scanner"],
++        ]);
++        expect(button("Pair eu3")).toBeTruthy();
++        expect(button("Remove eu4")).toBeNull();
++      } else {
++        act(() => scan("eu3"));
++        const retained = button("Remove eu3");
++        act(() => {
++          if (action === "replace then remove") scan("EU2:443", "rotated");
++          button("Remove eu2").click();
++          if (action === "remove") scan("eu2");
++        });
++        expect(button("Remove eu2")).toBeNull();
++        expect(button("Pair eu3")).toBeTruthy();
++        expect(button("Remove eu3")).toBe(retained);
++        expect(harness.connectPress).not.toHaveBeenCalled();
++      }
++      expect(container.querySelector("[data-camera]")).toBeNull();
++      act(() => scan("eu5"));
++      expect(button("Remove eu5")).toBeNull();
++      const staleScan = harness.scan;
++      await act(async () => button("Scan QR code").click());
++      act(() => staleScan({ data: "https://eu2/pair#token=late" }));
++      expect(button("Remove eu2")).toBeNull();
++      act(() => scan("eu5"));
++      expect(button("Remove eu5")).toBeTruthy();
++    } finally {
++      act(() => root.unmount());
++    }
++  },
++);
++
++// Exercise the actual registry and Effect command reporter without starting the mobile services.
++vi.mock("./useConnectionController", () => ({ useConnectionController: vi.fn() }));
++vi.mock("./useRetryEnvironment", () => ({ useRetryEnvironment: vi.fn() }));
++vi.mock("../../state/presentation", () => ({ environmentPresentations: {} }));
++vi.mock("../../state/workspace", () => ({
++  useWorkspaceConnectionState: vi.fn(),
++  useWorkspaceEnvironments: vi.fn(),
++}));
++vi.mock("../../state/session", () => ({ environmentSession: {} }));
++vi.mock("../../connection/catalog", () => ({ environmentCatalog: {} }));
++vi.mock("../../state/remote-environment-projections", () => ({
++  createRemoteEnvironmentProjectionAtoms: () => ({}),
++  createSavedEnvironmentLabelsAtom: vi.fn(),
++}));
++vi.mock("../../state/server", () => ({ serverEnvironment: {} }));
++vi.mock("../../state/relay", () => ({ relayEnvironmentDiscovery: {} }));
++vi.mock("../../connection/onboarding", async () => {
++  const Effect = await import("effect/Effect");
++  return {
++    connectPairingUrl: {
++      label: "test-pair",
++      run: (_registry: unknown, { pairingUrl }: { pairingUrl: string }) => {
++        const error = new Error(pairingUrl);
++        return pairingUrl.endsWith("defect") ? Effect.die(error) : Effect.fail(error);
++      },
++    },
++  };
++});
++
++it.each(["failure", "defect"])("does not log scanner credentials echoed in a %s", async (kind) => {
++  const { pairEnvironment } = await vi.importActual<
++    typeof import("../../state/use-remote-environment-registry")
++  >("../../state/use-remote-environment-registry");
++  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
++  const error = vi.spyOn(console, "error").mockImplementation(() => {});
++  try {
++    const url = "https://unit.invalid/pair#token=synthetic-" + kind;
++    const outcome = await pairEnvironment(url, undefined, "scanner");
++    expect(outcome.ok).toBe(false);
++    if (kind === "defect") expect(outcome.error).toBeNull();
++    expect(warn).not.toHaveBeenCalled();
++    expect(error).not.toHaveBeenCalled();
++  } finally {
++    warn.mockRestore();
++    error.mockRestore();
++  }
++});
 --- a/apps/mobile/src/features/connection/ConnectionsNewRouteScreen.tsx
 +++ b/apps/mobile/src/features/connection/ConnectionsNewRouteScreen.tsx
 @@ -1,5 +1,4 @@
@@ -174,7 +277,7 @@
    const gt = useGT();
    const { connectionPairingUrl, onChangeConnectionPairingUrl, onConnectPress } =
      useRemoteConnections();
-@@ -114,24 +115,32 @@ function PairingForm({
+@@ -114,24 +115,38 @@ function PairingForm({
    const pairingConnectionError = submitError ?? autoConnect.error;
    const [cameraPermission, requestCameraPermission] = useCameraPermissions();
    const screenFocused = useIsFocused();
@@ -195,13 +298,20 @@
    const showSignIn = account === "signed-out" || account === "loading";
    const signInFirst = showSignIn && !routeFor && !routePairingUrl;
 -  // Wait for a tap when sign-in comes first, and park the camera after a good scan.
-+  // Wait for a tap when sign-in comes first, and keep scanning until confirmation.
-   const [scannerPaused, setScannerPaused] = useState(signInFirst);
+-  const [scannerPaused, setScannerPaused] = useState(signInFirst);
 -  const cameraActive = cameraPermission?.granted === true && screenFocused && !scannerPaused;
++  // Wait for a tap when sign-in comes first, and keep scanning until confirmation.
++  const scanGeneration = useRef(0);
++  const [scannerSession, setScannerSession] = useState<number | null>(signInFirst ? null : 0);
++  const pauseScanner = () => {
++    // Invalidate callbacks from this camera immediately, before React commits the pause.
++    scanGeneration.current += 1;
++    setScannerSession(null);
++  };
 +  const cameraActive =
 +    cameraPermission?.granted === true &&
 +    screenFocused &&
-+    !scannerPaused &&
++    scannerSession !== null &&
 +    !connecting &&
 +    !pairing;
 
@@ -212,15 +322,21 @@
 
    const clearError = () => {
      setSubmitError(null);
-@@ -155,6 +164,7 @@ function PairingForm({
+@@ -155,9 +170,12 @@ function PairingForm({
    };
 
    const handleScanPress = async () => {
 +    if (pairing || connecting) return;
++    const session = ++scanGeneration.current;
      const permission = await requestCameraPermission();
++    if (!mountedRef.current || session !== scanGeneration.current) return;
      if (permission.granted) {
-       setScannerPaused(false);
-@@ -171,35 +181,27 @@ function PairingForm({
+-      setScannerPaused(false);
++      setScannerSession(session);
+       return;
+     }
+     if (permission.canAskAgain) return;
+@@ -171,35 +189,32 @@ function PairingForm({
      );
    };
 
@@ -228,7 +344,12 @@
 -    if (scannerLocked) {
 -      return;
 +  const handleQrScan = (result: { readonly data: string }) => {
-+    if (cameraActive && mountedRef.current && batch.scan([result])) {
++    if (
++      cameraActive &&
++      mountedRef.current &&
++      scannerSession === scanGeneration.current &&
++      batch.scan([result])
++    ) {
 +      setItems(batch.snapshot());
      }
 +  };
@@ -265,14 +386,14 @@
    };
 
 +  const handleBatchPair = () => {
-+    setScannerPaused(true);
-+    void batch.pair((url) => onConnectPress(url, routeFor, "scanner"), setItems);
++    pauseScanner();
++    void batch.pair((url) => onConnectPress(url, routeFor, "scanner"), setItems, items);
 +  };
 +
    const handleSubmit = async () => {
      const pairingUrl = buildPairingUrl(hostInput, codeInput);
      setOwnAttempt(true);
-@@ -217,13 +219,7 @@ function PairingForm({
+@@ -217,13 +232,7 @@ function PairingForm({
          : Haptics.NotificationFeedbackType.Error,
      );
      if (outcome.ok) {
@@ -287,7 +408,7 @@
      }
    };
 
-@@ -282,6 +278,19 @@ function PairingForm({
+@@ -282,6 +291,19 @@ function PairingForm({
              onScanPress={() => void handleScanPress()}
            />
 
@@ -298,8 +419,8 @@
 +            onDone={finishPairing}
 +            onRemove={(item) => {
 +              // Stop the camera so a code still in view cannot undo a removal.
-+              setScannerPaused(true);
-+              batch.remove(item);
++              pauseScanner();
++              batch.remove(item.origin);
 +              setItems(batch.snapshot());
 +            }}
 +          />
@@ -307,7 +428,7 @@
            <View collapsable={false} className="gap-2">
              <Text className="px-4 text-sm font-t3-medium text-foreground-muted">
                {gt`Or enter the address and code`}
-@@ -347,7 +356,9 @@ function PairingScanCard(props: {
+@@ -347,7 +369,9 @@ function PairingScanCard(props: {
  }) {
    const gt = useGT();
    const light = useAppearancePreferences().themeAppearance === "light";
@@ -320,7 +441,7 @@
        <View className="overflow-hidden rounded-[26px] border-continuous">
 --- a/apps/mobile/src/state/use-remote-environment-registry.ts
 +++ b/apps/mobile/src/state/use-remote-environment-registry.ts
-@@ -60,6 +60,7 @@ export interface PairingOutcome {
+@@ -60,18 +60,21 @@ export interface PairingOutcome {
  export async function pairEnvironment(
    pairingUrl: string,
    expectedEnvironmentId?: EnvironmentId,
@@ -328,7 +449,22 @@
  ): Promise<PairingOutcome> {
    const m = await getMessages();
    const result = await runAtomCommand(
-@@ -80,6 +81,7 @@ export async function pairEnvironment(
+     appAtomRegistry,
+     connectPairingUrlCommand,
+     { pairingUrl, ...(expectedEnvironmentId === undefined ? {} : { expectedEnvironmentId }) },
+-    { reportFailure: false },
++    // A defect can echo the pairing URL, including the private code.
++    { reportFailure: false, reportDefect: source !== "scanner" },
+   );
+   if (AsyncResult.isSuccess(result)) {
+     appAtomRegistry.set(connectionPairingUrlAtom, "");
+     return { ok: true, error: null };
+   }
++  if (source === "scanner" && Cause.hasDies(result.cause)) return { ok: false, error: null };
+   const error = Cause.squash(result.cause);
+   const message = errorDisplayMessage(error, m) ?? m(msg("Failed to pair with the environment."));
+   if (
+@@ -80,6 +83,7 @@ export async function pairEnvironment(
      "reason" in error &&
      error.reason === "unsupported"
    ) {
@@ -336,7 +472,7 @@
      Dialog.alert(m(msg("Client not supported")), message);
      return { ok: false, error: null };
    }
-@@ -181,8 +183,11 @@ export function useRemoteConnections() {
+@@ -181,8 +185,11 @@ export function useRemoteConnections() {
      appAtomRegistry.set(connectionPairingUrlAtom, pairingUrl);
    };
 

@@ -30,7 +30,7 @@ for (const state of ["queued", "failed"]) {
     const pair = (result) => queue.pair(async (url) => {
       calls.push(url);
       return result;
-    }, () => {});
+    }, () => {}, queue.snapshot());
 
     assert.equal(queue.scan([expired]), true);
     if (state === "failed") {
@@ -62,7 +62,7 @@ test("unwraps T3 app and hosted links and only sends the credential to the displ
   queue.scan([{ data: "t3code://pair?pairingUrl=" + encodeURIComponent(hosted) }]);
   assert.deepEqual(queue.snapshot(), [{ origin: "https://eu2", label: "eu2", status: "queued" }]);
   const calls = [];
-  await queue.pair(async (url) => { calls.push(url); return success; }, () => {});
+  await queue.pair(async (url) => { calls.push(url); return success; }, () => {}, queue.snapshot());
   assert.deepEqual(calls, ["https://eu2/pair#token=a%2Bb"]);
 });
 
@@ -87,8 +87,31 @@ test("removing and re-adding an origin replaces its credential", async () => {
   assert.deepEqual(queue.snapshot(), []);
   queue.scan([qr("eu2", "replacement")]);
   const calls = [];
-  await queue.pair(async (url) => { calls.push(url); return success; }, () => {});
+  await queue.pair(async (url) => { calls.push(url); return success; }, () => {}, queue.snapshot());
   assert.deepEqual(calls, [qr("eu2", "replacement").data]);
+});
+
+test("confirmation excludes later scans, including replacements of displayed credentials", async () => {
+  const queue = batch();
+  queue.scan([qr("eu2"), qr("eu3")]);
+  const displayed = queue.snapshot();
+  queue.scan([qr("eu4"), qr("EU3:443", "rotated")]);
+  const calls = [];
+  const connect = async (url) => { calls.push(url); return success; };
+  await queue.pair(connect, () => {}, displayed);
+  assert.deepEqual(calls, [qr("eu2").data]);
+  assert.deepEqual(queue.snapshot().map((item) => item.status), ["paired", "queued", "queued"]);
+  await queue.pair(connect, () => {}, queue.snapshot());
+  assert.deepEqual(calls, [qr("eu2").data, qr("eu3", "rotated").data, qr("eu4").data]);
+});
+
+test("removing a displayed row also discards a concurrent replacement for its origin", () => {
+  const queue = batch();
+  queue.scan([qr("eu2"), qr("eu3")]);
+  const [removed, retained] = queue.snapshot();
+  queue.scan([qr("EU2:443", "rotated")]);
+  queue.remove(removed.origin);
+  assert.deepEqual(queue.snapshot(), [retained]);
 });
 
 test("handles throws and error outcomes independently and retries failed origins only", async () => {
@@ -105,8 +128,8 @@ test("handles throws and error outcomes independently and retries failed origins
     if (host === "eu4") return { ok: false, error: url };
     return success;
   };
-  const first = queue.pair(connect, publish);
-  await queue.pair(connect, publish);
+  const first = queue.pair(connect, publish, queue.snapshot());
+  await queue.pair(connect, publish, queue.snapshot());
   assert.equal(queue.scan([qr("eu6")]), false);
   queue.remove("https://eu2");
   await first;
@@ -116,8 +139,8 @@ test("handles throws and error outcomes independently and retries failed origins
     ["connection", "code", "unknown", "paired"]);
   const retries = [];
   const retry = async (url) => { retries.push(new URL(url).host); return success; };
-  await queue.pair(retry, publish);
-  await queue.pair(retry, publish);
+  await queue.pair(retry, publish, queue.snapshot());
+  await queue.pair(retry, publish, queue.snapshot());
   assert.deepEqual(retries, ["eu2", "eu3", "eu4"]);
   assert.ok(queue.snapshot().every((item) => item.status === "paired"));
   assert.doesNotMatch(JSON.stringify(history), /token|private-code|expired|offline/);
@@ -130,7 +153,7 @@ test("a native encryption failure never falls back to plaintext or blocks anothe
   });
   queue.scan([qr("eu2"), qr("eu3")]);
   const calls = [];
-  await queue.pair(async (url) => { calls.push(new URL(url).host); return success; }, () => {});
+  await queue.pair(async (url) => { calls.push(new URL(url).host); return success; }, () => {}, queue.snapshot());
   assert.deepEqual(calls, ["eu3"]);
   assert.equal(queue.snapshot()[0].failure, "storage");
   assert.doesNotMatch(JSON.stringify(queue.snapshot()), /private-code/);
@@ -140,7 +163,7 @@ test("clearing a session cancels queued work and ignores late results", async ()
   const queue = batch();
   queue.scan([qr("eu2")]);
   const calls = [];
-  const work = queue.pair(async () => { calls.push("connect"); return success; }, () => calls.push("publish"));
+  const work = queue.pair(async () => { calls.push("connect"); return success; }, () => calls.push("publish"), queue.snapshot());
   queue.clear();
   await work;
   assert.deepEqual(calls, ["publish"]);

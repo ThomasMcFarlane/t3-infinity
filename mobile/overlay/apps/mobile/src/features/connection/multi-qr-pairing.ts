@@ -113,21 +113,26 @@ export function createPairingBatch(seal: Seal) {
       }
       return changed;
     },
-    remove(itemOrOrigin: PairingItem | string) {
+    remove(origin: string) {
       if (running) return;
-      const index = typeof itemOrOrigin === "string"
-        ? entries.findIndex((entry) => entry.origin === itemOrOrigin)
-        : entries.findIndex((entry) => entry.item === itemOrOrigin);
+      const index = entries.findIndex((entry) => entry.origin === origin);
       if (index >= 0) entries.splice(index, 1);
     },
     clear() {
       entries.splice(0);
     },
-    async pair(connect: Connect, publish: (items: PairingItem[]) => void) {
-      if (running || !entries.some((entry) => entry.credential)) return;
+    async pair(
+      connect: Connect,
+      publish: (items: PairingItem[]) => void,
+      displayed: readonly PairingItem[],
+    ) {
+      if (running) return;
+      // A replacement has a new item identity even when the destination is unchanged.
+      const confirmed = new Set(displayed);
+      const pending = entries.filter((entry) => entry.credential && confirmed.has(entry.item));
+      if (!pending.length) return;
       running = true;
       try {
-        const pending = entries.filter((entry) => entry.credential);
         for (const entry of pending) {
           entry.item = { origin: entry.origin, label: entry.label, status: "pairing" };
         }
