@@ -167,6 +167,31 @@ test("R2-01 list fences keep examples literal and release the next reply", () =>
   }
 });
 
+test("reply fences follow alternating list and blockquote prefixes through the closer", () => {
+  for (const [opening, continuation, fence] of [
+    ["- > ", "  > ", "~~~"],
+    ["> - ", ">   ", "```"],
+    ["1. > * > + ", "   >   >   ", "~~~"],
+    ["- - > > 1. ", "    > >    ", "```"],
+  ]) {
+    const language = fence === "~~~" ? "text" : "md";
+    const code = [opening + fence + language, continuation + '[[reply:"literal"]]', continuation + fence].join("\n");
+    const next = { reply: { id: "next", quote: null }, markdown: "Done" };
+    assert.deepEqual(parseReplyBlocks(code + "\n[[reply:id=next]] Done"), [{ reply: null, markdown: code }, next]);
+    for (const prefix of ["", '[[reply:"first"]] ']) {
+      assert.deepEqual(parseReplyBlocks(prefix + code + "\n" + continuation + "[[reply:id=next]] Done"), [
+        { reply: prefix ? { id: null, quote: "first" } : null, markdown: code + "\n" + continuation.trimEnd() },
+        next,
+      ]);
+    }
+  }
+  const unclosed = '- > ~~~text\n  > [[reply:"literal"]]';
+  assert.deepEqual(parseReplyBlocks(unclosed + '\n> [[reply:"outside"]] Done'), [
+    { reply: null, markdown: unclosed + "\n>" },
+    { reply: { id: null, quote: "outside" }, markdown: "Done" },
+  ]);
+});
+
 test("list fences end on dedent or a matching close within the list item", () => {
   const code = "- ~~~~\n  ~~~\n  ```\n      ~~~~\n\n  [[reply:id=literal]] example";
   for (const ending of ["", "\n     ~~~~~\t"]) {
@@ -219,6 +244,18 @@ test("R2-04 indented code protects complete and streaming markers at block start
   for (const before of ["   ", "Prose\n    "]) {
     const result = parseReplyBlocks(before + "[[reply:id=real]] After");
     assert.deepEqual(result.at(-1), { reply: { id: "real", quote: null }, markdown: "After" });
+  }
+});
+
+test("blockquote indentation protects literal replies at the start of a code block", () => {
+  for (const start of [">     ", "> \t", "> >     ", "> Intro\n>\n>     ", "Intro\n>     "]) {
+    const code = start + '[[reply:"literal"]]';
+    assert.deepEqual(parseReplyBlocks(code + '\n\n[[reply:"next"]] Done'), [
+      { reply: null, markdown: code },
+      { reply: { id: null, quote: "next" }, markdown: "Done" },
+    ]);
+    const partial = start + '[[reply:"literal';
+    assert.deepEqual(parseReplyBlocks(partial, { isStreaming: true }), [{ reply: null, markdown: partial }]);
   }
 });
 
@@ -370,6 +407,31 @@ test("streaming holds only an incomplete trailing marker after prose or a previo
     assert.deepEqual(parseReplyBlocks(first + " " + second, { isStreaming: true }), [
       firstBlock, { reply: { id: null, quote: "second" }, markdown: "" },
     ]);
+  }
+});
+
+test("streaming holds double brackets inside a quoted excerpt until the marker closes", () => {
+  const first = '[[reply:"first"]]';
+  const block = { reply: { id: null, quote: "first" }, markdown: "" };
+  const excerpt = "see [[docs]] today";
+  const partial = '[[reply:"see [[docs]] today';
+  assert.deepEqual(parseReplyBlocks(partial, { isStreaming: true }), [{ reply: null, markdown: "" }]);
+  assert.deepEqual(parseReplyBlocks(partial), [{ reply: null, markdown: partial }]);
+  for (const marker of [
+    partial + '"]]',
+    "[[reply:'see [[docs]] today']]",
+    '[[reply:“see [[docs]] today”]]',
+    String.raw`\[\[reply:\"see [[docs]] today\"\]\]`,
+  ]) {
+    for (const separator of [" ", "\n"]) {
+      const prefix = first + separator;
+      for (let i = marker.indexOf("reply:") + 6; i < marker.length; i += 1) {
+        assert.deepEqual(parseReplyBlocks(prefix + marker.slice(0, i), { isStreaming: true }), [block]);
+      }
+      assert.deepEqual(parseReplyBlocks(prefix + marker, { isStreaming: true }), [
+        block, { reply: { id: null, quote: excerpt }, markdown: "" },
+      ]);
+    }
   }
 });
 
