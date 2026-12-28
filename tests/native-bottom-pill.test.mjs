@@ -20607,3 +20607,131 @@ test("Working opens the Inbox list first for a delegated child alone, a turn alo
     host.cleanup();
   }
 });
+
+test("mo-okc1oe: a poll coalesces slow status reads and a cancelled refresh never pauses healthy questions", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+  const origin = "https://momento.example.test";
+  const calls = [];
+  const client = createMomentoApiClient({
+    origin,
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async (url, { signal }) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/events/stream")) return new Promise(() => {});
+      if (path.endsWith("/projects")) return Response.json([{ key: "org/repo" }]);
+      if (path.endsWith("/orchestrator-status")) {
+        if (!calls.length) return new Promise((resolve, reject) => calls.push({ signal, resolve, reject }));
+        calls.push({ signal });
+        return Response.json({ issues: [] });
+      }
+      return Response.json({ items: [] });
+    },
+  });
+  const host = makeStatefulReact();
+  t.after(() => host.cleanup());
+  const warning = (mount = false) => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React, jsx, apiClient: client, momentoOrigin: origin, hostApprovalsStore: null,
+      context: { scope: "project", projectKey: "org/repo" },
+    });
+    if (mount) host.flush();
+    return findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
+  };
+  const advance = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+    assert.equal(warning(), null);
+  };
+  assert.equal(warning(true), null);
+  await advance(0);
+  await advance(DEFAULT_POLL_INTERVAL_MS);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].signal.aborted, false, "the default poll must not reset an active read");
+  calls[0].reject(new DOMException("Cancelled by the browser", "AbortError"));
+  await advance(0);
+  await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+  await advance(DEFAULT_POLL_INTERVAL_MS);
+  assert.ok(calls.length >= 2, "polling resumes after cancellation");
+});
+
+test("mo-okc1oe: a cancelled sibling does not mask a genuine question failure or start its own outage", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+  for (const status of [null, 403]) {
+    const host = makeStatefulReact();
+    const client = {
+      async listQuestions() {
+        if (status) throw Object.assign(new Error("Access denied"), { status });
+        return [];
+      },
+      async loadPinnedFeedData({ onEarlyError }) {
+        onEarlyError(Object.assign(new Error("Retry"), { status: 503 }));
+        throw new DOMException("Cancelled", "AbortError");
+      },
+      startLiveUpdates() { return () => {}; },
+    };
+    const warning = (mount = false) => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React, jsx, apiClient: client, momentoOrigin: "https://momento.example.test",
+        hostApprovalsStore: null, context: { scope: "inbox", projectName: "No project" },
+      });
+      if (mount) host.flush();
+      return Boolean(findOne(tree, (n) => n.props?.["data-t3-pill-load-error"] === "true"));
+    };
+    warning(true);
+    await new Promise(setImmediate);
+    assert.equal(warning(), status === 403);
+    t.mock.timers.tick(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+    assert.equal(warning(), status === 403);
+    host.cleanup();
+  }
+});
+
+test("mo-okc1oe: an opaque status failure cannot arm a global deadline while the Inbox fan-out is pending", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+  const origin = "https://momento.example.test";
+  const pending = [];
+  const client = createMomentoApiClient({
+    origin,
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async (url, { signal }) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/events/stream")) return new Promise(() => {});
+      if (path.endsWith("/projects")) {
+        return Response.json(["No-project", "phoenix-court-group", "org/a", "org/b", "org/c", "org/d"].map((key) => ({ key })));
+      }
+      if (path.endsWith("/org/a/orchestrator-status")) throw new TypeError("Failed to fetch");
+      if (path.endsWith("/orchestrator-status")) {
+        return new Promise((resolve) => pending.push({ signal, resolve, path }));
+      }
+      return Response.json({ items: [] });
+    },
+  });
+  const host = makeStatefulReact();
+  t.after(() => host.cleanup());
+  const render = () => {
+    host.reset();
+    return NativeBottomPill({
+      React: host.React, jsx, apiClient: client, momentoOrigin: origin, hostApprovalsStore: null,
+      context: { scope: "inbox", projectKey: "No-project" },
+    });
+  };
+  render();
+  host.flush();
+  const advance = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+    assert.equal(findOne(render(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+  };
+  await advance(0);
+  await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+  await advance(DEFAULT_POLL_INTERVAL_MS - REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+  assert.deepEqual(pending.map(({ path }) => path).sort(), ["b", "c", "d"].map((k) => `/api/v1/projects/org/${k}/orchestrator-status`));
+  for (const { signal, resolve } of pending) {
+    assert.equal(signal.aborted, false, "the next poll must not supersede a healthy sibling");
+    resolve(Response.json({ issues: [] }));
+  }
+  await advance(0);
+  await advance(REFRESH_SILENT_RETRY_HARD_CEILING_MS);
+});
