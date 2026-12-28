@@ -75,6 +75,8 @@ jobs:
       GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-cache
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_COMPILERCHECK: content
+      CCACHE_VERSION: '4.14.4'
+      CCACHE_SHA256: fd8e69ccb112308b60e4d2af96dab4f862f92118d115a10510bd6bfd8f52285b
       pnpm_config_store_dir: ${{ github.workspace }}/.pnpm-store
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -125,13 +127,48 @@ jobs:
         run: |
           cd "$WORK/apps/mobile"
           npm exec --yes --package=react-doctor@0.9.23 -- react-doctor src/features/infinity/*.tsx --no-score --no-supply-chain --yes
-      - name: Install ccache
+      - name: Restore pinned ccache distribution
+        id: tool
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/ccache.tar.xz
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ env.CCACHE_SHA256 }}-${{ env.CCACHE_VERSION }}
+          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-${{ env.CCACHE_SHA256 }}-
+      - name: Verify and unpack ccache
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ccache
-          ccache --version
+          cd "$RUNNER_TEMP"
+          bundle="ccache-$CCACHE_VERSION-linux-x86_64-musl-static"
+          if [[ ! -f ccache.tar.xz ]]; then
+            curl --fail --location --silent --show-error -o ccache.tar.xz \
+              "https://github.com/ccache/ccache/releases/download/v$CCACHE_VERSION/$bundle.tar.xz"
+          fi
+          echo "$CCACHE_SHA256  ccache.tar.xz" | sha256sum --check
+          tar -xJf ccache.tar.xz "$bundle/ccache"
+          "$bundle/ccache" --version
+          echo "$RUNNER_TEMP/$bundle" >> "$GITHUB_PATH"
+      - name: Save verified ccache distribution from main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.tool.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/ccache.tar.xz
+          key: ${{ steps.tool.outputs.cache-primary-key }}
       - name: Assemble and verify installable release APK
-        run: bash mobile/scripts/build-apk.sh "$WORK"
+        shell: bash
+        run: |
+          # A Gradle archive can predate ccache. Only count actual compiler objects.
+          files=$(ccache --print-stats | awk '$1 == "files_in_cache" {print $2}')
+          echo "Restored ccache files: $files"
+          ccache --zero-stats
+          bash mobile/scripts/build-apk.sh "$WORK"
+          ccache --print-stats | awk -v files="$files" '
+            $1 == "direct_cache_hit" || $1 == "preprocessed_cache_hit" {hits += $2}
+            $1 == "cache_miss" {misses = $2}
+            END {
+              if (files > 0 && misses > 0 && !hits) {
+                print "::error::No compiler cache hits after restoring ccache objects"
+                exit 1
+              }
+            }'
       - name: Save dependencies from main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.dependencies.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
