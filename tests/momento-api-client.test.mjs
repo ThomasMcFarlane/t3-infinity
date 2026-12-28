@@ -1860,3 +1860,70 @@ test("mo-okc1oe: status-only CORS failure stays local and a real 403 still propa
   await assert.rejects(read("inbox"), { status: 403 });
   assert.equal(errors.at(-1).status, 403);
 });
+
+test("mo-taxav0 R5: stale batch HTTP failures are ignored after a project-list generation change", async () => {
+  for (const status of [400, 503]) {
+    let key = "Org/A";
+    let mode = "healthy";
+    const errors = [];
+    let batchCalls = 0;
+    const client = createMomentoApiClient({
+      origin: "https://momento.example.test",
+      tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+      fetchImpl: async (url) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith("/projects")) return Response.json([{ key }]);
+        if (!path.endsWith("/batch")) return Response.json({ items: [] });
+        batchCalls += 1;
+        if (mode === "stale") {
+          key = `Org/${batchCalls}`;
+          await client.listProjects();
+          return new Response(null, { status });
+        }
+        return Response.json({ items: { [key]: { project: key, issues: [] } } });
+      },
+    });
+    await client.loadPinnedFeedData({ scope: "inbox" });
+    mode = "stale";
+    await assert.rejects(
+      client.loadPinnedFeedData({ scope: "inbox", onEarlyError: (err) => errors.push(err) }),
+      (err) => err?.code === "project_list_superseded",
+    );
+    assert.deepEqual(errors, [], `stale HTTP ${status} must not notify sync failure`);
+    mode = "healthy";
+    const recovered = await client.loadPinnedFeedData({ scope: "inbox" });
+    assert.equal(recovered.unavailable ?? 0, 0);
+    assert.ok(batchCalls >= 3);
+  }
+});
+
+test("mo-taxav0 R5: batch-only opaque failure stays local while sustained HTTP 503 remains global", async () => {
+  let mode = "opaque";
+  const errors = [];
+  const client = createMomentoApiClient({
+    origin: "https://momento.example.test",
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/projects")) return Response.json([{ key: "Org/A" }]);
+      if (path.endsWith("/batch")) {
+        if (mode === "opaque") throw new TypeError("Failed to fetch");
+        return new Response(null, { status: 503 });
+      }
+      return Response.json({ items: [] });
+    },
+  });
+  const local = await client.loadPinnedFeedData({
+    scope: "inbox",
+    onEarlyError: (err) => errors.push(err),
+  });
+  assert.equal(local.localFailures, 1);
+  assert.equal(local.unavailable, 1);
+  assert.deepEqual(errors, []);
+  mode = "503";
+  await assert.rejects(
+    client.loadPinnedFeedData({ scope: "inbox", onEarlyError: (err) => errors.push(err), reuseInbox: false }),
+    { status: 503 },
+  );
+  assert.equal(errors.at(-1)?.status, 503);
+});

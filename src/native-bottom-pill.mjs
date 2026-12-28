@@ -8135,8 +8135,13 @@ export function NativeBottomPill({
     const revoked = (scope === "inbox" || scope === "all") && usePinnedFeed && iResult.status === "fulfilled"
       && client.isInboxFeedCurrent?.(iResult.value) === false;
     if (revoked || (superseded && qResult.status === "fulfilled")) {
-      // Another pane invalidated the feed. Honour any queued refresh without starting an outage.
-      if (seq === refreshSeqRef.current && pendingSseRefreshRef.current) void refreshData(signal);
+      // Another pane invalidated the feed. Consume the single coalesced
+      // refresh marker before starting its follow-up, otherwise each
+      // superseded response can recursively replay the same queue.
+      if (seq === refreshSeqRef.current && pendingSseRefreshRef.current) {
+        pendingSseRefreshRef.current = false;
+        void refreshData(signal);
+      }
       return;
     }
     const hadScopedCachedItems = cachedMomentoScopeKeyRef.current === opScopeKey

@@ -14144,6 +14144,59 @@ test("mo-taxav0: superseded Inbox reads stay silent without masking a simultaneo
   assert.ok(paused(), "the genuine 503 must still surface");
 });
 
+test("mo-taxav0 R5: six rapid membership changes coalesce to one queued Inbox refresh", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+  const host = makeStatefulReact();
+  t.after(() => host.cleanup());
+  let key = "Org/A";
+  let live;
+  let batchCalls = 0;
+  let questionCalls = 0;
+  const trace = [];
+  const client = createMomentoApiClient({
+    origin: "https://momento.example.test",
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async (url, init) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/projects")) return Response.json([{ key }]);
+      assert.equal(path, "/api/v1/orchestrator-status/batch");
+      const previous = JSON.parse(init.body).projects[0];
+      trace.push(previous);
+      const call = ++batchCalls;
+      if (call <= 6) {
+        key = `Org/${call}`;
+        await client.listProjects();
+        if (call === 1) live.onRefresh();
+      }
+      return Response.json({ items: { [previous]: { project: previous, issues: [] } } });
+    },
+  });
+  client.startLiveUpdates = (callbacks) => {
+    live = callbacks;
+    return () => {};
+  };
+  client.listQuestions = async () => {
+    questionCalls += 1;
+    return [];
+  };
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({ React: host.React, jsx, apiClient: client, context: { scope: "inbox" } });
+    host.flush();
+    return tree;
+  };
+  render();
+  await new Promise(setImmediate);
+  batchCalls = 0;
+  questionCalls = 0;
+  trace.length = 0;
+  live.onRefresh();
+  await new Promise(setImmediate);
+  assert.equal(batchCalls, 4, `expected one queued refresh with one replay, got ${trace.join(",")}`);
+  assert.equal(questionCalls, 2);
+  assert.equal(findOne(render(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
+});
+
 test("mo-taxav0: project-list 403 in one pane clears another pane's open Inbox list", async (t) => {
   let denied = false;
   const client = createMomentoApiClient({

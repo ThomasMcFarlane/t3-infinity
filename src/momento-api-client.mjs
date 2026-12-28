@@ -4297,6 +4297,10 @@ function validateMarkdownReviewPayloadSize(answersMap) {
           }
         } catch (err) {
           if (signal.aborted || err instanceof MomentoRefreshSupersededError) throw err;
+          // A project-list change supersedes this batch read. Check before
+          // recording or reporting the late outcome so stale failures cannot
+          // poison the newer refresh.
+          assertCurrentProjectList();
           if (isMomentoAuthError(err)) {
             onEarlyError?.(err);
             throw err;
@@ -4308,10 +4312,15 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             fallbackToPerProject = true;
             break;
           }
-          errors.push(err);
-          if (err?.name !== "AbortError") onEarlyError?.(err);
+          if (isStatusFetchFailure(err)) {
+            // A batch-only CORS/opaque failure is local to this feed. Keep the
+            // global sync state healthy while other Momento feeds succeed.
+            localFailures += projChunk.length;
+          } else {
+            errors.push(err);
+            if (err?.name !== "AbortError") onEarlyError?.(err);
+          }
           unavailable += projChunk.length;
-          assertCurrentProjectList();
           for (const proj of projChunk) batchChunks.push(lastTasks.get(proj.key) ?? []);
         }
       }
