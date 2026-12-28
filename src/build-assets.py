@@ -1278,7 +1278,8 @@ def main(argv=None):
         patch = runpy.run_path(str(Path(__file__).with_name(f"patch-{feature}.py")))
         patch[f"patch_{feature.replace('-', '_')}"](patch_bundle, add_module)
 
-    for module in ("structured-envelopes", "transcript-card-common", "event-answers", "rail-source"):
+    for module in ("structured-envelopes", "transcript-card-common", "event-answers", "rail-source",
+                   "question-block-links", "question-link-icons"):
         add_module(f"{module}.mjs", f"{module}.mjs")
     legacy = dist / "assets" / "legacy"
     legacy.mkdir(exist_ok=True)

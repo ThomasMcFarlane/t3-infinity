@@ -2006,14 +2006,15 @@ store.reset();
                 ("system-event-rows.css", "system-event-rows.css"),
             ],
         )
-        self.assertEqual(len(bundles), 2)
-        bundle_name, replacements, prefix = bundles[0]
+        self.assertEqual(len(bundles), 3)
+        self.assertEqual(bundles[0], ("ownerWindow", [ns["preserve_message_envelopes"]], ""))
+        bundle_name, replacements, prefix = bundles[1]
         self.assertEqual(bundle_name, "ReadOnlyThreadTimeline")
         self.assertIn("renderSystemEventOrUserRow", prefix)
         self.assertIn("./trial-system-event-rows.mjs", prefix)
         self.assertEqual(len(replacements), 1)
 
-        chat_bundle_name, chat_replacements, chat_prefix = bundles[1]
+        chat_bundle_name, chat_replacements, chat_prefix = bundles[2]
         self.assertEqual(chat_bundle_name, "ChatView")
         self.assertIn("renderQueuedSystemEventOrBubble", chat_prefix)
         self.assertIn("./trial-system-event-rows.mjs", chat_prefix)
