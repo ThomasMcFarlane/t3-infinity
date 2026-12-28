@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, hash, randomBytes, verify } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, mkdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { createReadStream, mkdtempSync, mkdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { get } from "node:http";
 import { connect as connectNet, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -10,6 +10,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { objectStore } from "./bundle-store-fixture.mjs";
+import { embeddedVersion } from "../src/bundle-store.mjs";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -338,48 +339,62 @@ test("incomplete manifest is rejected and the healthy snapshot remains active", 
   });
 });
 
-test("transitive module imports reject incomplete releases without dropping the watch", async (t) => {
+test("transitive module and stylesheet dependencies keep the previous release and watch active", async (t) => {
   const store = await objectStore(t);
   await withServer((dir) => store.env(dir), async ({ baseUrl, metricsUrl, workDir }) => {
     const directory = join(workDir, "publish");
-    const modulePath = join(directory, "client", "assets", "structured-envelopes.mjs");
-    mkdirSync(join(directory, "client", "assets"), { recursive: true });
-    writeFileSync(modulePath, "export const structured = true;\n");
-    await store.publish(directory, "v1", true, 'import "./structured-envelopes.mjs";\napp-v1');
+    const assets = join(directory, "client", "assets");
+    mkdirSync(assets, { recursive: true });
+    writeFileSync(join(assets, "main.js"), 'import{a}from"./rail.mjs";');
+    writeFileSync(join(assets, "rail.mjs"), 'import "./main.js";export{a}from"./structured-envelopes.mjs";');
+    writeFileSync(join(assets, "structured-envelopes.mjs"), "export const a = true;");
+    // This stylesheet is a separate entry point known only to the manifest.
+    writeFileSync(join(assets, "lazy.css"), '@import "./theme.css";');
+    writeFileSync(join(assets, "theme.css"), "a{background:url(icon.png)}");
+    writeFileSync(join(assets, "icon.png"), "icon");
+    const entry = 'import(`./main.js`);';
+    await store.publish(directory, "v1", true, entry);
     const first = await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 1\n/);
-    let errors = Number(first.match(/result="error"\} (\d+)/)?.[1] ?? 0);
+    let errors = Number(first.match(/result="error"\} (\d+)/)[1]);
 
     const watch = await fetch(baseUrl + watchPath, {
       headers: { [challengeHeader]: randomBytes(16).toString("hex") },
     });
     const reader = watch.body.getReader();
-    await reader.read();
+    assert.match(Buffer.from((await reader.read()).value).toString(), /connected/);
     let disconnects = 0;
     reader.closed.then(() => disconnects++, () => disconnects++);
 
-    await store.publish(directory, "v2", true, 'import "./structured-envelopes.mjs";\napp-v2');
+    store.intercept = ({ path, method, headers }, response) => {
+      if (method !== "GET" || path !== "current.json" || !headers["if-none-match"]) return;
+      response.writeHead(304).end();
+      return true;
+    };
+    await store.publish(directory, "v2", true, entry + "/* v2 */");
     const pointerBytes = store.objects.get("current.json");
     const pointer = JSON.parse(pointerBytes);
     const originalManifest = store.objects.get(pointer.manifest);
-    const incomplete = JSON.parse(originalManifest);
-    incomplete.assets = incomplete.assets.filter(({ name }) => name !== "assets/structured-envelopes.mjs");
-    const incompleteBytes = Buffer.from(JSON.stringify(incomplete));
-    store.objects.set(pointer.manifest, incompleteBytes);
-    store.objects.set("current.json", Buffer.from(JSON.stringify({
-      ...pointer,
-      manifestSha256: hash("sha256", incompleteBytes),
-      assetCount: incomplete.assets.length,
-    })));
+    store.intercept = null;
+    for (const missing of ["main.js", "structured-envelopes.mjs", "theme.css", "icon.png"]) {
+      const incomplete = JSON.parse(originalManifest);
+      incomplete.assets = incomplete.assets.filter(({ name }) => name !== "assets/" + missing);
+      const incompleteBytes = Buffer.from(JSON.stringify(incomplete));
+      store.objects.set(pointer.manifest, incompleteBytes);
+      store.objects.set("current.json", Buffer.from(JSON.stringify({
+        ...pointer,
+        manifestSha256: hash("sha256", incompleteBytes),
+        assetCount: incomplete.assets.length,
+      })));
 
-    await waitForMetric(metricsUrl, new RegExp(`result="error"\\} ${++errors}\\n`));
-    const version = await (await fetch(baseUrl + "/t3-infinity-version.json", {
-      headers: { [challengeHeader]: randomBytes(16).toString("hex") },
-    })).json();
-    assert.equal(version.version, "v1");
-    assert.equal(await (await fetch(baseUrl + "/assets/app.js", {
-      headers: { [challengeHeader]: randomBytes(16).toString("hex") },
-    })).text(), 'import "./structured-envelopes.mjs";\napp-v1');
-    assert.equal(disconnects, 0);
+      const metrics = await waitForMetric(metricsUrl, new RegExp(`result="error"} ${++errors}\\n|result="ok"} 2\\n`));
+      assert.match(metrics, /result="ok"} 1\n/, missing);
+      assert.match(metrics, /t3_sidebar_watch_connections 1\n/);
+      const headers = { [challengeHeader]: randomBytes(16).toString("hex") };
+      const version = await (await fetch(baseUrl + "/t3-infinity-version.json", { headers })).json();
+      assert.equal(version.version, "v1", missing);
+      assert.equal(await (await fetch(baseUrl + "/assets/app.js", { headers })).text(), entry);
+      assert.equal(disconnects, 0);
+    }
 
     store.objects.set(pointer.manifest, originalManifest);
     store.objects.set("current.json", pointerBytes);
@@ -388,6 +403,75 @@ test("transitive module imports reject incomplete releases without dropping the 
     await reader.cancel();
   });
 });
+
+// Set T3_DESKTOP_BUILDS to the parent of the two build-assets.py output directories.
+const desktopBuilds = process.env.T3_DESKTOP_BUILDS;
+for (const [candidate, previous] of [["0.1.17", "0.1.19"], ["0.1.19", "0.1.17"]]) {
+  test(`Desktop ${candidate} requires the main chunk and structured envelopes before activation`, {
+    skip: !desktopBuilds && "requires T3_DESKTOP_BUILDS",
+  }, async (t) => {
+    const store = await objectStore(t);
+    const structured = "assets/structured-envelopes.mjs";
+    function build(version) {
+      const dir = join(desktopBuilds, version);
+      const assets = JSON.parse(readFileSync(join(dir, "assets.json"))).map(([name, size, digest]) => ({ name, size, digest }));
+      const html = readFileSync(join(dir, "client/index.html"), "utf8");
+      const buildVersion = embeddedVersion(html);
+      assert.ok(buildVersion);
+      const main = assets.find(({ name }) => /^assets\/main-.*\.js$/.test(name)).name;
+      assert.ok(assets.some(({ name }) => name === structured));
+      return { dir, assets, buildVersion, main };
+    }
+    const active = build(previous);
+    const next = build(candidate);
+    assert.notEqual(active.buildVersion, next.buildVersion);
+    const files = new Map();
+    store.intercept = ({ path }, res) => {
+      if (!files.has(path)) return;
+      createReadStream(files.get(path)).pipe(res);
+      return true;
+    };
+    function publish(version, bundle, omitted) {
+      const assets = bundle.assets.filter(({ name }) => name !== omitted);
+      const prefix = `releases/${version}/`;
+      for (const { name } of assets) files.set(prefix + "client/" + name, join(bundle.dir, "client", name));
+      const manifest = prefix + "manifest.json";
+      const bytes = Buffer.from(JSON.stringify({ buildVersion: bundle.buildVersion, assets }));
+      store.objects.set(manifest, bytes);
+      store.objects.set("current.json", Buffer.from(JSON.stringify({
+        version, manifest, manifestSha256: hash("sha256", bytes), assetCount: assets.length,
+      })));
+    }
+    publish("healthy", active);
+    await withServer((dir) => store.env(dir), async ({ metricsUrl, baseUrl }) => {
+      await waitForMetric(metricsUrl, /result="ok"} 1\n/);
+      const get = (path) => fetch(baseUrl + path, { headers: { [challengeHeader]: randomBytes(16).toString("hex") } });
+      const reader = (await get(watchPath)).body.getReader();
+      try {
+        assert.match(Buffer.from((await reader.read()).value).toString(), /connected/);
+        let disconnected = false;
+        const onClose = () => { disconnected = true; };
+        reader.closed.then(onClose, onClose);
+        let errors = 0;
+        for (const omit of [structured, next.main]) {
+          publish("incomplete-" + errors, next, omit);
+          const metrics = await waitForMetric(metricsUrl, new RegExp(`result="error"} ${++errors}\\n|result="ok"} 2\\n`));
+          assert.match(metrics, /result="ok"} 1\n/, omit);
+          assert.match(metrics, /t3_sidebar_watch_connections 1\n/);
+          assert.equal((await (await get("/t3-infinity-version.json")).json()).version, active.buildVersion);
+          for (const name of ["index.html", active.main, structured]) {
+            const res = await get("/" + name);
+            assert.equal(res.status, 200);
+            assert.equal(hash("sha256", Buffer.from(await res.arrayBuffer())), active.assets.find((a) => a.name === name).digest);
+          }
+          assert.equal(disconnected, false);
+        }
+      } finally {
+        await reader.cancel();
+      }
+    });
+  });
+}
 
 test("cache misses reject changed bytes and redirects, and verified entries obey the byte budget", async (t) => {
   const store = await objectStore(t);

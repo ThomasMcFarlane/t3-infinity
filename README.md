@@ -276,9 +276,13 @@ Set the same `BUNDLE_STORE_URL` on the relay and optionally specify
 Redirects are disabled.
 
 The relay checks the exact manifest bytes against `manifestSha256`, checks
-`assetCount` and requires `index.html`, its local asset references, and every
-reachable relative JavaScript, module, and stylesheet import. It streams each
-file through SHA-256 verification before it switches releases.
+`assetCount` and requires `index.html` and its local asset references. Every
+JS, MJS and CSS file in the manifest can be an entry point. The relay checks
+relative and root-relative module imports, re-exports, literal dynamic imports,
+CSS `@import` rules and local `url()` references. It ignores computed module
+names and external URLs. References cannot escape the bundle root.
+The relay streams each file through SHA-256 verification and reads one script
+or stylesheet at a time as text before it switches releases.
 The relay retains the manifest and discards the old release's cached files.
 It fetches each uncached file again and verifies its size and digest before
 signing the response. Keep active release objects available. If a read fails
@@ -312,6 +316,12 @@ the server startup log before trusting the server.
 node --test tests/*.test.mjs
 python3 -m unittest discover -s tests -v
 ```
+
+To run the relay tests with the real Desktop builds, use `src/build-assets.py`
+to prepare the `0.1.17` and `0.1.19` output directories under a common parent.
+Set `T3_DESKTOP_BUILDS` to that parent when you run `npm test`. The tests omit
+the main module and `structured-envelopes.mjs` in turn and check that the relay
+continues to serve the previous version on the same Desktop watch connection.
 
 ### Mandatory pre-rollout real-browser smoke test
 
