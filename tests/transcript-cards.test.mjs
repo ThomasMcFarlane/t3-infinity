@@ -4155,3 +4155,72 @@ test("mo-io70lm R6: terminal cards (Approved/Declined/Answered) never dispatch o
   assert.equal(updatedCardC.getAttribute("data-t3-card-status"), "Approved");
   assert.equal(updatedCardC.getAttribute("data-t3-card-openable"), "false");
 });
+
+test("R14: unchanged collapsed row without data-tool-name does not replace card on repeated scans", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const row = doc.createElement("div");
+  const toggle = doc.createElement("button");
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.textContent = "Tool call";
+  toggle.__reactFiber$r14 = {
+    memoizedProps: {
+      toolCall: {
+        name: "ask_user_question",
+        result: { question_id: "moq-plans02", title: "Pick rollout plan", status: "open" },
+      },
+    },
+    return: null,
+  };
+  row.appendChild(toggle);
+  root.appendChild(row);
+
+  const firstCount = enhanceTranscriptContainer(root, { doc });
+  assert.equal(firstCount, 1);
+  const firstCard = row.querySelector("[data-t3-transcript-card]");
+  assert.ok(firstCard);
+  assert.equal(firstCard.getAttribute("data-t3-card-id"), "moq-plans02");
+
+  // Subsequent scans on the unchanged row must NOT retire/recreate the card.
+  for (let i = 0; i < 5; i += 1) {
+    const count = enhanceTranscriptContainer(root, { doc });
+    assert.equal(count, 0, `scan ${i + 1} must not replace unchanged Fiber-only collapsed card`);
+    assert.strictEqual(row.querySelector("[data-t3-transcript-card]"), firstCard);
+  }
+});
+
+test("R14: singleton array inside args/input preserves allowIdAndStatus=false and never extracts input IDs", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const row = doc.createElement("div");
+  const pre = doc.createElement("pre");
+  pre.setAttribute("data-tool-result", "true");
+  pre.textContent = "Approval request";
+  pre.__reactFiber$r14 = {
+    memoizedProps: {
+      toolCall: {
+        name: "request_approval",
+        args: {
+          questions: [{ approval_id: "moa-review01", status: "open" }],
+        },
+        result: { status: "open" },
+      },
+    },
+    return: null,
+  };
+  row.appendChild(pre);
+  root.appendChild(row);
+
+  const opened = [];
+  enhanceTranscriptContainer(root, { doc, onOpenItem: (p) => opened.push(p) });
+  const card = row.querySelector("[data-t3-transcript-card]");
+  if (card) {
+    assert.notEqual(
+      card.getAttribute("data-t3-card-id"),
+      "moa-review01",
+      "singleton array inside args must not leak input approval_id",
+    );
+    card.click();
+    assert.equal(opened.length, 0, "ID-less card must not dispatch an unrelated approval open");
+  }
+});

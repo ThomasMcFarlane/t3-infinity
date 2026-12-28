@@ -1875,7 +1875,7 @@ function inspectFiberValue(val, depth, seen, out, opts = null) {
     // Only descend into single-element arrays; multi-item arrays in parent fibers
     // belong to grouped tool lists and must never leak a sibling tool's ID.
     if (val.length === 1) {
-      inspectFiberValue(val[0], depth + 1, seen, out);
+      inspectFiberValue(val[0], depth + 1, seen, out, opts);
     }
     return;
   }
@@ -2446,10 +2446,10 @@ function computeCardSourceKey(cleanText, ariaLabel, toolName, explicitId, eventT
 }
 
 function getCardSourceKeyFromNode(node, root) {
-  const toolName = node.getAttribute?.("data-tool-name")
-    ?? node.getAttribute?.("data-tool-title")
-    ?? "";
   const fiberMeta = extractReactFiberMetadata(node, root);
+  const toolName = extractToolNameFromNodeAndAncestors(node, root)
+    || fiberMeta.toolName
+    || "";
   const explicitId = extractExplicitIdFromNodeAndAncestors(node, root)
     ?? fiberMeta.id
     ?? null;

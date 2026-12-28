@@ -7596,6 +7596,16 @@ export function NativeBottomPill({
     const matchedQuestion = targetId
       ? regularQuestions.find((q) => q?.id === targetId)
       : null;
+    const collapseImmediatelyWithoutFlash = () => {
+      skipNextTransitionRef.current = true;
+      pendingFromHeightRef.current = null;
+      lastOpenTabRef.current = null;
+      cancelHeightTransition();
+      setExpandedInputId(null);
+      setExpandedApprovalKey(null);
+      lockedOpenTabRef.current = null;
+      setExpanded(false);
+    };
     const treatAsApproval = payload.kind === "approval"
       || Boolean(matchedHost)
       || Boolean(matchedMomento);
@@ -7623,19 +7633,13 @@ export function NativeBottomPill({
             entryKey: resolvedKey,
             chatKey: payload.chatKey ?? chatKey ?? null,
           };
-          // Clear any unrelated open detail while waiting so it cannot remain visible
-          // if this target approval resolves as missing or expired.
-          setExpandedInputId(null);
-          setExpandedApprovalKey(null);
-          lockedOpenTabRef.current = null;
-          setExpanded(false);
+          // Clear any unrelated open detail immediately (without collapse hold) so the
+          // previous approval list never flashes while waiting for target verification.
+          collapseImmediatelyWithoutFlash();
           return true;
         }
         pendingOpenTargetRef.current = null;
-        setExpandedInputId(null);
-        setExpandedApprovalKey(null);
-        lockedOpenTabRef.current = null;
-        setExpanded(false);
+        collapseImmediatelyWithoutFlash();
         return false;
       }
       pendingOpenTargetRef.current = null;
@@ -7659,17 +7663,11 @@ export function NativeBottomPill({
             entryKey: null,
             chatKey: payload.chatKey ?? chatKey ?? null,
           };
-          setExpandedInputId(null);
-          setExpandedApprovalKey(null);
-          lockedOpenTabRef.current = null;
-          setExpanded(false);
+          collapseImmediatelyWithoutFlash();
           return true;
         }
         pendingOpenTargetRef.current = null;
-        setExpandedInputId(null);
-        setExpandedApprovalKey(null);
-        lockedOpenTabRef.current = null;
-        setExpanded(false);
+        collapseImmediatelyWithoutFlash();
         return false;
       }
       pendingOpenTargetRef.current = null;
@@ -7681,7 +7679,7 @@ export function NativeBottomPill({
       setExpanded(true);
     }
     return true;
-  }, [chatKey, captureLiveShellHeight, enrichedHostApprovals, momentoApprovals, regularQuestions, questionsLoaded]);
+  }, [chatKey, captureLiveShellHeight, cancelHeightTransition, enrichedHostApprovals, momentoApprovals, regularQuestions, questionsLoaded]);
 
   // Reconcile a deferred direct-open target once pill data finishes loading.
   useEffect(() => {
