@@ -455,6 +455,23 @@ test("mo-b872l4 R3: root-only and missing intermediate lineage distinguish the c
   }
 });
 
+test("mo-b872l4 R4 foreign-shell: each lineage step stays in its declared environment", () => {
+  const foreign = { id: "work", environmentId: "east", lineage: { rootThreadId: "task-2" } };
+  const source = { environmentId: "east", thread_environment_id: "west", thread_id: "work" };
+  for (const record of [source, { source: { environmentId: "east", threadId: "work" }, fields: source }]) {
+    const catalogue = { threadLookup: buildThreadLookup([foreign]) };
+    const { links } = normaliseQuestionBlockMetadata(record, catalogue);
+    assert.deepEqual(links.map(link => link.href), ["t3-thread://v2/west/work"]);
+  }
+
+  const catalogue = { threadLookup: buildThreadLookup([
+    { id: "work", environmentId: "west", lineage: { parentThreadId: "middle" } },
+    { id: "middle", environmentId: "east", lineage: { rootThreadId: "foreign-root" } },
+  ]) };
+  const { links } = normaliseQuestionBlockMetadata(source, catalogue);
+  assert.deepEqual(links.map(link => link.href), ["t3-thread://v2/west/middle", "t3-thread://v2/west/work"]);
+});
+
 test("mo-b872l4 R1: partial answer fields provide the shared question ID", () => {
   const metadata = normaliseQuestionBlockMetadata({
     id: "moq-partial",

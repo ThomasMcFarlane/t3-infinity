@@ -64,8 +64,10 @@ function threadTarget({ href, threadKey, threadId, environmentId }, lookup) {
 
 function threadShellFor(target, lookup) {
   if (!target?.ok || !lookup) return null;
-  return lookup.byKey?.get(target.chatKey)
-    ?? (lookup.byId?.get(target.threadId) ?? null);
+  const shell = lookup.byKey?.get(target.chatKey) ?? lookup.byId?.get(target.threadId);
+  // A unique bare ID can still belong to another environment.
+  if (shell?.environmentId && shell.environmentId !== target.environmentId) return null;
+  return shell ?? null;
 }
 
 function parentTargetsFromShell(shell, childEnvironmentId) {
