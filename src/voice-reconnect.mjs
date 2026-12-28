@@ -93,6 +93,7 @@ function disposeSession(sessions, listeners, session) {
   clearPendingDispose(session);
   if (!sessions.has(session)) return;
   sessions.delete(session);
+  if (!sessions.size) trackedSessionMaps.delete(sessions);
   session.dispose();
   notifyListeners(listeners);
 }
@@ -118,7 +119,6 @@ export function selectVoiceSession(sessions, key, ready) {
 }
 
 export function acquireVoiceSession(sessions, listeners, key, createSession) {
-  trackedSessionMaps.add(sessions);
   let session = null;
   for (const existing of sessions.keys()) {
     if (matchVoiceSession(existing, key)) {
@@ -136,6 +136,7 @@ export function acquireVoiceSession(sessions, listeners, key, createSession) {
   }
 
   sessions.set(session, (sessions.get(session) ?? 0) + 1);
+  trackedSessionMaps.add(sessions);
   notifyListeners(listeners);
 
   let released = false;

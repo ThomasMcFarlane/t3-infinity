@@ -961,10 +961,10 @@ export function subscribeTranscriptCardsLiveState(listener) {
   };
 }
 
-export function notifyTranscriptCardsLiveStateChanged() {
+export function notifyTranscriptCardsLiveStateChanged(chatKey = null) {
   for (const listener of liveStatusListeners) {
     try {
-      listener();
+      listener(chatKey);
     } catch {
       // Isolate listener errors.
     }
@@ -1493,7 +1493,14 @@ export function startTranscriptJumpObserver({
   }
 
   if (typeof MutationObserverImpl === "function") {
-    observer = new MutationObserverImpl(() => {
+    observer = new MutationObserverImpl((records) => {
+      // A pending jump only needs another lookup when a card appears or
+      // receives an identity. Streaming text cannot satisfy it.
+      const selector = "[data-t3-transcript-card]";
+      if (records?.length && !records.some(record =>
+        record.type === "attributes" || Array.from(record.addedNodes).some(
+          node => node.matches?.(selector) || node.querySelector?.(selector),
+        ))) return;
       tryMatch();
     });
     observer.observe(root, {
@@ -2553,7 +2560,9 @@ function hasOnlyNonCardSiblingPayloads(node, root) {
  * Scan a transcript container and attach compact interactive cards for detected
  * Momento questions and approval requests. Idempotent and safe to run repeatedly.
  */
-export function enhanceTranscriptContainer(root, { doc = globalThis.document, liveState = null, onOpenItem = null, chatKey = null } = {}) {
+export function enhanceTranscriptContainer(root, {
+  doc = globalThis.document, liveState = null, onOpenItem = null, chatKey = null, dirtyRows = null,
+} = {}) {
   if (!root || !doc || typeof root.querySelectorAll !== "function") return 0;
   let enhancedCount = 0;
 
@@ -2622,6 +2631,8 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
       sourceNodeCardEls.delete(node);
     }
     host.remove();
+    // A retired source may release a raw payload in a different scope.
+    dirtyRows = null;
   }
 
   // Refresh status badges (and backfill exact IDs from liveState when uniquely matched by kind)
@@ -2653,7 +2664,11 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
     }
   }
 
-  const candidates = root.querySelectorAll(CANDIDATE_SELECTOR);
+  // Keep the pane-wide card index for terminal events that close an earlier
+  // request. Only walk candidate Fibers in rows touched by this frame.
+  const candidates = dirtyRows
+    ? collectRowCandidates(root, dirtyRows)
+    : root.querySelectorAll(CANDIDATE_SELECTOR);
   for (const node of candidates) {
     if (!node || node.getAttribute?.("data-t3-card-enhanced") === "true") continue;
     if (node.closest?.(".t3-system-event-row") || node.querySelector?.(".t3-system-event-row")) continue;
@@ -2892,6 +2907,48 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
   return enhancedCount;
 }
 
+function collectRowCandidates(root, rows) {
+  const nodes = new Set();
+  for (const row of rows) {
+    if (!root.contains(row)) continue;
+    if (row.matches?.(CANDIDATE_SELECTOR)) nodes.add(row);
+    for (const node of row.querySelectorAll(CANDIDATE_SELECTOR)) nodes.add(node);
+  }
+  // Rows can be prepended or delivered out of order. Process terminal
+  // statuses after the requests they resolve, as in a full pane scan.
+  return [...nodes].sort((a, b) => {
+    const position = a.compareDocumentPosition?.(b);
+    return position & 2 ? 1 : position & 4 ? -1 : 0;
+  });
+}
+
+const SOURCE_SELECTOR = CANDIDATE_SELECTOR + ", [data-t3-card-enhanced]";
+
+function affectsTranscriptCards(record, target, row) {
+  if (target.closest?.("[data-t3-card-host]") || target.closest?.("[data-t3-native-bottom-pill]")
+    || target.closest?.("[data-sidebar-row]")) return false;
+  if (record.type === "childList" && record.addedNodes.length === 1 && !record.removedNodes.length
+    && record.addedNodes[0].matches?.("[data-t3-card-host]")) return false;
+  if (target.matches?.(SOURCE_SELECTOR) || target.closest?.(SOURCE_SELECTOR)) return true;
+  // React can replace a sibling label while reusing a tool button whose
+  // parent Fiber now holds a different tool call. Check the enclosing row
+  // for a source, keeping ordinary streaming rows out of the frame queue.
+  if (row?.querySelector?.(SOURCE_SELECTOR)) return true;
+  if (record.type === "attributes") {
+    // Identity can live on a wrapper. A removed tool attribute can also
+    // leave the source matching only our enhancement marker.
+    return Boolean(target.querySelector?.(SOURCE_SELECTOR));
+  }
+  if (record.type === "characterData") return false;
+  for (const list of [record.addedNodes, record.removedNodes]) {
+    for (const node of list) {
+      if (!node.matches || node.matches("[data-t3-card-host]")) continue;
+      if (node.matches(SOURCE_SELECTOR) || node.querySelector(SOURCE_SELECTOR)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Observe a transcript container for newly hydrated tool/message rows and enhance them.
  */
@@ -2911,7 +2968,9 @@ export function startTranscriptCardObserver({
 
   runScan();
 
-  const unsubLive = subscribeTranscriptCardsLiveState(runScan);
+  const unsubLive = subscribeTranscriptCardsLiveState((changedChatKey) => {
+    if (!changedChatKey || !chatKey || changedChatKey === chatKey) runScan();
+  });
 
   const interactionEvents = ["pointerdown", "focusin", "click"];
   const onInteraction = (event) => {
@@ -2946,14 +3005,46 @@ export function startTranscriptCardObserver({
     };
   }
 
+  const win = doc.defaultView ?? globalThis;
+  const dirtyRows = new Set();
+  let fullScan = false;
+  let disposed = false;
   let scheduled = false;
-  const observer = new MutationObserverImpl(() => {
-    if (scheduled) return;
+  let frame = null;
+  const flush = () => {
+    frame = null;
+    scheduled = false;
+    if (disposed) return;
+    const rows = fullScan ? null : new Set(dirtyRows);
+    dirtyRows.clear();
+    fullScan = false;
+    enhanceTranscriptContainer(root, { doc, liveState: getLiveState(), onOpenItem, chatKey, dirtyRows: rows });
+  };
+  const observer = new MutationObserverImpl((records) => {
+    if (disposed || fullScan) return;
+    for (const record of records) {
+      const target = record.type === "characterData" ? record.target.parentNode : record.target;
+      if (!target) continue;
+      const row = target.closest?.("[data-timeline-row-id]");
+      if (dirtyRows.has(row) || !affectsTranscriptCards(record, target, row)) continue;
+      // Ungrouped headers and raw payloads can be siblings. Keep the
+      // existing full reconciliation when there is no safe row boundary.
+      if (!row && record.type === "childList" && !record.removedNodes.length
+        && Array.from(record.addedNodes).every(node => node.matches?.("[data-timeline-row-id]"))) {
+        for (const added of record.addedNodes) dirtyRows.add(added);
+        continue;
+      }
+      if (!row || !root.contains(row)) {
+        dirtyRows.clear();
+        fullScan = true;
+        break;
+      }
+      dirtyRows.add(row);
+    }
+    if (scheduled || (!fullScan && !dirtyRows.size)) return;
     scheduled = true;
-    queueMicrotask(() => {
-      scheduled = false;
-      runScan();
-    });
+    if (typeof win.requestAnimationFrame === "function") frame = win.requestAnimationFrame(flush);
+    else queueMicrotask(flush);
   });
   observer.observe(root, {
     childList: true,
@@ -2986,6 +3077,9 @@ export function startTranscriptCardObserver({
   });
 
   return () => {
+    disposed = true;
+    if (frame !== null) win.cancelAnimationFrame?.(frame);
+    dirtyRows.clear();
     unsubLive();
     removeRootListeners();
     observer.disconnect();

@@ -10074,8 +10074,10 @@ export function NativeBottomPill({
     hasLoadError: Boolean(loadError),
   };
   useEffect(() => {
-    notifyTranscriptCardsLiveStateChanged();
-  }, [regularQuestions, momentoApprovals, enrichedHostApprovals, expiredApprovalIds, questionsLoaded, loadError]);
+    // Each pane owns its live-state ref. Updating one pill should not
+    // re-read tool Fibers in every other open pane.
+    notifyTranscriptCardsLiveStateChanged(chatKey);
+  }, [chatKey, regularQuestions, momentoApprovals, enrichedHostApprovals, expiredApprovalIds, questionsLoaded, loadError]);
 
   useEffect(() => {
     const doc = globalThis.document;
