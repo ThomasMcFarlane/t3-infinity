@@ -44,6 +44,8 @@ Test a single item and multiple items on each tab, incoming questions while typi
 
 Open the pairing screen and point the camera at each pairing code. The list stays open as you scan. Expo can report multiple results from one frame on iOS. The pinned Android analyser reports the first result, so move the camera between codes. Check the displayed destinations before you confirm. Remove a destination with × and tap the scanner to resume.
 
-Choose **Pair** for one or several environments. Each result appears separately. **Retry** sends only the failed entries. To replace an expired code, remove its row and scan the new code. Pending links use in-memory Expo AES-GCM encryption. The scanner discards them after success, removal or screen disposal.
+Choose **Pair** for one or several environments. Each destination has one row. The scanner ignores repeat scans. To replace a queued or failed code, resume scanning and scan the new code for the same destination. The row keeps its position and returns to the queue. **Pair** and **Retry** use only the latest code. **Retry** sends only failed entries.
+
+Pending links use in-memory Expo AES-GCM encryption. The scanner discards the link and its comparison token on replacement, success, removal or screen disposal. Paired destinations stay complete for the rest of the session.
 
 Both platforms use the same Expo screen. The release workflow produces Android APKs. iOS builds require separate signing.

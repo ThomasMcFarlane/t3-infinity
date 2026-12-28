@@ -51,7 +51,7 @@
  }));
  vi.mock("expo-haptics", () => ({
    notificationAsync: harness.haptics,
-@@ -168,3 +192,50 @@ it("splits a pasted pairing link and preserves the code during address edits", (
+@@ -168,3 +192,93 @@ it("splits a pasted pairing link and preserves the code during address edits", (
      act(() => root.unmount());
    }
  });
@@ -77,27 +77,70 @@
 +    expect(container.querySelector("[data-camera]")).toBeTruthy();
 +    act(() => {
 +      scan("EU2");
-+      scan("eu2", "fresh-code");
 +      scan("eu3");
 +      scan("eu4");
 +      harness.scan({ data: "not a code" });
 +    });
-+    expect(button("Pair 4 environments")).toBeTruthy();
++    expect(button("Pair 3 environments")).toBeTruthy();
 +    expect(harness.connectPress).not.toHaveBeenCalled();
 +    act(() => button("Remove eu4").click());
 +    expect(container.innerHTML).not.toContain("private-code");
-+    await act(async () => button("Pair 3 environments").click());
-+    expect(harness.connectPress).toHaveBeenCalledTimes(3);
++    await act(async () => button("Pair 2 environments").click());
++    expect(harness.connectPress).toHaveBeenCalledTimes(2);
 +    expect(harness.connectPress).toHaveBeenCalledWith(expect.any(String), routeFor, "scanner");
 +    expect(container.textContent).toContain("Paired");
 +    expect(container.textContent).toContain("Failed: Check the connection");
 +    expect(container.innerHTML).not.toContain("private-code");
-+    expect(container.innerHTML).not.toContain("fresh-code");
 +    await act(async () => button("Retry eu2").click());
-+    expect(harness.connectPress).toHaveBeenCalledTimes(4);
++    expect(harness.connectPress).toHaveBeenCalledTimes(3);
++    expect(harness.connectPress.mock.calls[2]).toEqual(harness.connectPress.mock.calls[0]);
 +    expect(button("Done")).toBeTruthy();
 +    act(() => button("Done").click());
 +    expect(harness.leaveSettingsPage).toHaveBeenCalled();
++  } finally {
++    act(() => root.unmount());
++  }
++});
++
++it.each(["queued", "failed"])("replaces a %s code before Pair and Retry", async (state) => {
++  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
++  vi.stubGlobal("__DEV__", false);
++  const container = document.createElement("div");
++  const root = createRoot(container);
++  const button = (label: string) =>
++    container.querySelector<HTMLButtonElement>('button[aria-label="' + label + '"]')!;
++  const scan = (data: string) => act(() => harness.scan({ data }));
++  const expired = "https://eu2/pair#token=expired";
++  const fresh = "https://eu2/pair#token=fresh";
++  const routeFor = "machine" as import("@t3tools/contracts/baseSchemas").EnvironmentId;
++  harness.connectPress.mockReset();
++  try {
++    act(() => root.render(<ConnectionsNewRouteScreen route={{ params: { routeFor } }} />));
++    scan(expired);
++    if (state === "failed") {
++      harness.connectPress.mockResolvedValueOnce({ ok: false, error: "expired" });
++      await act(async () => button("Pair eu2").click());
++      expect(harness.connectPress.mock.calls).toEqual([[expired, routeFor, "scanner"]]);
++      harness.connectPress.mockClear();
++      await act(async () => button("Scan QR code").click());
++      scan(expired);
++      expect(button("Retry eu2")).toBeTruthy();
++    }
++    scan("https://EU2:443/pair#token=fresh");
++    scan(fresh);
++    expect(container.querySelectorAll('[aria-label="Remove eu2"]')).toHaveLength(1);
++    expect(container.textContent).not.toContain("Failed");
++    expect(container.innerHTML).not.toMatch(/expired|fresh/);
++    expect(harness.connectPress).not.toHaveBeenCalled();
++    harness.connectPress
++      .mockResolvedValueOnce({ ok: false, error: "offline" })
++      .mockResolvedValueOnce({ ok: true, error: null });
++    await act(async () => button("Pair eu2").click());
++    const expected = [fresh, routeFor, "scanner"];
++    expect(harness.connectPress.mock.calls).toEqual([expected]);
++    await act(async () => button("Retry eu2").click());
++    expect(harness.connectPress.mock.calls).toEqual([expected, expected]);
++    expect(button("Done")).toBeTruthy();
 +  } finally {
 +    act(() => root.unmount());
 +  }

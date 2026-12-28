@@ -6,42 +6,55 @@ const qr = (host, token = "private-code") => ({ data: `https://${host}/pair#toke
 const batch = () => createPairingBatch(async (url) => async () => url);
 const success = { ok: true, error: null };
 
-test("collects every result in a frame and deduplicates only identical target and token", () => {
+test("keeps the first position per origin and distinguishes ports and schemes", () => {
   const queue = batch();
   assert.equal(queue.scan([qr("eu2"), qr("eu3"), qr("EU2:443")]), true);
   assert.equal(queue.scan([qr("eu2", "rotated")]), true);
   queue.scan([qr("eu4"), qr("eu4:8443"), { data: "http://eu4/pair#token=x" }]);
   assert.deepEqual(queue.snapshot().map((item) => item.label), [
-    "eu2", "eu3", "eu2", "eu4", "eu4:8443", "http://eu4",
+    "eu2", "eu3", "eu4", "eu4:8443", "http://eu4",
   ]);
   assert.doesNotMatch(JSON.stringify(queue.snapshot()), /private-code|token|rotated/);
 });
 
-test("pairs a fresh token for the same target instead of retaining an expired token", async () => {
-  const sealed = [];
-  const queue = createPairingBatch(async (url) => {
-    sealed.push(url);
-    return async () => url;
+for (const state of ["queued", "failed"]) {
+  test(`a fresh scan replaces a ${state} code for both Pair and Retry`, async () => {
+    const expired = qr("eu2", "expired");
+    const fresh = qr("eu2", "fresh");
+    const sealed = [];
+    const queue = createPairingBatch(async (url) => {
+      sealed.push(url);
+      return async () => url;
+    });
+    const calls = [];
+    const pair = (result) => queue.pair(async (url) => {
+      calls.push(url);
+      return result;
+    }, () => {});
+
+    assert.equal(queue.scan([expired]), true);
+    if (state === "failed") {
+      await pair({ ok: false, error: "expired" });
+      assert.deepEqual(calls.splice(0), [expired.data]);
+      assert.equal(queue.snapshot()[0].failure, "code");
+    }
+    assert.equal(queue.scan([qr("EU2:443", "%65xpired")]), false);
+    assert.equal(queue.snapshot()[0].status, state);
+    assert.equal(queue.scan([qr("EU2:443", "fresh")]), true);
+    assert.equal(queue.scan([fresh]), false);
+    assert.deepEqual(sealed, [expired.data, fresh.data]);
+    assert.deepEqual(queue.snapshot(), [{ origin: "https://eu2", label: "eu2", status: "queued" }]);
+
+    await pair({ ok: false, error: "offline" });
+    assert.deepEqual(calls, [fresh.data]);
+    await pair(success);
+    assert.deepEqual(calls, [fresh.data, fresh.data]);
+    assert.equal(queue.scan([fresh]), false);
+    await pair(success);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(queue.snapshot(), [{ origin: "https://eu2", label: "eu2", status: "paired" }]);
   });
-  assert.equal(queue.scan([qr("eu2", "expired")]), true);
-  assert.equal(queue.scan([qr("eu2", "expired")]), false);
-  assert.equal(queue.scan([qr("eu2", "fresh")]), true);
-  assert.equal(queue.snapshot().length, 2);
-  const calls = [];
-  await queue.pair(async (url) => {
-    calls.push(url);
-    return success;
-  }, () => {});
-  assert.deepEqual(sealed, [
-    "https://eu2/pair#token=expired",
-    "https://eu2/pair#token=fresh",
-  ]);
-  assert.deepEqual(calls, [
-    "https://eu2/pair#token=expired",
-    "https://eu2/pair#token=fresh",
-  ]);
-  assert.doesNotMatch(JSON.stringify(queue.snapshot()), /expired|fresh|token/);
-});
+}
 
 test("unwraps T3 app and hosted links and only sends the credential to the displayed backend", async () => {
   const queue = batch();

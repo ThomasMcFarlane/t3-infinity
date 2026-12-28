@@ -20,8 +20,8 @@ type ParsedTarget = {
 type Entry = {
   readonly origin: string;
   readonly label: string;
-  // The token stays in this private in-memory record for canonical comparison only.
-  readonly token: string;
+  // Keep the comparison token private and release it when pairing succeeds.
+  token: string | null;
   credential: Promise<Open | null> | null;
   item: PairingItem;
 };
@@ -92,22 +92,23 @@ export function createPairingBatch(seal: Seal) {
 
   return {
     snapshot,
-    // Reserve each target/token pair before encryption yields. Expo can emit several callbacks per frame.
+    // Reserve one row per origin before encryption yields. Expo can emit several callbacks per frame.
     scan(results: readonly { readonly data: string }[]) {
       if (running) return false;
       let changed = false;
       for (const { data } of results) {
         const target = parse(data);
-        if (!target || entries.some((entry) =>
-          entry.origin === target.origin && entry.token === target.token
-        )) continue;
-        entries.push({
+        if (!target) continue;
+        const index = entries.findIndex((entry) => entry.origin === target.origin);
+        const existing = entries[index];
+        if (existing?.item.status === "paired" || existing?.token === target.token) continue;
+        entries[index < 0 ? entries.length : index] = {
           origin: target.origin,
           label: target.label,
           token: target.token,
           credential: seal(target.url).catch(() => null),
           item: { origin: target.origin, label: target.label, status: "queued" },
-        });
+        };
         changed = true;
       }
       return changed;
@@ -151,6 +152,7 @@ export function createPairingBatch(seal: Seal) {
             }
             if (!entries.includes(entry) || entry.item !== current) return;
             if (!failure || failure === "storage") entry.credential = null;
+            if (!failure) entry.token = null;
             entry.item = failure
               ? { ...current, status: "failed", failure }
               : { ...current, status: "paired" };
