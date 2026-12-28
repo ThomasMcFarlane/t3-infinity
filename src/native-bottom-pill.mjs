@@ -76,6 +76,7 @@ import {
   getHostOpenThreadHandler,
   getHostRightPanelBridge,
   parseChatKey,
+  parseT3ThreadHref,
 } from "./t3-composer-bridge.mjs";
 import {
   getHostApprovalsStore,
@@ -374,6 +375,9 @@ export function safeQuestionLinkHref(rawHref) {
       if (parsed.username || parsed.password) return null;
       return parsed.href;
     }
+    if (proto === "t3-thread:") {
+      return parseT3ThreadHref(trimmed).ok ? trimmed : null;
+    }
     if (proto === "mailto:") {
       return parsed.href;
     }
@@ -381,6 +385,30 @@ export function safeQuestionLinkHref(rawHref) {
     return null;
   }
   return null;
+}
+
+const BARE_QUESTION_URL_RE = /^(?:https?|t3-thread):\/\/[^\s<>"`]+/i;
+
+function trimBareQuestionUrl(url) {
+  // Count once, even for a long run of closing punctuation. Keep balanced
+  // path parentheses and brackets (including IPv6 host literals).
+  let parens = 0;
+  let brackets = 0;
+  for (const ch of url) {
+    if (ch === "(") parens++;
+    if (ch === ")") parens--;
+    if (ch === "[") brackets++;
+    if (ch === "]") brackets--;
+  }
+  let end = url.length;
+  while (end > 0) {
+    const ch = url[end - 1];
+    if (ch === ")" && parens < 0) parens++;
+    else if (ch === "]" && brackets < 0) brackets++;
+    else if (!".,;:!?".includes(ch)) break;
+    end--;
+  }
+  return url.slice(0, end);
 }
 
 function makeMarkdownReviewCommentId() {
@@ -1105,6 +1133,7 @@ function renderMarkdownReviewSection(jsx, {
   momentoOrigin,
   resolveImageSrc,
   onZoomImage,
+  onOpenThread,
   mode,
   setMode,
   pendingSelection,
@@ -1331,6 +1360,7 @@ function renderMarkdownReviewSection(jsx, {
               momentoOrigin,
               resolveImageSrc,
               onZoomImage,
+              onOpenThread,
             }, `${keyPrefix}-doc-md`),
           }, "doc"),
           ...(allowComments && !disabled && !pendingSelection
@@ -1859,13 +1889,11 @@ function renderMarkdownImageNode(jsx, {
   }, key);
 }
 
-function renderInlineMarkdown(jsx, source, {
-  stopLinkPropagation = false,
-  keyPrefix = "in",
-  momentoOrigin = null,
-  resolveImageSrc = null,
-  onZoomImage = null,
-} = {}) {
+function renderInlineMarkdown(jsx, source, options = {}) {
+  const {
+    stopLinkPropagation, keyPrefix = "in", momentoOrigin, resolveImageSrc,
+    onZoomImage, onOpenThread, allowLinks = true,
+  } = options;
   const text = typeof source === "string" ? source : "";
   if (!text) return null;
   const nodes = [];
@@ -1879,6 +1907,19 @@ function renderInlineMarkdown(jsx, source, {
     } else {
       nodes.push(str);
     }
+  };
+
+  const pushLink = (href, children) => {
+    const isThread = href.startsWith("t3-thread://");
+    nodes.push(jsx("a", {
+      href,
+      ...(isThread ? {} : { target: "_blank", rel: "noopener noreferrer" }),
+      onClick: (event) => {
+        if (isThread && typeof onOpenThread === "function") onOpenThread({ href }, event);
+        else if (stopLinkPropagation) event?.stopPropagation?.();
+      },
+      children,
+    }, `${keyPrefix}-a-${tokIdx++}`));
   };
 
   while (cursor < text.length) {
@@ -1907,6 +1948,20 @@ function renderInlineMarkdown(jsx, source, {
       pushText(fence);
       cursor = tickEnd;
       continue;
+    }
+
+    // Consume the URL before interpreting underscores or other Markdown in it.
+    if (allowLinks && /[ht]/i.test(text[cursor])
+        && (cursor === 0 || /[\s(\[<'"*_~]/.test(text[cursor - 1]))) {
+      const match = BARE_QUESTION_URL_RE.exec(text.slice(cursor));
+      if (match) {
+        const url = trimBareQuestionUrl(match[0]);
+        const href = safeQuestionLinkHref(url);
+        if (href) pushLink(href, url);
+        else pushText(url);
+        cursor += url.length;
+        continue;
+      }
     }
 
     // Markdown image: ![alt](url) — MUST be parsed BEFORE [label](href)
@@ -1951,24 +2006,15 @@ function renderInlineMarkdown(jsx, source, {
         if (closeParen !== -1) {
           const label = text.slice(cursor + 1, closeBracket);
           const rawHref = stripMarkdownImageTitle(text.slice(closeBracket + 2, closeParen));
-          const safeHref = safeQuestionLinkHref(rawHref);
-          const labelChildren = renderInlineMarkdown(jsx, label, {
-            stopLinkPropagation,
-            momentoOrigin,
-            resolveImageSrc,
-            onZoomImage,
-            keyPrefix: `${keyPrefix}-l${tokIdx}`,
-          });
+          const safeHref = allowLinks && safeQuestionLinkHref(rawHref);
           if (safeHref) {
-            nodes.push(
-              jsx("a", {
-                href: safeHref,
-                target: "_blank",
-                rel: "noopener noreferrer",
-                onClick: stopLinkPropagation ? (e) => { e?.stopPropagation?.(); } : undefined,
-                children: labelChildren ?? label,
-              }, `${keyPrefix}-a-${tokIdx++}`),
-            );
+            // A URL in a label is text, even inside emphasis. Never nest anchors.
+            const labelChildren = renderInlineMarkdown(jsx, label, {
+              ...options,
+              allowLinks: false,
+              keyPrefix: `${keyPrefix}-l${tokIdx}`,
+            });
+            pushLink(safeHref, labelChildren ?? label);
           } else {
             pushText(label);
           }
@@ -1991,10 +2037,7 @@ function renderInlineMarkdown(jsx, source, {
         nodes.push(
           jsx("strong", {
             children: renderInlineMarkdown(jsx, inner, {
-              stopLinkPropagation,
-              momentoOrigin,
-              resolveImageSrc,
-              onZoomImage,
+              ...options,
               keyPrefix: `${keyPrefix}-b${tokIdx}`,
             }),
           }, `${keyPrefix}-b-${tokIdx++}`),
@@ -2012,10 +2055,7 @@ function renderInlineMarkdown(jsx, source, {
         nodes.push(
           jsx("del", {
             children: renderInlineMarkdown(jsx, inner, {
-              stopLinkPropagation,
-              momentoOrigin,
-              resolveImageSrc,
-              onZoomImage,
+              ...options,
               keyPrefix: `${keyPrefix}-d${tokIdx}`,
             }),
           }, `${keyPrefix}-d-${tokIdx++}`),
@@ -2043,10 +2083,7 @@ function renderInlineMarkdown(jsx, source, {
         nodes.push(
           jsx("em", {
             children: renderInlineMarkdown(jsx, inner, {
-              stopLinkPropagation,
-              momentoOrigin,
-              resolveImageSrc,
-              onZoomImage,
+              ...options,
               keyPrefix: `${keyPrefix}-i${tokIdx}`,
             }),
           }, `${keyPrefix}-i-${tokIdx++}`),
@@ -2112,6 +2149,7 @@ export function renderQuestionMarkdown(jsx, text, {
   momentoOrigin = null,
   resolveImageSrc = null,
   onZoomImage = null,
+  onOpenThread = null,
 } = {}, key = "md") {
   const raw = typeof text === "string" ? text.replace(/\r\n?/g, "\n") : "";
   if (!raw) return null;
@@ -2121,6 +2159,7 @@ export function renderQuestionMarkdown(jsx, text, {
     momentoOrigin,
     resolveImageSrc,
     onZoomImage,
+    onOpenThread,
   };
 
   if (inline) {
@@ -11477,6 +11516,7 @@ export function NativeBottomPill({
                         momentoOrigin,
                         resolveImageSrc: resolveQuestionImageSrc,
                         onZoomImage: setLightbox,
+                        onOpenThread: handleOpenThread,
                       }, "ctx-md"),
                     }, "ctx")]
                     : []),
@@ -11492,6 +11532,7 @@ export function NativeBottomPill({
                             momentoOrigin,
                             resolveImageSrc: resolveQuestionImageSrc,
                             onZoomImage: setLightbox,
+                            onOpenThread: handleOpenThread,
                           }, "pt-md"),
                         }, "pt"),
                         ...(Array.isArray(activePrompt.media) && activePrompt.media.length > 0
@@ -11657,6 +11698,7 @@ export function NativeBottomPill({
                               momentoOrigin,
                               resolveImageSrc: resolveQuestionImageSrc,
                               onZoomImage: setLightbox,
+                              onOpenThread: handleOpenThread,
                               mode: mdrModeByPromptKey[mdrKey] ?? "review",
                               setMode: (nextMode) => setMdrModeByPromptKey((prev) => ({ ...prev, [mdrKey]: nextMode })),
                               pendingSelection: mdrPendingByPromptKey[mdrKey] ?? null,
@@ -11730,6 +11772,7 @@ export function NativeBottomPill({
                                 momentoOrigin,
                                 resolveImageSrc: resolveQuestionImageSrc,
                                 onZoomImage: setLightbox,
+                                onOpenThread: handleOpenThread,
                               };
                               const optionBtn = jsx("button", {
                                 type: "button",
@@ -12789,7 +12832,11 @@ export function NativeBottomPill({
                               className: "mo-ap-meta-item",
                               children: [
                                 jsx("dt", { children: opt.label }, "dt"),
-                                jsx("dd", { children: opt.description }, "dd"),
+                                jsx("dd", {
+                                  children: renderQuestionMarkdown(jsx, opt.description, {
+                                    inline: true, momentoOrigin, onOpenThread: handleOpenThread,
+                                  }),
+                                }, "dd"),
                               ],
                             }, opt.label)),
                           }, "opt-descs")]
