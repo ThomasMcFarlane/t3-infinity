@@ -203,7 +203,7 @@ export function InfinityPill(props: Props) {
     provider: props.provider,
     running: props.running,
     startedAt: props.startedAt,
-    nowIso: props.running ? new Date().toISOString() : null,
+    nowIso: props.running ? new Date().toISOString() : undefined,
   });
   workingLatchRef.current = latchedWorking;
   const activeProvider = latchedWorking.provider ?? props.provider;

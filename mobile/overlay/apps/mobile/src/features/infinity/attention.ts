@@ -72,7 +72,7 @@ export type ThreadWorkingLatch = {
 // stream/config updates for the entire duration of an active turn.
 export function latchWorkingIdentity(
   prev: ThreadWorkingLatch,
-  next: { key: string | null; provider?: string; running?: boolean; startedAt?: string | null; nowIso?: string },
+  next: { key: string | null; provider?: string; running?: boolean; startedAt?: string | null; nowIso?: string | null },
 ): ThreadWorkingLatch {
   const sameThread = next.key !== null && prev.key === next.key;
   const incomingProvider = typeof next.provider === "string" && next.provider.trim() ? next.provider.trim() : undefined;
