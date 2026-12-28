@@ -5479,6 +5479,13 @@ function orchestratorToggleButton(jsx, nodeKey, expanded, count, defaultExpanded
     "aria-expanded": expanded,
     "aria-label": label,
     title: label,
+    draggable: false,
+    onPointerDown: (event) => {
+      event.stopPropagation?.();
+    },
+    onMouseDown: (event) => {
+      event.stopPropagation?.();
+    },
     onClick: (event) => {
       event.stopPropagation();
       event.currentTarget?.blur?.();
