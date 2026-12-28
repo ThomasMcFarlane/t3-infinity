@@ -36,6 +36,7 @@ function freePort() {
 async function withServer(extraEnv, run, {
   keyPair = generateKeyPairSync(keyType),
   html = "<!doctype html><html><body>ok</body></html>\n",
+  ephemeralPorts = false,
 } = {}) {
   const workDir = mkdtempSync(join(tmpdir(), "t3-infinity-server-test-"));
   let serverProc;
@@ -54,9 +55,8 @@ async function withServer(extraEnv, run, {
       privateKey.export({ format: "der", type: "pkcs8" }).toString("base64"),
     );
 
-    const frontendPort = await freePort();
-    const metricsPort = await freePort();
-    const frontendHost = `127.0.0.1:${frontendPort}`;
+    const requestedPort = ephemeralPorts ? 0 : await freePort();
+    const frontendHost = ephemeralPorts ? "desktop.example.org" : `127.0.0.1:${requestedPort}`;
 
     const overrides = extraEnv(workDir);
     const env = {
@@ -64,8 +64,8 @@ async function withServer(extraEnv, run, {
       ASSET_DIR: workDir,
       DRAIN_GRACE_MS: "0",
       FRONTEND_HOST: frontendHost,
-      FRONTEND_PORT: String(frontendPort),
-      METRICS_PORT: String(metricsPort),
+      FRONTEND_PORT: String(requestedPort),
+      METRICS_PORT: ephemeralPorts ? "0" : String(await freePort()),
       SIGNING_KEY_FILE: keyFile,
       T3_INFINITY_CONFIG_FILE: join(workDir, "nonexistent-config.json"),
       ...overrides,
@@ -76,23 +76,30 @@ async function withServer(extraEnv, run, {
     }
 
     let stderr = "";
-    serverProc = spawn(process.execPath, [join(rootDir, "src/server.mjs")], {
+    const entry = ephemeralPorts ? "tests/server-listeners.mjs" : "src/server.mjs";
+    serverProc = spawn(process.execPath, [join(rootDir, entry)], {
       env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ephemeralPorts ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
     });
 
-    await new Promise((resolveReady, rejectReady) => {
+    const { frontendPort, metricsPort } = await new Promise((resolveReady, rejectReady) => {
       let stdout = "";
       const timer = setTimeout(() => {
         rejectReady(new Error(`Server startup timeout. stderr=${stderr}`));
       }, 10_000);
       serverProc.stdout.on("data", (chunk) => {
         stdout += chunk.toString();
-        if (stdout.includes("T3 Desktop frontend fingerprint:")) {
+        if (!ephemeralPorts && stdout.includes("T3 Desktop frontend fingerprint:")) {
           clearTimeout(timer);
-          resolveReady();
+          resolveReady({ frontendPort: requestedPort, metricsPort: Number(env.METRICS_PORT) });
         }
       });
+      if (ephemeralPorts) {
+        serverProc.once("message", (ports) => {
+          clearTimeout(timer);
+          resolveReady(ports);
+        });
+      }
       serverProc.stderr.on("data", (chunk) => {
         stderr += chunk.toString();
       });
@@ -111,7 +118,7 @@ async function withServer(extraEnv, run, {
       serverProc,
       publicKey,
       manifest,
-      env,
+      env: { ...env, FRONTEND_PORT: String(frontendPort), METRICS_PORT: String(metricsPort) },
       workDir,
       getStderr: () => stderr,
     });
@@ -543,23 +550,23 @@ test("mo-cbcx5p R2: blank DRAIN_GRACE_MS keeps default drain and stalled socket 
   );
 });
 
-test("mo-x41d51: WEB_PORT stays closed and WEB_HOST does not affect Desktop or metrics", async () => {
-  const port = await freePort();
+test("mo-x41d51: WEB_PORT stays closed to web traffic and WEB_HOST does not affect Desktop or metrics", async () => {
+  // Keep the legacy port occupied throughout startup. A web bind would fail.
+  await using guard = createNetServer();
+  guard.listen(0, "127.0.0.1");
+  await once(guard, "listening");
   await withServer(
-    () => ({ WEB_PORT: String(port), WEB_HOST: "retired.example.org" }),
-    async ({ baseUrl, metricsUrl, env }) => {
+    () => ({ WEB_PORT: String(guard.address().port), WEB_HOST: "retired.example.org" }),
+    async ({ frontendPort, metricsUrl, env }) => {
       // The readiness probe verifies the signed SSE watch and document together.
       const probe = await runHealthProbe(["--readiness"], { ...env, POD_IP: "127.0.0.1" });
       assert.equal(probe.code, 0, probe.stderr);
-      const socket = connectNet(port, "127.0.0.1");
-      try {
-        await assert.rejects(once(socket, "connect"), { code: "ECONNREFUSED" });
-      } finally {
-        socket.destroy();
-      }
 
       for (const path of ["/", watchPath, "/t3-infinity-config.json", "/t3-infinity-version.json"]) {
-        assert.equal((await fetch(baseUrl + path)).status, 404, path);
+        const req = get({ host: "127.0.0.1", port: frontendPort, path, headers: { Host: env.FRONTEND_HOST } });
+        const [res] = await once(req, "response");
+        res.resume();
+        assert.equal(res.statusCode, 404, path);
       }
       for (const path of ["/healthz", "/readyz"]) {
         const res = await fetch(metricsUrl + path);
@@ -572,5 +579,6 @@ test("mo-x41d51: WEB_PORT stays closed and WEB_HOST does not affect Desktop or m
       assert.match(text, /^t3_sidebar_requests_total\{status="200"\} 2$/m);
       assert.match(text, /^t3_sidebar_watch_connections \d+$/m);
     },
+    { ephemeralPorts: true },
   );
 });
