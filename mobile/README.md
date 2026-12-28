@@ -1,8 +1,8 @@
-# T3 Infinity for Android
+# T3 Infinity Mobile
 
 **Unofficial fork of T3 Code. T3 Tools, Inc. does not endorse or maintain this app and has no affiliation with it.**
 
-This build starts from the [native Expo and React Native app](https://github.com/pingdotgg/t3code/tree/8f88ab7b7c497713360bb7b6cd888e9d49809b8a/apps/mobile). It keeps the upstream navigation, pairing, terminal, composer and local modules. It uses a separate Android package (`dev.dynacom.t3infinity`), the `t3infinity` scheme and Infinity artwork. It disables upstream Expo updates and does not register the upstream verified web links.
+This build starts from the [native Expo and React Native app](https://github.com/pingdotgg/t3code/tree/8f88ab7b7c497713360bb7b6cd888e9d49809b8a/apps/mobile). It keeps the upstream navigation, pairing, terminal, composer and local modules. It uses separate Android and iOS app identifiers (`dev.dynacom.t3infinity`), the `t3infinity` scheme and Infinity artwork. It disables upstream Expo updates and does not register the upstream verified web links.
 
 ## Install a preview
 
@@ -39,3 +39,11 @@ The build script regenerates the Android directory in the prepared tree. It runs
 Change the SHA and tag in [upstream.json](upstream.json) together. Review upstream licensing, the Expo config, Android plugins and links. Regenerate each numbered patch against the pinned sources. Patch 03 preserves the remote hostname fallback while avoiding an upstream TypeScript diagnostic. New files belong under [overlay](overlay). The preparation script rejects file collisions and missing or duplicate brand anchors. [shared.json](shared.json) lists the modules copied byte for byte, including the composer bridge imported by the Momento client.
 
 Test a single item and multiple items on each tab, incoming questions while typing, approval scope and expiry, a reconnect, cold launch and a second install alongside the official app. Keep the [upstream licence](https://github.com/pingdotgg/t3code/blob/8f88ab7b7c497713360bb7b6cd888e9d49809b8a/LICENSE) and third-party notices with distributions.
+
+## Scan several environments
+
+Open the pairing screen and point the camera at each pairing code. The list stays open as you scan. Expo can report multiple results from one frame on iOS. The pinned Android analyser reports the first result, so move the camera between codes. Check the displayed destinations before you confirm. Remove a destination with × and tap the scanner to resume.
+
+Choose **Pair** for one or several environments. Each result appears separately. **Retry** sends only the failed entries. To replace an expired code, remove its row and scan the new code. Pending links use in-memory Expo AES-GCM encryption. The scanner discards them after success, removal or screen disposal.
+
+Both platforms use the same Expo screen. The release workflow produces Android APKs. iOS builds require separate signing.
