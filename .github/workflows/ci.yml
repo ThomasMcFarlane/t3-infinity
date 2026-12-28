@@ -14,14 +14,10 @@ permissions:
 
 jobs:
   test:
-    outputs:
-      profile: ${{ steps.select.outputs.profile }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 2
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -45,58 +41,3 @@ jobs:
 
       - name: Run Python unit tests
         run: python3 -m unittest discover -s tests -v
-
-      - name: Select renderer replay for profiling changes
-        id: select
-        if: github.event_name == 'pull_request'
-        run: |
-          if ! git diff --quiet HEAD^ HEAD -- scripts/renderer-profile/; then
-            echo 'profile=true' >> "$GITHUB_OUTPUT"
-          fi
-
-  renderer:
-    needs: test
-    if: needs.test.outputs.profile == 'true'
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        version: [0.1.17-nightly.20261218.6431, 0.1.19-nightly.20261226.6820]
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-          fetch-depth: 2
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
-        with:
-          node-version: "24.14.0"
-          package-manager-cache: false
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
-        id: cache
-        with:
-          path: ${{ runner.temp }}/renderer/cache
-          key: renderer-linux-${{ matrix.version }}-${{ hashFiles('scripts/renderer-profile/run.sh') }}
-          restore-keys: renderer-linux-${{ matrix.version }}-
-      - name: Capture Chromium profiles for the split chat replay
-        env:
-          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
-        run: |
-          echo "Renderer dependency cache hit ${CACHE_HIT:-false}"
-          bash scripts/renderer-profile/run.sh "${{ matrix.version }}"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: renderer-${{ matrix.version }}
-          path: ${{ runner.temp }}/renderer/results
-          if-no-files-found: error
-
-  ci-gate:
-    needs: [test, renderer]
-    if: ${{ always() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 2
-    steps:
-      - run: |
-          test "${{ needs.test.result }}" = success
-          test "${{ needs.renderer.result }}" = success || test "${{ needs.renderer.result }}" = skipped
