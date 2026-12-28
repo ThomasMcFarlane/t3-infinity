@@ -6899,7 +6899,23 @@ export function sectionDragWrap(jsx, id, child) {
     "data-menu-open": menuOpen ? "true" : "false",
     draggable: !menuOpen,
     title: "Drag to reorder sections",
+    onPointerDownCapture: (event) => {
+      // Firefox can retain :focus-visible when a pointer reuses keyboard focus.
+      // Mark the header before pointer focus, without disturbing the tab order.
+      if (event.button === 0 && event.target.closest?.("button[data-sidebar-row]")) {
+        event.currentTarget.dataset.pointerToggle = "true";
+      }
+    },
     onClickCapture: revealStuckHeader,
+    onKeyDownCapture: (event) => {
+      delete event.currentTarget.dataset.pointerToggle;
+    },
+    onBlurCapture: (event) => {
+      // A focused action can blur between pointer down and header focus.
+      if (event.target === event.currentTarget.firstElementChild) {
+        delete event.currentTarget.dataset.pointerToggle;
+      }
+    },
     onDragStart: (event) => {
       draggedSection = id;
       draggedThread = null;
