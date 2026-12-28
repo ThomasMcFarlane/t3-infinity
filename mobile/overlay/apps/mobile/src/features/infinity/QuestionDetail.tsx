@@ -49,10 +49,10 @@ export function Choice({
   );
 }
 
-export function expired(q: Question) {
+export function expired(q: Question, now = Date.now()) {
   const expiry =
     q.approval?.expires_at ?? q.approval?.expiry ?? q.expires_at ?? q.expiresAt ?? q.expiry;
-  return Boolean(expiry && Date.parse(expiry) <= Date.now());
+  return Boolean(expiry && Date.parse(expiry) <= now);
 }
 
 function PromptEditor({
@@ -284,6 +284,9 @@ export function QuestionDetail({
     lock.current = true;
     setBusy(true);
     setError("");
+    const attachments = files.length ? { attachments: files } : {};
+    const overrides =
+      action === "approved" && spec ? { grantedOverrides: { duration_seconds: seconds } } : {};
     try {
       flush();
       await saves.get(q.id);
@@ -293,7 +296,7 @@ export function QuestionDetail({
         await client.answerQuestion(q.id, {
           answers: buildStructuredAnswers(q, drafts),
           answer_source: null,
-          ...(files.length ? { attachments: files } : {}),
+          ...attachments,
         });
       } else {
         await client.answerQuestion(
@@ -301,9 +304,7 @@ export function QuestionDetail({
           buildApprovalAnswerBody(q, {
             reason,
             decision: action,
-            ...(action === "approved" && spec
-              ? { grantedOverrides: { duration_seconds: seconds } }
-              : {}),
+            ...overrides,
           }),
         );
       }

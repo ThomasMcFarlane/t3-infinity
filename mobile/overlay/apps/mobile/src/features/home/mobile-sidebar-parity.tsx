@@ -78,7 +78,25 @@ export function SidebarGroupsSheet(props: {
               {menuId === group.id ? <View className="mt-2 flex-row flex-wrap items-center gap-2 rounded-xl bg-background p-2"><Button label={`Needs input: ${group.inputLevel === "top-level" ? "Top-level" : "Subthreads"}`} size="compact" tone="text" onPress={() => props.onChange({ groups: props.groups.groups.map((candidate: MobileGroup) => candidate.id === group.id ? { ...candidate, inputLevel: candidate.inputLevel === "top-level" ? "subthreads" : "top-level" } : candidate), assignments: { ...props.groups.assignments } })} /><Button label="Rename" size="compact" tone="text" onPress={() => { setRenameId(group.id); setRenameDraft(group.name); setMenuId(null); }} /><Button label="Delete" size="compact" tone="text" onPress={() => props.onChange({ groups: props.groups.groups.filter((candidate: MobileGroup) => candidate.id !== group.id), assignments: Object.fromEntries(Object.entries(props.groups.assignments).filter(([, assigned]) => assigned !== group.id)) })} /></View> : null}
               {renameId === group.id ? <View className="mt-2 flex-row items-center gap-2"><TextInput className="min-w-0 flex-1" value={renameDraft} onChangeText={setRenameDraft} /><Button label="Save" size="compact" onPress={() => { const name = renameDraft.trim(); if (!name) return; props.onChange({ groups: props.groups.groups.map((candidate: MobileGroup) => candidate.id === group.id ? { ...candidate, name } : candidate), assignments: { ...props.groups.assignments } }); setRenameId(null); }} /></View> : null}
               {group.expanded ? members.map((thread) => <Pressable key={`${thread.environmentId}:${thread.id}`} className="mt-2 rounded-xl bg-background p-2" onPress={() => props.onSelectThread(thread)}><Text numberOfLines={1}>{thread.title}</Text></Pressable>) : null}
-              {group.expanded ? props.threads.filter((thread: MobileThread) => props.groups.assignments[`${thread.environmentId}:${thread.id}`] !== group.id).slice(0, 12).map((thread) => <Pressable key={`assign-${group.id}-${thread.environmentId}:${thread.id}`} className="mt-2 flex-row items-center justify-between rounded-xl bg-background p-2" onPress={() => props.onChange({ groups: props.groups.groups.map((candidate: MobileGroup) => ({ ...candidate })), assignments: { ...props.groups.assignments, [`${thread.environmentId}:${thread.id}`]: group.id } })}><Text numberOfLines={1} className="min-w-0 flex-1">Add {thread.title}</Text><Text className="text-primary-text">Assign</Text></Pressable>) : null}
+              {group.expanded ? props.threads
+                .filter((thread) => props.groups.assignments[`${thread.environmentId}:${thread.id}`] !== group.id)
+                .slice(0, 12)
+                .map((thread) => {
+                  const threadKey = `${thread.environmentId}:${thread.id}`;
+                  return (
+                    <Pressable
+                      key={`assign-${group.id}-${threadKey}`}
+                      className="mt-2 flex-row items-center justify-between rounded-xl bg-background p-2"
+                      onPress={() => props.onChange({
+                        groups: props.groups.groups.map((candidate) => ({ ...candidate })),
+                        assignments: { ...props.groups.assignments, [threadKey]: group.id },
+                      })}
+                    >
+                      <Text numberOfLines={1} className="min-w-0 flex-1">Add {thread.title}</Text>
+                      <Text className="text-primary-text">Assign</Text>
+                    </Pressable>
+                  );
+                }) : null}
             </View>
           );
         })}
