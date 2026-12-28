@@ -213,8 +213,10 @@ two ports by default.
 
 - `FRONTEND_PORT` (5173) serves signed assets, `/t3-infinity-config.json`,
   `/t3-infinity-version.json` and the `/@t3code/desktop-frontend` SSE watch.
-  Each request requires a T3 Desktop challenge.
-- `METRICS_PORT` (9464) serves `/healthz`, `/readyz` and Prometheus `/metrics`.
+  Each GET requires a T3 Desktop challenge.
+- `METRICS_PORT` (9464) serves `/healthz`, `/readyz`, Prometheus `/metrics`,
+  and the optional authenticated diagnostics endpoint (including its CORS
+  preflight).
 
 Use the same signing key on all replicas. Desktop checks each signed asset
 against the instance ID from its watch. The server hashes the public key for
@@ -309,6 +311,41 @@ the manual refresh prompt. On the metrics port, `/metrics` reports
 In T3 Desktop, select **View → Use Custom Frontend** and enter
 `http://<host>:5173`. Compare the dialog fingerprint with the fingerprint in
 the server startup log before trusting the server.
+
+## Renderer diagnostics
+
+Use `?t3PerfCapture=1` to show the snapshot button. The console hook
+`await window.__t3InfinityPerfCapture()` captures five seconds and returns the
+report and delivery status. Loading the module starts no observers. Calling
+`window.__t3InfinityPerfCapture.start()` arms one two-second long-task
+detection window. More than 300 ms of distinct long tasks triggers a snapshot,
+with a five-minute cooldown. A visibility change cancels detection.
+
+Capture stays local by default. Inspect the latest snapshot from the button,
+console or automatic trigger in `window.__t3InfinityPerf`. Delivery is
+`disabled` without both a token and a valid collector URL. The signed Desktop
+proxy and frontend listener accept GET requests only.
+
+For private collection, set `perfReportUrl` in `T3_INFINITY_CONFIG_FILE` or
+override it with `T3_INFINITY_PERF_REPORT_URL`. The signed
+`/t3-infinity-config.json` exposes this URL to the renderer. Use an absolute
+HTTP(S) URL to the private metrics listener (default port 9464) ending in
+`/t3-infinity-perf-report`, without credentials, query or fragment. Prefer HTTPS.
+The session override `window.__T3_INFINITY_PERF_REPORT_URL` takes precedence
+over signed config. The `createPerfCapture({ perfReportUrl })` option takes
+precedence over both.
+
+Set `PERF_REPORT_ORIGIN` to the exact renderer origin and `PERF_REPORT_TOKEN`
+to a private bearer of at least 16 characters. Supply the matching token in
+`window.__T3_INFINITY_PERF_TOKEN` only in a trusted diagnostic session. Keep
+it out of assets, config and URLs. The metrics listener accepts a CORS
+`OPTIONS` preflight and a POST of at most 256 KiB of JSON. Only this listener
+serves `GET /t3-infinity-perf-reports`. Reads and writes require the configured
+origin and bearer. Each has its own five-second default interval per address.
+The server reserves a write slot before it parses the body. It keeps the newest 20 reports
+in memory. Sampled self time estimates use the profiler interval and the leaf
+frame of each sample. Frame and resource IDs apply within one trace. Browsers
+without these performance APIs still report frame timing and active animations.
 
 ## Testing
 

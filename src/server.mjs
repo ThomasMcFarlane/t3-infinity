@@ -17,10 +17,19 @@ import {
   mergeDefaultWidgetLists,
   mergeRightPanelLists,
 } from "./t3-composer-bridge.mjs";
+import {
+  MAX_PERF_REPORT_BYTES,
+  PERF_REPORT_PATH,
+  PERF_REPORTS_PATH,
+  PerfReportStore,
+} from "./perf-report.mjs";
+import { parsePerfReportUrl } from "./perf-schema.mjs";
 
 const {
   ASSET_DIR, DRAIN_FORCE_CLOSE_MS, DRAIN_GRACE_MS, FRONTEND_HOST, FRONTEND_PORT, METRICS_PORT,
+  PERF_REPORT_ORIGIN, PERF_REPORT_TOKEN, PERF_REPORT_RATE_LIMIT_MS,
   SIGNING_KEY_FILE, T3_INFINITY_CONFIG_FILE, T3_INFINITY_DEFAULT_WIDGETS, T3_INFINITY_RIGHT_PANELS,
+  T3_INFINITY_PERF_REPORT_URL,
 } = process.env;
 const rawDrainGrace = typeof DRAIN_GRACE_MS === "string" ? DRAIN_GRACE_MS.trim() : "";
 const parsedDrainGraceMs = rawDrainGrace === "" ? Number.NaN : Number(rawDrainGrace);
@@ -114,6 +123,11 @@ const stopPolling = process.env.BUNDLE_STORE_URL
   ? startBundlePolling((next) => { bundle = next; }, reloads)
   : null;
 let draining = false;
+const configuredPerfRateLimit = Number(PERF_REPORT_RATE_LIMIT_MS);
+const perfReports = new PerfReportStore({
+  rateLimitMs: Number.isFinite(configuredPerfRateLimit) && configuredPerfRateLimit >= 0
+    ? Math.min(configuredPerfRateLimit, 60_000) : undefined,
+});
 
 function count(status) {
   requests.set(status, (requests.get(status) ?? 0) + 1);
@@ -122,6 +136,108 @@ function count(status) {
 function writeError(response, status, counted = true) {
   if (counted) count(status);
   response.writeHead(status, draining ? { Connection: "close" } : undefined).end();
+}
+
+function writeJson(response, status, payload) {
+  const body = Buffer.from(JSON.stringify(payload), "utf8");
+  response.writeHead(status, {
+    "Cache-Control": "no-store",
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": body.byteLength,
+    ...(draining ? { Connection: "close" } : {}),
+  });
+  count(status);
+  response.end(body);
+}
+
+function readJsonBody(request, response, onResult) {
+  const declaredLength = Number(request.headers["content-length"] ?? 0);
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_PERF_REPORT_BYTES) {
+    writeError(response, 413);
+    request.resume();
+    return;
+  }
+  const chunks = [];
+  let size = 0;
+  let finished = false;
+  const fail = (status) => {
+    if (finished) return;
+    finished = true;
+    writeError(response, status);
+    request.resume();
+  };
+  request.on("data", (chunk) => {
+    size += chunk.length;
+    if (size > MAX_PERF_REPORT_BYTES) {
+      fail(413);
+      return;
+    }
+    chunks.push(chunk);
+  });
+  request.on("end", () => {
+    if (finished) return;
+    finished = true;
+    try {
+      onResult(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    } catch {
+      writeError(response, 400);
+    }
+  });
+  request.on("error", () => fail(400));
+}
+
+function handlePerfRequest(request, response) {
+  const path = request.url?.split("?", 1)[0];
+  if (path !== PERF_REPORT_PATH && path !== PERF_REPORTS_PATH) return false;
+  const origin = PERF_REPORT_ORIGIN?.trim();
+  if (!origin || origin !== request.headers.origin || !PERF_REPORT_TOKEN || PERF_REPORT_TOKEN.length < 16) {
+    writeError(response, 404);
+    return true;
+  }
+
+  const method = path === PERF_REPORT_PATH ? "POST" : "GET";
+  response.setHeader("Access-Control-Allow-Origin", origin);
+  response.setHeader("Vary", "Origin");
+  // Browsers declare the header names on preflight and send the bearer only
+  // on the actual request. OPTIONS never grants access to the report store.
+  if (request.method === "OPTIONS") {
+    if (request.headers["access-control-request-method"] !== method) {
+      writeError(response, 405);
+      return true;
+    }
+    response.writeHead(204, {
+      "Access-Control-Allow-Headers": "authorization, content-type",
+      "Access-Control-Allow-Methods": method,
+      "Cache-Control": "no-store",
+    }).end();
+    return true;
+  }
+  if (request.headers.authorization !== "Bearer " + PERF_REPORT_TOKEN) {
+    writeError(response, 404);
+    return true;
+  }
+  if (request.method !== method) { writeError(response, 405); return true; }
+  if (method === "POST" && request.headers["content-type"] !== "application/json") {
+    writeError(response, 415);
+    return true;
+  }
+
+  // Reserve synchronously, including for malformed bodies and concurrent requests.
+  if (!perfReports.reserve(request.socket.remoteAddress, Date.now(), method)) {
+    writeJson(response, 429, { error: "rate_limited" });
+    return true;
+  }
+  if (method === "GET") {
+    writeJson(response, 200, { reports: perfReports.list() });
+    return true;
+  }
+  readJsonBody(request, response, (payload) => {
+    try {
+      const { receivedAt } = perfReports.store(payload);
+      writeJson(response, 202, { accepted: true, receivedAt });
+    } catch { writeJson(response, 400, { error: "invalid_perf_report" }); }
+  });
+  return true;
 }
 
 function openWatch(request, response, challenge) {
@@ -150,10 +266,12 @@ heartbeat.unref();
 function loadRuntimeConfig() {
   let fileWidgets = [];
   let fileRightPanels = [];
+  let filePerfReportUrl;
   if (configFilePath) {
     try {
       const rawFile = readFileSync(configFilePath, "utf8");
       const parsedFile = JSON.parse(rawFile);
+      filePerfReportUrl = parsedFile?.perfReportUrl;
       fileWidgets = extractDefaultWidgetsFromPayload(parsedFile);
       fileRightPanels = extractRightPanelsFromPayload(parsedFile);
     } catch (error) {
@@ -183,7 +301,8 @@ function loadRuntimeConfig() {
 
   const defaultWidgets = mergeDefaultWidgetLists(fileWidgets, envWidgets);
   const rightPanels = mergeRightPanelLists(fileRightPanels, envRightPanels);
-  return { defaultWidgets, rightPanels };
+  const perfReportUrl = parsePerfReportUrl(T3_INFINITY_PERF_REPORT_URL ?? filePerfReportUrl);
+  return { defaultWidgets, rightPanels, perfReportUrl };
 }
 
 function sendRuntimeConfig(response, challenge, target) {
@@ -270,9 +389,11 @@ async function sendAsset(request, response, challenge, target, path) {
 const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 }, (request, response) => {
   const challenge = request.headers[challengeHeader];
   const target = request.url;
-  if (request.method !== "GET" || request.headers.host !== FRONTEND_HOST ||
-      typeof challenge !== "string" || !/^[a-f0-9]{32}$/.test(challenge) ||
-      !target?.startsWith("/") || target.startsWith("//")) {
+  if (request.headers.host !== FRONTEND_HOST || !target?.startsWith("/") || target.startsWith("//")) {
+    writeError(response, 404);
+    return;
+  }
+  if (request.method !== "GET" || typeof challenge !== "string" || !/^[a-f0-9]{32}$/.test(challenge)) {
     writeError(response, 404);
     return;
   }
@@ -284,7 +405,7 @@ const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 },
     return;
   }
   if (path.includes("\\") || path.includes("\0") || /(?:^|\/)\.{1,2}(?:\/|$)/.test(path) ||
-      isBackendPath(path)) {
+      isBackendPath(path) || path === PERF_REPORT_PATH || path === PERF_REPORTS_PATH) {
     writeError(response, 404);
     return;
   }
@@ -307,6 +428,7 @@ frontend.maxConnections = 256;
 frontend.setTimeout(60_000);
 
 const metrics = createServer((request, response) => {
+  if (handlePerfRequest(request, response)) return;
   if (request.method === "GET" && request.url === "/healthz") {
     response.writeHead(200, {
       "Cache-Control": "no-store",
