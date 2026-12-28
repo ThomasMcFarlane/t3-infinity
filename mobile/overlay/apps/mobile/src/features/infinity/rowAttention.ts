@@ -37,6 +37,14 @@ export type RowAttentionSummary = {
 export type ThreadAttentionCandidate = {
   readonly environmentId: string;
   readonly id: string;
+  readonly title?: string | null;
+  readonly projectId?: string | null;
+  readonly projectName?: string | null;
+  readonly project?: {
+    readonly id?: string | null;
+    readonly name?: string | null;
+    readonly title?: string | null;
+  } | null;
   readonly lineage?: { readonly parentThreadId?: string | null } | null;
   readonly delegatedFrom?: { readonly environmentId: string; readonly threadId: string } | null;
 };
@@ -72,6 +80,72 @@ export function classifyRowAttention(counts: {
   return "none";
 }
 
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function normaliseProjectToken(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "").replace(/\.git$/i, "").toLowerCase();
+  return cleaned || null;
+}
+
+function projectTokensFromString(raw: string | null | undefined): Set<string> {
+  const tokens = new Set<string>();
+  const norm = normaliseProjectToken(raw);
+  if (!norm) return tokens;
+  tokens.add(norm);
+  const parts = norm.split("/").filter(Boolean);
+  if (parts.length >= 2) {
+    tokens.add(`${parts[parts.length - 2]}/${parts[parts.length - 1]}`);
+    const lastPart = parts[parts.length - 1];
+    if (lastPart) tokens.add(lastPart);
+  }
+  return tokens;
+}
+
+function collectThreadProjectTokens(thread: ThreadAttentionCandidate): Set<string> {
+  const tokens = new Set<string>();
+  const add = (val: string | null | undefined) => {
+    for (const token of projectTokensFromString(val)) tokens.add(token);
+  };
+  add(thread.projectId);
+  add(thread.projectName);
+  add(thread.project?.id);
+  add(thread.project?.name);
+  add(thread.project?.title);
+  const title = nonEmptyString(thread.title);
+  if (title) {
+    const stripped = title.replace(/\s+orchestrator$/i, "").trim();
+    if (stripped && stripped !== title) add(stripped);
+  }
+  return tokens;
+}
+
+function isInboxCandidate(thread: ThreadAttentionCandidate): boolean {
+  return typeof thread.title === "string" && thread.title.trim().toLowerCase() === "inbox";
+}
+
+function isOrchestratorCandidate(thread: ThreadAttentionCandidate): boolean {
+  return typeof thread.title === "string" && /\borchestrator$/i.test(thread.title.trim());
+}
+
+function threadMatchesProjectTokens(
+  threadTokens: ReadonlySet<string>,
+  queryTokens: ReadonlySet<string>,
+): boolean {
+  if (threadTokens.size === 0 || queryTokens.size === 0) return false;
+  const qOrgRepos = [...queryTokens].filter((t) => t.includes("/"));
+  const tOrgRepos = [...threadTokens].filter((t) => t.includes("/"));
+  if (qOrgRepos.length > 0 && tOrgRepos.length > 0) {
+    return qOrgRepos.some((t) => threadTokens.has(t));
+  }
+  for (const t of queryTokens) {
+    if (threadTokens.has(t)) return true;
+  }
+  return false;
+}
+
 function collectQuestionThreadRefs(
   question: Question,
   deps: RowAttentionDeps,
@@ -85,26 +159,51 @@ function collectQuestionThreadRefs(
     seen.add(key);
     refs.push({ env, bare });
   };
-  const fallbackEnv = question.environment_id ?? null;
-  const link = question.thread_link ?? question.leaseThreadLink ?? question.lease?.t3_thread_link;
-  if (link) {
-    const parsedLink = deps.parseT3ThreadHref(link);
+  const q = question as unknown as Record<string, unknown>;
+  const hostCtx = (q.host_context && typeof q.host_context === "object" && !Array.isArray(q.host_context))
+    ? (q.host_context as Record<string, unknown>)
+    : null;
+  const fallbackEnv =
+    nonEmptyString(q.environment_id)
+    ?? nonEmptyString(q.environmentId)
+    ?? nonEmptyString(hostCtx?.environment_id)
+    ?? nonEmptyString(hostCtx?.environmentId)
+    ?? null;
+  const addRawRef = (raw: unknown, envOverride: string | null = fallbackEnv) => {
+    const str = nonEmptyString(raw);
+    if (!str) return;
+    const parsedLink = deps.parseT3ThreadHref(str);
     if (parsedLink?.ok && parsedLink.threadId) {
-      add(parsedLink.environmentId ?? null, parsedLink.threadId);
-    } else {
-      const extracted = deps.extractThreadIdFromLink(link);
-      const parsed = deps.parseThreadRef(extracted ?? link, fallbackEnv ?? undefined);
-      if (parsed?.bare) add(parsed.env, parsed.bare);
+      add(parsedLink.environmentId ?? envOverride, parsedLink.threadId);
+      return;
+    }
+    const extracted = str.includes("/") || str.startsWith("t3-thread:")
+      ? deps.extractThreadIdFromLink(str)
+      : null;
+    const parsed = deps.parseThreadRef(extracted ?? str, envOverride ?? undefined);
+    if (parsed?.bare) add(parsed.env, parsed.bare);
+  };
+
+  const link = question.thread_link ?? question.leaseThreadLink ?? question.lease?.t3_thread_link;
+  if (link) addRawRef(link, null);
+
+  if (hostCtx) {
+    const hostEnv = nonEmptyString(hostCtx.environment_id) ?? nonEmptyString(hostCtx.environmentId) ?? fallbackEnv;
+    for (const key of ["chat_key", "chatKey", "thread_key", "threadKey", "thread_id", "threadId"]) {
+      addRawRef(hostCtx[key], hostEnv);
     }
   }
-  const chatKey = question.host_context?.chat_key;
-  if (chatKey) {
-    const parsed = deps.parseThreadRef(chatKey, fallbackEnv ?? undefined);
-    if (parsed?.bare) add(parsed.env, parsed.bare);
+  for (const key of ["chat_key", "chatKey", "thread_key", "threadKey", "thread_id", "threadId"]) {
+    addRawRef(q[key], fallbackEnv);
   }
-  if (question.thread_key) {
-    const parsed = deps.parseThreadRef(question.thread_key, fallbackEnv ?? undefined);
-    if (parsed?.bare) add(parsed.env, parsed.bare);
+  const approval = (q.approval && typeof q.approval === "object" && !Array.isArray(q.approval))
+    ? (q.approval as Record<string, unknown>)
+    : null;
+  const subject = (approval?.subject && typeof approval.subject === "object" && !Array.isArray(approval.subject))
+    ? (approval.subject as Record<string, unknown>)
+    : null;
+  if (subject?.thread) {
+    addRawRef(subject.thread, fallbackEnv);
   }
   return refs;
 }
@@ -151,6 +250,10 @@ export function buildThreadAttentionIndex(
 
   const parentByKey = new Map<string, Array<{ env: string; bare: string }>>();
   const envByBareId = new Map<string, string | null>();
+  const threadByExactKey = new Map<string, ThreadAttentionCandidate>();
+  const projectTokensByKey = new Map<string, Set<string>>();
+  const inboxKeys: string[] = [];
+  const projectCandidates: ThreadAttentionCandidate[] = [];
   if (threads) {
     for (const thread of threads) {
       const childEnv = String(thread.environmentId);
@@ -160,6 +263,14 @@ export function buildThreadAttentionIndex(
       else if (existingEnv !== childEnv) envByBareId.set(childId, null);
 
       const childKey = `${childEnv}:${childId}`;
+      threadByExactKey.set(childKey, thread);
+      const tokens = collectThreadProjectTokens(thread);
+      if (tokens.size > 0) projectTokensByKey.set(childKey, tokens);
+      if (isInboxCandidate(thread)) {
+        inboxKeys.push(childKey);
+      } else {
+        projectCandidates.push(thread);
+      }
       const parents: Array<{ env: string; bare: string }> = [];
       if (thread.lineage?.parentThreadId) {
         parents.push({ env: childEnv, bare: String(thread.lineage.parentThreadId) });
@@ -181,12 +292,15 @@ export function buildThreadAttentionIndex(
     }
     if (deps.hasConflictingQuestionEnvs(question)) continue;
     const refs = collectQuestionThreadRefs(question, deps);
-    if (!refs.length) continue;
+    const questionProject = nonEmptyString((question as unknown as Record<string, unknown>).project);
+    const questionProjectTokens = projectTokensFromString(questionProject);
+    if (!refs.length && questionProjectTokens.size === 0) continue;
 
     const approval = deps.isApprovalQuestion(question);
     const seenExact = new Set<string>();
     const seenBare = new Set<string>();
     const seenParents = new Set<string>();
+    let matchedSameProject = false;
 
     const rollUpParents = (startExactKey: string) => {
       const visited = new Set<string>([startExactKey]);
@@ -212,6 +326,12 @@ export function buildThreadAttentionIndex(
           seenExact.add(exactKey);
           addCount(byExactKey, exactKey, approval, false);
         }
+        if (questionProjectTokens.size > 0) {
+          const targetTokens = projectTokensByKey.get(exactKey);
+          if (targetTokens && threadMatchesProjectTokens(targetTokens, questionProjectTokens)) {
+            matchedSameProject = true;
+          }
+        }
         rollUpParents(exactKey);
       } else {
         const uniqueEnv = threads ? envByBareId.get(ref.bare) : undefined;
@@ -221,11 +341,46 @@ export function buildThreadAttentionIndex(
             seenExact.add(exactKey);
             addCount(byExactKey, exactKey, approval, false);
           }
+          if (questionProjectTokens.size > 0) {
+            const targetTokens = projectTokensByKey.get(exactKey);
+            if (targetTokens && threadMatchesProjectTokens(targetTokens, questionProjectTokens)) {
+              matchedSameProject = true;
+            }
+          }
           rollUpParents(exactKey);
         } else if (uniqueEnv === undefined && !seenBare.has(ref.bare)) {
           seenBare.add(ref.bare);
           addCount(byBareId, ref.bare, approval, false);
         }
+      }
+    }
+
+    if (questionProjectTokens.size > 0 && !matchedSameProject && projectCandidates.length > 0) {
+      let fallbackTarget: ThreadAttentionCandidate | null = null;
+      for (const candidate of projectCandidates) {
+        const cKey = `${candidate.environmentId}:${candidate.id}`;
+        const cTokens = projectTokensByKey.get(cKey);
+        if (!cTokens || !threadMatchesProjectTokens(cTokens, questionProjectTokens)) continue;
+        if (isOrchestratorCandidate(candidate)) {
+          fallbackTarget = candidate;
+          break;
+        }
+        if (!fallbackTarget) fallbackTarget = candidate;
+      }
+      if (fallbackTarget) {
+        const fKey = `${fallbackTarget.environmentId}:${fallbackTarget.id}`;
+        if (!seenExact.has(fKey)) {
+          seenExact.add(fKey);
+          addCount(byExactKey, fKey, approval, false);
+          rollUpParents(fKey);
+        }
+      }
+    }
+
+    for (const inboxKey of inboxKeys) {
+      if (!seenExact.has(inboxKey)) {
+        seenExact.add(inboxKey);
+        addCount(byExactKey, inboxKey, approval, true);
       }
     }
   }

@@ -8733,6 +8733,73 @@ export function NativeBottomPill({
             }
           }
         }
+        const missingApprovalItems = buildQuestionAttentionItems(activeOpenQuestions, nowMsVal);
+        for (const candidate of missingApprovalItems) {
+          if (!candidate || (candidate.state !== "needs_approval" && candidate.state !== "both")) continue;
+          const candEnvClean = typeof candidate.environmentId === "string" && candidate.environmentId.trim()
+            ? candidate.environmentId.trim()
+            : (candidate.chatKey ? parseScopedThreadId(candidate.chatKey)?.envId ?? null : null);
+          const candEnvCompat = !cleanActiveEnv || !candEnvClean || candEnvClean === cleanActiveEnv;
+          const candDirectChat = Boolean(
+            candEnvCompat && (
+              (candidate.chatKey && directChatKeys.has(candidate.chatKey))
+              || (candidate.threadId && effectiveActiveThreadId && candidate.threadId === effectiveActiveThreadId)
+              || (candidate.threadKey && effectiveActiveThreadId && candidate.threadKey === effectiveActiveThreadId)
+            ),
+          );
+          const candProjLower = typeof candidate.project === "string" ? candidate.project.trim().toLowerCase() : "";
+          const candRoutedProject = Boolean(candProjLower && routedForChat.has(candProjLower));
+          const candRoutedTarget = routedTargetsForChat.some((rt) => {
+            if (!rt || typeof rt !== "object") return false;
+            const rtProjLower = typeof rt.project === "string" ? rt.project.trim().toLowerCase() : "";
+            if (rtProjLower !== candProjLower) return false;
+            const rtEnv = typeof rt.environmentId === "string" && rt.environmentId.trim()
+              ? rt.environmentId.trim()
+              : (rt.chatKey ? parseScopedThreadId(rt.chatKey)?.envId ?? null : null);
+            if (rtEnv && candEnvClean && rtEnv !== candEnvClean) return false;
+            if (rt.chatKey && candidate.chatKey && rt.chatKey === candidate.chatKey) return true;
+            if (rt.threadId && candidate.threadKey === rt.threadId) return true;
+            return false;
+          });
+          if (scope !== "inbox" && !candDirectChat && !candRoutedProject && !candRoutedTarget) continue;
+          const candCanonical = resolveCanonicalAttentionTarget(candidate);
+          const candBase = candCanonical?.baseTarget ?? candidate;
+          const candChatKey = candBase.chatKey ?? candidate.chatKey ?? null;
+          const candThreadId = candBase.threadId ?? candBase.threadKey ?? candidate.threadKey ?? null;
+          const candPKey = `${candChatKey ?? ""}|${candThreadId ?? ""}|${candBase.environmentId ?? ""}|${candBase.project ?? ""}`;
+          if (seenPatchKeys.has(candPKey)) continue;
+          const alreadyHasApproval = snapshotEntries.some((entry) => {
+            if (!entry || (entry.state !== "needs_approval" && entry.state !== "both")) return false;
+            if (candChatKey && entry.chatKey) return entry.chatKey === candChatKey;
+            if (candThreadId && entry.threadId && !candChatKey) {
+              const eEnv = entry.environmentId ?? null;
+              const cEnv = candBase.environmentId ?? candEnvClean ?? null;
+              return entry.threadId === candThreadId && (!cEnv || !eEnv || eEnv === cEnv);
+            }
+            if (!candChatKey && !candThreadId && candProjLower) {
+              return !entry.chatKey && !entry.threadId
+                && typeof entry.project === "string" && entry.project.trim().toLowerCase() === candProjLower;
+            }
+            return false;
+          });
+          if (!alreadyHasApproval) {
+            seenPatchKeys.add(candPKey);
+            reconcilePatches.push({
+              ...candBase,
+              state: candidate.state,
+              count: candidate.count,
+              ...(candidate.sourceThreadKey ? { sourceThreadKey: candidate.sourceThreadKey } : {}),
+              ...(candidate.itemSourceThreadKeys ? { itemSourceThreadKeys: candidate.itemSourceThreadKeys } : {}),
+              ...(candidate.expiresAt !== undefined ? { expiresAt: candidate.expiresAt } : {}),
+              ...(candidate.members ? { members: candidate.members } : {}),
+              ...(candidate.label ? { label: candidate.label } : {}),
+              ...(candidate.approvalId ? { approvalId: candidate.approvalId } : {}),
+              ...(candidate.questionId ? { questionId: candidate.questionId } : {}),
+              ...(candidate.itemId ? { itemId: candidate.itemId } : {}),
+              ...(candidate.itemKind ? { itemKind: candidate.itemKind } : {}),
+            });
+          }
+        }
         if (reconcilePatches.length > 0 && seq === refreshSeqRef.current) {
           publishAttentionPatch(reconcilePatches);
         }

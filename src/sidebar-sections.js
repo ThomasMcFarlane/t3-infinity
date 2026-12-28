@@ -5417,11 +5417,16 @@ export function inboxTopRow(jsx, thread, {
   key,
   row = null,
   hasPending = false,
+  hasApproval = false,
+  hasInput = false,
 } = {}) {
+  const attentionKind = classifySidebarAttention({ hasApproval, hasInput });
   return jsx("li", {
     className: "list-none t3-inbox-row t3-compact-row",
     "data-t3-inbox-row": "true",
     "data-t3-inbox-needs-input": hasPending ? "true" : undefined,
+    "data-t3-inbox-needs-approval": hasApproval ? "true" : undefined,
+    "data-t3-inbox-attention-kind": attentionKind !== "none" ? attentionKind : undefined,
     "data-t3-thread-key": key,
     "data-t3-compact": "true",
     "data-thread-selection-safe": true,
