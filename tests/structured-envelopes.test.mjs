@@ -136,6 +136,66 @@ test("R1: environment and project together determine the rail label, identity an
   assert.equal(missing.source.iconUrl, null);
 });
 
+for (const order of [["east", "west"], ["west", "east"]]) {
+  test(`rail attention follows the envelope's environment and project (projects: ${order.join(", ")})`, () => {
+    const threadShells = ["east", "west"].map(environmentId => ({
+      environmentId, id: `${environmentId}-sender`, projectId: "p",
+    }));
+    const rows = threadShells.map(({ environmentId, id: threadId, projectId }) => ({
+      kind: "message", id: environmentId, message: { role: "user" },
+      metadata: { envelope: { ...event, source: { environmentId, threadId, projectId } } },
+    }));
+    const attention = {
+      sourceId: "momento", environmentId: "east", chatKey: "east:east-sender",
+      threadId: "east-sender", state: "needs_input",
+    };
+    for (const westTitle of ["Archive", "Rollout"]) {
+      const projects = order.map(environmentId => ({
+        id: "p", environmentId, title: environmentId === "east" ? "Rollout" : westTitle,
+      }));
+      const entries = mapT3RowsToRailEntries({
+        rows, projects, threadShells, attentionEntries: [attention], includeIcons: true,
+      });
+      assert.deepEqual(entries.map(({ source }) => [source.sourceId, source.state]), [
+        ["east:p", "needs"], ["west:p", "seen"],
+      ], `west title: ${westTitle}`);
+    }
+  });
+}
+
+test("rail attention cannot use a different environment's thread or a matching chat key as a project", () => {
+  const source = { environmentId: "west", projectId: "p", threadId: "sender" };
+  const [entry] = mapT3RowsToRailEntries({
+    rows: [{ kind: "message", id: "west", envelope: { ...event, source } }],
+    projects: [{ id: "p", environmentId: "west", title: "Rollout" }],
+    threadShells: [{ id: "sender", environmentId: "west", projectId: "p" }],
+    attentionEntries: [
+      { environmentId: "east", threadId: "sender", state: "needs_input" },
+      { chatKey: "west:p", threadId: "p", state: "needs_input" },
+    ],
+    includeIcons: true,
+  });
+  assert.equal(entry.source.state, "seen");
+});
+
+test("duplicate sender IDs require an environment to select a project for rail attention", () => {
+  const threadShells = ["east", "west"].map(environmentId => ({
+    environmentId, id: "sender", projectId: "p",
+  }));
+  const rows = threadShells.map(({ environmentId, id: threadId, projectId }) => ({
+    kind: "message", id: environmentId, envelope: { ...event, source: { environmentId, threadId, projectId } },
+  }));
+  function states(target) {
+    return mapT3RowsToRailEntries({
+      rows, threadShells, includeIcons: true,
+      attentionEntries: [{ state: "needs_input", threadId: "sender", ...target }],
+    }).map(entry => entry.source.state);
+  }
+  assert.deepEqual(states({}), ["seen", "seen"]);
+  assert.deepEqual(states({ environmentId: "east" }), ["needs", "seen"]);
+  assert.deepEqual(states({ chatKey: "west:sender" }), ["seen", "needs"]);
+});
+
 test("envelope validation rejects HTML, unsafe schemes, and prototype pollution", () => {
   assert.equal(validateCardEnvelope({ ...card, title: "<img src=x onerror=alert(1)>" }), null);
   assert.equal(validateCardEnvelope({ ...card, title: "javascript:alert(1)" }), null);

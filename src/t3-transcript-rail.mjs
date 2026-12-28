@@ -171,6 +171,10 @@ export function buildProjectLookup(projects) {
     byTitleLower,
     byRepoLower,
     findAll,
+    findUniqueById(projectId) {
+      const matches = byIdAll.get(String(projectId));
+      return matches?.length === 1 ? matches[0] : null;
+    },
     find(query = {}) {
       return findAll(query)[0] ?? null;
     },
@@ -187,7 +191,9 @@ export function buildThreadLookup(threadShells) {
     if (thread.environmentId) {
       byKey.set(`${thread.environmentId}:${id}`, thread);
     }
-    byId.set(String(id), thread);
+    // A bare thread ID cannot select between environments.
+    const key = String(id);
+    byId.set(key, byId.has(key) ? null : thread);
   }
   return { byKey, byId };
 }
@@ -247,6 +253,11 @@ export function resolveProjectIconUrl({
   return null;
 }
 
+// Keep project identities separate from chat keys, which also use "environment:id".
+function projectAttentionKey(environmentId, projectId) {
+  return `project\0${environmentId}\0${projectId}`;
+}
+
 /**
  * Collect the set of project/source identifiers currently requiring owner attention
  * from the widget-attention store.
@@ -259,17 +270,25 @@ export function collectNeedsAttentionIds(attentionEntries, threadLookup, project
     if (entry.chatKey) needsIds.add(String(entry.chatKey).toLowerCase());
     if (entry.threadId) needsIds.add(String(entry.threadId).toLowerCase());
 
-    const thread =
-      (entry.chatKey ? threadLookup?.byKey?.get(entry.chatKey) : null) ??
-      (entry.threadId ? threadLookup?.byId?.get(entry.threadId) : null);
-    if (thread?.projectId) {
-      const project = projectLookup?.byId?.get(String(thread.projectId));
-      if (project) {
-        const pKey = projectKeyForProject(project);
-        if (pKey) needsIds.add(pKey.toLowerCase());
-        if (project.id) needsIds.add(String(project.id).toLowerCase());
-        if (project.title) needsIds.add(project.title.trim().toLowerCase());
-      }
+    const chatKey = entry.chatKey || (entry.environmentId && entry.threadId
+      ? `${entry.environmentId}:${entry.threadId}` : null);
+    const thread = chatKey
+      ? threadLookup?.byKey?.get(chatKey)
+      : threadLookup?.byId?.get(entry.threadId);
+    if (entry.environmentId && thread?.environmentId && entry.environmentId !== thread.environmentId) continue;
+    const environmentId = entry.environmentId ?? thread?.environmentId;
+    const projectId = entry.projectId ?? thread?.projectId;
+    if (!projectId) continue;
+    if (environmentId) needsIds.add(projectAttentionKey(environmentId, projectId));
+
+    // Legacy markers lack an environment. Only publish unambiguous aliases.
+    const project = projectLookup?.findUniqueById(projectId);
+    if (!project || (environmentId && project.environmentId && project.environmentId !== environmentId)) continue;
+    needsIds.add(String(projectId).toLowerCase());
+    for (const label of new Set([projectKeyForProject(project), project.title])) {
+      if (typeof label !== "string" || !label.trim()) continue;
+      const candidates = projectLookup.findAll({ label });
+      if (candidates.length === 1 && candidates[0] === project) needsIds.add(label.trim().toLowerCase());
     }
   }
   return needsIds;
@@ -293,6 +312,11 @@ function markerFromEnvelope(row, envelope, projectLookup) {
 
 function applyNeedsAttentionOverride(marker, needsIds) {
   if (!marker || !needsIds || needsIds.size === 0) return marker;
+  if (marker.environmentId && marker.projectId) {
+    return needsIds.has(projectAttentionKey(marker.environmentId, marker.projectId))
+      ? { ...marker, state: "needs" }
+      : marker;
+  }
   const candidates = [marker.sourceId, marker.projectKey, marker.label]
     .filter((v) => typeof v === "string" && v.trim().length > 0)
     .map((v) => v.trim().toLowerCase());
