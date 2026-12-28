@@ -1145,3 +1145,62 @@ test("R3 F2: omits unsupported thread_link destinations (e.g. thread://workspace
   assert.equal(openedThreads.length, 1);
   assert.equal(openedThreads[0].link, "t3-thread://v2/env-1/thread-1");
 });
+
+test("mo-t4owa4: status scans batch added roots, skip unrelated Fibers and release detached views", () => {
+  const doc = createStubDocument();
+  const stable = doc.body.appendChild(doc.createElement("pre"));
+  let reads = 0;
+  Object.defineProperty(stable, "__reactFiber$stable", {
+    enumerable: true, get() { reads++; return { memoizedProps: {} }; },
+  });
+  let deliver;
+  let count = 0;
+  let frame;
+  let cancelled;
+  const win = {
+    MutationObserver: class {
+      constructor(cb) { deliver = cb; }
+      observe() {}
+      disconnect() {}
+    },
+    requestAnimationFrame(cb) { frame = cb; return ++count; },
+    cancelAnimationFrame(id) { cancelled = id; },
+  };
+  const dispose = installStatusViewObserver({ document: doc, window: win });
+  assert.ok(reads > 0);
+  reads = 0;
+  const change = (target, addedNodes = [], removedNodes = []) => deliver([{ target, addedNodes, removedNodes }]);
+  const p = doc.body.appendChild(doc.createElement("p"));
+  change(p, [doc.createTextNode("stream")]);
+  assert.equal(count, 0);
+  const pre = doc.body.appendChild(doc.createElement("pre"));
+  pre.textContent = JSON.stringify(makeDashboardSpec());
+  change(doc.body, [pre]);
+  change(pre, [pre.firstChild]);
+  const gone = doc.body.appendChild(doc.createElement("pre"));
+  gone.textContent = pre.textContent;
+  change(doc.body, [gone]);
+  doc.body.removeChild(gone);
+  assert.equal(count, 1);
+  frame();
+  assert.equal(reads, 0);
+  const mount = doc.body.querySelector(".t3-sv-mount");
+  assert.ok(mount);
+  assert.equal(gone.getAttribute("data-t3-surface-id"), null);
+  const view = mount.firstChild;
+  assert.ok(view.firstChild);
+  change(mount, [view]);
+  assert.equal(count, 1);
+  doc.body.removeChild(mount);
+  change(doc.body, [], [mount]);
+  frame();
+  assert.equal(view.firstChild, null, "destroy releases the detached view");
+  const late = doc.body.appendChild(doc.createElement("pre"));
+  late.textContent = pre.textContent;
+  change(doc.body, [late]);
+  dispose();
+  assert.equal(cancelled, 3);
+  frame();
+  assert.equal(doc.body.querySelector(".t3-sv-mount"), null);
+  assert.equal(reads, 0);
+});
