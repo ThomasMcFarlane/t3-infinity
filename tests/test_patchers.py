@@ -2324,6 +2324,21 @@ console.log("ok");
         self.assertRegex(css, r'\.t3-attention-icons\[data-t3-attention-kind="both"\]\s*\{[^}]*width: 21px;[^}]*height: 18px;')
         self.assertRegex(css, r'\.t3-attention-icon-approval\s*\{[^}]*inset: 0 0 auto auto;[^}]*z-index: 1;')
         self.assertIn(":has(.t3-attention-icons) > :first-child", css)
+        # Keep attention icons visible on hover even when an outer thread item omits data-t3-attention-kind (mo-kmqbl4).
+        self.assertNotIn("[data-thread-item][data-t3-attention-kind] :is(.group\\/sidebar-status-slot", css)
+        self.assertNotIn("[data-thread-item][data-t3-attention-kind]:is(:hover, :focus-within)", css)
+        self.assertRegex(
+            css,
+            r":is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\)\s*\{\s*gap:\s*0\.25rem;\s*\}",
+        )
+        self.assertRegex(
+            css,
+            r":is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :first-child\s*\{[^}]*position:\s*relative !important;[^}]*opacity:\s*1 !important;",
+        )
+        self.assertRegex(
+            css,
+            r":is\(\[data-thread-item\], \.t3-compact-row, \.group\\/sidebar-row\):is\(:hover, :focus-within\) :is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :nth-child\(2\):not\(\[data-jump-hint\]\)\s*\{[^}]*position:\s*static !important;",
+        )
 
         # patch-pending imports renderSidebarAttentionIcons into main bundle
         self.assertIn("renderSidebarAttentionIcons", patch_pending)

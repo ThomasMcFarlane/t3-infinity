@@ -346,3 +346,36 @@ test("individual patches retain all live members and stale snapshots cannot rest
   f.send([{ ...b, status: "resolved" }], "patch");
   assert.deepEqual(f.read().map(r => r.questionId), ["new"]);
 });
+
+test("hover-freezing sidebar preserves hasPendingDescendant and top-level attention (mo-kmqbl4)", t => {
+  t.after(() => setSidebarHoverFrozen(false));
+  const orch = {
+    environmentId: "one",
+    id: "orch",
+    title: "AppSwitcher Orchestrator",
+    lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: "orch" },
+  };
+  const child = {
+    environmentId: "one",
+    id: "child",
+    title: "Child task",
+    hasPendingUserInput: true,
+    lineage: { parentThreadId: "orch", relationshipToParent: "subagent", rootThreadId: "orch" },
+  };
+  const pendingKeys = new Set(["one:child"]);
+  const opts = {
+    active: [orch, child],
+    allThreads: [orch, child],
+    pendingKeys,
+    sectionInputLevels: { everything: "top-level", orchestrators: "top-level" },
+    getKey: (item) => `${item.environmentId}:${item.id}`,
+  };
+  setSidebarHoverFrozen(false);
+  const before = partitionSidebarThreads(opts);
+  assert.equal(before.orchestratorGroupsByKey.get("one:orch")?.hasPendingDescendant, true);
+
+  setSidebarHoverFrozen(true);
+  const during = partitionSidebarThreads(opts);
+  assert.equal(during.orchestratorGroupsByKey.get("one:orch")?.hasPendingDescendant, true);
+  assert.equal(shouldShowNeedsInputIndicator("one:child", pendingKeys), true);
+});

@@ -1120,12 +1120,16 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   z-index: 1;
 }
 /* Native hover actions normally replace the status. Give them their own
-   space when there is an unanswered request, including in compact rows. */
-[data-thread-item][data-t3-attention-kind] :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :first-child {
+   space when there is an unanswered request, including in compact rows and
+   even if an outer thread item omits data-t3-attention-kind. */
+:is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) {
+  gap: 0.25rem;
+}
+:is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :first-child {
   position: relative !important;
   opacity: 1 !important;
 }
-[data-thread-item][data-t3-attention-kind]:is(:hover, :focus-within) :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :nth-child(2):not([data-jump-hint]) {
+:is([data-thread-item], .t3-compact-row, .group\/sidebar-row):is(:hover, :focus-within) :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :nth-child(2):not([data-jump-hint]) {
   position: static !important;
 }
 .t3-orchestrator-child[data-t3-active="true"] {
