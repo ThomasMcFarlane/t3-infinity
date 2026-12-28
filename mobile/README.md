@@ -12,9 +12,9 @@ Download `T3-Infinity.apk` and `T3-Infinity.apk.sha256` from the same [GitHub re
 
 ## Use the app
 
-Pair with a server from the native connection screen. The home drawer uses the Momento inbox. In a thread, the drawer uses that thread and its related work. The phone needs network access to Momento and an authorised network identity. The mobile client uses the same in-memory token exchange as the desktop client. To select a different service, set `EXPO_PUBLIC_MOMENTO_ORIGIN` to a supported origin at build time. This is a public build variable. Never put credentials in it.
+Pair with a server from the native connection screen. Chats and thread screens share one live Momento question inbox across projects. Task lists follow the current thread and its related work. Select a counter to see the list, then select an item to respond. The phone needs network access to Momento and an authorised network identity. The mobile client uses the same in-memory token exchange as the desktop client. To select a different service, set `EXPO_PUBLIC_MOMENTO_ORIGIN` to a supported origin at build time. This is a public build variable. Never put credentials in it.
 
-Tap the clock, question mark or shield to open a list. Tap a row to read it and act. Back returns to the list. **All alerts** combines the lists. Filters cover severity, project, type and local read state. Read markers stay on the device. A changed item becomes unread. Live updates run while the screen is active. A transient outage keeps the previous list visible during retries.
+Tap the clock, question mark or shield to open a list. Tap a row to read it and act. Back returns to the list. Tap the chevron to open **All alerts** above the pill. Tap it again to close the panel. Filters cover severity, project, type and local read state. Read markers stay on the device. A changed item becomes unread. Live updates run while the screen is active. A transient outage keeps the previous list visible during retries. If sync pauses, tap the yellow pause icon to see the reason and retry. Tap outside the tooltip to dismiss it. Your current list or question stays open. When you leave a draft during dictation, the voice controls appear inside the pill after the counters and pause icon.
 
 ## Reproduce the APK
 

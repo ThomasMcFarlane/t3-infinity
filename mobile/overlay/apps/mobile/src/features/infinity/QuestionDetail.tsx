@@ -5,6 +5,7 @@ import { uuidv4 } from "../../lib/uuid";
 import { File } from "expo-file-system";
 import { getDocumentAsync } from "expo-document-picker";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
+import { QuestionText } from "./QuestionText";
 import { QuestionMedia } from "./QuestionMedia";
 import {
   DEFAULT_DRAFT_SAVE_DEBOUNCE_MS,
@@ -13,6 +14,9 @@ import {
   buildStructuredAnswers,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
+  isFailedQuestionEnvelope,
+  isQuestionDetail,
+  isQuestionExpired as expired,
   resolveApprovalOptions,
   resolveDurationControlSpec,
   validateQuestionDrafts,
@@ -41,19 +45,15 @@ export function Choice({
       accessibilityState={{ selected, disabled }}
       disabled={disabled}
       onPress={onPress}
-      className="min-h-11 max-w-full justify-center rounded-2xl bg-subtle px-3 py-2 active:opacity-70"
-      style={{ opacity: disabled ? 0.5 : 1, ...(selected ? { backgroundColor: "#3654bb" } : {}) }}
+      className={`min-h-11 min-w-0 max-w-full justify-center rounded-2xl px-3 py-2 active:opacity-70 ${selected ? "bg-primary" : "bg-subtle"}`}
+      style={{ opacity: disabled ? 0.5 : 1 }}
     >
-      <Text style={selected ? { color: "white" } : undefined}>{label}</Text>
+      <Text className={selected ? "text-primary-foreground" : undefined}>{label}</Text>
     </Pressable>
   );
 }
 
-export function expired(q: Question) {
-  const expiry =
-    q.approval?.expires_at ?? q.approval?.expiry ?? q.expires_at ?? q.expiresAt ?? q.expiry;
-  return Boolean(expiry && Date.parse(expiry) <= Date.now());
-}
+export { expired };
 
 function PromptEditor({
   prompt,
@@ -70,9 +70,7 @@ function PromptEditor({
   const selected = draft.selectedOptionIds;
   return (
     <View className="gap-2">
-      <Text selectable className="font-t3-bold">
-        {prompt.prompt ?? prompt.header}
-      </Text>
+      <QuestionText className="font-t3-bold">{prompt.prompt ?? prompt.header}</QuestionText>
       {review && (
         <>
           <Input
@@ -156,12 +154,8 @@ function PromptEditor({
               update({ ...draft, selectedOptionIds: ids });
             }}
           />
-          {option.description && <Text selectable>{option.description}</Text>}
-          {option.warning && (
-            <Text selectable className="font-t3-bold">
-              {option.warning}
-            </Text>
-          )}
+          {option.description && <QuestionText>{option.description}</QuestionText>}
+          {option.warning && <QuestionText className="font-t3-bold">{option.warning}</QuestionText>}
         </View>
       ))}
       {(prompt.allow_free_text !== false || options.length > 0) && (
@@ -207,13 +201,57 @@ async function updateFiles(questionId: string, files: Uploaded[], remove?: Uploa
 const saves = new Map<string, Promise<unknown>>();
 const edited = new Map<string, Drafts>();
 const uploads = new Map<string, Uploaded[]>();
-export function QuestionDetail({
-  question: q,
-  onResolved,
-}: {
-  question: Question;
-  onResolved: () => void;
-}) {
+type DetailProps = { question: Question; onResolved: () => void };
+
+export function QuestionDetail(props: DetailProps) {
+  const { question } = props;
+  if (isQuestionDetail(question, question.id)) return <Editor key={question.id} {...props} />;
+  return <LoadQuestion key={question.id} {...props} />;
+}
+
+function LoadQuestion({ question, onResolved }: DetailProps) {
+  const [loaded, setLoaded] = useState<Question>();
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    void client
+      .getQuestion(question.id, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        if (isFailedQuestionEnvelope(data)) {
+          setFailed(true);
+          return;
+        }
+        const item = data && typeof data === "object" && "question" in data ? data.question : data;
+        if (!isQuestionDetail(item, question.id) || (expired(item) && !isApprovalQuestion(item)))
+          setFailed(true);
+        else setLoaded(item);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true);
+      });
+    return () => controller.abort();
+  }, [question.id, attempt]);
+  // Recheck the combined props before any editor hooks or nested render paths run.
+  const detail = loaded && { ...question, ...loaded };
+  if (detail && isQuestionDetail(detail, question.id))
+    return <Editor question={detail} onResolved={onResolved} />;
+  if (failed || loaded)
+    return (
+      <Choice
+        label="Could not load question · Retry"
+        onPress={() => {
+          setLoaded(undefined);
+          setFailed(false);
+          setAttempt(attempt + 1);
+        }}
+      />
+    );
+  return <Text>Loading question…</Text>;
+}
+
+function Editor({ question: q, onResolved }: { question: Question; onResolved: () => void }) {
   const [drafts, setDrafts] = useState<Drafts>(
     () => edited.get(q.id) ?? hydrateDraftsFromQuestion(q),
   );
@@ -242,7 +280,7 @@ export function QuestionDetail({
   const approval = isApprovalQuestion(q);
   const labels = resolveApprovalOptions(q);
   const spec = resolveDurationControlSpec(
-    q.approval?.controls?.find((c) => c.type === "duration_select"),
+    q.approval?.controls?.find((c) => c?.type === "duration_select"),
   );
   const [duration, setDuration] = useState(String(spec?.requestedSecs ?? ""));
   const seconds = Number(duration);
@@ -318,17 +356,17 @@ export function QuestionDetail({
   }
   return (
     <View className="gap-3" pointerEvents={busy ? "none" : "auto"}>
-      {q.context && <Text selectable>{q.context}</Text>}
+      {q.context && <QuestionText>{q.context}</QuestionText>}
       {approval ? (
         <>
           {q.prompts?.map((p, index) => (
             <View key={p.id}>
-              <Text selectable>{p.prompt}</Text>
+              <QuestionText>{p.prompt}</QuestionText>
               <QuestionMedia question={q} index={index} />
               {p.options?.map((o) => (
-                <Text selectable key={o.id}>
+                <QuestionText key={o.id}>
                   {[o.label, o.description, o.warning].filter(Boolean).join(" · ")}
-                </Text>
+                </QuestionText>
               ))}
             </View>
           ))}

@@ -114,3 +114,38 @@ test("01-android-identity.patch disables expo-observe and removes eas.observe al
   assert.match(patch, /^--- a\/apps\/mobile\/src\/components\/RenderErrorBoundary\.tsx$/m);
   assert.match(patch, /^-import \{ Observe \} from "expo-observe";$/m);
 });
+
+test("the active voice dock follows every badge and pause, before the chevron", () => {
+  const read = (file) => readFileSync("mobile/overlay/apps/mobile/src/features/infinity/" + file, "utf8");
+  const bar = read("PillBar.tsx");
+  assert.match(bar, /const segments = \["waiting", "input", "approval"\]/);
+  const slots = ['select("own")', "{segments.map(", "onPress={onPause}", "{voiceDock}", "onPress={toggle}"];
+  let previous = -1;
+  for (const slot of slots) {
+    const index = bar.indexOf(slot);
+    assert.ok(index > previous, slot + " must exist in order");
+    previous = index;
+  }
+  assert.ok(bar.includes("if (running && compact)") && bar.includes(">Working…<"));
+  const pill = read("InfinityPill.tsx");
+  assert.match(pill, /voiceDock = useInlineVoiceDock\(focused\)/);
+  assert.match(pill, /!rows.length && !paused && !voiceDock/);
+  assert.match(pill, /voiceDock=\{voiceDock\}/);
+  const patch = readFileSync("mobile/patches/05-inline-voice.patch", "utf8");
+  assert.match(patch, /useDockVisible\(\) && !dockCount \? <DictationPill/);
+  assert.match(patch, /focused && visible \? <DictationPill inline/);
+});
+
+test("pause toggles a separate retry tooltip without replacing the current drawer or its selection", () => {
+  const dir = "mobile/overlay/apps/mobile/src/features/infinity/";
+  const pill = readFileSync(dir + "InfinityPill.tsx", "utf8");
+  const handler = pill.match(/onPause=\{(.*)\}/)?.[1];
+  assert.match(handler, /setShowReason\(!pauseVisible\)/);
+  assert.doesNotMatch(handler, /\bshow\(|setDrawer|setFilters/);
+  assert.match(pill, /close=\{pauseVisible \? hideReason : close\}/);
+  assert.match(pill, /back=\{pauseVisible \? hideReason : back\}/);
+  assert.match(pill, /tooltip=\{pauseVisible && [\s\S]*?\{paused\}[\s\S]*?"Retry"[\s\S]*?onPress=\{refresh\}/);
+  assert.doesNotMatch(pill.slice(pill.indexOf("<ThreadLink.Provider")), /Momento sync paused/);
+  const overlay = readFileSync(dir + "PillOverlay.tsx", "utf8");
+  assert.match(overlay, /\{tooltip\}\s*\{bar\}/);
+});

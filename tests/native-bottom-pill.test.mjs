@@ -1920,6 +1920,13 @@ test("mo-1qcpsl: refresh failure with cached Momento items keeps items visible a
   const host = makeStatefulReact();
   let onRefresh;
   let shouldFail = false;
+  const hostApprovalsStore = createHostApprovalsStore();
+  hostApprovalsStore.publishThreadApprovals("hq0:t-1", [
+    serialiseHostApproval(
+      { requestId: "pending-1", requestKind: "command", detail: "git status", responseCapability: "live" },
+      { chatKey: "hq0:t-1", environmentId: "hq0", threadId: "t-1", canOperate: true },
+    ),
+  ], async () => ({ _tag: "Success" }));
   const cachedClient = {
     resetAuthBackoff() {},
     async listQuestions() {
@@ -1949,7 +1956,8 @@ test("mo-1qcpsl: refresh failure with cached Momento items keeps items visible a
       jsx,
       momentoOrigin: "https://momento.dynacom.dev",
       apiClient: cachedClient,
-      hostApprovalsStore: null,
+      hostApprovalsStore,
+      voiceDockActive: true,
       silentRetryDelays: [15, 25],
       silentRetryRandom: () => 0,
       context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
@@ -1982,7 +1990,11 @@ test("mo-1qcpsl: refresh failure with cached Momento items keeps items visible a
   assert.ok(findOne(errBar, (n) => n.props?.["data-t3-pill-retry"] === "true"));
 
   const tabs = findNodes(pausedTree, (n) => Boolean(n.props?.["data-t3-pill-tab"]));
-  assert.deepEqual(tabs.map((n) => n.props["data-t3-pill-tab"]), ["input"]);
+  assert.deepEqual(tabs.map((n) => n.props["data-t3-pill-tab"]), ["input", "approval"]);
+  const bar = findOne(pausedTree, (n) => n.props?.["data-t3-pill-bar"]);
+  assert.deepEqual(bar.props.children.map((n) => n.props["data-t3-pill-tab"] || n.props.className),
+    ["input", "approval", "t3-np-paused-control", "t3-composer-voice-dock t3-np-voice-dock", "ast-chev"],
+    "mo-b2j0lj: all attention controls precede pause, voice and chevron");
   host.cleanup();
 });
 
@@ -15346,8 +15358,14 @@ test("mo-ajjo9e R2-1: switching projectName without projectKey clears previous p
   host.cleanup();
 });
 
-test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated onRefresh events arrive", async () => {
+test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated onRefresh events arrive", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 10_000 });
+  const advance = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+  };
   const host = makeStatefulReact();
+  t.after(() => host.cleanup());
   let onRefresh;
   let shouldFail = false;
   let calls = 0;
@@ -15401,19 +15419,23 @@ test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated
   };
 
   renderPill();
-  await new Promise((r) => setTimeout(r, 15));
+  await advance(0);
   assert.equal(findOne(renderPill(), (n) => n.props?.["data-t3-pill-load-error"] === "true"), null);
 
   shouldFail = true;
   const callsBeforeOutage = calls;
   onRefresh();
-  await new Promise((r) => setTimeout(r, 5));
-  // Fire repeated unrelated onRefresh calls while silent retry backoff is active.
-  for (let i = 0; i < 6; i += 1) {
-    await new Promise((r) => setTimeout(r, 5));
-    onRefresh();
+  await advance(0);
+  // Deliver unrelated events strictly inside backoff, even on a busy runner.
+  for (const [attempt, delay] of retryDelays.entries()) {
+    for (let i = 0; i < 3; i++) {
+      await advance(delay / 4);
+      onRefresh();
+      await advance(0);
+      assert.equal(calls - callsBeforeOutage, attempt + 1, "no read before the retry deadline");
+    }
+    await advance(delay / 4);
   }
-  await new Promise((r) => setTimeout(r, 220));
   const callsDuringOutage = calls - callsBeforeOutage;
 
   assert.ok(
@@ -15425,7 +15447,6 @@ test("mo-ajjo9e R2-2: persistent 503 outage surfaces warning even when unrelated
     3,
     `expected initial + 2 silent retries during active backoff window, got ${callsDuringOutage}`,
   );
-  host.cleanup();
 });
 
 test("mo-ajjo9e R2-3 (updated mo-0zt8p0 R1 #2): non-auth SSE 400/404/422 clear on REST sync while SSE 401/403 persist until SSE open", async () => {
@@ -20771,6 +20792,25 @@ test("Working opens the Inbox list first for a delegated child alone, a turn alo
     click(findOne(tree, (n) => n.props?.["data-t3-pill-open-thread"]));
     assert.deepEqual(targets, [{ environmentId: "hq0", threadId: delegates.length ? "child" : "parent" }]);
     host.cleanup();
+  }
+});
+
+test("mo-b2j0lj: mobile pill tabs always open lists, reset on switch and reopen after collapse", async () => {
+  const { reconcile, selectTab } = await import("../mobile/overlay/apps/mobile/src/features/infinity/attention.ts");
+  const tabs = ["input", "approval", "own", "waiting"];
+  for (const count of [1, 3]) {
+    const rows = tabs.flatMap((tab) => Array.from({ length: count }, (_, i) => ({ tab, id: tab + i })));
+    for (const tab of tabs) {
+      const list = { tab };
+      assert.deepEqual(reconcile(selectTab(null, tab), rows), list);
+      const detail = { tab, selected: tab + "0" };
+      assert.deepEqual(selectTab(detail, tab), list);
+      for (const next of tabs) assert.deepEqual(selectTab(detail, next), { tab: next });
+      assert.equal(selectTab(list, tab), null);
+      assert.deepEqual(selectTab(selectTab(list, tab), tab), list);
+      assert.deepEqual(reconcile(detail, rows.filter((row) => row.id !== detail.selected)),
+        count === 1 ? null : { tab, all: undefined });
+    }
   }
 });
 

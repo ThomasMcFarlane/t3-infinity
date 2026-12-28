@@ -47,23 +47,27 @@ export function collectAuthorizedMediaEntries(
   origin: string,
   options: { promptIndex: number },
 ): Media[];
-export interface Question extends Task {
-  expiresAt?: string;
+interface Expiry {
+  expiresAt?: string | number;
+  expires_at?: string | number;
+  expiry?: string | number;
+}
+export interface Question extends Task, Expiry {
   prompts?: Prompt[];
   host_context?: { kind?: string; chat_key?: string };
-  approval?: {
-    expires_at?: string;
-    expiry?: string;
+  approval?: Expiry & {
     controls?: Array<{ type: string }>;
     action?: string;
     requested?: Record<string, unknown>;
   };
   severity?: string;
   context?: string;
-  expires_at?: string;
-  expiry?: string;
 }
+export function isQuestionDetail(row: unknown, id: string): boolean;
+export function isFailedQuestionEnvelope(value: unknown): boolean;
+export function isQuestionExpired(question: Question, now?: number): boolean;
 export interface Feed {
+  unavailable?: number;
   waitingTasks: Task[];
   activeTasks: Task[];
   treeThreadKeys: string[];
@@ -89,9 +93,17 @@ export function createMomentoApiClient(options: { origin: string; fetchImpl: unk
     name: string,
   ): Promise<Partial<Uploaded> & { attachment_id?: string }>;
   deleteQuestionAttachment(id: string, attachment: string): Promise<void>;
-  listQuestionsForThread(context: Context, signal: AbortSignal): Promise<Question[]>;
+  listQuestions(
+    options: { status: "open" },
+    signal: AbortSignal,
+  ): Promise<Question[] & { __fetchMeta?: { complete: boolean; truncated: boolean; failedCount: number } }>;
+  getQuestion(id: string, signal: AbortSignal): Promise<Question | { question: Question }>;
   loadPinnedFeedData(context: Context, signal: AbortSignal): Promise<Feed>;
-  startLiveUpdates(options: { onRefresh(): void; onOpen(): void }): () => void;
+  startLiveUpdates(options: {
+    onRefresh(source?: "poll"): void;
+    onOpen(): void;
+    onError(error: { status?: number }): void;
+  }): () => void;
   answerQuestion(id: string, body: unknown): Promise<unknown>;
   dismissQuestion(id: string): Promise<unknown>;
   saveQuestionDraft(id: string, body: unknown): Promise<unknown>;
@@ -105,7 +117,7 @@ export function parseThreadRef(
 export function extractThreadIdFromLink(link: string): string | null;
 export function filterQuestionsByScope(
   questions: Question[],
-  options: Context & { subtaskThreadKeys?: string[]; issueIds?: string[] },
+  options: Context & { subtaskThreadKeys?: string[]; issueIds?: string[]; requireValidRows?: boolean },
 ): Question[];
 export function isApprovalQuestion(question: Question): boolean;
 export function isTransientMomentoSyncError(error: unknown): boolean;

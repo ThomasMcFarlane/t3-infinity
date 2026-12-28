@@ -24,7 +24,14 @@ export function isMomentoAuthError(err) {
   return err?.code === "auth_backoff" || status === 401 || status === 403;
 }
 
+class InvalidQuestionPageError extends Error {
+  constructor() {
+    super("Invalid Momento questions page");
+  }
+}
+
 export function isTransientMomentoSyncError(err) {
+  if (err instanceof InvalidQuestionPageError) return false;
   if (!err || isMomentoAuthError(err) || err?.name === "AbortError") return false;
   const status = typeof err?.status === "number" ? err.status : null;
   if (status === null) return true;
@@ -979,6 +986,137 @@ export function hasConflictingQuestionEnvs(q, candRefs = null) {
   return extractQuestionDeclaredEnvs(q, candRefs).size > 1;
 }
 
+// Compact list rows may omit detail fields. Validate supplied values before
+// scoping so that a broken row cannot disappear as if it had been answered.
+const QUESTION_STATUSES = new Set(["open", "answered", "cancelled_by_agent", "dismissed_by_user", "expired"]);
+const nonBlank = (value) => typeof value === "string" && value.trim().length > 0;
+const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const optionalText = (value) => value == null || typeof value === "string";
+const optionalBoolean = (value) => value === undefined || typeof value === "boolean";
+const optionalList = (value, valid) => value === undefined || (Array.isArray(value) && value.every(valid));
+
+// Check the envelope before unwrapping it, even when the HTTP status is 200.
+export function isFailedQuestionEnvelope(value) {
+  return value != null && typeof value === "object"
+    && (value.partial === true || value.truncated === true || "error" in value
+      || (Array.isArray(value.errors) && value.errors.length > 0));
+}
+
+function expiryMs(value) {
+  return typeof value === "string" ? Date.parse(value) : value;
+}
+
+function validExpiryFields(value) {
+  return [value.expires_at, value.expiresAt, value.expiry]
+    .every((field) => field == null || Number.isFinite(expiryMs(field)));
+}
+
+export function isQuestionExpired(question, now = Date.now()) {
+  const approval = question.approval;
+  const expiry = approval?.expires_at ?? approval?.expiresAt ?? approval?.expiry
+    ?? question.expires_at ?? question.expiresAt ?? question.expiry;
+  return expiry != null && expiryMs(expiry) <= now;
+}
+
+function validQuestionOption(option) {
+  return isRecord(option) && nonBlank(option.id) && nonBlank(option.label)
+    && optionalText(option.description) && optionalText(option.warning)
+    && optionalBoolean(option.recommended);
+}
+
+function validQuestionPrompt(prompt) {
+  if (!isRecord(prompt)) return false;
+  const review = prompt.markdown_review;
+  return nonBlank(prompt.id)
+    && (prompt.prompt === undefined || nonBlank(prompt.prompt))
+    && optionalText(prompt.header)
+    && optionalBoolean(prompt.multi_select) && optionalBoolean(prompt.allow_free_text)
+    && (review == null || (isRecord(review) && nonBlank(review.content)
+      && optionalBoolean(review.allow_edit) && optionalBoolean(review.allow_comments)))
+    && optionalList(prompt.options, validQuestionOption);
+}
+
+const positiveSafeInt = (value) => Number.isSafeInteger(value) && value > 0;
+const validMinutes = (value) => positiveSafeInt(value) && Number.isSafeInteger(value * 60);
+
+function validLegacyDurationItem(item) {
+  if (positiveSafeInt(item)) return true;
+  if (!isRecord(item)) return false;
+  const seconds = [item.secs, item.seconds, item.value];
+  return (seconds.some(positiveSafeInt) || validMinutes(item.minutes))
+    && seconds.every((value) => value === undefined || positiveSafeInt(value))
+    && (item.minutes === undefined || validMinutes(item.minutes));
+}
+
+function validResourceRequest(requested, min, max) {
+  // Resource sliders can start at zero. Older questions can omit the bounds.
+  return positiveSafeInt(requested)
+    && (min === undefined || (Number.isSafeInteger(min) && min >= 0 && min <= requested))
+    && (max === undefined || (Number.isSafeInteger(max) && requested <= max));
+}
+
+function validApprovalControl(control) {
+  if (control?.type === "duration_select") return resolveDurationControlSpec(control) !== null;
+  if (!isRecord(control) || !optionalText(control.id) || !optionalText(control.label)) return false;
+  if (control.type === "memory_slider") {
+    return validResourceRequest(control.requested_bytes, control.min_bytes, control.max_bytes);
+  }
+  if (control.type === "cpu_slider") {
+    // Accept legacy CPU bounds, but require the same request the pill displays.
+    const { min_milli: min = control.min_millis, max_milli: max = control.max_millis } = control;
+    return (control.requested_millis === undefined || control.requested_millis === control.requested_milli)
+      && (control.min_millis === undefined || control.min_millis === min)
+      && (control.max_millis === undefined || control.max_millis === max)
+      && validResourceRequest(control.requested_milli, min, max);
+  }
+  return false;
+}
+
+function validDurationFields(control) {
+  return isRecord(control) && optionalText(control.id) && optionalText(control.label)
+    && optionalBoolean(control.allow_custom)
+    && optionalList(control.options_secs, positiveSafeInt)
+    && [control.requested_secs, control.default_secs, control.min_secs, control.max_secs]
+      .every((value) => value == null || positiveSafeInt(value))
+    && [control.requested_minutes, control.default_minutes, control.duration_minutes,
+      control.min_minutes, control.max_minutes].every((value) => value === undefined || validMinutes(value))
+    && optionalList(control.options, validLegacyDurationItem)
+    && optionalList(control.presets, validLegacyDurationItem);
+}
+
+function validQuestionApproval(approval) {
+  return isRecord(approval)
+    && [approval.action, approval.title, approval.summary].every(optionalText)
+    && validExpiryFields(approval)
+    && (approval.requested == null || isRecord(approval.requested))
+    && optionalList(approval.controls, validApprovalControl);
+}
+
+function validQuestionRow(row) {
+  return isRecord(row) && !isFailedQuestionEnvelope(row) && nonBlank(row.id)
+    && (row.status === undefined || QUESTION_STATUSES.has(row.status))
+    && (row.title === undefined || nonBlank(row.title))
+    && [row.project, row.issue_id, row.thread_key, row.thread_link, row.environment_id,
+      row.created_at, row.updated_at, row.context, row.severity, row.kind].every(optionalText)
+    && validExpiryFields(row)
+    && optionalList(row.prompts, validQuestionPrompt)
+    && (row.host_context == null || (isRecord(row.host_context)
+      && optionalText(row.host_context.chat_key) && optionalText(row.host_context.kind)))
+    && (row.approval == null || validQuestionApproval(row.approval));
+}
+
+export function isQuestionDetail(row, id) {
+  return validQuestionRow(row) && row.id === id && (row.status === undefined || row.status === "open")
+    && (row.approval != null || Boolean(row.prompts?.length));
+}
+
+function validateQuestionRows(items) {
+  if (!Array.isArray(items) || isFailedQuestionEnvelope(items)
+    || isFailedQuestionEnvelope(items.__fetchMeta) || !items.every(validQuestionRow)) {
+    throw new InvalidQuestionPageError();
+  }
+}
+
 /**
  * Fail-closed question scoping matching Momento's `filterQuestionsByScope`.
  * - `inbox` / `all`: returns all questions.
@@ -988,6 +1126,7 @@ export function hasConflictingQuestionEnvs(q, candRefs = null) {
  */
 export function filterQuestionsByScope(questions, {
   scope = "thread",
+  requireValidRows = false,
   projectKey = null,
   projectAliases = [],
   routedProjects = [],
@@ -998,6 +1137,7 @@ export function filterQuestionsByScope(questions, {
   subtaskThreadKeys = [],
   issueIds = undefined,
 } = {}) {
+  if (requireValidRows) validateQuestionRows(questions);
   if (!Array.isArray(questions) || questions.length === 0) return [];
   const normScope = typeof scope === "string" ? scope.trim().toLowerCase() : "thread";
   if (normScope === "inbox" || normScope === "all") {
@@ -2913,7 +3053,7 @@ function toPositiveSafeInt(value) {
  * When `allow_custom === true`, `options_secs` are merged with `DEFAULT_DURATION_STOPS_SECS` and `requested_secs`.
  */
 export function resolveDurationControlSpec(control) {
-  if (!control || typeof control !== "object" || control.type !== "duration_select") return null;
+  if (control?.type !== "duration_select" || !validDurationFields(control)) return null;
 
   const allowCustom = control.allow_custom === true;
   const label = typeof control.label === "string" && control.label.trim()
@@ -2981,6 +3121,7 @@ export function resolveDurationControlSpec(control) {
   const sliderMaxSecs = uniqueSorted[uniqueSorted.length - 1];
   const minSecs = explicitMinSecs ?? (allowCustom ? Math.min(60, sliderMinSecs) : sliderMinSecs);
   const maxSecs = explicitMaxSecs ?? (allowCustom ? null : sliderMaxSecs);
+  if (maxSecs !== null && minSecs > maxSecs) return null;
 
   return {
     label,
@@ -3002,14 +3143,18 @@ export function resolveDurationControlSpec(control) {
  * silently grant a broader scope or submit an empty answer.
  */
 export function buildApprovalAnswerBody(question, { decision = "approved", reason = "", grantedOverrides = null } = {}) {
+  if (isFailedQuestionEnvelope(question)) throw new Error("Invalid Momento question detail.");
   const normDecision = decision === "approved" || decision === "accept" ? "approved" : "declined";
   const trimmedReason = typeof reason === "string" ? reason.trim() : "";
 
   if (question?.approval != null) {
+    if (!optionalList(question.approval.controls, validApprovalControl)) {
+      throw new Error("Invalid Momento approval controls.");
+    }
     const granted = {};
-    if (normDecision === "approved" && Array.isArray(question.approval.controls)) {
-      for (const control of question.approval.controls) {
-        if (control?.type === "duration_select") {
+    if (normDecision === "approved") {
+      for (const control of question.approval.controls ?? []) {
+        if (control.type === "duration_select") {
           const spec = resolveDurationControlSpec(control);
           if (spec) {
             const overrideSecs = grantedOverrides
@@ -3021,9 +3166,9 @@ export function buildApprovalAnswerBody(question, { decision = "approved", reaso
               : null;
             granted.duration_seconds = overrideSecs ?? spec.requestedSecs;
           }
-        } else if (control?.type === "memory_slider" && typeof control.requested_bytes === "number") {
+        } else if (control.type === "memory_slider") {
           granted.memory_bytes = control.requested_bytes;
-        } else if (control?.type === "cpu_slider" && typeof control.requested_milli === "number") {
+        } else if (control.type === "cpu_slider") {
           granted.cpu_millis = control.requested_milli;
         }
       }
@@ -3444,7 +3589,13 @@ export function createMomentoApiClient({
     return readJsonResponse(await authedFetch(path, options));
   }
 
-  async function readJsonResponse(response) {
+  async function readJsonResponse(response, expectedStatus) {
+    if (response.ok && expectedStatus !== undefined && response.status !== expectedStatus) {
+      const err = new Error(`HTTP ${response.status}`);
+      err.status = response.status;
+      try { await response.body?.cancel?.(); } catch { /* no usable response */ }
+      throw err;
+    }
     const raw = await response.text();
     let parsed = null;
     if (raw) {
@@ -3466,6 +3617,20 @@ export function createMomentoApiClient({
     return parsed ?? {};
   }
 
+  function questionPageItems(data) {
+    if (isFailedQuestionEnvelope(data)) throw new InvalidQuestionPageError();
+    const items = Array.isArray(data) ? data : data?.items;
+    validateQuestionRows(items);
+    if ([data.next_cursor, data.nextCursor].some((value) => value != null && !nonBlank(value))
+      || ![data.has_more, data.hasMore].every(optionalBoolean)
+      || (data.next_cursor !== undefined && data.nextCursor !== undefined && data.next_cursor !== data.nextCursor)
+      || (data.has_more !== undefined && data.hasMore !== undefined && data.has_more !== data.hasMore)
+      || (data.total !== undefined && (!Number.isSafeInteger(data.total) || data.total < 0))) {
+      throw new InvalidQuestionPageError();
+    }
+    return items;
+  }
+
   async function listQuestions({ status = "open", project = null, threadKey = null, limit = 100 } = {}, signal, onEarlyError = null) {
     const effectiveLimit = typeof limit === "number" && Number.isFinite(limit) && limit > 0
       ? Math.floor(limit)
@@ -3482,51 +3647,40 @@ export function createMomentoApiClient({
       const seenCursors = new Set();
       const collected = [];
       let cursor = null;
+      let total;
       let truncated = false;
 
       for (let page = 0; ; page += 1) {
         const params = new URLSearchParams(baseParams);
         if (cursor) params.set("cursor", cursor);
         const qs = params.toString();
-        const data = await authedJson(`/api/v1/questions${qs ? `?${qs}` : ""}`, {
+        const response = await authedFetch(`/api/v1/questions${qs ? `?${qs}` : ""}`, {
           method: "GET",
           signal: transport,
           onEarlyError: notifyEarlyError,
         });
-        const pageItems = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+        // Only a valid empty page can remove cached questions. Reject the
+        // whole read if even a later cursor returns a broken response.
+        const data = await readJsonResponse(response, 200);
+        const pageItems = questionPageItems(data);
+        total ??= data.total;
+        if (data.total !== undefined && data.total !== total) throw new InvalidQuestionPageError();
         let addedCount = 0;
         for (const item of pageItems) {
-          const id = item?.id;
-          if (id && seenIds.has(id)) continue;
-          if (id) seenIds.add(id);
+          if (seenIds.has(item.id)) continue;
+          seenIds.add(item.id);
           collected.push(normalizeMomentoQuestion(item));
           addedCount += 1;
         }
-        const nextCursor = typeof data?.next_cursor === "string" && data.next_cursor.trim()
-          ? data.next_cursor.trim()
-          : (typeof data?.nextCursor === "string" && data.nextCursor.trim() ? data.nextCursor.trim() : null);
-        const hasExplicitTotal = typeof data?.total === "number" && Number.isFinite(data.total) && data.total >= 0;
-        const serverIndicatesMore = Boolean(
-          data?.has_more === true
-          || data?.hasMore === true
-          || (hasExplicitTotal && collected.length < data.total),
-        );
-        const serverExplicitlyDone = Boolean(
-          !serverIndicatesMore
-          && (
-            data?.has_more === false
-            || data?.hasMore === false
-            || (hasExplicitTotal && collected.length >= data.total)
-          ),
-        );
-        if (pageItems.length === 0) {
-          if (nextCursor || serverIndicatesMore) {
-            truncated = true;
-          }
-          break;
+        const nextCursor = (data.next_cursor ?? data.nextCursor)?.trim();
+        const hasMore = data.has_more ?? data.hasMore;
+        if ((nextCursor && hasMore === false)
+          || (total !== undefined && (collected.length > total
+            || (collected.length === total && (nextCursor || hasMore))))) {
+          throw new InvalidQuestionPageError();
         }
         if (nextCursor) {
-          if (nextCursor === cursor || seenCursors.has(nextCursor) || addedCount === 0) {
+          if (seenCursors.has(nextCursor) || addedCount === 0) {
             truncated = true;
             break;
           }
@@ -3534,14 +3688,11 @@ export function createMomentoApiClient({
           cursor = nextCursor;
           continue;
         }
-        if (
-          serverIndicatesMore
-          || (!serverExplicitlyDone && page === 0 && !nextCursor && pageItems.length >= effectiveLimit)
-        ) {
-          truncated = true;
-        }
+        truncated = hasMore === true
+          || (total === undefined && hasMore === undefined && page === 0 && pageItems.length >= effectiveLimit);
         break;
       }
+      if (total !== undefined && collected.length !== total) throw new InvalidQuestionPageError();
       Object.defineProperty(collected, "__fetchMeta", {
         value: Object.freeze({
           complete: !truncated,
@@ -3876,7 +4027,15 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     if (typeof id !== "string" || !id.trim()) {
       throw new Error("Question ID is required.");
     }
-    return normalizeMomentoQuestion(await authedJson(`/api/v1/questions/${encodeURIComponent(id.trim())}`, { method: "GET", signal }));
+    const data = await readJsonResponse(
+      await authedFetch(`/api/v1/questions/${encodeURIComponent(id.trim())}`, { method: "GET", signal }),
+      200,
+    );
+    if (!isRecord(data) || isFailedQuestionEnvelope(data)
+      || !validQuestionRow("question" in data ? data.question : data)) {
+      throw new Error("Invalid Momento question detail.");
+    }
+    return normalizeMomentoQuestion(data);
   }
 
   async function uploadQuestionAttachment(id, file, filename = undefined, signal = undefined) {
@@ -4299,11 +4458,13 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     });
     if (!resolvedProject) return emptyFeed();
 
+    let unavailable = 0;
     const readStatus = async (key) => {
       try {
         return await getOrchestratorStatus(key, undefined, signal, onEarlyError);
       } catch (err) {
         if (signal?.aborted || (err?.status !== 404 && !isStatusFetchFailure(err))) throw err;
+        if (isStatusFetchFailure(err)) unavailable++;
         return undefined;
       }
     };
@@ -4332,6 +4493,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       hasCompleteCounts = listed.length < ISSUE_LIST_LIMIT;
     } catch (err) {
       if (isMomentoAuthError(err)) throw err;
+      if (isTransientMomentoSyncError(err)) unavailable++;
     }
 
     let projectLinks;
@@ -4339,6 +4501,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       projectLinks = await listProjectLinks(canonicalProject, signal, onEarlyError);
     } catch (err) {
       if (isMomentoAuthError(err)) throw err;
+      if (isTransientMomentoSyncError(err)) unavailable++;
     }
 
     const allItems = buildFeedItems(status?.issues, fullIssues, status?.workers, canonicalProject);
@@ -4367,6 +4530,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return {
       project: canonicalProject,
       projectThreadLink,
+      ...(unavailable ? { unavailable } : {}),
       allItems,
       scopedItems,
       runningTasks,
@@ -4406,7 +4570,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         eventTypes, intervalMs,
         onEvent: (...args) => notify("onEvent", ...args),
         onOpen: (...args) => notify("onOpen", ...args),
-        onRefresh: () => notify("onRefresh"),
+        onRefresh: (...args) => notify("onRefresh", ...args),
         onError: (error) => notify("onError", error),
       });
       group = { listeners, stop };
@@ -4563,7 +4727,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     if (typeof intervalMs === "number" && Number.isFinite(intervalMs) && intervalMs > 0) {
       pollTimer = setInterval(() => {
         if (!stopped) {
-          onRefresh?.();
+          onRefresh?.("poll");
         }
       }, intervalMs);
       pollTimer?.unref?.();
