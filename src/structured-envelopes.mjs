@@ -1,0 +1,142 @@
+// Never decode text or search arbitrary tool input for a schema marker.
+const forbidden = new Set(["__proto__", "prototype", "constructor"]);
+const unsafeSchemes = new Set(["javascript", "vbscript", "data", "file", "blob"]);
+const eventKinds = new Set(["momento.question.answered", "momento.bridge", "t3.relay", "system.event"]);
+
+function plain(value) {
+  return value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype;
+}
+
+function safeText(text) {
+  if (text.includes("<") || text.includes(">")) return false;
+  for (const char of text) {
+    if (char < " " && char !== "\n" && char !== "\r" && char !== "\t") return false;
+  }
+  const colon = text.indexOf(":");
+  if (colon < 0) return true;
+  const scheme = text.slice(0, colon).trim().toLowerCase()
+    .replaceAll("\t", "").replaceAll("\r", "").replaceAll("\n", "");
+  return !unsafeSchemes.has(scheme);
+}
+
+// Copy enumerable data properties only. Reject accessors, sparse arrays, cycles
+// and unsafe keys even in fields the current renderer does not display.
+function copyData(value, seen) {
+  if (value === null || typeof value === "boolean" || Number.isFinite(value)) return value;
+  if (typeof value === "string" && safeText(value)) return value;
+  const array = Array.isArray(value);
+  if (seen.has(value) || !(array ? Object.getPrototypeOf(value) === Array.prototype : plain(value))) {
+    throw new TypeError("Expected JSON data");
+  }
+  seen.add(value);
+  const result = array ? [] : {};
+  for (const key of Reflect.ownKeys(value)) {
+    if (array && key === "length") continue;
+    const prop = Object.getOwnPropertyDescriptor(value, key);
+    if (typeof key !== "string" || forbidden.has(key) || !safeText(key)
+      || !prop.enumerable || !Object.hasOwn(prop, "value") || (array && key !== String(result.length))) {
+      throw new TypeError("Invalid envelope property");
+    }
+    result[key] = copyData(prop.value, seen);
+  }
+  if (array && result.length !== value.length) throw new TypeError("Sparse array");
+  return Object.freeze(result);
+}
+
+function matches(value, required, optional = []) {
+  return plain(value) && required.every(key => Object.hasOwn(value, key))
+    && Object.keys(value).every(key => required.includes(key) || optional.includes(key));
+}
+
+function strings(value, keys) {
+  return keys.every(key => typeof value[key] === "string" && value[key].trim());
+}
+
+export function validateCardEnvelope(value) {
+  try {
+    const card = copyData(value, new WeakSet());
+    if (!matches(card, ["schema", "kind", "id", "title", "status", "toolName"], ["entryKey", "project", "environmentId"])
+      || card.schema !== "t3.card.v1" || (card.kind !== "question" && card.kind !== "approval")
+      || !strings(card, Object.keys(card))) return null;
+    return card;
+  } catch {
+    return null;
+  }
+}
+
+export function validateEventEnvelope(value) {
+  try {
+    const event = copyData(value, new WeakSet());
+    const sourceKeys = ["threadId", "environmentId", "projectId"];
+    if (!matches(event, ["schema", "kind", "badge", "eventType", "summary", "fields", "source"], ["answers", "attachments"])
+      || event.schema !== "t3.event.v1" || !eventKinds.has(event.kind)
+      || !strings(event, ["badge", "eventType", "summary"])
+      || !matches(event.source, sourceKeys) || !strings(event.source, sourceKeys)
+      || !plain(event.fields)
+      || (Object.hasOwn(event, "answers") && !plain(event.answers) && !Array.isArray(event.answers))
+      || (Object.hasOwn(event, "attachments") && (!Array.isArray(event.attachments) || !event.attachments.every(plain)))) return null;
+    return event;
+  } catch {
+    return null;
+  }
+}
+
+function own(object, key) {
+  if (!object || typeof object !== "object") return undefined;
+  return Object.getOwnPropertyDescriptor(object, key)?.value;
+}
+
+// undefined means absent (legacy eligible), null means present but invalid.
+function envelopeSlot(source, validate) {
+  for (const holder of [source, own(source, "metadata")]) {
+    if (holder && Object.hasOwn(holder, "envelope")) return validate(own(holder, "envelope"));
+  }
+  return undefined;
+}
+
+export function readEventEnvelope(...sources) {
+  for (const source of sources) {
+    for (const slot of [source, own(source, "message"), own(source, "item"),
+      own(source, "projectedItem"), own(own(source, "projectedItem"), "item")]) {
+      const value = envelopeSlot(slot, validateEventEnvelope);
+      if (value !== undefined) return value;
+    }
+  }
+}
+
+function cardSlot(source) {
+  const explicit = envelopeSlot(source, validateCardEnvelope);
+  if (explicit !== undefined) return explicit;
+  const metadata = own(source, "metadata");
+  if (own(metadata, "schema") === "t3.card.v1") return validateCardEnvelope(metadata);
+  for (const holder of [source, metadata]) {
+    const content = own(holder, "structuredContent");
+    // Historical MCP results also use structuredContent without a UI schema.
+    const schema = own(content, "schema");
+    if (typeof schema === "string" && schema.startsWith("t3.")) return validateCardEnvelope(content);
+  }
+  if (own(source, "type") === "momento_card") return validateCardEnvelope(own(source, "data"));
+}
+
+export function readCardEnvelope(source) {
+  const entry = own(source, "entry");
+  const work = own(source, "workEntry") ?? own(entry, "workEntry") ?? entry;
+  const item = own(own(work, "projectedItem"), "item") ?? own(work, "structuredPayload");
+  for (const container of [source, item, work, own(work, "toolCall"), own(source, "toolCall"),
+    own(source, "message"), own(source, "part"), own(source, "item"),
+    own(source, "messagePart"), own(own(source, "projectedItem"), "item")]) {
+    if (!container) continue;
+    for (const result of [container, own(container, "toolResult"), own(container, "result"), own(container, "output")]) {
+      if (!result) continue;
+      const card = cardSlot(result);
+      if (card !== undefined) return card;
+      for (const parts of [own(result, "parts"), own(result, "content")]) {
+        if (!Array.isArray(parts)) continue;
+        for (const part of parts) {
+          const partCard = cardSlot(part);
+          if (partCard !== undefined) return partCard;
+        }
+      }
+    }
+  }
+}

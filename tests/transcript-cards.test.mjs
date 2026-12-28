@@ -158,6 +158,43 @@ function makeFakeDoc() {
   };
 }
 
+test("mo-b2gpks: React tool envelopes mount, refresh and open without reading raw DOM text", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const node = doc.createElement("pre");
+  node.setAttribute("data-tool-name", "momento__ask_user_question");
+  node.setAttribute("data-question-id", "moq-misleading");
+  Object.defineProperty(node, "textContent", { get() { assert.fail("read raw tool text"); } });
+  const result = { structuredContent: {
+    schema: "t3.card.v1", kind: "approval", id: "moa-original", status: "open",
+    title: "Approve change", toolName: "request_approval",
+  } };
+  node.__reactFiber$test = {
+    memoizedProps: { entry: { workEntry: { toolCall: { result } } } },
+  };
+  root.appendChild(node);
+  const opened = [];
+  const options = { doc, onOpenItem: item => opened.push(item) };
+  assert.equal(enhanceTranscriptContainer(root, options), 1);
+  const find = () => root.querySelector("[data-t3-transcript-card]");
+  assert.equal(find().getAttribute("data-t3-transcript-card"), "approval");
+  assert.equal(find().getAttribute("data-t3-card-id"), "moa-original");
+  assert.equal(enhanceTranscriptContainer(root, options), 0);
+  result.structuredContent.id = "moa-new";
+  find().click();
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].id, "moa-new");
+  assert.equal(opened[0].entryKey, "momento:moa-new");
+  result.structuredContent.status = "approved";
+  enhanceTranscriptContainer(root, options);
+  assert.equal(find().getAttribute("data-t3-card-status"), "Approved");
+  find().click();
+  assert.equal(opened.length, 1);
+  result.structuredContent.title = "<script>bad</script>";
+  enhanceTranscriptContainer(root, options);
+  assert.equal(find(), null);
+});
+
 test("detectTranscriptCard recognises Momento questions by tool name and moq id", () => {
   const card = detectTranscriptCard(JSON.stringify({
     question_id: "moq-abc123",
