@@ -240,6 +240,7 @@ function refreshQuestionLinks(doc, card, envelope, liveState, catalogue) {
   const source = live ? { ...live, ...envelope } : envelope;
   const metadata = normaliseQuestionBlockMetadata(source, catalogue, {
     allowQuestionId: Boolean(live || envelope),
+    displayedQuestionId: id,
   });
   const key = JSON.stringify(metadata);
   if (questionMetadata.get(card) === key) return;

@@ -493,6 +493,27 @@ test("mo-b872l4 R4 explicit-parent: the root outranks an intermediate parent on 
   assert.equal(explicit.links[0].href, "t3-thread://v2/hq0/controller");
 });
 
+test("mo-b872l4 R4 open-id: displayed structured ID wins over a conflicting alias and URL", () => {
+  const origin = "https://review.momento.example.test";
+  const catalogue = { momentoOrigin: origin };
+  const envelope = {
+    schema: "t3.card.v1", kind: "question", status: "open", toolName: "momento__ask_user_question",
+    id: "moq-open", question_id: "moq-other", title: "Choose", question_url: origin + "/questions/moq-other",
+  };
+  const expected = origin + "/questions/moq-open";
+  const detected = detectTranscriptCard("", { envelope });
+  const card = buildTranscriptCardElement(makeFakeDoc(), detected, { catalogue });
+  assert.equal(card.querySelector(".t3-transcript-card-id").textContent, "moq-open");
+  assert.equal(card.querySelector(".t3-question-block-link--momento")?.getAttribute("href"), expected);
+  assert.equal(normaliseQuestionBlockMetadata(envelope, catalogue).questionUrl, expected);
+  const foreign = { ...envelope, question_url: "https://foreign.example.test/questions/moq-open" };
+  assert.equal(normaliseQuestionBlockMetadata(foreign, catalogue).questionUrl, null);
+  const live = buildTranscriptCardElement(makeFakeDoc(), { kind: "question", title: "Choose", id: "moq-open" }, {
+    catalogue, liveState: { regularQuestions: [{ id: "moq-open", question_id: "moq-other" }] },
+  });
+  assert.equal(live.querySelector(".t3-question-block-link--momento")?.getAttribute("href"), expected);
+});
+
 test("mo-b872l4 R1: partial answer fields provide the shared question ID", () => {
   const metadata = normaliseQuestionBlockMetadata({
     id: "moq-partial",

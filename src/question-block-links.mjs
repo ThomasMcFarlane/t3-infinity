@@ -23,8 +23,12 @@ function questionHref(fields, { allowId, displayedQuestionId }) {
   const url = fields.question_url ?? fields.questionUrl ?? fields.momento_url ?? fields.momentoUrl ?? fields.url;
   const configuredOrigin = configuredMomentoOrigin(fields.momentoOrigin);
   if (!configuredOrigin) return null;
-  const id = clean(fields.question_id ?? fields.questionId ?? fields.id);
   const displayedId = clean(displayedQuestionId);
+  // Open cards display their required id. An exact live record also carries
+  // that id, while answers use the question fields selected by the renderer.
+  const cardId = clean(fields.id);
+  const id = fields.schema === "t3.card.v1" || (displayedId && displayedId === cardId)
+    ? cardId : clean(fields.question_id ?? fields.questionId ?? fields.id);
   // Legacy answer text may contribute the visible ID, but cannot authorise a link.
   if (displayedId && id && displayedId !== id) return null;
   if (url != null) {
