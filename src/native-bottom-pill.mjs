@@ -2989,6 +2989,24 @@ function renderApprovalIcon(jsx, key = "ap-ico") {
   }, key);
 }
 
+function renderPausedIcon(jsx, key = "paused-ico") {
+  return jsx("svg", {
+    width: "13",
+    height: "13",
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: "2.6",
+    strokeLinecap: "round",
+    "aria-hidden": "true",
+    focusable: "false",
+    children: [
+      jsx("path", { d: "M8 5v14" }, "bar-a"),
+      jsx("path", { d: "M16 5v14" }, "bar-b"),
+    ],
+  }, key);
+}
+
 function renderCheckIcon(jsx, key = "chk-ico") {
   return jsx("svg", {
     width: "9",
@@ -11121,23 +11139,40 @@ export function NativeBottomPill({
         ? "Approvals"
         : "Needs you";
 
-  const staleBanner = effectiveLoadError && hasMomentoItems
+  const pausedReason = typeof effectiveLoadError === "string" && effectiveLoadError.trim()
+    ? effectiveLoadError.trim()
+    : "Momento sync is unavailable.";
+  const pausedControl = effectiveLoadError
     ? jsx("div", {
-      className: "mo-stale t3-np-load-error",
+      className: "t3-np-paused-control",
       role: "status",
       "data-t3-pill-load-error": "true",
       children: [
-        jsx("span", { className: "mo-stale-text t3-np-load-error-text", title: effectiveLoadError, children: "Momento sync paused" }, "txt"),
         jsx("button", {
           type: "button",
-          className: "t3-np-inline-retry",
+          className: `t3-np-paused-button${retrying ? " is-retrying" : ""}`,
+          "data-t3-pill-load-error": "true",
+          "data-t3-pill-paused": "true",
           "data-t3-pill-retry": "true",
           disabled: retrying,
+          "aria-label": retrying ? "Retrying Momento sync" : "Retry Momento sync",
+          "aria-describedby": `t3-np-paused-tooltip-${widgetId}`,
           onClick: handleRetryLoad,
-          children: retrying ? "Retrying…" : "Retry",
-        }, "retry"),
+          children: renderPausedIcon(jsx, "paused"),
+        }, "button"),
+        jsx("div", {
+          id: `t3-np-paused-tooltip-${widgetId}`,
+          className: "t3-np-paused-tooltip",
+          role: "tooltip",
+          "data-t3-pill-paused-tooltip": "true",
+          children: [
+            jsx("strong", { className: "t3-np-load-error-text", title: pausedReason, children: "Momento sync paused" }, "headline"),
+            jsx("span", { className: "t3-np-paused-action", children: retrying ? "Retrying…" : "Click to retry" }, "action"),
+            jsx("span", { className: "t3-np-paused-reason", children: `Reason: ${pausedReason}` }, "reason"),
+          ],
+        }, "tooltip"),
       ],
-    }, "stale")
+    }, "paused-control")
     : null;
 
   /* ---- Render Expanded Panel Content ---- */
@@ -11155,7 +11190,6 @@ export function NativeBottomPill({
       const project = selectedTask.project_key ?? selectedTask.project ?? projectKey;
       const taskTitle = selectedTask.title || selectedTask.id;
       panelChildren = [
-        ...(staleBanner ? [staleBanner] : []),
         jsx("div", {
           className: "ast-qmeta-row",
           children: [
@@ -11189,13 +11223,11 @@ export function NativeBottomPill({
     } else if (renderTab === "input") {
       if (regularQuestions.length === 0) {
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("div", { className: "ast-empty", children: "No open questions in this scope." }, "q-empty"),
         ];
       } else if (!selectedInputQuestion) {
         /* COMPACT QUESTION LIST FIRST (1:1 Momento /embed/pinned-feed parity) */
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("div", {
             className: "ast-list",
             "data-t3-pill-questions-list": "true",
@@ -11351,7 +11383,6 @@ export function NativeBottomPill({
             : "Optional note (sent with your selection)…";
 
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("form", {
             className: "ast-qview mo-question-card",
             "data-t3-pill-question-detail": "true",
@@ -12162,7 +12193,6 @@ export function NativeBottomPill({
       const totalApprovalCards = hostItems.length + momentoApprovals.length;
       if (totalApprovalCards === 0) {
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("div", { className: "ast-empty", children: "No pending approvals in this scope." }, "a-empty"),
         ];
       } else if (!selectedApprovalEntry) {
@@ -12298,7 +12328,6 @@ export function NativeBottomPill({
         });
 
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           ...(errorMessage
             ? [jsx("div", { className: "ast-qerror", role: "alert", children: errorMessage }, "a-err")]
             : []),
@@ -12327,7 +12356,6 @@ export function NativeBottomPill({
           ],
         }, "back");
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("div", {
             className: "ast-qlist is-single",
             "data-t3-pill-approval-detail": "true",
@@ -12997,7 +13025,6 @@ export function NativeBottomPill({
     } else if (renderTab === "own") {
       if (workingRows.length === 0) {
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("div", { className: "ast-empty", children: "No active tasks in this scope." }, "own-empty"),
         ];
       } else {
@@ -13023,7 +13050,6 @@ export function NativeBottomPill({
           ? { href: feedState.projectThreadLink }
           : resolveIssueThreadTarget(primaryTask, context);
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           ...(activeTasks.length ? [
             jsx("div", {
               className: "ast-head mo-project-header",
@@ -13163,12 +13189,10 @@ export function NativeBottomPill({
       /* Waiting tab */
       if (waitingTasks.length === 0) {
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("div", { className: "ast-empty", children: "No waiting tasks in this scope." }, "w-empty"),
         ];
       } else {
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("div", {
             className: "ast-head mo-project-header",
             children: [
@@ -13375,41 +13399,24 @@ export function NativeBottomPill({
     );
   }
 
+  const tabsWithPausedControl = pausedControl && !isDegradedOnly
+    ? (() => {
+      const questionTabIndex = tabItems.findIndex((item) => item?.props?.["data-t3-pill-tab"] === "input");
+      if (questionTabIndex < 0) return [...tabItems, pausedControl];
+      return [
+        ...tabItems.slice(0, questionTabIndex + 1),
+        pausedControl,
+        ...tabItems.slice(questionTabIndex + 1),
+      ];
+    })()
+    : tabItems;
   const barChildren = isDegradedOnly
     ? [
-      jsx("div", {
-        className: "t3-np-degraded-status",
-        role: "status",
-        "data-t3-pill-load-error": "true",
-        children: [
-          jsx("span", { className: "t3-np-degraded-dot", "aria-hidden": "true" }, "dot"),
-          jsx("span", { className: "t3-np-degraded-label", title: effectiveLoadError, children: "Momento unavailable" }, "lbl"),
-          jsx("button", {
-            type: "button",
-            className: "t3-np-inline-retry",
-            "data-t3-pill-retry": "true",
-            disabled: retrying,
-            onClick: handleRetryLoad,
-            children: retrying ? "Retrying…" : "Retry",
-          }, "retry"),
-        ],
-      }, "degraded-status"),
+      ...(pausedControl ? [pausedControl] : []),
       voiceDockNode,
     ]
     : [
-      ...tabItems,
-      ...(isMomentoUnavailable
-        ? [jsx("button", {
-          type: "button",
-          className: "t3-np-inline-retry",
-          "data-t3-pill-load-error": "true",
-          "data-t3-pill-retry": "true",
-          disabled: retrying,
-          title: `Momento unavailable: ${effectiveLoadError}`,
-          onClick: handleRetryLoad,
-          children: retrying ? "Retrying…" : "Retry Momento",
-        }, "inline-retry-momento")]
-        : []),
+      ...tabsWithPausedControl,
       // Inline compact native voice dock: ALWAYS directly right of Approvals and left of collapse chevron.
       voiceDockNode,
       ...(tabItems.length ? [jsx("button", {
@@ -13443,7 +13450,6 @@ export function NativeBottomPill({
         ref: shellRef,
         className: `ast-shell${isWorkingList ? " is-working-list" : ""}${visuallyClosed ? " is-closed" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
         children: [
-          ...(visuallyClosed && staleBanner ? [staleBanner] : []),
           ...(!visuallyClosed
             ? [jsx("div", {
               className: `ast-panel${renderIsWide ? " is-qview" : isWorkingList ? "" : " is-fixed-h"}${effectiveExpanded ? " is-fade" : ""}`,

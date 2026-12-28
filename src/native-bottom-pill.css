@@ -129,7 +129,7 @@
   background: var(--ast-card);
   border: 1px solid var(--ast-hair);
   box-shadow: var(--ast-shadow-open);
-  overflow: hidden;
+  overflow: visible;
   transition:
     border-radius 0.16s cubic-bezier(0.22, 1, 0.36, 1),
     box-shadow 0.16s ease;
@@ -2449,7 +2449,7 @@
   display: flex;
   justify-content: center;
   background: var(--ast-card);
-  overflow-x: hidden;
+  overflow: visible;
 }
 
 /* The panel can grow independently. Keep the strip within the same
@@ -2466,7 +2466,7 @@
   padding: 4px 8px 4px 5px;
   min-height: 36px;
   overflow-x: clip;
-  overflow-y: hidden;
+  overflow-y: visible;
 }
 
 /* Keep space for the live waveform when several counts share the strip. */
@@ -2820,6 +2820,102 @@
   border: 0;
 }
 
+/* Compact Momento outage control. Keep the warning inside the pill so the
+ * sync state never creates a stacked banner above the dock. */
+.t3-native-bottom-pill .t3-np-paused-control {
+  position: relative;
+  z-index: 4;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+}
+
+.t3-native-bottom-pill .t3-np-paused-button {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--ast-amber);
+  color: color-mix(in srgb, var(--ast-amber) 18%, var(--ast-text));
+  cursor: pointer;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ast-amber) 68%, transparent);
+  transition: filter 0.12s ease, transform 0.12s ease;
+}
+
+.t3-native-bottom-pill .t3-np-paused-button:hover:not(:disabled),
+.t3-native-bottom-pill .t3-np-paused-button:focus-visible {
+  filter: brightness(1.08);
+  transform: scale(1.04);
+}
+
+.t3-native-bottom-pill .t3-np-paused-button:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+
+.t3-native-bottom-pill .t3-np-paused-button.is-retrying svg {
+  animation: t3-np-paused-pulse 0.8s ease-in-out infinite alternate;
+}
+
+@keyframes t3-np-paused-pulse {
+  from { opacity: 0.62; }
+  to { opacity: 1; }
+}
+
+.t3-native-bottom-pill .t3-np-paused-tooltip {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  width: min(238px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border: 1px solid var(--ast-hair-strong);
+  border-radius: 9px;
+  background: var(--ast-card);
+  color: var(--ast-text);
+  box-shadow: var(--ast-shadow-open);
+  font-size: 11px;
+  line-height: 1.35;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate3d(0, 4px, 0);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+
+.t3-native-bottom-pill .t3-np-paused-control:hover .t3-np-paused-tooltip,
+.t3-native-bottom-pill .t3-np-paused-control:focus-within .t3-np-paused-tooltip {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+
+.t3-native-bottom-pill .t3-np-paused-tooltip strong {
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.t3-native-bottom-pill .t3-np-paused-action {
+  color: var(--ast-amber-text);
+  font-weight: 600;
+}
+
+.t3-native-bottom-pill .t3-np-paused-tooltip .t3-np-paused-reason {
+  color: var(--ast-muted);
+  min-width: 0;
+}
+
 /* Degraded-only Momento unavailable pill bar (mo-1qcpsl) */
 .t3-native-bottom-pill .t3-np-degraded-status {
   display: inline-flex;
@@ -2879,6 +2975,7 @@
 .t3-native-bottom-pill .ast-btn:focus-visible,
 .t3-native-bottom-pill .mo-icon-link:focus-visible,
 .t3-native-bottom-pill .ast-step-row:focus-visible,
+.t3-native-bottom-pill .t3-np-paused-button:focus-visible,
 .t3-native-bottom-pill .t3-np-inline-retry:focus-visible {
   outline: 2px solid var(--ast-blue);
   outline-offset: 1px;

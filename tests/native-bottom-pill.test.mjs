@@ -1552,21 +1552,25 @@ test("mo-1qcpsl: degraded-only mode hides 0-count tabs/chevron/popover, keeps in
   assert.match(bar.props.className, /\bis-degraded\b/);
   assert.equal(bar.props["data-t3-pill-degraded"], "true");
 
-  const statusNode = findOne(bar, (n) => n.props?.["data-t3-pill-load-error"] === "true");
-  assert.ok(statusNode);
-  assert.equal(statusNode.props.role, "status");
-  assert.ok(findOne(statusNode, (n) => n.props?.className === "t3-np-degraded-dot"));
-  const labelNode = findOne(statusNode, (n) => n.props?.className === "t3-np-degraded-label");
-  assert.equal(labelNode?.props?.children, "Momento unavailable");
-  assert.equal(labelNode?.props?.title, "Failed to fetch");
+  const pausedControl = findOne(bar, (n) => n.props?.className === "t3-np-paused-control");
+  assert.ok(pausedControl);
+  assert.equal(pausedControl.props.role, "status");
+  const pausedButton = findOne(pausedControl, (n) => n.props?.["data-t3-pill-paused"] === "true");
+  assert.ok(pausedButton);
+  assert.equal(findOne(pausedButton, (n) => n.type === "svg")?.props?.children?.length, 2);
+  const pausedTooltip = findOne(pausedControl, (n) => n.props?.["data-t3-pill-paused-tooltip"] === "true");
+  assert.ok(pausedTooltip);
+  assert.equal(findOne(pausedTooltip, (n) => n.type === "strong")?.props?.children, "Momento sync paused");
+  assert.equal(findOne(pausedTooltip, (n) => n.props?.className === "t3-np-paused-action")?.props?.children, "Click to retry");
+  assert.equal(findOne(pausedTooltip, (n) => n.props?.className === "t3-np-paused-reason")?.props?.children, "Reason: Failed to fetch");
 
   const voiceDock = findOne(bar, (n) => n.props?.["data-t3-native-voice-dock"] === "true");
   assert.ok(voiceDock, "inline voice dock must remain mounted in degraded-only mode");
   assert.equal(voiceDock.props["data-voice-dock-active"], "true");
 
-  const retryBtn = findOne(statusNode, (n) => n.props?.["data-t3-pill-retry"] === "true");
+  const retryBtn = findOne(pausedControl, (n) => n.props?.["data-t3-pill-retry"] === "true");
   assert.ok(retryBtn);
-  assert.equal(retryBtn.props.children, "Retry");
+  assert.equal(retryBtn.props["aria-label"], "Retry Momento sync");
 
   // Retry resets auth backoff and recovers to non-zero Momento tabs (Momento hides 0-count tabs).
   shouldFail = false;
@@ -1588,7 +1592,7 @@ test("mo-1qcpsl: degraded-only mode hides 0-count tabs/chevron/popover, keeps in
   host.cleanup();
 });
 
-test("mo-1qcpsl: mixed degraded + local T3 host approvals renders only Approvals tab, inline Retry Momento, voice dock, and chevron", async () => {
+test("mo-1qcpsl: mixed degraded + local T3 host approvals renders only Approvals tab, paused circle, voice dock, and chevron", async () => {
   const host = makeStatefulReact();
   const hostApprovalsStore = createHostApprovalsStore();
   hostApprovalsStore.publishThreadApprovals(
@@ -1637,11 +1641,13 @@ test("mo-1qcpsl: mixed degraded + local T3 host approvals renders only Approvals
   assert.deepEqual(tabs.map((n) => n.props["data-t3-pill-tab"]), ["approval"], "0-count Momento tabs must be hidden");
   assert.equal(tabs[0].props["data-t3-pill-approval-amber"], "true");
 
-  const retryBtn = findOne(bar, (n) => n.props?.["data-t3-pill-retry"] === "true");
+  const pausedControl = findOne(bar, (n) => n.props?.className === "t3-np-paused-control");
+  assert.ok(pausedControl);
+  const retryBtn = findOne(pausedControl, (n) => n.props?.["data-t3-pill-retry"] === "true");
   assert.ok(retryBtn);
   assert.equal(retryBtn.props["data-t3-pill-load-error"], "true");
-  assert.equal(retryBtn.props.children, "Retry Momento");
-  assert.equal(retryBtn.props.title, "Momento unavailable: Failed to fetch");
+  assert.equal(retryBtn.props.children.type, "svg");
+  assert.equal(findOne(pausedControl, (n) => n.props?.className === "t3-np-paused-reason")?.props?.children, "Reason: Failed to fetch");
 
   assert.ok(findOne(bar, (n) => n.props?.["data-t3-native-voice-dock"] === "true"));
   assert.equal(findOne(bar, (n) => n.props?.["data-t3-pill-toggle"] === "true").props["aria-expanded"], "false");
@@ -1716,10 +1722,11 @@ test("mo-1qcpsl: refresh failure with cached Momento items keeps items visible a
   const pausedTree = renderPill();
 
   const errBar = findOne(pausedTree, (n) => n.props?.["data-t3-pill-load-error"] === "true");
-  assert.ok(errBar, "compact sync paused banner must appear when cached items exist");
+  assert.ok(errBar, "compact sync paused control must appear when cached items exist");
   const errTxt = findOne(errBar, (n) => n.props?.className?.includes("t3-np-load-error-text"));
   assert.equal(errTxt?.props?.children, "Momento sync paused");
   assert.equal(errTxt?.props?.title, "Network lost");
+  assert.equal(findOne(errBar, (n) => n.props?.className === "t3-np-paused-reason")?.props?.children, "Reason: Network lost");
   assert.ok(findOne(errBar, (n) => n.props?.["data-t3-pill-retry"] === "true"));
 
   const tabs = findNodes(pausedTree, (n) => Boolean(n.props?.["data-t3-pill-tab"]));
@@ -1786,7 +1793,8 @@ test("mo-1qcpsl R1: Retry in flight stays degraded with disabled Retrying button
     assert.equal(bar?.props?.["data-t3-pill-degraded"], "true");
     const inFlightRetryBtn = findOne(inFlightTree, (n) => n.props?.["data-t3-pill-retry"] === "true");
     assert.equal(inFlightRetryBtn?.props?.disabled, true);
-    assert.equal(inFlightRetryBtn?.props?.children, "Retrying…");
+    assert.equal(inFlightRetryBtn?.props?.["aria-label"], "Retrying Momento sync");
+    assert.match(inFlightRetryBtn?.props?.className ?? "", /is-retrying/);
 
     // Settle Retry with partial failure (questions succeed empty, issues fail) -> stale loadError clears.
     mode = "recover";
