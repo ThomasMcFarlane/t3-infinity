@@ -4224,3 +4224,74 @@ test("R14: singleton array inside args/input preserves allowIdAndStatus=false an
     assert.equal(opened.length, 0, "ID-less card must not dispatch an unrelated approval open");
   }
 });
+
+test("R15: quoted JSON inside question string never overrides outer request ID or supplies missing ID", () => {
+  const quoted = JSON.stringify({ question_id: "moq-plans01", status: "open" });
+
+  // 1. Serialized JSON with explicit outer question_id + quoted JSON in `question` string
+  const cardWithOuter = detectTranscriptCard(JSON.stringify({
+    question_id: "moq-plans02",
+    status: "open",
+    question: quoted,
+  }));
+  assert.ok(cardWithOuter);
+  assert.equal(cardWithOuter.id, "moq-plans02", "quoted JSON in question string must not override outer question_id");
+
+  // 2. Serialized ID-less outer payload with quoted JSON in `question` string
+  const cardIdless = detectTranscriptCard(JSON.stringify({
+    status: "open",
+    question: quoted,
+  }), { toolName: "momento__ask_user_question" });
+  assert.ok(cardIdless);
+  assert.equal(cardIdless.id, null, "quoted JSON in question string must not fabricate ID on ID-less payload");
+
+  // 3. Real nested `question` plain object still extracts its structured ID
+  const cardNestedObj = detectTranscriptCard(JSON.stringify({
+    question: { id: "moq-plans02", title: "Pick rollout plan", status: "open" },
+  }));
+  assert.ok(cardNestedObj);
+  assert.equal(cardNestedObj.id, "moq-plans02");
+
+  // 4. Live React Fiber object with quoted JSON in `question` string
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+  const row1 = doc.createElement("div");
+  const btn1 = doc.createElement("button");
+  btn1.setAttribute("aria-expanded", "false");
+  btn1.textContent = "momento__ask_user_question · Compare plans";
+  btn1.__reactFiber$r15a = {
+    memoizedProps: {
+      toolCall: {
+        name: "momento__ask_user_question",
+        result: { question_id: "moq-plans02", status: "open", question: quoted },
+      },
+    },
+    return: null,
+  };
+  row1.appendChild(btn1);
+  root.appendChild(row1);
+
+  const row2 = doc.createElement("div");
+  const btn2 = doc.createElement("button");
+  btn2.setAttribute("aria-expanded", "false");
+  btn2.textContent = "momento__ask_user_question · ID-less quoted";
+  btn2.__reactFiber$r15b = {
+    memoizedProps: {
+      toolCall: {
+        name: "momento__ask_user_question",
+        result: { status: "open", question: quoted },
+      },
+    },
+    return: null,
+  };
+  row2.appendChild(btn2);
+  root.appendChild(row2);
+
+  enhanceTranscriptContainer(root, { doc });
+  const c1 = row1.querySelector("[data-t3-transcript-card]");
+  const c2 = row2.querySelector("[data-t3-transcript-card]");
+  assert.ok(c1);
+  assert.equal(c1.getAttribute("data-t3-card-id"), "moq-plans02");
+  assert.ok(c2);
+  assert.equal(c2.getAttribute("data-t3-card-id") || null, null);
+});

@@ -185,6 +185,18 @@ const STRUCTURED_CONTAINER_KEYS = [
   "payload",
 ];
 
+// Only envelope/wrapper keys may legitimately contain JSON-stringified payloads.
+// Entity keys (`question`, `approval`, `request`) are prose/display text when strings
+// and must only be traversed as structured containers when they are plain objects.
+const STRUCTURED_STRING_CONTAINER_KEYS = new Set([
+  "result",
+  "output",
+  "data",
+  "structuredContent",
+  "structured_content",
+  "payload",
+]);
+
 function parseStrictJsonValue(text) {
   if (typeof text !== "string") return null;
   const trimmed = text.trim();
@@ -332,7 +344,9 @@ function extractStructuredObjectMeta(val, depth = 0, seen = new WeakSet()) {
     if (!Object.prototype.hasOwnProperty.call(val, key)) continue;
     const rawNested = val[key];
     if (rawNested == null) continue;
-    if (typeof rawNested === "string" || (typeof rawNested === "object" && !Array.isArray(rawNested))) {
+    const isPlainObj = typeof rawNested === "object" && !Array.isArray(rawNested);
+    const isAllowedJsonStr = typeof rawNested === "string" && STRUCTURED_STRING_CONTAINER_KEYS.has(key);
+    if (isPlainObj || isAllowedJsonStr) {
       const nm = extractStructuredObjectMeta(rawNested, depth + 1, seen);
       if (nm) nestedMetas.push(nm);
     }
@@ -1993,7 +2007,11 @@ function inspectFiberValue(val, depth, seen, out, opts = null) {
   for (const key of FIBER_IDENTITY_KEYS) {
     if (Object.prototype.hasOwnProperty.call(val, key)) {
       visitedKeys.add(key);
-      inspectFiberValue(val[key], depth + 1, seen, out, opts);
+      const nestedVal = val[key];
+      if ((key === "question" || key === "approval") && typeof nestedVal === "string") {
+        continue;
+      }
+      inspectFiberValue(nestedVal, depth + 1, seen, out, opts);
       if (out.isToolDiscovery) return;
     }
   }
