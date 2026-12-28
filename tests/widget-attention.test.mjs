@@ -2457,44 +2457,44 @@ test("mo-6do47f: pending atom treats shell flags as subscription hints and parse
   const attention = createWidgetAttentionStore({ storage: makeMemoryStorage() });
   const shellsAtom = makeAtom([
     {
-      environmentId: "hq1",
+      environmentId: "env-beta",
       id: "orch-gamma",
       title: "Gamma Orchestrator",
-      projectId: "proj-gamma-hq1",
+      projectId: "proj-gamma-env-beta",
       updatedAt: 1000,
       source: { archivedAt: null },
     },
     {
-      environmentId: "hq0",
+      environmentId: "env-alpha",
       id: "mcp:launch:g-1",
       title: "Gamma remote worker",
-      projectId: "proj-gamma-hq0",
+      projectId: "proj-gamma-env-alpha",
       hasPendingUserInput: true,
       updatedAt: 2000,
       source: {
         archivedAt: null,
-        metadata: { delegatedFrom: { parentEnvironmentId: "hq1", parentThreadId: "orch-gamma" } },
+        metadata: { delegatedFrom: { parentEnvironmentId: "env-beta", parentThreadId: "orch-gamma" } },
       },
     },
     {
-      environmentId: "hq0",
+      environmentId: "env-alpha",
       id: "mcp:launch:g-2",
       title: "Gamma settled child",
-      projectId: "proj-gamma-hq0",
+      projectId: "proj-gamma-env-alpha",
       updatedAt: 3000,
       source: {
         archivedAt: null,
         settledOverride: "settled",
-        lineage: { delegatedFrom: "hq1:orch-gamma" },
+        lineage: { delegatedFrom: "env-beta:orch-gamma" },
       },
     },
   ]);
-  const connectedAtom = makeAtom(["hq0", "hq1"]);
-  const knownAtom = makeAtom(["hq0", "hq1"]);
+  const connectedAtom = makeAtom(["env-alpha", "env-beta"]);
+  const knownAtom = makeAtom(["env-alpha", "env-beta"]);
   const detailAtom = () => makeAtom(null);
   const projectsAtom = makeAtom([
-    { id: "proj-gamma-hq1", environmentId: "hq1", name: "Gamma", workspaceRoot: "/home/Storage/Projects/repositories/ExampleOrg/Gamma" },
-    { id: "proj-gamma-hq0", environmentId: "hq0", name: "Gamma", workspaceRoot: "/home/Storage/Projects/repositories/ExampleOrg/Gamma" },
+    { id: "proj-gamma-env-beta", environmentId: "env-beta", name: "Gamma", workspaceRoot: "/repos/ExampleOrg/Gamma" },
+    { id: "proj-gamma-env-alpha", environmentId: "env-alpha", name: "Gamma", workspaceRoot: "/repos/ExampleOrg/Gamma" },
   ]);
 
   const pendingAtom = createTrialPendingAtom(
@@ -2510,16 +2510,16 @@ test("mo-6do47f: pending atom treats shell flags as subscription hints and parse
 
   // The flag alone does not identify a request the user can answer.
   const first = registry.get(pendingAtom);
-  assert.equal(first.some((r) => r.threadKey === "hq0:mcp:launch:g-1" && r.kind === "question"), false);
+  assert.equal(first.some((r) => r.threadKey === "env-alpha:mcp:launch:g-1" && r.kind === "question"), false);
 
-  // Open Momento question on settled worker g-2 with lineage.delegatedFrom string -> rolls up to hq1:orch-gamma.
+  // Open Momento question on settled worker g-2 with lineage.delegatedFrom string -> rolls up to env-beta:orch-gamma.
   attention.applyMessage("feed:mo-6do47f", {
     protocol: WIDGET_PROTOCOL,
     type: "t3:widget_attention",
     mode: "replace",
     items: [
       {
-        chatKey: "hq0:mcp:launch:g-2",
+        chatKey: "env-alpha:mcp:launch:g-2",
         state: "needs_input",
         count: 1,
         label: "Question on settled child",
@@ -2527,14 +2527,14 @@ test("mo-6do47f: pending atom treats shell flags as subscription hints and parse
     ],
   });
   const second = registry.get(pendingAtom);
-  assert.equal(second.some((r) => r.threadKey === "hq1:orch-gamma" && r.kind === "widget_attention"), true);
-  assert.equal(second.some((r) => r.threadKey === "hq0:mcp:launch:g-1" && r.kind === "question"), false);
+  assert.equal(second.some((r) => r.threadKey === "env-beta:orch-gamma" && r.kind === "widget_attention"), true);
+  assert.equal(second.some((r) => r.threadKey === "env-alpha:mcp:launch:g-1" && r.kind === "question"), false);
 
   // M2: Synthetic shell-pending entry must NOT trigger hasOpenPendingQuestion (never blocks settle).
-  assert.equal(hasOpenPendingQuestion("hq0:mcp:launch:g-1"), false);
-  assert.equal(hasOpenPendingQuestion({ environmentId: "hq0", threadId: "mcp:launch:g-1" }), false);
-  // Real widget_attention rolled up to hq1:orch-gamma DOES block settle.
-  assert.equal(hasOpenPendingQuestion("hq1:orch-gamma"), true);
+  assert.equal(hasOpenPendingQuestion("env-alpha:mcp:launch:g-1"), false);
+  assert.equal(hasOpenPendingQuestion({ environmentId: "env-alpha", threadId: "mcp:launch:g-1" }), false);
+  // Real widget_attention rolled up to env-beta:orch-gamma DOES block settle.
+  assert.equal(hasOpenPendingQuestion("env-beta:orch-gamma"), true);
 
   // M2: Flipping hasPendingUserInput from true -> false clears synthetic entry immediately (no ghost).
   registry.set(shellsAtom, [
@@ -2543,10 +2543,10 @@ test("mo-6do47f: pending atom treats shell flags as subscription hints and parse
     )),
     // Settled thread with stale hasPendingUserInput flag must NOT get a synthetic entry.
     {
-      environmentId: "hq0",
+      environmentId: "env-alpha",
       id: "mcp:launch:g-settled-flag",
       title: "Settled with stale flag",
-      projectId: "proj-gamma-hq0",
+      projectId: "proj-gamma-env-alpha",
       hasPendingUserInput: true,
       settledOverride: "settled",
       updatedAt: 4000,
@@ -2554,8 +2554,8 @@ test("mo-6do47f: pending atom treats shell flags as subscription hints and parse
     },
   ]);
   const third = registry.get(pendingAtom);
-  assert.equal(third.some((r) => r.threadKey === "hq0:mcp:launch:g-1"), false, "synthetic flag entry clears when flag flips off");
-  assert.equal(third.some((r) => r.threadKey === "hq0:mcp:launch:g-settled-flag"), false, "settled thread gets no synthetic entry");
+  assert.equal(third.some((r) => r.threadKey === "env-alpha:mcp:launch:g-1"), false, "synthetic flag entry clears when flag flips off");
+  assert.equal(third.some((r) => r.threadKey === "env-alpha:mcp:launch:g-settled-flag"), false, "settled thread gets no synthetic entry");
   pendingAtom.dispose?.();
 });
 

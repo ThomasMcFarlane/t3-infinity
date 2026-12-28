@@ -438,28 +438,85 @@ function waitingCardKind(item, liveRunIds, lastUserAction) {
   return null;
 }
 
-function readThreadRequests(thread, projection, expired, closedId) {
+function requestVersion(request, fallbackTime) {
+  return {
+    time: millis(request.resolvedAt ?? request.updatedAt ?? fallbackTime ?? request.createdAt),
+    revision: request.revision,
+  };
+}
+
+function newerRequest(a, b) {
+  if (Number.isFinite(a.revision) && Number.isFinite(b.revision)) return a.revision > b.revision;
+  return a.time > b.time;
+}
+
+// A thread refresh does not advance the version of a pending request.
+// Keep the closure even after a newer version appears, since either stream
+// can fall back to the old version again.
+function runtimeRequestOpen(history, key, version, closed, expiresAt, expired) {
+  const prior = history.get(key);
+  if (prior?.closed && !newerRequest(version, prior.closed)) return false;
+  if (closed) {
+    if (!prior?.active || !newerRequest(prior.active, version)) history.set(key, { closed: version });
+    return false;
+  }
+  const active = prior?.active && !newerRequest(version, prior.active) ? prior.active : null;
+  const deadline = active?.expiresAt ?? (active && newerRequest(active, version) ? null : expiresAt);
+  if (deadline != null && expired({ expiresAt: deadline })) {
+    history.set(key, { closed: { time: deadline, revision: active?.revision ?? version.revision } });
+    return false;
+  }
+  if ((prior || deadline != null) && (!active || active.expiresAt !== deadline)) {
+    history.set(key, { closed: prior?.closed, active: { ...(active ?? version), expiresAt: deadline } });
+  }
+  return true;
+}
+
+function readThreadRequests(thread, projection, expired, history, extracted) {
   const sources = new Map();
   const add = (id, kind, createdAt) => {
     if (kind) sources.set(id, { id, kind, createdAt: millis(createdAt) || 0 });
   };
   const summary = thread.source?.pendingRuntimeRequest;
-  // An omission is meaningful only once detail has caught up. A matching
-  // explicit response takes precedence even if the snapshots have no dates.
-  const detailTime = millis(projection?.updatedAt ?? projection?.thread?.updatedAt);
-  const requestTime = millis(summary?.createdAt ?? summary?.updatedAt ?? thread.updatedAt);
-  if (summary?.id && summary.id !== closedId && (!summary.status || summary.status === "pending")
-    && (!projection || (requestTime > detailTime && !projection.runtimeRequests.some(r => r.id === summary.id)))
-    && !expired(summary)) {
-    add(summary.id, runtimeKind(summary), summary.createdAt);
+  const detailTime = projection?.updatedAt ?? projection?.thread?.updatedAt;
+  const deadlines = new Map();
+  for (const item of [...extracted.approvals, ...extracted.userInputs]) {
+    if (item.expiresAt != null) deadlines.set(item.requestId, attentionExpiry(item));
   }
-  if (!projection) return sources;
-  for (const request of projection.runtimeRequests) {
-    if (request.id && request.status === "pending" && !expired(request)
-      && (request.id !== summary?.id || !expired(summary))) {
+  const observe = (request, version, closed, deadline) => {
+    const key = JSON.stringify([thread.ref.environmentId, thread.id, request.id]);
+    if (runtimeRequestOpen(history, key, version, closed, deadline, expired)) {
       add(request.id, runtimeKind(request), request.createdAt);
     }
+  };
+  const summaryVersion = summary?.id && requestVersion(summary);
+  const summaryClosed = summary?.status && summary.status !== "pending";
+  let matched = false;
+  for (const request of projection?.runtimeRequests ?? empty) {
+    if (!request.id) continue;
+    const closed = request.status !== "pending";
+    const version = requestVersion(request, closed ? detailTime : undefined);
+    let deadline = attentionExpiry(request) ?? deadlines.get(request.id);
+    if (summary?.id === request.id) {
+      matched = true;
+      if (newerRequest(summaryVersion, version)) {
+        // The response still closes its own version if the shell later rolls back.
+        if (closed) observe(request, version, true, null);
+        observe(summary, summaryVersion, summaryClosed, attentionExpiry(summary));
+        continue;
+      }
+      if (!newerRequest(version, summaryVersion)) deadline ??= attentionExpiry(summary);
+    }
+    observe(request, version, closed, deadline);
   }
+  if (summary?.id && !matched) {
+    // Only a detail snapshot that has caught up can close by omission.
+    const time = millis(summary.updatedAt ?? summary.createdAt ?? thread.updatedAt);
+    const omitted = projection && !(time > millis(detailTime));
+    const version = omitted && detailTime != null ? { ...summaryVersion, time: millis(detailTime) } : summaryVersion;
+    observe(summary, version, omitted || summaryClosed, attentionExpiry(summary));
+  }
+  if (!projection) return sources;
   const lastUserMessage = projection.messages.reduce((latest, message) =>
     message.role === "user" && message.createdBy === "user" && message.scheduledTaskId === undefined
       ? Math.max(latest, millis(message.updatedAt)) : latest, -Infinity);
@@ -630,9 +687,9 @@ export function createTrialPendingAtom(
       }
     });
   };
-  // A detail stream may restart while its shell still advertises the request
-  // that just closed. Remember that identity only for the life of the summary.
-  const closedSummaries = new Map();
+  // List membership and detail streams can reset independently. Keep only
+  // request versions and deadlines, scoped to this atom's lifetime.
+  const requestHistory = new Map();
   let previous = [];
   const pendingAtom = makeAtom(get => {
     get(expiryAtom);
@@ -718,20 +775,13 @@ export function createTrialPendingAtom(
       }
     }
     if (metadataChanged) notifyThreadMetadataChanged();
-    for (const [key, { id, environmentId }] of closedSummaries) {
-      // Connectivity and list membership arrive independently. Only a
-      // returned shell can acknowledge that its advertised request changed.
-      const shell = shellByKey.get(key);
-      if (connected.has(environmentId) && shell?.source && "pendingRuntimeRequest" in shell.source
-        && shell.source.pendingRuntimeRequest?.id !== id) closedSummaries.delete(key);
-    }
     const cardsByThread = Map.groupBy(visibleCards, card => card.threadKey);
     const globalApprovalEntries = [];
     for (const [key, thread] of watched) {
       if (isShellSettled(thread)) continue;
       const projection = get(detailAtom(thread.ref))?.projection;
-      const summaryId = thread.source?.pendingRuntimeRequest?.id;
-      const threadReqs = readThreadRequests(thread, projection, expired, closedSummaries.get(key)?.id);
+      const extracted = extractProjectionApprovals(projection);
+      const threadReqs = readThreadRequests(thread, projection, expired, requestHistory, extracted);
       if (!projection) {
         // Flags start a detail subscription. Only a concrete request or a
         // mounted actionable card can make the thread pending.
@@ -739,7 +789,6 @@ export function createTrialPendingAtom(
           if (!expired(card)) requests.set(card.key, card);
         }
       } else {
-        const extracted = extractProjectionApprovals(projection);
         const threadTitle = projection?.thread?.title ?? thread.title ?? null;
         const baseMeta = {
           chatKey: key,
@@ -751,30 +800,19 @@ export function createTrialPendingAtom(
           isResponding: false,
         };
         for (const approval of extracted.approvals) {
-          if (!threadReqs.has(approval.requestId) || expired(approval)) {
-            threadReqs.delete(approval.requestId);
-            continue;
-          }
+          if (!threadReqs.has(approval.requestId)) continue;
           const item = serialiseHostApproval(approval, baseMeta);
           if (item) globalApprovalEntries.push({ item, bridged: null });
         }
         for (const userInput of extracted.userInputs) {
           const bridged = serialiseApprovalUserInput(userInput, baseMeta);
-          if (!threadReqs.has(userInput.requestId) || expired(userInput)) {
-            threadReqs.delete(userInput.requestId);
-            continue;
-          }
+          if (!threadReqs.has(userInput.requestId)) continue;
           if (!bridged) continue;
           // The pill bridges permission prompts into its Approvals tab.
           // Keep the native request kind for navigation to the response.
           const request = threadReqs.get(userInput.requestId);
           if (request) request.isApproval = true;
           globalApprovalEntries.push({ item: bridged.item, bridged });
-        }
-        if (summaryId && !threadReqs.has(summaryId)) {
-          closedSummaries.set(key, { id: summaryId, environmentId: thread.ref.environmentId });
-        } else {
-          closedSummaries.delete(key);
         }
       }
       for (const request of threadReqs.values()) {

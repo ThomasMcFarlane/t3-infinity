@@ -503,7 +503,7 @@ function resolveTarget(rawTarget, { defaultChatKey = null, resolveThreadId = nul
   return null;
 }
 
-function normaliseAttentionItemId(value) {
+export function normaliseAttentionItemId(value) {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   if (
@@ -1217,6 +1217,7 @@ export function createWidgetAttentionStore({
       resolveThreadId: overrideResolver = null,
       fallbackSourceId = null,
       sourceIds = null,
+      openedItemId = null,
     } = {},
   ) {
     const parsed = parseWidgetAttentionMessage(data, {
@@ -1250,6 +1251,16 @@ export function createWidgetAttentionStore({
         continue;
       }
 
+      // Only an explicit live open event can undo a targeted response.
+      // Snapshot refreshes and sibling updates must still filter closed IDs.
+      const opened = normaliseAttentionItemId(openedItemId);
+      if (opened && (item.members ?? [item]).some(member => member.itemId === opened)) {
+        const key = identity(item, opened);
+        for (const [sid, closed] of closedBySource) {
+          if (allowedSources && !allowedSources.has(sid)) continue;
+          if (closed.delete(key) && !closed.size) closedBySource.delete(sid);
+        }
+      }
       // state === "needs_input": update any existing source tracking this target,
       // and ensure the fallback source records it if none currently track it.
       let matchedExisting = false;

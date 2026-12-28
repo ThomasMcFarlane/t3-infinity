@@ -170,12 +170,19 @@ def run_cases(post, origin, theme):
     expect('shell("first")', None)
     expect("setRows([])", "absent", "absent")
     expect('shell("first")', None)
+    expect('show([request("first")],500)', None)
+    expect("detail(null)", None)
     expect('show([],1000);shell("later",false,2000)', "input")
     expect("detail(null)", "input")
     expect('show([request("later",2000)],3000)', "input")
     expect('shell("later",true,2000)', "absent")
-    expect('shell("timed");show([{...request("timed"),expiresAt:Date.now()+1500}])', "input")
+    expect('shell("timed",false,4000);show([{...request("timed",4000),expiresAt:Date.now()+1500}],4500)', "input")
     expect("void 0", None)
+    expect("detail(null)", None)
+    expect('shell("offline",false,5000);show([{...request("offline",5000),expiresAt:Date.now()+1500}],5500)', "input")
+    expect("detail(null)", "input")
+    expect("void 0", None)
+    expect('shell("offline",false,5000)', None)
 
 
 def run(client, post):

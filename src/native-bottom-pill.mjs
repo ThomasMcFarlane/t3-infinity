@@ -88,6 +88,7 @@ import {
   WIDGET_PROTOCOL,
   getHostThreadIdResolver,
   getWidgetAttentionStore,
+  normaliseAttentionItemId,
 } from "./widget-attention.mjs";
 import {
   consumeTranscriptJump,
@@ -7627,7 +7628,7 @@ export function NativeBottomPill({
     };
   }, [hostApprovalsStore, chatKey]);
 
-  const publishAttentionPatch = useCallback((items) => {
+  const publishAttentionPatch = useCallback((items, { sourceIds = null, openedItemId = null } = {}) => {
     if (!effectiveAttentionStore || !Array.isArray(items) || items.length === 0) return;
     const message = {
       protocol: WIDGET_PROTOCOL,
@@ -7646,9 +7647,11 @@ export function NativeBottomPill({
         effectiveAttentionStore.patchTargetAcrossSources(message, {
           defaultChatKey: null,
           resolveThreadId: resolver,
-          fallbackSourceId: widgetId,
+          fallbackSourceId: sourceIds ? null : widgetId,
+          sourceIds,
+          openedItemId,
         });
-      } else if (typeof effectiveAttentionStore.applyMessage === "function") {
+      } else if (!sourceIds && typeof effectiveAttentionStore.applyMessage === "function") {
         effectiveAttentionStore.applyMessage(widgetId, message, {
           defaultChatKey: null,
           resolveThreadId: resolver,
@@ -7734,34 +7737,38 @@ export function NativeBottomPill({
     };
   }, [resolveThreadId, effectiveAttentionStore, threadId, chatKey]);
 
-  const syncQuestionRemovalToAttention = useCallback((removedQuestion, remainingQuestions) => {
+  const syncQuestionRemovalToAttention = useCallback((removedQuestion) => {
+    const itemId = normaliseAttentionItemId(removedQuestion?.id);
+    if (!itemId) return;
     const targetFields = resolveQuestionAttentionTargetFields(removedQuestion);
     const canonical = resolveCanonicalAttentionTarget(targetFields);
     if (!canonical) return;
-    const nowMsVal = Date.now();
-    const remainingForTarget = (Array.isArray(remainingQuestions) ? remainingQuestions : EMPTY_LIST).filter((q) => {
-      if (!q || (q.status && q.status !== "open")) return false;
-      if (isApprovalQuestion(q) && isApprovalExpired(q, nowMsVal)) return false;
-      const fields = resolveQuestionAttentionTargetFields(q);
-      return resolveCanonicalAttentionTarget(fields)?.key === canonical.key;
-    });
-    if (remainingForTarget.length > 0) {
-      const rebuilt = buildQuestionAttentionItemForTarget(remainingForTarget, canonical.baseTarget, nowMsVal);
-      if (rebuilt) {
-        publishAttentionPatch([rebuilt]);
-        return;
-      }
+    // Legacy feeds sometimes carry only a label and count. Supply member IDs
+    // solely to those sources when the local questions match that aggregate.
+    const legacy = effectiveAttentionStore?.getSnapshot?.().filter(entry =>
+      !entry.itemId && !entry.members && !entry.itemSourceThreadKeys
+      && entry.label && entry.label === removedQuestion.title
+      && resolveCanonicalAttentionTarget(entry)?.key === canonical.key);
+    if (legacy?.length) {
+      const others = rawQuestionsRef.current.filter(q => q.id !== itemId
+        && resolveCanonicalAttentionTarget(resolveQuestionAttentionTargetFields(q))?.key === canonical.key);
+      const group = buildQuestionAttentionItemForTarget([removedQuestion, ...others], canonical.baseTarget);
+      const sources = legacy.filter(entry => entry.count === group?.count && entry.state === group.state);
+      if (sources.length) publishAttentionPatch([group], { sourceIds: sources.map(entry => entry.sourceId) });
     }
+    // The attention feed can already contain siblings missing from the pill.
+    // Let each source remove just this member from its current snapshot.
     publishAttentionPatch([{
       ...canonical.baseTarget,
+      itemId,
       state: "none",
     }]);
-  }, [publishAttentionPatch, resolveCanonicalAttentionTarget]);
+  }, [effectiveAttentionStore, publishAttentionPatch, resolveCanonicalAttentionTarget]);
 
-  const syncQuestionOpenedToAttention = useCallback((openedQuestion, currentQuestions) => {
+  const syncQuestionOpenedToAttention = useCallback((openedQuestion, currentQuestions, openedItemId = null) => {
     const nowMsVal = Date.now();
     if (isApprovalQuestion(openedQuestion) && isApprovalExpired(openedQuestion, nowMsVal)) {
-      syncQuestionRemovalToAttention(openedQuestion, currentQuestions);
+      syncQuestionRemovalToAttention(openedQuestion);
       return;
     }
     const targetFields = resolveQuestionAttentionTargetFields(openedQuestion);
@@ -7778,7 +7785,7 @@ export function NativeBottomPill({
       : [openedQuestion, ...matching];
     const rebuilt = buildQuestionAttentionItemForTarget(combined, canonical.baseTarget, nowMsVal);
     if (rebuilt) {
-      publishAttentionPatch([rebuilt]);
+      publishAttentionPatch([rebuilt], { openedItemId });
     }
   }, [publishAttentionPatch, resolveCanonicalAttentionTarget, syncQuestionRemovalToAttention]);
 
@@ -9086,7 +9093,7 @@ export function NativeBottomPill({
               return next;
             });
             if (removed && typeof removed === "object") {
-              syncQuestionRemovalToAttention(removed, nextList);
+              syncQuestionRemovalToAttention(removed);
             }
           }
           requestLiveRefresh(ac.signal, { questionsOnly: true });
@@ -9157,7 +9164,7 @@ export function NativeBottomPill({
             // in-flight refresh started before this SSE event cannot drop the
             // newly opened question, without superseding in-flight error handling.
             lastQuestionsSeqRef.current = Math.max(lastQuestionsSeqRef.current, refreshSeqRef.current);
-            syncQuestionOpenedToAttention(syntheticQuestion, nextList);
+            syncQuestionOpenedToAttention(syntheticQuestion, nextList, qId);
           } else if (mergedTarget.thread_key || mergedTarget.thread_link || mergedTarget.chat_key || mergedTarget.project) {
             syncQuestionOpenedToAttention(mergedTarget, rawQuestionsRef.current);
           }
@@ -9370,14 +9377,11 @@ export function NativeBottomPill({
       (q) => q?.id && isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs) && !clearedExpiredApprovalIdsRef.current.has(q.id),
     );
     if (expiredNow.length === 0) return;
-    const activeRemaining = rawQuestions.filter(
-      (q) => q && (!q.status || q.status === "open") && !(isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs)),
-    );
     for (const expired of expiredNow) {
       clearedExpiredApprovalIdsRef.current.add(expired.id);
-      syncQuestionRemovalToAttention(expired, activeRemaining);
+      syncQuestionRemovalToAttention(expired);
     }
-  }, [disableLiveUpdates, scopedQuestionsAll, rawQuestions, effectiveNowMs, syncQuestionRemovalToAttention]);
+  }, [disableLiveUpdates, scopedQuestionsAll, effectiveNowMs, syncQuestionRemovalToAttention]);
 
   const expiredMomentoApprovals = useMemoHook(
     () => visibleRawQuestions.filter((q) => isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs)),
@@ -10814,7 +10818,7 @@ export function NativeBottomPill({
     const remaining = rawQuestionsRef.current.filter((q) => q.id !== question.id);
     rawQuestionsRef.current = remaining;
     setRawQuestions(remaining);
-    syncQuestionRemovalToAttention(question, remaining);
+    syncQuestionRemovalToAttention(question);
     return true;
   }, [recordSettledQuestion, cancelDraftTimersForQuestion, syncQuestionRemovalToAttention]);
 
@@ -10965,7 +10969,7 @@ export function NativeBottomPill({
       const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
       rawQuestionsRef.current = nextQuestions;
       setRawQuestions(nextQuestions);
-      syncQuestionRemovalToAttention(question, nextQuestions);
+      syncQuestionRemovalToAttention(question);
       const qTarget = resolveQuestionThreadTarget(question);
       publishHostQuestionSync({
         kind: "answered",
@@ -11070,7 +11074,7 @@ export function NativeBottomPill({
       const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
       rawQuestionsRef.current = nextQuestions;
       setRawQuestions(nextQuestions);
-      syncQuestionRemovalToAttention(question, nextQuestions);
+      syncQuestionRemovalToAttention(question);
       const qTarget = resolveQuestionThreadTarget(question);
       publishHostQuestionSync({
         kind: "dismissed",
@@ -11218,7 +11222,7 @@ export function NativeBottomPill({
       const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
       rawQuestionsRef.current = nextQuestions;
       setRawQuestions(nextQuestions);
-      syncQuestionRemovalToAttention(question, nextQuestions);
+      syncQuestionRemovalToAttention(question);
       const qTarget = resolveQuestionThreadTarget(question);
       publishHostQuestionSync({
         kind: "answered",

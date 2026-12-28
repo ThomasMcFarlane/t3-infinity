@@ -127,6 +127,108 @@ const summaryRow = (id, extra = {}) => ({
   ...row, source: { pendingRuntimeRequest: { id, kind: "user_input", ...extra } },
 });
 
+const datedDetail = (request, updatedAt) => ({
+  projection: { ...projection([request]).projection, updatedAt: { epochMilliseconds: updatedAt } },
+});
+
+test("resolution survives stale detail, partial sources and sibling summaries across reconnect", t => {
+  const a = { id: "a", kind: "user_input", status: "pending", createdAt: 500 };
+  const shell = summaryRow("a", a);
+  const f = fixture(t, [shell]);
+  assert.equal(f.read()[0].id, "a");
+  f.detail.value = datedDetail({ ...a, status: "resolved", resolvedAt: 2000 }, 2000);
+  assert.deepEqual(f.read(), []);
+  f.shells.value = [{ ...row, source: {} }];
+  assert.deepEqual(f.read(), []);
+  f.detail.value = null;
+  f.connected.value = [];
+  f.shells.value = [];
+  assert.deepEqual(f.read(), []);
+  f.connected.value = ["one"];
+  assert.deepEqual(f.read(), []);
+  f.shells.value = [shell];
+  assert.deepEqual(f.read(), []);
+  for (const time of [1000, 2000, undefined]) {
+    f.detail.value = time ? datedDetail(a, time) : projection([{ ...a, createdAt: undefined }]);
+    assert.deepEqual(f.read(), []);
+    f.detail.value = null;
+    assert.deepEqual(f.read(), []);
+  }
+  f.shells.value = [summaryRow("b", { createdAt: 3000 })];
+  assert.equal(f.read()[0].id, "b");
+  f.shells.value = [shell, { ...shell, environmentId: "two" }];
+  f.connected.value = ["one", "two"];
+  assert.deepEqual(f.read().map(r => r.threadKey), ["two:a"]);
+  f.shells.value = [summaryRow("a", { createdAt: 3000 })];
+  assert.equal(f.read()[0].id, "a");
+  f.shells.value = [shell];
+  assert.deepEqual(f.read(), []);
+  f.detail.value = datedDetail({ ...a, updatedAt: 4000 }, 4000);
+  assert.equal(f.read()[0].id, "a");
+  f.detail.value = null;
+  assert.deepEqual(f.read(), []);
+});
+
+test("a newer summary does not mask resolution of an older version of the same ID", t => {
+  const f = fixture(t, [summaryRow("a", { createdAt: 3000 })]);
+  f.detail.value = datedDetail({ id: "a", status: "resolved", resolvedAt: 2000 }, 2000);
+  assert.equal(f.read()[0].id, "a");
+  f.detail.value = null;
+  f.shells.value = [summaryRow("a", { createdAt: 1000 })];
+  assert.deepEqual(f.read(), []);
+});
+
+test("only a newer revision can reopen the same undated request in detail", t => {
+  const f = fixture(t);
+  const a = { id: "a", kind: "user_input", status: "pending" };
+  f.detail.value = projection([{ ...a, status: "resolved", revision: 2 }]);
+  assert.deepEqual(f.read(), []);
+  for (const revision of [1, 2, undefined, 3]) {
+    f.detail.value = projection([{ ...a, revision }]);
+    assert.equal(f.read().length, revision === 3 ? 1 : 0);
+  }
+});
+
+test("detail expiry wakes the remaining summary and rejects replays after disconnection", t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  const f = fixture(t, [summaryRow("a", { createdAt: 500 })]);
+  f.detail.value = datedDetail({
+    id: "a", kind: "user_input", status: "pending", createdAt: 500, expiresAt: 2000,
+  }, 900);
+  assert.equal(f.read().length, 1);
+  f.detail.value = null;
+  assert.equal(f.read().length, 1);
+  t.mock.timers.tick(1000);
+  assert.equal(f.writes.length, 1);
+  assert.deepEqual(f.read(), []);
+  f.shells.value = [summaryRow("a", { createdAt: 500 })];
+  assert.deepEqual(f.read(), []);
+  f.shells.value = [summaryRow("a", { createdAt: 2001 })];
+  assert.equal(f.read().length, 1);
+});
+
+test("a newer request replaces a learned deadline without inheriting stale expiry", t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  const f = fixture(t, [summaryRow("a", { createdAt: 500 })]);
+  const old = { id: "a", kind: "user_input", status: "pending", createdAt: 500, expiresAt: 1500 };
+  f.detail.value = datedDetail(old, 900);
+  assert.equal(f.read().length, 1);
+  f.shells.value = [summaryRow("a", { createdAt: 1100 })];
+  assert.equal(f.read().length, 1);
+  f.detail.value = null;
+  assert.equal(f.read().length, 1);
+  t.mock.timers.tick(500);
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.read().length, 1);
+  f.detail.value = datedDetail({ ...old, createdAt: 1100, expiresAt: 2000 }, 1600);
+  assert.equal(f.read().length, 1);
+  f.detail.value = null;
+  assert.equal(f.read().length, 1);
+  t.mock.timers.tick(500);
+  assert.equal(f.writes.length, 1);
+  assert.deepEqual(f.read(), []);
+});
+
 test("connection and partial list updates do not acknowledge closed request IDs", t => {
   for (const offline of [true, false]) {
     const f = fixture(t, [summaryRow("old")]);
