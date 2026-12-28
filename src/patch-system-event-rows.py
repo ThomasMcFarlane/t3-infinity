@@ -67,7 +67,7 @@ def transform_system_event_rows(code: str) -> str:
         f"jsx:{jsx_var},"
         f"row:{row_var},"
         f"note:{note_var},"
-        f"parsedMessage:{attr_fn}({row_var}.message),"
+        f"parseMessage:()=>{attr_fn}({row_var}.message),"
         f"renderAutomation:()=>(0,{jsx_var}.jsx)({auto_comp},{{row:{row_var},note:{note_var}}}),"
         f"renderUser:()=>(0,{jsx_var}.jsx)({user_comp},{{row:{row_var},note:{note_var}}})"
         f"}})"

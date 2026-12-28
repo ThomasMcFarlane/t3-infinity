@@ -7,66 +7,87 @@ export function truncateInline(value, maxLen = MAX_SUMMARY_LENGTH) {
   return `${collapsed.slice(0, maxLen - 1).trimEnd()}…`;
 }
 
-function formatAnswerValue(val, depth = 0) {
-  if (val === null || val === undefined) return "";
-  if (typeof val === "string") return val.trim();
-  if (typeof val === "number" || typeof val === "boolean") return String(val);
-  if (depth >= MAX_ANSWER_DEPTH) return "[…]";
-  if (Array.isArray(val)) {
-    return val.map((item) => formatAnswerValue(item, depth + 1)).filter(Boolean).join(", ");
-  }
-  if (typeof val === "object") {
-    const hasWidgetShape =
-      Object.prototype.hasOwnProperty.call(val, "selected_labels") ||
-      Object.prototype.hasOwnProperty.call(val, "selected_option_ids") ||
-      Object.prototype.hasOwnProperty.call(val, "free_text");
-    if (hasWidgetShape) {
-      const labels = Array.isArray(val.selected_labels)
-        ? val.selected_labels.map((item) => formatAnswerValue(item, depth + 1)).filter(Boolean)
-        : [];
-      const optionIds = labels.length === 0 && Array.isArray(val.selected_option_ids)
-        ? val.selected_option_ids.map((item) => formatAnswerValue(item, depth + 1)).filter(Boolean)
-        : [];
-      const chosen = labels.length > 0 ? labels : optionIds;
-      const freeText = typeof val.free_text === "string" ? val.free_text.trim() : "";
-      const parts = [];
-      if (chosen.length > 0) parts.push(chosen.join(", "));
-      if (freeText) parts.push(freeText);
-      return parts.join(" · ");
-    }
-    try {
-      return JSON.stringify(val);
-    } catch {
-      return "[object]";
-    }
-  }
-  return String(val);
+function answerText(value) {
+  if (typeof value === "string") return value.trim();
+  return typeof value === "number" || typeof value === "boolean" ? String(value) : "";
 }
 
-/**
- * Summarise parsed JSON or raw answer content into a concise single-line string.
- */
-export function summariseAnswers(answers, rawAnswers = "") {
-  if (answers !== undefined && answers !== null) {
-    if (typeof answers === "string") {
-      return truncateInline(answers);
-    }
-    if (typeof answers === "number" || typeof answers === "boolean") {
-      return String(answers);
-    }
-    if (Array.isArray(answers)) {
-      const joined = answers.map((item) => formatAnswerValue(item, 1)).filter(Boolean).join(", ");
-      return truncateInline(joined || `${answers.length} items`);
-    }
-    if (typeof answers === "object") {
-      const entries = Object.entries(answers);
-      if (entries.length === 0) return "{}";
-      const parts = entries.map(([k, v]) => {
-        const formatted = formatAnswerValue(v, 1);
-        return formatted ? `${k}: ${formatted}` : `${k}: ""`;
-      });
-      return truncateInline(parts.join(", "));
-    }
+function answerValue(value, depth = 0) {
+  if (Array.isArray(value)) {
+    if (depth >= MAX_ANSWER_DEPTH) return { labels: [], text: "[…]" };
+    const labels = value.flatMap((item) => {
+      const part = answerValue(item, depth + 1);
+      return [...part.labels, part.text].filter(Boolean);
+    });
+    return { labels, text: "" };
   }
-  return truncateInline(rawAnswers);
+  const labels = Array.isArray(value?.selected_labels)
+    ? value.selected_labels.map(answerText).filter(Boolean)
+    : [];
+  const text = answerText(value?.free_text) || answerText(value?.text)
+    || answerText(value?.value) || answerText(value);
+  return { labels, text };
+}
+
+// Only display human-readable answers. Option IDs and unknown object fields
+// belong in the disclosure, including when the producer supplies no labels.
+function answerRows(answers, rawAnswers) {
+  if (answers == null) {
+    const plain = rawAnswers.trim();
+    return plain && !plain.startsWith("{") && !plain.startsWith("[") ? [{ key: "", labels: [], text: plain }] : [];
+  }
+  if (typeof answers !== "object" || Array.isArray(answers)
+      || Object.hasOwn(answers, "selected_labels") || Object.hasOwn(answers, "selected_option_ids")) {
+    return [{ key: "", ...answerValue(answers) }];
+  }
+  return Object.entries(answers).map(([key, value]) => ({ key, ...answerValue(value) }));
+}
+
+function summariseRows(rows) {
+  return truncateInline(rows.map(({ key, labels, text }) => {
+    const value = [labels.join(", "), text].filter(Boolean).join(" · ");
+    return key && value ? `${promptLabel(key)}: ${value}` : value;
+  }).filter(Boolean).join(", "));
+}
+
+export function summariseAnswers(answers, rawAnswers = "") {
+  return summariseRows(answerRows(answers, rawAnswers));
+}
+
+export function answeredEvent({ fields, prefix, rawText, meta, rawAnswers = "", answers, trailingSection = "" }) {
+  let answersJson = null;
+  try {
+    if (answers === undefined) answers = rawAnswers ? JSON.parse(rawAnswers) : null;
+    if (answers !== null || rawAnswers) answersJson = JSON.stringify(answers, null, 2);
+  } catch {
+    answers = null;
+  }
+  const rows = answerRows(answers, answersJson ? "" : rawAnswers);
+  const decision = answerText(fields.decision);
+  return {
+    kind: "momento-question-answered",
+    prefix,
+    eventType: "question.answered",
+    badge: "Momento",
+    questionId: answerText(fields.question_id ?? fields.questionId ?? fields.id),
+    title: answerText(fields.title),
+    answeredBy: answerText(fields.answered_by ?? fields.answeredBy),
+    decision,
+    answerSource: answerText(fields.answer_source),
+    hasTrailingSection: Boolean(trailingSection),
+    trailingSection,
+    fields,
+    answers,
+    answersJson,
+    rawAnswers,
+    rows,
+    answerSummary: truncateInline([decision, summariseRows(rows)].filter(Boolean).join(" · ")),
+    rawText,
+    meta,
+  };
+}
+
+export function promptLabel(key) {
+  const label = key.replace(/[_-]+/g, " ").trim();
+  return label ? label[0].toUpperCase() + label.slice(1) : "Answer";
 }

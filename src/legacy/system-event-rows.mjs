@@ -1,5 +1,5 @@
-// Frozen compatibility path for historical rows without UI envelopes.
-import { summariseAnswers, truncateInline } from "../event-answers.mjs";
+// Frozen compatibility path for historical bridge messages and partial answers.
+import { answeredEvent, truncateInline } from "../event-answers.mjs";
 
 const MOMENTO_BRIDGE_PREFIX = "[momento-bridge]";
 const MOMENTO_BRIDGE_COLON_PREFIX = "[momento-bridge:";
@@ -286,6 +286,22 @@ function hasLeadingStructuredHeader(bodyLines) {
   return false;
 }
 
+// Older Answered deliveries only supplied the answer. The bridge header
+// can still be the only source of the original title and question ID.
+export function parsePartialAnswer(text, options, envelope) {
+  const { message, projectedItem } = options;
+  const legacy = parseLegacyEvent(text, options);
+  const fields = { ...legacy?.fields, ...envelope, ...envelope.fields };
+  fields.title ||= envelope.summary;
+  const answers = envelope.answers;
+  const encoded = typeof answers === "string" && /^[{\[]/.test(answers.trimStart());
+  return answeredEvent({
+    fields, prefix: envelope.schema, rawText: typeof text === "string" ? text : "",
+    meta: getMessageOriginMeta(message, projectedItem), trailingSection: legacy?.trailingSection,
+    ...(encoded ? { rawAnswers: answers } : { answers }),
+  });
+}
+
 /**
  * Parse a user timeline or queued message string as a system/event delivery.
  * `[system-event]` and unrecognized `[momento-bridge: <custom>]` headers require
@@ -296,7 +312,7 @@ function hasLeadingStructuredHeader(bodyLines) {
  * rehydrated deliveries frequently omit MCP origin metadata.
  * Returns null if the message should render as a normal user chat bubble.
  */
-export function parseLegacyEvent(text, options = {}) {
+export function parseLegacyEvent(text, options) {
   if (typeof text !== "string") return null;
   const trimmed = text.trim();
   if (!trimmed) return null;
@@ -382,65 +398,13 @@ export function parseLegacyEvent(text, options = {}) {
   }
 
   if (isMomento && eventType === "question.answered") {
-    const rawAnswersParts = [];
-    let hasTrailingSection = false;
-    if (inlineAnswers) rawAnswersParts.push(inlineAnswers);
-    if (answersStartIndex >= 0 && answersStartIndex + 1 < bodyLines.length) {
-      const answerBlockLines = [];
-      for (let i = answersStartIndex + 1; i < bodyLines.length; i += 1) {
-        const line = bodyLines[i];
-        if (answerBlockLines.length > 0 && line.startsWith("attachments:")) {
-          hasTrailingSection = true;
-          break;
-        }
-        answerBlockLines.push(line);
-      }
-      if (answerBlockLines.length > 0) {
-        rawAnswersParts.push(answerBlockLines.join("\n"));
-      }
-    }
-    const rawAnswers = rawAnswersParts.join("\n").trim();
-    let answers = null;
-    let answersJson = null;
-    if (rawAnswers) {
-      try {
-        answers = JSON.parse(rawAnswers);
-        answersJson = JSON.stringify(answers, null, 2);
-      } catch {
-        answers = null;
-        answersJson = null;
-      }
-    }
-
-    const questionId = fields.question_id || fields.id || "";
-    const title = fields.title || "";
-    const answeredBy = fields.answered_by || "";
-    const decision = fields.decision || "";
-    const answerSource = fields.answer_source || "";
-    const parsedSummary = summariseAnswers(answers, rawAnswers);
-    const answerSummary = decision && parsedSummary
-      ? truncateInline(`${decision} · ${parsedSummary}`)
-      : decision || parsedSummary;
-
-    return {
-      kind: "momento-question-answered",
-      prefix,
-      eventType,
-      badge: "Momento",
-      questionId,
-      title,
-      answeredBy,
-      decision,
-      answerSource,
-      hasTrailingSection,
-      fields,
-      answers,
-      answersJson,
-      rawAnswers,
-      answerSummary,
-      rawText: trimmed,
-      meta,
-    };
+    const lines = answersStartIndex < 0 ? [] : bodyLines.slice(answersStartIndex + 1);
+    const end = lines.findIndex((line) => line.startsWith("attachments:"));
+    const rawAnswers = [inlineAnswers, ...(end < 0 ? lines : lines.slice(0, end))].join("\n").trim();
+    return answeredEvent({
+      fields, prefix, rawText: trimmed, meta, rawAnswers,
+      trailingSection: end < 0 ? "" : lines.slice(end).join("\n"),
+    });
   }
 
   // Generic [momento-bridge] or [system-event] delivery

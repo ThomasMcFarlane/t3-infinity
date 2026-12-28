@@ -188,6 +188,29 @@ test("timeline, queue, predicate and rail use persisted data without accessing m
   }
 });
 
+test("R1: row metadata wins over conflicting message data before upstream attribution", () => {
+  const row = {
+    kind: "message", metadata: { envelope: event },
+    message: {
+      role: "user", envelope: { ...event, summary: "Stale message" },
+      get text() { assert.fail("read legacy prose"); },
+    },
+  };
+  const parsed = renderSystemEventOrUserRow({
+    row, jsx: { jsx: (_, props) => props.parsed },
+    parseMessage: () => assert.fail("ran upstream attribution"),
+  });
+  const [marker] = mapT3RowsToRailEntries({ rows: [row], includeIcons: true });
+  assert.equal(parsed.summary, event.summary);
+  assert.equal(marker.text, parsed.summary);
+  assert.equal(parsed.rows[0].text, "eu3");
+  assert.equal(renderSystemEventOrUserRow({
+    row: { message: { text: "Plain message" } },
+    parseMessage: () => ({ attribution: "automation" }),
+    renderAutomation: () => "automation",
+  }), "automation");
+});
+
 test("validation rejects malformed shapes and accessors without running them", () => {
   const cycle = {};
   cycle.nested = cycle;

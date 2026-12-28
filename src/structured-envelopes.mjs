@@ -21,9 +21,9 @@ function safeText(text) {
 
 // Copy enumerable data properties only. Reject accessors, sparse arrays, cycles
 // and unsafe keys even in fields the current renderer does not display.
-function copyData(value, seen) {
+function copyData(value, seen, checkText = safeText) {
   if (value === null || typeof value === "boolean" || Number.isFinite(value)) return value;
-  if (typeof value === "string" && safeText(value)) return value;
+  if (typeof value === "string" && checkText(value)) return value;
   const array = Array.isArray(value);
   if (seen.has(value) || !(array ? Object.getPrototypeOf(value) === Array.prototype : plain(value))) {
     throw new TypeError("Expected JSON data");
@@ -33,11 +33,11 @@ function copyData(value, seen) {
   for (const key of Reflect.ownKeys(value)) {
     if (array && key === "length") continue;
     const prop = Object.getOwnPropertyDescriptor(value, key);
-    if (typeof key !== "string" || forbidden.has(key) || !safeText(key)
+    if (typeof key !== "string" || forbidden.has(key) || !checkText(key)
       || !prop.enumerable || !Object.hasOwn(prop, "value") || (array && key !== String(result.length))) {
       throw new TypeError("Invalid envelope property");
     }
-    result[key] = copyData(prop.value, seen);
+    result[key] = copyData(prop.value, seen, checkText);
   }
   if (array && result.length !== value.length) throw new TypeError("Sparse array");
   return Object.freeze(result);
@@ -94,14 +94,34 @@ function envelopeSlot(source, validate) {
   return undefined;
 }
 
-export function readEventEnvelope(...sources) {
+function eventSlot(sources, validate) {
   for (const source of sources) {
     for (const slot of [source, own(source, "message"), own(source, "item"),
       own(source, "projectedItem"), own(own(source, "projectedItem"), "item")]) {
-      const value = envelopeSlot(slot, validateEventEnvelope);
+      const value = envelopeSlot(slot, validate);
       if (value !== undefined) return value;
     }
   }
+}
+
+export function readEventEnvelope(...sources) {
+  return eventSlot(sources, validateEventEnvelope);
+}
+
+// The earlier Answered UI accepted an answer-only shape. Confine this to
+// the historical fields and inert text nodes. Never downgrade a full event.
+export function readPartialAnswer(source) {
+  return eventSlot([source], value => {
+    if (own(value, "schema") !== "t3.event.v1" || own(value, "answers") == null
+      || (own(value, "kind") !== "momento.question.answered" && own(value, "eventType") !== "question.answered")
+      || !matches(value, ["schema", "answers"], ["kind", "eventType", "fields", "title",
+        "question_id", "answered_by", "decision", "answer_source"])) return null;
+    try {
+      return copyData(value, new WeakSet(), () => true);
+    } catch {
+      return null;
+    }
+  });
 }
 
 function cardSlot(source) {
