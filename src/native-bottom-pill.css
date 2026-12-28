@@ -2820,6 +2820,94 @@
   border: 0;
 }
 
+/* Compact Momento outage control. Keep the warning inside the pill so the
+ * sync state never creates a stacked banner above the dock. */
+.t3-native-bottom-pill .t3-np-paused-control {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+}
+
+.t3-native-bottom-pill .t3-np-paused-button {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: light-dark(#f59e0b, #facc15);
+  color: #18181b;
+  cursor: pointer;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ast-amber) 68%, transparent);
+}
+
+.t3-native-bottom-pill .t3-np-paused-button:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.t3-native-bottom-pill .t3-np-paused-button:disabled {
+  cursor: progress;
+}
+
+.t3-native-bottom-pill .t3-np-paused-tooltip {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  z-index: 1;
+  width: min(238px, calc(100vw - 16px));
+  overflow: visible;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border: 1px solid var(--ast-hair-strong);
+  border-radius: 9px;
+  background: var(--ast-card);
+  color: var(--ast-text);
+  box-shadow: var(--ast-shadow-open);
+  font-size: 11px;
+  line-height: 1.35;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .t3-np-paused-tooltip[hidden] {
+  display: none;
+}
+
+/* Bridge the gap so the pointer can move from the button onto the text. */
+.t3-native-bottom-pill .t3-np-paused-tooltip::after {
+  content: "";
+  position: absolute;
+  inset: 100% 0 auto;
+  height: 10px;
+}
+
+.t3-native-bottom-pill .t3-np-paused-tooltip[data-side="below"]::after {
+  inset: auto 0 100%;
+}
+
+.t3-native-bottom-pill .t3-np-paused-tooltip strong {
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.t3-native-bottom-pill .t3-np-paused-action {
+  color: var(--ast-amber-text);
+  font-weight: 600;
+}
+
+.t3-native-bottom-pill .t3-np-paused-tooltip .t3-np-paused-reason {
+  color: var(--ast-muted);
+  min-width: 0;
+}
+
 /* Degraded-only Momento unavailable pill bar (mo-1qcpsl) */
 .t3-native-bottom-pill .t3-np-degraded-status {
   display: inline-flex;
@@ -2879,6 +2967,7 @@
 .t3-native-bottom-pill .ast-btn:focus-visible,
 .t3-native-bottom-pill .mo-icon-link:focus-visible,
 .t3-native-bottom-pill .ast-step-row:focus-visible,
+.t3-native-bottom-pill .t3-np-paused-button:focus-visible,
 .t3-native-bottom-pill .t3-np-inline-retry:focus-visible {
   outline: 2px solid var(--ast-blue);
   outline-offset: 1px;

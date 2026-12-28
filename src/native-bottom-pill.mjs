@@ -3028,6 +3028,91 @@ function renderApprovalIcon(jsx, key = "ap-ico") {
   }, key);
 }
 
+// Install before the host composer's capture listener. Escape must dismiss
+// the tooltip without stopping an active recording or collapsing the panel.
+const openPausedTooltips = new Set();
+globalThis.window?.addEventListener?.("keydown", (event) => {
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || !openPausedTooltips.size) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  for (const hide of openPausedTooltips) hide();
+}, true);
+
+// The shell clips the strip to its rounded edge. A manual popover uses the
+// browser's top layer and still inherits the pill's theme and font.
+function bindPausedTooltip(button, tip) {
+  if (!button || !tip) return;
+  const doc = button.ownerDocument;
+  const view = doc.defaultView;
+  const margin = 8;
+  const position = () => {
+    const anchor = button.getBoundingClientRect();
+    const { width, height } = tip.getBoundingClientRect();
+    const centre = anchor.left + (anchor.width - width) / 2;
+    const left = Math.max(margin, Math.min(centre, doc.documentElement.clientWidth - width - margin));
+    const above = anchor.top - height - margin;
+    const below = Math.min(anchor.bottom + margin, view.innerHeight - height - margin);
+    tip.style.left = `${left}px`;
+    tip.style.top = `${above >= margin ? above : Math.max(margin, below)}px`;
+    tip.dataset.side = above >= margin ? "above" : "below";
+  };
+  const observer = new view.ResizeObserver(position);
+  const hide = () => {
+    observer.disconnect();
+    openPausedTooltips.delete(hide);
+    view.removeEventListener("scroll", position, true);
+    view.removeEventListener("resize", position);
+    tip.hidePopover?.();
+    tip.hidden = true;
+  };
+  const show = () => {
+    if (!tip.hidden) return;
+    tip.hidden = false;
+    tip.showPopover?.();
+    position();
+    observer.observe(tip);
+    observer.observe(button.closest(".ast-tabs"));
+    openPausedTooltips.add(hide);
+    view.addEventListener("scroll", position, true);
+    view.addEventListener("resize", position);
+  };
+  const leave = (event) => {
+    if (button.contains(event.relatedTarget) || tip.contains(event.relatedTarget)) return;
+    if (!button.matches(":hover, :focus") && !tip.matches(":hover")) hide();
+  };
+  button.addEventListener("mouseenter", show);
+  button.addEventListener("focus", show);
+  button.addEventListener("mouseleave", leave);
+  button.addEventListener("blur", leave);
+  tip.addEventListener("mouseleave", leave);
+  return () => {
+    hide();
+    button.removeEventListener("mouseenter", show);
+    button.removeEventListener("focus", show);
+    button.removeEventListener("mouseleave", leave);
+    button.removeEventListener("blur", leave);
+    tip.removeEventListener("mouseleave", leave);
+  };
+}
+
+function renderPausedIcon(jsx, key = "paused-ico") {
+  return jsx("svg", {
+    width: "13",
+    height: "13",
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: "2.6",
+    strokeLinecap: "round",
+    "aria-hidden": "true",
+    focusable: "false",
+    children: [
+      jsx("path", { d: "M8 5v14" }, "bar-a"),
+      jsx("path", { d: "M16 5v14" }, "bar-b"),
+    ],
+  }, key);
+}
+
 function renderCheckIcon(jsx, key = "chk-ico") {
   return jsx("svg", {
     width: "9",
@@ -7200,6 +7285,13 @@ export function NativeBottomPill({
     };
   }, [resetOutageGraceState]);
 
+  const pausedButtonRef = useRef(null);
+  const pausedTooltipRef = useRef(null);
+  const syncPaused = Boolean(effectiveLoadError);
+  useLayoutEffectHook(() => {
+    if (syncPaused) return bindPausedTooltip(pausedButtonRef.current, pausedTooltipRef.current);
+  }, [syncPaused]);
+
   // Keep the last panel mounted during its exit transition.
   const shellRef = useRef(null);
   const prevExpandedRef = useRef(null);
@@ -11162,23 +11254,30 @@ export function NativeBottomPill({
         ? "Approvals"
         : "Needs you";
 
-  const staleBanner = effectiveLoadError && hasMomentoItems
+  const pausedReason = typeof effectiveLoadError === "string" && effectiveLoadError.trim()
+    ? effectiveLoadError.trim()
+    : "Momento sync is unavailable.";
+  const tooltipId = `t3-np-paused-tooltip-${widgetId}`;
+  const pausedControl = syncPaused
     ? jsx("div", {
-      className: "mo-stale t3-np-load-error",
+      className: "t3-np-paused-control",
       role: "status",
       "data-t3-pill-load-error": "true",
-      children: [
-        jsx("span", { className: "mo-stale-text t3-np-load-error-text", title: effectiveLoadError, children: "Momento sync paused" }, "txt"),
-        jsx("button", {
-          type: "button",
-          className: "t3-np-inline-retry",
-          "data-t3-pill-retry": "true",
-          disabled: retrying,
-          onClick: handleRetryLoad,
-          children: retrying ? "Retrying…" : "Retry",
-        }, "retry"),
-      ],
-    }, "stale")
+      children: jsx("button", {
+        ref: pausedButtonRef,
+        type: "button",
+        className: "t3-np-paused-button",
+        "aria-busy": retrying,
+        "data-t3-pill-load-error": "true",
+        "data-t3-pill-paused": "true",
+        "data-t3-pill-retry": "true",
+        disabled: retrying,
+        "aria-label": retrying ? "Retrying Momento sync" : "Retry Momento sync",
+        "aria-describedby": tooltipId,
+        onClick: handleRetryLoad,
+        children: renderPausedIcon(jsx, "paused"),
+      }, "button"),
+    }, "paused-control")
     : null;
 
   /* ---- Render Expanded Panel Content ---- */
@@ -11196,7 +11295,6 @@ export function NativeBottomPill({
       const project = selectedTask.project_key ?? selectedTask.project ?? projectKey;
       const taskTitle = selectedTask.title || selectedTask.id;
       panelChildren = [
-        ...(staleBanner ? [staleBanner] : []),
         jsx("div", {
           className: "ast-qmeta-row",
           children: [
@@ -11230,13 +11328,11 @@ export function NativeBottomPill({
     } else if (renderTab === "input") {
       if (regularQuestions.length === 0) {
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("div", { className: "ast-empty", children: "No open questions in this scope." }, "q-empty"),
         ];
       } else if (!selectedInputQuestion) {
         /* COMPACT QUESTION LIST FIRST (1:1 Momento /embed/pinned-feed parity) */
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("div", {
             className: "ast-list",
             "data-t3-pill-questions-list": "true",
@@ -11392,7 +11488,6 @@ export function NativeBottomPill({
             : "Optional note (sent with your selection)…";
 
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("form", {
             className: "ast-qview mo-question-card",
             "data-t3-pill-question-detail": "true",
@@ -12207,7 +12302,6 @@ export function NativeBottomPill({
       const totalApprovalCards = hostItems.length + momentoApprovals.length;
       if (totalApprovalCards === 0) {
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("div", { className: "ast-empty", children: "No pending approvals in this scope." }, "a-empty"),
         ];
       } else if (!selectedApprovalEntry) {
@@ -12343,7 +12437,6 @@ export function NativeBottomPill({
         });
 
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           ...(errorMessage
             ? [jsx("div", { className: "ast-qerror", role: "alert", children: errorMessage }, "a-err")]
             : []),
@@ -12372,7 +12465,6 @@ export function NativeBottomPill({
           ],
         }, "back");
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("div", {
             className: "ast-qlist is-single",
             "data-t3-pill-approval-detail": "true",
@@ -13046,7 +13138,6 @@ export function NativeBottomPill({
     } else if (renderTab === "own") {
       if (workingRows.length === 0) {
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("div", { className: "ast-empty", children: "No active tasks in this scope." }, "own-empty"),
         ];
       } else {
@@ -13072,7 +13163,6 @@ export function NativeBottomPill({
           ? { href: feedState.projectThreadLink }
           : resolveIssueThreadTarget(primaryTask, context);
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           ...(activeTasks.length ? [
             jsx("div", {
               className: "ast-head mo-project-header",
@@ -13212,12 +13302,10 @@ export function NativeBottomPill({
       /* Waiting tab */
       if (waitingTasks.length === 0) {
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("div", { className: "ast-empty", children: "No waiting tasks in this scope." }, "w-empty"),
         ];
       } else {
         panelChildren = [
-          ...(staleBanner ? [staleBanner] : []),
           jsx("div", {
             className: "ast-head mo-project-header",
             children: [
@@ -13424,41 +13512,24 @@ export function NativeBottomPill({
     );
   }
 
+  const tabsWithPausedControl = pausedControl && !isDegradedOnly
+    ? (() => {
+      const questionTabIndex = tabItems.findIndex((item) => item?.props?.["data-t3-pill-tab"] === "input");
+      if (questionTabIndex < 0) return [...tabItems, pausedControl];
+      return [
+        ...tabItems.slice(0, questionTabIndex + 1),
+        pausedControl,
+        ...tabItems.slice(questionTabIndex + 1),
+      ];
+    })()
+    : tabItems;
   const barChildren = isDegradedOnly
     ? [
-      jsx("div", {
-        className: "t3-np-degraded-status",
-        role: "status",
-        "data-t3-pill-load-error": "true",
-        children: [
-          jsx("span", { className: "t3-np-degraded-dot", "aria-hidden": "true" }, "dot"),
-          jsx("span", { className: "t3-np-degraded-label", title: effectiveLoadError, children: "Momento unavailable" }, "lbl"),
-          jsx("button", {
-            type: "button",
-            className: "t3-np-inline-retry",
-            "data-t3-pill-retry": "true",
-            disabled: retrying,
-            onClick: handleRetryLoad,
-            children: retrying ? "Retrying…" : "Retry",
-          }, "retry"),
-        ],
-      }, "degraded-status"),
+      ...(pausedControl ? [pausedControl] : []),
       voiceDockNode,
     ]
     : [
-      ...tabItems,
-      ...(isMomentoUnavailable
-        ? [jsx("button", {
-          type: "button",
-          className: "t3-np-inline-retry",
-          "data-t3-pill-load-error": "true",
-          "data-t3-pill-retry": "true",
-          disabled: retrying,
-          title: `Momento unavailable: ${effectiveLoadError}`,
-          onClick: handleRetryLoad,
-          children: retrying ? "Retrying…" : "Retry Momento",
-        }, "inline-retry-momento")]
-        : []),
+      ...tabsWithPausedControl,
       // Inline compact native voice dock: ALWAYS directly right of Approvals and left of collapse chevron.
       voiceDockNode,
       ...(tabItems.length ? [jsx("button", {
@@ -13492,7 +13563,6 @@ export function NativeBottomPill({
         ref: shellRef,
         className: `ast-shell${isWorkingList ? " is-working-list" : ""}${visuallyClosed ? " is-closed" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
         children: [
-          ...(visuallyClosed && staleBanner ? [staleBanner] : []),
           ...(!visuallyClosed
             ? [jsx("div", {
               className: `ast-panel${renderIsWide ? " is-qview" : isWorkingList ? "" : " is-fixed-h"}${effectiveExpanded ? " is-fade" : ""}`,
@@ -13521,6 +13591,20 @@ export function NativeBottomPill({
           }, "tabs-wrap"),
         ],
       }, "ast-shell"),
+      ...(syncPaused ? [jsx("div", {
+        ref: pausedTooltipRef,
+        id: tooltipId,
+        className: "t3-np-paused-tooltip",
+        role: "tooltip",
+        popover: "manual",
+        hidden: true,
+        "data-t3-pill-paused-tooltip": "true",
+        children: [
+          jsx("strong", { className: "t3-np-load-error-text", children: "Momento sync paused" }, "headline"),
+          jsx("span", { className: "t3-np-paused-action", children: retrying ? "Retrying…" : "Click to retry" }, "action"),
+          jsx("span", { className: "t3-np-paused-reason", children: `Reason: ${pausedReason}` }, "reason"),
+        ],
+      }, "tooltip")] : []),
       ...(lightbox
         ? [jsx("dialog", {
           ref: lightboxDialogRef,
