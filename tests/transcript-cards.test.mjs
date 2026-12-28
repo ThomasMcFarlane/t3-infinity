@@ -656,6 +656,35 @@ test("mo-b872l4 R7: a scoped delegation keeps its environment through the next p
   }
 });
 
+test("mo-b872l4 R8: delivery to east/inbox keeps a bare parent on the scoped question's route", () => {
+  const fields = { thread_key: "west:work", parent_thread_id: "middle" };
+  const child = { environmentId: "west", threadId: "work" };
+  for (const parentEnvironmentId of ["west", "north"]) {
+    const shells = [
+      { id: "work", environmentId: "west", lineage: { parentThreadId: "middle", parentEnvironmentId } },
+      { id: "middle", environmentId: parentEnvironmentId, lineage: { rootThreadId: "west-root" } },
+      { id: "middle", environmentId: "east", lineage: { rootThreadId: "east-root" } },
+    ];
+    const expected = [{ environmentId: parentEnvironmentId, threadId: "west-root" }, child];
+    assertQuestionRoutes(fields, shells, expected);
+    assertQuestionRoutes({ thread_key: "west:work", orchestrator_thread_id: "west-root" }, shells, expected);
+    assertQuestionRoutes({ ...fields, environment_id: "east" }, shells,
+      [{ environmentId: "east", threadId: "east-root" }, child]);
+  }
+});
+
+test("mo-b872l4 R8: delivery to east/inbox cannot scope a bare orchestrator on west:work", () => {
+  const fields = { thread_key: "west:work", orchestrator_thread_id: "west-root" };
+  const child = { environmentId: "west", threadId: "work" };
+  assertQuestionRoutes(fields, [], [{ environmentId: "west", threadId: "west-root" }, child]);
+  const shells = [
+    { id: "work", environmentId: "west", lineage: { rootThreadId: "west-root", rootEnvironmentId: "north" } },
+  ];
+  assertQuestionRoutes(fields, shells, [{ environmentId: "north", threadId: "west-root" }, child]);
+  assertQuestionRoutes({ ...fields, orchestrator_environment_id: "south" }, shells,
+    [{ environmentId: "south", threadId: "west-root" }, child]);
+});
+
 test("mo-b872l4 R5 explicit parent environment scopes a matching root", () => {
   const catalogue = { threadLookup: buildThreadLookup([
     { id: "work", environmentId: "east", lineage: { rootThreadId: "task-3", parentThreadId: "task-3" } },

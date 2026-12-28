@@ -58,15 +58,15 @@ function questionHref(fields, { allowId, displayedQuestionId }) {
     ? `${configuredOrigin}/questions/${encodeURIComponent(id)}` : null;
 }
 
-// Use T3's parser for both stored links and ID pairs. A bare ID can only
-// select a shell when the thread lookup has a unique environment for it.
-function threadTarget({ href, threadKey, threadId, environmentId }, lookup) {
+// Scoped links and keys carry their own environment. Only bare IDs need a fallback.
+function threadTarget({ href, threadKey, threadId, environmentId }, environmentForId) {
   const parsed = parseThreadTarget({ href, threadKey }, { allowBareThreadId: true });
   if (parsed.ok && parsed.environmentId) return parsed;
-  const resolvedThreadId = parsed.ok ? parsed.threadId : threadId;
+  const resolvedThreadId = parsed.ok ? parsed.threadId : clean(threadId);
+  if (!resolvedThreadId) return { ok: false };
   return parseThreadTarget({
     threadId: resolvedThreadId,
-    environmentId: environmentId ?? lookup?.byId?.get(resolvedThreadId)?.environmentId,
+    environmentId: environmentId ?? environmentForId?.(resolvedThreadId),
   });
 }
 
@@ -92,6 +92,7 @@ function originReference(record, hostEnvironmentId) {
 // bare key. A host with its own thread stays a separate route.
 function originThreadFor(records, lookup) {
   let fallback = { ok: false };
+  const uniqueEnvironment = id => lookup?.byId?.get(id)?.environmentId;
   for (const record of records) {
     if (!record) continue;
     const host = record.host_context;
@@ -101,7 +102,7 @@ function originThreadFor(records, lookup) {
       if (!candidate) continue;
       const target = threadTarget(candidate);
       if (target.ok) return target;
-      if (!fallback.ok && !candidate.environmentId) fallback = threadTarget(candidate, lookup);
+      if (!fallback.ok && !candidate.environmentId) fallback = threadTarget(candidate, uniqueEnvironment);
     }
   }
   return fallback;
@@ -172,19 +173,24 @@ function parentTargetsFromShell(shell, childEnvironmentId, immediateParent) {
   return [...roots, ...parents];
 }
 
-function resolveOrchestrator(originThread, immediateParent, lookup) {
+// Follow the same lineage for a named ancestor and for the outermost orchestrator.
+function resolveAncestor(originThread, immediateParent, lookup, threadId = null) {
   let current = originThread.ok ? originThread : immediateParent;
   const seen = new Set();
   while (current.ok) {
     seen.add(current.chatKey);
     const shell = threadShellFor(current, lookup);
     const parent = current === originThread ? immediateParent : null;
-    const candidate = parentTargetsFromShell(shell, current.environmentId, parent)
-      .find(target => !seen.has(target.chatKey));
+    const targets = parentTargetsFromShell(shell, current.environmentId, parent);
+    if (threadId) {
+      const match = targets.find(target => target.threadId === threadId);
+      if (match) return match;
+    }
+    const candidate = targets.find(target => !seen.has(target.chatKey));
     if (!candidate) break;
     current = candidate;
   }
-  return current;
+  return threadId ? null : current;
 }
 
 function safeQuestionIconUrl(value) {
@@ -214,37 +220,43 @@ export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatal
   const project = fields.project;
   const projectKey = clean(fields.project_key ?? fields.projectKey ?? project?.key ?? project?.slug ?? project);
   const projectId = clean(fields.project_id ?? fields.projectId ?? project?.id ?? origin?.projectId);
-  const environmentId = clean(fields.environment_id ?? fields.environmentId ?? project?.environmentId
-    ?? hostContext?.environment_id ?? hostContext?.environmentId
-    ?? origin?.environment_id ?? origin?.environmentId);
+  const cardEnvironmentId = clean(fields.environment_id ?? fields.environmentId ?? project?.environmentId
+    ?? hostContext?.environment_id ?? hostContext?.environmentId);
+  const sourceEnvironmentId = clean(origin?.environment_id ?? origin?.environmentId);
   const name = clean(project?.name ?? project?.title ?? project?.displayName ?? fields.project_name ?? fields.projectName);
   const query = {
-    environmentId, projectId, projectKey, label: name,
+    environmentId: cardEnvironmentId ?? sourceEnvironmentId, projectId, projectKey, label: name,
     iconUrl: clean(project?.iconUrl ?? project?.icon_url ?? fields.project_icon_url ?? fields.projectIconUrl),
   };
   const known = catalogue.projectLookup?.find(query);
   const projectName = name ?? clean(known?.title ?? known?.name) ?? projectKey ?? projectId;
   const projectIconUrl = safeQuestionIconUrl(resolveProjectIconUrl({ ...catalogue, source: query }));
 
-  const originThread = originThreadFor([answerFields, envelope, liveQuestion, envelope.source],
-    catalogue.threadLookup);
-  const explicitOrchestrator = threadTarget({
-    href: fields.orchestrator_thread_url ?? fields.orchestratorThreadUrl ?? fields.orchestrator_thread_link,
-    threadKey: fields.orchestrator_thread_key,
-    threadId: fields.orchestrator_thread_id ?? fields.orchestratorThreadId,
-    environmentId: fields.orchestrator_environment_id ?? fields.orchestratorEnvironmentId
-      ?? environmentId ?? originThread.environmentId,
-  }, catalogue.threadLookup);
+  const { threadLookup } = catalogue;
+  const originThread = originThreadFor([answerFields, envelope, liveQuestion, envelope.source], threadLookup);
+  // The receiving Inbox is only a fallback. A bare ancestor can name a
+  // different environment in the question's own lineage.
+  function ancestorEnvironment(threadId, parent) {
+    if (!originThread.ok) return sourceEnvironmentId ?? threadLookup?.byId?.get(threadId)?.environmentId;
+    const ancestor = resolveAncestor(originThread, parent, threadLookup, threadId);
+    return ancestor?.environmentId ?? originThread.environmentId;
+  }
   const parentEnvironmentId = clean(fields.parent_environment_id ?? fields.parentEnvironmentId);
   const parentTarget = threadTarget({
     href: fields.parent_thread_url ?? fields.parentThreadUrl ?? fields.parent_thread_link,
     threadKey: fields.parent_thread_key,
     threadId: fields.parent_thread_id ?? fields.parentThreadId,
-    environmentId: parentEnvironmentId ?? environmentId ?? originThread.environmentId,
-  }, catalogue.threadLookup);
+    environmentId: parentEnvironmentId ?? cardEnvironmentId,
+  }, ancestorEnvironment);
   // Keep an explicit parent environment for the first lineage step even
   // when only the catalogue knows the ID. Never infer this hint from the child.
   const immediateParent = parentTarget.ok ? parentTarget : { ok: false, environmentId: parentEnvironmentId };
+  const explicitOrchestrator = threadTarget({
+    href: fields.orchestrator_thread_url ?? fields.orchestratorThreadUrl ?? fields.orchestrator_thread_link,
+    threadKey: fields.orchestrator_thread_key,
+    threadId: fields.orchestrator_thread_id ?? fields.orchestratorThreadId,
+    environmentId: fields.orchestrator_environment_id ?? fields.orchestratorEnvironmentId ?? cardEnvironmentId,
+  }, id => ancestorEnvironment(id, immediateParent));
   const links = [];
   function addThread(label, { ok, environmentId, threadId }) {
     if (!ok || !environmentId?.isWellFormed() || !threadId?.isWellFormed()) return;
@@ -252,7 +264,7 @@ export function normaliseQuestionBlockMetadata(source, catalogue = getInboxCatal
     links.push({ kind: "thread", label, href, target: { environmentId, threadId } });
   }
   const orchestrator = explicitOrchestrator.ok ? explicitOrchestrator
-    : resolveOrchestrator(originThread, immediateParent, catalogue.threadLookup);
+    : resolveAncestor(originThread, immediateParent, threadLookup);
   addThread("Orchestrator", orchestrator);
   if (orchestrator.ok && originThread.ok && originThread.chatKey !== orchestrator.chatKey) {
     addThread("Subthread", originThread);
