@@ -17221,7 +17221,7 @@ test("mo-xhe8u7 R6-2 (extra): explicit hq0 env and relative lineage links never 
   );
   assert.ok(headerThreadBtn, "expected header Open thread in T3 button");
   headerThreadBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
-  assert.deepEqual(opened.at(-1), { environmentId: "hq0", threadId: sharedId });
+  assert.deepEqual(opened.at(-1), { environmentId: "hq0", threadId: "child-thread" });
 
   // Direct bridge test: explicit environmentId with threadKey must preserve hq0.
   const bridgeOpened = [];
@@ -19351,5 +19351,155 @@ test("mo-xhe8u7 R13: explicit env beats conflicting scoped subject/host_context,
     assert.equal(m.thread?.target?.environmentId, "hq0", `${v.name}: must resolve hq0`);
     assert.equal(m.project?.projectName, "Billing", `${v.name}: must resolve Billing`);
     assert.equal(m.thread?.href, null, `${v.name}: must drop conflicting hq1 link`);
+  }
+});
+
+test("mo-xhe8u7 R14: header label, Thread row, project metadata, and both navigation buttons agree across lineage conflict, mismatched v2 link, and conflicting parent thread_key/host_context", () => {
+  const threadTitles = {
+    "hq0:worker-7": "HQ0 Worker Seven",
+    "hq1:worker-7": "HQ1 Worker Seven",
+    "hq1:worker-8": "HQ1 Worker Eight",
+    "hq0:parent": "HQ0 Parent Thread",
+  };
+  const threadProjectMeta = new Map([
+    ["hq0:worker-7", { projectKey: "org/billing", projectName: "Billing" }],
+    ["hq1:worker-7", { projectKey: "org/releases", projectName: "Releases" }],
+    ["hq1:worker-8", { projectKey: "org/compliance", projectName: "Compliance" }],
+    ["hq0:parent", { projectKey: "org/parent", projectName: "Parent" }],
+  ]);
+
+  const cases = [
+    {
+      name: "host_context.lineage beats conflicting hq1 thread_link in both headers",
+      question: {
+        id: "moq-r14-1",
+        title: "Host lineage vs link",
+        asked_by: "agent-resource-broker",
+        host_context: { lineage: ["hq0:worker-7"] },
+        approval: {
+          action: "resource.raise",
+          subject: { thread_id: "worker-7", thread_link: "/threads/v2/hq1/worker-7" },
+        },
+      },
+      expectTitle: "HQ0 Worker Seven",
+      expectProject: "Billing",
+      expectEnv: "hq0",
+      expectThreadId: "worker-7",
+    },
+    {
+      name: "mismatched bare thread_id + v2 thread_link aligns displayed title, project, and navigation on worker-8",
+      question: {
+        id: "moq-r14-2",
+        title: "Mismatched v2 link",
+        asked_by: "agent-resource-broker",
+        approval: {
+          action: "resource.raise",
+          subject: { thread_id: "worker-7", thread_link: "/threads/v2/hq1/worker-8" },
+        },
+      },
+      expectTitle: "HQ1 Worker Eight",
+      expectProject: "Compliance",
+      expectEnv: "hq1",
+      expectThreadId: "worker-8",
+    },
+    {
+      name: "subject.thread_id aligns header and Thread row over parent question.thread_key",
+      question: {
+        id: "moq-r14-3",
+        title: "Parent thread_key vs subject",
+        asked_by: "agent-resource-broker",
+        thread_key: "hq0:parent",
+        approval: {
+          action: "resource.raise",
+          subject: { thread_id: "hq1:worker-7" },
+        },
+      },
+      expectTitle: "HQ1 Worker Seven",
+      expectProject: "Releases",
+      expectEnv: "hq1",
+      expectThreadId: "worker-7",
+    },
+    {
+      name: "subject.thread_id aligns header and Thread row over conflicting host_context.chat_key",
+      question: {
+        id: "moq-r14-4",
+        title: "Host chat_key vs subject",
+        asked_by: "agent-resource-broker",
+        host_context: { chat_key: "hq0:parent" },
+        approval: {
+          action: "resource.raise",
+          subject: { thread_id: "hq1:worker-7" },
+        },
+      },
+      expectTitle: "HQ1 Worker Seven",
+      expectProject: "Releases",
+      expectEnv: "hq1",
+      expectThreadId: "worker-7",
+    },
+  ];
+
+  for (const tc of cases) {
+    const meta = resolveApprovalMetadata(tc.question, { threadTitles, threadProjectMeta });
+    assert.equal(meta.thread?.label, tc.expectTitle, `${tc.name}: Thread row label`);
+    assert.equal(meta.project?.projectName, tc.expectProject, `${tc.name}: Project name`);
+    assert.equal(meta.thread?.target?.environmentId, tc.expectEnv, `${tc.name}: Thread row target env`);
+    assert.equal(meta.thread?.target?.threadId, tc.expectThreadId, `${tc.name}: Thread row target threadId`);
+
+    const opened = [];
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      const t = NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        apiClient: {
+          async listIssues() { return []; },
+          async listQuestions() { return [tc.question]; },
+          async answerQuestion() { return { ok: true }; },
+          async dismissQuestion() { return { ok: true }; },
+        },
+        openThread: (target) => opened.push(target),
+        context: {
+          chatKey: "hq0:active-r14",
+          threadId: "active-r14",
+          environmentId: "hq0",
+          scope: "inbox",
+          threadTitles,
+          threadProjectMeta,
+        },
+        initialIssues: [],
+        initialQuestions: [tc.question],
+        disableLiveUpdates: true,
+        initialExpanded: true,
+        initialTab: "approval",
+      });
+      host.flush();
+      return t;
+    };
+
+    const listTree = render();
+    const listRow = findOne(listTree, (n) => n.props?.["data-t3-pill-approval-row"] === `momento:${tc.question.id}`);
+    assert.ok(listRow, `${tc.name}: list row`);
+    assert.match(collectText(listRow), new RegExp(tc.expectTitle), `${tc.name}: list header title`);
+
+    const detailTree = openApprovalRow(listTree, render, `momento:${tc.question.id}`);
+    const detailText = collectText(detailTree);
+    assert.match(detailText, new RegExp(tc.expectTitle), `${tc.name}: detail header title`);
+    assert.match(detailText, new RegExp(tc.expectProject), `${tc.name}: detail project name`);
+    const headerBtn = findOne(detailTree, (n) => n.type === "button" && n.props?.["aria-label"] === "Open thread in T3");
+    assert.ok(headerBtn, `${tc.name}: header Open thread button`);
+    headerBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(opened.at(-1)?.environmentId, tc.expectEnv, `${tc.name}: header click env`);
+    assert.equal(opened.at(-1)?.threadId, tc.expectThreadId, `${tc.name}: header click threadId`);
+
+    const threadRowBtn = findOne(
+      detailTree,
+      (n) => (n.type === "button" || n.type === "a") && collectText(n).includes(tc.expectTitle) && n !== headerBtn,
+    );
+    assert.ok(threadRowBtn, `${tc.name}: Thread row button`);
+    threadRowBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(opened.at(-1)?.environmentId, tc.expectEnv, `${tc.name}: Thread row click env`);
+    assert.equal(opened.at(-1)?.threadId, tc.expectThreadId, `${tc.name}: Thread row click threadId`);
   }
 });
