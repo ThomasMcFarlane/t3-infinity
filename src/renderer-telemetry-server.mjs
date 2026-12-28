@@ -27,7 +27,36 @@ export const ALLOWED_NAV_TYPES = new Set([
 ]);
 
 const NON_PRINTABLE_RE = /[\u0000-\u001f\u007f-\u009f]+/g;
-const ALLOWED_ORIGINS = new Set(["t3code://app", "app://-"]);
+const ALLOWED_ORIGINS = new Set(["t3code://app"]);
+const LOCALHOST_ORIGIN_RE = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/;
+
+export function parseTelemetryOrigin(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveCorsOrigin(originHeader, allowedOrigins = []) {
+  if (typeof originHeader !== "string" || !originHeader.trim()) return null;
+  const origin = originHeader.trim();
+  if (ALLOWED_ORIGINS.has(origin)) return origin;
+  if (LOCALHOST_ORIGIN_RE.test(origin)) return origin;
+  if (allowedOrigins instanceof Set) {
+    return allowedOrigins.has(origin) ? origin : null;
+  }
+  for (const candidate of allowedOrigins) {
+    if (candidate && candidate === origin) return origin;
+  }
+  return null;
+}
 
 function sanitizeString(value, maxLength = MAX_TELEMETRY_STRING_LENGTH) {
   if (typeof value !== "string") return null;
@@ -50,14 +79,6 @@ function isAllowedContentType(header) {
   if (typeof header !== "string") return false;
   const base = header.split(";", 1)[0].trim().toLowerCase();
   return base === "text/plain" || base === "application/json";
-}
-
-function resolveCorsOrigin(originHeader) {
-  if (typeof originHeader !== "string" || !originHeader.trim()) return null;
-  const origin = originHeader.trim();
-  if (ALLOWED_ORIGINS.has(origin)) return origin;
-  if (origin.startsWith("http://") || origin.startsWith("https://")) return origin;
-  return null;
 }
 
 export function validateTelemetryPayload(raw) {
@@ -247,7 +268,17 @@ export function createRendererTelemetryHandler(store, {
   countStatus = () => {},
   isDraining = () => false,
   now = () => Date.now(),
+  allowedOrigins = [],
 } = {}) {
+  const normalizedAllowedOrigins = new Set();
+  for (const value of allowedOrigins) {
+    const parsed = parseTelemetryOrigin(value);
+    if (parsed) normalizedAllowedOrigins.add(parsed);
+    else if (typeof value === "string" && ALLOWED_ORIGINS.has(value.trim())) {
+      normalizedAllowedOrigins.add(value.trim());
+    }
+  }
+
   function endWith(response, status) {
     countStatus(status);
     response.writeHead(status, isDraining() ? { Connection: "close" } : undefined).end();
@@ -257,7 +288,7 @@ export function createRendererTelemetryHandler(store, {
     const path = request.url?.split("?", 1)[0];
     if (path !== TELEMETRY_ENDPOINT) return false;
 
-    const corsOrigin = resolveCorsOrigin(request.headers.origin);
+    const corsOrigin = resolveCorsOrigin(request.headers.origin, normalizedAllowedOrigins);
     if (corsOrigin) {
       response.setHeader("Access-Control-Allow-Origin", corsOrigin);
       response.setHeader("Vary", "Origin");

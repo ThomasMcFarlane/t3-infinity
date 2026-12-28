@@ -1,4 +1,5 @@
 export const TELEMETRY_ENDPOINT = "/@t3code/desktop-frontend-telemetry";
+const RUNTIME_CONFIG_PATH = "/t3-infinity-config.json";
 export const HEARTBEAT_INTERVAL_MS = 30_000;
 export const ERROR_RATE_LIMIT_MAX = 5;
 export const ERROR_RATE_LIMIT_WINDOW_MS = 60_000;
@@ -161,6 +162,21 @@ function readVisibilityState(doc) {
   }
 }
 
+export function parseTelemetryUrl(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.username || url.password || url.search || url.hash) return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
 export function createRendererTelemetry({
   windowImpl = globalThis.window ?? null,
   documentImpl = globalThis.document ?? null,
@@ -169,7 +185,7 @@ export function createRendererTelemetry({
   sessionStorageImpl = undefined,
   fetchImpl = globalThis.fetch ?? null,
   cryptoImpl = globalThis.crypto ?? null,
-  endpoint = TELEMETRY_ENDPOINT,
+  endpoint = undefined,
   heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
   errorRateLimitMax = ERROR_RATE_LIMIT_MAX,
   errorRateLimitWindowMs = ERROR_RATE_LIMIT_WINDOW_MS,
@@ -190,6 +206,9 @@ export function createRendererTelemetry({
   const sessionId = generateSessionId(cryptoImpl);
   const startedAt = now();
 
+  let activeEndpoint = parseTelemetryUrl(endpoint ?? windowImpl?.__T3_INFINITY_TELEMETRY_URL__) ?? TELEMETRY_ENDPOINT;
+  const hasExplicitEndpoint = Boolean(endpoint ?? windowImpl?.__T3_INFINITY_TELEMETRY_URL__);
+  let configLookupStarted = false;
   let prevSessionId = null;
   let prevUnloadReason = null;
   let prevUnloadAgeMs = null;
@@ -198,6 +217,31 @@ export function createRendererTelemetry({
   let disposed = false;
   let heartbeatTimer = null;
   const errorTimestamps = [];
+
+  function resolveEndpointFromRuntimeConfig() {
+    if (hasExplicitEndpoint || configLookupStarted || typeof fetchImpl !== "function") return;
+    configLookupStarted = true;
+    try {
+      const promise = fetchImpl(RUNTIME_CONFIG_PATH, {
+        method: "GET",
+        mode: "same-origin",
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+      });
+      if (!promise || typeof promise.then !== "function") return;
+      promise
+        .then((res) => (res && res.ok ? res.json() : null))
+        .then((cfg) => {
+          if (disposed) return;
+          const discovered = parseTelemetryUrl(cfg?.telemetryUrl);
+          if (discovered) activeEndpoint = discovered;
+        })
+        .catch(() => {});
+    } catch {
+      // Never block telemetry or app startup on runtime config discovery.
+    }
+  }
 
   function send(payload) {
     if (disposed) return false;
@@ -208,11 +252,11 @@ export function createRendererTelemetry({
         const beaconData = typeof BlobImpl === "function"
           ? new BlobImpl([body], { type: "text/plain;charset=UTF-8" })
           : body;
-        const ok = beaconFn.call(navigatorImpl, endpoint, beaconData);
+        const ok = beaconFn.call(navigatorImpl, activeEndpoint, beaconData);
         if (ok) return true;
       }
       if (typeof fetchImpl === "function") {
-        const maybePromise = fetchImpl(endpoint, {
+        const maybePromise = fetchImpl(activeEndpoint, {
           method: "POST",
           body,
           headers: { "Content-Type": "text/plain;charset=UTF-8" },
@@ -375,6 +419,7 @@ export function createRendererTelemetry({
       // Never block app startup.
     }
 
+    resolveEndpointFromRuntimeConfig();
     handleLoad();
 
     try {

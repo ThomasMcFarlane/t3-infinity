@@ -23,6 +23,7 @@ import {
   MAX_TELEMETRY_BODY_BYTES,
   RendererTelemetryStore,
   createRendererTelemetryHandler,
+  resolveCorsOrigin,
   validateTelemetryPayload,
 } from "../src/renderer-telemetry-server.mjs";
 import { keyType } from "../src/protocol.mjs";
@@ -191,6 +192,7 @@ test("client records beforeunload and pagehide reasons and falls back to fetch k
     documentImpl: createFakeDocument({ domCount: 77, visibilityState: "hidden" }),
     navigatorImpl: { sendBeacon() { return false; } },
     performanceImpl: createFakePerformance({ navType: "reload" }),
+    endpoint: TELEMETRY_ENDPOINT,
     fetchImpl: (url, opts) => {
       fetchCalls.push({ url, opts });
       return Promise.resolve({ ok: true });
@@ -309,6 +311,66 @@ test("validateTelemetryPayload allowlists event and navType and sanitizes string
   assert.equal(ok.data.message.length, 160);
 });
 
+test("resolveCorsOrigin restricts CORS to strict allowlist and blocks third-party origins", () => {
+  assert.equal(resolveCorsOrigin("t3code://app"), "t3code://app");
+  assert.equal(resolveCorsOrigin("http://localhost"), "http://localhost");
+  assert.equal(resolveCorsOrigin("http://localhost:5173"), "http://localhost:5173");
+  assert.equal(resolveCorsOrigin("http://127.0.0.1:9464"), "http://127.0.0.1:9464");
+  assert.equal(resolveCorsOrigin("https://evil.example.com"), null);
+  assert.equal(resolveCorsOrigin("http://evil.example.com"), null);
+  assert.equal(resolveCorsOrigin("app://-"), null);
+  assert.equal(resolveCorsOrigin("https://localhost:5173"), null);
+  assert.equal(resolveCorsOrigin("https://telemetry.dynacom.dev", ["https://telemetry.dynacom.dev"]), "https://telemetry.dynacom.dev");
+  assert.equal(resolveCorsOrigin("https://other.dynacom.dev", ["https://telemetry.dynacom.dev"]), null);
+});
+
+test("client supports explicit window.__T3_INFINITY_TELEMETRY_URL__ and runtime config discovery", async () => {
+  const storage = createMemoryStorage();
+  const win = createFakeWindow(storage);
+  win.__T3_INFINITY_TELEMETRY_URL__ = "https://telemetry.example.com/@t3code/desktop-frontend-telemetry";
+  const beacons = [];
+  const t1 = createRendererTelemetry({
+    windowImpl: win,
+    documentImpl: createFakeDocument(),
+    navigatorImpl: { sendBeacon(url, data) { beacons.push({ url, data }); return true; } },
+    performanceImpl: createFakePerformance(),
+    fetchImpl: null,
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+  });
+  t1.start();
+  assert.equal(beacons[0].url, "https://telemetry.example.com/@t3code/desktop-frontend-telemetry");
+  t1.dispose();
+
+  const win2 = createFakeWindow(createMemoryStorage());
+  const beacons2 = [];
+  const fetchUrls = [];
+  let intervalCb = null;
+  const t2 = createRendererTelemetry({
+    windowImpl: win2,
+    documentImpl: createFakeDocument(),
+    navigatorImpl: { sendBeacon(url, data) { beacons2.push({ url, data }); return true; } },
+    performanceImpl: createFakePerformance(),
+    fetchImpl: async (url) => {
+      fetchUrls.push(url);
+      return {
+        ok: true,
+        json: async () => ({ telemetryUrl: "https://cfg.example.com/telemetry" }),
+      };
+    },
+    setIntervalImpl: (cb) => { intervalCb = cb; return 2; },
+    clearIntervalImpl: () => {},
+  });
+  t2.start();
+  // Initial load uses default same-origin endpoint.
+  assert.equal(beacons2[0].url, TELEMETRY_ENDPOINT);
+  assert.deepEqual(fetchUrls, ["/t3-infinity-config.json"]);
+  await new Promise((resolveTick) => setTimeout(resolveTick, 0));
+  intervalCb();
+  assert.equal(beacons2[1].url, "https://cfg.example.com/telemetry");
+  t2.dispose();
+});
+
 test("server handler enforces CORS, content-type, size cap, validation, rate limit, logs and metrics", async () => {
   const logs = [];
   const store = new RendererTelemetryStore({
@@ -327,13 +389,21 @@ test("server handler enforces CORS, content-type, size cap, validation, rate lim
   const baseUrl = `http://127.0.0.1:${port}${TELEMETRY_ENDPOINT}`;
 
   try {
-    // OPTIONS preflight
+    // OPTIONS preflight from allowed origin
     const optRes = await fetch(baseUrl, {
       method: "OPTIONS",
       headers: { Origin: "t3code://app", "Access-Control-Request-Method": "POST" },
     });
     assert.equal(optRes.status, 204);
     assert.equal(optRes.headers.get("access-control-allow-origin"), "t3code://app");
+
+    // OPTIONS preflight from arbitrary third-party origin must not reflect ACAO
+    const badOptRes = await fetch(baseUrl, {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example.com", "Access-Control-Request-Method": "POST" },
+    });
+    assert.equal(badOptRes.status, 204);
+    assert.equal(badOptRes.headers.get("access-control-allow-origin"), null);
 
     // Wrong method
     assert.equal((await fetch(baseUrl, { method: "GET" })).status, 405);
@@ -410,7 +480,7 @@ test("server handler enforces CORS, content-type, size cap, validation, rate lim
   }
 });
 
-test("server.mjs exposes telemetry endpoint on metrics port and Prometheus metrics", async () => {
+test("server.mjs exposes telemetry endpoint on frontend and metrics ports and Prometheus metrics", async () => {
   const workDir = mkdtempSync(join(tmpdir(), "t3-rt-test-"));
   let proc;
   try {
@@ -461,7 +531,24 @@ test("server.mjs exposes telemetry endpoint on metrics port and Prometheus metri
     await ready;
 
     const metricsBase = `http://127.0.0.1:${metricsPort}`;
-    const postRes = await fetch(metricsBase + TELEMETRY_ENDPOINT, {
+    const frontendBase = `http://127.0.0.1:${frontendPort}`;
+
+    // Frontend port accepts OPTIONS and POST /@t3code/desktop-frontend-telemetry directly.
+    const frontendOpt = await fetch(frontendBase + TELEMETRY_ENDPOINT, {
+      method: "OPTIONS",
+      headers: { Origin: "t3code://app", "Access-Control-Request-Method": "POST" },
+    });
+    assert.equal(frontendOpt.status, 204);
+    assert.equal(frontendOpt.headers.get("access-control-allow-origin"), "t3code://app");
+
+    const frontendBadOpt = await fetch(frontendBase + TELEMETRY_ENDPOINT, {
+      method: "OPTIONS",
+      headers: { Origin: "https://attacker.example", "Access-Control-Request-Method": "POST" },
+    });
+    assert.equal(frontendBadOpt.status, 204);
+    assert.equal(frontendBadOpt.headers.get("access-control-allow-origin"), null);
+
+    const postRes = await fetch(frontendBase + TELEMETRY_ENDPOINT, {
       method: "POST",
       headers: { "Content-Type": "text/plain;charset=UTF-8" },
       body: JSON.stringify({
@@ -476,13 +563,31 @@ test("server.mjs exposes telemetry endpoint on metrics port and Prometheus metri
     });
     assert.equal(postRes.status, 204);
 
-    // Frontend port must not serve telemetry endpoint directly.
-    const frontendRes = await fetch(`http://127.0.0.1:${frontendPort}${TELEMETRY_ENDPOINT}`, {
+    // Frontend port still enforces payload validation and size cap.
+    const invalidRes = await fetch(frontendBase + TELEMETRY_ENDPOINT, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: "{}",
     });
-    assert.equal(frontendRes.status, 404);
+    assert.equal(invalidRes.status, 400);
+
+    const oversizedRes = await fetch(frontendBase + TELEMETRY_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ event: "error", sessionId: "e2e-big", message: "z".repeat(3000) }),
+    });
+    assert.equal(oversizedRes.status, 413);
+
+    // Metrics port also continues to accept POST /@t3code/desktop-frontend-telemetry.
+    const metricsPostRes = await fetch(metricsBase + TELEMETRY_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        event: "heartbeat",
+        sessionId: "e2e-session-2",
+      }),
+    });
+    assert.equal(metricsPostRes.status, 204);
 
     const metricsText = await (await fetch(metricsBase + "/metrics")).text();
     assert.match(metricsText, /^t3_renderer_heap_used_bytes 41943040$/m);
@@ -490,6 +595,10 @@ test("server.mjs exposes telemetry endpoint on metrics port and Prometheus metri
     assert.match(
       metricsText,
       /^t3_renderer_lifecycle_events_total\{event="load",nav_type="reload",unclean_prev="true"\} 1$/m,
+    );
+    assert.match(
+      metricsText,
+      /^t3_renderer_lifecycle_events_total\{event="heartbeat",nav_type="unknown",unclean_prev="false"\} 1$/m,
     );
 
     const logLine = stdoutLines.find((l) => l.includes('"event":"renderer_telemetry"'));
