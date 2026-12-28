@@ -18,14 +18,17 @@ assert.match(config, /package: "dev\.dynacom\.t3infinity"/);
 assert.match(config, /platforms: \["ios", "android"\]/);
 assert.match(config, /orientation: "default"/);
 assert.match(config, /supportsTablet: true/);
-assert.doesNotMatch(config, /appleTeamId:|associatedDomains:/);
+assert.match(config, /appleTeamId: "[A-Z0-9]+"/);
+assert.match(config, /associatedDomains: \[/);
 assert.match(source("src/Stack.tsx"), /screen: SplitThreadRoute,/);
 assert.match(config, /scheme: "t3infinity"/);
 assert.ok(
   config.includes('const androidAdaptiveForeground = "./assets/infinity/monochrome-mark.png";'),
 );
 assert.match(config, /updates: \{ enabled: false/);
-assert.doesNotMatch(config, /autoVerify: true|updateUrl:|intentFilters:/);
+assert.match(config, /autoVerify: true/);
+assert.match(config, /intentFilters: \[/);
+assert.doesNotMatch(config, /updateUrl:/);
 assert.doesNotMatch(config, /observeEndpointUrl|eas:\s*\{|owner:\s*"pingdotgg"/);
 const mobilePkg = JSON.parse(source("package.json"));
 assert.ok(

@@ -2,7 +2,7 @@
 
 **Unofficial fork of T3 Code. T3 Tools, Inc. does not endorse or maintain this app and has no affiliation with it.**
 
-This build starts from the [native Expo and React Native app](https://github.com/pingdotgg/t3code/tree/8f88ab7b7c497713360bb7b6cd888e9d49809b8a/apps/mobile). It keeps the upstream navigation, pairing, terminal, composer and local modules. It uses a separate Android package (`dev.dynacom.t3infinity`), the `t3infinity` scheme and Infinity artwork. It disables upstream Expo updates and does not register the upstream verified web links.
+This build starts from the [native Expo and React Native app](https://github.com/pingdotgg/t3code/tree/8f88ab7b7c497713360bb7b6cd888e9d49809b8a/apps/mobile). It keeps the upstream navigation, pairing, terminal, composer and local modules. It uses a separate Android package (`dev.dynacom.t3infinity`), the `t3infinity` scheme and Infinity artwork. It disables upstream Expo updates. The native configuration retains iOS universal links and Android App Links for copied thread URLs. Automatic opening also requires the domain owner to authorise the Infinity app ID and signing identity.
 
 ## Install a preview
 

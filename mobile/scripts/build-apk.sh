@@ -10,10 +10,9 @@ cd android
 manifest=app/src/main/AndroidManifest.xml
 grep -q 'android:name="expo.modules.updates.ENABLED" android:value="false"' "$manifest"
 grep -q 'android:scheme="t3infinity"' "$manifest"
-if grep -q 'android:host="app.t3.codes"' "$manifest"; then
-  echo "The APK still claims upstream app links" >&2
-  exit 1
-fi
+grep -Fq 'android:host="app.t3.codes"' "$manifest"
+grep -Fq 'android:pathPrefix="/threads/"' "$manifest"
+grep -Fq 'android:autoVerify="true"' "$manifest"
 
 if command -v ccache >/dev/null; then
   export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
