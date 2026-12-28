@@ -6075,6 +6075,7 @@ export function NativeBottomPill({
   const errorMessage = approvalError?.key === expandedApprovalKey ? approvalError?.message : null;
   const [loadError, setLoadError] = useState(null);
   const [streamError, setStreamError] = useState(null);
+  const streamErrorIsAuthRef = useRef(false);
   const effectiveLoadError = loadError ?? streamError;
   const [retrying, setRetrying] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -7233,6 +7234,7 @@ export function NativeBottomPill({
       setTaskSelection(null);
       setApprovalError(null);
       setLoadError(null);
+      streamErrorIsAuthRef.current = false;
       setStreamError(null);
       setRetrying(false);
       setFeedState(EMPTY_FEED_STATE);
@@ -7264,6 +7266,7 @@ export function NativeBottomPill({
       setDraftErrorByQuestionId({});
       setApprovalError(null);
       setLoadError(null);
+      streamErrorIsAuthRef.current = false;
       setStreamError(null);
       setRetrying(false);
       setFeedState(EMPTY_FEED_STATE);
@@ -8527,7 +8530,9 @@ export function NativeBottomPill({
       const shouldRunPending = pendingSseRefreshRef.current;
       resetOutageGraceState();
       setLoadError(null);
-      setStreamError(null);
+      if (!streamErrorIsAuthRef.current) {
+        setStreamError(null);
+      }
       if (
         shouldRunPending
         && isMountedRef.current
@@ -8645,6 +8650,7 @@ export function NativeBottomPill({
     const stopLive = client.startLiveUpdates({
       onOpen: () => {
         if (ac.signal.aborted || !isMountedRef.current) return;
+        streamErrorIsAuthRef.current = false;
         setStreamError(null);
       },
       onRefresh: () => {
@@ -8659,6 +8665,7 @@ export function NativeBottomPill({
           const msg = err instanceof Error && err.message
             ? err.message
             : "Unable to load Momento updates.";
+          streamErrorIsAuthRef.current = isMomentoAuthError(err);
           setStreamError(msg);
         }
       },

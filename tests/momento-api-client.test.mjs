@@ -770,7 +770,7 @@ test("mo-0zt8p0 #2: transient token-exchange backoff is NOT misclassified as fat
   );
 });
 
-test("mo-0zt8p0 #4: loadInbox evicts per-project 404 cleanly and suppresses onEarlyError for non-auth sub-request errors", async () => {
+test("mo-0zt8p0 #4: loadInbox evicts per-project 404 without onEarlyError while reporting 500/auth sub-request errors", async () => {
   const earlyErrors = [];
   const client = createMomentoApiClient({
     origin: "https://momento.dynacom.dev",
@@ -807,9 +807,10 @@ test("mo-0zt8p0 #4: loadInbox evicts per-project 404 cleanly and suppresses onEa
     onEarlyError: (err) => earlyErrors.push(err),
   });
   assert.deepEqual(data.allItems.map((i) => i.id), ["mo-live"]);
-  assert.equal(earlyErrors.length, 0, "per-project 404 and transient 500 must NOT call onEarlyError");
+  assert.equal(earlyErrors.length, 1, "per-project 404 must not call onEarlyError, while 500 must notify it so outage deadline starts");
+  assert.equal(earlyErrors[0]?.status, 500);
 
-  // listQuestionsForThread also suppresses onEarlyError for transient sub-request errors.
+  // listQuestionsForThread also notifies onEarlyError for sustained transient sub-request 500s.
   const qEarlyErrors = [];
   const qClient = createMomentoApiClient({
     origin: "https://momento.dynacom.dev",
@@ -829,7 +830,8 @@ test("mo-0zt8p0 #4: loadInbox evicts per-project 404 cleanly and suppresses onEa
     onEarlyError: (err) => qEarlyErrors.push(err),
   });
   assert.deepEqual(qs.map((q) => q.id), ["q-global"]);
-  assert.equal(qEarlyErrors.length, 0, "transient sub-request 500 in listQuestionsForThread must NOT call onEarlyError");
+  assert.ok(qEarlyErrors.length >= 1, "sub-request 500 in listQuestionsForThread must notify onEarlyError");
+  assert.equal(qEarlyErrors[0]?.status, 500);
 
   // Fatal auth 403 in loadInbox STILL calls onEarlyError immediately.
   const authEarlyErrors = [];
@@ -852,4 +854,208 @@ test("mo-0zt8p0 #4: loadInbox evicts per-project 404 cleanly and suppresses onEa
     (err) => err?.status === 403,
   );
   assert.equal(authEarlyErrors.length, 1, "fatal auth error must still notify onEarlyError immediately");
+});
+
+test("mo-0zt8p0 R1 #1: stalled sibling or retry after 503 fires onEarlyError immediately without waiting", async () => {
+  // listQuestionsForThread: first 503 triggers onEarlyError even when the retry and sibling stall.
+  const qController = new AbortController();
+  let q503Attempts = 0;
+  let qEarlyResolve;
+  const qEarlyPromise = new Promise((resolve) => { qEarlyResolve = resolve; });
+  const qClient = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    tokenExchangeImpl: async () => ({ token: "tok-r1-q", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url, { signal }) => {
+      const u = String(url);
+      if (u.includes("thread_key=")) {
+        q503Attempts += 1;
+        if (q503Attempts === 1) {
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+        });
+      }
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+      });
+    },
+  });
+  const qTask = qClient.listQuestionsForThread({
+    chatKey: "hq0:t-stall",
+    threadId: "t-stall",
+    environmentId: "hq0",
+    onEarlyError: (err) => qEarlyResolve(err),
+  }, qController.signal);
+  qTask.catch(() => {});
+  const qEarlyErr = await Promise.race([
+    qEarlyPromise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("timed out waiting for early 503 error")), 500)),
+  ]);
+  assert.equal(qEarlyErr?.status, 503);
+  qController.abort();
+  await assert.rejects(() => qTask);
+
+  // loadInbox: first 503 on project A triggers onEarlyError even when project B stalls.
+  const iController = new AbortController();
+  let i503Attempts = 0;
+  let iEarlyResolve;
+  const iEarlyPromise = new Promise((resolve) => { iEarlyResolve = resolve; });
+  const iClient = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    pollIntervalMs: 60_000,
+    tokenExchangeImpl: async () => ({ token: "tok-r1-i", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url, { signal }) => {
+      const u = String(url);
+      if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
+        return new Response(JSON.stringify([
+          { key: "proj-503", name: "503" },
+          { key: "proj-stall", name: "Stall" },
+        ]), { status: 200 });
+      }
+      if (u.includes("proj-503")) {
+        i503Attempts += 1;
+        if (i503Attempts === 1) {
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+        });
+      }
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+      });
+    },
+  });
+  const iTask = iClient.loadPinnedFeedData({
+    scope: "inbox",
+    onEarlyError: (err) => iEarlyResolve(err),
+  }, iController.signal);
+  iTask.catch(() => {});
+  const iEarlyErr = await Promise.race([
+    iEarlyPromise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("timed out waiting for early inbox 503 error")), 500)),
+  ]);
+  assert.equal(iEarlyErr?.status, 503);
+  iController.abort();
+  await assert.rejects(() => iTask);
+});
+
+test("mo-0zt8p0 R1 #3: all-project 404 reconciles project list instead of caching healthy empty Inbox", async () => {
+  // Sub-case 1: All advertised projects 404 and fresh project list still advertises the same project.
+  let projectCalls = 0;
+  let statusMode = "ok";
+  const client = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    pollIntervalMs: 60_000,
+    tokenExchangeImpl: async () => ({ token: "tok-404", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
+        projectCalls += 1;
+        if (statusMode === "refresh-503" && projectCalls >= 4) {
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        if (statusMode === "renamed" && projectCalls >= 6) {
+          return new Response(JSON.stringify([{ key: "proj-new", name: "New" }]), { status: 200 });
+        }
+        if (statusMode === "empty") {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        return new Response(JSON.stringify([{ key: "proj-a", name: "A" }]), { status: 200 });
+      }
+      if (u.includes("proj-new")) {
+        return new Response(JSON.stringify({
+          project: "proj-new",
+          issues: [{ issue_id: "mo-new", title: "Renamed task", status: "in_progress" }],
+          workers: [],
+        }), { status: 200 });
+      }
+      if (statusMode === "ok") {
+        return new Response(JSON.stringify({
+          project: "proj-a",
+          issues: [{ issue_id: "mo-a", title: "Live task", status: "in_progress" }],
+          workers: [],
+        }), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+  });
+
+  // Prime cache with live data.
+  const initial = await client.loadPinnedFeedData({ scope: "inbox" });
+  assert.deepEqual(initial.allItems.map((i) => i.id), ["mo-a"]);
+
+  // All projects return 404 on a fresh project list -> must throw 404, NOT return/cache empty healthy inbox.
+  statusMode = "404";
+  const callsBefore404 = projectCalls;
+  await assert.rejects(
+    () => client.loadPinnedFeedData({ scope: "inbox" }),
+    (err) => err?.status === 404,
+  );
+  assert.equal(projectCalls, callsBefore404 + 2, "must refresh project list once when all projects 404");
+
+  // Reusing inbox must NOT return a cached empty healthy inbox.
+  await assert.rejects(
+    () => client.loadPinnedFeedData({ scope: "inbox", reuseInbox: true }),
+    (err) => err?.status === 404,
+  );
+
+  // Sub-case 2: Empty fresh project list genuinely confirms zero projects.
+  statusMode = "empty";
+  const emptyConfirmed = await client.loadPinnedFeedData({ scope: "inbox" });
+  assert.deepEqual(emptyConfirmed.allItems, []);
+  assert.equal(emptyConfirmed.unavailable ?? 0, 0);
+
+  // Sub-case 3: Project-list refresh failure surfaces the refresh error.
+  let refreshErrCalls = 0;
+  const refreshFailClient = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    pollIntervalMs: 60_000,
+    tokenExchangeImpl: async () => ({ token: "tok-404-rf", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
+        refreshErrCalls += 1;
+        if (refreshErrCalls === 1) {
+          return new Response(JSON.stringify([{ key: "proj-a", name: "A" }]), { status: 200 });
+        }
+        return new Response("Service Unavailable", { status: 503 });
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+  });
+  await assert.rejects(
+    () => refreshFailClient.loadPinnedFeedData({ scope: "inbox" }),
+    (err) => err?.status === 503,
+  );
+
+  // Sub-case 4: Stale project list 404s, fresh project list returns renamed project -> recovers cleanly.
+  let renameProjectCalls = 0;
+  const renameClient = createMomentoApiClient({
+    origin: "https://momento.dynacom.dev",
+    pollIntervalMs: 60_000,
+    tokenExchangeImpl: async () => ({ token: "tok-404-rn", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes("/api/v1/projects") && !u.includes("/orchestrator")) {
+        renameProjectCalls += 1;
+        if (renameProjectCalls === 1) {
+          return new Response(JSON.stringify([{ key: "proj-old", name: "Old" }]), { status: 200 });
+        }
+        return new Response(JSON.stringify([{ key: "proj-new", name: "New" }]), { status: 200 });
+      }
+      if (u.includes("proj-new")) {
+        return new Response(JSON.stringify({
+          project: "proj-new",
+          issues: [{ issue_id: "mo-new", title: "Renamed task", status: "in_progress" }],
+          workers: [],
+        }), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+  });
+  const renamed = await renameClient.loadPinnedFeedData({ scope: "inbox" });
+  assert.deepEqual(renamed.allItems.map((i) => i.id), ["mo-new"]);
+  assert.equal(renameProjectCalls, 2);
 });

@@ -3326,7 +3326,7 @@ export function createMomentoApiClient({
     return raceWithSignal(inFlightTokenPromise, signal);
   }
 
-  async function authedFetch(path, { method = "GET", body, rawBody, signal, accept = "application/json", extraHeaders = {}, keepalive = false } = {}) {
+  async function authedFetch(path, { method = "GET", body, rawBody, signal, accept = "application/json", extraHeaders = {}, keepalive = false, onEarlyError = null } = {}) {
     if (typeof fetchImpl !== "function") {
       throw new Error("Fetch API is unavailable.");
     }
@@ -3362,10 +3362,17 @@ export function createMomentoApiClient({
         return fetchImpl(resolvedUrl, init);
       }
       let attempt = 0;
+      let reportedRetryError = false;
       for (;;) {
         try {
           const res = await fetchImpl(resolvedUrl, init);
           if (RETRYABLE_GET_STATUSES.has(res.status) && attempt < GET_RETRY_MAX_ATTEMPTS && !signal?.aborted) {
+            if (!reportedRetryError && typeof onEarlyError === "function") {
+              reportedRetryError = true;
+              const retryErr = new Error(`HTTP ${res.status}`);
+              retryErr.status = res.status;
+              try { onEarlyError(retryErr); } catch { /* ignore listener errors */ }
+            }
             try { await res.body?.cancel?.(); } catch { /* ignore body cancel errors */ }
             const delayMs = GET_RETRY_BASE_MS + attempt * GET_RETRY_BACKOFF_STEP_MS;
             attempt += 1;
@@ -3375,6 +3382,10 @@ export function createMomentoApiClient({
           return res;
         } catch (err) {
           if (attempt < GET_RETRY_MAX_ATTEMPTS && isRetryableNetworkError(err, signal)) {
+            if (!reportedRetryError && typeof onEarlyError === "function") {
+              reportedRetryError = true;
+              try { onEarlyError(err); } catch { /* ignore listener errors */ }
+            }
             const delayMs = GET_RETRY_BASE_MS + attempt * GET_RETRY_BACKOFF_STEP_MS;
             attempt += 1;
             await sleepWithSignal(delayMs, signal);
@@ -3418,7 +3429,7 @@ export function createMomentoApiClient({
     return parsed ?? {};
   }
 
-  async function listQuestions({ status = "open", project = null, threadKey = null, limit = 100 } = {}, signal) {
+  async function listQuestions({ status = "open", project = null, threadKey = null, limit = 100 } = {}, signal, onEarlyError = null) {
     const effectiveLimit = typeof limit === "number" && Number.isFinite(limit) && limit > 0
       ? Math.floor(limit)
       : 100;
@@ -3429,7 +3440,7 @@ export function createMomentoApiClient({
     baseParams.set("limit", String(effectiveLimit));
     const baseQs = baseParams.toString();
     const path = `/api/v1/questions${baseQs ? `?${baseQs}` : ""}`;
-    return sharedRead(path, signal, async (transport) => {
+    return sharedRead(path, signal, async (transport, notifyEarlyError) => {
       const seenIds = new Set();
       const seenCursors = new Set();
       const collected = [];
@@ -3440,7 +3451,11 @@ export function createMomentoApiClient({
         const params = new URLSearchParams(baseParams);
         if (cursor) params.set("cursor", cursor);
         const qs = params.toString();
-        const data = await authedJson(`/api/v1/questions${qs ? `?${qs}` : ""}`, { method: "GET", signal: transport });
+        const data = await authedJson(`/api/v1/questions${qs ? `?${qs}` : ""}`, {
+          method: "GET",
+          signal: transport,
+          onEarlyError: notifyEarlyError,
+        });
         const pageItems = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
         let addedCount = 0;
         for (const item of pageItems) {
@@ -3500,7 +3515,7 @@ export function createMomentoApiClient({
         configurable: true,
       });
       return collected;
-    });
+    }, onEarlyError);
   }
 
   async function listQuestionsForThread({
@@ -3578,10 +3593,12 @@ export function createMomentoApiClient({
             project: desc.project,
             threadKey: desc.threadKey,
             limit,
-          }, subSignal);
+          }, subSignal, onEarlyError);
           p.then(undefined, (err) => {
-            if (err && err?.name !== "AbortError" && isMomentoAuthError(err)) {
-              subAc?.abort(err);
+            if (err && err?.name !== "AbortError") {
+              if (isMomentoAuthError(err)) {
+                subAc?.abort(err);
+              }
               if (typeof onEarlyError === "function") onEarlyError(err);
             }
           });
@@ -3784,8 +3801,8 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     }, signal);
   }
 
-  async function listProjects(signal) {
-    const data = await authedJson("/api/v1/projects", { method: "GET", signal });
+  async function listProjects(signal, onEarlyError = null) {
+    const data = await authedJson("/api/v1/projects", { method: "GET", signal, onEarlyError });
     return Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
   }
 
@@ -3861,7 +3878,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     }
   }
 
-  async function getOrchestratorStatus(project, query = undefined, signal = undefined) {
+  async function getOrchestratorStatus(project, query = undefined, signal = undefined, onEarlyError = null) {
     if (typeof project !== "string" || !project.trim()) {
       throw new Error("Project key is required.");
     }
@@ -3874,7 +3891,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     const qs = params.toString();
     return authedJson(
       `/api/v1/projects/${attachmentProjectPath(project.trim())}/orchestrator-status${qs ? `?${qs}` : ""}`,
-      { method: "GET", signal },
+      { method: "GET", signal, onEarlyError },
     );
   }
 
@@ -4001,8 +4018,18 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return blob;
   }
 
-  async function loadInbox(signal, onEarlyError = null) {
-    const projects = await listProjects(signal);
+  function sameProjectKeySet(a, b) {
+    const keysA = new Set(a.map((p) => p?.key).filter(Boolean));
+    const keysB = new Set(b.map((p) => p?.key).filter(Boolean));
+    if (keysA.size !== keysB.size) return false;
+    for (const k of keysA) {
+      if (!keysB.has(k)) return false;
+    }
+    return true;
+  }
+
+  async function loadInbox(signal, onEarlyError = null, { preloadedProjects = null, allowProjectRefresh = true } = {}) {
+    const projects = preloadedProjects ?? await listProjects(signal, onEarlyError);
     const visible = new Set(projects.map((project) => project.key));
     for (const key of lastTasks.keys()) if (!visible.has(key)) lastTasks.delete(key);
     const discoveredIcons = {};
@@ -4028,12 +4055,15 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         hasCompleteCounts: false,
       };
     }
+    const validProjects = projects.filter((proj) => Boolean(proj?.key));
     const errors = [];
+    const notFoundProjects = [];
+    const notFoundErrors = [];
     let succeededCount = 0;
     const chunks = await mapWithConcurrency(projects, INBOX_PROJECT_CONCURRENCY, async (proj) => {
       if (!proj?.key) return [];
       try {
-        const status = await getOrchestratorStatus(proj.key, undefined, signal);
+        const status = await getOrchestratorStatus(proj.key, undefined, signal, onEarlyError);
         succeededCount += 1;
         if (status?.icon_url) {
           discoveredIcons[status.project ?? proj.key] = status.icon_url;
@@ -4044,11 +4074,12 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       } catch (err) {
         if (signal.aborted) throw err;
         if (err?.status === 404) {
-          lastTasks.delete(proj.key);
+          notFoundProjects.push(proj.key);
+          notFoundErrors.push(err);
           return [];
         }
         errors.push(err);
-        if (typeof onEarlyError === "function" && err && err?.name !== "AbortError" && isMomentoAuthError(err)) {
+        if (typeof onEarlyError === "function" && err && err?.name !== "AbortError") {
           onEarlyError(err);
         }
         unavailable++;
@@ -4060,6 +4091,49 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         return lastTasks.get(proj.key) ?? [];
       }
     });
+    const allProjects404 = validProjects.length > 0
+      && succeededCount === 0
+      && notFoundProjects.length === validProjects.length;
+    if (allProjects404) {
+      if (allowProjectRefresh) {
+        let refreshedProjects;
+        try {
+          refreshedProjects = await listProjects(signal, onEarlyError);
+        } catch (refreshErr) {
+          inboxSnapshot = null;
+          throw refreshErr;
+        }
+        if (refreshedProjects.length === 0) {
+          for (const key of notFoundProjects) lastTasks.delete(key);
+          return {
+            project: null,
+            projectThreadLink: null,
+            unavailable: 0,
+            allItems: [],
+            scopedItems: [],
+            runningTasks: [],
+            activeTasks: [],
+            waitingTasks: [],
+            projectIconUrls: {},
+            treeIssueIds: undefined,
+            activeTreeIssueIds: undefined,
+            treeThreadKeys: [],
+            hasCompleteCounts: false,
+          };
+        }
+        if (!sameProjectKeySet(projects, refreshedProjects)) {
+          return loadInbox(signal, onEarlyError, {
+            preloadedProjects: refreshedProjects,
+            allowProjectRefresh: false,
+          });
+        }
+      }
+      inboxSnapshot = null;
+      throw notFoundErrors[0] ?? Object.assign(new Error("All Momento projects returned HTTP 404."), { status: 404 });
+    }
+    for (const key of notFoundProjects) {
+      lastTasks.delete(key);
+    }
     const prioritizedErr = pickHighestSeverityMomentoError(errors);
     if (prioritizedErr && (isMomentoAuthError(prioritizedErr) || !isTransientMomentoSyncError(prioritizedErr))) {
       if (isMomentoAuthError(prioritizedErr)) {
