@@ -176,7 +176,7 @@ test("remote publisher and relay swap complete signed snapshots without disconne
 
     async function check(version) {
       assert.equal(await signed("/assets/app.js"), "app-" + version);
-      assert.equal(await signed("/"), `<meta name="t3-infinity-build-version" content="${version}">`);
+      assert.equal(await signed("/"), `<meta name="t3-infinity-build-version" content="${version}"><script src="/assets/app.js"></script>`);
       assert.deepEqual(JSON.parse(await signed(versionPath)), { version });
       assert.deepEqual(await (await fetch(webUrl + versionPath)).json(), { version });
       assert.equal(await (await fetch(webUrl + "/assets/app.js")).text(), "app-" + version);
@@ -282,6 +282,42 @@ test("failed releases keep v1 and the same SSE connection until an unchanged poi
     assert.equal(disconnected, false);
     assert.doesNotMatch(getStderr(), /mock-bundle-token/);
     await reader.cancel();
+  });
+});
+
+test("incomplete manifest is rejected and the healthy snapshot remains active", async (t) => {
+  const store = await objectStore(t);
+  await withServer((dir) => store.env(dir), async ({ baseUrl, metricsUrl, workDir }) => {
+    const directory = join(workDir, "publish");
+    const version = async () => (await (await fetch(baseUrl + "/t3-infinity-version.json", {
+      headers: { [challengeHeader]: randomBytes(16).toString("hex") },
+    })).json()).version;
+    await store.publish(directory, "v1");
+    const first = await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 1\n/);
+    const initialErrors = Number(first.match(/t3_bundle_reload_total\{result="error"\} (\d+)/)?.[1] ?? 0);
+    await store.publish(directory, "v2");
+    const v2ManifestPath = "releases/release-v2/manifest.json";
+    const healthyManifest = store.objects.get(v2ManifestPath);
+    const parsed = JSON.parse(healthyManifest);
+    const incomplete = Buffer.from(JSON.stringify({ buildVersion: parsed.buildVersion, assets: [parsed.assets[0]] }));
+    store.objects.set(v2ManifestPath, incomplete);
+    const pointerPath = "current.json";
+    const healthyPointer = store.objects.get(pointerPath);
+    const pointer = JSON.parse(healthyPointer);
+    pointer.manifestSha256 = hash("sha256", incomplete);
+    pointer.assetCount = 1;
+    store.objects.set(pointerPath, Buffer.from(JSON.stringify(pointer)));
+
+    await waitForMetric(metricsUrl, new RegExp(`result="error"} ${initialErrors + 1}\\n`));
+    assert.equal(await version(), "v1");
+    assert.equal(await (await fetch(baseUrl + "/assets/app.js", {
+      headers: { [challengeHeader]: randomBytes(16).toString("hex") },
+    })).text(), "app-v1");
+
+    store.objects.set(v2ManifestPath, healthyManifest);
+    store.objects.set(pointerPath, healthyPointer);
+    await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 2\n/);
+    assert.equal(await version(), "v2");
   });
 });
 

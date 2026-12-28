@@ -1,10 +1,10 @@
 import { createHash, createPrivateKey, createPublicKey, sign } from "node:crypto";
-import { createReadStream, readFileSync, statSync } from "node:fs";
+import { createReadStream, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join } from "node:path";
 import { pipeline } from "node:stream";
 import { subscribeWatch } from "./watch-stream.mjs";
-import { embeddedVersion, startBundlePolling, validateManifest } from "./bundle-store.mjs";
+import { embeddedVersion, fetchBundleAsset, startBundlePolling } from "./bundle-store.mjs";
 import {
   challengeHeader, heartbeatMs, isBackendPath, keyHeader, keyType, maxAssetBytes,
   proof, proofHeader, watchPath,
@@ -51,24 +51,23 @@ function localBundle() {
   const entries = JSON.parse(manifest).map(([name, size, digest]) => ({ name, size, digest }));
   let buildVersion;
   if (process.env.BUNDLE_STORE_URL) {
-    // A partial local fallback must not mark a remote-only relay ready.
-    const assets = validateManifest({ buildVersion: sha256(manifest), assets: entries });
+    // Keep only the local fallback metadata. Remote releases replace it after verification.
+    const assets = new Map(entries.map((asset) => ["/" + asset.name, asset]));
     for (const asset of assets.values()) {
       const file = join(assetDir, "client", asset.name);
-      if (statSync(file).size !== asset.size) throw new Error("Invalid fallback size");
       const bytes = readFileSync(file);
-      if (bytes.length !== asset.size || sha256(bytes) !== asset.digest) throw new Error("Invalid fallback");
-      asset.bytes = bytes;
+      if (bytes.byteLength !== asset.size || sha256(bytes) !== asset.digest) throw new Error("Invalid fallback");
     }
-    buildVersion = embeddedVersion(assets.get("/index.html").bytes.toString()) ?? sha256(manifest);
-    return { assets, buildVersion };
+    buildVersion = embeddedVersion(readFileSync(join(assetDir, "client", "index.html"), "utf8")) ?? sha256(manifest);
+    return { version: buildVersion, assets, buildVersion };
   }
   try {
     buildVersion = embeddedVersion(readFileSync(join(assetDir, "client", "index.html"), "utf8"));
   } catch {
     // Local installations without embedded metadata use the manifest digest.
   }
-  return { assets: new Map(entries.map((asset) => ["/" + asset.name, asset])), buildVersion: buildVersion ?? sha256(manifest) };
+  buildVersion ??= sha256(manifest);
+  return { version: buildVersion, assets: new Map(entries.map((asset) => ["/" + asset.name, asset])), buildVersion };
 }
 let bundle;
 try {
@@ -235,17 +234,28 @@ function lookupAsset(request, path) {
       ? assets.get("/index.html") : undefined);
 }
 
-function writeAsset(response, asset) {
+function writeAsset(response, asset, bytes) {
   // Keep the exact bytes selected for this response even if the next poll succeeds.
+  if (bytes) return response.end(bytes);
   if (asset.bytes) return response.end(asset.bytes);
   pipeline(createReadStream(join(assetDir, "client", asset.name)), response, (error) => {
     if (error && error.code !== "ERR_STREAM_PREMATURE_CLOSE") count(500);
   });
 }
 
-function sendAsset(request, response, challenge, target, path) {
-  const asset = bundle && lookupAsset(request, path);
-  const status = !bundle ? 503 : asset ? (asset.size > maxAssetBytes ? 502 : 200) : 404;
+async function sendAsset(request, response, challenge, target, path) {
+  const selectedBundle = bundle;
+  const asset = selectedBundle && lookupAsset(request, path);
+  const status = !selectedBundle ? 503 : asset ? (asset.size > maxAssetBytes ? 502 : 200) : 404;
+  let bytes;
+  if (status === 200 && selectedBundle.remote) {
+    try {
+      bytes = await fetchBundleAsset(selectedBundle, asset);
+    } catch {
+      writeError(response, 502);
+      return;
+    }
+  }
   const type = status === 200
     ? contentTypes.get(extname(asset.name)) ?? "application/octet-stream"
     : "";
@@ -263,7 +273,7 @@ function sendAsset(request, response, challenge, target, path) {
     response.end();
     return;
   }
-  writeAsset(response, asset);
+  writeAsset(response, asset, bytes);
 }
 
 const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 }, (request, response) => {
@@ -299,7 +309,7 @@ const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 },
     sendVersion(response, challenge, target);
     return;
   }
-  sendAsset(request, response, challenge, target, path);
+  void sendAsset(request, response, challenge, target, path);
 });
 frontend.maxConnections = 256;
 // requestTimeout bounds receipt of the request. Bound stalled responses too.
@@ -355,7 +365,8 @@ function matchesIfNoneMatch(headerValue, etag) {
   return false;
 }
 
-function sendWebAsset(request, response, path) {
+async function sendWebAsset(request, response, path) {
+  const selectedBundle = bundle;
   const asset = lookupAsset(request, path);
   const status = asset ? (asset.size > maxAssetBytes ? 502 : 200) : 404;
   if (status !== 200) {
@@ -383,13 +394,22 @@ function sendWebAsset(request, response, path) {
   }
   headers["Content-Type"] = type;
   headers["Content-Length"] = asset.size;
+  let bytes;
+  if (selectedBundle.remote) {
+    try {
+      bytes = await fetchBundleAsset(selectedBundle, asset);
+    } catch {
+      writeError(response, 502);
+      return;
+    }
+  }
   response.writeHead(200, headers);
   count(200);
   if (request.method === "HEAD") {
     response.end();
     return;
   }
-  writeAsset(response, asset);
+  writeAsset(response, asset, bytes);
 }
 
 let web = null;
@@ -425,7 +445,7 @@ if (webPort !== null) {
       sendWebVersion(request, response);
       return;
     }
-    sendWebAsset(request, response, path);
+    void sendWebAsset(request, response, path);
   });
   web.maxConnections = 256;
   web.keepAliveTimeout = 95_000;

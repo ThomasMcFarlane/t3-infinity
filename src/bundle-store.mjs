@@ -1,12 +1,21 @@
-import { hash } from "node:crypto";
+import { createHash, hash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { maxAssetBytes } from "./protocol.mjs";
 
-// Bound both the staging snapshot and the active one. Each asset owns its buffer.
+// Keep release metadata resident and bound verified response bytes with an LRU cache.
 export const maxBundleBytes = 256 * 1024 * 1024;
 export const maxBundleAssets = 4096;
 export const maxManifestBytes = 2 * 1024 * 1024;
 const maxPointerBytes = 8192;
+const defaultCacheMaxBytes = 48 * 1024 * 1024;
+const cacheMaxBytes = (() => {
+  const configured = Number(process.env.BUNDLE_CACHE_MAX_BYTES);
+  return Number.isSafeInteger(configured) && configured >= 0 ? configured : defaultCacheMaxBytes;
+})();
+const assetCache = new Map();
+let cachedBytes = 0;
+let activeRelease;
+const inFlightAssets = new Map();
 
 export function embeddedVersion(html) {
   return html.match(/<meta\s+name=["']t3-infinity-build-version["']\s+content=["']([A-Za-z0-9._-]+)["']/i)?.[1];
@@ -45,6 +54,60 @@ export function validateManifest({ buildVersion, assets }) {
   return map;
 }
 
+function removeCached(key) {
+  const entry = assetCache.get(key);
+  if (!entry) return;
+  cachedBytes -= entry.bytes.byteLength;
+  assetCache.delete(key);
+}
+
+function cacheAsset(version, name, bytes) {
+  const key = `${version}/${name}`;
+  removeCached(key);
+  if (bytes.byteLength > cacheMaxBytes) return;
+  while (cachedBytes + bytes.byteLength > cacheMaxBytes) removeCached(assetCache.keys().next().value);
+  assetCache.set(key, { version, bytes });
+  cachedBytes += bytes.byteLength;
+}
+
+function cachedAsset(version, name) {
+  const key = `${version}/${name}`;
+  const entry = assetCache.get(key);
+  if (!entry) return;
+  assetCache.delete(key);
+  assetCache.set(key, entry);
+  return entry.bytes;
+}
+
+export function activateBundle(bundle) {
+  activeRelease = bundle.version;
+  for (const [key, entry] of assetCache) {
+    if (entry.version !== bundle.version) removeCached(key);
+  }
+}
+
+function referencedAssets(indexBytes) {
+  const references = new Set();
+  const html = indexBytes.toString("utf8");
+  const pattern = /\b(?:src|href)\s*=\s*["']([^"']+)["']/gi;
+  for (const match of html.matchAll(pattern)) {
+    const value = match[1].trim();
+    if (!value || value.startsWith("#") || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(value)) continue;
+    let url;
+    try {
+      url = new URL(value, "https://bundle.invalid/");
+    } catch {
+      throw new Error("Invalid referenced asset");
+    }
+    if (url.origin !== "https://bundle.invalid") continue;
+    const name = decodeURIComponent(url.pathname).replace(/^\//, "");
+    if (!name) continue;
+    validateName(name);
+    references.add(name);
+  }
+  return references;
+}
+
 export async function storeRequest(path, { headers = {}, signal, token, ...options } = {}) {
   const base = new URL(process.env.BUNDLE_STORE_URL);
   if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
@@ -75,31 +138,78 @@ async function readBody(response, limit) {
     await response.body?.cancel();
     throw new Error("Unexpected store response");
   }
-  const bytes = Buffer.allocUnsafe(limit);
-  let offset = 0;
+  const chunks = [];
+  let total = 0;
+  if (!response.body) throw new Error("Unexpected store response");
   for await (const chunk of response.body) {
-    if (offset + chunk.length > limit) throw new Error("Store response too large");
-    bytes.set(chunk, offset);
-    offset += chunk.length;
+    total += chunk.length;
+    if (total > limit) throw new Error("Store response too large");
+    chunks.push(chunk);
   }
-  return bytes.subarray(0, offset);
+  return Buffer.concat(chunks, total);
+}
+
+async function verifyAssetResponse(response, asset, retain = false) {
+  if (response.status !== 200 || Number(response.headers.get("content-length")) > asset.size || !response.body) {
+    await response.body?.cancel();
+    throw new Error("Unexpected store response");
+  }
+  const digest = createHash("sha256");
+  const chunks = retain ? [] : null;
+  let total = 0;
+  for await (const chunk of response.body) {
+    total += chunk.length;
+    if (total > asset.size) throw new Error("Store response too large");
+    digest.update(chunk);
+    chunks?.push(chunk);
+  }
+  if (total !== asset.size || digest.digest("hex") !== asset.digest) throw new Error("Asset verification failed");
+  return chunks ? Buffer.concat(chunks, total) : undefined;
 }
 
 async function downloadRelease(pointer, request) {
   const raw = await readBody(await request(pointer.manifest), maxManifestBytes);
-  const manifest = JSON.parse(raw.toString());
-  const assets = validateManifest(manifest);
-  for (const asset of assets.values()) {
-    const response = await request(`releases/${pointer.version}/client/${asset.name}`);
-    const bytes = await readBody(response, asset.size);
-    if (bytes.length !== asset.size || hash("sha256", bytes) !== asset.digest) {
-      throw new Error("Asset verification failed");
-    }
-    asset.bytes = bytes;
+  if (hash("sha256", raw) !== pointer.manifestSha256) throw new Error("Manifest verification failed");
+  let manifest;
+  try {
+    manifest = JSON.parse(raw.toString());
+  } catch {
+    throw new Error("Invalid bundle manifest");
   }
-  const embedded = embeddedVersion(assets.get("/index.html").bytes.toString());
+  const assets = validateManifest(manifest);
+  if (manifest.assets.length !== pointer.assetCount) throw new Error("Manifest asset count mismatch");
+  const index = assets.get("/index.html");
+  const indexResponse = await request(`releases/${pointer.version}/client/${index.name}`);
+  const indexBytes = await verifyAssetResponse(indexResponse, index, true);
+  for (const name of referencedAssets(indexBytes)) {
+    if (!assets.has("/" + name)) throw new Error("Missing referenced asset");
+  }
+  for (const asset of assets.values()) {
+    if (asset === index) continue;
+    await verifyAssetResponse(await request(`releases/${pointer.version}/client/${asset.name}`), asset);
+  }
+  const embedded = embeddedVersion(indexBytes.toString());
   if (embedded && embedded !== manifest.buildVersion) throw new Error("Inconsistent build version");
-  return { assets, buildVersion: manifest.buildVersion };
+  return { version: pointer.version, assets, buildVersion: manifest.buildVersion, remote: true };
+}
+
+export async function fetchBundleAsset(bundle, asset) {
+  if (asset.bytes) return asset.bytes;
+  const cached = cachedAsset(bundle.version, asset.name);
+  if (cached) return cached;
+  const key = `${bundle.version}/${asset.name}`;
+  let pending = inFlightAssets.get(key);
+  if (!pending) {
+    pending = (async () => {
+      const token = await readToken();
+      const response = await storeRequest(`releases/${bundle.version}/client/${asset.name}`, { token });
+      const bytes = await verifyAssetResponse(response, asset, true);
+      if (activeRelease === bundle.version) cacheAsset(bundle.version, asset.name, bytes);
+      return bytes;
+    })().finally(() => inFlightAssets.delete(key));
+    inFlightAssets.set(key, pending);
+  }
+  return pending;
 }
 
 export function startBundlePolling(activate, metrics) {
@@ -119,13 +229,24 @@ export function startBundlePolling(activate, metrics) {
         metrics.noop++;
         return;
       }
-      const pointer = JSON.parse((await readBody(response, maxPointerBytes)).toString());
-      if (pointer.manifest !== releasePointer(pointer.version).manifest) throw new Error("Invalid manifest path");
+      let pointer;
+      try {
+        pointer = JSON.parse((await readBody(response, maxPointerBytes)).toString());
+      } catch {
+        throw new Error("Invalid bundle pointer");
+      }
+      const expected = releasePointer(pointer.version);
+      if (pointer.manifest !== expected.manifest ||
+          typeof pointer.manifestSha256 !== "string" || !/^[a-fA-F0-9]{64}$/.test(pointer.manifestSha256) ||
+          !Number.isSafeInteger(pointer.assetCount) || pointer.assetCount < 1 || pointer.assetCount > maxBundleAssets) {
+        throw new Error("Invalid bundle pointer");
+      }
       if (version === pointer.version) {
         metrics.noop++;
       } else {
         const next = await downloadRelease(pointer, request);
         signal.throwIfAborted();
+        activateBundle(next);
         activate(next);
         version = pointer.version;
         metrics.ok++;

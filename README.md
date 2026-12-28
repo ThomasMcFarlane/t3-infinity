@@ -255,7 +255,7 @@ The final PUT replaces `current.json` atomically. For example, the pointer
 for this release is
 
 ```json
-{"version":"release-123","manifest":"releases/release-123/manifest.json"}
+{"version":"release-123","manifest":"releases/release-123/manifest.json","manifestSha256":"<sha256 of the exact manifest bytes>","assetCount":1234}
 ```
 
 The bucket must support GET, PUT, strong ETags and conditional writes.
@@ -270,10 +270,12 @@ Set the same `BUNDLE_STORE_URL` on the relay and optionally specify
 `BUNDLE_REQUEST_TIMEOUT_MS` defaults to 15000 per request on both sides.
 Redirects are disabled.
 
-The relay caches verified bytes in memory. Allow space for two snapshots
-during a reload, plus active responses and runtime overhead. Each snapshot
-can contain up to 4096 assets, 64 MiB per file and 256 MiB in total. The
-pointer and manifest limits are 8 KiB and 2 MiB. No cache directory is needed.
+The relay keeps only verified manifest metadata for an active release. It
+streams every candidate asset through SHA-256 verification before activation.
+Requests use a verified byte LRU cache capped at 48 MiB by default. Set
+`BUNDLE_CACHE_MAX_BYTES` to change the cap. Each snapshot can contain up to
+4096 assets, 64 MiB per file and 256 MiB in total. The pointer and manifest
+limits are 8 KiB and 2 MiB. No cache directory is needed.
 The relay keeps serving the previous snapshot on failure and retries on the
 next poll. A verified local build can serve during startup. Otherwise
 `/readyz` on the metrics port returns 503 until the first successful sync.

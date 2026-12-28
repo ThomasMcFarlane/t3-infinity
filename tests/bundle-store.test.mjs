@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,6 +37,10 @@ test("publisher creates immutable releases and guards the last PUT against compe
   const puts = store.requests.filter((entry) => entry.method === "PUT");
   assert.deepEqual(puts.slice(-2).map(({ path }) => path), ["releases/release-v1/manifest.json", "current.json"]);
   assert.equal(puts.at(-1).headers["if-none-match"], "*");
+  const current = JSON.parse(pointer.toString());
+  const manifest = store.objects.get(current.manifest);
+  assert.equal(current.assetCount, 2);
+  assert.equal(current.manifestSha256, createHash("sha256").update(manifest).digest("hex"));
   await assert.rejects(store.publish(dir, "v1"), /HTTP 412/);
   for (const suffix of ["app.js", "manifest.json"]) {
     store.intercept = ({ path }, res) => path.endsWith(suffix) && res.writeHead(500).end();

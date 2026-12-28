@@ -60,7 +60,7 @@ export async function objectStore(t) {
   store.publish = async (dir, version, useFile = false) => {
     const client = join(dir, "client");
     mkdirSync(join(client, "assets"), { recursive: true });
-    writeFileSync(join(client, "index.html"), `<meta name="t3-infinity-build-version" content="${version}">`);
+    writeFileSync(join(client, "index.html"), `<meta name="t3-infinity-build-version" content="${version}"><script src="/assets/app.js"></script>`);
     writeFileSync(join(client, "assets", "app.js"), `app-${version}`);
     const auth = useFile ? store.env(dir) : { BUNDLE_STORE_URL: url, BUNDLE_AUTH_TOKEN: token };
     return promisify(execFile)(process.execPath, [join(import.meta.dirname, "../src/publish-bundle.mjs")], {

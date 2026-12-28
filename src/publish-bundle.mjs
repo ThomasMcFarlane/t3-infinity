@@ -83,7 +83,12 @@ async function publish() {
   const encoded = JSON.stringify(manifest);
   if (Buffer.byteLength(encoded) > maxManifestBytes) throw new Error("Manifest too large");
   await put(pointer.manifest, encoded);
-  await put("current.json", JSON.stringify(pointer), condition);
+  const currentPointer = {
+    ...pointer,
+    manifestSha256: hash("sha256", encoded),
+    assetCount: assets.length,
+  };
+  await put("current.json", JSON.stringify(currentPointer), condition);
   console.log(`Published ${pointer.version} with ${assets.length} assets`);
 }
 
