@@ -1,0 +1,67 @@
+diff --git a/apps/mobile/src/features/home/HomeScreen.tsx b/apps/mobile/src/features/home/HomeScreen.tsx
+index 4e6ba18..93d56f9 100644
+--- a/apps/mobile/src/features/home/HomeScreen.tsx
++++ b/apps/mobile/src/features/home/HomeScreen.tsx
+@@ -1,3 +1,4 @@
++import { useMomentoThreadAttentionMap } from "../infinity/useMomento";
+ import {
+   createListedThreadGroupsCache,
+   createThreadGroupDestinationsCache,
+@@ -289,6 +290,7 @@ export function HomeScreen(props: HomeScreenProps) {
+   const selectedThreadKey = activeNewTask ? null : sidebarRowThreadKey;
+   const fullSwipeWidth = primaryColumn && columnMetrics ? columnMetrics.width - 20 : undefined;
+   const queuedThreadKeys = useQueuedThreadKeys();
++  const threadAttentionMap = useMomentoThreadAttentionMap(props.threads);
+   const openSwipeableRef = useRef<SwipeableMethods | null>(null);
+   const homeScrollGesture = useNativeGesture();
+   const insets = useSafeAreaInsets();
+@@ -836,6 +843,7 @@ export function HomeScreen(props: HomeScreenProps) {
+       rowPermissionsByEnvironmentId.get(thread.environmentId) ?? DEFAULT_THREAD_ROW_PERMISSIONS;
+     return (
+       <ThreadListRow
++        attention={threadAttentionMap.get(threadKey) ?? null}
+         threadSwipes={threadSwipes}
+         rowLayout={rowLayout}
+         pane={sidebarSurface ? "sidebar" : "screen"}
+diff --git a/apps/mobile/src/features/threads/thread-list-items.tsx b/apps/mobile/src/features/threads/thread-list-items.tsx
+index 0e93d83..e96cd8a 100644
+--- a/apps/mobile/src/features/threads/thread-list-items.tsx
++++ b/apps/mobile/src/features/threads/thread-list-items.tsx
+@@ -1,3 +1,5 @@
++import { ThreadRowAttentionBadges } from "../infinity/ThreadRowAttentionBadges";
++import type { RowAttentionSummary } from "../infinity/rowAttention";
+ import {
+   threadGroupRowLayout,
+   type ThreadGroupDestination,
+@@ -1475,6 +1477,7 @@ export const ThreadListPendingRow = memo(function ThreadListPendingRow(props: {
+ 
+ export const ThreadListRow = memo(function ThreadListRow(props: {
+   readonly outline?: ThreadGroupRow | undefined;
++  readonly attention?: RowAttentionSummary | null;
+   /** The last row under its group's heading: the connector ends here. */
+   readonly groupEnd?: boolean;
+   /** The group holds the selected thread, which brightens its connector. */
+@@ -2426,7 +2429,12 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+   };
+   const showsError =
+     (rawStatus === "failed" || rawStatus === "limited") && Boolean(thread.runtime?.lastError);
+-  const hasTopTrailing = Boolean(props.hasQueuedMessages || pinnedRow || hostPressure);
++  const hasTopTrailing = Boolean(
++    props.attention && props.attention.kind !== "none" ||
++    props.hasQueuedMessages ||
++    pinnedRow ||
++    hostPressure,
++  );
+   const statusNode = pendingSync ? (
+     <Text className={cn("text-xs", rowItemContent.tone.time)}>{pendingLabel}</Text>
+   ) : showsWoke ? (
+@@ -2517,6 +2525,9 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+       topTrailing={
+         hasTopTrailing ? (
+           <>
++            {props.attention && props.attention.kind !== "none" ? (
++              <ThreadRowAttentionBadges attention={props.attention} selected={selected} />
++            ) : null}
+             {props.hasQueuedMessages ? <QueuedMessageIcon selected={selected} /> : null}
+             {pinnedRow ? (
+               <SymbolView

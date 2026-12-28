@@ -1,12 +1,11 @@
 --- a/apps/mobile/src/features/home/HomeRouteScreen.tsx
 +++ b/apps/mobile/src/features/home/HomeRouteScreen.tsx
-@@ -1,3 +1,5 @@
-+import { InfinityPill } from "../infinity/InfinityPill";
+@@ -1,3 +1,4 @@
 +import { UnofficialNotice } from "../infinity/UnofficialNotice";
  import { useAtomValue } from "@effect/atom-react";
  import { uuidv4 } from "../../lib/uuid";
  import { use, useEffect } from "react";
-@@ -240,6 +242,7 @@
+@@ -240,6 +241,7 @@
          }}
        />
 
@@ -14,16 +13,6 @@
        <HomeScreen
          bulkActions={threadListActions}
          catalogState={catalogState}
-@@ -302,6 +305,9 @@
-         threads={threads}
-         visible={visible}
-       />
-+      {visible && !searchActive && !effectiveSelection.active ? (
-+        <InfinityPill bottom={workspace?.bottomClearance} onOpenThread={selectThreadRoute} />
-+      ) : null}
-     </>
-   );
- }
 --- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 +++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 @@ -1,3 +1,4 @@

@@ -1,18 +1,25 @@
 import { useIsFocused } from "@react-navigation/native";
 import { fetch as nativeFetch } from "expo/fetch";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { AppState } from "react-native";
 import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
 import {
   createMomentoApiClient,
+  extractThreadIdFromLink,
   filterQuestionsByScope,
+  hasConflictingQuestionEnvs,
+  isApprovalQuestion,
+  isQuestionExpired,
   isTransientMomentoSyncError,
+  parseThreadRef,
   resolveProjectKey,
   type Context,
   type Feed,
 } from "./momento-api-client.mjs";
+import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { createInbox } from "./inbox";
 import { syncDelay } from "./attention";
+import { buildThreadAttentionMap, type ThreadAttentionCandidate } from "./rowAttention";
 
 const origin = process.env.EXPO_PUBLIC_MOMENTO_ORIGIN || DEFAULT_MOMENTO_BASE_URL;
 export const client = createMomentoApiClient({
@@ -29,6 +36,30 @@ export const client = createMomentoApiClient({
 const inbox = createInbox(client, filterQuestionsByScope, (error, attempt) =>
   syncDelay(error, isTransientMomentoSyncError(error), attempt),
 );
+
+export const subscribeMomento = inbox.subscribe;
+export const getMomentoSnapshot = inbox.getSnapshot;
+
+const rowAttentionDeps = {
+  extractThreadIdFromLink,
+  hasConflictingQuestionEnvs,
+  isApprovalQuestion,
+  isQuestionExpired,
+  parseThreadRef,
+  parseT3ThreadHref,
+};
+
+export function useMomentoQuestions() {
+  return useSyncExternalStore(inbox.subscribe, () => inbox.getSnapshot().questions);
+}
+
+export function useMomentoThreadAttentionMap(threads: ReadonlyArray<ThreadAttentionCandidate>) {
+  const questions = useMomentoQuestions();
+  return useMemo(
+    () => buildThreadAttentionMap(questions, threads, rowAttentionDeps),
+    [questions, threads],
+  );
+}
 
 export function startMomento() {
   let stop = AppState.currentState === "active" ? inbox.start() : undefined;
