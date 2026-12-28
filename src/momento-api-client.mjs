@@ -364,6 +364,21 @@ export function isApprovalQuestion(question) {
 export function extractHostChatKey(question) {
   const ctx = question?.host_context;
   if (!ctx || typeof ctx !== "object" || Array.isArray(ctx)) return null;
+  const hostEnvs = new Set();
+  const addEnv = (val) => {
+    if (typeof val === "string" && val.trim()) hostEnvs.add(val.trim());
+  };
+  addEnv(ctx.environment_id);
+  addEnv(ctx.environmentId);
+  addEnv(ctx.env_id);
+  addEnv(ctx.envId);
+  for (const key of ["chat_key", "chatKey", "thread_key", "threadKey", "thread_id", "threadId", "thread", "thread_link", "threadLink"]) {
+    const val = ctx[key];
+    if (typeof val !== "string" || !val.trim()) continue;
+    const parsed = parseScopedThreadId(val);
+    if (parsed?.envId) hostEnvs.add(parsed.envId);
+  }
+  if (hostEnvs.size > 1) return null;
   for (const key of ["chat_key", "chatKey", "thread_key", "threadKey"]) {
     const val = ctx[key];
     if (typeof val === "string" && val.trim()) return val.trim();
@@ -436,7 +451,7 @@ export function safeDecodeThreadId(value) {
   }
 }
 
-const NON_ENV_THREAD_PREFIXES = ["mcp:", "thread:", "t3-thread:", "http:", "https:"];
+const NON_ENV_THREAD_PREFIXES = ["mcp:", "thread:", "node:", "subagent:", "session:", "t3:", "t3-thread:", "http:", "https:"];
 
 function hasNonEnvThreadPrefix(value) {
   return NON_ENV_THREAD_PREFIXES.some((prefix) => value.startsWith(prefix));
@@ -582,7 +597,35 @@ export function extractQuestionThreadCandidates(question) {
         push(item.thread);
         push(item.thread_link);
         push(item.threadLink);
+        push(item.parent_thread_key);
+        push(item.parentThreadKey);
+        push(item.parent_chat_key);
+        push(item.parentChatKey);
+        push(item.parent_thread_id);
+        push(item.parentThreadId);
       }
+    }
+  };
+  const pushLineage = (lineage) => {
+    if (Array.isArray(lineage)) {
+      pushArray(lineage);
+    } else if (lineage && typeof lineage === "object") {
+      push(lineage.parentThreadId);
+      push(lineage.parent_thread_id);
+      push(lineage.parent_thread_key);
+      push(lineage.parentThreadKey);
+      push(lineage.parent_chat_key);
+      push(lineage.parentChatKey);
+      push(lineage.threadId);
+      push(lineage.thread_id);
+      push(lineage.thread_key);
+      push(lineage.threadKey);
+      push(lineage.chat_key);
+      push(lineage.chatKey);
+      push(lineage.thread);
+      push(lineage.thread_link);
+      push(lineage.threadLink);
+      pushArray(lineage.ancestors);
     }
   };
 
@@ -598,6 +641,13 @@ export function extractQuestionThreadCandidates(question) {
 
   const ctx = question.host_context;
   if (ctx && typeof ctx === "object" && !Array.isArray(ctx)) {
+    push(ctx.chat_key);
+    push(ctx.chatKey);
+    push(ctx.thread_key);
+    push(ctx.threadKey);
+    push(ctx.thread_id);
+    push(ctx.threadId);
+    push(ctx.thread);
     push(ctx.parent_thread_id);
     push(ctx.parentThreadId);
     push(ctx.parent_thread_key);
@@ -606,17 +656,11 @@ export function extractQuestionThreadCandidates(question) {
     push(ctx.parentChatKey);
     push(ctx.thread_link);
     push(ctx.threadLink);
-    pushArray(ctx.lineage);
-    if (ctx.lineage && typeof ctx.lineage === "object" && !Array.isArray(ctx.lineage)) {
-      push(ctx.lineage.parentThreadId);
-      push(ctx.lineage.parent_thread_id);
-      push(ctx.lineage.threadId);
-      push(ctx.lineage.thread_id);
-    }
+    pushLineage(ctx.lineage);
   }
 
-  const subject = question.approval?.subject;
-  if (subject && typeof subject === "object" && !Array.isArray(subject)) {
+  const pushSubject = (subject) => {
+    if (!subject || typeof subject !== "object" || Array.isArray(subject)) return;
     push(subject.thread);
     push(subject.thread_key);
     push(subject.threadKey);
@@ -626,12 +670,11 @@ export function extractQuestionThreadCandidates(question) {
     push(subject.chatKey);
     push(subject.thread_link);
     push(subject.threadLink);
-    pushArray(subject.lineage);
-    if (subject.lineage && typeof subject.lineage === "object" && !Array.isArray(subject.lineage)) {
-      push(subject.lineage.parentThreadId);
-      push(subject.lineage.parent_thread_id);
-      pushArray(subject.lineage.ancestors);
-    }
+    pushLineage(subject.lineage);
+  };
+  pushSubject(question.approval?.subject);
+  if (question.subject && question.subject !== question.approval?.subject) {
+    pushSubject(question.subject);
   }
 
   return [...candidates];
@@ -784,6 +827,82 @@ export function collectThreadIdentifiers({ threadId = null, chatKey = null, envi
 }
 
 /**
+ * Extract all explicit environment identifiers declared on a question/approval record
+ * and its parsed thread references.
+ */
+export function extractQuestionDeclaredEnvs(q, candRefs = null) {
+  const envs = new Set();
+  const add = (val) => {
+    if (typeof val === "string" && val.trim()) envs.add(val.trim());
+  };
+  const addFromObj = (obj) => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+    add(obj.environment_id);
+    add(obj.environmentId);
+    add(obj.env_id);
+    add(obj.envId);
+  };
+  const addEnvFromThreadValue = (val) => {
+    if (typeof val !== "string" || !val.trim()) return;
+    const parsed = parseScopedThreadId(val);
+    if (parsed?.envId) envs.add(parsed.envId);
+  };
+  const addFromLineageItem = (item) => {
+    if (typeof item === "string") {
+      addEnvFromThreadValue(item);
+      return;
+    }
+    if (!item || typeof item !== "object" || Array.isArray(item)) return;
+    addFromObj(item);
+    addEnvFromThreadValue(item.thread_key);
+    addEnvFromThreadValue(item.threadKey);
+    addEnvFromThreadValue(item.thread_id);
+    addEnvFromThreadValue(item.threadId);
+    addEnvFromThreadValue(item.chat_key);
+    addEnvFromThreadValue(item.chatKey);
+    addEnvFromThreadValue(item.thread);
+    addEnvFromThreadValue(item.thread_link);
+    addEnvFromThreadValue(item.threadLink);
+    addEnvFromThreadValue(item.parent_thread_key);
+    addEnvFromThreadValue(item.parentThreadKey);
+    addEnvFromThreadValue(item.parent_chat_key);
+    addEnvFromThreadValue(item.parentChatKey);
+    addEnvFromThreadValue(item.parent_thread_id);
+    addEnvFromThreadValue(item.parentThreadId);
+  };
+  const addFromLineage = (lineage) => {
+    if (Array.isArray(lineage)) {
+      for (const item of lineage) addFromLineageItem(item);
+    } else if (lineage && typeof lineage === "object") {
+      addFromLineageItem(lineage);
+      if (Array.isArray(lineage.ancestors)) {
+        for (const item of lineage.ancestors) addFromLineageItem(item);
+      }
+    }
+  };
+  addFromObj(q);
+  addFromObj(q?.host_context);
+  addFromLineage(q?.host_context?.lineage);
+  addFromObj(q?.approval);
+  addFromObj(q?.approval?.subject);
+  addFromLineage(q?.approval?.subject?.lineage);
+  addFromObj(q?.subject);
+  addFromLineage(q?.subject?.lineage);
+  const refs = Array.isArray(candRefs)
+    ? candRefs
+    : collectParsedThreadRefs(extractQuestionThreadCandidates(q));
+  for (const ref of refs) {
+    if (ref?.env) envs.add(ref.env);
+  }
+  return envs;
+}
+
+export function hasConflictingQuestionEnvs(q, candRefs = null) {
+  if (!q || typeof q !== "object") return false;
+  return extractQuestionDeclaredEnvs(q, candRefs).size > 1;
+}
+
+/**
  * Fail-closed question scoping matching Momento's `filterQuestionsByScope`.
  * - `inbox` / `all`: returns all questions.
  * - `project`: requires non-empty `projectKey`; returns `[]` if unresolved; strictly matches `q.project`.
@@ -793,6 +912,9 @@ export function collectThreadIdentifiers({ threadId = null, chatKey = null, envi
 export function filterQuestionsByScope(questions, {
   scope = "thread",
   projectKey = null,
+  projectAliases = [],
+  routedProjects = [],
+  routedTargets = [],
   threadId = null,
   chatKey = null,
   environmentId = null,
@@ -802,31 +924,126 @@ export function filterQuestionsByScope(questions, {
   if (!Array.isArray(questions) || questions.length === 0) return [];
   const normScope = typeof scope === "string" ? scope.trim().toLowerCase() : "thread";
   if (normScope === "inbox" || normScope === "all") {
-    return [...questions];
+    return questions.filter((q) => {
+      if (!q || typeof q !== "object") return false;
+      return !hasConflictingQuestionEnvs(q);
+    });
+  }
+  const collectProjectKeys = (values) => {
+    const out = new Set();
+    const iter = Array.isArray(values) || values instanceof Set ? values : [values];
+    for (const val of iter) {
+      if (typeof val !== "string") continue;
+      const clean = val.trim().toLowerCase();
+      if (clean) out.add(clean);
+    }
+    return out;
+  };
+  const extractOrg = (slug) => {
+    const idx = slug.indexOf("/");
+    return idx > 0 ? slug.slice(0, idx) : null;
+  };
+  const extractTail = (slug) => {
+    const idx = slug.lastIndexOf("/");
+    return idx >= 0 ? slug.slice(idx + 1) : slug;
+  };
+  const projectMatchesSet = (qProj, targetSet) => {
+    if (!qProj || targetSet.size === 0) return false;
+    if (targetSet.has(qProj)) return true;
+    const qOrg = extractOrg(qProj);
+    const qTail = extractTail(qProj);
+    const targetOrgs = new Set();
+    for (const target of targetSet) {
+      const tOrg = extractOrg(target);
+      if (tOrg) targetOrgs.add(tOrg);
+    }
+    // When the current project has an explicit org/owner, NEVER match a bare
+    // repo-name alias against a question whose project specifies a different org.
+    if (qOrg && targetOrgs.size > 0 && !targetOrgs.has(qOrg)) {
+      return false;
+    }
+    for (const target of targetSet) {
+      const targetOrg = extractOrg(target);
+      if (qOrg && targetOrg) continue;
+      // Bare aliases may only match when the question has no org prefix OR shares
+      // an explicit org/owner with targetSet (exact owner/repo aliases already matched above).
+      if (qOrg && !targetOrg && targetOrgs.size === 0) continue;
+      const targetTail = extractTail(target);
+      if (qTail && targetTail && qTail === targetTail) return true;
+    }
+    return false;
+  };
+  const routedProjectSet = collectProjectKeys(routedProjects);
+  const normalizedRoutedTargets = [];
+  if (Array.isArray(routedTargets) || routedTargets instanceof Set) {
+    for (const rt of routedTargets) {
+      if (!rt || typeof rt !== "object") continue;
+      const rtProj = typeof rt.project === "string" && rt.project.trim() ? rt.project.trim().toLowerCase() : null;
+      const rtRefs = collectParsedThreadRefs([rt.chatKey, rt.threadId], rt.environmentId ?? null);
+      const rtEnv = (typeof rt.environmentId === "string" && rt.environmentId.trim() ? rt.environmentId.trim() : null)
+        ?? rtRefs.find((r) => r.env)?.env
+        ?? null;
+      if (!rtProj && rtRefs.length === 0) continue;
+      normalizedRoutedTargets.push({
+        projectSet: rtProj ? new Set([rtProj]) : null,
+        refs: rtRefs,
+        env: rtEnv,
+      });
+    }
   }
   if (normScope === "project") {
-    const targetProject = typeof projectKey === "string" ? projectKey.trim().toLowerCase() : "";
+    const targetProjects = collectProjectKeys([projectKey, ...(Array.isArray(projectAliases) || projectAliases instanceof Set ? [...projectAliases] : []), ...routedProjectSet]);
     const directRefs = collectParsedThreadRefs([threadId, chatKey], environmentId);
+    const directEnv = (typeof environmentId === "string" && environmentId.trim() ? environmentId.trim() : null)
+      ?? directRefs.find((r) => r.env)?.env
+      ?? null;
     const descendantRefs = collectParsedThreadRefs(subtaskThreadKeys, environmentId);
-    if (!targetProject && directRefs.length === 0 && descendantRefs.length === 0) return [];
+    if (
+      targetProjects.size === 0
+      && directRefs.length === 0
+      && descendantRefs.length === 0
+      && normalizedRoutedTargets.length === 0
+    ) {
+      return [];
+    }
     const hasThreadContext = directRefs.length > 0 || descendantRefs.length > 0;
     return questions.filter((q) => {
       if (!q || typeof q !== "object") return false;
+      const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(q));
+      const qEnvs = extractQuestionDeclaredEnvs(q, candRefs);
+      if (qEnvs.size > 1) return false;
       const qProj = typeof q.project === "string" ? q.project.trim().toLowerCase() : "";
-      if (targetProject && Boolean(qProj) && qProj === targetProject) {
+      const hasEnvConflict = Boolean(
+        directEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === directEnv),
+      );
+      if (normalizedRoutedTargets.length > 0) {
+        for (const rt of normalizedRoutedTargets) {
+          if (rt.projectSet && !projectMatchesSet(qProj, rt.projectSet)) continue;
+          const rtEnvConflict = Boolean(
+            rt.env && qEnvs.size > 0 && ![...qEnvs].every((e) => e === rt.env),
+          );
+          if (rt.refs.length > 0) {
+            if (!rtEnvConflict && (rt.env || !hasEnvConflict) && anyThreadRefsMatch(rt.refs, candRefs)) return true;
+          } else if (candRefs.length === 0 && !rtEnvConflict && !hasEnvConflict) {
+            return true;
+          }
+        }
+      }
+      if (hasEnvConflict) return false;
+      if (projectMatchesSet(qProj, targetProjects)) {
         return true;
       }
-      if (hasThreadContext) {
-        const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(q));
-        if (anyThreadRefsMatch(directRefs, candRefs) || anyThreadRefsMatch(descendantRefs, candRefs)) {
-          return true;
-        }
+      if (hasThreadContext && (anyThreadRefsMatch(directRefs, candRefs) || anyThreadRefsMatch(descendantRefs, candRefs))) {
+        return true;
       }
       return false;
     });
   }
   // Thread scope (fail closed, environment-isolated)
   const directRefs = collectParsedThreadRefs([threadId, chatKey], environmentId);
+  const directEnv = (typeof environmentId === "string" && environmentId.trim() ? environmentId.trim() : null)
+    ?? directRefs.find((r) => r.env)?.env
+    ?? null;
   const descendantRefs = [];
   if (Array.isArray(subtaskThreadKeys) || subtaskThreadKeys instanceof Set) {
     const rawDescRefs = collectParsedThreadRefs(subtaskThreadKeys, environmentId);
@@ -842,19 +1059,52 @@ export function filterQuestionsByScope(questions, {
       if (typeof id === "string" && id.trim()) allowedIssues.add(id.trim());
     }
   }
-  if (directRefs.length === 0 && descendantRefs.length === 0 && allowedIssues.size === 0) {
+  if (
+    directRefs.length === 0
+    && descendantRefs.length === 0
+    && allowedIssues.size === 0
+    && routedProjectSet.size === 0
+    && normalizedRoutedTargets.length === 0
+  ) {
     return [];
   }
   return questions.filter((q) => {
     if (!q || typeof q !== "object") return false;
     const candRefs = collectParsedThreadRefs(extractQuestionThreadCandidates(q));
-    if (anyThreadRefsMatch(directRefs, candRefs)) return true;
+    const qEnvs = extractQuestionDeclaredEnvs(q, candRefs);
+    if (qEnvs.size > 1) return false;
+    const hasConflictingEnv = Boolean(
+      directEnv && qEnvs.size > 0 && ![...qEnvs].every((e) => e === directEnv),
+    );
+    if (!hasConflictingEnv && anyThreadRefsMatch(directRefs, candRefs)) return true;
     const qIssueId = typeof q.issue_id === "string" ? q.issue_id.trim() : "";
-    if (qIssueId && allowedIssues.has(qIssueId)) {
+    if (!hasConflictingEnv && qIssueId && allowedIssues.has(qIssueId)) {
       return true;
     }
-    if (anyThreadRefsMatch(descendantRefs, candRefs)) {
+    if (!hasConflictingEnv && anyThreadRefsMatch(descendantRefs, candRefs)) {
       return true;
+    }
+    const qProj = typeof q.project === "string" ? q.project.trim().toLowerCase() : "";
+    const isUnattachedToThread = candRefs.length === 0 && !hasConflictingEnv;
+    if (normalizedRoutedTargets.length > 0) {
+      for (const rt of normalizedRoutedTargets) {
+        if (rt.projectSet && !projectMatchesSet(qProj, rt.projectSet)) continue;
+        const rtEnvConflict = Boolean(
+          qEnvs.size > 1 || (rt.env && qEnvs.size > 0 && ![...qEnvs].every((e) => e === rt.env)),
+        );
+        if (rt.refs.length > 0) {
+          if (!rtEnvConflict && (rt.env || !hasConflictingEnv) && anyThreadRefsMatch(rt.refs, candRefs)) return true;
+        } else if (candRefs.length === 0 && !rtEnvConflict && !hasConflictingEnv) {
+          return true;
+        }
+      }
+    }
+    if (routedProjectSet.size > 0 && projectMatchesSet(qProj, routedProjectSet)) {
+      // Only include questions from routedProjects that are project-level / unattached
+      // (no conflicting thread_id / environment_id). Direct & lineage matches were already handled above.
+      if (isUnattachedToThread) {
+        return true;
+      }
     }
     return false;
   });
@@ -1416,18 +1666,86 @@ export function resolveProjectKey(context = {}, knownProjects = null) {
   ].filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim());
 
   if (Array.isArray(knownProjects) && knownProjects.length > 0) {
+    const projectAliasList = (p) => {
+      if (!p || typeof p !== "object") return [];
+      const out = [];
+      for (const field of [p.key, p.slug, p.repo, p.name, p.title, p.repository, p.github_repo]) {
+        if (typeof field === "string" && field.trim()) out.push(field.trim());
+      }
+      if (Array.isArray(p.aliases)) {
+        for (const a of p.aliases) {
+          if (typeof a === "string" && a.trim()) out.push(a.trim());
+        }
+      }
+      if (Array.isArray(p.repos)) {
+        for (const r of p.repos) {
+          if (typeof r === "string" && r.trim()) out.push(r.trim());
+          else if (r && typeof r === "object") {
+            if (typeof r.repo === "string" && r.repo.trim()) out.push(r.repo.trim());
+            if (typeof r.slug === "string" && r.slug.trim()) out.push(r.slug.trim());
+          }
+        }
+      }
+      return out;
+    };
+    const canonicalKey = (p) => (
+      typeof p?.key === "string" && p.key.trim()
+        ? p.key.trim()
+        : (typeof p?.slug === "string" && p.slug.trim() ? p.slug.trim() : null)
+    );
+    const extractOrgLower = (value) => {
+      if (typeof value !== "string") return null;
+      const idx = value.indexOf("/");
+      return idx > 0 ? value.slice(0, idx).toLowerCase() : null;
+    };
+    const explicitOrgs = new Set();
+    for (const c of candidates) {
+      const org = extractOrgLower(c);
+      if (org) explicitOrgs.add(org);
+    }
+    const pickUniqueKey = (matches) => {
+      const keys = new Map();
+      for (const p of matches) {
+        const k = canonicalKey(p);
+        if (k) keys.set(k.toLowerCase(), k);
+      }
+      return keys.size === 1 ? [...keys.values()][0] : null;
+    };
+    const allowsOrgForBare = (p) => {
+      if (explicitOrgs.size === 0) return true;
+      const k = canonicalKey(p);
+      const pOrg = extractOrgLower(k);
+      return !pOrg || explicitOrgs.has(pOrg);
+    };
     for (const candidate of candidates) {
-      const exact = knownProjects.find((p) => p?.key === candidate);
-      if (exact) return exact.key;
+      const exact = knownProjects.find((p) => canonicalKey(p) === candidate);
+      if (exact) return canonicalKey(exact);
 
       const lower = candidate.toLowerCase();
-      const ci = knownProjects.find((p) => typeof p?.key === "string" && p.key.toLowerCase() === lower);
-      if (ci) return ci.key;
+      const ci = knownProjects.find((p) => {
+        const k = canonicalKey(p);
+        return typeof k === "string" && k.toLowerCase() === lower;
+      });
+      if (ci) return canonicalKey(ci);
 
-      if (!candidate.includes("/")) {
+      const isBare = !candidate.includes("/");
+      const aliasMatches = knownProjects.filter((p) =>
+        (!isBare || allowsOrgForBare(p))
+        && projectAliasList(p).some((alias) => alias.toLowerCase() === lower),
+      );
+      const uniqueAliasKey = pickUniqueKey(aliasMatches);
+      if (uniqueAliasKey) return uniqueAliasKey;
+
+      if (isBare) {
         const suffix = `/${lower}`;
-        const byRepo = knownProjects.find((p) => typeof p?.key === "string" && p.key.toLowerCase().endsWith(suffix));
-        if (byRepo) return byRepo.key;
+        const repoMatches = knownProjects.filter((p) => {
+          if (!allowsOrgForBare(p)) return false;
+          const k = canonicalKey(p);
+          return (typeof k === "string" && k.toLowerCase().endsWith(suffix))
+            || projectAliasList(p).some((alias) => alias.toLowerCase().endsWith(suffix));
+        });
+        const uniqueRepoKey = pickUniqueKey(repoMatches);
+        if (uniqueRepoKey) return uniqueRepoKey;
       }
     }
     return null;
@@ -2954,34 +3272,95 @@ export function createMomentoApiClient({
   }
 
   async function listQuestions({ status = "open", project = null, threadKey = null, limit = 100 } = {}, signal) {
-    const params = new URLSearchParams();
-    if (status) params.set("status", status);
-    if (typeof project === "string" && project.trim()) params.set("project", project.trim());
-    if (typeof threadKey === "string" && threadKey.trim()) params.set("thread_key", threadKey.trim());
-    if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) params.set("limit", String(Math.floor(limit)));
-    const qs = params.toString();
-    const path = `/api/v1/questions${qs ? `?${qs}` : ""}`;
+    const effectiveLimit = typeof limit === "number" && Number.isFinite(limit) && limit > 0
+      ? Math.floor(limit)
+      : 100;
+    const baseParams = new URLSearchParams();
+    if (status) baseParams.set("status", status);
+    if (typeof project === "string" && project.trim()) baseParams.set("project", project.trim());
+    if (typeof threadKey === "string" && threadKey.trim()) baseParams.set("thread_key", threadKey.trim());
+    baseParams.set("limit", String(effectiveLimit));
+    const baseQs = baseParams.toString();
+    const path = `/api/v1/questions${baseQs ? `?${baseQs}` : ""}`;
     return sharedRead(path, signal, async (transport) => {
-      const items = [];
-      const seen = new Set();
-      let cursor;
-      do {
+      const seenIds = new Set();
+      const seenCursors = new Set();
+      const collected = [];
+      let cursor = null;
+      let truncated = false;
+
+      for (let page = 0; ; page += 1) {
+        const params = new URLSearchParams(baseParams);
         if (cursor) params.set("cursor", cursor);
-        const page = await authedJson(`/api/v1/questions?${params}`, { method: "GET", signal: transport });
-        if (Array.isArray(page)) return page;
-        if (!Array.isArray(page?.items)) throw new Error("Invalid question list.");
-        items.push(...page.items);
-        cursor = page.next_cursor;
-        if (cursor && seen.has(cursor)) throw new Error("Repeated question list cursor.");
-        seen.add(cursor);
-      } while (cursor);
-      return items;
+        const qs = params.toString();
+        const data = await authedJson(`/api/v1/questions${qs ? `?${qs}` : ""}`, { method: "GET", signal: transport });
+        const pageItems = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+        let addedCount = 0;
+        for (const item of pageItems) {
+          const id = item?.id;
+          if (id && seenIds.has(id)) continue;
+          if (id) seenIds.add(id);
+          collected.push(item);
+          addedCount += 1;
+        }
+        const nextCursor = typeof data?.next_cursor === "string" && data.next_cursor.trim()
+          ? data.next_cursor.trim()
+          : (typeof data?.nextCursor === "string" && data.nextCursor.trim() ? data.nextCursor.trim() : null);
+        const hasExplicitTotal = typeof data?.total === "number" && Number.isFinite(data.total) && data.total >= 0;
+        const serverIndicatesMore = Boolean(
+          data?.has_more === true
+          || data?.hasMore === true
+          || (hasExplicitTotal && collected.length < data.total),
+        );
+        const serverExplicitlyDone = Boolean(
+          !serverIndicatesMore
+          && (
+            data?.has_more === false
+            || data?.hasMore === false
+            || (hasExplicitTotal && collected.length >= data.total)
+          ),
+        );
+        if (pageItems.length === 0) {
+          if (nextCursor || serverIndicatesMore) {
+            truncated = true;
+          }
+          break;
+        }
+        if (nextCursor) {
+          if (nextCursor === cursor || seenCursors.has(nextCursor) || addedCount === 0) {
+            truncated = true;
+            break;
+          }
+          seenCursors.add(nextCursor);
+          cursor = nextCursor;
+          continue;
+        }
+        if (
+          serverIndicatesMore
+          || (!serverExplicitlyDone && page === 0 && !nextCursor && pageItems.length >= effectiveLimit)
+        ) {
+          truncated = true;
+        }
+        break;
+      }
+      Object.defineProperty(collected, "__fetchMeta", {
+        value: Object.freeze({
+          complete: !truncated,
+          truncated,
+          failedCount: 0,
+        }),
+        enumerable: false,
+        configurable: true,
+      });
+      return collected;
     });
   }
 
   async function listQuestionsForThread({
     status = "open",
     project = null,
+    routedProjects = [],
+    routedTargets = [],
     chatKey = null,
     threadId = null,
     environmentId = null,
@@ -2990,8 +3369,9 @@ export function createMomentoApiClient({
   } = {}, signal) {
     // Momento's `thread_key` filter is exact match and stores bare `threadId`
     // as well as `host_context.chat_key` (`<env>:<threadId>`). Match Momento's
-    // `task-feed-embed.tsx` loadQuestions pattern: query each distinct key and
-    // merge an unfiltered open questions fetch, deduplicating by `question.id`.
+    // `task-feed-embed.tsx` loadQuestions pattern: query each distinct key,
+    // explicit routed projects/targets (so >100 global open questions never drop live
+    // routed questions), and an unfiltered open questions fetch, deduplicating by `question.id`.
     const threadKeys = new Set();
     const cleanChatKey = typeof chatKey === "string" ? chatKey.trim() : "";
     const cleanThreadId = typeof threadId === "string" ? threadId.trim() : "";
@@ -2999,11 +3379,47 @@ export function createMomentoApiClient({
     if (cleanChatKey) threadKeys.add(cleanChatKey);
     if (cleanEnvId && cleanThreadId) threadKeys.add(`${cleanEnvId}:${cleanThreadId}`);
     if (cleanThreadId) threadKeys.add(cleanThreadId);
+    if (Array.isArray(routedTargets) || routedTargets instanceof Set) {
+      for (const rt of routedTargets) {
+        if (!rt || typeof rt !== "object") continue;
+        const rtChat = typeof rt.chatKey === "string" ? rt.chatKey.trim() : "";
+        const rtThread = typeof rt.threadId === "string" ? rt.threadId.trim() : "";
+        const rtEnv = typeof rt.environmentId === "string" ? rt.environmentId.trim() : "";
+        if (rtChat) threadKeys.add(rtChat);
+        if (rtEnv && rtThread) threadKeys.add(`${rtEnv}:${rtThread}`);
+        if (rtThread) threadKeys.add(rtThread);
+      }
+    }
 
-    const queryTargets = [...threadKeys, null];
+    const projectQueries = [];
+    const seenProjects = new Set();
+    const addProjectQuery = (raw) => {
+      if (typeof raw !== "string") return;
+      const clean = raw.trim();
+      if (!clean) return;
+      const lower = clean.toLowerCase();
+      if (seenProjects.has(lower)) return;
+      seenProjects.add(lower);
+      projectQueries.push(clean);
+    };
+    addProjectQuery(project);
+    if (Array.isArray(routedProjects) || routedProjects instanceof Set) {
+      for (const p of routedProjects) addProjectQuery(p);
+    }
+
+    const descriptors = [
+      ...[...threadKeys].map((key) => ({ kind: "direct", project: null, threadKey: key })),
+      ...projectQueries.map((proj) => ({ kind: "project", project: proj, threadKey: null })),
+      { kind: "global", project: null, threadKey: null },
+    ];
     const results = await Promise.allSettled(
-      queryTargets.map((key) => {
-        const p = listQuestions({ status, project, threadKey: key, limit }, signal);
+      descriptors.map((desc) => {
+        const p = listQuestions({
+          status,
+          project: desc.project,
+          threadKey: desc.threadKey,
+          limit,
+        }, signal);
         if (typeof onEarlyError === "function") {
           p.then(undefined, (err) => {
             if (err && err?.name !== "AbortError") onEarlyError(err);
@@ -3016,26 +3432,66 @@ export function createMomentoApiClient({
     const merged = [];
     const errors = [];
     let succeeded = 0;
-    for (const res of results) {
+    let failedCount = 0;
+    let globalComplete = false;
+    let directComplete = true;
+    let anyTruncated = false;
+    const completedProjects = new Set();
+    const completedThreadKeys = new Set();
+
+    for (let i = 0; i < results.length; i += 1) {
+      const res = results[i];
+      const desc = descriptors[i];
       if (res.status === "fulfilled" && Array.isArray(res.value)) {
         succeeded += 1;
+        const meta = res.value.__fetchMeta;
+        const isTruncated = Boolean(meta ? meta.truncated : res.value.length >= limit);
+        if (isTruncated) anyTruncated = true;
+        if (desc.kind === "global") {
+          globalComplete = !isTruncated;
+        } else if (desc.kind === "direct") {
+          if (isTruncated) {
+            directComplete = false;
+          } else if (desc.threadKey) {
+            completedThreadKeys.add(desc.threadKey);
+          }
+        } else if (desc.kind === "project" && !isTruncated && desc.project) {
+          completedProjects.add(desc.project.toLowerCase());
+        }
         for (const item of res.value) {
           const id = item?.id;
           if (id && seen.has(id)) continue;
           if (id) seen.add(id);
           merged.push(item);
         }
-      } else if (res.status === "rejected") {
-        errors.push(res.reason);
+      } else {
+        failedCount += 1;
+        if (desc.kind === "direct") directComplete = false;
+        if (res.status === "rejected") {
+          errors.push(res.reason);
+        }
       }
     }
-    const authErr = errors.find((err) => isMomentoAuthError(err)) ?? null;
-    if (authErr) {
-      throw authErr;
+    const authErrors = errors.filter((err) => isMomentoAuthError(err));
+    if (authErrors.length > 0) {
+      throw pickHighestSeverityMomentoError(authErrors);
     }
     if (succeeded === 0 && errors.length > 0) {
       throw pickHighestSeverityMomentoError(errors);
     }
+    Object.defineProperty(merged, "__fetchMeta", {
+      value: Object.freeze({
+        complete: failedCount === 0 && !anyTruncated,
+        globalComplete: failedCount === 0 && globalComplete,
+        directComplete: failedCount === 0 && directComplete,
+        truncated: anyTruncated,
+        completedProjects,
+        completedThreadKeys,
+        failedCount,
+      }),
+      enumerable: false,
+      configurable: true,
+    });
     return merged;
   }
 
@@ -3505,13 +3961,20 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     // Project or Thread scope
     const ctxObj = { projectKey, projectName, workspacePath };
     let resolvedProject = resolveProjectKey(ctxObj);
-    if (!resolvedProject && (projectName || projectKey)) {
-      const projects = await listProjects(signal);
-      for (const proj of projects) {
+    let knownProjects = null;
+    const ensureKnownProjects = async () => {
+      if (knownProjects !== null) return knownProjects;
+      const list = await listProjects(signal);
+      knownProjects = Array.isArray(list) ? list : [];
+      for (const proj of knownProjects) {
         if (proj?.key && proj?.icon_url) {
           discoveredIcons[proj.key] = proj.icon_url;
         }
       }
+      return knownProjects;
+    };
+    if (!resolvedProject && (projectName || projectKey || workspacePath)) {
+      const projects = await ensureKnownProjects();
       resolvedProject = resolveProjectKey(ctxObj, projects);
     }
 
@@ -3532,7 +3995,32 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       };
     }
 
-    const status = await getOrchestratorStatus(resolvedProject, undefined, signal);
+    let status;
+    try {
+      status = await getOrchestratorStatus(resolvedProject, undefined, signal);
+    } catch (err) {
+      if (err?.status === 401) throw err;
+      // If the worktree/repo key (e.g. ThomasMcFarlane/t3-infinity) is not a direct
+      // Momento project key (404), consult listProjects() to map aliases/repos/names
+      // to the canonical Momento project key (e.g. ThomasMcFarlane/t3-custom-frontend).
+      if (err?.status === 404) {
+        let projects = [];
+        try {
+          projects = await ensureKnownProjects();
+        } catch (lookupErr) {
+          if (lookupErr?.status === 401) throw lookupErr;
+        }
+        const remapped = resolveProjectKey(ctxObj, projects);
+        if (remapped && remapped.toLowerCase() !== resolvedProject.toLowerCase()) {
+          resolvedProject = remapped;
+          status = await getOrchestratorStatus(resolvedProject, undefined, signal);
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
     const canonicalProject = status?.project ?? resolvedProject;
     if (status?.icon_url) {
       discoveredIcons[canonicalProject] = status.icon_url;

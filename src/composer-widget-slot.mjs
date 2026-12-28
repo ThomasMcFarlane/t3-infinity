@@ -3478,8 +3478,12 @@ function WarmEmbedOverlayItem({
 
     let rafId = null;
     const win = globalThis.window;
-    const raf = win?.requestAnimationFrame ?? globalThis.requestAnimationFrame;
-    const caf = win?.cancelAnimationFrame ?? globalThis.cancelAnimationFrame;
+    const raf = typeof win?.requestAnimationFrame === "function"
+      ? (cb) => win.requestAnimationFrame(cb)
+      : (typeof globalThis.requestAnimationFrame === "function" ? (cb) => globalThis.requestAnimationFrame(cb) : null);
+    const caf = typeof win?.cancelAnimationFrame === "function"
+      ? (id) => win.cancelAnimationFrame(id)
+      : (typeof globalThis.cancelAnimationFrame === "function" ? (id) => globalThis.cancelAnimationFrame(id) : null);
     const scheduleMeasure = () => {
       if (typeof raf !== "function") {
         measureRect();
@@ -4228,8 +4232,12 @@ export function VoiceTranscriptPopover({
 
     let rafId = null;
     const win = globalThis.window;
-    const raf = win?.requestAnimationFrame ?? globalThis.requestAnimationFrame;
-    const caf = win?.cancelAnimationFrame ?? globalThis.cancelAnimationFrame;
+    const raf = typeof win?.requestAnimationFrame === "function"
+      ? (cb) => win.requestAnimationFrame(cb)
+      : (typeof globalThis.requestAnimationFrame === "function" ? (cb) => globalThis.requestAnimationFrame(cb) : null);
+    const caf = typeof win?.cancelAnimationFrame === "function"
+      ? (id) => win.cancelAnimationFrame(id)
+      : (typeof globalThis.cancelAnimationFrame === "function" ? (id) => globalThis.cancelAnimationFrame(id) : null);
     const scheduleMeasure = () => {
       if (typeof raf !== "function") {
         measure();
@@ -4590,8 +4598,12 @@ function HostedInsetVoiceDock({
 
     let rafId = null;
     const win = globalThis.window;
-    const raf = win?.requestAnimationFrame ?? globalThis.requestAnimationFrame;
-    const caf = win?.cancelAnimationFrame ?? globalThis.cancelAnimationFrame;
+    const raf = typeof win?.requestAnimationFrame === "function"
+      ? (cb) => win.requestAnimationFrame(cb)
+      : (typeof globalThis.requestAnimationFrame === "function" ? (cb) => globalThis.requestAnimationFrame(cb) : null);
+    const caf = typeof win?.cancelAnimationFrame === "function"
+      ? (id) => win.cancelAnimationFrame(id)
+      : (typeof globalThis.cancelAnimationFrame === "function" ? (id) => globalThis.cancelAnimationFrame(id) : null);
     const scheduleMeasure = () => {
       if (typeof raf !== "function") {
         measure();
@@ -4922,14 +4934,35 @@ export function ComposerWidgetSlot({
         handleVoiceDockWidthMeasure(natural);
       }
     };
+    const win = globalThis.window;
+    const raf = typeof win?.requestAnimationFrame === "function"
+      ? (cb) => win.requestAnimationFrame(cb)
+      : (typeof globalThis.requestAnimationFrame === "function" ? (cb) => globalThis.requestAnimationFrame(cb) : null);
+    const caf = typeof win?.cancelAnimationFrame === "function"
+      ? (id) => win.cancelAnimationFrame(id)
+      : (typeof globalThis.cancelAnimationFrame === "function" ? (id) => globalThis.cancelAnimationFrame(id) : null);
+    let rafId = null;
+    const scheduleReadWidth = () => {
+      if (!raf) {
+        readWidth();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = raf(() => {
+        rafId = null;
+        readWidth();
+      });
+    };
     readWidth();
     const RO = globalThis.window?.ResizeObserver ?? globalThis.ResizeObserver;
-    const ro = typeof RO === "function" ? new RO(readWidth) : null;
+    const ro = typeof RO === "function" ? new RO(scheduleReadWidth) : null;
     if (ro) ro.observe(voiceDockEl);
     const MO = globalThis.window?.MutationObserver ?? globalThis.MutationObserver;
-    const mo = typeof MO === "function" ? new MO(readWidth) : null;
+    const mo = typeof MO === "function" ? new MO(scheduleReadWidth) : null;
     if (mo) mo.observe(voiceDockEl, { childList: true, subtree: true, characterData: true });
     return () => {
+      if (rafId !== null && caf) caf(rafId);
+      rafId = null;
       ro?.disconnect();
       mo?.disconnect();
     };
@@ -5100,12 +5133,38 @@ export function ComposerWidgetSlot({
     [threadShells, chatKey, threadId, environmentId],
   );
 
+  const projectAliases = useMemoHook(() => {
+    const out = [];
+    const seen = new Set();
+    const add = (val) => {
+      if (typeof val !== "string") return;
+      const trimmed = val.trim();
+      if (!trimmed) return;
+      const lower = trimmed.toLowerCase();
+      if (seen.has(lower)) return;
+      seen.add(lower);
+      out.push(trimmed);
+    };
+    if (activeProject && typeof activeProject === "object") {
+      for (const slug of repoSlugsForProjectEntry(activeProject)) add(slug);
+      add(activeProject.slug);
+      add(activeProject.repo);
+      add(activeProject.name);
+      add(activeProject.title);
+    }
+    add(resolvedProjectKey);
+    add(deriveProjectKey(null, workspacePath));
+    if (typeof projectName === "string" && projectName.includes("/")) add(projectName);
+    return out;
+  }, [activeProject, resolvedProjectKey, workspacePath, projectName]);
+
   const baseContext = {
     chatKey,
     threadId,
     environmentId,
     workspacePath,
     projectKey: resolvedProjectKey,
+    projectAliases,
     projectName,
     projectIconUrl,
     threadTitle,
