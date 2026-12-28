@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { maxAssetBytes } from "../src/protocol.mjs";
 import {
   maxBundleAssets, maxBundleBytes, releasePointer, validateManifest, validateName,
@@ -53,4 +55,20 @@ test("publisher creates immutable releases and guards the last PUT against compe
   await assert.rejects(store.publish(dir, "v2"), /HTTP 412/);
   assert.ok(store.requests.at(-1).headers["if-match"]);
   assert.deepEqual(store.objects.get("current.json"), pointer);
+});
+
+test("publisher rejects a build directory without assets.json", async (t) => {
+  const store = await objectStore(t);
+  const dir = mkdtempSync(join(tmpdir(), "publish-missing-manifest-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "client", "assets"), { recursive: true });
+  writeFileSync(join(dir, "client", "index.html"), "<script src=\"/assets/app.js\"></script>");
+  writeFileSync(join(dir, "client", "assets", "app.js"), "app");
+  await assert.rejects(
+    promisify(execFile)(process.execPath, [join(import.meta.dirname, "../src/publish-bundle.mjs")], {
+      env: { ...store.env(dir), ASSET_DIR: dir, BUNDLE_VERSION: "release-missing-manifest" },
+    }),
+    /Command failed|exit code 1/,
+  );
+  assert.equal(store.objects.has("current.json"), false);
 });

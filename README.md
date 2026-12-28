@@ -276,8 +276,9 @@ Set the same `BUNDLE_STORE_URL` on the relay and optionally specify
 Redirects are disabled.
 
 The relay checks the exact manifest bytes against `manifestSha256`, checks
-`assetCount` and requires `index.html` and its local asset references. It
-streams each file through SHA-256 verification before it switches releases.
+`assetCount` and requires `index.html`, its local asset references, and every
+reachable relative JavaScript, module, and stylesheet import. It streams each
+file through SHA-256 verification before it switches releases.
 The relay retains the manifest and discards the old release's cached files.
 It fetches each uncached file again and verifies its size and digest before
 signing the response. Keep active release objects available. If a read fails

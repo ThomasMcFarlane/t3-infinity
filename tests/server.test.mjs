@@ -338,6 +338,57 @@ test("incomplete manifest is rejected and the healthy snapshot remains active", 
   });
 });
 
+test("transitive module imports reject incomplete releases without dropping the watch", async (t) => {
+  const store = await objectStore(t);
+  await withServer((dir) => store.env(dir), async ({ baseUrl, metricsUrl, workDir }) => {
+    const directory = join(workDir, "publish");
+    const modulePath = join(directory, "client", "assets", "structured-envelopes.mjs");
+    mkdirSync(join(directory, "client", "assets"), { recursive: true });
+    writeFileSync(modulePath, "export const structured = true;\n");
+    await store.publish(directory, "v1", true, 'import "./structured-envelopes.mjs";\napp-v1');
+    const first = await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 1\n/);
+    let errors = Number(first.match(/result="error"\} (\d+)/)?.[1] ?? 0);
+
+    const watch = await fetch(baseUrl + watchPath, {
+      headers: { [challengeHeader]: randomBytes(16).toString("hex") },
+    });
+    const reader = watch.body.getReader();
+    await reader.read();
+    let disconnects = 0;
+    reader.closed.then(() => disconnects++, () => disconnects++);
+
+    await store.publish(directory, "v2", true, 'import "./structured-envelopes.mjs";\napp-v2');
+    const pointerBytes = store.objects.get("current.json");
+    const pointer = JSON.parse(pointerBytes);
+    const originalManifest = store.objects.get(pointer.manifest);
+    const incomplete = JSON.parse(originalManifest);
+    incomplete.assets = incomplete.assets.filter(({ name }) => name !== "assets/structured-envelopes.mjs");
+    const incompleteBytes = Buffer.from(JSON.stringify(incomplete));
+    store.objects.set(pointer.manifest, incompleteBytes);
+    store.objects.set("current.json", Buffer.from(JSON.stringify({
+      ...pointer,
+      manifestSha256: hash("sha256", incompleteBytes),
+      assetCount: incomplete.assets.length,
+    })));
+
+    await waitForMetric(metricsUrl, new RegExp(`result="error"\\} ${++errors}\\n`));
+    const version = await (await fetch(baseUrl + "/t3-infinity-version.json", {
+      headers: { [challengeHeader]: randomBytes(16).toString("hex") },
+    })).json();
+    assert.equal(version.version, "v1");
+    assert.equal(await (await fetch(baseUrl + "/assets/app.js", {
+      headers: { [challengeHeader]: randomBytes(16).toString("hex") },
+    })).text(), 'import "./structured-envelopes.mjs";\napp-v1');
+    assert.equal(disconnects, 0);
+
+    store.objects.set(pointer.manifest, originalManifest);
+    store.objects.set("current.json", pointerBytes);
+    await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 2\n/);
+    assert.equal(disconnects, 0);
+    await reader.cancel();
+  });
+});
+
 test("cache misses reject changed bytes and redirects, and verified entries obey the byte budget", async (t) => {
   const store = await objectStore(t);
   await withServer((dir) => ({ ...store.env(dir), BUNDLE_CACHE_MAX_BYTES: "6" }),

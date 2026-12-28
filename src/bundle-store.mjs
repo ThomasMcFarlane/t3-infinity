@@ -13,6 +13,7 @@ export const maxBundleAssets = 4096;
 export const maxManifestBytes = 2 * 1024 * 1024;
 export const maxPointerBytes = 8192;
 const defaultCacheMaxBytes = 48 * 1024 * 1024;
+const importScanCarryBytes = 64 * 1024;
 const cacheMaxBytes = (() => {
   const configured = Number(process.env.BUNDLE_CACHE_MAX_BYTES);
   return Number.isSafeInteger(configured) && configured >= 0 ? configured : defaultCacheMaxBytes;
@@ -146,7 +147,7 @@ const storeAgent = new StoreAgent({ keepAlive: true });
 
 // Native GET streams each asset without following redirects. Keep the timeout
 // in force until the response has been consumed, including stalled bodies.
-async function readObject(path, { token, signal, etag, limit, asset, retain }) {
+async function readObject(path, { token, signal, etag, limit, asset, retain, inspect }) {
   const { base, headers, timeoutMs } = storeOptions(path, token, etag ? { "If-None-Match": etag } : {});
   const get = base.protocol === "https:" ? httpsGet : httpGet;
   let timer;
@@ -166,7 +167,7 @@ async function readObject(path, { token, signal, etag, limit, asset, retain }) {
       response.destroy();
       throw new Error("Unexpected store response");
     }
-    if (asset) return await verifyAsset(response, asset, retain);
+    if (asset) return await verifyAsset(response, asset, retain, inspect);
     const chunks = [];
     let total = 0;
     for await (const chunk of response) {
@@ -180,14 +181,17 @@ async function readObject(path, { token, signal, etag, limit, asset, retain }) {
   }
 }
 
-function readAsset(version, asset, token, signal, retain = false) {
-  return readObject(`releases/${version}/client/${asset.name}`, { token, signal, limit: asset.size, asset, retain });
+function readAsset(version, asset, token, signal, retain = false, inspect) {
+  return readObject(`releases/${version}/client/${asset.name}`, {
+    token, signal, limit: asset.size, asset, retain, inspect,
+  });
 }
 
-async function verifyAsset(stream, asset, retain) {
+async function verifyAsset(stream, asset, retain, inspect) {
   const digest = createHash("sha256");
   const bytes = retain ? Buffer.allocUnsafeSlow(asset.size) : undefined;
   let total = 0;
+  let inspectError;
   stream.on("data", (chunk) => {
     if (total + chunk.length > asset.size) {
       stream.destroy(new Error("Asset too large"));
@@ -195,6 +199,13 @@ async function verifyAsset(stream, asset, retain) {
     }
     digest.update(chunk);
     bytes?.set(chunk, total);
+    try {
+      inspect?.chunk?.(chunk);
+    } catch (error) {
+      inspectError = error;
+      stream.destroy(error);
+      return;
+    }
     total += chunk.length;
     // A verification pass can read hundreds of MiB between GC cycles. Release
     // only dedicated, fully consumed buffers, never slices or pooled memory.
@@ -203,8 +214,58 @@ async function verifyAsset(stream, asset, retain) {
     }
   });
   await finished(stream, { cleanup: true });
+  inspect?.finish();
+  if (inspectError) throw inspectError;
   if (total !== asset.size || digest.digest("hex") !== asset.digest) throw new Error("Asset verification failed");
   return bytes;
+}
+
+function importScanner(name, add) {
+  const lower = name.toLowerCase();
+  if (!lower.endsWith(".js") && !lower.endsWith(".mjs") && !lower.endsWith(".css")) return undefined;
+  const decoder = new TextDecoder();
+  let carry = "";
+  const scan = (text) => {
+    const references = [];
+    const patterns = lower.endsWith(".css")
+      ? [/\burl\(\s*(["']?)([^"'\s)]+)\1\s*\)/gi]
+      : [
+          /\b(?:import|export)\s+(?:[^"'()]*?\sfrom\s*)?["']([^"']+)["']/g,
+          /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g,
+        ];
+    for (const pattern of patterns) {
+      for (const match of text.matchAll(pattern)) references.push(lower.endsWith(".css") ? match[2] : match[1]);
+    }
+    for (const value of references) {
+      if (!value.startsWith(".")) continue;
+      let url;
+      try {
+        url = new URL(value, `https://bundle.invalid/${name}`);
+      } catch {
+        throw new Error("Invalid imported asset");
+      }
+      if (url.origin !== "https://bundle.invalid") throw new Error("Invalid imported asset");
+      let imported;
+      try {
+        imported = decodeURIComponent(url.pathname).replace(/^\//, "");
+      } catch {
+        throw new Error("Invalid imported asset");
+      }
+      validateName(imported);
+      add(imported);
+    }
+  };
+  return {
+    chunk(bytes) {
+      carry += decoder.decode(bytes, { stream: true });
+      scan(carry);
+      if (carry.length > importScanCarryBytes) carry = carry.slice(-importScanCarryBytes);
+    },
+    finish() {
+      carry += decoder.decode();
+      scan(carry);
+    },
+  };
 }
 
 async function downloadRelease(pointer, token, signal) {
@@ -222,11 +283,26 @@ async function downloadRelease(pointer, token, signal) {
   const indexBytes = await readAsset(pointer.version, index, token, signal, true);
   const embedded = embeddedVersion(indexBytes.toString());
   if (embedded && embedded !== manifest.buildVersion) throw new Error("Inconsistent build version");
-  for (const name of referencedAssets(indexBytes)) {
+  const reachable = new Set();
+  const queue = [];
+  const addReachable = (name) => {
     if (!assets.has("/" + name)) throw new Error("Missing referenced asset");
+    if (!reachable.has(name)) {
+      reachable.add(name);
+      queue.push(name);
+    }
+  };
+  for (const name of referencedAssets(indexBytes)) addReachable(name);
+  const verified = new Set(["index.html"]);
+  while (queue.length) {
+    const name = queue.shift();
+    const asset = assets.get("/" + name);
+    const scanner = importScanner(name, addReachable);
+    await readAsset(pointer.version, asset, token, signal, false, scanner);
+    verified.add(name);
   }
   for (const asset of assets.values()) {
-    if (asset === index) continue;
+    if (verified.has(asset.name)) continue;
     await readAsset(pointer.version, asset, token, signal);
   }
   return { version: pointer.version, assets, buildVersion: manifest.buildVersion, remote: true };

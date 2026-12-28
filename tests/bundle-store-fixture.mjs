@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -57,11 +57,25 @@ export async function objectStore(t) {
       BUNDLE_POLL_INTERVAL_MS: "1000", BUNDLE_REQUEST_TIMEOUT_MS: "1500",
     };
   };
-  store.publish = async (dir, version, useFile = false) => {
+  store.publish = async (dir, version, useFile = false, appSource = "app-" + version) => {
     const client = join(dir, "client");
     mkdirSync(join(client, "assets"), { recursive: true });
     writeFileSync(join(client, "index.html"), `<meta name="t3-infinity-build-version" content="${version}"><script src="/assets/app.js"></script>`);
-    writeFileSync(join(client, "assets", "app.js"), `app-${version}`);
+    writeFileSync(join(client, "assets", "app.js"), appSource);
+    const entries = [];
+    const walk = (directory, prefix = "") => {
+      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        const name = prefix + entry.name;
+        const path = join(directory, entry.name);
+        if (entry.isDirectory()) walk(path, name + "/");
+        else if (entry.isFile()) {
+          const bytes = readFileSync(path);
+          entries.push([name, bytes.length, hash("sha256", bytes)]);
+        }
+      }
+    };
+    walk(client);
+    writeFileSync(join(dir, "assets.json"), JSON.stringify(entries));
     const auth = useFile ? store.env(dir) : { BUNDLE_STORE_URL: url, BUNDLE_AUTH_TOKEN: token };
     return promisify(execFile)(process.execPath, [join(import.meta.dirname, "../src/publish-bundle.mjs")], {
       env: { ...auth, ASSET_DIR: dir, BUNDLE_VERSION: "release-" + version },

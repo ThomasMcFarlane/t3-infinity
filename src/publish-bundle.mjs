@@ -25,16 +25,11 @@ async function publish() {
   const root = join(ASSET_DIR, "client");
   if (!(await lstat(root)).isDirectory()) throw new Error("Expected a client directory");
   // A partial copy of a build must not produce a valid but incomplete release.
-  let expected;
-  try {
-    const entries = JSON.parse(await readFile(join(ASSET_DIR, "assets.json"), "utf8"));
-    expected = validateManifest({
-      buildVersion: pointer.version,
-      assets: entries.map(([name, size, digest]) => ({ name, size, digest })),
-    });
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
+  const entries = JSON.parse(await readFile(join(ASSET_DIR, "assets.json"), "utf8"));
+  const expected = validateManifest({
+    buildVersion: pointer.version,
+    assets: entries.map(([name, size, digest]) => ({ name, size, digest })),
+  });
 
   // Capture the precondition before uploading so concurrent publishers cannot
   // replace a newer pointer that appeared while this release was in flight.
@@ -72,12 +67,15 @@ async function publish() {
     if (size !== bytes.length) throw new Error("Asset changed during publication");
     if (name === "index.html") buildVersion = embeddedVersion(bytes.toString());
     const digest = hash("sha256", bytes);
-    if (expected && expected.get("/" + name)?.digest !== digest) throw new Error("Unexpected asset");
-    expected?.delete("/" + name);
+    const advertised = expected.get("/" + name);
+    if (!advertised || advertised.size !== size || advertised.digest !== digest) {
+      throw new Error("Unexpected asset");
+    }
+    expected.delete("/" + name);
     assets.push({ name, size, digest });
     await put(`releases/${pointer.version}/client/${name}`, bytes);
   }
-  if (expected?.size) throw new Error("Missing assets");
+  if (expected.size) throw new Error("Missing assets");
   const manifest = { buildVersion: buildVersion ?? pointer.version, assets };
   validateManifest(manifest);
   const encoded = JSON.stringify(manifest);
