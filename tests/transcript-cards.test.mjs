@@ -3415,3 +3415,113 @@ test("R12 regression: equivalent live JS objects and JSON.stringify forms extrac
     assert.equal(cStr.getAttribute("data-t3-card-status"), shape.expectedStatus, `string status for ${shape.name}`);
   }
 });
+
+test("R13 regression: deep live JS MCP result object keeps verified ID while input prose IDs never override", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("div");
+
+  // 1. Live JS MCP result nested at Fiber depth 3+ alongside input containing earlier prose ID
+  const row1 = doc.createElement("div");
+  row1.setAttribute("data-timeline-row-id", "row-r13-live-mcp");
+  const btn1 = doc.createElement("button");
+  btn1.setAttribute("aria-expanded", "false");
+  btn1.textContent = "momento__ask_user_question · Choose deployment plan";
+  btn1.__reactFiber$test = {
+    memoizedProps: {
+      entry: {
+        workEntry: {
+          toolCall: {
+            name: "momento__ask_user_question",
+            input: {
+              title: "Follow-up on previous plan",
+              notes: "question_id: moq-plans01",
+              question: { text: "question_id: moq-plans01" },
+            },
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({ question_id: "moq-plans02", status: "open" }),
+                },
+              ],
+            },
+          },
+        },
+      },
+    },
+    return: null,
+  };
+  row1.appendChild(btn1);
+  root.appendChild(row1);
+
+  // 2. Question object containing prose `question_id: moq-plans01` alongside real outer `question_id: moq-plans02`
+  const row2 = doc.createElement("div");
+  row2.setAttribute("data-timeline-row-id", "row-r13-question-obj");
+  const btn2 = doc.createElement("button");
+  btn2.setAttribute("aria-expanded", "false");
+  btn2.textContent = "momento__ask_user_question · Confirm rollout";
+  btn2.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      question: {
+        text: "question_id: moq-plans01",
+        body: "Earlier question_id: moq-plans01",
+      },
+      question_id: "moq-plans02",
+      status: "open",
+    },
+  };
+  row2.appendChild(btn2);
+  root.appendChild(row2);
+
+  // 3. Question object inside input with no outer ID must NOT extract moq-plans01 from prose
+  const row3 = doc.createElement("div");
+  row3.setAttribute("data-timeline-row-id", "row-r13-input-only-prose");
+  const btn3 = doc.createElement("button");
+  btn3.setAttribute("aria-expanded", "false");
+  btn3.textContent = "momento__ask_user_question · Pending call";
+  btn3.__reactProps$test = {
+    toolCall: {
+      name: "momento__ask_user_question",
+      input: {
+        question_id: "moq-plans01",
+        text: "question_id: moq-plans01",
+      },
+    },
+  };
+  row3.appendChild(btn3);
+  root.appendChild(row3);
+
+  const opened = [];
+  enhanceTranscriptContainer(root, {
+    doc,
+    chatKey: "hq0:thr-r13",
+    onOpenItem: (p) => opened.push(p),
+    liveState: {
+      regularQuestions: [
+        { id: "moq-plans01", title: "Old plan", status: "open" },
+        { id: "moq-plans02", title: "Choose deployment plan", status: "open" },
+      ],
+      momentoApprovals: [],
+      hostApprovals: [],
+      questionsLoaded: true,
+      hasLoadError: false,
+    },
+  });
+
+  const c1 = row1.querySelector("[data-t3-transcript-card]");
+  assert.ok(c1);
+  assert.equal(c1.getAttribute("data-t3-card-id"), "moq-plans02", "live JS MCP result preserves moq-plans02");
+  c1.dispatch("click");
+
+  const c2 = row2.querySelector("[data-t3-transcript-card]");
+  assert.ok(c2);
+  assert.equal(c2.getAttribute("data-t3-card-id"), "moq-plans02", "question object prose never overrides outer moq-plans02");
+  c2.dispatch("click");
+
+  const c3 = row3.querySelector("[data-t3-transcript-card]");
+  assert.ok(c3);
+  assert.equal(c3.getAttribute("data-t3-card-id"), null, "input-only ID/prose never binds earlier question");
+
+  assert.deepEqual(opened.map((o) => o.id), ["moq-plans02", "moq-plans02"]);
+});

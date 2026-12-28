@@ -237,7 +237,7 @@ function mergeStructuredMeta(target, source, statusHolder) {
 }
 
 function extractStructuredObjectMeta(val, depth = 0, seen = new WeakSet()) {
-  if (val == null || depth > 5) return null;
+  if (val == null || depth > 8) return null;
   if (typeof val === "string") {
     const parsed = parseStrictJsonValue(val);
     if (!parsed) return null;
@@ -1621,6 +1621,7 @@ const FIBER_PROSE_SKIP_KEYS = new Set([
   "placeholder",
   "ariaLabel",
   "aria-label",
+  "text",
 ]);
 
 const FIBER_PAYLOAD_SKIP_KEYS = new Set([
@@ -1663,16 +1664,18 @@ const FIBER_RESULT_KEYS = [
   "content",
 ];
 
-const FIBER_INPUT_KEYS = [
-  "input",
-  "args",
-  "arguments",
+const FIBER_WRAPPER_KEYS = [
   "payload",
   "detail",
   "metadata",
   "meta",
   "raw",
-  "text",
+];
+
+const FIBER_CALL_INPUT_KEYS = [
+  "input",
+  "args",
+  "arguments",
 ];
 
 function mergeFiberStatus(out, rawStatus) {
@@ -1727,7 +1730,7 @@ function inspectFiberStringForIdAndStatus(str, out) {
 }
 
 function inspectEligibleToolResult(val, depth, seen, out) {
-  if (val == null || depth > 5 || out.isToolDiscovery) return;
+  if (val == null || depth > 8 || out.isToolDiscovery) return;
   if (typeof val === "string") {
     inspectFiberStringForIdAndStatus(val, out);
     return;
@@ -1738,9 +1741,10 @@ function inspectEligibleToolResult(val, depth, seen, out) {
     return;
   }
 
-  // Run the canonical structured extractor first so live JS objects and their
-  // JSON-stringified equivalents take the exact same unwrapping path.
-  const meta = extractStructuredObjectMeta(val, depth, seen);
+  // Run the canonical structured extractor with its own fresh depth budget and cycle set
+  // so live JS objects at any Fiber nesting depth take the exact same unwrapping path as
+  // their JSON-stringified equivalents.
+  const meta = extractStructuredObjectMeta(val, 0, new WeakSet());
   if (meta) {
     if (meta.isToolDiscovery) {
       out.isToolDiscovery = true;
@@ -1766,13 +1770,16 @@ function inspectEligibleToolResult(val, depth, seen, out) {
   }
 }
 
-function inspectFiberValue(val, depth, seen, out) {
+function inspectFiberValue(val, depth, seen, out, opts = null) {
   if (val == null || depth > 5 || out.isToolDiscovery) return;
+  const allowIdAndStatus = opts?.allowIdAndStatus !== false;
   if (typeof val === "string") {
     if (val.length === 0 || val.length > 20_000) return;
     const jsonMeta = tryExtractTitleFromJson(val);
     if (jsonMeta) {
-      if (!out.id && jsonMeta.id && isVerifiedMomentoOrApprovalId(jsonMeta.id)) out.id = jsonMeta.id;
+      if (allowIdAndStatus && !out.id && jsonMeta.id && isVerifiedMomentoOrApprovalId(jsonMeta.id)) {
+        out.id = jsonMeta.id;
+      }
       if (jsonMeta.isApproval) out.isApproval = true;
       if (jsonMeta.toolName) {
         if (APPROVAL_TOOL_RE.test(jsonMeta.toolName)) {
@@ -1782,17 +1789,7 @@ function inspectFiberValue(val, depth, seen, out) {
           out.toolName = jsonMeta.toolName;
         }
       }
-      if (jsonMeta.status) mergeFiberStatus(out, jsonMeta.status);
-      return;
-    }
-    for (const m of val.matchAll(new RegExp(DECISION_FIELD_RE.source, "gim"))) {
-      if (m[1]) mergeFiberStatus(out, m[1]);
-    }
-    for (const m of val.matchAll(new RegExp(STATUS_FIELD_RE.source, "gim"))) {
-      if (m[1]) mergeFiberStatus(out, m[1]);
-    }
-    if (!out.id) {
-      out.id = extractStructuredEnvelopeId(val);
+      if (allowIdAndStatus && jsonMeta.status) mergeFiberStatus(out, jsonMeta.status);
     }
     return;
   }
@@ -1839,21 +1836,23 @@ function inspectFiberValue(val, depth, seen, out) {
     }
   }
 
-  const explicitFieldId = normaliseKeyPart(
-    val.question_id
-    ?? val.questionId
-    ?? val.approval_id
-    ?? val.approvalId,
-  );
-  const requestFieldId = normaliseKeyPart(val.request_id ?? val.requestId);
-  if (!out.id && explicitFieldId && isVerifiedMomentoOrApprovalId(explicitFieldId)) {
-    out.id = explicitFieldId;
-  } else if (!out.id && requestFieldId && isVerifiedMomentoOrApprovalId(requestFieldId)) {
-    out.id = requestFieldId;
-  } else if (!out.id && typeof val.id === "string") {
-    const trimmedId = val.id.trim();
-    if (QUESTION_ID_RE.test(trimmedId) || APPROVAL_ID_RE.test(trimmedId)) {
-      out.id = trimmedId;
+  if (allowIdAndStatus) {
+    const explicitFieldId = normaliseKeyPart(
+      val.question_id
+      ?? val.questionId
+      ?? val.approval_id
+      ?? val.approvalId,
+    );
+    const requestFieldId = normaliseKeyPart(val.request_id ?? val.requestId);
+    if (!out.id && explicitFieldId && isVerifiedMomentoOrApprovalId(explicitFieldId)) {
+      out.id = explicitFieldId;
+    } else if (!out.id && requestFieldId && isVerifiedMomentoOrApprovalId(requestFieldId)) {
+      out.id = requestFieldId;
+    } else if (!out.id && typeof val.id === "string") {
+      const trimmedId = val.id.trim();
+      if (QUESTION_ID_RE.test(trimmedId) || APPROVAL_ID_RE.test(trimmedId)) {
+        out.id = trimmedId;
+      }
     }
   }
 
@@ -1878,34 +1877,49 @@ function inspectFiberValue(val, depth, seen, out) {
     out.isApproval = true;
   }
 
-  mergeFiberStatus(out, val.decision);
-  mergeFiberStatus(out, val.status);
-  mergeFiberStatus(out, val.state);
+  if (allowIdAndStatus) {
+    mergeFiberStatus(out, val.decision);
+    mergeFiberStatus(out, val.status);
+    mergeFiberStatus(out, val.state);
+  }
 
   const visitedKeys = new Set();
   for (const key of FIBER_IDENTITY_KEYS) {
     if (Object.prototype.hasOwnProperty.call(val, key)) {
       visitedKeys.add(key);
-      inspectFiberValue(val[key], depth + 1, seen, out);
+      inspectFiberValue(val[key], depth + 1, seen, out, opts);
       if (out.isToolDiscovery) return;
     }
   }
 
   // Inspect genuine tool result/output/data/content fields AFTER identity keys
   // (so non-eligible tool names in `tool`/`toolCall`/`item` already aborted above)
-  // and BEFORE `input`/`args`/`arguments` (so result IDs beat earlier input IDs).
-  for (const key of FIBER_RESULT_KEYS) {
+  // and BEFORE wrappers/inputs (so result IDs beat earlier input IDs).
+  if (allowIdAndStatus) {
+    for (const key of FIBER_RESULT_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(val, key)) {
+        visitedKeys.add(key);
+        inspectEligibleToolResult(val[key], depth + 1, seen, out);
+        if (out.isToolDiscovery) return;
+      }
+    }
+  }
+
+  for (const key of FIBER_WRAPPER_KEYS) {
     if (Object.prototype.hasOwnProperty.call(val, key)) {
       visitedKeys.add(key);
-      inspectEligibleToolResult(val[key], depth + 1, seen, out);
+      inspectFiberValue(val[key], depth + 1, seen, out, opts);
       if (out.isToolDiscovery) return;
     }
   }
 
-  for (const key of FIBER_INPUT_KEYS) {
+  // Tool call arguments (`input`, `args`, `arguments`) may reference earlier IDs in
+  // prompt/context prose; inspect them only for tool identity / approval shape,
+  // never for created request IDs or terminal status.
+  for (const key of FIBER_CALL_INPUT_KEYS) {
     if (Object.prototype.hasOwnProperty.call(val, key)) {
       visitedKeys.add(key);
-      inspectFiberValue(val[key], depth + 1, seen, out);
+      inspectFiberValue(val[key], depth + 1, seen, out, { allowIdAndStatus: false });
       if (out.isToolDiscovery) return;
     }
   }
@@ -1928,7 +1942,7 @@ function inspectFiberValue(val, depth, seen, out) {
     if ((key === "question" || key === "name") && typeof childVal === "string") continue;
     scanned += 1;
     if (scanned > 24) break;
-    inspectFiberValue(childVal, depth + 1, seen, out);
+    inspectFiberValue(childVal, depth + 1, seen, out, opts);
     if (out.isToolDiscovery || (out.id && hasTerminalFiberStatus(out) && out.toolName)) return;
   }
 }
