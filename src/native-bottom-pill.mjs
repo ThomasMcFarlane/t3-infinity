@@ -108,6 +108,7 @@ const QUESTION_TIME_DAY_MS = 86_400_000;
 const MAX_QUESTION_DATE_MS = 8_640_000_000_000_000;
 
 function readDateDigits(value, start, count) {
+  if (start + count > value.length) return -1;
   let result = 0;
   for (let index = start; index < start + count; index += 1) {
     const code = value.charCodeAt(index);
@@ -128,21 +129,21 @@ function daysInQuestionMonth(year, month) {
 }
 
 function buildQuestionDateMs(year, month, day, hour, minute, second, millisecond, offsetMinutes) {
+  // setUTCFullYear preserves years 0000–0099, which Date.UTC maps to 1900–1999.
   const date = new Date(0);
   date.setUTCFullYear(year, month - 1, day);
   date.setUTCHours(hour, minute, second, millisecond);
-  const timestamp = date.getTime() - offsetMinutes * 60_000;
+  const timestamp = date.getTime() - offsetMinutes * QUESTION_TIME_MINUTE_MS;
   return Number.isFinite(timestamp) && Math.abs(timestamp) <= MAX_QUESTION_DATE_MS ? timestamp : NaN;
 }
 
-function parseQuestionCreatedAtMs(createdAt) {
-  if (typeof createdAt === "number") {
-    if (!Number.isFinite(createdAt) || Math.abs(createdAt) > MAX_QUESTION_DATE_MS) return NaN;
-    return new Date(createdAt).getTime();
+function parseQuestionCreatedAtMs(value) {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || Math.abs(value) > MAX_QUESTION_DATE_MS) return NaN;
+    return new Date(value).getTime();
   }
-  if (typeof createdAt !== "string") return NaN;
+  if (typeof value !== "string") return NaN;
 
-  const value = createdAt;
   const length = value.length;
   if (length < 10) return NaN;
   const year = readDateDigits(value, 0, 4);
@@ -150,16 +151,16 @@ function parseQuestionCreatedAtMs(createdAt) {
   const day = readDateDigits(value, 8, 2);
   if (
     year < 0
-    || value.charCodeAt(4) !== 45
-    || value.charCodeAt(7) !== 45
+    || value[4] !== "-"
+    || value[7] !== "-"
     || month < 1
     || month > 12
     || day < 1
     || day > daysInQuestionMonth(year, month)
   ) return NaN;
   if (length === 10) return buildQuestionDateMs(year, month, day, 0, 0, 0, 0, 0);
-  if (value.charCodeAt(10) !== 84 && value.charCodeAt(10) !== 32) return NaN;
-  if (length < 16 || value.charCodeAt(13) !== 58) return NaN;
+  if (value[10] !== "T" && value[10] !== " ") return NaN;
+  if (length < 17 || value[13] !== ":") return NaN;
 
   const hour = readDateDigits(value, 11, 2);
   const minute = readDateDigits(value, 14, 2);
@@ -167,36 +168,39 @@ function parseQuestionCreatedAtMs(createdAt) {
   let index = 16;
   let second = 0;
   let millisecond = 0;
-  if (value.charCodeAt(index) === 58) {
+  if (value[index] === ":") {
     second = readDateDigits(value, index + 1, 2);
     if (second < 0 || second > 59) return NaN;
     index += 3;
-    if (value.charCodeAt(index) === 46) {
+    if (value[index] === ".") {
       index += 1;
       const fractionStart = index;
+      // Validate all digits, retaining only tenths, hundredths and thousandths.
+      let place = 100;
       while (index < length) {
         const code = value.charCodeAt(index);
         if (code < 48 || code > 57) break;
-        if (index - fractionStart < 3) millisecond = millisecond * 10 + code - 48;
+        if (place >= 1) {
+          millisecond += (code - 48) * place;
+          place /= 10;
+        }
         index += 1;
       }
-      const fractionLength = index - fractionStart;
-      if (fractionLength < 1) return NaN;
-      while (index - fractionStart < 3) millisecond *= 10;
+      if (index === fractionStart) return NaN;
     }
   }
 
   let offsetMinutes = 0;
-  const zone = value.charCodeAt(index);
-  if (zone === 90) {
+  const zone = value[index];
+  if (zone === "Z") {
     if (index + 1 !== length) return NaN;
-  } else if (zone === 43 || zone === 45) {
-    if (index + 6 !== length || value.charCodeAt(index + 3) !== 58) return NaN;
+  } else if (zone === "+" || zone === "-") {
+    if (index + 6 !== length || value[index + 3] !== ":") return NaN;
     const offsetHour = readDateDigits(value, index + 1, 2);
     const offsetMinute = readDateDigits(value, index + 4, 2);
     if (offsetHour < 0 || offsetHour > 23 || offsetMinute < 0 || offsetMinute > 59) return NaN;
     offsetMinutes = offsetHour * 60 + offsetMinute;
-    if (zone === 45) offsetMinutes = -offsetMinutes;
+    if (zone === "-") offsetMinutes = -offsetMinutes;
   } else {
     return NaN;
   }

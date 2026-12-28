@@ -246,57 +246,27 @@ test("mo-o882kq: invalid timestamps omit the asked-time label", () => {
   }
 });
 
-test("mo-o882kq: flat SSE invalid created_at does not overwrite an existing valid timestamp", () => {
-  const origin = "https://momento.dynacom.dev";
-  const attentionStore = createWidgetAttentionStore({ storage: null });
-  const host = makeStatefulReact();
-  let capturedOnEvent = null;
-  const existingCreatedAt = "2026-12-28T03:00:00.000Z";
-  const question = {
-    id: "q-flat-date",
-    title: "Keep this timestamp",
-    status: "open",
-    created_at: existingCreatedAt,
-    thread_key: "hq0:inbox",
-    prompts: [],
-  };
-  const fakeClient = {
-    async listQuestions() { return [question]; },
-    async listIssues() { return []; },
-    startLiveUpdates({ onEvent }) {
-      capturedOnEvent = onEvent;
-      return () => {};
-    },
-  };
-  const render = () => {
-    host.reset();
-    const tree = NativeBottomPill({
-      React: host.React,
-      jsx,
-      momentoOrigin: origin,
-      apiClient: fakeClient,
-      attentionStore,
-      widgetId: "native-pill-flat-date",
-      context: { chatKey: "hq0:inbox", threadId: "inbox", environmentId: "hq0", scope: "inbox" },
-      initialExpanded: true,
-      initialTab: "input",
-      initialQuestions: [question],
-    });
-    host.flush();
-    return tree;
-  };
+test("mo-o882kq: parse fractional seconds, early years and the inclusive Date limits", () => {
+  for (const [fraction, milliseconds] of [["1", "100"], ["09", "090"], ["003", "003"], ["999999", "999"]]) {
+    assert.equal(formatQuestionAskedTime(`2024-02-29T23:59:59.${fraction}-01:00`)?.iso,
+      `2024-03-01T00:59:59.${milliseconds}Z`);
+  }
+  assert.equal(formatQuestionAskedTime("0000-02-29")?.iso, "0000-02-29T00:00:00.000Z");
+  assert.equal(formatQuestionAskedTime("0099-12-31T23:59Z")?.iso, "0099-12-31T23:59:00.000Z");
+  for (const epoch of [-8.64e15, 0, 8.64e15]) {
+    assert.equal(formatQuestionAskedTime(epoch)?.iso, new Date(epoch).toISOString());
+  }
+});
 
-  let tree = render();
-  assert.equal(typeof capturedOnEvent, "function");
-  capturedOnEvent({
-    kind: "question.opened",
-    question_id: "q-flat-date",
-    created_at: "2026-2-30",
-  }, "evt-flat-invalid", null);
-  tree = render();
-  const askedTime = findOne(tree, (node) => node.type === "time" && node.props?.className?.includes("ast-question-asked-time"));
-  assert.equal(askedTime?.props?.dateTime, existingCreatedAt, "invalid flat SSE date must preserve the existing valid created_at");
-  host.cleanup();
+test("mo-o882kq: reject noncanonical dates, invalid clock fields and missing or malformed zones", () => {
+  for (const invalid of [
+    "2026-2-01", "2026-02-1", "2026/02/01", "-000001-01-01", "+002026-02-01",
+    "2026-00-01", "2026-13-01", "2026-01-00", "1900-02-29", "2026-01-01Z", " 2026-01-01",
+    "2026-01-01T00:00", "2026-01-01T24:00Z", "2026-01-01T00:60Z", "2026-01-01T00:00:60Z",
+    "2026-01-01T00:00.1Z", "2026-01-01T00:00:00.Z", "2026-01-01T00:00:00.123xZ",
+    "2026-01-01T00:00+24:00", "2026-01-01T00:00-00:60", "2026-01-01T00:00+0100",
+    "2026-01-01T00:00Z ", "2026-01-01T0x:00Z", "2026-01-01T00:00:0", "0",
+  ]) assert.equal(formatQuestionAskedTime(invalid), null, invalid);
 });
 
 test("mo-o882kq: reserve the full width of 100d ago and 1000d ago in question rows", () => {
@@ -7936,7 +7906,17 @@ test("mo-ug8ly5 / mo-z8aefy / mo-o882kq: all tabs open lists first with one or m
         live.onEvent({ question_id: questions[0].id, created_at: "2026-12-27T10:00:00Z" }, "1", "question.opened");
         tree = render();
         assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-questions-list"]), "timestamp updates keep the list open");
-        assert.ok(findOne(tree, (n) => n.type === "time" && n.props.dateTime === "2026-12-27T10:00:00.000Z"));
+        const firstTime = () => {
+          const row = findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === questions[0].id);
+          return findOne(row, (n) => n.type === "time")?.props.dateTime;
+        };
+        assert.equal(firstTime(), "2026-12-27T10:00:00.000Z");
+        const invalidDates = ["2026-2-30", "2026/02/30", "+002026-02-30T00:00:00Z", "2026-02-30T00:00:00Z"];
+        for (const [index, created_at] of invalidDates.entries()) {
+          live.onEvent({ kind: "question.opened", question_id: questions[0].id, created_at }, String(index + 2), null);
+          tree = render();
+          assert.equal(firstTime(), "2026-12-27T10:00:00.000Z", `${label}: flat SSE must ignore ${created_at}`);
+        }
       }
       assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-back-list"]), null, "no detail was selected");
       for (const detail of ["approval", "question", "task"]) {
