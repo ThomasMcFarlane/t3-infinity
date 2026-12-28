@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createHash, generateKeyPairSync, randomBytes, verify } from "node:crypto";
+import { createHash, generateKeyPairSync, hash, randomBytes, verify } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, mkdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { createReadStream, mkdtempSync, mkdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { get } from "node:http";
 import { connect as connectNet, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { objectStore } from "./bundle-store-fixture.mjs";
+import { embeddedVersion } from "../src/bundle-store.mjs";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -131,6 +134,403 @@ async function withServer(extraEnv, run, {
     rmSync(workDir, { recursive: true, force: true });
   }
 }
+
+async function waitForMetric(metricsUrl, pattern) {
+  const deadline = AbortSignal.timeout(12_000);
+  for (;;) {
+    const text = await (await fetch(metricsUrl + "/metrics", { signal: deadline })).text();
+    if (pattern.test(text)) return text;
+    await delay(25, undefined, { signal: deadline });
+  }
+}
+
+test("remote publisher and relay swap complete signed snapshots without disconnecting the watch", async (t) => {
+  const store = await objectStore(t);
+  await withServer((dir) => ({
+    ...store.env(dir), ASSET_DIR: join(dir, "missing"),
+  }), async ({ workDir, env, publicKey, metricsUrl, baseUrl, getStderr, serverProc }) => {
+    const ready = async () => (await fetch(metricsUrl + "/readyz")).status;
+    const versionPath = "/t3-infinity-version.json";
+    const directory = join(workDir, "publish");
+    assert.equal(await ready(), 503);
+    assert.equal((await runHealthProbe(["--liveness"], env)).code, 0);
+    await store.publish(directory, "v1");
+    await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 1\n/);
+    assert.equal(await ready(), 200);
+
+    const nonce = randomBytes(16).toString("hex");
+    const watch = await fetch(baseUrl + watchPath, { headers: { [challengeHeader]: nonce } });
+    const encodedKey = publicKey.export({ format: "der", type: "spki" }).toString("base64url");
+    const instance = hash("sha256", encodedKey);
+    assert.equal(watch.headers.get(challengeHeader), instance);
+    assert.equal(watch.headers.get(keyHeader), encodedKey);
+    assert.ok(verify(null, proof(nonce, instance), publicKey, Buffer.from(watch.headers.get(proofHeader), "base64url")));
+    const reader = watch.body.getReader();
+    let disconnects = 0;
+    reader.closed.then(() => disconnects++, () => disconnects++);
+    assert.match(Buffer.from((await reader.read()).value).toString(), /connected/);
+
+    async function signed(path) {
+      const challenge = randomBytes(16).toString("hex");
+      const response = await fetch(baseUrl + path, { headers: { [challengeHeader]: challenge } });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get(challengeHeader), instance);
+      const body = await response.text();
+      const message = proof(challenge, instance, path, 200, response.headers.get("content-type"), hash("sha256", body));
+      assert.ok(verify(null, message, publicKey, Buffer.from(response.headers.get(proofHeader), "base64url")));
+      return body;
+    }
+
+    async function check(version) {
+      assert.equal(await signed("/assets/app.js"), "app-" + version);
+      assert.equal(await signed("/"), `<meta name="t3-infinity-build-version" content="${version}"><script src="/assets/app.js"></script>`);
+      assert.deepEqual(JSON.parse(await signed(versionPath)), { version });
+      assert.match(await (await fetch(metricsUrl + "/metrics")).text(), /t3_sidebar_watch_connections 1\n/);
+      assert.equal(disconnects, 0);
+    }
+
+    await check("v1");
+    await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="noop"\} [1-9]/);
+    assert.ok(store.requests.some((r) => r.unchanged && r.path === "current.json"));
+
+    // Delay the last asset, after the first has already passed verification.
+    const held = Promise.withResolvers();
+    const blockLastAsset = ({ method, path }, response) => {
+      if (method === "GET" && path.endsWith("/assets/app.js")) {
+        held.resolve(() => response.end(store.objects.get(path)));
+        return true;
+      }
+    };
+    store.intercept = blockLastAsset;
+    await store.publish(directory, "v2", true);
+    const release = await Promise.race([held.promise, once(AbortSignal.timeout(10_000), "abort").then(() => {
+      throw new Error("No request for app.js");
+    })]);
+    await check("v1");
+    store.intercept = null;
+    release();
+    const text = await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 2\n/);
+    assert.match(text, /t3_bundle_active_assets 2\n/);
+    assert.match(text, /t3_bundle_last_reload_timestamp_seconds [1-9]/);
+    await check("v2");
+    assert.doesNotMatch(getStderr(), /mock-bundle-token/);
+    assert.equal(serverProc.exitCode, null);
+    await reader.cancel();
+  });
+});
+
+test("failed releases keep v1 and the same SSE connection until an unchanged pointer succeeds", async (t) => {
+  const store = await objectStore(t);
+  await withServer((dir) => store.env(dir), async ({ baseUrl, metricsUrl, workDir, manifest, getStderr }) => {
+    const directory = join(workDir, "publish");
+    const version = async () => (await (await fetch(baseUrl + "/t3-infinity-version.json", {
+      headers: { [challengeHeader]: randomBytes(16).toString("hex") },
+    })).json()).version;
+    await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="error"\} [1-9]/);
+    assert.equal(await version(), hash("sha256", manifest));
+    assert.equal((await fetch(metricsUrl + "/readyz")).status, 200);
+    await store.publish(directory, "v1");
+    const initial = await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 1\n/);
+    let errors = Number(initial.match(/t3_bundle_reload_total\{result="error"\} (\d+)/)[1]);
+    const timestamp = initial.match(/t3_bundle_last_reload_timestamp_seconds .+/)[0];
+    const headers = { [challengeHeader]: randomBytes(16).toString("hex") };
+    const watch = await fetch(baseUrl + watchPath, { headers });
+    const reader = watch.body.getReader();
+    await reader.read();
+    let disconnected = false;
+    reader.closed.then(() => { disconnected = true; }, () => { disconnected = true; });
+
+    const failures = [
+      ["digest", (asset) => { asset.digest = "0".repeat(64); }],
+      ["path", (asset) => { asset.name = "../escape"; }],
+      ["oversize", (asset) => { asset.size = maxAssetBytes + 1; }],
+      ["500"], ["timeout"], ["overflow"], ["pointer"],
+    ];
+    let failure = failures[0];
+    store.intercept = ({ path, method }, res) => {
+      if (method !== "GET") return;
+      const [kind, change] = failure;
+      if (kind === "pointer" && path === "current.json") {
+        res.end(JSON.stringify({ version: "release-v2", manifest: "../manifest.json" }));
+        return true;
+      }
+      if (change && store.objects.has("releases/release-v2/manifest.json") &&
+          (path === "current.json" || path === "releases/release-v2/manifest.json")) {
+        const pointer = JSON.parse(store.objects.get("current.json"));
+        if (pointer.version !== "release-v2") return;
+        const data = JSON.parse(store.objects.get(pointer.manifest));
+        change(data.assets[0]);
+        const encoded = JSON.stringify(data);
+        pointer.manifestSha256 = hash("sha256", encoded);
+        res.end(path === "current.json" ? JSON.stringify(pointer) : encoded);
+        return true;
+      }
+      if (path === "releases/release-v2/client/assets/app.js" && !change) {
+        if (kind === "500") res.writeHead(500).end();
+        if (kind === "timeout") res.write("a");
+        if (kind === "overflow") {
+          res.write("app-v2");
+          res.end("excess");
+        }
+        return true;
+      }
+    };
+    await store.publish(directory, "v2");
+    for (failure of failures) {
+      const metrics = await waitForMetric(metricsUrl, new RegExp(`result="error"} ${++errors}\\n`));
+      assert.ok(metrics.includes(timestamp), failure[0]);
+      assert.match(metrics, /t3_sidebar_watch_connections 1\n/);
+      assert.equal(await version(), "v1");
+      assert.equal(await (await fetch(baseUrl + "/assets/app.js", { headers })).text(), "app-v1");
+      assert.equal(disconnected, false);
+    }
+    store.intercept = null;
+    await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 2\n/);
+    assert.equal(await version(), "v2");
+    assert.equal(disconnected, false);
+    assert.doesNotMatch(getStderr(), /mock-bundle-token/);
+    await reader.cancel();
+  });
+});
+
+test("incomplete manifest is rejected and the healthy snapshot remains active", async (t) => {
+  const store = await objectStore(t);
+  await withServer((dir) => store.env(dir), async ({ baseUrl, metricsUrl, workDir }) => {
+    const directory = join(workDir, "publish");
+    const version = async () => (await (await fetch(baseUrl + "/t3-infinity-version.json", {
+      headers: { [challengeHeader]: randomBytes(16).toString("hex") },
+    })).json()).version;
+    await store.publish(directory, "v1");
+    const first = await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 1\n/);
+    let errors = Number(first.match(/result="error"} (\d+)/)[1]);
+    // Expose the candidate only after the test has removed the app entry.
+    store.intercept = ({ method, path, headers }, response) => {
+      if (method === "GET" && path === "current.json" && headers["if-none-match"]) {
+        response.writeHead(304).end();
+        return true;
+      }
+    };
+    await store.publish(directory, "v2");
+    const pointerBytes = store.objects.get("current.json");
+    const pointer = JSON.parse(pointerBytes);
+    const original = store.objects.get(pointer.manifest);
+    const manifest = JSON.parse(original);
+    manifest.assets = manifest.assets.filter(({ name }) => name === "index.html");
+    assert.equal(manifest.assets.length, 1);
+    const incomplete = Buffer.from(JSON.stringify(manifest));
+    const digest = hash("sha256", incomplete);
+    store.objects.set(pointer.manifest, incomplete);
+    store.intercept = null;
+    for (const candidate of [
+      { ...pointer, assetCount: 1 }, // Wrong digest alone.
+      { ...pointer, manifestSha256: digest }, // Wrong count alone.
+      { ...pointer, manifestSha256: digest, assetCount: 1 }, // Missing referenced JS.
+    ]) {
+      store.objects.set("current.json", Buffer.from(JSON.stringify(candidate)));
+      await waitForMetric(metricsUrl, new RegExp(`result="error"} ${++errors}\\n`));
+      assert.equal(await version(), "v1");
+      assert.equal(await (await fetch(baseUrl + "/assets/app.js", {
+        headers: { [challengeHeader]: randomBytes(16).toString("hex") },
+      })).text(), "app-v1");
+    }
+    store.objects.set(pointer.manifest, original);
+    store.objects.set("current.json", pointerBytes);
+    await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 2\n/);
+    assert.equal(await version(), "v2");
+  });
+});
+
+test("transitive module and stylesheet dependencies keep the previous release and watch active", async (t) => {
+  const store = await objectStore(t);
+  await withServer((dir) => store.env(dir), async ({ baseUrl, metricsUrl, workDir }) => {
+    const directory = join(workDir, "publish");
+    const assets = join(directory, "client", "assets");
+    mkdirSync(assets, { recursive: true });
+    writeFileSync(join(assets, "main.js"), 'import{a}from"./rail.mjs";');
+    writeFileSync(join(assets, "rail.mjs"), 'import "./main.js";export{a}from"./structured-envelopes.mjs";');
+    writeFileSync(join(assets, "structured-envelopes.mjs"), "export const a = true;");
+    // This stylesheet is a separate entry point known only to the manifest.
+    writeFileSync(join(assets, "lazy.css"), '@import "./theme.css";');
+    writeFileSync(join(assets, "theme.css"), "a{background:url(icon.png)}");
+    writeFileSync(join(assets, "icon.png"), "icon");
+    const entry = 'import(`./main.js`);';
+    await store.publish(directory, "v1", true, entry);
+    const first = await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 1\n/);
+    let errors = Number(first.match(/result="error"\} (\d+)/)[1]);
+
+    const watch = await fetch(baseUrl + watchPath, {
+      headers: { [challengeHeader]: randomBytes(16).toString("hex") },
+    });
+    const reader = watch.body.getReader();
+    assert.match(Buffer.from((await reader.read()).value).toString(), /connected/);
+    let disconnects = 0;
+    reader.closed.then(() => disconnects++, () => disconnects++);
+
+    store.intercept = ({ path, method, headers }, response) => {
+      if (method !== "GET" || path !== "current.json" || !headers["if-none-match"]) return;
+      response.writeHead(304).end();
+      return true;
+    };
+    await store.publish(directory, "v2", true, entry + "/* v2 */");
+    const pointerBytes = store.objects.get("current.json");
+    const pointer = JSON.parse(pointerBytes);
+    const originalManifest = store.objects.get(pointer.manifest);
+    store.intercept = null;
+    for (const missing of ["main.js", "structured-envelopes.mjs", "theme.css", "icon.png"]) {
+      const incomplete = JSON.parse(originalManifest);
+      incomplete.assets = incomplete.assets.filter(({ name }) => name !== "assets/" + missing);
+      const incompleteBytes = Buffer.from(JSON.stringify(incomplete));
+      store.objects.set(pointer.manifest, incompleteBytes);
+      store.objects.set("current.json", Buffer.from(JSON.stringify({
+        ...pointer,
+        manifestSha256: hash("sha256", incompleteBytes),
+        assetCount: incomplete.assets.length,
+      })));
+
+      const metrics = await waitForMetric(metricsUrl, new RegExp(`result="error"} ${++errors}\\n|result="ok"} 2\\n`));
+      assert.match(metrics, /result="ok"} 1\n/, missing);
+      assert.match(metrics, /t3_sidebar_watch_connections 1\n/);
+      const headers = { [challengeHeader]: randomBytes(16).toString("hex") };
+      const version = await (await fetch(baseUrl + "/t3-infinity-version.json", { headers })).json();
+      assert.equal(version.version, "v1", missing);
+      assert.equal(await (await fetch(baseUrl + "/assets/app.js", { headers })).text(), entry);
+      assert.equal(disconnects, 0);
+    }
+
+    store.objects.set(pointer.manifest, originalManifest);
+    store.objects.set("current.json", pointerBytes);
+    await waitForMetric(metricsUrl, /t3_bundle_reload_total\{result="ok"\} 2\n/);
+    assert.equal(disconnects, 0);
+    await reader.cancel();
+  });
+});
+
+// Set T3_DESKTOP_BUILDS to the parent of the two build-assets.py output directories.
+const desktopBuilds = process.env.T3_DESKTOP_BUILDS;
+for (const [candidate, previous] of [["0.1.17", "0.1.19"], ["0.1.19", "0.1.17"]]) {
+  test(`Desktop ${candidate} requires the main chunk and structured envelopes before activation`, {
+    skip: !desktopBuilds && "requires T3_DESKTOP_BUILDS",
+  }, async (t) => {
+    const store = await objectStore(t);
+    const structured = "assets/structured-envelopes.mjs";
+    function build(version) {
+      const dir = join(desktopBuilds, version);
+      const assets = JSON.parse(readFileSync(join(dir, "assets.json"))).map(([name, size, digest]) => ({ name, size, digest }));
+      const html = readFileSync(join(dir, "client/index.html"), "utf8");
+      const buildVersion = embeddedVersion(html);
+      assert.ok(buildVersion);
+      const main = assets.find(({ name }) => /^assets\/main-.*\.js$/.test(name)).name;
+      assert.ok(assets.some(({ name }) => name === structured));
+      return { dir, assets, buildVersion, main };
+    }
+    const active = build(previous);
+    const next = build(candidate);
+    assert.notEqual(active.buildVersion, next.buildVersion);
+    const files = new Map();
+    store.intercept = ({ path }, res) => {
+      if (!files.has(path)) return;
+      createReadStream(files.get(path)).pipe(res);
+      return true;
+    };
+    function publish(version, bundle, omitted) {
+      const assets = bundle.assets.filter(({ name }) => name !== omitted);
+      const prefix = `releases/${version}/`;
+      for (const { name } of assets) files.set(prefix + "client/" + name, join(bundle.dir, "client", name));
+      const manifest = prefix + "manifest.json";
+      const bytes = Buffer.from(JSON.stringify({ buildVersion: bundle.buildVersion, assets }));
+      store.objects.set(manifest, bytes);
+      store.objects.set("current.json", Buffer.from(JSON.stringify({
+        version, manifest, manifestSha256: hash("sha256", bytes), assetCount: assets.length,
+      })));
+    }
+    publish("healthy", active);
+    await withServer((dir) => store.env(dir), async ({ metricsUrl, baseUrl }) => {
+      await waitForMetric(metricsUrl, /result="ok"} 1\n/);
+      const get = (path) => fetch(baseUrl + path, { headers: { [challengeHeader]: randomBytes(16).toString("hex") } });
+      const reader = (await get(watchPath)).body.getReader();
+      try {
+        assert.match(Buffer.from((await reader.read()).value).toString(), /connected/);
+        let disconnected = false;
+        const onClose = () => { disconnected = true; };
+        reader.closed.then(onClose, onClose);
+        let errors = 0;
+        for (const omit of [structured, next.main]) {
+          publish("incomplete-" + errors, next, omit);
+          const metrics = await waitForMetric(metricsUrl, new RegExp(`result="error"} ${++errors}\\n|result="ok"} 2\\n`));
+          assert.match(metrics, /result="ok"} 1\n/, omit);
+          assert.match(metrics, /t3_sidebar_watch_connections 1\n/);
+          assert.equal((await (await get("/t3-infinity-version.json")).json()).version, active.buildVersion);
+          for (const name of ["index.html", active.main, structured]) {
+            const res = await get("/" + name);
+            assert.equal(res.status, 200);
+            assert.equal(hash("sha256", Buffer.from(await res.arrayBuffer())), active.assets.find((a) => a.name === name).digest);
+          }
+          assert.equal(disconnected, false);
+        }
+      } finally {
+        await reader.cancel();
+      }
+    });
+  });
+}
+
+test("cache misses reject changed bytes and redirects, and verified entries obey the byte budget", async (t) => {
+  const store = await objectStore(t);
+  await withServer((dir) => ({ ...store.env(dir), BUNDLE_CACHE_MAX_BYTES: "6" }),
+    async ({ baseUrl, workDir, metricsUrl }) => {
+      const path = "releases/release-v1/client/assets/app.js";
+      const get = (name) => fetch(baseUrl + name, { headers: { [challengeHeader]: randomBytes(16).toString("hex") } });
+      await store.publish(join(workDir, "publish"), "v1");
+      await waitForMetric(metricsUrl, /result="ok"} 1\n/);
+      const original = store.objects.get(path);
+      store.objects.set(path, Buffer.from("broken"));
+      for (const redirect of [false, true]) {
+        if (redirect) store.intercept = (request, response) => {
+          if (request.path !== path) return;
+          response.writeHead(302, { Location: "/redirected" }).end();
+          return true;
+        };
+        const failure = await get("/assets/app.js");
+        assert.equal(failure.status, 502);
+        assert.equal(failure.headers.get(proofHeader), null);
+        assert.equal(await failure.text(), "");
+      }
+      assert.ok(!store.requests.some((request) => request.path === "redirected"));
+      store.intercept = null;
+      store.objects.set(path, original);
+      const reads = (name) => store.requests.filter((r) => r.method === "GET" && r.path.endsWith(name)).length;
+      const before = reads("/app.js");
+      for (let i = 0; i < 2; i++) {
+        assert.equal(await (await get("/assets/app.js")).text(), "app-v1");
+        assert.match(await (await get("/")).text(), /app\.js/);
+      }
+      assert.equal(reads("/app.js"), before + 1);
+      assert.equal(reads("/index.html"), 3); // Activation and two uncached requests.
+    });
+});
+
+test("a cache hit protects the most recently used asset from eviction", async (t) => {
+  const store = await objectStore(t);
+  await withServer((dir) => ({ ...store.env(dir), BUNDLE_CACHE_MAX_BYTES: "10" }),
+    async ({ baseUrl, workDir, metricsUrl }) => {
+      const directory = join(workDir, "publish");
+      const assets = join(directory, "client", "assets");
+      mkdirSync(assets, { recursive: true });
+      for (const name of ["a.js", "b.js"]) writeFileSync(join(assets, name), name);
+      await store.publish(directory, "v1");
+      await waitForMetric(metricsUrl, /result="ok"} 1\n/);
+      const reads = () => store.requests.filter((r) => r.method === "GET" && r.path.endsWith(".js"));
+      const initial = reads().length;
+      for (const name of ["app.js", "a.js", "app.js", "b.js", "app.js", "a.js"]) {
+        const response = await fetch(baseUrl + "/assets/" + name, {
+          headers: { [challengeHeader]: randomBytes(16).toString("hex") },
+        });
+        assert.equal(await response.text(), name === "app.js" ? "app-v1" : name);
+      }
+      assert.deepEqual(reads().slice(initial).map((r) => r.path.split("/").at(-1)),
+        ["app.js", "a.js", "b.js", "a.js"]);
+    });
+});
 
 test("GET /t3-infinity-version.json returns a manifest build version and stable instance", async () => {
   await withServer(() => ({}), async ({ baseUrl, manifest, publicKey }) => {

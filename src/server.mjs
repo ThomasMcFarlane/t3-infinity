@@ -1,9 +1,10 @@
 import { createHash, createPrivateKey, createPublicKey, sign } from "node:crypto";
-import { createReadStream, readFileSync } from "node:fs";
+import { closeSync, createReadStream, openSync, readFileSync, readSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join } from "node:path";
-import { pipeline } from "node:stream";
+import { getDefaultHighWaterMark, pipeline } from "node:stream";
 import { subscribeWatch } from "./watch-stream.mjs";
+import { embeddedVersion, fetchBundleAsset, startBundlePolling, validateManifest } from "./bundle-store.mjs";
 import {
   challengeHeader, heartbeatMs, isBackendPath, keyHeader, keyType, maxAssetBytes,
   proof, proofHeader, watchPath,
@@ -34,19 +35,48 @@ const forceCloseMs = Number.isFinite(parsedForceCloseMs) && parsedForceCloseMs >
 const configFilePath = T3_INFINITY_CONFIG_FILE || "/etc/t3-infinity/config.json";
 const VERSION_PATH = "/t3-infinity-version.json";
 const assetDir = ASSET_DIR ?? "/assets";
-const manifest = readFileSync(join(assetDir, "assets.json"));
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
-function readEmbeddedBuildVersion(dir) {
-  try {
-    const html = readFileSync(join(dir, "client", "index.html"), "utf8");
-    const match = html.match(/<meta\s+name=["']t3-infinity-build-version["']\s+content=["']([A-Za-z0-9._-]+)["']/i);
-    return match ? match[1] : null;
-  } catch {
-    return null;
+function localBundle() {
+  const manifest = readFileSync(join(assetDir, "assets.json"));
+  const entries = JSON.parse(manifest).map(([name, size, digest]) => ({ name, size, digest }));
+  let buildVersion;
+  if (process.env.BUNDLE_STORE_URL) {
+    // Keep only the local fallback metadata. Remote releases replace it after verification.
+    const assets = validateManifest({ buildVersion: sha256(manifest), assets: entries });
+    const buffer = Buffer.allocUnsafeSlow(getDefaultHighWaterMark(false));
+    for (const asset of assets.values()) {
+      const digest = createHash("sha256");
+      const fd = openSync(join(assetDir, "client", asset.name), "r");
+      let size = 0;
+      try {
+        let n;
+        while ((n = readSync(fd, buffer))) {
+          size += n;
+          if (size > asset.size) throw new Error("Invalid fallback size");
+          digest.update(buffer.subarray(0, n));
+        }
+      } finally {
+        closeSync(fd);
+      }
+      if (size !== asset.size || digest.digest("hex") !== asset.digest) throw new Error("Invalid fallback");
+    }
+    buildVersion = embeddedVersion(readFileSync(join(assetDir, "client", "index.html"), "utf8")) ?? sha256(manifest);
+    return { version: buildVersion, assets, buildVersion };
   }
+  try {
+    buildVersion = embeddedVersion(readFileSync(join(assetDir, "client", "index.html"), "utf8"));
+  } catch {
+    // Local installations without embedded metadata use the manifest digest.
+  }
+  buildVersion ??= sha256(manifest);
+  return { version: buildVersion, assets: new Map(entries.map((asset) => ["/" + asset.name, asset])), buildVersion };
 }
-const buildVersion = readEmbeddedBuildVersion(assetDir) ?? sha256(manifest);
-const assets = new Map(JSON.parse(manifest).map(([name, size, digest]) => ["/" + name, { name, size, digest }]));
+let bundle;
+try {
+  bundle = localBundle();
+} catch (error) {
+  if (!process.env.BUNDLE_STORE_URL) throw error;
+}
 const key = createPrivateKey({
   key: Buffer.from(readFileSync(SIGNING_KEY_FILE, "utf8"), "base64"),
   format: "der",
@@ -79,6 +109,10 @@ const emptyDigest = sha256("");
 const watches = new WatchHub();
 const watchLimit = 64;
 const requests = new Map();
+const reloads = { ok: 0, error: 0, noop: 0, lastSuccess: 0 };
+const stopPolling = process.env.BUNDLE_STORE_URL
+  ? startBundlePolling((next) => { bundle = next; }, reloads)
+  : null;
 let draining = false;
 
 function count(status) {
@@ -171,7 +205,7 @@ function sendRuntimeConfig(response, challenge, target) {
 
 function sendVersion(response, challenge, target) {
   const type = "application/json; charset=utf-8";
-  const body = Buffer.from(JSON.stringify({ version: buildVersion }), "utf8");
+  const body = Buffer.from(JSON.stringify({ version: bundle.buildVersion }), "utf8");
   const digest = sha256(body);
   const headers = {
     [challengeHeader]: instance,
@@ -186,11 +220,33 @@ function sendVersion(response, challenge, target) {
   response.end(body);
 }
 
-function sendAsset(request, response, challenge, target, path) {
-  const asset = assets.get(path === "/" ? "/index.html" : path) ??
+function lookupAsset(assets, request, path) {
+  return assets.get(path === "/" ? "/index.html" : path) ??
     (request.headers.accept?.includes("text/html") && !path.startsWith("/assets/") && !extname(path)
       ? assets.get("/index.html") : undefined);
-  const status = asset ? (asset.size > maxAssetBytes ? 502 : 200) : 404;
+}
+
+function writeAsset(response, asset, bytes) {
+  // Keep the exact bytes selected for this response even if the next poll succeeds.
+  if (bytes) return response.end(bytes);
+  pipeline(createReadStream(join(assetDir, "client", asset.name)), response, (error) => {
+    if (error && error.code !== "ERR_STREAM_PREMATURE_CLOSE") count(500);
+  });
+}
+
+async function sendAsset(request, response, challenge, target, path) {
+  const selectedBundle = bundle;
+  const asset = selectedBundle && lookupAsset(selectedBundle.assets, request, path);
+  const status = !selectedBundle ? 503 : asset ? (asset.size > maxAssetBytes ? 502 : 200) : 404;
+  let bytes;
+  if (status === 200 && selectedBundle.remote) {
+    try {
+      bytes = await fetchBundleAsset(selectedBundle, asset);
+    } catch {
+      writeError(response, 502);
+      return;
+    }
+  }
   const type = status === 200
     ? contentTypes.get(extname(asset.name)) ?? "application/octet-stream"
     : "";
@@ -208,9 +264,7 @@ function sendAsset(request, response, challenge, target, path) {
     response.end();
     return;
   }
-  pipeline(createReadStream(join(assetDir, "client", asset.name)), response, (error) => {
-    if (error && error.code !== "ERR_STREAM_PREMATURE_CLOSE") count(500);
-  });
+  writeAsset(response, asset, bytes);
 }
 
 const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 }, (request, response) => {
@@ -242,11 +296,11 @@ const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 },
     sendRuntimeConfig(response, challenge, target);
     return;
   }
-  if (path === VERSION_PATH) {
+  if (bundle && path === VERSION_PATH) {
     sendVersion(response, challenge, target);
     return;
   }
-  sendAsset(request, response, challenge, target, path);
+  void sendAsset(request, response, challenge, target, path);
 });
 frontend.maxConnections = 256;
 // requestTimeout bounds receipt of the request. Bound stalled responses too.
@@ -262,12 +316,12 @@ const metrics = createServer((request, response) => {
     return;
   }
   if (request.method === "GET" && request.url === "/readyz") {
-    const status = draining ? 503 : 200;
+    const status = draining || !bundle ? 503 : 200;
     response.writeHead(status, {
       "Cache-Control": "no-store",
       "Content-Type": "text/plain; charset=utf-8",
     });
-    response.end(draining ? "draining\n" : "ok\n");
+    response.end(draining ? "draining\n" : bundle ? "ok\n" : "waiting for bundle\n");
     return;
   }
   if (request.method !== "GET" || request.url !== "/metrics") {
@@ -281,6 +335,12 @@ const metrics = createServer((request, response) => {
     ...watches.disconnectMetrics(),
     "# TYPE t3_sidebar_watch_connections gauge",
     `t3_sidebar_watch_connections ${watches.size}`,
+    "# TYPE t3_bundle_reload_total counter",
+    ...["ok", "error", "noop"].map((result) => `t3_bundle_reload_total{result="${result}"} ${reloads[result]}`),
+    "# TYPE t3_bundle_last_reload_timestamp_seconds gauge",
+    `t3_bundle_last_reload_timestamp_seconds ${reloads.lastSuccess}`,
+    "# TYPE t3_bundle_active_assets gauge",
+    `t3_bundle_active_assets ${bundle?.assets.size ?? 0}`,
     "",
   ].join("\n"));
 });
@@ -292,6 +352,7 @@ frontend.listen(Number(FRONTEND_PORT ?? 5173), "0.0.0.0", () => {
 function beginGracefulShutdown() {
   if (draining) return;
   draining = true;
+  stopPolling?.();
   // Release long-lived watches before draining asset requests. Desktop controls
   // whether a successful reconnect reloads the window.
   clearInterval(heartbeat);
