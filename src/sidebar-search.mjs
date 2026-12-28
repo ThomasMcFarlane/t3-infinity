@@ -173,12 +173,42 @@ function titleMatcher(query) {
   };
 }
 
-// Leave explicit PR, issue and link lookups to the upstream reference scorer.
-// Plain text (including bare numbers) must never opt into its metadata matches.
+// Match the same linked item when a URL opens a tab or a specific comment.
+function referenceUrlKey(url) {
+  const path = url?.toLowerCase().replace(/^https?:\/\//, "").replace(/[?#].*$/, "").replace(/\/+$/, "");
+  return path?.replace(/(\/(?:pulls?|pull-requests|issues?|merge_requests)\/(?:\d+|[a-z]\w*-\d+))\/.*$/, "$1");
+}
+
+// Upstream also scores branch names. Verify reference hits against linked
+// records on the scoped thread, including the legacy single-PR form.
+function referenceMatcher(query) {
+  const text = typeof query === "string" ? query.trim().toLowerCase() : "";
+  const [, kind, number] = /^(?:(pr|pull(?: request)?|issue)\s*#?|#)\s*(\d+)$/.exec(text) ?? [];
+  const ticket = /^[a-z]\w*-\d+$/.test(text);
+  const scoped = /^[\w.-]+(?:\/[\w.-]+)+#\d+$/.test(text);
+  const urlKey = /^https?:\/\/\S+$/.test(text) && referenceUrlKey(text);
+  if (!number && !ticket && !scoped && !urlKey) return null;
+
+  const matchesPR = pr => {
+    if (!pr) return false;
+    if (urlKey) return referenceUrlKey(pr.url) === urlKey;
+    if (scoped) return `${pr.repository}#${pr.number}`.toLowerCase() === text;
+    return kind !== "issue" && String(pr.number) === number;
+  };
+  const matchesIssue = issue => {
+    if (!issue) return false;
+    if (urlKey) return referenceUrlKey(issue.url) === urlKey;
+    if (scoped) return `${issue.scope}${issue.displayKey}`.toLowerCase() === text;
+    const key = issue.displayKey?.toLowerCase().replace(/^#/, "");
+    return (!kind || kind === "issue") && key === (number ?? text);
+  };
+  return thread => matchesPR(thread.branchPullRequest) ||
+    (thread.pullRequests?.length ? thread.pullRequests.some(matchesPR) : matchesPR(thread.linkedPullRequest)) ||
+    thread.issues?.some(matchesIssue);
+}
+
 export function sidebarReferenceQuery(query) {
-  return typeof query === "string" &&
-    /^(?:(?:pr|pull(?: request)?|issue)\s*#?\s*\d+|#\s*\d+|[a-z][\w]*-\d+|[\w.-]+(?:\/[\w.-]+)+#\d+|https?:\/\/\S+)$/i.test(query.trim())
-    ? query : "";
+  return referenceMatcher(query) ? query : "";
 }
 
 function defaultThreadKey(thread) {
@@ -193,8 +223,8 @@ function defaultThreadKey(thread) {
  * - subthreads: non-archived, non-settled subthread or nested-child matches
  * - archived: archived thread matches
  *
- * Search only within the scoped pools. An upstream hit is evidence for an
- * explicit reference lookup, never for a plain title query. Project names
+ * Search only within the scoped pools. An upstream hit is a candidate for
+ * an explicit reference lookup, never for a plain title query. Project names
  * match project rows independently of the threads that belong to them.
  */
 export function classifySidebarSearchMatches({
@@ -217,7 +247,8 @@ export function classifySidebarSearchMatches({
   const subthreads = [];
   const archived = [];
   const projects = [];
-  const referenceKeys = sidebarReferenceQuery(query) && Array.isArray(matchedThreads)
+  const matchesReference = referenceMatcher(query);
+  const referenceKeys = matchesReference && Array.isArray(matchedThreads)
     ? new Set(matchedThreads.map(getKey))
     : null;
   const seen = new Set();
@@ -234,7 +265,7 @@ export function classifySidebarSearchMatches({
       if (!thread) continue;
       const key = getKey(thread);
       if (!key || seen.has(key)) continue;
-      if (!matchesTitle(thread.title) && !referenceKeys?.has(key)) continue;
+      if (!matchesTitle(thread.title) && !(referenceKeys?.has(key) && matchesReference(thread))) continue;
       seen.add(key);
       const item = { thread, key };
       if (isSearchArchivedThread(thread)) {
@@ -252,9 +283,11 @@ export function classifySidebarSearchMatches({
 
   if (matchesTitle && projectGroups.length) {
     // A project often already has a visible "<name> Orchestrator" row.
-    const represented = new Set(activeTopLevel.map(({ thread }) =>
-      `${thread.environmentId}:${thread.projectId}:${thread.title?.replace(/\s+Orchestrator$/i, "").trim().toLowerCase()}`,
-    ));
+    const represented = new Set();
+    for (const { thread } of activeTopLevel) {
+      const name = thread.title?.match(/^(.+)\s+Orchestrator$/i)?.[1];
+      if (name) represented.add(`${thread.environmentId}:${thread.projectId}:${name.trim().toLowerCase()}`);
+    }
     for (const group of projectGroups) {
       const title = group.displayName || group.title;
       if (!matchesTitle(title)) continue;

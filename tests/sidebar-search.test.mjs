@@ -155,12 +155,49 @@ test("a project hit opens the project without listing unrelated member threads",
   assert.deepEqual(search({ ...thread, title: "Burnstick Orchestrator" }).projects, []);
 });
 
+test("Twin Oaks shows both the matching project and its same-title thread", () => {
+  const ref = { environmentId: "hq0", projectId: "twin" };
+  const project = { displayName: "Twin Oaks", memberProjectRefs: [ref] };
+  const thread = { ...ref, id: "oak", title: "Twin Oaks" };
+  const result = classifySidebarSearchMatches({
+    query: "Twin Oaks", allThreads: [thread], projectGroups: [project],
+  });
+  assert.deepEqual(result.projects, [project]);
+  assert.deepEqual(result.activeTopLevel.map(item => item.thread), [thread]);
+  assert.equal(result.totalCount, 2);
+});
+
+test("explicit PR searches exclude branch-only matches and retain exact links and title hits", () => {
+  const noise = { id: "beta", title: "Beta report", branch: "fix/alpha-2789/1572" };
+  const linked = { id: "fig", title: "Fig report", branchPullRequest: { number: 1572 } };
+  const multiple = { id: "pear", title: "Pear report", pullRequests: [{ number: 12 }, { number: 1572 }] };
+  const wrong = { ...noise, id: "wrong", linkedPullRequest: { number: 15720 } };
+  const matchedThreads = [noise, linked, multiple, wrong];
+  for (const query of ["#1572", "PR 1572"]) {
+    const titleHit = { id: "title", title: `Review ${query}` };
+    const result = classifySidebarSearchMatches({
+      query, matchedThreads, allThreads: [...matchedThreads, titleHit],
+    });
+    assert.deepEqual(result.activeTopLevel.map(item => item.thread), [linked, multiple, titleHit], query);
+  }
+});
+
 test("explicit reference matches respect project scope and plain queries ignore broad hits", () => {
-  const thread = { id: "one", title: "Review" };
-  const outside = { id: "two", title: "Outside" };
-  for (const query of ["#42", "PR 42", "issue #42", "org/repo#42", "ENG-42", "https://example.org/issues/42"]) {
+  const thread = {
+    id: "one", title: "Review",
+    linkedPullRequest: { number: 42, repository: "org/repo", url: "https://example.org/pull/42" },
+    issues: [{ displayKey: "#42", url: "https://example.org/issues/42" }, { displayKey: "ENG-42" }],
+  };
+  const outside = { ...thread, id: "two" };
+  const noise = { id: "three", title: "Unrelated", branch: "fix/ENG-42" };
+  for (const query of [
+    "#42", "PR 42", "issue #42", "org/repo#42", "ENG-42",
+    "https://example.org/issues/42", "https://example.org/pull/42/files#diff",
+  ]) {
     assert.equal(sidebarReferenceQuery(query), query);
-    const result = classifySidebarSearchMatches({ query, allThreads: [thread], matchedThreads: [thread, outside] });
+    const result = classifySidebarSearchMatches({
+      query, allThreads: [thread, noise], matchedThreads: [thread, outside, noise],
+    });
     assert.deepEqual(result.activeTopLevel.map(x => x.thread), [thread]);
   }
   assert.equal(sidebarReferenceQuery("burns"), "");
