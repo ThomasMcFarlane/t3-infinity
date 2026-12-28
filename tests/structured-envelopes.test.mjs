@@ -268,6 +268,34 @@ test("timeline, queue, predicate and rail use persisted data without accessing m
   }
 });
 
+test("mo-b872l4: answered question blocks expose project, orchestrator, subthread, and Momento links", () => {
+  const jsx = { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
+  const parsed = {
+    kind: "momento-question-answered",
+    title: "Choose a rollout",
+    questionId: "moq-answered",
+    answerSummary: "eu3",
+    envelope: {
+      schema: "t3.event.v1",
+      kind: "momento.question.answered",
+      fields: {
+        project: { name: "Infinity" },
+        environmentId: "hq0",
+        orchestrator_thread_id: "orch-2",
+        thread_id: "child-2",
+        question_url: "https://momento.example/questions/moq-answered",
+      },
+    },
+    rows: [],
+  };
+  const tree = SystemEventRow({ React: { useState: (value) => [value, () => {}] }, jsx, parsed });
+  const output = JSON.stringify(tree);
+  assert.match(output, /Infinity/);
+  assert.match(output, /orch-2/);
+  assert.match(output, /child-2/);
+  assert.match(output, /momento\.example/);
+});
+
 test("R1: row metadata wins over conflicting message data before upstream attribution", () => {
   const row = {
     kind: "message", metadata: { envelope: event },

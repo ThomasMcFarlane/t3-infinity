@@ -32,6 +32,7 @@ import {
   subscribeTranscriptJump,
   updateTranscriptCardStatus,
 } from "../src/transcript-cards.mjs";
+import { normaliseQuestionBlockMetadata } from "../src/question-block-links.mjs";
 
 function makeFakeDoc() {
   function createEl(tag, ns = null) {
@@ -274,6 +275,46 @@ test("buildTranscriptCardElement creates XSS-safe question and approval cards wi
   updateTranscriptCardStatus(aEl, "Approved");
   assert.equal(aEl.getAttribute("data-t3-card-status"), "Approved");
   assert.equal(aEl.querySelector("[data-t3-card-status-badge]").textContent, "Approved");
+});
+
+test("mo-b872l4: open question cards render project fallback, distinct thread links, and safe Momento link", () => {
+  const doc = makeFakeDoc();
+  const card = buildTranscriptCardElement(doc, {
+    kind: "question",
+    id: "moq-open",
+    title: "Choose a region",
+    status: "Open",
+    envelope: {
+      project: { id: "p-1", name: "Infinity" },
+      environmentId: "hq0",
+      orchestrator_thread_id: "orch-1",
+      thread_id: "child-1",
+      question_url: "https://momento.example/questions/moq-open",
+    },
+  });
+  assert.ok(card.querySelector(".t3-question-block-project-fallback"));
+  assert.equal(card.querySelector(".t3-question-block-project-name").textContent, "Infinity");
+  const links = card.querySelectorAll(".t3-question-block-link");
+  assert.equal(links.length, 3);
+  assert.equal(links[0].getAttribute("href"), "t3-thread://v2/hq0/orch-1");
+  assert.equal(links[1].getAttribute("href"), "t3-thread://v2/hq0/child-1");
+  assert.equal(links[2].getAttribute("href"), "https://momento.example/questions/moq-open");
+  assert.equal(links[2].getAttribute("rel"), "noopener noreferrer");
+});
+
+test("mo-b872l4: same orchestrator and child thread deduplicate, unsafe Momento URLs are rejected", () => {
+  const metadata = normaliseQuestionBlockMetadata({
+    project: { name: "Infinity" },
+    environmentId: "hq0",
+    orchestrator_thread_id: "same",
+    thread_id: "same",
+    url: "javascript:alert(1)",
+  });
+  assert.equal(metadata.links.length, 1);
+  assert.equal(metadata.links[0].label, "Orchestrator");
+  assert.equal(metadata.questionUrl, null);
+  const unsafe = normaliseQuestionBlockMetadata({ url: "data:text/html,alert(1)" });
+  assert.equal(unsafe.links.length, 0);
 });
 
 test("requestOpenPillItem delivers direct-open payload to subscribers", () => {

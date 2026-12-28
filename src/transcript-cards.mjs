@@ -17,6 +17,7 @@ import {
   STATUS_TONE_MAP, TERMINAL_STATUS_LABELS, normaliseStatusLabel, normaliseKeyPart,
   isGroupedListProps, isToolToggleElement, currentFiber,
 } from "./transcript-card-common.mjs";
+import { appendQuestionBlockLinks, normaliseQuestionBlockMetadata } from "./question-block-links.mjs";
 
 const DEFAULT_JUMP_TTL_MS = 12_000;
 const DEFAULT_JUMP_TIMEOUT_MS = 8_000;
@@ -230,7 +231,13 @@ function createSvgIcon(doc, kind) {
  */
 const cardClickMeta = new WeakMap();
 
-export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatKey = null } = {}) {
+export function buildTranscriptCardElement(doc, card, {
+  onOpenItem = null,
+  chatKey = null,
+  projectLookup = null,
+  faviconCache = null,
+  resolvedFavicons = null,
+} = {}) {
   if (!doc || !card) return null;
   const kind = card.kind === "approval" ? "approval" : "question";
   const status = normaliseStatusLabel(card.status, "Open");
@@ -274,6 +281,14 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
     idEl.className = "t3-transcript-card-id";
     idEl.textContent = card.id;
     body.appendChild(idEl);
+  }
+
+  if (kind === "question") {
+    appendQuestionBlockLinks(doc, body, normaliseQuestionBlockMetadata(card, {
+      projectLookup,
+      faviconCache,
+      resolvedFavicons,
+    }));
   }
 
   const badgeEl = doc.createElement("span");
@@ -1232,7 +1247,7 @@ function findMatchingExistingCardHostForRawNode(node, detected, root = null) {
   return hostMatches(candidateHost, { allowAdditionalRawNode: true }) ? candidateHost : null;
 }
 
-function enrichExistingRowCard(cardEl, detected) {
+function enrichExistingRowCard(cardEl, detected, linkOptions = {}) {
   if (!cardEl || !detected) return;
   const nextKind = detected.kind === "approval" ? "approval" : (detected.kind === "question" ? "question" : null);
   const currentKind = cardEl.getAttribute?.("data-t3-transcript-card") ?? null;
@@ -1295,6 +1310,11 @@ function enrichExistingRowCard(cardEl, detected) {
       envelope: detected.envelope ?? prevMeta?.envelope,
       openable: typeof detected.openable === "boolean" ? detected.openable : (prevMeta?.openable ?? null),
     });
+  }
+  if (nextKind === "question" && !cardEl.querySelector?.(".t3-question-block-links")) {
+    const bodyEl = cardEl.querySelector?.(".t3-transcript-card-body");
+    if (bodyEl) appendQuestionBlockLinks(cardEl.ownerDocument ?? globalThis.document, bodyEl,
+      normaliseQuestionBlockMetadata(detected, linkOptions));
   }
   const currentStatus = cardEl.getAttribute?.("data-t3-card-status") || "Open";
   if (detected.status && detected.status !== currentStatus && (currentStatus === "Open" || TERMINAL_STATUS_LABELS.has(detected.status))) {
@@ -1380,6 +1400,7 @@ function getCardSourceKeyFromNode(node, root) {
  */
 export function enhanceTranscriptContainer(root, {
   doc = globalThis.document, liveState = null, onOpenItem = null, chatKey = null, dirtyRows = null,
+  projectLookup = null, faviconCache = null, resolvedFavicons = null,
 } = {}) {
   if (!root || !doc || typeof root.querySelectorAll !== "function") return 0;
   let enhancedCount = 0;
@@ -1564,7 +1585,7 @@ export function enhanceTranscriptContainer(root, {
     const existingRowHost = findMatchingExistingCardHostForRawNode(node, detected, root);
     if (existingRowHost) {
       const existingRowCard = existingRowHost.querySelector?.("[data-t3-transcript-card]") ?? null;
-      enrichExistingRowCard(existingRowCard, detected);
+      enrichExistingRowCard(existingRowCard, detected, { projectLookup, faviconCache, resolvedFavicons });
       if (existingRowCard && detected.id) {
         if (!cardsById.has(detected.id)) cardsById.set(detected.id, []);
         if (!cardsById.get(detected.id).includes(existingRowCard)) {
@@ -1582,7 +1603,13 @@ export function enhanceTranscriptContainer(root, {
       continue;
     }
 
-    const cardEl = buildTranscriptCardElement(doc, detected, { onOpenItem, chatKey: nodeChatKey });
+    const cardEl = buildTranscriptCardElement(doc, detected, {
+      onOpenItem,
+      chatKey: nodeChatKey,
+      projectLookup,
+      faviconCache,
+      resolvedFavicons,
+    });
     if (!cardEl) continue;
 
     const host = doc.createElement("div");

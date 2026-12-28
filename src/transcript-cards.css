@@ -144,6 +144,90 @@
   color: var(--muted-foreground, rgba(128, 128, 128, 0.9));
 }
 
+.t3-question-block-links {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--muted-foreground, rgba(128, 128, 128, 0.9));
+  font-size: 0.72rem;
+  line-height: 1.2;
+}
+
+.t3-question-block-project,
+.t3-question-block-link {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  gap: 0.25rem;
+}
+
+.t3-question-block-project {
+  font-weight: 600;
+}
+
+.t3-question-block-project-name,
+.t3-question-block-link > span:last-child {
+  min-width: 0;
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.t3-question-block-project-icon,
+.t3-question-block-project-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 1rem;
+  height: 1rem;
+  border-radius: 0.25rem;
+  object-fit: cover;
+}
+
+.t3-question-block-project-fallback {
+  background: var(--muted, rgba(128, 128, 128, 0.2));
+  color: var(--foreground, inherit);
+  font-size: 0.62rem;
+  font-weight: 700;
+}
+
+.t3-question-block-link {
+  color: var(--muted-foreground, rgba(128, 128, 128, 0.9));
+  text-decoration: none;
+}
+
+.t3-question-block-link:hover,
+.t3-question-block-link:focus-visible {
+  color: var(--foreground, inherit);
+  text-decoration: underline;
+}
+
+.t3-question-block-link-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  width: 0.875rem;
+  height: 0.875rem;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.8rem;
+  line-height: 1;
+}
+
+.t3-question-block-link--momento .t3-question-block-link-icon {
+  color: #f59e0b;
+}
+
+.t3-question-block-link--thread .t3-question-block-link-icon {
+  color: #60a5fa;
+}
+
 .t3-transcript-card-status {
   flex: 0 0 auto;
   display: inline-flex;
@@ -268,5 +352,12 @@
   }
   .t3-transcript-card-id {
     max-width: 100%;
+  }
+  .t3-question-block-links {
+    width: 100%;
+  }
+  .t3-question-block-project-name,
+  .t3-question-block-link > span:last-child {
+    max-width: min(11rem, 42vw);
   }
 }

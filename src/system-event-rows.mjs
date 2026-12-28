@@ -3,6 +3,7 @@
 import { readEventEnvelope, readPartialAnswer } from "./structured-envelopes.mjs";
 import { parseLegacyEvent, parsePartialAnswer } from "./legacy/system-event-rows.mjs";
 import { answeredEvent, promptLabel, summariseAnswers } from "./event-answers.mjs";
+import { normaliseQuestionBlockMetadata, questionBlockLinksJsx } from "./question-block-links.mjs";
 
 export { getMessageOriginMeta } from "./legacy/system-event-rows.mjs";
 export { summariseAnswers };
@@ -101,6 +102,9 @@ export function SystemEventRow({
     ? parsed.questionId
     : "";
   const answerSummary = isQuestionAnswered ? parsed.answerSummary : "";
+  const questionLinks = isQuestionAnswered
+    ? questionBlockLinksJsx(jsx, normaliseQuestionBlockMetadata(parsed))
+    : null;
 
   const iconNode = isQuestionAnswered ? jsxFn("span", {
     className: "t3-transcript-card-icon t3-answered-icon",
@@ -198,6 +202,7 @@ export function SystemEventRow({
       children: headerChildren,
     }),
   ];
+  if (questionLinks) pillChildren.push(questionLinks);
 
   if (expanded) {
     pillChildren.push(
