@@ -55,23 +55,12 @@ export function createInbox(
       try {
         const items = await client.listQuestions({ status: "open" }, signal);
         if (signal.aborted) return;
-        if (!Array.isArray(items) || items.some((q) =>
-          typeof q?.id !== "string" || !q.id.trim() ||
-          (q.status !== undefined && (typeof q.status !== "string" || !q.status.trim()))
-        )) {
-          throw new Error("Invalid inbox");
-        }
-        const open = filter(items, { scope: "inbox" }).filter(
-          (q) => q.id && (!q.status || q.status === "open"),
+        // Publish only a complete snapshot. Even merging a partial read can
+        // replace a cached question with an incomplete version of the same id.
+        if (items?.__fetchMeta?.truncated) throw new Error("Incomplete inbox");
+        const open = filter(items, { scope: "inbox", requireValidRows: true }).filter(
+          (q) => q.status === undefined || q.status === "open",
         );
-        // The shared client walks cursors and deduplicates ids. A partial page
-        // cannot authoritatively remove questions from other projects.
-        if (items.__fetchMeta?.truncated) {
-          const merged = new Map(snapshot.questions.map((q) => [q.id, q]));
-          for (const q of open) if (!settled.has(q.id)) merged.set(q.id, q);
-          publish({ ...snapshot, questions: Array.from(merged.values()) });
-          throw new Error("Incomplete inbox");
-        }
         const ids = new Set(open.map((q) => q.id));
         for (const id of settled) if (!ids.has(id)) settled.delete(id);
         attempt = 0;

@@ -1278,7 +1278,11 @@ test("mo-b2j0lj: only well-formed question pages can complete an inbox read", as
     { items: [], next_cursor: 42 }, { items: [], nextCursor: {} }, { items: [], next_cursor: " " },
     { items: [], has_more: "true" }, { items: [], hasMore: 0 }, { items: [], has_more: null },
     { items: [], total: "2" }, { items: [], total: -1 }, { items: [], total: 0.5 },
-    ...[{}, null, 1, false, " "].map((status) => [{ id: "one", status }]),
+    ...[{}, null, 1, false, " ", "not-a-status"].map((status) => [{ id: "one", status }]),
+    ...[{}, null, 1, false, " "].map((title) => [{ id: "one", title }]),
+    ...[{ project: {} }, { thread_key: [] }, { created_at: 123 }, { prompts: {} },
+      { prompts: [{ id: "p", prompt: {} }] }, { prompts: [{ id: "p", options: [null] }] },
+      { approval: { controls: [null] } }].map((fields) => [{ id: "one", ...fields }]),
   ]) {
     await assert.rejects(client.listQuestions(), /Invalid Momento questions page/);
   }
@@ -1287,6 +1291,43 @@ test("mo-b2j0lj: only well-formed question pages can complete an inbox read", as
     assert.deepEqual(questions, []);
     assert.equal(questions.__fetchMeta.complete, true);
   }
+});
+
+test("mo-b2j0lj: question reads require HTTP 200 and a consistent total across distinct ids", async () => {
+  const one = { id: "one", title: "First", project: null, status: "open" };
+  const two = { id: "two", title: "Second", status: "answered" };
+  const first = { items: [one], next_cursor: "next", total: 2 };
+  let pages;
+  let status = 200;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async () => Response.json(pages.shift(), { status: pages.length ? 200 : status }),
+  });
+  for (pages of [
+    [first, { items: [] }],
+    [first, { items: [one] }],
+    [first, { items: [two], total: 3 }],
+    [first, { items: [two], total: 1 }],
+    [{ items: [one], total: 0 }],
+    [{ items: [one], total: 2, has_more: false }],
+    [{ ...first, total: 1 }, { items: [] }],
+    [{ ...first, has_more: false }, { items: [two] }],
+  ]) {
+    await assert.rejects(client.listQuestions(), /Invalid Momento questions/);
+  }
+  for (status of [201, 206]) {
+    for (pages of [[{ items: [] }], [first, { items: [two] }]]) {
+      await assert.rejects(client.listQuestions(), { status });
+    }
+  }
+  status = 200;
+  pages = [first, { items: [one, two] }];
+  assert.deepEqual(await client.listQuestions(), [one, two]);
+  const terminal = ["answered", "cancelled_by_agent", "dismissed_by_user", "expired"]
+    .map((status) => ({ id: status, status }));
+  pages = [{ items: terminal }];
+  assert.deepEqual(await client.listQuestions(), terminal);
 });
 
 test("mo-b2j0lj: a busy stream cannot amplify question GET retries or erase mobile snapshots", async (t) => {

@@ -24,7 +24,14 @@ export function isMomentoAuthError(err) {
   return err?.code === "auth_backoff" || status === 401 || status === 403;
 }
 
+class InvalidQuestionPageError extends Error {
+  constructor() {
+    super("Invalid Momento questions page");
+  }
+}
+
 export function isTransientMomentoSyncError(err) {
+  if (err instanceof InvalidQuestionPageError) return false;
   if (!err || isMomentoAuthError(err) || err?.name === "AbortError") return false;
   const status = typeof err?.status === "number" ? err.status : null;
   if (status === null) return true;
@@ -979,6 +986,52 @@ export function hasConflictingQuestionEnvs(q, candRefs = null) {
   return extractQuestionDeclaredEnvs(q, candRefs).size > 1;
 }
 
+// Compact list rows may omit detail fields. Validate supplied values before
+// scoping so that a broken row cannot disappear as if it had been answered.
+const QUESTION_STATUSES = new Set(["open", "answered", "cancelled_by_agent", "dismissed_by_user", "expired"]);
+const nonBlank = (value) => typeof value === "string" && value.trim().length > 0;
+const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const optionalText = (value) => value == null || typeof value === "string";
+const optionalBoolean = (value) => value === undefined || typeof value === "boolean";
+const optionalList = (value, valid) => value === undefined || (Array.isArray(value) && value.every(valid));
+
+function validQuestionOption(option) {
+  return nonBlank(option?.id) && nonBlank(option.label)
+    && optionalText(option.description) && optionalText(option.warning)
+    && optionalBoolean(option.recommended);
+}
+
+function validQuestionPrompt(prompt) {
+  return nonBlank(prompt?.id)
+    && (prompt.prompt === undefined || nonBlank(prompt.prompt))
+    && optionalText(prompt.header)
+    && optionalBoolean(prompt.multi_select) && optionalBoolean(prompt.allow_free_text)
+    && (prompt.markdown_review == null || nonBlank(prompt.markdown_review.content))
+    && optionalList(prompt.options, validQuestionOption);
+}
+
+function validQuestionApproval(approval) {
+  return isRecord(approval)
+    && [approval.action, approval.title, approval.summary, approval.expires_at, approval.expiry].every(optionalText)
+    && optionalList(approval.controls, (control) => nonBlank(control?.type));
+}
+
+function validateQuestionRows(items) {
+  if (!Array.isArray(items)) throw new InvalidQuestionPageError();
+  for (const row of items) {
+    if (!nonBlank(row?.id)
+      || (row.status !== undefined && !QUESTION_STATUSES.has(row.status))
+      || (row.title !== undefined && !nonBlank(row.title))
+      || ![row.project, row.issue_id, row.thread_key, row.thread_link, row.environment_id,
+        row.created_at, row.updated_at, row.context, row.severity, row.expires_at, row.expiry].every(optionalText)
+      || !optionalList(row.prompts, validQuestionPrompt)
+      || (row.host_context != null && (!isRecord(row.host_context) || !optionalText(row.host_context.chat_key)))
+      || (row.approval != null && !validQuestionApproval(row.approval))) {
+      throw new InvalidQuestionPageError();
+    }
+  }
+}
+
 /**
  * Fail-closed question scoping matching Momento's `filterQuestionsByScope`.
  * - `inbox` / `all`: returns all questions.
@@ -988,6 +1041,7 @@ export function hasConflictingQuestionEnvs(q, candRefs = null) {
  */
 export function filterQuestionsByScope(questions, {
   scope = "thread",
+  requireValidRows = false,
   projectKey = null,
   projectAliases = [],
   routedProjects = [],
@@ -998,6 +1052,7 @@ export function filterQuestionsByScope(questions, {
   subtaskThreadKeys = [],
   issueIds = undefined,
 } = {}) {
+  if (requireValidRows) validateQuestionRows(questions);
   if (!Array.isArray(questions) || questions.length === 0) return [];
   const normScope = typeof scope === "string" ? scope.trim().toLowerCase() : "thread";
   if (normScope === "inbox" || normScope === "all") {
@@ -3444,7 +3499,13 @@ export function createMomentoApiClient({
     return readJsonResponse(await authedFetch(path, options));
   }
 
-  async function readJsonResponse(response) {
+  async function readJsonResponse(response, expectedStatus) {
+    if (response.ok && expectedStatus !== undefined && response.status !== expectedStatus) {
+      const err = new Error(`HTTP ${response.status}`);
+      err.status = response.status;
+      try { await response.body?.cancel?.(); } catch { /* no usable response */ }
+      throw err;
+    }
     const raw = await response.text();
     let parsed = null;
     if (raw) {
@@ -3468,13 +3529,14 @@ export function createMomentoApiClient({
 
   function questionPageItems(data) {
     const items = Array.isArray(data) ? data : data?.items;
-    const nonBlank = (value) => typeof value === "string" && value.trim().length > 0;
-    if (data?.error || !Array.isArray(items)
-      || items.some((row) => !nonBlank(row?.id) || (row.status !== undefined && !nonBlank(row.status)))
+    validateQuestionRows(items);
+    if (data.error
       || [data.next_cursor, data.nextCursor].some((value) => value != null && !nonBlank(value))
-      || [data.has_more, data.hasMore].some((value) => value !== undefined && typeof value !== "boolean")
+      || ![data.has_more, data.hasMore].every(optionalBoolean)
+      || (data.next_cursor !== undefined && data.nextCursor !== undefined && data.next_cursor !== data.nextCursor)
+      || (data.has_more !== undefined && data.hasMore !== undefined && data.has_more !== data.hasMore)
       || (data.total !== undefined && (!Number.isSafeInteger(data.total) || data.total < 0))) {
-      throw new Error("Invalid Momento questions page");
+      throw new InvalidQuestionPageError();
     }
     return items;
   }
@@ -3495,51 +3557,40 @@ export function createMomentoApiClient({
       const seenCursors = new Set();
       const collected = [];
       let cursor = null;
+      let total;
       let truncated = false;
 
       for (let page = 0; ; page += 1) {
         const params = new URLSearchParams(baseParams);
         if (cursor) params.set("cursor", cursor);
         const qs = params.toString();
-        const data = await authedJson(`/api/v1/questions${qs ? `?${qs}` : ""}`, {
+        const response = await authedFetch(`/api/v1/questions${qs ? `?${qs}` : ""}`, {
           method: "GET",
           signal: transport,
           onEarlyError: notifyEarlyError,
         });
         // Only a valid empty page can remove cached questions. Reject the
         // whole read if even a later cursor returns a broken response.
+        const data = await readJsonResponse(response, 200);
         const pageItems = questionPageItems(data);
+        total ??= data.total;
+        if (data.total !== undefined && data.total !== total) throw new InvalidQuestionPageError();
         let addedCount = 0;
         for (const item of pageItems) {
-          const id = item?.id;
-          if (id && seenIds.has(id)) continue;
-          if (id) seenIds.add(id);
+          if (seenIds.has(item.id)) continue;
+          seenIds.add(item.id);
           collected.push(normalizeMomentoQuestion(item));
           addedCount += 1;
         }
         const nextCursor = (data.next_cursor ?? data.nextCursor)?.trim();
-        const hasExplicitTotal = data.total !== undefined;
-        const serverIndicatesMore = Boolean(
-          data?.has_more === true
-          || data?.hasMore === true
-          || (hasExplicitTotal && collected.length < data.total),
-        );
-        const serverExplicitlyDone = Boolean(
-          !serverIndicatesMore
-          && (
-            data?.has_more === false
-            || data?.hasMore === false
-            || (hasExplicitTotal && collected.length >= data.total)
-          ),
-        );
-        if (pageItems.length === 0) {
-          if (nextCursor || serverIndicatesMore) {
-            truncated = true;
-          }
-          break;
+        const hasMore = data.has_more ?? data.hasMore;
+        if ((nextCursor && hasMore === false)
+          || (total !== undefined && (collected.length > total
+            || (collected.length === total && (nextCursor || hasMore))))) {
+          throw new InvalidQuestionPageError();
         }
         if (nextCursor) {
-          if (nextCursor === cursor || seenCursors.has(nextCursor) || addedCount === 0) {
+          if (seenCursors.has(nextCursor) || addedCount === 0) {
             truncated = true;
             break;
           }
@@ -3547,14 +3598,11 @@ export function createMomentoApiClient({
           cursor = nextCursor;
           continue;
         }
-        if (
-          serverIndicatesMore
-          || (!serverExplicitlyDone && page === 0 && !nextCursor && pageItems.length >= effectiveLimit)
-        ) {
-          truncated = true;
-        }
+        truncated = hasMore === true
+          || (total === undefined && hasMore === undefined && page === 0 && pageItems.length >= effectiveLimit);
         break;
       }
+      if (total !== undefined && collected.length !== total) throw new InvalidQuestionPageError();
       Object.defineProperty(collected, "__fetchMeta", {
         value: Object.freeze({
           complete: !truncated,

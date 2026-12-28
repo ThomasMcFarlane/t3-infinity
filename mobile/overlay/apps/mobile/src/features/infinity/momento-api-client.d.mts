@@ -113,7 +113,7 @@ export function parseThreadRef(
 export function extractThreadIdFromLink(link: string): string | null;
 export function filterQuestionsByScope(
   questions: Question[],
-  options: Context & { subtaskThreadKeys?: string[]; issueIds?: string[] },
+  options: Context & { subtaskThreadKeys?: string[]; issueIds?: string[]; requireValidRows?: boolean },
 ): Question[];
 export function isApprovalQuestion(question: Question): boolean;
 export function isTransientMomentoSyncError(error: unknown): boolean;

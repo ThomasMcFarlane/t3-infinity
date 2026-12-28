@@ -110,7 +110,7 @@ test("a paused or truncated sync preserves the global count and retry uses a fre
   const f = fixture(() => result);
   const stop = f.store.start();
   await flushed();
-  result = Object.assign([], { __fetchMeta: { truncated: true } });
+  result = Object.assign([{ id: "one", title: "Partial" }], { __fetchMeta: { truncated: true } });
   f.live();
   await flushed();
   assert.ok(f.store.getSnapshot().paused);
@@ -287,7 +287,8 @@ test("invalid reads across screens preserve the previous snapshot until a comple
   const stop = f.store.start();
   try {
     await flushed();
-    for (result of [null, {}, { error: "unavailable" }, [null], [{ id: "" }], [{ id: "one", status: {} }]]) {
+    for (result of [null, {}, { error: "unavailable" }, [null], [{ id: "" }], [{ id: "one", status: {} }],
+      [{ id: "one", status: "not-a-status" }], [{ id: "one", title: {} }]]) {
       f.poll();
       await flushed();
       assert.deepEqual(f.store.getSnapshot().questions, questions);
@@ -305,12 +306,14 @@ test("invalid reads across screens preserve the previous snapshot until a comple
 test("a malformed final page cannot replace the cached Chats and thread snapshot", async () => {
   const { createMomentoApiClient } = await import("../../src/momento-api-client.mjs");
   let page = { items: questions };
+  let total;
+  let status = 200;
   const client = createMomentoApiClient({
     origin: "https://momento.example",
     tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
-    fetchImpl: async (url) => Response.json(new URL(url).searchParams.has("cursor")
-      ? page
-      : { items: [{ id: "new" }], next_cursor: "next" }),
+    fetchImpl: async (url) => new URL(url).searchParams.has("cursor")
+      ? Response.json(page, { status })
+      : Response.json({ items: [{ id: "new" }], next_cursor: "next", total }),
   });
   const f = fixture((signal) => client.listQuestions({}, signal));
   let chats, thread;
@@ -321,11 +324,16 @@ test("a malformed final page cannot replace the cached Chats and thread snapshot
     await flushed();
     assert.deepEqual(chats.questions, [{ id: "new" }, ...questions]);
     const cached = chats.questions;
-    for (page of [
-      { items: [], next_cursor: 42 },
-      { items: [], has_more: "true", total: "2" },
-      { items: [{ id: "one", status: {} }] },
-      { items: [questions[0]], nextCursor: false },
+    for ([page, total, status = 200] of [
+      [{ items: [], next_cursor: 42 }],
+      [{ items: [], has_more: "true", total: "2" }],
+      [{ items: [{ id: "one", status: {} }] }],
+      [{ items: [questions[0]], nextCursor: false }],
+      [{ items: [{ id: "one", status: "not-a-status" }] }],
+      [{ items: [{ id: "one", title: {} }] }],
+      [{ items: [] }, 2],
+      [{ items: [questions[0]], total: 2 }, 3],
+      [{ items: [] }, undefined, 206],
     ]) {
       f.poll();
       await flushed();
@@ -333,6 +341,7 @@ test("a malformed final page cannot replace the cached Chats and thread snapshot
       assert.equal(chats.questions, cached);
       assert.ok(chats.paused);
     }
+    status = 200;
     page = { items: [], next_cursor: null, has_more: false };
     f.poll();
     await flushed();
