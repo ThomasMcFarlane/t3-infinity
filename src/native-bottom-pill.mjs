@@ -9467,6 +9467,11 @@ export function NativeBottomPill({
     const startedUrls = [];
     for (const url of needed) {
       fetchedIconAttemptedRef.current.add(url);
+      while (fetchedIconAttemptedRef.current.size > 128) {
+        const oldest = fetchedIconAttemptedRef.current.values().next().value;
+        if (oldest === undefined) break;
+        fetchedIconAttemptedRef.current.delete(oldest);
+      }
       startedUrls.push(url);
       void client.fetchProjectIconDataUri(url, ac.signal).then((dataUri) => {
         if (ac.signal.aborted) {
@@ -9475,14 +9480,30 @@ export function NativeBottomPill({
         }
         setResolvedIconDataUris((prev) => {
           if (prev[url] === dataUri) return prev;
-          return { ...prev, [url]: dataUri };
+          const next = { ...prev, [url]: dataUri };
+          const keys = Object.keys(next);
+          if (keys.length > 64) {
+            const trimmed = {};
+            for (const k of keys.slice(keys.length - 64)) trimmed[k] = next[k];
+            return trimmed;
+          }
+          return next;
         });
       }).catch(() => {
         if (ac.signal.aborted) {
           fetchedIconAttemptedRef.current.delete(url);
           return;
         }
-        setResolvedIconDataUris((prev) => ({ ...prev, [url]: null }));
+        setResolvedIconDataUris((prev) => {
+          const next = { ...prev, [url]: null };
+          const keys = Object.keys(next);
+          if (keys.length > 64) {
+            const trimmed = {};
+            for (const k of keys.slice(keys.length - 64)) trimmed[k] = next[k];
+            return trimmed;
+          }
+          return next;
+        });
       });
     }
     return () => {
@@ -9652,6 +9673,11 @@ export function NativeBottomPill({
     const ac = typeof AbortController === "function" ? new AbortController() : null;
     let settled = false;
     hydratingQuestionAttemptedRef.current.add(activeHydrationQuestionId);
+    while (hydratingQuestionAttemptedRef.current.size > 256) {
+      const oldest = hydratingQuestionAttemptedRef.current.values().next().value;
+      if (oldest === undefined) break;
+      hydratingQuestionAttemptedRef.current.delete(oldest);
+    }
     if (ac) hydratingQuestionAbortRef.current.set(activeHydrationQuestionId, ac);
     setHydratingQuestionIds((prev) => (prev[activeHydrationQuestionId] ? prev : { ...prev, [activeHydrationQuestionId]: true }));
     setHydrationFailedById((prev) => {

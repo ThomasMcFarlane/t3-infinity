@@ -1238,6 +1238,7 @@ export function createReloadGuard({
               if (isEditableMutationTarget(target)) return false;
               const el = target.nodeType === 1 ? target : target.parentElement ?? null;
               if (el?.closest?.("[data-timeline-row-id]")) return false;
+              if (el?.closest?.(".t3-composer-voice-dock, [data-t3-voice-status-docked]")) return false;
               return true;
             });
             if (!hasRelevantMutation) return;
