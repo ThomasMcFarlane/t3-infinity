@@ -86,6 +86,7 @@ function appendToMultiMap(map, key, value) {
 
 export function buildProjectLookup(projects) {
   const byId = new Map();
+  const byIdAll = new Map();
   const byKeyLower = new Map();
   const byTitleLower = new Map();
   const byRepoLower = new Map();
@@ -95,7 +96,10 @@ export function buildProjectLookup(projects) {
 
   for (const project of Array.isArray(projects) ? projects : []) {
     if (!project || typeof project !== "object") continue;
-    if (project.id) byId.set(String(project.id), project);
+    if (project.id) {
+      byId.set(String(project.id), project);
+      appendToMultiMap(byIdAll, String(project.id), project);
+    }
     const key = projectKeyForProject(project);
     if (key) {
       const lower = key.toLowerCase();
@@ -114,7 +118,13 @@ export function buildProjectLookup(projects) {
     }
   }
 
-  function findAll({ projectId = null, projectKey = null, sourceId = null, label = null } = {}) {
+  function findAll({ environmentId = null, projectId = null, projectKey = null, sourceId = null, label = null } = {}) {
+    if (environmentId && projectId) {
+      const projects = byIdAll.get(String(projectId)) ?? [];
+      // Older snapshots omit environmentId. Only trust an unambiguous match.
+      if (projects.length === 1 && !projects[0].environmentId) return projects;
+      return projects.filter(project => project.environmentId === environmentId);
+    }
     const collect = (items) => {
       const out = [];
       const seen = new Set();
@@ -192,6 +202,7 @@ export function resolveProjectIconUrl({
   resolvedFavicons = null,
 }) {
   const query = {
+    environmentId: source?.environmentId ?? null,
     projectId: source?.projectId ?? null,
     projectKey: source?.projectKey ?? null,
     sourceId: source?.sourceId ?? null,
@@ -266,10 +277,11 @@ export function collectNeedsAttentionIds(attentionEntries, threadLookup, project
 
 function markerFromEnvelope(row, envelope, projectLookup) {
   const { source, summary } = envelope;
-  const project = projectLookup.byId.get(source.projectId);
+  const project = projectLookup.find(source);
   const projectKey = projectKeyForProject(project);
   return normaliseTimelineMarker({
-    sourceId: projectKey || `${source.environmentId}:${source.projectId}`,
+    sourceId: `${source.environmentId}:${source.projectId}`,
+    environmentId: source.environmentId,
     label: project?.title || projectKey || source.projectId,
     state: "seen",
     summary,
@@ -630,6 +642,7 @@ export function T3TranscriptRail({
       const src = turn.source;
       if (!src) continue;
       for (const proj of lookup.findAll({
+        environmentId: src.environmentId ?? null,
         projectId: src.projectId ?? null,
         projectKey: src.projectKey ?? null,
         sourceId: src.sourceId ?? null,

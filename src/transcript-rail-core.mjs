@@ -89,6 +89,8 @@ export function normaliseTimelineMarker(raw) {
   const iconUrl = isSafeIconUrl(rawIconUrl) ? rawIconUrl : null;
   return {
     sourceId: rawSourceId,
+    ...(typeof raw.environmentId === "string" && raw.environmentId.trim() && !UNSAFE_ID_PATTERN.test(raw.environmentId)
+      ? { environmentId: raw.environmentId.trim() } : {}),
     label,
     state,
     summary,

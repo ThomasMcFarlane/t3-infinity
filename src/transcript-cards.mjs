@@ -95,6 +95,10 @@ export function formatCardLabel(card) {
  */
 export function resolveCardStatus(card, liveState = null) {
   if (!card || typeof card !== "object") return "Open";
+  if (card.envelope) {
+    const persisted = normaliseStatusLabel(card.envelope.status, "Closed");
+    if (TERMINAL_STATUS_LABELS.has(persisted)) return persisted;
+  }
   if (!liveState || typeof liveState !== "object") {
     return normaliseStatusLabel(card.status, "Open");
   }
@@ -289,6 +293,7 @@ export function buildTranscriptCardElement(doc, card, { onOpenItem = null, chatK
 
   cardClickMeta.set(button, {
     title: card.title ?? "",
+    envelope: card.envelope,
     openable: typeof card.openable === "boolean"
       ? card.openable
       : (TERMINAL_STATUS_LABELS.has(status) ? false : null),
@@ -1280,6 +1285,7 @@ function enrichExistingRowCard(cardEl, detected) {
     const prevMeta = cardClickMeta.get(cardEl);
     cardClickMeta.set(cardEl, {
       title: detected.title,
+      envelope: detected.envelope ?? prevMeta?.envelope,
       openable: typeof detected.openable === "boolean" ? detected.openable : (prevMeta?.openable ?? null),
     });
   }
@@ -1329,14 +1335,14 @@ function readNodeEnvelope(node, root) {
   for (let current = node; current && current !== root; current = current.parentNode) {
     if (current !== node) {
       const toggles = current.querySelectorAll?.("button[aria-expanded], [role='button'][aria-expanded]");
-      if (toggles?.length > 1) break;
+      if (toggles && Array.from(toggles).filter(isToolToggleElement).length > 1) break;
     }
     for (const key of Object.keys(current)) {
       if (key === "__reactProps" || key.startsWith("__reactProps$")) {
         const props = current[key];
-        if (isGroupedListProps(props)) continue;
-        const card = readCardEnvelope(props);
-        if (card !== undefined) return card;
+        if (isGroupedListProps(props)) return undefined;
+        const card = readCardEnvelope(props, { ownedOnly: true });
+        if (card !== undefined || props?.part || props?.messagePart) return card;
       }
     }
     for (const key of Object.keys(current)) {
@@ -1345,9 +1351,9 @@ function readNodeEnvelope(node, root) {
       let fiber = currentFiber(current[key]);
       while (fiber) {
         const props = fiber.memoizedProps ?? fiber.pendingProps;
-        if (isGroupedListProps(props)) break;
-        const card = readCardEnvelope(props);
-        if (card !== undefined) return card;
+        if (isGroupedListProps(props)) return undefined;
+        const card = readCardEnvelope(props, { ownedOnly: true });
+        if (card !== undefined || props?.part || props?.messagePart) return card;
         if (props?.workEntry || props?.entry) break;
         fiber = fiber.return;
       }
@@ -1449,7 +1455,8 @@ export function enhanceTranscriptContainer(root, { doc = globalThis.document, li
       if (!cardsById.has(id)) cardsById.set(id, []);
       cardsById.get(id).push(cardEl);
     }
-    const nextStatus = resolveCardStatus({ kind, id, entryKey, status: currentStatus }, liveState);
+    const envelope = cardClickMeta.get(cardEl)?.envelope;
+    const nextStatus = resolveCardStatus({ kind, id, entryKey, status: currentStatus, envelope }, liveState);
     if (nextStatus !== currentStatus) {
       updateTranscriptCardStatus(cardEl, nextStatus);
     }

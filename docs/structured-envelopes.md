@@ -7,8 +7,9 @@ message prose, HTML, URLs, or JSON strings.
 ## `t3.card.v1`
 
 MCP `structuredContent`, a tool result's `structuredContent`, or a message
-part's `metadata.envelope` may contain this object. A `momento_card` part
-can also carry it in `data`.
+part's `metadata.envelope` may contain this object. Dynamic tools can wrap
+the result in `output.result.structuredContent`. A `momento_card` part can
+also carry it in `data`. Each mounted part reads only its own result.
 
 ```json
 {
@@ -27,12 +28,13 @@ can also carry it in `data`.
 `kind` is `question` or `approval`. The first six fields are required. The
 other fields are optional strings. A valid card envelope is authoritative and
 the transcript card consumer skips its legacy text, regex, and DOM scraping
-path.
+path. Pending lists cannot reopen a card with a terminal envelope status.
 
 ## `t3.event.v1`
 
-Persisted T3 message metadata stores the envelope at `message.envelope`,
-`item.envelope`, or `metadata.envelope`.
+The timeline and rail check the row, message, item and projected item in
+that order. Each can store the event in `envelope` or `metadata.envelope`.
+The source environment and project ID together identify the project.
 
 ```json
 {
@@ -63,7 +65,9 @@ non-finite numbers are rejected. Consumers render validated values as text.
 ## Legacy boundary
 
 The readers return a validated copy, `null` for an invalid envelope and
-`undefined` for absence. Only absence enables the frozen parsers in
+`undefined` for absence. Only absence enables general detection in
 `src/legacy/`. Historical MCP results with ordinary `structuredContent`
-and no T3 schema still use that path. Malformed envelopes never enable
+and no T3 schema still use that path. The older answer-only payload from
+the Answered UI has a separate compatibility reader. It uses the bridge
+header for missing question details. Unsupported versions never enable
 prose detection. No producer cutover date has been set.

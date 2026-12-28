@@ -4332,3 +4332,98 @@ test("R15: quoted JSON inside question string never overrides outer request ID o
   assert.ok(c2);
   assert.equal(c2.getAttribute("data-t3-card-id") || null, null);
 });
+
+const r1Question = {
+  schema: "t3.card.v1", kind: "question", title: "Choose region", status: "pending",
+  id: "moq-east", toolName: "momento__ask_user_question",
+};
+
+test("R1: an injected raw toggle never changes the observer's wrapper lookup", async () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("section");
+  const row = root.appendChild(doc.createElement("div"));
+  row.setAttribute("data-timeline-row-id", "expanded");
+  row.__reactProps$test = { workEntry: {
+    projectedItem: { item: { type: "dynamic_tool", output: { structuredContent: r1Question } } },
+  } };
+  const button = row.appendChild(doc.createElement("button"));
+  button.setAttribute("aria-expanded", "true");
+  const raw = row.appendChild(doc.createElement("pre"));
+  raw.textContent = "Tool result";
+  let rescan;
+  class Observer {
+    constructor(callback) { rescan = callback; }
+    observe() {}
+    disconnect() {}
+  }
+  const stop = startTranscriptCardObserver({ root, doc, MutationObserverImpl: Observer });
+  try {
+    const first = root.querySelector("[data-t3-transcript-card]");
+    assert.equal(first.getAttribute("data-t3-card-id"), r1Question.id);
+    const toggle = root.querySelector("[data-t3-card-raw-toggle]");
+    assert.ok(toggle);
+    for (const action of [() => {}, () => toggle.click(), () => toggle.click()]) {
+      action();
+      rescan();
+      await Promise.resolve();
+      assert.equal(root.querySelector("[data-t3-transcript-card]") === first, true);
+      assert.equal(root.querySelectorAll("[data-t3-card-host]").length, 1);
+      assert.equal(root.querySelector("[data-t3-card-raw-toggle]") === toggle, true);
+    }
+  } finally {
+    stop();
+  }
+});
+
+test("R1: prose and two sibling parts never share a card or an open action", () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("section");
+  const row = root.appendChild(doc.createElement("div"));
+  row.setAttribute("data-message-role", "assistant");
+  const parts = [
+    { type: "text", text: "A normal code sample." },
+    { type: "momento_card", data: r1Question },
+    { type: "momento_card", data: { ...r1Question, id: "moq-west" } },
+  ];
+  const parent = { memoizedProps: { message: { parts } } };
+  const boxes = parts.map(part => {
+    const box = row.appendChild(doc.createElement("div"));
+    const node = box.appendChild(doc.createElement(part.type === "text" ? "pre" : "button"));
+    if (part.data) node.setAttribute("aria-expanded", "false");
+    node.textContent = part.text ?? part.data.title;
+    node.__reactFiber$test = { memoizedProps: { part }, return: parent };
+    return box;
+  });
+  const opened = [];
+  enhanceTranscriptContainer(root, { doc, onOpenItem: item => opened.push(item.id) });
+  assert.equal(boxes[0].querySelector("pre").hidden, undefined);
+  assert.equal(boxes[0].querySelector("[data-t3-card-host]") === null, true);
+  for (const box of boxes.slice(1)) box.querySelector("[data-t3-transcript-card]").click();
+  assert.deepEqual(opened, ["moq-east", "moq-west"]);
+});
+
+test("R1: terminal envelopes resist stale pending questions and approvals across scans", () => {
+  for (const [kind, status, expected] of [
+    ["question", "answered", "Answered"], ["approval", "approved", "Approved"],
+    ["approval", "denied", "Declined"], ["approval", "expired", "Expired"],
+    ["question", "cancelled", "Closed"],
+  ]) {
+    const doc = makeFakeDoc();
+    const root = doc.createElement("section");
+    const node = root.appendChild(doc.createElement("pre"));
+    const id = kind === "approval" ? "moa-east" : r1Question.id;
+    const data = { ...r1Question, id, kind, status };
+    node.__reactProps$test = { structuredContent: data };
+    const liveState = { regularQuestions: [{ id }], momentoApprovals: [{ id, status: "pending" }] };
+    const options = { doc, liveState, onOpenItem: () => assert.fail("opened terminal card") };
+    assert.equal(resolveCardStatus(detectTranscriptCard("", node.__reactProps$test), liveState), expected);
+    enhanceTranscriptContainer(root, options);
+    const button = root.querySelector("[data-t3-transcript-card]");
+    for (const stale of [liveState, { resolvedStatuses: new Map([[id, "open"]]) }]) {
+      enhanceTranscriptContainer(root, { ...options, liveState: stale });
+      assert.equal(button.getAttribute("data-t3-card-status"), expected);
+      assert.equal(button.getAttribute("data-t3-card-openable"), "false");
+      button.click();
+    }
+  }
+});

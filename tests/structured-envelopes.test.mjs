@@ -116,6 +116,26 @@ test("event envelope source attribution wins over misleading message prose", () 
   assert.equal(entries[0].text, "Rollout choice received");
 });
 
+test("R1: environment and project together determine the rail label, identity and icon", () => {
+  const local = { id: event.source.projectId, environmentId: "hq0", title: "East", iconUrl: "/east.png" };
+  const remote = { ...local, environmentId: "hq1", title: "West", iconUrl: "/west.png" };
+  const rows = [local, remote].map(({ environmentId }) => ({
+    kind: "message", id: environmentId, message: { role: "user" },
+    envelope: { ...event, source: { ...event.source, environmentId } },
+  }));
+  for (const projects of [[local, remote], [remote, local]]) {
+    const [east, west] = mapT3RowsToRailEntries({ rows, projects, includeIcons: true });
+    assert.equal(east.source.label, local.title);
+    assert.equal(east.source.iconUrl, local.iconUrl);
+    assert.equal(west.source.label, remote.title);
+    assert.equal(west.source.iconUrl, remote.iconUrl);
+    assert.notEqual(east.source.sourceId, west.source.sourceId);
+  }
+  const [missing] = mapT3RowsToRailEntries({ rows, projects: [remote], includeIcons: true });
+  assert.equal(missing.source.label, local.id);
+  assert.equal(missing.source.iconUrl, null);
+});
+
 test("envelope validation rejects HTML, unsafe schemes, and prototype pollution", () => {
   assert.equal(validateCardEnvelope({ ...card, title: "<img src=x onerror=alert(1)>" }), null);
   assert.equal(validateCardEnvelope({ ...card, title: "javascript:alert(1)" }), null);
@@ -232,4 +252,21 @@ test("validation rejects malformed shapes and accessors without running them", (
   const checked = validateEventEnvelope(event);
   assert.ok(Object.isFrozen(checked.answers));
   assert.notEqual(checked.answers, event.answers);
+});
+
+test("R1: dynamic output.result and message part results validate before prose", () => {
+  const prose = "question_id: moq-historical\nstatus: open";
+  const source = value => ({
+    toolName: card.toolName,
+    workEntry: { projectedItem: { item: { type: "dynamic_tool", output: { result: { structuredContent: value } } } } },
+  });
+  assert.equal(detectTranscriptCard(prose, source(card)).id, card.id);
+  assert.deepEqual(readCardEnvelope({ part: { type: "tool-result", result: { structuredContent: card } } }), card);
+  for (const schema of ["t3.card.v2", "t3.envelope.v1", "t3.envelope.v3"]) {
+    const unsupported = { ...card, schema };
+    for (const input of [source(unsupported), { toolResult: { content: [{ metadata: unsupported }] } }]) {
+      assert.equal(readCardEnvelope(input), null);
+      assert.equal(detectTranscriptCard(prose, { toolName: card.toolName, ...input }), null);
+    }
+  }
 });

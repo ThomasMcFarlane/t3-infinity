@@ -128,7 +128,10 @@ function cardSlot(source) {
   const explicit = envelopeSlot(source, validateCardEnvelope);
   if (explicit !== undefined) return explicit;
   const metadata = own(source, "metadata");
-  if (own(metadata, "schema") === "t3.card.v1") return validateCardEnvelope(metadata);
+  const metadataSchema = own(metadata, "schema");
+  if (typeof metadataSchema === "string" && metadataSchema.startsWith("t3.")) {
+    return validateCardEnvelope(metadata);
+  }
   for (const holder of [source, metadata]) {
     const content = own(holder, "structuredContent");
     // Historical MCP results also use structuredContent without a UI schema.
@@ -138,25 +141,42 @@ function cardSlot(source) {
   if (own(source, "type") === "momento_card") return validateCardEnvelope(own(source, "data"));
 }
 
-export function readCardEnvelope(source) {
+// Dynamic tool outputs wrap the MCP result. Inspect only documented result
+// slots. Retain null from a rejected version so prose cannot override it.
+function readResult(container) {
+  const output = own(container, "output");
+  for (const result of [container, own(container, "toolResult"), own(container, "result"),
+    own(output, "result"), output]) {
+    if (!result) continue;
+    const card = cardSlot(result);
+    if (card !== undefined) return card;
+    const content = own(result, "content");
+    if (Array.isArray(content) && content.length === 1) {
+      const part = cardSlot(content[0]);
+      if (part !== undefined) return part;
+    }
+  }
+}
+
+export function readCardEnvelope(source, { ownedOnly = false } = {}) {
+  const part = own(source, "part") ?? own(source, "messagePart");
+  if (part) return readResult(part);
+
   const entry = own(source, "entry");
   const work = own(source, "workEntry") ?? own(entry, "workEntry") ?? entry;
   const item = own(own(work, "projectedItem"), "item") ?? own(work, "structuredPayload");
   for (const container of [source, item, work, own(work, "toolCall"), own(source, "toolCall"),
-    own(source, "message"), own(source, "part"), own(source, "item"),
-    own(source, "messagePart"), own(own(source, "projectedItem"), "item")]) {
+    own(source, "item"), own(own(source, "projectedItem"), "item")]) {
     if (!container) continue;
-    for (const result of [container, own(container, "toolResult"), own(container, "result"), own(container, "output")]) {
-      if (!result) continue;
-      const card = cardSlot(result);
-      if (card !== undefined) return card;
-      for (const parts of [own(result, "parts"), own(result, "content")]) {
-        if (!Array.isArray(parts)) continue;
-        for (const part of parts) {
-          const partCard = cardSlot(part);
-          if (partCard !== undefined) return partCard;
-        }
-      }
-    }
+    const card = readResult(container);
+    if (card !== undefined) return card;
   }
+
+  // A parent message describes the whole row. Never select one of its
+  // children on behalf of a mounted DOM candidate, even for a single part.
+  if (ownedOnly) return undefined;
+  const message = own(source, "message") ?? source;
+  const parts = own(message, "parts");
+  if (Array.isArray(parts)) return parts.length === 1 ? readResult(parts[0]) : undefined;
+  if (message !== source) return readResult(message);
 }
