@@ -3155,7 +3155,9 @@ describe("mo-kaj2gq live thread keys, cross-node K8s scheduling, stale retention
     assert.equal(rejStore.getThreadEntry("mcp:owned-by-b", "env-a"), null, "Rejected live pod must not show Idle");
     rejStore.stop();
 
-    // 3. Offline origin (snapshot stale after failure, AND origin missing from non-primary sources)
+    // 3. Offline origin:
+    // (a) When primary snapshot goes stale after a transient failure, keep Idle
+    //     visible and mark it stale (mo-d2owg4 R2 N1) instead of blanking out.
     let failPrimary = false;
     const offlinePrimaryStore = createRuntimeVersionsStore({
       win: { location: { origin: "https://t3-infinity.dynacom.dev", protocol: "https:" } },
@@ -3174,9 +3176,12 @@ describe("mo-kaj2gq live thread keys, cross-node K8s scheduling, stale retention
     ]);
     await offlinePrimaryStore.refresh();
     assert.equal(offlinePrimaryStore.getThreadEntry("mcp:idle-when-online", "env-a")?.idle, true);
+    assert.equal(offlinePrimaryStore.getThreadEntry("mcp:idle-when-online", "env-a")?.stale, false);
     failPrimary = true;
     await offlinePrimaryStore.refresh();
-    assert.equal(offlinePrimaryStore.getThreadEntry("mcp:idle-when-online", "env-a"), null, "Stale/offline primary snapshot must not show Idle");
+    const staleIdle = offlinePrimaryStore.getThreadEntry("mcp:idle-when-online", "env-a");
+    assert.equal(staleIdle?.idle, true, "Stale primary snapshot must retain Idle card/tooltip");
+    assert.equal(staleIdle?.stale, true, "Retained Idle entry on failed poll must be marked stale");
     offlinePrimaryStore.stop();
 
     // 3b. Non-primary: env-b answers with hq0 node metadata, env-a is offline -> no Idle for env-a
@@ -3253,5 +3258,287 @@ describe("mo-kaj2gq live thread keys, cross-node K8s scheduling, stale retention
     ]);
     assert.equal(store.getThreadEntry("mcp:env-a-thread", "env-a"), null);
     store.stop();
+  });
+
+  test("mo-d2owg4 R2: primary/local environment idle thread (mcp:93476092-...) shows Idle in both hover tooltip and Thread Info", async () => {
+    const envId = "f3837a5f-1d84-4e86-83e2-67f505c42446";
+    const threadId = "mcp:93476092-c088-481c-865a-a19c72c40aaf";
+    const origFetch = globalThis.fetch;
+    const origWindow = globalThis.window;
+    const store = getRuntimeVersionsStore();
+    globalThis.window = { location: { origin: "https://app.t3.codes", protocol: "https:" } };
+    globalThis.fetch = async (url) => {
+      if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+        return Response.json({
+          latest: { t3Version: "0.1.19" },
+          nodes: {
+            hq0: {
+              t3Version: "0.1.19",
+              brokerVersion: "0.1.19",
+              disks: [],
+            },
+          },
+          threads: {},
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+    try {
+      const adapter = createRuntimeVersionsTelemetryAdapter(store);
+      adapter.setEnvironments(
+        [
+          {
+            environmentId: envId,
+            label: "hq0",
+            isPrimary: true,
+            enabled: true,
+            target: { _tag: "PrimaryConnectionTarget" },
+          },
+        ],
+        envId,
+      );
+      await store.refresh();
+
+      const entry = store.getThreadEntry(threadId, envId);
+      assert.ok(entry, "Primary/local environment idle thread must resolve via owner-node fallback");
+      assert.equal(entry.idle, true);
+      assert.equal(entry.status.state, "idle");
+      assert.equal(entry.status.label, "Idle (no active pod)");
+
+      const ReactStub = {
+        useSyncExternalStore: (_sub, getSnap) => getSnap(),
+        useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+        useEffect: () => {},
+      };
+      const mkEl = (type, props, key) => ({ type, props: props ?? {}, key });
+      const collectText = (n) => {
+        if (n === null || n === undefined || typeof n === "boolean") return "";
+        if (typeof n === "string" || typeof n === "number") return String(n);
+        if (Array.isArray(n)) return n.map(collectText).join(" ");
+        if (n.props && n.props.children !== undefined) return collectText(n.props.children);
+        return "";
+      };
+
+      const Tooltip = createRuntimeTooltipComponent(ReactStub, mkEl);
+      const tip = Tooltip({ threadId, environmentId: envId });
+      assert.ok(tip, "Hover popover must render for primary/local idle thread");
+      assert.equal(tip.props["data-t3-runtime-idle"], "true");
+      assert.match(collectText(tip), /Idle \(no active pod\)/);
+      assert.match(collectText(tip), /T3 0\.1\.19/);
+
+      const Details = createRuntimeDetailsComponent(ReactStub, mkEl, mkEl, null);
+      const details = Details({ threadId, environmentId: envId });
+      assert.ok(details, "Thread Info card must render for primary/local idle thread");
+      assert.equal(details.props["data-t3-runtime-idle"], "true");
+      assert.match(collectText(details), /Idle \(no active pod\)/);
+    } finally {
+      store.stop();
+      store.setRemoteOrigins([]);
+      globalThis.fetch = origFetch;
+      globalThis.window = origWindow;
+    }
+  });
+
+  test("mo-d2owg4 R2 (N1): failed poll retains idle tooltip/card and marks it stale instead of blanking out", async () => {
+    const envId = "f3837a5f-1d84-4e86-83e2-67f505c42446";
+    const threadId = "mcp:93476092-c088-481c-865a-a19c72c40aaf";
+    let fail = false;
+    const origFetch = globalThis.fetch;
+    const origWindow = globalThis.window;
+    const store = getRuntimeVersionsStore();
+    globalThis.window = { location: { origin: "https://app.t3.codes", protocol: "https:" } };
+    globalThis.fetch = async (url) => {
+      if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+        return fail
+          ? new Response(null, { status: 503 })
+          : Response.json({
+              latest: { t3Version: "0.1.19" },
+              nodes: { hq0: { t3Version: "0.1.19" } },
+              threads: {},
+            });
+      }
+      return new Response(null, { status: 404 });
+    };
+    try {
+      store.setRemoteOrigins(
+        [],
+        [{ environmentId: envId, nodes: ["hq0"] }],
+      );
+      await store.refresh();
+      assert.equal(store.getThreadEntry(threadId, envId)?.idle, true);
+      assert.equal(store.getThreadEntry(threadId, envId)?.stale, false);
+
+      fail = true;
+      await store.refresh();
+      const staleEntry = store.getThreadEntry(threadId, envId);
+      assert.ok(staleEntry, "Idle entry must survive a transient poll failure");
+      assert.equal(staleEntry.idle, true);
+      assert.equal(staleEntry.stale, true);
+
+      const ReactStub = {
+        useSyncExternalStore: (_sub, getSnap) => getSnap(),
+        useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+        useEffect: () => {},
+      };
+      const mkEl = (type, props, key) => ({ type, props: props ?? {}, key });
+      const collectNodes = (node, pred, out = []) => {
+        if (!node || typeof node !== "object") return out;
+        if (Array.isArray(node)) {
+          for (const item of node) collectNodes(item, pred, out);
+          return out;
+        }
+        if (pred(node)) out.push(node);
+        if (node.props?.children !== undefined) collectNodes(node.props.children, pred, out);
+        return out;
+      };
+
+      const Tooltip = createRuntimeTooltipComponent(ReactStub, mkEl);
+      const tip = Tooltip({ threadId, environmentId: envId });
+      assert.ok(tip, "Idle hover tooltip must stay visible when poll fails");
+      assert.equal(tip.props["data-t3-runtime-stale"], "true");
+      assert.ok(collectNodes(tip, (n) => n.props?.["data-t3-runtime-stale-badge"] === "true").length >= 1);
+
+      const Details = createRuntimeDetailsComponent(ReactStub, mkEl, mkEl, null);
+      const details = Details({ threadId, environmentId: envId });
+      assert.ok(details, "Idle Thread Info card must stay visible when poll fails");
+      assert.equal(details.props["data-t3-runtime-stale"], "true");
+      assert.ok(collectNodes(details, (n) => n.props?.["data-t3-runtime-stale-badge"] === "true").length >= 1);
+    } finally {
+      store.stop();
+      store.setRemoteOrigins([]);
+      globalThis.fetch = origFetch;
+      globalThis.window = origWindow;
+    }
+  });
+
+  test("mo-d2owg4 R2 (N2): reusing old resources on a telemetry-less poll keeps original receivedAtMs", async () => {
+    const threadId = "mcp:res-ts";
+    let mode = "with-res";
+    let t = 5_000_000;
+    const s = createRuntimeVersionsStore({
+      win: { location: { origin: "https://app.t3.codes", protocol: "https:" } },
+      pollIntervalMs: 0,
+      nowImpl: () => t,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          const threads = mode === "drop"
+            ? {}
+            : {
+                [threadId]: mode === "with-res"
+                  ? {
+                      podName: "pod-1",
+                      node: "hq0",
+                      resources: { cpuUsedMillicores: 250, cpuLimitMillicores: 1000 },
+                    }
+                  : { podName: "pod-1", node: "hq0", resources: null },
+              };
+          return Response.json({ nodes: { hq0: { t3Version: "0.1.19" } }, threads });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    await s.refresh();
+    const resTimestamp = t;
+
+    mode = "no-res";
+    t = resTimestamp + 30_000;
+    await s.refresh();
+
+    mode = "drop";
+    t = resTimestamp + 45_000;
+    await s.refresh();
+
+    const retained = s.getThreadEntry(threadId);
+    assert.ok(retained);
+    assert.equal(retained.threadStale, true);
+    assert.equal(retained.thread.resources.cpuUsedMillicores, 250);
+    assert.equal(
+      retained.receivedAtMs,
+      resTimestamp,
+      "Cached entry that reused older resources must preserve the timestamp of those resources",
+    );
+    s.stop();
+  });
+
+  test("mo-d2owg4 R2 (N3): briefly empty environment list does not clear tagged cache entries", async () => {
+    let includeThread = true;
+    const store = createRuntimeVersionsStore({
+      win: { location: { origin: "https://app.t3.codes", protocol: "https:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return Response.json({
+            nodes: { hq0: { t3Version: "0.1.19" } },
+            threads: includeThread
+              ? { "mcp:env-a-keep": { podName: "pod-a", environmentId: "env-a", node: "hq0" } }
+              : {},
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    store.setRemoteOrigins([
+      { origin: "https://a.dynacom.dev", environmentId: "env-a", nodes: ["hq0"] },
+    ]);
+    await store.refresh();
+
+    includeThread = false;
+    await store.refresh();
+    assert.equal(store.getThreadEntry("mcp:env-a-keep", "env-a")?.threadStale, true);
+
+    // Briefly empty environment list (e.g. during reconnect/re-hydration)
+    store.setRemoteOrigins([]);
+    const retained = store.getThreadEntry("mcp:env-a-keep", "env-a");
+    assert.ok(retained, "Briefly empty environment list must not wipe tagged cache entries");
+    assert.equal(retained.threadStale, true);
+    assert.equal(retained.idle, false);
+    store.stop();
+  });
+
+  test("mo-d2owg4 R2: hover tooltip still renders Idle badge when owner node has no version fields", async () => {
+    const envId = "f3837a5f-1d84-4e86-83e2-67f505c42446";
+    const threadId = "mcp:93476092-c088-481c-865a-a19c72c40aaf";
+    const origFetch = globalThis.fetch;
+    const origWindow = globalThis.window;
+    const store = getRuntimeVersionsStore();
+    globalThis.window = { location: { origin: "https://app.t3.codes", protocol: "https:" } };
+    globalThis.fetch = async (url) => {
+      if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+        return Response.json({
+          nodes: { hq0: { cpuPercent: 31, memoryPercent: 28 } },
+          threads: {},
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+    try {
+      store.setRemoteOrigins([], [{ environmentId: envId, nodes: ["hq0"] }]);
+      await store.refresh();
+
+      const ReactStub = {
+        useSyncExternalStore: (_sub, getSnap) => getSnap(),
+        useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+        useEffect: () => {},
+      };
+      const mkEl = (type, props, key) => ({ type, props: props ?? {}, key });
+      const collectText = (n) => {
+        if (n === null || n === undefined || typeof n === "boolean") return "";
+        if (typeof n === "string" || typeof n === "number") return String(n);
+        if (Array.isArray(n)) return n.map(collectText).join(" ");
+        if (n.props && n.props.children !== undefined) return collectText(n.props.children);
+        return "";
+      };
+
+      const Tooltip = createRuntimeTooltipComponent(ReactStub, mkEl);
+      const tip = Tooltip({ threadId, environmentId: envId });
+      assert.ok(tip, "Idle hover tooltip must render even when owner node has no versions or disks");
+      assert.equal(tip.props["data-t3-runtime-idle"], "true");
+      assert.match(collectText(tip), /Idle \(no active pod\)/);
+    } finally {
+      store.stop();
+      store.setRemoteOrigins([]);
+      globalThis.fetch = origFetch;
+      globalThis.window = origWindow;
+    }
   });
 });
