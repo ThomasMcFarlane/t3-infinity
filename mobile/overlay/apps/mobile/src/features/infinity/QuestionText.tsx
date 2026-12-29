@@ -75,17 +75,54 @@ function renderInlineNodes(
   });
 }
 
+import { canonicalizeMediaComparisonKey } from "./momento-api-client.mjs";
+
+const MD_IMAGE_RE = /!\[[^\]]*\]\(([^)]+)\)/g;
+
+function stripMarkdownImageTitle(rawTarget: string): string {
+  const trimmed = rawTarget.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("<")) {
+    const closeAngle = trimmed.indexOf(">", 1);
+    if (closeAngle !== -1) return trimmed.slice(1, closeAngle).trim();
+  }
+  const titleMatch = trimmed.match(/^(\S+)\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\))$/);
+  return titleMatch ? titleMatch[1] ?? trimmed : trimmed;
+}
+
+export function stripExcludedMarkdownImages(
+  source: string,
+  excludeImageKeys?: ReadonlySet<string> | null,
+  allowedOrigin?: string | null,
+): string {
+  if (!source || !source.includes("![") || !excludeImageKeys || excludeImageKeys.size === 0) {
+    return source;
+  }
+  return source
+    .replace(MD_IMAGE_RE, (fullMatch, rawTarget: string) => {
+      const target = stripMarkdownImageTitle(rawTarget);
+      const key = canonicalizeMediaComparisonKey(target, allowedOrigin ?? null);
+      return key && excludeImageKeys.has(key) ? "" : fullMatch;
+    })
+    .replace(/\n{3,}/g, "\n\n");
+}
+
 export function QuestionText({
   children,
   className,
   inline = false,
+  excludeImageKeys = null,
+  allowedOrigin = null,
 }: {
   children?: string;
   className?: string;
   inline?: boolean;
+  excludeImageKeys?: ReadonlySet<string> | null;
+  allowedOrigin?: string | null;
 }) {
   const navigate = useContext(ThreadLink);
-  const raw = typeof children === "string" ? children : "";
+  const rawInput = typeof children === "string" ? children : "";
+  const raw = stripExcludedMarkdownImages(rawInput, excludeImageKeys, allowedOrigin);
   if (!raw.trim()) return null;
 
   if (inline) {

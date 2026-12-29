@@ -25,14 +25,14 @@ import { InlineAudioPlayer } from "./InlineAudioPlayer";
 import { getPillCopy } from "./pillI18n";
 import { client } from "./useMomento";
 
-type ImageMeta = {
+export type ImageMeta = {
   url: string;
   label: string;
   caption: string;
   alt: string;
 };
 
-type ResolvedImageItem = ImageMeta & {
+export type ResolvedImageItem = ImageMeta & {
   uri: string | null | undefined;
   retry: () => void;
 };
@@ -46,7 +46,7 @@ function Clip({ uri }: { uri: string }) {
   );
 }
 
-function useCachedAttachmentUri(url: string, kind: Media["kind"], retryKey: number) {
+export function useCachedAttachmentUri(url: string, kind: Media["kind"], retryKey: number) {
   const [uri, setUri] = useState<string | null | undefined>(undefined);
   useEffect(() => {
     const controller = new AbortController();
@@ -237,7 +237,7 @@ function ImageGalleryItem({
   );
 }
 
-function ImageGalleryLightbox({
+export function ImageGalleryLightbox({
   items,
   initialUrl,
   pillCopy,
@@ -421,6 +421,87 @@ function ImageGalleryLightbox({
         </View>
       </View>
     </Modal>
+  );
+}
+
+export function OptionImagePreviewThumb({
+  meta,
+  index,
+  total,
+  pillCopy,
+  onRegisterResolved,
+  onOpenLightbox,
+}: {
+  meta: ImageMeta;
+  index: number;
+  total: number;
+  pillCopy: ReturnType<typeof getPillCopy>;
+  onRegisterResolved: (url: string, item: ResolvedImageItem) => void;
+  onOpenLightbox: (url: string) => void;
+}) {
+  const [retryKey, setRetryKey] = useState(0);
+  const uri = useCachedAttachmentUri(meta.url, "image", retryKey);
+  const retry = useCallback(() => setRetryKey((k) => k + 1), []);
+
+  useEffect(() => {
+    onRegisterResolved(meta.url, { ...meta, uri, retry });
+  }, [meta, uri, retry, onRegisterResolved]);
+
+  const displayCaption = meta.caption || meta.label;
+
+  if (!uri) {
+    return (
+      <View className="mt-2 min-w-0 overflow-hidden rounded-lg border border-input-border/60 bg-subtle/40 px-2.5 py-2">
+        <View className="flex-row items-center justify-between gap-2">
+          <AppText className="min-w-0 shrink text-[11px] text-foreground-muted" numberOfLines={2}>
+            {uri === null ? pillCopy.galleryUnavailable : pillCopy.galleryLoading}
+          </AppText>
+          {uri === null && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={pillCopy.galleryRetry}
+              onPress={(event) => {
+                event.stopPropagation();
+                retry();
+              }}
+              className="shrink-0 rounded-md border border-input-border/70 bg-card px-2 py-0.5 active:opacity-75"
+            >
+              <AppText className="text-[11px] font-t3-medium text-foreground">
+                {pillCopy.galleryRetry}
+              </AppText>
+            </Pressable>
+          )}
+        </View>
+        {!!displayCaption && (
+          <AppText className="mt-1 text-[11px] text-foreground-muted" numberOfLines={1}>
+            {displayCaption}
+          </AppText>
+        )}
+      </View>
+    );
+  }
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={pillCopy.galleryOpenAria(index + 1, total, meta.label || meta.caption || meta.alt)}
+      onPress={(event) => {
+        event.stopPropagation();
+        onOpenLightbox(meta.url);
+      }}
+      className="mt-2 min-w-0 overflow-hidden rounded-lg border border-input-border/60 bg-subtle/40 active:opacity-80"
+    >
+      <Image
+        resizeMode="cover"
+        source={{ uri }}
+        style={{ width: "100%", aspectRatio: 16 / 10, maxHeight: 160 }}
+      />
+      {!!meta.caption && (
+        <AppText className="px-2 py-1 text-[11px] text-foreground-muted" numberOfLines={1}>
+          {meta.caption}
+        </AppText>
+      )}
+    </Pressable>
   );
 }
 

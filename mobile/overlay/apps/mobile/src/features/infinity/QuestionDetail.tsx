@@ -19,7 +19,13 @@ import { getDocumentAsync } from "expo-document-picker";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
 import { QuestionText } from "./QuestionText";
 import { InlineAudioPlayer } from "./InlineAudioPlayer";
-import { QuestionMedia } from "./QuestionMedia";
+import {
+  ImageGalleryLightbox,
+  OptionImagePreviewThumb,
+  QuestionMedia,
+  type ImageMeta,
+  type ResolvedImageItem,
+} from "./QuestionMedia";
 import {
   formatBytes,
   formatDurationShort,
@@ -52,6 +58,8 @@ import {
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
   buildStructuredAnswers,
+  collectOptionImagePreviewCanonicalKeys,
+  collectOptionImagePreviewEntries,
   extractOptionAudioPreview,
   groupReadyForTestPrompts,
   getGrantScopeHeading,
@@ -364,6 +372,41 @@ function PromptEditor({
   const comments = draft.markdownReview?.comments ?? [];
   const options = prompt.options ?? [];
   const selected = draft.selectedOptionIds;
+  const [resolvedOptionImages, setResolvedOptionImages] = useState<Record<string, ResolvedImageItem>>({});
+  const [optionLightboxUrl, setOptionLightboxUrl] = useState<string | null>(null);
+  const onRegisterOptionImage = useCallback((url: string, item: ResolvedImageItem) => {
+    setResolvedOptionImages((prev) => {
+      const existing = prev[url];
+      if (existing && existing.uri === item.uri && existing.label === item.label && existing.caption === item.caption) {
+        return prev;
+      }
+      return { ...prev, [url]: item };
+    });
+  }, []);
+  const optionImageEntries = collectOptionImagePreviewEntries(prompt, client.origin);
+  const optionImageKeys = collectOptionImagePreviewCanonicalKeys(prompt, client.origin);
+  const optionImageMetaByOptionId = new Map<string, { meta: ImageMeta; index: number }>();
+  optionImageEntries.forEach((entry, idx) => {
+    optionImageMetaByOptionId.set(entry.optionId, {
+      meta: {
+        url: entry.url,
+        label: entry.label,
+        caption: entry.caption,
+        alt: entry.alt,
+      },
+      index: idx,
+    });
+  });
+  const readyOptionLightboxItems = optionImageEntries
+    .map((entry) => resolvedOptionImages[entry.url] ?? {
+      url: entry.url,
+      label: entry.label,
+      caption: entry.caption,
+      alt: entry.alt,
+      uri: undefined,
+      retry: () => {},
+    })
+    .filter((item) => Boolean(item.uri));
   const headerText =
     prompt.header && prompt.header.trim() && prompt.header.trim() !== prompt.prompt?.trim()
       ? prompt.header.trim()
@@ -377,7 +420,13 @@ function PromptEditor({
         </Text>
       )}
       {prompt.prompt && (
-        <QuestionText className="text-sm leading-5 text-foreground">{prompt.prompt}</QuestionText>
+        <QuestionText
+          className="text-sm leading-5 text-foreground"
+          excludeImageKeys={optionImageKeys}
+          allowedOrigin={client.origin}
+        >
+          {prompt.prompt}
+        </QuestionText>
       )}
       {review && (
         <View className="min-w-0 overflow-hidden rounded-xl border border-input-border/60 bg-subtle/40">
@@ -554,6 +603,7 @@ function PromptEditor({
           {options.map((option) => {
             const isSelected = selected.includes(option.id);
             const audioPreview = extractOptionAudioPreview(option, client.origin);
+            const imagePreviewEntry = optionImageMetaByOptionId.get(option.id) ?? null;
             const optionCard = (
               <Pressable
                 key={option.id}
@@ -598,6 +648,16 @@ function PromptEditor({
                     </View>
                   )}
                 </View>
+                {imagePreviewEntry && (
+                  <OptionImagePreviewThumb
+                    meta={imagePreviewEntry.meta}
+                    index={imagePreviewEntry.index}
+                    total={optionImageEntries.length}
+                    pillCopy={pillCopy}
+                    onRegisterResolved={onRegisterOptionImage}
+                    onOpenLightbox={setOptionLightboxUrl}
+                  />
+                )}
                 {option.description && (
                   <View className="mt-1 pl-6">
                     <QuestionText inline className="text-xs leading-4 text-foreground-muted">
@@ -634,6 +694,14 @@ function PromptEditor({
           placeholder={options.length ? "Add a note" : "Your reply"}
           value={draft.freeText}
           onChangeText={(freeText) => update({ ...draft, freeText })}
+        />
+      )}
+      {optionLightboxUrl && readyOptionLightboxItems.length > 0 && (
+        <ImageGalleryLightbox
+          items={readyOptionLightboxItems}
+          initialUrl={optionLightboxUrl}
+          pillCopy={pillCopy}
+          onClose={() => setOptionLightboxUrl(null)}
         />
       )}
     </View>
@@ -1568,7 +1636,18 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
               </Text>
             </View>
           )}
-          {q.context && <QuestionText>{q.context}</QuestionText>}
+          {q.context && (
+            <QuestionText
+              excludeImageKeys={
+                pagination?.currentPrompt
+                  ? collectOptionImagePreviewCanonicalKeys(pagination.currentPrompt, client.origin)
+                  : null
+              }
+              allowedOrigin={client.origin}
+            >
+              {q.context}
+            </QuestionText>
+          )}
           {pagination?.isMulti && (
             <View className="min-w-0 flex-row items-center justify-between gap-2 border-b border-input-border/60 pb-2">
               <Text className="text-xs font-t3-medium text-foreground-muted">
