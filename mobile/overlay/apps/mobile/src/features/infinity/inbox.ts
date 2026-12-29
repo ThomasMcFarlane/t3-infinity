@@ -497,6 +497,22 @@ export function createInbox(
       };
     },
     retry: () => refresh(true),
+    refresh: () => refresh(false),
+    upsertQuestion(raw: Question | { question: Question }) {
+      const candidate =
+        raw && typeof raw === "object" && "question" in raw ? raw.question : raw;
+      if (!candidate || typeof candidate !== "object" || typeof candidate.id !== "string" || !candidate.id.trim()) {
+        return false;
+      }
+      if (settled.has(candidate.id)) return false;
+      const existingIndex = snapshot.questions.findIndex((q) => q?.id === candidate.id);
+      const nextQuestions =
+        existingIndex >= 0
+          ? snapshot.questions.map((q, idx) => (idx === existingIndex ? candidate : q))
+          : [candidate, ...snapshot.questions];
+      publish({ ...snapshot, questions: nextQuestions });
+      return true;
+    },
     resolve(id: string) {
       settled.add(id);
       publish({ ...snapshot, questions: snapshot.questions.filter((q) => q.id !== id) });
