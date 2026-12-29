@@ -6,6 +6,8 @@ import test from "node:test";
 import {
   POPUP_COMPACT_SCROLL_THRESHOLD_PX,
   POPUP_LIST_SHELL_CHROME_PX,
+  POPUP_LIST_TAB_BAR_HEIGHT_PX,
+  POPUP_MIN_USABLE_BODY_PX,
   THREAD_PANE_HEADER_SELECTORS,
   buildAvailableHeightCssVars,
   buildPopupHeightCssVars,
@@ -13,7 +15,9 @@ import {
   findEnclosingThreadPane,
   findThreadPaneHeaderEl,
   measureAvailablePopupPanelHeightPx,
+  measurePopupSheetChromeHeightPx,
   measureThreadPaneTopCeilingPx,
+  shouldUseShortPaneScroll,
 } from "../src/popup-visible-items.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -243,12 +247,17 @@ test("mo-61es77 R1 B3: short panes activate whole-sheet scroll mode so action bu
   const pill = readFileSync(path.join(root, "src/native-bottom-pill.mjs"), "utf8");
 
   assert.equal(POPUP_COMPACT_SCROLL_THRESHOLD_PX, 260);
-  assert.match(pill, /availablePopupPanelHeightPx\s*<=\s*POPUP_COMPACT_SCROLL_THRESHOLD_PX/);
+  assert.match(pill, /shouldUseShortPaneScroll\(availablePopupPanelHeightPx,\s*popupSheetChromeHeightPx\)/);
+  assert.match(pill, /measurePopupSheetChromeHeightPx\(\{\s*shellEl\s*\}\)/);
   assert.match(pill, /"data-short-pane":\s*isShortPane\s*\?\s*"true"\s*:\s*undefined/);
 
   assert.match(
     css,
     /\.ast-shell\[data-short-pane="true"\]\s+\.ast-panel\.is-qview[\s\S]*?overflow-y:\s*auto;/,
+  );
+  assert.match(
+    css,
+    /\.ast-shell\[data-short-pane="true"\]\s+\.ast-panel\.is-popup-list\s*>\s*\.ast-list[\s\S]*?flex:\s*none;[\s\S]*?max-height:\s*none;[\s\S]*?overflow:\s*visible;/,
   );
   assert.match(
     css,
@@ -258,6 +267,124 @@ test("mo-61es77 R1 B3: short panes activate whole-sheet scroll mode so action bu
     css,
     /\.ast-shell\[data-short-pane="true"\]\s+\.ast-qbody[\s\S]*?flex:\s*none;[\s\S]*?max-height:\s*none;[\s\S]*?overflow:\s*visible;/,
   );
+});
+
+test("mo-61es77 R2 B3: dynamic whole-sheet scroll activates above 260px when header + footer exceed available height", () => {
+  // Null/undefined/non-finite never activate short-pane scroll.
+  assert.equal(shouldUseShortPaneScroll(null, 299), false);
+  assert.equal(shouldUseShortPaneScroll(undefined, 299), false);
+  assert.equal(shouldUseShortPaneScroll(Number.NaN, 299), false);
+
+  // Baseline <= 260px always enables whole-sheet scroll even with 0px measured chrome.
+  assert.equal(shouldUseShortPaneScroll(260, 0), true);
+  assert.equal(shouldUseShortPaneScroll(64, 0), true);
+  assert.equal(shouldUseShortPaneScroll(0, 0), true);
+
+  // Long reply box (152px) => header (42px) + footer (257px) = 299px chrome.
+  // With POPUP_MIN_USABLE_BODY_PX (48px), whole-sheet scroll stays ON at 273px, 283px, 303px, and 346px.
+  const longReplyChromePx = 42 + 257;
+  assert.equal(shouldUseShortPaneScroll(273, longReplyChromePx), true);
+  assert.equal(shouldUseShortPaneScroll(283, longReplyChromePx), true);
+  assert.equal(shouldUseShortPaneScroll(303, longReplyChromePx), true);
+  assert.equal(shouldUseShortPaneScroll(longReplyChromePx + POPUP_MIN_USABLE_BODY_PX - 1, longReplyChromePx), true);
+
+  // Once enough room exists for header + footer + usable body, return to inner-body scroll.
+  assert.equal(shouldUseShortPaneScroll(longReplyChromePx + POPUP_MIN_USABLE_BODY_PX, longReplyChromePx), false);
+  assert.equal(shouldUseShortPaneScroll(500, longReplyChromePx), false);
+
+  // Verify DOM measurement of .ast-qview excludes .ast-qbody and sums header + footer + stale banner.
+  const makeBox = (className, height) => ({
+    className,
+    getBoundingClientRect: () => ({ height }),
+  });
+  const staleEl = makeBox("mo-stale", 28);
+  const headEl = makeBox("ast-qmeta", 42);
+  const bodyEl = makeBox("ast-qbody", 400);
+  const footEl = makeBox("ast-qfoot", 257);
+  const qviewEl = {
+    children: [headEl, bodyEl, footEl],
+    contains: (el) => el === headEl || el === bodyEl || el === footEl,
+  };
+  const panelEl = {
+    querySelector: (sel) => {
+      if (sel === ".ast-qview") return qviewEl;
+      if (sel === ".mo-stale") return staleEl;
+      return null;
+    },
+  };
+  const shellEl = {
+    querySelector: (sel) => (sel === ".ast-panel" ? panelEl : null),
+  };
+  assert.equal(measurePopupSheetChromeHeightPx({ shellEl }), 28 + 42 + 257);
+});
+
+test("mo-61es77 R2 B3: collectPopupResizeTargets observes header, footer, and reply composer", () => {
+  const fixture = makePaneFixture();
+  const qmetaEl = { id: "qmeta" };
+  const qfootEl = { id: "qfoot" };
+  const composerEl = { id: "composer" };
+  const composerInputEl = { id: "composer-input" };
+  fixture.shellEl.querySelector = (sel) => {
+    if (sel === ".ast-qmeta") return qmetaEl;
+    if (sel === ".ast-qfoot") return qfootEl;
+    if (sel === ".mo-composer") return composerEl;
+    if (sel === ".mo-composer-input") return composerInputEl;
+    return null;
+  };
+  const targets = collectPopupResizeTargets({
+    shellEl: fixture.shellEl,
+    barEl: fixture.barEl,
+    documentObj: { querySelector: () => null, querySelectorAll: () => [], body: null },
+  });
+  assert.ok(targets.includes(qmetaEl));
+  assert.ok(targets.includes(qfootEl));
+  assert.ok(targets.includes(composerEl));
+  assert.ok(targets.includes(composerInputEl));
+});
+
+test("mo-61es77 R2 B2: fixed-bottom measurement ignores pushed-down tab bar after ultra-short resize", () => {
+  // Simulate resizing up from a 0px-available pane where 21px of list panel
+  // padding/border temporarily pushed .ast-tabs-wrap down by 20px.
+  const barHeight = POPUP_LIST_TAB_BAR_HEIGHT_PX;
+  const shellBottom = 330;
+  const paneTop = 80;
+  const headerHeight = 40; // ceiling = 120
+  const topMarginPx = 16;
+  const pushedDownBarTop = shellBottom - barHeight + 20;
+
+  const headerEl = {
+    getBoundingClientRect: () => ({ top: paneTop, bottom: paneTop + headerHeight, height: headerHeight }),
+    closest: () => null,
+  };
+  const paneEl = {
+    getBoundingClientRect: () => ({ top: paneTop, bottom: shellBottom, height: shellBottom - paneTop }),
+    querySelector: (selector) => (selector.includes("data-workspace-titlebar") ? headerEl : null),
+  };
+  const barEl = {
+    getBoundingClientRect: () => ({
+      top: pushedDownBarTop,
+      bottom: pushedDownBarTop + barHeight,
+      height: barHeight,
+    }),
+  };
+  const shellEl = {
+    getBoundingClientRect: () => ({
+      top: shellBottom - barHeight,
+      bottom: shellBottom,
+      height: barHeight,
+    }),
+    closest: (selector) => (selector.includes("data-t3-split-chat") ? paneEl : null),
+  };
+
+  const measured = measureAvailablePopupPanelHeightPx({
+    shellEl,
+    barEl,
+    viewportHeightPx: 1080,
+    topMarginPx,
+  });
+  const expectedExact = shellBottom - barHeight - (paneTop + headerHeight) - topMarginPx;
+  assert.equal(measured, expectedExact);
+  assert.ok(measured <= pushedDownBarTop - (paneTop + headerHeight) - topMarginPx - 20);
 });
 
 test("mo-61es77 R1 S4: Android scales headerHeight with fontScale and wires it through InfinityPill to PillOverlay", async () => {

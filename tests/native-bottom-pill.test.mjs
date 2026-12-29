@@ -23912,3 +23912,15 @@ test("N1 (mo-fnly1k): seedInboxQuestions never resurrects pruned, dropped, answe
   const ids = store.getInbox().rawQuestions.map((q) => q.id).sort();
   assert.deepEqual(ids, ["q-fresh", "q-open"]);
 });
+
+test("mo-61es77 R2 B3: native-bottom-pill CSS overrides inner list max-height on short panes", () => {
+  const css = fs.readFileSync(new URL("../src/native-bottom-pill.css", import.meta.url), "utf8");
+  assert.match(
+    css,
+    /\.t3-native-bottom-pill\s+\.ast-shell\[data-short-pane="true"\]\s+\.ast-panel\.is-popup-list\s*>\s*\.ast-list[\s\S]*?flex:\s*none;[\s\S]*?max-height:\s*none;[\s\S]*?overflow:\s*visible;/,
+  );
+  assert.match(
+    css,
+    /\.t3-native-bottom-pill\s+\.ast-shell\[data-short-pane="true"\]\s+\.ast-panel\.is-popup-list\s*\{[\s\S]*?padding-top:\s*min\(10px/,
+  );
+});

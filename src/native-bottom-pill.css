@@ -4390,13 +4390,22 @@
 }
 
 /* On short split panes where the measured available height is below the
-   compact threshold, scroll the whole sheet so header and footer action
-   buttons (Next / Prev / Dismiss / Send / Approve / Decline) stay reachable. */
+   compact threshold or too small for the active sheet's header + footer chrome,
+   scroll the whole sheet so header and footer action buttons (Next / Prev /
+   Dismiss / Send / Approve / Decline) and list rows stay reachable. */
 .t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-panel.is-qview,
 .t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-panel.is-popup-list,
 .t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-qlist.is-single {
   overflow-y: auto;
 }
+.t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-panel.is-popup-list {
+  padding-top: min(10px, max(0px, calc(var(--t3-pill-available-height, 100px) / 2)));
+  padding-bottom: min(10px, max(0px, calc(var(--t3-pill-available-height, 100px) / 2)));
+  border-bottom-width: min(1px, max(0px, calc(var(--t3-pill-available-height, 100px) - 20px)));
+}
+.t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-panel.is-popup-list > .ast-list,
+.t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-panel.is-popup-list > .ast-qlist,
+.t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-panel.is-popup-list .mo-host-ap-list,
 .t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-panel.is-qview > .ast-qview,
 .t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-qlist.is-single > .ast-qview,
 .t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-qlist.is-single > .mo-host-ap-list,

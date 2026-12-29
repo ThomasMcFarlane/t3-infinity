@@ -354,6 +354,100 @@ export const THREAD_PANE_CONTAINER_SELECTORS = Object.freeze([
 ]);
 
 export const POPUP_COMPACT_SCROLL_THRESHOLD_PX = 260;
+export const POPUP_MIN_USABLE_BODY_PX = 48;
+
+function measureElementOuterHeightPx(el) {
+  if (!el) return 0;
+  if (typeof el.getBoundingClientRect === "function") {
+    const rect = el.getBoundingClientRect();
+    if (rect && Number.isFinite(rect.height) && rect.height > 0) {
+      return rect.height;
+    }
+  }
+  if (Number.isFinite(el.offsetHeight) && el.offsetHeight > 0) {
+    return el.offsetHeight;
+  }
+  return 0;
+}
+
+/**
+ * Measure the non-scrolling header + footer chrome height (in px) of the active
+ * pop-up sheet (`.ast-qmeta`, `.ast-qfoot` including `.mo-composer` / reply box /
+ * attachment chips / errors, `.mo-stale` banners, or `.ast-head`).
+ */
+export function measurePopupSheetChromeHeightPx({ shellEl = null } = {}) {
+  if (!shellEl || typeof shellEl.querySelector !== "function") return 0;
+  const panelEl = shellEl.querySelector(".ast-panel");
+  if (!panelEl) return 0;
+
+  let total = 0;
+  const seen = new Set();
+  const addHeight = (el) => {
+    if (!el || seen.has(el)) return;
+    seen.add(el);
+    total += measureElementOuterHeightPx(el);
+  };
+
+  const qviewEl = typeof panelEl.querySelector === "function"
+    ? panelEl.querySelector(".ast-qview")
+    : null;
+  if (qviewEl) {
+    // Include any stale banner mounted above the active sheet inside .ast-panel.
+    if (typeof panelEl.querySelector === "function") {
+      const staleEl = panelEl.querySelector(".mo-stale");
+      if (staleEl && (!qviewEl.contains || !qviewEl.contains(staleEl))) {
+        addHeight(staleEl);
+      }
+    }
+    if (qviewEl.children && typeof qviewEl.children[Symbol.iterator] === "function") {
+      for (const child of qviewEl.children) {
+        const cls = typeof child?.className === "string" ? child.className : "";
+        if (cls.split(/\s+/).includes("ast-qbody")) continue;
+        addHeight(child);
+      }
+    } else if (typeof qviewEl.querySelector === "function") {
+      addHeight(qviewEl.querySelector(".ast-qmeta"));
+      addHeight(qviewEl.querySelector(".ast-qfoot"));
+    }
+    return Math.ceil(total);
+  }
+
+  if (typeof panelEl.querySelector === "function") {
+    addHeight(panelEl.querySelector(".mo-stale"));
+    addHeight(panelEl.querySelector(".ast-head"));
+    addHeight(panelEl.querySelector(".ast-qmeta"));
+    addHeight(panelEl.querySelector(".ast-qfoot"));
+  }
+  return Math.ceil(total);
+}
+
+/**
+ * Determine whether the pop-up shell should switch to whole-sheet scroll mode
+ * (`data-short-pane="true"`). True when:
+ * - available height is at or below the compact baseline (260px), OR
+ * - measured sheet chrome (header + footer/reply box) plus a minimum usable body
+ *   allowance exceeds the available height.
+ */
+export function shouldUseShortPaneScroll(
+  availablePanelPx,
+  sheetChromePx = 0,
+  {
+    thresholdPx = POPUP_COMPACT_SCROLL_THRESHOLD_PX,
+    minBodyPx = POPUP_MIN_USABLE_BODY_PX,
+  } = {},
+) {
+  if (availablePanelPx === null || availablePanelPx === undefined || !Number.isFinite(availablePanelPx)) {
+    return false;
+  }
+  if (availablePanelPx <= thresholdPx) {
+    return true;
+  }
+  if (Number.isFinite(sheetChromePx) && sheetChromePx > 0) {
+    const safeMinBodyPx = Number.isFinite(minBodyPx) && minBodyPx >= 0 ? minBodyPx : POPUP_MIN_USABLE_BODY_PX;
+    return sheetChromePx + safeMinBodyPx > availablePanelPx;
+  }
+  return false;
+}
 
 export const THREAD_PANE_HEADER_SELECTORS = Object.freeze([
   "[data-chat-header]",
@@ -521,16 +615,27 @@ export function measureAvailablePopupPanelHeightPx({
   const barRect = barEl && typeof barEl.getBoundingClientRect === "function"
     ? barEl.getBoundingClientRect()
     : null;
-  if (barRect && Number.isFinite(barRect.top) && barRect.top > 0) {
-    return clampToCeiling(barRect.top - topCeilingPx - safeTopMarginPx, hasExplicitCeiling);
-  }
-
   const shellRect = shellEl && typeof shellEl.getBoundingClientRect === "function"
     ? shellEl.getBoundingClientRect()
     : null;
+  const barHeight = barRect && Number.isFinite(barRect.height) && barRect.height > 0
+    ? barRect.height
+    : POPUP_LIST_TAB_BAR_HEIGHT_PX;
+
+  // Prefer the shell's fixed bottom edge minus the tab bar height (clamped with
+  // barRect.top when normal) so an ultra-short list panel whose padding/border
+  // temporarily pushes .ast-tabs-wrap downward cannot over-measure available
+  // height when resizing the pane back up (mo-61es77 R2 B2).
   if (shellRect && Number.isFinite(shellRect.bottom) && shellRect.bottom > 0) {
-    const barHeight = barRect && Number.isFinite(barRect.height) && barRect.height > 0 ? barRect.height : 40;
-    return clampToCeiling(Math.min(vh, shellRect.bottom) - barHeight - topCeilingPx - safeTopMarginPx, hasExplicitCeiling);
+    const fixedBarTopPx = Math.min(vh, shellRect.bottom) - barHeight;
+    const effectiveBarTopPx = barRect && Number.isFinite(barRect.top) && barRect.top > 0
+      ? Math.min(barRect.top, fixedBarTopPx)
+      : fixedBarTopPx;
+    return clampToCeiling(effectiveBarTopPx - topCeilingPx - safeTopMarginPx, hasExplicitCeiling);
+  }
+
+  if (barRect && Number.isFinite(barRect.top) && barRect.top > 0) {
+    return clampToCeiling(barRect.top - topCeilingPx - safeTopMarginPx, hasExplicitCeiling);
   }
 
   return clampToCeiling(vh - topCeilingPx - POPUP_LIST_CHROME_PX, hasExplicitCeiling);
@@ -553,6 +658,11 @@ export function collectPopupResizeTargets({ shellEl = null, barEl = null, paneEl
     barEl,
     resolvedPane,
     resolvedHeader,
+    shellEl?.querySelector?.(".ast-head") ?? null,
+    shellEl?.querySelector?.(".ast-qmeta") ?? null,
+    shellEl?.querySelector?.(".ast-qfoot") ?? null,
+    shellEl?.querySelector?.(".mo-composer") ?? null,
+    shellEl?.querySelector?.(".mo-composer-input") ?? null,
     shellEl?.parentElement ?? null,
     shellEl?.parentElement?.parentElement ?? null,
     pillRoot?.parentElement ?? null,

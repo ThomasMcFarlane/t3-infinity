@@ -130,12 +130,13 @@ import {
   writePersistedInboxProjectFilter,
 } from "./inbox-project-filter.mjs";
 import {
-  POPUP_COMPACT_SCROLL_THRESHOLD_PX,
   buildAvailableHeightCssVars,
   buildPopupHeightCssVars,
   collectPopupResizeTargets,
   measureAvailablePopupPanelHeightPx,
+  measurePopupSheetChromeHeightPx,
   readPopupVisibleItemsConfig,
+  shouldUseShortPaneScroll,
   subscribePopupVisibleItemsConfig,
 } from "./popup-visible-items.mjs";
 
@@ -9428,6 +9429,7 @@ export function NativeBottomPill({
   const lastOpenPanelHeightRef = useRef(0);
   const [popupVisibleItemsConfig, setPopupVisibleItemsConfig] = useState(() => readPopupVisibleItemsConfig());
   const [availablePopupPanelHeightPx, setAvailablePopupPanelHeightPx] = useState(null);
+  const [popupSheetChromeHeightPx, setPopupSheetChromeHeightPx] = useState(0);
   const isPopupListViewRef = useRef(false);
 
   useEffect(() => {
@@ -14091,30 +14093,38 @@ export function NativeBottomPill({
   );
   useLayoutEffectHook(() => {
     if (!isPopupSheetViewForHook) return undefined;
-    const updateAvailableHeight = () => {
-      if (!isPopupListViewRef.current) return;
-      const shellEl = shellRef.current;
-      const barEl = shellEl?.querySelector?.(".ast-tabs-wrap") ?? null;
-      const measured = measureAvailablePopupPanelHeightPx({ shellEl, barEl });
-      setAvailablePopupPanelHeightPx((prev) => (prev === measured ? prev : measured));
-    };
-    updateAvailableHeight();
-    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-      window.addEventListener("resize", updateAvailableHeight);
-    }
     let resizeObserver = null;
-    if (typeof ResizeObserver === "function") {
-      resizeObserver = new ResizeObserver(updateAvailableHeight);
-      const shellEl = shellRef.current;
-      const barEl = shellEl?.querySelector?.(".ast-tabs-wrap") ?? null;
+    const observedTargets = new Set();
+    const syncResizeTargets = (shellEl, barEl) => {
+      if (!resizeObserver) return;
       const targets = collectPopupResizeTargets({
         shellEl,
         barEl,
         documentObj: typeof document !== "undefined" ? document : null,
       });
       for (const target of targets) {
-        resizeObserver.observe(target);
+        if (target && !observedTargets.has(target)) {
+          observedTargets.add(target);
+          resizeObserver.observe(target);
+        }
       }
+    };
+    const updateAvailableHeight = () => {
+      if (!isPopupListViewRef.current) return;
+      const shellEl = shellRef.current;
+      const barEl = shellEl?.querySelector?.(".ast-tabs-wrap") ?? null;
+      const measured = measureAvailablePopupPanelHeightPx({ shellEl, barEl });
+      const sheetChrome = measurePopupSheetChromeHeightPx({ shellEl });
+      setAvailablePopupPanelHeightPx((prev) => (prev === measured ? prev : measured));
+      setPopupSheetChromeHeightPx((prev) => (prev === sheetChrome ? prev : sheetChrome));
+      syncResizeTargets(shellEl, barEl);
+    };
+    if (typeof ResizeObserver === "function") {
+      resizeObserver = new ResizeObserver(updateAvailableHeight);
+    }
+    updateAvailableHeight();
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", updateAvailableHeight);
     }
     return () => {
       resizeObserver?.disconnect();
@@ -14182,10 +14192,7 @@ export function NativeBottomPill({
   );
   isPopupListViewRef.current = isPopupBoundedSheet;
   const isShortPane = isPopupBoundedSheet
-    && availablePopupPanelHeightPx !== null
-    && availablePopupPanelHeightPx !== undefined
-    && Number.isFinite(availablePopupPanelHeightPx)
-    && availablePopupPanelHeightPx <= POPUP_COMPACT_SCROLL_THRESHOLD_PX;
+    && shouldUseShortPaneScroll(availablePopupPanelHeightPx, popupSheetChromeHeightPx);
   const popupListCssVars = isPopupListView
     ? buildPopupHeightCssVars(popupVisibleItemsConfig, availablePopupPanelHeightPx)
     : (isPopupBoundedSheet ? buildAvailableHeightCssVars(availablePopupPanelHeightPx) : undefined);
