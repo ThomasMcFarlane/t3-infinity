@@ -460,13 +460,18 @@ test("F2/F3/F4/F8/F9: Kotlin native module enforces checksum redirect validation
   assert.match(kt, /sha256File\(uniquePart, deadlineMs\)/);
   assert.match(kt, /if \(touchedTarget\) \{\s*targetFile\?\.delete\(\)/);
 
-  // F1: Detached Ed25519 verification via Tink (Android 10-15) with 4 KiB cap and fail-closed unconfigured key.
+  // F1: Detached Ed25519 verification via Tink (Android 10-15) with 4 KiB cap, pinned public key, and fail-closed unconfigured key check.
   assert.match(kt, /import com\.google\.crypto\.tink\.subtle\.Ed25519Verify/);
   assert.match(kt, /AsyncFunction\("fetchExpectedSignature"\)/);
   assert.match(kt, /MAX_SIGNATURE_BYTES = 4 \* 1024/);
   assert.match(kt, /ERR_SIGNATURE_KEY_UNCONFIGURED/);
   assert.match(kt, /ERR_SIGNATURE_INVALID/);
   assert.match(kt, /verifyEd25519Signature\(signatureBytes, actualBytes\)/);
+  assert.match(
+    kt,
+    /PINNED_UPDATE_ED25519_PUBLIC_KEY_HEX =\s*"4ff672942b6d73fe400a66e79cbc9b4ca0ee9235942f43c9ddb1afcee46ba416"/,
+  );
+  assert.match(kt, /publicKeyHex == UNCONFIGURED_ED25519_PUBLIC_KEY_HEX/);
 
   const gradle = readFileSync(
     "mobile/overlay/apps/mobile/modules/t3-self-update/android/build.gradle",
@@ -474,9 +479,11 @@ test("F2/F3/F4/F8/F9: Kotlin native module enforces checksum redirect validation
   );
   assert.match(gradle, /com\.google\.crypto\.tink:tink-android:/);
 
-  // F1: CI workflow signs raw 32-byte SHA-256 digest when secret is configured.
+  // F1: CI workflow signs raw 32-byte SHA-256 digest when project-prefixed secret is configured.
   const workflow = readFileSync(".github/workflows/android-apk.yml", "utf8");
-  assert.match(workflow, /ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64/);
+  assert.match(workflow, /T3INFINITY_ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64/);
+  assert.match(workflow, /secrets\.T3INFINITY_ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64/);
+  assert.doesNotMatch(workflow, /(?<!T3INFINITY_)ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64/);
   assert.match(workflow, /openssl dgst -sha256 -binary T3-Infinity\.apk/);
   assert.match(workflow, /openssl pkeyutl -sign -rawin/);
   assert.match(workflow, /T3-Infinity\.apk\.sig/);

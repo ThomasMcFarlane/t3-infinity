@@ -835,10 +835,11 @@ class T3SelfUpdateModule : Module() {
     private const val PINNED_RELEASE_DOWNLOAD_PREFIX = "/ThomasMcFarlane/t3-infinity/releases/download/"
     // Detached Ed25519 public key (32-byte raw key as 64 lowercase hex chars).
     // Signed payload: raw 32-byte SHA-256 digest of T3-Infinity.apk.
-    // Replace with the public key matching secrets.ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64 before release.
+    // Matches secrets.T3INFINITY_ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64.
     private const val UNCONFIGURED_ED25519_PUBLIC_KEY_HEX =
       "0000000000000000000000000000000000000000000000000000000000000000"
-    private const val PINNED_UPDATE_ED25519_PUBLIC_KEY_HEX = UNCONFIGURED_ED25519_PUBLIC_KEY_HEX
+    private const val PINNED_UPDATE_ED25519_PUBLIC_KEY_HEX =
+      "4ff672942b6d73fe400a66e79cbc9b4ca0ee9235942f43c9ddb1afcee46ba416"
     private const val ED25519_SIGNATURE_BYTES = 64
     private const val BUFFER_SIZE = 32 * 1024
     private const val MAX_CHECKSUM_BYTES = 64 * 1024

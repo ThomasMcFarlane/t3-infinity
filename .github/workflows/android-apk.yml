@@ -233,16 +233,16 @@ jobs:
       - name: Publish the verified APK, checksum, and Ed25519 signature
         env:
           GH_TOKEN: ${{ github.token }}
-          ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64: ${{ secrets.ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64 }}
+          T3INFINITY_ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64: ${{ secrets.T3INFINITY_ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64 }}
         run: |
           sha256sum --check T3-Infinity.apk.sha256
           assets=(T3-Infinity.apk T3-Infinity.apk.sha256)
-          if [[ -n "$ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64" ]]; then
+          if [[ -n "$T3INFINITY_ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64" ]]; then
             key_file=$(mktemp)
             digest_file=$(mktemp)
             sig_bin=$(mktemp)
             trap 'rm -f "$key_file" "$digest_file" "$sig_bin"' EXIT
-            printf '%s' "$ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64" | base64 --decode > "$key_file"
+            printf '%s' "$T3INFINITY_ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64" | base64 --decode > "$key_file"
             # Signed payload: raw 32-byte SHA-256 digest of T3-Infinity.apk (matches T3SelfUpdateModule.kt).
             openssl dgst -sha256 -binary T3-Infinity.apk > "$digest_file"
             openssl pkeyutl -sign -rawin -inkey "$key_file" -in "$digest_file" -out "$sig_bin"
@@ -251,7 +251,7 @@ jobs:
             printf '\n' >> T3-Infinity.apk.sig
             assets+=(T3-Infinity.apk.sig)
           else
-            echo "::warning::ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64 is not configured; skipping T3-Infinity.apk.sig."
+            echo "::warning::T3INFINITY_ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64 is not configured; skipping T3-Infinity.apk.sig."
           fi
           tag="android-build-$GITHUB_RUN_NUMBER"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
