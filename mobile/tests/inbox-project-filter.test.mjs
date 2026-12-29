@@ -71,7 +71,7 @@ test("Android InfinityPill avoids infinite render when filter empties open tab, 
   assert.match(pillSource, /drawer\.selected === undefined && drawer\.all === undefined \? drawer : \{ tab: drawer\.tab \}/);
   assert.match(pillSource, /counts=\{unfilteredCounts\}/);
   assert.match(pillSource, /hasActiveProjectFilter \? unfilteredCounts : counts/);
-  assert.match(barSource, /const availability = visibleCounts \? visibleCounts\[tab\] : counts\[tab\];/);
+  assert.match(barSource, /if \(counts\[tab\] <= 0\) return null;/);
   assert.match(pillSource, /q\.project_key \?\? q\.project \?\? ""/);
   assert.doesNotMatch(pillSource, /q\.project \|\| "Momento"/);
   assert.doesNotMatch(pillSource, /resolveProjectKey\(\{ \.\.\.props, scope: widgetScope \}\) \?\? "T3"/);

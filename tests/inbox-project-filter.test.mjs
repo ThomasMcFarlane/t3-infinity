@@ -518,7 +518,8 @@ test("Desktop NativeBottomPill gates Option A popover strictly on inbox scope an
   assert.match(pillSource, /data-t3-pill-project-filter-checkbox/);
   assert.match(pillSource, /resolveStrictCanonicalProjectIconUrl/);
   assert.match(pillSource, /setInboxProjectPopoverOpen\(false\)/);
-  assert.match(pillSource, /visibleRegularQuestions/);
+  assert.match(pillSource, /visibleReadyForTestQuestions/);
+  assert.match(pillSource, /visibleNonRftQuestions/);
   assert.match(pillSource, /visibleEnrichedHostApprovals/);
   assert.match(pillSource, /visibleMomentoApprovals/);
   // Unfiltered arrays remain passed to attention sync.

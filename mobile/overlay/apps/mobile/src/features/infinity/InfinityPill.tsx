@@ -539,17 +539,18 @@ export function InfinityPill(props: Props) {
     hasActiveProjectFilter ? unfilteredCounts : counts,
     activeDrawer?.tab,
   );
-  const pillCopy = getPillCopy(formattingLocale);
+  const activePillLocale = showInboxFilterHeader ? filterLocale : formattingLocale;
+  const pillCopy = getPillCopy(activePillLocale);
   const tabTitle = (tab: Tab) =>
     tab === "own"
       ? pillCopy.tabRunning
       : tab === "waiting"
         ? pillCopy.tabWaiting
         : tab === "ready_for_test"
-          ? pillCopy.tabReadyForTest
+          ? (showInboxFilterHeader ? filterStrings.readyForTestLabel : pillCopy.tabReadyForTest)
           : tab === "input"
-            ? pillCopy.tabQuestions
-            : pillCopy.tabApprovals;
+            ? (showInboxFilterHeader ? filterStrings.questionsLabel : pillCopy.tabQuestions)
+            : (showInboxFilterHeader ? filterStrings.approvalsLabel : pillCopy.tabApprovals);
   // The bottom pill MUST always show global/unfiltered counts; project filters
   // only mutate the contents rendered inside the expanded popup.
   const bar = (
