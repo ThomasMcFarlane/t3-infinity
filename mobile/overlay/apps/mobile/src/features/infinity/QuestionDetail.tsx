@@ -4,6 +4,7 @@ import { AppText as Text, AppTextInput as Input } from "../../components/ui/AppT
 import { uuidv4 } from "../../lib/uuid";
 import { File } from "expo-file-system";
 import { getDocumentAsync } from "expo-document-picker";
+import Storage from "expo-sqlite/kv-store";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
 import { QuestionText } from "./QuestionText";
 import { InlineAudioPlayer } from "./InlineAudioPlayer";
@@ -24,6 +25,7 @@ import {
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
   buildStructuredAnswers,
+  canSyncApprovalReasonDraftToServer,
   extractOptionAudioPreview,
   groupReadyForTestPrompts,
   getGrantScopeHeading,
@@ -326,6 +328,59 @@ async function updateFiles(questionId: string, files: Uploaded[], remove?: Uploa
 const saves = new Map<string, Promise<unknown>>();
 const edited = new Map<string, Drafts>();
 const uploads = new Map<string, Uploaded[]>();
+const approvalReasonDraftKeyPrefix = "infinity.approvalReasonDraft.v1:";
+const approvalReasonDrafts = new Map<string, string>();
+
+function readApprovalReasonDraft(question: Question): string {
+  const cached = approvalReasonDrafts.get(question.id);
+  if (cached !== undefined) return cached;
+  try {
+    const raw = Storage.getItemSync(approvalReasonDraftKeyPrefix + question.id);
+    if (typeof raw === "string" && raw.trim()) {
+      approvalReasonDrafts.set(question.id, raw);
+      return raw;
+    }
+  } catch {
+    // Ignore storage read errors and fall back to server draft / empty string.
+  }
+  if (canSyncApprovalReasonDraftToServer(question)) {
+    const resolved = resolveApprovalOptions(question);
+    const serverEntry = resolved?.promptId ? question.draft_answers?.[resolved.promptId] : null;
+    const serverText = typeof serverEntry?.free_text === "string" ? serverEntry.free_text : "";
+    if (serverText.trim()) {
+      approvalReasonDrafts.set(question.id, serverText);
+      return serverText;
+    }
+  }
+  return "";
+}
+
+function writeApprovalReasonDraft(questionId: string, text: string): void {
+  if (!text.trim()) {
+    approvalReasonDrafts.set(questionId, "");
+    try {
+      Storage.removeItemSync(approvalReasonDraftKeyPrefix + questionId);
+    } catch {
+      // Ignore storage cleanup errors.
+    }
+    return;
+  }
+  approvalReasonDrafts.set(questionId, text);
+  try {
+    Storage.setItemSync(approvalReasonDraftKeyPrefix + questionId, text);
+  } catch {
+    // Ignore storage write errors; in-memory cache still preserves the draft.
+  }
+}
+
+function clearApprovalReasonDraft(questionId: string): void {
+  approvalReasonDrafts.delete(questionId);
+  try {
+    Storage.removeItemSync(approvalReasonDraftKeyPrefix + questionId);
+  } catch {
+    // Ignore storage cleanup errors.
+  }
+}
 type DetailProps = { question: Question; onResolved: () => void };
 
 export function QuestionDetail(props: DetailProps) {
@@ -384,7 +439,9 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const [showTechDetails, setShowTechDetails] = useState(false);
   const pending = useRef<Record<string, unknown>>({});
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const [reason, setReason] = useState("");
+  const [reason, setReason] = useState(() => (isApprovalQuestion(q) ? readApprovalReasonDraft(q) : ""));
+  const reasonRef = useRef(reason);
+  reasonRef.current = reason;
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
@@ -544,7 +601,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
         await client.answerQuestion(
           q.id,
           buildApprovalAnswerBody(q, {
-            reason,
+            reason: reasonRef.current,
             decision: action,
             ...(Object.keys(grantedOverrides).length > 0 ? { grantedOverrides } : {}),
           }),
@@ -552,6 +609,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
       }
       uploads.delete(q.id);
       edited.delete(q.id);
+      clearApprovalReasonDraft(q.id);
       onResolved();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Reply failed. Try again.");
@@ -926,7 +984,22 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             multiline
             placeholder="Reason (optional)"
             value={reason}
-            onChangeText={setReason}
+            onChangeText={(nextReason) => {
+              reasonRef.current = nextReason;
+              setReason(nextReason);
+              writeApprovalReasonDraft(q.id, nextReason);
+              if (canSyncApprovalReasonDraftToServer(q)) {
+                const resolved = resolveApprovalOptions(q);
+                if (resolved?.promptId) {
+                  const trimmed = nextReason.trim();
+                  pending.current[resolved.promptId] = trimmed
+                    ? { selected_option_ids: [], selected_labels: [], free_text: trimmed }
+                    : null;
+                  clearTimeout(timer.current);
+                  timer.current = setTimeout(flush, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
+                }
+              }
+            }}
           />
           {grantScopeSpec && selectedGrantScope && (
             <View className="min-w-0 gap-1.5 overflow-hidden">

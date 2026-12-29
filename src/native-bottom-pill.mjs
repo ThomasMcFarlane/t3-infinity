@@ -33,6 +33,7 @@ import {
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
   buildStructuredAnswers,
+  canSyncApprovalReasonDraftToServer,
   collectAuthorizedMediaEntries,
   collectParsedThreadRefs,
   collectThreadIdentifiers,
@@ -427,6 +428,68 @@ function parseServerDraftTimestampMs(question) {
     }
   }
   return 0;
+}
+
+const LOCAL_APPROVAL_REASON_STORAGE_PREFIX = "t3.pill.approvalReason.v1:";
+
+function makeLocalApprovalReasonKey(questionId) {
+  return `${LOCAL_APPROVAL_REASON_STORAGE_PREFIX}${questionId}`;
+}
+
+function writeLocalApprovalReasonDraft(questionId, reason, savedAtMs = Date.now()) {
+  if (!questionId) return false;
+  const text = typeof reason === "string" ? reason : "";
+  if (!text.trim()) {
+    clearLocalApprovalReasonDraft(questionId);
+    return false;
+  }
+  const storage = getDraftFallbackStorage();
+  if (!storage || typeof storage.setItem !== "function") return false;
+  try {
+    storage.setItem(
+      makeLocalApprovalReasonKey(questionId),
+      JSON.stringify({
+        questionId,
+        savedAtMs: typeof savedAtMs === "number" && Number.isFinite(savedAtMs) ? savedAtMs : Date.now(),
+        reason: text,
+      }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readLocalApprovalReasonDraft(questionId) {
+  if (!questionId) return null;
+  const storage = getDraftFallbackStorage();
+  if (!storage || typeof storage.getItem !== "function") return null;
+  try {
+    const raw = storage.getItem(makeLocalApprovalReasonKey(questionId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || typeof parsed.reason !== "string") {
+      return null;
+    }
+    if (!parsed.reason.trim()) return null;
+    const savedAtMs = typeof parsed.savedAtMs === "number" && Number.isFinite(parsed.savedAtMs)
+      ? parsed.savedAtMs
+      : 0;
+    return { savedAtMs, reason: parsed.reason };
+  } catch {
+    return null;
+  }
+}
+
+function clearLocalApprovalReasonDraft(questionId) {
+  if (!questionId) return;
+  const storage = getDraftFallbackStorage();
+  if (!storage || typeof storage.removeItem !== "function") return;
+  try {
+    storage.removeItem(makeLocalApprovalReasonKey(questionId));
+  } catch {
+    // Ignore storage cleanup errors.
+  }
 }
 
 export const PILL_TABS = Object.freeze(["own", "waiting", "ready_for_test", "input", "approval"]);
@@ -7748,6 +7811,101 @@ export function NativeBottomPill({
   const persistPromptDraftRef = useRef(null);
   const draftsByQuestionIdRef = useRef(draftsByQuestionId);
   draftsByQuestionIdRef.current = draftsByQuestionId;
+  const approvalReasonsByIdRef = useRef(approvalReasonsById);
+  approvalReasonsByIdRef.current = approvalReasonsById;
+  const approvalReasonSaveTimersRef = useRef(new Map());
+  const dirtyApprovalReasonIdsRef = useRef(new Set());
+  const activeFocusedApprovalIdRef = useRef(null);
+
+  const cancelApprovalReasonDraftTimer = useCallback((questionId) => {
+    if (!questionId) return;
+    const timerId = approvalReasonSaveTimersRef.current.get(questionId);
+    if (timerId) {
+      clearTimeout(timerId);
+      approvalReasonSaveTimersRef.current.delete(questionId);
+    }
+  }, []);
+
+  const clearApprovalReasonDraft = useCallback((questionId) => {
+    if (!questionId) return;
+    cancelApprovalReasonDraftTimer(questionId);
+    dirtyApprovalReasonIdsRef.current.delete(questionId);
+    clearLocalApprovalReasonDraft(questionId);
+    setApprovalReasonsById((prev) => {
+      if (!(questionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[questionId];
+      approvalReasonsByIdRef.current = next;
+      return next;
+    });
+  }, [cancelApprovalReasonDraftTimer]);
+
+  const scheduleApprovalReasonServerDraftSave = useCallback((question, reasonText) => {
+    if (!question?.id || !canSyncApprovalReasonDraftToServer(question)) return;
+    if (!client || typeof client.saveQuestionDraft !== "function") return;
+    if (inFlightSubmitIdsRef.current.has(question.id) || terminalDraftQuestionIdsRef.current.has(question.id)) return;
+    const resolved = resolveApprovalOptions(question);
+    if (!resolved?.promptId) return;
+    cancelApprovalReasonDraftTimer(question.id);
+    dirtyApprovalReasonIdsRef.current.add(question.id);
+    const timerId = setTimeout(() => {
+      approvalReasonSaveTimersRef.current.delete(question.id);
+      if (inFlightSubmitIdsRef.current.has(question.id) || terminalDraftQuestionIdsRef.current.has(question.id)) return;
+      const latestText = approvalReasonsByIdRef.current[question.id] ?? reasonText ?? "";
+      const trimmed = typeof latestText === "string" ? latestText.trim() : "";
+      const payload = {
+        [resolved.promptId]: trimmed
+          ? { selected_option_ids: [], selected_labels: [], free_text: trimmed }
+          : null,
+      };
+      const clientSeq = draftRequestSeqRef.current + 1;
+      draftRequestSeqRef.current = clientSeq;
+      Promise.resolve(client.saveQuestionDraft(question.id, payload, {
+        merge: true,
+        clientId: draftClientIdRef.current,
+        clientSeq,
+      }))
+        .then((updatedQuestion) => {
+          if (updatedQuestion === null) {
+            terminalDraftQuestionIdsRef.current.add(question.id);
+            clearLocalApprovalReasonDraft(question.id);
+            cancelApprovalReasonDraftTimer(question.id);
+            return;
+          }
+          if (!approvalReasonSaveTimersRef.current.has(question.id)) {
+            dirtyApprovalReasonIdsRef.current.delete(question.id);
+            if (!trimmed) {
+              clearLocalApprovalReasonDraft(question.id);
+            }
+          }
+        })
+        .catch((err) => {
+          if (err?.status === 409) {
+            terminalDraftQuestionIdsRef.current.add(question.id);
+            clearLocalApprovalReasonDraft(question.id);
+            cancelApprovalReasonDraftTimer(question.id);
+          }
+        });
+    }, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
+    timerId?.unref?.();
+    approvalReasonSaveTimersRef.current.set(question.id, timerId);
+  }, [cancelApprovalReasonDraftTimer, client]);
+
+  const updateApprovalReasonDraft = useCallback((question, val) => {
+    if (!question?.id) return;
+    const text = typeof val === "string" ? val : "";
+    const nextMap = { ...approvalReasonsByIdRef.current, [question.id]: text };
+    approvalReasonsByIdRef.current = nextMap;
+    setApprovalReasonsById(nextMap);
+    if (text.trim()) {
+      writeLocalApprovalReasonDraft(question.id, text);
+    } else {
+      clearLocalApprovalReasonDraft(question.id);
+    }
+    if (canSyncApprovalReasonDraftToServer(question)) {
+      scheduleApprovalReasonServerDraftSave(question, text);
+    }
+  }, [scheduleApprovalReasonServerDraftSave]);
 
   // A route change can unmount the pane before blur, pagehide or a PUT resolves.
   // Keep unsent edits in this tab until the matching save is acknowledged.
@@ -7765,6 +7923,10 @@ export function NativeBottomPill({
       clearTimeout(timerId);
     }
     draftSaveTimersRef.current.clear();
+    for (const timerId of approvalReasonSaveTimersRef.current.values()) {
+      clearTimeout(timerId);
+    }
+    approvalReasonSaveTimersRef.current.clear();
     for (const timerId of draftRetryTimersRef.current.values()) {
       clearTimeout(timerId);
     }
@@ -7979,6 +8141,58 @@ export function NativeBottomPill({
         persistPromptDraftRef.current(item.question, item.prompt, item.draft);
       }
     }
+    setApprovalReasonsById((prev) => {
+      let next = null;
+      for (const question of questionsList) {
+        if (!question?.id || inFlightSubmitIdsRef.current.has(question.id)) continue;
+        if (!isApprovalQuestion(question)) continue;
+        if (activeFocusedApprovalIdRef.current === question.id) continue;
+        if (dirtyApprovalReasonIdsRef.current.has(question.id)) continue;
+        const fb = readLocalApprovalReasonDraft(question.id);
+        let incoming = null;
+        if (canSyncApprovalReasonDraftToServer(question)) {
+          const resolved = resolveApprovalOptions(question);
+          const serverEntry = resolved?.promptId
+            && question.draft_answers
+            && typeof question.draft_answers === "object"
+            && !Array.isArray(question.draft_answers)
+            ? question.draft_answers[resolved.promptId]
+            : null;
+          const serverReason = typeof serverEntry?.free_text === "string"
+            ? serverEntry.free_text
+            : (typeof serverEntry?.freeText === "string" ? serverEntry.freeText : "");
+          const hasServerReason = Boolean(serverReason.trim());
+          const serverTs = parseServerDraftTimestampMs(question);
+          if (fb && (!hasServerReason || (serverTs === 0 || fb.savedAtMs > serverTs))) {
+            incoming = fb.reason;
+          } else if (hasServerReason) {
+            if (fb && serverTs > 0 && fb.savedAtMs <= serverTs) {
+              clearLocalApprovalReasonDraft(question.id);
+            }
+            incoming = serverReason;
+          } else if (forceClear && Object.prototype.hasOwnProperty.call(prev, question.id)) {
+            incoming = "";
+          }
+        } else if (fb) {
+          incoming = fb.reason;
+        }
+        if (incoming === null) continue;
+        const current = Object.prototype.hasOwnProperty.call(prev, question.id) ? prev[question.id] : "";
+        if (incoming !== current) {
+          if (!next) next = { ...prev };
+          if (incoming === "") {
+            delete next[question.id];
+          } else {
+            next[question.id] = incoming;
+          }
+        }
+      }
+      if (next) {
+        approvalReasonsByIdRef.current = next;
+        return next;
+      }
+      return prev;
+    });
   }, []);
 
   const drainQuestionDraftQueue = useCallback((questionId) => {
@@ -12689,13 +12903,14 @@ export function NativeBottomPill({
     if (err?.status !== 409 || !/already (?:been )?(?:answered|closed|resolved|dismissed)|no longer open/i.test(err.message)) return false;
     recordSettledQuestion(question.id);
     cancelDraftTimersForQuestion(question.id);
+    clearApprovalReasonDraft(question.id);
     const remaining = rawQuestionsRef.current.filter((q) => q.id !== question.id);
     rawQuestionsRef.current = remaining;
     setRawQuestions(remaining);
     effectivePillStore?.setQuestions?.(pillStoreKey, remaining, { meta: pillStoreMetaRef.current });
     syncQuestionRemovalToAttention(question);
     return true;
-  }, [recordSettledQuestion, cancelDraftTimersForQuestion, syncQuestionRemovalToAttention, effectivePillStore, pillStoreKey]);
+  }, [recordSettledQuestion, cancelDraftTimersForQuestion, clearApprovalReasonDraft, syncQuestionRemovalToAttention, effectivePillStore, pillStoreKey]);
 
   const handleSubmitQuestion = useCallback(async (question, event) => {
     stopEvent(event);
@@ -12937,6 +13152,7 @@ export function NativeBottomPill({
       await client.dismissQuestion(question.id);
       clearLocalDraftFallback(question.id);
       cancelDraftTimersForQuestion(question.id);
+      clearApprovalReasonDraft(question.id);
       recordSettledQuestion(question.id);
       recordResolvedCardStatus(question.id, "Closed");
       setDraftsByQuestionId((prev) => {
@@ -12978,7 +13194,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, recordSettledQuestion, pauseDraftTimersForQuestion, cancelDraftTimersForQuestion, persistPromptDraft, syncQuestionRemovalToAttention]);
+  }, [client, chatKey, threadId, widgetId, recordSettledQuestion, pauseDraftTimersForQuestion, cancelDraftTimersForQuestion, clearApprovalReasonDraft, persistPromptDraft, syncQuestionRemovalToAttention]);
 
   const handleHostApprovalClick = useCallback(async (approval, decision, event) => {
     stopEvent(event);
@@ -13097,7 +13313,8 @@ export function NativeBottomPill({
     setSubmittingById((prev) => ({ ...prev, [question.id]: true }));
     setApprovalError(null);
     try {
-      const reason = approvalReasonsById[question.id] ?? "";
+      cancelApprovalReasonDraftTimer(question.id);
+      const reason = approvalReasonsByIdRef.current[question.id] ?? approvalReasonsById[question.id] ?? readLocalApprovalReasonDraft(question.id)?.reason ?? "";
       const grantedOverrides = {};
       if (decision === "approved") {
         if (selectedDurationSecs != null) grantedOverrides.duration_seconds = selectedDurationSecs;
@@ -13132,11 +13349,7 @@ export function NativeBottomPill({
         source: "native-pill",
         senderId: instanceIdRef.current,
       });
-      setApprovalReasonsById((prev) => {
-        const next = { ...prev };
-        delete next[question.id];
-        return next;
-      });
+      clearApprovalReasonDraft(question.id);
       setDurationSecsById((prev) => {
         if (!(question.id in prev)) return prev;
         const next = { ...prev };
@@ -13186,7 +13399,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, memoryBytesById, cpuMillisById, grantScopeById, recordSettledQuestion, syncQuestionRemovalToAttention]);
+  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, memoryBytesById, cpuMillisById, grantScopeById, recordSettledQuestion, syncQuestionRemovalToAttention, cancelApprovalReasonDraftTimer, clearApprovalReasonDraft]);
 
   useEffect(() => {
     setUiLocale(readPersistedUiLocale());
@@ -15168,7 +15381,9 @@ export function NativeBottomPill({
                 : []),
               ...selectedMomentoItems.map((q) => {
                 const busy = Boolean(submittingById[q.id]);
-                const reasonVal = approvalReasonsById[q.id] ?? "";
+                const reasonVal = Object.prototype.hasOwnProperty.call(approvalReasonsById, q.id)
+                  ? approvalReasonsById[q.id]
+                  : (readLocalApprovalReasonDraft(q.id)?.reason ?? "");
                 const resolvedOptions = resolveApprovalOptions(q);
                 const approveOption = resolvedOptions?.approveOption ?? null;
                 const denyOption = resolvedOptions?.denyOption ?? null;
@@ -15752,7 +15967,15 @@ export function NativeBottomPill({
                             value: reasonVal,
                             onChange: (event) => {
                               const val = event?.target?.value ?? "";
-                              setApprovalReasonsById((prev) => ({ ...prev, [q.id]: val }));
+                              updateApprovalReasonDraft(q, val);
+                            },
+                            onFocus: () => {
+                              activeFocusedApprovalIdRef.current = q.id;
+                            },
+                            onBlur: () => {
+                              if (activeFocusedApprovalIdRef.current === q.id) {
+                                activeFocusedApprovalIdRef.current = null;
+                              }
                             },
                             onKeyDown: (event) => { event?.stopPropagation?.(); },
                           }, "reason"),

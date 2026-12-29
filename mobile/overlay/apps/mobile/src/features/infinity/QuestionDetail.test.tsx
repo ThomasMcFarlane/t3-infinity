@@ -6,7 +6,20 @@ import { QuestionDetail } from "./QuestionDetail";
 
 const getQuestion = vi.hoisted(() => vi.fn());
 const answerQuestion = vi.hoisted(() => vi.fn());
-vi.mock("./useMomento", () => ({ client: { getQuestion, answerQuestion } }));
+const saveQuestionDraft = vi.hoisted(() => vi.fn());
+const kvStore = vi.hoisted(() => new Map<string, string>());
+vi.mock("./useMomento", () => ({ client: { getQuestion, answerQuestion, saveQuestionDraft } }));
+vi.mock("expo-sqlite/kv-store", () => ({
+  default: {
+    getItemSync: (key: string) => kvStore.get(key) ?? null,
+    setItemSync: (key: string, value: string) => {
+      kvStore.set(key, value);
+    },
+    removeItemSync: (key: string) => {
+      kvStore.delete(key);
+    },
+  },
+}));
 vi.mock("react-native", () => ({
   View: "div",
   Pressable: ({
@@ -25,7 +38,21 @@ vi.mock("react-native", () => ({
 }));
 vi.mock("../../components/ui/AppText", () => ({
   AppText: ({ children }: { children: ReactNode }) => <span>{children}</span>,
-  AppTextInput: () => <input />,
+  AppTextInput: ({
+    value,
+    onChangeText,
+    placeholder,
+  }: {
+    value?: string;
+    onChangeText?: (text: string) => void;
+    placeholder?: string;
+  }) => (
+    <input
+      value={value ?? ""}
+      placeholder={placeholder}
+      onChange={(e) => onChangeText?.(e.currentTarget.value)}
+    />
+  ),
 }));
 vi.mock("../../lib/composerImages", () => ({}));
 vi.mock("../../lib/uuid", () => ({}));
@@ -59,6 +86,8 @@ afterEach(() => {
   act(() => root.unmount());
   getQuestion.mockReset();
   answerQuestion.mockReset();
+  saveQuestionDraft.mockReset();
+  kvStore.clear();
   mockLocale.value = "en-GB";
   vi.unstubAllGlobals();
 });
@@ -296,4 +325,55 @@ it("renders CPU and memory stepper controls and submits stepped values on Approv
       }),
     }),
   );
+});
+
+it("persists optional approval note across remount and clears on Approve", async () => {
+  answerQuestion.mockResolvedValue({});
+  saveQuestionDraft.mockResolvedValue({});
+  const q = {
+    id: "ap-note-1",
+    title: "Approve pod raise",
+    approval: {
+      action: "pod_raise",
+      title: "Approve pod raise",
+      controls: [],
+    },
+  };
+
+  const first = await renderDetail({ question: q }, q);
+  const input = first.querySelector("input")!;
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(input, "Temporary compile boost");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(kvStore.get("infinity.approvalReasonDraft.v1:ap-note-1")).toBe("Temporary compile boost");
+  expect(saveQuestionDraft).not.toHaveBeenCalled();
+
+  // Unmount and remount -> note is restored automatically.
+  act(() => root.unmount());
+  const second = await renderDetail({ question: q }, q);
+  expect(second.querySelector("input")?.value).toBe("Temporary compile boost");
+
+  // Approve clears the draft and submits the saved reason.
+  const approveBtn = Array.from(second.querySelectorAll("button")).find(
+    (b) => b.textContent === "Approve",
+  );
+  await act(async () => approveBtn?.click());
+  expect(answerQuestion).toHaveBeenCalledWith(
+    "ap-note-1",
+    expect.objectContaining({
+      approval_decision: expect.objectContaining({
+        decision: "approved",
+        reason: "Temporary compile boost",
+      }),
+    }),
+  );
+  expect(kvStore.has("infinity.approvalReasonDraft.v1:ap-note-1")).toBe(false);
+
+  // Remount after submit -> stays empty.
+  act(() => root.unmount());
+  const third = await renderDetail({ question: q }, q);
+  expect(third.querySelector("input")?.value).toBe("");
 });
