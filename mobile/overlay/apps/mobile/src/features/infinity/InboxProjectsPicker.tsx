@@ -1,6 +1,8 @@
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/models";
 import { useState } from "react";
 import { Image, Pressable, ScrollView, TextInput, View } from "react-native";
 import { Path, Rect, Svg } from "react-native-svg";
+import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import {
@@ -10,6 +12,7 @@ import {
   type InboxProjectCatalogItem,
   type InboxProjectFilterStrings,
 } from "./inbox-project-filter.mjs";
+import { deriveProjectBadgeColors } from "./projectIconMatch";
 
 type PickerProps = {
   strings: InboxProjectFilterStrings;
@@ -19,6 +22,7 @@ type PickerProps = {
   onSearchChange: (value: string) => void;
   projects: ReadonlyArray<InboxProjectCatalogItem>;
   totalProjectCount: number;
+  resolveEnvironmentProject?: (canonicalKey: string) => EnvironmentProject | null;
   onToggleProject: (canonicalKey: string) => void;
   onClear: () => void;
   onSelectLanguage: (locale: InboxFilterLocale) => void;
@@ -26,18 +30,17 @@ type PickerProps = {
 };
 
 function CheckboxGlyph({ checked, dark }: { checked: boolean; dark: boolean }) {
-  const stroke = checked
-    ? (dark ? "#6ea4f4" : "#2563eb")
-    : (dark ? "#71717a" : "#a1a1aa");
-  const fill = checked ? (dark ? "rgba(110, 164, 244, 0.2)" : "rgba(37, 99, 235, 0.14)") : "transparent";
+  const accent = dark ? "#6ea4f4" : "#2563eb";
+  const stroke = checked ? accent : (dark ? "rgba(244, 244, 245, 0.34)" : "rgba(24, 24, 27, 0.30)");
+  const fill = checked ? (dark ? "rgba(110, 164, 244, 0.22)" : "rgba(37, 99, 235, 0.14)") : "transparent";
   return (
-    <Svg width={16} height={16} viewBox="0 0 18 18" fill="none">
+    <Svg width={15} height={15} viewBox="0 0 18 18" fill="none" style={{ flexShrink: 0 }}>
       <Rect x={1.5} y={1.5} width={15} height={15} rx={4} fill={fill} stroke={stroke} strokeWidth={1.6} />
       {checked && (
         <Path
           d="M5 9.2l2.6 2.6L13 6.2"
-          stroke={stroke}
-          strokeWidth={1.8}
+          stroke={accent}
+          strokeWidth={2}
           strokeLinecap="round"
           strokeLinejoin="round"
         />
@@ -46,8 +49,42 @@ function CheckboxGlyph({ checked, dark }: { checked: boolean; dark: boolean }) {
   );
 }
 
-function ProjectAvatar({ project, dark }: { project: InboxProjectCatalogItem; dark: boolean }) {
+function ProjectAvatar({
+  project,
+  envProject,
+  dark,
+}: {
+  project: InboxProjectCatalogItem;
+  envProject: EnvironmentProject | null;
+  dark: boolean;
+}) {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  // Prefer T3's native ProjectFavicon (uses projectFaviconUrlAtom + expo-image for PNG/ICO/WebP/SVG
+  // and honours custom projectIcon / faviconPath overrides) matched strictly by owner/repo.
+  if (envProject) {
+    return (
+      <View
+        style={{
+          width: 16,
+          height: 16,
+          borderRadius: 4,
+          overflow: "hidden",
+          flexShrink: 0,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <ProjectFavicon
+          environmentId={envProject.environmentId}
+          size={16}
+          projectTitle={envProject.title || project.displayKey}
+          workspaceRoot={envProject.workspaceRoot}
+          faviconPath={envProject.faviconPath}
+          projectIcon={envProject.projectIcon}
+        />
+      </View>
+    );
+  }
   if (project.iconUrl && failedUrl !== project.iconUrl) {
     return (
       <Image
@@ -58,12 +95,17 @@ function ProjectAvatar({ project, dark }: { project: InboxProjectCatalogItem; da
       />
     );
   }
+  const badge = deriveProjectBadgeColors(project.displayKey, dark);
   return (
     <View
-      className="size-4 shrink-0 items-center justify-center rounded border border-input-border"
-      style={{ backgroundColor: dark ? "#27272a" : "#e4e4e7" }}
+      className="size-4 shrink-0 items-center justify-center rounded-[4px]"
+      style={{ backgroundColor: badge.bg }}
     >
-      <Text numberOfLines={1} className="text-[9px] font-t3-bold text-foreground-muted">
+      <Text
+        numberOfLines={1}
+        className="text-[8px] font-t3-bold"
+        style={{ color: badge.fg, letterSpacing: -0.2 }}
+      >
         {buildProjectMonogram(project.displayKey)}
       </Text>
     </View>
@@ -83,26 +125,48 @@ export function InboxProjectsButton({
 }) {
   const { colorScheme } = useControlTheme();
   const dark = colorScheme === "dark";
+  const borderColor = active
+    ? (dark ? "rgba(110, 164, 244, 0.55)" : "rgba(37, 99, 235, 0.55)")
+    : (dark ? "rgba(244, 244, 245, 0.22)" : "rgba(24, 24, 27, 0.20)");
+  const backgroundColor = active
+    ? (dark ? "rgba(110, 164, 244, 0.16)" : "rgba(37, 99, 235, 0.12)")
+    : open
+      ? (dark ? "rgba(244, 244, 245, 0.10)" : "rgba(24, 24, 27, 0.08)")
+      : (dark ? "rgba(255, 255, 255, 0.06)" : "rgba(0, 0, 0, 0.04)");
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
       accessibilityState={{ expanded: open, selected: active }}
       onPress={onPress}
-      className="min-h-7 shrink-0 flex-row items-center gap-1 rounded-full border px-2.5 py-0.5 active:opacity-75"
+      className="min-h-6 shrink-0 flex-row items-center rounded-full border active:opacity-75"
       style={{
-        borderColor: active
-          ? (dark ? "rgba(110, 164, 244, 0.55)" : "rgba(37, 99, 235, 0.45)")
-          : (dark ? "rgba(255, 255, 255, 0.16)" : "rgba(0, 0, 0, 0.14)"),
-        backgroundColor: active
-          ? (dark ? "rgba(110, 164, 244, 0.18)" : "rgba(37, 99, 235, 0.10)")
-          : (dark ? "rgba(255, 255, 255, 0.05)" : "rgba(0, 0, 0, 0.04)"),
+        gap: 5,
+        paddingHorizontal: 8,
+        paddingVertical: 3,
+        maxWidth: 168,
+        borderColor,
+        backgroundColor,
       }}
     >
-      <Text numberOfLines={1} className="text-[11px] font-t3-medium text-foreground" style={{ flexShrink: 1 }}>
+      <Text
+        numberOfLines={1}
+        className="text-[11px] font-t3-medium"
+        style={{
+          flexShrink: 1,
+          color: active || open
+            ? (dark ? "#f4f4f5" : "#18181b")
+            : (dark ? "rgba(244, 244, 245, 0.80)" : "rgba(24, 24, 27, 0.78)"),
+        }}
+      >
         {label}
       </Text>
-      <Text className="text-[10px] text-foreground-muted">{open ? "▴" : "▾"}</Text>
+      <Text
+        className="text-[9px] text-foreground-muted"
+        style={{ opacity: 0.75, flexShrink: 0 }}
+      >
+        {open ? "▴" : "▾"}
+      </Text>
     </Pressable>
   );
 }
@@ -115,6 +179,7 @@ export function InboxProjectsPicker({
   onSearchChange,
   projects,
   totalProjectCount,
+  resolveEnvironmentProject,
   onToggleProject,
   onClear,
   onSelectLanguage,
@@ -123,36 +188,65 @@ export function InboxProjectsPicker({
   const { colors, colorScheme } = useControlTheme();
   const dark = colorScheme === "dark";
   const [langMenuOpen, setLangMenuOpen] = useState(false);
+  const [searchFocused, setSearchFocused] = useState(false);
   const currentLang =
     INBOX_FILTER_LOCALE_OPTIONS.find((opt) => opt.code === locale) ??
     INBOX_FILTER_LOCALE_OPTIONS[0]!;
   const clearLabel = selectedCount > 0 ? strings.clearButtonCount(selectedCount) : strings.clearButton;
+  const surfaceBg = dark ? "#18181b" : "#ffffff";
+  const softBg = dark ? "rgba(0, 0, 0, 0.24)" : "#f4f4f5";
+  const hairBorder = dark ? "#27272a" : "#e4e4e7";
+  const strongBorder = dark ? "rgba(244, 244, 245, 0.22)" : "rgba(24, 24, 27, 0.20)";
+  const accentColor = dark ? "#6ea4f4" : "#2563eb";
   return (
     <View
-      className="min-w-0 gap-2 rounded-xl border border-input-border bg-grouped-card p-2"
-      style={{ marginTop: 6, marginBottom: 4, overflow: "hidden" }}
+      className="min-w-0 rounded-[12px] border"
+      style={{
+        marginTop: 6,
+        marginBottom: 4,
+        padding: 8,
+        gap: 6,
+        overflow: "hidden",
+        backgroundColor: surfaceBg,
+        borderColor: strongBorder,
+        shadowColor: "#000",
+        shadowOpacity: dark ? 0.4 : 0.14,
+        shadowRadius: 12,
+        shadowOffset: { width: 0, height: 6 },
+        elevation: 6,
+      }}
     >
-      <View className="min-w-0 flex-row items-center justify-between gap-2">
+      <View className="min-w-0 flex-row items-center justify-between" style={{ gap: 6 }}>
         <Text
           numberOfLines={2}
-          className="min-w-0 flex-1 text-xs font-t3-bold text-foreground-muted"
+          className="min-w-0 flex-1 text-[11px] font-t3-bold text-foreground-muted"
           style={{ flexShrink: 1 }}
         >
           {strings.popoverTitle}
         </Text>
-        <View className="shrink-0 flex-row items-center gap-1.5">
+        <View className="shrink-0 flex-row items-center" style={{ gap: 4 }}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={strings.languageSelectAria}
             accessibilityState={{ expanded: langMenuOpen }}
             onPress={() => setLangMenuOpen((prev) => !prev)}
-            className="flex-row items-center gap-1 rounded-md border border-input-border px-1.5 py-0.5 active:bg-subtle"
-            style={{ backgroundColor: dark ? "#18181b" : "#f4f4f5" }}
+            className="min-h-[22px] flex-row items-center rounded-[6px] border active:opacity-80"
+            style={{
+              gap: 3,
+              paddingHorizontal: 5,
+              paddingVertical: 1,
+              backgroundColor: softBg,
+              borderColor: langMenuOpen
+                ? (dark ? "rgba(110, 164, 244, 0.55)" : "rgba(37, 99, 235, 0.55)")
+                : hairBorder,
+            }}
           >
             <Text numberOfLines={1} className="text-[11px] font-t3-medium text-foreground">
               {currentLang.flag} {currentLang.nativeLabel}
             </Text>
-            <Text className="text-[9px] text-foreground-muted">{langMenuOpen ? "▴" : "▾"}</Text>
+            <Text className="text-[8px] text-foreground-muted" style={{ opacity: 0.75 }}>
+              {langMenuOpen ? "▴" : "▾"}
+            </Text>
           </Pressable>
           <Pressable
             accessibilityRole="button"
@@ -160,8 +254,12 @@ export function InboxProjectsPicker({
             accessibilityState={{ disabled: selectedCount === 0 }}
             disabled={selectedCount === 0}
             onPress={onClear}
-            className="rounded-md px-1.5 py-0.5 active:bg-subtle"
-            style={{ opacity: selectedCount === 0 ? 0.4 : 1 }}
+            className="rounded-[6px] active:bg-subtle"
+            style={{
+              paddingHorizontal: 6,
+              paddingVertical: 2,
+              opacity: selectedCount === 0 ? 0.4 : 1,
+            }}
           >
             <Text numberOfLines={1} className="text-[11px] font-t3-medium text-foreground-muted">
               {clearLabel}
@@ -171,7 +269,8 @@ export function InboxProjectsPicker({
             accessibilityRole="button"
             accessibilityLabel={strings.closeLabel}
             onPress={onClose}
-            className="rounded-md px-1.5 py-0.5 active:bg-subtle"
+            className="rounded-[6px] active:bg-subtle"
+            style={{ paddingHorizontal: 5, paddingVertical: 2 }}
           >
             <Text numberOfLines={1} className="text-[11px] font-t3-bold text-foreground-muted">
               ✕
@@ -182,8 +281,13 @@ export function InboxProjectsPicker({
       {langMenuOpen && (
         <View
           accessibilityRole="menu"
-          className="min-w-0 gap-1 rounded-lg border border-input-border p-1"
-          style={{ backgroundColor: dark ? "#18181b" : "#f4f4f5" }}
+          className="min-w-0 rounded-[7px] border"
+          style={{
+            gap: 2,
+            padding: 4,
+            backgroundColor: softBg,
+            borderColor: hairBorder,
+          }}
         >
           {INBOX_FILTER_LOCALE_OPTIONS.map((opt) => {
             const active = opt.code === locale;
@@ -196,11 +300,13 @@ export function InboxProjectsPicker({
                   setLangMenuOpen(false);
                   onSelectLanguage(opt.code);
                 }}
-                className="flex-row items-center justify-between rounded-md px-2 py-1 active:bg-subtle"
+                className="flex-row items-center justify-between rounded-[6px] px-2 py-1 active:bg-subtle"
                 style={
                   active
                     ? {
-                        backgroundColor: dark ? "rgba(110, 164, 244, 0.16)" : "rgba(37, 99, 235, 0.10)",
+                        backgroundColor: dark
+                          ? "rgba(110, 164, 244, 0.14)"
+                          : "rgba(37, 99, 235, 0.10)",
                       }
                     : undefined
                 }
@@ -209,7 +315,7 @@ export function InboxProjectsPicker({
                   {opt.flag} {opt.nativeLabel}
                 </Text>
                 {active && (
-                  <Text className="text-xs font-t3-bold" style={{ color: dark ? "#6ea4f4" : "#2563eb" }}>
+                  <Text className="text-xs font-t3-bold" style={{ color: accentColor }}>
                     ✓
                   </Text>
                 )}
@@ -221,54 +327,82 @@ export function InboxProjectsPicker({
       <TextInput
         value={searchQuery}
         onChangeText={onSearchChange}
+        onFocus={() => setSearchFocused(true)}
+        onBlur={() => setSearchFocused(false)}
         placeholder={strings.searchPlaceholder}
         placeholderTextColor={colors["--color-foreground-muted"]}
         accessibilityLabel={strings.searchAriaLabel}
         autoCapitalize="none"
         autoCorrect={false}
-        className="min-w-0 rounded-lg border border-input-border px-2.5 py-1.5 text-xs text-foreground"
-        style={{ backgroundColor: dark ? "#18181b" : "#f4f4f5" }}
+        className="min-w-0 rounded-[7px] border text-xs text-foreground"
+        style={{
+          minHeight: 30,
+          paddingHorizontal: 9,
+          paddingVertical: 4,
+          backgroundColor: softBg,
+          borderColor: searchFocused
+            ? (dark ? "rgba(110, 164, 244, 0.60)" : "rgba(37, 99, 235, 0.60)")
+            : hairBorder,
+        }}
       />
       <ScrollView
         keyboardShouldPersistTaps="handled"
-        style={{ maxHeight: 190, minWidth: 0 }}
+        style={{ maxHeight: 200, minWidth: 0 }}
         contentContainerStyle={{ gap: 2 }}
       >
         {projects.length === 0 ? (
-          <Text className="py-3 text-center text-xs text-foreground-muted">
+          <Text
+            className="text-center text-xs text-foreground-muted"
+            style={{ paddingVertical: 10, paddingHorizontal: 6 }}
+          >
             {totalProjectCount === 0 ? strings.noProjects : strings.noMatches}
           </Text>
         ) : (
-          projects.map((project) => (
-            <Pressable
-              key={project.canonicalKey}
-              accessibilityRole="checkbox"
-              accessibilityState={{ checked: project.selected }}
-              accessibilityLabel={`${project.displayKey} (${project.count})`}
-              onPress={() => onToggleProject(project.canonicalKey)}
-              className="min-w-0 flex-row items-center gap-2 rounded-lg px-2 py-1.5 active:bg-subtle"
-              style={
-                project.selected
-                  ? {
-                      backgroundColor: dark ? "rgba(110, 164, 244, 0.14)" : "rgba(37, 99, 235, 0.08)",
-                    }
-                  : undefined
-              }
-            >
-              <CheckboxGlyph checked={project.selected} dark={dark} />
-              <ProjectAvatar project={project} dark={dark} />
-              <Text
-                numberOfLines={2}
-                className="min-w-0 flex-1 text-xs font-t3-medium text-foreground"
-                style={{ flexShrink: 1 }}
+          projects.map((project) => {
+            const envProject = resolveEnvironmentProject
+              ? resolveEnvironmentProject(project.canonicalKey)
+              : null;
+            return (
+              <Pressable
+                key={project.canonicalKey}
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: project.selected }}
+                accessibilityLabel={`${project.displayKey} (${project.count})`}
+                onPress={() => onToggleProject(project.canonicalKey)}
+                className="min-w-0 flex-row items-center rounded-[7px] active:bg-subtle"
+                style={{
+                  gap: 7,
+                  paddingHorizontal: 6,
+                  paddingVertical: 5,
+                  backgroundColor: project.selected
+                    ? (dark ? "rgba(110, 164, 244, 0.14)" : "rgba(37, 99, 235, 0.10)")
+                    : undefined,
+                }}
               >
-                {project.displayKey}
-              </Text>
-              <Text numberOfLines={1} className="shrink-0 text-[11px] text-foreground-muted">
-                {project.count}
-              </Text>
-            </Pressable>
-          ))
+                <CheckboxGlyph checked={project.selected} dark={dark} />
+                <ProjectAvatar project={project} envProject={envProject} dark={dark} />
+                <Text
+                  numberOfLines={2}
+                  className="min-w-0 flex-1 text-xs font-t3-medium"
+                  style={{
+                    flexShrink: 1,
+                    color: project.selected
+                      ? (dark ? "#f4f4f5" : "#18181b")
+                      : (dark ? "rgba(244, 244, 245, 0.80)" : "rgba(24, 24, 27, 0.78)"),
+                  }}
+                >
+                  {project.displayKey}
+                </Text>
+                <Text
+                  numberOfLines={1}
+                  className="shrink-0 text-[11px] text-foreground-muted"
+                  style={{ fontVariant: ["tabular-nums"], paddingHorizontal: 4 }}
+                >
+                  {project.count}
+                </Text>
+              </Pressable>
+            );
+          })
         )}
       </ScrollView>
     </View>

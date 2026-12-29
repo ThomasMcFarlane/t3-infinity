@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Keyboard,
   Pressable,
@@ -13,7 +13,12 @@ import { Circle, Path, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { ProviderIcon } from "../../components/ProviderIcon";
+import { useProjects } from "../../state/entities";
 import { PillOverlay, useReduceMotion, type Anchor } from "./PillOverlay";
+import {
+  buildCanonicalProjectIconIndex,
+  matchCanonicalEnvironmentProject,
+} from "./projectIconMatch";
 import { Asked, QuestionText, ThreadLink } from "./QuestionText";
 import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { useInlineVoiceDock } from "../voice-input/GlobalVoiceInputControl";
@@ -124,6 +129,11 @@ function RowStatusDot({ color }: { color: string }) {
 
 export function InfinityPill(props: Props) {
   const { questions, feed, paused, retrying, focused, refresh, resolve, projectIcons: hookProjectIcons } = useMomento(props);
+  const t3Projects = useProjects();
+  const canonicalProjectIndex = useMemo(
+    () => buildCanonicalProjectIconIndex(t3Projects),
+    [t3Projects],
+  );
   const voiceDock = useInlineVoiceDock(focused);
   const [showReason, setShowReason] = useState(false);
   const [drawer, setDrawer] = useState<Drawer>(null);
@@ -620,6 +630,9 @@ export function InfinityPill(props: Props) {
                   onSearchChange={setProjectSearchQuery}
                   projects={filteredCatalog}
                   totalProjectCount={projectCatalog.length}
+                  resolveEnvironmentProject={(key) =>
+                    matchCanonicalEnvironmentProject(key, canonicalProjectIndex)
+                  }
                   onToggleProject={toggleInboxProject}
                   onClear={clearInboxProjects}
                   onSelectLanguage={selectInboxLocale}

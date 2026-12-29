@@ -186,3 +186,92 @@ test("Android wires feed projectIconUrls with safe same-origin resolution, image
   assert.match(pillSource, /isMomentoApiIconUrl\(trimmed,\s*MOMENTO_ORIGIN\)/);
   assert.match(pillSource, /\[selected\.project, selected\.severity\]\.filter\(Boolean\)\.join\(" · "\)/);
 });
+
+test("Android InboxProjectsPicker resolves real T3 project favicons strictly by canonical owner/repo key", async () => {
+  const {
+    buildCanonicalProjectIconIndex,
+    matchCanonicalEnvironmentProject,
+    deriveProjectBadgeColors,
+  } = await import(
+    "../overlay/apps/mobile/src/features/infinity/projectIconMatch.ts"
+  );
+  const pillSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InfinityPill.tsx"),
+    "utf8",
+  );
+  const pickerSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InboxProjectsPicker.tsx"),
+    "utf8",
+  );
+  const apiSource = fs.readFileSync(
+    path.join(repoRoot, "src/momento-api-client.mjs"),
+    "utf8",
+  );
+
+  // Verify T3 host project wiring (useProjects -> ProjectFavicon) and MIME normalization.
+  assert.match(pillSource, /useProjects\(\)/);
+  assert.match(pillSource, /buildCanonicalProjectIconIndex\(t3Projects\)/);
+  assert.match(pillSource, /resolveEnvironmentProject=/);
+  assert.match(pickerSource, /<ProjectFavicon/);
+  assert.match(pickerSource, /deriveProjectBadgeColors/);
+  assert.match(apiSource, /ALLOWED_ICON_MEDIA_TYPES\.has\(uriMime\)/);
+
+  const projects = [
+    {
+      id: "p-dyn",
+      environmentId: "env-1",
+      title: ".cluster",
+      workspaceRoot: "/home/Storage/Projects/repositories/DynacomSolutions/.cluster",
+      faviconPath: "favicon.png",
+      repositoryIdentity: {
+        canonicalKey: "github.com/DynacomSolutions/.cluster",
+        displayName: "DynacomSolutions/.cluster",
+      },
+    },
+    {
+      id: "p-thm",
+      environmentId: "env-1",
+      title: ".cluster",
+      workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/.cluster",
+      repositoryIdentity: {
+        canonicalKey: "https://github.com/ThomasMcFarlane/.cluster.git",
+        owner: "ThomasMcFarlane",
+        name: ".cluster",
+      },
+    },
+    {
+      id: "p-scratch",
+      environmentId: "env-1",
+      title: "t3-infinity",
+      isScratch: true,
+      workspaceRoot: "/home/Storage/Projects/repositories/.worktrees/ThomasMcFarlane/task-1/t3-infinity",
+    },
+    {
+      id: "p-real",
+      environmentId: "env-1",
+      title: "t3-infinity",
+      faviconPath: "favicon.png",
+      workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity",
+    },
+  ];
+
+  const index = buildCanonicalProjectIconIndex(projects);
+
+  // Strict canonical owner/repo matches stay isolated across orgs.
+  assert.equal(matchCanonicalEnvironmentProject("DynacomSolutions/.cluster", index)?.id, "p-dyn");
+  assert.equal(matchCanonicalEnvironmentProject("thomasmcfarlane/.cluster", index)?.id, "p-thm");
+  assert.equal(matchCanonicalEnvironmentProject("OtherOrg/.cluster", index), null);
+
+  // Bare repo names NEVER match owner/repo entries.
+  assert.equal(matchCanonicalEnvironmentProject(".cluster", index), null);
+  assert.equal(matchCanonicalEnvironmentProject("t3-infinity", index), null);
+
+  // Worktree path fallback resolves org/repo accurately and non-scratch with favicon wins.
+  assert.equal(matchCanonicalEnvironmentProject("ThomasMcFarlane/t3-infinity", index)?.id, "p-real");
+
+  // Deterministic badge fallback returns stable colour pairs.
+  const darkBadgeA = deriveProjectBadgeColors("ThomasMcFarlane/t3-infinity", true);
+  const darkBadgeB = deriveProjectBadgeColors("thomasmcfarlane/t3-infinity", true);
+  assert.deepEqual(darkBadgeA, darkBadgeB);
+  assert.ok(darkBadgeA.bg && darkBadgeA.fg);
+});
