@@ -13,7 +13,7 @@ import { Circle, Path, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { ProviderIcon } from "../../components/ProviderIcon";
-import { PillOverlay, type Anchor } from "./PillOverlay";
+import { PillOverlay, useReduceMotion, type Anchor } from "./PillOverlay";
 import { Asked, QuestionText, ThreadLink } from "./QuestionText";
 import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { useInlineVoiceDock } from "../voice-input/GlobalVoiceInputControl";
@@ -29,6 +29,8 @@ import {
 } from "./momento-api-client.mjs";
 import {
   latchWorkingIdentity,
+  nextPillChoreographyStage,
+  PILL_STAGE_DURATION_MS,
   reconcile,
   selectDefaultTab,
   selectTab,
@@ -125,6 +127,10 @@ export function InfinityPill(props: Props) {
   const voiceDock = useInlineVoiceDock(focused);
   const [showReason, setShowReason] = useState(false);
   const [drawer, setDrawer] = useState<Drawer>(null);
+  const [closingDrawer, setClosingDrawer] = useState<Drawer>(null);
+  const [closingStage, setClosingStage] = useState<"closing-y" | "closing-x" | null>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reduceMotionPref = useReduceMotion();
   const [latchedWorking, setLatchedWorking] = useState<ThreadWorkingLatch>({ key: null });
   const [showProjectPicker, setShowProjectPicker] = useState(false);
   const [projectSearchQuery, setProjectSearchQuery] = useState("");
@@ -150,7 +156,15 @@ export function InfinityPill(props: Props) {
   const threadKey = props.threadId ? `${props.environmentId ?? ""}:${props.threadId}` : null;
   useEffect(() => {
     setDrawer(null);
+    setClosingDrawer(null);
+    setClosingStage(null);
     setShowReason(false);
+  }, [threadKey]);
+  useEffect(() => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
   }, [threadKey]);
   useEffect(() => {
     setShowProjectPicker(false);
@@ -308,24 +322,41 @@ export function InfinityPill(props: Props) {
       (drawer.tab === "input" || drawer.tab === "approval") &&
       unfilteredCounts[drawer.tab] > 0,
   );
-  const current =
+  const activeDrawer =
     rawReconciled ??
     (preserveFilteredEmptyDrawer && drawer
       ? (drawer.selected === undefined && drawer.all === undefined ? drawer : { tab: drawer.tab })
       : null);
+  const current = activeDrawer ?? (anchored ? closingDrawer : null);
   const pauseVisible = Boolean(anchored && paused && showReason);
   const overlay = Boolean(current || pauseVisible);
   const drawerChanged =
-    current !== drawer &&
+    activeDrawer !== drawer &&
     !(
-      current &&
+      activeDrawer &&
       drawer &&
-      current.tab === drawer.tab &&
-      current.selected === drawer.selected &&
-      current.all === drawer.all
+      activeDrawer.tab === drawer.tab &&
+      activeDrawer.selected === drawer.selected &&
+      activeDrawer.all === drawer.all
     );
-  if (drawerChanged) setDrawer(current);
+  if (drawerChanged) setDrawer(activeDrawer);
   if (showReason && !pauseVisible) setShowReason(false);
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
+  }, []);
+  const clearClosing = () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setClosingDrawer(null);
+    setClosingStage(null);
+  };
   if (!rows.length && !paused && !voiceDock) return null;
   const visible = current ? displayRows.filter((row) => row.tab === current.tab) : [];
   const selected = visible.find((row) => row.id === current?.selected);
@@ -354,12 +385,42 @@ export function InfinityPill(props: Props) {
     setShowProjectPicker(false);
     setProjectSearchQuery("");
     Keyboard.dismiss();
+    if (!activeDrawer) {
+      clearClosing();
+      setDrawer(null);
+      return;
+    }
+    if (reduceMotionPref !== false) {
+      clearClosing();
+      setDrawer(null);
+      return;
+    }
+    const closingSnapshot = activeDrawer;
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setClosingDrawer(closingSnapshot);
+    setClosingStage(nextPillChoreographyStage("open", "close") === "closing-y" ? "closing-y" : "closing-x");
     setDrawer(null);
+    // Stage 1: collapse downward (closing-y), Stage 2: collapse horizontally (closing-x)
+    closeTimerRef.current = setTimeout(() => {
+      setClosingStage("closing-x");
+      closeTimerRef.current = setTimeout(() => {
+        closeTimerRef.current = null;
+        setClosingDrawer(null);
+        setClosingStage(null);
+      }, PILL_STAGE_DURATION_MS);
+    }, PILL_STAGE_DURATION_MS);
   };
   const back = () => {
-    if (!current?.selected) return close();
+    if (!activeDrawer) {
+      clearClosing();
+      return;
+    }
+    if (!activeDrawer.selected) return close();
     Keyboard.dismiss();
-    setDrawer({ tab: current.tab });
+    setDrawer({ tab: activeDrawer.tab });
   };
   function withAnchor(openOverlay: () => void) {
     if (overlay) return openOverlay();
@@ -379,7 +440,8 @@ export function InfinityPill(props: Props) {
   function show(next: Drawer) {
     setShowReason(false);
     if (!next) return close();
-    if (current) Keyboard.dismiss();
+    clearClosing();
+    if (activeDrawer) Keyboard.dismiss();
     withAnchor(() => setDrawer(next));
   }
   const navigate: Props["onOpenThread"] = (params) => {
@@ -414,7 +476,7 @@ export function InfinityPill(props: Props) {
   const hideReason = () => setShowReason(false);
   const defaultTab = selectDefaultTab(
     hasActiveProjectFilter ? unfilteredCounts : counts,
-    current?.tab,
+    activeDrawer?.tab,
   );
   const bar = (
     <PillBar
@@ -423,19 +485,19 @@ export function InfinityPill(props: Props) {
       startedAt={activeStartedAt}
       counts={counts}
       visibleCounts={hasActiveProjectFilter ? unfilteredCounts : undefined}
-      expanded={Boolean(current)}
+      expanded={Boolean(activeDrawer)}
       toggle={
         defaultTab
-          ? () => show(current ? null : { tab: defaultTab })
+          ? () => show(activeDrawer ? null : { tab: defaultTab })
           : undefined
       }
       voiceDock={voiceDock}
       pauseVisible={pauseVisible}
-      current={current?.tab}
+      current={activeDrawer?.tab}
       select={(tab) => {
         setShowProjectPicker(false);
         setProjectSearchQuery("");
-        show(selectTab(current, tab));
+        show(selectTab(activeDrawer, tab));
       }}
       onPause={paused ? () => withAnchor(() => setShowReason(!pauseVisible)) : undefined}
     />
@@ -471,6 +533,7 @@ export function InfinityPill(props: Props) {
         <PillOverlay
           anchor={anchor}
           bar={bar}
+          closingStage={closingStage}
           close={pauseVisible ? hideReason : close}
           back={pauseVisible ? hideReason : back}
           tooltip={pauseVisible && (

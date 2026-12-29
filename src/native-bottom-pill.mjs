@@ -6234,7 +6234,23 @@ function resolveIssueThreadLabel(issue, threadTitles = {}, fallbackThreadTitle =
   return null;
 }
 
-const PANEL_TRANSITION_FALLBACK_MS = 180;
+export const PILL_STAGE_DURATION_MS = 120;
+const PANEL_TRANSITION_FALLBACK_MS = PILL_STAGE_DURATION_MS * 2 + 20;
+
+export function nextPillChoreographyStage(stage, direction) {
+  if (direction === "open") {
+    if (stage === "opening-x") return "opening-y";
+    if (stage === "opening-y") return "open";
+    return "opening-x";
+  }
+  if (direction === "close") {
+    if (stage === "opening-x") return "closing-x";
+    if (stage === "closing-y") return "closing-x";
+    if (stage === "closing-x") return "closed";
+    return "closing-y";
+  }
+  return "closed";
+}
 
 function prefersReducedMotion() {
   try {
@@ -7220,6 +7236,8 @@ export function NativeBottomPill({
   const [retrying, setRetrying] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [isCollapsing, setIsCollapsing] = useState(false);
+  const [motionStage, setMotionStage] = useState("closed");
+  const motionTimerRef = useRef(null);
 
   const fileInputRef = useRef(null);
   const composerTextareaRef = useRef(null);
@@ -8247,9 +8265,37 @@ export function NativeBottomPill({
   // Keep the last panel mounted during its exit transition.
   const shellRef = useRef(null);
   const prevExpandedRef = useRef(null);
+  const prevChatKeyForMotionRef = useRef(chatKey);
   const skipNextTransitionRef = useRef(false);
   const lastOpenTabRef = useRef(null);
   const lastOpenIsWideRef = useRef(false);
+  const lastOpenPanelHeightRef = useRef(0);
+
+  const measureOpenPanelHeight = useCallback(() => {
+    const shell = shellRef.current;
+    const panel = shell?.querySelector?.(".ast-panel");
+    if (!panel) return 0;
+    const rectHeight = panel.getBoundingClientRect?.().height || 0;
+    const offsetHeight = panel.offsetHeight || 0;
+    return Math.ceil(rectHeight || offsetHeight || 0);
+  }, []);
+
+  const lockPreCloseHeight = useCallback(() => {
+    const shell = shellRef.current;
+    if (!shell) return 0;
+    if (motionStage === "opening-x") {
+      shell.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
+      return 0;
+    }
+    const measured = measureOpenPanelHeight();
+    const height = measured > 0 ? measured : lastOpenPanelHeightRef.current;
+    if (height > 0) {
+      lastOpenPanelHeightRef.current = height;
+      shell.style?.setProperty?.("--ast-collapse-height", `${height}px`);
+    }
+    return height;
+  }, [measureOpenPanelHeight, motionStage]);
 
   const recordResolvedCardStatus = useCallback((id, status, entryKey = null) => {
     if (!status) return;
@@ -8321,12 +8367,20 @@ export function NativeBottomPill({
       pendingSseRefreshRef.current = false;
       cachedMomentoScopeKeyRef.current = null;
       hasCachedMomentoItemsForScopeRef.current = false;
-      skipNextTransitionRef.current = true;
+      skipNextTransitionRef.current = false;
+      prevExpandedRef.current = false;
       lockedOpenTabRef.current = null;
       lastOpenTabRef.current = null;
       lastOpenIsWideRef.current = false;
+      if (motionTimerRef.current != null) {
+        clearTimeout(motionTimerRef.current);
+        motionTimerRef.current = null;
+      }
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
       const cachedForThread = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
       setIsCollapsing(false);
+      setMotionStage("closed");
       setExpanded(false);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
@@ -11313,40 +11367,170 @@ export function NativeBottomPill({
     };
   }, [effectiveExpanded, expandedInputId, activeStep, draftsByQuestionId]);
 
-  // The panel alone animates. Never translate, fade or resize the bottom controls.
+  // Track the live rendered panel height while open so close always collapses
+  // from the exact pre-close pixel height (mo-3k8x96).
+  useLayoutEffectHook(() => {
+    if (!effectiveExpanded || motionStage !== "open") return undefined;
+    const measured = measureOpenPanelHeight();
+    if (measured > 0) {
+      lastOpenPanelHeightRef.current = measured;
+    }
+    return undefined;
+  }, [
+    effectiveExpanded,
+    motionStage,
+    effectiveTab,
+    expandedInputId,
+    expandedApprovalKey,
+    taskSelection,
+    measureOpenPanelHeight,
+  ]);
+
+  // Two-stage open/close choreography (mo-3k8x96):
+  // Open:  opening-x (horizontal outward) -> opening-y (vertical upward) -> open
+  // Close: closing-y (vertical downward) -> closing-x (horizontal inward) -> closed
+  // Rapid toggling clears the in-flight timer and transitions cleanly without sticking.
   useLayoutEffectHook(() => {
     const wasExpanded = prevExpandedRef.current;
+    const threadChanged = prevChatKeyForMotionRef.current !== chatKey;
+    prevChatKeyForMotionRef.current = chatKey;
     prevExpandedRef.current = effectiveExpanded;
     const skip = skipNextTransitionRef.current;
     skipNextTransitionRef.current = false;
-    const panel = shellRef.current?.querySelector?.(".ast-panel");
-    if (!wasExpanded || effectiveExpanded || skip || !isVisible || !panel || prefersReducedMotion()) {
+    if (motionTimerRef.current != null) {
+      clearTimeout(motionTimerRef.current);
+      motionTimerRef.current = null;
+    }
+    if (threadChanged) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
       setIsCollapsing(false);
+      setMotionStage(effectiveExpanded ? "open" : "closed");
       return undefined;
     }
-
-    setIsCollapsing(true);
-    const finish = () => setIsCollapsing(false);
-    const onEnd = (event) => {
-      if (event.target === panel && event.propertyName === "transform") finish();
-    };
-    panel.addEventListener("transitionend", onEnd);
-    const fallback = setTimeout(finish, PANEL_TRANSITION_FALLBACK_MS);
-    return () => {
-      clearTimeout(fallback);
-      panel.removeEventListener("transitionend", onEnd);
-    };
+    if (!isVisible || skip || prefersReducedMotion()) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
+      setIsCollapsing(false);
+      setMotionStage(effectiveExpanded ? "open" : "closed");
+      return undefined;
+    }
+    if (effectiveExpanded && !wasExpanded) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
+      setIsCollapsing(false);
+      setMotionStage("opening-x");
+      const toVertical = () => {
+        setMotionStage("opening-y");
+        motionTimerRef.current = setTimeout(() => {
+          motionTimerRef.current = null;
+          setMotionStage("open");
+        }, PILL_STAGE_DURATION_MS);
+      };
+      motionTimerRef.current = setTimeout(toVertical, PILL_STAGE_DURATION_MS);
+      return () => {
+        if (motionTimerRef.current != null) {
+          clearTimeout(motionTimerRef.current);
+          motionTimerRef.current = null;
+        }
+      };
+    }
+    if (!effectiveExpanded && wasExpanded) {
+      const panel = shellRef.current?.querySelector?.(".ast-panel");
+      if (!panel) {
+        shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+        lastOpenPanelHeightRef.current = 0;
+        setIsCollapsing(false);
+        setMotionStage("closed");
+        return undefined;
+      }
+      if (motionStage === "opening-x") {
+        // Panel has not expanded vertically yet; skip closing-y so we never
+        // lock natural height or flash the panel at full opacity (mo-3k8x96).
+        shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+        lastOpenPanelHeightRef.current = 0;
+        setIsCollapsing(true);
+        setMotionStage("closing-x");
+        motionTimerRef.current = setTimeout(() => {
+          motionTimerRef.current = null;
+          setIsCollapsing(false);
+          setMotionStage("closed");
+        }, PILL_STAGE_DURATION_MS);
+        return () => {
+          if (motionTimerRef.current != null) {
+            clearTimeout(motionTimerRef.current);
+            motionTimerRef.current = null;
+          }
+        };
+      }
+      // Lock the panel's pre-close rendered height (captured synchronously before
+      // .is-collapsing applied, falling back to the live open height ref) so
+      // ast-collapse-y collapses monotonically with zero jump or snap (mo-3k8x96).
+      const lockedCssValue = shellRef.current?.style?.getPropertyValue?.("--ast-collapse-height")?.trim() ?? "";
+      const lockedNumeric = lockedCssValue.endsWith("px") ? Math.ceil(Number.parseFloat(lockedCssValue) || 0) : 0;
+      const measuredHeight = lockedNumeric > 0
+        ? lockedNumeric
+        : (lastOpenPanelHeightRef.current > 0
+          ? lastOpenPanelHeightRef.current
+          : Math.ceil(panel.getBoundingClientRect?.().height || panel.offsetHeight || 0));
+      if (measuredHeight > 0) {
+        lastOpenPanelHeightRef.current = measuredHeight;
+        shellRef.current?.style?.setProperty?.("--ast-collapse-height", `${measuredHeight}px`);
+      }
+      setIsCollapsing(true);
+      setMotionStage("closing-y");
+      const toHorizontal = () => {
+        setMotionStage("closing-x");
+        motionTimerRef.current = setTimeout(() => {
+          motionTimerRef.current = null;
+          shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+          lastOpenPanelHeightRef.current = 0;
+          setIsCollapsing(false);
+          setMotionStage("closed");
+        }, PILL_STAGE_DURATION_MS);
+      };
+      const onEnd = (event) => {
+        if (event.target === panel && event.propertyName === "transform") {
+          if (motionTimerRef.current != null) {
+            clearTimeout(motionTimerRef.current);
+            motionTimerRef.current = null;
+          }
+          toHorizontal();
+        }
+      };
+      panel.addEventListener("transitionend", onEnd);
+      motionTimerRef.current = setTimeout(toHorizontal, PILL_STAGE_DURATION_MS);
+      return () => {
+        if (motionTimerRef.current != null) {
+          clearTimeout(motionTimerRef.current);
+          motionTimerRef.current = null;
+        }
+        panel.removeEventListener("transitionend", onEnd);
+      };
+    }
+    if (!effectiveExpanded && !wasExpanded) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
+      setIsCollapsing(false);
+      setMotionStage("closed");
+    }
+    return undefined;
   }, [effectiveExpanded, isVisible, chatKey]);
 
-  // Clear detail selection once collapsed and no longer holding open for exit animation
-  // (covers reduced-motion and non-animated collapse paths while preserving smooth collapse).
+  // Clear detail selection ONLY once collapsed and the close animation has completed
+  // (covers reduced-motion and non-animated collapse paths while keeping the open
+  // detail mounted throughout closing-y / closing-x so the list never swaps in mid-collapse).
   useEffect(() => {
-    if (!effectiveExpanded && !isCollapsing) {
+    const closeAnimationActive = isCollapsing
+      || motionTimerRef.current != null
+      || motionStage === "closing-y"
+      || motionStage === "closing-x";
+    if (!effectiveExpanded && !closeAnimationActive) {
       setTaskSelection(null);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
     }
-  }, [effectiveExpanded, isCollapsing]);
+  }, [effectiveExpanded, isCollapsing, motionStage]);
 
   // Direct-open handler for specific transcript cards and sidebar "needs you" jumps (mo-ehbysv).
   // Tab/counter clicks MUST remain strictly list-first per AGENTS.md; only clicking
@@ -11371,7 +11555,14 @@ export function NativeBottomPill({
     const collapseImmediatelyWithoutFlash = () => {
       skipNextTransitionRef.current = true;
       lastOpenTabRef.current = null;
+      lastOpenPanelHeightRef.current = 0;
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      if (motionTimerRef.current != null) {
+        clearTimeout(motionTimerRef.current);
+        motionTimerRef.current = null;
+      }
       setIsCollapsing(false);
+      setMotionStage("closed");
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
       lockedOpenTabRef.current = null;
@@ -11621,18 +11812,19 @@ export function NativeBottomPill({
   }, [openThread, resolveThreadId]);
 
   const handleSelectTab = useCallback((tab, event) => {
-    setTaskSelection(null);
     setInboxProjectPopoverOpen(false);
     setInboxProjectSearchQuery("");
     stopEvent(event);
     setApprovalError(null);
     if (effectiveExpanded && effectiveTab === tab) {
-      // Preserve detail selection until collapse finishes so the shell animates
-      // out from its current height without snapping to the compact list height.
+      // Lock the rendered panel height before .is-collapsing commits and keep
+      // detail selection mounted until collapse completes (mo-3k8x96).
+      lockPreCloseHeight();
       setExpanded(false);
     } else {
       // Binding universal list-first rule: opening or switching to any tab always
       // clears detail selection so the list view renders first.
+      setTaskSelection(null);
       pendingOpenTargetRef.current = null;
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
@@ -11640,24 +11832,25 @@ export function NativeBottomPill({
       setActiveTab(tab);
       setExpanded(true);
     }
-  }, [effectiveExpanded, effectiveTab]);
+  }, [effectiveExpanded, effectiveTab, lockPreCloseHeight]);
 
   const handleToggleExpanded = useCallback((event) => {
-    setTaskSelection(null);
     setInboxProjectPopoverOpen(false);
     setInboxProjectSearchQuery("");
     stopEvent(event);
     setApprovalError(null);
     if (!effectiveExpanded) {
+      setTaskSelection(null);
       lockedOpenTabRef.current = effectiveTab;
       setActiveTab(effectiveTab);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
       setExpanded(true);
     } else {
+      lockPreCloseHeight();
       setExpanded(false);
     }
-  }, [effectiveExpanded, effectiveTab]);
+  }, [effectiveExpanded, effectiveTab, lockPreCloseHeight]);
 
   const getDraftForQuestion = (question) => {
     if (!question?.id) return {};
@@ -12557,10 +12750,11 @@ export function NativeBottomPill({
       }
       if (effectiveExpanded) {
         event?.preventDefault?.();
+        lockPreCloseHeight();
         setExpanded(false);
       }
     }
-  }, [lightbox, inboxProjectPopoverOpen, effectiveExpanded, handleSelectTab]);
+  }, [lightbox, inboxProjectPopoverOpen, effectiveExpanded, handleSelectTab, lockPreCloseHeight]);
 
   const handleContainerStopPropagation = useCallback((event) => {
     event?.stopPropagation?.();
@@ -15481,7 +15675,8 @@ export function NativeBottomPill({
     children: [
       jsx("div", {
         ref: shellRef,
-        className: `ast-shell${isWorkingList ? " is-working-list" : ""}${visuallyClosed ? " is-closed" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
+        className: `ast-shell${isWorkingList ? " is-working-list" : ""}${visuallyClosed ? " is-closed" : ""}${effectiveExpanded && motionStage === "opening-x" ? " is-opening-x" : ""}${effectiveExpanded && motionStage === "opening-y" ? " is-opening-y" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-y" ? " is-closing-y" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-x" ? " is-closing-x" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
+        "data-pill-stage": visuallyClosed ? "closed" : (motionStage || (effectiveExpanded ? "open" : "closing-y")),
         children: [
           ...(!visuallyClosed
             ? [jsx("div", {

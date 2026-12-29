@@ -487,6 +487,6 @@ test("mo-vgzbn2: patch, useMomento, and InfinityPill wire threadTitle and derive
   );
   assert.match(
     pillSource,
-    /useEffect\(\(\) => \{\s*setDrawer\(null\);\s*setShowReason\(false\);\s*\}, \[threadKey\]\);/,
+    /useEffect\(\(\) => \{\s*setDrawer\(null\);\s*setClosingDrawer\(null\);\s*setClosingStage\(null\);\s*setShowReason\(false\);\s*\}, \[threadKey\]\);/,
   );
 });
