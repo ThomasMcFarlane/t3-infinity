@@ -1719,21 +1719,61 @@ export function startTranscriptCardObserver({
 } = {}) {
   if (!root || !doc) return () => {};
 
+  const collectLiveStateIds = (liveState) => {
+    const ids = new Set();
+    if (!liveState || typeof liveState !== "object") return ids;
+    const {
+      regularQuestions = [],
+      momentoApprovals = [],
+      hostApprovals = [],
+    } = liveState;
+    if (Array.isArray(regularQuestions)) {
+      for (const item of regularQuestions) {
+        const id = item?.id ?? item?.question_id;
+        if (typeof id === "string" && id) ids.add(`q:${id}`);
+      }
+    }
+    if (Array.isArray(momentoApprovals)) {
+      for (const item of momentoApprovals) {
+        const id = item?.id ?? item?.question_id;
+        if (typeof id === "string" && id) ids.add(`m:${id}`);
+      }
+    }
+    if (Array.isArray(hostApprovals)) {
+      for (const item of hostApprovals) {
+        const id = item?.requestId ?? item?.id;
+        if (typeof id === "string" && id) ids.add(`h:${id}`);
+      }
+    }
+    return ids;
+  };
   const runScan = () => {
     enhanceTranscriptContainer(root, { doc, liveState: getLiveState(), onOpenItem, chatKey });
   };
+  const seenLiveStateIds = collectLiveStateIds(getLiveState());
   const emptyDirtyRows = new Set();
   const refreshLiveState = () => {
-    // Live-state changes only affect already-mounted card statuses and stale host
+    const liveState = getLiveState();
+    const currentIds = collectLiveStateIds(liveState);
+    let hasNewId = false;
+    for (const id of currentIds) {
+      if (!seenLiveStateIds.has(id)) {
+        seenLiveStateIds.add(id);
+        hasNewId = true;
+      }
+    }
+    // Live-state changes normally only affect already-mounted card statuses and stale host
     // reconciliation. Passing an empty dirtyRows set skips full-pane CANDIDATE_SELECTOR
     // Fiber and legacy-text scans while still retiring any stale host (which triggers a
-    // full rescan automatically if a host is retired).
+    // full rescan automatically if a host is retired). If a new question or approval ID
+    // appears, run a full scan so reused rows whose payload arrived via React props or
+    // text without an observed DOM mutation are mounted.
     enhanceTranscriptContainer(root, {
       doc,
-      liveState: getLiveState(),
+      liveState,
       onOpenItem,
       chatKey,
-      dirtyRows: emptyDirtyRows,
+      dirtyRows: hasNewId ? null : emptyDirtyRows,
     });
   };
 

@@ -515,6 +515,7 @@ const listeners = new Set();
 // Explicit user actions bump hoverUserActionVersion and apply immediately.
 let hoverFrozen = false;
 let hoverUserActionVersion = 0;
+let hoverStateVersion = 0;
 let hoverFlushNonce = 0;
 let hoverDeferredDirty = false;
 let lastPartitionSnapshot = null;
@@ -527,8 +528,13 @@ export function isSidebarHoverFrozen() {
   return hoverFrozen;
 }
 
+export function getSidebarHoverVersion() {
+  return hoverStateVersion;
+}
+
 export function notifySidebarUserAction() {
   hoverUserActionVersion += 1;
+  hoverStateVersion += 1;
   frozenPartitionSnapshot = null;
   frozenPendingKeysSnapshot = null;
   hoverDeferredDirty = false;
@@ -538,6 +544,7 @@ export function setSidebarHoverFrozen(frozen) {
   const next = Boolean(frozen);
   if (hoverFrozen === next) return hoverFrozen;
   hoverFrozen = next;
+  hoverStateVersion += 1;
   if (hoverFrozen) {
     if (lastPartitionSnapshot && lastPartitionSnapshot.version === hoverUserActionVersion) {
       frozenPartitionSnapshot = lastPartitionSnapshot;
@@ -690,6 +697,7 @@ export function reloadSidebarState() {
   knownOrchestratorKeys.clear();
   hoverFrozen = false;
   hoverUserActionVersion = 0;
+  hoverStateVersion = 0;
   hoverFlushNonce = 0;
   hoverDeferredDirty = false;
   lastPartitionSnapshot = null;

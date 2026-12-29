@@ -169,9 +169,10 @@ def main(argv=None):
             '''trialRouteKey=e.trialRouteThreadKey??l,
             trialPendingKeys=(0,Z.useMemo)(()=>trialPendingThreadKeys(trialPendingRequests),[trialPendingRequests]),
             trialOpenQuestionKeys=(0,Z.useMemo)(()=>trialOpenQuestionThreadKeys(trialPendingRequests),[trialPendingRequests]),
+            trialHoverVersion=getSidebarHoverVersion(),
             {orchestratorGroupsByKey:trialOrchestratorGroupsByKey,customGroupThreads:trialCustomGroupThreads,pinned:M,active:N,working:P,snoozed:F,settled:I,inboxThread:trialInboxThread,inboxKey:trialInboxKey,pendingKeys:trialPlacedPendingKeys,renderedThreadKeys:trialRenderedThreadKeys}=(0,Z.useMemo)(()=>trialPartitionSidebar({
               pinned:j.pinnedThreads,active:j.activeThreads,working:j.workingThreads,snoozed:j.snoozedThreads,settled:j.settledThreads,
-            },trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys),[j.pinnedThreads,j.activeThreads,j.workingThreads,j.snoozedThreads,j.settledThreads,trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys]),
+            },trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys),[j.pinnedThreads,j.activeThreads,j.workingThreads,j.snoozedThreads,j.settledThreads,trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys,trialHoverVersion]),
             trialActiveKey=resolveActiveHighlightKey(e.trialRouteThreadKey,l,{inboxKey:trialInboxKey,pendingKeys:trialPlacedPendingKeys,renderedThreadKeys:trialRenderedThreadKeys}),
             trialExpandOrch=thread=>{const grp=trialOrchestratorGroupsByKey.get(RX(thread));return grp?[thread,...grp.visibleChildren.map(c=>c.thread)]:[thread];},
             trialCustomVisible=trialSections.customGroups.groups.flatMap(g=>{const entries=trialCustomGroupThreads.get(g.id)??[];return getVisibleCustomGroupEntries(entries,g,{routeKey:trialRouteKey,orchestratorGroupsByKey:trialOrchestratorGroupsByKey,pendingKeys:trialPendingKeys,draftKeys:trialDraftKeys}).flatMap(({thread})=>trialExpandOrch(thread));}),
@@ -709,9 +710,10 @@ def main(argv=None):
             '''trialRouteKey=e.trialRouteThreadKey??l,
             trialPendingKeys=(0,Z.useMemo)(()=>trialPendingThreadKeys(trialPendingRequests),[trialPendingRequests]),
             trialOpenQuestionKeys=(0,Z.useMemo)(()=>trialOpenQuestionThreadKeys(trialPendingRequests),[trialPendingRequests]),
+            trialHoverVersion=getSidebarHoverVersion(),
             {orchestratorGroupsByKey:trialOrchestratorGroupsByKey,customGroupThreads:trialCustomGroupThreads,pinned:M,active:N,working:P,snoozed:F,settled:I,inboxThread:trialInboxThread,inboxKey:trialInboxKey,pendingKeys:trialPlacedPendingKeys,renderedThreadKeys:trialRenderedThreadKeys}=(0,Z.useMemo)(()=>trialPartitionSidebar({
               pinned:j.pinnedThreads,active:j.activeThreads,working:j.workingThreads,snoozed:j.snoozedThreads,settled:j.settledThreads,
-            },trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys),[j.pinnedThreads,j.activeThreads,j.workingThreads,j.snoozedThreads,j.settledThreads,trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys]),
+            },trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys),[j.pinnedThreads,j.activeThreads,j.workingThreads,j.snoozedThreads,j.settledThreads,trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys,trialHoverVersion]),
             trialActiveKey=resolveActiveHighlightKey(e.trialRouteThreadKey,l,{inboxKey:trialInboxKey,pendingKeys:trialPlacedPendingKeys,renderedThreadKeys:trialRenderedThreadKeys}),
             trialExpandOrch=thread=>{const grp=trialOrchestratorGroupsByKey.get($Z(thread));return grp?[thread,...grp.visibleChildren.map(c=>c.thread)]:[thread];},
             trialCustomVisible=trialSections.customGroups.groups.flatMap(g=>{const entries=trialCustomGroupThreads.get(g.id)??[];return getVisibleCustomGroupEntries(entries,g,{routeKey:trialRouteKey,orchestratorGroupsByKey:trialOrchestratorGroupsByKey,pendingKeys:trialPendingKeys,draftKeys:trialDraftKeys}).flatMap(({thread})=>trialExpandOrch(thread));}),

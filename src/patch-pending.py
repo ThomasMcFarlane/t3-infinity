@@ -258,7 +258,7 @@ def patch_pending(patch, add_module):
     'appendCustomGroupContextMenu,assignThreadToCustomGroup,unassignThreadFromCustomGroup,'
     'toggleThreadPinInGroup,autoSeedOrchestratorThreads,isMultiSelectMode,toggleThreadSelected,'
     'executeBulkContextMenuAction,pruneSelectedThreadKeys,'
-    'getSectionForThread,setNativeThreadDropHandler,setSidebarHoverFrozen,notifySidebarUserAction,'
+    'getSectionForThread,setNativeThreadDropHandler,setSidebarHoverFrozen,getSidebarHoverVersion,notifySidebarUserAction,'
     'freezeSidebarPendingGroups,buildPendingDisplayGroups,resolveActiveHighlightKey,'
     'getVisibleCustomGroupEntries,useDraftThreadKeys,mergeDraftVisibleThreads,'
     'buildThreadByKeyMap,getTrialLayoutSignature,getTrialLayoutAnimateSignature}'

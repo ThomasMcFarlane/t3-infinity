@@ -208,6 +208,7 @@ class ResizeObserverPatcherTest(unittest.TestCase):
         self.assertEqual(res["cancelledCount"], 1)
 
     def test_matches_real_0117_and_0119_upstream_bundles_when_present(self):
+        checked = 0
         for label, assets_dir in (
             (
                 "0.1.17",
@@ -220,6 +221,7 @@ class ResizeObserverPatcherTest(unittest.TestCase):
         ):
             if not assets_dir.is_dir():
                 continue
+            checked += 1
             obs_matches = [
                 p for p in sorted(assets_dir.glob("*.js"))
                 if self.mod["OBSERVE_RESIZE_RE"].search(p.read_text(errors="ignore"))
@@ -254,6 +256,8 @@ class ResizeObserverPatcherTest(unittest.TestCase):
             self.assertIn("requestAnimationFrame(_rn)", ll_patched)
             self.assertIn("requestAnimationFrame(_rn)", self.mod["patch_scroll_area_ro_bundle"](sa_matches[0].read_text()))
             self.assertIn("requestAnimationFrame(_rn)", self.mod["patch_toast_ro_bundle"](toast_matches[0].read_text()))
+        if checked == 0:
+            self.skipTest("no local 0.1.17/0.1.19 upstream bundles available")
 
 
 if __name__ == "__main__":

@@ -4148,7 +4148,7 @@ function WarmEmbedOverlayItem({
               if (el.closest?.("[data-timeline-row-id]")) {
                 return false;
               }
-              if (el.closest?.('[data-t3-transcript-rail], [data-t3-card-host], [data-slot="scroll-area-thumb"], [data-t3-runtime-versions]')) {
+              if (el.closest?.('[data-t3-transcript-rail], [data-t3-card-host], [data-slot="scroll-area-thumb"], [data-t3-runtime-status], [data-t3-runtime-resources]')) {
                 return false;
               }
               if (el.closest?.(".t3-composer-voice-dock, [data-t3-voice-status-docked]")) {
