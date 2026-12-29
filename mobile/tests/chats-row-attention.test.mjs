@@ -305,15 +305,30 @@ test("mo-z8x8s9: Android routes SSH approval cards strictly to approval badge, n
       title: "Keywarden T3 SSH approval v1",
       prompts: binaryOpts,
     },
+    {
+      id: "q-broker-product-decision",
+      status: "open",
+      kind: "product_decision",
+      asked_by: "agent-resource-broker",
+      project: "ThomasMcFarlane/t3-infinity",
+      host_context: { environment_id: "hq0", thread_id: "t3-orch" },
+      title: "SSH access to hq0",
+      prompts: [],
+      approval: {
+        action: "host_ssh",
+        subject: { environment_id: "hq0", host: "hq0" },
+        controls: [],
+      },
+    },
   ];
   for (const q of questions) {
     assert.equal(isApprovalQuestion(q), true, `Expected ${q.id} to be classified as approval`);
   }
   const map = buildThreadAttentionMap(questions, threads, deps, now);
   assert.equal(map.get("hq0:t3-orch")?.kind, "approval");
-  assert.equal(map.get("hq0:t3-orch")?.totalApproval, 3);
+  assert.equal(map.get("hq0:t3-orch")?.totalApproval, 4);
   assert.equal(map.get("hq0:t3-orch")?.totalInput, 0);
   assert.equal(map.get("hq0:inbox-thread")?.kind, "approval");
-  assert.equal(map.get("hq0:inbox-thread")?.totalApproval, 3);
+  assert.equal(map.get("hq0:inbox-thread")?.totalApproval, 4);
   assert.equal(map.get("hq0:inbox-thread")?.totalInput, 0);
 });

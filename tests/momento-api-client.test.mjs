@@ -1726,6 +1726,17 @@ test("mo-z8x8s9: SSH, Keywarden, pod_raise, and access_approval cards classify a
       }],
     },
     { id: "q-structured-ssh", approval: { action: "host_ssh" }, prompts: [] },
+    {
+      id: "q-broker-product-decision",
+      kind: "product_decision",
+      asked_by: "agent-resource-broker",
+      prompts: [],
+      approval: {
+        action: "host_ssh",
+        subject: { environment_id: "hq0", host: "hq0" },
+        controls: [],
+      },
+    },
   ];
 
   for (const payload of approvalPayloads) {
