@@ -15,13 +15,60 @@ function reason(error: unknown) {
   return "Could not refresh all questions. Check the connection to Momento.";
 }
 
-// One inbox per app. Navigation changes only the task feed, never the question scope.
+export const DEFAULT_FEED_STALE_MS = 15_000;
+
+export type FeedCounts = {
+  readonly running: number;
+  readonly waiting: number;
+  readonly readyForTest: number;
+};
+
+export type FeedEntry<TFeed = unknown> = {
+  readonly data: TFeed;
+  readonly updatedAt: number;
+  readonly counts: FeedCounts;
+};
+
+export function makeFeedScopeKey(target: {
+  scope?: string;
+  environmentId?: string | null;
+  threadId?: string | null;
+}): string {
+  if (target.scope === "inbox" || !target.threadId) return "inbox";
+  const env = typeof target.environmentId === "string" ? target.environmentId.trim() : "";
+  const tid = target.threadId.trim();
+  if (!tid) return "inbox";
+  return env ? `thread:${env}:${tid}` : `thread:${tid}`;
+}
+
+function computeFeedCounts(data: unknown): FeedCounts {
+  const record = data && typeof data === "object" ? (data as Record<string, unknown>) : null;
+  const active = Array.isArray(record?.activeTasks) ? record.activeTasks : [];
+  const waiting = Array.isArray(record?.waitingTasks) ? record.waitingTasks : [];
+  let readyForTest = 0;
+  for (const task of waiting) {
+    const status = task && typeof task === "object" && "status" in task ? String(task.status ?? "") : "";
+    if (status.toLowerCase() === "ready_for_test") readyForTest++;
+  }
+  return {
+    running: active.length,
+    waiting: waiting.length,
+    readyForTest,
+  };
+}
+
+// One inbox per app. Global questions and per-thread task feeds live in this shared store
+// so opening or switching threads renders cached state immediately without blanking.
 export function createInbox(
   client: Client,
   filter: typeof filterQuestionsByScope,
   delay: (error: unknown, attempt: number) => number | null,
+  options: { staleMs?: number } = {},
 ) {
+  const staleMs = options.staleMs ?? DEFAULT_FEED_STALE_MS;
   const listeners = new Set<Listener>();
+  const feedListeners = new Set<Listener>();
+  const feedByKey = new Map<string, FeedEntry>();
   const feeds = new Set<(signal: AbortSignal, source?: RefreshSource) => void>();
   let snapshot: Snapshot = { questions: [] };
   let session: AbortController | undefined;
@@ -31,6 +78,10 @@ export function createInbox(
   function publish(next: Snapshot) {
     snapshot = next;
     for (const listener of listeners) listener();
+  }
+
+  function notifyFeeds() {
+    for (const listener of feedListeners) listener();
   }
 
   function start() {
@@ -144,6 +195,32 @@ export function createInbox(
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
+      };
+    },
+    getFeed<TFeed = unknown>(key: string): TFeed | undefined {
+      return feedByKey.get(key)?.data as TFeed | undefined;
+    },
+    getFeedEntry<TFeed = unknown>(key: string): FeedEntry<TFeed> | undefined {
+      return feedByKey.get(key) as FeedEntry<TFeed> | undefined;
+    },
+    setFeed<TFeed = unknown>(key: string, data: TFeed, nowMs = Date.now()) {
+      if (!key) return;
+      feedByKey.set(key, {
+        data,
+        updatedAt: nowMs,
+        counts: computeFeedCounts(data),
+      });
+      notifyFeeds();
+    },
+    isFeedStale(key: string, nowMs = Date.now(), maxAgeMs = staleMs): boolean {
+      const entry = feedByKey.get(key);
+      if (!entry || !entry.updatedAt) return true;
+      return nowMs - entry.updatedAt >= maxAgeMs;
+    },
+    subscribeFeed(listener: Listener) {
+      feedListeners.add(listener);
+      return () => {
+        feedListeners.delete(listener);
       };
     },
     watchFeed(feed: (signal: AbortSignal) => Promise<void>) {

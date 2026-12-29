@@ -1,6 +1,6 @@
 import { useIsFocused } from "@react-navigation/native";
 import { fetch as nativeFetch } from "expo/fetch";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { AppState } from "react-native";
 import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
 import {
@@ -17,7 +17,7 @@ import {
   type Feed,
 } from "./momento-api-client.mjs";
 import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
-import { createInbox } from "./inbox";
+import { createInbox, makeFeedScopeKey } from "./inbox";
 import { syncDelay } from "./attention";
 import { buildThreadAttentionMap, type ThreadAttentionCandidate } from "./rowAttention";
 
@@ -39,6 +39,10 @@ const inbox = createInbox(client, filterQuestionsByScope, (error, attempt) =>
 
 export const subscribeMomento = inbox.subscribe;
 export const getMomentoSnapshot = inbox.getSnapshot;
+export const subscribeMomentoFeed = inbox.subscribeFeed;
+export const getMomentoFeed = inbox.getFeed;
+export const isMomentoFeedStale = inbox.isFeedStale;
+export { makeFeedScopeKey };
 
 const rowAttentionDeps = {
   extractThreadIdFromLink,
@@ -79,9 +83,15 @@ export function startMomento() {
 export function useMomento({ threadId, environmentId, workspacePath }: Partial<Context>) {
   const focused = useIsFocused();
   const snapshot = useSyncExternalStore(inbox.subscribe, inbox.getSnapshot);
-  const scope = JSON.stringify([environmentId, threadId, workspacePath]);
-  const [lastFeed, setFeed] = useState<{ scope: string; data: Feed }>();
-  const feed = lastFeed?.scope === scope ? lastFeed.data : undefined;
+  const feedKey = makeFeedScopeKey({
+    scope: threadId ? "thread" : "inbox",
+    environmentId,
+    threadId,
+  });
+  const feed = useSyncExternalStore(
+    inbox.subscribeFeed,
+    () => inbox.getFeed<Feed>(feedKey),
+  );
   useEffect(() => {
     if (!focused) return;
     const context: Context = threadId
@@ -100,10 +110,11 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
     return inbox.watchFeed(async (signal) => {
       const data = await client.loadPinnedFeedData(context, signal);
       if (signal.aborted) return;
-      // Publish healthy projects and cached fallbacks before scheduling a retry.
-      setFeed({ scope, data });
+      // Publish healthy projects and cached fallbacks into the shared global store
+      // in-place before scheduling a retry, so switching threads never flashes empty.
+      inbox.setFeed(feedKey, data);
       if (data.unavailable) throw new Error("Some Momento tasks are unavailable.");
     });
-  }, [focused, threadId, environmentId, workspacePath, scope]);
+  }, [focused, threadId, environmentId, workspacePath, feedKey]);
   return { ...snapshot, feed, focused, refresh: inbox.retry, resolve: inbox.resolve };
 }

@@ -3,7 +3,7 @@ import test from "node:test";
 import { setImmediate as flushed } from "node:timers/promises";
 import { filterQuestionsByScope, isTransientMomentoSyncError } from "../../src/momento-api-client.mjs";
 import { syncDelay } from "../overlay/apps/mobile/src/features/infinity/attention.ts";
-import { createInbox } from "../overlay/apps/mobile/src/features/infinity/inbox.ts";
+import { createInbox, makeFeedScopeKey } from "../overlay/apps/mobile/src/features/infinity/inbox.ts";
 import { questionParts } from "../overlay/apps/mobile/src/features/infinity/questionLinks.ts";
 import { parseT3ThreadHref } from "../../src/t3-composer-bridge.mjs";
 
@@ -596,4 +596,89 @@ test("mobile thread and inbox feeds request status only for valid owner/repo key
   assert.deepEqual(paths, []);
   await client.loadPinnedFeedData({ scope: "inbox" });
   assert.deepEqual(paths, ["/api/v1/projects", "/api/v1/projects/acme/ok/orchestrator-status"]);
+});
+
+test("createInbox global feed cache serves per-thread and inbox entries synchronously without bleed", () => {
+  const f = fixture(() => questions, () => null);
+  const keyA = makeFeedScopeKey({ scope: "thread", environmentId: "hq0", threadId: "t-a" });
+  const keyB = makeFeedScopeKey({ scope: "thread", environmentId: "hq1", threadId: "t-b" });
+  const inboxKey = makeFeedScopeKey({ scope: "inbox" });
+
+  assert.equal(keyA, "thread:hq0:t-a");
+  assert.equal(keyB, "thread:hq1:t-b");
+  assert.equal(inboxKey, "inbox");
+  assert.equal(f.store.getFeed(keyA), undefined);
+  assert.equal(f.store.isFeedStale(keyA, 1_000), true);
+
+  let feedNotifications = 0;
+  let questionNotifications = 0;
+  const unsubFeed = f.store.subscribeFeed(() => feedNotifications++);
+  const unsubQuestions = f.store.subscribe(() => questionNotifications++);
+
+  const feedA = {
+    activeTasks: [{ id: "run-a", title: "Running A", status: "in_progress" }],
+    waitingTasks: [{ id: "rft-a", title: "Verify A", status: "ready_for_test" }],
+  };
+  const feedB = {
+    activeTasks: [],
+    waitingTasks: [{ id: "wait-b", title: "Blocked B", status: "blocked" }],
+  };
+  const inboxFeed = {
+    activeTasks: [{ id: "run-a", title: "Running A", status: "in_progress" }],
+    waitingTasks: [],
+  };
+
+  f.store.setFeed(keyA, feedA, 1_000);
+  f.store.setFeed(keyB, feedB, 1_000);
+  f.store.setFeed(inboxKey, inboxFeed, 1_000);
+
+  // Feed updates must not wake question-only subscribers (Chats list badge optimization)
+  assert.equal(feedNotifications, 3);
+  assert.equal(questionNotifications, 0);
+
+  // Synchronous lookup with zero network wait and no cross-thread bleed
+  assert.equal(f.store.getFeed(keyA), feedA);
+  assert.equal(f.store.getFeed(keyB), feedB);
+  assert.equal(f.store.getFeed(inboxKey), inboxFeed);
+  assert.deepEqual(f.store.getFeedEntry(keyA)?.counts, {
+    running: 1,
+    waiting: 1,
+    readyForTest: 1,
+  });
+  assert.deepEqual(f.store.getFeedEntry(keyB)?.counts, {
+    running: 0,
+    waiting: 1,
+    readyForTest: 0,
+  });
+
+  // Staleness check and in-place reconciliation
+  assert.equal(f.store.isFeedStale(keyA, 10_000), false);
+  assert.equal(f.store.isFeedStale(keyA, 20_000), true);
+  const refreshedA = {
+    activeTasks: [
+      { id: "run-a", title: "Running A", status: "in_progress" },
+      { id: "run-a2", title: "Running A2", status: "in_progress" },
+    ],
+    waitingTasks: [],
+  };
+  f.store.setFeed(keyA, refreshedA, 20_000);
+  assert.equal(f.store.getFeed(keyA), refreshedA);
+  assert.equal(f.store.getFeedEntry(keyA)?.counts.running, 2);
+  assert.equal(f.store.isFeedStale(keyA, 25_000), false);
+
+  unsubFeed();
+  unsubQuestions();
+});
+
+test("createInbox feed cache safely handles __proto__, constructor, and inbox threadIds", () => {
+  const f = fixture(() => questions, () => null);
+  for (const dangerous of ["__proto__", "constructor", "toString", "inbox"]) {
+    const key = makeFeedScopeKey({ scope: "thread", environmentId: "hq0", threadId: dangerous });
+    assert.notEqual(key, "inbox");
+    const data = { activeTasks: [{ id: `t-${dangerous}` }], waitingTasks: [] };
+    f.store.setFeed(key, data, 1_000);
+    assert.equal(f.store.getFeed(key), data);
+  }
+  assert.equal(f.store.getFeed("inbox"), undefined);
+  assert.equal(({}).polluted, undefined);
 });
