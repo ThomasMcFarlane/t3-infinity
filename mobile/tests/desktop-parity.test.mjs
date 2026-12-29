@@ -11,8 +11,10 @@ import {
   formatExpiryCountdown,
   formatGrantScope,
   parseApprovalCard,
+  resolveEffectiveApprovalQuestion,
   tryParseApprovalJson,
 } from "../overlay/apps/mobile/src/features/infinity/approvalCard.ts";
+import { buildApprovalAnswerBody } from "../../src/momento-api-client.mjs";
 import {
   parseInlineMarkdown,
   parseMarkdownBlocks,
@@ -237,4 +239,139 @@ test("mo-xexe5i: QuestionMedia preserves natural aspect ratio and supports tap-t
   assert.match(mediaSrc, /aspectRatio: ratio/);
   assert.match(mediaSrc, /<Modal/);
   assert.match(mediaSrc, /Expand image preview/);
+});
+
+test("mo-xexe5i: approval label lookups are prototype-safe for __proto__, constructor, and toString", () => {
+  for (const key of ["__proto__", "constructor", "toString", "valueOf", "hasOwnProperty"]) {
+    const action = formatActionBadge(key);
+    assert.equal(typeof action, "string");
+    assert.ok(action.length > 0);
+    const scope = formatGrantScope(key);
+    assert.equal(typeof scope, "string");
+    assert.ok(scope && scope.length > 0);
+  }
+  assert.equal(formatActionBadge("gws_token"), "Google Workspace");
+  assert.equal(formatGrantScope("one_shot"), "One-shot");
+});
+
+test("mo-xexe5i: approval cards surface target project and top-level paired resources", () => {
+  const card = parseApprovalCard({
+    id: "q-res-1",
+    title: "Raise pod memory and CPU",
+    approval: {
+      schema_version: 1,
+      action: "pod_raise",
+      grant_scope: "one_shot",
+      current_memory_bytes: 2 * 1024 ** 3,
+      requested_memory_bytes: 4 * 1024 ** 3,
+      current_cpu_milli: 1000,
+      requested_cpu_milli: 2500,
+      disk_bytes: 10 * 1024 ** 3,
+      subject: {
+        project_key: "org/requester",
+        node: "hq0",
+      },
+      target: {
+        project_key: "org/target-app",
+        service: "worker",
+      },
+      resource: {
+        tier: "burst",
+      },
+    },
+  });
+  const metaMap = Object.fromEntries(card.metadataRows.map((r) => [r.label, r.value]));
+  assert.equal(metaMap["Target project"], "org/target-app");
+  assert.equal(metaMap.Memory, "2 GiB -> 4 GiB");
+  assert.equal(metaMap.CPU, "1 cores -> 2.5 cores");
+  assert.equal(metaMap.Disk, "10 GiB");
+  assert.equal(metaMap.Tier, "burst");
+  assert.equal(metaMap.Service, "worker");
+  assert.equal(metaMap.Node, "hq0");
+
+  // Same requester and target project must not duplicate Target project row
+  const sameProjectCard = parseApprovalCard({
+    id: "q-res-2",
+    title: "Same project",
+    approval: {
+      action: "pod_raise",
+      subject: { project_key: "org/app" },
+      target: { project_key: "org/app", service: "api" },
+    },
+  });
+  const sameMap = Object.fromEntries(sameProjectCard.metadataRows.map((r) => [r.label, r.value]));
+  assert.equal(sameMap["Target project"], undefined);
+});
+
+test("mo-xexe5i: approval controls parsed from prompt/context JSON are submitted via buildApprovalAnswerBody", () => {
+  const payload = {
+    schema_version: 1,
+    action: "pod_raise",
+    title: "Raise resources",
+    controls: [
+      { type: "duration_select", label: "Duration", requested_seconds: 900, min_seconds: 300, max_seconds: 3600, stops: [300, 900, 1800], allow_custom: true },
+      { type: "memory_slider", label: "Memory", requested_bytes: 2 * 1024 ** 3, min_bytes: 1024 ** 3, max_bytes: 8 * 1024 ** 3 },
+      { type: "cpu_slider", label: "CPU", requested_milli: 1000, min_milli: 500, max_milli: 4000 },
+    ],
+  };
+
+  for (const question of [
+    { id: "q-ctrl-prompt", title: "Raise", prompts: [{ id: "p1", prompt: JSON.stringify(payload) }] },
+    { id: "q-ctrl-context", title: "Raise", context: JSON.stringify(payload), prompts: [{ id: "p1", prompt: "Confirm raise" }] },
+  ]) {
+    const parsed = parseApprovalCard(question);
+    const effective = resolveEffectiveApprovalQuestion(question, parsed);
+    const body = buildApprovalAnswerBody(effective, {
+      decision: "approved",
+      reason: "Needed for build",
+      grantedOverrides: {
+        duration_seconds: 1800,
+        memory_bytes: 4 * 1024 ** 3,
+        cpu_millis: 2000,
+      },
+    });
+    assert.deepEqual(body, {
+      approval_decision: {
+        decision: "approved",
+        granted: {
+          duration_seconds: 1800,
+          memory_bytes: 4 * 1024 ** 3,
+          cpu_millis: 2000,
+        },
+        reason: "Needed for build",
+      },
+      answer_source: null,
+    });
+  }
+
+  // Option-based approval without controls keeps option answers intact
+  const optQuestion = {
+    id: "q-opt-only",
+    kind: "approval",
+    title: "Allow access?",
+    prompts: [
+      {
+        id: "p1",
+        prompt: "Allow access?",
+        options: [
+          { id: "allow", label: "Approve", description: "Grants readonly", warning: "Exposes metadata" },
+          { id: "deny", label: "Deny", description: "Cancels request" },
+        ],
+      },
+    ],
+  };
+  const optEffective = resolveEffectiveApprovalQuestion(optQuestion, parseApprovalCard(optQuestion));
+  assert.equal(optEffective, optQuestion);
+  const optBody = buildApprovalAnswerBody(optEffective, { decision: "approved", reason: "ok" });
+  assert.ok(optBody.answers && typeof optBody.answers === "object");
+  assert.equal(optBody.approval_decision, undefined);
+});
+
+test("mo-xexe5i: approval card renders option descriptions and warnings and submits effectiveQuestion", () => {
+  const detailSrc = readFileSync(INFINITY_DIR + "QuestionDetail.tsx", "utf8");
+  assert.match(detailSrc, /resolveEffectiveApprovalQuestion\(q,\s*parsedApproval\)/);
+  assert.match(detailSrc, /buildApprovalAnswerBody\(effectiveQuestion,/);
+  assert.match(detailSrc, /\[labels\.approveOption,\s*labels\.denyOption\]\.map/);
+  assert.match(detailSrc, /option\.description/);
+  assert.match(detailSrc, /option\.warning/);
 });

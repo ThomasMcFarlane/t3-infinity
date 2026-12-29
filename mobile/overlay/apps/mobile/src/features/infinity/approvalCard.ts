@@ -18,20 +18,95 @@ export type ParsedApprovalCard = {
   promptText: string;
 };
 
-const ACTION_LABELS: Record<string, string> = {
-  pod_raise: "Pod raise",
-  host_raise: "Host raise",
-  ssh_lease: "SSH lease",
-  access_grant: "Access grant",
-  secret_request: "Secret request",
-  gws_token: "Google Workspace",
+const ACTION_LABELS = new Map<string, string>([
+  ["pod_raise", "Pod raise"],
+  ["host_raise", "Host raise"],
+  ["ssh_lease", "SSH lease"],
+  ["access_grant", "Access grant"],
+  ["secret_request", "Secret request"],
+  ["gws_token", "Google Workspace"],
+]);
+
+const GRANT_SCOPE_LABELS = new Map<string, string>([
+  ["one_shot", "One-shot"],
+  ["same_thread", "Same thread"],
+  ["thread_tree", "Thread tree"],
+]);
+
+const APPROVAL_EXPLICIT_TARGET_PROJECT_KEYS = [
+  "target_project_key",
+  "targetProjectKey",
+  "target_project",
+  "targetProject",
+  "target_project_name",
+  "targetProjectName",
+  "target_project_title",
+  "targetProjectTitle",
+];
+
+const APPROVAL_PROJECT_IDENTITY_KEYS = [
+  "project_key",
+  "projectKey",
+  "project",
+  "project_name",
+  "projectName",
+  "project_title",
+  "projectTitle",
+];
+
+const APPROVAL_TARGET_PROJECT_KEYS = [
+  ...APPROVAL_PROJECT_IDENTITY_KEYS,
+  ...APPROVAL_EXPLICIT_TARGET_PROJECT_KEYS,
+];
+
+const APPROVAL_TARGET_PROJECT_KEY_SET = new Set(APPROVAL_TARGET_PROJECT_KEYS);
+
+type PairedResourceSpec = {
+  label: string;
+  currentKeys: string[];
+  requestedKeys: string[];
+  singleKeys: string[];
+  format: (value: unknown) => string | null;
 };
 
-const GRANT_SCOPE_LABELS: Record<string, string> = {
-  one_shot: "One-shot",
-  same_thread: "Same thread",
-  thread_tree: "Thread tree",
-};
+const PAIRED_RESOURCE_SPECS: PairedResourceSpec[] = [
+  {
+    label: "Memory",
+    currentKeys: ["current_memory_bytes", "memory_current_bytes"],
+    requestedKeys: ["requested_memory_bytes", "memory_requested_bytes"],
+    singleKeys: ["memory_bytes"],
+    format: formatBytes,
+  },
+  {
+    label: "CPU",
+    currentKeys: ["current_cpu_milli", "cpu_current_milli"],
+    requestedKeys: ["requested_cpu_milli", "cpu_requested_milli"],
+    singleKeys: ["cpu_milli"],
+    format: formatCpuMilli,
+  },
+  {
+    label: "Disk",
+    currentKeys: ["current_disk_bytes", "disk_current_bytes"],
+    requestedKeys: ["requested_disk_bytes", "disk_requested_bytes"],
+    singleKeys: ["disk_bytes"],
+    format: formatBytes,
+  },
+  {
+    label: "Storage",
+    currentKeys: ["current_storage_bytes", "storage_current_bytes"],
+    requestedKeys: ["requested_storage_bytes", "storage_requested_bytes"],
+    singleKeys: ["storage_bytes"],
+    format: formatBytes,
+  },
+];
+
+const ALL_PAIRED_RESOURCE_KEYS = new Set(
+  PAIRED_RESOURCE_SPECS.flatMap((spec) => [
+    ...spec.currentKeys,
+    ...spec.requestedKeys,
+    ...spec.singleKeys,
+  ]),
+);
 
 const META_ONLY_KEYS = new Set([
   "kind",
@@ -129,7 +204,8 @@ function formatFieldValue(key: string, value: unknown): string | null {
 export function formatActionBadge(action: unknown): string {
   const key = asNonEmptyString(action);
   if (!key) return "Approval";
-  if (ACTION_LABELS[key]) return ACTION_LABELS[key];
+  const mapped = ACTION_LABELS.get(key);
+  if (mapped) return mapped;
   const cleaned = key.replace(/[._-]+/g, " ");
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
@@ -137,9 +213,110 @@ export function formatActionBadge(action: unknown): string {
 export function formatGrantScope(scope: unknown): string | null {
   const key = asNonEmptyString(scope);
   if (!key) return null;
-  if (GRANT_SCOPE_LABELS[key]) return GRANT_SCOPE_LABELS[key];
+  const mapped = GRANT_SCOPE_LABELS.get(key);
+  if (mapped) return mapped;
   const cleaned = key.replace(/[._-]+/g, " ");
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+function normalizeProjectValue(value: unknown): string | null {
+  if (typeof value === "string") return asNonEmptyString(value);
+  if (isRecord(value)) {
+    return (
+      asNonEmptyString(value.key) ??
+      asNonEmptyString(value.name) ??
+      asNonEmptyString(value.title)
+    );
+  }
+  return null;
+}
+
+function extractTargetProjectValue(
+  source: Record<string, unknown> | null | undefined,
+  { explicitOnly = false } = {},
+): string | null {
+  if (!source || !isRecord(source)) return null;
+  const keys = explicitOnly ? APPROVAL_EXPLICIT_TARGET_PROJECT_KEYS : APPROVAL_TARGET_PROJECT_KEYS;
+  for (const key of keys) {
+    if (!Object.hasOwn(source, key)) continue;
+    const normalized = normalizeProjectValue(source[key]);
+    if (normalized) return normalized;
+  }
+  if (isRecord(source.resource)) {
+    for (const key of keys) {
+      if (!Object.hasOwn(source.resource, key)) continue;
+      const normalized = normalizeProjectValue(source.resource[key]);
+      if (normalized) return normalized;
+    }
+  }
+  return null;
+}
+
+function pickFirstResourceValue(
+  sources: Array<Record<string, unknown>>,
+  keys: string[],
+): unknown {
+  for (const source of sources) {
+    for (const key of keys) {
+      if (!Object.hasOwn(source, key)) continue;
+      const val = source[key];
+      if (val !== undefined && val !== null && val !== "") return val;
+    }
+  }
+  return null;
+}
+
+function parseNumericValue(value: unknown): number | null {
+  const num = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function areSameResourceValues(
+  aRaw: unknown,
+  bRaw: unknown,
+  aFmt: string | null,
+  bFmt: string | null,
+): boolean {
+  if (aRaw === null || bRaw === null) return false;
+  const aNum = parseNumericValue(aRaw);
+  const bNum = parseNumericValue(bRaw);
+  if (aNum !== null && bNum !== null) return aNum === bNum;
+  return Boolean(aFmt && bFmt && aFmt === bFmt);
+}
+
+function formatSpecSubLabel(prefix: string, label: string): string {
+  return /^[A-Z0-9]+$/.test(label) ? `${prefix} ${label}` : `${prefix} ${label.toLowerCase()}`;
+}
+
+export function resolveEffectiveApprovalQuestion(
+  question: Question,
+  parsedApproval: ParsedApprovalCard | null,
+): Question {
+  const parsedControls = Array.isArray(parsedApproval?.approval?.controls)
+    ? parsedApproval.approval.controls
+    : null;
+  if (question.approval != null) {
+    const existingControls = Array.isArray(question.approval.controls)
+      ? question.approval.controls
+      : [];
+    if (existingControls.length === 0 && parsedControls && parsedControls.length > 0) {
+      return {
+        ...question,
+        approval: {
+          ...question.approval,
+          controls: parsedControls,
+        },
+      } as Question;
+    }
+    return question;
+  }
+  if (parsedApproval?.approval && parsedControls && parsedControls.length > 0) {
+    return {
+      ...question,
+      approval: parsedApproval.approval,
+    } as Question;
+  }
+  return question;
 }
 
 export function tryParseApprovalJson(raw: unknown): Record<string, unknown> | null {
@@ -248,14 +425,75 @@ export function parseApprovalCard(question: Question): ParsedApprovalCard {
 
   const metadataRows: ApprovalDetailRow[] = [];
   const metaSeen = new Set<string>();
+  const metaLabels = new Set<string>();
   const technicalRows: ApprovalDetailRow[] = [];
   const techSeen = new Set<string>();
 
+  const pushMetaRow = (label: string, value: string | null) => {
+    if (!value) return;
+    pushUniqueRow(metadataRows, metaSeen, label, value);
+    metaLabels.add(label.toLowerCase());
+  };
+
+  const requesterProject =
+    normalizeProjectValue(subject?.project_key) ??
+    normalizeProjectValue(subject?.project) ??
+    normalizeProjectValue(structured?.project_key) ??
+    normalizeProjectValue(structured?.project) ??
+    null;
+
   if (threadTitle) {
-    pushUniqueRow(metadataRows, metaSeen, "Thread", threadTitle);
+    pushMetaRow("Thread", threadTitle);
+  }
+
+  if (subject) {
+    const prioritySubjectKeys: Array<[string, string]> = [
+      ["node", "Node"],
+      ["host", "Host"],
+      ["pod", "Pod"],
+      ["namespace", "Namespace"],
+      ["unit", "Unit"],
+    ];
+    const used = new Set<string>([
+      ...META_ONLY_KEYS,
+      ...TECHNICAL_KEYS,
+      ...ALL_PAIRED_RESOURCE_KEYS,
+      ...APPROVAL_TARGET_PROJECT_KEY_SET,
+    ]);
+    for (const [k, label] of prioritySubjectKeys) {
+      used.add(k);
+      if (Object.hasOwn(subject, k)) {
+        pushMetaRow(label, formatFieldValue(k, subject[k]));
+      }
+    }
+    if (isRecord(subject.resource)) {
+      used.add("resource");
+      for (const [rk, rv] of Object.entries(subject.resource)) {
+        if (
+          META_ONLY_KEYS.has(rk) ||
+          TECHNICAL_KEYS.has(rk) ||
+          ALL_PAIRED_RESOURCE_KEYS.has(rk) ||
+          APPROVAL_TARGET_PROJECT_KEY_SET.has(rk)
+        ) {
+          continue;
+        }
+        pushMetaRow(formatDetailKey(rk), formatFieldValue(rk, rv));
+      }
+    }
+    for (const [k, v] of Object.entries(subject)) {
+      if (used.has(k)) continue;
+      pushMetaRow(formatDetailKey(k), formatFieldValue(k, v));
+    }
   }
 
   if (target) {
+    const targetProject = extractTargetProjectValue(target);
+    if (
+      targetProject &&
+      (!requesterProject || targetProject.toLowerCase() !== requesterProject.toLowerCase())
+    ) {
+      pushMetaRow("Target project", targetProject);
+    }
     const priorityTargetKeys: Array<[string, string]> = [
       ["account", "Account"],
       ["mode", "Mode"],
@@ -268,42 +506,105 @@ export function parseApprovalCard(question: Question): ParsedApprovalCard {
       ["scope", "Scope"],
       ["resource", "Resource"],
     ];
-    const used = new Set<string>([...META_ONLY_KEYS, ...TECHNICAL_KEYS]);
+    const used = new Set<string>([
+      ...META_ONLY_KEYS,
+      ...TECHNICAL_KEYS,
+      ...ALL_PAIRED_RESOURCE_KEYS,
+      ...APPROVAL_TARGET_PROJECT_KEY_SET,
+    ]);
     for (const [k, label] of priorityTargetKeys) {
       used.add(k);
       if (k === "resource" && isRecord(target.resource)) {
         for (const [rk, rv] of Object.entries(target.resource)) {
-          if (META_ONLY_KEYS.has(rk) || TECHNICAL_KEYS.has(rk)) continue;
-          pushUniqueRow(metadataRows, metaSeen, formatDetailKey(rk), formatFieldValue(rk, rv));
+          if (
+            META_ONLY_KEYS.has(rk) ||
+            TECHNICAL_KEYS.has(rk) ||
+            ALL_PAIRED_RESOURCE_KEYS.has(rk) ||
+            APPROVAL_TARGET_PROJECT_KEY_SET.has(rk)
+          ) {
+            continue;
+          }
+          pushMetaRow(formatDetailKey(rk), formatFieldValue(rk, rv));
         }
         continue;
       }
-      pushUniqueRow(metadataRows, metaSeen, label, formatFieldValue(k, target[k]));
+      if (Object.hasOwn(target, k)) {
+        pushMetaRow(label, formatFieldValue(k, target[k]));
+      }
     }
     for (const [k, v] of Object.entries(target)) {
       if (used.has(k)) continue;
-      pushUniqueRow(metadataRows, metaSeen, formatDetailKey(k), formatFieldValue(k, v));
+      pushMetaRow(formatDetailKey(k), formatFieldValue(k, v));
     }
   } else if (typeof structured?.target === "string") {
-    pushUniqueRow(metadataRows, metaSeen, "Target", asNonEmptyString(structured.target));
+    pushMetaRow("Target", asNonEmptyString(structured.target));
   }
 
-  if (subject) {
-    const prioritySubjectKeys: Array<[string, string]> = [
-      ["node", "Node"],
-      ["host", "Host"],
-      ["pod", "Pod"],
-      ["namespace", "Namespace"],
-      ["unit", "Unit"],
-    ];
-    const used = new Set<string>([...META_ONLY_KEYS, ...TECHNICAL_KEYS]);
-    for (const [k, label] of prioritySubjectKeys) {
-      used.add(k);
-      pushUniqueRow(metadataRows, metaSeen, label, formatFieldValue(k, subject[k]));
+  if (!metaLabels.has("target project")) {
+    const fallbackTargetProject =
+      extractTargetProjectValue(subject, { explicitOnly: true }) ??
+      extractTargetProjectValue(structured, { explicitOnly: true }) ??
+      (isRecord(structured?.resource) ? extractTargetProjectValue(structured.resource) : null);
+    if (
+      fallbackTargetProject &&
+      (!requesterProject || fallbackTargetProject.toLowerCase() !== requesterProject.toLowerCase())
+    ) {
+      pushMetaRow("Target project", fallbackTargetProject);
     }
-    for (const [k, v] of Object.entries(subject)) {
-      if (used.has(k)) continue;
-      pushUniqueRow(metadataRows, metaSeen, formatDetailKey(k), formatFieldValue(k, v));
+  }
+
+  if (isRecord(structured?.resource)) {
+    for (const [rk, rv] of Object.entries(structured.resource)) {
+      if (
+        META_ONLY_KEYS.has(rk) ||
+        TECHNICAL_KEYS.has(rk) ||
+        ALL_PAIRED_RESOURCE_KEYS.has(rk) ||
+        APPROVAL_TARGET_PROJECT_KEY_SET.has(rk)
+      ) {
+        continue;
+      }
+      pushMetaRow(formatDetailKey(rk), formatFieldValue(rk, rv));
+    }
+  }
+
+  const resourceSources: Array<Record<string, unknown>> = [
+    ...(target ? [target] : []),
+    ...(isRecord(target?.resource) ? [target.resource] : []),
+    ...(subject ? [subject] : []),
+    ...(isRecord(subject?.resource) ? [subject.resource] : []),
+    ...(isRecord(structured?.resource) ? [structured.resource] : []),
+    ...(structured ? [structured] : []),
+  ];
+  for (const spec of PAIRED_RESOURCE_SPECS) {
+    const currentRaw = pickFirstResourceValue(resourceSources, spec.currentKeys);
+    const requestedRaw = pickFirstResourceValue(resourceSources, spec.requestedKeys);
+    const singleRaw = pickFirstResourceValue(resourceSources, spec.singleKeys);
+    const targetRaw = requestedRaw !== null ? requestedRaw : singleRaw;
+    const currentFmt = currentRaw !== null ? spec.format(currentRaw) : null;
+    const requestedFmt = requestedRaw !== null ? spec.format(requestedRaw) : null;
+    const singleFmt = singleRaw !== null ? spec.format(singleRaw) : null;
+    const targetFmt = targetRaw !== null ? spec.format(targetRaw) : null;
+    const hasDistinctSingleAndRequested = Boolean(
+      requestedFmt &&
+        singleFmt &&
+        !areSameResourceValues(requestedRaw, singleRaw, requestedFmt, singleFmt),
+    );
+    if (currentFmt && targetFmt) {
+      if (requestedRaw !== null || !areSameResourceValues(currentRaw, targetRaw, currentFmt, targetFmt)) {
+        pushMetaRow(spec.label, `${currentFmt} -> ${targetFmt}`);
+        if (hasDistinctSingleAndRequested && !areSameResourceValues(currentRaw, singleRaw, currentFmt, singleFmt)) {
+          pushMetaRow(formatSpecSubLabel("Target", spec.label), singleFmt);
+        }
+      } else {
+        pushMetaRow(formatSpecSubLabel("Current", spec.label), currentFmt);
+      }
+    } else if (hasDistinctSingleAndRequested) {
+      pushMetaRow(spec.label, singleFmt);
+      pushMetaRow(formatSpecSubLabel("Requested", spec.label), requestedFmt);
+    } else if (targetFmt) {
+      pushMetaRow(spec.label, targetFmt);
+    } else if (currentFmt) {
+      pushMetaRow(formatSpecSubLabel("Current", spec.label), currentFmt);
     }
   }
 

@@ -178,4 +178,8 @@ export function buildApprovalAnswerBody(
 export const DEFAULT_DRAFT_SAVE_DEBOUNCE_MS: number;
 export function resolveApprovalOptions(
   question: Question,
-): { approveOption: { label: string }; denyOption: { label: string } } | null;
+): {
+  promptId: string;
+  approveOption: NonNullable<Prompt["options"]>[number];
+  denyOption: NonNullable<Prompt["options"]>[number];
+} | null;

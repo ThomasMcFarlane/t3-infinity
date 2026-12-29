@@ -7,7 +7,11 @@ import { getDocumentAsync } from "expo-document-picker";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
 import { QuestionText } from "./QuestionText";
 import { QuestionMedia } from "./QuestionMedia";
-import { formatExpiryCountdown, parseApprovalCard } from "./approvalCard";
+import {
+  formatExpiryCountdown,
+  parseApprovalCard,
+  resolveEffectiveApprovalQuestion,
+} from "./approvalCard";
 import { getPromptPaginationState, stepNext, stepPrev } from "./pagination";
 import {
   DEFAULT_DRAFT_SAVE_DEBOUNCE_MS,
@@ -373,12 +377,11 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   }
   const approval = isApprovalQuestion(q);
   const parsedApproval = approval ? parseApprovalCard(q) : null;
+  const effectiveQuestion = approval
+    ? resolveEffectiveApprovalQuestion(q, parsedApproval)
+    : q;
   const labels = resolveApprovalOptions(q);
-  const controls =
-    q.approval?.controls ??
-    (Array.isArray(parsedApproval?.approval?.controls)
-      ? (parsedApproval.approval.controls as Array<{ type: string }>)
-      : undefined);
+  const controls = effectiveQuestion.approval?.controls;
   const spec = resolveDurationControlSpec(
     controls?.find((c) => c?.type === "duration_select"),
   );
@@ -466,7 +469,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
         }
         await client.answerQuestion(
           q.id,
-          buildApprovalAnswerBody(q, {
+          buildApprovalAnswerBody(effectiveQuestion, {
             reason,
             decision: action,
             ...(Object.keys(grantedOverrides).length > 0 ? { grantedOverrides } : {}),
@@ -649,6 +652,30 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
               )}
             </View>
           )}
+
+          {labels &&
+            [labels.approveOption, labels.denyOption].map((option) => (
+              <View key={option.id} className="min-w-0 gap-1">
+                {!!option.description && (
+                  <QuestionText inline className="text-xs leading-4 text-foreground-muted">
+                    {`${option.label}: ${option.description}`}
+                  </QuestionText>
+                )}
+                {!!option.warning && (
+                  <View
+                    accessibilityRole="text"
+                    className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5"
+                  >
+                    <QuestionText
+                      inline
+                      className="text-xs font-t3-medium leading-4 text-amber-400"
+                    >
+                      {`${option.label}: ${option.warning}`}
+                    </QuestionText>
+                  </View>
+                )}
+              </View>
+            ))}
 
           <Input
             multiline
