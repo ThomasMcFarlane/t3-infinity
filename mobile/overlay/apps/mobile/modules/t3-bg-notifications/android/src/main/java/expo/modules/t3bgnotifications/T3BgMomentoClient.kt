@@ -46,6 +46,16 @@ object T3BgMomentoClient {
     "approval_expired",
   )
 
+  private val READY_FOR_TEST_KINDS = setOf(
+    "ready_for_test",
+    "ready-for-test",
+    "sign_off",
+    "sign-off",
+    "signoff",
+    "test_sign_off",
+    "rft",
+  )
+
   private val APPROVAL_HOST_CONTEXT_KINDS = setOf(
     "approval",
     "approval_request",
@@ -495,12 +505,37 @@ object T3BgMomentoClient {
   }
 
   /**
+   * Mirrors `isReadyForTestQuestion` in `src/momento-api-client.mjs` so sign-off /
+   * Ready-for-test items stay out of approval heuristics unless they carry a real
+   * structured `approval` object.
+   */
+  fun isReadyForTestQuestion(question: JSONObject): Boolean {
+    fun matches(obj: JSONObject?, key: String): Boolean {
+      if (obj == null || obj.isNull(key)) return false
+      val raw = obj.opt(key) as? String ?: return false
+      return READY_FOR_TEST_KINDS.contains(raw.trim().lowercase(Locale.ROOT))
+    }
+    val hostCtx = question.optJSONObject("host_context")
+    val metadata = question.optJSONObject("metadata")
+    return matches(question, "kind") ||
+      matches(question, "type") ||
+      matches(question, "question_kind") ||
+      matches(hostCtx, "kind") ||
+      matches(hostCtx, "type") ||
+      matches(metadata, "kind") ||
+      matches(metadata, "type")
+  }
+
+  /**
    * Mirrors `isApprovalQuestion` in `src/momento-api-client.mjs` so native and JS produce
    * the exact same `approval:<id>` vs `question:<id>` canonical ID and category toggle.
    */
   fun isApprovalQuestion(question: JSONObject): Boolean {
     if (!question.isNull("approval") && question.opt("approval") != null) {
       return true
+    }
+    if (isReadyForTestQuestion(question)) {
+      return false
     }
     val kind = nonEmpty(question.optString("kind", ""))?.lowercase(Locale.ROOT) ?: ""
     val hasStructuredMark = APPROVAL_HOST_CONTEXT_KINDS.contains(kind) || hasApprovalHostContext(question)
