@@ -46,7 +46,7 @@ Select **Order** to choose Groups, Projects or the native list. Choose Custom, S
 
 Select **+ Group** to create an empty group. The options beside a chat let you assign it, move it to another group or remove it. The options beside a group let you rename or delete it. Deleting a group keeps the chats. Select **Keep pending in group** to leave chats that need a reply in that group.
 
-**Needs input** shows chats with open questions or pending approvals. The question mark and shield can appear together. In the section options, tap **Needs input: Subthreads** to switch to **Top-level only** and hide delegated chats. The parent still shows that it needs a reply. Select the filter again to return to the full list. The existing search, environment and project filters still apply.
+The existing search, environment and project filters still apply. Use the bottom pill bar to view chats with open questions or pending approvals.
 
 ### What synchronises
 

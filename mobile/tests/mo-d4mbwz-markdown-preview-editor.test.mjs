@@ -93,3 +93,35 @@ test("Android pillI18n provides en-GB and th strings for Edit, Done, Cancel, Edi
   assert.match(src, /mdrCancel:\s*"ยกเลิก"/);
   assert.match(src, /mdrEmptyPreview:\s*"ยังไม่มีเนื้อหา แตะแก้ไขเพื่อเพิ่มข้อความ"/);
 });
+
+test("Android QuestionDetail localises markdown comment controls via pillCopy (en-GB and th)", () => {
+  const detailSrc = readFileSync(new URL("QuestionDetail.tsx", INFINITY_DIR), "utf8");
+  const i18nSrc = readFileSync(new URL("pillI18n.ts", INFINITY_DIR), "utf8");
+
+  // No hardcoded English comment control strings remain in QuestionDetail.tsx.
+  assert.doesNotMatch(detailSrc, /placeholder="Quoted text"/);
+  assert.doesNotMatch(detailSrc, /placeholder="Comment"/);
+  assert.doesNotMatch(detailSrc, /label="Remove comment"/);
+  assert.doesNotMatch(detailSrc, /label="Add comment"/);
+
+  // All 4 controls bind to pillCopy fields.
+  assert.match(detailSrc, /placeholder=\{pillCopy\.mdrQuotedTextPlaceholder\}/);
+  assert.match(detailSrc, /placeholder=\{pillCopy\.mdrCommentPlaceholder\}/);
+  assert.match(detailSrc, /label=\{pillCopy\.mdrRemoveComment\}/);
+  assert.match(detailSrc, /label=\{pillCopy\.mdrAddComment\}/);
+
+  // PromptEditor receives both pillCopy and locale.
+  assert.match(detailSrc, /<PromptEditor[\s\S]*?pillCopy=\{pillCopy\}[\s\S]*?locale=\{uiLocale\}/);
+
+  // en-GB comment control strings.
+  assert.match(i18nSrc, /mdrQuotedTextPlaceholder:\s*"Quoted text"/);
+  assert.match(i18nSrc, /mdrCommentPlaceholder:\s*"Comment"/);
+  assert.match(i18nSrc, /mdrRemoveComment:\s*"Remove comment"/);
+  assert.match(i18nSrc, /mdrAddComment:\s*"Add comment"/);
+
+  // th comment control strings.
+  assert.match(i18nSrc, /mdrQuotedTextPlaceholder:\s*"ข้อความที่อ้างอิง"/);
+  assert.match(i18nSrc, /mdrCommentPlaceholder:\s*"ความคิดเห็น"/);
+  assert.match(i18nSrc, /mdrRemoveComment:\s*"ลบความคิดเห็น"/);
+  assert.match(i18nSrc, /mdrAddComment:\s*"เพิ่มความคิดเห็น"/);
+});

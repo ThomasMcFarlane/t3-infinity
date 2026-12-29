@@ -37,12 +37,16 @@ import {
   collectParsedThreadRefs,
   collectThreadIdentifiers,
   computeTaskDurationMs,
+  createAudioPlaybackCoordinator,
   createMomentoApiClient,
   extractHostChatKey,
+  extractOptionAudioPreview,
+  extractPromptAudioMedia,
   extractQuestionDeclaredEnvs,
   extractQuestionThreadCandidates,
   filterIssuesByScope,
   filterQuestionsByScope,
+  formatAudioTimestamp,
   formatElapsedDurationMs,
   groupReadyForTestPrompts,
   hasMarkdownReviewDraftContent,
@@ -1310,6 +1314,9 @@ function handleMdrModalKeyDownEvent(event, { modalEl = null, onCancel = null } =
     return false;
   }
   if (key === "Escape") {
+    if (event?.isComposing || event?.nativeEvent?.isComposing || event?.keyCode === 229) {
+      return false;
+    }
     event?.preventDefault?.();
     event?.stopPropagation?.();
     if (typeof onCancel === "function") onCancel();
@@ -2057,6 +2064,7 @@ export function optionHasVisualPreview(option, momentoOrigin = null) {
   if (rawPreview?.video_url && sanitizeMediaUrl(rawPreview.video_url, { allowedOrigin: momentoOrigin, allowDataImage: false })) {
     return true;
   }
+  if (extractOptionAudioPreview(option, momentoOrigin)) return true;
   if (extractOptionPreview(option)) return true;
   if (safePreviewHtml(rawPreview?.html)) return true;
   return false;
@@ -3375,6 +3383,12 @@ const PILL_COPY_BY_LOCALE = {
     mdrCommentCount: (n) => (n === 1 ? "1 comment" : `${n} comments`),
     mdrDiffAriaLabel: "Markdown line diff",
     mdrNoDiff: "No differences.",
+    playAudio: "Play audio",
+    pauseAudio: "Pause audio",
+    loadingAudio: "Loading audio…",
+    audioUnavailable: "Audio unavailable",
+    retryAudio: "Retry",
+    audioSeekLabel: "Seek audio",
   },
   th: {
     customDurationPlaceholder: "เช่น 45m",
@@ -3440,6 +3454,12 @@ const PILL_COPY_BY_LOCALE = {
     mdrCommentCount: (n) => `${n} ความคิดเห็น`,
     mdrDiffAriaLabel: "เปรียบเทียบความแตกต่างของ Markdown",
     mdrNoDiff: "ไม่มีความแตกต่าง",
+    playAudio: "เล่นเสียง",
+    pauseAudio: "หยุดเสียงชั่วคราว",
+    loadingAudio: "กำลังโหลดเสียง…",
+    audioUnavailable: "ไม่สามารถเล่นเสียงได้",
+    retryAudio: "ลองอีกครั้ง",
+    audioSeekLabel: "เลื่อนตำแหน่งเสียง",
   },
 };
 
@@ -3612,6 +3632,330 @@ function renderPausedIcon(jsx, key = "paused-ico") {
       jsx("path", { d: "M16 5v14" }, "bar-b"),
     ],
   }, key);
+}
+
+function renderAudioPlayIcon(jsx, key = "aud-play-ico") {
+  return jsx("svg", {
+    width: "12",
+    height: "12",
+    viewBox: "0 0 24 24",
+    fill: "currentColor",
+    "aria-hidden": "true",
+    focusable: "false",
+    children: jsx("path", { d: "M7 5.5v13l11-6.5z" }, "p"),
+  }, key);
+}
+
+function renderAudioPauseIcon(jsx, key = "aud-pause-ico") {
+  return jsx("svg", {
+    width: "12",
+    height: "12",
+    viewBox: "0 0 24 24",
+    fill: "currentColor",
+    "aria-hidden": "true",
+    focusable: "false",
+    children: [
+      jsx("rect", { x: "6", y: "5", width: "4.5", height: "14", rx: "1" }, "l"),
+      jsx("rect", { x: "13.5", y: "5", width: "4.5", height: "14", rx: "1" }, "r"),
+    ],
+  }, key);
+}
+
+export const DESKTOP_AUDIO_COORDINATOR = createAudioPlaybackCoordinator();
+
+export function createInlineAudioPlayerComponent(React, jsx) {
+  const { useEffect, useRef, useState } = React;
+  return function InlineAudioPlayer({
+    id,
+    audio,
+    src,
+    mediaState,
+    onRetry,
+    copy,
+    coordinator = DESKTOP_AUDIO_COORDINATOR,
+  }) {
+    const audioRef = useRef(null);
+    const playAttemptRef = useRef(0);
+    const activePauseFnRef = useRef(null);
+    const [playing, setPlaying] = useState(false);
+    const [buffering, setBuffering] = useState(false);
+    const [playbackError, setPlaybackError] = useState(false);
+    const [currentTime, setCurrentTime] = useState(0);
+    const [duration, setDuration] = useState(audio?.durationSeconds ?? 0);
+
+    const effectiveDuration = duration > 0 ? duration : (audio?.durationSeconds ?? 0);
+    const progressRatio = effectiveDuration > 0
+      ? Math.max(0, Math.min(1, currentTime / effectiveDuration))
+      : 0;
+    const isLoading = !src && mediaState !== "error";
+    const hasError = playbackError || (!src && mediaState === "error");
+
+    useEffect(() => {
+      playAttemptRef.current += 1;
+      setPlaybackError(false);
+      setPlaying(false);
+      setBuffering(false);
+      setCurrentTime(0);
+      setDuration(audio?.durationSeconds ?? 0);
+    }, [src, audio?.durationSeconds]);
+
+    useEffect(() => {
+      const pauseSelf = () => {
+        playAttemptRef.current += 1;
+        const el = audioRef.current;
+        if (el && typeof el.pause === "function") {
+          try { el.pause(); } catch { /* ignore */ }
+        }
+        setPlaying(false);
+        setBuffering(false);
+      };
+      return () => {
+        pauseSelf();
+        const pauseFn = activePauseFnRef.current;
+        activePauseFnRef.current = null;
+        if (pauseFn) coordinator?.notifyStopped?.(id, pauseFn);
+      };
+    }, [coordinator, id]);
+
+    const stopEvent = (ev) => {
+      ev?.stopPropagation?.();
+    };
+
+    const handleTogglePlay = (ev) => {
+      stopEvent(ev);
+      ev?.preventDefault?.();
+      if (!src) return;
+      const el = audioRef.current;
+      if (!el) return;
+      if (playing || buffering) {
+        playAttemptRef.current += 1;
+        const pauseFn = activePauseFnRef.current;
+        activePauseFnRef.current = null;
+        try { el.pause?.(); } catch { /* ignore */ }
+        setPlaying(false);
+        setBuffering(false);
+        if (pauseFn) coordinator?.notifyStopped?.(id, pauseFn);
+        return;
+      }
+      const attempt = ++playAttemptRef.current;
+      setPlaybackError(false);
+      setBuffering(true);
+      const pauseFn = () => {
+        if (playAttemptRef.current === attempt) {
+          playAttemptRef.current += 1;
+        }
+        if (activePauseFnRef.current === pauseFn) {
+          activePauseFnRef.current = null;
+        }
+        if (el && typeof el.pause === "function") {
+          try { el.pause(); } catch { /* ignore */ }
+        }
+        setPlaying(false);
+        setBuffering(false);
+      };
+      activePauseFnRef.current = pauseFn;
+      coordinator?.requestPlay?.(id, pauseFn);
+      try {
+        const result = el.play?.();
+        if (result && typeof result.then === "function") {
+          void result.then(() => {
+            if (attempt !== playAttemptRef.current) return;
+            setPlaying(true);
+            setBuffering(false);
+          }).catch((err) => {
+            if (attempt !== playAttemptRef.current) return;
+            if (err?.name === "AbortError") return;
+            if (activePauseFnRef.current === pauseFn) {
+              activePauseFnRef.current = null;
+            }
+            setPlaying(false);
+            setBuffering(false);
+            setPlaybackError(true);
+            coordinator?.notifyStopped?.(id, pauseFn);
+          });
+        } else {
+          if (attempt !== playAttemptRef.current) return;
+          setPlaying(true);
+          setBuffering(false);
+        }
+      } catch (err) {
+        if (attempt !== playAttemptRef.current) return;
+        if (err?.name === "AbortError") return;
+        if (activePauseFnRef.current === pauseFn) {
+          activePauseFnRef.current = null;
+        }
+        setPlaying(false);
+        setBuffering(false);
+        setPlaybackError(true);
+        coordinator?.notifyStopped?.(id, pauseFn);
+      }
+    };
+
+    const handleSeekRatio = (ratio, ev) => {
+      stopEvent(ev);
+      if (!src || effectiveDuration <= 0) return;
+      const clamped = Math.max(0, Math.min(1, ratio));
+      const target = clamped * effectiveDuration;
+      const el = audioRef.current;
+      if (el) {
+        try {
+          el.currentTime = target;
+        } catch {
+          // Ignore seek errors on unready media elements.
+        }
+      }
+      setCurrentTime(target);
+    };
+
+    const handleRetry = (ev) => {
+      stopEvent(ev);
+      ev?.preventDefault?.();
+      setPlaybackError(false);
+      if (!src && typeof onRetry === "function") {
+        onRetry();
+        return;
+      }
+      const el = audioRef.current;
+      if (el && typeof el.load === "function") {
+        try { el.load(); } catch { /* ignore */ }
+      }
+      handleTogglePlay(ev);
+    };
+
+    const playLabel = copy?.playAudio ?? "Play audio";
+    const pauseLabel = copy?.pauseAudio ?? "Pause audio";
+    const loadingLabel = copy?.loadingAudio ?? "Loading audio…";
+    const unavailableLabel = copy?.audioUnavailable ?? "Audio unavailable";
+    const retryLabel = copy?.retryAudio ?? "Retry";
+    const seekLabel = copy?.audioSeekLabel ?? "Seek audio";
+    const labelText = audio?.label ?? null;
+    const captionText = audio?.caption ?? null;
+
+    return jsx("div", {
+      className: "ast-qaudio-player",
+      "data-t3-pill-audio-player": id,
+      "data-t3-pill-audio-state": hasError ? "error" : (isLoading ? "loading" : (playing ? "playing" : "ready")),
+      onClick: stopEvent,
+      onPointerDown: stopEvent,
+      onMouseDown: stopEvent,
+      onTouchStart: stopEvent,
+      children: [
+        ...(src
+          ? [jsx("audio", {
+            ref: audioRef,
+            src,
+            preload: "metadata",
+            className: "ast-qaudio-hidden",
+            onLoadedMetadata: (ev) => {
+              const d = ev?.currentTarget?.duration;
+              if (typeof d === "number" && Number.isFinite(d) && d > 0) setDuration(d);
+            },
+            onTimeUpdate: (ev) => {
+              const t = ev?.currentTarget?.currentTime;
+              if (typeof t === "number" && Number.isFinite(t) && t >= 0) setCurrentTime(t);
+            },
+            onWaiting: () => setBuffering(true),
+            onCanPlay: () => setBuffering(false),
+            onPlay: () => {
+              setPlaying(true);
+              setBuffering(false);
+            },
+            onPause: () => {
+              setPlaying(false);
+              setBuffering(false);
+            },
+            onEnded: () => {
+              setPlaying(false);
+              setBuffering(false);
+              setCurrentTime(0);
+              coordinator?.notifyStopped?.(id);
+            },
+            onError: () => {
+              setPlaying(false);
+              setBuffering(false);
+              setPlaybackError(true);
+              coordinator?.notifyStopped?.(id);
+            },
+          }, "audio-el")]
+          : []),
+        jsx("div", {
+          className: "ast-qaudio-row",
+          children: [
+            jsx("button", {
+              type: "button",
+              className: "ast-qaudio-btn",
+              "data-t3-pill-audio-toggle": id,
+              "aria-label": playing ? pauseLabel : (isLoading ? loadingLabel : playLabel),
+              "aria-pressed": playing ? "true" : "false",
+              disabled: isLoading && !hasError,
+              onClick: hasError ? handleRetry : handleTogglePlay,
+              children: buffering || isLoading
+                ? jsx("span", { className: "ast-qaudio-spinner", "aria-hidden": "true" }, "spin")
+                : (playing ? renderAudioPauseIcon(jsx, "pau") : renderAudioPlayIcon(jsx, "ply")),
+            }, "btn"),
+            jsx("div", {
+              className: "ast-qaudio-body",
+              children: [
+                ...(labelText
+                  ? [jsx("div", { className: "ast-qaudio-label", children: labelText }, "lbl")]
+                  : []),
+                jsx("div", {
+                  className: "ast-qaudio-controls",
+                  children: [
+                    jsx("input", {
+                      type: "range",
+                      className: "ast-qaudio-seek",
+                      min: 0,
+                      max: effectiveDuration > 0 ? effectiveDuration : 1,
+                      step: 0.1,
+                      value: effectiveDuration > 0 ? Math.min(currentTime, effectiveDuration) : 0,
+                      disabled: !src || effectiveDuration <= 0,
+                      "aria-label": labelText ? `${seekLabel}: ${labelText}` : seekLabel,
+                      style: { "--ast-audio-progress": `${(progressRatio * 100).toFixed(1)}%` },
+                      onClick: stopEvent,
+                      onPointerDown: stopEvent,
+                      onMouseDown: stopEvent,
+                      onTouchStart: stopEvent,
+                      onChange: (ev) => {
+                        const next = Number(ev?.currentTarget?.value ?? ev?.target?.value ?? 0);
+                        if (effectiveDuration > 0 && Number.isFinite(next)) {
+                          handleSeekRatio(next / effectiveDuration, ev);
+                        }
+                      },
+                    }, "seek"),
+                    jsx("span", {
+                      className: "ast-qaudio-time",
+                      "data-t3-pill-audio-time": id,
+                      children: `${formatAudioTimestamp(currentTime)} / ${formatAudioTimestamp(effectiveDuration)}`,
+                    }, "time"),
+                  ],
+                }, "ctrl"),
+                ...(hasError
+                  ? [jsx("div", {
+                    className: "ast-qaudio-error",
+                    role: "alert",
+                    children: [
+                      jsx("span", { className: "ast-qaudio-error-text", children: unavailableLabel }, "etxt"),
+                      jsx("button", {
+                        type: "button",
+                        className: "ast-qaudio-retry",
+                        "data-t3-pill-audio-retry": id,
+                        onClick: handleRetry,
+                        children: retryLabel,
+                      }, "rbtn"),
+                    ],
+                  }, "err")]
+                  : []),
+                ...(captionText
+                  ? [jsx("div", { className: "ast-qmedia-caption ast-qaudio-caption", children: captionText }, "cap")]
+                  : []),
+              ],
+            }, "body"),
+          ],
+        }, "row"),
+      ],
+    }, `aud-${id}`);
+  };
 }
 
 function renderCheckIcon(jsx, key = "chk-ico") {
@@ -8863,6 +9207,7 @@ export function NativeBottomPill({
 
   // Abort all in-flight media fetches and revoke all created media object URLs on unmount.
   useEffect(() => () => {
+    DESKTOP_AUDIO_COORDINATOR.pauseAll();
     for (const token of mediaAbortByUrlRef.current.values()) {
       try { token?.controller?.abort?.(); } catch { /* ignore */ }
     }
@@ -8885,6 +9230,25 @@ export function NativeBottomPill({
     if (safe.toLowerCase().startsWith("data:")) return safe;
     return mediaObjectUrls[`${kind}:${safe}`] ?? null;
   }, [momentoOrigin, mediaObjectUrls]);
+
+  const InlineAudioPlayer = useMemoHook(
+    () => createInlineAudioPlayerComponent(React, jsx),
+    [React, jsx],
+  );
+
+  const [mediaRetryNonce, setMediaRetryNonce] = useState(0);
+  const retryAudioMedia = useCallback((safeUrl) => {
+    if (!safeUrl) return;
+    const entryKey = `audio:${safeUrl}`;
+    mediaLoadStateRef.current.delete(entryKey);
+    setMediaLoadState((prev) => {
+      if (!(entryKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[entryKey];
+      return next;
+    });
+    setMediaRetryNonce((n) => n + 1);
+  }, []);
 
   // Register with hostApprovalsStore so T3's native approval drawer knows this
   // native pill handles host approvals for the current chatKey.
@@ -11623,7 +11987,12 @@ export function NativeBottomPill({
       setMediaLoadState(Object.fromEntries(mediaLoadStateRef.current.entries()));
     }
     return undefined;
-  }, [activeMediaEntriesKey, client]);
+  }, [activeMediaEntriesKey, client, mediaRetryNonce]);
+
+  // Pause active audio when collapsing the pill, switching tabs, or changing question/prompt.
+  useEffect(() => () => {
+    DESKTOP_AUDIO_COORDINATOR.pauseAll();
+  }, [effectiveExpanded, effectiveTab, expandedInputId, activeMediaEntriesKey]);
 
   useEffect(() => {
     onVisibilityChange?.(widgetId, isVisible, chatKey);
@@ -13917,7 +14286,7 @@ export function NativeBottomPill({
                               const prevPrompt = qPrompts[pIdx];
                               if (!Array.isArray(prevPrompt?.media)) continue;
                               const prevValidCount = prevPrompt.media.filter(
-                                (it) => it && typeof it === "object" && (it.kind === "image" || it.kind === "video"),
+                                (it) => it && typeof it === "object" && (it.kind === "image" || it.kind === "video" || it.kind === "audio"),
                               ).length;
                               priorPromptMediaCount += Math.min(prevValidCount, MAX_PROMPT_MEDIA_ITEMS);
                             }
@@ -14041,6 +14410,28 @@ export function NativeBottomPill({
                                       : []),
                                   ],
                                 }, `media-vid-${mediaIdx}`));
+                              } else if (item.kind === "audio") {
+                                renderedCount += 1;
+                                const audioMeta = extractPromptAudioMedia(item, momentoOrigin);
+                                if (!audioMeta) continue;
+                                const audioSrc = audioMeta.needsAuth
+                                  ? resolveRenderableMediaSrc(audioMeta.url, { kind: "audio", allowDataImage: false })
+                                  : audioMeta.url;
+                                const audioState = audioMeta.needsAuth
+                                  ? (mediaLoadState[`audio:${audioMeta.url}`] ?? "loading")
+                                  : "ready";
+                                mediaNodes.push(jsx("figure", {
+                                  className: "ast-qmedia-item ast-qmedia-audio-item",
+                                  "data-t3-pill-media-kind": "audio",
+                                  children: jsx(InlineAudioPlayer, {
+                                    id: `${question.id}:${activePrompt.id}:media:${mediaIdx}`,
+                                    audio: audioMeta,
+                                    src: audioSrc,
+                                    mediaState: audioState,
+                                    onRetry: audioMeta.needsAuth ? () => retryAudioMedia(audioMeta.url) : undefined,
+                                    copy: pillCopy,
+                                  }, `aud-cmp-${mediaIdx}`),
+                                }, `media-aud-${mediaIdx}`));
                               }
                             }
                             return mediaNodes.length > 0
@@ -14150,8 +14541,12 @@ export function NativeBottomPill({
                               const previewHtml = !previewVideoSafe && !preview
                                 ? safePreviewHtml(rawPreview?.html)
                                 : null;
+                              const previewAudio = !previewVideoSafe && !preview && !previewHtml
+                                ? extractOptionAudioPreview(opt, momentoOrigin)
+                                : null;
                               const hasInlineVisualPreview = Boolean(preview || previewHtml);
                               const hasSiblingVideoPreview = Boolean(previewVideoSafe);
+                              const hasSiblingAudioPreview = Boolean(previewAudio);
                               const previewSrc = preview ? resolveQuestionImageSrc(preview.imageUrl) : null;
                               const effectiveAspectRatio = sanitizeAspectRatio(preview?.aspectRatio) ?? previewRatio ?? "16 / 10";
                               const effectiveCaption = preview?.caption ?? previewCaption;
@@ -14256,7 +14651,33 @@ export function NativeBottomPill({
                                     ],
                                   }, "main"),
                                 ],
-                              }, (hasSiblingVideoPreview || hasInlineVisualPreview) ? "btn" : opt.id);
+                              }, (hasSiblingVideoPreview || hasSiblingAudioPreview || hasInlineVisualPreview) ? "btn" : opt.id);
+                              if (hasSiblingAudioPreview) {
+                                const audioSrc = previewAudio.needsAuth
+                                  ? resolveRenderableMediaSrc(previewAudio.url, { kind: "audio", allowDataImage: false })
+                                  : previewAudio.url;
+                                const audioState = previewAudio.needsAuth
+                                  ? (mediaLoadState[`audio:${previewAudio.url}`] ?? "loading")
+                                  : "ready";
+                                const audioNode = jsx("div", {
+                                  className: "ast-qopt-preview ast-qopt-audio-preview",
+                                  "data-t3-pill-option-preview": "audio",
+                                  onClick: (ev) => ev?.stopPropagation?.(),
+                                  children: jsx(InlineAudioPlayer, {
+                                    id: `${question.id}:${activePrompt.id}:opt:${opt.id}`,
+                                    audio: previewAudio,
+                                    src: audioSrc,
+                                    mediaState: audioState,
+                                    onRetry: previewAudio.needsAuth ? () => retryAudioMedia(previewAudio.url) : undefined,
+                                    copy: pillCopy,
+                                  }, "paud"),
+                                }, "prev-aud");
+                                return jsx("div", {
+                                  className: "ast-qopt-wrap",
+                                  "data-t3-pill-option-wrap": opt.id,
+                                  children: [optionBtn, audioNode],
+                                }, opt.id);
+                              }
                               if (hasSiblingVideoPreview) {
                                 const previewNode = previewVideoSrc
                                   ? jsx("div", {

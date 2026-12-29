@@ -42,6 +42,16 @@ export type PillCopy = {
   mdrCancel: string;
   mdrEmptyPreview: string;
   mdrEditorLabel: (title: string) => string;
+  mdrQuotedTextPlaceholder: string;
+  mdrCommentPlaceholder: string;
+  mdrRemoveComment: string;
+  mdrAddComment: string;
+  playAudio: string;
+  pauseAudio: string;
+  loadingAudio: string;
+  audioUnavailable: string;
+  retryAudio: string;
+  audioSeekLabel: string;
 };
 
 const COPY: Record<PillLocale, PillCopy> = {
@@ -87,6 +97,16 @@ const COPY: Record<PillLocale, PillCopy> = {
     mdrCancel: "Cancel",
     mdrEmptyPreview: "No content yet. Tap Edit to add text.",
     mdrEditorLabel: (title) => `Edit ${title}`,
+    mdrQuotedTextPlaceholder: "Quoted text",
+    mdrCommentPlaceholder: "Comment",
+    mdrRemoveComment: "Remove comment",
+    mdrAddComment: "Add comment",
+    playAudio: "Play audio",
+    pauseAudio: "Pause audio",
+    loadingAudio: "Loading audio…",
+    audioUnavailable: "Audio unavailable",
+    retryAudio: "Retry",
+    audioSeekLabel: "Seek audio",
   },
   th: {
     customDurationPlaceholder: "เช่น 45m",
@@ -130,6 +150,16 @@ const COPY: Record<PillLocale, PillCopy> = {
     mdrCancel: "ยกเลิก",
     mdrEmptyPreview: "ยังไม่มีเนื้อหา แตะแก้ไขเพื่อเพิ่มข้อความ",
     mdrEditorLabel: (title) => `แก้ไข ${title}`,
+    mdrQuotedTextPlaceholder: "ข้อความที่อ้างอิง",
+    mdrCommentPlaceholder: "ความคิดเห็น",
+    mdrRemoveComment: "ลบความคิดเห็น",
+    mdrAddComment: "เพิ่มความคิดเห็น",
+    playAudio: "เล่นเสียง",
+    pauseAudio: "หยุดเสียงชั่วคราว",
+    loadingAudio: "กำลังโหลดเสียง…",
+    audioUnavailable: "ไม่สามารถเล่นเสียงได้",
+    retryAudio: "ลองอีกครั้ง",
+    audioSeekLabel: "เลื่อนตำแหน่งเสียง",
   },
 };
 

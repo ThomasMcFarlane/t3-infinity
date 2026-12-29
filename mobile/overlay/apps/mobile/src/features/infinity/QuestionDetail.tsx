@@ -7,6 +7,7 @@ import { File } from "expo-file-system";
 import { getDocumentAsync } from "expo-document-picker";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
 import { QuestionText } from "./QuestionText";
+import { InlineAudioPlayer } from "./InlineAudioPlayer";
 import { QuestionMedia } from "./QuestionMedia";
 import {
   formatBytes,
@@ -24,6 +25,7 @@ import {
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
   buildStructuredAnswers,
+  extractOptionAudioPreview,
   groupReadyForTestPrompts,
   getGrantScopeHeading,
   getGrantScopeHelper,
@@ -107,11 +109,13 @@ function ExpiryBadge({
 function PromptEditor({
   prompt,
   draft,
+  locale,
   update,
   pillCopy,
 }: {
   prompt: Prompt;
   draft: Draft;
+  locale?: string | null;
   update: (next: Draft) => void;
   pillCopy: ReturnType<typeof getPillCopy>;
 }) {
@@ -309,18 +313,18 @@ function PromptEditor({
                   <View key={comment.id} className="gap-1">
                     <Input
                       multiline
-                      placeholder="Quoted text"
+                      placeholder={pillCopy.mdrQuotedTextPlaceholder}
                       value={comment.quote}
                       onChangeText={(quote) => edit({ quote })}
                     />
                     <Input
                       multiline
-                      placeholder="Comment"
+                      placeholder={pillCopy.mdrCommentPlaceholder}
                       value={comment.comment}
                       onChangeText={(value) => edit({ comment: value })}
                     />
                     <Choice
-                      label="Remove comment"
+                      label={pillCopy.mdrRemoveComment}
                       onPress={() =>
                         update({
                           ...draft,
@@ -335,7 +339,7 @@ function PromptEditor({
                 );
               })}
               <Choice
-                label="Add comment"
+                label={pillCopy.mdrAddComment}
                 onPress={() =>
                   update({
                     ...draft,
@@ -354,7 +358,8 @@ function PromptEditor({
         <View className="min-w-0 gap-1.5">
           {options.map((option) => {
             const isSelected = selected.includes(option.id);
-            return (
+            const audioPreview = extractOptionAudioPreview(option, client.origin);
+            const optionCard = (
               <Pressable
                 key={option.id}
                 accessibilityRole="button"
@@ -413,6 +418,17 @@ function PromptEditor({
                   </View>
                 )}
               </Pressable>
+            );
+            if (!audioPreview) return optionCard;
+            return (
+              <View key={option.id} className="min-w-0 gap-1.5">
+                {optionCard}
+                <InlineAudioPlayer
+                  id={`${prompt.id}:opt:${option.id}`}
+                  audio={audioPreview}
+                  locale={locale}
+                />
+              </View>
             );
           })}
         </View>
@@ -738,7 +754,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             </QuestionText>
           )}
           {q.prompts?.map((p, index) => (
-            <QuestionMedia key={p.id} question={q} index={index} />
+            <QuestionMedia key={p.id} question={q} index={index} locale={uiLocale} />
           ))}
 
           {parsedApproval.metadataRows.length > 0 && (
@@ -1190,11 +1206,12 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           )}
           {pagination?.currentPrompt && (
             <View key={pagination.currentPrompt.id} className="min-w-0 gap-2">
-              <QuestionMedia question={q} index={pagination.index} />
+              <QuestionMedia question={q} index={pagination.index} locale={uiLocale} />
               <PromptEditor
                 prompt={pagination.currentPrompt}
                 draft={drafts[pagination.currentPrompt.id] ?? { selectedOptionIds: [], freeText: "" }}
                 pillCopy={pillCopy}
+                locale={uiLocale}
                 update={(next) => {
                   const prompt = pagination.currentPrompt!;
                   const changed = { ...drafts, [prompt.id]: next };
