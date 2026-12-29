@@ -539,10 +539,14 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                 {parsedApproval.actionBadge}
               </Text>
             </View>
-            {parsedApproval.scopeBadge && (
+            {(grantScopeSpec && selectedGrantScope
+              ? getGrantScopeOptionLabel(selectedGrantScope, uiLocale)
+              : parsedApproval.scopeBadge) && (
               <View className="rounded-full bg-subtle px-2 py-0.5">
                 <Text className="text-[11px] font-t3-medium text-foreground-muted">
-                  {parsedApproval.scopeBadge}
+                  {grantScopeSpec && selectedGrantScope
+                    ? getGrantScopeOptionLabel(selectedGrantScope, uiLocale)
+                    : parsedApproval.scopeBadge}
                 </Text>
               </View>
             )}
@@ -743,7 +747,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             onChangeText={setReason}
           />
           {grantScopeSpec && selectedGrantScope && (
-            <View className="min-w-0 gap-1.5 overflow-x-clip">
+            <View className="min-w-0 gap-1.5 overflow-hidden">
               <View className="min-w-0 flex-row flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
                 <Text className="shrink text-[11px] font-t3-semibold text-foreground-muted">
                   {grantScopeLabel}
@@ -755,7 +759,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
               <View
                 accessibilityRole="radiogroup"
                 accessibilityLabel={grantScopeLabel}
-                className="min-w-0 flex-row gap-1 overflow-x-clip rounded-[9px] border border-input-border bg-subtle p-1"
+                className="min-w-0 flex-row gap-1 overflow-hidden rounded-[9px] border border-input-border bg-subtle p-1"
               >
                 {grantScopeSpec.options.map((scopeValue) => {
                   const active = scopeValue === selectedGrantScope;
