@@ -1258,9 +1258,11 @@ def main(argv=None):
     add_module("perf-schema.mjs", "perf-schema.mjs")
     add_module("perf-capture.mjs", "perf-capture.mjs")
     add_module("renderer-telemetry.mjs", "renderer-telemetry.mjs")
+    add_module("popup-visible-items.mjs", "popup-visible-items.mjs")
+    add_module("popup-visible-items.css", "popup-visible-items.css")
     write_changed(
         main_bundle,
-        'import "./renderer-telemetry.mjs";\nimport "./perf-capture.mjs";\n' + main_bundle.read_text(),
+        'import "./renderer-telemetry.mjs";\nimport "./perf-capture.mjs";\nimport "./popup-visible-items.mjs";\n' + main_bundle.read_text(),
     )
 
     for module in ("structured-envelopes", "transcript-card-common", "event-answers", "rail-source"):
