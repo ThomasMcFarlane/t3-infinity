@@ -641,6 +641,8 @@ test("S5: language selector uses flag dropdown options for en-GB and th", () => 
   assert.match(section, /accessibilityState=\{\{ expanded: languageMenuOpen \}\}/);
   assert.match(section, /accessibilityRole="menuitem"/);
   assert.match(section, /chevron\.down/);
+  assert.match(section, /\bbg-card\b/);
+  assert.doesNotMatch(section, /\bbg-surface\b/);
 });
 
 // Harness to import the real selfUpdate.ts with mocked Expo / React Native native modules.

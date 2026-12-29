@@ -98,7 +98,7 @@ export function SelfUpdateSection() {
           onPress={() => setLanguageMenuOpen(false)}
           className="flex-1 items-center justify-center bg-black/40 p-6"
         >
-          <View className="w-full max-w-xs overflow-hidden rounded-2xl border border-input-border bg-surface">
+          <View className="w-full max-w-xs overflow-hidden rounded-2xl border border-input-border bg-card">
             {SELF_UPDATE_LANGUAGE_OPTIONS.map((option) => {
               const active = update.locale === option.locale;
               return (
@@ -268,7 +268,7 @@ export function SelfUpdateSection() {
                 <Pressable
                   accessibilityRole="button"
                   onPress={update.cancelDownload}
-                  className="items-center rounded-xl border border-input-border bg-surface px-4 py-2"
+                  className="items-center rounded-xl border border-input-border bg-card px-4 py-2"
                 >
                   <Text
                     className="text-center font-t3-medium text-xs text-foreground"
