@@ -16,6 +16,7 @@ import { AppText } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
 import {
   collectAuthorizedMediaEntries,
+  collectOrderedPromptMediaItems,
   extractPromptAudioMedia,
   type Question,
   type Media,
@@ -85,23 +86,29 @@ function useCachedAttachmentUri(url: string, kind: Media["kind"], retryKey: numb
 }
 
 // Native players take file URLs. The shared client alone handles authentication and MIME checks.
-function Attachment({ url, kind }: Media) {
+function Attachment({
+  url,
+  kind,
+  pillCopy,
+}: Media & { pillCopy: ReturnType<typeof getPillCopy> }) {
   const [retryKey, setRetryKey] = useState(0);
   const uri = useCachedAttachmentUri(url, kind, retryKey);
   if (!uri) {
     return (
       <View className="min-w-0 flex-row items-center justify-between gap-2 rounded-xl border border-input-border/60 bg-subtle/40 px-3 py-2">
         <AppText className="min-w-0 shrink text-xs text-foreground-muted">
-          {uri === null ? "Preview unavailable" : "Loading preview…"}
+          {uri === null ? pillCopy.previewUnavailable : pillCopy.previewLoading}
         </AppText>
         {uri === null && (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Retry"
+            accessibilityLabel={pillCopy.galleryRetry}
             onPress={() => setRetryKey((k) => k + 1)}
             className="shrink-0 rounded-lg border border-input-border/70 bg-card px-2 py-1 active:opacity-75"
           >
-            <AppText className="text-xs font-t3-medium text-foreground">Retry</AppText>
+            <AppText className="text-xs font-t3-medium text-foreground">
+              {pillCopy.galleryRetry}
+            </AppText>
           </Pressable>
         )}
       </View>
@@ -232,12 +239,12 @@ function ImageGalleryItem({
 
 function ImageGalleryLightbox({
   items,
-  initialIndex,
+  initialUrl,
   pillCopy,
   onClose,
 }: {
   items: ResolvedImageItem[];
-  initialIndex: number;
+  initialUrl: string;
   pillCopy: ReturnType<typeof getPillCopy>;
   onClose: () => void;
 }) {
@@ -249,29 +256,40 @@ function ImageGalleryLightbox({
   const bottomInset = insets.bottom;
   const { width, height } = useWindowDimensions();
   const scrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
-  const [activeIndex, setActiveIndex] = useState(
-    Math.max(0, Math.min(items.length - 1, initialIndex)),
-  );
-  const safeIndex = Math.max(0, Math.min(items.length - 1, activeIndex));
+  const [activeUrl, setActiveUrl] = useState(initialUrl);
+  const [fallbackIndex, setFallbackIndex] = useState(() => {
+    const idx = items.findIndex((it) => it.url === initialUrl);
+    return idx >= 0 ? idx : 0;
+  });
+  const matchedIndex = activeUrl ? items.findIndex((it) => it.url === activeUrl) : -1;
+  const safeIndex = matchedIndex >= 0
+    ? matchedIndex
+    : Math.max(0, Math.min(items.length - 1, fallbackIndex));
   const current = items[safeIndex];
   const hasMultiple = items.length > 1;
+  const lastScrolledIndexRef = useRef<number>(-1);
 
   const goTo = useCallback(
     (nextIdx: number) => {
       const wrapped = (nextIdx + items.length) % items.length;
-      setActiveIndex(wrapped);
+      const targetItem = items[wrapped];
+      if (targetItem) setActiveUrl(targetItem.url);
+      setFallbackIndex(wrapped);
+      lastScrolledIndexRef.current = wrapped;
       scrollRef.current?.scrollTo({ x: wrapped * width, animated: true });
     },
-    [items.length, width],
+    [items, width],
   );
 
   useEffect(() => {
-    if (!hasMultiple || initialIndex <= 0) return;
+    if (!hasMultiple || width <= 0) return;
+    if (lastScrolledIndexRef.current === safeIndex) return;
+    lastScrolledIndexRef.current = safeIndex;
     const timer = setTimeout(() => {
-      scrollRef.current?.scrollTo({ x: initialIndex * width, animated: false });
+      scrollRef.current?.scrollTo({ x: safeIndex * width, animated: false });
     }, 0);
     return () => clearTimeout(timer);
-  }, [hasMultiple, initialIndex, width]);
+  }, [hasMultiple, safeIndex, items.length, width]);
 
   if (!current) return null;
   const stageHeight = Math.max(200, height - topInset - bottomInset - 140);
@@ -330,7 +348,10 @@ function ImageGalleryLightbox({
               if (width <= 0) return;
               const page = Math.round(event.nativeEvent.contentOffset.x / width);
               if (Number.isFinite(page) && page >= 0 && page < items.length) {
-                setActiveIndex(page);
+                const targetItem = items[page];
+                if (targetItem) setActiveUrl(targetItem.url);
+                setFallbackIndex(page);
+                lastScrolledIndexRef.current = page;
               }
             }}
             style={{ width }}
@@ -426,26 +447,21 @@ export function QuestionMedia({
     });
   }, []);
 
-  const entries = collectAuthorizedMediaEntries(question, client.origin, { promptIndex: index })
-    .filter((entry) => entry.kind !== "audio");
+  const orderedItems = collectOrderedPromptMediaItems(question, client.origin, { promptIndex: index });
   const prompt = question.prompts?.[index];
 
   const imageMetas = useMemo<ImageMeta[]>(() => {
-    const rawMedia = Array.isArray(prompt?.media) ? prompt.media : [];
-    const metaByUrl = new Map<string, ImageMeta>();
-    for (const item of rawMedia) {
-      if (!item || typeof item !== "object" || item.kind !== "image" || typeof item.url !== "string") continue;
-      const caption = typeof item.caption === "string" ? item.caption.trim() : "";
-      const alt = typeof item.alt === "string" ? item.alt.trim() : caption;
-      const label = typeof item.label === "string" ? item.label.trim() : "";
-      metaByUrl.set(item.url.trim(), { url: item.url.trim(), label, caption, alt });
-    }
-    return entries
-      .filter((e) => e.kind === "image")
-      .map((e) => metaByUrl.get(e.url) ?? { url: e.url, label: "", caption: "", alt: "" });
-  }, [entries, prompt]);
+    return orderedItems
+      .filter((e) => e.kind === "image" && !e.url.toLowerCase().startsWith("data:"))
+      .map((e) => ({
+        url: e.url,
+        label: e.label || "",
+        caption: e.caption || "",
+        alt: e.alt || "",
+      }));
+  }, [orderedItems]);
 
-  const videoEntries = entries.filter((entry) => entry.kind === "video");
+  const videoEntries = orderedItems.filter((entry) => entry.kind === "video" && !entry.url.toLowerCase().startsWith("data:"));
 
   const audioItems = Array.isArray(prompt?.media)
     ? prompt.media
@@ -463,9 +479,6 @@ export function QuestionMedia({
   const readyLightboxItems = imageMetas
     .map((m) => resolvedMap[m.url] ?? { ...m, uri: undefined, retry: () => {} })
     .filter((it) => Boolean(it.uri));
-  const lightboxInitialIndex = lightboxUrl
-    ? Math.max(0, readyLightboxItems.findIndex((it) => it.url === lightboxUrl))
-    : 0;
 
   return (
     <View className="min-w-0 gap-2">
@@ -515,7 +528,7 @@ export function QuestionMedia({
         </View>
       )}
       {videoEntries.map((entry) => (
-        <Attachment key={entry.kind + entry.url} {...entry} />
+        <Attachment key={entry.kind + entry.url} url={entry.url} kind={entry.kind} pillCopy={pillCopy} />
       ))}
       {audioItems.map((entry) => (
         <InlineAudioPlayer
@@ -528,7 +541,7 @@ export function QuestionMedia({
       {lightboxUrl && readyLightboxItems.length > 0 && (
         <ImageGalleryLightbox
           items={readyLightboxItems}
-          initialIndex={lightboxInitialIndex}
+          initialUrl={lightboxUrl}
           pillCopy={pillCopy}
           onClose={() => setLightboxUrl(null)}
         />

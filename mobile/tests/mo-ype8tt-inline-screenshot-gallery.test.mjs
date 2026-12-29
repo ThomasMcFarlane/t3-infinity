@@ -18,6 +18,8 @@ test("mo-ype8tt: mobile pillI18n provides en-GB and th inline gallery & lightbox
     'galleryLoading: "Loading image…"',
     'galleryUnavailable: "Image unavailable"',
     'galleryRetry: "Retry"',
+    'previewLoading: "Loading preview…"',
+    'previewUnavailable: "Preview unavailable"',
     'galleryLabel: "ภาพหน้าจอ"',
     'galleryPrev: "ภาพก่อนหน้า"',
     'galleryNext: "ภาพถัดไป"',
@@ -25,6 +27,8 @@ test("mo-ype8tt: mobile pillI18n provides en-GB and th inline gallery & lightbox
     'galleryLoading: "กำลังโหลดภาพ…"',
     'galleryUnavailable: "ไม่สามารถโหลดภาพได้"',
     'galleryRetry: "ลองอีกครั้ง"',
+    'previewLoading: "กำลังโหลดตัวอย่าง…"',
+    'previewUnavailable: "ไม่สามารถโหลดตัวอย่างได้"',
   ]) {
     assert.ok(src.includes(needle), `pillI18n.ts missing ${needle}`);
   }
@@ -42,6 +46,15 @@ test("mo-ype8tt: Android QuestionMedia renders horizontal thumbnail strip, safe-
   assert.match(src, /galleryPrev/);
   assert.match(src, /galleryNext/);
   assert.match(src, /galleryClose/);
+  assert.match(src, /pillCopy\.previewUnavailable/);
+  assert.match(src, /pillCopy\.previewLoading/);
+  assert.match(src, /pillCopy\.galleryRetry/);
+  assert.doesNotMatch(src, /"Preview unavailable"/);
+  assert.doesNotMatch(src, /"Loading preview…"/);
+  assert.doesNotMatch(src, /accessibilityLabel="Retry"/);
+  assert.match(src, /collectOrderedPromptMediaItems/);
+  assert.match(src, /initialUrl=\{lightboxUrl\}/);
+  assert.match(src, /const \[activeUrl,\s*setActiveUrl\] = useState\(initialUrl\)/);
   assert.match(src, /<InlineAudioPlayer\b/);
   assert.match(src, /extractPromptAudioMedia/);
   assert.match(src, /fetchAttachmentBlob\(url,\s*\{\s*kind,\s*signal:\s*controller\.signal\s*\}\)/);

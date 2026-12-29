@@ -2015,9 +2015,131 @@ export function createAudioPlaybackCoordinator() {
 }
 
 /**
+ * Collect ordered media items for a prompt (active prompt `media[]` first, then
+ * question-level `media[]`, then question-level image `attachments[]` when
+ * `promptIndex` is `null` or `0`), capped consistently at `MAX_PROMPT_MEDIA_ITEMS`
+ * per prompt and `MAX_QUESTION_MEDIA_ITEMS` across the question.
+ *
+ * When `allowExternalImages` is `true`, safe external `https:` image URLs are also
+ * preserved with `needsAuth: false` (so Desktop renders external HTTPS prompt media
+ * without attaching Bearer auth).
+ */
+export function collectOrderedPromptMediaItems(question, allowedOrigin = null, { promptIndex = 0, allowExternalImages = false } = {}) {
+  if (!question || typeof question !== "object") return [];
+  const prompts = Array.isArray(question.prompts) ? question.prompts : [];
+  const items = [];
+  const seen = new Set();
+
+  const resolveItemUrl = (rawUrl, itemKind) => {
+    const allowDataImage = itemKind === "image";
+    const safeUrl = sanitizeMediaUrl(rawUrl, { allowedOrigin, allowDataImage });
+    if (safeUrl) return { url: safeUrl, needsAuth: !safeUrl.toLowerCase().startsWith("data:") };
+    if (allowExternalImages && itemKind === "image" && typeof rawUrl === "string") {
+      const trimmed = rawUrl.trim();
+      if (trimmed && !trimmed.startsWith("//") && /^https:\/\//i.test(trimmed)) {
+        try {
+          const parsed = new URL(trimmed);
+          if (parsed.protocol === "https:" && !parsed.username && !parsed.password) {
+            return { url: parsed.toString(), needsAuth: false };
+          }
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  };
+
+  let promptMediaCount = 0;
+  for (let pIdx = 0; pIdx < prompts.length; pIdx += 1) {
+    const prompt = prompts[pIdx];
+    if (!prompt || typeof prompt !== "object") continue;
+    const isTarget = promptIndex === null || pIdx === promptIndex;
+    if (Array.isArray(prompt.media) && promptMediaCount < MAX_QUESTION_MEDIA_ITEMS) {
+      const perPromptLimit = Math.min(MAX_PROMPT_MEDIA_ITEMS, MAX_QUESTION_MEDIA_ITEMS - promptMediaCount);
+      let usedInPrompt = 0;
+      for (const item of prompt.media) {
+        if (usedInPrompt >= perPromptLimit || promptMediaCount >= MAX_QUESTION_MEDIA_ITEMS) break;
+        if (!item || typeof item !== "object") continue;
+        const itemKind = typeof item.kind === "string" ? item.kind.trim().toLowerCase() : "";
+        if (itemKind !== "image" && itemKind !== "video" && itemKind !== "audio") continue;
+        const resolved = resolveItemUrl(item.url, itemKind);
+        usedInPrompt += 1;
+        promptMediaCount += 1;
+        if (!isTarget || !resolved) continue;
+        const key = `${itemKind}:${resolved.url}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const caption = typeof item.caption === "string" && item.caption.trim() ? item.caption.trim() : "";
+        const alt = typeof item.alt === "string" ? item.alt.trim() : caption;
+        const label = typeof item.label === "string" && item.label.trim() ? item.label.trim() : "";
+        items.push({
+          kind: itemKind,
+          url: resolved.url,
+          needsAuth: resolved.needsAuth,
+          poster_url: typeof item.poster_url === "string" ? item.poster_url : null,
+          caption,
+          alt,
+          label,
+          aspect_ratio: typeof item.aspect_ratio === "string" ? item.aspect_ratio : null,
+          duration_seconds: item.duration_seconds,
+          raw: item,
+        });
+      }
+    }
+  }
+
+  // Question-level media[] then image attachments[] (when promptIndex is null or 0).
+  if (promptIndex === null || promptIndex === 0) {
+    const questionLevelMedia = [
+      ...(Array.isArray(question.media) ? question.media : []),
+      ...(Array.isArray(question.attachments) ? question.attachments : []),
+    ];
+    for (const item of questionLevelMedia) {
+      if (promptMediaCount >= MAX_QUESTION_MEDIA_ITEMS) break;
+      if (!item || typeof item !== "object") continue;
+      let itemKind = typeof item.kind === "string" ? item.kind.trim().toLowerCase() : "";
+      if (itemKind !== "image" && itemKind !== "video" && itemKind !== "audio") {
+        if (typeof item.content_type === "string" && item.url) {
+          const mime = item.content_type.trim().toLowerCase();
+          if (mime.startsWith("image/")) itemKind = "image";
+        }
+      }
+      if (itemKind !== "image" && itemKind !== "video" && itemKind !== "audio") continue;
+      const resolved = resolveItemUrl(item.url, itemKind);
+      promptMediaCount += 1;
+      if (!resolved) continue;
+      const key = `${itemKind}:${resolved.url}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const caption = typeof item.caption === "string" && item.caption.trim() ? item.caption.trim() : "";
+      const alt = typeof item.alt === "string" ? item.alt.trim() : caption;
+      const label = typeof item.label === "string" && item.label.trim() ? item.label.trim() : "";
+      items.push({
+        kind: itemKind,
+        url: resolved.url,
+        needsAuth: resolved.needsAuth,
+        poster_url: typeof item.poster_url === "string" ? item.poster_url : null,
+        caption,
+        alt,
+        label,
+        aspect_ratio: typeof item.aspect_ratio === "string" ? item.aspect_ratio : null,
+        duration_seconds: item.duration_seconds,
+        raw: item,
+      });
+    }
+  }
+
+  return items;
+}
+
+/**
  * Collect unique authenticated Momento attachment URLs with expected media kind
  * (`"image"` | `"video"` | `"audio"`) referenced by a question's prompt-level `media` arrays
- * (max 8/prompt, 16/question) and option `preview` objects.
+ * (max 8/prompt, 16/question), question-level `media`/`attachments`, and option `preview` objects.
+ *
+ * Prioritises active prompt `media[]` first, then question-level `media[]`, then question-level
+ * image `attachments[]`, matching `collectOrderedPromptMediaItems`.
  *
  * When `promptIndex` is provided, only entries belonging to that prompt are returned
  * (while still honoring the question-wide `MAX_QUESTION_MEDIA_ITEMS` budget consumed
@@ -2039,35 +2161,6 @@ export function collectAuthorizedMediaEntries(question, allowedOrigin = null, { 
   };
 
   let promptMediaCount = 0;
-  // Question-level media/attachments arrays (when promptIndex is null or 0).
-  const questionLevelMedia = [
-    ...(Array.isArray(question.media) ? question.media : []),
-    ...(Array.isArray(question.attachments) ? question.attachments : []),
-  ];
-  if (questionLevelMedia.length > 0 && (promptIndex === null || promptIndex === 0)) {
-    for (const item of questionLevelMedia) {
-      if (promptMediaCount >= MAX_QUESTION_MEDIA_ITEMS) break;
-      if (!item || typeof item !== "object") continue;
-      const itemKind = typeof item.kind === "string" ? item.kind.trim().toLowerCase() : "";
-      if (itemKind === "image") {
-        pushIfAuthed(item.url, "image", true, true);
-        promptMediaCount += 1;
-      } else if (itemKind === "video") {
-        pushIfAuthed(item.url, "video", false, true);
-        if (item.poster_url) pushIfAuthed(item.poster_url, "image", true, true);
-        promptMediaCount += 1;
-      } else if (itemKind === "audio") {
-        pushIfAuthed(item.url, "audio", false, true);
-        promptMediaCount += 1;
-      } else if (typeof item.content_type === "string" && item.url) {
-        const mime = item.content_type.trim().toLowerCase();
-        if (mime.startsWith("image/")) {
-          pushIfAuthed(item.url, "image", true, true);
-          promptMediaCount += 1;
-        }
-      }
-    }
-  }
   for (let pIdx = 0; pIdx < prompts.length; pIdx += 1) {
     const prompt = prompts[pIdx];
     if (!prompt || typeof prompt !== "object") continue;
@@ -2105,6 +2198,36 @@ export function collectAuthorizedMediaEntries(question, allowedOrigin = null, { 
         pushIfAuthed(preview.image_url, "image", true, emit);
       } else if (!preview.html && preview.audio_url) {
         pushIfAuthed(preview.audio_url, "audio", false, emit);
+      }
+    }
+  }
+
+  // Question-level media/attachments arrays (when promptIndex is null or 0).
+  const questionLevelMedia = [
+    ...(Array.isArray(question.media) ? question.media : []),
+    ...(Array.isArray(question.attachments) ? question.attachments : []),
+  ];
+  if (questionLevelMedia.length > 0 && (promptIndex === null || promptIndex === 0)) {
+    for (const item of questionLevelMedia) {
+      if (promptMediaCount >= MAX_QUESTION_MEDIA_ITEMS) break;
+      if (!item || typeof item !== "object") continue;
+      const itemKind = typeof item.kind === "string" ? item.kind.trim().toLowerCase() : "";
+      if (itemKind === "image") {
+        pushIfAuthed(item.url, "image", true, true);
+        promptMediaCount += 1;
+      } else if (itemKind === "video") {
+        pushIfAuthed(item.url, "video", false, true);
+        if (item.poster_url) pushIfAuthed(item.poster_url, "image", true, true);
+        promptMediaCount += 1;
+      } else if (itemKind === "audio") {
+        pushIfAuthed(item.url, "audio", false, true);
+        promptMediaCount += 1;
+      } else if (typeof item.content_type === "string" && item.url) {
+        const mime = item.content_type.trim().toLowerCase();
+        if (mime.startsWith("image/")) {
+          pushIfAuthed(item.url, "image", true, true);
+          promptMediaCount += 1;
+        }
       }
     }
   }

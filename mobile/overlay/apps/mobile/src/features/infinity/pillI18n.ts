@@ -68,6 +68,8 @@ export type PillCopy = {
   galleryLoading: string;
   galleryUnavailable: string;
   galleryRetry: string;
+  previewLoading: string;
+  previewUnavailable: string;
 };
 
 const COPY: Record<PillLocale, PillCopy> = {
@@ -140,6 +142,8 @@ const COPY: Record<PillLocale, PillCopy> = {
     galleryLoading: "Loading image…",
     galleryUnavailable: "Image unavailable",
     galleryRetry: "Retry",
+    previewLoading: "Loading preview…",
+    previewUnavailable: "Preview unavailable",
   },
   th: {
     customDurationPlaceholder: "เช่น 45m",
@@ -210,6 +214,8 @@ const COPY: Record<PillLocale, PillCopy> = {
     galleryLoading: "กำลังโหลดภาพ…",
     galleryUnavailable: "ไม่สามารถโหลดภาพได้",
     galleryRetry: "ลองอีกครั้ง",
+    previewLoading: "กำลังโหลดตัวอย่าง…",
+    previewUnavailable: "ไม่สามารถโหลดตัวอย่างได้",
   },
 };
 

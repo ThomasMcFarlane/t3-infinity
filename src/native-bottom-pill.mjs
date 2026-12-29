@@ -34,6 +34,7 @@ import {
   buildPromptDraftPayload,
   buildStructuredAnswers,
   collectAuthorizedMediaEntries,
+  collectOrderedPromptMediaItems,
   collectParsedThreadRefs,
   collectThreadIdentifiers,
   computeTaskDurationMs,
@@ -3419,6 +3420,7 @@ const PILL_COPY_BY_LOCALE = {
     galleryLoading: "Loading image…",
     galleryUnavailable: "Image unavailable",
     galleryRetry: "Retry",
+    galleryImagePreview: "Image preview",
   },
   th: {
     customDurationPlaceholder: "เช่น 45m",
@@ -3511,6 +3513,7 @@ const PILL_COPY_BY_LOCALE = {
     galleryLoading: "กำลังโหลดภาพ…",
     galleryUnavailable: "ไม่สามารถโหลดภาพได้",
     galleryRetry: "ลองอีกครั้ง",
+    galleryImagePreview: "ตัวอย่างภาพ",
   },
 };
 
@@ -9273,8 +9276,12 @@ export function NativeBottomPill({
       if (key === "Tab") {
         event?.preventDefault?.();
         event?.stopPropagation?.();
+        const dotEls = lightboxDialogRef.current?.querySelectorAll
+          ? [...lightboxDialogRef.current.querySelectorAll(".mo-preview-lightbox-dot")]
+          : [];
         const focusables = [
           lightboxPrevBtnRef.current,
+          ...dotEls,
           lightboxNextBtnRef.current,
           lightboxCloseBtnRef.current,
         ].filter((el) => el && typeof el.focus === "function" && !el.disabled);
@@ -9293,9 +9300,12 @@ export function NativeBottomPill({
       }
       if (key === " " || key === "Spacebar" || key === "Enter") {
         const activeBtn = event?.target;
+        const isDot = activeBtn?.classList?.contains?.("mo-preview-lightbox-dot")
+          || activeBtn?.getAttribute?.("role") === "tab";
         const isAllowed = activeBtn === lightboxCloseBtnRef.current
           || activeBtn === lightboxPrevBtnRef.current
-          || activeBtn === lightboxNextBtnRef.current;
+          || activeBtn === lightboxNextBtnRef.current
+          || isDot;
         if (!isAllowed) {
           event?.preventDefault?.();
           event?.stopPropagation?.();
@@ -12327,17 +12337,14 @@ export function NativeBottomPill({
       }
     }
     const promptMediaImageUrls = new Set();
-    const promptMedia = Array.isArray(activePrompt?.media) ? activePrompt.media : EMPTY_LIST;
-    for (const m of promptMedia) {
-      if (m && typeof m === "object") {
-        if (m.kind === "image" && m.url) {
-          const safeUrl = sanitizeMediaUrl(m.url, { allowedOrigin: momentoOrigin, allowDataImage: false });
-          if (safeUrl) promptMediaImageUrls.add(safeUrl);
-        }
-        if (m.poster_url) {
-          const safePoster = sanitizeMediaUrl(m.poster_url, { allowedOrigin: momentoOrigin, allowDataImage: false });
-          if (safePoster) promptMediaImageUrls.add(safePoster);
-        }
+    const orderedMedia = collectOrderedPromptMediaItems(activeMediaQuestion, momentoOrigin, { promptIndex: stepIndex });
+    for (const m of orderedMedia) {
+      if (m.kind === "image" && m.url && !m.url.toLowerCase().startsWith("data:")) {
+        promptMediaImageUrls.add(m.url);
+      }
+      if (m.poster_url) {
+        const safePoster = sanitizeMediaUrl(m.poster_url, { allowedOrigin: momentoOrigin, allowDataImage: false });
+        if (safePoster) promptMediaImageUrls.add(safePoster);
       }
     }
     return entries
@@ -14107,8 +14114,12 @@ export function NativeBottomPill({
       }
       if (key === "Tab") {
         event?.preventDefault?.();
+        const dotEls = lightboxDialogRef.current?.querySelectorAll
+          ? [...lightboxDialogRef.current.querySelectorAll(".mo-preview-lightbox-dot")]
+          : [];
         const focusables = [
           lightboxPrevBtnRef.current,
+          ...dotEls,
           lightboxNextBtnRef.current,
           lightboxCloseBtnRef.current,
         ].filter((el) => el && typeof el.focus === "function" && !el.disabled);
@@ -14127,9 +14138,12 @@ export function NativeBottomPill({
       }
       if (key === " " || key === "Spacebar" || key === "Enter") {
         const activeBtn = event?.target;
+        const isDot = activeBtn?.classList?.contains?.("mo-preview-lightbox-dot")
+          || activeBtn?.getAttribute?.("role") === "tab";
         const isAllowed = activeBtn === lightboxCloseBtnRef.current
           || activeBtn === lightboxPrevBtnRef.current
-          || activeBtn === lightboxNextBtnRef.current;
+          || activeBtn === lightboxNextBtnRef.current
+          || isDot;
         if (!isAllowed) {
           event?.preventDefault?.();
         }
@@ -14917,247 +14931,230 @@ export function NativeBottomPill({
                             onOpenThread: handleOpenThread,
                           }, "pt-md"),
                         }, "pt"),
-                        ...(Array.isArray(activePrompt.media) && activePrompt.media.length > 0
-                          ? (() => {
-                            const imageGalleryItems = [];
-                            const otherMediaNodes = [];
-                            let priorPromptMediaCount = 0;
-                            for (let pIdx = 0; pIdx < stepIndex; pIdx += 1) {
-                              const prevPrompt = qPrompts[pIdx];
-                              if (!Array.isArray(prevPrompt?.media)) continue;
-                              const prevValidCount = prevPrompt.media.filter(
-                                (it) => it && typeof it === "object" && (it.kind === "image" || it.kind === "video" || it.kind === "audio"),
-                              ).length;
-                              priorPromptMediaCount += Math.min(prevValidCount, MAX_PROMPT_MEDIA_ITEMS);
-                            }
-                            const remainingQuestionMedia = Math.max(0, MAX_QUESTION_MEDIA_ITEMS - priorPromptMediaCount);
-                            const perPromptLimit = Math.min(MAX_PROMPT_MEDIA_ITEMS, remainingQuestionMedia);
-                            let renderedCount = 0;
-                            for (let mediaIdx = 0; mediaIdx < activePrompt.media.length; mediaIdx += 1) {
-                              if (renderedCount >= perPromptLimit) break;
-                              const item = activePrompt.media[mediaIdx];
-                              if (!item || typeof item !== "object") continue;
-                              const ratio = sanitizeAspectRatio(item.aspect_ratio);
-                              const caption = typeof item.caption === "string" && item.caption.trim()
-                                ? item.caption.trim()
-                                : null;
-                              const alt = typeof item.alt === "string" ? item.alt : (caption ?? "");
-                              const shortLabel = typeof item.label === "string" && item.label.trim()
-                                ? item.label.trim()
-                                : null;
-                              if (item.kind === "image") {
-                                renderedCount += 1;
-                                const safeRaw = sanitizeMediaUrl(item.url, { allowedOrigin: momentoOrigin, allowDataImage: true });
-                                const fallbackImgInfo = safeRaw ? null : safeQuestionImageUrl(item.url, momentoOrigin);
-                                if (!safeRaw && !fallbackImgInfo) continue;
-                                const src = safeRaw
-                                  ? resolveRenderableMediaSrc(item.url, { kind: "image", allowDataImage: true })
-                                  : resolveQuestionImageSrc(item.url);
-                                const state = !src
-                                  ? (safeRaw && mediaLoadState[`image:${safeRaw}`] === "error" ? "error" : "loading")
-                                  : "ready";
-                                imageGalleryItems.push({
-                                  mediaIdx,
-                                  safeRaw,
-                                  src,
-                                  state,
-                                  ratio,
-                                  caption,
-                                  alt,
-                                  shortLabel,
-                                });
-                              } else if (item.kind === "video") {
-                                renderedCount += 1;
-                                const safeRaw = sanitizeMediaUrl(item.url, { allowedOrigin: momentoOrigin, allowDataImage: false });
-                                if (!safeRaw) continue;
-                                const src = resolveRenderableMediaSrc(item.url, { kind: "video", allowDataImage: false });
-                                if (!src) {
-                                  const state = mediaLoadState[`video:${safeRaw}`] === "error" ? "error" : "loading";
-                                  const label = state === "error" ? "Video unavailable" : "Loading video…";
-                                  otherMediaNodes.push(jsx("figure", {
-                                    className: "ast-qmedia-item",
-                                    "data-t3-pill-media-kind": "video",
-                                    "data-t3-pill-media-state": state,
-                                    children: [
-                                      jsx("div", {
-                                        className: "ast-qmedia-placeholder",
-                                        style: ratio ? { aspectRatio: ratio } : undefined,
-                                        children: alt && alt !== caption ? `${label} — ${alt}` : label,
-                                      }, "ph"),
-                                      ...(caption
-                                        ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
-                                        : []),
-                                    ],
-                                  }, `media-vid-${mediaIdx}`));
-                                  continue;
-                                }
-                                const poster = item.poster_url
-                                  ? resolveRenderableMediaSrc(item.poster_url, { kind: "image", allowDataImage: true })
-                                  : null;
+                        ...(() => {
+                          const orderedMediaItems = collectOrderedPromptMediaItems(question, momentoOrigin, {
+                            promptIndex: stepIndex,
+                            allowExternalImages: true,
+                          });
+                          if (orderedMediaItems.length === 0) return [];
+                          const imageGalleryItems = [];
+                          const otherMediaNodes = [];
+                          for (let mediaIdx = 0; mediaIdx < orderedMediaItems.length; mediaIdx += 1) {
+                            const entry = orderedMediaItems[mediaIdx];
+                            const item = entry.raw;
+                            const ratio = sanitizeAspectRatio(entry.aspect_ratio);
+                            const caption = entry.caption || null;
+                            const alt = entry.alt || (caption ?? "");
+                            const shortLabel = entry.label || null;
+                            if (entry.kind === "image") {
+                              const safeRaw = sanitizeMediaUrl(entry.url, { allowedOrigin: momentoOrigin, allowDataImage: true });
+                              const fallbackImgInfo = safeRaw ? null : safeQuestionImageUrl(entry.url, momentoOrigin);
+                              if (!safeRaw && !fallbackImgInfo) continue;
+                              const src = safeRaw
+                                ? resolveRenderableMediaSrc(entry.url, { kind: "image", allowDataImage: true })
+                                : resolveQuestionImageSrc(entry.url);
+                              const state = !src
+                                ? (safeRaw && mediaLoadState[`image:${safeRaw}`] === "error" ? "error" : "loading")
+                                : "ready";
+                              imageGalleryItems.push({
+                                mediaIdx,
+                                safeRaw,
+                                src,
+                                state,
+                                ratio,
+                                caption,
+                                alt,
+                                shortLabel,
+                              });
+                            } else if (entry.kind === "video") {
+                              const safeRaw = sanitizeMediaUrl(entry.url, { allowedOrigin: momentoOrigin, allowDataImage: false });
+                              if (!safeRaw) continue;
+                              const src = resolveRenderableMediaSrc(entry.url, { kind: "video", allowDataImage: false });
+                              if (!src) {
+                                const state = mediaLoadState[`video:${safeRaw}`] === "error" ? "error" : "loading";
+                                const label = state === "error" ? "Video unavailable" : "Loading video…";
                                 otherMediaNodes.push(jsx("figure", {
                                   className: "ast-qmedia-item",
                                   "data-t3-pill-media-kind": "video",
+                                  "data-t3-pill-media-state": state,
                                   children: [
-                                    jsx("video", {
-                                      className: "ast-qmedia-video",
-                                      src,
-                                      poster: poster || undefined,
-                                      controls: true,
-                                      playsInline: true,
-                                      preload: "metadata",
-                                      "aria-label": alt || undefined,
+                                    jsx("div", {
+                                      className: "ast-qmedia-placeholder",
                                       style: ratio ? { aspectRatio: ratio } : undefined,
-                                      onClick: (ev) => ev?.stopPropagation?.(),
-                                    }, "vid"),
+                                      children: alt && alt !== caption ? `${label} — ${alt}` : label,
+                                    }, "ph"),
                                     ...(caption
                                       ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
                                       : []),
                                   ],
                                 }, `media-vid-${mediaIdx}`));
-                              } else if (item.kind === "audio") {
-                                renderedCount += 1;
-                                const audioMeta = extractPromptAudioMedia(item, momentoOrigin);
-                                if (!audioMeta) continue;
-                                const audioSrc = audioMeta.needsAuth
-                                  ? resolveRenderableMediaSrc(audioMeta.url, { kind: "audio", allowDataImage: false })
-                                  : audioMeta.url;
-                                const audioState = audioMeta.needsAuth
-                                  ? (mediaLoadState[`audio:${audioMeta.url}`] ?? "loading")
-                                  : "ready";
-                                otherMediaNodes.push(jsx("figure", {
-                                  className: "ast-qmedia-item ast-qmedia-audio-item",
-                                  "data-t3-pill-media-kind": "audio",
-                                  children: jsx(InlineAudioPlayer, {
-                                    id: `${question.id}:${activePrompt.id}:media:${mediaIdx}`,
-                                    audio: audioMeta,
-                                    src: audioSrc,
-                                    mediaState: audioState,
-                                    onRetry: audioMeta.needsAuth ? () => retryAudioMedia(audioMeta.url) : undefined,
-                                    copy: pillCopy,
-                                  }, `aud-cmp-${mediaIdx}`),
-                                }, `media-aud-${mediaIdx}`));
+                                continue;
                               }
-                            }
-                            const readyGalleryItems = imageGalleryItems
-                              .filter((it) => Boolean(it.src))
-                              .map((it) => ({
-                                kind: "image",
-                                src: it.src,
-                                alt: it.alt || it.caption || it.shortLabel || "Image preview",
-                                caption: it.caption || "",
-                                label: it.shortLabel || it.alt || it.caption || "",
-                              }));
-                            const mediaNodes = [];
-                            if (imageGalleryItems.length > 0) {
-                              const totalImgs = imageGalleryItems.length;
-                              const isStrip = totalImgs > 1;
-                              mediaNodes.push(jsx("div", {
-                                className: isStrip ? "ast-qmedia-gallery" : "ast-qmedia-gallery is-single",
-                                "data-t3-pill-gallery": "true",
-                                "data-t3-pill-gallery-count": String(totalImgs),
-                                role: "region",
-                                "aria-label": `${pillCopy.galleryLabel}: ${pillCopy.galleryCount(totalImgs)}`,
+                              const poster = entry.poster_url
+                                ? resolveRenderableMediaSrc(entry.poster_url, { kind: "image", allowDataImage: true })
+                                : null;
+                              otherMediaNodes.push(jsx("figure", {
+                                className: "ast-qmedia-item",
+                                "data-t3-pill-media-kind": "video",
                                 children: [
-                                  ...(isStrip
-                                    ? [jsx("div", {
-                                      className: "ast-qmedia-gallery-head",
-                                      children: jsx("span", {
-                                        className: "ast-qmedia-gallery-badge",
-                                        "data-t3-pill-gallery-badge": "true",
-                                        children: pillCopy.galleryCount(totalImgs),
-                                      }, "badge"),
-                                    }, "ghead")]
+                                  jsx("video", {
+                                    className: "ast-qmedia-video",
+                                    src,
+                                    poster: poster || undefined,
+                                    controls: true,
+                                    playsInline: true,
+                                    preload: "metadata",
+                                    "aria-label": alt || undefined,
+                                    style: ratio ? { aspectRatio: ratio } : undefined,
+                                    onClick: (ev) => ev?.stopPropagation?.(),
+                                  }, "vid"),
+                                  ...(caption
+                                    ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
                                     : []),
-                                  jsx("div", {
-                                    className: isStrip ? "ast-qmedia-strip" : "ast-qmedia-strip is-single",
-                                    children: imageGalleryItems.map((imgItem, gIdx) => {
-                                      const { mediaIdx, safeRaw, src, state, ratio, caption, alt, shortLabel } = imgItem;
-                                      const displayCaption = caption || shortLabel;
-                                      if (!src) {
-                                        const phLabel = state === "error" ? pillCopy.galleryUnavailable : pillCopy.galleryLoading;
-                                        const phText = alt && alt !== caption ? `${phLabel} — ${alt}` : phLabel;
-                                        const showRetry = state === "error" && Boolean(safeRaw);
-                                        return jsx("figure", {
-                                          className: isStrip ? "ast-qmedia-item ast-qmedia-thumb-card" : "ast-qmedia-item",
-                                          "data-t3-pill-media-kind": "image",
-                                          "data-t3-pill-media-state": state,
-                                          children: [
-                                            jsx("div", {
-                                              className: "ast-qmedia-placeholder",
-                                              style: ratio ? { aspectRatio: ratio } : undefined,
-                                              children: phText,
-                                            }, "ph"),
-                                            ...(showRetry
-                                              ? [jsx("button", {
-                                                type: "button",
-                                                className: "ast-qmedia-retry-btn",
-                                                onClick: (ev) => {
-                                                  ev?.stopPropagation?.();
-                                                  ev?.preventDefault?.();
-                                                  retryImageMedia(safeRaw);
-                                                },
-                                                children: pillCopy.galleryRetry,
-                                              }, "rbtn")]
-                                              : []),
-                                            ...(displayCaption
-                                              ? [jsx("figcaption", { className: "ast-qmedia-caption", children: displayCaption }, "cap")]
-                                              : []),
-                                          ],
-                                        }, `media-img-${mediaIdx}`);
-                                      }
-                                      const readyIndex = readyGalleryItems.findIndex((ri) => ri.src === src && ri.caption === (caption || ""));
-                                      const openAtIndex = readyIndex >= 0 ? readyIndex : 0;
+                                ],
+                              }, `media-vid-${mediaIdx}`));
+                            } else if (entry.kind === "audio") {
+                              const audioMeta = extractPromptAudioMedia(item, momentoOrigin);
+                              if (!audioMeta) continue;
+                              const audioSrc = audioMeta.needsAuth
+                                ? resolveRenderableMediaSrc(audioMeta.url, { kind: "audio", allowDataImage: false })
+                                : audioMeta.url;
+                              const audioState = audioMeta.needsAuth
+                                ? (mediaLoadState[`audio:${audioMeta.url}`] ?? "loading")
+                                : "ready";
+                              otherMediaNodes.push(jsx("figure", {
+                                className: "ast-qmedia-item ast-qmedia-audio-item",
+                                "data-t3-pill-media-kind": "audio",
+                                children: jsx(InlineAudioPlayer, {
+                                  id: `${question.id}:${activePrompt.id}:media:${mediaIdx}`,
+                                  audio: audioMeta,
+                                  src: audioSrc,
+                                  mediaState: audioState,
+                                  onRetry: audioMeta.needsAuth ? () => retryAudioMedia(audioMeta.url) : undefined,
+                                  copy: pillCopy,
+                                }, `aud-cmp-${mediaIdx}`),
+                              }, `media-aud-${mediaIdx}`));
+                            }
+                          }
+                          const readyGalleryItems = imageGalleryItems
+                            .filter((it) => Boolean(it.src))
+                            .map((it) => ({
+                              kind: "image",
+                              src: it.src,
+                              alt: it.alt || it.caption || it.shortLabel || pillCopy.galleryImagePreview,
+                              caption: it.caption || "",
+                              label: it.shortLabel || it.alt || it.caption || "",
+                            }));
+                          const mediaNodes = [];
+                          if (imageGalleryItems.length > 0) {
+                            const totalImgs = imageGalleryItems.length;
+                            const isStrip = totalImgs > 1;
+                            mediaNodes.push(jsx("div", {
+                              className: isStrip ? "ast-qmedia-gallery" : "ast-qmedia-gallery is-single",
+                              "data-t3-pill-gallery": "true",
+                              "data-t3-pill-gallery-count": String(totalImgs),
+                              role: "region",
+                              "aria-label": `${pillCopy.galleryLabel}: ${pillCopy.galleryCount(totalImgs)}`,
+                              children: [
+                                ...(isStrip
+                                  ? [jsx("div", {
+                                    className: "ast-qmedia-gallery-head",
+                                    children: jsx("span", {
+                                      className: "ast-qmedia-gallery-badge",
+                                      "data-t3-pill-gallery-badge": "true",
+                                      children: pillCopy.galleryCount(totalImgs),
+                                    }, "badge"),
+                                  }, "ghead")]
+                                  : []),
+                                jsx("div", {
+                                  className: isStrip ? "ast-qmedia-strip" : "ast-qmedia-strip is-single",
+                                  children: imageGalleryItems.map((imgItem, gIdx) => {
+                                    const { mediaIdx, safeRaw, src, state, ratio, caption, alt, shortLabel } = imgItem;
+                                    const displayCaption = caption || shortLabel;
+                                    if (!src) {
+                                      const phLabel = state === "error" ? pillCopy.galleryUnavailable : pillCopy.galleryLoading;
+                                      const phText = alt && alt !== caption ? `${phLabel} — ${alt}` : phLabel;
+                                      const showRetry = state === "error" && Boolean(safeRaw);
                                       return jsx("figure", {
                                         className: isStrip ? "ast-qmedia-item ast-qmedia-thumb-card" : "ast-qmedia-item",
                                         "data-t3-pill-media-kind": "image",
+                                        "data-t3-pill-media-state": state,
                                         children: [
-                                          jsx("a", {
-                                            className: isStrip ? "ast-qmedia-img-link ast-qmedia-thumb-btn" : "ast-qmedia-img-link",
-                                            href: src,
-                                            target: "_blank",
-                                            rel: "noopener noreferrer",
-                                            "aria-label": pillCopy.galleryOpenAria(gIdx + 1, totalImgs, displayCaption || alt),
-                                            onClick: (ev) => {
-                                              ev?.stopPropagation?.();
-                                              ev?.preventDefault?.();
-                                              setLightbox({
-                                                kind: "image",
-                                                src,
-                                                alt: alt || caption || "Image preview",
-                                                caption: caption || "",
-                                                label: shortLabel || alt || caption || "",
-                                                items: readyGalleryItems.length > 1 ? readyGalleryItems : undefined,
-                                                index: readyGalleryItems.length > 1 ? openAtIndex : undefined,
-                                              });
-                                            },
-                                            children: jsx("img", {
-                                              className: "ast-qmedia-img",
-                                              src,
-                                              alt,
-                                              loading: "lazy",
-                                              style: !isStrip && ratio ? { aspectRatio: ratio } : undefined,
-                                            }, "img"),
-                                          }, "link"),
+                                          jsx("div", {
+                                            className: "ast-qmedia-placeholder",
+                                            style: ratio ? { aspectRatio: ratio } : undefined,
+                                            children: phText,
+                                          }, "ph"),
+                                          ...(showRetry
+                                            ? [jsx("button", {
+                                              type: "button",
+                                              className: "ast-qmedia-retry-btn",
+                                              onClick: (ev) => {
+                                                ev?.stopPropagation?.();
+                                                ev?.preventDefault?.();
+                                                retryImageMedia(safeRaw);
+                                              },
+                                              children: pillCopy.galleryRetry,
+                                            }, "rbtn")]
+                                            : []),
                                           ...(displayCaption
-                                            ? [jsx("figcaption", { className: "ast-qmedia-caption", title: displayCaption, children: displayCaption }, "cap")]
+                                            ? [jsx("figcaption", { className: "ast-qmedia-caption", children: displayCaption }, "cap")]
                                             : []),
                                         ],
                                       }, `media-img-${mediaIdx}`);
-                                    }),
-                                  }, "strip"),
-                                ],
-                              }, "gallery"));
-                            }
-                            for (const node of otherMediaNodes) mediaNodes.push(node);
-                            return mediaNodes.length > 0
-                              ? [jsx("div", {
-                                className: "ast-qmedia-grid",
-                                "data-t3-pill-prompt-media": "true",
-                                children: mediaNodes,
-                              }, "pmedia")]
-                              : [];
-                          })()
-                          : []),
+                                    }
+                                    const readyIndex = readyGalleryItems.findIndex((ri) => ri.src === src && ri.caption === (caption || ""));
+                                    const openAtIndex = readyIndex >= 0 ? readyIndex : 0;
+                                    return jsx("figure", {
+                                      className: isStrip ? "ast-qmedia-item ast-qmedia-thumb-card" : "ast-qmedia-item",
+                                      "data-t3-pill-media-kind": "image",
+                                      children: [
+                                        jsx("a", {
+                                          className: isStrip ? "ast-qmedia-img-link ast-qmedia-thumb-btn" : "ast-qmedia-img-link",
+                                          href: src,
+                                          target: "_blank",
+                                          rel: "noopener noreferrer",
+                                          "aria-label": pillCopy.galleryOpenAria(gIdx + 1, totalImgs, displayCaption || alt),
+                                          onClick: (ev) => {
+                                            ev?.stopPropagation?.();
+                                            ev?.preventDefault?.();
+                                            setLightbox({
+                                              kind: "image",
+                                              src,
+                                              alt: alt || caption || pillCopy.galleryImagePreview,
+                                              caption: caption || "",
+                                              label: shortLabel || alt || caption || "",
+                                              items: readyGalleryItems.length > 1 ? readyGalleryItems : undefined,
+                                              index: readyGalleryItems.length > 1 ? openAtIndex : undefined,
+                                            });
+                                          },
+                                          children: jsx("img", {
+                                            className: "ast-qmedia-img",
+                                            src,
+                                            alt,
+                                            loading: "lazy",
+                                            style: !isStrip && ratio ? { aspectRatio: ratio } : undefined,
+                                          }, "img"),
+                                        }, "link"),
+                                        ...(displayCaption
+                                          ? [jsx("figcaption", { className: "ast-qmedia-caption", title: displayCaption, children: displayCaption }, "cap")]
+                                          : []),
+                                      ],
+                                    }, `media-img-${mediaIdx}`);
+                                  }),
+                                }, "strip"),
+                              ],
+                            }, "gallery"));
+                          }
+                          for (const node of otherMediaNodes) mediaNodes.push(node);
+                          return mediaNodes.length > 0
+                            ? [jsx("div", {
+                              className: "ast-qmedia-grid",
+                              "data-t3-pill-prompt-media": "true",
+                              children: mediaNodes,
+                            }, "pmedia")]
+                            : [];
+                        })(),
                         ...(promptHasMarkdownReview(activePrompt)
                           ? (() => {
                             const mdrKey = `${question.id}:${activePrompt.id}`;
@@ -17747,7 +17744,7 @@ export function NativeBottomPill({
       className: "mo-preview-lightbox",
       role: "dialog",
       "aria-modal": "true",
-      "aria-label": safeLightbox.alt || safeLightbox.label || "Image preview",
+      "aria-label": safeLightbox.alt || safeLightbox.label || pillCopy.galleryImagePreview,
       "data-t3-pill-lightbox": "true",
       "data-t3-pill-lightbox-count": lightboxHasGallery ? String(safeLightbox.items.length) : "1",
       "data-t3-pill-lightbox-index": lightboxHasGallery ? String(safeLightbox.index) : "0",
