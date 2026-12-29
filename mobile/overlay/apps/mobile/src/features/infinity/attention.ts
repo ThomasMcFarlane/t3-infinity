@@ -96,6 +96,24 @@ export function latchWorkingIdentity(
   return { key: next.key, provider, startedAt };
 }
 
+export type PillChoreographyStage = "closed" | "opening-x" | "opening-y" | "open" | "closing-y" | "closing-x";
+export const PILL_STAGE_DURATION_MS = 120;
+
+export function nextPillChoreographyStage(
+  stage: PillChoreographyStage,
+  direction: "open" | "close",
+): PillChoreographyStage {
+  if (direction === "open") {
+    if (stage === "opening-x") return "opening-y";
+    if (stage === "opening-y") return "open";
+    return "opening-x";
+  }
+  if (stage === "opening-x") return "closing-x";
+  if (stage === "closing-y") return "closing-x";
+  if (stage === "closing-x") return "closed";
+  return "closing-y";
+}
+
 export function countActiveFilters(filters: Filters): number {
   let count = 0;
   if (filters.severity) count++;
