@@ -124,8 +124,8 @@ export function InfinityPill(props: Props) {
   const threadKey = props.threadId ? `${props.environmentId ?? ""}:${props.threadId}` : null;
   useEffect(() => {
     setDrawer(null);
-    setFilters({});
-    setShowFilters(false);
+    setClosingDrawer(null);
+    setClosingStage(null);
     setShowReason(false);
   }, [threadKey]);
   useEffect(() => {
