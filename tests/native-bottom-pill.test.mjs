@@ -87,6 +87,9 @@ import {
   safeQuestionImageUrl,
   sanitizeApprovalLinkUrl,
   scanHiddenChars,
+  STORAGE_KEY_UI_LOCALE,
+  UI_LOCALE_CHANGE_EVENT,
+  readPersistedUiLocale,
   selectDefaultPillTab,
   validateDurationValue,
   collectHostWork,
@@ -2722,6 +2725,231 @@ test("mo-f3t2jh: interactive memory_slider and cpu_slider controls render, stop 
   assert.equal(submitted[0].body.approval_decision.granted.cpu_millis, 4000);
 
   host.cleanup();
+});
+
+test("mo-tp7pn0, mo-2hpb78: interactive grant_scope_select segmented bar renders, switches scope, uses persisted locale, handles roving keys, avoids stale badge, validates stale choice, and clears on submit", async () => {
+  const host = makeStatefulReact();
+  const submitted = [];
+  let triggerRefresh = null;
+  let currentQuestions = [];
+  const fakeClient = {
+    async listQuestions() { return currentQuestions; },
+    async answerQuestion(id, body) {
+      submitted.push({ id, body });
+      return { ok: true };
+    },
+    startLiveUpdates({ onRefresh }) {
+      triggerRefresh = onRefresh;
+      return () => {};
+    },
+    async dismissQuestion() { return { ok: true }; },
+    async saveQuestionDraft() { return { ok: true }; },
+  };
+
+  const listeners = new Map();
+  const storageMap = new Map();
+  const fakeStorage = {
+    getItem(k) { return storageMap.has(k) ? storageMap.get(k) : null; },
+    setItem(k, v) { storageMap.set(k, String(v)); },
+    removeItem(k) { storageMap.delete(k); },
+  };
+  const fakeWindow = {
+    localStorage: fakeStorage,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of listeners.get(event.type) ?? []) fn(event);
+    },
+  };
+
+  const renderWith = (questions) => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      hostApprovalsStore: null,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: false,
+      initialQuestions: questions,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const baseQ = {
+    id: "q-gws-ui-1",
+    status: "open",
+    thread_key: "hq0:t-1",
+    title: "Allow Google Workspace Gmail read access?",
+    approval: {
+      action: "gws_token",
+      grant_scope: "one_shot",
+      title: "Allow Google Workspace Gmail read access?",
+      summary: "Agent pod requested read-only Gmail access.",
+      controls: [
+        {
+          type: "grant_scope_select",
+          id: "grant_scope",
+          label: "Grant scope",
+          options: ["one_shot", "same_thread", "thread_tree"],
+          default_scope: "same_thread",
+        },
+      ],
+    },
+  };
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  try {
+    // Keep document.documentElement.lang as upstream "en" throughout
+    globalThis.document = { documentElement: { lang: "en" } };
+    globalThis.window = fakeWindow;
+    currentQuestions = [baseQ];
+    let tree = openApprovalRow(renderWith([baseQ]), () => renderWith([baseQ]), "momento:q-gws-ui-1");
+
+    let ctrl = findOne(tree, (n) => n.props?.["data-t3-grant-scope-control"] === "q-gws-ui-1");
+    assert.ok(ctrl, "grant_scope_select control must render");
+    let oneShot = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot");
+    let sameThread = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "same_thread");
+    let threadTree = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "thread_tree");
+    assert.equal(oneShot.props["aria-checked"], "false");
+    assert.equal(oneShot.props.tabIndex, -1);
+    assert.equal(sameThread.props["aria-checked"], "true");
+    assert.equal(sameThread.props.tabIndex, 0);
+    assert.equal(threadTree.props["aria-checked"], "false");
+    assert.equal(threadTree.props.tabIndex, -1);
+    assert.equal(oneShot.props.children, "One-shot");
+    assert.equal(sameThread.props.children, "This thread");
+    assert.equal(threadTree.props.children, "Thread & children");
+
+    // Static scope badge reflects live selected scope (not stale q.approval.grant_scope)
+    let scopeBadge = findOne(tree, (n) => n.props?.["data-ap-scope"] === "1");
+    assert.equal(scopeBadge.props.children, "This thread");
+
+    let helper = findOne(tree, (n) => n.props?.["data-t3-grant-scope-helper"] != null);
+    assert.equal(helper.props["data-t3-grant-scope-helper"], "same_thread");
+
+    // Event propagation stopped on wrapper and option click
+    let stopped = 0;
+    const fakeEvent = { stopPropagation() { stopped += 1; }, preventDefault() {} };
+    ctrl.props.onClick(fakeEvent);
+    ctrl.props.onKeyDown(fakeEvent);
+    threadTree.props.onClick(fakeEvent);
+    assert.equal(stopped, 3);
+
+    tree = renderWith([baseQ]);
+    oneShot = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot");
+    sameThread = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "same_thread");
+    threadTree = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "thread_tree");
+    assert.equal(oneShot.props["aria-checked"], "false");
+    assert.equal(sameThread.props["aria-checked"], "false");
+    assert.equal(threadTree.props["aria-checked"], "true");
+    helper = findOne(tree, (n) => n.props?.["data-t3-grant-scope-helper"] != null);
+    assert.equal(helper.props["data-t3-grant-scope-helper"], "thread_tree");
+    scopeBadge = findOne(tree, (n) => n.props?.["data-ap-scope"] === "1");
+    assert.equal(scopeBadge.props.children, "Thread & children");
+
+    // ArrowRight wraps from thread_tree -> one_shot and focuses target button
+    let focusedSelector = null;
+    const fakeParent = {
+      querySelector(sel) {
+        focusedSelector = sel;
+        return { focus() {} };
+      },
+    };
+    let arrowPrevented = false;
+    threadTree.props.onKeyDown({
+      key: "ArrowRight",
+      preventDefault() { arrowPrevented = true; },
+      stopPropagation() {},
+      currentTarget: { parentElement: fakeParent },
+    });
+    assert.equal(arrowPrevented, true);
+    assert.equal(focusedSelector, '[data-t3-grant-scope-option="one_shot"]');
+    tree = renderWith([baseQ]);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot").props["aria-checked"], "true");
+
+    // ArrowLeft wraps back one_shot -> thread_tree
+    oneShot = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot");
+    oneShot.props.onKeyDown({
+      key: "ArrowLeft",
+      preventDefault() {},
+      stopPropagation() {},
+      currentTarget: { parentElement: fakeParent },
+    });
+    assert.equal(focusedSelector, '[data-t3-grant-scope-option="thread_tree"]');
+    tree = renderWith([baseQ]);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "thread_tree").props["aria-checked"], "true");
+
+    // Switch to Thai via persisted localStorage key + storage event (document.documentElement.lang stays "en")
+    assert.equal(readPersistedUiLocale({ storage: fakeStorage, windowObj: fakeWindow, documentObj: globalThis.document }), "en-GB");
+    fakeStorage.setItem(STORAGE_KEY_UI_LOCALE, "th");
+    fakeWindow.dispatchEvent({ type: "storage", key: STORAGE_KEY_UI_LOCALE });
+    tree = renderWith([baseQ]);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot").props.children, "ครั้งเดียว");
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "same_thread").props.children, "เธรดนี้");
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "thread_tree").props.children, "เธรดนี้และเธรดลูก");
+    assert.equal(findOne(tree, (n) => n.props?.["data-ap-scope"] === "1").props.children, "เธรดนี้และเธรดลูก");
+
+    // Switch back to en-GB via custom locale-change event
+    fakeStorage.setItem(STORAGE_KEY_UI_LOCALE, "en-GB");
+    fakeWindow.dispatchEvent({ type: UI_LOCALE_CHANGE_EVENT, detail: { locale: "en-GB" } });
+    tree = renderWith([baseQ]);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot").props.children, "One-shot");
+
+    // Stale stored selection: remove thread_tree from options -> falls back to default_scope ("same_thread")
+    const narrowedQ = {
+      ...baseQ,
+      approval: {
+        ...baseQ.approval,
+        controls: [
+          {
+            type: "grant_scope_select",
+            id: "grant_scope",
+            label: "Grant scope",
+            options: ["one_shot", "same_thread"],
+            default_scope: "same_thread",
+          },
+        ],
+      },
+    };
+    currentQuestions = [narrowedQ];
+    assert.equal(typeof triggerRefresh, "function", "startLiveUpdates should register onRefresh");
+    triggerRefresh();
+    await new Promise((r) => setTimeout(r, 10));
+    tree = renderWith([narrowedQ]);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "thread_tree"), null, "removed option must not render after refresh");
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "same_thread").props["aria-checked"], "true");
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-helper"] != null).props["data-t3-grant-scope-helper"], "same_thread");
+    assert.equal(findOne(tree, (n) => n.props?.["data-ap-scope"] === "1").props.children, "This thread");
+
+    // Submit Approve on narrowed question -> sends fallback "same_thread", never stale "thread_tree"
+    const approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+    await approveBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].id, "q-gws-ui-1");
+    assert.equal(submitted[0].body.approval_decision.decision, "approved");
+    assert.equal(submitted[0].body.approval_decision.granted.grant_scope, "same_thread");
+
+    // Post-submit cleanup: confirm grantScopeById[q.id] is deleted in the submit handler
+    const pillSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../src/native-bottom-pill.mjs"), "utf8");
+    const submitIdx = pillSrc.indexOf("setCpuMillisById((prev) => {");
+    const cleanupSlice = pillSrc.slice(submitIdx, submitIdx + 450);
+    assert.match(cleanupSlice, /setGrantScopeById\(\(prev\) => \{\s*if \(!\(question\.id in prev\)\) return prev;\s*const next = \{ \.\.\.prev \};\s*delete next\[question\.id\];\s*return next;\s*\}\);/);
+    host.cleanup();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
 });
 
 test("mo-2qrref R1: real Momento duration_select contract (allow_custom false/true), label, bounds, and safe integer checks", () => {

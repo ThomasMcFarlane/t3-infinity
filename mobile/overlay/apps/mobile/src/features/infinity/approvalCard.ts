@@ -381,6 +381,16 @@ function formatReadOnlyControlRow(control: unknown): ApprovalDetailRow | null {
     if (min && max) parts.push(`range ${min}-${max}`);
     return parts.length ? { label: label ?? "CPU", value: parts.join(" · ") } : null;
   }
+  if (type === "grant_scope_select") {
+    const options = Array.isArray(control.options)
+      ? control.options.map((v) => formatGrantScope(v)).filter((v): v is string => Boolean(v))
+      : [];
+    const defaultScope = formatGrantScope(control.default_scope);
+    const parts: string[] = [];
+    if (defaultScope) parts.push(`default ${defaultScope}`);
+    if (options.length > 0) parts.push(options.join(" / "));
+    return parts.length ? { label: label ?? "Grant scope", value: parts.join(" · ") } : null;
+  }
   return null;
 }
 

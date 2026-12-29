@@ -12,11 +12,15 @@ import {
   parseApprovalCard,
 } from "./approvalCard";
 import { getPromptPaginationState, stepNext, stepPrev } from "./pagination";
+import { useFormattingLocale } from "../../i18n/formattingLocale";
 import {
   DEFAULT_DRAFT_SAVE_DEBOUNCE_MS,
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
   buildStructuredAnswers,
+  getGrantScopeHeading,
+  getGrantScopeHelper,
+  getGrantScopeOptionLabel,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
   isFailedQuestionEnvelope,
@@ -25,8 +29,11 @@ import {
   resolveApprovalOptions,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveGrantScopeControlSpec,
+  resolveGrantScopeLocale,
   resolveMemoryControlSpec,
   validateQuestionDrafts,
+  type ApprovalGrantScope,
   type Draft,
   type Uploaded,
   type Drafts,
@@ -387,6 +394,8 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   }, [approval, effectiveExpiresAt]);
   const isExpired =
     expired(q, now) || Boolean(formatExpiryCountdown(effectiveExpiresAt, now)?.expired);
+  const formattingLocale = useFormattingLocale();
+  const uiLocale = resolveGrantScopeLocale(formattingLocale);
   const spec = resolveDurationControlSpec(
     controls?.find((c) => c?.type === "duration_select"),
   );
@@ -396,9 +405,28 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const cpuSpec = resolveCpuControlSpec(
     controls?.find((c) => c?.type === "cpu_slider"),
   );
+  const grantScopeSpec = resolveGrantScopeControlSpec(
+    controls?.find((c) => c?.type === "grant_scope_select"),
+  );
   const [duration, setDuration] = useState(String(spec?.requestedSecs ?? ""));
   const [memory, setMemory] = useState(String(memSpec?.requestedBytes ?? ""));
   const [cpu, setCpu] = useState(String(cpuSpec?.requestedMilli ?? ""));
+  const [grantScope, setGrantScope] = useState<ApprovalGrantScope | "">(
+    grantScopeSpec?.defaultScope ?? "",
+  );
+  const selectedGrantScope: ApprovalGrantScope | null = grantScopeSpec
+    ? (grantScope && grantScopeSpec.options.includes(grantScope)
+      ? grantScope
+      : grantScopeSpec.defaultScope)
+    : null;
+  const grantScopeLabel = grantScopeSpec
+    ? (uiLocale === "th" && grantScopeSpec.label === "Grant scope"
+      ? getGrantScopeHeading(uiLocale)
+      : grantScopeSpec.label)
+    : "";
+  const grantScopeHelper = grantScopeSpec && selectedGrantScope
+    ? getGrantScopeHelper(selectedGrantScope, uiLocale)
+    : null;
   const seconds = Number(duration);
   const memoryBytes = Number(memory);
   const cpuMillis = Number(cpu);
@@ -470,11 +498,15 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           duration_seconds?: number;
           memory_bytes?: number;
           cpu_millis?: number;
+          grant_scope?: ApprovalGrantScope;
         } = {};
         if (action === "approved") {
           if (spec) grantedOverrides.duration_seconds = seconds;
           if (memSpec) grantedOverrides.memory_bytes = memoryBytes;
           if (cpuSpec) grantedOverrides.cpu_millis = cpuMillis;
+          if (grantScopeSpec && selectedGrantScope) {
+            grantedOverrides.grant_scope = selectedGrantScope;
+          }
         }
         await client.answerQuestion(
           q.id,
@@ -507,10 +539,14 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                 {parsedApproval.actionBadge}
               </Text>
             </View>
-            {parsedApproval.scopeBadge && (
+            {(grantScopeSpec && selectedGrantScope
+              ? getGrantScopeOptionLabel(selectedGrantScope, uiLocale)
+              : parsedApproval.scopeBadge) && (
               <View className="rounded-full bg-subtle px-2 py-0.5">
                 <Text className="text-[11px] font-t3-medium text-foreground-muted">
-                  {parsedApproval.scopeBadge}
+                  {grantScopeSpec && selectedGrantScope
+                    ? getGrantScopeOptionLabel(selectedGrantScope, uiLocale)
+                    : parsedApproval.scopeBadge}
                 </Text>
               </View>
             )}
@@ -710,6 +746,59 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             value={reason}
             onChangeText={setReason}
           />
+          {grantScopeSpec && selectedGrantScope && (
+            <View className="min-w-0 gap-1.5 overflow-hidden">
+              <View className="min-w-0 flex-row flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                <Text className="shrink text-[11px] font-t3-semibold text-foreground-muted">
+                  {grantScopeLabel}
+                </Text>
+                <Text className="shrink font-mono text-[10.5px] text-foreground-muted">
+                  grant_scope_select
+                </Text>
+              </View>
+              <View
+                accessibilityRole="radiogroup"
+                accessibilityLabel={grantScopeLabel}
+                className="min-w-0 flex-row gap-1 overflow-hidden rounded-[9px] border border-input-border bg-subtle p-1"
+              >
+                {grantScopeSpec.options.map((scopeValue) => {
+                  const active = scopeValue === selectedGrantScope;
+                  return (
+                    <Pressable
+                      key={scopeValue}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: active, disabled: busy }}
+                      disabled={busy}
+                      onPress={() => setGrantScope(scopeValue)}
+                      className={`min-w-0 flex-1 shrink items-center justify-center rounded-md border px-2 py-1.5 active:opacity-80 ${
+                        active
+                          ? "border-input-border bg-surface-raised"
+                          : "border-transparent bg-transparent"
+                      }`}
+                    >
+                      <Text
+                        className={`text-center text-[11.5px] leading-4 ${
+                          active
+                            ? "font-t3-semibold text-foreground"
+                            : "font-t3-medium text-foreground-muted"
+                        }`}
+                      >
+                        {getGrantScopeOptionLabel(scopeValue, uiLocale)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {grantScopeHelper && (
+                <Text className="min-w-0 text-[11px] leading-4 text-foreground-muted">
+                  <Text className="font-t3-medium text-foreground">{grantScopeHelper.title}</Text>
+                  {" · "}
+                  <Text className="font-mono text-[10.5px] text-foreground">{selectedGrantScope}</Text>
+                  {` — ${grantScopeHelper.description}`}
+                </Text>
+              )}
+            </View>
+          )}
           <View className="flex-row gap-2">
             <View className="min-w-0 flex-1">
               <Choice

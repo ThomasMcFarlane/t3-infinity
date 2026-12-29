@@ -16,7 +16,12 @@ import {
   isQuestionDetail,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveGrantScopeControlSpec,
+  resolveGrantScopeLocale,
   resolveMemoryControlSpec,
+  getGrantScopeHeading,
+  getGrantScopeHelper,
+  getGrantScopeOptionLabel,
   normalizeMomentoQuestion,
   extractThreadIdFromLink,
   parseScopedThreadId,
@@ -1685,6 +1690,115 @@ test("mo-f3t2jh: buildApprovalAnswerBody honours validated grantedOverrides for 
     }).approval_decision.granted,
     {},
   );
+});
+
+test("mo-tp7pn0, mo-2hpb78: grant_scope_select spec parsing, defaults, overrides, and i18n", () => {
+  const control = {
+    type: "grant_scope_select",
+    id: "grant_scope",
+    label: "Grant scope",
+    options: ["one_shot", "same_thread", "thread_tree"],
+    default_scope: "same_thread",
+  };
+
+  const spec = resolveGrantScopeControlSpec(control);
+  assert.deepEqual(spec, {
+    id: "grant_scope",
+    label: "Grant scope",
+    options: ["one_shot", "same_thread", "thread_tree"],
+    defaultScope: "same_thread",
+  });
+
+  // Deduplicates repeated options and validates defaults/types
+  assert.deepEqual(
+    resolveGrantScopeControlSpec({
+      ...control,
+      options: ["one_shot", "one_shot", "thread_tree"],
+      default_scope: "thread_tree",
+    }).options,
+    ["one_shot", "thread_tree"],
+  );
+  assert.equal(resolveGrantScopeControlSpec({ ...control, options: [] }), null);
+  assert.equal(resolveGrantScopeControlSpec({ ...control, options: ["invalid"] }), null);
+  assert.equal(resolveGrantScopeControlSpec({ ...control, default_scope: "one_shot", options: ["same_thread"] }), null);
+  assert.equal(resolveGrantScopeControlSpec({ ...control, default_scope: 123 }), null);
+
+  const question = {
+    id: "q-gws-1",
+    status: "open",
+    approval: {
+      title: "Allow Google Workspace Gmail read access?",
+      controls: [control],
+    },
+  };
+  assert.equal(isQuestionDetail(question, "q-gws-1"), true);
+
+  // Default scope submitted on approve when no override is passed
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, { decision: "approved" }).approval_decision.granted,
+    { grant_scope: "same_thread" },
+  );
+
+  // Valid overrides
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, {
+      decision: "approved",
+      grantedOverrides: { grant_scope: "one_shot" },
+    }).approval_decision.granted,
+    { grant_scope: "one_shot" },
+  );
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, {
+      decision: "approved",
+      grantedOverrides: { grant_scope: "thread_tree" },
+    }).approval_decision.granted,
+    { grant_scope: "thread_tree" },
+  );
+
+  // Invalid / disallowed overrides fall back to default_scope
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, {
+      decision: "approved",
+      grantedOverrides: { grant_scope: "global" },
+    }).approval_decision.granted,
+    { grant_scope: "same_thread" },
+  );
+
+  // Declining never grants a scope
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, {
+      decision: "declined",
+      grantedOverrides: { grant_scope: "thread_tree" },
+    }).approval_decision.granted,
+    {},
+  );
+
+  // Malformed grant_scope_select rejects the question detail
+  assert.equal(
+    isQuestionDetail({
+      id: "q-gws-bad",
+      status: "open",
+      approval: {
+        controls: [{ type: "grant_scope_select", id: "grant_scope", options: ["bogus"] }],
+      },
+    }, "q-gws-bad"),
+    false,
+  );
+
+  // en-GB and th i18n labels & helpers
+  assert.equal(resolveGrantScopeLocale("en-GB"), "en-GB");
+  assert.equal(resolveGrantScopeLocale("th-TH"), "th");
+  assert.equal(resolveGrantScopeLocale("th"), "th");
+  assert.equal(getGrantScopeHeading("en-GB"), "Grant scope");
+  assert.equal(getGrantScopeHeading("th"), "ขอบเขตสิทธิ์");
+  assert.equal(getGrantScopeOptionLabel("one_shot", "en-GB"), "One-shot");
+  assert.equal(getGrantScopeOptionLabel("same_thread", "en-GB"), "This thread");
+  assert.equal(getGrantScopeOptionLabel("thread_tree", "en-GB"), "Thread & children");
+  assert.equal(getGrantScopeOptionLabel("one_shot", "th"), "ครั้งเดียว");
+  assert.equal(getGrantScopeOptionLabel("same_thread", "th"), "เธรดนี้");
+  assert.equal(getGrantScopeOptionLabel("thread_tree", "th"), "เธรดนี้และเธรดลูก");
+  assert.match(getGrantScopeHelper("same_thread", "en-GB").title, /This thread/);
+  assert.match(getGrantScopeHelper("thread_tree", "th").title, /เธรดนี้และเธรดลูก/);
 });
 
 test("mo-z8x8s9: SSH, Keywarden, pod_raise, and access_approval cards classify as approvals (never Questions)", () => {
