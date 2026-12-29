@@ -132,10 +132,13 @@ import {
   writePersistedInboxProjectFilter,
 } from "./inbox-project-filter.mjs";
 import {
+  buildAvailableHeightCssVars,
   buildPopupHeightCssVars,
   collectPopupResizeTargets,
   measureAvailablePopupPanelHeightPx,
+  measurePopupSheetChromeHeightPx,
   readPopupVisibleItemsConfig,
+  shouldUseShortPaneScroll,
   subscribePopupVisibleItemsConfig,
 } from "./popup-visible-items.mjs";
 
@@ -9941,6 +9944,7 @@ export function NativeBottomPill({
   const lastOpenPanelHeightRef = useRef(0);
   const [popupVisibleItemsConfig, setPopupVisibleItemsConfig] = useState(() => readPopupVisibleItemsConfig());
   const [availablePopupPanelHeightPx, setAvailablePopupPanelHeightPx] = useState(null);
+  const [popupSheetChromeHeightPx, setPopupSheetChromeHeightPx] = useState(0);
   const isPopupListViewRef = useRef(false);
 
   useEffect(() => {
@@ -14653,40 +14657,49 @@ export function NativeBottomPill({
     event?.stopPropagation?.();
   }, []);
 
-  const isPopupListViewForHook = Boolean(
+  const isPopupSheetViewForHook = Boolean(
     isVisible
     && effectiveExpanded
     && (
-      ((effectiveTab === "input" || effectiveTab === "ready_for_test") && !expandedInputId)
-      || (effectiveTab === "approval" && !expandedApprovalKey)
+      effectiveTab === "input"
+      || effectiveTab === "ready_for_test"
+      || effectiveTab === "approval"
     ),
   );
   useLayoutEffectHook(() => {
-    if (!isPopupListViewForHook) return undefined;
-    const updateAvailableHeight = () => {
-      if (!isPopupListViewRef.current) return;
-      const shellEl = shellRef.current;
-      const barEl = shellEl?.querySelector?.(".ast-tabs-wrap") ?? null;
-      const measured = measureAvailablePopupPanelHeightPx({ shellEl, barEl });
-      setAvailablePopupPanelHeightPx((prev) => (prev === measured ? prev : measured));
-    };
-    updateAvailableHeight();
-    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-      window.addEventListener("resize", updateAvailableHeight);
-    }
+    if (!isPopupSheetViewForHook) return undefined;
     let resizeObserver = null;
-    if (typeof ResizeObserver === "function") {
-      resizeObserver = new ResizeObserver(updateAvailableHeight);
-      const shellEl = shellRef.current;
-      const barEl = shellEl?.querySelector?.(".ast-tabs-wrap") ?? null;
+    const observedTargets = new Set();
+    const syncResizeTargets = (shellEl, barEl) => {
+      if (!resizeObserver) return;
       const targets = collectPopupResizeTargets({
         shellEl,
         barEl,
         documentObj: typeof document !== "undefined" ? document : null,
       });
       for (const target of targets) {
-        resizeObserver.observe(target);
+        if (target && !observedTargets.has(target)) {
+          observedTargets.add(target);
+          resizeObserver.observe(target);
+        }
       }
+    };
+    const updateAvailableHeight = () => {
+      if (!isPopupListViewRef.current) return;
+      const shellEl = shellRef.current;
+      const barEl = shellEl?.querySelector?.(".ast-tabs-wrap") ?? null;
+      const measured = measureAvailablePopupPanelHeightPx({ shellEl, barEl });
+      const sheetChrome = measurePopupSheetChromeHeightPx({ shellEl });
+      setAvailablePopupPanelHeightPx((prev) => (prev === measured ? prev : measured));
+      setPopupSheetChromeHeightPx((prev) => (prev === sheetChrome ? prev : sheetChrome));
+      syncResizeTargets(shellEl, barEl);
+    };
+    if (typeof ResizeObserver === "function") {
+      resizeObserver = new ResizeObserver(updateAvailableHeight);
+    }
+    updateAvailableHeight();
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", updateAvailableHeight);
     }
     return () => {
       resizeObserver?.disconnect();
@@ -14694,7 +14707,7 @@ export function NativeBottomPill({
         window.removeEventListener?.("resize", updateAvailableHeight);
       }
     };
-  }, [isPopupListViewForHook, effectiveTab]);
+  }, [isPopupSheetViewForHook, effectiveTab, expandedInputId, expandedApprovalKey]);
 
   if (!isVisible) {
     return null;
@@ -14747,10 +14760,17 @@ export function NativeBottomPill({
     ((renderTab === "input" || renderTab === "ready_for_test") && !selectedInputQuestion)
     || (renderTab === "approval" && !selectedApprovalEntry)
   );
-  isPopupListViewRef.current = isPopupListView;
+  const isPopupBoundedSheet = !visuallyClosed && (
+    renderTab === "input"
+    || renderTab === "ready_for_test"
+    || renderTab === "approval"
+  );
+  isPopupListViewRef.current = isPopupBoundedSheet;
+  const isShortPane = isPopupBoundedSheet
+    && shouldUseShortPaneScroll(availablePopupPanelHeightPx, popupSheetChromeHeightPx);
   const popupListCssVars = isPopupListView
     ? buildPopupHeightCssVars(popupVisibleItemsConfig, availablePopupPanelHeightPx)
-    : undefined;
+    : (isPopupBoundedSheet ? buildAvailableHeightCssVars(availablePopupPanelHeightPx) : undefined);
   if (effectiveExpanded) {
     lastOpenTabRef.current = effectiveTab;
     lastOpenIsWideRef.current = isWideTab;
@@ -18407,6 +18427,7 @@ export function NativeBottomPill({
         className: `ast-shell${isWorkingList ? " is-working-list" : ""}${isPopupListView ? " is-popup-list-shell" : ""}${visuallyClosed ? " is-closed" : ""}${effectiveExpanded && motionStage === "opening-x" ? " is-opening-x" : ""}${effectiveExpanded && motionStage === "opening-y" ? " is-opening-y" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-y" ? " is-closing-y" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-x" ? " is-closing-x" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
         style: popupListCssVars,
         "data-pill-stage": visuallyClosed ? "closed" : (motionStage || (effectiveExpanded ? "open" : "closing-y")),
+        "data-short-pane": isShortPane ? "true" : undefined,
         children: [
           ...(!visuallyClosed
             ? [jsx("div", {
