@@ -63,15 +63,22 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
     assert.equal(safeWatchedTaskUrl("javascript:alert(1)", "https://momento.example"), null);
   });
 
-  it("mounts WatchedTasksPanel via numbered mobile patch and checks it in verify.mjs", () => {
+  it("mounts WatchedTasksPanel via numbered mobile patch and keeps touch entry ungated on hasSubagents", () => {
     const patch = readFileSync(PATCH_PATH, "utf8");
     assert.match(patch, /a\/apps\/mobile\/src\/features\/threads\/ThreadAgentsSheet\.tsx/);
     assert.match(patch, /import \{ WatchedTasksPanel \} from "\.\.\/infinity\/WatchedTasksPanel"/);
     assert.match(patch, /<WatchedTasksPanel key=\{target\.threadId\} threadId=\{target\.threadId\}/);
+    assert.match(patch, /a\/apps\/mobile\/src\/features\/threads\/ThreadDetailScreen\.tsx/);
+    assert.match(patch, /-  const agentsSegment = hasSubagents \? resolveSubagentPillSegment\(turnSubagents, messages\) : null;/);
+    assert.match(patch, /-    onOpenAgents: hasSubagents/);
+    assert.match(patch, /\+    onOpenAgents: \(\) => \{/);
+    assert.match(patch, /Agents & Tasks/);
 
     const verifyScript = readFileSync(VERIFY_PATH, "utf8");
     assert.match(verifyScript, /ThreadAgentsSheet\.tsx/);
     assert.match(verifyScript, /<WatchedTasksPanel\\b/);
+    assert.match(verifyScript, /const agentsSegment = hasSubagents \\\?/);
+    assert.match(verifyScript, /onOpenAgents: hasSubagents\\s\*\\\?/);
   });
 
   it("keeps mobile overlay hook and component wired with coalescing, lifecycle, auth clear, and issue_id keys", () => {
@@ -79,6 +86,9 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
     assert.match(hook, /sharedClient\.fetchWatchedIssues/);
     assert.match(hook, /sharedClient\.getCachedWatchedIssues/);
     assert.match(hook, /isWatchedIssueRefreshEvent/);
+    assert.match(hook, /isWatchedIssueIgnoredEvent/);
+    assert.match(hook, /SSE_FALLBACK_COALESCE_MS/);
+    assert.match(hook, /needsRecoveryRefresh/);
     assert.match(hook, /pendingRefresh/);
     assert.match(hook, /useIsFocused/);
     assert.match(hook, /AppState\.addEventListener/);

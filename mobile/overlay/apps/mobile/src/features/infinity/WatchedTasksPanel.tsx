@@ -261,7 +261,7 @@ export function WatchedTasksPanel({
         </Text>
       ) : null}
 
-      {!loading && active.length === 0 && completed.length === 0 ? (
+      {!loading && !syncPaused && active.length === 0 && completed.length === 0 ? (
         <Text style={{ paddingHorizontal: 6, paddingVertical: 2, fontSize: 12, color: mutedFg }}>
           {copy.empty}
         </Text>

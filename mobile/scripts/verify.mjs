@@ -43,6 +43,11 @@ assert.match(source("src/App.tsx"), /useEffect\(startInfinityNotifications,\s*\[
 assert.match(source("src/features/settings/SettingsNotificationsRouteScreen.tsx"), /<InfinityNotificationsSettings\s*\/>/);
 assert.match(source("src/features/settings/SettingsRouteScreen.tsx"), /function LocalSettingsRouteScreen[\s\S]*SettingsNotifications/);
 assert.match(source("src/features/threads/ThreadAgentsSheet.tsx"), /<WatchedTasksPanel\b/);
+assert.match(source("src/features/threads/ThreadAgentsSheet.tsx"), /Agents & Tasks/);
+const threadDetail = source("src/features/threads/ThreadDetailScreen.tsx");
+assert.doesNotMatch(threadDetail, /const agentsSegment = hasSubagents \?/);
+assert.doesNotMatch(threadDetail, /onOpenAgents: hasSubagents\s*\?/);
+assert.match(threadDetail, /label: "Tasks"/);
 const api = await import(
   pathToFileURL(join(out, "apps/mobile/src/features/infinity/momento-api-client.mjs"))
 );

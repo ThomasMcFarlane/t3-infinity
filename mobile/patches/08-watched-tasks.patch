@@ -8,7 +8,7 @@
  import { useVisibleElapsedClock } from "./use-visible-second-clock";
  import { useSubagentStop } from "./useSubagentStop";
  import { MetaSeparator, ThreadWorkflowGroup } from "./ThreadWorkflowGroup";
-@@ -427,6 +428,11 @@
+@@ -427,8 +428,13 @@
        renderScrollComponent={NativeScrollView}
        nestedScrollEnabled
        data={listItems}
@@ -18,5 +18,72 @@
 +        </View>
 +      }
        ListEmptyComponent={
-         <Text className="pt-6 text-center text-sm text-foreground-muted">
+-        <Text className="pt-6 text-center text-sm text-foreground-muted">
++        <Text className="pt-2 text-center text-xs text-foreground-muted">
            <T>No agents yet</T>
+         </Text>
+       }
+@@ -502,7 +508,7 @@
+   if (isInspector) {
+     return (
+       <SheetPane surface="screen">
+-        <AppBar title={gt`Agents`} subtitle={subtitle} />
++        <AppBar title={listItems.length > 0 ? gt`Agents & Tasks` : gt`Tasks`} subtitle={subtitle} />
+         <ScreenContent insetHorizontal>{content}</ScreenContent>
+       </SheetPane>
+     );
+@@ -510,7 +516,7 @@
+ 
+   return (
+     <View collapsable={false} className="flex-1 bg-sheet">
+-      <SheetHeader title={gt`Agents`} subtitle={subtitle} onClose={() => navigation.goBack()} />
++      <SheetHeader title={listItems.length > 0 ? gt`Agents & Tasks` : gt`Tasks`} subtitle={subtitle} onClose={() => navigation.goBack()} />
+       <ScreenContent>{content}</ScreenContent>
+     </View>
+   );
+--- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
++++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+@@ -693,7 +693,11 @@
+   const queuedCount = useThreadQueuedCount(props.selectedThreadDetailRef);
+   const hasSubagents = useThreadHasSubagents(props.selectedThreadDetailRef);
+   const turnSubagents = useThreadTurnSubagents(props.selectedThreadDetailRef);
+-  const agentsSegment = hasSubagents ? resolveSubagentPillSegment(turnSubagents, messages) : null;
++  const agentsSegment =
++    (hasSubagents ? resolveSubagentPillSegment(turnSubagents, messages) : null) ?? {
++      label: "Tasks",
++      accessibilityLabel: "Thread info, agents and watched tasks",
++    };
+   const defaultComposerEditorRef = useRef<ComposerEditorHandle>(null);
+   const composerEditorRef = props.draftMode?.editorRef ?? defaultComposerEditorRef;
+   const isProviderSubagent = isProviderNativeSubagentThread(props.selectedThread.source);
+@@ -1835,19 +1839,17 @@
+     detailRef: props.selectedThreadDetailRef,
+     workspaceRoot: props.threadCwd,
+     childThreadInputs,
+-    onOpenAgents: hasSubagents
+-      ? () => {
+-          Keyboard.dismiss();
+-          if (props.onOpenAgentsInspector) {
+-            props.onOpenAgentsInspector();
+-            return;
+-          }
+-          navigation.navigate("ThreadAgents", {
+-            environmentId: props.environmentId,
+-            threadId: props.selectedThread.id,
+-          });
+-        }
+-      : undefined,
++    onOpenAgents: () => {
++      Keyboard.dismiss();
++      if (props.onOpenAgentsInspector) {
++        props.onOpenAgentsInspector();
++        return;
++      }
++      navigation.navigate("ThreadAgents", {
++        environmentId: props.environmentId,
++        threadId: props.selectedThread.id,
++      });
++    },
+     pendingHandoff: props.pendingHandoff,
+     statusLines,
+     footer: props.missingWorkspace ? (

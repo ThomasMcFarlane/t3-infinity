@@ -4,10 +4,13 @@ import { AppState } from "react-native";
 import {
   WATCHED_ISSUES_DEFAULT_LIMIT,
   isMomentoAuthError,
+  isWatchedIssueIgnoredEvent,
   isWatchedIssueRefreshEvent,
   type WatchedIssue,
 } from "./momento-api-client.mjs";
 import { client as sharedClient } from "./useMomento";
+
+const SSE_FALLBACK_COALESCE_MS = 500;
 
 export interface WatchedTasksState {
   readonly items: WatchedIssue[];
@@ -79,6 +82,8 @@ export function useWatchedTasks(threadId?: string | null): WatchedTasksState {
     const abortController = new AbortController();
     let inFlight = false;
     let pendingRefresh = false;
+    let lastEventRefreshAt = 0;
+    let needsRecoveryRefresh = false;
 
     const load = async () => {
       if (disposed) return;
@@ -96,6 +101,7 @@ export function useWatchedTasks(threadId?: string | null): WatchedTasksState {
               abortController.signal,
             );
             if (disposed) return;
+            needsRecoveryRefresh = false;
             setSnapshot({
               threadId: cleanThreadId,
               items: next,
@@ -106,6 +112,7 @@ export function useWatchedTasks(threadId?: string | null): WatchedTasksState {
             const isAbort = Boolean(err && typeof err === "object" && "name" in err && err.name === "AbortError");
             if (disposed || isAbort) return;
             const authErr = isAuthError(err);
+            needsRecoveryRefresh = true;
             setSnapshot((prev) => ({
               threadId: cleanThreadId,
               items: authErr ? [] : (prev.threadId === cleanThreadId ? prev.items : []),
@@ -125,25 +132,30 @@ export function useWatchedTasks(threadId?: string | null): WatchedTasksState {
     const stopLive = sharedClient.startLiveUpdates({
       onEvent: (evt, _id, eventName) => {
         if (isWatchedIssueRefreshEvent(evt, eventName)) {
+          lastEventRefreshAt = Date.now();
           void load();
+          return true;
+        }
+        if (isWatchedIssueIgnoredEvent(evt, eventName)) {
           return true;
         }
         return false;
       },
-      onRefresh: () => {
+      onRefresh: (reason) => {
+        if (reason !== "poll" && lastEventRefreshAt > 0 && (Date.now() - lastEventRefreshAt) < SSE_FALLBACK_COALESCE_MS) {
+          return;
+        }
         void load();
       },
       onOpen: () => {
-        if (!disposed) {
-          setSnapshot((prev) =>
-            prev.threadId === cleanThreadId && prev.syncPaused
-              ? { ...prev, syncPaused: false }
-              : prev,
-          );
+        if (!disposed && needsRecoveryRefresh) {
+          lastEventRefreshAt = 0;
+          void load();
         }
       },
       onError: () => {
         if (!disposed) {
+          needsRecoveryRefresh = true;
           setSnapshot((prev) =>
             prev.threadId === cleanThreadId
               ? { ...prev, syncPaused: true }

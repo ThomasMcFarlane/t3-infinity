@@ -6,6 +6,7 @@ import {
   WATCHED_ISSUES_DEFAULT_LIMIT,
   createMomentoApiClient,
   isMomentoAuthError,
+  isWatchedIssueIgnoredEvent,
   isWatchedIssueRefreshEvent,
   partitionWatchedIssues,
   sanitizeWatchedIssueUrl,
@@ -13,6 +14,8 @@ import {
 } from "./momento-api-client.mjs";
 import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
 import { getSharedMomentoApiClient } from "./native-bottom-pill.mjs";
+
+const SSE_FALLBACK_COALESCE_MS = 500;
 
 const STATUS_LABELS = Object.freeze({
   "en-GB": Object.freeze({
@@ -299,6 +302,8 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
       let abortController = typeof AbortController === "function" ? new AbortController() : null;
       let inFlight = false;
       let pendingRefresh = false;
+      let lastEventRefreshAt = 0;
+      let needsRecoveryRefresh = false;
 
       const load = async () => {
         if (disposed) return;
@@ -316,6 +321,7 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
                 abortController?.signal,
               );
               if (disposed) return;
+              needsRecoveryRefresh = false;
               setSnapshot((prev) => ({
                 ...prev,
                 threadId,
@@ -326,6 +332,7 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
             } catch (err) {
               if (disposed || err?.name === "AbortError") return;
               const isAuthErr = isMomentoAuthError(err) || err?.status === 401 || err?.status === 403;
+              needsRecoveryRefresh = true;
               setSnapshot((prev) => ({
                 ...prev,
                 threadId,
@@ -349,21 +356,30 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
           intervalMs: pollIntervalMs,
           onEvent: (evt, _id, eventName) => {
             if (isWatchedIssueRefreshEvent(evt, eventName)) {
+              lastEventRefreshAt = Date.now();
               void load();
+              return true;
+            }
+            if (isWatchedIssueIgnoredEvent(evt, eventName)) {
               return true;
             }
             return false;
           },
-          onRefresh: () => {
+          onRefresh: (reason) => {
+            if (reason !== "poll" && lastEventRefreshAt > 0 && (Date.now() - lastEventRefreshAt) < SSE_FALLBACK_COALESCE_MS) {
+              return;
+            }
             void load();
           },
           onOpen: () => {
-            if (!disposed) {
-              setSnapshot((prev) => (prev.threadId === threadId && prev.syncPaused ? { ...prev, syncPaused: false } : prev));
+            if (!disposed && needsRecoveryRefresh) {
+              lastEventRefreshAt = 0;
+              void load();
             }
           },
           onError: () => {
             if (!disposed) {
+              needsRecoveryRefresh = true;
               setSnapshot((prev) => (prev.threadId === threadId ? { ...prev, syncPaused: true } : prev));
             }
           },
@@ -437,7 +453,7 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
         loading && items.length === 0
           ? jsx("div", { className: "t3-wt-empty", children: copy.loading }, "loading")
           : null,
-        !loading && active.length === 0 && completed.length === 0
+        !loading && !syncPaused && active.length === 0 && completed.length === 0
           ? jsx("div", {
             className: "t3-wt-empty",
             "data-t3-wt-empty": "true",

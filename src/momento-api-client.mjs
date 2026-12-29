@@ -3790,7 +3790,25 @@ export const WATCHED_ISSUE_REFRESH_EVENTS = Object.freeze(new Set([
   "question.dismissed",
   "question_expired",
   "question.expired",
+  "question_cancelled",
+  "question.cancelled",
 ]));
+
+export const WATCHED_ISSUE_IGNORED_EVENTS = Object.freeze(new Set([
+  "lease.heartbeat",
+  "question.draft_updated",
+  "question_draft_updated",
+]));
+
+/**
+ * Return true if an SSE event frame is handled/ignored by watched-issues without
+ * triggering a refresh (so shared live-update streams do not force a pill refresh).
+ */
+export function isWatchedIssueIgnoredEvent(evt, eventName = null) {
+  const kind = String(evt?.kind || evt?.type || eventName || "").trim().toLowerCase();
+  if (!kind) return false;
+  return WATCHED_ISSUE_IGNORED_EVENTS.has(kind);
+}
 
 /**
  * Return true if an SSE event frame should trigger a watched-issues refresh.

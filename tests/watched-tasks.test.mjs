@@ -507,4 +507,164 @@ describe("Desktop WatchedTasksSection helpers and rendering (mo-aenf56)", () => 
     assert.equal(findNodes(afterAuth, (n) => n.props?.["data-t3-wt-sync-paused"]).length, 1);
     h.reset();
   });
+
+  it("shares MomentoApiClient live-update stream with pill without extra pill refreshes or double fetches", async () => {
+    let watchedFetchCount = 0;
+    let pillFullRefreshes = 0;
+    let sseController = null;
+
+    const encoder = new TextEncoder();
+    const emitSse = (eventType, data = {}) => {
+      const frame = `event: ${eventType}\ndata: ${JSON.stringify({ type: eventType, ...data })}\n\n`;
+      sseController.enqueue(encoder.encode(frame));
+    };
+
+    const mockFetch = async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes("/api/v1/events/stream")) {
+        const body = new ReadableStream({
+          start(controller) {
+            sseController = controller;
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      if (urlStr.includes("/api/v1/watched-issues")) {
+        watchedFetchCount += 1;
+        return new Response(JSON.stringify({ items: [{ issue_id: "i-1", ref: "mo-1", title: "One", status: "in_progress" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    };
+
+    const client = createMomentoApiClient({
+      origin: ORIGIN,
+      fetchImpl: mockFetch,
+      tokenExchangeImpl: async () => ({ token: "tok-shared-sse", expiresIn: 600 }),
+      pollIntervalMs: 0,
+      sseDebounceMs: 25,
+      sseMinHealthyMs: 0,
+    });
+
+    // Attach a stand-in pill listener matching src/native-bottom-pill.mjs return semantics.
+    const pillHandledTypes = new Set([
+      "question.answered",
+      "question.cancelled",
+      "question.dismissed",
+      "question.expired",
+      "approval.expired",
+      "question.draft_updated",
+      "question.opened",
+      "question.created",
+    ]);
+    const stopPill = client.startLiveUpdates({
+      intervalMs: 0,
+      onEvent: (evt, _id, eventName) => {
+        const kind = String(evt?.kind || evt?.type || eventName || "").toLowerCase();
+        return pillHandledTypes.has(kind);
+      },
+      onRefresh: () => {
+        pillFullRefreshes += 1;
+      },
+    });
+
+    const h = makeMiniReact();
+    const Comp = createWatchedTasksComponent(h.React, h.jsx, h.jsxs, {
+      client,
+      locale: "en-GB",
+      pollIntervalMs: 0,
+    });
+
+    h.render(Comp, { threadId: "t-shared", locale: "en-GB" });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(sseController, "SSE stream should be open");
+
+    // Baseline counts after initial mount.
+    const baseWatched = watchedFetchCount;
+    assert.ok(baseWatched >= 1, "initial mount must fetch watched issues");
+    assert.equal(pillFullRefreshes, 0);
+
+    // 5 question.draft_updated events -> 0 pill full refreshes and 0 watched-task fetches.
+    for (let i = 0; i < 5; i += 1) {
+      emitSse("question.draft_updated", { question: { id: "q-1", draft_answers: {} } });
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(pillFullRefreshes, 0, "draft_updated must not trigger pill full refreshes");
+    assert.equal(watchedFetchCount - baseWatched, 0, "draft_updated must not trigger watched-task fetches");
+
+    // 5 question.cancelled events -> 0 pill full refreshes.
+    for (let i = 0; i < 5; i += 1) {
+      emitSse("question.cancelled", { question: { id: `q-c-${i}` } });
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(pillFullRefreshes, 0, "question.cancelled must not trigger pill full refreshes");
+
+    // transitioned event -> 1 watched-task fetch (not 2).
+    const beforeTransition = watchedFetchCount;
+    emitSse("transitioned", { issue_id: "i-1" });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(watchedFetchCount - beforeTransition, 1, "transitioned must trigger exactly 1 watched-task fetch");
+
+    stopPill();
+    h.reset();
+    sseController.close();
+  });
+
+  it("keeps Sync paused on onOpen after a failed fetch until a recovery fetch succeeds", async () => {
+    let shouldFail = true;
+    let resolveRecovery = null;
+    let fetchCalls = 0;
+    let liveOpts = null;
+
+    const mockClient = {
+      origin: ORIGIN,
+      getCachedWatchedIssues: () => null,
+      fetchWatchedIssues: () => {
+        fetchCalls += 1;
+        if (shouldFail) {
+          return Promise.reject(new Error("Temporary outage"));
+        }
+        return new Promise((resolve) => {
+          resolveRecovery = resolve;
+        });
+      },
+      startLiveUpdates: (opts) => {
+        liveOpts = opts;
+        return () => {};
+      },
+    };
+
+    const h = makeMiniReact();
+    const Comp = createWatchedTasksComponent(h.React, h.jsx, h.jsxs, {
+      client: mockClient,
+      locale: "en-GB",
+    });
+
+    h.render(Comp, { threadId: "t-recover", locale: "en-GB" });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fetchCalls, 1);
+
+    const pausedTree = h.render(Comp, { threadId: "t-recover", locale: "en-GB" });
+    assert.equal(findNodes(pausedTree, (n) => n.props?.["data-t3-wt-sync-paused"]).length, 1);
+    assert.equal(textOf(pausedTree).includes("No watched tasks"), false);
+
+    // SSE reconnects while fetch is still in flight -> must trigger refresh and stay Sync paused.
+    shouldFail = false;
+    liveOpts.onOpen();
+    assert.equal(fetchCalls, 2);
+    const stillPausedTree = h.render(Comp, { threadId: "t-recover", locale: "en-GB" });
+    assert.equal(findNodes(stillPausedTree, (n) => n.props?.["data-t3-wt-sync-paused"]).length, 1);
+
+    // Recovery fetch resolves -> Sync paused clears.
+    resolveRecovery([]);
+    await new Promise((r) => setTimeout(r, 10));
+    const recoveredTree = h.render(Comp, { threadId: "t-recover", locale: "en-GB" });
+    assert.equal(findNodes(recoveredTree, (n) => n.props?.["data-t3-wt-sync-paused"]).length, 0);
+    h.reset();
+  });
 });
