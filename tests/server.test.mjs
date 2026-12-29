@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, hash, randomBytes, verify } from "node:crypto";
 import { once } from "node:events";
 import { createReadStream, mkdtempSync, mkdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
-import { get } from "node:http";
+import { createServer, get } from "node:http";
 import { connect as connectNet, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -675,6 +675,81 @@ test("mo-x41d51: malformed WEB_PORT does not prevent startup or change the embed
     assert.deepEqual(await res.json(), { version });
     assert.notEqual(res.headers.get(challengeHeader), version);
   }, { html });
+});
+
+test("GET /t3-infinity-runtime-versions.json signs upstream JSON and returns 502 when all upstreams fail", async () => {
+  const samplePayload = {
+    nodes: { hq0: { cpuPercent: 12.5, memoryPercent: 30.1 } },
+    threads: { "thread-1": { node: "hq0", resources: { cpuPercent: 1.2, memoryPercent: 5.4 } } },
+  };
+  const upstream = createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(samplePayload));
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const upstreamPort = upstream.address().port;
+  try {
+    await withServer(
+      () => ({
+        T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM: `http://127.0.0.1:${upstreamPort}/api/runtime-versions`,
+        T3_INFINITY_RUNTIME_VERSIONS_TOKEN: "test-runtime-versions-token",
+      }),
+      async ({ baseUrl, publicKey }) => {
+        const challenge = "aabbccddeeff00112233445566778899";
+        const res = await fetch(`${baseUrl}/t3-infinity-runtime-versions.json`, {
+          headers: { [challengeHeader]: challenge },
+        });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get("content-type"), "application/json; charset=utf-8");
+        assert.equal(res.headers.get("cache-control"), "no-store");
+
+        const bodyText = await res.text();
+        assert.deepEqual(JSON.parse(bodyText), samplePayload);
+
+        const instance = res.headers.get(challengeHeader);
+        const sig = Buffer.from(res.headers.get(proofHeader), "base64url");
+        const bodyDigest = createHash("sha256").update(bodyText, "utf8").digest("hex");
+        assert.equal(
+          verify(
+            null,
+            proof(challenge, instance, "/t3-infinity-runtime-versions.json", 200, "application/json; charset=utf-8", bodyDigest),
+            publicKey,
+            sig,
+          ),
+          true,
+        );
+      },
+    );
+
+    // Fail-closed: when T3_INFINITY_RUNTIME_VERSIONS_TOKEN is unset, return 503.
+    await withServer(
+      () => ({ T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM: `http://127.0.0.1:${upstreamPort}/api/runtime-versions` }),
+      async ({ baseUrl }) => {
+        const challenge = "11223344556677889900aabbccddeeff";
+        const res = await fetch(`${baseUrl}/t3-infinity-runtime-versions.json`, {
+          headers: { [challengeHeader]: challenge },
+        });
+        assert.equal(res.status, 503);
+      },
+    );
+  } finally {
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+
+  // When upstream is unreachable, signed same-origin route returns 502.
+  await withServer(
+    () => ({
+      T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM: `http://127.0.0.1:${upstreamPort}/api/runtime-versions`,
+      T3_INFINITY_RUNTIME_VERSIONS_TOKEN: "test-runtime-versions-token",
+    }),
+    async ({ baseUrl }) => {
+      const challenge = "99887766554433221100ffeeddccbbaa";
+      const res = await fetch(`${baseUrl}/t3-infinity-runtime-versions.json`, {
+        headers: { [challengeHeader]: challenge },
+      });
+      assert.equal(res.status, 502);
+    },
+  );
 });
 
 test("GET /t3-infinity-config.json returns signed 200 empty defaultWidgets when unconfigured", async () => {

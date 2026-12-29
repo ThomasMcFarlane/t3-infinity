@@ -38,6 +38,10 @@ assert.match(source("src/features/settings/SettingsAboutRouteScreen.tsx"), /<Uno
 assert.match(source("src/features/threads/ThreadDetailScreen.tsx"), /<InfinityPill\b/);
 assert.match(source("src/features/home/HomeScreen.tsx"), /useMomentoThreadAttentionMap/);
 assert.match(source("src/features/threads/thread-list-items.tsx"), /<ThreadRowAttentionBadges/);
+assert.match(config, /permissions:\s*\["android\.permission\.POST_NOTIFICATIONS"\]/);
+assert.match(source("src/App.tsx"), /useEffect\(startInfinityNotifications,\s*\[\]\)/);
+assert.match(source("src/features/settings/SettingsNotificationsRouteScreen.tsx"), /<InfinityNotificationsSettings\s*\/>/);
+assert.match(source("src/features/settings/SettingsRouteScreen.tsx"), /function LocalSettingsRouteScreen[\s\S]*SettingsNotifications/);
 const api = await import(
   pathToFileURL(join(out, "apps/mobile/src/features/infinity/momento-api-client.mjs"))
 );

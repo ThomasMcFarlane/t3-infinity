@@ -361,13 +361,20 @@ function resolveProjectEntryIconUrl(project, { faviconCache = null, resolvedFavi
 
 const PRE_SANITISED_THREAD_TITLES = new WeakSet();
 const PRE_SANITISED_PROJECT_ICONS = new WeakMap();
-const PROJECT_META_ICON_HASH = new WeakMap();
+const PROJECT_META_ICON_HASH_SYM = Symbol("projectMetaIconHash");
+const ICON_STRING_HASH_CACHE = new Map();
+const MAX_ICON_STRING_HASH_CACHE = 512;
 const THREAD_TITLES_CACHE = new WeakMap();
 const THREAD_PROJECT_META_CACHE = new WeakMap();
 
 export const MAX_RESOLVED_FAVICONS = 128;
 export const MAX_RESOLVED_FAVICON_BYTES = 2 * 1024 * 1024;
+export const MAX_CONCURRENT_FAVICON_SUBS = 16;
+export const FAVICON_SUBSCRIPTION_SETTLE_TIMEOUT_MS = 8_000;
+const FAVICON_NEGATIVE_TTL_MS = 5 * 60 * 1000;
+const MAX_SETTLED_FAVICON_KEYS = 2048;
 const FAVICON_REVISION_BATCH_MS = 50;
+const FAVICON_COORDINATORS = new WeakMap();
 
 function createStreamingHash() {
   let h1 = 0x811c9dc5;
@@ -399,9 +406,360 @@ function createStreamingHash() {
 
 function hashSingleString(value) {
   if (typeof value !== "string" || value.length === 0) return "";
+  const cached = ICON_STRING_HASH_CACHE.get(value);
+  if (cached !== undefined) return cached;
   const h = createStreamingHash();
   h.update(value);
-  return h.digest();
+  const digest = h.digest();
+  if (ICON_STRING_HASH_CACHE.size >= MAX_ICON_STRING_HASH_CACHE) {
+    const oldestKey = ICON_STRING_HASH_CACHE.keys().next().value;
+    if (oldestKey !== undefined) ICON_STRING_HASH_CACHE.delete(oldestKey);
+  }
+  ICON_STRING_HASH_CACHE.set(value, digest);
+  return digest;
+}
+
+function extractSafeFaviconUrl(rawValue, hostOrigin) {
+  const rawUrl = typeof rawValue === "string"
+    ? rawValue
+    : typeof rawValue?.dataUrl === "string"
+      ? rawValue.dataUrl
+      : null;
+  return resolveEmbedSafeIconUrl(rawUrl, hostOrigin);
+}
+
+function peekCachedFaviconUrl(project, faviconCache, hostOrigin) {
+  if (!project || typeof project !== "object") return null;
+  if (faviconCache && typeof faviconCache.peek === "function") {
+    try {
+      const cached = faviconCache.peek({
+        environmentId: project.environmentId,
+        cwd: project.workspaceRoot,
+        faviconPath: project.faviconPath,
+      });
+      const safe = resolveEmbedSafeIconUrl(cached, hostOrigin);
+      if (safe) return safe;
+    } catch {
+      // Ignore favicon cache errors.
+    }
+  }
+  return resolveEmbedSafeIconUrl(project.iconUrl, hostOrigin);
+}
+
+function getFaviconSubscriptionCoordinator(atomRegistry) {
+  let coordinator = FAVICON_COORDINATORS.get(atomRegistry);
+  if (coordinator) return coordinator;
+
+  const resolvedUrls = new Map();
+  const settledKeys = new Map();
+  const activeSubs = new Map();
+  const pendingQueue = [];
+  const queuedKeys = new Set();
+  const refCounts = new Map();
+  const panes = new Set();
+  const retryItems = new Map();
+  let retryTimer = null;
+  let retryTimerDueAt = Infinity;
+
+  const markSettled = (key, expiresAtMs, attempts = 0) => {
+    if (settledKeys.has(key)) settledKeys.delete(key);
+    settledKeys.set(key, { expiresAt: expiresAtMs, attempts });
+    while (settledKeys.size > MAX_SETTLED_FAVICON_KEYS) {
+      const oldestKey = settledKeys.keys().next().value;
+      if (oldestKey === undefined || oldestKey === key) break;
+      settledKeys.delete(oldestKey);
+      retryItems.delete(oldestKey);
+    }
+  };
+
+  const isSettled = (key, nowMs) => {
+    const record = settledKeys.get(key);
+    if (!record) return false;
+    if (record.expiresAt === Infinity || record.expiresAt > nowMs) return true;
+    settledKeys.delete(key);
+    return false;
+  };
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    retryTimerDueAt = Infinity;
+  };
+
+  const scheduleRetryTimer = () => {
+    let earliest = Infinity;
+    for (const [key] of retryItems) {
+      if ((refCounts.get(key) ?? 0) <= 0) {
+        retryItems.delete(key);
+        continue;
+      }
+      const record = settledKeys.get(key);
+      if (!record || record.expiresAt === Infinity) {
+        retryItems.delete(key);
+        continue;
+      }
+      if (record.expiresAt < earliest) {
+        earliest = record.expiresAt;
+      }
+    }
+    if (!Number.isFinite(earliest)) {
+      clearRetryTimer();
+      return;
+    }
+    if (retryTimer !== null && retryTimerDueAt <= earliest) {
+      return;
+    }
+    clearRetryTimer();
+    retryTimerDueAt = earliest;
+    const delayMs = Math.max(10, earliest - Date.now());
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      retryTimerDueAt = Infinity;
+      const nowMs = Date.now();
+      for (const [key, item] of [...retryItems.entries()]) {
+        if ((refCounts.get(key) ?? 0) <= 0) {
+          retryItems.delete(key);
+          continue;
+        }
+        const record = settledKeys.get(key);
+        if (!record || record.expiresAt === Infinity) {
+          retryItems.delete(key);
+          continue;
+        }
+        if (record.expiresAt <= nowMs) {
+          retryItems.delete(key);
+          settledKeys.delete(key);
+          if (!activeSubs.has(key) && !queuedKeys.has(key)) {
+            queuedKeys.add(key);
+            pendingQueue.push(item);
+          }
+        }
+      }
+      pumpQueue();
+      scheduleRetryTimer();
+    }, delayMs);
+    if (typeof retryTimer?.unref === "function") retryTimer.unref();
+  };
+
+  const notifyUrl = (key, safeUrl) => {
+    retryItems.delete(key);
+    setBoundedFaviconEntry(resolvedUrls, key, safeUrl);
+    markSettled(key, Infinity, 0);
+    for (const pane of panes) {
+      if (pane.activeKeys.has(key)) {
+        pane.onUrl(key, safeUrl);
+      }
+    }
+  };
+
+  const teardownSub = (key) => {
+    const sub = activeSubs.get(key);
+    if (!sub) return;
+    activeSubs.delete(key);
+    if (sub.timer !== null) {
+      clearTimeout(sub.timer);
+      sub.timer = null;
+    }
+    try {
+      sub.unsub();
+    } catch {
+      // Ignore unsubscribe errors.
+    }
+  };
+
+  const pumpQueue = () => {
+    while (activeSubs.size < MAX_CONCURRENT_FAVICON_SUBS && pendingQueue.length > 0) {
+      const item = pendingQueue.shift();
+      queuedKeys.delete(item.key);
+      if ((refCounts.get(item.key) ?? 0) <= 0) continue;
+      const nowMs = Date.now();
+      if (isSettled(item.key, nowMs) || activeSubs.has(item.key)) continue;
+      // Re-check persistent faviconCache in case hydrate() completed while queued.
+      const cachedUrl = peekCachedFaviconUrl(item.proj, item.faviconCache, item.hostOrigin);
+      if (cachedUrl) {
+        notifyUrl(item.key, cachedUrl);
+        continue;
+      }
+      try {
+        const atom = item.faviconAtomFamily({
+          environmentId: item.proj.environmentId,
+          cwd: item.proj.workspaceRoot,
+          faviconPath: item.proj.faviconPath ?? null,
+        });
+        if (!atom) continue;
+        if (typeof atomRegistry.get === "function") {
+          const syncUrl = extractSafeFaviconUrl(atomRegistry.get(atom), item.hostOrigin);
+          if (syncUrl) {
+            notifyUrl(item.key, syncUrl);
+            continue;
+          }
+        }
+        let settledSync = false;
+        let entry = null;
+        const handleValue = (nextValue) => {
+          const nextUrl = extractSafeFaviconUrl(nextValue, item.hostOrigin);
+          if (!nextUrl) return;
+          notifyUrl(item.key, nextUrl);
+          if (entry) {
+            teardownSub(item.key);
+            pumpQueue();
+          } else {
+            settledSync = true;
+          }
+        };
+        const unsub = atomRegistry.subscribe(atom, handleValue);
+        if (settledSync) {
+          if (typeof unsub === "function") {
+            try {
+              unsub();
+            } catch {
+              // Ignore unsubscribe errors.
+            }
+          }
+          continue;
+        }
+        if (typeof unsub !== "function") continue;
+        const settleMs = typeof item.settleTimeoutMs === "number" && item.settleTimeoutMs > 0
+          ? item.settleTimeoutMs
+          : FAVICON_SUBSCRIPTION_SETTLE_TIMEOUT_MS;
+        entry = { unsub, timer: null };
+        const timer = setTimeout(() => {
+          if (activeSubs.get(item.key) !== entry) return;
+          const nextAttempts = (item.attempts ?? 0) + 1;
+          const baseBackoffMs = settleMs >= FAVICON_SUBSCRIPTION_SETTLE_TIMEOUT_MS
+            ? 30_000
+            : settleMs * 10;
+          const backoffFactor = Math.min(1 << Math.min(nextAttempts - 1, 5), 32);
+          const backoffMs = Math.min(FAVICON_NEGATIVE_TTL_MS, baseBackoffMs * backoffFactor);
+          const retryItem = { ...item, attempts: nextAttempts };
+          markSettled(item.key, Date.now() + backoffMs, nextAttempts);
+          if ((refCounts.get(item.key) ?? 0) > 0) {
+            retryItems.set(item.key, retryItem);
+            scheduleRetryTimer();
+          }
+          teardownSub(item.key);
+          pumpQueue();
+        }, settleMs);
+        if (typeof timer?.unref === "function") timer.unref();
+        entry.timer = timer;
+        activeSubs.set(item.key, entry);
+      } catch {
+        // Ignore individual favicon atom errors.
+      }
+    }
+  };
+
+  coordinator = {
+    acquire({ targets, activeKeys, faviconCache, faviconAtomFamily, hostOrigin, onUrl, settleTimeoutMs }) {
+      const pane = { activeKeys, onUrl };
+      panes.add(pane);
+      for (const key of activeKeys) {
+        refCounts.set(key, (refCounts.get(key) ?? 0) + 1);
+      }
+      const nowMs = Date.now();
+      for (const proj of targets) {
+        const key = projectFaviconCacheKey(proj);
+        if (!key) continue;
+        const cachedUrl = peekCachedFaviconUrl(proj, faviconCache, hostOrigin);
+        if (cachedUrl) {
+          notifyUrl(key, cachedUrl);
+          continue;
+        }
+        const existingResolved = resolvedUrls.get(key);
+        if (existingResolved) {
+          onUrl(key, existingResolved);
+          continue;
+        }
+        if (activeSubs.has(key) || queuedKeys.has(key)) {
+          continue;
+        }
+        const settledRecord = settledKeys.get(key);
+        if (settledRecord) {
+          if (settledRecord.expiresAt === Infinity) {
+            // Previously resolved URL was evicted from resolvedUrls due to byte/entry cap.
+            // Check atomRegistry.get synchronously so a newly mounted pane still gets the
+            // icon without re-subscribing or thrashing the bounded LRU cache.
+            if (typeof atomRegistry.get === "function") {
+              try {
+                const atom = faviconAtomFamily({
+                  environmentId: proj.environmentId,
+                  cwd: proj.workspaceRoot,
+                  faviconPath: proj.faviconPath ?? null,
+                });
+                const syncUrl = atom ? extractSafeFaviconUrl(atomRegistry.get(atom), hostOrigin) : null;
+                if (syncUrl) {
+                  onUrl(key, syncUrl);
+                }
+              } catch {
+                // Ignore individual favicon atom errors.
+              }
+            }
+            continue;
+          } else if (settledRecord.expiresAt > nowMs) {
+            retryItems.set(key, {
+              key,
+              proj,
+              faviconCache,
+              faviconAtomFamily,
+              hostOrigin,
+              settleTimeoutMs,
+              attempts: settledRecord.attempts ?? 1,
+            });
+            scheduleRetryTimer();
+            continue;
+          } else {
+            settledKeys.delete(key);
+          }
+        }
+        queuedKeys.add(key);
+        pendingQueue.push({
+          key,
+          proj,
+          faviconCache,
+          faviconAtomFamily,
+          hostOrigin,
+          settleTimeoutMs,
+          attempts: 0,
+        });
+      }
+      pumpQueue();
+
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        panes.delete(pane);
+        for (const key of activeKeys) {
+          const nextCount = (refCounts.get(key) ?? 0) - 1;
+          if (nextCount <= 0) {
+            refCounts.delete(key);
+            retryItems.delete(key);
+            if (activeSubs.has(key)) {
+              teardownSub(key);
+            }
+          } else {
+            refCounts.set(key, nextCount);
+          }
+        }
+        scheduleRetryTimer();
+        pumpQueue();
+      };
+    },
+    getStats() {
+      return {
+        activeSubCount: activeSubs.size,
+        queuedCount: pendingQueue.length,
+        resolvedCount: resolvedUrls.size,
+        settledCount: settledKeys.size,
+        paneCount: panes.size,
+      };
+    },
+  };
+
+  FAVICON_COORDINATORS.set(atomRegistry, coordinator);
+  return coordinator;
 }
 
 function estimateIconStringBytes(value) {
@@ -411,6 +769,7 @@ function estimateIconStringBytes(value) {
 function setBoundedFaviconEntry(map, key, value, {
   maxEntries = MAX_RESOLVED_FAVICONS,
   maxTotalBytes = MAX_RESOLVED_FAVICON_BYTES,
+  onEvict = null,
 } = {}) {
   if (!value) {
     return map.delete(key);
@@ -437,8 +796,46 @@ function setBoundedFaviconEntry(map, key, value, {
     if (oldestKey === undefined || oldestKey === key) break;
     totalBytes -= estimateIconStringBytes(map.get(oldestKey));
     map.delete(oldestKey);
+    if (typeof onEvict === "function") onEvict(oldestKey);
   }
   return true;
+}
+
+const CACHED_STRING_RECORD_SIGNATURES = new WeakSet();
+const THREAD_TITLES_SIGNATURE_CACHE = new WeakMap();
+const THREAD_TITLE_ROW_CACHE = new WeakMap();
+let lastThreadTitlesState = null;
+
+export function markImmutableStringRecordForSignatureCache(record) {
+  if (record && typeof record === "object") {
+    CACHED_STRING_RECORD_SIGNATURES.add(record);
+  }
+}
+
+function extractThreadTitleEntry(thread) {
+  if (!thread || typeof thread !== "object") return null;
+  if (THREAD_TITLE_ROW_CACHE.has(thread)) {
+    return THREAD_TITLE_ROW_CACHE.get(thread);
+  }
+  const rawId = thread.id ?? thread.threadId;
+  const threadId = typeof rawId === "string" ? rawId.trim() : "";
+  let entry = null;
+  if (threadId && isSafeMapKey(threadId)) {
+    const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
+    const chatKey = envId && isSafeMapKey(`${envId}:${threadId}`) ? `${envId}:${threadId}` : null;
+    const title = cleanHumanThreadTitle(thread.title, { threadId, chatKey });
+    if (title) {
+      entry = { threadId, chatKey, title };
+    }
+  }
+  THREAD_TITLE_ROW_CACHE.set(thread, entry);
+  return entry;
+}
+
+function sameThreadTitleEntries(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.threadId === b.threadId && a.chatKey === b.chatKey && a.title === b.title;
 }
 
 export function buildThreadTitlesMap(threadShells) {
@@ -446,32 +843,87 @@ export function buildThreadTitlesMap(threadShells) {
   if (THREAD_TITLES_CACHE.has(threadShells)) {
     return THREAD_TITLES_CACHE.get(threadShells);
   }
+  // Fast incremental check: when a single thread updates a non-title field (timestamp,
+  // runtime status, messages), reuse the previous titles map and its cached signature
+  // without allocating a new 11,000-key object or sorting 11,000 keys.
+  if (lastThreadTitlesState && lastThreadTitlesState.shells.length === threadShells.length) {
+    const prevShells = lastThreadTitlesState.shells;
+    let titleContentChanged = false;
+    for (let i = 0; i < threadShells.length; i += 1) {
+      if (threadShells[i] === prevShells[i]) continue;
+      if (!sameThreadTitleEntries(extractThreadTitleEntry(threadShells[i]), extractThreadTitleEntry(prevShells[i]))) {
+        titleContentChanged = true;
+        break;
+      }
+    }
+    if (!titleContentChanged) {
+      const reused = lastThreadTitlesState.result;
+      lastThreadTitlesState = { shells: threadShells, result: reused };
+      THREAD_TITLES_CACHE.set(threadShells, reused);
+      return reused;
+    }
+  }
   const titles = {};
   let count = 0;
-  for (const thread of threadShells) {
-    if (!thread || typeof thread !== "object") continue;
-    const rawId = thread.id ?? thread.threadId;
-    const threadId = typeof rawId === "string" ? rawId.trim() : "";
-    if (!threadId || !isSafeMapKey(threadId)) continue;
-    const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
-    const chatKey = envId ? `${envId}:${threadId}` : null;
-    const title = cleanHumanThreadTitle(thread.title, { threadId, chatKey });
-    if (!title) continue;
-    if (chatKey && isSafeMapKey(chatKey)) {
-      titles[chatKey] = title;
+  for (let i = 0; i < threadShells.length; i += 1) {
+    const entry = extractThreadTitleEntry(threadShells[i]);
+    if (!entry) continue;
+    if (entry.chatKey) {
+      titles[entry.chatKey] = entry.title;
       count += 1;
     }
-    if (!Object.prototype.hasOwnProperty.call(titles, threadId)) {
-      titles[threadId] = title;
+    if (!Object.prototype.hasOwnProperty.call(titles, entry.threadId)) {
+      titles[entry.threadId] = entry.title;
       count += 1;
     }
   }
   const result = count > 0 ? titles : null;
   if (result) {
     PRE_SANITISED_THREAD_TITLES.add(result);
+    CACHED_STRING_RECORD_SIGNATURES.add(result);
   }
+  lastThreadTitlesState = { shells: threadShells, result };
   THREAD_TITLES_CACHE.set(threadShells, result);
   return result;
+}
+
+let lastProjectIconsMetaState = null;
+
+function sameProjectMetaById(nextMap, prevMap) {
+  if (nextMap === prevMap) return true;
+  if (!(nextMap instanceof Map) || !(prevMap instanceof Map) || nextMap.size !== prevMap.size) {
+    return false;
+  }
+  for (const [id, nextEntry] of nextMap.entries()) {
+    const prevEntry = prevMap.get(id);
+    if (
+      !prevEntry
+      || prevEntry.projectKey !== nextEntry.projectKey
+      || prevEntry.projectName !== nextEntry.projectName
+      || prevEntry.projectIconUrl !== nextEntry.projectIconUrl
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameStringRecord(nextRecord, prevRecord) {
+  if (nextRecord === prevRecord) return true;
+  if (!nextRecord || !prevRecord) return false;
+  const nextKeys = Object.keys(nextRecord);
+  const prevKeys = Object.keys(prevRecord);
+  if (nextKeys.length !== prevKeys.length) return false;
+  for (let i = 0; i < nextKeys.length; i += 1) {
+    const key = nextKeys[i];
+    if (
+      !Object.prototype.hasOwnProperty.call(prevRecord, key)
+      || prevRecord[key] !== nextRecord[key]
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function buildProjectIconsMetadata(
@@ -568,7 +1020,10 @@ export function buildProjectIconsMetadata(
     const iconUrl = resolveProjectEntryIconUrl(project, { faviconCache, resolvedFavicons, hostOrigin });
     if (project.id) {
       const metaEntry = { projectKey, projectName, projectIconUrl: iconUrl };
-      PROJECT_META_ICON_HASH.set(metaEntry, hashSingleString(iconUrl));
+      Object.defineProperty(metaEntry, PROJECT_META_ICON_HASH_SYM, {
+        value: hashSingleString(iconUrl),
+        enumerable: false,
+      });
       projectMetaById.set(String(project.id), metaEntry);
     }
     if (iconUrl) {
@@ -633,10 +1088,25 @@ export function buildProjectIconsMetadata(
     }
   }
 
-  const finalProjectIcons = iconCount > 0 ? projectIcons : null;
-  if (finalProjectIcons) {
-    PRE_SANITISED_PROJECT_ICONS.set(finalProjectIcons, hostOrigin ?? null);
+  const normalizedHostOrigin = hostOrigin ?? null;
+  let finalProjectIcons = iconCount > 0 ? projectIcons : null;
+  let finalProjectMetaById = projectMetaById;
+  if (lastProjectIconsMetaState && lastProjectIconsMetaState.hostOrigin === normalizedHostOrigin) {
+    if (sameProjectMetaById(projectMetaById, lastProjectIconsMetaState.projectMetaById)) {
+      finalProjectMetaById = lastProjectIconsMetaState.projectMetaById;
+    }
+    if (sameStringRecord(finalProjectIcons, lastProjectIconsMetaState.projectIcons)) {
+      finalProjectIcons = lastProjectIconsMetaState.projectIcons;
+    }
   }
+  if (finalProjectIcons) {
+    PRE_SANITISED_PROJECT_ICONS.set(finalProjectIcons, normalizedHostOrigin);
+  }
+  lastProjectIconsMetaState = {
+    hostOrigin: normalizedHostOrigin,
+    projectMetaById: finalProjectMetaById,
+    projectIcons: finalProjectIcons,
+  };
 
   const ambiguousNamesSet = new Set();
   for (const [nameLower, owners] of repoCanonicalByBasename.entries()) {
@@ -650,13 +1120,17 @@ export function buildProjectIconsMetadata(
   return {
     projectIconUrl: projectIconUrl ?? null,
     projectIcons: finalProjectIcons,
-    projectMetaById,
+    projectMetaById: finalProjectMetaById,
     ambiguousProjectNames,
   };
 }
 
 export function serialiseStringRecordSignature(record) {
   if (!record || typeof record !== "object") return "";
+  const isCacheable = CACHED_STRING_RECORD_SIGNATURES.has(record) || PRE_SANITISED_THREAD_TITLES.has(record);
+  if (isCacheable && THREAD_TITLES_SIGNATURE_CACHE.has(record)) {
+    return THREAD_TITLES_SIGNATURE_CACHE.get(record);
+  }
   const keys = Object.keys(record).sort();
   if (keys.length === 0) return "";
   const hasher = createStreamingHash();
@@ -665,7 +1139,38 @@ export function serialiseStringRecordSignature(record) {
     hasher.update(key);
     hasher.update(record[key]);
   }
-  return hasher.digest();
+  const sig = hasher.digest();
+  if (isCacheable) {
+    THREAD_TITLES_SIGNATURE_CACHE.set(record, sig);
+  }
+  return sig;
+}
+
+const THREAD_PROJ_ROW_CACHE = new WeakMap();
+let lastThreadProjectMetaState = null;
+
+function extractThreadProjectRow(thread) {
+  if (!thread || typeof thread !== "object") return null;
+  if (THREAD_PROJ_ROW_CACHE.has(thread)) {
+    return THREAD_PROJ_ROW_CACHE.get(thread);
+  }
+  let entry = null;
+  if (thread.projectId) {
+    const rawId = thread.id ?? thread.threadId;
+    const tid = typeof rawId === "string" ? rawId.trim() : "";
+    if (tid) {
+      const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
+      entry = { tid, envId, projectId: String(thread.projectId) };
+    }
+  }
+  THREAD_PROJ_ROW_CACHE.set(thread, entry);
+  return entry;
+}
+
+function sameThreadProjectRow(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.tid === b.tid && a.envId === b.envId && a.projectId === b.projectId;
 }
 
 export function buildThreadProjectMetaMap(threadShells, projectMetaById) {
@@ -681,19 +1186,42 @@ export function buildThreadProjectMetaMap(threadShells, projectMetaById) {
   if (byMeta && byMeta.has(projectMetaById)) {
     return byMeta.get(projectMetaById);
   }
-  const map = new Map();
-  for (const thread of threadShells) {
-    if (!thread || typeof thread !== "object" || !thread.projectId) continue;
-    const projMeta = projectMetaById.get(String(thread.projectId));
-    if (!projMeta) continue;
-    const tid = typeof (thread.id ?? thread.threadId) === "string" ? (thread.id ?? thread.threadId).trim() : "";
-    if (!tid) continue;
-    const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
-    if (envId) {
-      map.set(`${envId}:${tid}`, projMeta);
+  if (
+    lastThreadProjectMetaState
+    && lastThreadProjectMetaState.projectMetaById === projectMetaById
+    && lastThreadProjectMetaState.shells.length === threadShells.length
+  ) {
+    const prevShells = lastThreadProjectMetaState.shells;
+    let changed = false;
+    for (let i = 0; i < threadShells.length; i += 1) {
+      if (threadShells[i] === prevShells[i]) continue;
+      if (!sameThreadProjectRow(extractThreadProjectRow(threadShells[i]), extractThreadProjectRow(prevShells[i]))) {
+        changed = true;
+        break;
+      }
     }
-    if (!map.has(tid)) {
-      map.set(tid, projMeta);
+    if (!changed) {
+      const reused = lastThreadProjectMetaState.result;
+      lastThreadProjectMetaState = { shells: threadShells, projectMetaById, result: reused };
+      if (!byMeta) {
+        byMeta = new WeakMap();
+        THREAD_PROJECT_META_CACHE.set(threadShells, byMeta);
+      }
+      byMeta.set(projectMetaById, reused);
+      return reused;
+    }
+  }
+  const map = new Map();
+  for (let i = 0; i < threadShells.length; i += 1) {
+    const row = extractThreadProjectRow(threadShells[i]);
+    if (!row) continue;
+    const projMeta = projectMetaById.get(row.projectId);
+    if (!projMeta) continue;
+    if (row.envId) {
+      map.set(`${row.envId}:${row.tid}`, projMeta);
+    }
+    if (!map.has(row.tid)) {
+      map.set(row.tid, projMeta);
     }
   }
   let signature = "";
@@ -706,7 +1234,7 @@ export function buildThreadProjectMetaMap(threadShells, projectMetaById) {
       hasher.update(key);
       hasher.update(projMeta.projectKey ?? "");
       hasher.update(projMeta.projectName ?? "");
-      const cachedIconHash = PROJECT_META_ICON_HASH.get(projMeta);
+      const cachedIconHash = projMeta[PROJECT_META_ICON_HASH_SYM];
       hasher.update(
         typeof cachedIconHash === "string"
           ? cachedIconHash
@@ -716,6 +1244,7 @@ export function buildThreadProjectMetaMap(threadShells, projectMetaById) {
     signature = hasher.digest();
   }
   const result = { threadProjectMeta: map, threadProjectMetaSignature: signature };
+  lastThreadProjectMetaState = { shells: threadShells, projectMetaById, result };
   if (!byMeta) {
     byMeta = new WeakMap();
     THREAD_PROJECT_META_CACHE.set(threadShells, byMeta);
@@ -2062,103 +2591,145 @@ export function isThreadShellActive(thread) {
   return false;
 }
 
-/**
- * Collect the full thread chain (current thread + ancestors + descendants +
- * siblings sharing the same parent/root) from the host thread shells list,
- * preserving explicit environment IDs to isolate `envA:tid` from `envB:tid`.
- */
-export function collectThreadChainKeys(threadShells, {
-  chatKey = null,
-  threadId = null,
-  environmentId = null,
-} = {}) {
-  if (!Array.isArray(threadShells) || threadShells.length === 0) return [];
+const THREAD_LINEAGE_ROW_CACHE = new WeakMap();
+const THREAD_LINEAGE_GRAPH_CACHE = new WeakMap();
+let lastThreadLineageGraphState = null;
 
-  const nonEnvPrefix = (val) => (
+function nonEnvChainPrefix(val) {
+  return (
     val.startsWith("mcp:")
     || val.startsWith("thread:")
     || val.startsWith("t3-thread:")
     || val.startsWith("http:")
     || val.startsWith("https:")
   );
-  const parseRef = (raw, fallbackEnv = null) => {
-    if (typeof raw !== "string") return null;
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    const colonIdx = trimmed.indexOf(":");
-    if (colonIdx > 0 && colonIdx < trimmed.length - 1 && !nonEnvPrefix(trimmed)) {
-      const env = trimmed.slice(0, colonIdx).trim();
-      const bare = trimmed.slice(colonIdx + 1).trim();
-      if (env && bare) return { env, bare, full: `${env}:${bare}` };
+}
+
+function parseChainRef(raw, fallbackEnv = null) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx > 0 && colonIdx < trimmed.length - 1 && !nonEnvChainPrefix(trimmed)) {
+    const env = trimmed.slice(0, colonIdx).trim();
+    const bare = trimmed.slice(colonIdx + 1).trim();
+    if (env && bare) return { env, bare, full: `${env}:${bare}` };
+  }
+  const cleanEnv = typeof fallbackEnv === "string" && fallbackEnv.trim() ? fallbackEnv.trim() : null;
+  return {
+    env: cleanEnv,
+    bare: trimmed,
+    full: cleanEnv ? `${cleanEnv}:${trimmed}` : trimmed,
+  };
+}
+
+function extractThreadLineageRow(thread) {
+  if (!thread || typeof thread !== "object") return null;
+  if (THREAD_LINEAGE_ROW_CACHE.has(thread)) {
+    return THREAD_LINEAGE_ROW_CACHE.get(thread);
+  }
+  const id = typeof thread.id === "string"
+    ? thread.id.trim()
+    : (typeof thread.source?.id === "string" ? thread.source.id.trim() : "");
+  if (!id) {
+    THREAD_LINEAGE_ROW_CACHE.set(thread, null);
+    return null;
+  }
+  const env = typeof thread.environmentId === "string" && thread.environmentId.trim()
+    ? thread.environmentId.trim()
+    : (typeof thread.source?.environmentId === "string" && thread.source.environmentId.trim()
+      ? thread.source.environmentId.trim()
+      : null);
+  const ref = parseChainRef(id, env);
+  if (!ref) {
+    THREAD_LINEAGE_ROW_CACHE.set(thread, null);
+    return null;
+  }
+  const parentRefs = [];
+  const seen = new Set();
+  const push = (val, envHint = ref.env) => {
+    const pRef = parseChainRef(val, envHint);
+    if (!pRef) return;
+    const k = `${pRef.env ?? ""}\0${pRef.bare}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    parentRefs.push(pRef);
+  };
+  const delegatedCandidates = [
+    thread.delegatedFrom,
+    thread.source?.delegatedFrom,
+    thread.metadata?.delegatedFrom,
+    thread.source?.metadata?.delegatedFrom,
+  ];
+  for (const del of delegatedCandidates) {
+    if (typeof del === "string") {
+      push(del, ref.env);
+    } else if (del && typeof del === "object") {
+      const parentEnv = del.environmentId ?? del.parentEnvironmentId ?? ref.env;
+      const parentId = del.threadId ?? del.parentThreadId ?? del.id;
+      if (typeof parentId === "string") push(parentId, parentEnv);
     }
-    const cleanEnv = typeof fallbackEnv === "string" && fallbackEnv.trim() ? fallbackEnv.trim() : null;
-    return {
-      env: cleanEnv,
-      bare: trimmed,
-      full: cleanEnv ? `${cleanEnv}:${trimmed}` : trimmed,
-    };
-  };
-  const keyOf = (thread) => {
-    const id = typeof thread?.id === "string"
-      ? thread.id.trim()
-      : (typeof thread?.source?.id === "string" ? thread.source.id.trim() : "");
-    if (!id) return null;
-    const env = typeof thread?.environmentId === "string" && thread.environmentId.trim()
-      ? thread.environmentId.trim()
-      : (typeof thread?.source?.environmentId === "string" && thread.source.environmentId.trim()
-        ? thread.source.environmentId.trim()
-        : null);
-    return parseRef(id, env);
-  };
-  const extractParentRefs = (thread, childEnv) => {
-    const out = [];
-    const seen = new Set();
-    const push = (val, envHint = childEnv) => {
-      const ref = parseRef(val, envHint);
-      if (!ref) return;
-      const k = `${ref.env ?? ""}\0${ref.bare}`;
-      if (seen.has(k)) return;
-      seen.add(k);
-      out.push(ref);
-    };
-    const delegatedCandidates = [
-      thread?.delegatedFrom,
-      thread?.source?.delegatedFrom,
-      thread?.metadata?.delegatedFrom,
-      thread?.source?.metadata?.delegatedFrom,
-    ];
-    for (const del of delegatedCandidates) {
-      if (typeof del === "string") {
-        push(del, childEnv);
-      } else if (del && typeof del === "object") {
-        const parentEnv = del.environmentId ?? del.parentEnvironmentId ?? childEnv;
-        const parentId = del.threadId ?? del.parentThreadId ?? del.id;
-        if (typeof parentId === "string") push(parentId, parentEnv);
+  }
+  const directParents = [
+    thread.parentThreadId,
+    thread.parent_thread_id,
+    thread.source?.parentThreadId,
+    thread.source?.parent_thread_id,
+  ];
+  for (const p of directParents) {
+    if (typeof p === "string") push(p, ref.env);
+  }
+  const lineageCandidates = [
+    thread.lineage,
+    thread.source?.lineage,
+    thread.metadata?.lineage,
+    thread.source?.metadata?.lineage,
+  ];
+  for (const lin of lineageCandidates) {
+    if (!lin || typeof lin !== "object" || Array.isArray(lin)) continue;
+    const parentEnv = lin.parentEnvironmentId ?? ref.env;
+    if (typeof lin.parentThreadId === "string") push(lin.parentThreadId, parentEnv);
+    if (typeof lin.parent_thread_id === "string") push(lin.parent_thread_id, parentEnv);
+  }
+  const row = { ref, parentRefs };
+  THREAD_LINEAGE_ROW_CACHE.set(thread, row);
+  return row;
+}
+
+function sameThreadLineageRow(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.ref.full !== b.ref.full || a.ref.bare !== b.ref.bare || a.ref.env !== b.ref.env) return false;
+  if (a.parentRefs.length !== b.parentRefs.length) return false;
+  for (let i = 0; i < a.parentRefs.length; i += 1) {
+    if (a.parentRefs[i].full !== b.parentRefs[i].full || a.parentRefs[i].bare !== b.parentRefs[i].bare) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getThreadLineageGraph(threadShells) {
+  if (THREAD_LINEAGE_GRAPH_CACHE.has(threadShells)) {
+    return THREAD_LINEAGE_GRAPH_CACHE.get(threadShells);
+  }
+  if (lastThreadLineageGraphState && lastThreadLineageGraphState.shells.length === threadShells.length) {
+    const prevShells = lastThreadLineageGraphState.shells;
+    let lineageChanged = false;
+    for (let i = 0; i < threadShells.length; i += 1) {
+      if (threadShells[i] === prevShells[i]) continue;
+      if (!sameThreadLineageRow(extractThreadLineageRow(threadShells[i]), extractThreadLineageRow(prevShells[i]))) {
+        lineageChanged = true;
+        break;
       }
     }
-    const directParents = [
-      thread?.parentThreadId,
-      thread?.parent_thread_id,
-      thread?.source?.parentThreadId,
-      thread?.source?.parent_thread_id,
-    ];
-    for (const p of directParents) {
-      if (typeof p === "string") push(p, childEnv);
+    if (!lineageChanged) {
+      const reused = lastThreadLineageGraphState.graph;
+      lastThreadLineageGraphState = { shells: threadShells, graph: reused };
+      THREAD_LINEAGE_GRAPH_CACHE.set(threadShells, reused);
+      return reused;
     }
-    const lineageCandidates = [
-      thread?.lineage,
-      thread?.source?.lineage,
-      thread?.metadata?.lineage,
-      thread?.source?.metadata?.lineage,
-    ];
-    for (const lin of lineageCandidates) {
-      if (!lin || typeof lin !== "object" || Array.isArray(lin)) continue;
-      const parentEnv = lin.parentEnvironmentId ?? childEnv;
-      if (typeof lin.parentThreadId === "string") push(lin.parentThreadId, parentEnv);
-      if (typeof lin.parent_thread_id === "string") push(lin.parent_thread_id, parentEnv);
-    }
-    return out;
-  };
+  }
 
   const refsByFull = new Map();
   const refsByBare = new Map();
@@ -2173,19 +2744,25 @@ export function collectThreadChainKeys(threadShells, {
     childrenByFull.get(parentFull).add(childFull);
   };
 
-  const threadRefs = [];
-  for (const thread of threadShells) {
-    const ref = keyOf(thread);
-    if (!ref) continue;
+  const rows = [];
+  for (let i = 0; i < threadShells.length; i += 1) {
+    const row = extractThreadLineageRow(threadShells[i]);
+    if (!row) continue;
+    const { ref } = row;
     refsByFull.set(ref.full, ref);
-    if (!refsByBare.has(ref.bare)) refsByBare.set(ref.bare, []);
-    refsByBare.get(ref.bare).push(ref);
-    threadRefs.push({ thread, ref });
+    let bareList = refsByBare.get(ref.bare);
+    if (!bareList) {
+      bareList = [];
+      refsByBare.set(ref.bare, bareList);
+    }
+    bareList.push(ref);
+    rows.push(row);
   }
 
-  for (const { thread, ref } of threadRefs) {
-    const parentRefs = extractParentRefs(thread, ref.env);
-    for (const pRef of parentRefs) {
+  for (let i = 0; i < rows.length; i += 1) {
+    const { ref, parentRefs } = rows[i];
+    for (let j = 0; j < parentRefs.length; j += 1) {
+      const pRef = parentRefs[j];
       if (refsByFull.has(pRef.full)) {
         addEdge(pRef.full, ref.full);
         continue;
@@ -2204,12 +2781,36 @@ export function collectThreadChainKeys(threadShells, {
     }
   }
 
+  const graph = { refsByBare, parentsByFull, childrenByFull, chainCache: new Map() };
+  lastThreadLineageGraphState = { shells: threadShells, graph };
+  THREAD_LINEAGE_GRAPH_CACHE.set(threadShells, graph);
+  return graph;
+}
+
+/**
+ * Collect the full thread chain (current thread + ancestors + descendants +
+ * siblings sharing the same parent/root) from the host thread shells list,
+ * preserving explicit environment IDs to isolate `envA:tid` from `envB:tid`.
+ */
+export function collectThreadChainKeys(threadShells, {
+  chatKey = null,
+  threadId = null,
+  environmentId = null,
+} = {}) {
+  if (!Array.isArray(threadShells) || threadShells.length === 0) return [];
   const activeInputRefs = [
-    parseRef(chatKey, environmentId),
-    parseRef(threadId, environmentId),
+    parseChainRef(chatKey, environmentId),
+    parseChainRef(threadId, environmentId),
   ].filter(Boolean);
   if (activeInputRefs.length === 0) return [];
 
+  const graph = getThreadLineageGraph(threadShells);
+  const queryKey = `${chatKey ?? ""}\0${threadId ?? ""}\0${environmentId ?? ""}`;
+  if (graph.chainCache.has(queryKey)) {
+    return graph.chainCache.get(queryKey);
+  }
+
+  const { refsByBare, parentsByFull, childrenByFull } = graph;
   const seeds = new Set();
   for (const input of activeInputRefs) {
     seeds.add(input.full);
@@ -2225,8 +2826,8 @@ export function collectThreadChainKeys(threadShells, {
   // all descendants and siblings sharing any ancestor/parent/root.
   const ancestors = new Set(seeds);
   const upQueue = [...seeds];
-  while (upQueue.length > 0) {
-    const current = upQueue.shift();
+  for (let idx = 0; idx < upQueue.length; idx += 1) {
+    const current = upQueue[idx];
     const parents = parentsByFull.get(current);
     if (!parents) continue;
     for (const p of parents) {
@@ -2239,8 +2840,8 @@ export function collectThreadChainKeys(threadShells, {
 
   const chain = new Set(ancestors);
   const downQueue = [...ancestors];
-  while (downQueue.length > 0) {
-    const current = downQueue.shift();
+  for (let idx = 0; idx < downQueue.length; idx += 1) {
+    const current = downQueue[idx];
     const children = childrenByFull.get(current);
     if (!children) continue;
     for (const c of children) {
@@ -2251,9 +2852,12 @@ export function collectThreadChainKeys(threadShells, {
     }
   }
 
-  // Remove pure active seed keys? Keeping them in chain is harmless and ensures
-  // callers always have the complete chain; filter empty strings only.
-  return [...chain].filter(Boolean);
+  const result = [...chain].filter(Boolean);
+  if (graph.chainCache.size >= 64) {
+    graph.chainCache.clear();
+  }
+  graph.chainCache.set(queryKey, result);
+  return result;
 }
 
 function resolveCurrentThreadShell(threadShells, { chatKey = null, threadId = null, environmentId = null } = {}) {
@@ -4909,6 +5513,7 @@ export function ComposerWidgetSlot({
   openThread = undefined,
   now = () => Date.now(),
   untaggedStateGraceMs = DEFAULT_UNTAGGED_STATE_GRACE_MS,
+  faviconSettleTimeoutMs = FAVICON_SUBSCRIPTION_SETTLE_TIMEOUT_MS,
 }) {
   const { useCallback, useEffect, useRef, useState, useSyncExternalStore } = React;
   const useMemoHook = typeof React.useMemo === "function" ? React.useMemo : (factory) => factory();
@@ -4925,6 +5530,34 @@ export function ComposerWidgetSlot({
   const [faviconRevision, setFaviconRevision] = useState(0);
   const resolvedFaviconsRef = useRef(new Map());
   const lastKnownThreadIdentityRef = useRef({ key: null, provider: null, model: null });
+  // Keep large per-render snapshots (projects, threadShells, contexts) on a mutable ref
+  // so V8 never context-allocates them into the shared closure scope retained by useCallback.
+  const latestRenderDataRef = useRef({
+    projects: EMPTY_LIST,
+    threadShells: EMPTY_LIST,
+    activeProject: null,
+    explicitThreadTitles: null,
+    explicitProjectIcons: null,
+    faviconTargets: EMPTY_LIST,
+    projectMetaById: null,
+    baseContext: null,
+    context: null,
+    hostedDefaultWidgets: EMPTY_LIST,
+    pendingBackgroundTasks: null,
+    projectedSubagents: null,
+    childSubagentShells: null,
+    reopenedRemoteTaskIds: null,
+    shellPendingBgTasks: null,
+  });
+  latestRenderDataRef.current.projects = projects;
+  latestRenderDataRef.current.threadShells = threadShells;
+  latestRenderDataRef.current.activeProject = activeProject;
+  latestRenderDataRef.current.explicitThreadTitles = explicitThreadTitles;
+  latestRenderDataRef.current.explicitProjectIcons = explicitProjectIcons;
+  latestRenderDataRef.current.pendingBackgroundTasks = pendingBackgroundTasks;
+  latestRenderDataRef.current.projectedSubagents = projectedSubagents;
+  latestRenderDataRef.current.childSubagentShells = childSubagentShells;
+  latestRenderDataRef.current.reopenedRemoteTaskIds = reopenedRemoteTaskIds;
 
   useEffect(() => {
     if (!faviconCache || typeof faviconCache.hydrate !== "function") return undefined;
@@ -4940,31 +5573,47 @@ export function ComposerWidgetSlot({
   }, [faviconCache]);
 
   const faviconTargets = useMemoHook(() => {
-    const list = Array.isArray(projects) ? projects : EMPTY_LIST;
+    const renderData = latestRenderDataRef.current;
+    const list = Array.isArray(renderData.projects) ? renderData.projects : EMPTY_LIST;
+    const currentActiveProject = renderData.activeProject;
     const byKey = new Map();
-    const candidates = activeProject ? [activeProject, ...list] : list;
+    const withFaviconPath = [];
+    const withoutFaviconPath = [];
+    const candidates = currentActiveProject ? [currentActiveProject, ...list] : list;
     for (const proj of candidates) {
       if (!proj || typeof proj !== "object" || !proj.environmentId || !proj.workspaceRoot) continue;
       const key = projectFaviconCacheKey(proj);
-      if (key && !byKey.has(key)) byKey.set(key, proj);
+      if (!key || byKey.has(key)) continue;
+      byKey.set(key, proj);
+      if (proj === currentActiveProject) {
+        withFaviconPath.unshift(proj);
+      } else if (typeof proj.faviconPath === "string" && proj.faviconPath.trim()) {
+        withFaviconPath.push(proj);
+      } else {
+        withoutFaviconPath.push(proj);
+      }
     }
-    return [...byKey.values()];
+    return withFaviconPath.length > 0 && withoutFaviconPath.length > 0
+      ? [...withFaviconPath, ...withoutFaviconPath]
+      : (withFaviconPath.length > 0 ? withFaviconPath : withoutFaviconPath);
   }, [projects, activeProject]);
+  latestRenderDataRef.current.faviconTargets = faviconTargets;
 
   const faviconTargetsSignature = useMemoHook(
-    () => faviconTargets.map(projectFaviconCacheKey).join("\n"),
+    () => latestRenderDataRef.current.faviconTargets.map(projectFaviconCacheKey).join("\n"),
     [faviconTargets],
   );
 
   useEffect(() => {
-    const activeKeys = new Set(faviconTargets.map(projectFaviconCacheKey).filter(Boolean));
+    const currentTargets = latestRenderDataRef.current.faviconTargets;
+    const activeKeys = new Set(currentTargets.map(projectFaviconCacheKey).filter(Boolean));
     for (const existingKey of [...resolvedFaviconsRef.current.keys()]) {
       if (!activeKeys.has(existingKey)) {
         resolvedFaviconsRef.current.delete(existingKey);
       }
     }
     if (
-      faviconTargets.length === 0
+      currentTargets.length === 0
       || typeof faviconAtomFamily !== "function"
       || !atomRegistry
       || typeof atomRegistry.subscribe !== "function"
@@ -4975,7 +5624,6 @@ export function ComposerWidgetSlot({
     let initialSync = true;
     let initialChanged = false;
     let batchTimer = null;
-    const unsubs = [];
     const hostOrigin = typeof globalThis.window?.location?.origin === "string"
       ? globalThis.window.location.origin
       : null;
@@ -4993,39 +5641,24 @@ export function ComposerWidgetSlot({
       }, FAVICON_REVISION_BATCH_MS);
     };
 
-    const recordUrl = (key, rawValue) => {
+    const recordUrl = (key, safeUrl) => {
       if (cancelled) return;
-      const rawUrl = typeof rawValue === "string"
-        ? rawValue
-        : typeof rawValue?.dataUrl === "string"
-          ? rawValue.dataUrl
-          : null;
-      const nextUrl = resolveEmbedSafeIconUrl(rawUrl, hostOrigin);
-      const changed = setBoundedFaviconEntry(resolvedFaviconsRef.current, key, nextUrl);
+      const changed = setBoundedFaviconEntry(resolvedFaviconsRef.current, key, safeUrl);
       if (!changed) return;
       scheduleRevisionBump();
     };
 
-    for (const proj of faviconTargets) {
-      const key = projectFaviconCacheKey(proj);
-      try {
-        const atom = faviconAtomFamily({
-          environmentId: proj.environmentId,
-          cwd: proj.workspaceRoot,
-          faviconPath: proj.faviconPath ?? null,
-        });
-        if (!atom) continue;
-        if (typeof atomRegistry.get === "function") {
-          recordUrl(key, atomRegistry.get(atom));
-        }
-        const unsub = atomRegistry.subscribe(atom, (nextValue) => {
-          recordUrl(key, nextValue);
-        });
-        if (typeof unsub === "function") unsubs.push(unsub);
-      } catch {
-        // Ignore individual favicon atom errors.
-      }
-    }
+    const coordinator = getFaviconSubscriptionCoordinator(atomRegistry);
+    const release = coordinator.acquire({
+      targets: currentTargets,
+      activeKeys,
+      faviconCache,
+      faviconAtomFamily,
+      hostOrigin,
+      onUrl: recordUrl,
+      settleTimeoutMs: faviconSettleTimeoutMs,
+    });
+
     initialSync = false;
     if (initialChanged && !cancelled) {
       setFaviconRevision((n) => n + 1);
@@ -5036,15 +5669,9 @@ export function ComposerWidgetSlot({
         clearTimeout(batchTimer);
         batchTimer = null;
       }
-      for (const unsub of unsubs) {
-        try {
-          unsub();
-        } catch {
-          // Ignore unsubscribe errors.
-        }
-      }
+      release();
     };
-  }, [faviconTargetsSignature, faviconAtomFamily, atomRegistry]);
+  }, [faviconTargetsSignature, faviconCache, faviconAtomFamily, atomRegistry, faviconSettleTimeoutMs]);
 
   const subscribeTheme = useCallback((listener) => themeStore.subscribe(listener), [themeStore]);
   const getThemeSnapshot = useCallback(
@@ -5259,9 +5886,10 @@ export function ComposerWidgetSlot({
     threadTitles,
     threadTitlesSignature,
   } = useMemoHook(() => {
-    const computed = explicitThreadTitles && typeof explicitThreadTitles === "object"
-      ? explicitThreadTitles
-      : buildThreadTitlesMap(threadShells);
+    const renderData = latestRenderDataRef.current;
+    const computed = renderData.explicitThreadTitles && typeof renderData.explicitThreadTitles === "object"
+      ? renderData.explicitThreadTitles
+      : buildThreadTitlesMap(renderData.threadShells);
     return {
       threadTitles: computed,
       threadTitlesSignature: serialiseStringRecordSignature(computed),
@@ -5275,16 +5903,17 @@ export function ComposerWidgetSlot({
     projectMetaById,
     ambiguousProjectNames,
   } = useMemoHook(() => {
-    const meta = buildProjectIconsMetadata(projects, {
+    const renderData = latestRenderDataRef.current;
+    const meta = buildProjectIconsMetadata(renderData.projects, {
       faviconCache,
       resolvedFavicons: resolvedFaviconsRef.current,
       hostOrigin,
-      activeProject,
+      activeProject: renderData.activeProject,
       activeProjectKey: resolvedProjectKey,
       activeProjectName: projectName,
     });
-    const mergedIcons = explicitProjectIcons && typeof explicitProjectIcons === "object"
-      ? explicitProjectIcons
+    const mergedIcons = renderData.explicitProjectIcons && typeof renderData.explicitProjectIcons === "object"
+      ? renderData.explicitProjectIcons
       : meta.projectIcons;
     const resolvedIconUrl = resolveEmbedSafeIconUrl(explicitProjectIconUrl, hostOrigin)
       ?? meta.projectIconUrl
@@ -5309,12 +5938,16 @@ export function ComposerWidgetSlot({
     explicitProjectIcons,
     explicitProjectIconUrl,
   ]);
+  latestRenderDataRef.current.projectMetaById = projectMetaById;
 
   const {
     threadProjectMeta,
     threadProjectMetaSignature,
   } = useMemoHook(
-    () => buildThreadProjectMetaMap(threadShells, projectMetaById),
+    () => buildThreadProjectMetaMap(
+      latestRenderDataRef.current.threadShells,
+      latestRenderDataRef.current.projectMetaById,
+    ),
     [threadShells, projectMetaById],
   );
 
@@ -5353,11 +5986,12 @@ export function ComposerWidgetSlot({
     : isWorking || (currentShell ? isThreadShellActive(currentShell) : null);
 
   const threadChainKeys = useMemoHook(
-    () => collectThreadChainKeys(threadShells, { chatKey, threadId, environmentId }),
+    () => collectThreadChainKeys(latestRenderDataRef.current.threadShells, { chatKey, threadId, environmentId }),
     [threadShells, chatKey, threadId, environmentId],
   );
 
   const projectAliases = useMemoHook(() => {
+    const currentActiveProject = latestRenderDataRef.current.activeProject;
     const out = [];
     const seen = new Set();
     const add = (val) => {
@@ -5369,12 +6003,12 @@ export function ComposerWidgetSlot({
       seen.add(lower);
       out.push(trimmed);
     };
-    if (activeProject && typeof activeProject === "object") {
-      for (const slug of repoSlugsForProjectEntry(activeProject)) add(slug);
-      add(activeProject.slug);
-      add(activeProject.repo);
-      add(activeProject.name);
-      add(activeProject.title);
+    if (currentActiveProject && typeof currentActiveProject === "object") {
+      for (const slug of repoSlugsForProjectEntry(currentActiveProject)) add(slug);
+      add(currentActiveProject.slug);
+      add(currentActiveProject.repo);
+      add(currentActiveProject.name);
+      add(currentActiveProject.title);
     }
     add(resolvedProjectKey);
     add(deriveProjectKey(null, workspacePath));
@@ -5469,16 +6103,78 @@ export function ComposerWidgetSlot({
   const isHostedInsetVoice = Boolean(
     !hasNativeBottomPill && hostedPaneId && voiceDockActive && voiceJoinMode === "inset" && hasReservedVoiceSlot,
   );
-  const context = {
-    ...baseContext,
+  latestRenderDataRef.current.baseContext = baseContext;
+  const context = useMemoHook(() => ({
+    ...latestRenderDataRef.current.baseContext,
     voiceJoined: isVoiceJoinCandidate,
     voiceJoinMode,
     voiceDockWidth: voiceJoinMode === "inset" ? measuredVoiceDockWidth : null,
-  };
+  }), [
+    chatKey,
+    threadId,
+    environmentId,
+    workspacePath,
+    resolvedProjectKey,
+    projectAliases,
+    projectName,
+    projectIconUrl,
+    threadTitle,
+    threadTitles,
+    threadTitlesSignature,
+    projectIcons,
+    projectIconsSignature,
+    threadProjectMeta,
+    threadProjectMetaSignature,
+    resolvedIsThreadRunning,
+    currentActivity,
+    threadChainKeys,
+    scope,
+    theme,
+    voiceDockActive,
+    pinnedWidgetIdsKey,
+    isVoiceJoinCandidate,
+    voiceJoinMode,
+    measuredVoiceDockWidth,
+  ]);
+  latestRenderDataRef.current.context = context;
+
+  const shellPendingBgTasks = currentShell?.pendingBackgroundTasks ?? null;
+  latestRenderDataRef.current.shellPendingBgTasks = shellPendingBgTasks;
+  const shellRunningSubagentCount = currentShell?.runningSubagentCount;
+  const shellTurnStatus = currentShell?.runtime?.status;
+  const nativePillContext = useMemoHook(() => {
+    const renderData = latestRenderDataRef.current;
+    return {
+      ...renderData.context,
+      pendingBackgroundTasks: [
+        ...(renderData.shellPendingBgTasks ?? []),
+        ...(renderData.pendingBackgroundTasks ?? []),
+      ],
+      projectedSubagents: renderData.projectedSubagents,
+      childSubagentShells: renderData.childSubagentShells,
+      reopenedRemoteTaskIds: renderData.reopenedRemoteTaskIds,
+      runningSubagentCount: shellRunningSubagentCount,
+      turnStatus: shellTurnStatus,
+      provider: resolvedThreadProvider,
+      model: resolvedThreadModel,
+    };
+  }, [
+    context,
+    shellPendingBgTasks,
+    pendingBackgroundTasks,
+    projectedSubagents,
+    childSubagentShells,
+    reopenedRemoteTaskIds,
+    shellRunningSubagentCount,
+    shellTurnStatus,
+    resolvedThreadProvider,
+    resolvedThreadModel,
+  ]);
 
   const hostedDefaultWidgets = hostedPaneId
     ? slotWidgets.filter((widget) => widget.kind === "url" && widget.isDefault && (showLegacyMomentoPill || !isMomentoBottomPillWidget(widget)))
     : EMPTY_LIST;
+  latestRenderDataRef.current.hostedDefaultWidgets = hostedDefaultWidgets;
   const hostedWidgetSignature = hostedDefaultWidgets
     .map((widget) => `${widget.widgetId}:${widget.urlTemplate ?? widget.url}`)
     .join("\n");
@@ -5492,10 +6188,11 @@ export function ComposerWidgetSlot({
 
   useLayoutEffectHook(() => {
     if (!hostedPaneId || !warmEmbedRegistry) return;
+    const renderData = latestRenderDataRef.current;
     warmEmbedRegistry.registerSlot(hostedPaneId, {
       chatKey,
-      context,
-      widgets: hostedDefaultWidgets,
+      context: renderData.context,
+      widgets: renderData.hostedDefaultWidgets,
       openThread,
       placeholders: new Map(placeholderRefs.current),
       transcriptOpen: Boolean(voiceDockActive && transcriptOpen),
@@ -5570,12 +6267,14 @@ export function ComposerWidgetSlot({
       : (voiceJoinMode === "side" && joinedPillWidth ? "side" : "none");
   const voiceJoined = domVoiceJoinMode !== "none";
 
-  const widgetChildren = slotWidgets.flatMap((widget) => {
+  const widgetChildren = [];
+  for (const widget of slotWidgets) {
+    const widgetId = widget.widgetId;
     const isMomentoPill = isMomentoBottomPillWidget(widget);
     const shouldMountLegacy = !isMomentoPill || showLegacyMomentoPill;
     let legacyNode = null;
     if (shouldMountLegacy && widget.kind === "url" && widget.isDefault && hostedPaneId) {
-      const cached = embedStateCache?.get?.(chatKey, widget.widgetId) ?? null;
+      const cached = embedStateCache?.get?.(chatKey, widgetId) ?? null;
       const isVisible = Boolean(cached?.visible);
       const collapsedHeight = Number.isFinite(cached?.collapsedHeight) && cached.collapsedHeight > 0
         ? Math.min(360, cached.collapsedHeight)
@@ -5584,23 +6283,23 @@ export function ComposerWidgetSlot({
       legacyNode = jsx("div", {
         ref: (el) => {
           if (el) {
-            placeholderRefs.current.set(widget.widgetId, el);
+            placeholderRefs.current.set(widgetId, el);
           } else {
-            placeholderRefs.current.delete(widget.widgetId);
+            placeholderRefs.current.delete(widgetId);
           }
-          warmEmbedRegistry?.setPlaceholder?.(hostedPaneId, chatKey, widget.widgetId, el);
+          warmEmbedRegistry?.setPlaceholder?.(hostedPaneId, chatKey, widgetId, el);
         },
         className: "t3-composer-embed-placeholder",
-        "data-t3-composer-embed-placeholder": widget.widgetId,
-        "data-t3-composer-embed-id": widget.widgetId,
+        "data-t3-composer-embed-placeholder": widgetId,
+        "data-t3-composer-embed-id": widgetId,
         "data-pill-kind": isMomentoPill ? "legacy-iframe" : undefined,
-        "data-t3-pill-container": isMomentoPill ? `legacy-iframe:${widget.widgetId}` : undefined,
+        "data-t3-pill-container": isMomentoPill ? `legacy-iframe:${widgetId}` : undefined,
         "data-visible": isVisible ? "true" : "false",
         "aria-hidden": true,
         style: {
           height: `${reservedHeight}px`,
         },
-      }, `embed-placeholder:${widget.widgetId}`);
+      }, `embed-placeholder:${widgetId}`);
     } else if (shouldMountLegacy && widget.kind === "url") {
       legacyNode = jsx(EmbedWidgetFrame, {
         React,
@@ -5608,15 +6307,15 @@ export function ComposerWidgetSlot({
         widget,
         context,
         onVisibilityChange: handleVisibilityChange,
-        onUnpin: widget.isDefault ? null : () => pinnedStore.unpin(chatKey, widget.widgetId),
-        onToggle: widget.isDefault ? null : () => pinnedStore.toggleCollapsed(chatKey, widget.widgetId),
+        onUnpin: widget.isDefault ? null : () => pinnedStore.unpin(chatKey, widgetId),
+        onToggle: widget.isDefault ? null : () => pinnedStore.toggleCollapsed(chatKey, widgetId),
         openThread,
         embedStateCache,
         voiceDockStore,
         hostApprovalsStore,
         now,
         untaggedStateGraceMs,
-      }, widget.isDefault ? `embed:default:${widget.widgetId}` : `embed:${chatKey}:${widget.widgetId}`);
+      }, widget.isDefault ? `embed:default:${widgetId}` : `embed:${chatKey}:${widgetId}`);
     }
 
     if (isMomentoPill) {
@@ -5624,20 +6323,10 @@ export function ComposerWidgetSlot({
       const nativeNode = jsx(NativeBottomPill, {
         React,
         jsx,
-        widgetId: widget.widgetId,
+        widgetId,
         momentoOrigin: extractMomentoOriginFromWidget(widget),
         // Keep host work out of the shared context sent to embedded widgets.
-        context: {
-          ...context,
-          pendingBackgroundTasks: [...(currentShell?.pendingBackgroundTasks ?? []), ...(pendingBackgroundTasks ?? [])],
-          projectedSubagents,
-          childSubagentShells,
-          reopenedRemoteTaskIds,
-          runningSubagentCount: currentShell?.runningSubagentCount,
-          turnStatus: currentShell?.runtime?.status,
-          provider: resolvedThreadProvider,
-          model: resolvedThreadModel,
-        },
+        context: nativePillContext,
         hostApprovalsStore,
         voiceDockStore,
         attentionStore,
@@ -5647,24 +6336,27 @@ export function ComposerWidgetSlot({
         transcriptOpen: isPrimaryNative ? transcriptOpen : false,
         onVoiceDockKeyDown: isPrimaryNative ? handleVoiceDockKeyDown : null,
         onVisibilityChange: handleNativeVisibilityChange,
-      }, `native-pill:${widget.widgetId}`);
+      }, `native-pill:${widgetId}`);
       // Stack original Momento iframe pill ABOVE NativeBottomPill so the iframe's
       // upward-growing warm overlay never covers the native pill below it.
-      return legacyNode ? [legacyNode, nativeNode] : [nativeNode];
+      if (legacyNode) widgetChildren.push(legacyNode);
+      widgetChildren.push(nativeNode);
+      continue;
     }
 
     if (legacyNode) {
-      return [legacyNode];
+      widgetChildren.push(legacyNode);
+      continue;
     }
 
-    return [jsx(PinnedWidgetCard, {
+    widgetChildren.push(jsx(PinnedWidgetCard, {
       jsx,
       widget,
       theme,
-      onToggle: () => pinnedStore.toggleCollapsed(chatKey, widget.widgetId),
-      onUnpin: () => pinnedStore.unpin(chatKey, widget.widgetId),
-    }, `pinned:${widget.widgetId}`)];
-  });
+      onToggle: () => pinnedStore.toggleCollapsed(chatKey, widgetId),
+      onUnpin: () => pinnedStore.unpin(chatKey, widgetId),
+    }, `pinned:${widgetId}`));
+  }
 
   return jsx("div", {
     ref: slotElementRef,
