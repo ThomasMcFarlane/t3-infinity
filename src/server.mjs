@@ -42,8 +42,15 @@ const {
   SIGNING_KEY_FILE, T3_INFINITY_CONFIG_FILE, T3_INFINITY_DEFAULT_WIDGETS, T3_INFINITY_RIGHT_PANELS,
   T3_INFINITY_PERF_REPORT_URL, T3_INFINITY_TELEMETRY_URL, T3_INFINITY_RUNTIME_VERSIONS_URL,
   T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM, T3_INFINITY_RUNTIME_VERSIONS_TOKEN,
-  T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TOKEN, TELEMETRY_ORIGIN,
+  T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TOKEN, T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS,
+  T3_INFINITY_RUNTIME_VERSIONS_STALE_MS, T3_INFINITY_RUNTIME_VERSIONS_CACHE_TTL_MS,
+  T3_INFINITY_RUNTIME_VERSIONS_REFRESH_INTERVAL_MS, TELEMETRY_ORIGIN,
 } = process.env;
+function parseOptionalPositiveMs(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const parsed = Number(raw.trim());
+  return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : undefined;
+}
 const rawDrainGrace = typeof DRAIN_GRACE_MS === "string" ? DRAIN_GRACE_MS.trim() : "";
 const parsedDrainGraceMs = rawDrainGrace === "" ? Number.NaN : Number(rawDrainGrace);
 const drainGraceMs = Number.isFinite(parsedDrainGraceMs) && parsedDrainGraceMs >= 0
@@ -153,12 +160,19 @@ const runtimeVersionsAuthToken = typeof T3_INFINITY_RUNTIME_VERSIONS_TOKEN === "
   : "";
 const handleRuntimeVersionsProxyRequest = createRuntimeVersionsProxyHandler({
   upstreams: parseUpstreamUrls(T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM),
+  cacheTtlMs: parseOptionalPositiveMs(T3_INFINITY_RUNTIME_VERSIONS_CACHE_TTL_MS),
+  staleWhileRevalidateMs: parseOptionalPositiveMs(T3_INFINITY_RUNTIME_VERSIONS_STALE_MS),
+  upstreamTimeoutMs: parseOptionalPositiveMs(T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS),
+  backgroundRefreshIntervalMs: parseOptionalPositiveMs(T3_INFINITY_RUNTIME_VERSIONS_REFRESH_INTERVAL_MS),
   authToken: runtimeVersionsAuthToken,
   upstreamToken: T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TOKEN ?? "",
   countStatus: count,
   isDraining: () => draining,
   allowedOrigins: [TELEMETRY_ORIGIN, PERF_REPORT_ORIGIN].filter(Boolean),
 });
+if (runtimeVersionsAuthToken) {
+  handleRuntimeVersionsProxyRequest.startBackgroundRefresh?.();
+}
 
 function count(status) {
   requests.set(status, (requests.get(status) ?? 0) + 1);
@@ -572,6 +586,7 @@ function beginGracefulShutdown() {
   if (draining) return;
   draining = true;
   stopPolling?.();
+  handleRuntimeVersionsProxyRequest.stopBackgroundRefresh?.();
   // Release long-lived watches before draining asset requests. Desktop controls
   // whether a successful reconnect reloads the window.
   clearInterval(heartbeat);

@@ -5289,7 +5289,11 @@ const APPROVAL_ACTION_LABELS = Object.freeze({
   pod_raise: "Pod raise",
   host_raise: "Host raise",
   ssh_lease: "SSH lease",
+  ssh_approval: "SSH approval",
+  host_ssh: "Host SSH",
+  host_ssh_approval: "Host SSH approval",
   access_grant: "Access grant",
+  access_approval: "Access approval",
   secret_request: "Secret request",
 });
 
@@ -5302,7 +5306,7 @@ const GRANT_SCOPE_LABELS = Object.freeze({
 export function formatActionBadge(action) {
   if (typeof action !== "string" || !action.trim()) return "Approval";
   const key = action.trim();
-  if (APPROVAL_ACTION_LABELS[key]) return APPROVAL_ACTION_LABELS[key];
+  if (Object.hasOwn(APPROVAL_ACTION_LABELS, key)) return APPROVAL_ACTION_LABELS[key];
   const cleaned = key.replace(/[._-]+/g, " ");
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
@@ -5310,7 +5314,7 @@ export function formatActionBadge(action) {
 export function formatGrantScope(scope) {
   if (typeof scope !== "string" || !scope.trim()) return null;
   const key = scope.trim();
-  if (GRANT_SCOPE_LABELS[key]) return GRANT_SCOPE_LABELS[key];
+  if (Object.hasOwn(GRANT_SCOPE_LABELS, key)) return GRANT_SCOPE_LABELS[key];
   const cleaned = key.replace(/[._-]+/g, " ");
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }

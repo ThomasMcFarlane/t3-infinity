@@ -19,25 +19,64 @@ MAIN_TOOLTIP_CHILDREN_REPLACEMENT = (
     "(0,Q.jsx)(TrialRuntimeTooltipSummary,{threadId:n.id,environmentId:n.environmentId})]})"
 )
 
-# In ChatView-*.js, zF renders the Context section and iL renders the
-# ordered Thread Details blocks. We render the Runtime section directly
-# below the Context block (wrapping both in a fragment inside the same
-# `context` slot so it always appears directly below `Context` regardless
-# of upstream's saved block order).
-CHAT_DETAILS_DEF_ANCHOR = "function zF(e){"
-CHAT_DETAILS_DEF_REPLACEMENT = (
-    "const TrialRuntimeDetailsSection=createRuntimeDetailsComponent(Z,$.jsx,$.jsxs,_F);\n"
+# In ChatView-*.js, PP renders the Thread Details panel in inline (<aside>)
+# and popover (<div>) modes. Render TrialRuntimeDetailsSection as its own
+# separate rounded glass card directly below the native Thread Info card
+# with a small gap (mo-kaj2gq), instead of inside the native card's Context slot.
+CHAT_DETAILS_DEF_ANCHOR_0117 = "function zF(e){"
+CHAT_DETAILS_DEF_REPLACEMENT_0117 = (
+    "const TrialRuntimeDetailsSection=createRuntimeDetailsComponent(Z,$.jsx,$.jsxs,null);\n"
     "function zF(e){"
 )
 
-CHAT_DETAILS_CONTEXT_ANCHOR = (
-    "context:n.context&&e.usage.contextWindow?(0,$.jsx)(zF,{usage:e.usage.contextWindow}):null,"
+CHAT_DETAILS_INLINE_ANCHOR_0117 = (
+    '(0,$.jsx)(`aside`,{...d,"data-workspace-focus-key":`details:${n.environmentId}:${n.threadId}`,'
+    'className:G(`absolute z-20`,g>0&&`transition-[top] duration-150 ease-out motion-reduce:transition-none`),'
+    'style:{right:m.right,top:m.y,width:m.width,maxHeight:O},"data-density":k,'
+    '"data-thread-details-panel":`inline`,children:K})'
 )
-CHAT_DETAILS_CONTEXT_REPLACEMENT = (
-    "context:(0,$.jsxs)($.Fragment,{children:["
-    "n.context&&e.usage.contextWindow?(0,$.jsx)(zF,{usage:e.usage.contextWindow}):null,"
-    "!e.draftId&&e.threadId?(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:e.threadId,environmentId:e.environmentId}):null"
-    "]}),"
+CHAT_DETAILS_INLINE_REPLACEMENT_0117 = (
+    '(0,$.jsxs)(`aside`,{...d,"data-workspace-focus-key":`details:${n.environmentId}:${n.threadId}`,'
+    'className:G(`t3-rt-panel-stack absolute z-20 flex flex-col gap-2`,g>0&&`transition-[top] duration-150 ease-out motion-reduce:transition-none`),'
+    'style:{right:m.right,top:m.y,width:m.width,maxHeight:O},"data-density":k,'
+    '"data-thread-details-panel":`inline`,children:[K,'
+    '!n.draftId&&n.threadId?(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:n.threadId,environmentId:n.environmentId}):null]})'
+)
+
+CHAT_DETAILS_POPOVER_ANCHOR_0117 = (
+    '(0,$.jsx)(`div`,{"data-density":k,"data-thread-details-panel":`popover`,children:K})'
+)
+CHAT_DETAILS_POPOVER_REPLACEMENT_0117 = (
+    '(0,$.jsxs)(`div`,{className:`t3-rt-panel-stack flex flex-col gap-2`,"data-density":k,"data-thread-details-panel":`popover`,children:[K,'
+    '!n.draftId&&n.threadId?(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:n.threadId,environmentId:n.environmentId}):null]})'
+)
+
+CHAT_DETAILS_DEF_ANCHOR_0119 = "function yF(e){"
+CHAT_DETAILS_DEF_REPLACEMENT_0119 = (
+    "const TrialRuntimeDetailsSection=createRuntimeDetailsComponent(Z,$.jsx,$.jsxs,null);\n"
+    "function yF(e){"
+)
+
+CHAT_DETAILS_INLINE_ANCHOR_0119 = (
+    '(0,$.jsx)(`aside`,{...d,"data-workspace-focus-key":`details:${n.environmentId}:${n.threadId}`,'
+    'className:Ds(`absolute z-20`,g>0&&`transition-[top] duration-150 ease-out motion-reduce:transition-none`),'
+    'style:{right:m.right,top:m.y,width:m.width,maxHeight:O},"data-density":k,'
+    '"data-thread-details-panel":`inline`,children:G})'
+)
+CHAT_DETAILS_INLINE_REPLACEMENT_0119 = (
+    '(0,$.jsxs)(`aside`,{...d,"data-workspace-focus-key":`details:${n.environmentId}:${n.threadId}`,'
+    'className:Ds(`t3-rt-panel-stack absolute z-20 flex flex-col gap-2`,g>0&&`transition-[top] duration-150 ease-out motion-reduce:transition-none`),'
+    'style:{right:m.right,top:m.y,width:m.width,maxHeight:O},"data-density":k,'
+    '"data-thread-details-panel":`inline`,children:[G,'
+    '!n.draftId&&n.threadId?(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:n.threadId,environmentId:n.environmentId}):null]})'
+)
+
+CHAT_DETAILS_POPOVER_ANCHOR_0119 = (
+    '(0,$.jsx)(`div`,{"data-density":k,"data-thread-details-panel":`popover`,children:G})'
+)
+CHAT_DETAILS_POPOVER_REPLACEMENT_0119 = (
+    '(0,$.jsxs)(`div`,{className:`t3-rt-panel-stack flex flex-col gap-2`,"data-density":k,"data-thread-details-panel":`popover`,children:[G,'
+    '!n.draftId&&n.threadId?(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:n.threadId,environmentId:n.environmentId}):null]})'
 )
 
 
@@ -68,37 +107,30 @@ def transform_main_tooltip(code: str) -> str:
 
 
 def transform_chat_details(code: str) -> str:
-    """Inject Runtime section directly below Context in Thread Details (ChatView)."""
-    if code.count(CHAT_DETAILS_DEF_ANCHOR) == 1 and code.count(CHAT_DETAILS_CONTEXT_ANCHOR) == 1:
-        code = code.replace(CHAT_DETAILS_DEF_ANCHOR, CHAT_DETAILS_DEF_REPLACEMENT, 1)
-        code = code.replace(CHAT_DETAILS_CONTEXT_ANCHOR, CHAT_DETAILS_CONTEXT_REPLACEMENT, 1)
+    """Inject separate rounded Runtime/Resources card directly below Thread Info in ChatView."""
+    if (
+        code.count(CHAT_DETAILS_DEF_ANCHOR_0117) == 1
+        and code.count(CHAT_DETAILS_INLINE_ANCHOR_0117) == 1
+        and code.count(CHAT_DETAILS_POPOVER_ANCHOR_0117) == 1
+    ):
+        code = code.replace(CHAT_DETAILS_DEF_ANCHOR_0117, CHAT_DETAILS_DEF_REPLACEMENT_0117, 1)
+        code = code.replace(CHAT_DETAILS_INLINE_ANCHOR_0117, CHAT_DETAILS_INLINE_REPLACEMENT_0117, 1)
+        code = code.replace(CHAT_DETAILS_POPOVER_ANCHOR_0117, CHAT_DETAILS_POPOVER_REPLACEMENT_0117, 1)
         return code
 
-    # 0.1.19: zF -> yF, _F -> KP, context block uses e/t
-    def_0119 = "function yF(e){"
-    ctx_0119 = "context:e.context&&t.usage.contextWindow?(0,$.jsx)(yF,{usage:t.usage.contextWindow}):null,"
-    if code.count(def_0119) != 1 or code.count(ctx_0119) != 1:
-        raise ValueError(
-            "Expected one Thread Details Context anchor (zF/yF) in ChatView bundle"
-        )
-    if code.count("function KP(e){") != 1:
-        raise ValueError(
-            "Expected one Thread Details section component anchor (KP) in ChatView bundle"
-        )
-    code = code.replace(
-        def_0119,
-        f"const TrialRuntimeDetailsSection=createRuntimeDetailsComponent(Z,$.jsx,$.jsxs,KP);\n{def_0119}",
-        1,
+    if (
+        code.count(CHAT_DETAILS_DEF_ANCHOR_0119) == 1
+        and code.count(CHAT_DETAILS_INLINE_ANCHOR_0119) == 1
+        and code.count(CHAT_DETAILS_POPOVER_ANCHOR_0119) == 1
+    ):
+        code = code.replace(CHAT_DETAILS_DEF_ANCHOR_0119, CHAT_DETAILS_DEF_REPLACEMENT_0119, 1)
+        code = code.replace(CHAT_DETAILS_INLINE_ANCHOR_0119, CHAT_DETAILS_INLINE_REPLACEMENT_0119, 1)
+        code = code.replace(CHAT_DETAILS_POPOVER_ANCHOR_0119, CHAT_DETAILS_POPOVER_REPLACEMENT_0119, 1)
+        return code
+
+    raise ValueError(
+        "Expected one Thread Details panel anchor (0.1.17 zF/inline/popover or 0.1.19 yF/inline/popover) in ChatView bundle"
     )
-    code = code.replace(
-        ctx_0119,
-        "context:(0,$.jsxs)($.Fragment,{children:["
-        "e.context&&t.usage.contextWindow?(0,$.jsx)(yF,{usage:t.usage.contextWindow}):null,"
-        "!t.draftId&&t.threadId?(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:t.threadId,environmentId:t.environmentId}):null"
-        "]}),",
-        1,
-    )
-    return code
 
 
 def patch_runtime_versions(patch, add_module):

@@ -31,10 +31,13 @@ import {
   formatResourcePercent,
   formatDiskSummary,
   formatDiskUsage,
+  formatMemoryUsage,
   formatBytes,
   normalizeNodeDisks,
   resolveNodeT3Version,
   resolveNodeT3Image,
+  resolveNodeBrokerVersion,
+  resolveNodeBrokerImage,
 } from "./runtime-versions.mjs";
 
 export const STORAGE_KEY_OPEN = "t3-infinity:environments-drawer:open";
@@ -389,6 +392,11 @@ function toFiniteNumber(value) {
   return null;
 }
 
+function toFiniteNonNegative(value) {
+  const n = toFiniteNumber(value);
+  return n !== null && n >= 0 ? n : null;
+}
+
 function clampPercent(value) {
   const n = toFiniteNumber(value);
   if (n === null || n < 0) return null;
@@ -402,37 +410,163 @@ function computePercent(used, total) {
   return clampPercent((u / t) * 100);
 }
 
+const NODE_BYTES_PER_TIB = 1024 * 1024 * 1024 * 1024;
+
+function trimFixed(value, maxDecimals) {
+  const fixed = value.toFixed(maxDecimals);
+  return maxDecimals > 0 ? fixed.replace(/\.?0+$/, "") : fixed;
+}
+
+function formatCoreCount(millicores) {
+  const cores = millicores / 1000;
+  if (millicores > 0 && millicores < 10) {
+    return trimFixed(cores, 3);
+  }
+  return trimFixed(cores, cores >= 10 ? 1 : 2);
+}
+
+/**
+ * Format node CPU usage vs total capacity (e.g. "31.3 / 128 cores").
+ * Returns null when total capacity is absent.
+ */
+export function formatNodeCpuDetail(telemetry) {
+  if (!telemetry || typeof telemetry !== "object") return null;
+  const limit = toFiniteNonNegative(telemetry.cpuLimitMillicores);
+  if (limit === null || limit <= 0) return null;
+  let used = toFiniteNonNegative(telemetry.cpuUsedMillicores);
+  if (used === null) {
+    const pct = clampPercent(telemetry.cpuPercent);
+    if (pct !== null) {
+      used = (pct / 100) * limit;
+    }
+  }
+  const unit = limit === 1000 ? "core" : "cores";
+  const limitText = formatCoreCount(limit);
+  if (used === null) return `— / ${limitText} ${unit}`;
+  return `${formatCoreCount(used)} / ${limitText} ${unit}`;
+}
+
+/**
+ * Format node RAM usage vs total capacity (e.g. "93.8 / 251.5 GiB").
+ * Returns null when total capacity is absent.
+ */
+export function formatNodeMemoryDetail(telemetry) {
+  if (!telemetry || typeof telemetry !== "object") return null;
+  const limit = toFiniteNonNegative(telemetry.memoryLimitBytes);
+  if (limit === null || limit <= 0) return null;
+  let used = toFiniteNonNegative(telemetry.memoryUsedBytes);
+  if (used === null) {
+    const pct = clampPercent(telemetry.memoryPercent);
+    if (pct !== null) {
+      used = (pct / 100) * limit;
+    }
+  }
+  if (used !== null && limit >= NODE_BYTES_PER_TIB && used >= NODE_BYTES_PER_TIB) {
+    const u = used / NODE_BYTES_PER_TIB;
+    const t = limit / NODE_BYTES_PER_TIB;
+    return `${trimFixed(u, u >= 10 ? 1 : 2)} / ${trimFixed(t, t >= 10 ? 1 : 2)} TiB`;
+  }
+  return formatMemoryUsage(used, limit);
+}
+
 /**
  * Extract normalized CPU/RAM/Disk/version metrics from a single node/environment telemetry record.
- * Omits disk/version keys when absent to keep legacy CPU/RAM-only records minimal.
+ * Omits optional raw/disk/version keys when absent to keep legacy CPU/RAM-only records minimal.
  */
 export function normalizeNodeTelemetry(raw) {
   if (!raw || typeof raw !== "object") return null;
+
+  const rawCpuUsedMillicores =
+    toFiniteNonNegative(raw.cpuUsedMillicores) ??
+    toFiniteNonNegative(raw.cpu?.usedMillicores) ??
+    (() => {
+      const usedCores = toFiniteNonNegative(raw.cpuUsedCores ?? raw.cpu?.usedCores);
+      return usedCores !== null ? Math.round(usedCores * 1000) : null;
+    })();
+
+  const rawCpuLimitMillicores =
+    toFiniteNonNegative(raw.cpuLimitMillicores) ??
+    toFiniteNonNegative(raw.cpuTotalMillicores) ??
+    toFiniteNonNegative(raw.cpuCapacityMillicores) ??
+    toFiniteNonNegative(raw.cpu?.limitMillicores) ??
+    toFiniteNonNegative(raw.cpu?.totalMillicores) ??
+    toFiniteNonNegative(raw.cpu?.capacityMillicores) ??
+    (() => {
+      const totalCores = toFiniteNonNegative(
+        raw.cpuTotalCores ??
+        raw.cpuCores ??
+        raw.cpuCapacityCores ??
+        raw.cpuLimitCores ??
+        raw.cpu?.totalCores ??
+        raw.cpu?.cores ??
+        raw.cpu?.capacityCores ??
+        raw.cpu?.limitCores,
+      );
+      return totalCores !== null ? Math.round(totalCores * 1000) : null;
+    })();
 
   const cpuPercent =
     clampPercent(raw.cpuPercent) ??
     clampPercent(raw.cpuUsedPercent) ??
     clampPercent(raw.cpu?.percent) ??
-    computePercent(raw.cpuUsedMillicores, raw.cpuLimitMillicores) ??
-    computePercent(raw.cpu?.usedMillicores, raw.cpu?.limitMillicores) ??
-    computePercent(raw.cpuUsedCores, raw.cpuTotalCores);
+    computePercent(rawCpuUsedMillicores, rawCpuLimitMillicores);
+
+  const rawMemoryUsedBytes =
+    toFiniteNonNegative(raw.memoryUsedBytes) ??
+    toFiniteNonNegative(raw.ramUsedBytes) ??
+    toFiniteNonNegative(raw.memory?.usedBytes) ??
+    toFiniteNonNegative(raw.ram?.usedBytes);
+
+  const rawMemoryLimitBytes =
+    toFiniteNonNegative(raw.memoryLimitBytes) ??
+    toFiniteNonNegative(raw.memoryTotalBytes) ??
+    toFiniteNonNegative(raw.ramLimitBytes) ??
+    toFiniteNonNegative(raw.ramTotalBytes) ??
+    toFiniteNonNegative(raw.memoryCapacityBytes) ??
+    toFiniteNonNegative(raw.ramCapacityBytes) ??
+    toFiniteNonNegative(raw.memory?.limitBytes) ??
+    toFiniteNonNegative(raw.memory?.totalBytes) ??
+    toFiniteNonNegative(raw.ram?.limitBytes) ??
+    toFiniteNonNegative(raw.ram?.totalBytes);
 
   const memoryPercent =
     clampPercent(raw.memoryPercent) ??
     clampPercent(raw.ramPercent) ??
     clampPercent(raw.memory?.percent) ??
     clampPercent(raw.ram?.percent) ??
-    computePercent(raw.memoryUsedBytes, raw.memoryLimitBytes) ??
-    computePercent(raw.memoryUsedBytes, raw.memoryTotalBytes) ??
-    computePercent(raw.ramUsedBytes, raw.ramTotalBytes) ??
-    computePercent(raw.memory?.usedBytes, raw.memory?.totalBytes) ??
-    computePercent(raw.ram?.usedBytes, raw.ram?.totalBytes);
+    computePercent(rawMemoryUsedBytes, rawMemoryLimitBytes);
+
+  const cpuUsedMillicores =
+    rawCpuUsedMillicores !== null
+      ? rawCpuUsedMillicores
+      : rawCpuLimitMillicores !== null && rawCpuLimitMillicores > 0 && cpuPercent !== null
+        ? Math.round((cpuPercent / 100) * rawCpuLimitMillicores)
+        : null;
+
+  const memoryUsedBytes =
+    rawMemoryUsedBytes !== null
+      ? rawMemoryUsedBytes
+      : rawMemoryLimitBytes !== null && rawMemoryLimitBytes > 0 && memoryPercent !== null
+        ? Math.round((memoryPercent / 100) * rawMemoryLimitBytes)
+        : null;
 
   const disks = normalizeNodeDisks(raw);
   const t3Version = resolveNodeT3Version(raw);
   const t3Image = resolveNodeT3Image(raw);
+  const brokerVersion = resolveNodeBrokerVersion(raw);
+  const brokerImage = resolveNodeBrokerImage(raw);
 
-  if (cpuPercent === null && memoryPercent === null && disks.length === 0 && !t3Version && !t3Image) {
+  if (
+    cpuPercent === null &&
+    memoryPercent === null &&
+    rawCpuLimitMillicores === null &&
+    rawMemoryLimitBytes === null &&
+    disks.length === 0 &&
+    !t3Version &&
+    !t3Image &&
+    !brokerVersion &&
+    !brokerImage
+  ) {
     return null;
   }
 
@@ -440,6 +574,14 @@ export function normalizeNodeTelemetry(raw) {
     cpuPercent,
     memoryPercent,
   };
+  if (cpuUsedMillicores !== null) result.cpuUsedMillicores = cpuUsedMillicores;
+  if (rawCpuLimitMillicores !== null && rawCpuLimitMillicores > 0) {
+    result.cpuLimitMillicores = rawCpuLimitMillicores;
+  }
+  if (memoryUsedBytes !== null) result.memoryUsedBytes = memoryUsedBytes;
+  if (rawMemoryLimitBytes !== null && rawMemoryLimitBytes > 0) {
+    result.memoryLimitBytes = rawMemoryLimitBytes;
+  }
   if (disks.length > 0) {
     result.disks = disks;
     const agentDisk = disks.find((d) =>
@@ -452,6 +594,8 @@ export function normalizeNodeTelemetry(raw) {
   }
   if (t3Version) result.t3Version = t3Version;
   if (t3Image) result.t3Image = t3Image;
+  if (brokerVersion) result.brokerVersion = brokerVersion;
+  if (brokerImage) result.brokerImage = brokerImage;
   return result;
 }
 
@@ -845,6 +989,28 @@ function getSharedController() {
   return sharedController;
 }
 
+const DEFAULT_TELEMETRY_STATUS = Object.freeze({
+  stale: false,
+  consecutiveFailures: 0,
+  lastError: null,
+  lastSuccessAt: 0,
+});
+
+function readStoreStatus(store) {
+  if (store && typeof store.getStatus === "function") {
+    const status = store.getStatus();
+    if (status && typeof status === "object") {
+      return {
+        stale: Boolean(status.stale),
+        consecutiveFailures: Number(status.consecutiveFailures) || 0,
+        lastError: typeof status.lastError === "string" && status.lastError ? status.lastError : null,
+        lastSuccessAt: Number(status.lastSuccessAt) || 0,
+      };
+    }
+  }
+  return DEFAULT_TELEMETRY_STATUS;
+}
+
 export function createRuntimeVersionsTelemetryAdapter(
   rtStore = getRuntimeVersionsStore(),
   { getPreparedConnection = null } = {},
@@ -867,9 +1033,12 @@ export function createRuntimeVersionsTelemetryAdapter(
     getSnapshot() {
       return extractEnvironmentTelemetryMap(rtStore.getSnapshot());
     },
+    getStatus() {
+      return readStoreStatus(rtStore);
+    },
     subscribe(listener) {
       return rtStore.subscribe(() => {
-        listener(extractEnvironmentTelemetryMap(rtStore.getSnapshot()));
+        listener(extractEnvironmentTelemetryMap(rtStore.getSnapshot()), readStoreStatus(rtStore));
       });
     },
   };
@@ -918,12 +1087,23 @@ function useSharedDrawerOpen(React, controller) {
 }
 
 function useSharedTelemetry(React, store) {
-  const [telemetryMap, setTelemetryMap] = React.useState(() => store.getSnapshot());
+  const [state, setState] = React.useState(() => ({
+    telemetryMap: store.getSnapshot(),
+    telemetryStatus: readStoreStatus(store),
+  }));
   React.useEffect(() => {
-    setTelemetryMap(store.getSnapshot());
-    return store.subscribe(setTelemetryMap);
+    const sync = (nextMap, nextStatus) => {
+      setState({
+        telemetryMap: nextMap !== undefined ? nextMap : store.getSnapshot(),
+        telemetryStatus: nextStatus !== undefined ? nextStatus : readStoreStatus(store),
+      });
+    };
+    sync(store.getSnapshot(), readStoreStatus(store));
+    return store.subscribe((nextMap, nextStatus) => {
+      sync(nextMap, nextStatus);
+    });
   }, [store]);
-  return telemetryMap;
+  return state;
 }
 
 /**
@@ -973,7 +1153,7 @@ export function createEnvironmentsDrawerComponents({
     React.useEffect(() => {
       resolvedTelemetry.setEnvironments?.(rawEnvironments, primaryEnvironmentId, getPreparedConnection);
     }, [rawEnvironments, primaryEnvironmentId]);
-    const telemetryMap = useSharedTelemetry(React, resolvedTelemetry);
+    const { telemetryMap, telemetryStatus } = useSharedTelemetry(React, resolvedTelemetry);
     const [clockTick, setClockTick] = React.useState(() => Date.now());
     React.useEffect(() => {
       const id = setInterval(() => {
@@ -1036,6 +1216,7 @@ export function createEnvironmentsDrawerComponents({
     return {
       items,
       summary,
+      telemetryStatus,
       dismissOverload,
       hasDismissAction: Boolean(setDismissals && applyDismissal),
       retryEnvironment,
@@ -1279,6 +1460,7 @@ export function createEnvironmentsDrawerComponents({
     const open = useSharedDrawerOpen(React, resolvedController);
     const {
       items,
+      telemetryStatus,
       dismissOverload,
       hasDismissAction,
       retryEnvironment,
@@ -1292,12 +1474,18 @@ export function createEnvironmentsDrawerComponents({
 
     if (!open) return null;
 
+    const isTelemetryStale = Boolean(telemetryStatus?.stale);
+    const staleTooltip = isTelemetryStale
+      ? `Telemetry connection issue${telemetryStatus?.lastError ? ` (${telemetryStatus.lastError})` : ""}. Showing last-known-good metrics.`
+      : "";
+
     return jsxs("section", {
       id: panelId,
       role: "region",
       className: "t3i-env-drawer t3i-env-drawer--open",
       "data-t3i-env-drawer": "true",
       "data-open": "true",
+      "data-t3i-env-telemetry-stale": isTelemetryStale ? "true" : undefined,
       "aria-label": "Enabled remote environments",
       children: [
         jsxs("div", {
@@ -1307,6 +1495,23 @@ export function createEnvironmentsDrawerComponents({
               className: "t3i-env-drawer__title",
               children: "Environments",
             }),
+            isTelemetryStale
+              ? jsxs("span", {
+                  className: "t3i-env-drawer__stale-badge",
+                  "data-t3i-env-stale-badge": "true",
+                  role: "status",
+                  title: staleTooltip,
+                  "aria-label": staleTooltip,
+                  children: [
+                    renderWarningTriangleIcon({
+                      size: 11,
+                      className: "t3i-env-drawer__stale-icon",
+                      dataAttr: "data-t3i-env-stale-icon",
+                    }),
+                    jsx("span", { children: "Stale" }),
+                  ],
+                })
+              : null,
             jsx("button", {
               type: "button",
               className: "t3i-env-drawer__close",
@@ -1377,9 +1582,16 @@ export function createEnvironmentsDrawerComponents({
                                 ? jsx("span", {
                                     className: "t3i-env-drawer__version",
                                     "data-t3i-env-version": item.environmentId,
-                                    title: item.telemetry.t3Image
-                                      ? `T3 server ${item.telemetry.t3Version} (${item.telemetry.t3Image})`
-                                      : `T3 server ${item.telemetry.t3Version}`,
+                                    title: [
+                                      item.telemetry.t3Image
+                                        ? `T3 server ${item.telemetry.t3Version} (${item.telemetry.t3Image})`
+                                        : `T3 server ${item.telemetry.t3Version}`,
+                                      item.telemetry.brokerVersion
+                                        ? item.telemetry.brokerImage
+                                          ? `Broker ${item.telemetry.brokerVersion} (${item.telemetry.brokerImage})`
+                                          : `Broker ${item.telemetry.brokerVersion}`
+                                        : null,
+                                    ].filter(Boolean).join(" · "),
                                     children: item.telemetry.t3Version,
                                   })
                                 : null,
@@ -1398,18 +1610,30 @@ export function createEnvironmentsDrawerComponents({
                             ],
                           }),
                           item.connected && item.telemetry
-                            ? jsxs("div", {
-                                className: "t3i-env-drawer__metrics",
-                                children: [
-                                  item.telemetry.cpuPercent !== null
-                                    ? renderMetricBar("CPU", item.telemetry.cpuPercent, "cpu")
-                                    : null,
-                                  item.telemetry.memoryPercent !== null
-                                    ? renderMetricBar("RAM", item.telemetry.memoryPercent, "ram")
-                                    : null,
-                                  ...renderDiskMetricBars(item.telemetry.disks),
-                                ],
-                              })
+                            ? (() => {
+                                const cpuDetail = formatNodeCpuDetail(item.telemetry);
+                                const ramDetail = formatNodeMemoryDetail(item.telemetry);
+                                const cpuPctText = formatMetricPercent(item.telemetry.cpuPercent);
+                                const ramPctText = formatMetricPercent(item.telemetry.memoryPercent);
+                                return jsxs("div", {
+                                  className: "t3i-env-drawer__metrics",
+                                  children: [
+                                    item.telemetry.cpuPercent !== null || cpuDetail !== null
+                                      ? renderMetricBar("CPU", item.telemetry.cpuPercent, "cpu", {
+                                          detailText: cpuDetail,
+                                          title: cpuDetail ? `CPU: ${cpuDetail} (${cpuPctText})` : `CPU: ${cpuPctText}`,
+                                        })
+                                      : null,
+                                    item.telemetry.memoryPercent !== null || ramDetail !== null
+                                      ? renderMetricBar("RAM", item.telemetry.memoryPercent, "ram", {
+                                          detailText: ramDetail,
+                                          title: ramDetail ? `RAM: ${ramDetail} (${ramPctText})` : `RAM: ${ramPctText}`,
+                                        })
+                                      : null,
+                                    ...renderDiskMetricBars(item.telemetry.disks),
+                                  ],
+                                });
+                              })()
                             : null,
                           item.overloaded && (hasDismissAction || (HeaviestAgentsComp && item.pressure))
                             ? jsxs("div", {
