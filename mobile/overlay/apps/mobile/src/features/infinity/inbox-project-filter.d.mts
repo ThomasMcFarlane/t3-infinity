@@ -35,6 +35,7 @@ export interface InboxProjectFilterStrings {
   readonly languageToggleAria: string;
   readonly languageSelectAria: string;
   readonly promptsLabel: string;
+  readonly questionsLabel: string;
   readonly readyForTestLabel: string;
   readonly approvalsLabel: string;
 }
