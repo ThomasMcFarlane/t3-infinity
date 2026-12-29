@@ -4054,6 +4054,20 @@ export function resolveGrantScopeControlSpec(control) {
 }
 
 /**
+ * True when an approval question is eligible for server-side draft sync via
+ * `PUT /api/v1/questions/{id}/draft`. Momento rejects drafts (HTTP 400
+ * `invalid_argument`) for structured approvals (`question.approval != null`)
+ * and `host_context.kind === "approval"`. Unstructured option-based approval
+ * questions remain regular questions on the server and accept `free_text` drafts.
+ */
+export function canSyncApprovalReasonDraftToServer(question) {
+  if (!question || typeof question !== "object") return false;
+  if (question.approval != null) return false;
+  if (question.host_context?.kind === "approval") return false;
+  return resolveApprovalOptions(question) !== null;
+}
+
+/**
  * Build the `POST /api/v1/questions/{id}/answer` body for a Momento approval question.
  * Supports structured `question.approval` requests (`approval_decision`, never `decision`)
  * and unambiguous two-option host-marked approval questions (`resolveApprovalOptions`).
