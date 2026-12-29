@@ -2698,4 +2698,234 @@ describe("mo-kaj2gq live thread keys, cross-node K8s scheduling, stale retention
     assert.equal(after502.thread.resources.cpuPercent, 12.5);
     store.stop();
   });
+
+  test("mo-d2owg4: retains last-known-good thread card with stale badge when a thread drops out of a subsequent poll", async () => {
+    let includeThread = true;
+    const store = createRuntimeVersionsStore({
+      win: { location: { origin: "https://t3-infinity.dynacom.dev", protocol: "https:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return Response.json({
+            latest: { t3Version: "0.1.19", brokerVersion: "2.4.1" },
+            nodes: {
+              hq0: { cpuPercent: 20, memoryPercent: 35, t3Version: "0.1.19", brokerVersion: "2.4.1" },
+            },
+            threads: includeThread
+              ? {
+                  "mcp:93476092-c088-481c-865a-a19c72c40aaf": {
+                    podName: "agent-run-hq0-orch",
+                    node: "hq0",
+                    resources: {
+                      cpuUsedMillicores: 750,
+                      cpuLimitMillicores: 4000,
+                      cpuPercent: 18.75,
+                      memoryUsedBytes: 1.5 * 1024 ** 3,
+                      memoryLimitBytes: 8 * 1024 ** 3,
+                      memoryPercent: 18.75,
+                    },
+                  },
+                }
+              : {},
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    store.setRemoteOrigins([
+      {
+        origin: "https://t3.hq0.dynacom.dev",
+        environmentId: "f3837a5f-1d84-4e86-83e2-67f505c42446",
+        nodes: ["hq0"],
+      },
+    ]);
+
+    const threadId = "mcp:93476092-c088-481c-865a-a19c72c40aaf";
+    const envId = "f3837a5f-1d84-4e86-83e2-67f505c42446";
+    const React = {
+      useSyncExternalStore: () => store.getSnapshot(),
+      useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+      useEffect: () => {},
+    };
+    const Tooltip = createRuntimeTooltipComponent(React, fakeJsx);
+    const Details = createRuntimeDetailsComponent(React, fakeJsx, fakeJsx, null);
+
+    await store.refresh();
+    const fresh = store.getThreadEntry(threadId, envId);
+    assert.ok(fresh);
+    assert.equal(fresh.stale, false);
+    assert.equal(fresh.threadStale, false);
+    assert.equal(fresh.thread.resources.memoryPercent, 18.75);
+
+    // Subsequent poll succeeds (200 OK) without this thread in payload.threads:
+    // card MUST stay visible with last-known data + stale indicator instead of vanishing.
+    includeThread = false;
+    await store.refresh();
+    assert.equal(store.getStatus().stale, false, "Snapshot itself stayed healthy");
+
+    const retained = store.getThreadEntry(threadId, envId);
+    assert.ok(retained, "Thread card must not vanish when dropped from a subsequent poll");
+    assert.equal(retained.stale, true);
+    assert.equal(retained.threadStale, true);
+    assert.equal(retained.staleReason, "missing_from_poll");
+    assert.equal(retained.thread.podName, "agent-run-hq0-orch");
+    assert.equal(retained.thread.resources.cpuPercent, 18.75);
+    assert.equal(retained.thread.resources.memoryPercent, 18.75);
+
+    const details = Details({ threadId, environmentId: envId });
+    assert.ok(details);
+    assert.equal(details.props["data-t3-runtime-stale"], "true");
+    assert.match(collectAllText(details), /0\.75 \/ 4 vCPU/);
+    assert.match(collectAllText(details), /1\.5 \/ 8 GiB/);
+    const detStaleBadges = collectNodes(details, (n) => n.props?.["data-t3-runtime-stale-badge"] === "true");
+    assert.ok(detStaleBadges.length >= 1);
+    assert.match(detStaleBadges[0].props.title, /no longer in the latest telemetry poll/i);
+
+    const tip = Tooltip({ threadId, environmentId: envId });
+    assert.ok(tip);
+    assert.equal(tip.props["data-t3-runtime-stale"], "true");
+    assert.match(collectAllText(tip), /1\.5 \/ 8 GiB/);
+
+    // Recovers cleanly when the thread returns in a later poll
+    includeThread = true;
+    await store.refresh();
+    const recovered = store.getThreadEntry(threadId, envId);
+    assert.ok(recovered);
+    assert.equal(recovered.stale, false);
+    assert.equal(recovered.threadStale, false);
+    store.stop();
+  });
+
+  test("mo-d2owg4: idle thread with no active pod renders owner-node runtime info and Idle status in Thread Info and hover tooltip", async () => {
+    const threadId = "mcp:93476092-c088-481c-865a-a19c72c40aaf";
+    const envId = "f3837a5f-1d84-4e86-83e2-67f505c42446";
+    const store = createRuntimeVersionsStore({
+      win: { location: { origin: "https://t3-infinity.dynacom.dev", protocol: "https:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return Response.json({
+            latest: { t3Version: "0.1.19", brokerVersion: "2.4.1" },
+            nodes: {
+              hq0: {
+                cpuPercent: 22,
+                memoryPercent: 38,
+                diskUsedBytes: 120 * 1024 ** 3,
+                diskTotalBytes: 500 * 1024 ** 3,
+                diskPercent: 24,
+                t3Version: "0.1.19",
+                brokerVersion: "2.4.1",
+              },
+            },
+            threads: {},
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    store.setRemoteOrigins([
+      {
+        origin: "https://t3.hq0.dynacom.dev",
+        environmentId: envId,
+        nodes: ["hq0"],
+      },
+    ]);
+    await store.refresh();
+
+    const entry = store.getThreadEntry(threadId, envId);
+    assert.ok(entry, "Idle thread must resolve to owner-node entry instead of null");
+    assert.equal(entry.idle, true);
+    assert.equal(entry.status.state, "idle");
+    assert.equal(entry.status.label, "Idle (no active pod)");
+    assert.equal(entry.thread.t3Version, "0.1.19");
+    assert.equal(entry.thread.brokerVersion, "2.4.1");
+    assert.equal(entry.thread.resources, null);
+
+    const React = {
+      useSyncExternalStore: () => store.getSnapshot(),
+      useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+      useEffect: () => {},
+    };
+    const Tooltip = createRuntimeTooltipComponent(React, fakeJsx);
+    const Details = createRuntimeDetailsComponent(React, fakeJsx, fakeJsx, null);
+
+    const tip = Tooltip({ threadId, environmentId: envId });
+    assert.ok(tip, "Idle thread must render hover tooltip");
+    assert.equal(tip.props["data-t3-runtime-idle"], "true");
+    const tipText = collectAllText(tip);
+    assert.match(tipText, /T3 0\.1\.19/);
+    assert.match(tipText, /Broker 2\.4\.1/);
+    assert.match(tipText, /Idle \(no active pod\)/);
+
+    const details = Details({ threadId, environmentId: envId });
+    assert.ok(details, "Idle thread must render Thread Info runtime card");
+    assert.equal(details.props["data-t3-runtime-idle"], "true");
+    const detText = collectAllText(details);
+    assert.match(detText, /T3 0\.1\.19/);
+    assert.match(detText, /Broker 2\.4\.1/);
+    assert.match(detText, /Idle \(no active pod\)/);
+    assert.match(detText, /120 \/ 500 GiB/);
+
+    const expanded = Details({ threadId, environmentId: envId, defaultExpanded: true });
+    const expandedText = collectAllText(expanded);
+    assert.match(expandedText, /T3 server/);
+    assert.match(expandedText, /Broker/);
+    assert.match(expandedText, /Idle \(no active pod\)/);
+    store.stop();
+  });
+
+  test("mo-d2owg4: matches mcp:, mcp:launch:, URL-encoded, env-prefixed encoded, and double-encoded thread IDs", async () => {
+    const envId = "f3837a5f-1d84-4e86-83e2-67f505c42446";
+    const store = createRuntimeVersionsStore({
+      win: { location: { origin: "https://t3-infinity.dynacom.dev", protocol: "https:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return Response.json({
+            nodes: { hq0: { t3Version: "0.1.19", brokerVersion: "2.4.1" } },
+            threads: {
+              "mcp:93476092-c088-481c-865a-a19c72c40aaf": {
+                podName: "pod-mcp",
+                node: "hq0",
+                resources: { cpuUsedMillicores: 250, cpuLimitMillicores: 1000, cpuPercent: 25, memoryUsedBytes: 1024 ** 3, memoryLimitBytes: 4 * 1024 ** 3, memoryPercent: 25 },
+              },
+              "mcp:launch:abc-123": {
+                podName: "pod-launch",
+                node: "hq0",
+                resources: { cpuUsedMillicores: 500, cpuLimitMillicores: 1000, cpuPercent: 50, memoryUsedBytes: 2 * 1024 ** 3, memoryLimitBytes: 4 * 1024 ** 3, memoryPercent: 50 },
+              },
+              [`${envId}%3Amcp%3Aenv-enc-456`]: {
+                podName: "pod-env-enc",
+                node: "hq0",
+                resources: { cpuUsedMillicores: 300, cpuLimitMillicores: 1000, cpuPercent: 30, memoryUsedBytes: 1024 ** 3, memoryLimitBytes: 2 * 1024 ** 3, memoryPercent: 50 },
+              },
+            },
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    store.setRemoteOrigins([
+      { origin: "https://t3.hq0.dynacom.dev", environmentId: envId, nodes: ["hq0"] },
+    ]);
+    await store.refresh();
+
+    const cases = [
+      ["mcp:93476092-c088-481c-865a-a19c72c40aaf", "pod-mcp", 25],
+      ["mcp%3A93476092-c088-481c-865a-a19c72c40aaf", "pod-mcp", 25],
+      ["mcp%253A93476092-c088-481c-865a-a19c72c40aaf", "pod-mcp", 25],
+      [`${envId}%3Amcp%3A93476092-c088-481c-865a-a19c72c40aaf`, "pod-mcp", 25],
+      ["mcp:launch:abc-123", "pod-launch", 50],
+      ["mcp%3Alaunch%3Aabc-123", "pod-launch", 50],
+      ["mcp:env-enc-456", "pod-env-enc", 30],
+    ];
+    for (const [lookupId, expectedPod, expectedCpu] of cases) {
+      const entry = store.getThreadEntry(lookupId, envId);
+      assert.ok(entry, `Expected match for ${lookupId}`);
+      assert.equal(entry.idle, false, `${lookupId} should match active pod, not idle fallback`);
+      assert.equal(entry.thread.podName, expectedPod);
+      assert.equal(entry.thread.resources.cpuPercent, expectedCpu);
+    }
+    store.stop();
+  });
 });
