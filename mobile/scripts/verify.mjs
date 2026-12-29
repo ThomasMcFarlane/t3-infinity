@@ -46,8 +46,12 @@ assert.match(source("src/features/threads/ThreadAgentsSheet.tsx"), /<WatchedTask
 assert.match(source("src/features/threads/ThreadAgentsSheet.tsx"), /Agents & Tasks/);
 const threadDetail = source("src/features/threads/ThreadDetailScreen.tsx");
 assert.doesNotMatch(threadDetail, /const agentsSegment = hasSubagents \?/);
-assert.doesNotMatch(threadDetail, /onOpenAgents: hasSubagents\s*\?/);
-assert.match(threadDetail, /label: "Tasks"/);
+assert.match(threadDetail, /props\.draftMode \|\| !props\.selectedThreadDetailRef[\s\S]{0,40}\? null/);
+assert.match(threadDetail, /label: watchedTasksCopy\.tasksPillLabel/);
+assert.match(threadDetail, /accessibilityLabel: watchedTasksCopy\.tasksPillAccessibilityLabel/);
+assert.doesNotMatch(threadDetail, /label: "Tasks"/);
+assert.match(threadDetail, /onOpenAgents: hasSubagents\s*\?/);
+assert.match(threadDetail, /agents=\{agentsSegment\}[\s\S]{0,120}onOpenAgents=\{\(\) => \{/);
 const api = await import(
   pathToFileURL(join(out, "apps/mobile/src/features/infinity/momento-api-client.mjs"))
 );

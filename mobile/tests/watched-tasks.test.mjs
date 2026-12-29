@@ -25,6 +25,11 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
     assert.equal(getWatchedTasksCopy("th").title, "งานที่ติดตาม");
     assert.equal(getWatchedTasksCopy("en-GB").completedToggle(2), "Completed (2)");
     assert.equal(getWatchedTasksCopy("th").completedToggle(2), "เสร็จสิ้น (2)");
+    assert.equal(getWatchedTasksCopy("en-GB").tasksPillLabel, "Tasks");
+    assert.equal(getWatchedTasksCopy("th").tasksPillLabel, "งาน");
+    assert.equal(getWatchedTasksCopy("en-GB").tasksPillAccessibilityLabel, "watched tasks");
+    assert.equal(getWatchedTasksCopy("th").tasksPillAccessibilityLabel, "งานที่ติดตาม");
+    assert.doesNotMatch(getWatchedTasksCopy("en-GB").tasksPillAccessibilityLabel, /agents/i);
 
     assert.equal(formatWatchedTaskBadge("in_progress", "P1", "en-GB"), "In Progress · P1");
     assert.equal(formatWatchedTaskBadge("ready_for_test", "P0", "en-GB"), "Ready for Test · P0");
@@ -63,22 +68,27 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
     assert.equal(safeWatchedTaskUrl("javascript:alert(1)", "https://momento.example"), null);
   });
 
-  it("mounts WatchedTasksPanel via numbered mobile patch and keeps touch entry ungated on hasSubagents", () => {
+  it("mounts WatchedTasksPanel via numbered mobile patch, keeps ThreadFeed gated, and keeps pill touch entry ungated for non-draft threads", () => {
     const patch = readFileSync(PATCH_PATH, "utf8");
     assert.match(patch, /a\/apps\/mobile\/src\/features\/threads\/ThreadAgentsSheet\.tsx/);
     assert.match(patch, /import \{ WatchedTasksPanel \} from "\.\.\/infinity\/WatchedTasksPanel"/);
     assert.match(patch, /<WatchedTasksPanel key=\{target\.threadId\} threadId=\{target\.threadId\}/);
     assert.match(patch, /a\/apps\/mobile\/src\/features\/threads\/ThreadDetailScreen\.tsx/);
+    assert.match(patch, /import \{ getWatchedTasksCopy, resolveWatchedTasksLocale \} from "\.\.\/infinity\/watchedTasks"/);
     assert.match(patch, /-  const agentsSegment = hasSubagents \? resolveSubagentPillSegment\(turnSubagents, messages\) : null;/);
-    assert.match(patch, /-    onOpenAgents: hasSubagents/);
-    assert.match(patch, /\+    onOpenAgents: \(\) => \{/);
+    assert.match(patch, /\+    props\.draftMode \|\| !props\.selectedThreadDetailRef/);
+    assert.match(patch, /\+          label: watchedTasksCopy\.tasksPillLabel,/);
+    assert.match(patch, /\+          accessibilityLabel: watchedTasksCopy\.tasksPillAccessibilityLabel,/);
+    assert.doesNotMatch(patch, /-    onOpenAgents: hasSubagents/);
     assert.match(patch, /Agents & Tasks/);
 
     const verifyScript = readFileSync(VERIFY_PATH, "utf8");
     assert.match(verifyScript, /ThreadAgentsSheet\.tsx/);
     assert.match(verifyScript, /<WatchedTasksPanel\\b/);
     assert.match(verifyScript, /const agentsSegment = hasSubagents \\\?/);
-    assert.match(verifyScript, /onOpenAgents: hasSubagents\\s\*\\\?/);
+    assert.match(verifyScript, /props\\\.draftMode/);
+    assert.match(verifyScript, /assert\.match\(threadDetail, \/onOpenAgents: hasSubagents\\s\*\\\?\/\)/);
+    assert.match(verifyScript, /agents=\\\{agentsSegment\\\}/);
   });
 
   it("keeps mobile overlay hook and component wired with coalescing, lifecycle, auth clear, and issue_id keys", () => {

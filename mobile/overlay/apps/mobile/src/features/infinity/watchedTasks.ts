@@ -65,6 +65,8 @@ const COPY = {
     completedToggle: (n: number) => `Completed (${n})`,
     openQuestions: (n: number) => `${n} Q`,
     truncated: (limit: number) => `Showing first ${limit}`,
+    tasksPillLabel: "Tasks",
+    tasksPillAccessibilityLabel: "watched tasks",
   },
   th: {
     title: "งานที่ติดตาม",
@@ -74,6 +76,8 @@ const COPY = {
     completedToggle: (n: number) => `เสร็จสิ้น (${n})`,
     openQuestions: (n: number) => `${n} คำถาม`,
     truncated: (limit: number) => `แสดง ${limit} รายการแรก`,
+    tasksPillLabel: "งาน",
+    tasksPillAccessibilityLabel: "งานที่ติดตาม",
   },
 } as const;
 

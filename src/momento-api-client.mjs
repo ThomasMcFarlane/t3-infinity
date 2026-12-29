@@ -3798,6 +3798,8 @@ export const WATCHED_ISSUE_IGNORED_EVENTS = Object.freeze(new Set([
   "lease.heartbeat",
   "question.draft_updated",
   "question_draft_updated",
+  "approval.expired",
+  "approval_expired",
 ]));
 
 /**

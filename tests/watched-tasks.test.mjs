@@ -5,6 +5,7 @@ import {
   WATCHED_ISSUES_DEFAULT_LIMIT,
   createMomentoApiClient,
   isWatchedIssueCompleted,
+  isWatchedIssueIgnoredEvent,
   isWatchedIssueRefreshEvent,
   partitionWatchedIssues,
   sanitizeWatchedIssueUrl,
@@ -296,6 +297,10 @@ describe("Momento watched-issues API client helpers (mo-aenf56)", () => {
     assert.equal(isWatchedIssueRefreshEvent(null, "issue_watch_added"), true);
     assert.equal(isWatchedIssueRefreshEvent({ type: "lease.heartbeat" }), false);
     assert.equal(isWatchedIssueRefreshEvent({ type: "unrelated.event" }), false);
+    assert.equal(isWatchedIssueIgnoredEvent({ type: "question.draft_updated" }), true);
+    assert.equal(isWatchedIssueIgnoredEvent({ type: "approval.expired" }), true);
+    assert.equal(isWatchedIssueIgnoredEvent({ type: "approval_expired" }), true);
+    assert.equal(isWatchedIssueIgnoredEvent({ type: "transitioned" }), false);
   });
 });
 
@@ -596,6 +601,14 @@ describe("Desktop WatchedTasksSection helpers and rendering (mo-aenf56)", () => 
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(pillFullRefreshes, 0, "draft_updated must not trigger pill full refreshes");
     assert.equal(watchedFetchCount - baseWatched, 0, "draft_updated must not trigger watched-task fetches");
+
+    // 5 approval.expired events -> 0 pill full refreshes and 0 watched-task fetches.
+    for (let i = 0; i < 5; i += 1) {
+      emitSse("approval.expired", { question: { id: `q-a-${i}` } });
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(pillFullRefreshes, 0, "approval.expired must not trigger pill full refreshes");
+    assert.equal(watchedFetchCount - baseWatched, 0, "approval.expired must not trigger watched-task fetches");
 
     // 5 question.cancelled events -> 0 pill full refreshes.
     for (let i = 0; i < 5; i += 1) {
