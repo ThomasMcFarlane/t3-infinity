@@ -18,11 +18,18 @@ const APPROVAL_KIND_LABELS = Object.freeze({
   "mcp-elicitation": "App access approval",
 });
 
-// Keywords that identify a native AskUserQuestion / pendingUserInput prompt as
-// an access, secret, resource, or permission approval (Keywarden SSH approvals,
-// agent-resource raise prompts, Cloudwarden secret_request, MCP allow-access).
+// Explicit approval header/title patterns that identify a native AskUserQuestion /
+// pendingUserInput prompt as an access, secret, resource, or permission approval.
+// Broad terms like "ssh", "keywarden", "pod_raise", or "access" are never matched
+// against arbitrary question prose so normal product questions stay in Questions.
 const APPROVAL_PROMPT_TITLE_RE =
-  /\b(keywarden|cloudwarden|agent[-_]resource|ssh[_\s-]?(?:approval|lease|request)|host[_\s-]?ssh(?:[_\s-]?(?:approval|lease|request))?|command[_\s-]?approval|host[_\s-]?approval|access[_\s-]?approval|allow access|secret[_\s-]?request|pod[_\s-]?raise|host[_\s-]?raise|approval[_\s-]?request|raise\s+(?:limit|quota|memory|ram|cpu|disk)|permission\s+(?:request|prompt|approval)|session\s+\S+\s+asks\s+to\s+(?:read|write|delete|rotate|create|update|access|run|execute|connect|modify|raise))\b/i;
+  /\b((?:keywarden|cloudwarden|agent[-_]resource|ssh|host[_\s-]?ssh|command|host|access|pod[_\s-]?raise|host[_\s-]?raise)[_\s-]+(?:approval|lease|request|grant)|secret[_\s-]?request|allow[_\s-]+access|approval[_\s-]+request|raise\s+(?:limit|quota|memory|ram|cpu|disk)|permission\s+(?:request|prompt|approval))\b/i;
+
+const APPROVAL_PROMPT_ID_RE =
+  /^(?:ssh[_\s-]?(?:approval|lease|request)|host[_\s-]?ssh(?:[_\s-]?(?:approval|lease|request))?|keywarden[_\s-]?(?:approval|lease|request)|cloudwarden[_\s-]?(?:approval|request)|agent[-_]resource(?:[_\s-]?(?:approval|raise|request))?|command[_\s-]?approval|host[_\s-]?approval|access[_\s-]?(?:approval|request|grant)|secret[_\s-]?request|pod[_\s-]?raise|host[_\s-]?raise|permission[_\s-]?(?:request|approval)|approval[_\s-]?request)$/i;
+
+const SESSION_APPROVAL_PROMPT_RE =
+  /\bsession\s+\S+\s+asks\s+to\s+(?:read|write|delete|rotate|create|update|access|run|execute|connect|modify|raise)\b/i;
 
 const APPROVAL_OPTION_POSITIVE_RE =
   /^\s*(?:always\s+)?(?:approve|allow|grant|permit|accept|yes)\b/i;
@@ -36,7 +43,7 @@ const APPROVAL_OPTION_SESSION_RE =
 // excluding broad policy/design questions such as "Allow all" / "Deny all" or 3-option design approvals.
 const MAX_CONCISE_OPTION_LABEL_LEN = 256;
 const CONCISE_APPROVE_OPTION_RE =
-  /^\s*(?:allow|approve|grant|permit)(?:[ \t]+(?:access|once|this|this[ \t]+exact[ \t]+command|request|command|\d+(?:\.\d+)?[ \t]?(?:[kmgt]i?b?|[kmgt]|%|mb|gb|tb|mib|gib|tib)?))?\s*$/i;
+  /^\s*(?:allow|approve|grant|permit)[ \t]+(?:access|once|this|this[ \t]+exact[ \t]+command|request|command|\d+(?:\.\d+)?[ \t]?(?:[kmgt]i?b?|[kmgt]|%|mb|gb|tb|mib|gib|tib)?)\s*$/i;
 const ACTION_APPROVE_OPTION_RE =
   /^\s*(?:allow|approve|grant|permit)\s+(?:read|write|delete|rotate|create|update|access|ssh|exec|run|command|secret|key)\b[^\n]{0,200}\brequest\s+[0-9a-f]{8,}\s*$/i;
 const CONCISE_DENY_OPTION_RE =
@@ -135,8 +142,8 @@ export function isApprovalUserInput(userInput) {
   const questionIdText = cleanString(q.id) ?? "";
   if (
     APPROVAL_PROMPT_TITLE_RE.test(headerText)
-    || APPROVAL_PROMPT_TITLE_RE.test(questionText)
-    || APPROVAL_PROMPT_TITLE_RE.test(questionIdText)
+    || APPROVAL_PROMPT_ID_RE.test(questionIdText)
+    || SESSION_APPROVAL_PROMPT_RE.test(questionText)
   ) {
     return true;
   }

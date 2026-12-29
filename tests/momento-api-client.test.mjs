@@ -1712,6 +1712,11 @@ test("mo-z8x8s9: SSH, Keywarden, pod_raise, and access_approval cards classify a
     { id: "q-ctx-flag-access", host_context: { access_approval: true }, prompts: binaryOpts },
     { id: "q-ctx-flag-pod", host_context: { pod_raise: true }, prompts: binaryOpts },
     { id: "q-signal-title", title: "Keywarden T3 SSH approval v1", prompts: binaryOpts },
+    { id: "q-signal-legacy-ssh", title: "SSH approval", prompts: binaryOpts },
+    { id: "q-signal-keywarden-approval", title: "Keywarden approval", prompts: binaryOpts },
+    { id: "q-signal-pod-raise-approval", title: "Pod raise approval", prompts: binaryOpts },
+    { id: "q-signal-access-approval", title: "Access approval", prompts: binaryOpts },
+    { id: "q-ctx-source-broker", host_context: { source: "agent-resource-broker" }, prompts: binaryOpts },
     {
       id: "q-signal-prompt-id",
       title: "Run uptime on hq0?",
@@ -1743,9 +1748,9 @@ test("mo-z8x8s9: SSH, Keywarden, pod_raise, and access_approval cards classify a
     assert.equal(isApprovalQuestion(payload), true, `Expected ${payload.id} to classify as approval`);
   }
 
-  // Non-approval questions mentioning SSH must stay in Questions (?).
-  assert.equal(
-    isApprovalQuestion({
+  // Non-approval product questions mentioning SSH, Keywarden, or pod raise must stay in Questions (?).
+  const nonApprovalPayloads = [
+    {
       id: "q-normal-ssh-choice",
       title: "Should we use SSH for git?",
       prompts: [{
@@ -1757,11 +1762,8 @@ test("mo-z8x8s9: SSH, Keywarden, pod_raise, and access_approval cards classify a
           { id: "https", label: "Use HTTPS" },
         ],
       }],
-    }),
-    false,
-  );
-  assert.equal(
-    isApprovalQuestion({
+    },
+    {
       id: "q-normal-ssh-yesno",
       title: "Keep SSH key rotation manual?",
       prompts: [{
@@ -1773,7 +1775,75 @@ test("mo-z8x8s9: SSH, Keywarden, pod_raise, and access_approval cards classify a
           { id: "no", label: "No" },
         ],
       }],
-    }),
-    false,
-  );
+    },
+    {
+      id: "q-keywarden-thai-yesno",
+      title: "Should Keywarden support Thai?",
+      prompts: [{
+        id: "i18n",
+        prompt: "Should Keywarden support Thai?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      }],
+    },
+    {
+      id: "q-pod-raise-redesign-approve-deny",
+      title: "Redesign the pod raise card?",
+      prompts: [{
+        id: "ui_redesign",
+        prompt: "Redesign the pod raise card?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "deny", label: "Deny" },
+        ],
+      }],
+    },
+    {
+      id: "q-pod-raise-redesign-yesno",
+      title: "Redesign the pod raise card?",
+      prompts: [{
+        id: "ui_redesign",
+        prompt: "Redesign the pod raise card?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      }],
+    },
+    {
+      id: "q-which-ssh-library",
+      title: "Which SSH library should we use?",
+      prompts: [{
+        id: "ssh_lib",
+        prompt: "Which SSH library should we use?",
+        allow_free_text: false,
+        options: [
+          { id: "russh", label: "russh" },
+          { id: "libssh2", label: "libssh2" },
+        ],
+      }],
+    },
+    {
+      id: "q-title-signal-generic-yesno",
+      title: "Keywarden approval",
+      prompts: [{
+        id: "decision",
+        prompt: "Proceed?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      }],
+    },
+  ];
+
+  for (const payload of nonApprovalPayloads) {
+    assert.equal(isApprovalQuestion(payload), false, `Expected ${payload.id} to stay in Questions`);
+  }
 });

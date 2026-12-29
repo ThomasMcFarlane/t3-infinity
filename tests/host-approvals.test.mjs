@@ -2039,3 +2039,64 @@ test("mo-z8x8s9: isApprovalUserInput matches SSH, host_ssh_approval, access_appr
     assert.equal(isApprovalUserInput(prompt), true, `Expected ${prompt.requestId} to route to Approvals`);
   }
 });
+
+test("mo-z8x8s9 R1: ordinary questions mentioning Keywarden, pod raise, or SSH stay in Questions", () => {
+  const nonApprovals = [
+    {
+      requestId: "req-kw-thai",
+      responseCapability: "live",
+      questions: [{
+        id: "i18n",
+        header: "Localization",
+        question: "Should Keywarden support Thai?",
+        options: [
+          { label: "Yes" },
+          { label: "No" },
+        ],
+      }],
+    },
+    {
+      requestId: "req-pod-raise-redesign-ad",
+      responseCapability: "live",
+      questions: [{
+        id: "ui_redesign",
+        header: "UI question",
+        question: "Redesign the pod raise card?",
+        options: [
+          { label: "Approve" },
+          { label: "Deny" },
+        ],
+      }],
+    },
+    {
+      requestId: "req-pod-raise-redesign-yn",
+      responseCapability: "live",
+      questions: [{
+        id: "ui_redesign",
+        header: "UI question",
+        question: "Redesign the pod raise card?",
+        options: [
+          { label: "Yes" },
+          { label: "No" },
+        ],
+      }],
+    },
+    {
+      requestId: "req-which-ssh-lib",
+      responseCapability: "live",
+      questions: [{
+        id: "ssh_lib",
+        header: "Dependency",
+        question: "Which SSH library should we use?",
+        options: [
+          { label: "russh" },
+          { label: "libssh2" },
+        ],
+      }],
+    },
+  ];
+
+  for (const prompt of nonApprovals) {
+    assert.equal(isApprovalUserInput(prompt), false, `Expected ${prompt.requestId} to stay in Questions`);
+  }
+});

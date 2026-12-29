@@ -158,6 +158,8 @@ const APPROVAL_SOURCES = new Set([
   "keywarden_ssh",
   "agent-resource",
   "agent_resource",
+  "agent-resource-broker",
+  "agent_resource_broker",
   "agent-ssh",
   "agent_ssh",
   "agent-access",
@@ -170,11 +172,16 @@ const APPROVAL_SOURCES = new Set([
   "pod_raise",
 ]);
 
-const APPROVAL_PROMPT_SIGNAL_RE =
-  /\b(keywarden|cloudwarden|agent[-_]resource|ssh[_\s-]?(?:approval|lease|request)|host[_\s-]?ssh(?:[_\s-]?(?:approval|lease|request))?|command[_\s-]?approval|host[_\s-]?approval|access[_\s-]?approval|secret[_\s-]?request|pod[_\s-]?raise)\b/i;
+const APPROVAL_TITLE_SIGNAL_RE =
+  /\b((?:keywarden|cloudwarden|agent[-_]resource|ssh|host[_\s-]?ssh|command|host|access|pod[_\s-]?raise|host[_\s-]?raise)[_\s-]+(?:approval|lease|request|grant)|secret[_\s-]?request|allow[_\s-]+access|permission[_\s-]+(?:request|prompt|approval))\b/i;
+
+const APPROVAL_PROMPT_ID_RE =
+  /^(?:ssh[_\s-]?(?:approval|lease|request)|host[_\s-]?ssh(?:[_\s-]?(?:approval|lease|request))?|keywarden[_\s-]?(?:approval|lease|request)|cloudwarden[_\s-]?(?:approval|request)|agent[-_]resource(?:[_\s-]?(?:approval|raise|request))?|command[_\s-]?approval|host[_\s-]?approval|access[_\s-]?(?:approval|request|grant)|secret[_\s-]?request|pod[_\s-]?raise|host[_\s-]?raise|permission[_\s-]?(?:request|approval)|approval[_\s-]?request)$/i;
 
 const APPROVE_LABEL_RE = /^\s*(?:always\s+)?(?:approve|allow|grant|permit|accept|yes)\b/i;
 const DENY_LABEL_RE = /^\s*(?:deny|refuse|decline|reject|block|cancel)\b|^\s*no(?:\s*$|[.,!?:;]|(?:\s+(?:thanks|way|don'?t|do\s+not|cancel|deny|refuse|reject|block|stop|keep|abort|skip))\b)/i;
+const EXPLICIT_APPROVE_LABEL_RE = /^\s*(?:always\s+)?(?:approve|allow|grant|permit|accept)\b/i;
+const EXPLICIT_DENY_LABEL_RE = /^\s*(?:deny|refuse|decline|reject|block)\b/i;
 
 const ACTIVE_ISSUE_STATUSES = new Set([
   "in_progress",
@@ -313,7 +320,7 @@ function isTruthyFlagOrPayload(value) {
  * routed to the normal Question view where every option label is explicitly
  * visible and selectable.
  */
-export function resolveApprovalOptions(question) {
+export function resolveApprovalOptions(question, { requireExplicitVerbs = false } = {}) {
   if (!question || typeof question !== "object") return null;
   if (question.approval != null) return null;
   const prompts = Array.isArray(question.prompts) ? question.prompts : [];
@@ -324,6 +331,8 @@ export function resolveApprovalOptions(question) {
   const options = Array.isArray(prompt.options) ? prompt.options : [];
   if (options.length !== 2) return null;
 
+  const approveRe = requireExplicitVerbs ? EXPLICIT_APPROVE_LABEL_RE : APPROVE_LABEL_RE;
+  const denyRe = requireExplicitVerbs ? EXPLICIT_DENY_LABEL_RE : DENY_LABEL_RE;
   const positives = [];
   const negatives = [];
   for (const opt of options) {
@@ -332,8 +341,8 @@ export function resolveApprovalOptions(question) {
     }
     const label = typeof opt.label === "string" ? opt.label.trim() : "";
     if (!label) return null;
-    const isPos = APPROVE_LABEL_RE.test(label);
-    const isNeg = DENY_LABEL_RE.test(label);
+    const isPos = approveRe.test(label);
+    const isNeg = denyRe.test(label);
     if (isPos && isNeg) return null;
     if (isPos) positives.push(opt);
     else if (isNeg) negatives.push(opt);
@@ -394,17 +403,14 @@ function hasApprovalHostContext(question) {
 
 function hasApprovalPromptSignal(question) {
   if (!question || typeof question !== "object") return false;
-  if (typeof question.title === "string" && APPROVAL_PROMPT_SIGNAL_RE.test(question.title)) {
+  if (typeof question.title === "string" && APPROVAL_TITLE_SIGNAL_RE.test(question.title)) {
     return true;
   }
   const prompts = Array.isArray(question.prompts) ? question.prompts : [];
   if (prompts.length !== 1) return false;
   const prompt = prompts[0];
   if (!prompt || typeof prompt !== "object") return false;
-  if (typeof prompt.id === "string" && APPROVAL_PROMPT_SIGNAL_RE.test(prompt.id)) {
-    return true;
-  }
-  if (typeof prompt.prompt === "string" && APPROVAL_PROMPT_SIGNAL_RE.test(prompt.prompt)) {
+  if (typeof prompt.id === "string" && APPROVAL_PROMPT_ID_RE.test(prompt.id.trim())) {
     return true;
   }
   return false;
@@ -413,21 +419,26 @@ function hasApprovalPromptSignal(question) {
 /**
  * Whether a Momento question should be rendered as a binary Approve/Deny approval card.
  * Structured approvals (`question.approval != null`) always render as approval cards.
- * Host-marked, approval-`kind`, or approval-signalled option-based questions render as
- * binary approval cards ONLY when `resolveApprovalOptions(question)` finds an unambiguous
- * single positive and single negative option; multi-scope/ambiguous option sets stay in
- * the normal Question view so the user explicitly sees and chooses every option label.
+ * Host-marked or approval-`kind` option-based questions render as binary approval cards
+ * when `resolveApprovalOptions(question)` finds an unambiguous single positive and single
+ * negative option. Unstructured title/`prompt.id` approval signals require explicit
+ * approval verbs (`approve`/`allow`/`grant`/`permit`/`accept` vs `deny`/`refuse`/`decline`/`reject`/`block`),
+ * not generic `Yes`/`No`, so ordinary product questions stay in Questions.
  */
 export function isApprovalQuestion(question) {
   if (!question || typeof question !== "object") return false;
   if (question.approval != null) return true;
   const kind = typeof question.kind === "string" ? question.kind.trim().toLowerCase() : "";
-  const isMarkedApproval =
+  const hasStructuredMark =
     APPROVAL_HOST_CONTEXT_KINDS.has(kind)
-    || hasApprovalHostContext(question)
-    || hasApprovalPromptSignal(question);
-  if (!isMarkedApproval) return false;
-  return resolveApprovalOptions(question) !== null;
+    || hasApprovalHostContext(question);
+  if (hasStructuredMark) {
+    return resolveApprovalOptions(question) !== null;
+  }
+  if (hasApprovalPromptSignal(question)) {
+    return resolveApprovalOptions(question, { requireExplicitVerbs: true }) !== null;
+  }
+  return false;
 }
 
 /**

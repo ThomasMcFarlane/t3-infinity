@@ -331,4 +331,62 @@ test("mo-z8x8s9: Android routes SSH approval cards strictly to approval badge, n
   assert.equal(map.get("hq0:inbox-thread")?.kind, "approval");
   assert.equal(map.get("hq0:inbox-thread")?.totalApproval, 4);
   assert.equal(map.get("hq0:inbox-thread")?.totalInput, 0);
+
+  // Ordinary product questions mentioning Keywarden, pod raise, or SSH stay in Questions (input).
+  const ordinaryQuestions = [
+    {
+      id: "q-kw-thai",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      host_context: { environment_id: "hq0", thread_id: "t3-orch" },
+      title: "Should Keywarden support Thai?",
+      prompts: [{
+        id: "i18n",
+        prompt: "Should Keywarden support Thai?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      }],
+    },
+    {
+      id: "q-pod-redesign",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      host_context: { environment_id: "hq0", thread_id: "t3-orch" },
+      title: "Redesign the pod raise card?",
+      prompts: [{
+        id: "ui_redesign",
+        prompt: "Redesign the pod raise card?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "deny", label: "Deny" },
+        ],
+      }],
+    },
+    {
+      id: "q-ssh-lib",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      host_context: { environment_id: "hq0", thread_id: "t3-orch" },
+      title: "Which SSH library should we use?",
+      prompts: [{
+        id: "ssh_lib",
+        prompt: "Which SSH library should we use?",
+        allow_free_text: false,
+        options: [
+          { id: "russh", label: "russh" },
+          { id: "libssh2", label: "libssh2" },
+        ],
+      }],
+    },
+  ];
+  for (const q of ordinaryQuestions) {
+    assert.equal(isApprovalQuestion(q), false, `Expected ${q.id} to stay in Questions`);
+  }
+  const mixedMap = buildThreadAttentionMap([...questions, ...ordinaryQuestions], threads, deps, now);
+  assert.equal(mixedMap.get("hq0:t3-orch")?.totalApproval, 4);
+  assert.equal(mixedMap.get("hq0:t3-orch")?.totalInput, 3);
 });
