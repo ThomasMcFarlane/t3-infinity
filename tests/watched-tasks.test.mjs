@@ -1,0 +1,510 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  MAX_WATCHED_ISSUES_CACHE_ENTRIES,
+  WATCHED_ISSUES_DEFAULT_LIMIT,
+  createMomentoApiClient,
+  isWatchedIssueCompleted,
+  isWatchedIssueRefreshEvent,
+  partitionWatchedIssues,
+  sanitizeWatchedIssueUrl,
+} from "../src/momento-api-client.mjs";
+import {
+  createWatchedTasksComponent,
+  formatWatchedTaskBadge,
+  formatWatchedTaskStatus,
+  getWatchedTaskBadgeTone,
+  getWatchedTasksCopy,
+  resolveWatchedTasksLocale,
+} from "../src/watched-tasks.mjs";
+
+const ORIGIN = "https://momento.example";
+
+function makeJsonResponse(body, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "application/json" : null) },
+    text: async () => JSON.stringify(body),
+    json: async () => body,
+  };
+}
+
+function makeMiniReact() {
+  let states = [];
+  let refs = [];
+  let effects = [];
+  let memos = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  let effectIdx = 0;
+  let memoIdx = 0;
+  let pendingRender = null;
+
+  const jsx = (type, props, key) => ({ type, props: props ?? {}, key: key ?? null });
+  const jsxs = jsx;
+
+  const React = {
+    useState(initial) {
+      const idx = stateIdx++;
+      if (!(idx in states)) {
+        states[idx] = typeof initial === "function" ? initial() : initial;
+      }
+      const setState = (next) => {
+        states[idx] = typeof next === "function" ? next(states[idx]) : next;
+        if (pendingRender) pendingRender();
+      };
+      return [states[idx], setState];
+    },
+    useRef(initial) {
+      const idx = refIdx++;
+      if (!(idx in refs)) refs[idx] = { current: initial };
+      return refs[idx];
+    },
+    useMemo(factory, deps) {
+      const idx = memoIdx++;
+      const prev = memos[idx];
+      const changed = !prev || !deps || deps.some((d, i) => !Object.is(d, prev.deps[i]));
+      if (changed) memos[idx] = { value: factory(), deps };
+      return memos[idx].value;
+    },
+    useEffect(fn, deps) {
+      const idx = effectIdx++;
+      const prev = effects[idx];
+      const changed = !prev || !deps || deps.some((d, i) => !Object.is(d, prev.deps[i]));
+      if (changed) {
+        effects[idx] = { fn, deps, cleanup: prev?.cleanup, dirty: true };
+      }
+    },
+  };
+
+  function reset() {
+    for (const e of effects) e?.cleanup?.();
+    states = [];
+    refs = [];
+    effects = [];
+    memos = [];
+  }
+
+  function render(Component, props) {
+    let lastTree = null;
+    const run = () => {
+      stateIdx = 0;
+      refIdx = 0;
+      effectIdx = 0;
+      memoIdx = 0;
+      lastTree = Component(props);
+      for (const e of effects) {
+        if (e?.dirty) {
+          e.dirty = false;
+          e.cleanup?.();
+          e.cleanup = e.fn();
+        }
+      }
+      return lastTree;
+    };
+    pendingRender = run;
+    return run();
+  }
+
+  return { React, jsx, jsxs, render, reset };
+}
+
+function findNodes(node, predicate, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (predicate(node)) out.push(node);
+  const children = node.props?.children;
+  if (Array.isArray(children)) {
+    for (const c of children) findNodes(c, predicate, out);
+  } else if (children && typeof children === "object") {
+    findNodes(children, predicate, out);
+  }
+  return out;
+}
+
+function textOf(node) {
+  if (node == null || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  return textOf(node.props?.children);
+}
+
+describe("Momento watched-issues API client helpers (mo-aenf56)", () => {
+  it("fetches, normalises real WatchedIssueSummary payloads using issue_id and optional ref", async () => {
+    const requests = [];
+    const client = createMomentoApiClient({
+      origin: ORIGIN,
+      tokenExchangeImpl: async () => ({ token: "tok", expiresIn: 600 }),
+      fetchImpl: async (url, init) => {
+        requests.push({ url: String(url), method: init?.method ?? "GET", body: init?.body ?? null });
+        return makeJsonResponse({
+          items: [
+            {
+              issue_id: "mo-projA-0250",
+              ref: "0.250",
+              project: "ThomasMcFarlane/alpha",
+              title: "Alpha shared ref task",
+              kind: "task",
+              status: "in_progress",
+              priority: "P1",
+              parent_ref: "mo-epic01",
+              updated_at: "2026-12-29T10:00:00Z",
+              finished_at: null,
+              watched_at: "2026-12-29T09:00:00Z",
+              note: "owner tracking",
+              open_question_count: 2,
+              url: `${ORIGIN}/issues/mo-projA-0250`,
+            },
+            {
+              issue_id: "mo-projB-0250",
+              ref: "0.250",
+              project: "ThomasMcFarlane/beta",
+              title: "Beta shared ref task",
+              status: "ready_for_test",
+              priority: "P0",
+              url: `${ORIGIN}/issues/mo-projB-0250`,
+            },
+            {
+              issue_id: "mo-noref-1",
+              project: "ThomasMcFarlane/t3-infinity",
+              title: "Task without ref",
+              status: "superseded",
+              priority: "P2",
+              url: "javascript:alert(1)",
+            },
+          ],
+        });
+      },
+    });
+
+    const items = await client.fetchWatchedIssues({ threadKey: "thread-1", includeCompleted: true, limit: 25 });
+    assert.equal(items.length, 3);
+    assert.equal(items[0].issue_id, "mo-projA-0250");
+    assert.equal(items[0].ref, "0.250");
+    assert.equal(items[1].issue_id, "mo-projB-0250");
+    assert.equal(items[1].ref, "0.250");
+    assert.notEqual(items[0].issue_id, items[1].issue_id);
+    assert.equal(items[2].issue_id, "mo-noref-1");
+    assert.equal(items[2].ref, null);
+    assert.equal(items[2].url, null);
+    assert.match(requests[0].url, /\/api\/v1\/watched-issues\?thread_key=thread-1&include_completed=true&limit=25$/);
+    assert.deepEqual(client.getCachedWatchedIssues("thread-1"), items);
+  });
+
+  it("clears watched-issues cache on invalidateToken and 401/403 responses", async () => {
+    let status = 200;
+    const client = createMomentoApiClient({
+      origin: ORIGIN,
+      tokenExchangeImpl: async () => ({ token: "tok-1", expiresIn: 600 }),
+      fetchImpl: async () => {
+        if (status === 200) {
+          return makeJsonResponse({
+            items: [{ issue_id: "iss-cache-1", title: "Cached", status: "in_progress" }],
+          });
+        }
+        return makeJsonResponse({ error: "forbidden" }, status);
+      },
+    });
+
+    await client.fetchWatchedIssues({ threadKey: "t-auth" });
+    assert.equal(client.getCachedWatchedIssues("t-auth")?.length, 1);
+
+    client.invalidateToken();
+    assert.equal(client.getCachedWatchedIssues("t-auth"), null);
+
+    await client.fetchWatchedIssues({ threadKey: "t-auth" });
+    assert.equal(client.getCachedWatchedIssues("t-auth")?.length, 1);
+
+    status = 403;
+    await assert.rejects(() => client.fetchWatchedIssues({ threadKey: "t-auth" }));
+    assert.equal(client.getCachedWatchedIssues("t-auth"), null);
+  });
+
+  it("defaults WATCHED_ISSUES_DEFAULT_LIMIT to 100", () => {
+    assert.equal(WATCHED_ISSUES_DEFAULT_LIMIT, 100);
+  });
+
+  it("supports watchIssue and unwatchIssue endpoints", async () => {
+    const calls = [];
+    const client = createMomentoApiClient({
+      origin: ORIGIN,
+      tokenExchangeImpl: async () => ({ token: "tok", expiresIn: 600 }),
+      fetchImpl: async (url, init) => {
+        calls.push({ url: String(url), method: init?.method ?? "GET", body: init?.body ? JSON.parse(init.body) : null });
+        if (init?.method === "DELETE") return { ok: true, status: 204, headers: { get: () => null }, text: async () => "" };
+        return makeJsonResponse({ ok: true });
+      },
+    });
+
+    await client.watchIssue({ issueId: "iss-1", threadKey: "t-1", threadLink: "t3-thread://t-1", note: "watch me" });
+    await client.unwatchIssue({ issueId: "iss-1", threadKey: "t-1" });
+
+    assert.equal(calls[0].method, "POST");
+    assert.equal(calls[0].url, `${ORIGIN}/api/v1/watched-issues`);
+    assert.deepEqual(calls[0].body, {
+      issue_id: "iss-1",
+      thread_key: "t-1",
+      thread_link: "t3-thread://t-1",
+      note: "watch me",
+    });
+    assert.equal(calls[1].method, "DELETE");
+    assert.equal(calls[1].url, `${ORIGIN}/api/v1/watched-issues/iss-1?thread_key=t-1`);
+  });
+
+  it("bounds the watched-issues cache to MAX_WATCHED_ISSUES_CACHE_ENTRIES", async () => {
+    const client = createMomentoApiClient({
+      origin: ORIGIN,
+      tokenExchangeImpl: async () => ({ token: "tok", expiresIn: 600 }),
+      fetchImpl: async () => makeJsonResponse({ items: [] }),
+    });
+    for (let i = 0; i < MAX_WATCHED_ISSUES_CACHE_ENTRIES + 5; i += 1) {
+      await client.fetchWatchedIssues({ threadKey: `thread-${i}` });
+    }
+    assert.equal(client.getCachedWatchedIssues("thread-0"), null);
+    assert.deepEqual(client.getCachedWatchedIssues(`thread-${MAX_WATCHED_ISSUES_CACHE_ENTRIES + 4}`), []);
+  });
+
+  it("validates URLs, completion status (incl. superseded), partitioning, and real SSE refresh events", () => {
+    assert.equal(sanitizeWatchedIssueUrl("https://momento.example/issues/1", ORIGIN), "https://momento.example/issues/1");
+    assert.equal(sanitizeWatchedIssueUrl("http://momento.example/issues/1", ORIGIN), null);
+    assert.equal(sanitizeWatchedIssueUrl("https://evil.example/issues/1", ORIGIN), null);
+    assert.equal(sanitizeWatchedIssueUrl("javascript:alert(1)", ORIGIN), null);
+
+    assert.equal(isWatchedIssueCompleted({ status: "done" }), true);
+    assert.equal(isWatchedIssueCompleted({ status: "closed" }), true);
+    assert.equal(isWatchedIssueCompleted({ status: "cancelled" }), true);
+    assert.equal(isWatchedIssueCompleted({ status: "superseded" }), true);
+    assert.equal(isWatchedIssueCompleted({ status: "parked" }), false);
+    assert.equal(isWatchedIssueCompleted({ status: "in_progress" }), false);
+
+    const { active, completed } = partitionWatchedIssues([
+      { issue_id: "1", status: "in_progress" },
+      { issue_id: "2", status: "done" },
+      { issue_id: "3", status: "parked" },
+      { issue_id: "4", status: "superseded" },
+    ]);
+    assert.deepEqual(active.map((i) => i.issue_id), ["1", "3"]);
+    assert.deepEqual(completed.map((i) => i.issue_id), ["2", "4"]);
+
+    assert.equal(isWatchedIssueRefreshEvent({ type: "issue_watch_added" }), true);
+    assert.equal(isWatchedIssueRefreshEvent({ type: "transitioned" }), true);
+    assert.equal(isWatchedIssueRefreshEvent({ type: "fields_updated" }), true);
+    assert.equal(isWatchedIssueRefreshEvent({ type: "question.opened" }), true);
+    assert.equal(isWatchedIssueRefreshEvent({ type: "question.answered" }), true);
+    assert.equal(isWatchedIssueRefreshEvent({ type: "comment_added" }), true);
+    assert.equal(isWatchedIssueRefreshEvent({ kind: "issue_status_changed" }), true);
+    assert.equal(isWatchedIssueRefreshEvent(null, "issue_watch_added"), true);
+    assert.equal(isWatchedIssueRefreshEvent({ type: "lease.heartbeat" }), false);
+    assert.equal(isWatchedIssueRefreshEvent({ type: "unrelated.event" }), false);
+  });
+});
+
+describe("Desktop WatchedTasksSection helpers and rendering (mo-aenf56)", () => {
+  it("supports en-GB and th i18n with explicit text status badges", () => {
+    assert.equal(resolveWatchedTasksLocale("en-GB"), "en-GB");
+    assert.equal(resolveWatchedTasksLocale("th-TH"), "th");
+    assert.equal(getWatchedTasksCopy("en-GB").title, "Watched tasks");
+    assert.equal(getWatchedTasksCopy("th").title, "งานที่ติดตาม");
+    assert.equal(getWatchedTasksCopy("en-GB").completedToggle(3), "Completed (3)");
+    assert.equal(getWatchedTasksCopy("th").completedToggle(3), "เสร็จสิ้น (3)");
+
+    assert.equal(formatWatchedTaskBadge("in_progress", "P1", "en-GB"), "In Progress · P1");
+    assert.equal(formatWatchedTaskBadge("ready_for_test", "P0", "en-GB"), "Ready for Test · P0");
+    assert.equal(formatWatchedTaskBadge("blocked_on_owner", "P0", "en-GB"), "Waiting for owner · P0");
+    assert.equal(formatWatchedTaskBadge("blocked_on_owner", "P0", "th"), "รอเจ้าของ · P0");
+    assert.equal(formatWatchedTaskBadge("superseded", null, "en-GB"), "Superseded");
+    assert.equal(formatWatchedTaskBadge("superseded", null, "th"), "ถูกแทนที่");
+    assert.equal(formatWatchedTaskBadge("parked", null, "en-GB"), "Parked");
+    assert.equal(formatWatchedTaskBadge("parked", null, "th"), "พักไว้");
+    assert.equal(formatWatchedTaskBadge("done", "P1", "en-GB"), "Done · P1");
+    assert.equal(formatWatchedTaskBadge("in_progress", "P1", "th"), "กำลังดำเนินการ · P1");
+    assert.equal(formatWatchedTaskStatus("custom_state", "en-GB"), "Custom State");
+    assert.equal(getWatchedTaskBadgeTone("ready_for_test"), "ready");
+    assert.equal(getWatchedTaskBadgeTone("blocked_on_owner"), "blocked");
+    assert.equal(getWatchedTaskBadgeTone("superseded"), "done");
+    assert.equal(getWatchedTaskBadgeTone("parked"), "waiting");
+  });
+
+  it("renders real issue_id items including colliding refs, no-ref items, safe links, and auto-collapsed Completed (N)", async () => {
+    const sample = [
+      {
+        issue_id: "iss-alpha-250",
+        ref: "0.250",
+        title: "Alpha 0.250",
+        status: "in_progress",
+        priority: "P1",
+        open_question_count: 1,
+        url: `${ORIGIN}/issues/iss-alpha-250`,
+      },
+      {
+        issue_id: "iss-beta-250",
+        ref: "0.250",
+        title: "Beta 0.250",
+        status: "ready_for_test",
+        priority: "P0",
+        open_question_count: 0,
+        url: "https://evil.example/steal",
+      },
+      {
+        issue_id: "iss-noref",
+        ref: null,
+        title: "No ref item",
+        status: "superseded",
+        priority: "P2",
+        open_question_count: 0,
+        url: `${ORIGIN}/issues/iss-noref`,
+      },
+    ];
+
+    let liveOpts = null;
+    const mockClient = {
+      origin: ORIGIN,
+      getCachedWatchedIssues: () => sample,
+      fetchWatchedIssues: async () => sample,
+      startLiveUpdates: (opts) => {
+        liveOpts = opts;
+        return () => {};
+      },
+    };
+
+    const h = makeMiniReact();
+    const Comp = createWatchedTasksComponent(h.React, h.jsx, h.jsxs, {
+      client: mockClient,
+      locale: "en-GB",
+    });
+
+    const tree = h.render(Comp, { threadId: "inbox-thread-1", locale: "en-GB" });
+    await Promise.resolve();
+
+    const activeItems = findNodes(tree, (n) => n.props?.["data-t3-wt-item"]);
+    assert.deepEqual(activeItems.map((n) => n.key), ["active:iss-alpha-250", "active:iss-beta-250"]);
+
+    const links = findNodes(tree, (n) => n.type === "a");
+    assert.equal(links.length, 1);
+    assert.equal(links[0].props.href, `${ORIGIN}/issues/iss-alpha-250`);
+
+    assert.equal(findNodes(tree, (n) => n.props?.["data-t3-wt-completed-list"]).length, 0);
+    const toggle = findNodes(tree, (n) => n.props?.["data-t3-wt-completed-toggle"])[0];
+    assert.equal(textOf(toggle).includes("Completed (1)"), true);
+
+    toggle.props.onClick();
+    const expandedTree = h.render(Comp, { threadId: "inbox-thread-1", locale: "en-GB" });
+    const completedBadges = findNodes(expandedTree, (n) => n.props?.["data-t3-wt-status-badge"]).map(textOf);
+    assert.equal(completedBadges.includes("Superseded · P2"), true);
+
+    assert.equal(typeof liveOpts?.onEvent, "function");
+    assert.equal(liveOpts.onEvent({ type: "transitioned" }), true);
+    h.reset();
+  });
+
+  it("coalesces concurrent refreshes instead of aborting in-flight requests", async () => {
+    let calls = 0;
+    let aborted = 0;
+    const resolvers = [];
+    let liveOpts = null;
+    const mockClient = {
+      origin: ORIGIN,
+      getCachedWatchedIssues: () => null,
+      fetchWatchedIssues: (_opts, signal) => {
+        calls += 1;
+        signal?.addEventListener("abort", () => {
+          aborted += 1;
+        });
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+      startLiveUpdates: (opts) => {
+        liveOpts = opts;
+        return () => {};
+      },
+    };
+
+    const h = makeMiniReact();
+    const Comp = createWatchedTasksComponent(h.React, h.jsx, h.jsxs, {
+      client: mockClient,
+      locale: "en-GB",
+    });
+
+    h.render(Comp, { threadId: "t-coal", locale: "en-GB" });
+    assert.equal(calls, 1);
+
+    // Trigger multiple SSE events while first request is in flight.
+    liveOpts.onEvent({ type: "transitioned" });
+    liveOpts.onEvent({ type: "fields_updated" });
+    liveOpts.onEvent({ type: "question.opened" });
+    assert.equal(aborted, 0);
+    assert.equal(calls, 1);
+
+    // Finish first request -> exactly one trailing refresh should run.
+    resolvers[0]([{ issue_id: "i1", title: "First", status: "in_progress" }]);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls, 2);
+
+    resolvers[1]([{ issue_id: "i2", title: "Second", status: "in_progress" }]);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls, 2);
+    h.reset();
+  });
+
+  it("never flashes thread A tasks when switching to thread B", async () => {
+    const mockClient = {
+      origin: ORIGIN,
+      getCachedWatchedIssues: (id) => (id === "thread-a"
+        ? [{ issue_id: "a-only", ref: "mo-a", title: "Thread A item", status: "in_progress" }]
+        : null),
+      fetchWatchedIssues: async ({ threadKey }) => (threadKey === "thread-a"
+        ? [{ issue_id: "a-only", ref: "mo-a", title: "Thread A item", status: "in_progress" }]
+        : []),
+      startLiveUpdates: () => () => {},
+    };
+
+    const h = makeMiniReact();
+    const Comp = createWatchedTasksComponent(h.React, h.jsx, h.jsxs, {
+      client: mockClient,
+      locale: "en-GB",
+    });
+
+    const treeA = h.render(Comp, { threadId: "thread-a", locale: "en-GB" });
+    assert.equal(findNodes(treeA, (n) => n.props?.["data-t3-wt-item"] === "a-only").length, 1);
+
+    const treeBFirstRender = h.render(Comp, { threadId: "thread-b", locale: "en-GB" });
+    assert.equal(findNodes(treeBFirstRender, (n) => n.props?.["data-t3-wt-item"] === "a-only").length, 0);
+    h.reset();
+  });
+
+  it("clears items on 401/403 auth errors and retains them on transient errors", async () => {
+    const cached = [
+      { issue_id: "k1", ref: "mo-keep1", title: "Keep visible", status: "in_progress", priority: "P0", url: null },
+    ];
+    let errToThrow = new Error("Network down");
+    const mockClient = {
+      origin: ORIGIN,
+      getCachedWatchedIssues: () => cached,
+      fetchWatchedIssues: async () => {
+        throw errToThrow;
+      },
+      startLiveUpdates: () => () => {},
+    };
+
+    const h = makeMiniReact();
+    const Comp = createWatchedTasksComponent(h.React, h.jsx, h.jsxs, {
+      client: mockClient,
+      locale: "th",
+    });
+
+    h.render(Comp, { threadId: "t-err", locale: "th" });
+    await new Promise((r) => setTimeout(r, 10));
+    const afterTransient = h.render(Comp, { threadId: "t-err", locale: "th" });
+    assert.equal(findNodes(afterTransient, (n) => n.props?.["data-t3-wt-item"] === "k1").length, 1);
+    assert.equal(textOf(findNodes(afterTransient, (n) => n.props?.["data-t3-wt-sync-paused"])[0]), "หยุดซิงก์ชั่วคราว");
+
+    errToThrow = Object.assign(new Error("Unauthorized"), { status: 401 });
+    h.render(Comp, { threadId: "t-auth-err", locale: "en-GB" });
+    await new Promise((r) => setTimeout(r, 10));
+    const afterAuth = h.render(Comp, { threadId: "t-auth-err", locale: "en-GB" });
+    assert.equal(findNodes(afterAuth, (n) => n.props?.["data-t3-wt-item"] === "k1").length, 0);
+    assert.equal(findNodes(afterAuth, (n) => n.props?.["data-t3-wt-sync-paused"]).length, 1);
+    h.reset();
+  });
+});
