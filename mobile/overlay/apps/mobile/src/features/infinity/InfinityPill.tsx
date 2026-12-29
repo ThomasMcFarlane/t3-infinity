@@ -241,7 +241,7 @@ export function InfinityPill(props: Props) {
   const trustedIconOrigins = props.allowedIconOrigins?.length
     ? props.allowedIconOrigins
     : [MOMENTO_ORIGIN];
-  const resolveMobileIconUrl = (url: string): string | null => {
+  const resolveMobileIconUrl = (url: unknown): string | null => {
     if (typeof url !== "string") return null;
     const trimmed = url.trim();
     if (!trimmed) return null;
