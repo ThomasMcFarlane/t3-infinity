@@ -94,8 +94,8 @@ function titleCaseStatus(raw: string): string {
 export function formatWatchedTaskStatus(status?: string | null, locale: WatchedTasksLocale = "en-GB"): string {
   const dict = STATUS_LABELS[locale] ?? STATUS_LABELS["en-GB"];
   const key = String(status ?? "").trim().toLowerCase();
-  if (!key) return dict.unknown;
-  return Object.hasOwn(dict, key) ? dict[key] : titleCaseStatus(key);
+  if (!key) return dict.unknown ?? "Unknown";
+  return Object.hasOwn(dict, key) ? (dict[key] ?? titleCaseStatus(key)) : titleCaseStatus(key);
 }
 
 export function formatWatchedTaskBadge(
