@@ -27,6 +27,7 @@ export type SelfUpdateStatus =
   | "idle"
   | "checking"
   | "up_to_date"
+  | "unsigned_release"
   | "update_available"
   | "downloading"
   | "verifying"
@@ -35,6 +36,17 @@ export type SelfUpdateStatus =
   | "error";
 
 export type SelfUpdateLocale = "en-GB" | "th";
+
+export interface SelfUpdateLanguageOption {
+  readonly locale: SelfUpdateLocale;
+  readonly flag: string;
+  readonly label: string;
+}
+
+export const SELF_UPDATE_LANGUAGE_OPTIONS: readonly SelfUpdateLanguageOption[] = [
+  { locale: "en-GB", flag: "🇬🇧", label: "English (UK)" },
+  { locale: "th", flag: "🇹🇭", label: "ไทย" },
+];
 
 export interface GitHubReleaseAsset {
   readonly name?: string;
@@ -130,20 +142,30 @@ export function compareVersionCodes(
   return candidateVersionCode > installedVersionCode ? "update_available" : "up_to_date";
 }
 
-export function selectLatestUpdate(
+export interface UnsignedReleaseNotice {
+  readonly versionCode: number;
+  readonly tagName: string;
+}
+
+export interface LatestReleaseInspection {
+  readonly candidate: UpdateCandidate | null;
+  readonly unsignedRelease: UnsignedReleaseNotice | null;
+}
+
+export function inspectLatestReleases(
   releases: readonly GitHubRelease[],
   installedVersionCode: number,
-): UpdateCandidate | null {
-  if (!Array.isArray(releases)) return null;
+): LatestReleaseInspection {
+  if (!Array.isArray(releases)) return { candidate: null, unsignedRelease: null };
   // Fail closed when the installed versionCode is unknown or invalid.
-  if (!isValidVersionCode(installedVersionCode)) return null;
+  if (!isValidVersionCode(installedVersionCode)) return { candidate: null, unsignedRelease: null };
   let best: UpdateCandidate | null = null;
+  let bestUnsigned: UnsignedReleaseNotice | null = null;
 
   for (const release of releases) {
     if (!release || release.draft === true) continue;
     const versionCode = parseBuildVersionCode(release.tag_name);
     if (versionCode === null || versionCode <= installedVersionCode) continue;
-    if (best !== null && versionCode <= best.versionCode) continue;
 
     const assets: readonly GitHubReleaseAsset[] = Array.isArray(release.assets)
       ? (release.assets as readonly GitHubReleaseAsset[])
@@ -151,12 +173,20 @@ export function selectLatestUpdate(
     const apkAsset = assets.find((asset: GitHubReleaseAsset) => asset?.name === APK_ASSET_NAME);
     const shaAsset = assets.find((asset: GitHubReleaseAsset) => asset?.name === SHA256_ASSET_NAME);
     const sigAsset = assets.find((asset: GitHubReleaseAsset) => asset?.name === SIG_ASSET_NAME);
-    if (!apkAsset || !shaAsset || !sigAsset) continue;
+    if (!apkAsset || !shaAsset) continue;
     if (!isPinnedReleaseDownloadUrl(apkAsset.browser_download_url)) continue;
     if (!isPinnedReleaseDownloadUrl(shaAsset.browser_download_url)) continue;
-    if (!isPinnedReleaseDownloadUrl(sigAsset.browser_download_url)) continue;
 
     const tagName = release.tag_name!.trim();
+    if (!sigAsset || !isPinnedReleaseDownloadUrl(sigAsset.browser_download_url)) {
+      if (bestUnsigned === null || versionCode > bestUnsigned.versionCode) {
+        bestUnsigned = { versionCode, tagName };
+      }
+      continue;
+    }
+
+    if (best !== null && versionCode <= best.versionCode) continue;
+
     const title =
       typeof release.name === "string" && release.name.trim() !== ""
         ? release.name.trim()
@@ -183,7 +213,17 @@ export function selectLatestUpdate(
     };
   }
 
-  return best;
+  return {
+    candidate: best,
+    unsignedRelease: best === null ? bestUnsigned : null,
+  };
+}
+
+export function selectLatestUpdate(
+  releases: readonly GitHubRelease[],
+  installedVersionCode: number,
+): UpdateCandidate | null {
+  return inspectLatestReleases(releases, installedVersionCode).candidate;
 }
 
 export function parsePersistedCandidate(raw: string | null | undefined): UpdateCandidate | null {
@@ -332,6 +372,37 @@ export function isBannerDismissed(
   return dismissedVersionCode >= candidateVersionCode;
 }
 
+export function shouldShowUpdateBanner(params: {
+  readonly supported: boolean;
+  readonly status: SelfUpdateStatus;
+  readonly errorCode: string | null;
+  readonly candidate: UpdateCandidate | null;
+  readonly installedVersionCode: number | null;
+  readonly dismissedVersionCode: number | null;
+}): boolean {
+  if (!params.supported || params.candidate === null) return false;
+  if (
+    isValidVersionCode(params.installedVersionCode) &&
+    params.candidate.versionCode <= params.installedVersionCode
+  ) {
+    return false;
+  }
+  if (isBannerDismissed(params.dismissedVersionCode, params.candidate.versionCode)) {
+    return false;
+  }
+  if (
+    params.status === "update_available" ||
+    params.status === "ready_to_install" ||
+    params.status === "permission_required"
+  ) {
+    return true;
+  }
+  return (
+    params.status === "error" &&
+    (params.errorCode === "ERR_CHECK_FAILED" || params.errorCode === "ERR_VERSION_UNKNOWN")
+  );
+}
+
 export function computeProgressPercent(bytesWritten: number, totalBytes: number): number | null {
   if (!Number.isFinite(bytesWritten) || !Number.isFinite(totalBytes) || totalBytes <= 0) {
     return null;
@@ -376,6 +447,8 @@ export interface SelfUpdateStrings {
   readonly checkButton: string;
   readonly checkingLabel: string;
   readonly upToDateLabel: string;
+  readonly unsignedReleaseLabel: string;
+  readonly unsignedReleaseSubtitle: (tagName: string) => string;
   readonly updateAvailableTitle: (tagName: string) => string;
   readonly updateAvailableSubtitle: (versionCode: number, sizeText: string) => string;
   readonly downloadAndInstallButton: string;
@@ -394,6 +467,7 @@ export interface SelfUpdateStrings {
   readonly errorInstallFailed: string;
   readonly errorChecksumMismatch: string;
   readonly errorSignatureMissing: string;
+  readonly errorSignatureFetchFailed: string;
   readonly errorSignatureInvalid: string;
   readonly errorSignatureKeyUnconfigured: string;
   readonly errorUntrustedUrl: string;
@@ -426,6 +500,8 @@ const EN_GB_STRINGS: SelfUpdateStrings = {
   checkButton: "Check for updates",
   checkingLabel: "Checking for updates…",
   upToDateLabel: "You are on the latest build.",
+  unsignedReleaseLabel: "A newer build exists, but its update signature is missing.",
+  unsignedReleaseSubtitle: (tagName) => `Release ${tagName} was blocked for safety.`,
   updateAvailableTitle: (tagName) => `Update available: ${tagName}`,
   updateAvailableSubtitle: (versionCode, sizeText) =>
     sizeText ? `Build ${versionCode} · ${sizeText}` : `Build ${versionCode}`,
@@ -447,6 +523,8 @@ const EN_GB_STRINGS: SelfUpdateStrings = {
   errorInstallFailed: "Could not open the Android installer. Please try again.",
   errorChecksumMismatch: "Checksum mismatch. The downloaded file was deleted for safety.",
   errorSignatureMissing: "The release signature file is missing. The update was blocked.",
+  errorSignatureFetchFailed:
+    "Could not download the release signature file. Check your connection and try again.",
   errorSignatureInvalid: "Invalid Ed25519 signature. The downloaded file was deleted for safety.",
   errorSignatureKeyUnconfigured: "Update signature verification key is not configured in this build.",
   errorUntrustedUrl: "Blocked an untrusted download URL.",
@@ -467,7 +545,7 @@ const EN_GB_STRINGS: SelfUpdateStrings = {
   bannerAction: "View",
   bannerDismiss: "Dismiss update banner",
   languageToggleLabel: "Update section language",
-  languageEnglish: "EN",
+  languageEnglish: "English (UK)",
   languageThai: "ไทย",
 };
 
@@ -479,6 +557,8 @@ const TH_STRINGS: SelfUpdateStrings = {
   checkButton: "ตรวจสอบอัปเดต",
   checkingLabel: "กำลังตรวจสอบอัปเดต…",
   upToDateLabel: "คุณกำลังใช้งานเวอร์ชันล่าสุดแล้ว",
+  unsignedReleaseLabel: "มีบิลด์ใหม่กว่า แต่ไม่พบลายเซ็นตรวจสอบอัปเดต",
+  unsignedReleaseSubtitle: (tagName) => `ระบบบล็อกรีลีส ${tagName} เพื่อความปลอดภัย`,
   updateAvailableTitle: (tagName) => `มีอัปเดตใหม่: ${tagName}`,
   updateAvailableSubtitle: (versionCode, sizeText) =>
     sizeText ? `บิลด์ ${versionCode} · ${sizeText}` : `บิลด์ ${versionCode}`,
@@ -500,6 +580,8 @@ const TH_STRINGS: SelfUpdateStrings = {
   errorInstallFailed: "ไม่สามารถเปิดตัวติดตั้งของ Android ได้ กรุณาลองอีกครั้ง",
   errorChecksumMismatch: "ค่าตรวจสอบ SHA-256 ไม่ตรงกัน ระบบลบไฟล์ที่ดาวน์โหลดออกแล้วเพื่อความปลอดภัย",
   errorSignatureMissing: "ไม่พบไฟล์ลายเซ็นดิจิทัลของรีลีส ระบบบล็อกการอัปเดตแล้ว",
+  errorSignatureFetchFailed:
+    "ไม่สามารถดาวน์โหลดไฟล์ลายเซ็นดิจิทัลได้ กรุณาตรวจสอบการเชื่อมต่อแล้วลองอีกครั้ง",
   errorSignatureInvalid: "ลายเซ็นดิจิทัล Ed25519 ไม่ถูกต้อง ระบบลบไฟล์ที่ดาวน์โหลดออกแล้วเพื่อความปลอดภัย",
   errorSignatureKeyUnconfigured: "ยังไม่ได้ตั้งค่าคีย์สาธารณะสำหรับตรวจสอบลายเซ็นอัปเดตในบิลด์นี้",
   errorUntrustedUrl: "ระบบบล็อกลิงก์ดาวน์โหลดที่ไม่น่าเชื่อถือ",
@@ -520,7 +602,7 @@ const TH_STRINGS: SelfUpdateStrings = {
   bannerAction: "ดู",
   bannerDismiss: "ปิดแถบแจ้งอัปเดต",
   languageToggleLabel: "ภาษาของส่วนอัปเดต",
-  languageEnglish: "EN",
+  languageEnglish: "English (UK)",
   languageThai: "ไทย",
 };
 
@@ -544,6 +626,8 @@ export function getSelfUpdateErrorMessage(
       return strings.errorChecksumMismatch;
     case "ERR_SIGNATURE_MISSING":
       return strings.errorSignatureMissing;
+    case "ERR_SIGNATURE_FETCH_FAILED":
+      return strings.errorSignatureFetchFailed;
     case "ERR_SIGNATURE_INVALID":
       return strings.errorSignatureInvalid;
     case "ERR_SIGNATURE_KEY_UNCONFIGURED":
@@ -579,12 +663,12 @@ export function getSelfUpdateErrorMessage(
   }
 }
 
-export async function fetchLatestUpdate(params: {
+export async function fetchLatestReleaseStatus(params: {
   readonly installedVersionCode: number;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
   readonly releasesUrl?: string;
-}): Promise<UpdateCandidate | null> {
+}): Promise<LatestReleaseInspection> {
   if (!isValidVersionCode(params.installedVersionCode)) {
     throw new Error("Installed app versionCode is unknown or invalid.");
   }
@@ -610,10 +694,20 @@ export async function fetchLatestUpdate(params: {
     if (!Array.isArray(payload)) {
       throw new Error("Unexpected GitHub releases response.");
     }
-    return selectLatestUpdate(payload as readonly GitHubRelease[], params.installedVersionCode);
+    return inspectLatestReleases(payload as readonly GitHubRelease[], params.installedVersionCode);
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function fetchLatestUpdate(params: {
+  readonly installedVersionCode: number;
+  readonly fetchImpl?: typeof fetch;
+  readonly timeoutMs?: number;
+  readonly releasesUrl?: string;
+}): Promise<UpdateCandidate | null> {
+  const result = await fetchLatestReleaseStatus(params);
+  return result.candidate;
 }
 
 export async function fetchExpectedSha256(params: {

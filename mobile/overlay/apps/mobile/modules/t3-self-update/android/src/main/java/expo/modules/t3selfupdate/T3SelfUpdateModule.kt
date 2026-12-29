@@ -198,7 +198,7 @@ class T3SelfUpdateModule : Module() {
         } catch (error: SelfUpdateException) {
           promise.reject(error.code, error.message, error.cause)
         } catch (error: Exception) {
-          promise.reject("ERR_SIGNATURE_INVALID", error.message ?: "Failed to fetch APK signature.", error)
+          promise.reject("ERR_SIGNATURE_FETCH_FAILED", error.message ?: "Failed to fetch APK signature.", error)
         } finally {
           connection?.disconnect()
         }
@@ -286,14 +286,15 @@ class T3SelfUpdateModule : Module() {
             )
           }
 
-          val deadlineMs = SystemClock.elapsedRealtime() + DOWNLOAD_DEADLINE_MS
+          val overallDeadlineMs = SystemClock.elapsedRealtime() + DOWNLOAD_MAX_DURATION_MS
+          var lastProgressMs = SystemClock.elapsedRealtime()
           ensureNotCancelled()
-          ensureNotTimedOut(deadlineMs)
+          ensureNotStalled(lastProgressMs, overallDeadlineMs)
 
           connection = openTrustedConnection(
             initialUrl = apkUrl,
             acceptHeader = "application/octet-stream",
-            deadlineMs = deadlineMs,
+            deadlineMs = overallDeadlineMs,
             trackForCancel = true
           )
 
@@ -324,10 +325,11 @@ class T3SelfUpdateModule : Module() {
             FileOutputStream(uniquePart).use { output ->
               while (true) {
                 ensureNotCancelled()
-                ensureNotTimedOut(deadlineMs)
+                ensureNotStalled(lastProgressMs, overallDeadlineMs)
                 val read = input.read(buffer)
                 if (read < 0) break
                 if (read == 0) continue
+                lastProgressMs = SystemClock.elapsedRealtime()
                 bytesWritten += read
                 if (bytesWritten > maxAllowedBytes) {
                   throw SelfUpdateException("ERR_FILE_TOO_LARGE", "Downloaded APK exceeds maximum allowed size.")
@@ -353,7 +355,7 @@ class T3SelfUpdateModule : Module() {
           }
 
           // Hash the closed saved file on disk before moving or installing.
-          val actualBytes = sha256File(uniquePart, deadlineMs)
+          val actualBytes = sha256File(uniquePart, overallDeadlineMs)
           val expectedBytes = hexToBytes(normalizedExpected)
           if (!MessageDigest.isEqual(actualBytes, expectedBytes)) {
             val actualHex = bytesToHex(actualBytes)
@@ -523,6 +525,13 @@ class T3SelfUpdateModule : Module() {
 
   private fun ensureNotTimedOut(deadlineMs: Long) {
     if (SystemClock.elapsedRealtime() > deadlineMs) {
+      throw SelfUpdateException("ERR_DOWNLOAD_TIMEOUT", "Update download timed out.")
+    }
+  }
+
+  private fun ensureNotStalled(lastProgressMs: Long, overallDeadlineMs: Long) {
+    val nowMs = SystemClock.elapsedRealtime()
+    if (nowMs - lastProgressMs > DOWNLOAD_STALL_TIMEOUT_MS || nowMs > overallDeadlineMs) {
       throw SelfUpdateException("ERR_DOWNLOAD_TIMEOUT", "Update download timed out.")
     }
   }
@@ -851,7 +860,8 @@ class T3SelfUpdateModule : Module() {
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 60_000
     private const val CHECKSUM_DEADLINE_MS = 30_000L
-    private const val DOWNLOAD_DEADLINE_MS = 10L * 60L * 1000L
+    private const val DOWNLOAD_STALL_TIMEOUT_MS = 90_000L
+    private const val DOWNLOAD_MAX_DURATION_MS = 60L * 60L * 1000L
     private const val MAX_REDIRECTS = 5
     private val SHA256_REGEX = Regex("^[0-9a-f]{64}$")
     private val SHA256_SUM_LINE_REGEX = Regex("^([0-9a-fA-F]{64})\\s+([*]?)(.+)$")

@@ -1,10 +1,12 @@
-import { ActivityIndicator, Pressable, View } from "react-native";
+import { useState } from "react";
+import { ActivityIndicator, Modal, Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { SettingsSection } from "../settings/components/SettingsSection";
 import { useSelfUpdate } from "./selfUpdate";
 import {
+  SELF_UPDATE_LANGUAGE_OPTIONS,
   formatBytes,
   formatVersionLabel,
   getSelfUpdateErrorMessage,
@@ -28,6 +30,11 @@ function formatLastChecked(timestamp: number | null, locale: SelfUpdateLocale): 
 export function SelfUpdateSection() {
   const update = useSelfUpdate({ autoCheck: false });
   const strings = getSelfUpdateStrings(update.locale);
+  const [languageMenuOpen, setLanguageMenuOpen] = useState(false);
+
+  const selectedLanguage =
+    SELF_UPDATE_LANGUAGE_OPTIONS.find((opt) => opt.locale === update.locale) ??
+    SELF_UPDATE_LANGUAGE_OPTIONS[0]!;
 
   const versionText = formatVersionLabel(
     update.installedVersionName,
@@ -61,28 +68,74 @@ export function SelfUpdateSection() {
     update.status === "error" && shouldRetryDownload(update.errorCode, update.candidate !== null);
 
   const languageSwitcher = (
-    <View
-      accessibilityLabel={strings.languageToggleLabel}
-      className="flex-row items-center rounded-full border border-input-border bg-subtle p-0.5"
-    >
-      {(["en-GB", "th"] as const).map((option) => {
-        const active = update.locale === option;
-        return (
-          <Pressable
-            key={option}
-            accessibilityRole="button"
-            accessibilityState={{ selected: active }}
-            onPress={() => update.setLocale(option)}
-            className={`rounded-full px-2.5 py-1 ${active ? "bg-surface" : ""}`}
-          >
-            <Text
-              className={`text-xs ${active ? "font-t3-bold text-foreground" : "text-foreground-muted"}`}
-            >
-              {option === "th" ? strings.languageThai : strings.languageEnglish}
-            </Text>
-          </Pressable>
-        );
-      })}
+    <View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={strings.languageToggleLabel}
+        accessibilityState={{ expanded: languageMenuOpen }}
+        onPress={() => setLanguageMenuOpen(true)}
+        className="flex-row items-center gap-1.5 rounded-full border border-input-border bg-subtle px-2.5 py-1"
+      >
+        <Text className="text-xs">{selectedLanguage.flag}</Text>
+        <Text className="font-t3-medium text-xs text-foreground">{selectedLanguage.label}</Text>
+        <SymbolView
+          name="chevron.down"
+          size={12}
+          tintColorClassName="accent-icon"
+          type="monochrome"
+          weight="regular"
+        />
+      </Pressable>
+      <Modal
+        transparent
+        animationType="fade"
+        visible={languageMenuOpen}
+        onRequestClose={() => setLanguageMenuOpen(false)}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={strings.languageToggleLabel}
+          onPress={() => setLanguageMenuOpen(false)}
+          className="flex-1 items-center justify-center bg-black/40 p-6"
+        >
+          <View className="w-full max-w-xs overflow-hidden rounded-2xl border border-input-border bg-surface">
+            {SELF_UPDATE_LANGUAGE_OPTIONS.map((option) => {
+              const active = update.locale === option.locale;
+              return (
+                <Pressable
+                  key={option.locale}
+                  accessibilityRole="menuitem"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => {
+                    update.setLocale(option.locale);
+                    setLanguageMenuOpen(false);
+                  }}
+                  className={`flex-row items-center justify-between px-4 py-3 ${active ? "bg-subtle" : ""}`}
+                >
+                  <View className="min-w-0 flex-row items-center gap-2.5">
+                    <Text className="text-base">{option.flag}</Text>
+                    <Text
+                      className={`text-sm ${active ? "font-t3-bold text-foreground" : "text-foreground"}`}
+                      style={{ flexShrink: 1, minWidth: 0 }}
+                    >
+                      {option.label}
+                    </Text>
+                  </View>
+                  {active ? (
+                    <SymbolView
+                      name="checkmark"
+                      size={16}
+                      tintColorClassName="accent-icon"
+                      type="monochrome"
+                      weight="semibold"
+                    />
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </View>
+        </Pressable>
+      </Modal>
     </View>
   );
 
@@ -134,6 +187,34 @@ export function SelfUpdateSection() {
             >
               {strings.upToDateLabel}
             </Text>
+          </View>
+        ) : null}
+
+        {update.status === "unsigned_release" ? (
+          <View className="min-w-0 flex-row items-start gap-2 rounded-xl border border-input-border bg-subtle px-3 py-2.5">
+            <SymbolView
+              name="exclamationmark.triangle"
+              size={18}
+              tintColorClassName="accent-icon"
+              type="monochrome"
+              weight="regular"
+            />
+            <View className="min-w-0 flex-1 gap-0.5">
+              <Text
+                className="text-sm text-foreground"
+                style={{ flexShrink: 1, minWidth: 0 }}
+              >
+                {strings.unsignedReleaseLabel}
+              </Text>
+              {update.unsignedRelease ? (
+                <Text
+                  className="text-xs text-foreground-muted"
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
+                  {strings.unsignedReleaseSubtitle(update.unsignedRelease.tagName)}
+                </Text>
+              ) : null}
+            </View>
           </View>
         ) : null}
 

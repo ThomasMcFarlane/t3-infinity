@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import {
   APK_ASSET_NAME,
   AUTO_CHECK_INTERVAL_MS,
@@ -8,16 +9,19 @@ import {
   GITHUB_RELEASES_URL,
   MAX_ANDROID_VERSION_CODE,
   PINNED_RELEASE_DOWNLOAD_PREFIX,
+  SELF_UPDATE_LANGUAGE_OPTIONS,
   SHA256_ASSET_NAME,
   SIG_ASSET_NAME,
   compareVersionCodes,
   computeProgressPercent,
   fetchExpectedSha256,
+  fetchLatestReleaseStatus,
   fetchLatestUpdate,
   formatBytes,
   formatVersionLabel,
   getSelfUpdateErrorMessage,
   getSelfUpdateStrings,
+  inspectLatestReleases,
   isBannerDismissed,
   isPinnedReleaseDownloadUrl,
   isTrustedReleaseUrl,
@@ -29,6 +33,7 @@ import {
   selectLatestUpdate,
   shouldAutoCheck,
   shouldRetryDownload,
+  shouldShowUpdateBanner,
   verifySha256Hex,
 } from "../overlay/apps/mobile/src/features/infinity/selfUpdateLogic.ts";
 
@@ -335,6 +340,7 @@ test("F6: getSelfUpdateErrorMessage maps error codes to localised en-GB and th s
     "ERR_INSTALL_FAILED",
     "ERR_CHECKSUM_MISMATCH",
     "ERR_SIGNATURE_MISSING",
+    "ERR_SIGNATURE_FETCH_FAILED",
     "ERR_SIGNATURE_INVALID",
     "ERR_SIGNATURE_KEY_UNCONFIGURED",
     "ERR_UNTRUSTED_URL",
@@ -358,6 +364,8 @@ test("F6: getSelfUpdateErrorMessage maps error codes to localised en-GB and th s
     assert.ok(th.length > 0, `Missing th message for ${code}`);
     assert.notEqual(th, en, `Thai message should differ from English for ${code}`);
   }
+  assert.doesNotMatch(getSelfUpdateErrorMessage("ERR_SIGNATURE_FETCH_FAILED", "en-GB"), /deleted/i);
+  assert.doesNotMatch(getSelfUpdateErrorMessage("ERR_SIGNATURE_FETCH_FAILED", "th"), /ลบ/);
   assert.equal(getSelfUpdateErrorMessage("ERR_UNKNOWN_XYZ", "th"), getSelfUpdateStrings("th").errorGeneric);
 });
 
@@ -443,10 +451,12 @@ test("F2/F3/F4/F8/F9: Kotlin native module enforces checksum redirect validation
   assert.match(kt, /ERR_VERSION_MISMATCH/);
   assert.match(kt, /ERR_DOWNGRADE_BLOCKED/);
 
-  // F4: Size cap, disk margin, overall deadline, cooperative cancel.
+  // F4/S3: Size cap, disk margin, stall timeout + overall ceiling, cooperative cancel.
   assert.match(kt, /HARD_MAX_APK_BYTES = 512L \* 1024L \* 1024L/);
   assert.match(kt, /MIN_INSTALL_MARGIN_BYTES = 350L \* 1024L \* 1024L/);
-  assert.match(kt, /DOWNLOAD_DEADLINE_MS/);
+  assert.match(kt, /DOWNLOAD_STALL_TIMEOUT_MS = 90_000L/);
+  assert.match(kt, /DOWNLOAD_MAX_DURATION_MS = 60L \* 60L \* 1000L/);
+  assert.match(kt, /ensureNotStalled\(lastProgressMs, overallDeadlineMs\)/);
   assert.match(kt, /Function\("cancelDownload"\)/);
   assert.match(kt, /activeConnection\.getAndSet\(null\)\?\.disconnect\(\)/);
 
@@ -457,14 +467,15 @@ test("F2/F3/F4/F8/F9: Kotlin native module enforces checksum redirect validation
   // F9: Unique temp file, sync + close before hashing on disk, delete target on failure.
   assert.match(kt, /File\.createTempFile\("T3-Infinity-\$versionCode-", "\.part", dir\)/);
   assert.match(kt, /output\.fd\.sync\(\)/);
-  assert.match(kt, /sha256File\(uniquePart, deadlineMs\)/);
+  assert.match(kt, /sha256File\(uniquePart, overallDeadlineMs\)/);
   assert.match(kt, /if \(touchedTarget\) \{\s*targetFile\?\.delete\(\)/);
 
-  // F1: Detached Ed25519 verification via Tink (Android 10-15) with 4 KiB cap, pinned public key, and fail-closed unconfigured key check.
+  // F1/S2: Detached Ed25519 verification via Tink (Android 10-15) with 4 KiB cap, pinned public key, and distinct fetch error.
   assert.match(kt, /import com\.google\.crypto\.tink\.subtle\.Ed25519Verify/);
   assert.match(kt, /AsyncFunction\("fetchExpectedSignature"\)/);
   assert.match(kt, /MAX_SIGNATURE_BYTES = 4 \* 1024/);
   assert.match(kt, /ERR_SIGNATURE_KEY_UNCONFIGURED/);
+  assert.match(kt, /ERR_SIGNATURE_FETCH_FAILED/);
   assert.match(kt, /ERR_SIGNATURE_INVALID/);
   assert.match(kt, /verifyEd25519Signature\(signatureBytes, actualBytes\)/);
   assert.match(
@@ -479,14 +490,24 @@ test("F2/F3/F4/F8/F9: Kotlin native module enforces checksum redirect validation
   );
   assert.match(gradle, /com\.google\.crypto\.tink:tink-android:/);
 
-  // F1: CI workflow signs raw 32-byte SHA-256 digest when project-prefixed secret is configured.
+  // B1: CI workflow fails closed without signing key, sets umask 077, and verifies signature against the exact pinned public key.
   const workflow = readFileSync(".github/workflows/android-apk.yml", "utf8");
   assert.match(workflow, /T3INFINITY_ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64/);
   assert.match(workflow, /secrets\.T3INFINITY_ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64/);
   assert.doesNotMatch(workflow, /(?<!T3INFINITY_)ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64/);
+  assert.match(workflow, /umask 077/);
+  assert.match(workflow, /refusing to publish an unsigned Android release/);
   assert.match(workflow, /openssl dgst -sha256 -binary T3-Infinity\.apk/);
   assert.match(workflow, /openssl pkeyutl -sign -rawin/);
+  assert.match(workflow, /openssl pkeyutl -verify -rawin -pubin -keyform DER/);
+  assert.match(workflow, /302a300506032b6570032100/);
   assert.match(workflow, /T3-Infinity\.apk\.sig/);
+
+  const ktPubKey = kt.match(/PINNED_UPDATE_ED25519_PUBLIC_KEY_HEX =\s*"([0-9a-f]{64})"/)?.[1];
+  const ciPubKey = workflow.match(/PINNED_UPDATE_ED25519_PUBLIC_KEY_HEX:\s*"([0-9a-f]{64})"/)?.[1];
+  assert.ok(ktPubKey, "Kotlin pinned Ed25519 public key must be present");
+  assert.ok(ciPubKey, "CI pinned Ed25519 public key must be present");
+  assert.equal(ciPubKey, ktPubKey, "CI and Kotlin pinned Ed25519 public keys must match exactly");
 
   // Ensure JS wrapper uses native fetchExpectedSha256 and fetchExpectedSignature and never falls back to 0.
   const ts = readFileSync("mobile/overlay/apps/mobile/src/features/infinity/selfUpdate.ts", "utf8");
@@ -506,4 +527,320 @@ test("native Android self-update module manifest and FileProvider are properly s
 
   const paths = readFileSync(`${base}res/xml/t3_self_update_file_paths.xml`, "utf8");
   assert.match(paths, /<cache-path name="apk_updates" path="updates\/" \/>/);
+});
+
+test("B1: inspectLatestReleases reports unsigned_release when newer build lacks .apk.sig", async () => {
+  const unsignedOnly = [
+    makeRelease({ versionCode: 100 }),
+    makeRelease({
+      versionCode: 110,
+      assets: [
+        {
+          name: APK_ASSET_NAME,
+          browser_download_url: `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-110/${APK_ASSET_NAME}`,
+        },
+        {
+          name: SHA256_ASSET_NAME,
+          browser_download_url: `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-110/${SHA256_ASSET_NAME}`,
+        },
+      ],
+    }),
+  ];
+
+  const inspected = inspectLatestReleases(unsignedOnly, 100);
+  assert.equal(inspected.candidate, null);
+  assert.deepEqual(inspected.unsignedRelease, { versionCode: 110, tagName: "android-build-110" });
+
+  const status = await fetchLatestReleaseStatus({
+    installedVersionCode: 100,
+    fetchImpl: async () => new Response(JSON.stringify(unsignedOnly), { status: 200 }),
+  });
+  assert.equal(status.candidate, null);
+  assert.deepEqual(status.unsignedRelease, { versionCode: 110, tagName: "android-build-110" });
+
+  assert.equal(
+    getSelfUpdateStrings("en-GB").unsignedReleaseLabel,
+    "A newer build exists, but its update signature is missing.",
+  );
+  assert.ok(getSelfUpdateStrings("th").unsignedReleaseLabel.length > 0);
+});
+
+test("S4: shouldShowUpdateBanner keeps banner visible on failed check errors", () => {
+  const candidate = {
+    versionCode: 120,
+    tagName: "android-build-120",
+    title: "T3 Infinity 120",
+    publishedAt: null,
+    apkUrl: `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-120/${APK_ASSET_NAME}`,
+    apkSizeBytes: 50_000_000,
+    sha256Url: `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-120/${SHA256_ASSET_NAME}`,
+    sigUrl: `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-120/${SIG_ASSET_NAME}`,
+    releaseUrl: null,
+  };
+
+  assert.equal(
+    shouldShowUpdateBanner({
+      supported: true,
+      status: "error",
+      errorCode: "ERR_CHECK_FAILED",
+      candidate,
+      installedVersionCode: 100,
+      dismissedVersionCode: null,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowUpdateBanner({
+      supported: true,
+      status: "error",
+      errorCode: "ERR_VERSION_UNKNOWN",
+      candidate,
+      installedVersionCode: 100,
+      dismissedVersionCode: null,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowUpdateBanner({
+      supported: true,
+      status: "error",
+      errorCode: "ERR_CHECK_FAILED",
+      candidate,
+      installedVersionCode: 120,
+      dismissedVersionCode: null,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowUpdateBanner({
+      supported: true,
+      status: "error",
+      errorCode: "ERR_CHECK_FAILED",
+      candidate,
+      installedVersionCode: 100,
+      dismissedVersionCode: 120,
+    }),
+    false,
+  );
+});
+
+test("S5: language selector uses flag dropdown options for en-GB and th", () => {
+  assert.deepEqual(
+    SELF_UPDATE_LANGUAGE_OPTIONS.map((o) => ({ locale: o.locale, flag: o.flag, label: o.label })),
+    [
+      { locale: "en-GB", flag: "🇬🇧", label: "English (UK)" },
+      { locale: "th", flag: "🇹🇭", label: "ไทย" },
+    ],
+  );
+  const section = readFileSync(
+    "mobile/overlay/apps/mobile/src/features/infinity/SelfUpdateSection.tsx",
+    "utf8",
+  );
+  assert.match(section, /SELF_UPDATE_LANGUAGE_OPTIONS/);
+  assert.match(section, /<Modal/);
+  assert.match(section, /accessibilityState=\{\{ expanded: languageMenuOpen \}\}/);
+  assert.match(section, /accessibilityRole="menuitem"/);
+  assert.match(section, /chevron\.down/);
+});
+
+// Harness to import the real selfUpdate.ts with mocked Expo / React Native native modules.
+const mockState = {
+  storage: new Map(),
+  native: null,
+  fetchImpl: async () => new Response("[]", { status: 200 }),
+};
+globalThis.__T3_SELF_UPDATE_TEST_MOCK__ = mockState;
+
+const MOCK_MODULES = {
+  "expo-application": "export const nativeBuildVersion = '100';",
+  "expo-constants": "export default { expoConfig: { version: '0.1.0' } };",
+  expo: "export function requireOptionalNativeModule() { return globalThis.__T3_SELF_UPDATE_TEST_MOCK__.native; }",
+  "expo-sqlite/kv-store": `export default {
+    getItemSync: (k) => globalThis.__T3_SELF_UPDATE_TEST_MOCK__.storage.get(k) ?? null,
+    setItemSync: (k, v) => { globalThis.__T3_SELF_UPDATE_TEST_MOCK__.storage.set(k, v); },
+    removeItemSync: (k) => { globalThis.__T3_SELF_UPDATE_TEST_MOCK__.storage.delete(k); },
+  };`,
+  react: `export function useEffect() {}
+    export function useSyncExternalStore(_sub, getSnap) { return getSnap(); }`,
+  "react-native": `export const Platform = { OS: 'android' };
+    export const AppState = { addEventListener: () => ({ remove() {} }) };`,
+  "../../i18n/formattingLocale": "export function useFormattingLocale() { return 'en-GB'; }",
+};
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (Object.hasOwn(MOCK_MODULES, specifier)) {
+      return { url: `data:text/javascript,${encodeURIComponent(MOCK_MODULES[specifier])}`, shortCircuit: true };
+    }
+    if (specifier === "./selfUpdateLogic" && context.parentURL?.includes("/infinity/selfUpdate.ts")) {
+      return nextResolve("./selfUpdateLogic.ts", context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+async function loadFreshSelfUpdate(tag, nativeOverrides = {}) {
+  const calls = {
+    fetchExpectedSha256: 0,
+    fetchExpectedSignature: 0,
+    downloadAndVerifyApk: 0,
+    installApk: 0,
+    cancelDownload: 0,
+  };
+  mockState.storage = new Map();
+  mockState.native = {
+    getInstalledVersion: async () => ({ versionName: "0.1.0", versionCode: 100 }),
+    cleanupStaleApks: async () => 0,
+    fetchExpectedSha256: async () => {
+      calls.fetchExpectedSha256 += 1;
+      return VALID_HEX;
+    },
+    fetchExpectedSignature: async () => {
+      calls.fetchExpectedSignature += 1;
+      return "AAAA";
+    },
+    cancelDownload: () => {
+      calls.cancelDownload += 1;
+      return true;
+    },
+    downloadAndVerifyApk: async () => {
+      calls.downloadAndVerifyApk += 1;
+      return {
+        path: "/cache/updates/T3-Infinity-120.apk",
+        sha256: VALID_HEX,
+        bytesWritten: 1024,
+        versionCode: 120,
+      };
+    },
+    canRequestPackageInstalls: () => true,
+    openUnknownAppSourcesSettings: () => true,
+    installApk: async () => {
+      calls.installApk += 1;
+      return true;
+    },
+    addListener: () => ({ remove() {} }),
+    ...nativeOverrides,
+  };
+
+  const mod = await import(
+    `../overlay/apps/mobile/src/features/infinity/selfUpdate.ts?case=${encodeURIComponent(tag)}`
+  );
+  return { mod, calls };
+}
+
+test("B2: cancelling during checksum/signature fetch aborts before downloadAndVerifyApk and installApk", async () => {
+  let resolveSha;
+  let resolveSig;
+  const shaPromise = new Promise((r) => {
+    resolveSha = r;
+  });
+  const sigPromise = new Promise((r) => {
+    resolveSig = r;
+  });
+
+  const { mod, calls } = await loadFreshSelfUpdate("b2-cancel", {
+    fetchExpectedSha256: async () => {
+      calls.fetchExpectedSha256 += 1;
+      return shaPromise;
+    },
+    fetchExpectedSignature: async () => {
+      calls.fetchExpectedSignature += 1;
+      return sigPromise;
+    },
+  });
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify([makeRelease({ versionCode: 120 })]), { status: 200 });
+  try {
+    await mod.checkForSelfUpdate({ force: true });
+    assert.equal(mod.useSelfUpdate().status, "update_available");
+
+    const downloadPromise = mod.downloadAndInstallSelfUpdate();
+    await Promise.resolve();
+    assert.equal(calls.fetchExpectedSha256, 1);
+    assert.equal(calls.fetchExpectedSignature, 1);
+
+    mod.cancelSelfUpdateDownload();
+    assert.equal(calls.cancelDownload, 1);
+
+    resolveSha(VALID_HEX);
+    resolveSig("AAAA");
+    await downloadPromise;
+
+    assert.equal(calls.downloadAndVerifyApk, 0, "downloadAndVerifyApk must NOT be called after cancel");
+    assert.equal(calls.installApk, 0, "installApk must NOT be called after cancel");
+    assert.equal(mod.useSelfUpdate().status, "update_available");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("S1: Retry after installApk fails with ERR_INSTALL_FAILED reuses verified APK without re-downloading", async () => {
+  let attempt = 0;
+  const { mod, calls } = await loadFreshSelfUpdate("s1-retry", {
+    installApk: async () => {
+      calls.installApk += 1;
+      attempt += 1;
+      if (attempt === 1) {
+        const err = new Error("Installer failed to open");
+        err.code = "ERR_INSTALL_FAILED";
+        throw err;
+      }
+      return true;
+    },
+  });
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify([makeRelease({ versionCode: 120 })]), { status: 200 });
+  try {
+    await mod.checkForSelfUpdate({ force: true });
+    await mod.downloadAndInstallSelfUpdate();
+
+    assert.equal(calls.downloadAndVerifyApk, 1);
+    assert.equal(calls.installApk, 1);
+    assert.equal(mod.useSelfUpdate().status, "error");
+    assert.equal(mod.useSelfUpdate().errorCode, "ERR_INSTALL_FAILED");
+
+    // Retry should reuse the already verified APK on disk.
+    await mod.downloadAndInstallSelfUpdate();
+    assert.equal(calls.fetchExpectedSha256, 1, "must NOT re-fetch checksum on installer retry");
+    assert.equal(calls.fetchExpectedSignature, 1, "must NOT re-fetch signature on installer retry");
+    assert.equal(calls.downloadAndVerifyApk, 1, "must NOT re-download APK on installer retry");
+    assert.equal(calls.installApk, 2, "must re-attempt installApk");
+    assert.equal(mod.useSelfUpdate().status, "ready_to_install");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("S4: failed background check preserves known update candidate and keeps banner visible", async () => {
+  const { mod } = await loadFreshSelfUpdate("s4-bg-check");
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify([makeRelease({ versionCode: 120 })]), { status: 200 });
+    await mod.checkForSelfUpdate({ force: true });
+    assert.equal(mod.useSelfUpdate().status, "update_available");
+    assert.equal(mod.useSelfUpdate().showBanner, true);
+
+    // Simulate lastCheckedAt older than AUTO_CHECK_INTERVAL_MS so background check runs.
+    const origNow = Date.now;
+    Date.now = () => origNow() + AUTO_CHECK_INTERVAL_MS + 60_000;
+    try {
+      globalThis.fetch = async () => {
+        throw new Error("Network offline");
+      };
+      await mod.checkForSelfUpdate({ force: false });
+      const snap = mod.useSelfUpdate();
+      assert.equal(snap.candidate?.versionCode, 120);
+      assert.equal(snap.showBanner, true);
+      assert.equal(snap.status, "update_available");
+    } finally {
+      Date.now = origNow;
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
