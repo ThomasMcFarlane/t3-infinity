@@ -326,7 +326,34 @@ test("Native order stays native when items are hidden and filters hidden threads
   );
 });
 
-test("deleting a group clears normal member assignments for project fallback while keeping auto-orchestrators opted out", () => {
+test("defaults has no built-in Orchestrators group and never auto-assigns by title", () => {
+  const orch = thread("Platform Orchestrator", { projectId: "repo-a" });
+  const regular = thread("regular", { projectId: "repo-a" });
+  assert.deepEqual(defaults().groups, []);
+  assert.equal(membership(defaults(), orch), null);
+  assert.equal(membership(defaults(), regular), null);
+
+  const built = build([orch, regular]);
+  assert.equal(built.ordered.some((s) => s.key === "custom:orchestrators"), false);
+  assert.equal(built.owners.get(keyOf(orch)).key, "everything");
+  assert.equal(built.owners.get(keyOf(regular)).key, "everything");
+});
+
+test("hideOrchestratorSuffix strips trailing Orchestrator for display and alphabetical sort", () => {
+  const alpha = thread("Alpha Orchestrator");
+  const beta = thread("Beta Chat");
+  const gamma = thread("Gamma Orchestrator");
+  const plain = build([alpha, beta, gamma], { mode: "alphabetical" });
+  assert.deepEqual(titles(plain), ["Alpha Orchestrator", "Beta Chat", "Gamma Orchestrator"]);
+
+  const hidden = build([alpha, beta, gamma], {
+    mode: "alphabetical",
+    sections: { everything: { hideOrchestratorSuffix: true } },
+  });
+  assert.deepEqual(titles(hidden), ["Alpha", "Beta Chat", "Gamma"]);
+});
+
+test("deleting a custom group clears all member assignments for project fallback", () => {
   const regular = thread("regular", { projectId: "repo-a" });
   const orch = thread("Platform Orchestrator", { projectId: "repo-a" });
   const threadsByKey = new Map([regular, orch].map((t) => [keyOf(t), t]));
@@ -339,14 +366,14 @@ test("deleting a group clears normal member assignments for project fallback whi
 
   prefs = editGroup(prefs, games.id, null, threadsByKey);
   assert.equal(Object.hasOwn(prefs.assignments, keyOf(regular)), false);
-  assert.equal(prefs.assignments[keyOf(orch)], null);
+  assert.equal(Object.hasOwn(prefs.assignments, keyOf(orch)), false);
   assert.equal(membership(prefs, regular), null);
   assert.equal(membership(prefs, orch), null);
 
-  // Subsequent project-level group assignment picks up the regular former member.
+  // Subsequent project-level group assignment picks up both former members.
   prefs = assignProjectGroup(prefs, ["one:repo-a"], team);
   assert.equal(membership(prefs, regular), team.id);
-  assert.equal(membership(prefs, orch), null);
+  assert.equal(membership(prefs, orch), team.id);
 });
 
 test("hidden threads and projects stay filtered when Needs input and search are both active", () => {

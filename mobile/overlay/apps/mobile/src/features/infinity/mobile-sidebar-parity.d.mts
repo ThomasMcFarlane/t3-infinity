@@ -68,6 +68,7 @@ export interface MobileSidebarStrings {
   readonly keepPendingInGroup: string;
   readonly inputLevelTopLevel: string;
   readonly inputLevelSubthreads: string;
+  readonly hideOrchestratorSuffix: string;
   readonly emptyNeedsInputTitle: string;
   readonly emptyNeedsInputDetail: string;
   readonly optionsFor: (name: string) => string;
@@ -97,6 +98,8 @@ export const MOBILE_SIDEBAR_STRINGS: Readonly<Record<MobileSidebarLocale, Mobile
 export function resolveMobileSidebarLocale(locale: unknown): MobileSidebarLocale;
 export function getMobileSidebarStrings(locale: unknown): MobileSidebarStrings;
 export function isNeedsInputThread(thread: Record<string, unknown> | null | undefined): boolean;
+export function isOrchestratorTitle(title: unknown): boolean;
+export function formatOrchestratorDisplayTitle(title: string): string;
 export function normaliseMobileSidebarSortMode(mode: unknown): MobileSidebarSortMode;
 export function sortMobileSidebarThreads<T>(
   threads: readonly T[],
