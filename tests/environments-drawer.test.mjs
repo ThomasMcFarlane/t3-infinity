@@ -1099,6 +1099,10 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
     };
     globalThis.fetch = async (url, init) => {
       calls.push(url);
+      if (url === "/t3-infinity-runtime-versions.json") {
+        authHeaders.push(init?.headers?.Authorization ?? null);
+        return Response.json(livePayload);
+      }
       if (url === "/t3-infinity-config.json") {
         return Response.json({
           runtimeVersionsUrl: "https://t3-infinity.dynacom.dev/@t3code/desktop-frontend-runtime-versions",
@@ -1189,9 +1193,9 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
       // First render registers known environments via adapter.setEnvironments.
       PersistentEnvironmentsPanel();
       await adapter.refresh();
-      assert.ok(calls.includes("/t3-infinity-config.json"));
-      assert.ok(calls.includes("https://t3-infinity.dynacom.dev/@t3code/desktop-frontend-runtime-versions"));
-      assert.deepStrictEqual(authHeaders, ["Bearer test-rv-token-1234567890"]);
+      assert.ok(calls.includes("/t3-infinity-runtime-versions.json"));
+      assert.deepStrictEqual(authHeaders, [null]);
+      assert.ok(calls.every((u) => !String(u).includes("/t3-infinity-config.json")));
       assert.ok(calls.every((u) => !String(u).includes("127.0.0.1")));
       assert.ok(calls.every((u) => !String(u).includes("t3.hq0.dynacom.dev")));
 
