@@ -1124,17 +1124,23 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 /* Native hover actions normally replace the status. Give them their own
    space when there is an unanswered request, including in compact rows and
    when 0.1.19 omits data-t3-attention-kind or hides via
-   group-any-hover/sidebar-row or group-any-hover/thread-group. */
+   group-any-hover/sidebar-row or group-any-hover/thread-group.
+   Keep the status slot pinned flush right (margin-left: auto) and put the
+   attention icon after any hover actions (order: 2 vs order: 1) so the blue
+   `?` / approval shield never jumps left or gets pushed over on hover. */
 :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons),
 :is(.group\/sidebar-row, .group\/thread-group):hover :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) {
+  margin-left: auto;
   gap: 4px;
   align-items: center;
+  justify-content: flex-end;
   opacity: 1 !important;
 }
 :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :first-child,
 :is(.group\/sidebar-row, .group\/thread-group):hover :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :first-child {
   position: relative !important;
   right: auto !important;
+  order: 2;
   opacity: 1 !important;
   pointer-events: auto;
 }
@@ -1146,12 +1152,14 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 :is([data-thread-item], .t3-compact-row, .group\/sidebar-row):is(:hover, :has(:focus-visible)) :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :nth-child(2):not([data-jump-hint]),
 :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons):is(:hover, :has(:focus-visible)) > :nth-child(2):not([data-jump-hint]) {
   position: static !important;
+  order: 1;
   opacity: 1 !important;
   pointer-events: auto !important;
 }
 .t3-compact-row:is(:hover, :has(:focus-visible)) .group\/sidebar-status-slot:has(.t3-attention-icons) > :first-child {
   position: relative !important;
   right: auto !important;
+  order: 2;
   opacity: 1 !important;
 }
 .t3-orchestrator-child[data-t3-active="true"] {
