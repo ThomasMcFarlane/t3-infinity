@@ -20107,13 +20107,10 @@ test("Android counter tabs render only the icon and number, with labels for scre
   const counters = bar.slice(bar.indexOf("{segments.map"));
   assert.match(counters, /accessibilityLabel=\{label\}/);
   assert.match(counters, /tabTitle\(tab\)/);
-  assert.match(counters, /<ReadyForTestIcon/);
+  assert.match(bar, /if \(tab === "ready_for_test"\)\s*\{\s*return <ReadyForTestIcon/);
   assert.match(counters, /<SymbolIcon tab=\{tab\}/);
-  assert.deepEqual([...counters.matchAll(/<Text\b[^>]*>(.*?)<\/Text>/gs)].map(m => m[1]), [
-    "{boundedRftCount}",
-    "{boundedRftCount}",
-    "{regularOnlyCount}",
-    "{counts[tab]}",
+  assert.deepEqual([...counters.matchAll(/<Text\b[^>]*>(.*?)<\/Text>/gs)].map(m => m[1].trim()), [
+    "{displayCount}",
   ]);
   assert.match(bar, /activity \|\| "Working"/);
 });
@@ -21805,16 +21802,232 @@ test("mo-tp7pn0 R1: Desktop grant_scope submits one_shot with memoised callbacks
     initialExpanded: false,
   });
   rftHost.flush();
-  const inputTab = findOne(rftTree, (n) => n.props?.["data-t3-pill-tab"] === "input");
-  assert.ok(inputTab, "expected input tab in collapsed pill bar");
-  assert.equal(inputTab.props["data-t3-pill-rft-count"], "1");
+  const rftTab = findOne(rftTree, (n) => n.props?.["data-t3-pill-tab"] === "ready_for_test");
+  assert.ok(rftTab, "expected separate ready_for_test tab in collapsed pill bar");
+  assert.equal(rftTab.props["data-t3-pill-rft-count"], "1");
   assert.ok(
-    findOne(inputTab, (n) => n.props?.["data-t3-rft-icon"] === "true"),
+    findOne(rftTab, (n) => n.props?.["data-t3-rft-icon"] === "true"),
     "collapsed pill bar must render dedicated clipboard-check Ready-for-Test icon when RFT items are queued",
   );
   assert.equal(
-    findOne(inputTab, (n) => n.props?.["data-ico"] === "question"),
+    findOne(rftTree, (n) => n.props?.["data-t3-pill-tab"] === "input"),
     null,
-    "collapsed pill bar must not show generic question icon when only RFT items are queued",
+    "collapsed pill bar must not show Questions tab when only RFT items are queued",
   );
+});
+
+test("mo-2lajwd: ready_for_test tab is list-first for 1 item and several items, with Back to All (1)", (t) => {
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listFeed() { return []; },
+    async getStatus() { return { ok: true }; },
+    subscribe() { return () => {}; },
+  };
+  const evt = () => ({ stopPropagation() {}, preventDefault() {} });
+
+  // 1. Single Ready for test item: clicking tab opens list-first, opening detail + Back returns to list with All (1).
+  const singleHost = makeStatefulReact();
+  t.after(() => singleHost.cleanup());
+  const rftOne = {
+    id: "moq-rft-1",
+    status: "open",
+    kind: "sign_off",
+    thread_id: "thr-rft-1",
+    title: "Sign off single UI fix",
+    prompts: [{ id: "p1", prompt: "Verify single fix", options: [{ id: "ok", label: "Approve" }] }],
+  };
+  const renderSingle = () => {
+    singleHost.reset();
+    const out = NativeBottomPill({
+      React: singleHost.React,
+      jsx,
+      apiClient: fakeClient,
+      momentoOrigin: "https://example.test",
+      disableLiveUpdates: true,
+      context: { environmentId: "hq0", threadId: "thr-rft-1", chatKey: "hq0:thr-rft-1", scope: "inbox" },
+      initialQuestions: [rftOne],
+      initialExpanded: false,
+    });
+    singleHost.flush();
+    return out;
+  };
+  let tree = renderSingle();
+  const singleRftTab = findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "ready_for_test");
+  assert.ok(singleRftTab, "expected ready_for_test pill tab for 1 item");
+  singleRftTab.props.onClick(evt());
+  tree = renderSingle();
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "moq-rft-1"),
+    "clicking ready_for_test with 1 item must open list-first showing the row",
+  );
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"),
+    null,
+    "clicking ready_for_test with 1 item must not jump straight into detail",
+  );
+  const openRow = findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "moq-rft-1");
+  openRow.props.onClick(evt());
+  tree = renderSingle();
+  assert.ok(
+    findOne(
+      tree,
+      (n) => n.props?.["data-t3-pill-question-detail"] === "true"
+        && n.props?.["data-t3-pill-question-id"] === "moq-rft-1",
+    ),
+    "clicking the single row must open its detail view",
+  );
+  const backBtn = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
+  assert.ok(backBtn, "detail view must show Back button");
+  assert.match(collectText(backBtn), /All \(1\)/);
+  backBtn.props.onClick(evt());
+  tree = renderSingle();
+  assert.ok(
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "moq-rft-1"),
+    "clicking Back must return to list-first view",
+  );
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"),
+    null,
+    "clicking Back must close detail view",
+  );
+
+  // 2. Several Ready for test items mixed with regular questions: ready_for_test lists all RFT items and zero regular questions.
+  const multiHost = makeStatefulReact();
+  t.after(() => multiHost.cleanup());
+  const rftA = {
+    id: "moq-rft-a",
+    status: "open",
+    kind: "sign_off",
+    thread_id: "thr-rft-a",
+    title: "Sign off feature A",
+    prompts: [{ id: "pa", prompt: "Verify A", options: [{ id: "ok", label: "Approve" }] }],
+  };
+  const rftB = {
+    id: "moq-rft-b",
+    status: "open",
+    kind: "ready_for_test",
+    thread_id: "thr-rft-b",
+    title: "Verify feature B",
+    prompts: [{ id: "pb", prompt: "Verify B", options: [{ id: "ok", label: "Approve" }] }],
+  };
+  const regularQ = {
+    id: "moq-reg-1",
+    status: "open",
+    kind: "question",
+    thread_id: "thr-reg-1",
+    title: "Pick a colour scheme",
+    prompts: [{ id: "pq", prompt: "Which theme?", options: [{ id: "dark", label: "Dark" }] }],
+  };
+  const renderMulti = () => {
+    multiHost.reset();
+    const out = NativeBottomPill({
+      React: multiHost.React,
+      jsx,
+      apiClient: fakeClient,
+      momentoOrigin: "https://example.test",
+      disableLiveUpdates: true,
+      context: { environmentId: "hq0", threadId: "thr-rft-a", chatKey: "hq0:thr-rft-a", scope: "inbox" },
+      initialQuestions: [rftA, rftB, regularQ],
+      initialExpanded: false,
+    });
+    multiHost.flush();
+    return out;
+  };
+  let mTree = renderMulti();
+  const multiRftTab = findOne(mTree, (n) => n.props?.["data-t3-pill-tab"] === "ready_for_test");
+  assert.ok(multiRftTab, "expected ready_for_test tab for multiple items");
+  multiRftTab.props.onClick(evt());
+  mTree = renderMulti();
+  assert.ok(findOne(mTree, (n) => n.props?.["data-t3-pill-question-row"] === "moq-rft-a"));
+  assert.ok(findOne(mTree, (n) => n.props?.["data-t3-pill-question-row"] === "moq-rft-b"));
+  assert.equal(findOne(mTree, (n) => n.props?.["data-t3-pill-question-row"] === "moq-reg-1"), null);
+  assert.equal(findOne(mTree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"), null);
+});
+
+test("mo-2lajwd: switching Inbox Projects popover language to Thai updates Questions and Ready for test list headers", (t) => {
+  const origLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const origDocument = globalThis.document;
+  const store = new Map();
+  t.after(() => {
+    if (origLocalStorageDesc) {
+      Object.defineProperty(globalThis, "localStorage", origLocalStorageDesc);
+    } else {
+      delete globalThis.localStorage;
+    }
+    globalThis.document = origDocument;
+  });
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem: (key) => (store.has(key) ? store.get(key) : null),
+      setItem: (key, val) => { store.set(key, String(val)); },
+      removeItem: (key) => { store.delete(key); },
+    },
+  });
+  globalThis.document = { documentElement: { lang: "en-GB" } };
+
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async listFeed() { return []; },
+    async getStatus() { return { ok: true }; },
+    subscribe() { return () => {}; },
+  };
+  const evt = () => ({ stopPropagation() {}, preventDefault() {} });
+  const rftQ = {
+    id: "moq-th-rft",
+    status: "open",
+    kind: "sign_off",
+    thread_id: "thr-th-rft",
+    title: "Verify Thai header",
+    prompts: [{ id: "pr", prompt: "Check RFT", options: [{ id: "ok", label: "Approve" }] }],
+  };
+  const regQ = {
+    id: "moq-th-q",
+    status: "open",
+    kind: "question",
+    thread_id: "thr-th-q",
+    title: "Choose option",
+    prompts: [{ id: "pq", prompt: "Which one?", options: [{ id: "a", label: "Option A" }] }],
+  };
+
+  const host = makeStatefulReact();
+  t.after(() => host.cleanup());
+  const render = (initialTab = "input") => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      apiClient: fakeClient,
+      momentoOrigin: "https://example.test",
+      disableLiveUpdates: true,
+      context: { environmentId: "hq0", threadId: "thr-th-q", chatKey: "hq0:thr-th-q", scope: "inbox" },
+      initialQuestions: [rftQ, regQ],
+      initialExpanded: true,
+      initialTab,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render("input");
+  const toggleBtn = findOne(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true");
+  assert.ok(toggleBtn, "expected Projects filter toggle in Inbox scope");
+  toggleBtn.props.onClick(evt());
+  tree = render("input");
+  const langSelect = findOne(tree, (n) => n.props?.["data-t3-pill-project-filter-lang"] === "true");
+  assert.ok(langSelect, "expected language selector in Projects popover");
+  langSelect.props.onChange({ target: { value: "th" }, stopPropagation() {}, preventDefault() {} });
+  tree = render("input");
+  const qText = collectText(tree);
+  assert.match(qText, /คำถาม \(1\)/, `expected Thai Questions header, got: ${qText}`);
+  assert.doesNotMatch(qText, /Questions \(1\)/);
+
+  const rftTab = findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "ready_for_test");
+  assert.ok(rftTab, "expected ready_for_test tab");
+  rftTab.props.onClick(evt());
+  tree = render("input");
+  const rftText = collectText(tree);
+  assert.match(rftText, /พร้อมทดสอบ \(1\)/, `expected Thai Ready for test header, got: ${rftText}`);
+  assert.doesNotMatch(rftText, /Ready for test \(1\)/);
 });

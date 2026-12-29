@@ -425,7 +425,7 @@ function parseServerDraftTimestampMs(question) {
   return 0;
 }
 
-export const PILL_TABS = Object.freeze(["own", "waiting", "input", "approval"]);
+export const PILL_TABS = Object.freeze(["own", "waiting", "ready_for_test", "input", "approval"]);
 
 /* ---- Exact Momento SVG path constants (ProviderIcon.tsx & ModelIcons.tsx) ---- */
 const CODEX_PATH = "M252.794 108.802C289.191 99.0484 326.265 110.305 351.148 135.135C385.113 126.072 422.85 134.862 449.492 161.505C476.136 188.149 484.925 225.888 475.862 259.85V259.854C500.696 284.735 511.95 321.81 502.198 358.207C492.447 394.602 464.161 421.084 430.215 430.217C421.083 464.162 394.603 492.448 358.206 502.199C321.812 511.951 284.734 500.693 259.852 475.864C225.887 484.927 188.15 476.137 161.507 449.495C134.864 422.851 126.073 385.111 135.136 351.149C110.304 326.266 99.0496 289.192 108.801 252.795C118.552 216.4 146.84 189.918 180.784 180.785C189.917 146.841 216.396 118.553 252.794 108.802ZM374.292 407.145C374.292 411.271 372.092 415.086 368.517 417.148L283.723 466.102C302.487 480.585 327.555 486.459 352.217 479.852C386.997 470.532 410.068 439.312 410.555 405.006V317.717C410.555 315.08 409.125 312.621 406.843 311.303L374.292 292.509V407.145ZM251.868 415.897C248.296 417.959 243.893 417.959 240.317 415.897L155.526 366.942C152.366 390.436 159.811 415.08 177.866 433.136H177.863C203.325 458.594 241.896 462.962 271.85 446.232L347.449 402.586C349.735 401.268 351.148 398.8 351.148 396.163V358.579L251.868 415.897ZM368.602 220.628C366.319 219.309 363.474 219.318 361.191 220.637L328.641 239.431L427.921 296.749C431.496 298.811 433.697 302.627 433.697 306.752V404.661C455.622 395.654 473.244 376.881 479.851 352.218C489.169 317.442 473.668 281.85 444.201 264.274L368.602 220.628ZM177.303 206.34C155.377 215.348 137.756 234.122 131.148 258.783C121.832 293.561 137.331 329.153 166.799 346.727L242.398 390.373C244.68 391.692 247.525 391.684 249.807 390.366L282.357 371.572L183.078 314.253C179.504 312.189 177.303 308.375 177.303 304.251V206.34ZM259.849 279.145V331.858L305.5 358.213L351.15 331.858V279.145L305.5 252.789L259.849 279.145ZM327.276 144.9C308.512 130.418 283.445 124.543 258.782 131.15C224.002 140.471 200.931 171.691 200.445 205.995V293.286C200.445 295.923 201.875 298.381 204.158 299.7L236.707 318.493V203.856C236.707 199.731 238.909 195.916 242.483 193.853L327.276 144.9ZM433.137 177.867C407.675 152.407 369.103 148.038 339.149 164.769L263.55 208.415C261.265 209.734 259.852 212.202 259.852 214.838V252.423L359.132 195.105C362.703 193.041 367.108 193.041 370.682 195.105L455.473 244.06C458.635 220.567 451.189 195.922 433.135 177.867H433.137Z";
@@ -6841,23 +6841,27 @@ function buildQuestionAttentionItemForTarget(questions, baseTarget, nowMs = Date
 export function selectDefaultPillTab({
   currentTab = null,
   approvalCount = 0,
+  readyForTestCount = 0,
   questionCount = 0,
   activeCount = 0,
   waitingCount = 0,
   currentThreadRunning = false,
   hasOpenDetail = false,
   unfilteredApprovalCount = null,
+  unfilteredReadyForTestCount = null,
   unfilteredQuestionCount = null,
 } = {}) {
   const effectiveActiveCount = activeCount > 0 ? activeCount : (currentThreadRunning ? 1 : 0);
   const counts = {
     approval: approvalCount,
+    ready_for_test: readyForTestCount,
     input: questionCount,
     own: effectiveActiveCount,
     waiting: waitingCount,
   };
   const unfilteredCounts = {
     approval: unfilteredApprovalCount ?? approvalCount,
+    ready_for_test: unfilteredReadyForTestCount ?? readyForTestCount,
     input: unfilteredQuestionCount ?? questionCount,
     own: effectiveActiveCount,
     waiting: waitingCount,
@@ -6866,10 +6870,12 @@ export function selectDefaultPillTab({
     return currentTab;
   }
   if (approvalCount > 0) return "approval";
+  if (readyForTestCount > 0) return "ready_for_test";
   if (questionCount > 0) return "input";
   if (effectiveActiveCount > 0) return "own";
   if (waitingCount > 0) return "waiting";
   if (unfilteredCounts.approval > 0) return "approval";
+  if (unfilteredCounts.ready_for_test > 0) return "ready_for_test";
   if (unfilteredCounts.input > 0) return "input";
   return currentTab ?? "input";
 }
@@ -10548,6 +10554,16 @@ export function NativeBottomPill({
     [scopedQuestionsAll],
   );
 
+  const readyForTestQuestions = useMemoHook(
+    () => regularQuestions.filter((q) => isReadyForTestQuestion(q)),
+    [regularQuestions],
+  );
+
+  const nonRftQuestions = useMemoHook(
+    () => regularQuestions.filter((q) => !isReadyForTestQuestion(q)),
+    [regularQuestions],
+  );
+
   const momentoApprovalsRef = useRef(EMPTY_LIST);
   const momentoApprovals = useMemoHook(() => {
     const next = scopedQuestionsAll.filter((q) => isApprovalQuestion(q) && !isApprovalExpired(q, effectiveNowMs));
@@ -10600,7 +10616,7 @@ export function NativeBottomPill({
       entries.push({
         projectKey: q?.project_key ?? q?.project ?? null,
         projectName: q?.project_name ?? q?.project_title ?? null,
-        tab: q?.kind === "sign_off" || q?.status === "ready_for_test" ? "ready_for_test" : "input",
+        tab: isReadyForTestQuestion(q) ? "ready_for_test" : "input",
       });
     }
     for (const h of enrichedHostApprovals) {
@@ -10630,10 +10646,15 @@ export function NativeBottomPill({
     [inboxProjectCatalog, inboxProjectSearchQuery],
   );
 
-  const visibleRegularQuestions = useMemoHook(() => {
-    if (!hasActiveInboxProjectFilter) return regularQuestions;
-    return regularQuestions.filter((q) => matchesSelectedProjects(q?.project_key ?? q?.project ?? null, inboxSelectedProjectSet));
-  }, [hasActiveInboxProjectFilter, regularQuestions, inboxSelectedProjectSet]);
+  const visibleReadyForTestQuestions = useMemoHook(() => {
+    if (!hasActiveInboxProjectFilter) return readyForTestQuestions;
+    return readyForTestQuestions.filter((q) => matchesSelectedProjects(q?.project_key ?? q?.project ?? null, inboxSelectedProjectSet));
+  }, [hasActiveInboxProjectFilter, readyForTestQuestions, inboxSelectedProjectSet]);
+
+  const visibleNonRftQuestions = useMemoHook(() => {
+    if (!hasActiveInboxProjectFilter) return nonRftQuestions;
+    return nonRftQuestions.filter((q) => matchesSelectedProjects(q?.project_key ?? q?.project ?? null, inboxSelectedProjectSet));
+  }, [hasActiveInboxProjectFilter, nonRftQuestions, inboxSelectedProjectSet]);
 
   const visibleEnrichedHostApprovals = useMemoHook(() => {
     if (!hasActiveInboxProjectFilter) return enrichedHostApprovals;
@@ -10856,15 +10877,17 @@ export function NativeBottomPill({
   const workingRows = hostWork.length ? [...hostWork, ...activeTasks] : activeTasks;
 
   const hostApprovalCount = visibleEnrichedHostApprovals.length;
-  const questionCount = visibleRegularQuestions.length;
+  const rftCount = visibleReadyForTestQuestions.length;
+  const questionCount = visibleNonRftQuestions.length;
   const approvalCount = hostApprovalCount + visibleMomentoApprovals.length;
-  const unfilteredQuestionCount = regularQuestions.length;
+  const unfilteredRftCount = readyForTestQuestions.length;
+  const unfilteredQuestionCount = nonRftQuestions.length;
   const unfilteredApprovalCount = enrichedHostApprovals.length + momentoApprovals.length;
   const activeCount = activeTasks.length;
   const waitingCount = waitingTasks.length;
-  const totalCount = questionCount + approvalCount + activeCount + waitingCount;
-  const unfilteredTotalCount = unfilteredQuestionCount + unfilteredApprovalCount + activeCount + waitingCount;
-  const hasMomentoItems = unfilteredQuestionCount > 0 || momentoApprovals.length > 0 || activeCount > 0 || waitingCount > 0;
+  const totalCount = rftCount + questionCount + approvalCount + activeCount + waitingCount;
+  const unfilteredTotalCount = unfilteredRftCount + unfilteredQuestionCount + unfilteredApprovalCount + activeCount + waitingCount;
+  const hasMomentoItems = unfilteredRftCount > 0 || unfilteredQuestionCount > 0 || momentoApprovals.length > 0 || activeCount > 0 || waitingCount > 0;
   hasMomentoItemsRef.current = hasMomentoItems;
   if (cachedMomentoScopeKeyRef.current === refreshScopeKey) {
     hasCachedMomentoItemsForScopeRef.current = hasMomentoItems;
@@ -10882,9 +10905,10 @@ export function NativeBottomPill({
 
   // Never let incoming approvals or new questions steal focus/tab away from an
   // already-open popover tab or open question/approval detail (mo-58bvcr).
-  const hasOpenQuestionDetail = Boolean(
-    expandedInputId && regularQuestions.some((q) => q?.id === expandedInputId),
-  );
+  const openQuestionDetail = expandedInputId
+    ? (regularQuestions.find((q) => q?.id === expandedInputId) ?? null)
+    : null;
+  const hasOpenQuestionDetail = Boolean(openQuestionDetail);
   const hasOpenApprovalDetail = Boolean(
     expandedApprovalKey && (
       enrichedHostApprovals.some((item) => `host:${item.requestId}` === expandedApprovalKey)
@@ -10892,7 +10916,7 @@ export function NativeBottomPill({
     ),
   );
   const detailPinnedTab = hasOpenQuestionDetail
-    ? "input"
+    ? (isReadyForTestQuestion(openQuestionDetail) ? "ready_for_test" : "input")
     : (hasOpenApprovalDetail ? "approval" : null);
   if (!effectiveExpanded) {
     lockedOpenTabRef.current = null;
@@ -10905,12 +10929,14 @@ export function NativeBottomPill({
   const effectiveTab = selectDefaultPillTab({
     currentTab: currentTabForSelection,
     approvalCount,
+    readyForTestCount: rftCount,
     questionCount,
     activeCount,
     waitingCount,
     currentThreadRunning: Boolean(isCurrentThreadActive),
     hasOpenDetail: Boolean(detailPinnedTab),
     unfilteredApprovalCount: hasActiveInboxProjectFilter ? unfilteredApprovalCount : null,
+    unfilteredReadyForTestCount: hasActiveInboxProjectFilter ? unfilteredRftCount : null,
     unfilteredQuestionCount: hasActiveInboxProjectFilter ? unfilteredQuestionCount : null,
   });
   useEffect(() => {
@@ -10921,8 +10947,8 @@ export function NativeBottomPill({
   }, [effectiveExpanded, effectiveTab, activeTab]);
 
   // Lazily resolve Bearer-authenticated Momento attachment images only when the pill is
-  // expanded on the input tab with an explicitly selected question (list-first rule).
-  const activeQuestionForImages = (effectiveExpanded && effectiveTab === "input" && expandedInputId)
+  // expanded on the input or ready_for_test tab with an explicitly selected question (list-first rule).
+  const activeQuestionForImages = (effectiveExpanded && (effectiveTab === "input" || effectiveTab === "ready_for_test") && expandedInputId)
     ? (regularQuestions.find((q) => q?.id === expandedInputId) ?? null)
     : null;
 
@@ -11156,7 +11182,7 @@ export function NativeBottomPill({
   }, [client, momentoOrigin, activeQuestionForImages, stepIndexByQuestionId]);
 
   const activeMediaQuestion = useMemoHook(() => {
-    if (!effectiveExpanded || effectiveTab !== "input" || !expandedInputId) return null;
+    if (!effectiveExpanded || (effectiveTab !== "input" && effectiveTab !== "ready_for_test") || !expandedInputId) return null;
     return regularQuestions.find((q) => q?.id === expandedInputId) ?? null;
   }, [effectiveExpanded, effectiveTab, expandedInputId, regularQuestions]);
 
@@ -11412,7 +11438,7 @@ export function NativeBottomPill({
   const taskRows = effectiveTab === "own" ? workingRows : effectiveTab === "waiting" ? waitingTasks : EMPTY_LIST;
   const selectedTask = taskSelection?.tab === effectiveTab
     ? taskRows.find((task) => task.id === taskSelection.id) : null;
-  const detailId = effectiveTab === "input" && hasOpenQuestionDetail ? expandedInputId
+  const detailId = (effectiveTab === "input" || effectiveTab === "ready_for_test") && hasOpenQuestionDetail ? expandedInputId
     : effectiveTab === "approval" && hasOpenApprovalDetail ? expandedApprovalKey : selectedTask?.id;
   const activeStep = stepIndexByQuestionId[expandedInputId] ?? 0;
   const listScroll = useRef(0);
@@ -11761,9 +11787,10 @@ export function NativeBottomPill({
       }
       pendingOpenTargetRef.current = null;
       const resolvedInputId = matchedQuestion ? matchedQuestion.id : null;
+      const targetTab = matchedQuestion && isReadyForTestQuestion(matchedQuestion) ? "ready_for_test" : "input";
       setExpandedApprovalKey(null);
-      lockedOpenTabRef.current = "input";
-      setActiveTab("input");
+      lockedOpenTabRef.current = targetTab;
+      setActiveTab(targetTab);
       setExpandedInputId(resolvedInputId);
       setExpanded(true);
     }
@@ -11800,9 +11827,10 @@ export function NativeBottomPill({
     }
     if (matchedQuestion) {
       pendingOpenTargetRef.current = null;
+      const targetTab = isReadyForTestQuestion(matchedQuestion) ? "ready_for_test" : "input";
       setExpandedApprovalKey(null);
-      lockedOpenTabRef.current = "input";
-      setActiveTab("input");
+      lockedOpenTabRef.current = targetTab;
+      setActiveTab(targetTab);
       setExpandedInputId(matchedQuestion.id);
       setExpanded(true);
       return;
@@ -12906,7 +12934,7 @@ export function NativeBottomPill({
     }
   }
 
-  const isWideTab = (effectiveTab === "input" && selectedInputQuestion !== null)
+  const isWideTab = ((effectiveTab === "input" || effectiveTab === "ready_for_test") && selectedInputQuestion !== null)
     || (effectiveTab === "approval" && selectedApprovalEntry !== null);
   const selectedInputActivePrompt = (() => {
     if (!selectedInputQuestion) return null;
@@ -12917,7 +12945,7 @@ export function NativeBottomPill({
     return prompts[stepIndex] ?? null;
   })();
   const isPreviewWideTab = Boolean(
-    effectiveTab === "input"
+    (effectiveTab === "input" || effectiveTab === "ready_for_test")
     && selectedInputActivePrompt
     && resolvePromptOptionLayout(selectedInputActivePrompt, momentoOrigin) === "grid",
   );
@@ -12987,7 +13015,9 @@ export function NativeBottomPill({
       ? pillCopy.panelWaitingAgents
       : renderTab === "approval"
         ? pillCopy.panelApprovals
-        : pillCopy.panelNeedsYou;
+        : renderTab === "ready_for_test"
+          ? pillCopy.readyForTestLabel
+          : pillCopy.panelNeedsYou;
 
   const pausedReason = typeof effectiveLoadError === "string" && effectiveLoadError.trim()
     ? effectiveLoadError.trim()
@@ -13129,7 +13159,7 @@ export function NativeBottomPill({
     return popoverNode;
   };
 
-  const renderInboxProjectsHeader = (titleText, visibleCount) => {
+  const renderInboxProjectsHeader = (titleText, visibleCount, iconNode = null) => {
     if (!isInboxPill) return null;
     const selectedCount = inboxSelectedProjects.length;
     const toggleLabel = selectedCount > 0
@@ -13141,7 +13171,10 @@ export function NativeBottomPill({
       children: [
         jsx("span", {
           className: "ast-head-title t3-np-inbox-filter-title",
-          children: `${titleText} (${visibleCount})`,
+          children: [
+            ...(iconNode ? [iconNode] : []),
+            `${titleText} (${visibleCount})`,
+          ],
         }, "title"),
         jsx("div", {
           className: "t3-np-proj-btn-wrap",
@@ -13213,25 +13246,74 @@ export function NativeBottomPill({
           ],
         }, "task"),
       ];
-    } else if (renderTab === "input") {
-      if (!selectedInputQuestion && visibleRegularQuestions.length === 0) {
+    } else if (renderTab === "ready_for_test" || renderTab === "input") {
+      const isRftTab = renderTab === "ready_for_test";
+      const tabQuestions = isRftTab ? visibleReadyForTestQuestions : visibleNonRftQuestions;
+      const tabHeaderTitle = isInboxPill
+        ? (isRftTab ? inboxFilterStrings.readyForTestLabel : inboxFilterStrings.questionsLabel)
+        : (isRftTab ? pillCopy.readyForTestLabel : pillCopy.tabQuestions);
+      const tabHeaderIcon = isRftTab ? renderReadyForTestIcon(jsx, "rft-head-ico") : null;
+      const tabSelectedQuestion = selectedInputQuestion && (
+        isRftTab ? isReadyForTestQuestion(selectedInputQuestion) : !isReadyForTestQuestion(selectedInputQuestion)
+      )
+        ? selectedInputQuestion
+        : null;
+      const renderTabHeader = (count) => (
+        isInboxPill
+          ? renderInboxProjectsHeader(tabHeaderTitle, count, tabHeaderIcon)
+          : jsx("div", {
+            className: "ast-head t3-np-tab-head",
+            "data-t3-pill-tab-head": renderTab,
+            children: [
+              jsx("span", {
+                className: "ast-head-title",
+                children: [
+                  ...(tabHeaderIcon ? [tabHeaderIcon] : []),
+                  `${tabHeaderTitle} (${count})`,
+                ],
+              }, "title"),
+            ],
+          }, `tab-head-${renderTab}`)
+      );
+      if (!tabSelectedQuestion && tabQuestions.length === 0) {
         panelChildren = [
-          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.promptsLabel, 0)] : []),
+          renderTabHeader(0),
           jsx("div", {
             className: "ast-empty",
-            children: hasActiveInboxProjectFilter
-              ? inboxFilterStrings.emptyFiltered
-              : (isInboxPill ? inboxFilterStrings.emptyQuestions : pillCopy.noOpenQuestions),
-          }, "q-empty"),
+            "data-t3-pill-empty-state": renderTab,
+            children: [
+              jsx("span", {
+                className: "ast-empty-text",
+                children: hasActiveInboxProjectFilter
+                  ? (isRftTab ? inboxFilterStrings.emptyReadyForTestFiltered : inboxFilterStrings.emptyQuestionsFiltered)
+                  : (isRftTab
+                    ? inboxFilterStrings.emptyReadyForTest
+                    : (isInboxPill ? inboxFilterStrings.emptyQuestions : pillCopy.noOpenQuestions)),
+              }, "empty-text"),
+              ...(hasActiveInboxProjectFilter
+                ? [jsx("button", {
+                  type: "button",
+                  className: "t3-np-clear-filter-btn",
+                  "data-t3-pill-clear-project-filter": "true",
+                  onClick: (event) => {
+                    stopEvent(event);
+                    handleClearInboxProjects(event);
+                  },
+                  children: inboxFilterStrings.clearProjectFilterButton,
+                }, "clear-filter")]
+                : []),
+            ],
+          }, isRftTab ? "rft-empty" : "q-empty"),
         ];
-      } else if (!selectedInputQuestion) {
+      } else if (!tabSelectedQuestion) {
         /* COMPACT QUESTION LIST FIRST (1:1 Momento /embed/pinned-feed parity) */
         panelChildren = [
-          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.promptsLabel, visibleRegularQuestions.length)] : []),
+          renderTabHeader(tabQuestions.length),
           jsx("div", {
             className: "ast-list",
             "data-t3-pill-questions-list": "true",
-            children: visibleRegularQuestions.map((question) => {
+            ...(isRftTab ? { "data-t3-pill-rft-list": "true" } : {}),
+            children: tabQuestions.map((question) => {
               const qPrompts = groupReadyForTestPrompts(question);
               const isRft = isReadyForTestQuestion(question);
               const promptCount = Math.max(1, qPrompts.length);
@@ -13242,8 +13324,8 @@ export function NativeBottomPill({
               const askedTime = formatQuestionAskedTime(question.created_at, effectiveNowMs);
               const openDetail = (event) => {
                 stopEvent(event);
-                lockedOpenTabRef.current = "input";
-                setActiveTab("input");
+                lockedOpenTabRef.current = renderTab;
+                setActiveTab(renderTab);
                 setExpandedInputId(question.id);
               };
               return jsx("div", {
@@ -13308,7 +13390,7 @@ export function NativeBottomPill({
         ];
       } else {
         /* SINGLE QUESTION DETAIL VIEW (1:1 Momento parity with < All (N), Right panel, Markdown, multi-line composer) */
-        const question = selectedInputQuestion;
+        const question = tabSelectedQuestion;
         const isRft = isReadyForTestQuestion(question);
         const qDrafts = getDraftForQuestion(question);
         const qPrompts = groupReadyForTestPrompts(question);
@@ -13433,7 +13515,7 @@ export function NativeBottomPill({
                         },
                         children: [
                           renderBackChevIcon(jsx, "bc"),
-                          pillCopy.all(visibleRegularQuestions.length),
+                          pillCopy.all(tabQuestions.length),
                         ],
                       }, "back"),
                       ...(isRft
@@ -14249,9 +14331,27 @@ export function NativeBottomPill({
           ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.approvalsLabel, 0)] : []),
           jsx("div", {
             className: "ast-empty",
-            children: hasActiveInboxProjectFilter
-              ? inboxFilterStrings.emptyFiltered
-              : (isInboxPill ? inboxFilterStrings.emptyApprovals : "No pending approvals in this scope."),
+            "data-t3-pill-empty-state": "approval",
+            children: [
+              jsx("span", {
+                className: "ast-empty-text",
+                children: hasActiveInboxProjectFilter
+                  ? inboxFilterStrings.emptyApprovalsFiltered
+                  : (isInboxPill ? inboxFilterStrings.emptyApprovals : "No pending approvals in this scope."),
+              }, "empty-text"),
+              ...(hasActiveInboxProjectFilter
+                ? [jsx("button", {
+                  type: "button",
+                  className: "t3-np-clear-filter-btn",
+                  "data-t3-pill-clear-project-filter": "true",
+                  onClick: (event) => {
+                    stopEvent(event);
+                    handleClearInboxProjects(event);
+                  },
+                  children: inboxFilterStrings.clearProjectFilterButton,
+                }, "clear-filter")]
+                : []),
+            ],
           }, "a-empty"),
         ];
       } else if (!selectedApprovalEntry) {
@@ -15606,9 +15706,10 @@ export function NativeBottomPill({
 
   const hasRunning = isCurrentThreadActive || (!isMomentoUnavailable && activeCount > 0);
   const hasWaiting = !isMomentoUnavailable && waitingCount > 0;
-  const hasInput = !isMomentoUnavailable && (questionCount > 0 || (hasActiveInboxProjectFilter && unfilteredQuestionCount > 0));
-  const hasApproval = approvalCount > 0 || (hasActiveInboxProjectFilter && unfilteredApprovalCount > 0);
-  const hasExtra = hasWaiting || hasInput || hasApproval;
+  const hasRft = !isMomentoUnavailable && unfilteredRftCount > 0;
+  const hasInput = !isMomentoUnavailable && unfilteredQuestionCount > 0;
+  const hasApproval = unfilteredApprovalCount > 0;
+  const hasExtra = hasWaiting || hasRft || hasInput || hasApproval;
 
   const tabItems = [];
   if (hasRunning) {
@@ -15682,46 +15783,48 @@ export function NativeBottomPill({
       }, "tab-waiting"),
     );
   }
-  if (hasInput) {
-    const rftCount = visibleRegularQuestions.filter((item) => isReadyForTestQuestion(item)).length;
-    const regularOnlyCount = Math.max(0, questionCount - rftCount);
-    const hasOnlyRft = rftCount > 0 && regularOnlyCount === 0;
-    const hasMixedRft = rftCount > 0 && regularOnlyCount > 0;
-    const inputAriaLabel = hasOnlyRft
-      ? pillCopy.readyForTestAria(rftCount)
-      : hasMixedRft
-        ? `${pillCopy.readyForTestAria(rftCount)}, ${pillCopy.questionsAria(regularOnlyCount)}`
-        : pillCopy.questionsAria(questionCount);
+  if (hasRft) {
+    const rftAriaLabel = pillCopy.readyForTestAria(unfilteredRftCount);
     tabItems.push(
       jsx("button", {
         type: "button",
-        className: `ast-tab${renderTab === "input" ? " is-selected" : ""}${hasOnlyRft ? " is-rft" : ""}`,
+        className: `ast-tab is-rft${renderTab === "ready_for_test" ? " is-selected" : ""}`,
+        "data-t": "ready_for_test",
+        "data-segment": "ready_for_test",
+        "data-t3-pill-tab": "ready_for_test",
+        "data-t3-pill-rft-count": String(unfilteredRftCount),
+        role: "tab",
+        tabIndex: effectiveTab === "ready_for_test" ? 0 : -1,
+        "aria-selected": renderTab === "ready_for_test" ? "true" : "false",
+        "aria-label": rftAriaLabel,
+        title: rftAriaLabel,
+        onClick: (event) => handleSelectTab("ready_for_test", event),
+        children: [
+          renderReadyForTestIcon(jsx, "ico-rft"),
+          jsx("b", { children: String(unfilteredRftCount) }, "cnt-rft"),
+        ],
+      }, "tab-ready-for-test"),
+    );
+  }
+  if (hasInput) {
+    const inputAriaLabel = pillCopy.questionsAria(unfilteredQuestionCount);
+    tabItems.push(
+      jsx("button", {
+        type: "button",
+        className: `ast-tab${renderTab === "input" ? " is-selected" : ""}`,
         "data-t": "input",
         "data-segment": "needs",
         "data-t3-pill-tab": "input",
-        ...(rftCount > 0 ? { "data-t3-pill-rft-count": String(rftCount) } : {}),
         role: "tab",
         tabIndex: effectiveTab === "input" ? 0 : -1,
         "aria-selected": renderTab === "input" ? "true" : "false",
         "aria-label": inputAriaLabel,
         title: inputAriaLabel,
         onClick: (event) => handleSelectTab("input", event),
-        children: hasOnlyRft
-          ? [
-            renderReadyForTestIcon(jsx, "ico-rft"),
-            jsx("b", { children: String(rftCount) }, "cnt"),
-          ]
-          : hasMixedRft
-            ? [
-              renderReadyForTestIcon(jsx, "ico-rft"),
-              jsx("b", { children: String(rftCount) }, "cnt-rft"),
-              renderQuestionIcon(jsx, "ico"),
-              jsx("b", { children: String(regularOnlyCount) }, "cnt"),
-            ]
-            : [
-              renderQuestionIcon(jsx, "ico"),
-              jsx("b", { children: String(questionCount) }, "cnt"),
-            ],
+        children: [
+          renderQuestionIcon(jsx, "ico"),
+          jsx("b", { children: String(unfilteredQuestionCount) }, "cnt"),
+        ],
       }, "tab-input"),
     );
   }
@@ -15737,12 +15840,12 @@ export function NativeBottomPill({
         role: "tab",
         tabIndex: effectiveTab === "approval" ? 0 : -1,
         "aria-selected": renderTab === "approval" ? "true" : "false",
-        "aria-label": pillCopy.approvalsAria(approvalCount),
-        title: pillCopy.approvalsAria(approvalCount),
+        "aria-label": pillCopy.approvalsAria(unfilteredApprovalCount),
+        title: pillCopy.approvalsAria(unfilteredApprovalCount),
         onClick: (event) => handleSelectTab("approval", event),
         children: [
           renderApprovalIcon(jsx, "ico"),
-          jsx("b", { children: String(approvalCount) }, "cnt"),
+          jsx("b", { children: String(unfilteredApprovalCount) }, "cnt"),
         ],
       }, "tab-approval"),
     );
