@@ -1,6 +1,6 @@
 import * as Application from "expo-application";
 import Constants from "expo-constants";
-import { requireOptionalNativeModule } from "expo-modules-core";
+import { requireOptionalNativeModule } from "expo";
 import Storage from "expo-sqlite/kv-store";
 import { useEffect, useSyncExternalStore } from "react";
 import { AppState, Platform } from "react-native";
@@ -158,7 +158,7 @@ async function ensureInitialized(): Promise<SelfUpdateSnapshot> {
     // Keep fallback version info.
   }
 
-  nativeModule.addListener?.("onDownloadProgress", (event) => {
+  nativeModule.addListener?.("onDownloadProgress", (event: NativeDownloadProgressEvent) => {
     if (snapshot.status !== "downloading") return;
     emit({
       progress: {

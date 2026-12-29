@@ -83,6 +83,7 @@ export function parseBuildVersionCode(tagName: string | undefined | null): numbe
   const match = ANDROID_BUILD_TAG_RE.exec(tagName.trim());
   if (!match) return null;
   const raw = match[1];
+  if (!raw) return null;
   const parsed = Number(raw);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) return null;
   if (String(parsed) !== raw) return null;
@@ -110,9 +111,11 @@ export function selectLatestUpdate(
     if (versionCode === null || versionCode <= baseline) continue;
     if (best !== null && versionCode <= best.versionCode) continue;
 
-    const assets = Array.isArray(release.assets) ? release.assets : [];
-    const apkAsset = assets.find((asset) => asset?.name === APK_ASSET_NAME);
-    const shaAsset = assets.find((asset) => asset?.name === SHA256_ASSET_NAME);
+    const assets: readonly GitHubReleaseAsset[] = Array.isArray(release.assets)
+      ? (release.assets as readonly GitHubReleaseAsset[])
+      : [];
+    const apkAsset = assets.find((asset: GitHubReleaseAsset) => asset?.name === APK_ASSET_NAME);
+    const shaAsset = assets.find((asset: GitHubReleaseAsset) => asset?.name === SHA256_ASSET_NAME);
     if (!apkAsset || !shaAsset) continue;
     if (!isTrustedReleaseUrl(apkAsset.browser_download_url)) continue;
     if (!isTrustedReleaseUrl(shaAsset.browser_download_url)) continue;
@@ -160,7 +163,7 @@ export function parseSha256Sum(
   for (const line of lines) {
     // Standard sha256sum format: "<64-hex>  <filename>" or "<64-hex> *<filename>"
     const match = /^([0-9a-fA-F]{64})\s+([*]?)(.+)$/.exec(line);
-    if (!match) return null;
+    if (!match || !match[1] || !match[3]) return null;
     const hash = match[1].toLowerCase();
     const fileName = match[3].trim();
     if (fileName !== expectedFileName) continue;
