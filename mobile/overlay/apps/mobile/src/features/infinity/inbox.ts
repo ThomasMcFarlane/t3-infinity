@@ -229,7 +229,6 @@ export function createInbox(
   options: {
     staleMs?: number;
     maxFeeds?: number;
-    onOpenQuestionIds?: (ids: ReadonlySet<string>) => void;
   } = {},
 ) {
   const staleMs = options.staleMs ?? DEFAULT_FEED_STALE_MS;
@@ -311,7 +310,6 @@ export function createInbox(
         );
         const ids = new Set(open.map((q) => q.id));
         for (const id of settled) if (!ids.has(id)) settled.delete(id);
-        options.onOpenQuestionIds?.(ids);
         attempt = 0;
         synced = true;
         const questions = open.filter((q) => !settled.has(q.id));

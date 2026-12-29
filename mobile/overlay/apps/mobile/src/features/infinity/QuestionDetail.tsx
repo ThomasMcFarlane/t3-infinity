@@ -485,6 +485,22 @@ const approvalReasonDrafts = new Map<string, string>();
 const approvalReasonDraftTimestamps = new Map<string, number>();
 const approvalReasonUnsyncedClears = new Set<string>();
 const approvalReasonSaveSeq = new Map<string, number>();
+const approvalReasonConfirmed = new Map<
+  string,
+  { text: string; staleServerText: string; confirmedAtMs: number }
+>();
+
+function parseServerDraftTimestampMs(question: Question): number {
+  const q = question as Record<string, unknown>;
+  for (const val of [q.draft_updated_at, q.draftUpdatedAt, q.updated_at, q.updatedAt]) {
+    if (typeof val === "number" && Number.isFinite(val) && val > 0) return val;
+    if (typeof val === "string" && val.trim()) {
+      const parsed = Date.parse(val);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  return 0;
+}
 
 function isAlreadyResolvedError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
@@ -513,6 +529,22 @@ function readApprovalReasonDraft(question: Question): string {
     const resolved = resolveApprovalOptions(question);
     const serverEntry = resolved?.promptId ? question.draft_answers?.[resolved.promptId] : null;
     const serverText = typeof serverEntry?.free_text === "string" ? serverEntry.free_text : "";
+    const confirmed = approvalReasonConfirmed.get(question.id);
+    if (confirmed) {
+      const serverTs = parseServerDraftTimestampMs(question);
+      if (serverText.trim() === confirmed.text.trim()) {
+        // Server snapshot caught up with the confirmed save or clear.
+        approvalReasonConfirmed.delete(question.id);
+        return confirmed.text;
+      }
+      if (serverTs > confirmed.confirmedAtMs || serverText.trim() !== confirmed.staleServerText.trim()) {
+        // Server snapshot moved ahead (e.g. edited from another device).
+        approvalReasonConfirmed.delete(question.id);
+        return serverText.trim() ? serverText : "";
+      }
+      // Snapshot is still the stale pre-save copy; keep the confirmed value/clear on reopen.
+      return confirmed.text;
+    }
     if (serverText.trim()) {
       // Do not permanently cache server-synced text locally so newer changes/clears from
       // another device win on reopen.
@@ -526,6 +558,7 @@ function writeApprovalReasonDraft(questionId: string, text: string, canSync = fa
   const nowMs = Date.now();
   approvalReasonSaveSeq.set(questionId, (approvalReasonSaveSeq.get(questionId) ?? 0) + 1);
   if (!text.trim()) {
+    approvalReasonConfirmed.delete(questionId);
     approvalReasonDrafts.set(questionId, "");
     approvalReasonDraftTimestamps.set(questionId, nowMs);
     if (canSync) {
@@ -541,6 +574,7 @@ function writeApprovalReasonDraft(questionId: string, text: string, canSync = fa
     return;
   }
   approvalReasonUnsyncedClears.delete(questionId);
+  approvalReasonConfirmed.delete(questionId);
   approvalReasonDrafts.set(questionId, text);
   approvalReasonDraftTimestamps.set(questionId, nowMs);
   try {
@@ -555,6 +589,7 @@ export function clearApprovalReasonDraft(questionId: string): void {
   approvalReasonDrafts.delete(questionId);
   approvalReasonDraftTimestamps.delete(questionId);
   approvalReasonUnsyncedClears.delete(questionId);
+  approvalReasonConfirmed.delete(questionId);
   try {
     Storage.removeItemSync(approvalReasonDraftKeyPrefix + questionId);
   } catch {
@@ -581,6 +616,11 @@ export function pruneApprovalReasonDrafts(
   for (const id of [...approvalReasonUnsyncedClears]) {
     if (!active.has(id)) {
       clearApprovalReasonDraft(id);
+    }
+  }
+  for (const id of [...approvalReasonConfirmed.keys()]) {
+    if (!active.has(id)) {
+      approvalReasonConfirmed.delete(id);
     }
   }
   try {
@@ -766,12 +806,23 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
         cpuMillis < cpuSpec.minMilli ||
         cpuMillis > cpuSpec.maxMilli));
   const canSyncApproval = canSyncApprovalReasonDraftToServer(q);
+  const approvalPromptId = canSyncApproval ? (resolveApprovalOptions(q)?.promptId ?? null) : null;
+  const serverDraftEntry = approvalPromptId ? q.draft_answers?.[approvalPromptId] : null;
+  const serverDraftTextRef = useRef(
+    typeof serverDraftEntry?.free_text === "string" ? serverDraftEntry.free_text : "",
+  );
+  serverDraftTextRef.current =
+    typeof serverDraftEntry?.free_text === "string" ? serverDraftEntry.free_text : "";
+  const approvalPromptIdRef = useRef(approvalPromptId);
+  approvalPromptIdRef.current = approvalPromptId;
   const flush = useCallback(() => {
     clearTimeout(timer.current);
     const changes = pending.current;
     if (!Object.keys(changes).length) return;
     pending.current = {};
     const saveSeqAtStart = approvalReasonSaveSeq.get(q.id) ?? 0;
+    const promptIdAtStart = approvalPromptIdRef.current;
+    const staleServerTextAtStart = serverDraftTextRef.current;
     const save = (saves.get(q.id) ?? Promise.resolve())
       .then(() => client.saveQuestionDraft(q.id, changes))
       .then(() => {
@@ -779,8 +830,25 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           canSyncApproval
           && (approvalReasonSaveSeq.get(q.id) ?? 0) === saveSeqAtStart
         ) {
+          // Record the confirmed value/clear so reopening from the cached pre-save
+          // inbox snapshot does not restore the old note before the next poll.
+          const savedEntry = promptIdAtStart && Object.prototype.hasOwnProperty.call(changes, promptIdAtStart)
+            ? (changes[promptIdAtStart] as { free_text?: unknown } | null)
+            : undefined;
+          if (savedEntry !== undefined) {
+            const savedText = typeof savedEntry?.free_text === "string" ? savedEntry.free_text : "";
+            if (savedText.trim() !== staleServerTextAtStart.trim()) {
+              approvalReasonConfirmed.set(q.id, {
+                text: savedText,
+                staleServerText: staleServerTextAtStart,
+                confirmedAtMs: Date.now(),
+              });
+            } else {
+              approvalReasonConfirmed.delete(q.id);
+            }
+          }
           // Server confirmed the approval note save/clear; remove local copy so
-          // newer server state from other devices wins on reopen.
+          // newer server state from other devices wins once the snapshot refreshes.
           approvalReasonDrafts.delete(q.id);
           approvalReasonDraftTimestamps.delete(q.id);
           approvalReasonUnsyncedClears.delete(q.id);

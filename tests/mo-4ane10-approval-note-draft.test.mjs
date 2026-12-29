@@ -9,6 +9,7 @@ import {
   isApprovalQuestion,
   resolveApprovalOptions,
 } from "../src/momento-api-client.mjs";
+import { NativeBottomPill } from "../src/native-bottom-pill.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, "..");
@@ -308,4 +309,250 @@ test("mo-4ane10: Desktop approval note clear flushes on unmount, retries 500, an
     src.slice(successIdx, successIdx + 240).includes("clearLocalApprovalReasonDraft(question.id);"),
     "server save success handler must call clearLocalApprovalReasonDraft(question.id)",
   );
+});
+
+function makeMemoisedStatefulReact() {
+  const slots = [];
+  const memos = [];
+  const effects = [];
+  let idx = 0;
+  let memoIdx = 0;
+  let effectIdx = 0;
+
+  const sameDeps = (a, b) => (
+    Array.isArray(a)
+    && Array.isArray(b)
+    && a.length === b.length
+    && a.every((v, i) => Object.is(v, b[i]))
+  );
+
+  const React = {
+    useState(init) {
+      const i = idx++;
+      if (!(i in slots)) {
+        slots[i] = typeof init === "function" ? init() : init;
+      }
+      const setter = (next) => {
+        slots[i] = typeof next === "function" ? next(slots[i]) : next;
+      };
+      return [slots[i], setter];
+    },
+    useRef(init) {
+      const i = idx++;
+      if (!(i in slots)) {
+        slots[i] = { current: init };
+      }
+      return slots[i];
+    },
+    useMemo(fn, deps) {
+      const i = memoIdx++;
+      const prev = memos[i];
+      if (prev && sameDeps(prev.deps, deps)) return prev.value;
+      const value = fn();
+      memos[i] = { deps, value };
+      return value;
+    },
+    useCallback(fn, deps) {
+      return React.useMemo(() => fn, deps);
+    },
+    useEffect(fn, deps) {
+      const i = effectIdx++;
+      const prev = effects[i];
+      if (!prev || !sameDeps(prev.deps, deps)) {
+        effects[i] = { fn, deps, cleanup: prev?.cleanup ?? null, dirty: true };
+      }
+    },
+    useLayoutEffect(fn, deps) {
+      React.useEffect(fn, deps);
+    },
+    useSyncExternalStore(_sub, getSnap) {
+      return getSnap();
+    },
+  };
+
+  return {
+    React,
+    reset() {
+      idx = 0;
+      memoIdx = 0;
+      effectIdx = 0;
+    },
+    flush() {
+      for (const eff of effects) {
+        if (!eff?.dirty) continue;
+        eff.dirty = false;
+        if (typeof eff.cleanup === "function") eff.cleanup();
+        eff.cleanup = eff.fn() ?? null;
+      }
+    },
+    unmount() {
+      for (const eff of effects) {
+        if (typeof eff?.cleanup === "function") eff.cleanup();
+        if (eff) eff.cleanup = null;
+      }
+    },
+  };
+}
+
+function testJsx(type, props, key) {
+  return { type, props: props ?? {}, key: key ?? null };
+}
+
+function findNode(root, predicate) {
+  if (!root || typeof root !== "object") return null;
+  if (predicate(root)) return root;
+  const children = root.props?.children;
+  if (Array.isArray(children)) {
+    for (const child of children) {
+      const found = findNode(child, predicate);
+      if (found) return found;
+    }
+  } else if (children && typeof children === "object") {
+    return findNode(children, predicate);
+  }
+  return null;
+}
+
+async function runDesktopStaleGetRace({ nextValue, expectedNote }) {
+  const questionId = `ap-race-${nextValue ? "edit" : "clear"}`;
+  const baseQuestion = {
+    id: questionId,
+    title: "Approve deploy?",
+    status: "open",
+    thread_id: "t-race",
+    host_context: { kind: "permission" },
+    prompts: [
+      {
+        id: "approval",
+        prompt: "Approve deploy?",
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "deny", label: "Deny" },
+        ],
+      },
+    ],
+  };
+
+  let listCall = 0;
+  let resolveStalledGet = null;
+  const savedCalls = [];
+  const answeredCalls = [];
+  let sseOnRefresh = null;
+
+  const fakeClient = {
+    async listQuestionsForThread() {
+      listCall += 1;
+      const snapshot = [{
+        ...baseQuestion,
+        draft_answers: {
+          approval: { selected_option_ids: [], selected_labels: [], free_text: "old note" },
+        },
+      }];
+      if (listCall === 1) return snapshot;
+      // Second GET stalls while the user edits/clears and the PUT confirms.
+      return new Promise((resolve) => {
+        resolveStalledGet = () => resolve(snapshot);
+      });
+    },
+    async listIssues() { return []; },
+    async saveQuestionDraft(id, draftAnswers, opts) {
+      savedCalls.push({ id, draftAnswers, opts });
+      return {
+        ...baseQuestion,
+        draft_answers: draftAnswers,
+      };
+    },
+    async answerQuestion(id, body) {
+      answeredCalls.push({ id, body });
+      return { ok: true };
+    },
+    async dismissQuestion() { return { ok: true }; },
+    startLiveUpdates({ onRefresh }) {
+      sseOnRefresh = onRefresh;
+      return () => {};
+    },
+  };
+
+  const context = { chatKey: "hq0:t-race", threadId: "t-race", environmentId: "hq0", scope: "thread" };
+  const host = makeMemoisedStatefulReact();
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx: testJsx,
+      momentoOrigin: "https://momento.example",
+      apiClient: fakeClient,
+      widgetId: `native-pill-race-${nextValue ? "edit" : "clear"}`,
+      context,
+      initialExpanded: true,
+      initialTab: "approvals",
+    });
+    host.flush();
+    return out;
+  };
+
+  // Initial load hydrates "old note".
+  render();
+  await new Promise((r) => setTimeout(r, 20));
+  let tree = render();
+  const row = findNode(tree, (n) => n.props?.["data-t3-pill-approval-id"] === questionId);
+  if (row) {
+    row.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+  }
+  let input = findNode(tree, (n) => n.type === "input" && n.props?.["data-t3-approval-reason"] === questionId);
+  assert.ok(input, "approval reason input rendered");
+  assert.equal(input.props.value, "old note", "initial GET hydrates old note");
+
+  // Trigger a second list GET that stalls with the old server snapshot.
+  assert.equal(typeof sseOnRefresh, "function", "SSE onRefresh listener registered");
+  sseOnRefresh();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(typeof resolveStalledGet === "function", "stalled list GET must have started");
+
+  // While the GET is in flight, user edits (or clears) the approval note and blurs so the save confirms.
+  tree = render();
+  input = findNode(tree, (n) => n.type === "input" && n.props?.["data-t3-approval-reason"] === questionId);
+  input.props.onFocus();
+  input.props.onChange({ target: { value: nextValue } });
+  input.props.onBlur();
+
+  // Wait for debounce (default 400ms) + confirmed save.
+  await new Promise((r) => setTimeout(r, 460));
+  assert.equal(savedCalls.length, 1, "saveQuestionDraft must have been called once");
+  assert.equal(savedCalls[0].id, questionId);
+  assert.deepEqual(
+    savedCalls[0].draftAnswers,
+    nextValue
+      ? { approval: { selected_option_ids: [], selected_labels: [], free_text: nextValue } }
+      : { approval: null },
+  );
+
+  // Now the stalled older GET returns with "old note".
+  resolveStalledGet();
+  await new Promise((r) => setTimeout(r, 30));
+
+  tree = render();
+  input = findNode(tree, (n) => n.type === "input" && n.props?.["data-t3-approval-reason"] === questionId);
+  assert.ok(input, "approval reason input still rendered after stale GET");
+  assert.equal(input.props.value, expectedNote, "stale GET must not overwrite confirmed edit or clear");
+
+  // Approve must submit the confirmed note (or empty).
+  const approveBtn = findNode(tree, (n) => n.type === "button" && n.props?.["data-t3-momento-decision"] === "approved");
+  assert.ok(approveBtn, "Approve button rendered");
+  approveBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(answeredCalls.length, 1, "Approve must call answerQuestion");
+  const submittedReason = answeredCalls[0].body?.reason ?? answeredCalls[0].body?.free_text ?? answeredCalls[0].body?.answers?.approval?.free_text ?? "";
+  assert.equal(submittedReason, expectedNote, "Approve must submit confirmed note, not stale GET text");
+
+  host.unmount();
+}
+
+test("mo-4ane10: Desktop stale list GET does not overwrite confirmed approval note edit", async () => {
+  await runDesktopStaleGetRace({ nextValue: "new note", expectedNote: "new note" });
+});
+
+test("mo-4ane10: Desktop stale list GET does not overwrite confirmed approval note clear", async () => {
+  await runDesktopStaleGetRace({ nextValue: "", expectedNote: "" });
 });

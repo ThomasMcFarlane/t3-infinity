@@ -474,3 +474,76 @@ it("flushes cleared server-synced approval note on unmount and lets newer server
   );
   expect(reopened.querySelector("input")?.value).toBe("Updated elsewhere");
 });
+
+it.each([
+  { label: "edit", nextValue: "new note", expectedReopen: "new note" },
+  { label: "clear", nextValue: "", expectedReopen: "" },
+])(
+  "keeps confirmed approval note $label when closing and reopening from the same stale inbox snapshot",
+  async ({ label, nextValue, expectedReopen }) => {
+    saveQuestionDraft.mockResolvedValue({});
+    const staleSnapshot = {
+      id: `ap-reopen-${label}`,
+      title: "Approve deploy?",
+      host_context: { kind: "permission" },
+      prompts: [
+        {
+          id: "approval",
+          prompt: "Approve deploy?",
+          options: [
+            { id: "approve", label: "Approve" },
+            { id: "deny", label: "Deny" },
+          ],
+        },
+      ],
+      draft_answers: {
+        approval: { selected_option_ids: [], selected_labels: [], free_text: "old note" },
+      },
+    };
+
+    const view = await renderDetail({ question: staleSnapshot }, staleSnapshot);
+    const input = view.querySelector("input")!;
+    expect(input.value).toBe("old note");
+
+    // Change (or clear) the note, unmount to trigger flush, and wait for the save promise to resolve.
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(input, nextValue);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      root.unmount();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(saveQuestionDraft).toHaveBeenCalledWith(
+      staleSnapshot.id,
+      {
+        approval: nextValue
+          ? { selected_option_ids: [], selected_labels: [], free_text: nextValue }
+          : null,
+      },
+    );
+
+    // Immediately reopen from the exact same stale snapshot (before the next inbox poll).
+    const reopened = await renderDetail({ question: staleSnapshot }, staleSnapshot);
+    expect(reopened.querySelector("input")?.value).toBe(expectedReopen);
+
+    // When a fresh snapshot arrives later with another device's change, it wins.
+    const fresherSnapshot = {
+      ...staleSnapshot,
+      draft_answers: {
+        approval: { selected_option_ids: [], selected_labels: [], free_text: "From desktop" },
+      },
+    };
+    await act(async () => {
+      root.unmount();
+    });
+    const reopenedFresh = await renderDetail({ question: fresherSnapshot }, fresherSnapshot);
+    expect(reopenedFresh.querySelector("input")?.value).toBe("From desktop");
+  },
+);

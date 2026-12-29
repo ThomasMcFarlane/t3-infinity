@@ -8124,6 +8124,7 @@ export function NativeBottomPill({
   const approvalReasonRetryAttemptsRef = useRef(new Map());
   const approvalReasonPendingMetaRef = useRef(new Map());
   const approvalReasonSaveSeqRef = useRef(new Map());
+  const lastLocalApprovalReasonSeqRef = useRef(new Map());
   const dirtyApprovalReasonIdsRef = useRef(new Set());
   const activeFocusedApprovalIdRef = useRef(null);
 
@@ -8147,6 +8148,7 @@ export function NativeBottomPill({
     if (!questionId) return;
     cancelApprovalReasonDraftTimer(questionId);
     approvalReasonSaveSeqRef.current.set(questionId, (approvalReasonSaveSeqRef.current.get(questionId) ?? 0) + 1);
+    lastLocalApprovalReasonSeqRef.current.delete(questionId);
     dirtyApprovalReasonIdsRef.current.delete(questionId);
     clearLocalApprovalReasonDraft(questionId);
     setApprovalReasonsById((prev) => {
@@ -8187,13 +8189,22 @@ export function NativeBottomPill({
           return;
         }
         if (approvalReasonSaveSeqRef.current.get(question.id) !== saveSeq) return;
+        draftMutationSeqRef.current += 1;
+        const completionSeq = draftMutationSeqRef.current;
         if (!approvalReasonSaveTimersRef.current.has(question.id)) {
           dirtyApprovalReasonIdsRef.current.delete(question.id);
+          lastLocalApprovalReasonSeqRef.current.set(question.id, completionSeq);
           approvalReasonRetryAttemptsRef.current.delete(question.id);
           approvalReasonPendingMetaRef.current.delete(question.id);
           // Once the server confirms the save (or clear), remove the local copy so
           // server state wins on reopen and across devices.
           clearLocalApprovalReasonDraft(question.id);
+        }
+        if (updatedQuestion && typeof updatedQuestion === "object" && updatedQuestion.id === question.id) {
+          const nextDrafts = updatedQuestion.draft_answers ?? null;
+          rawQuestionsRef.current = rawQuestionsRef.current.map((q) => (
+            q?.id === question.id ? { ...q, draft_answers: nextDrafts } : q
+          ));
         }
       })
       .catch((err) => {
@@ -8301,6 +8312,8 @@ export function NativeBottomPill({
     const text = typeof val === "string" ? val : "";
     const nowMs = Date.now();
     const canSync = canSyncApprovalReasonDraftToServer(question);
+    draftMutationSeqRef.current += 1;
+    lastLocalApprovalReasonSeqRef.current.set(question.id, draftMutationSeqRef.current);
     const nextMap = { ...approvalReasonsByIdRef.current, [question.id]: text };
     approvalReasonsByIdRef.current = nextMap;
     setApprovalReasonsById(nextMap);
@@ -8566,6 +8579,12 @@ export function NativeBottomPill({
         if (!isApprovalQuestion(question)) continue;
         if (activeFocusedApprovalIdRef.current === question.id) continue;
         if (dirtyApprovalReasonIdsRef.current.has(question.id)) continue;
+        if (typeof minPromptSeq === "number") {
+          const localSeq = lastLocalApprovalReasonSeqRef.current.get(question.id) ?? 0;
+          if (localSeq > minPromptSeq) {
+            continue;
+          }
+        }
         const fb = readLocalApprovalReasonDraft(question.id);
         let incoming = null;
         if (canSyncApprovalReasonDraftToServer(question)) {

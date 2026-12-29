@@ -92,8 +92,7 @@ test("mo-4ane10: Android QuestionDetail persists, restores, syncs, and clears ap
     assert.ok(src.includes(control), `QuestionDetail.tsx must preserve ${control} control`);
   }
 
-  // B1/B2: Clears on 409/already-answered, prunes removed/expired approvals from InfinityPill,
-  // and exposes onOpenQuestionIds in inbox.ts.
+  // B1/B2: Clears on 409/already-answered and prunes removed/expired approvals from InfinityPill.
   assert.ok(
     src.includes("if (isAlreadyResolvedError(e)) {"),
     "submit catch block must clear draft on 409 / already-answered errors",
@@ -102,10 +101,5 @@ test("mo-4ane10: Android QuestionDetail persists, restores, syncs, and clears ap
   assert.ok(
     pillSrc.includes("pruneApprovalReasonDrafts(openIds);"),
     "InfinityPill.tsx must prune approval reason drafts when open questions sync",
-  );
-  const inboxSrc = readFileSync(join(infinityDir, "inbox.ts"), "utf8");
-  assert.ok(
-    inboxSrc.includes("options.onOpenQuestionIds?.(ids);"),
-    "inbox.ts must invoke optional onOpenQuestionIds callback on authoritative sync",
   );
 });
