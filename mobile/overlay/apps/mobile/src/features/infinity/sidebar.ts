@@ -130,6 +130,8 @@ export function groupsFor(prefs: Preferences, threads: readonly Thread[]) {
   }
   return groups;
 }
+const isAutoOrchestratorTitle = (title: string) => /\bOrchestrator$/i.test(title.trim());
+
 export function membership(prefs: Preferences, thread: Thread) {
   if (thread.group) return thread.group.id;
   const key = keyOf(thread);
@@ -139,7 +141,7 @@ export function membership(prefs: Preferences, thread: Thread) {
     return prefs.projectAssignments[projKey];
   }
   // The desktop seeds orchestrators by title once. Explicit removals opt out.
-  return /\bOrchestrator$/i.test(thread.title.trim()) ? "orchestrators" : null;
+  return isAutoOrchestratorTitle(thread.title) ? "orchestrators" : null;
 }
 export function assignGroup(
   prefs: Preferences,
@@ -167,7 +169,12 @@ export function assignProjectGroup(
   }
   return { ...next, projectAssignments, view: group ? "groups" : next.view };
 }
-export function editGroup(prefs: Preferences, id: string, group: ThreadGroup | null): Preferences {
+export function editGroup(
+  prefs: Preferences,
+  id: string,
+  group: ThreadGroup | null,
+  threads?: ReadonlyMap<string, Pick<Thread, "title">>,
+): Preferences {
   const groups = prefs.groups.filter((g) => g.id !== id);
   if (group)
     return {
@@ -181,8 +188,14 @@ export function editGroup(prefs: Preferences, id: string, group: ThreadGroup | n
   const sections = { ...prefs.sections };
   delete sections[key];
   const assignments = { ...prefs.assignments };
-  for (const [thread, assigned] of Object.entries(assignments)) {
-    if (assigned === id) assignments[thread] = null;
+  for (const [threadKey, assigned] of Object.entries(assignments)) {
+    if (assigned !== id) continue;
+    const thread = threads?.get(threadKey);
+    if (id !== "orchestrators" && thread && isAutoOrchestratorTitle(thread.title)) {
+      assignments[threadKey] = null;
+    } else {
+      delete assignments[threadKey];
+    }
   }
   const projectAssignments = { ...(prefs.projectAssignments ?? {}) };
   for (const [projKey, assigned] of Object.entries(projectAssignments)) {
@@ -204,6 +217,8 @@ export type HideKind = "section" | "project" | "thread";
 export function hideItem(prefs: Preferences, kind: HideKind, key: string): Preferences {
   if (!key) return prefs;
   if (kind === "section") {
+    // Pending holds chats needing input and must never be hidden.
+    if (key === "pending") return prefs;
     const list = prefs.hiddenSections ?? [];
     return list.includes(key) ? prefs : { ...prefs, hiddenSections: [...list, key] };
   }
@@ -231,6 +246,23 @@ export function hiddenCount(prefs: Preferences): number {
     (prefs.hiddenSections?.length ?? 0) +
     (prefs.hiddenProjects?.length ?? 0) +
     (prefs.hiddenThreads?.length ?? 0)
+  );
+}
+
+export function usesCustomLayout(
+  view: "groups" | "projects" | "native",
+  prefs: Preferences,
+  searching: boolean,
+): boolean {
+  return !searching && (view !== "native" || prefs.needsInput === true);
+}
+
+export function filterNativeThreads(threads: readonly Thread[], prefs: Preferences): Thread[] {
+  const hiddenProjects = prefs.hiddenProjects?.length ? new Set(prefs.hiddenProjects) : null;
+  const hiddenThreads = prefs.hiddenThreads?.length ? new Set(prefs.hiddenThreads) : null;
+  if (!hiddenProjects && !hiddenThreads) return [...threads];
+  return threads.filter(
+    (t) => !hiddenThreads?.has(keyOf(t)) && !hiddenProjects?.has(projectKeyOf(t)),
   );
 }
 
@@ -385,7 +417,7 @@ export function organise(
   observe = statusTimes,
   strings?: Pick<MobileSidebarStrings, "shelfPending" | "shelfEverything" | "shelfWorking" | "shelfSnoozed" | "shelfSettled">,
 ) {
-  const hiddenSections = new Set(prefs.hiddenSections ?? []);
+  const hiddenSections = new Set((prefs.hiddenSections ?? []).filter((k) => k !== "pending"));
   const hiddenProjects = new Set(prefs.hiddenProjects ?? []);
   const hiddenThreads = new Set(prefs.hiddenThreads ?? []);
   const sections = new Map<string, Section>();

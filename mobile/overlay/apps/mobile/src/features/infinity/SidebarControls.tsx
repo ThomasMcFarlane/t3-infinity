@@ -349,7 +349,7 @@ function Options({ menu, sidebar, permissions }: Props & { menu: Menu }) {
       let result = p;
       if (menu.kind === "create" && next)
         result = editGroup({ ...p, view: "groups" }, next.id, next);
-      else if (!thread && group) result = editGroup(p, group.id, next);
+      else if (!thread && group) result = editGroup(p, group.id, next, byKey);
       if (!thread || !threadKey) return result;
       return assignGroup(result, threadKey, next, canSync(thread));
     });
@@ -414,6 +414,13 @@ function Options({ menu, sidebar, permissions }: Props & { menu: Menu }) {
     />
   ));
   const threadProject = thread ? sidebar.resolveThreadProject(thread) : null;
+  const assignProject =
+    menu.kind === "assign-project"
+      ? menu.projectKeys
+          .map((pk) => sidebar.projectByKey.get(pk))
+          .find((p): p is EnvironmentProject => Boolean(p)) ?? null
+      : null;
+  const headerProject = threadProject ?? assignProject;
   const assignProjectCurrent =
     menu.kind === "assign-project"
       ? prefs.projectAssignments?.[menu.projectKeys[0] ?? ""] ?? null
@@ -438,9 +445,9 @@ function Options({ menu, sidebar, permissions }: Props & { menu: Menu }) {
           className="min-h-0 shrink overflow-hidden rounded-t-3xl bg-screen px-3 pt-3"
         >
           <View className="min-w-0 flex-row items-center gap-2">
-            {threadProject ? (
+            {headerProject ? (
               <View className="pl-2">
-                <ProjectIconBadge project={threadProject} size={18} />
+                <ProjectIconBadge project={headerProject} size={18} />
               </View>
             ) : null}
             <Text
@@ -684,12 +691,12 @@ function Options({ menu, sidebar, permissions }: Props & { menu: Menu }) {
                           }}
                         />
                       </>
-                    ) : (
+                    ) : section.key !== "pending" ? (
                       <Action
                         label={strings.hideSection}
                         press={() => doHide("section", section.key)}
                       />
-                    )}
+                    ) : null}
                     {group ? (
                       <>
                         <Action

@@ -1128,6 +1128,42 @@ function validResourceRequest(requested, min, max) {
     && (max === undefined || (Number.isSafeInteger(max) && requested <= max));
 }
 
+const READY_FOR_TEST_KINDS = new Set([
+  "ready_for_test",
+  "ready-for-test",
+  "sign_off",
+  "sign-off",
+  "signoff",
+  "test_sign_off",
+  "rft",
+]);
+
+/**
+ * Return true when a Momento question represents a Ready-for-Test / sign-off review item.
+ * Keeps RFT distinct from generic questions and security/resource approvals.
+ */
+export function isReadyForTestQuestion(question) {
+  if (!question || typeof question !== "object") return false;
+  const check = (val) => typeof val === "string" && READY_FOR_TEST_KINDS.has(val.trim().toLowerCase());
+  return (
+    check(question.kind)
+    || check(question.type)
+    || check(question.question_kind)
+    || check(question.host_context?.kind)
+    || check(question.host_context?.type)
+    || check(question.metadata?.kind)
+    || check(question.metadata?.type)
+  );
+}
+
+/**
+ * Return the real prompts array for a Ready-for-Test or regular Momento question.
+ * Momento's schema uses `question.prompts` directly (no synthetic `items`/`test_items` fallback).
+ */
+export function groupReadyForTestPrompts(question) {
+  return Array.isArray(question?.prompts) ? question.prompts.filter(Boolean) : [];
+}
+
 function validApprovalControl(control) {
   if (control?.type === "duration_select") return resolveDurationControlSpec(control) !== null;
   if (control?.type === "memory_slider") return resolveMemoryControlSpec(control) !== null;
@@ -3755,6 +3791,147 @@ export function buildApprovalAnswerBody(question, { decision = "approved", reaso
   };
 }
 
+export const WATCHED_ISSUES_DEFAULT_LIMIT = 100;
+export const MAX_WATCHED_ISSUES_CACHE_ENTRIES = 64;
+export const WATCHED_ISSUE_COMPLETED_STATUSES = Object.freeze(new Set(["done", "closed", "cancelled", "dropped", "superseded"]));
+export const WATCHED_ISSUE_REFRESH_EVENTS = Object.freeze(new Set([
+  "issue_watch_added",
+  "issue_watch_removed",
+  "issue.watch.added",
+  "issue.watch.removed",
+  "watch_added",
+  "watch_removed",
+  "issue_updated",
+  "issue.updated",
+  "fields_updated",
+  "issue.fields_updated",
+  "transitioned",
+  "issue_transitioned",
+  "issue.transitioned",
+  "issue_status_changed",
+  "issue.status_changed",
+  "issue_priority_changed",
+  "issue.priority_changed",
+  "issue_created",
+  "issue.created",
+  "comment_added",
+  "issue.comment_added",
+  "question_opened",
+  "question.opened",
+  "question_created",
+  "question.created",
+  "question_answered",
+  "question.answered",
+  "question_dismissed",
+  "question.dismissed",
+  "question_expired",
+  "question.expired",
+  "question_cancelled",
+  "question.cancelled",
+]));
+
+export const WATCHED_ISSUE_IGNORED_EVENTS = Object.freeze(new Set([
+  "lease.heartbeat",
+  "question.draft_updated",
+  "question_draft_updated",
+  "approval.expired",
+  "approval_expired",
+]));
+
+/**
+ * Return true if an SSE event frame is handled/ignored by watched-issues without
+ * triggering a refresh (so shared live-update streams do not force a pill refresh).
+ */
+export function isWatchedIssueIgnoredEvent(evt, eventName = null) {
+  const kind = String(evt?.kind || evt?.type || eventName || "").trim().toLowerCase();
+  if (!kind) return false;
+  return WATCHED_ISSUE_IGNORED_EVENTS.has(kind);
+}
+
+/**
+ * Return true if an SSE event frame should trigger a watched-issues refresh.
+ */
+export function isWatchedIssueRefreshEvent(evt, eventName = null) {
+  const kind = String(evt?.kind || evt?.type || eventName || "").trim().toLowerCase();
+  if (!kind) return false;
+  if (kind === "lease.heartbeat") return false;
+  return WATCHED_ISSUE_REFRESH_EVENTS.has(kind);
+}
+
+/**
+ * Return true when a watched issue is in a completed terminal state.
+ */
+export function isWatchedIssueCompleted(item) {
+  if (!item || typeof item !== "object") return false;
+  const status = String(item.status ?? "").trim().toLowerCase();
+  return WATCHED_ISSUE_COMPLETED_STATUSES.has(status);
+}
+
+/**
+ * Partition watched issues into active (kept visible at top) and completed
+ * (collapsed into Completed (N)).
+ */
+export function partitionWatchedIssues(items) {
+  const active = [];
+  const completed = [];
+  if (!Array.isArray(items)) return { active, completed };
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    if (isWatchedIssueCompleted(item)) completed.push(item);
+    else active.push(item);
+  }
+  return { active, completed };
+}
+
+/**
+ * Validate a Momento watched issue URL so only safe https: URLs on the allowed origin (when given) are clickable.
+ */
+export function sanitizeWatchedIssueUrl(rawUrl, allowedOrigin = null) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return null;
+    if (allowedOrigin) {
+      const expected = new URL(String(allowedOrigin));
+      if (parsed.origin !== expected.origin) return null;
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeWatchedIssueItem(raw, allowedOrigin) {
+  if (!raw || typeof raw !== "object") return null;
+  const issueId = typeof raw.issue_id === "string" && raw.issue_id.trim()
+    ? raw.issue_id.trim()
+    : (typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : "");
+  if (!issueId) return null;
+  const ref = typeof raw.ref === "string" && raw.ref.trim() ? raw.ref.trim() : null;
+  const openCount = Number(raw.open_question_count);
+  return {
+    issue_id: issueId,
+    id: issueId,
+    ref,
+    project: typeof raw.project === "string" && raw.project.trim() ? raw.project.trim() : null,
+    title: typeof raw.title === "string" ? raw.title.trim() : "",
+    kind: typeof raw.kind === "string" && raw.kind.trim() ? raw.kind.trim() : "task",
+    status: typeof raw.status === "string" && raw.status.trim() ? raw.status.trim() : "unknown",
+    priority: typeof raw.priority === "string" && raw.priority.trim()
+      ? raw.priority.trim()
+      : (typeof raw.priority === "number" && Number.isFinite(raw.priority) ? `P${raw.priority}` : null),
+    parent_ref: typeof raw.parent_ref === "string" && raw.parent_ref.trim() ? raw.parent_ref.trim() : null,
+    updated_at: typeof raw.updated_at === "string" ? raw.updated_at : null,
+    finished_at: typeof raw.finished_at === "string" ? raw.finished_at : null,
+    watched_at: typeof raw.watched_at === "string" ? raw.watched_at : null,
+    note: typeof raw.note === "string" && raw.note.trim() ? raw.note.trim() : null,
+    open_question_count: Number.isFinite(openCount) && openCount > 0 ? Math.floor(openCount) : 0,
+    url: sanitizeWatchedIssueUrl(raw.url, allowedOrigin),
+  };
+}
+
 export const GET_RETRY_MAX_ATTEMPTS = 2;
 export const GET_RETRY_BASE_MS = 150;
 export const GET_RETRY_BACKOFF_STEP_MS = 150;
@@ -3915,6 +4092,7 @@ export function createMomentoApiClient({
   // only when the last subscriber leaves. Never cache question responses.
   const reads = new Map();
   const lastTasks = new Map();
+  const watchedIssuesCache = new Map();
   let inboxSnapshot = null;
   let projectDirectory = null;
   function sharedRead(key, signal, read, onEarlyError = null) {
@@ -3968,6 +4146,7 @@ export function createMomentoApiClient({
       inboxSnapshot = null;
       projectDirectory = null;
       lastTasks.clear();
+      watchedIssuesCache.clear();
       cachedToken = null;
       expiresAtMs = 0;
     }
@@ -4544,6 +4723,117 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     }, signal, onEarlyError);
   }
 
+  function writeWatchedIssuesCache(threadKey, items) {
+    if (watchedIssuesCache.has(threadKey)) {
+      watchedIssuesCache.delete(threadKey);
+    }
+    watchedIssuesCache.set(threadKey, items);
+    while (watchedIssuesCache.size > MAX_WATCHED_ISSUES_CACHE_ENTRIES) {
+      const oldestKey = watchedIssuesCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      watchedIssuesCache.delete(oldestKey);
+    }
+  }
+
+  function getCachedWatchedIssues(threadKey) {
+    const cleanKey = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!cleanKey || !watchedIssuesCache.has(cleanKey)) return null;
+    const cached = watchedIssuesCache.get(cleanKey);
+    watchedIssuesCache.delete(cleanKey);
+    watchedIssuesCache.set(cleanKey, cached);
+    return cached;
+  }
+
+  async function fetchWatchedIssues({
+    threadKey,
+    includeCompleted = true,
+    limit = WATCHED_ISSUES_DEFAULT_LIMIT,
+  } = {}, signal = undefined, onEarlyError = null) {
+    const cleanKey = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!cleanKey) return [];
+    const params = new URLSearchParams();
+    params.set("thread_key", cleanKey);
+    params.set("include_completed", includeCompleted ? "true" : "false");
+    if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) {
+      params.set("limit", String(Math.floor(limit)));
+    }
+    const response = await authedFetch(`/api/v1/watched-issues?${params.toString()}`, {
+      method: "GET",
+      signal,
+      onEarlyError,
+    });
+    if (response.status === 401 || response.status === 403) {
+      watchedIssuesCache.clear();
+    }
+    const data = await readJsonResponse(response);
+    const rawItems = Array.isArray(data?.items)
+      ? data.items
+      : (Array.isArray(data) ? data : null);
+    if (!rawItems) {
+      throw Object.assign(new Error("Invalid Momento watched-issues response."), {
+        code: "invalid_watched_issues_response",
+      });
+    }
+    const normalized = rawItems
+      .map((item) => normalizeWatchedIssueItem(item, validOrigin))
+      .filter(Boolean);
+    writeWatchedIssuesCache(cleanKey, normalized);
+    return normalized;
+  }
+
+  async function watchIssue({
+    issueId,
+    threadKey,
+    threadLink = null,
+    note = null,
+  } = {}, signal = undefined) {
+    const cleanIssueId = typeof issueId === "string" ? issueId.trim() : "";
+    const cleanThreadKey = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!cleanIssueId || !cleanThreadKey) {
+      throw new Error("issueId and threadKey are required.");
+    }
+    const body = {
+      issue_id: cleanIssueId,
+      thread_key: cleanThreadKey,
+    };
+    if (typeof threadLink === "string" && threadLink.trim()) {
+      body.thread_link = threadLink.trim();
+    }
+    if (typeof note === "string" && note.trim()) {
+      body.note = note.trim();
+    }
+    const data = await authedJson("/api/v1/watched-issues", {
+      method: "POST",
+      body,
+      signal,
+    });
+    return data ?? {};
+  }
+
+  async function unwatchIssue({ issueId, threadKey } = {}, signal = undefined) {
+    const cleanIssueId = typeof issueId === "string" ? issueId.trim() : "";
+    const cleanThreadKey = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!cleanIssueId || !cleanThreadKey) {
+      throw new Error("issueId and threadKey are required.");
+    }
+    const params = new URLSearchParams();
+    params.set("thread_key", cleanThreadKey);
+    const response = await authedFetch(
+      `/api/v1/watched-issues/${encodeURIComponent(cleanIssueId)}?${params.toString()}`,
+      {
+        method: "DELETE",
+        accept: "application/json",
+        signal,
+      },
+    );
+    if (!response.ok && response.status !== 404) {
+      const err = new Error(`Unwatch failed with status ${response.status}.`);
+      err.status = response.status;
+      throw err;
+    }
+    return { ok: true, status: response.status };
+  }
+
   function listProjects(signal, onEarlyError = null) {
     return sharedRead("projects", signal, readProjects, onEarlyError);
   }
@@ -4554,6 +4844,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       projectDirectory = null;
       inboxSnapshot = null;
       lastTasks.clear();
+      watchedIssuesCache.clear();
     }
     const data = await readJsonResponse(response);
     const projects = Array.isArray(data) ? data : data?.items;
@@ -5372,6 +5663,10 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     deleteQuestionAttachment,
     listIssues,
     listActiveAndWaitingIssues,
+    fetchWatchedIssues,
+    watchIssue,
+    unwatchIssue,
+    getCachedWatchedIssues,
     listProjects,
     getOrchestratorStatus,
     listProjectLinks,

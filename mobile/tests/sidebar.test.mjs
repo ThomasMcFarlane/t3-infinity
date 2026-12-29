@@ -9,6 +9,7 @@ import {
   attentionIndex,
   defaults,
   editGroup,
+  filterNativeThreads,
   groupsFor,
   hiddenCount,
   hideItem,
@@ -18,6 +19,7 @@ import {
   needsInput,
   organise,
   unhideItem,
+  usesCustomLayout,
 } from "../overlay/apps/mobile/src/features/infinity/sidebar.ts";
 
 const group = { id: "games", name: "Games" };
@@ -275,4 +277,74 @@ test("hiding sections, projects, and threads removes them until unhidden", () =>
   prefs = clearHidden(prefs);
   assert.equal(hiddenCount(prefs), 0);
   assert.deepEqual(titles(build([a, b, c], prefs)), ["alpha", "beta", "gamma"]);
+});
+
+test("Pending section cannot be hidden and persisted hidden pending never drops needs-input chats", () => {
+  const waiting = thread("waiting", { hasPendingUserInput: true });
+  const approval = thread("approval", { hasPendingApprovals: true });
+  const idle = thread("idle");
+
+  // hideItem refuses to hide the pending section.
+  const attempted = hideItem(defaults(), "section", "pending");
+  assert.deepEqual(attempted.hiddenSections, []);
+
+  // Even if "pending" is persisted in hiddenSections from an older build,
+  // organise() keeps pending rows visible in both normal and needsInput views.
+  const legacyPrefs = { hiddenSections: ["pending"] };
+  assert.deepEqual(titles(build([waiting, approval, idle], legacyPrefs)), [
+    "waiting",
+    "approval",
+    "idle",
+  ]);
+  assert.deepEqual(titles(build([waiting, approval, idle], { ...legacyPrefs, needsInput: true })), [
+    "waiting",
+    "approval",
+  ]);
+});
+
+test("Native order stays native when items are hidden and filters hidden threads and projects", () => {
+  const a = thread("alpha", { projectId: "repo-a" });
+  const b = thread("beta", { projectId: "repo-b" });
+  const c = thread("gamma", { projectId: "repo-c" });
+  let prefs = hideItem(defaults(), "thread", keyOf(a));
+  prefs = hideItem(prefs, "project", "one:repo-b");
+
+  assert.equal(hiddenCount(prefs), 2);
+  assert.equal(usesCustomLayout("native", prefs, false), false);
+  assert.equal(usesCustomLayout("native", { ...prefs, needsInput: true }, false), true);
+  assert.equal(usesCustomLayout("groups", prefs, false), true);
+  assert.equal(usesCustomLayout("projects", prefs, true), false);
+
+  assert.deepEqual(
+    filterNativeThreads([c, a, b], prefs).map((t) => t.title),
+    ["gamma"],
+  );
+  // No hidden items preserves order and all rows.
+  assert.deepEqual(
+    filterNativeThreads([c, a, b], defaults()).map((t) => t.title),
+    ["gamma", "alpha", "beta"],
+  );
+});
+
+test("deleting a group clears normal member assignments for project fallback while keeping auto-orchestrators opted out", () => {
+  const regular = thread("regular", { projectId: "repo-a" });
+  const orch = thread("Platform Orchestrator", { projectId: "repo-a" });
+  const threadsByKey = new Map([regular, orch].map((t) => [keyOf(t), t]));
+  const games = { id: "games", name: "Games" };
+  const team = { id: "team", name: "Team" };
+
+  let prefs = editGroup(defaults(), games.id, games);
+  prefs.assignments[keyOf(regular)] = games.id;
+  prefs.assignments[keyOf(orch)] = games.id;
+
+  prefs = editGroup(prefs, games.id, null, threadsByKey);
+  assert.equal(Object.hasOwn(prefs.assignments, keyOf(regular)), false);
+  assert.equal(prefs.assignments[keyOf(orch)], null);
+  assert.equal(membership(prefs, regular), null);
+  assert.equal(membership(prefs, orch), null);
+
+  // Subsequent project-level group assignment picks up the regular former member.
+  prefs = assignProjectGroup(prefs, ["one:repo-a"], team);
+  assert.equal(membership(prefs, regular), team.id);
+  assert.equal(membership(prefs, orch), null);
 });

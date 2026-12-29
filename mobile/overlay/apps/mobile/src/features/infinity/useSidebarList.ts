@@ -29,11 +29,13 @@ import {
   attentionIndex,
   createStatusObserver,
   defaults,
+  filterNativeThreads,
   groupsFor,
   hiddenCount,
   keyOf,
   organise,
   projectKeyOf,
+  usesCustomLayout,
   type Preferences,
   type Project,
   type Section,
@@ -92,13 +94,20 @@ export function update(change: (prefs: Preferences) => Preferences) {
 
 const localeListeners = new Set<() => void>();
 let localeSnapshot: InboxFilterLocale | undefined;
-function readLocale(): InboxFilterLocale {
+function getDeviceLocale(): string | null {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().locale ?? null;
+  } catch {
+    return null;
+  }
+}
+export function readSidebarLocale(): InboxFilterLocale {
   if (!localeSnapshot) {
-    localeSnapshot = readPersistedInboxFilterLocale(Storage);
+    localeSnapshot = readPersistedInboxFilterLocale(Storage, getDeviceLocale());
   }
   return localeSnapshot;
 }
-function subscribeLocale(listener: () => void) {
+export function subscribeSidebarLocale(listener: () => void) {
   localeListeners.add(listener);
   return () => {
     localeListeners.delete(listener);
@@ -128,7 +137,7 @@ export function useSidebarList(
   allProjects: readonly EnvironmentProject[] = [],
 ) {
   const prefs = useSyncExternalStore(subscribe, read);
-  const locale = useSyncExternalStore(subscribeLocale, readLocale);
+  const locale = useSyncExternalStore(subscribeSidebarLocale, readSidebarLocale);
   const strings = useMemo(() => getMobileSidebarStrings(locale), [locale]);
   const [menu, open] = useState<Menu | null>(null);
   const { questions } = useMomento({});
@@ -169,11 +178,14 @@ export function useSidebarList(
   const view = prefs.view ?? (options.projectFolders ? "native" : "groups");
   const searching = !!searchQuery.trim();
   const totalHidden = hiddenCount(prefs);
-  const custom = !searching && (view !== "native" || prefs.needsInput === true || totalHidden > 0);
+  const custom = usesCustomLayout(view, prefs, searching);
   // Ask the native partitioner for the complete filtered shelves. Grouping a second
   // time after its collapse and paging step would silently drop hidden members.
   const source = useMemo(() => {
-    if (!custom && !prefs.needsInput) return threads;
+    if (!custom && !prefs.needsInput) {
+      if (!prefs.hiddenProjects?.length && !prefs.hiddenThreads?.length) return threads;
+      return filterNativeThreads(threads, prefs);
+    }
     const filtered = prefs.needsInput ? threads.filter((t) => attention.has(keyOf(t))) : threads;
     return filtered.map((t) => {
       const alert = attention.get(keyOf(t));
@@ -181,7 +193,7 @@ export function useSidebarList(
         return { ...t, group: null, settledOverride: null, snoozedUntil: null };
       return t.group ? { ...t, group: null } : t;
     });
-  }, [custom, prefs.needsInput, threads, attention]);
+  }, [custom, prefs.needsInput, prefs.hiddenProjects, prefs.hiddenThreads, threads, attention]);
   const settledOpen = prefs.needsInput
     ? false
     : custom
