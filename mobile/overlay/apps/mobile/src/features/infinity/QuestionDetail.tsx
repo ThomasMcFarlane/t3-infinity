@@ -111,52 +111,33 @@ function ResourceTrackSlider({
   onStep: (delta: number) => void;
 }) {
   const [trackWidth, setTrackWidth] = useState(0);
-  const trackWidthRef = useRef(0);
-  const stopsRef = useRef(stops);
-  const minRef = useRef(min);
-  const maxRef = useRef(max);
-  const disabledRef = useRef(Boolean(disabled));
-  const onChangeRef = useRef(onChange);
 
-  useEffect(() => {
-    stopsRef.current = stops;
-    minRef.current = min;
-    maxRef.current = max;
-    disabledRef.current = Boolean(disabled);
-    onChangeRef.current = onChange;
-  }, [stops, min, max, disabled, onChange]);
+  const panResponder = useMemo(() => {
+    const applyLocationX = (locationX: number) => {
+      if (disabled || trackWidth <= 0) return;
+      const ratio = locationXToRatio(locationX, trackWidth);
+      const next = sliderRatioToValue(ratio, stops, min, max);
+      onChange(next);
+    };
 
-  const applyLocationX = useCallback((locationX: number) => {
-    if (disabledRef.current) return;
-    const width = trackWidthRef.current;
-    if (width <= 0) return;
-    const ratio = locationXToRatio(locationX, width);
-    const next = sliderRatioToValue(ratio, stopsRef.current, minRef.current, maxRef.current);
-    onChangeRef.current(next);
-  }, []);
-
-  const panResponder = useMemo(
-    () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => !disabledRef.current,
-        onMoveShouldSetPanResponder: (_, gs) =>
-          !disabledRef.current && Math.abs(gs.dx) >= Math.abs(gs.dy) * 0.5,
-        onPanResponderTerminationRequest: () => false,
-        onShouldBlockNativeResponder: () => true,
-        onPanResponderGrant: (evt) => {
-          applyLocationX(evt.nativeEvent.locationX);
-        },
-        onPanResponderMove: (evt) => {
-          applyLocationX(evt.nativeEvent.locationX);
-        },
-      }),
-    [applyLocationX],
-  );
+    return PanResponder.create({
+      onStartShouldSetPanResponder: () => !disabled,
+      onMoveShouldSetPanResponder: (_, gs) =>
+        !disabled && Math.abs(gs.dx) >= Math.abs(gs.dy) * 0.5,
+      onPanResponderTerminationRequest: () => false,
+      onShouldBlockNativeResponder: () => true,
+      onPanResponderGrant: (evt) => {
+        applyLocationX(evt.nativeEvent.locationX);
+      },
+      onPanResponderMove: (evt) => {
+        applyLocationX(evt.nativeEvent.locationX);
+      },
+    });
+  }, [disabled, trackWidth, stops, min, max, onChange]);
 
   const handleLayout = useCallback((e: LayoutChangeEvent) => {
     const w = e.nativeEvent.layout.width;
     if (w > 0) {
-      trackWidthRef.current = w;
       setTrackWidth(w);
     }
   }, []);
