@@ -118,7 +118,7 @@ test("01-android-identity.patch disables expo-observe and removes eas.observe al
 test("the active voice dock follows every badge and pause, before the chevron", () => {
   const read = (file) => readFileSync("mobile/overlay/apps/mobile/src/features/infinity/" + file, "utf8");
   const bar = read("PillBar.tsx");
-  assert.match(bar, /const segments = \["waiting", "input", "approval"\]/);
+  assert.match(bar, /const segments = \["waiting", "ready_for_test", "input", "approval"\]/);
   const slots = ['select("own")', "{segments.map(", "onPress={onPause}", "{voiceDock}", "onPress={toggle}"];
   let previous = -1;
   for (const slot of slots) {

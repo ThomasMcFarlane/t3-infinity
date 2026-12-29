@@ -11,10 +11,11 @@ import { getPillCopy } from "./pillI18n";
 export const titles = {
   own: "Running",
   waiting: "Waiting",
+  ready_for_test: "Ready for test",
   input: "Questions",
   approval: "Approvals",
 };
-const segments = ["waiting", "input", "approval"] as const;
+const segments = ["waiting", "ready_for_test", "input", "approval"] as const;
 
 /**
  * Dedicated Ready-for-Test / sign-off icon (clipboard with check).
@@ -46,6 +47,9 @@ export function ReadyForTestIcon({ size = 13, color }: { size?: number; color?: 
 
 export function SymbolIcon({ tab }: { tab: (typeof segments)[number] }) {
   const dark = useControlTheme().colorScheme === "dark";
+  if (tab === "ready_for_test") {
+    return <ReadyForTestIcon size={13} />;
+  }
   const color =
     tab === "waiting"
       ? dark
@@ -168,7 +172,6 @@ function activeSegmentStyle(tab: Tab, dark: boolean, neutralHighlight: string) {
 
 export function PillBar({
   counts,
-  rftCount = 0,
   visibleCounts,
   current,
   select,
@@ -183,7 +186,6 @@ export function PillBar({
   pauseVisible,
 }: ActivityProps & {
   counts: Record<Tab, number>;
-  rftCount?: number;
   visibleCounts?: Record<Tab, number>;
   current?: Tab;
   select: (tab: Tab) => void;
@@ -207,9 +209,11 @@ export function PillBar({
       ? pillCopy.tabRunning
       : tab === "waiting"
         ? pillCopy.tabWaiting
-        : tab === "input"
-          ? pillCopy.tabQuestions
-          : pillCopy.tabApprovals;
+        : tab === "ready_for_test"
+          ? pillCopy.tabReadyForTest
+          : tab === "input"
+            ? pillCopy.tabQuestions
+            : pillCopy.tabApprovals;
   return (
     <View className="max-w-full min-w-0 shrink-0 self-center flex-row items-center justify-center gap-0.5 overflow-hidden rounded-full border border-input-border bg-grouped-card px-1.5 py-1">
       {counts.own > 0 && (
@@ -236,15 +240,8 @@ export function PillBar({
         const availability = visibleCounts ? visibleCounts[tab] : counts[tab];
         if (availability <= 0) return null;
         const selected = expanded && current === tab;
-        const boundedRftCount = tab === "input" ? Math.max(0, Math.min(rftCount, counts.input)) : 0;
-        const regularOnlyCount = tab === "input" ? Math.max(0, counts.input - boundedRftCount) : 0;
-        const hasOnlyRft = tab === "input" && boundedRftCount > 0 && regularOnlyCount === 0;
-        const hasMixedRft = tab === "input" && boundedRftCount > 0 && regularOnlyCount > 0;
-        const label = hasOnlyRft
-          ? `${boundedRftCount} ${pillCopy.readyForTestLabel}`
-          : hasMixedRft
-            ? `${boundedRftCount} ${pillCopy.readyForTestLabel}, ${regularOnlyCount} ${pillCopy.tabQuestions}`
-            : `${counts[tab]} ${tabTitle(tab)}`;
+        const displayCount = counts[tab];
+        const label = `${displayCount} ${tabTitle(tab)}`;
         return (
           <Pressable
             key={tab}
@@ -255,24 +252,19 @@ export function PillBar({
             className={`${button} flex-row items-center justify-center rounded-full ${compact ? "gap-0.5 px-1.5" : "gap-1 px-2.5"}`}
             style={selected ? activeSegmentStyle(tab, dark, highlight) : undefined}
           >
-            {hasOnlyRft ? (
-              <>
-                <ReadyForTestIcon size={13} />
-                <Text className="font-t3-bold text-sm">{boundedRftCount}</Text>
-              </>
-            ) : hasMixedRft ? (
-              <>
-                <ReadyForTestIcon size={13} />
-                <Text className="font-t3-bold text-sm">{boundedRftCount}</Text>
-                <SymbolIcon tab="input" />
-                <Text className="font-t3-bold text-sm" style={selected ? { color: dark ? "#7ba7ff" : "#2563eb" } : undefined}>{regularOnlyCount}</Text>
-              </>
-            ) : (
-              <>
-                <SymbolIcon tab={tab} />
-                <Text className="font-t3-bold text-sm" style={selected && tab === "approval" ? { color: dark ? "#fbbf24" : "#a16207" } : selected && tab === "input" ? { color: dark ? "#7ba7ff" : "#2563eb" } : undefined}>{counts[tab]}</Text>
-              </>
-            )}
+            <SymbolIcon tab={tab} />
+            <Text
+              className="font-t3-bold text-sm"
+              style={
+                selected && tab === "approval"
+                  ? { color: dark ? "#fbbf24" : "#a16207" }
+                  : selected && tab === "input"
+                    ? { color: dark ? "#7ba7ff" : "#2563eb" }
+                    : undefined
+              }
+            >
+              {displayCount}
+            </Text>
           </Pressable>
         );
       })}

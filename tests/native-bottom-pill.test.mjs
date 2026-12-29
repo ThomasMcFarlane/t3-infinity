@@ -20107,13 +20107,10 @@ test("Android counter tabs render only the icon and number, with labels for scre
   const counters = bar.slice(bar.indexOf("{segments.map"));
   assert.match(counters, /accessibilityLabel=\{label\}/);
   assert.match(counters, /tabTitle\(tab\)/);
-  assert.match(counters, /<ReadyForTestIcon/);
+  assert.match(bar, /if \(tab === "ready_for_test"\)\s*\{\s*return <ReadyForTestIcon/);
   assert.match(counters, /<SymbolIcon tab=\{tab\}/);
-  assert.deepEqual([...counters.matchAll(/<Text\b[^>]*>(.*?)<\/Text>/gs)].map(m => m[1]), [
-    "{boundedRftCount}",
-    "{boundedRftCount}",
-    "{regularOnlyCount}",
-    "{counts[tab]}",
+  assert.deepEqual([...counters.matchAll(/<Text\b[^>]*>(.*?)<\/Text>/gs)].map(m => m[1].trim()), [
+    "{displayCount}",
   ]);
   assert.match(bar, /activity \|\| "Working"/);
 });
@@ -21805,16 +21802,16 @@ test("mo-tp7pn0 R1: Desktop grant_scope submits one_shot with memoised callbacks
     initialExpanded: false,
   });
   rftHost.flush();
-  const inputTab = findOne(rftTree, (n) => n.props?.["data-t3-pill-tab"] === "input");
-  assert.ok(inputTab, "expected input tab in collapsed pill bar");
-  assert.equal(inputTab.props["data-t3-pill-rft-count"], "1");
+  const rftTab = findOne(rftTree, (n) => n.props?.["data-t3-pill-tab"] === "ready_for_test");
+  assert.ok(rftTab, "expected separate ready_for_test tab in collapsed pill bar");
+  assert.equal(rftTab.props["data-t3-pill-rft-count"], "1");
   assert.ok(
-    findOne(inputTab, (n) => n.props?.["data-t3-rft-icon"] === "true"),
+    findOne(rftTab, (n) => n.props?.["data-t3-rft-icon"] === "true"),
     "collapsed pill bar must render dedicated clipboard-check Ready-for-Test icon when RFT items are queued",
   );
   assert.equal(
-    findOne(inputTab, (n) => n.props?.["data-ico"] === "question"),
+    findOne(rftTree, (n) => n.props?.["data-t3-pill-tab"] === "input"),
     null,
-    "collapsed pill bar must not show generic question icon when only RFT items are queued",
+    "collapsed pill bar must not show Questions tab when only RFT items are queued",
   );
 });
