@@ -45,6 +45,16 @@ export type ThreadAttentionCandidate = {
     readonly name?: string | null;
     readonly title?: string | null;
   } | null;
+  readonly settledOverride?: string | null;
+  readonly settled?: boolean | null;
+  readonly settledAt?: string | number | null;
+  readonly archivedAt?: string | null;
+  readonly source?: {
+    readonly settledOverride?: string | null;
+    readonly settled?: boolean | null;
+    readonly settledAt?: string | number | null;
+    readonly archivedAt?: string | null;
+  } | null;
   readonly lineage?: { readonly parentThreadId?: string | null } | null;
   readonly delegatedFrom?: { readonly environmentId: string; readonly threadId: string } | null;
 };
@@ -124,6 +134,13 @@ function collectThreadProjectTokens(thread: ThreadAttentionCandidate): Set<strin
 
 function isInboxCandidate(thread: ThreadAttentionCandidate): boolean {
   return typeof thread.title === "string" && thread.title.trim().toLowerCase() === "inbox";
+}
+
+function isSettledOrArchivedCandidate(thread: ThreadAttentionCandidate): boolean {
+  if ((thread.archivedAt ?? thread.source?.archivedAt ?? null) !== null) return true;
+  if ((thread.settledOverride ?? thread.source?.settledOverride) === "settled") return true;
+  if (thread.settled === true || thread.source?.settled === true) return true;
+  return Boolean(thread.settledAt ?? thread.source?.settledAt);
 }
 
 function isOrchestratorCandidate(thread: ThreadAttentionCandidate): boolean {
@@ -268,7 +285,7 @@ export function buildThreadAttentionIndex(
       if (tokens.size > 0) projectTokensByKey.set(childKey, tokens);
       if (isInboxCandidate(thread)) {
         inboxKeys.push(childKey);
-      } else {
+      } else if (!isSettledOrArchivedCandidate(thread)) {
         projectCandidates.push(thread);
       }
       const parents: Array<{ env: string; bare: string }> = [];

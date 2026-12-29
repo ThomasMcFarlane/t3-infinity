@@ -2989,7 +2989,7 @@ test("mo-rks9me R1: multiple projects on the same thread (Inbox) preserve distin
   assert.equal(pending.length, 0);
 
   // Fallback when project has NO live orchestrator:
-  // 1) Settled unarchived orchestrator (Ergon)
+  // 1) Never fall back to a settled unarchived orchestrator (Ergon; mo-oi63dv)
   // 2) Deterministic live worker thread (WaltAi, no orchestrator at all)
   store.applyMessage("momento-global", {
     protocol: WIDGET_PROTOCOL,
@@ -3013,8 +3013,152 @@ test("mo-rks9me R1: multiple projects on the same thread (Inbox) preserve distin
     ],
   });
   pending = get(pendingAtom);
-  assert.equal(pending.find((r) => r.threadKey === `hq0:${ergonSettledOrch.id}`)?.count, 1, "falls back to settled unarchived orchestrator");
+  assert.equal(pending.some((r) => r.threadKey === `hq0:${ergonSettledOrch.id}`), false, "never falls back to settled unarchived orchestrator");
   assert.equal(pending.find((r) => r.threadKey === `hq0:${waltLiveWorker.id}`)?.count, 2, "falls back to live thread when no orchestrator exists");
+
+  pendingAtom.dispose?.();
+});
+
+test("mo-oi63dv: settled Cluster Orchestrator thread with zero own questions never enters Pending despite project-level questions on another thread", () => {
+  const atoms = new Map();
+  const makeAtom = (initial) => (typeof initial === "function" ? { read: initial } : { value: initial });
+  const get = (atom) => (atom.read ? atom.read(get) : atoms.has(atom) ? atoms.get(atom) : atom.value);
+  const registry = { set(atom, value) { atoms.set(atom, value); } };
+
+  const clusterProject = {
+    id: "proj-cluster",
+    environmentId: "hq",
+    slug: "DynacomSolutions/.cluster",
+    name: ".cluster",
+    workspaceRoot: "/home/Storage/Projects/repositories/DynacomSolutions/.cluster",
+  };
+  const clusterProjectHq0 = {
+    id: "proj-cluster-hq0",
+    environmentId: "hq0",
+    slug: "DynacomSolutions/.cluster",
+    name: ".cluster",
+    workspaceRoot: "/home/Storage/Projects/repositories/DynacomSolutions/.cluster",
+  };
+  const settledOldWorker = {
+    environmentId: "hq",
+    id: "mcp:launch:e4f29ee12451303302880511d22332b9eabb6eb8b20a9072c1a9fc313a05ffd3",
+    title: "Cluster Orchestrator",
+    projectId: "proj-cluster",
+    status: "completed",
+    settled: true,
+    settledAt: "2026-12-06T10:42:02Z",
+    archivedAt: null,
+    pendingRequestCount: 0,
+    updatedAt: "2026-12-06T10:42:02Z",
+    source: {
+      archivedAt: null,
+      settled: true,
+      settledAt: "2026-12-06T10:42:02Z",
+    },
+  };
+  const activeClusterOrch = {
+    environmentId: "hq0",
+    id: "mcp:launch:active-cluster-orch",
+    title: ".cluster Orchestrator",
+    projectId: "proj-cluster-hq0",
+    status: "running",
+    settled: false,
+    settledOverride: null,
+    archivedAt: null,
+    updatedAt: "2026-12-29T10:00:00Z",
+    source: { archivedAt: null, settledOverride: null },
+  };
+  const otherClusterThread = {
+    environmentId: "hq",
+    id: "mcp:launch:other-cluster-worker",
+    title: "Active .cluster worker",
+    projectId: "proj-cluster",
+    status: "running",
+    settled: false,
+    settledOverride: null,
+    archivedAt: null,
+    updatedAt: "2026-12-29T10:05:00Z",
+    source: { archivedAt: null, settledOverride: null },
+  };
+  const inboxThread = {
+    environmentId: "hq",
+    id: "inbox-hq",
+    title: "Inbox",
+    projectId: null,
+    settledOverride: null,
+    archivedAt: null,
+    updatedAt: "2026-12-29T10:06:00Z",
+    source: { archivedAt: null },
+  };
+
+  const shells = [settledOldWorker, activeClusterOrch, otherClusterThread, inboxThread];
+  const store = createWidgetAttentionStore({ storage: null });
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        environmentId: "hq",
+        threadId: otherClusterThread.id,
+        project: "DynacomSolutions/.cluster",
+        state: "needs_input",
+        count: 1,
+        label: "Open question on worker",
+      },
+      {
+        environmentId: "hq",
+        threadId: inboxThread.id,
+        project: "DynacomSolutions/.cluster",
+        state: "needs_approval",
+        count: 1,
+        label: "Project-level approval from Inbox",
+      },
+    ],
+  });
+
+  const pendingAtom = createTrialPendingAtom(
+    makeAtom,
+    registry,
+    makeAtom(shells),
+    makeAtom(new Set(["hq", "hq0"])),
+    () => makeAtom(null),
+    makeAtom(new Set(["hq", "hq0"])),
+    store,
+    makeAtom([clusterProject, clusterProjectHq0]),
+  );
+
+  const pending = get(pendingAtom);
+  const settledOldKey = `hq:${settledOldWorker.id}`;
+  assert.equal(
+    pending.some((r) => r.threadKey === settledOldKey),
+    false,
+    "settled Cluster Orchestrator must never receive project-level questions/approvals",
+  );
+  assert.equal(
+    pending.some((r) => r.threadKey === `hq:${otherClusterThread.id}`),
+    true,
+    "open question stays on its own live worker thread",
+  );
+
+  const pendingKeys = new Set(pending.map((r) => r.threadKey));
+  const openQuestionKeys = new Set(
+    pending
+      .filter((r) => r.kind === "widget_attention" || r.kind === "widget_approval" || r.kind === "question")
+      .map((r) => r.threadKey),
+  );
+  const part = partitionSidebarThreads({
+    active: [activeClusterOrch, otherClusterThread],
+    settled: [settledOldWorker],
+    allThreads: shells,
+    projects: [clusterProject, clusterProjectHq0],
+    connectedEnvironmentIds: ["hq", "hq0"],
+    pendingKeys,
+    openQuestionKeys,
+    sectionOrder: ["pending", "everything", "working", "snoozed", "settled"],
+  });
+  assert.equal(part.pendingKeys.has(settledOldKey), false, "settled thread must never appear in Pending");
+  assert.deepEqual(part.settled.map((t) => t.id), [settledOldWorker.id], "settled thread remains in Settled");
 
   pendingAtom.dispose?.();
 });

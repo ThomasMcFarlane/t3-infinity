@@ -2827,7 +2827,10 @@ function isArchivedThread(thread) {
 }
 
 function isSettledThread(thread) {
-  return (thread?.settledOverride ?? thread?.source?.settledOverride) === "settled";
+  return (thread?.settledOverride ?? thread?.source?.settledOverride) === "settled"
+    || thread?.settled === true
+    || thread?.source?.settled === true
+    || Boolean(thread?.settledAt ?? thread?.source?.settledAt);
 }
 
 function isSideChatThread(thread) {
