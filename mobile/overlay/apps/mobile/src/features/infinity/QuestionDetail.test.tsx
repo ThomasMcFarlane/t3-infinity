@@ -30,6 +30,7 @@ vi.mock("../../lib/composerImages", () => ({}));
 vi.mock("../../lib/uuid", () => ({}));
 vi.mock("expo-document-picker", () => ({}));
 vi.mock("expo-file-system", () => ({}));
+vi.mock("../../i18n/formattingLocale", () => ({ useFormattingLocale: () => "en-GB" }));
 vi.mock("./QuestionMedia", () => ({ QuestionMedia: () => null }));
 vi.mock("./QuestionText", () => ({ QuestionText: "span" }));
 
@@ -110,6 +111,63 @@ for (const source of ["inline", "fetched"]) {
     expectRetryOnly(container);
   });
 }
+
+it("renders grant_scope_select inline segmented bar, switches scope, and submits selected scope on Approve", async () => {
+  const answerQuestion = vi.fn().mockResolvedValue({});
+  const mod = await import("./useMomento");
+  (mod.client as { answerQuestion?: typeof answerQuestion }).answerQuestion = answerQuestion;
+
+  const gwsQuestion = {
+    id: "gws-1",
+    title: "Allow Google Workspace Gmail read access?",
+    approval: {
+      action: "gws_token",
+      title: "Allow Google Workspace Gmail read access?",
+      controls: [
+        {
+          type: "grant_scope_select",
+          id: "grant_scope",
+          label: "Grant scope",
+          options: ["one_shot", "same_thread", "thread_tree"],
+          default_scope: "same_thread",
+        },
+      ],
+    },
+  };
+
+  const container = await renderDetail(
+    { question: gwsQuestion },
+    { id: "gws-1", title: "Allow Google Workspace Gmail read access?" },
+  );
+
+  expect(container.textContent).toContain("Grant scope");
+  expect(container.textContent).toContain("One-shot");
+  expect(container.textContent).toContain("This thread");
+  expect(container.textContent).toContain("Thread & children");
+
+  const oneShotBtn = Array.from(container.querySelectorAll("button")).find(
+    (b) => b.textContent === "One-shot",
+  );
+  expect(oneShotBtn).toBeDefined();
+  await act(async () => oneShotBtn?.click());
+  expect(container.textContent).toContain("one_shot");
+
+  const approveBtn = Array.from(container.querySelectorAll("button")).find(
+    (b) => b.textContent === "Approve",
+  );
+  expect(approveBtn).toBeDefined();
+  await act(async () => approveBtn?.click());
+  expect(answerQuestion).toHaveBeenCalledTimes(1);
+  expect(answerQuestion).toHaveBeenCalledWith(
+    "gws-1",
+    expect.objectContaining({
+      approval_decision: expect.objectContaining({
+        decision: "approved",
+        granted: { grant_scope: "one_shot" },
+      }),
+    }),
+  );
+});
 
 it.each(["HTTP 206", "error envelope"])("retries %s before enabling Approve", async (failure) => {
   const question = { ...summary, approval: { title: "Lease" } };

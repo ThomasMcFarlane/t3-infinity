@@ -1132,6 +1132,7 @@ function validApprovalControl(control) {
   if (control?.type === "duration_select") return resolveDurationControlSpec(control) !== null;
   if (control?.type === "memory_slider") return resolveMemoryControlSpec(control) !== null;
   if (control?.type === "cpu_slider") return resolveCpuControlSpec(control) !== null;
+  if (control?.type === "grant_scope_select") return resolveGrantScopeControlSpec(control) !== null;
   return false;
 }
 
@@ -3402,6 +3403,129 @@ export function resolveCpuControlSpec(control) {
   };
 }
 
+export const APPROVAL_GRANT_SCOPES = Object.freeze([
+  "one_shot",
+  "same_thread",
+  "thread_tree",
+]);
+
+const APPROVAL_GRANT_SCOPE_SET = new Set(APPROVAL_GRANT_SCOPES);
+
+const GRANT_SCOPE_COPY = Object.freeze({
+  "en-GB": Object.freeze({
+    heading: "Grant scope",
+    options: Object.freeze({
+      one_shot: Object.freeze({
+        label: "One-shot",
+        helperTitle: "One-shot",
+        helperDesc: "allows this single request only.",
+      }),
+      same_thread: Object.freeze({
+        label: "This thread",
+        helperTitle: "This thread (permanent)",
+        helperDesc: "allows access in this thread until revoked.",
+      }),
+      thread_tree: Object.freeze({
+        label: "Thread & children",
+        helperTitle: "Thread & children (permanent)",
+        helperDesc: "allows access in this thread and child threads until revoked.",
+      }),
+    }),
+  }),
+  th: Object.freeze({
+    heading: "ขอบเขตสิทธิ์",
+    options: Object.freeze({
+      one_shot: Object.freeze({
+        label: "ครั้งเดียว",
+        helperTitle: "ครั้งเดียว",
+        helperDesc: "อนุญาตเฉพาะคำขอนี้ครั้งเดียว",
+      }),
+      same_thread: Object.freeze({
+        label: "เธรดนี้",
+        helperTitle: "เธรดนี้ (ถาวร)",
+        helperDesc: "อนุญาตในเธรดนี้จนกว่าจะเพิกถอน",
+      }),
+      thread_tree: Object.freeze({
+        label: "เธรดนี้และเธรดลูก",
+        helperTitle: "เธรดนี้และเธรดลูก (ถาวร)",
+        helperDesc: "อนุญาตในเธรดนี้และเธรดลูกจนกว่าจะเพิกถอน",
+      }),
+    }),
+  }),
+});
+
+export function resolveGrantScopeLocale(locale) {
+  if (typeof locale !== "string") return "en-GB";
+  const normalized = locale.trim().toLowerCase().replaceAll("_", "-");
+  if (normalized === "th" || normalized.startsWith("th-")) return "th";
+  return "en-GB";
+}
+
+export function getGrantScopeHeading(locale) {
+  return GRANT_SCOPE_COPY[resolveGrantScopeLocale(locale)].heading;
+}
+
+export function getGrantScopeOptionLabel(scope, locale) {
+  const copy = GRANT_SCOPE_COPY[resolveGrantScopeLocale(locale)].options;
+  if (Object.hasOwn(copy, scope)) return copy[scope].label;
+  return String(scope ?? "");
+}
+
+export function getGrantScopeHelper(scope, locale) {
+  const copy = GRANT_SCOPE_COPY[resolveGrantScopeLocale(locale)].options;
+  if (Object.hasOwn(copy, scope)) {
+    return {
+      title: copy[scope].helperTitle,
+      description: copy[scope].helperDesc,
+    };
+  }
+  return {
+    title: String(scope ?? ""),
+    description: "",
+  };
+}
+
+/**
+ * Resolve a Momento `grant_scope_select` approval control against the real ADR 0031 contract:
+ * `{ id, type: "grant_scope_select", label, options[], default_scope }`.
+ */
+export function resolveGrantScopeControlSpec(control) {
+  if (control?.type !== "grant_scope_select" || !isRecord(control)) return null;
+  if (!optionalText(control.id) || !optionalText(control.label)) return null;
+  if (!Array.isArray(control.options) || control.options.length === 0) return null;
+
+  const options = [];
+  const seen = new Set();
+  for (const item of control.options) {
+    if (typeof item !== "string" || !APPROVAL_GRANT_SCOPE_SET.has(item)) return null;
+    if (!seen.has(item)) {
+      seen.add(item);
+      options.push(item);
+    }
+  }
+  if (options.length === 0) return null;
+
+  const defaultRaw = control.default_scope;
+  if (defaultRaw !== undefined && (typeof defaultRaw !== "string" || !seen.has(defaultRaw))) {
+    return null;
+  }
+
+  const id = typeof control.id === "string" && control.id.trim()
+    ? control.id.trim()
+    : "grant_scope";
+  const label = typeof control.label === "string" && control.label.trim()
+    ? control.label.trim()
+    : GRANT_SCOPE_COPY["en-GB"].heading;
+  const defaultScope = defaultRaw ?? options[0];
+
+  return {
+    id,
+    label,
+    options,
+    defaultScope,
+  };
+}
+
 /**
  * Build the `POST /api/v1/questions/{id}/answer` body for a Momento approval question.
  * Supports structured `question.approval` requests (`approval_decision`, never `decision`)
@@ -3452,6 +3576,15 @@ export function buildApprovalAnswerBody(question, { decision = "approved", reaso
               spec.maxMilli,
             );
             granted.cpu_millis = overrideMillis ?? spec.requestedMilli;
+          }
+        } else if (control.type === "grant_scope_select") {
+          const spec = resolveGrantScopeControlSpec(control);
+          if (spec) {
+            const overrideScope = typeof grantedOverrides?.grant_scope === "string"
+              && spec.options.includes(grantedOverrides.grant_scope)
+              ? grantedOverrides.grant_scope
+              : null;
+            granted.grant_scope = overrideScope ?? spec.defaultScope;
           }
         }
       }

@@ -62,7 +62,12 @@ import {
   resolveContextProjectIconUrl,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveGrantScopeControlSpec,
+  resolveGrantScopeLocale,
   resolveMemoryControlSpec,
+  getGrantScopeHeading,
+  getGrantScopeHelper,
+  getGrantScopeOptionLabel,
   sanitizeAspectRatio,
   sanitizeMarkdownReviewCommentOffsets,
   sanitizeMediaUrl,
@@ -107,7 +112,12 @@ export {
   DEFAULT_DURATION_STOPS_SECS,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveGrantScopeControlSpec,
+  resolveGrantScopeLocale,
   resolveMemoryControlSpec,
+  getGrantScopeHeading,
+  getGrantScopeHelper,
+  getGrantScopeOptionLabel,
 };
 
 const QUESTION_TIME_MINUTE_MS = 60_000;
@@ -3780,6 +3790,14 @@ function getCpuControl(approval) {
   return null;
 }
 
+function getGrantScopeControl(approval) {
+  if (!approval || !Array.isArray(approval.controls)) return null;
+  for (const control of approval.controls) {
+    if (control?.type === "grant_scope_select") return control;
+  }
+  return null;
+}
+
 function parseNumericField(value) {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "string") {
@@ -6453,6 +6471,7 @@ export function NativeBottomPill({
   const [durationErrorById, setDurationErrorById] = useState(() => ({}));
   const [memoryBytesById, setMemoryBytesById] = useState(() => ({}));
   const [cpuMillisById, setCpuMillisById] = useState(() => ({}));
+  const [grantScopeById, setGrantScopeById] = useState(() => ({}));
   const [submittingById, setSubmittingById] = useState(() => ({}));
   const [submittingHostDecisionById, setSubmittingHostDecisionById] = useState(() => ({}));
   const [approvalError, setApprovalError] = useState(null);
@@ -11395,6 +11414,11 @@ export function NativeBottomPill({
     const selectedCpuMillis = cpuSpec
       ? (cpuMillisById[question.id] ?? cpuSpec.requestedMilli)
       : null;
+    const grantScopeControl = getGrantScopeControl(question.approval);
+    const grantScopeSpec = grantScopeControl ? resolveGrantScopeControlSpec(grantScopeControl) : null;
+    const selectedGrantScope = grantScopeSpec
+      ? (grantScopeById[question.id] ?? grantScopeSpec.defaultScope)
+      : null;
     const activeDurationError = durationSpec
       ? (question.id in durationErrorById
         ? durationErrorById[question.id]
@@ -11421,6 +11445,7 @@ export function NativeBottomPill({
         if (selectedDurationSecs != null) grantedOverrides.duration_seconds = selectedDurationSecs;
         if (selectedMemoryBytes != null) grantedOverrides.memory_bytes = selectedMemoryBytes;
         if (selectedCpuMillis != null) grantedOverrides.cpu_millis = selectedCpuMillis;
+        if (selectedGrantScope != null) grantedOverrides.grant_scope = selectedGrantScope;
       }
       const body = buildApprovalAnswerBody(question, {
         decision,
@@ -11497,7 +11522,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, memoryBytesById, cpuMillisById, recordSettledQuestion, syncQuestionRemovalToAttention]);
+  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, memoryBytesById, cpuMillisById, grantScopeById, recordSettledQuestion, syncQuestionRemovalToAttention]);
 
   const handleRetryLoad = useCallback(async (event) => {
     stopEvent(event);
@@ -13216,6 +13241,22 @@ export function NativeBottomPill({
                 const cpuSliderIndex = cpuSpec
                   ? nearestStopIndex(cpuSpec.stops, selectedCpuMillis)
                   : 0;
+                const grantScopeControl = getGrantScopeControl(q.approval);
+                const grantScopeSpec = grantScopeControl ? resolveGrantScopeControlSpec(grantScopeControl) : null;
+                const selectedGrantScope = grantScopeSpec
+                  ? (grantScopeById[q.id] ?? grantScopeSpec.defaultScope)
+                  : null;
+                const uiLocale = resolveGrantScopeLocale(
+                  typeof document !== "undefined" ? document.documentElement?.lang : "en-GB",
+                );
+                const grantScopeLabel = grantScopeSpec
+                  ? (uiLocale === "th" && grantScopeSpec.label === "Grant scope"
+                    ? getGrantScopeHeading(uiLocale)
+                    : grantScopeSpec.label)
+                  : "";
+                const grantScopeHelper = grantScopeSpec && selectedGrantScope
+                  ? getGrantScopeHelper(selectedGrantScope, uiLocale)
+                  : null;
                 const binaryPromptText = !q.approval && typeof q.prompts?.[0]?.prompt === "string" && q.prompts[0].prompt.trim()
                   ? q.prompts[0].prompt.trim()
                   : "";
@@ -13667,6 +13708,57 @@ export function NativeBottomPill({
                             onKeyDown: (event) => { event?.stopPropagation?.(); },
                           }, "reason"),
                         }, "note-wrap"),
+                        ...(grantScopeSpec && selectedGrantScope
+                          ? [jsx("div", {
+                            className: "mo-seg-wrap",
+                            "data-t3-grant-scope-control": q.id,
+                            onClick: (event) => { event?.stopPropagation?.(); },
+                            onKeyDown: (event) => { event?.stopPropagation?.(); },
+                            children: [
+                              jsx("div", {
+                                className: "mo-seg-head",
+                                children: [
+                                  jsx("span", { className: "mo-seg-label", children: grantScopeLabel }, "lbl"),
+                                  jsx("span", { className: "mo-seg-code", children: "grant_scope_select" }, "code"),
+                                ],
+                              }, "head"),
+                              jsx("div", {
+                                className: "mo-seg-track",
+                                role: "radiogroup",
+                                "aria-label": grantScopeLabel,
+                                style: { gridTemplateColumns: `repeat(${grantScopeSpec.options.length}, minmax(0, 1fr))` },
+                                children: grantScopeSpec.options.map((scopeValue) => {
+                                  const active = scopeValue === selectedGrantScope;
+                                  return jsx("button", {
+                                    type: "button",
+                                    className: `mo-seg-btn${active ? " is-active" : ""}`,
+                                    role: "radio",
+                                    "aria-checked": active ? "true" : "false",
+                                    "data-t3-grant-scope-option": scopeValue,
+                                    disabled: busy,
+                                    onClick: (event) => {
+                                      event?.stopPropagation?.();
+                                      setGrantScopeById((prev) => ({ ...prev, [q.id]: scopeValue }));
+                                    },
+                                    children: getGrantScopeOptionLabel(scopeValue, uiLocale),
+                                  }, scopeValue);
+                                }),
+                              }, "track"),
+                              ...(grantScopeHelper
+                                ? [jsx("p", {
+                                  className: "mo-seg-helper",
+                                  "data-t3-grant-scope-helper": selectedGrantScope,
+                                  children: [
+                                    jsx("strong", { children: grantScopeHelper.title }, "title"),
+                                    " · ",
+                                    jsx("code", { children: selectedGrantScope }, "code"),
+                                    ` — ${grantScopeHelper.description}`,
+                                  ],
+                                }, "helper")]
+                                : []),
+                            ],
+                          }, "grant-scope-control")]
+                          : []),
                       ],
                     }, "body"),
                     jsx("div", {

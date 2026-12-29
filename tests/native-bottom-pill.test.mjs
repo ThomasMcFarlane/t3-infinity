@@ -2724,6 +2724,118 @@ test("mo-f3t2jh: interactive memory_slider and cpu_slider controls render, stop 
   host.cleanup();
 });
 
+test("mo-tp7pn0, mo-2hpb78: interactive grant_scope_select segmented bar renders, switches scope, supports Thai locale, and submits selected scope", async () => {
+  const host = makeStatefulReact();
+  const submitted = [];
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async answerQuestion(id, body) {
+      submitted.push({ id, body });
+      return { ok: true };
+    },
+    startLiveUpdates() { return () => {}; },
+    async dismissQuestion() { return { ok: true }; },
+    async saveQuestionDraft() { return { ok: true }; },
+  };
+
+  const renderWith = (questions) => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      hostApprovalsStore: null,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: true,
+      initialQuestions: questions,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const baseQ = {
+    id: "q-gws-ui-1",
+    status: "open",
+    thread_key: "hq0:t-1",
+    title: "Allow Google Workspace Gmail read access?",
+    approval: {
+      action: "gws_token",
+      title: "Allow Google Workspace Gmail read access?",
+      summary: "Agent pod requested read-only Gmail access.",
+      controls: [
+        {
+          type: "grant_scope_select",
+          id: "grant_scope",
+          label: "Grant scope",
+          options: ["one_shot", "same_thread", "thread_tree"],
+          default_scope: "same_thread",
+        },
+      ],
+    },
+  };
+
+  const prevDoc = globalThis.document;
+  try {
+    globalThis.document = { documentElement: { lang: "en-GB" } };
+    let tree = openApprovalRow(renderWith([baseQ]), () => renderWith([baseQ]), "momento:q-gws-ui-1");
+
+    let ctrl = findOne(tree, (n) => n.props?.["data-t3-grant-scope-control"] === "q-gws-ui-1");
+    assert.ok(ctrl, "grant_scope_select control must render");
+    let oneShot = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot");
+    let sameThread = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "same_thread");
+    let threadTree = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "thread_tree");
+    assert.equal(oneShot.props["aria-checked"], "false");
+    assert.equal(sameThread.props["aria-checked"], "true");
+    assert.equal(threadTree.props["aria-checked"], "false");
+    assert.equal(oneShot.props.children, "One-shot");
+    assert.equal(sameThread.props.children, "This thread");
+    assert.equal(threadTree.props.children, "Thread & children");
+
+    let helper = findOne(tree, (n) => n.props?.["data-t3-grant-scope-helper"] != null);
+    assert.equal(helper.props["data-t3-grant-scope-helper"], "same_thread");
+
+    // Event propagation stopped on wrapper and option click
+    let stopped = 0;
+    const fakeEvent = { stopPropagation() { stopped += 1; }, preventDefault() {} };
+    ctrl.props.onClick(fakeEvent);
+    ctrl.props.onKeyDown(fakeEvent);
+    threadTree.props.onClick(fakeEvent);
+    assert.equal(stopped, 3);
+
+    tree = renderWith([baseQ]);
+    oneShot = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot");
+    sameThread = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "same_thread");
+    threadTree = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "thread_tree");
+    assert.equal(oneShot.props["aria-checked"], "false");
+    assert.equal(sameThread.props["aria-checked"], "false");
+    assert.equal(threadTree.props["aria-checked"], "true");
+    helper = findOne(tree, (n) => n.props?.["data-t3-grant-scope-helper"] != null);
+    assert.equal(helper.props["data-t3-grant-scope-helper"], "thread_tree");
+
+    // Switch to Thai locale and verify labels
+    globalThis.document = { documentElement: { lang: "th" } };
+    tree = renderWith([baseQ]);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot").props.children, "ครั้งเดียว");
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "same_thread").props.children, "เธรดนี้");
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "thread_tree").props.children, "เธรดนี้และเธรดลูก");
+
+    // Submit Approve -> sends selected grant_scope
+    const approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+    await approveBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].id, "q-gws-ui-1");
+    assert.equal(submitted[0].body.approval_decision.decision, "approved");
+    assert.equal(submitted[0].body.approval_decision.granted.grant_scope, "thread_tree");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+
+  host.cleanup();
+});
+
 test("mo-2qrref R1: real Momento duration_select contract (allow_custom false/true), label, bounds, and safe integer checks", () => {
   // Nit: formatDurationLabel rounding never produces "60 min" or "1h 60m"
   assert.equal(formatDurationLabel(3599), "59m 59s");
