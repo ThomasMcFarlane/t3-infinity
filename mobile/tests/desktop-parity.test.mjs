@@ -35,8 +35,8 @@ test("mo-xexe5i: popup removes top tabs and filter icon; bottom pill highlights 
   assert.doesNotMatch(pill, /\bFilterBar\b/, "top FilterBar must be removed from popup");
   assert.doesNotMatch(pill, /\bFilterIcon\b/, "top filter icon must be removed from popup");
   assert.doesNotMatch(pill, /All \$\{rows\.length\}/, "top All <N> tab strip must be removed");
-  assert.match(pill, /selectDefaultTab\(counts, current\?\.tab\)/);
-  assert.match(pill, /current=\{current\?\.tab\}/);
+  assert.match(pill, /selectDefaultTab\(counts, activeDrawer\?\.tab\)/);
+  assert.match(pill, /current=\{activeDrawer\?\.tab\}/);
 
   assert.match(bar, /activeSegmentStyle\(/, "PillBar must apply active segment highlight styles");
   assert.match(bar, /expanded && current === "own"/);

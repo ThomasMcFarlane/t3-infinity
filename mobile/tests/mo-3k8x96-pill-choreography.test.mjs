@@ -45,3 +45,35 @@ test("mo-3k8x96: PillOverlay and InfinityPill wire two-stage animation, rapid ca
   assert.match(pill, /clearClosing\(\)/);
   assert.match(pill, /setClosingStage\("closing-x"\)/);
 });
+
+test("mo-3k8x96: Android tap during close reopens, hardware back stays closed, and reduced motion closes immediately", () => {
+  const overlay = fs.readFileSync(
+    "mobile/overlay/apps/mobile/src/features/infinity/PillOverlay.tsx",
+    "utf8",
+  );
+  const pill = fs.readFileSync(
+    "mobile/overlay/apps/mobile/src/features/infinity/InfinityPill.tsx",
+    "utf8",
+  );
+
+  // Shared cached reduce motion preference treats unknown (null) as reduced motion (no pre-resolve animation)
+  assert.match(overlay, /export function useReduceMotion\(\): boolean \| null/);
+  assert.match(overlay, /const reduceMotion = reduceMotionPref !== false;/);
+
+  // InfinityPill uses activeDrawer (not current) so tap during close reopens instead of snapping shut
+  assert.match(pill, /expanded=\{Boolean\(activeDrawer\)\}/);
+  assert.match(pill, /show\(activeDrawer \? null : \{ tab: defaultTab \}\)/);
+  assert.match(pill, /select=\{\(tab\) => show\(selectTab\(activeDrawer, tab\)\)\}/);
+
+  // Hardware Back during close (when activeDrawer is null) finishes closing instead of reopening detail tab
+  assert.match(
+    pill,
+    /const back = \(\) => \{\s*if \(!activeDrawer\) \{\s*clearClosing\(\);\s*return;\s*\}/,
+  );
+
+  // Reduced motion closes immediately without waiting 240ms
+  assert.match(
+    pill,
+    /if \(reduceMotionPref !== false\) \{\s*clearClosing\(\);\s*setDrawer\(null\);\s*return;\s*\}/,
+  );
+});

@@ -13,7 +13,7 @@ import { Circle, Path, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { ProviderIcon } from "../../components/ProviderIcon";
-import { PillOverlay, type Anchor } from "./PillOverlay";
+import { PillOverlay, useReduceMotion, type Anchor } from "./PillOverlay";
 import { Asked, QuestionText, ThreadLink } from "./QuestionText";
 import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { useInlineVoiceDock } from "../voice-input/GlobalVoiceInputControl";
@@ -113,6 +113,7 @@ export function InfinityPill(props: Props) {
   const [closingDrawer, setClosingDrawer] = useState<Drawer>(null);
   const [closingStage, setClosingStage] = useState<"closing-y" | "closing-x" | null>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reduceMotionPref = useReduceMotion();
   const [latchedWorking, setLatchedWorking] = useState<ThreadWorkingLatch>({ key: null });
   const root = useRef<ViewInstance>(null);
   const [anchor, setAnchor] = useState<Anchor>();
@@ -127,6 +128,12 @@ export function InfinityPill(props: Props) {
     setClosingDrawer(null);
     setClosingStage(null);
     setShowReason(false);
+  }, [threadKey]);
+  useEffect(() => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
   }, [threadKey]);
   useEffect(() => {
     setLatchedWorking((prev) => {
@@ -236,11 +243,17 @@ export function InfinityPill(props: Props) {
   const close = () => {
     setShowReason(false);
     Keyboard.dismiss();
-    if (!drawer) {
+    if (!activeDrawer) {
       clearClosing();
+      setDrawer(null);
       return;
     }
-    const closingSnapshot = drawer;
+    if (reduceMotionPref !== false) {
+      clearClosing();
+      setDrawer(null);
+      return;
+    }
+    const closingSnapshot = activeDrawer;
     if (closeTimerRef.current) {
       clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
@@ -259,9 +272,13 @@ export function InfinityPill(props: Props) {
     }, PILL_STAGE_DURATION_MS);
   };
   const back = () => {
-    if (!current?.selected) return close();
+    if (!activeDrawer) {
+      clearClosing();
+      return;
+    }
+    if (!activeDrawer.selected) return close();
     Keyboard.dismiss();
-    setDrawer({ tab: current.tab });
+    setDrawer({ tab: activeDrawer.tab });
   };
   function withAnchor(openOverlay: () => void) {
     if (overlay) return openOverlay();
@@ -282,7 +299,7 @@ export function InfinityPill(props: Props) {
     setShowReason(false);
     if (!next) return close();
     clearClosing();
-    if (current) Keyboard.dismiss();
+    if (activeDrawer) Keyboard.dismiss();
     withAnchor(() => setDrawer(next));
   }
   const navigate: Props["onOpenThread"] = (params) => {
@@ -315,23 +332,23 @@ export function InfinityPill(props: Props) {
         task?.environment_id ?? selected?.question?.environment_id ?? props.environmentId,
       );
   const hideReason = () => setShowReason(false);
-  const defaultTab = selectDefaultTab(counts, current?.tab);
+  const defaultTab = selectDefaultTab(counts, activeDrawer?.tab);
   const bar = (
     <PillBar
       {...props}
       provider={activeProvider}
       startedAt={activeStartedAt}
       counts={counts}
-      expanded={Boolean(current)}
+      expanded={Boolean(activeDrawer)}
       toggle={
         defaultTab
-          ? () => show(current ? null : { tab: defaultTab })
+          ? () => show(activeDrawer ? null : { tab: defaultTab })
           : undefined
       }
       voiceDock={voiceDock}
       pauseVisible={pauseVisible}
-      current={current?.tab}
-      select={(tab) => show(selectTab(current, tab))}
+      current={activeDrawer?.tab}
+      select={(tab) => show(selectTab(activeDrawer, tab))}
       onPause={paused ? () => withAnchor(() => setShowReason(!pauseVisible)) : undefined}
     />
   );

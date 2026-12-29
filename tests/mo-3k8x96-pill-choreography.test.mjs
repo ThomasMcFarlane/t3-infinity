@@ -60,3 +60,59 @@ test("mo-3k8x96: Desktop nextPillChoreographyStage enforces open (X->Y) and clos
   assert.equal(nextPillChoreographyStage("closing-y", "open"), "opening-x");
   assert.equal(nextPillChoreographyStage("closing-x", "open"), "opening-x");
 });
+
+test("mo-3k8x96: Desktop locks measured height on close so open question never jumps to max viewport height", () => {
+  const css = fs.readFileSync(path.join(repoRoot, "src/native-bottom-pill.css"), "utf8");
+  const mjs = fs.readFileSync(path.join(repoRoot, "src/native-bottom-pill.mjs"), "utf8");
+
+  // ast-collapse-y must start from --ast-collapse-height instead of 72vh/100dvh
+  const collapseKf = css.match(/@keyframes\s+ast-collapse-y\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
+  assert.match(collapseKf, /max-height:\s*var\(--ast-collapse-height,/);
+  assert.doesNotMatch(collapseKf, /72vh|100dvh/);
+
+  // is-closing-y must disable competing CSS transition and lock max-height to measured height
+  assert.match(
+    css,
+    /\.ast-shell\.is-collapsing\.is-closing-y\s*>\s*\.ast-panel\s*\{[^}]*max-height:\s*var\(--ast-collapse-height,[^}]*transition:\s*none;/s,
+  );
+
+  // JS measures rendered height onto --ast-collapse-height before setting closing-y
+  assert.match(
+    mjs,
+    /getBoundingClientRect\?\.\(\)\.height[\s\S]{0,160}setProperty\?\.\("--ast-collapse-height",\s*`\$\{measuredHeight\}px`\)[\s\S]{0,200}setMotionStage\("closing-y"\)/,
+  );
+  // Clears --ast-collapse-height when returning to closed / opening
+  assert.match(mjs, /removeProperty\?\.\("--ast-collapse-height"\)/);
+});
+
+test("mo-3k8x96: Desktop eliminates opacity-0 flash on open", () => {
+  const css = fs.readFileSync(path.join(repoRoot, "src/native-bottom-pill.css"), "utf8");
+  assert.match(
+    css,
+    /\.ast-shell\[data-pill-stage="open"\]\s*>\s*\.ast-panel\.is-fade[\s\S]*?animation:\s*none;\s*opacity:\s*1;/,
+  );
+});
+
+test("mo-3k8x96: Desktop enforces Working list 208px height cap during opening-y and open", () => {
+  const css = fs.readFileSync(path.join(repoRoot, "src/native-bottom-pill.css"), "utf8");
+
+  // Working list and fixed-h set --ast-expand-max-height: 208px
+  assert.match(css, /\.ast-shell\.is-working-list\s*\{[^}]*--ast-expand-max-height:\s*208px;/s);
+  assert.match(css, /\.ast-panel\.is-fixed-h\s*\{[^}]*--ast-expand-max-height:\s*208px;/s);
+
+  // ast-expand-y uses --ast-expand-max-height rather than hardcoded 72vh
+  const expandKf = css.match(/@keyframes\s+ast-expand-y\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
+  assert.match(expandKf, /max-height:\s*var\(--ast-expand-max-height,/);
+});
+
+test("mo-3k8x96: Desktop thread switch resets choreography cleanly without leaving skipNextTransitionRef stale", () => {
+  const mjs = fs.readFileSync(path.join(repoRoot, "src/native-bottom-pill.mjs"), "utf8");
+  assert.match(mjs, /const\s+prevChatKeyForMotionRef\s*=\s*useRef\(chatKey\)/);
+  assert.match(mjs, /const\s+threadChanged\s*=\s*prevChatKeyForMotionRef\.current\s*!==\s*chatKey/);
+  // Thread switch effect must not arm skipNextTransitionRef = true
+  const threadSwitchBlock = mjs.match(
+    /if\s*\(prevChatKeyRef\.current\s*!==\s*chatKey\)\s*\{([\s\S]*?)setFeedState\(EMPTY_FEED_STATE\);/,
+  )?.[1] ?? "";
+  assert.match(threadSwitchBlock, /skipNextTransitionRef\.current\s*=\s*false;/);
+  assert.doesNotMatch(threadSwitchBlock, /skipNextTransitionRef\.current\s*=\s*true;/);
+});

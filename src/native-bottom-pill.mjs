@@ -7484,6 +7484,7 @@ export function NativeBottomPill({
   // Keep the last panel mounted during its exit transition.
   const shellRef = useRef(null);
   const prevExpandedRef = useRef(null);
+  const prevChatKeyForMotionRef = useRef(chatKey);
   const skipNextTransitionRef = useRef(false);
   const lastOpenTabRef = useRef(null);
   const lastOpenIsWideRef = useRef(false);
@@ -7552,7 +7553,7 @@ export function NativeBottomPill({
       pendingSseRefreshRef.current = false;
       cachedMomentoScopeKeyRef.current = null;
       hasCachedMomentoItemsForScopeRef.current = false;
-      skipNextTransitionRef.current = true;
+      skipNextTransitionRef.current = false;
       lockedOpenTabRef.current = null;
       lastOpenTabRef.current = null;
       lastOpenIsWideRef.current = false;
@@ -7560,6 +7561,7 @@ export function NativeBottomPill({
         clearTimeout(motionTimerRef.current);
         motionTimerRef.current = null;
       }
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
       setIsCollapsing(false);
       setMotionStage("closed");
       setExpanded(false);
@@ -10312,6 +10314,8 @@ export function NativeBottomPill({
   // Rapid toggling clears the in-flight timer and transitions cleanly without sticking.
   useLayoutEffectHook(() => {
     const wasExpanded = prevExpandedRef.current;
+    const threadChanged = prevChatKeyForMotionRef.current !== chatKey;
+    prevChatKeyForMotionRef.current = chatKey;
     prevExpandedRef.current = effectiveExpanded;
     const skip = skipNextTransitionRef.current;
     skipNextTransitionRef.current = false;
@@ -10319,12 +10323,20 @@ export function NativeBottomPill({
       clearTimeout(motionTimerRef.current);
       motionTimerRef.current = null;
     }
+    if (threadChanged) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      setIsCollapsing(false);
+      setMotionStage(effectiveExpanded ? "open" : "closed");
+      return undefined;
+    }
     if (!isVisible || skip || prefersReducedMotion()) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
       setIsCollapsing(false);
       setMotionStage(effectiveExpanded ? "open" : "closed");
       return undefined;
     }
     if (effectiveExpanded && !wasExpanded) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
       setIsCollapsing(false);
       setMotionStage("opening-x");
       const toVertical = () => {
@@ -10345,9 +10357,18 @@ export function NativeBottomPill({
     if (!effectiveExpanded && wasExpanded) {
       const panel = shellRef.current?.querySelector?.(".ast-panel");
       if (!panel) {
+        shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
         setIsCollapsing(false);
         setMotionStage("closed");
         return undefined;
+      }
+      // Lock the panel's actual rendered height before closing-y so it never
+      // jumps to the viewport max-height cap prior to collapsing (mo-3k8x96).
+      const measuredHeight = Math.ceil(
+        panel.getBoundingClientRect?.().height || panel.offsetHeight || 0,
+      );
+      if (measuredHeight > 0) {
+        shellRef.current?.style?.setProperty?.("--ast-collapse-height", `${measuredHeight}px`);
       }
       setIsCollapsing(true);
       setMotionStage("closing-y");
@@ -10355,6 +10376,7 @@ export function NativeBottomPill({
         setMotionStage("closing-x");
         motionTimerRef.current = setTimeout(() => {
           motionTimerRef.current = null;
+          shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
           setIsCollapsing(false);
           setMotionStage("closed");
         }, PILL_STAGE_DURATION_MS);
@@ -10379,6 +10401,7 @@ export function NativeBottomPill({
       };
     }
     if (!effectiveExpanded && !wasExpanded) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
       setIsCollapsing(false);
       setMotionStage("closed");
     }

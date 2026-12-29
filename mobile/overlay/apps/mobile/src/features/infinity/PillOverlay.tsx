@@ -26,6 +26,45 @@ export type Anchor = {
   width: number;
 };
 
+let cachedReduceMotion: boolean | null = null;
+const reduceMotionListeners = new Set<(enabled: boolean) => void>();
+let reduceMotionSubscribed = false;
+
+function ensureReduceMotionSubscription() {
+  if (reduceMotionSubscribed) return;
+  reduceMotionSubscribed = true;
+  AccessibilityInfo.isReduceMotionEnabled()
+    .then((enabled) => {
+      cachedReduceMotion = Boolean(enabled);
+      for (const listener of reduceMotionListeners) listener(cachedReduceMotion);
+    })
+    .catch(() => {
+      if (cachedReduceMotion === null) {
+        cachedReduceMotion = false;
+        for (const listener of reduceMotionListeners) listener(false);
+      }
+    });
+  AccessibilityInfo.addEventListener("reduceMotionChanged", (enabled) => {
+    cachedReduceMotion = Boolean(enabled);
+    for (const listener of reduceMotionListeners) listener(cachedReduceMotion);
+  });
+}
+
+export function useReduceMotion(): boolean | null {
+  const [enabled, setEnabled] = useState<boolean | null>(() => cachedReduceMotion);
+  useEffect(() => {
+    ensureReduceMotionSubscription();
+    if (cachedReduceMotion !== null) {
+      setEnabled(cachedReduceMotion);
+    }
+    reduceMotionListeners.add(setEnabled);
+    return () => {
+      reduceMotionListeners.delete(setEnabled);
+    };
+  }, []);
+  return enabled;
+}
+
 export function PillOverlay({
   anchor,
   children,
@@ -51,26 +90,13 @@ export function PillOverlay({
   const left = Math.max(insets.left, anchor.left);
   const right = Math.max(insets.right, width - anchor.left - anchor.width);
   const hasPanel = Boolean(children);
-  const [reduceMotion, setReduceMotion] = useState(false);
-  const panelScaleX = useSharedValue(hasPanel ? 0.45 : 1);
-  const panelScaleY = useSharedValue(hasPanel ? 0.01 : 1);
-  const panelOpacity = useSharedValue(hasPanel ? 0 : 1);
-
-  useEffect(() => {
-    let active = true;
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((enabled) => {
-        if (active) setReduceMotion(Boolean(enabled));
-      })
-      .catch(() => {});
-    const sub = AccessibilityInfo.addEventListener("reduceMotionChanged", (enabled) => {
-      setReduceMotion(Boolean(enabled));
-    });
-    return () => {
-      active = false;
-      sub.remove();
-    };
-  }, []);
+  const reduceMotionPref = useReduceMotion();
+  // Treat unknown preference (null) as reduced motion so we never animate
+  // before AccessibilityInfo.isReduceMotionEnabled() resolves (mo-3k8x96).
+  const reduceMotion = reduceMotionPref !== false;
+  const panelScaleX = useSharedValue(hasPanel ? (reduceMotion ? 1 : 0.45) : 1);
+  const panelScaleY = useSharedValue(hasPanel ? (reduceMotion ? 1 : 0.01) : 1);
+  const panelOpacity = useSharedValue(hasPanel ? (reduceMotion ? 1 : 0) : 1);
 
   useEffect(() => {
     if (!hasPanel) return;
