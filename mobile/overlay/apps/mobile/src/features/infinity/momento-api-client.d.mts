@@ -28,6 +28,10 @@ export interface Task {
   title: string;
   status?: string;
   project?: string;
+  project_key?: string;
+  project_name?: string;
+  project_icon_url?: string;
+  icon_url?: string;
   thread_key?: string;
   leaseThreadLink?: string;
   activityLabel?: string;
@@ -73,6 +77,7 @@ export interface Feed {
   activeTasks: Task[];
   treeThreadKeys: string[];
   activeTreeIssueIds?: string[];
+  projectIconUrls?: Record<string, string>;
 }
 export interface Context {
   scope: "inbox" | "project" | "thread";
@@ -86,6 +91,7 @@ export interface Context {
 }
 export function createMomentoApiClient(options: { origin: string; fetchImpl: unknown }): {
   origin: string;
+  fetchProjectIconDataUri(rawUrl: string, signal?: AbortSignal): Promise<string | null>;
   fetchAttachmentBlob(
     url: string,
     options: { kind: Media["kind"]; signal: AbortSignal },
