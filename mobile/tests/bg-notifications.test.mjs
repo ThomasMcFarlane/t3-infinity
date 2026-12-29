@@ -52,6 +52,7 @@ test("mo-kzsau5: native Expo module files and config exist", () => {
     join(MODULE_DIR, "android/build.gradle"),
     join(MODULE_DIR, "android/src/main/AndroidManifest.xml"),
     join(SRC_DIR, "T3BgConfigStore.kt"),
+    join(SRC_DIR, "T3BgMomentoClient.kt"),
     join(SRC_DIR, "T3BgNotificationHelper.kt"),
     join(SRC_DIR, "T3BgRestartWorker.kt"),
     join(SRC_DIR, "T3BgSyncService.kt"),
@@ -82,35 +83,84 @@ test("mo-kzsau5: AndroidManifest declares FGS dataSync permissions and non-expor
   assert.match(manifest, /android:foregroundServiceType="dataSync"/);
 });
 
-test("mo-kzsau5: T3BgSyncService handles Android 15 onTimeout, 401/403 pause, and canonical dedup", () => {
+test("mo-kzsau5: T3BgSyncService and T3BgMomentoClient handle B1-B3, M1, M4, M5, and minor polish", () => {
   const service = readFileSync(join(SRC_DIR, "T3BgSyncService.kt"), "utf8");
+  const client = readFileSync(join(SRC_DIR, "T3BgMomentoClient.kt"), "utf8");
+  const worker = readFileSync(join(SRC_DIR, "T3BgRestartWorker.kt"), "utf8");
+
+  // B2: Typed PollResult enum, no silent exit on retry.
+  assert.match(client, /enum class PollResult\s*\{[\s\S]*OK,[\s\S]*RETRY,[\s\S]*AUTH_PAUSED,[\s\S]*STOPPED/);
+  assert.match(service, /T3BgMomentoClient\.PollResult\.RETRY/);
+  assert.match(service, /sleepBackoff\(failures\+\+\)/);
+
+  // B3: onTimeout schedules direct WorkManager fallback polling (never restarts FGS from background).
   assert.match(service, /override fun onTimeout\(startId: Int, fgsType: Int\)/);
-  assert.match(service, /T3BgRestartWorker\.scheduleRestart/);
-  assert.match(service, /ServiceInfo\.FOREGROUND_SERVICE_TYPE_DATA_SYNC/);
-  assert.match(service, /code == 401 \|\| code == 403/);
-  assert.match(service, /handleAuthFailure/);
+  assert.match(service, /T3BgRestartWorker\.scheduleFallbackPoll/);
+  assert.match(worker, /T3BgMomentoClient\.pollQuestions/);
+  assert.match(worker, /schedulePeriodicFallback/);
+  assert.doesNotMatch(worker, /startIfAllowed/);
+  assert.doesNotMatch(worker, /startForegroundService/);
+
+  // B1: Auth pause has backoff and recovery.
+  assert.match(client, /code == 401 \|\| code == 403/);
+  assert.match(client, /handleAuthFailure/);
+  assert.match(service, /isAuthPausedActive/);
+
+  // M1: Mirror JS approval detection including host_context markers.
+  assert.match(client, /APPROVAL_HOST_CONTEXT_KINDS/);
+  assert.match(client, /hasApprovalHostContext/);
+  assert.match(client, /APPROVAL_SOURCES/);
+  assert.match(client, /"approval:\$approvalId"/);
+  assert.match(client, /"question:\$questionId"/);
+
+  // M4: Filter heartbeat/draft/expired SSE noise and debounce SSE-triggered polls.
+  assert.match(client, /"lease\.heartbeat"/);
+  assert.match(client, /"question\.draft_updated"/);
+  assert.match(client, /"question_draft_updated"/);
+  assert.match(client, /"approval\.expired"/);
+  assert.match(client, /"approval_expired"/);
+  assert.match(service, /SSE_POLL_DEBOUNCE_MS/);
+  assert.match(service, /scheduleDebouncedPoll/);
+
+  // M5: Separate shouldRun/pendingStop and synchronous stop await latch.
+  assert.match(service, /pendingStop/);
+  assert.match(service, /shouldRun/);
+  assert.match(service, /requestStopAndAwait/);
+
+  // Minor polish: expires_at timestamp check, startForeground failure check, separate connection refs.
+  assert.match(client, /extractExpiryMs\(approvalObj, "expires_at"\)/);
+  assert.match(client, /extractExpiryMs\(question, "expires_at"\)/);
+  assert.match(service, /if \(!promoteToForeground\(config\.locale\)\)/);
+  assert.match(service, /activeStreamConnection/);
+  assert.match(service, /activePollConnection/);
+
+  // Endpoints and no logging of tokens/headers.
   assert.match(service, /\/api\/v1\/events\/stream/);
-  assert.match(service, /\/api\/v1\/questions\?\$query/);
-  assert.match(service, /\/api\/v1\/auth\/tailscale-widget-token/);
-  assert.match(service, /"approval:\$approvalId"/);
-  assert.match(service, /"question:\$questionId"/);
-  // Must never log auth tokens or Authorization headers.
+  assert.match(client, /\/api\/v1\/questions\?\$query/);
+  assert.match(client, /\/api\/v1\/auth\/tailscale-widget-token/);
   assert.doesNotMatch(service, /Log\.[a-z]\(/i);
   assert.doesNotMatch(service, /println\(/);
+  assert.doesNotMatch(client, /Log\.[a-z]\(/i);
+  assert.doesNotMatch(client, /println\(/);
 });
 
-test("mo-kzsau5: T3BgConfigStore enforces MODE_PRIVATE, Keystore encryption, and no plaintext fallback", () => {
+test("mo-kzsau5: T3BgConfigStore enforces MODE_PRIVATE, Keystore encryption, origin binding (M6), and auth recovery (B1)", () => {
   const store = readFileSync(join(SRC_DIR, "T3BgConfigStore.kt"), "utf8");
   assert.match(store, /Context\.MODE_PRIVATE/);
   assert.match(store, /AndroidKeyStore/);
   assert.match(store, /AES\/GCM\/NoPadding/);
   assert.match(store, /validateMomentoOrigin/);
   assert.match(store, /fun clearAuth\(/);
+  assert.match(store, /fun clearAuthPaused\(/);
+  assert.match(store, /fun isAuthPausedActive\(/);
+  assert.match(store, /KEY_AUTH_RETRY_AFTER_MS/);
+  // M6: Changing origin clears stored token.
+  assert.match(store, /if \(validated != previousBaseUrl\)[\s\S]*editor\.remove\(KEY_AUTH_TOKEN_ENC\)/);
   assert.doesNotMatch(store, /Log\.[a-z]\(/i);
   assert.doesNotMatch(store, /println\(/);
 });
 
-test("mo-kzsau5: T3BgNotificationHelper matches notifications.ts channel IDs and uses silent t3_bg_sync", () => {
+test("mo-kzsau5: T3BgNotificationHelper matches notifications.ts channel IDs, PR #244 Turns name (M2), and uses silent t3_bg_sync", () => {
   const helper = readFileSync(join(SRC_DIR, "T3BgNotificationHelper.kt"), "utf8");
   assert.match(helper, /CHANNEL_BG_SYNC = "t3_bg_sync"/);
   assert.match(helper, /NotificationManager\.IMPORTANCE_MIN/);
@@ -118,6 +168,9 @@ test("mo-kzsau5: T3BgNotificationHelper matches notifications.ts channel IDs and
   assert.match(helper, new RegExp(`"${NOTIFICATION_CHANNELS.questions.id}"`));
   assert.match(helper, new RegExp(`"${NOTIFICATION_CHANNELS.alerts.id}"`));
   assert.match(helper, new RegExp(`"${NOTIFICATION_CHANNELS.prompts.id}"`));
+  // M2: PR #244 renamed prompts channel to "Turns" / "เทิร์น".
+  assert.match(helper, /if \(isThai\) "เทิร์น" else "Turns"/);
+  assert.doesNotMatch(helper, /Prompts & completions/);
   assert.match(helper, /NotificationCompat\.VISIBILITY_PRIVATE/);
   assert.match(helper, /Intent\.FLAG_ACTIVITY_SINGLE_TOP/);
   assert.match(helper, /PendingIntent\.FLAG_IMMUTABLE/);
@@ -308,12 +361,18 @@ test("mo-kzsau5: en-GB and th i18n strings cover all background sync keys", asyn
   }
 });
 
-test("mo-kzsau5: useNotifications wires background start, foreground stop, and seen-ID handoff", () => {
+test("mo-kzsau5: useNotifications wires background start, foreground stop, auth recovery (B1), cold start refresh (B4), locale (M3), and seen-ID handoff", () => {
   const hook = readFileSync(join(INFINITY_DIR, "useNotifications.ts"), "utf8");
+  const settings = readFileSync(join(INFINITY_DIR, "InfinityNotificationsSettings.tsx"), "utf8");
   assert.match(hook, /stopBgNotifications\(\)/);
+  assert.match(hook, /clearBgNotificationsAuthPaused\(\)/);
   assert.match(hook, /syncSeenIdsFromNative\(engine\)/);
   assert.match(hook, /startBgNotificationsIfAllowed\(/);
   assert.match(hook, /pushSeenIdsToNative\(engine\)/);
+  assert.match(hook, /allowNativePermissionCheck/);
+  assert.match(hook, /resolveActiveNotificationLocale\(\)/);
+  assert.match(hook, /setNotificationLocale/);
+  assert.match(settings, /setNotificationLocale\(activeLocale\)/);
   assert.match(hook, /state === "background" \|\| state === "inactive"/);
   const stopIdx = hook.indexOf("stopBgNotifications()", hook.indexOf('state === "active"'));
   const syncIdx = hook.indexOf("syncSeenIdsFromNative(engine)", hook.indexOf('state === "active"'));

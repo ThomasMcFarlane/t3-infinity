@@ -12,6 +12,7 @@ import type { NotificationEngine, NotificationPreferences } from "./notification
 interface T3BgNotificationsNativeModule {
   configure(config: NativeBgConfigPayload): boolean;
   clearAuth(): boolean;
+  clearAuthPaused(): boolean;
   syncSeenIds(ids: string[]): number;
   getSeenIds(): string[];
   setHydrated(hydrated: boolean): boolean;
@@ -58,6 +59,15 @@ export function clearBgNotificationsAuth(): void {
   }
 }
 
+export function clearBgNotificationsAuthPaused(): void {
+  if (!nativeModule) return;
+  try {
+    nativeModule.clearAuthPaused();
+  } catch {
+    // Non-fatal native cleanup failure.
+  }
+}
+
 export function pushSeenIdsToNative(engine: NotificationEngine): void {
   if (!nativeModule) return;
   try {
@@ -96,14 +106,17 @@ export function startBgNotificationsIfAllowed(input: {
   readonly baseUrl: string;
   readonly preferences: NotificationPreferences;
   readonly permissionGranted: boolean;
+  readonly allowNativePermissionCheck?: boolean;
   readonly locale?: string | null;
   readonly engine: NotificationEngine;
 }): boolean {
   if (!nativeModule) return false;
+  const effectivePermission =
+    input.permissionGranted || (Platform.OS === "android" && input.allowNativePermissionCheck === true);
   const allowed = shouldRunBackgroundService({
     platform: Platform.OS,
     enabled: input.preferences.enabled,
-    permissionGranted: input.permissionGranted,
+    permissionGranted: effectivePermission,
     baseUrl: input.baseUrl,
     preferences: input.preferences,
   });

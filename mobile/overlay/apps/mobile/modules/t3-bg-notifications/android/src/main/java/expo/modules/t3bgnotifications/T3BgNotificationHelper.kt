@@ -116,13 +116,13 @@ object T3BgNotificationHelper {
 
     val promptsChannel = NotificationChannel(
       CHANNEL_PROMPTS,
-      if (isThai) "พรอมต์และการทำงานเสร็จสิ้น" else "Prompts & completions",
+      if (isThai) "เทิร์น" else "Turns",
       NotificationManager.IMPORTANCE_DEFAULT
     ).apply {
       description = if (isThai) {
-        "พรอมต์ในเธรดและรอบการทำงานที่เสร็จสิ้นของเอเจนต์"
+        "รอบการทำงานของเอเจนต์ที่เสร็จสิ้นและการอัปเดตเธรด"
       } else {
-        "Thread prompts and finished agent turns."
+        "Finished agent turns and thread updates."
       }
       lockscreenVisibility = Notification.VISIBILITY_PRIVATE
       vibrationPattern = longArrayOf(0, 120)

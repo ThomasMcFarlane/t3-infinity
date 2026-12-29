@@ -57,6 +57,12 @@ class T3BgNotificationsModule : Module() {
       true
     }
 
+    Function("clearAuthPaused") {
+      val context = appContext.reactContext ?: appContext.currentActivity ?: return@Function false
+      T3BgConfigStore.clearAuthPaused(context)
+      true
+    }
+
     Function("syncSeenIds") { ids: List<String> ->
       val context = appContext.reactContext ?: appContext.currentActivity ?: return@Function 0
       T3BgConfigStore.mergeSeenIds(context, ids)

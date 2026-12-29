@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -23,6 +23,7 @@ import {
   openNotificationSystemSettings,
   requestInfinityNotificationPermission,
   sendTestInfinityNotification,
+  setNotificationLocale,
   useNotificationPermission,
   useNotificationPreferences,
 } from "./useNotifications";
@@ -54,6 +55,10 @@ export function InfinityNotificationsSettings() {
     localeOverride ?? resolveNotificationLocale(formattingLocale);
   const strings = NOTIFICATION_SETTINGS_STRINGS[activeLocale];
   const bgStrings = BG_SYNC_NOTIFICATION_STRINGS[activeLocale];
+
+  useEffect(() => {
+    setNotificationLocale(activeLocale);
+  }, [activeLocale]);
 
   const permission = useNotificationPermission();
   const { preferences, ready, updatePreferences } = useNotificationPreferences();

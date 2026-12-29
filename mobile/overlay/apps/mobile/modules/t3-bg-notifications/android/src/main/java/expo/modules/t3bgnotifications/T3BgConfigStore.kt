@@ -45,7 +45,12 @@ data class BgConfigSnapshot(
   val locale: String,
   val hydrated: Boolean,
   val authPaused: Boolean,
-)
+  val authRetryAfterMs: Long = 0L,
+) {
+  fun isAuthPausedActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+    return authPaused && nowMs < authRetryAfterMs
+  }
+}
 
 /**
  * Private configuration and bounded canonical dedup store for background Momento sync.
@@ -54,6 +59,7 @@ data class BgConfigSnapshot(
  * - Uses Context.MODE_PRIVATE SharedPreferences only.
  * - Encrypts the bearer token with an Android Keystore AES-256-GCM key before persisting.
  *   If Keystore encryption is unavailable, keeps the token strictly in memory and never writes plaintext.
+ * - Binds the bearer token to the validated Momento origin (changing origin clears the stored token).
  * - Validates Momento origin strictly (https:, or http: only on loopback / RFC1918 / Tailscale / .local / .ts.net).
  * - Never logs tokens, headers, or credentials.
  */
@@ -69,6 +75,7 @@ object T3BgConfigStore {
   private const val KEY_LOCALE = "locale"
   private const val KEY_HYDRATED = "hydrated"
   private const val KEY_AUTH_PAUSED = "auth_paused"
+  private const val KEY_AUTH_RETRY_AFTER_MS = "auth_retry_after_ms"
   private const val KEY_SEEN_IDS = "seen_ids"
 
   private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
@@ -77,6 +84,7 @@ object T3BgConfigStore {
   private const val GCM_IV_BYTES = 12
 
   const val MAX_SEEN_IDS = 2000
+  const val AUTH_RETRY_BACKOFF_MS = 15L * 60L * 1000L
 
   private val lock = Any()
   @Volatile
@@ -148,7 +156,11 @@ object T3BgConfigStore {
   fun readConfig(context: Context): BgConfigSnapshot = synchronized(lock) {
     val sp = prefs(context)
     val baseUrl = validateMomentoOrigin(sp.getString(KEY_BASE_URL, null))
-    val token = inMemoryToken ?: readEncryptedToken(sp).also { inMemoryToken = it }
+    val token = if (baseUrl == null) {
+      null
+    } else {
+      inMemoryToken ?: readEncryptedToken(sp).also { inMemoryToken = it }
+    }
     val preferences = BgNotificationPreferences(
       enabled = sp.getBoolean(KEY_ENABLED, true),
       questions = sp.getBoolean(KEY_QUESTIONS, true),
@@ -159,6 +171,7 @@ object T3BgConfigStore {
     val locale = normalizeLocale(sp.getString(KEY_LOCALE, "en-GB"))
     val hydrated = sp.getBoolean(KEY_HYDRATED, false)
     val authPaused = sp.getBoolean(KEY_AUTH_PAUSED, false)
+    val authRetryAfterMs = sp.getLong(KEY_AUTH_RETRY_AFTER_MS, 0L)
     BgConfigSnapshot(
       baseUrl = baseUrl,
       authToken = token,
@@ -166,6 +179,7 @@ object T3BgConfigStore {
       locale = locale,
       hydrated = hydrated,
       authPaused = authPaused,
+      authRetryAfterMs = authRetryAfterMs,
     )
   }
 
@@ -179,15 +193,25 @@ object T3BgConfigStore {
     hydrated: Boolean?,
   ): BgConfigSnapshot = synchronized(lock) {
     val sp = prefs(context)
+    val previousBaseUrl = validateMomentoOrigin(sp.getString(KEY_BASE_URL, null))
     val editor = sp.edit()
+    var originChanged = false
+
     if (baseUrl != null) {
       val validated = validateMomentoOrigin(baseUrl)
+      if (validated != previousBaseUrl) {
+        originChanged = true
+        // Bind token strictly to origin: never reuse a token across different Momento origins.
+        inMemoryToken = null
+        editor.remove(KEY_AUTH_TOKEN_ENC)
+      }
       if (validated != null) {
         editor.putString(KEY_BASE_URL, validated)
       } else {
         editor.remove(KEY_BASE_URL)
       }
     }
+
     if (hasAuthTokenField) {
       val cleanToken = authToken?.trim()?.takeIf { it.isNotEmpty() }
       if (cleanToken == null) {
@@ -202,9 +226,14 @@ object T3BgConfigStore {
           // Fail closed: never persist plaintext token if Keystore is unavailable.
           editor.remove(KEY_AUTH_TOKEN_ENC)
         }
-        editor.putBoolean(KEY_AUTH_PAUSED, false)
       }
     }
+
+    // Clear auth pause on every configure(...) call so foreground/config updates recover
+    // cleanly from transient 401/403 responses.
+    editor.putBoolean(KEY_AUTH_PAUSED, false)
+    editor.putLong(KEY_AUTH_RETRY_AFTER_MS, 0L)
+
     if (preferences != null) {
       editor.putBoolean(KEY_ENABLED, preferences.enabled)
       editor.putBoolean(KEY_QUESTIONS, preferences.questions)
@@ -238,6 +267,7 @@ object T3BgConfigStore {
         editor.remove(KEY_AUTH_TOKEN_ENC)
       }
       editor.putBoolean(KEY_AUTH_PAUSED, false)
+      editor.putLong(KEY_AUTH_RETRY_AFTER_MS, 0L)
     }
     editor.apply()
   }
@@ -247,11 +277,43 @@ object T3BgConfigStore {
     prefs(context).edit()
       .remove(KEY_AUTH_TOKEN_ENC)
       .putBoolean(KEY_AUTH_PAUSED, false)
+      .putLong(KEY_AUTH_RETRY_AFTER_MS, 0L)
       .apply()
   }
 
-  fun setAuthPaused(context: Context, paused: Boolean) = synchronized(lock) {
-    prefs(context).edit().putBoolean(KEY_AUTH_PAUSED, paused).apply()
+  fun clearAuthPaused(context: Context) = synchronized(lock) {
+    prefs(context).edit()
+      .putBoolean(KEY_AUTH_PAUSED, false)
+      .putLong(KEY_AUTH_RETRY_AFTER_MS, 0L)
+      .apply()
+  }
+
+  fun setAuthPaused(
+    context: Context,
+    paused: Boolean,
+    backoffMs: Long = AUTH_RETRY_BACKOFF_MS,
+  ) = synchronized(lock) {
+    val retryAfter = if (paused) System.currentTimeMillis() + backoffMs.coerceAtLeast(0L) else 0L
+    prefs(context).edit()
+      .putBoolean(KEY_AUTH_PAUSED, paused)
+      .putLong(KEY_AUTH_RETRY_AFTER_MS, retryAfter)
+      .apply()
+  }
+
+  fun isAuthPausedActive(context: Context, nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
+    val sp = prefs(context)
+    val paused = sp.getBoolean(KEY_AUTH_PAUSED, false)
+    if (!paused) return false
+    val retryAfter = sp.getLong(KEY_AUTH_RETRY_AFTER_MS, 0L)
+    if (nowMs >= retryAfter) {
+      // Backoff elapsed: allow background sync to retry auth cleanly.
+      sp.edit()
+        .putBoolean(KEY_AUTH_PAUSED, false)
+        .putLong(KEY_AUTH_RETRY_AFTER_MS, 0L)
+        .apply()
+      return false
+    }
+    true
   }
 
   fun setHydrated(context: Context, hydrated: Boolean) = synchronized(lock) {
