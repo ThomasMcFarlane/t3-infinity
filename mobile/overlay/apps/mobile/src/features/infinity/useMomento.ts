@@ -1,6 +1,6 @@
 import { useIsFocused } from "@react-navigation/native";
 import { fetch as nativeFetch } from "expo/fetch";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import { AppState } from "react-native";
 import { useThreadShells } from "../../state/entities";
 import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
@@ -21,6 +21,7 @@ import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import {
   collectDescendantThreadKeys,
   createInbox,
+  makeFeedScopeKey,
   mergeThreadKeys,
   selectScopedQuestions,
 } from "./inbox";
@@ -46,6 +47,50 @@ const inbox = createInbox(client, filterQuestionsByScope, (error, attempt) =>
 export const subscribeMomento = inbox.subscribe;
 export const getMomentoSnapshot = inbox.getSnapshot;
 export const hasMomentoSynced = inbox.hasSynced;
+export const subscribeMomentoFeed = inbox.subscribeFeed;
+export const getMomentoFeed = inbox.getFeed;
+export const setMomentoFeed = inbox.setFeed;
+export const clearMomentoFeeds = inbox.clearFeeds;
+export const isMomentoFeedStale = inbox.isFeedStale;
+export { makeFeedScopeKey };
+
+function isAuthError(error: unknown): boolean {
+  const status = error && typeof error === "object" && "status" in error ? error.status : null;
+  return status === 401 || status === 403;
+}
+
+export async function prefetchMomentoFeed(context: Partial<Context>, signal?: AbortSignal) {
+  const fullContext: Context = context.threadId
+    ? {
+        scope: "thread",
+        threadId: context.threadId,
+        environmentId: context.environmentId,
+        workspacePath: context.workspacePath,
+        chatKey: context.chatKey ?? (context.environmentId ? `${context.environmentId}:${context.threadId}` : context.threadId),
+      }
+    : { scope: "inbox" };
+  if (fullContext.scope === "thread") {
+    fullContext.projectKey = context.projectKey ?? resolveProjectKey(fullContext);
+    if (!fullContext.projectKey) return undefined;
+  }
+  const feedKey = makeFeedScopeKey({
+    scope: fullContext.scope,
+    environmentId: fullContext.environmentId,
+    threadId: fullContext.threadId,
+  });
+  const effectiveSignal = signal ?? new AbortController().signal;
+  try {
+    const data = await client.loadPinnedFeedData(fullContext, effectiveSignal);
+    if (effectiveSignal.aborted) return undefined;
+    inbox.setFeed(feedKey, data);
+    return data;
+  } catch (error) {
+    if (!effectiveSignal.aborted && isAuthError(error)) {
+      inbox.clearFeeds();
+    }
+    throw error;
+  }
+}
 
 const rowAttentionDeps = {
   extractThreadIdFromLink,
@@ -56,8 +101,10 @@ const rowAttentionDeps = {
   parseT3ThreadHref,
 };
 
+const getQuestionsSnapshot = () => inbox.getSnapshot().questions;
+
 export function useMomentoQuestions() {
-  return useSyncExternalStore(inbox.subscribe, () => inbox.getSnapshot().questions);
+  return useSyncExternalStore(inbox.subscribe, getQuestionsSnapshot);
 }
 
 export function useMomentoThreadAttentionMap(threads: ReadonlyArray<ThreadAttentionCandidate>) {
@@ -101,6 +148,19 @@ export function useMomento({
   const snapshot = useSyncExternalStore(inbox.subscribe, inbox.getSnapshot);
   const derivedScope = deriveWidgetScope({ scope: explicitScope, threadTitle });
   const chatKey = environmentId && threadId ? environmentId + ":" + threadId : undefined;
+  const feedKey = makeFeedScopeKey({
+    scope: derivedScope === "inbox" ? "inbox" : derivedScope,
+    environmentId,
+    threadId,
+  });
+  const getFeedSnapshot = useCallback(
+    () => inbox.getFeed<Feed>(feedKey),
+    [feedKey],
+  );
+  const feed = useSyncExternalStore(
+    inbox.subscribeFeed,
+    getFeedSnapshot,
+  );
   const hostDescendantThreadKeysSig =
     derivedScope === "inbox"
       ? ""
@@ -124,9 +184,6 @@ export function useMomento({
           }),
     [derivedScope, explicitProjectKey, workspacePath],
   );
-  const scope = JSON.stringify([derivedScope, environmentId, threadId, workspacePath, resolvedProjectKey]);
-  const [lastFeed, setFeed] = useState<{ scope: string; data: Feed }>();
-  const feed = lastFeed?.scope === scope ? lastFeed.data : undefined;
   const projectKey = feed?.project ?? resolvedProjectKey;
   const projectAliases = useMemo(() => {
     const aliases = new Set<string>();
@@ -184,8 +241,9 @@ export function useMomento({
     return inbox.watchFeed(async (signal) => {
       const data = await client.loadPinnedFeedData(context, signal);
       if (signal.aborted) return;
-      // Publish healthy projects and cached fallbacks before scheduling a retry.
-      setFeed({ scope, data });
+      // Publish healthy projects and cached fallbacks into the shared global store
+      // in-place before scheduling a retry, so switching threads never flashes empty.
+      inbox.setFeed(feedKey, data);
       if (data.unavailable) throw new Error("Some Momento tasks are unavailable.");
     });
   }, [
@@ -197,7 +255,7 @@ export function useMomento({
     workspacePath,
     resolvedProjectKey,
     hostDescendantThreadKeys,
-    scope,
+    feedKey,
   ]);
   return { ...snapshot, questions, feed, focused, refresh: inbox.retry, resolve: inbox.resolve };
 }

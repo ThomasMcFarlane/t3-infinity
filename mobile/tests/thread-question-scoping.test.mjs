@@ -479,7 +479,7 @@ test("mo-vgzbn2: patch, useMomento, and InfinityPill wire threadTitle and derive
   );
   assert.match(
     useMomentoSource,
-    /export function useMomentoQuestions\(\)[\s\S]*?inbox\.getSnapshot\(\)\.questions/,
+    /const getQuestionsSnapshot = \(\) => inbox\.getSnapshot\(\)\.questions;[\s\S]*?export function useMomentoQuestions\(\)[\s\S]*?useSyncExternalStore\(inbox\.subscribe,\s*getQuestionsSnapshot\)/,
   );
   assert.match(
     pillSource,
