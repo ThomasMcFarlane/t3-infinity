@@ -1,5 +1,14 @@
 export type InboxFilterLocale = "en-GB" | "th";
 
+export interface InboxFilterLocaleOption {
+  readonly code: InboxFilterLocale;
+  readonly flag: string;
+  readonly label: string;
+  readonly nativeLabel: string;
+}
+
+export const INBOX_FILTER_LOCALE_OPTIONS: ReadonlyArray<InboxFilterLocaleOption>;
+
 export const INBOX_PROJECT_FILTER_STORAGE_KEY: string;
 export const INBOX_PROJECT_FILTER_LOCALE_STORAGE_KEY: string;
 
@@ -14,9 +23,12 @@ export interface InboxProjectFilterStrings {
   readonly noMatches: string;
   readonly noProjects: string;
   readonly emptyFiltered: string;
+  readonly emptyQuestions: string;
+  readonly emptyApprovals: string;
   readonly closeLabel: string;
   readonly languageToggle: string;
   readonly languageToggleAria: string;
+  readonly languageSelectAria: string;
   readonly promptsLabel: string;
   readonly readyForTestLabel: string;
   readonly approvalsLabel: string;
@@ -64,6 +76,10 @@ export function canonicalizeProjectKey(value?: string | null): string | null;
 export function isCanonicalOwnerRepo(value?: string | null): boolean;
 export function formatShortProjectLabel(projectKey?: string | null): string | null;
 export function buildProjectMonogram(projectKey?: string | null): string;
+export function sanitizeInboxIconUrl(
+  rawUrl: unknown,
+  allowedOrigins?: ReadonlyArray<string> | ReadonlySet<string> | null,
+): string | null;
 export function resolveStrictCanonicalProjectIconUrl(
   projectKey?: string | null,
   iconSources?: ReadonlyArray<Record<string, unknown> | null | undefined> | Record<string, unknown> | null,

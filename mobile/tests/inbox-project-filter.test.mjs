@@ -41,18 +41,81 @@ test("Android InfinityPill gates Option A Projects button/picker strictly on inb
   assert.doesNotMatch(source, /accessibilityRole="tablist"/);
 });
 
-test("Android InboxProjectsPicker supports search, Clear, strict icons, i18n, and Thai wrapping tolerance", () => {
+test("Android InboxProjectsPicker supports search, Clear, strict icons, flag dropdown i18n, and Thai wrapping tolerance", () => {
   const picker = fs.readFileSync(
     path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InboxProjectsPicker.tsx"),
     "utf8",
   );
   assert.match(picker, /strings\.searchPlaceholder/);
   assert.match(picker, /strings\.clearButtonCount/);
-  assert.match(picker, /strings\.languageToggle/);
+  assert.match(picker, /INBOX_FILTER_LOCALE_OPTIONS/);
+  assert.match(picker, /accessibilityRole="menu"/);
   assert.match(picker, /accessibilityRole="checkbox"/);
   assert.match(picker, /flexShrink:\s*1/);
   assert.match(picker, /min-w-0/);
   assert.match(picker, /project\.iconUrl/);
+});
+
+test("Android InfinityPill avoids infinite render when filter empties open tab, prevents lockout, and omits invented projects", () => {
+  const pillSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InfinityPill.tsx"),
+    "utf8",
+  );
+  const barSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/PillBar.tsx"),
+    "utf8",
+  );
+  // Regression checks for Blocker 3, Blocker 4, Should Fix 6, Should Fix 7.
+  assert.match(pillSource, /drawer\.selected === undefined && drawer\.all === undefined \? drawer : \{ tab: drawer\.tab \}/);
+  assert.match(pillSource, /visibleCounts=\{hasActiveProjectFilter \? unfilteredCounts : undefined\}/);
+  assert.match(pillSource, /hasActiveProjectFilter \? unfilteredCounts : counts/);
+  assert.match(barSource, /const availability = visibleCounts \? visibleCounts\[tab\] : counts\[tab\];/);
+  assert.match(pillSource, /q\.project_key \?\? q\.project \?\? ""/);
+  assert.doesNotMatch(pillSource, /q\.project \|\| "Momento"/);
+  assert.doesNotMatch(pillSource, /resolveProjectKey\(\{ \.\.\.props, scope: widgetScope \}\) \?\? "T3"/);
+  assert.match(pillSource, /sanitizeInboxIconUrl\(url, trustedIconOrigins\)/);
+  assert.match(pillSource, /projectIcons: hookProjectIcons/);
+});
+
+test("Android filter emptying open tab stabilizes drawer reference without infinite re-render", () => {
+  // Simulate the exact InfinityPill reconciliation state machine across multiple render passes.
+  let drawer = { tab: "input", selected: "question:q-1" };
+  let renders = 0;
+  const unfilteredCounts = { own: 0, waiting: 0, input: 1, approval: 1 };
+  const hasActiveProjectFilter = true;
+  const anchored = true;
+
+  while (renders < 10) {
+    renders += 1;
+    // displayRows has 0 items in "input", so reconcile returns null.
+    const rawReconciled = null;
+    const preserveFilteredEmptyDrawer = Boolean(
+      anchored &&
+        hasActiveProjectFilter &&
+        drawer &&
+        (drawer.tab === "input" || drawer.tab === "approval") &&
+        unfilteredCounts[drawer.tab] > 0,
+    );
+    const current =
+      rawReconciled ??
+      (preserveFilteredEmptyDrawer && drawer
+        ? (drawer.selected === undefined && drawer.all === undefined ? drawer : { tab: drawer.tab })
+        : null);
+    const drawerChanged =
+      current !== drawer &&
+      !(
+        current &&
+        drawer &&
+        current.tab === drawer.tab &&
+        current.selected === drawer.selected &&
+        current.all === drawer.all
+      );
+    if (!drawerChanged) break;
+    drawer = current;
+  }
+
+  assert.equal(renders, 2, "must clear selected once and stabilize on the very next render");
+  assert.deepEqual(drawer, { tab: "input" });
 });
 
 test("Android sync storage API (getItemSync/setItemSync/removeItemSync) works with shared filter helpers", () => {

@@ -103,6 +103,7 @@ import {
   subscribeTranscriptJump,
 } from "./transcript-cards.mjs";
 import {
+  INBOX_FILTER_LOCALE_OPTIONS,
   buildInboxProjectCatalog,
   filterInboxProjectsByQuery,
   getInboxFilterStrings,
@@ -6251,6 +6252,8 @@ export function selectDefaultPillTab({
   waitingCount = 0,
   currentThreadRunning = false,
   hasOpenDetail = false,
+  unfilteredApprovalCount = null,
+  unfilteredQuestionCount = null,
 } = {}) {
   const effectiveActiveCount = activeCount > 0 ? activeCount : (currentThreadRunning ? 1 : 0);
   const counts = {
@@ -6259,11 +6262,21 @@ export function selectDefaultPillTab({
     own: effectiveActiveCount,
     waiting: waitingCount,
   };
-  if (currentTab && (hasOpenDetail || counts[currentTab] > 0)) return currentTab;
+  const unfilteredCounts = {
+    approval: unfilteredApprovalCount ?? approvalCount,
+    input: unfilteredQuestionCount ?? questionCount,
+    own: effectiveActiveCount,
+    waiting: waitingCount,
+  };
+  if (currentTab && (hasOpenDetail || counts[currentTab] > 0 || unfilteredCounts[currentTab] > 0)) {
+    return currentTab;
+  }
   if (approvalCount > 0) return "approval";
   if (questionCount > 0) return "input";
   if (effectiveActiveCount > 0) return "own";
   if (waitingCount > 0) return "waiting";
+  if (unfilteredCounts.approval > 0) return "approval";
+  if (unfilteredCounts.input > 0) return "input";
   return currentTab ?? "input";
 }
 
@@ -6396,6 +6409,9 @@ export function NativeBottomPill({
   ));
   const [inboxProjectPopoverOpen, setInboxProjectPopoverOpen] = useState(false);
   const [inboxProjectSearchQuery, setInboxProjectSearchQuery] = useState("");
+  const [inboxProjectPopoverStyle, setInboxProjectPopoverStyle] = useState(null);
+  const inboxProjectBtnRef = useRef(null);
+  const inboxProjectPopoverRef = useRef(null);
   const [inboxFilterLocale, setInboxFilterLocale] = useState(() => {
     const browserLocale = typeof globalThis.document?.documentElement?.lang === "string" && globalThis.document.documentElement.lang.trim()
       ? globalThis.document.documentElement.lang
@@ -6416,8 +6432,76 @@ export function NativeBottomPill({
     }
     setInboxSelectedProjects(readPersistedInboxProjectFilter(getInboxFilterStorage()));
   }, [isInboxPill]);
+  useEffect(() => {
+    if (!inboxProjectPopoverOpen) {
+      setInboxProjectPopoverStyle(null);
+      return undefined;
+    }
+    const updatePosition = () => {
+      const btn = inboxProjectBtnRef.current;
+      const win = globalThis.window;
+      if (!btn || typeof btn.getBoundingClientRect !== "function" || !win) return;
+      const rect = btn.getBoundingClientRect();
+      const vw = Number(win.innerWidth) || 1280;
+      const vh = Number(win.innerHeight) || 720;
+      const pad = 8;
+      const gap = 6;
+      const width = Math.max(200, Math.min(296, vw - pad * 2));
+      const desiredMaxH = 290;
+      const spaceBelow = vh - rect.bottom - gap - pad;
+      const spaceAbove = rect.top - gap - pad;
+      const placeAbove = spaceBelow < 180 && spaceAbove > spaceBelow;
+      const maxHeight = Math.max(120, Math.min(desiredMaxH, placeAbove ? spaceAbove : spaceBelow));
+      const left = Math.max(pad, Math.min(rect.right - width, vw - width - pad));
+      if (placeAbove) {
+        setInboxProjectPopoverStyle({
+          position: "fixed",
+          bottom: `${Math.max(pad, vh - rect.top + gap)}px`,
+          left: `${left}px`,
+          width: `${width}px`,
+          maxHeight: `${maxHeight}px`,
+        });
+      } else {
+        setInboxProjectPopoverStyle({
+          position: "fixed",
+          top: `${Math.max(pad, rect.bottom + gap)}px`,
+          left: `${left}px`,
+          width: `${width}px`,
+          maxHeight: `${maxHeight}px`,
+        });
+      }
+    };
+    updatePosition();
+    const doc = globalThis.document;
+    const win = globalThis.window;
+    const onPointerDown = (event) => {
+      const target = event?.target ?? null;
+      if (!target) return;
+      if (inboxProjectPopoverRef.current?.contains?.(target)) return;
+      if (inboxProjectBtnRef.current?.contains?.(target)) return;
+      setInboxProjectPopoverOpen(false);
+    };
+    const onKeyDown = (event) => {
+      if (event?.key !== "Escape") return;
+      event?.preventDefault?.();
+      event?.stopPropagation?.();
+      setInboxProjectPopoverOpen(false);
+      inboxProjectBtnRef.current?.focus?.();
+    };
+    const onScrollOrResize = () => updatePosition();
+    doc?.addEventListener?.("pointerdown", onPointerDown, true);
+    doc?.addEventListener?.("keydown", onKeyDown, true);
+    win?.addEventListener?.("resize", onScrollOrResize);
+    win?.addEventListener?.("scroll", onScrollOrResize, true);
+    return () => {
+      doc?.removeEventListener?.("pointerdown", onPointerDown, true);
+      doc?.removeEventListener?.("keydown", onKeyDown, true);
+      win?.removeEventListener?.("resize", onScrollOrResize);
+      win?.removeEventListener?.("scroll", onScrollOrResize, true);
+    };
+  }, [inboxProjectPopoverOpen]);
   const handleToggleInboxProject = useCallback((projKey, event) => {
-    stopEvent(event);
+    event?.stopPropagation?.();
     setInboxSelectedProjects((prev) => {
       const next = toggleSelectedProjectKey(prev, projKey);
       writePersistedInboxProjectFilter(getInboxFilterStorage(), next);
@@ -6425,17 +6509,15 @@ export function NativeBottomPill({
     });
   }, []);
   const handleClearInboxProjects = useCallback((event) => {
-    stopEvent(event);
+    event?.stopPropagation?.();
     setInboxSelectedProjects([]);
     writePersistedInboxProjectFilter(getInboxFilterStorage(), []);
   }, []);
-  const handleToggleInboxFilterLocale = useCallback((event) => {
-    stopEvent(event);
-    setInboxFilterLocale((prev) => {
-      const next = resolveInboxFilterLocale(prev) === "th" ? "en-GB" : "th";
-      writePersistedInboxFilterLocale(getInboxFilterStorage(), next);
-      return next;
-    });
+  const handleSelectInboxFilterLocale = useCallback((nextLocale, event) => {
+    event?.stopPropagation?.();
+    const resolved = resolveInboxFilterLocale(nextLocale);
+    setInboxFilterLocale(resolved);
+    writePersistedInboxFilterLocale(getInboxFilterStorage(), resolved);
   }, []);
 
   const effectiveVoiceDockStore = explicitVoiceDockStore ?? getVoiceDockStore();
@@ -9934,6 +10016,8 @@ export function NativeBottomPill({
     waitingCount,
     currentThreadRunning: Boolean(isCurrentThreadActive),
     hasOpenDetail: Boolean(detailPinnedTab),
+    unfilteredApprovalCount: hasActiveInboxProjectFilter ? unfilteredApprovalCount : null,
+    unfilteredQuestionCount: hasActiveInboxProjectFilter ? unfilteredQuestionCount : null,
   });
   useEffect(() => {
     // Keep the fallback tab stable if the last item disappears and later returns.
@@ -11708,12 +11792,18 @@ export function NativeBottomPill({
       }
     }
     if (key === "Escape") {
+      if (inboxProjectPopoverOpen) {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        setInboxProjectPopoverOpen(false);
+        return;
+      }
       if (effectiveExpanded) {
         event?.preventDefault?.();
         setExpanded(false);
       }
     }
-  }, [lightbox, effectiveExpanded, handleSelectTab]);
+  }, [lightbox, inboxProjectPopoverOpen, effectiveExpanded, handleSelectTab]);
 
   const handleContainerStopPropagation = useCallback((event) => {
     event?.stopPropagation?.();
@@ -11849,15 +11939,126 @@ export function NativeBottomPill({
     }, "paused-control")
     : null;
 
+  const renderInboxProjectsPopover = () => {
+    if (!isInboxPill || !inboxProjectPopoverOpen) return null;
+    const selectedCount = inboxSelectedProjects.length;
+    const clearLabel = selectedCount > 0
+      ? inboxFilterStrings.clearButtonCount(selectedCount)
+      : inboxFilterStrings.clearButton;
+    const activeLocaleCode = resolveInboxFilterLocale(inboxFilterLocale);
+    const popoverNode = jsx("div", {
+      ref: inboxProjectPopoverRef,
+      className: "t3-np-proj-popover",
+      role: "dialog",
+      "aria-label": inboxFilterStrings.popoverTitle,
+      "data-t3-pill-project-filter-popover": "true",
+      style: inboxProjectPopoverStyle ?? undefined,
+      onClick: (event) => event?.stopPropagation?.(),
+      onPointerDown: (event) => event?.stopPropagation?.(),
+      onMouseDown: (event) => event?.stopPropagation?.(),
+      onKeyDown: (event) => {
+        if (event?.key === "Escape") {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          setInboxProjectPopoverOpen(false);
+          inboxProjectBtnRef.current?.focus?.();
+        }
+      },
+      children: [
+        jsx("div", {
+          className: "t3-np-proj-pop-head",
+          children: [
+            jsx("span", { className: "t3-np-proj-pop-title", children: inboxFilterStrings.popoverTitle }, "ptitle"),
+            jsx("div", {
+              className: "t3-np-proj-pop-actions",
+              children: [
+                jsx("select", {
+                  className: "t3-np-proj-lang-select",
+                  "data-t3-pill-project-filter-lang": "true",
+                  "aria-label": inboxFilterStrings.languageSelectAria,
+                  value: activeLocaleCode,
+                  onClick: (event) => event?.stopPropagation?.(),
+                  onChange: (event) => handleSelectInboxFilterLocale(event?.target?.value, event),
+                  children: INBOX_FILTER_LOCALE_OPTIONS.map((opt) => jsx("option", {
+                    value: opt.code,
+                    children: `${opt.flag} ${opt.nativeLabel}`,
+                  }, opt.code)),
+                }, "lang"),
+                jsx("button", {
+                  type: "button",
+                  className: "t3-np-proj-clear-btn",
+                  "data-t3-pill-project-filter-clear": "true",
+                  disabled: selectedCount === 0,
+                  onClick: handleClearInboxProjects,
+                  children: clearLabel,
+                }, "clear"),
+              ],
+            }, "pactions"),
+          ],
+        }, "phead"),
+        jsx("input", {
+          type: "search",
+          className: "t3-np-proj-search",
+          "data-t3-pill-project-filter-search": "true",
+          placeholder: inboxFilterStrings.searchPlaceholder,
+          "aria-label": inboxFilterStrings.searchAriaLabel,
+          value: inboxProjectSearchQuery,
+          onInput: (event) => setInboxProjectSearchQuery(event?.target?.value ?? ""),
+          onChange: (event) => setInboxProjectSearchQuery(event?.target?.value ?? ""),
+          onKeyDown: (event) => {
+            if (event?.key === "Escape") {
+              event?.preventDefault?.();
+              event?.stopPropagation?.();
+              setInboxProjectPopoverOpen(false);
+              inboxProjectBtnRef.current?.focus?.();
+            }
+          },
+        }, "psearch"),
+        jsx("div", {
+          className: "t3-np-proj-list",
+          "data-t3-pill-project-filter-list": "true",
+          children: filteredInboxProjectCatalog.length === 0
+            ? jsx("div", {
+              className: "t3-np-proj-empty",
+              children: inboxProjectCatalog.length === 0
+                ? inboxFilterStrings.noProjects
+                : inboxFilterStrings.noMatches,
+            }, "empty")
+            : filteredInboxProjectCatalog.map((entry) => jsx("label", {
+              className: `t3-np-proj-row${entry.selected ? " is-selected" : ""}`,
+              "data-t3-pill-project-filter-option": entry.canonicalKey,
+              title: entry.displayKey,
+              onClick: (event) => event?.stopPropagation?.(),
+              children: [
+                jsx("input", {
+                  type: "checkbox",
+                  className: "t3-np-proj-check",
+                  checked: entry.selected,
+                  "data-t3-pill-project-filter-checkbox": entry.canonicalKey,
+                  onChange: (event) => handleToggleInboxProject(entry.canonicalKey, event),
+                }, "chk"),
+                renderProjectIcon(jsx, {
+                  projectKey: entry.displayKey,
+                  iconUrl: entry.iconUrl,
+                  allowedIconOrigins,
+                  onIconError: handleProjectIconError,
+                }, "ico"),
+                jsx("span", { className: "t3-np-proj-label", children: entry.displayKey }, "lbl"),
+                jsx("span", { className: "t3-np-proj-count", children: String(entry.count) }, "cnt"),
+              ],
+            }, entry.canonicalKey)),
+        }, "plist"),
+      ],
+    }, "inbox-proj-popover");
+    return popoverNode;
+  };
+
   const renderInboxProjectsHeader = (titleText, visibleCount) => {
     if (!isInboxPill) return null;
     const selectedCount = inboxSelectedProjects.length;
     const toggleLabel = selectedCount > 0
       ? inboxFilterStrings.projectsButtonCount(selectedCount)
       : inboxFilterStrings.projectsButton;
-    const clearLabel = selectedCount > 0
-      ? inboxFilterStrings.clearButtonCount(selectedCount)
-      : inboxFilterStrings.clearButton;
     return jsx("div", {
       className: "ast-head t3-np-inbox-filter-head",
       "data-t3-pill-inbox-filter-head": "true",
@@ -11870,6 +12071,7 @@ export function NativeBottomPill({
           className: "t3-np-proj-btn-wrap",
           children: [
             jsx("button", {
+              ref: inboxProjectBtnRef,
               type: "button",
               className: `t3-np-proj-btn${selectedCount > 0 ? " is-active" : ""}${inboxProjectPopoverOpen ? " is-open" : ""}`,
               "data-t3-pill-project-filter-toggle": "true",
@@ -11884,93 +12086,6 @@ export function NativeBottomPill({
                 jsx("span", { className: "t3-np-proj-btn-caret", "aria-hidden": "true", children: inboxProjectPopoverOpen ? "▴" : "▾" }, "caret"),
               ],
             }, "toggle"),
-            ...(inboxProjectPopoverOpen
-              ? [jsx("div", {
-                className: "t3-np-proj-popover",
-                role: "dialog",
-                "aria-label": inboxFilterStrings.popoverTitle,
-                "data-t3-pill-project-filter-popover": "true",
-                onClick: (event) => stopEvent(event),
-                children: [
-                  jsx("div", {
-                    className: "t3-np-proj-pop-head",
-                    children: [
-                      jsx("span", { className: "t3-np-proj-pop-title", children: inboxFilterStrings.popoverTitle }, "ptitle"),
-                      jsx("div", {
-                        className: "t3-np-proj-pop-actions",
-                        children: [
-                          jsx("button", {
-                            type: "button",
-                            className: "t3-np-proj-lang-btn",
-                            "data-t3-pill-project-filter-lang": "true",
-                            "aria-label": inboxFilterStrings.languageToggleAria,
-                            onClick: handleToggleInboxFilterLocale,
-                            children: inboxFilterStrings.languageToggle,
-                          }, "lang"),
-                          jsx("button", {
-                            type: "button",
-                            className: "t3-np-proj-clear-btn",
-                            "data-t3-pill-project-filter-clear": "true",
-                            disabled: selectedCount === 0,
-                            onClick: handleClearInboxProjects,
-                            children: clearLabel,
-                          }, "clear"),
-                        ],
-                      }, "pactions"),
-                    ],
-                  }, "phead"),
-                  jsx("input", {
-                    type: "search",
-                    className: "t3-np-proj-search",
-                    "data-t3-pill-project-filter-search": "true",
-                    placeholder: inboxFilterStrings.searchPlaceholder,
-                    "aria-label": inboxFilterStrings.searchAriaLabel,
-                    value: inboxProjectSearchQuery,
-                    onInput: (event) => setInboxProjectSearchQuery(event?.target?.value ?? ""),
-                    onChange: (event) => setInboxProjectSearchQuery(event?.target?.value ?? ""),
-                    onKeyDown: (event) => {
-                      if (event?.key === "Escape") {
-                        stopEvent(event);
-                        setInboxProjectPopoverOpen(false);
-                      }
-                    },
-                  }, "psearch"),
-                  jsx("div", {
-                    className: "t3-np-proj-list",
-                    "data-t3-pill-project-filter-list": "true",
-                    children: filteredInboxProjectCatalog.length === 0
-                      ? jsx("div", {
-                        className: "t3-np-proj-empty",
-                        children: inboxProjectCatalog.length === 0
-                          ? inboxFilterStrings.noProjects
-                          : inboxFilterStrings.noMatches,
-                      }, "empty")
-                      : filteredInboxProjectCatalog.map((entry) => jsx("label", {
-                        className: `t3-np-proj-row${entry.selected ? " is-selected" : ""}`,
-                        "data-t3-pill-project-filter-option": entry.canonicalKey,
-                        title: entry.displayKey,
-                        children: [
-                          jsx("input", {
-                            type: "checkbox",
-                            className: "t3-np-proj-check",
-                            checked: entry.selected,
-                            "data-t3-pill-project-filter-checkbox": entry.canonicalKey,
-                            onChange: (event) => handleToggleInboxProject(entry.canonicalKey, event),
-                          }, "chk"),
-                          renderProjectIcon(jsx, {
-                            projectKey: entry.displayKey,
-                            iconUrl: entry.iconUrl,
-                            allowedIconOrigins,
-                            onIconError: handleProjectIconError,
-                          }, "ico"),
-                          jsx("span", { className: "t3-np-proj-label", children: entry.displayKey }, "lbl"),
-                          jsx("span", { className: "t3-np-proj-count", children: String(entry.count) }, "cnt"),
-                        ],
-                      }, entry.canonicalKey)),
-                  }, "plist"),
-                ],
-              }, "popover")]
-              : []),
           ],
         }, "btn-wrap"),
       ],
@@ -12030,7 +12145,7 @@ export function NativeBottomPill({
             className: "ast-empty",
             children: hasActiveInboxProjectFilter
               ? inboxFilterStrings.emptyFiltered
-              : "No open questions in this scope.",
+              : (isInboxPill ? inboxFilterStrings.emptyQuestions : "No open questions in this scope."),
           }, "q-empty"),
         ];
       } else if (!selectedInputQuestion) {
@@ -13031,7 +13146,7 @@ export function NativeBottomPill({
             className: "ast-empty",
             children: hasActiveInboxProjectFilter
               ? inboxFilterStrings.emptyFiltered
-              : "No pending approvals in this scope.",
+              : (isInboxPill ? inboxFilterStrings.emptyApprovals : "No pending approvals in this scope."),
           }, "a-empty"),
         ];
       } else if (!selectedApprovalEntry) {
@@ -14491,6 +14606,14 @@ export function NativeBottomPill({
       ? createPortal(lightboxDialogEl, portalTarget)
       : lightboxDialogEl)
     : null;
+  const inboxProjectPopoverEl = !visuallyClosed && isInboxPill && inboxProjectPopoverOpen
+    ? renderInboxProjectsPopover()
+    : null;
+  const renderedInboxProjectPopover = inboxProjectPopoverEl
+    ? (typeof createPortal === "function" && portalTarget
+      ? createPortal(inboxProjectPopoverEl, portalTarget)
+      : inboxProjectPopoverEl)
+    : null;
 
   return jsx("div", {
     className: `t3-native-bottom-pill${effectiveExpanded ? " is-expanded" : " is-collapsed"}`,
@@ -14553,6 +14676,7 @@ export function NativeBottomPill({
         ],
       }, "tooltip")] : []),
       ...(renderedLightbox ? [renderedLightbox] : []),
+      ...(renderedInboxProjectPopover ? [renderedInboxProjectPopover] : []),
     ],
   });
 }

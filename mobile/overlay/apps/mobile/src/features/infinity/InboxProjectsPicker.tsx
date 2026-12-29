@@ -1,15 +1,19 @@
+import { useState } from "react";
 import { Image, Pressable, ScrollView, TextInput, View } from "react-native";
 import { Path, Rect, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import {
+  INBOX_FILTER_LOCALE_OPTIONS,
   buildProjectMonogram,
+  type InboxFilterLocale,
   type InboxProjectCatalogItem,
   type InboxProjectFilterStrings,
 } from "./inbox-project-filter.mjs";
 
 type PickerProps = {
   strings: InboxProjectFilterStrings;
+  locale: InboxFilterLocale;
   selectedCount: number;
   searchQuery: string;
   onSearchChange: (value: string) => void;
@@ -17,7 +21,7 @@ type PickerProps = {
   totalProjectCount: number;
   onToggleProject: (canonicalKey: string) => void;
   onClear: () => void;
-  onToggleLanguage: () => void;
+  onSelectLanguage: (locale: InboxFilterLocale) => void;
   onClose: () => void;
 };
 
@@ -103,6 +107,7 @@ export function InboxProjectsButton({
 
 export function InboxProjectsPicker({
   strings,
+  locale,
   selectedCount,
   searchQuery,
   onSearchChange,
@@ -110,11 +115,15 @@ export function InboxProjectsPicker({
   totalProjectCount,
   onToggleProject,
   onClear,
-  onToggleLanguage,
+  onSelectLanguage,
   onClose,
 }: PickerProps) {
   const { colors, colorScheme } = useControlTheme();
   const dark = colorScheme === "dark";
+  const [langMenuOpen, setLangMenuOpen] = useState(false);
+  const currentLang =
+    INBOX_FILTER_LOCALE_OPTIONS.find((opt) => opt.code === locale) ??
+    INBOX_FILTER_LOCALE_OPTIONS[0]!;
   const clearLabel = selectedCount > 0 ? strings.clearButtonCount(selectedCount) : strings.clearButton;
   return (
     <View
@@ -132,13 +141,16 @@ export function InboxProjectsPicker({
         <View className="shrink-0 flex-row items-center gap-1.5">
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={strings.languageToggleAria}
-            onPress={onToggleLanguage}
-            className="rounded-md px-1.5 py-0.5 active:bg-subtle"
+            accessibilityLabel={strings.languageSelectAria}
+            accessibilityState={{ expanded: langMenuOpen }}
+            onPress={() => setLangMenuOpen((prev) => !prev)}
+            className="flex-row items-center gap-1 rounded-md border border-input-border px-1.5 py-0.5 active:bg-subtle"
+            style={{ backgroundColor: dark ? "#18181b" : "#f4f4f5" }}
           >
-            <Text numberOfLines={1} className="text-[11px] font-t3-medium text-foreground-muted">
-              {strings.languageToggle}
+            <Text numberOfLines={1} className="text-[11px] font-t3-medium text-foreground">
+              {currentLang.flag} {currentLang.nativeLabel}
             </Text>
+            <Text className="text-[9px] text-foreground-muted">{langMenuOpen ? "▴" : "▾"}</Text>
           </Pressable>
           <Pressable
             accessibilityRole="button"
@@ -165,6 +177,45 @@ export function InboxProjectsPicker({
           </Pressable>
         </View>
       </View>
+      {langMenuOpen && (
+        <View
+          accessibilityRole="menu"
+          className="min-w-0 gap-1 rounded-lg border border-input-border p-1"
+          style={{ backgroundColor: dark ? "#18181b" : "#f4f4f5" }}
+        >
+          {INBOX_FILTER_LOCALE_OPTIONS.map((opt) => {
+            const active = opt.code === locale;
+            return (
+              <Pressable
+                key={opt.code}
+                accessibilityRole="menuitem"
+                accessibilityState={{ selected: active }}
+                onPress={() => {
+                  setLangMenuOpen(false);
+                  onSelectLanguage(opt.code);
+                }}
+                className="flex-row items-center justify-between rounded-md px-2 py-1 active:bg-subtle"
+                style={
+                  active
+                    ? {
+                        backgroundColor: dark ? "rgba(110, 164, 244, 0.16)" : "rgba(37, 99, 235, 0.10)",
+                      }
+                    : undefined
+                }
+              >
+                <Text numberOfLines={1} className="text-xs font-t3-medium text-foreground">
+                  {opt.flag} {opt.nativeLabel}
+                </Text>
+                {active && (
+                  <Text className="text-xs font-t3-bold" style={{ color: dark ? "#6ea4f4" : "#2563eb" }}>
+                    ✓
+                  </Text>
+                )}
+              </Pressable>
+            );
+          })}
+        </View>
+      )}
       <TextInput
         value={searchQuery}
         onChangeText={onSearchChange}

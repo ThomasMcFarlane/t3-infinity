@@ -28,6 +28,10 @@ export interface Task {
   title: string;
   status?: string;
   project?: string;
+  project_key?: string;
+  project_name?: string;
+  project_icon_url?: string;
+  icon_url?: string;
   thread_key?: string;
   leaseThreadLink?: string;
   activityLabel?: string;

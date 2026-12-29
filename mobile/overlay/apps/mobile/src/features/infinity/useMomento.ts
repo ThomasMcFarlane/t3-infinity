@@ -27,7 +27,8 @@ import {
 import { syncDelay } from "./attention";
 import { buildThreadAttentionMap, type ThreadAttentionCandidate } from "./rowAttention";
 
-const origin = process.env.EXPO_PUBLIC_MOMENTO_ORIGIN || DEFAULT_MOMENTO_BASE_URL;
+export const MOMENTO_ORIGIN = process.env.EXPO_PUBLIC_MOMENTO_ORIGIN || DEFAULT_MOMENTO_BASE_URL;
+const origin = MOMENTO_ORIGIN;
 export const client = createMomentoApiClient({
   origin,
   // expo/fetch supports streaming bodies. Spread reconnects across phones after a rollout.
@@ -199,5 +200,25 @@ export function useMomento({
     hostDescendantThreadKeys,
     scope,
   ]);
-  return { ...snapshot, questions, feed, focused, refresh: inbox.retry, resolve: inbox.resolve };
+  const projectIcons = useMemo(() => {
+    const map: Record<string, string> = {};
+    const addIcon = (key?: string | null, url?: string | null) => {
+      if (typeof key !== "string" || !key.trim()) return;
+      if (typeof url !== "string" || !url.trim()) return;
+      if (!Object.prototype.hasOwnProperty.call(map, key.trim())) {
+        map[key.trim()] = url.trim();
+      }
+    };
+    for (const q of snapshot.questions ?? []) {
+      addIcon(q?.project_key ?? q?.project, q?.project_icon_url ?? q?.icon_url);
+    }
+    for (const task of feed?.activeTasks ?? []) {
+      addIcon(task?.project_key ?? task?.project, task?.project_icon_url ?? task?.icon_url);
+    }
+    for (const task of feed?.waitingTasks ?? []) {
+      addIcon(task?.project_key ?? task?.project, task?.project_icon_url ?? task?.icon_url);
+    }
+    return map;
+  }, [snapshot.questions, feed]);
+  return { ...snapshot, questions, feed, focused, refresh: inbox.retry, resolve: inbox.resolve, projectIcons };
 }

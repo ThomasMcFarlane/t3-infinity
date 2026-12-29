@@ -3772,12 +3772,27 @@
   opacity: 0.75;
 }
 
-.t3-native-bottom-pill .t3-np-proj-popover {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  z-index: 40;
-  width: min(296px, calc(100vw - 28px));
+.t3-np-proj-popover {
+  /* Self-contained theme variables so portaled popover renders cleanly on document.body */
+  color-scheme: light;
+  --ast-card: var(--bg-elevated, var(--card, var(--background, #ffffff)));
+  --ast-text: var(--text, var(--foreground, #18181b));
+  --ast-sec: color-mix(in srgb, var(--ast-text) 78%, var(--ast-card));
+  --ast-muted: var(--text-muted, var(--muted-foreground, #71717a));
+  --ast-soft: var(--surface-2, var(--secondary, var(--muted, color-mix(in srgb, var(--ast-card) 94%, var(--ast-text) 6%))));
+  --ast-fill: var(--bg-hover, var(--accent, var(--muted, var(--secondary, color-mix(in srgb, var(--ast-text) 6%, var(--ast-card))))));
+  --ast-hair: var(--border, #e4e4e7);
+  --ast-hair-strong: color-mix(in srgb, var(--ast-text) 20%, var(--ast-card));
+  --ast-blue: var(--info, #2563eb);
+  --ast-shadow-open: var(--shadow-2, 0 12px 30px rgba(0, 0, 0, 0.16));
+  --ast-font: var(
+    --font-sans,
+    var(--font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif)
+  );
+
+  position: fixed;
+  z-index: 2147483000;
+  width: min(296px, calc(100vw - 16px));
   max-height: 290px;
   display: flex;
   flex-direction: column;
@@ -3786,20 +3801,43 @@
   border-radius: 12px;
   border: 1px solid var(--ast-hair-strong);
   background: var(--ast-card);
+  color: var(--ast-text);
+  font-family: var(--ast-font);
+  font-size: 12px;
+  line-height: 1.4;
   box-shadow: var(--ast-shadow-open);
+  box-sizing: border-box;
   min-width: 0;
   overflow-x: clip;
+  overflow-y: hidden;
 }
 
-.t3-native-bottom-pill .t3-np-proj-pop-head {
+:root.dark .t3-np-proj-popover,
+:root[data-theme="dark"] .t3-np-proj-popover,
+.dark .t3-np-proj-popover,
+[data-theme="dark"] .t3-np-proj-popover {
+  color-scheme: dark;
+  --ast-card: var(--bg-elevated, var(--card, var(--background, #18181b)));
+  --ast-text: var(--text, var(--foreground, #f4f4f5));
+  --ast-sec: color-mix(in srgb, var(--ast-text) 78%, var(--ast-card));
+  --ast-muted: var(--text-muted, var(--muted-foreground, #a1a1aa));
+  --ast-soft: var(--surface-2, var(--secondary, var(--muted, color-mix(in srgb, var(--ast-card) 82%, #000000 18%))));
+  --ast-fill: var(--bg-hover, var(--accent, var(--muted, var(--secondary, color-mix(in srgb, var(--ast-text) 8%, var(--ast-card))))));
+  --ast-hair: var(--border, #27272a);
+  --ast-hair-strong: color-mix(in srgb, var(--ast-text) 22%, var(--ast-card));
+  --ast-blue: var(--info, #6ea4f4);
+}
+
+.t3-np-proj-pop-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
   min-width: 0;
+  flex: none;
 }
 
-.t3-native-bottom-pill .t3-np-proj-pop-title {
+.t3-np-proj-pop-title {
   min-width: 0;
   flex: 1 1 auto;
   font-size: 11px;
@@ -3808,15 +3846,33 @@
   overflow-wrap: anywhere;
 }
 
-.t3-native-bottom-pill .t3-np-proj-pop-actions {
+.t3-np-proj-pop-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex: 0 0 auto;
 }
 
-.t3-native-bottom-pill .t3-np-proj-lang-btn,
-.t3-native-bottom-pill .t3-np-proj-clear-btn {
+.t3-np-proj-lang-select {
+  height: 22px;
+  max-width: 132px;
+  padding: 0 4px;
+  border-radius: 6px;
+  border: 1px solid var(--ast-hair);
+  background: var(--ast-soft);
+  color: var(--ast-text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+}
+
+.t3-np-proj-lang-select:hover,
+.t3-np-proj-lang-select:focus {
+  border-color: color-mix(in srgb, var(--ast-blue) 55%, var(--ast-hair));
+}
+
+.t3-np-proj-clear-btn {
   border: none;
   background: transparent;
   color: var(--ast-muted);
@@ -3825,22 +3881,23 @@
   padding: 2px 6px;
   border-radius: 6px;
   cursor: pointer;
+  white-space: nowrap;
 }
 
-.t3-native-bottom-pill .t3-np-proj-lang-btn:hover,
-.t3-native-bottom-pill .t3-np-proj-clear-btn:hover:not(:disabled) {
+.t3-np-proj-clear-btn:hover:not(:disabled) {
   background: var(--ast-fill);
   color: var(--ast-text);
 }
 
-.t3-native-bottom-pill .t3-np-proj-clear-btn:disabled {
+.t3-np-proj-clear-btn:disabled {
   opacity: 0.4;
   cursor: default;
 }
 
-.t3-native-bottom-pill .t3-np-proj-search {
+.t3-np-proj-search {
   width: 100%;
   min-width: 0;
+  flex: none;
   height: 28px;
   padding: 0 9px;
   border-radius: 7px;
@@ -3848,24 +3905,27 @@
   background: var(--ast-soft);
   color: var(--ast-text);
   font-size: 12px;
+  box-sizing: border-box;
   outline: none;
 }
 
-.t3-native-bottom-pill .t3-np-proj-search:focus {
+.t3-np-proj-search:focus {
   border-color: color-mix(in srgb, var(--ast-blue) 60%, var(--ast-hair));
 }
 
-.t3-native-bottom-pill .t3-np-proj-list {
+.t3-np-proj-list {
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  flex: 1 1 auto;
+  min-height: 0;
   max-height: 200px;
   overflow-y: auto;
   overflow-x: clip;
 }
 
-.t3-native-bottom-pill .t3-np-proj-row {
+.t3-np-proj-row {
   display: flex;
   align-items: center;
   gap: 7px;
@@ -3878,23 +3938,24 @@
   line-height: 1.35;
 }
 
-.t3-native-bottom-pill .t3-np-proj-row:hover {
+.t3-np-proj-row:hover {
   background: var(--ast-fill);
   color: var(--ast-text);
 }
 
-.t3-native-bottom-pill .t3-np-proj-row.is-selected {
+.t3-np-proj-row.is-selected {
   background: color-mix(in srgb, var(--ast-blue) 12%, var(--ast-soft));
   color: var(--ast-text);
 }
 
-.t3-native-bottom-pill .t3-np-proj-check {
+.t3-np-proj-check {
   flex: 0 0 auto;
   margin: 0;
   accent-color: var(--ast-blue);
+  cursor: pointer;
 }
 
-.t3-native-bottom-pill .t3-np-proj-label {
+.t3-np-proj-label {
   min-width: 0;
   flex: 1 1 auto;
   overflow-x: clip;
@@ -3902,7 +3963,7 @@
   white-space: normal;
 }
 
-.t3-native-bottom-pill .t3-np-proj-count {
+.t3-np-proj-count {
   flex: 0 0 auto;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -3910,7 +3971,7 @@
   padding: 0 4px;
 }
 
-.t3-native-bottom-pill .t3-np-proj-empty {
+.t3-np-proj-empty {
   padding: 10px 6px;
   text-align: center;
   font-size: 12px;

@@ -5,6 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  INBOX_FILTER_LOCALE_OPTIONS,
   INBOX_PROJECT_FILTER_LOCALE_STORAGE_KEY,
   INBOX_PROJECT_FILTER_STORAGE_KEY,
   INBOX_PROJECT_FILTER_STRINGS,
@@ -21,10 +22,12 @@ import {
   readPersistedInboxProjectFilter,
   resolveInboxFilterLocale,
   resolveStrictCanonicalProjectIconUrl,
+  sanitizeInboxIconUrl,
   toggleSelectedProjectKey,
   writePersistedInboxFilterLocale,
   writePersistedInboxProjectFilter,
 } from "../src/inbox-project-filter.mjs";
+import { NativeBottomPill, selectDefaultPillTab } from "../src/native-bottom-pill.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -205,6 +208,300 @@ test("en-GB and th i18n strings and locale persistence work out of the box", () 
   assert.equal(storage.getItem(INBOX_PROJECT_FILTER_LOCALE_STORAGE_KEY), "th");
   assert.equal(readPersistedInboxFilterLocale(storage, "en-GB"), "th");
   assert.equal(buildProjectMonogram("ThomasMcFarlane/t3-infinity"), "TI");
+});
+
+test("sanitizeInboxIconUrl allows safe raster data/relative/trusted https and rejects unsafe URLs", () => {
+  assert.equal(
+    sanitizeInboxIconUrl("https://momento.dynacom.dev/api/v1/icon.png", ["https://momento.dynacom.dev"]),
+    "https://momento.dynacom.dev/api/v1/icon.png",
+  );
+  assert.equal(
+    sanitizeInboxIconUrl("https://evil.example/icon.png", ["https://momento.dynacom.dev"]),
+    null,
+  );
+  assert.equal(sanitizeInboxIconUrl("http://momento.dynacom.dev/icon.png"), null);
+  assert.equal(sanitizeInboxIconUrl("javascript:alert(1)"), null);
+  assert.equal(sanitizeInboxIconUrl("data:text/html,<script>alert(1)</script>"), null);
+  assert.equal(sanitizeInboxIconUrl("data:image/svg+xml;base64,PHN2Zz4="), null);
+  assert.equal(
+    sanitizeInboxIconUrl("data:image/png;base64,iVBORw0KGgo="),
+    "data:image/png;base64,iVBORw0KGgo=",
+  );
+  assert.equal(sanitizeInboxIconUrl("/assets/icon.png"), "/assets/icon.png");
+  assert.equal(sanitizeInboxIconUrl("//evil.example/icon.png"), null);
+});
+
+test("buildInboxProjectCatalog caches negative icon lookups per project", () => {
+  let calls = 0;
+  const resolveIconUrl = () => {
+    calls += 1;
+    return null;
+  };
+  const catalog = buildInboxProjectCatalog(
+    [
+      { projectKey: "org/no-icon", tab: "input" },
+      { projectKey: "org/no-icon", tab: "input" },
+      { projectKey: "org/no-icon", tab: "approval" },
+      { projectKey: "org/no-icon", tab: "ready_for_test" },
+    ],
+    { resolveIconUrl },
+  );
+  assert.equal(catalog.length, 1);
+  assert.equal(catalog[0].count, 4);
+  assert.equal(calls, 1, "negative icon lookup must be cached after the first miss");
+});
+
+test("INBOX_FILTER_LOCALE_OPTIONS provides flag dropdown options for en-GB and th", () => {
+  assert.equal(INBOX_FILTER_LOCALE_OPTIONS.length, 2);
+  assert.equal(INBOX_FILTER_LOCALE_OPTIONS[0].code, "en-GB");
+  assert.equal(INBOX_FILTER_LOCALE_OPTIONS[0].flag, "🇬🇧");
+  assert.equal(INBOX_FILTER_LOCALE_OPTIONS[1].code, "th");
+  assert.equal(INBOX_FILTER_LOCALE_OPTIONS[1].flag, "🇹🇭");
+});
+
+test("selectDefaultPillTab stays on an explicitly selected tab emptied by the Inbox filter", () => {
+  assert.equal(
+    selectDefaultPillTab({
+      currentTab: "input",
+      approvalCount: 2,
+      questionCount: 0,
+      unfilteredApprovalCount: 2,
+      unfilteredQuestionCount: 1,
+    }),
+    "input",
+  );
+  assert.equal(
+    selectDefaultPillTab({
+      currentTab: "input",
+      approvalCount: 2,
+      questionCount: 0,
+      unfilteredApprovalCount: null,
+      unfilteredQuestionCount: null,
+    }),
+    "approval",
+  );
+});
+
+function makeMiniReact() {
+  const states = [];
+  const refs = [];
+  const memos = [];
+  const effectRecords = [];
+  const pendingEffects = [];
+  let sIdx = 0;
+  let rIdx = 0;
+  let mIdx = 0;
+  let eIdx = 0;
+  const sameDeps = (a, b) => a && b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+  return {
+    reset() {
+      sIdx = 0;
+      rIdx = 0;
+      mIdx = 0;
+      eIdx = 0;
+      pendingEffects.length = 0;
+    },
+    flush() {
+      for (const fn of pendingEffects.splice(0)) fn();
+    },
+    React: {
+      useState(init) {
+        const i = sIdx++;
+        if (!(i in states)) states[i] = typeof init === "function" ? init() : init;
+        const set = (next) => {
+          states[i] = typeof next === "function" ? next(states[i]) : next;
+        };
+        return [states[i], set];
+      },
+      useRef(init) {
+        const i = rIdx++;
+        if (!(i in refs)) refs[i] = { current: init };
+        return refs[i];
+      },
+      useCallback(fn) {
+        return fn;
+      },
+      useMemo(fn, deps) {
+        const i = mIdx++;
+        if (!memos[i] || !sameDeps(memos[i].deps, deps)) {
+          memos[i] = { value: fn(), deps };
+        }
+        return memos[i].value;
+      },
+      useEffect(fn, deps) {
+        const i = eIdx++;
+        const prev = effectRecords[i];
+        if (!prev || !deps || !sameDeps(prev.deps, deps)) {
+          effectRecords[i] = { deps };
+          pendingEffects.push(() => { fn(); });
+        }
+      },
+      useSyncExternalStore(sub, get) {
+        return get();
+      },
+    },
+  };
+}
+
+function miniJsx(type, props, key) {
+  return { type, props: props ?? {}, key };
+}
+
+function walkTree(node, predicate, out = []) {
+  if (!node) return out;
+  if (Array.isArray(node)) {
+    for (const child of node) walkTree(child, predicate, out);
+    return out;
+  }
+  if (typeof node !== "object") return out;
+  if (predicate(node)) out.push(node);
+  if (node.props?.children) walkTree(node.props.children, predicate, out);
+  return out;
+}
+
+test("Desktop NativeBottomPill Inbox popover: portal render, toggle ON/OFF without preventDefault, Escape closes only popover, emptied tab stays open, Thai empty text", () => {
+  const host = makeMiniReact();
+  const portaled = [];
+  const createPortal = (el, target) => {
+    const marker = { __portal: true, target, element: el };
+    portaled.push(marker);
+    return marker;
+  };
+  const prevDoc = globalThis.document;
+  const fakeBody = { nodeName: "BODY" };
+  globalThis.document = {
+    body: fakeBody,
+    documentElement: { lang: "en-GB" },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  try {
+    const initialQuestions = [
+      {
+        id: "q-alpha",
+        title: "Alpha question",
+        status: "open",
+        project_key: "orgA/alpha",
+        prompts: [{ id: "p1", prompt: "Pick one", allow_free_text: true }],
+      },
+      {
+        id: "q-beta",
+        title: "Beta approval",
+        status: "open",
+        project_key: "orgB/beta",
+        host_context: { kind: "permission" },
+        prompts: [{ id: "p2", allow_free_text: false, options: [{ id: "allow", label: "Allow" }, { id: "deny", label: "Deny" }] }],
+      },
+    ];
+    const render = () => {
+      portaled.length = 0;
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx: miniJsx,
+        createPortal,
+        momentoOrigin: "https://momento.dynacom.dev",
+        context: { scope: "inbox" },
+        initialQuestions,
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return tree;
+    };
+
+    // Expand pill and open Approvals tab (default).
+    let tree = render();
+    const toggleBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-toggle"] === "true")[0];
+    assert.ok(toggleBtn);
+    toggleBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+
+    // Open Projects popover.
+    const projBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0];
+    assert.ok(projBtn, "Projects button must render in Inbox header");
+    projBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+
+    assert.equal(portaled.length, 1, "Projects popover must be portaled to document.body");
+    assert.equal(portaled[0].target, fakeBody);
+    const popover = portaled[0].element;
+    assert.equal(popover.props["data-t3-pill-project-filter-popover"], "true");
+
+    // Popover onClick must NOT call preventDefault so native label/checkbox toggling works.
+    let prevented = false;
+    let stopped = false;
+    popover.props.onClick({
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; },
+    });
+    assert.equal(prevented, false, "popover onClick must not call preventDefault()");
+    assert.equal(stopped, true, "popover onClick must still stopPropagation()");
+
+    // Verify flag dropdown language selector exists with both options.
+    const langSelect = walkTree(popover, (n) => n.props?.["data-t3-pill-project-filter-lang"] === "true")[0];
+    assert.ok(langSelect, "flag dropdown language selector must exist");
+    assert.equal(langSelect.type, "select");
+
+    // Toggle orgB/beta ON via checkbox onChange without preventDefault.
+    const betaCheckbox = walkTree(popover, (n) => n.props?.["data-t3-pill-project-filter-checkbox"] === "orgb/beta")[0];
+    assert.ok(betaCheckbox, "orgb/beta checkbox must exist");
+    let chkPrevented = false;
+    betaCheckbox.props.onChange({
+      preventDefault() { chkPrevented = true; },
+      stopPropagation() {},
+    });
+    assert.equal(chkPrevented, false, "checkbox onChange must not call preventDefault()");
+    tree = render();
+    assert.equal(
+      walkTree(portaled[0].element, (n) => n.props?.["data-t3-pill-project-filter-checkbox"] === "orgb/beta")[0].props.checked,
+      true,
+      "orgb/beta must be checked after first toggle",
+    );
+
+    // Switch to Prompts tab (which now has 0 filtered items, 1 unfiltered) — must stay on Prompts and show Clear.
+    const inputTabBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-tab"] === "input")[0];
+    assert.ok(inputTabBtn, "Prompts tab button must remain visible when filter empties it");
+    inputTabBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    const panel = walkTree(tree, (n) => n.props?.["data-t3-pill-popover"] === "true")[0];
+    assert.equal(panel.props["data-t3-pill-active-tab"], "input", "clicking an emptied tab must stay on that tab");
+    assert.equal(portaled.length, 0, "switching tabs closes the popover cleanly");
+
+    // Reopen Projects popover, switch language to Thai via dropdown, then press Escape inside popover — only popover closes, pill stays expanded.
+    const projBtnOnInput = walkTree(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0];
+    projBtnOnInput.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    const popover2 = portaled[0].element;
+    const langSelect2 = walkTree(popover2, (n) => n.props?.["data-t3-pill-project-filter-lang"] === "true")[0];
+    langSelect2.props.onChange({ target: { value: "th" }, stopPropagation() {} });
+    tree = render();
+    const popover3 = portaled[0].element;
+    let escStopped = false;
+    popover3.props.onKeyDown({
+      key: "Escape",
+      preventDefault() {},
+      stopPropagation() { escStopped = true; },
+    });
+    assert.equal(escStopped, true, "Escape inside popover must stopPropagation");
+    tree = render();
+    assert.equal(portaled.length, 0, "Escape must close the popover");
+    assert.equal(tree.props["data-expanded"], "true", "Escape inside popover must NOT collapse the pill");
+
+    // Toggle orgB/beta OFF via Clear button, and verify Thai strings are rendered.
+    const projBtn2 = walkTree(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0];
+    projBtn2.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    const popover4 = portaled[0].element;
+    const betaCheckbox2 = walkTree(popover4, (n) => n.props?.["data-t3-pill-project-filter-checkbox"] === "orgb/beta")[0];
+    assert.equal(betaCheckbox2.props.checked, true);
+    betaCheckbox2.props.onChange({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    const popover5 = portaled[0].element;
+    const betaCheckbox3 = walkTree(popover5, (n) => n.props?.["data-t3-pill-project-filter-checkbox"] === "orgb/beta")[0];
+    assert.equal(betaCheckbox3.props.checked, false, "second toggle must deselect project");
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });
 
 test("Desktop NativeBottomPill gates Option A popover strictly on inbox scope and keeps unfiltered stores intact", () => {

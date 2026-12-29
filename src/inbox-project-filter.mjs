@@ -11,6 +11,11 @@ export const INBOX_PROJECT_FILTER_LOCALE_STORAGE_KEY = "t3-infinity.inbox.projec
  * @typedef {"en-GB" | "th"} InboxFilterLocale
  */
 
+export const INBOX_FILTER_LOCALE_OPTIONS = Object.freeze([
+  Object.freeze({ code: "en-GB", flag: "🇬🇧", label: "English (UK)", nativeLabel: "English (UK)" }),
+  Object.freeze({ code: "th", flag: "🇹🇭", label: "ไทย", nativeLabel: "ไทย" }),
+]);
+
 export function resolveInboxFilterLocale(locale) {
   if (typeof locale !== "string") return "en-GB";
   const normalized = locale.trim().toLowerCase().replaceAll("_", "-");
@@ -32,9 +37,12 @@ export const INBOX_PROJECT_FILTER_STRINGS = Object.freeze({
     noMatches: "No matching projects.",
     noProjects: "No projects in inbox.",
     emptyFiltered: "No items match the selected projects.",
+    emptyQuestions: "No open questions in this scope.",
+    emptyApprovals: "No pending approvals in this scope.",
     closeLabel: "Close project filter",
     languageToggle: "ภาษาไทย",
     languageToggleAria: "Switch language to Thai",
+    languageSelectAria: "Select language",
     promptsLabel: "Prompts",
     readyForTestLabel: "Ready for test",
     approvalsLabel: "Approvals",
@@ -50,9 +58,12 @@ export const INBOX_PROJECT_FILTER_STRINGS = Object.freeze({
     noMatches: "ไม่พบโปรเจกต์ที่ตรงกัน",
     noProjects: "ไม่มีโปรเจกต์ในกล่องข้อความ",
     emptyFiltered: "ไม่มีรายการที่ตรงกับโปรเจกต์ที่เลือก",
+    emptyQuestions: "ไม่มีคำถามที่เปิดอยู่ในขอบเขตนี้",
+    emptyApprovals: "ไม่มีการอนุมัติที่รอดำเนินการในขอบเขตนี้",
     closeLabel: "ปิดตัวกรองโปรเจกต์",
     languageToggle: "English (UK)",
     languageToggleAria: "เปลี่ยนภาษาเป็นอังกฤษ (UK)",
+    languageSelectAria: "เลือกภาษา",
     promptsLabel: "คำถาม",
     readyForTestLabel: "พร้อมทดสอบ",
     approvalsLabel: "การอนุมัติ",
@@ -122,17 +133,50 @@ export function buildProjectMonogram(projectKey) {
   return label.slice(0, 2).toUpperCase();
 }
 
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[a-z0-9+/=\s]+$/i;
+
 /**
  * Default URL sanitizer when a caller does not pass `sanitizeProjectIconUrl`.
+ * Only permits safe raster `data:image/*;base64,...` URIs, relative same-origin
+ * paths (`/foo`), and `https:` URLs (optionally restricted to `allowedOrigins`).
  */
-function defaultSanitizeIconUrl(rawUrl) {
+export function sanitizeInboxIconUrl(rawUrl, allowedOrigins = null) {
   if (typeof rawUrl !== "string") return null;
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
-  if (trimmed.startsWith("data:image/")) return trimmed;
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (SAFE_DATA_IMAGE_RE.test(trimmed)) return trimmed;
   if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
-  return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  if (allowedOrigins) {
+    const originsList = allowedOrigins instanceof Set
+      ? [...allowedOrigins]
+      : (Array.isArray(allowedOrigins) ? allowedOrigins : []);
+    if (originsList.length > 0) {
+      const normalized = new Set(
+        originsList
+          .filter((o) => typeof o === "string" && o.trim())
+          .map((o) => {
+            try {
+              return new URL(o.trim()).origin.toLowerCase();
+            } catch {
+              return o.trim().toLowerCase();
+            }
+          }),
+      );
+      if (!normalized.has(parsed.origin.toLowerCase())) return null;
+    }
+  }
+  return parsed.toString();
+}
+
+function defaultSanitizeIconUrl(rawUrl) {
+  return sanitizeInboxIconUrl(rawUrl, null);
 }
 
 /**
@@ -229,16 +273,26 @@ export function buildInboxProjectCatalog(items, options = {}) {
     : null;
 
   const byKey = new Map();
+  const iconMissKeys = new Set();
+  const sanitizeItemIcon = (rawIcon) => (
+    rawIcon
+      ? (typeof options.sanitizeIconUrl === "function"
+        ? options.sanitizeIconUrl(rawIcon)
+        : defaultSanitizeIconUrl(rawIcon))
+      : null
+  );
   const ensureEntry = (rawKey, rawName = null, rawIcon = null) => {
     const display = normalizeInboxProjectDisplay(rawKey);
     const canonical = canonicalizeProjectKey(rawKey);
     if (!display || !canonical) return null;
     let entry = byKey.get(canonical);
     if (!entry) {
-      const iconUrl = (rawIcon && typeof options.sanitizeIconUrl === "function"
-        ? options.sanitizeIconUrl(rawIcon)
-        : (rawIcon ? defaultSanitizeIconUrl(rawIcon) : null))
-        ?? resolveIcon(display);
+      const explicitIcon = sanitizeItemIcon(rawIcon);
+      let iconUrl = explicitIcon;
+      if (!iconUrl && !iconMissKeys.has(canonical)) {
+        iconUrl = resolveIcon(display) ?? null;
+        if (!iconUrl) iconMissKeys.add(canonical);
+      }
       const nameCandidate = normalizeInboxProjectDisplay(rawName)
         ?? (fallbackNames ? normalizeInboxProjectDisplay(fallbackNames[display] ?? fallbackNames[canonical]) : null);
       entry = {
@@ -259,15 +313,18 @@ export function buildInboxProjectCatalog(items, options = {}) {
       if (!isCanonicalOwnerRepo(entry.displayKey) && isCanonicalOwnerRepo(display)) {
         entry.displayKey = display;
         entry.shortLabel = formatShortProjectLabel(display) ?? display;
+        iconMissKeys.delete(canonical);
       }
       if (!entry.projectName && rawName) {
         entry.projectName = normalizeInboxProjectDisplay(rawName);
       }
       if (!entry.iconUrl) {
-        const iconUrl = (rawIcon && typeof options.sanitizeIconUrl === "function"
-          ? options.sanitizeIconUrl(rawIcon)
-          : (rawIcon ? defaultSanitizeIconUrl(rawIcon) : null))
-          ?? resolveIcon(entry.displayKey);
+        const explicitIcon = sanitizeItemIcon(rawIcon);
+        let iconUrl = explicitIcon;
+        if (!iconUrl && !iconMissKeys.has(canonical)) {
+          iconUrl = resolveIcon(entry.displayKey) ?? null;
+          if (!iconUrl) iconMissKeys.add(canonical);
+        }
         if (iconUrl) entry.iconUrl = iconUrl;
       }
     }
