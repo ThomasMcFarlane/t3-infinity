@@ -33,6 +33,7 @@ export type PillCopy = {
   hideDetails: string;
   tabRunning: string;
   tabWaiting: string;
+  tabReadyForTest: string;
   tabQuestions: string;
   tabApprovals: string;
   all: (n: number) => string;
@@ -77,6 +78,7 @@ const COPY: Record<PillLocale, PillCopy> = {
     hideDetails: "▾ Hide details",
     tabRunning: "Running",
     tabWaiting: "Waiting",
+    tabReadyForTest: "Ready for test",
     tabQuestions: "Questions",
     tabApprovals: "Approvals",
     all: (n) => `All (${n})`,
@@ -119,6 +121,7 @@ const COPY: Record<PillLocale, PillCopy> = {
     hideDetails: "▾ ซ่อนรายละเอียด",
     tabRunning: "กำลังทำงาน",
     tabWaiting: "กำลังรอ",
+    tabReadyForTest: "พร้อมทดสอบ",
     tabQuestions: "คำถาม",
     tabApprovals: "รออนุมัติ",
     all: (n) => `ทั้งหมด (${n})`,

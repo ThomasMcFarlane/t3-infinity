@@ -2063,3 +2063,50 @@ test("mo-z8x8s9: SSH, Keywarden, pod_raise, and access_approval cards classify a
     assert.equal(isApprovalQuestion(payload), false, `Expected ${payload.id} to stay in Questions`);
   }
 });
+
+test("mo-2lajwd: sign_off items never leak into Approvals via title or host_context heuristics, while structured approvals stay", () => {
+  const signOffWithApprovalTitle = {
+    id: "q-signoff-title",
+    kind: "sign_off",
+    title: "Access approval: new flow",
+    prompts: [{
+      id: "decision",
+      prompt: "Sign off on the new flow?",
+      allow_free_text: false,
+      options: [
+        { id: "approve", label: "Approve" },
+        { id: "reject", label: "Reject" },
+      ],
+    }],
+  };
+  const signOffWithAgentAccessContext = {
+    id: "q-signoff-agent-access",
+    kind: "sign_off",
+    title: "Approval request: verify UI",
+    host_context: { source: "agent-access" },
+    prompts: [{
+      id: "decision",
+      prompt: "Verify the access UI",
+      allow_free_text: false,
+      options: [
+        { id: "approve", label: "Approve" },
+        { id: "reject", label: "Reject" },
+      ],
+    }],
+  };
+  const structuredApproval = {
+    id: "q-structured-approval",
+    kind: "sign_off",
+    title: "Approve production deploy",
+    approval: {
+      title: "Production deploy",
+      action: "deploy",
+      status: "pending",
+    },
+    prompts: [],
+  };
+
+  assert.equal(isApprovalQuestion(signOffWithApprovalTitle), false);
+  assert.equal(isApprovalQuestion(signOffWithAgentAccessContext), false);
+  assert.equal(isApprovalQuestion(structuredApproval), true);
+});

@@ -518,7 +518,8 @@ test("Desktop NativeBottomPill gates Option A popover strictly on inbox scope an
   assert.match(pillSource, /data-t3-pill-project-filter-checkbox/);
   assert.match(pillSource, /resolveStrictCanonicalProjectIconUrl/);
   assert.match(pillSource, /setInboxProjectPopoverOpen\(false\)/);
-  assert.match(pillSource, /visibleRegularQuestions/);
+  assert.match(pillSource, /visibleReadyForTestQuestions/);
+  assert.match(pillSource, /visibleNonRftQuestions/);
   assert.match(pillSource, /visibleEnrichedHostApprovals/);
   assert.match(pillSource, /visibleMomentoApprovals/);
   // Unfiltered arrays remain passed to attention sync.
@@ -627,9 +628,9 @@ test("Desktop portalled popover renders real icon img and monogram badge cleanly
 
 test("Desktop direct-open to filtered-out question or approval renders detail view instead of empty state", () => {
   const pillSource = fs.readFileSync(path.join(repoRoot, "src/native-bottom-pill.mjs"), "utf8");
-  assert.match(pillSource, /if \(!selectedInputQuestion && visibleRegularQuestions\.length === 0\)/);
+  assert.match(pillSource, /if \(!tabSelectedQuestion && tabQuestions\.length === 0\)/);
   assert.match(pillSource, /if \(!selectedApprovalEntry && totalApprovalCards === 0\)/);
-  assert.match(pillSource, /pillCopy\.all\(visibleRegularQuestions\.length\)/);
+  assert.match(pillSource, /pillCopy\.all\(tabQuestions\.length\)/);
 
   // Behavioral check: open a specific question and approval directly while an unrelated project filter is active.
   const host = makeMiniReact();

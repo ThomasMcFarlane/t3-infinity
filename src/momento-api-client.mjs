@@ -428,6 +428,7 @@ function hasApprovalPromptSignal(question) {
 export function isApprovalQuestion(question) {
   if (!question || typeof question !== "object") return false;
   if (question.approval != null) return true;
+  if (isReadyForTestQuestion(question)) return false;
   const kind = typeof question.kind === "string" ? question.kind.trim().toLowerCase() : "";
   const hasStructuredMark =
     APPROVAL_HOST_CONTEXT_KINDS.has(kind)

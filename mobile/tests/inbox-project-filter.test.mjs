@@ -32,11 +32,13 @@ test("Android InfinityPill gates Option A Projects button/picker strictly on inb
     "utf8",
   );
   assert.match(source, /const isInboxPill = isInboxFilterScope\(widgetScope\);/);
-  assert.match(source, /const showInboxFilterHeader = Boolean\(\s*isInboxPill && current && !selected && \(current\.tab === "input" \|\| current\.tab === "approval"\),/);
+  assert.match(source, /const showInboxFilterHeader = Boolean\(\s*isInboxPill && current && !selected && \(current\.tab === "ready_for_test" \|\| current\.tab === "input" \|\| current\.tab === "approval"\),/);
   assert.match(source, /readPersistedInboxProjectFilter\(Storage\)/);
   assert.match(source, /writePersistedInboxProjectFilter\(Storage, next\)/);
   assert.match(source, /filterStrings\.projectsButtonCount/);
-  assert.match(source, /filterStrings\.emptyFiltered/);
+  assert.match(source, /filterStrings\.emptyQuestionsFiltered/);
+  assert.match(source, /filterStrings\.emptyReadyForTestFiltered/);
+  assert.match(source, /filterStrings\.clearProjectFilterButton/);
   // No redundant top tab bar in Android modal.
   assert.doesNotMatch(source, /accessibilityRole="tablist"/);
 });
@@ -67,9 +69,9 @@ test("Android InfinityPill avoids infinite render when filter empties open tab, 
   );
   // Regression checks for Blocker 3, Blocker 4, Should Fix 6, Should Fix 7.
   assert.match(pillSource, /drawer\.selected === undefined && drawer\.all === undefined \? drawer : \{ tab: drawer\.tab \}/);
-  assert.match(pillSource, /visibleCounts=\{hasActiveProjectFilter \? unfilteredCounts : undefined\}/);
+  assert.match(pillSource, /counts=\{unfilteredCounts\}/);
   assert.match(pillSource, /hasActiveProjectFilter \? unfilteredCounts : counts/);
-  assert.match(barSource, /const availability = visibleCounts \? visibleCounts\[tab\] : counts\[tab\];/);
+  assert.match(barSource, /if \(counts\[tab\] <= 0\) return null;/);
   assert.match(pillSource, /q\.project_key \?\? q\.project \?\? ""/);
   assert.doesNotMatch(pillSource, /q\.project \|\| "Momento"/);
   assert.doesNotMatch(pillSource, /resolveProjectKey\(\{ \.\.\.props, scope: widgetScope \}\) \?\? "T3"/);

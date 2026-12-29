@@ -171,8 +171,9 @@ test("CSS implements Option C keyline classes using unmodified --ast-* palette t
   assert.match(css, /min-width:\s*0/);
 });
 
-test("Desktop Ready-for-Test tab count respects the active #237 project filter (visibleRegularQuestions)", () => {
+test("Desktop Ready-for-Test tab uses a separate unfiltered pill segment and filtered popup list (mo-2lajwd)", () => {
   const src = readFileSync(new URL("../src/native-bottom-pill.mjs", import.meta.url), "utf8");
-  assert.match(src, /const rftCount = visibleRegularQuestions\.filter\(\(item\) => isReadyForTestQuestion\(item\)\)\.length;/);
-  assert.doesNotMatch(src, /const rftCount = regularQuestions\.filter\(/);
+  assert.match(src, /const rftCount = visibleReadyForTestQuestions\.length;/);
+  assert.match(src, /const unfilteredRftCount = readyForTestQuestions\.length;/);
+  assert.match(src, /"data-t3-pill-rft-count": String\(unfilteredRftCount\)/);
 });
