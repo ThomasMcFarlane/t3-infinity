@@ -5354,6 +5354,7 @@ function HostedInsetVoiceDock({
 export function ComposerWidgetSlot({
   React,
   jsx,
+  createPortal = null,
   chatKey = null,
   environmentId = null,
   threadId = null,
@@ -6200,6 +6201,7 @@ export function ComposerWidgetSlot({
       const nativeNode = jsx(NativeBottomPill, {
         React,
         jsx,
+        createPortal,
         widgetId,
         momentoOrigin: extractMomentoOriginFromWidget(widget),
         // Keep host work out of the shared context sent to embedded widgets.
