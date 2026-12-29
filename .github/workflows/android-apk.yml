@@ -230,14 +230,32 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: android-apk
-      - name: Publish the verified APK and checksum
+      - name: Publish the verified APK, checksum, and Ed25519 signature
         env:
           GH_TOKEN: ${{ github.token }}
+          ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64: ${{ secrets.ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64 }}
         run: |
           sha256sum --check T3-Infinity.apk.sha256
+          assets=(T3-Infinity.apk T3-Infinity.apk.sha256)
+          if [[ -n "$ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64" ]]; then
+            key_file=$(mktemp)
+            digest_file=$(mktemp)
+            sig_bin=$(mktemp)
+            trap 'rm -f "$key_file" "$digest_file" "$sig_bin"' EXIT
+            printf '%s' "$ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64" | base64 --decode > "$key_file"
+            # Signed payload: raw 32-byte SHA-256 digest of T3-Infinity.apk (matches T3SelfUpdateModule.kt).
+            openssl dgst -sha256 -binary T3-Infinity.apk > "$digest_file"
+            openssl pkeyutl -sign -rawin -inkey "$key_file" -in "$digest_file" -out "$sig_bin"
+            test "$(wc -c < "$sig_bin")" -eq 64
+            base64 -w0 "$sig_bin" > T3-Infinity.apk.sig
+            printf '\n' >> T3-Infinity.apk.sig
+            assets+=(T3-Infinity.apk.sig)
+          else
+            echo "::warning::ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64 is not configured; skipping T3-Infinity.apk.sig."
+          fi
           tag="android-build-$GITHUB_RUN_NUMBER"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
-          gh release create "$tag" T3-Infinity.apk T3-Infinity.apk.sha256 \
+          gh release create "$tag" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "T3 Infinity for Android · $tag" --prerelease \
             --notes "Unofficial fork of T3 Code. T3 Tools, Inc. does not endorse, maintain or have any affiliation with this app. Development certificate. Install only from a trusted source."

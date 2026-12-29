@@ -16,4 +16,5 @@ android {
 dependencies {
   implementation project(':expo-modules-core')
   implementation 'androidx.core:core:1.17.0'
+  implementation 'com.google.crypto.tink:tink-android:1.15.0'
 }

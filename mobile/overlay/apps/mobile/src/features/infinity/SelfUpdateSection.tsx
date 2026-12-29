@@ -7,7 +7,9 @@ import { useSelfUpdate } from "./selfUpdate";
 import {
   formatBytes,
   formatVersionLabel,
+  getSelfUpdateErrorMessage,
   getSelfUpdateStrings,
+  shouldRetryDownload,
   type SelfUpdateLocale,
 } from "./selfUpdateLogic";
 
@@ -27,7 +29,11 @@ export function SelfUpdateSection() {
   const update = useSelfUpdate({ autoCheck: false });
   const strings = getSelfUpdateStrings(update.locale);
 
-  const versionText = formatVersionLabel(update.installedVersionName, update.installedVersionCode);
+  const versionText = formatVersionLabel(
+    update.installedVersionName,
+    update.installedVersionCode,
+    update.locale,
+  );
   const lastCheckedFormatted = formatLastChecked(update.lastCheckedAt, update.locale);
   const lastCheckedText = lastCheckedFormatted
     ? strings.lastCheckedAt(lastCheckedFormatted)
@@ -49,10 +55,10 @@ export function SelfUpdateSection() {
         ? formatBytes(update.progress.bytesWritten, update.locale)
         : "";
 
-  const errorText =
-    update.errorCode === "ERR_CHECKSUM_MISMATCH"
-      ? strings.errorChecksumMismatch
-      : update.errorMessage || strings.errorGeneric;
+  // F6: Always map error codes to localised strings so raw English messages never shadow Thai.
+  const errorText = getSelfUpdateErrorMessage(update.errorCode, update.locale);
+  const retryDownloads =
+    update.status === "error" && shouldRetryDownload(update.errorCode, update.candidate !== null);
 
   const languageSwitcher = (
     <View
@@ -158,7 +164,7 @@ export function SelfUpdateSection() {
             </View>
 
             {update.status === "downloading" ? (
-              <View className="gap-1.5">
+              <View className="gap-2">
                 <View className="h-2 w-full overflow-hidden rounded-full bg-input-border/60">
                   <View
                     className="h-full rounded-full bg-foreground"
@@ -178,6 +184,18 @@ export function SelfUpdateSection() {
                     <Text className="text-xs text-foreground-muted">{progressBytesText}</Text>
                   ) : null}
                 </View>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={update.cancelDownload}
+                  className="items-center rounded-xl border border-input-border bg-surface px-4 py-2"
+                >
+                  <Text
+                    className="text-center font-t3-medium text-xs text-foreground"
+                    style={{ flexShrink: 1, minWidth: 0 }}
+                  >
+                    {strings.cancelButton}
+                  </Text>
+                </Pressable>
               </View>
             ) : null}
 
@@ -298,9 +316,7 @@ export function SelfUpdateSection() {
             accessibilityRole="button"
             disabled={busy}
             onPress={() =>
-              void (update.status === "error" && update.candidate
-                ? update.downloadAndInstall()
-                : update.checkForUpdate())
+              void (retryDownloads ? update.downloadAndInstall() : update.checkForUpdate())
             }
             className={`min-w-0 flex-row items-center justify-center gap-2 rounded-xl border border-input-border bg-subtle px-4 py-2.5 ${busy ? "opacity-60" : ""}`}
           >

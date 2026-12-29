@@ -4,16 +4,21 @@
  */
 
 export const GITHUB_RELEASES_URL =
-  "https://api.github.com/repos/ThomasMcFarlane/t3-infinity/releases?per_page=15";
+  "https://api.github.com/repos/ThomasMcFarlane/t3-infinity/releases?per_page=100";
+export const PINNED_RELEASE_DOWNLOAD_PREFIX = "/ThomasMcFarlane/t3-infinity/releases/download/";
 export const APK_ASSET_NAME = "T3-Infinity.apk";
 export const SHA256_ASSET_NAME = "T3-Infinity.apk.sha256";
+export const SIG_ASSET_NAME = "T3-Infinity.apk.sig";
 export const TRUSTED_RELEASE_HOSTS: ReadonlySet<string> = new Set([
   "github.com",
   "objects.githubusercontent.com",
   "release-assets.githubusercontent.com",
 ]);
+export const MAX_ANDROID_VERSION_CODE = 2_147_483_647;
 export const DEFAULT_CHECK_TIMEOUT_MS = 10_000;
 export const AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+export const FAILED_CHECK_RETRY_INTERVAL_MS = 30 * 60 * 1000;
+export const PERIODIC_CHECK_POLL_INTERVAL_MS = 30 * 60 * 1000;
 
 const ANDROID_BUILD_TAG_RE = /^android-build-(\d+)$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
@@ -55,7 +60,13 @@ export interface UpdateCandidate {
   readonly apkUrl: string;
   readonly apkSizeBytes: number | null;
   readonly sha256Url: string;
+  readonly sigUrl: string;
   readonly releaseUrl: string | null;
+}
+
+export interface PersistedVerifiedApk {
+  readonly path: string;
+  readonly versionCode: number;
 }
 
 export interface SelfUpdateProgress {
@@ -78,6 +89,17 @@ export function isTrustedReleaseUrl(rawUrl: string | undefined | null): rawUrl i
   }
 }
 
+export function isPinnedReleaseDownloadUrl(rawUrl: string | undefined | null): rawUrl is string {
+  if (!isTrustedReleaseUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname.toLowerCase() !== "github.com") return false;
+    return parsed.pathname.startsWith(PINNED_RELEASE_DOWNLOAD_PREFIX);
+  } catch {
+    return false;
+  }
+}
+
 export function parseBuildVersionCode(tagName: string | undefined | null): number | null {
   if (typeof tagName !== "string") return null;
   const match = ANDROID_BUILD_TAG_RE.exec(tagName.trim());
@@ -85,9 +107,20 @@ export function parseBuildVersionCode(tagName: string | undefined | null): numbe
   const raw = match[1];
   if (!raw) return null;
   const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) return null;
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > MAX_ANDROID_VERSION_CODE) {
+    return null;
+  }
   if (String(parsed) !== raw) return null;
   return parsed;
+}
+
+export function isValidVersionCode(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value > 0 &&
+    value <= MAX_ANDROID_VERSION_CODE
+  );
 }
 
 export function compareVersionCodes(
@@ -102,13 +135,14 @@ export function selectLatestUpdate(
   installedVersionCode: number,
 ): UpdateCandidate | null {
   if (!Array.isArray(releases)) return null;
-  const baseline = Number.isFinite(installedVersionCode) ? installedVersionCode : 0;
+  // Fail closed when the installed versionCode is unknown or invalid.
+  if (!isValidVersionCode(installedVersionCode)) return null;
   let best: UpdateCandidate | null = null;
 
   for (const release of releases) {
     if (!release || release.draft === true) continue;
     const versionCode = parseBuildVersionCode(release.tag_name);
-    if (versionCode === null || versionCode <= baseline) continue;
+    if (versionCode === null || versionCode <= installedVersionCode) continue;
     if (best !== null && versionCode <= best.versionCode) continue;
 
     const assets: readonly GitHubReleaseAsset[] = Array.isArray(release.assets)
@@ -116,9 +150,11 @@ export function selectLatestUpdate(
       : [];
     const apkAsset = assets.find((asset: GitHubReleaseAsset) => asset?.name === APK_ASSET_NAME);
     const shaAsset = assets.find((asset: GitHubReleaseAsset) => asset?.name === SHA256_ASSET_NAME);
-    if (!apkAsset || !shaAsset) continue;
-    if (!isTrustedReleaseUrl(apkAsset.browser_download_url)) continue;
-    if (!isTrustedReleaseUrl(shaAsset.browser_download_url)) continue;
+    const sigAsset = assets.find((asset: GitHubReleaseAsset) => asset?.name === SIG_ASSET_NAME);
+    if (!apkAsset || !shaAsset || !sigAsset) continue;
+    if (!isPinnedReleaseDownloadUrl(apkAsset.browser_download_url)) continue;
+    if (!isPinnedReleaseDownloadUrl(shaAsset.browser_download_url)) continue;
+    if (!isPinnedReleaseDownloadUrl(sigAsset.browser_download_url)) continue;
 
     const tagName = release.tag_name!.trim();
     const title =
@@ -142,11 +178,82 @@ export function selectLatestUpdate(
       apkUrl: apkAsset.browser_download_url,
       apkSizeBytes,
       sha256Url: shaAsset.browser_download_url,
+      sigUrl: sigAsset.browser_download_url,
       releaseUrl,
     };
   }
 
   return best;
+}
+
+export function parsePersistedCandidate(raw: string | null | undefined): UpdateCandidate | null {
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return null;
+    const versionCode = parsed.versionCode;
+    if (!isValidVersionCode(versionCode)) return null;
+    const tagName = typeof parsed.tagName === "string" ? parsed.tagName.trim() : "";
+    if (parseBuildVersionCode(tagName) !== versionCode) return null;
+    const apkUrl = typeof parsed.apkUrl === "string" ? parsed.apkUrl : "";
+    const sha256Url = typeof parsed.sha256Url === "string" ? parsed.sha256Url : "";
+    const sigUrl = typeof parsed.sigUrl === "string" ? parsed.sigUrl : "";
+    if (
+      !isPinnedReleaseDownloadUrl(apkUrl) ||
+      !isPinnedReleaseDownloadUrl(sha256Url) ||
+      !isPinnedReleaseDownloadUrl(sigUrl)
+    ) {
+      return null;
+    }
+    const title =
+      typeof parsed.title === "string" && parsed.title.trim() !== "" ? parsed.title.trim() : tagName;
+    const publishedAt =
+      typeof parsed.publishedAt === "string" && parsed.publishedAt.trim() !== ""
+        ? parsed.publishedAt
+        : null;
+    const apkSizeBytes =
+      typeof parsed.apkSizeBytes === "number" &&
+      Number.isFinite(parsed.apkSizeBytes) &&
+      parsed.apkSizeBytes > 0
+        ? parsed.apkSizeBytes
+        : null;
+    const releaseUrl =
+      typeof parsed.releaseUrl === "string" && isTrustedReleaseUrl(parsed.releaseUrl)
+        ? parsed.releaseUrl
+        : null;
+
+    return {
+      versionCode,
+      tagName,
+      title,
+      publishedAt,
+      apkUrl,
+      apkSizeBytes,
+      sha256Url,
+      sigUrl,
+      releaseUrl,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function parsePersistedVerifiedApk(
+  raw: string | null | undefined,
+): PersistedVerifiedApk | null {
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return null;
+    if (typeof parsed.path !== "string" || parsed.path.trim() === "") return null;
+    if (!isValidVersionCode(parsed.versionCode)) return null;
+    return {
+      path: parsed.path,
+      versionCode: parsed.versionCode,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function parseSha256Sum(
@@ -193,10 +300,26 @@ export function shouldAutoCheck(
   lastCheckedAtMs: number | null | undefined,
   nowMs: number,
   intervalMs = AUTO_CHECK_INTERVAL_MS,
+  lastFailedAtMs: number | null | undefined = null,
+  failedRetryIntervalMs = FAILED_CHECK_RETRY_INTERVAL_MS,
 ): boolean {
+  if (typeof lastFailedAtMs === "number" && Number.isFinite(lastFailedAtMs)) {
+    if (nowMs >= lastFailedAtMs && nowMs - lastFailedAtMs < failedRetryIntervalMs) {
+      return false;
+    }
+  }
   if (typeof lastCheckedAtMs !== "number" || !Number.isFinite(lastCheckedAtMs)) return true;
   if (nowMs < lastCheckedAtMs) return true;
   return nowMs - lastCheckedAtMs >= intervalMs;
+}
+
+export function shouldRetryDownload(
+  errorCode: string | null | undefined,
+  hasCandidate: boolean,
+): boolean {
+  if (!hasCandidate || !errorCode) return false;
+  if (errorCode === "ERR_CHECK_FAILED" || errorCode === "ERR_VERSION_UNKNOWN") return false;
+  return true;
 }
 
 export function isBannerDismissed(
@@ -225,9 +348,15 @@ export function formatBytes(bytes: number | null | undefined, locale: SelfUpdate
   return `${formatter.format(bytes / (1024 * 1024))} MB`;
 }
 
-export function formatVersionLabel(versionName: string, versionCode: number | null): string {
+export function formatVersionLabel(
+  versionName: string,
+  versionCode: number | null,
+  locale: SelfUpdateLocale = "en-GB",
+): string {
   if (versionCode !== null && Number.isFinite(versionCode) && versionCode > 0) {
-    return `${versionName} (build ${versionCode})`;
+    return locale === "th"
+      ? `${versionName} (บิลด์ ${versionCode})`
+      : `${versionName} (build ${versionCode})`;
   }
   return versionName;
 }
@@ -250,6 +379,7 @@ export interface SelfUpdateStrings {
   readonly updateAvailableTitle: (tagName: string) => string;
   readonly updateAvailableSubtitle: (versionCode: number, sizeText: string) => string;
   readonly downloadAndInstallButton: string;
+  readonly cancelButton: string;
   readonly downloadingLabel: (percent: number | null) => string;
   readonly verifyingLabel: string;
   readonly readyToInstallLabel: string;
@@ -259,7 +389,26 @@ export interface SelfUpdateStrings {
   readonly openSettingsButton: string;
   readonly retryButton: string;
   readonly errorGeneric: string;
+  readonly errorCheckFailed: string;
+  readonly errorDownloadFailed: string;
+  readonly errorInstallFailed: string;
   readonly errorChecksumMismatch: string;
+  readonly errorSignatureMissing: string;
+  readonly errorSignatureInvalid: string;
+  readonly errorSignatureKeyUnconfigured: string;
+  readonly errorUntrustedUrl: string;
+  readonly errorInvalidChecksum: string;
+  readonly errorInvalidApk: string;
+  readonly errorPackageMismatch: string;
+  readonly errorVersionMismatch: string;
+  readonly errorDowngradeBlocked: string;
+  readonly errorVersionUnknown: string;
+  readonly errorInsufficientSpace: string;
+  readonly errorFileTooLarge: string;
+  readonly errorDownloadTimeout: string;
+  readonly errorDownloadCancelled: string;
+  readonly errorDownloadBusy: string;
+  readonly errorFileMissing: string;
   readonly errorUnavailable: string;
   readonly bannerTitle: (tagName: string) => string;
   readonly bannerAction: string;
@@ -281,6 +430,7 @@ const EN_GB_STRINGS: SelfUpdateStrings = {
   updateAvailableSubtitle: (versionCode, sizeText) =>
     sizeText ? `Build ${versionCode} · ${sizeText}` : `Build ${versionCode}`,
   downloadAndInstallButton: "Download & Install",
+  cancelButton: "Cancel",
   downloadingLabel: (percent) =>
     percent === null ? "Downloading update…" : `Downloading update… ${percent}%`,
   verifyingLabel: "Verifying SHA-256 checksum…",
@@ -292,7 +442,26 @@ const EN_GB_STRINGS: SelfUpdateStrings = {
   openSettingsButton: "Allow app installs",
   retryButton: "Retry",
   errorGeneric: "Could not complete the update check or download.",
+  errorCheckFailed: "Could not check for updates. Check your connection and try again.",
+  errorDownloadFailed: "Could not download the update. Please try again.",
+  errorInstallFailed: "Could not open the Android installer. Please try again.",
   errorChecksumMismatch: "Checksum mismatch. The downloaded file was deleted for safety.",
+  errorSignatureMissing: "The release signature file is missing. The update was blocked.",
+  errorSignatureInvalid: "Invalid Ed25519 signature. The downloaded file was deleted for safety.",
+  errorSignatureKeyUnconfigured: "Update signature verification key is not configured in this build.",
+  errorUntrustedUrl: "Blocked an untrusted download URL.",
+  errorInvalidChecksum: "The release checksum file is invalid or missing.",
+  errorInvalidApk: "The downloaded file is not a valid Android APK and was deleted.",
+  errorPackageMismatch: "The downloaded APK does not match this app and was deleted.",
+  errorVersionMismatch: "The downloaded APK version does not match the release and was deleted.",
+  errorDowngradeBlocked: "Blocked an update that is not newer than the installed build.",
+  errorVersionUnknown: "Could not read the installed app version.",
+  errorInsufficientSpace: "Not enough free storage space to download and install this update.",
+  errorFileTooLarge: "The update file exceeded the maximum allowed size.",
+  errorDownloadTimeout: "The update download timed out. Please try again.",
+  errorDownloadCancelled: "Update download cancelled.",
+  errorDownloadBusy: "Another update download is already in progress.",
+  errorFileMissing: "The verified APK file is no longer available. Please download again.",
   errorUnavailable: "In-app updates are available only on Android.",
   bannerTitle: (tagName) => `New build available: ${tagName}`,
   bannerAction: "View",
@@ -314,6 +483,7 @@ const TH_STRINGS: SelfUpdateStrings = {
   updateAvailableSubtitle: (versionCode, sizeText) =>
     sizeText ? `บิลด์ ${versionCode} · ${sizeText}` : `บิลด์ ${versionCode}`,
   downloadAndInstallButton: "ดาวน์โหลดและติดตั้ง",
+  cancelButton: "ยกเลิก",
   downloadingLabel: (percent) =>
     percent === null ? "กำลังดาวน์โหลดอัปเดต…" : `กำลังดาวน์โหลดอัปเดต… ${percent}%`,
   verifyingLabel: "กำลังตรวจสอบค่า SHA-256…",
@@ -325,7 +495,26 @@ const TH_STRINGS: SelfUpdateStrings = {
   openSettingsButton: "อนุญาตการติดตั้งแอป",
   retryButton: "ลองอีกครั้ง",
   errorGeneric: "ไม่สามารถตรวจสอบหรือดาวน์โหลดอัปเดตได้",
+  errorCheckFailed: "ไม่สามารถตรวจสอบอัปเดตได้ กรุณาตรวจสอบการเชื่อมต่อแล้วลองอีกครั้ง",
+  errorDownloadFailed: "ไม่สามารถดาวน์โหลดอัปเดตได้ กรุณาลองอีกครั้ง",
+  errorInstallFailed: "ไม่สามารถเปิดตัวติดตั้งของ Android ได้ กรุณาลองอีกครั้ง",
   errorChecksumMismatch: "ค่าตรวจสอบ SHA-256 ไม่ตรงกัน ระบบลบไฟล์ที่ดาวน์โหลดออกแล้วเพื่อความปลอดภัย",
+  errorSignatureMissing: "ไม่พบไฟล์ลายเซ็นดิจิทัลของรีลีส ระบบบล็อกการอัปเดตแล้ว",
+  errorSignatureInvalid: "ลายเซ็นดิจิทัล Ed25519 ไม่ถูกต้อง ระบบลบไฟล์ที่ดาวน์โหลดออกแล้วเพื่อความปลอดภัย",
+  errorSignatureKeyUnconfigured: "ยังไม่ได้ตั้งค่าคีย์สาธารณะสำหรับตรวจสอบลายเซ็นอัปเดตในบิลด์นี้",
+  errorUntrustedUrl: "ระบบบล็อกลิงก์ดาวน์โหลดที่ไม่น่าเชื่อถือ",
+  errorInvalidChecksum: "ไฟล์ตรวจสอบ SHA-256 ไม่ถูกต้องหรือไม่ครบถ้วน",
+  errorInvalidApk: "ไฟล์ที่ดาวน์โหลดไม่ใช่ไฟล์ APK ที่ถูกต้อง ระบบลบออกแล้ว",
+  errorPackageMismatch: "แพ็กเกจของไฟล์ APK ไม่ตรงกับแอปนี้ ระบบลบออกแล้ว",
+  errorVersionMismatch: "เวอร์ชันของไฟล์ APK ไม่ตรงกับรีลีสที่เลือก ระบบลบออกแล้ว",
+  errorDowngradeBlocked: "ระบบบล็อกอัปเดตที่มีเวอร์ชันไม่ใหม่กว่าเวอร์ชันที่ติดตั้ง",
+  errorVersionUnknown: "ไม่สามารถอ่านเวอร์ชันของแอปที่ติดตั้งอยู่ได้",
+  errorInsufficientSpace: "พื้นที่จัดเก็บไม่เพียงพอสำหรับดาวน์โหลดและติดตั้งอัปเดตนี้",
+  errorFileTooLarge: "ไฟล์อัปเดตมีขนาดเกินขีดจำกัดที่อนุญาต",
+  errorDownloadTimeout: "การดาวน์โหลดอัปเดตหมดเวลา กรุณาลองอีกครั้ง",
+  errorDownloadCancelled: "ยกเลิกการดาวน์โหลดอัปเดตแล้ว",
+  errorDownloadBusy: "มีการดาวน์โหลดอัปเดตอื่นกำลังทำงานอยู่",
+  errorFileMissing: "ไม่พบไฟล์ APK ที่ตรวจสอบแล้ว กรุณาดาวน์โหลดใหม่อีกครั้ง",
   errorUnavailable: "การอัปเดตในแอปใช้งานได้เฉพาะบน Android เท่านั้น",
   bannerTitle: (tagName) => `มีบิลด์ใหม่: ${tagName}`,
   bannerAction: "ดู",
@@ -339,12 +528,66 @@ export function getSelfUpdateStrings(locale: SelfUpdateLocale): SelfUpdateString
   return locale === "th" ? TH_STRINGS : EN_GB_STRINGS;
 }
 
+export function getSelfUpdateErrorMessage(
+  errorCode: string | null | undefined,
+  locale: SelfUpdateLocale,
+): string {
+  const strings = getSelfUpdateStrings(locale);
+  switch (errorCode) {
+    case "ERR_CHECK_FAILED":
+      return strings.errorCheckFailed;
+    case "ERR_DOWNLOAD_FAILED":
+      return strings.errorDownloadFailed;
+    case "ERR_INSTALL_FAILED":
+      return strings.errorInstallFailed;
+    case "ERR_CHECKSUM_MISMATCH":
+      return strings.errorChecksumMismatch;
+    case "ERR_SIGNATURE_MISSING":
+      return strings.errorSignatureMissing;
+    case "ERR_SIGNATURE_INVALID":
+      return strings.errorSignatureInvalid;
+    case "ERR_SIGNATURE_KEY_UNCONFIGURED":
+      return strings.errorSignatureKeyUnconfigured;
+    case "ERR_UNTRUSTED_URL":
+      return strings.errorUntrustedUrl;
+    case "ERR_INVALID_CHECKSUM":
+      return strings.errorInvalidChecksum;
+    case "ERR_INVALID_APK":
+      return strings.errorInvalidApk;
+    case "ERR_PACKAGE_MISMATCH":
+      return strings.errorPackageMismatch;
+    case "ERR_VERSION_MISMATCH":
+      return strings.errorVersionMismatch;
+    case "ERR_DOWNGRADE_BLOCKED":
+      return strings.errorDowngradeBlocked;
+    case "ERR_VERSION_UNKNOWN":
+      return strings.errorVersionUnknown;
+    case "ERR_INSUFFICIENT_SPACE":
+      return strings.errorInsufficientSpace;
+    case "ERR_FILE_TOO_LARGE":
+      return strings.errorFileTooLarge;
+    case "ERR_DOWNLOAD_TIMEOUT":
+      return strings.errorDownloadTimeout;
+    case "ERR_DOWNLOAD_CANCELLED":
+      return strings.errorDownloadCancelled;
+    case "ERR_DOWNLOAD_BUSY":
+      return strings.errorDownloadBusy;
+    case "ERR_FILE_MISSING":
+      return strings.errorFileMissing;
+    default:
+      return strings.errorGeneric;
+  }
+}
+
 export async function fetchLatestUpdate(params: {
   readonly installedVersionCode: number;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
   readonly releasesUrl?: string;
 }): Promise<UpdateCandidate | null> {
+  if (!isValidVersionCode(params.installedVersionCode)) {
+    throw new Error("Installed app versionCode is unknown or invalid.");
+  }
   const fetchFn = params.fetchImpl ?? globalThis.fetch;
   const timeoutMs = params.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
   const url = params.releasesUrl ?? GITHUB_RELEASES_URL;
@@ -378,8 +621,8 @@ export async function fetchExpectedSha256(params: {
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
 }): Promise<string> {
-  if (!isTrustedReleaseUrl(params.sha256Url)) {
-    throw new Error("Checksum URL is not an allowed HTTPS GitHub release host.");
+  if (!isPinnedReleaseDownloadUrl(params.sha256Url)) {
+    throw new Error("Checksum URL is not a pinned HTTPS GitHub release download URL.");
   }
   const fetchFn = params.fetchImpl ?? globalThis.fetch;
   const timeoutMs = params.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
@@ -389,6 +632,7 @@ export async function fetchExpectedSha256(params: {
   try {
     const response = await fetchFn(params.sha256Url, {
       method: "GET",
+      redirect: "error",
       headers: {
         Accept: "text/plain",
         "User-Agent": "T3-Infinity-Android",

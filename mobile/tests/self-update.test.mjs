@@ -4,21 +4,31 @@ import { readFileSync } from "node:fs";
 import {
   APK_ASSET_NAME,
   AUTO_CHECK_INTERVAL_MS,
+  FAILED_CHECK_RETRY_INTERVAL_MS,
+  GITHUB_RELEASES_URL,
+  MAX_ANDROID_VERSION_CODE,
+  PINNED_RELEASE_DOWNLOAD_PREFIX,
   SHA256_ASSET_NAME,
+  SIG_ASSET_NAME,
   compareVersionCodes,
   computeProgressPercent,
   fetchExpectedSha256,
   fetchLatestUpdate,
   formatBytes,
   formatVersionLabel,
+  getSelfUpdateErrorMessage,
   getSelfUpdateStrings,
   isBannerDismissed,
+  isPinnedReleaseDownloadUrl,
   isTrustedReleaseUrl,
   parseBuildVersionCode,
+  parsePersistedCandidate,
+  parsePersistedVerifiedApk,
   parseSha256Sum,
   resolveSelfUpdateLocale,
   selectLatestUpdate,
   shouldAutoCheck,
+  shouldRetryDownload,
   verifySha256Hex,
 } from "../overlay/apps/mobile/src/features/infinity/selfUpdateLogic.ts";
 
@@ -44,13 +54,23 @@ function makeRelease(overrides = {}) {
       },
       {
         name: SHA256_ASSET_NAME,
-        browser_download_url: `https://objects.githubusercontent.com/releases/${tagName}/${SHA256_ASSET_NAME}`,
+        browser_download_url: `https://github.com/ThomasMcFarlane/t3-infinity/releases/download/${tagName}/${SHA256_ASSET_NAME}`,
         size: 82,
+      },
+      {
+        name: SIG_ASSET_NAME,
+        browser_download_url: `https://github.com/ThomasMcFarlane/t3-infinity/releases/download/${tagName}/${SIG_ASSET_NAME}`,
+        size: 89,
       },
     ],
     ...overrides,
   };
 }
+
+test("F10: GitHub releases query requests per_page=100", () => {
+  const parsed = new URL(GITHUB_RELEASES_URL);
+  assert.equal(parsed.searchParams.get("per_page"), "100");
+});
 
 test("isTrustedReleaseUrl accepts only HTTPS GitHub release hosts without userinfo or custom ports", () => {
   assert.equal(isTrustedReleaseUrl("https://github.com/ThomasMcFarlane/t3-infinity/releases/download/android-build-1/T3-Infinity.apk"), true);
@@ -68,11 +88,47 @@ test("isTrustedReleaseUrl accepts only HTTPS GitHub release hosts without userin
   assert.equal(isTrustedReleaseUrl(null), false);
 });
 
-test("parseBuildVersionCode parses strict android-build-<N> tags only", () => {
+test("F8: isPinnedReleaseDownloadUrl pins initial URLs to this repo's releases/download path", () => {
+  assert.equal(
+    isPinnedReleaseDownloadUrl(
+      `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-42/${APK_ASSET_NAME}`,
+    ),
+    true,
+  );
+  assert.equal(
+    isPinnedReleaseDownloadUrl(
+      `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-42/${SHA256_ASSET_NAME}`,
+    ),
+    true,
+  );
+
+  // Reject CDN hosts or other repositories as the initial download URL.
+  assert.equal(
+    isPinnedReleaseDownloadUrl("https://objects.githubusercontent.com/releases/android-build-42/T3-Infinity.apk"),
+    false,
+  );
+  assert.equal(
+    isPinnedReleaseDownloadUrl("https://release-assets.githubusercontent.com/releases/android-build-42/T3-Infinity.apk"),
+    false,
+  );
+  assert.equal(
+    isPinnedReleaseDownloadUrl("https://github.com/OtherOwner/t3-infinity/releases/download/android-build-42/T3-Infinity.apk"),
+    false,
+  );
+  assert.equal(
+    isPinnedReleaseDownloadUrl("https://github.com/ThomasMcFarlane/t3-infinity/archive/main.zip"),
+    false,
+  );
+});
+
+test("F11: parseBuildVersionCode parses strict android-build-<N> tags within 32-bit int range", () => {
   assert.equal(parseBuildVersionCode("android-build-1"), 1);
   assert.equal(parseBuildVersionCode("android-build-252"), 252);
   assert.equal(parseBuildVersionCode(" android-build-99 "), 99);
+  assert.equal(parseBuildVersionCode(`android-build-${MAX_ANDROID_VERSION_CODE}`), MAX_ANDROID_VERSION_CODE);
 
+  assert.equal(parseBuildVersionCode(`android-build-${MAX_ANDROID_VERSION_CODE + 1}`), null);
+  assert.equal(parseBuildVersionCode("android-build-999999999999"), null);
   assert.equal(parseBuildVersionCode("android-build-0"), null);
   assert.equal(parseBuildVersionCode("android-build-01"), null);
   assert.equal(parseBuildVersionCode("android-build--5"), null);
@@ -87,7 +143,7 @@ test("compareVersionCodes compares numeric build numbers", () => {
   assert.equal(compareVersionCodes(101, 100), "up_to_date");
 });
 
-test("selectLatestUpdate picks highest valid non-draft release with both trusted assets", () => {
+test("F3/F8: selectLatestUpdate picks highest valid non-draft release with pinned assets and fails closed on unknown installed version", () => {
   const releases = [
     makeRelease({ versionCode: 100 }),
     makeRelease({ versionCode: 105, draft: true }),
@@ -113,6 +169,36 @@ test("selectLatestUpdate picks highest valid non-draft release with both trusted
         },
       ],
     }),
+    makeRelease({
+      versionCode: 106,
+      assets: [
+        {
+          name: APK_ASSET_NAME,
+          browser_download_url: "https://github.com/OtherOwner/other/releases/download/android-build-106/T3-Infinity.apk",
+        },
+        {
+          name: SHA256_ASSET_NAME,
+          browser_download_url: "https://github.com/ThomasMcFarlane/t3-infinity/releases/download/android-build-106/T3-Infinity.apk.sha256",
+        },
+        {
+          name: SIG_ASSET_NAME,
+          browser_download_url: "https://github.com/ThomasMcFarlane/t3-infinity/releases/download/android-build-106/T3-Infinity.apk.sig",
+        },
+      ],
+    }),
+    makeRelease({
+      versionCode: 107,
+      assets: [
+        {
+          name: APK_ASSET_NAME,
+          browser_download_url: "https://github.com/ThomasMcFarlane/t3-infinity/releases/download/android-build-107/T3-Infinity.apk",
+        },
+        {
+          name: SHA256_ASSET_NAME,
+          browser_download_url: "https://github.com/ThomasMcFarlane/t3-infinity/releases/download/android-build-107/T3-Infinity.apk.sha256",
+        },
+      ],
+    }),
     makeRelease({ versionCode: 102 }),
     makeRelease({ tag_name: "v2.0.0" }),
   ];
@@ -126,6 +212,11 @@ test("selectLatestUpdate picks highest valid non-draft release with both trusted
   // Returns null when already on latest or newer build.
   assert.equal(selectLatestUpdate(releases, 102), null);
   assert.equal(selectLatestUpdate(releases, 200), null);
+
+  // F3: Fail closed on unknown/invalid installed versionCode.
+  assert.equal(selectLatestUpdate(releases, 0), null);
+  assert.equal(selectLatestUpdate(releases, -1), null);
+  assert.equal(selectLatestUpdate(releases, Number.NaN), null);
 });
 
 test("selectLatestUpdate chooses highest numeric versionCode even when out of order", () => {
@@ -159,12 +250,62 @@ test("verifySha256Hex matches case-insensitively and rejects invalid or mismatch
   assert.equal(verifySha256Hex(null, VALID_HEX), false);
 });
 
-test("shouldAutoCheck throttles checks and handles clock skew", () => {
+test("F5: shouldAutoCheck throttles both successful and failed checks and handles clock skew", () => {
   const t0 = 1_000_000;
   assert.equal(shouldAutoCheck(null, t0), true);
   assert.equal(shouldAutoCheck(t0, t0 + AUTO_CHECK_INTERVAL_MS - 1), false);
   assert.equal(shouldAutoCheck(t0, t0 + AUTO_CHECK_INTERVAL_MS), true);
   assert.equal(shouldAutoCheck(t0 + 5000, t0), true);
+
+  // Failed-check backoff throttle.
+  assert.equal(shouldAutoCheck(null, t0 + FAILED_CHECK_RETRY_INTERVAL_MS - 1, AUTO_CHECK_INTERVAL_MS, t0), false);
+  assert.equal(shouldAutoCheck(null, t0 + FAILED_CHECK_RETRY_INTERVAL_MS, AUTO_CHECK_INTERVAL_MS, t0), true);
+});
+
+test("F5: persistence parsers validate stored candidate and verified APK metadata", () => {
+  const validCandidate = {
+    versionCode: 120,
+    tagName: "android-build-120",
+    title: "T3 Infinity 120",
+    publishedAt: "2026-12-29T10:00:00Z",
+    apkUrl: `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-120/${APK_ASSET_NAME}`,
+    apkSizeBytes: 52_428_800,
+    sha256Url: `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-120/${SHA256_ASSET_NAME}`,
+    sigUrl: `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-120/${SIG_ASSET_NAME}`,
+    releaseUrl: "https://github.com/ThomasMcFarlane/t3-infinity/releases/tag/android-build-120",
+  };
+  assert.deepEqual(parsePersistedCandidate(JSON.stringify(validCandidate)), validCandidate);
+  assert.equal(
+    parsePersistedCandidate(JSON.stringify({ ...validCandidate, versionCode: MAX_ANDROID_VERSION_CODE + 1 })),
+    null,
+  );
+  assert.equal(
+    parsePersistedCandidate(JSON.stringify({ ...validCandidate, apkUrl: "https://evil.example/a.apk" })),
+    null,
+  );
+  assert.equal(
+    parsePersistedCandidate(JSON.stringify({ ...validCandidate, sigUrl: "https://evil.example/a.sig" })),
+    null,
+  );
+  assert.equal(parsePersistedCandidate("not-json"), null);
+
+  assert.deepEqual(
+    parsePersistedVerifiedApk(JSON.stringify({ path: "/cache/updates/T3-Infinity-120.apk", versionCode: 120 })),
+    { path: "/cache/updates/T3-Infinity-120.apk", versionCode: 120 },
+  );
+  assert.equal(parsePersistedVerifiedApk(JSON.stringify({ path: "", versionCode: 120 })), null);
+  assert.equal(parsePersistedVerifiedApk(JSON.stringify({ path: "/a.apk", versionCode: 0 })), null);
+});
+
+test("F7: shouldRetryDownload distinguishes check failures from download failures", () => {
+  assert.equal(shouldRetryDownload("ERR_CHECK_FAILED", true), false);
+  assert.equal(shouldRetryDownload("ERR_CHECK_FAILED", false), false);
+  assert.equal(shouldRetryDownload("ERR_VERSION_UNKNOWN", true), false);
+  assert.equal(shouldRetryDownload("ERR_DOWNLOAD_FAILED", false), false);
+  assert.equal(shouldRetryDownload("ERR_DOWNLOAD_FAILED", true), true);
+  assert.equal(shouldRetryDownload("ERR_CHECKSUM_MISMATCH", true), true);
+  assert.equal(shouldRetryDownload("ERR_DOWNLOAD_TIMEOUT", true), true);
+  assert.equal(shouldRetryDownload("ERR_INSUFFICIENT_SPACE", true), true);
 });
 
 test("isBannerDismissed dismisses only up to the dismissed versionCode", () => {
@@ -174,19 +315,55 @@ test("isBannerDismissed dismisses only up to the dismissed versionCode", () => {
   assert.equal(isBannerDismissed(10, 11), false);
 });
 
-test("formatting and progress helpers behave safely", () => {
+test("F6: formatting and progress helpers localise build label in en-GB and th", () => {
   assert.equal(computeProgressPercent(50, 100), 50);
   assert.equal(computeProgressPercent(150, 100), 100);
   assert.equal(computeProgressPercent(10, -1), null);
   assert.equal(formatVersionLabel("0.1.19", 252), "0.1.19 (build 252)");
-  assert.equal(formatVersionLabel("0.1.19", null), "0.1.19");
+  assert.equal(formatVersionLabel("0.1.19", 252, "en-GB"), "0.1.19 (build 252)");
+  assert.equal(formatVersionLabel("0.1.19", 252, "th"), "0.1.19 (บิลด์ 252)");
+  assert.equal(formatVersionLabel("0.1.19", null, "th"), "0.1.19");
   assert.ok(formatBytes(52_428_800, "en-GB").includes("MB"));
   assert.ok(formatBytes(52_428_800, "th").includes("MB"));
   assert.equal(formatBytes(null, "en-GB"), "");
 });
 
-test("fetchLatestUpdate and fetchExpectedSha256 enforce headers and trusted URLs", async () => {
+test("F6: getSelfUpdateErrorMessage maps error codes to localised en-GB and th strings", () => {
+  const codes = [
+    "ERR_CHECK_FAILED",
+    "ERR_DOWNLOAD_FAILED",
+    "ERR_INSTALL_FAILED",
+    "ERR_CHECKSUM_MISMATCH",
+    "ERR_SIGNATURE_MISSING",
+    "ERR_SIGNATURE_INVALID",
+    "ERR_SIGNATURE_KEY_UNCONFIGURED",
+    "ERR_UNTRUSTED_URL",
+    "ERR_INVALID_CHECKSUM",
+    "ERR_INVALID_APK",
+    "ERR_PACKAGE_MISMATCH",
+    "ERR_VERSION_MISMATCH",
+    "ERR_DOWNGRADE_BLOCKED",
+    "ERR_VERSION_UNKNOWN",
+    "ERR_INSUFFICIENT_SPACE",
+    "ERR_FILE_TOO_LARGE",
+    "ERR_DOWNLOAD_TIMEOUT",
+    "ERR_DOWNLOAD_CANCELLED",
+    "ERR_DOWNLOAD_BUSY",
+    "ERR_FILE_MISSING",
+  ];
+  for (const code of codes) {
+    const en = getSelfUpdateErrorMessage(code, "en-GB");
+    const th = getSelfUpdateErrorMessage(code, "th");
+    assert.ok(en.length > 0, `Missing en-GB message for ${code}`);
+    assert.ok(th.length > 0, `Missing th message for ${code}`);
+    assert.notEqual(th, en, `Thai message should differ from English for ${code}`);
+  }
+  assert.equal(getSelfUpdateErrorMessage("ERR_UNKNOWN_XYZ", "th"), getSelfUpdateStrings("th").errorGeneric);
+});
+
+test("fetchLatestUpdate and fetchExpectedSha256 enforce headers, versionCode, and pinned URLs", async () => {
   let seenHeaders = null;
+  let seenRedirect = null;
   const candidate = await fetchLatestUpdate({
     installedVersionCode: 10,
     fetchImpl: async (_url, init) => {
@@ -197,15 +374,28 @@ test("fetchLatestUpdate and fetchExpectedSha256 enforce headers and trusted URLs
   assert.equal(candidate?.versionCode, 12);
   assert.equal(seenHeaders?.Accept, "application/vnd.github+json");
 
+  await assert.rejects(
+    () => fetchLatestUpdate({ installedVersionCode: 0, fetchImpl: async () => new Response("[]") }),
+    /unknown or invalid/,
+  );
+
   const hash = await fetchExpectedSha256({
     sha256Url: candidate.sha256Url,
-    fetchImpl: async () => new Response(`${VALID_HEX}  ${APK_ASSET_NAME}\n`, { status: 200 }),
+    fetchImpl: async (_url, init) => {
+      seenRedirect = init?.redirect;
+      return new Response(`${VALID_HEX}  ${APK_ASSET_NAME}\n`, { status: 200 });
+    },
   });
   assert.equal(hash, VALID_HEX);
+  assert.equal(seenRedirect, "error");
 
   await assert.rejects(
     () => fetchExpectedSha256({ sha256Url: "https://evil.example/a.sha256" }),
-    /not an allowed HTTPS GitHub release host/,
+    /not a pinned HTTPS GitHub release download URL/,
+  );
+  await assert.rejects(
+    () => fetchExpectedSha256({ sha256Url: "https://objects.githubusercontent.com/a.sha256" }),
+    /not a pinned HTTPS GitHub release download URL/,
   );
 });
 
@@ -233,6 +423,69 @@ test("en-GB and th localization dictionaries are complete and non-empty", () => 
       assert.ok(typeof thVal === "string" && thVal.trim().length > 0, `${key} th must be non-empty`);
     }
   }
+});
+
+test("F2/F3/F4/F8/F9: Kotlin native module enforces checksum redirect validation, APK identity checks, limits, cancellation, and atomic temp file hashing", () => {
+  const ktPath =
+    "mobile/overlay/apps/mobile/modules/t3-self-update/android/src/main/java/expo/modules/t3selfupdate/T3SelfUpdateModule.kt";
+  const kt = readFileSync(ktPath, "utf8");
+
+  // F2: Checksum fetched in Kotlin via openTrustedConnection with 64 KiB cap.
+  assert.match(kt, /AsyncFunction\("fetchExpectedSha256"\)/);
+  assert.match(kt, /MAX_CHECKSUM_BYTES = 64 \* 1024/);
+  assert.match(kt, /instanceFollowRedirects = false/);
+
+  // F3: PackageManager.getPackageArchiveInfo with Android 13+ PackageInfoFlags + identity/downgrade checks.
+  assert.match(kt, /getPackageArchiveInfo/);
+  assert.match(kt, /PackageInfoFlags\.of\(0\)/);
+  assert.match(kt, /archiveInfo\.packageName != context\.packageName/);
+  assert.match(kt, /ERR_PACKAGE_MISMATCH/);
+  assert.match(kt, /ERR_VERSION_MISMATCH/);
+  assert.match(kt, /ERR_DOWNGRADE_BLOCKED/);
+
+  // F4: Size cap, disk margin, overall deadline, cooperative cancel.
+  assert.match(kt, /HARD_MAX_APK_BYTES = 512L \* 1024L \* 1024L/);
+  assert.match(kt, /MIN_INSTALL_MARGIN_BYTES = 350L \* 1024L \* 1024L/);
+  assert.match(kt, /DOWNLOAD_DEADLINE_MS/);
+  assert.match(kt, /Function\("cancelDownload"\)/);
+  assert.match(kt, /activeConnection\.getAndSet\(null\)\?\.disconnect\(\)/);
+
+  // F8: Pinned initial download URL.
+  assert.match(kt, /PINNED_RELEASE_DOWNLOAD_PREFIX = "\/ThomasMcFarlane\/t3-infinity\/releases\/download\/"/);
+  assert.match(kt, /isPinnedReleaseDownloadUrl/);
+
+  // F9: Unique temp file, sync + close before hashing on disk, delete target on failure.
+  assert.match(kt, /File\.createTempFile\("T3-Infinity-\$versionCode-", "\.part", dir\)/);
+  assert.match(kt, /output\.fd\.sync\(\)/);
+  assert.match(kt, /sha256File\(uniquePart, deadlineMs\)/);
+  assert.match(kt, /if \(touchedTarget\) \{\s*targetFile\?\.delete\(\)/);
+
+  // F1: Detached Ed25519 verification via Tink (Android 10-15) with 4 KiB cap and fail-closed unconfigured key.
+  assert.match(kt, /import com\.google\.crypto\.tink\.subtle\.Ed25519Verify/);
+  assert.match(kt, /AsyncFunction\("fetchExpectedSignature"\)/);
+  assert.match(kt, /MAX_SIGNATURE_BYTES = 4 \* 1024/);
+  assert.match(kt, /ERR_SIGNATURE_KEY_UNCONFIGURED/);
+  assert.match(kt, /ERR_SIGNATURE_INVALID/);
+  assert.match(kt, /verifyEd25519Signature\(signatureBytes, actualBytes\)/);
+
+  const gradle = readFileSync(
+    "mobile/overlay/apps/mobile/modules/t3-self-update/android/build.gradle",
+    "utf8",
+  );
+  assert.match(gradle, /com\.google\.crypto\.tink:tink-android:/);
+
+  // F1: CI workflow signs raw 32-byte SHA-256 digest when secret is configured.
+  const workflow = readFileSync(".github/workflows/android-apk.yml", "utf8");
+  assert.match(workflow, /ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64/);
+  assert.match(workflow, /openssl dgst -sha256 -binary T3-Infinity\.apk/);
+  assert.match(workflow, /openssl pkeyutl -sign -rawin/);
+  assert.match(workflow, /T3-Infinity\.apk\.sig/);
+
+  // Ensure JS wrapper uses native fetchExpectedSha256 and fetchExpectedSignature and never falls back to 0.
+  const ts = readFileSync("mobile/overlay/apps/mobile/src/features/infinity/selfUpdate.ts", "utf8");
+  assert.match(ts, /nativeModule\.fetchExpectedSha256\(candidate\.sha256Url\)/);
+  assert.match(ts, /nativeModule\.fetchExpectedSignature\(candidate\.sigUrl\)/);
+  assert.doesNotMatch(ts, /installedVersionCode \?\? 0/);
 });
 
 test("native Android self-update module manifest and FileProvider are properly scoped", () => {

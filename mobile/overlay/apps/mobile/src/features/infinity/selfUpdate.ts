@@ -7,10 +7,13 @@ import { AppState, Platform } from "react-native";
 
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import {
+  PERIODIC_CHECK_POLL_INTERVAL_MS,
   computeProgressPercent,
-  fetchExpectedSha256,
   fetchLatestUpdate,
   isBannerDismissed,
+  isValidVersionCode,
+  parsePersistedCandidate,
+  parsePersistedVerifiedApk,
   resolveSelfUpdateLocale,
   shouldAutoCheck,
   type SelfUpdateLocale,
@@ -20,8 +23,11 @@ import {
 } from "./selfUpdateLogic";
 
 const LAST_CHECKED_KEY = "infinity.selfUpdate.lastCheckedAt";
+const LAST_FAILED_CHECK_KEY = "infinity.selfUpdate.lastFailedCheckAt";
 const DISMISSED_VERSION_KEY = "infinity.selfUpdate.dismissedVersionCode";
 const LOCALE_OVERRIDE_KEY = "infinity.selfUpdate.localeOverride";
+const AVAILABLE_UPDATE_KEY = "infinity.selfUpdate.availableUpdate";
+const VERIFIED_APK_KEY = "infinity.selfUpdate.verifiedApk";
 
 interface NativeDownloadProgressEvent {
   readonly versionCode: number;
@@ -33,14 +39,19 @@ interface NativeDownloadProgressEvent {
 interface T3SelfUpdateNativeModule {
   getInstalledVersion(): Promise<{ versionName: string; versionCode: number }>;
   cleanupStaleApks(installedVersionCode: number): Promise<number>;
+  fetchExpectedSha256(sha256Url: string): Promise<string>;
+  fetchExpectedSignature(sigUrl: string): Promise<string>;
+  cancelDownload(): boolean;
   downloadAndVerifyApk(
     apkUrl: string,
     versionCode: number,
     expectedSha256: string,
+    expectedSignatureBase64: string,
+    expectedSizeBytes: number,
   ): Promise<{ path: string; sha256: string; bytesWritten: number; versionCode: number }>;
   canRequestPackageInstalls(): boolean;
   openUnknownAppSourcesSettings(): boolean;
-  installApk(apkPath: string): Promise<boolean>;
+  installApk(apkPath: string, expectedVersionCode: number): Promise<boolean>;
   addListener?(
     eventName: "onDownloadProgress",
     listener: (event: NativeDownloadProgressEvent) => void,
@@ -61,21 +72,26 @@ export interface SelfUpdateSnapshot {
   readonly verifiedApkPath: string | null;
   readonly progress: SelfUpdateProgress | null;
   readonly lastCheckedAt: number | null;
+  readonly lastFailedCheckAt: number | null;
   readonly dismissedVersionCode: number | null;
   readonly errorCode: string | null;
   readonly errorMessage: string | null;
   readonly localeOverride: SelfUpdateLocale | null;
 }
 
-function readStoredNumber(key: string): number | null {
+function readStoredString(key: string): string | null {
   try {
-    const raw = Storage.getItemSync(key);
-    if (!raw) return null;
-    const parsed = Number(raw);
-    return Number.isFinite(parsed) ? parsed : null;
+    return Storage.getItemSync(key);
   } catch {
     return null;
   }
+}
+
+function readStoredNumber(key: string): number | null {
+  const raw = readStoredString(key);
+  if (!raw) return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 function writeStoredValue(key: string, value: string | null): void {
@@ -88,30 +104,49 @@ function writeStoredValue(key: string, value: string | null): void {
 }
 
 function readStoredLocaleOverride(): SelfUpdateLocale | null {
-  try {
-    const raw = Storage.getItemSync(LOCALE_OVERRIDE_KEY);
-    return raw === "th" || raw === "en-GB" ? raw : null;
-  } catch {
-    return null;
-  }
+  const raw = readStoredString(LOCALE_OVERRIDE_KEY);
+  return raw === "th" || raw === "en-GB" ? raw : null;
 }
 
 function getFallbackBuildCode(): number | null {
   const raw = Application.nativeBuildVersion;
   if (!raw) return null;
   const parsed = Number(raw);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  return isValidVersionCode(parsed) ? parsed : null;
 }
+
+function extractErrorCode(error: unknown, fallback: string): string {
+  if (typeof error === "object" && error !== null && "code" in error && typeof error.code === "string") {
+    return error.code;
+  }
+  return fallback;
+}
+
+const persistedCandidate = parsePersistedCandidate(readStoredString(AVAILABLE_UPDATE_KEY));
+const persistedVerifiedApk = parsePersistedVerifiedApk(readStoredString(VERIFIED_APK_KEY));
+const initialVerifiedPath =
+  persistedCandidate &&
+  persistedVerifiedApk &&
+  persistedVerifiedApk.versionCode === persistedCandidate.versionCode
+    ? persistedVerifiedApk.path
+    : null;
 
 let snapshot: SelfUpdateSnapshot = {
   supported: Platform.OS === "android" && nativeModule !== null,
-  status: "idle",
+  status: initialVerifiedPath
+    ? nativeModule?.canRequestPackageInstalls()
+      ? "ready_to_install"
+      : "permission_required"
+    : persistedCandidate
+      ? "update_available"
+      : "idle",
   installedVersionName: Constants.expoConfig?.version ?? "0.0.0",
   installedVersionCode: getFallbackBuildCode(),
-  candidate: null,
-  verifiedApkPath: null,
+  candidate: persistedCandidate,
+  verifiedApkPath: initialVerifiedPath,
   progress: null,
   lastCheckedAt: readStoredNumber(LAST_CHECKED_KEY),
+  lastFailedCheckAt: readStoredNumber(LAST_FAILED_CHECK_KEY),
   dismissedVersionCode: readStoredNumber(DISMISSED_VERSION_KEY),
   errorCode: null,
   errorMessage: null,
@@ -146,11 +181,32 @@ async function ensureInitialized(): Promise<SelfUpdateSnapshot> {
 
   try {
     const info = await nativeModule.getInstalledVersion();
-    const versionCode = Number.isSafeInteger(info.versionCode) && info.versionCode > 0 ? info.versionCode : null;
+    const versionCode = isValidVersionCode(info.versionCode) ? info.versionCode : null;
+
+    let candidate = snapshot.candidate;
+    let verifiedApkPath = snapshot.verifiedApkPath;
+    let nextStatus = snapshot.status;
+
+    if (versionCode !== null && candidate && candidate.versionCode <= versionCode) {
+      candidate = null;
+      verifiedApkPath = null;
+      nextStatus = "idle";
+      writeStoredValue(AVAILABLE_UPDATE_KEY, null);
+      writeStoredValue(VERIFIED_APK_KEY, null);
+    } else if (candidate && verifiedApkPath) {
+      nextStatus = nativeModule.canRequestPackageInstalls()
+        ? "ready_to_install"
+        : "permission_required";
+    }
+
     emit({
       installedVersionName: info.versionName || snapshot.installedVersionName,
       installedVersionCode: versionCode,
+      candidate,
+      verifiedApkPath,
+      status: nextStatus,
     });
+
     if (versionCode !== null) {
       await nativeModule.cleanupStaleApks(versionCode);
     }
@@ -183,41 +239,78 @@ export async function checkForSelfUpdate(options?: { readonly force?: boolean })
   try {
     const current = await ensureInitialized();
     const nowMs = Date.now();
-    if (!options?.force && !shouldAutoCheck(current.lastCheckedAt, nowMs)) {
+    if (
+      !options?.force &&
+      !shouldAutoCheck(current.lastCheckedAt, nowMs, undefined, current.lastFailedCheckAt)
+    ) {
       return;
     }
 
     emit({ status: "checking", errorCode: null, errorMessage: null });
-    const installedVersionCode = current.installedVersionCode ?? 0;
-    const candidate = await fetchLatestUpdate({ installedVersionCode });
+
+    if (!isValidVersionCode(current.installedVersionCode)) {
+      const failedAt = Date.now();
+      writeStoredValue(LAST_FAILED_CHECK_KEY, String(failedAt));
+      emit({
+        status: "error",
+        lastFailedCheckAt: failedAt,
+        errorCode: "ERR_VERSION_UNKNOWN",
+        errorMessage: null,
+      });
+      return;
+    }
+
+    const candidate = await fetchLatestUpdate({
+      installedVersionCode: current.installedVersionCode,
+    });
     const checkedAt = Date.now();
     writeStoredValue(LAST_CHECKED_KEY, String(checkedAt));
+    writeStoredValue(LAST_FAILED_CHECK_KEY, null);
 
     if (candidate) {
+      const sameCandidate = snapshot.candidate?.versionCode === candidate.versionCode;
+      const keepVerifiedPath = sameCandidate ? snapshot.verifiedApkPath : null;
+      writeStoredValue(AVAILABLE_UPDATE_KEY, JSON.stringify(candidate));
+      if (!sameCandidate) {
+        writeStoredValue(VERIFIED_APK_KEY, null);
+      }
+      const nextStatus: SelfUpdateStatus = keepVerifiedPath
+        ? nativeModule.canRequestPackageInstalls()
+          ? "ready_to_install"
+          : "permission_required"
+        : "update_available";
+
       emit({
-        status: "update_available",
+        status: nextStatus,
         candidate,
-        verifiedApkPath: null,
+        verifiedApkPath: keepVerifiedPath,
         progress: null,
         lastCheckedAt: checkedAt,
+        lastFailedCheckAt: null,
         errorCode: null,
         errorMessage: null,
       });
     } else {
+      writeStoredValue(AVAILABLE_UPDATE_KEY, null);
+      writeStoredValue(VERIFIED_APK_KEY, null);
       emit({
         status: "up_to_date",
         candidate: null,
         verifiedApkPath: null,
         progress: null,
         lastCheckedAt: checkedAt,
+        lastFailedCheckAt: null,
         errorCode: null,
         errorMessage: null,
       });
     }
   } catch (error) {
+    const failedAt = Date.now();
+    writeStoredValue(LAST_FAILED_CHECK_KEY, String(failedAt));
     const message = error instanceof Error ? error.message : String(error);
     emit({
       status: "error",
+      lastFailedCheckAt: failedAt,
       errorCode: "ERR_CHECK_FAILED",
       errorMessage: message,
     });
@@ -232,8 +325,11 @@ export async function downloadAndInstallSelfUpdate(): Promise<void> {
   if (!candidate || downloadInFlight) return;
 
   // Reuse an already verified file if present.
-  if (snapshot.verifiedApkPath && (snapshot.status === "ready_to_install" || snapshot.status === "permission_required")) {
-    await triggerInstall(snapshot.verifiedApkPath);
+  if (
+    snapshot.verifiedApkPath &&
+    (snapshot.status === "ready_to_install" || snapshot.status === "permission_required")
+  ) {
+    await triggerInstall(snapshot.verifiedApkPath, candidate.versionCode);
     return;
   }
 
@@ -246,11 +342,21 @@ export async function downloadAndInstallSelfUpdate(): Promise<void> {
   });
 
   try {
-    const expectedSha256 = await fetchExpectedSha256({ sha256Url: candidate.sha256Url });
+    // F2: Fetch checksum and detached Ed25519 signature inside Kotlin via openTrustedConnection.
+    const [expectedSha256, expectedSignature] = await Promise.all([
+      nativeModule.fetchExpectedSha256(candidate.sha256Url),
+      nativeModule.fetchExpectedSignature(candidate.sigUrl),
+    ]);
     const result = await nativeModule.downloadAndVerifyApk(
       candidate.apkUrl,
       candidate.versionCode,
       expectedSha256,
+      expectedSignature,
+      candidate.apkSizeBytes ?? -1,
+    );
+    writeStoredValue(
+      VERIFIED_APK_KEY,
+      JSON.stringify({ path: result.path, versionCode: result.versionCode }),
     );
     emit({
       status: "verifying",
@@ -258,43 +364,73 @@ export async function downloadAndInstallSelfUpdate(): Promise<void> {
       errorCode: null,
       errorMessage: null,
     });
-    await triggerInstall(result.path);
+    await triggerInstall(result.path, result.versionCode);
   } catch (error) {
-    const code =
-      typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
-        ? error.code
-        : "ERR_DOWNLOAD_FAILED";
+    const code = extractErrorCode(error, "ERR_DOWNLOAD_FAILED");
     const message = error instanceof Error ? error.message : String(error);
-    emit({
-      status: "error",
-      progress: null,
-      verifiedApkPath: null,
-      errorCode: code,
-      errorMessage: message,
-    });
+    writeStoredValue(VERIFIED_APK_KEY, null);
+    if (code === "ERR_DOWNLOAD_CANCELLED") {
+      emit({
+        status: "update_available",
+        progress: null,
+        verifiedApkPath: null,
+        errorCode: null,
+        errorMessage: null,
+      });
+    } else {
+      emit({
+        status: "error",
+        progress: null,
+        verifiedApkPath: null,
+        errorCode: code,
+        errorMessage: message,
+      });
+    }
   } finally {
     downloadInFlight = false;
   }
 }
 
-async function triggerInstall(apkPath: string): Promise<void> {
+export function cancelSelfUpdateDownload(): void {
+  if (Platform.OS !== "android" || !nativeModule) return;
+  nativeModule.cancelDownload();
+}
+
+async function triggerInstall(apkPath: string, expectedVersionCode: number): Promise<void> {
   if (!nativeModule) return;
   if (!nativeModule.canRequestPackageInstalls()) {
     emit({ status: "permission_required", verifiedApkPath: apkPath });
     return;
   }
   try {
-    const launched = await nativeModule.installApk(apkPath);
+    const launched = await nativeModule.installApk(apkPath, expectedVersionCode);
     if (!launched) {
       emit({ status: "permission_required", verifiedApkPath: apkPath });
       return;
     }
     emit({ status: "ready_to_install", verifiedApkPath: apkPath });
   } catch (error) {
+    const code = extractErrorCode(error, "ERR_INSTALL_FAILED");
     const message = error instanceof Error ? error.message : String(error);
+    if (
+      code === "ERR_FILE_MISSING" ||
+      code === "ERR_INVALID_APK" ||
+      code === "ERR_PACKAGE_MISMATCH" ||
+      code === "ERR_VERSION_MISMATCH" ||
+      code === "ERR_DOWNGRADE_BLOCKED"
+    ) {
+      writeStoredValue(VERIFIED_APK_KEY, null);
+      emit({
+        status: "error",
+        verifiedApkPath: null,
+        errorCode: code,
+        errorMessage: message,
+      });
+      return;
+    }
     emit({
       status: "error",
-      errorCode: "ERR_INSTALL_FAILED",
+      errorCode: code,
       errorMessage: message,
     });
   }
@@ -334,11 +470,21 @@ export function useSelfUpdate(options?: { readonly autoCheck?: boolean }) {
           emit({ status: "ready_to_install" });
         }
       }
+      if (options?.autoCheck) {
+        void checkForSelfUpdate({ force: false });
+      }
     });
+
+    const intervalId = options?.autoCheck
+      ? setInterval(() => {
+          void checkForSelfUpdate({ force: false });
+        }, PERIODIC_CHECK_POLL_INTERVAL_MS)
+      : null;
 
     return () => {
       active = false;
       subscription.remove();
+      if (intervalId !== null) clearInterval(intervalId);
     };
   }, [options?.autoCheck]);
 
@@ -356,6 +502,7 @@ export function useSelfUpdate(options?: { readonly autoCheck?: boolean }) {
     showBanner,
     checkForUpdate: () => checkForSelfUpdate({ force: true }),
     downloadAndInstall: downloadAndInstallSelfUpdate,
+    cancelDownload: cancelSelfUpdateDownload,
     openPermissionSettings: openInstallPermissionSettings,
     dismissBanner: () => {
       if (state.candidate) dismissUpdateBanner(state.candidate.versionCode);
