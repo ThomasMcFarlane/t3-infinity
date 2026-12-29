@@ -8,23 +8,29 @@ import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
 import { QuestionText } from "./QuestionText";
 import { QuestionMedia } from "./QuestionMedia";
 import {
+  formatDurationShort,
   formatExpiryCountdown,
   parseApprovalCard,
+  parseDurationString,
 } from "./approvalCard";
+import { ReadyForTestIcon } from "./PillBar";
 import { getPromptPaginationState, stepNext, stepPrev } from "./pagination";
 import {
   DEFAULT_DRAFT_SAVE_DEBOUNCE_MS,
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
   buildStructuredAnswers,
+  groupReadyForTestPrompts,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
   isFailedQuestionEnvelope,
   isQuestionDetail,
   isQuestionExpired as expired,
+  isReadyForTestQuestion,
   resolveApprovalOptions,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveGrantScopeControlSpec,
   resolveMemoryControlSpec,
   validateQuestionDrafts,
   type Draft,
@@ -396,18 +402,29 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const cpuSpec = resolveCpuControlSpec(
     controls?.find((c) => c?.type === "cpu_slider"),
   );
-  const [duration, setDuration] = useState(String(spec?.requestedSecs ?? ""));
+  const scopeSpec = resolveGrantScopeControlSpec(
+    controls?.find((c) => c?.type === "grant_scope_select"),
+  );
+  const [durationText, setDurationText] = useState(
+    spec ? formatDurationShort(spec.requestedSecs) : "",
+  );
+  const [durationSecs, setDurationSecs] = useState<number>(spec?.requestedSecs ?? 0);
   const [memory, setMemory] = useState(String(memSpec?.requestedBytes ?? ""));
   const [cpu, setCpu] = useState(String(cpuSpec?.requestedMilli ?? ""));
-  const seconds = Number(duration);
+  const [grantScope, setGrantScope] = useState(scopeSpec?.requestedScope ?? "");
+  const durationParsed = spec
+    ? parseDurationString(durationText, {
+        minSecs: spec.minSecs,
+        maxSecs: spec.maxSecs,
+        allowCustom: spec.allowCustom,
+        allowedSecs: spec.stops,
+      })
+    : null;
+  const seconds = durationParsed?.ok ? durationParsed.secs : durationSecs;
   const memoryBytes = Number(memory);
   const cpuMillis = Number(cpu);
   const invalid =
-    (spec &&
-      (!Number.isSafeInteger(seconds) ||
-        seconds < spec.minSecs ||
-        (spec.maxSecs !== null && seconds > spec.maxSecs) ||
-        (!spec.allowCustom && !spec.stops.includes(seconds)))) ||
+    (spec && !durationParsed?.ok) ||
     (memSpec &&
       (!Number.isSafeInteger(memoryBytes) ||
         memoryBytes <= 0 ||
@@ -470,11 +487,13 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           duration_seconds?: number;
           memory_bytes?: number;
           cpu_millis?: number;
+          grant_scope?: string;
         } = {};
         if (action === "approved") {
           if (spec) grantedOverrides.duration_seconds = seconds;
           if (memSpec) grantedOverrides.memory_bytes = memoryBytes;
           if (cpuSpec) grantedOverrides.cpu_millis = cpuMillis;
+          if (scopeSpec && grantScope) grantedOverrides.grant_scope = grantScope;
         }
         await client.answerQuestion(
           q.id,
@@ -495,7 +514,9 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
     }
   }
 
-  const pagination = !approval ? getPromptPaginationState(q.prompts, stepIndex, drafts) : null;
+  const isRft = !approval && isReadyForTestQuestion(q);
+  const effectivePrompts = !approval ? groupReadyForTestPrompts(q) : [];
+  const pagination = !approval ? getPromptPaginationState(effectivePrompts, stepIndex, drafts) : null;
 
   return (
     <View className="min-w-0 gap-2.5" pointerEvents={busy ? "none" : "auto"}>
@@ -569,46 +590,128 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             </View>
           )}
 
-          {spec && (
-            <View className="min-w-0 gap-1.5">
+          {scopeSpec && (
+            <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
               <Text className="text-xs font-t3-medium text-foreground-muted">
-                {spec.label} · seconds
+                {scopeSpec.label}
               </Text>
-              <View className="flex-row flex-wrap gap-1.5">
-                {spec.stops.map((stop) => (
-                  <Choice
-                    key={stop}
-                    label={String(stop)}
-                    selected={stop === seconds}
-                    onPress={() => setDuration(String(stop))}
-                  />
-                ))}
+              <View className="min-w-0 flex-row flex-wrap gap-3 border-b border-input-border/40 pb-1.5">
+                {scopeSpec.options.map((opt) => {
+                  const active = opt.value === grantScope;
+                  return (
+                    <Pressable
+                      key={opt.value}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: active }}
+                      onPress={() => setGrantScope(opt.value)}
+                      className={`min-w-0 pb-1 ${active ? "border-b-2 border-primary" : "border-b-2 border-transparent"}`}
+                    >
+                      <Text
+                        className={`text-xs font-t3-bold ${active ? "text-foreground" : "text-foreground-muted"}`}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
               </View>
-              {spec.allowCustom && (
-                <Input
-                  accessibilityLabel="Duration in seconds"
-                  keyboardType="number-pad"
-                  value={duration}
-                  onChangeText={setDuration}
-                />
-              )}
-              {invalid && (
+              {(() => {
+                const activeOpt = scopeSpec.options.find((opt) => opt.value === grantScope);
+                return activeOpt?.description ? (
+                  <Text className="min-w-0 text-xs text-foreground-muted">
+                    {activeOpt.description}
+                  </Text>
+                ) : null;
+              })()}
+            </View>
+          )}
+          {spec && (
+            <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
+              <View className="min-w-0 flex-row items-center justify-between gap-2">
+                <Text className="min-w-0 shrink text-xs font-t3-medium text-foreground-muted">
+                  {spec.label}
+                </Text>
+                <Text className="font-mono text-xs font-t3-bold text-foreground">
+                  {formatDurationShort(seconds)}
+                </Text>
+              </View>
+              <View className="min-w-0 flex-row flex-wrap items-center gap-1.5">
+                {spec.stops.slice(0, 6).map((stop) => {
+                  const active = stop === seconds;
+                  return (
+                    <Pressable
+                      key={stop}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      onPress={() => {
+                        setDurationSecs(stop);
+                        setDurationText(formatDurationShort(stop));
+                      }}
+                      className={`rounded-full border px-2.5 py-1 active:opacity-70 ${
+                        active
+                          ? "border-amber-500/60 bg-subtle"
+                          : "border-input-border/60 bg-transparent"
+                      }`}
+                    >
+                      <Text
+                        className={`font-mono text-[11px] ${
+                          active ? "font-t3-bold text-foreground" : "text-foreground-muted"
+                        }`}
+                      >
+                        {formatDurationShort(stop)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+                {spec.allowCustom && (
+                  <Input
+                    accessibilityLabel="Custom duration"
+                    placeholder="e.g. 45m"
+                    value={durationText}
+                    onChangeText={(text) => {
+                      setDurationText(text);
+                      const parsed = parseDurationString(text, {
+                        minSecs: spec.minSecs,
+                        maxSecs: spec.maxSecs,
+                        allowCustom: spec.allowCustom,
+                        allowedSecs: spec.stops,
+                      });
+                      if (parsed.ok) setDurationSecs(parsed.secs);
+                    }}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    className="min-w-[76px] max-w-[110px] shrink border-b border-input-border px-2 py-1 font-mono text-xs text-foreground"
+                  />
+                )}
+              </View>
+              {durationParsed && !durationParsed.ok && (
                 <Text className="text-xs text-red-400">
-                  Enter a valid duration before approval.
+                  {durationParsed.error}
                 </Text>
               )}
             </View>
           )}
           {memSpec && (
-            <View className="min-w-0 gap-1.5">
-              <Text className="text-xs font-t3-medium text-foreground-muted">
-                {memSpec.label} · memory
-              </Text>
+            <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
+              <View className="min-w-0 flex-row items-center justify-between gap-2">
+                <Text className="min-w-0 shrink text-xs font-t3-medium text-foreground-muted">
+                  {memSpec.label} · memory
+                </Text>
+                <Text className="font-mono text-xs font-t3-bold text-foreground">
+                  {memoryBytes >= 1024 ** 3
+                    ? `${(memoryBytes / 1024 ** 3).toFixed(memoryBytes % 1024 ** 3 === 0 ? 0 : 1)} GiB`
+                    : `${Math.round(memoryBytes / 1024 ** 2)} MiB`}
+                </Text>
+              </View>
               <View className="flex-row flex-wrap gap-1.5">
                 {memSpec.stops.slice(0, 6).map((stop) => (
                   <Choice
                     key={stop}
-                    label={`${Math.round(stop / (1024 ** 2))} MiB`}
+                    label={
+                      stop >= 1024 ** 3
+                        ? `${(stop / 1024 ** 3).toFixed(stop % 1024 ** 3 === 0 ? 0 : 1)} GiB`
+                        : `${Math.round(stop / (1024 ** 2))} MiB`
+                    }
                     selected={stop === memoryBytes}
                     onPress={() => setMemory(String(stop))}
                   />
@@ -623,10 +726,15 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             </View>
           )}
           {cpuSpec && (
-            <View className="min-w-0 gap-1.5">
-              <Text className="text-xs font-t3-medium text-foreground-muted">
-                {cpuSpec.label} · CPU
-              </Text>
+            <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
+              <View className="min-w-0 flex-row items-center justify-between gap-2">
+                <Text className="min-w-0 shrink text-xs font-t3-medium text-foreground-muted">
+                  {cpuSpec.label} · CPU
+                </Text>
+                <Text className="font-mono text-xs font-t3-bold text-foreground">
+                  {`${(cpuMillis / 1000).toFixed(2).replace(/\.?0+$/, "")} CPU`}
+                </Text>
+              </View>
               <View className="flex-row flex-wrap gap-1.5">
                 {cpuSpec.stops.slice(0, 6).map((stop) => (
                   <Choice
@@ -729,11 +837,19 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
         </>
       ) : (
         <>
+          {isRft && (
+            <View className="min-w-0 flex-row items-center gap-1.5 border-b border-input-border/60 pb-2">
+              <ReadyForTestIcon size={13} />
+              <Text className="min-w-0 shrink text-xs font-t3-bold text-foreground-muted">
+                Ready for test
+              </Text>
+            </View>
+          )}
           {q.context && <QuestionText>{q.context}</QuestionText>}
           {pagination?.isMulti && (
-            <View className="min-w-0 flex-row items-center justify-between gap-2 rounded-xl bg-subtle/60 px-2.5 py-1.5">
+            <View className="min-w-0 flex-row items-center justify-between gap-2 border-b border-input-border/60 pb-2">
               <Text className="text-xs font-t3-medium text-foreground-muted">
-                Question {pagination.index + 1} of {pagination.total}
+                {isRft ? `${pagination.index + 1} / ${pagination.total}` : `Question ${pagination.index + 1} of ${pagination.total}`}
               </Text>
               <View className="flex-row flex-wrap items-center gap-1">
                 {pagination.answeredSteps.map((answered, idx) => {

@@ -22,6 +22,7 @@ import { parseApprovalCard } from "./approvalCard";
 import {
   resolveProjectKey,
   isApprovalQuestion,
+  isReadyForTestQuestion,
   extractThreadIdFromLink,
   parseThreadRef,
   type Task,
@@ -39,7 +40,7 @@ import {
   type ThreadWorkingLatch,
 } from "./attention";
 import { Choice, QuestionDetail, expired } from "./QuestionDetail";
-import { PillBar, titles } from "./PillBar";
+import { PillBar, ReadyForTestIcon, titles } from "./PillBar";
 
 type RequestCard = { id: string; title: string; detail: ReactNode };
 type Props = {
@@ -435,12 +436,13 @@ export function InfinityPill(props: Props) {
                 ) : visible.length ? (
                   visible.map((row, idx) => {
                     const isOwnLive = row.tab === "own";
+                    const isRftRow = Boolean(row.question && isReadyForTestQuestion(row.question));
                     const isCurrentTurn = row.id.startsWith("run:");
                     const isUnread = !isOwnLive && seen[row.id] !== row.revision;
                     const showDivider = idx < visible.length - 1;
                     const metaParts = isCurrentTurn
                       ? [row.project, "Current turn"]
-                      : [row.project, ...(row.severity && row.severity !== "Normal" ? [row.severity] : [])];
+                      : [row.project, ...(isRftRow ? ["Ready for test"] : []), ...(row.severity && row.severity !== "Normal" ? [row.severity] : [])];
                     return (
                       <Pressable
                         key={row.id}
@@ -451,6 +453,10 @@ export function InfinityPill(props: Props) {
                         {isOwnLive ? (
                           <View className="size-6 shrink-0 items-center justify-center rounded-full border border-emerald-500">
                             <ProviderIcon provider={activeProvider} size={13} />
+                          </View>
+                        ) : isRftRow ? (
+                          <View className="w-4 shrink-0 items-center justify-center">
+                            <ReadyForTestIcon size={13} />
                           </View>
                         ) : (
                           <View className="w-2.5 shrink-0 items-center justify-center">

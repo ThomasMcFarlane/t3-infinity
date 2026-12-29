@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, View } from "react-native";
-import { Circle, Path, Svg } from "react-native-svg";
+import { Circle, Path, Rect, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { ProviderIcon } from "../../components/ProviderIcon";
@@ -13,6 +13,34 @@ export const titles = {
   approval: "Approvals",
 };
 const segments = ["waiting", "input", "approval"] as const;
+
+/**
+ * Dedicated Ready-for-Test / sign-off icon (clipboard with check).
+ * Distinct from Prompts (question circle) and Approvals (shield exclamation),
+ * with no green segment fill per owner specification (mo-tp7pn0).
+ */
+export function ReadyForTestIcon({ size = 13, color }: { size?: number; color?: string }) {
+  const dark = useControlTheme().colorScheme === "dark";
+  const stroke = color ?? (dark ? "#d4d4d8" : "#52525b");
+  return (
+    <Svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke={stroke}
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      accessibilityElementsHidden
+      importantForAccessibility="no"
+    >
+      <Rect x={5} y={4} width={14} height={17} rx={2} />
+      <Path d="M9 4V2h6v2" />
+      <Path d="M9 13l2 2 4-4" />
+    </Svg>
+  );
+}
 
 function SymbolIcon({ tab }: { tab: (typeof segments)[number] }) {
   const dark = useControlTheme().colorScheme === "dark";

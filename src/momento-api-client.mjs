@@ -1128,10 +1128,85 @@ function validResourceRequest(requested, min, max) {
     && (max === undefined || (Number.isSafeInteger(max) && requested <= max));
 }
 
+const READY_FOR_TEST_KINDS = new Set([
+  "ready_for_test",
+  "ready-for-test",
+  "sign_off",
+  "sign-off",
+  "signoff",
+  "test_sign_off",
+  "rft",
+]);
+
+/**
+ * Return true when a Momento question represents a Ready-for-Test / sign-off review item.
+ * Keeps RFT distinct from generic questions and security/resource approvals.
+ */
+export function isReadyForTestQuestion(question) {
+  if (!question || typeof question !== "object") return false;
+  const check = (val) => typeof val === "string" && READY_FOR_TEST_KINDS.has(val.trim().toLowerCase());
+  return (
+    check(question.kind)
+    || check(question.type)
+    || check(question.question_kind)
+    || check(question.host_context?.kind)
+    || check(question.host_context?.type)
+    || check(question.metadata?.kind)
+    || check(question.metadata?.type)
+  );
+}
+
+/**
+ * Normalize a Ready-for-Test question into separate question pages (`1 / N`, `2 / N`, ...)
+ * using the standard prompt shape so the existing multi-page pager handles Prev / Next / counter
+ * and per-page Approve / Request changes cleanly.
+ */
+export function groupReadyForTestPrompts(question) {
+  const existingPrompts = Array.isArray(question?.prompts) ? question.prompts.filter(Boolean) : [];
+  if (existingPrompts.length > 1) return existingPrompts;
+  if (!isReadyForTestQuestion(question)) return existingPrompts;
+
+  const rawItems = Array.isArray(question?.items) && question.items.length > 0
+    ? question.items
+    : (Array.isArray(question?.test_items) && question.test_items.length > 0 ? question.test_items : null);
+  if (!rawItems) return existingPrompts;
+
+  return rawItems.map((item, idx) => {
+    if (item && typeof item === "object" && typeof item.prompt === "string" && Array.isArray(item.options)) {
+      return item;
+    }
+    const id = (item && typeof item === "object" && typeof item.id === "string" && item.id.trim())
+      ? item.id.trim()
+      : `rft-page-${idx + 1}`;
+    const title = (item && typeof item === "object" && (item.title || item.label || item.prompt || item.summary))
+      ? String(item.title || item.label || item.prompt || item.summary).trim()
+      : `Test item ${idx + 1}`;
+    const existingOptions = item && typeof item === "object" && Array.isArray(item.options) && item.options.length > 0
+      ? item.options
+      : [
+        { id: "approve", label: "Approve", recommended: false },
+        { id: "request_changes", label: "Request changes" },
+      ];
+    return {
+      id,
+      prompt: title,
+      ...(item && typeof item === "object" && item.context ? { context: String(item.context) } : {}),
+      ...(item && typeof item === "object" && Array.isArray(item.media) ? { media: item.media } : {}),
+      allow_free_text: item && typeof item === "object" && typeof item.allow_free_text === "boolean"
+        ? item.allow_free_text
+        : true,
+      multi_select: false,
+      options: existingOptions,
+      rft_page: true,
+    };
+  });
+}
+
 function validApprovalControl(control) {
   if (control?.type === "duration_select") return resolveDurationControlSpec(control) !== null;
   if (control?.type === "memory_slider") return resolveMemoryControlSpec(control) !== null;
   if (control?.type === "cpu_slider") return resolveCpuControlSpec(control) !== null;
+  if (control?.type === "grant_scope_select") return resolveGrantScopeControlSpec(control) !== null;
   return false;
 }
 
@@ -3537,6 +3612,64 @@ export function resolveCpuControlSpec(control) {
   };
 }
 
+const GRANT_SCOPE_DEFAULT_OPTIONS = [
+  { value: "one_shot", label: "One-shot", description: "Valid for this single action only." },
+  { value: "same_thread", label: "This thread", description: "Active for this thread only until settled. Delegated child workers do not inherit it." },
+  { value: "thread_tree", label: "This thread & children", description: "Active for this thread and delegated child workers until settled." },
+];
+
+export function resolveGrantScopeControlSpec(control) {
+  if (control?.type !== "grant_scope_select" || !isRecord(control)) return null;
+  if (!optionalText(control.id) || !optionalText(control.label)) return null;
+
+  const rawOptions = Array.isArray(control.options) && control.options.length > 0
+    ? control.options
+    : GRANT_SCOPE_DEFAULT_OPTIONS;
+  const options = [];
+  const seen = new Set();
+  for (const item of rawOptions) {
+    if (typeof item === "string" && item.trim()) {
+      const value = item.trim();
+      if (seen.has(value)) continue;
+      seen.add(value);
+      const fallback = GRANT_SCOPE_DEFAULT_OPTIONS.find((opt) => opt.value === value);
+      options.push({
+        value,
+        label: fallback?.label ?? value.replace(/[_-]+/g, " "),
+        description: fallback?.description ?? "",
+      });
+    } else if (isRecord(item)) {
+      const rawVal = item.value ?? item.id ?? item.scope;
+      if (typeof rawVal !== "string" || !rawVal.trim()) continue;
+      const value = rawVal.trim();
+      if (seen.has(value)) continue;
+      seen.add(value);
+      const fallback = GRANT_SCOPE_DEFAULT_OPTIONS.find((opt) => opt.value === value);
+      options.push({
+        value,
+        label: typeof item.label === "string" && item.label.trim() ? item.label.trim() : (fallback?.label ?? value),
+        description: typeof item.description === "string" ? item.description.trim() : (fallback?.description ?? ""),
+      });
+    }
+  }
+  if (options.length === 0) return null;
+
+  const requestedRaw = control.requested_scope ?? control.default_scope ?? control.requested ?? control.value;
+  const requestedScope = typeof requestedRaw === "string" && options.some((opt) => opt.value === requestedRaw.trim())
+    ? requestedRaw.trim()
+    : options[0].value;
+  const label = typeof control.label === "string" && control.label.trim()
+    ? control.label.trim()
+    : "Grant scope";
+
+  return {
+    id: typeof control.id === "string" && control.id.trim() ? control.id.trim() : "grant_scope",
+    label,
+    options,
+    requestedScope,
+  };
+}
+
 /**
  * Build the `POST /api/v1/questions/{id}/answer` body for a Momento approval question.
  * Supports structured `question.approval` requests (`approval_decision`, never `decision`)
@@ -3587,6 +3720,16 @@ export function buildApprovalAnswerBody(question, { decision = "approved", reaso
               spec.maxMilli,
             );
             granted.cpu_millis = overrideMillis ?? spec.requestedMilli;
+          }
+        } else if (control.type === "grant_scope_select") {
+          const spec = resolveGrantScopeControlSpec(control);
+          if (spec) {
+            const overrideScope = typeof grantedOverrides?.grant_scope === "string"
+              ? grantedOverrides.grant_scope.trim()
+              : "";
+            granted.grant_scope = overrideScope && spec.options.some((opt) => opt.value === overrideScope)
+              ? overrideScope
+              : spec.requestedScope;
           }
         }
       }

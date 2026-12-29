@@ -794,3 +794,87 @@ export function parseApprovalCard(question: Question): ParsedApprovalCard {
     promptText,
   };
 }
+
+export function formatDurationShort(secs: number): string {
+  if (!Number.isFinite(secs) || secs <= 0) return "";
+  const rounded = Math.round(secs);
+  if (rounded >= 86400 && rounded % 86400 === 0) return `${rounded / 86400}d`;
+  if (rounded >= 3600 && rounded % 3600 === 0) return `${rounded / 3600}h`;
+  if (rounded >= 60 && rounded % 60 === 0) return `${rounded / 60}m`;
+  return `${rounded}s`;
+}
+
+const DURATION_BARE_NUM_RE = /^(\d+(?:\.\d+)?)$/;
+const DURATION_COMPOUND_RE = /^(?:\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)\s*)+$/i;
+const DURATION_TOKEN_RE = /(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)/gi;
+
+function durationUnitSeconds(unit: string): number {
+  if (unit === "s" || unit.startsWith("sec")) return 1;
+  if (unit === "m" || unit.startsWith("min")) return 60;
+  if (unit === "h" || unit.startsWith("hr") || unit.startsWith("hour")) return 3600;
+  if (unit === "d" || unit.startsWith("day")) return 86400;
+  return 60;
+}
+
+/**
+ * Parse a single inline duration string (e.g. `30s`, `15m`, `2h`, `1h30m`, `1d`)
+ * into whole seconds and validate against optional min/max/allowed bounds.
+ */
+export function parseDurationString(
+  raw: string,
+  options: {
+    minSecs?: number | null;
+    maxSecs?: number | null;
+    allowCustom?: boolean;
+    allowedSecs?: number[] | null;
+  } = {},
+): { ok: true; secs: number } | { ok: false; error: string } {
+  const str = typeof raw === "string" ? raw.trim() : "";
+  if (!str) return { ok: false, error: "Enter a duration (e.g. 30s, 15m, 2h, 1h30m)." };
+
+  let totalRawSecs = 0;
+  const bareMatch = str.match(DURATION_BARE_NUM_RE);
+  if (bareMatch) {
+    const value = Number.parseFloat(bareMatch[1]);
+    if (!Number.isFinite(value) || value <= 0) {
+      return { ok: false, error: "Duration must be greater than 0." };
+    }
+    totalRawSecs = value * 60;
+  } else if (DURATION_COMPOUND_RE.test(str)) {
+    let sawToken = false;
+    let sawPositive = false;
+    DURATION_TOKEN_RE.lastIndex = 0;
+    let token: RegExpExecArray | null;
+    while ((token = DURATION_TOKEN_RE.exec(str)) !== null) {
+      sawToken = true;
+      const value = Number.parseFloat(token[1]);
+      if (!Number.isFinite(value) || value < 0) {
+        return { ok: false, error: "Duration must be greater than 0." };
+      }
+      if (value > 0) sawPositive = true;
+      totalRawSecs += value * durationUnitSeconds(token[2].toLowerCase());
+      if (!Number.isFinite(totalRawSecs)) return { ok: false, error: "Duration is out of range." };
+    }
+    if (!sawToken || !sawPositive) {
+      return { ok: false, error: "Duration must be greater than 0." };
+    }
+  } else {
+    return { ok: false, error: "Invalid duration. Use e.g. 30s, 15m, 2h, or 1h30m." };
+  }
+
+  const secs = Math.round(totalRawSecs);
+  if (!Number.isSafeInteger(secs) || secs <= 0) {
+    return { ok: false, error: "Duration is out of range." };
+  }
+  const { minSecs = null, maxSecs = null, allowCustom = true, allowedSecs = null } = options;
+  if (typeof minSecs === "number" && Number.isFinite(minSecs) && minSecs > 0 && secs < minSecs) {
+    return { ok: false, error: `Minimum duration is ${formatDurationShort(minSecs)}.` };
+  }
+  if (typeof maxSecs === "number" && Number.isFinite(maxSecs) && maxSecs > 0 && secs > maxSecs) {
+    return { ok: false, error: `Maximum duration is ${formatDurationShort(maxSecs)}.` };
+  }
+  if (allowCustom === false && Array.isArray(allowedSecs) && allowedSecs.length > 0 && !allowedSecs.includes(secs)) {
+    return { ok: false, error: "Select one of the allowed duration options." };
+  }
+  return { ok: true, secs };
+}
