@@ -16,8 +16,10 @@ import { ProviderIcon } from "../../components/ProviderIcon";
 import { useProjects } from "../../state/entities";
 import { PillOverlay, useReduceMotion, type Anchor } from "./PillOverlay";
 import {
+  buildCanonicalProjectIconGroupIndex,
   buildCanonicalProjectIconIndex,
   matchCanonicalEnvironmentProject,
+  matchCanonicalEnvironmentProjects,
 } from "./projectIconMatch";
 import { Asked, QuestionText, ThreadLink } from "./QuestionText";
 import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
@@ -130,6 +132,10 @@ function RowStatusDot({ color }: { color: string }) {
 export function InfinityPill(props: Props) {
   const { questions, feed, paused, retrying, focused, refresh, resolve, projectIcons: hookProjectIcons } = useMomento(props);
   const t3Projects = useProjects();
+  const canonicalProjectGroupIndex = useMemo(
+    () => buildCanonicalProjectIconGroupIndex(t3Projects),
+    [t3Projects],
+  );
   const canonicalProjectIndex = useMemo(
     () => buildCanonicalProjectIconIndex(t3Projects),
     [t3Projects],
@@ -632,6 +638,9 @@ export function InfinityPill(props: Props) {
                   totalProjectCount={projectCatalog.length}
                   resolveEnvironmentProject={(key) =>
                     matchCanonicalEnvironmentProject(key, canonicalProjectIndex)
+                  }
+                  resolveEnvironmentProjects={(key) =>
+                    matchCanonicalEnvironmentProjects(key, canonicalProjectGroupIndex)
                   }
                   onToggleProject={toggleInboxProject}
                   onClear={clearInboxProjects}

@@ -1,10 +1,15 @@
+import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/models";
-import { useState } from "react";
+import { isProjectFaviconFallbackUrl } from "@t3tools/shared/projectFavicon";
+import * as Atom from "effect/reactivity/Atom";
+import { useState, type ReactNode } from "react";
 import { Image, Pressable, ScrollView, TextInput, View } from "react-native";
 import { Path, Rect, Svg } from "react-native-svg";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
+import { resolveProjectIconGlyph, resolveProjectIconSymbol } from "../../lib/projectIcon";
+import { projectFaviconUrlAtom } from "../../state/assets";
 import {
   INBOX_FILTER_LOCALE_OPTIONS,
   buildProjectMonogram,
@@ -13,6 +18,8 @@ import {
   type InboxProjectFilterStrings,
 } from "./inbox-project-filter.mjs";
 import { deriveProjectBadgeColors } from "./projectIconMatch";
+
+const EMPTY_FAVICON_URL = Atom.make<string | null>(null);
 
 type PickerProps = {
   strings: InboxProjectFilterStrings;
@@ -23,6 +30,7 @@ type PickerProps = {
   projects: ReadonlyArray<InboxProjectCatalogItem>;
   totalProjectCount: number;
   resolveEnvironmentProject?: (canonicalKey: string) => EnvironmentProject | null;
+  resolveEnvironmentProjects?: (canonicalKey: string) => ReadonlyArray<EnvironmentProject>;
   onToggleProject: (canonicalKey: string) => void;
   onClear: () => void;
   onSelectLanguage: (locale: InboxFilterLocale) => void;
@@ -49,19 +57,42 @@ function CheckboxGlyph({ checked, dark }: { checked: boolean; dark: boolean }) {
   );
 }
 
-function ProjectAvatar({
+function hasExplicitProjectIcon(
+  candidate: EnvironmentProject,
+  fallbackTitle: string,
+): boolean {
+  const title = candidate.title || fallbackTitle;
+  return (
+    resolveProjectIconSymbol(candidate.projectIcon) !== null ||
+    resolveProjectIconGlyph(candidate.projectIcon, title) !== null
+  );
+}
+
+function MatchedT3ProjectAvatar({
   project,
-  envProject,
-  dark,
+  candidates,
+  fallback,
 }: {
   project: InboxProjectCatalogItem;
-  envProject: EnvironmentProject | null;
-  dark: boolean;
+  candidates: ReadonlyArray<EnvironmentProject>;
+  fallback: ReactNode;
 }) {
-  const [failedUrl, setFailedUrl] = useState<string | null>(null);
-  // Prefer T3's native ProjectFavicon (uses projectFaviconUrlAtom + expo-image for PNG/ICO/WebP/SVG
-  // and honours custom projectIcon / faviconPath overrides) matched strictly by owner/repo.
-  if (envProject) {
+  const [current, ...rest] = candidates;
+  const hasExplicit = current ? hasExplicitProjectIcon(current, project.displayKey) : false;
+  const faviconUrl = useAtomValue(
+    !current || current.workspaceRoot == null || hasExplicit
+      ? EMPTY_FAVICON_URL
+      : projectFaviconUrlAtom({
+          environmentId: current.environmentId,
+          cwd: current.workspaceRoot,
+          faviconPath: current.faviconPath,
+        }),
+  );
+  if (!current) {
+    return <>{fallback}</>;
+  }
+  const renderableFaviconUrl = isProjectFaviconFallbackUrl(faviconUrl) ? null : faviconUrl;
+  if (hasExplicit || renderableFaviconUrl !== null) {
     return (
       <View
         style={{
@@ -75,18 +106,42 @@ function ProjectAvatar({
         }}
       >
         <ProjectFavicon
-          environmentId={envProject.environmentId}
+          environmentId={current.environmentId}
           size={16}
-          projectTitle={envProject.title || project.displayKey}
-          workspaceRoot={envProject.workspaceRoot}
-          faviconPath={envProject.faviconPath}
-          projectIcon={envProject.projectIcon}
+          projectTitle={current.title || project.displayKey}
+          workspaceRoot={current.workspaceRoot}
+          faviconPath={current.faviconPath}
+          projectIcon={current.projectIcon}
+          fallbackProjects={rest}
         />
       </View>
     );
   }
-  if (project.iconUrl && failedUrl !== project.iconUrl) {
+  if (rest.length > 0) {
     return (
+      <MatchedT3ProjectAvatar
+        project={project}
+        candidates={rest}
+        fallback={fallback}
+      />
+    );
+  }
+  return <>{fallback}</>;
+}
+
+function ProjectAvatar({
+  project,
+  envProjects,
+  dark,
+}: {
+  project: InboxProjectCatalogItem;
+  envProjects: ReadonlyArray<EnvironmentProject>;
+  dark: boolean;
+}) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  let fallback: ReactNode;
+  if (project.iconUrl && failedUrl !== project.iconUrl) {
+    fallback = (
       <Image
         source={{ uri: project.iconUrl }}
         style={{ width: 16, height: 16, borderRadius: 4, flexShrink: 0 }}
@@ -94,22 +149,36 @@ function ProjectAvatar({
         onError={() => setFailedUrl(project.iconUrl ?? null)}
       />
     );
-  }
-  const badge = deriveProjectBadgeColors(project.displayKey, dark);
-  return (
-    <View
-      className="size-4 shrink-0 items-center justify-center rounded-[4px]"
-      style={{ backgroundColor: badge.bg }}
-    >
-      <Text
-        numberOfLines={1}
-        className="text-[8px] font-t3-bold"
-        style={{ color: badge.fg, letterSpacing: -0.2 }}
+  } else {
+    const badge = deriveProjectBadgeColors(project.displayKey, dark);
+    fallback = (
+      <View
+        className="size-4 shrink-0 items-center justify-center rounded-[4px]"
+        style={{ backgroundColor: badge.bg }}
       >
-        {buildProjectMonogram(project.displayKey)}
-      </Text>
-    </View>
-  );
+        <Text
+          numberOfLines={1}
+          className="text-[8px] font-t3-bold"
+          style={{ color: badge.fg, letterSpacing: -0.2 }}
+        >
+          {buildProjectMonogram(project.displayKey)}
+        </Text>
+      </View>
+    );
+  }
+  // Use T3's native ProjectFavicon only when an explicit projectIcon is set or a
+  // real favicon URL resolves across the matched environments; otherwise fall back
+  // to Momento's project.iconUrl, then the Desktop-palette monogram badge.
+  if (envProjects.length > 0) {
+    return (
+      <MatchedT3ProjectAvatar
+        project={project}
+        candidates={envProjects}
+        fallback={fallback}
+      />
+    );
+  }
+  return <>{fallback}</>;
 }
 
 export function InboxProjectsButton({
@@ -180,6 +249,7 @@ export function InboxProjectsPicker({
   projects,
   totalProjectCount,
   resolveEnvironmentProject,
+  resolveEnvironmentProjects,
   onToggleProject,
   onClear,
   onSelectLanguage,
@@ -359,9 +429,14 @@ export function InboxProjectsPicker({
           </Text>
         ) : (
           projects.map((project) => {
-            const envProject = resolveEnvironmentProject
-              ? resolveEnvironmentProject(project.canonicalKey)
-              : null;
+            const envProjects = resolveEnvironmentProjects
+              ? resolveEnvironmentProjects(project.canonicalKey)
+              : resolveEnvironmentProject
+                ? (() => {
+                    const matched = resolveEnvironmentProject(project.canonicalKey);
+                    return matched ? [matched] : [];
+                  })()
+                : [];
             return (
               <Pressable
                 key={project.canonicalKey}
@@ -380,7 +455,7 @@ export function InboxProjectsPicker({
                 }}
               >
                 <CheckboxGlyph checked={project.selected} dark={dark} />
-                <ProjectAvatar project={project} envProject={envProject} dark={dark} />
+                <ProjectAvatar project={project} envProjects={envProjects} dark={dark} />
                 <Text
                   numberOfLines={2}
                   className="min-w-0 flex-1 text-xs font-t3-medium"

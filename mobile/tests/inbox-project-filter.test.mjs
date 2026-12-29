@@ -189,8 +189,11 @@ test("Android wires feed projectIconUrls with safe same-origin resolution, image
 
 test("Android InboxProjectsPicker resolves real T3 project favicons strictly by canonical owner/repo key", async () => {
   const {
+    DESKTOP_PROJECT_PALETTE_HUES,
+    buildCanonicalProjectIconGroupIndex,
     buildCanonicalProjectIconIndex,
     matchCanonicalEnvironmentProject,
+    matchCanonicalEnvironmentProjects,
     deriveProjectBadgeColors,
   } = await import(
     "../overlay/apps/mobile/src/features/infinity/projectIconMatch.ts"
@@ -211,8 +214,11 @@ test("Android InboxProjectsPicker resolves real T3 project favicons strictly by 
   // Verify T3 host project wiring (useProjects -> ProjectFavicon) and MIME normalization.
   assert.match(pillSource, /useProjects\(\)/);
   assert.match(pillSource, /buildCanonicalProjectIconIndex\(t3Projects\)/);
+  assert.match(pillSource, /buildCanonicalProjectIconGroupIndex\(t3Projects\)/);
   assert.match(pillSource, /resolveEnvironmentProject=/);
+  assert.match(pillSource, /resolveEnvironmentProjects=/);
   assert.match(pickerSource, /<ProjectFavicon/);
+  assert.match(pickerSource, /fallbackProjects=\{rest\}/);
   assert.match(pickerSource, /deriveProjectBadgeColors/);
   assert.match(apiSource, /ALLOWED_ICON_MEDIA_TYPES\.has\(uriMime\)/);
 
@@ -253,9 +259,16 @@ test("Android InboxProjectsPicker resolves real T3 project favicons strictly by 
       faviconPath: "favicon.png",
       workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity",
     },
+    {
+      id: "p-real-env2",
+      environmentId: "env-2",
+      title: "t3-infinity",
+      workspaceRoot: "/home/Storage/Projects/repositories/ThomasMcFarlane/t3-infinity",
+    },
   ];
 
   const index = buildCanonicalProjectIconIndex(projects);
+  const groupIndex = buildCanonicalProjectIconGroupIndex(projects);
 
   // Strict canonical owner/repo matches stay isolated across orgs.
   assert.equal(matchCanonicalEnvironmentProject("DynacomSolutions/.cluster", index)?.id, "p-dyn");
@@ -266,12 +279,76 @@ test("Android InboxProjectsPicker resolves real T3 project favicons strictly by 
   assert.equal(matchCanonicalEnvironmentProject(".cluster", index), null);
   assert.equal(matchCanonicalEnvironmentProject("t3-infinity", index), null);
 
-  // Worktree path fallback resolves org/repo accurately and non-scratch with favicon wins.
+  // Non-scratch with favicon wins AND multi-env candidates are preserved for fallbackProjects.
   assert.equal(matchCanonicalEnvironmentProject("ThomasMcFarlane/t3-infinity", index)?.id, "p-real");
+  assert.deepEqual(
+    matchCanonicalEnvironmentProjects("ThomasMcFarlane/t3-infinity", groupIndex).map((p) => p.id),
+    ["p-real", "p-real-env2", "p-scratch"],
+  );
 
-  // Deterministic badge fallback returns stable colour pairs.
+  // N1: Worktree-only path under `/repositories/.worktrees/` resolves to `<org>/<repo>`,
+  // never `.worktrees/<org>`.
+  const worktreeOnlyIndex = buildCanonicalProjectIconIndex([
+    {
+      id: "p-wt-only",
+      environmentId: "env-1",
+      title: "only-worktree",
+      workspaceRoot: "/home/Storage/Projects/repositories/.worktrees/ThomasMcFarlane/task-42/only-worktree",
+    },
+  ]);
+  assert.equal(matchCanonicalEnvironmentProject("ThomasMcFarlane/only-worktree", worktreeOnlyIndex)?.id, "p-wt-only");
+  assert.equal(matchCanonicalEnvironmentProject(".worktrees/ThomasMcFarlane", worktreeOnlyIndex), null);
+
+  // N2: When `origin` exists on a fork, index only `origin` so the fork cannot supply upstream's icon.
+  const forkIndex = buildCanonicalProjectIconIndex([
+    {
+      id: "p-fork",
+      environmentId: "env-1",
+      title: "t3code-fork",
+      faviconPath: "fork-icon.png",
+      workspaceRoot: "/home/Storage/Projects/repositories/UpstreamOrg/cool-app",
+      repositoryIdentity: {
+        canonicalKey: "github.com/UpstreamOrg/cool-app",
+        owner: "UpstreamOrg",
+        name: "cool-app",
+        origin: {
+          canonicalKey: "github.com/ForkUser/cool-app",
+          owner: "ForkUser",
+          name: "cool-app",
+        },
+      },
+    },
+  ]);
+  assert.equal(matchCanonicalEnvironmentProject("ForkUser/cool-app", forkIndex)?.id, "p-fork");
+  assert.equal(matchCanonicalEnvironmentProject("UpstreamOrg/cool-app", forkIndex), null);
+
+  // N4: Deterministic badge fallback matches Desktop's exact 12-hue palette.
+  assert.deepEqual(
+    DESKTOP_PROJECT_PALETTE_HUES,
+    [280, 248, 215, 190, 160, 140, 88, 52, 28, 350, 318, 265],
+  );
   const darkBadgeA = deriveProjectBadgeColors("ThomasMcFarlane/t3-infinity", true);
   const darkBadgeB = deriveProjectBadgeColors("thomasmcfarlane/t3-infinity", true);
   assert.deepEqual(darkBadgeA, darkBadgeB);
+  assert.ok(DESKTOP_PROJECT_PALETTE_HUES.includes(darkBadgeA.hue));
   assert.ok(darkBadgeA.bg && darkBadgeA.fg);
+  const lightBadge = deriveProjectBadgeColors("ThomasMcFarlane/t3-infinity", false);
+  assert.equal(lightBadge.hue, darkBadgeA.hue);
+});
+
+test("B1: matched T3 project with no favicon falls back to Momento project.iconUrl instead of blocking it with a monogram", () => {
+  const pickerSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InboxProjectsPicker.tsx"),
+    "utf8",
+  );
+  // Must inspect resolved favicon URL + explicit projectIcon before returning <ProjectFavicon>.
+  assert.match(pickerSource, /isProjectFaviconFallbackUrl\(faviconUrl\)/);
+  assert.match(pickerSource, /hasExplicitProjectIcon\(current,\s*project\.displayKey\)/);
+  assert.match(pickerSource, /if \(hasExplicit \|\| renderableFaviconUrl !== null\)/);
+  // Must fall back to `fallback` (Momento iconUrl -> Desktop-palette monogram) when neither resolves.
+  assert.match(pickerSource, /return <>\{fallback\}<\/>;/);
+  // Must recurse through remaining matched environment candidates before giving up.
+  assert.match(pickerSource, /if \(rest\.length > 0\) \{\s*return \(\s*<MatchedT3ProjectAvatar/);
+  // Must pass `fallback` constructed from project.iconUrl before monogram.
+  assert.match(pickerSource, /<MatchedT3ProjectAvatar[\s\S]*fallback=\{fallback\}/);
 });

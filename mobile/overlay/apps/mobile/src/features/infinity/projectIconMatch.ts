@@ -68,7 +68,9 @@ function ownerRepoFromWorkspacePath(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const normalized = raw.trim().replace(/\\/g, "/").replace(/\/+$/g, "");
   if (!normalized) return null;
-  const markers = ["/repositories/", "/repos/", "/.worktrees/"];
+  // Check `/.worktrees/` before `/repositories/` so nested paths like
+  // `.../repositories/.worktrees/<org>/<task>/<repo>` resolve to `<org>/<repo>`.
+  const markers = ["/.worktrees/", "/repositories/", "/repos/"];
   for (const marker of markers) {
     const idx = normalized.indexOf(marker);
     if (idx < 0) continue;
@@ -100,6 +102,9 @@ export function extractCanonicalOwnerRepoKeys(project: ProjectIconCandidate | nu
         add(normalizeOwnerRepo(`${origin.owner}/${origin.name}`));
       }
       add(ownerRepoFromCanonicalKey(origin.canonicalKey));
+      // When `origin` identity exists, index only `origin` so a fork cannot
+      // supply the upstream repository's icon.
+      if (keys.size > 0) return [...keys];
     }
     add(normalizeOwnerRepo(repo.displayName));
     if (repo.owner && repo.name) {
@@ -120,25 +125,80 @@ function projectPreferenceScore(project: ProjectIconCandidate): number {
   return score;
 }
 
+function projectCandidateIdentity(project: ProjectIconCandidate): string {
+  return JSON.stringify([
+    project.id ?? null,
+    project.environmentId ?? null,
+    project.workspaceRoot ?? null,
+  ]);
+}
+
+/**
+ * Build a Map keyed strictly by lowercase canonical `owner/repo` string,
+ * preserving all distinct candidates (e.g. across multiple environments)
+ * sorted by preference score descending so callers can pass `fallbackProjects`.
+ */
+export function buildCanonicalProjectIconGroupIndex<T extends ProjectIconCandidate>(
+  projects: ReadonlyArray<T> | null | undefined,
+): Map<string, T[]> {
+  const index = new Map<string, T[]>();
+  const seenByKey = new Map<string, Set<string>>();
+  if (!Array.isArray(projects)) return index;
+  for (const project of projects) {
+    if (!project || typeof project !== "object") continue;
+    const keys = extractCanonicalOwnerRepoKeys(project);
+    const identity = projectCandidateIdentity(project);
+    for (const key of keys) {
+      let seen = seenByKey.get(key);
+      if (!seen) {
+        seen = new Set<string>();
+        seenByKey.set(key, seen);
+      }
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      const list = index.get(key);
+      if (list) {
+        list.push(project);
+      } else {
+        index.set(key, [project]);
+      }
+    }
+  }
+  for (const list of index.values()) {
+    if (list.length > 1) {
+      list.sort((a, b) => projectPreferenceScore(b) - projectPreferenceScore(a));
+    }
+  }
+  return index;
+}
+
 /**
  * Build a Map keyed strictly by lowercase canonical `owner/repo` string.
  */
 export function buildCanonicalProjectIconIndex<T extends ProjectIconCandidate>(
   projects: ReadonlyArray<T> | null | undefined,
 ): Map<string, T> {
+  const groups = buildCanonicalProjectIconGroupIndex(projects);
   const index = new Map<string, T>();
-  if (!Array.isArray(projects)) return index;
-  for (const project of projects) {
-    if (!project || typeof project !== "object") continue;
-    const keys = extractCanonicalOwnerRepoKeys(project);
-    for (const key of keys) {
-      const existing = index.get(key);
-      if (!existing || projectPreferenceScore(project) > projectPreferenceScore(existing)) {
-        index.set(key, project);
-      }
-    }
+  for (const [key, list] of groups.entries()) {
+    if (list[0]) index.set(key, list[0]);
   }
   return index;
+}
+
+/**
+ * Strictly look up all matching `EnvironmentProject` candidates by canonical `owner/repo` key,
+ * ordered best-first so callers can pass `rest` as `fallbackProjects` to `<ProjectFavicon>`.
+ */
+export function matchCanonicalEnvironmentProjects<T extends ProjectIconCandidate>(
+  projectKey: string | null | undefined,
+  index: ReadonlyMap<string, ReadonlyArray<T>> | null | undefined,
+): T[] {
+  if (!index || typeof projectKey !== "string") return [];
+  const canonical = normalizeOwnerRepo(projectKey);
+  if (!canonical) return [];
+  const matches = index.get(canonical);
+  return matches ? [...matches] : [];
 }
 
 /**
@@ -155,37 +215,31 @@ export function matchCanonicalEnvironmentProject<T extends ProjectIconCandidate>
   return index.get(canonical) ?? null;
 }
 
-const BADGE_PALETTE_DARK: ReadonlyArray<{ bg: string; fg: string }> = [
-  { bg: "#2e2a4a", fg: "#c4b5fd" },
-  { bg: "#1f3347", fg: "#93c5fd" },
-  { bg: "#1e3a34", fg: "#86efac" },
-  { bg: "#3b2f1e", fg: "#fcd34d" },
-  { bg: "#3f2634", fg: "#f9a8d4" },
-  { bg: "#2b303c", fg: "#cbd5e1" },
+// Desktop's exact 12-hue palette (`src/native-bottom-pill.mjs`).
+export const DESKTOP_PROJECT_PALETTE_HUES: ReadonlyArray<number> = [
+  280, 248, 215, 190, 160, 140, 88, 52, 28, 350, 318, 265,
 ];
 
-const BADGE_PALETTE_LIGHT: ReadonlyArray<{ bg: string; fg: string }> = [
-  { bg: "#ede9fe", fg: "#5b21b6" },
-  { bg: "#dbeafe", fg: "#1e40af" },
-  { bg: "#d1fae5", fg: "#065f46" },
-  { bg: "#fef3c7", fg: "#92400e" },
-  { bg: "#fce7f3", fg: "#9d174d" },
-  { bg: "#e4e4e7", fg: "#3f3f46" },
-];
-
-/**
- * Deterministic fallback monogram badge colours matching Desktop's FNV-1a hue hash.
- */
-export function deriveProjectBadgeColors(
-  projectKey: string,
-  dark: boolean,
-): { bg: string; fg: string } {
-  const normalized = String(projectKey ?? "").trim().toLowerCase();
+function deterministicHue(seed: string): number {
+  const normalized = String(seed ?? "").trim().toLowerCase();
   let hash = 2166136261;
   for (let i = 0; i < normalized.length; i += 1) {
     hash ^= normalized.charCodeAt(i);
     hash = Math.imul(hash, 16777619);
   }
-  const palette = dark ? BADGE_PALETTE_DARK : BADGE_PALETTE_LIGHT;
-  return palette[Math.abs(hash) % palette.length] ?? palette[0]!;
+  return DESKTOP_PROJECT_PALETTE_HUES[Math.abs(hash) % DESKTOP_PROJECT_PALETTE_HUES.length] ?? 280;
+}
+
+/**
+ * Deterministic fallback monogram badge colours matching Desktop's 12-hue FNV-1a palette.
+ */
+export function deriveProjectBadgeColors(
+  projectKey: string,
+  dark: boolean,
+): { bg: string; fg: string; hue: number } {
+  const cleanKey = String(projectKey ?? "").trim();
+  const hue = deterministicHue(`project:${cleanKey}`);
+  return dark
+    ? { bg: `hsl(${hue}, 42%, 22%)`, fg: `hsl(${hue}, 82%, 82%)`, hue }
+    : { bg: `hsl(${hue}, 65%, 91%)`, fg: `hsl(${hue}, 65%, 30%)`, hue };
 }
