@@ -447,6 +447,7 @@ function hasApprovalPromptSignal(question) {
 export function isApprovalQuestion(question) {
   if (!question || typeof question !== "object") return false;
   if (question.approval != null) return true;
+  if (isReadyForTestQuestion(question)) return false;
   const kind = typeof question.kind === "string" ? question.kind.trim().toLowerCase() : "";
   const hasStructuredMark =
     APPROVAL_HOST_CONTEXT_KINDS.has(kind)
@@ -1699,6 +1700,8 @@ function isLoopbackOrPrivateHost(hostname) {
   if (host.startsWith("[") && host.endsWith("]")) {
     host = host.slice(1, -1);
   }
+  host = host.replace(/\.+$/, "");
+  if (!host) return true;
   if (LOOPBACK_HOSTS.has(host)) return true;
   if (host.endsWith(".local") || host.endsWith(".localhost") || host.endsWith(".internal")) return true;
   if (host === "::" || host === "0:0:0:0:0:0:0:0" || host === "0:0:0:0:0:0:0:1") return true;
@@ -1894,6 +1897,8 @@ export function sanitizeAudioUrl(value, allowedOrigin = null) {
   }
 
   if (!lower.startsWith("https://")) return null;
+  const rawPathOnly = extractRawUrlPath(trimmed);
+  if (hasDotOrEncodedTraversalSegment(rawPathOnly)) return null;
   let parsed;
   try {
     parsed = new URL(trimmed);
@@ -1902,6 +1907,8 @@ export function sanitizeAudioUrl(value, allowedOrigin = null) {
   }
   if (parsed.protocol !== "https:") return null;
   if (parsed.username || parsed.password || !parsed.hostname) return null;
+  if (allowedOrigin && matchesAllowedOrigin(parsed.origin, allowedOrigin)) return null;
+  if (hasDotOrEncodedTraversalSegment(parsed.pathname)) return null;
   if (isLoopbackOrPrivateHost(parsed.hostname)) return null;
   return { url: parsed.href, needsAuth: false, kind: "external" };
 }

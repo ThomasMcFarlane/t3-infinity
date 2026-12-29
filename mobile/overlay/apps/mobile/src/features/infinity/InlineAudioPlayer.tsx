@@ -1,10 +1,10 @@
 import { useReleasingSharedObjectWithLifecycle } from "expo";
 import { createAudioPlayer, useAudioPlayerStatus } from "expo-audio";
 import { File, Paths } from "expo-file-system";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, AppState, Pressable, View, type GestureResponderEvent } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
-import { disposeAudioPlayer } from "../../lib/audioSession";
+import { createAudioPlaybackSession, disposeAudioPlayer } from "../../lib/audioSession";
 import { uuidv4 } from "../../lib/uuid";
 import {
   createAudioPlaybackCoordinator,
@@ -55,7 +55,18 @@ function AudioPlayerBody({
   );
   const status = useAudioPlayerStatus(player);
   const [seekError, setSeekError] = useState(false);
+  const [playbackError, setPlaybackError] = useState(false);
   const [barWidth, setBarWidth] = useState(0);
+
+  const session = useMemo(
+    () =>
+      createAudioPlaybackSession(player, false, (requested) => {
+        if (!requested) {
+          androidAudioCoordinator.notifyStopped(id);
+        }
+      }),
+    [id, player],
+  );
 
   const effectiveDuration =
     Number.isFinite(status.duration) && status.duration > 0
@@ -66,14 +77,26 @@ function AudioPlayerBody({
   const progressRatio =
     effectiveDuration > 0 ? Math.max(0, Math.min(1, currentTime / effectiveDuration)) : 0;
   const isPlaying = Boolean(status.playing);
-  const isBuffering = Boolean(status.isBuffering) || (!status.isLoaded && !status.error);
-  const hasError = Boolean(status.error) || seekError;
+  const hasError = Boolean(status.error) || playbackError || seekError;
+  const isBuffering = Boolean(status.isBuffering) || (!status.isLoaded && !hasError);
+
+  useEffect(() => {
+    if (status.error) {
+      setPlaybackError(true);
+    } else if (status.playing) {
+      setPlaybackError(false);
+    }
+  }, [status.error, status.playing]);
+
+  useEffect(() => {
+    session.playingChanged(isPlaying);
+  }, [isPlaying, session]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (state) => {
       if (state !== "active") {
         try {
-          player.pause();
+          session.pause();
         } catch {
           // Best-effort pause when app leaves foreground.
         }
@@ -83,25 +106,26 @@ function AudioPlayerBody({
     return () => {
       subscription.remove();
       try {
-        player.pause();
+        session.stop();
       } catch {
         // Best-effort pause on unmount.
       }
       androidAudioCoordinator.notifyStopped(id);
     };
-  }, [id, player]);
+  }, [id, session]);
 
   useEffect(() => {
     if (status.didJustFinish || status.error) {
+      session.stop();
       androidAudioCoordinator.notifyStopped(id);
     }
-  }, [id, status.didJustFinish, status.error]);
+  }, [id, session, status.didJustFinish, status.error]);
 
   const handleTogglePlay = (event: GestureResponderEvent) => {
     stopTouchPropagation(event);
     if (isPlaying) {
       try {
-        player.pause();
+        session.pause();
       } catch {
         // Ignore stale native player pause errors.
       }
@@ -109,9 +133,10 @@ function AudioPlayerBody({
       return;
     }
     setSeekError(false);
+    setPlaybackError(false);
     androidAudioCoordinator.requestPlay(id, () => {
       try {
-        player.pause();
+        session.pause();
       } catch {
         // Ignore pause errors from replaced players.
       }
@@ -119,24 +144,22 @@ function AudioPlayerBody({
     const shouldRewind =
       Boolean(status.didJustFinish) ||
       (effectiveDuration > 0 && currentTime >= effectiveDuration - 0.1);
-    if (shouldRewind) {
-      void player
-        .seekTo(0)
-        .then(() => {
-          player.play();
-        })
-        .catch(() => {
-          setSeekError(true);
+    const prepare = shouldRewind
+      ? async () => {
+          await player.seekTo(0);
+        }
+      : undefined;
+    void session
+      .play(prepare)
+      .then((allowed) => {
+        if (!allowed) {
           androidAudioCoordinator.notifyStopped(id);
-        });
-      return;
-    }
-    try {
-      player.play();
-    } catch {
-      setSeekError(true);
-      androidAudioCoordinator.notifyStopped(id);
-    }
+        }
+      })
+      .catch(() => {
+        setPlaybackError(true);
+        androidAudioCoordinator.notifyStopped(id);
+      });
   };
 
   const handleSeekPress = (event: GestureResponderEvent) => {
@@ -214,6 +237,7 @@ function AudioPlayerBody({
             onPress={(event) => {
               stopTouchPropagation(event);
               setSeekError(false);
+              setPlaybackError(false);
               onRetry();
             }}
             className="rounded-full border border-input-border bg-background px-2.5 py-0.5 active:opacity-75"
@@ -350,6 +374,7 @@ export function InlineAudioPlayer({
 
   return (
     <AudioPlayerBody
+      key={retryCount}
       id={id}
       uri={resolvedUri}
       audio={audio}

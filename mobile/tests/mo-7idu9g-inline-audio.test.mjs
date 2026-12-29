@@ -26,12 +26,15 @@ test("mo-7idu9g: mobile pillI18n provides en-GB and th inline audio strings", ()
   }
 });
 
-test("mo-7idu9g: InlineAudioPlayer uses expo-audio, exclusive coordinator, stopPropagation, and React-Compiler-safe try blocks", () => {
+test("mo-7idu9g: InlineAudioPlayer uses expo-audio, exclusive coordinator, stopPropagation, audio session, sticky error, keyed remount, and React-Compiler-safe try blocks", () => {
   const src = readFileSync(join(infinityDir, "InlineAudioPlayer.tsx"), "utf8");
   assert.match(src, /from "expo-audio"/);
+  assert.match(src, /createAudioPlaybackSession/);
   assert.match(src, /createAudioPlaybackCoordinator/);
   assert.match(src, /androidAudioCoordinator\.requestPlay/);
   assert.match(src, /androidAudioCoordinator\.notifyStopped/);
+  assert.match(src, /key=\{retryCount\}/);
+  assert.match(src, /const \[playbackError, setPlaybackError\] = useState\(false\)/);
   assert.match(src, /event\?\.stopPropagation\?\.\(\)/);
   assert.match(src, /fetchAttachmentBlob\(audio\.url,\s*\{\s*kind:\s*"audio"/);
   assert.match(src, /min-w-0/);

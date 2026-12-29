@@ -2085,6 +2085,16 @@ test("mo-7idu9g: audio URL validation accepts Momento attachments and safe publi
     "/api/v1/projects/DynacomSolutions/momento/attachments/%2e%2e/secret",
     "/api/v1/projects/DynacomSolutions/momento/attachments/a\\b",
     "/api/v1/projects/DynacomSolutions/momento/attachments/a\u0000b",
+    `${origin}/api/v1/admin/users`,
+    `${origin}/api/v1/projects/DynacomSolutions/momento/attachments/att-1?foo=bar`,
+    `${origin}/api/v1/projects/DynacomSolutions/momento/attachments/att-1#frag`,
+    "https://cdn.example.com/voices/../secret.mp3",
+    "https://cdn.example.com/voices/%2e%2e/secret.mp3",
+    "https://localhost./a.mp3",
+    "https://internal.localhost./a.mp3",
+    "https://service.internal./a.mp3",
+    "https://service.local./a.mp3",
+    "https://127.0.0.1./a.mp3",
   ];
   for (const url of rejected) {
     assert.equal(sanitizeAudioUrl(url, origin), null, `Expected audio URL to be rejected: ${url}`);
@@ -2217,4 +2227,51 @@ test("mo-7idu9g: playback coordinator enforces exclusive playback and formatAudi
   assert.equal(formatAudioTimestamp(4), "0:04");
   assert.equal(formatAudioTimestamp(72.9), "1:12");
   assert.equal(formatAudioTimestamp(Number.NaN), "0:00");
+});
+
+test("mo-2lajwd: sign_off items never leak into Approvals via title or host_context heuristics, while structured approvals stay", () => {
+  const signOffWithApprovalTitle = {
+    id: "q-signoff-title",
+    kind: "sign_off",
+    title: "Access approval: new flow",
+    prompts: [{
+      id: "decision",
+      prompt: "Sign off on the new flow?",
+      allow_free_text: false,
+      options: [
+        { id: "approve", label: "Approve" },
+        { id: "reject", label: "Reject" },
+      ],
+    }],
+  };
+  const signOffWithAgentAccessContext = {
+    id: "q-signoff-agent-access",
+    kind: "sign_off",
+    title: "Approval request: verify UI",
+    host_context: { source: "agent-access" },
+    prompts: [{
+      id: "decision",
+      prompt: "Verify the access UI",
+      allow_free_text: false,
+      options: [
+        { id: "approve", label: "Approve" },
+        { id: "reject", label: "Reject" },
+      ],
+    }],
+  };
+  const structuredApproval = {
+    id: "q-structured-approval",
+    kind: "sign_off",
+    title: "Approve production deploy",
+    approval: {
+      title: "Production deploy",
+      action: "deploy",
+      status: "pending",
+    },
+    prompts: [],
+  };
+
+  assert.equal(isApprovalQuestion(signOffWithApprovalTitle), false);
+  assert.equal(isApprovalQuestion(signOffWithAgentAccessContext), false);
+  assert.equal(isApprovalQuestion(structuredApproval), true);
 });

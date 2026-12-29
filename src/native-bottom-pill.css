@@ -2787,10 +2787,44 @@
 }
 
 .t3-native-bottom-pill .ast-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
   padding: 16px 14px;
   text-align: center;
   font-size: 12px;
   color: var(--ast-muted);
+  min-width: 0;
+  overflow-x: clip;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .ast-empty-text {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .t3-np-clear-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  max-width: 100%;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--ast-hair);
+  background: var(--ast-surface-2, rgba(255, 255, 255, 0.06));
+  color: var(--ast-fg, inherit);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .t3-np-clear-filter-btn:hover {
+  background: var(--ast-hover, rgba(255, 255, 255, 0.12));
 }
 
 /* Centre the compact tab strip independently of the expanded panel. */
@@ -4276,6 +4310,9 @@
 }
 
 .t3-native-bottom-pill .t3-np-inbox-filter-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
   flex: 1 1 auto;
   overflow-x: clip;
