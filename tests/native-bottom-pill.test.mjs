@@ -58,6 +58,7 @@ import {
   buildQuestionAttentionItems,
   clearSharedMomentoApiClients,
   collectMarkdownImageUrls,
+  createGlobalPillStateStore,
   computeSilentRetryDelayMs,
   createInlineAudioPlayerComponent,
   getPillCopy,
@@ -23027,4 +23028,141 @@ test("mo-d4mbwz R2: Thai mode localises all markdown inline comment controls wit
   assertNoEnglishCommentControls(mdr, "edit-comment-error");
   assert.match(collectText(findOne(mdr, (n) => n.props?.["data-t3-pill-mdr-comment-edit-error"] === commentId)), /ความคิดเห็นเกินขีดจำกัด/);
   assert.match(collectText(findOne(mdr, (n) => n.props?.["data-t3-pill-mdr-comment-edit-save"] === commentId)), /บันทึก/);
+});
+
+test("B1 (mo-fnly1k): cold parent thread with sub-thread question keeps pill count after effects on thread switch and first mount", () => {
+  const mkHangingClient = () => ({
+    listQuestions: () => new Promise(() => {}),
+    listPinnedFeed: () => new Promise(() => {}),
+    listIssues: () => new Promise(() => {}),
+    openStream: () => () => {},
+    startLiveUpdates: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  });
+
+  const qSub = {
+    id: "moq-b1-sub-1",
+    status: "open",
+    project: "acme/repo",
+    title: "Sub-thread question",
+    chatKey: "hq0:SUB-1",
+    thread_id: "SUB-1",
+    threadId: "SUB-1",
+    environmentId: "hq0",
+    prompts: [{ id: "p1", text: "Sub question?", type: "single_choice", options: [{ id: "o1", label: "Yes" }] }],
+  };
+
+  const countBadgeText = (tree) => {
+    const inputTab = findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+    assert.ok(inputTab, "expected data-t3-pill-tab='input' segment to be rendered");
+    return collectText(inputTab);
+  };
+
+  // Case 1: Thread switch from warm thread to cold parent thread with question on sub-thread.
+  {
+    const pillStateStore = createGlobalPillStateStore();
+    pillStateStore.setInboxQuestions([qSub], { nowMs: 100 });
+    const apiClient = mkHangingClient();
+    const host = makeStatefulReact();
+    let currentCtx = {
+      scope: "thread",
+      projectKey: "acme/repo",
+      chatKey: "hq0:WARM",
+      threadId: "WARM",
+      environmentId: "hq0",
+      subtaskThreadKeys: [],
+    };
+    const render = () => {
+      host.reset();
+      return NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient,
+        pillStateStore,
+        widgetId: "native-pill-b1-switch",
+        context: currentCtx,
+      });
+    };
+
+    render();
+    host.flush();
+
+    currentCtx = {
+      scope: "thread",
+      projectKey: "acme/repo",
+      chatKey: "hq0:PARENT",
+      threadId: "PARENT",
+      environmentId: "hq0",
+      subtaskThreadKeys: ["hq0:SUB-1"],
+    };
+    const firstCommit = render();
+    assert.match(countBadgeText(firstCommit), /\b1\b/, "switch first commit must show sub-thread question count");
+
+    host.flush();
+    const afterEffects = render();
+    assert.match(countBadgeText(afterEffects), /\b1\b/, "switch must NOT flash blank after effects run");
+    host.cleanup();
+  }
+
+  // Case 2: First mount directly on cold parent thread with question on sub-thread.
+  {
+    const pillStateStore = createGlobalPillStateStore();
+    pillStateStore.setInboxQuestions([qSub], { nowMs: 100 });
+    const apiClient = mkHangingClient();
+    const host = makeStatefulReact();
+    const render = () => {
+      host.reset();
+      return NativeBottomPill({
+        React: host.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        apiClient,
+        pillStateStore,
+        widgetId: "native-pill-b1-mount",
+        context: {
+          scope: "thread",
+          projectKey: "acme/repo",
+          chatKey: "hq0:PARENT",
+          threadId: "PARENT",
+          environmentId: "hq0",
+          subtaskThreadKeys: ["hq0:SUB-1"],
+        },
+      });
+    };
+
+    const firstCommit = render();
+    assert.match(countBadgeText(firstCommit), /\b1\b/, "first mount must show sub-thread question count");
+
+    host.flush();
+    const afterEffects = render();
+    assert.match(countBadgeText(afterEffects), /\b1\b/, "first mount must NOT flash blank after effects run");
+    host.cleanup();
+  }
+});
+
+test("N1 (mo-fnly1k): seedInboxQuestions never resurrects pruned, dropped, answered, or caller-settled questions", () => {
+  const store = createGlobalPillStateStore();
+  const qPruned = { id: "q-pruned", status: "open", project: "acme/repo", chatKey: "hq0:T1", threadId: "T1" };
+  const qDropped = { id: "q-dropped", status: "open", project: "acme/repo", chatKey: "hq0:T2", threadId: "T2" };
+  const qStillOpen = { id: "q-open", status: "open", project: "acme/repo", chatKey: "hq0:T3", threadId: "T3" };
+  const qAnswered = { id: "q-answered", status: "answered", project: "acme/repo", chatKey: "hq0:T4", threadId: "T4" };
+  const qCallerSettled = { id: "q-caller-settled", status: "open", project: "acme/repo", chatKey: "hq0:T5", threadId: "T5" };
+  const qFresh = { id: "q-fresh", status: "open", project: "acme/repo", chatKey: "hq0:T6", threadId: "T6" };
+
+  // Seed initial authoritative snapshot containing qPruned, qDropped, qStillOpen.
+  store.setInboxQuestions([qPruned, qDropped, qStillOpen], { nowMs: 100 });
+  assert.equal(store.pruneQuestion("q-pruned", { nowMs: 150 }), true);
+  // Subsequent authoritative snapshot drops qDropped.
+  store.setInboxQuestions([qStillOpen], { nowMs: 200 });
+
+  const changed = store.seedInboxQuestions(
+    [qPruned, qDropped, qAnswered, qCallerSettled, qFresh],
+    { nowMs: 250, settledIds: new Set(["q-caller-settled"]) },
+  );
+  assert.equal(changed, true);
+
+  const ids = store.getInbox().rawQuestions.map((q) => q.id).sort();
+  assert.deepEqual(ids, ["q-fresh", "q-open"]);
 });

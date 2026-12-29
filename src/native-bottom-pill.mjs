@@ -6332,8 +6332,30 @@ export function createGlobalPillStateStore({
 } = {}) {
   const entries = new Map();
   const listeners = new Set();
+  const settledQuestionIds = new Map();
   const entryCap = Number.isFinite(maxEntries) && maxEntries > 0 ? Math.floor(maxEntries) : GLOBAL_PILL_STORE_MAX_ENTRIES;
   let version = 0;
+
+  function pruneExpiredSettled(nowMs = Date.now()) {
+    if (settledQuestionIds.size === 0) return;
+    for (const [id, settledAt] of settledQuestionIds.entries()) {
+      if (nowMs - settledAt > SETTLED_QUESTION_TTL_MS) {
+        settledQuestionIds.delete(id);
+      }
+    }
+  }
+
+  function recordSettledId(questionId, nowMs = Date.now()) {
+    if (typeof questionId !== "string" || !questionId) return;
+    pruneExpiredSettled(nowMs);
+    settledQuestionIds.delete(questionId);
+    settledQuestionIds.set(questionId, nowMs);
+    while (settledQuestionIds.size > MAX_SETTLED_QUESTION_IDS) {
+      const oldestKey = settledQuestionIds.keys().next().value;
+      if (oldestKey === undefined) break;
+      settledQuestionIds.delete(oldestKey);
+    }
+  }
 
   function touchLru(key, entry) {
     entries.delete(key);
@@ -6492,16 +6514,40 @@ export function createGlobalPillStateStore({
     },
     setInboxQuestions(rawQuestions, options = {}) {
       const { questionsLoaded = true, ...rest } = options;
+      const nowMs = rest.nowMs ?? Date.now();
+      if (questionsLoaded && Array.isArray(rawQuestions)) {
+        const prevInbox = entries.get(GLOBAL_PILL_INBOX_KEY);
+        const nextIds = new Set();
+        for (const q of rawQuestions) {
+          if (typeof q?.id === "string" && q.id) {
+            nextIds.add(q.id);
+            if (!q.status || q.status === "open") {
+              settledQuestionIds.delete(q.id);
+            }
+          }
+        }
+        if (prevInbox && Array.isArray(prevInbox.rawQuestions)) {
+          for (const prevQ of prevInbox.rawQuestions) {
+            if (typeof prevQ?.id === "string" && prevQ.id && !nextIds.has(prevQ.id)) {
+              recordSettledId(prevQ.id, nowMs);
+            }
+          }
+        }
+      }
       return upsert(GLOBAL_PILL_INBOX_KEY, { rawQuestions, questionsLoaded }, {
         ...rest,
         meta: { ...(rest.meta ?? {}), scope: "inbox" },
       });
     },
-    seedInboxQuestions(rawQuestions, { nowMs = Date.now() } = {}) {
+    seedInboxQuestions(rawQuestions, { nowMs = Date.now(), settledIds = null } = {}) {
       if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) return false;
+      pruneExpiredSettled(nowMs);
       let changed = false;
       for (const question of rawQuestions) {
         if (!question || typeof question !== "object" || typeof question.id !== "string" || !question.id) continue;
+        if (question.status && question.status !== "open") continue;
+        if (settledQuestionIds.has(question.id)) continue;
+        if (settledIds && typeof settledIds.has === "function" && settledIds.has(question.id)) continue;
         const inbox = entries.get(GLOBAL_PILL_INBOX_KEY) ?? makeBaseEntry(GLOBAL_PILL_INBOX_KEY, { scope: "inbox" });
         if (mergeQuestionIntoEntry(GLOBAL_PILL_INBOX_KEY, inbox, question, nowMs, { advanceSnapshot: false })) {
           changed = true;
@@ -6542,6 +6588,11 @@ export function createGlobalPillStateStore({
     upsertQuestion(question, { nowMs = Date.now(), targetKey = null } = {}) {
       if (!question || typeof question !== "object" || typeof question.id !== "string" || !question.id) {
         return false;
+      }
+      if (!question.status || question.status === "open") {
+        settledQuestionIds.delete(question.id);
+      } else {
+        recordSettledId(question.id, nowMs);
       }
       let changed = false;
       const inbox = entries.get(GLOBAL_PILL_INBOX_KEY) ?? makeBaseEntry(GLOBAL_PILL_INBOX_KEY, { scope: "inbox" });
@@ -6588,8 +6639,9 @@ export function createGlobalPillStateStore({
     setSnapshot(key, patch, options = {}) {
       return upsert(key, patch, options);
     },
-    pruneQuestion(questionId) {
+    pruneQuestion(questionId, { nowMs = Date.now() } = {}) {
       if (!questionId) return false;
+      recordSettledId(questionId, nowMs);
       let changed = false;
       for (const [key, entry] of entries.entries()) {
         if (!Array.isArray(entry.rawQuestions) || entry.rawQuestions.length === 0) continue;
@@ -7763,6 +7815,30 @@ export function NativeBottomPill({
     projectCwd: context?.projectCwd ?? null,
     cwd: context?.cwd ?? null,
   });
+  // Collect all thread-chain keys supplied by the host context (ancestors, siblings,
+  // descendants, child/subtask keys) so both the initial synchronous read and effects
+  // match sub-thread items identically with zero flash.
+  const hostThreadChainKeyList = [];
+  if (scope !== "inbox") {
+    const hostThreadChainKeySeen = new Set();
+    for (const list of [
+      context?.descendantThreadKeys,
+      context?.threadChainKeys,
+      context?.childThreadKeys,
+      context?.subtaskThreadKeys,
+      context?.ancestorThreadKeys,
+      context?.siblingThreadKeys,
+    ]) {
+      if (!Array.isArray(list)) continue;
+      for (const k of list) {
+        if (typeof k === "string" && k.trim() && !hostThreadChainKeySeen.has(k.trim())) {
+          hostThreadChainKeySeen.add(k.trim());
+          hostThreadChainKeyList.push(k.trim());
+        }
+      }
+    }
+  }
+  const hostDescendantThreadKeysSig = scope === "inbox" ? "" : hostThreadChainKeyList.join("\0");
   const pillStoreMetaRef = useRef(null);
   pillStoreMetaRef.current = {
     scope,
@@ -7771,6 +7847,7 @@ export function NativeBottomPill({
     environmentId,
     projectKey,
     routedProjects: context?.routedProjects ?? EMPTY_LIST,
+    subtaskThreadKeys: hostThreadChainKeyList.length > 0 ? hostThreadChainKeyList : EMPTY_LIST,
   };
   const deriveColdThreadFeedState = useCallback((sourceFeed, targetMeta) => {
     if (targetMeta?.scope !== "thread") return null;
@@ -9604,29 +9681,7 @@ export function NativeBottomPill({
     return next;
   }, [allEnrichedHostApprovals, effectiveNowMs]);
 
-  // Collect all thread-chain keys supplied by the host context (ancestors, siblings,
-  // descendants, child/subtask keys) and stabilize by content signature so refreshes
-  // always use the latest thread-chain keys without spurious refetches.
-  const hostThreadChainKeyList = [];
-  const hostThreadChainKeySeen = new Set();
-  for (const list of [
-    context?.descendantThreadKeys,
-    context?.threadChainKeys,
-    context?.childThreadKeys,
-    context?.subtaskThreadKeys,
-    context?.ancestorThreadKeys,
-    context?.siblingThreadKeys,
-  ]) {
-    if (!Array.isArray(list)) continue;
-    for (const k of list) {
-      if (typeof k === "string" && k.trim() && !hostThreadChainKeySeen.has(k.trim())) {
-        hostThreadChainKeySeen.add(k.trim());
-        hostThreadChainKeyList.push(k.trim());
-      }
-    }
-  }
   const orchestratorLink = scope === "inbox" ? null : context.orchestratorThreadLink ?? null;
-  const hostDescendantThreadKeysSig = scope === "inbox" ? "" : hostThreadChainKeyList.join("\0");
   const hostDescendantThreadKeys = useMemoHook(
     () => (hostDescendantThreadKeysSig ? hostDescendantThreadKeysSig.split("\0") : EMPTY_LIST),
     [hostDescendantThreadKeysSig],
@@ -10013,7 +10068,7 @@ export function NativeBottomPill({
         if (qFetchMeta?.globalComplete) {
           effectivePillStore?.setInboxQuestions?.(filteredQuestions);
         } else if (filteredQuestions.length > 0) {
-          effectivePillStore?.seedInboxQuestions?.(filteredQuestions);
+          effectivePillStore?.seedInboxQuestions?.(filteredQuestions, { settledIds: settledQuestionIdsRef.current });
         }
         mergeServerDraftsIntoState(filteredQuestions, {
           forceClear: seq === refreshSeqRef.current && !pendingSseRefreshRef.current && typeof client.saveQuestionDraft === "function",
@@ -10208,7 +10263,7 @@ export function NativeBottomPill({
           setRawQuestions((prev) => mergeAndPrune(prev));
           effectivePillStore?.setQuestions?.(pillStoreKey, nextMerged, { meta: pillStoreMetaRef.current });
           if (filteredQuestions.length > 0) {
-            effectivePillStore?.seedInboxQuestions?.(filteredQuestions);
+            effectivePillStore?.seedInboxQuestions?.(filteredQuestions, { settledIds: settledQuestionIdsRef.current });
           }
         }
       } else {
@@ -10218,7 +10273,7 @@ export function NativeBottomPill({
         if (globalComplete) {
           effectivePillStore?.setInboxQuestions?.(filteredQuestions);
         } else if (filteredQuestions.length > 0) {
-          effectivePillStore?.seedInboxQuestions?.(filteredQuestions);
+          effectivePillStore?.seedInboxQuestions?.(filteredQuestions, { settledIds: settledQuestionIdsRef.current });
         }
       }
       setQuestionsLoaded(true);
@@ -11266,19 +11321,21 @@ export function NativeBottomPill({
   // On a scope/thread switch, read the cached global store entry synchronously during
   // render so the very first committed frame shows cached counts/items with zero blank flash,
   // while never leaking items from the previous thread or project.
+  const pillStoreMeta = {
+    scope,
+    chatKey,
+    threadId,
+    environmentId,
+    projectKey,
+    projectAliases: effectiveProjectAliases,
+    routedProjects: effectiveRoutedProjects,
+    routedTargets: storeRoutedTargets,
+    subtaskThreadKeys: hostDescendantThreadKeys,
+  };
+  pillStoreMetaRef.current = pillStoreMeta;
   const isStaleScopeData = prevScopeKeyRef.current !== refreshScopeKey;
   const syncScopeCache = isStaleScopeData
-    ? readCachedPillEntry(pillStoreKey, {
-      scope,
-      chatKey,
-      threadId,
-      environmentId,
-      projectKey,
-      projectAliases: effectiveProjectAliases,
-      routedProjects: effectiveRoutedProjects,
-      routedTargets: storeRoutedTargets,
-      subtaskThreadKeys: hostDescendantThreadKeys,
-    })
+    ? readCachedPillEntry(pillStoreKey, pillStoreMeta)
     : null;
   const visibleRawQuestions = isStaleScopeData ? (syncScopeCache?.rawQuestions ?? EMPTY_LIST) : rawQuestions;
   const visibleRawIssues = isStaleScopeData ? (syncScopeCache?.rawIssues ?? EMPTY_LIST) : rawIssues;
