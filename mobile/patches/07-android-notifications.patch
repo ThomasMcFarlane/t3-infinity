@@ -90,7 +90,7 @@ diff --git a/apps/mobile/src/persistence/mobile-preferences.ts b/apps/mobile/src
 index 3f4b341..b93d015 100644
 --- a/apps/mobile/src/persistence/mobile-preferences.ts
 +++ b/apps/mobile/src/persistence/mobile-preferences.ts
-@@ -143,6 +143,14 @@ export interface Preferences {
+@@ -143,6 +143,15 @@ export interface Preferences {
    readonly liveActivitiesEnabled?: boolean;
    /** Push only approvals, questions and failures; finished turns stay quiet. */
    readonly notificationsOnlyWhenNeeded?: boolean;
@@ -101,11 +101,12 @@ index 3f4b341..b93d015 100644
 +    readonly approvals?: boolean;
 +    readonly alerts?: boolean;
 +    readonly prompts?: boolean;
++    readonly autoPromptAttempted?: boolean;
 +  };
    readonly themeId?: MobileThemeId;
    readonly lightThemeId?: MobileThemeId;
    readonly darkThemeId?: MobileThemeId;
-@@ -277,6 +285,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
+@@ -277,6 +286,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
      pullRequestMergeMethod?: PullRequestMergeMethod;
      liveActivitiesEnabled?: boolean;
      notificationsOnlyWhenNeeded?: boolean;
@@ -113,7 +114,7 @@ index 3f4b341..b93d015 100644
      themeId?: MobileThemeId;
      lightThemeId?: MobileThemeId;
      darkThemeId?: MobileThemeId;
-@@ -381,6 +390,16 @@ function sanitizePreferences(parsed: Preferences): Preferences {
+@@ -381,6 +391,17 @@ function sanitizePreferences(parsed: Preferences): Preferences {
    if (typeof parsed.notificationsOnlyWhenNeeded === "boolean") {
      preferences.notificationsOnlyWhenNeeded = parsed.notificationsOnlyWhenNeeded;
    }
@@ -125,6 +126,7 @@ index 3f4b341..b93d015 100644
 +      ...(typeof raw.approvals === "boolean" ? { approvals: raw.approvals } : {}),
 +      ...(typeof raw.alerts === "boolean" ? { alerts: raw.alerts } : {}),
 +      ...(typeof raw.prompts === "boolean" ? { prompts: raw.prompts } : {}),
++      ...(typeof raw.autoPromptAttempted === "boolean" ? { autoPromptAttempted: raw.autoPromptAttempted } : {}),
 +    };
 +  }
    if (

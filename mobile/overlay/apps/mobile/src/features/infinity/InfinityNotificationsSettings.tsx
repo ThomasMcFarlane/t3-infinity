@@ -5,10 +5,17 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText as Text } from "../../components/ui/AppText";
 import * as Dialog from "../../components/ui/Dialog";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
+import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { SettingsRow } from "../settings/components/SettingsRow";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { SettingsSection } from "../settings/components/SettingsSection";
 import { SettingsSwitchRow } from "../settings/components/SettingsSwitchRow";
+import {
+  NOTIFICATION_SETTINGS_STRINGS,
+  resolveNotificationLocale,
+  type NotificationLocale,
+  type NotificationSettingsStrings,
+} from "./notifications";
 import {
   openNotificationSystemSettings,
   requestInfinityNotificationPermission,
@@ -17,29 +24,43 @@ import {
   useNotificationPreferences,
 } from "./useNotifications";
 
-function permissionLabel(state: string, canAskAgain: boolean): string {
+function permissionLabel(
+  state: string,
+  canAskAgain: boolean,
+  strings: NotificationSettingsStrings,
+): string {
   switch (state) {
     case "granted":
-      return "Allowed";
+      return strings.statusAllowed;
     case "checking":
-      return "Checking permission";
+      return strings.statusChecking;
     case "unsupported":
-      return "Unavailable on this platform";
+      return strings.statusUnsupported;
     case "denied":
-      return canAskAgain ? "Permission needed" : "Blocked in system settings";
+      return canAskAgain ? strings.statusNeeded : strings.statusBlocked;
     default:
-      return "Permission needed";
+      return strings.statusNeeded;
   }
 }
 
 export function InfinityNotificationsSettings() {
   const insets = useSafeAreaInsets();
+  const formattingLocale = useFormattingLocale();
+  const [localeOverride, setLocaleOverride] = useState<NotificationLocale | null>(null);
+  const activeLocale: NotificationLocale =
+    localeOverride ?? resolveNotificationLocale(formattingLocale);
+  const strings = NOTIFICATION_SETTINGS_STRINGS[activeLocale];
+
   const permission = useNotificationPermission();
   const { preferences, ready, updatePreferences } = useNotificationPreferences();
   const [testing, setTesting] = useState(false);
 
   const isGranted = permission.state === "granted";
   const categoryDisabled = !ready || !preferences.enabled;
+
+  const handleToggleLocale = () => {
+    setLocaleOverride(activeLocale === "en-GB" ? "th" : "en-GB");
+  };
 
   const handlePermissionAction = async () => {
     if (isGranted) {
@@ -52,14 +73,13 @@ export function InfinityNotificationsSettings() {
     }
     const result = await requestInfinityNotificationPermission();
     if (result.state !== "granted" && !result.canAskAgain) {
-      Dialog.alert(
-        "Notifications blocked",
-        "Enable notifications for T3 Infinity in Android system settings.",
-        [
-          { text: "Cancel", style: "cancel" },
-          { text: "Open settings", onPress: () => void openNotificationSystemSettings() },
-        ],
-      );
+      Dialog.alert(strings.dialogBlockedTitle, strings.dialogBlockedBody, [
+        { text: strings.cancel, style: "cancel" },
+        {
+          text: strings.openSettingsButton,
+          onPress: () => void openNotificationSystemSettings(),
+        },
+      ]);
     }
   };
 
@@ -71,14 +91,13 @@ export function InfinityNotificationsSettings() {
           return;
         }
       } else {
-        Dialog.alert(
-          "Permission required",
-          "Enable notifications for T3 Infinity in Android system settings.",
-          [
-            { text: "Cancel", style: "cancel" },
-            { text: "Open settings", onPress: () => void openNotificationSystemSettings() },
-          ],
-        );
+        Dialog.alert(strings.dialogPermissionTitle, strings.dialogPermissionBody, [
+          { text: strings.cancel, style: "cancel" },
+          {
+            text: strings.openSettingsButton,
+            onPress: () => void openNotificationSystemSettings(),
+          },
+        ]);
         return;
       }
     }
@@ -91,18 +110,20 @@ export function InfinityNotificationsSettings() {
     void sendTestInfinityNotification()
       .then((result) => {
         if (result.ok) {
-          Dialog.alert("Test notification sent", "Check your Android notification shade.");
+          Dialog.alert(strings.dialogTestSentTitle, strings.dialogTestSentBody);
         } else if (result.reason === "permission_denied") {
-          Dialog.alert(
-            "Permission required",
-            "Allow notifications for T3 Infinity in system settings to receive alerts.",
-            [
-              { text: "Cancel", style: "cancel" },
-              { text: "Open settings", onPress: () => void openNotificationSystemSettings() },
-            ],
-          );
+          Dialog.alert(strings.dialogPermissionTitle, strings.dialogTestDeniedBody, [
+            { text: strings.cancel, style: "cancel" },
+            {
+              text: strings.openSettingsButton,
+              onPress: () => void openNotificationSystemSettings(),
+            },
+          ]);
         } else {
-          Dialog.alert("Could not send test", "Notifications are unavailable on this device.");
+          Dialog.alert(
+            strings.dialogTestUnavailableTitle,
+            strings.dialogTestUnavailableBody,
+          );
         }
       })
       .finally(() => {
@@ -111,18 +132,18 @@ export function InfinityNotificationsSettings() {
   };
 
   return (
-    <SettingsScreen title="Notifications">
+    <SettingsScreen title={strings.screenTitle}>
       <ScrollView
         contentInsetAdjustmentBehavior="automatic"
         showsVerticalScrollIndicator={false}
         className="flex-1"
         contentContainerClassName="gap-6 px-5 pt-4 pb-9"
       >
-        <SettingsSection title="Device permission">
+        <SettingsSection title={strings.sectionPermission}>
           <SettingsSwitchRow
             icon="bell.badge"
-            label="Enable notifications"
-            subtitle={permissionLabel(permission.state, permission.canAskAgain)}
+            label={strings.enableLabel}
+            subtitle={permissionLabel(permission.state, permission.canAskAgain, strings)}
             disabled={!ready || permission.state === "unsupported"}
             value={preferences.enabled && isGranted}
             onValueChange={(value) => void handleMasterToggle(value)}
@@ -130,68 +151,78 @@ export function InfinityNotificationsSettings() {
           {!isGranted && permission.state !== "unsupported" ? (
             <SettingsRow
               icon="gearshape"
-              label={permission.canAskAgain ? "Allow notifications" : "Open system settings"}
-              value={permissionLabel(permission.state, permission.canAskAgain)}
+              label={
+                permission.canAskAgain
+                  ? strings.allowNotifications
+                  : strings.openSystemSettings
+              }
+              value={permissionLabel(permission.state, permission.canAskAgain, strings)}
               onPress={() => void handlePermissionAction()}
             />
           ) : (
             <SettingsRow
               icon="gearshape"
-              label="Android notification settings"
-              value="Manage channels, sound, and vibration"
+              label={strings.androidSettings}
+              value={strings.androidSettingsValue}
               onPress={() => void openNotificationSystemSettings()}
             />
           )}
+          <SettingsRow
+            icon="globe"
+            label={strings.languageLabel}
+            value={strings.languageValue}
+            onPress={handleToggleLocale}
+          />
         </SettingsSection>
 
-        <SettingsSection title="Categories">
+        <SettingsSection title={strings.sectionCategories}>
           <SettingsSwitchRow
             icon="questionmark.bubble"
-            label="Questions"
-            subtitle="Agent questions and decisions waiting for you."
+            label={strings.questionsLabel}
+            subtitle={strings.questionsSubtitle}
             disabled={categoryDisabled}
             value={preferences.questions}
             onValueChange={(value) => void updatePreferences({ questions: value })}
           />
           <SettingsSwitchRow
             icon="checkmark.shield"
-            label="Approvals"
-            subtitle="Secret requests, pod raises, and permission approvals."
+            label={strings.approvalsLabel}
+            subtitle={strings.approvalsSubtitle}
             disabled={categoryDisabled}
             value={preferences.approvals}
             onValueChange={(value) => void updatePreferences({ approvals: value })}
           />
           <SettingsSwitchRow
             icon="exclamationmark.triangle"
-            label="Alerts"
-            subtitle="Sync issues, failures, and system warnings."
+            label={strings.alertsLabel}
+            subtitle={strings.alertsSubtitle}
             disabled={categoryDisabled}
             value={preferences.alerts}
             onValueChange={(value) => void updatePreferences({ alerts: value })}
           />
           <SettingsSwitchRow
             icon="bubble.left.and.bubble.right"
-            label="Prompts & completions"
-            subtitle="Thread prompts and finished agent turns."
+            label={strings.promptsLabel}
+            subtitle={strings.promptsSubtitle}
             disabled={categoryDisabled}
             value={preferences.prompts}
             onValueChange={(value) => void updatePreferences({ prompts: value })}
           />
         </SettingsSection>
 
-        <SettingsSection title="Diagnostics">
+        <SettingsSection title={strings.sectionDiagnostics}>
           <SettingsRow
             icon="play"
-            label={testing ? "Sending test notification..." : "Send test notification"}
-            value="Posts a local notification using the Alerts channel."
+            label={testing ? strings.sendingTest : strings.sendTest}
+            value={strings.sendTestValue}
             disabled={testing || permission.state === "unsupported"}
             onPress={() => void handleSendTest()}
           />
         </SettingsSection>
 
         <View className="min-w-0 px-1">
-          <Text className="text-xs text-foreground-muted">
-            Each question, approval, alert, or prompt notifies at most once across Inbox, orchestrator threads, and child threads.
+          <Text className="text-xs leading-5 text-foreground-muted">
+            {strings.dedupFootnote}
           </Text>
         </View>
         <View style={{ height: Math.max(insets.bottom, 18) }} />

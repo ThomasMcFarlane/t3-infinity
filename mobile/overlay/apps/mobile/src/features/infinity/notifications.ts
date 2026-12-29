@@ -10,6 +10,10 @@ export type NotificationPreferences = {
 
 export type NotificationPreferencesPatch = Partial<NotificationPreferences>;
 
+export type StoredInfinityNotifications = Partial<NotificationPreferences> & {
+  readonly autoPromptAttempted?: boolean;
+};
+
 export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = Object.freeze({
   enabled: true,
   questions: true,
@@ -87,6 +91,12 @@ export function normalizeNotificationPreferences(
   };
 }
 
+export function readAutoPromptAttempted(
+  raw?: { readonly autoPromptAttempted?: unknown } | null,
+): boolean {
+  return raw?.autoPromptAttempted === true;
+}
+
 export function shouldDeliverNotification(
   category: NotificationCategory,
   preferences: NotificationPreferences,
@@ -94,18 +104,27 @@ export function shouldDeliverNotification(
   return preferences.enabled && preferences[category];
 }
 
+/**
+ * On Android 13+, `expo-notifications` (`getPermissionsWithPromiseImplApi33`) returns
+ * `status: "denied"` with `granted: false` and `canAskAgain: true` on a fresh install
+ * before the runtime permission prompt has ever been shown.
+ */
 export function shouldAutoPromptNotificationPermission(input: {
   readonly platform: string;
   readonly preferencesEnabled: boolean;
   readonly permissionState: string;
+  readonly granted?: boolean;
   readonly canAskAgain: boolean;
   readonly alreadyAttempted: boolean;
 }): boolean {
+  const isGranted = input.granted === true || input.permissionState === "granted";
   return (
     input.platform === "android" &&
     input.preferencesEnabled &&
-    input.permissionState === "undetermined" &&
-    input.canAskAgain &&
+    !isGranted &&
+    input.permissionState !== "checking" &&
+    input.permissionState !== "unsupported" &&
+    input.canAskAgain === true &&
     !input.alreadyAttempted
   );
 }
@@ -123,6 +142,12 @@ export type NotificationCandidate = {
   readonly turnId?: string | null;
   readonly status?: string | null;
   readonly expired?: boolean;
+  /**
+   * When true, the engine evicts this canonical ID from the seen cache once the
+   * item disappears from a synced snapshot for its source, so a subsequent
+   * occurrence notifies again after the state clears.
+   */
+  readonly rearmOnClear?: boolean;
   readonly title: string;
   readonly body: string;
   readonly data?: Record<string, unknown>;
@@ -141,6 +166,16 @@ function nonEmpty(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+/** Deterministic FNV-1a 32-bit hex fingerprint for stable dedup keys. */
+export function stableHash(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
 /**
@@ -180,7 +215,11 @@ export function getCanonicalNotificationId(item: NotificationCandidate): string 
     return null;
   }
 
-  const promptKey = nonEmpty(item.requestId) ?? nonEmpty(item.turnId) ?? nonEmpty(item.promptId) ?? nonEmpty(item.eventId);
+  const promptKey =
+    nonEmpty(item.requestId) ??
+    nonEmpty(item.turnId) ??
+    nonEmpty(item.promptId) ??
+    nonEmpty(item.eventId);
   if (promptKey) return `prompt:${promptKey}`;
   return null;
 }
@@ -189,6 +228,7 @@ export type SeenIdCache = {
   readonly maxSize: number;
   has(id: string): boolean;
   add(id: string): void;
+  delete(id: string): boolean;
   readonly size: number;
   clear(): void;
   exportIds(): string[];
@@ -222,10 +262,17 @@ export function createSeenIdCache(maxSize = DEFAULT_SEEN_CACHE_LIMIT): SeenIdCac
     return entries.has(key);
   }
 
+  function remove(id: string): boolean {
+    const key = nonEmpty(id);
+    if (!key) return false;
+    return entries.delete(key);
+  }
+
   return {
     maxSize: cap,
     has,
     add,
+    delete: remove,
     get size() {
       return entries.size;
     },
@@ -243,17 +290,28 @@ export function createSeenIdCache(maxSize = DEFAULT_SEEN_CACHE_LIMIT): SeenIdCac
 
 export type NotificationEngine = {
   readonly isHydrated: boolean;
-  hydrate(items: ReadonlyArray<NotificationCandidate>): void;
+  isSourceHydrated(sourceId: string): boolean;
+  hydrate(items: ReadonlyArray<NotificationCandidate>, sourceId?: string): void;
   ingestSnapshot(
     items: ReadonlyArray<NotificationCandidate>,
     preferences: NotificationPreferences,
-    options?: { readonly initialSync?: boolean; readonly synced?: boolean },
+    options?: {
+      readonly sourceId?: string;
+      readonly initialSync?: boolean;
+      readonly synced?: boolean;
+      readonly preferencesReady?: boolean;
+    },
   ): NotificationDispatch[];
   ingestEvent(
     item: NotificationCandidate,
     preferences: NotificationPreferences,
+    options?: {
+      readonly sourceId?: string;
+      readonly preferencesReady?: boolean;
+    },
   ): NotificationDispatch | null;
   hasSeen(id: string): boolean;
+  clearSeen(id: string): boolean;
   exportSeenIds(): string[];
   importSeenIds(ids: ReadonlyArray<string>): void;
   reset(): void;
@@ -268,6 +326,8 @@ function isActiveCandidate(item: NotificationCandidate): boolean {
   return true;
 }
 
+const DEFAULT_SOURCE_ID = "default";
+
 export function createNotificationEngine(options?: {
   readonly maxSeenIds?: number;
   readonly initialSeenIds?: ReadonlyArray<string>;
@@ -276,7 +336,31 @@ export function createNotificationEngine(options?: {
   if (options?.initialSeenIds) {
     seen.importIds(options.initialSeenIds);
   }
-  let hydrated = false;
+  const hydratedSources = new Set<string>();
+  const activeRearmableBySource = new Map<string, Set<string>>();
+
+  function collectRearmableIds(items: ReadonlyArray<NotificationCandidate>): Set<string> {
+    const active = new Set<string>();
+    for (const item of items) {
+      if (!item.rearmOnClear || !isActiveCandidate(item)) continue;
+      const id = getCanonicalNotificationId(item);
+      if (id) active.add(id);
+    }
+    return active;
+  }
+
+  function reconcileRearmable(sourceId: string, items: ReadonlyArray<NotificationCandidate>): void {
+    const previous = activeRearmableBySource.get(sourceId);
+    const next = collectRearmableIds(items);
+    if (previous) {
+      for (const prevId of previous) {
+        if (!next.has(prevId)) {
+          seen.delete(prevId);
+        }
+      }
+    }
+    activeRearmableBySource.set(sourceId, next);
+  }
 
   function processItem(
     item: NotificationCandidate,
@@ -304,28 +388,36 @@ export function createNotificationEngine(options?: {
     };
   }
 
-  function hydrate(items: ReadonlyArray<NotificationCandidate>): void {
+  function hydrate(items: ReadonlyArray<NotificationCandidate>, sourceId = DEFAULT_SOURCE_ID): void {
+    const key = nonEmpty(sourceId) ?? DEFAULT_SOURCE_ID;
     for (const item of items) {
       const id = getCanonicalNotificationId(item);
       if (id) seen.add(id);
     }
-    hydrated = true;
+    activeRearmableBySource.set(key, collectRearmableIds(items));
+    hydratedSources.add(key);
   }
 
   return {
     get isHydrated() {
-      return hydrated;
+      return hydratedSources.size > 0;
+    },
+    isSourceHydrated(sourceId: string) {
+      const key = nonEmpty(sourceId) ?? DEFAULT_SOURCE_ID;
+      return hydratedSources.has(key);
     },
     hydrate,
     ingestSnapshot(items, preferences, opts) {
-      // Never hydrate on an unsynced/failed snapshot (e.g. startup 401/403 or exhausted retries).
-      if (opts?.synced === false) {
+      // Never hydrate or emit on an unsynced/failed snapshot or while preferences are still loading.
+      if (opts?.synced === false || opts?.preferencesReady === false) {
         return [];
       }
-      if (!hydrated || opts?.initialSync) {
-        hydrate(items);
+      const sourceId = nonEmpty(opts?.sourceId) ?? DEFAULT_SOURCE_ID;
+      if (!hydratedSources.has(sourceId) || opts?.initialSync) {
+        hydrate(items, sourceId);
         return [];
       }
+      reconcileRearmable(sourceId, items);
       const dispatches: NotificationDispatch[] = [];
       for (const item of items) {
         const dispatch = processItem(item, preferences);
@@ -333,8 +425,15 @@ export function createNotificationEngine(options?: {
       }
       return dispatches;
     },
-    ingestEvent(item, preferences) {
-      if (!hydrated) {
+    ingestEvent(item, preferences, opts) {
+      if (opts?.preferencesReady === false) {
+        return null;
+      }
+      const explicitSource = nonEmpty(opts?.sourceId);
+      const isReady = explicitSource
+        ? hydratedSources.has(explicitSource)
+        : hydratedSources.size > 0;
+      if (!isReady) {
         const id = getCanonicalNotificationId(item);
         if (id) seen.add(id);
         return null;
@@ -342,11 +441,13 @@ export function createNotificationEngine(options?: {
       return processItem(item, preferences);
     },
     hasSeen: (id) => seen.has(id),
+    clearSeen: (id) => seen.delete(id),
     exportSeenIds: () => seen.exportIds(),
     importSeenIds: (ids) => seen.importIds(ids),
     reset() {
       seen.clear();
-      hydrated = false;
+      hydratedSources.clear();
+      activeRearmableBySource.clear();
     },
   };
 }
@@ -421,7 +522,10 @@ function resolveDeepLink(
   question: MomentoQuestionLike,
   deps: MomentoQuestionAdapterDeps,
 ): { deepLink?: string; environmentId?: string; threadId?: string } {
-  const link = nonEmpty(question.thread_link) ?? nonEmpty(question.leaseThreadLink) ?? nonEmpty(question.lease?.t3_thread_link);
+  const link =
+    nonEmpty(question.thread_link) ??
+    nonEmpty(question.leaseThreadLink) ??
+    nonEmpty(question.lease?.t3_thread_link);
   if (link && deps.parseT3ThreadHref) {
     const parsed = deps.parseT3ThreadHref(link);
     if (parsed?.ok && parsed.environmentId && parsed.threadId) {
@@ -507,20 +611,25 @@ export function momentoQuestionToCandidate(
 }
 
 function slugForAlert(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 64) || "sync-paused";
+  return (
+    value
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 64) || "sync-paused"
+  );
 }
 
-export function momentoPausedToCandidate(paused: string | null | undefined): NotificationCandidate | null {
+export function momentoPausedToCandidate(
+  paused: string | null | undefined,
+): NotificationCandidate | null {
   const message = nonEmpty(paused);
   if (!message) return null;
   return {
     category: "alerts",
     alertId: `momento-paused:${slugForAlert(message)}`,
     status: "open",
+    rearmOnClear: true,
     title: "Momento sync paused",
     body: message,
     data: { source: "momento-sync", paused: message },
@@ -537,6 +646,7 @@ export type ThreadShellNotificationLike = {
   readonly hasPendingApprovals?: boolean;
   readonly hasPendingUserInput?: boolean;
   readonly pendingUserInputAt?: string | null;
+  readonly pendingSubagentRequest?: "approval" | "user_input" | null;
   readonly hasActionableProposedPlan?: boolean;
   readonly latestRun?: {
     readonly runId?: string | null;
@@ -548,6 +658,13 @@ export type ThreadShellNotificationLike = {
     readonly lastError?: string | null;
     readonly lastErrorSource?: string | null;
     readonly updatedAt?: string | null;
+  } | null;
+  readonly source?: {
+    readonly pendingRuntimeRequest?: {
+      readonly id?: string | null;
+      readonly kind?: string | null;
+      readonly createdAt?: unknown;
+    } | null;
   } | null;
 };
 
@@ -573,47 +690,83 @@ export function threadShellsToCandidates(
       ...(deepLink ? { deepLink } : {}),
     };
 
+    const pendingReq = thread.source?.pendingRuntimeRequest ?? null;
+    const pendingReqId = nonEmpty(pendingReq?.id);
+    const pendingReqKind = nonEmpty(pendingReq?.kind);
+
     if (thread.hasPendingApprovals) {
+      const hasUniqueApprovalId =
+        pendingReqId !== null && pendingReqKind !== "user_input" && pendingReqKind !== "auth_refresh";
       candidates.push({
         category: "approvals",
-        approvalId: `thread:${envId}:${threadId}`,
+        approvalId: hasUniqueApprovalId
+          ? `runtime-req:${pendingReqId}`
+          : `thread-approval:${envId}:${threadId}`,
+        rearmOnClear: !hasUniqueApprovalId,
         status: "open",
         title: `Approval needed · ${title}`,
         body: "Tap to review the pending approval request.",
+        data: baseData,
+      });
+    } else if (thread.pendingSubagentRequest === "approval") {
+      candidates.push({
+        category: "approvals",
+        approvalId: `subagent-approval:${envId}:${threadId}`,
+        rearmOnClear: true,
+        status: "open",
+        title: `Subagent approval needed · ${title}`,
+        body: "A subagent is waiting for your approval.",
         data: baseData,
       });
     }
 
     const lastError = nonEmpty(thread.runtime?.lastError);
     if (lastError && !nonEmpty(thread.settledAt)) {
-      const errorKey = nonEmpty(thread.runtime?.lastErrorSource) ?? nonEmpty(thread.runtime?.updatedAt) ?? "error";
+      const errorFingerprint = stableHash(lastError);
       candidates.push({
         category: "alerts",
-        alertId: `thread-error:${envId}:${threadId}:${errorKey}`,
+        alertId: `thread-error:${envId}:${threadId}:${errorFingerprint}`,
+        rearmOnClear: true,
         status: "open",
         title: `Run error · ${title}`,
-        body: lastError,
+        body: "A run failed. Tap to inspect the error in T3 Infinity.",
         data: baseData,
       });
     }
 
     if (thread.hasPendingUserInput) {
-      const inputKey = nonEmpty(thread.pendingUserInputAt) ?? nonEmpty(thread.updatedAt) ?? "pending";
+      const hasUniqueInputId = pendingReqId !== null && pendingReqKind === "user_input";
+      const pendingAt = nonEmpty(thread.pendingUserInputAt);
       candidates.push({
         category: "prompts",
-        requestId: `input:${threadId}:${inputKey}`,
+        requestId: hasUniqueInputId
+          ? `input-req:${pendingReqId}`
+          : pendingAt
+            ? `input:${envId}:${threadId}:${pendingAt}`
+            : `input:${envId}:${threadId}`,
+        rearmOnClear: !hasUniqueInputId && !pendingAt,
         status: "open",
         title: `Prompt waiting · ${title}`,
         body: "An agent is waiting for your input.",
         data: baseData,
       });
+    } else if (thread.pendingSubagentRequest === "user_input") {
+      candidates.push({
+        category: "prompts",
+        requestId: `subagent-input:${envId}:${threadId}`,
+        rearmOnClear: true,
+        status: "open",
+        title: `Subagent waiting · ${title}`,
+        body: "A subagent is waiting for your input.",
+        data: baseData,
+      });
     }
 
     if (thread.hasActionableProposedPlan) {
-      const planKey = nonEmpty(thread.updatedAt) ?? "plan";
       candidates.push({
         category: "prompts",
-        requestId: `plan:${threadId}:${planKey}`,
+        requestId: `plan:${envId}:${threadId}`,
+        rearmOnClear: true,
         status: "open",
         title: `Plan ready · ${title}`,
         body: "Review the proposed plan to continue.",
@@ -638,105 +791,183 @@ export function threadShellsToCandidates(
   return candidates;
 }
 
-export const DEFAULT_BACKGROUND_SYNC_INTERVAL_MS = 60_000;
+/**
+ * Ingest thread shells per environment, hydrating each environment separately
+ * ONLY after its shell status reaches `"live"`.
+ */
+export function ingestLiveEnvironmentThreadShells(
+  engine: NotificationEngine,
+  threads: ReadonlyArray<ThreadShellNotificationLike>,
+  envStatuses: ReadonlyMap<string, string>,
+  preferences: NotificationPreferences,
+  options?: { readonly preferencesReady?: boolean },
+): NotificationDispatch[] {
+  if (options?.preferencesReady === false) {
+    return [];
+  }
+  const byEnv = new Map<string, ThreadShellNotificationLike[]>();
+  for (const thread of threads) {
+    const envId = nonEmpty(thread.environmentId);
+    if (!envId) continue;
+    const list = byEnv.get(envId);
+    if (list) list.push(thread);
+    else byEnv.set(envId, [thread]);
+  }
+  const envIds = new Set<string>([...envStatuses.keys(), ...byEnv.keys()]);
+  const dispatches: NotificationDispatch[] = [];
+  for (const envId of envIds) {
+    if (envStatuses.get(envId) !== "live") {
+      continue;
+    }
+    const envThreads = byEnv.get(envId) ?? [];
+    const candidates = threadShellsToCandidates(envThreads);
+    const next = engine.ingestSnapshot(candidates, preferences, {
+      sourceId: `thread-env:${envId}`,
+      synced: true,
+      preferencesReady: options?.preferencesReady,
+    });
+    for (const item of next) dispatches.push(item);
+  }
+  return dispatches;
+}
 
-export type BackgroundSyncCoordinator = {
-  onAppStateChange(state: string): void;
-  dispose(): void;
-  readonly isBackgrounded: boolean;
-  readonly isRunning: boolean;
+export type NotificationLocale = "en-GB" | "th";
+
+export function resolveNotificationLocale(locale?: string | null): NotificationLocale {
+  const normalized = nonEmpty(locale)?.toLowerCase().replaceAll("_", "-");
+  if (normalized && (normalized === "th" || normalized.startsWith("th-"))) {
+    return "th";
+  }
+  return "en-GB";
+}
+
+export type NotificationSettingsStrings = {
+  readonly screenTitle: string;
+  readonly languageLabel: string;
+  readonly languageValue: string;
+  readonly sectionPermission: string;
+  readonly enableLabel: string;
+  readonly statusAllowed: string;
+  readonly statusChecking: string;
+  readonly statusUnsupported: string;
+  readonly statusBlocked: string;
+  readonly statusNeeded: string;
+  readonly allowNotifications: string;
+  readonly openSystemSettings: string;
+  readonly androidSettings: string;
+  readonly androidSettingsValue: string;
+  readonly sectionCategories: string;
+  readonly questionsLabel: string;
+  readonly questionsSubtitle: string;
+  readonly approvalsLabel: string;
+  readonly approvalsSubtitle: string;
+  readonly alertsLabel: string;
+  readonly alertsSubtitle: string;
+  readonly promptsLabel: string;
+  readonly promptsSubtitle: string;
+  readonly sectionDiagnostics: string;
+  readonly sendTest: string;
+  readonly sendingTest: string;
+  readonly sendTestValue: string;
+  readonly dedupFootnote: string;
+  readonly dialogBlockedTitle: string;
+  readonly dialogBlockedBody: string;
+  readonly dialogPermissionTitle: string;
+  readonly dialogPermissionBody: string;
+  readonly dialogTestSentTitle: string;
+  readonly dialogTestSentBody: string;
+  readonly dialogTestDeniedBody: string;
+  readonly dialogTestUnavailableTitle: string;
+  readonly dialogTestUnavailableBody: string;
+  readonly cancel: string;
+  readonly openSettingsButton: string;
 };
 
-/**
- * Coordinates foreground resume catch-up and bounded background polling without
- * requiring native packages absent from the upstream lockfile.
- */
-export function createBackgroundSyncCoordinator(options: {
-  readonly sync: (signal: AbortSignal, reason: "background-poll" | "resume") => Promise<void>;
-  readonly isEnabled: () => boolean;
-  readonly intervalMs?: number;
-  readonly setIntervalFn?: typeof setInterval;
-  readonly clearIntervalFn?: typeof clearInterval;
-}): BackgroundSyncCoordinator {
-  const intervalMs =
-    typeof options.intervalMs === "number" && Number.isFinite(options.intervalMs) && options.intervalMs > 0
-      ? options.intervalMs
-      : DEFAULT_BACKGROUND_SYNC_INTERVAL_MS;
-  const setIntervalFn = options.setIntervalFn ?? setInterval;
-  const clearIntervalFn = options.clearIntervalFn ?? clearInterval;
-
-  let backgrounded = false;
-  let disposed = false;
-  let timer: ReturnType<typeof setInterval> | undefined;
-  let inFlight: AbortController | undefined;
-
-  function stopTimer(): void {
-    if (timer !== undefined) {
-      clearIntervalFn(timer);
-      timer = undefined;
-    }
-  }
-
-  function abortInFlight(): void {
-    if (inFlight) {
-      inFlight.abort();
-      inFlight = undefined;
-    }
-  }
-
-  function runSync(reason: "background-poll" | "resume"): void {
-    if (disposed || inFlight || !options.isEnabled()) return;
-    const controller = new AbortController();
-    inFlight = controller;
-    void options
-      .sync(controller.signal, reason)
-      .catch(() => {
-        // Swallow background sync failures so callers never mark hydration complete.
-      })
-      .finally(() => {
-        if (inFlight === controller) {
-          inFlight = undefined;
-        }
-      });
-  }
-
-  function startBackgroundPolling(): void {
-    if (disposed || timer !== undefined || !options.isEnabled()) return;
-    timer = setIntervalFn(() => {
-      if (!backgrounded || disposed || !options.isEnabled()) {
-        stopTimer();
-        return;
-      }
-      runSync("background-poll");
-    }, intervalMs);
-  }
-
-  return {
-    get isBackgrounded() {
-      return backgrounded;
-    },
-    get isRunning() {
-      return inFlight !== undefined;
-    },
-    onAppStateChange(state: string) {
-      if (disposed) return;
-      if (state === "active") {
-        const wasBackgrounded = backgrounded;
-        backgrounded = false;
-        stopTimer();
-        abortInFlight();
-        if (wasBackgrounded) {
-          runSync("resume");
-        }
-      } else {
-        backgrounded = true;
-        startBackgroundPolling();
-      }
-    },
-    dispose() {
-      disposed = true;
-      stopTimer();
-      abortInFlight();
-    },
-  };
-}
+export const NOTIFICATION_SETTINGS_STRINGS: Readonly<
+  Record<NotificationLocale, NotificationSettingsStrings>
+> = Object.freeze({
+  "en-GB": {
+    screenTitle: "Notifications",
+    languageLabel: "Language",
+    languageValue: "English (UK)",
+    sectionPermission: "Device permission",
+    enableLabel: "Enable notifications",
+    statusAllowed: "Allowed",
+    statusChecking: "Checking permission",
+    statusUnsupported: "Unavailable on this platform",
+    statusBlocked: "Blocked in system settings",
+    statusNeeded: "Permission needed",
+    allowNotifications: "Allow notifications",
+    openSystemSettings: "Open system settings",
+    androidSettings: "Android notification settings",
+    androidSettingsValue: "Manage channels, sound, and vibration",
+    sectionCategories: "Categories",
+    questionsLabel: "Questions",
+    questionsSubtitle: "Agent questions and decisions waiting for your reply.",
+    approvalsLabel: "Approvals",
+    approvalsSubtitle: "Secret requests, pod raises, and permission approvals.",
+    alertsLabel: "Alerts",
+    alertsSubtitle: "Sync issues, failures, and system warnings.",
+    promptsLabel: "Prompts & completions",
+    promptsSubtitle: "Thread prompts and finished agent turns.",
+    sectionDiagnostics: "Diagnostics",
+    sendTest: "Send test notification",
+    sendingTest: "Sending test notification...",
+    sendTestValue: "Posts a local notification using the Alerts channel.",
+    dedupFootnote:
+      "Each question, approval, alert, or prompt notifies at most once across Inbox, orchestrator threads, and child threads.",
+    dialogBlockedTitle: "Notifications blocked",
+    dialogBlockedBody: "Enable notifications for T3 Infinity in Android system settings.",
+    dialogPermissionTitle: "Permission required",
+    dialogPermissionBody: "Enable notifications for T3 Infinity in Android system settings.",
+    dialogTestSentTitle: "Test notification sent",
+    dialogTestSentBody: "Check your Android notification shade.",
+    dialogTestDeniedBody: "Allow notifications for T3 Infinity in system settings to receive alerts.",
+    dialogTestUnavailableTitle: "Could not send test",
+    dialogTestUnavailableBody: "Notifications are unavailable on this device.",
+    cancel: "Cancel",
+    openSettingsButton: "Open settings",
+  },
+  th: {
+    screenTitle: "การแจ้งเตือน",
+    languageLabel: "ภาษา",
+    languageValue: "ไทย",
+    sectionPermission: "สิทธิ์ของอุปกรณ์",
+    enableLabel: "เปิดใช้การแจ้งเตือน",
+    statusAllowed: "อนุญาตแล้ว",
+    statusChecking: "กำลังตรวจสอบสิทธิ์",
+    statusUnsupported: "ไม่รองรับบนแพลตฟอร์มนี้",
+    statusBlocked: "ถูกปิดกั้นในการตั้งค่าระบบ",
+    statusNeeded: "ต้องได้รับอนุญาต",
+    allowNotifications: "อนุญาตการแจ้งเตือน",
+    openSystemSettings: "เปิดการตั้งค่าระบบ",
+    androidSettings: "การตั้งค่าการแจ้งเตือนของ Android",
+    androidSettingsValue: "จัดการช่องการแจ้งเตือน เสียง และการสั่น",
+    sectionCategories: "หมวดหมู่",
+    questionsLabel: "คำถาม",
+    questionsSubtitle: "คำถามและการตัดสินใจจากเอเจนต์ที่รอคำตอบของคุณ",
+    approvalsLabel: "การอนุมัติ",
+    approvalsSubtitle: "คำขอข้อมูลลับ การขยายพอด และการอนุมัติสิทธิ์",
+    alertsLabel: "การแจ้งเตือนระบบ",
+    alertsSubtitle: "ปัญหาการซิงค์ ข้อผิดพลาด และคำเตือนของระบบ",
+    promptsLabel: "พรอมต์และการทำงานเสร็จสิ้น",
+    promptsSubtitle: "พรอมต์ในเธรดและรอบการทำงานที่เสร็จสิ้นของเอเจนต์",
+    sectionDiagnostics: "การวินิจฉัย",
+    sendTest: "ส่งการแจ้งเตือนทดสอบ",
+    sendingTest: "กำลังส่งการแจ้งเตือนทดสอบ...",
+    sendTestValue: "ส่งการแจ้งเตือนในเครื่องผ่านช่องการแจ้งเตือนระบบ",
+    dedupFootnote:
+      "คำถาม การอนุมัติ การแจ้งเตือน หรือพรอมต์แต่ละรายการจะแจ้งเตือนไม่เกินหนึ่งครั้งข้ามกล่องขาเข้า เธรดผู้ประสานงาน และเธรดย่อย",
+    dialogBlockedTitle: "การแจ้งเตือนถูกปิดกั้น",
+    dialogBlockedBody: "เปิดใช้การแจ้งเตือนสำหรับ T3 Infinity ในการตั้งค่าระบบ Android",
+    dialogPermissionTitle: "ต้องได้รับอนุญาต",
+    dialogPermissionBody: "เปิดใช้การแจ้งเตือนสำหรับ T3 Infinity ในการตั้งค่าระบบ Android",
+    dialogTestSentTitle: "ส่งการแจ้งเตือนทดสอบแล้ว",
+    dialogTestSentBody: "ตรวจสอบแถบการแจ้งเตือนของ Android",
+    dialogTestDeniedBody: "อนุญาตการแจ้งเตือนสำหรับ T3 Infinity ในการตั้งค่าระบบเพื่อรับการแจ้งเตือน",
+    dialogTestUnavailableTitle: "ไม่สามารถส่งการทดสอบได้",
+    dialogTestUnavailableBody: "ไม่สามารถใช้การแจ้งเตือนบนอุปกรณ์นี้ได้",
+    cancel: "ยกเลิก",
+    openSettingsButton: "เปิดการตั้งค่า",
+  },
+});

@@ -5,16 +5,20 @@ import test from "node:test";
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   NOTIFICATION_CHANNELS,
+  NOTIFICATION_SETTINGS_STRINGS,
   channelIdForCategory,
-  createBackgroundSyncCoordinator,
   createNotificationEngine,
   createSeenIdCache,
   getCanonicalNotificationId,
+  ingestLiveEnvironmentThreadShells,
   momentoPausedToCandidate,
   momentoQuestionToCandidate,
   normalizeNotificationPreferences,
+  readAutoPromptAttempted,
+  resolveNotificationLocale,
   shouldAutoPromptNotificationPermission,
   shouldDeliverNotification,
+  stableHash,
   threadShellsToCandidates,
 } from "../overlay/apps/mobile/src/features/infinity/notifications.ts";
 import { createInbox } from "../overlay/apps/mobile/src/features/infinity/inbox.ts";
@@ -100,9 +104,38 @@ test("mo-952msw: canonical ID ignores threadId/environmentId across Inbox, orche
   assert.equal(issuePromptFallback, "question:mo-952msw:p-1");
 });
 
+test("mo-952msw: unified canonical dedup across Momento and thread sources prevents duplicate delivery", () => {
+  const engine = createNotificationEngine();
+  engine.hydrate([], "momento");
+  engine.hydrate([], "thread-env:env-hq0");
+
+  const sharedApproval = {
+    category: "approvals",
+    approvalId: "apr-shared-1",
+    status: "open",
+    title: "Secret request",
+    body: "Approve secret?",
+  };
+
+  const fromMomento = engine.ingestSnapshot(
+    [sharedApproval],
+    DEFAULT_NOTIFICATION_PREFERENCES,
+    { sourceId: "momento", synced: true, preferencesReady: true },
+  );
+  assert.equal(fromMomento.length, 1);
+  assert.equal(fromMomento[0].id, "approval:apr-shared-1");
+
+  // Same canonical approval arriving from thread source produces 0 duplicate notifications.
+  const fromThread = engine.ingestSnapshot(
+    [{ ...sharedApproval, data: { source: "t3-thread" } }],
+    DEFAULT_NOTIFICATION_PREFERENCES,
+    { sourceId: "thread-env:env-hq0", synced: true, preferencesReady: true },
+  );
+  assert.deepEqual(fromThread, []);
+});
+
 test("mo-952msw: strict single-notification deduplication across Inbox, orchestrator, child, and poll ticks", () => {
   const engine = createNotificationEngine();
-  // Initial empty hydration completes bootstrap.
   assert.deepEqual(engine.ingestSnapshot([], DEFAULT_NOTIFICATION_PREFERENCES, { initialSync: true }), []);
 
   const sharedQuestion = {
@@ -113,7 +146,6 @@ test("mo-952msw: strict single-notification deduplication across Inbox, orchestr
     body: "Choose morning or evening.",
   };
 
-  // Same logical question surfaced across 3 views in one snapshot -> strictly 1 notification.
   const firstTick = engine.ingestSnapshot(
     [
       { ...sharedQuestion, data: { view: "inbox", threadId: "t-inbox" } },
@@ -126,10 +158,8 @@ test("mo-952msw: strict single-notification deduplication across Inbox, orchestr
   assert.equal(firstTick[0].id, "question:q-shared-1");
   assert.equal(firstTick[0].channelId, "infinity-questions");
 
-  // Repeated poll tick -> 0 notifications.
   assert.deepEqual(engine.ingestSnapshot([sharedQuestion], DEFAULT_NOTIFICATION_PREFERENCES), []);
 
-  // Same alert arriving via both snapshot and live event -> 1 notification total.
   const alertEvent = {
     category: "alerts",
     alertId: "alert-sync-1",
@@ -142,7 +172,7 @@ test("mo-952msw: strict single-notification deduplication across Inbox, orchestr
   assert.deepEqual(engine.ingestSnapshot([alertEvent], DEFAULT_NOTIFICATION_PREFERENCES), []);
 });
 
-test("mo-952msw: bootstrap hydration suppresses existing open items and only notifies new arrivals", () => {
+test("mo-952msw: bootstrap hydration suppresses existing open items and waits for preferencesReady", () => {
   const engine = createNotificationEngine();
   const existingQuestion = {
     category: "questions",
@@ -151,22 +181,28 @@ test("mo-952msw: bootstrap hydration suppresses existing open items and only not
     title: "Already open at launch",
     body: "Should not notify.",
   };
-  const existingApproval = {
-    category: "approvals",
-    approvalId: "apr-existing",
-    status: "open",
-    title: "Existing approval",
-    body: "Should not notify.",
-  };
 
-  // First snapshot hydrates silently.
+  // While preferences are loading, do not hydrate or emit.
   assert.deepEqual(
-    engine.ingestSnapshot([existingQuestion, existingApproval], DEFAULT_NOTIFICATION_PREFERENCES),
+    engine.ingestSnapshot([existingQuestion], DEFAULT_NOTIFICATION_PREFERENCES, {
+      synced: true,
+      preferencesReady: false,
+    }),
+    [],
+  );
+  assert.equal(engine.isHydrated, false);
+
+  // First synced snapshot after preferences load hydrates silently.
+  assert.deepEqual(
+    engine.ingestSnapshot([existingQuestion], DEFAULT_NOTIFICATION_PREFERENCES, {
+      synced: true,
+      preferencesReady: true,
+    }),
     [],
   );
   assert.equal(engine.isHydrated, true);
 
-  // Subsequent snapshot containing existing items + 1 new arrival notifies only the new arrival.
+  // Event while preferencesReady=false is ignored.
   const newApproval = {
     category: "approvals",
     approvalId: "apr-new",
@@ -174,9 +210,16 @@ test("mo-952msw: bootstrap hydration suppresses existing open items and only not
     title: "Secret request",
     body: "Grant access?",
   };
+  assert.equal(
+    engine.ingestEvent(newApproval, DEFAULT_NOTIFICATION_PREFERENCES, { preferencesReady: false }),
+    null,
+  );
+  assert.equal(engine.hasSeen("approval:apr-new"), false);
+
   const dispatches = engine.ingestSnapshot(
-    [existingQuestion, existingApproval, newApproval],
+    [existingQuestion, newApproval],
     DEFAULT_NOTIFICATION_PREFERENCES,
+    { synced: true, preferencesReady: true },
   );
   assert.equal(dispatches.length, 1);
   assert.equal(dispatches[0].id, "approval:apr-new");
@@ -227,11 +270,9 @@ test("mo-952msw: master toggle and per-category preferences suppress notificatio
   assert.equal(first.length, 1);
   assert.equal(first[0].id, "approval:apr-allowed");
 
-  // Turning questions back on must NOT replay q-muted.
   const afterUnmute = engine.ingestSnapshot([q1], DEFAULT_NOTIFICATION_PREFERENCES);
   assert.deepEqual(afterUnmute, []);
 
-  // Turning master off suppresses everything.
   const newPrompt = {
     category: "prompts",
     requestId: "req-1",
@@ -244,7 +285,7 @@ test("mo-952msw: master toggle and per-category preferences suppress notificatio
   );
 });
 
-test("mo-952msw: bounded LRU seen-ID cache caps memory and evicts oldest entries", () => {
+test("mo-952msw: bounded LRU seen-ID cache caps memory, supports delete, and evicts oldest entries", () => {
   const cache = createSeenIdCache(3);
   cache.add("id-1");
   cache.add("id-2");
@@ -252,7 +293,6 @@ test("mo-952msw: bounded LRU seen-ID cache caps memory and evicts oldest entries
   assert.equal(cache.size, 3);
   assert.equal(cache.has("id-1"), true);
 
-  // Refresh id-1 so id-2 becomes oldest.
   cache.add("id-1");
   cache.add("id-4");
   assert.equal(cache.size, 3);
@@ -261,12 +301,13 @@ test("mo-952msw: bounded LRU seen-ID cache caps memory and evicts oldest entries
   assert.equal(cache.has("id-3"), true);
   assert.equal(cache.has("id-4"), true);
 
-  // Round-trip export/import preserves bounded order.
+  assert.equal(cache.delete("id-3"), true);
+  assert.equal(cache.has("id-3"), false);
+
   const exported = cache.exportIds();
   const restored = createSeenIdCache(2);
   restored.importIds(exported);
   assert.equal(restored.size, 2);
-  assert.equal(restored.has("id-3"), false);
   assert.equal(restored.has("id-1"), true);
   assert.equal(restored.has("id-4"), true);
 });
@@ -296,71 +337,99 @@ test("mo-952msw: momentoQuestionToCandidate extracts deep links and classifies a
   assert.equal(approval.data?.threadId, "thread-abc");
 });
 
-test("mo-952msw: patch 07 declares POST_NOTIFICATIONS, wires root hook, and unlocks Settings", () => {
+test("mo-952msw: patch 07 declares POST_NOTIFICATIONS, persists autoPromptAttempted, wires root hook, and unlocks Settings", () => {
   const patch = readFileSync("mobile/patches/07-android-notifications.patch", "utf8");
   assert.match(patch, /android\.permission\.POST_NOTIFICATIONS/);
+  assert.match(patch, /autoPromptAttempted/);
   assert.match(patch, /startInfinityNotifications/);
   assert.match(patch, /InfinityNotificationsSettings/);
   assert.match(patch, /function LocalSettingsRouteScreen/);
   assert.match(patch, /SettingsNotifications/);
 });
 
-test("mo-952msw: fresh Android 13+ auto-prompt runs once only when enabled and undetermined", () => {
-  assert.equal(
-    shouldAutoPromptNotificationPermission({
-      platform: "android",
-      preferencesEnabled: true,
-      permissionState: "undetermined",
-      canAskAgain: true,
-      alreadyAttempted: false,
-    }),
-    true,
-  );
-  assert.equal(
-    shouldAutoPromptNotificationPermission({
-      platform: "android",
-      preferencesEnabled: false,
-      permissionState: "undetermined",
-      canAskAgain: true,
-      alreadyAttempted: false,
-    }),
-    false,
-  );
-  assert.equal(
-    shouldAutoPromptNotificationPermission({
-      platform: "android",
-      preferencesEnabled: true,
-      permissionState: "undetermined",
-      canAskAgain: true,
-      alreadyAttempted: true,
-    }),
-    false,
-  );
+test("mo-952msw (B1): Android 13+ fresh install (status=denied, granted=false, canAskAgain=true) auto-prompts once and respects persisted autoPromptAttempted", () => {
+  // Fresh Android 13+ install: expo-notifications returns status="denied", granted=false, canAskAgain=true.
   assert.equal(
     shouldAutoPromptNotificationPermission({
       platform: "android",
       preferencesEnabled: true,
       permissionState: "denied",
+      granted: false,
+      canAskAgain: true,
+      alreadyAttempted: false,
+    }),
+    true,
+  );
+  // Also works for undetermined + canAskAgain=true.
+  assert.equal(
+    shouldAutoPromptNotificationPermission({
+      platform: "android",
+      preferencesEnabled: true,
+      permissionState: "undetermined",
+      granted: false,
+      canAskAgain: true,
+      alreadyAttempted: false,
+    }),
+    true,
+  );
+  // Permanently denied: status="denied", granted=false, canAskAgain=false -> must NOT prompt.
+  assert.equal(
+    shouldAutoPromptNotificationPermission({
+      platform: "android",
+      preferencesEnabled: true,
+      permissionState: "denied",
+      granted: false,
       canAskAgain: false,
       alreadyAttempted: false,
     }),
     false,
   );
+  // Persisted autoPromptAttempted=true across app restarts -> must NOT re-prompt.
+  assert.equal(readAutoPromptAttempted({ autoPromptAttempted: true }), true);
+  assert.equal(readAutoPromptAttempted({ autoPromptAttempted: false }), false);
+  assert.equal(readAutoPromptAttempted(undefined), false);
   assert.equal(
     shouldAutoPromptNotificationPermission({
       platform: "android",
       preferencesEnabled: true,
-      permissionState: "granted",
+      permissionState: "denied",
+      granted: false,
+      canAskAgain: true,
+      alreadyAttempted: readAutoPromptAttempted({ autoPromptAttempted: true }),
+    }),
+    false,
+  );
+  // Disabled preferences -> must NOT prompt.
+  assert.equal(
+    shouldAutoPromptNotificationPermission({
+      platform: "android",
+      preferencesEnabled: false,
+      permissionState: "denied",
+      granted: false,
       canAskAgain: true,
       alreadyAttempted: false,
     }),
     false,
   );
+  // Already granted -> must NOT prompt.
+  assert.equal(
+    shouldAutoPromptNotificationPermission({
+      platform: "android",
+      preferencesEnabled: true,
+      permissionState: "granted",
+      granted: true,
+      canAskAgain: true,
+      alreadyAttempted: false,
+    }),
+    false,
+  );
+  // Non-Android platform -> must NOT auto-prompt.
   assert.equal(
     shouldAutoPromptNotificationPermission({
       platform: "ios",
       preferencesEnabled: true,
       permissionState: "undetermined",
+      granted: false,
       canAskAgain: true,
       alreadyAttempted: false,
     }),
@@ -378,21 +447,21 @@ test("mo-952msw: startup 401/403 or exhausted retries keep hydrated=false until 
     body: "Must not spam after auth recovery.",
   };
 
-  // Failed/unsynced empty snapshots MUST NOT hydrate the engine.
   assert.deepEqual(
-    engine.ingestSnapshot([], DEFAULT_NOTIFICATION_PREFERENCES, { synced: false }),
+    engine.ingestSnapshot([], DEFAULT_NOTIFICATION_PREFERENCES, { sourceId: "momento", synced: false }),
     [],
   );
-  assert.equal(engine.isHydrated, false);
+  assert.equal(engine.isSourceHydrated("momento"), false);
 
-  // First real successful read seeds dedup cache silently.
   assert.deepEqual(
-    engine.ingestSnapshot([existingOpen], DEFAULT_NOTIFICATION_PREFERENCES, { synced: true }),
+    engine.ingestSnapshot([existingOpen], DEFAULT_NOTIFICATION_PREFERENCES, {
+      sourceId: "momento",
+      synced: true,
+    }),
     [],
   );
-  assert.equal(engine.isHydrated, true);
+  assert.equal(engine.isSourceHydrated("momento"), true);
 
-  // Subsequent arrival notifies only the new question.
   const newArrival = {
     category: "questions",
     questionId: "q-new-after-auth",
@@ -403,12 +472,11 @@ test("mo-952msw: startup 401/403 or exhausted retries keep hydrated=false until 
   const dispatches = engine.ingestSnapshot(
     [existingOpen, newArrival],
     DEFAULT_NOTIFICATION_PREFERENCES,
-    { synced: true },
+    { sourceId: "momento", synced: true },
   );
   assert.equal(dispatches.length, 1);
   assert.equal(dispatches[0].id, "question:q-new-after-auth");
 
-  // Verify createInbox().hasSynced() stays false on 401/403 and flips true only on complete success.
   let shouldFail = true;
   const inbox = createInbox(
     {
@@ -440,96 +508,360 @@ test("mo-952msw: startup 401/403 or exhausted retries keep hydrated=false until 
   stop();
 });
 
-test("mo-952msw: background sync coordinator polls when backgrounded, stops and catches up on resume", async () => {
-  const calls = [];
-  let intervalCallback = null;
-  let clearedCount = 0;
-  let enabled = true;
-  let resolveSlow = null;
+test("mo-952msw (B3): subsequent approvals in the same thread notify again (both with runtime request IDs and fallback boolean re-arm)", () => {
+  const engine = createNotificationEngine();
+  const envStatuses = new Map([["env-hq0", "live"]]);
 
-  const coordinator = createBackgroundSyncCoordinator({
-    isEnabled: () => enabled,
-    intervalMs: 1000,
-    setIntervalFn: (fn) => {
-      intervalCallback = fn;
-      return 42;
-    },
-    clearIntervalFn: (id) => {
-      assert.equal(id, 42);
-      clearedCount += 1;
-      intervalCallback = null;
-    },
-    sync: (signal, reason) => {
-      calls.push({ reason, aborted: signal.aborted });
-      if (reason === "background-poll" && calls.length === 1) {
-        return new Promise((resolve) => {
-          signal.addEventListener("abort", () => {
-            calls[0].aborted = true;
-            resolve();
-          });
-          resolveSlow = resolve;
-        });
-      }
-      return Promise.resolve();
-    },
-  });
+  // Hydrate empty live env.
+  assert.deepEqual(
+    ingestLiveEnvironmentThreadShells(engine, [], envStatuses, DEFAULT_NOTIFICATION_PREFERENCES),
+    [],
+  );
 
-  // Transition to background starts bounded polling.
-  coordinator.onAppStateChange("background");
-  assert.equal(coordinator.isBackgrounded, true);
-  assert.ok(intervalCallback);
+  // Case 1: pendingRuntimeRequest.id present -> distinct request IDs notify independently.
+  const req1 = ingestLiveEnvironmentThreadShells(
+    engine,
+    [
+      {
+        environmentId: "env-hq0",
+        id: "thr-1",
+        title: "Deploy",
+        hasPendingApprovals: true,
+        source: { pendingRuntimeRequest: { id: "req-1", kind: "command_approval" } },
+      },
+    ],
+    envStatuses,
+    DEFAULT_NOTIFICATION_PREFERENCES,
+  );
+  assert.equal(req1.length, 1);
+  assert.equal(req1[0].id, "approval:runtime-req:req-1");
 
-  // Trigger a background poll and verify duplicate tick is ignored while in flight.
-  intervalCallback();
-  intervalCallback();
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].reason, "background-poll");
+  // Second approval with new request ID notifies even without an intervening empty snapshot.
+  const req2 = ingestLiveEnvironmentThreadShells(
+    engine,
+    [
+      {
+        environmentId: "env-hq0",
+        id: "thr-1",
+        title: "Deploy",
+        hasPendingApprovals: true,
+        source: { pendingRuntimeRequest: { id: "req-2", kind: "command_approval" } },
+      },
+    ],
+    envStatuses,
+    DEFAULT_NOTIFICATION_PREFERENCES,
+  );
+  assert.equal(req2.length, 1);
+  assert.equal(req2[0].id, "approval:runtime-req:req-2");
 
-  // Returning to active stops timer, aborts in-flight poll, and runs resume catch-up.
-  coordinator.onAppStateChange("active");
-  assert.equal(coordinator.isBackgrounded, false);
-  assert.equal(clearedCount, 1);
-  assert.equal(calls[0].aborted, true);
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1].reason, "resume");
-  if (resolveSlow) resolveSlow();
+  // Case 2: shell summary without source.pendingRuntimeRequest -> re-arms once approval clears.
+  const fallback1 = ingestLiveEnvironmentThreadShells(
+    engine,
+    [
+      {
+        environmentId: "env-hq0",
+        id: "thr-fallback",
+        title: "Fallback thread",
+        hasPendingApprovals: true,
+      },
+    ],
+    envStatuses,
+    DEFAULT_NOTIFICATION_PREFERENCES,
+  );
+  assert.equal(fallback1.length, 1);
 
-  // Disabled preferences prevent background polling.
-  enabled = false;
-  coordinator.onAppStateChange("background");
-  assert.equal(intervalCallback, null);
+  // Still pending on next snapshot -> no duplicate.
+  assert.deepEqual(
+    ingestLiveEnvironmentThreadShells(
+      engine,
+      [
+        {
+          environmentId: "env-hq0",
+          id: "thr-fallback",
+          title: "Fallback thread",
+          hasPendingApprovals: true,
+        },
+      ],
+      envStatuses,
+      DEFAULT_NOTIFICATION_PREFERENCES,
+    ),
+    [],
+  );
 
-  coordinator.dispose();
+  // Approval clears.
+  assert.deepEqual(
+    ingestLiveEnvironmentThreadShells(
+      engine,
+      [
+        {
+          environmentId: "env-hq0",
+          id: "thr-fallback",
+          title: "Fallback thread",
+          hasPendingApprovals: false,
+        },
+      ],
+      envStatuses,
+      DEFAULT_NOTIFICATION_PREFERENCES,
+    ),
+    [],
+  );
+
+  // A second approval arrives in the same thread -> notifies again!
+  const fallback2 = ingestLiveEnvironmentThreadShells(
+    engine,
+    [
+      {
+        environmentId: "env-hq0",
+        id: "thr-fallback",
+        title: "Fallback thread",
+        hasPendingApprovals: true,
+      },
+    ],
+    envStatuses,
+    DEFAULT_NOTIFICATION_PREFERENCES,
+  );
+  assert.equal(fallback2.length, 1);
 });
 
-test("mo-952msw: alerts and prompts event sources respect category toggles with canonical dedup", () => {
-  assert.equal(momentoPausedToCandidate(null), null);
-  const pauseAlert = momentoPausedToCandidate("Momento could not authorise this device.");
-  assert.equal(pauseAlert?.category, "alerts");
-  assert.match(pauseAlert?.alertId ?? "", /^momento-paused:/);
+test("mo-952msw (B4): same error or plan does not re-notify when updatedAt changes, and lastError text is lock-screen-safe", () => {
+  const engine = createNotificationEngine();
+  const envStatuses = new Map([["env-hq0", "live"]]);
+  ingestLiveEnvironmentThreadShells(engine, [], envStatuses, DEFAULT_NOTIFICATION_PREFERENCES);
 
-  const threadCandidates = threadShellsToCandidates([
-    {
-      environmentId: "env-hq0",
-      id: "thr-1",
-      title: "Fix notifications",
+  const threadAtT1 = {
+    environmentId: "env-hq0",
+    id: "thr-err",
+    title: "Build",
+    updatedAt: "2026-12-29T06:00:00Z",
+    hasActionableProposedPlan: true,
+    runtime: {
+      status: "failed",
+      lastError: "Secret token sk_live_12345 failed auth",
       updatedAt: "2026-12-29T06:00:00Z",
-      hasPendingApprovals: true,
-      hasPendingUserInput: true,
-      pendingUserInputAt: "2026-12-29T06:01:00Z",
-      hasActionableProposedPlan: true,
-      latestRun: {
-        runId: "run-99",
-        status: "completed",
-        completedAt: "2026-12-29T06:02:00Z",
-      },
-      runtime: {
-        status: "idle",
-        lastError: "Provider timeout",
-        lastErrorSource: "src-1",
-        updatedAt: "2026-12-29T06:02:30Z",
-      },
     },
+  };
+
+  const first = ingestLiveEnvironmentThreadShells(
+    engine,
+    [threadAtT1],
+    envStatuses,
+    DEFAULT_NOTIFICATION_PREFERENCES,
+  );
+  assert.equal(first.length, 2);
+  const errDispatch = first.find((d) => d.category === "alerts");
+  assert.ok(errDispatch);
+  assert.ok(!errDispatch.body.includes("sk_live_12345"), "raw lastError must not leak to lock screen");
+  assert.equal(errDispatch.id, `alert:thread-error:env-hq0:thr-err:${stableHash(threadAtT1.runtime.lastError)}`);
+
+  // updatedAt advances (e.g. thread metadata updates) with same error and same plan -> 0 notifications.
+  const threadAtT2 = {
+    ...threadAtT1,
+    updatedAt: "2026-12-29T06:05:00Z",
+    runtime: {
+      ...threadAtT1.runtime,
+      updatedAt: "2026-12-29T06:05:00Z",
+    },
+  };
+  assert.deepEqual(
+    ingestLiveEnvironmentThreadShells(engine, [threadAtT2], envStatuses, DEFAULT_NOTIFICATION_PREFERENCES),
+    [],
+  );
+
+  // Error and plan clear, then a new plan and error arrive -> notifies again.
+  assert.deepEqual(
+    ingestLiveEnvironmentThreadShells(
+      engine,
+      [{ environmentId: "env-hq0", id: "thr-err", title: "Build", hasActionableProposedPlan: false }],
+      envStatuses,
+      DEFAULT_NOTIFICATION_PREFERENCES,
+    ),
+    [],
+  );
+  const retriggered = ingestLiveEnvironmentThreadShells(
+    engine,
+    [threadAtT2],
+    envStatuses,
+    DEFAULT_NOTIFICATION_PREFERENCES,
+  );
+  assert.equal(retriggered.length, 2);
+});
+
+test("mo-952msw (B5): per-environment live hydration produces 0 startup notifications when a second env loads 25 old completed runs", () => {
+  const engine = createNotificationEngine();
+
+  // Env 1 reaches live first with 1 existing thread.
+  const env1Threads = [
+    {
+      environmentId: "env-1",
+      id: "thr-e1-1",
+      title: "Env 1 existing",
+      latestRun: { runId: "run-e1-1", status: "completed", completedAt: "2026-12-29T05:00:00Z" },
+    },
+  ];
+  // Env 2 is still synchronizing/cached with 25 old completed runs.
+  const env2OldThreads = Array.from({ length: 25 }, (_, i) => ({
+    environmentId: "env-2",
+    id: `thr-e2-${i + 1}`,
+    title: `Old run ${i + 1}`,
+    latestRun: {
+      runId: `run-e2-${i + 1}`,
+      status: "completed",
+      completedAt: "2026-12-28T12:00:00Z",
+    },
+  }));
+
+  const step1 = ingestLiveEnvironmentThreadShells(
+    engine,
+    [...env1Threads, ...env2OldThreads],
+    new Map([
+      ["env-1", "live"],
+      ["env-2", "synchronizing"],
+    ]),
+    DEFAULT_NOTIFICATION_PREFERENCES,
+  );
+  assert.deepEqual(step1, []);
+  assert.equal(engine.isSourceHydrated("thread-env:env-1"), true);
+  assert.equal(engine.isSourceHydrated("thread-env:env-2"), false);
+
+  // Now env 2 reaches live with all 25 old completed runs -> MUST produce 0 notifications.
+  const step2 = ingestLiveEnvironmentThreadShells(
+    engine,
+    [...env1Threads, ...env2OldThreads],
+    new Map([
+      ["env-1", "live"],
+      ["env-2", "live"],
+    ]),
+    DEFAULT_NOTIFICATION_PREFERENCES,
+  );
+  assert.deepEqual(step2, []);
+  assert.equal(engine.isSourceHydrated("thread-env:env-2"), true);
+
+  // A genuinely new completed run in env 2 after hydration produces exactly 1 notification.
+  const newRunInEnv2 = {
+    environmentId: "env-2",
+    id: "thr-e2-new",
+    title: "Fresh run",
+    latestRun: {
+      runId: "run-e2-fresh",
+      status: "completed",
+      completedAt: "2026-12-29T07:00:00Z",
+    },
+  };
+  const step3 = ingestLiveEnvironmentThreadShells(
+    engine,
+    [...env1Threads, ...env2OldThreads, newRunInEnv2],
+    new Map([
+      ["env-1", "live"],
+      ["env-2", "live"],
+    ]),
+    DEFAULT_NOTIFICATION_PREFERENCES,
+  );
+  assert.equal(step3.length, 1);
+  assert.equal(step3[0].id, "prompt:run:run-e2-fresh");
+});
+
+test("mo-952msw: pendingSubagentRequest on parent threads notifies and re-arms after clearing", () => {
+  const engine = createNotificationEngine();
+  const envStatuses = new Map([["env-hq0", "live"]]);
+  ingestLiveEnvironmentThreadShells(engine, [], envStatuses, DEFAULT_NOTIFICATION_PREFERENCES);
+
+  const subApproval = ingestLiveEnvironmentThreadShells(
+    engine,
+    [
+      {
+        environmentId: "env-hq0",
+        id: "thr-parent",
+        title: "Orchestrator",
+        pendingSubagentRequest: "approval",
+      },
+    ],
+    envStatuses,
+    DEFAULT_NOTIFICATION_PREFERENCES,
+  );
+  assert.equal(subApproval.length, 1);
+  assert.equal(subApproval[0].category, "approvals");
+  assert.equal(subApproval[0].channelId, "infinity-approvals");
+
+  const subInput = ingestLiveEnvironmentThreadShells(
+    engine,
+    [
+      {
+        environmentId: "env-hq0",
+        id: "thr-parent",
+        title: "Orchestrator",
+        pendingSubagentRequest: "user_input",
+      },
+    ],
+    envStatuses,
+    DEFAULT_NOTIFICATION_PREFERENCES,
+  );
+  assert.equal(subInput.length, 1);
+  assert.equal(subInput[0].category, "prompts");
+  assert.equal(subInput[0].channelId, "infinity-prompts");
+});
+
+test("mo-952msw: repeat Momento sync pause alert notifies again after recovery", () => {
+  const engine = createNotificationEngine();
+  engine.hydrate([], "momento");
+
+  const pauseMsg = "Momento could not authorise this device.";
+  const pauseCandidate = momentoPausedToCandidate(pauseMsg);
+  assert.ok(pauseCandidate);
+  assert.equal(pauseCandidate.rearmOnClear, true);
+
+  // First outage notifies once.
+  const first = engine.ingestSnapshot([pauseCandidate], DEFAULT_NOTIFICATION_PREFERENCES, {
+    sourceId: "momento",
+    synced: true,
+  });
+  assert.equal(first.length, 1);
+  assert.equal(first[0].category, "alerts");
+
+  // Still paused on next tick -> 0 notifications.
+  assert.deepEqual(
+    engine.ingestSnapshot([pauseCandidate], DEFAULT_NOTIFICATION_PREFERENCES, {
+      sourceId: "momento",
+      synced: true,
+    }),
+    [],
+  );
+
+  // Recovers (no pause alert in snapshot).
+  assert.deepEqual(
+    engine.ingestSnapshot([], DEFAULT_NOTIFICATION_PREFERENCES, {
+      sourceId: "momento",
+      synced: true,
+    }),
+    [],
+  );
+
+  // Second outage with the exact same message -> notifies again!
+  const second = engine.ingestSnapshot([pauseCandidate], DEFAULT_NOTIFICATION_PREFERENCES, {
+    sourceId: "momento",
+    synced: true,
+  });
+  assert.equal(second.length, 1);
+  assert.equal(second[0].category, "alerts");
+});
+
+test("mo-952msw: i18n strings cover en-GB and th with locale resolution", () => {
+  assert.equal(resolveNotificationLocale("en-GB"), "en-GB");
+  assert.equal(resolveNotificationLocale("en-US"), "en-GB");
+  assert.equal(resolveNotificationLocale("th"), "th");
+  assert.equal(resolveNotificationLocale("th-TH"), "th");
+  assert.equal(resolveNotificationLocale(undefined), "en-GB");
+
+  const enKeys = Object.keys(NOTIFICATION_SETTINGS_STRINGS["en-GB"]).sort();
+  const thKeys = Object.keys(NOTIFICATION_SETTINGS_STRINGS.th).sort();
+  assert.deepEqual(thKeys, enKeys);
+  for (const key of enKeys) {
+    assert.ok(NOTIFICATION_SETTINGS_STRINGS["en-GB"][key].length > 0, `en-GB.${key}`);
+    assert.ok(NOTIFICATION_SETTINGS_STRINGS.th[key].length > 0, `th.${key}`);
+  }
+});
+
+test("mo-952msw: threadShellsToCandidates skips archived threads", () => {
+  const candidates = threadShellsToCandidates([
     {
       environmentId: "env-hq0",
       id: "thr-archived",
@@ -537,57 +869,9 @@ test("mo-952msw: alerts and prompts event sources respect category toggles with 
       archivedAt: "2026-12-28T00:00:00Z",
       hasPendingApprovals: true,
       hasPendingUserInput: true,
+      hasActionableProposedPlan: true,
+      pendingSubagentRequest: "approval",
     },
   ]);
-
-  const categories = threadCandidates.map((c) => c.category);
-  assert.deepEqual(categories, ["approvals", "alerts", "prompts", "prompts", "prompts"]);
-
-  const engine = createNotificationEngine();
-  engine.hydrate([]);
-
-  // Turning off alerts & prompts leaves only approvals.
-  const onlyApprovals = engine.ingestSnapshot(
-    [pauseAlert, ...threadCandidates],
-    {
-      ...DEFAULT_NOTIFICATION_PREFERENCES,
-      alerts: false,
-      prompts: false,
-    },
-    { synced: true },
-  );
-  assert.equal(onlyApprovals.length, 1);
-  assert.equal(onlyApprovals[0].category, "approvals");
-  assert.equal(onlyApprovals[0].channelId, "infinity-approvals");
-
-  // Re-enabling alerts & prompts does NOT replay previously seen items.
-  assert.deepEqual(
-    engine.ingestSnapshot([pauseAlert, ...threadCandidates], DEFAULT_NOTIFICATION_PREFERENCES, {
-      synced: true,
-    }),
-    [],
-  );
-
-  // A new alert and new completed prompt deliver on their dedicated channels.
-  const nextAlert = momentoPausedToCandidate("Momento returned HTTP 503.");
-  const nextPrompt = threadShellsToCandidates([
-    {
-      environmentId: "env-hq0",
-      id: "thr-2",
-      title: "Deploy check",
-      latestRun: {
-        runId: "run-100",
-        status: "completed",
-        completedAt: "2026-12-29T06:10:00Z",
-      },
-    },
-  ]);
-  const delivered = engine.ingestSnapshot(
-    [nextAlert, ...nextPrompt],
-    DEFAULT_NOTIFICATION_PREFERENCES,
-    { synced: true },
-  );
-  assert.equal(delivered.length, 2);
-  assert.equal(delivered[0].channelId, "infinity-alerts");
-  assert.equal(delivered[1].channelId, "infinity-prompts");
+  assert.deepEqual(candidates, []);
 });
