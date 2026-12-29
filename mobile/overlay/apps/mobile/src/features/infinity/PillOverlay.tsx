@@ -1,7 +1,15 @@
 import { NavigationContext } from "@react-navigation/native";
 import { useContext, useEffect, useState, type ReactNode } from "react";
-import { AccessibilityInfo, BackHandler, Platform, Pressable, View, useWindowDimensions } from "react-native";
-import { useKeyboardState } from "react-native-keyboard-controller";
+import {
+  AccessibilityInfo,
+  AppState,
+  BackHandler,
+  Keyboard,
+  Platform,
+  Pressable,
+  useWindowDimensions,
+} from "react-native";
+import { KeyboardEvents, useKeyboardState } from "react-native-keyboard-controller";
 import Animated, {
   Easing,
   FadeIn,
@@ -16,6 +24,13 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { FullWindowOverlay } from "react-native-screens";
 import { OverlayPortal } from "../../components/ui/OverlayPortal";
 import { PILL_STAGE_DURATION_MS } from "./attention";
+import {
+  INITIAL_KEYBOARD_OFFSET,
+  computePillOverlayBottom,
+  computePillOverlayMaxHeight,
+  reduceKeyboardOffset,
+  type KeyboardOffsetState,
+} from "./keyboardOffset";
 
 export type Anchor = {
   windowWidth: number;
@@ -84,9 +99,69 @@ export function PillOverlay({
 }) {
   const navigation = useContext(NavigationContext);
   const { height, width } = useWindowDimensions();
-  const keyboard = useKeyboardState((state) => (state.isVisible ? state.height : 0));
+  const controllerKeyboardVisible = useKeyboardState((state) => state.isVisible);
+  const controllerKeyboardHeight = useKeyboardState((state) => (state.isVisible ? state.height : 0));
+  const [keyboardOffset, setKeyboardOffset] = useState<KeyboardOffsetState>(() =>
+    reduceKeyboardOffset(INITIAL_KEYBOARD_OFFSET, {
+      type: "sync",
+      isVisible: controllerKeyboardVisible,
+      height: controllerKeyboardHeight,
+    }),
+  );
+
+  useEffect(() => {
+    setKeyboardOffset((prev) =>
+      reduceKeyboardOffset(prev, {
+        type: "sync",
+        isVisible: controllerKeyboardVisible,
+        height: controllerKeyboardHeight,
+      }),
+    );
+  }, [controllerKeyboardVisible, controllerKeyboardHeight]);
+
+  useEffect(() => {
+    const showListener = (event: { height?: number }) => {
+      const nextHeight = event?.height ?? 0;
+      setKeyboardOffset((prev) => reduceKeyboardOffset(prev, { type: "show", height: nextHeight }));
+    };
+    const hideListener = () => {
+      setKeyboardOffset((prev) => reduceKeyboardOffset(prev, { type: "hide" }));
+    };
+    const willShowSub = KeyboardEvents.addListener("keyboardWillShow", showListener);
+    const didShowSub = KeyboardEvents.addListener("keyboardDidShow", showListener);
+    const willHideSub = Keyboard.addListener("keyboardWillHide", hideListener);
+    const didHideSub = Keyboard.addListener("keyboardDidHide", hideListener);
+    return () => {
+      willShowSub.remove();
+      didShowSub.remove();
+      willHideSub.remove();
+      didHideSub.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active" && typeof Keyboard.isVisible === "function" && !Keyboard.isVisible()) {
+        setKeyboardOffset((prev) => reduceKeyboardOffset(prev, { type: "reset" }));
+      }
+    });
+    return () => subscription.remove();
+  }, []);
+
   const insets = useSafeAreaInsets();
-  const bottom = Math.max(insets.bottom, keyboard, height - anchor.bottom);
+  const keyboard = keyboardOffset.visible ? keyboardOffset.height : 0;
+  const bottom = computePillOverlayBottom({
+    windowHeight: height,
+    safeAreaBottom: insets.bottom,
+    anchorBottom: anchor.bottom,
+    keyboardHeight: keyboard,
+  });
+  const maxHeight = computePillOverlayMaxHeight({
+    windowHeight: height,
+    safeAreaTop: insets.top,
+    bottom,
+  });
   const left = Math.max(insets.left, anchor.left);
   const right = Math.max(insets.right, width - anchor.left - anchor.width);
   const hasPanel = Boolean(children);
@@ -167,13 +242,17 @@ export function PillOverlay({
         onPress={close}
       />
       <Animated.View
-        layout={reduceMotion ? undefined : LinearTransition.duration(PILL_STAGE_DURATION_MS)}
+        layout={
+          Platform.OS === "android" || reduceMotion
+            ? undefined
+            : LinearTransition.duration(PILL_STAGE_DURATION_MS)
+        }
         className="absolute min-w-0 gap-1 px-2"
         style={{
           bottom,
           left,
           right,
-          maxHeight: Math.min(height * 0.8, height - insets.top - bottom - 8),
+          maxHeight,
         }}
       >
         {children && (
