@@ -2,6 +2,7 @@ import { useIsFocused } from "@react-navigation/native";
 import { fetch as nativeFetch } from "expo/fetch";
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { AppState } from "react-native";
+import { useThreadShells } from "../../state/entities";
 import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
 import {
   createMomentoApiClient,
@@ -16,8 +17,13 @@ import {
   type Context,
   type Feed,
 } from "./momento-api-client.mjs";
-import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
-import { createInbox } from "./inbox";
+import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
+import {
+  collectDescendantThreadKeys,
+  createInbox,
+  mergeThreadKeys,
+  selectScopedQuestions,
+} from "./inbox";
 import { syncDelay } from "./attention";
 import { buildThreadAttentionMap, type ThreadAttentionCandidate } from "./rowAttention";
 
@@ -77,27 +83,104 @@ export function startMomento() {
   };
 }
 
-export function useMomento({ threadId, environmentId, workspacePath }: Partial<Context>) {
+type UseMomentoInput = Partial<Context> & {
+  threadTitle?: string | null;
+};
+
+export function useMomento({
+  scope: explicitScope,
+  threadId,
+  threadTitle,
+  environmentId,
+  workspacePath,
+  projectKey: explicitProjectKey,
+  projectAliases: explicitProjectAliases,
+}: UseMomentoInput) {
   const focused = useIsFocused();
+  const threadShells = useThreadShells();
   const snapshot = useSyncExternalStore(inbox.subscribe, inbox.getSnapshot);
-  const scope = JSON.stringify([environmentId, threadId, workspacePath]);
-  const [lastFeed, setFeed] = useState<{ scope: string; data: Feed }>();
-  const feed = lastFeed?.scope === scope ? lastFeed.data : undefined;
-  useEffect(() => {
-    if (!focused) return;
-    const context: Context = threadId
-      ? {
-          scope: "thread",
+  const derivedScope = deriveWidgetScope({ scope: explicitScope, threadTitle });
+  const chatKey = environmentId && threadId ? environmentId + ":" + threadId : undefined;
+  const hostDescendantThreadKeysSig =
+    derivedScope === "inbox"
+      ? ""
+      : collectDescendantThreadKeys(threadShells, {
           threadId,
           environmentId,
-          workspacePath,
-          chatKey: environmentId + ":" + threadId,
-        }
-      : { scope: "inbox" };
-    if (context.scope === "thread") {
-      context.projectKey = resolveProjectKey(context);
-      if (!context.projectKey) return;
+          chatKey,
+        }).join("\0");
+  const hostDescendantThreadKeys = useMemo(
+    () => (hostDescendantThreadKeysSig ? hostDescendantThreadKeysSig.split("\0") : []),
+    [hostDescendantThreadKeysSig],
+  );
+  const resolvedProjectKey = useMemo(
+    () =>
+      derivedScope === "inbox"
+        ? null
+        : resolveProjectKey({
+            scope: derivedScope,
+            projectKey: explicitProjectKey,
+            workspacePath,
+          }),
+    [derivedScope, explicitProjectKey, workspacePath],
+  );
+  const scope = JSON.stringify([derivedScope, environmentId, threadId, workspacePath, resolvedProjectKey]);
+  const [lastFeed, setFeed] = useState<{ scope: string; data: Feed }>();
+  const feed = lastFeed?.scope === scope ? lastFeed.data : undefined;
+  const projectKey = feed?.project ?? resolvedProjectKey;
+  const projectAliases = useMemo(() => {
+    const aliases = new Set<string>();
+    if (explicitProjectAliases) {
+      for (const alias of explicitProjectAliases) {
+        if (typeof alias === "string" && alias.trim()) aliases.add(alias.trim());
+      }
     }
+    if (resolvedProjectKey && resolvedProjectKey.trim()) aliases.add(resolvedProjectKey.trim());
+    return aliases.size ? [...aliases] : undefined;
+  }, [explicitProjectAliases, resolvedProjectKey]);
+  const combinedSubtaskThreadKeys = useMemo(
+    () => mergeThreadKeys(feed?.treeThreadKeys, hostDescendantThreadKeys),
+    [feed?.treeThreadKeys, hostDescendantThreadKeys],
+  );
+  const questions = useMemo(
+    () =>
+      selectScopedQuestions(snapshot.questions, filterQuestionsByScope, {
+        scope: derivedScope,
+        threadId,
+        environmentId,
+        chatKey,
+        projectKey,
+        projectAliases,
+        subtaskThreadKeys: combinedSubtaskThreadKeys,
+        issueIds: derivedScope === "thread" ? feed?.activeTreeIssueIds : undefined,
+      }),
+    [
+      snapshot.questions,
+      derivedScope,
+      threadId,
+      environmentId,
+      chatKey,
+      projectKey,
+      projectAliases,
+      combinedSubtaskThreadKeys,
+      feed?.activeTreeIssueIds,
+    ],
+  );
+  useEffect(() => {
+    if (!focused) return;
+    const context: Context =
+      derivedScope === "inbox"
+        ? { scope: "inbox" }
+        : {
+            scope: derivedScope,
+            threadId,
+            environmentId,
+            workspacePath,
+            chatKey,
+            projectKey: resolvedProjectKey,
+            subtaskThreadKeys: hostDescendantThreadKeys,
+          };
+    if (context.scope !== "inbox" && !context.projectKey) return;
     return inbox.watchFeed(async (signal) => {
       const data = await client.loadPinnedFeedData(context, signal);
       if (signal.aborted) return;
@@ -105,6 +188,16 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
       setFeed({ scope, data });
       if (data.unavailable) throw new Error("Some Momento tasks are unavailable.");
     });
-  }, [focused, threadId, environmentId, workspacePath, scope]);
-  return { ...snapshot, feed, focused, refresh: inbox.retry, resolve: inbox.resolve };
+  }, [
+    focused,
+    derivedScope,
+    threadId,
+    environmentId,
+    chatKey,
+    workspacePath,
+    resolvedProjectKey,
+    hostDescendantThreadKeys,
+    scope,
+  ]);
+  return { ...snapshot, questions, feed, focused, refresh: inbox.retry, resolve: inbox.resolve };
 }

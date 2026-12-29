@@ -15,7 +15,7 @@ import { useControlTheme } from "../../components/ui/useControlTheme";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { PillOverlay, type Anchor } from "./PillOverlay";
 import { Asked, QuestionText, ThreadLink } from "./QuestionText";
-import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
+import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { useInlineVoiceDock } from "../voice-input/GlobalVoiceInputControl";
 import { useMomento } from "./useMomento";
 import { parseApprovalCard } from "./approvalCard";
@@ -44,8 +44,12 @@ import { PillBar, titles } from "./PillBar";
 type RequestCard = { id: string; title: string; detail: ReactNode };
 type Props = {
   threadId?: string;
+  threadTitle?: string | null;
+  scope?: "inbox" | "project" | "thread";
   environmentId?: string;
   workspacePath?: string | null;
+  projectKey?: string | null;
+  projectAliases?: string[];
   running?: boolean;
   activity?: string | null;
   provider?: string;
@@ -114,6 +118,12 @@ export function InfinityPill(props: Props) {
   const dark = colorScheme === "dark";
   const threadKey = props.threadId ? `${props.environmentId ?? ""}:${props.threadId}` : null;
   useEffect(() => {
+    setDrawer(null);
+    setFilters({});
+    setShowFilters(false);
+    setShowReason(false);
+  }, [threadKey]);
+  useEffect(() => {
     setLatchedWorking((prev) => {
       const next = latchWorkingIdentity(prev, {
         key: threadKey,
@@ -138,8 +148,9 @@ export function InfinityPill(props: Props) {
   const activeStartedAt = props.running
     ? props.startedAt || (latchedWorking.key === threadKey ? latchedWorking.startedAt : undefined)
     : undefined;
+  const widgetScope = deriveWidgetScope({ scope: props.scope, threadTitle: props.threadTitle });
   const project =
-    resolveProjectKey({ ...props, scope: props.threadId ? "thread" : "inbox" }) ?? "T3";
+    resolveProjectKey({ ...props, scope: widgetScope }) ?? "T3";
   const rows: Item[] = [];
   function card(tab: Tab, request: RequestCard) {
     rows.push({

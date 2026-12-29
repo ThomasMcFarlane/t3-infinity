@@ -67,6 +67,7 @@ export function isQuestionDetail(row: unknown, id: string): boolean;
 export function isFailedQuestionEnvelope(value: unknown): boolean;
 export function isQuestionExpired(question: Question, now?: number): boolean;
 export interface Feed {
+  project?: string | null;
   unavailable?: number;
   waitingTasks: Task[];
   activeTasks: Task[];
@@ -74,12 +75,14 @@ export interface Feed {
   activeTreeIssueIds?: string[];
 }
 export interface Context {
-  scope: "inbox" | "thread";
+  scope: "inbox" | "project" | "thread";
   environmentId?: string;
   threadId?: string;
   workspacePath?: string | null;
   chatKey?: string;
   projectKey?: string | null;
+  projectAliases?: string[];
+  subtaskThreadKeys?: string[];
 }
 export function createMomentoApiClient(options: { origin: string; fetchImpl: unknown }): {
   origin: string;
