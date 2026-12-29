@@ -435,7 +435,7 @@ test("Android InboxProjectsPicker auto-focuses search input on mount/reopen with
     path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InboxProjectsPicker.tsx"),
     "utf8",
   );
-  assert.match(pickerSource, /const searchInputRef = useRef<TextInput \| null>\(null\);/);
+  assert.match(pickerSource, /const searchInputRef = useRef<ComponentRef<typeof TextInput> \| null>\(null\);/);
   assert.match(pickerSource, /searchInputRef\.current\?\.focus\?\.\(\);/);
   assert.match(pickerSource, /cancelAnimationFrame\(rafId\);/);
   assert.match(pickerSource, /<TextInput[\s\S]*?ref=\{searchInputRef\}[\s\S]*?autoFocus/);

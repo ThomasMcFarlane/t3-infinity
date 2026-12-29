@@ -2,7 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/models";
 import { isProjectFaviconFallbackUrl } from "@t3tools/shared/projectFavicon";
 import * as Atom from "effect/reactivity/Atom";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ComponentRef, type ReactNode } from "react";
 import { Image, Pressable, ScrollView, TextInput, View } from "react-native";
 import { Path, Rect, Svg } from "react-native-svg";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
@@ -259,7 +259,7 @@ export function InboxProjectsPicker({
   const dark = colorScheme === "dark";
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const [searchFocused, setSearchFocused] = useState(false);
-  const searchInputRef = useRef<TextInput | null>(null);
+  const searchInputRef = useRef<ComponentRef<typeof TextInput> | null>(null);
   useEffect(() => {
     const focusSearch = () => {
       searchInputRef.current?.focus?.();
