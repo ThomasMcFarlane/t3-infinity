@@ -21737,15 +21737,23 @@ test("mo-tp7pn0 R1: Desktop grant_scope submits one_shot with memoised callbacks
   assert.equal(answerCalls[0].body.approval_decision.granted.grant_scope, "one_shot");
 
   // 2. Switching persisted locale to "th" renders Thai text on Desktop
-  const origLocalStorage = globalThis.localStorage;
+  const origLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const origDocument = globalThis.document;
   t.after(() => {
-    globalThis.localStorage = origLocalStorage;
+    if (origLocalStorageDesc) {
+      Object.defineProperty(globalThis, "localStorage", origLocalStorageDesc);
+    } else {
+      delete globalThis.localStorage;
+    }
     globalThis.document = origDocument;
   });
-  globalThis.localStorage = {
-    getItem: (key) => (key === "t3-infinity:locale" ? "th" : null),
-  };
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem: (key) => (key === "t3-infinity:locale" ? "th" : null),
+    },
+  });
   globalThis.document = { documentElement: { lang: "th" } };
   const thHost = makeStatefulReact();
   t.after(() => thHost.cleanup());

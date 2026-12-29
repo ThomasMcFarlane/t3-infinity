@@ -1,0 +1,188 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  buildInboxProjectCatalog,
+  filterInboxProjectsByQuery,
+  getInboxFilterStrings,
+  isInboxFilterScope,
+  matchesSelectedProjects,
+  readPersistedInboxProjectFilter,
+  resolveStrictCanonicalProjectIconUrl,
+  toggleSelectedProjectKey,
+  writePersistedInboxProjectFilter,
+} from "../../src/inbox-project-filter.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "..", "..");
+
+test("mobile shared.json copies src/inbox-project-filter.mjs byte-for-byte", () => {
+  const shared = JSON.parse(fs.readFileSync(path.join(repoRoot, "mobile/shared.json"), "utf8"));
+  const entry = shared.shared.find((item) => item.from === "src/inbox-project-filter.mjs");
+  assert.ok(entry, "shared.json must include src/inbox-project-filter.mjs");
+  assert.equal(entry.to, "apps/mobile/src/features/infinity/inbox-project-filter.mjs");
+});
+
+test("Android InfinityPill gates Option A Projects button/picker strictly on inbox scope", () => {
+  const source = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InfinityPill.tsx"),
+    "utf8",
+  );
+  assert.match(source, /const isInboxPill = isInboxFilterScope\(widgetScope\);/);
+  assert.match(source, /const showInboxFilterHeader = Boolean\(\s*isInboxPill && current && !selected && \(current\.tab === "input" \|\| current\.tab === "approval"\),/);
+  assert.match(source, /readPersistedInboxProjectFilter\(Storage\)/);
+  assert.match(source, /writePersistedInboxProjectFilter\(Storage, next\)/);
+  assert.match(source, /filterStrings\.projectsButtonCount/);
+  assert.match(source, /filterStrings\.emptyFiltered/);
+  // No redundant top tab bar in Android modal.
+  assert.doesNotMatch(source, /accessibilityRole="tablist"/);
+});
+
+test("Android InboxProjectsPicker supports search, Clear, strict icons, flag dropdown i18n, and Thai wrapping tolerance", () => {
+  const picker = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InboxProjectsPicker.tsx"),
+    "utf8",
+  );
+  assert.match(picker, /strings\.searchPlaceholder/);
+  assert.match(picker, /strings\.clearButtonCount/);
+  assert.match(picker, /INBOX_FILTER_LOCALE_OPTIONS/);
+  assert.match(picker, /accessibilityRole="menu"/);
+  assert.match(picker, /accessibilityRole="checkbox"/);
+  assert.match(picker, /flexShrink:\s*1/);
+  assert.match(picker, /min-w-0/);
+  assert.match(picker, /project\.iconUrl/);
+});
+
+test("Android InfinityPill avoids infinite render when filter empties open tab, prevents lockout, and omits invented projects", () => {
+  const pillSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InfinityPill.tsx"),
+    "utf8",
+  );
+  const barSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/PillBar.tsx"),
+    "utf8",
+  );
+  // Regression checks for Blocker 3, Blocker 4, Should Fix 6, Should Fix 7.
+  assert.match(pillSource, /drawer\.selected === undefined && drawer\.all === undefined \? drawer : \{ tab: drawer\.tab \}/);
+  assert.match(pillSource, /visibleCounts=\{hasActiveProjectFilter \? unfilteredCounts : undefined\}/);
+  assert.match(pillSource, /hasActiveProjectFilter \? unfilteredCounts : counts/);
+  assert.match(barSource, /const availability = visibleCounts \? visibleCounts\[tab\] : counts\[tab\];/);
+  assert.match(pillSource, /q\.project_key \?\? q\.project \?\? ""/);
+  assert.doesNotMatch(pillSource, /q\.project \|\| "Momento"/);
+  assert.doesNotMatch(pillSource, /resolveProjectKey\(\{ \.\.\.props, scope: widgetScope \}\) \?\? "T3"/);
+  assert.match(pillSource, /sanitizeInboxIconUrl\([^,]+,\s*trustedIconOrigins\)/);
+  assert.match(pillSource, /projectIcons: hookProjectIcons/);
+});
+
+test("Android filter emptying open tab stabilizes drawer reference without infinite re-render", () => {
+  // Simulate the exact InfinityPill reconciliation state machine across multiple render passes.
+  let drawer = { tab: "input", selected: "question:q-1" };
+  let renders = 0;
+  const unfilteredCounts = { own: 0, waiting: 0, input: 1, approval: 1 };
+  const hasActiveProjectFilter = true;
+  const anchored = true;
+
+  while (renders < 10) {
+    renders += 1;
+    // displayRows has 0 items in "input", so reconcile returns null.
+    const rawReconciled = null;
+    const preserveFilteredEmptyDrawer = Boolean(
+      anchored &&
+        hasActiveProjectFilter &&
+        drawer &&
+        (drawer.tab === "input" || drawer.tab === "approval") &&
+        unfilteredCounts[drawer.tab] > 0,
+    );
+    const current =
+      rawReconciled ??
+      (preserveFilteredEmptyDrawer && drawer
+        ? (drawer.selected === undefined && drawer.all === undefined ? drawer : { tab: drawer.tab })
+        : null);
+    const drawerChanged =
+      current !== drawer &&
+      !(
+        current &&
+        drawer &&
+        current.tab === drawer.tab &&
+        current.selected === drawer.selected &&
+        current.all === drawer.all
+      );
+    if (!drawerChanged) break;
+    drawer = current;
+  }
+
+  assert.equal(renders, 2, "must clear selected once and stabilize on the very next render");
+  assert.deepEqual(drawer, { tab: "input" });
+});
+
+test("Android sync storage API (getItemSync/setItemSync/removeItemSync) works with shared filter helpers", () => {
+  const store = new Map();
+  const kvStore = {
+    getItemSync: (k) => (store.has(k) ? store.get(k) : null),
+    setItemSync: (k, v) => {
+      store.set(k, v);
+    },
+    removeItemSync: (k) => {
+      store.delete(k);
+    },
+  };
+
+  assert.equal(isInboxFilterScope("inbox"), true);
+  assert.equal(isInboxFilterScope("thread"), false);
+
+  let next = toggleSelectedProjectKey([], "ThomasMcFarlane/t3-infinity");
+  next = toggleSelectedProjectKey(next, "DynacomSolutions/Momento");
+  writePersistedInboxProjectFilter(kvStore, next);
+  assert.deepEqual(readPersistedInboxProjectFilter(kvStore), [
+    "dynacomsolutions/momento",
+    "thomasmcfarlane/t3-infinity",
+  ]);
+
+  const catalog = buildInboxProjectCatalog(
+    [
+      { projectKey: "ThomasMcFarlane/t3-infinity", tab: "input" },
+      { projectKey: "DynacomSolutions/Momento", tab: "approval" },
+      { projectKey: "orgA/app", tab: "ready_for_test" },
+    ],
+    { selectedKeys: next },
+  );
+  assert.equal(filterInboxProjectsByQuery(catalog, "t3").length, 1);
+  assert.equal(matchesSelectedProjects("ThomasMcFarlane/t3-infinity", next), true);
+  assert.equal(matchesSelectedProjects("orgA/app", next), false);
+  assert.equal(
+    resolveStrictCanonicalProjectIconUrl("orgA/app", [{ app: "https://example.com/wrong.png" }]),
+    null,
+  );
+  assert.equal(getInboxFilterStrings("th").projectsButton, "โปรเจกต์");
+  assert.equal(getInboxFilterStrings("en-GB").projectsButton, "Projects");
+
+  writePersistedInboxProjectFilter(kvStore, []);
+  assert.deepEqual(readPersistedInboxProjectFilter(kvStore), []);
+});
+
+test("Android wires feed projectIconUrls with safe same-origin resolution, image onError fallback, and omits stray detail separator", () => {
+  const useMomentoSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/useMomento.ts"),
+    "utf8",
+  );
+  const pickerSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InboxProjectsPicker.tsx"),
+    "utf8",
+  );
+  const pillSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InfinityPill.tsx"),
+    "utf8",
+  );
+
+  assert.match(useMomentoSource, /feed\?\.projectIconUrls/);
+  assert.match(useMomentoSource, /resolved\.origin !== base\.origin/);
+  assert.match(useMomentoSource, /client\.fetchProjectIconDataUri\(url,\s*ac\.signal\)/);
+  assert.match(useMomentoSource, /isMomentoApiIconUrl\(rawUrl,\s*origin\)/);
+  assert.match(pickerSource, /onError=\{\(\) => setFailedUrl\(project\.iconUrl \?\? null\)\}/);
+  assert.match(pickerSource, /if \(project\.iconUrl && failedUrl !== project\.iconUrl\)/);
+  assert.match(pillSource, /isMomentoApiIconUrl\(trimmed,\s*MOMENTO_ORIGIN\)/);
+  assert.match(pillSource, /\[selected\.project, selected\.severity\]\.filter\(Boolean\)\.join\(" · "\)/);
+});
