@@ -326,10 +326,7 @@ function hasDragType(event, type) {
 
 export function isSidebarThreadDrag(event) {
   if (hasDragType(event, sidebarSectionDragType)) return false;
-  if (hasDragType(event, sidebarThreadDragType) || hasDragType(event, sidebarBulkThreadDragType)) {
-    return true;
-  }
-  return Boolean(globalThis.__t3DraggedThread?.key);
+  return hasDragType(event, sidebarThreadDragType) || hasDragType(event, sidebarBulkThreadDragType);
 }
 
 export function getSidebarDraggedThreadKey(event) {
@@ -892,20 +889,16 @@ export function createSplitWorkspace({
         activate(source);
         return;
       }
+      const tree = placeChat(layout.tree, source, destination, zone);
+      if (!findLeaf(tree, source)) return;
       const isEdge = edges.includes(zone);
-      let nextActive = null;
-      setLayout((current) => {
-        const tree = placeChat(current.tree, source, destination, zone);
-        if (!findLeaf(tree, source)) return current;
-        nextActive = source;
-        return {
-          ...current,
-          active: source,
-          tree: selectChat(tree, source),
-          maximised: isEdge ? false : current.maximised,
-        };
+      setLayout({
+        ...layout,
+        active: source,
+        tree: selectChat(tree, source),
+        maximised: isEdge ? false : layout.maximised,
       });
-      if (nextActive && nextActive !== layout.active) go(nextActive, true);
+      if (source !== layout.active) go(source, true);
     }
 
     function resolveDropChrome(event) {

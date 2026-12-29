@@ -108,6 +108,7 @@ function createSplitHarness() {
   let rootElement = null;
   let pendingEffects = [];
   let pendingLayoutEffects = [];
+  let pendingStateUpdates = [];
   const contextStack = new Map();
 
   function jsx(type, props, key = null) {
@@ -221,9 +222,10 @@ function createSplitHarness() {
         hook.value = typeof init === "function" ? init() : init;
       }
       const setState = (next) => {
-        const val = typeof next === "function" ? next(hook.value) : next;
-        if (!Object.is(val, hook.value)) {
-          hook.value = val;
+        if (typeof next === "function") {
+          pendingStateUpdates.push({ hook, updater: next });
+        } else {
+          pendingStateUpdates.push({ hook, value: next });
         }
       };
       return [hook.value, setState];
@@ -300,8 +302,22 @@ function createSplitHarness() {
     }
   }
 
+  function flushStateUpdates() {
+    while (pendingStateUpdates.length) {
+      const batch = pendingStateUpdates.splice(0);
+      for (const item of batch) {
+        const { hook } = item;
+        const val = "updater" in item ? item.updater(hook.value) : item.value;
+        if (!Object.is(val, hook.value)) {
+          hook.value = val;
+        }
+      }
+    }
+  }
+
   function render(el) {
     rootElement = el;
+    flushStateUpdates();
     rootFiber = renderElement(el, rootFiber);
     flushEffects();
     return rootFiber;
@@ -449,9 +465,23 @@ test("mo-87r530: isSidebarThreadDrag, getSidebarDraggedThreadKey, and dropZoneLa
     assert.equal(isSidebarThreadDrag({ dataTransfer: restrictedThreadDt }), true);
     assert.equal(getSidebarDraggedThreadKey({ dataTransfer: restrictedThreadDt }), null);
 
-    // Fallback to __t3DraggedThread works during dragover and drop.
+    // Fallback to __t3DraggedThread works during dragover and drop for reading the key.
     globalThis.__t3DraggedThread = { key: "env1:t3", keys: ["env1:t3"], sectionId: "working" };
     assert.equal(getSidebarDraggedThreadKey({ dataTransfer: restrictedThreadDt }), "env1:t3");
+
+    // Stale __t3DraggedThread alone never makes an unrelated drag count as a thread drag.
+    assert.equal(
+      isSidebarThreadDrag({ dataTransfer: createDataTransfer({ Files: "" }) }),
+      false,
+    );
+    assert.equal(
+      isSidebarThreadDrag({ dataTransfer: createDataTransfer({ "text/plain": "hello" }) }),
+      false,
+    );
+    assert.equal(
+      isSidebarThreadDrag({ dataTransfer: createDataTransfer({}) }),
+      false,
+    );
 
     // Direct MIME data takes precedence over fallback.
     const openDt = createDataTransfer({ [threadDragType]: "env1:t4" });
@@ -564,6 +594,7 @@ test("mo-87r530: dropping a sidebar thread onto left/right/top/bottom edges open
       assert.equal(saved.tree.ratio, 0.5, `ratio for ${c.zone}`);
       assert.equal(saved.tree.first.selected, c.first, `first pane for ${c.zone}`);
       assert.equal(saved.tree.second.selected, c.second, `second pane for ${c.zone}`);
+      assert.equal(h.navigated.at(-1)?.params?.threadId, "t-b", `navigated for ${c.zone}`);
       assert.equal(h.docEl.hasAttribute("data-t3-split-thread-dragging"), false);
     } finally {
       h.cleanup();
