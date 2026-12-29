@@ -2714,13 +2714,26 @@ function useGrantClock(React, enabled) {
   React.useEffect(() => {
     if (!enabled) return undefined;
     const id = globalThis.setInterval(() => {
-      setTick((count) => count + 1);
+      if (typeof document === "undefined" || !document.hidden) {
+        setTick((count) => count + 1);
+      }
     }, GRANT_TICK_INTERVAL_MS);
     if (id && typeof id.unref === "function") {
       id.unref();
     }
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        setTick((count) => count + 1);
+      }
+    };
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
     return () => {
       globalThis.clearInterval(id);
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
     };
   }, [enabled]);
   return Date.now();

@@ -457,6 +457,7 @@ test("Section options toggles the persisted input level both ways during search 
 test("build-assets.py and patch-pending.py wire sectionInputLevels for both 0.1.17 and 0.1.19", () => {
   const buildAssets = readFileSync(new URL("../src/build-assets.py", import.meta.url), "utf8");
   const patchPending = readFileSync(new URL("../src/patch-pending.py", import.meta.url), "utf8");
+  const sidebarSections = readFileSync(new URL("../src/sidebar-sections.js", import.meta.url), "utf8");
 
   assert.match(patchPending, /isSectionTopLevelInputOnly/);
   assert.equal(
@@ -465,9 +466,14 @@ test("build-assets.py and patch-pending.py wire sectionInputLevels for both 0.1.
     "both 0.1.17 and 0.1.19 must pass sectionInputLevels to partitionSidebarThreads",
   );
   assert.equal(
-    (buildAssets.match(/JSON\.stringify\(trialSections\.sectionInputLevels\)/g) ?? []).length,
+    (buildAssets.match(/getTrialLayoutAnimateSignature\(trialSections,trialDraftKeys\)/g) ?? []).length,
     2,
-    "both 0.1.17 and 0.1.19 memo keys must include sectionInputLevels",
+    "both 0.1.17 and 0.1.19 memo keys must include getTrialLayoutAnimateSignature",
+  );
+  assert.match(
+    sidebarSections,
+    /JSON\.stringify\(trialSections\.sectionInputLevels\)/,
+    "getTrialLayoutAnimateSignature must serialize trialSections.sectionInputLevels",
   );
   assert.equal(
     (buildAssets.match(/forceTopLevelNeedsInput=/g) ?? []).length,
