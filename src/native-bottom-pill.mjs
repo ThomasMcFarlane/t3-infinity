@@ -129,6 +129,7 @@ import {
 } from "./inbox-project-filter.mjs";
 import {
   buildPopupHeightCssVars,
+  collectPopupResizeTargets,
   measureAvailablePopupPanelHeightPx,
   readPopupVisibleItemsConfig,
   subscribePopupVisibleItemsConfig,
@@ -13334,21 +13335,13 @@ export function NativeBottomPill({
       resizeObserver = new ResizeObserver(updateAvailableHeight);
       const shellEl = shellRef.current;
       const barEl = shellEl?.querySelector?.(".ast-tabs-wrap") ?? null;
-      const targets = [
+      const targets = collectPopupResizeTargets({
+        shellEl,
         barEl,
-        shellEl?.parentElement,
-        shellEl?.parentElement?.parentElement,
-        shellEl?.closest?.(".t3-native-bottom-pill")?.parentElement,
-      ];
-      const seen = new Set();
+        documentObj: typeof document !== "undefined" ? document : null,
+      });
       for (const target of targets) {
-        if (target && !seen.has(target)) {
-          seen.add(target);
-          resizeObserver.observe(target);
-        }
-      }
-      if (typeof document !== "undefined" && document.body && !seen.has(document.body)) {
-        resizeObserver.observe(document.body);
+        resizeObserver.observe(target);
       }
     }
     return () => {

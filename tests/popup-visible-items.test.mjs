@@ -22,6 +22,7 @@ import {
   UI_LOCALE_CHANGE_EVENT,
   buildPopupHeightCssVars,
   buildPopupVisibleItemsSettingElement,
+  collectPopupResizeTargets,
   computePopupListMaxHeightPx,
   getPopupVisibleItemsCopy,
   installPopupVisibleItemsSettingsInjector,
@@ -185,7 +186,7 @@ test("buildPopupHeightCssVars outputs configured and available viewport CSS cust
   assert.equal(varsCount["--t3-pill-visible-items-count"], "8");
   assert.equal(varsCount["--t3-pill-available-height"], "520px");
   assert.equal(varsCount["--t3-pill-list-configured-height"], `${8 * 50 + 7 * 4}px`);
-  assert.equal(varsCount["--t3-pill-panel-configured-height"], `${8 * 50 + 7 * 4 + 56}px`);
+  assert.equal(varsCount["--t3-pill-panel-configured-height"], `${8 * 50 + 7 * 4 + POPUP_LIST_HEADER_HEIGHT_PX + POPUP_LIST_PANEL_PADDING_PX}px`);
 
   const varsUnlimited = buildPopupHeightCssVars({ mode: "unlimited", count: null }, 720);
   assert.equal(varsUnlimited["--t3-pill-visible-items-mode"], "unlimited");
@@ -560,4 +561,98 @@ test("B4: injector never mutates chat messages with <h2>Appearance</h2> and only
   settingsWin.dispatchEvent({ type: "popstate" });
   assert.equal(section.querySelector("[data-t3-popup-items-setting='true']"), null);
   disposeSettings();
+});
+
+test("B1 R2: [data-chat-composer-stack] resize triggers re-measurement while list is open", () => {
+  const composerStack = { id: "composer-stack" };
+  const ancestorForm = { id: "composer-form" };
+  const pillRoot = {
+    parentElement: { id: "pill-parent" },
+    closest(sel) {
+      if (sel === "[data-chat-composer-stack]") return composerStack;
+      if (sel === "form") return ancestorForm;
+      return null;
+    },
+  };
+  let barTop = 640;
+  const barEl = {
+    id: "tabs-bar",
+    getBoundingClientRect: () => ({ top: barTop, bottom: barTop + 36, height: 36 }),
+  };
+  const shellEl = {
+    id: "shell",
+    parentElement: { id: "shell-parent", parentElement: { id: "shell-grandparent" } },
+    closest(sel) {
+      if (sel === ".t3-native-bottom-pill") return pillRoot;
+      return null;
+    },
+  };
+  const docComposerStack = { id: "doc-composer-stack" };
+  const body = { id: "body" };
+  const fakeDoc = {
+    body,
+    querySelector(sel) {
+      return sel === "[data-chat-composer-stack]" ? docComposerStack : null;
+    },
+    querySelectorAll(sel) {
+      return sel === "[data-chat-composer-stack]" ? [docComposerStack] : [];
+    },
+  };
+
+  const targets = collectPopupResizeTargets({ shellEl, barEl, documentObj: fakeDoc });
+  assert.ok(targets.includes(barEl));
+  assert.ok(targets.includes(composerStack));
+  assert.ok(targets.includes(ancestorForm));
+  assert.ok(targets.includes(docComposerStack));
+  assert.ok(targets.includes(body));
+  assert.equal(new Set(targets).size, targets.length, "resize targets must be deduplicated");
+
+  // Simulate ResizeObserver callback firing when composer grows from 1 line to multiline.
+  const observed = new Set();
+  let lastAvailablePx = measureAvailablePopupPanelHeightPx({ shellEl, barEl, viewportHeightPx: 900, topMarginPx: 16 });
+  const observerCb = () => {
+    lastAvailablePx = measureAvailablePopupPanelHeightPx({ shellEl, barEl, viewportHeightPx: 900, topMarginPx: 16 });
+  };
+  for (const t of targets) observed.add(t);
+  assert.ok(observed.has(composerStack) && observed.has(docComposerStack));
+
+  // Composer grows by 220px, pushing the pill bar upward from top=640 to top=420.
+  const initialAvailablePx = lastAvailablePx;
+  barTop = 420;
+  observerCb();
+  assert.ok(lastAvailablePx < initialAvailablePx);
+  assert.equal(lastAvailablePx, 404);
+  const shellTop = barTop - lastAvailablePx;
+  assert.ok(shellTop >= 0, `expected shell top >= 0, got ${shellTop}`);
+
+  // Confirm NativeBottomPill wires collectPopupResizeTargets into its ResizeObserver.
+  const root = path.resolve(import.meta.dirname, "..");
+  const pillSrc = readFileSync(path.join(root, "src/native-bottom-pill.mjs"), "utf8");
+  assert.match(pillSrc, /collectPopupResizeTargets\(/);
+});
+
+test("B2 R2: setting 1, 3, and 8 fits full 46.4px rows in Inbox pill with 62px panel overhead", () => {
+  const INBOX_ACTUAL_OVERHEAD_PX = 62;
+  const INBOX_ACTUAL_ROW_PX = 46.4;
+
+  const panelOverhead = POPUP_LIST_HEADER_HEIGHT_PX + POPUP_LIST_PANEL_PADDING_PX;
+  assert.ok(panelOverhead >= INBOX_ACTUAL_OVERHEAD_PX, `panel overhead ${panelOverhead}px must cover Inbox ${INBOX_ACTUAL_OVERHEAD_PX}px`);
+
+  for (const n of [1, 3, 8]) {
+    const vars = buildPopupHeightCssVars({ mode: "count", count: n }, 900);
+    const panelPx = Number.parseFloat(vars["--t3-pill-panel-configured-height"]);
+    const inboxListPx = panelPx - INBOX_ACTUAL_OVERHEAD_PX;
+    const neededRowsPx = n * INBOX_ACTUAL_ROW_PX + Math.max(0, n - 1) * POPUP_LIST_ROW_GAP_PX;
+    if (n === 1) {
+      assert.ok(inboxListPx >= 48, `setting 1 must give Inbox list >= 48px, got ${inboxListPx}px`);
+    }
+    assert.ok(
+      inboxListPx >= neededRowsPx,
+      `setting ${n}: Inbox list height ${inboxListPx}px must fit ${n} full ${INBOX_ACTUAL_ROW_PX}px rows (${neededRowsPx}px)`,
+    );
+  }
+
+  const root = path.resolve(import.meta.dirname, "..");
+  const pillCss = readFileSync(path.join(root, "src/native-bottom-pill.css"), "utf8");
+  assert.match(pillCss, /var\(--t3-pill-available-height,\s*calc\(100dvh - 180px\)\)\s*-\s*64px/);
 });

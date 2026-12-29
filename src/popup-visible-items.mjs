@@ -21,8 +21,8 @@ export const UI_LOCALE_CHANGE_EVENT = "t3-infinity:locale-change";
 
 export const POPUP_LIST_ROW_HEIGHT_PX = 50;
 export const POPUP_LIST_ROW_GAP_PX = 4;
-export const POPUP_LIST_HEADER_HEIGHT_PX = 36;
-export const POPUP_LIST_PANEL_PADDING_PX = 20;
+export const POPUP_LIST_HEADER_HEIGHT_PX = 38;
+export const POPUP_LIST_PANEL_PADDING_PX = 26;
 export const POPUP_LIST_TAB_BAR_HEIGHT_PX = 36;
 export const POPUP_LIST_SHELL_BORDER_PX = 3;
 export const POPUP_LIST_SHELL_CHROME_PX = POPUP_LIST_TAB_BAR_HEIGHT_PX + POPUP_LIST_SHELL_BORDER_PX;
@@ -412,6 +412,40 @@ export function measureAvailablePopupPanelHeightPx({ shellEl, barEl, viewportHei
 
   const minPanelPx = POPUP_MIN_LIST_HEIGHT_PX + POPUP_LIST_HEADER_HEIGHT_PX + POPUP_LIST_PANEL_PADDING_PX;
   return Math.max(minPanelPx, Math.floor(vh - POPUP_LIST_CHROME_PX));
+}
+
+/**
+ * Collect DOM targets whose resizing can push the bottom pill vertically
+ * (including `[data-chat-composer-stack]` and ancestor form/composer containers)
+ * so the pop-up list recalculates `--t3-pill-available-height` immediately.
+ */
+export function collectPopupResizeTargets({ shellEl = null, barEl = null, documentObj = getDefaultDocument() } = {}) {
+  const pillRoot = shellEl?.closest?.(".t3-native-bottom-pill") ?? null;
+  const docComposerStacks = documentObj && typeof documentObj.querySelectorAll === "function"
+    ? [...documentObj.querySelectorAll("[data-chat-composer-stack]")]
+    : [];
+  const candidates = [
+    barEl,
+    shellEl?.parentElement ?? null,
+    shellEl?.parentElement?.parentElement ?? null,
+    pillRoot?.parentElement ?? null,
+    shellEl?.closest?.("[data-chat-composer-stack]") ?? null,
+    pillRoot?.closest?.("[data-chat-composer-stack]") ?? null,
+    shellEl?.closest?.("form") ?? null,
+    pillRoot?.closest?.("form") ?? null,
+    documentObj?.querySelector?.("[data-chat-composer-stack]") ?? null,
+    ...docComposerStacks,
+    documentObj?.body ?? null,
+  ];
+  const seen = new Set();
+  const targets = [];
+  for (const target of candidates) {
+    if (target && !seen.has(target)) {
+      seen.add(target);
+      targets.push(target);
+    }
+  }
+  return targets;
 }
 
 /**
