@@ -99,3 +99,30 @@ test("mo-qhq51f: Android joined geometry matches Desktop Option C Minimalist Key
   // Desktop open tabs use 8px border-radius (Tailwind rounded-lg)
   assert.match(css, /\.t3-native-bottom-pill \.ast-shell:not\(\.is-closed\) \.ast-tab\s*\{[^}]*border-radius:\s*8px;/s);
 });
+
+test("mo-qhq51f: PillOverlay floats sync-paused tooltip over expanded panel without breaking the seam", () => {
+  const overlay = fs.readFileSync(INFINITY_DIR + "PillOverlay.tsx", "utf8");
+
+  // Panel wrapper is non-clipping so the floating tooltip can overlay above the bar seam
+  assert.match(
+    overlay,
+    /\{children && \(\s*<View className="min-h-0 min-w-0 shrink">/,
+  );
+
+  // Dismiss Pressable sits before the floating tooltip so Retry remains clickable above it
+  const dismissIdx = overlay.indexOf('accessibilityLabel="Dismiss pause reason"');
+  const floatingTooltipMatch = overlay.match(
+    /<View\s+pointerEvents="box-none"\s+className="absolute inset-x-2 bottom-2 z-10"\s*>\s*\{tooltip\}\s*<\/View>/,
+  );
+  assert.ok(dismissIdx !== -1, "expected dismiss Pressable inside expanded panel");
+  assert.ok(floatingTooltipMatch, "expected absolutely positioned floating tooltip wrapper");
+  assert.ok(
+    floatingTooltipMatch.index > dismissIdx,
+    "floating tooltip must render AFTER the dismiss Pressable so Retry remains clickable",
+  );
+
+  // Tooltip-only (!children) path stays in normal flow above the compact bar
+  assert.match(overlay, /\{!children && tooltip\}\s*\{bar\}/);
+  // Panel and bar must not have an in-flow tooltip between them
+  assert.doesNotMatch(overlay, /<\/Animated\.View>\s*\{tooltip\}\s*\{bar\}/);
+});

@@ -7,6 +7,7 @@ import {
   Keyboard,
   Platform,
   Pressable,
+  View,
   useWindowDimensions,
 } from "react-native";
 import { KeyboardEvents, useKeyboardState } from "react-native-keyboard-controller";
@@ -256,22 +257,32 @@ export function PillOverlay({
         }}
       >
         {children && (
-          <Animated.View
-            className="min-h-0 min-w-0 shrink gap-2 overflow-hidden rounded-t-2xl rounded-b-none border border-b-0 border-input-border bg-grouped-card px-3 py-3"
-            style={[{ transformOrigin: "bottom center" }, panelAnimatedStyle]}
-          >
-            {children}
-          </Animated.View>
+          <View className="min-h-0 min-w-0 shrink">
+            <Animated.View
+              className="min-h-0 min-w-0 shrink gap-2 overflow-hidden rounded-t-2xl rounded-b-none border border-b-0 border-input-border bg-grouped-card px-3 py-3"
+              style={[{ transformOrigin: "bottom center" }, panelAnimatedStyle]}
+            >
+              {children}
+            </Animated.View>
+            {tooltip && (
+              <>
+                <Pressable
+                  className="absolute inset-0"
+                  accessibilityRole="button"
+                  accessibilityLabel="Dismiss pause reason"
+                  onPress={close}
+                />
+                <View
+                  pointerEvents="box-none"
+                  className="absolute inset-x-2 bottom-2 z-10"
+                >
+                  {tooltip}
+                </View>
+              </>
+            )}
+          </View>
         )}
-        {tooltip && children && (
-          <Pressable
-            className="absolute inset-0"
-            accessibilityRole="button"
-            accessibilityLabel="Dismiss pause reason"
-            onPress={close}
-          />
-        )}
-        {tooltip}
+        {!children && tooltip}
         {bar}
       </Animated.View>
     </Animated.View>
