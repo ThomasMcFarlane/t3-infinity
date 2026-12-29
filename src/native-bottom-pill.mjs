@@ -5738,7 +5738,22 @@ function resolveIssueThreadLabel(issue, threadTitles = {}, fallbackThreadTitle =
   return null;
 }
 
-const PANEL_TRANSITION_FALLBACK_MS = 180;
+export const PILL_STAGE_DURATION_MS = 120;
+const PANEL_TRANSITION_FALLBACK_MS = PILL_STAGE_DURATION_MS * 2 + 20;
+
+export function nextPillChoreographyStage(stage, direction) {
+  if (direction === "open") {
+    if (stage === "opening-x") return "opening-y";
+    if (stage === "opening-y") return "open";
+    return "opening-x";
+  }
+  if (direction === "close") {
+    if (stage === "closing-y") return "closing-x";
+    if (stage === "closing-x") return "closed";
+    return "closing-y";
+  }
+  return "closed";
+}
 
 function prefersReducedMotion() {
   try {
@@ -6435,6 +6450,8 @@ export function NativeBottomPill({
   const [retrying, setRetrying] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [isCollapsing, setIsCollapsing] = useState(false);
+  const [motionStage, setMotionStage] = useState("closed");
+  const motionTimerRef = useRef(null);
 
   const fileInputRef = useRef(null);
   const composerTextareaRef = useRef(null);
@@ -7535,7 +7552,12 @@ export function NativeBottomPill({
       lockedOpenTabRef.current = null;
       lastOpenTabRef.current = null;
       lastOpenIsWideRef.current = false;
+      if (motionTimerRef.current != null) {
+        clearTimeout(motionTimerRef.current);
+        motionTimerRef.current = null;
+      }
       setIsCollapsing(false);
+      setMotionStage("closed");
       setExpanded(false);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
@@ -10280,29 +10302,83 @@ export function NativeBottomPill({
     return () => observer.disconnect();
   }, [effectiveExpanded, expandedInputId, activeStep, draftsByQuestionId]);
 
-  // The panel alone animates. Never translate, fade or resize the bottom controls.
+  // Two-stage open/close choreography (mo-3k8x96):
+  // Open:  opening-x (horizontal outward) -> opening-y (vertical upward) -> open
+  // Close: closing-y (vertical downward) -> closing-x (horizontal inward) -> closed
+  // Rapid toggling clears the in-flight timer and transitions cleanly without sticking.
   useLayoutEffectHook(() => {
     const wasExpanded = prevExpandedRef.current;
     prevExpandedRef.current = effectiveExpanded;
     const skip = skipNextTransitionRef.current;
     skipNextTransitionRef.current = false;
-    const panel = shellRef.current?.querySelector?.(".ast-panel");
-    if (!wasExpanded || effectiveExpanded || skip || !isVisible || !panel || prefersReducedMotion()) {
+    if (motionTimerRef.current != null) {
+      clearTimeout(motionTimerRef.current);
+      motionTimerRef.current = null;
+    }
+    if (!isVisible || skip || prefersReducedMotion()) {
       setIsCollapsing(false);
+      setMotionStage(effectiveExpanded ? "open" : "closed");
       return undefined;
     }
-
-    setIsCollapsing(true);
-    const finish = () => setIsCollapsing(false);
-    const onEnd = (event) => {
-      if (event.target === panel && event.propertyName === "transform") finish();
-    };
-    panel.addEventListener("transitionend", onEnd);
-    const fallback = setTimeout(finish, PANEL_TRANSITION_FALLBACK_MS);
-    return () => {
-      clearTimeout(fallback);
-      panel.removeEventListener("transitionend", onEnd);
-    };
+    if (effectiveExpanded && !wasExpanded) {
+      setIsCollapsing(false);
+      setMotionStage("opening-x");
+      const toVertical = () => {
+        setMotionStage("opening-y");
+        motionTimerRef.current = setTimeout(() => {
+          motionTimerRef.current = null;
+          setMotionStage("open");
+        }, PILL_STAGE_DURATION_MS);
+      };
+      motionTimerRef.current = setTimeout(toVertical, PILL_STAGE_DURATION_MS);
+      return () => {
+        if (motionTimerRef.current != null) {
+          clearTimeout(motionTimerRef.current);
+          motionTimerRef.current = null;
+        }
+      };
+    }
+    if (!effectiveExpanded && wasExpanded) {
+      const panel = shellRef.current?.querySelector?.(".ast-panel");
+      if (!panel) {
+        setIsCollapsing(false);
+        setMotionStage("closed");
+        return undefined;
+      }
+      setIsCollapsing(true);
+      setMotionStage("closing-y");
+      const toHorizontal = () => {
+        setMotionStage("closing-x");
+        motionTimerRef.current = setTimeout(() => {
+          motionTimerRef.current = null;
+          setIsCollapsing(false);
+          setMotionStage("closed");
+        }, PILL_STAGE_DURATION_MS);
+      };
+      const onEnd = (event) => {
+        if (event.target === panel && event.propertyName === "transform") {
+          if (motionTimerRef.current != null) {
+            clearTimeout(motionTimerRef.current);
+            motionTimerRef.current = null;
+          }
+          toHorizontal();
+        }
+      };
+      panel.addEventListener("transitionend", onEnd);
+      motionTimerRef.current = setTimeout(toHorizontal, PILL_STAGE_DURATION_MS);
+      return () => {
+        if (motionTimerRef.current != null) {
+          clearTimeout(motionTimerRef.current);
+          motionTimerRef.current = null;
+        }
+        panel.removeEventListener("transitionend", onEnd);
+      };
+    }
+    if (!effectiveExpanded && !wasExpanded) {
+      setIsCollapsing(false);
+      setMotionStage("closed");
+    }
+    return undefined;
   }, [effectiveExpanded, isVisible, chatKey]);
 
   // Clear detail selection once collapsed and no longer holding open for exit animation
@@ -10338,7 +10414,12 @@ export function NativeBottomPill({
     const collapseImmediatelyWithoutFlash = () => {
       skipNextTransitionRef.current = true;
       lastOpenTabRef.current = null;
+      if (motionTimerRef.current != null) {
+        clearTimeout(motionTimerRef.current);
+        motionTimerRef.current = null;
+      }
       setIsCollapsing(false);
+      setMotionStage("closed");
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
       lockedOpenTabRef.current = null;
@@ -14034,7 +14115,8 @@ export function NativeBottomPill({
     children: [
       jsx("div", {
         ref: shellRef,
-        className: `ast-shell${isWorkingList ? " is-working-list" : ""}${visuallyClosed ? " is-closed" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
+        className: `ast-shell${isWorkingList ? " is-working-list" : ""}${visuallyClosed ? " is-closed" : ""}${effectiveExpanded && motionStage === "opening-x" ? " is-opening-x" : ""}${effectiveExpanded && motionStage === "opening-y" ? " is-opening-y" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-y" ? " is-closing-y" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-x" ? " is-closing-x" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
+        "data-pill-stage": visuallyClosed ? "closed" : (motionStage || (effectiveExpanded ? "open" : "closing-y")),
         children: [
           ...(!visuallyClosed
             ? [jsx("div", {

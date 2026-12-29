@@ -131,8 +131,8 @@
   box-shadow: var(--ast-shadow-open);
   overflow: hidden;
   transition:
-    border-radius 0.16s cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 0.16s ease;
+    border-radius 0.12s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.12s ease;
 }
 
 /* Open/expanding native bottom pill renders out of document flow as an upward
@@ -145,18 +145,122 @@
   right: 0;
   margin-inline: auto;
   z-index: 30;
+  isolation: isolate;
   max-width: calc(100% - (var(--t3-np-pad-x) * 2));
   max-height: min(72vh, calc(100dvh - 180px));
+}
+
+/* Two-stage choreography (mo-3k8x96):
+   Open  -> Stage 1: expand sideways outward from centre (is-opening-x, 120ms)
+            Panel stays collapsed (max-height: 0) so the shell box does NOT cut into transcript above it.
+            Stage 2: expand upward from bottom centre (is-opening-y, 120ms)
+   Close -> Stage 1: collapse downward to the bar (is-closing-y, 120ms)
+            Stage 2: collapse horizontally back to centre (is-closing-x, 120ms) */
+.t3-native-bottom-pill .ast-shell.is-opening-x {
+  animation: ast-expand-x 120ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.t3-native-bottom-pill .ast-shell.is-opening-x > .ast-panel {
+  animation: none;
+  pointer-events: none;
+  opacity: 0;
+  max-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  border-bottom-width: 0;
+  overflow: hidden;
+  transform-origin: bottom center;
+  transform: scaleY(0.001);
+}
+
+.t3-native-bottom-pill .ast-shell.is-opening-y > .ast-panel {
+  animation: ast-expand-y 120ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: bottom center;
+  overflow: hidden;
 }
 
 .t3-native-bottom-pill .ast-shell.is-collapsing > .ast-panel {
   animation: none;
   pointer-events: none;
   opacity: 0;
-  transform: translate3d(0, 6px, 0);
+  max-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  border-bottom-width: 0;
+  overflow: hidden;
+  transform-origin: bottom center;
   transition:
-    opacity 0.12s ease-in,
-    transform 0.14s cubic-bezier(0.4, 0, 1, 1);
+    max-height 120ms cubic-bezier(0.4, 0, 1, 1),
+    padding-top 120ms cubic-bezier(0.4, 0, 1, 1),
+    padding-bottom 120ms cubic-bezier(0.4, 0, 1, 1),
+    opacity 100ms ease-in;
+}
+
+.t3-native-bottom-pill .ast-shell.is-collapsing.is-closing-y > .ast-panel {
+  animation: ast-collapse-y 120ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+.t3-native-bottom-pill .ast-shell.is-collapsing.is-closing-x {
+  animation: ast-collapse-x 120ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+.t3-native-bottom-pill .ast-shell.is-collapsing.is-closing-x > .ast-panel {
+  animation: none;
+  opacity: 0;
+  max-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  border-bottom-width: 0;
+  transition: none;
+}
+
+@keyframes ast-expand-x {
+  from {
+    clip-path: inset(0 28% 0 28% round 999px);
+  }
+  to {
+    clip-path: inset(0 0% 0 0% round var(--ast-rad-box));
+  }
+}
+
+@keyframes ast-expand-y {
+  from {
+    opacity: 0;
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    max-height: min(72vh, calc(100dvh - 180px));
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ast-collapse-y {
+  from {
+    opacity: 1;
+    max-height: min(72vh, calc(100dvh - 180px));
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    border-bottom-width: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+}
+
+@keyframes ast-collapse-x {
+  from {
+    clip-path: inset(0 0% 0 0% round var(--ast-rad-box));
+  }
+  to {
+    clip-path: inset(0 28% 0 28% round 999px);
+  }
 }
 
 .t3-native-bottom-pill .ast-shell.is-wide {
@@ -206,6 +310,15 @@
   gap: 4px;
   overflow-y: hidden;
   overflow-x: clip;
+  transform-origin: bottom center;
+}
+
+.t3-native-bottom-pill .ast-tabs-wrap {
+  position: relative;
+  z-index: 2;
+  background: var(--ast-card);
+  min-width: 0;
+  overflow-x: clip;
 }
 
 .t3-native-bottom-pill .ast-panel.is-fixed-h {
@@ -229,17 +342,17 @@
 }
 
 .t3-native-bottom-pill .ast-panel.is-fade {
-  animation: ast-fade-in 0.16s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: ast-fade-in 120ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @keyframes ast-fade-in {
   from {
     opacity: 0;
-    transform: translate3d(0, 5px, 0);
+    transform: scaleY(0.96);
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: scaleY(1);
   }
 }
 
@@ -3012,7 +3125,13 @@
 
 @media (prefers-reduced-motion: reduce) {
   .t3-native-bottom-pill .ast-shell,
+  .t3-native-bottom-pill .ast-shell.is-opening-x,
+  .t3-native-bottom-pill .ast-shell.is-opening-x > .ast-panel,
+  .t3-native-bottom-pill .ast-shell.is-opening-y > .ast-panel,
   .t3-native-bottom-pill .ast-shell.is-collapsing > .ast-panel,
+  .t3-native-bottom-pill .ast-shell.is-collapsing.is-closing-y > .ast-panel,
+  .t3-native-bottom-pill .ast-shell.is-collapsing.is-closing-x,
+  .t3-native-bottom-pill .ast-shell.is-collapsing.is-closing-x > .ast-panel,
   .t3-native-bottom-pill .ast-panel.is-fade,
   .t3-native-bottom-pill .ast-ring-arc,
   .t3-native-bottom-pill .ast-tab,
@@ -3024,6 +3143,7 @@
   .t3-native-bottom-pill .mo-composer-icon-btn {
     animation: none;
     transition: none;
+    clip-path: none;
   }
 }
 

@@ -29,6 +29,8 @@ import {
 } from "./momento-api-client.mjs";
 import {
   latchWorkingIdentity,
+  nextPillChoreographyStage,
+  PILL_STAGE_DURATION_MS,
   reconcile,
   selectDefaultTab,
   selectTab,
@@ -104,6 +106,9 @@ export function InfinityPill(props: Props) {
   const voiceDock = useInlineVoiceDock(focused);
   const [showReason, setShowReason] = useState(false);
   const [drawer, setDrawer] = useState<Drawer>(null);
+  const [closingDrawer, setClosingDrawer] = useState<Drawer>(null);
+  const [closingStage, setClosingStage] = useState<"closing-y" | "closing-x" | null>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [latchedWorking, setLatchedWorking] = useState<ThreadWorkingLatch>({ key: null });
   const root = useRef<ViewInstance>(null);
   const [anchor, setAnchor] = useState<Anchor>();
@@ -191,11 +196,28 @@ export function InfinityPill(props: Props) {
   const counts = { own: 0, waiting: 0, input: 0, approval: 0 };
   for (const row of rows) counts[row.tab]++;
   const anchored = focused && anchor?.windowWidth === width && anchor.windowHeight === height;
-  const current = anchored ? reconcile(drawer, rows) : null;
+  const activeDrawer = anchored ? reconcile(drawer, rows) : null;
+  const current = activeDrawer ?? (anchored ? closingDrawer : null);
   const pauseVisible = Boolean(anchored && paused && showReason);
   const overlay = Boolean(current || pauseVisible);
-  if (current !== drawer) setDrawer(current);
+  if (activeDrawer !== drawer) setDrawer(activeDrawer);
   if (showReason && !pauseVisible) setShowReason(false);
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
+  }, []);
+  const clearClosing = () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setClosingDrawer(null);
+    setClosingStage(null);
+  };
   if (!rows.length && !paused && !voiceDock) return null;
   const visible = current ? rows.filter((row) => row.tab === current.tab) : [];
   const selected = visible.find((row) => row.id === current?.selected);
@@ -203,7 +225,27 @@ export function InfinityPill(props: Props) {
   const close = () => {
     setShowReason(false);
     Keyboard.dismiss();
+    if (!drawer) {
+      clearClosing();
+      return;
+    }
+    const closingSnapshot = drawer;
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setClosingDrawer(closingSnapshot);
+    setClosingStage(nextPillChoreographyStage("open", "close") === "closing-y" ? "closing-y" : "closing-x");
     setDrawer(null);
+    // Stage 1: collapse downward (closing-y), Stage 2: collapse horizontally (closing-x)
+    closeTimerRef.current = setTimeout(() => {
+      setClosingStage("closing-x");
+      closeTimerRef.current = setTimeout(() => {
+        closeTimerRef.current = null;
+        setClosingDrawer(null);
+        setClosingStage(null);
+      }, PILL_STAGE_DURATION_MS);
+    }, PILL_STAGE_DURATION_MS);
   };
   const back = () => {
     if (!current?.selected) return close();
@@ -228,6 +270,7 @@ export function InfinityPill(props: Props) {
   function show(next: Drawer) {
     setShowReason(false);
     if (!next) return close();
+    clearClosing();
     if (current) Keyboard.dismiss();
     withAnchor(() => setDrawer(next));
   }
@@ -312,6 +355,7 @@ export function InfinityPill(props: Props) {
         <PillOverlay
           anchor={anchor}
           bar={bar}
+          closingStage={closingStage}
           close={pauseVisible ? hideReason : close}
           back={pauseVisible ? hideReason : back}
           tooltip={pauseVisible && (

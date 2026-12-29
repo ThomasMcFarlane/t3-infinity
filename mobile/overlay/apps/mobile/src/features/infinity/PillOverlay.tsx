@@ -1,17 +1,21 @@
 import { NavigationContext } from "@react-navigation/native";
-import { useContext, useEffect, type ReactNode } from "react";
-import { BackHandler, Platform, Pressable, View, useWindowDimensions } from "react-native";
+import { useContext, useEffect, useState, type ReactNode } from "react";
+import { AccessibilityInfo, BackHandler, Platform, Pressable, View, useWindowDimensions } from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
 import Animated, {
+  Easing,
   FadeIn,
   FadeOut,
   LinearTransition,
-  ZoomIn,
-  ZoomOut,
+  useAnimatedStyle,
+  useSharedValue,
+  withDelay,
+  withTiming,
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { FullWindowOverlay } from "react-native-screens";
 import { OverlayPortal } from "../../components/ui/OverlayPortal";
+import { PILL_STAGE_DURATION_MS } from "./attention";
 
 export type Anchor = {
   windowWidth: number;
@@ -27,6 +31,7 @@ export function PillOverlay({
   children,
   bar,
   tooltip,
+  closingStage,
   back,
   close,
 }: {
@@ -34,6 +39,7 @@ export function PillOverlay({
   children: ReactNode;
   bar: ReactNode;
   tooltip?: ReactNode;
+  closingStage?: "closing-y" | "closing-x" | null;
   back: () => void;
   close: () => void;
 }) {
@@ -44,6 +50,70 @@ export function PillOverlay({
   const bottom = Math.max(insets.bottom, keyboard, height - anchor.bottom);
   const left = Math.max(insets.left, anchor.left);
   const right = Math.max(insets.right, width - anchor.left - anchor.width);
+  const hasPanel = Boolean(children);
+  const [reduceMotion, setReduceMotion] = useState(false);
+  const panelScaleX = useSharedValue(hasPanel ? 0.45 : 1);
+  const panelScaleY = useSharedValue(hasPanel ? 0.01 : 1);
+  const panelOpacity = useSharedValue(hasPanel ? 0 : 1);
+
+  useEffect(() => {
+    let active = true;
+    AccessibilityInfo.isReduceMotionEnabled()
+      .then((enabled) => {
+        if (active) setReduceMotion(Boolean(enabled));
+      })
+      .catch(() => {});
+    const sub = AccessibilityInfo.addEventListener("reduceMotionChanged", (enabled) => {
+      setReduceMotion(Boolean(enabled));
+    });
+    return () => {
+      active = false;
+      sub.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!hasPanel) return;
+    if (reduceMotion) {
+      panelScaleX.value = closingStage ? 0.45 : 1;
+      panelScaleY.value = closingStage ? 0.01 : 1;
+      panelOpacity.value = closingStage ? 0 : 1;
+      return;
+    }
+    const openEasing = Easing.bezier(0.22, 1, 0.36, 1);
+    const closeEasing = Easing.bezier(0.4, 0, 1, 1);
+    if (closingStage === "closing-y") {
+      // Stage 1 (close): collapse downward to the bar while staying wide
+      panelScaleY.value = withTiming(0.01, { duration: PILL_STAGE_DURATION_MS, easing: closeEasing });
+      panelOpacity.value = withTiming(0, { duration: PILL_STAGE_DURATION_MS, easing: closeEasing });
+      return;
+    }
+    if (closingStage === "closing-x") {
+      // Stage 2 (close): collapse horizontally back into the centre
+      panelScaleX.value = withTiming(0.45, { duration: PILL_STAGE_DURATION_MS, easing: closeEasing });
+      return;
+    }
+    // Stage 1 (open): expand sideways outward from centre
+    panelScaleX.value = 0.45;
+    panelScaleY.value = 0.01;
+    panelOpacity.value = 0;
+    panelScaleX.value = withTiming(1, { duration: PILL_STAGE_DURATION_MS, easing: openEasing });
+    // Stage 2 (open): expand upward once horizontal expansion completes
+    panelScaleY.value = withDelay(
+      PILL_STAGE_DURATION_MS,
+      withTiming(1, { duration: PILL_STAGE_DURATION_MS, easing: openEasing }),
+    );
+    panelOpacity.value = withDelay(
+      PILL_STAGE_DURATION_MS,
+      withTiming(1, { duration: PILL_STAGE_DURATION_MS, easing: openEasing }),
+    );
+  }, [hasPanel, closingStage, reduceMotion, panelOpacity, panelScaleX, panelScaleY]);
+
+  const panelAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: panelOpacity.value,
+    transform: [{ scaleX: panelScaleX.value }, { scaleY: panelScaleY.value }],
+  }));
+
   useEffect(() => {
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
       back();
@@ -57,8 +127,8 @@ export function PillOverlay({
       className="absolute inset-0"
       accessibilityViewIsModal
       onAccessibilityEscape={back}
-      entering={FadeIn}
-      exiting={FadeOut}
+      entering={reduceMotion ? undefined : FadeIn.duration(PILL_STAGE_DURATION_MS)}
+      exiting={reduceMotion ? undefined : FadeOut.duration(PILL_STAGE_DURATION_MS)}
     >
       <Pressable
         className={children ? "absolute inset-0 bg-black/40" : "absolute inset-0"}
@@ -67,21 +137,19 @@ export function PillOverlay({
         onPress={close}
       />
       <Animated.View
-        layout={LinearTransition}
+        layout={reduceMotion ? undefined : LinearTransition.duration(PILL_STAGE_DURATION_MS)}
         className="absolute min-w-0 gap-1 px-2"
         style={{
           bottom,
           left,
           right,
-          maxHeight: Math.min(height * 0.8, height - insets.top - bottom),
+          maxHeight: Math.min(height * 0.8, height - insets.top - bottom - 8),
         }}
       >
         {children && (
           <Animated.View
-            entering={ZoomIn}
-            exiting={ZoomOut}
             className="min-h-0 min-w-0 shrink gap-2 overflow-hidden rounded-3xl border border-input-border bg-grouped-card px-3 py-3"
-            style={{ transformOrigin: "bottom center" }}
+            style={[{ transformOrigin: "bottom center" }, panelAnimatedStyle]}
           >
             {children}
           </Animated.View>
