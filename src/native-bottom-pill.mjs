@@ -33,7 +33,9 @@ import {
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
   buildStructuredAnswers,
+  canSyncApprovalReasonDraftToServer,
   collectAuthorizedMediaEntries,
+  collectOrderedPromptMediaItems,
   collectParsedThreadRefs,
   collectThreadIdentifiers,
   computeTaskDurationMs,
@@ -436,6 +438,151 @@ function parseServerDraftTimestampMs(question) {
     }
   }
   return 0;
+}
+
+const LOCAL_APPROVAL_REASON_STORAGE_PREFIX = "t3.pill.approvalReason.v1:";
+const LOCAL_APPROVAL_REASON_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const LOCAL_APPROVAL_REASON_MAX_ENTRIES = 100;
+
+function makeLocalApprovalReasonKey(questionId) {
+  return `${LOCAL_APPROVAL_REASON_STORAGE_PREFIX}${questionId}`;
+}
+
+function writeLocalApprovalReasonDraft(questionId, reason, savedAtMs = Date.now(), { cleared = false } = {}) {
+  if (!questionId) return false;
+  const text = typeof reason === "string" ? reason : "";
+  const ts = typeof savedAtMs === "number" && Number.isFinite(savedAtMs) ? savedAtMs : Date.now();
+  if (!cleared && !text.trim()) {
+    clearLocalApprovalReasonDraft(questionId);
+    return false;
+  }
+  const storage = getDraftFallbackStorage();
+  if (!storage || typeof storage.setItem !== "function") return false;
+  try {
+    storage.setItem(
+      makeLocalApprovalReasonKey(questionId),
+      JSON.stringify({
+        questionId,
+        savedAtMs: ts,
+        reason: cleared ? "" : text,
+        ...(cleared ? { cleared: true } : {}),
+      }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readLocalApprovalReasonDraft(questionId) {
+  if (!questionId) return null;
+  const storage = getDraftFallbackStorage();
+  if (!storage || typeof storage.getItem !== "function") return null;
+  try {
+    const raw = storage.getItem(makeLocalApprovalReasonKey(questionId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const savedAtMs = typeof parsed.savedAtMs === "number" && Number.isFinite(parsed.savedAtMs)
+      ? parsed.savedAtMs
+      : 0;
+    if (parsed.cleared === true) {
+      return { savedAtMs, reason: "", cleared: true };
+    }
+    if (typeof parsed.reason !== "string" || !parsed.reason.trim()) {
+      return null;
+    }
+    return { savedAtMs, reason: parsed.reason, cleared: false };
+  } catch {
+    return null;
+  }
+}
+
+function clearLocalApprovalReasonDraft(questionId) {
+  if (!questionId) return;
+  const storage = getDraftFallbackStorage();
+  if (!storage || typeof storage.removeItem !== "function") return;
+  try {
+    storage.removeItem(makeLocalApprovalReasonKey(questionId));
+  } catch {
+    // Ignore storage cleanup errors.
+  }
+}
+
+function pruneLocalApprovalReasonDrafts({
+  activeIds = null,
+  nowMs = Date.now(),
+  maxAgeMs = LOCAL_APPROVAL_REASON_MAX_AGE_MS,
+  maxEntries = LOCAL_APPROVAL_REASON_MAX_ENTRIES,
+} = {}) {
+  const storage = getDraftFallbackStorage();
+  if (
+    !storage
+    || typeof storage.length !== "number"
+    || typeof storage.key !== "function"
+    || typeof storage.getItem !== "function"
+    || typeof storage.removeItem !== "function"
+  ) {
+    return 0;
+  }
+  const keys = [];
+  try {
+    for (let i = 0; i < storage.length; i += 1) {
+      const key = storage.key(i);
+      if (typeof key === "string" && key.startsWith(LOCAL_APPROVAL_REASON_STORAGE_PREFIX)) {
+        keys.push(key);
+      }
+    }
+  } catch {
+    return 0;
+  }
+  const kept = [];
+  let removed = 0;
+  const hasAuthoritativeIds = activeIds instanceof Set;
+  for (const key of keys) {
+    const keyQuestionId = key.slice(LOCAL_APPROVAL_REASON_STORAGE_PREFIX.length);
+    let parsed = null;
+    try {
+      const raw = storage.getItem(key);
+      parsed = raw ? JSON.parse(raw) : null;
+    } catch {
+      parsed = null;
+    }
+    const entryQuestionId = parsed && typeof parsed.questionId === "string" && parsed.questionId
+      ? parsed.questionId
+      : keyQuestionId;
+    const savedAtMs = parsed && typeof parsed.savedAtMs === "number" && Number.isFinite(parsed.savedAtMs)
+      ? parsed.savedAtMs
+      : 0;
+    const isCleared = parsed?.cleared === true;
+    const hasReason = typeof parsed?.reason === "string" && Boolean(parsed.reason.trim());
+    const expiredByTtl = maxAgeMs > 0 && savedAtMs > 0 && (nowMs - savedAtMs) > maxAgeMs;
+    const invalidEntry = !parsed || typeof parsed !== "object" || !entryQuestionId || (!isCleared && !hasReason);
+    const missingFromActive = hasAuthoritativeIds && !activeIds.has(entryQuestionId);
+    if (invalidEntry || expiredByTtl || missingFromActive) {
+      try {
+        storage.removeItem(key);
+        removed += 1;
+      } catch {
+        // Ignore storage cleanup errors.
+      }
+      continue;
+    }
+    kept.push({ key, savedAtMs });
+  }
+  if (maxEntries >= 0 && kept.length > maxEntries) {
+    kept.sort((a, b) => a.savedAtMs - b.savedAtMs);
+    const excess = kept.length - maxEntries;
+    for (let i = 0; i < excess; i += 1) {
+      try {
+        storage.removeItem(kept[i].key);
+        removed += 1;
+      } catch {
+        // Ignore storage cleanup errors.
+      }
+    }
+  }
+  return removed;
 }
 
 export const PILL_TABS = Object.freeze(["own", "waiting", "ready_for_test", "input", "approval"]);
@@ -3409,6 +3556,17 @@ const PILL_COPY_BY_LOCALE = {
     audioUnavailable: "Audio unavailable",
     retryAudio: "Retry",
     audioSeekLabel: "Seek audio",
+    galleryLabel: "Screenshots",
+    galleryCount: (n) => (n === 1 ? "1 screenshot" : `${n} screenshots`),
+    galleryCounter: (index, total) => `${index} / ${total}`,
+    galleryOpenAria: (index, total, label) => (label ? `Open screenshot ${index} of ${total}: ${label}` : `Open screenshot ${index} of ${total}`),
+    galleryPrev: "Previous image",
+    galleryNext: "Next image",
+    galleryClose: "Close preview",
+    galleryLoading: "Loading image…",
+    galleryUnavailable: "Image unavailable",
+    galleryRetry: "Retry",
+    galleryImagePreview: "Image preview",
   },
   th: {
     customDurationPlaceholder: "เช่น 45m",
@@ -3491,6 +3649,17 @@ const PILL_COPY_BY_LOCALE = {
     audioUnavailable: "ไม่สามารถเล่นเสียงได้",
     retryAudio: "ลองอีกครั้ง",
     audioSeekLabel: "เลื่อนตำแหน่งเสียง",
+    galleryLabel: "ภาพหน้าจอ",
+    galleryCount: (n) => `${n} ภาพหน้าจอ`,
+    galleryCounter: (index, total) => `${index} / ${total}`,
+    galleryOpenAria: (index, total, label) => (label ? `เปิดภาพหน้าจอ ${index} จาก ${total}: ${label}` : `เปิดภาพหน้าจอ ${index} จาก ${total}`),
+    galleryPrev: "ภาพก่อนหน้า",
+    galleryNext: "ภาพถัดไป",
+    galleryClose: "ปิดภาพตัวอย่าง",
+    galleryLoading: "กำลังโหลดภาพ…",
+    galleryUnavailable: "ไม่สามารถโหลดภาพได้",
+    galleryRetry: "ลองอีกครั้ง",
+    galleryImagePreview: "ตัวอย่างภาพ",
   },
 };
 
@@ -8356,6 +8525,8 @@ export function NativeBottomPill({
   const composerTextareaRef = useRef(null);
   const lightboxDialogRef = useRef(null);
   const lightboxCloseBtnRef = useRef(null);
+  const lightboxPrevBtnRef = useRef(null);
+  const lightboxNextBtnRef = useRef(null);
   const lightboxPrevFocusRef = useRef(null);
   const lightboxOpenRef = useRef(false);
   const attachmentLocalSeqRef = useRef(0);
@@ -8389,6 +8560,218 @@ export function NativeBottomPill({
   const persistPromptDraftRef = useRef(null);
   const draftsByQuestionIdRef = useRef(draftsByQuestionId);
   draftsByQuestionIdRef.current = draftsByQuestionId;
+  const approvalReasonsByIdRef = useRef(approvalReasonsById);
+  approvalReasonsByIdRef.current = approvalReasonsById;
+  const approvalReasonSaveTimersRef = useRef(new Map());
+  const approvalReasonRetryTimersRef = useRef(new Map());
+  const approvalReasonRetryAttemptsRef = useRef(new Map());
+  const approvalReasonPendingMetaRef = useRef(new Map());
+  const approvalReasonSaveSeqRef = useRef(new Map());
+  const lastLocalApprovalReasonSeqRef = useRef(new Map());
+  const dirtyApprovalReasonIdsRef = useRef(new Set());
+  const activeFocusedApprovalIdRef = useRef(null);
+
+  const cancelApprovalReasonDraftTimer = useCallback((questionId) => {
+    if (!questionId) return;
+    const timerId = approvalReasonSaveTimersRef.current.get(questionId);
+    if (timerId) {
+      clearTimeout(timerId);
+      approvalReasonSaveTimersRef.current.delete(questionId);
+    }
+    const retryId = approvalReasonRetryTimersRef.current.get(questionId);
+    if (retryId) {
+      clearTimeout(retryId);
+      approvalReasonRetryTimersRef.current.delete(questionId);
+    }
+    approvalReasonRetryAttemptsRef.current.delete(questionId);
+    approvalReasonPendingMetaRef.current.delete(questionId);
+  }, []);
+
+  const clearApprovalReasonDraft = useCallback((questionId) => {
+    if (!questionId) return;
+    cancelApprovalReasonDraftTimer(questionId);
+    approvalReasonSaveSeqRef.current.set(questionId, (approvalReasonSaveSeqRef.current.get(questionId) ?? 0) + 1);
+    lastLocalApprovalReasonSeqRef.current.delete(questionId);
+    dirtyApprovalReasonIdsRef.current.delete(questionId);
+    clearLocalApprovalReasonDraft(questionId);
+    setApprovalReasonsById((prev) => {
+      if (!(questionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[questionId];
+      approvalReasonsByIdRef.current = next;
+      return next;
+    });
+  }, [cancelApprovalReasonDraftTimer]);
+
+  const sendApprovalReasonServerDraft = useCallback((question, promptId, rawText, { keepalive = false } = {}) => {
+    if (!question?.id || !promptId || !canSyncApprovalReasonDraftToServer(question)) return;
+    if (!client || typeof client.saveQuestionDraft !== "function") return;
+    if (inFlightSubmitIdsRef.current.has(question.id) || terminalDraftQuestionIdsRef.current.has(question.id)) return;
+    const trimmed = typeof rawText === "string" ? rawText.trim() : "";
+    const saveSeq = (approvalReasonSaveSeqRef.current.get(question.id) ?? 0) + 1;
+    approvalReasonSaveSeqRef.current.set(question.id, saveSeq);
+    const payload = {
+      [promptId]: trimmed
+        ? { selected_option_ids: [], selected_labels: [], free_text: trimmed }
+        : null,
+    };
+    const clientSeq = draftRequestSeqRef.current + 1;
+    draftRequestSeqRef.current = clientSeq;
+    Promise.resolve(client.saveQuestionDraft(question.id, payload, {
+      merge: true,
+      clientId: draftClientIdRef.current,
+      clientSeq,
+      ...(keepalive ? { keepalive: true } : {}),
+    }))
+      .then((updatedQuestion) => {
+        if (updatedQuestion === null) {
+          terminalDraftQuestionIdsRef.current.add(question.id);
+          dirtyApprovalReasonIdsRef.current.delete(question.id);
+          clearLocalApprovalReasonDraft(question.id);
+          cancelApprovalReasonDraftTimer(question.id);
+          return;
+        }
+        if (approvalReasonSaveSeqRef.current.get(question.id) !== saveSeq) return;
+        draftMutationSeqRef.current += 1;
+        const completionSeq = draftMutationSeqRef.current;
+        if (!approvalReasonSaveTimersRef.current.has(question.id)) {
+          dirtyApprovalReasonIdsRef.current.delete(question.id);
+          lastLocalApprovalReasonSeqRef.current.set(question.id, completionSeq);
+          approvalReasonRetryAttemptsRef.current.delete(question.id);
+          approvalReasonPendingMetaRef.current.delete(question.id);
+          // Once the server confirms the save (or clear), remove the local copy so
+          // server state wins on reopen and across devices.
+          clearLocalApprovalReasonDraft(question.id);
+        }
+        if (updatedQuestion && typeof updatedQuestion === "object" && updatedQuestion.id === question.id) {
+          const nextDrafts = updatedQuestion.draft_answers ?? null;
+          rawQuestionsRef.current = rawQuestionsRef.current.map((q) => (
+            q?.id === question.id ? { ...q, draft_answers: nextDrafts } : q
+          ));
+        }
+      })
+      .catch((err) => {
+        if (approvalReasonSaveSeqRef.current.get(question.id) !== saveSeq) return;
+        const status = typeof err?.status === "number" ? err.status : null;
+        if (status === 409) {
+          terminalDraftQuestionIdsRef.current.add(question.id);
+          clearApprovalReasonDraft(question.id);
+          return;
+        }
+        if (status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+          approvalReasonRetryAttemptsRef.current.delete(question.id);
+          approvalReasonPendingMetaRef.current.delete(question.id);
+          return;
+        }
+        // Transient/500 failure: keep the local pending buffer / cleared tombstone and retry with backoff.
+        const pendingMeta = approvalReasonPendingMetaRef.current.get(question.id);
+        const savedAtMs = pendingMeta?.savedAtMs ?? Date.now();
+        writeLocalApprovalReasonDraft(
+          question.id,
+          trimmed ? rawText : "",
+          savedAtMs,
+          { cleared: !trimmed },
+        );
+        const attempts = approvalReasonRetryAttemptsRef.current.get(question.id) ?? 0;
+        if (
+          attempts < 4
+          && !inFlightSubmitIdsRef.current.has(question.id)
+          && !terminalDraftQuestionIdsRef.current.has(question.id)
+          && isMountedRef.current
+        ) {
+          approvalReasonRetryAttemptsRef.current.set(question.id, attempts + 1);
+          const baseDelayMs = Math.min(4000, 500 * (2 ** attempts));
+          const retryAfterMs = typeof err?.retryAfterMs === "number" && Number.isFinite(err.retryAfterMs) && err.retryAfterMs > 0
+            ? Math.min(30000, err.retryAfterMs)
+            : 0;
+          const delayMs = Math.max(baseDelayMs, retryAfterMs);
+          const retryId = setTimeout(() => {
+            approvalReasonRetryTimersRef.current.delete(question.id);
+            const meta = approvalReasonPendingMetaRef.current.get(question.id);
+            if (!meta) return;
+            sendApprovalReasonServerDraft(meta.question, meta.promptId, meta.text);
+          }, delayMs);
+          retryId?.unref?.();
+          approvalReasonRetryTimersRef.current.set(question.id, retryId);
+        }
+      });
+  }, [cancelApprovalReasonDraftTimer, clearApprovalReasonDraft, client]);
+
+  const scheduleApprovalReasonServerDraftSave = useCallback((question, reasonText, savedAtMs = Date.now()) => {
+    if (!question?.id || !canSyncApprovalReasonDraftToServer(question)) return;
+    if (!client || typeof client.saveQuestionDraft !== "function") return;
+    if (inFlightSubmitIdsRef.current.has(question.id) || terminalDraftQuestionIdsRef.current.has(question.id)) return;
+    const resolved = resolveApprovalOptions(question);
+    if (!resolved?.promptId) return;
+    cancelApprovalReasonDraftTimer(question.id);
+    dirtyApprovalReasonIdsRef.current.add(question.id);
+    approvalReasonPendingMetaRef.current.set(question.id, {
+      question,
+      promptId: resolved.promptId,
+      text: reasonText,
+      savedAtMs,
+    });
+    const timerId = setTimeout(() => {
+      approvalReasonSaveTimersRef.current.delete(question.id);
+      if (inFlightSubmitIdsRef.current.has(question.id) || terminalDraftQuestionIdsRef.current.has(question.id)) return;
+      const latestText = approvalReasonsByIdRef.current[question.id] ?? reasonText ?? "";
+      const meta = approvalReasonPendingMetaRef.current.get(question.id);
+      if (meta) meta.text = latestText;
+      sendApprovalReasonServerDraft(question, resolved.promptId, latestText);
+    }, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
+    timerId?.unref?.();
+    approvalReasonSaveTimersRef.current.set(question.id, timerId);
+  }, [cancelApprovalReasonDraftTimer, client, sendApprovalReasonServerDraft]);
+
+  const flushPendingApprovalReasonDrafts = useCallback(({ keepalive = false } = {}) => {
+    for (const [questionId, meta] of [...approvalReasonPendingMetaRef.current.entries()]) {
+      if (!meta || terminalDraftQuestionIdsRef.current.has(questionId) || inFlightSubmitIdsRef.current.has(questionId)) continue;
+      const debounceId = approvalReasonSaveTimersRef.current.get(questionId);
+      if (debounceId) {
+        clearTimeout(debounceId);
+        approvalReasonSaveTimersRef.current.delete(questionId);
+      }
+      const retryId = approvalReasonRetryTimersRef.current.get(questionId);
+      if (retryId) {
+        clearTimeout(retryId);
+        approvalReasonRetryTimersRef.current.delete(questionId);
+      }
+      const latestText = Object.prototype.hasOwnProperty.call(approvalReasonsByIdRef.current, questionId)
+        ? approvalReasonsByIdRef.current[questionId]
+        : (meta.text ?? "");
+      const trimmed = typeof latestText === "string" ? latestText.trim() : "";
+      writeLocalApprovalReasonDraft(
+        questionId,
+        trimmed ? latestText : "",
+        meta.savedAtMs ?? Date.now(),
+        { cleared: !trimmed },
+      );
+      sendApprovalReasonServerDraft(meta.question, meta.promptId, latestText, { keepalive });
+    }
+  }, [sendApprovalReasonServerDraft]);
+
+  const updateApprovalReasonDraft = useCallback((question, val) => {
+    if (!question?.id) return;
+    const text = typeof val === "string" ? val : "";
+    const nowMs = Date.now();
+    const canSync = canSyncApprovalReasonDraftToServer(question);
+    draftMutationSeqRef.current += 1;
+    lastLocalApprovalReasonSeqRef.current.set(question.id, draftMutationSeqRef.current);
+    const nextMap = { ...approvalReasonsByIdRef.current, [question.id]: text };
+    approvalReasonsByIdRef.current = nextMap;
+    setApprovalReasonsById(nextMap);
+    if (text.trim()) {
+      writeLocalApprovalReasonDraft(question.id, text, nowMs, { cleared: false });
+    } else if (canSync) {
+      // Keep a local cleared tombstone until the server confirms deletion.
+      writeLocalApprovalReasonDraft(question.id, "", nowMs, { cleared: true });
+    } else {
+      clearLocalApprovalReasonDraft(question.id);
+    }
+    if (canSync) {
+      scheduleApprovalReasonServerDraftSave(question, text, nowMs);
+    }
+  }, [scheduleApprovalReasonServerDraftSave]);
 
   // A route change can unmount the pane before blur, pagehide or a PUT resolves.
   // Keep unsent edits in this tab until the matching save is acknowledged.
@@ -8400,22 +8783,34 @@ export function NativeBottomPill({
     }
   }, []);
 
-  useEffect(() => () => {
-    preservePendingDrafts();
-    for (const timerId of draftSaveTimersRef.current.values()) {
-      clearTimeout(timerId);
-    }
-    draftSaveTimersRef.current.clear();
-    for (const timerId of draftRetryTimersRef.current.values()) {
-      clearTimeout(timerId);
-    }
-    draftRetryTimersRef.current.clear();
-    for (const entry of draftSaveQueueByQuestionRef.current.values()) {
-      entry?.inFlightController?.abort?.();
-    }
-    draftSaveQueueByQuestionRef.current.clear();
-    terminalDraftQuestionIdsRef.current.clear();
-    pendingDraftMetaByPromptRef.current.clear();
+  useEffect(() => {
+    pruneLocalApprovalReasonDrafts();
+    return () => {
+      preservePendingDrafts();
+      flushPendingApprovalReasonDrafts({ keepalive: true });
+      for (const timerId of draftSaveTimersRef.current.values()) {
+        clearTimeout(timerId);
+      }
+      draftSaveTimersRef.current.clear();
+      for (const timerId of approvalReasonSaveTimersRef.current.values()) {
+        clearTimeout(timerId);
+      }
+      approvalReasonSaveTimersRef.current.clear();
+      for (const timerId of approvalReasonRetryTimersRef.current.values()) {
+        clearTimeout(timerId);
+      }
+      approvalReasonRetryTimersRef.current.clear();
+      for (const timerId of draftRetryTimersRef.current.values()) {
+        clearTimeout(timerId);
+      }
+      draftRetryTimersRef.current.clear();
+      for (const entry of draftSaveQueueByQuestionRef.current.values()) {
+        entry?.inFlightController?.abort?.();
+      }
+      draftSaveQueueByQuestionRef.current.clear();
+      terminalDraftQuestionIdsRef.current.clear();
+      pendingDraftMetaByPromptRef.current.clear();
+    };
   }, []);
 
   const cancelDraftTimersForQuestion = useCallback((questionId) => {
@@ -8620,6 +9015,69 @@ export function NativeBottomPill({
         persistPromptDraftRef.current(item.question, item.prompt, item.draft);
       }
     }
+    setApprovalReasonsById((prev) => {
+      let next = null;
+      for (const question of questionsList) {
+        if (!question?.id || inFlightSubmitIdsRef.current.has(question.id)) continue;
+        if (!isApprovalQuestion(question)) continue;
+        if (activeFocusedApprovalIdRef.current === question.id) continue;
+        if (dirtyApprovalReasonIdsRef.current.has(question.id)) continue;
+        if (typeof minPromptSeq === "number") {
+          const localSeq = lastLocalApprovalReasonSeqRef.current.get(question.id) ?? 0;
+          if (localSeq > minPromptSeq) {
+            continue;
+          }
+        }
+        const fb = readLocalApprovalReasonDraft(question.id);
+        let incoming = null;
+        if (canSyncApprovalReasonDraftToServer(question)) {
+          const resolved = resolveApprovalOptions(question);
+          const serverEntry = resolved?.promptId
+            && question.draft_answers
+            && typeof question.draft_answers === "object"
+            && !Array.isArray(question.draft_answers)
+            ? question.draft_answers[resolved.promptId]
+            : null;
+          const serverReason = typeof serverEntry?.free_text === "string"
+            ? serverEntry.free_text
+            : (typeof serverEntry?.freeText === "string" ? serverEntry.freeText : "");
+          const hasServerReason = Boolean(serverReason.trim());
+          const serverTs = parseServerDraftTimestampMs(question);
+          if (fb?.cleared === true) {
+            if (!hasServerReason) {
+              clearLocalApprovalReasonDraft(question.id);
+            }
+            incoming = "";
+          } else if (fb && (!hasServerReason || (serverTs === 0 || fb.savedAtMs > serverTs))) {
+            incoming = fb.reason;
+          } else if (hasServerReason) {
+            if (fb && serverTs > 0 && fb.savedAtMs <= serverTs) {
+              clearLocalApprovalReasonDraft(question.id);
+            }
+            incoming = serverReason;
+          } else if (forceClear && Object.prototype.hasOwnProperty.call(prev, question.id)) {
+            incoming = "";
+          }
+        } else if (fb) {
+          incoming = fb.reason;
+        }
+        if (incoming === null) continue;
+        const current = Object.prototype.hasOwnProperty.call(prev, question.id) ? prev[question.id] : "";
+        if (incoming !== current) {
+          if (!next) next = { ...prev };
+          if (incoming === "") {
+            delete next[question.id];
+          } else {
+            next[question.id] = incoming;
+          }
+        }
+      }
+      if (next) {
+        approvalReasonsByIdRef.current = next;
+        return next;
+      }
+      return prev;
+    });
   }, []);
 
   const drainQuestionDraftQueue = useCallback((questionId) => {
@@ -9241,12 +9699,13 @@ export function NativeBottomPill({
     };
   }, [isLightboxOpen]);
 
-  // Trap Tab/Space/Enter and close lightbox on Escape even if focus moved outside the pill root.
+  // Trap Tab/ArrowLeft/ArrowRight/Space/Enter and close lightbox on Escape even if focus moved outside the pill root.
   useEffect(() => {
     if (!lightbox) return undefined;
     const target = globalThis?.window ?? globalThis?.document ?? null;
     if (!target || typeof target.addEventListener !== "function") return undefined;
     const onKeyDown = (event) => {
+      if (event?.isComposing || event?.keyCode === 229) return;
       const key = event?.key;
       if (key === "Escape") {
         event?.preventDefault?.();
@@ -9254,14 +9713,70 @@ export function NativeBottomPill({
         setLightbox(null);
         return;
       }
+      if (key === "ArrowLeft") {
+        if (Array.isArray(lightbox.items) && lightbox.items.length > 1) {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          setLightbox((prev) => {
+            if (!prev || !Array.isArray(prev.items) || prev.items.length <= 1) return prev;
+            const len = prev.items.length;
+            const cur = typeof prev.index === "number" ? prev.index : 0;
+            const nextIdx = (cur - 1 + len) % len;
+            const nextItem = prev.items[nextIdx];
+            return { ...prev, ...nextItem, index: nextIdx, items: prev.items };
+          });
+        }
+        return;
+      }
+      if (key === "ArrowRight") {
+        if (Array.isArray(lightbox.items) && lightbox.items.length > 1) {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          setLightbox((prev) => {
+            if (!prev || !Array.isArray(prev.items) || prev.items.length <= 1) return prev;
+            const len = prev.items.length;
+            const cur = typeof prev.index === "number" ? prev.index : 0;
+            const nextIdx = (cur + 1) % len;
+            const nextItem = prev.items[nextIdx];
+            return { ...prev, ...nextItem, index: nextIdx, items: prev.items };
+          });
+        }
+        return;
+      }
       if (key === "Tab") {
         event?.preventDefault?.();
         event?.stopPropagation?.();
-        lightboxCloseBtnRef.current?.focus?.();
+        const dotEls = lightboxDialogRef.current?.querySelectorAll
+          ? [...lightboxDialogRef.current.querySelectorAll(".mo-preview-lightbox-dot")]
+          : [];
+        const focusables = [
+          lightboxPrevBtnRef.current,
+          ...dotEls,
+          lightboxNextBtnRef.current,
+          lightboxCloseBtnRef.current,
+        ].filter((el) => el && typeof el.focus === "function" && !el.disabled);
+        if (focusables.length <= 1) {
+          lightboxCloseBtnRef.current?.focus?.();
+          return;
+        }
+        const active = globalThis?.document?.activeElement ?? null;
+        const curIdx = focusables.indexOf(active);
+        const dir = event?.shiftKey ? -1 : 1;
+        const nextIdx = curIdx >= 0
+          ? (curIdx + dir + focusables.length) % focusables.length
+          : 0;
+        focusables[nextIdx]?.focus?.();
         return;
       }
       if (key === " " || key === "Spacebar" || key === "Enter") {
-        if (event?.target !== lightboxCloseBtnRef.current) {
+        const activeBtn = event?.target;
+        const isDot = activeBtn?.classList?.contains?.("mo-preview-lightbox-dot")
+          || activeBtn?.getAttribute?.("role") === "tab";
+        const isAllowed = activeBtn === lightboxCloseBtnRef.current
+          || activeBtn === lightboxPrevBtnRef.current
+          || activeBtn === lightboxNextBtnRef.current
+          || isDot;
+        if (!isAllowed) {
           event?.preventDefault?.();
           event?.stopPropagation?.();
         }
@@ -9675,6 +10190,19 @@ export function NativeBottomPill({
   const retryAudioMedia = useCallback((safeUrl) => {
     if (!safeUrl) return;
     const entryKey = `audio:${safeUrl}`;
+    mediaLoadStateRef.current.delete(entryKey);
+    setMediaLoadState((prev) => {
+      if (!(entryKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[entryKey];
+      return next;
+    });
+    setMediaRetryNonce((n) => n + 1);
+  }, []);
+
+  const retryImageMedia = useCallback((safeUrl) => {
+    if (!safeUrl) return;
+    const entryKey = `image:${safeUrl}`;
     mediaLoadStateRef.current.delete(entryKey);
     setMediaLoadState((prev) => {
       if (!(entryKey in prev)) return prev;
@@ -10291,6 +10819,9 @@ export function NativeBottomPill({
         effectivePillStore?.setQuestions?.(pillStoreKey, filteredQuestions, { meta: pillStoreMetaRef.current });
         if (qFetchMeta?.globalComplete) {
           effectivePillStore?.setInboxQuestions?.(filteredQuestions);
+          pruneLocalApprovalReasonDrafts({
+            activeIds: new Set(filteredQuestions.map((q) => q?.id).filter(Boolean)),
+          });
         } else if (filteredQuestions.length > 0) {
           effectivePillStore?.seedInboxQuestions?.(filteredQuestions, { settledIds: settledQuestionIdsRef.current });
         }
@@ -10496,6 +11027,9 @@ export function NativeBottomPill({
         effectivePillStore?.setQuestions?.(pillStoreKey, filteredQuestions, { meta: pillStoreMetaRef.current });
         if (globalComplete) {
           effectivePillStore?.setInboxQuestions?.(filteredQuestions);
+          pruneLocalApprovalReasonDrafts({
+            activeIds: new Set(filteredQuestions.map((q) => q?.id).filter(Boolean)),
+          });
         } else if (filteredQuestions.length > 0) {
           effectivePillStore?.seedInboxQuestions?.(filteredQuestions, { settledIds: settledQuestionIdsRef.current });
         }
@@ -11253,6 +11787,7 @@ export function NativeBottomPill({
                     : "Closed";
             recordResolvedCardStatus(qId, resolvedLabel, isApprovalEvt ? `momento:${qId}` : null);
             cancelDraftTimersForQuestion(qId);
+            clearApprovalReasonDraft(qId);
             const nextList = prevList.filter((item) => item?.id !== qId);
             rawQuestionsRef.current = nextList;
             setRawQuestions(nextList);
@@ -11362,7 +11897,7 @@ export function NativeBottomPill({
       resetOutageGraceState();
       stopLive?.();
     };
-  }, [client, refreshData, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, cancelDraftTimersForQuestion, mergeServerDraftsIntoState, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention, resetOutageGraceState]);
+  }, [client, refreshData, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, cancelDraftTimersForQuestion, clearApprovalReasonDraft, mergeServerDraftsIntoState, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention, resetOutageGraceState]);
 
   // Instant cross-pill sync: react immediately when another pill (legacy Momento iframe,
   // another split pane, or same-origin BroadcastChannel) answers, dismisses, or opens a question.
@@ -11387,6 +11922,7 @@ export function NativeBottomPill({
                 : "Closed";
         recordResolvedCardStatus(event.questionId, syncStatus, `momento:${event.questionId}`);
         cancelDraftTimersForQuestion(event.questionId);
+        clearApprovalReasonDraft(event.questionId);
         const prevList = rawQuestionsRef.current;
         const nextList = prevList.filter((item) => item?.id !== event.questionId);
         if (nextList.length !== prevList.length) {
@@ -11464,7 +12000,7 @@ export function NativeBottomPill({
       unsubAttention?.();
       unsubPillStore?.();
     };
-  }, [client, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, effectiveAttentionStore, effectivePillStore, pillStoreKey, refreshScopeKey, readCachedPillEntry]);
+  }, [client, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, clearApprovalReasonDraft, effectiveAttentionStore, effectivePillStore, pillStoreKey, refreshScopeKey, readCachedPillEntry]);
 
   // Subscribe to projects that the left sidebar (pending-requests.js) has routed onto
   // this thread (e.g. project-scoped questions on external/Inbox threads routed to an
@@ -12279,17 +12815,14 @@ export function NativeBottomPill({
       }
     }
     const promptMediaImageUrls = new Set();
-    const promptMedia = Array.isArray(activePrompt?.media) ? activePrompt.media : EMPTY_LIST;
-    for (const m of promptMedia) {
-      if (m && typeof m === "object") {
-        if (m.kind === "image" && m.url) {
-          const safeUrl = sanitizeMediaUrl(m.url, { allowedOrigin: momentoOrigin, allowDataImage: false });
-          if (safeUrl) promptMediaImageUrls.add(safeUrl);
-        }
-        if (m.poster_url) {
-          const safePoster = sanitizeMediaUrl(m.poster_url, { allowedOrigin: momentoOrigin, allowDataImage: false });
-          if (safePoster) promptMediaImageUrls.add(safePoster);
-        }
+    const orderedMedia = collectOrderedPromptMediaItems(activeMediaQuestion, momentoOrigin, { promptIndex: stepIndex });
+    for (const m of orderedMedia) {
+      if (m.kind === "image" && m.url && !m.url.toLowerCase().startsWith("data:")) {
+        promptMediaImageUrls.add(m.url);
+      }
+      if (m.poster_url) {
+        const safePoster = sanitizeMediaUrl(m.poster_url, { allowedOrigin: momentoOrigin, allowDataImage: false });
+        if (safePoster) promptMediaImageUrls.add(safePoster);
       }
     }
     return entries
@@ -13411,13 +13944,14 @@ export function NativeBottomPill({
     if (err?.status !== 409 || !/already (?:been )?(?:answered|closed|resolved|dismissed)|no longer open/i.test(err.message)) return false;
     recordSettledQuestion(question.id);
     cancelDraftTimersForQuestion(question.id);
+    clearApprovalReasonDraft(question.id);
     const remaining = rawQuestionsRef.current.filter((q) => q.id !== question.id);
     rawQuestionsRef.current = remaining;
     setRawQuestions(remaining);
     effectivePillStore?.setQuestions?.(pillStoreKey, remaining, { meta: pillStoreMetaRef.current });
     syncQuestionRemovalToAttention(question);
     return true;
-  }, [recordSettledQuestion, cancelDraftTimersForQuestion, syncQuestionRemovalToAttention, effectivePillStore, pillStoreKey]);
+  }, [recordSettledQuestion, cancelDraftTimersForQuestion, clearApprovalReasonDraft, syncQuestionRemovalToAttention, effectivePillStore, pillStoreKey]);
 
   const handleSubmitQuestion = useCallback(async (question, event) => {
     stopEvent(event);
@@ -13664,6 +14198,7 @@ export function NativeBottomPill({
       await client.dismissQuestion(question.id);
       clearLocalDraftFallback(question.id);
       cancelDraftTimersForQuestion(question.id);
+      clearApprovalReasonDraft(question.id);
       recordSettledQuestion(question.id);
       recordResolvedCardStatus(question.id, "Closed");
       setDraftsByQuestionId((prev) => {
@@ -13705,7 +14240,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, recordSettledQuestion, pauseDraftTimersForQuestion, cancelDraftTimersForQuestion, persistPromptDraft, syncQuestionRemovalToAttention]);
+  }, [client, chatKey, threadId, widgetId, recordSettledQuestion, pauseDraftTimersForQuestion, cancelDraftTimersForQuestion, clearApprovalReasonDraft, persistPromptDraft, syncQuestionRemovalToAttention]);
 
   const handleHostApprovalClick = useCallback(async (approval, decision, event) => {
     stopEvent(event);
@@ -13841,7 +14376,8 @@ export function NativeBottomPill({
     setSubmittingById((prev) => ({ ...prev, [question.id]: true }));
     setApprovalError(null);
     try {
-      const reason = approvalReasonsById[question.id] ?? "";
+      cancelApprovalReasonDraftTimer(question.id);
+      const reason = approvalReasonsByIdRef.current[question.id] ?? approvalReasonsById[question.id] ?? readLocalApprovalReasonDraft(question.id)?.reason ?? "";
       const grantedOverrides = {};
       if (decision === "approved") {
         if (selectedDurationSecs != null) grantedOverrides.duration_seconds = selectedDurationSecs;
@@ -13898,11 +14434,7 @@ export function NativeBottomPill({
         source: "native-pill",
         senderId: instanceIdRef.current,
       });
-      setApprovalReasonsById((prev) => {
-        const next = { ...prev };
-        delete next[question.id];
-        return next;
-      });
+      clearApprovalReasonDraft(question.id);
       setDurationSecsById((prev) => {
         if (!(question.id in prev)) return prev;
         const next = { ...prev };
@@ -13978,7 +14510,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, memoryBytesById, memoryErrorById, cpuMillisById, cpuErrorById, grantScopeById, recordSettledQuestion, syncQuestionRemovalToAttention]);
+  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, memoryBytesById, memoryErrorById, cpuMillisById, cpuErrorById, grantScopeById, recordSettledQuestion, syncQuestionRemovalToAttention, cancelApprovalReasonDraftTimer, clearApprovalReasonDraft]);
 
   useEffect(() => {
     setUiLocale(readPersistedUiLocale());
@@ -14035,18 +14567,61 @@ export function NativeBottomPill({
       return;
     }
     if (lightbox) {
+      if (event?.isComposing || event?.keyCode === 229) return;
       if (key === "Escape") {
         event?.preventDefault?.();
         setLightbox(null);
         return;
       }
+      if (key === "ArrowLeft" || key === "ArrowRight") {
+        if (Array.isArray(lightbox.items) && lightbox.items.length > 1) {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          const delta = key === "ArrowLeft" ? -1 : 1;
+          setLightbox((prev) => {
+            if (!prev || !Array.isArray(prev.items) || prev.items.length <= 1) return prev;
+            const len = prev.items.length;
+            const cur = typeof prev.index === "number" ? prev.index : 0;
+            const nextIdx = (cur + delta + len) % len;
+            const nextItem = prev.items[nextIdx];
+            return { ...prev, ...nextItem, index: nextIdx, items: prev.items };
+          });
+        }
+        return;
+      }
       if (key === "Tab") {
         event?.preventDefault?.();
-        lightboxCloseBtnRef.current?.focus?.();
+        const dotEls = lightboxDialogRef.current?.querySelectorAll
+          ? [...lightboxDialogRef.current.querySelectorAll(".mo-preview-lightbox-dot")]
+          : [];
+        const focusables = [
+          lightboxPrevBtnRef.current,
+          ...dotEls,
+          lightboxNextBtnRef.current,
+          lightboxCloseBtnRef.current,
+        ].filter((el) => el && typeof el.focus === "function" && !el.disabled);
+        if (focusables.length <= 1) {
+          lightboxCloseBtnRef.current?.focus?.();
+          return;
+        }
+        const active = globalThis?.document?.activeElement ?? null;
+        const curIdx = focusables.indexOf(active);
+        const dir = event?.shiftKey ? -1 : 1;
+        const nextIdx = curIdx >= 0
+          ? (curIdx + dir + focusables.length) % focusables.length
+          : 0;
+        focusables[nextIdx]?.focus?.();
         return;
       }
       if (key === " " || key === "Spacebar" || key === "Enter") {
-        if (event?.target !== lightboxCloseBtnRef.current) {
+        const activeBtn = event?.target;
+        const isDot = activeBtn?.classList?.contains?.("mo-preview-lightbox-dot")
+          || activeBtn?.getAttribute?.("role") === "tab";
+        const isAllowed = activeBtn === lightboxCloseBtnRef.current
+          || activeBtn === lightboxPrevBtnRef.current
+          || activeBtn === lightboxNextBtnRef.current
+          || isDot;
+        if (!isAllowed) {
           event?.preventDefault?.();
         }
         return;
@@ -14835,171 +15410,230 @@ export function NativeBottomPill({
                             onOpenThread: handleOpenThread,
                           }, "pt-md"),
                         }, "pt"),
-                        ...(Array.isArray(activePrompt.media) && activePrompt.media.length > 0
-                          ? (() => {
-                            const mediaNodes = [];
-                            let priorPromptMediaCount = 0;
-                            for (let pIdx = 0; pIdx < stepIndex; pIdx += 1) {
-                              const prevPrompt = qPrompts[pIdx];
-                              if (!Array.isArray(prevPrompt?.media)) continue;
-                              const prevValidCount = prevPrompt.media.filter(
-                                (it) => it && typeof it === "object" && (it.kind === "image" || it.kind === "video" || it.kind === "audio"),
-                              ).length;
-                              priorPromptMediaCount += Math.min(prevValidCount, MAX_PROMPT_MEDIA_ITEMS);
-                            }
-                            const remainingQuestionMedia = Math.max(0, MAX_QUESTION_MEDIA_ITEMS - priorPromptMediaCount);
-                            const perPromptLimit = Math.min(MAX_PROMPT_MEDIA_ITEMS, remainingQuestionMedia);
-                            let renderedCount = 0;
-                            for (let mediaIdx = 0; mediaIdx < activePrompt.media.length; mediaIdx += 1) {
-                              if (renderedCount >= perPromptLimit) break;
-                              const item = activePrompt.media[mediaIdx];
-                              if (!item || typeof item !== "object") continue;
-                              const ratio = sanitizeAspectRatio(item.aspect_ratio);
-                              const caption = typeof item.caption === "string" && item.caption.trim()
-                                ? item.caption.trim()
-                                : null;
-                              const alt = typeof item.alt === "string" ? item.alt : (caption ?? "");
-                                if (item.kind === "image") {
-                                renderedCount += 1;
-                                const safeRaw = sanitizeMediaUrl(item.url, { allowedOrigin: momentoOrigin, allowDataImage: true });
-                                const fallbackImgInfo = safeRaw ? null : safeQuestionImageUrl(item.url, momentoOrigin);
-                                if (!safeRaw && !fallbackImgInfo) continue;
-                                const src = safeRaw
-                                  ? resolveRenderableMediaSrc(item.url, { kind: "image", allowDataImage: true })
-                                  : resolveQuestionImageSrc(item.url);
-                                if (!src) {
-                                  const state = safeRaw && mediaLoadState[`image:${safeRaw}`] === "error" ? "error" : "loading";
-                                  const label = state === "error" ? "Image unavailable" : "Loading image…";
-                                  mediaNodes.push(jsx("figure", {
-                                    className: "ast-qmedia-item",
-                                    "data-t3-pill-media-kind": "image",
-                                    "data-t3-pill-media-state": state,
-                                    children: [
-                                      jsx("div", {
-                                        className: "ast-qmedia-placeholder",
-                                        style: ratio ? { aspectRatio: ratio } : undefined,
-                                        children: alt && alt !== caption ? `${label} — ${alt}` : label,
-                                      }, "ph"),
-                                      ...(caption
-                                        ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
-                                        : []),
-                                    ],
-                                  }, `media-img-${mediaIdx}`));
-                                  continue;
-                                }
-                                mediaNodes.push(jsx("figure", {
-                                  className: "ast-qmedia-item",
-                                  "data-t3-pill-media-kind": "image",
-                                  children: [
-                                    jsx("a", {
-                                      className: "ast-qmedia-img-link",
-                                      href: src,
-                                      target: "_blank",
-                                      rel: "noopener noreferrer",
-                                      onClick: (ev) => {
-                                        ev?.stopPropagation?.();
-                                        ev?.preventDefault?.();
-                                        setLightbox({
-                                          src,
-                                          alt: alt || caption || "Image preview",
-                                          caption: caption || "",
-                                          label: alt || caption || "",
-                                        });
-                                      },
-                                      children: jsx("img", {
-                                        className: "ast-qmedia-img",
-                                        src,
-                                        alt,
-                                        loading: "lazy",
-                                        style: ratio ? { aspectRatio: ratio } : undefined,
-                                      }, "img"),
-                                    }, "link"),
-                                    ...(caption
-                                      ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
-                                      : []),
-                                  ],
-                                }, `media-img-${mediaIdx}`));
-                              } else if (item.kind === "video") {
-                                renderedCount += 1;
-                                const safeRaw = sanitizeMediaUrl(item.url, { allowedOrigin: momentoOrigin, allowDataImage: false });
-                                if (!safeRaw) continue;
-                                const src = resolveRenderableMediaSrc(item.url, { kind: "video", allowDataImage: false });
-                                if (!src) {
-                                  const state = mediaLoadState[`video:${safeRaw}`] === "error" ? "error" : "loading";
-                                  const label = state === "error" ? "Video unavailable" : "Loading video…";
-                                  mediaNodes.push(jsx("figure", {
-                                    className: "ast-qmedia-item",
-                                    "data-t3-pill-media-kind": "video",
-                                    "data-t3-pill-media-state": state,
-                                    children: [
-                                      jsx("div", {
-                                        className: "ast-qmedia-placeholder",
-                                        style: ratio ? { aspectRatio: ratio } : undefined,
-                                        children: alt && alt !== caption ? `${label} — ${alt}` : label,
-                                      }, "ph"),
-                                      ...(caption
-                                        ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
-                                        : []),
-                                    ],
-                                  }, `media-vid-${mediaIdx}`));
-                                  continue;
-                                }
-                                const poster = item.poster_url
-                                  ? resolveRenderableMediaSrc(item.poster_url, { kind: "image", allowDataImage: true })
-                                  : null;
-                                mediaNodes.push(jsx("figure", {
+                        ...(() => {
+                          const orderedMediaItems = collectOrderedPromptMediaItems(question, momentoOrigin, {
+                            promptIndex: stepIndex,
+                            allowExternalImages: true,
+                          });
+                          if (orderedMediaItems.length === 0) return [];
+                          const imageGalleryItems = [];
+                          const otherMediaNodes = [];
+                          for (let mediaIdx = 0; mediaIdx < orderedMediaItems.length; mediaIdx += 1) {
+                            const entry = orderedMediaItems[mediaIdx];
+                            const item = entry.raw;
+                            const ratio = sanitizeAspectRatio(entry.aspect_ratio);
+                            const caption = entry.caption || null;
+                            const alt = entry.alt || (caption ?? "");
+                            const shortLabel = entry.label || null;
+                            if (entry.kind === "image") {
+                              const safeRaw = sanitizeMediaUrl(entry.url, { allowedOrigin: momentoOrigin, allowDataImage: true });
+                              const fallbackImgInfo = safeRaw ? null : safeQuestionImageUrl(entry.url, momentoOrigin);
+                              if (!safeRaw && !fallbackImgInfo) continue;
+                              const src = safeRaw
+                                ? resolveRenderableMediaSrc(entry.url, { kind: "image", allowDataImage: true })
+                                : resolveQuestionImageSrc(entry.url);
+                              const state = !src
+                                ? (safeRaw && mediaLoadState[`image:${safeRaw}`] === "error" ? "error" : "loading")
+                                : "ready";
+                              imageGalleryItems.push({
+                                mediaIdx,
+                                safeRaw,
+                                src,
+                                state,
+                                ratio,
+                                caption,
+                                alt,
+                                shortLabel,
+                              });
+                            } else if (entry.kind === "video") {
+                              const safeRaw = sanitizeMediaUrl(entry.url, { allowedOrigin: momentoOrigin, allowDataImage: false });
+                              if (!safeRaw) continue;
+                              const src = resolveRenderableMediaSrc(entry.url, { kind: "video", allowDataImage: false });
+                              if (!src) {
+                                const state = mediaLoadState[`video:${safeRaw}`] === "error" ? "error" : "loading";
+                                const label = state === "error" ? "Video unavailable" : "Loading video…";
+                                otherMediaNodes.push(jsx("figure", {
                                   className: "ast-qmedia-item",
                                   "data-t3-pill-media-kind": "video",
+                                  "data-t3-pill-media-state": state,
                                   children: [
-                                    jsx("video", {
-                                      className: "ast-qmedia-video",
-                                      src,
-                                      poster: poster || undefined,
-                                      controls: true,
-                                      playsInline: true,
-                                      preload: "metadata",
-                                      "aria-label": alt || undefined,
+                                    jsx("div", {
+                                      className: "ast-qmedia-placeholder",
                                       style: ratio ? { aspectRatio: ratio } : undefined,
-                                      onClick: (ev) => ev?.stopPropagation?.(),
-                                    }, "vid"),
+                                      children: alt && alt !== caption ? `${label} — ${alt}` : label,
+                                    }, "ph"),
                                     ...(caption
                                       ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
                                       : []),
                                   ],
                                 }, `media-vid-${mediaIdx}`));
-                              } else if (item.kind === "audio") {
-                                renderedCount += 1;
-                                const audioMeta = extractPromptAudioMedia(item, momentoOrigin);
-                                if (!audioMeta) continue;
-                                const audioSrc = audioMeta.needsAuth
-                                  ? resolveRenderableMediaSrc(audioMeta.url, { kind: "audio", allowDataImage: false })
-                                  : audioMeta.url;
-                                const audioState = audioMeta.needsAuth
-                                  ? (mediaLoadState[`audio:${audioMeta.url}`] ?? "loading")
-                                  : "ready";
-                                mediaNodes.push(jsx("figure", {
-                                  className: "ast-qmedia-item ast-qmedia-audio-item",
-                                  "data-t3-pill-media-kind": "audio",
-                                  children: jsx(InlineAudioPlayer, {
-                                    id: `${question.id}:${activePrompt.id}:media:${mediaIdx}`,
-                                    audio: audioMeta,
-                                    src: audioSrc,
-                                    mediaState: audioState,
-                                    onRetry: audioMeta.needsAuth ? () => retryAudioMedia(audioMeta.url) : undefined,
-                                    copy: pillCopy,
-                                  }, `aud-cmp-${mediaIdx}`),
-                                }, `media-aud-${mediaIdx}`));
+                                continue;
                               }
+                              const poster = entry.poster_url
+                                ? resolveRenderableMediaSrc(entry.poster_url, { kind: "image", allowDataImage: true })
+                                : null;
+                              otherMediaNodes.push(jsx("figure", {
+                                className: "ast-qmedia-item",
+                                "data-t3-pill-media-kind": "video",
+                                children: [
+                                  jsx("video", {
+                                    className: "ast-qmedia-video",
+                                    src,
+                                    poster: poster || undefined,
+                                    controls: true,
+                                    playsInline: true,
+                                    preload: "metadata",
+                                    "aria-label": alt || undefined,
+                                    style: ratio ? { aspectRatio: ratio } : undefined,
+                                    onClick: (ev) => ev?.stopPropagation?.(),
+                                  }, "vid"),
+                                  ...(caption
+                                    ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
+                                    : []),
+                                ],
+                              }, `media-vid-${mediaIdx}`));
+                            } else if (entry.kind === "audio") {
+                              const audioMeta = extractPromptAudioMedia(item, momentoOrigin);
+                              if (!audioMeta) continue;
+                              const audioSrc = audioMeta.needsAuth
+                                ? resolveRenderableMediaSrc(audioMeta.url, { kind: "audio", allowDataImage: false })
+                                : audioMeta.url;
+                              const audioState = audioMeta.needsAuth
+                                ? (mediaLoadState[`audio:${audioMeta.url}`] ?? "loading")
+                                : "ready";
+                              otherMediaNodes.push(jsx("figure", {
+                                className: "ast-qmedia-item ast-qmedia-audio-item",
+                                "data-t3-pill-media-kind": "audio",
+                                children: jsx(InlineAudioPlayer, {
+                                  id: `${question.id}:${activePrompt.id}:media:${mediaIdx}`,
+                                  audio: audioMeta,
+                                  src: audioSrc,
+                                  mediaState: audioState,
+                                  onRetry: audioMeta.needsAuth ? () => retryAudioMedia(audioMeta.url) : undefined,
+                                  copy: pillCopy,
+                                }, `aud-cmp-${mediaIdx}`),
+                              }, `media-aud-${mediaIdx}`));
                             }
-                            return mediaNodes.length > 0
-                              ? [jsx("div", {
-                                className: "ast-qmedia-grid",
-                                "data-t3-pill-prompt-media": "true",
-                                children: mediaNodes,
-                              }, "pmedia")]
-                              : [];
-                          })()
-                          : []),
+                          }
+                          const readyGalleryItems = imageGalleryItems
+                            .filter((it) => Boolean(it.src))
+                            .map((it) => ({
+                              kind: "image",
+                              src: it.src,
+                              alt: it.alt || it.caption || it.shortLabel || pillCopy.galleryImagePreview,
+                              caption: it.caption || "",
+                              label: it.shortLabel || it.alt || it.caption || "",
+                            }));
+                          const mediaNodes = [];
+                          if (imageGalleryItems.length > 0) {
+                            const totalImgs = imageGalleryItems.length;
+                            const isStrip = totalImgs > 1;
+                            mediaNodes.push(jsx("div", {
+                              className: isStrip ? "ast-qmedia-gallery" : "ast-qmedia-gallery is-single",
+                              "data-t3-pill-gallery": "true",
+                              "data-t3-pill-gallery-count": String(totalImgs),
+                              role: "region",
+                              "aria-label": `${pillCopy.galleryLabel}: ${pillCopy.galleryCount(totalImgs)}`,
+                              children: [
+                                ...(isStrip
+                                  ? [jsx("div", {
+                                    className: "ast-qmedia-gallery-head",
+                                    children: jsx("span", {
+                                      className: "ast-qmedia-gallery-badge",
+                                      "data-t3-pill-gallery-badge": "true",
+                                      children: pillCopy.galleryCount(totalImgs),
+                                    }, "badge"),
+                                  }, "ghead")]
+                                  : []),
+                                jsx("div", {
+                                  className: isStrip ? "ast-qmedia-strip" : "ast-qmedia-strip is-single",
+                                  children: imageGalleryItems.map((imgItem, gIdx) => {
+                                    const { mediaIdx, safeRaw, src, state, ratio, caption, alt, shortLabel } = imgItem;
+                                    const displayCaption = caption || shortLabel;
+                                    if (!src) {
+                                      const phLabel = state === "error" ? pillCopy.galleryUnavailable : pillCopy.galleryLoading;
+                                      const phText = alt && alt !== caption ? `${phLabel} — ${alt}` : phLabel;
+                                      const showRetry = state === "error" && Boolean(safeRaw);
+                                      return jsx("figure", {
+                                        className: isStrip ? "ast-qmedia-item ast-qmedia-thumb-card" : "ast-qmedia-item",
+                                        "data-t3-pill-media-kind": "image",
+                                        "data-t3-pill-media-state": state,
+                                        children: [
+                                          jsx("div", {
+                                            className: "ast-qmedia-placeholder",
+                                            style: ratio ? { aspectRatio: ratio } : undefined,
+                                            children: phText,
+                                          }, "ph"),
+                                          ...(showRetry
+                                            ? [jsx("button", {
+                                              type: "button",
+                                              className: "ast-qmedia-retry-btn",
+                                              onClick: (ev) => {
+                                                ev?.stopPropagation?.();
+                                                ev?.preventDefault?.();
+                                                retryImageMedia(safeRaw);
+                                              },
+                                              children: pillCopy.galleryRetry,
+                                            }, "rbtn")]
+                                            : []),
+                                          ...(displayCaption
+                                            ? [jsx("figcaption", { className: "ast-qmedia-caption", children: displayCaption }, "cap")]
+                                            : []),
+                                        ],
+                                      }, `media-img-${mediaIdx}`);
+                                    }
+                                    const readyIndex = readyGalleryItems.findIndex((ri) => ri.src === src && ri.caption === (caption || ""));
+                                    const openAtIndex = readyIndex >= 0 ? readyIndex : 0;
+                                    return jsx("figure", {
+                                      className: isStrip ? "ast-qmedia-item ast-qmedia-thumb-card" : "ast-qmedia-item",
+                                      "data-t3-pill-media-kind": "image",
+                                      children: [
+                                        jsx("a", {
+                                          className: isStrip ? "ast-qmedia-img-link ast-qmedia-thumb-btn" : "ast-qmedia-img-link",
+                                          href: src,
+                                          target: "_blank",
+                                          rel: "noopener noreferrer",
+                                          "aria-label": pillCopy.galleryOpenAria(gIdx + 1, totalImgs, displayCaption || alt),
+                                          onClick: (ev) => {
+                                            ev?.stopPropagation?.();
+                                            ev?.preventDefault?.();
+                                            setLightbox({
+                                              kind: "image",
+                                              src,
+                                              alt: alt || caption || pillCopy.galleryImagePreview,
+                                              caption: caption || "",
+                                              label: shortLabel || alt || caption || "",
+                                              items: readyGalleryItems.length > 1 ? readyGalleryItems : undefined,
+                                              index: readyGalleryItems.length > 1 ? openAtIndex : undefined,
+                                            });
+                                          },
+                                          children: jsx("img", {
+                                            className: "ast-qmedia-img",
+                                            src,
+                                            alt,
+                                            loading: "lazy",
+                                            style: !isStrip && ratio ? { aspectRatio: ratio } : undefined,
+                                          }, "img"),
+                                        }, "link"),
+                                        ...(displayCaption
+                                          ? [jsx("figcaption", { className: "ast-qmedia-caption", title: displayCaption, children: displayCaption }, "cap")]
+                                          : []),
+                                      ],
+                                    }, `media-img-${mediaIdx}`);
+                                  }),
+                                }, "strip"),
+                              ],
+                            }, "gallery"));
+                          }
+                          for (const node of otherMediaNodes) mediaNodes.push(node);
+                          return mediaNodes.length > 0
+                            ? [jsx("div", {
+                              className: "ast-qmedia-grid",
+                              "data-t3-pill-prompt-media": "true",
+                              children: mediaNodes,
+                            }, "pmedia")]
+                            : [];
+                        })(),
                         ...(promptHasMarkdownReview(activePrompt)
                           ? (() => {
                             const mdrKey = `${question.id}:${activePrompt.id}`;
@@ -16035,7 +16669,10 @@ export function NativeBottomPill({
                 : []),
               ...selectedMomentoItems.map((q) => {
                 const busy = Boolean(submittingById[q.id]);
-                const reasonVal = approvalReasonsById[q.id] ?? "";
+                const localApprovalDraft = readLocalApprovalReasonDraft(q.id);
+                const reasonVal = Object.prototype.hasOwnProperty.call(approvalReasonsById, q.id)
+                  ? approvalReasonsById[q.id]
+                  : (localApprovalDraft?.cleared ? "" : (localApprovalDraft?.reason ?? ""));
                 const resolvedOptions = resolveApprovalOptions(q);
                 const approveOption = resolvedOptions?.approveOption ?? null;
                 const denyOption = resolvedOptions?.denyOption ?? null;
@@ -16951,7 +17588,15 @@ export function NativeBottomPill({
                             value: reasonVal,
                             onChange: (event) => {
                               const val = event?.target?.value ?? "";
-                              setApprovalReasonsById((prev) => ({ ...prev, [q.id]: val }));
+                              updateApprovalReasonDraft(q, val);
+                            },
+                            onFocus: () => {
+                              activeFocusedApprovalIdRef.current = q.id;
+                            },
+                            onBlur: () => {
+                              if (activeFocusedApprovalIdRef.current === q.id) {
+                                activeFocusedApprovalIdRef.current = null;
+                              }
                             },
                             onKeyDown: (event) => { event?.stopPropagation?.(); },
                           }, "reason"),
@@ -17519,32 +18164,80 @@ export function NativeBottomPill({
         alt: typeof lightbox.alt === "string" ? lightbox.alt : "",
         caption: typeof lightbox.caption === "string" ? lightbox.caption : "",
         label: typeof lightbox.label === "string" ? lightbox.label : "",
+        items: null,
+        index: 0,
       };
     }
-    const rawSrc = typeof lightbox.src === "string" ? lightbox.src.trim() : "";
-    if (!rawSrc) return null;
-    const isBlobUrl = /^blob:/i.test(rawSrc) && !/[\u0000-\u001f\u007f\\]/.test(rawSrc);
-    const safeSrc = isBlobUrl
-      ? rawSrc
-      : (sanitizeMediaUrl(rawSrc, { allowDataImage: true }) ?? safeQuestionImageUrl(rawSrc, momentoOrigin)?.url ?? null);
+    const validateLightboxSrc = (candidate) => {
+      const s = typeof candidate === "string" ? candidate.trim() : "";
+      if (!s) return null;
+      const isBlob = /^blob:/i.test(s) && !/[\u0000-\u001f\u007f\\]/.test(s);
+      return isBlob
+        ? s
+        : (sanitizeMediaUrl(s, { allowDataImage: true }) ?? safeQuestionImageUrl(s, momentoOrigin)?.url ?? null);
+    };
+    const safeSrc = validateLightboxSrc(lightbox.src);
     if (!safeSrc) return null;
+    let safeItems = null;
+    let safeIndex = 0;
+    if (Array.isArray(lightbox.items) && lightbox.items.length > 1) {
+      const filtered = lightbox.items
+        .map((it) => {
+          const itemSrc = validateLightboxSrc(it?.src);
+          if (!itemSrc) return null;
+          return {
+            kind: "image",
+            src: itemSrc,
+            alt: typeof it?.alt === "string" ? it.alt : "",
+            caption: typeof it?.caption === "string" ? it.caption : "",
+            label: typeof it?.label === "string" ? it.label : "",
+          };
+        })
+        .filter(Boolean);
+      if (filtered.length > 1) {
+        safeItems = filtered;
+        const reqIdx = typeof lightbox.index === "number" && Number.isFinite(lightbox.index)
+          ? Math.floor(lightbox.index)
+          : 0;
+        safeIndex = Math.max(0, Math.min(filtered.length - 1, reqIdx));
+      }
+    }
+    const activeItem = safeItems ? safeItems[safeIndex] : null;
     return {
       kind: "image",
-      src: safeSrc,
-      alt: typeof lightbox.alt === "string" ? lightbox.alt : "",
-      caption: typeof lightbox.caption === "string" ? lightbox.caption : "",
-      label: typeof lightbox.label === "string" ? lightbox.label : "",
+      src: activeItem?.src ?? safeSrc,
+      alt: activeItem?.alt ?? (typeof lightbox.alt === "string" ? lightbox.alt : ""),
+      caption: activeItem?.caption ?? (typeof lightbox.caption === "string" ? lightbox.caption : ""),
+      label: activeItem?.label ?? (typeof lightbox.label === "string" ? lightbox.label : ""),
+      items: safeItems,
+      index: safeIndex,
     };
   })();
 
+  const stepLightbox = (delta, event) => {
+    event?.stopPropagation?.();
+    event?.preventDefault?.();
+    setLightbox((prev) => {
+      if (!prev || !Array.isArray(prev.items) || prev.items.length <= 1) return prev;
+      const len = prev.items.length;
+      const cur = typeof prev.index === "number" ? prev.index : 0;
+      const nextIdx = (cur + delta + len) % len;
+      const nextItem = prev.items[nextIdx];
+      return { ...prev, ...nextItem, index: nextIdx, items: prev.items };
+    });
+  };
+
+  const lightboxHasGallery = Boolean(safeLightbox?.items && safeLightbox.items.length > 1);
   const lightboxDialogEl = safeLightbox
     ? jsx("dialog", {
       ref: lightboxDialogRef,
       className: "mo-preview-lightbox",
       role: "dialog",
       "aria-modal": "true",
-      "aria-label": safeLightbox.alt || safeLightbox.label || "Image preview",
+      "aria-label": safeLightbox.alt || safeLightbox.label || pillCopy.galleryImagePreview,
       "data-t3-pill-lightbox": "true",
+      "data-t3-pill-lightbox-count": lightboxHasGallery ? String(safeLightbox.items.length) : "1",
+      "data-t3-pill-lightbox-index": lightboxHasGallery ? String(safeLightbox.index) : "0",
       onCancel: (event) => {
         event?.preventDefault?.();
         event?.stopPropagation?.();
@@ -17561,36 +18254,114 @@ export function NativeBottomPill({
           event?.stopPropagation?.();
         },
         children: [
-          jsx("button", {
-            ref: lightboxCloseBtnRef,
-            type: "button",
-            className: "mo-preview-lightbox-close",
-            "aria-label": "Close preview",
-            title: "Close",
-            onClick: (event) => {
-              event?.stopPropagation?.();
-              setLightbox(null);
-            },
-            children: "×",
-          }, "lb-close"),
-          ...(safeLightbox.kind === "html" && safeLightbox.html
-            ? [jsx("iframe", {
-              className: "mo-preview-lightbox-iframe",
-              srcDoc: safeLightbox.html,
-              sandbox: "",
-              title: safeLightbox.alt || safeLightbox.label || "Option preview",
-              style: safeLightbox.aspectRatio ? { aspectRatio: safeLightbox.aspectRatio } : undefined,
-            }, "lb-iframe")]
-            : [jsx("img", {
-              className: "mo-preview-lightbox-img",
-              src: safeLightbox.src,
-              alt: safeLightbox.alt || safeLightbox.label || "",
-            }, "lb-img")]),
-          ...(safeLightbox.caption
+          jsx("div", {
+            className: "mo-preview-lightbox-topbar",
+            children: [
+              ...(lightboxHasGallery
+                ? [jsx("span", {
+                  className: "mo-preview-lightbox-counter",
+                  "data-t3-pill-lightbox-counter": "true",
+                  children: pillCopy.galleryCounter(safeLightbox.index + 1, safeLightbox.items.length),
+                }, "lb-counter")]
+                : [jsx("span", { className: "mo-preview-lightbox-spacer" }, "lb-spacer")]),
+              ...(safeLightbox.label && safeLightbox.label !== safeLightbox.caption
+                ? [jsx("span", {
+                  className: "mo-preview-lightbox-title",
+                  title: safeLightbox.label,
+                  children: safeLightbox.label,
+                }, "lb-title")]
+                : []),
+              jsx("button", {
+                ref: lightboxCloseBtnRef,
+                type: "button",
+                className: "mo-preview-lightbox-close",
+                "aria-label": pillCopy.galleryClose,
+                title: pillCopy.galleryClose,
+                onClick: (event) => {
+                  event?.stopPropagation?.();
+                  setLightbox(null);
+                },
+                children: "×",
+              }, "lb-close"),
+            ],
+          }, "lb-top"),
+          jsx("div", {
+            className: "mo-preview-lightbox-stage",
+            children: [
+              ...(lightboxHasGallery
+                ? [jsx("button", {
+                  ref: lightboxPrevBtnRef,
+                  type: "button",
+                  className: "mo-preview-lightbox-nav is-prev",
+                  "aria-label": pillCopy.galleryPrev,
+                  title: pillCopy.galleryPrev,
+                  "data-t3-pill-lightbox-prev": "true",
+                  onClick: (event) => stepLightbox(-1, event),
+                  children: "‹",
+                }, "lb-prev")]
+                : []),
+              ...(safeLightbox.kind === "html" && safeLightbox.html
+                ? [jsx("iframe", {
+                  className: "mo-preview-lightbox-iframe",
+                  srcDoc: safeLightbox.html,
+                  sandbox: "",
+                  title: safeLightbox.alt || safeLightbox.label || "Option preview",
+                  style: safeLightbox.aspectRatio ? { aspectRatio: safeLightbox.aspectRatio } : undefined,
+                }, "lb-iframe")]
+                : [jsx("img", {
+                  className: "mo-preview-lightbox-img",
+                  src: safeLightbox.src,
+                  alt: safeLightbox.alt || safeLightbox.label || "",
+                }, "lb-img")]),
+              ...(lightboxHasGallery
+                ? [jsx("button", {
+                  ref: lightboxNextBtnRef,
+                  type: "button",
+                  className: "mo-preview-lightbox-nav is-next",
+                  "aria-label": pillCopy.galleryNext,
+                  title: pillCopy.galleryNext,
+                  "data-t3-pill-lightbox-next": "true",
+                  onClick: (event) => stepLightbox(1, event),
+                  children: "›",
+                }, "lb-next")]
+                : []),
+            ],
+          }, "lb-stage"),
+          ...(safeLightbox.caption || lightboxHasGallery
             ? [jsx("div", {
-              className: "mo-preview-lightbox-caption",
-              children: safeLightbox.caption,
-            }, "lb-cap")]
+              className: "mo-preview-lightbox-footer",
+              children: [
+                ...(safeLightbox.caption
+                  ? [jsx("div", {
+                    className: "mo-preview-lightbox-caption",
+                    children: safeLightbox.caption,
+                  }, "lb-cap")]
+                  : []),
+                ...(lightboxHasGallery
+                  ? [jsx("div", {
+                    className: "mo-preview-lightbox-dots",
+                    role: "tablist",
+                    "aria-label": pillCopy.galleryLabel,
+                    children: safeLightbox.items.map((thumb, tIdx) => jsx("button", {
+                      type: "button",
+                      role: "tab",
+                      "aria-selected": tIdx === safeLightbox.index ? "true" : "false",
+                      "aria-label": pillCopy.galleryCounter(tIdx + 1, safeLightbox.items.length),
+                      className: `mo-preview-lightbox-dot${tIdx === safeLightbox.index ? " is-active" : ""}`,
+                      onClick: (event) => {
+                        event?.stopPropagation?.();
+                        event?.preventDefault?.();
+                        setLightbox((prev) => {
+                          if (!prev || !Array.isArray(prev.items)) return prev;
+                          const nextItem = prev.items[tIdx];
+                          return nextItem ? { ...prev, ...nextItem, index: tIdx, items: prev.items } : prev;
+                        });
+                      },
+                    }, `lb-dot-${tIdx}`)),
+                  }, "lb-dots")]
+                  : []),
+              ],
+            }, "lb-footer")]
             : []),
         ],
       }, "lb-card"),

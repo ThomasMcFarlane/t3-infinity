@@ -113,6 +113,22 @@ export function collectAuthorizedMediaEntries(
   origin: string,
   options: { promptIndex: number },
 ): Media[];
+export type OrderedPromptMediaItem = {
+  kind: "image" | "video" | "audio";
+  url: string;
+  poster_url: string | null;
+  caption: string;
+  alt: string;
+  label: string;
+  aspect_ratio: string | null;
+  duration_seconds?: number;
+  raw: Record<string, unknown>;
+};
+export function collectOrderedPromptMediaItems(
+  q: Question,
+  origin: string,
+  options?: { promptIndex?: number | null },
+): OrderedPromptMediaItem[];
 interface Expiry {
   expiresAt?: string | number;
   expires_at?: string | number;
@@ -120,6 +136,9 @@ interface Expiry {
 }
 export interface Question extends Task, Expiry {
   prompts?: Prompt[];
+  draft_answers?: Record<string, { selected_option_ids?: string[]; selected_labels?: string[]; free_text?: string } | null> | null;
+  draft_updated_at?: string | number | null;
+  draftUpdatedAt?: string | number | null;
   host_context?: {
     kind?: string;
     chat_key?: string;
@@ -330,6 +349,7 @@ export function buildApprovalAnswerBody(
   },
 ): unknown;
 export const DEFAULT_DRAFT_SAVE_DEBOUNCE_MS: number;
+export function canSyncApprovalReasonDraftToServer(question: Question): boolean;
 export function resolveApprovalOptions(
   question: Question,
 ): {

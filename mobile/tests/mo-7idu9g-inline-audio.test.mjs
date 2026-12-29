@@ -45,7 +45,13 @@ test("mo-7idu9g: QuestionMedia and QuestionDetail render inline audio for prompt
   const qm = readFileSync(join(infinityDir, "QuestionMedia.tsx"), "utf8");
   assert.match(qm, /extractPromptAudioMedia/);
   assert.match(qm, /<InlineAudioPlayer\b/);
-  assert.match(qm, /\.filter\(\(entry\) => entry\.kind !== "audio"\)/);
+  assert.ok(
+    /\.filter\(\(\w+\)\s*=>\s*\w+\.kind\s*!==\s*"audio"\)/.test(qm) ||
+      (/\.filter\(\(\w+\)\s*=>\s*\w+\.kind\s*===\s*"image"(?:\s|&&|\))/.test(qm) &&
+        /\.filter\(\(\w+\)\s*=>\s*\w+\.kind\s*===\s*"video"(?:\s|&&|\))/.test(qm)),
+    "QuestionMedia.tsx must exclude audio entries from image/video rendering",
+  );
+  assert.match(qm, /videoEntries\.map\(\(entry\)\s*=>\s*\(\s*<Attachment\b/);
 
   const qd = readFileSync(join(infinityDir, "QuestionDetail.tsx"), "utf8");
   assert.match(qd, /extractOptionAudioPreview/);

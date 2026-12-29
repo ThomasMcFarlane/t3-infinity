@@ -25,7 +25,14 @@ import {
 import { Asked, QuestionText, ThreadLink } from "./QuestionText";
 import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { useInlineVoiceDock } from "../voice-input/GlobalVoiceInputControl";
-import { isMomentoApiIconUrl, MOMENTO_ORIGIN, useMomento } from "./useMomento";
+import {
+  getMomentoSnapshot,
+  hasMomentoSynced,
+  isMomentoApiIconUrl,
+  MOMENTO_ORIGIN,
+  subscribeMomento,
+  useMomento,
+} from "./useMomento";
 import {
   clearPendingNotificationTarget,
   consumePendingNotificationTarget,
@@ -55,7 +62,7 @@ import {
   type Tab,
   type ThreadWorkingLatch,
 } from "./attention";
-import { Choice, QuestionDetail, expired } from "./QuestionDetail";
+import { Choice, pruneApprovalReasonDrafts, QuestionDetail, expired } from "./QuestionDetail";
 import { PillBar, ReadyForTestIcon } from "./PillBar";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { getPillCopy } from "./pillI18n";
@@ -144,6 +151,16 @@ function RowStatusDot({ color }: { color: string }) {
 
 export function InfinityPill(props: Props) {
   const { questions, feed, paused, retrying, focused, refresh, resolve, projectIcons: hookProjectIcons } = useMomento(props);
+  const globalMomentoSnapshot = useSyncExternalStore(subscribeMomento, getMomentoSnapshot);
+  useEffect(() => {
+    if (!hasMomentoSynced()) return;
+    const openIds = new Set(
+      globalMomentoSnapshot.questions
+        .filter((q) => !expired(q))
+        .map((q) => q.id),
+    );
+    pruneApprovalReasonDrafts(openIds);
+  }, [globalMomentoSnapshot.questions]);
   const t3Projects = useProjects();
   const canonicalProjectGroupIndex = useMemo(
     () => buildCanonicalProjectIconGroupIndex(t3Projects),
