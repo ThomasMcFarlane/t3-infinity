@@ -9535,7 +9535,7 @@ export function NativeBottomPill({
     collectProject(projectKey);
     collectProject(feedState.project);
     for (const q of scopedQuestionsAll) collectProject(q?.project ?? projectKey);
-    for (const h of enrichedHostApprovals) collectProject(h?.projectKey);
+    for (const h of allEnrichedHostApprovals) collectProject(h?.projectKey);
     for (const t of activeTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
     for (const t of waitingTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
     if (needed.size === 0) return undefined;
@@ -9591,7 +9591,7 @@ export function NativeBottomPill({
         }
       }
     };
-  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, enrichedHostApprovals, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
+  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, allEnrichedHostApprovals, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
 
   // Clear expandedInputId when the selected question resolves (never during initial load
   // while a pending direct-open target is waiting for pill data).

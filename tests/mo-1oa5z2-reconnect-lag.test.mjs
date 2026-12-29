@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { createTrialPendingAtom } from "../src/pending-requests.js";
+import { NativeBottomPill } from "../src/native-bottom-pill.mjs";
 import {
   ComposerWidgetSlot,
   MAX_CONCURRENT_FAVICON_SUBS,
@@ -1399,4 +1400,63 @@ test("mo-1oa5z2 R2: favicon coordinator recovers on reconnect, drains queued syn
     pane2.unmount();
     resolvedByPane.clear();
   }
+});
+
+test("mo-1oa5z2 R3: NativeBottomPill icon fetch effect uses memoized allEnrichedHostApprovals and does not re-fetch failing icons across re-renders", async () => {
+  const jsx = (type, props) => ({ type, props });
+  const harness = createFakeReactHarness();
+  let fetchCalls = 0;
+  const fakeClient = {
+    async fetchProjectIconDataUri(_url, signal) {
+      fetchCalls += 1;
+      await new Promise((r) => setTimeout(r, 5));
+      if (signal?.aborted) throw new Error("Aborted");
+      throw new Error("HTTP 503");
+    },
+    async listOpenQuestions() {
+      return [];
+    },
+    async listIssues() {
+      return [];
+    },
+  };
+  const hostApprovals = [
+    {
+      requestId: "req-1",
+      threadId: "t-1",
+      environmentId: "hq0",
+      projectKey: "DynacomSolutions/.cluster",
+      title: "SSH approval",
+      expiresAt: Date.now() + 60_000,
+    },
+  ];
+  const baseProps = {
+    React: harness.React,
+    jsx,
+    apiClient: fakeClient,
+    disableLiveUpdates: true,
+    hostApprovals,
+    context: {
+      scope: "inbox",
+      environmentId: "hq0",
+      threadId: "t-1",
+      chatKey: "hq0:t-1",
+      projectKey: "DynacomSolutions/.cluster",
+      projectIcons: {
+        "DynacomSolutions/.cluster": "/api/v1/projects/DynacomSolutions/.cluster/icon",
+      },
+    },
+  };
+
+  // Render repeatedly (simulating unrelated re-renders / clock ticks) while icon fetches fail with 503.
+  for (let i = 0; i < 6; i += 1) {
+    harness.render(() => NativeBottomPill(baseProps));
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(
+    fetchCalls,
+    1,
+    `Expected exactly 1 fetchProjectIconDataUri call across 6 re-renders with stable hostApprovals, got ${fetchCalls}`,
+  );
+  harness.unmount();
 });
