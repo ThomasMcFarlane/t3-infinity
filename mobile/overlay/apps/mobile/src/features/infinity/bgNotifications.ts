@@ -19,6 +19,11 @@ interface T3BgNotificationsNativeModule {
   startService(): boolean;
   stopService(): boolean;
   isServiceRunning(): boolean;
+  consumeInitialNotificationTap?(): Record<string, string> | null;
+  addListener?(
+    eventName: "onNotificationTap",
+    listener: (payload: Record<string, string>) => void,
+  ): { remove(): void };
 }
 
 const nativeModule =
@@ -144,5 +149,41 @@ export function stopBgNotifications(): void {
     nativeModule.stopService();
   } catch {
     // Non-fatal.
+  }
+}
+
+export function consumeInitialBgNotificationTap(): Record<string, string> | null {
+  if (!nativeModule || typeof nativeModule.consumeInitialNotificationTap !== "function") {
+    return null;
+  }
+  try {
+    const payload = nativeModule.consumeInitialNotificationTap();
+    return payload && typeof payload === "object" ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeBgNotificationTap(
+  listener: (payload: Record<string, string>) => void,
+): () => void {
+  if (!nativeModule || typeof nativeModule.addListener !== "function") {
+    return () => {};
+  }
+  try {
+    const sub = nativeModule.addListener("onNotificationTap", (payload) => {
+      if (payload && typeof payload === "object") {
+        listener(payload);
+      }
+    });
+    return () => {
+      try {
+        sub?.remove?.();
+      } catch {
+        // Non-fatal.
+      }
+    };
+  } catch {
+    return () => {};
   }
 }

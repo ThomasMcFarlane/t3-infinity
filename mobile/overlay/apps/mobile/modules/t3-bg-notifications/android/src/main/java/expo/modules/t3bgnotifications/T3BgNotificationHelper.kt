@@ -27,6 +27,8 @@ object T3BgNotificationHelper {
   const val CHANNEL_PROMPTS = "infinity-prompts"
 
   const val FOREGROUND_NOTIFICATION_ID = 0x5433_4247
+  const val ACTION_INFINITY_NOTIFICATION_TAP = "expo.modules.t3bgnotifications.ACTION_NOTIFICATION_TAP"
+  const val EXTRA_FROM_BG_NOTIFICATION = "t3_from_bg_notification"
   private const val APP_SCHEME = "t3infinity"
   private val SAFE_DEEP_LINK_REGEX = Regex("^/threads/[^/]+/[^/]+$")
 
@@ -198,6 +200,9 @@ object T3BgNotificationHelper {
     approvalId: String? = null,
     environmentId: String? = null,
     threadId: String? = null,
+    tab: String? = null,
+    itemKind: String? = null,
+    sourceThreadId: String? = null,
     config: BgConfigSnapshot = T3BgConfigStore.readConfig(context),
   ): Boolean {
     if (!T3BgConfigStore.recordSeenIfNew(context, canonicalId)) {
@@ -212,6 +217,18 @@ object T3BgNotificationHelper {
 
     ensureChannels(context, config.locale)
     val channelId = channelIdForCategory(category)
+    val resolvedTab = when (tab?.trim()?.lowercase()) {
+      "approvals", "approval" -> "approvals"
+      "questions", "question", "input" -> "questions"
+      else -> if (category == "approvals") "approvals" else "questions"
+    }
+    val resolvedItemKind = when (itemKind?.trim()?.lowercase()) {
+      "approval" -> "approval"
+      "sign_off", "sign-off", "ready_for_test" -> "sign_off"
+      "question" -> "question"
+      else -> if (resolvedTab == "approvals") "approval" else "question"
+    }
+    val resolvedSourceThreadId = sourceThreadId?.takeIf { it.isNotBlank() } ?: threadId?.takeIf { it.isNotBlank() }
     val launchIntent = buildTapIntent(
       context = context,
       canonicalId = canonicalId,
@@ -221,6 +238,9 @@ object T3BgNotificationHelper {
       approvalId = approvalId,
       environmentId = environmentId,
       threadId = threadId,
+      tab = resolvedTab,
+      itemKind = resolvedItemKind,
+      sourceThreadId = resolvedSourceThreadId,
     )
     val requestCode = canonicalId.hashCode()
     val pendingIntent = if (launchIntent != null) {
@@ -268,23 +288,37 @@ object T3BgNotificationHelper {
     approvalId: String?,
     environmentId: String?,
     threadId: String?,
+    tab: String,
+    itemKind: String,
+    sourceThreadId: String?,
   ): Intent? {
-    val cleanDeepLink = deepLink?.trim()
-    val intent = if (cleanDeepLink != null && SAFE_DEEP_LINK_REGEX.matches(cleanDeepLink)) {
-      Intent(Intent.ACTION_VIEW, Uri.parse("$APP_SCHEME:/$cleanDeepLink")).apply {
-        setPackage(context.packageName)
-      }
-    } else {
-      context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return null
-    }
+    val cleanDeepLink = deepLink?.trim()?.takeIf { isSafeThreadDeepLink(it) }
+    val intent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return null
+    intent.action = ACTION_INFINITY_NOTIFICATION_TAP
+    intent.data = null
     intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+    intent.putExtra(EXTRA_FROM_BG_NOTIFICATION, true)
     intent.putExtra("canonicalId", canonicalId)
     intent.putExtra("category", category)
+    intent.putExtra("tab", tab)
+    intent.putExtra("itemKind", itemKind)
+    if (cleanDeepLink != null) intent.putExtra("deepLink", cleanDeepLink)
     if (!questionId.isNullOrBlank()) intent.putExtra("questionId", questionId)
     if (!approvalId.isNullOrBlank()) intent.putExtra("approvalId", approvalId)
     if (!environmentId.isNullOrBlank()) intent.putExtra("environmentId", environmentId)
     if (!threadId.isNullOrBlank()) intent.putExtra("threadId", threadId)
+    if (!sourceThreadId.isNullOrBlank()) intent.putExtra("sourceThreadId", sourceThreadId)
     return intent
+  }
+
+  private fun isSafeThreadDeepLink(value: String): Boolean {
+    if (!SAFE_DEEP_LINK_REGEX.matches(value)) return false
+    val parts = value.split("/")
+    if (parts.size != 4) return false
+    val envSeg = parts[2]
+    val threadSeg = parts[3]
+    if (envSeg == "." || envSeg == ".." || threadSeg == "." || threadSeg == "..") return false
+    return true
   }
 
   private fun resolveSmallIconRes(context: Context): Int {

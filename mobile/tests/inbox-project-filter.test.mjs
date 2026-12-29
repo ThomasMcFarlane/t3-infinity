@@ -354,3 +354,78 @@ test("B1: matched T3 project with no favicon falls back to Momento project.iconU
   // Must pass `fallback` constructed from project.iconUrl before monogram.
   assert.match(pickerSource, /<MatchedT3ProjectAvatar[\s\S]*fallback=\{fallback\}/);
 });
+
+test("mo-064j5y (R2-B3): active project filter keeps pinned deep-link item open until drawer closes or navigates back", () => {
+  const pillSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InfinityPill.tsx"),
+    "utf8",
+  );
+  assert.match(pillSource, /const \[pinnedDeepLinkTarget, setPinnedDeepLinkTarget\] = useState/);
+  assert.match(pillSource, /matchesDeepLinkRow\(row, pendingTarget\)/);
+  assert.match(pillSource, /drawer\?\.selected \? matchesDeepLinkRow\(row, pinnedDeepLinkTarget\) : false/);
+  assert.match(pillSource, /setPinnedDeepLinkTarget\(\{\s*questionId: consumed\.questionId,/);
+
+  // Behavioural state-machine simulation matching InfinityPill displayRows + reconcile + close/back.
+  const activeSelectedProjects = ["orgA/allowed"];
+  const rows = [
+    { id: "question:q-allowed", tab: "input", project: "orgA/allowed" },
+    { id: "question:q-excluded", tab: "input", project: "orgB/excluded" },
+    { id: "approval:appr-excluded", tab: "approval", project: "orgB/excluded" },
+  ];
+  const matchesDeepLinkRow = (row, target) => {
+    if (!target) return false;
+    if (row.id === `question:${target.questionId}`) return true;
+    if (target.approvalId) {
+      return (
+        row.id === `approval:${target.approvalId}` ||
+        row.id === `host:${target.approvalId}` ||
+        row.id === `question:${target.approvalId}`
+      );
+    }
+    return false;
+  };
+  const computeDisplayRows = (pendingTarget, pinnedDeepLinkTarget, drawer) =>
+    rows.filter((row) => {
+      if (row.tab !== "input" && row.tab !== "approval") return true;
+      if (
+        matchesDeepLinkRow(row, pendingTarget) ||
+        (drawer?.selected ? matchesDeepLinkRow(row, pinnedDeepLinkTarget) : false)
+      ) {
+        return true;
+      }
+      return matchesSelectedProjects(row.project, activeSelectedProjects);
+    });
+
+  // 1. Deep-link arrives for excluded project -> visible while pending.
+  let pendingTarget = { questionId: "q-excluded", approvalId: null };
+  let pinnedDeepLinkTarget = null;
+  let drawer = null;
+  assert.ok(computeDisplayRows(pendingTarget, pinnedDeepLinkTarget, drawer).some((r) => r.id === "question:q-excluded"));
+
+  // 2. Pending target is consumed -> pinnedDeepLinkTarget keeps the selected drawer item visible.
+  pinnedDeepLinkTarget = { questionId: pendingTarget.questionId, approvalId: pendingTarget.approvalId };
+  pendingTarget = null;
+  drawer = { tab: "input", selected: "question:q-excluded" };
+  let display = computeDisplayRows(pendingTarget, pinnedDeepLinkTarget, drawer);
+  assert.ok(display.some((r) => r.id === "question:q-excluded"), "pinned item must remain visible after consume");
+
+  // 3. Approval-only deep-link target is also preserved.
+  const apprRows = computeDisplayRows(
+    null,
+    { questionId: "appr-excluded", approvalId: "appr-excluded" },
+    { tab: "approval", selected: "approval:appr-excluded" },
+  );
+  assert.ok(apprRows.some((r) => r.id === "approval:appr-excluded"), "pinned approval must remain visible after consume");
+
+  // 4. User navigates back to list -> exemption clears and excluded item is filtered out again.
+  pinnedDeepLinkTarget = null;
+  drawer = { tab: "input" };
+  display = computeDisplayRows(pendingTarget, pinnedDeepLinkTarget, drawer);
+  assert.equal(display.some((r) => r.id === "question:q-excluded"), false, "exemption must clear when back to list");
+
+  // 5. Closing drawer also clears exemption.
+  pinnedDeepLinkTarget = null;
+  drawer = null;
+  display = computeDisplayRows(pendingTarget, pinnedDeepLinkTarget, drawer);
+  assert.equal(display.some((r) => r.id === "question:q-excluded"), false, "exemption must clear on close");
+});

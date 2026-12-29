@@ -1,11 +1,109 @@
 package expo.modules.t3bgnotifications
 
+import android.content.Intent
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
 class T3BgNotificationsModule : Module() {
+  private var initialTapPayload: Map<String, String>? = null
+  private var initialTapConsumed = false
+  private var lastHandledIntentIdentity: String? = null
+
+  private fun extractTapPayload(intent: Intent?): Map<String, String>? {
+    if (intent == null) return null
+    val isBgNotif =
+      intent.action == T3BgNotificationHelper.ACTION_INFINITY_NOTIFICATION_TAP ||
+        intent.getBooleanExtra(T3BgNotificationHelper.EXTRA_FROM_BG_NOTIFICATION, false)
+    if (!isBgNotif) return null
+
+    val payload = LinkedHashMap<String, String>()
+    val keys = arrayOf(
+      "canonicalId",
+      "category",
+      "tab",
+      "itemKind",
+      "questionId",
+      "approvalId",
+      "environmentId",
+      "threadId",
+      "sourceThreadId",
+      "deepLink",
+    )
+    for (key in keys) {
+      val value = intent.getStringExtra(key)?.trim()
+      if (!value.isNullOrEmpty()) {
+        payload[key] = value
+      }
+    }
+    if (payload.isEmpty()) return null
+    return payload
+  }
+
+  private fun intentDedupKey(intent: Intent, payload: Map<String, String>): String {
+    val canonical = payload["canonicalId"] ?: payload["questionId"] ?: payload["approvalId"] ?: ""
+    val extra = intent.getStringExtra("sourceThreadId") ?: ""
+    return "${intent.action}|$canonical|$extra"
+  }
+
+  private fun captureIntent(
+    intent: Intent?,
+    emitEvent: Boolean,
+    storeIfUnconsumed: Boolean = !emitEvent,
+  ) {
+    val payload = extractTapPayload(intent) ?: return
+    val dedupKey = intent?.let { intentDedupKey(it, payload) }
+    if (dedupKey != null && dedupKey == lastHandledIntentIdentity && !emitEvent) {
+      return
+    }
+    lastHandledIntentIdentity = dedupKey
+    if (storeIfUnconsumed) {
+      initialTapPayload = payload
+      initialTapConsumed = false
+    }
+    if (emitEvent) {
+      sendEvent("onNotificationTap", payload)
+    }
+    // Clear the flag on the consumed intent so configuration changes do not replay it.
+    intent?.removeExtra(T3BgNotificationHelper.EXTRA_FROM_BG_NOTIFICATION)
+    if (intent?.action == T3BgNotificationHelper.ACTION_INFINITY_NOTIFICATION_TAP) {
+      intent.action = Intent.ACTION_MAIN
+    }
+  }
+
   override fun definition() = ModuleDefinition {
     Name("T3BgNotifications")
+
+    Events("onNotificationTap")
+
+    OnCreate {
+      captureIntent(appContext.currentActivity?.intent, emitEvent = false)
+    }
+
+    OnActivityEntersForeground {
+      // Activity recreation while the process stays alive does not re-run OnCreate;
+      // both store (for late-attaching JS) and emit (for already-mounted JS).
+      captureIntent(
+        appContext.currentActivity?.intent,
+        emitEvent = true,
+        storeIfUnconsumed = true,
+      )
+    }
+
+    OnNewIntent { intent ->
+      captureIntent(intent, emitEvent = true)
+    }
+
+    Function("consumeInitialNotificationTap") {
+      if (initialTapPayload == null) {
+        val currentIntent = appContext.currentActivity?.intent
+        captureIntent(currentIntent, emitEvent = false)
+      }
+      if (initialTapConsumed) return@Function null
+      val payload = initialTapPayload ?: return@Function null
+      initialTapConsumed = true
+      initialTapPayload = null
+      payload
+    }
 
     Function("configure") { config: Map<String, Any?> ->
       val context = appContext.reactContext ?: appContext.currentActivity ?: return@Function false

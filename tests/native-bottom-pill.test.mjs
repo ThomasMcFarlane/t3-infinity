@@ -9822,6 +9822,159 @@ test("mo-ehbysv R1: moq- approval opens Approvals tab detail view even if event 
   host.cleanup();
 });
 
+test("mo-064j5y: desktop notification tap opens exact item on Inbox pill regardless of sourceThreadId", () => {
+  const host = makeStatefulReact();
+  const qInbox = {
+    id: "moq-inbox-tap",
+    title: "Choose deployment window",
+    status: "open",
+    prompts: [{ id: "p1", prompt: "When?", options: [{ id: "o1", label: "Now" }] }],
+  };
+  const fakeClient = {
+    async listQuestions() { return [qInbox]; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+  };
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey: "hq0:inbox-main", threadId: "inbox-main", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: false,
+      initialQuestions: [qInbox],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return t;
+  };
+
+  let tree = render();
+  requestOpenPillItem({
+    questionId: "moq-inbox-tap",
+    tab: "questions",
+    itemKind: "question",
+    sourceThreadId: "other-worker-thread",
+    environmentId: "hq1",
+    title: "Choose deployment window",
+  });
+  tree = render();
+  assert.equal(tree.props["data-expanded"], "true");
+  const popover = findOne(tree, (n) => n.props?.["data-t3-pill-popover"] === "true");
+  assert.ok(popover);
+  assert.equal(popover.props["data-t3-pill-active-tab"], "input");
+  host.cleanup();
+});
+
+test("mo-064j5y: desktop notification tap ignores mismatched sourceThreadId on non-Inbox pill", () => {
+  const host = makeStatefulReact();
+  const qThread = {
+    id: "moq-thread-tap",
+    title: "Confirm migration",
+    status: "open",
+    chat_key: "hq0:thread-a",
+    thread_key: "hq0:thread-a",
+    prompts: [{ id: "p1", prompt: "Proceed?", options: [{ id: "o1", label: "Yes" }] }],
+  };
+  const fakeClient = {
+    async listQuestions() { return [qThread]; },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+  };
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey: "hq0:thread-a", threadId: "thread-a", environmentId: "hq0", scope: "thread" },
+      initialExpanded: false,
+      initialQuestions: [qThread],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return t;
+  };
+
+  let tree = render();
+  requestOpenPillItem({
+    questionId: "moq-thread-tap",
+    tab: "questions",
+    itemKind: "question",
+    sourceThreadId: "thread-b",
+    environmentId: "hq0",
+    title: "Confirm migration",
+  });
+  tree = render();
+  assert.equal(tree.props["data-expanded"], "false");
+  host.cleanup();
+});
+
+test("mo-064j5y (R2-B2): desktop Inbox pill preserves cross-thread deferred tap until questions load", async () => {
+  const host = makeStatefulReact();
+  let resolveQuestions;
+  const qDeferred = {
+    id: "moq-deferred-inbox",
+    title: "Deferred cross-thread question",
+    status: "open",
+    chat_key: "hq1:worker-b",
+    thread_key: "hq1:worker-b",
+    prompts: [{ id: "p1", prompt: "Ship it?", options: [{ id: "o1", label: "Yes" }] }],
+  };
+  const fakeClient = {
+    listQuestions() {
+      return new Promise((resolve) => {
+        resolveQuestions = resolve;
+      });
+    },
+    async listIssues() { return []; },
+    startLiveUpdates() { return () => {}; },
+  };
+  const render = () => {
+    host.reset();
+    const t = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      context: { chatKey: "hq0:inbox-main", threadId: "inbox-main", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: false,
+      disableLiveUpdates: false,
+    });
+    host.flush();
+    return t;
+  };
+
+  let tree = render();
+  // Cross-thread tap fires BEFORE questions have loaded.
+  requestOpenPillItem({
+    questionId: "moq-deferred-inbox",
+    chatKey: "hq1:worker-b",
+    tab: "questions",
+    itemKind: "question",
+    sourceThreadId: "worker-b",
+    environmentId: "hq1",
+    title: "Deferred cross-thread question",
+  });
+  tree = render();
+  assert.equal(tree ? tree.props["data-expanded"] : "false", "false", "must wait silently while questions load");
+
+  // Questions finish loading asynchronously -> Inbox pill MUST open the deferred target.
+  resolveQuestions([qDeferred]);
+  await new Promise((r) => setTimeout(r, 10));
+  tree = render();
+  tree = render();
+  assert.ok(tree, "Inbox pill must render after deferred question loads");
+  assert.equal(tree.props["data-expanded"], "true", "Inbox pill must open deferred cross-thread item after load");
+  const popover = findOne(tree, (n) => n.props?.["data-t3-pill-popover"] === "true");
+  assert.ok(popover, "popover must be rendered");
+  assert.equal(popover.props["data-t3-pill-active-tab"], "input");
+  host.cleanup();
+});
+
 test("mo-ehbysv R1/R2: current-thread sidebar jump opens item detail, waits for late-mount highlight, and persists highlight across re-renders", () => {
   cancelTranscriptJump();
   const prevDoc = globalThis.document;

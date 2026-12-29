@@ -11,34 +11,53 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
 import { environmentShell } from "../../state/shell";
 import { searchThreadShellsAtom } from "../../state/threads";
-import { isApprovalQuestion, isQuestionExpired } from "./momento-api-client.mjs";
-import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
+import {
+  isApprovalQuestion,
+  isQuestionExpired,
+  isReadyForTestQuestion,
+} from "./momento-api-client.mjs";
+import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   NOTIFICATION_CHANNELS,
   createNotificationEngine,
+  createPendingDeepLinkStore,
   ingestLiveEnvironmentThreadShells,
   momentoPausedToCandidate,
   momentoQuestionToCandidate,
   normalizeNotificationPreferences,
+  parseNotificationTapPayload,
   readAutoPromptAttempted,
   resolveNotificationLocale,
+  resolveNotificationTapDestination,
   shouldAutoPromptNotificationPermission,
+  type InboxThreadRef,
   type NotificationCandidate,
   type NotificationCategory,
   type NotificationDispatch,
   type NotificationLocale,
   type NotificationPreferences,
   type NotificationPreferencesPatch,
+  type PendingNotificationTarget,
   type StoredInfinityNotifications,
 } from "./notifications";
-import { getMomentoSnapshot, hasMomentoSynced, MOMENTO_ORIGIN, subscribeMomento } from "./useMomento";
+import {
+  client as momentoClient,
+  getMomentoSnapshot,
+  hasMomentoSynced,
+  MOMENTO_ORIGIN,
+  refreshMomento,
+  subscribeMomento,
+  upsertMomentoQuestion,
+} from "./useMomento";
 import {
   clearBgNotificationsAuthPaused,
   configureBgNotifications,
+  consumeInitialBgNotificationTap,
   pushSeenIdsToNative,
   startBgNotificationsIfAllowed,
   stopBgNotifications,
+  subscribeBgNotificationTap,
   syncSeenIdsFromNative,
 } from "./bgNotifications";
 
@@ -57,6 +76,325 @@ export type NotificationPermissionSnapshot = {
 // Single unified notification engine across Momento and all T3 environments so
 // an item surfaced in both never notifies twice.
 const engine = createNotificationEngine();
+
+export const pendingDeepLinkStore = createPendingDeepLinkStore();
+
+export function getPendingNotificationTarget(): PendingNotificationTarget | null {
+  return pendingDeepLinkStore.getSnapshot();
+}
+
+export function peekPendingNotificationTarget(): PendingNotificationTarget | null {
+  return pendingDeepLinkStore.peek();
+}
+
+export function consumePendingNotificationTarget(
+  questionId?: string,
+): PendingNotificationTarget | null {
+  return pendingDeepLinkStore.consume(questionId);
+}
+
+export function clearPendingNotificationTarget(): void {
+  pendingDeepLinkStore.clear();
+}
+
+export function subscribePendingNotificationTarget(listener: () => void): () => void {
+  return pendingDeepLinkStore.subscribe(listener);
+}
+
+export function findInboxThread(
+  threads: ReadonlyArray<{
+    readonly environmentId?: string | null;
+    readonly id?: string | null;
+    readonly title?: string | null;
+    readonly archivedAt?: string | null;
+    readonly updatedAt?: string | null;
+  }>,
+): InboxThreadRef | null {
+  let best: { ref: InboxThreadRef; updatedAt: string } | null = null;
+  for (const thread of threads) {
+    if (typeof thread.archivedAt === "string" && thread.archivedAt.trim()) continue;
+    const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
+    const threadId = typeof thread.id === "string" ? thread.id.trim() : "";
+    if (!envId || !threadId) continue;
+    if (deriveWidgetScope({ threadTitle: thread.title }) !== "inbox") continue;
+    const updatedAt = typeof thread.updatedAt === "string" ? thread.updatedAt : "";
+    if (!best || updatedAt > best.updatedAt) {
+      best = { ref: { environmentId: envId, threadId }, updatedAt };
+    }
+  }
+  return best ? best.ref : null;
+}
+
+const TAP_RESOLUTION_WAIT_TIMEOUT_MS = 5_000;
+const BG_TAP_DEDUP_WINDOW_MS = 2_000;
+
+let latestNavigationHandler: ((href: string) => void) | null = null;
+let lastBgTapDedup: { readonly key: string; readonly at: number } | null = null;
+let queuedTap: {
+  readonly payload: NonNullable<ReturnType<typeof parseNotificationTapPayload>>;
+  readonly handledResponseIds?: Set<string>;
+  readonly now?: number;
+  readonly timer: ReturnType<typeof setTimeout> | null;
+} | null = null;
+
+function buildBgTapDedupKey(raw: unknown): string | null {
+  const parsed = parseNotificationTapPayload(raw);
+  if (!parsed) return null;
+  const rawRecord = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+  const canonicalId =
+    rawRecord && typeof rawRecord.canonicalId === "string" ? rawRecord.canonicalId.trim() : "";
+  return [
+    parsed.responseId ?? "",
+    canonicalId,
+    parsed.questionId ?? "",
+    parsed.approvalId ?? "",
+    parsed.tab,
+    parsed.itemKind,
+    parsed.sourceThreadId ?? "",
+    parsed.environmentId ?? "",
+    parsed.deepLink ?? "",
+  ].join("|");
+}
+
+function shouldSkipDuplicateBgTap(raw: unknown, now = Date.now()): boolean {
+  const key = buildBgTapDedupKey(raw);
+  if (!key) return false;
+  if (
+    lastBgTapDedup &&
+    lastBgTapDedup.key === key &&
+    now - lastBgTapDedup.at >= 0 &&
+    now - lastBgTapDedup.at < BG_TAP_DEDUP_WINDOW_MS
+  ) {
+    return true;
+  }
+  lastBgTapDedup = { key, at: now };
+  return false;
+}
+
+function dispatchBgNotificationTap(payload: Record<string, string>): void {
+  if (shouldSkipDuplicateBgTap(payload)) return;
+  if (latestNavigationHandler) {
+    handleInfinityNotificationResponse(payload, latestNavigationHandler);
+    return;
+  }
+  const parsed = parseNotificationTapPayload(payload);
+  const targetKey = parsed?.questionId ?? parsed?.approvalId;
+  if (parsed && targetKey) {
+    const now = Date.now();
+    pendingDeepLinkStore.set({
+      questionId: targetKey,
+      approvalId: parsed.approvalId ?? null,
+      tab: parsed.tab,
+      itemKind: parsed.itemKind,
+      sourceThreadId: parsed.sourceThreadId ?? null,
+      environmentId: parsed.environmentId ?? null,
+      targetDeepLink: parsed.deepLink ?? null,
+      createdAt: now,
+      expiresAt: now + 30_000,
+    });
+    queuedTap = { payload: parsed, timer: null };
+    if (parsed.questionId) {
+      hydrateMissingQuestion(parsed.questionId);
+    }
+  }
+}
+
+function drainInitialBgNotificationTap(): void {
+  const initialBgTap = consumeInitialBgNotificationTap();
+  if (initialBgTap) {
+    dispatchBgNotificationTap(initialBgTap);
+  }
+}
+
+function clearQueuedTap(): void {
+  if (queuedTap?.timer) {
+    clearTimeout(queuedTap.timer);
+  }
+  queuedTap = null;
+}
+
+function hydrateMissingQuestion(questionId: string): void {
+  const hasInSnapshot = getMomentoSnapshot().questions.some((q) => q?.id === questionId);
+  if (hasInSnapshot) return;
+  if (typeof momentoClient.getQuestion === "function") {
+    const controller = new AbortController();
+    void momentoClient
+      .getQuestion(questionId, controller.signal)
+      .then((result) => {
+        if (!upsertMomentoQuestion(result)) {
+          refreshMomento();
+        }
+      })
+      .catch(() => {
+        refreshMomento();
+      });
+  } else {
+    refreshMomento();
+  }
+}
+
+function finalizeNotificationTap(
+  payload: NonNullable<ReturnType<typeof parseNotificationTapPayload>>,
+  navigate: (href: string) => void,
+  options?: {
+    readonly handledResponseIds?: Set<string>;
+    readonly now?: number;
+  },
+): boolean {
+  const handledIds = options?.handledResponseIds;
+  if (payload.responseId && handledIds?.has(payload.responseId)) {
+    return true;
+  }
+
+  const destination = readNotificationPreferences().tapDestination;
+  const threads = appAtomRegistry.get(searchThreadShellsAtom);
+  const inboxThread = Array.isArray(threads) ? findInboxThread(threads) : null;
+  const resolved = resolveNotificationTapDestination({
+    payload,
+    destination,
+    inboxThread,
+    now: options?.now,
+  });
+
+  if (resolved.pendingTarget) {
+    pendingDeepLinkStore.set(resolved.pendingTarget);
+    if (payload.questionId) {
+      hydrateMissingQuestion(payload.questionId);
+    }
+  }
+
+  if (resolved.deepLink) {
+    navigate(resolved.deepLink);
+  }
+
+  if (payload.responseId && handledIds) {
+    handledIds.add(payload.responseId);
+  }
+
+  return true;
+}
+
+function areAllEnabledEnvironmentsLive(
+  threads: ReadonlyArray<{ readonly environmentId?: string | null }>,
+): boolean {
+  const catalog = appAtomRegistry.get(environmentCatalog.catalogValueAtom);
+  if (!catalog.isReady) return false;
+  const activeIds = Array.from(enabledEnvironmentIds(catalog));
+  if (activeIds.length === 0) return true;
+  const statuses = collectEnvironmentStatuses(threads);
+  return activeIds.every((envId) => statuses.get(envId) === "live");
+}
+
+function areThreadsReadyForTapResolution(destination: "inbox" | "thread"): boolean {
+  const threads = appAtomRegistry.get(searchThreadShellsAtom);
+  if (!Array.isArray(threads)) return false;
+  if (destination === "inbox") {
+    if (findInboxThread(threads) !== null) return true;
+    // Threads have finished loading across all enabled environments and no Inbox thread exists:
+    // fall back immediately instead of waiting for the cold-launch timeout.
+    return areAllEnabledEnvironmentsLive(threads);
+  }
+  if (threads.length > 0) return true;
+  return areAllEnabledEnvironmentsLive(threads);
+}
+
+export function flushQueuedNotificationTap(force = false): boolean {
+  if (!queuedTap) return false;
+  const prefsReady = areNotificationPreferencesReady();
+  const destination = readNotificationPreferences().tapDestination;
+  const threadsReady = areThreadsReadyForTapResolution(destination);
+  if (!force && (!prefsReady || !threadsReady)) {
+    return false;
+  }
+  const pending = queuedTap;
+  clearQueuedTap();
+  const nav = latestNavigationHandler;
+  if (!nav) return false;
+  return finalizeNotificationTap(pending.payload, nav, {
+    handledResponseIds: pending.handledResponseIds,
+    now: pending.now,
+  });
+}
+
+/**
+ * Handle a tap on an Infinity / Momento notification (foreground, warm resume, or cold launch).
+ * Returns `true` when the notification carried Infinity deep-link metadata and was handled.
+ */
+export function handleInfinityNotificationResponse(
+  response: unknown,
+  navigate: (href: string) => void,
+  options?: {
+    readonly handledResponseIds?: Set<string>;
+    readonly now?: number;
+    readonly waitTimeoutMs?: number;
+  },
+): boolean {
+  const payload = parseNotificationTapPayload(response);
+  if (!payload) return false;
+  if (!payload.questionId && !payload.approvalId) return false;
+
+  latestNavigationHandler = navigate;
+
+  const handledIds = options?.handledResponseIds;
+  if (payload.responseId && handledIds?.has(payload.responseId)) {
+    return true;
+  }
+
+  const prefsReady = areNotificationPreferencesReady();
+  const destination = readNotificationPreferences().tapDestination;
+  const threadsReady = areThreadsReadyForTapResolution(destination);
+
+  if (prefsReady && threadsReady) {
+    clearQueuedTap();
+    return finalizeNotificationTap(payload, navigate, options);
+  }
+
+  // Cold launch: persist pending target immediately so focused pills see it once mounted,
+  // then wait briefly for both preferences and thread list before resolving final route.
+  const targetKey = payload.questionId ?? payload.approvalId;
+  if (targetKey) {
+    const now = options?.now ?? Date.now();
+    pendingDeepLinkStore.set({
+      questionId: targetKey,
+      approvalId: payload.approvalId ?? null,
+      tab: payload.tab,
+      itemKind: payload.itemKind,
+      sourceThreadId: payload.sourceThreadId ?? null,
+      environmentId: payload.environmentId ?? null,
+      targetDeepLink: payload.deepLink ?? null,
+      createdAt: now,
+      expiresAt: now + 30_000,
+    });
+    if (payload.questionId) {
+      hydrateMissingQuestion(payload.questionId);
+    }
+  }
+
+  clearQueuedTap();
+  const timeoutMs = options?.waitTimeoutMs ?? TAP_RESOLUTION_WAIT_TIMEOUT_MS;
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          flushQueuedNotificationTap(true);
+        }, timeoutMs)
+      : null;
+  queuedTap = {
+    payload,
+    handledResponseIds: options?.handledResponseIds,
+    now: options?.now,
+    timer,
+  };
+
+  return true;
+}
+
+export function setInfinityNotificationNavigator(navigate: ((href: string) => void) | null): void {
+  latestNavigationHandler = navigate;
+  if (navigate) {
+    drainInitialBgNotificationTap();
+    flushQueuedNotificationTap(false);
+  }
+}
 
 let permissionSnapshot: NotificationPermissionSnapshot = {
   state: Platform.OS === "android" || Platform.OS === "ios" ? "checking" : "unsupported",
@@ -310,6 +648,8 @@ export async function sendTestInfinityNotification(): Promise<
 
 const adapterDeps = {
   isApprovalQuestion: (q: unknown) => isApprovalQuestion(q as Parameters<typeof isApprovalQuestion>[0]),
+  isReadyForTestQuestion: (q: unknown) =>
+    isReadyForTestQuestion(q as Parameters<typeof isReadyForTestQuestion>[0]),
   isQuestionExpired: (q: unknown, now?: number) =>
     isQuestionExpired(q as Parameters<typeof isQuestionExpired>[0], now),
   parseT3ThreadHref,
@@ -474,7 +814,10 @@ export function startInfinityNotifications(): () => void {
       if (!envStatusUnsubs.has(envId)) {
         const unsub = appAtomRegistry.subscribe(
           environmentShell.statusAtom(envId as EnvironmentId),
-          handleThreadShellsSnapshot,
+          () => {
+            flushQueuedNotificationTap(false);
+            handleThreadShellsSnapshot();
+          },
         );
         envStatusUnsubs.set(envId, unsub);
       }
@@ -499,6 +842,7 @@ export function startInfinityNotifications(): () => void {
     if (!autoPromptAttemptedInSession) {
       void maybeAutoPrompt();
     }
+    flushQueuedNotificationTap(false);
     handleMomentoSnapshot();
     handleThreadShellsSnapshot();
   };
@@ -521,10 +865,18 @@ export function startInfinityNotifications(): () => void {
   const unsubscribeMomento = subscribeMomento(handleMomentoSnapshot);
   const unsubscribeThreads = appAtomRegistry.subscribe(
     searchThreadShellsAtom,
-    handleThreadShellsSnapshot,
+    () => {
+      flushQueuedNotificationTap(false);
+      handleThreadShellsSnapshot();
+    },
   );
+  const unsubscribeBgTap = subscribeBgNotificationTap((payload) => {
+    dispatchBgNotificationTap(payload);
+  });
+  drainInitialBgNotificationTap();
   const appStateSub = AppState.addEventListener("change", (state) => {
     if (state === "active") {
+      drainInitialBgNotificationTap();
       stopBgNotifications();
       clearBgNotificationsAuthPaused();
       syncSeenIdsFromNative(engine);
@@ -554,12 +906,14 @@ export function startInfinityNotifications(): () => void {
 
   return () => {
     disposed = true;
+    clearQueuedTap();
     unsubscribePrefs();
     unsubscribeCatalog();
     for (const unsub of envStatusUnsubs.values()) unsub();
     envStatusUnsubs.clear();
     unsubscribeMomento();
     unsubscribeThreads();
+    unsubscribeBgTap();
     appStateSub.remove();
   };
 }
