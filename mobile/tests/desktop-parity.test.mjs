@@ -303,46 +303,107 @@ test("mo-xexe5i: approval cards surface target project and top-level paired reso
   assert.equal(sameMap["Target project"], undefined);
 });
 
-test("mo-xexe5i: approval controls parsed from prompt/context JSON are submitted via buildApprovalAnswerBody", () => {
-  const payload = {
-    schema_version: 1,
-    action: "pod_raise",
-    title: "Raise resources",
-    controls: [
-      { type: "duration_select", label: "Duration", requested_seconds: 900, min_seconds: 300, max_seconds: 3600, stops: [300, 900, 1800], allow_custom: true },
-      { type: "memory_slider", label: "Memory", requested_bytes: 2 * 1024 ** 3, min_bytes: 1024 ** 3, max_bytes: 8 * 1024 ** 3 },
-      { type: "cpu_slider", label: "CPU", requested_milli: 1000, min_milli: 500, max_milli: 4000 },
-    ],
-  };
+test("mo-xexe5i: server approval controls submit granted overrides; prompt/context-only controls stay read-only", () => {
+  const realControls = [
+    { type: "duration_select", label: "Duration", requested_secs: 900, min_secs: 300, max_secs: 3600, stops: [300, 900, 1800], allow_custom: true },
+    { type: "memory_slider", label: "Memory", requested_bytes: 2 * 1024 ** 3, min_bytes: 1024 ** 3, max_bytes: 8 * 1024 ** 3 },
+    { type: "cpu_slider", label: "CPU", requested_milli: 1000, min_milli: 500, max_milli: 4000 },
+  ];
 
-  for (const question of [
-    { id: "q-ctrl-prompt", title: "Raise", prompts: [{ id: "p1", prompt: JSON.stringify(payload) }] },
-    { id: "q-ctrl-context", title: "Raise", context: JSON.stringify(payload), prompts: [{ id: "p1", prompt: "Confirm raise" }] },
-  ]) {
-    const parsed = parseApprovalCard(question);
-    const effective = resolveEffectiveApprovalQuestion(question, parsed);
-    const body = buildApprovalAnswerBody(effective, {
+  // When q.approval.controls is present, buildApprovalAnswerBody submits granted overrides
+  const serverQuestion = {
+    id: "q-ctrl-server",
+    title: "Raise resources",
+    approval: {
+      schema_version: 1,
+      action: "pod_raise",
+      title: "Raise resources",
+      controls: realControls,
+    },
+  };
+  const serverBody = buildApprovalAnswerBody(serverQuestion, {
+    decision: "approved",
+    reason: "Needed for build",
+    grantedOverrides: {
+      duration_seconds: 1800,
+      memory_bytes: 4 * 1024 ** 3,
+      cpu_millis: 2000,
+    },
+  });
+  assert.deepEqual(serverBody, {
+    approval_decision: {
       decision: "approved",
-      reason: "Needed for build",
-      grantedOverrides: {
+      granted: {
         duration_seconds: 1800,
         memory_bytes: 4 * 1024 ** 3,
         cpu_millis: 2000,
       },
-    });
-    assert.deepEqual(body, {
-      approval_decision: {
-        decision: "approved",
-        granted: {
-          duration_seconds: 1800,
-          memory_bytes: 4 * 1024 ** 3,
-          cpu_millis: 2000,
-        },
-        reason: "Needed for build",
-      },
-      answer_source: null,
-    });
+      reason: "Needed for build",
+    },
+    answer_source: null,
+  });
+
+  // Controls present ONLY in prompt/context JSON must never be synthesized into approval_decision.granted
+  const jsonOnlyPayload = {
+    schema_version: 1,
+    action: "pod_raise",
+    title: "Raise resources",
+    controls: realControls,
+  };
+  for (const question of [
+    {
+      id: "q-ctrl-prompt",
+      kind: "approval",
+      title: "Raise",
+      prompts: [{ id: "p1", prompt: JSON.stringify(jsonOnlyPayload), options: [{ id: "allow", label: "Approve" }, { id: "deny", label: "Deny" }] }],
+    },
+    {
+      id: "q-ctrl-context",
+      kind: "approval",
+      title: "Raise",
+      context: JSON.stringify(jsonOnlyPayload),
+      prompts: [{ id: "p1", prompt: "Confirm raise", options: [{ id: "allow", label: "Approve" }, { id: "deny", label: "Deny" }] }],
+    },
+  ]) {
+    const parsed = parseApprovalCard(question);
+    assert.ok(parsed.readOnlyControlRows.length === 3, "prompt/context-only controls must render as read-only rows");
+    const effective = resolveEffectiveApprovalQuestion(question, parsed);
+    assert.equal(effective, question, "must never synthesize q.approval or q.approval.controls");
+    const body = buildApprovalAnswerBody(effective, { decision: "approved", reason: "Needed for build" });
+    assert.ok(body.answers && typeof body.answers === "object", "option-based question submits normal answers");
+    assert.equal(body.approval_decision, undefined);
   }
+
+  // Server approval WITHOUT controls submits approval_decision with empty granted even if prompt JSON has controls
+  const serverNoControls = {
+    id: "q-srv-no-ctrl",
+    title: "Raise",
+    approval: { schema_version: 1, action: "pod_raise" },
+    prompts: [{ id: "p1", prompt: JSON.stringify(jsonOnlyPayload) }],
+  };
+  const parsedNoCtrl = parseApprovalCard(serverNoControls);
+  assert.equal(parsedNoCtrl.readOnlyControlRows.length, 3);
+  assert.equal(resolveEffectiveApprovalQuestion(serverNoControls, parsedNoCtrl), serverNoControls);
+  const noCtrlBody = buildApprovalAnswerBody(serverNoControls, {
+    decision: "approved",
+    grantedOverrides: { duration_seconds: 1800, memory_bytes: 4 * 1024 ** 3, cpu_millis: 2000 },
+  });
+  assert.deepEqual(noCtrlBody, {
+    approval_decision: { decision: "approved", granted: {} },
+    answer_source: null,
+  });
+
+  // Deny always works even when prompt/context JSON is malformed
+  const malformedQuestion = {
+    id: "q-bad-json",
+    kind: "approval",
+    title: "Malformed",
+    context: "{not valid json",
+    prompts: [{ id: "p1", prompt: "{broken", options: [{ id: "allow", label: "Approve" }, { id: "deny", label: "Deny" }] }],
+  };
+  const denyBody = buildApprovalAnswerBody(malformedQuestion, { decision: "denied", reason: "No" });
+  assert.ok(denyBody.answers && typeof denyBody.answers === "object");
+  assert.equal(denyBody.approval_decision, undefined);
 
   // Option-based approval without controls keeps option answers intact
   const optQuestion = {
@@ -367,10 +428,64 @@ test("mo-xexe5i: approval controls parsed from prompt/context JSON are submitted
   assert.equal(optBody.approval_decision, undefined);
 });
 
-test("mo-xexe5i: approval card renders option descriptions and warnings and submits effectiveQuestion", () => {
+test("mo-xexe5i: nested target values display, subject/target host+node disambiguate, plain subject and control resources show", () => {
+  const card = parseApprovalCard({
+    id: "q-nested-target",
+    title: "DB grant",
+    approval: {
+      schema_version: 1,
+      action: "access_grant",
+      subject: { node: "hq0", host: "workstation-a" },
+      target: {
+        node: "hq1",
+        host: "db-prod-1",
+        service: "postgres",
+        database: { name: "prod", role: "superuser" },
+        grants: [{ table: "users", mode: "read" }],
+      },
+      controls: [
+        { type: "memory_slider", requested_bytes: 3 * 1024 ** 3, min_bytes: 1024 ** 3, max_bytes: 8 * 1024 ** 3 },
+        { type: "cpu_slider", requested_milli: 1500, min_milli: 500, max_milli: 4000 },
+      ],
+    },
+  });
+  const map = Object.fromEntries(card.metadataRows.map((r) => [r.label, r.value]));
+  assert.equal(map.Node, "hq0");
+  assert.equal(map["Target node"], "hq1");
+  assert.equal(map.Host, "workstation-a");
+  assert.equal(map["Target host"], "db-prod-1");
+  assert.equal(map.Database, "name: prod · role: superuser");
+  assert.equal(map.Grants, "table: users · mode: read");
+  assert.equal(map.Memory, "3 GiB");
+  assert.equal(map.CPU, "1.5 cores");
+  assert.equal(card.readOnlyControlRows.length, 0);
+
+  // Plain-text subject is surfaced in main rows matching Desktop
+  const plainCard = parseApprovalCard({
+    id: "q-plain-subj",
+    title: "Plain subject",
+    approval: { action: "access_grant", subject: "agent-worker-7", target: "prod-bucket" },
+  });
+  const plainMap = Object.fromEntries(plainCard.metadataRows.map((r) => [r.label, r.value]));
+  assert.equal(plainMap.Subject, "agent-worker-7");
+  assert.equal(plainMap.Target, "prod-bucket");
+});
+
+test("mo-xexe5i: pagination is prototype-safe for __proto__ prompt IDs", () => {
+  const state = getPromptPaginationState(
+    [{ id: "__proto__", prompt: "Test?", options: [{ id: "o1", label: "Yes" }] }],
+    0,
+    {},
+  );
+  assert.deepEqual(state.answeredSteps, [false]);
+});
+
+test("mo-xexe5i: approval card renders option descriptions and warnings and submits original q", () => {
   const detailSrc = readFileSync(INFINITY_DIR + "QuestionDetail.tsx", "utf8");
-  assert.match(detailSrc, /resolveEffectiveApprovalQuestion\(q,\s*parsedApproval\)/);
-  assert.match(detailSrc, /buildApprovalAnswerBody\(effectiveQuestion,/);
+  assert.doesNotMatch(detailSrc, /resolveEffectiveApprovalQuestion/);
+  assert.match(detailSrc, /buildApprovalAnswerBody\(q,/);
+  assert.match(detailSrc, /readOnlyControlRows/);
+  assert.match(detailSrc, /disabled=\{Boolean\(invalid \|\| isExpired\)\}/);
   assert.match(detailSrc, /\[labels\.approveOption,\s*labels\.denyOption\]\.map/);
   assert.match(detailSrc, /option\.description/);
   assert.match(detailSrc, /option\.warning/);

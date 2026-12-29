@@ -13,6 +13,7 @@ export type ParsedApprovalCard = {
   threadTitle: string | null;
   threadLink: string | null;
   metadataRows: ApprovalDetailRow[];
+  readOnlyControlRows: ApprovalDetailRow[];
   technicalRows: ApprovalDetailRow[];
   rawJson: string | null;
   promptText: string;
@@ -174,7 +175,20 @@ function formatCpuMilli(value: unknown): string | null {
   return `${Math.round(num)}m`;
 }
 
-function formatFieldValue(key: string, value: unknown): string | null {
+const MAX_FORMAT_DEPTH = 4;
+const MAX_FORMAT_ENTRIES = 20;
+const MAX_FORMAT_LENGTH = 512;
+
+function clampFormatted(text: string): string {
+  return text.length > MAX_FORMAT_LENGTH ? `${text.slice(0, MAX_FORMAT_LENGTH - 1)}…` : text;
+}
+
+function formatFieldValue(
+  key: string,
+  value: unknown,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet(),
+): string | null {
   if (value === null || value === undefined) return null;
   const lower = key.toLowerCase();
   if (lower.endsWith("_bytes")) {
@@ -187,18 +201,39 @@ function formatFieldValue(key: string, value: unknown): string | null {
   }
   if (typeof value === "string") {
     const trimmed = value.trim();
-    return trimmed || null;
+    return trimmed ? clampFormatted(trimmed) : null;
   }
   if (typeof value === "number" || typeof value === "boolean") {
     return String(value);
   }
-  if (Array.isArray(value)) {
-    const items = value
-      .map((item) => (typeof item === "string" || typeof item === "number" ? String(item).trim() : ""))
-      .filter(Boolean);
-    return items.length ? items.join(", ") : null;
+  if (typeof value !== "object") return null;
+  if (depth >= MAX_FORMAT_DEPTH || seen.has(value)) return null;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const items = value
+        .slice(0, MAX_FORMAT_ENTRIES)
+        .map((item) => formatFieldValue("", item, depth + 1, seen))
+        .filter((item): item is string => Boolean(item));
+      if (value.length > MAX_FORMAT_ENTRIES && items.length > 0) {
+        items.push(`+${value.length - MAX_FORMAT_ENTRIES} more`);
+      }
+      return items.length ? clampFormatted(items.join(", ")) : null;
+    }
+    const entries = Object.entries(value as Record<string, unknown>);
+    const parts: string[] = [];
+    for (const [k, v] of entries.slice(0, MAX_FORMAT_ENTRIES)) {
+      if (!Object.hasOwn(value, k)) continue;
+      const formatted = formatFieldValue(k, v, depth + 1, seen);
+      if (formatted) parts.push(`${k}: ${formatted}`);
+    }
+    if (entries.length > MAX_FORMAT_ENTRIES && parts.length > 0) {
+      parts.push(`+${entries.length - MAX_FORMAT_ENTRIES} more`);
+    }
+    return parts.length ? clampFormatted(parts.join(" · ")) : null;
+  } finally {
+    seen.delete(value);
   }
-  return null;
 }
 
 export function formatActionBadge(action: unknown): string {
@@ -290,33 +325,46 @@ function formatSpecSubLabel(prefix: string, label: string): string {
 
 export function resolveEffectiveApprovalQuestion(
   question: Question,
-  parsedApproval: ParsedApprovalCard | null,
+  _parsedApproval: ParsedApprovalCard | null,
 ): Question {
-  const parsedControls = Array.isArray(parsedApproval?.approval?.controls)
-    ? parsedApproval.approval.controls
-    : null;
-  if (question.approval != null) {
-    const existingControls = Array.isArray(question.approval.controls)
-      ? question.approval.controls
-      : [];
-    if (existingControls.length === 0 && parsedControls && parsedControls.length > 0) {
-      return {
-        ...question,
-        approval: {
-          ...question.approval,
-          controls: parsedControls,
-        },
-      } as Question;
-    }
-    return question;
-  }
-  if (parsedApproval?.approval && parsedControls && parsedControls.length > 0) {
-    return {
-      ...question,
-      approval: parsedApproval.approval,
-    } as Question;
-  }
+  // Never synthesize q.approval or q.approval.controls from prompt/context JSON.
+  // Momento rejects approval_decision when q.approval is absent and rejects
+  // approval_decision.granted when q.approval.controls is absent.
   return question;
+}
+
+function formatReadOnlyControlRow(control: unknown): ApprovalDetailRow | null {
+  if (!isRecord(control)) return null;
+  const type = asNonEmptyString(control.type);
+  const label = asNonEmptyString(control.label);
+  if (type === "duration_select") {
+    const req = parseNumericValue(control.requested_seconds ?? control.requested_secs);
+    const min = parseNumericValue(control.min_seconds ?? control.min_secs);
+    const max = parseNumericValue(control.max_seconds ?? control.max_secs);
+    const parts: string[] = [];
+    if (req !== null && req > 0) parts.push(`${Math.round(req)}s`);
+    if (min !== null && max !== null) parts.push(`range ${Math.round(min)}s-${Math.round(max)}s`);
+    return parts.length ? { label: label ?? "Duration", value: parts.join(" · ") } : null;
+  }
+  if (type === "memory_slider") {
+    const req = formatBytes(control.requested_bytes);
+    const min = formatBytes(control.min_bytes);
+    const max = formatBytes(control.max_bytes);
+    const parts: string[] = [];
+    if (req) parts.push(req);
+    if (min && max) parts.push(`range ${min}-${max}`);
+    return parts.length ? { label: label ?? "Memory", value: parts.join(" · ") } : null;
+  }
+  if (type === "cpu_slider") {
+    const req = formatCpuMilli(control.requested_milli);
+    const min = formatCpuMilli(control.min_milli);
+    const max = formatCpuMilli(control.max_milli);
+    const parts: string[] = [];
+    if (req) parts.push(req);
+    if (min && max) parts.push(`range ${min}-${max}`);
+    return parts.length ? { label: label ?? "CPU", value: parts.join(" · ") } : null;
+  }
+  return null;
 }
 
 export function tryParseApprovalJson(raw: unknown): Record<string, unknown> | null {
@@ -429,10 +477,30 @@ export function parseApprovalCard(question: Question): ParsedApprovalCard {
   const technicalRows: ApprovalDetailRow[] = [];
   const techSeen = new Set<string>();
 
-  const pushMetaRow = (label: string, value: string | null) => {
-    if (!value) return;
-    pushUniqueRow(metadataRows, metaSeen, label, value);
-    metaLabels.add(label.toLowerCase());
+  const pushMetaRow = (
+    label: string,
+    value: string | null,
+    { disambiguatePrefix = null }: { disambiguatePrefix?: string | null } = {},
+  ) => {
+    const cleanLabel = label.trim();
+    if (!cleanLabel || !value) return;
+    const baseLabelKey = cleanLabel.toLowerCase();
+    const basePairKey = `${baseLabelKey}\0${value}`;
+    if (metaSeen.has(basePairKey)) return;
+    let finalLabel = cleanLabel;
+    if (
+      disambiguatePrefix &&
+      metaLabels.has(baseLabelKey) &&
+      !baseLabelKey.startsWith(`${disambiguatePrefix.toLowerCase()} `)
+    ) {
+      finalLabel = `${disambiguatePrefix} ${baseLabelKey}`;
+    }
+    const finalLabelKey = finalLabel.toLowerCase();
+    const finalPairKey = `${finalLabelKey}\0${value}`;
+    if (metaSeen.has(finalPairKey)) return;
+    metaSeen.add(finalPairKey);
+    metaLabels.add(finalLabelKey);
+    metadataRows.push({ label: finalLabel, value });
   };
 
   const requesterProject =
@@ -484,6 +552,8 @@ export function parseApprovalCard(question: Question): ParsedApprovalCard {
       if (used.has(k)) continue;
       pushMetaRow(formatDetailKey(k), formatFieldValue(k, v));
     }
+  } else if (typeof structured?.subject === "string") {
+    pushMetaRow("Subject", asNonEmptyString(structured.subject));
   }
 
   if (target) {
@@ -524,17 +594,17 @@ export function parseApprovalCard(question: Question): ParsedApprovalCard {
           ) {
             continue;
           }
-          pushMetaRow(formatDetailKey(rk), formatFieldValue(rk, rv));
+          pushMetaRow(formatDetailKey(rk), formatFieldValue(rk, rv), { disambiguatePrefix: "Target" });
         }
         continue;
       }
       if (Object.hasOwn(target, k)) {
-        pushMetaRow(label, formatFieldValue(k, target[k]));
+        pushMetaRow(label, formatFieldValue(k, target[k]), { disambiguatePrefix: "Target" });
       }
     }
     for (const [k, v] of Object.entries(target)) {
       if (used.has(k)) continue;
-      pushMetaRow(formatDetailKey(k), formatFieldValue(k, v));
+      pushMetaRow(formatDetailKey(k), formatFieldValue(k, v), { disambiguatePrefix: "Target" });
     }
   } else if (typeof structured?.target === "string") {
     pushMetaRow("Target", asNonEmptyString(structured.target));
@@ -575,6 +645,32 @@ export function parseApprovalCard(question: Question): ParsedApprovalCard {
     ...(isRecord(structured?.resource) ? [structured.resource] : []),
     ...(structured ? [structured] : []),
   ];
+  const representedResourceValues = new Map<string, Set<string>>();
+  const toResourceToken = (rawValue: unknown): string | null => {
+    const num = parseNumericValue(rawValue);
+    if (num !== null) return `num:${num}`;
+    const formatted = formatFieldValue("", rawValue);
+    return formatted ? `str:${formatted}` : null;
+  };
+  const recordRepresentedResource = (label: string, rawValue: unknown) => {
+    if (!label || rawValue == null) return;
+    const token = toResourceToken(rawValue);
+    if (!token) return;
+    const key = label.toLowerCase();
+    let set = representedResourceValues.get(key);
+    if (!set) {
+      set = new Set();
+      representedResourceValues.set(key, set);
+    }
+    set.add(token);
+  };
+  const hasRepresentedResource = (label: string, rawValue: unknown): boolean => {
+    if (!label || rawValue == null) return false;
+    const token = toResourceToken(rawValue);
+    if (!token) return false;
+    return Boolean(representedResourceValues.get(label.toLowerCase())?.has(token));
+  };
+
   for (const spec of PAIRED_RESOURCE_SPECS) {
     const currentRaw = pickFirstResourceValue(resourceSources, spec.currentKeys);
     const requestedRaw = pickFirstResourceValue(resourceSources, spec.requestedKeys);
@@ -592,19 +688,55 @@ export function parseApprovalCard(question: Question): ParsedApprovalCard {
     if (currentFmt && targetFmt) {
       if (requestedRaw !== null || !areSameResourceValues(currentRaw, targetRaw, currentFmt, targetFmt)) {
         pushMetaRow(spec.label, `${currentFmt} -> ${targetFmt}`);
+        recordRepresentedResource(spec.label, targetRaw);
         if (hasDistinctSingleAndRequested && !areSameResourceValues(currentRaw, singleRaw, currentFmt, singleFmt)) {
           pushMetaRow(formatSpecSubLabel("Target", spec.label), singleFmt);
+          recordRepresentedResource(spec.label, singleRaw);
         }
       } else {
         pushMetaRow(formatSpecSubLabel("Current", spec.label), currentFmt);
+        recordRepresentedResource(spec.label, currentRaw);
       }
     } else if (hasDistinctSingleAndRequested) {
       pushMetaRow(spec.label, singleFmt);
+      recordRepresentedResource(spec.label, singleRaw);
       pushMetaRow(formatSpecSubLabel("Requested", spec.label), requestedFmt);
+      recordRepresentedResource(spec.label, requestedRaw);
     } else if (targetFmt) {
       pushMetaRow(spec.label, targetFmt);
+      recordRepresentedResource(spec.label, targetRaw);
     } else if (currentFmt) {
       pushMetaRow(formatSpecSubLabel("Current", spec.label), currentFmt);
+    }
+  }
+
+  const serverControls = isRecord(question.approval) && Array.isArray(question.approval.controls)
+    ? question.approval.controls
+    : [];
+  for (const control of serverControls) {
+    if (!isRecord(control)) continue;
+    if (control.type === "memory_slider" && control.requested_bytes != null) {
+      const memLabel = formatBytes(control.requested_bytes);
+      if (memLabel && !hasRepresentedResource("Memory", control.requested_bytes)) {
+        pushMetaRow(metaLabels.has("memory") ? "Requested memory" : "Memory", memLabel);
+        recordRepresentedResource("Memory", control.requested_bytes);
+      }
+    } else if (control.type === "cpu_slider" && control.requested_milli != null) {
+      const cpuLabel = formatCpuMilli(control.requested_milli);
+      if (cpuLabel && !hasRepresentedResource("CPU", control.requested_milli)) {
+        pushMetaRow(metaLabels.has("cpu") ? "Requested CPU" : "CPU", cpuLabel);
+        recordRepresentedResource("CPU", control.requested_milli);
+      }
+    }
+  }
+
+  // Controls found only in prompt/context JSON (absent from q.approval.controls)
+  // must be displayed read-only and never submitted as approval_decision.granted.
+  const readOnlyControlRows: ApprovalDetailRow[] = [];
+  if (serverControls.length === 0 && Array.isArray(structured?.controls)) {
+    for (const control of structured.controls) {
+      const row = formatReadOnlyControlRow(control);
+      if (row) readOnlyControlRows.push(row);
     }
   }
 
@@ -635,6 +767,7 @@ export function parseApprovalCard(question: Question): ParsedApprovalCard {
     threadTitle,
     threadLink,
     metadataRows,
+    readOnlyControlRows,
     technicalRows,
     rawJson: structured ? JSON.stringify(structured, null, 2) : null,
     promptText,

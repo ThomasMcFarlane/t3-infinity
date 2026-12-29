@@ -53,7 +53,9 @@ export function getPromptPaginationState(
     isLast,
     stepLabel: total > 0 ? `${index + 1} / ${total}` : "",
     currentPrompt: list[index] ?? null,
-    answeredSteps: list.map((prompt) => isPromptAnswered(prompt, drafts[prompt.id])),
+    answeredSteps: list.map((prompt) =>
+      isPromptAnswered(prompt, Object.hasOwn(drafts, prompt.id) ? drafts[prompt.id] : undefined),
+    ),
   };
 }
 

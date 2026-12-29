@@ -10,7 +10,6 @@ import { QuestionMedia } from "./QuestionMedia";
 import {
   formatExpiryCountdown,
   parseApprovalCard,
-  resolveEffectiveApprovalQuestion,
 } from "./approvalCard";
 import { getPromptPaginationState, stepNext, stepPrev } from "./pagination";
 import {
@@ -67,13 +66,13 @@ export function Choice({
 
 export { expired };
 
-function ExpiryBadge({ expiresAt }: { expiresAt: string | number | null }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (expiresAt === null) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [expiresAt]);
+function ExpiryBadge({
+  expiresAt,
+  now,
+}: {
+  expiresAt: string | number | null;
+  now: number;
+}) {
   const info = formatExpiryCountdown(expiresAt, now);
   if (!info) return null;
   const toneClass = info.expired
@@ -377,11 +376,17 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   }
   const approval = isApprovalQuestion(q);
   const parsedApproval = approval ? parseApprovalCard(q) : null;
-  const effectiveQuestion = approval
-    ? resolveEffectiveApprovalQuestion(q, parsedApproval)
-    : q;
   const labels = resolveApprovalOptions(q);
-  const controls = effectiveQuestion.approval?.controls;
+  const controls = q.approval?.controls;
+  const effectiveExpiresAt = parsedApproval?.expiresAt ?? null;
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!approval || effectiveExpiresAt === null) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [approval, effectiveExpiresAt]);
+  const isExpired =
+    expired(q, now) || Boolean(formatExpiryCountdown(effectiveExpiresAt, now)?.expired);
   const spec = resolveDurationControlSpec(
     controls?.find((c) => c?.type === "duration_select"),
   );
@@ -436,8 +441,12 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
         files.length > 0 && q.prompts?.length === 1 && q.prompts[0]?.allow_free_text !== false;
       if (!validation.valid && !attachmentOnly) throw new Error(validation.error);
     }
-    if (action === "approved" && (invalid || expired(q))) {
-      throw new Error("Check the grant controls and expiry.");
+    if (action === "approved") {
+      const expiredNow =
+        expired(q) || Boolean(formatExpiryCountdown(effectiveExpiresAt)?.expired);
+      if (invalid || expiredNow) {
+        throw new Error("Check the grant controls and expiry.");
+      }
     }
   }
   async function submit(action: "answer" | "dismiss" | "approved" | "denied") {
@@ -469,7 +478,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
         }
         await client.answerQuestion(
           q.id,
-          buildApprovalAnswerBody(effectiveQuestion, {
+          buildApprovalAnswerBody(q, {
             reason,
             decision: action,
             ...(Object.keys(grantedOverrides).length > 0 ? { grantedOverrides } : {}),
@@ -505,7 +514,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                 </Text>
               </View>
             )}
-            <ExpiryBadge expiresAt={parsedApproval.expiresAt} />
+            <ExpiryBadge expiresAt={effectiveExpiresAt} now={now} />
           </View>
 
           {!!parsedApproval.summary && (
@@ -530,6 +539,24 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           {parsedApproval.metadataRows.length > 0 && (
             <View className="min-w-0 gap-1.5 rounded-xl border border-input-border/60 bg-subtle/50 px-3 py-2">
               {parsedApproval.metadataRows.map((row, idx) => (
+                <View key={`${row.label}-${idx}`} className="min-w-0 flex-row items-start gap-2">
+                  <Text className="w-20 shrink-0 text-xs font-t3-medium text-foreground-muted">
+                    {row.label}
+                  </Text>
+                  <Text selectable className="min-w-0 flex-1 text-xs text-foreground">
+                    {row.value}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          )}
+
+          {parsedApproval.readOnlyControlRows.length > 0 && (
+            <View className="min-w-0 gap-1 rounded-xl border border-input-border/60 bg-subtle/40 px-3 py-2">
+              <Text className="text-[11px] font-t3-medium text-foreground-muted">
+                Requested limits (read-only)
+              </Text>
+              {parsedApproval.readOnlyControlRows.map((row, idx) => (
                 <View key={`${row.label}-${idx}`} className="min-w-0 flex-row items-start gap-2">
                   <Text className="w-20 shrink-0 text-xs font-t3-medium text-foreground-muted">
                     {row.label}
@@ -693,7 +720,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             <View className="min-w-0 flex-1">
               <Choice
                 label={labels?.approveOption.label ?? "Approve"}
-                disabled={Boolean(invalid || expired(q))}
+                disabled={Boolean(invalid || isExpired)}
                 selected
                 onPress={() => void submit("approved")}
               />
