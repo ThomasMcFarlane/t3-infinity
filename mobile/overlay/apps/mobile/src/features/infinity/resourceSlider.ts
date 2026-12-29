@@ -112,13 +112,13 @@ export function isResourceValueServerValid(
   spec: ResourceSnapSpec,
 ): boolean {
   if (!Number.isSafeInteger(value) || value <= 0) return false;
-  const min = Math.max(1, Math.round(spec.min));
+  const min = Math.max(0, Math.round(spec.min));
   const max = Math.max(min, Math.round(spec.max));
   if (value < min || value > max) return false;
   if (spec.hasOptions && Array.isArray(spec.stops) && spec.stops.length > 0) {
     return spec.stops.includes(value);
   }
-  if (value === spec.requested || value === max || value === min) return true;
+  if (value === spec.requested || value === max || (min > 0 && value === min)) return true;
   const step = Number.isFinite(spec.step) && spec.step > 0 ? Math.round(spec.step) : 1;
   return (value - min) % step === 0;
 }
@@ -127,22 +127,30 @@ export function snapResourceValueToServerRule(
   rawValue: number,
   spec: ResourceSnapSpec,
 ): number {
-  const min = Math.max(1, Math.round(spec.min));
+  const min = Math.max(0, Math.round(spec.min));
   const max = Math.max(min, Math.round(spec.max));
-  const requested = Math.max(min, Math.min(max, Math.round(spec.requested)));
+  const positiveFloor = max >= 1 ? Math.max(1, min) : min;
+  const requestedRaw = Math.round(spec.requested);
+  const requested = Math.max(
+    positiveFloor,
+    Math.min(max, Number.isFinite(requestedRaw) ? requestedRaw : positiveFloor),
+  );
   if (!Number.isFinite(rawValue)) return requested;
-  const clamped = Math.max(min, Math.min(max, Math.round(rawValue)));
+  const clamped = Math.max(positiveFloor, Math.min(max, Math.round(rawValue)));
 
   if (spec.hasOptions && Array.isArray(spec.stops) && spec.stops.length > 0) {
-    return spec.stops[nearestStopIndex(spec.stops, clamped)]!;
+    const positiveStops = spec.stops.filter((s) => Number.isFinite(s) && s > 0);
+    const pool = positiveStops.length > 0 ? positiveStops : spec.stops;
+    return pool[nearestStopIndex(pool, clamped)]!;
   }
 
   const step = Number.isFinite(spec.step) && spec.step > 0 ? Math.round(spec.step) : 1;
-  const candidates: number[] = [min, max, requested];
+  const candidates: number[] = [max, requested];
+  if (min > 0) candidates.push(min);
   const lowStep = min + Math.floor((clamped - min) / step) * step;
   const highStep = min + Math.ceil((clamped - min) / step) * step;
-  if (lowStep >= min && lowStep <= max) candidates.push(lowStep);
-  if (highStep >= min && highStep <= max) candidates.push(highStep);
+  if (lowStep >= positiveFloor && lowStep <= max) candidates.push(lowStep);
+  if (highStep >= positiveFloor && highStep <= max) candidates.push(highStep);
 
   let best = candidates[0]!;
   let bestDiff = Math.abs(best - clamped);
@@ -170,6 +178,24 @@ function parsePositiveDecimal(raw: string): number | null {
   return num;
 }
 
+function alignDisplayedBoundary(
+  decimalNum: number,
+  rawUnits: number,
+  positiveMin: number,
+  max: number,
+  formatUnits: (v: number) => string,
+): number {
+  if (positiveMin > 0 && rawUnits < positiveMin) {
+    const fmtMin = formatUnits(positiveMin);
+    if (fmtMin !== "" && decimalNum === Number(fmtMin)) return positiveMin;
+  }
+  if (max > 0 && rawUnits > max) {
+    const fmtMax = formatUnits(max);
+    if (fmtMax !== "" && decimalNum === Number(fmtMax)) return max;
+  }
+  return rawUnits;
+}
+
 export function parseGibInputToBytes(
   raw: string,
   bounds: {
@@ -186,23 +212,31 @@ export function parseGibInputToBytes(
   if (!trimmed) return { ok: false, reason: "empty" };
   const gib = parsePositiveDecimal(trimmed);
   if (gib === null) return { ok: false, reason: "invalid" };
-  const rawBytes = Math.round(gib * BYTES_PER_GIB);
-  if (!Number.isSafeInteger(rawBytes) || rawBytes <= 0) {
+  const parsedBytes = Math.round(gib * BYTES_PER_GIB);
+  if (!Number.isSafeInteger(parsedBytes) || parsedBytes <= 0) {
     return { ok: false, reason: "invalid" };
   }
-  const minBytes = Math.max(1, Math.round(bounds.minBytes));
+  const minBytes = Math.max(0, Math.round(bounds.minBytes));
   const maxBytes = Math.max(minBytes, Math.round(bounds.maxBytes));
-  if (!clamp && (rawBytes < minBytes || rawBytes > maxBytes)) {
+  const positiveMinBytes = maxBytes >= 1 ? Math.max(1, minBytes) : minBytes;
+  const rawBytes = alignDisplayedBoundary(
+    gib,
+    parsedBytes,
+    positiveMinBytes,
+    maxBytes,
+    formatBytesAsGibInput,
+  );
+  if (!clamp && (rawBytes < positiveMinBytes || rawBytes > maxBytes)) {
     return { ok: false, reason: "range" };
   }
-  const clampedValue = clamp ? Math.max(minBytes, Math.min(maxBytes, rawBytes)) : rawBytes;
+  const clampedValue = clamp ? Math.max(positiveMinBytes, Math.min(maxBytes, rawBytes)) : rawBytes;
   const clamped = clampedValue !== rawBytes;
   if (snap) {
     const snappedValue = snapResourceValueToServerRule(clampedValue, {
       min: minBytes,
       max: maxBytes,
       step: bounds.stepBytes ?? 1,
-      requested: bounds.requestedBytes ?? minBytes,
+      requested: bounds.requestedBytes ?? positiveMinBytes,
       stops: bounds.stops,
       hasOptions: bounds.hasOptions,
     });
@@ -227,23 +261,31 @@ export function parseCoresInputToMillis(
   if (!trimmed) return { ok: false, reason: "empty" };
   const cores = parsePositiveDecimal(trimmed);
   if (cores === null) return { ok: false, reason: "invalid" };
-  const rawMilli = Math.round(cores * MILLI_PER_CORE);
-  if (!Number.isSafeInteger(rawMilli) || rawMilli <= 0) {
+  const parsedMilli = Math.round(cores * MILLI_PER_CORE);
+  if (!Number.isSafeInteger(parsedMilli) || parsedMilli <= 0) {
     return { ok: false, reason: "invalid" };
   }
-  const minMilli = Math.max(1, Math.round(bounds.minMilli));
+  const minMilli = Math.max(0, Math.round(bounds.minMilli));
   const maxMilli = Math.max(minMilli, Math.round(bounds.maxMilli));
-  if (!clamp && (rawMilli < minMilli || rawMilli > maxMilli)) {
+  const positiveMinMilli = maxMilli >= 1 ? Math.max(1, minMilli) : minMilli;
+  const rawMilli = alignDisplayedBoundary(
+    cores,
+    parsedMilli,
+    positiveMinMilli,
+    maxMilli,
+    formatMillisAsCoresInput,
+  );
+  if (!clamp && (rawMilli < positiveMinMilli || rawMilli > maxMilli)) {
     return { ok: false, reason: "range" };
   }
-  const clampedValue = clamp ? Math.max(minMilli, Math.min(maxMilli, rawMilli)) : rawMilli;
+  const clampedValue = clamp ? Math.max(positiveMinMilli, Math.min(maxMilli, rawMilli)) : rawMilli;
   const clamped = clampedValue !== rawMilli;
   if (snap) {
     const snappedValue = snapResourceValueToServerRule(clampedValue, {
       min: minMilli,
       max: maxMilli,
       step: bounds.stepMilli ?? 1,
-      requested: bounds.requestedMilli ?? minMilli,
+      requested: bounds.requestedMilli ?? positiveMinMilli,
       stops: bounds.stops,
       hasOptions: bounds.hasOptions,
     });

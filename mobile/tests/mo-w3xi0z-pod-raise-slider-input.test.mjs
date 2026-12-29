@@ -148,22 +148,89 @@ test("mo-w3xi0z: server step alignment snaps typed values to min + n*step, reque
   assert.equal(isResourceValueServerValid(5300, unalignedSpec), true);
   assert.equal(snapResourceValueToServerRule(2250, unalignedSpec), 2250);
   assert.equal(snapResourceValueToServerRule(5300, unalignedSpec), 5300);
+
+  // Blocker 1: min = 0 counts steps from real min (0), never from 1, and excludes 0 output
+  const zeroMinCpuSpec = { min: 0, max: 8000, step: 500, requested: 1000 };
+  assert.equal(isResourceValueServerValid(0, zeroMinCpuSpec), false);
+  assert.equal(isResourceValueServerValid(3000, zeroMinCpuSpec), true);
+  assert.equal(isResourceValueServerValid(3001, zeroMinCpuSpec), false);
+  assert.equal(snapResourceValueToServerRule(3000, zeroMinCpuSpec), 3000);
+  assert.equal(snapResourceValueToServerRule(100, zeroMinCpuSpec), 500);
+  assert.deepEqual(
+    parseCoresInputToMillis(
+      "3",
+      { minMilli: 0, maxMilli: 8000, stepMilli: 500, requestedMilli: 1000 },
+      { snap: true },
+    ),
+    { ok: true, value: 3000, clamped: false, snapped: false },
+  );
+  assert.deepEqual(
+    parseCoresInputToMillis(
+      "0.1",
+      { minMilli: 0, maxMilli: 8000, stepMilli: 500, requestedMilli: 1000 },
+      { clamp: true, snap: true },
+    ),
+    { ok: true, value: 500, clamped: false, snapped: true },
+  );
+
+  const zeroMinMemSpec = { min: 0, max: 16 * GIB, step: 1 * GIB, requested: 4 * GIB };
+  assert.equal(isResourceValueServerValid(0, zeroMinMemSpec), false);
+  assert.equal(isResourceValueServerValid(9 * GIB, zeroMinMemSpec), true);
+  assert.equal(isResourceValueServerValid(9 * GIB + 1, zeroMinMemSpec), false);
+  assert.equal(snapResourceValueToServerRule(9 * GIB, zeroMinMemSpec), 9 * GIB);
+  assert.deepEqual(
+    parseGibInputToBytes(
+      "9",
+      { minBytes: 0, maxBytes: 16 * GIB, stepBytes: 1 * GIB, requestedBytes: 4 * GIB },
+      { snap: true },
+    ),
+    { ok: true, value: 9 * GIB, clamped: false, snapped: false },
+  );
+
+  // Medium 5: retyping exact 3-decimal displayed min/max strings maps directly to min/max
+  assert.equal(formatBytesAsGibInput(8_000_000_000), "7.451");
+  assert.equal(formatBytesAsGibInput(1_000_000_000), "0.931");
+  const decBounds = {
+    minBytes: 1_000_000_000,
+    maxBytes: 8_000_000_000,
+    stepBytes: 1_000_000_000,
+    requestedBytes: 4_000_000_000,
+  };
+  assert.deepEqual(parseGibInputToBytes("7.451", decBounds), {
+    ok: true,
+    value: 8_000_000_000,
+    clamped: false,
+    snapped: false,
+  });
+  assert.deepEqual(parseGibInputToBytes("0.931", decBounds), {
+    ok: true,
+    value: 1_000_000_000,
+    clamped: false,
+    snapped: false,
+  });
+  assert.deepEqual(parseGibInputToBytes("7.452", decBounds), { ok: false, reason: "range" });
+  assert.deepEqual(parseGibInputToBytes("0.930", decBounds), { ok: false, reason: "range" });
 });
 
-test("mo-w3xi0z: Android QuestionDetail wires PanResponder draggable slider and editable GiB/cores inputs", () => {
+test("mo-w3xi0z: Android QuestionDetail wires scroll-friendly PanResponder slider and editable GiB/cores inputs", () => {
   const src = readFileSync(new URL("QuestionDetail.tsx", INFINITY_DIR), "utf8");
   assert.match(src, /PanResponder\.create/);
-  assert.match(src, /onPanResponderTerminationRequest:\s*\(\)\s*=>\s*false/);
+  assert.match(src, /onStartShouldSetPanResponder:\s*\(\)\s*=>\s*false/);
+  assert.match(src, /onPanResponderTerminationRequest:\s*\(\)\s*=>\s*!s\.didDrag/);
+  assert.match(src, /onShouldBlockNativeResponder:\s*\(\)\s*=>\s*s\.didDrag/);
   assert.match(src, /trackPageX\s*=\s*pageX - locationX/);
   assert.match(src, /pageXToRatio\(pageX,\s*s\.trackPageX,\s*width\)/);
   assert.match(src, /shouldClaimSliderMove\(gs\.dx, gs\.dy\)/);
   assert.match(src, /onPanResponderRelease/);
+  assert.match(src, /sliderController\.applyTap/);
   assert.match(src, /const \[memoryDraft, setMemoryDraft\] = useState<string \| null>\(null\)/);
   assert.match(src, /const \[cpuDraft, setCpuDraft\] = useState<string \| null>\(null\)/);
   assert.match(src, /ResourceTrackSlider/);
   assert.match(src, /keyboardType="decimal-pad"/);
   assert.match(src, /pillCopy\.memoryInputLabel/);
   assert.match(src, /pillCopy\.cpuInputLabel/);
+  assert.match(src, /pillCopy\.checkGrantControls/);
+  assert.match(src, /pillCopy\.resourceAdjustedNotice/);
   assert.match(src, /grantedOverrides\.memory_bytes = resolvedMemoryBytes/);
   assert.match(src, /grantedOverrides\.cpu_millis = resolvedCpuMillis/);
 });
@@ -174,8 +241,12 @@ test("mo-w3xi0z: Android pillI18n provides en-GB and th strings for resource inp
   assert.equal(en.memoryInputLabel, "Memory (GiB)");
   assert.equal(en.cpuInputLabel, "CPU (cores)");
   assert.match(en.resourceRangeError("1 GiB", "16 GiB"), /1 GiB.*16 GiB/);
+  assert.match(en.resourceAdjustedNotice("memory", "13 GiB"), /13 GiB/);
+  assert.equal(en.checkGrantControls, "Check the grant controls and expiry.");
   assert.equal(th.memoryInputLabel, "หน่วยความจำ (GiB)");
   assert.equal(th.cpuInputLabel, "ซีพียู (คอร์)");
   assert.match(th.resourceRangeError("1 GiB", "16 GiB"), /กรุณาระบุค่าระหว่าง 1 GiB ถึง 16 GiB/);
   assert.match(th.resourceNumberInvalid, /ตัวเลข/);
+  assert.match(th.resourceAdjustedNotice("หน่วยความจำ", "13 GiB"), /13 GiB/);
+  assert.match(th.checkGrantControls, /ตรวจสอบ/);
 });

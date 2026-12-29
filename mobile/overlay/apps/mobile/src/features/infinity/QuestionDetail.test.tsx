@@ -2,13 +2,16 @@
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vite-plus/test";
-import { QuestionDetail } from "./QuestionDetail";
+import { createResourceSliderController, QuestionDetail } from "./QuestionDetail";
 
 const getQuestion = vi.hoisted(() => vi.fn());
 const answerQuestion = vi.hoisted(() => vi.fn());
 vi.mock("./useMomento", () => ({ client: { getQuestion, answerQuestion } }));
 vi.mock("react-native", () => ({
   View: "div",
+  PanResponder: {
+    create: (config: Record<string, unknown>) => ({ panHandlers: config }),
+  },
   Pressable: ({
     children,
     disabled,
@@ -25,7 +28,24 @@ vi.mock("react-native", () => ({
 }));
 vi.mock("../../components/ui/AppText", () => ({
   AppText: ({ children }: { children: ReactNode }) => <span>{children}</span>,
-  AppTextInput: () => <input />,
+  AppTextInput: ({
+    value,
+    onChangeText,
+    onBlur,
+    accessibilityLabel,
+  }: {
+    value?: string;
+    onChangeText?: (text: string) => void;
+    onBlur?: () => void;
+    accessibilityLabel?: string;
+  }) => (
+    <input
+      aria-label={accessibilityLabel}
+      value={value ?? ""}
+      onChange={(e) => onChangeText?.(e.target.value)}
+      onBlur={() => onBlur?.()}
+    />
+  ),
 }));
 vi.mock("../../lib/composerImages", () => ({}));
 vi.mock("../../lib/uuid", () => ({}));
@@ -293,6 +313,103 @@ it("renders CPU and memory stepper controls and submits stepped values on Approv
           memory_bytes: 4 * 1024 ** 3,
           cpu_millis: 2000,
         },
+      }),
+    }),
+  );
+});
+
+it("allows vertical scroll without claiming slider PanResponder and claims horizontal drag", () => {
+  const onChange = vi.fn();
+  const controller = createResourceSliderController();
+  controller.update({
+    trackWidth: 200,
+    stops: [1024 ** 3, 2 * 1024 ** 3, 4 * 1024 ** 3],
+    min: 1024 ** 3,
+    max: 4 * 1024 ** 3,
+    disabled: false,
+    onChange,
+  });
+  const h = controller.panHandlers as unknown as Record<string, (...args: unknown[]) => unknown>;
+
+  // Touch-down never claims responder so parent ScrollView receives vertical gestures
+  expect(h.onStartShouldSetPanResponder?.({}, { dx: 0, dy: 0 })).toBe(false);
+  expect(h.onPanResponderTerminationRequest?.({}, { dx: 0, dy: 0 })).toBe(true);
+  expect(h.onShouldBlockNativeResponder?.({}, { dx: 0, dy: 0 })).toBe(false);
+
+  // Vertical swipe starting on the slider does NOT claim responder
+  expect(h.onMoveShouldSetPanResponder?.({}, { dx: 2, dy: 24 })).toBe(false);
+  expect(h.onPanResponderTerminationRequest?.({}, { dx: 2, dy: 24 })).toBe(true);
+  expect(onChange).not.toHaveBeenCalled();
+
+  // Horizontal drag claims responder, blocks termination while dragging, and updates value
+  expect(h.onMoveShouldSetPanResponder?.({}, { dx: 24, dy: 2 })).toBe(true);
+  h.onPanResponderGrant?.({ nativeEvent: { pageX: 40, locationX: 20 } }, { dx: 0, dy: 0 });
+  expect(h.onPanResponderTerminationRequest?.({}, { dx: 24, dy: 2 })).toBe(false);
+  expect(h.onShouldBlockNativeResponder?.({}, { dx: 24, dy: 2 })).toBe(true);
+  h.onPanResponderMove?.({ nativeEvent: { pageX: 211 } }, { dx: 171, dy: 0 });
+  expect(onChange).toHaveBeenCalledWith(4 * 1024 ** 3);
+
+  // Releasing resets drag state so future vertical scrolls are never blocked
+  h.onPanResponderRelease?.({}, { dx: 0, dy: 0 });
+  expect(h.onPanResponderTerminationRequest?.({}, { dx: 0, dy: 0 })).toBe(true);
+  expect(h.onShouldBlockNativeResponder?.({}, { dx: 0, dy: 0 })).toBe(false);
+
+  // Tap-to-seek updates value directly via Pressable without PanResponder claiming
+  onChange.mockClear();
+  controller.applyTap(100);
+  expect(onChange).toHaveBeenCalledWith(2 * 1024 ** 3);
+});
+
+it("snaps unsnapped draft on first Approve tap with notice before submitting on second tap", async () => {
+  answerQuestion.mockResolvedValue({});
+  const GIB = 1024 ** 3;
+  const q = {
+    id: "res-snap-confirm",
+    title: "Raise memory",
+    approval: {
+      action: "pod_raise",
+      title: "Raise memory",
+      controls: [
+        {
+          type: "memory_slider",
+          id: "mem",
+          label: "Memory",
+          requested_bytes: 8 * GIB,
+          min_bytes: 1 * GIB,
+          max_bytes: 16 * GIB,
+          step_bytes: 1 * GIB,
+        },
+      ],
+    },
+  };
+  const container = await renderDetail({ question: q }, q);
+  const input = container.querySelector('input[aria-label="Memory (GiB)"]') as HTMLInputElement;
+  expect(input).toBeTruthy();
+
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    setter?.call(input, "12.6");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+
+  const approveBtn = Array.from(container.querySelectorAll("button")).find(
+    (b) => b.textContent === "Approve",
+  );
+  // First Approve tap snaps display to 13, shows notice, and does NOT submit
+  await act(async () => approveBtn?.click());
+  expect(answerQuestion).not.toHaveBeenCalled();
+  expect(input.value).toBe("13");
+  expect(container.textContent).toContain("13 GiB");
+
+  // Second Approve tap submits the exact displayed snapped value (13 GiB)
+  await act(async () => approveBtn?.click());
+  expect(answerQuestion).toHaveBeenCalledWith(
+    "res-snap-confirm",
+    expect.objectContaining({
+      approval_decision: expect.objectContaining({
+        decision: "approved",
+        granted: { memory_bytes: 13 * GIB },
       }),
     }),
   );

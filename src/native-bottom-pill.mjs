@@ -3183,6 +3183,8 @@ const PILL_COPY_BY_LOCALE = {
     coresUnitLabel: "cores",
     resourceRangeError: (min, max) => `Enter a value between ${min} and ${max}.`,
     resourceNumberInvalid: "Enter a valid positive number.",
+    resourceAdjustedNotice: (label, value) =>
+      `Value adjusted to ${value} (${label}). Click Approve again to confirm.`,
     decrease: (label) => `Decrease ${label}`,
     increase: (label) => `Increase ${label}`,
     grantScopeLabel: "Grant scope",
@@ -3230,6 +3232,8 @@ const PILL_COPY_BY_LOCALE = {
     coresUnitLabel: "คอร์",
     resourceRangeError: (min, max) => `กรุณาระบุค่าระหว่าง ${min} ถึง ${max}`,
     resourceNumberInvalid: "กรุณาระบุตัวเลขที่มากกว่า 0",
+    resourceAdjustedNotice: (label, value) =>
+      `ปรับค่า${label}เป็น ${value} แล้ว กรุณาคลิกอนุมัติอีกครั้งเพื่อยืนยัน`,
     decrease: (label) => `ลด${label}`,
     increase: (label) => `เพิ่ม${label}`,
     grantScopeLabel: "ขอบเขตสิทธิ์",
@@ -3944,34 +3948,54 @@ function parsePositiveDecimalInput(raw) {
   return num;
 }
 
+function alignDisplayedBoundary(decimalNum, rawUnits, positiveMin, max, formatUnits) {
+  if (positiveMin > 0 && rawUnits < positiveMin) {
+    const fmtMin = formatUnits(positiveMin);
+    if (fmtMin !== "" && decimalNum === Number(fmtMin)) return positiveMin;
+  }
+  if (max > 0 && rawUnits > max) {
+    const fmtMax = formatUnits(max);
+    if (fmtMax !== "" && decimalNum === Number(fmtMax)) return max;
+  }
+  return rawUnits;
+}
+
 export function isResourceValueServerValid(value, spec) {
   if (!Number.isSafeInteger(value) || value <= 0) return false;
-  const min = Math.max(1, Math.round(spec?.min ?? 1));
+  const min = Math.max(0, Math.round(spec?.min ?? 0));
   const max = Math.max(min, Math.round(spec?.max ?? value));
   if (value < min || value > max) return false;
   if (spec?.hasOptions && Array.isArray(spec.stops) && spec.stops.length > 0) {
     return spec.stops.includes(value);
   }
-  if (value === spec?.requested || value === max || value === min) return true;
+  if (value === spec?.requested || value === max || (min > 0 && value === min)) return true;
   const step = Number.isFinite(spec?.step) && spec.step > 0 ? Math.round(spec.step) : 1;
   return (value - min) % step === 0;
 }
 
 export function snapResourceValueToServerRule(rawValue, spec) {
-  const min = Math.max(1, Math.round(spec?.min ?? 1));
+  const min = Math.max(0, Math.round(spec?.min ?? 0));
   const max = Math.max(min, Math.round(spec?.max ?? min));
-  const requested = Math.max(min, Math.min(max, Math.round(spec?.requested ?? min)));
+  const positiveFloor = max >= 1 ? Math.max(1, min) : min;
+  const requestedRaw = Math.round(spec?.requested ?? positiveFloor);
+  const requested = Math.max(
+    positiveFloor,
+    Math.min(max, Number.isFinite(requestedRaw) ? requestedRaw : positiveFloor),
+  );
   if (!Number.isFinite(rawValue)) return requested;
-  const clamped = Math.max(min, Math.min(max, Math.round(rawValue)));
+  const clamped = Math.max(positiveFloor, Math.min(max, Math.round(rawValue)));
   if (spec?.hasOptions && Array.isArray(spec.stops) && spec.stops.length > 0) {
-    return spec.stops[nearestStopIndex(spec.stops, clamped)];
+    const positiveStops = spec.stops.filter((s) => Number.isFinite(s) && s > 0);
+    const pool = positiveStops.length > 0 ? positiveStops : spec.stops;
+    return pool[nearestStopIndex(pool, clamped)];
   }
   const step = Number.isFinite(spec?.step) && spec.step > 0 ? Math.round(spec.step) : 1;
-  const candidates = [min, max, requested];
+  const candidates = [max, requested];
+  if (min > 0) candidates.push(min);
   const lowStep = min + Math.floor((clamped - min) / step) * step;
   const highStep = min + Math.ceil((clamped - min) / step) * step;
-  if (lowStep >= min && lowStep <= max) candidates.push(lowStep);
-  if (highStep >= min && highStep <= max) candidates.push(highStep);
+  if (lowStep >= positiveFloor && lowStep <= max) candidates.push(lowStep);
+  if (highStep >= positiveFloor && highStep <= max) candidates.push(highStep);
   let best = candidates[0];
   let bestDiff = Math.abs(best - clamped);
   for (let i = 1; i < candidates.length; i += 1) {
@@ -3990,23 +4014,31 @@ export function parseGibInputToBytes(raw, bounds, { clamp = false, snap = false 
   if (!trimmed) return { ok: false, reason: "empty" };
   const gib = parsePositiveDecimalInput(trimmed);
   if (gib === null) return { ok: false, reason: "invalid" };
-  const rawBytes = Math.round(gib * BYTES_PER_GIB);
-  if (!Number.isSafeInteger(rawBytes) || rawBytes <= 0) {
+  const parsedBytes = Math.round(gib * BYTES_PER_GIB);
+  if (!Number.isSafeInteger(parsedBytes) || parsedBytes <= 0) {
     return { ok: false, reason: "invalid" };
   }
-  const minBytes = Math.max(1, Math.round(bounds?.minBytes ?? 1));
-  const maxBytes = Math.max(minBytes, Math.round(bounds?.maxBytes ?? rawBytes));
-  if (!clamp && (rawBytes < minBytes || rawBytes > maxBytes)) {
+  const minBytes = Math.max(0, Math.round(bounds?.minBytes ?? 0));
+  const maxBytes = Math.max(minBytes, Math.round(bounds?.maxBytes ?? parsedBytes));
+  const positiveMinBytes = maxBytes >= 1 ? Math.max(1, minBytes) : minBytes;
+  const rawBytes = alignDisplayedBoundary(
+    gib,
+    parsedBytes,
+    positiveMinBytes,
+    maxBytes,
+    formatBytesAsGibInput,
+  );
+  if (!clamp && (rawBytes < positiveMinBytes || rawBytes > maxBytes)) {
     return { ok: false, reason: "range" };
   }
-  const clampedValue = clamp ? Math.max(minBytes, Math.min(maxBytes, rawBytes)) : rawBytes;
+  const clampedValue = clamp ? Math.max(positiveMinBytes, Math.min(maxBytes, rawBytes)) : rawBytes;
   const clamped = clampedValue !== rawBytes;
   if (snap) {
     const snappedValue = snapResourceValueToServerRule(clampedValue, {
       min: minBytes,
       max: maxBytes,
       step: bounds?.stepBytes ?? 1,
-      requested: bounds?.requestedBytes ?? minBytes,
+      requested: bounds?.requestedBytes ?? positiveMinBytes,
       stops: bounds?.stops,
       hasOptions: bounds?.hasOptions,
     });
@@ -4020,23 +4052,31 @@ export function parseCoresInputToMillis(raw, bounds, { clamp = false, snap = fal
   if (!trimmed) return { ok: false, reason: "empty" };
   const cores = parsePositiveDecimalInput(trimmed);
   if (cores === null) return { ok: false, reason: "invalid" };
-  const rawMilli = Math.round(cores * MILLI_PER_CORE);
-  if (!Number.isSafeInteger(rawMilli) || rawMilli <= 0) {
+  const parsedMilli = Math.round(cores * MILLI_PER_CORE);
+  if (!Number.isSafeInteger(parsedMilli) || parsedMilli <= 0) {
     return { ok: false, reason: "invalid" };
   }
-  const minMilli = Math.max(1, Math.round(bounds?.minMilli ?? 1));
-  const maxMilli = Math.max(minMilli, Math.round(bounds?.maxMilli ?? rawMilli));
-  if (!clamp && (rawMilli < minMilli || rawMilli > maxMilli)) {
+  const minMilli = Math.max(0, Math.round(bounds?.minMilli ?? 0));
+  const maxMilli = Math.max(minMilli, Math.round(bounds?.maxMilli ?? parsedMilli));
+  const positiveMinMilli = maxMilli >= 1 ? Math.max(1, minMilli) : minMilli;
+  const rawMilli = alignDisplayedBoundary(
+    cores,
+    parsedMilli,
+    positiveMinMilli,
+    maxMilli,
+    formatMillisAsCoresInput,
+  );
+  if (!clamp && (rawMilli < positiveMinMilli || rawMilli > maxMilli)) {
     return { ok: false, reason: "range" };
   }
-  const clampedValue = clamp ? Math.max(minMilli, Math.min(maxMilli, rawMilli)) : rawMilli;
+  const clampedValue = clamp ? Math.max(positiveMinMilli, Math.min(maxMilli, rawMilli)) : rawMilli;
   const clamped = clampedValue !== rawMilli;
   if (snap) {
     const snappedValue = snapResourceValueToServerRule(clampedValue, {
       min: minMilli,
       max: maxMilli,
       step: bounds?.stepMilli ?? 1,
-      requested: bounds?.requestedMilli ?? minMilli,
+      requested: bounds?.requestedMilli ?? positiveMinMilli,
       stops: bounds?.stops,
       hasOptions: bounds?.hasOptions,
     });
@@ -7492,7 +7532,7 @@ export function NativeBottomPill({
   const [cpuMillisById, setCpuMillisById] = useState(() => ({}));
   const [cpuInputById, setCpuInputById] = useState(() => ({}));
   const [cpuErrorById, setCpuErrorById] = useState(() => ({}));
-  const suppressNextApproveRef = useRef(new Set());
+  const suppressNextApproveRef = useRef(new Map());
   const [grantScopeById, setGrantScopeById] = useState(() => ({}));
   const [uiLocale, setUiLocale] = useState(() => readPersistedUiLocale());
   const pillCopy = getPillCopy(uiLocale);
@@ -12857,8 +12897,11 @@ export function NativeBottomPill({
       return;
     }
     if (decision === "approved" && suppressNextApproveRef.current.has(question.id)) {
+      const suppressUntil = suppressNextApproveRef.current.get(question.id);
       suppressNextApproveRef.current.delete(question.id);
-      return;
+      if (typeof suppressUntil === "number" && Date.now() <= suppressUntil) {
+        return;
+      }
     }
     const opChatKey = chatKey;
     inFlightSubmitIdsRef.current.add(question.id);
@@ -15410,7 +15453,12 @@ export function NativeBottomPill({
                                                 const committed = parsed.ok ? parsed.value : selectedMemoryBytes;
                                                 const changedByClampOrSnap = !parsed.ok || parsed.clamped || parsed.snapped;
                                                 if (changedByClampOrSnap) {
-                                                  suppressNextApproveRef.current.add(q.id);
+                                                  suppressNextApproveRef.current.set(q.id, Date.now() + 400);
+                                                  const fmtMem = formatBytes(committed) ?? `${committed} B`;
+                                                  setApprovalError({
+                                                    key: `momento:${q.id}`,
+                                                    message: pillCopy.resourceAdjustedNotice(pillCopy.memoryLabel, fmtMem),
+                                                  });
                                                 }
                                                 setMemoryBytesById((prev) => ({ ...prev, [q.id]: committed }));
                                                 setMemoryInputById((prev) => {
@@ -15616,7 +15664,12 @@ export function NativeBottomPill({
                                                 const committed = parsed.ok ? parsed.value : selectedCpuMillis;
                                                 const changedByClampOrSnap = !parsed.ok || parsed.clamped || parsed.snapped;
                                                 if (changedByClampOrSnap) {
-                                                  suppressNextApproveRef.current.add(q.id);
+                                                  suppressNextApproveRef.current.set(q.id, Date.now() + 400);
+                                                  const fmtCpu = formatCpuCoresLabel(committed) ?? `${committed}m`;
+                                                  setApprovalError({
+                                                    key: `momento:${q.id}`,
+                                                    message: pillCopy.resourceAdjustedNotice(pillCopy.cpuLabel, fmtCpu),
+                                                  });
                                                 }
                                                 setCpuMillisById((prev) => ({ ...prev, [q.id]: committed }));
                                                 setCpuInputById((prev) => {

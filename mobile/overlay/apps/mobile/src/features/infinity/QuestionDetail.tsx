@@ -105,7 +105,7 @@ interface SliderGestureState {
   didDrag: boolean;
 }
 
-function createResourceSliderController() {
+export function createResourceSliderController() {
   const s: SliderGestureState = {
     trackWidth: 0,
     trackPageX: 0,
@@ -124,13 +124,14 @@ function createResourceSliderController() {
   };
 
   const panResponder = PanResponder.create({
-    onStartShouldSetPanResponder: () => !s.disabled,
+    // Do not claim touch-down so parent ScrollView can scroll vertically.
+    onStartShouldSetPanResponder: () => false,
     onMoveShouldSetPanResponder: (_, gs) =>
       !s.disabled && shouldClaimSliderMove(gs.dx, gs.dy),
-    onPanResponderTerminationRequest: () => false,
-    onShouldBlockNativeResponder: () => true,
+    onPanResponderTerminationRequest: () => !s.didDrag,
+    onShouldBlockNativeResponder: () => s.didDrag,
     onPanResponderGrant: (evt) => {
-      s.didDrag = false;
+      s.didDrag = true;
       const { pageX, locationX } = evt.nativeEvent;
       if (Number.isFinite(pageX) && Number.isFinite(locationX)) {
         s.trackPageX = pageX - locationX;
@@ -144,17 +145,7 @@ function createResourceSliderController() {
       if (width <= 0 || !Number.isFinite(pageX)) return;
       applyRatio(pageXToRatio(pageX, s.trackPageX, width));
     },
-    onPanResponderRelease: (evt, gs) => {
-      const width = s.trackWidth;
-      if (width <= 0 || s.disabled) return;
-      if (!s.didDrag && Math.abs(gs.dx) <= 6 && Math.abs(gs.dy) <= 6) {
-        const { pageX } = evt.nativeEvent;
-        if (Number.isFinite(pageX)) {
-          applyRatio(pageXToRatio(pageX, s.trackPageX, width));
-        } else {
-          applyRatio(locationXToRatio(evt.nativeEvent.locationX, width));
-        }
-      }
+    onPanResponderRelease: () => {
       s.didDrag = false;
     },
     onPanResponderTerminate: () => {
@@ -164,6 +155,10 @@ function createResourceSliderController() {
 
   return {
     panHandlers: panResponder.panHandlers,
+    applyTap(locationX: number) {
+      if (s.disabled || s.trackWidth <= 0) return;
+      applyRatio(locationXToRatio(locationX, s.trackWidth));
+    },
     update(next: Partial<SliderGestureState>) {
       if (next.trackWidth !== undefined) s.trackWidth = next.trackWidth;
       if (next.stops !== undefined) s.stops = next.stops;
@@ -238,23 +233,31 @@ function ResourceTrackSlider({
       {...sliderController.panHandlers}
       className={`h-8 min-w-0 flex-1 justify-center ${disabled ? "opacity-40" : ""}`}
     >
-      <View
-        pointerEvents="none"
-        className="h-1.5 w-full overflow-hidden rounded-full bg-subtle"
+      <Pressable
+        disabled={disabled}
+        onPress={(evt) => {
+          sliderController.applyTap(evt.nativeEvent.locationX);
+        }}
+        className="h-8 w-full justify-center"
       >
         <View
-          className="h-full rounded-full bg-red-500/80"
-          style={{ width: `${Math.max(4, pct)}%` }}
+          pointerEvents="none"
+          className="h-1.5 w-full overflow-hidden rounded-full bg-subtle"
+        >
+          <View
+            className="h-full rounded-full bg-red-500/80"
+            style={{ width: `${Math.max(4, pct)}%` }}
+          />
+        </View>
+        <View
+          pointerEvents="none"
+          className="size-[18px] rounded-full border-2 border-red-400 bg-card"
+          style={{
+            position: "absolute",
+            left: thumbLeft,
+          }}
         />
-      </View>
-      <View
-        pointerEvents="none"
-        className="size-[18px] rounded-full border-2 border-red-400 bg-card"
-        style={{
-          position: "absolute",
-          left: thumbLeft,
-        }}
-      />
+      </Pressable>
     </View>
   );
 }
@@ -730,7 +733,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
       const expiredNow =
         expired(q) || Boolean(formatExpiryCountdown(effectiveExpiresAt)?.expired);
       if (invalid || expiredNow) {
-        throw new Error("Check the grant controls and expiry.");
+        throw new Error(pillCopy.checkGrantControls);
       }
     }
   }
@@ -759,6 +762,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           grant_scope?: ApprovalGrantScope;
         } = {};
         if (action === "approved") {
+          const adjustedNotices: string[] = [];
           let resolvedMemoryBytes = memoryBytes;
           if (memSpec && memoryDraft !== null) {
             const parsedMem = parseGibInputToBytes(
@@ -774,7 +778,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
               { snap: true },
             );
             if (!parsedMem.ok) {
-              setError("Check the grant controls and expiry.");
+              setError(pillCopy.checkGrantControls);
               lock.current = false;
               setBusy(false);
               return;
@@ -783,6 +787,8 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             if (parsedMem.snapped) {
               setMemory(String(parsedMem.value));
               setMemoryDraft(null);
+              const fmtMem = formatBytes(parsedMem.value) ?? `${formatBytesAsGibInput(parsedMem.value)} GiB`;
+              adjustedNotices.push(pillCopy.resourceAdjustedNotice(pillCopy.memoryLabel, fmtMem));
             }
           }
           let resolvedCpuMillis = cpuMillis;
@@ -800,7 +806,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
               { snap: true },
             );
             if (!parsedCpu.ok) {
-              setError("Check the grant controls and expiry.");
+              setError(pillCopy.checkGrantControls);
               lock.current = false;
               setBusy(false);
               return;
@@ -809,7 +815,15 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             if (parsedCpu.snapped) {
               setCpu(String(parsedCpu.value));
               setCpuDraft(null);
+              const fmtCpu = `${formatMillisAsCoresInput(parsedCpu.value)} ${pillCopy.coresLabel}`;
+              adjustedNotices.push(pillCopy.resourceAdjustedNotice(pillCopy.cpuLabel, fmtCpu));
             }
+          }
+          if (adjustedNotices.length > 0) {
+            setError(adjustedNotices.join(" "));
+            lock.current = false;
+            setBusy(false);
+            return;
           }
           if (spec) grantedOverrides.duration_seconds = seconds;
           if (memSpec) grantedOverrides.memory_bytes = resolvedMemoryBytes;

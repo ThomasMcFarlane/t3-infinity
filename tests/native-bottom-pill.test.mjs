@@ -82,6 +82,11 @@ import {
   resolveDurationControlSpec,
   resolveMemoryControlSpec,
   resolvePromptOptionLayout,
+  formatBytesAsGibInput,
+  isResourceValueServerValid,
+  parseCoresInputToMillis,
+  parseGibInputToBytes,
+  snapResourceValueToServerRule,
   safePreviewHtml,
   safeQuestionLinkHref,
   safeQuestionImageUrl,
@@ -21932,4 +21937,80 @@ test("mo-tp7pn0 R1: Desktop grant_scope submits one_shot with memoised callbacks
     null,
     "collapsed pill bar must not show generic question icon when only RFT items are queued",
   );
+});
+
+test("mo-w3xi0z R2: Desktop min=0 lattice snapping, 3-decimal boundary rounding, and blur-click guard notice", () => {
+  const GIB = 1024 ** 3;
+
+  // Blocker 1: min = 0 counts steps from real min (0), excludes 0 output
+  const zeroMinCpuSpec = { min: 0, max: 8000, step: 500, requested: 1000 };
+  assert.equal(isResourceValueServerValid(0, zeroMinCpuSpec), false);
+  assert.equal(isResourceValueServerValid(3000, zeroMinCpuSpec), true);
+  assert.equal(isResourceValueServerValid(3001, zeroMinCpuSpec), false);
+  assert.equal(snapResourceValueToServerRule(3000, zeroMinCpuSpec), 3000);
+  assert.equal(snapResourceValueToServerRule(100, zeroMinCpuSpec), 500);
+  assert.deepEqual(
+    parseCoresInputToMillis(
+      "3",
+      { minMilli: 0, maxMilli: 8000, stepMilli: 500, requestedMilli: 1000 },
+      { snap: true },
+    ),
+    { ok: true, value: 3000, clamped: false, snapped: false },
+  );
+  assert.deepEqual(
+    parseCoresInputToMillis(
+      "0.1",
+      { minMilli: 0, maxMilli: 8000, stepMilli: 500, requestedMilli: 1000 },
+      { clamp: true, snap: true },
+    ),
+    { ok: true, value: 500, clamped: false, snapped: true },
+  );
+
+  const zeroMinMemSpec = { min: 0, max: 16 * GIB, step: 1 * GIB, requested: 4 * GIB };
+  assert.equal(isResourceValueServerValid(0, zeroMinMemSpec), false);
+  assert.equal(isResourceValueServerValid(9 * GIB, zeroMinMemSpec), true);
+  assert.equal(isResourceValueServerValid(9 * GIB + 1, zeroMinMemSpec), false);
+  assert.equal(snapResourceValueToServerRule(9 * GIB, zeroMinMemSpec), 9 * GIB);
+  assert.deepEqual(
+    parseGibInputToBytes(
+      "9",
+      { minBytes: 0, maxBytes: 16 * GIB, stepBytes: 1 * GIB, requestedBytes: 4 * GIB },
+      { snap: true },
+    ),
+    { ok: true, value: 9 * GIB, clamped: false, snapped: false },
+  );
+
+  // Medium 5: retyping exact 3-decimal displayed min/max strings maps directly to min/max
+  assert.equal(formatBytesAsGibInput(8_000_000_000), "7.451");
+  assert.equal(formatBytesAsGibInput(1_000_000_000), "0.931");
+  const decBounds = {
+    minBytes: 1_000_000_000,
+    maxBytes: 8_000_000_000,
+    stepBytes: 1_000_000_000,
+    requestedBytes: 4_000_000_000,
+  };
+  assert.deepEqual(parseGibInputToBytes("7.451", decBounds), {
+    ok: true,
+    value: 8_000_000_000,
+    clamped: false,
+    snapped: false,
+  });
+  assert.deepEqual(parseGibInputToBytes("0.931", decBounds), {
+    ok: true,
+    value: 1_000_000_000,
+    clamped: false,
+    snapped: false,
+  });
+  assert.deepEqual(parseGibInputToBytes("7.452", decBounds), { ok: false, reason: "range" });
+  assert.deepEqual(parseGibInputToBytes("0.930", decBounds), { ok: false, reason: "range" });
+
+  // Medium 4: blur-click guard uses a short timestamp window and shows localized notice
+  const src = fs.readFileSync(
+    path.join(path.dirname(fileURLToPath(import.meta.url)), "../src/native-bottom-pill.mjs"),
+    "utf8",
+  );
+  assert.match(src, /const suppressNextApproveRef = useRef\(new Map\(\)\);/);
+  assert.match(src, /suppressNextApproveRef\.current\.set\(q\.id,\s*Date\.now\(\)\s*\+\s*400\);/);
+  assert.match(src, /Date\.now\(\)\s*<=\s*suppressUntil/);
+  assert.match(src, /pillCopy\.resourceAdjustedNotice/);
 });

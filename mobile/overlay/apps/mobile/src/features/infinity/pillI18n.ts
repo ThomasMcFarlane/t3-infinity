@@ -23,6 +23,8 @@ export type PillCopy = {
   cpuInputLabel: string;
   resourceRangeError: (min: string, max: string) => string;
   resourceNumberInvalid: string;
+  resourceAdjustedNotice: (label: string, value: string) => string;
+  checkGrantControls: string;
   decrease: (label: string) => string;
   increase: (label: string) => string;
   currentTurn: string;
@@ -64,6 +66,9 @@ const COPY: Record<PillLocale, PillCopy> = {
     cpuInputLabel: "CPU (cores)",
     resourceRangeError: (min, max) => `Enter a value between ${min} and ${max}.`,
     resourceNumberInvalid: "Enter a valid positive number.",
+    resourceAdjustedNotice: (label, value) =>
+      `${label} adjusted to ${value}. Tap Approve again to confirm.`,
+    checkGrantControls: "Check the grant controls and expiry.",
     decrease: (label) => `Decrease ${label}`,
     increase: (label) => `Increase ${label}`,
     currentTurn: "Current turn",
@@ -103,6 +108,9 @@ const COPY: Record<PillLocale, PillCopy> = {
     cpuInputLabel: "ซีพียู (คอร์)",
     resourceRangeError: (min, max) => `กรุณาระบุค่าระหว่าง ${min} ถึง ${max}`,
     resourceNumberInvalid: "กรุณาระบุตัวเลขที่มากกว่า 0",
+    resourceAdjustedNotice: (label, value) =>
+      `ปรับค่า${label}เป็น ${value} แล้ว กรุณาแตะอนุมัติอีกครั้งเพื่อยืนยัน`,
+    checkGrantControls: "กรุณาตรวจสอบค่าสิทธิ์และวันหมดอายุ",
     decrease: (label) => `ลด${label}`,
     increase: (label) => `เพิ่ม${label}`,
     currentTurn: "รอบปัจจุบัน",
