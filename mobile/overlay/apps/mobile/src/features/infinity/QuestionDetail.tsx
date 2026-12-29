@@ -686,7 +686,7 @@ const approvalReasonConfirmed = new Map<
 >();
 
 function parseServerDraftTimestampMs(question: Question): number {
-  const q = question as Record<string, unknown>;
+  const q = question as unknown as Record<string, unknown>;
   for (const val of [q.draft_updated_at, q.draftUpdatedAt, q.updated_at, q.updatedAt]) {
     if (typeof val === "number" && Number.isFinite(val) && val > 0) return val;
     if (typeof val === "string" && val.trim()) {
