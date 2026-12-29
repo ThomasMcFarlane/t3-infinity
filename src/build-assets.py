@@ -1242,7 +1242,7 @@ def main(argv=None):
         shutil.copyfile(Path(__file__).with_name(source), dist / "assets" / target)
 
 
-    for feature in ("pending", "provider-order", "reply-chips", "markdown-lists", "voice-reconnect", "reload-guard", "transcript-rail", "collapsed-links", "system-event-rows", "runtime-versions", "html-render-links", "timeline-order", "environments-drawer", "legacy-pill-toggle", "toast-upgrade", "auto-reauth", "resize-observer"):
+    for feature in ("pending", "provider-order", "reply-chips", "markdown-lists", "voice-reconnect", "reload-guard", "transcript-rail", "collapsed-links", "system-event-rows", "runtime-versions", "html-render-links", "timeline-order", "environments-drawer", "legacy-pill-toggle", "toast-upgrade", "auto-reauth", "resize-observer", "tailnet-hosts"):
         patch = runpy.run_path(str(Path(__file__).with_name(f"patch-{feature}.py")))
         patch[f"patch_{feature.replace('-', '_')}"](patch_bundle, add_module)
 
