@@ -1601,6 +1601,42 @@ test("section actions overlay out of flow so counts stay flush right and hover n
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?\.t3-section-actions[\s\S]*?transition:\s*none;/);
 });
 
+test("attention badges stay right-aligned and hover actions render left of the badge (mo-fjttss)", () => {
+  const css = readFileSync(new URL("../src/chat-splits.css", import.meta.url), "utf8");
+  const slotRule = css.match(
+    /:is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\),\s*:is\(\.group\\\/sidebar-row, \.group\\\/thread-group\):hover :is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\)\s*\{([^}]+)\}/,
+  )?.[1];
+  assert.ok(slotRule, "expected attention status-slot rule");
+  assert.match(slotRule, /margin-left:\s*auto;/);
+  assert.match(slotRule, /justify-content:\s*flex-end;/);
+  assert.match(slotRule, /opacity:\s*1 !important;/);
+  assert.doesNotMatch(slotRule, /display:\s*flex;/, "must not override Tailwind .hidden or .grid jump-hint mode");
+
+  const badgeRule = css.match(
+    /:is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :first-child,\s*:is\(\.group\\\/sidebar-row, \.group\\\/thread-group\):hover :is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :first-child\s*\{([^}]+)\}/,
+  )?.[1];
+  assert.ok(badgeRule, "expected attention badge (> :first-child) rule");
+  assert.match(badgeRule, /order:\s*2;/);
+  assert.match(badgeRule, /position:\s*relative !important;/);
+  assert.match(badgeRule, /right:\s*auto !important;/);
+  assert.match(badgeRule, /opacity:\s*1 !important;/);
+
+  const hoverActionsRule = css.match(
+    /:is\(\[data-thread-item\], \.t3-compact-row, \.group\\\/sidebar-row\):is\(:hover, :has\(:focus-visible\)\) :is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :nth-child\(2\):not\(\[data-jump-hint\]\),\s*:is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\):is\(:hover, :has\(:focus-visible\)\) > :nth-child\(2\):not\(\[data-jump-hint\]\)\s*\{([^}]+)\}/,
+  )?.[1];
+  assert.ok(hoverActionsRule, "expected hover actions (> :nth-child(2)) rule");
+  assert.match(hoverActionsRule, /order:\s*1;/);
+  assert.match(hoverActionsRule, /position:\s*static !important;/);
+  assert.match(hoverActionsRule, /opacity:\s*1 !important;/);
+  assert.match(hoverActionsRule, /pointer-events:\s*auto !important;/);
+
+  const compactBadgeRule = css.match(
+    /\.t3-compact-row:is\(:hover, :has\(:focus-visible\)\) \.group\\\/sidebar-status-slot:has\(\.t3-attention-icons\) > :first-child\s*\{([^}]+)\}/,
+  )?.[1];
+  assert.ok(compactBadgeRule, "expected compact row hover badge rule");
+  assert.match(compactBadgeRule, /order:\s*2;/);
+});
+
 test("orchestrator chevron toggle disables drag and stops pointerdown propagation inside draggable rows (mo-eovmwk)", () => {
   withMemoryStorage(() => {
     const jsx = (type, props, key) => ({ type, props, key });
