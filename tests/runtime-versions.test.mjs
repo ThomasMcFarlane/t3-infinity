@@ -1530,7 +1530,7 @@ describe("desktop runtime telemetry", () => {
       { origin: b, environmentId: "env-b" },
     ]);
     await store.refresh();
-    assert.deepEqual(calls, [a + RUNTIME_VERSIONS_PATH, b + RUNTIME_VERSIONS_PATH]);
+    assert.deepEqual(calls.filter(u => u !== "/t3-infinity-config.json"), [a + RUNTIME_VERSIONS_PATH, b + RUNTIME_VERSIONS_PATH]);
     assert.equal(store.getThreadEntry("abc", "env-a").thread.resources.cpuPercent, 17);
     assert.equal(store.getThreadEntry("abc", "env-a").thread.resources.memoryPercent, 31);
     assert.equal(store.getThreadEntry("abc", "env-b").thread.resources.cpuPercent, 25);
@@ -1680,7 +1680,7 @@ describe("desktop runtime telemetry", () => {
     try {
       drawer.setEnvironments([...environments]);
       const nodes = await drawer.refresh();
-      assert.deepEqual(calls, [a + RUNTIME_VERSIONS_PATH]);
+      assert.deepEqual(calls.filter(u => u !== "/t3-infinity-config.json"), [a + RUNTIME_VERSIONS_PATH]);
       assert.deepEqual(nodes.get("node-a"), { cpuPercent: 30, memoryPercent: 40 });
       for (const render of components) {
         const bars = collectNodes(render(props), node => node.props.role === "progressbar");
@@ -1711,7 +1711,7 @@ describe("desktop runtime telemetry", () => {
       });
       store.setRemoteOrigins([a, a + "/", b]);
       await store.refresh();
-      assert.deepEqual(calls, [a, b].map(origin => origin + RUNTIME_VERSIONS_PATH));
+      assert.deepEqual(calls.filter(u => u !== "/t3-infinity-config.json"), [a, b].map(origin => origin + RUNTIME_VERSIONS_PATH));
       assert.equal(store.getThreadEntry("mcp:launch:abc").thread.resources.cpuPercent, 25);
     });
   }
@@ -1721,6 +1721,7 @@ describe("desktop runtime telemetry", () => {
     const store = createRuntimeVersionsStore({
       win, pollIntervalMs: 0,
       fetchImpl: (url, options) => {
+        if (url === "/t3-infinity-config.json") return new Response(null, { status: 404 });
         if (url === a + RUNTIME_VERSIONS_PATH) return Response.json(payload);
         signal = options.signal;
         return new Promise(resolve => { finish = resolve; });
@@ -1729,6 +1730,8 @@ describe("desktop runtime telemetry", () => {
     const unsubscribe = store.subscribe(() => {});
     try {
       const pending = store.refresh();
+      await Promise.resolve();
+      await Promise.resolve();
       store.setRemoteOrigins([a]);
       assert.ok(signal.aborted);
       await store.refresh();
@@ -1751,7 +1754,7 @@ describe("desktop runtime telemetry", () => {
       });
       store.setRemoteOrigins([a]);
       await store.refresh();
-      assert.deepEqual(calls, [a, fallback].map(origin => origin + RUNTIME_VERSIONS_PATH));
+      assert.deepEqual(calls.filter(u => u !== "/t3-infinity-config.json"), [a, fallback].map(origin => origin + RUNTIME_VERSIONS_PATH));
     }
   });
 });
@@ -2127,7 +2130,7 @@ describe("mo-kaj2gq schemeless origin resolution", () => {
       },
     ]);
     await adapter.refresh();
-    assert.deepEqual(calls, ["https://t3.hq0.dynacom.dev/api/runtime-versions"]);
+    assert.deepEqual(calls.filter(u => u !== "/t3-infinity-config.json"), ["https://t3.hq0.dynacom.dev/api/runtime-versions"]);
     assert.equal(adapter.getSnapshot().get("hq0")?.cpuPercent, 31.47);
     assert.equal(adapter.getSnapshot().get("hq")?.memoryPercent, 95);
     assert.equal(adapter.getSnapshot().get("hq1")?.cpuPercent, 23.97);
@@ -2188,7 +2191,7 @@ describe("mo-kaj2gq schemeless origin resolution", () => {
       },
     ]);
     await adapter.refresh();
-    assert.deepEqual(calls, ["https://t3.hq0.dynacom.dev/api/runtime-versions"]);
+    assert.deepEqual(calls.filter(u => u !== "/t3-infinity-config.json"), ["https://t3.hq0.dynacom.dev/api/runtime-versions"]);
     assert.equal(store.getThreadEntry("thread-hq0", "env-hq0-top")?.thread.resources.cpuPercent, 25);
 
     store.stop();

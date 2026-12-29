@@ -1,3 +1,5 @@
+import { getRuntimeVersionsStore } from "./runtime-versions.mjs";
+
 export const TELEMETRY_ENDPOINT = "/@t3code/desktop-frontend-telemetry";
 const RUNTIME_CONFIG_PATH = "/t3-infinity-config.json";
 export const HEARTBEAT_INTERVAL_MS = 30_000;
@@ -171,6 +173,24 @@ function readRuntimeCounters(win) {
   }
 }
 
+function readRuntimeVersionsCounts(getSnapshot) {
+  try {
+    const snap = typeof getSnapshot === "function" ? getSnapshot() : null;
+    if (!snap || typeof snap !== "object") {
+      return { rtNodes: 0, rtThreads: 0 };
+    }
+    const rtNodes = snap.nodes && typeof snap.nodes === "object"
+      ? Object.keys(snap.nodes).length
+      : 0;
+    const rtThreads = snap.threads && typeof snap.threads === "object"
+      ? Object.keys(snap.threads).length
+      : 0;
+    return { rtNodes, rtThreads };
+  } catch {
+    return { rtNodes: 0, rtThreads: 0 };
+  }
+}
+
 function readVisibilityState(doc) {
   try {
     const state = doc?.visibilityState;
@@ -211,6 +231,7 @@ export function createRendererTelemetry({
   setIntervalImpl = globalThis.setInterval,
   clearIntervalImpl = globalThis.clearInterval,
   BlobImpl = globalThis.Blob ?? null,
+  getRuntimeVersionsSnapshot = () => getRuntimeVersionsStore().getSnapshot(),
 } = {}) {
   const storage = sessionStorageImpl !== undefined
     ? sessionStorageImpl
@@ -334,6 +355,7 @@ export function createRendererTelemetry({
     if (disposed) return;
     const mem = readMemory(performanceImpl);
     const counters = readRuntimeCounters(windowImpl);
+    const rtCounts = readRuntimeVersionsCounts(getRuntimeVersionsSnapshot);
     send({
       event: "heartbeat",
       sessionId,
@@ -343,6 +365,8 @@ export function createRendererTelemetry({
       heapLimitBytes: mem.heapLimitBytes,
       threadCount: counters.threadCount,
       envCount: counters.envCount,
+      rtNodes: rtCounts.rtNodes,
+      rtThreads: rtCounts.rtThreads,
       domNodes: readDomNodes(documentImpl),
       visibilityState: readVisibilityState(documentImpl),
     });

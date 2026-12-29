@@ -1,0 +1,118 @@
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  RUNTIME_VERSIONS_PROXY_ENDPOINT,
+  createRuntimeVersionsProxyHandler,
+  deriveRuntimeVersionsUrl,
+  parseUpstreamUrls,
+  resolveRuntimeVersionsCorsOrigin,
+} from "../src/runtime-versions-proxy.mjs";
+
+function makeReq(method, url, headers = {}) {
+  return { method, url, headers };
+}
+
+function makeRes() {
+  const headers = {};
+  let status = 0;
+  let body = "";
+  return {
+    setHeader(k, v) { headers[k.toLowerCase()] = v; },
+    writeHead(code, extra = {}) {
+      status = code;
+      for (const [k, v] of Object.entries(extra)) {
+        headers[k.toLowerCase()] = v;
+      }
+      return this;
+    },
+    end(chunk = "") {
+      body = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+    },
+    get status() { return status; },
+    get headers() { return headers; },
+    get body() { return body; },
+  };
+}
+
+describe("runtime-versions-proxy", () => {
+  test("parseUpstreamUrls parses comma-separated http/https URLs and rejects credentials", () => {
+    const urls = parseUpstreamUrls(
+      "http://t3-hq0.t3-cluster.svc.cluster.local:9479/api/runtime-versions, https://user:pass@evil.example/x, http://t3-hq1.t3-cluster.svc.cluster.local:9479/api/runtime-versions",
+    );
+    assert.deepStrictEqual(urls, [
+      "http://t3-hq0.t3-cluster.svc.cluster.local:9479/api/runtime-versions",
+      "http://t3-hq1.t3-cluster.svc.cluster.local:9479/api/runtime-versions",
+    ]);
+  });
+
+  test("deriveRuntimeVersionsUrl derives endpoint from telemetryUrl when explicitUrl is unset", () => {
+    assert.strictEqual(
+      deriveRuntimeVersionsUrl({
+        telemetryUrl: "https://t3-infinity.dynacom.dev/@t3code/desktop-frontend-telemetry",
+      }),
+      "https://t3-infinity.dynacom.dev/@t3code/desktop-frontend-runtime-versions",
+    );
+  });
+
+  test("resolveRuntimeVersionsCorsOrigin allows t3code://app and *.dynacom.dev, blocks third-party origins", () => {
+    assert.strictEqual(resolveRuntimeVersionsCorsOrigin("t3code://app"), "t3code://app");
+    assert.strictEqual(resolveRuntimeVersionsCorsOrigin("https://t3.hq0.dynacom.dev"), "https://t3.hq0.dynacom.dev");
+    assert.strictEqual(resolveRuntimeVersionsCorsOrigin("https://evil.example"), null);
+  });
+
+  test("enforces Bearer authToken, fails over across upstreams, and caches responses", async () => {
+    const calls = [];
+    let currentNow = 1_000;
+    const samplePayload = {
+      nodes: { hq0: { cpuPercent: 12.5, memoryPercent: 30.1 } },
+      threads: { "thread-1": { node: "hq0", resources: { cpuPercent: 1.2, memoryPercent: 5.4 } } },
+    };
+    const handler = createRuntimeVersionsProxyHandler({
+      upstreams: [
+        "http://t3-hq0.t3-cluster.svc.cluster.local:9479/api/runtime-versions",
+        "http://t3-hq1.t3-cluster.svc.cluster.local:9479/api/runtime-versions",
+      ],
+      authToken: "secret-runtime-token-1234",
+      cacheTtlMs: 5_000,
+      now: () => currentNow,
+      fetchImpl: async (url) => {
+        calls.push(url);
+        if (url.includes("t3-hq0")) return { ok: false, status: 503 };
+        return { ok: true, status: 200, json: async () => samplePayload };
+      },
+    });
+
+    // Reject missing/wrong token
+    const unauthRes = makeRes();
+    await handler(makeReq("GET", RUNTIME_VERSIONS_PROXY_ENDPOINT, { origin: "t3code://app" }), unauthRes);
+    assert.strictEqual(unauthRes.status, 401);
+    assert.strictEqual(unauthRes.headers["access-control-allow-origin"], "t3code://app");
+    assert.strictEqual(calls.length, 0);
+
+    // Preflight OPTIONS succeeds without token
+    const optRes = makeRes();
+    await handler(makeReq("OPTIONS", RUNTIME_VERSIONS_PROXY_ENDPOINT, { origin: "t3code://app" }), optRes);
+    assert.strictEqual(optRes.status, 204);
+    assert.strictEqual(optRes.headers["access-control-allow-origin"], "t3code://app");
+
+    // Authorized GET fails over from hq0 to hq1 and caches result
+    const okRes = makeRes();
+    await handler(makeReq("GET", RUNTIME_VERSIONS_PROXY_ENDPOINT, {
+      origin: "t3code://app",
+      authorization: "Bearer secret-runtime-token-1234",
+    }), okRes);
+    assert.strictEqual(okRes.status, 200);
+    assert.deepStrictEqual(JSON.parse(okRes.body), samplePayload);
+    assert.strictEqual(calls.length, 2);
+
+    // Second GET within cache TTL hits cache
+    currentNow += 2_000;
+    const cachedRes = makeRes();
+    await handler(makeReq("GET", RUNTIME_VERSIONS_PROXY_ENDPOINT, {
+      origin: "t3code://app",
+      authorization: "Bearer secret-runtime-token-1234",
+    }), cachedRes);
+    assert.strictEqual(cachedRes.status, 200);
+    assert.strictEqual(calls.length, 2);
+  });
+});

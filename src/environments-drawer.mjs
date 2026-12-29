@@ -25,6 +25,7 @@
 import {
   createRuntimeVersionsStore,
   getRuntimeVersionsStore,
+  httpOrigin,
   isLoopbackHost,
   getResourceBarState,
   formatResourcePercent,
@@ -110,25 +111,76 @@ function wsToHttpUrl(value) {
   return "";
 }
 
-function resolveEnvironmentHttpUrl(env) {
+function unwrapOption(value) {
+  if (!value || typeof value !== "object") return null;
+  if (value._tag === "None") return null;
+  if (value._tag === "Some") return value.value && typeof value.value === "object" ? value.value : null;
+  if ("value" in value && value.value && typeof value.value === "object") return value.value;
+  return value;
+}
+
+function collectAlternateRouteUrls(env) {
+  const routes = Array.isArray(env?.entry?.alternateRoutes)
+    ? env.entry.alternateRoutes
+    : Array.isArray(env?.alternateRoutes)
+      ? env.alternateRoutes
+      : [];
+  const urls = [];
+  for (const route of routes) {
+    if (!route || typeof route !== "object") continue;
+    const routeTarget = route.target && typeof route.target === "object" ? route.target : null;
+    const routeProfile = unwrapOption(route.profile);
+    urls.push(
+      routeTarget?.httpBaseUrl,
+      routeProfile?.httpBaseUrl,
+      route.httpBaseUrl,
+      wsToHttpUrl(routeTarget?.wsBaseUrl),
+      wsToHttpUrl(routeProfile?.wsBaseUrl),
+      wsToHttpUrl(route.wsBaseUrl),
+    );
+  }
+  return urls;
+}
+
+export function resolveEnvironmentHttpUrl(env, getPreparedConnection = null) {
   if (!env || typeof env !== "object") return "";
   const target = env.entry?.target ?? env.target ?? null;
+  const profile = unwrapOption(env.entry?.profile ?? env.profile);
+  const envId = env.environmentId ?? env.id ?? env.entry?.environmentId ?? null;
+  let prepared = null;
+  if (envId && typeof getPreparedConnection === "function") {
+    try {
+      prepared = getPreparedConnection(envId);
+    } catch {
+      prepared = null;
+    }
+  }
   const candidates = [
     target?.httpBaseUrl,
     env.httpBaseUrl,
     env.entry?.httpBaseUrl,
+    profile?.httpBaseUrl,
+    prepared?.httpBaseUrl,
     wsToHttpUrl(target?.wsBaseUrl),
     wsToHttpUrl(env.wsBaseUrl),
     wsToHttpUrl(env.entry?.wsBaseUrl),
+    wsToHttpUrl(profile?.wsBaseUrl),
+    wsToHttpUrl(prepared?.wsBaseUrl),
+    ...collectAlternateRouteUrls(env),
     env.displayUrl,
     target?.url,
   ];
+  let firstNonEmpty = "";
   for (const candidate of candidates) {
-    if (typeof candidate === "string" && candidate.trim()) {
-      return candidate.trim();
+    if (typeof candidate !== "string") continue;
+    const trimmed = candidate.trim();
+    if (!trimmed) continue;
+    if (!firstNonEmpty) firstNonEmpty = trimmed;
+    if (httpOrigin(trimmed)) {
+      return trimmed;
     }
   }
-  return "";
+  return firstNonEmpty;
 }
 
 /**
@@ -563,6 +615,7 @@ export function filterPersistentEnvironments(environments, options = {}) {
     nowMs = Date.now(),
     filterDismissed = null,
     formatConnectionError = null,
+    getPreparedConnection = null,
   } = options;
   if (!Array.isArray(environments)) return [];
 
@@ -605,7 +658,7 @@ export function filterPersistentEnvironments(environments, options = {}) {
       env.label ?? env.environmentLabel ?? env.entry?.target?.label ?? envId;
     const label = String(rawLabel || envId).trim() || envId;
     const displayUrl = typeof env.displayUrl === "string" ? env.displayUrl : "";
-    const telemetryLookupUrl = displayUrl || resolveEnvironmentHttpUrl(env);
+    const telemetryLookupUrl = displayUrl || resolveEnvironmentHttpUrl(env, getPreparedConnection);
     const pinned = Boolean(env.pinned ?? env.isPinned ?? env.entry?.pinned);
     const telemetry = lookupEnvironmentTelemetry(telemetryMap, envId, label, telemetryLookupUrl);
     const canDismissUntilClear = Boolean(overloaded && pressure?.severeSince !== undefined);
@@ -738,16 +791,17 @@ export function createDrawerStateController(storage = null, key = STORAGE_KEY_OP
   };
 }
 
-// The live presentations hook supplies HTTP base URLs (or schemeless display
-// hostnames) for bearer and primary connections. SSH labels and relays are not
-// HTTP endpoints.
-function connectedOrigins(environments, primaryEnvironmentId) {
+// Collect enabled remote environments for the runtime-versions store.
+// Connected HTTP origins are polled directly; Relay/SSH and disconnected
+// enabled remote environments still register `{ environmentId, nodes }` so
+// cluster-wide payloads preserve `nodeOwners` mapping.
+export function connectedOrigins(environments, primaryEnvironmentId, getPreparedConnection = null) {
   const origins = [];
-  for (const env of environments) {
-    if (!isEnvironmentEnabled(env) || isLocalEnvironmentEntry(env, primaryEnvironmentId)
-        || !getEnvironmentConnectionStatus(env).connected) continue;
+  for (const env of Array.isArray(environments) ? environments : []) {
+    if (!isEnvironmentEnabled(env) || isLocalEnvironmentEntry(env, primaryEnvironmentId)) continue;
+    const connected = getEnvironmentConnectionStatus(env).connected;
     const target = env.entry?.target ?? env.target;
-    const value = resolveEnvironmentHttpUrl(env);
+    const value = resolveEnvironmentHttpUrl(env, getPreparedConnection);
     const environmentId = env.environmentId ?? env.id ?? env.entry?.environmentId;
     const label = env.label ?? env.environmentLabel ?? target?.label;
     const nodeCandidates = new Set();
@@ -762,8 +816,18 @@ function connectedOrigins(environments, primaryEnvironmentId) {
         nodeCandidates.add(candidate);
       }
     }
+    for (const altUrl of collectAlternateRouteUrls(env)) {
+      for (const candidate of extractHostnameNodeCandidates(altUrl)) {
+        nodeCandidates.add(candidate);
+      }
+    }
+    if (typeof target?.host === "string" && target.host.trim()) {
+      for (const candidate of extractHostnameNodeCandidates(target.host)) {
+        nodeCandidates.add(candidate);
+      }
+    }
     origins.push({
-      origin: value,
+      origin: connected ? value : "",
       environmentId,
       nodes: [...nodeCandidates],
     });
@@ -781,13 +845,24 @@ function getSharedController() {
   return sharedController;
 }
 
-export function createRuntimeVersionsTelemetryAdapter(rtStore = getRuntimeVersionsStore()) {
+export function createRuntimeVersionsTelemetryAdapter(
+  rtStore = getRuntimeVersionsStore(),
+  { getPreparedConnection = null } = {},
+) {
   return {
     async refresh() {
       return extractEnvironmentTelemetryMap(await rtStore.refresh());
     },
-    setEnvironments(environments, primaryEnvironmentId) {
-      rtStore.setRemoteOrigins(connectedOrigins(environments, primaryEnvironmentId));
+    setEnvironments(environments, primaryEnvironmentId, getPreparedConnectionOverride = undefined) {
+      const preparedFn = getPreparedConnectionOverride !== undefined
+        ? getPreparedConnectionOverride
+        : getPreparedConnection;
+      const entries = connectedOrigins(environments, primaryEnvironmentId, preparedFn);
+      if (typeof rtStore.setRemoteOrigins === "function") {
+        rtStore.setRemoteOrigins(entries);
+      } else if (typeof rtStore.setKnownEnvironments === "function") {
+        rtStore.setKnownEnvironments(entries);
+      }
     },
     getSnapshot() {
       return extractEnvironmentTelemetryMap(rtStore.getSnapshot());
@@ -869,6 +944,7 @@ export function createEnvironmentsDrawerComponents({
   formatConnectionError = null,
   HeaviestAgentsComp = null,
   FooterButtonComp = null,
+  getPreparedConnection = null,
   controller = null,
   telemetryStore = null,
 }) {
@@ -895,7 +971,7 @@ export function createEnvironmentsDrawerComponents({
     const retryNowFn =
       typeof useRetryConnection === "function" ? useRetryConnection() : null;
     React.useEffect(() => {
-      resolvedTelemetry.setEnvironments?.(rawEnvironments, primaryEnvironmentId);
+      resolvedTelemetry.setEnvironments?.(rawEnvironments, primaryEnvironmentId, getPreparedConnection);
     }, [rawEnvironments, primaryEnvironmentId]);
     const telemetryMap = useSharedTelemetry(React, resolvedTelemetry);
     const [clockTick, setClockTick] = React.useState(() => Date.now());
@@ -916,6 +992,7 @@ export function createEnvironmentsDrawerComponents({
           nowMs: Math.max(clockTick, Date.now()),
           filterDismissed,
           formatConnectionError,
+          getPreparedConnection,
         }),
       [rawEnvironments, primaryEnvironmentId, telemetryMap, pressureByEnv, dismissals, clockTick],
     );

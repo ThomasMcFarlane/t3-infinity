@@ -106,6 +106,8 @@ export function validateTelemetryPayload(raw) {
   const heapLimitBytes = sanitizeFiniteNumber(raw.heapLimitBytes);
   const threadCount = sanitizeFiniteNumber(raw.threadCount, { min: 0, max: 1e7 });
   const envCount = sanitizeFiniteNumber(raw.envCount, { min: 0, max: 1e4 });
+  const rtNodes = sanitizeFiniteNumber(raw.rtNodes, { min: 0, max: 1e4 });
+  const rtThreads = sanitizeFiniteNumber(raw.rtThreads, { min: 0, max: 1e6 });
   const domNodes = sanitizeFiniteNumber(raw.domNodes);
   const buildVersion = sanitizeString(raw.buildVersion, MAX_TELEMETRY_STRING_LENGTH);
   const visibilityState = sanitizeString(raw.visibilityState, 32);
@@ -133,6 +135,8 @@ export function validateTelemetryPayload(raw) {
       heapLimitBytes,
       threadCount,
       envCount,
+      rtNodes,
+      rtThreads,
       domNodes,
       buildVersion,
       visibilityState,
@@ -258,6 +262,8 @@ export class RendererTelemetryStore {
     if (heapLimitMB !== null) logEntry.heapLimitMB = heapLimitMB;
     if (data.threadCount !== null && data.threadCount !== undefined) logEntry.threadCount = data.threadCount;
     if (data.envCount !== null && data.envCount !== undefined) logEntry.envCount = data.envCount;
+    if (data.rtNodes !== null && data.rtNodes !== undefined) logEntry.rtNodes = data.rtNodes;
+    if (data.rtThreads !== null && data.rtThreads !== undefined) logEntry.rtThreads = data.rtThreads;
     if (data.prevUnloadAgeMs !== null) logEntry.prevUnloadAgeMs = data.prevUnloadAgeMs;
     if (data.buildVersion !== null) logEntry.buildVersion = data.buildVersion;
     if (data.visibilityState !== null) logEntry.visibilityState = data.visibilityState;
