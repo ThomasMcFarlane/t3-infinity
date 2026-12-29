@@ -16,7 +16,7 @@ import {
   type Context,
   type Feed,
 } from "./momento-api-client.mjs";
-import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
+import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { createInbox, selectScopedQuestions } from "./inbox";
 import { syncDelay } from "./attention";
 import { buildThreadAttentionMap, type ThreadAttentionCandidate } from "./rowAttention";
@@ -76,37 +76,84 @@ export function startMomento() {
   };
 }
 
-export function useMomento({ threadId, environmentId, workspacePath }: Partial<Context>) {
+type UseMomentoInput = Partial<Context> & {
+  threadTitle?: string | null;
+};
+
+export function useMomento({
+  scope: explicitScope,
+  threadId,
+  threadTitle,
+  environmentId,
+  workspacePath,
+  projectKey: explicitProjectKey,
+  projectAliases: explicitProjectAliases,
+}: UseMomentoInput) {
   const focused = useIsFocused();
   const snapshot = useSyncExternalStore(inbox.subscribe, inbox.getSnapshot);
-  const scope = JSON.stringify([environmentId, threadId, workspacePath]);
+  const derivedScope = deriveWidgetScope({ scope: explicitScope, threadTitle });
+  const resolvedProjectKey = useMemo(
+    () =>
+      derivedScope === "inbox"
+        ? null
+        : resolveProjectKey({
+            scope: derivedScope,
+            projectKey: explicitProjectKey,
+            workspacePath,
+          }),
+    [derivedScope, explicitProjectKey, workspacePath],
+  );
+  const scope = JSON.stringify([derivedScope, environmentId, threadId, workspacePath, resolvedProjectKey]);
   const [lastFeed, setFeed] = useState<{ scope: string; data: Feed }>();
   const feed = lastFeed?.scope === scope ? lastFeed.data : undefined;
+  const projectKey = feed?.project ?? resolvedProjectKey;
+  const projectAliases = useMemo(() => {
+    const aliases = new Set<string>();
+    if (explicitProjectAliases) {
+      for (const alias of explicitProjectAliases) {
+        if (typeof alias === "string" && alias.trim()) aliases.add(alias.trim());
+      }
+    }
+    if (resolvedProjectKey && resolvedProjectKey.trim()) aliases.add(resolvedProjectKey.trim());
+    return aliases.size ? [...aliases] : undefined;
+  }, [explicitProjectAliases, resolvedProjectKey]);
   const questions = useMemo(
     () =>
       selectScopedQuestions(snapshot.questions, filterQuestionsByScope, {
+        scope: derivedScope,
         threadId,
         environmentId,
+        chatKey: environmentId && threadId ? environmentId + ":" + threadId : undefined,
+        projectKey,
+        projectAliases,
         subtaskThreadKeys: feed?.treeThreadKeys,
-        issueIds: feed?.activeTreeIssueIds,
+        issueIds: derivedScope === "thread" ? feed?.activeTreeIssueIds : undefined,
       }),
-    [snapshot.questions, threadId, environmentId, feed?.treeThreadKeys, feed?.activeTreeIssueIds],
+    [
+      snapshot.questions,
+      derivedScope,
+      threadId,
+      environmentId,
+      projectKey,
+      projectAliases,
+      feed?.treeThreadKeys,
+      feed?.activeTreeIssueIds,
+    ],
   );
   useEffect(() => {
     if (!focused) return;
-    const context: Context = threadId
-      ? {
-          scope: "thread",
-          threadId,
-          environmentId,
-          workspacePath,
-          chatKey: environmentId ? environmentId + ":" + threadId : undefined,
-        }
-      : { scope: "inbox" };
-    if (context.scope === "thread") {
-      context.projectKey = resolveProjectKey(context);
-      if (!context.projectKey) return;
-    }
+    const context: Context =
+      derivedScope === "inbox"
+        ? { scope: "inbox" }
+        : {
+            scope: derivedScope,
+            threadId,
+            environmentId,
+            workspacePath,
+            chatKey: environmentId && threadId ? environmentId + ":" + threadId : undefined,
+            projectKey: resolvedProjectKey,
+          };
+    if (context.scope !== "inbox" && !context.projectKey) return;
     return inbox.watchFeed(async (signal) => {
       const data = await client.loadPinnedFeedData(context, signal);
       if (signal.aborted) return;
@@ -114,6 +161,6 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
       setFeed({ scope, data });
       if (data.unavailable) throw new Error("Some Momento tasks are unavailable.");
     });
-  }, [focused, threadId, environmentId, workspacePath, scope]);
+  }, [focused, derivedScope, threadId, environmentId, workspacePath, resolvedProjectKey, scope]);
   return { ...snapshot, questions, feed, focused, refresh: inbox.retry, resolve: inbox.resolve };
 }

@@ -8,9 +8,12 @@ type Snapshot = { questions: Question[]; paused?: string; retrying?: boolean };
 type Listener = () => void;
 type RefreshSource = "poll" | "retry";
 export type QuestionScope = {
+  scope?: "inbox" | "project" | "thread";
   threadId?: string | null;
   environmentId?: string | null;
   chatKey?: string | null;
+  projectKey?: string | null;
+  projectAliases?: readonly string[];
   subtaskThreadKeys?: readonly string[];
   issueIds?: readonly string[];
 };
@@ -18,7 +21,16 @@ export type QuestionScope = {
 export function selectScopedQuestions(
   questions: Question[],
   filter: typeof filterQuestionsByScope,
-  { threadId, environmentId, chatKey, subtaskThreadKeys, issueIds }: QuestionScope = {},
+  {
+    scope = "thread",
+    threadId,
+    environmentId,
+    chatKey,
+    projectKey,
+    projectAliases,
+    subtaskThreadKeys,
+    issueIds,
+  }: QuestionScope = {},
 ): Question[] {
   const cleanThreadId = typeof threadId === "string" && threadId.trim() ? threadId.trim() : undefined;
   const cleanEnvId = typeof environmentId === "string" && environmentId.trim() ? environmentId.trim() : undefined;
@@ -27,11 +39,25 @@ export function selectScopedQuestions(
     : cleanThreadId && cleanEnvId
       ? `${cleanEnvId}:${cleanThreadId}`
       : undefined;
-  if (!cleanThreadId && !cleanChatKey) {
+  const cleanProjectKey = typeof projectKey === "string" && projectKey.trim() ? projectKey.trim() : undefined;
+  if (scope === "inbox") {
     return filter(questions, { scope: "inbox" }).filter(
       (q) => q.status === undefined || q.status === "open",
     );
   }
+  if (scope === "project") {
+    if (!cleanProjectKey && !cleanThreadId && !cleanChatKey) return [];
+    return filter(questions, {
+      scope: "project",
+      projectKey: cleanProjectKey,
+      projectAliases: projectAliases ? [...projectAliases] : undefined,
+      threadId: cleanThreadId,
+      environmentId: cleanEnvId,
+      chatKey: cleanChatKey,
+      subtaskThreadKeys: subtaskThreadKeys ? [...subtaskThreadKeys] : undefined,
+    }).filter((q) => q.status === undefined || q.status === "open");
+  }
+  if (!cleanThreadId && !cleanChatKey) return [];
   return filter(questions, {
     scope: "thread",
     threadId: cleanThreadId,
