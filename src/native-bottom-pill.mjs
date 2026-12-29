@@ -5877,25 +5877,7 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
 
   const lookupMapIcon = (key) => {
     if (!key || !projectIcons) return null;
-    const direct = sanitizeProjectIconUrl(projectIcons[key], allowedIconOrigins);
-    if (direct) return direct;
-    const lower = key.toLowerCase();
-    for (const [k, v] of Object.entries(projectIcons)) {
-      if (k.toLowerCase() === lower) {
-        const safe = sanitizeProjectIconUrl(v, allowedIconOrigins);
-        if (safe) return safe;
-      }
-    }
-    const short = formatShortProject(key);
-    if (short && short.toLowerCase() !== lower) {
-      for (const [k, v] of Object.entries(projectIcons)) {
-        if (k.toLowerCase() === short.toLowerCase()) {
-          const safe = sanitizeProjectIconUrl(v, allowedIconOrigins);
-          if (safe) return safe;
-        }
-      }
-    }
-    return null;
+    return resolveContextProjectIconUrl(key, { projectIcons }, null, allowedIconOrigins);
   };
 
   const cleanTitle = (value) => {
@@ -5936,12 +5918,16 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
       ?? normalizeProjectValue(threadProj?.projectName)
       ?? (isSameChat ? activeProjectName : null);
 
+    const activeKeyMatches = !resolvedProjectKey
+      || !activeProjectKey
+      || resolvedProjectKey.toLowerCase() === activeProjectKey.toLowerCase();
     const resolvedProjectIconUrl =
       sanitizeProjectIconUrl(item.projectIconUrl, allowedIconOrigins)
       ?? sanitizeProjectIconUrl(threadProj?.projectIconUrl, allowedIconOrigins)
-      ?? lookupMapIcon(resolvedProjectKey)
-      ?? lookupMapIcon(resolvedProjectName)
-      ?? (isSameChat ? activeProjectIconUrl : null);
+      ?? (resolvedProjectKey
+        ? lookupMapIcon(resolvedProjectKey)
+        : lookupMapIcon(resolvedProjectName))
+      ?? (isSameChat && activeKeyMatches ? activeProjectIconUrl : null);
 
     return {
       ...item,
@@ -7215,10 +7201,7 @@ export function NativeBottomPill({
 
   const resolveRawProjectIconUrl = useCallback((projKey) => {
     const cleanKey = typeof projKey === "string" ? projKey.trim() : "";
-    const serverIcon = cleanKey
-      ? (serverProjectIcons[cleanKey] ?? serverProjectIcons[formatProjectShortName(cleanKey) ?? ""] ?? null)
-      : null;
-    return resolveContextProjectIconUrl(cleanKey, context, serverIcon, allowedIconOrigins);
+    return resolveContextProjectIconUrl(cleanKey, context, null, allowedIconOrigins, serverProjectIcons);
   }, [context, serverProjectIcons, allowedIconOrigins]);
 
   const resolveProjectIconUrl = useCallback((projKey) => {

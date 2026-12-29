@@ -198,7 +198,18 @@ export function buildProjectLookup(projects) {
     const keyMatches = collect(candidates.flatMap((lower) => byKeyAll.get(lower) ?? []));
     if (keyMatches.length > 0) return keyMatches;
 
-    return collect(candidates.flatMap((lower) => byTitleAll.get(lower) ?? []));
+    const titleMatches = collect(candidates.flatMap((lower) => byTitleAll.get(lower) ?? []));
+    if (titleMatches.length > 1) {
+      const distinctSlugs = new Set(
+        titleMatches
+          .flatMap((proj) => repoSlugsForProject(proj))
+          .map((slug) => slug.toLowerCase()),
+      );
+      // Never pick arbitrarily when multiple distinct repos share the same title/basename
+      // (e.g. DynacomSolutions/.cluster vs ThomasMcFarlane/.cluster).
+      if (distinctSlugs.size > 1) return [];
+    }
+    return titleMatches;
   }
 
   return {

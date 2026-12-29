@@ -491,12 +491,34 @@ export function buildProjectIconsMetadata(
 
   const list = Array.isArray(projects) ? projects : [];
   const resolvedEntries = [];
+  const repoCanonicalByBasename = new Map();
+  const displayNameOwners = new Map();
+
+  const addUniqueLower = (map, key, value) => {
+    if (!key || !value) return;
+    const lowerKey = key.toLowerCase();
+    let set = map.get(lowerKey);
+    if (!set) {
+      set = new Set();
+      map.set(lowerKey, set);
+    }
+    set.add(value.toLowerCase());
+  };
 
   for (const project of list) {
     if (!project || typeof project !== "object") continue;
     const slugs = repoSlugsForProjectEntry(project);
     const projectName = typeof project.title === "string" && project.title.trim() ? project.title.trim() : null;
     const projectKey = slugs[0] ?? projectName ?? null;
+    if (slugs[0]) {
+      const slashIdx = slugs[0].lastIndexOf("/");
+      if (slashIdx > 0 && slashIdx < slugs[0].length - 1) {
+        addUniqueLower(repoCanonicalByBasename, slugs[0].slice(slashIdx + 1), slugs[0]);
+      }
+    }
+    if (projectName && projectKey) {
+      addUniqueLower(displayNameOwners, projectName, projectKey);
+    }
     const iconUrl = resolveProjectEntryIconUrl(project, { faviconCache, resolvedFavicons, hostOrigin });
     if (project.id) {
       const metaEntry = { projectKey, projectName, projectIconUrl: iconUrl };
@@ -507,6 +529,15 @@ export function buildProjectIconsMetadata(
       resolvedEntries.push({ slugs, projectName, iconUrl });
     }
   }
+
+  const isAmbiguousBareName = (name) => {
+    if (typeof name !== "string") return false;
+    const trimmed = name.trim();
+    if (!trimmed || trimmed.includes("/")) return false;
+    const lower = trimmed.toLowerCase();
+    return (repoCanonicalByBasename.get(lower)?.size ?? 0) > 1
+      || (displayNameOwners.get(lower)?.size ?? 0) > 1;
+  };
 
   // Pass 1: primary canonical owner/repo slug always wins (avoid duplicating
   // multi-KB icon URIs across secondary aliases).
@@ -519,9 +550,11 @@ export function buildProjectIconsMetadata(
     }
   }
 
-  // Pass 2: project display names fill any non-colliding key.
+  // Pass 2: unambiguous project display names fill any non-colliding key.
+  // Never register a bare name shared by multiple distinct org/repo projects
+  // (e.g. DynacomSolutions/.cluster vs ThomasMcFarlane/.cluster).
   for (const entry of resolvedEntries) {
-    if (entry.projectName && isSafeMapKey(entry.projectName)) {
+    if (entry.projectName && isSafeMapKey(entry.projectName) && !isAmbiguousBareName(entry.projectName)) {
       if (!Object.prototype.hasOwnProperty.call(projectIcons, entry.projectName)) {
         projectIcons[entry.projectName] = entry.iconUrl;
         if (!projectIconsLower.has(entry.projectName.toLowerCase())) {
@@ -539,15 +572,19 @@ export function buildProjectIconsMetadata(
   });
   if (!projectIconUrl && typeof activeProjectKey === "string" && activeProjectKey.trim()) {
     const trimmedKey = activeProjectKey.trim();
-    projectIconUrl = (Object.prototype.hasOwnProperty.call(projectIcons, trimmedKey) ? projectIcons[trimmedKey] : null)
-      ?? projectIconsLower.get(trimmedKey.toLowerCase())
-      ?? null;
+    if (!isAmbiguousBareName(trimmedKey)) {
+      projectIconUrl = (Object.prototype.hasOwnProperty.call(projectIcons, trimmedKey) ? projectIcons[trimmedKey] : null)
+        ?? projectIconsLower.get(trimmedKey.toLowerCase())
+        ?? null;
+    }
   }
   if (!projectIconUrl && typeof activeProjectName === "string" && activeProjectName.trim()) {
     const trimmedName = activeProjectName.trim();
-    projectIconUrl = (Object.prototype.hasOwnProperty.call(projectIcons, trimmedName) ? projectIcons[trimmedName] : null)
-      ?? projectIconsLower.get(trimmedName.toLowerCase())
-      ?? null;
+    if (!isAmbiguousBareName(trimmedName)) {
+      projectIconUrl = (Object.prototype.hasOwnProperty.call(projectIcons, trimmedName) ? projectIcons[trimmedName] : null)
+        ?? projectIconsLower.get(trimmedName.toLowerCase())
+        ?? null;
+    }
   }
 
   const finalProjectIcons = iconCount > 0 ? projectIcons : null;
