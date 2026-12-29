@@ -23494,6 +23494,288 @@ test("mo-d4mbwz R2: Thai mode localises all markdown inline comment controls wit
   assert.match(collectText(findOne(mdr, (n) => n.props?.["data-t3-pill-mdr-comment-edit-save"] === commentId)), /บันทึก/);
 });
 
+test("NativeBottomPill Projects filter popover auto-focuses search input on open and reopen, cleans up rAF, and restores focus on Escape (mo-8e53nu)", () => {
+  const pillSource = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src/native-bottom-pill.mjs"), "utf8");
+  assert.match(pillSource, /const inboxProjectSearchInputRef = useRef\(null\);/);
+  assert.match(pillSource, /ref:\s*inboxProjectSearchInputRef,/);
+  assert.match(pillSource, /input\.focus\(\{\s*preventScroll:\s*true\s*\}\);/);
+  assert.match(pillSource, /view\.cancelAnimationFrame\?\.\(rafId\);/);
+
+  const states = [];
+  const refs = [];
+  const memos = [];
+  const effectRecords = [];
+  const pendingEffects = [];
+  const cleanups = new Map();
+  let sIdx = 0;
+  let rIdx = 0;
+  let mIdx = 0;
+  let eIdx = 0;
+  const sameDeps = (a, b) => a && b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+  const React = {
+    useState(init) {
+      const i = sIdx++;
+      if (!(i in states)) states[i] = typeof init === "function" ? init() : init;
+      return [states[i], (next) => { states[i] = typeof next === "function" ? next(states[i]) : next; }];
+    },
+    useRef(init) {
+      const i = rIdx++;
+      if (!(i in refs)) refs[i] = { current: init };
+      return refs[i];
+    },
+    useCallback: (fn) => fn,
+    useMemo(fn, deps) {
+      const i = mIdx++;
+      if (!memos[i] || !sameDeps(memos[i].deps, deps)) {
+        memos[i] = { value: fn(), deps };
+      }
+      return memos[i].value;
+    },
+    useEffect(fn, deps) {
+      const i = eIdx++;
+      const prev = effectRecords[i];
+      if (!prev || !deps || !sameDeps(prev.deps, deps)) {
+        effectRecords[i] = { deps };
+        pendingEffects.push({ i, fn });
+      }
+    },
+    useLayoutEffect(fn, deps) {
+      const i = eIdx++;
+      const prev = effectRecords[i];
+      if (!prev || !deps || !sameDeps(prev.deps, deps)) {
+        effectRecords[i] = { deps };
+        pendingEffects.push({ i, fn });
+      }
+    },
+    useSyncExternalStore: (_sub, get) => get(),
+  };
+  const flush = () => {
+    for (const { i, fn } of pendingEffects.splice(0)) {
+      const prevCleanup = cleanups.get(i);
+      if (typeof prevCleanup === "function") prevCleanup();
+      cleanups.set(i, fn());
+    }
+  };
+  const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+  const walk = (node, pred, out = []) => {
+    if (!node) return out;
+    if (Array.isArray(node)) {
+      for (const c of node) walk(c, pred, out);
+      return out;
+    }
+    if (typeof node !== "object") return out;
+    if (pred(node)) out.push(node);
+    if (node.props?.children) walk(node.props.children, pred, out);
+    return out;
+  };
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  let activeEl = null;
+  let rafSeq = 1;
+  const rafQueue = new Map();
+  const canceledRafs = [];
+  const docListeners = new Map();
+  const fakeBody = { nodeName: "BODY" };
+  const fakeWin = {
+    innerWidth: 1280,
+    innerHeight: 720,
+    addEventListener() {},
+    removeEventListener() {},
+    requestAnimationFrame(cb) {
+      const id = rafSeq++;
+      rafQueue.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      canceledRafs.push(id);
+      rafQueue.delete(id);
+    },
+  };
+  const fakeDoc = {
+    body: fakeBody,
+    documentElement: { lang: "en-GB" },
+    get activeElement() { return activeEl; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+  };
+  globalThis.document = fakeDoc;
+  globalThis.window = fakeWin;
+
+  const btnFocusCalls = [];
+  const searchFocusCalls = [];
+  const fakeBtnEl = {
+    getBoundingClientRect: () => ({ top: 400, bottom: 428, left: 800, right: 900 }),
+    contains: (target) => target === fakeBtnEl,
+    focus(opts) {
+      btnFocusCalls.push(opts ?? null);
+      activeEl = fakeBtnEl;
+    },
+  };
+  const fakeSearchEl = {
+    ownerDocument: { defaultView: fakeWin },
+    focus(opts) {
+      searchFocusCalls.push(opts ?? null);
+      activeEl = fakeSearchEl;
+    },
+  };
+  const fakePopoverEl = {
+    contains: (target) => target === fakePopoverEl || target === fakeSearchEl,
+  };
+
+  const portaled = [];
+  const createPortal = (el, target) => {
+    const marker = { __portal: true, target, element: el };
+    portaled.push(marker);
+    return marker;
+  };
+  const attachRefs = (node) => {
+    if (!node) return;
+    const toggle = walk(node, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0];
+    if (toggle?.props?.ref && typeof toggle.props.ref === "object") {
+      toggle.props.ref.current = fakeBtnEl;
+    }
+    if (portaled.length > 0) {
+      const pop = portaled[0].element;
+      if (pop?.props?.ref && typeof pop.props.ref === "object") {
+        pop.props.ref.current = fakePopoverEl;
+      }
+      const search = walk(pop, (n) => n.props?.["data-t3-pill-project-filter-search"] === "true")[0];
+      if (search?.props?.ref && typeof search.props.ref === "object") {
+        search.props.ref.current = fakeSearchEl;
+      }
+    }
+  };
+  const questions = [
+    {
+      id: "q-af-1",
+      title: "Autofocus check",
+      status: "open",
+      project_key: "orgA/alpha",
+      prompts: [{ id: "p1", prompt: "Pick one", allow_free_text: true }],
+    },
+  ];
+  const render = () => {
+    sIdx = 0; rIdx = 0; mIdx = 0; eIdx = 0;
+    pendingEffects.length = 0;
+    portaled.length = 0;
+    const tree = NativeBottomPill({
+      React,
+      jsx,
+      createPortal,
+      momentoOrigin: "https://momento.example",
+      context: { scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "input",
+      initialQuestions: questions,
+      disableLiveUpdates: true,
+    });
+    attachRefs(tree);
+    flush();
+    return tree;
+  };
+
+  try {
+    let tree = render();
+    // 1. Open popover -> search input is focused immediately with preventScroll: true.
+    walk(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0]
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(portaled.length, 1);
+    assert.equal(searchFocusCalls.length, 1, "search input must be focused on open");
+    assert.deepEqual(searchFocusCalls[0], { preventScroll: true });
+    assert.equal(activeEl, fakeSearchEl);
+    assert.equal(rafQueue.size, 1, "follow-up rAF should be scheduled on open");
+
+    // 2. Close before rAF fires -> pending rAF is canceled and never steals focus.
+    const pendingRafId = [...rafQueue.keys()][0];
+    const searchInput = walk(portaled[0].element, (n) => n.props?.["data-t3-pill-project-filter-search"] === "true")[0];
+    searchInput.props.onKeyDown({
+      key: "Escape",
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    tree = render();
+    assert.equal(portaled.length, 0, "Escape inside search input must close popover");
+    assert.equal(tree.props["data-expanded"], "true", "Escape inside search input must not collapse pill");
+    assert.ok(canceledRafs.includes(pendingRafId), "closing popover must cancel pending focus rAF");
+    assert.equal(btnFocusCalls.length, 1, "Escape must restore focus to Projects toggle button");
+    assert.deepEqual(btnFocusCalls[0], { preventScroll: true });
+
+    // 3. Reopen popover -> search input is focused again.
+    walk(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0]
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(portaled.length, 1);
+    assert.equal(searchFocusCalls.length, 2, "search input must be re-focused on reopen");
+    assert.equal(activeEl, fakeSearchEl);
+
+    // 4. Outside pointerdown closes popover without stealing focus back from target.
+    const pointerDownHandlers = [...(docListeners.get("pointerdown") ?? [])];
+    assert.ok(pointerDownHandlers.length > 0);
+    for (const h of pointerDownHandlers) h({ target: fakeBody });
+    tree = render();
+    assert.equal(portaled.length, 0, "outside pointerdown must close popover");
+    assert.equal(btnFocusCalls.length, 1, "outside pointerdown should not override clicked target focus");
+
+    // 5. Firing pending rAF must not steal focus from an outside element (e.g. a textarea).
+    const flushRafs = () => {
+      const entries = [...rafQueue.entries()];
+      rafQueue.clear();
+      for (const [, cb] of entries) cb();
+    };
+    const fakeTextareaEl = { nodeName: "TEXTAREA" };
+    walk(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0]
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(searchFocusCalls.length, 3);
+    assert.equal(rafQueue.size, 1);
+    activeEl = fakeTextareaEl;
+    flushRafs();
+    assert.equal(searchFocusCalls.length, 3, "rAF must not steal focus from an outside element");
+    assert.equal(activeEl, fakeTextareaEl);
+
+    // 6. Firing pending rAF DOES refocus search input when focus is still on document.body or the toggle button.
+    activeEl = fakeBody;
+    for (const h of [...(docListeners.get("pointerdown") ?? [])]) h({ target: fakeBody });
+    tree = render();
+    walk(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0]
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(searchFocusCalls.length, 4);
+    assert.equal(rafQueue.size, 1);
+    activeEl = fakeBody;
+    flushRafs();
+    assert.equal(searchFocusCalls.length, 5, "rAF must focus search input when focus is on document.body");
+    assert.deepEqual(searchFocusCalls[4], { preventScroll: true });
+    assert.equal(activeEl, fakeSearchEl);
+
+    for (const h of [...(docListeners.get("pointerdown") ?? [])]) h({ target: fakeBody });
+    tree = render();
+    walk(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0]
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(searchFocusCalls.length, 6);
+    assert.equal(rafQueue.size, 1);
+    activeEl = fakeBtnEl;
+    flushRafs();
+    assert.equal(searchFocusCalls.length, 7, "rAF must focus search input when focus is still on Projects toggle button");
+    assert.deepEqual(searchFocusCalls[6], { preventScroll: true });
+    assert.equal(activeEl, fakeSearchEl);
+  } finally {
+    for (const cleanup of cleanups.values()) {
+      if (typeof cleanup === "function") cleanup();
+    }
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+});
+
 test("B1 (mo-fnly1k): cold parent thread with sub-thread question keeps pill count after effects on thread switch and first mount", () => {
   const mkHangingClient = () => ({
     listQuestions: () => new Promise(() => {}),

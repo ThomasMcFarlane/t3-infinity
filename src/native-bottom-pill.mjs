@@ -7838,6 +7838,8 @@ export function NativeBottomPill({
   const [inboxProjectPopoverStyle, setInboxProjectPopoverStyle] = useState(null);
   const inboxProjectBtnRef = useRef(null);
   const inboxProjectPopoverRef = useRef(null);
+  const inboxProjectSearchInputRef = useRef(null);
+  const inboxProjectWasOpenRef = useRef(false);
   const [inboxFilterLocale, setInboxFilterLocale] = useState(() => {
     const browserLocale = typeof globalThis.document?.documentElement?.lang === "string" && globalThis.document.documentElement.lang.trim()
       ? globalThis.document.documentElement.lang
@@ -7912,7 +7914,7 @@ export function NativeBottomPill({
       event?.preventDefault?.();
       event?.stopPropagation?.();
       setInboxProjectPopoverOpen(false);
-      inboxProjectBtnRef.current?.focus?.();
+      inboxProjectBtnRef.current?.focus?.({ preventScroll: true });
     };
     const onScrollOrResize = () => updatePosition();
     doc?.addEventListener?.("pointerdown", onPointerDown, true);
@@ -7924,6 +7926,41 @@ export function NativeBottomPill({
       doc?.removeEventListener?.("keydown", onKeyDown, true);
       win?.removeEventListener?.("resize", onScrollOrResize);
       win?.removeEventListener?.("scroll", onScrollOrResize, true);
+    };
+  }, [inboxProjectPopoverOpen]);
+  useLayoutEffectHook(() => {
+    if (!inboxProjectPopoverOpen) {
+      inboxProjectWasOpenRef.current = false;
+      return undefined;
+    }
+    const justOpened = !inboxProjectWasOpenRef.current;
+    inboxProjectWasOpenRef.current = true;
+    if (!justOpened) return undefined;
+    const focusSearch = () => {
+      const input = inboxProjectSearchInputRef.current;
+      if (!input || typeof input.focus !== "function") return;
+      input.focus({ preventScroll: true });
+    };
+    focusSearch();
+    const view = inboxProjectSearchInputRef.current?.ownerDocument?.defaultView ?? globalThis.window ?? globalThis;
+    if (typeof view?.requestAnimationFrame !== "function") return undefined;
+    let cancelled = false;
+    let rafId = view.requestAnimationFrame(() => {
+      rafId = null;
+      if (cancelled) return;
+      const doc = globalThis.document;
+      const input = inboxProjectSearchInputRef.current;
+      if (!input) return;
+      const active = doc?.activeElement;
+      if (active && active !== doc.body && !inboxProjectBtnRef.current?.contains?.(active)) return;
+      focusSearch();
+    });
+    return () => {
+      cancelled = true;
+      if (rafId !== null) {
+        view.cancelAnimationFrame?.(rafId);
+        rafId = null;
+      }
     };
   }, [inboxProjectPopoverOpen]);
   const handleToggleInboxProject = useCallback((projKey, event) => {
@@ -14028,6 +14065,7 @@ export function NativeBottomPill({
         event?.preventDefault?.();
         event?.stopPropagation?.();
         setInboxProjectPopoverOpen(false);
+        inboxProjectBtnRef.current?.focus?.({ preventScroll: true });
         return;
       }
       if (effectiveExpanded) {
@@ -14258,7 +14296,7 @@ export function NativeBottomPill({
           event?.preventDefault?.();
           event?.stopPropagation?.();
           setInboxProjectPopoverOpen(false);
-          inboxProjectBtnRef.current?.focus?.();
+          inboxProjectBtnRef.current?.focus?.({ preventScroll: true });
         }
       },
       children: [
@@ -14294,6 +14332,7 @@ export function NativeBottomPill({
           ],
         }, "phead"),
         jsx("input", {
+          ref: inboxProjectSearchInputRef,
           type: "search",
           className: "t3-np-proj-search",
           "data-t3-pill-project-filter-search": "true",
@@ -14307,7 +14346,7 @@ export function NativeBottomPill({
               event?.preventDefault?.();
               event?.stopPropagation?.();
               setInboxProjectPopoverOpen(false);
-              inboxProjectBtnRef.current?.focus?.();
+              inboxProjectBtnRef.current?.focus?.({ preventScroll: true });
             }
           },
         }, "psearch"),
