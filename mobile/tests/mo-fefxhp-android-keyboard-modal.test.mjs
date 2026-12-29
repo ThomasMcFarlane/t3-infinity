@@ -166,7 +166,10 @@ test("mo-fefxhp: PillOverlay and InfinityPill wire keyboard hide resets, listene
   assert.match(overlay, /Keyboard\.addListener\("keyboardDidShow"/);
   assert.match(overlay, /Keyboard\.addListener\("keyboardWillHide"/);
   assert.match(overlay, /Keyboard\.addListener\("keyboardDidHide"/);
-  assert.match(overlay, /subscription\.remove\(\)/);
+  assert.match(overlay, /willShowSub\.remove\(\)/);
+  assert.match(overlay, /didShowSub\.remove\(\)/);
+  assert.match(overlay, /willHideSub\.remove\(\)/);
+  assert.match(overlay, /didHideSub\.remove\(\)/);
   assert.match(overlay, /INITIAL_KEYBOARD_OFFSET/);
   assert.match(overlay, /reduceKeyboardOffset/);
   assert.match(overlay, /computePillOverlayBottom/);

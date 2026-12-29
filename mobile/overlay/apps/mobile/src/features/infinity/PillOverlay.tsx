@@ -120,12 +120,10 @@ export function PillOverlay({
     const hideListener = () => {
       setKeyboardOffset((prev) => reduceKeyboardOffset(prev, { type: "hide" }));
     };
-    const subscriptions = [
-      Keyboard.addListener("keyboardWillShow", showListener),
-      Keyboard.addListener("keyboardDidShow", showListener),
-      Keyboard.addListener("keyboardWillHide", hideListener),
-      Keyboard.addListener("keyboardDidHide", hideListener),
-    ];
+    const willShowSub = Keyboard.addListener("keyboardWillShow", showListener);
+    const didShowSub = Keyboard.addListener("keyboardDidShow", showListener);
+    const willHideSub = Keyboard.addListener("keyboardWillHide", hideListener);
+    const didHideSub = Keyboard.addListener("keyboardDidHide", hideListener);
     const appStateSubscription =
       Platform.OS === "android"
         ? AppState.addEventListener("change", (state) => {
@@ -135,7 +133,10 @@ export function PillOverlay({
           })
         : null;
     return () => {
-      for (const subscription of subscriptions) subscription.remove();
+      willShowSub.remove();
+      didShowSub.remove();
+      willHideSub.remove();
+      didHideSub.remove();
       appStateSubscription?.remove();
     };
   }, []);
