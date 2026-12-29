@@ -342,6 +342,50 @@ export function InfinityPill(props: Props) {
   if (drawerChanged) setDrawer(activeDrawer);
   if (showReason && !pauseVisible) setShowReason(false);
   useEffect(() => {
+    if (!overlay) return;
+    let cancelled = false;
+    let frameId: number | null = null;
+    const remeasureAnchor = () => {
+      if (cancelled) return;
+      if (frameId !== null) cancelAnimationFrame(frameId);
+      frameId = requestAnimationFrame(() => {
+        frameId = null;
+        if (cancelled) return;
+        root.current?.measureInWindow((left, top, measuredWidth, measuredHeight) => {
+          if (cancelled || !measuredWidth || !measuredHeight) return;
+          const nextBottom = top + measuredHeight;
+          setAnchor((prev) => {
+            if (
+              prev &&
+              prev.left === left &&
+              prev.width === measuredWidth &&
+              prev.bottom === nextBottom &&
+              prev.barHeight === measuredHeight &&
+              prev.windowWidth === width &&
+              prev.windowHeight === height
+            ) {
+              return prev;
+            }
+            return {
+              left,
+              width: measuredWidth,
+              bottom: nextBottom,
+              barHeight: measuredHeight,
+              windowWidth: width,
+              windowHeight: height,
+            };
+          });
+        });
+      });
+    };
+    const sub = Keyboard.addListener("keyboardDidHide", remeasureAnchor);
+    return () => {
+      cancelled = true;
+      if (frameId !== null) cancelAnimationFrame(frameId);
+      sub.remove();
+    };
+  }, [overlay, width, height]);
+  useEffect(() => {
     return () => {
       if (closeTimerRef.current) {
         clearTimeout(closeTimerRef.current);

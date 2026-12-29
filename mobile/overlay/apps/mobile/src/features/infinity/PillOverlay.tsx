@@ -1,6 +1,14 @@
 import { NavigationContext } from "@react-navigation/native";
 import { useContext, useEffect, useState, type ReactNode } from "react";
-import { AccessibilityInfo, BackHandler, Platform, Pressable, View, useWindowDimensions } from "react-native";
+import {
+  AccessibilityInfo,
+  AppState,
+  BackHandler,
+  Keyboard,
+  Platform,
+  Pressable,
+  useWindowDimensions,
+} from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
 import Animated, {
   Easing,
@@ -16,6 +24,12 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { FullWindowOverlay } from "react-native-screens";
 import { OverlayPortal } from "../../components/ui/OverlayPortal";
 import { PILL_STAGE_DURATION_MS } from "./attention";
+import {
+  INITIAL_KEYBOARD_OFFSET,
+  computePillOverlayBottom,
+  reduceKeyboardOffset,
+  type KeyboardOffsetState,
+} from "./keyboardOffset";
 
 export type Anchor = {
   windowWidth: number;
@@ -84,9 +98,56 @@ export function PillOverlay({
 }) {
   const navigation = useContext(NavigationContext);
   const { height, width } = useWindowDimensions();
-  const keyboard = useKeyboardState((state) => (state.isVisible ? state.height : 0));
+  const controllerKeyboardVisible = useKeyboardState((state) => state.isVisible);
+  const controllerKeyboardHeight = useKeyboardState((state) => (state.isVisible ? state.height : 0));
+  const [keyboardOffset, setKeyboardOffset] = useState<KeyboardOffsetState>(INITIAL_KEYBOARD_OFFSET);
+
+  useEffect(() => {
+    setKeyboardOffset((prev) =>
+      reduceKeyboardOffset(prev, {
+        type: "sync",
+        isVisible: controllerKeyboardVisible,
+        height: controllerKeyboardHeight,
+      }),
+    );
+  }, [controllerKeyboardVisible, controllerKeyboardHeight]);
+
+  useEffect(() => {
+    const showListener = (event: { endCoordinates?: { height?: number } }) => {
+      const nextHeight = event?.endCoordinates?.height ?? 0;
+      setKeyboardOffset((prev) => reduceKeyboardOffset(prev, { type: "show", height: nextHeight }));
+    };
+    const hideListener = () => {
+      setKeyboardOffset((prev) => reduceKeyboardOffset(prev, { type: "hide" }));
+    };
+    const subscriptions = [
+      Keyboard.addListener("keyboardWillShow", showListener),
+      Keyboard.addListener("keyboardDidShow", showListener),
+      Keyboard.addListener("keyboardWillHide", hideListener),
+      Keyboard.addListener("keyboardDidHide", hideListener),
+    ];
+    const appStateSubscription =
+      Platform.OS === "android"
+        ? AppState.addEventListener("change", (state) => {
+            if (state === "active" && typeof Keyboard.isVisible === "function" && !Keyboard.isVisible()) {
+              setKeyboardOffset((prev) => reduceKeyboardOffset(prev, { type: "reset" }));
+            }
+          })
+        : null;
+    return () => {
+      for (const subscription of subscriptions) subscription.remove();
+      appStateSubscription?.remove();
+    };
+  }, []);
+
   const insets = useSafeAreaInsets();
-  const bottom = Math.max(insets.bottom, keyboard, height - anchor.bottom);
+  const keyboard = keyboardOffset.visible ? keyboardOffset.height : 0;
+  const bottom = computePillOverlayBottom({
+    windowHeight: height,
+    safeAreaBottom: insets.bottom,
+    anchorBottom: anchor.bottom,
+    keyboardHeight: keyboard,
+  });
   const left = Math.max(insets.left, anchor.left);
   const right = Math.max(insets.right, width - anchor.left - anchor.width);
   const hasPanel = Boolean(children);
@@ -167,13 +228,17 @@ export function PillOverlay({
         onPress={close}
       />
       <Animated.View
-        layout={reduceMotion ? undefined : LinearTransition.duration(PILL_STAGE_DURATION_MS)}
+        layout={
+          Platform.OS === "android" || reduceMotion
+            ? undefined
+            : LinearTransition.duration(PILL_STAGE_DURATION_MS)
+        }
         className="absolute min-w-0 gap-1 px-2"
         style={{
           bottom,
           left,
           right,
-          maxHeight: Math.min(height * 0.8, height - insets.top - bottom - 8),
+          maxHeight: Math.max(0, Math.min(height * 0.8, height - insets.top - bottom - 8)),
         }}
       >
         {children && (
