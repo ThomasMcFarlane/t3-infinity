@@ -306,6 +306,16 @@ test("mo-xaky5p: iframe voice target lifecycle, transcript routing, mic requests
       origin,
       payload: {
         protocol: "t3.widget.v1",
+        type: "t3:voice_state",
+        targetId: "q-1",
+        phase: "preparing",
+        reason: "optimistic-start",
+      },
+    },
+    {
+      origin,
+      payload: {
+        protocol: "t3.widget.v1",
         type: "t3:voice_transcript",
         targetId: "q-1",
         text: "production",
