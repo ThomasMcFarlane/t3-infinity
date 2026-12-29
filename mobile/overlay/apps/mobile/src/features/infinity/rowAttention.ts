@@ -47,13 +47,13 @@ export type ThreadAttentionCandidate = {
   } | null;
   readonly settledOverride?: string | null;
   readonly settled?: boolean | null;
-  readonly settledAt?: string | number | null;
-  readonly archivedAt?: string | null;
+  readonly settledAt?: unknown;
+  readonly archivedAt?: unknown;
   readonly source?: {
     readonly settledOverride?: string | null;
     readonly settled?: boolean | null;
-    readonly settledAt?: string | number | null;
-    readonly archivedAt?: string | null;
+    readonly settledAt?: unknown;
+    readonly archivedAt?: unknown;
   } | null;
   readonly lineage?: { readonly parentThreadId?: string | null } | null;
   readonly delegatedFrom?: { readonly environmentId: string; readonly threadId: string } | null;
