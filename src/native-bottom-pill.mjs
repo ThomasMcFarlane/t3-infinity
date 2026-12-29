@@ -5879,7 +5879,7 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
   const activeProjectIconUrl = sanitizeProjectIconUrl(context?.projectIconUrl, allowedIconOrigins);
 
   const ambiguousProjectNames = context?.ambiguousProjectNames ?? null;
-  const knownProjectSlugs = context?.knownProjectSlugs ?? context?.knownSlugs ?? null;
+  const bareNameOwners = context?.bareNameOwners ?? null;
   const lookupMapIcon = (key, ownerContextKey = null) => {
     if (!key || !projectIcons) return null;
     if (
@@ -5890,10 +5890,10 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
       return null;
     }
     const ctx = {
-      ...(ownerContextKey ? { projectKey: ownerContextKey } : {}),
+      ...(ownerContextKey ? { projectKey: ownerContextKey, ownerProjectKey: ownerContextKey } : {}),
       projectIcons,
       ...(ambiguousProjectNames ? { ambiguousProjectNames } : {}),
-      ...(knownProjectSlugs ? { knownProjectSlugs } : {}),
+      ...(bareNameOwners ? { bareNameOwners } : {}),
     };
     return resolveContextProjectIconUrl(key, ctx, null, allowedIconOrigins);
   };
@@ -7228,7 +7228,7 @@ export function NativeBottomPill({
   const resolveRawProjectIconUrl = useCallback((projKey) => {
     const cleanKey = typeof projKey === "string" ? projKey.trim() : "";
     return resolveContextProjectIconUrl(cleanKey, contextRef.current ?? EMPTY_CONTEXT, null, allowedIconOrigins, serverProjectIcons);
-  }, [context?.projectIcons, context?.projectIconUrl, context?.projectIconsSignature, context?.ambiguousProjectNames, serverProjectIcons, allowedIconOrigins]);
+  }, [context?.projectIcons, context?.projectIconUrl, context?.projectIconsSignature, context?.ambiguousProjectNames, context?.bareNameOwners, serverProjectIcons, allowedIconOrigins]);
 
   const resolveProjectIconUrl = useCallback((projKey) => {
     const rawUrl = resolveRawProjectIconUrl(projKey);

@@ -605,3 +605,130 @@ test("mo-d2ops4 R2 #3: resolveContextProjectIconUrl blocks bare name colliding w
     null,
   );
 });
+
+test("mo-d2ops4 R3: unified bareNameOwners index blocks cross-channel basename/title icon leaks and keeps alias working", () => {
+  const DYN_ICON = "data:image/png;base64,RFlO";
+  const THO_ICON = "data:image/png;base64,VEhP";
+  const mkProj = (org, repo, title, iconUrl) => ({
+    id: `${org}/${repo}`,
+    title,
+    environmentId: "hq0",
+    workspaceRoot: `/repositories/${org}/${repo}`,
+    repositoryIdentity: { nameWithOwner: `${org}/${repo}` },
+    iconUrl,
+  });
+
+  // Case 1: Dyn/website (titled Site, no icon) + Tho/web (titled website, has icon)
+  // -> lookup Dyn/website returns null.
+  const meta1 = buildProjectIconsMetadata([
+    mkProj("Dyn", "website", "Site", null),
+    mkProj("Tho", "web", "website", THO_ICON),
+  ]);
+  assert.ok(meta1.ambiguousProjectNames?.includes("website"));
+  assert.equal(resolveContextProjectIconUrl("Dyn/website", meta1), null);
+  assert.equal(meta1.projectIcons?.website, undefined);
+
+  // Case 2: Dyn/website unlisted + Tho/web (titled website, has icon)
+  // -> lookup Dyn/website returns null via bareNameOwners.
+  const meta2 = buildProjectIconsMetadata([
+    mkProj("Tho", "web", "website", THO_ICON),
+  ]);
+  assert.equal(meta2.ambiguousProjectNames, null);
+  assert.equal(meta2.bareNameOwners?.website, "tho/web");
+  assert.equal(resolveContextProjectIconUrl("Dyn/website", meta2), null);
+  assert.equal(resolveContextProjectIconUrl("Tho/web", meta2), THO_ICON);
+
+  // Case 3: Item Tho/site titled website with only Dyn/website listed
+  // -> returns null in both slot and pill.
+  const meta3 = buildProjectIconsMetadata([
+    mkProj("Dyn", "website", "website", DYN_ICON),
+  ]);
+  const ctx3 = {
+    chatKey: "hq0:thread-1",
+    projectIcons: meta3.projectIcons,
+    ambiguousProjectNames: meta3.ambiguousProjectNames,
+    bareNameOwners: meta3.bareNameOwners,
+  };
+  const item3 = [{ requestId: "r-tho-site", chatKey: "hq0:thread-2", projectKey: "Tho/site", projectName: "website" }];
+  assert.equal(enrichHostApprovalsWithContext(item3, ctx3)[0].projectIconUrl, undefined);
+  assert.equal(enrichHostApprovalsForPill(item3, ctx3)[0].projectIconUrl, null);
+
+  // Also verify title-only owner (Dyn/web titled website) cannot leak to Tho/site or Tho/website
+  // when bareNameOwners is forwarded.
+  const metaTitleOnly = buildProjectIconsMetadata([
+    mkProj("Dyn", "web", "website", DYN_ICON),
+  ]);
+  const ctxTitleOnly = {
+    chatKey: "hq0:thread-1",
+    projectIcons: metaTitleOnly.projectIcons,
+    ambiguousProjectNames: metaTitleOnly.ambiguousProjectNames,
+    bareNameOwners: metaTitleOnly.bareNameOwners,
+  };
+  for (const slug of ["Tho/site", "Tho/website"]) {
+    const it = [{ requestId: `r-${slug}`, chatKey: "hq0:thread-2", projectKey: slug, projectName: "website" }];
+    assert.equal(enrichHostApprovalsWithContext(it, ctxTitleOnly)[0].projectIconUrl, undefined);
+    assert.equal(enrichHostApprovalsForPill(it, ctxTitleOnly)[0].projectIconUrl, null);
+  }
+
+  // Case 4: Bare website when Dyn/website titled Site (has icon) and Tho/web titled website (no icon)
+  // -> returns null (ambiguous across title & basename).
+  const meta4 = buildProjectIconsMetadata([
+    mkProj("Dyn", "website", "Site", DYN_ICON),
+    mkProj("Tho", "web", "website", null),
+  ]);
+  assert.ok(meta4.ambiguousProjectNames?.includes("website"));
+  assert.equal(resolveContextProjectIconUrl("website", meta4), null);
+  assert.equal(meta4.projectIcons?.website, undefined);
+
+  // Known alias (t3-custom-frontend <-> t3-infinity) still resolves within same org.
+  const aliasMeta = buildProjectIconsMetadata([
+    mkProj("Tho", "t3-infinity", "t3-infinity", THO_ICON),
+  ]);
+  const aliasCtx = {
+    chatKey: "hq0:thread-1",
+    projectIcons: aliasMeta.projectIcons,
+    ambiguousProjectNames: aliasMeta.ambiguousProjectNames,
+    bareNameOwners: aliasMeta.bareNameOwners,
+  };
+  const aliasItem = [{ requestId: "r-alias", chatKey: "hq0:thread-2", projectKey: "Tho/t3-custom-frontend", projectName: "t3-infinity" }];
+  assert.equal(enrichHostApprovalsWithContext(aliasItem, aliasCtx)[0].projectIconUrl, THO_ICON);
+  assert.equal(enrichHostApprovalsForPill(aliasItem, aliasCtx)[0].projectIconUrl, THO_ICON);
+});
+
+test("mo-d2ops4 R3 perf: buildProjectIconsMetadata keeps stable ambiguousProjectNames and bareNameOwners references", () => {
+  const DYN_ICON = "data:image/png;base64,RFlO";
+  const THO_ICON = "data:image/png;base64,VEhP";
+  const makeList = () => ([
+    {
+      id: "dyn-cluster",
+      title: ".cluster",
+      environmentId: "hq0",
+      workspaceRoot: "/repositories/Dyn/.cluster",
+      repositoryIdentity: { nameWithOwner: "Dyn/.cluster" },
+      iconUrl: DYN_ICON,
+    },
+    {
+      id: "tho-cluster",
+      title: ".cluster",
+      environmentId: "hq0",
+      workspaceRoot: "/repositories/Tho/.cluster",
+      repositoryIdentity: { nameWithOwner: "Tho/.cluster" },
+      iconUrl: THO_ICON,
+    },
+    {
+      id: "dyn-web",
+      title: "website",
+      environmentId: "hq0",
+      workspaceRoot: "/repositories/Dyn/web",
+      repositoryIdentity: { nameWithOwner: "Dyn/web" },
+      iconUrl: DYN_ICON,
+    },
+  ]);
+
+  const a = buildProjectIconsMetadata(makeList());
+  const b = buildProjectIconsMetadata(makeList());
+  assert.equal(a.projectIcons, b.projectIcons);
+  assert.equal(a.projectMetaById, b.projectMetaById);
+  assert.equal(a.ambiguousProjectNames, b.ambiguousProjectNames);
+  assert.equal(a.bareNameOwners, b.bareNameOwners);
+});
