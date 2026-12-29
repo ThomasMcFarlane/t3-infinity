@@ -279,7 +279,7 @@ function areAllEnabledEnvironmentsLive(
 ): boolean {
   const catalog = appAtomRegistry.get(environmentCatalog.catalogValueAtom);
   if (!catalog.isReady) return false;
-  const activeIds = enabledEnvironmentIds(catalog);
+  const activeIds = Array.from(enabledEnvironmentIds(catalog));
   if (activeIds.length === 0) return true;
   const statuses = collectEnvironmentStatuses(threads);
   return activeIds.every((envId) => statuses.get(envId) === "live");
