@@ -956,6 +956,60 @@ export function createVoiceDockStore({
     });
   }
 
+  function triggerOptimisticStart(resolvedChatKey, controller) {
+    const requestedTarget = getActiveVoiceTarget();
+    beginVoiceSession(resolvedChatKey);
+    if (requestedTarget) {
+      pendingRequestTargetByChat.set(resolvedChatKey, { target: requestedTarget, requestedAt: now() });
+      syncFocusGuard();
+    }
+    inFlightStartByChat.add(resolvedChatKey);
+    // Optimistic 0ms feedback so the UI responds on the exact click tick
+    // before getUserMedia, AudioContext, or STT handshakes complete.
+    setVoiceStatus(resolvedChatKey, { active: true, phase: "preparing", chatKey: resolvedChatKey });
+    notifyVoiceSessionState(resolvedChatKey, { phase: "preparing", reason: "optimistic-start" });
+
+    const rollback = (reason = "start-declined", force = false) => {
+      inFlightStartByChat.delete(resolvedChatKey);
+      const bound = sessionTargetByChat.get(resolvedChatKey);
+      if (requestedTarget && bound && bound !== requestedTarget) return;
+      const currentPhase = typeof controller.getPhase === "function" ? controller.getPhase() : "idle";
+      if (!force && currentPhase !== "idle" && currentPhase !== "error") return;
+      setVoiceStatus(resolvedChatKey, { active: false, phase: "idle", chatKey: resolvedChatKey });
+      notifyVoiceSessionState(resolvedChatKey, { phase: "idle", reason });
+      if (pendingRequestTargetByChat.delete(resolvedChatKey)) {
+        syncFocusGuard();
+      }
+      if (sessionTargetByChat.has(resolvedChatKey)) {
+        sessionTargetByChat.delete(resolvedChatKey);
+        sessionPhaseByChat.delete(resolvedChatKey);
+      }
+      if (bound?.isNative && activeTarget?.isNative && bound.chatKey === activeTarget.chatKey
+          && bound.targetId === activeTarget.targetId) {
+        clearActiveVoiceTarget("completed");
+      }
+    };
+
+    let result;
+    try {
+      result = controller.start?.();
+    } catch (err) {
+      rollback("start-failed", true);
+      throw err;
+    }
+    if (result && typeof result.then === "function") {
+      // A different pane can own the global recorder (resolves with phase still "idle"),
+      // or start() can reject asynchronously. Always roll back without leaving an
+      // unhandled rejection or stuck "preparing" state.
+      result.then(
+        () => rollback("start-declined", false),
+        () => rollback("start-failed", true),
+      );
+    } else {
+      rollback("start-declined", false);
+    }
+  }
+
   function handleVoiceRequestMessage(data, {
     iframeWindow,
     origin,
@@ -993,31 +1047,10 @@ export function createVoiceDockStore({
     ) {
       return { handled: true, ok: true, action: parsed.action, targetId: parsed.targetId, deduplicated: true };
     }
-    const triggerOptimisticStart = () => {
-      const requestedTarget = getActiveVoiceTarget();
-      beginVoiceSession(resolvedChatKey);
-      if (requestedTarget) {
-        pendingRequestTargetByChat.set(resolvedChatKey, { target: requestedTarget, requestedAt: now() });
-        syncFocusGuard();
-      }
-      inFlightStartByChat.add(resolvedChatKey);
-      // Optimistic 0ms feedback so the UI responds on the exact click tick
-      // before getUserMedia, AudioContext, or STT handshakes complete.
-      setVoiceStatus(resolvedChatKey, { active: true, phase: "preparing", chatKey: resolvedChatKey });
-      notifyVoiceSessionState(resolvedChatKey, { phase: "preparing", reason: "optimistic-start" });
-      const result = controller.start?.();
-      if (result && typeof result.finally === "function") {
-        result.finally(() => {
-          inFlightStartByChat.delete(resolvedChatKey);
-        });
-      } else {
-        inFlightStartByChat.delete(resolvedChatKey);
-      }
-    };
     try {
       if (parsed.action === "start") {
         if (phase === "idle" || phase === "error") {
-          triggerOptimisticStart();
+          triggerOptimisticStart(resolvedChatKey, controller);
         }
       } else if (parsed.action === "stop") {
         inFlightStartByChat.delete(resolvedChatKey);
@@ -1034,7 +1067,7 @@ export function createVoiceDockStore({
           inFlightStartByChat.delete(resolvedChatKey);
           controller.cancel?.();
         } else if (phase === "idle" || phase === "error") {
-          triggerOptimisticStart();
+          triggerOptimisticStart(resolvedChatKey, controller);
         }
       }
       return { handled: true, ok: true, action: parsed.action, targetId: parsed.targetId };
@@ -1072,31 +1105,6 @@ export function createVoiceDockStore({
     ) {
       return { handled: true, ok: true, action, targetId, deduplicated: true };
     }
-    const start = () => {
-      const target = getActiveVoiceTarget();
-      beginVoiceSession(resolvedChatKey);
-      pendingRequestTargetByChat.set(resolvedChatKey, { target, requestedAt: now() });
-      syncFocusGuard();
-      inFlightStartByChat.add(resolvedChatKey);
-      // Optimistic 0ms feedback on tap/click before async capture/STT setup.
-      setVoiceStatus(resolvedChatKey, { active: true, phase: "preparing", chatKey: resolvedChatKey });
-      notifyVoiceSessionState(resolvedChatKey, { phase: "preparing", reason: "optimistic-start" });
-      const result = controller.start?.();
-      // A different pane can own the global recorder. In that case upstream
-      // resolves start() without a phase change or an end notification.
-      if (result?.then) {
-        const reset = () => {
-          inFlightStartByChat.delete(resolvedChatKey);
-          if (sessionTargetByChat.get(resolvedChatKey) === target && controller.getPhase?.() === "idle") {
-            setVoiceStatus(resolvedChatKey, { active: false, phase: "idle", chatKey: resolvedChatKey });
-            endVoiceSession(resolvedChatKey, { phase: "idle", reason: "start-declined" });
-          }
-        };
-        result.then(reset, reset);
-      } else {
-        inFlightStartByChat.delete(resolvedChatKey);
-      }
-    };
     const targetOk = setActiveVoiceTarget({
       targetId,
       label,
@@ -1112,7 +1120,7 @@ export function createVoiceDockStore({
     try {
       if (action === "start") {
         if (phase === "idle" || phase === "error") {
-          start();
+          triggerOptimisticStart(resolvedChatKey, controller);
         }
       } else if (action === "stop") {
         inFlightStartByChat.delete(resolvedChatKey);
@@ -1129,7 +1137,7 @@ export function createVoiceDockStore({
           inFlightStartByChat.delete(resolvedChatKey);
           controller.cancel?.();
         } else if (phase === "idle" || phase === "error") {
-          start();
+          triggerOptimisticStart(resolvedChatKey, controller);
         }
       }
       return { handled: true, ok: true, action, targetId };

@@ -1,28 +1,38 @@
 /**
  * Low-latency voice activation helpers for Desktop (mo-qmixj4).
  *
- * Eliminates blocking `enumerateDevices()` calls on mic click, buffers early
- * audio chunks while STT/WebSocket handshakes complete, and runs recorder setup
- * in parallel with transcriber preparation without holding the microphone open
- * while idle.
+ * Pre-warms and caches the preferred microphone ID in the background so
+ * clicking the mic does not block on `enumerateDevices()`, refreshes on
+ * `devicechange` and settings `storage` events, and uses a short bounded wait
+ * when the cache is still cold on the very first click after page load.
+ * Never opens or holds a microphone stream while idle.
  */
 
-export const MAX_BUFFERED_AUDIO_CHUNKS = 256;
-export const MAX_BUFFERED_AUDIO_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const DEFAULT_COLD_MIC_TIMEOUT_MS = 250;
 
 /**
- * Returns the cached preferred microphone ID immediately (0 ms) while
- * refreshing `enumerateDevices()` asynchronously in the background and on
- * `devicechange`. Never opens or holds a microphone stream while idle.
+ * Caches the preferred microphone ID, pre-warming in the background without
+ * opening the mic and refreshing on `devicechange` or `storage` events.
+ *
+ * When warm, `getMicrophoneId()` returns the cached ID synchronously (0 ms)
+ * and schedules a non-blocking background refresh.
+ * When cold (first call before pre-warm finishes), `getMicrophoneId()` returns
+ * a Promise that waits for the in-flight lookup up to `coldTimeoutMs` so the
+ * saved microphone is respected on the very first dictation without blocking
+ * indefinitely.
  */
 export function createCachedMicrophoneIdResolver({
   resolvePreferred,
   mediaDevices = null,
+  eventTarget = globalThis.window ?? null,
+  coldTimeoutMs = DEFAULT_COLD_MIC_TIMEOUT_MS,
+  prewarm = true,
 } = {}) {
   let cachedId = undefined;
   let hasCachedValue = false;
   let inFlight = null;
-  let listening = false;
+  let listeningMedia = false;
+  let listeningStorage = false;
   let disposed = false;
 
   const refresh = () => {
@@ -53,31 +63,73 @@ export function createCachedMicrophoneIdResolver({
     return inFlight;
   };
 
-  const onDeviceChange = () => {
+  const onRefreshEvent = () => {
     if (!disposed) {
       void refresh();
     }
   };
 
-  const ensureListener = () => {
-    if (listening || disposed || !mediaDevices) return;
-    if (typeof mediaDevices.addEventListener === "function") {
+  const ensureListeners = () => {
+    if (disposed) return;
+    if (!listeningMedia && mediaDevices && typeof mediaDevices.addEventListener === "function") {
       try {
-        mediaDevices.addEventListener("devicechange", onDeviceChange);
-        listening = true;
+        mediaDevices.addEventListener("devicechange", onRefreshEvent);
+        listeningMedia = true;
       } catch {
         // Ignore hosts that disallow devicechange listeners.
       }
     }
+    if (!listeningStorage && eventTarget && typeof eventTarget.addEventListener === "function") {
+      try {
+        eventTarget.addEventListener("storage", onRefreshEvent);
+        listeningStorage = true;
+      } catch {
+        // Ignore hosts that disallow storage listeners.
+      }
+    }
+  };
+
+  const waitWithBoundedTimeout = (lookupPromise) => {
+    const timeoutMs = Math.max(0, Number(coldTimeoutMs) || 0);
+    if (timeoutMs === 0) return Promise.resolve(cachedId);
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(cachedId);
+        }
+      }, timeoutMs);
+      if (typeof timer?.unref === "function") {
+        timer.unref();
+      }
+      lookupPromise.then(
+        (id) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(id);
+          }
+        },
+        () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(cachedId);
+          }
+        },
+      );
+    });
   };
 
   const getMicrophoneId = () => {
-    ensureListener();
+    ensureListeners();
     if (!hasCachedValue) {
-      // Trigger a non-blocking background refresh so the next click uses the
-      // resolved device ID, while this click proceeds immediately to getUserMedia.
-      void refresh();
-      return undefined;
+      const lookup = refresh();
+      if (hasCachedValue) {
+        return cachedId;
+      }
+      return waitWithBoundedTimeout(lookup);
     }
     // Keep cache fresh in the background without blocking this click.
     if (!inFlight) {
@@ -88,15 +140,28 @@ export function createCachedMicrophoneIdResolver({
 
   const dispose = () => {
     disposed = true;
-    if (listening && mediaDevices && typeof mediaDevices.removeEventListener === "function") {
+    if (listeningMedia && mediaDevices && typeof mediaDevices.removeEventListener === "function") {
       try {
-        mediaDevices.removeEventListener("devicechange", onDeviceChange);
+        mediaDevices.removeEventListener("devicechange", onRefreshEvent);
       } catch {
         // Ignore cleanup errors.
       }
     }
-    listening = false;
+    if (listeningStorage && eventTarget && typeof eventTarget.removeEventListener === "function") {
+      try {
+        eventTarget.removeEventListener("storage", onRefreshEvent);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    listeningMedia = false;
+    listeningStorage = false;
   };
+
+  if (prewarm) {
+    ensureListeners();
+    void refresh();
+  }
 
   return {
     getMicrophoneId,
@@ -110,88 +175,38 @@ export function createCachedMicrophoneIdResolver({
 const cachedResolversByFn = new WeakMap();
 
 /**
- * Drop-in non-blocking wrapper around upstream's `getMicrophoneId` (`rU`).
- * Always returns synchronously from cache and refreshes in the background.
+ * Pre-warms the cached resolver for `resolvePreferred` in the background
+ * without opening a microphone stream.
  */
-export function resolveCachedMicrophoneId(resolvePreferred, mediaDevices = globalThis.navigator?.mediaDevices ?? null) {
-  if (typeof resolvePreferred !== "function") return undefined;
+export function prewarmMicrophoneId(
+  resolvePreferred,
+  mediaDevices = globalThis.navigator?.mediaDevices ?? null,
+  options = {},
+) {
+  if (typeof resolvePreferred !== "function") return null;
   let resolver = cachedResolversByFn.get(resolvePreferred);
   if (!resolver) {
     resolver = createCachedMicrophoneIdResolver({
       resolvePreferred,
       mediaDevices,
+      ...options,
     });
     cachedResolversByFn.set(resolvePreferred, resolver);
   }
-  return resolver.getMicrophoneId();
+  return resolver;
 }
 
 /**
- * Bounded FIFO buffer for early audio chunks captured while an STT/WebSocket
- * handshake is still in progress. Ensures the start of speech is never clipped
- * or dropped without risking unbounded memory growth.
+ * Drop-in wrapper around upstream's `getMicrophoneId` (`rU`).
+ * Returns synchronously from cache when warm, and waits up to `coldTimeoutMs`
+ * when cold so the user's saved microphone is used on the first dictation.
  */
-export function createAudioChunkBuffer({
-  maxChunks = MAX_BUFFERED_AUDIO_CHUNKS,
-  maxBytes = MAX_BUFFERED_AUDIO_BYTES,
-} = {}) {
-  const chunks = [];
-  let totalBytes = 0;
-  let sink = null;
-  let droppedCount = 0;
-
-  const sizeOf = (chunk) => {
-    if (!chunk) return 0;
-    if (typeof chunk.byteLength === "number") return chunk.byteLength;
-    if (typeof chunk.size === "number") return chunk.size;
-    return 0;
-  };
-
-  const push = (chunk) => {
-    if (chunk === undefined || chunk === null) return false;
-    if (sink) {
-      sink(chunk);
-      return true;
-    }
-    const size = sizeOf(chunk);
-    if (size > maxBytes) {
-      droppedCount += 1;
-      return false;
-    }
-    while (chunks.length >= maxChunks || totalBytes + size > maxBytes) {
-      const oldest = chunks.shift();
-      if (oldest === undefined) break;
-      totalBytes = Math.max(0, totalBytes - sizeOf(oldest));
-      droppedCount += 1;
-    }
-    chunks.push(chunk);
-    totalBytes += size;
-    return true;
-  };
-
-  const attach = (nextSink) => {
-    if (typeof nextSink !== "function") return;
-    sink = nextSink;
-    while (chunks.length > 0) {
-      const next = chunks.shift();
-      totalBytes = Math.max(0, totalBytes - sizeOf(next));
-      sink(next);
-    }
-  };
-
-  const clear = () => {
-    chunks.length = 0;
-    totalBytes = 0;
-    sink = null;
-  };
-
-  return {
-    push,
-    attach,
-    clear,
-    isAttached: () => sink !== null,
-    getBufferedCount: () => chunks.length,
-    getBufferedBytes: () => totalBytes,
-    getDroppedCount: () => droppedCount,
-  };
+export function resolveCachedMicrophoneId(
+  resolvePreferred,
+  mediaDevices = globalThis.navigator?.mediaDevices ?? null,
+  options = {},
+) {
+  if (typeof resolvePreferred !== "function") return undefined;
+  const resolver = prewarmMicrophoneId(resolvePreferred, mediaDevices, options);
+  return resolver ? resolver.getMicrophoneId() : undefined;
 }

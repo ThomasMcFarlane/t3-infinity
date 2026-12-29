@@ -3921,10 +3921,12 @@ test("mo-pqkcym #1 & #2: Questions compact list -> detail view with < All (N), R
   const voiceDockStore = createVoiceDockStore();
   let voiceStartCalls = 0;
   let voiceStopCalls = 0;
+  let voicePhase = "idle";
   voiceDockStore.registerVoiceController("hq0:t-1", {
-    start: () => { voiceStartCalls += 1; },
-    stop: () => { voiceStopCalls += 1; },
-    cancel: () => {},
+    getPhase: () => voicePhase,
+    start: () => { voiceStartCalls += 1; voicePhase = "recording"; },
+    stop: () => { voiceStopCalls += 1; voicePhase = "idle"; },
+    cancel: () => { voicePhase = "idle"; },
   });
 
   const fakeClient = {
