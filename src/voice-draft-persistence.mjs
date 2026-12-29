@@ -1117,13 +1117,25 @@ export function showRecoveryBanner({
   return banner;
 }
 
+function isInsideExcludedComposerWidget(el) {
+  return Boolean(
+    el && typeof el.closest === "function"
+    && (el.closest(".t3-composer-widget-slot") || el.closest(".t3-warm-embed-item")),
+  );
+}
+
+function isDraftOwnerKey(ownerKey) {
+  return typeof ownerKey === "string"
+    && (ownerKey.startsWith("route:/draft/") || ownerKey.startsWith("draft:"));
+}
+
 function isEnabledSendButton(target) {
   if (!target || typeof target.closest !== "function") return false;
+  if (isInsideExcludedComposerWidget(target)) return false;
   const button = target.closest("button, [role='button']");
   if (!button) return false;
-  const inComposerForm = Boolean(
-    button.closest?.('[data-chat-composer-form="true"], [data-chat-composer-stack="true"]'),
-  );
+  if (isInsideExcludedComposerWidget(button)) return false;
+  const inComposerForm = Boolean(button.closest?.('[data-chat-composer-form="true"]'));
   if (!inComposerForm) return false;
   if (button.disabled === true) return false;
   if (button.getAttribute?.("aria-disabled") === "true") return false;
@@ -1153,7 +1165,9 @@ export function installComposerDraftPersistence({
   storageImpl = undefined,
   audioStore = getSharedVoiceAudioStore(),
   isComposerElement = (el) => Boolean(
-    el?.closest?.('[data-chat-composer-form="true"], [data-chat-composer-stack="true"]')
+    el
+    && !isInsideExcludedComposerWidget(el)
+    && el.closest?.('[data-chat-composer-form="true"]')
     && (el.tagName === "TEXTAREA" || el.isContentEditable === true || el.getAttribute?.("contenteditable") === "true" || el.getAttribute?.("contenteditable") === ""),
   ),
   debounceMs = DRAFT_SAVE_DEBOUNCE_MS,
@@ -1164,11 +1178,36 @@ export function installComposerDraftPersistence({
   }
 
   const maxRestoredOwners = 256;
+  const ENTER_RECHECK_DELAYS_MS = [100, 100, 150, 200, 250, 200];
   const timersByOwner = new Map();
   const latestTextByOwner = new Map();
   const restoredOwners = new Set();
   const ownerGeneration = new Map();
-  const pendingEnterTimers = new Set();
+  const pendingEnterChecks = new Map();
+  let clearAllGeneration = 0;
+
+  function cancelPendingEnterCheck(ownerKey) {
+    if (!ownerKey) return;
+    const entry = pendingEnterChecks.get(ownerKey);
+    if (!entry) return;
+    entry.cancelled = true;
+    if (entry.timer !== undefined) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+    pendingEnterChecks.delete(ownerKey);
+  }
+
+  function cancelAllPendingEnterChecks() {
+    for (const entry of pendingEnterChecks.values()) {
+      entry.cancelled = true;
+      if (entry.timer !== undefined) {
+        clearTimeout(entry.timer);
+        entry.timer = undefined;
+      }
+    }
+    pendingEnterChecks.clear();
+  }
 
   function bumpOwnerGeneration(ownerKey) {
     if (!ownerKey) return 0;
@@ -1185,6 +1224,7 @@ export function installComposerDraftPersistence({
 
   function cancelPendingOwner(ownerKey) {
     if (!ownerKey) return;
+    cancelPendingEnterCheck(ownerKey);
     const timer = timersByOwner.get(ownerKey);
     if (timer !== undefined) {
       clearTimeout(timer);
@@ -1195,11 +1235,13 @@ export function installComposerDraftPersistence({
   }
 
   function cancelAllPendingOwners() {
+    cancelAllPendingEnterChecks();
     for (const timer of timersByOwner.values()) {
       clearTimeout(timer);
     }
     timersByOwner.clear();
     latestTextByOwner.clear();
+    clearAllGeneration += 1;
     for (const ownerKey of [...ownerGeneration.keys()]) {
       bumpOwnerGeneration(ownerKey);
     }
@@ -1278,6 +1320,7 @@ export function installComposerDraftPersistence({
       clearComposerDraft(ownerKey, { storageImpl });
       return;
     }
+    cancelPendingEnterCheck(ownerKey);
     bumpOwnerGeneration(ownerKey);
     scheduleSave(ownerKey, text);
   }
@@ -1290,6 +1333,7 @@ export function installComposerDraftPersistence({
 
   function onSubmit(event) {
     const target = event?.target;
+    if (isInsideExcludedComposerWidget(target)) return;
     if (target?.matches?.('[data-chat-composer-form="true"]') || target?.closest?.('[data-chat-composer-form="true"]')) {
       clearForElement(target);
     }
@@ -1311,20 +1355,42 @@ export function installComposerDraftPersistence({
     if (!target || !isComposerElement(target)) return;
     const capturedOwnerKey = resolveActiveThreadChatKey(target, windowImpl);
     if (!capturedOwnerKey) return;
-    // Defer briefly so prevented Enter handlers don't wipe drafts.
-    const timer = setTimeout(() => {
-      pendingEnterTimers.delete(timer);
-      const text = readEditableText(target);
-      const currentOwnerKey = resolveActiveThreadChatKey(target, windowImpl);
-      const draftPromoted =
-        target.isConnected === false
-        && capturedOwnerKey.startsWith("route:/draft/")
-        && currentOwnerKey !== capturedOwnerKey;
-      if (!text.trim() || draftPromoted) {
-        clearOwner(capturedOwnerKey);
+    cancelPendingEnterCheck(capturedOwnerKey);
+    const entry = { timer: undefined, cancelled: false };
+    pendingEnterChecks.set(capturedOwnerKey, entry);
+
+    const scheduleCheck = (attempt) => {
+      const delay = ENTER_RECHECK_DELAYS_MS[attempt];
+      if (delay === undefined) {
+        if (pendingEnterChecks.get(capturedOwnerKey) === entry) {
+          pendingEnterChecks.delete(capturedOwnerKey);
+        }
+        return;
       }
-    }, 100);
-    pendingEnterTimers.add(timer);
+      entry.timer = setTimeout(() => {
+        entry.timer = undefined;
+        if (entry.cancelled || pendingEnterChecks.get(capturedOwnerKey) !== entry) return;
+        const text = readEditableText(target);
+        const currentOwnerKey = resolveActiveThreadChatKey(target, windowImpl);
+        const draftPromoted =
+          target.isConnected === false
+          && isDraftOwnerKey(capturedOwnerKey)
+          && currentOwnerKey !== capturedOwnerKey;
+        if (!text.trim() || draftPromoted) {
+          pendingEnterChecks.delete(capturedOwnerKey);
+          clearOwner(capturedOwnerKey);
+          return;
+        }
+        if (target.isConnected === false && currentOwnerKey !== capturedOwnerKey) {
+          pendingEnterChecks.delete(capturedOwnerKey);
+          return;
+        }
+        scheduleCheck(attempt + 1);
+      }, delay);
+    };
+    // Defer briefly and retry bounded times so prevented Enter handlers don't wipe drafts
+    // while delayed sends (e.g. worktree/attachment prep) still clear properly.
+    scheduleCheck(0);
   }
 
   function onStorage(event) {
@@ -1351,14 +1417,21 @@ export function installComposerDraftPersistence({
     if (!ownerKey || restoredOwners.has(ownerKey)) return false;
     markOwnerRestored(ownerKey);
     const startGen = ownerGeneration.get(ownerKey) ?? 0;
+    const startClearAllGen = clearAllGeneration;
 
     const snapshot = await loadThreadRecoverySnapshot(ownerKey, { storageImpl, audioStore, now });
     if (!snapshot) return false;
 
     // Abort if the owner was cleared/edited/sent, detached, or switched while awaiting storage.
+    if (clearAllGeneration !== startClearAllGen) {
+      restoredOwners.delete(ownerKey);
+      return false;
+    }
     if ((ownerGeneration.get(ownerKey) ?? 0) !== startGen) return false;
-    if (element.isConnected === false) return false;
-    if (resolveActiveThreadChatKey(element, windowImpl) !== ownerKey) return false;
+    if (element.isConnected === false || resolveActiveThreadChatKey(element, windowImpl) !== ownerKey) {
+      restoredOwners.delete(ownerKey);
+      return false;
+    }
 
     const draftText = snapshot.draft?.text ?? "";
     const transcriptText = snapshot.transcript?.text ?? "";
@@ -1469,10 +1542,7 @@ export function installComposerDraftPersistence({
 
   return () => {
     activeDraftClearHooks.delete(cancelPendingOwner);
-    for (const timer of pendingEnterTimers) {
-      clearTimeout(timer);
-    }
-    pendingEnterTimers.clear();
+    cancelAllPendingEnterChecks();
     if (scanFrame !== null && cafImpl) {
       cafImpl(scanFrame);
       scanFrame = null;
