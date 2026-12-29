@@ -63,22 +63,36 @@ export function computePillOverlayBottom({
 
 export const DEFAULT_PILL_HEADER_CLEARANCE_PX = 56;
 
+export function resolveScaledPillHeaderClearancePx(
+  fontScale = 1,
+  baseHeaderPx = DEFAULT_PILL_HEADER_CLEARANCE_PX,
+): number {
+  const safeBase = sanitizeHeight(baseHeaderPx) || DEFAULT_PILL_HEADER_CLEARANCE_PX;
+  const safeScale = Number.isFinite(fontScale) && fontScale > 1 ? fontScale : 1;
+  return Math.ceil(safeBase * safeScale);
+}
+
 export function computePillOverlayMaxHeight({
   windowHeight,
   safeAreaTop,
-  headerHeight = DEFAULT_PILL_HEADER_CLEARANCE_PX,
+  headerHeight,
+  fontScale = 1,
   bottom,
   margin = 8,
 }: {
   windowHeight: number;
   safeAreaTop: number;
   headerHeight?: number;
+  fontScale?: number;
   bottom: number;
   margin?: number;
 }): number {
   const safeWindowHeight = sanitizeHeight(windowHeight);
   const safeTop = sanitizeHeight(safeAreaTop);
-  const safeHeader = sanitizeHeight(headerHeight);
+  const safeHeader =
+    headerHeight === undefined
+      ? resolveScaledPillHeaderClearancePx(fontScale)
+      : sanitizeHeight(headerHeight);
   const safeBottom = sanitizeHeight(bottom);
   const safeMargin = Number.isFinite(margin) && margin >= 0 ? margin : 0;
   return Math.max(

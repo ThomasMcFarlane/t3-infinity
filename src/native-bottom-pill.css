@@ -4389,6 +4389,25 @@
   }
 }
 
+/* On short split panes where the measured available height is below the
+   compact threshold, scroll the whole sheet so header and footer action
+   buttons (Next / Prev / Dismiss / Send / Approve / Decline) stay reachable. */
+.t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-panel.is-qview,
+.t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-panel.is-popup-list,
+.t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-qlist.is-single {
+  overflow-y: auto;
+}
+.t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-panel.is-qview > .ast-qview,
+.t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-qlist.is-single > .ast-qview,
+.t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-qlist.is-single > .mo-host-ap-list,
+.t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-qlist.is-single > .mo-host-ap-list > .ast-qview,
+.t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-qview,
+.t3-native-bottom-pill .ast-shell[data-short-pane="true"] .ast-qbody {
+  flex: none;
+  max-height: none;
+  overflow: visible;
+}
+
 /* ---- Option C: Minimalist Keyline cards, inline duration pills, grant scope & RFT (mo-tp7pn0) ---- */
 /* Uses ONLY the unmodified --ast-* palette/tokens declared above. */
 .t3-native-bottom-pill .mo-keyline-card {

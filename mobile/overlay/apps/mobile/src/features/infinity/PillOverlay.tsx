@@ -101,7 +101,7 @@ export function PillOverlay({
   close: () => void;
 }) {
   const navigation = useContext(NavigationContext);
-  const { height, width } = useWindowDimensions();
+  const { height, width, fontScale } = useWindowDimensions();
   const controllerKeyboardVisible = useKeyboardState((state) => state.isVisible);
   const controllerKeyboardHeight = useKeyboardState((state) => (state.isVisible ? state.height : 0));
   const [keyboardOffset, setKeyboardOffset] = useState<KeyboardOffsetState>(() =>
@@ -164,6 +164,7 @@ export function PillOverlay({
     windowHeight: height,
     safeAreaTop: insets.top,
     headerHeight,
+    fontScale,
     bottom,
   });
   const left = Math.max(insets.left, anchor.left);

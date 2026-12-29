@@ -16,6 +16,7 @@ import { useControlTheme } from "../../components/ui/useControlTheme";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { useProjects } from "../../state/entities";
 import { PillOverlay, useReduceMotion, type Anchor } from "./PillOverlay";
+import { resolveScaledPillHeaderClearancePx } from "./keyboardOffset";
 import {
   buildCanonicalProjectIconGroupIndex,
   buildCanonicalProjectIconIndex,
@@ -179,7 +180,7 @@ export function InfinityPill(props: Props) {
     readonly approvalId: string | null;
   } | null>(null);
   const [seen, setSeen] = useState<Seen>(() => JSON.parse(Storage.getItemSync(seenKey) ?? "{}"));
-  const { height, width } = useWindowDimensions();
+  const { height, width, fontScale } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const { colors, colorScheme } = useControlTheme();
   const formattingLocale = useFormattingLocale();
@@ -728,6 +729,7 @@ export function InfinityPill(props: Props) {
         <PillOverlay
           anchor={anchor}
           bar={bar}
+          headerHeight={resolveScaledPillHeaderClearancePx(fontScale)}
           closingStage={closingStage}
           close={pauseVisible ? hideReason : close}
           back={pauseVisible ? hideReason : back}

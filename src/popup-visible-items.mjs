@@ -353,7 +353,10 @@ export const THREAD_PANE_CONTAINER_SELECTORS = Object.freeze([
   "[data-t3-thread-pane]",
 ]);
 
+export const POPUP_COMPACT_SCROLL_THRESHOLD_PX = 260;
+
 export const THREAD_PANE_HEADER_SELECTORS = Object.freeze([
+  "[data-chat-header]",
   "[data-workspace-titlebar]",
   "[data-workspace-topbar]",
   "[data-thread-titlebar]",
@@ -454,9 +457,9 @@ export function buildPopupHeightCssVars(config, availablePanelPx = null) {
     vars["--t3-pill-visible-items-count"] = String(n);
   }
 
-  if (Number.isFinite(availablePanelPx) && availablePanelPx > 0) {
-    const minPanelPx = POPUP_MIN_LIST_HEIGHT_PX + POPUP_LIST_HEADER_HEIGHT_PX + POPUP_LIST_PANEL_PADDING_PX;
-    const clampedAvailablePanelPx = Math.max(minPanelPx, Math.floor(availablePanelPx));
+  if (availablePanelPx !== null && availablePanelPx !== undefined && Number.isFinite(availablePanelPx)) {
+    // Strictly respect measured ceiling (including 0px) without re-imposing a minimum floor.
+    const clampedAvailablePanelPx = Math.max(0, Math.floor(availablePanelPx));
     vars["--t3-pill-available-height"] = `${clampedAvailablePanelPx}px`;
     vars["--t3-pill-shell-available-height"] = `${clampedAvailablePanelPx + shellChromePx}px`;
   }
@@ -469,7 +472,7 @@ export function buildPopupHeightCssVars(config, availablePanelPx = null) {
  * expanded sheets (question-answering, approval, ready-for-test details).
  */
 export function buildAvailableHeightCssVars(availablePanelPx = null) {
-  if (!Number.isFinite(availablePanelPx) || availablePanelPx <= 0) {
+  if (availablePanelPx === null || availablePanelPx === undefined || !Number.isFinite(availablePanelPx)) {
     return undefined;
   }
   const shellChromePx = POPUP_LIST_SHELL_CHROME_PX;

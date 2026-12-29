@@ -4,6 +4,9 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  POPUP_COMPACT_SCROLL_THRESHOLD_PX,
+  POPUP_LIST_SHELL_CHROME_PX,
+  THREAD_PANE_HEADER_SELECTORS,
   buildAvailableHeightCssVars,
   buildPopupHeightCssVars,
   collectPopupResizeTargets,
@@ -196,4 +199,111 @@ test("mo-61es77: Android computePillOverlayMaxHeight reserves top safe area and 
     bottom: 300,
   });
   assert.equal(customHeaderMax, 800 - 32 - 72 - 300 - 8);
+});
+
+test("mo-61es77 R1 B1/B2: measured 0px and 1-117px emit exact ceilings without falling back or applying 118px floor", () => {
+  // B1: measured 0px MUST emit 0px, NOT omit vars / fall back to 100dvh - 180px.
+  const listVarsZero = buildPopupHeightCssVars({ mode: "count", count: 8 }, 0);
+  assert.equal(listVarsZero["--t3-pill-available-height"], "0px");
+  assert.equal(listVarsZero["--t3-pill-shell-available-height"], `${POPUP_LIST_SHELL_CHROME_PX}px`);
+
+  const sheetVarsZero = buildAvailableHeightCssVars(0);
+  assert.ok(sheetVarsZero);
+  assert.equal(sheetVarsZero["--t3-pill-available-height"], "0px");
+  assert.equal(sheetVarsZero["--t3-pill-shell-available-height"], `${POPUP_LIST_SHELL_CHROME_PX}px`);
+
+  // Only null / undefined / non-finite are treated as unset.
+  assert.equal(buildAvailableHeightCssVars(null), undefined);
+  assert.equal(buildAvailableHeightCssVars(undefined), undefined);
+  assert.equal(buildAvailableHeightCssVars(Number.NaN), undefined);
+  assert.equal(buildPopupHeightCssVars({ mode: "count", count: 8 }, null)["--t3-pill-available-height"], undefined);
+  assert.equal(buildPopupHeightCssVars({ mode: "count", count: 8 }, undefined)["--t3-pill-available-height"], undefined);
+
+  // B2: values 1..117px MUST NOT be raised to a 118px floor.
+  for (const measured of [1, 32, 60, 100, 117]) {
+    const listVars = buildPopupHeightCssVars({ mode: "count", count: 8 }, measured);
+    const sheetVars = buildAvailableHeightCssVars(measured);
+    assert.equal(listVars["--t3-pill-available-height"], `${measured}px`);
+    assert.equal(listVars["--t3-pill-shell-available-height"], `${measured + POPUP_LIST_SHELL_CHROME_PX}px`);
+    assert.equal(sheetVars["--t3-pill-available-height"], `${measured}px`);
+    assert.equal(sheetVars["--t3-pill-shell-available-height"], `${measured + POPUP_LIST_SHELL_CHROME_PX}px`);
+  }
+});
+
+test("mo-61es77 R1 minor: [data-chat-header] has highest priority ahead of generic header", () => {
+  assert.equal(THREAD_PANE_HEADER_SELECTORS[0], "[data-chat-header]");
+  assert.ok(
+    THREAD_PANE_HEADER_SELECTORS.indexOf("[data-chat-header]")
+      < THREAD_PANE_HEADER_SELECTORS.indexOf("header"),
+  );
+});
+
+test("mo-61es77 R1 B3: short panes activate whole-sheet scroll mode so action buttons stay reachable", () => {
+  const css = readFileSync(path.join(root, "src/native-bottom-pill.css"), "utf8");
+  const pill = readFileSync(path.join(root, "src/native-bottom-pill.mjs"), "utf8");
+
+  assert.equal(POPUP_COMPACT_SCROLL_THRESHOLD_PX, 260);
+  assert.match(pill, /availablePopupPanelHeightPx\s*<=\s*POPUP_COMPACT_SCROLL_THRESHOLD_PX/);
+  assert.match(pill, /"data-short-pane":\s*isShortPane\s*\?\s*"true"\s*:\s*undefined/);
+
+  assert.match(
+    css,
+    /\.ast-shell\[data-short-pane="true"\]\s+\.ast-panel\.is-qview[\s\S]*?overflow-y:\s*auto;/,
+  );
+  assert.match(
+    css,
+    /\.ast-shell\[data-short-pane="true"\]\s+\.ast-qview[\s\S]*?flex:\s*none;[\s\S]*?max-height:\s*none;[\s\S]*?overflow:\s*visible;/,
+  );
+  assert.match(
+    css,
+    /\.ast-shell\[data-short-pane="true"\]\s+\.ast-qbody[\s\S]*?flex:\s*none;[\s\S]*?max-height:\s*none;[\s\S]*?overflow:\s*visible;/,
+  );
+});
+
+test("mo-61es77 R1 S4: Android scales headerHeight with fontScale and wires it through InfinityPill to PillOverlay", async () => {
+  const {
+    DEFAULT_PILL_HEADER_CLEARANCE_PX,
+    computePillOverlayMaxHeight,
+    resolveScaledPillHeaderClearancePx,
+  } = await import("../mobile/overlay/apps/mobile/src/features/infinity/keyboardOffset.ts");
+
+  // Base scale (1.0) and smaller scales keep default 56dp floor.
+  assert.equal(resolveScaledPillHeaderClearancePx(1), DEFAULT_PILL_HEADER_CLEARANCE_PX);
+  assert.equal(resolveScaledPillHeaderClearancePx(0.85), DEFAULT_PILL_HEADER_CLEARANCE_PX);
+
+  // Larger font scales expand header clearance proportionally (rounded up).
+  assert.equal(resolveScaledPillHeaderClearancePx(1.3), Math.ceil(56 * 1.3));
+  assert.equal(resolveScaledPillHeaderClearancePx(1.5), Math.ceil(56 * 1.5));
+  assert.equal(resolveScaledPillHeaderClearancePx(2.0), 112);
+
+  // computePillOverlayMaxHeight uses fontScale when headerHeight is omitted,
+  // and respects an explicit headerHeight when passed.
+  const scaledMax = computePillOverlayMaxHeight({
+    windowHeight: 800,
+    safeAreaTop: 32,
+    fontScale: 1.5,
+    bottom: 300,
+  });
+  assert.equal(scaledMax, 800 - 32 - Math.ceil(56 * 1.5) - 300 - 8);
+
+  const explicitMax = computePillOverlayMaxHeight({
+    windowHeight: 800,
+    safeAreaTop: 32,
+    headerHeight: 90,
+    fontScale: 1.5,
+    bottom: 300,
+  });
+  assert.equal(explicitMax, 800 - 32 - 90 - 300 - 8);
+
+  const infinityPill = readFileSync(
+    path.join(root, "mobile/overlay/apps/mobile/src/features/infinity/InfinityPill.tsx"),
+    "utf8",
+  );
+  const pillOverlay = readFileSync(
+    path.join(root, "mobile/overlay/apps/mobile/src/features/infinity/PillOverlay.tsx"),
+    "utf8",
+  );
+  assert.match(infinityPill, /const\s*\{\s*height,\s*width,\s*fontScale\s*\}\s*=\s*useWindowDimensions\(\)/);
+  assert.match(infinityPill, /headerHeight=\{resolveScaledPillHeaderClearancePx\(fontScale\)\}/);
+  assert.match(pillOverlay, /headerHeight,\s*fontScale,/);
 });

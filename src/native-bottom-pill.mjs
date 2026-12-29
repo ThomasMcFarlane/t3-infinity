@@ -128,6 +128,7 @@ import {
   writePersistedInboxProjectFilter,
 } from "./inbox-project-filter.mjs";
 import {
+  POPUP_COMPACT_SCROLL_THRESHOLD_PX,
   buildAvailableHeightCssVars,
   buildPopupHeightCssVars,
   collectPopupResizeTargets,
@@ -13957,6 +13958,11 @@ export function NativeBottomPill({
     || renderTab === "approval"
   );
   isPopupListViewRef.current = isPopupBoundedSheet;
+  const isShortPane = isPopupBoundedSheet
+    && availablePopupPanelHeightPx !== null
+    && availablePopupPanelHeightPx !== undefined
+    && Number.isFinite(availablePopupPanelHeightPx)
+    && availablePopupPanelHeightPx <= POPUP_COMPACT_SCROLL_THRESHOLD_PX;
   const popupListCssVars = isPopupListView
     ? buildPopupHeightCssVars(popupVisibleItemsConfig, availablePopupPanelHeightPx)
     : (isPopupBoundedSheet ? buildAvailableHeightCssVars(availablePopupPanelHeightPx) : undefined);
@@ -17419,6 +17425,7 @@ export function NativeBottomPill({
         className: `ast-shell${isWorkingList ? " is-working-list" : ""}${isPopupListView ? " is-popup-list-shell" : ""}${visuallyClosed ? " is-closed" : ""}${effectiveExpanded && motionStage === "opening-x" ? " is-opening-x" : ""}${effectiveExpanded && motionStage === "opening-y" ? " is-opening-y" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-y" ? " is-closing-y" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-x" ? " is-closing-x" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
         style: popupListCssVars,
         "data-pill-stage": visuallyClosed ? "closed" : (motionStage || (effectiveExpanded ? "open" : "closing-y")),
+        "data-short-pane": isShortPane ? "true" : undefined,
         children: [
           ...(!visuallyClosed
             ? [jsx("div", {
