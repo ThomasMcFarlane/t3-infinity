@@ -329,9 +329,25 @@ const saves = new Map<string, Promise<unknown>>();
 const edited = new Map<string, Drafts>();
 const uploads = new Map<string, Uploaded[]>();
 const approvalReasonDraftKeyPrefix = "infinity.approvalReasonDraft.v1:";
+const approvalReasonDraftMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
+const approvalReasonDraftMaxEntries = 100;
 const approvalReasonDrafts = new Map<string, string>();
+const approvalReasonDraftTimestamps = new Map<string, number>();
+const approvalReasonUnsyncedClears = new Set<string>();
+const approvalReasonSaveSeq = new Map<string, number>();
+
+function isAlreadyResolvedError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const status = "status" in err && typeof err.status === "number" ? err.status : null;
+  if (status === 409) return true;
+  const message = "message" in err && typeof err.message === "string" ? err.message : "";
+  return /already (?:been )?(?:answered|closed|resolved|dismissed)|no longer open/i.test(message);
+}
 
 function readApprovalReasonDraft(question: Question): string {
+  // If a local clear has not yet been confirmed by the server, do not resurrect stale server text.
+  if (approvalReasonUnsyncedClears.has(question.id)) return "";
+  const canSync = canSyncApprovalReasonDraftToServer(question);
   const cached = approvalReasonDrafts.get(question.id);
   if (cached !== undefined) return cached;
   try {
@@ -343,21 +359,30 @@ function readApprovalReasonDraft(question: Question): string {
   } catch {
     // Ignore storage read errors and fall back to server draft / empty string.
   }
-  if (canSyncApprovalReasonDraftToServer(question)) {
+  if (canSync) {
     const resolved = resolveApprovalOptions(question);
     const serverEntry = resolved?.promptId ? question.draft_answers?.[resolved.promptId] : null;
     const serverText = typeof serverEntry?.free_text === "string" ? serverEntry.free_text : "";
     if (serverText.trim()) {
-      approvalReasonDrafts.set(question.id, serverText);
+      // Do not permanently cache server-synced text locally so newer changes/clears from
+      // another device win on reopen.
       return serverText;
     }
   }
   return "";
 }
 
-function writeApprovalReasonDraft(questionId: string, text: string): void {
+function writeApprovalReasonDraft(questionId: string, text: string, canSync = false): void {
+  const nowMs = Date.now();
+  approvalReasonSaveSeq.set(questionId, (approvalReasonSaveSeq.get(questionId) ?? 0) + 1);
   if (!text.trim()) {
     approvalReasonDrafts.set(questionId, "");
+    approvalReasonDraftTimestamps.set(questionId, nowMs);
+    if (canSync) {
+      approvalReasonUnsyncedClears.add(questionId);
+    } else {
+      approvalReasonUnsyncedClears.delete(questionId);
+    }
     try {
       Storage.removeItemSync(approvalReasonDraftKeyPrefix + questionId);
     } catch {
@@ -365,7 +390,9 @@ function writeApprovalReasonDraft(questionId: string, text: string): void {
     }
     return;
   }
+  approvalReasonUnsyncedClears.delete(questionId);
   approvalReasonDrafts.set(questionId, text);
+  approvalReasonDraftTimestamps.set(questionId, nowMs);
   try {
     Storage.setItemSync(approvalReasonDraftKeyPrefix + questionId, text);
   } catch {
@@ -373,12 +400,63 @@ function writeApprovalReasonDraft(questionId: string, text: string): void {
   }
 }
 
-function clearApprovalReasonDraft(questionId: string): void {
+export function clearApprovalReasonDraft(questionId: string): void {
+  approvalReasonSaveSeq.set(questionId, (approvalReasonSaveSeq.get(questionId) ?? 0) + 1);
   approvalReasonDrafts.delete(questionId);
+  approvalReasonDraftTimestamps.delete(questionId);
+  approvalReasonUnsyncedClears.delete(questionId);
   try {
     Storage.removeItemSync(approvalReasonDraftKeyPrefix + questionId);
   } catch {
     // Ignore storage cleanup errors.
+  }
+}
+
+export function pruneApprovalReasonDrafts(
+  activeQuestionIds: Iterable<string>,
+  {
+    nowMs = Date.now(),
+    maxAgeMs = approvalReasonDraftMaxAgeMs,
+    maxEntries = approvalReasonDraftMaxEntries,
+  }: { nowMs?: number; maxAgeMs?: number; maxEntries?: number } = {},
+): void {
+  const active = activeQuestionIds instanceof Set ? activeQuestionIds : new Set(activeQuestionIds);
+  for (const id of [...approvalReasonDrafts.keys()]) {
+    const ts = approvalReasonDraftTimestamps.get(id) ?? 0;
+    const expiredByTtl = maxAgeMs > 0 && ts > 0 && nowMs - ts > maxAgeMs;
+    if (!active.has(id) || expiredByTtl) {
+      clearApprovalReasonDraft(id);
+    }
+  }
+  for (const id of [...approvalReasonUnsyncedClears]) {
+    if (!active.has(id)) {
+      clearApprovalReasonDraft(id);
+    }
+  }
+  try {
+    const storageWithKeys = Storage as typeof Storage & { getAllKeysSync?: () => string[] };
+    if (typeof storageWithKeys.getAllKeysSync === "function") {
+      const keys = storageWithKeys.getAllKeysSync();
+      for (const key of keys) {
+        if (typeof key !== "string" || !key.startsWith(approvalReasonDraftKeyPrefix)) continue;
+        const id = key.slice(approvalReasonDraftKeyPrefix.length);
+        if (!id || !active.has(id)) {
+          Storage.removeItemSync(key);
+        }
+      }
+    }
+  } catch {
+    // Ignore storage enumeration errors.
+  }
+  if (maxEntries >= 0 && approvalReasonDrafts.size > maxEntries) {
+    const sorted = [...approvalReasonDrafts.keys()].sort(
+      (a, b) => (approvalReasonDraftTimestamps.get(a) ?? 0) - (approvalReasonDraftTimestamps.get(b) ?? 0),
+    );
+    const excess = sorted.length - maxEntries;
+    for (let i = 0; i < excess; i += 1) {
+      const id = sorted[i];
+      if (id) clearApprovalReasonDraft(id);
+    }
   }
 }
 type DetailProps = { question: Question; onResolved: () => void };
@@ -537,21 +615,44 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
         cpuMillis <= 0 ||
         cpuMillis < cpuSpec.minMilli ||
         cpuMillis > cpuSpec.maxMilli));
+  const canSyncApproval = canSyncApprovalReasonDraftToServer(q);
   const flush = useCallback(() => {
     clearTimeout(timer.current);
     const changes = pending.current;
     if (!Object.keys(changes).length) return;
     pending.current = {};
+    const saveSeqAtStart = approvalReasonSaveSeq.get(q.id) ?? 0;
     const save = (saves.get(q.id) ?? Promise.resolve())
       .then(() => client.saveQuestionDraft(q.id, changes))
-      .catch(() => {
+      .then(() => {
+        if (
+          canSyncApproval
+          && (approvalReasonSaveSeq.get(q.id) ?? 0) === saveSeqAtStart
+        ) {
+          // Server confirmed the approval note save/clear; remove local copy so
+          // newer server state from other devices wins on reopen.
+          approvalReasonDrafts.delete(q.id);
+          approvalReasonDraftTimestamps.delete(q.id);
+          approvalReasonUnsyncedClears.delete(q.id);
+          try {
+            Storage.removeItemSync(approvalReasonDraftKeyPrefix + q.id);
+          } catch {
+            // Ignore storage cleanup errors.
+          }
+        }
+      })
+      .catch((err) => {
+        if (isAlreadyResolvedError(err)) {
+          clearApprovalReasonDraft(q.id);
+          return;
+        }
         setError("Draft did not sync. Your edits are still here.");
       })
       .finally(() => {
         if (saves.get(q.id) === save) saves.delete(q.id);
       });
     saves.set(q.id, save);
-  }, [q.id]);
+  }, [q.id, canSyncApproval]);
   useEffect(() => flush, [flush]);
   function checkAnswer(action: string) {
     if (action === "answer") {
@@ -614,6 +715,11 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
       clearApprovalReasonDraft(q.id);
       onResolved();
     } catch (e) {
+      if (isAlreadyResolvedError(e)) {
+        uploads.delete(q.id);
+        edited.delete(q.id);
+        clearApprovalReasonDraft(q.id);
+      }
       setError(e instanceof Error ? e.message : "Reply failed. Try again.");
       lock.current = false;
       setBusy(false);
@@ -987,10 +1093,11 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             placeholder="Reason (optional)"
             value={reason}
             onChangeText={(nextReason) => {
+              const canSync = canSyncApprovalReasonDraftToServer(q);
               reasonRef.current = nextReason;
               setReason(nextReason);
-              writeApprovalReasonDraft(q.id, nextReason);
-              if (canSyncApprovalReasonDraftToServer(q)) {
+              writeApprovalReasonDraft(q.id, nextReason, canSync);
+              if (canSync) {
                 const resolved = resolveApprovalOptions(q);
                 if (resolved?.promptId) {
                   const trimmed = nextReason.trim();

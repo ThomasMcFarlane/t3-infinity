@@ -2,7 +2,7 @@
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vite-plus/test";
-import { QuestionDetail } from "./QuestionDetail";
+import { pruneApprovalReasonDrafts, QuestionDetail } from "./QuestionDetail";
 
 const getQuestion = vi.hoisted(() => vi.fn());
 const answerQuestion = vi.hoisted(() => vi.fn());
@@ -18,6 +18,7 @@ vi.mock("expo-sqlite/kv-store", () => ({
     removeItemSync: (key: string) => {
       kvStore.delete(key);
     },
+    getAllKeysSync: () => Array.from(kvStore.keys()),
   },
 }));
 vi.mock("react-native", () => ({
@@ -376,4 +377,95 @@ it("persists optional approval note across remount and clears on Approve", async
   act(() => root.unmount());
   const third = await renderDetail({ question: q }, q);
   expect(third.querySelector("input")?.value).toBe("");
+});
+
+it("clears approval note draft on 409 already-answered error", async () => {
+  answerQuestion.mockRejectedValue(
+    Object.assign(new Error("Question has already been answered"), { status: 409 }),
+  );
+  const q = {
+    id: "ap-note-409",
+    title: "Approve pod raise",
+    approval: {
+      action: "pod_raise",
+      title: "Approve pod raise",
+      controls: [],
+    },
+  };
+
+  const view = await renderDetail({ question: q }, q);
+  const input = view.querySelector("input")!;
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(input, "Stale note before 409");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(kvStore.get("infinity.approvalReasonDraft.v1:ap-note-409")).toBe("Stale note before 409");
+
+  const approveBtn = Array.from(view.querySelectorAll("button")).find(
+    (b) => b.textContent === "Approve",
+  );
+  await act(async () => approveBtn?.click());
+  expect(kvStore.has("infinity.approvalReasonDraft.v1:ap-note-409")).toBe(false);
+});
+
+it("prunes approval note drafts removed from open questions list", async () => {
+  kvStore.set("infinity.approvalReasonDraft.v1:ap-keep", "Still open");
+  kvStore.set("infinity.approvalReasonDraft.v1:ap-removed", "Resolved elsewhere");
+  pruneApprovalReasonDrafts(["ap-keep"]);
+  expect(kvStore.get("infinity.approvalReasonDraft.v1:ap-keep")).toBe("Still open");
+  expect(kvStore.has("infinity.approvalReasonDraft.v1:ap-removed")).toBe(false);
+});
+
+it("flushes cleared server-synced approval note on unmount and lets newer server state win after sync", async () => {
+  saveQuestionDraft.mockResolvedValue({});
+  const qWithServerNote = {
+    id: "ap-sync-1",
+    title: "Approve deploy?",
+    host_context: { kind: "permission" },
+    prompts: [
+      {
+        id: "approval",
+        prompt: "Approve deploy?",
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "deny", label: "Deny" },
+        ],
+      },
+    ],
+    draft_answers: {
+      approval: { selected_option_ids: [], selected_labels: [], free_text: "Initial server note" },
+    },
+  };
+
+  const view = await renderDetail({ question: qWithServerNote }, qWithServerNote);
+  const input = view.querySelector("input")!;
+  expect(input.value).toBe("Initial server note");
+
+  // Clear the note and immediately unmount before the 400ms debounce timer fires.
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(input, "");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await act(async () => {
+    root.unmount();
+  });
+
+  expect(saveQuestionDraft).toHaveBeenCalledWith("ap-sync-1", { approval: null });
+
+  // Once the server confirms, reopening reflects fresh server state (e.g. another device updated it).
+  const qUpdatedByOtherDevice = {
+    ...qWithServerNote,
+    draft_answers: {
+      approval: { selected_option_ids: [], selected_labels: [], free_text: "Updated elsewhere" },
+    },
+  };
+  const reopened = await renderDetail(
+    { question: qUpdatedByOtherDevice },
+    qUpdatedByOtherDevice,
+  );
+  expect(reopened.querySelector("input")?.value).toBe("Updated elsewhere");
 });

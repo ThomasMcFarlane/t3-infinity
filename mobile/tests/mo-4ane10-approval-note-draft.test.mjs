@@ -37,8 +37,10 @@ test("mo-4ane10: Android QuestionDetail persists, restores, syncs, and clears ap
     'const approvalReasonDraftKeyPrefix = "infinity.approvalReasonDraft.v1:";',
     "const approvalReasonDrafts = new Map<string, string>();",
     "function readApprovalReasonDraft(question: Question): string",
-    "function writeApprovalReasonDraft(questionId: string, text: string): void",
-    "function clearApprovalReasonDraft(questionId: string): void",
+    "function writeApprovalReasonDraft(questionId: string, text: string, canSync = false): void",
+    "export function clearApprovalReasonDraft(questionId: string): void",
+    "export function pruneApprovalReasonDrafts(",
+    "function isAlreadyResolvedError(err: unknown): boolean",
   ]) {
     assert.ok(src.includes(needle), `QuestionDetail.tsx missing ${needle}`);
   }
@@ -73,7 +75,7 @@ test("mo-4ane10: Android QuestionDetail persists, restores, syncs, and clears ap
 
   // Syncs server draft only when eligible (never on structured/host_context approvals).
   assert.ok(
-    src.includes("if (canSyncApprovalReasonDraftToServer(q)) {"),
+    src.includes("const canSync = canSyncApprovalReasonDraftToServer(q);"),
     "onChangeText must guard server draft sync with canSyncApprovalReasonDraftToServer",
   );
   assert.ok(
@@ -89,4 +91,21 @@ test("mo-4ane10: Android QuestionDetail persists, restores, syncs, and clears ap
   for (const control of ["duration_select", "memory_slider", "cpu_slider", "grant_scope_select"]) {
     assert.ok(src.includes(control), `QuestionDetail.tsx must preserve ${control} control`);
   }
+
+  // B1/B2: Clears on 409/already-answered, prunes removed/expired approvals from InfinityPill,
+  // and exposes onOpenQuestionIds in inbox.ts.
+  assert.ok(
+    src.includes("if (isAlreadyResolvedError(e)) {"),
+    "submit catch block must clear draft on 409 / already-answered errors",
+  );
+  const pillSrc = readFileSync(join(infinityDir, "InfinityPill.tsx"), "utf8");
+  assert.ok(
+    pillSrc.includes("pruneApprovalReasonDrafts(openIds);"),
+    "InfinityPill.tsx must prune approval reason drafts when open questions sync",
+  );
+  const inboxSrc = readFileSync(join(infinityDir, "inbox.ts"), "utf8");
+  assert.ok(
+    inboxSrc.includes("options.onOpenQuestionIds?.(ids);"),
+    "inbox.ts must invoke optional onOpenQuestionIds callback on authoritative sync",
+  );
 });
