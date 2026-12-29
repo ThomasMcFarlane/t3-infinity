@@ -124,21 +124,22 @@ export function PillOverlay({
     const didShowSub = Keyboard.addListener("keyboardDidShow", showListener);
     const willHideSub = Keyboard.addListener("keyboardWillHide", hideListener);
     const didHideSub = Keyboard.addListener("keyboardDidHide", hideListener);
-    const appStateSubscription =
-      Platform.OS === "android"
-        ? AppState.addEventListener("change", (state) => {
-            if (state === "active" && typeof Keyboard.isVisible === "function" && !Keyboard.isVisible()) {
-              setKeyboardOffset((prev) => reduceKeyboardOffset(prev, { type: "reset" }));
-            }
-          })
-        : null;
     return () => {
       willShowSub.remove();
       didShowSub.remove();
       willHideSub.remove();
       didHideSub.remove();
-      appStateSubscription?.remove();
     };
+  }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active" && typeof Keyboard.isVisible === "function" && !Keyboard.isVisible()) {
+        setKeyboardOffset((prev) => reduceKeyboardOffset(prev, { type: "reset" }));
+      }
+    });
+    return () => subscription.remove();
   }, []);
 
   const insets = useSafeAreaInsets();
