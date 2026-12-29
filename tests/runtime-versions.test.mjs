@@ -4,6 +4,7 @@ import { createRuntimeVersionsTelemetryAdapter, createEnvironmentTelemetryStore 
 
 import {
   RUNTIME_VERSIONS_PATH,
+  RUNTIME_VERSIONS_SAME_ORIGIN_PATH,
   createRuntimeDetailsComponent,
   createRuntimeTooltipComponent,
   createRuntimeVersionsStore,
@@ -354,7 +355,11 @@ describe("createRuntimeVersionsStore", () => {
     const p1 = store.refresh();
     const p2 = store.refresh();
     assert.equal(calls, 1);
-    assert.equal(lastArgs[0], RUNTIME_VERSIONS_PATH);
+    assert.equal(lastArgs[0], RUNTIME_VERSIONS_SAME_ORIGIN_PATH);
+    assert.equal(lastArgs[1]?.mode, "same-origin");
+    assert.equal(lastArgs[1]?.credentials, "omit");
+    assert.equal(lastArgs[1]?.cache, "no-store");
+    assert.equal(lastArgs[1]?.redirect, "error");
     assert.equal(lastArgs[1]?.headers, undefined);
 
     resolveFetch({
@@ -391,12 +396,17 @@ describe("createRuntimeVersionsStore", () => {
     let capturedSignal = null;
     let scheduledCb = null;
     const store = createRuntimeVersionsStore({
-      fetchImpl: (_url, opts) => new Promise((_resolve, reject) => {
-        capturedSignal = opts?.signal ?? null;
-        capturedSignal?.addEventListener("abort", () => {
-          reject(new Error("aborted"));
-        });
-      }),
+      fetchImpl: (url, opts) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return new Promise((_resolve, reject) => {
+            capturedSignal = opts?.signal ?? null;
+            capturedSignal?.addEventListener("abort", () => {
+              reject(new Error("aborted"));
+            });
+          });
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      },
       win: { location: { protocol: "https:" } },
       doc: { visibilityState: "visible", addEventListener() {}, removeEventListener() {} },
       pollIntervalMs: 0,
@@ -474,21 +484,22 @@ describe("createRuntimeVersionsStore", () => {
 
     const unsub1 = store.subscribe(() => {});
     await new Promise((r) => setImmediate(r));
-    assert.equal(calls, 1);
+    // First refresh probes same-origin runtime versions (404), config (404), then /api/runtime-versions (404).
+    assert.equal(calls, 3);
     unsub1();
 
     // Hover 5s later during 404 -> backed off, no fetch.
     now += 5_000;
     const unsub2 = store.subscribe(() => {});
     await new Promise((r) => setImmediate(r));
-    assert.equal(calls, 1);
+    assert.equal(calls, 3);
     unsub2();
 
-    // Hover 16s after failure -> retries.
+    // Hover 16s after failure -> retries only /api/runtime-versions (same-origin & config 404 cached).
     now += 11_000;
     const unsub3 = store.subscribe(() => {});
     await new Promise((r) => setImmediate(r));
-    assert.equal(calls, 2);
+    assert.equal(calls, 4);
     unsub3();
   });
 
@@ -1413,6 +1424,9 @@ describe("desktop runtime telemetry", () => {
   test("both cards prefer the owning origin over a replica and reject another origin's bare ID", async () => {
     let offline = false;
     const store = createRuntimeVersionsStore({ win, fetchImpl: async url => {
+      if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+        return new Response(null, { status: 404 });
+      }
       if (url.startsWith(b) && offline) throw new Error("offline");
       return Response.json({ threads: url.startsWith(a)
         ? { abc: { resources: usageA }, replica: { node: "node-b", resources: usageA } }
@@ -1475,7 +1489,10 @@ describe("desktop runtime telemetry", () => {
     for (const replacement of [[], [envB], [{ ...envB, displayUrl: a }]]) {
       let offline = false;
       const store = createRuntimeVersionsStore({ win: { location: { protocol: "t3code:" } },
-        pollIntervalMs: 0, fetchImpl: async () => {
+        pollIntervalMs: 0, fetchImpl: async url => {
+          if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+            return new Response(null, { status: 404 });
+          }
           if (offline) throw new Error("offline");
           return Response.json({ threads: { abc: { resources: usageA } } });
         },
@@ -1506,6 +1523,9 @@ describe("desktop runtime telemetry", () => {
       win,
       pollIntervalMs: 0,
       fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+          return new Response(null, { status: 404 });
+        }
         calls.push(url);
         const environmentId = url.includes("node-a") ? "env-a" : "env-b";
         const cpu = environmentId === "env-a" ? 170 : 250;
@@ -1604,14 +1624,19 @@ describe("desktop runtime telemetry", () => {
     const store = createRuntimeVersionsStore({
       win,
       pollIntervalMs: 0,
-      fetchImpl: async () => Response.json({
-        threads: {
-          abc: {
-            environmentId: "env-a",
-            resources: { cpuPercent: 17, memoryPercent: 31 },
+      fetchImpl: async url => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+          return new Response(null, { status: 404 });
+        }
+        return Response.json({
+          threads: {
+            abc: {
+              environmentId: "env-a",
+              resources: { cpuPercent: 17, memoryPercent: 31 },
+            },
           },
-        },
-      }),
+        });
+      },
     });
     store.setRemoteOrigins([{ origin: a, environmentId: "env-a" }]);
     await store.refresh();
@@ -1653,6 +1678,9 @@ describe("desktop runtime telemetry", () => {
     const store = createRuntimeVersionsStore({
       win, pollIntervalMs: 0,
       fetchImpl: async (url, options) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+          return new Response(null, { status: 404 });
+        }
         calls.push(url);
         assert.equal(options.credentials, "omit");
         return Response.json(payload);
@@ -1705,6 +1733,9 @@ describe("desktop runtime telemetry", () => {
       const calls = [];
       const store = createRuntimeVersionsStore({
         win, fetchImpl: async url => {
+          if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+            return new Response(null, { status: 404 });
+          }
           calls.push(url);
           return url.startsWith(a) ? fail() : Response.json(payload);
         },
@@ -1721,7 +1752,9 @@ describe("desktop runtime telemetry", () => {
     const store = createRuntimeVersionsStore({
       win, pollIntervalMs: 0,
       fetchImpl: (url, options) => {
-        if (url === "/t3-infinity-config.json") return new Response(null, { status: 404 });
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+          return new Response(null, { status: 404 });
+        }
         if (url === a + RUNTIME_VERSIONS_PATH) return Response.json(payload);
         signal = options.signal;
         return new Promise(resolve => { finish = resolve; });
@@ -1730,8 +1763,7 @@ describe("desktop runtime telemetry", () => {
     const unsubscribe = store.subscribe(() => {});
     try {
       const pending = store.refresh();
-      await Promise.resolve();
-      await Promise.resolve();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
       store.setRemoteOrigins([a]);
       assert.ok(signal.aborted);
       await store.refresh();
@@ -1748,6 +1780,9 @@ describe("desktop runtime telemetry", () => {
       const calls = [];
       const store = createRuntimeVersionsStore({
         win: client, fetchImpl: async url => {
+          if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+            return new Response(null, { status: 404 });
+          }
           calls.push(url);
           return url.startsWith(a) ? new Response(null, { status: 404 }) : Response.json(payload);
         },
@@ -2102,6 +2137,9 @@ describe("mo-kaj2gq schemeless origin resolution", () => {
       win,
       pollIntervalMs: 0,
       fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+          return new Response(null, { status: 404 });
+        }
         calls.push(url);
         if (url === "http://127.0.0.1:3773/api/runtime-versions") {
           return new Response(null, { status: 404 });
@@ -2194,6 +2232,137 @@ describe("mo-kaj2gq schemeless origin resolution", () => {
     assert.deepEqual(calls.filter(u => u !== "/t3-infinity-config.json"), ["https://t3.hq0.dynacom.dev/api/runtime-versions"]);
     assert.equal(store.getThreadEntry("thread-hq0", "env-hq0-top")?.thread.resources.cpuPercent, 25);
 
+    store.stop();
+  });
+});
+
+describe("mo-kaj2gq same-origin runtime-versions primary fetch", () => {
+  const samplePayload = {
+    nodes: { hq0: { cpuPercent: 18, memoryPercent: 42 } },
+    threads: {
+      "thread-1": {
+        node: "hq0",
+        resources: { cpuPercent: 10, memoryPercent: 20, cpuLimitMillicores: 1000, memoryLimitBytes: 1024 },
+      },
+    },
+  };
+
+  test("uses same-origin /t3-infinity-runtime-versions.json on t3code://app and http://127.0.0.1 with no Authorization header", async () => {
+    for (const protocol of ["t3code:", "http:"]) {
+      const seen = [];
+      const store = createRuntimeVersionsStore({
+        win: { location: { protocol, origin: protocol === "http:" ? "http://127.0.0.1:5173" : "t3code://app" } },
+        pollIntervalMs: 0,
+        fetchImpl: async (url, opts) => {
+          seen.push({ url, opts });
+          return Response.json(samplePayload);
+        },
+      });
+      await store.refresh();
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].url, RUNTIME_VERSIONS_SAME_ORIGIN_PATH);
+      assert.equal(seen[0].opts?.mode, "same-origin");
+      assert.equal(seen[0].opts?.credentials, "omit");
+      assert.equal(seen[0].opts?.cache, "no-store");
+      assert.equal(seen[0].opts?.redirect, "error");
+      assert.equal(seen[0].opts?.headers, undefined);
+      assert.equal(store.getSnapshot()?.nodes?.hq0?.cpuPercent, 18);
+      assert.equal(store.getThreadEntry("thread-1")?.thread?.node, "hq0");
+      store.stop();
+    }
+  });
+
+  test("falls back from same-origin 404 to /t3-infinity-config.json on non-t3code protocol and skips retrying same-origin", async () => {
+    const seen = [];
+    const store = createRuntimeVersionsStore({
+      win: { location: { protocol: "https:", origin: "https://t3-infinity.dynacom.dev" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url, opts) => {
+        seen.push({ url, auth: opts?.headers?.Authorization ?? null });
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) return new Response(null, { status: 404 });
+        if (url === "/t3-infinity-config.json") {
+          return Response.json({
+            runtimeVersionsUrl: "https://t3-infinity.dynacom.dev/@t3code/desktop-frontend-runtime-versions",
+            runtimeVersionsToken: "tok-123",
+          });
+        }
+        return Response.json(samplePayload);
+      },
+    });
+    await store.refresh();
+    assert.deepEqual(seen, [
+      { url: RUNTIME_VERSIONS_SAME_ORIGIN_PATH, auth: null },
+      { url: "/t3-infinity-config.json", auth: null },
+      { url: "https://t3-infinity.dynacom.dev/@t3code/desktop-frontend-runtime-versions", auth: "Bearer tok-123" },
+    ]);
+    assert.equal(store.getSnapshot()?.nodes?.hq0?.cpuPercent, 18);
+
+    // Second refresh does not retry 404'd same-origin endpoint or rediscover config.
+    seen.length = 0;
+    await store.refresh();
+    assert.deepEqual(seen, [
+      { url: "https://t3-infinity.dynacom.dev/@t3code/desktop-frontend-runtime-versions", auth: "Bearer tok-123" },
+    ]);
+    store.stop();
+  });
+
+  test("falls back to connectedOrigins() when both same-origin and config discovery return 404", async () => {
+    const seen = [];
+    const store = createRuntimeVersionsStore({
+      win: { location: { protocol: "t3code:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        seen.push(url);
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+          return new Response(null, { status: 404 });
+        }
+        return Response.json(samplePayload);
+      },
+    });
+    store.setRemoteOrigins(["https://t3.hq0.dynacom.dev"]);
+    await store.refresh();
+    assert.deepEqual(seen, [
+      RUNTIME_VERSIONS_SAME_ORIGIN_PATH,
+      "/t3-infinity-config.json",
+      "https://t3.hq0.dynacom.dev/api/runtime-versions",
+    ]);
+    assert.equal(store.getSnapshot()?.nodes?.hq0?.cpuPercent, 18);
+    store.stop();
+  });
+
+  test("retries same-origin endpoint after 404 cooldown elapses", async () => {
+    let now = 10_000;
+    let sameOriginReady = false;
+    const seen = [];
+    const store = createRuntimeVersionsStore({
+      win: { location: { protocol: "t3code:" } },
+      pollIntervalMs: 0,
+      sameOriginRetryCooldownMs: 60_000,
+      nowImpl: () => now,
+      fetchImpl: async (url) => {
+        seen.push(url);
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return sameOriginReady ? Response.json(samplePayload) : new Response(null, { status: 404 });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+
+    await store.refresh();
+    assert.deepEqual(seen, [RUNTIME_VERSIONS_SAME_ORIGIN_PATH, "/t3-infinity-config.json"]);
+
+    // Within cooldown: does not re-probe same-origin 404.
+    seen.length = 0;
+    now += 30_000;
+    await store.refresh();
+    assert.deepEqual(seen, []);
+
+    // After cooldown elapses: retries same-origin and recovers automatically.
+    sameOriginReady = true;
+    now += 31_000;
+    await store.refresh();
+    assert.deepEqual(seen, [RUNTIME_VERSIONS_SAME_ORIGIN_PATH]);
+    assert.equal(store.getSnapshot()?.nodes?.hq0?.cpuPercent, 18);
     store.stop();
   });
 });

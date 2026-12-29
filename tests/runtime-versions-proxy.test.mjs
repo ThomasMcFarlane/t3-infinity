@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   RUNTIME_VERSIONS_PROXY_ENDPOINT,
   createRuntimeVersionsProxyHandler,
+  createRuntimeVersionsUpstreamFetcher,
   deriveRuntimeVersionsUrl,
   parseUpstreamUrls,
   resolveRuntimeVersionsCorsOrigin,
@@ -130,5 +131,141 @@ describe("runtime-versions-proxy", () => {
     await handler(makeReq("GET", RUNTIME_VERSIONS_PROXY_ENDPOINT, { origin: "t3code://app" }), res);
     assert.strictEqual(res.status, 503);
     assert.strictEqual(called, 0);
+  });
+
+  test("OPTIONS preflight returns Access-Control-Allow-Private-Network when requested and sets Vary", async () => {
+    const handler = createRuntimeVersionsProxyHandler({ authToken: "tok" });
+    const pnaRes = makeRes();
+    await handler(makeReq("OPTIONS", RUNTIME_VERSIONS_PROXY_ENDPOINT, {
+      origin: "t3code://app",
+      "access-control-request-private-network": "true",
+    }), pnaRes);
+    assert.strictEqual(pnaRes.status, 204);
+    assert.strictEqual(pnaRes.headers["access-control-allow-origin"], "t3code://app");
+    assert.strictEqual(pnaRes.headers["access-control-allow-private-network"], "true");
+    assert.strictEqual(pnaRes.headers["vary"], "Origin, Access-Control-Request-Private-Network");
+
+    const plainRes = makeRes();
+    await handler(makeReq("OPTIONS", RUNTIME_VERSIONS_PROXY_ENDPOINT, {
+      origin: "t3code://app",
+    }), plainRes);
+    assert.strictEqual(plainRes.status, 204);
+    assert.strictEqual(plainRes.headers["access-control-allow-private-network"], undefined);
+    assert.strictEqual(plainRes.headers["vary"], "Origin, Access-Control-Request-Private-Network");
+  });
+
+  test("shared fetcher caches across handler and fetchSnapshot, and throttles error logs without leaking secrets", async () => {
+    let currentNow = 10_000;
+    let calls = 0;
+    const errorLogs = [];
+    const samplePayload = { nodes: { hq0: { cpuPercent: 5 } }, threads: {} };
+    const upstreamToken = "super-secret-upstream-token-xyz";
+    let fail = true;
+
+    const fetcher = createRuntimeVersionsUpstreamFetcher({
+      upstreams: ["http://t3-eu2:9479/api/runtime-versions"],
+      upstreamToken,
+      cacheTtlMs: 5_000,
+      errorLogIntervalMs: 30_000,
+      now: () => currentNow,
+      onUpstreamError: (entry) => errorLogs.push(entry),
+      fetchImpl: async () => {
+        calls += 1;
+        if (fail) throw new Error("connection refused");
+        return { ok: true, status: 200, json: async () => samplePayload };
+      },
+    });
+    const handler = createRuntimeVersionsProxyHandler({
+      authToken: "secret-auth-token",
+      upstreamFetcher: fetcher,
+    });
+
+    assert.strictEqual(typeof handler.fetchSnapshot, "function");
+    assert.strictEqual(await handler.fetchSnapshot(), null);
+    currentNow += 5_000;
+    assert.strictEqual(await handler.fetchSnapshot(), null);
+    // Throttled to once per 30s
+    assert.strictEqual(errorLogs.length, 1);
+    assert.strictEqual(errorLogs[0].event, "runtime_versions_upstream_error");
+    assert.strictEqual(errorLogs[0].url, "http://t3-eu2:9479/api/runtime-versions");
+    assert.ok(!JSON.stringify(errorLogs).includes(upstreamToken));
+    assert.ok(!JSON.stringify(errorLogs).includes("secret-auth-token"));
+
+    // After 30s, next error logs again
+    currentNow += 30_000;
+    assert.strictEqual(await handler.fetchSnapshot(), null);
+    assert.strictEqual(errorLogs.length, 2);
+
+    // Succeeds via fetchSnapshot, then handler hits the shared cache
+    fail = false;
+    const buf = await handler.fetchSnapshot();
+    assert.ok(Buffer.isBuffer(buf));
+    const callsAfterFetch = calls;
+    const res = makeRes();
+    await handler(makeReq("GET", RUNTIME_VERSIONS_PROXY_ENDPOINT, {
+      authorization: "Bearer secret-auth-token",
+    }), res);
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(JSON.parse(res.body), samplePayload);
+    assert.strictEqual(calls, callsAfterFetch);
+  });
+
+  test("upstream error logs sanitize URL query/userinfo, never leak secret bodies or header errors, and throttle per URL", async () => {
+    let currentNow = 50_000;
+    const errorLogs = [];
+    const fetcher = createRuntimeVersionsUpstreamFetcher({
+      upstreams: [
+        "http://user:pass@t3-eu2:9479/api/runtime-versions?token=QUERYSECRET",
+        "http://t3-eu3:9479/api/runtime-versions?api_key=SECONDSECRET",
+      ],
+      upstreamToken: "bad-token\nwith-newline",
+      cacheTtlMs: 1_000,
+      errorLogIntervalMs: 30_000,
+      now: () => currentNow,
+      onUpstreamError: (entry) => errorLogs.push(entry),
+      fetchImpl: async (url) => {
+        if (url.includes("t3-eu2")) {
+          throw new Error("TypeError: Invalid header value \"Bearer bad-token\\nwith-newline\"");
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => {
+            throw new SyntaxError("Unexpected token 'S' in \"SECRET_BODY_VALUE\"");
+          },
+        };
+      },
+    });
+
+    assert.strictEqual(await fetcher.fetchSnapshot(), null);
+    // Both upstreams logged independently (per-URL throttle, not global)
+    assert.strictEqual(errorLogs.length, 2);
+    assert.strictEqual(errorLogs[0].url, "http://t3-eu2:9479/api/runtime-versions");
+    assert.strictEqual(errorLogs[0].error, "fetch_failed");
+    assert.strictEqual(errorLogs[1].url, "http://t3-eu3:9479/api/runtime-versions");
+    assert.strictEqual(errorLogs[1].error, "invalid_json");
+
+    const serialized = JSON.stringify(errorLogs);
+    assert.ok(!serialized.includes("QUERYSECRET"));
+    assert.ok(!serialized.includes("SECONDSECRET"));
+    assert.ok(!serialized.includes("user:pass"));
+    assert.ok(!serialized.includes("bad-token"));
+    assert.ok(!serialized.includes("SECRET_BODY_VALUE"));
+  });
+
+  test("OPTIONS does not emit Access-Control-Allow-Private-Network for disallowed origins", async () => {
+    const handler = createRuntimeVersionsProxyHandler({
+      upstreams: ["http://t3-eu2:9479/api/runtime-versions"],
+      authToken: "secret-auth-token",
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ nodes: {}, threads: {} }) }),
+    });
+    const res = makeRes();
+    await handler(makeReq("OPTIONS", RUNTIME_VERSIONS_PROXY_ENDPOINT, {
+      origin: "https://evil.example",
+      "access-control-request-private-network": "true",
+    }), res);
+    assert.strictEqual(res.status, 204);
+    assert.strictEqual(res.headers["access-control-allow-origin"], undefined);
+    assert.strictEqual(res.headers["access-control-allow-private-network"], undefined);
   });
 });
