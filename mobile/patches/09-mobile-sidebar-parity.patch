@@ -150,18 +150,7 @@ index 1ae2bbc..ebbe7b0 100644
          <ScreenContent surface={sidebarSurface ? "drawer" : "screen"}>
            <View className="flex-1">
              <View
-@@ -1086,7 +1098,9 @@ export function HomeScreen(props: HomeScreenProps) {
-     </>
-   );
- 
--  const listEmpty =
-+  const listEmpty = sidebar.prefs.needsInput && !hasSearchQuery ? (
-+    <EmptyState title={sidebar.strings.emptyNeedsInputTitle} detail={sidebar.strings.emptyNeedsInputDetail} />
-+  ) :
-     hasSearchQuery && threadSearch.isPending ? (
-       <EmptyState
-         title={gt`Searching thread messages…`}
-@@ -1128,6 +1142,7 @@ export function HomeScreen(props: HomeScreenProps) {
+@@ -1128,6 +1140,7 @@ export function HomeScreen(props: HomeScreenProps) {
    if (Platform.OS === "android" && threadListItems.length === 0) {
      return (
        <View className={containerClassName}>
@@ -169,7 +158,7 @@ index 1ae2bbc..ebbe7b0 100644
          <ScreenContent surface="screen">
            <View className="flex-1">
              <View
-@@ -1146,6 +1161,7 @@ export function HomeScreen(props: HomeScreenProps) {
+@@ -1146,6 +1159,7 @@ export function HomeScreen(props: HomeScreenProps) {
  
    return (
      <View className={containerClassName}>
@@ -177,7 +166,7 @@ index 1ae2bbc..ebbe7b0 100644
        <ScreenContent surface="screen">
          <View
            ref={bindContainer}
-@@ -1182,7 +1198,7 @@ export function HomeScreen(props: HomeScreenProps) {
+@@ -1182,7 +1196,7 @@ export function HomeScreen(props: HomeScreenProps) {
                  // Lifted above the rows so an iOS filter menu's dismissal morph is not covered.
                  ListHeaderComponentStyle={{ zIndex: 1 }}
                  ListFooterComponent={
@@ -295,16 +284,7 @@ index 9fd2355..8b1bf01 100644
              threadSwipes={threadSwipes}
              rowLayout={rowLayout}
              selectionMode={selectionMode}
-@@ -851,7 +862,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
-             : "px-2 py-4 text-sm text-drawer-foreground-muted"
-         }
-       >
--        {catalogState.isLoadingConnections
-+        {sidebar.prefs.needsInput ? sidebar.strings.emptyNeedsInputTitle : catalogState.isLoadingConnections
-           ? gt`Loading threads…`
-           : showAddEnvironment
-             ? gt`No environments connected`
-@@ -896,7 +907,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
+@@ -896,7 +905,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
      return (
        <>
          {header}
@@ -314,7 +294,7 @@ index 9fd2355..8b1bf01 100644
            <SwipeableScrollGateProvider enabled={swipeEnabled}>
              <GestureDetector gesture={sidebarScrollGesture}>
                <AnimatedLegendList
-@@ -951,7 +963,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
+@@ -951,7 +961,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
  
    // Android: the bar floats below the list.
    return (
