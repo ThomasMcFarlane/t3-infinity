@@ -85,28 +85,29 @@ export function InfinityNotificationsSettings() {
     await updatePreferences({ enabled });
   };
 
-  const handleSendTest = async () => {
+  const handleSendTest = () => {
     if (testing) return;
     setTesting(true);
-    try {
-      const result = await sendTestInfinityNotification();
-      if (result.ok) {
-        Dialog.alert("Test notification sent", "Check your Android notification shade.");
-      } else if (result.reason === "permission_denied") {
-        Dialog.alert(
-          "Permission required",
-          "Allow notifications for T3 Infinity in system settings to receive alerts.",
-          [
-            { text: "Cancel", style: "cancel" },
-            { text: "Open settings", onPress: () => void openNotificationSystemSettings() },
-          ],
-        );
-      } else {
-        Dialog.alert("Could not send test", "Notifications are unavailable on this device.");
-      }
-    } finally {
-      setTesting(false);
-    }
+    void sendTestInfinityNotification()
+      .then((result) => {
+        if (result.ok) {
+          Dialog.alert("Test notification sent", "Check your Android notification shade.");
+        } else if (result.reason === "permission_denied") {
+          Dialog.alert(
+            "Permission required",
+            "Allow notifications for T3 Infinity in system settings to receive alerts.",
+            [
+              { text: "Cancel", style: "cancel" },
+              { text: "Open settings", onPress: () => void openNotificationSystemSettings() },
+            ],
+          );
+        } else {
+          Dialog.alert("Could not send test", "Notifications are unavailable on this device.");
+        }
+      })
+      .finally(() => {
+        setTesting(false);
+      });
   };
 
   return (
@@ -115,10 +116,7 @@ export function InfinityNotificationsSettings() {
         contentInsetAdjustmentBehavior="automatic"
         showsVerticalScrollIndicator={false}
         className="flex-1"
-        contentContainerClassName="gap-6 px-5 pt-4"
-        contentContainerStyle={{
-          paddingBottom: Math.max(insets.bottom, 18) + 18,
-        }}
+        contentContainerClassName="gap-6 px-5 pt-4 pb-9"
       >
         <SettingsSection title="Device permission">
           <SettingsSwitchRow
@@ -196,6 +194,7 @@ export function InfinityNotificationsSettings() {
             Each question, approval, alert, or prompt notifies at most once across Inbox, orchestrator threads, and child threads.
           </Text>
         </View>
+        <View style={{ height: Math.max(insets.bottom, 18) }} />
       </ScrollView>
     </SettingsScreen>
   );
