@@ -4344,15 +4344,54 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
   }
 
+  const MAX_ICON_DATA_URI_ENTRIES = 128;
+  const MAX_ICON_DATA_URI_TOTAL_BYTES = 2 * 1024 * 1024;
+  const MAX_SINGLE_ICON_BYTES = 128 * 1024;
   const iconDataUriCache = new Map();
+  let iconDataUriCacheBytes = 0;
   const iconFetchInFlight = new Map();
+
+  function iconCacheEntryBytes(value) {
+    return typeof value === "string" ? value.length * 2 : 0;
+  }
+
+  function readIconDataUriCache(key) {
+    if (!iconDataUriCache.has(key)) return undefined;
+    const value = iconDataUriCache.get(key);
+    // Refresh LRU order on cache hit.
+    iconDataUriCache.delete(key);
+    iconDataUriCache.set(key, value);
+    return value;
+  }
+
+  function writeIconDataUriCache(key, value) {
+    const entryBytes = iconCacheEntryBytes(value);
+    if (entryBytes > MAX_SINGLE_ICON_BYTES * 3) {
+      return;
+    }
+    if (iconDataUriCache.has(key)) {
+      iconDataUriCacheBytes -= iconCacheEntryBytes(iconDataUriCache.get(key));
+      iconDataUriCache.delete(key);
+    }
+    iconDataUriCache.set(key, value);
+    iconDataUriCacheBytes += entryBytes;
+    while (
+      iconDataUriCache.size > MAX_ICON_DATA_URI_ENTRIES
+      || (iconDataUriCacheBytes > MAX_ICON_DATA_URI_TOTAL_BYTES && iconDataUriCache.size > 1)
+    ) {
+      const oldestKey = iconDataUriCache.keys().next().value;
+      if (oldestKey === undefined || oldestKey === key) break;
+      iconDataUriCacheBytes -= iconCacheEntryBytes(iconDataUriCache.get(oldestKey));
+      iconDataUriCache.delete(oldestKey);
+    }
+  }
 
   async function fetchProjectIconDataUri(rawUrl, signal = undefined) {
     const safeUrl = sanitizeProjectIconUrl(rawUrl, validOrigin);
     if (!safeUrl) return null;
     if (safeUrl.toLowerCase().startsWith("data:")) return safeUrl;
     if (iconDataUriCache.has(safeUrl)) {
-      return iconDataUriCache.get(safeUrl);
+      return readIconDataUriCache(safeUrl);
     }
     let promise = iconFetchInFlight.get(safeUrl);
     if (!promise) {
@@ -4364,7 +4403,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             accept: "image/png,image/webp,image/svg+xml,image/x-icon,image/*;q=0.8",
           });
           if (!response.ok) {
-            if (response.status === 404) iconDataUriCache.set(safeUrl, null);
+            if (response.status === 404) writeIconDataUriCache(safeUrl, null);
             return null;
           }
           const rawCt = response.headers?.get?.("content-type")
@@ -4372,12 +4411,17 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             ?? "";
           const mediaType = rawCt.split(";")[0]?.trim().toLowerCase() ?? "";
           if (!ALLOWED_ICON_MEDIA_TYPES.has(mediaType)) {
-            iconDataUriCache.set(safeUrl, null);
+            writeIconDataUriCache(safeUrl, null);
             return null;
           }
           let dataUri = null;
+          let rawByteLength = 0;
           if (typeof FileReader === "function" && typeof response.blob === "function") {
             const blob = await response.blob();
+            rawByteLength = typeof blob?.size === "number" && Number.isFinite(blob.size) ? blob.size : 0;
+            if (rawByteLength > MAX_SINGLE_ICON_BYTES) {
+              return null;
+            }
             dataUri = await new Promise((resolve, reject) => {
               const reader = new FileReader();
               reader.onload = () => {
@@ -4390,6 +4434,10 @@ function validateMarkdownReviewPayloadSize(answersMap) {
           } else if (typeof response.arrayBuffer === "function") {
             const buf = await response.arrayBuffer();
             const bytes = new Uint8Array(buf);
+            rawByteLength = bytes.byteLength;
+            if (rawByteLength > MAX_SINGLE_ICON_BYTES) {
+              return null;
+            }
             let b64 = "";
             if (typeof Buffer !== "undefined") {
               b64 = Buffer.from(bytes).toString("base64");
@@ -4400,7 +4448,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             }
             if (b64) dataUri = `data:${mediaType};base64,${b64}`;
           }
-          iconDataUriCache.set(safeUrl, dataUri);
+          writeIconDataUriCache(safeUrl, dataUri);
           return dataUri;
         } catch {
           return null;

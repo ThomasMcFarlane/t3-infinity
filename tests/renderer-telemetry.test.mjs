@@ -612,3 +612,67 @@ test("server.mjs exposes telemetry endpoint on frontend and metrics ports and Pr
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test("mo-vgzlgj: renderer telemetry collects and exposes heapTotalBytes, heapLimitBytes, threadCount, and envCount", async () => {
+  const storage = createMemoryStorage();
+  const win = createFakeWindow(storage);
+  win.__t3TelemetryCounters = { threadCount: 1342, envCount: 6 };
+  const beacons = [];
+  const t = createRendererTelemetry({
+    windowImpl: win,
+    documentImpl: createFakeDocument({ domCount: 3297, buildVersion: "build-240" }),
+    navigatorImpl: { sendBeacon(url, data) { beacons.push({ url, data }); return true; } },
+    performanceImpl: createFakePerformance({
+      navType: "navigate",
+      used: 90_000_000,
+      total: 120_000_000,
+      limit: 4_294_967_296,
+    }),
+    fetchImpl: null,
+    heartbeatIntervalMs: 0,
+  });
+
+  t.start();
+  assert.equal(beacons.length, 1);
+  const loadPayload = await readBeaconJson(beacons[0].data);
+  assert.equal(loadPayload.heapUsedBytes, 90_000_000);
+  assert.equal(loadPayload.heapTotalBytes, 120_000_000);
+  assert.equal(loadPayload.heapLimitBytes, 4_294_967_296);
+  assert.equal(loadPayload.threadCount, 1342);
+  assert.equal(loadPayload.envCount, 6);
+  t.dispose();
+
+  const validated = validateTelemetryPayload(loadPayload);
+  assert.equal(validated.ok, true);
+  assert.equal(validated.data.heapTotalBytes, 120_000_000);
+  assert.equal(validated.data.heapLimitBytes, 4_294_967_296);
+  assert.equal(validated.data.threadCount, 1342);
+  assert.equal(validated.data.envCount, 6);
+
+  // Invalid/out-of-range counters are stripped to null instead of rejecting payload.
+  const badCounters = validateTelemetryPayload({
+    event: "heartbeat",
+    sessionId: "sess-bad-counters",
+    threadCount: -5,
+    envCount: 999_999,
+  });
+  assert.equal(badCounters.ok, true);
+  assert.equal(badCounters.data.threadCount, null);
+  assert.equal(badCounters.data.envCount, null);
+
+  const logs = [];
+  const store = new RendererTelemetryStore({ logger: (line) => logs.push(JSON.parse(line)) });
+  store.record(validated.data);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].threadCount, 1342);
+  assert.equal(logs[0].envCount, 6);
+  assert.equal(logs[0].heapTotalMB, Math.round((120_000_000 / (1024 * 1024)) * 10) / 10);
+  assert.equal(logs[0].heapLimitMB, 4096);
+
+  const prom = store.prometheusMetrics().join("\n");
+  assert.match(prom, /^t3_renderer_heap_used_bytes 90000000$/m);
+  assert.match(prom, /^t3_renderer_heap_total_bytes 120000000$/m);
+  assert.match(prom, /^t3_renderer_heap_limit_bytes 4294967296$/m);
+  assert.match(prom, /^t3_renderer_thread_count 1342$/m);
+  assert.match(prom, /^t3_renderer_env_count 6$/m);
+});
