@@ -835,9 +835,19 @@ function resolveLightboxOriginUrl(rawUrl, expectedOrigin) {
 }
 
 export function sanitizeLightboxFilename(rawFilename, { kind = "image", mimeType = "", src = "" } = {}) {
+  const normalizedMime = (() => {
+    if (typeof mimeType === "string" && mimeType.trim()) {
+      return mimeType.split(";", 1)[0].trim().toLowerCase();
+    }
+    if (typeof src === "string" && src.toLowerCase().startsWith("data:")) {
+      const m = /^data:([^;,]+)[;,]/i.exec(src);
+      if (m) return m[1].trim().toLowerCase();
+    }
+    return "";
+  })();
+  const canonicalExt = LIGHTBOX_MIME_EXT.has(normalizedMime) ? LIGHTBOX_MIME_EXT.get(normalizedMime) : null;
   const fallbackExt = (() => {
-    const normalizedMime = typeof mimeType === "string" ? mimeType.split(";", 1)[0].trim().toLowerCase() : "";
-    if (LIGHTBOX_MIME_EXT.has(normalizedMime)) return LIGHTBOX_MIME_EXT.get(normalizedMime);
+    if (canonicalExt) return canonicalExt;
     if (typeof src === "string" && src && !src.toLowerCase().startsWith("data:") && !src.toLowerCase().startsWith("blob:")) {
       try {
         const pathname = new URL(src, "https://placeholder.invalid").pathname;
@@ -852,13 +862,29 @@ export function sanitizeLightboxFilename(rawFilename, { kind = "image", mimeType
   const fallback = `attachment.${fallbackExt}`;
 
   if (typeof rawFilename !== "string") return fallback;
-  let cleaned = rawFilename.replace(/[\u0000-\u001f\u007f]/g, "");
+  // Strip all Unicode control & format characters (including C1 controls and bidi overrides).
+  let cleaned = rawFilename.replace(/[\p{Cc}\p{Cf}]/gu, "");
   // Keep only the basename when path separators are supplied.
   const parts = cleaned.split(/[\\/]+/);
   cleaned = (parts[parts.length - 1] ?? "").trim();
   // Strip remaining unsafe filename chars, leading dots, and trailing dots/spaces.
   cleaned = cleaned.replace(/[<>:"|?*]/g, "").replace(/^\.+/, "").replace(/[. ]+$/, "").trim();
   if (!cleaned) return fallback;
+
+  if (canonicalExt) {
+    const extSuffix = `.${canonicalExt}`;
+    const dotIdx = cleaned.lastIndexOf(".");
+    if (dotIdx > 0) {
+      const existingExt = cleaned.slice(dotIdx + 1).toLowerCase();
+      if (existingExt !== canonicalExt) {
+        const stem = cleaned.slice(0, dotIdx).replace(/[. ]+$/, "").trim();
+        cleaned = stem ? `${stem}${extSuffix}` : `attachment${extSuffix}`;
+      }
+    } else {
+      cleaned = `${cleaned}${extSuffix}`;
+    }
+  }
+
   if (cleaned.length > MAX_LIGHTBOX_FILENAME_CHARS) {
     const dotIdx = cleaned.lastIndexOf(".");
     if (dotIdx > 0 && cleaned.length - dotIdx <= 10) {
@@ -869,6 +895,61 @@ export function sanitizeLightboxFilename(rawFilename, { kind = "image", mimeType
     }
   }
   return cleaned || fallback;
+}
+
+const LIGHTBOX_FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "a[href]",
+  "video[controls]",
+  "audio[controls]",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "[tabindex]:not([tabindex=\"-1\"])",
+].join(", ");
+
+function getLightboxFocusableElements(dlg) {
+  if (!dlg || typeof dlg.querySelectorAll !== "function") return [];
+  const raw = Array.from(dlg.querySelectorAll(LIGHTBOX_FOCUSABLE_SELECTOR));
+  return raw.filter((el) => el && el.disabled !== true && el.tabIndex !== -1);
+}
+
+function isFocusableLightboxControl(target, dlg) {
+  if (!target || !dlg) return false;
+  if (typeof dlg.contains === "function" && !dlg.contains(target)) return false;
+  const tag = typeof target.tagName === "string" ? target.tagName.toLowerCase() : "";
+  if (tag === "button" || tag === "input" || tag === "select" || tag === "textarea") {
+    return target.disabled !== true;
+  }
+  if (tag === "a") {
+    if (typeof target.hasAttribute === "function") return target.hasAttribute("href");
+    return Boolean(target.href);
+  }
+  if (tag === "video" || tag === "audio") {
+    return true;
+  }
+  if (typeof target.matches === "function") {
+    try {
+      return target.matches(LIGHTBOX_FOCUSABLE_SELECTOR);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function canDownloadLightboxUrl(src) {
+  if (typeof src !== "string" || !src) return false;
+  const lower = src.toLowerCase();
+  if (lower.startsWith("blob:") || lower.startsWith("data:")) return true;
+  const winOrigin = globalThis?.window?.location?.origin;
+  if (!winOrigin || typeof winOrigin !== "string" || winOrigin === "null") return false;
+  try {
+    const parsed = new URL(src, winOrigin);
+    return parsed.origin === winOrigin;
+  } catch {
+    return false;
+  }
 }
 
 export function sanitizeRightPanelLightboxPayload(payload, { expectedOrigin = null } = {}) {
@@ -962,11 +1043,19 @@ export function sanitizeRightPanelLightboxPayload(payload, { expectedOrigin = nu
   }
   if (!safeSrc) return null;
   if (!lower.startsWith("data:") && safeSrc.length > MAX_LIGHTBOX_URL_CHARS) return null;
+  const dataMimeMatch = lower.startsWith("data:")
+    ? /^data:(image\/(?:png|jpeg|webp|gif|avif));base64,/i.exec(rawUrl)
+    : null;
+  const resolvedMimeType = dataMimeMatch ? dataMimeMatch[1].toLowerCase() : "";
   const resolvedKind = payload.kind === "video" ? "video" : "image";
   return {
     kind: resolvedKind,
     src: safeSrc,
-    filename: sanitizeLightboxFilename(payload.filename, { kind: resolvedKind, src: safeSrc }),
+    filename: sanitizeLightboxFilename(payload.filename, {
+      kind: resolvedKind,
+      mimeType: resolvedMimeType,
+      src: safeSrc,
+    }),
     alt,
     label,
     caption,
@@ -2164,16 +2253,32 @@ export function RightPanelSurfaceFrame({
         return;
       }
       if (key === "Tab") {
+        const dlg = lightboxDialogRef.current;
+        const focusables = getLightboxFocusableElements(dlg);
         event?.preventDefault?.();
         event?.stopPropagation?.();
-        lightboxCloseBtnRef.current?.focus?.();
+        if (focusables.length === 0) {
+          lightboxCloseBtnRef.current?.focus?.();
+          return;
+        }
+        const activeEl = globalThis?.document?.activeElement ?? null;
+        const currentIdx = focusables.indexOf(activeEl);
+        let nextIdx;
+        if (event?.shiftKey) {
+          nextIdx = currentIdx <= 0 ? focusables.length - 1 : currentIdx - 1;
+        } else {
+          nextIdx = currentIdx < 0 || currentIdx >= focusables.length - 1 ? 0 : currentIdx + 1;
+        }
+        focusables[nextIdx]?.focus?.();
         return;
       }
       if (key === " " || key === "Spacebar" || key === "Enter") {
-        if (event?.target !== lightboxCloseBtnRef.current) {
-          event?.preventDefault?.();
-          event?.stopPropagation?.();
+        const dlg = lightboxDialogRef.current;
+        if (event?.target === lightboxCloseBtnRef.current || isFocusableLightboxControl(event?.target, dlg)) {
+          return;
         }
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
       }
     };
     target.addEventListener("keydown", onKeyDown, true);
@@ -2439,16 +2544,27 @@ export function RightPanelSurfaceFrame({
       }, "lb-cap")]
       : []),
     ...(lightbox && lightbox.kind !== "html" && activeLightboxSrc
-      ? [jsx("a", {
-        className: "mo-preview-lightbox-download",
-        href: activeLightboxSrc,
-        download: lightboxDownloadName,
-        rel: "noopener noreferrer",
-        onClick: (event) => {
-          event?.stopPropagation?.();
-        },
-        children: "Download",
-      }, "lb-dl")]
+      ? [canDownloadLightboxUrl(activeLightboxSrc)
+        ? jsx("a", {
+          className: "mo-preview-lightbox-download",
+          href: activeLightboxSrc,
+          download: lightboxDownloadName,
+          rel: "noopener noreferrer",
+          onClick: (event) => {
+            event?.stopPropagation?.();
+          },
+          children: "Download",
+        }, "lb-dl")
+        : jsx("a", {
+          className: "mo-preview-lightbox-download",
+          href: activeLightboxSrc,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          onClick: (event) => {
+            event?.stopPropagation?.();
+          },
+          children: "Open original",
+        }, "lb-dl")]
       : []),
   ];
 
