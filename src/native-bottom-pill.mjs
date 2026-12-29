@@ -44,7 +44,6 @@ import {
   filterIssuesByScope,
   filterQuestionsByScope,
   formatElapsedDurationMs,
-  formatProjectShortName,
   hasMarkdownReviewDraftContent,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
@@ -3190,9 +3189,30 @@ function bindPausedTooltip(button, tip) {
     tip.style.top = `${above >= margin ? above : Math.max(margin, below)}px`;
     tip.dataset.side = above >= margin ? "above" : "below";
   };
-  const observer = new view.ResizeObserver(position);
+  let positionFrame = null;
+  const cancelPositionFrame = () => {
+    if (positionFrame !== null) {
+      view.cancelAnimationFrame?.(positionFrame);
+      positionFrame = null;
+    }
+  };
+  const schedulePosition = () => {
+    if (typeof view.requestAnimationFrame !== "function") {
+      position();
+      return;
+    }
+    if (positionFrame !== null) return;
+    positionFrame = view.requestAnimationFrame(() => {
+      positionFrame = null;
+      if (!tip.hidden) position();
+    });
+  };
+  const observer = typeof view.ResizeObserver === "function"
+    ? new view.ResizeObserver(schedulePosition)
+    : null;
   const hide = () => {
-    observer.disconnect();
+    cancelPositionFrame();
+    observer?.disconnect();
     openPausedTooltips.delete(hide);
     view.removeEventListener("scroll", position, true);
     view.removeEventListener("resize", position);
@@ -3204,8 +3224,11 @@ function bindPausedTooltip(button, tip) {
     tip.hidden = false;
     tip.showPopover?.();
     position();
-    observer.observe(tip);
-    observer.observe(button.closest(".ast-tabs"));
+    if (observer) {
+      observer.observe(tip);
+      const tabs = button.closest?.(".ast-tabs");
+      if (tabs) observer.observe(tabs);
+    }
     openPausedTooltips.add(hide);
     view.addEventListener("scroll", position, true);
     view.addEventListener("resize", position);
@@ -5467,6 +5490,404 @@ export function clearSharedMomentoApiClients() {
   clientCache.clear();
 }
 
+export const GLOBAL_PILL_STORE_STALE_MS = 15_000;
+export const GLOBAL_PILL_STORE_MAX_ENTRIES = 200;
+const GLOBAL_PILL_INBOX_KEY = "inbox";
+
+export function makeGlobalPillStoreKey({
+  scope = "thread",
+  chatKey = null,
+  threadId = null,
+  environmentId = null,
+  projectKey = null,
+  projectName = null,
+  projectId = null,
+  workspaceRoot = null,
+  workspacePath = null,
+  projectCwd = null,
+  cwd = null,
+} = {}) {
+  const cleanScope = typeof scope === "string" && scope.trim() ? scope.trim() : "thread";
+  if (cleanScope === "inbox") return GLOBAL_PILL_INBOX_KEY;
+  const cleanChat = typeof chatKey === "string" && chatKey.trim() ? chatKey.trim() : null;
+  if (cleanChat) return `thread:${cleanChat}`;
+  const cleanEnv = typeof environmentId === "string" && environmentId.trim() ? environmentId.trim() : null;
+  const cleanThread = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
+  if (cleanThread) return cleanEnv ? `thread:${cleanEnv}:${cleanThread}` : `thread:${cleanThread}`;
+  const cleanProject = typeof projectKey === "string" && projectKey.trim() ? projectKey.trim().toLowerCase() : null;
+  const extraParts = [
+    typeof projectId === "string" ? projectId.trim() : "",
+    typeof projectName === "string" ? projectName.trim().toLowerCase() : "",
+    typeof workspaceRoot === "string" ? workspaceRoot.trim() : "",
+    typeof workspacePath === "string" ? workspacePath.trim() : "",
+    typeof projectCwd === "string" ? projectCwd.trim() : "",
+    typeof cwd === "string" ? cwd.trim() : "",
+  ];
+  if (cleanProject && !extraParts.some(Boolean)) {
+    return `project:${cleanProject}`;
+  }
+  if (cleanProject || extraParts.some(Boolean)) {
+    return `project:${[cleanProject ?? "", ...extraParts].join("\0")}`;
+  }
+  return GLOBAL_PILL_INBOX_KEY;
+}
+
+function computePillStoreCounts(rawQuestions, feedState) {
+  let questions = 0;
+  let approvals = 0;
+  if (Array.isArray(rawQuestions)) {
+    for (const q of rawQuestions) {
+      if (!q || (q.status && q.status !== "open")) continue;
+      if (isApprovalQuestion(q)) approvals += 1;
+      else questions += 1;
+    }
+  }
+  const activeTasks = Array.isArray(feedState?.activeTasks) ? feedState.activeTasks : EMPTY_LIST;
+  const waitingTasks = Array.isArray(feedState?.waitingTasks) ? feedState.waitingTasks : EMPTY_LIST;
+  let readyForTest = 0;
+  for (const t of waitingTasks) {
+    if (t && String(t.status ?? "").toLowerCase() === "ready_for_test") readyForTest += 1;
+  }
+  return Object.freeze({
+    questions,
+    approvals,
+    readyForTest,
+    running: activeTasks.length,
+    waiting: waitingTasks.length,
+  });
+}
+
+function computeHasCachedItems(rawQuestions, feedState, rawIssues) {
+  if (Array.isArray(rawQuestions) && rawQuestions.some((q) => q && (!q.status || q.status === "open"))) {
+    return true;
+  }
+  if (
+    (Array.isArray(feedState?.activeTasks) && feedState.activeTasks.length > 0)
+    || (Array.isArray(feedState?.waitingTasks) && feedState.waitingTasks.length > 0)
+  ) {
+    return true;
+  }
+  if (Array.isArray(rawIssues) && rawIssues.length > 0) return true;
+  return false;
+}
+
+function normaliseStoreProjectKey(projectKey) {
+  return typeof projectKey === "string" && projectKey.trim()
+    ? projectKey.trim().toLowerCase()
+    : null;
+}
+
+function hasStoreProjectMismatch(storedProjectKey, targetProjectKey) {
+  const a = normaliseStoreProjectKey(storedProjectKey);
+  const b = normaliseStoreProjectKey(targetProjectKey);
+  return Boolean(a && b && a !== b);
+}
+
+export function createGlobalPillStateStore({
+  staleMs = GLOBAL_PILL_STORE_STALE_MS,
+  maxEntries = GLOBAL_PILL_STORE_MAX_ENTRIES,
+} = {}) {
+  const entries = new Map();
+  const listeners = new Set();
+  const entryCap = Number.isFinite(maxEntries) && maxEntries > 0 ? Math.floor(maxEntries) : GLOBAL_PILL_STORE_MAX_ENTRIES;
+  let version = 0;
+
+  function touchLru(key, entry) {
+    entries.delete(key);
+    entries.set(key, entry);
+  }
+
+  function evictOverflow() {
+    while (entries.size > entryCap) {
+      let evicted = false;
+      for (const candidateKey of entries.keys()) {
+        if (candidateKey === GLOBAL_PILL_INBOX_KEY && entries.size > 1) continue;
+        entries.delete(candidateKey);
+        evicted = true;
+        break;
+      }
+      if (!evicted) break;
+    }
+  }
+
+  function notify() {
+    version += 1;
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch {
+        // Keep other subscribers running.
+      }
+    }
+  }
+
+  function makeBaseEntry(key, meta = {}) {
+    const scope = meta.scope ?? (key === GLOBAL_PILL_INBOX_KEY ? "inbox" : (key.startsWith("project:") ? "project" : "thread"));
+    return {
+      key,
+      scope,
+      threadId: meta.threadId ?? null,
+      chatKey: meta.chatKey ?? null,
+      environmentId: meta.environmentId ?? null,
+      projectKey: normaliseStoreProjectKey(meta.projectKey),
+      rawQuestions: EMPTY_LIST,
+      rawIssues: EMPTY_LIST,
+      feedState: EMPTY_FEED_STATE,
+      questionsLoaded: false,
+      serverProjectIcons: null,
+      counts: computePillStoreCounts(EMPTY_LIST, EMPTY_FEED_STATE),
+      hasCachedItems: false,
+      updatedAt: 0,
+      questionsUpdatedAt: 0,
+      feedUpdatedAt: 0,
+    };
+  }
+
+  function upsert(key, patch, { nowMs = Date.now(), meta = {}, preserveHydrated = true } = {}) {
+    if (typeof key !== "string" || !key) return null;
+    const prev = entries.get(key) ?? makeBaseEntry(key, meta);
+    const nextProjectKey = meta.projectKey !== undefined
+      ? normaliseStoreProjectKey(meta.projectKey)
+      : prev.projectKey;
+    const projectChanged = key !== GLOBAL_PILL_INBOX_KEY
+      && hasStoreProjectMismatch(prev.projectKey, nextProjectKey);
+    const rawIncomingQuestions = patch.rawQuestions !== undefined
+      ? (Array.isArray(patch.rawQuestions) ? patch.rawQuestions : EMPTY_LIST)
+      : prev.rawQuestions;
+    // Never overwrite hydrated question bodies (`prompts`) with shallow summary stubs.
+    const nextRawQuestions = (patch.rawQuestions !== undefined && preserveHydrated)
+      ? mergeHydratedQuestions(rawIncomingQuestions, prev.rawQuestions)
+      : rawIncomingQuestions;
+    const nextRawIssues = patch.rawIssues !== undefined
+      ? (Array.isArray(patch.rawIssues) ? patch.rawIssues : EMPTY_LIST)
+      : (projectChanged ? EMPTY_LIST : prev.rawIssues);
+    const nextFeedState = patch.feedState !== undefined
+      ? (patch.feedState && typeof patch.feedState === "object" ? patch.feedState : EMPTY_FEED_STATE)
+      : (projectChanged ? EMPTY_FEED_STATE : prev.feedState);
+    const nextQuestionsLoaded = patch.questionsLoaded !== undefined
+      ? Boolean(patch.questionsLoaded)
+      : prev.questionsLoaded;
+    const nextIcons = patch.serverProjectIcons !== undefined
+      ? patch.serverProjectIcons
+      : (projectChanged ? null : prev.serverProjectIcons);
+    const questionsUpdatedAt = patch.rawQuestions !== undefined ? nowMs : prev.questionsUpdatedAt;
+    const feedUpdatedAt = (patch.feedState !== undefined || patch.rawIssues !== undefined)
+      ? nowMs
+      : (projectChanged ? 0 : prev.feedUpdatedAt);
+    const hasCachedItems = computeHasCachedItems(nextRawQuestions, nextFeedState, nextRawIssues);
+    const next = {
+      key,
+      scope: meta.scope ?? prev.scope,
+      threadId: meta.threadId !== undefined ? meta.threadId : prev.threadId,
+      chatKey: meta.chatKey !== undefined ? meta.chatKey : prev.chatKey,
+      environmentId: meta.environmentId !== undefined ? meta.environmentId : prev.environmentId,
+      projectKey: nextProjectKey,
+      rawQuestions: nextRawQuestions,
+      rawIssues: nextRawIssues,
+      feedState: nextFeedState,
+      questionsLoaded: nextQuestionsLoaded,
+      serverProjectIcons: nextIcons,
+      counts: computePillStoreCounts(nextRawQuestions, nextFeedState),
+      hasCachedItems,
+      updatedAt: nowMs,
+      questionsUpdatedAt,
+      feedUpdatedAt,
+    };
+    touchLru(key, next);
+    evictOverflow();
+    notify();
+    return next;
+  }
+
+  function mergeQuestionIntoEntry(key, entry, question, nowMs, { advanceSnapshot = true } = {}) {
+    const prevList = Array.isArray(entry.rawQuestions) ? entry.rawQuestions : EMPTY_LIST;
+    const existingIdx = prevList.findIndex((item) => item?.id === question.id);
+    let nextList;
+    if (existingIdx === -1) {
+      nextList = [question, ...prevList];
+    } else {
+      const merged = mergeHydratedQuestions([question], [prevList[existingIdx]])[0] ?? question;
+      if (merged === prevList[existingIdx]) return false;
+      nextList = prevList.with(existingIdx, merged);
+    }
+    const next = {
+      ...entry,
+      rawQuestions: nextList,
+      questionsLoaded: advanceSnapshot ? true : Boolean(entry.questionsLoaded),
+      counts: computePillStoreCounts(nextList, entry.feedState),
+      hasCachedItems: computeHasCachedItems(nextList, entry.feedState, entry.rawIssues),
+      updatedAt: Math.max(entry.updatedAt || 0, nowMs),
+      questionsUpdatedAt: advanceSnapshot
+        ? Math.max(entry.questionsUpdatedAt || 0, nowMs)
+        : (entry.questionsUpdatedAt || 0),
+    };
+    touchLru(key, next);
+    return true;
+  }
+
+  return {
+    get(key) {
+      if (typeof key !== "string" || !key) return null;
+      const entry = entries.get(key) ?? null;
+      if (entry) touchLru(key, entry);
+      return entry;
+    },
+    getByThread(target = {}) {
+      const key = makeGlobalPillStoreKey(target);
+      const entry = entries.get(key) ?? null;
+      if (entry) touchLru(key, entry);
+      return entry;
+    },
+    getInbox() {
+      const entry = entries.get(GLOBAL_PILL_INBOX_KEY) ?? null;
+      if (entry) touchLru(GLOBAL_PILL_INBOX_KEY, entry);
+      return entry;
+    },
+    setQuestions(key, rawQuestions, options = {}) {
+      const { questionsLoaded = true, ...rest } = options;
+      return upsert(key, { rawQuestions, questionsLoaded }, rest);
+    },
+    setInboxQuestions(rawQuestions, options = {}) {
+      const { questionsLoaded = true, ...rest } = options;
+      return upsert(GLOBAL_PILL_INBOX_KEY, { rawQuestions, questionsLoaded }, {
+        ...rest,
+        meta: { ...(rest.meta ?? {}), scope: "inbox" },
+      });
+    },
+    upsertQuestion(question, { nowMs = Date.now(), targetKey = null } = {}) {
+      if (!question || typeof question !== "object" || typeof question.id !== "string" || !question.id) {
+        return false;
+      }
+      let changed = false;
+      const inbox = entries.get(GLOBAL_PILL_INBOX_KEY) ?? makeBaseEntry(GLOBAL_PILL_INBOX_KEY, { scope: "inbox" });
+      if (mergeQuestionIntoEntry(GLOBAL_PILL_INBOX_KEY, inbox, question, nowMs, { advanceSnapshot: false })) {
+        changed = true;
+      }
+      for (const [key, entry] of [...entries.entries()]) {
+        if (key === GLOBAL_PILL_INBOX_KEY) continue;
+        if (targetKey && key === targetKey) {
+          if (mergeQuestionIntoEntry(key, entry, question, nowMs)) changed = true;
+          continue;
+        }
+        if (Array.isArray(entry.rawQuestions) && entry.rawQuestions.some((q) => q?.id === question.id)) {
+          if (mergeQuestionIntoEntry(key, entry, question, nowMs)) changed = true;
+          continue;
+        }
+        if (entry.scope === "thread" && (entry.chatKey || entry.threadId)) {
+          const matches = filterQuestionsByScope([question], {
+            scope: "thread",
+            projectKey: entry.projectKey ?? null,
+            threadId: entry.threadId ?? null,
+            chatKey: entry.chatKey ?? null,
+            environmentId: entry.environmentId ?? null,
+          });
+          if (matches.length > 0 && mergeQuestionIntoEntry(key, entry, question, nowMs)) {
+            changed = true;
+          }
+        }
+      }
+      evictOverflow();
+      if (changed) notify();
+      return changed;
+    },
+    setFeed(key, feedState, options = {}) {
+      const patch = { feedState };
+      if (options.serverProjectIcons !== undefined) {
+        patch.serverProjectIcons = options.serverProjectIcons;
+      }
+      return upsert(key, patch, options);
+    },
+    setIssues(key, rawIssues, options = {}) {
+      return upsert(key, { rawIssues }, options);
+    },
+    setSnapshot(key, patch, options = {}) {
+      return upsert(key, patch, options);
+    },
+    pruneQuestion(questionId) {
+      if (!questionId) return false;
+      let changed = false;
+      for (const [key, entry] of entries.entries()) {
+        if (!Array.isArray(entry.rawQuestions) || entry.rawQuestions.length === 0) continue;
+        const filtered = entry.rawQuestions.filter((q) => q?.id !== questionId);
+        if (filtered.length !== entry.rawQuestions.length) {
+          entries.set(key, {
+            ...entry,
+            rawQuestions: filtered,
+            counts: computePillStoreCounts(filtered, entry.feedState),
+            hasCachedItems: computeHasCachedItems(filtered, entry.feedState, entry.rawIssues),
+          });
+          changed = true;
+        }
+      }
+      if (changed) notify();
+      return changed;
+    },
+    isStale(key, nowMs = Date.now(), maxAgeMs = staleMs) {
+      const entry = typeof key === "string" && key ? entries.get(key) : null;
+      if (!entry || !entry.updatedAt) return true;
+      return (nowMs - entry.updatedAt) >= maxAgeMs;
+    },
+    keys() {
+      return [...entries.keys()];
+    },
+    size() {
+      return entries.size;
+    },
+    getVersion() {
+      return version;
+    },
+    subscribe(listener) {
+      if (typeof listener !== "function") return () => {};
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    clear() {
+      if (entries.size === 0) return;
+      entries.clear();
+      notify();
+    },
+  };
+}
+
+const globalPillStoresByOrigin = new Map();
+const globalPillStoresByClient = new WeakMap();
+
+export function getGlobalPillStateStore(origin = "default") {
+  const key = String(origin ?? "default").trim() || "default";
+  let store = globalPillStoresByOrigin.get(key);
+  if (!store) {
+    store = createGlobalPillStateStore();
+    globalPillStoresByOrigin.set(key, store);
+  }
+  return store;
+}
+
+function getGlobalPillStateStoreForClient(client) {
+  if (!client || (typeof client !== "object" && typeof client !== "function")) return null;
+  let store = globalPillStoresByClient.get(client);
+  if (!store) {
+    store = createGlobalPillStateStore();
+    globalPillStoresByClient.set(client, store);
+  }
+  return store;
+}
+
+export function resetGlobalPillStateStore(origin = null) {
+  if (origin === null) {
+    for (const store of globalPillStoresByOrigin.values()) store.clear();
+    globalPillStoresByOrigin.clear();
+    return;
+  }
+  const key = String(origin).trim() || "default";
+  const store = globalPillStoresByOrigin.get(key);
+  if (store) {
+    store.clear();
+    globalPillStoresByOrigin.delete(key);
+  }
+}
+
 function createInitialDrafts(question) {
   const hydrated = hydrateDraftsFromQuestion(question);
   if (!question?.id) return hydrated;
@@ -5894,27 +6315,24 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
   const activeProjectName = normalizeProjectValue(context?.projectName);
   const activeProjectIconUrl = sanitizeProjectIconUrl(context?.projectIconUrl, allowedIconOrigins);
 
-  const lookupMapIcon = (key) => {
+  const ambiguousProjectNames = context?.ambiguousProjectNames ?? null;
+  const bareNameOwners = context?.bareNameOwners ?? null;
+  const lookupMapIcon = (key, ownerContextKey = null) => {
     if (!key || !projectIcons) return null;
-    const direct = sanitizeProjectIconUrl(projectIcons[key], allowedIconOrigins);
-    if (direct) return direct;
-    const lower = key.toLowerCase();
-    for (const [k, v] of Object.entries(projectIcons)) {
-      if (k.toLowerCase() === lower) {
-        const safe = sanitizeProjectIconUrl(v, allowedIconOrigins);
-        if (safe) return safe;
-      }
+    if (
+      ownerContextKey?.includes("/")
+      && !key.includes("/")
+      && !Object.keys(projectIcons).some((k) => k.toLowerCase() === key.toLowerCase())
+    ) {
+      return null;
     }
-    const short = formatShortProject(key);
-    if (short && short.toLowerCase() !== lower) {
-      for (const [k, v] of Object.entries(projectIcons)) {
-        if (k.toLowerCase() === short.toLowerCase()) {
-          const safe = sanitizeProjectIconUrl(v, allowedIconOrigins);
-          if (safe) return safe;
-        }
-      }
-    }
-    return null;
+    const ctx = {
+      ...(ownerContextKey ? { projectKey: ownerContextKey, ownerProjectKey: ownerContextKey } : {}),
+      projectIcons,
+      ...(ambiguousProjectNames ? { ambiguousProjectNames } : {}),
+      ...(bareNameOwners ? { bareNameOwners } : {}),
+    };
+    return resolveContextProjectIconUrl(key, ctx, null, allowedIconOrigins);
   };
 
   const cleanTitle = (value) => {
@@ -5955,12 +6373,16 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
       ?? normalizeProjectValue(threadProj?.projectName)
       ?? (isSameChat ? activeProjectName : null);
 
+    const activeKeyMatches = !resolvedProjectKey
+      || (Boolean(activeProjectKey) && resolvedProjectKey.toLowerCase() === activeProjectKey.toLowerCase())
+      || (!activeProjectKey && !resolvedProjectKey.includes("/")
+        && (!activeProjectName || resolvedProjectKey.toLowerCase() === activeProjectName.toLowerCase()));
     const resolvedProjectIconUrl =
       sanitizeProjectIconUrl(item.projectIconUrl, allowedIconOrigins)
       ?? sanitizeProjectIconUrl(threadProj?.projectIconUrl, allowedIconOrigins)
-      ?? lookupMapIcon(resolvedProjectKey)
-      ?? lookupMapIcon(resolvedProjectName)
-      ?? (isSameChat ? activeProjectIconUrl : null);
+      ?? (resolvedProjectKey ? lookupMapIcon(resolvedProjectKey) : null)
+      ?? (resolvedProjectName ? lookupMapIcon(resolvedProjectName, resolvedProjectKey) : null)
+      ?? (isSameChat && activeKeyMatches ? activeProjectIconUrl : null);
 
     return {
       ...item,
@@ -6316,6 +6738,7 @@ function utf8ByteLength(str) {
 export function NativeBottomPill({
   React,
   jsx,
+  createPortal = null,
   widgetId = "momento-dock",
   momentoOrigin,
   context = {},
@@ -6323,6 +6746,7 @@ export function NativeBottomPill({
   hostApprovalsStore = getHostApprovalsStore(),
   voiceDockStore: explicitVoiceDockStore = null,
   attentionStore: explicitAttentionStore = null,
+  pillStateStore: explicitPillStateStore = null,
   resolveThreadId = undefined,
   rightPanelBridge: explicitRightPanelBridge = null,
   onOpenRightPanel = null,
@@ -6391,12 +6815,157 @@ export function NativeBottomPill({
     }
   }, [explicitClient, momentoOrigin]);
 
+  const effectivePillStore = useMemoHook(() => {
+    if (explicitPillStateStore) return explicitPillStateStore;
+    if (explicitClient) return getGlobalPillStateStoreForClient(explicitClient);
+    return getGlobalPillStateStore(momentoOrigin || "default");
+  }, [explicitPillStateStore, explicitClient, momentoOrigin]);
+
+  const pillStoreKey = makeGlobalPillStoreKey({
+    scope,
+    chatKey,
+    threadId,
+    environmentId,
+    projectKey,
+    projectName: context?.projectName ?? null,
+    projectId: context?.projectId ?? null,
+    workspaceRoot: context?.workspaceRoot ?? null,
+    workspacePath: context?.workspacePath ?? null,
+    projectCwd: context?.projectCwd ?? null,
+    cwd: context?.cwd ?? null,
+  });
+  const pillStoreMetaRef = useRef(null);
+  pillStoreMetaRef.current = {
+    scope,
+    chatKey,
+    threadId,
+    environmentId,
+    projectKey,
+    routedProjects: context?.routedProjects ?? EMPTY_LIST,
+  };
+  const readCachedPillEntry = useCallback((targetKey, targetMeta) => {
+    const direct = effectivePillStore?.get?.(targetKey) ?? null;
+    const inboxEntry = targetMeta?.scope === "thread"
+      ? (effectivePillStore?.getInbox?.() ?? null)
+      : null;
+    const getSeededInboxQuestions = () => {
+      if (!inboxEntry?.questionsLoaded || !Array.isArray(inboxEntry.rawQuestions)) return null;
+      const targetChatKey = targetMeta?.chatKey ?? null;
+      const routedProjects = [];
+      const seenProjects = new Set();
+      const addProject = (p) => {
+        if (typeof p !== "string") return;
+        const clean = p.trim();
+        if (!clean) return;
+        const lower = clean.toLowerCase();
+        if (seenProjects.has(lower)) return;
+        seenProjects.add(lower);
+        routedProjects.push(clean);
+      };
+      if (targetChatKey && typeof effectiveAttentionStore?.getRoutedProjectsForChat === "function") {
+        for (const p of effectiveAttentionStore.getRoutedProjectsForChat(targetChatKey) ?? EMPTY_LIST) addProject(p);
+      }
+      if (Array.isArray(targetMeta?.routedProjects)) {
+        for (const p of targetMeta.routedProjects) addProject(p);
+      }
+      const routedTargets = (targetChatKey && typeof effectiveAttentionStore?.getRoutedTargetsForChat === "function")
+        ? (effectiveAttentionStore.getRoutedTargetsForChat(targetChatKey) ?? EMPTY_LIST)
+        : EMPTY_LIST;
+      return filterQuestionsByScope(inboxEntry.rawQuestions, {
+        scope: "thread",
+        projectKey: targetMeta.projectKey ?? null,
+        routedProjects: routedProjects.length > 0 ? routedProjects : EMPTY_LIST,
+        routedTargets,
+        threadId: targetMeta.threadId ?? null,
+        chatKey: targetChatKey,
+        environmentId: targetMeta.environmentId ?? null,
+      });
+    };
+    if (direct) {
+      const projectMismatch = targetMeta?.scope === "thread"
+        && hasStoreProjectMismatch(direct.projectKey, targetMeta?.projectKey);
+      let rawQuestions = direct.rawQuestions;
+      let questionsLoaded = Boolean(direct.questionsLoaded);
+      if (targetMeta?.scope === "thread") {
+        const seeded = getSeededInboxQuestions();
+        if (Array.isArray(seeded)) {
+          questionsLoaded = questionsLoaded || Boolean(inboxEntry?.questionsLoaded);
+          if ((inboxEntry?.questionsUpdatedAt ?? 0) > (direct.questionsUpdatedAt ?? 0)) {
+            // Inbox/SSE received a newer question while viewing another thread.
+            const merged = mergeHydratedQuestions(seeded, rawQuestions);
+            const seenIds = new Set(merged.map((q) => q?.id).filter(Boolean));
+            const extras = Array.isArray(rawQuestions)
+              ? rawQuestions.filter((q) => q?.id && !seenIds.has(q.id))
+              : EMPTY_LIST;
+            rawQuestions = extras.length > 0 ? [...merged, ...extras] : merged;
+          } else {
+            rawQuestions = mergeHydratedQuestions(rawQuestions, seeded);
+          }
+        }
+      }
+      const rawIssues = projectMismatch ? EMPTY_LIST : direct.rawIssues;
+      const feedState = projectMismatch ? EMPTY_FEED_STATE : direct.feedState;
+      const serverProjectIcons = projectMismatch ? null : direct.serverProjectIcons;
+      if (projectMismatch || rawQuestions !== direct.rawQuestions || questionsLoaded !== direct.questionsLoaded) {
+        return {
+          ...direct,
+          projectKey: normaliseStoreProjectKey(targetMeta?.projectKey) ?? direct.projectKey,
+          rawQuestions,
+          rawIssues,
+          feedState,
+          questionsLoaded,
+          serverProjectIcons,
+          counts: computePillStoreCounts(rawQuestions, feedState),
+          hasCachedItems: computeHasCachedItems(rawQuestions, feedState, rawIssues),
+        };
+      }
+      return direct;
+    }
+    if (targetMeta?.scope === "thread") {
+      const seeded = getSeededInboxQuestions();
+      if (Array.isArray(seeded)) {
+        return {
+          key: targetKey,
+          scope: "thread",
+          threadId: targetMeta.threadId ?? null,
+          chatKey: targetMeta.chatKey ?? null,
+          environmentId: targetMeta.environmentId ?? null,
+          projectKey: normaliseStoreProjectKey(targetMeta.projectKey),
+          rawQuestions: seeded,
+          rawIssues: EMPTY_LIST,
+          feedState: EMPTY_FEED_STATE,
+          questionsLoaded: true,
+          serverProjectIcons: inboxEntry?.serverProjectIcons ?? null,
+          counts: computePillStoreCounts(seeded, EMPTY_FEED_STATE),
+          hasCachedItems: seeded.some((q) => q && (!q.status || q.status === "open")),
+        };
+      }
+    }
+    return null;
+  }, [effectivePillStore, effectiveAttentionStore]);
+
+  const hasExplicitInitialQuestions = Array.isArray(initialQuestions) && initialQuestions.length > 0;
+  const hasExplicitInitialIssues = Array.isArray(initialIssues) && initialIssues.length > 0;
   const [expanded, setExpanded] = useState(Boolean(initialExpanded));
   const [activeTab, setActiveTab] = useState(initialTab);
-  const [rawQuestions, setRawQuestions] = useState(() => (Array.isArray(initialQuestions) ? initialQuestions : EMPTY_LIST));
-  const [rawIssues, setRawIssues] = useState(() => (Array.isArray(initialIssues) ? initialIssues : EMPTY_LIST));
-  const [feedState, setFeedState] = useState(() => EMPTY_FEED_STATE);
-  const [serverProjectIcons, setServerProjectIcons] = useState(() => ({}));
+  const [rawQuestions, setRawQuestions] = useState(() => {
+    if (hasExplicitInitialQuestions) return initialQuestions;
+    const cached = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
+    return cached?.rawQuestions ?? (Array.isArray(initialQuestions) ? initialQuestions : EMPTY_LIST);
+  });
+  const [rawIssues, setRawIssues] = useState(() => {
+    if (hasExplicitInitialIssues) return initialIssues;
+    const cached = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
+    return cached?.rawIssues ?? (Array.isArray(initialIssues) ? initialIssues : EMPTY_LIST);
+  });
+  const [feedState, setFeedState] = useState(() => {
+    const cached = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
+    return cached?.feedState ?? EMPTY_FEED_STATE;
+  });
+  const [serverProjectIcons, setServerProjectIcons] = useState(() => {
+    const cached = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
+    return cached?.serverProjectIcons ?? {};
+  });
   const [resolvedIconDataUris, setResolvedIconDataUris] = useState(() => ({}));
   const [resolvedImageUrls, setResolvedImageUrls] = useState(() => ({}));
   const [lightbox, setLightbox] = useState(null);
@@ -6406,9 +6975,11 @@ export function NativeBottomPill({
   const [taskSelection, setTaskSelection] = useState(null);
   const [expandedInputId, setExpandedInputId] = useState(null);
   const [expandedApprovalKey, setExpandedApprovalKey] = useState(null);
-  const [questionsLoaded, setQuestionsLoaded] = useState(() => (
-    (Array.isArray(initialQuestions) && initialQuestions.length > 0) || Boolean(disableLiveUpdates)
-  ));
+  const [questionsLoaded, setQuestionsLoaded] = useState(() => {
+    if (hasExplicitInitialQuestions || Boolean(disableLiveUpdates)) return true;
+    const cached = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
+    return Boolean(cached?.questionsLoaded);
+  });
   const pendingOpenTargetRef = useRef(null);
   const lastKnownThreadIdentityRef = useRef({ key: null, provider: null, model: null });
   const [hydratingQuestionIds, setHydratingQuestionIds] = useState(() => ({}));
@@ -7244,11 +7815,8 @@ export function NativeBottomPill({
 
   const resolveRawProjectIconUrl = useCallback((projKey) => {
     const cleanKey = typeof projKey === "string" ? projKey.trim() : "";
-    const serverIcon = cleanKey
-      ? (serverProjectIcons[cleanKey] ?? serverProjectIcons[formatProjectShortName(cleanKey) ?? ""] ?? null)
-      : null;
-    return resolveContextProjectIconUrl(cleanKey, contextRef.current ?? EMPTY_CONTEXT, serverIcon, allowedIconOrigins);
-  }, [context?.projectIcons, context?.projectIconUrl, context?.projectIconsSignature, serverProjectIcons, allowedIconOrigins]);
+    return resolveContextProjectIconUrl(cleanKey, contextRef.current ?? EMPTY_CONTEXT, null, allowedIconOrigins, serverProjectIcons);
+  }, [context?.projectIcons, context?.projectIconUrl, context?.projectIconsSignature, context?.ambiguousProjectNames, context?.bareNameOwners, serverProjectIcons, allowedIconOrigins]);
 
   const resolveProjectIconUrl = useCallback((projKey) => {
     const rawUrl = resolveRawProjectIconUrl(projKey);
@@ -7390,6 +7958,7 @@ export function NativeBottomPill({
   feedStateRef.current = feedState;
   const instanceIdRef = useRef(`native-pill:${widgetId}:${Math.random().toString(36).slice(2, 10)}`);
   const selfUpdatingAttentionRef = useRef(false);
+  const selfUpdatingPillStoreRef = useRef(false);
   const refreshSeqRef = useRef(0);
   const lastQuestionsSeqRef = useRef(0);
   const lastAppliedSeqRef = useRef(0);
@@ -7429,6 +7998,7 @@ export function NativeBottomPill({
   const refreshInFlightRef = useRef(null);
   const pendingSseRefreshRef = useRef(false);
   const isMountedRef = useRef(true);
+  const scopeQuestionsSettledRef = useRef(Boolean(disableLiveUpdates));
   const hasMomentoItemsRef = useRef(false);
   const cachedMomentoScopeKeyRef = useRef(null);
   const hasCachedMomentoItemsForScopeRef = useRef(false);
@@ -7488,6 +8058,28 @@ export function NativeBottomPill({
   const skipNextTransitionRef = useRef(false);
   const lastOpenTabRef = useRef(null);
   const lastOpenIsWideRef = useRef(false);
+  const lastOpenPanelHeightRef = useRef(0);
+
+  const measureOpenPanelHeight = useCallback(() => {
+    const shell = shellRef.current;
+    const panel = shell?.querySelector?.(".ast-panel");
+    if (!panel) return 0;
+    const rectHeight = panel.getBoundingClientRect?.().height || 0;
+    const offsetHeight = panel.offsetHeight || 0;
+    return Math.ceil(rectHeight || offsetHeight || 0);
+  }, []);
+
+  const lockPreCloseHeight = useCallback(() => {
+    const shell = shellRef.current;
+    if (!shell) return 0;
+    const measured = measureOpenPanelHeight();
+    const height = measured > 0 ? measured : lastOpenPanelHeightRef.current;
+    if (height > 0) {
+      lastOpenPanelHeightRef.current = height;
+      shell.style?.setProperty?.("--ast-collapse-height", `${height}px`);
+    }
+    return height;
+  }, [measureOpenPanelHeight]);
 
   const recordResolvedCardStatus = useCallback((id, status, entryKey = null) => {
     if (!status) return;
@@ -7521,7 +8113,13 @@ export function NativeBottomPill({
     // The snapshot is stale, but this is still the active read. Its early
     // errors, retries and recovery must keep ownership of the outage deadline.
     lastSettledSeqRef.current = refreshSeqRef.current;
-  }, []);
+    selfUpdatingPillStoreRef.current = true;
+    try {
+      effectivePillStore?.pruneQuestion?.(questionId);
+    } finally {
+      selfUpdatingPillStoreRef.current = false;
+    }
+  }, [effectivePillStore]);
 
   const filterOutSettledQuestions = useCallback((questions) => {
     const map = settledQuestionIdsRef.current;
@@ -7562,13 +8160,18 @@ export function NativeBottomPill({
         motionTimerRef.current = null;
       }
       shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
+      const cachedForThread = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
       setIsCollapsing(false);
       setMotionStage("closed");
       setExpanded(false);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
-      setQuestionsLoaded(Boolean(disableLiveUpdates));
-      pendingOpenTargetRef.current = null;
+      setQuestionsLoaded(Boolean(cachedForThread?.questionsLoaded || disableLiveUpdates));
+      scopeQuestionsSettledRef.current = Boolean(disableLiveUpdates);
+      if (pendingOpenTargetRef.current?.chatKey && pendingOpenTargetRef.current.chatKey !== chatKey) {
+        pendingOpenTargetRef.current = null;
+      }
       setStepIndexByQuestionId({});
       setErrorByQuestionId({});
       setDraftErrorByQuestionId({});
@@ -7580,15 +8183,20 @@ export function NativeBottomPill({
       streamErrorIsAuthRef.current = false;
       setStreamError(null);
       setRetrying(false);
-      setFeedState(EMPTY_FEED_STATE);
+      setFeedState(cachedForThread?.feedState ?? EMPTY_FEED_STATE);
+      if (cachedForThread) {
+        cachedMomentoScopeKeyRef.current = cachedForThread.hasCachedItems ? refreshScopeKey : null;
+        hasCachedMomentoItemsForScopeRef.current = Boolean(cachedForThread.hasCachedItems);
+      }
     }
-  }, [chatKey, cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
+  }, [chatKey, refreshScopeKey, pillStoreKey, readCachedPillEntry, disableLiveUpdates, cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
 
   useEffect(() => {
     if (prevScopeKeyRef.current !== refreshScopeKey) {
       prevScopeKeyRef.current = refreshScopeKey;
-      cachedMomentoScopeKeyRef.current = null;
-      hasCachedMomentoItemsForScopeRef.current = false;
+      const cachedForScope = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
+      cachedMomentoScopeKeyRef.current = cachedForScope?.hasCachedItems ? refreshScopeKey : null;
+      hasCachedMomentoItemsForScopeRef.current = Boolean(cachedForScope?.hasCachedItems);
       lastSettledSeqRef.current = ++refreshSeqRef.current;
       cancelRefreshRetryTimer();
       cancelOutageDeadlineTimer();
@@ -7599,10 +8207,14 @@ export function NativeBottomPill({
       refreshInFlightRef.current?.controller.abort();
       refreshInFlightRef.current = null;
       pendingSseRefreshRef.current = false;
-      rawQuestionsRef.current = EMPTY_LIST;
-      setRawQuestions(EMPTY_LIST);
-      setRawIssues(EMPTY_LIST);
-      setQuestionsLoaded(Boolean(disableLiveUpdates));
+      const nextRawQuestions = cachedForScope?.rawQuestions ?? EMPTY_LIST;
+      const nextRawIssues = cachedForScope?.rawIssues ?? EMPTY_LIST;
+      const nextFeedState = cachedForScope?.feedState ?? EMPTY_FEED_STATE;
+      rawQuestionsRef.current = nextRawQuestions;
+      setRawQuestions(nextRawQuestions);
+      setRawIssues(nextRawIssues);
+      setQuestionsLoaded(Boolean(cachedForScope?.questionsLoaded || disableLiveUpdates));
+      scopeQuestionsSettledRef.current = Boolean(disableLiveUpdates);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
       setErrorByQuestionId({});
@@ -7612,9 +8224,12 @@ export function NativeBottomPill({
       streamErrorIsAuthRef.current = false;
       setStreamError(null);
       setRetrying(false);
-      setFeedState(EMPTY_FEED_STATE);
+      setFeedState(nextFeedState);
+      if (cachedForScope?.serverProjectIcons) {
+        setServerProjectIcons((prev) => ({ ...prev, ...cachedForScope.serverProjectIcons }));
+      }
     }
-  }, [refreshScopeKey, disableLiveUpdates, cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
+  }, [refreshScopeKey, pillStoreKey, readCachedPillEntry, disableLiveUpdates, cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
 
   // Keep right-panel bridge availability reactive (matching Momento EmbedWidgetFrame).
   useEffect(() => {
@@ -7867,14 +8482,27 @@ export function NativeBottomPill({
     () => enrichHostApprovalsForPill(hostApprovals, contextRef.current ?? EMPTY_CONTEXT, allowedIconOrigins),
     [hostApprovals, context, allowedIconOrigins],
   );
-  const enrichedHostApprovals = useMemoHook(
-    () => allEnrichedHostApprovals.filter((item) => !isApprovalExpired(item, effectiveNowMs)),
-    [allEnrichedHostApprovals, effectiveNowMs],
-  );
-  const expiredHostApprovals = useMemoHook(
-    () => allEnrichedHostApprovals.filter((item) => isApprovalExpired(item, effectiveNowMs)),
-    [allEnrichedHostApprovals, effectiveNowMs],
-  );
+  // Keep expiry-filtered lists referentially stable across 1s `nowMs` ticks so
+  // live elapsed-clock updates do not churn memoized callbacks, subscriptions,
+  // or transcript-card notifications until an approval actually expires.
+  const enrichedHostApprovalsRef = useRef(EMPTY_LIST);
+  const enrichedHostApprovals = useMemoHook(() => {
+    const next = allEnrichedHostApprovals.filter((item) => !isApprovalExpired(item, effectiveNowMs));
+    if (shallowEqualArray(enrichedHostApprovalsRef.current, next)) {
+      return enrichedHostApprovalsRef.current;
+    }
+    enrichedHostApprovalsRef.current = next;
+    return next;
+  }, [allEnrichedHostApprovals, effectiveNowMs]);
+  const expiredHostApprovalsRef = useRef(EMPTY_LIST);
+  const expiredHostApprovals = useMemoHook(() => {
+    const next = allEnrichedHostApprovals.filter((item) => isApprovalExpired(item, effectiveNowMs));
+    if (shallowEqualArray(expiredHostApprovalsRef.current, next)) {
+      return expiredHostApprovalsRef.current;
+    }
+    expiredHostApprovalsRef.current = next;
+    return next;
+  }, [allEnrichedHostApprovals, effectiveNowMs]);
 
   // Collect all thread-chain keys supplied by the host context (ancestors, siblings,
   // descendants, child/subtask keys) and stabilize by content signature so refreshes
@@ -8017,6 +8645,15 @@ export function NativeBottomPill({
         earlySettledFatal = true;
         if (refreshInFlightRef.current) refreshInFlightRef.current.replaceable = true;
         resetOutageGraceState();
+        if (isMomentoAuthError(err)) {
+          effectivePillStore?.clear?.();
+          rawQuestionsRef.current = EMPTY_LIST;
+          setRawQuestions(EMPTY_LIST);
+          setRawIssues(EMPTY_LIST);
+          setFeedState(EMPTY_FEED_STATE);
+          cachedMomentoScopeKeyRef.current = null;
+          hasCachedMomentoItemsForScopeRef.current = false;
+        }
         setLoadError(msg);
         return;
       }
@@ -8271,6 +8908,11 @@ export function NativeBottomPill({
         rawQuestionsRef.current = filteredQuestions;
         setRawQuestions(filteredQuestions);
         setQuestionsLoaded(true);
+        scopeQuestionsSettledRef.current = true;
+        effectivePillStore?.setQuestions?.(pillStoreKey, filteredQuestions, { meta: pillStoreMetaRef.current });
+        if (qFetchMeta?.globalComplete) {
+          effectivePillStore?.setInboxQuestions?.(filteredQuestions);
+        }
         mergeServerDraftsIntoState(filteredQuestions, {
           forceClear: seq === refreshSeqRef.current && !pendingSseRefreshRef.current && typeof client.saveQuestionDraft === "function",
           minPromptSeq: refreshDraftSeq,
@@ -8459,18 +9101,23 @@ export function NativeBottomPill({
             }
             return ordered;
           };
-          rawQuestionsRef.current = mergeAndPrune(rawQuestionsRef.current);
-          setRawQuestions((prev) => {
-            const mergedPrev = mergeAndPrune(prev);
-            rawQuestionsRef.current = mergedPrev;
-            return mergedPrev;
-          });
+          const nextMerged = mergeAndPrune(rawQuestionsRef.current);
+          rawQuestionsRef.current = nextMerged;
+          setRawQuestions((prev) => mergeAndPrune(prev));
+          effectivePillStore?.setQuestions?.(pillStoreKey, nextMerged, { meta: pillStoreMetaRef.current });
         }
       } else {
         rawQuestionsRef.current = filteredQuestions;
         setRawQuestions(filteredQuestions);
+        effectivePillStore?.setQuestions?.(pillStoreKey, filteredQuestions, { meta: pillStoreMetaRef.current });
+        if (globalComplete) {
+          effectivePillStore?.setInboxQuestions?.(filteredQuestions);
+        }
       }
       setQuestionsLoaded(true);
+      if (!fetchIncomplete) {
+        scopeQuestionsSettledRef.current = true;
+      }
       mergeServerDraftsIntoState(filteredQuestions, {
         forceClear: isLatestRefresh && !fetchIncomplete && typeof client.saveQuestionDraft === "function",
         minPromptSeq: refreshDraftSeq,
@@ -8844,7 +9491,7 @@ export function NativeBottomPill({
     if (canApplySnapshot && iOk) {
       if (usePinnedFeed) {
         const feed = iResult.value;
-        setFeedState({
+        const nextFeedState = {
           loaded: true,
           project: feed.project ?? null,
           projectThreadLink: feed.projectThreadLink ?? null,
@@ -8858,6 +9505,13 @@ export function NativeBottomPill({
           activeTreeIssueIds: Array.isArray(feed.activeTreeIssueIds)
             ? feed.activeTreeIssueIds
             : (feed.activeTreeIssueIds instanceof Set ? [...feed.activeTreeIssueIds] : null),
+        };
+        setFeedState(nextFeedState);
+        effectivePillStore?.setFeed?.(pillStoreKey, nextFeedState, {
+          meta: pillStoreMetaRef.current,
+          ...(feed.projectIconUrls && typeof feed.projectIconUrls === "object"
+            ? { serverProjectIcons: feed.projectIconUrls }
+            : {}),
         });
         if (feed.projectIconUrls && typeof feed.projectIconUrls === "object") {
           setServerProjectIcons((prev) => {
@@ -8874,6 +9528,7 @@ export function NativeBottomPill({
         }
       } else {
         setRawIssues(iResult.value);
+        effectivePillStore?.setIssues?.(pillStoreKey, iResult.value, { meta: pillStoreMetaRef.current });
       }
     }
 
@@ -8941,6 +9596,13 @@ export function NativeBottomPill({
 
     if (authErr) {
       resetOutageGraceState();
+      effectivePillStore?.clear?.();
+      rawQuestionsRef.current = EMPTY_LIST;
+      setRawQuestions(EMPTY_LIST);
+      setRawIssues(EMPTY_LIST);
+      setFeedState(EMPTY_FEED_STATE);
+      cachedMomentoScopeKeyRef.current = null;
+      hasCachedMomentoItemsForScopeRef.current = false;
       const msg = authErr instanceof Error && authErr.message
         ? authErr.message
         : "Unable to load Momento updates.";
@@ -9064,7 +9726,7 @@ export function NativeBottomPill({
       pendingSseRefreshRef.current = false;
       setLoadError(msg);
     }
-  }, [client, scope, projectKey, context.projectName, context.workspacePath, orchestratorLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, syncQuestionOpenedToAttention, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer, cancelOutageDeadlineTimer, resetOutageGraceState, silentRetryDelays, silentRetryJitterMs, silentRetryRandom]);
+  }, [client, scope, projectKey, context.projectName, context.workspacePath, orchestratorLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, syncQuestionOpenedToAttention, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer, cancelOutageDeadlineTimer, resetOutageGraceState, silentRetryDelays, silentRetryJitterMs, silentRetryRandom, effectivePillStore, pillStoreKey]);
 
   const requestLiveRefresh = useCallback((signal, opts) => {
     if (!client) return;
@@ -9207,6 +9869,9 @@ export function NativeBottomPill({
             const nextList = prevList.filter((item) => item?.id !== qId);
             rawQuestionsRef.current = nextList;
             setRawQuestions(nextList);
+            if (pillStoreKey !== GLOBAL_PILL_INBOX_KEY) {
+              effectivePillStore?.setQuestions?.(pillStoreKey, nextList, { meta: pillStoreMetaRef.current });
+            }
             setExpandedInputId((cur) => (cur === qId ? null : cur));
             setDraftsByQuestionId((prev) => {
               if (!(qId in prev)) return prev;
@@ -9282,7 +9947,16 @@ export function NativeBottomPill({
             if (nextList !== prevList) {
               rawQuestionsRef.current = nextList;
               setRawQuestions(nextList);
+              if (pillStoreKey !== GLOBAL_PILL_INBOX_KEY) {
+                effectivePillStore?.setQuestions?.(pillStoreKey, nextList, { meta: pillStoreMetaRef.current });
+              }
             }
+            // Keep the shared global store updated for ALL threads (not just the active one)
+            // so revisiting another thread immediately shows the newly opened question.
+            // When the question already existed locally, publish the preserved entry so a
+            // partial repeat SSE event never overwrites hydrated title/prompts.
+            const storeQuestion = index === -1 ? syntheticQuestion : nextList[index];
+            effectivePillStore?.upsertQuestion?.(storeQuestion);
             // Advance lastQuestionsSeqRef to the latest started refresh so any
             // in-flight refresh started before this SSE event cannot drop the
             // newly opened question, without superseding in-flight error handling.
@@ -9366,12 +10040,44 @@ export function NativeBottomPill({
       })
       : null;
 
+    const unsubPillStore = typeof effectivePillStore?.subscribe === "function"
+      ? effectivePillStore.subscribe(() => {
+        if (ac.signal.aborted || selfUpdatingPillStoreRef.current) return;
+        const cached = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
+        if (!cached) return;
+        if (cached.questionsLoaded) {
+          const mergedQuestions = mergeHydratedQuestions(cached.rawQuestions, rawQuestionsRef.current);
+          const sameQuestions = mergedQuestions === rawQuestionsRef.current
+            || (
+              Array.isArray(mergedQuestions)
+              && Array.isArray(rawQuestionsRef.current)
+              && mergedQuestions.length === rawQuestionsRef.current.length
+              && mergedQuestions.every((item, idx) => item === rawQuestionsRef.current[idx])
+            );
+          if (!sameQuestions) {
+            rawQuestionsRef.current = mergedQuestions;
+            setRawQuestions(mergedQuestions);
+            setQuestionsLoaded(true);
+          }
+        }
+        if (cached.feedState?.loaded && cached.feedState !== feedStateRef.current) {
+          feedStateRef.current = cached.feedState;
+          setFeedState(cached.feedState);
+        }
+        if (cached.hasCachedItems) {
+          cachedMomentoScopeKeyRef.current = refreshScopeKey;
+          hasCachedMomentoItemsForScopeRef.current = true;
+        }
+      })
+      : null;
+
     return () => {
       ac.abort();
       unsubBus?.();
       unsubAttention?.();
+      unsubPillStore?.();
     };
-  }, [client, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, effectiveAttentionStore]);
+  }, [client, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, effectiveAttentionStore, effectivePillStore, pillStoreKey, refreshScopeKey, readCachedPillEntry]);
 
   // Subscribe to projects that the left sidebar (pending-requests.js) has routed onto
   // this thread (e.g. project-scoped questions on external/Inbox threads routed to an
@@ -9449,11 +10155,23 @@ export function NativeBottomPill({
   }, [projectKey, feedState.project, context?.projectAliases, context?.projectName]);
 
   // Apply fail-closed scoping to questions and issues.
-  // Never display cached items from a previous scope/project during a scope switch.
+  // On a scope/thread switch, read the cached global store entry synchronously during
+  // render so the very first committed frame shows cached counts/items with zero blank flash,
+  // while never leaking items from the previous thread or project.
   const isStaleScopeData = prevScopeKeyRef.current !== refreshScopeKey;
-  const visibleRawQuestions = isStaleScopeData ? EMPTY_LIST : rawQuestions;
-  const visibleRawIssues = isStaleScopeData ? EMPTY_LIST : rawIssues;
-  const visibleFeedState = isStaleScopeData ? EMPTY_FEED_STATE : feedState;
+  const syncScopeCache = isStaleScopeData
+    ? readCachedPillEntry(pillStoreKey, {
+      scope,
+      chatKey,
+      threadId,
+      environmentId,
+      projectKey,
+      routedProjects: effectiveRoutedProjects,
+    })
+    : null;
+  const visibleRawQuestions = isStaleScopeData ? (syncScopeCache?.rawQuestions ?? EMPTY_LIST) : rawQuestions;
+  const visibleRawIssues = isStaleScopeData ? (syncScopeCache?.rawIssues ?? EMPTY_LIST) : rawIssues;
+  const visibleFeedState = isStaleScopeData ? (syncScopeCache?.feedState ?? EMPTY_FEED_STATE) : feedState;
   const effectiveProjectKey = visibleFeedState.loaded ? (visibleFeedState.project ?? projectKey) : projectKey;
 
   const combinedSubtaskThreadKeys = useMemoHook(() => {
@@ -9488,30 +10206,47 @@ export function NativeBottomPill({
     [scopedQuestionsAll],
   );
 
-  const momentoApprovals = useMemoHook(
-    () => scopedQuestionsAll.filter((q) => isApprovalQuestion(q) && !isApprovalExpired(q, effectiveNowMs)),
-    [scopedQuestionsAll, effectiveNowMs],
-  );
+  const momentoApprovalsRef = useRef(EMPTY_LIST);
+  const momentoApprovals = useMemoHook(() => {
+    const next = scopedQuestionsAll.filter((q) => isApprovalQuestion(q) && !isApprovalExpired(q, effectiveNowMs));
+    if (shallowEqualArray(momentoApprovalsRef.current, next)) {
+      return momentoApprovalsRef.current;
+    }
+    momentoApprovalsRef.current = next;
+    return next;
+  }, [scopedQuestionsAll, effectiveNowMs]);
+
+  const scopedExpiredMomentoApprovalsRef = useRef(EMPTY_LIST);
+  const scopedExpiredMomentoApprovals = useMemoHook(() => {
+    const next = scopedQuestionsAll.filter((q) => q?.id && isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs));
+    if (shallowEqualArray(scopedExpiredMomentoApprovalsRef.current, next)) {
+      return scopedExpiredMomentoApprovalsRef.current;
+    }
+    scopedExpiredMomentoApprovalsRef.current = next;
+    return next;
+  }, [scopedQuestionsAll, effectiveNowMs]);
 
   // When an open approval crosses its expires_at boundary while the pill is open,
   // immediately clear any corresponding sidebar attention entry so no ghost badge lingers.
   const clearedExpiredApprovalIdsRef = useRef(new Set());
   useEffect(() => {
-    if (disableLiveUpdates) return;
-    const expiredNow = scopedQuestionsAll.filter(
-      (q) => q?.id && isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs) && !clearedExpiredApprovalIdsRef.current.has(q.id),
-    );
-    if (expiredNow.length === 0) return;
-    for (const expired of expiredNow) {
+    if (disableLiveUpdates || scopedExpiredMomentoApprovals.length === 0) return;
+    for (const expired of scopedExpiredMomentoApprovals) {
+      if (!expired?.id || clearedExpiredApprovalIdsRef.current.has(expired.id)) continue;
       clearedExpiredApprovalIdsRef.current.add(expired.id);
       syncQuestionRemovalToAttention(expired);
     }
-  }, [disableLiveUpdates, scopedQuestionsAll, effectiveNowMs, syncQuestionRemovalToAttention]);
+  }, [disableLiveUpdates, scopedExpiredMomentoApprovals, syncQuestionRemovalToAttention]);
 
-  const expiredMomentoApprovals = useMemoHook(
-    () => visibleRawQuestions.filter((q) => isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs)),
-    [visibleRawQuestions, effectiveNowMs],
-  );
+  const expiredMomentoApprovalsRef = useRef(EMPTY_LIST);
+  const expiredMomentoApprovals = useMemoHook(() => {
+    const next = visibleRawQuestions.filter((q) => isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs));
+    if (shallowEqualArray(expiredMomentoApprovalsRef.current, next)) {
+      return expiredMomentoApprovalsRef.current;
+    }
+    expiredMomentoApprovalsRef.current = next;
+    return next;
+  }, [visibleRawQuestions, effectiveNowMs]);
 
   const expiredApprovalIds = useMemoHook(() => {
     const ids = new Set();
@@ -9808,6 +10543,8 @@ export function NativeBottomPill({
           ));
           rawQuestionsRef.current = nextList;
           setRawQuestions(nextList);
+          effectivePillStore?.setQuestions?.(pillStoreKey, nextList, { meta: pillStoreMetaRef.current });
+          effectivePillStore?.upsertQuestion?.(hydrated, { targetKey: pillStoreKey });
           mergeServerDraftsIntoState([hydrated], { forceClear: false });
         }
       })
@@ -9841,7 +10578,7 @@ export function NativeBottomPill({
         }
       }
     };
-  }, [activeHydrationQuestionId, hydrationRetryNonce, client, mergeServerDraftsIntoState]);
+  }, [activeHydrationQuestionId, hydrationRetryNonce, client, mergeServerDraftsIntoState, effectivePillStore, pillStoreKey]);
 
   useEffect(() => () => {
     for (const ac of hydratingQuestionAbortRef.current.values()) {
@@ -10299,14 +11036,52 @@ export function NativeBottomPill({
     resize();
     if (typeof ResizeObserver !== "function") return;
     let width = el.clientWidth;
+    let rafId = null;
+    const view = el.ownerDocument?.defaultView ?? globalThis;
+    const scheduleResize = () => {
+      if (typeof view.requestAnimationFrame !== "function") {
+        resize();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = view.requestAnimationFrame(() => {
+        rafId = null;
+        resize();
+      });
+    };
     const observer = new ResizeObserver(() => {
       if (width === el.clientWidth) return;
       width = el.clientWidth;
-      resize();
+      scheduleResize();
     });
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      if (rafId !== null) {
+        view.cancelAnimationFrame?.(rafId);
+        rafId = null;
+      }
+      observer.disconnect();
+    };
   }, [effectiveExpanded, expandedInputId, activeStep, draftsByQuestionId]);
+
+  // Track the live rendered panel height while open so close always collapses
+  // from the exact pre-close pixel height (mo-3k8x96).
+  useLayoutEffectHook(() => {
+    if (!effectiveExpanded || motionStage !== "open") return undefined;
+    const measured = measureOpenPanelHeight();
+    if (measured > 0) {
+      lastOpenPanelHeightRef.current = measured;
+    }
+    return undefined;
+  }, [
+    effectiveExpanded,
+    motionStage,
+    effectiveTab,
+    expandedInputId,
+    expandedApprovalKey,
+    taskSelection,
+    measureOpenPanelHeight,
+  ]);
 
   // Two-stage open/close choreography (mo-3k8x96):
   // Open:  opening-x (horizontal outward) -> opening-y (vertical upward) -> open
@@ -10325,18 +11100,21 @@ export function NativeBottomPill({
     }
     if (threadChanged) {
       shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
       setIsCollapsing(false);
       setMotionStage(effectiveExpanded ? "open" : "closed");
       return undefined;
     }
     if (!isVisible || skip || prefersReducedMotion()) {
       shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
       setIsCollapsing(false);
       setMotionStage(effectiveExpanded ? "open" : "closed");
       return undefined;
     }
     if (effectiveExpanded && !wasExpanded) {
       shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
       setIsCollapsing(false);
       setMotionStage("opening-x");
       const toVertical = () => {
@@ -10358,16 +11136,23 @@ export function NativeBottomPill({
       const panel = shellRef.current?.querySelector?.(".ast-panel");
       if (!panel) {
         shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+        lastOpenPanelHeightRef.current = 0;
         setIsCollapsing(false);
         setMotionStage("closed");
         return undefined;
       }
-      // Lock the panel's actual rendered height before closing-y so it never
-      // jumps to the viewport max-height cap prior to collapsing (mo-3k8x96).
-      const measuredHeight = Math.ceil(
-        panel.getBoundingClientRect?.().height || panel.offsetHeight || 0,
-      );
+      // Lock the panel's pre-close rendered height (captured synchronously before
+      // .is-collapsing applied, falling back to the live open height ref) so
+      // ast-collapse-y collapses monotonically with zero jump or snap (mo-3k8x96).
+      const lockedCssValue = shellRef.current?.style?.getPropertyValue?.("--ast-collapse-height")?.trim() ?? "";
+      const lockedNumeric = lockedCssValue.endsWith("px") ? Math.ceil(Number.parseFloat(lockedCssValue) || 0) : 0;
+      const measuredHeight = lockedNumeric > 0
+        ? lockedNumeric
+        : (lastOpenPanelHeightRef.current > 0
+          ? lastOpenPanelHeightRef.current
+          : Math.ceil(panel.getBoundingClientRect?.().height || panel.offsetHeight || 0));
       if (measuredHeight > 0) {
+        lastOpenPanelHeightRef.current = measuredHeight;
         shellRef.current?.style?.setProperty?.("--ast-collapse-height", `${measuredHeight}px`);
       }
       setIsCollapsing(true);
@@ -10377,6 +11162,7 @@ export function NativeBottomPill({
         motionTimerRef.current = setTimeout(() => {
           motionTimerRef.current = null;
           shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+          lastOpenPanelHeightRef.current = 0;
           setIsCollapsing(false);
           setMotionStage("closed");
         }, PILL_STAGE_DURATION_MS);
@@ -10402,21 +11188,27 @@ export function NativeBottomPill({
     }
     if (!effectiveExpanded && !wasExpanded) {
       shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
       setIsCollapsing(false);
       setMotionStage("closed");
     }
     return undefined;
   }, [effectiveExpanded, isVisible, chatKey]);
 
-  // Clear detail selection once collapsed and no longer holding open for exit animation
-  // (covers reduced-motion and non-animated collapse paths while preserving smooth collapse).
+  // Clear detail selection ONLY once collapsed and the close animation has completed
+  // (covers reduced-motion and non-animated collapse paths while keeping the open
+  // detail mounted throughout closing-y / closing-x so the list never swaps in mid-collapse).
   useEffect(() => {
-    if (!effectiveExpanded && !isCollapsing) {
+    const closeAnimationActive = isCollapsing
+      || motionTimerRef.current != null
+      || motionStage === "closing-y"
+      || motionStage === "closing-x";
+    if (!effectiveExpanded && !closeAnimationActive) {
       setTaskSelection(null);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
     }
-  }, [effectiveExpanded, isCollapsing]);
+  }, [effectiveExpanded, isCollapsing, motionStage]);
 
   // Direct-open handler for specific transcript cards and sidebar "needs you" jumps (mo-ehbysv).
   // Tab/counter clicks MUST remain strictly list-first per AGENTS.md; only clicking
@@ -10441,6 +11233,8 @@ export function NativeBottomPill({
     const collapseImmediatelyWithoutFlash = () => {
       skipNextTransitionRef.current = true;
       lastOpenTabRef.current = null;
+      lastOpenPanelHeightRef.current = 0;
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
       if (motionTimerRef.current != null) {
         clearTimeout(motionTimerRef.current);
         motionTimerRef.current = null;
@@ -10472,7 +11266,8 @@ export function NativeBottomPill({
       // approval's list when an approval click has no real ID or its target approval is
       // missing/expired. During async loads, wait silently until the exact target is verified.
       if (!matchedHost && !matchedMomento) {
-        if ((targetId || resolvedKey) && !questionsLoaded) {
+        const waitingForLiveApprovals = !disableLiveUpdates && (!questionsLoaded || !scopeQuestionsSettledRef.current);
+        if ((targetId || resolvedKey) && waitingForLiveApprovals) {
           pendingOpenTargetRef.current = {
             kind: "approval",
             id: targetId,
@@ -10502,7 +11297,8 @@ export function NativeBottomPill({
         return false;
       }
       if (!matchedQuestion) {
-        if (!questionsLoaded) {
+        const waitingForLiveQuestions = !disableLiveUpdates && (!questionsLoaded || !scopeQuestionsSettledRef.current);
+        if (waitingForLiveQuestions) {
           pendingOpenTargetRef.current = {
             kind: "question",
             id: targetId,
@@ -10525,7 +11321,7 @@ export function NativeBottomPill({
       setExpanded(true);
     }
     return true;
-  }, [chatKey, enrichedHostApprovals, momentoApprovals, regularQuestions, questionsLoaded]);
+  }, [chatKey, enrichedHostApprovals, momentoApprovals, regularQuestions, questionsLoaded, disableLiveUpdates]);
 
   // Reconcile a deferred direct-open target once pill data finishes loading.
   useEffect(() => {
@@ -10564,7 +11360,7 @@ export function NativeBottomPill({
       setExpanded(true);
       return;
     }
-    if (questionsLoaded) {
+    if (questionsLoaded && (disableLiveUpdates || scopeQuestionsSettledRef.current)) {
       pendingOpenTargetRef.current = null;
       // Exact target approval or question was missing, answered, or expired after load.
       // Clear any unrelated open selection and collapse cleanly so another item never stays visible.
@@ -10573,7 +11369,7 @@ export function NativeBottomPill({
       lockedOpenTabRef.current = null;
       setExpanded(false);
     }
-  }, [chatKey, questionsLoaded, regularQuestions, momentoApprovals, enrichedHostApprovals]);
+  }, [chatKey, questionsLoaded, regularQuestions, momentoApprovals, enrichedHostApprovals, disableLiveUpdates]);
 
   useEffect(() => {
     return subscribeOpenPillItem((payload) => {
@@ -10694,16 +11490,17 @@ export function NativeBottomPill({
   }, [openThread, resolveThreadId]);
 
   const handleSelectTab = useCallback((tab, event) => {
-    setTaskSelection(null);
     stopEvent(event);
     setApprovalError(null);
     if (effectiveExpanded && effectiveTab === tab) {
-      // Preserve detail selection until collapse finishes so the shell animates
-      // out from its current height without snapping to the compact list height.
+      // Lock the rendered panel height before .is-collapsing commits and keep
+      // detail selection mounted until collapse completes (mo-3k8x96).
+      lockPreCloseHeight();
       setExpanded(false);
     } else {
       // Binding universal list-first rule: opening or switching to any tab always
       // clears detail selection so the list view renders first.
+      setTaskSelection(null);
       pendingOpenTargetRef.current = null;
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
@@ -10711,22 +11508,23 @@ export function NativeBottomPill({
       setActiveTab(tab);
       setExpanded(true);
     }
-  }, [effectiveExpanded, effectiveTab]);
+  }, [effectiveExpanded, effectiveTab, lockPreCloseHeight]);
 
   const handleToggleExpanded = useCallback((event) => {
-    setTaskSelection(null);
     stopEvent(event);
     setApprovalError(null);
     if (!effectiveExpanded) {
+      setTaskSelection(null);
       lockedOpenTabRef.current = effectiveTab;
       setActiveTab(effectiveTab);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
       setExpanded(true);
     } else {
+      lockPreCloseHeight();
       setExpanded(false);
     }
-  }, [effectiveExpanded, effectiveTab]);
+  }, [effectiveExpanded, effectiveTab, lockPreCloseHeight]);
 
   const getDraftForQuestion = (question) => {
     if (!question?.id) return {};
@@ -11049,9 +11847,10 @@ export function NativeBottomPill({
     const remaining = rawQuestionsRef.current.filter((q) => q.id !== question.id);
     rawQuestionsRef.current = remaining;
     setRawQuestions(remaining);
+    effectivePillStore?.setQuestions?.(pillStoreKey, remaining, { meta: pillStoreMetaRef.current });
     syncQuestionRemovalToAttention(question);
     return true;
-  }, [recordSettledQuestion, cancelDraftTimersForQuestion, syncQuestionRemovalToAttention]);
+  }, [recordSettledQuestion, cancelDraftTimersForQuestion, syncQuestionRemovalToAttention, effectivePillStore, pillStoreKey]);
 
   const handleSubmitQuestion = useCallback(async (question, event) => {
     stopEvent(event);
@@ -11582,10 +12381,11 @@ export function NativeBottomPill({
     if (key === "Escape") {
       if (effectiveExpanded) {
         event?.preventDefault?.();
+        lockPreCloseHeight();
         setExpanded(false);
       }
     }
-  }, [lightbox, effectiveExpanded, handleSelectTab]);
+  }, [lightbox, effectiveExpanded, handleSelectTab, lockPreCloseHeight]);
 
   const handleContainerStopPropagation = useCallback((event) => {
     event?.stopPropagation?.();
@@ -14126,6 +14926,102 @@ export function NativeBottomPill({
     }, "pill-chevron")] : []),
   ];
 
+  const safeLightbox = (() => {
+    if (!lightbox || typeof lightbox !== "object") return null;
+    if (lightbox.kind === "html") {
+      if (typeof lightbox.html !== "string" || !lightbox.html) return null;
+      return {
+        kind: "html",
+        html: lightbox.html,
+        aspectRatio: sanitizeAspectRatio(lightbox.aspectRatio),
+        alt: typeof lightbox.alt === "string" ? lightbox.alt : "",
+        caption: typeof lightbox.caption === "string" ? lightbox.caption : "",
+        label: typeof lightbox.label === "string" ? lightbox.label : "",
+      };
+    }
+    const rawSrc = typeof lightbox.src === "string" ? lightbox.src.trim() : "";
+    if (!rawSrc) return null;
+    const isBlobUrl = /^blob:/i.test(rawSrc) && !/[\u0000-\u001f\u007f\\]/.test(rawSrc);
+    const safeSrc = isBlobUrl
+      ? rawSrc
+      : (sanitizeMediaUrl(rawSrc, { allowDataImage: true }) ?? safeQuestionImageUrl(rawSrc, momentoOrigin)?.url ?? null);
+    if (!safeSrc) return null;
+    return {
+      kind: "image",
+      src: safeSrc,
+      alt: typeof lightbox.alt === "string" ? lightbox.alt : "",
+      caption: typeof lightbox.caption === "string" ? lightbox.caption : "",
+      label: typeof lightbox.label === "string" ? lightbox.label : "",
+    };
+  })();
+
+  const lightboxDialogEl = safeLightbox
+    ? jsx("dialog", {
+      ref: lightboxDialogRef,
+      className: "mo-preview-lightbox",
+      role: "dialog",
+      "aria-modal": "true",
+      "aria-label": safeLightbox.alt || safeLightbox.label || "Image preview",
+      "data-t3-pill-lightbox": "true",
+      onCancel: (event) => {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        setLightbox(null);
+      },
+      onKeyDown: handleContainerKeyDown,
+      onClick: (event) => {
+        event?.stopPropagation?.();
+        setLightbox(null);
+      },
+      children: jsx("div", {
+        className: "mo-preview-lightbox-card",
+        onClick: (event) => {
+          event?.stopPropagation?.();
+        },
+        children: [
+          jsx("button", {
+            ref: lightboxCloseBtnRef,
+            type: "button",
+            className: "mo-preview-lightbox-close",
+            "aria-label": "Close preview",
+            title: "Close",
+            onClick: (event) => {
+              event?.stopPropagation?.();
+              setLightbox(null);
+            },
+            children: "×",
+          }, "lb-close"),
+          ...(safeLightbox.kind === "html" && safeLightbox.html
+            ? [jsx("iframe", {
+              className: "mo-preview-lightbox-iframe",
+              srcDoc: safeLightbox.html,
+              sandbox: "",
+              title: safeLightbox.alt || safeLightbox.label || "Option preview",
+              style: safeLightbox.aspectRatio ? { aspectRatio: safeLightbox.aspectRatio } : undefined,
+            }, "lb-iframe")]
+            : [jsx("img", {
+              className: "mo-preview-lightbox-img",
+              src: safeLightbox.src,
+              alt: safeLightbox.alt || safeLightbox.label || "",
+            }, "lb-img")]),
+          ...(safeLightbox.caption
+            ? [jsx("div", {
+              className: "mo-preview-lightbox-caption",
+              children: safeLightbox.caption,
+            }, "lb-cap")]
+            : []),
+        ],
+      }, "lb-card"),
+    }, "pill-lightbox")
+    : null;
+
+  const portalTarget = typeof globalThis?.document !== "undefined" ? globalThis.document.body ?? null : null;
+  const renderedLightbox = lightboxDialogEl
+    ? (typeof createPortal === "function" && portalTarget
+      ? createPortal(lightboxDialogEl, portalTarget)
+      : lightboxDialogEl)
+    : null;
+
   return jsx("div", {
     className: `t3-native-bottom-pill${effectiveExpanded ? " is-expanded" : " is-collapsed"}`,
     "data-t3-native-bottom-pill": "true",
@@ -14187,65 +15083,7 @@ export function NativeBottomPill({
           jsx("span", { className: "t3-np-paused-reason", children: `Reason: ${pausedReason}` }, "reason"),
         ],
       }, "tooltip")] : []),
-      ...(lightbox
-        ? [jsx("dialog", {
-          ref: lightboxDialogRef,
-          className: "mo-preview-lightbox",
-          role: "dialog",
-          "aria-modal": "true",
-          "aria-label": lightbox.alt || lightbox.label || "Image preview",
-          "data-t3-pill-lightbox": "true",
-          onCancel: (event) => {
-            event?.preventDefault?.();
-            event?.stopPropagation?.();
-            setLightbox(null);
-          },
-          onKeyDown: handleContainerKeyDown,
-          onClick: (event) => {
-            event?.stopPropagation?.();
-            setLightbox(null);
-          },
-          children: jsx("div", {
-            className: "mo-preview-lightbox-card",
-            onClick: (event) => {
-              event?.stopPropagation?.();
-            },
-            children: [
-              jsx("button", {
-                ref: lightboxCloseBtnRef,
-                type: "button",
-                className: "mo-preview-lightbox-close",
-                "aria-label": "Close preview",
-                title: "Close",
-                onClick: (event) => {
-                  event?.stopPropagation?.();
-                  setLightbox(null);
-                },
-                children: "×",
-              }, "lb-close"),
-              ...(lightbox.kind === "html" && lightbox.html
-                ? [jsx("iframe", {
-                  className: "mo-preview-lightbox-iframe",
-                  srcDoc: lightbox.html,
-                  sandbox: "",
-                  title: lightbox.alt || lightbox.label || "Option preview",
-                  style: lightbox.aspectRatio ? { aspectRatio: lightbox.aspectRatio } : undefined,
-                }, "lb-iframe")]
-                : [jsx("img", {
-                  className: "mo-preview-lightbox-img",
-                  src: lightbox.src,
-                  alt: lightbox.alt || lightbox.label || "",
-                }, "lb-img")]),
-              ...(lightbox.caption
-                ? [jsx("div", {
-                  className: "mo-preview-lightbox-caption",
-                  children: lightbox.caption,
-                }, "lb-cap")]
-                : []),
-            ],
-          }, "lb-card"),
-        }, "pill-lightbox")]
-        : []),
+      ...(renderedLightbox ? [renderedLightbox] : []),
     ],
   });
 }

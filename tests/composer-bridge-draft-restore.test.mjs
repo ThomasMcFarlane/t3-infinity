@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createComposerBridge } from "../src/t3-composer-bridge.mjs";
+import { loadComposerDraft, persistComposerDraft } from "../src/voice-draft-persistence.mjs";
 
 function makeAsyncComposerEnv({ initialDraft = "", clearDelayMs = 45, chatKey = "hq0:t1" } = {}) {
   const sentMessages = [];
@@ -334,4 +335,33 @@ test("mo-ewlmz8 R2: cross-thread switch during in-flight, queued, or draft(appen
   const d4 = b4.draft({ targetChatKey: "hq0:t2", text: "note", mode: "append" });
   assert.equal(d4.ok, true);
   assert.equal(env4.composer.textContent, "hi\nnote");
+});
+
+test("mo-i9f54m R1 Minor: bridge.send clears persisted draft recovery when shouldRestore is false", async () => {
+  const data = new Map();
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: (k) => (data.has(k) ? data.get(k) : null),
+    setItem: (k, v) => { data.set(k, String(v)); },
+    removeItem: (k) => { data.delete(k); },
+    clear: () => { data.clear(); },
+  };
+  try {
+    persistComposerDraft("hq0:bridge-clear", "stale persisted draft", { storageImpl: globalThis.localStorage });
+    assert.equal(loadComposerDraft("hq0:bridge-clear", { storageImpl: globalThis.localStorage })?.text, "stale persisted draft");
+
+    const env = makeAsyncComposerEnv({ initialDraft: "", clearDelayMs: 25, chatKey: "hq0:bridge-clear" });
+    const bridge = createComposerBridge({ documentImpl: env.doc, windowImpl: env.win });
+
+    const res = await bridge.send({
+      targetChatKey: "hq0:bridge-clear",
+      text: "hello from bridge",
+      mode: "replace",
+      requestId: "bc-1",
+    });
+    assert.equal(res.ok, true);
+    assert.equal(loadComposerDraft("hq0:bridge-clear", { storageImpl: globalThis.localStorage }), null);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
 });

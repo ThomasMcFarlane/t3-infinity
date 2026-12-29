@@ -515,9 +515,11 @@ const listeners = new Set();
 // Explicit user actions bump hoverUserActionVersion and apply immediately.
 let hoverFrozen = false;
 let hoverUserActionVersion = 0;
+let hoverStateVersion = 0;
 let hoverFlushNonce = 0;
 let hoverDeferredDirty = false;
 let lastPartitionSnapshot = null;
+let lastPartitionState = null;
 let frozenPartitionSnapshot = null;
 let lastPendingKeysSnapshot = null;
 let frozenPendingKeysSnapshot = null;
@@ -526,8 +528,13 @@ export function isSidebarHoverFrozen() {
   return hoverFrozen;
 }
 
+export function getSidebarHoverVersion() {
+  return hoverStateVersion;
+}
+
 export function notifySidebarUserAction() {
   hoverUserActionVersion += 1;
+  hoverStateVersion += 1;
   frozenPartitionSnapshot = null;
   frozenPendingKeysSnapshot = null;
   hoverDeferredDirty = false;
@@ -537,9 +544,15 @@ export function setSidebarHoverFrozen(frozen) {
   const next = Boolean(frozen);
   if (hoverFrozen === next) return hoverFrozen;
   hoverFrozen = next;
+  hoverStateVersion += 1;
   if (hoverFrozen) {
     if (lastPartitionSnapshot && lastPartitionSnapshot.version === hoverUserActionVersion) {
       frozenPartitionSnapshot = lastPartitionSnapshot;
+    } else if (lastPartitionState && lastPartitionState.version === hoverUserActionVersion) {
+      const snap = capturePartitionSnapshot(lastPartitionState.result, lastPartitionState.getKey);
+      snap.requestKeys = lastPartitionState.requestKeys;
+      lastPartitionSnapshot = snap;
+      frozenPartitionSnapshot = snap;
     }
     if (lastPendingKeysSnapshot && lastPendingKeysSnapshot.version === hoverUserActionVersion) {
       frozenPendingKeysSnapshot = lastPendingKeysSnapshot;
@@ -684,12 +697,17 @@ export function reloadSidebarState() {
   knownOrchestratorKeys.clear();
   hoverFrozen = false;
   hoverUserActionVersion = 0;
+  hoverStateVersion = 0;
   hoverFlushNonce = 0;
   hoverDeferredDirty = false;
   lastPartitionSnapshot = null;
+  lastPartitionState = null;
   frozenPartitionSnapshot = null;
   lastPendingKeysSnapshot = null;
   frozenPendingKeysSnapshot = null;
+  lastAllThreadsIndex = null;
+  threadByKeyAllCache = null;
+  threadByKeyLoadedCache = null;
   for (const listener of listeners) listener();
   return state;
 }
@@ -1841,6 +1859,184 @@ export async function executeBulkContextMenuAction(actionId, {
 const DEFAULT_THREAD_KEY = (thread) => `${thread.environmentId}:${thread.id}`;
 const EMPTY_THREAD_MAP = new Map();
 let lastAllThreadsIndex = null;
+let threadByKeyAllCache = null;
+let threadByKeyLoadedCache = null;
+
+function updateIncrementalThreadMap(cache, threads, getKey) {
+  if (!Array.isArray(threads) || threads.length === 0) {
+    return {
+      threads: null,
+      getKey,
+      map: EMPTY_THREAD_MAP,
+      hasDuplicateKeys: false,
+    };
+  }
+  if (cache && cache.threads === threads && cache.getKey === getKey) {
+    return cache;
+  }
+  if (
+    cache
+    && cache.threads
+    && !cache.hasDuplicateKeys
+    && cache.getKey === getKey
+    && cache.threads.length === threads.length
+  ) {
+    const prev = cache.threads;
+    const changed = [];
+    let canIncrement = true;
+    for (let i = 0; i < threads.length; i += 1) {
+      const nextThread = threads[i];
+      const prevThread = prev[i];
+      if (nextThread === prevThread) continue;
+      if (!nextThread || !prevThread) {
+        canIncrement = false;
+        break;
+      }
+      const nextKey = getKey(nextThread);
+      const prevKey = getKey(prevThread);
+      if (nextKey !== prevKey) {
+        canIncrement = false;
+        break;
+      }
+      changed.push([nextKey, nextThread]);
+    }
+    if (canIncrement) {
+      const { map } = cache;
+      for (let i = 0; i < changed.length; i += 1) {
+        map.set(changed[i][0], changed[i][1]);
+      }
+      cache.threads = threads;
+      return cache;
+    }
+  }
+  const map = new Map();
+  let hasDuplicateKeys = false;
+  for (let i = 0; i < threads.length; i += 1) {
+    const thread = threads[i];
+    if (!thread) continue;
+    const key = getKey(thread);
+    if (map.has(key)) hasDuplicateKeys = true;
+    map.set(key, thread);
+  }
+  return {
+    threads,
+    getKey,
+    map,
+    hasDuplicateKeys,
+  };
+}
+
+/**
+ * Incremental lookup wrapper over `(allThreads, loadedThreads)` where `loadedThreads`
+ * overrides `allThreads` on key collisions. Avoids allocating an O(N) merged array
+ * and Map on every 1-shell WS delta while returning a fresh lightweight view object
+ * whenever either input array changes so React memo deps stay accurate.
+ */
+export function buildThreadByKeyMap(allThreads, loadedThreads, getKey = DEFAULT_THREAD_KEY) {
+  threadByKeyAllCache = updateIncrementalThreadMap(threadByKeyAllCache, allThreads, getKey);
+  threadByKeyLoadedCache = updateIncrementalThreadMap(threadByKeyLoadedCache, loadedThreads, getKey);
+  const allMap = threadByKeyAllCache.map;
+  const loadedMap = threadByKeyLoadedCache.map;
+  return {
+    get(key) {
+      return loadedMap.has(key) ? loadedMap.get(key) : allMap.get(key);
+    },
+    has(key) {
+      return loadedMap.has(key) || allMap.has(key);
+    },
+  };
+}
+
+const sectionsLayoutSigCache = new WeakMap();
+const sectionsAnimateSigCache = new WeakMap();
+const draftKeysSigCache = new WeakMap();
+const orchGroupsSigCache = new WeakMap();
+
+function getDraftKeysSignature(draftKeys) {
+  if (!draftKeys || typeof draftKeys !== "object") return "";
+  const cached = draftKeysSigCache.get(draftKeys);
+  if (cached !== undefined) return cached;
+  const sig = [...draftKeys].sort().join(",");
+  draftKeysSigCache.set(draftKeys, sig);
+  return sig;
+}
+
+function collectVisibleChildKeysFlat(children, out) {
+  if (!Array.isArray(children) || children.length === 0) return;
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
+    if (!child) continue;
+    out.push(child.key);
+    if (Array.isArray(child.visibleChildren) && child.visibleChildren.length > 0) {
+      collectVisibleChildKeysFlat(child.visibleChildren, out);
+    }
+  }
+}
+
+export function getOrchestratorGroupsLayoutSignature(orchestratorGroupsByKey) {
+  if (!orchestratorGroupsByKey || typeof orchestratorGroupsByKey !== "object") return "";
+  const cached = orchGroupsSigCache.get(orchestratorGroupsByKey);
+  if (cached !== undefined) return cached;
+  const parts = [];
+  for (const g of orchestratorGroupsByKey.values()) {
+    parts.push(`${g.key}:${g.children.length}:${g.expanded}:${g.subagentsExpanded}`);
+    collectVisibleChildKeysFlat(g.visibleChildren, parts);
+  }
+  const sig = parts.join("\n");
+  orchGroupsSigCache.set(orchestratorGroupsByKey, sig);
+  return sig;
+}
+
+export function getTrialLayoutSignature(trialSections, trialDraftKeys, trialOrchestratorGroupsByKey) {
+  let sectionsSig = "";
+  if (trialSections && typeof trialSections === "object") {
+    sectionsSig = sectionsLayoutSigCache.get(trialSections);
+    if (sectionsSig === undefined) {
+      sectionsSig = [
+        trialSections.hoverFlushNonce ?? 0,
+        trialSections.multiSelectMode ? 1 : 0,
+        JSON.stringify(trialSections.selectedThreadKeys ?? []),
+        JSON.stringify(trialSections.customGroups),
+        JSON.stringify(trialSections.order),
+        JSON.stringify(trialSections.pinnedGroups),
+        JSON.stringify(trialSections.pinnedThreads),
+        JSON.stringify(trialSections.threadOrder),
+        JSON.stringify(trialSections.sectionSortModes),
+      ].join("\0");
+      sectionsLayoutSigCache.set(trialSections, sectionsSig);
+    }
+  }
+  const draftSig = getDraftKeysSignature(trialDraftKeys);
+  const orchSig = getOrchestratorGroupsLayoutSignature(trialOrchestratorGroupsByKey);
+  return `${draftSig}\0${sectionsSig}\0${orchSig}`;
+}
+
+export function getTrialLayoutAnimateSignature(trialSections, trialDraftKeys) {
+  let sectionsSig = "";
+  if (trialSections && typeof trialSections === "object") {
+    sectionsSig = sectionsAnimateSigCache.get(trialSections);
+    if (sectionsSig === undefined) {
+      sectionsSig = [
+        trialSections.hoverFlushNonce ?? 0,
+        trialSections.multiSelectMode ? 1 : 0,
+        JSON.stringify(trialSections.selectedThreadKeys ?? []),
+        JSON.stringify(trialSections.expanded),
+        JSON.stringify(trialSections.pinnedGroups),
+        JSON.stringify(trialSections.orchestratorExpanded),
+        JSON.stringify(trialSections.subagentsExpanded),
+        JSON.stringify(trialSections.compactSections),
+        JSON.stringify(trialSections.hideWhenEmpty),
+        JSON.stringify(trialSections.hideOrchestratorSuffix),
+        JSON.stringify(trialSections.sectionInputLevels),
+        JSON.stringify(trialSections.customGroupIcons),
+        JSON.stringify(trialSections.sectionSortModes),
+      ].join(":");
+      sectionsAnimateSigCache.set(trialSections, sectionsSig);
+    }
+  }
+  const draftSig = getDraftKeysSignature(trialDraftKeys);
+  return `${draftSig}:${sectionsSig}`;
+}
 
 function buildAllThreadsIndex(allThreads, getKey) {
   if (!Array.isArray(allThreads) || allThreads.length === 0) {
@@ -1848,6 +2044,9 @@ function buildAllThreadsIndex(allThreads, getKey) {
       allListByKey: EMPTY_THREAD_MAP,
       inboxByKey: EMPTY_THREAD_MAP,
       parentedByKey: EMPTY_THREAD_MAP,
+      entryByKey: EMPTY_THREAD_MAP,
+      entryByEnvThreadId: EMPTY_THREAD_MAP,
+      threadByIdOnly: EMPTY_THREAD_MAP,
     };
   }
   if (
@@ -1880,20 +2079,58 @@ function buildAllThreadsIndex(allThreads, getKey) {
         canIncrement = false;
         break;
       }
-      changed.push([nextKey, nextThread]);
+      changed.push([nextKey, nextThread, prevThread]);
     }
     if (canIncrement) {
-      const { allListByKey, inboxByKey, parentedByKey } = lastAllThreadsIndex;
+      const {
+        allListByKey,
+        inboxByKey,
+        parentedByKey,
+        entryByKey,
+        entryByEnvThreadId,
+        threadByIdOnly,
+      } = lastAllThreadsIndex;
       for (let i = 0; i < changed.length; i += 1) {
-        const [key, thread] = changed[i];
+        const [key, thread, prevThread] = changed[i];
+        const prevEt = prevThread?.environmentId && prevThread?.id
+          ? `${prevThread.environmentId}:${prevThread.id}`
+          : null;
+        const prevIdOnly = !prevThread?.environmentId && prevThread?.id
+          ? String(prevThread.id)
+          : null;
         if (!isArchivedThread(thread)) {
           allListByKey.set(key, thread);
+          const entry = { key, thread };
+          entryByKey.set(key, entry);
+          const nextEt = thread.environmentId && thread.id
+            ? `${thread.environmentId}:${thread.id}`
+            : null;
+          if (prevEt && prevEt !== nextEt && entryByEnvThreadId.get(prevEt)?.key === key) {
+            entryByEnvThreadId.delete(prevEt);
+          }
+          if (nextEt) {
+            entryByEnvThreadId.set(nextEt, entry);
+          }
+          const nextIdOnly = !thread.environmentId && thread.id ? String(thread.id) : null;
+          if (prevIdOnly && prevIdOnly !== nextIdOnly && threadByIdOnly.get(prevIdOnly) === prevThread) {
+            threadByIdOnly.delete(prevIdOnly);
+          }
+          if (nextIdOnly) {
+            threadByIdOnly.set(nextIdOnly, thread);
+          }
           if (isInboxThread(thread)) inboxByKey.set(key, thread);
           else inboxByKey.delete(key);
           if (getDirectParentLookupKeys(thread).length > 0) parentedByKey.set(key, thread);
           else parentedByKey.delete(key);
         } else {
           allListByKey.delete(key);
+          entryByKey.delete(key);
+          if (prevEt && entryByEnvThreadId.get(prevEt)?.key === key) {
+            entryByEnvThreadId.delete(prevEt);
+          }
+          if (prevIdOnly && threadByIdOnly.get(prevIdOnly) === prevThread) {
+            threadByIdOnly.delete(prevIdOnly);
+          }
           inboxByKey.delete(key);
           parentedByKey.delete(key);
         }
@@ -1905,6 +2142,9 @@ function buildAllThreadsIndex(allThreads, getKey) {
   const allListByKey = new Map();
   const inboxByKey = new Map();
   const parentedByKey = new Map();
+  const entryByKey = new Map();
+  const entryByEnvThreadId = new Map();
+  const threadByIdOnly = new Map();
   const seenKeys = new Set();
   let hasDuplicateKeys = false;
   for (let i = 0; i < allThreads.length; i += 1) {
@@ -1913,14 +2153,23 @@ function buildAllThreadsIndex(allThreads, getKey) {
     const key = getKey(thread);
     if (seenKeys.has(key)) hasDuplicateKeys = true;
     else seenKeys.add(key);
+    const et = thread.environmentId && thread.id ? `${thread.environmentId}:${thread.id}` : null;
+    const idOnly = !thread.environmentId && thread.id ? String(thread.id) : null;
     if (!isArchivedThread(thread)) {
       allListByKey.set(key, thread);
+      const entry = { key, thread };
+      entryByKey.set(key, entry);
+      if (et) entryByEnvThreadId.set(et, entry);
+      if (idOnly) threadByIdOnly.set(idOnly, thread);
       if (isInboxThread(thread)) inboxByKey.set(key, thread);
       else inboxByKey.delete(key);
       if (getDirectParentLookupKeys(thread).length > 0) parentedByKey.set(key, thread);
       else parentedByKey.delete(key);
     } else {
       allListByKey.delete(key);
+      entryByKey.delete(key);
+      if (et && entryByEnvThreadId.get(et)?.key === key) entryByEnvThreadId.delete(et);
+      if (idOnly) threadByIdOnly.delete(idOnly);
       inboxByKey.delete(key);
       parentedByKey.delete(key);
     }
@@ -1931,6 +2180,9 @@ function buildAllThreadsIndex(allThreads, getKey) {
     allListByKey,
     inboxByKey,
     parentedByKey,
+    entryByKey,
+    entryByEnvThreadId,
+    threadByIdOnly,
     hasDuplicateKeys,
   };
   return lastAllThreadsIndex;
@@ -3713,7 +3965,14 @@ export function partitionSidebarThreads({
   const rawPendingSet = new Set(pendingKeys);
   // Upstream section lists can lag the unfiltered snapshot. They supply
   // ordering and section membership, never permission to revive a removed row.
-  const { allListByKey, inboxByKey, parentedByKey } = buildAllThreadsIndex(allThreads, getKey);
+  const {
+    allListByKey,
+    inboxByKey,
+    parentedByKey,
+    entryByKey,
+    entryByEnvThreadId,
+    threadByIdOnly,
+  } = buildAllThreadsIndex(allThreads, getKey);
   if (Array.isArray(allThreads)) {
     for (const key of rawPendingSet) {
       if (!allListByKey.has(key)) rawPendingSet.delete(key);
@@ -3842,6 +4101,23 @@ export function partitionSidebarThreads({
 
   const candidateByKey = new Map();
   const candidatePoolSectionByKey = new Map();
+  let candidateDiffLookup = null;
+  const recordCandidateDiff = (key, thread) => {
+    if (allListByKey.get(key) === thread) return;
+    if (!candidateDiffLookup) candidateDiffLookup = new Map();
+    const entry = { key, thread };
+    candidateDiffLookup.set(key, entry);
+    if (thread?.environmentId && thread?.id) {
+      candidateDiffLookup.set(`${thread.environmentId}:${thread.id}`, entry);
+    }
+  };
+  const lookupAncestorEntry = (pk) => {
+    if (candidateDiffLookup) {
+      const diff = candidateDiffLookup.get(pk);
+      if (diff) return diff;
+    }
+    return entryByKey.get(pk) ?? entryByEnvThreadId.get(pk) ?? null;
+  };
   for (const [poolSection, list] of [
     ["active", activePool],
     ["working", workingList],
@@ -3854,6 +4130,7 @@ export function partitionSidebarThreads({
       if (key === inboxKey || candidateByKey.has(key)) continue;
       candidateByKey.set(key, thread);
       candidatePoolSectionByKey.set(key, poolSection);
+      recordCandidateDiff(key, thread);
     }
   }
   // Include pending threads that only exist in allThreads (e.g. subagents or threads outside active lists)
@@ -3995,19 +4272,6 @@ export function partitionSidebarThreads({
       }
     }
 
-    const preAncestorLookup = new Map();
-    for (const [k, t] of allListByKey.entries()) {
-      preAncestorLookup.set(k, { key: k, thread: t });
-      if (t?.environmentId && t?.id) {
-        preAncestorLookup.set(`${t.environmentId}:${t.id}`, { key: k, thread: t });
-      }
-    }
-    for (const [k, t] of candidateByKey.entries()) {
-      preAncestorLookup.set(k, { key: k, thread: t });
-      if (t?.environmentId && t?.id) {
-        preAncestorLookup.set(`${t.environmentId}:${t.id}`, { key: k, thread: t });
-      }
-    }
     for (const startKey of rawPendingSet) {
       if (startKey === inboxKey) continue;
       const startAssigned = assignments[startKey];
@@ -4034,7 +4298,7 @@ export function partitionSidebarThreads({
         if (!parentLookupKeys.length) break;
         let parentEntry = null;
         for (const pk of parentLookupKeys) {
-          const found = preAncestorLookup.get(pk);
+          const found = lookupAncestorEntry(pk);
           if (!found || visited.has(found.key)) continue;
           parentEntry = found;
           break;
@@ -4224,19 +4488,6 @@ export function partitionSidebarThreads({
   // terminal/parked sections (Settled/Snoozed), or sections ranked above Pending stay put.
   const pendingRank = effectiveOrder.indexOf("pending");
   if (pendingRank >= 0 && placedPendingKeys.size > 0) {
-    const ancestorLookup = new Map();
-    for (const [k, t] of allListByKey.entries()) {
-      ancestorLookup.set(k, { key: k, thread: t });
-      if (t?.environmentId && t?.id) {
-        ancestorLookup.set(`${t.environmentId}:${t.id}`, { key: k, thread: t });
-      }
-    }
-    for (const [k, t] of candidateByKey.entries()) {
-      ancestorLookup.set(k, { key: k, thread: t });
-      if (t?.environmentId && t?.id) {
-        ancestorLookup.set(`${t.environmentId}:${t.id}`, { key: k, thread: t });
-      }
-    }
     const promotedToPendingKeys = new Set();
     for (const startKey of [...placedPendingKeys]) {
       let cursor = candidateByKey.get(startKey) ?? allListByKey.get(startKey);
@@ -4253,7 +4504,7 @@ export function partitionSidebarThreads({
         if (!parentLookupKeys.length) break;
         let parentEntry = null;
         for (const pk of parentLookupKeys) {
-          const found = ancestorLookup.get(pk);
+          const found = lookupAncestorEntry(pk);
           if (!found) continue;
           if (visited.has(found.key)) {
             hitCycle = true;
@@ -4667,20 +4918,14 @@ export function partitionSidebarThreads({
     let inCycle = false;
     const firstParentKeys = getDirectParentLookupKeys(single.thread);
     if (firstParentKeys.length > 0) {
-      const allLookup = new Map();
       const keyOf = (t) => (t.environmentId && t.id ? `${t.environmentId}:${t.id}` : String(t.id ?? ""));
-      for (const t of allListByKey.values()) {
-        if (!t) continue;
-        const k = keyOf(t);
-        if (k) allLookup.set(k, t);
-      }
       let cur = single.thread;
       const seen = new Set([single.key]);
       for (let depth = 0; depth < 16 && cur; depth++) {
         const parentKeys = depth === 0 ? firstParentKeys : getDirectParentLookupKeys(cur);
         let nextParent = null;
         for (const pk of parentKeys) {
-          const candidate = allLookup.get(pk) ?? null;
+          const candidate = entryByEnvThreadId.get(pk)?.thread ?? threadByIdOnly.get(pk) ?? null;
           if (candidate) {
             const ck = keyOf(candidate);
             if (seen.has(ck)) {
@@ -5033,53 +5278,63 @@ export function partitionSidebarThreads({
     claimedKeys,
   };
 
-  const freshSnapshot = capturePartitionSnapshot(freshResult, getKey);
-  // Freeze ordering, but never retain a resolved request or its promoted
-  // ancestor. Rebase all shelves together when pending membership changes.
-  freshSnapshot.requestKeys = new Set(rawPendingSet);
-  if (hoverFrozen && frozenPartitionSnapshot && (
-    frozenPartitionSnapshot.requestKeys.size !== rawPendingSet.size ||
-    [...rawPendingSet].some(key => !frozenPartitionSnapshot.requestKeys.has(key))
-  )) {
-    frozenPartitionSnapshot = null;
-    frozenPendingKeysSnapshot = null;
-  }
   let outputResult = freshResult;
-  if (hoverFrozen && frozenPartitionSnapshot && frozenPartitionSnapshot.version === hoverUserActionVersion) {
-    if (freshSnapshot.signature !== frozenPartitionSnapshot.signature) {
-      hoverDeferredDirty = true;
+  if (hoverFrozen) {
+    const freshSnapshot = capturePartitionSnapshot(freshResult, getKey);
+    // Freeze ordering, but never retain a resolved request or its promoted
+    // ancestor. Rebase all shelves together when pending membership changes.
+    freshSnapshot.requestKeys = new Set(rawPendingSet);
+    if (frozenPartitionSnapshot && (
+      frozenPartitionSnapshot.requestKeys.size !== rawPendingSet.size ||
+      [...rawPendingSet].some(key => !frozenPartitionSnapshot.requestKeys.has(key))
+    )) {
+      frozenPartitionSnapshot = null;
+      frozenPendingKeysSnapshot = null;
     }
-    const liveByKey = new Map();
-    for (const key of freshResult.renderedThreadKeys) {
-      const fromAll = allListByKey.get(key);
-      if (fromAll) liveByKey.set(key, fromAll);
-    }
-    for (const list of [settledList, snoozedList, workingList, activePool]) {
-      if (!Array.isArray(list)) continue;
-      for (const thread of list) {
-        if (!thread) continue;
-        const key = getKey(thread);
-        if (freshResult.renderedThreadKeys.has(key)) liveByKey.set(key, thread);
+    if (frozenPartitionSnapshot && frozenPartitionSnapshot.version === hoverUserActionVersion) {
+      if (freshSnapshot.signature !== frozenPartitionSnapshot.signature) {
+        hoverDeferredDirty = true;
       }
-    }
-    outputResult = reconstructFrozenPartition(
-      frozenPartitionSnapshot,
-      freshResult,
-      liveByKey,
-      placedPendingKeys,
-      orchestratorExpanded,
-      subagentsExpanded,
-      routeKey,
-      getKey,
-      rawPendingSet,
-      draftKeySet,
-      sectionInputLevels,
-    );
-  } else {
-    lastPartitionSnapshot = freshSnapshot;
-    if (hoverFrozen) {
+      const liveByKey = new Map();
+      for (const key of freshResult.renderedThreadKeys) {
+        const fromAll = allListByKey.get(key);
+        if (fromAll) liveByKey.set(key, fromAll);
+      }
+      for (const list of [settledList, snoozedList, workingList, activePool]) {
+        if (!Array.isArray(list)) continue;
+        for (const thread of list) {
+          if (!thread) continue;
+          const key = getKey(thread);
+          if (freshResult.renderedThreadKeys.has(key)) liveByKey.set(key, thread);
+        }
+      }
+      outputResult = reconstructFrozenPartition(
+        frozenPartitionSnapshot,
+        freshResult,
+        liveByKey,
+        placedPendingKeys,
+        orchestratorExpanded,
+        subagentsExpanded,
+        routeKey,
+        getKey,
+        rawPendingSet,
+        draftKeySet,
+        sectionInputLevels,
+      );
+    } else {
+      lastPartitionSnapshot = freshSnapshot;
       frozenPartitionSnapshot = freshSnapshot;
     }
+  } else {
+    // Avoid O(N) snapshot allocation and JSON.stringify over all 5,500+ threads on
+    // every non-hovered render; materialize lazily only if hover-freeze is entered.
+    lastPartitionSnapshot = null;
+    lastPartitionState = {
+      version: hoverUserActionVersion,
+      result: freshResult,
+      getKey,
+      requestKeys: new Set(rawPendingSet),
+    };
   }
 
   // Refresh thread -> section index for right-click context menu lookup.

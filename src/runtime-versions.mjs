@@ -1633,11 +1633,12 @@ function resolveThreadEntry(snapshot, threadId, environmentId, nowMs = Date.now(
   }
   // Idle thread fallback: when a thread has no active pod in payload.threads
   // (e.g. completed/idle thread), expose its owning node's T3/Broker versions
-  // and disk telemetry ONLY when:
-  // (a) an authoritative source for that environment answered in the current (non-stale) snapshot,
+  // and disk telemetry when:
+  // (a) an authoritative source for that environment answered in the snapshot
+  //     (retained with stale=true on transient poll failure so cards do not blank),
   // (b) no live candidate was rejected on ownership/ambiguity, and
   // (c) the resolved owner node has a single unambiguous owner in nodeOwners.
-  if (target && !snapshot.stale && !liveResult.rejectedCandidate) {
+  if (target && !liveResult.rejectedCandidate) {
     const hasAuthoritativeSource = sources.some(
       (source) => source.primary === true
         || (Array.isArray(source.environments) && source.environments.some((env) => env.id === target)),
@@ -1682,7 +1683,7 @@ function resolveThreadEntry(snapshot, threadId, environmentId, nowMs = Date.now(
           },
           idle: true,
           receivedAtMs: snapshot.receivedAtMs ?? null,
-          stale: false,
+          stale: Boolean(snapshot.stale),
           threadStale: false,
           staleReason: null,
           lastError: snapshot.lastError ?? null,
@@ -1809,6 +1810,7 @@ export function createRuntimeVersionsStore({
         if (
           bucket.primary
           && hasConfiguredEnvironments
+          && allowedEnvIds.size > 0
           && entry.thread?.environmentId
           && !allowedEnvIds.has(entry.thread.environmentId)
         ) {
@@ -1866,16 +1868,22 @@ export function createRuntimeVersionsStore({
       const receivedAtMs = source.receivedAtMs ?? nowMs;
       for (const [id, thread] of Object.entries(source.payload?.threads ?? {})) {
         const existing = bucket.entries.get(id);
-        const mergedThread = existing
+        const reusedResources = Boolean(
+          existing
           && !hasTelemetry(thread)
           && hasTelemetry(existing.thread)
-          && (!thread.podName || !existing.thread.podName || thread.podName === existing.thread.podName)
+          && (!thread.podName || !existing.thread.podName || thread.podName === existing.thread.podName),
+        );
+        const mergedThread = reusedResources
           ? { ...thread, resources: existing.thread.resources }
           : thread;
+        const entryReceivedAtMs = reusedResources
+          ? (existing.receivedAtMs ?? receivedAtMs)
+          : receivedAtMs;
         setCachedEntry(bucket, id, {
           thread: mergedThread,
           latest: source.payload?.latest ?? existing?.latest ?? null,
-          receivedAtMs,
+          receivedAtMs: entryReceivedAtMs,
           lastSeenAtMs: receivedAtMs,
         });
       }
@@ -2152,10 +2160,10 @@ export function createRuntimeVersionsStore({
     }
   }
 
-  function setRemoteOrigins(values) {
+  function setRemoteOrigins(values, knownValues = undefined) {
     if (explicitCandidates.length) return;
     const next = remoteCandidates(values);
-    const nextKnown = extractKnownEnvironments(values);
+    const nextKnown = extractKnownEnvironments(knownValues !== undefined ? knownValues : values);
     if (nextKnown.length > 0 || next.some(c => c.environments?.length > 0)) {
       hasConfiguredEnvironments = true;
     }
@@ -2559,7 +2567,7 @@ function renderTooltipSummary(React, jsx, threadId, environmentId = null) {
   const hasVersions = Boolean(
     shortDigest || shortGuard || cliText || providerText || shortAis || nodeT3Version || nodeBrokerVersion,
   );
-  if (!hasVersions && allResourceItems.length === 0) return null;
+  if (!hasVersions && allResourceItems.length === 0 && !info.idle) return null;
 
   const chips = [];
   if (nodeT3Version) {
@@ -2613,16 +2621,17 @@ function renderTooltipSummary(React, jsx, threadId, environmentId = null) {
     }, "ais"));
   }
 
+  const showRuntimeHeader = hasVersions || Boolean(info.idle);
   const children = [
     jsx("div", {
       className: "t3-rt-tooltip-header",
       children: [
-        jsx("span", { className: "t3-rt-tooltip-title", children: hasVersions ? "Runtime" : "Resources" }, "title"),
+        jsx("span", { className: "t3-rt-tooltip-title", children: showRuntimeHeader ? "Runtime" : "Resources" }, "title"),
         jsx("span", {
           className: "t3-rt-tooltip-badges",
           children: [
             renderStaleWarningBadge(jsx, info, { compact: true }, "stale"),
-            hasVersions
+            showRuntimeHeader
               ? renderStatusBadge(jsx, status, true, "badge")
               : (thread.resources?.raised ? renderRaisedBadge(jsx, true, "raised") : null),
           ],
@@ -2705,13 +2714,26 @@ function useGrantClock(React, enabled) {
   React.useEffect(() => {
     if (!enabled) return undefined;
     const id = globalThis.setInterval(() => {
-      setTick((count) => count + 1);
+      if (typeof document === "undefined" || !document.hidden) {
+        setTick((count) => count + 1);
+      }
     }, GRANT_TICK_INTERVAL_MS);
     if (id && typeof id.unref === "function") {
       id.unref();
     }
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        setTick((count) => count + 1);
+      }
+    };
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
     return () => {
       globalThis.clearInterval(id);
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
     };
   }, [enabled]);
   return Date.now();

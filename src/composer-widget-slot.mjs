@@ -40,6 +40,7 @@ import {
   extractMomentoOriginFromWidget,
   isMomentoBottomPillWidget,
   publishHostQuestionSync,
+  resolveContextProjectIconUrl,
 } from "./momento-api-client.mjs";
 import {
   NativeBottomPill,
@@ -925,6 +926,17 @@ function sameStringRecord(nextRecord, prevRecord) {
   return true;
 }
 
+function sameStringArray(nextArr, prevArr) {
+  if (nextArr === prevArr) return true;
+  if (!Array.isArray(nextArr) || !Array.isArray(prevArr) || nextArr.length !== prevArr.length) {
+    return false;
+  }
+  for (let i = 0; i < nextArr.length; i += 1) {
+    if (nextArr[i] !== prevArr[i]) return false;
+  }
+  return true;
+}
+
 export function buildProjectIconsMetadata(
   projects,
   {
@@ -943,12 +955,83 @@ export function buildProjectIconsMetadata(
 
   const list = Array.isArray(projects) ? projects : [];
   const resolvedEntries = [];
+  // Unified bare-name owner index spanning both repo basenames and display titles
+  // so cross-channel collisions (e.g. Dyn/website titled Site vs Tho/web titled website)
+  // are flagged as ambiguous and never leak icons across orgs.
+  const bareNameOwners = new Map();
+  const slugParent = new Map();
+
+  const findSlugRoot = (slug) => {
+    if (!slugParent.has(slug)) slugParent.set(slug, slug);
+    let root = slug;
+    while (slugParent.get(root) !== root) root = slugParent.get(root);
+    let cur = slug;
+    while (cur !== root) {
+      const next = slugParent.get(cur);
+      slugParent.set(cur, root);
+      cur = next;
+    }
+    return root;
+  };
+  const unionSlugs = (a, b) => {
+    const ra = findSlugRoot(a);
+    const rb = findSlugRoot(b);
+    if (ra !== rb) slugParent.set(rb, ra);
+  };
+  const countDistinctOwners = (ownerSet) => {
+    if (!ownerSet || ownerSet.size <= 1) return ownerSet?.size ?? 0;
+    const roots = new Set();
+    for (const owner of ownerSet) {
+      roots.add(findSlugRoot(owner));
+      if (roots.size > 1) return roots.size;
+    }
+    return roots.size;
+  };
+
+  const addBareNameOwner = (name, ownerKey) => {
+    if (!name || !ownerKey) return;
+    const trimmedName = name.trim();
+    if (!trimmedName || trimmedName.includes("/")) return;
+    const lowerKey = trimmedName.toLowerCase();
+    let set = bareNameOwners.get(lowerKey);
+    if (!set) {
+      set = new Set();
+      bareNameOwners.set(lowerKey, set);
+    }
+    set.add(ownerKey.toLowerCase());
+  };
+
+  const trimmedActiveKey = typeof activeProjectKey === "string" && activeProjectKey.trim()
+    ? activeProjectKey.trim()
+    : null;
+  if (trimmedActiveKey) {
+    if (typeof activeProjectName === "string") {
+      addBareNameOwner(activeProjectName, trimmedActiveKey);
+    }
+    const slashIdx = trimmedActiveKey.lastIndexOf("/");
+    if (slashIdx > 0 && slashIdx < trimmedActiveKey.length - 1) {
+      addBareNameOwner(trimmedActiveKey.slice(slashIdx + 1), trimmedActiveKey);
+    }
+  }
 
   for (const project of list) {
     if (!project || typeof project !== "object") continue;
     const slugs = repoSlugsForProjectEntry(project);
+    const lowerSlugs = slugs.map((slug) => slug.toLowerCase());
+    for (let i = 1; i < lowerSlugs.length; i += 1) {
+      unionSlugs(lowerSlugs[0], lowerSlugs[i]);
+    }
     const projectName = typeof project.title === "string" && project.title.trim() ? project.title.trim() : null;
     const projectKey = slugs[0] ?? projectName ?? null;
+    if (slugs[0]) {
+      const slashIdx = slugs[0].lastIndexOf("/");
+      if (slashIdx > 0 && slashIdx < slugs[0].length - 1) {
+        addBareNameOwner(slugs[0].slice(slashIdx + 1), slugs[0]);
+      }
+    }
+    if (projectName && projectKey) {
+      addBareNameOwner(projectName, projectKey);
+    }
     const iconUrl = resolveProjectEntryIconUrl(project, { faviconCache, resolvedFavicons, hostOrigin });
     if (project.id) {
       const metaEntry = { projectKey, projectName, projectIconUrl: iconUrl };
@@ -963,6 +1046,13 @@ export function buildProjectIconsMetadata(
     }
   }
 
+  const isAmbiguousBareName = (name) => {
+    if (typeof name !== "string") return false;
+    const trimmed = name.trim();
+    if (!trimmed || trimmed.includes("/")) return false;
+    return countDistinctOwners(bareNameOwners.get(trimmed.toLowerCase())) > 1;
+  };
+
   // Pass 1: primary canonical owner/repo slug always wins (avoid duplicating
   // multi-KB icon URIs across secondary aliases).
   for (const entry of resolvedEntries) {
@@ -974,9 +1064,11 @@ export function buildProjectIconsMetadata(
     }
   }
 
-  // Pass 2: project display names fill any non-colliding key.
+  // Pass 2: unambiguous project display names fill any non-colliding key.
+  // Never register a bare name shared by multiple distinct org/repo projects
+  // across basenames or titles (e.g. DynacomSolutions/.cluster vs ThomasMcFarlane/.cluster).
   for (const entry of resolvedEntries) {
-    if (entry.projectName && isSafeMapKey(entry.projectName)) {
+    if (entry.projectName && isSafeMapKey(entry.projectName) && !isAmbiguousBareName(entry.projectName)) {
       if (!Object.prototype.hasOwnProperty.call(projectIcons, entry.projectName)) {
         projectIcons[entry.projectName] = entry.iconUrl;
         if (!projectIconsLower.has(entry.projectName.toLowerCase())) {
@@ -994,26 +1086,54 @@ export function buildProjectIconsMetadata(
   });
   if (!projectIconUrl && typeof activeProjectKey === "string" && activeProjectKey.trim()) {
     const trimmedKey = activeProjectKey.trim();
-    projectIconUrl = (Object.prototype.hasOwnProperty.call(projectIcons, trimmedKey) ? projectIcons[trimmedKey] : null)
-      ?? projectIconsLower.get(trimmedKey.toLowerCase())
-      ?? null;
+    if (!isAmbiguousBareName(trimmedKey)) {
+      projectIconUrl = (Object.prototype.hasOwnProperty.call(projectIcons, trimmedKey) ? projectIcons[trimmedKey] : null)
+        ?? projectIconsLower.get(trimmedKey.toLowerCase())
+        ?? null;
+    }
   }
   if (!projectIconUrl && typeof activeProjectName === "string" && activeProjectName.trim()) {
     const trimmedName = activeProjectName.trim();
-    projectIconUrl = (Object.prototype.hasOwnProperty.call(projectIcons, trimmedName) ? projectIcons[trimmedName] : null)
-      ?? projectIconsLower.get(trimmedName.toLowerCase())
-      ?? null;
+    if (!isAmbiguousBareName(trimmedName)) {
+      projectIconUrl = (Object.prototype.hasOwnProperty.call(projectIcons, trimmedName) ? projectIcons[trimmedName] : null)
+        ?? projectIconsLower.get(trimmedName.toLowerCase())
+        ?? null;
+    }
+  }
+
+  const ambiguousNamesSet = new Set();
+  const bareNameOwnersRecord = {};
+  let bareNameOwnerCount = 0;
+  for (const [nameLower, owners] of bareNameOwners.entries()) {
+    if (countDistinctOwners(owners) > 1) {
+      ambiguousNamesSet.add(nameLower);
+    } else if (owners.size > 0 && isSafeMapKey(nameLower)) {
+      const [firstOwner] = owners;
+      const canonicalOwner = findSlugRoot(firstOwner);
+      if (canonicalOwner) {
+        bareNameOwnersRecord[nameLower] = canonicalOwner;
+        bareNameOwnerCount += 1;
+      }
+    }
   }
 
   const normalizedHostOrigin = hostOrigin ?? null;
   let finalProjectIcons = iconCount > 0 ? projectIcons : null;
   let finalProjectMetaById = projectMetaById;
+  let finalAmbiguousProjectNames = ambiguousNamesSet.size > 0 ? [...ambiguousNamesSet].sort() : null;
+  let finalBareNameOwners = bareNameOwnerCount > 0 ? bareNameOwnersRecord : null;
   if (lastProjectIconsMetaState && lastProjectIconsMetaState.hostOrigin === normalizedHostOrigin) {
     if (sameProjectMetaById(projectMetaById, lastProjectIconsMetaState.projectMetaById)) {
       finalProjectMetaById = lastProjectIconsMetaState.projectMetaById;
     }
     if (sameStringRecord(finalProjectIcons, lastProjectIconsMetaState.projectIcons)) {
       finalProjectIcons = lastProjectIconsMetaState.projectIcons;
+    }
+    if (sameStringArray(finalAmbiguousProjectNames, lastProjectIconsMetaState.ambiguousProjectNames)) {
+      finalAmbiguousProjectNames = lastProjectIconsMetaState.ambiguousProjectNames;
+    }
+    if (sameStringRecord(finalBareNameOwners, lastProjectIconsMetaState.bareNameOwners)) {
+      finalBareNameOwners = lastProjectIconsMetaState.bareNameOwners;
     }
   }
   if (finalProjectIcons) {
@@ -1023,12 +1143,16 @@ export function buildProjectIconsMetadata(
     hostOrigin: normalizedHostOrigin,
     projectMetaById: finalProjectMetaById,
     projectIcons: finalProjectIcons,
+    ambiguousProjectNames: finalAmbiguousProjectNames,
+    bareNameOwners: finalBareNameOwners,
   };
 
   return {
     projectIconUrl: projectIconUrl ?? null,
     projectIcons: finalProjectIcons,
     projectMetaById: finalProjectMetaById,
+    ambiguousProjectNames: finalAmbiguousProjectNames,
+    bareNameOwners: finalBareNameOwners,
   };
 }
 
@@ -1294,6 +1418,29 @@ export function enrichHostApprovalsWithContext(approvals, context = {}) {
     : null;
   const activeProjectIconUrl = resolveEmbedSafeIconUrl(context?.projectIconUrl, hostOrigin);
 
+  const ambiguousProjectNames = context?.ambiguousProjectNames ?? null;
+  const bareNameOwners = context?.bareNameOwners ?? null;
+  const lookupMapIcon = (key, ownerContextKey = null) => {
+    if (!key || !projectIcons) return null;
+    if (
+      ownerContextKey?.includes("/")
+      && !key.includes("/")
+      && !Object.keys(projectIcons).some((k) => k.toLowerCase() === key.toLowerCase())
+    ) {
+      return null;
+    }
+    const ctx = {
+      ...(ownerContextKey ? { projectKey: ownerContextKey, ownerProjectKey: ownerContextKey } : {}),
+      projectIcons,
+      ...(ambiguousProjectNames ? { ambiguousProjectNames } : {}),
+      ...(bareNameOwners ? { bareNameOwners } : {}),
+    };
+    return resolveEmbedSafeIconUrl(
+      resolveContextProjectIconUrl(key, ctx, null, hostOrigin),
+      hostOrigin,
+    );
+  };
+
   return approvals.map((item) => {
     if (!item || typeof item !== "object") return item;
     const itemChatKey = typeof item.chatKey === "string" ? item.chatKey : null;
@@ -1319,12 +1466,16 @@ export function enrichHostApprovalsWithContext(approvals, context = {}) {
       (typeof item.projectName === "string" && item.projectName.trim() ? item.projectName.trim() : null)
       ?? threadProj?.projectName
       ?? (isSameChat ? activeProjectName : null);
+    const activeKeyMatches = !resolvedProjectKey
+      || (Boolean(activeProjectKey) && resolvedProjectKey.toLowerCase() === activeProjectKey.toLowerCase())
+      || (!activeProjectKey && !resolvedProjectKey.includes("/")
+        && (!activeProjectName || resolvedProjectKey.toLowerCase() === activeProjectName.toLowerCase()));
     const resolvedProjectIconUrl =
       resolveEmbedSafeIconUrl(item.projectIconUrl, hostOrigin)
       ?? resolveEmbedSafeIconUrl(threadProj?.projectIconUrl, hostOrigin)
-      ?? (resolvedProjectKey && projectIcons ? resolveEmbedSafeIconUrl(projectIcons[resolvedProjectKey], hostOrigin) : null)
-      ?? (resolvedProjectName && projectIcons ? resolveEmbedSafeIconUrl(projectIcons[resolvedProjectName], hostOrigin) : null)
-      ?? (isSameChat ? activeProjectIconUrl : null);
+      ?? (resolvedProjectKey ? lookupMapIcon(resolvedProjectKey) : null)
+      ?? (resolvedProjectName ? lookupMapIcon(resolvedProjectName, resolvedProjectKey) : null)
+      ?? (isSameChat && activeKeyMatches ? activeProjectIconUrl : null);
 
     if (
       resolvedTitle === (item.threadTitle ?? null)
@@ -4148,6 +4299,9 @@ function WarmEmbedOverlayItem({
               if (el.closest?.("[data-timeline-row-id]")) {
                 return false;
               }
+              if (el.closest?.('[data-t3-transcript-rail], [data-t3-card-host], [data-slot="scroll-area-thumb"], [data-t3-runtime-status], [data-t3-runtime-resources]')) {
+                return false;
+              }
               if (el.closest?.(".t3-composer-voice-dock, [data-t3-voice-status-docked]")) {
                 const attr = record?.type === "attributes" ? record.attributeName : null;
                 if (attr !== "data-voice-dock-active" && attr !== "data-voice-joined" && attr !== "data-voice-join-mode") {
@@ -5354,6 +5508,7 @@ function HostedInsetVoiceDock({
 export function ComposerWidgetSlot({
   React,
   jsx,
+  createPortal = null,
   chatKey = null,
   environmentId = null,
   threadId = null,
@@ -5781,6 +5936,8 @@ export function ComposerWidgetSlot({
     projectIconUrl,
     projectIconsSignature,
     projectMetaById,
+    ambiguousProjectNames,
+    bareNameOwners,
   } = useMemoHook(() => {
     const renderData = latestRenderDataRef.current;
     const meta = buildProjectIconsMetadata(renderData.projects, {
@@ -5804,6 +5961,8 @@ export function ComposerWidgetSlot({
       projectIconUrl: resolvedIconUrl,
       projectIconsSignature: serialiseStringRecordSignature(mergedIcons),
       projectMetaById: meta.projectMetaById,
+      ambiguousProjectNames: meta.ambiguousProjectNames ?? null,
+      bareNameOwners: meta.bareNameOwners ?? null,
     };
   }, [
     projects,
@@ -5908,6 +6067,8 @@ export function ComposerWidgetSlot({
     threadTitlesSignature,
     projectIcons,
     projectIconsSignature,
+    ...(ambiguousProjectNames ? { ambiguousProjectNames } : {}),
+    ...(bareNameOwners ? { bareNameOwners } : {}),
     threadProjectMeta,
     threadProjectMetaSignature,
     isThreadRunning: resolvedIsThreadRunning,
@@ -6200,6 +6361,7 @@ export function ComposerWidgetSlot({
       const nativeNode = jsx(NativeBottomPill, {
         React,
         jsx,
+        createPortal,
         widgetId,
         momentoOrigin: extractMomentoOriginFromWidget(widget),
         // Keep host work out of the shared context sent to embedded widgets.

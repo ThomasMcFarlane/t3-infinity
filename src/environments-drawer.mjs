@@ -935,6 +935,51 @@ export function createDrawerStateController(storage = null, key = STORAGE_KEY_OP
   };
 }
 
+function collectEnvironmentNodeCandidates(env, value) {
+  const target = env.entry?.target ?? env.target;
+  const label = env.label ?? env.environmentLabel ?? target?.label;
+  const nodeCandidates = new Set();
+  if (typeof label === "string" && label.trim()) {
+    nodeCandidates.add(label.trim().toLowerCase());
+  }
+  for (const candidate of extractHostnameNodeCandidates(value)) {
+    nodeCandidates.add(candidate);
+  }
+  if (typeof env.displayUrl === "string" && env.displayUrl.trim() && env.displayUrl.trim() !== value) {
+    for (const candidate of extractHostnameNodeCandidates(env.displayUrl)) {
+      nodeCandidates.add(candidate);
+    }
+  }
+  for (const altUrl of collectAlternateRouteUrls(env)) {
+    for (const candidate of extractHostnameNodeCandidates(altUrl)) {
+      nodeCandidates.add(candidate);
+    }
+  }
+  if (typeof target?.host === "string" && target.host.trim()) {
+    for (const candidate of extractHostnameNodeCandidates(target.host)) {
+      nodeCandidates.add(candidate);
+    }
+  }
+  return [...nodeCandidates];
+}
+
+// Collect enabled environments (including local/primary) so cluster-wide
+// payloads can map idle threads on any enabled environment to its owner node.
+export function knownEnvironmentEntries(environments, getPreparedConnection = null) {
+  const entries = [];
+  for (const env of Array.isArray(environments) ? environments : []) {
+    if (!isEnvironmentEnabled(env)) continue;
+    const value = resolveEnvironmentHttpUrl(env, getPreparedConnection);
+    const environmentId = env.environmentId ?? env.id ?? env.entry?.environmentId;
+    if (!environmentId) continue;
+    entries.push({
+      environmentId,
+      nodes: collectEnvironmentNodeCandidates(env, value),
+    });
+  }
+  return entries;
+}
+
 // Collect enabled remote environments for the runtime-versions store.
 // Connected HTTP origins are polled directly; Relay/SSH and disconnected
 // enabled remote environments still register `{ environmentId, nodes }` so
@@ -944,36 +989,12 @@ export function connectedOrigins(environments, primaryEnvironmentId, getPrepared
   for (const env of Array.isArray(environments) ? environments : []) {
     if (!isEnvironmentEnabled(env) || isLocalEnvironmentEntry(env, primaryEnvironmentId)) continue;
     const connected = getEnvironmentConnectionStatus(env).connected;
-    const target = env.entry?.target ?? env.target;
     const value = resolveEnvironmentHttpUrl(env, getPreparedConnection);
     const environmentId = env.environmentId ?? env.id ?? env.entry?.environmentId;
-    const label = env.label ?? env.environmentLabel ?? target?.label;
-    const nodeCandidates = new Set();
-    if (typeof label === "string" && label.trim()) {
-      nodeCandidates.add(label.trim().toLowerCase());
-    }
-    for (const candidate of extractHostnameNodeCandidates(value)) {
-      nodeCandidates.add(candidate);
-    }
-    if (typeof env.displayUrl === "string" && env.displayUrl.trim() && env.displayUrl.trim() !== value) {
-      for (const candidate of extractHostnameNodeCandidates(env.displayUrl)) {
-        nodeCandidates.add(candidate);
-      }
-    }
-    for (const altUrl of collectAlternateRouteUrls(env)) {
-      for (const candidate of extractHostnameNodeCandidates(altUrl)) {
-        nodeCandidates.add(candidate);
-      }
-    }
-    if (typeof target?.host === "string" && target.host.trim()) {
-      for (const candidate of extractHostnameNodeCandidates(target.host)) {
-        nodeCandidates.add(candidate);
-      }
-    }
     origins.push({
       origin: connected ? value : "",
       environmentId,
-      nodes: [...nodeCandidates],
+      nodes: collectEnvironmentNodeCandidates(env, value),
     });
   }
   return origins;
@@ -1024,10 +1045,11 @@ export function createRuntimeVersionsTelemetryAdapter(
         ? getPreparedConnectionOverride
         : getPreparedConnection;
       const entries = connectedOrigins(environments, primaryEnvironmentId, preparedFn);
+      const knownEntries = knownEnvironmentEntries(environments, preparedFn);
       if (typeof rtStore.setRemoteOrigins === "function") {
-        rtStore.setRemoteOrigins(entries);
+        rtStore.setRemoteOrigins(entries, knownEntries);
       } else if (typeof rtStore.setKnownEnvironments === "function") {
-        rtStore.setKnownEnvironments(entries);
+        rtStore.setKnownEnvironments(knownEntries);
       }
     },
     getSnapshot() {

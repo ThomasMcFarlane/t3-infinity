@@ -184,18 +184,10 @@
 .t3-native-bottom-pill .ast-shell.is-collapsing > .ast-panel {
   animation: none;
   pointer-events: none;
-  opacity: 0;
-  max-height: 0;
-  padding-top: 0;
-  padding-bottom: 0;
-  border-bottom-width: 0;
+  max-height: var(--ast-collapse-height, var(--ast-expand-max-height, 208px));
   overflow: hidden;
   transform-origin: bottom center;
-  transition:
-    max-height 120ms cubic-bezier(0.4, 0, 1, 1),
-    padding-top 120ms cubic-bezier(0.4, 0, 1, 1),
-    padding-bottom 120ms cubic-bezier(0.4, 0, 1, 1),
-    opacity 100ms ease-in;
+  transition: none;
 }
 
 .t3-native-bottom-pill .ast-shell.is-collapsing.is-closing-y > .ast-panel {
@@ -1662,7 +1654,20 @@
   transform: scale(1.04);
 }
 
+.mo-preview-lightbox,
 .t3-native-bottom-pill .mo-preview-lightbox {
+  color-scheme: light;
+  --ast-card: var(--bg-elevated, var(--card, var(--background, #ffffff)));
+  --ast-text: var(--text, var(--foreground, #18181b));
+  --ast-muted: var(--text-muted, var(--muted-foreground, #71717a));
+  --ast-fill: var(--bg-hover, var(--accent, var(--muted, var(--secondary, color-mix(in srgb, var(--ast-text) 6%, var(--ast-card))))));
+  --ast-hair: var(--border, #e4e4e7);
+  --ast-hair-strong: color-mix(in srgb, var(--ast-text) 20%, var(--ast-card));
+  --ast-shadow-open: var(--shadow-2, 0 12px 30px rgba(0, 0, 0, 0.12));
+  --ast-font: var(
+    --font-sans,
+    var(--font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif)
+  );
   position: fixed;
   inset: 0;
   z-index: 9999;
@@ -1677,15 +1682,43 @@
   align-items: center;
   justify-content: center;
   padding: 20px;
-  color: inherit;
+  font-family: var(--ast-font);
+  color: var(--ast-text);
   background: rgba(0, 0, 0, 0.78);
   backdrop-filter: blur(4px);
 }
 
+:root.dark .mo-preview-lightbox,
+:root[data-theme="dark"] .mo-preview-lightbox,
+.dark .mo-preview-lightbox,
+[data-theme="dark"] .mo-preview-lightbox {
+  color-scheme: dark;
+  --ast-card: var(--bg-elevated, var(--card, var(--background, #18181b)));
+  --ast-text: var(--text, var(--foreground, #f4f4f5));
+  --ast-muted: var(--text-muted, var(--muted-foreground, #a1a1aa));
+  --ast-fill: var(--bg-hover, var(--accent, var(--muted, var(--secondary, color-mix(in srgb, var(--ast-text) 8%, var(--ast-card))))));
+  --ast-hair: var(--border, #27272a);
+  --ast-hair-strong: color-mix(in srgb, var(--ast-text) 22%, var(--ast-card));
+  --ast-shadow-open: var(--shadow-2, 0 12px 30px rgba(0, 0, 0, 0.42));
+}
+
+:root[data-theme="light"] .mo-preview-lightbox,
+[data-theme="light"] .mo-preview-lightbox {
+  color-scheme: light;
+}
+
+.mo-preview-lightbox::backdrop,
 .t3-native-bottom-pill .mo-preview-lightbox::backdrop {
   background: transparent;
 }
 
+.mo-preview-lightbox *,
+.mo-preview-lightbox *::before,
+.mo-preview-lightbox *::after {
+  box-sizing: border-box;
+}
+
+.mo-preview-lightbox-card,
 .t3-native-bottom-pill .mo-preview-lightbox-card {
   position: relative;
   display: flex;
@@ -1703,6 +1736,7 @@
   overflow: hidden;
 }
 
+.mo-preview-lightbox-close,
 .t3-native-bottom-pill .mo-preview-lightbox-close {
   position: absolute;
   top: 10px;
@@ -1724,10 +1758,12 @@
   cursor: pointer;
 }
 
+.mo-preview-lightbox-close:hover,
 .t3-native-bottom-pill .mo-preview-lightbox-close:hover {
   background: var(--ast-fill);
 }
 
+.mo-preview-lightbox-img,
 .t3-native-bottom-pill .mo-preview-lightbox-img {
   display: block;
   max-width: 100%;
@@ -1738,6 +1774,18 @@
   border-radius: 8px;
 }
 
+.mo-preview-lightbox-video,
+.t3-native-bottom-pill .mo-preview-lightbox-video {
+  display: block;
+  max-width: 100%;
+  max-height: calc(92vh - 76px);
+  width: auto;
+  height: auto;
+  border-radius: 8px;
+  background: #000;
+}
+
+.mo-preview-lightbox-iframe,
 .t3-native-bottom-pill .mo-preview-lightbox-iframe {
   display: block;
   width: min(86vw, 880px);
@@ -1750,6 +1798,17 @@
   background: var(--ast-card);
 }
 
+.mo-preview-lightbox-footer,
+.t3-native-bottom-pill .mo-preview-lightbox-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.mo-preview-lightbox-caption,
 .t3-native-bottom-pill .mo-preview-lightbox-caption {
   font-size: 12px;
   line-height: 1.4;
@@ -1757,6 +1816,29 @@
   text-align: center;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.mo-preview-lightbox-download,
+.t3-native-bottom-pill .mo-preview-lightbox-download {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--ast-hair-strong);
+  background: var(--ast-fill);
+  color: var(--ast-text);
+  font-size: 12px;
+  line-height: 1.25;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.mo-preview-lightbox-download:hover,
+.t3-native-bottom-pill .mo-preview-lightbox-download:hover {
+  filter: brightness(1.06);
 }
 
 .t3-native-bottom-pill .ast-qopt-rec {

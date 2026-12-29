@@ -76,10 +76,11 @@ test("mo-3k8x96: Desktop locks measured height on close so open question never j
     /\.ast-shell\.is-collapsing\.is-closing-y\s*>\s*\.ast-panel\s*\{[^}]*max-height:\s*var\(--ast-collapse-height,[^}]*transition:\s*none;/s,
   );
 
-  // JS measures rendered height onto --ast-collapse-height before setting closing-y
+  // JS locks measured height via --ast-collapse-height before setting closing-y
+  assert.match(mjs, /lockPreCloseHeight/);
   assert.match(
     mjs,
-    /getBoundingClientRect\?\.\(\)\.height[\s\S]{0,160}setProperty\?\.\("--ast-collapse-height",\s*`\$\{measuredHeight\}px`\)[\s\S]{0,200}setMotionStage\("closing-y"\)/,
+    /setProperty\?\.\("--ast-collapse-height",\s*`\$\{(?:height|measuredHeight)\}px`\)/,
   );
   // Clears --ast-collapse-height when returning to closed / opening
   assert.match(mjs, /removeProperty\?\.\("--ast-collapse-height"\)/);
@@ -115,4 +116,467 @@ test("mo-3k8x96: Desktop thread switch resets choreography cleanly without leavi
   )?.[1] ?? "";
   assert.match(threadSwitchBlock, /skipNextTransitionRef\.current\s*=\s*false;/);
   assert.doesNotMatch(threadSwitchBlock, /skipNextTransitionRef\.current\s*=\s*true;/);
+});
+
+// ---- Real rendered React/DOM choreography tests (mo-3k8x96) ----
+
+function makeChoreographyReact() {
+  const slots = [];
+  const layoutEffects = [];
+  const passiveEffects = [];
+  let idx = 0;
+  let layoutIdx = 0;
+  let passiveIdx = 0;
+
+  const scheduleEffect = (list, i, fn, deps) => {
+    const prev = list[i];
+    const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length
+      || deps.some((d, j) => !Object.is(d, prev.deps[j]));
+    if (changed) {
+      list[i] = { fn, deps, cleanup: prev?.cleanup ?? null, dirty: true };
+    }
+  };
+
+  const React = {
+    useState(init) {
+      const i = idx++;
+      if (!(i in slots)) {
+        slots[i] = typeof init === "function" ? init() : init;
+      }
+      const setter = (next) => {
+        slots[i] = typeof next === "function" ? next(slots[i]) : next;
+      };
+      return [slots[i], setter];
+    },
+    useRef(init) {
+      const i = idx++;
+      if (!(i in slots)) {
+        slots[i] = { current: init };
+      }
+      return slots[i];
+    },
+    useCallback(fn) {
+      return fn;
+    },
+    useMemo(fn) {
+      return fn();
+    },
+    useLayoutEffect(fn, deps) {
+      scheduleEffect(layoutEffects, layoutIdx++, fn, deps);
+    },
+    useEffect(fn, deps) {
+      scheduleEffect(passiveEffects, passiveIdx++, fn, deps);
+    },
+    useSyncExternalStore(_sub, getSnap) {
+      return getSnap();
+    },
+  };
+
+  return {
+    React,
+    reset() {
+      idx = 0;
+      layoutIdx = 0;
+      passiveIdx = 0;
+    },
+    flushLayout() {
+      for (const e of layoutEffects) {
+        if (e && e.dirty) {
+          e.cleanup?.();
+          e.dirty = false;
+          const cleanup = e.fn();
+          e.cleanup = typeof cleanup === "function" ? cleanup : null;
+        }
+      }
+    },
+    flushPassive() {
+      for (const e of passiveEffects) {
+        if (e && e.dirty) {
+          e.cleanup?.();
+          e.dirty = false;
+          const cleanup = e.fn();
+          e.cleanup = typeof cleanup === "function" ? cleanup : null;
+        }
+      }
+    },
+    cleanup() {
+      for (const e of [...layoutEffects, ...passiveEffects]) {
+        e?.cleanup?.();
+      }
+    },
+  };
+}
+
+const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+
+function findNode(node, predicate) {
+  if (!node || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findNode(child, predicate);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (predicate(node)) return node;
+  return findNode(node.props?.children, predicate);
+}
+
+function makeMockShell(getPanelHeight) {
+  const styleMap = new Map();
+  let lastClassName = "";
+  const panel = {
+    getBoundingClientRect() {
+      return { height: getPanelHeight(lastClassName, styleMap) };
+    },
+    get offsetHeight() {
+      return getPanelHeight(lastClassName, styleMap);
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const shell = {
+    style: {
+      setProperty(k, v) { styleMap.set(k, String(v)); },
+      getPropertyValue(k) { return styleMap.get(k) ?? ""; },
+      removeProperty(k) { styleMap.delete(k); },
+    },
+    querySelector(sel) {
+      if (sel === ".ast-panel") return panel;
+      return null;
+    },
+    querySelectorAll() { return []; },
+    get className() { return lastClassName; },
+    syncFromVNode(shellNode) {
+      lastClassName = shellNode?.props?.className ?? "";
+      if (typeof shellNode?.props?.ref === "function") {
+        shellNode.props.ref(shell);
+      } else if (shellNode?.props?.ref && typeof shellNode.props.ref === "object") {
+        shellNode.props.ref.current = shell;
+      }
+    },
+    getCollapseHeight() {
+      return styleMap.get("--ast-collapse-height") ?? "";
+    },
+  };
+  return shell;
+}
+
+function makeQuestion(id, index, threadKey = "hq0:thread-a") {
+  return {
+    id,
+    title: `Question ${index}`,
+    status: "open",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_key: threadKey,
+    prompts: [{ id: `p-${index}`, prompt: `Choose option for ${index}`, options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] }],
+    created_at: "2026-12-29T12:00:00Z",
+  };
+}
+
+test("mo-3k8x96: Rendered question detail (30 backing questions) locks 333px pre-close height and stays mounted until close finishes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { NativeBottomPill, PILL_STAGE_DURATION_MS } = await import("../src/native-bottom-pill.mjs");
+  const { React, reset, flushLayout, flushPassive, cleanup } = makeChoreographyReact();
+
+  const questions = Array.from({ length: 30 }, (_, i) => makeQuestion(`q-${i + 1}`, i + 1, "hq0:thread-a"));
+  const shell = makeMockShell((className, styleMap) => {
+    // Simulate real Firefox: once .is-collapsing applies without --ast-collapse-height,
+    // measuring the panel directly returns a snapped height (52px), NOT 333px.
+    if (className.includes("is-collapsing") && !styleMap.get("--ast-collapse-height")) {
+      return 52;
+    }
+    if (className.includes("is-wide")) return 333;
+    return 470;
+  });
+
+  const baseProps = {
+    React,
+    jsx,
+    momentoOrigin: "https://momento.dynacom.dev",
+    context: {
+      chatKey: "hq0:thread-a",
+      threadId: "thread-a",
+      environmentId: "hq0",
+      scope: "thread",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+    },
+    disableLiveUpdates: true,
+    initialQuestions: questions,
+    initialIssues: [],
+  };
+
+  let tree = null;
+  const render = (overrides = {}) => {
+    reset();
+    tree = NativeBottomPill({ ...baseProps, ...overrides });
+    const shellNode = findNode(tree, (n) => n.props?.className?.includes?.("ast-shell"));
+    if (shellNode) shell.syncFromVNode(shellNode);
+    return shellNode;
+  };
+  const commit = (overrides = {}) => {
+    const shellNode = render(overrides);
+    flushLayout();
+    flushPassive();
+    return shellNode;
+  };
+
+  try {
+    // Initial mount (closed)
+    commit();
+    // Open Needs you (input) tab -> list-first view with 30 questions
+    const inputTab = findNode(tree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+    assert.ok(inputTab, "input tab must render");
+    inputTab.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+    commit();
+    t.mock.timers.tick(PILL_STAGE_DURATION_MS);
+    commit();
+    t.mock.timers.tick(PILL_STAGE_DURATION_MS);
+    commit();
+    assert.ok(findNode(tree, (n) => n.props?.["data-t3-pill-questions-list"] === "true"), "opening input tab must show list first");
+
+    // Select question q-1 to open detail (333px tall)
+    const q1Row = findNode(tree, (n) => n.props?.["data-t3-pill-question-row"] === "q-1");
+    assert.ok(q1Row, "q-1 row must render");
+    q1Row.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+    const openShell = commit();
+    assert.equal(openShell.props["data-pill-stage"], "open");
+    assert.ok(findNode(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"), "question detail must be open");
+
+    // Toggle close by clicking active input tab
+    const activeInputTab = findNode(tree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+    activeInputTab.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+
+    // Pre-close height MUST be locked synchronously before .is-collapsing commits
+    assert.equal(shell.getCollapseHeight(), "333px", "must lock exact 333px pre-close height synchronously");
+
+    // Commit the closing frame (layout runs, then passive runs with SAME commit's closures!)
+    render();
+    flushLayout();
+    flushPassive();
+    const closingYShell = render();
+    assert.equal(closingYShell.props["data-pill-stage"], "closing-y");
+    assert.equal(shell.getCollapseHeight(), "333px", "must keep 333px --ast-collapse-height during closing-y");
+    assert.ok(closingYShell.props.className.includes("is-collapsing"));
+    assert.ok(closingYShell.props.className.includes("is-closing-y"));
+    assert.ok(
+      findNode(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"),
+      "question detail MUST remain mounted during closing-y",
+    );
+    assert.equal(
+      findNode(tree, (n) => n.props?.["data-t3-pill-questions-list"] === "true"),
+      null,
+      "30-question list MUST NOT replace open detail during closing-y",
+    );
+
+    // Advance to closing-x
+    t.mock.timers.tick(PILL_STAGE_DURATION_MS);
+    const closingXShell = commit();
+    assert.equal(closingXShell.props["data-pill-stage"], "closing-x");
+    assert.ok(
+      findNode(tree, (n) => n.props?.["data-t3-pill-question-detail"] === "true"),
+      "question detail MUST remain mounted during closing-x",
+    );
+    assert.equal(
+      findNode(tree, (n) => n.props?.["data-t3-pill-questions-list"] === "true"),
+      null,
+      "30-question list MUST NOT replace open detail during closing-x",
+    );
+
+    // Advance to closed
+    t.mock.timers.tick(PILL_STAGE_DURATION_MS);
+    const closedShell = commit();
+    assert.equal(closedShell.props["data-pill-stage"], "closed");
+    assert.equal(shell.getCollapseHeight(), "", "--ast-collapse-height must clear when closed");
+    assert.equal(findNode(tree, (n) => n.props?.["data-t3-pill-popover"] === "true"), null);
+
+    // Re-open input tab -> detail was cleared after close completed, so list renders first!
+    const reopenTab = findNode(tree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+    reopenTab.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+    commit();
+    assert.ok(
+      findNode(tree, (n) => n.props?.["data-t3-pill-questions-list"] === "true"),
+      "reopening input tab after close completed must show list first",
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test("mo-3k8x96: Rendered Working list locks exact 208px pre-close height without snapping to 20px", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { NativeBottomPill, PILL_STAGE_DURATION_MS } = await import("../src/native-bottom-pill.mjs");
+  const { React, reset, flushLayout, flushPassive, cleanup } = makeChoreographyReact();
+
+  const shell = makeMockShell((className, styleMap) => {
+    // Simulate real Firefox: once .is-collapsing applies without --ast-collapse-height,
+    // measuring the panel directly returns a snapped 20px instead of 208px.
+    if (className.includes("is-collapsing") && !styleMap.get("--ast-collapse-height")) {
+      return 20;
+    }
+    return 208;
+  });
+
+  const baseProps = {
+    React,
+    jsx,
+    momentoOrigin: "https://momento.dynacom.dev",
+    context: {
+      chatKey: "hq0:thread-working",
+      threadId: "thread-working",
+      environmentId: "hq0",
+      scope: "thread",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      isRunning: true,
+    },
+    disableLiveUpdates: true,
+    initialQuestions: [],
+    initialIssues: [
+      {
+        id: "mo-work-1",
+        title: "Working task",
+        status: "in_progress",
+        project_key: "ThomasMcFarlane/t3-infinity",
+        thread_key: "hq0:thread-working",
+      },
+    ],
+  };
+
+  let tree = null;
+  const render = (overrides = {}) => {
+    reset();
+    tree = NativeBottomPill({ ...baseProps, ...overrides });
+    const shellNode = findNode(tree, (n) => n.props?.className?.includes?.("ast-shell"));
+    if (shellNode) shell.syncFromVNode(shellNode);
+    return shellNode;
+  };
+  const commit = (overrides = {}) => {
+    const shellNode = render(overrides);
+    flushLayout();
+    flushPassive();
+    return shellNode;
+  };
+
+  try {
+    commit();
+    const ownTab = findNode(tree, (n) => n.props?.["data-t3-pill-tab"] === "own");
+    assert.ok(ownTab, "own (Working) tab must render");
+    ownTab.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+    commit();
+    t.mock.timers.tick(PILL_STAGE_DURATION_MS);
+    commit();
+    t.mock.timers.tick(PILL_STAGE_DURATION_MS);
+    const openShell = commit();
+    assert.equal(openShell.props["data-pill-stage"], "open");
+    assert.ok(openShell.props.className.includes("is-working-list"));
+
+    // Toggle close on active Working tab
+    const activeOwnTab = findNode(tree, (n) => n.props?.["data-t3-pill-tab"] === "own");
+    activeOwnTab.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+    assert.equal(shell.getCollapseHeight(), "208px", "must lock exact 208px Working list height before .is-collapsing");
+
+    render();
+    flushLayout();
+    flushPassive();
+    const closingYShell = render();
+    assert.equal(closingYShell.props["data-pill-stage"], "closing-y");
+    assert.equal(shell.getCollapseHeight(), "208px", "must keep 208px --ast-collapse-height during closing-y");
+
+    t.mock.timers.tick(PILL_STAGE_DURATION_MS);
+    const closingXShell = commit();
+    assert.equal(closingXShell.props["data-pill-stage"], "closing-x");
+
+    t.mock.timers.tick(PILL_STAGE_DURATION_MS);
+    const closedShell = commit();
+    assert.equal(closedShell.props["data-pill-stage"], "closed");
+    assert.equal(shell.getCollapseHeight(), "", "--ast-collapse-height must clear on close complete");
+  } finally {
+    cleanup();
+  }
+});
+
+test("mo-3k8x96: Thread switch clears in-flight close animation and locked height with global pill store", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { NativeBottomPill, PILL_STAGE_DURATION_MS } = await import("../src/native-bottom-pill.mjs");
+  const { React, reset, flushLayout, flushPassive, cleanup } = makeChoreographyReact();
+
+  const shell = makeMockShell((className) => (className.includes("is-wide") ? 333 : 208));
+  let tree = null;
+  const commit = (chatKey, questions) => {
+    reset();
+    tree = NativeBottomPill({
+      React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      context: {
+        chatKey,
+        threadId: chatKey.split(":").pop(),
+        environmentId: "hq0",
+        scope: "thread",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+      },
+      disableLiveUpdates: true,
+      initialQuestions: questions,
+      initialIssues: [],
+    });
+    const shellNode = findNode(tree, (n) => n.props?.className?.includes?.("ast-shell"));
+    if (shellNode) shell.syncFromVNode(shellNode);
+    flushLayout();
+    flushPassive();
+    return shellNode;
+  };
+
+  try {
+    const qA = [makeQuestion("qa-1", 1, "hq0:thread-switch-a")];
+    const qB = [makeQuestion("qb-1", 2, "hq0:thread-switch-b")];
+    commit("hq0:thread-switch-a", qA);
+    const tabA = findNode(tree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+    assert.ok(tabA, "input tab must render on thread A");
+    tabA.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+    commit("hq0:thread-switch-a", qA);
+    t.mock.timers.tick(PILL_STAGE_DURATION_MS);
+    commit("hq0:thread-switch-a", qA);
+    t.mock.timers.tick(PILL_STAGE_DURATION_MS);
+    commit("hq0:thread-switch-a", qA);
+
+    // Start closing on thread A
+    const closeTabA = findNode(tree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+    closeTabA.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+    assert.equal(shell.getCollapseHeight(), "208px");
+    commit("hq0:thread-switch-a", qA);
+
+    // Switch to thread B mid-close (voiceDockActive keeps the pill shell mounted across the switch)
+    const renderB = () => {
+      reset();
+      tree = NativeBottomPill({
+        React,
+        jsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        voiceDockActive: true,
+        context: {
+          chatKey: "hq0:thread-switch-b",
+          threadId: "thread-switch-b",
+          environmentId: "hq0",
+          scope: "thread",
+          projectKey: "ThomasMcFarlane/t3-infinity",
+        },
+        disableLiveUpdates: true,
+        initialQuestions: qB,
+        initialIssues: [],
+      });
+      const node = findNode(tree, (n) => n.props?.className?.includes?.("ast-shell"));
+      if (node) shell.syncFromVNode(node);
+      return node;
+    };
+    renderB();
+    flushLayout();
+    flushPassive();
+    const switched = renderB();
+    assert.ok(switched, "thread B shell should remain mounted");
+    assert.equal(switched.props["data-pill-stage"], "closed");
+    assert.equal(shell.getCollapseHeight(), "");
+    assert.equal(switched.props.className.includes("is-collapsing"), false);
+  } finally {
+    cleanup();
+  }
 });
