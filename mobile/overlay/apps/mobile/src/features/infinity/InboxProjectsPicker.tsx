@@ -2,7 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/models";
 import { isProjectFaviconFallbackUrl } from "@t3tools/shared/projectFavicon";
 import * as Atom from "effect/reactivity/Atom";
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ComponentRef, type ReactNode } from "react";
 import { Image, Pressable, ScrollView, TextInput, View } from "react-native";
 import { Path, Rect, Svg } from "react-native-svg";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
@@ -259,6 +259,29 @@ export function InboxProjectsPicker({
   const dark = colorScheme === "dark";
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const [searchFocused, setSearchFocused] = useState(false);
+  const searchInputRef = useRef<ComponentRef<typeof TextInput> | null>(null);
+  useEffect(() => {
+    const focusSearch = () => {
+      searchInputRef.current?.focus?.();
+    };
+    focusSearch();
+    let cancelled = false;
+    let rafId: number | null = null;
+    if (typeof requestAnimationFrame === "function") {
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        if (cancelled) return;
+        focusSearch();
+      });
+    }
+    return () => {
+      cancelled = true;
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+  }, []);
   const currentLang =
     INBOX_FILTER_LOCALE_OPTIONS.find((opt) => opt.code === locale) ??
     INBOX_FILTER_LOCALE_OPTIONS[0]!;
@@ -395,6 +418,8 @@ export function InboxProjectsPicker({
         </View>
       )}
       <TextInput
+        ref={searchInputRef}
+        autoFocus
         value={searchQuery}
         onChangeText={onSearchChange}
         onFocus={() => setSearchFocused(true)}

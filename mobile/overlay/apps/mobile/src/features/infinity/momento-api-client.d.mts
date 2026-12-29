@@ -143,12 +143,31 @@ export function isQuestionExpired(question: Question, now?: number): boolean;
 export interface Feed {
   project?: string | null;
   unavailable?: number;
+  allItems?: Task[];
+  scopedItems?: Task[];
   waitingTasks: Task[];
   activeTasks: Task[];
+  treeIssueIds?: string[];
   treeThreadKeys: string[];
   activeTreeIssueIds?: string[];
   projectIconUrls?: Record<string, string>;
 }
+export const RUNNING_TASK_STATUSES: ReadonlySet<string>;
+export function selectFeedTasks(items?: ReadonlyArray<Task>): Task[];
+export function scopeItemsToThreadTree(
+  items?: ReadonlyArray<Task>,
+  options?: {
+    threadId?: string | null;
+    chatKey?: string | null;
+    environmentId?: string | null;
+    subtaskThreadKeys?: ReadonlyArray<string>;
+  },
+): {
+  items: Task[];
+  treeIssueIds: string[];
+  activeTreeIssueIds: string[];
+  treeThreadKeys: string[];
+};
 export interface WatchedIssue {
   issue_id: string;
   id?: string;

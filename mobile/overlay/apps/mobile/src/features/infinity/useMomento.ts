@@ -5,6 +5,7 @@ import { AppState } from "react-native";
 import { useThreadShells } from "../../state/entities";
 import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
 import {
+  RUNNING_TASK_STATUSES,
   createMomentoApiClient,
   extractThreadIdFromLink,
   filterQuestionsByScope,
@@ -14,6 +15,8 @@ import {
   isTransientMomentoSyncError,
   parseThreadRef,
   resolveProjectKey,
+  scopeItemsToThreadTree,
+  selectFeedTasks,
   type Context,
   type Feed,
 } from "./momento-api-client.mjs";
@@ -21,6 +24,7 @@ import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import {
   collectDescendantThreadKeys,
   createInbox,
+  deriveThreadFeedFromSource,
   makeFeedScopeKey,
   mergeThreadKeys,
   selectScopedQuestions,
@@ -50,6 +54,7 @@ export const getMomentoSnapshot = inbox.getSnapshot;
 export const hasMomentoSynced = inbox.hasSynced;
 export const subscribeMomentoFeed = inbox.subscribeFeed;
 export const getMomentoFeed = inbox.getFeed;
+export const findMomentoProjectFeed = inbox.findProjectFeed;
 export const setMomentoFeed = inbox.setFeed;
 export const clearMomentoFeeds = inbox.clearFeeds;
 export const isMomentoFeedStale = inbox.isFeedStale;
@@ -197,7 +202,7 @@ export function useMomento({
     () => inbox.getFeed<Feed>(feedKey),
     [feedKey],
   );
-  const feed = useSyncExternalStore(
+  const directFeed = useSyncExternalStore(
     inbox.subscribeFeed,
     getFeedSnapshot,
   );
@@ -224,6 +229,42 @@ export function useMomento({
           }),
     [derivedScope, explicitProjectKey, workspacePath],
   );
+  const getFallbackFeedSourceSnapshot = useCallback(
+    () => (derivedScope === "thread" ? inbox.findProjectFeed<Feed>(resolvedProjectKey) : undefined),
+    [derivedScope, resolvedProjectKey],
+  );
+  const fallbackFeedSource = useSyncExternalStore(
+    inbox.subscribeFeed,
+    getFallbackFeedSourceSnapshot,
+  );
+  const feed = useMemo(() => {
+    if (directFeed) return directFeed;
+    if (derivedScope !== "thread" || !fallbackFeedSource) return undefined;
+    return deriveThreadFeedFromSource(
+      fallbackFeedSource,
+      {
+        scopeItemsToThreadTree,
+        selectFeedTasks,
+        runningStatuses: RUNNING_TASK_STATUSES,
+      },
+      {
+        threadId,
+        chatKey,
+        environmentId,
+        projectKey: resolvedProjectKey,
+        subtaskThreadKeys: hostDescendantThreadKeys,
+      },
+    ) as Feed | undefined;
+  }, [
+    directFeed,
+    derivedScope,
+    fallbackFeedSource,
+    threadId,
+    chatKey,
+    environmentId,
+    resolvedProjectKey,
+    hostDescendantThreadKeys,
+  ]);
   const projectKey = feed?.project ?? resolvedProjectKey;
   const projectAliases = useMemo(() => {
     const aliases = new Set<string>();

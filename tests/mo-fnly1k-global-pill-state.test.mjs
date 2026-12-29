@@ -810,3 +810,140 @@ test("R3 L1: SSE question.opened and question.answered while Inbox pill is open 
   assert.deepEqual(state.store.get(keyA).rawQuestions, []);
   h.done();
 });
+
+test("cold thread renders SSE-seeded/partial inbox questions synchronously without advancing inbox snapshot (mo-fnly1k)", async () => {
+  const state = makeClientState();
+  // Keep per-thread fetch hanging so any visible count must come synchronously from memory.
+  state.hang = true;
+  const h = makeHarness(state);
+
+  const qCold = mkQuestion("q-cold-b", "COLD-B", {
+    project: "acme/repo",
+    title: "Cold thread question",
+  });
+  const qOtherProject = mkQuestion("q-other-proj", "OTHER-X", {
+    project: "other/repo",
+    title: "Other project question",
+  });
+
+  // Seed via seedInboxQuestions (non-authoritative: keeps questionsLoaded=false, questionsUpdatedAt=0).
+  assert.equal(state.store.seedInboxQuestions([qCold, qOtherProject], { nowMs: 500 }), true);
+  assert.equal(state.store.getInbox().questionsLoaded, false);
+  assert.equal(state.store.getInbox().questionsUpdatedAt, 0);
+
+  // Switch straight to a NEVER-VISITED cold thread while its per-thread fetch hangs forever.
+  const firstCommitCold = h.renderOnce(mkCtx("COLD-B", { projectKey: "acme/repo" }));
+  assert.match(firstCommitCold, /\b1\b/, "cold thread pill must show exact count=1 synchronously on initial frame");
+  assert.doesNotMatch(firstCommitCold, /Other project question/, "must never leak another project's question");
+
+  // Switching to another cold thread with NO matching questions must show 0 / empty (no cross-thread bleed).
+  const firstCommitEmpty = h.renderOnce(mkCtx("COLD-EMPTY", { projectKey: "acme/repo" }));
+  assert.doesNotMatch(firstCommitEmpty, /Cold thread question/, "must not leak previous cold thread's question");
+  assert.doesNotMatch(firstCommitEmpty, /\b1\b/, "empty cold thread must not show another thread's count");
+  h.done();
+});
+
+test("cold thread derives active and waiting tasks synchronously from cached same-project allItems (mo-fnly1k)", () => {
+  const state = makeClientState();
+  state.hang = true;
+  const h = makeHarness(state);
+
+  const keyWarm = makeGlobalPillStoreKey({ scope: "thread", chatKey: "hq0:WARM" });
+  const coldTaskRunning = {
+    id: "mo-cold-run",
+    title: "Cold running task",
+    project: "acme/repo",
+    status: "in_progress",
+    leaseThreadLink: "t3-thread://v2/hq0/COLD-TASKS",
+    updatedAt: "2026-12-29T10:00:00Z",
+  };
+  const coldTaskWaiting = {
+    id: "mo-cold-wait",
+    title: "Cold waiting task",
+    project: "acme/repo",
+    status: "ready_for_test",
+    leaseThreadLink: "t3-thread://v2/hq0/COLD-TASKS",
+    updatedAt: "2026-12-29T10:01:00Z",
+  };
+  const otherThreadTask = {
+    id: "mo-other-run",
+    title: "Other thread running task",
+    project: "acme/repo",
+    status: "in_progress",
+    leaseThreadLink: "t3-thread://v2/hq0/WARM",
+    updatedAt: "2026-12-29T10:02:00Z",
+  };
+  const otherProjectTask = {
+    id: "mo-diff-proj",
+    title: "Different project task",
+    project: "other/repo",
+    status: "in_progress",
+    leaseThreadLink: "t3-thread://v2/hq0/COLD-TASKS",
+    updatedAt: "2026-12-29T10:03:00Z",
+  };
+
+  state.store.setFeed(
+    keyWarm,
+    {
+      loaded: true,
+      project: "acme/repo",
+      allItems: [coldTaskRunning, coldTaskWaiting, otherThreadTask],
+      scopedItems: [otherThreadTask],
+      activeTasks: [otherThreadTask],
+      waitingTasks: [],
+      treeThreadKeys: ["hq0:WARM"],
+      activeTreeIssueIds: [],
+    },
+    { meta: { scope: "thread", chatKey: "hq0:WARM", threadId: "WARM", environmentId: "hq0", projectKey: "acme/repo" } },
+  );
+  state.store.setFeed(
+    makeGlobalPillStoreKey({ scope: "thread", chatKey: "hq0:OTHER-PROJ" }),
+    {
+      loaded: true,
+      project: "other/repo",
+      allItems: [otherProjectTask],
+      scopedItems: [otherProjectTask],
+      activeTasks: [otherProjectTask],
+      waitingTasks: [],
+      treeThreadKeys: ["hq0:OTHER-PROJ"],
+      activeTreeIssueIds: [],
+    },
+    { meta: { scope: "thread", chatKey: "hq0:OTHER-PROJ", threadId: "OTHER-PROJ", environmentId: "hq0", projectKey: "other/repo" } },
+  );
+
+  // Switch to COLD-TASKS (never visited, per-thread fetch hangs forever).
+  const firstCommit = h.renderOnce(mkCtx("COLD-TASKS", { projectKey: "acme/repo" }));
+  assert.match(firstCommit, /Cold running task/, "must show cold thread's active task synchronously on frame 0");
+  assert.doesNotMatch(firstCommit, /Other thread running task/, "must not leak warm thread task into cold thread");
+  assert.doesNotMatch(firstCommit, /Different project task/, "must not leak another project's task into cold thread");
+
+  // Also verify findFeedWithItems respects project scoping and never returns another project's feed.
+  assert.equal(state.store.findFeedWithItems("acme/repo")?.project, "acme/repo");
+  assert.equal(state.store.findFeedWithItems("unknown/repo"), null);
+  h.done();
+});
+
+test("non-global-complete refresh seeds inbox without advancing questionsLoaded or questionsUpdatedAt (mo-fnly1k)", async () => {
+  const state = makeClientState();
+  const h = makeHarness(state);
+  const qA = mkQuestion("q-partial-a", "A");
+  const qB = mkQuestion("q-partial-b", "B");
+  state.questions = [qA, qB];
+  state.qmeta = { complete: false, globalComplete: false, directComplete: true, truncated: true };
+
+  h.renderOnce(mkCtx("A"));
+  h.React.flushEffects();
+  await new Promise((r) => setTimeout(r, 25));
+
+  const inbox = state.store.getInbox();
+  assert.ok(inbox, "partial/truncated fetch must still seed inbox for cold threads");
+  assert.equal(inbox.questionsLoaded, false, "must NOT mark inbox questionsLoaded true on partial fetch");
+  assert.equal(inbox.questionsUpdatedAt, 0, "must NOT advance inbox questionsUpdatedAt on partial fetch");
+  assert.ok(inbox.rawQuestions.some((q) => q.id === "q-partial-b"), "cold thread B's question must be seeded in inbox");
+
+  // Now switch to cold thread B while its fetch hangs — it must render q-partial-b synchronously on frame 0!
+  state.hang = true;
+  const firstCommitB = h.renderOnce(mkCtx("B"));
+  assert.match(firstCommitB, /\b1\b/, "cold thread B must show count=1 synchronously before fetch resolves");
+  h.done();
+});
