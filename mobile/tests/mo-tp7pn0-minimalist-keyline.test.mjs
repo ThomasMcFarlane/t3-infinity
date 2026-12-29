@@ -32,7 +32,7 @@ test("Android PillBar defines dedicated ReadyForTestIcon without green fill and 
   const src = readFileSync(new URL("PillBar.tsx", INFINITY_DIR), "utf8");
   assert.match(src, /export function ReadyForTestIcon\(/);
   assert.match(src, /getPillCopy\(/);
-  assert.match(src, /rftCount/);
+  assert.match(src, /const segments = \["waiting", "ready_for_test", "input", "approval"\]/);
   const start = src.indexOf("export function ReadyForTestIcon(");
   const nextFn = src.indexOf("\nfunction ", start + 1);
   const fnBody = nextFn === -1 ? src.slice(start) : src.slice(start, nextFn);
@@ -60,15 +60,14 @@ test("Android QuestionDetail implements Option C keyline controls, inline durati
   assert.doesNotMatch(src, /accessibilityLabel="Duration in seconds"/);
 });
 
-test("Android InfinityPill renders dedicated ReadyForTestIcon on RFT list rows and passes project-filtered rftCount to PillBar", () => {
+test("Android InfinityPill renders dedicated ReadyForTestIcon on RFT list rows and passes unfiltered counts to PillBar (mo-2lajwd)", () => {
   const src = readFileSync(new URL("InfinityPill.tsx", INFINITY_DIR), "utf8");
   assert.match(src, /isReadyForTestQuestion/);
   assert.match(src, /ReadyForTestIcon/);
   assert.match(src, /getPillCopy\(/);
   assert.match(src, /pillCopy\.readyForTestLabel/);
-  assert.match(src, /rftCount=\{rftCount\}/);
-  assert.match(src, /const rftCount = displayRows\.filter\(/);
-  assert.doesNotMatch(src, /const rftCount = rows\.filter\(/);
+  assert.match(src, /counts=\{unfilteredCounts\}/);
+  assert.doesNotMatch(src, /rftCount=\{rftCount\}/);
 });
 
 test("Android formatBytes formats fractional GiB accurately without rounding 4.25 GiB to 4.3 GiB", () => {

@@ -234,11 +234,13 @@ export function InfinityPill(props: Props) {
   for (const q of questions) {
     if ((q.status && q.status !== "open") || expired(q)) continue;
     const approval = isApprovalQuestion(q);
+    const rft = !approval && isReadyForTestQuestion(q);
+    const tab: Tab = approval ? "approval" : rft ? "ready_for_test" : "input";
     rows.push({
       id: "question:" + q.id,
       title: q.title || q.prompts?.[0]?.prompt || q.id,
       project: q.project_key ?? q.project ?? "",
-      tab: approval ? "approval" : "input",
+      tab,
       question: q,
       severity: q.severity || (approval ? "High" : "Normal"),
       revision: q.updated_at ?? q.created_at ?? q.id,
@@ -266,7 +268,7 @@ export function InfinityPill(props: Props) {
       project,
       revision: props.startedAt ?? "running",
     });
-  const unfilteredCounts = { own: 0, waiting: 0, input: 0, approval: 0 };
+  const unfilteredCounts = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0 };
   for (const row of rows) unfilteredCounts[row.tab]++;
   const trustedIconOrigins = props.allowedIconOrigins?.length
     ? props.allowedIconOrigins
@@ -300,7 +302,7 @@ export function InfinityPill(props: Props) {
   const projectCatalog = isInboxPill
     ? buildInboxProjectCatalog(
         rows
-          .filter((row) => row.tab === "input" || row.tab === "approval")
+          .filter((row) => row.tab === "ready_for_test" || row.tab === "input" || row.tab === "approval")
           .map((row) => ({
             projectKey: row.project || null,
             iconUrl:
@@ -323,11 +325,11 @@ export function InfinityPill(props: Props) {
     : [];
   const displayRows = hasActiveProjectFilter
     ? rows.filter((row) => {
-        if (row.tab !== "input" && row.tab !== "approval") return true;
+        if (row.tab !== "ready_for_test" && row.tab !== "input" && row.tab !== "approval") return true;
         return matchesSelectedProjects(row.project || null, activeSelectedProjects);
       })
     : rows;
-  const counts = { own: 0, waiting: 0, input: 0, approval: 0 };
+  const counts = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0 };
   for (const row of displayRows) counts[row.tab]++;
   const anchored = focused && anchor?.windowWidth === width && anchor.windowHeight === height;
   const rawReconciled = anchored ? reconcile(drawer, displayRows) : null;
@@ -335,7 +337,7 @@ export function InfinityPill(props: Props) {
     anchored &&
       hasActiveProjectFilter &&
       drawer &&
-      (drawer.tab === "input" || drawer.tab === "approval") &&
+      (drawer.tab === "ready_for_test" || drawer.tab === "input" || drawer.tab === "approval") &&
       unfilteredCounts[drawer.tab] > 0,
   );
   const activeDrawer =
@@ -422,7 +424,7 @@ export function InfinityPill(props: Props) {
   const selected = visible.find((row) => row.id === current?.selected);
   const selectedIndex = selected ? visible.findIndex((row) => row.id === selected.id) : -1;
   const showInboxFilterHeader = Boolean(
-    isInboxPill && current && !selected && (current.tab === "input" || current.tab === "approval"),
+    isInboxPill && current && !selected && (current.tab === "ready_for_test" || current.tab === "input" || current.tab === "approval"),
   );
   const toggleInboxProject = (canonicalKey: string) => {
     setSelectedProjects((prev) => {
@@ -537,26 +539,26 @@ export function InfinityPill(props: Props) {
     hasActiveProjectFilter ? unfilteredCounts : counts,
     activeDrawer?.tab,
   );
-  const pillCopy = getPillCopy(formattingLocale);
+  const activePillLocale = showInboxFilterHeader ? filterLocale : formattingLocale;
+  const pillCopy = getPillCopy(activePillLocale);
   const tabTitle = (tab: Tab) =>
     tab === "own"
       ? pillCopy.tabRunning
       : tab === "waiting"
         ? pillCopy.tabWaiting
-        : tab === "input"
-          ? pillCopy.tabQuestions
-          : pillCopy.tabApprovals;
-  const rftCount = displayRows.filter(
-    (row) => row.tab === "input" && row.question && isReadyForTestQuestion(row.question),
-  ).length;
+        : tab === "ready_for_test"
+          ? (showInboxFilterHeader ? filterStrings.readyForTestLabel : pillCopy.tabReadyForTest)
+          : tab === "input"
+            ? (showInboxFilterHeader ? filterStrings.questionsLabel : pillCopy.tabQuestions)
+            : (showInboxFilterHeader ? filterStrings.approvalsLabel : pillCopy.tabApprovals);
+  // The bottom pill MUST always show global/unfiltered counts; project filters
+  // only mutate the contents rendered inside the expanded popup.
   const bar = (
     <PillBar
       {...props}
       provider={activeProvider}
       startedAt={activeStartedAt}
-      counts={counts}
-      rftCount={rftCount}
-      visibleCounts={hasActiveProjectFilter ? unfilteredCounts : undefined}
+      counts={unfilteredCounts}
       expanded={Boolean(activeDrawer)}
       toggle={
         defaultTab
@@ -653,7 +655,11 @@ export function InfinityPill(props: Props) {
                   </>
                 ) : (
                   <View className="min-w-0 flex-1 flex-row items-center gap-1.5 px-1">
-                    <RowStatusDot color={accentColor(current.tab)} />
+                    {current.tab === "ready_for_test" ? (
+                      <ReadyForTestIcon size={13} />
+                    ) : (
+                      <RowStatusDot color={accentColor(current.tab)} />
+                    )}
                     <Text numberOfLines={1} className="min-w-0 shrink text-xs font-t3-bold text-foreground">
                       {tabTitle(current.tab)}
                     </Text>
@@ -799,13 +805,17 @@ export function InfinityPill(props: Props) {
                       </Pressable>
                     );
                   })
-                ) : hasActiveProjectFilter && (current.tab === "input" || current.tab === "approval") ? (
+                ) : hasActiveProjectFilter && (current.tab === "ready_for_test" || current.tab === "input" || current.tab === "approval") ? (
                   <View className="min-w-0 items-center gap-2 px-3 py-4">
                     <Text className="text-center text-xs text-foreground-muted">
-                      {filterStrings.emptyFiltered}
+                      {current.tab === "ready_for_test"
+                        ? filterStrings.emptyReadyForTestFiltered
+                        : current.tab === "input"
+                          ? filterStrings.emptyQuestionsFiltered
+                          : filterStrings.emptyApprovalsFiltered}
                     </Text>
                     <Choice
-                      label={filterStrings.clearButtonCount(activeSelectedProjects.length)}
+                      label={filterStrings.clearProjectFilterButton}
                       onPress={clearInboxProjects}
                     />
                   </View>
