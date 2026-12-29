@@ -367,6 +367,10 @@ function sendRuntimeConfig(response, challenge, target) {
 }
 
 async function sendRuntimeVersions(response, challenge, target) {
+  if (!runtimeVersionsAuthToken) {
+    writeError(response, 503);
+    return;
+  }
   const body = await handleRuntimeVersionsProxyRequest.fetchSnapshot();
   if (response.destroyed || response.writableEnded) return;
   if (!body) {

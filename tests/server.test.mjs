@@ -690,7 +690,10 @@ test("GET /t3-infinity-runtime-versions.json signs upstream JSON and returns 502
   const upstreamPort = upstream.address().port;
   try {
     await withServer(
-      () => ({ T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM: `http://127.0.0.1:${upstreamPort}/api/runtime-versions` }),
+      () => ({
+        T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM: `http://127.0.0.1:${upstreamPort}/api/runtime-versions`,
+        T3_INFINITY_RUNTIME_VERSIONS_TOKEN: "test-runtime-versions-token",
+      }),
       async ({ baseUrl, publicKey }) => {
         const challenge = "aabbccddeeff00112233445566778899";
         const res = await fetch(`${baseUrl}/t3-infinity-runtime-versions.json`, {
@@ -717,13 +720,28 @@ test("GET /t3-infinity-runtime-versions.json signs upstream JSON and returns 502
         );
       },
     );
+
+    // Fail-closed: when T3_INFINITY_RUNTIME_VERSIONS_TOKEN is unset, return 503.
+    await withServer(
+      () => ({ T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM: `http://127.0.0.1:${upstreamPort}/api/runtime-versions` }),
+      async ({ baseUrl }) => {
+        const challenge = "11223344556677889900aabbccddeeff";
+        const res = await fetch(`${baseUrl}/t3-infinity-runtime-versions.json`, {
+          headers: { [challengeHeader]: challenge },
+        });
+        assert.equal(res.status, 503);
+      },
+    );
   } finally {
     await new Promise((resolve) => upstream.close(resolve));
   }
 
   // When upstream is unreachable, signed same-origin route returns 502.
   await withServer(
-    () => ({ T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM: `http://127.0.0.1:${upstreamPort}/api/runtime-versions` }),
+    () => ({
+      T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM: `http://127.0.0.1:${upstreamPort}/api/runtime-versions`,
+      T3_INFINITY_RUNTIME_VERSIONS_TOKEN: "test-runtime-versions-token",
+    }),
     async ({ baseUrl }) => {
       const challenge = "99887766554433221100ffeeddccbbaa";
       const res = await fetch(`${baseUrl}/t3-infinity-runtime-versions.json`, {

@@ -2329,4 +2329,40 @@ describe("mo-kaj2gq same-origin runtime-versions primary fetch", () => {
     assert.equal(store.getSnapshot()?.nodes?.hq0?.cpuPercent, 18);
     store.stop();
   });
+
+  test("retries same-origin endpoint after 404 cooldown elapses", async () => {
+    let now = 10_000;
+    let sameOriginReady = false;
+    const seen = [];
+    const store = createRuntimeVersionsStore({
+      win: { location: { protocol: "t3code:" } },
+      pollIntervalMs: 0,
+      sameOriginRetryCooldownMs: 60_000,
+      nowImpl: () => now,
+      fetchImpl: async (url) => {
+        seen.push(url);
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return sameOriginReady ? Response.json(samplePayload) : new Response(null, { status: 404 });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+
+    await store.refresh();
+    assert.deepEqual(seen, [RUNTIME_VERSIONS_SAME_ORIGIN_PATH, "/t3-infinity-config.json"]);
+
+    // Within cooldown: does not re-probe same-origin 404.
+    seen.length = 0;
+    now += 30_000;
+    await store.refresh();
+    assert.deepEqual(seen, []);
+
+    // After cooldown elapses: retries same-origin and recovers automatically.
+    sameOriginReady = true;
+    now += 31_000;
+    await store.refresh();
+    assert.deepEqual(seen, [RUNTIME_VERSIONS_SAME_ORIGIN_PATH]);
+    assert.equal(store.getSnapshot()?.nodes?.hq0?.cpuPercent, 18);
+    store.stop();
+  });
 });

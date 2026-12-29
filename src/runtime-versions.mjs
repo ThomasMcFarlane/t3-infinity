@@ -1226,6 +1226,7 @@ export function createRuntimeVersionsStore({
   failureBackoffMs = RUNTIME_VERSIONS_FAILURE_BACKOFF_MS,
   fetchTimeoutMs = RUNTIME_VERSIONS_FETCH_TIMEOUT_MS,
   maxConsecutiveFailures = RUNTIME_VERSIONS_MAX_CONSECUTIVE_FAILURES,
+  sameOriginRetryCooldownMs = 60_000,
   nowImpl = () => Date.now(),
   setIntervalImpl = globalThis.setInterval,
   clearIntervalImpl = globalThis.clearInterval,
@@ -1242,7 +1243,7 @@ export function createRuntimeVersionsStore({
   let discoveredPrimaryUrl = parseRuntimeVersionsFallbackUrl(win?.__T3_INFINITY_RUNTIME_VERSIONS_URL__) ?? null;
   let discoveredPrimaryToken = nonEmptyString(win?.__T3_INFINITY_RUNTIME_VERSIONS_TOKEN__) ?? null;
   let configLookupDone = Boolean(discoveredPrimaryUrl);
-  let sameOriginUnavailable = false;
+  let sameOriginBackoffUntil = 0;
   let inFlight = null;
   let timer = null;
   let visibilityBound = false;
@@ -1326,7 +1327,8 @@ export function createRuntimeVersionsStore({
   }
 
   async function fetchSameOriginRuntimeVersions(request) {
-    if (sameOriginUnavailable || explicitCandidates.length || !fetchImpl) return null;
+    if (explicitCandidates.length || !fetchImpl) return null;
+    if (sameOriginBackoffUntil > 0 && nowImpl() < sameOriginBackoffUntil) return null;
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     if (controller) request.controllers.add(controller);
     let timeoutId = null;
@@ -1344,10 +1346,11 @@ export function createRuntimeVersionsStore({
         signal: controller?.signal,
       });
       if (response?.status === 404) {
-        sameOriginUnavailable = true;
+        sameOriginBackoffUntil = nowImpl() + sameOriginRetryCooldownMs;
         return null;
       }
       if (!response?.ok) return null;
+      sameOriginBackoffUntil = 0;
       return normalizeRuntimeVersionsPayload(await response.json());
     } catch {
       return null;

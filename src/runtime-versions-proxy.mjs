@@ -104,16 +104,27 @@ export function createRuntimeVersionsUpstreamFetcher({
 
   let cache = null;
   let inFlight = null;
-  let lastErrorLogAt = null;
+  const lastErrorLogByUrl = new Map();
+
+  function safeUpstreamLogUrl(rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      return `${parsed.origin}${parsed.pathname}`;
+    } catch {
+      return "<invalid_url>";
+    }
+  }
 
   function reportUpstreamError(url, status, error) {
+    const safeUrl = safeUpstreamLogUrl(url);
     const ts = now();
-    if (lastErrorLogAt !== null && ts - lastErrorLogAt < errorLogIntervalMs) return;
-    lastErrorLogAt = ts;
+    const lastAt = lastErrorLogByUrl.get(safeUrl);
+    if (lastAt !== undefined && ts - lastAt < errorLogIntervalMs) return;
+    lastErrorLogByUrl.set(safeUrl, ts);
     try {
       onUpstreamError({
         event: "runtime_versions_upstream_error",
-        url,
+        url: safeUrl,
         status: status ?? null,
         error: error ?? null,
       });
@@ -155,8 +166,12 @@ export function createRuntimeVersionsUpstreamFetcher({
       }
       return Buffer.from(JSON.stringify(parsed), "utf8");
     } catch (err) {
-      const errorMessage = err?.name === "AbortError" ? "timeout" : (err?.message || "fetch_failed");
-      reportUpstreamError(url, null, errorMessage);
+      const errorCode = err?.name === "AbortError"
+        ? "timeout"
+        : err instanceof SyntaxError
+          ? "invalid_json"
+          : "fetch_failed";
+      reportUpstreamError(url, null, errorCode);
       return null;
     } finally {
       if (timeoutId !== null) clearTimeout(timeoutId);
@@ -248,7 +263,7 @@ export function createRuntimeVersionsProxyHandler({
         "Access-Control-Allow-Headers": "Authorization, Content-Type",
         "Access-Control-Allow-Methods": "GET, OPTIONS",
         "Cache-Control": "no-store",
-        ...(requestPna ? { "Access-Control-Allow-Private-Network": "true" } : {}),
+        ...(requestPna && corsOrigin ? { "Access-Control-Allow-Private-Network": "true" } : {}),
         ...(isDraining() ? { Connection: "close" } : {}),
       }).end();
       return true;

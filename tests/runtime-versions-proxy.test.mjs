@@ -209,4 +209,63 @@ describe("runtime-versions-proxy", () => {
     assert.deepStrictEqual(JSON.parse(res.body), samplePayload);
     assert.strictEqual(calls, callsAfterFetch);
   });
+
+  test("upstream error logs sanitize URL query/userinfo, never leak secret bodies or header errors, and throttle per URL", async () => {
+    let currentNow = 50_000;
+    const errorLogs = [];
+    const fetcher = createRuntimeVersionsUpstreamFetcher({
+      upstreams: [
+        "http://user:pass@t3-eu2:9479/api/runtime-versions?token=QUERYSECRET",
+        "http://t3-eu3:9479/api/runtime-versions?api_key=SECONDSECRET",
+      ],
+      upstreamToken: "bad-token\nwith-newline",
+      cacheTtlMs: 1_000,
+      errorLogIntervalMs: 30_000,
+      now: () => currentNow,
+      onUpstreamError: (entry) => errorLogs.push(entry),
+      fetchImpl: async (url) => {
+        if (url.includes("t3-eu2")) {
+          throw new Error("TypeError: Invalid header value \"Bearer bad-token\\nwith-newline\"");
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => {
+            throw new SyntaxError("Unexpected token 'S' in \"SECRET_BODY_VALUE\"");
+          },
+        };
+      },
+    });
+
+    assert.strictEqual(await fetcher.fetchSnapshot(), null);
+    // Both upstreams logged independently (per-URL throttle, not global)
+    assert.strictEqual(errorLogs.length, 2);
+    assert.strictEqual(errorLogs[0].url, "http://t3-eu2:9479/api/runtime-versions");
+    assert.strictEqual(errorLogs[0].error, "fetch_failed");
+    assert.strictEqual(errorLogs[1].url, "http://t3-eu3:9479/api/runtime-versions");
+    assert.strictEqual(errorLogs[1].error, "invalid_json");
+
+    const serialized = JSON.stringify(errorLogs);
+    assert.ok(!serialized.includes("QUERYSECRET"));
+    assert.ok(!serialized.includes("SECONDSECRET"));
+    assert.ok(!serialized.includes("user:pass"));
+    assert.ok(!serialized.includes("bad-token"));
+    assert.ok(!serialized.includes("SECRET_BODY_VALUE"));
+  });
+
+  test("OPTIONS does not emit Access-Control-Allow-Private-Network for disallowed origins", async () => {
+    const handler = createRuntimeVersionsProxyHandler({
+      upstreams: ["http://t3-eu2:9479/api/runtime-versions"],
+      authToken: "secret-auth-token",
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ nodes: {}, threads: {} }) }),
+    });
+    const res = makeRes();
+    await handler(makeReq("OPTIONS", RUNTIME_VERSIONS_PROXY_ENDPOINT, {
+      origin: "https://evil.example",
+      "access-control-request-private-network": "true",
+    }), res);
+    assert.strictEqual(res.status, 204);
+    assert.strictEqual(res.headers["access-control-allow-origin"], undefined);
+    assert.strictEqual(res.headers["access-control-allow-private-network"], undefined);
+  });
 });
