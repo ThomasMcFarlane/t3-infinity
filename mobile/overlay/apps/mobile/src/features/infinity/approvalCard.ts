@@ -207,28 +207,45 @@ function formatFieldValue(
     return String(value);
   }
   if (typeof value !== "object") return null;
-  if (depth >= MAX_FORMAT_DEPTH || seen.has(value)) return null;
+  if (seen.has(value)) return null;
+  if (depth >= MAX_FORMAT_DEPTH) {
+    if (Array.isArray(value)) return value.length > 0 ? "…" : null;
+    return Object.keys(value as Record<string, unknown>).length > 0 ? "…" : null;
+  }
   seen.add(value);
   try {
     if (Array.isArray(value)) {
-      const items = value
-        .slice(0, MAX_FORMAT_ENTRIES)
-        .map((item) => formatFieldValue("", item, depth + 1, seen))
-        .filter((item): item is string => Boolean(item));
-      if (value.length > MAX_FORMAT_ENTRIES && items.length > 0) {
-        items.push(`+${value.length - MAX_FORMAT_ENTRIES} more`);
+      const items: string[] = [];
+      let truncated = false;
+      for (const item of value) {
+        const formatted = formatFieldValue("", item, depth + 1, seen);
+        if (!formatted) continue;
+        if (items.length >= MAX_FORMAT_ENTRIES) {
+          truncated = true;
+          break;
+        }
+        items.push(formatted);
+      }
+      if (truncated) {
+        items.push("…");
       }
       return items.length ? clampFormatted(items.join(", ")) : null;
     }
     const entries = Object.entries(value as Record<string, unknown>);
     const parts: string[] = [];
-    for (const [k, v] of entries.slice(0, MAX_FORMAT_ENTRIES)) {
+    let truncated = false;
+    for (const [k, v] of entries) {
       if (!Object.hasOwn(value, k)) continue;
       const formatted = formatFieldValue(k, v, depth + 1, seen);
-      if (formatted) parts.push(`${k}: ${formatted}`);
+      if (!formatted) continue;
+      if (parts.length >= MAX_FORMAT_ENTRIES) {
+        truncated = true;
+        break;
+      }
+      parts.push(`${k}: ${formatted}`);
     }
-    if (entries.length > MAX_FORMAT_ENTRIES && parts.length > 0) {
-      parts.push(`+${entries.length - MAX_FORMAT_ENTRIES} more`);
+    if (truncated) {
+      parts.push("…");
     }
     return parts.length ? clampFormatted(parts.join(" · ")) : null;
   } finally {
@@ -554,6 +571,8 @@ export function parseApprovalCard(question: Question): ParsedApprovalCard {
     }
   } else if (typeof structured?.subject === "string") {
     pushMetaRow("Subject", asNonEmptyString(structured.subject));
+  } else if (Array.isArray(structured?.subject)) {
+    pushMetaRow("Subject", formatFieldValue("subject", structured.subject));
   }
 
   if (target) {
@@ -608,6 +627,8 @@ export function parseApprovalCard(question: Question): ParsedApprovalCard {
     }
   } else if (typeof structured?.target === "string") {
     pushMetaRow("Target", asNonEmptyString(structured.target));
+  } else if (Array.isArray(structured?.target)) {
+    pushMetaRow("Target", formatFieldValue("target", structured.target));
   }
 
   if (!metaLabels.has("target project")) {

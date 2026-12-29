@@ -490,3 +490,87 @@ test("mo-xexe5i: approval card renders option descriptions and warnings and subm
   assert.match(detailSrc, /option\.description/);
   assert.match(detailSrc, /option\.warning/);
 });
+
+test("mo-xexe5i: top-level array target and subject render formatted rows", () => {
+  const stringTargetCard = parseApprovalCard({
+    id: "q-arr-target-str",
+    title: "Array target",
+    approval: {
+      action: "access_grant",
+      subject: ["worker-a", "worker-b"],
+      target: ["a", "b"],
+    },
+  });
+  const stringMap = Object.fromEntries(stringTargetCard.metadataRows.map((r) => [r.label, r.value]));
+  assert.equal(stringMap.Subject, "worker-a, worker-b");
+  assert.equal(stringMap.Target, "a, b");
+
+  const objectArrayCard = parseApprovalCard({
+    id: "q-arr-target-obj",
+    title: "Object array target and subject",
+    approval: {
+      action: "access_grant",
+      subject: [{ pod: "p1" }, { pod: "p2" }],
+      target: [{ host: "hq0" }, { host: "hq1" }],
+    },
+  });
+  const objMap = Object.fromEntries(objectArrayCard.metadataRows.map((r) => [r.label, r.value]));
+  assert.equal(objMap.Subject, "pod: p1, pod: p2");
+  assert.equal(objMap.Target, "host: hq0, host: hq1");
+});
+
+test("mo-xexe5i: entry limit applies after filtering blank entries and appends ellipsis on truncation", () => {
+  const twentyBlanksThenReal = [...Array.from({ length: 20 }, () => "   "), "real-21st"];
+  const objBlanksThenReal = Object.fromEntries([
+    ...Array.from({ length: 20 }, (_, i) => [`blank_${i}`, ""]),
+    ["real", "entry-21"],
+  ]);
+  const truncatedArray = Array.from({ length: 22 }, (_, i) => `item-${i + 1}`);
+  const truncatedObject = Object.fromEntries(
+    Array.from({ length: 22 }, (_, i) => [`k${i + 1}`, `v${i + 1}`]),
+  );
+
+  const card = parseApprovalCard({
+    id: "q-blank-limit",
+    title: "Blank entries before real entry",
+    approval: {
+      action: "access_grant",
+      target: {
+        arr: twentyBlanksThenReal,
+        obj: objBlanksThenReal,
+        trunc_arr: truncatedArray,
+        trunc_obj: truncatedObject,
+      },
+    },
+  });
+  const map = Object.fromEntries(card.metadataRows.map((r) => [r.label, r.value]));
+  assert.equal(map.Arr, "real-21st");
+  assert.equal(map.Obj, "real: entry-21");
+  assert.match(map["Trunc arr"], /item-20, …$/);
+  assert.doesNotMatch(map["Trunc arr"], /item-21/);
+  assert.match(map["Trunc obj"], /k20: v20 · …$/);
+  assert.doesNotMatch(map["Trunc obj"], /k21/);
+});
+
+test("mo-xexe5i: depth limit renders ellipsis marker for non-empty nested object and array", () => {
+  const deepObject = { l1: { l2: { l3: { l4: { secret: "hidden" } } } } };
+  const deepArray = { l1: { l2: { l3: { l4: ["hidden"] } } } };
+  const emptyDeep = { l1: { l2: { l3: { l4: {} } } } };
+
+  const card = parseApprovalCard({
+    id: "q-depth-limit",
+    title: "Deep nesting",
+    approval: {
+      action: "access_grant",
+      target: {
+        deep_obj: deepObject,
+        deep_arr: deepArray,
+        empty_deep: emptyDeep,
+      },
+    },
+  });
+  const map = Object.fromEntries(card.metadataRows.map((r) => [r.label, r.value]));
+  assert.equal(map["Deep obj"], "l1: l2: l3: l4: …");
+  assert.equal(map["Deep arr"], "l1: l2: l3: l4: …");
+  assert.equal(map["Empty deep"], undefined);
+});
