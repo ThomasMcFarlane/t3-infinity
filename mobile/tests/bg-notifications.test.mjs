@@ -506,3 +506,44 @@ test("mo-kzsau5 R3: setNotificationLocale never resets hydrated to false", () =>
   assert.doesNotMatch(setterBody, /hydrated:\s*engine\.isSourceHydrated/);
   assert.match(setterBody, /\.\.\.\(engine\.isSourceHydrated\("momento"\) \? \{ hydrated: true \} : \{\}\)/);
 });
+
+test("mo-2lajwd: Kotlin T3BgMomentoClient mirrors JS isReadyForTestQuestion precedence in isApprovalQuestion", () => {
+  const client = readFileSync(join(SRC_DIR, "T3BgMomentoClient.kt"), "utf8");
+  const jsClient = readFileSync(join(REPO_ROOT, "src/momento-api-client.mjs"), "utf8");
+
+  // Every READY_FOR_TEST_KINDS entry in JS must also exist in Kotlin.
+  for (const kind of [
+    "ready_for_test",
+    "ready-for-test",
+    "sign_off",
+    "sign-off",
+    "signoff",
+    "test_sign_off",
+    "rft",
+  ]) {
+    assert.ok(jsClient.includes(`"${kind}"`), `JS READY_FOR_TEST_KINDS missing ${kind}`);
+    assert.ok(client.includes(`"${kind}"`), `Kotlin READY_FOR_TEST_KINDS missing ${kind}`);
+  }
+
+  // isReadyForTestQuestion must inspect all 7 fields matching JS.
+  const rftStart = client.indexOf("fun isReadyForTestQuestion(");
+  const approvalStart = client.indexOf("fun isApprovalQuestion(");
+  assert.ok(rftStart > 0 && approvalStart > rftStart, "isReadyForTestQuestion must be defined before isApprovalQuestion");
+  const rftBody = client.slice(rftStart, approvalStart);
+  assert.match(rftBody, /matches\(question,\s*"kind"\)/);
+  assert.match(rftBody, /matches\(question,\s*"type"\)/);
+  assert.match(rftBody, /matches\(question,\s*"question_kind"\)/);
+  assert.match(rftBody, /matches\(hostCtx,\s*"kind"\)/);
+  assert.match(rftBody, /matches\(hostCtx,\s*"type"\)/);
+  assert.match(rftBody, /matches\(metadata,\s*"kind"\)/);
+  assert.match(rftBody, /matches\(metadata,\s*"type"\)/);
+
+  // isApprovalQuestion must check structured approval first, then exclude RFT/sign_off before heuristics.
+  const approvalBody = client.slice(approvalStart, client.indexOf("private fun hasApprovalHostContext("));
+  const approvalObjIdx = approvalBody.indexOf('question.isNull("approval")');
+  const rftGuardIdx = approvalBody.indexOf("if (isReadyForTestQuestion(question))");
+  const heuristicIdx = approvalBody.indexOf("val hasStructuredMark");
+  assert.ok(approvalObjIdx >= 0, "Kotlin isApprovalQuestion must check structured approval object");
+  assert.ok(rftGuardIdx > approvalObjIdx, "Kotlin isReadyForTestQuestion guard must come after structured approval check");
+  assert.ok(heuristicIdx > rftGuardIdx, "Kotlin isReadyForTestQuestion guard must come before heuristic approval checks");
+});
