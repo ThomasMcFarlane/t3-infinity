@@ -33,6 +33,7 @@ import {
   groupsFor,
   hiddenCount,
   keyOf,
+  migrateSidebarPreferences,
   organise,
   projectKeyOf,
   usesCustomLayout,
@@ -48,41 +49,7 @@ function read() {
   if (!snapshot) {
     try {
       const saved = JSON.parse(Storage.getItemSync(storageKey) ?? "null");
-      const base = defaults();
-      if (Array.isArray(saved?.groups) && Array.isArray(saved?.order)) {
-        const assignments: Record<string, string | null> =
-          saved.assignments && typeof saved.assignments === "object" ? saved.assignments : {};
-        const projectAssignments: Record<string, string | null> =
-          saved.projectAssignments && typeof saved.projectAssignments === "object"
-            ? saved.projectAssignments
-            : {};
-        const hasAssignedMember = (groupId: string) =>
-          Object.values(assignments).includes(groupId) ||
-          Object.values(projectAssignments).includes(groupId);
-        const groups = saved.groups.filter(
-          (g: { id?: unknown }) =>
-            !(g?.id === "orchestrators" && !hasAssignedMember("orchestrators")),
-        );
-        snapshot = {
-          ...base,
-          ...saved,
-          groups,
-          needsInput: false,
-          assignments,
-          projectAssignments,
-          hiddenSections: Array.isArray(saved.hiddenSections)
-            ? saved.hiddenSections.filter((k: unknown): k is string => typeof k === "string")
-            : [],
-          hiddenProjects: Array.isArray(saved.hiddenProjects)
-            ? saved.hiddenProjects.filter((k: unknown): k is string => typeof k === "string")
-            : [],
-          hiddenThreads: Array.isArray(saved.hiddenThreads)
-            ? saved.hiddenThreads.filter((k: unknown): k is string => typeof k === "string")
-            : [],
-        };
-      } else {
-        snapshot = base;
-      }
+      snapshot = migrateSidebarPreferences(saved);
     } catch {
       snapshot = defaults();
     }

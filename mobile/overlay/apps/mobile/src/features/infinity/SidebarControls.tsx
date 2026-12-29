@@ -344,7 +344,7 @@ function Options({ menu, sidebar, permissions }: Props & { menu: Menu }) {
       let result = p;
       if (menu.kind === "create" && next)
         result = editGroup({ ...p, view: "groups" }, next.id, next);
-      else if (!thread && group) result = editGroup(p, group.id, next, byKey);
+      else if (!thread && group) result = editGroup(p, group.id, next);
       if (!thread || !threadKey) return result;
       return assignGroup(result, threadKey, next, canSync(thread));
     });
@@ -731,19 +731,6 @@ function Options({ menu, sidebar, permissions }: Props & { menu: Menu }) {
                         configure(section.key, (s) => ({
                           ...s,
                           hideOrchestratorSuffix: !s.hideOrchestratorSuffix,
-                        }))
-                      }
-                    />
-                    <Action
-                      label={
-                        settings.inputLevel === "top-level"
-                          ? strings.inputLevelTopLevel
-                          : strings.inputLevelSubthreads
-                      }
-                      press={() =>
-                        configure(section.key, (s) => ({
-                          ...s,
-                          inputLevel: s.inputLevel === "top-level" ? "subthreads" : "top-level",
                         }))
                       }
                     />

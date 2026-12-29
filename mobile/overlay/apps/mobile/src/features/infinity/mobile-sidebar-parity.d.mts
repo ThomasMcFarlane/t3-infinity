@@ -41,7 +41,6 @@ export interface MobileSidebarStrings {
   readonly shelfWorking: string;
   readonly shelfSnoozed: string;
   readonly shelfSettled: string;
-  readonly orchestratorsName: string;
   readonly close: string;
   readonly dismiss: string;
   readonly save: string;
@@ -66,11 +65,7 @@ export interface MobileSidebarStrings {
   readonly deleteGroupTitle: (name: string) => string;
   readonly deleteGroupMessage: string;
   readonly keepPendingInGroup: string;
-  readonly inputLevelTopLevel: string;
-  readonly inputLevelSubthreads: string;
   readonly hideOrchestratorSuffix: string;
-  readonly emptyNeedsInputTitle: string;
-  readonly emptyNeedsInputDetail: string;
   readonly optionsFor: (name: string) => string;
   readonly organiseThread: (title: string) => string;
   readonly languageSelectAria: string;

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   assignGroup,
   assignProjectGroup,
@@ -15,6 +16,7 @@ import {
   hideItem,
   keyOf,
   membership,
+  migrateSidebarPreferences,
   move,
   needsInput,
   organise,
@@ -101,8 +103,14 @@ test("attention covers native input, subagent requests, approvals and simultaneo
   const c = thread("c", { hasPendingApprovals: true, pendingSubagentRequest: "user_input" });
   assert.deepEqual(attentionFor(c), { approval: true, input: true, question: false });
   assert.equal(needsInput(attentionFor(thread("none"))), false);
-  assert.deepEqual(titles(build([thread("none"), a, b, c], { needsInput: true })), ["a", "b", "c"]);
-  assert.deepEqual(titles(build([thread("none")], { needsInput: true })), []);
+  // Persisted needsInput no longer filters out chats in organise(); all chats stay visible.
+  assert.deepEqual(titles(build([thread("none"), a, b, c], { needsInput: true })), [
+    "a",
+    "b",
+    "c",
+    "none",
+  ]);
+  assert.deepEqual(titles(build([thread("none")], { needsInput: true })), ["none"]);
 });
 test("keep pending, pin and collapse only display a member once", () => {
   const a = thread("a", { hasPendingApprovals: true, group });
@@ -181,35 +189,78 @@ test("the settled total includes the visible page, selected exceptions and unloa
   assert.deepEqual(titles(selected), ["settled"]);
 });
 
-test("Needs input keeps the navigation parent and obeys each group's display level", () => {
-  const parent = thread("parent", { group });
-  const remote = thread("remote", {
-    environmentId: "two",
-    delegatedFrom: { environmentId: "one", threadId: "parent" },
+test("migrating legacy preferences resets persisted needsInput and keeps chats visible", () => {
+  const a = thread("alpha", { hasPendingUserInput: true });
+  const b = thread("beta");
+  const migrated = migrateSidebarPreferences({
+    groups: [],
+    order: ["pending", "everything"],
+    needsInput: true,
+    assignments: {},
   });
-  const child = thread("child", {
-    environmentId: "two",
-    lineage: { relationshipToParent: "subagent", parentThreadId: "remote" },
+  assert.equal(migrated.needsInput, false);
+  assert.deepEqual(titles(build([a, b], migrated)), ["alpha", "beta"]);
+});
+
+test("migrating legacy preferences prunes empty default Orchestrators group and cleans hiddenSections, order, and sections", () => {
+  const migrated = migrateSidebarPreferences({
+    groups: [
+      { id: "orchestrators", name: "  Orchestrators " },
+      { id: "qa", name: "QA" },
+    ],
+    order: ["pending", "custom:orchestrators", "custom:qa", "everything"],
+    hiddenSections: ["custom:orchestrators", "everything"],
+    sections: {
+      "custom:orchestrators": { collapsed: true, hideOrchestratorSuffix: true },
+      "custom:qa": { collapsed: false },
+    },
+    assignments: {},
+    projectAssignments: {},
   });
-  const peer = thread("peer", { hasPendingApprovals: true });
-  const nav = [parent, peer];
-  const all = new Map([...nav, remote, child].map((t) => [keyOf(t), t]));
-  const attention = attentionIndex(all, [{ env: "two", bare: "child", approval: false }]);
-  const filtered = nav.filter((t) => attention.has(keyOf(t)));
-  function show(inputLevel, entries = filtered) {
-    const prefs = {
-      ...defaults(),
-      needsInput: true,
-      sections: { "custom:games": { inputLevel, keepPending: true } },
-    };
-    return organise(
-      entries.map(row), new Map(nav.map((t) => [keyOf(t), t])), prefs, groupsFor(prefs, nav),
-      attention, null, null, 0, [row(child), row(remote), row(remote)],
-    );
-  }
-  assert.deepEqual(titles(show("subthreads")), ["peer", "parent", "remote", "child"]);
-  assert.deepEqual(titles(show("top-level")), ["peer", "parent"]);
-  assert.deepEqual(titles(show("subthreads", [peer])), ["peer"]);
+  assert.deepEqual(
+    migrated.groups.map((g) => g.id),
+    ["qa"],
+  );
+  assert.deepEqual(migrated.order, ["pending", "custom:qa", "everything"]);
+  assert.deepEqual(migrated.hiddenSections, ["everything"]);
+  assert.equal(Object.hasOwn(migrated.sections, "custom:orchestrators"), false);
+  assert.deepEqual(migrated.sections["custom:qa"], { collapsed: false });
+});
+
+test("migrating legacy preferences preserves renamed empty orchestrators group and non-empty default group", () => {
+  const renamed = migrateSidebarPreferences({
+    groups: [{ id: "orchestrators", name: "Leads" }],
+    order: ["pending", "custom:orchestrators", "everything"],
+    hiddenSections: ["custom:orchestrators"],
+    sections: { "custom:orchestrators": { collapsed: true } },
+    assignments: {},
+    projectAssignments: {},
+  });
+  assert.deepEqual(renamed.groups, [{ id: "orchestrators", name: "Leads" }]);
+  assert.deepEqual(renamed.order, ["pending", "custom:orchestrators", "everything"]);
+  assert.deepEqual(renamed.hiddenSections, ["custom:orchestrators"]);
+  assert.deepEqual(renamed.sections["custom:orchestrators"], { collapsed: true });
+
+  const withMember = migrateSidebarPreferences({
+    groups: [{ id: "orchestrators", name: "Orchestrators" }],
+    order: ["pending", "custom:orchestrators", "everything"],
+    hiddenSections: [],
+    sections: {},
+    assignments: { "one:alpha": "orchestrators" },
+    projectAssignments: {},
+  });
+  assert.deepEqual(withMember.groups, [{ id: "orchestrators", name: "Orchestrators" }]);
+});
+
+test("SidebarControls.tsx contains no removed Needs input filter or inputLevel toggle", () => {
+  const source = readFileSync(
+    new URL("../overlay/apps/mobile/src/features/infinity/SidebarControls.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.equal(source.includes("inputLevelTopLevel"), false);
+  assert.equal(source.includes("inputLevelSubthreads"), false);
+  assert.equal(source.includes("settings.inputLevel"), false);
+  assert.equal(source.includes("Needs input:"), false);
 });
 
 test("status order follows the desktop comparator across completion, edits and transitions", async () => {
@@ -289,16 +340,12 @@ test("Pending section cannot be hidden and persisted hidden pending never drops 
   assert.deepEqual(attempted.hiddenSections, []);
 
   // Even if "pending" is persisted in hiddenSections from an older build,
-  // organise() keeps pending rows visible in both normal and needsInput views.
+  // organise() keeps pending rows visible.
   const legacyPrefs = { hiddenSections: ["pending"] };
   assert.deepEqual(titles(build([waiting, approval, idle], legacyPrefs)), [
     "waiting",
     "approval",
     "idle",
-  ]);
-  assert.deepEqual(titles(build([waiting, approval, idle], { ...legacyPrefs, needsInput: true })), [
-    "waiting",
-    "approval",
   ]);
 });
 
@@ -311,7 +358,7 @@ test("Native order stays native when items are hidden and filters hidden threads
 
   assert.equal(hiddenCount(prefs), 2);
   assert.equal(usesCustomLayout("native", prefs, false), false);
-  assert.equal(usesCustomLayout("native", { ...prefs, needsInput: true }, false), true);
+  assert.equal(usesCustomLayout("native", { ...prefs, needsInput: true }, false), false);
   assert.equal(usesCustomLayout("groups", prefs, false), true);
   assert.equal(usesCustomLayout("projects", prefs, true), false);
 
@@ -356,7 +403,6 @@ test("hideOrchestratorSuffix strips trailing Orchestrator for display and alphab
 test("deleting a custom group clears all member assignments for project fallback", () => {
   const regular = thread("regular", { projectId: "repo-a" });
   const orch = thread("Platform Orchestrator", { projectId: "repo-a" });
-  const threadsByKey = new Map([regular, orch].map((t) => [keyOf(t), t]));
   const games = { id: "games", name: "Games" };
   const team = { id: "team", name: "Team" };
 
@@ -364,7 +410,7 @@ test("deleting a custom group clears all member assignments for project fallback
   prefs.assignments[keyOf(regular)] = games.id;
   prefs.assignments[keyOf(orch)] = games.id;
 
-  prefs = editGroup(prefs, games.id, null, threadsByKey);
+  prefs = editGroup(prefs, games.id, null);
   assert.equal(Object.hasOwn(prefs.assignments, keyOf(regular)), false);
   assert.equal(Object.hasOwn(prefs.assignments, keyOf(orch)), false);
   assert.equal(membership(prefs, regular), null);
