@@ -107,6 +107,25 @@ export const ALLOWED_VIDEO_MIME_TYPES = Object.freeze(new Set([
   "video/mp4",
   "video/webm",
 ]));
+export const ALLOWED_AUDIO_MIME_TYPES = Object.freeze(new Set([
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/mp4",
+  "audio/m4a",
+  "audio/x-m4a",
+  "audio/wav",
+  "audio/x-wav",
+  "audio/wave",
+  "audio/ogg",
+  "audio/webm",
+  "audio/aac",
+  "audio/flac",
+]));
+
+export const MAX_AUDIO_LABEL_CHARS = 200;
+export const MAX_AUDIO_CAPTION_CHARS = 500;
+export const MIN_AUDIO_DURATION_SECONDS = 1;
+export const MAX_AUDIO_DURATION_SECONDS = 86400;
 
 const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
 function isProjectAttachmentPath(path) {
@@ -1674,14 +1693,54 @@ export function normalizeMimeType(raw) {
   return raw.split(";")[0].trim().toLowerCase();
 }
 
+function isLoopbackOrPrivateHost(hostname) {
+  if (typeof hostname !== "string") return true;
+  let host = hostname.trim().toLowerCase();
+  if (!host) return true;
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  host = host.replace(/\.+$/, "");
+  if (!host) return true;
+  if (LOOPBACK_HOSTS.has(host)) return true;
+  if (host.endsWith(".local") || host.endsWith(".localhost") || host.endsWith(".internal")) return true;
+  if (host === "::" || host === "0:0:0:0:0:0:0:0" || host === "0:0:0:0:0:0:0:1") return true;
+  if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe8") || host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb")) {
+    if (host.includes(":")) return true;
+  }
+  if (host.startsWith("::ffff:")) {
+    const mapped = host.slice(7);
+    if (isLoopbackOrPrivateHost(mapped)) return true;
+    const hexParts = mapped.split(":");
+    if (hexParts.length === 2 && /^[0-9a-f]{1,4}$/.test(hexParts[0]) && /^[0-9a-f]{1,4}$/.test(hexParts[1])) {
+      const hi = Number.parseInt(hexParts[0], 16);
+      const lo = Number.parseInt(hexParts[1], 16);
+      const ipv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+      return isLoopbackOrPrivateHost(ipv4);
+    }
+  }
+  const match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!match) return false;
+  const octets = match.slice(1).map((part) => Number(part));
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
 /**
- * Strictly validate an attachment MIME type for the expected media kind (`"image"` or `"video"`).
+ * Strictly validate an attachment MIME type for the expected media kind (`"image"`, `"video"`, or `"audio"`).
  */
 export function isAllowedAttachmentMimeType(mimeType, kind) {
   const normalized = normalizeMimeType(mimeType);
   if (!normalized) return false;
   if (kind === "image") return ALLOWED_IMAGE_MIME_TYPES.has(normalized);
   if (kind === "video") return ALLOWED_VIDEO_MIME_TYPES.has(normalized);
+  if (kind === "audio") return ALLOWED_AUDIO_MIME_TYPES.has(normalized);
   return false;
 }
 
@@ -1817,9 +1876,147 @@ export function sanitizeMediaUrl(value, { allowedOrigin = null, allowDataImage =
   return resolveValidatedAttachmentUrl(trimmed, allowedOrigin);
 }
 
+export function sanitizeAudioUrl(value, allowedOrigin = null) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || hasControlOrBackslash(trimmed) || /\s/.test(trimmed)) return null;
+  if (trimmed.startsWith("//")) return null;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith("javascript:")
+    || lower.startsWith("vbscript:")
+    || lower.startsWith("data:")
+    || lower.startsWith("blob:")
+  ) {
+    return null;
+  }
+
+  const attachmentUrl = resolveValidatedAttachmentUrl(trimmed, allowedOrigin);
+  if (attachmentUrl) {
+    return { url: attachmentUrl, needsAuth: true, kind: "attachment" };
+  }
+
+  if (!lower.startsWith("https://")) return null;
+  const rawPathOnly = extractRawUrlPath(trimmed);
+  if (hasDotOrEncodedTraversalSegment(rawPathOnly)) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password || !parsed.hostname) return null;
+  if (allowedOrigin && matchesAllowedOrigin(parsed.origin, allowedOrigin)) return null;
+  if (hasDotOrEncodedTraversalSegment(parsed.pathname)) return null;
+  if (isLoopbackOrPrivateHost(parsed.hostname)) return null;
+  return { url: parsed.href, needsAuth: false, kind: "external" };
+}
+
+function normalizeAudioText(value, maxChars) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || hasControlOrBackslash(trimmed)) return null;
+  return trimmed.length > maxChars ? trimmed.slice(0, maxChars) : trimmed;
+}
+
+export function normalizeAudioDurationSeconds(value) {
+  if (typeof value !== "number" || !Number.isInteger(value)) return null;
+  if (value < MIN_AUDIO_DURATION_SECONDS || value > MAX_AUDIO_DURATION_SECONDS) return null;
+  return value;
+}
+
+export function extractOptionAudioPreview(option, allowedOrigin = null) {
+  if (!option || typeof option !== "object") return null;
+  const preview = option.preview && typeof option.preview === "object" ? option.preview : null;
+  if (!preview) return null;
+  const hasOtherPreview = (typeof preview.video_url === "string" && preview.video_url.trim())
+    || (typeof preview.image_url === "string" && preview.image_url.trim())
+    || (typeof preview.html === "string" && preview.html.trim());
+  if (hasOtherPreview) return null;
+  const safe = sanitizeAudioUrl(preview.audio_url, allowedOrigin);
+  if (!safe) return null;
+  return {
+    url: safe.url,
+    needsAuth: safe.needsAuth,
+    sourceKind: safe.kind,
+    label: normalizeAudioText(preview.label, MAX_AUDIO_LABEL_CHARS),
+    durationSeconds: normalizeAudioDurationSeconds(preview.duration_seconds),
+    caption: normalizeAudioText(preview.caption, MAX_AUDIO_CAPTION_CHARS),
+  };
+}
+
+export function extractPromptAudioMedia(item, allowedOrigin = null) {
+  if (!item || typeof item !== "object" || item.kind !== "audio") return null;
+  const safe = sanitizeAudioUrl(item.url, allowedOrigin);
+  if (!safe) return null;
+  return {
+    url: safe.url,
+    needsAuth: safe.needsAuth,
+    sourceKind: safe.kind,
+    label: normalizeAudioText(item.label, MAX_AUDIO_LABEL_CHARS),
+    durationSeconds: normalizeAudioDurationSeconds(item.duration_seconds),
+    caption: normalizeAudioText(item.caption, MAX_AUDIO_CAPTION_CHARS),
+  };
+}
+
+export function formatAudioTimestamp(seconds) {
+  const safe = typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0
+    ? Math.floor(seconds)
+    : 0;
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export function createAudioPlaybackCoordinator() {
+  let activeId = null;
+  let activePause = null;
+  return {
+    requestPlay(id, pauseFn) {
+      if (activeId !== null && activeId !== id && typeof activePause === "function") {
+        const prevPause = activePause;
+        activeId = null;
+        activePause = null;
+        try {
+          prevPause();
+        } catch {
+          // Ignore pause errors from stale/unmounted players.
+        }
+      }
+      activeId = id;
+      activePause = typeof pauseFn === "function" ? pauseFn : null;
+    },
+    notifyStopped(id, pauseFn = null) {
+      if (activeId === id && (pauseFn === null || activePause === pauseFn)) {
+        activeId = null;
+        activePause = null;
+      }
+    },
+    pauseAll() {
+      if (typeof activePause === "function") {
+        const prevPause = activePause;
+        activeId = null;
+        activePause = null;
+        try {
+          prevPause();
+        } catch {
+          // Ignore pause errors from stale/unmounted players.
+        }
+      } else {
+        activeId = null;
+        activePause = null;
+      }
+    },
+    getActiveId() {
+      return activeId;
+    },
+  };
+}
+
 /**
  * Collect unique authenticated Momento attachment URLs with expected media kind
- * (`"image"` | `"video"`) referenced by a question's prompt-level `media` arrays
+ * (`"image"` | `"video"` | `"audio"`) referenced by a question's prompt-level `media` arrays
  * (max 8/prompt, 16/question) and option `preview` objects.
  *
  * When `promptIndex` is provided, only entries belonging to that prompt are returned
@@ -1861,6 +2058,10 @@ export function collectAuthorizedMediaEntries(question, allowedOrigin = null, { 
           if (item.poster_url) pushIfAuthed(item.poster_url, "image", true, emit);
           usedInPrompt += 1;
           promptMediaCount += 1;
+        } else if (item.kind === "audio") {
+          pushIfAuthed(item.url, "audio", false, emit);
+          usedInPrompt += 1;
+          promptMediaCount += 1;
         }
       }
     }
@@ -1873,6 +2074,8 @@ export function collectAuthorizedMediaEntries(question, allowedOrigin = null, { 
         if (preview.poster_url) pushIfAuthed(preview.poster_url, "image", true, emit);
       } else if (preview.image_url) {
         pushIfAuthed(preview.image_url, "image", true, emit);
+      } else if (!preview.html && preview.audio_url) {
+        pushIfAuthed(preview.audio_url, "audio", false, emit);
       }
     }
   }
@@ -5109,7 +5312,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     // so bearer tokens can never leak to cross-origin or unsafe URLs.
     const safeUrl = sanitizeMediaUrl(rawUrl, { allowedOrigin: validOrigin, allowDataImage: false });
     if (!safeUrl) return null;
-    if (kind !== "image" && kind !== "video") {
+    if (kind !== "image" && kind !== "video" && kind !== "audio") {
       throw new Error(`Invalid attachment media kind: ${String(kind)}`);
     }
 
@@ -5119,7 +5322,9 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         method: "GET",
         accept: kind === "video"
           ? "video/mp4,video/webm"
-          : "image/png,image/jpeg,image/webp,image/gif",
+          : kind === "audio"
+            ? "audio/mpeg,audio/mp4,audio/m4a,audio/wav,audio/ogg,audio/webm,audio/aac,audio/flac"
+            : "image/png,image/jpeg,image/webp,image/gif",
         signal,
       });
     } catch {
