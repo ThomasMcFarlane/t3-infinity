@@ -3,6 +3,13 @@ import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import type { ThreadListRowItem } from "../threads/threadList";
 import type { MobileSidebarStrings } from "./mobile-sidebar-parity.mjs";
 
+const ORCHESTRATOR_TITLE_RE = /\bOrchestrator$/i;
+function formatOrchestratorDisplayTitle(title: string): string {
+  if (!ORCHESTRATOR_TITLE_RE.test(title.trim())) return title;
+  const stripped = title.trim().replace(/\s*\bOrchestrator$/i, "").trim();
+  return stripped || title.trim();
+}
+
 export const modes = {
   status: "Status",
   alphabetical: "Alphabetical",
@@ -16,6 +23,7 @@ type SectionSettings = {
   collapsed?: boolean;
   pinned?: boolean;
   keepPending?: boolean;
+  hideOrchestratorSuffix?: boolean;
   inputLevel?: "subthreads" | "top-level";
   order?: string[];
   pins?: string[];
@@ -35,7 +43,7 @@ export type Preferences = {
 };
 export function defaults(): Preferences {
   return {
-    groups: [{ id: "orchestrators", name: "Orchestrators" }],
+    groups: [],
     assignments: {},
     projectAssignments: {},
     hiddenSections: [],
@@ -130,8 +138,6 @@ export function groupsFor(prefs: Preferences, threads: readonly Thread[]) {
   }
   return groups;
 }
-const isAutoOrchestratorTitle = (title: string) => /\bOrchestrator$/i.test(title.trim());
-
 export function membership(prefs: Preferences, thread: Thread) {
   if (thread.group) return thread.group.id;
   const key = keyOf(thread);
@@ -140,8 +146,7 @@ export function membership(prefs: Preferences, thread: Thread) {
   if (prefs.projectAssignments && Object.hasOwn(prefs.projectAssignments, projKey)) {
     return prefs.projectAssignments[projKey];
   }
-  // The desktop seeds orchestrators by title once. Explicit removals opt out.
-  return isAutoOrchestratorTitle(thread.title) ? "orchestrators" : null;
+  return null;
 }
 export function assignGroup(
   prefs: Preferences,
@@ -189,13 +194,7 @@ export function editGroup(
   delete sections[key];
   const assignments = { ...prefs.assignments };
   for (const [threadKey, assigned] of Object.entries(assignments)) {
-    if (assigned !== id) continue;
-    const thread = threads?.get(threadKey);
-    if (id !== "orchestrators" && thread && isAutoOrchestratorTitle(thread.title)) {
-      assignments[threadKey] = null;
-    } else {
-      delete assignments[threadKey];
-    }
+    if (assigned === id) delete assignments[threadKey];
   }
   const projectAssignments = { ...(prefs.projectAssignments ?? {}) };
   for (const [projKey, assigned] of Object.entries(projectAssignments)) {
@@ -389,11 +388,18 @@ function sortRows(section: Section, settings: SectionSettings, times: StatusTime
     if (section.mode === "custom") return manual(x) - manual(y);
     if (a.pinned && b.pinned) return 0;
     const tie = () => x.localeCompare(y);
-    if (section.mode === "alphabetical")
+    if (section.mode === "alphabetical") {
+      const leftTitle = settings.hideOrchestratorSuffix
+        ? formatOrchestratorDisplayTitle(left.title)
+        : left.title;
+      const rightTitle = settings.hideOrchestratorSuffix
+        ? formatOrchestratorDisplayTitle(right.title)
+        : right.title;
       return (
-        left.title.trim().localeCompare(right.title.trim(), undefined, { sensitivity: "base" }) ||
+        leftTitle.trim().localeCompare(rightTitle.trim(), undefined, { sensitivity: "base" }) ||
         tie()
       );
+    }
     if (section.mode === "status") {
       const first = times.get(x)!;
       const second = times.get(y)!;
@@ -571,8 +577,22 @@ export function organise(
         !s.collapsed ||
         key === selected ||
         (attention.has(key) && (prefs.needsInput || settings.keepPending))
-      )
+      ) {
+        if (settings.hideOrchestratorSuffix) {
+          const displayTitle = formatOrchestratorDisplayTitle(row.item.thread.title);
+          if (displayTitle !== row.item.thread.title) {
+            rows.push({
+              ...row,
+              item: {
+                ...row.item,
+                thread: { ...row.item.thread, title: displayTitle },
+              },
+            });
+            continue;
+          }
+        }
         rows.push(row);
+      }
     }
   }
   return {

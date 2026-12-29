@@ -81,6 +81,7 @@ export const MOBILE_SIDEBAR_STRINGS = Object.freeze({
     keepPendingInGroup: "Keep pending in group",
     inputLevelTopLevel: "Needs input: Top-level only",
     inputLevelSubthreads: "Needs input: Subthreads",
+    hideOrchestratorSuffix: "Hide 'Orchestrator' suffix",
     emptyNeedsInputTitle: "No chats need input",
     emptyNeedsInputDetail: "Show all chats to see the rest.",
     optionsFor: (name) => `Options for ${name}`,
@@ -148,6 +149,7 @@ export const MOBILE_SIDEBAR_STRINGS = Object.freeze({
     keepPendingInGroup: "เก็บรายการรอดำเนินการไว้ในกลุ่ม",
     inputLevelTopLevel: "รอข้อมูล: เฉพาะระดับบนสุด",
     inputLevelSubthreads: "รอข้อมูล: รวมเธรดย่อย",
+    hideOrchestratorSuffix: "ซ่อนคำว่า 'Orchestrator' ต่อท้าย",
     emptyNeedsInputTitle: "ไม่มีแชทที่รอข้อมูล",
     emptyNeedsInputDetail: "แสดงแชททั้งหมดเพื่อดูรายการที่เหลือ",
     optionsFor: (name) => `ตัวเลือกสำหรับ ${name}`,
@@ -192,6 +194,18 @@ function statusBucket(thread) {
   if (["failed", "error"].includes(status)) return 1;
   if (["preparing", "queued", "starting", "running", "working", "in_progress", "waiting"].includes(status)) return 2;
   return 3;
+}
+
+export function isOrchestratorTitle(title) {
+  return typeof title === "string" && title.trim().length >= 12 && /\bOrchestrator$/i.test(title.trim());
+}
+
+export function formatOrchestratorDisplayTitle(title) {
+  if (typeof title !== "string") return title;
+  const trimmed = title.trim();
+  if (!/\bOrchestrator$/i.test(trimmed)) return title;
+  const stripped = trimmed.replace(/\s*\bOrchestrator$/i, "").trim();
+  return stripped || trimmed;
 }
 
 export function normaliseMobileSidebarSortMode(mode) {

@@ -216,14 +216,9 @@ export function ThreadTools({
 }
 
 export function SidebarBar({ sidebar, permissions }: Props) {
-  const { prefs, open, menu, strings, hiddenCount } = sidebar;
+  const { open, menu, strings, hiddenCount } = sidebar;
   return (
-    <View className="min-w-0 shrink-0 flex-row flex-wrap items-center justify-between gap-x-1 overflow-hidden px-2">
-      <Action
-        label={strings.needsInput}
-        selected={!!prefs.needsInput}
-        press={() => update((p) => ({ ...p, needsInput: !p.needsInput }))}
-      />
+    <View className="min-w-0 shrink-0 flex-row flex-wrap items-center justify-end gap-x-1 overflow-hidden px-2">
       {hiddenCount > 0 ? (
         <Action
           label={strings.hiddenButton(hiddenCount)}
@@ -729,6 +724,16 @@ function Options({ menu, sidebar, permissions }: Props & { menu: Menu }) {
                         />
                       </>
                     ) : null}
+                    <Action
+                      label={strings.hideOrchestratorSuffix}
+                      selected={!!settings.hideOrchestratorSuffix}
+                      press={() =>
+                        configure(section.key, (s) => ({
+                          ...s,
+                          hideOrchestratorSuffix: !s.hideOrchestratorSuffix,
+                        }))
+                      }
+                    />
                     <Action
                       label={
                         settings.inputLevel === "top-level"
