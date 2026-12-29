@@ -1636,6 +1636,35 @@ test("mo-f3t2jh: resolveMemoryControlSpec and resolveCpuControlSpec handle range
   assert.equal(resolveCpuControlSpec({ type: "cpu_slider", requested_milli: 1000, step_milli: 100, step_millis: 200 }), null);
 });
 
+test("mo-w3xi0z: buildLinearRangeStops aligns stops to min + n * step, plus requested and max", () => {
+  const cpuAligned = resolveCpuControlSpec({
+    type: "cpu_slider",
+    requested_milli: 2250,
+    min_milli: 1000,
+    max_milli: 4300,
+    step_milli: 1000,
+  });
+  assert.ok(cpuAligned);
+  assert.deepEqual(cpuAligned.stops, [1000, 2000, 2250, 3000, 4000, 4300]);
+
+  const memDecimal = resolveMemoryControlSpec({
+    type: "memory_slider",
+    requested_bytes: 3_000_000_000,
+    min_bytes: 1_500_000_000,
+    max_bytes: 5_200_000_000,
+    step_bytes: 1_000_000_000,
+  });
+  assert.ok(memDecimal);
+  assert.deepEqual(memDecimal.stops, [
+    1_500_000_000,
+    2_500_000_000,
+    3_000_000_000,
+    3_500_000_000,
+    4_500_000_000,
+    5_200_000_000,
+  ]);
+});
+
 test("mo-f3t2jh: buildApprovalAnswerBody honours validated grantedOverrides for memory_bytes and cpu_millis", () => {
   const gib = 1024 ** 3;
   const question = {

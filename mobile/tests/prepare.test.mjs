@@ -147,7 +147,8 @@ test("pause toggles a separate retry tooltip without replacing the current drawe
   assert.match(pill, /tooltip=\{pauseVisible && [\s\S]*?\{paused\}[\s\S]*?"Retry"[\s\S]*?onPress=\{refresh\}/);
   assert.doesNotMatch(pill.slice(pill.indexOf("<ThreadLink.Provider")), /Momento sync paused/);
   const overlay = readFileSync(dir + "PillOverlay.tsx", "utf8");
-  assert.match(overlay, /\{tooltip\}\s*\{bar\}/);
+  assert.match(overlay, /\{!children && tooltip\}\s*\{bar\}/);
+  assert.match(overlay, /pointerEvents="box-none"[\s\S]*?\{tooltip\}/);
 });
 
 test("mo-bbms69: mobile working latch persists provider logo and compact mode keeps ProviderIcon", async () => {
