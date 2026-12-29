@@ -18,6 +18,7 @@ import { Asked, QuestionText, ThreadLink } from "./QuestionText";
 import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { useInlineVoiceDock } from "../voice-input/GlobalVoiceInputControl";
 import { useMomento } from "./useMomento";
+import { parseApprovalCard } from "./approvalCard";
 import {
   resolveProjectKey,
   isApprovalQuestion,
@@ -27,13 +28,11 @@ import {
   type Question,
 } from "./momento-api-client.mjs";
 import {
-  countActiveFilters,
-  filterRows,
   latchWorkingIdentity,
   reconcile,
+  selectDefaultTab,
   selectTab,
   type Drawer,
-  type Filters,
   type Row,
   type Seen,
   type Tab,
@@ -61,100 +60,26 @@ const seenKey = "infinity.attention.seen";
 
 function CompactChip({
   label,
-  selected,
+  disabled,
   onPress,
 }: {
   label: string;
-  selected?: boolean;
+  disabled?: boolean;
   onPress: () => void;
 }) {
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityState={{ selected }}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
       onPress={onPress}
-      className={`min-h-8 shrink-0 flex-row items-center justify-center rounded-lg px-2.5 py-1 active:opacity-70 ${selected ? "bg-subtle" : "bg-transparent"}`}
+      className="min-h-8 shrink-0 flex-row items-center justify-center rounded-lg px-2 py-1 active:opacity-70"
+      style={{ opacity: disabled ? 0.4 : 1 }}
     >
-      <Text
-        numberOfLines={1}
-        className={`text-xs ${selected ? "font-t3-bold text-foreground" : "text-foreground-muted"}`}
-      >
+      <Text numberOfLines={1} className="text-xs font-t3-medium text-foreground-muted">
         {label}
       </Text>
     </Pressable>
-  );
-}
-
-function FilterBar({
-  rows,
-  filters,
-  change,
-}: {
-  rows: Item[];
-  filters: Filters;
-  change: (value: Filters) => void;
-}) {
-  const [field, setField] = useState<keyof Filters>();
-  const fields: Record<keyof Filters, string> = {
-    severity: "Severity",
-    project: "Project",
-    type: "Type",
-    read: "Read",
-  };
-  const activeCount = countActiveFilters(filters);
-  const options = !field
-    ? []
-    : field === "read"
-      ? ["Read", "Unread"]
-      : Array.from(new Set(rows.map((row) => (field === "type" ? row.tab : row[field])))).sort();
-  return (
-    <View className="gap-1.5 border-b border-input-border pb-2">
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        style={{ flexGrow: 0, flexShrink: 0 }}
-        keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{ gap: 4, paddingHorizontal: 2 }}
-      >
-        {(Object.keys(fields) as Array<keyof Filters>).map((name) => (
-          <CompactChip
-            key={name}
-            label={fields[name] + (filters[name] ? " · " + (name === "type" ? titles[filters[name] as Tab] : filters[name]) : "")}
-            selected={field === name || Boolean(filters[name])}
-            onPress={() => setField(field === name ? undefined : name)}
-          />
-        ))}
-        {activeCount > 0 && (
-          <CompactChip
-            label="Reset"
-            onPress={() => {
-              change({});
-              setField(undefined);
-            }}
-          />
-        )}
-      </ScrollView>
-      {field && (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={{ flexGrow: 0, flexShrink: 0 }}
-          contentContainerStyle={{ gap: 4, paddingHorizontal: 2 }}
-        >
-          {options.map((option) => (
-            <CompactChip
-              key={option}
-              label={field === "type" ? titles[option as Tab] : option}
-              selected={filters[field] === option}
-              onPress={() => {
-                change({ ...filters, [field]: filters[field] === option ? undefined : option });
-                setField(undefined);
-              }}
-            />
-          ))}
-        </ScrollView>
-      )}
-    </View>
   );
 }
 
@@ -162,14 +87,6 @@ function CloseIcon({ color }: { color: string }) {
   return (
     <Svg width={15} height={15} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round">
       <Path d="M18 6L6 18M6 6l12 12" />
-    </Svg>
-  );
-}
-
-function FilterIcon({ color }: { color: string }) {
-  return (
-    <Svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-      <Path d="M4 6h16M7 12h10M10 18h4" />
     </Svg>
   );
 }
@@ -187,8 +104,6 @@ export function InfinityPill(props: Props) {
   const voiceDock = useInlineVoiceDock(focused);
   const [showReason, setShowReason] = useState(false);
   const [drawer, setDrawer] = useState<Drawer>(null);
-  const [filters, setFilters] = useState<Filters>({});
-  const [showFilters, setShowFilters] = useState(false);
   const [latchedWorking, setLatchedWorking] = useState<ThreadWorkingLatch>({ key: null });
   const root = useRef<ViewInstance>(null);
   const [anchor, setAnchor] = useState<Anchor>();
@@ -282,12 +197,9 @@ export function InfinityPill(props: Props) {
   if (current !== drawer) setDrawer(current);
   if (showReason && !pauseVisible) setShowReason(false);
   if (!rows.length && !paused && !voiceDock) return null;
-  const selected = rows.find((row) => row.id === current?.selected);
-  const visible = filterRows(
-    current?.all ? rows : rows.filter((row) => row.tab === current?.tab),
-    filters,
-    seen,
-  );
+  const visible = current ? rows.filter((row) => row.tab === current.tab) : [];
+  const selected = visible.find((row) => row.id === current?.selected);
+  const selectedIndex = selected ? visible.findIndex((row) => row.id === selected.id) : -1;
   const close = () => {
     setShowReason(false);
     Keyboard.dismiss();
@@ -296,10 +208,10 @@ export function InfinityPill(props: Props) {
   const back = () => {
     if (!current?.selected) return close();
     Keyboard.dismiss();
-    setDrawer({ tab: current.tab, all: current.all });
+    setDrawer({ tab: current.tab });
   };
-  function withAnchor(open: () => void) {
-    if (overlay) return open();
+  function withAnchor(openOverlay: () => void) {
+    if (overlay) return openOverlay();
     root.current?.measureInWindow((left, top, measuredWidth, measuredHeight) => {
       if (!measuredWidth || !measuredHeight) return;
       setAnchor({
@@ -310,12 +222,11 @@ export function InfinityPill(props: Props) {
         windowWidth: width,
         windowHeight: height,
       });
-      open();
+      openOverlay();
     });
   }
   function show(next: Drawer) {
     setShowReason(false);
-    setFilters({});
     if (!next) return close();
     if (current) Keyboard.dismiss();
     withAnchor(() => setDrawer(next));
@@ -328,10 +239,18 @@ export function InfinityPill(props: Props) {
     const latest = { ...JSON.parse(Storage.getItemSync(seenKey) ?? "{}"), [row.id]: row.revision };
     Storage.setItemSync(seenKey, JSON.stringify(latest));
     setSeen(latest);
-    setDrawer({ tab: row.tab, selected: row.id, all: current?.all });
+    setDrawer({ tab: row.tab, selected: row.id });
   };
   const task = selected?.task;
-  const link = task?.leaseThreadLink ?? task?.thread_link ?? selected?.question?.thread_link;
+  const approvalMeta =
+    selected?.question && isApprovalQuestion(selected.question)
+      ? parseApprovalCard(selected.question)
+      : null;
+  const link =
+    task?.leaseThreadLink ??
+    task?.thread_link ??
+    approvalMeta?.threadLink ??
+    selected?.question?.thread_link;
   const linked = link ? parseT3ThreadHref(link) : null;
   const ref = linked?.ok
     ? { env: linked.environmentId, bare: linked.threadId }
@@ -342,6 +261,7 @@ export function InfinityPill(props: Props) {
         task?.environment_id ?? selected?.question?.environment_id ?? props.environmentId,
       );
   const hideReason = () => setShowReason(false);
+  const defaultTab = selectDefaultTab(counts, current?.tab);
   const bar = (
     <PillBar
       {...props}
@@ -349,16 +269,18 @@ export function InfinityPill(props: Props) {
       startedAt={activeStartedAt}
       counts={counts}
       expanded={Boolean(current)}
-      toggle={rows.length ? () => show(current ? null : { tab: "input", all: true }) : undefined}
+      toggle={
+        defaultTab
+          ? () => show(current ? null : { tab: defaultTab })
+          : undefined
+      }
       voiceDock={voiceDock}
       pauseVisible={pauseVisible}
-      current={current?.all ? undefined : current?.tab}
+      current={current?.tab}
       select={(tab) => show(selectTab(current, tab))}
       onPause={paused ? () => withAnchor(() => setShowReason(!pauseVisible)) : undefined}
     />
   );
-  const activeFilterCount = countActiveFilters(filters);
-  const availableTabs = (["own", "waiting", "input", "approval"] as const).filter((tab) => counts[tab] > 0);
   const mutedColor = colors["--color-foreground-muted"];
   const accentColor = (tab: Tab) =>
     tab === "own"
@@ -403,58 +325,48 @@ export function InfinityPill(props: Props) {
         >
           {current && (
             <ThreadLink.Provider value={navigate}>
-              <View className="flex-row items-center gap-1.5 border-b border-input-border pb-2">
+              <View className="min-w-0 flex-row items-center justify-between gap-1.5 border-b border-input-border/60 pb-2">
                 {selected ? (
                   <>
-                    <CompactChip label={"‹ All (" + visible.length + ")"} onPress={back} />
-                    <Text numberOfLines={1} className="min-w-0 flex-1 text-center text-xs font-t3-bold text-foreground-muted">
-                      {titles[selected.tab]}
-                    </Text>
+                    <CompactChip label={`‹ All (${visible.length})`} onPress={back} />
+                    {visible.length > 1 ? (
+                      <View className="min-w-0 flex-row items-center gap-1">
+                        <CompactChip
+                          label="‹"
+                          disabled={selectedIndex <= 0}
+                          onPress={() => {
+                            const prevRow = visible[selectedIndex - 1];
+                            if (prevRow) open(prevRow);
+                          }}
+                        />
+                        <Text numberOfLines={1} className="text-xs font-t3-medium text-foreground-muted">
+                          {selectedIndex + 1} / {visible.length}
+                        </Text>
+                        <CompactChip
+                          label="›"
+                          disabled={selectedIndex < 0 || selectedIndex >= visible.length - 1}
+                          onPress={() => {
+                            const nextRow = visible[selectedIndex + 1];
+                            if (nextRow) open(nextRow);
+                          }}
+                        />
+                      </View>
+                    ) : (
+                      <Text numberOfLines={1} className="min-w-0 flex-1 text-center text-xs font-t3-bold text-foreground-muted">
+                        {titles[selected.tab]}
+                      </Text>
+                    )}
                   </>
                 ) : (
-                  <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    style={{ flexGrow: 1, flexShrink: 1, minWidth: 0 }}
-                    keyboardShouldPersistTaps="handled"
-                    contentContainerStyle={{ gap: 4, alignItems: "center" }}
-                  >
-                    {availableTabs.length > 1 && (
-                      <CompactChip
-                        label={`All ${rows.length}`}
-                        selected={Boolean(current.all)}
-                        onPress={() => {
-                          setFilters({});
-                          setDrawer({ tab: current.tab, all: true });
-                        }}
-                      />
-                    )}
-                    {availableTabs.map((tab) => (
-                      <CompactChip
-                        key={tab}
-                        label={`${titles[tab]} ${counts[tab]}`}
-                        selected={!current.all && current.tab === tab}
-                        onPress={() => {
-                          setFilters({});
-                          setDrawer({ tab, all: false });
-                        }}
-                      />
-                    ))}
-                  </ScrollView>
-                )}
-                {!selected && rows.length > 1 && (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={showFilters ? "Hide filters" : "Show filters"}
-                    accessibilityState={{ expanded: showFilters }}
-                    onPress={() => setShowFilters((v) => !v)}
-                    className={`min-h-8 min-w-8 shrink-0 flex-row items-center justify-center gap-1 rounded-lg px-1.5 active:opacity-70 ${showFilters || activeFilterCount > 0 ? "bg-subtle" : ""}`}
-                  >
-                    <FilterIcon color={showFilters || activeFilterCount > 0 ? colors["--color-foreground"] : mutedColor} />
-                    {activeFilterCount > 0 && (
-                      <Text className="text-xs font-t3-bold">{activeFilterCount}</Text>
-                    )}
-                  </Pressable>
+                  <View className="min-w-0 flex-1 flex-row items-center gap-1.5 px-1">
+                    <RowStatusDot color={accentColor(current.tab)} />
+                    <Text numberOfLines={1} className="min-w-0 shrink text-xs font-t3-bold text-foreground">
+                      {titles[current.tab]}
+                    </Text>
+                    <Text numberOfLines={1} className="text-xs text-foreground-muted">
+                      ({visible.length})
+                    </Text>
+                  </View>
                 )}
                 <Pressable
                   accessibilityRole="button"
@@ -465,25 +377,26 @@ export function InfinityPill(props: Props) {
                   <CloseIcon color={mutedColor} />
                 </Pressable>
               </View>
-              {(showFilters || activeFilterCount > 0) && !selected && rows.length > 1 && (
-                <FilterBar rows={rows} filters={filters} change={setFilters} />
-              )}
               <ScrollView
-                key={selected?.id ?? (current.all ? "all" : current.tab)}
+                key={selected?.id ?? current.tab}
                 keyboardShouldPersistTaps="handled"
                 contentContainerStyle={{ gap: 2, paddingTop: 4, paddingBottom: 2 }}
                 style={{ flexGrow: 0, flexShrink: 1, minWidth: 0 }}
               >
                 {selected ? (
-                  <View className="gap-2 px-1 py-1">
-                    <Text className="text-xs text-foreground-muted">
-                      {selected.project} · {selected.severity}
+                  <View className="min-w-0 gap-2 px-1 py-1">
+                    <View className="min-w-0 flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <Text numberOfLines={1} className="min-w-0 shrink text-xs text-foreground-muted">
+                        {selected.project} · {selected.severity}
+                      </Text>
+                      {selected.question && <Asked at={selected.question.created_at} exact />}
+                    </View>
+                    <Text selectable className="min-w-0 font-t3-bold text-base text-foreground">
+                      {approvalMeta ? approvalMeta.title : selected.title}
                     </Text>
-                    {selected.question && <Asked at={selected.question.created_at} exact />}
-                    <QuestionText className="font-t3-bold text-base">{selected.title}</QuestionText>
                     {selected.detail}
                     {task && (
-                      <Text selectable className="text-sm text-foreground-muted">
+                      <Text selectable className="min-w-0 text-sm text-foreground-muted">
                         {[task.status, task.activityLabel, task.description]
                           .filter(Boolean)
                           .join("\n")}
@@ -495,7 +408,7 @@ export function InfinityPill(props: Props) {
                         onResolved={() => {
                           resolve(selected.question!.id);
                           setDrawer((prev) =>
-                            prev?.selected === selected.id ? { tab: prev.tab, all: prev.all } : prev,
+                            prev?.selected === selected.id ? { tab: prev.tab } : prev,
                           );
                         }}
                       />
@@ -518,7 +431,7 @@ export function InfinityPill(props: Props) {
                     const showDivider = idx < visible.length - 1;
                     const metaParts = isCurrentTurn
                       ? [row.project, "Current turn"]
-                      : [row.project, ...(current.all ? [titles[row.tab]] : []), ...(row.severity && row.severity !== "Normal" ? [row.severity] : [])];
+                      : [row.project, ...(row.severity && row.severity !== "Normal" ? [row.severity] : [])];
                     return (
                       <Pressable
                         key={row.id}
@@ -554,10 +467,6 @@ export function InfinityPill(props: Props) {
                       </Pressable>
                     );
                   })
-                ) : rows.length ? (
-                  <Text className="px-2 py-3 text-sm text-foreground-muted">
-                    No alerts match these filters.
-                  </Text>
                 ) : null}
               </ScrollView>
             </ThreadLink.Provider>
