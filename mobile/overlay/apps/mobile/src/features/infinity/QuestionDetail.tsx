@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, PanResponder, Pressable, View, type LayoutChangeEvent } from "react-native";
 import { AppText as Text, AppTextInput as Input } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
@@ -19,14 +19,19 @@ import { getPromptPaginationState, stepNext, stepPrev } from "./pagination";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { getPillCopy } from "./pillI18n";
 import {
+  SLIDER_THUMB_SIZE,
   formatBytesAsGibInput,
   formatMillisAsCoresInput,
   isIntermediateNumericDraft,
+  isResourceValueServerValid,
   locationXToRatio,
   nearestStopIndex,
+  pageXToRatio,
   parseCoresInputToMillis,
   parseGibInputToBytes,
+  shouldClaimSliderMove,
   sliderRatioToValue,
+  snapResourceValueToServerRule,
   valueToSliderRatio,
 } from "./resourceSlider";
 import {
@@ -111,40 +116,86 @@ function ResourceTrackSlider({
   onStep: (delta: number) => void;
 }) {
   const [trackWidth, setTrackWidth] = useState(0);
+  const trackWidthRef = useRef(0);
+  const trackPageXRef = useRef(0);
+  const stopsRef = useRef(stops);
+  const minRef = useRef(min);
+  const maxRef = useRef(max);
+  const disabledRef = useRef(Boolean(disabled));
+  const onChangeRef = useRef(onChange);
+  const didDragRef = useRef(false);
 
-  const panResponder = useMemo(() => {
-    const applyLocationX = (locationX: number) => {
-      if (disabled || trackWidth <= 0) return;
-      const ratio = locationXToRatio(locationX, trackWidth);
-      const next = sliderRatioToValue(ratio, stops, min, max);
-      onChange(next);
+  useEffect(() => {
+    trackWidthRef.current = trackWidth;
+  }, [trackWidth]);
+
+  useEffect(() => {
+    stopsRef.current = stops;
+    minRef.current = min;
+    maxRef.current = max;
+    disabledRef.current = Boolean(disabled);
+    onChangeRef.current = onChange;
+  }, [stops, min, max, disabled, onChange]);
+
+  const [panResponder] = useState(() => {
+    const applyRatio = (ratio: number) => {
+      if (disabledRef.current || trackWidthRef.current <= 0) return;
+      const next = sliderRatioToValue(ratio, stopsRef.current, minRef.current, maxRef.current);
+      onChangeRef.current(next);
     };
 
     return PanResponder.create({
-      onStartShouldSetPanResponder: () => !disabled,
+      onStartShouldSetPanResponder: () => !disabledRef.current,
       onMoveShouldSetPanResponder: (_, gs) =>
-        !disabled && Math.abs(gs.dx) >= Math.abs(gs.dy) * 0.5,
+        !disabledRef.current && shouldClaimSliderMove(gs.dx, gs.dy),
       onPanResponderTerminationRequest: () => false,
       onShouldBlockNativeResponder: () => true,
       onPanResponderGrant: (evt) => {
-        applyLocationX(evt.nativeEvent.locationX);
+        didDragRef.current = false;
+        const { pageX, locationX } = evt.nativeEvent;
+        if (Number.isFinite(pageX) && Number.isFinite(locationX)) {
+          trackPageXRef.current = pageX - locationX;
+        }
       },
-      onPanResponderMove: (evt) => {
-        applyLocationX(evt.nativeEvent.locationX);
+      onPanResponderMove: (evt, gs) => {
+        if (!didDragRef.current && !shouldClaimSliderMove(gs.dx, gs.dy)) return;
+        didDragRef.current = true;
+        const { pageX } = evt.nativeEvent;
+        const width = trackWidthRef.current;
+        if (width <= 0 || !Number.isFinite(pageX)) return;
+        applyRatio(pageXToRatio(pageX, trackPageXRef.current, width));
+      },
+      onPanResponderRelease: (evt, gs) => {
+        const width = trackWidthRef.current;
+        if (width <= 0 || disabledRef.current) return;
+        if (!didDragRef.current && Math.abs(gs.dx) <= 6 && Math.abs(gs.dy) <= 6) {
+          const { pageX } = evt.nativeEvent;
+          if (Number.isFinite(pageX)) {
+            applyRatio(pageXToRatio(pageX, trackPageXRef.current, width));
+          } else {
+            applyRatio(locationXToRatio(evt.nativeEvent.locationX, width));
+          }
+        }
+        didDragRef.current = false;
+      },
+      onPanResponderTerminate: () => {
+        didDragRef.current = false;
       },
     });
-  }, [disabled, trackWidth, stops, min, max, onChange]);
+  });
 
   const handleLayout = useCallback((e: LayoutChangeEvent) => {
     const w = e.nativeEvent.layout.width;
     if (w > 0) {
+      trackWidthRef.current = w;
       setTrackWidth(w);
     }
   }, []);
 
   const ratio = valueToSliderRatio(value, stops);
   const pct = Math.max(0, Math.min(100, ratio * 100));
-  const thumbLeft = trackWidth > 0 ? Math.max(0, Math.min(trackWidth - 18, ratio * (trackWidth - 18))) : 0;
+  const travel = Math.max(0, trackWidth - SLIDER_THUMB_SIZE);
+  const thumbLeft = trackWidth > 0 ? Math.max(0, Math.min(travel, ratio * travel)) : 0;
 
   return (
     <View
@@ -525,13 +576,9 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   );
   const [durationSecs, setDurationSecs] = useState<number>(spec?.requestedSecs ?? 0);
   const [memory, setMemory] = useState(String(memSpec?.requestedBytes ?? ""));
-  const [memoryText, setMemoryText] = useState(
-    memSpec ? formatBytesAsGibInput(memSpec.requestedBytes) : "",
-  );
+  const [memoryDraft, setMemoryDraft] = useState<string | null>(null);
   const [cpu, setCpu] = useState(String(cpuSpec?.requestedMilli ?? ""));
-  const [cpuText, setCpuText] = useState(
-    cpuSpec ? formatMillisAsCoresInput(cpuSpec.requestedMilli) : "",
-  );
+  const [cpuDraft, setCpuDraft] = useState<string | null>(null);
   const [grantScope, setGrantScope] = useState<ApprovalGrantScope | "">(
     grantScopeSpec?.defaultScope ?? "",
   );
@@ -560,38 +607,50 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const seconds = durationParsed?.ok ? durationParsed.secs : durationSecs;
   const memoryBytes = Number(memory);
   const cpuMillis = Number(cpu);
-  const memoryError = memSpec
+  const memoryText = memSpec ? (memoryDraft ?? formatBytesAsGibInput(memoryBytes)) : "";
+  const cpuText = cpuSpec ? (cpuDraft ?? formatMillisAsCoresInput(cpuMillis)) : "";
+  const memoryError = memSpec && memoryDraft !== null
     ? (() => {
-        const trimmed = memoryText.trim();
+        const trimmed = memoryDraft.trim();
         if (!trimmed) return pillCopy.resourceNumberInvalid;
         const parsed = parseGibInputToBytes(trimmed, {
           minBytes: memSpec.minBytes,
           maxBytes: memSpec.maxBytes,
+          stepBytes: memSpec.stepBytes,
+          requestedBytes: memSpec.requestedBytes,
+          stops: memSpec.stops,
+          hasOptions: memSpec.hasOptions,
         });
         if (!parsed.ok) {
-          const fmtMin = formatBytes(memSpec.minBytes) ?? `${memSpec.minBytes} B`;
-          const fmtMax = formatBytes(memSpec.maxBytes) ?? `${memSpec.maxBytes} B`;
-          return /^\d/.test(trimmed) || /^\.\d/.test(trimmed)
-            ? pillCopy.resourceRangeError(fmtMin, fmtMax)
-            : pillCopy.resourceNumberInvalid;
+          if (parsed.reason === "range") {
+            const fmtMin = formatBytes(memSpec.minBytes) ?? `${memSpec.minBytes} B`;
+            const fmtMax = formatBytes(memSpec.maxBytes) ?? `${memSpec.maxBytes} B`;
+            return pillCopy.resourceRangeError(fmtMin, fmtMax);
+          }
+          return pillCopy.resourceNumberInvalid;
         }
         return null;
       })()
     : null;
-  const cpuError = cpuSpec
+  const cpuError = cpuSpec && cpuDraft !== null
     ? (() => {
-        const trimmed = cpuText.trim();
+        const trimmed = cpuDraft.trim();
         if (!trimmed) return pillCopy.resourceNumberInvalid;
         const parsed = parseCoresInputToMillis(trimmed, {
           minMilli: cpuSpec.minMilli,
           maxMilli: cpuSpec.maxMilli,
+          stepMilli: cpuSpec.stepMilli,
+          requestedMilli: cpuSpec.requestedMilli,
+          stops: cpuSpec.stops,
+          hasOptions: cpuSpec.hasOptions,
         });
         if (!parsed.ok) {
-          const fmtMin = `${formatMillisAsCoresInput(cpuSpec.minMilli)} ${pillCopy.coresLabel}`;
-          const fmtMax = `${formatMillisAsCoresInput(cpuSpec.maxMilli)} ${pillCopy.coresLabel}`;
-          return /^\d/.test(trimmed) || /^\.\d/.test(trimmed)
-            ? pillCopy.resourceRangeError(fmtMin, fmtMax)
-            : pillCopy.resourceNumberInvalid;
+          if (parsed.reason === "range") {
+            const fmtMin = `${formatMillisAsCoresInput(cpuSpec.minMilli)} ${pillCopy.coresLabel}`;
+            const fmtMax = `${formatMillisAsCoresInput(cpuSpec.maxMilli)} ${pillCopy.coresLabel}`;
+            return pillCopy.resourceRangeError(fmtMin, fmtMax);
+          }
+          return pillCopy.resourceNumberInvalid;
         }
         return null;
       })()
@@ -600,16 +659,24 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
     (spec && !durationParsed?.ok) ||
     (memSpec &&
       (Boolean(memoryError) ||
-        !Number.isSafeInteger(memoryBytes) ||
-        memoryBytes <= 0 ||
-        memoryBytes < memSpec.minBytes ||
-        memoryBytes > memSpec.maxBytes)) ||
+        !isResourceValueServerValid(memoryBytes, {
+          min: memSpec.minBytes,
+          max: memSpec.maxBytes,
+          step: memSpec.stepBytes,
+          requested: memSpec.requestedBytes,
+          stops: memSpec.stops,
+          hasOptions: memSpec.hasOptions,
+        }))) ||
     (cpuSpec &&
       (Boolean(cpuError) ||
-        !Number.isSafeInteger(cpuMillis) ||
-        cpuMillis <= 0 ||
-        cpuMillis < cpuSpec.minMilli ||
-        cpuMillis > cpuSpec.maxMilli));
+        !isResourceValueServerValid(cpuMillis, {
+          min: cpuSpec.minMilli,
+          max: cpuSpec.maxMilli,
+          step: cpuSpec.stepMilli,
+          requested: cpuSpec.requestedMilli,
+          stops: cpuSpec.stops,
+          hasOptions: cpuSpec.hasOptions,
+        })));
   const flush = useCallback(() => {
     clearTimeout(timer.current);
     const changes = pending.current;
@@ -666,9 +733,55 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           grant_scope?: ApprovalGrantScope;
         } = {};
         if (action === "approved") {
+          let resolvedMemoryBytes = memoryBytes;
+          if (memSpec && memoryDraft !== null) {
+            const parsedMem = parseGibInputToBytes(
+              memoryDraft,
+              {
+                minBytes: memSpec.minBytes,
+                maxBytes: memSpec.maxBytes,
+                stepBytes: memSpec.stepBytes,
+                requestedBytes: memSpec.requestedBytes,
+                stops: memSpec.stops,
+                hasOptions: memSpec.hasOptions,
+              },
+              { snap: true },
+            );
+            if (!parsedMem.ok) {
+              throw new Error("Check the grant controls and expiry.");
+            }
+            resolvedMemoryBytes = parsedMem.value;
+            if (parsedMem.snapped) {
+              setMemory(String(parsedMem.value));
+              setMemoryDraft(null);
+            }
+          }
+          let resolvedCpuMillis = cpuMillis;
+          if (cpuSpec && cpuDraft !== null) {
+            const parsedCpu = parseCoresInputToMillis(
+              cpuDraft,
+              {
+                minMilli: cpuSpec.minMilli,
+                maxMilli: cpuSpec.maxMilli,
+                stepMilli: cpuSpec.stepMilli,
+                requestedMilli: cpuSpec.requestedMilli,
+                stops: cpuSpec.stops,
+                hasOptions: cpuSpec.hasOptions,
+              },
+              { snap: true },
+            );
+            if (!parsedCpu.ok) {
+              throw new Error("Check the grant controls and expiry.");
+            }
+            resolvedCpuMillis = parsedCpu.value;
+            if (parsedCpu.snapped) {
+              setCpu(String(parsedCpu.value));
+              setCpuDraft(null);
+            }
+          }
           if (spec) grantedOverrides.duration_seconds = seconds;
-          if (memSpec) grantedOverrides.memory_bytes = memoryBytes;
-          if (cpuSpec) grantedOverrides.cpu_millis = cpuMillis;
+          if (memSpec) grantedOverrides.memory_bytes = resolvedMemoryBytes;
+          if (cpuSpec) grantedOverrides.cpu_millis = resolvedCpuMillis;
           if (grantScopeSpec && selectedGrantScope) {
             grantedOverrides.grant_scope = selectedGrantScope;
           }
@@ -842,11 +955,19 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           {memSpec && (() => {
             const formatMem = (bytes: number) =>
               formatBytes(bytes) ?? `${Math.round(bytes / 1024 ** 2)} MiB`;
+            const memSnapSpec = {
+              min: memSpec.minBytes,
+              max: memSpec.maxBytes,
+              step: memSpec.stepBytes,
+              requested: memSpec.requestedBytes,
+              stops: memSpec.stops,
+              hasOptions: memSpec.hasOptions,
+            };
             const memIdx = nearestStopIndex(memSpec.stops, memoryBytes);
             const setMemValue = (nextBytes: number) => {
-              const clamped = Math.max(memSpec.minBytes, Math.min(memSpec.maxBytes, Math.round(nextBytes)));
-              setMemory(String(clamped));
-              setMemoryText(formatBytesAsGibInput(clamped));
+              const snapped = snapResourceValueToServerRule(nextBytes, memSnapSpec);
+              setMemory(String(snapped));
+              setMemoryDraft(null);
             };
             const stepMem = (delta: number) => {
               const next = memSpec.stops[Math.max(0, Math.min(memSpec.stops.length - 1, memIdx + delta))];
@@ -864,21 +985,37 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                       keyboardType="decimal-pad"
                       value={memoryText}
                       onChangeText={(next) => {
-                        setMemoryText(next);
+                        setMemoryDraft(next);
                         if (isIntermediateNumericDraft(next) && next.trim() === "") return;
-                        const parsed = parseGibInputToBytes(next, {
-                          minBytes: memSpec.minBytes,
-                          maxBytes: memSpec.maxBytes,
-                        });
+                        const parsed = parseGibInputToBytes(
+                          next,
+                          {
+                            minBytes: memSpec.minBytes,
+                            maxBytes: memSpec.maxBytes,
+                            stepBytes: memSpec.stepBytes,
+                            requestedBytes: memSpec.requestedBytes,
+                            stops: memSpec.stops,
+                            hasOptions: memSpec.hasOptions,
+                          },
+                          { snap: true },
+                        );
                         if (parsed.ok) {
                           setMemory(String(parsed.value));
                         }
                       }}
                       onBlur={() => {
+                        if (memoryDraft === null) return;
                         const parsed = parseGibInputToBytes(
-                          memoryText,
-                          { minBytes: memSpec.minBytes, maxBytes: memSpec.maxBytes },
-                          { clamp: true },
+                          memoryDraft,
+                          {
+                            minBytes: memSpec.minBytes,
+                            maxBytes: memSpec.maxBytes,
+                            stepBytes: memSpec.stepBytes,
+                            requestedBytes: memSpec.requestedBytes,
+                            stops: memSpec.stops,
+                            hasOptions: memSpec.hasOptions,
+                          },
+                          { clamp: true, snap: true },
                         );
                         if (parsed.ok) {
                           setMemValue(parsed.value);
@@ -942,11 +1079,19 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           {cpuSpec && (() => {
             const formatCpu = (milli: number) =>
               `${(milli / 1000).toFixed(2).replace(/\.?0+$/, "")} CPU`;
+            const cpuSnapSpec = {
+              min: cpuSpec.minMilli,
+              max: cpuSpec.maxMilli,
+              step: cpuSpec.stepMilli,
+              requested: cpuSpec.requestedMilli,
+              stops: cpuSpec.stops,
+              hasOptions: cpuSpec.hasOptions,
+            };
             const cpuIdx = nearestStopIndex(cpuSpec.stops, cpuMillis);
             const setCpuValue = (nextMilli: number) => {
-              const clamped = Math.max(cpuSpec.minMilli, Math.min(cpuSpec.maxMilli, Math.round(nextMilli)));
-              setCpu(String(clamped));
-              setCpuText(formatMillisAsCoresInput(clamped));
+              const snapped = snapResourceValueToServerRule(nextMilli, cpuSnapSpec);
+              setCpu(String(snapped));
+              setCpuDraft(null);
             };
             const stepCpu = (delta: number) => {
               const next = cpuSpec.stops[Math.max(0, Math.min(cpuSpec.stops.length - 1, cpuIdx + delta))];
@@ -964,21 +1109,37 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                       keyboardType="decimal-pad"
                       value={cpuText}
                       onChangeText={(next) => {
-                        setCpuText(next);
+                        setCpuDraft(next);
                         if (isIntermediateNumericDraft(next) && next.trim() === "") return;
-                        const parsed = parseCoresInputToMillis(next, {
-                          minMilli: cpuSpec.minMilli,
-                          maxMilli: cpuSpec.maxMilli,
-                        });
+                        const parsed = parseCoresInputToMillis(
+                          next,
+                          {
+                            minMilli: cpuSpec.minMilli,
+                            maxMilli: cpuSpec.maxMilli,
+                            stepMilli: cpuSpec.stepMilli,
+                            requestedMilli: cpuSpec.requestedMilli,
+                            stops: cpuSpec.stops,
+                            hasOptions: cpuSpec.hasOptions,
+                          },
+                          { snap: true },
+                        );
                         if (parsed.ok) {
                           setCpu(String(parsed.value));
                         }
                       }}
                       onBlur={() => {
+                        if (cpuDraft === null) return;
                         const parsed = parseCoresInputToMillis(
-                          cpuText,
-                          { minMilli: cpuSpec.minMilli, maxMilli: cpuSpec.maxMilli },
-                          { clamp: true },
+                          cpuDraft,
+                          {
+                            minMilli: cpuSpec.minMilli,
+                            maxMilli: cpuSpec.maxMilli,
+                            stepMilli: cpuSpec.stepMilli,
+                            requestedMilli: cpuSpec.requestedMilli,
+                            stops: cpuSpec.stops,
+                            hasOptions: cpuSpec.hasOptions,
+                          },
+                          { clamp: true, snap: true },
                         );
                         if (parsed.ok) {
                           setCpuValue(parsed.value);

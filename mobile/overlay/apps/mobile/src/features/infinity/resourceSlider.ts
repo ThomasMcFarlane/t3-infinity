@@ -60,11 +60,36 @@ export function sliderRatioToValue(
   return Math.round(fallbackMin + clamped * (fallbackMax - fallbackMin));
 }
 
-export function locationXToRatio(locationX: number, trackWidth: number): number {
+export const SLIDER_THUMB_SIZE = 18;
+export const SLIDER_THUMB_RADIUS = SLIDER_THUMB_SIZE / 2;
+
+export function locationXToRatio(
+  locationX: number,
+  trackWidth: number,
+  thumbRadius = SLIDER_THUMB_RADIUS,
+): number {
   if (!Number.isFinite(locationX) || !Number.isFinite(trackWidth) || trackWidth <= 0) {
     return 0;
   }
-  return Math.max(0, Math.min(1, locationX / trackWidth));
+  if (trackWidth <= thumbRadius * 2) {
+    return Math.max(0, Math.min(1, locationX / trackWidth));
+  }
+  const travel = Math.max(1, trackWidth - thumbRadius * 2);
+  return Math.max(0, Math.min(1, (locationX - thumbRadius) / travel));
+}
+
+export function pageXToRatio(
+  pageX: number,
+  trackPageX: number,
+  trackWidth: number,
+  thumbRadius = SLIDER_THUMB_RADIUS,
+): number {
+  if (!Number.isFinite(pageX) || !Number.isFinite(trackPageX)) return 0;
+  return locationXToRatio(pageX - trackPageX, trackWidth, thumbRadius);
+}
+
+export function shouldClaimSliderMove(dx: number, dy: number, threshold = 6): boolean {
+  return Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > threshold;
 }
 
 export function valueToSliderRatio(value: number, stops: readonly number[]): number {
@@ -73,9 +98,68 @@ export function valueToSliderRatio(value: number, stops: readonly number[]): num
   return Math.max(0, Math.min(1, idx / (stops.length - 1)));
 }
 
+export type ResourceSnapSpec = {
+  min: number;
+  max: number;
+  step: number;
+  requested: number;
+  stops?: readonly number[];
+  hasOptions?: boolean;
+};
+
+export function isResourceValueServerValid(
+  value: number,
+  spec: ResourceSnapSpec,
+): boolean {
+  if (!Number.isSafeInteger(value) || value <= 0) return false;
+  const min = Math.max(1, Math.round(spec.min));
+  const max = Math.max(min, Math.round(spec.max));
+  if (value < min || value > max) return false;
+  if (spec.hasOptions && Array.isArray(spec.stops) && spec.stops.length > 0) {
+    return spec.stops.includes(value);
+  }
+  if (value === spec.requested || value === max || value === min) return true;
+  const step = Number.isFinite(spec.step) && spec.step > 0 ? Math.round(spec.step) : 1;
+  return (value - min) % step === 0;
+}
+
+export function snapResourceValueToServerRule(
+  rawValue: number,
+  spec: ResourceSnapSpec,
+): number {
+  const min = Math.max(1, Math.round(spec.min));
+  const max = Math.max(min, Math.round(spec.max));
+  const requested = Math.max(min, Math.min(max, Math.round(spec.requested)));
+  if (!Number.isFinite(rawValue)) return requested;
+  const clamped = Math.max(min, Math.min(max, Math.round(rawValue)));
+
+  if (spec.hasOptions && Array.isArray(spec.stops) && spec.stops.length > 0) {
+    return spec.stops[nearestStopIndex(spec.stops, clamped)]!;
+  }
+
+  const step = Number.isFinite(spec.step) && spec.step > 0 ? Math.round(spec.step) : 1;
+  const candidates: number[] = [min, max, requested];
+  const lowStep = min + Math.floor((clamped - min) / step) * step;
+  const highStep = min + Math.ceil((clamped - min) / step) * step;
+  if (lowStep >= min && lowStep <= max) candidates.push(lowStep);
+  if (highStep >= min && highStep <= max) candidates.push(highStep);
+
+  let best = candidates[0]!;
+  let bestDiff = Math.abs(best - clamped);
+  for (let i = 1; i < candidates.length; i += 1) {
+    const c = candidates[i]!;
+    const diff = Math.abs(c - clamped);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = c;
+    }
+  }
+  return best;
+}
+
 export type ParseResourceResult =
-  | { ok: true; value: number; clamped: boolean }
-  | { ok: false; reason: "invalid" | "empty" };
+  | { ok: true; value: number; clamped: boolean; snapped: boolean }
+  | { ok: false; reason: "invalid" | "empty" | "range" };
 
 function parsePositiveDecimal(raw: string): number | null {
   const trimmed = raw.trim().replace(",", ".");
@@ -88,8 +172,15 @@ function parsePositiveDecimal(raw: string): number | null {
 
 export function parseGibInputToBytes(
   raw: string,
-  bounds: { minBytes: number; maxBytes: number },
-  { clamp = false } = {},
+  bounds: {
+    minBytes: number;
+    maxBytes: number;
+    stepBytes?: number;
+    requestedBytes?: number;
+    stops?: readonly number[];
+    hasOptions?: boolean;
+  },
+  { clamp = false, snap = false } = {},
 ): ParseResourceResult {
   const trimmed = raw.trim();
   if (!trimmed) return { ok: false, reason: "empty" };
@@ -101,20 +192,36 @@ export function parseGibInputToBytes(
   }
   const minBytes = Math.max(1, Math.round(bounds.minBytes));
   const maxBytes = Math.max(minBytes, Math.round(bounds.maxBytes));
-  if (clamp) {
-    const clampedValue = Math.max(minBytes, Math.min(maxBytes, rawBytes));
-    return { ok: true, value: clampedValue, clamped: clampedValue !== rawBytes };
+  if (!clamp && (rawBytes < minBytes || rawBytes > maxBytes)) {
+    return { ok: false, reason: "range" };
   }
-  if (rawBytes < minBytes || rawBytes > maxBytes) {
-    return { ok: false, reason: "invalid" };
+  const clampedValue = clamp ? Math.max(minBytes, Math.min(maxBytes, rawBytes)) : rawBytes;
+  const clamped = clampedValue !== rawBytes;
+  if (snap) {
+    const snappedValue = snapResourceValueToServerRule(clampedValue, {
+      min: minBytes,
+      max: maxBytes,
+      step: bounds.stepBytes ?? 1,
+      requested: bounds.requestedBytes ?? minBytes,
+      stops: bounds.stops,
+      hasOptions: bounds.hasOptions,
+    });
+    return { ok: true, value: snappedValue, clamped, snapped: snappedValue !== rawBytes };
   }
-  return { ok: true, value: rawBytes, clamped: false };
+  return { ok: true, value: clampedValue, clamped, snapped: clamped };
 }
 
 export function parseCoresInputToMillis(
   raw: string,
-  bounds: { minMilli: number; maxMilli: number },
-  { clamp = false } = {},
+  bounds: {
+    minMilli: number;
+    maxMilli: number;
+    stepMilli?: number;
+    requestedMilli?: number;
+    stops?: readonly number[];
+    hasOptions?: boolean;
+  },
+  { clamp = false, snap = false } = {},
 ): ParseResourceResult {
   const trimmed = raw.trim();
   if (!trimmed) return { ok: false, reason: "empty" };
@@ -126,12 +233,21 @@ export function parseCoresInputToMillis(
   }
   const minMilli = Math.max(1, Math.round(bounds.minMilli));
   const maxMilli = Math.max(minMilli, Math.round(bounds.maxMilli));
-  if (clamp) {
-    const clampedValue = Math.max(minMilli, Math.min(maxMilli, rawMilli));
-    return { ok: true, value: clampedValue, clamped: clampedValue !== rawMilli };
+  if (!clamp && (rawMilli < minMilli || rawMilli > maxMilli)) {
+    return { ok: false, reason: "range" };
   }
-  if (rawMilli < minMilli || rawMilli > maxMilli) {
-    return { ok: false, reason: "invalid" };
+  const clampedValue = clamp ? Math.max(minMilli, Math.min(maxMilli, rawMilli)) : rawMilli;
+  const clamped = clampedValue !== rawMilli;
+  if (snap) {
+    const snappedValue = snapResourceValueToServerRule(clampedValue, {
+      min: minMilli,
+      max: maxMilli,
+      step: bounds.stepMilli ?? 1,
+      requested: bounds.requestedMilli ?? minMilli,
+      stops: bounds.stops,
+      hasOptions: bounds.hasOptions,
+    });
+    return { ok: true, value: snappedValue, clamped, snapped: snappedValue !== rawMilli };
   }
-  return { ok: true, value: rawMilli, clamped: false };
+  return { ok: true, value: clampedValue, clamped, snapped: clamped };
 }

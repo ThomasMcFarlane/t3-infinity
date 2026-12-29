@@ -2724,27 +2724,50 @@ test("mo-f3t2jh: interactive memory_slider and cpu_slider controls render, stop 
   assert.equal(memInput.props.value, "9");
   assert.equal(cpuInput.props.value, "3.5");
 
-  // Manual human-readable numeric entry syncs back to slider + badge (GiB -> bytes, cores -> millis)
+  // Manual human-readable numeric entry snaps to server step (step_bytes = 1 GiB -> 12.5 snaps to 12)
   memInput.props.onChange({ target: { value: "12.5" } });
   cpuInput.props.onChange({ target: { value: "5.5" } });
   tree = renderWith([baseQ]);
   memBadge = findOne(tree, (n) => n.props?.["data-t3-memory-badge"] === "q-res-ui-1");
   cpuBadge = findOne(tree, (n) => n.props?.["data-t3-cpu-badge"] === "q-res-ui-1");
-  assert.equal(memBadge.props["data-t3-memory-value"], String(Math.round(12.5 * gib)));
+  assert.equal(memBadge.props["data-t3-memory-value"], String(12 * gib));
   assert.equal(cpuBadge.props["data-t3-cpu-value"], "5500");
 
-  // Out-of-range typing clamps cleanly on blur
+  // Out-of-range typing disables Approve and clamps cleanly on blur
   memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
   memInput.props.onChange({ target: { value: "64" } });
   tree = renderWith([baseQ]);
   assert.ok(findOne(tree, (n) => n.props?.["data-t3-memory-error"] === "q-res-ui-1"), "out-of-range memory shows error");
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved").props.disabled,
+    true,
+    "Approve must be disabled when memory input has an error",
+  );
   memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
   memInput.props.onBlur();
   tree = renderWith([baseQ]);
   memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
   assert.equal(memInput.props.value, "16");
 
+  // First click on Approve after blur-clamp is suppressed so user confirms clamped value
+  let approveBtnAfterClamp = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+  assert.equal(approveBtnAfterClamp.props.disabled, false);
+  await approveBtnAfterClamp.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(submitted.length, 0, "first Approve click after clamp must not submit silently");
+
+  // Malformed number 9.9.9 shows valid-number error (not range error)
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
+  memInput.props.onChange({ target: { value: "9.9.9" } });
+  tree = renderWith([baseQ]);
+  const malformedErr = findOne(tree, (n) => n.props?.["data-t3-memory-error"] === "q-res-ui-1");
+  assert.ok(malformedErr);
+  const malformedErrText = Array.isArray(malformedErr.props?.children)
+    ? malformedErr.props.children.join("")
+    : String(malformedErr.props?.children ?? "");
+  assert.match(malformedErrText, /valid positive number/i);
+
   // Set back to 8 GiB / 4 cores via input for submission check
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
   memInput.props.onChange({ target: { value: "8" } });
   cpuInput = findOne(tree, (n) => n.props?.["data-t3-cpu-input"] === "q-res-ui-1");
   cpuInput.props.onChange({ target: { value: "4" } });
@@ -2774,6 +2797,49 @@ test("mo-f3t2jh: interactive memory_slider and cpu_slider controls render, stop 
   assert.equal(submitted[0].body.approval_decision.granted.cpu_millis, 4000);
 
   host.cleanup();
+
+  // Exact bounds that round at 3 decimals (1000 MiB, 8,000,000,000 bytes) must not mutate or error on unedited focus/blur
+  const exactHost = makeStatefulReact();
+  const unalignedQ = {
+    id: "q-res-ui-exact",
+    status: "open",
+    thread_key: "hq0:t-1",
+    approval: {
+      title: "Exact resource bounds",
+      controls: [
+        { type: "memory_slider", requested_bytes: 1000 * 1024 * 1024, min_bytes: 1000 * 1024 * 1024, max_bytes: 8_000_000_000, step_bytes: 1000 * 1024 * 1024 },
+        { type: "cpu_slider", requested_milli: 2250, min_milli: 500, max_milli: 8000, step_milli: 500 },
+      ],
+    },
+  };
+  const renderExact = () => {
+    exactHost.reset();
+    const t = NativeBottomPill({
+      React: exactHost.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      hostApprovalsStore: null,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: true,
+      initialQuestions: [unalignedQ],
+    });
+    exactHost.flush();
+    return t;
+  };
+  let exactTree = openApprovalRow(renderExact(), renderExact, "momento:q-res-ui-exact");
+  const exactMemInput = findOne(exactTree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-exact");
+  assert.ok(exactMemInput, "exact memory input must render");
+  exactMemInput.props.onBlur();
+  exactTree = renderExact();
+  assert.equal(findOne(exactTree, (n) => n.props?.["data-t3-memory-error"] === "q-res-ui-exact"), null);
+  assert.equal(
+    findOne(exactTree, (n) => n.props?.["data-t3-memory-badge"] === "q-res-ui-exact").props["data-t3-memory-value"],
+    String(1000 * 1024 * 1024),
+  );
+  exactHost.cleanup();
 });
 
 test("mo-tp7pn0, mo-2hpb78: interactive grant_scope_select segmented bar renders, switches scope, uses persisted locale, handles roving keys, avoids stale badge, validates stale choice, and clears on submit", async () => {

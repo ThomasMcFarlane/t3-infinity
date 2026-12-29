@@ -2,14 +2,19 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
+  SLIDER_THUMB_RADIUS,
   formatBytesAsGibInput,
   formatMillisAsCoresInput,
   isIntermediateNumericDraft,
+  isResourceValueServerValid,
   locationXToRatio,
   nearestStopIndex,
+  pageXToRatio,
   parseCoresInputToMillis,
   parseGibInputToBytes,
+  shouldClaimSliderMove,
   sliderRatioToValue,
+  snapResourceValueToServerRule,
   valueToSliderRatio,
 } from "../overlay/apps/mobile/src/features/infinity/resourceSlider.ts";
 import { getPillCopy } from "../overlay/apps/mobile/src/features/infinity/pillI18n.ts";
@@ -31,11 +36,28 @@ test("mo-w3xi0z: formatters produce human-readable GiB and cores values (never r
 
 test("mo-w3xi0z: slider position <-> value snapping and clamping", () => {
   const memStops = [1 * GIB, 2 * GIB, 4 * GIB, 8 * GIB, 16 * GIB];
+  assert.equal(SLIDER_THUMB_RADIUS, 9);
   assert.equal(locationXToRatio(-10, 200), 0);
   assert.equal(locationXToRatio(0, 200), 0);
+  assert.equal(locationXToRatio(9, 200), 0);
   assert.equal(locationXToRatio(100, 200), 0.5);
+  assert.equal(locationXToRatio(191, 200), 1);
   assert.equal(locationXToRatio(260, 200), 1);
   assert.equal(locationXToRatio(50, 0), 0);
+
+  // Dragging past left/right edges using pageX - trackPageX clamps cleanly to [0, 1]
+  assert.equal(pageXToRatio(20, 40, 200), 0);
+  assert.equal(pageXToRatio(49, 40, 200), 0);
+  assert.equal(pageXToRatio(140, 40, 200), 0.5);
+  assert.equal(pageXToRatio(231, 40, 200), 1);
+  assert.equal(pageXToRatio(320, 40, 200), 1);
+
+  // Vertical scroll starting on slider must not claim drag move
+  assert.equal(shouldClaimSliderMove(2, 18), false);
+  assert.equal(shouldClaimSliderMove(4, 1), false);
+  assert.equal(shouldClaimSliderMove(12, 12), false);
+  assert.equal(shouldClaimSliderMove(14, 3), true);
+  assert.equal(shouldClaimSliderMove(-14, 2), true);
 
   assert.equal(sliderRatioToValue(0, memStops, 1 * GIB, 16 * GIB), 1 * GIB);
   assert.equal(sliderRatioToValue(0.5, memStops, 1 * GIB, 16 * GIB), 4 * GIB);
@@ -54,34 +76,96 @@ test("mo-w3xi0z: manual GiB and cores parsing, intermediate typing, and clamping
   assert.equal(isIntermediateNumericDraft("12.5"), false);
 
   const memBounds = { minBytes: 1 * GIB, maxBytes: 16 * GIB };
-  assert.deepEqual(parseGibInputToBytes("12", memBounds), { ok: true, value: 12 * GIB, clamped: false });
-  assert.deepEqual(parseGibInputToBytes("12.5", memBounds), { ok: true, value: Math.round(12.5 * GIB), clamped: false });
-  assert.deepEqual(parseGibInputToBytes("12,5", memBounds), { ok: true, value: Math.round(12.5 * GIB), clamped: false });
-  assert.deepEqual(parseGibInputToBytes("32", memBounds), { ok: false, reason: "invalid" });
-  assert.deepEqual(parseGibInputToBytes("32", memBounds, { clamp: true }), { ok: true, value: 16 * GIB, clamped: true });
-  assert.deepEqual(parseGibInputToBytes("0.25", memBounds, { clamp: true }), { ok: true, value: 1 * GIB, clamped: true });
+  assert.deepEqual(parseGibInputToBytes("12", memBounds), { ok: true, value: 12 * GIB, clamped: false, snapped: false });
+  assert.deepEqual(parseGibInputToBytes("12.5", memBounds), { ok: true, value: Math.round(12.5 * GIB), clamped: false, snapped: false });
+  assert.deepEqual(parseGibInputToBytes("12,5", memBounds), { ok: true, value: Math.round(12.5 * GIB), clamped: false, snapped: false });
+  assert.deepEqual(parseGibInputToBytes("32", memBounds), { ok: false, reason: "range" });
+  assert.deepEqual(parseGibInputToBytes("32", memBounds, { clamp: true }), { ok: true, value: 16 * GIB, clamped: true, snapped: true });
+  assert.deepEqual(parseGibInputToBytes("0.25", memBounds, { clamp: true }), { ok: true, value: 1 * GIB, clamped: true, snapped: true });
   assert.deepEqual(parseGibInputToBytes("", memBounds), { ok: false, reason: "empty" });
   assert.deepEqual(parseGibInputToBytes("abc", memBounds), { ok: false, reason: "invalid" });
+  assert.deepEqual(parseGibInputToBytes("9.9.9", memBounds), { ok: false, reason: "invalid" });
 
   const cpuBounds = { minMilli: 500, maxMilli: 8000 };
-  assert.deepEqual(parseCoresInputToMillis("4", cpuBounds), { ok: true, value: 4000, clamped: false });
-  assert.deepEqual(parseCoresInputToMillis("1.5", cpuBounds), { ok: true, value: 1500, clamped: false });
-  assert.deepEqual(parseCoresInputToMillis("12", cpuBounds), { ok: false, reason: "invalid" });
-  assert.deepEqual(parseCoresInputToMillis("12", cpuBounds, { clamp: true }), { ok: true, value: 8000, clamped: true });
-  assert.deepEqual(parseCoresInputToMillis("0.1", cpuBounds, { clamp: true }), { ok: true, value: 500, clamped: true });
+  assert.deepEqual(parseCoresInputToMillis("4", cpuBounds), { ok: true, value: 4000, clamped: false, snapped: false });
+  assert.deepEqual(parseCoresInputToMillis("1.5", cpuBounds), { ok: true, value: 1500, clamped: false, snapped: false });
+  assert.deepEqual(parseCoresInputToMillis("12", cpuBounds), { ok: false, reason: "range" });
+  assert.deepEqual(parseCoresInputToMillis("12", cpuBounds, { clamp: true }), { ok: true, value: 8000, clamped: true, snapped: true });
+  assert.deepEqual(parseCoresInputToMillis("0.1", cpuBounds, { clamp: true }), { ok: true, value: 500, clamped: true, snapped: true });
   assert.deepEqual(parseCoresInputToMillis("", cpuBounds), { ok: false, reason: "empty" });
+  assert.deepEqual(parseCoresInputToMillis("9.9.9", cpuBounds), { ok: false, reason: "invalid" });
+});
+
+test("mo-w3xi0z: server step alignment snaps typed values to min + n*step, requested, or max", () => {
+  const memSpec = {
+    min: 1 * GIB,
+    max: 16 * GIB,
+    step: 1 * GIB,
+    requested: 8 * GIB,
+  };
+  assert.equal(isResourceValueServerValid(8 * GIB, memSpec), true);
+  assert.equal(isResourceValueServerValid(Math.round(12.3 * GIB), memSpec), false);
+  assert.equal(snapResourceValueToServerRule(Math.round(12.3 * GIB), memSpec), 12 * GIB);
+
+  const memDecimalSpec = {
+    min: 1_000_000_000,
+    max: 8_000_000_000,
+    step: 1_000_000_000,
+    requested: 4_000_000_000,
+  };
+  assert.equal(isResourceValueServerValid(8_000_000_000, memDecimalSpec), true);
+  assert.equal(
+    parseGibInputToBytes("7.45", {
+      minBytes: memDecimalSpec.min,
+      maxBytes: memDecimalSpec.max,
+      stepBytes: memDecimalSpec.step,
+      requestedBytes: memDecimalSpec.requested,
+    }, { snap: true }).value,
+    8_000_000_000,
+  );
+
+  const cpuSpec = {
+    min: 500,
+    max: 8000,
+    step: 500,
+    requested: 4000,
+  };
+  assert.equal(isResourceValueServerValid(2200, cpuSpec), false);
+  assert.equal(snapResourceValueToServerRule(2200, cpuSpec), 2000);
+  assert.equal(
+    parseCoresInputToMillis("2.2", {
+      minMilli: cpuSpec.min,
+      maxMilli: cpuSpec.max,
+      stepMilli: cpuSpec.step,
+      requestedMilli: cpuSpec.requested,
+    }, { snap: true }).value,
+    2000,
+  );
+
+  // Unaligned requested and max are both accepted
+  const unalignedSpec = { min: 1000, max: 5300, step: 500, requested: 2250 };
+  assert.equal(isResourceValueServerValid(2250, unalignedSpec), true);
+  assert.equal(isResourceValueServerValid(5300, unalignedSpec), true);
+  assert.equal(snapResourceValueToServerRule(2250, unalignedSpec), 2250);
+  assert.equal(snapResourceValueToServerRule(5300, unalignedSpec), 5300);
 });
 
 test("mo-w3xi0z: Android QuestionDetail wires PanResponder draggable slider and editable GiB/cores inputs", () => {
   const src = readFileSync(new URL("QuestionDetail.tsx", INFINITY_DIR), "utf8");
   assert.match(src, /PanResponder\.create/);
   assert.match(src, /onPanResponderTerminationRequest:\s*\(\)\s*=>\s*false/);
+  assert.match(src, /trackPageXRef\.current = pageX - locationX/);
+  assert.match(src, /pageXToRatio\(pageX, trackPageXRef\.current, width\)/);
+  assert.match(src, /shouldClaimSliderMove\(gs\.dx, gs\.dy\)/);
+  assert.match(src, /onPanResponderRelease/);
+  assert.match(src, /const \[memoryDraft, setMemoryDraft\] = useState<string \| null>\(null\)/);
+  assert.match(src, /const \[cpuDraft, setCpuDraft\] = useState<string \| null>\(null\)/);
   assert.match(src, /ResourceTrackSlider/);
   assert.match(src, /keyboardType="decimal-pad"/);
   assert.match(src, /pillCopy\.memoryInputLabel/);
   assert.match(src, /pillCopy\.cpuInputLabel/);
-  assert.match(src, /grantedOverrides\.memory_bytes = memoryBytes/);
-  assert.match(src, /grantedOverrides\.cpu_millis = cpuMillis/);
+  assert.match(src, /grantedOverrides\.memory_bytes = resolvedMemoryBytes/);
+  assert.match(src, /grantedOverrides\.cpu_millis = resolvedCpuMillis/);
 });
 
 test("mo-w3xi0z: Android pillI18n provides en-GB and th strings for resource inputs and errors", () => {
