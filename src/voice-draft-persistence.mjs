@@ -57,6 +57,17 @@ export function isNonChatVoiceTarget(target) {
 }
 
 const pendingTranscriptsByOwner = new Map();
+const activeDraftClearHooks = new Set();
+
+function notifyDraftCleared(ownerKey) {
+  for (const hook of activeDraftClearHooks) {
+    try {
+      hook(ownerKey);
+    } catch {
+      // Ignore hook errors.
+    }
+  }
+}
 
 function audioChunkKey(ownerKey, seq) {
   return `${ownerKey}${AUDIO_CHUNK_KEY_SEP}${seq}`;
@@ -272,8 +283,10 @@ export function loadComposerDraft(
 
 export function clearComposerDraft(ownerKey, { storageImpl = undefined } = {}) {
   const key = normaliseOwnerKey(ownerKey);
+  if (!key) return false;
+  notifyDraftCleared(key);
   const storage = getSafeStorage(storageImpl);
-  if (!key || !storage) return false;
+  if (!storage) return false;
   return removeKey(storage, `${COMPOSER_DRAFT_KEY_PREFIX}${key}`);
 }
 
@@ -1104,6 +1117,36 @@ export function showRecoveryBanner({
   return banner;
 }
 
+function isEnabledSendButton(target) {
+  if (!target || typeof target.closest !== "function") return false;
+  const button = target.closest("button, [role='button']");
+  if (!button) return false;
+  const inComposerForm = Boolean(
+    button.closest?.('[data-chat-composer-form="true"], [data-chat-composer-stack="true"]'),
+  );
+  if (!inComposerForm) return false;
+  if (button.disabled === true) return false;
+  if (button.getAttribute?.("aria-disabled") === "true") return false;
+  const typeAttr = typeof button.getAttribute === "function"
+    ? button.getAttribute("type")
+    : button.type;
+  if (typeof typeAttr === "string" && typeAttr.toLowerCase() === "submit") {
+    return true;
+  }
+  const label = [
+    button.getAttribute?.("aria-label"),
+    button.getAttribute?.("data-testid"),
+    button.getAttribute?.("title"),
+  ]
+    .filter((v) => typeof v === "string" && v.trim())
+    .join(" ");
+  if (!label) return false;
+  if (/\b(cancel|stop|voice|mic|microphone|dictat|record|attach|upload|remove|delete|close|model|mode|reasoning)\b/i.test(label)) {
+    return false;
+  }
+  return /\b(send|submit)\b/i.test(label);
+}
+
 export function installComposerDraftPersistence({
   windowImpl = globalThis.window ?? null,
   documentImpl = globalThis.document ?? null,
@@ -1124,6 +1167,45 @@ export function installComposerDraftPersistence({
   const timersByOwner = new Map();
   const latestTextByOwner = new Map();
   const restoredOwners = new Set();
+  const ownerGeneration = new Map();
+  const pendingEnterTimers = new Set();
+
+  function bumpOwnerGeneration(ownerKey) {
+    if (!ownerKey) return 0;
+    const next = (ownerGeneration.get(ownerKey) ?? 0) + 1;
+    ownerGeneration.delete(ownerKey);
+    ownerGeneration.set(ownerKey, next);
+    while (ownerGeneration.size > maxRestoredOwners) {
+      const oldest = ownerGeneration.keys().next().value;
+      if (oldest === undefined) break;
+      ownerGeneration.delete(oldest);
+    }
+    return next;
+  }
+
+  function cancelPendingOwner(ownerKey) {
+    if (!ownerKey) return;
+    const timer = timersByOwner.get(ownerKey);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timersByOwner.delete(ownerKey);
+    }
+    latestTextByOwner.delete(ownerKey);
+    bumpOwnerGeneration(ownerKey);
+  }
+
+  function cancelAllPendingOwners() {
+    for (const timer of timersByOwner.values()) {
+      clearTimeout(timer);
+    }
+    timersByOwner.clear();
+    latestTextByOwner.clear();
+    for (const ownerKey of [...ownerGeneration.keys()]) {
+      bumpOwnerGeneration(ownerKey);
+    }
+  }
+
+  activeDraftClearHooks.add(cancelPendingOwner);
 
   function markOwnerRestored(ownerKey) {
     if (!ownerKey) return;
@@ -1174,26 +1256,36 @@ export function installComposerDraftPersistence({
     timersByOwner.set(ownerKey, timer);
   }
 
+  function clearOwner(ownerKey) {
+    if (!ownerKey) return;
+    cancelPendingOwner(ownerKey);
+    markOwnerRestored(ownerKey);
+    clearThreadAllDraftRecovery(ownerKey, { storageImpl, audioStore });
+    const banner = documentImpl.getElementById?.(RECOVERY_BANNER_ID);
+    if (banner && banner.getAttribute?.("data-t3-recovery-owner") === ownerKey) {
+      banner.remove?.();
+    }
+  }
+
   function onInputOrChange(event) {
     const target = event?.target;
     if (!target || !isComposerElement(target)) return;
     const ownerKey = resolveActiveThreadChatKey(target, windowImpl);
     if (!ownerKey) return;
     const text = readEditableText(target);
+    if (!text.trim()) {
+      cancelPendingOwner(ownerKey);
+      clearComposerDraft(ownerKey, { storageImpl });
+      return;
+    }
+    bumpOwnerGeneration(ownerKey);
     scheduleSave(ownerKey, text);
   }
 
   function clearForElement(element) {
     const ownerKey = resolveActiveThreadChatKey(element, windowImpl);
     if (!ownerKey) return;
-    const timer = timersByOwner.get(ownerKey);
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timersByOwner.delete(ownerKey);
-    }
-    latestTextByOwner.delete(ownerKey);
-    markOwnerRestored(ownerKey);
-    clearThreadAllDraftRecovery(ownerKey, { storageImpl, audioStore });
+    clearOwner(ownerKey);
   }
 
   function onSubmit(event) {
@@ -1203,19 +1295,54 @@ export function installComposerDraftPersistence({
     }
   }
 
+  function onClick(event) {
+    const target = event?.target;
+    if (!isEnabledSendButton(target)) return;
+    const ownerKey = resolveActiveThreadChatKey(target, windowImpl);
+    if (!ownerKey) return;
+    clearOwner(ownerKey);
+  }
+
   function onKeyDown(event) {
-    if (event?.key !== "Enter" || event.shiftKey || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) {
+    if (event?.key !== "Enter" || event.shiftKey || event.isComposing || event.altKey) {
       return;
     }
     const target = event?.target;
     if (!target || !isComposerElement(target)) return;
+    const capturedOwnerKey = resolveActiveThreadChatKey(target, windowImpl);
+    if (!capturedOwnerKey) return;
     // Defer briefly so prevented Enter handlers don't wipe drafts.
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      pendingEnterTimers.delete(timer);
       const text = readEditableText(target);
-      if (!text.trim()) {
-        clearForElement(target);
+      const currentOwnerKey = resolveActiveThreadChatKey(target, windowImpl);
+      const draftPromoted =
+        target.isConnected === false
+        && capturedOwnerKey.startsWith("route:/draft/")
+        && currentOwnerKey !== capturedOwnerKey;
+      if (!text.trim() || draftPromoted) {
+        clearOwner(capturedOwnerKey);
       }
     }, 100);
+    pendingEnterTimers.add(timer);
+  }
+
+  function onStorage(event) {
+    if (!event) return;
+    if (event.key === null) {
+      cancelAllPendingOwners();
+      return;
+    }
+    if (typeof event.key !== "string" || event.newValue !== null) return;
+    if (event.key.startsWith(COMPOSER_DRAFT_KEY_PREFIX)) {
+      const ownerKey = event.key.slice(COMPOSER_DRAFT_KEY_PREFIX.length);
+      cancelPendingOwner(ownerKey);
+      return;
+    }
+    if (event.key.startsWith(VOICE_TRANSCRIPT_KEY_PREFIX)) {
+      const ownerKey = event.key.slice(VOICE_TRANSCRIPT_KEY_PREFIX.length);
+      cancelPendingVoiceTranscript(ownerKey);
+    }
   }
 
   async function tryRestoreForElement(element) {
@@ -1223,9 +1350,15 @@ export function installComposerDraftPersistence({
     const ownerKey = resolveActiveThreadChatKey(element, windowImpl);
     if (!ownerKey || restoredOwners.has(ownerKey)) return false;
     markOwnerRestored(ownerKey);
+    const startGen = ownerGeneration.get(ownerKey) ?? 0;
 
     const snapshot = await loadThreadRecoverySnapshot(ownerKey, { storageImpl, audioStore, now });
     if (!snapshot) return false;
+
+    // Abort if the owner was cleared/edited/sent, detached, or switched while awaiting storage.
+    if ((ownerGeneration.get(ownerKey) ?? 0) !== startGen) return false;
+    if (element.isConnected === false) return false;
+    if (resolveActiveThreadChatKey(element, windowImpl) !== ownerKey) return false;
 
     const draftText = snapshot.draft?.text ?? "";
     const transcriptText = snapshot.transcript?.text ?? "";
@@ -1253,7 +1386,7 @@ export function installComposerDraftPersistence({
           writeEditableText(element, recoveredText, documentImpl, windowImpl);
         },
         onDismiss: () => {
-          clearThreadAllDraftRecovery(ownerKey, { storageImpl, audioStore });
+          clearOwner(ownerKey);
         },
       });
     }
@@ -1273,7 +1406,9 @@ export function installComposerDraftPersistence({
   documentImpl.addEventListener("input", onInputOrChange, true);
   documentImpl.addEventListener("change", onInputOrChange, true);
   documentImpl.addEventListener("submit", onSubmit, true);
+  documentImpl.addEventListener("click", onClick, true);
   documentImpl.addEventListener("keydown", onKeyDown, true);
+  windowImpl.addEventListener?.("storage", onStorage);
   windowImpl.addEventListener?.("pagehide", flushAll);
   windowImpl.addEventListener?.("beforeunload", flushAll);
 
@@ -1333,6 +1468,11 @@ export function installComposerDraftPersistence({
   scanComposers();
 
   return () => {
+    activeDraftClearHooks.delete(cancelPendingOwner);
+    for (const timer of pendingEnterTimers) {
+      clearTimeout(timer);
+    }
+    pendingEnterTimers.clear();
     if (scanFrame !== null && cafImpl) {
       cafImpl(scanFrame);
       scanFrame = null;
@@ -1341,7 +1481,9 @@ export function installComposerDraftPersistence({
     documentImpl.removeEventListener("input", onInputOrChange, true);
     documentImpl.removeEventListener("change", onInputOrChange, true);
     documentImpl.removeEventListener("submit", onSubmit, true);
+    documentImpl.removeEventListener("click", onClick, true);
     documentImpl.removeEventListener("keydown", onKeyDown, true);
+    windowImpl.removeEventListener?.("storage", onStorage);
     windowImpl.removeEventListener?.("pagehide", flushAll);
     windowImpl.removeEventListener?.("beforeunload", flushAll);
     observer?.disconnect?.();
