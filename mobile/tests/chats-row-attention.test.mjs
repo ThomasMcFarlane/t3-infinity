@@ -264,6 +264,93 @@ test("mo-9i6m65: project-only secret_request routes to orchestrator and Inbox wi
   assert.equal(map.has("hq0:otherkin-worker"), false);
 });
 
+test("mo-oi63dv: settled Cluster Orchestrator never receives project-level fallback question on mobile", () => {
+  const now = Date.parse("2026-12-29T00:00:00Z");
+  const settledOld = {
+    environmentId: "hq",
+    id: "mcp:launch:e4f29ee12451303302880511d22332b9eabb6eb8b20a9072c1a9fc313a05ffd3",
+    title: "Cluster Orchestrator",
+    projectName: "DynacomSolutions/.cluster",
+    settled: true,
+    settledAt: "2026-12-06T10:42:02Z",
+  };
+  const liveOrch = {
+    environmentId: "hq0",
+    id: "mcp:launch:active-cluster-orch",
+    title: ".cluster Orchestrator",
+    projectName: "DynacomSolutions/.cluster",
+    settled: false,
+  };
+  const inbox = {
+    environmentId: "hq",
+    id: "inbox-hq",
+    title: "Inbox",
+  };
+  const map = buildThreadAttentionMap([
+    {
+      id: "q-cluster-proj",
+      status: "open",
+      project: "DynacomSolutions/.cluster",
+      host_context: { chat_key: "hq:inbox-hq" },
+      prompts: [{ id: "p1", prompt: "Approve rollout?" }],
+    },
+  ], [settledOld, liveOrch, inbox], deps, now);
+
+  assert.equal(map.has(`hq:${settledOld.id}`), false, "settled Cluster Orchestrator must not receive project question");
+  assert.equal(map.get(`hq0:${liveOrch.id}`)?.kind, "input", "live .cluster Orchestrator receives project question");
+});
+
+test("mo-oi63dv: settledOverride active overrides stale settledAt and settled true on mobile", () => {
+  const now = Date.parse("2026-12-29T00:00:00Z");
+  const inbox = { environmentId: "hq", id: "inbox-hq", title: "Inbox" };
+
+  const activeWithSettledAt = {
+    environmentId: "hq0",
+    id: "orch-active-settled-at",
+    title: "Alpha Orchestrator",
+    projectName: "DynacomSolutions/alpha",
+    settledOverride: "active",
+    settledAt: "2026-12-06T10:42:02Z",
+  };
+  const mapA = buildThreadAttentionMap([
+    {
+      id: "q-alpha",
+      status: "open",
+      project: "DynacomSolutions/alpha",
+      host_context: { chat_key: "hq:inbox-hq" },
+      prompts: [{ id: "p1", prompt: "Proceed?" }],
+    },
+  ], [activeWithSettledAt, inbox], deps, now);
+  assert.equal(
+    mapA.get(`hq0:${activeWithSettledAt.id}`)?.kind,
+    "input",
+    "settledOverride: active must override stale settledAt",
+  );
+
+  const activeWithSettledTrue = {
+    environmentId: "hq0",
+    id: "orch-active-settled-true",
+    title: "Beta Orchestrator",
+    projectName: "DynacomSolutions/beta",
+    settledOverride: "active",
+    settled: true,
+  };
+  const mapB = buildThreadAttentionMap([
+    {
+      id: "q-beta",
+      status: "open",
+      project: "DynacomSolutions/beta",
+      host_context: { chat_key: "hq:inbox-hq" },
+      prompts: [{ id: "p1", prompt: "Proceed?" }],
+    },
+  ], [activeWithSettledTrue, inbox], deps, now);
+  assert.equal(
+    mapB.get(`hq0:${activeWithSettledTrue.id}`)?.kind,
+    "input",
+    "settledOverride: active must override stale settled: true",
+  );
+});
+
 test("mo-z8x8s9: Android routes SSH approval cards strictly to approval badge, never input (?)", () => {
   const now = Date.parse("2026-12-29T00:00:00Z");
   const threads = [

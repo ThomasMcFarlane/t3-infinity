@@ -627,7 +627,7 @@ def patch_chat(code: str) -> str:
             't[901]!==O||t[902]!==a||t[903]!==o||t[904]!==ys||t[905]!==po||t[906]!==qr||'
             't[907]!==yl||t[908]!==lp||t[909]!==vp||t[910]!==yp||t[911]!==gl?'
             '(Xv=(0,$.jsxs)(`div`,{ref:Tu,className:`relative z-10`,style:jv,children:['
-            '(0,$.jsx)(ComposerWidgetSlot,{React:Z,jsx:$.jsx,chatKey:O,environmentId:a,threadId:o,'
+            '(0,$.jsx)(ComposerWidgetSlot,{React:Z,jsx:$.jsx,createPortal:CE.createPortal,chatKey:O,environmentId:a,threadId:o,'
             'workspacePath:ys??qr?.worktreePath??po?.workspaceRoot??null,'
             'projectKey:po?.repositoryIdentity?.nameWithOwner??po?.repositoryIdentity?.slug??null,'
             'projectName:po?.title??null,threadTitle:qr?.title??null,'
@@ -662,7 +662,7 @@ def patch_chat(code: str) -> str:
             code,
             'let p0=ia?(0,$.jsx)(Tw,{surface:$a,',
             'let p0=ia?(0,$.jsx)(RightPanelErrorBoundary,{React:Z,jsx:$.jsx,jsxs:$.jsxs,Component:Tw,surface:$a,'
-            'customPanelContext:{chatKey:O,environmentId:a,threadId:o,'
+            'customPanelContext:{createPortal:CE.createPortal,chatKey:O,environmentId:a,threadId:o,'
             'workspacePath:ys??qr?.worktreePath??po?.workspaceRoot??null,'
             'projectKey:po?.repositoryIdentity?.nameWithOwner??po?.repositoryIdentity?.slug??null,'
             'projectName:po?.title??null,threadTitle:qr?.title??null,'
@@ -844,7 +844,7 @@ def patch_chat(code: str) -> str:
             'n[918]!==na||n[919]!==a||n[920]!==Gi||n[921]!==ds||n[922]!==oo||n[923]!==ri||'
             'n[924]!==gl||n[925]!==dp||n[926]!==yp||n[927]!==bp||n[928]!==dl?'
             '(iy=(0,$.jsxs)(`div`,{ref:Su,className:Uv,children:['
-            '(0,$.jsx)(ComposerWidgetSlot,{React:Z,jsx:$.jsx,chatKey:na,environmentId:a,threadId:Gi,'
+            '(0,$.jsx)(ComposerWidgetSlot,{React:Z,jsx:$.jsx,createPortal:uM.createPortal,chatKey:na,environmentId:a,threadId:Gi,'
             'workspacePath:ds??ri?.worktreePath??oo?.workspaceRoot??null,'
             'projectKey:oo?.repositoryIdentity?.nameWithOwner??oo?.repositoryIdentity?.slug??null,'
             'projectName:oo?.title??null,threadTitle:ri?.title??null,'
@@ -877,7 +877,7 @@ def patch_chat(code: str) -> str:
             code,
             'let k0=ea?(0,$.jsx)(YL,{surface:Ga,',
             'let k0=ea?(0,$.jsx)(RightPanelErrorBoundary,{React:Z,jsx:$.jsx,jsxs:$.jsxs,Component:YL,surface:Ga,'
-            'customPanelContext:{chatKey:na,environmentId:a,threadId:Gi,'
+            'customPanelContext:{createPortal:uM.createPortal,chatKey:na,environmentId:a,threadId:Gi,'
             'workspacePath:ds??ri?.worktreePath??oo?.workspaceRoot??null,'
             'projectKey:oo?.repositoryIdentity?.nameWithOwner??oo?.repositoryIdentity?.slug??null,'
             'projectName:oo?.title??null,threadTitle:ri?.title??null,'

@@ -122,9 +122,11 @@ export function isSearchArchivedThread(thread) {
 
 export function isSearchSettledThread(thread, key, settledKeys = null) {
   if (!thread || typeof thread !== "object") return false;
-  if (thread.settledOverride === "settled") return true;
+  const override = thread.settledOverride ?? thread.source?.settledOverride ?? null;
+  if (override !== null) return override === "settled";
   if (settledKeys && key && settledKeys.has(key)) return true;
-  return false;
+  if (thread.settled === true || thread.source?.settled === true) return true;
+  return Boolean(thread.settledAt ?? thread.source?.settledAt);
 }
 
 /**

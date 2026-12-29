@@ -21299,3 +21299,114 @@ test("mo-bbms69: Working pill renders real provider logo and persists across tra
   assert.ok(findOne(unknownTree, (n) => n.props?.["data-provider-icon"] === "unknown"));
   assert.equal(findOne(unknownTree, (n) => n.props?.["data-ico"] === "agent"), null);
 });
+
+test("mo-iljuv3: NativeBottomPill portals lightbox dialog to document.body and validates image URLs", (t) => {
+  const pillCss = fs.readFileSync(new URL("../src/native-bottom-pill.css", import.meta.url), "utf8");
+  assert.match(
+    pillCss,
+    /\.mo-preview-lightbox,\s*\.t3-native-bottom-pill\s+\.mo-preview-lightbox\s*\{[\s\S]*?position:\s*fixed;[\s\S]*?inset:\s*0;[\s\S]*?z-index:\s*9999;[\s\S]*?width:\s*100vw;[\s\S]*?height:\s*100vh;/,
+    "standalone .mo-preview-lightbox must remain full-viewport when portaled onto document.body",
+  );
+  assert.match(pillCss, /:root\.dark\s+\.mo-preview-lightbox/, "portaled lightbox must define dark theme tokens");
+  assert.match(pillCss, /\.mo-preview-lightbox-card,\s*\.t3-native-bottom-pill\s+\.mo-preview-lightbox-card/);
+  assert.match(pillCss, /\.mo-preview-lightbox-close,\s*\.t3-native-bottom-pill\s+\.mo-preview-lightbox-close/);
+  assert.match(pillCss, /\.mo-preview-lightbox-img,\s*\.t3-native-bottom-pill\s+\.mo-preview-lightbox-img/);
+  assert.match(pillCss, /\.mo-preview-lightbox-iframe,\s*\.t3-native-bottom-pill\s+\.mo-preview-lightbox-iframe/);
+
+  const origDocument = globalThis.document;
+  const origWindow = globalThis.window;
+  const fakeBody = { nodeName: "BODY", nodeType: 1 };
+  const keyListeners = new Map();
+  globalThis.document = { body: fakeBody, activeElement: null };
+  globalThis.window = {
+    addEventListener(type, fn) { keyListeners.set(type, fn); },
+    removeEventListener(type, fn) {
+      if (keyListeners.get(type) === fn) keyListeners.delete(type);
+    },
+  };
+
+  const portalCalls = [];
+  const createPortal = (node, container) => {
+    portalCalls.push({ node, container });
+    return { type: "__PORTAL__", props: { node, container } };
+  };
+
+  const host = makeStatefulReact();
+  t.after(() => {
+    host.cleanup();
+    globalThis.document = origDocument;
+    globalThis.window = origWindow;
+  });
+  const apiClient = {
+    listQuestions: async () => [],
+    loadPinnedFeedData: async () => ({
+      activeTasks: [], waitingTasks: [], scopedIssues: [], unavailable: false, hasCompleteCounts: true,
+    }),
+    startLiveUpdates: () => () => {},
+  };
+  const question = {
+    id: "q-portal-lightbox",
+    status: "open",
+    thread_id: "thr-portal",
+    prompts: [{
+      id: "p1",
+      type: "single",
+      prompt: "Pick a layout",
+      options: [{
+        id: "opt-a",
+        label: "Option A",
+        preview: {
+          html: "<div>Preview</div>",
+          aspect_ratio: "16 / 9",
+          alt: "Layout A",
+        },
+      }],
+    }],
+  };
+
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      createPortal,
+      apiClient,
+      momentoOrigin: "https://example.test",
+      disableLiveUpdates: true,
+      context: { environmentId: "hq0", threadId: "thr-portal", chatKey: "hq0:thr-portal", scope: "thread" },
+      initialQuestions: [question],
+      initialExpanded: true,
+      initialTab: "questions",
+    });
+    host.flush();
+    return tree;
+  };
+
+  let tree = render();
+  const qRow = findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "q-portal-lightbox");
+  assert.ok(qRow, "expected question row in list-first view");
+  qRow.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  const zoomBtn = findOne(tree, (n) => n.type === "button" && n.props?.className === "mo-preview-zoom-btn");
+  assert.ok(zoomBtn, "expected preview zoom button");
+  zoomBtn.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+
+  assert.equal(portalCalls.length, 1, "lightbox must be rendered via createPortal");
+  assert.equal(portalCalls[0].container, fakeBody, "lightbox portal target must be document.body");
+  const dlg = portalCalls[0].node;
+  assert.equal(dlg.type, "dialog");
+  assert.equal(dlg.props["data-t3-pill-lightbox"], "true");
+  assert.equal(dlg.props["aria-modal"], "true");
+  const sandboxFrame = findOne(dlg, (n) => n.type === "iframe" && n.props?.className === "mo-preview-lightbox-iframe");
+  assert.ok(sandboxFrame, "HTML preview must render inside iframe");
+  assert.equal(sandboxFrame.props.sandbox, "", "HTML preview iframe must be fully sandboxed");
+
+  // Escape dismisses the portaled lightbox.
+  const onKeyDown = keyListeners.get("keydown");
+  assert.equal(typeof onKeyDown, "function", "expected Escape keydown listener while lightbox open");
+  onKeyDown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.type === "__PORTAL__"), null, "Escape must close portaled lightbox");
+});

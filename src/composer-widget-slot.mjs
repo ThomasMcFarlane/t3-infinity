@@ -4148,6 +4148,9 @@ function WarmEmbedOverlayItem({
               if (el.closest?.("[data-timeline-row-id]")) {
                 return false;
               }
+              if (el.closest?.('[data-t3-transcript-rail], [data-t3-card-host], [data-slot="scroll-area-thumb"], [data-t3-runtime-status], [data-t3-runtime-resources]')) {
+                return false;
+              }
               if (el.closest?.(".t3-composer-voice-dock, [data-t3-voice-status-docked]")) {
                 const attr = record?.type === "attributes" ? record.attributeName : null;
                 if (attr !== "data-voice-dock-active" && attr !== "data-voice-joined" && attr !== "data-voice-join-mode") {
@@ -5354,6 +5357,7 @@ function HostedInsetVoiceDock({
 export function ComposerWidgetSlot({
   React,
   jsx,
+  createPortal = null,
   chatKey = null,
   environmentId = null,
   threadId = null,
@@ -6200,6 +6204,7 @@ export function ComposerWidgetSlot({
       const nativeNode = jsx(NativeBottomPill, {
         React,
         jsx,
+        createPortal,
         widgetId,
         momentoOrigin: extractMomentoOriginFromWidget(widget),
         // Keep host work out of the shared context sent to embedded widgets.

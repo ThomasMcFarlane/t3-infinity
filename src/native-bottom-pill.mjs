@@ -3204,9 +3204,30 @@ function bindPausedTooltip(button, tip) {
     tip.style.top = `${above >= margin ? above : Math.max(margin, below)}px`;
     tip.dataset.side = above >= margin ? "above" : "below";
   };
-  const observer = new view.ResizeObserver(position);
+  let positionFrame = null;
+  const cancelPositionFrame = () => {
+    if (positionFrame !== null) {
+      view.cancelAnimationFrame?.(positionFrame);
+      positionFrame = null;
+    }
+  };
+  const schedulePosition = () => {
+    if (typeof view.requestAnimationFrame !== "function") {
+      position();
+      return;
+    }
+    if (positionFrame !== null) return;
+    positionFrame = view.requestAnimationFrame(() => {
+      positionFrame = null;
+      if (!tip.hidden) position();
+    });
+  };
+  const observer = typeof view.ResizeObserver === "function"
+    ? new view.ResizeObserver(schedulePosition)
+    : null;
   const hide = () => {
-    observer.disconnect();
+    cancelPositionFrame();
+    observer?.disconnect();
     openPausedTooltips.delete(hide);
     view.removeEventListener("scroll", position, true);
     view.removeEventListener("resize", position);
@@ -3218,8 +3239,11 @@ function bindPausedTooltip(button, tip) {
     tip.hidden = false;
     tip.showPopover?.();
     position();
-    observer.observe(tip);
-    observer.observe(button.closest(".ast-tabs"));
+    if (observer) {
+      observer.observe(tip);
+      const tabs = button.closest?.(".ast-tabs");
+      if (tabs) observer.observe(tabs);
+    }
     openPausedTooltips.add(hide);
     view.addEventListener("scroll", position, true);
     view.addEventListener("resize", position);
@@ -6315,6 +6339,7 @@ function utf8ByteLength(str) {
 export function NativeBottomPill({
   React,
   jsx,
+  createPortal = null,
   widgetId = "momento-dock",
   momentoOrigin,
   context = {},
@@ -7913,14 +7938,27 @@ export function NativeBottomPill({
     () => enrichHostApprovalsForPill(hostApprovals, contextRef.current ?? EMPTY_CONTEXT, allowedIconOrigins),
     [hostApprovals, context, allowedIconOrigins],
   );
-  const enrichedHostApprovals = useMemoHook(
-    () => allEnrichedHostApprovals.filter((item) => !isApprovalExpired(item, effectiveNowMs)),
-    [allEnrichedHostApprovals, effectiveNowMs],
-  );
-  const expiredHostApprovals = useMemoHook(
-    () => allEnrichedHostApprovals.filter((item) => isApprovalExpired(item, effectiveNowMs)),
-    [allEnrichedHostApprovals, effectiveNowMs],
-  );
+  // Keep expiry-filtered lists referentially stable across 1s `nowMs` ticks so
+  // live elapsed-clock updates do not churn memoized callbacks, subscriptions,
+  // or transcript-card notifications until an approval actually expires.
+  const enrichedHostApprovalsRef = useRef(EMPTY_LIST);
+  const enrichedHostApprovals = useMemoHook(() => {
+    const next = allEnrichedHostApprovals.filter((item) => !isApprovalExpired(item, effectiveNowMs));
+    if (shallowEqualArray(enrichedHostApprovalsRef.current, next)) {
+      return enrichedHostApprovalsRef.current;
+    }
+    enrichedHostApprovalsRef.current = next;
+    return next;
+  }, [allEnrichedHostApprovals, effectiveNowMs]);
+  const expiredHostApprovalsRef = useRef(EMPTY_LIST);
+  const expiredHostApprovals = useMemoHook(() => {
+    const next = allEnrichedHostApprovals.filter((item) => isApprovalExpired(item, effectiveNowMs));
+    if (shallowEqualArray(expiredHostApprovalsRef.current, next)) {
+      return expiredHostApprovalsRef.current;
+    }
+    expiredHostApprovalsRef.current = next;
+    return next;
+  }, [allEnrichedHostApprovals, effectiveNowMs]);
 
   // Collect all thread-chain keys supplied by the host context (ancestors, siblings,
   // descendants, child/subtask keys) and stabilize by content signature so refreshes
@@ -9534,10 +9572,25 @@ export function NativeBottomPill({
     [scopedQuestionsAll],
   );
 
-  const momentoApprovals = useMemoHook(
-    () => scopedQuestionsAll.filter((q) => isApprovalQuestion(q) && !isApprovalExpired(q, effectiveNowMs)),
-    [scopedQuestionsAll, effectiveNowMs],
-  );
+  const momentoApprovalsRef = useRef(EMPTY_LIST);
+  const momentoApprovals = useMemoHook(() => {
+    const next = scopedQuestionsAll.filter((q) => isApprovalQuestion(q) && !isApprovalExpired(q, effectiveNowMs));
+    if (shallowEqualArray(momentoApprovalsRef.current, next)) {
+      return momentoApprovalsRef.current;
+    }
+    momentoApprovalsRef.current = next;
+    return next;
+  }, [scopedQuestionsAll, effectiveNowMs]);
+
+  const scopedExpiredMomentoApprovalsRef = useRef(EMPTY_LIST);
+  const scopedExpiredMomentoApprovals = useMemoHook(() => {
+    const next = scopedQuestionsAll.filter((q) => q?.id && isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs));
+    if (shallowEqualArray(scopedExpiredMomentoApprovalsRef.current, next)) {
+      return scopedExpiredMomentoApprovalsRef.current;
+    }
+    scopedExpiredMomentoApprovalsRef.current = next;
+    return next;
+  }, [scopedQuestionsAll, effectiveNowMs]);
 
   // Strict canonical owner/repo icon resolver ONLY for the Inbox Projects popover.
   // Never falls back to bare repo short names so orgA/app never collides with orgB/app.
@@ -9624,21 +9677,23 @@ export function NativeBottomPill({
   // immediately clear any corresponding sidebar attention entry so no ghost badge lingers.
   const clearedExpiredApprovalIdsRef = useRef(new Set());
   useEffect(() => {
-    if (disableLiveUpdates) return;
-    const expiredNow = scopedQuestionsAll.filter(
-      (q) => q?.id && isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs) && !clearedExpiredApprovalIdsRef.current.has(q.id),
-    );
-    if (expiredNow.length === 0) return;
-    for (const expired of expiredNow) {
+    if (disableLiveUpdates || scopedExpiredMomentoApprovals.length === 0) return;
+    for (const expired of scopedExpiredMomentoApprovals) {
+      if (!expired?.id || clearedExpiredApprovalIdsRef.current.has(expired.id)) continue;
       clearedExpiredApprovalIdsRef.current.add(expired.id);
       syncQuestionRemovalToAttention(expired);
     }
-  }, [disableLiveUpdates, scopedQuestionsAll, effectiveNowMs, syncQuestionRemovalToAttention]);
+  }, [disableLiveUpdates, scopedExpiredMomentoApprovals, syncQuestionRemovalToAttention]);
 
-  const expiredMomentoApprovals = useMemoHook(
-    () => visibleRawQuestions.filter((q) => isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs)),
-    [visibleRawQuestions, effectiveNowMs],
-  );
+  const expiredMomentoApprovalsRef = useRef(EMPTY_LIST);
+  const expiredMomentoApprovals = useMemoHook(() => {
+    const next = visibleRawQuestions.filter((q) => isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs));
+    if (shallowEqualArray(expiredMomentoApprovalsRef.current, next)) {
+      return expiredMomentoApprovalsRef.current;
+    }
+    expiredMomentoApprovalsRef.current = next;
+    return next;
+  }, [visibleRawQuestions, effectiveNowMs]);
 
   const expiredApprovalIds = useMemoHook(() => {
     const ids = new Set();
@@ -10429,13 +10484,32 @@ export function NativeBottomPill({
     resize();
     if (typeof ResizeObserver !== "function") return;
     let width = el.clientWidth;
+    let rafId = null;
+    const view = el.ownerDocument?.defaultView ?? globalThis;
+    const scheduleResize = () => {
+      if (typeof view.requestAnimationFrame !== "function") {
+        resize();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = view.requestAnimationFrame(() => {
+        rafId = null;
+        resize();
+      });
+    };
     const observer = new ResizeObserver(() => {
       if (width === el.clientWidth) return;
       width = el.clientWidth;
-      resize();
+      scheduleResize();
     });
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      if (rafId !== null) {
+        view.cancelAnimationFrame?.(rafId);
+        rafId = null;
+      }
+      observer.disconnect();
+    };
   }, [effectiveExpanded, expandedInputId, activeStep, draftsByQuestionId]);
 
   // The panel alone animates. Never translate, fade or resize the bottom controls.
@@ -14322,6 +14396,102 @@ export function NativeBottomPill({
     }, "pill-chevron")] : []),
   ];
 
+  const safeLightbox = (() => {
+    if (!lightbox || typeof lightbox !== "object") return null;
+    if (lightbox.kind === "html") {
+      if (typeof lightbox.html !== "string" || !lightbox.html) return null;
+      return {
+        kind: "html",
+        html: lightbox.html,
+        aspectRatio: sanitizeAspectRatio(lightbox.aspectRatio),
+        alt: typeof lightbox.alt === "string" ? lightbox.alt : "",
+        caption: typeof lightbox.caption === "string" ? lightbox.caption : "",
+        label: typeof lightbox.label === "string" ? lightbox.label : "",
+      };
+    }
+    const rawSrc = typeof lightbox.src === "string" ? lightbox.src.trim() : "";
+    if (!rawSrc) return null;
+    const isBlobUrl = /^blob:/i.test(rawSrc) && !/[\u0000-\u001f\u007f\\]/.test(rawSrc);
+    const safeSrc = isBlobUrl
+      ? rawSrc
+      : (sanitizeMediaUrl(rawSrc, { allowDataImage: true }) ?? safeQuestionImageUrl(rawSrc, momentoOrigin)?.url ?? null);
+    if (!safeSrc) return null;
+    return {
+      kind: "image",
+      src: safeSrc,
+      alt: typeof lightbox.alt === "string" ? lightbox.alt : "",
+      caption: typeof lightbox.caption === "string" ? lightbox.caption : "",
+      label: typeof lightbox.label === "string" ? lightbox.label : "",
+    };
+  })();
+
+  const lightboxDialogEl = safeLightbox
+    ? jsx("dialog", {
+      ref: lightboxDialogRef,
+      className: "mo-preview-lightbox",
+      role: "dialog",
+      "aria-modal": "true",
+      "aria-label": safeLightbox.alt || safeLightbox.label || "Image preview",
+      "data-t3-pill-lightbox": "true",
+      onCancel: (event) => {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        setLightbox(null);
+      },
+      onKeyDown: handleContainerKeyDown,
+      onClick: (event) => {
+        event?.stopPropagation?.();
+        setLightbox(null);
+      },
+      children: jsx("div", {
+        className: "mo-preview-lightbox-card",
+        onClick: (event) => {
+          event?.stopPropagation?.();
+        },
+        children: [
+          jsx("button", {
+            ref: lightboxCloseBtnRef,
+            type: "button",
+            className: "mo-preview-lightbox-close",
+            "aria-label": "Close preview",
+            title: "Close",
+            onClick: (event) => {
+              event?.stopPropagation?.();
+              setLightbox(null);
+            },
+            children: "×",
+          }, "lb-close"),
+          ...(safeLightbox.kind === "html" && safeLightbox.html
+            ? [jsx("iframe", {
+              className: "mo-preview-lightbox-iframe",
+              srcDoc: safeLightbox.html,
+              sandbox: "",
+              title: safeLightbox.alt || safeLightbox.label || "Option preview",
+              style: safeLightbox.aspectRatio ? { aspectRatio: safeLightbox.aspectRatio } : undefined,
+            }, "lb-iframe")]
+            : [jsx("img", {
+              className: "mo-preview-lightbox-img",
+              src: safeLightbox.src,
+              alt: safeLightbox.alt || safeLightbox.label || "",
+            }, "lb-img")]),
+          ...(safeLightbox.caption
+            ? [jsx("div", {
+              className: "mo-preview-lightbox-caption",
+              children: safeLightbox.caption,
+            }, "lb-cap")]
+            : []),
+        ],
+      }, "lb-card"),
+    }, "pill-lightbox")
+    : null;
+
+  const portalTarget = typeof globalThis?.document !== "undefined" ? globalThis.document.body ?? null : null;
+  const renderedLightbox = lightboxDialogEl
+    ? (typeof createPortal === "function" && portalTarget
+      ? createPortal(lightboxDialogEl, portalTarget)
+      : lightboxDialogEl)
+    : null;
+
   return jsx("div", {
     className: `t3-native-bottom-pill${effectiveExpanded ? " is-expanded" : " is-collapsed"}`,
     "data-t3-native-bottom-pill": "true",
@@ -14382,65 +14552,7 @@ export function NativeBottomPill({
           jsx("span", { className: "t3-np-paused-reason", children: `Reason: ${pausedReason}` }, "reason"),
         ],
       }, "tooltip")] : []),
-      ...(lightbox
-        ? [jsx("dialog", {
-          ref: lightboxDialogRef,
-          className: "mo-preview-lightbox",
-          role: "dialog",
-          "aria-modal": "true",
-          "aria-label": lightbox.alt || lightbox.label || "Image preview",
-          "data-t3-pill-lightbox": "true",
-          onCancel: (event) => {
-            event?.preventDefault?.();
-            event?.stopPropagation?.();
-            setLightbox(null);
-          },
-          onKeyDown: handleContainerKeyDown,
-          onClick: (event) => {
-            event?.stopPropagation?.();
-            setLightbox(null);
-          },
-          children: jsx("div", {
-            className: "mo-preview-lightbox-card",
-            onClick: (event) => {
-              event?.stopPropagation?.();
-            },
-            children: [
-              jsx("button", {
-                ref: lightboxCloseBtnRef,
-                type: "button",
-                className: "mo-preview-lightbox-close",
-                "aria-label": "Close preview",
-                title: "Close",
-                onClick: (event) => {
-                  event?.stopPropagation?.();
-                  setLightbox(null);
-                },
-                children: "×",
-              }, "lb-close"),
-              ...(lightbox.kind === "html" && lightbox.html
-                ? [jsx("iframe", {
-                  className: "mo-preview-lightbox-iframe",
-                  srcDoc: lightbox.html,
-                  sandbox: "",
-                  title: lightbox.alt || lightbox.label || "Option preview",
-                  style: lightbox.aspectRatio ? { aspectRatio: lightbox.aspectRatio } : undefined,
-                }, "lb-iframe")]
-                : [jsx("img", {
-                  className: "mo-preview-lightbox-img",
-                  src: lightbox.src,
-                  alt: lightbox.alt || lightbox.label || "",
-                }, "lb-img")]),
-              ...(lightbox.caption
-                ? [jsx("div", {
-                  className: "mo-preview-lightbox-caption",
-                  children: lightbox.caption,
-                }, "lb-cap")]
-                : []),
-            ],
-          }, "lb-card"),
-        }, "pill-lightbox")]
-        : []),
+      ...(renderedLightbox ? [renderedLightbox] : []),
     ],
   });
 }

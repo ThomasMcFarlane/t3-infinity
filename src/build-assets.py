@@ -166,13 +166,16 @@ def main(argv=None):
                      '_trialSeeded=(0,Z.useEffect)(()=>{autoSeedOrchestratorThreads(trialAllThreads,{getKey:RX,isSnoozed:thread=>Ph(thread,{now:Date.now()})});},[trialAllThreads]),[_,v]=ur')
         replace_once(
             '{pinnedThreads:M,activeThreads:N,workingThreads:P,snoozedThreads:F,settledThreads:I}=j,L;',
-            '''{orchestratorGroupsByKey:trialOrchestratorGroupsByKey,customGroupThreads:trialCustomGroupThreads,pinned:M,active:N,working:P,snoozed:F,settled:I,inboxThread:trialInboxThread,inboxKey:trialInboxKey,pendingKeys:trialPlacedPendingKeys,renderedThreadKeys:trialRenderedThreadKeys}=trialPartitionSidebar({
+            '''trialRouteKey=e.trialRouteThreadKey??l,
+            trialPendingKeys=(0,Z.useMemo)(()=>trialPendingThreadKeys(trialPendingRequests),[trialPendingRequests]),
+            trialOpenQuestionKeys=(0,Z.useMemo)(()=>trialOpenQuestionThreadKeys(trialPendingRequests),[trialPendingRequests]),
+            trialHoverVersion=getSidebarHoverVersion(),
+            {orchestratorGroupsByKey:trialOrchestratorGroupsByKey,customGroupThreads:trialCustomGroupThreads,pinned:M,active:N,working:P,snoozed:F,settled:I,inboxThread:trialInboxThread,inboxKey:trialInboxKey,pendingKeys:trialPlacedPendingKeys,renderedThreadKeys:trialRenderedThreadKeys}=(0,Z.useMemo)(()=>trialPartitionSidebar({
               pinned:j.pinnedThreads,active:j.activeThreads,working:j.workingThreads,snoozed:j.snoozedThreads,settled:j.settledThreads,
-            },trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingThreadKeys(trialPendingRequests),trialOpenQuestionThreadKeys(trialPendingRequests),trialSections,e.trialRouteThreadKey??l,trialDraftKeys),
-            trialRouteKey=e.trialRouteThreadKey??l,
+            },trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys),[j.pinnedThreads,j.activeThreads,j.workingThreads,j.snoozedThreads,j.settledThreads,trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys,trialHoverVersion]),
             trialActiveKey=resolveActiveHighlightKey(e.trialRouteThreadKey,l,{inboxKey:trialInboxKey,pendingKeys:trialPlacedPendingKeys,renderedThreadKeys:trialRenderedThreadKeys}),
             trialExpandOrch=thread=>{const grp=trialOrchestratorGroupsByKey.get(RX(thread));return grp?[thread,...grp.visibleChildren.map(c=>c.thread)]:[thread];},
-            trialCustomVisible=trialSections.customGroups.groups.flatMap(g=>{const entries=trialCustomGroupThreads.get(g.id)??[];return getVisibleCustomGroupEntries(entries,g,{routeKey:trialRouteKey,orchestratorGroupsByKey:trialOrchestratorGroupsByKey,pendingKeys:trialPendingThreadKeys(trialPendingRequests),draftKeys:trialDraftKeys}).flatMap(({thread})=>trialExpandOrch(thread));}),
+            trialCustomVisible=trialSections.customGroups.groups.flatMap(g=>{const entries=trialCustomGroupThreads.get(g.id)??[];return getVisibleCustomGroupEntries(entries,g,{routeKey:trialRouteKey,orchestratorGroupsByKey:trialOrchestratorGroupsByKey,pendingKeys:trialPendingKeys,draftKeys:trialDraftKeys}).flatMap(({thread})=>trialExpandOrch(thread));}),
             _trialPruneSelected=(0,Z.useEffect)(()=>{pruneSelectedThreadKeys(trialRenderedThreadKeys);},[trialRenderedThreadKeys]),L;''',
         )
         replace_once(
@@ -225,8 +228,8 @@ def main(argv=None):
             'if(mr!==null&&e.section===`active`)continue;e.hidden||a.push(t(wr.get(e.key),e.section))',
             'if(mr!==null&&trialEverythingExpanded&&e.section===`active`)continue;{const trialThread=wr.get(e.key)??qn.find(x=>RX(x)===e.key);e.hidden||!trialThread||a.push(t(trialThread,e.section))}',
         )
-        replace_once('bo=yo.join(`\\0`)', 'bo=[yo[0],trialInboxKey??"",[...trialDraftKeys].sort().join(","),trialSections.hoverFlushNonce??0,trialSections.multiSelectMode?1:0,JSON.stringify(trialSections.selectedThreadKeys??[]),[...trialOrchestratorGroupsByKey.values()].flatMap(g=>[g.key+":"+g.children.length+":"+g.expanded+":"+g.subagentsExpanded,...trialVisibleChildKeys(g.visibleChildren)]).join("\\n"),JSON.stringify(trialSections.customGroups),JSON.stringify(trialSections.order),JSON.stringify(trialSections.pinnedGroups),JSON.stringify(trialSections.pinnedThreads),JSON.stringify(trialSections.threadOrder),JSON.stringify(trialSections.sectionSortModes),...yo.slice(1)].join(`\\0`)')
-        replace_once('let Do=Eo.join(`:`)', 'let Do=[[...trialDraftKeys].sort().join(","),trialSections.hoverFlushNonce??0,trialSections.multiSelectMode?1:0,JSON.stringify(trialSections.selectedThreadKeys??[]),JSON.stringify(trialSections.expanded),JSON.stringify(trialSections.pinnedGroups),JSON.stringify(trialSections.orchestratorExpanded),JSON.stringify(trialSections.subagentsExpanded),JSON.stringify(trialSections.compactSections),JSON.stringify(trialSections.hideWhenEmpty),JSON.stringify(trialSections.hideOrchestratorSuffix),JSON.stringify(trialSections.sectionInputLevels),JSON.stringify(trialSections.customGroupIcons),JSON.stringify(trialSections.sectionSortModes),...Eo].join(`:`)')
+        replace_once('bo=yo.join(`\\0`)', 'bo=[yo[0],trialInboxKey??"",getTrialLayoutSignature(trialSections,trialDraftKeys,trialOrchestratorGroupsByKey),...yo.slice(1)].join(`\\0`)')
+        replace_once('let Do=Eo.join(`:`)', 'let Do=[getTrialLayoutAnimateSignature(trialSections,trialDraftKeys),...Eo].join(`:`)')
         replace_once('s=r||!o?hY:gY,c;', 's=r==="all"?trialOrchestratorSortDisabled:r||!o?hY:gY,c;')
         # In xse, apply per-group "Hide 'Orchestrator' suffix" and widget_attention needs_input
         # pending indicator AFTER dg() resolves the live store thread so rows staying in a
@@ -361,10 +364,10 @@ def main(argv=None):
             },[Yt]),
             trialSearchSecExpanded=id=>!trialSearchCollapsed.has(id),
             trialToggleSearchSec=id=>setTrialSearchCollapsed(prev=>{const next=new Set(prev);next.has(id)?next.delete(id):next.add(id);return next;}),
-            trialAllPendingKeys=trialPendingThreadKeys(trialPending),
-            {approval:trialPendingApprovalKeys,input:trialPendingInputKeys}=sidebarRequestKeys(trialPending,ref=>lc(Nd(ref.environmentId,ref.threadId))),
+            trialAllPendingKeys=(0,Z.useMemo)(()=>trialPendingThreadKeys(trialPending),[trialPending]),
+            {approval:trialPendingApprovalKeys,input:trialPendingInputKeys}=(0,Z.useMemo)(()=>sidebarRequestKeys(trialPending,ref=>lc(Nd(ref.environmentId,ref.threadId))),[trialPending]),
             hasDescendantKey=(node,keySet)=>{if(!node||!keySet||!Array.isArray(node.children))return!1;for(const c of node.children){if(keySet.has(c.key)||hasDescendantKey(c,keySet))return!0;}return!1;},
-            trialThreadByKey=(0,Z.useMemo)(()=>new Map([...trialAllThreads,...$t].map(e=>[RX(e),e])),[trialAllThreads,$t]),
+            trialThreadByKey=(0,Z.useMemo)(()=>buildThreadByKeyMap(trialAllThreads,$t,RX),[trialAllThreads,$t]),
             trialPendingDisplayGroups=buildPendingDisplayGroups(
               pendingThreadGroups(trialPending),
               trialPlacedPendingKeys,
@@ -704,13 +707,16 @@ def main(argv=None):
                      '_trialSeeded=(0,Z.useEffect)(()=>{autoSeedOrchestratorThreads(trialAllThreads,{getKey:$Z,isSnoozed:thread=>qc(thread,{now:Date.now()})});},[trialAllThreads]),[_,v]=W')
         replace_once(
             '{pinnedThreads:M,activeThreads:N,workingThreads:P,snoozedThreads:F,settledThreads:I}=j,L;',
-            '''{orchestratorGroupsByKey:trialOrchestratorGroupsByKey,customGroupThreads:trialCustomGroupThreads,pinned:M,active:N,working:P,snoozed:F,settled:I,inboxThread:trialInboxThread,inboxKey:trialInboxKey,pendingKeys:trialPlacedPendingKeys,renderedThreadKeys:trialRenderedThreadKeys}=trialPartitionSidebar({
+            '''trialRouteKey=e.trialRouteThreadKey??l,
+            trialPendingKeys=(0,Z.useMemo)(()=>trialPendingThreadKeys(trialPendingRequests),[trialPendingRequests]),
+            trialOpenQuestionKeys=(0,Z.useMemo)(()=>trialOpenQuestionThreadKeys(trialPendingRequests),[trialPendingRequests]),
+            trialHoverVersion=getSidebarHoverVersion(),
+            {orchestratorGroupsByKey:trialOrchestratorGroupsByKey,customGroupThreads:trialCustomGroupThreads,pinned:M,active:N,working:P,snoozed:F,settled:I,inboxThread:trialInboxThread,inboxKey:trialInboxKey,pendingKeys:trialPlacedPendingKeys,renderedThreadKeys:trialRenderedThreadKeys}=(0,Z.useMemo)(()=>trialPartitionSidebar({
               pinned:j.pinnedThreads,active:j.activeThreads,working:j.workingThreads,snoozed:j.snoozedThreads,settled:j.settledThreads,
-            },trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingThreadKeys(trialPendingRequests),trialOpenQuestionThreadKeys(trialPendingRequests),trialSections,e.trialRouteThreadKey??l,trialDraftKeys),
-            trialRouteKey=e.trialRouteThreadKey??l,
+            },trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys),[j.pinnedThreads,j.activeThreads,j.workingThreads,j.snoozedThreads,j.settledThreads,trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys,trialHoverVersion]),
             trialActiveKey=resolveActiveHighlightKey(e.trialRouteThreadKey,l,{inboxKey:trialInboxKey,pendingKeys:trialPlacedPendingKeys,renderedThreadKeys:trialRenderedThreadKeys}),
             trialExpandOrch=thread=>{const grp=trialOrchestratorGroupsByKey.get($Z(thread));return grp?[thread,...grp.visibleChildren.map(c=>c.thread)]:[thread];},
-            trialCustomVisible=trialSections.customGroups.groups.flatMap(g=>{const entries=trialCustomGroupThreads.get(g.id)??[];return getVisibleCustomGroupEntries(entries,g,{routeKey:trialRouteKey,orchestratorGroupsByKey:trialOrchestratorGroupsByKey,pendingKeys:trialPendingThreadKeys(trialPendingRequests),draftKeys:trialDraftKeys}).flatMap(({thread})=>trialExpandOrch(thread));}),
+            trialCustomVisible=trialSections.customGroups.groups.flatMap(g=>{const entries=trialCustomGroupThreads.get(g.id)??[];return getVisibleCustomGroupEntries(entries,g,{routeKey:trialRouteKey,orchestratorGroupsByKey:trialOrchestratorGroupsByKey,pendingKeys:trialPendingKeys,draftKeys:trialDraftKeys}).flatMap(({thread})=>trialExpandOrch(thread));}),
             _trialPruneSelected=(0,Z.useEffect)(()=>{pruneSelectedThreadKeys(trialRenderedThreadKeys);},[trialRenderedThreadKeys]),L;''',
         )
         replace_once(
@@ -763,8 +769,8 @@ def main(argv=None):
             'if(Dr!==null&&e.section===`active`)continue;e.hidden||a.push(t(Fr.get(e.key),e.section))',
             'if(Dr!==null&&trialEverythingExpanded&&e.section===`active`)continue;{const trialThread=Fr.get(e.key)??rr.find(x=>$Z(x)===e.key);e.hidden||!trialThread||a.push(t(trialThread,e.section))}',
         )
-        replace_once('let Fo=Po.join(`\\0`)', 'let Fo=[Po[0],trialInboxKey??"",[...trialDraftKeys].sort().join(","),trialSections.hoverFlushNonce??0,trialSections.multiSelectMode?1:0,JSON.stringify(trialSections.selectedThreadKeys??[]),[...trialOrchestratorGroupsByKey.values()].flatMap(g=>[g.key+":"+g.children.length+":"+g.expanded+":"+g.subagentsExpanded,...trialVisibleChildKeys(g.visibleChildren)]).join("\\n"),JSON.stringify(trialSections.customGroups),JSON.stringify(trialSections.order),JSON.stringify(trialSections.pinnedGroups),JSON.stringify(trialSections.pinnedThreads),JSON.stringify(trialSections.threadOrder),JSON.stringify(trialSections.sectionSortModes),...Po.slice(1)].join(`\\0`)')
-        replace_once('let Vo=Bo.join(`:`)', 'let Vo=[[...trialDraftKeys].sort().join(","),trialSections.hoverFlushNonce??0,trialSections.multiSelectMode?1:0,JSON.stringify(trialSections.selectedThreadKeys??[]),JSON.stringify(trialSections.expanded),JSON.stringify(trialSections.pinnedGroups),JSON.stringify(trialSections.orchestratorExpanded),JSON.stringify(trialSections.subagentsExpanded),JSON.stringify(trialSections.compactSections),JSON.stringify(trialSections.hideWhenEmpty),JSON.stringify(trialSections.hideOrchestratorSuffix),JSON.stringify(trialSections.sectionInputLevels),JSON.stringify(trialSections.customGroupIcons),JSON.stringify(trialSections.sectionSortModes),...Bo].join(`:`)')
+        replace_once('let Fo=Po.join(`\\0`)', 'let Fo=[Po[0],trialInboxKey??"",getTrialLayoutSignature(trialSections,trialDraftKeys,trialOrchestratorGroupsByKey),...Po.slice(1)].join(`\\0`)')
+        replace_once('let Vo=Bo.join(`:`)', 'let Vo=[getTrialLayoutAnimateSignature(trialSections,trialDraftKeys),...Bo].join(`:`)')
         replace_once('s=r||!o?qG:JG,c;', 's=r==="all"?trialOrchestratorSortDisabled:r||!o?qG:JG,c;')
         replace_once(
             't[9]!==y||t[10]!==a.thread?(b=y===null?a.thread:a.thread.runtime===null?y:to(y),t[9]=y,t[10]=a.thread,t[11]=b):b=t[11];let x=b,S;',
@@ -881,10 +887,10 @@ def main(argv=None):
             },[$t]),
             trialSearchSecExpanded=id=>!trialSearchCollapsed.has(id),
             trialToggleSearchSec=id=>setTrialSearchCollapsed(prev=>{const next=new Set(prev);next.has(id)?next.delete(id):next.add(id);return next;}),
-            trialAllPendingKeys=trialPendingThreadKeys(trialPending),
-            {approval:trialPendingApprovalKeys,input:trialPendingInputKeys}=sidebarRequestKeys(trialPending,ref=>Hn(C(ref.environmentId,ref.threadId))),
+            trialAllPendingKeys=(0,Z.useMemo)(()=>trialPendingThreadKeys(trialPending),[trialPending]),
+            {approval:trialPendingApprovalKeys,input:trialPendingInputKeys}=(0,Z.useMemo)(()=>sidebarRequestKeys(trialPending,ref=>Hn(C(ref.environmentId,ref.threadId))),[trialPending]),
             hasDescendantKey=(node,keySet)=>{if(!node||!keySet||!Array.isArray(node.children))return!1;for(const c of node.children){if(keySet.has(c.key)||hasDescendantKey(c,keySet))return!0;}return!1;},
-            trialThreadByKey=(0,Z.useMemo)(()=>new Map([...trialAllThreads,...an].map(e=>[$Z(e),e])),[trialAllThreads,an]),
+            trialThreadByKey=(0,Z.useMemo)(()=>buildThreadByKeyMap(trialAllThreads,an,$Z),[trialAllThreads,an]),
             trialPendingDisplayGroups=buildPendingDisplayGroups(
               pendingThreadGroups(trialPending),
               trialPlacedPendingKeys,
@@ -1242,7 +1248,7 @@ def main(argv=None):
         shutil.copyfile(Path(__file__).with_name(source), dist / "assets" / target)
 
 
-    for feature in ("pending", "provider-order", "reply-chips", "markdown-lists", "voice-reconnect", "reload-guard", "transcript-rail", "collapsed-links", "system-event-rows", "runtime-versions", "html-render-links", "timeline-order", "environments-drawer", "legacy-pill-toggle", "toast-upgrade", "auto-reauth", "resize-observer"):
+    for feature in ("pending", "provider-order", "reply-chips", "markdown-lists", "voice-reconnect", "reload-guard", "transcript-rail", "collapsed-links", "system-event-rows", "runtime-versions", "html-render-links", "timeline-order", "environments-drawer", "legacy-pill-toggle", "toast-upgrade", "auto-reauth", "resize-observer", "tailnet-hosts"):
         patch = runpy.run_path(str(Path(__file__).with_name(f"patch-{feature}.py")))
         patch[f"patch_{feature.replace('-', '_')}"](patch_bundle, add_module)
 
