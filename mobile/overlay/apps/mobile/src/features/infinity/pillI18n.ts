@@ -34,6 +34,13 @@ export type PillCopy = {
   questionNumber: (index: number) => string;
   decrease: (label: string) => string;
   increase: (label: string) => string;
+  mdrDefaultTitle: string;
+  mdrEdit: string;
+  mdrEdited: string;
+  mdrDone: string;
+  mdrCancel: string;
+  mdrEmptyPreview: string;
+  mdrEditorLabel: (title: string) => string;
 };
 
 const COPY: Record<PillLocale, PillCopy> = {
@@ -71,6 +78,13 @@ const COPY: Record<PillLocale, PillCopy> = {
     questionNumber: (index) => `Question ${index}`,
     decrease: (label) => `Decrease ${label}`,
     increase: (label) => `Increase ${label}`,
+    mdrDefaultTitle: "Markdown document",
+    mdrEdit: "Edit",
+    mdrEdited: "Edited",
+    mdrDone: "Done",
+    mdrCancel: "Cancel",
+    mdrEmptyPreview: "No content yet. Tap Edit to add text.",
+    mdrEditorLabel: (title) => `Edit ${title}`,
   },
   th: {
     customDurationPlaceholder: "เช่น 45m",
@@ -106,6 +120,13 @@ const COPY: Record<PillLocale, PillCopy> = {
     questionNumber: (index) => `คำถามที่ ${index}`,
     decrease: (label) => `ลด${label}`,
     increase: (label) => `เพิ่ม${label}`,
+    mdrDefaultTitle: "เอกสาร Markdown",
+    mdrEdit: "แก้ไข",
+    mdrEdited: "แก้ไขแล้ว",
+    mdrDone: "เสร็จสิ้น",
+    mdrCancel: "ยกเลิก",
+    mdrEmptyPreview: "ยังไม่มีเนื้อหา แตะแก้ไขเพื่อเพิ่มข้อความ",
+    mdrEditorLabel: (title) => `แก้ไข ${title}`,
   },
 };
 

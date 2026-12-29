@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Pressable, View } from "react-native";
+import { Alert, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, View } from "react-native";
 import { AppText as Text, AppTextInput as Input } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
 import { File } from "expo-file-system";
@@ -107,12 +107,54 @@ function PromptEditor({
   prompt,
   draft,
   update,
+  pillCopy,
 }: {
   prompt: Prompt;
   draft: Draft;
   update: (next: Draft) => void;
+  pillCopy: ReturnType<typeof getPillCopy>;
 }) {
   const review = prompt.markdown_review;
+  const allowEdit = review ? review.allow_edit !== false : false;
+  const currentContent = review
+    ? (draft.markdownReview?.editedContent ?? review.content)
+    : "";
+  const isEdited = Boolean(
+    review &&
+      typeof draft.markdownReview?.editedContent === "string" &&
+      draft.markdownReview.editedContent !== review.content,
+  );
+  const reviewTitle =
+    review?.title && review.title.trim() ? review.title.trim() : pillCopy.mdrDefaultTitle;
+  const reviewFilename =
+    review?.filename && review.filename.trim() ? review.filename.trim() : null;
+  const [mdrModalOpen, setMdrModalOpen] = useState(false);
+  const [mdrSessionText, setMdrSessionText] = useState("");
+  const openMdrEditor = () => {
+    if (!review || !allowEdit) return;
+    setMdrSessionText(draft.markdownReview?.editedContent ?? review.content);
+    setMdrModalOpen(true);
+  };
+  const cancelMdrEditor = () => {
+    setMdrModalOpen(false);
+    setMdrSessionText("");
+  };
+  const commitMdrEditor = () => {
+    if (!review) {
+      setMdrModalOpen(false);
+      return;
+    }
+    const nextEdited = mdrSessionText === review.content ? undefined : mdrSessionText;
+    update({
+      ...draft,
+      markdownReview: {
+        ...draft.markdownReview,
+        editedContent: nextEdited,
+      },
+    });
+    setMdrModalOpen(false);
+    setMdrSessionText("");
+  };
   const comments = draft.markdownReview?.comments ?? [];
   const options = prompt.options ?? [];
   const selected = draft.selectedOptionIds;
@@ -132,18 +174,111 @@ function PromptEditor({
         <QuestionText className="text-sm leading-5 text-foreground">{prompt.prompt}</QuestionText>
       )}
       {review && (
-        <>
-          <Input
-            accessibilityLabel="Review document"
-            multiline
-            editable={review.allow_edit !== false}
-            value={draft.markdownReview?.editedContent ?? review.content}
-            onChangeText={(editedContent) =>
-              update({ ...draft, markdownReview: { ...draft.markdownReview, editedContent } })
-            }
-          />
+        <View className="min-w-0 overflow-hidden rounded-xl border border-input-border/60 bg-subtle/40">
+          <View className="min-w-0 flex-row flex-wrap items-center justify-between gap-2 border-b border-input-border/60 px-3 py-2">
+            <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-1.5">
+              <Text className="min-w-0 shrink text-xs font-t3-bold text-foreground">
+                {reviewTitle}
+              </Text>
+              {reviewFilename && (
+                <Text className="min-w-0 shrink rounded bg-card px-1.5 py-0.5 font-mono text-[10.5px] text-foreground-muted">
+                  {reviewFilename}
+                </Text>
+              )}
+              {isEdited && (
+                <View className="shrink-0 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5">
+                  <Text className="text-[10.5px] font-t3-medium text-amber-400">
+                    {pillCopy.mdrEdited}
+                  </Text>
+                </View>
+              )}
+            </View>
+            {allowEdit && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={pillCopy.mdrEdit}
+                onPress={openMdrEditor}
+                className="shrink-0 rounded-lg border border-input-border/70 bg-card px-2.5 py-1 active:opacity-75"
+              >
+                <Text className="text-xs font-t3-medium text-foreground">
+                  {pillCopy.mdrEdit}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+          <View className="min-w-0 px-3 py-2.5">
+            {currentContent.trim() ? (
+              <QuestionText className="text-sm leading-5 text-foreground">
+                {currentContent}
+              </QuestionText>
+            ) : (
+              <Text className="text-xs italic text-foreground-muted">
+                {pillCopy.mdrEmptyPreview}
+              </Text>
+            )}
+          </View>
+          {allowEdit && mdrModalOpen && (
+            <Modal
+              visible={mdrModalOpen}
+              animationType="slide"
+              presentationStyle="pageSheet"
+              onRequestClose={cancelMdrEditor}
+            >
+              <KeyboardAvoidingView
+                behavior={Platform.OS === "ios" ? "padding" : "height"}
+                className="flex-1 bg-card"
+              >
+                <View className="flex-1 min-w-0 bg-card">
+                  <View className="min-w-0 flex-row items-center justify-between gap-2 border-b border-input-border/60 px-4 py-3">
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={pillCopy.mdrCancel}
+                      onPress={cancelMdrEditor}
+                      className="shrink-0 rounded-lg px-2 py-1.5 active:opacity-70"
+                    >
+                      <Text className="text-sm font-t3-medium text-foreground-muted">
+                        {pillCopy.mdrCancel}
+                      </Text>
+                    </Pressable>
+                    <Text
+                      numberOfLines={1}
+                      className="min-w-0 flex-1 text-center text-sm font-t3-bold text-foreground"
+                    >
+                      {reviewTitle}
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={pillCopy.mdrDone}
+                      onPress={commitMdrEditor}
+                      className="shrink-0 rounded-lg bg-primary px-3 py-1.5 active:opacity-75"
+                    >
+                      <Text className="text-sm font-t3-medium text-primary-foreground">
+                        {pillCopy.mdrDone}
+                      </Text>
+                    </Pressable>
+                  </View>
+                  <ScrollView
+                    className="flex-1 min-w-0"
+                    contentContainerStyle={{ flexGrow: 1, padding: 16 }}
+                    keyboardShouldPersistTaps="handled"
+                  >
+                    <Input
+                      accessibilityLabel={pillCopy.mdrEditorLabel(reviewTitle)}
+                      multiline
+                      autoFocus
+                      scrollEnabled
+                      textAlignVertical="top"
+                      value={mdrSessionText}
+                      onChangeText={setMdrSessionText}
+                      className="min-h-[260px] flex-1 rounded-xl border border-input-border bg-subtle/40 p-3 font-mono text-sm leading-5 text-foreground"
+                    />
+                  </ScrollView>
+                </View>
+              </KeyboardAvoidingView>
+            </Modal>
+          )}
           {review.allow_comments !== false && (
-            <>
+            <View className="min-w-0 gap-2 border-t border-input-border/60 px-3 py-2">
               {comments.map((comment) => {
                 const edit = (change: Partial<typeof comment>) =>
                   update({
@@ -196,9 +331,9 @@ function PromptEditor({
                   })
                 }
               />
-            </>
+            </View>
           )}
-        </>
+        </View>
       )}
       {options.length > 0 && (
         <View className="min-w-0 gap-1.5">
@@ -1044,6 +1179,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
               <PromptEditor
                 prompt={pagination.currentPrompt}
                 draft={drafts[pagination.currentPrompt.id] ?? { selectedOptionIds: [], freeText: "" }}
+                pillCopy={pillCopy}
                 update={(next) => {
                   const prompt = pagination.currentPrompt!;
                   const changed = { ...drafts, [prompt.id]: next };

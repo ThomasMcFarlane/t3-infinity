@@ -91,6 +91,7 @@ import {
   UI_LOCALE_CHANGE_EVENT,
   readPersistedUiLocale,
   selectDefaultPillTab,
+  getPillCopy,
   validateDurationValue,
   collectHostWork,
 } from "../src/native-bottom-pill.mjs";
@@ -9310,18 +9311,39 @@ test("markdown_review (ADR 0041): NativeBottomPill renders Review/Edit/Diff, add
   assert.equal(commentDraft[0].comment, "Please clarify wording.");
   assert.match(collectText(tree), /1 comment/);
 
-  // Switch to Edit tab and modify markdown.
+  // Switch to Edit modal and modify markdown.
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true"), null, "No inline textarea mounted in review mode");
   const editTab = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit");
   assert.ok(editTab, "Edit tab visible when allow_edit is true");
   editTab.props.onClick();
   tree = render();
 
+  assert.ok(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-modal"] === "true"), "Edit modal dialog opened");
   const editor = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true");
-  assert.ok(editor, "Markdown editor textarea rendered");
-  editor.props.onChange({ target: { value: edited } });
-  tree = render();
+  assert.ok(editor, "Markdown editor textarea rendered inside modal");
 
-  assert.match(collectText(tree), /Modified/);
+  // Cancel discards session edits and closes the modal without modifying the draft.
+  editor.props.onChange({ target: { value: "DISCARD ME" } });
+  tree = render();
+  const cancelBtn = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-edit-cancel"] === "true");
+  assert.ok(cancelBtn, "Cancel button rendered in edit modal");
+  cancelBtn.props.onClick();
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-modal"] === "true"), null, "Cancel closes edit modal");
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "diff"), null, "Cancel does not commit draft");
+
+  // Re-open Edit modal, edit content, and click Done to commit.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit").props.onClick();
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true").props.onChange({ target: { value: edited } });
+  tree = render();
+  const doneBtn = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-edit-done"] === "true");
+  assert.ok(doneBtn, "Done button rendered in edit modal");
+  doneBtn.props.onClick();
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-modal"] === "true"), null, "Done closes edit modal");
+
+  assert.match(collectText(tree), /Edited/);
   const diffTab = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "diff");
   assert.ok(diffTab, "Diff tab appears after edits");
   diffTab.props.onClick();
@@ -9418,6 +9440,100 @@ test("markdown_review (ADR 0041): comment removal clears draft and hides Edit ta
 
   assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-comment-id"] === "c-rm"), null, "comment removed from DOM");
   assert.equal(savedDrafts[savedDrafts.length - 1].patch.doc, null, "empty draft sends null patch to clear server draft");
+
+  host.cleanup();
+});
+
+test("mo-d4mbwz: Desktop markdown preview renders read-only by default, Esc cancels modal, and en-GB/th i18n strings exist", () => {
+  const host = makeStatefulReact();
+  const fakeClient = {
+    listQuestions: async () => [],
+    saveQuestionDraft: async () => ({ status: "open" }),
+    answerQuestion: async () => ({ status: "answered" }),
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+  const qEmpty = {
+    id: "moq-mdr-empty",
+    status: "open",
+    title: "Empty markdown draft",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-empty",
+    prompts: [
+      {
+        id: "doc",
+        prompt: "Add notes.",
+        options: [],
+        allow_free_text: true,
+        markdown_review: {
+          title: "Draft notes",
+          content: "",
+          allow_edit: true,
+          allow_comments: false,
+        },
+      },
+    ],
+  };
+
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-empty",
+      context: { chatKey: "hq0:t-mdr-empty", threadId: "t-mdr-empty", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [qEmpty],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-empty").props.onClick({
+    stopPropagation() {},
+    preventDefault() {},
+  });
+  tree = render();
+
+  // Default state: no inline textarea, empty preview copy shown.
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true"), null);
+  assert.match(collectText(tree), /No content yet\. Click Edit to add text\./);
+
+  // Open modal, edit, then press Escape to cancel without committing.
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit").props.onClick();
+  tree = render();
+  const modal = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-modal"] === "true");
+  assert.ok(modal, "Modal dialog opened");
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true").props.onChange({
+    target: { value: "Should be discarded" },
+  });
+  tree = render();
+  modal.props.onKeyDown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  tree = render();
+  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-modal"] === "true"), null);
+  assert.match(collectText(tree), /No content yet\. Click Edit to add text\./);
+
+  // Verify en-GB and th i18n helper strings.
+  const en = getPillCopy("en-GB");
+  assert.equal(en.mdrEdit, "Edit");
+  assert.equal(en.mdrEdited, "Edited");
+  assert.equal(en.mdrDone, "Done");
+  assert.equal(en.mdrCancel, "Cancel");
+  assert.match(en.mdrEmptyPreview, /No content yet/);
+
+  const th = getPillCopy("th");
+  assert.equal(th.mdrEdit, "แก้ไข");
+  assert.equal(th.mdrEdited, "แก้ไขแล้ว");
+  assert.equal(th.mdrDone, "เสร็จสิ้น");
+  assert.equal(th.mdrCancel, "ยกเลิก");
+  assert.match(th.mdrEmptyPreview, /ยังไม่มีเนื้อหา/);
 
   host.cleanup();
 });
@@ -10596,6 +10712,8 @@ test("markdown_review R1 fix 1: 40 KiB draft survives pagehide unload handler", 
     tree = render();
     findOne(tree, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true").props.onChange({ target: { value: bigEdit } });
     tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-edit-done"] === "true").props.onClick();
+    tree = render();
 
     // Fire pagehide immediately while the debounced draft save is still pending.
     const pageHideHandlers = listeners.get("pagehide") ?? [];
@@ -10603,9 +10721,9 @@ test("markdown_review R1 fix 1: 40 KiB draft survives pagehide unload handler", 
     for (const fn of pageHideHandlers) fn();
     await new Promise((r) => setTimeout(r, 10));
 
-    assert.equal(savedDrafts.length, 1, "40 KiB markdown_review draft must be flushed on pagehide");
-    assert.equal(savedDrafts[0].opts.keepalive, true);
-    assert.equal(savedDrafts[0].patch.doc.markdown_review.edited_content.length, bigEdit.length);
+    assert.equal(savedDrafts.length >= 1, true, "40 KiB markdown_review draft must be flushed on pagehide");
+    assert.equal(savedDrafts[savedDrafts.length - 1].opts.keepalive, true);
+    assert.equal(savedDrafts[savedDrafts.length - 1].patch.doc.markdown_review.edited_content.length, bigEdit.length);
     host.cleanup();
   } finally {
     globalThis.window = originalWindow;
@@ -11041,12 +11159,14 @@ test("markdown_review R2 fix 1: 65,536-byte draft drops keepalive (>64 KiB body)
     tree1 = render1();
     findOne(tree1, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true").props.onChange({ target: { value: exact65536 } });
     tree1 = render1();
+    findOne(tree1, (n) => n.props?.["data-t3-pill-mdr-edit-done"] === "true").props.onClick();
+    tree1 = render1();
 
     for (const fn of listeners.get("pagehide") ?? []) fn();
     await new Promise((r) => setTimeout(r, 10));
 
-    assert.equal(unloadCalls.length, 1, "pagehide must still attempt non-keepalive save");
-    assert.equal(unloadCalls[0].opts.keepalive, false, "pagehide must not set keepalive: true for >64 KiB body");
+    assert.equal(unloadCalls.length >= 1, true, "pagehide must still attempt non-keepalive save");
+    assert.equal(unloadCalls[unloadCalls.length - 1].opts.keepalive, false, "pagehide must not set keepalive: true for >64 KiB body");
     assert.equal(storageMap.size, 1, "local fallback must be persisted in sessionStorage for >64 KiB unload");
     host1.cleanup();
 

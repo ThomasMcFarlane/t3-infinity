@@ -1315,6 +1315,9 @@ function renderMarkdownReviewSection(jsx, {
   onOpenThread,
   mode,
   setMode,
+  editDraftText,
+  setEditDraftText,
+  pillCopy,
   pendingSelection,
   setPendingSelection,
   commentInput,
@@ -1328,6 +1331,7 @@ function renderMarkdownReviewSection(jsx, {
   onReviewChange,
   keyPrefix,
 }) {
+  const copy = pillCopy ?? PILL_COPY_BY_LOCALE["en-GB"];
   const spec = prompt.markdown_review;
   const allowEdit = spec.allow_edit !== false;
   const allowComments = spec.allow_comments !== false;
@@ -1341,9 +1345,14 @@ function renderMarkdownReviewSection(jsx, {
     : mode === "diff" && !isModified
       ? "review"
       : (mode || "review");
+  const isEditModalOpen = effectiveMode === "edit" && allowEdit;
+  const sessionText = isEditModalOpen && typeof editDraftText === "string"
+    ? editDraftText
+    : currentText;
+  const sessionIsModified = sessionText !== spec.content;
   const headerTitle = typeof spec.title === "string" && spec.title.trim()
     ? spec.title.trim()
-    : "Markdown review";
+    : copy.mdrDefaultTitle;
   const filename = typeof spec.filename === "string" && spec.filename.trim()
     ? spec.filename.trim()
     : null;
@@ -1352,8 +1361,33 @@ function renderMarkdownReviewSection(jsx, {
   const maxContentBytes = typeof spec.max_content_bytes === "number" && Number.isFinite(spec.max_content_bytes) && spec.max_content_bytes > 0
     ? Math.floor(spec.max_content_bytes)
     : MAX_MARKDOWN_REVIEW_CONTENT_BYTES;
-  const currentTextBytes = isModified ? sharedUtf8ByteLength(currentText) : 0;
-  const isContentTooLarge = isModified && currentTextBytes > maxContentBytes;
+  const activeTextForSize = isEditModalOpen ? sessionText : currentText;
+  const activeModifiedForSize = isEditModalOpen ? sessionIsModified : isModified;
+  const currentTextBytes = activeModifiedForSize ? sharedUtf8ByteLength(activeTextForSize) : 0;
+  const isContentTooLarge = activeModifiedForSize && currentTextBytes > maxContentBytes;
+
+  const openEditModal = () => {
+    if (!allowEdit || disabled) return;
+    if (typeof setEditDraftText === "function") setEditDraftText(currentText);
+    setMode("edit");
+  };
+  const cancelEditModal = () => {
+    if (typeof setEditDraftText === "function") setEditDraftText(null);
+    setMode("review");
+  };
+  const commitEditModal = () => {
+    if (!allowEdit || disabled) return;
+    const nextText = typeof editDraftText === "string" ? editDraftText : currentText;
+    onReviewChange(question, prompt, {
+      editedContent: nextText === spec.content ? undefined : nextText,
+      comments: sanitizeMarkdownReviewCommentOffsets(
+        comments,
+        Math.max(spec.content.length, nextText.length),
+      ),
+    }, { immediate: true });
+    if (typeof setEditDraftText === "function") setEditDraftText(null);
+    setMode("review");
+  };
 
   const trimmedCommentInput = String(commentInput ?? "").trim();
   const commentInputCharCount = unicodeCharCount(trimmedCommentInput);
@@ -1475,7 +1509,7 @@ function renderMarkdownReviewSection(jsx, {
                 ? [jsx("code", { className: "mo-mdr-filename", children: filename }, "fn")]
                 : []),
               ...(isModified
-                ? [jsx("span", { className: "mo-mdr-badge is-modified", children: "Modified" }, "mod")]
+                ? [jsx("span", { className: "mo-mdr-badge is-modified", children: copy.mdrEdited }, "mod")]
                 : []),
               ...(allowComments || comments.length > 0
                 ? [jsx("span", {
@@ -1497,18 +1531,21 @@ function renderMarkdownReviewSection(jsx, {
                 "aria-selected": effectiveMode === "review" ? "true" : "false",
                 className: `mo-mdr-tab${effectiveMode === "review" ? " is-active" : ""}`,
                 "data-t3-pill-mdr-tab": "review",
-                onClick: () => setMode("review"),
+                onClick: () => {
+                  if (isEditModalOpen) cancelEditModal();
+                  else setMode("review");
+                },
                 children: "Review",
               }, "tab-review"),
               ...(allowEdit
                 ? [jsx("button", {
                   type: "button",
                   role: "tab",
-                  "aria-selected": effectiveMode === "edit" ? "true" : "false",
-                  className: `mo-mdr-tab${effectiveMode === "edit" ? " is-active" : ""}`,
+                  "aria-selected": isEditModalOpen ? "true" : "false",
+                  className: `mo-mdr-tab${isEditModalOpen ? " is-active" : ""}`,
                   "data-t3-pill-mdr-tab": "edit",
-                  onClick: () => setMode("edit"),
-                  children: "Edit",
+                  onClick: openEditModal,
+                  children: copy.mdrEdit,
                 }, "tab-edit")]
                 : []),
               ...(isModified
@@ -1518,7 +1555,10 @@ function renderMarkdownReviewSection(jsx, {
                   "aria-selected": effectiveMode === "diff" ? "true" : "false",
                   className: `mo-mdr-tab${effectiveMode === "diff" ? " is-active" : ""}`,
                   "data-t3-pill-mdr-tab": "diff",
-                  onClick: () => setMode("diff"),
+                  onClick: () => {
+                    if (typeof setEditDraftText === "function") setEditDraftText(null);
+                    setMode("diff");
+                  },
                   children: "Diff",
                 }, "tab-diff")]
                 : []),
@@ -1526,7 +1566,7 @@ function renderMarkdownReviewSection(jsx, {
           }, "tabs"),
         ],
       }, "head"),
-      ...(effectiveMode === "review"
+      ...(effectiveMode !== "diff"
         ? [
           jsx("div", {
             className: "mo-mdr-doc",
@@ -1534,13 +1574,15 @@ function renderMarkdownReviewSection(jsx, {
             onMouseUp: handleCaptureSelection,
             onKeyUp: handleCaptureSelection,
             onTouchEnd: handleCaptureSelection,
-            children: renderQuestionMarkdown(jsx, currentText, {
-              inline: false,
-              momentoOrigin,
-              resolveImageSrc,
-              onZoomImage,
-              onOpenThread,
-            }, `${keyPrefix}-doc-md`),
+            children: String(currentText ?? "").trim()
+              ? renderQuestionMarkdown(jsx, currentText, {
+                inline: false,
+                momentoOrigin,
+                resolveImageSrc,
+                onZoomImage,
+                onOpenThread,
+              }, `${keyPrefix}-doc-md`)
+              : jsx("div", { className: "mo-mdr-hint", children: copy.mdrEmptyPreview }, "empty"),
           }, "doc"),
           ...(allowComments && !disabled && !pendingSelection
             ? [jsx("div", {
@@ -1567,58 +1609,85 @@ function renderMarkdownReviewSection(jsx, {
             : []),
         ]
         : []),
-      ...(effectiveMode === "edit" && allowEdit
+      ...(isEditModalOpen
         ? [
           jsx("div", {
-            className: "mo-mdr-edit-wrap",
-            children: [
-              jsx("textarea", {
-                className: "mo-mdr-editor",
-                "data-t3-pill-mdr-editor": "true",
-                "aria-label": `Edit ${headerTitle}`,
-                rows: 6,
-                disabled,
-                value: currentText,
-                onChange: (event) => {
-                  const nextText = typeof event?.target?.value === "string" ? event.target.value : "";
-                  onReviewChange(question, prompt, {
-                    editedContent: nextText === spec.content ? undefined : nextText,
-                    comments: sanitizeMarkdownReviewCommentOffsets(
-                      comments,
-                      Math.max(spec.content.length, nextText.length),
-                    ),
-                  }, { immediate: false });
-                },
-              }, "editor"),
-              ...(isContentTooLarge
-                ? [jsx("div", {
-                  className: "mo-mdr-error",
-                  role: "alert",
-                  "data-t3-pill-mdr-size-error": "true",
-                  children: `Edited markdown exceeds the ${maxContentBytes.toLocaleString("en-US")}-byte limit (${currentTextBytes.toLocaleString("en-US")} bytes). Shorten the document before saving or submitting.`,
-                }, "size-err")]
-                : []),
-              ...(isModified && !disabled
-                ? [jsx("div", {
-                  className: "mo-mdr-actions",
+            className: "mo-mdr-modal-backdrop",
+            "data-t3-pill-mdr-modal": "true",
+            role: "dialog",
+            "aria-modal": "true",
+            "aria-label": copy.mdrEditorLabel(headerTitle),
+            onKeyDown: (event) => {
+              if (event.key === "Escape") {
+                event.preventDefault?.();
+                event.stopPropagation?.();
+                cancelEditModal();
+              }
+            },
+            children: jsx("div", {
+              className: "mo-mdr-modal-panel",
+              children: [
+                jsx("div", {
+                  className: "mo-mdr-modal-head",
                   children: [
-                    jsx("span", { className: "mo-mdr-hint", children: "Document edited from original." }, "ehint"),
                     jsx("button", {
                       type: "button",
                       className: "mo-mdr-btn",
-                      "data-t3-pill-mdr-reset": "true",
-                      onClick: () => {
-                        onReviewChange(question, prompt, {
-                          comments: sanitizeMarkdownReviewCommentOffsets(comments, spec.content.length),
-                        }, { immediate: true });
-                      },
-                      children: "Reset edits",
-                    }, "reset"),
+                      "data-t3-pill-mdr-edit-cancel": "true",
+                      onClick: cancelEditModal,
+                      children: copy.mdrCancel,
+                    }, "modal-cancel"),
+                    jsx("span", { className: "mo-mdr-title", children: headerTitle }, "modal-title"),
+                    jsx("button", {
+                      type: "button",
+                      className: "mo-mdr-btn is-primary",
+                      "data-t3-pill-mdr-edit-done": "true",
+                      disabled: disabled || isContentTooLarge,
+                      onClick: commitEditModal,
+                      children: copy.mdrDone,
+                    }, "modal-done"),
                   ],
-                }, "edit-actions")]
-                : []),
-            ],
-          }, "edit"),
+                }, "modal-head"),
+                jsx("textarea", {
+                  className: "mo-mdr-editor mo-mdr-modal-editor",
+                  "data-t3-pill-mdr-editor": "true",
+                  "aria-label": copy.mdrEditorLabel(headerTitle),
+                  rows: 10,
+                  disabled,
+                  value: sessionText,
+                  onChange: (event) => {
+                    const nextText = typeof event?.target?.value === "string" ? event.target.value : "";
+                    if (typeof setEditDraftText === "function") setEditDraftText(nextText);
+                  },
+                }, "editor"),
+                ...(isContentTooLarge
+                  ? [jsx("div", {
+                    className: "mo-mdr-error",
+                    role: "alert",
+                    "data-t3-pill-mdr-size-error": "true",
+                    children: `Edited markdown exceeds the ${maxContentBytes.toLocaleString("en-US")}-byte limit (${currentTextBytes.toLocaleString("en-US")} bytes). Shorten the document before saving or submitting.`,
+                  }, "size-err")]
+                  : []),
+                ...(sessionIsModified && !disabled
+                  ? [jsx("div", {
+                    className: "mo-mdr-actions",
+                    children: [
+                      jsx("span", { className: "mo-mdr-hint", children: "Document edited from original." }, "ehint"),
+                      jsx("button", {
+                        type: "button",
+                        className: "mo-mdr-btn",
+                        "data-t3-pill-mdr-reset": "true",
+                        onClick: () => {
+                          if (typeof setEditDraftText === "function") setEditDraftText(spec.content);
+                        },
+                        children: "Reset edits",
+                      }, "reset"),
+                    ],
+                  }, "edit-actions")]
+                  : []),
+              ],
+            }, "modal-panel"),
+          }, "edit-modal"),
         ]
         : []),
       ...(effectiveMode === "diff" && isModified
@@ -3207,6 +3276,13 @@ const PILL_COPY_BY_LOCALE = {
     noWaitingTasks: "No waiting tasks in this scope.",
     approvalFallbackTitle: "Approval required",
     approvalBadge: "Approval",
+    mdrDefaultTitle: "Markdown review",
+    mdrEdit: "Edit",
+    mdrEdited: "Edited",
+    mdrDone: "Done",
+    mdrCancel: "Cancel",
+    mdrEmptyPreview: "No content yet. Click Edit to add text.",
+    mdrEditorLabel: (title) => `Edit ${title}`,
   },
   th: {
     customDurationPlaceholder: "เช่น 45m",
@@ -3245,6 +3321,13 @@ const PILL_COPY_BY_LOCALE = {
     noWaitingTasks: "ไม่มีงานที่กำลังรอในขอบเขตนี้",
     approvalFallbackTitle: "ต้องได้รับการอนุมัติ",
     approvalBadge: "อนุมัติ",
+    mdrDefaultTitle: "ตรวจสอบ Markdown",
+    mdrEdit: "แก้ไข",
+    mdrEdited: "แก้ไขแล้ว",
+    mdrDone: "เสร็จสิ้น",
+    mdrCancel: "ยกเลิก",
+    mdrEmptyPreview: "ยังไม่มีเนื้อหา กดแก้ไขเพื่อเพิ่มข้อความ",
+    mdrEditorLabel: (title) => `แก้ไข ${title}`,
   },
 };
 
@@ -7334,6 +7417,7 @@ export function NativeBottomPill({
   });
   const [draftsByQuestionId, setDraftsByQuestionId] = useState(() => ({}));
   const [mdrModeByPromptKey, setMdrModeByPromptKey] = useState(() => ({}));
+  const [mdrEditDraftByPromptKey, setMdrEditDraftByPromptKey] = useState(() => ({}));
   const [mdrPendingByPromptKey, setMdrPendingByPromptKey] = useState(() => ({}));
   const [mdrCommentInputByPromptKey, setMdrCommentInputByPromptKey] = useState(() => ({}));
   const [mdrGeneralQuoteByPromptKey, setMdrGeneralQuoteByPromptKey] = useState(() => ({}));
@@ -13701,6 +13785,17 @@ export function NativeBottomPill({
                               onOpenThread: handleOpenThread,
                               mode: mdrModeByPromptKey[mdrKey] ?? "review",
                               setMode: (nextMode) => setMdrModeByPromptKey((prev) => ({ ...prev, [mdrKey]: nextMode })),
+                              editDraftText: mdrEditDraftByPromptKey[mdrKey],
+                              setEditDraftText: (nextVal) => setMdrEditDraftByPromptKey((prev) => {
+                                if (nextVal === null || nextVal === undefined) {
+                                  if (!(mdrKey in prev)) return prev;
+                                  const next = { ...prev };
+                                  delete next[mdrKey];
+                                  return next;
+                                }
+                                return { ...prev, [mdrKey]: nextVal };
+                              }),
+                              pillCopy,
                               pendingSelection: mdrPendingByPromptKey[mdrKey] ?? null,
                               setPendingSelection: (nextSel) => {
                                 setMdrPendingByPromptKey((prev) => ({ ...prev, [mdrKey]: nextSel }));

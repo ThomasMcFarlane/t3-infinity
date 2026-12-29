@@ -12,7 +12,13 @@ export interface Prompt {
     warning?: string;
     recommended?: boolean;
   }>;
-  markdown_review?: { content: string; allow_edit?: boolean; allow_comments?: boolean };
+  markdown_review?: {
+    title?: string;
+    filename?: string;
+    content: string;
+    allow_edit?: boolean;
+    allow_comments?: boolean;
+  };
 }
 export interface Draft {
   selectedOptionIds: string[];
