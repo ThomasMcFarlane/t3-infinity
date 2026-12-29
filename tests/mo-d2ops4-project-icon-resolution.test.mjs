@@ -466,3 +466,142 @@ test("mo-d2ops4 R1 #6 & #8: enrichHostApprovalsForPill falls back from unmatched
   assert.equal(enriched[1].projectIconUrl, null);
   assert.equal(enriched[2].projectIconUrl, null);
 });
+
+test("mo-d2ops4 R2 #1: lookupMapIcon never lets an item with its own owner/repo key inherit another org's icon via bare title", () => {
+  const DYN_WEB_ICON = "data:image/png;base64,RFlOV0VC";
+  const context = {
+    chatKey: "hq0:thread-1",
+    threadId: "thread-1",
+    projectKey: "Dyn/website",
+    projectName: "website",
+    projectIconUrl: DYN_WEB_ICON,
+    projectIcons: {
+      "Dyn/website": DYN_WEB_ICON,
+    },
+  };
+  const items = [
+    {
+      requestId: "req-dyn-web",
+      chatKey: "hq0:thread-2",
+      projectKey: "Dyn/website",
+      projectName: "website",
+    },
+    {
+      requestId: "req-tho-site-titled-website",
+      chatKey: "hq0:thread-3",
+      projectKey: "Tho/site",
+      projectName: "website",
+    },
+  ];
+
+  const slotEnriched = enrichHostApprovalsWithContext(items, context);
+  assert.equal(slotEnriched[0].projectIconUrl, DYN_WEB_ICON);
+  assert.equal(slotEnriched[1].projectIconUrl, undefined);
+
+  const pillEnriched = enrichHostApprovalsForPill(items, context);
+  assert.equal(pillEnriched[0].projectIconUrl, DYN_WEB_ICON);
+  assert.equal(pillEnriched[1].projectIconUrl, null);
+});
+
+test("mo-d2ops4 R2 #2: buildProjectIconsMetadata registers activeProjectName in displayNameOwners", () => {
+  const projects = [
+    {
+      id: "proj-dyn-cluster",
+      title: "Cluster",
+      environmentId: "hq0",
+      workspaceRoot: "/repos/Dyn/.cluster",
+      repositoryIdentity: { nameWithOwner: "Dyn/.cluster" },
+      iconUrl: DYNACOM_CLUSTER_ICON,
+    },
+  ];
+
+  const meta = buildProjectIconsMetadata(projects, {
+    activeProjectKey: "Tho/.cluster",
+    activeProjectName: "Cluster",
+  });
+
+  assert.equal(meta.projectIcons["Dyn/.cluster"], DYNACOM_CLUSTER_ICON);
+  assert.equal(Object.prototype.hasOwnProperty.call(meta.projectIcons, "Cluster"), false);
+  // Active Tho/.cluster titled "Cluster" must NOT steal Dyn/.cluster's icon.
+  assert.equal(meta.projectIconUrl, null);
+  assert.ok(meta.ambiguousProjectNames?.includes("cluster"));
+  assert.ok(meta.ambiguousProjectNames?.includes(".cluster"));
+
+  // Folder alias of the same repo whose title differs from basename still resolves.
+  const T3_ICON = "data:image/png;base64,VDNJTkZJTklUWQ==";
+  const aliasMeta = buildProjectIconsMetadata([
+    {
+      id: "proj-t3",
+      title: "t3-infinity",
+      environmentId: "hq0",
+      workspaceRoot: "/repositories/Tho/t3-custom-frontend",
+      repositoryIdentity: { nameWithOwner: "Tho/t3-infinity" },
+      iconUrl: T3_ICON,
+    },
+  ], {
+    activeProjectKey: "Tho/t3-custom-frontend",
+    activeProjectName: "t3-infinity",
+  });
+  assert.equal(aliasMeta.projectIconUrl, T3_ICON);
+});
+
+test("mo-d2ops4 R2 #3: resolveContextProjectIconUrl blocks bare name colliding with an iconless repo in another org", () => {
+  const meta = buildProjectIconsMetadata([
+    {
+      id: "proj-dyn-cluster",
+      title: ".cluster",
+      environmentId: "hq0",
+      workspaceRoot: "/repos/Dyn/.cluster",
+      repositoryIdentity: { nameWithOwner: "Dyn/.cluster" },
+      iconUrl: DYNACOM_CLUSTER_ICON,
+    },
+    {
+      id: "proj-tho-cluster",
+      title: ".cluster",
+      environmentId: "hq0",
+      workspaceRoot: "/repos/Tho/.cluster",
+      repositoryIdentity: { nameWithOwner: "Tho/.cluster" },
+      iconUrl: null,
+    },
+  ]);
+
+  assert.ok(meta.ambiguousProjectNames?.includes(".cluster"));
+  // Bare ".cluster" must return null when ambiguousProjectNames or knownProjectSlugs includes iconless Tho/.cluster.
+  assert.equal(
+    resolveContextProjectIconUrl(".cluster", {
+      projectIcons: meta.projectIcons,
+      ambiguousProjectNames: meta.ambiguousProjectNames,
+    }),
+    null,
+  );
+  assert.equal(
+    resolveContextProjectIconUrl(".cluster", {
+      projectIcons: { "Dyn/.cluster": DYNACOM_CLUSTER_ICON },
+      knownProjectSlugs: ["Dyn/.cluster", "Tho/.cluster"],
+    }),
+    null,
+  );
+  // Explicit canonical slug still resolves to Dyn/.cluster.
+  assert.equal(
+    resolveContextProjectIconUrl("Dyn/.cluster", {
+      projectIcons: meta.projectIcons,
+      ambiguousProjectNames: meta.ambiguousProjectNames,
+      knownProjectSlugs: ["Dyn/.cluster", "Tho/.cluster"],
+    }),
+    DYNACOM_CLUSTER_ICON,
+  );
+  // Both slot and pill forward ambiguousProjectNames from context.
+  const sharedCtx = {
+    chatKey: "hq0:thread-1",
+    projectIcons: meta.projectIcons,
+    ambiguousProjectNames: meta.ambiguousProjectNames,
+  };
+  assert.equal(
+    enrichHostApprovalsWithContext([{ requestId: "r1", chatKey: "hq0:thread-2", projectName: ".cluster" }], sharedCtx)[0].projectIconUrl,
+    undefined,
+  );
+  assert.equal(
+    enrichHostApprovalsForPill([{ requestId: "r1", chatKey: "hq0:thread-2", projectName: ".cluster" }], sharedCtx)[0].projectIconUrl,
+    null,
+  );
+});

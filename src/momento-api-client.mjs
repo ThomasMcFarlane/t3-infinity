@@ -1824,6 +1824,19 @@ export function resolveContextProjectIconUrl(
       addCanonical(k);
     }
   }
+  const knownSlugs = ctx.knownProjectSlugs ?? ctx.knownSlugs ?? null;
+  if (knownSlugs && typeof knownSlugs !== "string" && typeof knownSlugs[Symbol.iterator] === "function") {
+    for (const slug of knownSlugs) {
+      if (typeof slug === "string" && slug.trim()) addCanonical(slug.trim());
+    }
+  }
+  const ambiguousNames = new Set();
+  const rawAmbiguous = ctx.ambiguousProjectNames;
+  if (rawAmbiguous && typeof rawAmbiguous !== "string" && typeof rawAmbiguous[Symbol.iterator] === "function") {
+    for (const name of rawAmbiguous) {
+      if (typeof name === "string" && name.trim()) ambiguousNames.add(name.trim().toLowerCase());
+    }
+  }
   if (trimmedKey) addCanonical(trimmedKey);
   if (typeof ctx.projectKey === "string" && ctx.projectKey.trim()) addCanonical(ctx.projectKey.trim());
 
@@ -1848,7 +1861,7 @@ export function resolveContextProjectIconUrl(
       : lower;
     const matchingCanonicals = canonicalsByBasename.get(reqBasename) ?? null;
 
-    if (!isSlug && matchingCanonicals && matchingCanonicals.size > 1) {
+    if (!isSlug && (ambiguousNames.has(lower) || (matchingCanonicals && matchingCanonicals.size > 1))) {
       return null;
     }
 
@@ -1864,7 +1877,7 @@ export function resolveContextProjectIconUrl(
       // same basename belongs to a different owner/repo.
       const hasConflict = matchingCanonicals
         && [...matchingCanonicals].some((c) => c !== lower);
-      if (!hasConflict) {
+      if (!hasConflict && !ambiguousNames.has(reqBasename)) {
         for (const icons of iconMaps) {
           const matched = lookupExactOrCI(icons, reqBasename);
           if (matched) return matched;
@@ -1882,7 +1895,7 @@ export function resolveContextProjectIconUrl(
   if (ctx.projectName && typeof ctx.projectName === "string") {
     const ctxNameLower = ctx.projectName.trim().toLowerCase();
     const ctxNameAmbiguous = !ctxNameLower.includes("/")
-      && (canonicalsByBasename.get(ctxNameLower)?.size ?? 0) > 1;
+      && (ambiguousNames.has(ctxNameLower) || (canonicalsByBasename.get(ctxNameLower)?.size ?? 0) > 1);
     if (
       !ctxNameAmbiguous
       && (!trimmedKey || trimmedKey === ctx.projectKey || trimmedKey === ctx.projectName)
@@ -1902,12 +1915,12 @@ export function resolveContextProjectIconUrl(
     const ctxNameAmbiguous = Boolean(
       ctxNameLower
       && !ctxNameLower.includes("/")
-      && (canonicalsByBasename.get(ctxNameLower)?.size ?? 0) > 1,
+      && (ambiguousNames.has(ctxNameLower) || (canonicalsByBasename.get(ctxNameLower)?.size ?? 0) > 1),
     );
     const reqAmbiguous = Boolean(
       trimmedLower
       && !trimmedLower.includes("/")
-      && (canonicalsByBasename.get(trimmedLower)?.size ?? 0) > 1,
+      && (ambiguousNames.has(trimmedLower) || (canonicalsByBasename.get(trimmedLower)?.size ?? 0) > 1),
     );
     if (
       !trimmedLower

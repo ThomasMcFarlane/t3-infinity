@@ -5874,11 +5874,23 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
   const activeProjectName = normalizeProjectValue(context?.projectName);
   const activeProjectIconUrl = sanitizeProjectIconUrl(context?.projectIconUrl, allowedIconOrigins);
 
+  const ambiguousProjectNames = context?.ambiguousProjectNames ?? null;
+  const knownProjectSlugs = context?.knownProjectSlugs ?? context?.knownSlugs ?? null;
   const lookupMapIcon = (key, ownerContextKey = null) => {
     if (!key || !projectIcons) return null;
-    const ctx = ownerContextKey
-      ? { projectKey: ownerContextKey, projectIcons }
-      : { projectIcons };
+    if (
+      ownerContextKey?.includes("/")
+      && !key.includes("/")
+      && !Object.keys(projectIcons).some((k) => k.toLowerCase() === key.toLowerCase())
+    ) {
+      return null;
+    }
+    const ctx = {
+      ...(ownerContextKey ? { projectKey: ownerContextKey } : {}),
+      projectIcons,
+      ...(ambiguousProjectNames ? { ambiguousProjectNames } : {}),
+      ...(knownProjectSlugs ? { knownProjectSlugs } : {}),
+    };
     return resolveContextProjectIconUrl(key, ctx, null, allowedIconOrigins);
   };
 

@@ -538,6 +538,9 @@ export function buildProjectIconsMetadata(
     ? activeProjectKey.trim()
     : null;
   if (trimmedActiveKey) {
+    if (typeof activeProjectName === "string") {
+      addUniqueLower(displayNameOwners, activeProjectName.trim(), trimmedActiveKey);
+    }
     const slashIdx = trimmedActiveKey.lastIndexOf("/");
     if (slashIdx > 0 && slashIdx < trimmedActiveKey.length - 1) {
       addUniqueLower(repoCanonicalByBasename, trimmedActiveKey.slice(slashIdx + 1), trimmedActiveKey);
@@ -635,10 +638,20 @@ export function buildProjectIconsMetadata(
     PRE_SANITISED_PROJECT_ICONS.set(finalProjectIcons, hostOrigin ?? null);
   }
 
+  const ambiguousNamesSet = new Set();
+  for (const [nameLower, owners] of repoCanonicalByBasename.entries()) {
+    if (countDistinctOwners(owners) > 1) ambiguousNamesSet.add(nameLower);
+  }
+  for (const [nameLower, owners] of displayNameOwners.entries()) {
+    if (countDistinctOwners(owners) > 1) ambiguousNamesSet.add(nameLower);
+  }
+  const ambiguousProjectNames = ambiguousNamesSet.size > 0 ? [...ambiguousNamesSet] : null;
+
   return {
     projectIconUrl: projectIconUrl ?? null,
     projectIcons: finalProjectIcons,
     projectMetaById,
+    ambiguousProjectNames,
   };
 }
 
@@ -845,11 +858,23 @@ export function enrichHostApprovalsWithContext(approvals, context = {}) {
     : null;
   const activeProjectIconUrl = resolveEmbedSafeIconUrl(context?.projectIconUrl, hostOrigin);
 
+  const ambiguousProjectNames = context?.ambiguousProjectNames ?? null;
+  const knownProjectSlugs = context?.knownProjectSlugs ?? context?.knownSlugs ?? null;
   const lookupMapIcon = (key, ownerContextKey = null) => {
     if (!key || !projectIcons) return null;
-    const ctx = ownerContextKey
-      ? { projectKey: ownerContextKey, projectIcons }
-      : { projectIcons };
+    if (
+      ownerContextKey?.includes("/")
+      && !key.includes("/")
+      && !Object.keys(projectIcons).some((k) => k.toLowerCase() === key.toLowerCase())
+    ) {
+      return null;
+    }
+    const ctx = {
+      ...(ownerContextKey ? { projectKey: ownerContextKey } : {}),
+      projectIcons,
+      ...(ambiguousProjectNames ? { ambiguousProjectNames } : {}),
+      ...(knownProjectSlugs ? { knownProjectSlugs } : {}),
+    };
     return resolveEmbedSafeIconUrl(
       resolveContextProjectIconUrl(key, ctx, null, hostOrigin),
       hostOrigin,
@@ -5248,6 +5273,7 @@ export function ComposerWidgetSlot({
     projectIconUrl,
     projectIconsSignature,
     projectMetaById,
+    ambiguousProjectNames,
   } = useMemoHook(() => {
     const meta = buildProjectIconsMetadata(projects, {
       faviconCache,
@@ -5270,6 +5296,7 @@ export function ComposerWidgetSlot({
       projectIconUrl: resolvedIconUrl,
       projectIconsSignature: serialiseStringRecordSignature(mergedIcons),
       projectMetaById: meta.projectMetaById,
+      ambiguousProjectNames: meta.ambiguousProjectNames ?? null,
     };
   }, [
     projects,
@@ -5369,6 +5396,7 @@ export function ComposerWidgetSlot({
     threadTitlesSignature,
     projectIcons,
     projectIconsSignature,
+    ...(ambiguousProjectNames ? { ambiguousProjectNames } : {}),
     threadProjectMeta,
     threadProjectMetaSignature,
     isThreadRunning: resolvedIsThreadRunning,
