@@ -6301,6 +6301,7 @@ function utf8ByteLength(str) {
 export function NativeBottomPill({
   React,
   jsx,
+  createPortal = null,
   widgetId = "momento-dock",
   momentoOrigin,
   context = {},
@@ -14022,6 +14023,102 @@ export function NativeBottomPill({
     }, "pill-chevron")] : []),
   ];
 
+  const safeLightbox = (() => {
+    if (!lightbox || typeof lightbox !== "object") return null;
+    if (lightbox.kind === "html") {
+      if (typeof lightbox.html !== "string" || !lightbox.html) return null;
+      return {
+        kind: "html",
+        html: lightbox.html,
+        aspectRatio: sanitizeAspectRatio(lightbox.aspectRatio),
+        alt: typeof lightbox.alt === "string" ? lightbox.alt : "",
+        caption: typeof lightbox.caption === "string" ? lightbox.caption : "",
+        label: typeof lightbox.label === "string" ? lightbox.label : "",
+      };
+    }
+    const rawSrc = typeof lightbox.src === "string" ? lightbox.src.trim() : "";
+    if (!rawSrc) return null;
+    const isBlobUrl = /^blob:/i.test(rawSrc) && !/[\u0000-\u001f\u007f\\]/.test(rawSrc);
+    const safeSrc = isBlobUrl
+      ? rawSrc
+      : (sanitizeMediaUrl(rawSrc, { allowDataImage: true }) ?? safeQuestionImageUrl(rawSrc, momentoOrigin)?.url ?? null);
+    if (!safeSrc) return null;
+    return {
+      kind: "image",
+      src: safeSrc,
+      alt: typeof lightbox.alt === "string" ? lightbox.alt : "",
+      caption: typeof lightbox.caption === "string" ? lightbox.caption : "",
+      label: typeof lightbox.label === "string" ? lightbox.label : "",
+    };
+  })();
+
+  const lightboxDialogEl = safeLightbox
+    ? jsx("dialog", {
+      ref: lightboxDialogRef,
+      className: "mo-preview-lightbox",
+      role: "dialog",
+      "aria-modal": "true",
+      "aria-label": safeLightbox.alt || safeLightbox.label || "Image preview",
+      "data-t3-pill-lightbox": "true",
+      onCancel: (event) => {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        setLightbox(null);
+      },
+      onKeyDown: handleContainerKeyDown,
+      onClick: (event) => {
+        event?.stopPropagation?.();
+        setLightbox(null);
+      },
+      children: jsx("div", {
+        className: "mo-preview-lightbox-card",
+        onClick: (event) => {
+          event?.stopPropagation?.();
+        },
+        children: [
+          jsx("button", {
+            ref: lightboxCloseBtnRef,
+            type: "button",
+            className: "mo-preview-lightbox-close",
+            "aria-label": "Close preview",
+            title: "Close",
+            onClick: (event) => {
+              event?.stopPropagation?.();
+              setLightbox(null);
+            },
+            children: "×",
+          }, "lb-close"),
+          ...(safeLightbox.kind === "html" && safeLightbox.html
+            ? [jsx("iframe", {
+              className: "mo-preview-lightbox-iframe",
+              srcDoc: safeLightbox.html,
+              sandbox: "",
+              title: safeLightbox.alt || safeLightbox.label || "Option preview",
+              style: safeLightbox.aspectRatio ? { aspectRatio: safeLightbox.aspectRatio } : undefined,
+            }, "lb-iframe")]
+            : [jsx("img", {
+              className: "mo-preview-lightbox-img",
+              src: safeLightbox.src,
+              alt: safeLightbox.alt || safeLightbox.label || "",
+            }, "lb-img")]),
+          ...(safeLightbox.caption
+            ? [jsx("div", {
+              className: "mo-preview-lightbox-caption",
+              children: safeLightbox.caption,
+            }, "lb-cap")]
+            : []),
+        ],
+      }, "lb-card"),
+    }, "pill-lightbox")
+    : null;
+
+  const portalTarget = typeof globalThis?.document !== "undefined" ? globalThis.document.body ?? null : null;
+  const renderedLightbox = lightboxDialogEl
+    ? (typeof createPortal === "function" && portalTarget
+      ? createPortal(lightboxDialogEl, portalTarget)
+      : lightboxDialogEl)
+    : null;
+
   return jsx("div", {
     className: `t3-native-bottom-pill${effectiveExpanded ? " is-expanded" : " is-collapsed"}`,
     "data-t3-native-bottom-pill": "true",
@@ -14082,65 +14179,7 @@ export function NativeBottomPill({
           jsx("span", { className: "t3-np-paused-reason", children: `Reason: ${pausedReason}` }, "reason"),
         ],
       }, "tooltip")] : []),
-      ...(lightbox
-        ? [jsx("dialog", {
-          ref: lightboxDialogRef,
-          className: "mo-preview-lightbox",
-          role: "dialog",
-          "aria-modal": "true",
-          "aria-label": lightbox.alt || lightbox.label || "Image preview",
-          "data-t3-pill-lightbox": "true",
-          onCancel: (event) => {
-            event?.preventDefault?.();
-            event?.stopPropagation?.();
-            setLightbox(null);
-          },
-          onKeyDown: handleContainerKeyDown,
-          onClick: (event) => {
-            event?.stopPropagation?.();
-            setLightbox(null);
-          },
-          children: jsx("div", {
-            className: "mo-preview-lightbox-card",
-            onClick: (event) => {
-              event?.stopPropagation?.();
-            },
-            children: [
-              jsx("button", {
-                ref: lightboxCloseBtnRef,
-                type: "button",
-                className: "mo-preview-lightbox-close",
-                "aria-label": "Close preview",
-                title: "Close",
-                onClick: (event) => {
-                  event?.stopPropagation?.();
-                  setLightbox(null);
-                },
-                children: "×",
-              }, "lb-close"),
-              ...(lightbox.kind === "html" && lightbox.html
-                ? [jsx("iframe", {
-                  className: "mo-preview-lightbox-iframe",
-                  srcDoc: lightbox.html,
-                  sandbox: "",
-                  title: lightbox.alt || lightbox.label || "Option preview",
-                  style: lightbox.aspectRatio ? { aspectRatio: lightbox.aspectRatio } : undefined,
-                }, "lb-iframe")]
-                : [jsx("img", {
-                  className: "mo-preview-lightbox-img",
-                  src: lightbox.src,
-                  alt: lightbox.alt || lightbox.label || "",
-                }, "lb-img")]),
-              ...(lightbox.caption
-                ? [jsx("div", {
-                  className: "mo-preview-lightbox-caption",
-                  children: lightbox.caption,
-                }, "lb-cap")]
-                : []),
-            ],
-          }, "lb-card"),
-        }, "pill-lightbox")]
-        : []),
+      ...(renderedLightbox ? [renderedLightbox] : []),
     ],
   });
 }
