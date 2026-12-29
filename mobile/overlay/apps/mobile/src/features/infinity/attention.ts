@@ -108,6 +108,7 @@ export function nextPillChoreographyStage(
     if (stage === "opening-y") return "open";
     return "opening-x";
   }
+  if (stage === "opening-x") return "closing-x";
   if (stage === "closing-y") return "closing-x";
   if (stage === "closing-x") return "closed";
   return "closing-y";

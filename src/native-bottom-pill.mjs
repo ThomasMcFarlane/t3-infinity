@@ -61,7 +61,12 @@ import {
   resolveContextProjectIconUrl,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveGrantScopeControlSpec,
+  resolveGrantScopeLocale,
   resolveMemoryControlSpec,
+  getGrantScopeHeading,
+  getGrantScopeHelper,
+  getGrantScopeOptionLabel,
   sanitizeAspectRatio,
   sanitizeMarkdownReviewCommentOffsets,
   sanitizeMediaUrl,
@@ -101,12 +106,32 @@ import {
   subscribeOpenPillItem,
   subscribeTranscriptJump,
 } from "./transcript-cards.mjs";
+import {
+  INBOX_FILTER_LOCALE_OPTIONS,
+  buildInboxProjectCatalog,
+  filterInboxProjectsByQuery,
+  getInboxFilterStrings,
+  isInboxFilterScope,
+  matchesSelectedProjects,
+  readPersistedInboxFilterLocale,
+  readPersistedInboxProjectFilter,
+  resolveInboxFilterLocale,
+  resolveStrictCanonicalProjectIconUrl,
+  toggleSelectedProjectKey,
+  writePersistedInboxFilterLocale,
+  writePersistedInboxProjectFilter,
+} from "./inbox-project-filter.mjs";
 
 export {
   DEFAULT_DURATION_STOPS_SECS,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveGrantScopeControlSpec,
+  resolveGrantScopeLocale,
   resolveMemoryControlSpec,
+  getGrantScopeHeading,
+  getGrantScopeHelper,
+  getGrantScopeOptionLabel,
 };
 
 const QUESTION_TIME_MINUTE_MS = 60_000;
@@ -3779,6 +3804,14 @@ function getCpuControl(approval) {
   return null;
 }
 
+function getGrantScopeControl(approval) {
+  if (!approval || !Array.isArray(approval.controls)) return null;
+  for (const control of approval.controls) {
+    if (control?.type === "grant_scope_select") return control;
+  }
+  return null;
+}
+
 function parseNumericField(value) {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "string") {
@@ -5334,6 +5367,44 @@ export function formatActionBadge(action) {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
+export const STORAGE_KEY_UI_LOCALE = "t3-infinity:locale";
+export const UI_LOCALE_CHANGE_EVENT = "t3-infinity:locale-change";
+
+export function readPersistedUiLocale({ storage, windowObj, documentObj } = {}) {
+  let raw = null;
+  try {
+    const win = windowObj !== undefined ? windowObj : (typeof window !== "undefined" ? window : null);
+    const store = storage !== undefined
+      ? storage
+      : (win?.localStorage ?? (typeof globalThis !== "undefined" ? globalThis.localStorage : null));
+    if (store && typeof store.getItem === "function") {
+      const stored = store.getItem(STORAGE_KEY_UI_LOCALE);
+      if (typeof stored === "string" && stored.trim()) raw = stored;
+    }
+  } catch {
+    // Ignore restricted localStorage access.
+  }
+  if (!raw) {
+    try {
+      const win = windowObj !== undefined ? windowObj : (typeof window !== "undefined" ? window : null);
+      const winLocale = win?.__t3InfinityLocale ?? (typeof globalThis !== "undefined" ? globalThis.__t3InfinityLocale : null);
+      if (typeof winLocale === "string" && winLocale.trim()) raw = winLocale;
+    } catch {
+      // Ignore inaccessible global locale.
+    }
+  }
+  if (!raw) {
+    try {
+      const doc = documentObj !== undefined ? documentObj : (typeof document !== "undefined" ? document : null);
+      const docLang = doc?.documentElement?.lang;
+      if (typeof docLang === "string" && docLang.trim()) raw = docLang;
+    } catch {
+      // Ignore inaccessible document lang.
+    }
+  }
+  return resolveGrantScopeLocale(raw ?? "en-GB");
+}
+
 export function formatGrantScope(scope) {
   if (typeof scope !== "string" || !scope.trim()) return null;
   const key = scope.trim();
@@ -6651,6 +6722,8 @@ export function selectDefaultPillTab({
   waitingCount = 0,
   currentThreadRunning = false,
   hasOpenDetail = false,
+  unfilteredApprovalCount = null,
+  unfilteredQuestionCount = null,
 } = {}) {
   const effectiveActiveCount = activeCount > 0 ? activeCount : (currentThreadRunning ? 1 : 0);
   const counts = {
@@ -6659,11 +6732,21 @@ export function selectDefaultPillTab({
     own: effectiveActiveCount,
     waiting: waitingCount,
   };
-  if (currentTab && (hasOpenDetail || counts[currentTab] > 0)) return currentTab;
+  const unfilteredCounts = {
+    approval: unfilteredApprovalCount ?? approvalCount,
+    input: unfilteredQuestionCount ?? questionCount,
+    own: effectiveActiveCount,
+    waiting: waitingCount,
+  };
+  if (currentTab && (hasOpenDetail || counts[currentTab] > 0 || unfilteredCounts[currentTab] > 0)) {
+    return currentTab;
+  }
   if (approvalCount > 0) return "approval";
   if (questionCount > 0) return "input";
   if (effectiveActiveCount > 0) return "own";
   if (waitingCount > 0) return "waiting";
+  if (unfilteredCounts.approval > 0) return "approval";
+  if (unfilteredCounts.input > 0) return "input";
   return currentTab ?? "input";
 }
 
@@ -6779,9 +6862,134 @@ export function NativeBottomPill({
 
   const chatKey = context.chatKey ?? null;
   const scope = context.scope ?? "thread";
+  const isInboxPill = isInboxFilterScope(scope);
   const projectKey = context.projectKey ?? null;
   const threadId = context.threadId ?? null;
   const environmentId = context.environmentId ?? null;
+
+  const getInboxFilterStorage = () => {
+    try {
+      if (typeof window !== "undefined" && window.localStorage) return window.localStorage;
+    } catch {
+      // Ignore restricted localStorage access.
+    }
+    return null;
+  };
+  const [inboxSelectedProjects, setInboxSelectedProjects] = useState(() => (
+    isInboxPill ? readPersistedInboxProjectFilter(getInboxFilterStorage()) : []
+  ));
+  const [inboxProjectPopoverOpen, setInboxProjectPopoverOpen] = useState(false);
+  const [inboxProjectSearchQuery, setInboxProjectSearchQuery] = useState("");
+  const [inboxProjectPopoverStyle, setInboxProjectPopoverStyle] = useState(null);
+  const inboxProjectBtnRef = useRef(null);
+  const inboxProjectPopoverRef = useRef(null);
+  const [inboxFilterLocale, setInboxFilterLocale] = useState(() => {
+    const browserLocale = typeof globalThis.document?.documentElement?.lang === "string" && globalThis.document.documentElement.lang.trim()
+      ? globalThis.document.documentElement.lang
+      : (typeof globalThis.navigator?.language === "string" ? globalThis.navigator.language : "en-GB");
+    return readPersistedInboxFilterLocale(getInboxFilterStorage(), browserLocale);
+  });
+  const inboxFilterStrings = getInboxFilterStrings(inboxFilterLocale);
+  const inboxSelectedProjectSet = useMemoHook(
+    () => (isInboxPill ? new Set(inboxSelectedProjects) : new Set()),
+    [isInboxPill, inboxSelectedProjects],
+  );
+  const hasActiveInboxProjectFilter = isInboxPill && inboxSelectedProjectSet.size > 0;
+  useEffect(() => {
+    if (!isInboxPill) {
+      setInboxProjectPopoverOpen(false);
+      setInboxProjectSearchQuery("");
+      return;
+    }
+    setInboxSelectedProjects(readPersistedInboxProjectFilter(getInboxFilterStorage()));
+  }, [isInboxPill]);
+  useEffect(() => {
+    if (!inboxProjectPopoverOpen) {
+      setInboxProjectPopoverStyle(null);
+      return undefined;
+    }
+    const updatePosition = () => {
+      const btn = inboxProjectBtnRef.current;
+      const win = globalThis.window;
+      if (!btn || typeof btn.getBoundingClientRect !== "function" || !win) return;
+      const rect = btn.getBoundingClientRect();
+      const vw = Number(win.innerWidth) || 1280;
+      const vh = Number(win.innerHeight) || 720;
+      const pad = 8;
+      const gap = 6;
+      const width = Math.max(200, Math.min(296, vw - pad * 2));
+      const desiredMaxH = 290;
+      const spaceBelow = vh - rect.bottom - gap - pad;
+      const spaceAbove = rect.top - gap - pad;
+      const placeAbove = spaceBelow < 180 && spaceAbove > spaceBelow;
+      const maxHeight = Math.max(120, Math.min(desiredMaxH, placeAbove ? spaceAbove : spaceBelow));
+      const left = Math.max(pad, Math.min(rect.right - width, vw - width - pad));
+      if (placeAbove) {
+        setInboxProjectPopoverStyle({
+          position: "fixed",
+          bottom: `${Math.max(pad, vh - rect.top + gap)}px`,
+          left: `${left}px`,
+          width: `${width}px`,
+          maxHeight: `${maxHeight}px`,
+        });
+      } else {
+        setInboxProjectPopoverStyle({
+          position: "fixed",
+          top: `${Math.max(pad, rect.bottom + gap)}px`,
+          left: `${left}px`,
+          width: `${width}px`,
+          maxHeight: `${maxHeight}px`,
+        });
+      }
+    };
+    updatePosition();
+    const doc = globalThis.document;
+    const win = globalThis.window;
+    const onPointerDown = (event) => {
+      const target = event?.target ?? null;
+      if (!target) return;
+      if (inboxProjectPopoverRef.current?.contains?.(target)) return;
+      if (inboxProjectBtnRef.current?.contains?.(target)) return;
+      setInboxProjectPopoverOpen(false);
+    };
+    const onKeyDown = (event) => {
+      if (event?.key !== "Escape") return;
+      event?.preventDefault?.();
+      event?.stopPropagation?.();
+      setInboxProjectPopoverOpen(false);
+      inboxProjectBtnRef.current?.focus?.();
+    };
+    const onScrollOrResize = () => updatePosition();
+    doc?.addEventListener?.("pointerdown", onPointerDown, true);
+    doc?.addEventListener?.("keydown", onKeyDown, true);
+    win?.addEventListener?.("resize", onScrollOrResize);
+    win?.addEventListener?.("scroll", onScrollOrResize, true);
+    return () => {
+      doc?.removeEventListener?.("pointerdown", onPointerDown, true);
+      doc?.removeEventListener?.("keydown", onKeyDown, true);
+      win?.removeEventListener?.("resize", onScrollOrResize);
+      win?.removeEventListener?.("scroll", onScrollOrResize, true);
+    };
+  }, [inboxProjectPopoverOpen]);
+  const handleToggleInboxProject = useCallback((projKey, event) => {
+    event?.stopPropagation?.();
+    setInboxSelectedProjects((prev) => {
+      const next = toggleSelectedProjectKey(prev, projKey);
+      writePersistedInboxProjectFilter(getInboxFilterStorage(), next);
+      return next;
+    });
+  }, []);
+  const handleClearInboxProjects = useCallback((event) => {
+    event?.stopPropagation?.();
+    setInboxSelectedProjects([]);
+    writePersistedInboxProjectFilter(getInboxFilterStorage(), []);
+  }, []);
+  const handleSelectInboxFilterLocale = useCallback((nextLocale, event) => {
+    event?.stopPropagation?.();
+    const resolved = resolveInboxFilterLocale(nextLocale);
+    setInboxFilterLocale(resolved);
+    writePersistedInboxFilterLocale(getInboxFilterStorage(), resolved);
+  }, []);
 
   const effectiveVoiceDockStore = explicitVoiceDockStore ?? getVoiceDockStore();
   const effectiveAttentionStore = explicitAttentionStore ?? getWidgetAttentionStore();
@@ -7015,6 +7223,8 @@ export function NativeBottomPill({
   const [durationErrorById, setDurationErrorById] = useState(() => ({}));
   const [memoryBytesById, setMemoryBytesById] = useState(() => ({}));
   const [cpuMillisById, setCpuMillisById] = useState(() => ({}));
+  const [grantScopeById, setGrantScopeById] = useState(() => ({}));
+  const [uiLocale, setUiLocale] = useState(() => readPersistedUiLocale());
   const [submittingById, setSubmittingById] = useState(() => ({}));
   const [submittingHostDecisionById, setSubmittingHostDecisionById] = useState(() => ({}));
   const [approvalError, setApprovalError] = useState(null);
@@ -10233,6 +10443,87 @@ export function NativeBottomPill({
     return next;
   }, [scopedQuestionsAll, effectiveNowMs]);
 
+  // Strict canonical owner/repo icon resolver ONLY for the Inbox Projects popover.
+  // Never falls back to bare repo short names so orgA/app never collides with orgB/app.
+  const resolveStrictInboxProjectIconUrl = useCallback((projKey) => {
+    const ctx = contextRef.current ?? EMPTY_CONTEXT;
+    const rawUrl = resolveStrictCanonicalProjectIconUrl(
+      projKey,
+      [serverProjectIcons, ctx?.projectIcons, ctx?.projectIconUrls],
+      (url) => sanitizeProjectIconUrl(url, allowedIconOrigins),
+    );
+    if (!rawUrl || failedIconUrls.has(rawUrl)) return null;
+    if (isMomentoApiIconUrl(rawUrl) && typeof client?.fetchProjectIconDataUri === "function") {
+      if (Object.prototype.hasOwnProperty.call(resolvedIconDataUris, rawUrl)) {
+        const cached = resolvedIconDataUris[rawUrl];
+        if (!cached || failedIconUrls.has(cached)) return null;
+        return cached;
+      }
+      return null;
+    }
+    return rawUrl;
+  }, [serverProjectIcons, context?.projectIcons, context?.projectIconUrls, context?.projectIconsSignature, allowedIconOrigins, failedIconUrls, isMomentoApiIconUrl, client, resolvedIconDataUris]);
+
+  // Inbox-only derived project filter views. Underlying regularQuestions,
+  // momentoApprovals, and enrichedHostApprovals stay unfiltered so sidebar and
+  // thread attention counts are never mutated.
+  const inboxProjectCatalog = useMemoHook(() => {
+    if (!isInboxPill) return EMPTY_LIST;
+    const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+    const entries = [];
+    for (const q of regularQuestions) {
+      entries.push({
+        projectKey: q?.project_key ?? q?.project ?? null,
+        projectName: q?.project_name ?? q?.project_title ?? null,
+        tab: q?.kind === "sign_off" || q?.status === "ready_for_test" ? "ready_for_test" : "input",
+      });
+    }
+    for (const h of enrichedHostApprovals) {
+      entries.push({
+        projectKey: h?.projectKey ?? null,
+        projectName: h?.projectName ?? null,
+        tab: "approval",
+      });
+    }
+    for (const q of momentoApprovals) {
+      const meta = resolveApprovalMetadata(q, currentCtx);
+      entries.push({
+        projectKey: meta?.project?.projectKey ?? q?.project_key ?? q?.project ?? null,
+        projectName: meta?.project?.projectName ?? q?.project_name ?? null,
+        tab: "approval",
+      });
+    }
+    return buildInboxProjectCatalog(entries, {
+      selectedKeys: inboxSelectedProjects,
+      resolveIconUrl: resolveStrictInboxProjectIconUrl,
+      sanitizeIconUrl: (url) => sanitizeProjectIconUrl(url, allowedIconOrigins),
+    });
+  }, [isInboxPill, regularQuestions, enrichedHostApprovals, momentoApprovals, context, inboxSelectedProjects, resolveStrictInboxProjectIconUrl, allowedIconOrigins]);
+
+  const filteredInboxProjectCatalog = useMemoHook(
+    () => filterInboxProjectsByQuery(inboxProjectCatalog, inboxProjectSearchQuery),
+    [inboxProjectCatalog, inboxProjectSearchQuery],
+  );
+
+  const visibleRegularQuestions = useMemoHook(() => {
+    if (!hasActiveInboxProjectFilter) return regularQuestions;
+    return regularQuestions.filter((q) => matchesSelectedProjects(q?.project_key ?? q?.project ?? null, inboxSelectedProjectSet));
+  }, [hasActiveInboxProjectFilter, regularQuestions, inboxSelectedProjectSet]);
+
+  const visibleEnrichedHostApprovals = useMemoHook(() => {
+    if (!hasActiveInboxProjectFilter) return enrichedHostApprovals;
+    return enrichedHostApprovals.filter((h) => matchesSelectedProjects(h?.projectKey ?? null, inboxSelectedProjectSet));
+  }, [hasActiveInboxProjectFilter, enrichedHostApprovals, inboxSelectedProjectSet]);
+
+  const visibleMomentoApprovals = useMemoHook(() => {
+    if (!hasActiveInboxProjectFilter) return momentoApprovals;
+    const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+    return momentoApprovals.filter((q) => {
+      const meta = resolveApprovalMetadata(q, currentCtx);
+      return matchesSelectedProjects(meta?.project?.projectKey ?? q?.project_key ?? q?.project ?? null, inboxSelectedProjectSet);
+    });
+  }, [hasActiveInboxProjectFilter, momentoApprovals, context, inboxSelectedProjectSet]);
+
   // When an open approval crosses its expires_at boundary while the pill is open,
   // immediately clear any corresponding sidebar attention entry so no ghost badge lingers.
   const clearedExpiredApprovalIdsRef = useRef(new Set());
@@ -10439,27 +10730,30 @@ export function NativeBottomPill({
   }
   const workingRows = hostWork.length ? [...hostWork, ...activeTasks] : activeTasks;
 
-  const hostApprovalCount = enrichedHostApprovals.length;
-  const questionCount = regularQuestions.length;
-  const approvalCount = hostApprovalCount + momentoApprovals.length;
+  const hostApprovalCount = visibleEnrichedHostApprovals.length;
+  const questionCount = visibleRegularQuestions.length;
+  const approvalCount = hostApprovalCount + visibleMomentoApprovals.length;
+  const unfilteredQuestionCount = regularQuestions.length;
+  const unfilteredApprovalCount = enrichedHostApprovals.length + momentoApprovals.length;
   const activeCount = activeTasks.length;
   const waitingCount = waitingTasks.length;
   const totalCount = questionCount + approvalCount + activeCount + waitingCount;
-  const hasMomentoItems = questionCount > 0 || momentoApprovals.length > 0 || activeCount > 0 || waitingCount > 0;
+  const unfilteredTotalCount = unfilteredQuestionCount + unfilteredApprovalCount + activeCount + waitingCount;
+  const hasMomentoItems = unfilteredQuestionCount > 0 || momentoApprovals.length > 0 || activeCount > 0 || waitingCount > 0;
   hasMomentoItemsRef.current = hasMomentoItems;
   if (cachedMomentoScopeKeyRef.current === refreshScopeKey) {
     hasCachedMomentoItemsForScopeRef.current = hasMomentoItems;
   }
   const isMomentoUnavailable = Boolean(effectiveLoadError) && !hasMomentoItems;
-  const isDegradedOnly = isMomentoUnavailable && hostApprovalCount === 0 && !isCurrentThreadActive;
-  const isVisible = totalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(effectiveLoadError);
+  const isDegradedOnly = isMomentoUnavailable && enrichedHostApprovals.length === 0 && !isCurrentThreadActive;
+  const isVisible = unfilteredTotalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(effectiveLoadError);
   const effectiveExpanded = isDegradedOnly ? false : expanded;
 
   useEffect(() => {
-    if ((isDegradedOnly || (!totalCount && !isCurrentThreadActive && questionsLoaded)) && expanded) {
+    if ((isDegradedOnly || (!unfilteredTotalCount && !isCurrentThreadActive && questionsLoaded)) && expanded) {
       setExpanded(false);
     }
-  }, [isDegradedOnly, expanded, totalCount, isCurrentThreadActive, questionsLoaded]);
+  }, [isDegradedOnly, expanded, unfilteredTotalCount, isCurrentThreadActive, questionsLoaded]);
 
   // Never let incoming approvals or new questions steal focus/tab away from an
   // already-open popover tab or open question/approval detail (mo-58bvcr).
@@ -10491,6 +10785,8 @@ export function NativeBottomPill({
     waitingCount,
     currentThreadRunning: Boolean(isCurrentThreadActive),
     hasOpenDetail: Boolean(detailPinnedTab),
+    unfilteredApprovalCount: hasActiveInboxProjectFilter ? unfilteredApprovalCount : null,
+    unfilteredQuestionCount: hasActiveInboxProjectFilter ? unfilteredQuestionCount : null,
   });
   useEffect(() => {
     // Keep the fallback tab stable if the last item disappears and later returns.
@@ -11516,6 +11812,8 @@ export function NativeBottomPill({
   }, [openThread, resolveThreadId]);
 
   const handleSelectTab = useCallback((tab, event) => {
+    setInboxProjectPopoverOpen(false);
+    setInboxProjectSearchQuery("");
     stopEvent(event);
     setApprovalError(null);
     if (effectiveExpanded && effectiveTab === tab) {
@@ -11537,6 +11835,8 @@ export function NativeBottomPill({
   }, [effectiveExpanded, effectiveTab, lockPreCloseHeight]);
 
   const handleToggleExpanded = useCallback((event) => {
+    setInboxProjectPopoverOpen(false);
+    setInboxProjectSearchQuery("");
     stopEvent(event);
     setApprovalError(null);
     if (!effectiveExpanded) {
@@ -12250,6 +12550,14 @@ export function NativeBottomPill({
     const selectedCpuMillis = cpuSpec
       ? (cpuMillisById[question.id] ?? cpuSpec.requestedMilli)
       : null;
+    const grantScopeControl = getGrantScopeControl(question.approval);
+    const grantScopeSpec = grantScopeControl ? resolveGrantScopeControlSpec(grantScopeControl) : null;
+    const storedGrantScope = grantScopeById[question.id];
+    const selectedGrantScope = grantScopeSpec
+      ? (storedGrantScope && grantScopeSpec.options.includes(storedGrantScope)
+        ? storedGrantScope
+        : grantScopeSpec.defaultScope)
+      : null;
     const activeDurationError = durationSpec
       ? (question.id in durationErrorById
         ? durationErrorById[question.id]
@@ -12276,6 +12584,7 @@ export function NativeBottomPill({
         if (selectedDurationSecs != null) grantedOverrides.duration_seconds = selectedDurationSecs;
         if (selectedMemoryBytes != null) grantedOverrides.memory_bytes = selectedMemoryBytes;
         if (selectedCpuMillis != null) grantedOverrides.cpu_millis = selectedCpuMillis;
+        if (selectedGrantScope != null) grantedOverrides.grant_scope = selectedGrantScope;
       }
       const body = buildApprovalAnswerBody(question, {
         decision,
@@ -12339,6 +12648,12 @@ export function NativeBottomPill({
         delete next[question.id];
         return next;
       });
+      setGrantScopeById((prev) => {
+        if (!(question.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
     } catch (err) {
       if (activeChatKeyRef.current === opChatKey) {
         if (discardResolvedQuestion(err, question)) return;
@@ -12352,7 +12667,29 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, memoryBytesById, cpuMillisById, recordSettledQuestion, syncQuestionRemovalToAttention]);
+  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, memoryBytesById, cpuMillisById, grantScopeById, recordSettledQuestion, syncQuestionRemovalToAttention]);
+
+  useEffect(() => {
+    setUiLocale(readPersistedUiLocale());
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return undefined;
+    const handleStorage = (event) => {
+      if (!event || event.key === null || event.key === STORAGE_KEY_UI_LOCALE) {
+        setUiLocale(readPersistedUiLocale());
+      }
+    };
+    const handleLocaleChange = (event) => {
+      const detailLocale = event?.detail?.locale;
+      setUiLocale(typeof detailLocale === "string" && detailLocale.trim()
+        ? resolveGrantScopeLocale(detailLocale)
+        : readPersistedUiLocale());
+    };
+    window.addEventListener("storage", handleStorage);
+    window.addEventListener(UI_LOCALE_CHANGE_EVENT, handleLocaleChange);
+    return () => {
+      window.removeEventListener?.("storage", handleStorage);
+      window.removeEventListener?.(UI_LOCALE_CHANGE_EVENT, handleLocaleChange);
+    };
+  }, []);
 
   const handleRetryLoad = useCallback(async (event) => {
     stopEvent(event);
@@ -12405,13 +12742,19 @@ export function NativeBottomPill({
       }
     }
     if (key === "Escape") {
+      if (inboxProjectPopoverOpen) {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        setInboxProjectPopoverOpen(false);
+        return;
+      }
       if (effectiveExpanded) {
         event?.preventDefault?.();
         lockPreCloseHeight();
         setExpanded(false);
       }
     }
-  }, [lightbox, effectiveExpanded, handleSelectTab, lockPreCloseHeight]);
+  }, [lightbox, inboxProjectPopoverOpen, effectiveExpanded, handleSelectTab, lockPreCloseHeight]);
 
   const handleContainerStopPropagation = useCallback((event) => {
     event?.stopPropagation?.();
@@ -12547,6 +12890,159 @@ export function NativeBottomPill({
     }, "paused-control")
     : null;
 
+  const renderInboxProjectsPopover = () => {
+    if (!isInboxPill || !inboxProjectPopoverOpen) return null;
+    const selectedCount = inboxSelectedProjects.length;
+    const clearLabel = selectedCount > 0
+      ? inboxFilterStrings.clearButtonCount(selectedCount)
+      : inboxFilterStrings.clearButton;
+    const activeLocaleCode = resolveInboxFilterLocale(inboxFilterLocale);
+    const popoverNode = jsx("div", {
+      ref: inboxProjectPopoverRef,
+      className: "t3-np-proj-popover",
+      role: "dialog",
+      "aria-label": inboxFilterStrings.popoverTitle,
+      "data-t3-pill-project-filter-popover": "true",
+      style: inboxProjectPopoverStyle ?? undefined,
+      onClick: (event) => event?.stopPropagation?.(),
+      onPointerDown: (event) => event?.stopPropagation?.(),
+      onMouseDown: (event) => event?.stopPropagation?.(),
+      onKeyDown: (event) => {
+        if (event?.key === "Escape") {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          setInboxProjectPopoverOpen(false);
+          inboxProjectBtnRef.current?.focus?.();
+        }
+      },
+      children: [
+        jsx("div", {
+          className: "t3-np-proj-pop-head",
+          children: [
+            jsx("span", { className: "t3-np-proj-pop-title", children: inboxFilterStrings.popoverTitle }, "ptitle"),
+            jsx("div", {
+              className: "t3-np-proj-pop-actions",
+              children: [
+                jsx("select", {
+                  className: "t3-np-proj-lang-select",
+                  "data-t3-pill-project-filter-lang": "true",
+                  "aria-label": inboxFilterStrings.languageSelectAria,
+                  value: activeLocaleCode,
+                  onClick: (event) => event?.stopPropagation?.(),
+                  onChange: (event) => handleSelectInboxFilterLocale(event?.target?.value, event),
+                  children: INBOX_FILTER_LOCALE_OPTIONS.map((opt) => jsx("option", {
+                    value: opt.code,
+                    children: `${opt.flag} ${opt.nativeLabel}`,
+                  }, opt.code)),
+                }, "lang"),
+                jsx("button", {
+                  type: "button",
+                  className: "t3-np-proj-clear-btn",
+                  "data-t3-pill-project-filter-clear": "true",
+                  disabled: selectedCount === 0,
+                  onClick: handleClearInboxProjects,
+                  children: clearLabel,
+                }, "clear"),
+              ],
+            }, "pactions"),
+          ],
+        }, "phead"),
+        jsx("input", {
+          type: "search",
+          className: "t3-np-proj-search",
+          "data-t3-pill-project-filter-search": "true",
+          placeholder: inboxFilterStrings.searchPlaceholder,
+          "aria-label": inboxFilterStrings.searchAriaLabel,
+          value: inboxProjectSearchQuery,
+          onInput: (event) => setInboxProjectSearchQuery(event?.target?.value ?? ""),
+          onChange: (event) => setInboxProjectSearchQuery(event?.target?.value ?? ""),
+          onKeyDown: (event) => {
+            if (event?.key === "Escape") {
+              event?.preventDefault?.();
+              event?.stopPropagation?.();
+              setInboxProjectPopoverOpen(false);
+              inboxProjectBtnRef.current?.focus?.();
+            }
+          },
+        }, "psearch"),
+        jsx("div", {
+          className: "t3-np-proj-list",
+          "data-t3-pill-project-filter-list": "true",
+          children: filteredInboxProjectCatalog.length === 0
+            ? jsx("div", {
+              className: "t3-np-proj-empty",
+              children: inboxProjectCatalog.length === 0
+                ? inboxFilterStrings.noProjects
+                : inboxFilterStrings.noMatches,
+            }, "empty")
+            : filteredInboxProjectCatalog.map((entry) => jsx("label", {
+              className: `t3-np-proj-row${entry.selected ? " is-selected" : ""}`,
+              "data-t3-pill-project-filter-option": entry.canonicalKey,
+              title: entry.displayKey,
+              onClick: (event) => event?.stopPropagation?.(),
+              children: [
+                jsx("input", {
+                  type: "checkbox",
+                  className: "t3-np-proj-check",
+                  checked: entry.selected,
+                  "data-t3-pill-project-filter-checkbox": entry.canonicalKey,
+                  onChange: (event) => handleToggleInboxProject(entry.canonicalKey, event),
+                }, "chk"),
+                renderProjectIcon(jsx, {
+                  projectKey: entry.displayKey,
+                  iconUrl: entry.iconUrl,
+                  allowedIconOrigins,
+                  onIconError: handleProjectIconError,
+                }, "ico"),
+                jsx("span", { className: "t3-np-proj-label", children: entry.displayKey }, "lbl"),
+                jsx("span", { className: "t3-np-proj-count", children: String(entry.count) }, "cnt"),
+              ],
+            }, entry.canonicalKey)),
+        }, "plist"),
+      ],
+    }, "inbox-proj-popover");
+    return popoverNode;
+  };
+
+  const renderInboxProjectsHeader = (titleText, visibleCount) => {
+    if (!isInboxPill) return null;
+    const selectedCount = inboxSelectedProjects.length;
+    const toggleLabel = selectedCount > 0
+      ? inboxFilterStrings.projectsButtonCount(selectedCount)
+      : inboxFilterStrings.projectsButton;
+    return jsx("div", {
+      className: "ast-head t3-np-inbox-filter-head",
+      "data-t3-pill-inbox-filter-head": "true",
+      children: [
+        jsx("span", {
+          className: "ast-head-title t3-np-inbox-filter-title",
+          children: `${titleText} (${visibleCount})`,
+        }, "title"),
+        jsx("div", {
+          className: "t3-np-proj-btn-wrap",
+          children: [
+            jsx("button", {
+              ref: inboxProjectBtnRef,
+              type: "button",
+              className: `t3-np-proj-btn${selectedCount > 0 ? " is-active" : ""}${inboxProjectPopoverOpen ? " is-open" : ""}`,
+              "data-t3-pill-project-filter-toggle": "true",
+              "aria-expanded": inboxProjectPopoverOpen ? "true" : "false",
+              "aria-haspopup": "dialog",
+              onClick: (event) => {
+                stopEvent(event);
+                setInboxProjectPopoverOpen((prev) => !prev);
+              },
+              children: [
+                jsx("span", { className: "t3-np-proj-btn-label", children: toggleLabel }, "lbl"),
+                jsx("span", { className: "t3-np-proj-btn-caret", "aria-hidden": "true", children: inboxProjectPopoverOpen ? "▴" : "▾" }, "caret"),
+              ],
+            }, "toggle"),
+          ],
+        }, "btn-wrap"),
+      ],
+    }, "inbox-filter-head");
+  };
+
   /* ---- Render Expanded Panel Content ---- */
   let panelChildren = null;
   if (!visuallyClosed) {
@@ -12593,17 +13089,24 @@ export function NativeBottomPill({
         }, "task"),
       ];
     } else if (renderTab === "input") {
-      if (regularQuestions.length === 0) {
+      if (!selectedInputQuestion && visibleRegularQuestions.length === 0) {
         panelChildren = [
-          jsx("div", { className: "ast-empty", children: "No open questions in this scope." }, "q-empty"),
+          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.promptsLabel, 0)] : []),
+          jsx("div", {
+            className: "ast-empty",
+            children: hasActiveInboxProjectFilter
+              ? inboxFilterStrings.emptyFiltered
+              : (isInboxPill ? inboxFilterStrings.emptyQuestions : "No open questions in this scope."),
+          }, "q-empty"),
         ];
       } else if (!selectedInputQuestion) {
         /* COMPACT QUESTION LIST FIRST (1:1 Momento /embed/pinned-feed parity) */
         panelChildren = [
+          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.promptsLabel, visibleRegularQuestions.length)] : []),
           jsx("div", {
             className: "ast-list",
             "data-t3-pill-questions-list": "true",
-            children: regularQuestions.map((question) => {
+            children: visibleRegularQuestions.map((question) => {
               const qPrompts = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
               const promptCount = Math.max(1, qPrompts.length);
               const threadTarget = resolveQuestionThreadTarget(question);
@@ -12790,7 +13293,7 @@ export function NativeBottomPill({
                         },
                         children: [
                           renderBackChevIcon(jsx, "bc"),
-                          `All (${regularQuestions.length})`,
+                          `All (${visibleRegularQuestions.length})`,
                         ],
                       }, "back"),
                       ...(qPrompts.length > 1
@@ -13585,11 +14088,17 @@ export function NativeBottomPill({
         ];
       }
     } else if (renderTab === "approval") {
-      const hostItems = enrichedHostApprovals;
-      const totalApprovalCards = hostItems.length + momentoApprovals.length;
-      if (totalApprovalCards === 0) {
+      const hostItems = visibleEnrichedHostApprovals;
+      const totalApprovalCards = hostItems.length + visibleMomentoApprovals.length;
+      if (!selectedApprovalEntry && totalApprovalCards === 0) {
         panelChildren = [
-          jsx("div", { className: "ast-empty", children: "No pending approvals in this scope." }, "a-empty"),
+          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.approvalsLabel, 0)] : []),
+          jsx("div", {
+            className: "ast-empty",
+            children: hasActiveInboxProjectFilter
+              ? inboxFilterStrings.emptyFiltered
+              : (isInboxPill ? inboxFilterStrings.emptyApprovals : "No pending approvals in this scope."),
+          }, "a-empty"),
         ];
       } else if (!selectedApprovalEntry) {
         /* COMPACT APPROVAL LIST FIRST (binding universal list-first rule across all pill tabs) */
@@ -13663,7 +14172,7 @@ export function NativeBottomPill({
           }, entryKey);
         });
 
-        const momentoRows = momentoApprovals.map((q) => {
+        const momentoRows = visibleMomentoApprovals.map((q) => {
           const entryKey = `momento:${q.id}`;
           const cardTitle = q.approval?.title || q.title || "Approval required";
           const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
@@ -13725,6 +14234,7 @@ export function NativeBottomPill({
         });
 
         panelChildren = [
+          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.approvalsLabel, totalApprovalCards)] : []),
           ...(errorMessage
             ? [jsx("div", { className: "ast-qerror", role: "alert", children: errorMessage }, "a-err")]
             : []),
@@ -14072,6 +14582,22 @@ export function NativeBottomPill({
                 const cpuSliderIndex = cpuSpec
                   ? nearestStopIndex(cpuSpec.stops, selectedCpuMillis)
                   : 0;
+                const grantScopeControl = getGrantScopeControl(q.approval);
+                const grantScopeSpec = grantScopeControl ? resolveGrantScopeControlSpec(grantScopeControl) : null;
+                const storedGrantScope = grantScopeById[q.id];
+                const selectedGrantScope = grantScopeSpec
+                  ? (storedGrantScope && grantScopeSpec.options.includes(storedGrantScope)
+                    ? storedGrantScope
+                    : grantScopeSpec.defaultScope)
+                  : null;
+                const grantScopeLabel = grantScopeSpec
+                  ? (uiLocale === "th" && grantScopeSpec.label === "Grant scope"
+                    ? getGrantScopeHeading(uiLocale)
+                    : grantScopeSpec.label)
+                  : "";
+                const grantScopeHelper = grantScopeSpec && selectedGrantScope
+                  ? getGrantScopeHelper(selectedGrantScope, uiLocale)
+                  : null;
                 const binaryPromptText = !q.approval && typeof q.prompts?.[0]?.prompt === "string" && q.prompts[0].prompt.trim()
                   ? q.prompts[0].prompt.trim()
                   : "";
@@ -14092,9 +14618,11 @@ export function NativeBottomPill({
                 const qThreadTarget = resolveQuestionThreadTarget(q, currentCtx);
                 const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, q.id);
                 const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : "Approval";
-                const scopeLabel = q.approval
-                  ? formatGrantScope(q.approval.grant_scope ?? q.approval.scope)
-                  : null;
+                const scopeLabel = grantScopeSpec && selectedGrantScope
+                  ? getGrantScopeOptionLabel(selectedGrantScope, uiLocale)
+                  : (q.approval
+                    ? formatGrantScope(q.approval.grant_scope ?? q.approval.scope)
+                    : null);
                 const expiryRaw = getApprovalExpiryValue(q);
                 const expiry = (q.approval || (expiryRaw !== null && expiryRaw !== undefined && expiryRaw !== ""))
                   ? formatExpiryCountdown(expiryRaw, effectiveNowMs)
@@ -14523,6 +15051,81 @@ export function NativeBottomPill({
                             onKeyDown: (event) => { event?.stopPropagation?.(); },
                           }, "reason"),
                         }, "note-wrap"),
+                        ...(grantScopeSpec && selectedGrantScope
+                          ? [jsx("div", {
+                            className: "mo-seg-wrap",
+                            "data-t3-grant-scope-control": q.id,
+                            onClick: (event) => { event?.stopPropagation?.(); },
+                            onKeyDown: (event) => { event?.stopPropagation?.(); },
+                            children: [
+                              jsx("div", {
+                                className: "mo-seg-head",
+                                children: [
+                                  jsx("span", { className: "mo-seg-label", children: grantScopeLabel }, "lbl"),
+                                  jsx("span", { className: "mo-seg-code", children: "grant_scope_select" }, "code"),
+                                ],
+                              }, "head"),
+                              jsx("div", {
+                                className: "mo-seg-track",
+                                role: "radiogroup",
+                                "aria-label": grantScopeLabel,
+                                style: { gridTemplateColumns: `repeat(${grantScopeSpec.options.length}, minmax(0, 1fr))` },
+                                children: grantScopeSpec.options.map((scopeValue, optionIdx) => {
+                                  const active = scopeValue === selectedGrantScope;
+                                  return jsx("button", {
+                                    type: "button",
+                                    className: `mo-seg-btn${active ? " is-active" : ""}`,
+                                    role: "radio",
+                                    "aria-checked": active ? "true" : "false",
+                                    tabIndex: active ? 0 : -1,
+                                    "data-t3-grant-scope-option": scopeValue,
+                                    disabled: busy,
+                                    onClick: (event) => {
+                                      event?.stopPropagation?.();
+                                      setGrantScopeById((prev) => ({ ...prev, [q.id]: scopeValue }));
+                                    },
+                                    onKeyDown: (event) => {
+                                      if (busy) return;
+                                      const key = event?.key;
+                                      const count = grantScopeSpec.options.length;
+                                      let nextIdx = -1;
+                                      if (key === "ArrowRight" || key === "ArrowDown") {
+                                        nextIdx = (optionIdx + 1) % count;
+                                      } else if (key === "ArrowLeft" || key === "ArrowUp") {
+                                        nextIdx = (optionIdx - 1 + count) % count;
+                                      } else if (key === "Home") {
+                                        nextIdx = 0;
+                                      } else if (key === "End") {
+                                        nextIdx = count - 1;
+                                      } else {
+                                        return;
+                                      }
+                                      event?.preventDefault?.();
+                                      event?.stopPropagation?.();
+                                      const nextScope = grantScopeSpec.options[nextIdx];
+                                      if (!nextScope) return;
+                                      setGrantScopeById((prev) => ({ ...prev, [q.id]: nextScope }));
+                                      event?.currentTarget?.parentElement?.querySelector?.(`[data-t3-grant-scope-option="${nextScope}"]`)?.focus?.();
+                                    },
+                                    children: getGrantScopeOptionLabel(scopeValue, uiLocale),
+                                  }, scopeValue);
+                                }),
+                              }, "track"),
+                              ...(grantScopeHelper
+                                ? [jsx("p", {
+                                  className: "mo-seg-helper",
+                                  "data-t3-grant-scope-helper": selectedGrantScope,
+                                  children: [
+                                    jsx("strong", { children: grantScopeHelper.title }, "title"),
+                                    " · ",
+                                    jsx("code", { children: selectedGrantScope }, "code"),
+                                    ` — ${grantScopeHelper.description}`,
+                                  ],
+                                }, "helper")]
+                                : []),
+                            ],
+                          }, "grant-scope-control")]
+                          : []),
                       ],
                     }, "body"),
                     jsx("div", {
@@ -14815,8 +15418,8 @@ export function NativeBottomPill({
 
   const hasRunning = isCurrentThreadActive || (!isMomentoUnavailable && activeCount > 0);
   const hasWaiting = !isMomentoUnavailable && waitingCount > 0;
-  const hasInput = !isMomentoUnavailable && questionCount > 0;
-  const hasApproval = approvalCount > 0;
+  const hasInput = !isMomentoUnavailable && (questionCount > 0 || (hasActiveInboxProjectFilter && unfilteredQuestionCount > 0));
+  const hasApproval = approvalCount > 0 || (hasActiveInboxProjectFilter && unfilteredApprovalCount > 0);
   const hasExtra = hasWaiting || hasInput || hasApproval;
 
   const tabItems = [];
@@ -15047,6 +15650,14 @@ export function NativeBottomPill({
       ? createPortal(lightboxDialogEl, portalTarget)
       : lightboxDialogEl)
     : null;
+  const inboxProjectPopoverEl = !visuallyClosed && isInboxPill && inboxProjectPopoverOpen
+    ? renderInboxProjectsPopover()
+    : null;
+  const renderedInboxProjectPopover = inboxProjectPopoverEl
+    ? (typeof createPortal === "function" && portalTarget
+      ? createPortal(inboxProjectPopoverEl, portalTarget)
+      : inboxProjectPopoverEl)
+    : null;
 
   return jsx("div", {
     className: `t3-native-bottom-pill${effectiveExpanded ? " is-expanded" : " is-collapsed"}`,
@@ -15110,6 +15721,7 @@ export function NativeBottomPill({
         ],
       }, "tooltip")] : []),
       ...(renderedLightbox ? [renderedLightbox] : []),
+      ...(renderedInboxProjectPopover ? [renderedInboxProjectPopover] : []),
     ],
   });
 }

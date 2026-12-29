@@ -138,6 +138,7 @@ function activeSegmentStyle(tab: Tab, dark: boolean, neutralHighlight: string) {
 
 export function PillBar({
   counts,
+  visibleCounts,
   current,
   select,
   running,
@@ -151,6 +152,7 @@ export function PillBar({
   pauseVisible,
 }: ActivityProps & {
   counts: Record<Tab, number>;
+  visibleCounts?: Record<Tab, number>;
   current?: Tab;
   select: (tab: Tab) => void;
   expanded: boolean;
@@ -189,7 +191,8 @@ export function PillBar({
         </Pressable>
       )}
       {segments.map((tab) => {
-        if (counts[tab] <= 0) return null;
+        const availability = visibleCounts ? visibleCounts[tab] : counts[tab];
+        if (availability <= 0) return null;
         const selected = expanded && current === tab;
         return (
           <Pressable

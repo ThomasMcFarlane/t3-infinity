@@ -18,8 +18,9 @@ test("mo-3k8x96: mobile choreography sequences open (X->Y) and close (Y->X) with
   assert.equal(nextPillChoreographyStage("closing-y", "close"), "closing-x");
   assert.equal(nextPillChoreographyStage("closing-x", "close"), "closed");
 
-  // Rapid toggle reversals
-  assert.equal(nextPillChoreographyStage("opening-x", "close"), "closing-y");
+  // Rapid toggle reversals (opening-x skips closing-y directly to closing-x)
+  assert.equal(nextPillChoreographyStage("opening-x", "close"), "closing-x");
+  assert.equal(nextPillChoreographyStage("closing-y", "open"), "opening-x");
   assert.equal(nextPillChoreographyStage("closing-x", "open"), "opening-x");
 });
 
@@ -63,7 +64,7 @@ test("mo-3k8x96: Android tap during close reopens, hardware back stays closed, a
   // InfinityPill uses activeDrawer (not current) so tap during close reopens instead of snapping shut
   assert.match(pill, /expanded=\{Boolean\(activeDrawer\)\}/);
   assert.match(pill, /show\(activeDrawer \? null : \{ tab: defaultTab \}\)/);
-  assert.match(pill, /select=\{\(tab\) => show\(selectTab\(activeDrawer, tab\)\)\}/);
+  assert.match(pill, /select=\{\(tab\) => [\s\S]*?show\(selectTab\(activeDrawer, tab\)\)/);
 
   // Hardware Back during close (when activeDrawer is null) finishes closing instead of reopening detail tab
   assert.match(

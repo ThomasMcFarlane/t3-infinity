@@ -28,6 +28,10 @@ export interface Task {
   title: string;
   status?: string;
   project?: string;
+  project_key?: string;
+  project_name?: string;
+  project_icon_url?: string;
+  icon_url?: string;
   thread_key?: string;
   leaseThreadLink?: string;
   activityLabel?: string;
@@ -73,6 +77,7 @@ export interface Feed {
   activeTasks: Task[];
   treeThreadKeys: string[];
   activeTreeIssueIds?: string[];
+  projectIconUrls?: Record<string, string>;
 }
 export interface Context {
   scope: "inbox" | "project" | "thread";
@@ -86,6 +91,7 @@ export interface Context {
 }
 export function createMomentoApiClient(options: { origin: string; fetchImpl: unknown }): {
   origin: string;
+  fetchProjectIconDataUri(rawUrl: string, signal?: AbortSignal): Promise<string | null>;
   fetchAttachmentBlob(
     url: string,
     options: { kind: Media["kind"]; signal: AbortSignal },
@@ -166,6 +172,21 @@ export function resolveCpuControlSpec(control: unknown): {
   sliderMinMilli: number;
   sliderMaxMilli: number;
 } | null;
+export type ApprovalGrantScope = "one_shot" | "same_thread" | "thread_tree";
+export const APPROVAL_GRANT_SCOPES: readonly ApprovalGrantScope[];
+export function resolveGrantScopeLocale(locale?: string | null): "en-GB" | "th";
+export function getGrantScopeHeading(locale?: string | null): string;
+export function getGrantScopeOptionLabel(scope: string, locale?: string | null): string;
+export function getGrantScopeHelper(
+  scope: string,
+  locale?: string | null,
+): { title: string; description: string };
+export function resolveGrantScopeControlSpec(control: unknown): {
+  id: string;
+  label: string;
+  options: ApprovalGrantScope[];
+  defaultScope: ApprovalGrantScope;
+} | null;
 export function buildApprovalAnswerBody(
   question: Question,
   options: {
@@ -175,6 +196,7 @@ export function buildApprovalAnswerBody(
       duration_seconds?: number;
       memory_bytes?: number;
       cpu_millis?: number;
+      grant_scope?: ApprovalGrantScope;
     };
   },
 ): unknown;
