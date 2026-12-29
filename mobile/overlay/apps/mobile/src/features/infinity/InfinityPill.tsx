@@ -13,11 +13,11 @@ import { Circle, Path, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { ProviderIcon } from "../../components/ProviderIcon";
-import { PillOverlay, type Anchor } from "./PillOverlay";
+import { PillOverlay, useReduceMotion, type Anchor } from "./PillOverlay";
 import { Asked, QuestionText, ThreadLink } from "./QuestionText";
 import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { useInlineVoiceDock } from "../voice-input/GlobalVoiceInputControl";
-import { useMomento } from "./useMomento";
+import { isMomentoApiIconUrl, MOMENTO_ORIGIN, useMomento } from "./useMomento";
 import { parseApprovalCard } from "./approvalCard";
 import {
   resolveProjectKey,
@@ -29,6 +29,8 @@ import {
 } from "./momento-api-client.mjs";
 import {
   latchWorkingIdentity,
+  nextPillChoreographyStage,
+  PILL_STAGE_DURATION_MS,
   reconcile,
   selectDefaultTab,
   selectTab,
@@ -40,6 +42,21 @@ import {
 } from "./attention";
 import { Choice, QuestionDetail, expired } from "./QuestionDetail";
 import { PillBar, titles } from "./PillBar";
+import { InboxProjectsButton, InboxProjectsPicker } from "./InboxProjectsPicker";
+import {
+  buildInboxProjectCatalog,
+  filterInboxProjectsByQuery,
+  getInboxFilterStrings,
+  isInboxFilterScope,
+  matchesSelectedProjects,
+  readPersistedInboxFilterLocale,
+  readPersistedInboxProjectFilter,
+  resolveInboxFilterLocale,
+  sanitizeInboxIconUrl,
+  toggleSelectedProjectKey,
+  writePersistedInboxFilterLocale,
+  writePersistedInboxProjectFilter,
+} from "./inbox-project-filter.mjs";
 
 type RequestCard = { id: string; title: string; detail: ReactNode };
 type Props = {
@@ -58,6 +75,8 @@ type Props = {
   approvals?: RequestCard[];
   bottom?: number;
   onOpenThread: (params: { environmentId: string; threadId: string }) => void;
+  projectIcons?: Record<string, string | null | undefined>;
+  allowedIconOrigins?: ReadonlyArray<string>;
 };
 type Item = Row & { task?: Task; question?: Question; detail?: ReactNode };
 const seenKey = "infinity.attention.seen";
@@ -104,11 +123,29 @@ function RowStatusDot({ color }: { color: string }) {
 }
 
 export function InfinityPill(props: Props) {
-  const { questions, feed, paused, retrying, focused, refresh, resolve } = useMomento(props);
+  const { questions, feed, paused, retrying, focused, refresh, resolve, projectIcons: hookProjectIcons } = useMomento(props);
   const voiceDock = useInlineVoiceDock(focused);
   const [showReason, setShowReason] = useState(false);
   const [drawer, setDrawer] = useState<Drawer>(null);
+  const [closingDrawer, setClosingDrawer] = useState<Drawer>(null);
+  const [closingStage, setClosingStage] = useState<"closing-y" | "closing-x" | null>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reduceMotionPref = useReduceMotion();
   const [latchedWorking, setLatchedWorking] = useState<ThreadWorkingLatch>({ key: null });
+  const [showProjectPicker, setShowProjectPicker] = useState(false);
+  const [projectSearchQuery, setProjectSearchQuery] = useState("");
+  const [selectedProjects, setSelectedProjects] = useState<string[]>(() =>
+    readPersistedInboxProjectFilter(Storage),
+  );
+  const [filterLocale, setFilterLocale] = useState<"en-GB" | "th">(() => {
+    let deviceLocale: string | null = null;
+    try {
+      deviceLocale = Intl.DateTimeFormat().resolvedOptions().locale ?? null;
+    } catch {
+      deviceLocale = null;
+    }
+    return readPersistedInboxFilterLocale(Storage, deviceLocale);
+  });
   const root = useRef<ViewInstance>(null);
   const [anchor, setAnchor] = useState<Anchor>();
   const [seen, setSeen] = useState<Seen>(() => JSON.parse(Storage.getItemSync(seenKey) ?? "{}"));
@@ -119,8 +156,20 @@ export function InfinityPill(props: Props) {
   const threadKey = props.threadId ? `${props.environmentId ?? ""}:${props.threadId}` : null;
   useEffect(() => {
     setDrawer(null);
+    setClosingDrawer(null);
+    setClosingStage(null);
     setShowReason(false);
   }, [threadKey]);
+  useEffect(() => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, [threadKey]);
+  useEffect(() => {
+    setShowProjectPicker(false);
+    setProjectSearchQuery("");
+  }, [threadKey, props.scope]);
   useEffect(() => {
     setLatchedWorking((prev) => {
       const next = latchWorkingIdentity(prev, {
@@ -147,8 +196,12 @@ export function InfinityPill(props: Props) {
     ? props.startedAt || (latchedWorking.key === threadKey ? latchedWorking.startedAt : undefined)
     : undefined;
   const widgetScope = deriveWidgetScope({ scope: props.scope, threadTitle: props.threadTitle });
+  const isInboxPill = isInboxFilterScope(widgetScope);
+  const filterStrings = getInboxFilterStrings(filterLocale);
+  const activeSelectedProjects = isInboxPill ? selectedProjects : [];
+  const hasActiveProjectFilter = isInboxPill && activeSelectedProjects.length > 0;
   const project =
-    resolveProjectKey({ ...props, scope: widgetScope }) ?? "T3";
+    resolveProjectKey({ ...props, scope: widgetScope }) ?? "";
   const rows: Item[] = [];
   function card(tab: Tab, request: RequestCard) {
     rows.push({
@@ -168,7 +221,7 @@ export function InfinityPill(props: Props) {
     rows.push({
       id: "question:" + q.id,
       title: q.title || q.prompts?.[0]?.prompt || q.id,
-      project: q.project || "Momento",
+      project: q.project_key ?? q.project ?? "",
       tab: approval ? "approval" : "input",
       question: q,
       severity: q.severity || (approval ? "High" : "Normal"),
@@ -181,7 +234,7 @@ export function InfinityPill(props: Props) {
       task,
       title: task.title,
       tab,
-      project: task.project ?? project,
+      project: task.project_key ?? task.project ?? project,
       severity: task.priority == null ? "Normal" : "P" + task.priority,
       revision: task.updated_at ?? task.id,
     });
@@ -197,27 +250,177 @@ export function InfinityPill(props: Props) {
       project,
       revision: props.startedAt ?? "running",
     });
+  const unfilteredCounts = { own: 0, waiting: 0, input: 0, approval: 0 };
+  for (const row of rows) unfilteredCounts[row.tab]++;
+  const trustedIconOrigins = props.allowedIconOrigins?.length
+    ? props.allowedIconOrigins
+    : [MOMENTO_ORIGIN];
+  const resolveMobileIconUrl = (url: unknown): string | null => {
+    if (typeof url !== "string") return null;
+    const trimmed = url.trim();
+    if (!trimmed) return null;
+    // Never pass raw unauthenticated Momento /api/... icon URLs to <Image>;
+    // wait for useMomento to resolve them into authenticated data URIs.
+    if (isMomentoApiIconUrl(trimmed, MOMENTO_ORIGIN)) return null;
+    if (trimmed.startsWith("/")) {
+      if (trimmed.startsWith("//") || /[\u0000-\u001f\u007f\\\s]/.test(trimmed)) return null;
+      try {
+        const base = new URL(MOMENTO_ORIGIN);
+        if (base.protocol !== "https:") return null;
+        const resolved = new URL(trimmed, base.origin);
+        if (resolved.origin !== base.origin || resolved.username || resolved.password) return null;
+        if (isMomentoApiIconUrl(resolved.href, MOMENTO_ORIGIN)) return null;
+        return sanitizeInboxIconUrl(resolved.href, trustedIconOrigins);
+      } catch {
+        return null;
+      }
+    }
+    return sanitizeInboxIconUrl(trimmed, trustedIconOrigins);
+  };
+  const mergedIconSources = [
+    ...(props.projectIcons ? [props.projectIcons] : []),
+    ...(hookProjectIcons ? [hookProjectIcons] : []),
+  ];
+  const projectCatalog = isInboxPill
+    ? buildInboxProjectCatalog(
+        rows
+          .filter((row) => row.tab === "input" || row.tab === "approval")
+          .map((row) => ({
+            projectKey: row.project || null,
+            iconUrl:
+              row.question?.project_icon_url ??
+              row.question?.icon_url ??
+              row.task?.project_icon_url ??
+              row.task?.icon_url ??
+              null,
+            tab: row.tab,
+          })),
+        {
+          selectedKeys: activeSelectedProjects,
+          iconSources: mergedIconSources,
+          sanitizeIconUrl: resolveMobileIconUrl,
+        },
+      )
+    : [];
+  const filteredCatalog = isInboxPill
+    ? filterInboxProjectsByQuery(projectCatalog, projectSearchQuery)
+    : [];
+  const displayRows = hasActiveProjectFilter
+    ? rows.filter((row) => {
+        if (row.tab !== "input" && row.tab !== "approval") return true;
+        return matchesSelectedProjects(row.project || null, activeSelectedProjects);
+      })
+    : rows;
   const counts = { own: 0, waiting: 0, input: 0, approval: 0 };
-  for (const row of rows) counts[row.tab]++;
+  for (const row of displayRows) counts[row.tab]++;
   const anchored = focused && anchor?.windowWidth === width && anchor.windowHeight === height;
-  const current = anchored ? reconcile(drawer, rows) : null;
+  const rawReconciled = anchored ? reconcile(drawer, displayRows) : null;
+  const preserveFilteredEmptyDrawer = Boolean(
+    anchored &&
+      hasActiveProjectFilter &&
+      drawer &&
+      (drawer.tab === "input" || drawer.tab === "approval") &&
+      unfilteredCounts[drawer.tab] > 0,
+  );
+  const activeDrawer =
+    rawReconciled ??
+    (preserveFilteredEmptyDrawer && drawer
+      ? (drawer.selected === undefined && drawer.all === undefined ? drawer : { tab: drawer.tab })
+      : null);
+  const current = activeDrawer ?? (anchored ? closingDrawer : null);
   const pauseVisible = Boolean(anchored && paused && showReason);
   const overlay = Boolean(current || pauseVisible);
-  if (current !== drawer) setDrawer(current);
+  const drawerChanged =
+    activeDrawer !== drawer &&
+    !(
+      activeDrawer &&
+      drawer &&
+      activeDrawer.tab === drawer.tab &&
+      activeDrawer.selected === drawer.selected &&
+      activeDrawer.all === drawer.all
+    );
+  if (drawerChanged) setDrawer(activeDrawer);
   if (showReason && !pauseVisible) setShowReason(false);
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
+  }, []);
+  const clearClosing = () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setClosingDrawer(null);
+    setClosingStage(null);
+  };
   if (!rows.length && !paused && !voiceDock) return null;
-  const visible = current ? rows.filter((row) => row.tab === current.tab) : [];
+  const visible = current ? displayRows.filter((row) => row.tab === current.tab) : [];
   const selected = visible.find((row) => row.id === current?.selected);
   const selectedIndex = selected ? visible.findIndex((row) => row.id === selected.id) : -1;
+  const showInboxFilterHeader = Boolean(
+    isInboxPill && current && !selected && (current.tab === "input" || current.tab === "approval"),
+  );
+  const toggleInboxProject = (canonicalKey: string) => {
+    setSelectedProjects((prev) => {
+      const next = toggleSelectedProjectKey(prev, canonicalKey);
+      writePersistedInboxProjectFilter(Storage, next);
+      return next;
+    });
+  };
+  const clearInboxProjects = () => {
+    setSelectedProjects([]);
+    writePersistedInboxProjectFilter(Storage, []);
+  };
+  const selectInboxLocale = (nextLocale: "en-GB" | "th") => {
+    const resolved = resolveInboxFilterLocale(nextLocale);
+    setFilterLocale(resolved);
+    writePersistedInboxFilterLocale(Storage, resolved);
+  };
   const close = () => {
     setShowReason(false);
+    setShowProjectPicker(false);
+    setProjectSearchQuery("");
     Keyboard.dismiss();
+    if (!activeDrawer) {
+      clearClosing();
+      setDrawer(null);
+      return;
+    }
+    if (reduceMotionPref !== false) {
+      clearClosing();
+      setDrawer(null);
+      return;
+    }
+    const closingSnapshot = activeDrawer;
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setClosingDrawer(closingSnapshot);
+    setClosingStage(nextPillChoreographyStage("open", "close") === "closing-y" ? "closing-y" : "closing-x");
     setDrawer(null);
+    // Stage 1: collapse downward (closing-y), Stage 2: collapse horizontally (closing-x)
+    closeTimerRef.current = setTimeout(() => {
+      setClosingStage("closing-x");
+      closeTimerRef.current = setTimeout(() => {
+        closeTimerRef.current = null;
+        setClosingDrawer(null);
+        setClosingStage(null);
+      }, PILL_STAGE_DURATION_MS);
+    }, PILL_STAGE_DURATION_MS);
   };
   const back = () => {
-    if (!current?.selected) return close();
+    if (!activeDrawer) {
+      clearClosing();
+      return;
+    }
+    if (!activeDrawer.selected) return close();
     Keyboard.dismiss();
-    setDrawer({ tab: current.tab });
+    setDrawer({ tab: activeDrawer.tab });
   };
   function withAnchor(openOverlay: () => void) {
     if (overlay) return openOverlay();
@@ -237,7 +440,8 @@ export function InfinityPill(props: Props) {
   function show(next: Drawer) {
     setShowReason(false);
     if (!next) return close();
-    if (current) Keyboard.dismiss();
+    clearClosing();
+    if (activeDrawer) Keyboard.dismiss();
     withAnchor(() => setDrawer(next));
   }
   const navigate: Props["onOpenThread"] = (params) => {
@@ -270,23 +474,31 @@ export function InfinityPill(props: Props) {
         task?.environment_id ?? selected?.question?.environment_id ?? props.environmentId,
       );
   const hideReason = () => setShowReason(false);
-  const defaultTab = selectDefaultTab(counts, current?.tab);
+  const defaultTab = selectDefaultTab(
+    hasActiveProjectFilter ? unfilteredCounts : counts,
+    activeDrawer?.tab,
+  );
   const bar = (
     <PillBar
       {...props}
       provider={activeProvider}
       startedAt={activeStartedAt}
       counts={counts}
-      expanded={Boolean(current)}
+      visibleCounts={hasActiveProjectFilter ? unfilteredCounts : undefined}
+      expanded={Boolean(activeDrawer)}
       toggle={
         defaultTab
-          ? () => show(current ? null : { tab: defaultTab })
+          ? () => show(activeDrawer ? null : { tab: defaultTab })
           : undefined
       }
       voiceDock={voiceDock}
       pauseVisible={pauseVisible}
-      current={current?.tab}
-      select={(tab) => show(selectTab(current, tab))}
+      current={activeDrawer?.tab}
+      select={(tab) => {
+        setShowProjectPicker(false);
+        setProjectSearchQuery("");
+        show(selectTab(activeDrawer, tab));
+      }}
       onPause={paused ? () => withAnchor(() => setShowReason(!pauseVisible)) : undefined}
     />
   );
@@ -321,6 +533,7 @@ export function InfinityPill(props: Props) {
         <PillOverlay
           anchor={anchor}
           bar={bar}
+          closingStage={closingStage}
           close={pauseVisible ? hideReason : close}
           back={pauseVisible ? hideReason : back}
           tooltip={pauseVisible && (
@@ -377,6 +590,18 @@ export function InfinityPill(props: Props) {
                     </Text>
                   </View>
                 )}
+                {showInboxFilterHeader && (
+                  <InboxProjectsButton
+                    label={
+                      activeSelectedProjects.length > 0
+                        ? filterStrings.projectsButtonCount(activeSelectedProjects.length)
+                        : filterStrings.projectsButton
+                    }
+                    active={activeSelectedProjects.length > 0}
+                    open={showProjectPicker}
+                    onPress={() => setShowProjectPicker((prev) => !prev)}
+                  />
+                )}
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Close"
@@ -386,6 +611,21 @@ export function InfinityPill(props: Props) {
                   <CloseIcon color={mutedColor} />
                 </Pressable>
               </View>
+              {showInboxFilterHeader && showProjectPicker && (
+                <InboxProjectsPicker
+                  strings={filterStrings}
+                  locale={filterLocale}
+                  selectedCount={activeSelectedProjects.length}
+                  searchQuery={projectSearchQuery}
+                  onSearchChange={setProjectSearchQuery}
+                  projects={filteredCatalog}
+                  totalProjectCount={projectCatalog.length}
+                  onToggleProject={toggleInboxProject}
+                  onClear={clearInboxProjects}
+                  onSelectLanguage={selectInboxLocale}
+                  onClose={() => setShowProjectPicker(false)}
+                />
+              )}
               <ScrollView
                 key={selected?.id ?? current.tab}
                 keyboardShouldPersistTaps="handled"
@@ -396,7 +636,7 @@ export function InfinityPill(props: Props) {
                   <View className="min-w-0 gap-2 px-1 py-1">
                     <View className="min-w-0 flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
                       <Text numberOfLines={1} className="min-w-0 shrink text-xs text-foreground-muted">
-                        {selected.project} · {selected.severity}
+                        {[selected.project, selected.severity].filter(Boolean).join(" · ")}
                       </Text>
                       {selected.question && <Asked at={selected.question.created_at} exact />}
                     </View>
@@ -476,6 +716,16 @@ export function InfinityPill(props: Props) {
                       </Pressable>
                     );
                   })
+                ) : hasActiveProjectFilter && (current.tab === "input" || current.tab === "approval") ? (
+                  <View className="min-w-0 items-center gap-2 px-3 py-4">
+                    <Text className="text-center text-xs text-foreground-muted">
+                      {filterStrings.emptyFiltered}
+                    </Text>
+                    <Choice
+                      label={filterStrings.clearButtonCount(activeSelectedProjects.length)}
+                      onPress={clearInboxProjects}
+                    />
+                  </View>
                 ) : null}
               </ScrollView>
             </ThreadLink.Provider>

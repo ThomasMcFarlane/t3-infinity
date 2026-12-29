@@ -116,6 +116,7 @@
 
 /* ---- Agent Status Control Shell ---- */
 .t3-native-bottom-pill .ast-shell {
+  --ast-expand-max-height: min(72vh, calc(100dvh - 180px));
   width: min(100%, 420px);
   max-width: 100%;
   max-height: min(72vh, calc(100dvh - 180px));
@@ -131,8 +132,8 @@
   box-shadow: var(--ast-shadow-open);
   overflow: hidden;
   transition:
-    border-radius 0.16s cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 0.16s ease;
+    border-radius 0.12s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.12s ease;
 }
 
 /* Open/expanding native bottom pill renders out of document flow as an upward
@@ -145,18 +146,117 @@
   right: 0;
   margin-inline: auto;
   z-index: 30;
+  isolation: isolate;
   max-width: calc(100% - (var(--t3-np-pad-x) * 2));
   max-height: min(72vh, calc(100dvh - 180px));
+}
+
+/* Two-stage choreography (mo-3k8x96):
+   Open  -> Stage 1: expand sideways outward from centre (is-opening-x, 120ms)
+            Panel stays collapsed (max-height: 0) so the shell box does NOT cut into transcript above it.
+            Stage 2: expand upward from bottom centre (is-opening-y, 120ms)
+   Close -> Stage 1: collapse downward to the bar (is-closing-y, 120ms)
+            Stage 2: collapse horizontally back to centre (is-closing-x, 120ms) */
+.t3-native-bottom-pill .ast-shell.is-opening-x {
+  animation: ast-expand-x 120ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.t3-native-bottom-pill .ast-shell.is-opening-x > .ast-panel {
+  animation: none;
+  pointer-events: none;
+  opacity: 0;
+  max-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  border-bottom-width: 0;
+  overflow: hidden;
+  transform-origin: bottom center;
+  transform: scaleY(0.001);
+}
+
+.t3-native-bottom-pill .ast-shell.is-opening-y > .ast-panel {
+  animation: ast-expand-y 120ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  max-height: var(--ast-expand-max-height, min(72vh, calc(100dvh - 180px)));
+  transform-origin: bottom center;
+  overflow: hidden;
 }
 
 .t3-native-bottom-pill .ast-shell.is-collapsing > .ast-panel {
   animation: none;
   pointer-events: none;
+  max-height: var(--ast-collapse-height, var(--ast-expand-max-height, 208px));
+  overflow: hidden;
+  transform-origin: bottom center;
+  transition: none;
+}
+
+.t3-native-bottom-pill .ast-shell.is-collapsing.is-closing-y > .ast-panel {
+  animation: ast-collapse-y 120ms cubic-bezier(0.4, 0, 1, 1) both;
+  max-height: var(--ast-collapse-height, var(--ast-expand-max-height, 208px));
+  transition: none;
+}
+
+.t3-native-bottom-pill .ast-shell.is-collapsing.is-closing-x {
+  animation: ast-collapse-x 120ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+.t3-native-bottom-pill .ast-shell.is-collapsing.is-closing-x > .ast-panel {
+  animation: none;
   opacity: 0;
-  transform: translate3d(0, 6px, 0);
-  transition:
-    opacity 0.12s ease-in,
-    transform 0.14s cubic-bezier(0.4, 0, 1, 1);
+  max-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  border-bottom-width: 0;
+  transition: none;
+}
+
+@keyframes ast-expand-x {
+  from {
+    clip-path: inset(0 28% 0 28% round 999px);
+  }
+  to {
+    clip-path: inset(0 0% 0 0% round var(--ast-rad-box));
+  }
+}
+
+@keyframes ast-expand-y {
+  from {
+    opacity: 0;
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    max-height: var(--ast-expand-max-height, min(72vh, calc(100dvh - 180px)));
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ast-collapse-y {
+  from {
+    opacity: 1;
+    max-height: var(--ast-collapse-height, var(--ast-expand-max-height, 208px));
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    border-bottom-width: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+}
+
+@keyframes ast-collapse-x {
+  from {
+    clip-path: inset(0 0% 0 0% round var(--ast-rad-box));
+  }
+  to {
+    clip-path: inset(0 28% 0 28% round 999px);
+  }
 }
 
 .t3-native-bottom-pill .ast-shell.is-wide {
@@ -179,6 +279,7 @@
 
 /* Size the Working list to its rows. Keep the wider editor layout. */
 .t3-native-bottom-pill .ast-shell.is-working-list {
+  --ast-expand-max-height: 208px;
   width: fit-content;
   max-width: min(420px, calc(100% - (var(--t3-np-pad-x) * 2)));
 }
@@ -206,9 +307,19 @@
   gap: 4px;
   overflow-y: hidden;
   overflow-x: clip;
+  transform-origin: bottom center;
+}
+
+.t3-native-bottom-pill .ast-tabs-wrap {
+  position: relative;
+  z-index: 2;
+  background: var(--ast-card);
+  min-width: 0;
+  overflow-x: clip;
 }
 
 .t3-native-bottom-pill .ast-panel.is-fixed-h {
+  --ast-expand-max-height: 208px;
   height: 208px;
 }
 
@@ -229,17 +340,24 @@
 }
 
 .t3-native-bottom-pill .ast-panel.is-fade {
-  animation: ast-fade-in 0.16s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: ast-fade-in 120ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Keep opacity smoothly at 1 once revealed by two-stage open (no opacity-0 flash). */
+.t3-native-bottom-pill .ast-shell[data-pill-stage="open"] > .ast-panel.is-fade,
+.t3-native-bottom-pill .ast-shell[data-pill-stage="closed"] > .ast-panel.is-fade {
+  animation: none;
+  opacity: 1;
 }
 
 @keyframes ast-fade-in {
   from {
     opacity: 0;
-    transform: translate3d(0, 5px, 0);
+    transform: scaleY(0.96);
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: scaleY(1);
   }
 }
 
@@ -559,7 +677,8 @@
 }
 
 /* Crisp 14px project icon badges with deterministic monogram fallback */
-.t3-native-bottom-pill .entity-icon {
+.t3-native-bottom-pill .entity-icon,
+.t3-np-proj-popover .entity-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -573,14 +692,17 @@
 }
 
 .t3-native-bottom-pill .entity-icon-xs,
-.t3-native-bottom-pill .ast-project-icon {
+.t3-native-bottom-pill .ast-project-icon,
+.t3-np-proj-popover .entity-icon-xs,
+.t3-np-proj-popover .ast-project-icon {
   width: 14px;
   height: 14px;
   font-size: 7.5px;
   letter-spacing: -0.02em;
 }
 
-.t3-native-bottom-pill .entity-icon-project:not(.has-image) {
+.t3-native-bottom-pill .entity-icon-project:not(.has-image),
+.t3-np-proj-popover .entity-icon-project:not(.has-image) {
   background: oklch(0.88 0.06 var(--badge-hue, 248));
   color: oklch(0.32 0.08 var(--badge-hue, 248));
 }
@@ -588,23 +710,30 @@
 :root.dark .t3-native-bottom-pill .entity-icon-project:not(.has-image),
 :root[data-theme="dark"] .t3-native-bottom-pill .entity-icon-project:not(.has-image),
 .dark .t3-native-bottom-pill .entity-icon-project:not(.has-image),
-[data-theme="dark"] .t3-native-bottom-pill .entity-icon-project:not(.has-image) {
+[data-theme="dark"] .t3-native-bottom-pill .entity-icon-project:not(.has-image),
+:root.dark .t3-np-proj-popover .entity-icon-project:not(.has-image),
+:root[data-theme="dark"] .t3-np-proj-popover .entity-icon-project:not(.has-image),
+.dark .t3-np-proj-popover .entity-icon-project:not(.has-image),
+[data-theme="dark"] .t3-np-proj-popover .entity-icon-project:not(.has-image) {
   background: oklch(0.32 0.07 var(--badge-hue, 248));
   color: oklch(0.88 0.06 var(--badge-hue, 248));
 }
 
-.t3-native-bottom-pill .entity-icon.has-image {
+.t3-native-bottom-pill .entity-icon.has-image,
+.t3-np-proj-popover .entity-icon.has-image {
   background: transparent;
 }
 
-.t3-native-bottom-pill .entity-icon img {
+.t3-native-bottom-pill .entity-icon img,
+.t3-np-proj-popover .entity-icon img {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
 }
 
-.t3-native-bottom-pill .entity-icon-glyph {
+.t3-native-bottom-pill .entity-icon-glyph,
+.t3-np-proj-popover .entity-icon-glyph {
   display: block;
   line-height: 1;
 }
@@ -3204,7 +3333,13 @@
 
 @media (prefers-reduced-motion: reduce) {
   .t3-native-bottom-pill .ast-shell,
+  .t3-native-bottom-pill .ast-shell.is-opening-x,
+  .t3-native-bottom-pill .ast-shell.is-opening-x > .ast-panel,
+  .t3-native-bottom-pill .ast-shell.is-opening-y > .ast-panel,
   .t3-native-bottom-pill .ast-shell.is-collapsing > .ast-panel,
+  .t3-native-bottom-pill .ast-shell.is-collapsing.is-closing-y > .ast-panel,
+  .t3-native-bottom-pill .ast-shell.is-collapsing.is-closing-x,
+  .t3-native-bottom-pill .ast-shell.is-collapsing.is-closing-x > .ast-panel,
   .t3-native-bottom-pill .ast-panel.is-fade,
   .t3-native-bottom-pill .ast-ring-arc,
   .t3-native-bottom-pill .ast-tab,
@@ -3216,6 +3351,7 @@
   .t3-native-bottom-pill .mo-composer-icon-btn {
     animation: none;
     transition: none;
+    clip-path: none;
   }
 }
 
@@ -3799,4 +3935,284 @@
     max-height: none;
     overflow: visible;
   }
+}
+
+/* ---- Option A: Inbox Compact Projects Popover Button (mo-3k7nfw) ---- */
+.t3-native-bottom-pill .t3-np-inbox-filter-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--ast-hair);
+}
+
+.t3-native-bottom-pill .t3-np-inbox-filter-title {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: clip;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ast-text);
+}
+
+.t3-native-bottom-pill .t3-np-proj-btn-wrap {
+  position: relative;
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .t3-np-proj-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  max-width: 160px;
+  min-width: 0;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--ast-hair-strong);
+  background: var(--ast-soft);
+  color: var(--ast-sec);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.t3-native-bottom-pill .t3-np-proj-btn:hover,
+.t3-native-bottom-pill .t3-np-proj-btn.is-open {
+  background: var(--ast-fill);
+  color: var(--ast-text);
+}
+
+.t3-native-bottom-pill .t3-np-proj-btn.is-active {
+  border-color: color-mix(in srgb, var(--ast-blue) 55%, var(--ast-hair));
+  background: color-mix(in srgb, var(--ast-blue) 14%, var(--ast-soft));
+  color: var(--ast-text);
+}
+
+.t3-native-bottom-pill .t3-np-proj-btn-label {
+  min-width: 0;
+  overflow-x: clip;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.t3-native-bottom-pill .t3-np-proj-btn-caret {
+  flex: 0 0 auto;
+  font-size: 9px;
+  opacity: 0.75;
+}
+
+.t3-np-proj-popover {
+  /* Self-contained theme variables so portaled popover renders cleanly on document.body */
+  color-scheme: light;
+  --ast-card: var(--bg-elevated, var(--card, var(--background, #ffffff)));
+  --ast-text: var(--text, var(--foreground, #18181b));
+  --ast-sec: color-mix(in srgb, var(--ast-text) 78%, var(--ast-card));
+  --ast-muted: var(--text-muted, var(--muted-foreground, #71717a));
+  --ast-soft: var(--surface-2, var(--secondary, var(--muted, color-mix(in srgb, var(--ast-card) 94%, var(--ast-text) 6%))));
+  --ast-fill: var(--bg-hover, var(--accent, var(--muted, var(--secondary, color-mix(in srgb, var(--ast-text) 6%, var(--ast-card))))));
+  --ast-hair: var(--border, #e4e4e7);
+  --ast-hair-strong: color-mix(in srgb, var(--ast-text) 20%, var(--ast-card));
+  --ast-blue: var(--info, #2563eb);
+  --ast-shadow-open: var(--shadow-2, 0 12px 30px rgba(0, 0, 0, 0.16));
+  --ast-font: var(
+    --font-sans,
+    var(--font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif)
+  );
+
+  position: fixed;
+  z-index: 2147483000;
+  width: min(296px, calc(100vw - 16px));
+  max-height: 290px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--ast-hair-strong);
+  background: var(--ast-card);
+  color: var(--ast-text);
+  font-family: var(--ast-font);
+  font-size: 12px;
+  line-height: 1.4;
+  box-shadow: var(--ast-shadow-open);
+  box-sizing: border-box;
+  min-width: 0;
+  overflow-x: clip;
+  overflow-y: hidden;
+}
+
+:root.dark .t3-np-proj-popover,
+:root[data-theme="dark"] .t3-np-proj-popover,
+.dark .t3-np-proj-popover,
+[data-theme="dark"] .t3-np-proj-popover {
+  color-scheme: dark;
+  --ast-card: var(--bg-elevated, var(--card, var(--background, #18181b)));
+  --ast-text: var(--text, var(--foreground, #f4f4f5));
+  --ast-sec: color-mix(in srgb, var(--ast-text) 78%, var(--ast-card));
+  --ast-muted: var(--text-muted, var(--muted-foreground, #a1a1aa));
+  --ast-soft: var(--surface-2, var(--secondary, var(--muted, color-mix(in srgb, var(--ast-card) 82%, #000000 18%))));
+  --ast-fill: var(--bg-hover, var(--accent, var(--muted, var(--secondary, color-mix(in srgb, var(--ast-text) 8%, var(--ast-card))))));
+  --ast-hair: var(--border, #27272a);
+  --ast-hair-strong: color-mix(in srgb, var(--ast-text) 22%, var(--ast-card));
+  --ast-blue: var(--info, #6ea4f4);
+}
+
+.t3-np-proj-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  flex: none;
+}
+
+.t3-np-proj-pop-title {
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ast-muted);
+  overflow-wrap: anywhere;
+}
+
+.t3-np-proj-pop-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.t3-np-proj-lang-select {
+  height: 22px;
+  max-width: 132px;
+  padding: 0 4px;
+  border-radius: 6px;
+  border: 1px solid var(--ast-hair);
+  background: var(--ast-soft);
+  color: var(--ast-text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+}
+
+.t3-np-proj-lang-select:hover,
+.t3-np-proj-lang-select:focus {
+  border-color: color-mix(in srgb, var(--ast-blue) 55%, var(--ast-hair));
+}
+
+.t3-np-proj-clear-btn {
+  border: none;
+  background: transparent;
+  color: var(--ast-muted);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.t3-np-proj-clear-btn:hover:not(:disabled) {
+  background: var(--ast-fill);
+  color: var(--ast-text);
+}
+
+.t3-np-proj-clear-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.t3-np-proj-search {
+  width: 100%;
+  min-width: 0;
+  flex: none;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--ast-hair);
+  background: var(--ast-soft);
+  color: var(--ast-text);
+  font-size: 12px;
+  box-sizing: border-box;
+  outline: none;
+}
+
+.t3-np-proj-search:focus {
+  border-color: color-mix(in srgb, var(--ast-blue) 60%, var(--ast-hair));
+}
+
+.t3-np-proj-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 200px;
+  overflow-y: auto;
+  overflow-x: clip;
+}
+
+.t3-np-proj-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 5px 6px;
+  border-radius: 7px;
+  cursor: pointer;
+  color: var(--ast-sec);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.t3-np-proj-row:hover {
+  background: var(--ast-fill);
+  color: var(--ast-text);
+}
+
+.t3-np-proj-row.is-selected {
+  background: color-mix(in srgb, var(--ast-blue) 12%, var(--ast-soft));
+  color: var(--ast-text);
+}
+
+.t3-np-proj-check {
+  flex: 0 0 auto;
+  margin: 0;
+  accent-color: var(--ast-blue);
+  cursor: pointer;
+}
+
+.t3-np-proj-label {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: clip;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.t3-np-proj-count {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ast-muted);
+  padding: 0 4px;
+}
+
+.t3-np-proj-empty {
+  padding: 10px 6px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--ast-muted);
+  overflow-wrap: anywhere;
 }

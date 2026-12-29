@@ -106,6 +106,21 @@ import {
   subscribeOpenPillItem,
   subscribeTranscriptJump,
 } from "./transcript-cards.mjs";
+import {
+  INBOX_FILTER_LOCALE_OPTIONS,
+  buildInboxProjectCatalog,
+  filterInboxProjectsByQuery,
+  getInboxFilterStrings,
+  isInboxFilterScope,
+  matchesSelectedProjects,
+  readPersistedInboxFilterLocale,
+  readPersistedInboxProjectFilter,
+  resolveInboxFilterLocale,
+  resolveStrictCanonicalProjectIconUrl,
+  toggleSelectedProjectKey,
+  writePersistedInboxFilterLocale,
+  writePersistedInboxProjectFilter,
+} from "./inbox-project-filter.mjs";
 
 export {
   DEFAULT_DURATION_STOPS_SECS,
@@ -6219,7 +6234,23 @@ function resolveIssueThreadLabel(issue, threadTitles = {}, fallbackThreadTitle =
   return null;
 }
 
-const PANEL_TRANSITION_FALLBACK_MS = 180;
+export const PILL_STAGE_DURATION_MS = 120;
+const PANEL_TRANSITION_FALLBACK_MS = PILL_STAGE_DURATION_MS * 2 + 20;
+
+export function nextPillChoreographyStage(stage, direction) {
+  if (direction === "open") {
+    if (stage === "opening-x") return "opening-y";
+    if (stage === "opening-y") return "open";
+    return "opening-x";
+  }
+  if (direction === "close") {
+    if (stage === "opening-x") return "closing-x";
+    if (stage === "closing-y") return "closing-x";
+    if (stage === "closing-x") return "closed";
+    return "closing-y";
+  }
+  return "closed";
+}
 
 function prefersReducedMotion() {
   try {
@@ -6691,6 +6722,8 @@ export function selectDefaultPillTab({
   waitingCount = 0,
   currentThreadRunning = false,
   hasOpenDetail = false,
+  unfilteredApprovalCount = null,
+  unfilteredQuestionCount = null,
 } = {}) {
   const effectiveActiveCount = activeCount > 0 ? activeCount : (currentThreadRunning ? 1 : 0);
   const counts = {
@@ -6699,11 +6732,21 @@ export function selectDefaultPillTab({
     own: effectiveActiveCount,
     waiting: waitingCount,
   };
-  if (currentTab && (hasOpenDetail || counts[currentTab] > 0)) return currentTab;
+  const unfilteredCounts = {
+    approval: unfilteredApprovalCount ?? approvalCount,
+    input: unfilteredQuestionCount ?? questionCount,
+    own: effectiveActiveCount,
+    waiting: waitingCount,
+  };
+  if (currentTab && (hasOpenDetail || counts[currentTab] > 0 || unfilteredCounts[currentTab] > 0)) {
+    return currentTab;
+  }
   if (approvalCount > 0) return "approval";
   if (questionCount > 0) return "input";
   if (effectiveActiveCount > 0) return "own";
   if (waitingCount > 0) return "waiting";
+  if (unfilteredCounts.approval > 0) return "approval";
+  if (unfilteredCounts.input > 0) return "input";
   return currentTab ?? "input";
 }
 
@@ -6819,9 +6862,134 @@ export function NativeBottomPill({
 
   const chatKey = context.chatKey ?? null;
   const scope = context.scope ?? "thread";
+  const isInboxPill = isInboxFilterScope(scope);
   const projectKey = context.projectKey ?? null;
   const threadId = context.threadId ?? null;
   const environmentId = context.environmentId ?? null;
+
+  const getInboxFilterStorage = () => {
+    try {
+      if (typeof window !== "undefined" && window.localStorage) return window.localStorage;
+    } catch {
+      // Ignore restricted localStorage access.
+    }
+    return null;
+  };
+  const [inboxSelectedProjects, setInboxSelectedProjects] = useState(() => (
+    isInboxPill ? readPersistedInboxProjectFilter(getInboxFilterStorage()) : []
+  ));
+  const [inboxProjectPopoverOpen, setInboxProjectPopoverOpen] = useState(false);
+  const [inboxProjectSearchQuery, setInboxProjectSearchQuery] = useState("");
+  const [inboxProjectPopoverStyle, setInboxProjectPopoverStyle] = useState(null);
+  const inboxProjectBtnRef = useRef(null);
+  const inboxProjectPopoverRef = useRef(null);
+  const [inboxFilterLocale, setInboxFilterLocale] = useState(() => {
+    const browserLocale = typeof globalThis.document?.documentElement?.lang === "string" && globalThis.document.documentElement.lang.trim()
+      ? globalThis.document.documentElement.lang
+      : (typeof globalThis.navigator?.language === "string" ? globalThis.navigator.language : "en-GB");
+    return readPersistedInboxFilterLocale(getInboxFilterStorage(), browserLocale);
+  });
+  const inboxFilterStrings = getInboxFilterStrings(inboxFilterLocale);
+  const inboxSelectedProjectSet = useMemoHook(
+    () => (isInboxPill ? new Set(inboxSelectedProjects) : new Set()),
+    [isInboxPill, inboxSelectedProjects],
+  );
+  const hasActiveInboxProjectFilter = isInboxPill && inboxSelectedProjectSet.size > 0;
+  useEffect(() => {
+    if (!isInboxPill) {
+      setInboxProjectPopoverOpen(false);
+      setInboxProjectSearchQuery("");
+      return;
+    }
+    setInboxSelectedProjects(readPersistedInboxProjectFilter(getInboxFilterStorage()));
+  }, [isInboxPill]);
+  useEffect(() => {
+    if (!inboxProjectPopoverOpen) {
+      setInboxProjectPopoverStyle(null);
+      return undefined;
+    }
+    const updatePosition = () => {
+      const btn = inboxProjectBtnRef.current;
+      const win = globalThis.window;
+      if (!btn || typeof btn.getBoundingClientRect !== "function" || !win) return;
+      const rect = btn.getBoundingClientRect();
+      const vw = Number(win.innerWidth) || 1280;
+      const vh = Number(win.innerHeight) || 720;
+      const pad = 8;
+      const gap = 6;
+      const width = Math.max(200, Math.min(296, vw - pad * 2));
+      const desiredMaxH = 290;
+      const spaceBelow = vh - rect.bottom - gap - pad;
+      const spaceAbove = rect.top - gap - pad;
+      const placeAbove = spaceBelow < 180 && spaceAbove > spaceBelow;
+      const maxHeight = Math.max(120, Math.min(desiredMaxH, placeAbove ? spaceAbove : spaceBelow));
+      const left = Math.max(pad, Math.min(rect.right - width, vw - width - pad));
+      if (placeAbove) {
+        setInboxProjectPopoverStyle({
+          position: "fixed",
+          bottom: `${Math.max(pad, vh - rect.top + gap)}px`,
+          left: `${left}px`,
+          width: `${width}px`,
+          maxHeight: `${maxHeight}px`,
+        });
+      } else {
+        setInboxProjectPopoverStyle({
+          position: "fixed",
+          top: `${Math.max(pad, rect.bottom + gap)}px`,
+          left: `${left}px`,
+          width: `${width}px`,
+          maxHeight: `${maxHeight}px`,
+        });
+      }
+    };
+    updatePosition();
+    const doc = globalThis.document;
+    const win = globalThis.window;
+    const onPointerDown = (event) => {
+      const target = event?.target ?? null;
+      if (!target) return;
+      if (inboxProjectPopoverRef.current?.contains?.(target)) return;
+      if (inboxProjectBtnRef.current?.contains?.(target)) return;
+      setInboxProjectPopoverOpen(false);
+    };
+    const onKeyDown = (event) => {
+      if (event?.key !== "Escape") return;
+      event?.preventDefault?.();
+      event?.stopPropagation?.();
+      setInboxProjectPopoverOpen(false);
+      inboxProjectBtnRef.current?.focus?.();
+    };
+    const onScrollOrResize = () => updatePosition();
+    doc?.addEventListener?.("pointerdown", onPointerDown, true);
+    doc?.addEventListener?.("keydown", onKeyDown, true);
+    win?.addEventListener?.("resize", onScrollOrResize);
+    win?.addEventListener?.("scroll", onScrollOrResize, true);
+    return () => {
+      doc?.removeEventListener?.("pointerdown", onPointerDown, true);
+      doc?.removeEventListener?.("keydown", onKeyDown, true);
+      win?.removeEventListener?.("resize", onScrollOrResize);
+      win?.removeEventListener?.("scroll", onScrollOrResize, true);
+    };
+  }, [inboxProjectPopoverOpen]);
+  const handleToggleInboxProject = useCallback((projKey, event) => {
+    event?.stopPropagation?.();
+    setInboxSelectedProjects((prev) => {
+      const next = toggleSelectedProjectKey(prev, projKey);
+      writePersistedInboxProjectFilter(getInboxFilterStorage(), next);
+      return next;
+    });
+  }, []);
+  const handleClearInboxProjects = useCallback((event) => {
+    event?.stopPropagation?.();
+    setInboxSelectedProjects([]);
+    writePersistedInboxProjectFilter(getInboxFilterStorage(), []);
+  }, []);
+  const handleSelectInboxFilterLocale = useCallback((nextLocale, event) => {
+    event?.stopPropagation?.();
+    const resolved = resolveInboxFilterLocale(nextLocale);
+    setInboxFilterLocale(resolved);
+    writePersistedInboxFilterLocale(getInboxFilterStorage(), resolved);
+  }, []);
 
   const effectiveVoiceDockStore = explicitVoiceDockStore ?? getVoiceDockStore();
   const effectiveAttentionStore = explicitAttentionStore ?? getWidgetAttentionStore();
@@ -7068,6 +7236,8 @@ export function NativeBottomPill({
   const [retrying, setRetrying] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [isCollapsing, setIsCollapsing] = useState(false);
+  const [motionStage, setMotionStage] = useState("closed");
+  const motionTimerRef = useRef(null);
 
   const fileInputRef = useRef(null);
   const composerTextareaRef = useRef(null);
@@ -8095,9 +8265,37 @@ export function NativeBottomPill({
   // Keep the last panel mounted during its exit transition.
   const shellRef = useRef(null);
   const prevExpandedRef = useRef(null);
+  const prevChatKeyForMotionRef = useRef(chatKey);
   const skipNextTransitionRef = useRef(false);
   const lastOpenTabRef = useRef(null);
   const lastOpenIsWideRef = useRef(false);
+  const lastOpenPanelHeightRef = useRef(0);
+
+  const measureOpenPanelHeight = useCallback(() => {
+    const shell = shellRef.current;
+    const panel = shell?.querySelector?.(".ast-panel");
+    if (!panel) return 0;
+    const rectHeight = panel.getBoundingClientRect?.().height || 0;
+    const offsetHeight = panel.offsetHeight || 0;
+    return Math.ceil(rectHeight || offsetHeight || 0);
+  }, []);
+
+  const lockPreCloseHeight = useCallback(() => {
+    const shell = shellRef.current;
+    if (!shell) return 0;
+    if (motionStage === "opening-x") {
+      shell.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
+      return 0;
+    }
+    const measured = measureOpenPanelHeight();
+    const height = measured > 0 ? measured : lastOpenPanelHeightRef.current;
+    if (height > 0) {
+      lastOpenPanelHeightRef.current = height;
+      shell.style?.setProperty?.("--ast-collapse-height", `${height}px`);
+    }
+    return height;
+  }, [measureOpenPanelHeight, motionStage]);
 
   const recordResolvedCardStatus = useCallback((id, status, entryKey = null) => {
     if (!status) return;
@@ -8169,12 +8367,20 @@ export function NativeBottomPill({
       pendingSseRefreshRef.current = false;
       cachedMomentoScopeKeyRef.current = null;
       hasCachedMomentoItemsForScopeRef.current = false;
-      skipNextTransitionRef.current = true;
+      skipNextTransitionRef.current = false;
+      prevExpandedRef.current = false;
       lockedOpenTabRef.current = null;
       lastOpenTabRef.current = null;
       lastOpenIsWideRef.current = false;
+      if (motionTimerRef.current != null) {
+        clearTimeout(motionTimerRef.current);
+        motionTimerRef.current = null;
+      }
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
       const cachedForThread = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
       setIsCollapsing(false);
+      setMotionStage("closed");
       setExpanded(false);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
@@ -10237,6 +10443,87 @@ export function NativeBottomPill({
     return next;
   }, [scopedQuestionsAll, effectiveNowMs]);
 
+  // Strict canonical owner/repo icon resolver ONLY for the Inbox Projects popover.
+  // Never falls back to bare repo short names so orgA/app never collides with orgB/app.
+  const resolveStrictInboxProjectIconUrl = useCallback((projKey) => {
+    const ctx = contextRef.current ?? EMPTY_CONTEXT;
+    const rawUrl = resolveStrictCanonicalProjectIconUrl(
+      projKey,
+      [serverProjectIcons, ctx?.projectIcons, ctx?.projectIconUrls],
+      (url) => sanitizeProjectIconUrl(url, allowedIconOrigins),
+    );
+    if (!rawUrl || failedIconUrls.has(rawUrl)) return null;
+    if (isMomentoApiIconUrl(rawUrl) && typeof client?.fetchProjectIconDataUri === "function") {
+      if (Object.prototype.hasOwnProperty.call(resolvedIconDataUris, rawUrl)) {
+        const cached = resolvedIconDataUris[rawUrl];
+        if (!cached || failedIconUrls.has(cached)) return null;
+        return cached;
+      }
+      return null;
+    }
+    return rawUrl;
+  }, [serverProjectIcons, context?.projectIcons, context?.projectIconUrls, context?.projectIconsSignature, allowedIconOrigins, failedIconUrls, isMomentoApiIconUrl, client, resolvedIconDataUris]);
+
+  // Inbox-only derived project filter views. Underlying regularQuestions,
+  // momentoApprovals, and enrichedHostApprovals stay unfiltered so sidebar and
+  // thread attention counts are never mutated.
+  const inboxProjectCatalog = useMemoHook(() => {
+    if (!isInboxPill) return EMPTY_LIST;
+    const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+    const entries = [];
+    for (const q of regularQuestions) {
+      entries.push({
+        projectKey: q?.project_key ?? q?.project ?? null,
+        projectName: q?.project_name ?? q?.project_title ?? null,
+        tab: q?.kind === "sign_off" || q?.status === "ready_for_test" ? "ready_for_test" : "input",
+      });
+    }
+    for (const h of enrichedHostApprovals) {
+      entries.push({
+        projectKey: h?.projectKey ?? null,
+        projectName: h?.projectName ?? null,
+        tab: "approval",
+      });
+    }
+    for (const q of momentoApprovals) {
+      const meta = resolveApprovalMetadata(q, currentCtx);
+      entries.push({
+        projectKey: meta?.project?.projectKey ?? q?.project_key ?? q?.project ?? null,
+        projectName: meta?.project?.projectName ?? q?.project_name ?? null,
+        tab: "approval",
+      });
+    }
+    return buildInboxProjectCatalog(entries, {
+      selectedKeys: inboxSelectedProjects,
+      resolveIconUrl: resolveStrictInboxProjectIconUrl,
+      sanitizeIconUrl: (url) => sanitizeProjectIconUrl(url, allowedIconOrigins),
+    });
+  }, [isInboxPill, regularQuestions, enrichedHostApprovals, momentoApprovals, context, inboxSelectedProjects, resolveStrictInboxProjectIconUrl, allowedIconOrigins]);
+
+  const filteredInboxProjectCatalog = useMemoHook(
+    () => filterInboxProjectsByQuery(inboxProjectCatalog, inboxProjectSearchQuery),
+    [inboxProjectCatalog, inboxProjectSearchQuery],
+  );
+
+  const visibleRegularQuestions = useMemoHook(() => {
+    if (!hasActiveInboxProjectFilter) return regularQuestions;
+    return regularQuestions.filter((q) => matchesSelectedProjects(q?.project_key ?? q?.project ?? null, inboxSelectedProjectSet));
+  }, [hasActiveInboxProjectFilter, regularQuestions, inboxSelectedProjectSet]);
+
+  const visibleEnrichedHostApprovals = useMemoHook(() => {
+    if (!hasActiveInboxProjectFilter) return enrichedHostApprovals;
+    return enrichedHostApprovals.filter((h) => matchesSelectedProjects(h?.projectKey ?? null, inboxSelectedProjectSet));
+  }, [hasActiveInboxProjectFilter, enrichedHostApprovals, inboxSelectedProjectSet]);
+
+  const visibleMomentoApprovals = useMemoHook(() => {
+    if (!hasActiveInboxProjectFilter) return momentoApprovals;
+    const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+    return momentoApprovals.filter((q) => {
+      const meta = resolveApprovalMetadata(q, currentCtx);
+      return matchesSelectedProjects(meta?.project?.projectKey ?? q?.project_key ?? q?.project ?? null, inboxSelectedProjectSet);
+    });
+  }, [hasActiveInboxProjectFilter, momentoApprovals, context, inboxSelectedProjectSet]);
+
   // When an open approval crosses its expires_at boundary while the pill is open,
   // immediately clear any corresponding sidebar attention entry so no ghost badge lingers.
   const clearedExpiredApprovalIdsRef = useRef(new Set());
@@ -10443,27 +10730,30 @@ export function NativeBottomPill({
   }
   const workingRows = hostWork.length ? [...hostWork, ...activeTasks] : activeTasks;
 
-  const hostApprovalCount = enrichedHostApprovals.length;
-  const questionCount = regularQuestions.length;
-  const approvalCount = hostApprovalCount + momentoApprovals.length;
+  const hostApprovalCount = visibleEnrichedHostApprovals.length;
+  const questionCount = visibleRegularQuestions.length;
+  const approvalCount = hostApprovalCount + visibleMomentoApprovals.length;
+  const unfilteredQuestionCount = regularQuestions.length;
+  const unfilteredApprovalCount = enrichedHostApprovals.length + momentoApprovals.length;
   const activeCount = activeTasks.length;
   const waitingCount = waitingTasks.length;
   const totalCount = questionCount + approvalCount + activeCount + waitingCount;
-  const hasMomentoItems = questionCount > 0 || momentoApprovals.length > 0 || activeCount > 0 || waitingCount > 0;
+  const unfilteredTotalCount = unfilteredQuestionCount + unfilteredApprovalCount + activeCount + waitingCount;
+  const hasMomentoItems = unfilteredQuestionCount > 0 || momentoApprovals.length > 0 || activeCount > 0 || waitingCount > 0;
   hasMomentoItemsRef.current = hasMomentoItems;
   if (cachedMomentoScopeKeyRef.current === refreshScopeKey) {
     hasCachedMomentoItemsForScopeRef.current = hasMomentoItems;
   }
   const isMomentoUnavailable = Boolean(effectiveLoadError) && !hasMomentoItems;
-  const isDegradedOnly = isMomentoUnavailable && hostApprovalCount === 0 && !isCurrentThreadActive;
-  const isVisible = totalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(effectiveLoadError);
+  const isDegradedOnly = isMomentoUnavailable && enrichedHostApprovals.length === 0 && !isCurrentThreadActive;
+  const isVisible = unfilteredTotalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(effectiveLoadError);
   const effectiveExpanded = isDegradedOnly ? false : expanded;
 
   useEffect(() => {
-    if ((isDegradedOnly || (!totalCount && !isCurrentThreadActive && questionsLoaded)) && expanded) {
+    if ((isDegradedOnly || (!unfilteredTotalCount && !isCurrentThreadActive && questionsLoaded)) && expanded) {
       setExpanded(false);
     }
-  }, [isDegradedOnly, expanded, totalCount, isCurrentThreadActive, questionsLoaded]);
+  }, [isDegradedOnly, expanded, unfilteredTotalCount, isCurrentThreadActive, questionsLoaded]);
 
   // Never let incoming approvals or new questions steal focus/tab away from an
   // already-open popover tab or open question/approval detail (mo-58bvcr).
@@ -10495,6 +10785,8 @@ export function NativeBottomPill({
     waitingCount,
     currentThreadRunning: Boolean(isCurrentThreadActive),
     hasOpenDetail: Boolean(detailPinnedTab),
+    unfilteredApprovalCount: hasActiveInboxProjectFilter ? unfilteredApprovalCount : null,
+    unfilteredQuestionCount: hasActiveInboxProjectFilter ? unfilteredQuestionCount : null,
   });
   useEffect(() => {
     // Keep the fallback tab stable if the last item disappears and later returns.
@@ -11075,40 +11367,170 @@ export function NativeBottomPill({
     };
   }, [effectiveExpanded, expandedInputId, activeStep, draftsByQuestionId]);
 
-  // The panel alone animates. Never translate, fade or resize the bottom controls.
+  // Track the live rendered panel height while open so close always collapses
+  // from the exact pre-close pixel height (mo-3k8x96).
+  useLayoutEffectHook(() => {
+    if (!effectiveExpanded || motionStage !== "open") return undefined;
+    const measured = measureOpenPanelHeight();
+    if (measured > 0) {
+      lastOpenPanelHeightRef.current = measured;
+    }
+    return undefined;
+  }, [
+    effectiveExpanded,
+    motionStage,
+    effectiveTab,
+    expandedInputId,
+    expandedApprovalKey,
+    taskSelection,
+    measureOpenPanelHeight,
+  ]);
+
+  // Two-stage open/close choreography (mo-3k8x96):
+  // Open:  opening-x (horizontal outward) -> opening-y (vertical upward) -> open
+  // Close: closing-y (vertical downward) -> closing-x (horizontal inward) -> closed
+  // Rapid toggling clears the in-flight timer and transitions cleanly without sticking.
   useLayoutEffectHook(() => {
     const wasExpanded = prevExpandedRef.current;
+    const threadChanged = prevChatKeyForMotionRef.current !== chatKey;
+    prevChatKeyForMotionRef.current = chatKey;
     prevExpandedRef.current = effectiveExpanded;
     const skip = skipNextTransitionRef.current;
     skipNextTransitionRef.current = false;
-    const panel = shellRef.current?.querySelector?.(".ast-panel");
-    if (!wasExpanded || effectiveExpanded || skip || !isVisible || !panel || prefersReducedMotion()) {
+    if (motionTimerRef.current != null) {
+      clearTimeout(motionTimerRef.current);
+      motionTimerRef.current = null;
+    }
+    if (threadChanged) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
       setIsCollapsing(false);
+      setMotionStage(effectiveExpanded ? "open" : "closed");
       return undefined;
     }
-
-    setIsCollapsing(true);
-    const finish = () => setIsCollapsing(false);
-    const onEnd = (event) => {
-      if (event.target === panel && event.propertyName === "transform") finish();
-    };
-    panel.addEventListener("transitionend", onEnd);
-    const fallback = setTimeout(finish, PANEL_TRANSITION_FALLBACK_MS);
-    return () => {
-      clearTimeout(fallback);
-      panel.removeEventListener("transitionend", onEnd);
-    };
+    if (!isVisible || skip || prefersReducedMotion()) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
+      setIsCollapsing(false);
+      setMotionStage(effectiveExpanded ? "open" : "closed");
+      return undefined;
+    }
+    if (effectiveExpanded && !wasExpanded) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
+      setIsCollapsing(false);
+      setMotionStage("opening-x");
+      const toVertical = () => {
+        setMotionStage("opening-y");
+        motionTimerRef.current = setTimeout(() => {
+          motionTimerRef.current = null;
+          setMotionStage("open");
+        }, PILL_STAGE_DURATION_MS);
+      };
+      motionTimerRef.current = setTimeout(toVertical, PILL_STAGE_DURATION_MS);
+      return () => {
+        if (motionTimerRef.current != null) {
+          clearTimeout(motionTimerRef.current);
+          motionTimerRef.current = null;
+        }
+      };
+    }
+    if (!effectiveExpanded && wasExpanded) {
+      const panel = shellRef.current?.querySelector?.(".ast-panel");
+      if (!panel) {
+        shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+        lastOpenPanelHeightRef.current = 0;
+        setIsCollapsing(false);
+        setMotionStage("closed");
+        return undefined;
+      }
+      if (motionStage === "opening-x") {
+        // Panel has not expanded vertically yet; skip closing-y so we never
+        // lock natural height or flash the panel at full opacity (mo-3k8x96).
+        shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+        lastOpenPanelHeightRef.current = 0;
+        setIsCollapsing(true);
+        setMotionStage("closing-x");
+        motionTimerRef.current = setTimeout(() => {
+          motionTimerRef.current = null;
+          setIsCollapsing(false);
+          setMotionStage("closed");
+        }, PILL_STAGE_DURATION_MS);
+        return () => {
+          if (motionTimerRef.current != null) {
+            clearTimeout(motionTimerRef.current);
+            motionTimerRef.current = null;
+          }
+        };
+      }
+      // Lock the panel's pre-close rendered height (captured synchronously before
+      // .is-collapsing applied, falling back to the live open height ref) so
+      // ast-collapse-y collapses monotonically with zero jump or snap (mo-3k8x96).
+      const lockedCssValue = shellRef.current?.style?.getPropertyValue?.("--ast-collapse-height")?.trim() ?? "";
+      const lockedNumeric = lockedCssValue.endsWith("px") ? Math.ceil(Number.parseFloat(lockedCssValue) || 0) : 0;
+      const measuredHeight = lockedNumeric > 0
+        ? lockedNumeric
+        : (lastOpenPanelHeightRef.current > 0
+          ? lastOpenPanelHeightRef.current
+          : Math.ceil(panel.getBoundingClientRect?.().height || panel.offsetHeight || 0));
+      if (measuredHeight > 0) {
+        lastOpenPanelHeightRef.current = measuredHeight;
+        shellRef.current?.style?.setProperty?.("--ast-collapse-height", `${measuredHeight}px`);
+      }
+      setIsCollapsing(true);
+      setMotionStage("closing-y");
+      const toHorizontal = () => {
+        setMotionStage("closing-x");
+        motionTimerRef.current = setTimeout(() => {
+          motionTimerRef.current = null;
+          shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+          lastOpenPanelHeightRef.current = 0;
+          setIsCollapsing(false);
+          setMotionStage("closed");
+        }, PILL_STAGE_DURATION_MS);
+      };
+      const onEnd = (event) => {
+        if (event.target === panel && event.propertyName === "transform") {
+          if (motionTimerRef.current != null) {
+            clearTimeout(motionTimerRef.current);
+            motionTimerRef.current = null;
+          }
+          toHorizontal();
+        }
+      };
+      panel.addEventListener("transitionend", onEnd);
+      motionTimerRef.current = setTimeout(toHorizontal, PILL_STAGE_DURATION_MS);
+      return () => {
+        if (motionTimerRef.current != null) {
+          clearTimeout(motionTimerRef.current);
+          motionTimerRef.current = null;
+        }
+        panel.removeEventListener("transitionend", onEnd);
+      };
+    }
+    if (!effectiveExpanded && !wasExpanded) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
+      setIsCollapsing(false);
+      setMotionStage("closed");
+    }
+    return undefined;
   }, [effectiveExpanded, isVisible, chatKey]);
 
-  // Clear detail selection once collapsed and no longer holding open for exit animation
-  // (covers reduced-motion and non-animated collapse paths while preserving smooth collapse).
+  // Clear detail selection ONLY once collapsed and the close animation has completed
+  // (covers reduced-motion and non-animated collapse paths while keeping the open
+  // detail mounted throughout closing-y / closing-x so the list never swaps in mid-collapse).
   useEffect(() => {
-    if (!effectiveExpanded && !isCollapsing) {
+    const closeAnimationActive = isCollapsing
+      || motionTimerRef.current != null
+      || motionStage === "closing-y"
+      || motionStage === "closing-x";
+    if (!effectiveExpanded && !closeAnimationActive) {
       setTaskSelection(null);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
     }
-  }, [effectiveExpanded, isCollapsing]);
+  }, [effectiveExpanded, isCollapsing, motionStage]);
 
   // Direct-open handler for specific transcript cards and sidebar "needs you" jumps (mo-ehbysv).
   // Tab/counter clicks MUST remain strictly list-first per AGENTS.md; only clicking
@@ -11133,7 +11555,14 @@ export function NativeBottomPill({
     const collapseImmediatelyWithoutFlash = () => {
       skipNextTransitionRef.current = true;
       lastOpenTabRef.current = null;
+      lastOpenPanelHeightRef.current = 0;
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      if (motionTimerRef.current != null) {
+        clearTimeout(motionTimerRef.current);
+        motionTimerRef.current = null;
+      }
       setIsCollapsing(false);
+      setMotionStage("closed");
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
       lockedOpenTabRef.current = null;
@@ -11383,16 +11812,19 @@ export function NativeBottomPill({
   }, [openThread, resolveThreadId]);
 
   const handleSelectTab = useCallback((tab, event) => {
-    setTaskSelection(null);
+    setInboxProjectPopoverOpen(false);
+    setInboxProjectSearchQuery("");
     stopEvent(event);
     setApprovalError(null);
     if (effectiveExpanded && effectiveTab === tab) {
-      // Preserve detail selection until collapse finishes so the shell animates
-      // out from its current height without snapping to the compact list height.
+      // Lock the rendered panel height before .is-collapsing commits and keep
+      // detail selection mounted until collapse completes (mo-3k8x96).
+      lockPreCloseHeight();
       setExpanded(false);
     } else {
       // Binding universal list-first rule: opening or switching to any tab always
       // clears detail selection so the list view renders first.
+      setTaskSelection(null);
       pendingOpenTargetRef.current = null;
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
@@ -11400,22 +11832,25 @@ export function NativeBottomPill({
       setActiveTab(tab);
       setExpanded(true);
     }
-  }, [effectiveExpanded, effectiveTab]);
+  }, [effectiveExpanded, effectiveTab, lockPreCloseHeight]);
 
   const handleToggleExpanded = useCallback((event) => {
-    setTaskSelection(null);
+    setInboxProjectPopoverOpen(false);
+    setInboxProjectSearchQuery("");
     stopEvent(event);
     setApprovalError(null);
     if (!effectiveExpanded) {
+      setTaskSelection(null);
       lockedOpenTabRef.current = effectiveTab;
       setActiveTab(effectiveTab);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
       setExpanded(true);
     } else {
+      lockPreCloseHeight();
       setExpanded(false);
     }
-  }, [effectiveExpanded, effectiveTab]);
+  }, [effectiveExpanded, effectiveTab, lockPreCloseHeight]);
 
   const getDraftForQuestion = (question) => {
     if (!question?.id) return {};
@@ -12307,12 +12742,19 @@ export function NativeBottomPill({
       }
     }
     if (key === "Escape") {
+      if (inboxProjectPopoverOpen) {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        setInboxProjectPopoverOpen(false);
+        return;
+      }
       if (effectiveExpanded) {
         event?.preventDefault?.();
+        lockPreCloseHeight();
         setExpanded(false);
       }
     }
-  }, [lightbox, effectiveExpanded, handleSelectTab]);
+  }, [lightbox, inboxProjectPopoverOpen, effectiveExpanded, handleSelectTab, lockPreCloseHeight]);
 
   const handleContainerStopPropagation = useCallback((event) => {
     event?.stopPropagation?.();
@@ -12448,6 +12890,159 @@ export function NativeBottomPill({
     }, "paused-control")
     : null;
 
+  const renderInboxProjectsPopover = () => {
+    if (!isInboxPill || !inboxProjectPopoverOpen) return null;
+    const selectedCount = inboxSelectedProjects.length;
+    const clearLabel = selectedCount > 0
+      ? inboxFilterStrings.clearButtonCount(selectedCount)
+      : inboxFilterStrings.clearButton;
+    const activeLocaleCode = resolveInboxFilterLocale(inboxFilterLocale);
+    const popoverNode = jsx("div", {
+      ref: inboxProjectPopoverRef,
+      className: "t3-np-proj-popover",
+      role: "dialog",
+      "aria-label": inboxFilterStrings.popoverTitle,
+      "data-t3-pill-project-filter-popover": "true",
+      style: inboxProjectPopoverStyle ?? undefined,
+      onClick: (event) => event?.stopPropagation?.(),
+      onPointerDown: (event) => event?.stopPropagation?.(),
+      onMouseDown: (event) => event?.stopPropagation?.(),
+      onKeyDown: (event) => {
+        if (event?.key === "Escape") {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          setInboxProjectPopoverOpen(false);
+          inboxProjectBtnRef.current?.focus?.();
+        }
+      },
+      children: [
+        jsx("div", {
+          className: "t3-np-proj-pop-head",
+          children: [
+            jsx("span", { className: "t3-np-proj-pop-title", children: inboxFilterStrings.popoverTitle }, "ptitle"),
+            jsx("div", {
+              className: "t3-np-proj-pop-actions",
+              children: [
+                jsx("select", {
+                  className: "t3-np-proj-lang-select",
+                  "data-t3-pill-project-filter-lang": "true",
+                  "aria-label": inboxFilterStrings.languageSelectAria,
+                  value: activeLocaleCode,
+                  onClick: (event) => event?.stopPropagation?.(),
+                  onChange: (event) => handleSelectInboxFilterLocale(event?.target?.value, event),
+                  children: INBOX_FILTER_LOCALE_OPTIONS.map((opt) => jsx("option", {
+                    value: opt.code,
+                    children: `${opt.flag} ${opt.nativeLabel}`,
+                  }, opt.code)),
+                }, "lang"),
+                jsx("button", {
+                  type: "button",
+                  className: "t3-np-proj-clear-btn",
+                  "data-t3-pill-project-filter-clear": "true",
+                  disabled: selectedCount === 0,
+                  onClick: handleClearInboxProjects,
+                  children: clearLabel,
+                }, "clear"),
+              ],
+            }, "pactions"),
+          ],
+        }, "phead"),
+        jsx("input", {
+          type: "search",
+          className: "t3-np-proj-search",
+          "data-t3-pill-project-filter-search": "true",
+          placeholder: inboxFilterStrings.searchPlaceholder,
+          "aria-label": inboxFilterStrings.searchAriaLabel,
+          value: inboxProjectSearchQuery,
+          onInput: (event) => setInboxProjectSearchQuery(event?.target?.value ?? ""),
+          onChange: (event) => setInboxProjectSearchQuery(event?.target?.value ?? ""),
+          onKeyDown: (event) => {
+            if (event?.key === "Escape") {
+              event?.preventDefault?.();
+              event?.stopPropagation?.();
+              setInboxProjectPopoverOpen(false);
+              inboxProjectBtnRef.current?.focus?.();
+            }
+          },
+        }, "psearch"),
+        jsx("div", {
+          className: "t3-np-proj-list",
+          "data-t3-pill-project-filter-list": "true",
+          children: filteredInboxProjectCatalog.length === 0
+            ? jsx("div", {
+              className: "t3-np-proj-empty",
+              children: inboxProjectCatalog.length === 0
+                ? inboxFilterStrings.noProjects
+                : inboxFilterStrings.noMatches,
+            }, "empty")
+            : filteredInboxProjectCatalog.map((entry) => jsx("label", {
+              className: `t3-np-proj-row${entry.selected ? " is-selected" : ""}`,
+              "data-t3-pill-project-filter-option": entry.canonicalKey,
+              title: entry.displayKey,
+              onClick: (event) => event?.stopPropagation?.(),
+              children: [
+                jsx("input", {
+                  type: "checkbox",
+                  className: "t3-np-proj-check",
+                  checked: entry.selected,
+                  "data-t3-pill-project-filter-checkbox": entry.canonicalKey,
+                  onChange: (event) => handleToggleInboxProject(entry.canonicalKey, event),
+                }, "chk"),
+                renderProjectIcon(jsx, {
+                  projectKey: entry.displayKey,
+                  iconUrl: entry.iconUrl,
+                  allowedIconOrigins,
+                  onIconError: handleProjectIconError,
+                }, "ico"),
+                jsx("span", { className: "t3-np-proj-label", children: entry.displayKey }, "lbl"),
+                jsx("span", { className: "t3-np-proj-count", children: String(entry.count) }, "cnt"),
+              ],
+            }, entry.canonicalKey)),
+        }, "plist"),
+      ],
+    }, "inbox-proj-popover");
+    return popoverNode;
+  };
+
+  const renderInboxProjectsHeader = (titleText, visibleCount) => {
+    if (!isInboxPill) return null;
+    const selectedCount = inboxSelectedProjects.length;
+    const toggleLabel = selectedCount > 0
+      ? inboxFilterStrings.projectsButtonCount(selectedCount)
+      : inboxFilterStrings.projectsButton;
+    return jsx("div", {
+      className: "ast-head t3-np-inbox-filter-head",
+      "data-t3-pill-inbox-filter-head": "true",
+      children: [
+        jsx("span", {
+          className: "ast-head-title t3-np-inbox-filter-title",
+          children: `${titleText} (${visibleCount})`,
+        }, "title"),
+        jsx("div", {
+          className: "t3-np-proj-btn-wrap",
+          children: [
+            jsx("button", {
+              ref: inboxProjectBtnRef,
+              type: "button",
+              className: `t3-np-proj-btn${selectedCount > 0 ? " is-active" : ""}${inboxProjectPopoverOpen ? " is-open" : ""}`,
+              "data-t3-pill-project-filter-toggle": "true",
+              "aria-expanded": inboxProjectPopoverOpen ? "true" : "false",
+              "aria-haspopup": "dialog",
+              onClick: (event) => {
+                stopEvent(event);
+                setInboxProjectPopoverOpen((prev) => !prev);
+              },
+              children: [
+                jsx("span", { className: "t3-np-proj-btn-label", children: toggleLabel }, "lbl"),
+                jsx("span", { className: "t3-np-proj-btn-caret", "aria-hidden": "true", children: inboxProjectPopoverOpen ? "▴" : "▾" }, "caret"),
+              ],
+            }, "toggle"),
+          ],
+        }, "btn-wrap"),
+      ],
+    }, "inbox-filter-head");
+  };
+
   /* ---- Render Expanded Panel Content ---- */
   let panelChildren = null;
   if (!visuallyClosed) {
@@ -12494,17 +13089,24 @@ export function NativeBottomPill({
         }, "task"),
       ];
     } else if (renderTab === "input") {
-      if (regularQuestions.length === 0) {
+      if (!selectedInputQuestion && visibleRegularQuestions.length === 0) {
         panelChildren = [
-          jsx("div", { className: "ast-empty", children: "No open questions in this scope." }, "q-empty"),
+          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.promptsLabel, 0)] : []),
+          jsx("div", {
+            className: "ast-empty",
+            children: hasActiveInboxProjectFilter
+              ? inboxFilterStrings.emptyFiltered
+              : (isInboxPill ? inboxFilterStrings.emptyQuestions : "No open questions in this scope."),
+          }, "q-empty"),
         ];
       } else if (!selectedInputQuestion) {
         /* COMPACT QUESTION LIST FIRST (1:1 Momento /embed/pinned-feed parity) */
         panelChildren = [
+          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.promptsLabel, visibleRegularQuestions.length)] : []),
           jsx("div", {
             className: "ast-list",
             "data-t3-pill-questions-list": "true",
-            children: regularQuestions.map((question) => {
+            children: visibleRegularQuestions.map((question) => {
               const qPrompts = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
               const promptCount = Math.max(1, qPrompts.length);
               const threadTarget = resolveQuestionThreadTarget(question);
@@ -12691,7 +13293,7 @@ export function NativeBottomPill({
                         },
                         children: [
                           renderBackChevIcon(jsx, "bc"),
-                          `All (${regularQuestions.length})`,
+                          `All (${visibleRegularQuestions.length})`,
                         ],
                       }, "back"),
                       ...(qPrompts.length > 1
@@ -13486,11 +14088,17 @@ export function NativeBottomPill({
         ];
       }
     } else if (renderTab === "approval") {
-      const hostItems = enrichedHostApprovals;
-      const totalApprovalCards = hostItems.length + momentoApprovals.length;
-      if (totalApprovalCards === 0) {
+      const hostItems = visibleEnrichedHostApprovals;
+      const totalApprovalCards = hostItems.length + visibleMomentoApprovals.length;
+      if (!selectedApprovalEntry && totalApprovalCards === 0) {
         panelChildren = [
-          jsx("div", { className: "ast-empty", children: "No pending approvals in this scope." }, "a-empty"),
+          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.approvalsLabel, 0)] : []),
+          jsx("div", {
+            className: "ast-empty",
+            children: hasActiveInboxProjectFilter
+              ? inboxFilterStrings.emptyFiltered
+              : (isInboxPill ? inboxFilterStrings.emptyApprovals : "No pending approvals in this scope."),
+          }, "a-empty"),
         ];
       } else if (!selectedApprovalEntry) {
         /* COMPACT APPROVAL LIST FIRST (binding universal list-first rule across all pill tabs) */
@@ -13564,7 +14172,7 @@ export function NativeBottomPill({
           }, entryKey);
         });
 
-        const momentoRows = momentoApprovals.map((q) => {
+        const momentoRows = visibleMomentoApprovals.map((q) => {
           const entryKey = `momento:${q.id}`;
           const cardTitle = q.approval?.title || q.title || "Approval required";
           const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
@@ -13626,6 +14234,7 @@ export function NativeBottomPill({
         });
 
         panelChildren = [
+          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.approvalsLabel, totalApprovalCards)] : []),
           ...(errorMessage
             ? [jsx("div", { className: "ast-qerror", role: "alert", children: errorMessage }, "a-err")]
             : []),
@@ -14809,8 +15418,8 @@ export function NativeBottomPill({
 
   const hasRunning = isCurrentThreadActive || (!isMomentoUnavailable && activeCount > 0);
   const hasWaiting = !isMomentoUnavailable && waitingCount > 0;
-  const hasInput = !isMomentoUnavailable && questionCount > 0;
-  const hasApproval = approvalCount > 0;
+  const hasInput = !isMomentoUnavailable && (questionCount > 0 || (hasActiveInboxProjectFilter && unfilteredQuestionCount > 0));
+  const hasApproval = approvalCount > 0 || (hasActiveInboxProjectFilter && unfilteredApprovalCount > 0);
   const hasExtra = hasWaiting || hasInput || hasApproval;
 
   const tabItems = [];
@@ -15041,6 +15650,14 @@ export function NativeBottomPill({
       ? createPortal(lightboxDialogEl, portalTarget)
       : lightboxDialogEl)
     : null;
+  const inboxProjectPopoverEl = !visuallyClosed && isInboxPill && inboxProjectPopoverOpen
+    ? renderInboxProjectsPopover()
+    : null;
+  const renderedInboxProjectPopover = inboxProjectPopoverEl
+    ? (typeof createPortal === "function" && portalTarget
+      ? createPortal(inboxProjectPopoverEl, portalTarget)
+      : inboxProjectPopoverEl)
+    : null;
 
   return jsx("div", {
     className: `t3-native-bottom-pill${effectiveExpanded ? " is-expanded" : " is-collapsed"}`,
@@ -15058,7 +15675,8 @@ export function NativeBottomPill({
     children: [
       jsx("div", {
         ref: shellRef,
-        className: `ast-shell${isWorkingList ? " is-working-list" : ""}${visuallyClosed ? " is-closed" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
+        className: `ast-shell${isWorkingList ? " is-working-list" : ""}${visuallyClosed ? " is-closed" : ""}${effectiveExpanded && motionStage === "opening-x" ? " is-opening-x" : ""}${effectiveExpanded && motionStage === "opening-y" ? " is-opening-y" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-y" ? " is-closing-y" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-x" ? " is-closing-x" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
+        "data-pill-stage": visuallyClosed ? "closed" : (motionStage || (effectiveExpanded ? "open" : "closing-y")),
         children: [
           ...(!visuallyClosed
             ? [jsx("div", {
@@ -15103,6 +15721,7 @@ export function NativeBottomPill({
         ],
       }, "tooltip")] : []),
       ...(renderedLightbox ? [renderedLightbox] : []),
+      ...(renderedInboxProjectPopover ? [renderedInboxProjectPopover] : []),
     ],
   });
 }

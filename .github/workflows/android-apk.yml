@@ -230,14 +230,37 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: android-apk
-      - name: Publish the verified APK and checksum
+      - name: Publish the verified APK, checksum, and Ed25519 signature
         env:
           GH_TOKEN: ${{ github.token }}
+          T3INFINITY_ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64: ${{ secrets.T3INFINITY_ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64 }}
+          PINNED_UPDATE_ED25519_PUBLIC_KEY_HEX: "4ff672942b6d73fe400a66e79cbc9b4ca0ee9235942f43c9ddb1afcee46ba416"
         run: |
           sha256sum --check T3-Infinity.apk.sha256
+          if [[ -z "$T3INFINITY_ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64" ]]; then
+            echo "::error::T3INFINITY_ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64 is not configured; refusing to publish an unsigned Android release."
+            exit 1
+          fi
+          umask 077
+          key_file=$(mktemp)
+          digest_file=$(mktemp)
+          sig_bin=$(mktemp)
+          pub_der=$(mktemp)
+          trap 'rm -f "$key_file" "$digest_file" "$sig_bin" "$pub_der"' EXIT
+          printf '%s' "$T3INFINITY_ANDROID_UPDATE_ED25519_PRIVATE_KEY_BASE64" | base64 --decode > "$key_file"
+          # Signed payload: raw 32-byte SHA-256 digest of T3-Infinity.apk (matches T3SelfUpdateModule.kt).
+          openssl dgst -sha256 -binary T3-Infinity.apk > "$digest_file"
+          openssl pkeyutl -sign -rawin -inkey "$key_file" -in "$digest_file" -out "$sig_bin"
+          test "$(wc -c < "$sig_bin")" -eq 64
+          # Verify signature against the pinned Ed25519 public key (must match T3SelfUpdateModule.kt).
+          printf '302a300506032b6570032100%s' "$PINNED_UPDATE_ED25519_PUBLIC_KEY_HEX" | xxd -r -p > "$pub_der"
+          openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$pub_der" -in "$digest_file" -sigfile "$sig_bin"
+          base64 -w0 "$sig_bin" > T3-Infinity.apk.sig
+          printf '\n' >> T3-Infinity.apk.sig
+          assets=(T3-Infinity.apk T3-Infinity.apk.sha256 T3-Infinity.apk.sig)
           tag="android-build-$GITHUB_RUN_NUMBER"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
-          gh release create "$tag" T3-Infinity.apk T3-Infinity.apk.sha256 \
+          gh release create "$tag" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "T3 Infinity for Android · $tag" --prerelease \
             --notes "Unofficial fork of T3 Code. T3 Tools, Inc. does not endorse, maintain or have any affiliation with this app. Development certificate. Install only from a trusted source."
