@@ -360,13 +360,20 @@ function resolveProjectEntryIconUrl(project, { faviconCache = null, resolvedFavi
 
 const PRE_SANITISED_THREAD_TITLES = new WeakSet();
 const PRE_SANITISED_PROJECT_ICONS = new WeakMap();
-const PROJECT_META_ICON_HASH = new WeakMap();
+const PROJECT_META_ICON_HASH_SYM = Symbol("projectMetaIconHash");
+const ICON_STRING_HASH_CACHE = new Map();
+const MAX_ICON_STRING_HASH_CACHE = 512;
 const THREAD_TITLES_CACHE = new WeakMap();
 const THREAD_PROJECT_META_CACHE = new WeakMap();
 
 export const MAX_RESOLVED_FAVICONS = 128;
 export const MAX_RESOLVED_FAVICON_BYTES = 2 * 1024 * 1024;
+export const MAX_CONCURRENT_FAVICON_SUBS = 16;
+export const FAVICON_SUBSCRIPTION_SETTLE_TIMEOUT_MS = 8_000;
+const FAVICON_NEGATIVE_TTL_MS = 5 * 60 * 1000;
+const MAX_SETTLED_FAVICON_KEYS = 2048;
 const FAVICON_REVISION_BATCH_MS = 50;
+const FAVICON_COORDINATORS = new WeakMap();
 
 function createStreamingHash() {
   let h1 = 0x811c9dc5;
@@ -398,9 +405,248 @@ function createStreamingHash() {
 
 function hashSingleString(value) {
   if (typeof value !== "string" || value.length === 0) return "";
+  const cached = ICON_STRING_HASH_CACHE.get(value);
+  if (cached !== undefined) return cached;
   const h = createStreamingHash();
   h.update(value);
-  return h.digest();
+  const digest = h.digest();
+  if (ICON_STRING_HASH_CACHE.size >= MAX_ICON_STRING_HASH_CACHE) {
+    const oldestKey = ICON_STRING_HASH_CACHE.keys().next().value;
+    if (oldestKey !== undefined) ICON_STRING_HASH_CACHE.delete(oldestKey);
+  }
+  ICON_STRING_HASH_CACHE.set(value, digest);
+  return digest;
+}
+
+function extractSafeFaviconUrl(rawValue, hostOrigin) {
+  const rawUrl = typeof rawValue === "string"
+    ? rawValue
+    : typeof rawValue?.dataUrl === "string"
+      ? rawValue.dataUrl
+      : null;
+  return resolveEmbedSafeIconUrl(rawUrl, hostOrigin);
+}
+
+function peekCachedFaviconUrl(project, faviconCache, hostOrigin) {
+  if (!project || typeof project !== "object") return null;
+  if (faviconCache && typeof faviconCache.peek === "function") {
+    try {
+      const cached = faviconCache.peek({
+        environmentId: project.environmentId,
+        cwd: project.workspaceRoot,
+        faviconPath: project.faviconPath,
+      });
+      const safe = resolveEmbedSafeIconUrl(cached, hostOrigin);
+      if (safe) return safe;
+    } catch {
+      // Ignore favicon cache errors.
+    }
+  }
+  return resolveEmbedSafeIconUrl(project.iconUrl, hostOrigin);
+}
+
+function getFaviconSubscriptionCoordinator(atomRegistry) {
+  let coordinator = FAVICON_COORDINATORS.get(atomRegistry);
+  if (coordinator) return coordinator;
+
+  const resolvedUrls = new Map();
+  const settledKeys = new Map();
+  const activeSubs = new Map();
+  const pendingQueue = [];
+  const queuedKeys = new Set();
+  const refCounts = new Map();
+  const panes = new Set();
+
+  const markSettled = (key, expiresAtMs) => {
+    if (settledKeys.has(key)) settledKeys.delete(key);
+    settledKeys.set(key, expiresAtMs);
+    while (settledKeys.size > MAX_SETTLED_FAVICON_KEYS) {
+      const oldestKey = settledKeys.keys().next().value;
+      if (oldestKey === undefined || oldestKey === key) break;
+      settledKeys.delete(oldestKey);
+    }
+  };
+
+  const isSettled = (key, nowMs) => {
+    const expiresAt = settledKeys.get(key);
+    if (expiresAt === undefined) return false;
+    if (expiresAt === Infinity || expiresAt > nowMs) return true;
+    settledKeys.delete(key);
+    return false;
+  };
+
+  const notifyUrl = (key, safeUrl) => {
+    setBoundedFaviconEntry(resolvedUrls, key, safeUrl);
+    markSettled(key, Infinity);
+    for (const pane of panes) {
+      if (pane.activeKeys.has(key)) {
+        pane.onUrl(key, safeUrl);
+      }
+    }
+  };
+
+  const teardownSub = (key) => {
+    const sub = activeSubs.get(key);
+    if (!sub) return;
+    activeSubs.delete(key);
+    if (sub.timer !== null) {
+      clearTimeout(sub.timer);
+      sub.timer = null;
+    }
+    try {
+      sub.unsub();
+    } catch {
+      // Ignore unsubscribe errors.
+    }
+  };
+
+  const pumpQueue = () => {
+    while (activeSubs.size < MAX_CONCURRENT_FAVICON_SUBS && pendingQueue.length > 0) {
+      const item = pendingQueue.shift();
+      queuedKeys.delete(item.key);
+      if ((refCounts.get(item.key) ?? 0) <= 0) continue;
+      const nowMs = Date.now();
+      if (isSettled(item.key, nowMs) || activeSubs.has(item.key)) continue;
+      // Re-check persistent faviconCache in case hydrate() completed while queued.
+      if (peekCachedFaviconUrl(item.proj, item.faviconCache, item.hostOrigin)) {
+        markSettled(item.key, Infinity);
+        continue;
+      }
+      try {
+        const atom = item.faviconAtomFamily({
+          environmentId: item.proj.environmentId,
+          cwd: item.proj.workspaceRoot,
+          faviconPath: item.proj.faviconPath ?? null,
+        });
+        if (!atom) continue;
+        let settledSync = false;
+        let entry = null;
+        const handleValue = (nextValue) => {
+          const nextUrl = extractSafeFaviconUrl(nextValue, item.hostOrigin);
+          if (!nextUrl) return;
+          notifyUrl(item.key, nextUrl);
+          if (entry) {
+            teardownSub(item.key);
+            pumpQueue();
+          } else {
+            settledSync = true;
+          }
+        };
+        const unsub = atomRegistry.subscribe(atom, handleValue);
+        if (settledSync) {
+          if (typeof unsub === "function") {
+            try {
+              unsub();
+            } catch {
+              // Ignore unsubscribe errors.
+            }
+          }
+          continue;
+        }
+        if (typeof unsub !== "function") continue;
+        const settleMs = typeof item.settleTimeoutMs === "number" && item.settleTimeoutMs > 0
+          ? item.settleTimeoutMs
+          : FAVICON_SUBSCRIPTION_SETTLE_TIMEOUT_MS;
+        entry = { unsub, timer: null };
+        const timer = setTimeout(() => {
+          if (activeSubs.get(item.key) !== entry) return;
+          markSettled(item.key, Date.now() + FAVICON_NEGATIVE_TTL_MS);
+          teardownSub(item.key);
+          pumpQueue();
+        }, settleMs);
+        if (typeof timer?.unref === "function") timer.unref();
+        entry.timer = timer;
+        activeSubs.set(item.key, entry);
+      } catch {
+        // Ignore individual favicon atom errors.
+      }
+    }
+  };
+
+  coordinator = {
+    acquire({ targets, activeKeys, faviconCache, faviconAtomFamily, hostOrigin, onUrl, settleTimeoutMs }) {
+      const pane = { activeKeys, onUrl };
+      panes.add(pane);
+      for (const key of activeKeys) {
+        refCounts.set(key, (refCounts.get(key) ?? 0) + 1);
+      }
+      const nowMs = Date.now();
+      for (const proj of targets) {
+        const key = projectFaviconCacheKey(proj);
+        if (!key) continue;
+        if (peekCachedFaviconUrl(proj, faviconCache, hostOrigin)) {
+          markSettled(key, Infinity);
+          continue;
+        }
+        const existingResolved = resolvedUrls.get(key);
+        if (existingResolved) {
+          onUrl(key, existingResolved);
+          continue;
+        }
+        if (isSettled(key, nowMs) || activeSubs.has(key) || queuedKeys.has(key)) {
+          continue;
+        }
+        try {
+          const atom = faviconAtomFamily({
+            environmentId: proj.environmentId,
+            cwd: proj.workspaceRoot,
+            faviconPath: proj.faviconPath ?? null,
+          });
+          if (!atom) continue;
+          if (typeof atomRegistry.get === "function") {
+            const syncUrl = extractSafeFaviconUrl(atomRegistry.get(atom), hostOrigin);
+            if (syncUrl) {
+              notifyUrl(key, syncUrl);
+              continue;
+            }
+          }
+          queuedKeys.add(key);
+          pendingQueue.push({
+            key,
+            proj,
+            faviconCache,
+            faviconAtomFamily,
+            hostOrigin,
+            settleTimeoutMs,
+          });
+        } catch {
+          // Ignore individual favicon atom errors.
+        }
+      }
+      pumpQueue();
+
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        panes.delete(pane);
+        for (const key of activeKeys) {
+          const nextCount = (refCounts.get(key) ?? 0) - 1;
+          if (nextCount <= 0) {
+            refCounts.delete(key);
+            if (activeSubs.has(key)) {
+              teardownSub(key);
+            }
+          } else {
+            refCounts.set(key, nextCount);
+          }
+        }
+        pumpQueue();
+      };
+    },
+    getStats() {
+      return {
+        activeSubCount: activeSubs.size,
+        queuedCount: pendingQueue.length,
+        resolvedCount: resolvedUrls.size,
+        settledCount: settledKeys.size,
+        paneCount: panes.size,
+      };
+    },
+  };
+
+  FAVICON_COORDINATORS.set(atomRegistry, coordinator);
+  return coordinator;
 }
 
 function estimateIconStringBytes(value) {
@@ -526,6 +772,45 @@ export function buildThreadTitlesMap(threadShells) {
   return result;
 }
 
+let lastProjectIconsMetaState = null;
+
+function sameProjectMetaById(nextMap, prevMap) {
+  if (nextMap === prevMap) return true;
+  if (!(nextMap instanceof Map) || !(prevMap instanceof Map) || nextMap.size !== prevMap.size) {
+    return false;
+  }
+  for (const [id, nextEntry] of nextMap.entries()) {
+    const prevEntry = prevMap.get(id);
+    if (
+      !prevEntry
+      || prevEntry.projectKey !== nextEntry.projectKey
+      || prevEntry.projectName !== nextEntry.projectName
+      || prevEntry.projectIconUrl !== nextEntry.projectIconUrl
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameStringRecord(nextRecord, prevRecord) {
+  if (nextRecord === prevRecord) return true;
+  if (!nextRecord || !prevRecord) return false;
+  const nextKeys = Object.keys(nextRecord);
+  const prevKeys = Object.keys(prevRecord);
+  if (nextKeys.length !== prevKeys.length) return false;
+  for (let i = 0; i < nextKeys.length; i += 1) {
+    const key = nextKeys[i];
+    if (
+      !Object.prototype.hasOwnProperty.call(prevRecord, key)
+      || prevRecord[key] !== nextRecord[key]
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function buildProjectIconsMetadata(
   projects,
   {
@@ -553,7 +838,10 @@ export function buildProjectIconsMetadata(
     const iconUrl = resolveProjectEntryIconUrl(project, { faviconCache, resolvedFavicons, hostOrigin });
     if (project.id) {
       const metaEntry = { projectKey, projectName, projectIconUrl: iconUrl };
-      PROJECT_META_ICON_HASH.set(metaEntry, hashSingleString(iconUrl));
+      Object.defineProperty(metaEntry, PROJECT_META_ICON_HASH_SYM, {
+        value: hashSingleString(iconUrl),
+        enumerable: false,
+      });
       projectMetaById.set(String(project.id), metaEntry);
     }
     if (iconUrl) {
@@ -603,15 +891,30 @@ export function buildProjectIconsMetadata(
       ?? null;
   }
 
-  const finalProjectIcons = iconCount > 0 ? projectIcons : null;
-  if (finalProjectIcons) {
-    PRE_SANITISED_PROJECT_ICONS.set(finalProjectIcons, hostOrigin ?? null);
+  const normalizedHostOrigin = hostOrigin ?? null;
+  let finalProjectIcons = iconCount > 0 ? projectIcons : null;
+  let finalProjectMetaById = projectMetaById;
+  if (lastProjectIconsMetaState && lastProjectIconsMetaState.hostOrigin === normalizedHostOrigin) {
+    if (sameProjectMetaById(projectMetaById, lastProjectIconsMetaState.projectMetaById)) {
+      finalProjectMetaById = lastProjectIconsMetaState.projectMetaById;
+    }
+    if (sameStringRecord(finalProjectIcons, lastProjectIconsMetaState.projectIcons)) {
+      finalProjectIcons = lastProjectIconsMetaState.projectIcons;
+    }
   }
+  if (finalProjectIcons) {
+    PRE_SANITISED_PROJECT_ICONS.set(finalProjectIcons, normalizedHostOrigin);
+  }
+  lastProjectIconsMetaState = {
+    hostOrigin: normalizedHostOrigin,
+    projectMetaById: finalProjectMetaById,
+    projectIcons: finalProjectIcons,
+  };
 
   return {
     projectIconUrl: projectIconUrl ?? null,
     projectIcons: finalProjectIcons,
-    projectMetaById,
+    projectMetaById: finalProjectMetaById,
   };
 }
 
@@ -724,7 +1027,7 @@ export function buildThreadProjectMetaMap(threadShells, projectMetaById) {
       hasher.update(key);
       hasher.update(projMeta.projectKey ?? "");
       hasher.update(projMeta.projectName ?? "");
-      const cachedIconHash = PROJECT_META_ICON_HASH.get(projMeta);
+      const cachedIconHash = projMeta[PROJECT_META_ICON_HASH_SYM];
       hasher.update(
         typeof cachedIconHash === "string"
           ? cachedIconHash
@@ -4976,6 +5279,7 @@ export function ComposerWidgetSlot({
   openThread = undefined,
   now = () => Date.now(),
   untaggedStateGraceMs = DEFAULT_UNTAGGED_STATE_GRACE_MS,
+  faviconSettleTimeoutMs = FAVICON_SUBSCRIPTION_SETTLE_TIMEOUT_MS,
 }) {
   const { useCallback, useEffect, useRef, useState, useSyncExternalStore } = React;
   const useMemoHook = typeof React.useMemo === "function" ? React.useMemo : (factory) => factory();
@@ -4992,6 +5296,34 @@ export function ComposerWidgetSlot({
   const [faviconRevision, setFaviconRevision] = useState(0);
   const resolvedFaviconsRef = useRef(new Map());
   const lastKnownThreadIdentityRef = useRef({ key: null, provider: null, model: null });
+  // Keep large per-render snapshots (projects, threadShells, contexts) on a mutable ref
+  // so V8 never context-allocates them into the shared closure scope retained by useCallback.
+  const latestRenderDataRef = useRef({
+    projects: EMPTY_LIST,
+    threadShells: EMPTY_LIST,
+    activeProject: null,
+    explicitThreadTitles: null,
+    explicitProjectIcons: null,
+    faviconTargets: EMPTY_LIST,
+    projectMetaById: null,
+    baseContext: null,
+    context: null,
+    hostedDefaultWidgets: EMPTY_LIST,
+    pendingBackgroundTasks: null,
+    projectedSubagents: null,
+    childSubagentShells: null,
+    reopenedRemoteTaskIds: null,
+    shellPendingBgTasks: null,
+  });
+  latestRenderDataRef.current.projects = projects;
+  latestRenderDataRef.current.threadShells = threadShells;
+  latestRenderDataRef.current.activeProject = activeProject;
+  latestRenderDataRef.current.explicitThreadTitles = explicitThreadTitles;
+  latestRenderDataRef.current.explicitProjectIcons = explicitProjectIcons;
+  latestRenderDataRef.current.pendingBackgroundTasks = pendingBackgroundTasks;
+  latestRenderDataRef.current.projectedSubagents = projectedSubagents;
+  latestRenderDataRef.current.childSubagentShells = childSubagentShells;
+  latestRenderDataRef.current.reopenedRemoteTaskIds = reopenedRemoteTaskIds;
 
   useEffect(() => {
     if (!faviconCache || typeof faviconCache.hydrate !== "function") return undefined;
@@ -5007,31 +5339,47 @@ export function ComposerWidgetSlot({
   }, [faviconCache]);
 
   const faviconTargets = useMemoHook(() => {
-    const list = Array.isArray(projects) ? projects : EMPTY_LIST;
+    const renderData = latestRenderDataRef.current;
+    const list = Array.isArray(renderData.projects) ? renderData.projects : EMPTY_LIST;
+    const currentActiveProject = renderData.activeProject;
     const byKey = new Map();
-    const candidates = activeProject ? [activeProject, ...list] : list;
+    const withFaviconPath = [];
+    const withoutFaviconPath = [];
+    const candidates = currentActiveProject ? [currentActiveProject, ...list] : list;
     for (const proj of candidates) {
       if (!proj || typeof proj !== "object" || !proj.environmentId || !proj.workspaceRoot) continue;
       const key = projectFaviconCacheKey(proj);
-      if (key && !byKey.has(key)) byKey.set(key, proj);
+      if (!key || byKey.has(key)) continue;
+      byKey.set(key, proj);
+      if (proj === currentActiveProject) {
+        withFaviconPath.unshift(proj);
+      } else if (typeof proj.faviconPath === "string" && proj.faviconPath.trim()) {
+        withFaviconPath.push(proj);
+      } else {
+        withoutFaviconPath.push(proj);
+      }
     }
-    return [...byKey.values()];
+    return withFaviconPath.length > 0 && withoutFaviconPath.length > 0
+      ? [...withFaviconPath, ...withoutFaviconPath]
+      : (withFaviconPath.length > 0 ? withFaviconPath : withoutFaviconPath);
   }, [projects, activeProject]);
+  latestRenderDataRef.current.faviconTargets = faviconTargets;
 
   const faviconTargetsSignature = useMemoHook(
-    () => faviconTargets.map(projectFaviconCacheKey).join("\n"),
+    () => latestRenderDataRef.current.faviconTargets.map(projectFaviconCacheKey).join("\n"),
     [faviconTargets],
   );
 
   useEffect(() => {
-    const activeKeys = new Set(faviconTargets.map(projectFaviconCacheKey).filter(Boolean));
+    const currentTargets = latestRenderDataRef.current.faviconTargets;
+    const activeKeys = new Set(currentTargets.map(projectFaviconCacheKey).filter(Boolean));
     for (const existingKey of [...resolvedFaviconsRef.current.keys()]) {
       if (!activeKeys.has(existingKey)) {
         resolvedFaviconsRef.current.delete(existingKey);
       }
     }
     if (
-      faviconTargets.length === 0
+      currentTargets.length === 0
       || typeof faviconAtomFamily !== "function"
       || !atomRegistry
       || typeof atomRegistry.subscribe !== "function"
@@ -5042,7 +5390,6 @@ export function ComposerWidgetSlot({
     let initialSync = true;
     let initialChanged = false;
     let batchTimer = null;
-    const unsubs = [];
     const hostOrigin = typeof globalThis.window?.location?.origin === "string"
       ? globalThis.window.location.origin
       : null;
@@ -5060,39 +5407,24 @@ export function ComposerWidgetSlot({
       }, FAVICON_REVISION_BATCH_MS);
     };
 
-    const recordUrl = (key, rawValue) => {
+    const recordUrl = (key, safeUrl) => {
       if (cancelled) return;
-      const rawUrl = typeof rawValue === "string"
-        ? rawValue
-        : typeof rawValue?.dataUrl === "string"
-          ? rawValue.dataUrl
-          : null;
-      const nextUrl = resolveEmbedSafeIconUrl(rawUrl, hostOrigin);
-      const changed = setBoundedFaviconEntry(resolvedFaviconsRef.current, key, nextUrl);
+      const changed = setBoundedFaviconEntry(resolvedFaviconsRef.current, key, safeUrl);
       if (!changed) return;
       scheduleRevisionBump();
     };
 
-    for (const proj of faviconTargets) {
-      const key = projectFaviconCacheKey(proj);
-      try {
-        const atom = faviconAtomFamily({
-          environmentId: proj.environmentId,
-          cwd: proj.workspaceRoot,
-          faviconPath: proj.faviconPath ?? null,
-        });
-        if (!atom) continue;
-        if (typeof atomRegistry.get === "function") {
-          recordUrl(key, atomRegistry.get(atom));
-        }
-        const unsub = atomRegistry.subscribe(atom, (nextValue) => {
-          recordUrl(key, nextValue);
-        });
-        if (typeof unsub === "function") unsubs.push(unsub);
-      } catch {
-        // Ignore individual favicon atom errors.
-      }
-    }
+    const coordinator = getFaviconSubscriptionCoordinator(atomRegistry);
+    const release = coordinator.acquire({
+      targets: currentTargets,
+      activeKeys,
+      faviconCache,
+      faviconAtomFamily,
+      hostOrigin,
+      onUrl: recordUrl,
+      settleTimeoutMs: faviconSettleTimeoutMs,
+    });
+
     initialSync = false;
     if (initialChanged && !cancelled) {
       setFaviconRevision((n) => n + 1);
@@ -5103,15 +5435,9 @@ export function ComposerWidgetSlot({
         clearTimeout(batchTimer);
         batchTimer = null;
       }
-      for (const unsub of unsubs) {
-        try {
-          unsub();
-        } catch {
-          // Ignore unsubscribe errors.
-        }
-      }
+      release();
     };
-  }, [faviconTargetsSignature, faviconAtomFamily, atomRegistry]);
+  }, [faviconTargetsSignature, faviconCache, faviconAtomFamily, atomRegistry, faviconSettleTimeoutMs]);
 
   const subscribeTheme = useCallback((listener) => themeStore.subscribe(listener), [themeStore]);
   const getThemeSnapshot = useCallback(
@@ -5326,9 +5652,10 @@ export function ComposerWidgetSlot({
     threadTitles,
     threadTitlesSignature,
   } = useMemoHook(() => {
-    const computed = explicitThreadTitles && typeof explicitThreadTitles === "object"
-      ? explicitThreadTitles
-      : buildThreadTitlesMap(threadShells);
+    const renderData = latestRenderDataRef.current;
+    const computed = renderData.explicitThreadTitles && typeof renderData.explicitThreadTitles === "object"
+      ? renderData.explicitThreadTitles
+      : buildThreadTitlesMap(renderData.threadShells);
     return {
       threadTitles: computed,
       threadTitlesSignature: serialiseStringRecordSignature(computed),
@@ -5341,16 +5668,17 @@ export function ComposerWidgetSlot({
     projectIconsSignature,
     projectMetaById,
   } = useMemoHook(() => {
-    const meta = buildProjectIconsMetadata(projects, {
+    const renderData = latestRenderDataRef.current;
+    const meta = buildProjectIconsMetadata(renderData.projects, {
       faviconCache,
       resolvedFavicons: resolvedFaviconsRef.current,
       hostOrigin,
-      activeProject,
+      activeProject: renderData.activeProject,
       activeProjectKey: resolvedProjectKey,
       activeProjectName: projectName,
     });
-    const mergedIcons = explicitProjectIcons && typeof explicitProjectIcons === "object"
-      ? explicitProjectIcons
+    const mergedIcons = renderData.explicitProjectIcons && typeof renderData.explicitProjectIcons === "object"
+      ? renderData.explicitProjectIcons
       : meta.projectIcons;
     const resolvedIconUrl = resolveEmbedSafeIconUrl(explicitProjectIconUrl, hostOrigin)
       ?? meta.projectIconUrl
@@ -5374,12 +5702,16 @@ export function ComposerWidgetSlot({
     explicitProjectIcons,
     explicitProjectIconUrl,
   ]);
+  latestRenderDataRef.current.projectMetaById = projectMetaById;
 
   const {
     threadProjectMeta,
     threadProjectMetaSignature,
   } = useMemoHook(
-    () => buildThreadProjectMetaMap(threadShells, projectMetaById),
+    () => buildThreadProjectMetaMap(
+      latestRenderDataRef.current.threadShells,
+      latestRenderDataRef.current.projectMetaById,
+    ),
     [threadShells, projectMetaById],
   );
 
@@ -5418,11 +5750,12 @@ export function ComposerWidgetSlot({
     : isWorking || (currentShell ? isThreadShellActive(currentShell) : null);
 
   const threadChainKeys = useMemoHook(
-    () => collectThreadChainKeys(threadShells, { chatKey, threadId, environmentId }),
+    () => collectThreadChainKeys(latestRenderDataRef.current.threadShells, { chatKey, threadId, environmentId }),
     [threadShells, chatKey, threadId, environmentId],
   );
 
   const projectAliases = useMemoHook(() => {
+    const currentActiveProject = latestRenderDataRef.current.activeProject;
     const out = [];
     const seen = new Set();
     const add = (val) => {
@@ -5434,12 +5767,12 @@ export function ComposerWidgetSlot({
       seen.add(lower);
       out.push(trimmed);
     };
-    if (activeProject && typeof activeProject === "object") {
-      for (const slug of repoSlugsForProjectEntry(activeProject)) add(slug);
-      add(activeProject.slug);
-      add(activeProject.repo);
-      add(activeProject.name);
-      add(activeProject.title);
+    if (currentActiveProject && typeof currentActiveProject === "object") {
+      for (const slug of repoSlugsForProjectEntry(currentActiveProject)) add(slug);
+      add(currentActiveProject.slug);
+      add(currentActiveProject.repo);
+      add(currentActiveProject.name);
+      add(currentActiveProject.title);
     }
     add(resolvedProjectKey);
     add(deriveProjectKey(null, workspacePath));
@@ -5533,8 +5866,9 @@ export function ComposerWidgetSlot({
   const isHostedInsetVoice = Boolean(
     !hasNativeBottomPill && hostedPaneId && voiceDockActive && voiceJoinMode === "inset" && hasReservedVoiceSlot,
   );
+  latestRenderDataRef.current.baseContext = baseContext;
   const context = useMemoHook(() => ({
-    ...baseContext,
+    ...latestRenderDataRef.current.baseContext,
     voiceJoined: isVoiceJoinCandidate,
     voiceJoinMode,
     voiceDockWidth: voiceJoinMode === "inset" ? measuredVoiceDockWidth : null,
@@ -5565,21 +5899,29 @@ export function ComposerWidgetSlot({
     voiceJoinMode,
     measuredVoiceDockWidth,
   ]);
+  latestRenderDataRef.current.context = context;
 
   const shellPendingBgTasks = currentShell?.pendingBackgroundTasks ?? null;
+  latestRenderDataRef.current.shellPendingBgTasks = shellPendingBgTasks;
   const shellRunningSubagentCount = currentShell?.runningSubagentCount;
   const shellTurnStatus = currentShell?.runtime?.status;
-  const nativePillContext = useMemoHook(() => ({
-    ...context,
-    pendingBackgroundTasks: [...(shellPendingBgTasks ?? []), ...(pendingBackgroundTasks ?? [])],
-    projectedSubagents,
-    childSubagentShells,
-    reopenedRemoteTaskIds,
-    runningSubagentCount: shellRunningSubagentCount,
-    turnStatus: shellTurnStatus,
-    provider: resolvedThreadProvider,
-    model: resolvedThreadModel,
-  }), [
+  const nativePillContext = useMemoHook(() => {
+    const renderData = latestRenderDataRef.current;
+    return {
+      ...renderData.context,
+      pendingBackgroundTasks: [
+        ...(renderData.shellPendingBgTasks ?? []),
+        ...(renderData.pendingBackgroundTasks ?? []),
+      ],
+      projectedSubagents: renderData.projectedSubagents,
+      childSubagentShells: renderData.childSubagentShells,
+      reopenedRemoteTaskIds: renderData.reopenedRemoteTaskIds,
+      runningSubagentCount: shellRunningSubagentCount,
+      turnStatus: shellTurnStatus,
+      provider: resolvedThreadProvider,
+      model: resolvedThreadModel,
+    };
+  }, [
     context,
     shellPendingBgTasks,
     pendingBackgroundTasks,
@@ -5595,6 +5937,7 @@ export function ComposerWidgetSlot({
   const hostedDefaultWidgets = hostedPaneId
     ? slotWidgets.filter((widget) => widget.kind === "url" && widget.isDefault && (showLegacyMomentoPill || !isMomentoBottomPillWidget(widget)))
     : EMPTY_LIST;
+  latestRenderDataRef.current.hostedDefaultWidgets = hostedDefaultWidgets;
   const hostedWidgetSignature = hostedDefaultWidgets
     .map((widget) => `${widget.widgetId}:${widget.urlTemplate ?? widget.url}`)
     .join("\n");
@@ -5608,10 +5951,11 @@ export function ComposerWidgetSlot({
 
   useLayoutEffectHook(() => {
     if (!hostedPaneId || !warmEmbedRegistry) return;
+    const renderData = latestRenderDataRef.current;
     warmEmbedRegistry.registerSlot(hostedPaneId, {
       chatKey,
-      context,
-      widgets: hostedDefaultWidgets,
+      context: renderData.context,
+      widgets: renderData.hostedDefaultWidgets,
       openThread,
       placeholders: new Map(placeholderRefs.current),
       transcriptOpen: Boolean(voiceDockActive && transcriptOpen),
@@ -5686,12 +6030,14 @@ export function ComposerWidgetSlot({
       : (voiceJoinMode === "side" && joinedPillWidth ? "side" : "none");
   const voiceJoined = domVoiceJoinMode !== "none";
 
-  const widgetChildren = slotWidgets.flatMap((widget) => {
+  const widgetChildren = [];
+  for (const widget of slotWidgets) {
+    const widgetId = widget.widgetId;
     const isMomentoPill = isMomentoBottomPillWidget(widget);
     const shouldMountLegacy = !isMomentoPill || showLegacyMomentoPill;
     let legacyNode = null;
     if (shouldMountLegacy && widget.kind === "url" && widget.isDefault && hostedPaneId) {
-      const cached = embedStateCache?.get?.(chatKey, widget.widgetId) ?? null;
+      const cached = embedStateCache?.get?.(chatKey, widgetId) ?? null;
       const isVisible = Boolean(cached?.visible);
       const collapsedHeight = Number.isFinite(cached?.collapsedHeight) && cached.collapsedHeight > 0
         ? Math.min(360, cached.collapsedHeight)
@@ -5700,23 +6046,23 @@ export function ComposerWidgetSlot({
       legacyNode = jsx("div", {
         ref: (el) => {
           if (el) {
-            placeholderRefs.current.set(widget.widgetId, el);
+            placeholderRefs.current.set(widgetId, el);
           } else {
-            placeholderRefs.current.delete(widget.widgetId);
+            placeholderRefs.current.delete(widgetId);
           }
-          warmEmbedRegistry?.setPlaceholder?.(hostedPaneId, chatKey, widget.widgetId, el);
+          warmEmbedRegistry?.setPlaceholder?.(hostedPaneId, chatKey, widgetId, el);
         },
         className: "t3-composer-embed-placeholder",
-        "data-t3-composer-embed-placeholder": widget.widgetId,
-        "data-t3-composer-embed-id": widget.widgetId,
+        "data-t3-composer-embed-placeholder": widgetId,
+        "data-t3-composer-embed-id": widgetId,
         "data-pill-kind": isMomentoPill ? "legacy-iframe" : undefined,
-        "data-t3-pill-container": isMomentoPill ? `legacy-iframe:${widget.widgetId}` : undefined,
+        "data-t3-pill-container": isMomentoPill ? `legacy-iframe:${widgetId}` : undefined,
         "data-visible": isVisible ? "true" : "false",
         "aria-hidden": true,
         style: {
           height: `${reservedHeight}px`,
         },
-      }, `embed-placeholder:${widget.widgetId}`);
+      }, `embed-placeholder:${widgetId}`);
     } else if (shouldMountLegacy && widget.kind === "url") {
       legacyNode = jsx(EmbedWidgetFrame, {
         React,
@@ -5724,15 +6070,15 @@ export function ComposerWidgetSlot({
         widget,
         context,
         onVisibilityChange: handleVisibilityChange,
-        onUnpin: widget.isDefault ? null : () => pinnedStore.unpin(chatKey, widget.widgetId),
-        onToggle: widget.isDefault ? null : () => pinnedStore.toggleCollapsed(chatKey, widget.widgetId),
+        onUnpin: widget.isDefault ? null : () => pinnedStore.unpin(chatKey, widgetId),
+        onToggle: widget.isDefault ? null : () => pinnedStore.toggleCollapsed(chatKey, widgetId),
         openThread,
         embedStateCache,
         voiceDockStore,
         hostApprovalsStore,
         now,
         untaggedStateGraceMs,
-      }, widget.isDefault ? `embed:default:${widget.widgetId}` : `embed:${chatKey}:${widget.widgetId}`);
+      }, widget.isDefault ? `embed:default:${widgetId}` : `embed:${chatKey}:${widgetId}`);
     }
 
     if (isMomentoPill) {
@@ -5740,7 +6086,7 @@ export function ComposerWidgetSlot({
       const nativeNode = jsx(NativeBottomPill, {
         React,
         jsx,
-        widgetId: widget.widgetId,
+        widgetId,
         momentoOrigin: extractMomentoOriginFromWidget(widget),
         // Keep host work out of the shared context sent to embedded widgets.
         context: nativePillContext,
@@ -5753,24 +6099,27 @@ export function ComposerWidgetSlot({
         transcriptOpen: isPrimaryNative ? transcriptOpen : false,
         onVoiceDockKeyDown: isPrimaryNative ? handleVoiceDockKeyDown : null,
         onVisibilityChange: handleNativeVisibilityChange,
-      }, `native-pill:${widget.widgetId}`);
+      }, `native-pill:${widgetId}`);
       // Stack original Momento iframe pill ABOVE NativeBottomPill so the iframe's
       // upward-growing warm overlay never covers the native pill below it.
-      return legacyNode ? [legacyNode, nativeNode] : [nativeNode];
+      if (legacyNode) widgetChildren.push(legacyNode);
+      widgetChildren.push(nativeNode);
+      continue;
     }
 
     if (legacyNode) {
-      return [legacyNode];
+      widgetChildren.push(legacyNode);
+      continue;
     }
 
-    return [jsx(PinnedWidgetCard, {
+    widgetChildren.push(jsx(PinnedWidgetCard, {
       jsx,
       widget,
       theme,
-      onToggle: () => pinnedStore.toggleCollapsed(chatKey, widget.widgetId),
-      onUnpin: () => pinnedStore.unpin(chatKey, widget.widgetId),
-    }, `pinned:${widget.widgetId}`)];
-  });
+      onToggle: () => pinnedStore.toggleCollapsed(chatKey, widgetId),
+      onUnpin: () => pinnedStore.unpin(chatKey, widgetId),
+    }, `pinned:${widgetId}`));
+  }
 
   return jsx("div", {
     ref: slotElementRef,

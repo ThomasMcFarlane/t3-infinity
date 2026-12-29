@@ -1,14 +1,21 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { createTrialPendingAtom } from "../src/pending-requests.js";
 import {
+  ComposerWidgetSlot,
+  MAX_CONCURRENT_FAVICON_SUBS,
+  MAX_RESOLVED_FAVICONS,
   buildProjectIconsMetadata,
   buildThreadProjectMetaMap,
   buildThreadTitlesMap,
   collectThreadChainKeys,
+  createEmbedWidgetStateCache,
   createPinnedWidgetStore,
   createThemeStore,
+  createWarmEmbedHostRegistry,
   serialiseStringRecordSignature,
 } from "../src/composer-widget-slot.mjs";
 import {
@@ -828,4 +835,395 @@ test("mo-1oa5z2: runtime-versions store does not multiply timers or visibility l
   store.stop?.();
   assert.equal(activeIntervals, 0);
   assert.equal(visibilityRemoves, 1);
+});
+
+test("mo-1oa5z2: ComposerWidgetSlot shares bounded one-shot favicon subscriptions across split panes and leaves 0 active fibers/timers after settle", async () => {
+  const jsx = (type, props) => ({ type, props });
+
+  // Simulate live Desktop topology: 548 projects across 4 environments (166 on hq0).
+  const allProjects = [];
+  const peekCache = new Map();
+  const syncAtomValues = new Map();
+  const asyncResolvableKeys = new Set();
+
+  for (let i = 0; i < 548; i += 1) {
+    const env = i < 166 ? "hq0" : ENVS[1 + (i % 3)];
+    const cwd = `/repos/org/proj-${i}`;
+    const faviconPath = i < 530 ? "favicon.png" : null;
+    allProjects.push({
+      id: `proj-${i}`,
+      title: `Proj ${i}`,
+      environmentId: env,
+      workspaceRoot: cwd,
+      faviconPath,
+      repositoryIdentity: { nameWithOwner: `org/proj-${i}` },
+    });
+    const key = `${env}::${cwd}::${faviconPath ?? ""}`;
+    if (i < 200) {
+      // Already cached in IndexedDB faviconCache: must NEVER touch faviconAtomFamily.
+      peekCache.set(key, `data:image/png;base64,CACHED_${i}`);
+    } else if (i < 350) {
+      // Already resolved synchronously in atomRegistry.get(): must NEVER subscribe.
+      syncAtomValues.set(key, `data:image/png;base64,SYNC_${i}`);
+    } else if (i < 530) {
+      // Arrives asynchronously when subscribed.
+      asyncResolvableKeys.add(key);
+    }
+    // i = 530..547 have no favicon at all (must settle negative via timeout and unsubscribe).
+  }
+
+  const faviconCache = {
+    hydrate: () => Promise.resolve(),
+    peek: ({ environmentId, cwd, faviconPath }) => (
+      peekCache.get(`${environmentId}::${cwd}::${faviconPath ?? ""}`) ?? null
+    ),
+  };
+
+  let atomFamilyCallsForCached = 0;
+  let totalSubscribeCalls = 0;
+  let peakActiveSubscriptions = 0;
+  const activeListeners = new Map();
+
+  const faviconAtomFamily = ({ environmentId, cwd, faviconPath }) => {
+    const key = `${environmentId}::${cwd}::${faviconPath ?? ""}`;
+    if (peekCache.has(key)) atomFamilyCallsForCached += 1;
+    return { key };
+  };
+
+  const atomRegistry = {
+    get: (atom) => syncAtomValues.get(atom.key) ?? null,
+    subscribe: (atom, cb) => {
+      totalSubscribeCalls += 1;
+      activeListeners.set(atom.key, cb);
+      if (activeListeners.size > peakActiveSubscriptions) {
+        peakActiveSubscriptions = activeListeners.size;
+      }
+      return () => {
+        activeListeners.delete(atom.key);
+      };
+    },
+  };
+
+  const projectsAtom = { value: allProjects.filter((p) => p.environmentId !== "hq0") };
+  const threadShellsAtom = { value: [{ id: "thr-1", environmentId: "hq1", projectId: "proj-200", title: "Main" }] };
+  const runtimeConfigStore = { subscribe: () => () => {}, getSnapshot: () => [] };
+  const themeStore = createThemeStore({ documentObj: null });
+  const pinnedStore = createPinnedWidgetStore({ storage: null });
+  const embedStateCache = createEmbedWidgetStateCache();
+  const warmEmbedRegistry = createWarmEmbedHostRegistry();
+
+  // Mount 3 simultaneous split panes sharing atomRegistry.
+  const panes = [0, 1, 2].map((paneIdx) => ({
+    harness: createFakeReactHarness(),
+    chatKey: `hq1:thr-${paneIdx}`,
+    threadId: `thr-${paneIdx}`,
+  }));
+
+  const renderAllPanes = () => {
+    for (const pane of panes) {
+      pane.harness.render(() => ComposerWidgetSlot({
+        React: pane.harness.React,
+        jsx,
+        chatKey: pane.chatKey,
+        environmentId: "hq1",
+        threadId: pane.threadId,
+        threadTitle: "Main",
+        projectsAtom,
+        threadShellsAtom,
+        useAtomValue: (a) => a.value,
+        faviconCache,
+        faviconAtomFamily,
+        atomRegistry,
+        themeStore,
+        pinnedStore,
+        runtimeConfigStore,
+        embedStateCache,
+        warmEmbedRegistry,
+        faviconSettleTimeoutMs: 30,
+      }));
+    }
+  };
+
+  // Phase 1: Initial mount (3 envs, 382 projects) across 3 split panes.
+  renderAllPanes();
+  assert.equal(atomFamilyCallsForCached, 0, "faviconCache.peek hits must never wake faviconAtomFamily");
+  assert.ok(
+    peakActiveSubscriptions <= MAX_CONCURRENT_FAVICON_SUBS,
+    `Expected <= ${MAX_CONCURRENT_FAVICON_SUBS} concurrent subs, got ${peakActiveSubscriptions}`,
+  );
+
+  // Drain all async-resolvable subscriptions in batches; each delivery must self-unsubscribe and pump next.
+  let safety = 0;
+  while (safety < 100) {
+    safety += 1;
+    const resolvableNow = [...activeListeners.entries()].filter(([k]) => asyncResolvableKeys.has(k));
+    if (resolvableNow.length === 0) break;
+    for (const [key, cb] of resolvableNow) {
+      cb(`data:image/png;base64,ASYNC_${key}`);
+    }
+    assert.ok(
+      activeListeners.size <= MAX_CONCURRENT_FAVICON_SUBS,
+      `Active subs exceeded cap after drain: ${activeListeners.size}`,
+    );
+  }
+  // Wait for the 18 missing-favicon projects to hit their 30ms settle timeout.
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(activeListeners.size, 0, `Expected 0 active subscriptions at steady state, got ${activeListeners.size}`);
+
+  // Phase 2: hq0 reconnects (382 -> 548 projects) across all 3 split panes.
+  const subsBeforeReconnect = totalSubscribeCalls;
+  projectsAtom.value = allProjects;
+  renderAllPanes();
+  // All 166 hq0 projects were in peekCache (0..165), so hq0 reconnect must trigger 0 new subscriptions!
+  assert.equal(
+    totalSubscribeCalls,
+    subsBeforeReconnect,
+    `Expected 0 new subs when hq0 reconnects with cached icons, got ${totalSubscribeCalls - subsBeforeReconnect}`,
+  );
+  assert.equal(activeListeners.size, 0);
+
+  // Phase 3: Repeated hq0 disconnect/reconnect cycles must NOT re-subscribe settled/evicted keys.
+  for (let cycle = 0; cycle < 3; cycle += 1) {
+    projectsAtom.value = allProjects.filter((p) => p.environmentId !== "hq0");
+    renderAllPanes();
+    projectsAtom.value = allProjects;
+    renderAllPanes();
+  }
+  assert.equal(totalSubscribeCalls, subsBeforeReconnect, "Settled/evicted keys must never re-subscribe or thrash LRU");
+  assert.equal(activeListeners.size, 0, "Zero leaked favicon subscriptions after reconnect cycles");
+
+  for (const pane of panes) pane.harness.unmount();
+});
+
+test("mo-1oa5z2: buildProjectIconsMetadata avoids WeakMap bloat via non-enumerable symbol hash and reuses stable references", () => {
+  const makeProjects = (iconSuffix = "v1") => Array.from({ length: 40 }, (_, i) => ({
+    id: `proj-${i}`,
+    title: `Project ${i}`,
+    environmentId: ENVS[i % ENVS.length],
+    workspaceRoot: `/repos/org/proj-${i}`,
+    repositoryIdentity: { nameWithOwner: `org/proj-${i}` },
+    iconUrl: `data:image/png;base64,ICON_${i}_${iconSuffix}`,
+  }));
+
+  const shells = Array.from({ length: 200 }, (_, i) => ({
+    id: `thr-${i}`,
+    environmentId: ENVS[i % ENVS.length],
+    projectId: `proj-${i % 40}`,
+    title: `Thread ${i}`,
+  }));
+
+  const meta1 = buildProjectIconsMetadata(makeProjects("v1"), { hostOrigin: "https://t3.example.test" });
+  const entry = meta1.projectMetaById.get("proj-0");
+  assert.deepEqual(Object.keys(entry).sort(), ["projectIconUrl", "projectKey", "projectName"]);
+  assert.equal(
+    JSON.stringify(entry),
+    JSON.stringify({
+      projectKey: "org/proj-0",
+      projectName: "Project 0",
+      projectIconUrl: "data:image/png;base64,ICON_0_v1",
+    }),
+  );
+
+  const threadMeta1 = buildThreadProjectMetaMap(shells, meta1.projectMetaById);
+
+  // Fresh projects array with identical content must reuse exact projectMetaById and projectIcons refs.
+  const meta2 = buildProjectIconsMetadata(makeProjects("v1"), { hostOrigin: "https://t3.example.test" });
+  assert.strictEqual(meta2.projectMetaById, meta1.projectMetaById);
+  assert.strictEqual(meta2.projectIcons, meta1.projectIcons);
+
+  const threadMeta2 = buildThreadProjectMetaMap(shells, meta2.projectMetaById);
+  assert.strictEqual(threadMeta2, threadMeta1);
+
+  // Genuine icon change invalidates both projectMetaById and threadProjectMetaSignature.
+  const meta3 = buildProjectIconsMetadata(makeProjects("v2"), { hostOrigin: "https://t3.example.test" });
+  assert.notStrictEqual(meta3.projectMetaById, meta1.projectMetaById);
+  assert.notStrictEqual(meta3.projectIcons, meta1.projectIcons);
+  const threadMeta3 = buildThreadProjectMetaMap(shells, meta3.projectMetaById);
+  assert.notEqual(threadMeta3.threadProjectMetaSignature, threadMeta1.threadProjectMetaSignature);
+});
+
+test("mo-1oa5z2: NativeBottomPill, ComposerWidgetSlot, and T3TranscriptRail do not retain stale contexts/shells in V8 useCallback scopes", () => {
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+  const script = `
+    import assert from "node:assert/strict";
+    import {
+      ComposerWidgetSlot,
+      createThemeStore,
+      createPinnedWidgetStore,
+      createEmbedWidgetStateCache,
+      createWarmEmbedHostRegistry,
+    } from "./src/composer-widget-slot.mjs";
+    import { NativeBottomPill } from "./src/native-bottom-pill.mjs";
+    import { T3TranscriptRail } from "./src/t3-transcript-rail.mjs";
+
+    function makeStatefulReact() {
+      const hooks = [];
+      let idx = 0;
+      const sameDeps = (a, b) => (
+        Array.isArray(a) && Array.isArray(b) && a.length === b.length
+        && a.every((v, i) => Object.is(v, b[i]))
+      );
+      return {
+        hooks,
+        reset() { idx = 0; },
+        React: {
+          useState(init) {
+            const i = idx++;
+            if (i >= hooks.length) hooks.push(typeof init === "function" ? init() : init);
+            return [hooks[i], (v) => { hooks[i] = typeof v === "function" ? v(hooks[i]) : v; }];
+          },
+          useRef(init) {
+            const i = idx++;
+            if (i >= hooks.length) hooks.push({ current: init });
+            return hooks[i];
+          },
+          useMemo(fn, deps) {
+            const i = idx++;
+            if (i >= hooks.length || !sameDeps(hooks[i].deps, deps)) {
+              hooks[i] = { value: fn(), deps };
+            }
+            return hooks[i].value;
+          },
+          useCallback(fn, deps) {
+            const i = idx++;
+            if (i >= hooks.length || !sameDeps(hooks[i].deps, deps)) {
+              hooks[i] = { value: fn, deps };
+            }
+            return hooks[i].value;
+          },
+          useEffect() {},
+          useLayoutEffect() {},
+          useImperativeHandle() {},
+          useSyncExternalStore(_s, g) { return g(); },
+        },
+      };
+    }
+
+    const jsx = (type, props) => ({ type, props });
+
+    // 1. NativeBottomPill
+    const pillReact = makeStatefulReact();
+    const staleContexts = [];
+    const staleTitles = [];
+    const client = {
+      listQuestions: async () => [],
+      listActiveAndWaitingIssues: async () => [],
+      subscribeEvents: () => () => {},
+    };
+    for (let r = 0; r < 5; r += 1) {
+      let titles = { ["hq0:t-" + r]: "Title " + r };
+      let ctx = {
+        chatKey: "hq0:t-main",
+        scope: "thread",
+        projectKey: "org/repo",
+        threadId: "t-main",
+        environmentId: "hq0",
+        threadTitles: titles,
+        projectIcons: { "org/repo": "data:image/png;base64,ICON_" + r },
+        projectIconsSignature: "sig-" + r,
+      };
+      if (r < 4) {
+        staleContexts.push(new WeakRef(ctx));
+        staleTitles.push(new WeakRef(titles));
+      }
+      pillReact.reset();
+      NativeBottomPill({
+        React: pillReact.React,
+        jsx,
+        momentoOrigin: "https://momento.example.test",
+        context: ctx,
+        apiClient: client,
+        disableLiveUpdates: true,
+      });
+      ctx = null;
+      titles = null;
+    }
+
+    // 2. ComposerWidgetSlot
+    const slotReact = makeStatefulReact();
+    const staleSlotProjects = [];
+    const staleSlotShells = [];
+    const themeStore = createThemeStore({ documentObj: null });
+    const pinnedStore = createPinnedWidgetStore({ storage: null });
+    const runtimeConfigStore = { subscribe: () => () => {}, getSnapshot: () => [] };
+    const embedStateCache = createEmbedWidgetStateCache();
+    const warmEmbedRegistry = createWarmEmbedHostRegistry();
+    const projectsAtom = { value: [] };
+    const threadShellsAtom = { value: [] };
+    for (let r = 0; r < 5; r += 1) {
+      let projects = [{ id: "p-" + r, title: "Proj " + r, environmentId: "hq0", workspaceRoot: "/r/p-" + r }];
+      let shells = [{ id: "t-" + r, environmentId: "hq0", projectId: "p-" + r, title: "Thread " + r }];
+      if (r < 4) {
+        staleSlotProjects.push(new WeakRef(projects));
+        staleSlotShells.push(new WeakRef(shells));
+      }
+      projectsAtom.value = projects;
+      threadShellsAtom.value = shells;
+      slotReact.reset();
+      ComposerWidgetSlot({
+        React: slotReact.React,
+        jsx,
+        chatKey: "hq0:t-main",
+        environmentId: "hq0",
+        threadId: "t-main",
+        threadTitle: "Main",
+        projectsAtom,
+        threadShellsAtom,
+        useAtomValue: (a) => a.value,
+        themeStore,
+        pinnedStore,
+        runtimeConfigStore,
+        embedStateCache,
+        warmEmbedRegistry,
+      });
+      projects = null;
+      shells = null;
+    }
+
+    // 3. T3TranscriptRail
+    const railReact = makeStatefulReact();
+    const staleRailProjects = [];
+    const staleRailShells = [];
+    const railProjectsAtom = { value: [] };
+    const railShellsAtom = { value: [] };
+    for (let r = 0; r < 5; r += 1) {
+      let projects = [{ id: "rp-" + r, title: "RProj " + r, environmentId: "hq0", workspaceRoot: "/r/rp-" + r }];
+      let shells = [{ id: "rt-" + r, environmentId: "hq0", projectId: "rp-" + r, title: "RThread " + r }];
+      if (r < 4) {
+        staleRailProjects.push(new WeakRef(projects));
+        staleRailShells.push(new WeakRef(shells));
+      }
+      railProjectsAtom.value = projects;
+      railShellsAtom.value = shells;
+      railReact.reset();
+      T3TranscriptRail({
+        React: railReact.React,
+        jsx,
+        rows: [{ kind: "message", message: { id: "m-" + r, role: "user", text: "Hello " + r } }],
+        threadTitle: "Regular Thread",
+        threadKey: "hq0:rt-" + r,
+        projectsAtom: railProjectsAtom,
+        threadShellsAtom: railShellsAtom,
+        useAtomValue: (a) => a.value,
+        scrollElement: null,
+      });
+      projects = null;
+      shells = null;
+    }
+
+    globalThis.gc();
+    await new Promise((r) => setTimeout(r, 15));
+    globalThis.gc();
+
+    assert.deepEqual(staleContexts.map((w) => Boolean(w.deref())), [false, false, false, false], "Stale NativeBottomPill contexts leaked");
+    assert.deepEqual(staleTitles.map((w) => Boolean(w.deref())), [false, false, false, false], "Stale NativeBottomPill threadTitles leaked");
+    assert.deepEqual(staleSlotProjects.map((w) => Boolean(w.deref())), [false, false, false, false], "Stale ComposerWidgetSlot projects leaked");
+    assert.deepEqual(staleSlotShells.map((w) => Boolean(w.deref())), [false, false, false, false], "Stale ComposerWidgetSlot threadShells leaked");
+    assert.deepEqual(staleRailProjects.map((w) => Boolean(w.deref())), [false, false, false, false], "Stale T3TranscriptRail projects leaked");
+    assert.deepEqual(staleRailShells.map((w) => Boolean(w.deref())), [false, false, false, false], "Stale T3TranscriptRail threadShells leaked");
+  `;
+  execFileSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], {
+    cwd: repoRoot,
+    stdio: "pipe",
+  });
 });
