@@ -33,6 +33,7 @@ import {
   groupsFor,
   hiddenCount,
   keyOf,
+  migrateSidebarPreferences,
   organise,
   projectKeyOf,
   usesCustomLayout,
@@ -48,31 +49,7 @@ function read() {
   if (!snapshot) {
     try {
       const saved = JSON.parse(Storage.getItemSync(storageKey) ?? "null");
-      const base = defaults();
-      snapshot =
-        Array.isArray(saved?.groups) && Array.isArray(saved?.order)
-          ? {
-              ...base,
-              ...saved,
-              assignments:
-                saved.assignments && typeof saved.assignments === "object"
-                  ? saved.assignments
-                  : {},
-              projectAssignments:
-                saved.projectAssignments && typeof saved.projectAssignments === "object"
-                  ? saved.projectAssignments
-                  : {},
-              hiddenSections: Array.isArray(saved.hiddenSections)
-                ? saved.hiddenSections.filter((k: unknown): k is string => typeof k === "string")
-                : [],
-              hiddenProjects: Array.isArray(saved.hiddenProjects)
-                ? saved.hiddenProjects.filter((k: unknown): k is string => typeof k === "string")
-                : [],
-              hiddenThreads: Array.isArray(saved.hiddenThreads)
-                ? saved.hiddenThreads.filter((k: unknown): k is string => typeof k === "string")
-                : [],
-            }
-          : base;
+      snapshot = migrateSidebarPreferences(saved);
     } catch {
       snapshot = defaults();
     }

@@ -54,7 +54,6 @@ export const MOBILE_SIDEBAR_STRINGS = Object.freeze({
     shelfWorking: "Working",
     shelfSnoozed: "Snoozed",
     shelfSettled: "Settled",
-    orchestratorsName: "Orchestrators",
     close: "Close",
     dismiss: "Dismiss",
     save: "Save",
@@ -79,10 +78,7 @@ export const MOBILE_SIDEBAR_STRINGS = Object.freeze({
     deleteGroupTitle: (name) => `Delete ${name}?`,
     deleteGroupMessage: "Remove the group from its chats. The chats will remain.",
     keepPendingInGroup: "Keep pending in group",
-    inputLevelTopLevel: "Needs input: Top-level only",
-    inputLevelSubthreads: "Needs input: Subthreads",
-    emptyNeedsInputTitle: "No chats need input",
-    emptyNeedsInputDetail: "Show all chats to see the rest.",
+    hideOrchestratorSuffix: "Hide 'Orchestrator' suffix",
     optionsFor: (name) => `Options for ${name}`,
     organiseThread: (title) => `Organise ${title}`,
     languageSelectAria: "Select language",
@@ -121,7 +117,6 @@ export const MOBILE_SIDEBAR_STRINGS = Object.freeze({
     shelfWorking: "กำลังทำงาน",
     shelfSnoozed: "พักการแจ้งเตือน",
     shelfSettled: "เสร็จสิ้นแล้ว",
-    orchestratorsName: "Orchestrators",
     close: "ปิด",
     dismiss: "ปิดหน้าต่าง",
     save: "บันทึก",
@@ -146,10 +141,7 @@ export const MOBILE_SIDEBAR_STRINGS = Object.freeze({
     deleteGroupTitle: (name) => `ลบ ${name} หรือไม่?`,
     deleteGroupMessage: "นำกลุ่มนี้ออกจากแชททั้งหมด โดยแชทยังคงอยู่",
     keepPendingInGroup: "เก็บรายการรอดำเนินการไว้ในกลุ่ม",
-    inputLevelTopLevel: "รอข้อมูล: เฉพาะระดับบนสุด",
-    inputLevelSubthreads: "รอข้อมูล: รวมเธรดย่อย",
-    emptyNeedsInputTitle: "ไม่มีแชทที่รอข้อมูล",
-    emptyNeedsInputDetail: "แสดงแชททั้งหมดเพื่อดูรายการที่เหลือ",
+    hideOrchestratorSuffix: "ซ่อนคำว่า 'Orchestrator' ต่อท้าย",
     optionsFor: (name) => `ตัวเลือกสำหรับ ${name}`,
     organiseThread: (title) => `จัดการ ${title}`,
     languageSelectAria: "เลือกภาษา",
@@ -192,6 +184,18 @@ function statusBucket(thread) {
   if (["failed", "error"].includes(status)) return 1;
   if (["preparing", "queued", "starting", "running", "working", "in_progress", "waiting"].includes(status)) return 2;
   return 3;
+}
+
+export function isOrchestratorTitle(title) {
+  return typeof title === "string" && title.trim().length >= 12 && /\bOrchestrator$/i.test(title.trim());
+}
+
+export function formatOrchestratorDisplayTitle(title) {
+  if (typeof title !== "string") return title;
+  const trimmed = title.trim();
+  if (!/\bOrchestrator$/i.test(trimmed)) return title;
+  const stripped = trimmed.replace(/\s*\bOrchestrator$/i, "").trim();
+  return stripped || trimmed;
 }
 
 export function normaliseMobileSidebarSortMode(mode) {

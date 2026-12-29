@@ -41,7 +41,6 @@ export interface MobileSidebarStrings {
   readonly shelfWorking: string;
   readonly shelfSnoozed: string;
   readonly shelfSettled: string;
-  readonly orchestratorsName: string;
   readonly close: string;
   readonly dismiss: string;
   readonly save: string;
@@ -66,10 +65,7 @@ export interface MobileSidebarStrings {
   readonly deleteGroupTitle: (name: string) => string;
   readonly deleteGroupMessage: string;
   readonly keepPendingInGroup: string;
-  readonly inputLevelTopLevel: string;
-  readonly inputLevelSubthreads: string;
-  readonly emptyNeedsInputTitle: string;
-  readonly emptyNeedsInputDetail: string;
+  readonly hideOrchestratorSuffix: string;
   readonly optionsFor: (name: string) => string;
   readonly organiseThread: (title: string) => string;
   readonly languageSelectAria: string;
@@ -97,6 +93,8 @@ export const MOBILE_SIDEBAR_STRINGS: Readonly<Record<MobileSidebarLocale, Mobile
 export function resolveMobileSidebarLocale(locale: unknown): MobileSidebarLocale;
 export function getMobileSidebarStrings(locale: unknown): MobileSidebarStrings;
 export function isNeedsInputThread(thread: Record<string, unknown> | null | undefined): boolean;
+export function isOrchestratorTitle(title: unknown): boolean;
+export function formatOrchestratorDisplayTitle(title: string): string;
 export function normaliseMobileSidebarSortMode(mode: unknown): MobileSidebarSortMode;
 export function sortMobileSidebarThreads<T>(
   threads: readonly T[],
