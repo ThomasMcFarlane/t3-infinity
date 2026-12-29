@@ -65,7 +65,11 @@ const MCP_LAUNCH_HEX_RE = /^mcp:launch:([0-9a-f]{8,})$/i;
 const ORCHESTRATOR_TITLE_RE = /\bOrchestrator$/i;
 
 function isShellSettled(thread) {
-  return (thread?.settledOverride ?? thread?.source?.settledOverride) === "settled";
+  const override = thread?.settledOverride ?? thread?.source?.settledOverride ?? null;
+  if (override !== null) return override === "settled";
+  return thread?.settled === true
+    || thread?.source?.settled === true
+    || Boolean(thread?.settledAt ?? thread?.source?.settledAt);
 }
 
 function isShellOrchestrator(thread) {
@@ -1174,7 +1178,6 @@ export function createTrialPendingAtom(
     const getProjectIndexes = () => {
       if (cachedProjectIndexState) return cachedProjectIndexState;
       const liveOrchestratorIndex = createProjectTargetIndex();
-      const settledOrchestratorIndex = createProjectTargetIndex();
       const liveThreadIndex = createProjectTargetIndex();
       const activeShellsNewestFirst = [];
       for (const [k, shell] of shellByKey.entries()) {
@@ -1190,17 +1193,14 @@ export function createTrialPendingAtom(
       }
       activeShellsNewestFirst.sort((a, b) => b.ts - a.ts || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
       for (const { key: k, shell, settled } of activeShellsNewestFirst) {
+        if (settled) continue;
         if (isShellOrchestrator(shell)) {
-          if (settled) {
-            registerShellInProjectIndex(settledOrchestratorIndex, shell, k);
-          } else {
-            registerShellInProjectIndex(liveOrchestratorIndex, shell, k);
-          }
-        } else if (!settled) {
+          registerShellInProjectIndex(liveOrchestratorIndex, shell, k);
+        } else {
           registerShellInProjectIndex(liveThreadIndex, shell, k);
         }
       }
-      cachedProjectIndexState = { liveOrchestratorIndex, settledOrchestratorIndex, liveThreadIndex };
+      cachedProjectIndexState = { liveOrchestratorIndex, liveThreadIndex };
       return cachedProjectIndexState;
     };
 
@@ -1265,9 +1265,8 @@ export function createTrialPendingAtom(
     };
 
     const findProjectAttentionTarget = (projectString, fallbackProjectId = null, extraTokens = null, requiredEnvironmentId = null) => {
-      const { liveOrchestratorIndex, settledOrchestratorIndex, liveThreadIndex } = getProjectIndexes();
+      const { liveOrchestratorIndex, liveThreadIndex } = getProjectIndexes();
       return lookupProjectIndex(liveOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId)
-        ?? lookupProjectIndex(settledOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId)
         ?? lookupProjectIndex(liveThreadIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId);
     };
 
@@ -1397,6 +1396,7 @@ export function createTrialPendingAtom(
           archived.has(tk)
           || (shell.source?.archivedAt ?? shell.archivedAt ?? null) !== null
         ) return;
+        if (isProjectRouted && isShellSettled(shell)) return;
         seenTargetKeys.add(tk);
         emitTargets.push({ shell, ref: tRef, key: tk, isProjectRouted });
       };
@@ -1405,9 +1405,9 @@ export function createTrialPendingAtom(
 
       // When a question specifies a project (e.g. "DynacomSolutions/AiSwitcher") alongside
       // an external thread such as Inbox or a thread in another project, also surface the
-      // attention badge on that project's sidebar row (live orchestrator -> settled unarchived
-      // orchestrator -> deterministic live thread) without double-counting threads that already
-      // belong to the same project (preserving subthread input toggles).
+      // attention badge on that project's sidebar row (live orchestrator -> deterministic live
+      // thread, never a settled thread) without double-counting threads that already belong to
+      // the same project (preserving subthread input toggles).
       if (entry.project) {
         const entryEnv = (typeof entry.environmentId === "string" && entry.environmentId.trim()
           ? entry.environmentId.trim()
