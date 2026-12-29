@@ -1,0 +1,120 @@
+export type PillLocale = "en-GB" | "th";
+
+export type PillCopy = {
+  customDurationPlaceholder: string;
+  customDurationLabel: string;
+  durationInvalid: string;
+  durationEmpty: string;
+  durationPositive: string;
+  durationOutOfRange: string;
+  durationMinError: (formatted: string) => string;
+  durationMaxError: (formatted: string) => string;
+  durationAllowedError: string;
+  grantScopeLabel: string;
+  readyForTestLabel: string;
+  approve: string;
+  requestChanges: string;
+  requestedLimits: string;
+  requestedPrefix: string;
+  memoryLabel: string;
+  cpuLabel: string;
+  coresLabel: string;
+  currentTurn: string;
+  openThread: string;
+  showDetails: string;
+  hideDetails: string;
+  tabRunning: string;
+  tabWaiting: string;
+  tabQuestions: string;
+  tabApprovals: string;
+  all: (n: number) => string;
+  step: (index: number, total: number) => string;
+  testStep: (index: number, total: number) => string;
+  questionOf: (index: number, total: number) => string;
+  questionNumber: (index: number) => string;
+  decrease: (label: string) => string;
+  increase: (label: string) => string;
+};
+
+const COPY: Record<PillLocale, PillCopy> = {
+  "en-GB": {
+    customDurationPlaceholder: "e.g. 45m",
+    customDurationLabel: "Custom duration",
+    durationInvalid: "Enter a valid duration before approval (e.g. 30s, 15m, 2h, 1h30m).",
+    durationEmpty: "Enter a duration (e.g. 30s, 15m, 2h, 1h30m).",
+    durationPositive: "Duration must be greater than 0.",
+    durationOutOfRange: "Duration is out of range.",
+    durationMinError: (formatted) => `Minimum duration is ${formatted}.`,
+    durationMaxError: (formatted) => `Maximum duration is ${formatted}.`,
+    durationAllowedError: "Select one of the allowed duration options.",
+    grantScopeLabel: "Grant scope",
+    readyForTestLabel: "Ready for test",
+    approve: "Approve",
+    requestChanges: "Request changes",
+    requestedLimits: "Requested limits (read-only)",
+    requestedPrefix: "Requested",
+    memoryLabel: "memory",
+    cpuLabel: "CPU",
+    coresLabel: "cores",
+    currentTurn: "Current turn",
+    openThread: "Open thread",
+    showDetails: "▸ Details",
+    hideDetails: "▾ Hide details",
+    tabRunning: "Running",
+    tabWaiting: "Waiting",
+    tabQuestions: "Questions",
+    tabApprovals: "Approvals",
+    all: (n) => `All (${n})`,
+    step: (index, total) => `${index} / ${total}`,
+    testStep: (index, total) => `Test ${index} / ${total}`,
+    questionOf: (index, total) => `Question ${index} of ${total}`,
+    questionNumber: (index) => `Question ${index}`,
+    decrease: (label) => `Decrease ${label}`,
+    increase: (label) => `Increase ${label}`,
+  },
+  th: {
+    customDurationPlaceholder: "เช่น 45m",
+    customDurationLabel: "กำหนดระยะเวลาเอง",
+    durationInvalid: "กรุณาระบุระยะเวลาให้ถูกต้องก่อนอนุมัติ (เช่น 30s, 15m, 2h, 1h30m)",
+    durationEmpty: "กรุณาระบุระยะเวลา (เช่น 30s, 15m, 2h, 1h30m)",
+    durationPositive: "ระยะเวลาต้องมากกว่า 0",
+    durationOutOfRange: "ระยะเวลาอยู่นอกช่วงที่กำหนด",
+    durationMinError: (formatted) => `ระยะเวลาขั้นต่ำคือ ${formatted}`,
+    durationMaxError: (formatted) => `ระยะเวลาสูงสุดคือ ${formatted}`,
+    durationAllowedError: "กรุณาเลือกตัวเลือกระยะเวลาที่อนุญาต",
+    grantScopeLabel: "ขอบเขตสิทธิ์",
+    readyForTestLabel: "พร้อมทดสอบ",
+    approve: "อนุมัติ",
+    requestChanges: "ขอแก้ไข",
+    requestedLimits: "ขีดจำกัดที่ขอ (อ่านอย่างเดียว)",
+    requestedPrefix: "ที่ขอ",
+    memoryLabel: "หน่วยความจำ",
+    cpuLabel: "ซีพียู",
+    coresLabel: "คอร์",
+    currentTurn: "รอบปัจจุบัน",
+    openThread: "เปิดเธรด",
+    showDetails: "▸ รายละเอียด",
+    hideDetails: "▾ ซ่อนรายละเอียด",
+    tabRunning: "กำลังทำงาน",
+    tabWaiting: "กำลังรอ",
+    tabQuestions: "คำถาม",
+    tabApprovals: "รออนุมัติ",
+    all: (n) => `ทั้งหมด (${n})`,
+    step: (index, total) => `${index} / ${total}`,
+    testStep: (index, total) => `ทดสอบ ${index} / ${total}`,
+    questionOf: (index, total) => `คำถามที่ ${index} จาก ${total}`,
+    questionNumber: (index) => `คำถามที่ ${index}`,
+    decrease: (label) => `ลด${label}`,
+    increase: (label) => `เพิ่ม${label}`,
+  },
+};
+
+export function resolvePillLocale(raw?: string | null): PillLocale {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (value === "th" || value.startsWith("th-")) return "th";
+  return "en-GB";
+}
+
+export function getPillCopy(raw?: string | null): PillCopy {
+  return COPY[resolvePillLocale(raw)];
+}

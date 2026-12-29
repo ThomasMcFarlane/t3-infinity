@@ -20105,9 +20105,16 @@ test("Android tabs always open lists and a feed refresh never selects a new deta
 test("Android counter tabs render only the icon and number, with labels for screen readers", () => {
   const bar = fs.readFileSync(new URL("../mobile/overlay/apps/mobile/src/features/infinity/PillBar.tsx", import.meta.url), "utf8");
   const counters = bar.slice(bar.indexOf("{segments.map"));
-  assert.match(counters, /accessibilityLabel=.*titles\[tab\]/);
+  assert.match(counters, /accessibilityLabel=\{label\}/);
+  assert.match(counters, /tabTitle\(tab\)/);
+  assert.match(counters, /<ReadyForTestIcon/);
   assert.match(counters, /<SymbolIcon tab=\{tab\}/);
-  assert.deepEqual([...counters.matchAll(/<Text\b[^>]*>(.*?)<\/Text>/gs)].map(m => m[1]), ["{counts[tab]}"]);
+  assert.deepEqual([...counters.matchAll(/<Text\b[^>]*>(.*?)<\/Text>/gs)].map(m => m[1]), [
+    "{boundedRftCount}",
+    "{boundedRftCount}",
+    "{regularOnlyCount}",
+    "{counts[tab]}",
+  ]);
   assert.match(bar, /activity \|\| "Working"/);
 });
 
@@ -21637,4 +21644,177 @@ test("mo-iljuv3: NativeBottomPill portals lightbox dialog to document.body and v
   onKeyDown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
   tree = render();
   assert.equal(findOne(tree, (n) => n.type === "__PORTAL__"), null, "Escape must close portaled lightbox");
+});
+
+test("mo-tp7pn0 R1: Desktop grant_scope submits one_shot with memoised callbacks, renders all duration stops, Thai copy, and RFT pill icon", async (t) => {
+  const answerCalls = [];
+  const fakeClient = {
+    listQuestions: async () => [],
+    loadPinnedFeedData: async () => ({
+      activeTasks: [], waitingTasks: [], scopedIssues: [], unavailable: false, hasCompleteCounts: true,
+    }),
+    startLiveUpdates: () => () => {},
+    answerQuestion: async (id, body) => {
+      answerCalls.push({ id, body });
+      return { ok: true };
+    },
+  };
+
+  // 1. Grant scope selection submits "one_shot" when default is "thread_tree" (memoised callbacks)
+  const host = makeStatefulReact();
+  t.after(() => host.cleanup());
+  const approvalQ = {
+    id: "moq-scope-memo",
+    status: "open",
+    thread_id: "thr-scope",
+    project: "ThomasMcFarlane/t3-infinity",
+    title: "Allow Gmail access",
+    approval: {
+      action: "gws_token",
+      title: "Allow Gmail access",
+      controls: [
+        {
+          type: "grant_scope_select",
+          id: "grant_scope",
+          label: "Grant scope",
+          options: ["one_shot", "same_thread", "thread_tree"],
+          default_scope: "thread_tree",
+        },
+        {
+          type: "duration_select",
+          id: "duration",
+          label: "Duration",
+          options_secs: [60, 300, 900, 1800, 3600, 14400, 28800, 86400],
+          requested_secs: 900,
+          min_secs: 60,
+          max_secs: 86400,
+          allow_custom: true,
+        },
+      ],
+    },
+  };
+  const renderApproval = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      apiClient: fakeClient,
+      momentoOrigin: "https://example.test",
+      disableLiveUpdates: true,
+      context: { environmentId: "hq0", threadId: "thr-scope", chatKey: "hq0:thr-scope", scope: "inbox" },
+      initialQuestions: [approvalQ],
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    host.flush();
+    return out;
+  };
+  let tree = renderApproval();
+  const apRow = findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-scope-memo");
+  assert.ok(apRow, "expected approval row in list-first view");
+  apRow.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = renderApproval();
+
+  // All 8 duration stops must be rendered (no .slice(0, 6) cap)
+  const durPills = new Set(
+    findNodes(tree, (n) => n.type === "button" && n.props?.["data-t3-duration-pill"] !== undefined)
+      .map((n) => n.props["data-t3-duration-pill"]),
+  );
+  for (const expectedSec of ["60", "300", "900", "1800", "3600", "14400", "28800", "86400"]) {
+    assert.ok(durPills.has(expectedSec), `expected duration shortcut ${expectedSec}s to be rendered, got: ${[...durPills].join(",")}`);
+  }
+  assert.ok(durPills.size >= 8, `expected at least 8 duration shortcuts (no 6-item cap), got ${durPills.size}`);
+
+  const oneShotBtn = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot");
+  assert.ok(oneShotBtn, "expected one_shot scope button");
+  oneShotBtn.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = renderApproval();
+
+  const approveBtn = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-momento-decision"] === "approved");
+  assert.ok(approveBtn, "expected Approve button");
+  await approveBtn.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  assert.equal(answerCalls.length, 1);
+  assert.equal(answerCalls[0].body.approval_decision.granted.grant_scope, "one_shot");
+
+  // 2. Switching persisted locale to "th" renders Thai text on Desktop
+  const origLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const origDocument = globalThis.document;
+  t.after(() => {
+    if (origLocalStorageDesc) {
+      Object.defineProperty(globalThis, "localStorage", origLocalStorageDesc);
+    } else {
+      delete globalThis.localStorage;
+    }
+    globalThis.document = origDocument;
+  });
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem: (key) => (key === "t3-infinity:locale" ? "th" : null),
+    },
+  });
+  globalThis.document = { documentElement: { lang: "th" } };
+  const thHost = makeStatefulReact();
+  t.after(() => thHost.cleanup());
+  const renderTh = () => {
+    thHost.reset();
+    const out = NativeBottomPill({
+      React: thHost.React,
+      jsx,
+      apiClient: fakeClient,
+      momentoOrigin: "https://example.test",
+      disableLiveUpdates: true,
+      context: { environmentId: "hq0", threadId: "thr-th", chatKey: "hq0:thr-th", scope: "inbox" },
+      initialQuestions: [approvalQ],
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    thHost.flush();
+    return out;
+  };
+  let thTree = renderTh();
+  const thRow = findOne(thTree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-scope-memo");
+  thRow.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  thTree = renderTh();
+  const thText = collectText(thTree);
+  assert.match(thText, /ขอบเขตสิทธิ์/, `expected Thai grant scope heading, got: ${thText}`);
+  assert.match(thText, /ครั้งเดียว/, `expected Thai one_shot label, got: ${thText}`);
+  assert.match(thText, /เธรดนี้และเธรดลูก \(ถาวร\)/, `expected Thai permanent helper copy, got: ${thText}`);
+
+  // 3. Collapsed pill bar shows dedicated Ready-for-Test clipboard-check icon when RFT items are queued
+  const rftHost = makeStatefulReact();
+  t.after(() => rftHost.cleanup());
+  const rftQ = {
+    id: "moq-rft-bar",
+    status: "open",
+    kind: "sign_off",
+    thread_id: "thr-rft",
+    title: "Sign off PR #242",
+    prompts: [{ id: "p1", prompt: "Verify UI", options: [{ id: "ok", label: "Approve" }] }],
+  };
+  rftHost.reset();
+  const rftTree = NativeBottomPill({
+    React: rftHost.React,
+    jsx,
+    apiClient: fakeClient,
+    momentoOrigin: "https://example.test",
+    disableLiveUpdates: true,
+    context: { environmentId: "hq0", threadId: "thr-rft", chatKey: "hq0:thr-rft", scope: "inbox" },
+    initialQuestions: [rftQ],
+    initialExpanded: false,
+  });
+  rftHost.flush();
+  const inputTab = findOne(rftTree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+  assert.ok(inputTab, "expected input tab in collapsed pill bar");
+  assert.equal(inputTab.props["data-t3-pill-rft-count"], "1");
+  assert.ok(
+    findOne(inputTab, (n) => n.props?.["data-t3-rft-icon"] === "true"),
+    "collapsed pill bar must render dedicated clipboard-check Ready-for-Test icon when RFT items are queued",
+  );
+  assert.equal(
+    findOne(inputTab, (n) => n.props?.["data-ico"] === "question"),
+    null,
+    "collapsed pill bar must not show generic question icon when only RFT items are queued",
+  );
 });
