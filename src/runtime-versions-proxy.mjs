@@ -191,7 +191,19 @@ export function createRuntimeVersionsProxyHandler({
       return true;
     }
 
-    if (expectedAuthToken && !constantTimeBearerMatch(request.headers.authorization, expectedAuthToken)) {
+    if (!expectedAuthToken) {
+      const errBody = Buffer.from(JSON.stringify({ error: "unconfigured" }), "utf8");
+      countStatus(503);
+      response.writeHead(503, {
+        "Cache-Control": "no-store",
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": errBody.byteLength,
+        ...(isDraining() ? { Connection: "close" } : {}),
+      }).end(errBody);
+      return true;
+    }
+
+    if (!constantTimeBearerMatch(request.headers.authorization, expectedAuthToken)) {
       const errBody = Buffer.from(JSON.stringify({ error: "unauthorized" }), "utf8");
       countStatus(401);
       response.writeHead(401, {

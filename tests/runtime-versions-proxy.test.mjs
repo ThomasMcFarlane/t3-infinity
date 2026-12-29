@@ -115,4 +115,20 @@ describe("runtime-versions-proxy", () => {
     assert.strictEqual(cachedRes.status, 200);
     assert.strictEqual(calls.length, 2);
   });
+
+  test("fails closed with 503 when authToken is unset and does not contact upstreams", async () => {
+    let called = 0;
+    const handler = createRuntimeVersionsProxyHandler({
+      upstreams: ["http://t3-hq0.t3-cluster.svc.cluster.local:9479/api/runtime-versions"],
+      authToken: "",
+      fetchImpl: async () => {
+        called += 1;
+        return { ok: true, status: 200, json: async () => ({ nodes: { hq0: {} }, threads: {} }) };
+      },
+    });
+    const res = makeRes();
+    await handler(makeReq("GET", RUNTIME_VERSIONS_PROXY_ENDPOINT, { origin: "t3code://app" }), res);
+    assert.strictEqual(res.status, 503);
+    assert.strictEqual(called, 0);
+  });
 });

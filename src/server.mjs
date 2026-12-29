@@ -337,12 +337,14 @@ function loadRuntimeConfig() {
   const rightPanels = mergeRightPanelLists(fileRightPanels, envRightPanels);
   const perfReportUrl = parsePerfReportUrl(T3_INFINITY_PERF_REPORT_URL ?? filePerfReportUrl);
   const telemetryUrl = parsePerfReportUrl(T3_INFINITY_TELEMETRY_URL ?? fileTelemetryUrl);
-  const runtimeVersionsUrl = deriveRuntimeVersionsUrl({
-    explicitUrl: T3_INFINITY_RUNTIME_VERSIONS_URL,
-    fileUrl: fileRuntimeVersionsUrl,
-    telemetryUrl,
-  });
   const runtimeVersionsToken = runtimeVersionsAuthToken || undefined;
+  const runtimeVersionsUrl = runtimeVersionsToken
+    ? deriveRuntimeVersionsUrl({
+        explicitUrl: T3_INFINITY_RUNTIME_VERSIONS_URL,
+        fileUrl: fileRuntimeVersionsUrl,
+        telemetryUrl,
+      })
+    : undefined;
   return { defaultWidgets, rightPanels, perfReportUrl, telemetryUrl, runtimeVersionsUrl, runtimeVersionsToken };
 }
 

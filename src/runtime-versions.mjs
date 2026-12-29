@@ -1417,16 +1417,17 @@ export function createRuntimeVersionsStore({
       const fallbackCandidates = candidates.filter(candidate => candidate.fallback);
 
       if (primaryCandidates.length > 0) {
-        await Promise.allSettled(primaryCandidates.map(async (candidate) => {
+        const results = await Promise.allSettled(primaryCandidates.map(async (candidate) => {
           const payload = await fetchCandidate(candidate.url, request);
-          if (request !== inFlight || !payload) return;
-          sources.push({ ...candidate, payload, receivedAtMs: nowImpl() });
-          consecutiveFailures = 0;
-          lastSuccessAt = nowImpl();
-          snapshot = combineSources(sources, origins, knownEnvironments);
-          notify();
+          if (request !== inFlight || !payload) return null;
+          return { ...candidate, payload, receivedAtMs: nowImpl() };
         }));
         if (request !== inFlight) return snapshot;
+        for (const result of results) {
+          if (result.status === "fulfilled" && result.value) {
+            sources.push(result.value);
+          }
+        }
       }
 
       if (!hasAnyThreadTelemetry()) {
