@@ -1556,3 +1556,87 @@ test("mo-i9f54m R1 Minor: aborted restore due to detached element allows remount
     cleanup();
   }
 });
+
+test("mo-i9f54m R2 P2: Mod+Alt+Enter and Mod+Shift+Enter clear draft on empty composer while bare Shift+Enter does not", async () => {
+  const h = createDraftPersistenceHarness({ chatKey: "hq0:mod-enter", debounceMs: 80 });
+  try {
+    // Bare Shift+Enter inserts a newline and must NOT schedule draft clearing.
+    persistComposerDraft("hq0:mod-enter", "Bare shift newline", { storageImpl: h.storage });
+    h.composer.value = "";
+    h.docListeners.get("keydown")({
+      key: "Enter",
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: true,
+      altKey: false,
+      isComposing: false,
+      target: h.composer,
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(loadComposerDraft("hq0:mod-enter", { storageImpl: h.storage })?.text, "Bare shift newline");
+
+    // Mod+Alt+Enter (sendAndNewThread / sendBackground) clears draft once composer empties.
+    persistComposerDraft("hq0:mod-enter", "Alt enter send", { storageImpl: h.storage });
+    h.composer.value = "Alt enter send";
+    h.docListeners.get("keydown")({
+      key: "Enter",
+      ctrlKey: false,
+      metaKey: true,
+      shiftKey: false,
+      altKey: true,
+      isComposing: false,
+      target: h.composer,
+    });
+    h.composer.value = "";
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(loadComposerDraft("hq0:mod-enter", { storageImpl: h.storage }), null);
+
+    // Mod+Shift+Enter (steer/send) clears draft once composer empties.
+    persistComposerDraft("hq0:mod-enter", "Shift mod enter send", { storageImpl: h.storage });
+    h.composer.value = "Shift mod enter send";
+    h.docListeners.get("keydown")({
+      key: "Enter",
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: true,
+      altKey: false,
+      isComposing: false,
+      target: h.composer,
+    });
+    h.composer.value = "";
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(loadComposerDraft("hq0:mod-enter", { storageImpl: h.storage }), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("mo-i9f54m R2 Non-blocking #1: Enter re-check does not clear thread A draft after switching to empty thread B", async () => {
+  const h = createDraftPersistenceHarness({ chatKey: "hq0:thread-a", debounceMs: 80 });
+  try {
+    persistComposerDraft("hq0:thread-a", "Unsent thread A draft", { storageImpl: h.storage });
+    h.composer.value = "Unsent thread A draft";
+    // User presses Enter (e.g. to accept a menu item) on thread A.
+    h.docListeners.get("keydown")({
+      key: "Enter",
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+      isComposing: false,
+      target: h.composer,
+    });
+    // Within 1 s, user switches to empty thread B while the composer node remains connected.
+    h.setChatKey("hq0:thread-b");
+    h.composer.value = "";
+
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(
+      loadComposerDraft("hq0:thread-a", { storageImpl: h.storage })?.text,
+      "Unsent thread A draft",
+      "Switching to an empty thread within 1 s must not delete thread A's unsent draft",
+    );
+  } finally {
+    h.cleanup();
+  }
+});

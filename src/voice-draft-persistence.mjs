@@ -1348,7 +1348,8 @@ export function installComposerDraftPersistence({
   }
 
   function onKeyDown(event) {
-    if (event?.key !== "Enter" || event.shiftKey || event.isComposing || event.altKey) {
+    const isModHeld = Boolean(event?.ctrlKey || event?.metaKey);
+    if (event?.key !== "Enter" || event.isComposing || (event.shiftKey && !isModHeld)) {
       return;
     }
     const target = event?.target;
@@ -1372,17 +1373,23 @@ export function installComposerDraftPersistence({
         if (entry.cancelled || pendingEnterChecks.get(capturedOwnerKey) !== entry) return;
         const text = readEditableText(target);
         const currentOwnerKey = resolveActiveThreadChatKey(target, windowImpl);
+        const ownerChanged = currentOwnerKey !== capturedOwnerKey;
         const draftPromoted =
           target.isConnected === false
           && isDraftOwnerKey(capturedOwnerKey)
-          && currentOwnerKey !== capturedOwnerKey;
-        if (!text.trim() || draftPromoted) {
+          && ownerChanged;
+        if (draftPromoted) {
           pendingEnterChecks.delete(capturedOwnerKey);
           clearOwner(capturedOwnerKey);
           return;
         }
-        if (target.isConnected === false && currentOwnerKey !== capturedOwnerKey) {
+        if (ownerChanged) {
           pendingEnterChecks.delete(capturedOwnerKey);
+          return;
+        }
+        if (!text.trim()) {
+          pendingEnterChecks.delete(capturedOwnerKey);
+          clearOwner(capturedOwnerKey);
           return;
         }
         scheduleCheck(attempt + 1);
