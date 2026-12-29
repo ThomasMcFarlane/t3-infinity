@@ -680,6 +680,7 @@ export function InfinityPill(props: Props) {
       startedAt={activeStartedAt}
       counts={unfilteredCounts}
       expanded={Boolean(activeDrawer)}
+      joined={Boolean(current && closingStage !== "closing-x")}
       toggle={
         defaultTab
           ? () => show(activeDrawer ? null : { tab: defaultTab })

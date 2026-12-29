@@ -85,6 +85,11 @@ import {
   resolveDurationControlSpec,
   resolveMemoryControlSpec,
   resolvePromptOptionLayout,
+  formatBytesAsGibInput,
+  isResourceValueServerValid,
+  parseCoresInputToMillis,
+  parseGibInputToBytes,
+  snapResourceValueToServerRule,
   safePreviewHtml,
   safeQuestionLinkHref,
   safeQuestionImageUrl,
@@ -2708,15 +2713,91 @@ test("mo-f3t2jh: interactive memory_slider and cpu_slider controls render, stop 
   const cpuCtrl = findOne(tree, (n) => n.props?.["data-t3-cpu-control"] === "q-res-ui-1");
   memSlider = findOne(tree, (n) => n.props?.["data-t3-memory-slider"] === "q-res-ui-1");
   cpuSlider = findOne(tree, (n) => n.props?.["data-t3-cpu-slider"] === "q-res-ui-1");
+  let memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
+  let cpuInput = findOne(tree, (n) => n.props?.["data-t3-cpu-input"] === "q-res-ui-1");
+  assert.ok(memInput, "memory numeric input must render");
+  assert.ok(cpuInput, "cpu numeric input must render");
+  assert.equal(memInput.props.value, "8");
+  assert.equal(cpuInput.props.value, "4");
+
+  // Fine-step buttons sync slider + numeric input
+  const memInc = findOne(tree, (n) => n.props?.["data-t3-memory-inc"] === "q-res-ui-1");
+  const cpuDec = findOne(tree, (n) => n.props?.["data-t3-cpu-dec"] === "q-res-ui-1");
+  assert.ok(memInc && cpuDec, "stepper buttons must render");
+  memInc.props.onClick({ stopPropagation() {} });
+  cpuDec.props.onClick({ stopPropagation() {} });
+  tree = renderWith([baseQ]);
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
+  cpuInput = findOne(tree, (n) => n.props?.["data-t3-cpu-input"] === "q-res-ui-1");
+  assert.equal(memInput.props.value, "9");
+  assert.equal(cpuInput.props.value, "3.5");
+
+  // Manual human-readable numeric entry snaps to server step (step_bytes = 1 GiB -> 12.5 snaps to 12)
+  memInput.props.onChange({ target: { value: "12.5" } });
+  cpuInput.props.onChange({ target: { value: "5.5" } });
+  tree = renderWith([baseQ]);
+  memBadge = findOne(tree, (n) => n.props?.["data-t3-memory-badge"] === "q-res-ui-1");
+  cpuBadge = findOne(tree, (n) => n.props?.["data-t3-cpu-badge"] === "q-res-ui-1");
+  assert.equal(memBadge.props["data-t3-memory-value"], String(12 * gib));
+  assert.equal(cpuBadge.props["data-t3-cpu-value"], "5500");
+
+  // Out-of-range typing disables Approve and clamps cleanly on blur
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
+  memInput.props.onChange({ target: { value: "64" } });
+  tree = renderWith([baseQ]);
+  assert.ok(findOne(tree, (n) => n.props?.["data-t3-memory-error"] === "q-res-ui-1"), "out-of-range memory shows error");
+  assert.equal(
+    findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved").props.disabled,
+    true,
+    "Approve must be disabled when memory input has an error",
+  );
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
+  memInput.props.onBlur({
+    relatedTarget: {
+      getAttribute: (attr) => (attr === "data-t3-momento-decision" ? "approved" : null),
+    },
+  });
+  tree = renderWith([baseQ]);
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
+  assert.equal(memInput.props.value, "16");
+
+  // First click on Approve after blur-clamp is suppressed so user confirms clamped value
+  let approveBtnAfterClamp = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+  assert.equal(approveBtnAfterClamp.props.disabled, false);
+  await approveBtnAfterClamp.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(submitted.length, 0, "first Approve click after clamp must not submit silently");
+
+  // Malformed number 9.9.9 shows valid-number error (not range error)
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
+  memInput.props.onChange({ target: { value: "9.9.9" } });
+  tree = renderWith([baseQ]);
+  const malformedErr = findOne(tree, (n) => n.props?.["data-t3-memory-error"] === "q-res-ui-1");
+  assert.ok(malformedErr);
+  const malformedErrText = Array.isArray(malformedErr.props?.children)
+    ? malformedErr.props.children.join("")
+    : String(malformedErr.props?.children ?? "");
+  assert.match(malformedErrText, /valid positive number/i);
+
+  // Set back to 8 GiB / 4 cores via input for submission check
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
+  memInput.props.onChange({ target: { value: "8" } });
+  cpuInput = findOne(tree, (n) => n.props?.["data-t3-cpu-input"] === "q-res-ui-1");
+  cpuInput.props.onChange({ target: { value: "4" } });
+  tree = renderWith([baseQ]);
+
   let stopped = 0;
   const fakeEvent = { stopPropagation() { stopped += 1; }, preventDefault() {} };
   memCtrl.props.onClick(fakeEvent);
   memCtrl.props.onKeyDown(fakeEvent);
   memSlider.props.onKeyDown(fakeEvent);
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
+  cpuInput = findOne(tree, (n) => n.props?.["data-t3-cpu-input"] === "q-res-ui-1");
+  memInput.props.onKeyDown(fakeEvent);
+  cpuInput.props.onKeyDown(fakeEvent);
   cpuCtrl.props.onClick(fakeEvent);
   cpuCtrl.props.onKeyDown(fakeEvent);
   cpuSlider.props.onKeyDown(fakeEvent);
-  assert.equal(stopped, 6);
+  assert.equal(stopped, 8);
 
   // Submit Approve -> verifies grantedOverrides sent
   const approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
@@ -2728,6 +2809,49 @@ test("mo-f3t2jh: interactive memory_slider and cpu_slider controls render, stop 
   assert.equal(submitted[0].body.approval_decision.granted.cpu_millis, 4000);
 
   host.cleanup();
+
+  // Exact bounds that round at 3 decimals (1000 MiB, 8,000,000,000 bytes) must not mutate or error on unedited focus/blur
+  const exactHost = makeStatefulReact();
+  const unalignedQ = {
+    id: "q-res-ui-exact",
+    status: "open",
+    thread_key: "hq0:t-1",
+    approval: {
+      title: "Exact resource bounds",
+      controls: [
+        { type: "memory_slider", requested_bytes: 1000 * 1024 * 1024, min_bytes: 1000 * 1024 * 1024, max_bytes: 8_000_000_000, step_bytes: 1000 * 1024 * 1024 },
+        { type: "cpu_slider", requested_milli: 2250, min_milli: 500, max_milli: 8000, step_milli: 500 },
+      ],
+    },
+  };
+  const renderExact = () => {
+    exactHost.reset();
+    const t = NativeBottomPill({
+      React: exactHost.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      hostApprovalsStore: null,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: true,
+      initialQuestions: [unalignedQ],
+    });
+    exactHost.flush();
+    return t;
+  };
+  let exactTree = openApprovalRow(renderExact(), renderExact, "momento:q-res-ui-exact");
+  const exactMemInput = findOne(exactTree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-exact");
+  assert.ok(exactMemInput, "exact memory input must render");
+  exactMemInput.props.onBlur();
+  exactTree = renderExact();
+  assert.equal(findOne(exactTree, (n) => n.props?.["data-t3-memory-error"] === "q-res-ui-exact"), null);
+  assert.equal(
+    findOne(exactTree, (n) => n.props?.["data-t3-memory-badge"] === "q-res-ui-exact").props["data-t3-memory-value"],
+    String(1000 * 1024 * 1024),
+  );
+  exactHost.cleanup();
 });
 
 test("mo-tp7pn0, mo-2hpb78: interactive grant_scope_select segmented bar renders, switches scope, uses persisted locale, handles roving keys, avoids stale badge, validates stale choice, and clears on submit", async () => {
@@ -22263,6 +22387,346 @@ test("mo-tp7pn0 R1: Desktop grant_scope submits one_shot with memoised callbacks
     null,
     "collapsed pill bar must not show Questions tab when only RFT items are queued",
   );
+});
+
+test("mo-w3xi0z R2: Desktop min=0 lattice snapping, 3-decimal boundary rounding, and blur-click guard notice", () => {
+  const GIB = 1024 ** 3;
+
+  // Blocker 1: min = 0 counts steps from real min (0), excludes 0 output
+  const zeroMinCpuSpec = { min: 0, max: 8000, step: 500, requested: 1000 };
+  assert.equal(isResourceValueServerValid(0, zeroMinCpuSpec), false);
+  assert.equal(isResourceValueServerValid(3000, zeroMinCpuSpec), true);
+  assert.equal(isResourceValueServerValid(3001, zeroMinCpuSpec), false);
+  assert.equal(snapResourceValueToServerRule(3000, zeroMinCpuSpec), 3000);
+  assert.equal(snapResourceValueToServerRule(100, zeroMinCpuSpec), 500);
+  assert.deepEqual(
+    parseCoresInputToMillis(
+      "3",
+      { minMilli: 0, maxMilli: 8000, stepMilli: 500, requestedMilli: 1000 },
+      { snap: true },
+    ),
+    { ok: true, value: 3000, clamped: false, snapped: false },
+  );
+  assert.deepEqual(
+    parseCoresInputToMillis(
+      "0.1",
+      { minMilli: 0, maxMilli: 8000, stepMilli: 500, requestedMilli: 1000 },
+      { clamp: true, snap: true },
+    ),
+    { ok: true, value: 500, clamped: false, snapped: true },
+  );
+
+  const zeroMinMemSpec = { min: 0, max: 16 * GIB, step: 1 * GIB, requested: 4 * GIB };
+  assert.equal(isResourceValueServerValid(0, zeroMinMemSpec), false);
+  assert.equal(isResourceValueServerValid(9 * GIB, zeroMinMemSpec), true);
+  assert.equal(isResourceValueServerValid(9 * GIB + 1, zeroMinMemSpec), false);
+  assert.equal(snapResourceValueToServerRule(9 * GIB, zeroMinMemSpec), 9 * GIB);
+  assert.deepEqual(
+    parseGibInputToBytes(
+      "9",
+      { minBytes: 0, maxBytes: 16 * GIB, stepBytes: 1 * GIB, requestedBytes: 4 * GIB },
+      { snap: true },
+    ),
+    { ok: true, value: 9 * GIB, clamped: false, snapped: false },
+  );
+
+  // Medium 5: retyping exact 3-decimal displayed min/max strings maps directly to min/max
+  assert.equal(formatBytesAsGibInput(8_000_000_000), "7.451");
+  assert.equal(formatBytesAsGibInput(1_000_000_000), "0.931");
+  const decBounds = {
+    minBytes: 1_000_000_000,
+    maxBytes: 8_000_000_000,
+    stepBytes: 1_000_000_000,
+    requestedBytes: 4_000_000_000,
+  };
+  assert.deepEqual(parseGibInputToBytes("7.451", decBounds), {
+    ok: true,
+    value: 8_000_000_000,
+    clamped: false,
+    snapped: false,
+  });
+  assert.deepEqual(parseGibInputToBytes("0.931", decBounds), {
+    ok: true,
+    value: 1_000_000_000,
+    clamped: false,
+    snapped: false,
+  });
+  assert.deepEqual(parseGibInputToBytes("7.452", decBounds), { ok: false, reason: "range" });
+  assert.deepEqual(parseGibInputToBytes("0.930", decBounds), { ok: false, reason: "range" });
+
+  // Medium 4: blur-click guard ties to Approve press/relatedTarget (no 400ms timer) and shows localized notice
+  const src = fs.readFileSync(
+    path.join(path.dirname(fileURLToPath(import.meta.url)), "../src/native-bottom-pill.mjs"),
+    "utf8",
+  );
+  assert.match(src, /const suppressNextApproveRef = useRef\(new Set\(\)\);/);
+  assert.match(src, /const approvePointerDownRef = useRef\(new Set\(\)\);/);
+  assert.doesNotMatch(src, /suppressNextApproveRef\.current\.set\(q\.id,\s*Date\.now\(\)\s*\+\s*400\);/);
+  assert.match(src, /pillCopy\.resourceAdjustedNotice/);
+});
+
+test("mo-w3xi0z R3: slow Approve click (>500ms) after snap-blur requires second click and min=0 CPU range message formats 0", async () => {
+  const gib = 1024 ** 3;
+  const host = makeStatefulReact();
+  const submitted = [];
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async answerQuestion(id, body) {
+      submitted.push({ id, body });
+      return { ok: true };
+    },
+    startLiveUpdates() { return () => {}; },
+    async dismissQuestion() { return { ok: true }; },
+    async saveQuestionDraft() { return { ok: true }; },
+  };
+
+  const renderWith = (questions) => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      hostApprovalsStore: null,
+      context: { chatKey: "hq0:t-r3", threadId: "t-r3", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: true,
+      initialQuestions: questions,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const q = {
+    id: "q-r3-1",
+    status: "open",
+    thread_key: "hq0:t-r3",
+    title: "Raise pod resources",
+    approval: {
+      title: "Raise pod resources",
+      summary: "Test slow Approve after snap-blur and min=0 CPU range",
+      controls: [
+        {
+          type: "memory_slider",
+          label: "Memory limit",
+          requested_bytes: 4 * gib,
+          min_bytes: 1 * gib,
+          max_bytes: 16 * gib,
+          step_bytes: 1 * gib,
+        },
+        {
+          type: "cpu_slider",
+          label: "CPU limit",
+          requested_milli: 1000,
+          min_milli: 0,
+          max_milli: 4000,
+          step_milli: 500,
+        },
+      ],
+    },
+  };
+
+  let tree = openApprovalRow(renderWith([q]), () => renderWith([q]), "momento:q-r3-1");
+
+  // 1) CPU min=0 range error must format "0 cores", never "  cores"
+  let cpuInput = findOne(tree, (n) => n.props?.["data-t3-cpu-input"] === "q-r3-1");
+  cpuInput.props.onChange({ target: { value: "10" } });
+  tree = renderWith([q]);
+  const cpuErr = findOne(tree, (n) => n.props?.["data-t3-cpu-error"] === "q-r3-1");
+  assert.ok(cpuErr, "out-of-range CPU input must show error");
+  const cpuErrText = Array.isArray(cpuErr.props?.children)
+    ? cpuErr.props.children.join("")
+    : String(cpuErr.props?.children ?? "");
+  assert.equal(cpuErrText, "Enter a value between 0 cores and 4 cores.");
+
+  // Clear CPU input error by entering valid value
+  cpuInput = findOne(tree, (n) => n.props?.["data-t3-cpu-input"] === "q-r3-1");
+  cpuInput.props.onChange({ target: { value: "1" } });
+  tree = renderWith([q]);
+
+  // 2) Memory snap-blur on slow Approve press (>500ms hold) must NOT submit on first click
+  let memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-r3-1");
+  memInput.props.onChange({ target: { value: "12.5" } });
+  tree = renderWith([q]);
+
+  let approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+  assert.equal(approveBtn.props.disabled, false);
+
+  const realDateNow = Date.now;
+  let fakeNow = realDateNow();
+  Date.now = () => fakeNow;
+  try {
+    // Pointer presses Approve -> input blurs and snaps 12.5 GiB -> 12 GiB
+    approveBtn.props.onPointerDown();
+    approveBtn.props.onMouseDown();
+    memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-r3-1");
+    memInput.props.onBlur({});
+    tree = renderWith([q]);
+
+    // Hold mouse button for 650ms (>500ms) before releasing and clicking
+    fakeNow += 650;
+    approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+    approveBtn.props.onPointerUp();
+    approveBtn.props.onMouseUp();
+    await approveBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = renderWith([q]);
+
+    assert.equal(submitted.length, 0, "first Approve click after >500ms hold on snap-blur must not submit");
+    memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-r3-1");
+    assert.equal(memInput.props.value, "12", "memory input must reflect snapped value 12 GiB");
+
+    // Second explicit click submits the snapped 12 GiB value
+    approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+    await approveBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(submitted.length, 1, "second Approve click must submit");
+    assert.equal(submitted[0].body.approval_decision.granted.memory_bytes, 12 * gib);
+    assert.equal(submitted[0].body.approval_decision.granted.cpu_millis, 1000);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+test("mo-w3xi0z R4: drag-off/drag-back/release still suppresses first Approve click after snap-blur, and fresh click after release-outside submits", async () => {
+  const gib = 1024 ** 3;
+  const host = makeStatefulReact();
+  const submitted = [];
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async answerQuestion(id, body) {
+      submitted.push({ id, body });
+      return { ok: true };
+    },
+    startLiveUpdates() { return () => {}; },
+    async dismissQuestion() { return { ok: true }; },
+    async saveQuestionDraft() { return { ok: true }; },
+  };
+
+  const renderWith = (questions) => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      hostApprovalsStore: null,
+      context: { chatKey: "hq0:t-r4", threadId: "t-r4", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: true,
+      initialQuestions: questions,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const q = {
+    id: "q-r4-1",
+    status: "open",
+    thread_key: "hq0:t-r4",
+    title: "Raise pod resources",
+    approval: {
+      title: "Raise pod resources",
+      summary: "Test drag-off/drag-back and release-outside after snap-blur",
+      controls: [
+        {
+          type: "memory_slider",
+          label: "Memory limit",
+          requested_bytes: 4 * gib,
+          min_bytes: 1 * gib,
+          max_bytes: 16 * gib,
+          step_bytes: 1 * gib,
+        },
+        {
+          type: "cpu_slider",
+          label: "CPU limit",
+          requested_milli: 1000,
+          min_milli: 0,
+          max_milli: 4000,
+          step_milli: 500,
+        },
+      ],
+    },
+  };
+
+  // Case 1: drag-off -> drag-back -> release must STILL suppress the first click
+  let tree = openApprovalRow(renderWith([q]), () => renderWith([q]), "momento:q-r4-1");
+  let memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-r4-1");
+  memInput.props.onChange({ target: { value: "12.5" } });
+  tree = renderWith([q]);
+
+  let approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+  approveBtn.props.onPointerDown();
+  approveBtn.props.onMouseDown();
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-r4-1");
+  memInput.props.onBlur({});
+  tree = renderWith([q]);
+
+  approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+  approveBtn.props.onPointerLeave();
+  approveBtn.props.onMouseLeave();
+  approveBtn.props.onPointerUp();
+  approveBtn.props.onMouseUp();
+  await approveBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  tree = renderWith([q]);
+
+  assert.equal(submitted.length, 0, "drag-off/drag-back/release click after snap-blur must be suppressed");
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-r4-1");
+  assert.equal(memInput.props.value, "12", "memory input must reflect snapped value 12 GiB");
+
+  // Case 2: fresh click after release-outside clears suppression in onPointerDown and submits cleanly
+  const host2 = makeStatefulReact();
+  const renderWith2 = (questions) => {
+    host2.reset();
+    const tree2 = NativeBottomPill({
+      React: host2.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      hostApprovalsStore: null,
+      context: { chatKey: "hq0:t-r4", threadId: "t-r4", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: true,
+      initialQuestions: questions,
+    });
+    host2.flush();
+    return tree2;
+  };
+  const q2 = {
+    ...q,
+    id: "q-r4-2",
+  };
+  tree = openApprovalRow(renderWith2([q2]), () => renderWith2([q2]), "momento:q-r4-2");
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-r4-2");
+  memInput.props.onChange({ target: { value: "12.5" } });
+  tree = renderWith2([q2]);
+
+  approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+  approveBtn.props.onPointerDown();
+  approveBtn.props.onMouseDown();
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-r4-2");
+  memInput.props.onBlur({});
+  tree = renderWith2([q2]);
+
+  // User drags off and releases outside (no onClick for the first press)
+  approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+  approveBtn.props.onPointerLeave();
+  approveBtn.props.onMouseLeave();
+  approveBtn.props.onPointerUp();
+  approveBtn.props.onMouseUp();
+  assert.equal(submitted.length, 0, "release outside must not submit");
+
+  // Subsequent fresh press & click must submit cleanly on the first fresh click
+  approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+  approveBtn.props.onPointerDown();
+  approveBtn.props.onMouseDown();
+  approveBtn.props.onPointerUp();
+  approveBtn.props.onMouseUp();
+  await approveBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(submitted.length, 1, "subsequent fresh click after release-outside must submit cleanly");
+  assert.equal(submitted[0].id, "q-r4-2");
+  assert.equal(submitted[0].body.approval_decision.granted.memory_bytes, 12 * gib);
 });
 
 test("mo-7idu9g: desktop pill localises audio controls in en-GB and th and isolates option click propagation", () => {

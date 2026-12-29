@@ -19,6 +19,14 @@ export type PillCopy = {
   memoryLabel: string;
   cpuLabel: string;
   coresLabel: string;
+  memoryInputLabel: string;
+  cpuInputLabel: string;
+  resourceRangeError: (min: string, max: string) => string;
+  resourceNumberInvalid: string;
+  resourceAdjustedNotice: (label: string, value: string) => string;
+  checkGrantControls: string;
+  decrease: (label: string) => string;
+  increase: (label: string) => string;
   currentTurn: string;
   openThread: string;
   showDetails: string;
@@ -33,8 +41,6 @@ export type PillCopy = {
   testStep: (index: number, total: number) => string;
   questionOf: (index: number, total: number) => string;
   questionNumber: (index: number) => string;
-  decrease: (label: string) => string;
-  increase: (label: string) => string;
   mdrDefaultTitle: string;
   mdrEdit: string;
   mdrEdited: string;
@@ -74,6 +80,15 @@ const COPY: Record<PillLocale, PillCopy> = {
     memoryLabel: "memory",
     cpuLabel: "CPU",
     coresLabel: "cores",
+    memoryInputLabel: "Memory (GiB)",
+    cpuInputLabel: "CPU (cores)",
+    resourceRangeError: (min, max) => `Enter a value between ${min} and ${max}.`,
+    resourceNumberInvalid: "Enter a valid positive number.",
+    resourceAdjustedNotice: (label, value) =>
+      `${label} adjusted to ${value}. Tap Approve again to confirm.`,
+    checkGrantControls: "Check the grant controls and expiry.",
+    decrease: (label) => `Decrease ${label}`,
+    increase: (label) => `Increase ${label}`,
     currentTurn: "Current turn",
     openThread: "Open thread",
     showDetails: "▸ Details",
@@ -88,8 +103,6 @@ const COPY: Record<PillLocale, PillCopy> = {
     testStep: (index, total) => `Test ${index} / ${total}`,
     questionOf: (index, total) => `Question ${index} of ${total}`,
     questionNumber: (index) => `Question ${index}`,
-    decrease: (label) => `Decrease ${label}`,
-    increase: (label) => `Increase ${label}`,
     mdrDefaultTitle: "Markdown document",
     mdrEdit: "Edit",
     mdrEdited: "Edited",
@@ -127,6 +140,15 @@ const COPY: Record<PillLocale, PillCopy> = {
     memoryLabel: "หน่วยความจำ",
     cpuLabel: "ซีพียู",
     coresLabel: "คอร์",
+    memoryInputLabel: "หน่วยความจำ (GiB)",
+    cpuInputLabel: "ซีพียู (คอร์)",
+    resourceRangeError: (min, max) => `กรุณาระบุค่าระหว่าง ${min} ถึง ${max}`,
+    resourceNumberInvalid: "กรุณาระบุตัวเลขที่มากกว่า 0",
+    resourceAdjustedNotice: (label, value) =>
+      `ปรับค่า${label}เป็น ${value} แล้ว กรุณาแตะอนุมัติอีกครั้งเพื่อยืนยัน`,
+    checkGrantControls: "กรุณาตรวจสอบค่าสิทธิ์และวันหมดอายุ",
+    decrease: (label) => `ลด${label}`,
+    increase: (label) => `เพิ่ม${label}`,
     currentTurn: "รอบปัจจุบัน",
     openThread: "เปิดเธรด",
     showDetails: "▸ รายละเอียด",
@@ -141,8 +163,6 @@ const COPY: Record<PillLocale, PillCopy> = {
     testStep: (index, total) => `ทดสอบ ${index} / ${total}`,
     questionOf: (index, total) => `คำถามที่ ${index} จาก ${total}`,
     questionNumber: (index) => `คำถามที่ ${index}`,
-    decrease: (label) => `ลด${label}`,
-    increase: (label) => `เพิ่ม${label}`,
     mdrDefaultTitle: "เอกสาร Markdown",
     mdrEdit: "แก้ไข",
     mdrEdited: "แก้ไขแล้ว",
