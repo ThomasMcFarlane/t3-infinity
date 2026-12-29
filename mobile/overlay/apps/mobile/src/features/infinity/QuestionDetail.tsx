@@ -7,6 +7,8 @@ import { getDocumentAsync } from "expo-document-picker";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
 import { QuestionText } from "./QuestionText";
 import { QuestionMedia } from "./QuestionMedia";
+import { formatExpiryCountdown, parseApprovalCard } from "./approvalCard";
+import { getPromptPaginationState, stepNext, stepPrev } from "./pagination";
 import {
   DEFAULT_DRAFT_SAVE_DEBOUNCE_MS,
   buildApprovalAnswerBody,
@@ -47,15 +49,42 @@ export function Choice({
       accessibilityState={{ selected, disabled }}
       disabled={disabled}
       onPress={onPress}
-      className={`min-h-11 min-w-0 max-w-full justify-center rounded-2xl px-3 py-2 active:opacity-70 ${selected ? "bg-primary" : "bg-subtle"}`}
+      className={`min-h-10 min-w-0 max-w-full justify-center rounded-xl px-3 py-2 active:opacity-70 ${selected ? "bg-primary" : "bg-subtle"}`}
       style={{ opacity: disabled ? 0.5 : 1 }}
     >
-      <Text className={selected ? "text-primary-foreground" : undefined}>{label}</Text>
+      <Text
+        className={`text-center text-sm font-t3-medium ${selected ? "text-primary-foreground" : "text-foreground"}`}
+      >
+        {label}
+      </Text>
     </Pressable>
   );
 }
 
 export { expired };
+
+function ExpiryBadge({ expiresAt }: { expiresAt: string | number | null }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (expiresAt === null) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [expiresAt]);
+  const info = formatExpiryCountdown(expiresAt, now);
+  if (!info) return null;
+  const toneClass = info.expired
+    ? "bg-red-500/15 text-red-400"
+    : info.urgent
+      ? "bg-amber-500/20 text-amber-400"
+      : "bg-subtle text-foreground-muted";
+  return (
+    <View className={`rounded-full px-2 py-0.5 ${toneClass}`}>
+      <Text className={`text-[11px] font-t3-medium ${info.expired ? "text-red-400" : info.urgent ? "text-amber-400" : "text-foreground-muted"}`}>
+        {info.label}
+      </Text>
+    </View>
+  );
+}
 
 function PromptEditor({
   prompt,
@@ -70,9 +99,21 @@ function PromptEditor({
   const comments = draft.markdownReview?.comments ?? [];
   const options = prompt.options ?? [];
   const selected = draft.selectedOptionIds;
+  const headerText =
+    prompt.header && prompt.header.trim() && prompt.header.trim() !== prompt.prompt?.trim()
+      ? prompt.header.trim()
+      : null;
+
   return (
-    <View className="gap-2">
-      <QuestionText className="font-t3-bold">{prompt.prompt ?? prompt.header}</QuestionText>
+    <View className="min-w-0 gap-2.5">
+      {headerText && (
+        <Text className="text-xs font-t3-bold uppercase tracking-wide text-foreground-muted">
+          {headerText}
+        </Text>
+      )}
+      {prompt.prompt && (
+        <QuestionText className="text-sm leading-5 text-foreground">{prompt.prompt}</QuestionText>
+      )}
       {review && (
         <>
           <Input
@@ -142,24 +183,73 @@ function PromptEditor({
           )}
         </>
       )}
-      {options.map((option) => (
-        <View key={option.id} className="gap-1">
-          <Choice
-            label={option.label + (option.recommended ? " · Recommended" : "")}
-            selected={selected.includes(option.id)}
-            onPress={() => {
-              const ids = selected.includes(option.id)
-                ? selected.filter((id) => id !== option.id)
-                : prompt.multi_select
-                  ? [...selected, option.id]
-                  : [option.id];
-              update({ ...draft, selectedOptionIds: ids });
-            }}
-          />
-          {option.description && <QuestionText>{option.description}</QuestionText>}
-          {option.warning && <QuestionText className="font-t3-bold">{option.warning}</QuestionText>}
+      {options.length > 0 && (
+        <View className="min-w-0 gap-1.5">
+          {options.map((option) => {
+            const isSelected = selected.includes(option.id);
+            return (
+              <Pressable
+                key={option.id}
+                accessibilityRole="button"
+                accessibilityState={{ selected: isSelected }}
+                onPress={() => {
+                  const ids = isSelected
+                    ? selected.filter((id) => id !== option.id)
+                    : prompt.multi_select
+                      ? [...selected, option.id]
+                      : [option.id];
+                  update({ ...draft, selectedOptionIds: ids });
+                }}
+                className={`min-w-0 rounded-xl border px-3 py-2.5 active:opacity-75 ${
+                  isSelected
+                    ? "border-primary bg-primary/10"
+                    : "border-input-border/70 bg-subtle/70"
+                }`}
+              >
+                <View className="min-w-0 flex-row items-center gap-2">
+                  <View
+                    className={`size-4 shrink-0 items-center justify-center ${
+                      prompt.multi_select ? "rounded" : "rounded-full"
+                    } border ${
+                      isSelected ? "border-primary bg-primary" : "border-foreground-muted/60"
+                    }`}
+                  >
+                    {isSelected && <View className="size-1.5 rounded-full bg-primary-foreground" />}
+                  </View>
+                  <Text
+                    className={`min-w-0 flex-1 text-sm ${
+                      isSelected ? "font-t3-bold text-foreground" : "font-t3-medium text-foreground"
+                    }`}
+                  >
+                    {option.label}
+                  </Text>
+                  {option.recommended && (
+                    <View className="shrink-0 rounded-full bg-primary/15 px-2 py-0.5">
+                      <Text className="text-[11px] font-t3-medium text-primary-text">
+                        Recommended
+                      </Text>
+                    </View>
+                  )}
+                </View>
+                {option.description && (
+                  <View className="mt-1 pl-6">
+                    <QuestionText inline className="text-xs leading-4 text-foreground-muted">
+                      {option.description}
+                    </QuestionText>
+                  </View>
+                )}
+                {option.warning && (
+                  <View className="mt-1 pl-6">
+                    <QuestionText inline className="text-xs font-t3-medium leading-4 text-amber-400">
+                      {option.warning}
+                    </QuestionText>
+                  </View>
+                )}
+              </Pressable>
+            );
+          })}
         </View>
-      ))}
+      )}
       {(prompt.allow_free_text !== false || options.length > 0) && (
         <Input
           multiline
@@ -257,6 +347,8 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const [drafts, setDrafts] = useState<Drafts>(
     () => edited.get(q.id) ?? hydrateDraftsFromQuestion(q),
   );
+  const [stepIndex, setStepIndex] = useState(0);
+  const [showTechDetails, setShowTechDetails] = useState(false);
   const pending = useRef<Record<string, unknown>>({});
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [reason, setReason] = useState("");
@@ -280,15 +372,21 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
     setBusy(false);
   }
   const approval = isApprovalQuestion(q);
+  const parsedApproval = approval ? parseApprovalCard(q) : null;
   const labels = resolveApprovalOptions(q);
+  const controls =
+    q.approval?.controls ??
+    (Array.isArray(parsedApproval?.approval?.controls)
+      ? (parsedApproval.approval.controls as Array<{ type: string }>)
+      : undefined);
   const spec = resolveDurationControlSpec(
-    q.approval?.controls?.find((c) => c?.type === "duration_select"),
+    controls?.find((c) => c?.type === "duration_select"),
   );
   const memSpec = resolveMemoryControlSpec(
-    q.approval?.controls?.find((c) => c?.type === "memory_slider"),
+    controls?.find((c) => c?.type === "memory_slider"),
   );
   const cpuSpec = resolveCpuControlSpec(
-    q.approval?.controls?.find((c) => c?.type === "cpu_slider"),
+    controls?.find((c) => c?.type === "cpu_slider"),
   );
   const [duration, setDuration] = useState(String(spec?.requestedSecs ?? ""));
   const [memory, setMemory] = useState(String(memSpec?.requestedBytes ?? ""));
@@ -384,31 +482,69 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
       setBusy(false);
     }
   }
+
+  const pagination = !approval ? getPromptPaginationState(q.prompts, stepIndex, drafts) : null;
+
   return (
-    <View className="gap-3" pointerEvents={busy ? "none" : "auto"}>
-      {q.context && <QuestionText>{q.context}</QuestionText>}
-      {approval ? (
+    <View className="min-w-0 gap-2.5" pointerEvents={busy ? "none" : "auto"}>
+      {approval && parsedApproval ? (
         <>
+          <View className="min-w-0 flex-row flex-wrap items-center gap-1.5">
+            <View className="rounded-full bg-amber-500/20 px-2 py-0.5">
+              <Text className="text-[11px] font-t3-bold text-amber-400">
+                {parsedApproval.actionBadge}
+              </Text>
+            </View>
+            {parsedApproval.scopeBadge && (
+              <View className="rounded-full bg-subtle px-2 py-0.5">
+                <Text className="text-[11px] font-t3-medium text-foreground-muted">
+                  {parsedApproval.scopeBadge}
+                </Text>
+              </View>
+            )}
+            <ExpiryBadge expiresAt={parsedApproval.expiresAt} />
+          </View>
+
+          {!!parsedApproval.summary && (
+            <QuestionText className="text-sm leading-5 text-foreground">
+              {parsedApproval.summary}
+            </QuestionText>
+          )}
+          {!!parsedApproval.reason && (
+            <QuestionText className="text-xs leading-4 text-foreground-muted">
+              {parsedApproval.reason}
+            </QuestionText>
+          )}
+          {!!parsedApproval.promptText && (
+            <QuestionText className="text-sm leading-5 text-foreground">
+              {parsedApproval.promptText}
+            </QuestionText>
+          )}
           {q.prompts?.map((p, index) => (
-            <View key={p.id}>
-              <QuestionText>{p.prompt}</QuestionText>
-              <QuestionMedia question={q} index={index} />
-              {p.options?.map((o) => (
-                <QuestionText key={o.id}>
-                  {[o.label, o.description, o.warning].filter(Boolean).join(" · ")}
-                </QuestionText>
+            <QuestionMedia key={p.id} question={q} index={index} />
+          ))}
+
+          {parsedApproval.metadataRows.length > 0 && (
+            <View className="min-w-0 gap-1.5 rounded-xl border border-input-border/60 bg-subtle/50 px-3 py-2">
+              {parsedApproval.metadataRows.map((row, idx) => (
+                <View key={`${row.label}-${idx}`} className="min-w-0 flex-row items-start gap-2">
+                  <Text className="w-20 shrink-0 text-xs font-t3-medium text-foreground-muted">
+                    {row.label}
+                  </Text>
+                  <Text selectable className="min-w-0 flex-1 text-xs text-foreground">
+                    {row.value}
+                  </Text>
+                </View>
               ))}
             </View>
-          ))}
-          {q.approval && (
-            <Text selectable className="text-sm">
-              {JSON.stringify(q.approval, null, 2)}
-            </Text>
           )}
+
           {spec && (
-            <>
-              <Text>{spec.label} · seconds</Text>
-              <View className="flex-row flex-wrap gap-2">
+            <View className="min-w-0 gap-1.5">
+              <Text className="text-xs font-t3-medium text-foreground-muted">
+                {spec.label} · seconds
+              </Text>
+              <View className="flex-row flex-wrap gap-1.5">
                 {spec.stops.map((stop) => (
                   <Choice
                     key={stop}
@@ -426,13 +562,19 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                   onChangeText={setDuration}
                 />
               )}
-              {invalid && <Text>Enter a valid duration before approval.</Text>}
-            </>
+              {invalid && (
+                <Text className="text-xs text-red-400">
+                  Enter a valid duration before approval.
+                </Text>
+              )}
+            </View>
           )}
           {memSpec && (
-            <>
-              <Text>{memSpec.label} · bytes</Text>
-              <View className="flex-row flex-wrap gap-2">
+            <View className="min-w-0 gap-1.5">
+              <Text className="text-xs font-t3-medium text-foreground-muted">
+                {memSpec.label} · memory
+              </Text>
+              <View className="flex-row flex-wrap gap-1.5">
                 {memSpec.stops.slice(0, 6).map((stop) => (
                   <Choice
                     key={stop}
@@ -448,12 +590,14 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                 value={memory}
                 onChangeText={setMemory}
               />
-            </>
+            </View>
           )}
           {cpuSpec && (
-            <>
-              <Text>{cpuSpec.label} · millicores</Text>
-              <View className="flex-row flex-wrap gap-2">
+            <View className="min-w-0 gap-1.5">
+              <Text className="text-xs font-t3-medium text-foreground-muted">
+                {cpuSpec.label} · CPU
+              </Text>
+              <View className="flex-row flex-wrap gap-1.5">
                 {cpuSpec.stops.slice(0, 6).map((stop) => (
                   <Choice
                     key={stop}
@@ -469,46 +613,130 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                 value={cpu}
                 onChangeText={setCpu}
               />
-            </>
+            </View>
           )}
+
+          {(parsedApproval.technicalRows.length > 0 || parsedApproval.rawJson) && (
+            <View className="min-w-0 gap-1.5">
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: showTechDetails }}
+                onPress={() => setShowTechDetails((prev) => !prev)}
+                className="self-start rounded-lg px-1 py-0.5 active:opacity-70"
+              >
+                <Text className="text-xs font-t3-medium text-foreground-muted">
+                  {showTechDetails ? "▾ Hide details" : "▸ Details"}
+                </Text>
+              </Pressable>
+              {showTechDetails && (
+                <View className="min-w-0 gap-1.5 rounded-xl border border-input-border/60 bg-subtle/40 px-2.5 py-2">
+                  {parsedApproval.technicalRows.map((row, idx) => (
+                    <View key={`${row.label}-${idx}`} className="min-w-0 flex-row items-start gap-2">
+                      <Text className="w-24 shrink-0 text-[11px] text-foreground-muted">
+                        {row.label}
+                      </Text>
+                      <Text selectable className="min-w-0 flex-1 font-mono text-[11px] text-foreground-muted">
+                        {row.value}
+                      </Text>
+                    </View>
+                  ))}
+                  {parsedApproval.rawJson && (
+                    <Text selectable className="mt-1 font-mono text-[10px] leading-4 text-foreground-muted">
+                      {parsedApproval.rawJson}
+                    </Text>
+                  )}
+                </View>
+              )}
+            </View>
+          )}
+
           <Input
             multiline
             placeholder="Reason (optional)"
             value={reason}
             onChangeText={setReason}
           />
-          <View className="flex-row flex-wrap gap-2">
-            <Choice
-              label={labels?.denyOption.label ?? "Deny"}
-              onPress={() => void submit("denied")}
-            />
-            <Choice
-              label={labels?.approveOption.label ?? "Approve"}
-              disabled={Boolean(invalid || expired(q))}
-              selected
-              onPress={() => void submit("approved")}
-            />
+          <View className="flex-row gap-2">
+            <View className="min-w-0 flex-1">
+              <Choice
+                label={labels?.denyOption.label ?? "Deny"}
+                onPress={() => void submit("denied")}
+              />
+            </View>
+            <View className="min-w-0 flex-1">
+              <Choice
+                label={labels?.approveOption.label ?? "Approve"}
+                disabled={Boolean(invalid || expired(q))}
+                selected
+                onPress={() => void submit("approved")}
+              />
+            </View>
           </View>
         </>
       ) : (
         <>
-          {q.prompts?.map((p, index) => (
-            <View key={p.id} className="gap-2">
-              <QuestionMedia question={q} index={index} />
+          {q.context && <QuestionText>{q.context}</QuestionText>}
+          {pagination?.isMulti && (
+            <View className="min-w-0 flex-row items-center justify-between gap-2 rounded-xl bg-subtle/60 px-2.5 py-1.5">
+              <Text className="text-xs font-t3-medium text-foreground-muted">
+                Question {pagination.index + 1} of {pagination.total}
+              </Text>
+              <View className="flex-row flex-wrap items-center gap-1">
+                {pagination.answeredSteps.map((answered, idx) => {
+                  const isCurrent = idx === pagination.index;
+                  return (
+                    <Pressable
+                      key={idx}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Question ${idx + 1}`}
+                      accessibilityState={{ selected: isCurrent }}
+                      onPress={() => {
+                        flush();
+                        setStepIndex(idx);
+                      }}
+                      className={`min-h-6 min-w-6 items-center justify-center rounded-full px-1.5 ${
+                        isCurrent
+                          ? "bg-primary"
+                          : answered
+                            ? "bg-primary/20"
+                            : "bg-subtle"
+                      }`}
+                    >
+                      <Text
+                        className={`text-[11px] font-t3-bold ${
+                          isCurrent
+                            ? "text-primary-foreground"
+                            : answered
+                              ? "text-primary-text"
+                              : "text-foreground-muted"
+                        }`}
+                      >
+                        {idx + 1}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          )}
+          {pagination?.currentPrompt && (
+            <View key={pagination.currentPrompt.id} className="min-w-0 gap-2">
+              <QuestionMedia question={q} index={pagination.index} />
               <PromptEditor
-                prompt={p}
-                draft={drafts[p.id] ?? { selectedOptionIds: [], freeText: "" }}
+                prompt={pagination.currentPrompt}
+                draft={drafts[pagination.currentPrompt.id] ?? { selectedOptionIds: [], freeText: "" }}
                 update={(next) => {
-                  const changed = { ...drafts, [p.id]: next };
+                  const prompt = pagination.currentPrompt!;
+                  const changed = { ...drafts, [prompt.id]: next };
                   edited.set(q.id, changed);
                   setDrafts(changed);
-                  pending.current[p.id] = buildPromptDraftPayload(p, next);
+                  pending.current[prompt.id] = buildPromptDraftPayload(prompt, next);
                   clearTimeout(timer.current);
                   timer.current = setTimeout(flush, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
                 }}
               />
             </View>
-          ))}
+          )}
           {files.map((file) => (
             <Choice
               key={file.id}
@@ -517,7 +745,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             />
           ))}
           <Choice label="Attach file" onPress={() => void changeFiles()} />
-          <View className="flex-row flex-wrap gap-2">
+          <View className="flex-row flex-wrap items-center justify-between gap-2">
             <Choice
               label="Dismiss"
               onPress={() =>
@@ -527,12 +755,38 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                 ])
               }
             />
-            <Choice label="Send answer" selected onPress={() => void submit("answer")} />
+            <View className="flex-row items-center gap-2">
+              {pagination?.isMulti && !pagination.isFirst && (
+                <Choice
+                  label="Prev"
+                  onPress={() => {
+                    flush();
+                    setStepIndex((prev) => stepPrev(prev, pagination.total));
+                  }}
+                />
+              )}
+              {pagination?.isMulti && !pagination.isLast ? (
+                <Choice
+                  label="Next"
+                  selected
+                  onPress={() => {
+                    flush();
+                    setStepIndex((prev) => stepNext(prev, pagination.total));
+                  }}
+                />
+              ) : (
+                <Choice label="Send answer" selected onPress={() => void submit("answer")} />
+              )}
+            </View>
           </View>
         </>
       )}
-      {busy && <Text>Working…</Text>}
-      {!!error && <Text accessibilityRole="alert">{error}</Text>}
+      {busy && <Text className="text-xs text-foreground-muted">Working…</Text>}
+      {!!error && (
+        <Text accessibilityRole="alert" className="text-xs text-red-400">
+          {error}
+        </Text>
+      )}
     </View>
   );
 }

@@ -1,0 +1,240 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import {
+  reconcile,
+  selectDefaultTab,
+  selectTab,
+} from "../overlay/apps/mobile/src/features/infinity/attention.ts";
+import {
+  formatActionBadge,
+  formatExpiryCountdown,
+  formatGrantScope,
+  parseApprovalCard,
+  tryParseApprovalJson,
+} from "../overlay/apps/mobile/src/features/infinity/approvalCard.ts";
+import {
+  parseInlineMarkdown,
+  parseMarkdownBlocks,
+} from "../overlay/apps/mobile/src/features/infinity/markdown.ts";
+import {
+  clampStepIndex,
+  getPromptPaginationState,
+  stepNext,
+  stepPrev,
+} from "../overlay/apps/mobile/src/features/infinity/pagination.ts";
+
+const INFINITY_DIR = "mobile/overlay/apps/mobile/src/features/infinity/";
+
+test("mo-xexe5i: popup removes top tabs and filter icon; bottom pill highlights active segment", () => {
+  const pill = readFileSync(INFINITY_DIR + "InfinityPill.tsx", "utf8");
+  const bar = readFileSync(INFINITY_DIR + "PillBar.tsx", "utf8");
+
+  assert.doesNotMatch(pill, /\bFilterBar\b/, "top FilterBar must be removed from popup");
+  assert.doesNotMatch(pill, /\bFilterIcon\b/, "top filter icon must be removed from popup");
+  assert.doesNotMatch(pill, /All \$\{rows\.length\}/, "top All <N> tab strip must be removed");
+  assert.match(pill, /selectDefaultTab\(counts, current\?\.tab\)/);
+  assert.match(pill, /current=\{current\?\.tab\}/);
+
+  assert.match(bar, /activeSegmentStyle\(/, "PillBar must apply active segment highlight styles");
+  assert.match(bar, /expanded && current === "own"/);
+  assert.match(bar, /expanded && current === tab/);
+
+  // Desktop priority: approval > input > own > waiting
+  assert.equal(selectDefaultTab({ own: 1, waiting: 2, input: 44, approval: 2 }), "approval");
+  assert.equal(selectDefaultTab({ own: 1, waiting: 2, input: 44, approval: 0 }), "input");
+  assert.equal(selectDefaultTab({ own: 1, waiting: 2, input: 0, approval: 0 }), "own");
+  assert.equal(selectDefaultTab({ own: 0, waiting: 2, input: 0, approval: 0 }), "waiting");
+  assert.equal(selectDefaultTab({ own: 0, waiting: 0, input: 0, approval: 0 }), null);
+  assert.equal(selectDefaultTab({ own: 1, waiting: 0, input: 5, approval: 2 }, "input"), "input");
+
+  // Segment switching & detail-to-list toggle
+  assert.deepEqual(selectTab(null, "input"), { tab: "input" });
+  assert.deepEqual(selectTab({ tab: "input" }, "approval"), { tab: "approval" });
+  assert.deepEqual(selectTab({ tab: "approval", selected: "q:1" }, "approval"), { tab: "approval" });
+  assert.equal(selectTab({ tab: "approval" }, "approval"), null);
+
+  const rows = [
+    { id: "q:1", tab: "input", project: "p", severity: "Normal", title: "Q1", revision: "1" },
+    { id: "a:1", tab: "approval", project: "p", severity: "High", title: "A1", revision: "1" },
+  ];
+  assert.deepEqual(reconcile({ tab: "approval", selected: "a:1" }, rows), { tab: "approval", selected: "a:1" });
+  assert.deepEqual(reconcile({ tab: "approval", selected: "gone" }, rows), { tab: "approval", all: undefined });
+});
+
+test("mo-xexe5i: approval JSON payload parses into structured card and hides raw JSON behind collapsed Details", () => {
+  const payload = {
+    schema_version: 1,
+    approval_id: "gws-c7480dfc-c712-4a31-8b1d-9bb728109c89",
+    request_hash: "aec66b248962a1019d67887ad832a55b4e92c35f7beb88f9e923c5f3d5baf998",
+    action: "gws_token",
+    grant_scope: "one_shot",
+    title: "Allow Google Workspace readonly for dynacom",
+    summary: "Project: ThomasMcFarlane/ContractFinder. Mint Google Workspace readonly token for account dynacom.",
+    reason: "ContractFinder scheduled review of Dynacom Gmail for interview invites",
+    expires_at: "2026-12-29T06:11:17.879407867Z",
+    subject: {
+      node: "hq0",
+      pod: "agent-run-328fd0fc90",
+      pod_uid: "4c9828aa-5723-4e92-9e1b-7cab00d999a5",
+      session: "run-328fd0fc90",
+      thread: "thread:project:debfe671-ec69-42c9-b0f0-9130070ee3f0:026b21e0-da24-4944-9da8-a76630a113a5",
+      thread_title: "Twice-Daily Tailored Job Applications & Review",
+      thread_link: "t3-thread://v2/f3837a5f-1d84-4e86-83e2-67f505c42446/thread:project:debfe671-ec69-42c9-b0f0-9130070ee3f0:026b21e0-da24-4944-9da8-a76630a113a5",
+    },
+    target: {
+      account: "dynacom",
+      mode: "readonly",
+      request_id: "c7480dfc-c712-4a31-8b1d-9bb728109c89",
+    },
+    controls: [],
+  };
+
+  // Works both when passed as question.approval AND when encoded as JSON string in prompt
+  for (const question of [
+    { id: "q-ap-1", title: payload.title, approval: payload },
+    { id: "q-ap-2", title: payload.title, prompts: [{ id: "p1", prompt: JSON.stringify(payload, null, 2) }] },
+  ]) {
+    const card = parseApprovalCard(question);
+    assert.equal(card.title, "Allow Google Workspace readonly for dynacom");
+    assert.equal(card.actionBadge, "Google Workspace");
+    assert.equal(card.scopeBadge, "One-shot");
+    assert.match(card.summary, /Mint Google Workspace readonly token/);
+    assert.match(card.reason, /ContractFinder scheduled review/);
+    assert.equal(card.promptText, "", "JSON-encoded prompt must not be rendered as raw prompt text");
+    assert.equal(card.threadLink, payload.subject.thread_link);
+
+    const metaMap = Object.fromEntries(card.metadataRows.map((r) => [r.label, r.value]));
+    assert.equal(metaMap.Account, "dynacom");
+    assert.equal(metaMap.Mode, "readonly");
+    assert.equal(metaMap.Node, "hq0");
+    assert.equal(metaMap.Pod, "agent-run-328fd0fc90");
+    assert.equal(metaMap.Thread, "Twice-Daily Tailored Job Applications & Review");
+
+    // Technical keys must NOT appear in primary metadataRows
+    const metaText = JSON.stringify(card.metadataRows);
+    assert.doesNotMatch(metaText, /schema_version|request_hash|approval_id|pod_uid/);
+
+    const techText = JSON.stringify(card.technicalRows);
+    assert.match(techText, /aec66b248962/);
+    assert.match(techText, /gws-c7480dfc/);
+  }
+
+  assert.equal(tryParseApprovalJson("Plain prompt text"), null);
+  assert.equal(formatActionBadge("pod_raise"), "Pod raise");
+  assert.equal(formatGrantScope("thread_tree"), "Thread tree");
+
+  const now = Date.parse("2026-12-29T06:00:00Z");
+  assert.deepEqual(formatExpiryCountdown("2026-12-29T06:05:30Z", now), {
+    label: "Expires in 5m 30s",
+    expired: false,
+    urgent: false,
+  });
+  assert.deepEqual(formatExpiryCountdown("2026-12-29T06:01:00Z", now), {
+    label: "Expires in 1m",
+    expired: false,
+    urgent: true,
+  });
+  assert.deepEqual(formatExpiryCountdown("2026-12-29T05:59:00Z", now), {
+    label: "Expired",
+    expired: true,
+    urgent: false,
+  });
+
+  // Verify QuestionDetail.tsx does not dump JSON.stringify(q.approval) inline unconditionally
+  const detailSrc = readFileSync(INFINITY_DIR + "QuestionDetail.tsx", "utf8");
+  assert.doesNotMatch(detailSrc, /JSON\.stringify\(q\.approval/);
+  assert.match(detailSrc, /showTechDetails && \(/, "raw technical details must be behind collapsed toggle");
+});
+
+test("mo-xexe5i: Markdown parser handles bold, italic, inline code, fenced code, lists, headings, and safe links", () => {
+  const sample = [
+    "Review the **Instagram Story (3-frame 9:16 sequence, 1080x1920)** with *safe zones*.",
+    "",
+    "- **Frame 1 (Hook):** Stop cycling through 12 Chrome windows.",
+    "- **Frame 2 (Proof):** Sticker text: `Try AppSwitcher Free`",
+    "- URL: [Dynacom](https://dynacom.solutions/appswitcher)",
+    "",
+    "### Code check",
+    "```ts",
+    "const ok = true;",
+    "```",
+  ].join("\n");
+
+  const blocks = parseMarkdownBlocks(sample);
+  assert.equal(blocks[0]?.type, "paragraph");
+  assert.ok(blocks[0].children.some((n) => n.type === "bold"));
+  assert.ok(blocks[0].children.some((n) => n.type === "italic"));
+
+  assert.equal(blocks[1]?.type, "list");
+  assert.equal(blocks[1].ordered, false);
+  assert.equal(blocks[1].items.length, 3);
+  assert.ok(blocks[1].items[1].children.some((n) => n.type === "code" && n.text === "Try AppSwitcher Free"));
+  assert.ok(
+    blocks[1].items[2].children.some(
+      (n) => n.type === "link" && n.text === "Dynacom" && n.href === "https://dynacom.solutions/appswitcher",
+    ),
+  );
+
+  assert.equal(blocks[2]?.type, "heading");
+  assert.equal(blocks[2].level, 3);
+
+  assert.equal(blocks[3]?.type, "code_block");
+  assert.equal(blocks[3].lang, "ts");
+  assert.equal(blocks[3].code, "const ok = true;");
+
+  // Unsafe links must not be parsed as links
+  const unsafe = parseInlineMarkdown("[bad](javascript:alert(1)) and **bold**");
+  assert.equal(unsafe.some((n) => n.type === "link"), false);
+  assert.equal(unsafe.some((n) => n.type === "bold"), true);
+
+  // PromptEditor must not wrap the whole prompt body in font-t3-bold
+  const detailSrc = readFileSync(INFINITY_DIR + "QuestionDetail.tsx", "utf8");
+  assert.doesNotMatch(detailSrc, /<QuestionText className="font-t3-bold">\{prompt\.prompt/);
+});
+
+test("mo-xexe5i: multi-prompt per-question pagination steps cleanly and tracks answered prompts", () => {
+  const prompts = [
+    { id: "p1", prompt: "First?", options: [{ id: "o1", label: "Yes" }] },
+    { id: "p2", prompt: "Second?", options: [{ id: "o2", label: "No" }] },
+    { id: "p3", prompt: "Third?", allow_free_text: true },
+  ];
+  const drafts = {
+    p1: { selectedOptionIds: ["o1"], freeText: "" },
+    p2: { selectedOptionIds: [], freeText: "" },
+    p3: { selectedOptionIds: [], freeText: "Looks good" },
+  };
+
+  assert.equal(clampStepIndex(-5, 3), 0);
+  assert.equal(clampStepIndex(99, 3), 2);
+  assert.equal(stepNext(0, 3), 1);
+  assert.equal(stepNext(2, 3), 2);
+  assert.equal(stepPrev(2, 3), 1);
+  assert.equal(stepPrev(0, 3), 0);
+
+  const page1 = getPromptPaginationState(prompts, 0, drafts);
+  assert.equal(page1.isMulti, true);
+  assert.equal(page1.isFirst, true);
+  assert.equal(page1.isLast, false);
+  assert.equal(page1.stepLabel, "1 / 3");
+  assert.equal(page1.currentPrompt?.id, "p1");
+  assert.deepEqual(page1.answeredSteps, [true, false, true]);
+
+  const page3 = getPromptPaginationState(prompts, 2, drafts);
+  assert.equal(page3.isFirst, false);
+  assert.equal(page3.isLast, true);
+  assert.equal(page3.stepLabel, "3 / 3");
+  assert.equal(page3.currentPrompt?.id, "p3");
+
+  const single = getPromptPaginationState([prompts[0]], 0, drafts);
+  assert.equal(single.isMulti, false);
+  assert.equal(single.isLast, true);
+});
+
+test("mo-xexe5i: QuestionMedia preserves natural aspect ratio and supports tap-to-zoom modal", () => {
+  const mediaSrc = readFileSync(INFINITY_DIR + "QuestionMedia.tsx", "utf8");
+  assert.match(mediaSrc, /Image\.getSize/);
+  assert.match(mediaSrc, /aspectRatio: ratio/);
+  assert.match(mediaSrc, /<Modal/);
+  assert.match(mediaSrc, /Expand image preview/);
+});
