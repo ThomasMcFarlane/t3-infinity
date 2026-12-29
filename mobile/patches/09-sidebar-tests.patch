@@ -1,0 +1,7 @@
+--- a/apps/mobile/vite.config.ts
++++ b/apps/mobile/vite.config.ts
+@@ -56,3 +56,4 @@
+   "src/features/threads/ThreadScreenHost.test.tsx",
+   "src/features/threads/useThreadList.test.tsx",
++  "src/features/infinity/useSidebarList.test.tsx",
+   "src/features/home/home-route-visibility.test.tsx",

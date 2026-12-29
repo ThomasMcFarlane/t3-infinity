@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   Keyboard,
   Pressable,
@@ -60,14 +60,17 @@ import {
   getInboxFilterStrings,
   isInboxFilterScope,
   matchesSelectedProjects,
-  readPersistedInboxFilterLocale,
   readPersistedInboxProjectFilter,
   resolveInboxFilterLocale,
   sanitizeInboxIconUrl,
   toggleSelectedProjectKey,
-  writePersistedInboxFilterLocale,
   writePersistedInboxProjectFilter,
 } from "./inbox-project-filter.mjs";
+import {
+  readSidebarLocale,
+  setSidebarLocale,
+  subscribeSidebarLocale,
+} from "./useSidebarList";
 
 type RequestCard = { id: string; title: string; detail: ReactNode };
 type Props = {
@@ -157,15 +160,7 @@ export function InfinityPill(props: Props) {
   const [selectedProjects, setSelectedProjects] = useState<string[]>(() =>
     readPersistedInboxProjectFilter(Storage),
   );
-  const [filterLocale, setFilterLocale] = useState<"en-GB" | "th">(() => {
-    let deviceLocale: string | null = null;
-    try {
-      deviceLocale = Intl.DateTimeFormat().resolvedOptions().locale ?? null;
-    } catch {
-      deviceLocale = null;
-    }
-    return readPersistedInboxFilterLocale(Storage, deviceLocale);
-  });
+  const filterLocale = useSyncExternalStore(subscribeSidebarLocale, readSidebarLocale);
   const root = useRef<ViewInstance>(null);
   const [anchor, setAnchor] = useState<Anchor>();
   const [seen, setSeen] = useState<Seen>(() => JSON.parse(Storage.getItemSync(seenKey) ?? "{}"));
@@ -442,8 +437,7 @@ export function InfinityPill(props: Props) {
   };
   const selectInboxLocale = (nextLocale: "en-GB" | "th") => {
     const resolved = resolveInboxFilterLocale(nextLocale);
-    setFilterLocale(resolved);
-    writePersistedInboxFilterLocale(Storage, resolved);
+    setSidebarLocale(resolved);
   };
   const close = () => {
     setShowReason(false);

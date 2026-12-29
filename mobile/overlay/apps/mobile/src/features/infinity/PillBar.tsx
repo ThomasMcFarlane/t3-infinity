@@ -44,7 +44,7 @@ export function ReadyForTestIcon({ size = 13, color }: { size?: number; color?: 
   );
 }
 
-function SymbolIcon({ tab }: { tab: (typeof segments)[number] }) {
+export function SymbolIcon({ tab }: { tab: (typeof segments)[number] }) {
   const dark = useControlTheme().colorScheme === "dark";
   const color =
     tab === "waiting"
