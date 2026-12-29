@@ -24,6 +24,7 @@ export function createInbox(
   const listeners = new Set<Listener>();
   const feeds = new Set<(signal: AbortSignal, source?: RefreshSource) => void>();
   let snapshot: Snapshot = { questions: [] };
+  let synced = false;
   let session: AbortController | undefined;
   let refresh: (retry?: boolean) => void = () => {};
   const settled = new Set<string>();
@@ -68,6 +69,7 @@ export function createInbox(
         const ids = new Set(open.map((q) => q.id));
         for (const id of settled) if (!ids.has(id)) settled.delete(id);
         attempt = 0;
+        synced = true;
         const questions = open.filter((q) => !settled.has(q.id));
         publish(streamError ? { questions, paused: streamError } : { questions });
       } catch (error) {
@@ -140,6 +142,7 @@ export function createInbox(
   return {
     start,
     getSnapshot: () => snapshot,
+    hasSynced: () => synced,
     subscribe(listener: Listener) {
       listeners.add(listener);
       return () => {
