@@ -199,6 +199,12 @@ export function InfinityPill(props: Props) {
   const dark = colorScheme === "dark";
   const threadKey = props.threadId ? `${props.environmentId ?? ""}:${props.threadId}` : null;
   useEffect(() => {
+    setDrawer(null);
+    setFilters({});
+    setShowFilters(false);
+    setShowReason(false);
+  }, [threadKey]);
+  useEffect(() => {
     setLatchedWorking((prev) => {
       const next = latchWorkingIdentity(prev, {
         key: threadKey,

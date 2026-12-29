@@ -7,6 +7,40 @@ type Client = Pick<
 type Snapshot = { questions: Question[]; paused?: string; retrying?: boolean };
 type Listener = () => void;
 type RefreshSource = "poll" | "retry";
+export type QuestionScope = {
+  threadId?: string | null;
+  environmentId?: string | null;
+  chatKey?: string | null;
+  subtaskThreadKeys?: readonly string[];
+  issueIds?: readonly string[];
+};
+
+export function selectScopedQuestions(
+  questions: Question[],
+  filter: typeof filterQuestionsByScope,
+  { threadId, environmentId, chatKey, subtaskThreadKeys, issueIds }: QuestionScope = {},
+): Question[] {
+  const cleanThreadId = typeof threadId === "string" && threadId.trim() ? threadId.trim() : undefined;
+  const cleanEnvId = typeof environmentId === "string" && environmentId.trim() ? environmentId.trim() : undefined;
+  const cleanChatKey = typeof chatKey === "string" && chatKey.trim()
+    ? chatKey.trim()
+    : cleanThreadId && cleanEnvId
+      ? `${cleanEnvId}:${cleanThreadId}`
+      : undefined;
+  if (!cleanThreadId && !cleanChatKey) {
+    return filter(questions, { scope: "inbox" }).filter(
+      (q) => q.status === undefined || q.status === "open",
+    );
+  }
+  return filter(questions, {
+    scope: "thread",
+    threadId: cleanThreadId,
+    environmentId: cleanEnvId,
+    chatKey: cleanChatKey,
+    subtaskThreadKeys: subtaskThreadKeys ? [...subtaskThreadKeys] : undefined,
+    issueIds: issueIds ? [...issueIds] : undefined,
+  }).filter((q) => q.status === undefined || q.status === "open");
+}
 
 function reason(error: unknown) {
   const status = error && typeof error === "object" && "status" in error ? error.status : null;

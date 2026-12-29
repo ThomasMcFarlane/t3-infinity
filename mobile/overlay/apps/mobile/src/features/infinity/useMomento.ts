@@ -17,7 +17,7 @@ import {
   type Feed,
 } from "./momento-api-client.mjs";
 import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
-import { createInbox } from "./inbox";
+import { createInbox, selectScopedQuestions } from "./inbox";
 import { syncDelay } from "./attention";
 import { buildThreadAttentionMap, type ThreadAttentionCandidate } from "./rowAttention";
 
@@ -82,6 +82,16 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
   const scope = JSON.stringify([environmentId, threadId, workspacePath]);
   const [lastFeed, setFeed] = useState<{ scope: string; data: Feed }>();
   const feed = lastFeed?.scope === scope ? lastFeed.data : undefined;
+  const questions = useMemo(
+    () =>
+      selectScopedQuestions(snapshot.questions, filterQuestionsByScope, {
+        threadId,
+        environmentId,
+        subtaskThreadKeys: feed?.treeThreadKeys,
+        issueIds: feed?.activeTreeIssueIds,
+      }),
+    [snapshot.questions, threadId, environmentId, feed?.treeThreadKeys, feed?.activeTreeIssueIds],
+  );
   useEffect(() => {
     if (!focused) return;
     const context: Context = threadId
@@ -90,7 +100,7 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
           threadId,
           environmentId,
           workspacePath,
-          chatKey: environmentId + ":" + threadId,
+          chatKey: environmentId ? environmentId + ":" + threadId : undefined,
         }
       : { scope: "inbox" };
     if (context.scope === "thread") {
@@ -105,5 +115,5 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
       if (data.unavailable) throw new Error("Some Momento tasks are unavailable.");
     });
   }, [focused, threadId, environmentId, workspacePath, scope]);
-  return { ...snapshot, feed, focused, refresh: inbox.retry, resolve: inbox.resolve };
+  return { ...snapshot, questions, feed, focused, refresh: inbox.retry, resolve: inbox.resolve };
 }
