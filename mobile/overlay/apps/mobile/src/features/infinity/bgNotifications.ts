@@ -19,6 +19,8 @@ interface T3BgNotificationsNativeModule {
   startService(): boolean;
   stopService(): boolean;
   isServiceRunning(): boolean;
+  isIgnoringBatteryOptimizations?(): boolean;
+  requestIgnoreBatteryOptimizations?(): boolean;
   consumeInitialNotificationTap?(): Record<string, string> | null;
   addListener?(
     eventName: "onNotificationTap",
@@ -149,6 +151,28 @@ export function stopBgNotifications(): void {
     nativeModule.stopService();
   } catch {
     // Non-fatal.
+  }
+}
+
+export function isIgnoringBatteryOptimizations(): boolean | null {
+  if (!nativeModule || typeof nativeModule.isIgnoringBatteryOptimizations !== "function") {
+    return null;
+  }
+  try {
+    return Boolean(nativeModule.isIgnoringBatteryOptimizations());
+  } catch {
+    return null;
+  }
+}
+
+export function requestIgnoreBatteryOptimizations(): boolean {
+  if (!nativeModule || typeof nativeModule.requestIgnoreBatteryOptimizations !== "function") {
+    return false;
+  }
+  try {
+    return Boolean(nativeModule.requestIgnoreBatteryOptimizations());
+  } catch {
+    return false;
   }
 }
 

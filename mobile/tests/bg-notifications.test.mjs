@@ -551,3 +551,93 @@ test("mo-2lajwd: Kotlin T3BgMomentoClient mirrors JS isReadyForTestQuestion prec
   assert.ok(rftGuardIdx > approvalObjIdx, "Kotlin isReadyForTestQuestion guard must come after structured approval check");
   assert.ok(heuristicIdx > rftGuardIdx, "Kotlin isReadyForTestQuestion guard must come before heuristic approval checks");
 });
+
+test("mo-yer7x7: AndroidManifest declares WAKE_LOCK, REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, RECEIVE_BOOT_COMPLETED, and non-exported T3BgWatchdogReceiver", () => {
+  const manifest = readFileSync(
+    join(MODULE_DIR, "android/src/main/AndroidManifest.xml"),
+    "utf8",
+  );
+  assert.match(manifest, /android\.permission\.WAKE_LOCK"/);
+  assert.match(manifest, /android\.permission\.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/);
+  assert.match(manifest, /android\.permission\.RECEIVE_BOOT_COMPLETED"/);
+  assert.match(manifest, /android:name="\.T3BgWatchdogReceiver"/);
+  assert.match(manifest, /android:exported="false"/);
+  assert.match(manifest, /android\.intent\.action\.BOOT_COMPLETED/);
+  assert.match(manifest, /android\.intent\.action\.MY_PACKAGE_REPLACED/);
+});
+
+test("mo-yer7x7: T3BgWatchdogReceiver uses Doze-safe AlarmManager, bounded WakeLock, and never starts FGS from background", () => {
+  const watchdog = readFileSync(join(SRC_DIR, "T3BgWatchdogReceiver.kt"), "utf8");
+  assert.match(watchdog, /setAndAllowWhileIdle/);
+  assert.match(watchdog, /setExactAndAllowWhileIdle/);
+  assert.match(watchdog, /canScheduleExactAlarms\(\)/);
+  assert.match(watchdog, /ELAPSED_REALTIME_WAKEUP/);
+  assert.match(watchdog, /PARTIAL_WAKE_LOCK/);
+  assert.match(watchdog, /setReferenceCounted\(false\)/);
+  assert.match(watchdog, /acquire\(timeoutMs\.coerceIn/);
+  assert.match(watchdog, /isIgnoringBatteryOptimizations/);
+  assert.match(watchdog, /T3BgSyncService\.requestWakeAndReconnect/);
+  assert.match(watchdog, /T3BgRestartWorker\.scheduleFallbackPoll/);
+  assert.match(watchdog, /expedited = true/);
+  // Must never start FGS from background or log secrets.
+  assert.doesNotMatch(watchdog, /startForegroundService/);
+  assert.doesNotMatch(watchdog, /startIfAllowed/);
+  assert.doesNotMatch(watchdog, /Log\.[a-z]\(/i);
+  assert.doesNotMatch(watchdog, /println\(/);
+});
+
+test("mo-yer7x7: T3BgSyncService listens for Doze exit, screen-on, power-save, and NetworkCallback recovery with bounded WakeLock", () => {
+  const service = readFileSync(join(SRC_DIR, "T3BgSyncService.kt"), "utf8");
+  assert.match(service, /ACTION_DEVICE_IDLE_MODE_CHANGED/);
+  assert.match(service, /ACTION_SCREEN_ON/);
+  assert.match(service, /ACTION_POWER_SAVE_MODE_CHANGED/);
+  assert.match(service, /RECEIVER_NOT_EXPORTED/);
+  assert.match(service, /ConnectivityManager\.NetworkCallback/);
+  assert.match(service, /NET_CAPABILITY_VALIDATED/);
+  assert.match(service, /override fun onAvailable\(/);
+  assert.match(service, /override fun onCapabilitiesChanged\(/);
+  assert.match(service, /override fun onLost\(/);
+  assert.match(service, /override fun onTaskRemoved\(/);
+  assert.match(service, /lastStreamActivityAtMs/);
+  assert.match(service, /STALE_STREAM_THRESHOLD_MS/);
+  assert.match(service, /acquireBoundedWakeLock/);
+  assert.match(service, /releaseWakeLock/);
+  assert.match(service, /T3BgWatchdogReceiver\.scheduleWatchdog/);
+  assert.match(service, /T3BgWatchdogReceiver\.cancelWatchdog/);
+  assert.match(service, /fun requestWakeAndReconnect\(/);
+  assert.doesNotMatch(service, /Log\.[a-z]\(/i);
+  assert.doesNotMatch(service, /println\(/);
+});
+
+test("mo-yer7x7: T3BgRestartWorker uses expedited WorkManager option, WakeLock, and re-arms watchdog", () => {
+  const worker = readFileSync(join(SRC_DIR, "T3BgRestartWorker.kt"), "utf8");
+  assert.match(worker, /OutOfQuotaPolicy\.RUN_AS_NON_EXPEDITED_WORK_REQUEST/);
+  assert.match(worker, /acquireBoundedWakeLock/);
+  assert.match(worker, /releaseWakeLock/);
+  assert.match(worker, /T3BgWatchdogReceiver\.scheduleWatchdog/);
+  assert.doesNotMatch(worker, /startForegroundService/);
+  assert.doesNotMatch(worker, /startIfAllowed/);
+});
+
+test("mo-yer7x7: native module and settings expose battery-optimisation check with en-GB/th strings", async () => {
+  const mod = readFileSync(join(SRC_DIR, "T3BgNotificationsModule.kt"), "utf8");
+  const bg = readFileSync(join(INFINITY_DIR, "bgNotifications.ts"), "utf8");
+  const settings = readFileSync(join(INFINITY_DIR, "InfinityNotificationsSettings.tsx"), "utf8");
+  assert.match(mod, /Function\("isIgnoringBatteryOptimizations"\)/);
+  assert.match(mod, /Function\("requestIgnoreBatteryOptimizations"\)/);
+  assert.match(mod, /ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS/);
+  assert.match(mod, /ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS/);
+  assert.match(bg, /export function isIgnoringBatteryOptimizations\(/);
+  assert.match(bg, /export function requestIgnoreBatteryOptimizations\(/);
+  assert.match(settings, /isIgnoringBatteryOptimizations/);
+  assert.match(settings, /requestIgnoreBatteryOptimizations/);
+  assert.match(settings, /bgStrings\.batteryLabel/);
+
+  const { BG_SYNC_NOTIFICATION_STRINGS } = await loadBgLogic();
+  for (const locale of ["en-GB", "th"]) {
+    const strings = BG_SYNC_NOTIFICATION_STRINGS[locale];
+    for (const key of ["batteryLabel", "batteryUnrestricted", "batteryRestricted", "batteryActionSubtitle"]) {
+      assert.ok(typeof strings[key] === "string" && strings[key].trim().length > 0, `Missing ${locale}.${key}`);
+    }
+  }
+});

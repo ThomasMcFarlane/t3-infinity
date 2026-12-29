@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Pressable, View } from "react-native";
+import { AppState, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/ui/AppText";
@@ -10,6 +10,10 @@ import { SettingsRow } from "../settings/components/SettingsRow";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { SettingsSection } from "../settings/components/SettingsSection";
 import { SettingsSwitchRow } from "../settings/components/SettingsSwitchRow";
+import {
+  isIgnoringBatteryOptimizations,
+  requestIgnoreBatteryOptimizations,
+} from "./bgNotifications";
 import {
   BG_SYNC_NOTIFICATION_STRINGS,
 } from "./bgNotificationsLogic";
@@ -64,6 +68,18 @@ export function InfinityNotificationsSettings() {
   const permission = useNotificationPermission();
   const { preferences, ready, updatePreferences } = useNotificationPreferences();
   const [testing, setTesting] = useState(false);
+  const [batteryExempt, setBatteryExempt] = useState<boolean | null>(() =>
+    isIgnoringBatteryOptimizations(),
+  );
+
+  useEffect(() => {
+    const syncBattery = () => setBatteryExempt(isIgnoringBatteryOptimizations());
+    syncBattery();
+    const sub = AppState.addEventListener("change", (state) => {
+      if (state === "active") syncBattery();
+    });
+    return () => sub.remove();
+  }, []);
 
   const isGranted = permission.state === "granted";
   const categoryDisabled = !ready || !preferences.enabled;
@@ -183,6 +199,19 @@ export function InfinityNotificationsSettings() {
             value={strings.languageValue}
             onPress={handleToggleLocale}
           />
+          {batteryExempt !== null ? (
+            <SettingsRow
+              icon="battery.100"
+              label={bgStrings.batteryLabel}
+              value={
+                batteryExempt ? bgStrings.batteryUnrestricted : bgStrings.batteryRestricted
+              }
+              onPress={() => {
+                requestIgnoreBatteryOptimizations();
+                setTimeout(() => setBatteryExempt(isIgnoringBatteryOptimizations()), 600);
+              }}
+            />
+          ) : null}
         </SettingsSection>
 
         <SettingsSection title={strings.sectionTapDestination}>

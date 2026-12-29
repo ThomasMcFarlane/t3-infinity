@@ -7,6 +7,7 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
@@ -66,17 +67,23 @@ class T3BgRestartWorker(
     }
 
     val baseUrl = config.baseUrl ?: return Result.success()
-    val result = T3BgMomentoClient.pollQuestions(
-      context = applicationContext,
-      baseUrl = baseUrl,
-      config = config,
-      stopped = stopped,
-      connectionRef = activeConnection,
-    )
+    val wakeLock = T3BgWatchdogReceiver.acquireBoundedWakeLock(applicationContext)
+    val result = try {
+      T3BgMomentoClient.pollQuestions(
+        context = applicationContext,
+        baseUrl = baseUrl,
+        config = config,
+        stopped = stopped,
+        connectionRef = activeConnection,
+      )
+    } finally {
+      T3BgWatchdogReceiver.releaseWakeLock(wakeLock)
+    }
 
     return when (result) {
       T3BgMomentoClient.PollResult.OK -> {
         schedulePeriodicFallback(applicationContext)
+        T3BgWatchdogReceiver.scheduleWatchdog(applicationContext)
         Result.success()
       }
       T3BgMomentoClient.PollResult.RETRY -> {
@@ -105,13 +112,21 @@ class T3BgRestartWorker(
         .build()
     }
 
-    fun scheduleFallbackPoll(context: Context, delaySeconds: Long = DEFAULT_DELAY_SECONDS) {
-      val safeDelay = delaySeconds.coerceIn(15L, 900L)
-      val request = OneTimeWorkRequestBuilder<T3BgRestartWorker>()
-        .setInitialDelay(safeDelay, TimeUnit.SECONDS)
+    fun scheduleFallbackPoll(
+      context: Context,
+      delaySeconds: Long = DEFAULT_DELAY_SECONDS,
+      expedited: Boolean = false,
+    ) {
+      val safeDelay = delaySeconds.coerceIn(1L, 900L)
+      val builder = OneTimeWorkRequestBuilder<T3BgRestartWorker>()
         .setConstraints(networkConstraints())
         .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30L, TimeUnit.SECONDS)
-        .build()
+      if (expedited && safeDelay <= 1L) {
+        builder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+      } else {
+        builder.setInitialDelay(safeDelay.coerceIn(15L, 900L), TimeUnit.SECONDS)
+      }
+      val request = builder.build()
       try {
         WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
           UNIQUE_ONETIME_WORK_NAME,
