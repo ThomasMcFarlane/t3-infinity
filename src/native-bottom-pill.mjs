@@ -44,7 +44,6 @@ import {
   filterIssuesByScope,
   filterQuestionsByScope,
   formatElapsedDurationMs,
-  formatProjectShortName,
   hasMarkdownReviewDraftContent,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
@@ -6301,27 +6300,24 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
   const activeProjectName = normalizeProjectValue(context?.projectName);
   const activeProjectIconUrl = sanitizeProjectIconUrl(context?.projectIconUrl, allowedIconOrigins);
 
-  const lookupMapIcon = (key) => {
+  const ambiguousProjectNames = context?.ambiguousProjectNames ?? null;
+  const bareNameOwners = context?.bareNameOwners ?? null;
+  const lookupMapIcon = (key, ownerContextKey = null) => {
     if (!key || !projectIcons) return null;
-    const direct = sanitizeProjectIconUrl(projectIcons[key], allowedIconOrigins);
-    if (direct) return direct;
-    const lower = key.toLowerCase();
-    for (const [k, v] of Object.entries(projectIcons)) {
-      if (k.toLowerCase() === lower) {
-        const safe = sanitizeProjectIconUrl(v, allowedIconOrigins);
-        if (safe) return safe;
-      }
+    if (
+      ownerContextKey?.includes("/")
+      && !key.includes("/")
+      && !Object.keys(projectIcons).some((k) => k.toLowerCase() === key.toLowerCase())
+    ) {
+      return null;
     }
-    const short = formatShortProject(key);
-    if (short && short.toLowerCase() !== lower) {
-      for (const [k, v] of Object.entries(projectIcons)) {
-        if (k.toLowerCase() === short.toLowerCase()) {
-          const safe = sanitizeProjectIconUrl(v, allowedIconOrigins);
-          if (safe) return safe;
-        }
-      }
-    }
-    return null;
+    const ctx = {
+      ...(ownerContextKey ? { projectKey: ownerContextKey, ownerProjectKey: ownerContextKey } : {}),
+      projectIcons,
+      ...(ambiguousProjectNames ? { ambiguousProjectNames } : {}),
+      ...(bareNameOwners ? { bareNameOwners } : {}),
+    };
+    return resolveContextProjectIconUrl(key, ctx, null, allowedIconOrigins);
   };
 
   const cleanTitle = (value) => {
@@ -6362,12 +6358,16 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
       ?? normalizeProjectValue(threadProj?.projectName)
       ?? (isSameChat ? activeProjectName : null);
 
+    const activeKeyMatches = !resolvedProjectKey
+      || (Boolean(activeProjectKey) && resolvedProjectKey.toLowerCase() === activeProjectKey.toLowerCase())
+      || (!activeProjectKey && !resolvedProjectKey.includes("/")
+        && (!activeProjectName || resolvedProjectKey.toLowerCase() === activeProjectName.toLowerCase()));
     const resolvedProjectIconUrl =
       sanitizeProjectIconUrl(item.projectIconUrl, allowedIconOrigins)
       ?? sanitizeProjectIconUrl(threadProj?.projectIconUrl, allowedIconOrigins)
-      ?? lookupMapIcon(resolvedProjectKey)
-      ?? lookupMapIcon(resolvedProjectName)
-      ?? (isSameChat ? activeProjectIconUrl : null);
+      ?? (resolvedProjectKey ? lookupMapIcon(resolvedProjectKey) : null)
+      ?? (resolvedProjectName ? lookupMapIcon(resolvedProjectName, resolvedProjectKey) : null)
+      ?? (isSameChat && activeKeyMatches ? activeProjectIconUrl : null);
 
     return {
       ...item,
@@ -7798,11 +7798,8 @@ export function NativeBottomPill({
 
   const resolveRawProjectIconUrl = useCallback((projKey) => {
     const cleanKey = typeof projKey === "string" ? projKey.trim() : "";
-    const serverIcon = cleanKey
-      ? (serverProjectIcons[cleanKey] ?? serverProjectIcons[formatProjectShortName(cleanKey) ?? ""] ?? null)
-      : null;
-    return resolveContextProjectIconUrl(cleanKey, contextRef.current ?? EMPTY_CONTEXT, serverIcon, allowedIconOrigins);
-  }, [context?.projectIcons, context?.projectIconUrl, context?.projectIconsSignature, serverProjectIcons, allowedIconOrigins]);
+    return resolveContextProjectIconUrl(cleanKey, contextRef.current ?? EMPTY_CONTEXT, null, allowedIconOrigins, serverProjectIcons);
+  }, [context?.projectIcons, context?.projectIconUrl, context?.projectIconsSignature, context?.ambiguousProjectNames, context?.bareNameOwners, serverProjectIcons, allowedIconOrigins]);
 
   const resolveProjectIconUrl = useCallback((projKey) => {
     const rawUrl = resolveRawProjectIconUrl(projKey);

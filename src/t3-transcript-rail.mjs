@@ -207,7 +207,41 @@ export function buildProjectLookup(projects) {
     const keyMatches = collect(candidates.flatMap((lower) => byKeyAll.get(lower) ?? []));
     if (keyMatches.length > 0) return keyMatches;
 
-    return collect(candidates.flatMap((lower) => byTitleAll.get(lower) ?? []));
+    const titleMatches = collect(candidates.flatMap((lower) => byTitleAll.get(lower) ?? []));
+    if (titleMatches.length > 1) {
+      // Group projects that share any repo slug (e.g. same repo on two nodes
+      // where one node's folder name differs from its GitHub nameWithOwner).
+      const parent = new Map();
+      const findRoot = (slug) => {
+        if (!parent.has(slug)) parent.set(slug, slug);
+        let root = slug;
+        while (parent.get(root) !== root) root = parent.get(root);
+        let cur = slug;
+        while (cur !== root) {
+          const next = parent.get(cur);
+          parent.set(cur, root);
+          cur = next;
+        }
+        return root;
+      };
+      const projectSlugs = titleMatches.map((proj) => repoSlugsForProject(proj).map((slug) => slug.toLowerCase()));
+      for (const slugs of projectSlugs) {
+        if (slugs.length === 0) continue;
+        const firstRoot = findRoot(slugs[0]);
+        for (let i = 1; i < slugs.length; i += 1) {
+          const otherRoot = findRoot(slugs[i]);
+          if (otherRoot !== firstRoot) parent.set(otherRoot, firstRoot);
+        }
+      }
+      const distinctRoots = new Set();
+      for (const slugs of projectSlugs) {
+        if (slugs.length > 0) distinctRoots.add(findRoot(slugs[0]));
+      }
+      // Never pick arbitrarily when multiple distinct repos share the same title/basename
+      // (e.g. DynacomSolutions/.cluster vs ThomasMcFarlane/.cluster).
+      if (distinctRoots.size > 1) return [];
+    }
+    return titleMatches;
   }
 
   return {

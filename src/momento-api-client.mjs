@@ -1853,59 +1853,194 @@ export function collectAuthorizedMediaUrls(question, allowedOrigin = null, optio
  * Resolve the best validated project icon URL for a given project key, matching
  * Momento's `resolveContextProjectIconUrl` (checking server icons, `context.projectIcons`,
  * legacy `context.projectIconUrls`, and `context.projectIconUrl`).
+ *
+ * Canonical `owner/repo` keys always match strictly. Bare basename keys only
+ * resolve when there is unambiguously a single repo with that basename across
+ * all available icon maps (never when multiple orgs share a repo name such as
+ * `DynacomSolutions/.cluster` and `ThomasMcFarlane/.cluster`).
  */
-export function resolveContextProjectIconUrl(projectKey, context, serverIconUrl = null, allowedOrigin = null) {
+const KNOWN_PROJECT_SLUG_ALIASES = Object.freeze({
+  "t3-custom-frontend": "t3-infinity",
+});
+
+export function canonicalizeKnownSlugAlias(slugLower) {
+  if (typeof slugLower !== "string" || !slugLower) return slugLower;
+  const slashIdx = slugLower.lastIndexOf("/");
+  if (slashIdx <= 0 || slashIdx >= slugLower.length - 1) return slugLower;
+  const owner = slugLower.slice(0, slashIdx);
+  const repo = slugLower.slice(slashIdx + 1);
+  const mappedRepo = KNOWN_PROJECT_SLUG_ALIASES[repo];
+  return mappedRepo ? `${owner}/${mappedRepo}` : slugLower;
+}
+
+export function resolveContextProjectIconUrl(
+  projectKey,
+  context,
+  serverIconUrl = null,
+  allowedOrigin = null,
+  serverProjectIcons = null,
+) {
   const safeServer = sanitizeProjectIconUrl(serverIconUrl, allowedOrigin);
   if (safeServer) return safeServer;
-  if (!context || typeof context !== "object") return null;
 
+  const ctx = context && typeof context === "object" ? context : {};
   const trimmedKey = typeof projectKey === "string" && projectKey.trim() ? projectKey.trim() : null;
-  const iconMaps = [context.projectIcons, context.projectIconUrls].filter(
+  const iconMaps = [serverProjectIcons, ctx.projectIcons, ctx.projectIconUrls].filter(
     (m) => m && typeof m === "object" && !Array.isArray(m),
   );
 
+  // Index all owner/repo keys across all icon maps so basename ambiguity is
+  // detected globally (even if a bare key lives in a different map than the
+  // conflicting owner/repo entries). Also include requested/context keys so a
+  // bare fallback can never cross org boundaries.
+  const canonicalsByBasename = new Map();
+  const addCanonical = (rawKey) => {
+    if (typeof rawKey !== "string") return;
+    const slashIdx = rawKey.lastIndexOf("/");
+    if (slashIdx <= 0 || slashIdx >= rawKey.length - 1) return;
+    const baseLower = rawKey.slice(slashIdx + 1).toLowerCase();
+    let set = canonicalsByBasename.get(baseLower);
+    if (!set) {
+      set = new Set();
+      canonicalsByBasename.set(baseLower, set);
+    }
+    set.add(rawKey.toLowerCase());
+  };
   for (const icons of iconMaps) {
-    if (trimmedKey) {
-      const exact = sanitizeProjectIconUrl(icons[trimmedKey], allowedOrigin);
-      if (exact) return exact;
+    for (const k of Object.keys(icons)) {
+      addCanonical(k);
+    }
+  }
+  const knownSlugs = ctx.knownProjectSlugs ?? ctx.knownSlugs ?? null;
+  if (knownSlugs && typeof knownSlugs !== "string" && typeof knownSlugs[Symbol.iterator] === "function") {
+    for (const slug of knownSlugs) {
+      if (typeof slug === "string" && slug.trim()) addCanonical(slug.trim());
+    }
+  }
+  const ambiguousNames = new Set();
+  const rawAmbiguous = ctx.ambiguousProjectNames;
+  if (rawAmbiguous && typeof rawAmbiguous !== "string" && typeof rawAmbiguous[Symbol.iterator] === "function") {
+    for (const name of rawAmbiguous) {
+      if (typeof name === "string" && name.trim()) ambiguousNames.add(name.trim().toLowerCase());
+    }
+  }
+  const bareOwners = ctx.bareNameOwners && typeof ctx.bareNameOwners === "object" && !Array.isArray(ctx.bareNameOwners)
+    ? ctx.bareNameOwners
+    : null;
+  const ctxKeyTrimmed = typeof ctx.projectKey === "string" && ctx.projectKey.trim() ? ctx.projectKey.trim() : null;
+  const ownerKeyTrimmed = typeof ctx.ownerProjectKey === "string" && ctx.ownerProjectKey.trim() ? ctx.ownerProjectKey.trim() : null;
+  if (trimmedKey) addCanonical(trimmedKey);
+  if (ctxKeyTrimmed) addCanonical(ctxKeyTrimmed);
+  if (ownerKeyTrimmed) addCanonical(ownerKeyTrimmed);
 
-      const lower = trimmedKey.toLowerCase();
-      for (const [k, v] of Object.entries(icons)) {
-        if (k.toLowerCase() === lower) {
-          const safe = sanitizeProjectIconUrl(v, allowedOrigin);
-          if (safe) return safe;
-        }
-      }
-
-      const slashIdx = trimmedKey.indexOf("/");
-      if (slashIdx > 0 && slashIdx < trimmedKey.length - 1) {
-        const shortName = trimmedKey.slice(slashIdx + 1).toLowerCase();
-        for (const [k, v] of Object.entries(icons)) {
-          if (k.toLowerCase() === shortName) {
-            const safe = sanitizeProjectIconUrl(v, allowedOrigin);
-            if (safe) return safe;
-          }
+  const slugMatchesBareOwner = (slugLower, bareLower) => {
+    const slugCanon = canonicalizeKnownSlugAlias(slugLower);
+    const matching = canonicalsByBasename.get(bareLower);
+    if (matching) {
+      for (const c of matching) {
+        if (canonicalizeKnownSlugAlias(c) !== slugCanon) {
+          return false;
         }
       }
     }
+    if (bareOwners && Object.prototype.hasOwnProperty.call(bareOwners, bareLower)) {
+      const recordedOwner = typeof bareOwners[bareLower] === "string"
+        ? bareOwners[bareLower].trim().toLowerCase()
+        : "";
+      if (recordedOwner && canonicalizeKnownSlugAlias(recordedOwner) !== slugCanon) {
+        return false;
+      }
+    }
+    return true;
+  };
 
-    if (context.projectName) {
-      const byContextName = sanitizeProjectIconUrl(icons[context.projectName], allowedOrigin);
-      if (
-        byContextName
-        && (!trimmedKey || trimmedKey === context.projectKey || trimmedKey === context.projectName)
-      ) {
-        return byContextName;
+  const lookupExactOrCI = (icons, key) => {
+    const exact = sanitizeProjectIconUrl(icons[key], allowedOrigin);
+    if (exact) return exact;
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(icons)) {
+      if (k.toLowerCase() === lower) {
+        const safe = sanitizeProjectIconUrl(v, allowedOrigin);
+        if (safe) return safe;
+      }
+    }
+    return null;
+  };
+
+  if (trimmedKey) {
+    const lower = trimmedKey.toLowerCase();
+    const isSlug = trimmedKey.includes("/");
+    const reqBasename = isSlug
+      ? trimmedKey.slice(trimmedKey.lastIndexOf("/") + 1).toLowerCase()
+      : lower;
+    const matchingCanonicals = canonicalsByBasename.get(reqBasename) ?? null;
+
+    if (!isSlug && (ambiguousNames.has(lower) || (matchingCanonicals && matchingCanonicals.size > 1))) {
+      return null;
+    }
+    if (!isSlug && ownerKeyTrimmed?.includes("/") && !slugMatchesBareOwner(ownerKeyTrimmed.toLowerCase(), lower)) {
+      return null;
+    }
+
+    // Pass 1: exact or case-insensitive canonical key match across maps.
+    for (const icons of iconMaps) {
+      const matched = lookupExactOrCI(icons, trimmedKey);
+      if (matched) return matched;
+    }
+
+    // Pass 2: unambiguous basename fallback.
+    if (isSlug) {
+      // Never fall back to a bare basename if any owner/repo entry or recorded
+      // bare-name owner belongs to a different owner/repo (allowing known aliases).
+      if (!ambiguousNames.has(reqBasename) && slugMatchesBareOwner(lower, reqBasename)) {
+        for (const icons of iconMaps) {
+          const matched = lookupExactOrCI(icons, reqBasename);
+          if (matched) return matched;
+        }
+      }
+    } else if (matchingCanonicals && matchingCanonicals.size === 1) {
+      const [onlyCanonical] = matchingCanonicals;
+      for (const icons of iconMaps) {
+        const matched = lookupExactOrCI(icons, onlyCanonical);
+        if (matched) return matched;
       }
     }
   }
 
-  const single = sanitizeProjectIconUrl(context.projectIconUrl, allowedOrigin);
-  if (single) {
+  if (ctx.projectName && typeof ctx.projectName === "string") {
+    const ctxNameLower = ctx.projectName.trim().toLowerCase();
+    const ctxNameAmbiguous = !ctxNameLower.includes("/")
+      && (ambiguousNames.has(ctxNameLower) || (canonicalsByBasename.get(ctxNameLower)?.size ?? 0) > 1);
     if (
-      !trimmedKey
-      || (context.projectKey && trimmedKey.toLowerCase() === String(context.projectKey).toLowerCase())
-      || (context.projectName && trimmedKey.toLowerCase() === String(context.projectName).toLowerCase())
+      !ctxNameAmbiguous
+      && (!trimmedKey || trimmedKey === ctx.projectKey || trimmedKey === ctx.projectName)
+    ) {
+      for (const icons of iconMaps) {
+        const byContextName = sanitizeProjectIconUrl(icons[ctx.projectName], allowedOrigin);
+        if (byContextName) return byContextName;
+      }
+    }
+  }
+
+  const single = sanitizeProjectIconUrl(ctx.projectIconUrl, allowedOrigin);
+  if (single) {
+    const ctxKeyLower = ctx.projectKey ? String(ctx.projectKey).toLowerCase() : null;
+    const ctxNameLower = ctx.projectName ? String(ctx.projectName).toLowerCase() : null;
+    const trimmedLower = trimmedKey ? trimmedKey.toLowerCase() : null;
+    const ctxNameAmbiguous = Boolean(
+      ctxNameLower
+      && !ctxNameLower.includes("/")
+      && (ambiguousNames.has(ctxNameLower) || (canonicalsByBasename.get(ctxNameLower)?.size ?? 0) > 1),
+    );
+    const reqAmbiguous = Boolean(
+      trimmedLower
+      && !trimmedLower.includes("/")
+      && (ambiguousNames.has(trimmedLower) || (canonicalsByBasename.get(trimmedLower)?.size ?? 0) > 1),
+    );
+    if (
+      !trimmedLower
+      || (ctxKeyLower && trimmedLower === ctxKeyLower)
+      || (ctxNameLower && !ctxNameAmbiguous && !reqAmbiguous && trimmedLower === ctxNameLower)
     ) {
       return single;
     }
