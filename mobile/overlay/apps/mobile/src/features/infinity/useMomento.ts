@@ -260,13 +260,37 @@ export function useMomento({
   ]);
   const projectIcons = useMemo(() => {
     const map: Record<string, string> = {};
+    const resolveIconUri = (rawUrl?: string | null): string | null => {
+      if (typeof rawUrl !== "string") return null;
+      const trimmed = rawUrl.trim();
+      if (!trimmed) return null;
+      if (trimmed.startsWith("/")) {
+        if (trimmed.startsWith("//") || /[\u0000-\u001f\u007f\\\s]/.test(trimmed)) return null;
+        try {
+          const base = new URL(origin);
+          if (base.protocol !== "https:") return null;
+          const resolved = new URL(trimmed, base.origin);
+          if (resolved.origin !== base.origin || resolved.username || resolved.password) return null;
+          return resolved.href;
+        } catch {
+          return null;
+        }
+      }
+      return trimmed;
+    };
     const addIcon = (key?: string | null, url?: string | null) => {
       if (typeof key !== "string" || !key.trim()) return;
-      if (typeof url !== "string" || !url.trim()) return;
+      const resolvedUrl = resolveIconUri(url);
+      if (!resolvedUrl) return;
       if (!Object.prototype.hasOwnProperty.call(map, key.trim())) {
-        map[key.trim()] = url.trim();
+        map[key.trim()] = resolvedUrl;
       }
     };
+    if (feed?.projectIconUrls && typeof feed.projectIconUrls === "object") {
+      for (const [key, url] of Object.entries(feed.projectIconUrls)) {
+        addIcon(key, url);
+      }
+    }
     for (const q of snapshot.questions ?? []) {
       addIcon(q?.project_key ?? q?.project, q?.project_icon_url ?? q?.icon_url);
     }

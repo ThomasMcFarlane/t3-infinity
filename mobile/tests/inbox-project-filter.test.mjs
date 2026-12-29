@@ -73,7 +73,7 @@ test("Android InfinityPill avoids infinite render when filter empties open tab, 
   assert.match(pillSource, /q\.project_key \?\? q\.project \?\? ""/);
   assert.doesNotMatch(pillSource, /q\.project \|\| "Momento"/);
   assert.doesNotMatch(pillSource, /resolveProjectKey\(\{ \.\.\.props, scope: widgetScope \}\) \?\? "T3"/);
-  assert.match(pillSource, /sanitizeInboxIconUrl\(url, trustedIconOrigins\)/);
+  assert.match(pillSource, /sanitizeInboxIconUrl\([^,]+,\s*trustedIconOrigins\)/);
   assert.match(pillSource, /projectIcons: hookProjectIcons/);
 });
 
@@ -161,4 +161,25 @@ test("Android sync storage API (getItemSync/setItemSync/removeItemSync) works wi
 
   writePersistedInboxProjectFilter(kvStore, []);
   assert.deepEqual(readPersistedInboxProjectFilter(kvStore), []);
+});
+
+test("Android wires feed projectIconUrls with safe same-origin resolution, image onError fallback, and omits stray detail separator", () => {
+  const useMomentoSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/useMomento.ts"),
+    "utf8",
+  );
+  const pickerSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InboxProjectsPicker.tsx"),
+    "utf8",
+  );
+  const pillSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InfinityPill.tsx"),
+    "utf8",
+  );
+
+  assert.match(useMomentoSource, /feed\?\.projectIconUrls/);
+  assert.match(useMomentoSource, /resolved\.origin !== base\.origin/);
+  assert.match(pickerSource, /onError=\{\(\) => setFailedUrl\(project\.iconUrl \?\? null\)\}/);
+  assert.match(pickerSource, /if \(project\.iconUrl && failedUrl !== project\.iconUrl\)/);
+  assert.match(pillSource, /\[selected\.project, selected\.severity\]\.filter\(Boolean\)\.join\(" · "\)/);
 });

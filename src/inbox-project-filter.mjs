@@ -145,7 +145,11 @@ export function sanitizeInboxIconUrl(rawUrl, allowedOrigins = null) {
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
   if (SAFE_DATA_IMAGE_RE.test(trimmed)) return trimmed;
-  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
+  if (/[\u0000-\u001f\u007f\\]/.test(trimmed)) return null;
+  if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//") || /\s/.test(trimmed)) return null;
+    return trimmed;
+  }
   let parsed;
   try {
     parsed = new URL(trimmed);
@@ -153,6 +157,7 @@ export function sanitizeInboxIconUrl(rawUrl, allowedOrigins = null) {
     return null;
   }
   if (parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password) return null;
   if (allowedOrigins) {
     const originsList = allowedOrigins instanceof Set
       ? [...allowedOrigins]

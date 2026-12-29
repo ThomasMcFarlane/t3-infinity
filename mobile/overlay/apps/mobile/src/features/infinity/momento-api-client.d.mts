@@ -77,6 +77,7 @@ export interface Feed {
   activeTasks: Task[];
   treeThreadKeys: string[];
   activeTreeIssueIds?: string[];
+  projectIconUrls?: Record<string, string>;
 }
 export interface Context {
   scope: "inbox" | "project" | "thread";

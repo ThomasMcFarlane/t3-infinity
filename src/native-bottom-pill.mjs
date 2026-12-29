@@ -12800,7 +12800,7 @@ export function NativeBottomPill({
         }, "task"),
       ];
     } else if (renderTab === "input") {
-      if (visibleRegularQuestions.length === 0) {
+      if (!selectedInputQuestion && visibleRegularQuestions.length === 0) {
         panelChildren = [
           ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.promptsLabel, 0)] : []),
           jsx("div", {
@@ -13004,7 +13004,7 @@ export function NativeBottomPill({
                         },
                         children: [
                           renderBackChevIcon(jsx, "bc"),
-                          `All (${regularQuestions.length})`,
+                          `All (${visibleRegularQuestions.length})`,
                         ],
                       }, "back"),
                       ...(qPrompts.length > 1
@@ -13801,7 +13801,7 @@ export function NativeBottomPill({
     } else if (renderTab === "approval") {
       const hostItems = visibleEnrichedHostApprovals;
       const totalApprovalCards = hostItems.length + visibleMomentoApprovals.length;
-      if (totalApprovalCards === 0) {
+      if (!selectedApprovalEntry && totalApprovalCards === 0) {
         panelChildren = [
           ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.approvalsLabel, 0)] : []),
           jsx("div", {

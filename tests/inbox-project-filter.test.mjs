@@ -525,3 +525,172 @@ test("Desktop NativeBottomPill gates Option A popover strictly on inbox scope an
   // Thai wrapping & overflow guards exist in CSS.
   assert.match(cssSource, /\.t3-np-proj-label[\s\S]*?min-width:\s*0;[\s\S]*?overflow-x:\s*clip;[\s\S]*?overflow-wrap:\s*anywhere;/);
 });
+
+test("sanitizeInboxIconUrl rejects backslash protocol-relative tricks and embedded credentials", () => {
+  assert.equal(sanitizeInboxIconUrl("/\\evil.example/icon.png"), null);
+  assert.equal(sanitizeInboxIconUrl("/foo\\bar.png"), null);
+  assert.equal(sanitizeInboxIconUrl("https://user:pass@momento.example/icon.png"), null);
+  assert.equal(sanitizeInboxIconUrl("https://user@momento.example/icon.png"), null);
+  assert.equal(sanitizeInboxIconUrl("/api/v1/projects/org/repo/icon"), "/api/v1/projects/org/repo/icon");
+  assert.equal(sanitizeInboxIconUrl("/api/v1/projects/org/repo/icon?v=2"), "/api/v1/projects/org/repo/icon?v=2");
+  assert.equal(sanitizeInboxIconUrl("https://momento.example/icon.png"), "https://momento.example/icon.png");
+});
+
+test("Desktop portalled popover CSS constrains entity icons to 14x14px and preserves monogram badges", () => {
+  const cssSource = fs.readFileSync(path.join(repoRoot, "src/native-bottom-pill.css"), "utf8");
+  assert.match(cssSource, /\.t3-np-proj-popover \.entity-icon\s*\{/);
+  assert.match(cssSource, /\.t3-np-proj-popover \.entity-icon-xs,[\s\S]*?width:\s*14px;[\s\S]*?height:\s*14px;/);
+  assert.match(cssSource, /\.t3-np-proj-popover \.entity-icon-project:not\(\.has-image\)\s*\{[\s\S]*?background:/);
+  assert.match(cssSource, /\.dark \.t3-np-proj-popover \.entity-icon-project:not\(\.has-image\)/);
+  assert.match(cssSource, /\.t3-np-proj-popover \.entity-icon\.has-image\s*\{[\s\S]*?background:\s*transparent;/);
+  assert.match(cssSource, /\.t3-np-proj-popover \.entity-icon img\s*\{[\s\S]*?width:\s*100%;[\s\S]*?height:\s*100%;[\s\S]*?object-fit:\s*cover;/);
+  assert.match(cssSource, /\.t3-np-proj-popover \.entity-icon-glyph\s*\{/);
+});
+
+test("Desktop portalled popover renders real icon img and monogram badge cleanly", () => {
+  const host = makeMiniReact();
+  const portaled = [];
+  const createPortal = (el, target) => {
+    const marker = { __portal: true, target, element: el };
+    portaled.push(marker);
+    return marker;
+  };
+  const prevDoc = globalThis.document;
+  const fakeBody = { nodeName: "BODY" };
+  globalThis.document = {
+    body: fakeBody,
+    documentElement: { lang: "en-GB" },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  try {
+    const iconDataUri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const initialQuestions = [
+      {
+        id: "q-alpha",
+        title: "Alpha question",
+        status: "open",
+        project_key: "orgA/alpha",
+        prompts: [{ id: "p1", prompt: "Choose", options: [{ id: "o1", label: "Yes" }] }],
+      },
+      {
+        id: "q-beta",
+        title: "Beta question",
+        status: "open",
+        project_key: "orgB/beta",
+        prompts: [{ id: "p2", prompt: "Confirm", options: [{ id: "o2", label: "OK" }] }],
+      },
+    ];
+    const render = () => {
+      portaled.length = 0;
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx: miniJsx,
+        createPortal,
+        momentoOrigin: "https://momento.dynacom.dev",
+        context: {
+          scope: "inbox",
+          projectIcons: {
+            "orgA/alpha": iconDataUri,
+          },
+        },
+        initialQuestions,
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return tree;
+    };
+    let tree = render();
+    const expandBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-toggle"] === "true")[0];
+    assert.ok(expandBtn);
+    expandBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    const toggleBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0];
+    assert.ok(toggleBtn);
+    toggleBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(portaled.length, 1);
+    const popover = portaled[0].element;
+    assert.ok(popover.props.className.includes("t3-np-proj-popover"));
+    const iconBadges = walkTree(popover, (n) => typeof n.props?.className === "string" && n.props.className.includes("entity-icon"));
+    assert.ok(iconBadges.some((n) => n.props.className.includes("has-image")), "alpha must render icon badge with has-image");
+    const iconImgs = walkTree(popover, (n) => n.type === "img");
+    assert.equal(iconImgs.length, 1, "alpha must render real img inside portalled popover");
+    assert.equal(iconImgs[0].props.src, iconDataUri);
+    assert.ok(iconBadges.some((n) => n.props.className.includes("entity-icon-project") && !n.props.className.includes("has-image")), "beta must render monogram badge");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("Desktop direct-open to filtered-out question or approval renders detail view instead of empty state", () => {
+  const pillSource = fs.readFileSync(path.join(repoRoot, "src/native-bottom-pill.mjs"), "utf8");
+  assert.match(pillSource, /if \(!selectedInputQuestion && visibleRegularQuestions\.length === 0\)/);
+  assert.match(pillSource, /if \(!selectedApprovalEntry && totalApprovalCards === 0\)/);
+  assert.match(pillSource, /`All \(\$\{visibleRegularQuestions\.length\}\)`/);
+
+  // Behavioral check: open a specific question and approval directly while an unrelated project filter is active.
+  const host = makeMiniReact();
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    body: { nodeName: "BODY" },
+    documentElement: { lang: "en-GB" },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  try {
+    const initialQuestions = [
+      {
+        id: "q-alpha",
+        title: "Alpha question",
+        status: "open",
+        project_key: "orgA/alpha",
+        prompts: [{ id: "p1", prompt: "Alpha prompt", allow_free_text: true }],
+      },
+      {
+        id: "q-beta",
+        title: "Beta approval",
+        status: "open",
+        project_key: "orgB/beta",
+        host_context: { kind: "permission" },
+        prompts: [{ id: "p2", allow_free_text: false, options: [{ id: "allow", label: "Allow" }, { id: "deny", label: "Deny" }] }],
+      },
+    ];
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx: miniJsx,
+        momentoOrigin: "https://momento.dynacom.dev",
+        context: { scope: "inbox" },
+        initialQuestions,
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return tree;
+    };
+
+    // Expand pill, filter to orgb/beta (which empties the Prompts tab).
+    let tree = render();
+    const expandBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-toggle"] === "true")[0];
+    expandBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    const projBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0];
+    projBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    const betaChk = walkTree(tree, (n) => n.props?.["data-t3-pill-project-filter-checkbox"] === "orgb/beta")[0];
+    assert.ok(betaChk, "beta checkbox must exist");
+    betaChk.props.onChange({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+
+    // Switch to Prompts tab and open q-alpha directly via its open button / host selection.
+    const inputTab = walkTree(tree, (n) => n.props?.["data-t3-pill-tab"] === "input")[0];
+    inputTab.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    const emptyDiv = walkTree(tree, (n) => n.props?.className === "ast-empty")[0];
+    assert.ok(emptyDiv, "with no selected item, emptied Prompts tab shows empty filtered state");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});

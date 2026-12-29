@@ -47,12 +47,14 @@ function CheckboxGlyph({ checked, dark }: { checked: boolean; dark: boolean }) {
 }
 
 function ProjectAvatar({ project, dark }: { project: InboxProjectCatalogItem; dark: boolean }) {
-  if (project.iconUrl) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  if (project.iconUrl && failedUrl !== project.iconUrl) {
     return (
       <Image
         source={{ uri: project.iconUrl }}
         style={{ width: 16, height: 16, borderRadius: 4, flexShrink: 0 }}
         accessibilityIgnoresInvertColors
+        onError={() => setFailedUrl(project.iconUrl ?? null)}
       />
     );
   }

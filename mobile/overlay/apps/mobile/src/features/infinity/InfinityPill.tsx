@@ -241,6 +241,24 @@ export function InfinityPill(props: Props) {
   const trustedIconOrigins = props.allowedIconOrigins?.length
     ? props.allowedIconOrigins
     : [MOMENTO_ORIGIN];
+  const resolveMobileIconUrl = (url: string): string | null => {
+    if (typeof url !== "string") return null;
+    const trimmed = url.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith("/")) {
+      if (trimmed.startsWith("//") || /[\u0000-\u001f\u007f\\\s]/.test(trimmed)) return null;
+      try {
+        const base = new URL(MOMENTO_ORIGIN);
+        if (base.protocol !== "https:") return null;
+        const resolved = new URL(trimmed, base.origin);
+        if (resolved.origin !== base.origin || resolved.username || resolved.password) return null;
+        return sanitizeInboxIconUrl(resolved.href, trustedIconOrigins);
+      } catch {
+        return null;
+      }
+    }
+    return sanitizeInboxIconUrl(trimmed, trustedIconOrigins);
+  };
   const mergedIconSources = [
     ...(props.projectIcons ? [props.projectIcons] : []),
     ...(hookProjectIcons ? [hookProjectIcons] : []),
@@ -262,7 +280,7 @@ export function InfinityPill(props: Props) {
         {
           selectedKeys: activeSelectedProjects,
           iconSources: mergedIconSources,
-          sanitizeIconUrl: (url) => sanitizeInboxIconUrl(url, trustedIconOrigins),
+          sanitizeIconUrl: resolveMobileIconUrl,
         },
       )
     : [];
@@ -551,7 +569,7 @@ export function InfinityPill(props: Props) {
                   <View className="min-w-0 gap-2 px-1 py-1">
                     <View className="min-w-0 flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
                       <Text numberOfLines={1} className="min-w-0 shrink text-xs text-foreground-muted">
-                        {selected.project} · {selected.severity}
+                        {[selected.project, selected.severity].filter(Boolean).join(" · ")}
                       </Text>
                       {selected.question && <Asked at={selected.question.created_at} exact />}
                     </View>

@@ -559,7 +559,8 @@
 }
 
 /* Crisp 14px project icon badges with deterministic monogram fallback */
-.t3-native-bottom-pill .entity-icon {
+.t3-native-bottom-pill .entity-icon,
+.t3-np-proj-popover .entity-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -573,14 +574,17 @@
 }
 
 .t3-native-bottom-pill .entity-icon-xs,
-.t3-native-bottom-pill .ast-project-icon {
+.t3-native-bottom-pill .ast-project-icon,
+.t3-np-proj-popover .entity-icon-xs,
+.t3-np-proj-popover .ast-project-icon {
   width: 14px;
   height: 14px;
   font-size: 7.5px;
   letter-spacing: -0.02em;
 }
 
-.t3-native-bottom-pill .entity-icon-project:not(.has-image) {
+.t3-native-bottom-pill .entity-icon-project:not(.has-image),
+.t3-np-proj-popover .entity-icon-project:not(.has-image) {
   background: oklch(0.88 0.06 var(--badge-hue, 248));
   color: oklch(0.32 0.08 var(--badge-hue, 248));
 }
@@ -588,23 +592,30 @@
 :root.dark .t3-native-bottom-pill .entity-icon-project:not(.has-image),
 :root[data-theme="dark"] .t3-native-bottom-pill .entity-icon-project:not(.has-image),
 .dark .t3-native-bottom-pill .entity-icon-project:not(.has-image),
-[data-theme="dark"] .t3-native-bottom-pill .entity-icon-project:not(.has-image) {
+[data-theme="dark"] .t3-native-bottom-pill .entity-icon-project:not(.has-image),
+:root.dark .t3-np-proj-popover .entity-icon-project:not(.has-image),
+:root[data-theme="dark"] .t3-np-proj-popover .entity-icon-project:not(.has-image),
+.dark .t3-np-proj-popover .entity-icon-project:not(.has-image),
+[data-theme="dark"] .t3-np-proj-popover .entity-icon-project:not(.has-image) {
   background: oklch(0.32 0.07 var(--badge-hue, 248));
   color: oklch(0.88 0.06 var(--badge-hue, 248));
 }
 
-.t3-native-bottom-pill .entity-icon.has-image {
+.t3-native-bottom-pill .entity-icon.has-image,
+.t3-np-proj-popover .entity-icon.has-image {
   background: transparent;
 }
 
-.t3-native-bottom-pill .entity-icon img {
+.t3-native-bottom-pill .entity-icon img,
+.t3-np-proj-popover .entity-icon img {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
 }
 
-.t3-native-bottom-pill .entity-icon-glyph {
+.t3-native-bottom-pill .entity-icon-glyph,
+.t3-np-proj-popover .entity-icon-glyph {
   display: block;
   line-height: 1;
 }
