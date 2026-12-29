@@ -201,7 +201,7 @@ export function InfinityNotificationsSettings() {
           />
           {batteryExempt !== null ? (
             <SettingsRow
-              icon="battery.100"
+              icon="checkmark.shield"
               label={bgStrings.batteryLabel}
               value={
                 batteryExempt ? bgStrings.batteryUnrestricted : bgStrings.batteryRestricted
