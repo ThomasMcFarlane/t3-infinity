@@ -1063,13 +1063,14 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const canSyncApproval = canSyncApprovalReasonDraftToServer(q);
   const approvalPromptId = canSyncApproval ? (resolveApprovalOptions(q)?.promptId ?? null) : null;
   const serverDraftEntry = approvalPromptId ? q.draft_answers?.[approvalPromptId] : null;
-  const serverDraftTextRef = useRef(
-    typeof serverDraftEntry?.free_text === "string" ? serverDraftEntry.free_text : "",
-  );
-  serverDraftTextRef.current =
+  const serverDraftText =
     typeof serverDraftEntry?.free_text === "string" ? serverDraftEntry.free_text : "";
+  const serverDraftTextRef = useRef(serverDraftText);
   const approvalPromptIdRef = useRef(approvalPromptId);
-  approvalPromptIdRef.current = approvalPromptId;
+  useEffect(() => {
+    serverDraftTextRef.current = serverDraftText;
+    approvalPromptIdRef.current = approvalPromptId;
+  }, [serverDraftText, approvalPromptId]);
   const flush = useCallback(() => {
     clearTimeout(timer.current);
     const changes = pending.current;
