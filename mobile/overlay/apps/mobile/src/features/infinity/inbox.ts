@@ -7,6 +7,103 @@ type Client = Pick<
 type Snapshot = { questions: Question[]; paused?: string; retrying?: boolean };
 type Listener = () => void;
 type RefreshSource = "poll" | "retry";
+export type ThreadLineageNode = {
+  readonly environmentId: string;
+  readonly id: string;
+  readonly lineage?: { readonly parentThreadId?: string | null } | null;
+  readonly delegatedFrom?: { readonly environmentId: string; readonly threadId: string } | null;
+};
+
+function nonEmptyTrimmed(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+/**
+ * Collect transitive descendant thread keys (`env:threadId`) for the given
+ * parent thread using native T3 host lineage (`lineage.parentThreadId` and
+ * `delegatedFrom`). Cycle-safe and strictly scoped to the parent->child direction.
+ */
+export function collectDescendantThreadKeys(
+  threads: ReadonlyArray<ThreadLineageNode> | null | undefined,
+  {
+    threadId,
+    environmentId,
+    chatKey,
+  }: {
+    threadId?: string | null;
+    environmentId?: string | null;
+    chatKey?: string | null;
+  } = {},
+): string[] {
+  if (!Array.isArray(threads) || threads.length === 0) return [];
+  const cleanChatKey = nonEmptyTrimmed(chatKey);
+  const cleanThreadId = nonEmptyTrimmed(threadId);
+  const cleanEnvId = nonEmptyTrimmed(environmentId);
+  const seedKey = cleanChatKey ?? (cleanEnvId && cleanThreadId ? `${cleanEnvId}:${cleanThreadId}` : cleanThreadId);
+  if (!seedKey) return [];
+
+  const childrenByParent = new Map<string, Set<string>>();
+  const addEdge = (parentKey: string, childKey: string) => {
+    if (!parentKey || !childKey || parentKey === childKey) return;
+    let children = childrenByParent.get(parentKey);
+    if (!children) {
+      children = new Set();
+      childrenByParent.set(parentKey, children);
+    }
+    children.add(childKey);
+  };
+
+  for (const thread of threads) {
+    const childId = nonEmptyTrimmed(thread?.id);
+    if (!childId) continue;
+    const childEnv = nonEmptyTrimmed(thread?.environmentId);
+    const childKey = childEnv ? `${childEnv}:${childId}` : childId;
+
+    const lineageParentId = nonEmptyTrimmed(thread?.lineage?.parentThreadId);
+    if (lineageParentId) {
+      const parentKey = childEnv ? `${childEnv}:${lineageParentId}` : lineageParentId;
+      addEdge(parentKey, childKey);
+    }
+
+    const delegatedParentId = nonEmptyTrimmed(thread?.delegatedFrom?.threadId);
+    if (delegatedParentId) {
+      const delegatedEnv = nonEmptyTrimmed(thread?.delegatedFrom?.environmentId) ?? childEnv;
+      const parentKey = delegatedEnv ? `${delegatedEnv}:${delegatedParentId}` : delegatedParentId;
+      addEdge(parentKey, childKey);
+    }
+  }
+
+  const visited = new Set<string>([seedKey]);
+  const queue: string[] = [seedKey];
+  const descendants: string[] = [];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const children = childrenByParent.get(current);
+    if (!children) continue;
+    for (const childKey of children) {
+      if (visited.has(childKey)) continue;
+      visited.add(childKey);
+      descendants.push(childKey);
+      queue.push(childKey);
+    }
+  }
+  return descendants;
+}
+
+export function mergeThreadKeys(
+  ...lists: ReadonlyArray<ReadonlyArray<string> | null | undefined>
+): string[] {
+  const out = new Set<string>();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const key of list) {
+      const clean = nonEmptyTrimmed(key);
+      if (clean) out.add(clean);
+    }
+  }
+  return [...out];
+}
+
 export type QuestionScope = {
   scope?: "inbox" | "project" | "thread";
   threadId?: string | null;

@@ -82,6 +82,7 @@ export interface Context {
   chatKey?: string;
   projectKey?: string | null;
   projectAliases?: string[];
+  subtaskThreadKeys?: string[];
 }
 export function createMomentoApiClient(options: { origin: string; fetchImpl: unknown }): {
   origin: string;

@@ -8,7 +8,11 @@ import {
   isApprovalQuestion,
 } from "../../src/momento-api-client.mjs";
 import { deriveWidgetScope } from "../../src/t3-composer-bridge.mjs";
-import { selectScopedQuestions } from "../overlay/apps/mobile/src/features/infinity/inbox.ts";
+import {
+  collectDescendantThreadKeys,
+  mergeThreadKeys,
+  selectScopedQuestions,
+} from "../overlay/apps/mobile/src/features/infinity/inbox.ts";
 
 const mobileRoot = fileURLToPath(new URL("..", import.meta.url));
 const useMomentoSource = readFileSync(
@@ -322,23 +326,156 @@ test("mo-vgzbn2: thread scope with no matching questions returns empty list inst
   assert.deepEqual(result, []);
 });
 
+test("mo-vgzbn2: native T3 child and delegated descendant threads surface in parent pill even with empty Momento feed tree", () => {
+  const threadShells = [
+    { environmentId: "hq0", id: "parent-1" },
+    { environmentId: "hq0", id: "child-lineage", lineage: { parentThreadId: "parent-1" } },
+    { environmentId: "hq0", id: "child-delegated", delegatedFrom: { environmentId: "hq0", threadId: "parent-1" } },
+    { environmentId: "hq0", id: "grandchild", lineage: { parentThreadId: "child-lineage" } },
+    { environmentId: "hq0", id: "unrelated-thread" },
+    { environmentId: "hq1", id: "child-other-env", lineage: { parentThreadId: "parent-1" } },
+  ];
+  const nativeQuestions = [
+    {
+      id: "q-child-lineage",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_key: "hq0:child-lineage",
+      prompts: [{ id: "p1", prompt: "Child lineage question?" }],
+    },
+    {
+      id: "q-child-delegated-approval",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_key: "hq0:child-delegated",
+      approval: { action: "deploy" },
+    },
+    {
+      id: "q-grandchild",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_key: "hq0:grandchild",
+      prompts: [{ id: "p2", prompt: "Grandchild question?" }],
+    },
+    {
+      id: "q-unrelated",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_key: "hq0:unrelated-thread",
+      prompts: [{ id: "p3", prompt: "Unrelated question?" }],
+    },
+    {
+      id: "q-other-env-child",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_key: "hq1:child-other-env",
+      prompts: [{ id: "p4", prompt: "Other env child question?" }],
+    },
+  ];
+
+  const hostDescendants = collectDescendantThreadKeys(threadShells, {
+    threadId: "parent-1",
+    environmentId: "hq0",
+    chatKey: "hq0:parent-1",
+  });
+  assert.deepEqual(hostDescendants, [
+    "hq0:child-lineage",
+    "hq0:child-delegated",
+    "hq0:grandchild",
+  ]);
+
+  const combined = mergeThreadKeys([], hostDescendants);
+  const parentResult = summarize(
+    selectScopedQuestions(nativeQuestions, filterQuestionsByScope, {
+      scope: "thread",
+      threadId: "parent-1",
+      environmentId: "hq0",
+      chatKey: "hq0:parent-1",
+      subtaskThreadKeys: combined,
+    }),
+  );
+  assert.deepEqual(parentResult.ids, [
+    "q-child-lineage",
+    "q-child-delegated-approval",
+    "q-grandchild",
+  ]);
+  assert.equal(parentResult.input, 2);
+  assert.equal(parentResult.approval, 1);
+
+  const unrelatedDescendants = collectDescendantThreadKeys(threadShells, {
+    threadId: "unrelated-thread",
+    environmentId: "hq0",
+    chatKey: "hq0:unrelated-thread",
+  });
+  assert.deepEqual(unrelatedDescendants, []);
+  const unrelatedResult = summarize(
+    selectScopedQuestions(nativeQuestions, filterQuestionsByScope, {
+      scope: "thread",
+      threadId: "unrelated-thread",
+      environmentId: "hq0",
+      chatKey: "hq0:unrelated-thread",
+      subtaskThreadKeys: mergeThreadKeys([], unrelatedDescendants),
+    }),
+  );
+  assert.deepEqual(unrelatedResult.ids, ["q-unrelated"]);
+
+  const childResult = summarize(
+    selectScopedQuestions(nativeQuestions, filterQuestionsByScope, {
+      scope: "thread",
+      threadId: "child-delegated",
+      environmentId: "hq0",
+      chatKey: "hq0:child-delegated",
+      subtaskThreadKeys: mergeThreadKeys(
+        [],
+        collectDescendantThreadKeys(threadShells, {
+          threadId: "child-delegated",
+          environmentId: "hq0",
+          chatKey: "hq0:child-delegated",
+        }),
+      ),
+    }),
+  );
+  assert.deepEqual(childResult.ids, ["q-child-delegated-approval"]);
+});
+
+test("mo-vgzbn2: collectDescendantThreadKeys terminates cleanly on cycles and merges with feed tree keys", () => {
+  const cyclic = [
+    { environmentId: "hq0", id: "a", lineage: { parentThreadId: "b" } },
+    { environmentId: "hq0", id: "b", delegatedFrom: { environmentId: "hq0", threadId: "a" } },
+    { environmentId: "hq0", id: "c", lineage: { parentThreadId: "b" } },
+  ];
+  assert.deepEqual(
+    collectDescendantThreadKeys(cyclic, { threadId: "a", environmentId: "hq0" }),
+    ["hq0:b", "hq0:c"],
+  );
+  assert.deepEqual(
+    mergeThreadKeys(["hq0:b", " hq0:feed-1 ", ""], ["hq0:b", "hq0:c"]),
+    ["hq0:b", "hq0:feed-1", "hq0:c"],
+  );
+});
+
 test("mo-vgzbn2: patch, useMomento, and InfinityPill wire threadTitle and derived scope consistently", () => {
   assert.match(
     patch02Source,
     /<InfinityPill[\s\S]*?threadId=\{props\.selectedThread\.id\}[\s\S]*?threadTitle=\{props\.selectedThread\.title\}/,
   );
+  assert.match(useMomentoSource, /import \{ useThreadShells \} from "\.\.\/\.\.\/state\/entities";/);
+  assert.match(useMomentoSource, /const threadShells = useThreadShells\(\);/);
+  assert.match(useMomentoSource, /collectDescendantThreadKeys\(threadShells,/);
+  assert.match(useMomentoSource, /mergeThreadKeys\(feed\?\.treeThreadKeys,\s*hostDescendantThreadKeys\)/);
   assert.match(useMomentoSource, /deriveWidgetScope\(\{\s*scope:\s*explicitScope,\s*threadTitle\s*\}\)/);
   assert.match(useMomentoSource, /selectScopedQuestions\(/);
   assert.match(useMomentoSource, /scope:\s*derivedScope,/);
   assert.match(useMomentoSource, /projectKey,/);
   assert.match(useMomentoSource, /projectAliases,/);
-  assert.match(useMomentoSource, /subtaskThreadKeys:\s*feed\?\.treeThreadKeys/);
+  assert.match(useMomentoSource, /subtaskThreadKeys:\s*combinedSubtaskThreadKeys/);
+  assert.match(useMomentoSource, /subtaskThreadKeys:\s*hostDescendantThreadKeys/);
   assert.match(useMomentoSource, /issueIds:\s*derivedScope === "thread" \? feed\?\.activeTreeIssueIds : undefined/);
   assert.match(useMomentoSource, /derivedScope === "inbox"\s*\?\s*\{\s*scope:\s*"inbox"\s*\}/);
   assert.match(useMomentoSource, /return\s*\{\s*\.\.\.snapshot,\s*questions,/);
   assert.match(
     useMomentoSource,
-    /chatKey:\s*environmentId && threadId \? environmentId \+ ":" \+ threadId : undefined/,
+    /const chatKey = environmentId && threadId \? environmentId \+ ":" \+ threadId : undefined;/,
   );
   assert.match(
     useMomentoSource,
