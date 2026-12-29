@@ -373,7 +373,9 @@ export async function checkForSelfUpdate(options?: { readonly force?: boolean })
         ? error.detail
         : {
             source: "unknown",
+            reasonCode: "network_error",
             httpStatus: null,
+            fallbackStatus: null,
             rateLimitResetAt: null,
             message,
           };

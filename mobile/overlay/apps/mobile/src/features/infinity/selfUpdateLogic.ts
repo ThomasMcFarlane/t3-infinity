@@ -154,9 +154,17 @@ export type ReleaseCheckSource = "api" | "api_cache" | "atom";
 
 export type ReleaseCheckErrorSource = "api" | "atom" | "unknown";
 
+export type ReleaseCheckReasonCode =
+  | "rate_limited"
+  | "http_error"
+  | "network_error"
+  | "invalid_payload";
+
 export interface SelfUpdateErrorDetail {
   readonly source: ReleaseCheckErrorSource;
+  readonly reasonCode: ReleaseCheckReasonCode;
   readonly httpStatus: number | null;
+  readonly fallbackStatus: number | null;
   readonly rateLimitResetAt: string | null;
   readonly message: string;
 }
@@ -262,6 +270,23 @@ export function selectLatestUpdate(
   return inspectLatestReleases(releases, installedVersionCode).candidate;
 }
 
+function buildPinnedAssetUrl(tagName: string, assetName: string): string {
+  return `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}${tagName}/${assetName}`;
+}
+
+function hasExactPinnedCandidateUrls(candidate: {
+  readonly tagName: string;
+  readonly apkUrl: string;
+  readonly sha256Url: string;
+  readonly sigUrl: string;
+}): boolean {
+  return (
+    candidate.apkUrl === buildPinnedAssetUrl(candidate.tagName, APK_ASSET_NAME) &&
+    candidate.sha256Url === buildPinnedAssetUrl(candidate.tagName, SHA256_ASSET_NAME) &&
+    candidate.sigUrl === buildPinnedAssetUrl(candidate.tagName, SIG_ASSET_NAME)
+  );
+}
+
 function validateCandidateObject(raw: unknown): UpdateCandidate | null {
   if (!raw || typeof raw !== "object") return null;
   const parsed = raw as Record<string, unknown>;
@@ -277,6 +302,9 @@ function validateCandidateObject(raw: unknown): UpdateCandidate | null {
     !isPinnedReleaseDownloadUrl(sha256Url) ||
     !isPinnedReleaseDownloadUrl(sigUrl)
   ) {
+    return null;
+  }
+  if (!hasExactPinnedCandidateUrls({ tagName, apkUrl, sha256Url, sigUrl })) {
     return null;
   }
   const title =
@@ -329,13 +357,14 @@ export function parsePersistedReleasesCache(
     const etag = parsed.etag.trim();
     if (etag === "" || etag.length > 256) return null;
     if (!isValidVersionCode(parsed.installedVersionCode)) return null;
+    const installedVersionCode = parsed.installedVersionCode;
     if (!parsed.inspection || typeof parsed.inspection !== "object") return null;
     const rawInspection = parsed.inspection as Record<string, unknown>;
 
     let candidate: UpdateCandidate | null = null;
     if (rawInspection.candidate !== null && rawInspection.candidate !== undefined) {
       candidate = validateCandidateObject(rawInspection.candidate);
-      if (!candidate) return null;
+      if (!candidate || candidate.versionCode <= installedVersionCode) return null;
     }
 
     let unsignedRelease: UnsignedReleaseNotice | null = null;
@@ -344,7 +373,11 @@ export function parsePersistedReleasesCache(
       const rawUnsigned = rawInspection.unsignedRelease as Record<string, unknown>;
       const versionCode = rawUnsigned.versionCode;
       const tagName = typeof rawUnsigned.tagName === "string" ? rawUnsigned.tagName.trim() : "";
-      if (!isValidVersionCode(versionCode) || parseBuildVersionCode(tagName) !== versionCode) {
+      if (
+        !isValidVersionCode(versionCode) ||
+        versionCode <= installedVersionCode ||
+        parseBuildVersionCode(tagName) !== versionCode
+      ) {
         return null;
       }
       unsignedRelease = { versionCode, tagName };
@@ -352,7 +385,7 @@ export function parsePersistedReleasesCache(
 
     return {
       etag,
-      installedVersionCode: parsed.installedVersionCode,
+      installedVersionCode,
       inspection: { candidate, unsignedRelease },
     };
   } catch {
@@ -785,13 +818,31 @@ export function formatSelfUpdateErrorDetail(
   if (detail.httpStatus !== null && Number.isFinite(detail.httpStatus)) {
     parts.push(`HTTP ${detail.httpStatus}`);
   }
+  if (detail.reasonCode === "rate_limited") {
+    parts.push(
+      locale === "th" ? "เกินขีดจำกัดคำขอของ GitHub API" : "GitHub API rate limit reached",
+    );
+  } else if (detail.reasonCode === "network_error") {
+    parts.push(locale === "th" ? "ข้อผิดพลาดเครือข่าย" : "Network error");
+  } else if (detail.reasonCode === "invalid_payload") {
+    parts.push(
+      locale === "th"
+        ? "ข้อมูลตอบกลับจากเซิร์ฟเวอร์ไม่ถูกต้อง"
+        : "Unexpected response from server",
+    );
+  } else if (detail.reasonCode === "http_error" && detail.httpStatus === null) {
+    parts.push(locale === "th" ? "เซิร์ฟเวอร์ตอบกลับผิดพลาด" : "Request failed");
+  }
+  if (detail.fallbackStatus !== null && Number.isFinite(detail.fallbackStatus)) {
+    parts.push(
+      locale === "th"
+        ? `Atom feed สำรองล้มเหลว (HTTP ${detail.fallbackStatus})`
+        : `Fallback Atom feed failed (HTTP ${detail.fallbackStatus})`,
+    );
+  }
   if (detail.rateLimitResetAt) {
     const resetText = formatRateLimitResetTime(detail.rateLimitResetAt, locale);
     parts.push(locale === "th" ? `รีเซ็ตโควต้า: ${resetText}` : `Reset: ${resetText}`);
-  }
-  const message = detail.message.trim();
-  if (message.length > 0) {
-    parts.push(message);
   }
   return parts.length > 0 ? parts.join(" · ") : null;
 }
@@ -932,7 +983,12 @@ async function checkReleaseAssetExists(params: {
     if (response.status >= 200 && response.status < 300) return true;
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location");
-      if (location && !isTrustedReleaseUrl(location)) {
+      if (!location || location.trim() === "") {
+        throw new Error(
+          `Missing redirect Location header while checking release asset (HTTP ${response.status}).`,
+        );
+      }
+      if (!isTrustedReleaseUrl(location)) {
         throw new Error("Untrusted redirect target while checking release asset.");
       }
       return true;
@@ -951,7 +1007,9 @@ function toReleaseCheckDetail(
   const message = error instanceof Error ? error.message : String(error);
   return {
     source,
+    reasonCode: "network_error",
     httpStatus: null,
+    fallbackStatus: null,
     rateLimitResetAt: null,
     message,
   };
@@ -979,7 +1037,9 @@ async function fetchReleasesFromAtomFallback(params: {
       const msg = `Release feed failed with HTTP ${response.status}.`;
       throw new ReleaseCheckError(msg, {
         source: "atom",
+        reasonCode: response.status === 429 ? "rate_limited" : "http_error",
         httpStatus: response.status,
+        fallbackStatus: null,
         rateLimitResetAt: parseRateLimitResetHeader(response.headers.get("x-ratelimit-reset")),
         message: msg,
       });
@@ -990,7 +1050,9 @@ async function fetchReleasesFromAtomFallback(params: {
     const message = error instanceof Error ? error.message : String(error);
     throw new ReleaseCheckError(message, {
       source: "atom",
+      reasonCode: "network_error",
       httpStatus: null,
+      fallbackStatus: null,
       rateLimitResetAt: null,
       message,
     });
@@ -1023,7 +1085,9 @@ async function fetchReleasesFromAtomFallback(params: {
       const message = error instanceof Error ? error.message : String(error);
       throw new ReleaseCheckError(message, {
         source: "atom",
+        reasonCode: "http_error",
         httpStatus: null,
+        fallbackStatus: null,
         rateLimitResetAt: null,
         message,
       });
@@ -1055,6 +1119,27 @@ async function fetchReleasesFromAtomFallback(params: {
   };
 }
 
+function isUsableReleasesCache(
+  cache: PersistedReleasesCache | null | undefined,
+  installedVersionCode: number,
+): cache is PersistedReleasesCache {
+  if (!cache || cache.installedVersionCode !== installedVersionCode) return false;
+  if (cache.etag.trim() === "") return false;
+  const { candidate, unsignedRelease } = cache.inspection;
+  if (candidate !== null) {
+    if (candidate.versionCode <= installedVersionCode) return false;
+    if (parseBuildVersionCode(candidate.tagName) !== candidate.versionCode) return false;
+    if (!hasExactPinnedCandidateUrls(candidate)) return false;
+  }
+  if (unsignedRelease !== null) {
+    if (unsignedRelease.versionCode <= installedVersionCode) return false;
+    if (parseBuildVersionCode(unsignedRelease.tagName) !== unsignedRelease.versionCode) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function fetchLatestReleaseStatus(params: {
   readonly installedVersionCode: number;
   readonly fetchImpl?: typeof fetch;
@@ -1066,7 +1151,9 @@ export async function fetchLatestReleaseStatus(params: {
   if (!isValidVersionCode(params.installedVersionCode)) {
     throw new ReleaseCheckError("Installed app versionCode is unknown or invalid.", {
       source: "unknown",
+      reasonCode: "invalid_payload",
       httpStatus: null,
+      fallbackStatus: null,
       rateLimitResetAt: null,
       message: "Installed app versionCode is unknown or invalid.",
     });
@@ -1075,12 +1162,9 @@ export async function fetchLatestReleaseStatus(params: {
   const timeoutMs = params.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
   const url = params.releasesUrl ?? GITHUB_RELEASES_URL;
   const atomUrl = params.atomUrl ?? GITHUB_RELEASES_ATOM_URL;
-  const usableCache =
-    params.cachedReleases &&
-    params.cachedReleases.installedVersionCode === params.installedVersionCode &&
-    params.cachedReleases.etag.trim() !== ""
-      ? params.cachedReleases
-      : null;
+  const usableCache = isUsableReleasesCache(params.cachedReleases, params.installedVersionCode)
+    ? params.cachedReleases
+    : null;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -1090,6 +1174,9 @@ export async function fetchLatestReleaseStatus(params: {
       Accept: "application/vnd.github+json",
       "User-Agent": "T3-Infinity-Android",
     };
+    // Conditional requests save bandwidth and skip JSON parsing on 304.
+    // Note: unauthenticated GitHub REST API 304 responses still count against the 60/hr IP quota;
+    // the releases.atom fallback below handles 403/429 rate limits.
     if (usableCache) {
       headers["If-None-Match"] = usableCache.etag;
     }
@@ -1120,7 +1207,9 @@ export async function fetchLatestReleaseStatus(params: {
         : `Release check failed with HTTP ${response.status}.`;
       apiError = {
         source: "api",
+        reasonCode: isRateLimit ? "rate_limited" : "http_error",
         httpStatus: response.status,
+        fallbackStatus: null,
         rateLimitResetAt,
         message: msg,
       };
@@ -1129,7 +1218,9 @@ export async function fetchLatestReleaseStatus(params: {
       if (!Array.isArray(payload)) {
         apiError = {
           source: "api",
+          reasonCode: "invalid_payload",
           httpStatus: response.status,
+          fallbackStatus: null,
           rateLimitResetAt: null,
           message: "Unexpected GitHub releases response.",
         };
@@ -1164,7 +1255,9 @@ export async function fetchLatestReleaseStatus(params: {
     const combinedMessage = `${apiError?.message ?? "API check failed."} Fallback Atom feed failed: ${atomError.message}`;
     throw new ReleaseCheckError(combinedMessage, {
       source: "api",
+      reasonCode: apiError?.reasonCode ?? atomError.reasonCode,
       httpStatus: apiError?.httpStatus ?? atomError.httpStatus,
+      fallbackStatus: atomError.httpStatus,
       rateLimitResetAt: apiError?.rateLimitResetAt ?? atomError.rateLimitResetAt,
       message: combinedMessage,
     });
