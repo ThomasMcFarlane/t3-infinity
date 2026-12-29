@@ -9,6 +9,7 @@ export const DEFAULT_RUNTIME_VERSIONS_UPSTREAMS = Object.freeze([
 ]);
 export const RUNTIME_VERSIONS_CACHE_TTL_MS = 5_000;
 export const RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS = 5_000;
+export const RUNTIME_VERSIONS_ERROR_LOG_INTERVAL_MS = 30_000;
 
 const DYNACOM_DEV_ORIGIN_RE = /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.dynacom\.dev(?::\d{1,5})?$/i;
 
@@ -86,35 +87,40 @@ function constantTimeBearerMatch(authHeader, expectedToken) {
   return timingSafeEqual(a, b);
 }
 
-export function createRuntimeVersionsProxyHandler({
+export function createRuntimeVersionsUpstreamFetcher({
   upstreams = DEFAULT_RUNTIME_VERSIONS_UPSTREAMS,
   cacheTtlMs = RUNTIME_VERSIONS_CACHE_TTL_MS,
   upstreamTimeoutMs = RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS,
-  authToken = "",
+  errorLogIntervalMs = RUNTIME_VERSIONS_ERROR_LOG_INTERVAL_MS,
   upstreamToken = "",
   fetchImpl = globalThis.fetch,
   now = () => Date.now(),
-  countStatus = () => {},
-  isDraining = () => false,
-  allowedOrigins = [],
+  onUpstreamError = (entry) => console.error(JSON.stringify(entry)),
 } = {}) {
   const upstreamList = Array.isArray(upstreams) && upstreams.length > 0
     ? [...upstreams]
     : [...DEFAULT_RUNTIME_VERSIONS_UPSTREAMS];
-  const expectedAuthToken = typeof authToken === "string" ? authToken.trim() : "";
   const resolvedUpstreamToken = typeof upstreamToken === "string" ? upstreamToken.trim() : "";
-
-  const normalizedAllowedOrigins = new Set();
-  for (const value of allowedOrigins) {
-    const parsed = parseTelemetryOrigin(value);
-    if (parsed) normalizedAllowedOrigins.add(parsed);
-    else if (typeof value === "string" && value.trim() === "t3code://app") {
-      normalizedAllowedOrigins.add(value.trim());
-    }
-  }
 
   let cache = null;
   let inFlight = null;
+  let lastErrorLogAt = null;
+
+  function reportUpstreamError(url, status, error) {
+    const ts = now();
+    if (lastErrorLogAt !== null && ts - lastErrorLogAt < errorLogIntervalMs) return;
+    lastErrorLogAt = ts;
+    try {
+      onUpstreamError({
+        event: "runtime_versions_upstream_error",
+        url,
+        status: status ?? null,
+        error: error ?? null,
+      });
+    } catch {
+      // Never fail upstream fetch on logging errors.
+    }
+  }
 
   async function fetchOneUpstream(url) {
     if (typeof fetchImpl !== "function") return null;
@@ -134,11 +140,23 @@ export function createRuntimeVersionsProxyHandler({
         signal: controller?.signal,
         headers,
       });
-      if (!res || !res.ok) return null;
+      if (!res) {
+        reportUpstreamError(url, null, "empty_response");
+        return null;
+      }
+      if (!res.ok) {
+        reportUpstreamError(url, res.status, `http_${res.status}`);
+        return null;
+      }
       const parsed = await res.json();
-      if (!isValidRuntimeVersionsJson(parsed)) return null;
+      if (!isValidRuntimeVersionsJson(parsed)) {
+        reportUpstreamError(url, res.status, "invalid_payload");
+        return null;
+      }
       return Buffer.from(JSON.stringify(parsed), "utf8");
-    } catch {
+    } catch (err) {
+      const errorMessage = err?.name === "AbortError" ? "timeout" : (err?.message || "fetch_failed");
+      reportUpstreamError(url, null, errorMessage);
       return null;
     } finally {
       if (timeoutId !== null) clearTimeout(timeoutId);
@@ -165,14 +183,64 @@ export function createRuntimeVersionsProxyHandler({
     return inFlight;
   }
 
-  return async function handleRuntimeVersionsProxyRequest(request, response) {
+  async function fetchSnapshot() {
+    const cached = cache && now() < cache.expiresAt ? cache.body : null;
+    if (cached) return cached;
+    return refreshFromUpstreams();
+  }
+
+  return { fetchSnapshot };
+}
+
+export function createRuntimeVersionsProxyHandler({
+  upstreams = DEFAULT_RUNTIME_VERSIONS_UPSTREAMS,
+  cacheTtlMs = RUNTIME_VERSIONS_CACHE_TTL_MS,
+  upstreamTimeoutMs = RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS,
+  errorLogIntervalMs = RUNTIME_VERSIONS_ERROR_LOG_INTERVAL_MS,
+  authToken = "",
+  upstreamToken = "",
+  fetchImpl = globalThis.fetch,
+  now = () => Date.now(),
+  onUpstreamError,
+  upstreamFetcher = null,
+  countStatus = () => {},
+  isDraining = () => false,
+  allowedOrigins = [],
+} = {}) {
+  const expectedAuthToken = typeof authToken === "string" ? authToken.trim() : "";
+
+  const normalizedAllowedOrigins = new Set();
+  for (const value of allowedOrigins) {
+    const parsed = parseTelemetryOrigin(value);
+    if (parsed) normalizedAllowedOrigins.add(parsed);
+    else if (typeof value === "string" && value.trim() === "t3code://app") {
+      normalizedAllowedOrigins.add(value.trim());
+    }
+  }
+
+  const fetcher = upstreamFetcher ?? createRuntimeVersionsUpstreamFetcher({
+    upstreams,
+    cacheTtlMs,
+    upstreamTimeoutMs,
+    errorLogIntervalMs,
+    upstreamToken,
+    fetchImpl,
+    now,
+    ...(onUpstreamError ? { onUpstreamError } : {}),
+  });
+
+  async function handleRuntimeVersionsProxyRequest(request, response) {
     const path = request.url?.split("?", 1)[0];
     if (path !== RUNTIME_VERSIONS_PROXY_ENDPOINT) return false;
 
+    const requestPna = request.headers["access-control-request-private-network"] === "true";
+    const varyHeader = "Origin, Access-Control-Request-Private-Network";
     const corsOrigin = resolveRuntimeVersionsCorsOrigin(request.headers.origin, normalizedAllowedOrigins);
     if (corsOrigin) {
       response.setHeader("Access-Control-Allow-Origin", corsOrigin);
-      response.setHeader("Vary", "Origin");
+      response.setHeader("Vary", varyHeader);
+    } else if (requestPna) {
+      response.setHeader("Vary", varyHeader);
     }
 
     if (request.method === "OPTIONS") {
@@ -180,6 +248,7 @@ export function createRuntimeVersionsProxyHandler({
         "Access-Control-Allow-Headers": "Authorization, Content-Type",
         "Access-Control-Allow-Methods": "GET, OPTIONS",
         "Cache-Control": "no-store",
+        ...(requestPna ? { "Access-Control-Allow-Private-Network": "true" } : {}),
         ...(isDraining() ? { Connection: "close" } : {}),
       }).end();
       return true;
@@ -215,10 +284,7 @@ export function createRuntimeVersionsProxyHandler({
       return true;
     }
 
-    let body = cache && now() < cache.expiresAt ? cache.body : null;
-    if (!body) {
-      body = await refreshFromUpstreams();
-    }
+    const body = await fetcher.fetchSnapshot();
 
     if (!body) {
       const errBody = Buffer.from(JSON.stringify({ error: "upstream_unavailable" }), "utf8");
@@ -240,5 +306,8 @@ export function createRuntimeVersionsProxyHandler({
       ...(isDraining() ? { Connection: "close" } : {}),
     }).end(body);
     return true;
-  };
+  }
+
+  handleRuntimeVersionsProxyRequest.fetchSnapshot = fetcher.fetchSnapshot;
+  return handleRuntimeVersionsProxyRequest;
 }

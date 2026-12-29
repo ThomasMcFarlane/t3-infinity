@@ -7,6 +7,7 @@
  */
 
 export const RUNTIME_VERSIONS_PATH = "/api/runtime-versions";
+export const RUNTIME_VERSIONS_SAME_ORIGIN_PATH = "/t3-infinity-runtime-versions.json";
 const RUNTIME_CONFIG_PATH = "/t3-infinity-config.json";
 export const RUNTIME_VERSIONS_POLL_INTERVAL_MS = 60_000;
 export const RUNTIME_VERSIONS_FAILURE_BACKOFF_MS = 15_000;
@@ -1241,6 +1242,7 @@ export function createRuntimeVersionsStore({
   let discoveredPrimaryUrl = parseRuntimeVersionsFallbackUrl(win?.__T3_INFINITY_RUNTIME_VERSIONS_URL__) ?? null;
   let discoveredPrimaryToken = nonEmptyString(win?.__T3_INFINITY_RUNTIME_VERSIONS_TOKEN__) ?? null;
   let configLookupDone = Boolean(discoveredPrimaryUrl);
+  let sameOriginUnavailable = false;
   let inFlight = null;
   let timer = null;
   let visibilityBound = false;
@@ -1323,6 +1325,38 @@ export function createRuntimeVersionsStore({
     }
   }
 
+  async function fetchSameOriginRuntimeVersions(request) {
+    if (sameOriginUnavailable || explicitCandidates.length || !fetchImpl) return null;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    if (controller) request.controllers.add(controller);
+    let timeoutId = null;
+    try {
+      if (controller && fetchTimeoutMs > 0 && typeof setTimeoutImpl === "function") {
+        timeoutId = setTimeoutImpl(() => controller.abort(), fetchTimeoutMs);
+        timeoutId?.unref?.();
+      }
+      const response = await fetchImpl(RUNTIME_VERSIONS_SAME_ORIGIN_PATH, {
+        method: "GET",
+        mode: "same-origin",
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+        signal: controller?.signal,
+      });
+      if (response?.status === 404) {
+        sameOriginUnavailable = true;
+        return null;
+      }
+      if (!response?.ok) return null;
+      return normalizeRuntimeVersionsPayload(await response.json());
+    } catch {
+      return null;
+    } finally {
+      if (controller) request.controllers.delete(controller);
+      if (timeoutId !== null && typeof clearTimeoutImpl === "function") clearTimeoutImpl(timeoutId);
+    }
+  }
+
   async function discoverRuntimeConfig(request) {
     if (configLookupDone || explicitCandidates.length || !fetchImpl) {
       return { url: discoveredPrimaryUrl, token: discoveredPrimaryToken };
@@ -1375,10 +1409,28 @@ export function createRuntimeVersionsStore({
       const hasAnyThreadTelemetry = () => sources.some(({ payload }) =>
         Object.values(payload.threads).some(hasTelemetry));
 
-      // PRIMARY source on Desktop (t3code://app): single token-authenticated
-      // runtimeVersionsUrl from /t3-infinity-config.json (no URL-scraping).
+      // PRIMARY source on t3-infinity (Desktop t3code://app and web):
+      // same-origin GET /t3-infinity-runtime-versions.json (zero CORS/PNA preflight,
+      // zero Authorization header). On 404/failure, fall back to /t3-infinity-config.json
+      // discovery (all protocols) and then connectedOrigins().
       if (!explicitCandidates.length) {
-        if (!configLookupDone && win?.location?.protocol === "t3code:") {
+        const sameOriginPayload = await fetchSameOriginRuntimeVersions(request);
+        if (request !== inFlight) return snapshot;
+        if (sameOriginPayload) {
+          sources.push({
+            url: RUNTIME_VERSIONS_SAME_ORIGIN_PATH,
+            environments: [],
+            primary: true,
+            payload: sameOriginPayload,
+            receivedAtMs: nowImpl(),
+          });
+          consecutiveFailures = 0;
+          lastSuccessAt = nowImpl();
+          snapshot = combineSources(sources, origins, knownEnvironments);
+          notify();
+          return snapshot;
+        }
+        if (!configLookupDone) {
           await discoverRuntimeConfig(request);
           if (request !== inFlight) return snapshot;
         }

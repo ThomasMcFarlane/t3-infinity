@@ -56,6 +56,7 @@ const forceCloseMs = Number.isFinite(parsedForceCloseMs) && parsedForceCloseMs >
   : 3_000;
 const configFilePath = T3_INFINITY_CONFIG_FILE || "/etc/t3-infinity/config.json";
 const VERSION_PATH = "/t3-infinity-version.json";
+const RUNTIME_VERSIONS_SAME_ORIGIN_PATH = "/t3-infinity-runtime-versions.json";
 const assetDir = ASSET_DIR ?? "/assets";
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 function localBundle() {
@@ -365,6 +366,28 @@ function sendRuntimeConfig(response, challenge, target) {
   response.end(body);
 }
 
+async function sendRuntimeVersions(response, challenge, target) {
+  const body = await handleRuntimeVersionsProxyRequest.fetchSnapshot();
+  if (response.destroyed || response.writableEnded) return;
+  if (!body) {
+    writeError(response, 502);
+    return;
+  }
+  const type = "application/json; charset=utf-8";
+  const digest = sha256(body);
+  const headers = {
+    [challengeHeader]: instance,
+    [proofHeader]: signature(challenge, instance, target, 200, type, digest),
+    "Cache-Control": "no-store",
+    "Content-Type": type,
+    "Content-Length": body.byteLength,
+  };
+  if (draining) headers.Connection = "close";
+  response.writeHead(200, headers);
+  count(200);
+  response.end(body);
+}
+
 function sendVersion(response, challenge, target) {
   const type = "application/json; charset=utf-8";
   const body = Buffer.from(JSON.stringify({ version: bundle.buildVersion }), "utf8");
@@ -475,6 +498,10 @@ const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 },
   }
   if (path === RUNTIME_CONFIG_PATH) {
     sendRuntimeConfig(response, challenge, target);
+    return;
+  }
+  if (path === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+    void sendRuntimeVersions(response, challenge, target);
     return;
   }
   if (bundle && path === VERSION_PATH) {
