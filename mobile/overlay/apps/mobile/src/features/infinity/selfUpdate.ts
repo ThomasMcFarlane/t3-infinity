@@ -8,14 +8,18 @@ import { AppState, Platform } from "react-native";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import {
   PERIODIC_CHECK_POLL_INTERVAL_MS,
+  ReleaseCheckError,
   computeProgressPercent,
   fetchLatestReleaseStatus,
   isValidVersionCode,
   parsePersistedCandidate,
+  parsePersistedReleasesCache,
   parsePersistedVerifiedApk,
   resolveSelfUpdateLocale,
   shouldAutoCheck,
   shouldShowUpdateBanner,
+  type PersistedReleasesCache,
+  type SelfUpdateErrorDetail,
   type SelfUpdateLocale,
   type SelfUpdateProgress,
   type SelfUpdateStatus,
@@ -29,6 +33,7 @@ const DISMISSED_VERSION_KEY = "infinity.selfUpdate.dismissedVersionCode";
 const LOCALE_OVERRIDE_KEY = "infinity.selfUpdate.localeOverride";
 const AVAILABLE_UPDATE_KEY = "infinity.selfUpdate.availableUpdate";
 const VERIFIED_APK_KEY = "infinity.selfUpdate.verifiedApk";
+const RELEASES_CACHE_KEY = "infinity.selfUpdate.releasesCache";
 
 interface NativeDownloadProgressEvent {
   readonly versionCode: number;
@@ -79,6 +84,7 @@ export interface SelfUpdateSnapshot {
   readonly dismissedVersionCode: number | null;
   readonly errorCode: string | null;
   readonly errorMessage: string | null;
+  readonly errorDetail: SelfUpdateErrorDetail | null;
   readonly localeOverride: SelfUpdateLocale | null;
 }
 
@@ -156,6 +162,7 @@ let snapshot: SelfUpdateSnapshot = {
   dismissedVersionCode: readStoredNumber(DISMISSED_VERSION_KEY),
   errorCode: null,
   errorMessage: null,
+  errorDetail: null,
   localeOverride: readStoredLocaleOverride(),
 };
 
@@ -261,7 +268,7 @@ export async function checkForSelfUpdate(options?: { readonly force?: boolean })
       return;
     }
 
-    emit({ status: "checking", errorCode: null, errorMessage: null });
+    emit({ status: "checking", errorCode: null, errorMessage: null, errorDetail: null });
 
     if (!isValidVersionCode(current.installedVersionCode)) {
       const failedAt = Date.now();
@@ -271,13 +278,25 @@ export async function checkForSelfUpdate(options?: { readonly force?: boolean })
         lastFailedCheckAt: failedAt,
         errorCode: "ERR_VERSION_UNKNOWN",
         errorMessage: null,
+        errorDetail: null,
       });
       return;
     }
 
-    const { candidate, unsignedRelease } = await fetchLatestReleaseStatus({
+    const cachedReleases = parsePersistedReleasesCache(readStoredString(RELEASES_CACHE_KEY));
+    const result = await fetchLatestReleaseStatus({
       installedVersionCode: current.installedVersionCode,
+      cachedReleases,
     });
+    const { candidate, unsignedRelease } = result;
+    if ((result.source === "api" || result.source === "api_cache") && result.etag) {
+      const nextCache: PersistedReleasesCache = {
+        etag: result.etag,
+        installedVersionCode: current.installedVersionCode,
+        inspection: { candidate, unsignedRelease },
+      };
+      writeStoredValue(RELEASES_CACHE_KEY, JSON.stringify(nextCache));
+    }
     const checkedAt = Date.now();
     writeStoredValue(LAST_CHECKED_KEY, String(checkedAt));
     writeStoredValue(LAST_FAILED_CHECK_KEY, null);
@@ -310,6 +329,7 @@ export async function checkForSelfUpdate(options?: { readonly force?: boolean })
         lastFailedCheckAt: null,
         errorCode: null,
         errorMessage: null,
+        errorDetail: null,
       });
     } else if (unsignedRelease) {
       writeStoredValue(AVAILABLE_UPDATE_KEY, null);
@@ -325,6 +345,7 @@ export async function checkForSelfUpdate(options?: { readonly force?: boolean })
         lastFailedCheckAt: null,
         errorCode: null,
         errorMessage: null,
+        errorDetail: null,
       });
     } else {
       writeStoredValue(AVAILABLE_UPDATE_KEY, null);
@@ -340,12 +361,24 @@ export async function checkForSelfUpdate(options?: { readonly force?: boolean })
         lastFailedCheckAt: null,
         errorCode: null,
         errorMessage: null,
+        errorDetail: null,
       });
     }
   } catch (error) {
     const failedAt = Date.now();
     writeStoredValue(LAST_FAILED_CHECK_KEY, String(failedAt));
     const message = error instanceof Error ? error.message : String(error);
+    const errorDetail: SelfUpdateErrorDetail =
+      error instanceof ReleaseCheckError
+        ? error.detail
+        : {
+            source: "unknown",
+            reasonCode: "network_error",
+            httpStatus: null,
+            fallbackStatus: null,
+            rateLimitResetAt: null,
+            message,
+          };
     const hasNewerCandidate =
       snapshot.candidate !== null &&
       (!isValidVersionCode(snapshot.installedVersionCode) ||
@@ -364,6 +397,7 @@ export async function checkForSelfUpdate(options?: { readonly force?: boolean })
         lastFailedCheckAt: failedAt,
         errorCode: null,
         errorMessage: null,
+        errorDetail: null,
       });
       return;
     }
@@ -372,6 +406,7 @@ export async function checkForSelfUpdate(options?: { readonly force?: boolean })
       lastFailedCheckAt: failedAt,
       errorCode: "ERR_CHECK_FAILED",
       errorMessage: message,
+      errorDetail,
     });
   } finally {
     checkInFlight = false;
@@ -404,6 +439,7 @@ export async function downloadAndInstallSelfUpdate(): Promise<void> {
     progress: { bytesWritten: 0, totalBytes: candidate.apkSizeBytes ?? -1, percent: null },
     errorCode: null,
     errorMessage: null,
+    errorDetail: null,
   });
 
   try {
@@ -487,6 +523,7 @@ export async function downloadAndInstallSelfUpdate(): Promise<void> {
         verifiedApkVersionCode: null,
         errorCode: code,
         errorMessage: message,
+        errorDetail: null,
       });
     }
   } finally {
@@ -549,6 +586,7 @@ async function triggerInstall(apkPath: string, expectedVersionCode: number): Pro
         verifiedApkVersionCode: null,
         errorCode: code,
         errorMessage: message,
+        errorDetail: null,
       });
       return;
     }
@@ -558,6 +596,7 @@ async function triggerInstall(apkPath: string, expectedVersionCode: number): Pro
       verifiedApkVersionCode: expectedVersionCode,
       errorCode: code,
       errorMessage: message,
+      errorDetail: null,
     });
   }
 }

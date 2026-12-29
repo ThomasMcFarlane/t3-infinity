@@ -11662,17 +11662,27 @@ export function NativeBottomPill({
   // a specific transcript card or sidebar jump opens that item's detail view.
   const openPillItem = useCallback((payload) => {
     if (!payload || typeof payload !== "object") return false;
-    if (payload.chatKey && chatKey && payload.chatKey !== chatKey) return false;
+    const isCrossThreadInboxMatch = isInboxPill && Boolean(payload.allowInboxMatch || payload.questionId || payload.approvalId);
+    if (payload.chatKey && chatKey && payload.chatKey !== chatKey && !isCrossThreadInboxMatch) return false;
     setApprovalError(null);
-    const targetId = typeof payload.id === "string" && payload.id.trim() ? payload.id.trim() : null;
+    const targetId = typeof payload.id === "string" && payload.id.trim()
+      ? payload.id.trim()
+      : (typeof payload.questionId === "string" && payload.questionId.trim()
+        ? payload.questionId.trim()
+        : (typeof payload.approvalId === "string" && payload.approvalId.trim()
+          ? payload.approvalId.trim()
+          : null));
     const targetEntryKey = typeof payload.entryKey === "string" && payload.entryKey.trim()
       ? payload.entryKey.trim()
       : null;
+    const altApprovalId = typeof payload.approvalId === "string" && payload.approvalId.trim()
+      ? payload.approvalId.trim()
+      : null;
     const matchedHost = targetId
-      ? enrichedHostApprovals.find((item) => item?.requestId === targetId)
+      ? enrichedHostApprovals.find((item) => item?.requestId === targetId || (altApprovalId && item?.requestId === altApprovalId))
       : (targetEntryKey ? enrichedHostApprovals.find((item) => `host:${item?.requestId}` === targetEntryKey) : null);
     const matchedMomento = targetId
-      ? momentoApprovals.find((q) => q?.id === targetId)
+      ? momentoApprovals.find((q) => q?.id === targetId || (altApprovalId && (q?.id === altApprovalId || q?.approval?.approval_id === altApprovalId || q?.approval?.id === altApprovalId)))
       : (targetEntryKey ? momentoApprovals.find((q) => `momento:${q?.id}` === targetEntryKey) : null);
     const matchedQuestion = targetId
       ? regularQuestions.find((q) => q?.id === targetId)
@@ -11816,7 +11826,7 @@ export function NativeBottomPill({
       lockedOpenTabRef.current = null;
       setExpanded(false);
     }
-  }, [chatKey, questionsLoaded, regularQuestions, momentoApprovals, enrichedHostApprovals, disableLiveUpdates]);
+  }, [isInboxPill, chatKey, questionsLoaded, regularQuestions, momentoApprovals, enrichedHostApprovals, disableLiveUpdates]);
 
   useEffect(() => {
     return subscribeOpenPillItem((payload) => {

@@ -139,17 +139,21 @@ index 3f4b341..b93d015 100644
 diff --git a/apps/mobile/src/features/agent-awareness/notificationNavigation.ts b/apps/mobile/src/features/agent-awareness/notificationNavigation.ts
 --- a/apps/mobile/src/features/agent-awareness/notificationNavigation.ts
 +++ b/apps/mobile/src/features/agent-awareness/notificationNavigation.ts
-@@ -4,6 +4,7 @@ import { whenRootNavigationReady } from "../../lib/rootNavigation";
+@@ -4,6 +4,10 @@ import { whenRootNavigationReady } from "../../lib/rootNavigation";
  import { consumeAndroidLaunchIntent } from "../../native/androidLaunchIntent";
  import { setAndroidThreadOnScreen } from "./androidNotifications";
  import { foregroundNotificationBehavior } from "./foregroundNotificationBehavior";
-+import { handleInfinityNotificationResponse } from "../infinity/useNotifications";
++import {
++  handleInfinityNotificationResponse,
++  setInfinityNotificationNavigator,
++} from "../infinity/useNotifications";
  import { routeAgentNotificationResponseOnce, threadDeepLinkOnScreen } from "./notificationPayload";
  import { consumeLastAgentNotificationResponse } from "./notificationResponseConsumer";
  
-@@ -29,6 +30,9 @@ export function installAgentNotificationNavigation(navigate: (href: string) => v
+@@ -29,6 +33,10 @@ export function installAgentNotificationNavigation(navigate: (href: string) => v
    });
  
++  setInfinityNotificationNavigator(navigate);
    const handleResponse = (response: Notifications.NotificationResponse): void => {
 +    if (handleInfinityNotificationResponse(response, navigate, { handledResponseIds })) {
 +      return;

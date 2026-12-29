@@ -436,8 +436,21 @@ export function InfinityPill(props: Props) {
       return;
     }
     const targetRowId = `question:${pendingTarget.questionId}`;
-    const matched = rows.find((row) => row.id === targetRowId);
-    if (!matched) return;
+    const approvalId = pendingTarget.approvalId ?? null;
+    const matched = rows.find(
+      (row) =>
+        row.id === targetRowId ||
+        (approvalId &&
+          (row.id === `approval:${approvalId}` ||
+            row.id === `host:${approvalId}` ||
+            row.id === `question:${approvalId}`)),
+    );
+    const isApprovalOnly =
+      !matched &&
+      pendingTarget.tab === "approvals" &&
+      Boolean(approvalId) &&
+      pendingTarget.questionId === approvalId;
+    if (!matched && !isApprovalOnly) return;
 
     let cancelled = false;
     let frameId: number | null = null;
@@ -446,14 +459,20 @@ export function InfinityPill(props: Props) {
       const openNow = () => {
         const consumed = consumePendingNotificationTarget(pendingTarget.questionId);
         if (!consumed) return;
-        const latest = { ...JSON.parse(Storage.getItemSync(seenKey) ?? "{}"), [matched.id]: matched.revision };
-        Storage.setItemSync(seenKey, JSON.stringify(latest));
-        setSeen(latest);
+        if (matched) {
+          const latest = { ...JSON.parse(Storage.getItemSync(seenKey) ?? "{}"), [matched.id]: matched.revision };
+          Storage.setItemSync(seenKey, JSON.stringify(latest));
+          setSeen(latest);
+        }
         clearClosing();
         setShowReason(false);
         setShowProjectPicker(false);
         setProjectSearchQuery("");
-        setDrawer({ tab: matched.tab, selected: matched.id });
+        if (matched) {
+          setDrawer({ tab: matched.tab, selected: matched.id });
+        } else {
+          setDrawer({ tab: "approval", selected: undefined });
+        }
       };
       if (overlay) {
         openNow();

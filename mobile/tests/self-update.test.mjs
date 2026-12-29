@@ -6,9 +6,11 @@ import {
   APK_ASSET_NAME,
   AUTO_CHECK_INTERVAL_MS,
   FAILED_CHECK_RETRY_INTERVAL_MS,
+  GITHUB_RELEASES_ATOM_URL,
   GITHUB_RELEASES_URL,
   MAX_ANDROID_VERSION_CODE,
   PINNED_RELEASE_DOWNLOAD_PREFIX,
+  ReleaseCheckError,
   SELF_UPDATE_LANGUAGE_OPTIONS,
   SHA256_ASSET_NAME,
   SIG_ASSET_NAME,
@@ -18,6 +20,7 @@ import {
   fetchLatestReleaseStatus,
   fetchLatestUpdate,
   formatBytes,
+  formatSelfUpdateErrorDetail,
   formatVersionLabel,
   getSelfUpdateErrorMessage,
   getSelfUpdateStrings,
@@ -27,7 +30,10 @@ import {
   isTrustedReleaseUrl,
   parseBuildVersionCode,
   parsePersistedCandidate,
+  parsePersistedReleasesCache,
   parsePersistedVerifiedApk,
+  parseRateLimitResetHeader,
+  parseReleasesAtom,
   parseSha256Sum,
   resolveSelfUpdateLocale,
   selectLatestUpdate,
@@ -72,9 +78,13 @@ function makeRelease(overrides = {}) {
   };
 }
 
-test("F10: GitHub releases query requests per_page=100", () => {
+test("F10: GitHub releases query requests per_page=20", () => {
   const parsed = new URL(GITHUB_RELEASES_URL);
-  assert.equal(parsed.searchParams.get("per_page"), "100");
+  assert.equal(parsed.searchParams.get("per_page"), "20");
+  assert.equal(
+    GITHUB_RELEASES_ATOM_URL,
+    "https://github.com/ThomasMcFarlane/t3-infinity/releases.atom",
+  );
 });
 
 test("isTrustedReleaseUrl accepts only HTTPS GitHub release hosts without userinfo or custom ports", () => {
@@ -844,5 +854,451 @@ test("S4: failed background check preserves known update candidate and keeps ban
     }
   } finally {
     globalThis.fetch = origFetch;
+  }
+});
+
+function makeAtomFeed(entries) {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Release notes from t3-infinity</title>
+  ${entries.join("\n")}
+</feed>`;
+}
+
+function makeAtomEntry(tagName, overrides = {}) {
+  const href =
+    overrides.href ??
+    `https://github.com/ThomasMcFarlane/t3-infinity/releases/tag/${tagName}`;
+  const title = overrides.title ?? `T3 Infinity for Android · ${tagName}`;
+  const updated = overrides.updated ?? "2026-12-29T10:00:00Z";
+  const id = overrides.id ?? `tag:github.com,2008:Repository/12345/${tagName}`;
+  return `<entry>
+    <id>${id}</id>
+    <updated>${updated}</updated>
+    <link rel="alternate" type="text/html" href="${href}"/>
+    <title>${title}</title>
+  </entry>`;
+}
+
+test("mo-ujzj15: ETag 304 Not Modified reuses cached release candidate to save bandwidth and skip JSON parsing", async () => {
+  const expectedCandidate = selectLatestUpdate([makeRelease({ versionCode: 385 })], 377);
+  const cachedReleases = {
+    etag: 'W/"abc123"',
+    installedVersionCode: 377,
+    inspection: {
+      candidate: expectedCandidate,
+      unsignedRelease: null,
+    },
+  };
+
+  assert.deepEqual(parsePersistedReleasesCache(JSON.stringify(cachedReleases)), cachedReleases);
+  assert.equal(
+    parsePersistedReleasesCache(JSON.stringify({ ...cachedReleases, etag: "" })),
+    null,
+  );
+  assert.equal(
+    parsePersistedReleasesCache(
+      JSON.stringify({
+        ...cachedReleases,
+        inspection: {
+          candidate: { ...expectedCandidate, apkUrl: "https://evil.example/a.apk" },
+          unsignedRelease: null,
+        },
+      }),
+    ),
+    null,
+  );
+  // Reject downgraded or equal cached candidate/unsignedRelease versions.
+  assert.equal(
+    parsePersistedReleasesCache(
+      JSON.stringify({
+        ...cachedReleases,
+        installedVersionCode: 385,
+      }),
+    ),
+    null,
+  );
+  assert.equal(
+    parsePersistedReleasesCache(
+      JSON.stringify({
+        ...cachedReleases,
+        installedVersionCode: 390,
+      }),
+    ),
+    null,
+  );
+  assert.equal(
+    parsePersistedReleasesCache(
+      JSON.stringify({
+        ...cachedReleases,
+        installedVersionCode: 390,
+        inspection: {
+          candidate: null,
+          unsignedRelease: { versionCode: 385, tagName: "android-build-385" },
+        },
+      }),
+    ),
+    null,
+  );
+  // Reject cached candidate whose pinned URLs do not match its own tagName.
+  assert.equal(
+    parsePersistedReleasesCache(
+      JSON.stringify({
+        ...cachedReleases,
+        inspection: {
+          candidate: {
+            ...expectedCandidate,
+            apkUrl: `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-380/${APK_ASSET_NAME}`,
+          },
+          unsignedRelease: null,
+        },
+      }),
+    ),
+    null,
+  );
+  assert.equal(
+    parsePersistedReleasesCache(
+      JSON.stringify({
+        ...cachedReleases,
+        inspection: {
+          candidate: {
+            ...expectedCandidate,
+            sha256Url: `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-380/${SHA256_ASSET_NAME}`,
+          },
+          unsignedRelease: null,
+        },
+      }),
+    ),
+    null,
+  );
+  assert.equal(
+    parsePersistedReleasesCache(
+      JSON.stringify({
+        ...cachedReleases,
+        inspection: {
+          candidate: {
+            ...expectedCandidate,
+            sigUrl: `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-380/${SIG_ASSET_NAME}`,
+          },
+          unsignedRelease: null,
+        },
+      }),
+    ),
+    null,
+  );
+
+  // Also reject tampered in-memory cachedReleases passed straight to fetchLatestReleaseStatus.
+  let seenIfNoneMatchTampered = null;
+  await fetchLatestReleaseStatus({
+    installedVersionCode: 377,
+    cachedReleases: {
+      ...cachedReleases,
+      inspection: {
+        candidate: {
+          ...expectedCandidate,
+          sigUrl: `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-380/${SIG_ASSET_NAME}`,
+        },
+        unsignedRelease: null,
+      },
+    },
+    fetchImpl: async (_url, init) => {
+      seenIfNoneMatchTampered = init?.headers?.["If-None-Match"] ?? null;
+      return new Response(JSON.stringify([makeRelease({ versionCode: 385 })]), { status: 200 });
+    },
+  });
+  assert.equal(seenIfNoneMatchTampered, null);
+
+  let seenIfNoneMatch = null;
+  const result = await fetchLatestReleaseStatus({
+    installedVersionCode: 377,
+    cachedReleases,
+    fetchImpl: async (url, init) => {
+      assert.equal(String(url), GITHUB_RELEASES_URL);
+      seenIfNoneMatch = init?.headers?.["If-None-Match"];
+      return new Response(null, {
+        status: 304,
+        headers: { etag: 'W/"abc123"' },
+      });
+    },
+  });
+
+  assert.equal(seenIfNoneMatch, 'W/"abc123"');
+  assert.equal(result.source, "api_cache");
+  assert.equal(result.notModified, true);
+  assert.equal(result.etag, 'W/"abc123"');
+  assert.deepEqual(result.candidate, expectedCandidate);
+  assert.equal(result.unsignedRelease, null);
+});
+
+test("mo-ujzj15: selfUpdate persists ETag and reuses cached candidate on 304 Not Modified", async () => {
+  const { mod } = await loadFreshSelfUpdate("mo-ujzj15-etag-cache");
+  const origFetch = globalThis.fetch;
+  let calls = 0;
+  let seenIfNoneMatch = null;
+  try {
+    globalThis.fetch = async (_url, init) => {
+      calls += 1;
+      seenIfNoneMatch = init?.headers?.["If-None-Match"] ?? null;
+      if (calls === 1) {
+        return new Response(JSON.stringify([makeRelease({ versionCode: 125 })]), {
+          status: 200,
+          headers: { etag: 'W/"etag-v1"' },
+        });
+      }
+      return new Response(null, {
+        status: 304,
+        headers: { etag: 'W/"etag-v1"' },
+      });
+    };
+
+    await mod.checkForSelfUpdate({ force: true });
+    assert.equal(mod.useSelfUpdate().status, "update_available");
+    assert.equal(mod.useSelfUpdate().candidate?.versionCode, 125);
+    assert.equal(seenIfNoneMatch, null);
+
+    await mod.checkForSelfUpdate({ force: true });
+    assert.equal(seenIfNoneMatch, 'W/"etag-v1"');
+    assert.equal(mod.useSelfUpdate().status, "update_available");
+    assert.equal(mod.useSelfUpdate().candidate?.versionCode, 125);
+    assert.equal(mod.useSelfUpdate().errorCode, null);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("mo-ujzj15: API 403/429 rate limit falls back to releases.atom and verifies signed candidate", async () => {
+  for (const rateLimitStatus of [403, 429]) {
+    const requested = [];
+    const result = await fetchLatestReleaseStatus({
+      installedVersionCode: 377,
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        requested.push({ url: u, method: init?.method ?? "GET" });
+        if (u === GITHUB_RELEASES_URL) {
+          return new Response("API rate limit exceeded", {
+            status: rateLimitStatus,
+            headers: {
+              "x-ratelimit-remaining": "0",
+              "x-ratelimit-reset": "1767000000",
+            },
+          });
+        }
+        if (u === GITHUB_RELEASES_ATOM_URL) {
+          return new Response(
+            makeAtomFeed([
+              makeAtomEntry("v1.0.0"),
+              makeAtomEntry("android-build-370"),
+              makeAtomEntry("android-build-385"),
+              makeAtomEntry("android-build-380"),
+            ]),
+            { status: 200 },
+          );
+        }
+        if (u.endsWith("/android-build-385/T3-Infinity.apk.sha256") && init?.method === "HEAD") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://objects.githubusercontent.com/sha256-385" },
+          });
+        }
+        if (u.endsWith("/android-build-385/T3-Infinity.apk.sig") && init?.method === "HEAD") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://release-assets.githubusercontent.com/sig-385" },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${init?.method} ${u}`);
+      },
+    });
+
+    assert.equal(result.source, "atom");
+    assert.equal(result.notModified, false);
+    assert.equal(result.unsignedRelease, null);
+    assert.ok(result.candidate);
+    assert.equal(result.candidate.versionCode, 385);
+    assert.equal(result.candidate.tagName, "android-build-385");
+    assert.equal(
+      result.candidate.apkUrl,
+      `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-385/${APK_ASSET_NAME}`,
+    );
+    assert.equal(
+      result.candidate.sha256Url,
+      `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-385/${SHA256_ASSET_NAME}`,
+    );
+    assert.equal(
+      result.candidate.sigUrl,
+      `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}android-build-385/${SIG_ASSET_NAME}`,
+    );
+    assert.ok(requested.some((r) => r.url === GITHUB_RELEASES_ATOM_URL));
+  }
+});
+
+test("mo-ujzj15: Atom fallback fails closed to unsigned_release when .apk.sig returns 404", async () => {
+  const result = await fetchLatestReleaseStatus({
+    installedVersionCode: 377,
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u === GITHUB_RELEASES_URL) {
+        return new Response("rate limited", { status: 403, headers: { "x-ratelimit-remaining": "0" } });
+      }
+      if (u === GITHUB_RELEASES_ATOM_URL) {
+        return new Response(makeAtomFeed([makeAtomEntry("android-build-386")]), { status: 200 });
+      }
+      if (u.endsWith("/android-build-386/T3-Infinity.apk.sha256") && init?.method === "HEAD") {
+        return new Response(null, { status: 200 });
+      }
+      if (u.endsWith("/android-build-386/T3-Infinity.apk.sig") && init?.method === "HEAD") {
+        return new Response(null, { status: 404 });
+      }
+      throw new Error(`Unexpected fetch: ${init?.method} ${u}`);
+    },
+  });
+
+  assert.equal(result.source, "atom");
+  assert.equal(result.candidate, null);
+  assert.deepEqual(result.unsignedRelease, {
+    versionCode: 386,
+    tagName: "android-build-386",
+  });
+});
+
+test("mo-ujzj15: parseReleasesAtom rejects malformed and untrusted URLs", () => {
+  const xml = makeAtomFeed([
+    makeAtomEntry("android-build-500", {
+      href: "https://evil.example/ThomasMcFarlane/t3-infinity/releases/tag/android-build-500",
+    }),
+    makeAtomEntry("android-build-501", {
+      href: "https://github.com/OtherOwner/t3-infinity/releases/tag/android-build-501",
+    }),
+    makeAtomEntry("android-build-502", {
+      href: "http://github.com/ThomasMcFarlane/t3-infinity/releases/tag/android-build-502",
+    }),
+    makeAtomEntry("android-build-503", {
+      href: "https://github.com/ThomasMcFarlane/t3-infinity/releases/tag/android-build-503/extra",
+    }),
+    makeAtomEntry("android-build-504", {
+      href: "https://github.com/ThomasMcFarlane/t3-infinity/releases/tag/android-build-504",
+    }),
+  ]);
+
+  const parsed = parseReleasesAtom(xml);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0]?.versionCode, 504);
+  assert.equal(isPinnedReleaseDownloadUrl(parsed[0]?.apkUrl), true);
+  assert.equal(isPinnedReleaseDownloadUrl(parsed[0]?.sha256Url), true);
+  assert.equal(isPinnedReleaseDownloadUrl(parsed[0]?.sigUrl), true);
+});
+
+test("mo-ujzj15: structured error detail is surfaced and formatted in en-GB and th when primary and fallback both fail", async () => {
+  const resetEpoch = "1767000000";
+  const expectedResetIso = parseRateLimitResetHeader(resetEpoch);
+  assert.ok(expectedResetIso);
+  assert.equal(parseRateLimitResetHeader("not-a-number"), null);
+
+  let caught = null;
+  try {
+    await fetchLatestReleaseStatus({
+      installedVersionCode: 377,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u === GITHUB_RELEASES_URL) {
+          return new Response("API rate limit exceeded", {
+            status: 403,
+            headers: {
+              "x-ratelimit-remaining": "0",
+              "x-ratelimit-reset": resetEpoch,
+            },
+          });
+        }
+        if (u === GITHUB_RELEASES_ATOM_URL) {
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        throw new Error(`Unexpected fetch: ${u}`);
+      },
+    });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert.ok(caught instanceof ReleaseCheckError);
+  assert.equal(caught.detail.source, "api");
+  assert.equal(caught.detail.reasonCode, "rate_limited");
+  assert.equal(caught.detail.httpStatus, 403);
+  assert.equal(caught.detail.fallbackStatus, 503);
+  assert.equal(caught.detail.rateLimitResetAt, expectedResetIso);
+  assert.match(caught.detail.message, /403/);
+  assert.match(caught.detail.message, /503/);
+
+  const enFormatted = formatSelfUpdateErrorDetail(caught.detail, "en-GB");
+  const thFormatted = formatSelfUpdateErrorDetail(caught.detail, "th");
+  assert.ok(enFormatted);
+  assert.ok(thFormatted);
+  assert.match(enFormatted, /Source: GitHub API/);
+  assert.match(enFormatted, /HTTP 403/);
+  assert.match(enFormatted, /GitHub API rate limit reached/);
+  assert.match(enFormatted, /Fallback Atom feed failed \(HTTP 503\)/);
+  assert.match(enFormatted, /Reset:/);
+  assert.match(thFormatted, /แหล่งข้อมูล: GitHub API/);
+  assert.match(thFormatted, /HTTP 403/);
+  assert.match(thFormatted, /เกินขีดจำกัดคำขอของ GitHub API/);
+  assert.match(thFormatted, /Atom feed สำรองล้มเหลว \(HTTP 503\)/);
+  assert.match(thFormatted, /รีเซ็ตโควต้า:/);
+  assert.equal(thFormatted.match(/HTTP 403/g)?.length, 1, "HTTP 403 must not be duplicated");
+  assert.doesNotMatch(thFormatted, /rate limit reached/i);
+  assert.doesNotMatch(thFormatted, /Fallback Atom feed failed/i);
+  assert.doesNotMatch(thFormatted, /Release feed failed/i);
+  assert.notEqual(thFormatted, enFormatted);
+});
+
+test("mo-ujzj15: Atom fallback HEAD check rejects 503, untrusted redirect Location, and 3xx without Location", async () => {
+  const cases = [
+    {
+      name: ".apk.sig returns 503",
+      sigResponse: () => new Response("Service Unavailable", { status: 503 }),
+      expectedPattern: /HTTP 503/,
+    },
+    {
+      name: ".apk.sig redirects to untrusted host",
+      sigResponse: () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: "https://evil.example/T3-Infinity.apk.sig" },
+        }),
+      expectedPattern: /Untrusted redirect target/,
+    },
+    {
+      name: ".apk.sig returns 302 without Location header",
+      sigResponse: () => new Response(null, { status: 302 }),
+      expectedPattern: /Missing redirect Location header/,
+    },
+  ];
+
+  for (const tc of cases) {
+    await assert.rejects(
+      () =>
+        fetchLatestReleaseStatus({
+          installedVersionCode: 377,
+          fetchImpl: async (url, init) => {
+            const u = String(url);
+            if (u === GITHUB_RELEASES_URL) {
+              return new Response("rate limited", {
+                status: 403,
+                headers: { "x-ratelimit-remaining": "0" },
+              });
+            }
+            if (u === GITHUB_RELEASES_ATOM_URL) {
+              return new Response(makeAtomFeed([makeAtomEntry("android-build-386")]), { status: 200 });
+            }
+            if (u.endsWith("/android-build-386/T3-Infinity.apk.sha256") && init?.method === "HEAD") {
+              return new Response(null, { status: 200 });
+            }
+            if (u.endsWith("/android-build-386/T3-Infinity.apk.sig") && init?.method === "HEAD") {
+              return tc.sigResponse();
+            }
+            throw new Error(`Unexpected fetch: ${init?.method} ${u}`);
+          },
+        }),
+      tc.expectedPattern,
+      tc.name,
+    );
   }
 });

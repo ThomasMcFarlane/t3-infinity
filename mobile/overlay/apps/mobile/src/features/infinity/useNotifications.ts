@@ -28,12 +28,14 @@ import {
   normalizeNotificationPreferences,
   parseNotificationTapPayload,
   readAutoPromptAttempted,
+  resolveNotificationLocale,
   resolveNotificationTapDestination,
   shouldAutoPromptNotificationPermission,
   type InboxThreadRef,
   type NotificationCandidate,
   type NotificationCategory,
   type NotificationDispatch,
+  type NotificationLocale,
   type NotificationPreferences,
   type NotificationPreferencesPatch,
   type PendingNotificationTarget,
@@ -43,8 +45,21 @@ import {
   client as momentoClient,
   getMomentoSnapshot,
   hasMomentoSynced,
+  MOMENTO_ORIGIN,
+  refreshMomento,
   subscribeMomento,
+  upsertMomentoQuestion,
 } from "./useMomento";
+import {
+  clearBgNotificationsAuthPaused,
+  configureBgNotifications,
+  consumeInitialBgNotificationTap,
+  pushSeenIdsToNative,
+  startBgNotificationsIfAllowed,
+  stopBgNotifications,
+  subscribeBgNotificationTap,
+  syncSeenIdsFromNative,
+} from "./bgNotifications";
 
 export type NotificationPermissionState =
   | "checking"
@@ -110,22 +125,51 @@ export function findInboxThread(
   return best ? best.ref : null;
 }
 
-/**
- * Handle a tap on an Infinity / Momento notification (foreground, warm resume, or cold launch).
- * Returns `true` when the notification carried Infinity deep-link metadata and was handled.
- */
-export function handleInfinityNotificationResponse(
-  response: unknown,
+const TAP_RESOLUTION_WAIT_TIMEOUT_MS = 5_000;
+
+let latestNavigationHandler: ((href: string) => void) | null = null;
+let queuedTap: {
+  readonly payload: NonNullable<ReturnType<typeof parseNotificationTapPayload>>;
+  readonly handledResponseIds?: Set<string>;
+  readonly now?: number;
+  readonly timer: ReturnType<typeof setTimeout> | null;
+} | null = null;
+
+function clearQueuedTap(): void {
+  if (queuedTap?.timer) {
+    clearTimeout(queuedTap.timer);
+  }
+  queuedTap = null;
+}
+
+function hydrateMissingQuestion(questionId: string): void {
+  const hasInSnapshot = getMomentoSnapshot().questions.some((q) => q?.id === questionId);
+  if (hasInSnapshot) return;
+  if (typeof momentoClient.getQuestion === "function") {
+    const controller = new AbortController();
+    void momentoClient
+      .getQuestion(questionId, controller.signal)
+      .then((result) => {
+        if (!upsertMomentoQuestion(result)) {
+          refreshMomento();
+        }
+      })
+      .catch(() => {
+        refreshMomento();
+      });
+  } else {
+    refreshMomento();
+  }
+}
+
+function finalizeNotificationTap(
+  payload: NonNullable<ReturnType<typeof parseNotificationTapPayload>>,
   navigate: (href: string) => void,
   options?: {
     readonly handledResponseIds?: Set<string>;
     readonly now?: number;
   },
 ): boolean {
-  const payload = parseNotificationTapPayload(response);
-  if (!payload) return false;
-  if (!payload.questionId && !payload.approvalId) return false;
-
   const handledIds = options?.handledResponseIds;
   if (payload.responseId && handledIds?.has(payload.responseId)) {
     return true;
@@ -143,13 +187,8 @@ export function handleInfinityNotificationResponse(
 
   if (resolved.pendingTarget) {
     pendingDeepLinkStore.set(resolved.pendingTarget);
-    const questionId = resolved.pendingTarget.questionId;
-    const hasInSnapshot = getMomentoSnapshot().questions.some((q) => q?.id === questionId);
-    if (!hasInSnapshot && typeof momentoClient.getQuestion === "function") {
-      const controller = new AbortController();
-      void momentoClient
-        .getQuestion(questionId, controller.signal)
-        .catch(() => {});
+    if (payload.questionId) {
+      hydrateMissingQuestion(payload.questionId);
     }
   }
 
@@ -162,6 +201,116 @@ export function handleInfinityNotificationResponse(
   }
 
   return true;
+}
+
+function areThreadsReadyForTapResolution(destination: "inbox" | "thread"): boolean {
+  const threads = appAtomRegistry.get(searchThreadShellsAtom);
+  if (!Array.isArray(threads)) return false;
+  if (destination === "inbox") {
+    return threads.length > 0 && findInboxThread(threads) !== null;
+  }
+  return threads.length > 0;
+}
+
+export function flushQueuedNotificationTap(force = false): boolean {
+  if (!queuedTap) return false;
+  const prefsReady = areNotificationPreferencesReady();
+  const destination = readNotificationPreferences().tapDestination;
+  const threadsReady = areThreadsReadyForTapResolution(destination);
+  if (!force && (!prefsReady || !threadsReady)) {
+    return false;
+  }
+  const pending = queuedTap;
+  clearQueuedTap();
+  const nav = latestNavigationHandler;
+  if (!nav) return false;
+  return finalizeNotificationTap(pending.payload, nav, {
+    handledResponseIds: pending.handledResponseIds,
+    now: pending.now,
+  });
+}
+
+/**
+ * Handle a tap on an Infinity / Momento notification (foreground, warm resume, or cold launch).
+ * Returns `true` when the notification carried Infinity deep-link metadata and was handled.
+ */
+export function handleInfinityNotificationResponse(
+  response: unknown,
+  navigate: (href: string) => void,
+  options?: {
+    readonly handledResponseIds?: Set<string>;
+    readonly now?: number;
+    readonly waitTimeoutMs?: number;
+  },
+): boolean {
+  const payload = parseNotificationTapPayload(response);
+  if (!payload) return false;
+  if (!payload.questionId && !payload.approvalId) return false;
+
+  latestNavigationHandler = navigate;
+
+  const handledIds = options?.handledResponseIds;
+  if (payload.responseId && handledIds?.has(payload.responseId)) {
+    return true;
+  }
+
+  const prefsReady = areNotificationPreferencesReady();
+  const destination = readNotificationPreferences().tapDestination;
+  const threadsReady = areThreadsReadyForTapResolution(destination);
+
+  if (prefsReady && threadsReady) {
+    clearQueuedTap();
+    return finalizeNotificationTap(payload, navigate, options);
+  }
+
+  // Cold launch: persist pending target immediately so focused pills see it once mounted,
+  // then wait briefly for both preferences and thread list before resolving final route.
+  const targetKey = payload.questionId ?? payload.approvalId;
+  if (targetKey) {
+    const now = options?.now ?? Date.now();
+    pendingDeepLinkStore.set({
+      questionId: targetKey,
+      approvalId: payload.approvalId ?? null,
+      tab: payload.tab,
+      itemKind: payload.itemKind,
+      sourceThreadId: payload.sourceThreadId ?? null,
+      environmentId: payload.environmentId ?? null,
+      targetDeepLink: payload.deepLink ?? null,
+      createdAt: now,
+      expiresAt: now + 30_000,
+    });
+    if (payload.questionId) {
+      hydrateMissingQuestion(payload.questionId);
+    }
+  }
+
+  clearQueuedTap();
+  const timeoutMs = options?.waitTimeoutMs ?? TAP_RESOLUTION_WAIT_TIMEOUT_MS;
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          flushQueuedNotificationTap(true);
+        }, timeoutMs)
+      : null;
+  queuedTap = {
+    payload,
+    handledResponseIds: options?.handledResponseIds,
+    now: options?.now,
+    timer,
+  };
+
+  return true;
+}
+
+export function setInfinityNotificationNavigator(navigate: ((href: string) => void) | null): void {
+  latestNavigationHandler = navigate;
+  if (navigate) {
+    const initialBgTap = consumeInitialBgNotificationTap();
+    if (initialBgTap) {
+      handleInfinityNotificationResponse(initialBgTap, navigate);
+    }
+    flushQueuedNotificationTap(false);
+  }
 }
 
 let permissionSnapshot: NotificationPermissionSnapshot = {
@@ -424,6 +573,30 @@ const adapterDeps = {
 };
 
 let autoPromptAttemptedInSession = false;
+let activeNotificationLocale: NotificationLocale | null = null;
+
+function resolveActiveNotificationLocale(): NotificationLocale {
+  if (activeNotificationLocale) return activeNotificationLocale;
+  try {
+    return resolveNotificationLocale(Intl.DateTimeFormat().resolvedOptions().locale);
+  } catch {
+    return "en-GB";
+  }
+}
+
+export function setNotificationLocale(locale: string | null | undefined): void {
+  const next = resolveNotificationLocale(locale);
+  if (activeNotificationLocale === next) return;
+  activeNotificationLocale = next;
+  if (areNotificationPreferencesReady()) {
+    configureBgNotifications({
+      baseUrl: MOMENTO_ORIGIN,
+      preferences: readNotificationPreferences(),
+      locale: next,
+      ...(engine.isSourceHydrated("momento") ? { hydrated: true } : {}),
+    });
+  }
+}
 
 function dispatchAll(dispatches: ReadonlyArray<NotificationDispatch>): void {
   for (const dispatch of dispatches) {
@@ -465,6 +638,13 @@ export function startInfinityNotifications(): () => void {
     const persistedAttempted = readAutoPromptAttempted(stored);
     if (persistedAttempted) {
       autoPromptAttemptedInSession = true;
+      autoPromptChecking = true;
+      try {
+        await ensureAndroidNotificationChannels();
+        await refreshNotificationPermission();
+      } finally {
+        autoPromptChecking = false;
+      }
       return;
     }
     const prefs = normalizeNotificationPreferences(stored);
@@ -560,15 +740,36 @@ export function startInfinityNotifications(): () => void {
 
   const handlePreferencesChange = () => {
     if (!areNotificationPreferencesReady()) return;
+    const prefs = readNotificationPreferences();
+    configureBgNotifications({
+      baseUrl: MOMENTO_ORIGIN,
+      preferences: prefs,
+      locale: resolveActiveNotificationLocale(),
+      ...(engine.isSourceHydrated("momento") ? { hydrated: true } : {}),
+    });
+    if (
+      !prefs.enabled ||
+      (permissionSnapshot.state !== "granted" && permissionSnapshot.state !== "checking")
+    ) {
+      stopBgNotifications();
+    }
     if (!autoPromptAttemptedInSession) {
       void maybeAutoPrompt();
     }
+    flushQueuedNotificationTap(false);
     handleMomentoSnapshot();
     handleThreadShellsSnapshot();
   };
 
   syncEnvStatusSubscriptions();
+  // Always refresh permission snapshot on startup so cold-start -> Home has accurate state.
+  void refreshNotificationPermission();
   handlePreferencesChange();
+  if (AppState.currentState === "active") {
+    stopBgNotifications();
+    clearBgNotificationsAuthPaused();
+    syncSeenIdsFromNative(engine);
+  }
 
   const unsubscribePrefs = appAtomRegistry.subscribe(mobilePreferencesAtom, handlePreferencesChange);
   const unsubscribeCatalog = appAtomRegistry.subscribe(environmentCatalog.catalogValueAtom, () => {
@@ -578,24 +779,76 @@ export function startInfinityNotifications(): () => void {
   const unsubscribeMomento = subscribeMomento(handleMomentoSnapshot);
   const unsubscribeThreads = appAtomRegistry.subscribe(
     searchThreadShellsAtom,
-    handleThreadShellsSnapshot,
+    () => {
+      flushQueuedNotificationTap(false);
+      handleThreadShellsSnapshot();
+    },
   );
+  const unsubscribeBgTap = subscribeBgNotificationTap((payload) => {
+    if (latestNavigationHandler) {
+      handleInfinityNotificationResponse(payload, latestNavigationHandler);
+    } else {
+      const parsed = parseNotificationTapPayload(payload);
+      const targetKey = parsed?.questionId ?? parsed?.approvalId;
+      if (parsed && targetKey) {
+        const now = Date.now();
+        pendingDeepLinkStore.set({
+          questionId: targetKey,
+          approvalId: parsed.approvalId ?? null,
+          tab: parsed.tab,
+          itemKind: parsed.itemKind,
+          sourceThreadId: parsed.sourceThreadId ?? null,
+          environmentId: parsed.environmentId ?? null,
+          targetDeepLink: parsed.deepLink ?? null,
+          createdAt: now,
+          expiresAt: now + 30_000,
+        });
+        queuedTap = { payload: parsed, timer: null };
+        if (parsed.questionId) {
+          hydrateMissingQuestion(parsed.questionId);
+        }
+      }
+    }
+  });
   const appStateSub = AppState.addEventListener("change", (state) => {
     if (state === "active") {
-      void refreshNotificationPermission();
+      stopBgNotifications();
+      clearBgNotificationsAuthPaused();
+      syncSeenIdsFromNative(engine);
+      void refreshNotificationPermission().then((status) => {
+        if (disposed) return;
+        const prefs = readNotificationPreferences();
+        if (!prefs.enabled || status.state !== "granted") {
+          stopBgNotifications();
+        }
+      });
       handleMomentoSnapshot();
       handleThreadShellsSnapshot();
+    } else if (state === "background" || state === "inactive") {
+      if (!areNotificationPreferencesReady()) return;
+      const prefs = readNotificationPreferences();
+      startBgNotificationsIfAllowed({
+        baseUrl: MOMENTO_ORIGIN,
+        preferences: prefs,
+        permissionGranted: permissionSnapshot.state === "granted",
+        allowNativePermissionCheck: permissionSnapshot.state === "checking",
+        locale: resolveActiveNotificationLocale(),
+        engine,
+      });
+      pushSeenIdsToNative(engine);
     }
   });
 
   return () => {
     disposed = true;
+    clearQueuedTap();
     unsubscribePrefs();
     unsubscribeCatalog();
     for (const unsub of envStatusUnsubs.values()) unsub();
     envStatusUnsubs.clear();
     unsubscribeMomento();
     unsubscribeThreads();
+    unsubscribeBgTap();
     appStateSub.remove();
   };
 }

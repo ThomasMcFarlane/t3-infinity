@@ -8,6 +8,7 @@ import { useSelfUpdate } from "./selfUpdate";
 import {
   SELF_UPDATE_LANGUAGE_OPTIONS,
   formatBytes,
+  formatSelfUpdateErrorDetail,
   formatVersionLabel,
   getSelfUpdateErrorMessage,
   getSelfUpdateStrings,
@@ -64,6 +65,7 @@ export function SelfUpdateSection() {
 
   // F6: Always map error codes to localised strings so raw English messages never shadow Thai.
   const errorText = getSelfUpdateErrorMessage(update.errorCode, update.locale);
+  const errorDetailText = formatSelfUpdateErrorDetail(update.errorDetail, update.locale);
   const retryDownloads =
     update.status === "error" && shouldRetryDownload(update.errorCode, update.candidate !== null);
 
@@ -382,12 +384,22 @@ export function SelfUpdateSection() {
                 type="monochrome"
                 weight="regular"
               />
-              <Text
-                className="min-w-0 flex-1 text-xs text-foreground"
-                style={{ flexShrink: 1, minWidth: 0 }}
-              >
-                {errorText}
-              </Text>
+              <View className="min-w-0 flex-1 gap-1">
+                <Text
+                  className="min-w-0 text-xs text-foreground"
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
+                  {errorText}
+                </Text>
+                {errorDetailText ? (
+                  <Text
+                    className="min-w-0 rounded-lg border border-input-border bg-card px-2 py-1 text-xs text-foreground-muted"
+                    style={{ flexShrink: 1, minWidth: 0 }}
+                  >
+                    {errorDetailText}
+                  </Text>
+                ) : null}
+              </View>
             </View>
           </View>
         ) : null}

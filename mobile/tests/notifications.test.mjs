@@ -1280,4 +1280,87 @@ test("mo-064j5y: tapDestination preference normalizes safely and has en-GB & th 
   );
   assert.match(patchSrc, /tapDestination\?: "inbox" \| "thread"/);
   assert.match(patchSrc, /handleInfinityNotificationResponse/);
+  assert.match(patchSrc, /setInfinityNotificationNavigator/);
+});
+
+test("mo-064j5y: dot-segment deep links are rejected and approval-only payloads create pending target", () => {
+  for (const bad of [
+    "/threads/../secret",
+    "/threads/hq0/..",
+    "/threads/./t1",
+    "/threads/hq0/.",
+    "/threads/%2e%2e/t1",
+    "/threads/hq0/%2e",
+    "/threads/hq0/a%2fb",
+  ]) {
+    const parsed = parseNotificationTapPayload({ questionId: "q-dot", deepLink: bad });
+    assert.equal(parsed.deepLink, null, `expected null deepLink for ${bad}`);
+  }
+
+  const approvalOnly = parseNotificationTapPayload({
+    approvalId: "appr-99",
+    category: "approvals",
+    environmentId: "hq0",
+    sourceThreadId: "thread-appr",
+  });
+  assert.equal(approvalOnly.questionId, null);
+  assert.equal(approvalOnly.approvalId, "appr-99");
+  assert.equal(approvalOnly.tab, "approvals");
+  assert.equal(approvalOnly.itemKind, "approval");
+
+  const resolved = resolveNotificationTapDestination({
+    payload: approvalOnly,
+    destination: "inbox",
+    inboxThread: { environmentId: "hq0", threadId: "inbox-1" },
+    now: 1000,
+  });
+  assert.equal(resolved.deepLink, "/threads/hq0/inbox-1");
+  assert.equal(resolved.resolvedMode, "inbox");
+  assert.ok(resolved.pendingTarget);
+  assert.equal(resolved.pendingTarget.questionId, "appr-99");
+  assert.equal(resolved.pendingTarget.approvalId, "appr-99");
+  assert.equal(resolved.pendingTarget.tab, "approvals");
+});
+
+test("mo-064j5y: native background notification helper and module route taps via JS handler", () => {
+  const helperSrc = readFileSync(
+    new URL(
+      "../overlay/apps/mobile/modules/t3-bg-notifications/android/src/main/java/expo/modules/t3bgnotifications/T3BgNotificationHelper.kt",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  assert.match(helperSrc, /ACTION_INFINITY_NOTIFICATION_TAP/);
+  assert.match(helperSrc, /EXTRA_FROM_BG_NOTIFICATION/);
+  assert.match(helperSrc, /putExtra\("tab", tab\)/);
+  assert.match(helperSrc, /putExtra\("itemKind", itemKind\)/);
+  assert.match(helperSrc, /putExtra\("sourceThreadId", sourceThreadId\)/);
+  assert.match(helperSrc, /intent\.data = null/);
+  assert.match(helperSrc, /isSafeThreadDeepLink/);
+
+  const moduleSrc = readFileSync(
+    new URL(
+      "../overlay/apps/mobile/modules/t3-bg-notifications/android/src/main/java/expo/modules/t3bgnotifications/T3BgNotificationsModule.kt",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  assert.match(moduleSrc, /OnActivityCreate/);
+  assert.match(moduleSrc, /OnNewIntent/);
+  assert.match(moduleSrc, /consumeInitialNotificationTap/);
+  assert.match(moduleSrc, /onNotificationTap/);
+});
+
+test("mo-064j5y: useNotifications waits for prefs and threads on cold launch and upserts hydrated questions", () => {
+  const useNotifSrc = readFileSync(
+    new URL("../overlay/apps/mobile/src/features/infinity/useNotifications.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(useNotifSrc, /flushQueuedNotificationTap/);
+  assert.match(useNotifSrc, /areThreadsReadyForTapResolution/);
+  assert.match(useNotifSrc, /upsertMomentoQuestion/);
+  assert.match(useNotifSrc, /refreshMomento/);
+  assert.match(useNotifSrc, /consumeInitialBgNotificationTap/);
+  assert.match(useNotifSrc, /subscribeBgNotificationTap/);
+  assert.match(useNotifSrc, /setInfinityNotificationNavigator/);
 });

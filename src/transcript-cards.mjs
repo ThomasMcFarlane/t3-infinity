@@ -438,20 +438,29 @@ export function subscribeOpenPillItem(listener) {
 
 export function requestOpenPillItem(payload) {
   if (!payload || typeof payload !== "object") return false;
-  const tab = payload.tab === "approvals" || payload.tab === "approval" ? "approvals" : null;
-  const itemKind = payload.itemKind === "approval" ? "approval" : payload.itemKind === "sign_off" ? "sign_off" : null;
+  const tab = payload.tab === "approvals" || payload.tab === "approval" ? "approvals" : (payload.tab === "questions" || payload.tab === "question" ? "questions" : null);
+  const itemKind = payload.itemKind === "approval" ? "approval" : payload.itemKind === "sign_off" ? "sign_off" : (payload.itemKind === "question" ? "question" : null);
   const kind =
     payload.kind === "approval" || tab === "approvals" || itemKind === "approval"
       ? "approval"
       : "question";
   const envPart = normaliseKeyPart(payload.environmentId);
   const sourceThreadPart = normaliseKeyPart(payload.sourceThreadId) ?? normaliseKeyPart(payload.threadId);
+  const questionId = normaliseKeyPart(payload.questionId);
+  const approvalId = normaliseKeyPart(payload.approvalId);
   const derivedChatKey =
     normaliseKeyPart(payload.chatKey) ??
     (envPart && sourceThreadPart ? `${envPart}:${sourceThreadPart}` : null);
   const normalized = {
     kind,
-    id: normaliseKeyPart(payload.id) ?? normaliseKeyPart(payload.questionId) ?? normaliseKeyPart(payload.approvalId),
+    id: normaliseKeyPart(payload.id) ?? questionId ?? approvalId,
+    ...(questionId ? { questionId } : {}),
+    ...(approvalId ? { approvalId } : {}),
+    ...(tab ? { tab } : {}),
+    ...(itemKind ? { itemKind } : {}),
+    ...(envPart ? { environmentId: envPart } : {}),
+    ...(sourceThreadPart ? { sourceThreadId: sourceThreadPart } : {}),
+    ...(payload.allowInboxMatch === true ? { allowInboxMatch: true } : {}),
     entryKey: normaliseKeyPart(payload.entryKey),
     chatKey: derivedChatKey,
     title: typeof payload.title === "string" ? payload.title : "",

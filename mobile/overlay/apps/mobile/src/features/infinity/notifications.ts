@@ -465,8 +465,14 @@ export function createNotificationEngine(options?: {
   };
 }
 
+function isSafePathSegment(value: string): boolean {
+  if (!value || value === "." || value === "..") return false;
+  if (value.includes("/") || value.includes("\\") || value.includes("\0")) return false;
+  return true;
+}
+
 function encodeThreadDeepLink(environmentId: string, threadId: string): string | null {
-  if (!environmentId || !threadId) return null;
+  if (!isSafePathSegment(environmentId) || !isSafePathSegment(threadId)) return null;
   try {
     return `/threads/${encodeURIComponent(environmentId)}/${encodeURIComponent(threadId)}`;
   } catch {
@@ -937,9 +943,13 @@ function normalizeSafeThreadDeepLink(raw: unknown): string | null {
   }
   const parts = value.split("/");
   if (parts.length !== 4 || parts[0] !== "" || parts[1] !== "threads") return null;
+  const rawEnv = parts[2] ?? "";
+  const rawThread = parts[3] ?? "";
+  if (!isSafePathSegment(rawEnv) || !isSafePathSegment(rawThread)) return null;
   try {
-    const envId = decodeURIComponent(parts[2] ?? "");
-    const threadId = decodeURIComponent(parts[3] ?? "");
+    const envId = decodeURIComponent(rawEnv);
+    const threadId = decodeURIComponent(rawThread);
+    if (!isSafePathSegment(envId) || !isSafePathSegment(threadId)) return null;
     return encodeThreadDeepLink(envId, threadId);
   } catch {
     return null;
@@ -1026,9 +1036,10 @@ export function resolveNotificationTapDestination(input: {
     }
   }
 
-  const pendingTarget: PendingNotificationTarget | null = payload.questionId
+  const targetKey = payload.questionId ?? payload.approvalId ?? null;
+  const pendingTarget: PendingNotificationTarget | null = targetKey
     ? {
-        questionId: payload.questionId,
+        questionId: targetKey,
         approvalId: payload.approvalId ?? null,
         tab: payload.tab,
         itemKind: payload.itemKind,
