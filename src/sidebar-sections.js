@@ -3234,7 +3234,11 @@ function isArchivedThread(thread) {
 }
 
 function isSettledThread(thread) {
-  return (thread?.settledOverride ?? thread?.source?.settledOverride) === "settled";
+  const override = thread?.settledOverride ?? thread?.source?.settledOverride ?? null;
+  if (override !== null) return override === "settled";
+  return thread?.settled === true
+    || thread?.source?.settled === true
+    || Boolean(thread?.settledAt ?? thread?.source?.settledAt);
 }
 
 const EMPTY_PARENT_LOOKUP_KEYS = Object.freeze([]);
