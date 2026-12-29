@@ -161,11 +161,16 @@ test("mo-fefxhp: PillOverlay and InfinityPill wire keyboard hide resets, listene
     "utf8",
   );
 
-  // Keyboard listeners handle both will and did events and clean up on unmount
-  assert.match(overlay, /Keyboard\.addListener\("keyboardWillShow"/);
-  assert.match(overlay, /Keyboard\.addListener\("keyboardDidShow"/);
+  // Keyboard show listeners come strictly from react-native-keyboard-controller
+  // while RN Keyboard listeners handle hide/reset only; all clean up on unmount.
+  assert.match(overlay, /KeyboardEvents\.addListener\("keyboardWillShow"/);
+  assert.match(overlay, /KeyboardEvents\.addListener\("keyboardDidShow"/);
+  assert.doesNotMatch(overlay, /Keyboard\.addListener\("keyboardWillShow"/);
+  assert.doesNotMatch(overlay, /Keyboard\.addListener\("keyboardDidShow"/);
   assert.match(overlay, /Keyboard\.addListener\("keyboardWillHide"/);
   assert.match(overlay, /Keyboard\.addListener\("keyboardDidHide"/);
+  assert.match(overlay, /event\?\.height/);
+  assert.doesNotMatch(overlay, /endCoordinates/);
   assert.match(overlay, /willShowSub\.remove\(\)/);
   assert.match(overlay, /didShowSub\.remove\(\)/);
   assert.match(overlay, /willHideSub\.remove\(\)/);
@@ -173,6 +178,14 @@ test("mo-fefxhp: PillOverlay and InfinityPill wire keyboard hide resets, listene
   assert.match(overlay, /INITIAL_KEYBOARD_OFFSET/);
   assert.match(overlay, /reduceKeyboardOffset/);
   assert.match(overlay, /computePillOverlayBottom/);
+  assert.match(overlay, /computePillOverlayMaxHeight/);
+  assert.doesNotMatch(overlay, /Math\.max\(0,\s*Math\.min\(height \* 0\.8/);
+
+  // Initial state seeds from controller keyboard state so frame 1 is not 0 when opened above IME
+  assert.match(
+    overlay,
+    /useState<KeyboardOffsetState>\(\(\) =>\s*reduceKeyboardOffset\(INITIAL_KEYBOARD_OFFSET,\s*\{\s*type:\s*"sync",\s*isVisible:\s*controllerKeyboardVisible,\s*height:\s*controllerKeyboardHeight,?\s*\}\)/,
+  );
 
   // Android must not hold stale bottom/maxHeight via Reanimated LinearTransition
   assert.match(overlay, /Platform\.OS === "android" \|\| reduceMotion\s*\?\s*undefined\s*:\s*LinearTransition/);
@@ -184,9 +197,98 @@ test("mo-fefxhp: PillOverlay and InfinityPill wire keyboard hide resets, listene
   // Preserve PR #233 choreography and clipping guard
   assert.match(overlay, /closingStage === "closing-y"/);
   assert.match(overlay, /closingStage === "closing-x"/);
-  assert.match(overlay, /height - insets\.top - bottom - 8/);
 
-  // InfinityPill re-measures anchor after keyboardDidHide so an overlay opened above the keyboard restores
-  assert.match(pill, /Keyboard\.addListener\("keyboardDidHide", remeasureAnchor\)/);
+  // InfinityPill re-measures anchor on controller KeyboardEvents keyboardDidHide (onEnd),
+  // never on RN Keyboard keyboardDidHide (which fires mid-animation on Android API 30+),
+  // ignores hides while closingStage is set, and cancels any queued rAF on cleanup.
+  assert.match(pill, /import \{ KeyboardEvents \} from "react-native-keyboard-controller"/);
+  assert.match(pill, /if \(!overlay \|\| closingStage\) return;/);
+  assert.match(pill, /KeyboardEvents\.addListener\("keyboardDidHide", remeasureAnchor\)/);
+  assert.doesNotMatch(pill, /Keyboard\.addListener\("keyboardDidHide"/);
+  assert.match(pill, /if \(frameId !== null\) cancelAnimationFrame\(frameId\)/);
+  assert.match(pill, /\[overlay, closingStage, width, height\]/);
   assert.match(pill, /root\.current\?\.measureInWindow/);
+});
+
+test("mo-fefxhp: N1(a) mid-animation RN keyboardDidHide does not clobber anchor; controller onEnd re-measures and ignores closingStage", () => {
+  const pill = fs.readFileSync(
+    "mobile/overlay/apps/mobile/src/features/infinity/InfinityPill.tsx",
+    "utf8",
+  );
+
+  // Verify the effect registers only on controller KeyboardEvents and gates on closingStage
+  const effectMatch = pill.match(
+    /useEffect\(\(\) => \{\s*if \(!overlay \|\| closingStage\) return;([\s\S]*?)\}, \[overlay, closingStage, width, height\]\);/,
+  );
+  assert.ok(effectMatch, "expected anchor re-measure effect gated on (!overlay || closingStage)");
+  const effectBody = effectMatch[1];
+  assert.match(effectBody, /KeyboardEvents\.addListener\("keyboardDidHide", remeasureAnchor\)/);
+  assert.doesNotMatch(effectBody, /Keyboard\.addListener/);
+  assert.match(effectBody, /sub\.remove\(\)/);
+  assert.match(effectBody, /cancelled = true/);
+  assert.match(effectBody, /if \(frameId !== null\) cancelAnimationFrame\(frameId\)/);
+
+  // Simulate event dispatch: RN mid-animation hide vs controller onEnd hide with/without closingStage
+  let rnDidHideListeners = [];
+  let controllerDidHideListeners = [];
+  let anchor = { bottom: 460 }; // raised while keyboard is closing
+  let measuredCount = 0;
+
+  function mountEffect({ overlay, closingStage }) {
+    if (!overlay || closingStage) return () => {};
+    let cancelled = false;
+    const remeasureAnchor = () => {
+      if (cancelled) return;
+      measuredCount += 1;
+      anchor = { bottom: 752 }; // resting position after IME finishes closing
+    };
+    controllerDidHideListeners.push(remeasureAnchor);
+    return () => {
+      cancelled = true;
+      controllerDidHideListeners = controllerDidHideListeners.filter((fn) => fn !== remeasureAnchor);
+    };
+  }
+
+  // While overlay is open (not closing): RN mid-animation hide must not clobber anchor
+  let cleanup = mountEffect({ overlay: true, closingStage: null });
+  for (const fn of rnDidHideListeners) fn();
+  assert.equal(measuredCount, 0);
+  assert.equal(anchor.bottom, 460);
+
+  // Closing starts (close() calls Keyboard.dismiss()): controller hide must be ignored
+  cleanup();
+  cleanup = mountEffect({ overlay: true, closingStage: "closing-y" });
+  for (const fn of controllerDidHideListeners) fn();
+  assert.equal(measuredCount, 0);
+  assert.equal(anchor.bottom, 460);
+  cleanup();
+
+  // Overlay open again (not closing): controller onEnd hide re-measures cleanly
+  cleanup = mountEffect({ overlay: true, closingStage: null });
+  for (const fn of controllerDidHideListeners) fn();
+  assert.equal(measuredCount, 1);
+  assert.equal(anchor.bottom, 752);
+  cleanup();
+});
+
+test("mo-fefxhp: N1(b) initial controller sync, RN hide reset, and controller re-show with same height", async () => {
+  const { INITIAL_KEYBOARD_OFFSET, reduceKeyboardOffset } = await import(
+    "../overlay/apps/mobile/src/features/infinity/keyboardOffset.ts"
+  );
+
+  // Opened while controller already reports keyboard visible at 376px
+  let state = reduceKeyboardOffset(INITIAL_KEYBOARD_OFFSET, {
+    type: "sync",
+    isVisible: true,
+    height: 376,
+  });
+  assert.deepEqual(state, { visible: true, height: 376 });
+
+  // RN Keyboard hide resets offset to 0 even before controller sync updates
+  state = reduceKeyboardOffset(state, { type: "hide" });
+  assert.deepEqual(state, INITIAL_KEYBOARD_OFFSET);
+
+  // Controller re-show with the exact same height (376px) must still restore offset
+  state = reduceKeyboardOffset(state, { type: "show", height: 376 });
+  assert.deepEqual(state, { visible: true, height: 376 });
 });

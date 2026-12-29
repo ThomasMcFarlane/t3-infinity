@@ -9,6 +9,7 @@ import {
 } from "react-native";
 import Storage from "expo-sqlite/kv-store";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { KeyboardEvents } from "react-native-keyboard-controller";
 import { Circle, Path, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
@@ -342,7 +343,7 @@ export function InfinityPill(props: Props) {
   if (drawerChanged) setDrawer(activeDrawer);
   if (showReason && !pauseVisible) setShowReason(false);
   useEffect(() => {
-    if (!overlay) return;
+    if (!overlay || closingStage) return;
     let cancelled = false;
     let frameId: number | null = null;
     const remeasureAnchor = () => {
@@ -378,13 +379,13 @@ export function InfinityPill(props: Props) {
         });
       });
     };
-    const sub = Keyboard.addListener("keyboardDidHide", remeasureAnchor);
+    const sub = KeyboardEvents.addListener("keyboardDidHide", remeasureAnchor);
     return () => {
       cancelled = true;
       if (frameId !== null) cancelAnimationFrame(frameId);
       sub.remove();
     };
-  }, [overlay, width, height]);
+  }, [overlay, closingStage, width, height]);
   useEffect(() => {
     return () => {
       if (closeTimerRef.current) {

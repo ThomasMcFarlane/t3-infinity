@@ -9,7 +9,7 @@ import {
   Pressable,
   useWindowDimensions,
 } from "react-native";
-import { useKeyboardState } from "react-native-keyboard-controller";
+import { KeyboardEvents, useKeyboardState } from "react-native-keyboard-controller";
 import Animated, {
   Easing,
   FadeIn,
@@ -27,6 +27,7 @@ import { PILL_STAGE_DURATION_MS } from "./attention";
 import {
   INITIAL_KEYBOARD_OFFSET,
   computePillOverlayBottom,
+  computePillOverlayMaxHeight,
   reduceKeyboardOffset,
   type KeyboardOffsetState,
 } from "./keyboardOffset";
@@ -100,7 +101,13 @@ export function PillOverlay({
   const { height, width } = useWindowDimensions();
   const controllerKeyboardVisible = useKeyboardState((state) => state.isVisible);
   const controllerKeyboardHeight = useKeyboardState((state) => (state.isVisible ? state.height : 0));
-  const [keyboardOffset, setKeyboardOffset] = useState<KeyboardOffsetState>(INITIAL_KEYBOARD_OFFSET);
+  const [keyboardOffset, setKeyboardOffset] = useState<KeyboardOffsetState>(() =>
+    reduceKeyboardOffset(INITIAL_KEYBOARD_OFFSET, {
+      type: "sync",
+      isVisible: controllerKeyboardVisible,
+      height: controllerKeyboardHeight,
+    }),
+  );
 
   useEffect(() => {
     setKeyboardOffset((prev) =>
@@ -113,15 +120,15 @@ export function PillOverlay({
   }, [controllerKeyboardVisible, controllerKeyboardHeight]);
 
   useEffect(() => {
-    const showListener = (event: { endCoordinates?: { height?: number } }) => {
-      const nextHeight = event?.endCoordinates?.height ?? 0;
+    const showListener = (event: { height?: number }) => {
+      const nextHeight = event?.height ?? 0;
       setKeyboardOffset((prev) => reduceKeyboardOffset(prev, { type: "show", height: nextHeight }));
     };
     const hideListener = () => {
       setKeyboardOffset((prev) => reduceKeyboardOffset(prev, { type: "hide" }));
     };
-    const willShowSub = Keyboard.addListener("keyboardWillShow", showListener);
-    const didShowSub = Keyboard.addListener("keyboardDidShow", showListener);
+    const willShowSub = KeyboardEvents.addListener("keyboardWillShow", showListener);
+    const didShowSub = KeyboardEvents.addListener("keyboardDidShow", showListener);
     const willHideSub = Keyboard.addListener("keyboardWillHide", hideListener);
     const didHideSub = Keyboard.addListener("keyboardDidHide", hideListener);
     return () => {
@@ -149,6 +156,11 @@ export function PillOverlay({
     safeAreaBottom: insets.bottom,
     anchorBottom: anchor.bottom,
     keyboardHeight: keyboard,
+  });
+  const maxHeight = computePillOverlayMaxHeight({
+    windowHeight: height,
+    safeAreaTop: insets.top,
+    bottom,
   });
   const left = Math.max(insets.left, anchor.left);
   const right = Math.max(insets.right, width - anchor.left - anchor.width);
@@ -240,7 +252,7 @@ export function PillOverlay({
           bottom,
           left,
           right,
-          maxHeight: Math.max(0, Math.min(height * 0.8, height - insets.top - bottom - 8)),
+          maxHeight,
         }}
       >
         {children && (
