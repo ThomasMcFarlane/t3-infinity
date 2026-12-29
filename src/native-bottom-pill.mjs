@@ -102,6 +102,20 @@ import {
   subscribeOpenPillItem,
   subscribeTranscriptJump,
 } from "./transcript-cards.mjs";
+import {
+  buildInboxProjectCatalog,
+  filterInboxProjectsByQuery,
+  getInboxFilterStrings,
+  isInboxFilterScope,
+  matchesSelectedProjects,
+  readPersistedInboxFilterLocale,
+  readPersistedInboxProjectFilter,
+  resolveInboxFilterLocale,
+  resolveStrictCanonicalProjectIconUrl,
+  toggleSelectedProjectKey,
+  writePersistedInboxFilterLocale,
+  writePersistedInboxProjectFilter,
+} from "./inbox-project-filter.mjs";
 
 export {
   DEFAULT_DURATION_STOPS_SECS,
@@ -6339,9 +6353,65 @@ export function NativeBottomPill({
 
   const chatKey = context.chatKey ?? null;
   const scope = context.scope ?? "thread";
+  const isInboxPill = isInboxFilterScope(scope);
   const projectKey = context.projectKey ?? null;
   const threadId = context.threadId ?? null;
   const environmentId = context.environmentId ?? null;
+
+  const getInboxFilterStorage = () => {
+    try {
+      if (typeof window !== "undefined" && window.localStorage) return window.localStorage;
+    } catch {
+      // Ignore restricted localStorage access.
+    }
+    return null;
+  };
+  const [inboxSelectedProjects, setInboxSelectedProjects] = useState(() => (
+    isInboxPill ? readPersistedInboxProjectFilter(getInboxFilterStorage()) : []
+  ));
+  const [inboxProjectPopoverOpen, setInboxProjectPopoverOpen] = useState(false);
+  const [inboxProjectSearchQuery, setInboxProjectSearchQuery] = useState("");
+  const [inboxFilterLocale, setInboxFilterLocale] = useState(() => {
+    const browserLocale = typeof globalThis.document?.documentElement?.lang === "string" && globalThis.document.documentElement.lang.trim()
+      ? globalThis.document.documentElement.lang
+      : (typeof globalThis.navigator?.language === "string" ? globalThis.navigator.language : "en-GB");
+    return readPersistedInboxFilterLocale(getInboxFilterStorage(), browserLocale);
+  });
+  const inboxFilterStrings = getInboxFilterStrings(inboxFilterLocale);
+  const inboxSelectedProjectSet = useMemoHook(
+    () => (isInboxPill ? new Set(inboxSelectedProjects) : new Set()),
+    [isInboxPill, inboxSelectedProjects],
+  );
+  const hasActiveInboxProjectFilter = isInboxPill && inboxSelectedProjectSet.size > 0;
+  useEffect(() => {
+    if (!isInboxPill) {
+      setInboxProjectPopoverOpen(false);
+      setInboxProjectSearchQuery("");
+      return;
+    }
+    setInboxSelectedProjects(readPersistedInboxProjectFilter(getInboxFilterStorage()));
+  }, [isInboxPill]);
+  const handleToggleInboxProject = useCallback((projKey, event) => {
+    stopEvent(event);
+    setInboxSelectedProjects((prev) => {
+      const next = toggleSelectedProjectKey(prev, projKey);
+      writePersistedInboxProjectFilter(getInboxFilterStorage(), next);
+      return next;
+    });
+  }, []);
+  const handleClearInboxProjects = useCallback((event) => {
+    stopEvent(event);
+    setInboxSelectedProjects([]);
+    writePersistedInboxProjectFilter(getInboxFilterStorage(), []);
+  }, []);
+  const handleToggleInboxFilterLocale = useCallback((event) => {
+    stopEvent(event);
+    setInboxFilterLocale((prev) => {
+      const next = resolveInboxFilterLocale(prev) === "th" ? "en-GB" : "th";
+      writePersistedInboxFilterLocale(getInboxFilterStorage(), next);
+      return next;
+    });
+  }, []);
 
   const effectiveVoiceDockStore = explicitVoiceDockStore ?? getVoiceDockStore();
   const effectiveAttentionStore = explicitAttentionStore ?? getWidgetAttentionStore();
@@ -9469,6 +9539,87 @@ export function NativeBottomPill({
     [scopedQuestionsAll, effectiveNowMs],
   );
 
+  // Strict canonical owner/repo icon resolver ONLY for the Inbox Projects popover.
+  // Never falls back to bare repo short names so orgA/app never collides with orgB/app.
+  const resolveStrictInboxProjectIconUrl = useCallback((projKey) => {
+    const ctx = contextRef.current ?? EMPTY_CONTEXT;
+    const rawUrl = resolveStrictCanonicalProjectIconUrl(
+      projKey,
+      [serverProjectIcons, ctx?.projectIcons, ctx?.projectIconUrls],
+      (url) => sanitizeProjectIconUrl(url, allowedIconOrigins),
+    );
+    if (!rawUrl || failedIconUrls.has(rawUrl)) return null;
+    if (isMomentoApiIconUrl(rawUrl) && typeof client?.fetchProjectIconDataUri === "function") {
+      if (Object.prototype.hasOwnProperty.call(resolvedIconDataUris, rawUrl)) {
+        const cached = resolvedIconDataUris[rawUrl];
+        if (!cached || failedIconUrls.has(cached)) return null;
+        return cached;
+      }
+      return null;
+    }
+    return rawUrl;
+  }, [serverProjectIcons, context?.projectIcons, context?.projectIconUrls, context?.projectIconsSignature, allowedIconOrigins, failedIconUrls, isMomentoApiIconUrl, client, resolvedIconDataUris]);
+
+  // Inbox-only derived project filter views. Underlying regularQuestions,
+  // momentoApprovals, and enrichedHostApprovals stay unfiltered so sidebar and
+  // thread attention counts are never mutated.
+  const inboxProjectCatalog = useMemoHook(() => {
+    if (!isInboxPill) return EMPTY_LIST;
+    const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+    const entries = [];
+    for (const q of regularQuestions) {
+      entries.push({
+        projectKey: q?.project_key ?? q?.project ?? null,
+        projectName: q?.project_name ?? q?.project_title ?? null,
+        tab: q?.kind === "sign_off" || q?.status === "ready_for_test" ? "ready_for_test" : "input",
+      });
+    }
+    for (const h of enrichedHostApprovals) {
+      entries.push({
+        projectKey: h?.projectKey ?? null,
+        projectName: h?.projectName ?? null,
+        tab: "approval",
+      });
+    }
+    for (const q of momentoApprovals) {
+      const meta = resolveApprovalMetadata(q, currentCtx);
+      entries.push({
+        projectKey: meta?.project?.projectKey ?? q?.project_key ?? q?.project ?? null,
+        projectName: meta?.project?.projectName ?? q?.project_name ?? null,
+        tab: "approval",
+      });
+    }
+    return buildInboxProjectCatalog(entries, {
+      selectedKeys: inboxSelectedProjects,
+      resolveIconUrl: resolveStrictInboxProjectIconUrl,
+      sanitizeIconUrl: (url) => sanitizeProjectIconUrl(url, allowedIconOrigins),
+    });
+  }, [isInboxPill, regularQuestions, enrichedHostApprovals, momentoApprovals, context, inboxSelectedProjects, resolveStrictInboxProjectIconUrl, allowedIconOrigins]);
+
+  const filteredInboxProjectCatalog = useMemoHook(
+    () => filterInboxProjectsByQuery(inboxProjectCatalog, inboxProjectSearchQuery),
+    [inboxProjectCatalog, inboxProjectSearchQuery],
+  );
+
+  const visibleRegularQuestions = useMemoHook(() => {
+    if (!hasActiveInboxProjectFilter) return regularQuestions;
+    return regularQuestions.filter((q) => matchesSelectedProjects(q?.project_key ?? q?.project ?? null, inboxSelectedProjectSet));
+  }, [hasActiveInboxProjectFilter, regularQuestions, inboxSelectedProjectSet]);
+
+  const visibleEnrichedHostApprovals = useMemoHook(() => {
+    if (!hasActiveInboxProjectFilter) return enrichedHostApprovals;
+    return enrichedHostApprovals.filter((h) => matchesSelectedProjects(h?.projectKey ?? null, inboxSelectedProjectSet));
+  }, [hasActiveInboxProjectFilter, enrichedHostApprovals, inboxSelectedProjectSet]);
+
+  const visibleMomentoApprovals = useMemoHook(() => {
+    if (!hasActiveInboxProjectFilter) return momentoApprovals;
+    const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+    return momentoApprovals.filter((q) => {
+      const meta = resolveApprovalMetadata(q, currentCtx);
+      return matchesSelectedProjects(meta?.project?.projectKey ?? q?.project_key ?? q?.project ?? null, inboxSelectedProjectSet);
+    });
+  }, [hasActiveInboxProjectFilter, momentoApprovals, context, inboxSelectedProjectSet]);
+
   // When an open approval crosses its expires_at boundary while the pill is open,
   // immediately clear any corresponding sidebar attention entry so no ghost badge lingers.
   const clearedExpiredApprovalIdsRef = useRef(new Set());
@@ -9673,27 +9824,30 @@ export function NativeBottomPill({
   }
   const workingRows = hostWork.length ? [...hostWork, ...activeTasks] : activeTasks;
 
-  const hostApprovalCount = enrichedHostApprovals.length;
-  const questionCount = regularQuestions.length;
-  const approvalCount = hostApprovalCount + momentoApprovals.length;
+  const hostApprovalCount = visibleEnrichedHostApprovals.length;
+  const questionCount = visibleRegularQuestions.length;
+  const approvalCount = hostApprovalCount + visibleMomentoApprovals.length;
+  const unfilteredQuestionCount = regularQuestions.length;
+  const unfilteredApprovalCount = enrichedHostApprovals.length + momentoApprovals.length;
   const activeCount = activeTasks.length;
   const waitingCount = waitingTasks.length;
   const totalCount = questionCount + approvalCount + activeCount + waitingCount;
-  const hasMomentoItems = questionCount > 0 || momentoApprovals.length > 0 || activeCount > 0 || waitingCount > 0;
+  const unfilteredTotalCount = unfilteredQuestionCount + unfilteredApprovalCount + activeCount + waitingCount;
+  const hasMomentoItems = unfilteredQuestionCount > 0 || momentoApprovals.length > 0 || activeCount > 0 || waitingCount > 0;
   hasMomentoItemsRef.current = hasMomentoItems;
   if (cachedMomentoScopeKeyRef.current === refreshScopeKey) {
     hasCachedMomentoItemsForScopeRef.current = hasMomentoItems;
   }
   const isMomentoUnavailable = Boolean(effectiveLoadError) && !hasMomentoItems;
-  const isDegradedOnly = isMomentoUnavailable && hostApprovalCount === 0 && !isCurrentThreadActive;
-  const isVisible = totalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(effectiveLoadError);
+  const isDegradedOnly = isMomentoUnavailable && enrichedHostApprovals.length === 0 && !isCurrentThreadActive;
+  const isVisible = unfilteredTotalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(effectiveLoadError);
   const effectiveExpanded = isDegradedOnly ? false : expanded;
 
   useEffect(() => {
-    if ((isDegradedOnly || (!totalCount && !isCurrentThreadActive && questionsLoaded)) && expanded) {
+    if ((isDegradedOnly || (!unfilteredTotalCount && !isCurrentThreadActive && questionsLoaded)) && expanded) {
       setExpanded(false);
     }
-  }, [isDegradedOnly, expanded, totalCount, isCurrentThreadActive, questionsLoaded]);
+  }, [isDegradedOnly, expanded, unfilteredTotalCount, isCurrentThreadActive, questionsLoaded]);
 
   // Never let incoming approvals or new questions steal focus/tab away from an
   // already-open popover tab or open question/approval detail (mo-58bvcr).
@@ -10591,6 +10745,8 @@ export function NativeBottomPill({
 
   const handleSelectTab = useCallback((tab, event) => {
     setTaskSelection(null);
+    setInboxProjectPopoverOpen(false);
+    setInboxProjectSearchQuery("");
     stopEvent(event);
     setApprovalError(null);
     if (effectiveExpanded && effectiveTab === tab) {
@@ -10611,6 +10767,8 @@ export function NativeBottomPill({
 
   const handleToggleExpanded = useCallback((event) => {
     setTaskSelection(null);
+    setInboxProjectPopoverOpen(false);
+    setInboxProjectSearchQuery("");
     stopEvent(event);
     setApprovalError(null);
     if (!effectiveExpanded) {
@@ -11617,6 +11775,134 @@ export function NativeBottomPill({
     }, "paused-control")
     : null;
 
+  const renderInboxProjectsHeader = (titleText, visibleCount) => {
+    if (!isInboxPill) return null;
+    const selectedCount = inboxSelectedProjects.length;
+    const toggleLabel = selectedCount > 0
+      ? inboxFilterStrings.projectsButtonCount(selectedCount)
+      : inboxFilterStrings.projectsButton;
+    const clearLabel = selectedCount > 0
+      ? inboxFilterStrings.clearButtonCount(selectedCount)
+      : inboxFilterStrings.clearButton;
+    return jsx("div", {
+      className: "ast-head t3-np-inbox-filter-head",
+      "data-t3-pill-inbox-filter-head": "true",
+      children: [
+        jsx("span", {
+          className: "ast-head-title t3-np-inbox-filter-title",
+          children: `${titleText} (${visibleCount})`,
+        }, "title"),
+        jsx("div", {
+          className: "t3-np-proj-btn-wrap",
+          children: [
+            jsx("button", {
+              type: "button",
+              className: `t3-np-proj-btn${selectedCount > 0 ? " is-active" : ""}${inboxProjectPopoverOpen ? " is-open" : ""}`,
+              "data-t3-pill-project-filter-toggle": "true",
+              "aria-expanded": inboxProjectPopoverOpen ? "true" : "false",
+              "aria-haspopup": "dialog",
+              onClick: (event) => {
+                stopEvent(event);
+                setInboxProjectPopoverOpen((prev) => !prev);
+              },
+              children: [
+                jsx("span", { className: "t3-np-proj-btn-label", children: toggleLabel }, "lbl"),
+                jsx("span", { className: "t3-np-proj-btn-caret", "aria-hidden": "true", children: inboxProjectPopoverOpen ? "▴" : "▾" }, "caret"),
+              ],
+            }, "toggle"),
+            ...(inboxProjectPopoverOpen
+              ? [jsx("div", {
+                className: "t3-np-proj-popover",
+                role: "dialog",
+                "aria-label": inboxFilterStrings.popoverTitle,
+                "data-t3-pill-project-filter-popover": "true",
+                onClick: (event) => stopEvent(event),
+                children: [
+                  jsx("div", {
+                    className: "t3-np-proj-pop-head",
+                    children: [
+                      jsx("span", { className: "t3-np-proj-pop-title", children: inboxFilterStrings.popoverTitle }, "ptitle"),
+                      jsx("div", {
+                        className: "t3-np-proj-pop-actions",
+                        children: [
+                          jsx("button", {
+                            type: "button",
+                            className: "t3-np-proj-lang-btn",
+                            "data-t3-pill-project-filter-lang": "true",
+                            "aria-label": inboxFilterStrings.languageToggleAria,
+                            onClick: handleToggleInboxFilterLocale,
+                            children: inboxFilterStrings.languageToggle,
+                          }, "lang"),
+                          jsx("button", {
+                            type: "button",
+                            className: "t3-np-proj-clear-btn",
+                            "data-t3-pill-project-filter-clear": "true",
+                            disabled: selectedCount === 0,
+                            onClick: handleClearInboxProjects,
+                            children: clearLabel,
+                          }, "clear"),
+                        ],
+                      }, "pactions"),
+                    ],
+                  }, "phead"),
+                  jsx("input", {
+                    type: "search",
+                    className: "t3-np-proj-search",
+                    "data-t3-pill-project-filter-search": "true",
+                    placeholder: inboxFilterStrings.searchPlaceholder,
+                    "aria-label": inboxFilterStrings.searchAriaLabel,
+                    value: inboxProjectSearchQuery,
+                    onInput: (event) => setInboxProjectSearchQuery(event?.target?.value ?? ""),
+                    onChange: (event) => setInboxProjectSearchQuery(event?.target?.value ?? ""),
+                    onKeyDown: (event) => {
+                      if (event?.key === "Escape") {
+                        stopEvent(event);
+                        setInboxProjectPopoverOpen(false);
+                      }
+                    },
+                  }, "psearch"),
+                  jsx("div", {
+                    className: "t3-np-proj-list",
+                    "data-t3-pill-project-filter-list": "true",
+                    children: filteredInboxProjectCatalog.length === 0
+                      ? jsx("div", {
+                        className: "t3-np-proj-empty",
+                        children: inboxProjectCatalog.length === 0
+                          ? inboxFilterStrings.noProjects
+                          : inboxFilterStrings.noMatches,
+                      }, "empty")
+                      : filteredInboxProjectCatalog.map((entry) => jsx("label", {
+                        className: `t3-np-proj-row${entry.selected ? " is-selected" : ""}`,
+                        "data-t3-pill-project-filter-option": entry.canonicalKey,
+                        title: entry.displayKey,
+                        children: [
+                          jsx("input", {
+                            type: "checkbox",
+                            className: "t3-np-proj-check",
+                            checked: entry.selected,
+                            "data-t3-pill-project-filter-checkbox": entry.canonicalKey,
+                            onChange: (event) => handleToggleInboxProject(entry.canonicalKey, event),
+                          }, "chk"),
+                          renderProjectIcon(jsx, {
+                            projectKey: entry.displayKey,
+                            iconUrl: entry.iconUrl,
+                            allowedIconOrigins,
+                            onIconError: handleProjectIconError,
+                          }, "ico"),
+                          jsx("span", { className: "t3-np-proj-label", children: entry.displayKey }, "lbl"),
+                          jsx("span", { className: "t3-np-proj-count", children: String(entry.count) }, "cnt"),
+                        ],
+                      }, entry.canonicalKey)),
+                  }, "plist"),
+                ],
+              }, "popover")]
+              : []),
+          ],
+        }, "btn-wrap"),
+      ],
+    }, "inbox-filter-head");
+  };
+
   /* ---- Render Expanded Panel Content ---- */
   let panelChildren = null;
   if (!visuallyClosed) {
@@ -11663,17 +11949,24 @@ export function NativeBottomPill({
         }, "task"),
       ];
     } else if (renderTab === "input") {
-      if (regularQuestions.length === 0) {
+      if (visibleRegularQuestions.length === 0) {
         panelChildren = [
-          jsx("div", { className: "ast-empty", children: "No open questions in this scope." }, "q-empty"),
+          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.promptsLabel, 0)] : []),
+          jsx("div", {
+            className: "ast-empty",
+            children: hasActiveInboxProjectFilter
+              ? inboxFilterStrings.emptyFiltered
+              : "No open questions in this scope.",
+          }, "q-empty"),
         ];
       } else if (!selectedInputQuestion) {
         /* COMPACT QUESTION LIST FIRST (1:1 Momento /embed/pinned-feed parity) */
         panelChildren = [
+          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.promptsLabel, visibleRegularQuestions.length)] : []),
           jsx("div", {
             className: "ast-list",
             "data-t3-pill-questions-list": "true",
-            children: regularQuestions.map((question) => {
+            children: visibleRegularQuestions.map((question) => {
               const qPrompts = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
               const promptCount = Math.max(1, qPrompts.length);
               const threadTarget = resolveQuestionThreadTarget(question);
@@ -12655,11 +12948,17 @@ export function NativeBottomPill({
         ];
       }
     } else if (renderTab === "approval") {
-      const hostItems = enrichedHostApprovals;
-      const totalApprovalCards = hostItems.length + momentoApprovals.length;
+      const hostItems = visibleEnrichedHostApprovals;
+      const totalApprovalCards = hostItems.length + visibleMomentoApprovals.length;
       if (totalApprovalCards === 0) {
         panelChildren = [
-          jsx("div", { className: "ast-empty", children: "No pending approvals in this scope." }, "a-empty"),
+          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.approvalsLabel, 0)] : []),
+          jsx("div", {
+            className: "ast-empty",
+            children: hasActiveInboxProjectFilter
+              ? inboxFilterStrings.emptyFiltered
+              : "No pending approvals in this scope.",
+          }, "a-empty"),
         ];
       } else if (!selectedApprovalEntry) {
         /* COMPACT APPROVAL LIST FIRST (binding universal list-first rule across all pill tabs) */
@@ -12733,7 +13032,7 @@ export function NativeBottomPill({
           }, entryKey);
         });
 
-        const momentoRows = momentoApprovals.map((q) => {
+        const momentoRows = visibleMomentoApprovals.map((q) => {
           const entryKey = `momento:${q.id}`;
           const cardTitle = q.approval?.title || q.title || "Approval required";
           const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
@@ -12795,6 +13094,7 @@ export function NativeBottomPill({
         });
 
         panelChildren = [
+          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.approvalsLabel, totalApprovalCards)] : []),
           ...(errorMessage
             ? [jsx("div", { className: "ast-qerror", role: "alert", children: errorMessage }, "a-err")]
             : []),
@@ -13885,8 +14185,8 @@ export function NativeBottomPill({
 
   const hasRunning = isCurrentThreadActive || (!isMomentoUnavailable && activeCount > 0);
   const hasWaiting = !isMomentoUnavailable && waitingCount > 0;
-  const hasInput = !isMomentoUnavailable && questionCount > 0;
-  const hasApproval = approvalCount > 0;
+  const hasInput = !isMomentoUnavailable && (questionCount > 0 || (hasActiveInboxProjectFilter && unfilteredQuestionCount > 0));
+  const hasApproval = approvalCount > 0 || (hasActiveInboxProjectFilter && unfilteredApprovalCount > 0);
   const hasExtra = hasWaiting || hasInput || hasApproval;
 
   const tabItems = [];

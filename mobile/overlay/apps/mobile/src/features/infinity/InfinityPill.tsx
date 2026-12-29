@@ -40,6 +40,20 @@ import {
 } from "./attention";
 import { Choice, QuestionDetail, expired } from "./QuestionDetail";
 import { PillBar, titles } from "./PillBar";
+import { InboxProjectsButton, InboxProjectsPicker } from "./InboxProjectsPicker";
+import {
+  buildInboxProjectCatalog,
+  filterInboxProjectsByQuery,
+  getInboxFilterStrings,
+  isInboxFilterScope,
+  matchesSelectedProjects,
+  readPersistedInboxFilterLocale,
+  readPersistedInboxProjectFilter,
+  resolveInboxFilterLocale,
+  toggleSelectedProjectKey,
+  writePersistedInboxFilterLocale,
+  writePersistedInboxProjectFilter,
+} from "./inbox-project-filter.mjs";
 
 type RequestCard = { id: string; title: string; detail: ReactNode };
 type Props = {
@@ -58,6 +72,7 @@ type Props = {
   approvals?: RequestCard[];
   bottom?: number;
   onOpenThread: (params: { environmentId: string; threadId: string }) => void;
+  projectIcons?: Record<string, string | null | undefined>;
 };
 type Item = Row & { task?: Task; question?: Question; detail?: ReactNode };
 const seenKey = "infinity.attention.seen";
@@ -109,6 +124,20 @@ export function InfinityPill(props: Props) {
   const [showReason, setShowReason] = useState(false);
   const [drawer, setDrawer] = useState<Drawer>(null);
   const [latchedWorking, setLatchedWorking] = useState<ThreadWorkingLatch>({ key: null });
+  const [showProjectPicker, setShowProjectPicker] = useState(false);
+  const [projectSearchQuery, setProjectSearchQuery] = useState("");
+  const [selectedProjects, setSelectedProjects] = useState<string[]>(() =>
+    readPersistedInboxProjectFilter(Storage),
+  );
+  const [filterLocale, setFilterLocale] = useState<"en-GB" | "th">(() => {
+    let deviceLocale: string | null = null;
+    try {
+      deviceLocale = Intl.DateTimeFormat().resolvedOptions().locale ?? null;
+    } catch {
+      deviceLocale = null;
+    }
+    return readPersistedInboxFilterLocale(Storage, deviceLocale);
+  });
   const root = useRef<ViewInstance>(null);
   const [anchor, setAnchor] = useState<Anchor>();
   const [seen, setSeen] = useState<Seen>(() => JSON.parse(Storage.getItemSync(seenKey) ?? "{}"));
@@ -123,6 +152,10 @@ export function InfinityPill(props: Props) {
     setShowFilters(false);
     setShowReason(false);
   }, [threadKey]);
+  useEffect(() => {
+    setShowProjectPicker(false);
+    setProjectSearchQuery("");
+  }, [threadKey, props.scope]);
   useEffect(() => {
     setLatchedWorking((prev) => {
       const next = latchWorkingIdentity(prev, {
@@ -149,6 +182,10 @@ export function InfinityPill(props: Props) {
     ? props.startedAt || (latchedWorking.key === threadKey ? latchedWorking.startedAt : undefined)
     : undefined;
   const widgetScope = deriveWidgetScope({ scope: props.scope, threadTitle: props.threadTitle });
+  const isInboxPill = isInboxFilterScope(widgetScope);
+  const filterStrings = getInboxFilterStrings(filterLocale);
+  const activeSelectedProjects = isInboxPill ? selectedProjects : [];
+  const hasActiveProjectFilter = isInboxPill && activeSelectedProjects.length > 0;
   const project =
     resolveProjectKey({ ...props, scope: widgetScope }) ?? "T3";
   const rows: Item[] = [];
@@ -199,20 +236,77 @@ export function InfinityPill(props: Props) {
       project,
       revision: props.startedAt ?? "running",
     });
+  const unfilteredCounts = { own: 0, waiting: 0, input: 0, approval: 0 };
+  for (const row of rows) unfilteredCounts[row.tab]++;
+  const projectCatalog = isInboxPill
+    ? buildInboxProjectCatalog(
+        rows
+          .filter((row) => row.tab === "input" || row.tab === "approval")
+          .map((row) => ({
+            projectKey: row.project,
+            tab: row.tab,
+          })),
+        {
+          selectedKeys: activeSelectedProjects,
+          iconSources: props.projectIcons ? [props.projectIcons] : [],
+        },
+      )
+    : [];
+  const filteredCatalog = isInboxPill
+    ? filterInboxProjectsByQuery(projectCatalog, projectSearchQuery)
+    : [];
+  const displayRows = hasActiveProjectFilter
+    ? rows.filter((row) => {
+        if (row.tab !== "input" && row.tab !== "approval") return true;
+        return matchesSelectedProjects(row.project, activeSelectedProjects);
+      })
+    : rows;
   const counts = { own: 0, waiting: 0, input: 0, approval: 0 };
-  for (const row of rows) counts[row.tab]++;
+  for (const row of displayRows) counts[row.tab]++;
   const anchored = focused && anchor?.windowWidth === width && anchor.windowHeight === height;
-  const current = anchored ? reconcile(drawer, rows) : null;
+  const rawReconciled = anchored ? reconcile(drawer, displayRows) : null;
+  const current =
+    rawReconciled ??
+    (anchored &&
+    hasActiveProjectFilter &&
+    drawer &&
+    (drawer.tab === "input" || drawer.tab === "approval") &&
+    unfilteredCounts[drawer.tab] > 0
+      ? { tab: drawer.tab }
+      : null);
   const pauseVisible = Boolean(anchored && paused && showReason);
   const overlay = Boolean(current || pauseVisible);
   if (current !== drawer) setDrawer(current);
   if (showReason && !pauseVisible) setShowReason(false);
   if (!rows.length && !paused && !voiceDock) return null;
-  const visible = current ? rows.filter((row) => row.tab === current.tab) : [];
+  const visible = current ? displayRows.filter((row) => row.tab === current.tab) : [];
   const selected = visible.find((row) => row.id === current?.selected);
   const selectedIndex = selected ? visible.findIndex((row) => row.id === selected.id) : -1;
+  const showInboxFilterHeader = Boolean(
+    isInboxPill && current && !selected && (current.tab === "input" || current.tab === "approval"),
+  );
+  const toggleInboxProject = (canonicalKey: string) => {
+    setSelectedProjects((prev) => {
+      const next = toggleSelectedProjectKey(prev, canonicalKey);
+      writePersistedInboxProjectFilter(Storage, next);
+      return next;
+    });
+  };
+  const clearInboxProjects = () => {
+    setSelectedProjects([]);
+    writePersistedInboxProjectFilter(Storage, []);
+  };
+  const toggleInboxLocale = () => {
+    setFilterLocale((prev) => {
+      const next = resolveInboxFilterLocale(prev) === "th" ? "en-GB" : "th";
+      writePersistedInboxFilterLocale(Storage, next);
+      return next;
+    });
+  };
   const close = () => {
     setShowReason(false);
+    setShowProjectPicker(false);
+    setProjectSearchQuery("");
     Keyboard.dismiss();
     setDrawer(null);
   };
@@ -288,7 +382,11 @@ export function InfinityPill(props: Props) {
       voiceDock={voiceDock}
       pauseVisible={pauseVisible}
       current={current?.tab}
-      select={(tab) => show(selectTab(current, tab))}
+      select={(tab) => {
+        setShowProjectPicker(false);
+        setProjectSearchQuery("");
+        show(selectTab(current, tab));
+      }}
       onPause={paused ? () => withAnchor(() => setShowReason(!pauseVisible)) : undefined}
     />
   );
@@ -379,6 +477,18 @@ export function InfinityPill(props: Props) {
                     </Text>
                   </View>
                 )}
+                {showInboxFilterHeader && (
+                  <InboxProjectsButton
+                    label={
+                      activeSelectedProjects.length > 0
+                        ? filterStrings.projectsButtonCount(activeSelectedProjects.length)
+                        : filterStrings.projectsButton
+                    }
+                    active={activeSelectedProjects.length > 0}
+                    open={showProjectPicker}
+                    onPress={() => setShowProjectPicker((prev) => !prev)}
+                  />
+                )}
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Close"
@@ -388,6 +498,20 @@ export function InfinityPill(props: Props) {
                   <CloseIcon color={mutedColor} />
                 </Pressable>
               </View>
+              {showInboxFilterHeader && showProjectPicker && (
+                <InboxProjectsPicker
+                  strings={filterStrings}
+                  selectedCount={activeSelectedProjects.length}
+                  searchQuery={projectSearchQuery}
+                  onSearchChange={setProjectSearchQuery}
+                  projects={filteredCatalog}
+                  totalProjectCount={projectCatalog.length}
+                  onToggleProject={toggleInboxProject}
+                  onClear={clearInboxProjects}
+                  onToggleLanguage={toggleInboxLocale}
+                  onClose={() => setShowProjectPicker(false)}
+                />
+              )}
               <ScrollView
                 key={selected?.id ?? current.tab}
                 keyboardShouldPersistTaps="handled"
@@ -478,6 +602,16 @@ export function InfinityPill(props: Props) {
                       </Pressable>
                     );
                   })
+                ) : hasActiveProjectFilter && (current.tab === "input" || current.tab === "approval") ? (
+                  <View className="min-w-0 items-center gap-2 px-3 py-4">
+                    <Text className="text-center text-xs text-foreground-muted">
+                      {filterStrings.emptyFiltered}
+                    </Text>
+                    <Choice
+                      label={filterStrings.clearButtonCount(activeSelectedProjects.length)}
+                      onPress={clearInboxProjects}
+                    />
+                  </View>
                 ) : null}
               </ScrollView>
             </ThreadLink.Provider>
