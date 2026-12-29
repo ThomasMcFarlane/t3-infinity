@@ -64,8 +64,9 @@ export async function prefetchMomentoFeed(context: Partial<Context>, signal?: Ab
     environmentId: fullContext.environmentId,
     threadId: fullContext.threadId,
   });
-  const data = await client.loadPinnedFeedData(fullContext, signal);
-  if (signal?.aborted) return undefined;
+  const effectiveSignal = signal ?? new AbortController().signal;
+  const data = await client.loadPinnedFeedData(fullContext, effectiveSignal);
+  if (effectiveSignal.aborted) return undefined;
   inbox.setFeed(feedKey, data);
   return data;
 }
