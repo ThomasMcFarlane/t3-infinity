@@ -48,9 +48,9 @@ export interface InboxProjectFilterItemInput {
 }
 
 export interface InboxProjectFilterStorage {
-  getItem?: (key: string) => string | null | undefined;
-  setItem?: (key: string, value: string) => void;
-  removeItem?: (key: string) => void;
+  getItem?: (key: string) => string | null | undefined | Promise<string | null | undefined>;
+  setItem?: (key: string, value: string) => void | Promise<void>;
+  removeItem?: (key: string) => void | Promise<void>;
   getItemSync?: (key: string) => string | null | undefined;
   setItemSync?: (key: string, value: string) => void;
   removeItemSync?: (key: string) => void;
