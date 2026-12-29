@@ -238,7 +238,7 @@ test("mo-xexe5i: QuestionMedia preserves natural aspect ratio and supports tap-t
   assert.match(mediaSrc, /Image\.getSize/);
   assert.match(mediaSrc, /aspectRatio: ratio/);
   assert.match(mediaSrc, /<Modal/);
-  assert.match(mediaSrc, /Expand image preview/);
+  assert.match(mediaSrc, /galleryOpenAria/);
 });
 
 test("mo-xexe5i: approval label lookups are prototype-safe for __proto__, constructor, and toString", () => {
