@@ -179,6 +179,7 @@ export function PillBar({
   activity,
   startedAt,
   expanded,
+  joined = false,
   toggle,
   onPause,
   voiceDock,
@@ -188,6 +189,7 @@ export function PillBar({
   current?: Tab;
   select: (tab: Tab) => void;
   expanded: boolean;
+  joined?: boolean;
   toggle?: () => void;
   voiceDock?: ReactNode;
   pauseVisible: boolean;
@@ -202,6 +204,10 @@ export function PillBar({
   const button = compact ? "min-h-9 min-w-8" : "min-h-9 min-w-10";
   const yellow = dark ? "#facc15" : "#855600";
   const ownSelected = expanded && current === "own";
+  const segmentRadius = joined ? "rounded-lg" : "rounded-full";
+  const containerClassName = joined
+    ? "w-full max-w-full min-w-0 shrink-0 self-stretch flex-row items-center justify-center gap-0.5 overflow-hidden rounded-t-none rounded-b-2xl border border-input-border bg-grouped-card px-1.5 py-1"
+    : "max-w-full min-w-0 shrink-0 self-center flex-row items-center justify-center gap-0.5 overflow-hidden rounded-full border border-input-border bg-grouped-card px-1.5 py-1";
   const tabTitle = (tab: Tab) =>
     tab === "own"
       ? pillCopy.tabRunning
@@ -213,7 +219,7 @@ export function PillBar({
             ? pillCopy.tabQuestions
             : pillCopy.tabApprovals;
   return (
-    <View className="max-w-full min-w-0 shrink-0 self-center flex-row items-center justify-center gap-0.5 overflow-hidden rounded-full border border-input-border bg-grouped-card px-1.5 py-1">
+    <View className={containerClassName}>
       {counts.own > 0 && (
         <Pressable
           accessibilityRole="tab"
@@ -221,8 +227,8 @@ export function PillBar({
           accessibilityState={{ selected: ownSelected }}
           onPress={() => select("own")}
           className={compact
-            ? "min-h-9 min-w-0 shrink flex-row items-center rounded-full px-1.5"
-            : "min-h-9 min-w-0 shrink flex-row items-center gap-1.5 rounded-full px-2.5"}
+            ? `min-h-9 min-w-0 shrink flex-row items-center ${segmentRadius} px-1.5`
+            : `min-h-9 min-w-0 shrink flex-row items-center gap-1.5 ${segmentRadius} px-2.5`}
           style={ownSelected ? activeSegmentStyle("own", dark, highlight) : undefined}
         >
           <ActivityLabel
@@ -246,7 +252,7 @@ export function PillBar({
             accessibilityLabel={label}
             accessibilityState={{ selected }}
             onPress={() => select(tab)}
-            className={`${button} flex-row items-center justify-center rounded-full ${compact ? "gap-0.5 px-1.5" : "gap-1 px-2.5"}`}
+            className={`${button} flex-row items-center justify-center ${segmentRadius} ${compact ? "gap-0.5 px-1.5" : "gap-1 px-2.5"}`}
             style={selected ? activeSegmentStyle(tab, dark, highlight) : undefined}
           >
             <SymbolIcon tab={tab} />
