@@ -441,7 +441,9 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [reason, setReason] = useState(() => (isApprovalQuestion(q) ? readApprovalReasonDraft(q) : ""));
   const reasonRef = useRef(reason);
-  reasonRef.current = reason;
+  useEffect(() => {
+    reasonRef.current = reason;
+  }, [reason]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
