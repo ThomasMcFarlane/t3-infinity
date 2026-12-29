@@ -6173,6 +6173,7 @@ export function nextPillChoreographyStage(stage, direction) {
     return "opening-x";
   }
   if (direction === "close") {
+    if (stage === "opening-x") return "closing-x";
     if (stage === "closing-y") return "closing-x";
     if (stage === "closing-x") return "closed";
     return "closing-y";
@@ -8072,6 +8073,11 @@ export function NativeBottomPill({
   const lockPreCloseHeight = useCallback(() => {
     const shell = shellRef.current;
     if (!shell) return 0;
+    if (motionStage === "opening-x") {
+      shell.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
+      return 0;
+    }
     const measured = measureOpenPanelHeight();
     const height = measured > 0 ? measured : lastOpenPanelHeightRef.current;
     if (height > 0) {
@@ -8079,7 +8085,7 @@ export function NativeBottomPill({
       shell.style?.setProperty?.("--ast-collapse-height", `${height}px`);
     }
     return height;
-  }, [measureOpenPanelHeight]);
+  }, [measureOpenPanelHeight, motionStage]);
 
   const recordResolvedCardStatus = useCallback((id, status, entryKey = null) => {
     if (!status) return;
@@ -8152,6 +8158,7 @@ export function NativeBottomPill({
       cachedMomentoScopeKeyRef.current = null;
       hasCachedMomentoItemsForScopeRef.current = false;
       skipNextTransitionRef.current = false;
+      prevExpandedRef.current = false;
       lockedOpenTabRef.current = null;
       lastOpenTabRef.current = null;
       lastOpenIsWideRef.current = false;
@@ -11140,6 +11147,25 @@ export function NativeBottomPill({
         setIsCollapsing(false);
         setMotionStage("closed");
         return undefined;
+      }
+      if (motionStage === "opening-x") {
+        // Panel has not expanded vertically yet; skip closing-y so we never
+        // lock natural height or flash the panel at full opacity (mo-3k8x96).
+        shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+        lastOpenPanelHeightRef.current = 0;
+        setIsCollapsing(true);
+        setMotionStage("closing-x");
+        motionTimerRef.current = setTimeout(() => {
+          motionTimerRef.current = null;
+          setIsCollapsing(false);
+          setMotionStage("closed");
+        }, PILL_STAGE_DURATION_MS);
+        return () => {
+          if (motionTimerRef.current != null) {
+            clearTimeout(motionTimerRef.current);
+            motionTimerRef.current = null;
+          }
+        };
       }
       // Lock the panel's pre-close rendered height (captured synchronously before
       // .is-collapsing applied, falling back to the live open height ref) so

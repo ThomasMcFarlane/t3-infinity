@@ -56,7 +56,7 @@ test("mo-3k8x96: Desktop nextPillChoreographyStage enforces open (X->Y) and clos
   assert.equal(nextPillChoreographyStage("closing-x", "close"), "closed");
 
   // Mid-flight rapid toggles reverse cleanly
-  assert.equal(nextPillChoreographyStage("opening-x", "close"), "closing-y");
+  assert.equal(nextPillChoreographyStage("opening-x", "close"), "closing-x");
   assert.equal(nextPillChoreographyStage("closing-y", "open"), "opening-x");
   assert.equal(nextPillChoreographyStage("closing-x", "open"), "opening-x");
 });
@@ -115,6 +115,7 @@ test("mo-3k8x96: Desktop thread switch resets choreography cleanly without leavi
     /if\s*\(prevChatKeyRef\.current\s*!==\s*chatKey\)\s*\{([\s\S]*?)setFeedState\(EMPTY_FEED_STATE\);/,
   )?.[1] ?? "";
   assert.match(threadSwitchBlock, /skipNextTransitionRef\.current\s*=\s*false;/);
+  assert.match(threadSwitchBlock, /prevExpandedRef\.current\s*=\s*false;/);
   assert.doesNotMatch(threadSwitchBlock, /skipNextTransitionRef\.current\s*=\s*true;/);
 });
 
@@ -576,6 +577,153 @@ test("mo-3k8x96: Thread switch clears in-flight close animation and locked heigh
     assert.equal(switched.props["data-pill-stage"], "closed");
     assert.equal(shell.getCollapseHeight(), "");
     assert.equal(switched.props.className.includes("is-collapsing"), false);
+  } finally {
+    cleanup();
+  }
+});
+
+test("mo-3k8x96: Thread switch while pill is fully open stays closed without running closing-y or .is-collapsing", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { NativeBottomPill, PILL_STAGE_DURATION_MS } = await import("../src/native-bottom-pill.mjs");
+  const { React, reset, flushLayout, flushPassive, cleanup } = makeChoreographyReact();
+
+  const shell = makeMockShell((className) => (className.includes("is-wide") ? 333 : 208));
+  let tree = null;
+  const renderThread = (chatKey, questions, overrides = {}) => {
+    reset();
+    tree = NativeBottomPill({
+      React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      context: {
+        chatKey,
+        threadId: chatKey.split(":").pop(),
+        environmentId: "hq0",
+        scope: "thread",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+      },
+      disableLiveUpdates: true,
+      initialQuestions: questions,
+      initialIssues: [],
+      ...overrides,
+    });
+    const node = findNode(tree, (n) => n.props?.className?.includes?.("ast-shell"));
+    if (node) shell.syncFromVNode(node);
+    return node;
+  };
+  const commitThread = (chatKey, questions, overrides = {}) => {
+    const node = renderThread(chatKey, questions, overrides);
+    flushLayout();
+    flushPassive();
+    return node;
+  };
+
+  try {
+    const qA = [makeQuestion("qa-open-1", 1, "hq0:thread-open-a")];
+    const qB = [makeQuestion("qb-open-1", 2, "hq0:thread-open-b")];
+
+    commitThread("hq0:thread-open-a", qA);
+    const tabA = findNode(tree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+    assert.ok(tabA, "input tab must render on thread A");
+    tabA.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+    commitThread("hq0:thread-open-a", qA);
+    t.mock.timers.tick(PILL_STAGE_DURATION_MS);
+    commitThread("hq0:thread-open-a", qA);
+    t.mock.timers.tick(PILL_STAGE_DURATION_MS);
+    const openShellA = commitThread("hq0:thread-open-a", qA);
+    assert.equal(openShellA.props["data-pill-stage"], "open", "pill must be fully open before thread switch");
+
+    // Switch to thread B while fully open (voiceDockActive keeps shell mounted across switch).
+    renderThread("hq0:thread-open-b", qB, { voiceDockActive: true });
+    flushLayout();
+    flushPassive();
+
+    // Subsequent render + layout/passive flush after the reset effect ran must stay closed.
+    const afterReset = renderThread("hq0:thread-open-b", qB, { voiceDockActive: true });
+    assert.ok(afterReset, "thread B shell should remain mounted");
+    assert.equal(afterReset.props["data-pill-stage"], "closed");
+    assert.equal(afterReset.props.className.includes("is-collapsing"), false);
+    assert.equal(afterReset.props.className.includes("is-closing-y"), false);
+    assert.equal(shell.getCollapseHeight(), "");
+
+    flushLayout();
+    flushPassive();
+    const settled = renderThread("hq0:thread-open-b", qB, { voiceDockActive: true });
+    assert.equal(settled.props["data-pill-stage"], "closed");
+    assert.equal(settled.props.className.includes("is-collapsing"), false);
+    assert.equal(settled.props.className.includes("is-closing-y"), false);
+    assert.equal(shell.getCollapseHeight(), "");
+    assert.equal(findNode(tree, (n) => n.props?.["data-t3-pill-popover"] === "true"), null);
+  } finally {
+    cleanup();
+  }
+});
+
+test("mo-3k8x96: Double-toggle close during opening-x skips closing-y and never sets --ast-collapse-height", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { NativeBottomPill, PILL_STAGE_DURATION_MS } = await import("../src/native-bottom-pill.mjs");
+  const { React, reset, flushLayout, flushPassive, cleanup } = makeChoreographyReact();
+
+  const shell = makeMockShell((className) => (className.includes("is-wide") ? 333 : 208));
+  const baseProps = {
+    React,
+    jsx,
+    momentoOrigin: "https://momento.dynacom.dev",
+    context: {
+      chatKey: "hq0:thread-rapid-toggle",
+      threadId: "thread-rapid-toggle",
+      environmentId: "hq0",
+      scope: "thread",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+    },
+    disableLiveUpdates: true,
+    initialQuestions: [makeQuestion("q-rapid-1", 1, "hq0:thread-rapid-toggle")],
+    initialIssues: [],
+  };
+
+  let tree = null;
+  const render = () => {
+    reset();
+    tree = NativeBottomPill(baseProps);
+    const node = findNode(tree, (n) => n.props?.className?.includes?.("ast-shell"));
+    if (node) shell.syncFromVNode(node);
+    return node;
+  };
+  const commit = () => {
+    const node = render();
+    flushLayout();
+    flushPassive();
+    return node;
+  };
+
+  try {
+    commit();
+    const openTab = findNode(tree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+    assert.ok(openTab, "input tab must render");
+    openTab.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+    commit();
+    const openingXShell = render();
+    assert.equal(openingXShell.props["data-pill-stage"], "opening-x");
+
+    // Advance 40ms (still within opening-x before the 120ms vertical expand starts).
+    t.mock.timers.tick(40);
+    const closeTab = findNode(tree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+    closeTab.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+    assert.equal(shell.getCollapseHeight(), "", "must NOT lock --ast-collapse-height when closing during opening-x");
+
+    render();
+    flushLayout();
+    flushPassive();
+    const closingShell = render();
+    assert.equal(closingShell.props["data-pill-stage"], "closing-x", "must skip closing-y and enter closing-x directly");
+    assert.equal(closingShell.props.className.includes("is-closing-x"), true);
+    assert.equal(closingShell.props.className.includes("is-closing-y"), false);
+    assert.equal(shell.getCollapseHeight(), "", "--ast-collapse-height must remain unset during closing-x");
+
+    t.mock.timers.tick(PILL_STAGE_DURATION_MS);
+    const closedShell = commit();
+    assert.equal(closedShell.props["data-pill-stage"], "closed");
+    assert.equal(shell.getCollapseHeight(), "");
   } finally {
     cleanup();
   }
