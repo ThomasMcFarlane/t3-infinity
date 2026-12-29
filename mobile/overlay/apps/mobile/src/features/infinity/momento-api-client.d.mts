@@ -91,6 +91,7 @@ export interface Context {
 }
 export function createMomentoApiClient(options: { origin: string; fetchImpl: unknown }): {
   origin: string;
+  fetchProjectIconDataUri(rawUrl: string, signal?: AbortSignal): Promise<string | null>;
   fetchAttachmentBlob(
     url: string,
     options: { kind: Media["kind"]; signal: AbortSignal },

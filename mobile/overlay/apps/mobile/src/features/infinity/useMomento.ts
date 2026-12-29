@@ -1,6 +1,6 @@
 import { useIsFocused } from "@react-navigation/native";
 import { fetch as nativeFetch } from "expo/fetch";
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { AppState } from "react-native";
 import { useThreadShells } from "../../state/entities";
 import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
@@ -54,6 +54,43 @@ export const setMomentoFeed = inbox.setFeed;
 export const clearMomentoFeeds = inbox.clearFeeds;
 export const isMomentoFeedStale = inbox.isFeedStale;
 export { makeFeedScopeKey };
+
+const ICON_FETCH_CONCURRENCY = 4;
+const MAX_ICON_CACHE_ENTRIES = 64;
+const MAX_ICON_ATTEMPTED_ENTRIES = 128;
+
+export function isMomentoApiIconUrl(url: unknown, baseOrigin: string = origin): boolean {
+  if (typeof url !== "string") return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("/api/")) return true;
+  try {
+    const base = new URL(baseOrigin);
+    const parsed = new URL(trimmed);
+    return parsed.origin === base.origin && parsed.pathname.startsWith("/api/");
+  } catch {
+    return false;
+  }
+}
+
+function resolveRawIconUri(rawUrl: unknown, baseOrigin: string): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//") || /[\u0000-\u001f\u007f\\\s]/.test(trimmed)) return null;
+    try {
+      const base = new URL(baseOrigin);
+      if (base.protocol !== "https:") return null;
+      const resolved = new URL(trimmed, base.origin);
+      if (resolved.origin !== base.origin || resolved.username || resolved.password) return null;
+      return resolved.href;
+    } catch {
+      return null;
+    }
+  }
+  return trimmed;
+}
 
 function isAuthError(error: unknown): boolean {
   const status = error && typeof error === "object" && "status" in error ? error.status : null;
@@ -258,29 +295,11 @@ export function useMomento({
     hostDescendantThreadKeys,
     feedKey,
   ]);
-  const projectIcons = useMemo(() => {
+  const rawProjectIcons = useMemo(() => {
     const map: Record<string, string> = {};
-    const resolveIconUri = (rawUrl?: string | null): string | null => {
-      if (typeof rawUrl !== "string") return null;
-      const trimmed = rawUrl.trim();
-      if (!trimmed) return null;
-      if (trimmed.startsWith("/")) {
-        if (trimmed.startsWith("//") || /[\u0000-\u001f\u007f\\\s]/.test(trimmed)) return null;
-        try {
-          const base = new URL(origin);
-          if (base.protocol !== "https:") return null;
-          const resolved = new URL(trimmed, base.origin);
-          if (resolved.origin !== base.origin || resolved.username || resolved.password) return null;
-          return resolved.href;
-        } catch {
-          return null;
-        }
-      }
-      return trimmed;
-    };
     const addIcon = (key?: string | null, url?: string | null) => {
       if (typeof key !== "string" || !key.trim()) return;
-      const resolvedUrl = resolveIconUri(url);
+      const resolvedUrl = resolveRawIconUri(url, origin);
       if (!resolvedUrl) return;
       if (!Object.prototype.hasOwnProperty.call(map, key.trim())) {
         map[key.trim()] = resolvedUrl;
@@ -302,5 +321,115 @@ export function useMomento({
     }
     return map;
   }, [snapshot.questions, feed]);
+  const [resolvedIconDataUris, setResolvedIconDataUris] = useState<Record<string, string | null>>({});
+  const fetchedIconAttemptedRef = useRef<Set<string>>(new Set());
+  const wasAuthErrorRef = useRef(false);
+  const currentIsAuthError = isAuthError(snapshot.error);
+  useEffect(() => {
+    if (currentIsAuthError && !wasAuthErrorRef.current) {
+      fetchedIconAttemptedRef.current.clear();
+      setResolvedIconDataUris((prev) => (Object.keys(prev).length ? {} : prev));
+    }
+    wasAuthErrorRef.current = currentIsAuthError;
+  }, [currentIsAuthError]);
+  const neededApiIconUrlsSig = useMemo(() => {
+    const urls = new Set<string>();
+    for (const rawUrl of Object.values(rawProjectIcons)) {
+      if (isMomentoApiIconUrl(rawUrl, origin)) urls.add(rawUrl);
+    }
+    return [...urls].sort().join("\0");
+  }, [rawProjectIcons]);
+  useEffect(() => {
+    if (!focused || currentIsAuthError || !neededApiIconUrlsSig) return undefined;
+    if (typeof client?.fetchProjectIconDataUri !== "function") return undefined;
+    const needed = neededApiIconUrlsSig
+      .split("\0")
+      .filter((url) => url && !fetchedIconAttemptedRef.current.has(url));
+    if (needed.length === 0) return undefined;
+
+    const ac = new AbortController();
+    const startedUrls: string[] = [];
+    const completedUrls = new Set<string>();
+    for (const url of needed) {
+      fetchedIconAttemptedRef.current.add(url);
+      while (fetchedIconAttemptedRef.current.size > MAX_ICON_ATTEMPTED_ENTRIES) {
+        const oldest = fetchedIconAttemptedRef.current.values().next().value;
+        if (oldest === undefined) break;
+        fetchedIconAttemptedRef.current.delete(oldest);
+      }
+      startedUrls.push(url);
+    }
+
+    const writeEntry = (url: string, dataUri: string | null) => {
+      completedUrls.add(url);
+      setResolvedIconDataUris((prev) => {
+        if (prev[url] === dataUri) return prev;
+        const next: Record<string, string | null> = { ...prev, [url]: dataUri };
+        const keys = Object.keys(next);
+        if (keys.length > MAX_ICON_CACHE_ENTRIES) {
+          const trimmed: Record<string, string | null> = {};
+          for (const k of keys.slice(keys.length - MAX_ICON_CACHE_ENTRIES)) {
+            trimmed[k] = next[k] ?? null;
+          }
+          return trimmed;
+        }
+        return next;
+      });
+    };
+
+    let cursor = 0;
+    const runWorker = async () => {
+      while (!ac.signal.aborted) {
+        const index = cursor;
+        cursor += 1;
+        if (index >= startedUrls.length) return;
+        const url = startedUrls[index];
+        if (!url) continue;
+        try {
+          const dataUri = await client.fetchProjectIconDataUri(url, ac.signal);
+          if (ac.signal.aborted) {
+            fetchedIconAttemptedRef.current.delete(url);
+            return;
+          }
+          writeEntry(url, typeof dataUri === "string" && dataUri.trim() ? dataUri.trim() : null);
+        } catch {
+          if (ac.signal.aborted) {
+            fetchedIconAttemptedRef.current.delete(url);
+            return;
+          }
+          writeEntry(url, null);
+        }
+      }
+    };
+
+    const workerCount = Math.min(ICON_FETCH_CONCURRENCY, startedUrls.length);
+    for (let i = 0; i < workerCount; i += 1) {
+      void runWorker();
+    }
+
+    return () => {
+      ac.abort();
+      for (const url of startedUrls) {
+        if (!completedUrls.has(url)) {
+          fetchedIconAttemptedRef.current.delete(url);
+        }
+      }
+    };
+  }, [focused, currentIsAuthError, neededApiIconUrlsSig]);
+  const projectIcons = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const [key, rawUrl] of Object.entries(rawProjectIcons)) {
+      if (isMomentoApiIconUrl(rawUrl, origin)) {
+        const dataUri = resolvedIconDataUris[rawUrl];
+        if (typeof dataUri === "string" && dataUri.trim()) {
+          map[key] = dataUri.trim();
+        }
+        // Never expose raw unauthenticated Momento /api/... icon URLs to <Image>.
+        continue;
+      }
+      map[key] = rawUrl;
+    }
+    return map;
+  }, [rawProjectIcons, resolvedIconDataUris]);
   return { ...snapshot, questions, feed, focused, refresh: inbox.retry, resolve: inbox.resolve, projectIcons };
 }

@@ -17,7 +17,7 @@ import { PillOverlay, type Anchor } from "./PillOverlay";
 import { Asked, QuestionText, ThreadLink } from "./QuestionText";
 import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { useInlineVoiceDock } from "../voice-input/GlobalVoiceInputControl";
-import { MOMENTO_ORIGIN, useMomento } from "./useMomento";
+import { isMomentoApiIconUrl, MOMENTO_ORIGIN, useMomento } from "./useMomento";
 import { parseApprovalCard } from "./approvalCard";
 import {
   resolveProjectKey,
@@ -245,6 +245,9 @@ export function InfinityPill(props: Props) {
     if (typeof url !== "string") return null;
     const trimmed = url.trim();
     if (!trimmed) return null;
+    // Never pass raw unauthenticated Momento /api/... icon URLs to <Image>;
+    // wait for useMomento to resolve them into authenticated data URIs.
+    if (isMomentoApiIconUrl(trimmed, MOMENTO_ORIGIN)) return null;
     if (trimmed.startsWith("/")) {
       if (trimmed.startsWith("//") || /[\u0000-\u001f\u007f\\\s]/.test(trimmed)) return null;
       try {
@@ -252,6 +255,7 @@ export function InfinityPill(props: Props) {
         if (base.protocol !== "https:") return null;
         const resolved = new URL(trimmed, base.origin);
         if (resolved.origin !== base.origin || resolved.username || resolved.password) return null;
+        if (isMomentoApiIconUrl(resolved.href, MOMENTO_ORIGIN)) return null;
         return sanitizeInboxIconUrl(resolved.href, trustedIconOrigins);
       } catch {
         return null;

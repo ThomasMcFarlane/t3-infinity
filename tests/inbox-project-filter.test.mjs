@@ -28,6 +28,7 @@ import {
   writePersistedInboxProjectFilter,
 } from "../src/inbox-project-filter.mjs";
 import { NativeBottomPill, selectDefaultPillTab } from "../src/native-bottom-pill.mjs";
+import { requestOpenPillItem } from "../src/transcript-cards.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -684,12 +685,55 @@ test("Desktop direct-open to filtered-out question or approval renders detail vi
     betaChk.props.onChange({ preventDefault() {}, stopPropagation() {} });
     tree = render();
 
-    // Switch to Prompts tab and open q-alpha directly via its open button / host selection.
+    // Switch to Prompts tab and confirm empty state with no selected item.
     const inputTab = walkTree(tree, (n) => n.props?.["data-t3-pill-tab"] === "input")[0];
     inputTab.props.onClick({ preventDefault() {}, stopPropagation() {} });
     tree = render();
     const emptyDiv = walkTree(tree, (n) => n.props?.className === "ast-empty")[0];
     assert.ok(emptyDiv, "with no selected item, emptied Prompts tab shows empty filtered state");
+
+    // Directly open the filtered-out question (q-alpha) via requestOpenPillItem.
+    const openedQ = requestOpenPillItem({ kind: "question", id: "q-alpha" });
+    assert.equal(openedQ, true, "requestOpenPillItem must notify the mounted pill subscriber");
+    tree = render();
+    assert.equal(
+      walkTree(tree, (n) => n.props?.className === "ast-empty").length,
+      0,
+      "direct-open to filtered-out question must render detail view, not empty state",
+    );
+    const qDetailText = JSON.stringify(tree);
+    assert.match(qDetailText, /Alpha question/, "detail view must show the filtered-out question title");
+
+    // Switch to Approvals tab, change filter to orgA/alpha (emptying Approvals tab),
+    // and directly open filtered-out approval (q-beta).
+    const approvalTab = walkTree(tree, (n) => n.props?.["data-t3-pill-tab"] === "approval")[0];
+    approvalTab.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    const projBtn2 = walkTree(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0];
+    assert.ok(projBtn2, "Projects filter toggle must exist on Approvals list view");
+    projBtn2.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    const betaChkOff = walkTree(tree, (n) => n.props?.["data-t3-pill-project-filter-checkbox"] === "orgb/beta")[0];
+    betaChkOff.props.onChange({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    const alphaChkOn = walkTree(tree, (n) => n.props?.["data-t3-pill-project-filter-checkbox"] === "orga/alpha")[0];
+    alphaChkOn.props.onChange({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.ok(
+      walkTree(tree, (n) => n.props?.className === "ast-empty")[0],
+      "with no selected item, emptied Approvals tab shows empty filtered state",
+    );
+
+    const openedApproval = requestOpenPillItem({ kind: "approval", id: "q-beta", entryKey: "momento:q-beta" });
+    assert.equal(openedApproval, true, "requestOpenPillItem must notify the mounted pill subscriber for approvals");
+    tree = render();
+    assert.equal(
+      walkTree(tree, (n) => n.props?.className === "ast-empty").length,
+      0,
+      "direct-open to filtered-out approval must render detail view, not empty state",
+    );
+    const aDetailText = JSON.stringify(tree);
+    assert.match(aDetailText, /Beta approval/, "detail view must show the filtered-out approval title");
   } finally {
     globalThis.document = prevDoc;
   }

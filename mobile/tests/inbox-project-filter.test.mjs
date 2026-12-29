@@ -179,7 +179,10 @@ test("Android wires feed projectIconUrls with safe same-origin resolution, image
 
   assert.match(useMomentoSource, /feed\?\.projectIconUrls/);
   assert.match(useMomentoSource, /resolved\.origin !== base\.origin/);
+  assert.match(useMomentoSource, /client\.fetchProjectIconDataUri\(url,\s*ac\.signal\)/);
+  assert.match(useMomentoSource, /isMomentoApiIconUrl\(rawUrl,\s*origin\)/);
   assert.match(pickerSource, /onError=\{\(\) => setFailedUrl\(project\.iconUrl \?\? null\)\}/);
   assert.match(pickerSource, /if \(project\.iconUrl && failedUrl !== project\.iconUrl\)/);
+  assert.match(pillSource, /isMomentoApiIconUrl\(trimmed,\s*MOMENTO_ORIGIN\)/);
   assert.match(pillSource, /\[selected\.project, selected\.severity\]\.filter\(Boolean\)\.join\(" · "\)/);
 });
