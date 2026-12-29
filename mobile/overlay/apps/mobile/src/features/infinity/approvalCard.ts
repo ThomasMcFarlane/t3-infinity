@@ -160,10 +160,10 @@ function formatDetailKey(key: string): string {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
-function formatBytes(value: unknown): string | null {
+export function formatBytes(value: unknown): string | null {
   const num = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(num) || num <= 0) return null;
-  if (num >= 1024 ** 3) return `${(num / 1024 ** 3).toFixed(num % 1024 ** 3 === 0 ? 0 : 1)} GiB`;
+  if (num >= 1024 ** 3) return `${(num / 1024 ** 3).toFixed(3).replace(/\.?0+$/, "")} GiB`;
   if (num >= 1024 ** 2) return `${Math.round(num / 1024 ** 2)} MiB`;
   if (num >= 1024) return `${Math.round(num / 1024)} KiB`;
   return `${Math.round(num)} B`;

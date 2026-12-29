@@ -4406,4 +4406,5 @@
   text-align: center;
   font-size: 12px;
   color: var(--ast-muted);
+  overflow-wrap: anywhere;
 }

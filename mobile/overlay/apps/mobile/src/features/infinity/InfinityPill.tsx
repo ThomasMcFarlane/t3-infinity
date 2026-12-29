@@ -491,7 +491,7 @@ export function InfinityPill(props: Props) {
         : tab === "input"
           ? pillCopy.tabQuestions
           : pillCopy.tabApprovals;
-  const rftCount = rows.filter(
+  const rftCount = displayRows.filter(
     (row) => row.tab === "input" && row.question && isReadyForTestQuestion(row.question),
   ).length;
   const bar = (

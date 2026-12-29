@@ -15683,7 +15683,7 @@ export function NativeBottomPill({
     );
   }
   if (hasInput) {
-    const rftCount = regularQuestions.filter((item) => isReadyForTestQuestion(item)).length;
+    const rftCount = visibleRegularQuestions.filter((item) => isReadyForTestQuestion(item)).length;
     const regularOnlyCount = Math.max(0, questionCount - rftCount);
     const hasOnlyRft = rftCount > 0 && regularOnlyCount === 0;
     const hasMixedRft = rftCount > 0 && regularOnlyCount > 0;

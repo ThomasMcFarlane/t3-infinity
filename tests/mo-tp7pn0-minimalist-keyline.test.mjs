@@ -157,7 +157,7 @@ test("i18n supports en-GB and th with non-empty copy", () => {
   assert.equal(th.technicalDetails, "รายละเอียดเทคนิค");
 });
 
-test("CSS implements Option C keyline classes using unmodified --ast-* palette tokens", () => {
+test("CSS implements Option C keyline classes using unmodified --ast-* palette tokens and preserves proj-empty wrapping", () => {
   const css = readFileSync(new URL("../src/native-bottom-pill.css", import.meta.url), "utf8");
   assert.match(css, /\.t3-native-bottom-pill \.mo-keyline-card/);
   assert.match(css, /\.t3-native-bottom-pill \.ast-qmeta\[data-t3-pill-breadcrumb="true"\]/);
@@ -166,6 +166,13 @@ test("CSS implements Option C keyline classes using unmodified --ast-* palette t
   assert.match(css, /\.t3-native-bottom-pill \.mo-ap-scope-line/);
   assert.match(css, /\.t3-native-bottom-pill \.mo-ap-scope-tab/);
   assert.match(css, /\.t3-native-bottom-pill \.mo-rft-icon/);
+  assert.match(css, /\.t3-np-proj-empty\s*\{[^}]*overflow-wrap:\s*anywhere;/s);
   assert.match(css, /overflow-x:\s*clip/);
   assert.match(css, /min-width:\s*0/);
+});
+
+test("Desktop Ready-for-Test tab count respects the active #237 project filter (visibleRegularQuestions)", () => {
+  const src = readFileSync(new URL("../src/native-bottom-pill.mjs", import.meta.url), "utf8");
+  assert.match(src, /const rftCount = visibleRegularQuestions\.filter\(\(item\) => isReadyForTestQuestion\(item\)\)\.length;/);
+  assert.doesNotMatch(src, /const rftCount = regularQuestions\.filter\(/);
 });

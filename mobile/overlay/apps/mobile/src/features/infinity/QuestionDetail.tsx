@@ -8,6 +8,7 @@ import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
 import { QuestionText } from "./QuestionText";
 import { QuestionMedia } from "./QuestionMedia";
 import {
+  formatBytes,
   formatDurationShort,
   formatExpiryCountdown,
   parseApprovalCard,
@@ -691,9 +692,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           )}
           {memSpec && (() => {
             const formatMem = (bytes: number) =>
-              bytes >= 1024 ** 3
-                ? `${(bytes / 1024 ** 3).toFixed(bytes % 1024 ** 3 === 0 ? 0 : 1)} GiB`
-                : `${Math.round(bytes / 1024 ** 2)} MiB`;
+              formatBytes(bytes) ?? `${Math.round(bytes / 1024 ** 2)} MiB`;
             const memIdx = Math.max(
               0,
               memSpec.stops.reduce(
@@ -755,15 +754,16 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                     <Text className="font-mono text-sm font-t3-bold text-foreground">+</Text>
                   </Pressable>
                 </View>
-                <View className="flex-row flex-wrap gap-1.5">
-                  {memSpec.stops.map((stop) => (
-                    <Choice
-                      key={stop}
-                      label={formatMem(stop)}
-                      selected={stop === memoryBytes}
-                      onPress={() => setMemory(String(stop))}
-                    />
-                  ))}
+                <View className="min-w-0 flex-row items-center justify-between gap-2">
+                  <Text className="font-mono text-[10.5px] text-foreground-muted">
+                    {formatMem(memSpec.sliderMinBytes)}
+                  </Text>
+                  <Text className="shrink font-mono text-[10.5px] text-foreground-muted" numberOfLines={1}>
+                    {`${pillCopy.requestedPrefix}: ${formatMem(memSpec.requestedBytes)}`}
+                  </Text>
+                  <Text className="font-mono text-[10.5px] text-foreground-muted">
+                    {formatMem(memSpec.sliderMaxBytes)}
+                  </Text>
                 </View>
               </View>
             );
@@ -832,15 +832,16 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                     <Text className="font-mono text-sm font-t3-bold text-foreground">+</Text>
                   </Pressable>
                 </View>
-                <View className="flex-row flex-wrap gap-1.5">
-                  {cpuSpec.stops.map((stop) => (
-                    <Choice
-                      key={stop}
-                      label={`${(stop / 1000).toFixed(2).replace(/\.?0+$/, "")} ${pillCopy.coresLabel}`}
-                      selected={stop === cpuMillis}
-                      onPress={() => setCpu(String(stop))}
-                    />
-                  ))}
+                <View className="min-w-0 flex-row items-center justify-between gap-2">
+                  <Text className="font-mono text-[10.5px] text-foreground-muted">
+                    {formatCpu(cpuSpec.sliderMinMilli)}
+                  </Text>
+                  <Text className="shrink font-mono text-[10.5px] text-foreground-muted" numberOfLines={1}>
+                    {`${pillCopy.requestedPrefix}: ${formatCpu(cpuSpec.requestedMilli)}`}
+                  </Text>
+                  <Text className="font-mono text-[10.5px] text-foreground-muted">
+                    {formatCpu(cpuSpec.sliderMaxMilli)}
+                  </Text>
                 </View>
               </View>
             );
@@ -936,7 +937,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                       onPress={() => setGrantScope(scopeValue)}
                       className={`min-w-0 flex-1 shrink items-center justify-center rounded-md border px-2 py-1.5 active:opacity-80 ${
                         active
-                          ? "border-input-border bg-surface-raised"
+                          ? "border-input-border bg-card"
                           : "border-transparent bg-transparent"
                       }`}
                     >
@@ -986,7 +987,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             <View className="min-w-0 flex-row items-center gap-1.5 border-b border-input-border/60 pb-2">
               <ReadyForTestIcon size={13} />
               <Text className="min-w-0 shrink text-xs font-t3-bold text-foreground-muted">
-                Ready for test
+                {pillCopy.readyForTestLabel}
               </Text>
             </View>
           )}
@@ -994,7 +995,9 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           {pagination?.isMulti && (
             <View className="min-w-0 flex-row items-center justify-between gap-2 border-b border-input-border/60 pb-2">
               <Text className="text-xs font-t3-medium text-foreground-muted">
-                {isRft ? `${pagination.index + 1} / ${pagination.total}` : `Question ${pagination.index + 1} of ${pagination.total}`}
+                {isRft
+                  ? pillCopy.step(pagination.index + 1, pagination.total)
+                  : pillCopy.questionOf(pagination.index + 1, pagination.total)}
               </Text>
               <View className="flex-row flex-wrap items-center gap-1">
                 {pagination.answeredSteps.map((answered, idx) => {
@@ -1003,7 +1006,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                     <Pressable
                       key={idx}
                       accessibilityRole="button"
-                      accessibilityLabel={`Question ${idx + 1}`}
+                      accessibilityLabel={pillCopy.questionNumber(idx + 1)}
                       accessibilityState={{ selected: isCurrent }}
                       onPress={() => {
                         flush();

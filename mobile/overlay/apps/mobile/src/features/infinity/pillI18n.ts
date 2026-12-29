@@ -15,6 +15,7 @@ export type PillCopy = {
   approve: string;
   requestChanges: string;
   requestedLimits: string;
+  requestedPrefix: string;
   memoryLabel: string;
   cpuLabel: string;
   coresLabel: string;
@@ -29,6 +30,8 @@ export type PillCopy = {
   all: (n: number) => string;
   step: (index: number, total: number) => string;
   testStep: (index: number, total: number) => string;
+  questionOf: (index: number, total: number) => string;
+  questionNumber: (index: number) => string;
   decrease: (label: string) => string;
   increase: (label: string) => string;
 };
@@ -49,6 +52,7 @@ const COPY: Record<PillLocale, PillCopy> = {
     approve: "Approve",
     requestChanges: "Request changes",
     requestedLimits: "Requested limits (read-only)",
+    requestedPrefix: "Requested",
     memoryLabel: "memory",
     cpuLabel: "CPU",
     coresLabel: "cores",
@@ -63,6 +67,8 @@ const COPY: Record<PillLocale, PillCopy> = {
     all: (n) => `All (${n})`,
     step: (index, total) => `${index} / ${total}`,
     testStep: (index, total) => `Test ${index} / ${total}`,
+    questionOf: (index, total) => `Question ${index} of ${total}`,
+    questionNumber: (index) => `Question ${index}`,
     decrease: (label) => `Decrease ${label}`,
     increase: (label) => `Increase ${label}`,
   },
@@ -81,6 +87,7 @@ const COPY: Record<PillLocale, PillCopy> = {
     approve: "อนุมัติ",
     requestChanges: "ขอแก้ไข",
     requestedLimits: "ขีดจำกัดที่ขอ (อ่านอย่างเดียว)",
+    requestedPrefix: "ที่ขอ",
     memoryLabel: "หน่วยความจำ",
     cpuLabel: "ซีพียู",
     coresLabel: "คอร์",
@@ -95,6 +102,8 @@ const COPY: Record<PillLocale, PillCopy> = {
     all: (n) => `ทั้งหมด (${n})`,
     step: (index, total) => `${index} / ${total}`,
     testStep: (index, total) => `ทดสอบ ${index} / ${total}`,
+    questionOf: (index, total) => `คำถามที่ ${index} จาก ${total}`,
+    questionNumber: (index) => `คำถามที่ ${index}`,
     decrease: (label) => `ลด${label}`,
     increase: (label) => `เพิ่ม${label}`,
   },
