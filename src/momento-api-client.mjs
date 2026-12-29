@@ -3608,9 +3608,9 @@ function buildLinearRangeStops(minVal, maxVal, stepVal, requestedVal, maxStops =
   const stride = count > maxStops ? Math.ceil(count / maxStops) : 1;
   const actualStep = effectiveStep * stride;
   if (span > 0) {
-    const start = minVal === 0 ? actualStep : Math.ceil(positiveMin / actualStep) * actualStep;
-    for (let v = start; v < maxVal; v += actualStep) {
-      if (v > 0) stops.add(v);
+    const origin = Math.max(0, minVal);
+    for (let v = origin + actualStep; v < maxVal; v += actualStep) {
+      if (v >= positiveMin && v > 0) stops.add(v);
       if (stops.size > maxStops + 4) break;
     }
   }
