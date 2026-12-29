@@ -180,6 +180,7 @@ async function mountSidebar({ restart = false, sameEnvironment = false } = {}) {
   }
   const list = () => element.querySelector("output")?.textContent;
   return {
+    element,
     list,
     tap,
     render,
@@ -194,20 +195,20 @@ async function mountSidebar({ restart = false, sameEnvironment = false } = {}) {
   };
 }
 
+it("omits the broken Needs input top bar, section toggle, and built-in Orchestrators group", async () => {
+  using sidebar = await mountSidebar();
+  expect(sidebar.element.querySelector('button[aria-label="Needs input"]')).toBeNull();
+  expect(sidebar.list()).not.toContain("Orchestrators");
+  await sidebar.tap("Options for Everything else");
+  expect(sidebar.element.querySelector('button[aria-label*="Needs input"]')).toBeNull();
+});
+
 it("expands a single settled chat and resolves a delegated question outside navigation", async () => {
   using sidebar = await mountSidebar();
   const { list, tap, update } = sidebar;
   expect(list()).toContain("Settled(1)");
   await tap("Settled, 1");
   expect(list()).toContain("Settled(1) settled");
-  await tap("Needs input");
-  expect(list()).toBe("Pending(2) parent child");
-  await tap("Options for Pending");
-  await tap("Needs input: Subthreads");
-  expect(list()).toBe("Pending(1) parent");
-  await tap("Needs input: Top-level only");
-  expect(list()).toBe("Pending(2) parent child");
-  await tap("Close");
   await act(async () =>
     update((p) => ({
       ...p,
@@ -216,14 +217,13 @@ it("expands a single settled chat and resolves a delegated question outside navi
       sections: { "custom:qa": { keepPending: true } },
     })),
   );
+  expect(list()).toContain("QA(1) parent");
   await tap("Options for QA");
-  await tap("Needs input: Subthreads");
-  expect(list()).toBe("QA(1) parent");
-  await tap("Needs input: Top-level only");
-  expect(list()).toBe("QA(2) parent child");
+  expect(sidebar.element.querySelector('button[aria-label*="Needs input"]')).toBeNull();
+  await tap("Close");
 });
 
-it("keeps a pending parent in its top-level group below Everything else after restart", async () => {
+it("keeps a pending parent in its top-level group below Everything else and resets persisted needsInput after restart", async () => {
   {
     using sidebar = await mountSidebar();
     const { list, tap, update } = sidebar;
@@ -232,41 +232,16 @@ it("keeps a pending parent in its top-level group below Everything else after re
         ...p,
         groups: [{ id: "qa", name: "QA" }],
         assignments: { "one:parent": "qa" },
-        sections: { "custom:qa": { keepPending: true, inputLevel: "top-level", collapsed: true } },
+        sections: { "custom:qa": { keepPending: true, collapsed: true } },
       })),
     );
     expect(list()).toBe("QA(1) parent Everything else(1) other Settled(1)");
     await tap("Options for QA");
     await tap("Move down");
     expect(list()).toBe("Everything else(1) other QA(1) parent Settled(1)");
-    await tap("Needs input");
-    expect(list()).toBe("QA(1) parent");
+    await act(async () => update((p) => ({ ...p, needsInput: true })));
   }
   using restored = await mountSidebar({ restart: true });
-  expect(restored.list()).toBe("QA(1) parent");
-  await restored.tap("Needs input");
+  // Restart clears any stale persisted needsInput filter so chats are never hidden on open.
   expect(restored.list()).toBe("Everything else(1) other QA(1) parent Settled(1)");
-});
-
-it("filters a delegated row by environment without losing the parent's question", async () => {
-  using sidebar = await mountSidebar();
-  const { list, tap, render, parent } = sidebar;
-  await tap("Needs input");
-  expect(list()).toBe("Pending(2) parent child");
-  await render({ environmentId: parent.environmentId, projectRefs: null });
-  expect(list()).toBe("Pending(1) parent");
-  await render({ environmentId: null, projectRefs: [parent] });
-  expect(list()).toBe("Pending(1) parent");
-  await render();
-  expect(list()).toBe("Pending(2) parent child");
-});
-
-it("filters delegated rows by project within the same environment", async () => {
-  using sidebar = await mountSidebar({ sameEnvironment: true });
-  const { list, tap, render, parent, child } = sidebar;
-  await tap("Needs input");
-  await render({ environmentId: null, projectRefs: [parent] });
-  expect(list()).toBe("Pending(1) parent");
-  await render({ environmentId: parent.environmentId, projectRefs: [parent, child] });
-  expect(list()).toBe("Pending(2) parent child");
 });

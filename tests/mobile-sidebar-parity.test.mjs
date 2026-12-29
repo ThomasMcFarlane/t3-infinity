@@ -8,9 +8,11 @@ import {
   createMobileSidebarGroup,
   deleteMobileSidebarGroup,
   filterMobileSidebarThreads,
+  formatOrchestratorDisplayTitle,
   getMobileSidebarStrings,
   hideMobileSidebarItem,
   isMobileSidebarItemHidden,
+  isOrchestratorTitle,
   normaliseMobileSidebarGroups,
   renameMobileSidebarGroup,
   resolveMobileSidebarLocale,
@@ -120,4 +122,15 @@ test("en-GB and th sidebar i18n dictionaries have matching keys", () => {
   assert.equal(getMobileSidebarStrings("en-GB").needsInput, "Needs input");
   assert.equal(getMobileSidebarStrings("th").hiddenButton(3), "ซ่อนอยู่ (3)");
   assert.equal(getMobileSidebarStrings("en-GB").hiddenButton(3), "Hidden (3)");
+  assert.equal(getMobileSidebarStrings("en-GB").hideOrchestratorSuffix, "Hide 'Orchestrator' suffix");
+  assert.equal(getMobileSidebarStrings("th").hideOrchestratorSuffix, "ซ่อนคำว่า 'Orchestrator' ต่อท้าย");
+});
+
+test("orchestrator title helpers match desktop suffix stripping", () => {
+  assert.equal(isOrchestratorTitle("Platform Orchestrator"), true);
+  assert.equal(isOrchestratorTitle("Orchestrator"), true);
+  assert.equal(isOrchestratorTitle("Short"), false);
+  assert.equal(formatOrchestratorDisplayTitle("Platform Orchestrator"), "Platform");
+  assert.equal(formatOrchestratorDisplayTitle("Orchestrator"), "Orchestrator");
+  assert.equal(formatOrchestratorDisplayTitle("Regular chat"), "Regular chat");
 });

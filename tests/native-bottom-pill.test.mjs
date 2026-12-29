@@ -17,6 +17,7 @@ import {
   collectAuthorizedMediaEntries,
   collectAuthorizedMediaUrls,
   computeTaskDurationMs,
+  createAudioPlaybackCoordinator,
   createMomentoApiClient,
   DEFAULT_POLL_INTERVAL_MS,
   GET_RETRY_BASE_MS,
@@ -58,6 +59,8 @@ import {
   clearSharedMomentoApiClients,
   collectMarkdownImageUrls,
   computeSilentRetryDelayMs,
+  createInlineAudioPlayerComponent,
+  getPillCopy,
   doesTaskMatchThread,
   extractApprovalDetails,
   extractOptionPreview,
@@ -2749,7 +2752,11 @@ test("mo-f3t2jh: interactive memory_slider and cpu_slider controls render, stop 
     "Approve must be disabled when memory input has an error",
   );
   memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
-  memInput.props.onBlur();
+  memInput.props.onBlur({
+    relatedTarget: {
+      getAttribute: (attr) => (attr === "data-t3-momento-decision" ? "approved" : null),
+    },
+  });
   tree = renderWith([baseQ]);
   memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
   assert.equal(memInput.props.value, "16");
@@ -22001,15 +22008,372 @@ test("mo-w3xi0z R2: Desktop min=0 lattice snapping, 3-decimal boundary rounding,
   assert.deepEqual(parseGibInputToBytes("7.452", decBounds), { ok: false, reason: "range" });
   assert.deepEqual(parseGibInputToBytes("0.930", decBounds), { ok: false, reason: "range" });
 
-  // Medium 4: blur-click guard uses a short timestamp window and shows localized notice
+  // Medium 4: blur-click guard ties to Approve press/relatedTarget (no 400ms timer) and shows localized notice
   const src = fs.readFileSync(
     path.join(path.dirname(fileURLToPath(import.meta.url)), "../src/native-bottom-pill.mjs"),
     "utf8",
   );
-  assert.match(src, /const suppressNextApproveRef = useRef\(new Map\(\)\);/);
-  assert.match(src, /suppressNextApproveRef\.current\.set\(q\.id,\s*Date\.now\(\)\s*\+\s*400\);/);
-  assert.match(src, /Date\.now\(\)\s*<=\s*suppressUntil/);
+  assert.match(src, /const suppressNextApproveRef = useRef\(new Set\(\)\);/);
+  assert.match(src, /const approvePointerDownRef = useRef\(new Set\(\)\);/);
+  assert.doesNotMatch(src, /suppressNextApproveRef\.current\.set\(q\.id,\s*Date\.now\(\)\s*\+\s*400\);/);
   assert.match(src, /pillCopy\.resourceAdjustedNotice/);
+});
+
+test("mo-w3xi0z R3: slow Approve click (>500ms) after snap-blur requires second click and min=0 CPU range message formats 0", async () => {
+  const gib = 1024 ** 3;
+  const host = makeStatefulReact();
+  const submitted = [];
+  const fakeClient = {
+    async listQuestions() { return []; },
+    async answerQuestion(id, body) {
+      submitted.push({ id, body });
+      return { ok: true };
+    },
+    startLiveUpdates() { return () => {}; },
+    async dismissQuestion() { return { ok: true }; },
+    async saveQuestionDraft() { return { ok: true }; },
+  };
+
+  const renderWith = (questions) => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      hostApprovalsStore: null,
+      context: { chatKey: "hq0:t-r3", threadId: "t-r3", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: true,
+      initialQuestions: questions,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const q = {
+    id: "q-r3-1",
+    status: "open",
+    thread_key: "hq0:t-r3",
+    title: "Raise pod resources",
+    approval: {
+      title: "Raise pod resources",
+      summary: "Test slow Approve after snap-blur and min=0 CPU range",
+      controls: [
+        {
+          type: "memory_slider",
+          label: "Memory limit",
+          requested_bytes: 4 * gib,
+          min_bytes: 1 * gib,
+          max_bytes: 16 * gib,
+          step_bytes: 1 * gib,
+        },
+        {
+          type: "cpu_slider",
+          label: "CPU limit",
+          requested_milli: 1000,
+          min_milli: 0,
+          max_milli: 4000,
+          step_milli: 500,
+        },
+      ],
+    },
+  };
+
+  let tree = openApprovalRow(renderWith([q]), () => renderWith([q]), "momento:q-r3-1");
+
+  // 1) CPU min=0 range error must format "0 cores", never "  cores"
+  let cpuInput = findOne(tree, (n) => n.props?.["data-t3-cpu-input"] === "q-r3-1");
+  cpuInput.props.onChange({ target: { value: "10" } });
+  tree = renderWith([q]);
+  const cpuErr = findOne(tree, (n) => n.props?.["data-t3-cpu-error"] === "q-r3-1");
+  assert.ok(cpuErr, "out-of-range CPU input must show error");
+  const cpuErrText = Array.isArray(cpuErr.props?.children)
+    ? cpuErr.props.children.join("")
+    : String(cpuErr.props?.children ?? "");
+  assert.equal(cpuErrText, "Enter a value between 0 cores and 4 cores.");
+
+  // Clear CPU input error by entering valid value
+  cpuInput = findOne(tree, (n) => n.props?.["data-t3-cpu-input"] === "q-r3-1");
+  cpuInput.props.onChange({ target: { value: "1" } });
+  tree = renderWith([q]);
+
+  // 2) Memory snap-blur on slow Approve press (>500ms hold) must NOT submit on first click
+  let memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-r3-1");
+  memInput.props.onChange({ target: { value: "12.5" } });
+  tree = renderWith([q]);
+
+  let approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+  assert.equal(approveBtn.props.disabled, false);
+
+  const realDateNow = Date.now;
+  let fakeNow = realDateNow();
+  Date.now = () => fakeNow;
+  try {
+    // Pointer presses Approve -> input blurs and snaps 12.5 GiB -> 12 GiB
+    approveBtn.props.onPointerDown();
+    approveBtn.props.onMouseDown();
+    memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-r3-1");
+    memInput.props.onBlur({});
+    tree = renderWith([q]);
+
+    // Hold mouse button for 650ms (>500ms) before releasing and clicking
+    fakeNow += 650;
+    approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+    approveBtn.props.onPointerUp();
+    approveBtn.props.onMouseUp();
+    await approveBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = renderWith([q]);
+
+    assert.equal(submitted.length, 0, "first Approve click after >500ms hold on snap-blur must not submit");
+    memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-r3-1");
+    assert.equal(memInput.props.value, "12", "memory input must reflect snapped value 12 GiB");
+
+    // Second explicit click submits the snapped 12 GiB value
+    approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+    await approveBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(submitted.length, 1, "second Approve click must submit");
+    assert.equal(submitted[0].body.approval_decision.granted.memory_bytes, 12 * gib);
+    assert.equal(submitted[0].body.approval_decision.granted.cpu_millis, 1000);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+test("mo-7idu9g: desktop pill localises audio controls in en-GB and th and isolates option click propagation", () => {
+  const en = getPillCopy("en-GB");
+  assert.equal(en.playAudio, "Play audio");
+  assert.equal(en.pauseAudio, "Pause audio");
+  assert.equal(en.audioUnavailable, "Audio unavailable");
+  assert.equal(en.retryAudio, "Retry");
+
+  const th = getPillCopy("th");
+  assert.equal(th.playAudio, "เล่นเสียง");
+  assert.equal(th.pauseAudio, "หยุดเสียงชั่วคราว");
+  assert.equal(th.audioUnavailable, "ไม่สามารถเล่นเสียงได้");
+  assert.equal(th.retryAudio, "ลองอีกครั้ง");
+
+  assert.equal(
+    optionHasVisualPreview({ preview: { audio_url: "https://cdn.example.com/a.mp3" } }, "https://momento.dynacom.dev"),
+    true,
+  );
+  assert.equal(
+    optionHasVisualPreview({ preview: { audio_url: "javascript:alert(1)" } }, "https://momento.dynacom.dev"),
+    false,
+  );
+
+  // Render InlineAudioPlayer directly and confirm stopPropagation on click/seek/play
+  const stateValues = [];
+  const refs = [];
+  const ReactMock = {
+    useState(initial) {
+      const idx = stateValues.length;
+      stateValues.push(typeof initial === "function" ? initial() : initial);
+      return [stateValues[idx], (v) => { stateValues[idx] = typeof v === "function" ? v(stateValues[idx]) : v; }];
+    },
+    useRef(initial) {
+      const ref = { current: initial };
+      refs.push(ref);
+      return ref;
+    },
+    useEffect() {},
+  };
+  const jsxMock = (type, props, key) => ({ type, props, key });
+  const Player = createInlineAudioPlayerComponent(ReactMock, jsxMock);
+  const paused = [];
+  const coord = {
+    requestPlay(id, pauseFn) {
+      paused.push({ id, pauseFn });
+    },
+    notifyStopped() {},
+  };
+  const tree = Player({
+    id: "q1:p1:opt:miles",
+    audio: {
+      url: "https://cdn.example.com/miles.mp3",
+      needsAuth: false,
+      sourceKind: "external",
+      label: "Miles — Warm baritone",
+      durationSeconds: 12,
+      caption: "Sample line",
+    },
+    src: "https://cdn.example.com/miles.mp3",
+    mediaState: "ready",
+    copy: th,
+    coordinator: coord,
+  });
+
+  let stoppedCount = 0;
+  const fakeEvent = {
+    stopPropagation() { stoppedCount += 1; },
+    preventDefault() {},
+    currentTarget: { value: "4" },
+  };
+  tree.props.onClick(fakeEvent);
+  const btn = findOne(tree, (n) => n.props?.["data-t3-pill-audio-toggle"] === "q1:p1:opt:miles");
+  assert.ok(btn, "expected audio play/pause button");
+  assert.equal(btn.props["aria-label"], "เล่นเสียง");
+  const seek = findOne(tree, (n) => n.props?.className === "ast-qaudio-seek");
+  assert.ok(seek, "expected scrubbable seek range input");
+  seek.props.onClick(fakeEvent);
+  seek.props.onChange(fakeEvent);
+  assert.equal(stoppedCount, 3, "audio container and seek controls must stop propagation");
+  const timeEl = findOne(tree, (n) => n.props?.["data-t3-pill-audio-time"] === "q1:p1:opt:miles");
+  assert.equal(timeEl.props.children, "0:00 / 0:12");
+});
+
+test("mo-7idu9g: desktop InlineAudioPlayer handles play/pause AbortError and superseded attempt races", async (t) => {
+  const makeMockAudioElement = () => {
+    let pendingPlay = null;
+    const el = {
+      pauseCalls: 0,
+      playCalls: 0,
+      play() {
+        el.playCalls += 1;
+        return new Promise((resolve, reject) => {
+          pendingPlay = { resolve, reject };
+        });
+      },
+      pause() {
+        el.pauseCalls += 1;
+        if (pendingPlay) {
+          const p = pendingPlay;
+          pendingPlay = null;
+          const err = new Error("The play() request was interrupted by a call to pause().");
+          err.name = "AbortError";
+          p.reject(err);
+        }
+      },
+      resolvePlay() {
+        if (pendingPlay) {
+          const p = pendingPlay;
+          pendingPlay = null;
+          p.resolve();
+        }
+      },
+      rejectPlay(err) {
+        if (pendingPlay) {
+          const p = pendingPlay;
+          pendingPlay = null;
+          p.reject(err);
+        }
+      },
+      hasPendingPlay() {
+        return pendingPlay !== null;
+      },
+    };
+    return el;
+  };
+
+  const makePlayerHarness = (id, src, coord) => {
+    const host = makeStatefulReact();
+    const audioEl = makeMockAudioElement();
+    const Player = createInlineAudioPlayerComponent(host.React, jsx);
+    const render = () => {
+      host.reset();
+      const tree = Player({
+        id,
+        audio: { url: src, needsAuth: false, sourceKind: "external", durationSeconds: 10 },
+        src,
+        mediaState: "ready",
+        copy: getPillCopy("en-GB"),
+        coordinator: coord,
+      });
+      host.flush();
+      const audioNode = findOne(tree, (n) => n.type === "audio");
+      if (audioNode?.props?.ref) {
+        audioNode.props.ref.current = audioEl;
+      }
+      return tree;
+    };
+    return { host, audioEl, render, cleanup: () => host.cleanup() };
+  };
+
+  const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
+  const evt = () => ({ stopPropagation() {}, preventDefault() {} });
+
+  // Case 1: Click A, then click B while A is still loading -> A pauses cleanly with NO error, B plays.
+  {
+    const coord = createAudioPlaybackCoordinator();
+    const a = makePlayerHarness("clip-a", "https://cdn.example.com/a.mp3", coord);
+    const b = makePlayerHarness("clip-b", "https://cdn.example.com/b.mp3", coord);
+    t.after(() => { a.cleanup(); b.cleanup(); });
+
+    let treeA = a.render();
+    let treeB = b.render();
+    findOne(treeA, (n) => n.props?.["data-t3-pill-audio-toggle"] === "clip-a").props.onClick(evt());
+    assert.equal(coord.getActiveId(), "clip-a");
+    assert.equal(a.audioEl.hasPendingPlay(), true);
+
+    findOne(treeB, (n) => n.props?.["data-t3-pill-audio-toggle"] === "clip-b").props.onClick(evt());
+    assert.equal(coord.getActiveId(), "clip-b");
+    assert.equal(a.audioEl.pauseCalls, 1);
+
+    b.audioEl.resolvePlay();
+    await flushMicrotasks();
+
+    treeA = a.render();
+    treeB = b.render();
+    assert.notEqual(treeA.props["data-t3-pill-audio-state"], "error", "A must not show Audio unavailable after being interrupted by B");
+    assert.equal(treeB.props["data-t3-pill-audio-state"], "playing", "B must transition to playing");
+    assert.equal(coord.getActiveId(), "clip-b");
+  }
+
+  // Case 2: Click A, then pause A while A is still loading -> no error.
+  {
+    const coord = createAudioPlaybackCoordinator();
+    const a = makePlayerHarness("clip-a2", "https://cdn.example.com/a2.mp3", coord);
+    t.after(() => a.cleanup());
+
+    let treeA = a.render();
+    findOne(treeA, (n) => n.props?.["data-t3-pill-audio-toggle"] === "clip-a2").props.onClick(evt());
+    assert.equal(coord.getActiveId(), "clip-a2");
+    treeA = a.render(); // now buffering === true
+
+    findOne(treeA, (n) => n.props?.["data-t3-pill-audio-toggle"] === "clip-a2").props.onClick(evt());
+    assert.equal(a.audioEl.pauseCalls, 1);
+    assert.equal(coord.getActiveId(), null);
+    await flushMicrotasks();
+
+    treeA = a.render();
+    assert.notEqual(treeA.props["data-t3-pill-audio-state"], "error", "pausing while loading must not show Audio unavailable");
+    assert.equal(treeA.props["data-t3-pill-audio-state"], "ready");
+  }
+
+  // Case 3: Rapid Play -> Pause -> Play A -> then Play B -> A is paused properly and stale rejection does not clear B or A's newer attempt.
+  {
+    const coord = createAudioPlaybackCoordinator();
+    const a = makePlayerHarness("clip-a3", "https://cdn.example.com/a3.mp3", coord);
+    const b = makePlayerHarness("clip-b3", "https://cdn.example.com/b3.mp3", coord);
+    t.after(() => { a.cleanup(); b.cleanup(); });
+
+    let treeA = a.render();
+    findOne(treeA, (n) => n.props?.["data-t3-pill-audio-toggle"] === "clip-a3").props.onClick(evt());
+    treeA = a.render();
+    // Pause A (attempt 1 rejects with AbortError)
+    findOne(treeA, (n) => n.props?.["data-t3-pill-audio-toggle"] === "clip-a3").props.onClick(evt());
+    treeA = a.render();
+    // Play A again (attempt 2)
+    findOne(treeA, (n) => n.props?.["data-t3-pill-audio-toggle"] === "clip-a3").props.onClick(evt());
+    assert.equal(coord.getActiveId(), "clip-a3");
+    assert.equal(a.audioEl.playCalls, 2);
+
+    // Switch to B while A's attempt 2 is pending
+    const treeB = b.render();
+    findOne(treeB, (n) => n.props?.["data-t3-pill-audio-toggle"] === "clip-b3").props.onClick(evt());
+    assert.equal(coord.getActiveId(), "clip-b3");
+    assert.equal(a.audioEl.pauseCalls, 2);
+
+    b.audioEl.resolvePlay();
+    await flushMicrotasks();
+
+    treeA = a.render();
+    const treeBAfter = b.render();
+    assert.notEqual(treeA.props["data-t3-pill-audio-state"], "error", "A must not show error after rapid play/pause/play/switch");
+    assert.equal(treeBAfter.props["data-t3-pill-audio-state"], "playing", "B must stay playing");
+    assert.equal(coord.getActiveId(), "clip-b3", "stale A rejection must never clear B registration");
+  }
 });
 
 test("mo-2lajwd: ready_for_test tab is list-first for 1 item and several items, with Back to All (1)", (t) => {

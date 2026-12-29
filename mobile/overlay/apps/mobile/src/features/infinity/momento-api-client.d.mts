@@ -5,12 +5,34 @@ export interface Prompt {
   header?: string;
   multi_select?: boolean;
   allow_free_text?: boolean;
+  media?: Array<{
+    kind: "image" | "video" | "audio";
+    url: string;
+    poster_url?: string;
+    caption?: string;
+    alt?: string;
+    label?: string;
+    duration_seconds?: number;
+    aspect_ratio?: string;
+  }>;
   options?: Array<{
     id: string;
     label: string;
     description?: string;
     warning?: string;
     recommended?: boolean;
+    preview?: {
+      image_url?: string;
+      video_url?: string;
+      audio_url?: string;
+      poster_url?: string;
+      html?: string;
+      label?: string;
+      duration_seconds?: number;
+      caption?: string;
+      alt?: string;
+      aspect_ratio?: string;
+    };
   }>;
   markdown_review?: { content: string; allow_edit?: boolean; allow_comments?: boolean };
 }
@@ -44,7 +66,41 @@ export interface Task {
   priority?: number;
   description?: string;
 }
-export type Media = { url: string; kind: "image" | "video" };
+export type Media = { url: string; kind: "image" | "video" | "audio" };
+export type AudioPreview = {
+  url: string;
+  needsAuth: boolean;
+  sourceKind: "attachment" | "external";
+  label: string | null;
+  durationSeconds: number | null;
+  caption: string | null;
+};
+export type AudioPlaybackCoordinator = {
+  requestPlay(id: string, pauseFn: () => void): void;
+  notifyStopped(id: string, pauseFn?: (() => void) | null): void;
+  pauseAll(): void;
+  getActiveId(): string | null;
+};
+export const ALLOWED_AUDIO_MIME_TYPES: ReadonlySet<string>;
+export const MAX_AUDIO_LABEL_CHARS: number;
+export const MAX_AUDIO_CAPTION_CHARS: number;
+export const MIN_AUDIO_DURATION_SECONDS: number;
+export const MAX_AUDIO_DURATION_SECONDS: number;
+export function sanitizeAudioUrl(
+  value: string,
+  allowedOrigin?: string | string[] | Set<string> | null,
+): { url: string; needsAuth: boolean; kind: "attachment" | "external" } | null;
+export function normalizeAudioDurationSeconds(value: unknown): number | null;
+export function extractOptionAudioPreview(
+  option: NonNullable<Prompt["options"]>[number] | null | undefined,
+  allowedOrigin?: string | string[] | Set<string> | null,
+): AudioPreview | null;
+export function extractPromptAudioMedia(
+  item: NonNullable<Prompt["media"]>[number] | null | undefined,
+  allowedOrigin?: string | string[] | Set<string> | null,
+): AudioPreview | null;
+export function formatAudioTimestamp(seconds: number): string;
+export function createAudioPlaybackCoordinator(): AudioPlaybackCoordinator;
 export type Uploaded = { id: string; filename: string; content_type: string; size_bytes: number };
 export function collectAuthorizedMediaEntries(
   q: Question,

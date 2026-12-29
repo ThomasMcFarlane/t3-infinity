@@ -3,6 +3,13 @@ import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import type { ThreadListRowItem } from "../threads/threadList";
 import type { MobileSidebarStrings } from "./mobile-sidebar-parity.mjs";
 
+const ORCHESTRATOR_TITLE_RE = /\bOrchestrator$/i;
+function formatOrchestratorDisplayTitle(title: string): string {
+  if (!ORCHESTRATOR_TITLE_RE.test(title.trim())) return title;
+  const stripped = title.trim().replace(/\s*\bOrchestrator$/i, "").trim();
+  return stripped || title.trim();
+}
+
 export const modes = {
   status: "Status",
   alphabetical: "Alphabetical",
@@ -16,7 +23,7 @@ type SectionSettings = {
   collapsed?: boolean;
   pinned?: boolean;
   keepPending?: boolean;
-  inputLevel?: "subthreads" | "top-level";
+  hideOrchestratorSuffix?: boolean;
   order?: string[];
   pins?: string[];
 };
@@ -35,7 +42,7 @@ export type Preferences = {
 };
 export function defaults(): Preferences {
   return {
-    groups: [{ id: "orchestrators", name: "Orchestrators" }],
+    groups: [],
     assignments: {},
     projectAssignments: {},
     hiddenSections: [],
@@ -44,6 +51,81 @@ export function defaults(): Preferences {
     sections: {},
     order: [],
     mode: "custom",
+  };
+}
+
+const LEGACY_ORCHESTRATORS_ID = "orchestrators";
+const LEGACY_ORCHESTRATORS_KEY = "custom:" + LEGACY_ORCHESTRATORS_ID;
+const LEGACY_ORCHESTRATORS_NAMES = new Set(["orchestrators"]);
+
+export function migrateSidebarPreferences(saved: unknown): Preferences {
+  const base = defaults();
+  if (
+    !saved ||
+    typeof saved !== "object" ||
+    !Array.isArray((saved as Record<string, unknown>).groups) ||
+    !Array.isArray((saved as Record<string, unknown>).order)
+  ) {
+    return base;
+  }
+  const raw = saved as Partial<Preferences> & {
+    groups: Array<{ id?: unknown; name?: unknown }>;
+    order: unknown[];
+  };
+  const assignments: Record<string, string | null> =
+    raw.assignments && typeof raw.assignments === "object" ? { ...raw.assignments } : {};
+  const projectAssignments: Record<string, string | null> =
+    raw.projectAssignments && typeof raw.projectAssignments === "object"
+      ? { ...raw.projectAssignments }
+      : {};
+  const hasAssignedMember = (groupId: string) =>
+    Object.values(assignments).includes(groupId) ||
+    Object.values(projectAssignments).includes(groupId);
+  const isDefaultEmptyLegacyOrchestrators = (g: { id?: unknown; name?: unknown }) => {
+    if (g?.id !== LEGACY_ORCHESTRATORS_ID) return false;
+    if (hasAssignedMember(LEGACY_ORCHESTRATORS_ID)) return false;
+    const name = typeof g.name === "string" ? g.name.trim().toLowerCase() : "";
+    return name === "" || LEGACY_ORCHESTRATORS_NAMES.has(name);
+  };
+  let prunedLegacyOrchestrators = false;
+  const groups = raw.groups.filter((g) => {
+    if (isDefaultEmptyLegacyOrchestrators(g)) {
+      prunedLegacyOrchestrators = true;
+      return false;
+    }
+    return true;
+  }) as ThreadGroup[];
+  const order = raw.order.filter(
+    (k): k is string =>
+      typeof k === "string" && !(prunedLegacyOrchestrators && k === LEGACY_ORCHESTRATORS_KEY),
+  );
+  const hiddenSections = Array.isArray(raw.hiddenSections)
+    ? raw.hiddenSections.filter(
+        (k): k is string =>
+          typeof k === "string" && !(prunedLegacyOrchestrators && k === LEGACY_ORCHESTRATORS_KEY),
+      )
+    : [];
+  const sections =
+    raw.sections && typeof raw.sections === "object" ? { ...raw.sections } : {};
+  if (prunedLegacyOrchestrators) {
+    delete sections[LEGACY_ORCHESTRATORS_KEY];
+  }
+  return {
+    ...base,
+    ...raw,
+    groups,
+    order,
+    sections,
+    needsInput: false,
+    assignments,
+    projectAssignments,
+    hiddenSections,
+    hiddenProjects: Array.isArray(raw.hiddenProjects)
+      ? raw.hiddenProjects.filter((k): k is string => typeof k === "string")
+      : [],
+    hiddenThreads: Array.isArray(raw.hiddenThreads)
+      ? raw.hiddenThreads.filter((k): k is string => typeof k === "string")
+      : [],
   };
 }
 
@@ -130,8 +212,6 @@ export function groupsFor(prefs: Preferences, threads: readonly Thread[]) {
   }
   return groups;
 }
-const isAutoOrchestratorTitle = (title: string) => /\bOrchestrator$/i.test(title.trim());
-
 export function membership(prefs: Preferences, thread: Thread) {
   if (thread.group) return thread.group.id;
   const key = keyOf(thread);
@@ -140,8 +220,7 @@ export function membership(prefs: Preferences, thread: Thread) {
   if (prefs.projectAssignments && Object.hasOwn(prefs.projectAssignments, projKey)) {
     return prefs.projectAssignments[projKey];
   }
-  // The desktop seeds orchestrators by title once. Explicit removals opt out.
-  return isAutoOrchestratorTitle(thread.title) ? "orchestrators" : null;
+  return null;
 }
 export function assignGroup(
   prefs: Preferences,
@@ -173,7 +252,6 @@ export function editGroup(
   prefs: Preferences,
   id: string,
   group: ThreadGroup | null,
-  threads?: ReadonlyMap<string, Pick<Thread, "title">>,
 ): Preferences {
   const groups = prefs.groups.filter((g) => g.id !== id);
   if (group)
@@ -189,13 +267,7 @@ export function editGroup(
   delete sections[key];
   const assignments = { ...prefs.assignments };
   for (const [threadKey, assigned] of Object.entries(assignments)) {
-    if (assigned !== id) continue;
-    const thread = threads?.get(threadKey);
-    if (id !== "orchestrators" && thread && isAutoOrchestratorTitle(thread.title)) {
-      assignments[threadKey] = null;
-    } else {
-      delete assignments[threadKey];
-    }
+    if (assigned === id) delete assignments[threadKey];
   }
   const projectAssignments = { ...(prefs.projectAssignments ?? {}) };
   for (const [projKey, assigned] of Object.entries(projectAssignments)) {
@@ -251,10 +323,10 @@ export function hiddenCount(prefs: Preferences): number {
 
 export function usesCustomLayout(
   view: "groups" | "projects" | "native",
-  prefs: Preferences,
+  _prefs: Preferences,
   searching: boolean,
 ): boolean {
-  return !searching && (view !== "native" || prefs.needsInput === true);
+  return !searching && view !== "native";
 }
 
 export function filterNativeThreads(threads: readonly Thread[], prefs: Preferences): Thread[] {
@@ -389,11 +461,18 @@ function sortRows(section: Section, settings: SectionSettings, times: StatusTime
     if (section.mode === "custom") return manual(x) - manual(y);
     if (a.pinned && b.pinned) return 0;
     const tie = () => x.localeCompare(y);
-    if (section.mode === "alphabetical")
+    if (section.mode === "alphabetical") {
+      const leftTitle = settings.hideOrchestratorSuffix
+        ? formatOrchestratorDisplayTitle(left.title)
+        : left.title;
+      const rightTitle = settings.hideOrchestratorSuffix
+        ? formatOrchestratorDisplayTitle(right.title)
+        : right.title;
       return (
-        left.title.trim().localeCompare(right.title.trim(), undefined, { sensitivity: "base" }) ||
+        leftTitle.trim().localeCompare(rightTitle.trim(), undefined, { sensitivity: "base" }) ||
         tie()
       );
+    }
     if (section.mode === "status") {
       const first = times.get(x)!;
       const second = times.get(y)!;
@@ -463,7 +542,7 @@ export function organise(
   let shelf = "everything";
   for (const item of items) {
     if (item.type === "list-pending") {
-      if (!prefs.needsInput) leading.push(item);
+      leading.push(item);
       continue;
     }
     if (item.type === "list-working-shelf") shelf = "working";
@@ -475,7 +554,6 @@ export function organise(
     const projKey = projectKeyOf(thread);
     if (hiddenThreads.has(key) || hiddenProjects.has(projKey)) continue;
     const alert = attention.get(key);
-    if (prefs.needsInput && !alert) continue;
     const parked = shelf === "settled" || shelf === "snoozed";
     let section = sections.get(shelf)!;
     if (!parked) {
@@ -502,39 +580,6 @@ export function organise(
     if (hiddenSections.has(section.key)) continue;
     section.rows.push({ ...item, item: { ...item.item, thread } });
   }
-  // Only attach children to a parent that survived the native scope and tag filters.
-  // The parent keeps its alert in both display modes.
-  if (prefs.needsInput && children.length) {
-    const nested = new Map<string, Row[]>();
-    for (const row of children) {
-      if (row.type !== "list-thread") continue;
-      const child = row.item.thread;
-      if (hiddenThreads.has(keyOf(child)) || hiddenProjects.has(projectKeyOf(child))) continue;
-      const remote = child.delegatedFrom;
-      const parent = remote
-        ? remote.environmentId + ":" + remote.threadId
-        : child.environmentId + ":" + child.lineage.parentThreadId;
-      const entries = nested.get(parent) ?? [];
-      entries.push(row);
-      nested.set(parent, entries);
-    }
-    const listed = new Set<string>();
-    for (const section of sections.values()) {
-      for (const row of section.rows) listed.add(keyOf(row.item.thread));
-    }
-    for (const section of sections.values()) {
-      if (hiddenSections.has(section.key)) continue;
-      if (prefs.sections[section.key]?.inputLevel === "top-level") continue;
-      for (const row of section.rows) {
-        for (const child of nested.get(keyOf(row.item.thread)) ?? []) {
-          const key = keyOf(child.item.thread);
-          if (listed.has(key)) continue;
-          listed.add(key);
-          section.rows.push(child);
-        }
-      }
-    }
-  }
   const ordered = [...sections.values()]
     .filter((section) => {
       if (hiddenSections.has(section.key)) return false;
@@ -546,8 +591,8 @@ export function organise(
       }
       return (
         section.rows.length ||
-        (section.key === "settled" && settledCount > 0 && !prefs.needsInput) ||
-        (section.group && !prefs.needsInput)
+        (section.key === "settled" && settledCount > 0) ||
+        section.group
       );
     })
     .sort(compare);
@@ -560,7 +605,7 @@ export function organise(
     attention,
   );
   for (const s of ordered) {
-    s.count = s.key === "settled" && !prefs.needsInput ? settledCount : s.rows.length;
+    s.count = s.key === "settled" ? settledCount : s.rows.length;
     const settings = prefs.sections[s.key] ?? {};
     sortRows(s, settings, times);
     rows.push(s);
@@ -570,9 +615,23 @@ export function organise(
       if (
         !s.collapsed ||
         key === selected ||
-        (attention.has(key) && (prefs.needsInput || settings.keepPending))
-      )
+        (attention.has(key) && settings.keepPending)
+      ) {
+        if (settings.hideOrchestratorSuffix) {
+          const displayTitle = formatOrchestratorDisplayTitle(row.item.thread.title);
+          if (displayTitle !== row.item.thread.title) {
+            rows.push({
+              ...row,
+              item: {
+                ...row.item,
+                thread: { ...row.item.thread, title: displayTitle },
+              },
+            });
+            continue;
+          }
+        }
         rows.push(row);
+      }
     }
   }
   return {

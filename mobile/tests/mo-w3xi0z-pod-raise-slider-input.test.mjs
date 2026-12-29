@@ -231,6 +231,8 @@ test("mo-w3xi0z: Android QuestionDetail wires scroll-friendly PanResponder slide
   assert.match(src, /pillCopy\.cpuInputLabel/);
   assert.match(src, /pillCopy\.checkGrantControls/);
   assert.match(src, /pillCopy\.resourceAdjustedNotice/);
+  assert.match(src, /formatMillisAsCoresInput\(cpuSpec\.minMilli\)\s*\|\|\s*"0"/);
+  assert.match(src, /formatMillisAsCoresInput\(cpuSpec\.maxMilli\)\s*\|\|\s*"0"/);
   assert.match(src, /grantedOverrides\.memory_bytes = resolvedMemoryBytes/);
   assert.match(src, /grantedOverrides\.cpu_millis = resolvedCpuMillis/);
 });

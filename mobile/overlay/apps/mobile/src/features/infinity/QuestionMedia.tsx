@@ -4,7 +4,13 @@ import { useEffect, useState } from "react";
 import { Image, Modal, Pressable, View, useWindowDimensions } from "react-native";
 import { AppText } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
-import { collectAuthorizedMediaEntries, type Question, type Media } from "./momento-api-client.mjs";
+import {
+  collectAuthorizedMediaEntries,
+  extractPromptAudioMedia,
+  type Question,
+  type Media,
+} from "./momento-api-client.mjs";
+import { InlineAudioPlayer } from "./InlineAudioPlayer";
 import { client } from "./useMomento";
 
 function Clip({ uri }: { uri: string }) {
@@ -135,13 +141,39 @@ function Attachment({ url, kind }: Media) {
   return kind === "video" ? <Clip uri={uri} /> : <ImageAttachment uri={uri} />;
 }
 
-export function QuestionMedia({ question, index }: { question: Question; index: number }) {
-  const entries = collectAuthorizedMediaEntries(question, client.origin, { promptIndex: index });
-  if (!entries.length) return null;
+export function QuestionMedia({
+  question,
+  index,
+  locale,
+}: {
+  question: Question;
+  index: number;
+  locale?: string | null;
+}) {
+  const entries = collectAuthorizedMediaEntries(question, client.origin, { promptIndex: index })
+    .filter((entry) => entry.kind !== "audio");
+  const prompt = question.prompts?.[index];
+  const audioItems = Array.isArray(prompt?.media)
+    ? prompt.media
+        .map((item, mediaIdx) => ({
+          key: `aud-${prompt.id ?? index}-${mediaIdx}`,
+          audio: extractPromptAudioMedia(item, client.origin),
+        }))
+        .filter((entry): entry is { key: string; audio: NonNullable<typeof entry.audio> } => Boolean(entry.audio))
+    : [];
+  if (!entries.length && !audioItems.length) return null;
   return (
     <View className="min-w-0 gap-2">
       {entries.map((entry) => (
         <Attachment key={entry.kind + entry.url} {...entry} />
+      ))}
+      {audioItems.map((entry) => (
+        <InlineAudioPlayer
+          key={entry.key}
+          id={`${question.id}:${prompt?.id ?? index}:${entry.key}`}
+          audio={entry.audio}
+          locale={locale}
+        />
       ))}
     </View>
   );

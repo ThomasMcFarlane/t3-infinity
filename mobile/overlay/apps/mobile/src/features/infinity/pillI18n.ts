@@ -41,6 +41,12 @@ export type PillCopy = {
   testStep: (index: number, total: number) => string;
   questionOf: (index: number, total: number) => string;
   questionNumber: (index: number) => string;
+  playAudio: string;
+  pauseAudio: string;
+  loadingAudio: string;
+  audioUnavailable: string;
+  retryAudio: string;
+  audioSeekLabel: string;
 };
 
 const COPY: Record<PillLocale, PillCopy> = {
@@ -86,6 +92,12 @@ const COPY: Record<PillLocale, PillCopy> = {
     testStep: (index, total) => `Test ${index} / ${total}`,
     questionOf: (index, total) => `Question ${index} of ${total}`,
     questionNumber: (index) => `Question ${index}`,
+    playAudio: "Play audio",
+    pauseAudio: "Pause audio",
+    loadingAudio: "Loading audio…",
+    audioUnavailable: "Audio unavailable",
+    retryAudio: "Retry",
+    audioSeekLabel: "Seek audio",
   },
   th: {
     customDurationPlaceholder: "เช่น 45m",
@@ -129,6 +141,12 @@ const COPY: Record<PillLocale, PillCopy> = {
     testStep: (index, total) => `ทดสอบ ${index} / ${total}`,
     questionOf: (index, total) => `คำถามที่ ${index} จาก ${total}`,
     questionNumber: (index) => `คำถามที่ ${index}`,
+    playAudio: "เล่นเสียง",
+    pauseAudio: "หยุดเสียงชั่วคราว",
+    loadingAudio: "กำลังโหลดเสียง…",
+    audioUnavailable: "ไม่สามารถเล่นเสียงได้",
+    retryAudio: "ลองอีกครั้ง",
+    audioSeekLabel: "เลื่อนตำแหน่งเสียง",
   },
 };
 
