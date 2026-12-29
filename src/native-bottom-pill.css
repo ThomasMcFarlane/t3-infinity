@@ -151,6 +151,20 @@
   max-height: min(72vh, calc(100dvh - 180px));
 }
 
+/* Pop-up list shell (Questions, Ready for test, Approvals): height follows the
+   configured visible item count plus tab bar/borders chrome overhead, clamped
+   to the available viewport height above the tab bar (mo-6rfuzm). */
+.t3-native-bottom-pill .ast-shell:not(.is-closed).is-popup-list-shell {
+  --ast-expand-max-height: min(
+    var(--t3-pill-panel-configured-height, 492px),
+    var(--t3-pill-available-height, calc(100dvh - 180px))
+  );
+  max-height: min(
+    var(--t3-pill-shell-configured-height, calc(var(--t3-pill-panel-configured-height, 492px) + 39px)),
+    var(--t3-pill-shell-available-height, calc(var(--t3-pill-available-height, calc(100dvh - 180px)) + var(--t3-pill-shell-chrome-height, 39px)))
+  );
+}
+
 /* Two-stage choreography (mo-3k8x96):
    Open  -> Stage 1: expand sideways outward from centre (is-opening-x, 120ms)
             Panel stays collapsed (max-height: 0) so the shell box does NOT cut into transcript above it.
@@ -321,6 +335,30 @@
 .t3-native-bottom-pill .ast-panel.is-fixed-h {
   --ast-expand-max-height: 208px;
   height: 208px;
+}
+
+.t3-native-bottom-pill .ast-panel.is-popup-list {
+  --ast-expand-max-height: min(
+    var(--t3-pill-panel-configured-height, 492px),
+    var(--t3-pill-available-height, calc(100dvh - 180px))
+  );
+  height: auto;
+  max-height: var(--ast-expand-max-height);
+  min-width: 0;
+  overflow-y: hidden;
+  overflow-x: clip;
+}
+
+.t3-native-bottom-pill .ast-panel.is-popup-list > .ast-list {
+  max-height: min(
+    var(--t3-pill-list-configured-height, 428px),
+    calc(var(--t3-pill-available-height, calc(100dvh - 180px)) - 64px)
+  );
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: clip;
+  overscroll-behavior: contain;
 }
 
 .t3-native-bottom-pill .ast-panel.is-qview {
@@ -3899,6 +3937,170 @@
   font-size: 12px;
   line-height: 1.45;
   overflow-wrap: anywhere;
+}
+
+.mo-mdr-modal-backdrop,
+.t3-native-bottom-pill .mo-mdr-modal-backdrop {
+  color-scheme: light;
+  --ast-card: var(--bg-elevated, var(--card, var(--background, #ffffff)));
+  --ast-text: var(--text, var(--foreground, #18181b));
+  --ast-muted: var(--text-muted, var(--muted-foreground, #71717a));
+  --ast-fill: var(--bg-hover, var(--accent, var(--muted, var(--secondary, color-mix(in srgb, var(--ast-text) 6%, var(--ast-card))))));
+  --ast-hair: var(--border, #e4e4e7);
+  --ast-hair-strong: color-mix(in srgb, var(--ast-text) 20%, var(--ast-card));
+  --ast-red: var(--danger, #dc2626);
+  --ast-blue: var(--info, #2563eb);
+  --ast-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  --ast-font: var(
+    --font-sans,
+    var(--font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif)
+  );
+  position: fixed;
+  inset: 0;
+  z-index: 2147483001;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  font-family: var(--ast-font);
+  color: var(--ast-text);
+  background: rgba(0, 0, 0, 0.55);
+  box-sizing: border-box;
+}
+
+:root.dark .mo-mdr-modal-backdrop,
+:root[data-theme="dark"] .mo-mdr-modal-backdrop,
+.dark .mo-mdr-modal-backdrop,
+[data-theme="dark"] .mo-mdr-modal-backdrop {
+  color-scheme: dark;
+  --ast-card: var(--bg-elevated, var(--card, var(--background, #18181b)));
+  --ast-text: var(--text, var(--foreground, #f4f4f5));
+  --ast-muted: var(--text-muted, var(--muted-foreground, #a1a1aa));
+  --ast-fill: var(--bg-hover, var(--accent, var(--muted, var(--secondary, color-mix(in srgb, var(--ast-text) 8%, var(--ast-card))))));
+  --ast-hair: var(--border, #27272a);
+  --ast-hair-strong: color-mix(in srgb, var(--ast-text) 22%, var(--ast-card));
+}
+
+:root[data-theme="light"] .mo-mdr-modal-backdrop,
+[data-theme="light"] .mo-mdr-modal-backdrop {
+  color-scheme: light;
+}
+
+.mo-mdr-modal-backdrop *,
+.mo-mdr-modal-backdrop *::before,
+.mo-mdr-modal-backdrop *::after {
+  box-sizing: border-box;
+}
+
+.mo-mdr-modal-panel,
+.t3-native-bottom-pill .mo-mdr-modal-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(720px, 100%);
+  max-height: min(86vh, 720px);
+  min-width: 0;
+  overflow-x: clip;
+  padding: 12px;
+  border: 1px solid var(--ast-hair-strong);
+  border-radius: 12px;
+  background: var(--ast-card);
+  color: var(--ast-text);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
+}
+
+.mo-mdr-modal-head,
+.t3-native-bottom-pill .mo-mdr-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mo-mdr-modal-head .mo-mdr-title,
+.t3-native-bottom-pill .mo-mdr-modal-head .mo-mdr-title {
+  flex: 1 1 auto;
+  text-align: center;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ast-text);
+  overflow-wrap: anywhere;
+}
+
+.mo-mdr-modal-editor,
+.t3-native-bottom-pill .mo-mdr-modal-editor {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 220px;
+  max-height: min(60vh, 520px);
+  resize: vertical;
+  padding: 8px 10px;
+  border: 1px solid var(--ast-hair-strong);
+  border-radius: 7px;
+  background: var(--ast-card);
+  color: var(--ast-text);
+  font-family: var(--ast-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.mo-mdr-modal-backdrop .mo-mdr-error {
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--ast-red) 40%, transparent);
+  border-radius: 7px;
+  color: var(--ast-red);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.mo-mdr-modal-backdrop .mo-mdr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mo-mdr-modal-backdrop .mo-mdr-hint {
+  font-size: 11px;
+  color: var(--ast-muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mo-mdr-modal-backdrop .mo-mdr-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border: 1px solid var(--ast-hair-strong);
+  border-radius: 6px;
+  background: var(--ast-card);
+  color: var(--ast-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.mo-mdr-modal-backdrop .mo-mdr-btn:hover:not(:disabled) {
+  background: var(--ast-fill);
+}
+
+.mo-mdr-modal-backdrop .mo-mdr-btn.is-primary {
+  border-color: var(--ast-text);
+  background: var(--ast-text);
+  color: var(--ast-card);
+}
+
+.mo-mdr-modal-backdrop .mo-mdr-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .t3-native-bottom-pill .mo-mdr-diff {

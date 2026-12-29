@@ -34,7 +34,13 @@ export interface Prompt {
       aspect_ratio?: string;
     };
   }>;
-  markdown_review?: { content: string; allow_edit?: boolean; allow_comments?: boolean };
+  markdown_review?: {
+    title?: string;
+    filename?: string;
+    content: string;
+    allow_edit?: boolean;
+    allow_comments?: boolean;
+  };
 }
 export interface Draft {
   selectedOptionIds: string[];

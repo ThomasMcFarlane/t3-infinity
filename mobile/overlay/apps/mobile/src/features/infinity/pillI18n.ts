@@ -41,6 +41,17 @@ export type PillCopy = {
   testStep: (index: number, total: number) => string;
   questionOf: (index: number, total: number) => string;
   questionNumber: (index: number) => string;
+  mdrDefaultTitle: string;
+  mdrEdit: string;
+  mdrEdited: string;
+  mdrDone: string;
+  mdrCancel: string;
+  mdrEmptyPreview: string;
+  mdrEditorLabel: (title: string) => string;
+  mdrQuotedTextPlaceholder: string;
+  mdrCommentPlaceholder: string;
+  mdrRemoveComment: string;
+  mdrAddComment: string;
   playAudio: string;
   pauseAudio: string;
   loadingAudio: string;
@@ -92,6 +103,17 @@ const COPY: Record<PillLocale, PillCopy> = {
     testStep: (index, total) => `Test ${index} / ${total}`,
     questionOf: (index, total) => `Question ${index} of ${total}`,
     questionNumber: (index) => `Question ${index}`,
+    mdrDefaultTitle: "Markdown document",
+    mdrEdit: "Edit",
+    mdrEdited: "Edited",
+    mdrDone: "Done",
+    mdrCancel: "Cancel",
+    mdrEmptyPreview: "No content yet. Tap Edit to add text.",
+    mdrEditorLabel: (title) => `Edit ${title}`,
+    mdrQuotedTextPlaceholder: "Quoted text",
+    mdrCommentPlaceholder: "Comment",
+    mdrRemoveComment: "Remove comment",
+    mdrAddComment: "Add comment",
     playAudio: "Play audio",
     pauseAudio: "Pause audio",
     loadingAudio: "Loading audio…",
@@ -141,6 +163,17 @@ const COPY: Record<PillLocale, PillCopy> = {
     testStep: (index, total) => `ทดสอบ ${index} / ${total}`,
     questionOf: (index, total) => `คำถามที่ ${index} จาก ${total}`,
     questionNumber: (index) => `คำถามที่ ${index}`,
+    mdrDefaultTitle: "เอกสาร Markdown",
+    mdrEdit: "แก้ไข",
+    mdrEdited: "แก้ไขแล้ว",
+    mdrDone: "เสร็จสิ้น",
+    mdrCancel: "ยกเลิก",
+    mdrEmptyPreview: "ยังไม่มีเนื้อหา แตะแก้ไขเพื่อเพิ่มข้อความ",
+    mdrEditorLabel: (title) => `แก้ไข ${title}`,
+    mdrQuotedTextPlaceholder: "ข้อความที่อ้างอิง",
+    mdrCommentPlaceholder: "ความคิดเห็น",
+    mdrRemoveComment: "ลบความคิดเห็น",
+    mdrAddComment: "เพิ่มความคิดเห็น",
     playAudio: "เล่นเสียง",
     pauseAudio: "หยุดเสียงชั่วคราว",
     loadingAudio: "กำลังโหลดเสียง…",

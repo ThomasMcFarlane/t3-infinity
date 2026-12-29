@@ -380,6 +380,14 @@ object T3BgMomentoClient {
     }
     val approval = isApprovalQuestion(question)
     val category = if (approval) "approvals" else "questions"
+    val tab = if (approval) "approvals" else "questions"
+    val itemKind = if (approval) {
+      "approval"
+    } else if (isReadyForTestQuestion(question)) {
+      "sign_off"
+    } else {
+      "question"
+    }
     val canonicalId = canonicalIdForQuestion(question) ?: return
     val approvalObj = question.optJSONObject("approval")
     val prompts = question.optJSONArray("prompts")
@@ -420,6 +428,9 @@ object T3BgMomentoClient {
         ?: nonEmpty(approvalObj?.optString("id", "")),
       environmentId = target.second,
       threadId = target.third,
+      tab = tab,
+      itemKind = itemKind,
+      sourceThreadId = target.third,
       config = config,
     )
   }
@@ -495,10 +506,13 @@ object T3BgMomentoClient {
     return matches(question, "kind") ||
       matches(question, "type") ||
       matches(question, "question_kind") ||
+      matches(question, "category") ||
       matches(hostCtx, "kind") ||
       matches(hostCtx, "type") ||
       matches(metadata, "kind") ||
-      matches(metadata, "type")
+      matches(metadata, "type") ||
+      question.optBoolean("ready_for_test", false) ||
+      hostCtx?.optBoolean("ready_for_test", false) == true
   }
 
   /**
