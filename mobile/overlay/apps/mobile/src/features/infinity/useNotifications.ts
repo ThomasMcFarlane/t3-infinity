@@ -29,7 +29,14 @@ import {
   type NotificationPreferencesPatch,
   type StoredInfinityNotifications,
 } from "./notifications";
-import { getMomentoSnapshot, hasMomentoSynced, subscribeMomento } from "./useMomento";
+import { getMomentoSnapshot, hasMomentoSynced, MOMENTO_ORIGIN, subscribeMomento } from "./useMomento";
+import {
+  configureBgNotifications,
+  pushSeenIdsToNative,
+  startBgNotificationsIfAllowed,
+  stopBgNotifications,
+  syncSeenIdsFromNative,
+} from "./bgNotifications";
 
 export type NotificationPermissionState =
   | "checking"
@@ -432,6 +439,15 @@ export function startInfinityNotifications(): () => void {
 
   const handlePreferencesChange = () => {
     if (!areNotificationPreferencesReady()) return;
+    const prefs = readNotificationPreferences();
+    configureBgNotifications({
+      baseUrl: MOMENTO_ORIGIN,
+      preferences: prefs,
+      hydrated: engine.isSourceHydrated("momento"),
+    });
+    if (!prefs.enabled || permissionSnapshot.state !== "granted") {
+      stopBgNotifications();
+    }
     if (!autoPromptAttemptedInSession) {
       void maybeAutoPrompt();
     }
@@ -454,9 +470,27 @@ export function startInfinityNotifications(): () => void {
   );
   const appStateSub = AppState.addEventListener("change", (state) => {
     if (state === "active") {
-      void refreshNotificationPermission();
+      stopBgNotifications();
+      syncSeenIdsFromNative(engine);
+      void refreshNotificationPermission().then((status) => {
+        if (disposed) return;
+        const prefs = readNotificationPreferences();
+        if (!prefs.enabled || status.state !== "granted") {
+          stopBgNotifications();
+        }
+      });
       handleMomentoSnapshot();
       handleThreadShellsSnapshot();
+    } else if (state === "background" || state === "inactive") {
+      if (!areNotificationPreferencesReady()) return;
+      const prefs = readNotificationPreferences();
+      startBgNotificationsIfAllowed({
+        baseUrl: MOMENTO_ORIGIN,
+        preferences: prefs,
+        permissionGranted: permissionSnapshot.state === "granted",
+        engine,
+      });
+      pushSeenIdsToNative(engine);
     }
   });
 

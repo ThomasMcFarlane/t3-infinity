@@ -11,6 +11,9 @@ import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { SettingsSection } from "../settings/components/SettingsSection";
 import { SettingsSwitchRow } from "../settings/components/SettingsSwitchRow";
 import {
+  BG_SYNC_NOTIFICATION_STRINGS,
+} from "./bgNotificationsLogic";
+import {
   NOTIFICATION_SETTINGS_STRINGS,
   resolveNotificationLocale,
   type NotificationLocale,
@@ -50,6 +53,7 @@ export function InfinityNotificationsSettings() {
   const activeLocale: NotificationLocale =
     localeOverride ?? resolveNotificationLocale(formattingLocale);
   const strings = NOTIFICATION_SETTINGS_STRINGS[activeLocale];
+  const bgStrings = BG_SYNC_NOTIFICATION_STRINGS[activeLocale];
 
   const permission = useNotificationPermission();
   const { preferences, ready, updatePreferences } = useNotificationPreferences();
@@ -220,9 +224,12 @@ export function InfinityNotificationsSettings() {
           />
         </SettingsSection>
 
-        <View className="min-w-0 px-1">
+        <View className="min-w-0 px-1 gap-2">
           <Text className="text-xs leading-5 text-foreground-muted">
             {strings.dedupFootnote}
+          </Text>
+          <Text className="text-xs leading-5 text-foreground-muted">
+            {bgStrings.settingsLabel}: {bgStrings.settingsSubtitle}
           </Text>
         </View>
         <View style={{ height: Math.max(insets.bottom, 18) }} />

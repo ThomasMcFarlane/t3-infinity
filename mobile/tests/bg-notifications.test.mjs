@@ -1,0 +1,322 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  NOTIFICATION_CHANNELS,
+  createNotificationEngine,
+} from "../overlay/apps/mobile/src/features/infinity/notifications.ts";
+
+const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const MODULE_DIR = join(
+  REPO_ROOT,
+  "mobile/overlay/apps/mobile/modules/t3-bg-notifications",
+);
+const SRC_DIR = join(
+  MODULE_DIR,
+  "android/src/main/java/expo/modules/t3bgnotifications",
+);
+const INFINITY_DIR = join(
+  REPO_ROOT,
+  "mobile/overlay/apps/mobile/src/features/infinity",
+);
+
+async function loadBgLogic() {
+  // Node 24 native TS stripping requires explicit extensions; register a tiny hook
+  // scoped to ./notifications -> ./notifications.ts so the mobile TS source stays idiomatic.
+  const { registerHooks } = await import("node:module");
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (
+        specifier === "./notifications" &&
+        context.parentURL?.endsWith("bgNotificationsLogic.ts")
+      ) {
+        return nextResolve("./notifications.ts", context);
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  try {
+    return await import("../overlay/apps/mobile/src/features/infinity/bgNotificationsLogic.ts");
+  } finally {
+    hooks.deregister();
+  }
+}
+
+test("mo-kzsau5: native Expo module files and config exist", () => {
+  const requiredFiles = [
+    join(MODULE_DIR, "expo-module.config.json"),
+    join(MODULE_DIR, "android/build.gradle"),
+    join(MODULE_DIR, "android/src/main/AndroidManifest.xml"),
+    join(SRC_DIR, "T3BgConfigStore.kt"),
+    join(SRC_DIR, "T3BgNotificationHelper.kt"),
+    join(SRC_DIR, "T3BgRestartWorker.kt"),
+    join(SRC_DIR, "T3BgSyncService.kt"),
+    join(SRC_DIR, "T3BgNotificationsModule.kt"),
+  ];
+  for (const file of requiredFiles) {
+    assert.ok(existsSync(file), `Missing required native module file: ${file}`);
+  }
+
+  const config = JSON.parse(readFileSync(join(MODULE_DIR, "expo-module.config.json"), "utf8"));
+  assert.deepEqual(config.platforms, ["android"]);
+  assert.deepEqual(config.android.modules, [
+    "expo.modules.t3bgnotifications.T3BgNotificationsModule",
+  ]);
+});
+
+test("mo-kzsau5: AndroidManifest declares FGS dataSync permissions and non-exported service", () => {
+  const manifest = readFileSync(
+    join(MODULE_DIR, "android/src/main/AndroidManifest.xml"),
+    "utf8",
+  );
+  assert.match(manifest, /android\.permission\.FOREGROUND_SERVICE"/);
+  assert.match(manifest, /android\.permission\.FOREGROUND_SERVICE_DATA_SYNC"/);
+  assert.match(manifest, /android\.permission\.POST_NOTIFICATIONS"/);
+  assert.match(manifest, /android\.permission\.INTERNET"/);
+  assert.match(manifest, /android:name="\.T3BgSyncService"/);
+  assert.match(manifest, /android:exported="false"/);
+  assert.match(manifest, /android:foregroundServiceType="dataSync"/);
+});
+
+test("mo-kzsau5: T3BgSyncService handles Android 15 onTimeout, 401/403 pause, and canonical dedup", () => {
+  const service = readFileSync(join(SRC_DIR, "T3BgSyncService.kt"), "utf8");
+  assert.match(service, /override fun onTimeout\(startId: Int, fgsType: Int\)/);
+  assert.match(service, /T3BgRestartWorker\.scheduleRestart/);
+  assert.match(service, /ServiceInfo\.FOREGROUND_SERVICE_TYPE_DATA_SYNC/);
+  assert.match(service, /code == 401 \|\| code == 403/);
+  assert.match(service, /handleAuthFailure/);
+  assert.match(service, /\/api\/v1\/events\/stream/);
+  assert.match(service, /\/api\/v1\/questions\?\$query/);
+  assert.match(service, /\/api\/v1\/auth\/tailscale-widget-token/);
+  assert.match(service, /"approval:\$approvalId"/);
+  assert.match(service, /"question:\$questionId"/);
+  // Must never log auth tokens or Authorization headers.
+  assert.doesNotMatch(service, /Log\.[a-z]\(/i);
+  assert.doesNotMatch(service, /println\(/);
+});
+
+test("mo-kzsau5: T3BgConfigStore enforces MODE_PRIVATE, Keystore encryption, and no plaintext fallback", () => {
+  const store = readFileSync(join(SRC_DIR, "T3BgConfigStore.kt"), "utf8");
+  assert.match(store, /Context\.MODE_PRIVATE/);
+  assert.match(store, /AndroidKeyStore/);
+  assert.match(store, /AES\/GCM\/NoPadding/);
+  assert.match(store, /validateMomentoOrigin/);
+  assert.match(store, /fun clearAuth\(/);
+  assert.doesNotMatch(store, /Log\.[a-z]\(/i);
+  assert.doesNotMatch(store, /println\(/);
+});
+
+test("mo-kzsau5: T3BgNotificationHelper matches notifications.ts channel IDs and uses silent t3_bg_sync", () => {
+  const helper = readFileSync(join(SRC_DIR, "T3BgNotificationHelper.kt"), "utf8");
+  assert.match(helper, /CHANNEL_BG_SYNC = "t3_bg_sync"/);
+  assert.match(helper, /NotificationManager\.IMPORTANCE_MIN/);
+  assert.match(helper, new RegExp(`"${NOTIFICATION_CHANNELS.approvals.id}"`));
+  assert.match(helper, new RegExp(`"${NOTIFICATION_CHANNELS.questions.id}"`));
+  assert.match(helper, new RegExp(`"${NOTIFICATION_CHANNELS.alerts.id}"`));
+  assert.match(helper, new RegExp(`"${NOTIFICATION_CHANNELS.prompts.id}"`));
+  assert.match(helper, /NotificationCompat\.VISIBILITY_PRIVATE/);
+  assert.match(helper, /Intent\.FLAG_ACTIVITY_SINGLE_TOP/);
+  assert.match(helper, /PendingIntent\.FLAG_IMMUTABLE/);
+});
+
+test("mo-kzsau5: JS URL validation accepts HTTPS and local/Tailscale HTTP only", async () => {
+  const { validateBgMomentoOrigin } = await loadBgLogic();
+  assert.equal(validateBgMomentoOrigin("https://momento.dynacom.dev/"), "https://momento.dynacom.dev");
+  assert.equal(validateBgMomentoOrigin("https://example.com:8443/api"), "https://example.com:8443");
+  assert.equal(validateBgMomentoOrigin("http://localhost:8080"), "http://localhost:8080");
+  assert.equal(validateBgMomentoOrigin("http://127.0.0.1:9000/"), "http://127.0.0.1:9000");
+  assert.equal(validateBgMomentoOrigin("http://10.0.0.5:3000"), "http://10.0.0.5:3000");
+  assert.equal(validateBgMomentoOrigin("http://192.168.1.20"), "http://192.168.1.20");
+  assert.equal(validateBgMomentoOrigin("http://172.16.4.1:8080"), "http://172.16.4.1:8080");
+  assert.equal(validateBgMomentoOrigin("http://100.64.10.2:8080"), "http://100.64.10.2:8080");
+  assert.equal(validateBgMomentoOrigin("http://momento.ts.net"), "http://momento.ts.net");
+  assert.equal(validateBgMomentoOrigin("http://momento.local"), "http://momento.local");
+
+  // Rejected origins.
+  assert.equal(validateBgMomentoOrigin("http://momento.dynacom.dev"), null);
+  assert.equal(validateBgMomentoOrigin("http://100.63.0.1"), null);
+  assert.equal(validateBgMomentoOrigin("http://172.32.0.1"), null);
+  assert.equal(validateBgMomentoOrigin("https://user:pass@momento.dynacom.dev"), null);
+  assert.equal(validateBgMomentoOrigin("ftp://momento.dynacom.dev"), null);
+  assert.equal(validateBgMomentoOrigin("javascript:alert(1)"), null);
+  assert.equal(validateBgMomentoOrigin("https://momento.dynacom.dev\nX-Evil: 1"), null);
+  assert.equal(validateBgMomentoOrigin(""), null);
+  assert.equal(validateBgMomentoOrigin(null), null);
+});
+
+test("mo-kzsau5: background service gating respects platform, permission, origin, and category prefs", async () => {
+  const { shouldRunBackgroundService, buildNativeBgConfig } = await loadBgLogic();
+  assert.equal(
+    shouldRunBackgroundService({
+      platform: "android",
+      enabled: true,
+      permissionGranted: true,
+      baseUrl: "https://momento.dynacom.dev",
+      preferences: DEFAULT_NOTIFICATION_PREFERENCES,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldRunBackgroundService({
+      platform: "ios",
+      enabled: true,
+      permissionGranted: true,
+      baseUrl: "https://momento.dynacom.dev",
+      preferences: DEFAULT_NOTIFICATION_PREFERENCES,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRunBackgroundService({
+      platform: "android",
+      enabled: false,
+      permissionGranted: true,
+      baseUrl: "https://momento.dynacom.dev",
+      preferences: DEFAULT_NOTIFICATION_PREFERENCES,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRunBackgroundService({
+      platform: "android",
+      enabled: true,
+      permissionGranted: false,
+      baseUrl: "https://momento.dynacom.dev",
+      preferences: DEFAULT_NOTIFICATION_PREFERENCES,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRunBackgroundService({
+      platform: "android",
+      enabled: true,
+      permissionGranted: true,
+      baseUrl: "http://evil.example.com",
+      preferences: DEFAULT_NOTIFICATION_PREFERENCES,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRunBackgroundService({
+      platform: "android",
+      enabled: true,
+      permissionGranted: true,
+      baseUrl: "https://momento.dynacom.dev",
+      preferences: {
+        enabled: true,
+        questions: false,
+        approvals: false,
+        alerts: false,
+        prompts: false,
+      },
+    }),
+    false,
+  );
+
+  // buildNativeBgConfig trims token and passes empty string through to clear native token.
+  const cfg = buildNativeBgConfig({
+    baseUrl: "https://momento.dynacom.dev/",
+    authToken: "  secret-tok  ",
+    preferences: { questions: false },
+    locale: "th-TH",
+    hydrated: true,
+  });
+  assert.deepEqual(cfg, {
+    baseUrl: "https://momento.dynacom.dev",
+    authToken: "secret-tok",
+    preferences: {
+      enabled: true,
+      questions: false,
+      approvals: true,
+      alerts: true,
+      prompts: true,
+    },
+    locale: "th",
+    hydrated: true,
+  });
+
+  const cleared = buildNativeBgConfig({
+    baseUrl: "https://momento.dynacom.dev",
+    authToken: "",
+    preferences: DEFAULT_NOTIFICATION_PREFERENCES,
+  });
+  assert.equal(cleared?.authToken, "");
+  assert.equal(
+    buildNativeBgConfig({
+      baseUrl: "http://public.example.com",
+      preferences: DEFAULT_NOTIFICATION_PREFERENCES,
+    }),
+    null,
+  );
+});
+
+test("mo-kzsau5: two-way canonical seen-ID merge deduplicates and prevents foreground replay", async () => {
+  const { mergeCanonicalSeenIds } = await loadBgLogic();
+  const merged = mergeCanonicalSeenIds(
+    ["question:q-1", "approval:a-1", " "],
+    ["approval:a-1", "question:q-2"],
+    3,
+  );
+  assert.deepEqual(merged, ["question:q-1", "approval:a-1", "question:q-2"]);
+
+  const capped = mergeCanonicalSeenIds(["id-1", "id-2"], ["id-3", "id-4"], 2);
+  assert.deepEqual(capped, ["id-3", "id-4"]);
+
+  // Simulate background native delivery of question:q-bg followed by foreground resume.
+  const engine = createNotificationEngine();
+  engine.hydrate([], "momento");
+  engine.importSeenIds(mergeCanonicalSeenIds(engine.exportSeenIds(), ["question:q-bg"]));
+  const dispatches = engine.ingestSnapshot(
+    [
+      {
+        category: "questions",
+        questionId: "q-bg",
+        status: "open",
+        title: "Already notified in background",
+        body: "Must not fire again.",
+      },
+      {
+        category: "questions",
+        questionId: "q-fg",
+        status: "open",
+        title: "New in foreground",
+        body: "Should fire once.",
+      },
+    ],
+    DEFAULT_NOTIFICATION_PREFERENCES,
+    { sourceId: "momento", synced: true, preferencesReady: true },
+  );
+  assert.equal(dispatches.length, 1);
+  assert.equal(dispatches[0].id, "question:q-fg");
+});
+
+test("mo-kzsau5: en-GB and th i18n strings cover all background sync keys", async () => {
+  const { BG_SYNC_CHANNEL_ID, BG_SYNC_NOTIFICATION_STRINGS } = await loadBgLogic();
+  assert.equal(BG_SYNC_CHANNEL_ID, "t3_bg_sync");
+  const enKeys = Object.keys(BG_SYNC_NOTIFICATION_STRINGS["en-GB"]).sort();
+  const thKeys = Object.keys(BG_SYNC_NOTIFICATION_STRINGS.th).sort();
+  assert.deepEqual(thKeys, enKeys);
+  for (const locale of ["en-GB", "th"]) {
+    for (const [key, value] of Object.entries(BG_SYNC_NOTIFICATION_STRINGS[locale])) {
+      assert.equal(typeof value, "string", `${locale}.${key} must be a string`);
+      assert.ok(value.trim().length > 0, `${locale}.${key} must be non-empty`);
+    }
+  }
+});
+
+test("mo-kzsau5: useNotifications wires background start, foreground stop, and seen-ID handoff", () => {
+  const hook = readFileSync(join(INFINITY_DIR, "useNotifications.ts"), "utf8");
+  assert.match(hook, /stopBgNotifications\(\)/);
+  assert.match(hook, /syncSeenIdsFromNative\(engine\)/);
+  assert.match(hook, /startBgNotificationsIfAllowed\(/);
+  assert.match(hook, /pushSeenIdsToNative\(engine\)/);
+  assert.match(hook, /state === "background" \|\| state === "inactive"/);
+  const stopIdx = hook.indexOf("stopBgNotifications()", hook.indexOf('state === "active"'));
+  const syncIdx = hook.indexOf("syncSeenIdsFromNative(engine)", hook.indexOf('state === "active"'));
+  const snapshotIdx = hook.indexOf("handleMomentoSnapshot()", hook.indexOf('state === "active"'));
+  assert.ok(stopIdx > -1 && syncIdx > stopIdx && snapshotIdx > syncIdx);
+});
