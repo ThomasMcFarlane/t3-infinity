@@ -1090,14 +1090,25 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
     const origFetch = globalThis.fetch;
     const origWindow = globalThis.window;
     const calls = [];
+    const authHeaders = [];
     globalThis.window = {
       location: { protocol: "t3code:" },
       desktopBridge: {
         getLocalEnvironmentBootstraps: () => [{ id: "primary", httpBaseUrl: "http://127.0.0.1:3773/" }],
       },
     };
-    globalThis.fetch = async (url) => {
+    globalThis.fetch = async (url, init) => {
       calls.push(url);
+      if (url === "/t3-infinity-config.json") {
+        return Response.json({
+          runtimeVersionsUrl: "https://t3-infinity.dynacom.dev/@t3code/desktop-frontend-runtime-versions",
+          runtimeVersionsToken: "test-rv-token-1234567890",
+        });
+      }
+      if (url === "https://t3-infinity.dynacom.dev/@t3code/desktop-frontend-runtime-versions") {
+        authHeaders.push(init?.headers?.Authorization ?? null);
+        return Response.json(livePayload);
+      }
       if (String(url).includes("127.0.0.1")) return new Response(null, { status: 404 });
       return Response.json(livePayload);
     };
@@ -1175,12 +1186,14 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
         telemetryStore: adapter,
       });
 
-      // First render registers remote origins via adapter.setEnvironments.
+      // First render registers known environments via adapter.setEnvironments.
       PersistentEnvironmentsPanel();
       await adapter.refresh();
-      assert.ok(calls.includes("https://t3.hq0.dynacom.dev/api/runtime-versions"));
-      assert.ok(calls.includes("https://t3.hq1.dynacom.dev/api/runtime-versions"));
+      assert.ok(calls.includes("/t3-infinity-config.json"));
+      assert.ok(calls.includes("https://t3-infinity.dynacom.dev/@t3code/desktop-frontend-runtime-versions"));
+      assert.deepStrictEqual(authHeaders, ["Bearer test-rv-token-1234567890"]);
       assert.ok(calls.every((u) => !String(u).includes("127.0.0.1")));
+      assert.ok(calls.every((u) => !String(u).includes("t3.hq0.dynacom.dev")));
 
       const tree = PersistentEnvironmentsPanel();
       const collectText = (n) => {

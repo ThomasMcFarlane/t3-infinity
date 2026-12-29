@@ -29,12 +29,20 @@ import {
   TELEMETRY_ENDPOINT,
   createRendererTelemetryHandler,
 } from "./renderer-telemetry-server.mjs";
+import {
+  RUNTIME_VERSIONS_PROXY_ENDPOINT,
+  createRuntimeVersionsProxyHandler,
+  deriveRuntimeVersionsUrl,
+  parseUpstreamUrls,
+} from "./runtime-versions-proxy.mjs";
 
 const {
   ASSET_DIR, DRAIN_FORCE_CLOSE_MS, DRAIN_GRACE_MS, FRONTEND_HOST, FRONTEND_PORT, METRICS_PORT,
   PERF_REPORT_ORIGIN, PERF_REPORT_TOKEN, PERF_REPORT_RATE_LIMIT_MS,
   SIGNING_KEY_FILE, T3_INFINITY_CONFIG_FILE, T3_INFINITY_DEFAULT_WIDGETS, T3_INFINITY_RIGHT_PANELS,
-  T3_INFINITY_PERF_REPORT_URL, T3_INFINITY_TELEMETRY_URL, TELEMETRY_ORIGIN,
+  T3_INFINITY_PERF_REPORT_URL, T3_INFINITY_TELEMETRY_URL, T3_INFINITY_RUNTIME_VERSIONS_URL,
+  T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM, T3_INFINITY_RUNTIME_VERSIONS_TOKEN,
+  T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TOKEN, TELEMETRY_ORIGIN,
 } = process.env;
 const rawDrainGrace = typeof DRAIN_GRACE_MS === "string" ? DRAIN_GRACE_MS.trim() : "";
 const parsedDrainGraceMs = rawDrainGrace === "" ? Number.NaN : Number(rawDrainGrace);
@@ -135,6 +143,17 @@ const perfReports = new PerfReportStore({
 });
 const rendererTelemetry = new RendererTelemetryStore();
 const handleRendererTelemetryRequest = createRendererTelemetryHandler(rendererTelemetry, {
+  countStatus: count,
+  isDraining: () => draining,
+  allowedOrigins: [TELEMETRY_ORIGIN, PERF_REPORT_ORIGIN].filter(Boolean),
+});
+const runtimeVersionsAuthToken = typeof T3_INFINITY_RUNTIME_VERSIONS_TOKEN === "string"
+  ? T3_INFINITY_RUNTIME_VERSIONS_TOKEN.trim()
+  : "";
+const handleRuntimeVersionsProxyRequest = createRuntimeVersionsProxyHandler({
+  upstreams: parseUpstreamUrls(T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM),
+  authToken: runtimeVersionsAuthToken,
+  upstreamToken: T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TOKEN ?? "",
   countStatus: count,
   isDraining: () => draining,
   allowedOrigins: [TELEMETRY_ORIGIN, PERF_REPORT_ORIGIN].filter(Boolean),
@@ -279,12 +298,14 @@ function loadRuntimeConfig() {
   let fileRightPanels = [];
   let filePerfReportUrl;
   let fileTelemetryUrl;
+  let fileRuntimeVersionsUrl;
   if (configFilePath) {
     try {
       const rawFile = readFileSync(configFilePath, "utf8");
       const parsedFile = JSON.parse(rawFile);
       filePerfReportUrl = parsedFile?.perfReportUrl;
       fileTelemetryUrl = parsedFile?.telemetryUrl;
+      fileRuntimeVersionsUrl = parsedFile?.runtimeVersionsUrl;
       fileWidgets = extractDefaultWidgetsFromPayload(parsedFile);
       fileRightPanels = extractRightPanelsFromPayload(parsedFile);
     } catch (error) {
@@ -316,7 +337,15 @@ function loadRuntimeConfig() {
   const rightPanels = mergeRightPanelLists(fileRightPanels, envRightPanels);
   const perfReportUrl = parsePerfReportUrl(T3_INFINITY_PERF_REPORT_URL ?? filePerfReportUrl);
   const telemetryUrl = parsePerfReportUrl(T3_INFINITY_TELEMETRY_URL ?? fileTelemetryUrl);
-  return { defaultWidgets, rightPanels, perfReportUrl, telemetryUrl };
+  const runtimeVersionsToken = runtimeVersionsAuthToken || undefined;
+  const runtimeVersionsUrl = runtimeVersionsToken
+    ? deriveRuntimeVersionsUrl({
+        explicitUrl: T3_INFINITY_RUNTIME_VERSIONS_URL,
+        fileUrl: fileRuntimeVersionsUrl,
+        telemetryUrl,
+      })
+    : undefined;
+  return { defaultWidgets, rightPanels, perfReportUrl, telemetryUrl, runtimeVersionsUrl, runtimeVersionsToken };
 }
 
 function sendRuntimeConfig(response, challenge, target) {
@@ -411,6 +440,14 @@ const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 },
     }
     if (handleRendererTelemetryRequest(request, response)) return;
   }
+  if (rawPath === RUNTIME_VERSIONS_PROXY_ENDPOINT && (request.method === "GET" || request.method === "OPTIONS")) {
+    if (request.headers.host && request.headers.host !== FRONTEND_HOST) {
+      writeError(response, 404);
+      return;
+    }
+    void handleRuntimeVersionsProxyRequest(request, response);
+    return;
+  }
   if (request.headers.host !== FRONTEND_HOST || !target?.startsWith("/") || target.startsWith("//")) {
     writeError(response, 404);
     return;
@@ -428,7 +465,7 @@ const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 },
   }
   if (path.includes("\\") || path.includes("\0") || /(?:^|\/)\.{1,2}(?:\/|$)/.test(path) ||
       isBackendPath(path) || path === PERF_REPORT_PATH || path === PERF_REPORTS_PATH ||
-      path === TELEMETRY_ENDPOINT) {
+      path === TELEMETRY_ENDPOINT || path === RUNTIME_VERSIONS_PROXY_ENDPOINT) {
     writeError(response, 404);
     return;
   }
@@ -453,6 +490,10 @@ frontend.setTimeout(60_000);
 const metrics = createServer((request, response) => {
   if (handlePerfRequest(request, response)) return;
   if (handleRendererTelemetryRequest(request, response)) return;
+  if (request.url?.split("?", 1)[0] === RUNTIME_VERSIONS_PROXY_ENDPOINT) {
+    void handleRuntimeVersionsProxyRequest(request, response);
+    return;
+  }
   if (request.method === "GET" && request.url === "/healthz") {
     response.writeHead(200, {
       "Cache-Control": "no-store",

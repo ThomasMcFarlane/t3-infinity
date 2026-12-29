@@ -7,6 +7,7 @@
  */
 
 export const RUNTIME_VERSIONS_PATH = "/api/runtime-versions";
+const RUNTIME_CONFIG_PATH = "/t3-infinity-config.json";
 export const RUNTIME_VERSIONS_POLL_INTERVAL_MS = 60_000;
 export const RUNTIME_VERSIONS_FAILURE_BACKOFF_MS = 15_000;
 export const RUNTIME_VERSIONS_FETCH_TIMEOUT_MS = 12_000;
@@ -310,6 +311,44 @@ export function httpOrigin(value, remoteOnly = false) {
   }
 }
 
+export function parseRuntimeVersionsFallbackUrl(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.username || url.password || url.search || url.hash) return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+function extractKnownEnvironments(values) {
+  const byId = new Map();
+  for (const value of Array.isArray(values) ? values : []) {
+    if (!value || typeof value !== "object") continue;
+    const id = nonEmptyString(value.environmentId ?? value.id);
+    if (!id) continue;
+    let entry = byId.get(id);
+    if (!entry) {
+      entry = { id, nodes: [] };
+      byId.set(id, entry);
+    }
+    if (Array.isArray(value.nodes)) {
+      for (const node of value.nodes) {
+        const normalized = nonEmptyString(node)?.toLowerCase();
+        if (normalized && !entry.nodes.includes(normalized)) {
+          entry.nodes.push(normalized);
+        }
+      }
+    }
+  }
+  return [...byId.values()];
+}
+
 // Keep catalogue ownership even when several connections share an HTTP origin.
 function remoteCandidates(values) {
   const byOrigin = new Map();
@@ -322,14 +361,20 @@ function remoteCandidates(values) {
     const { environments } = byOrigin.get(origin);
     const id = nonEmptyString(value.environmentId);
     if (id && !environments.some(env => env.id === id)) {
-      environments.push({ id, nodes: Array.isArray(value.nodes) ? value.nodes : [] });
+      environments.push({
+        id,
+        nodes: Array.isArray(value.nodes)
+          ? value.nodes.map(n => nonEmptyString(n)?.toLowerCase()).filter(Boolean)
+          : [],
+      });
     }
   }
   return [...byOrigin.values()];
 }
 
 // Never resolve a relative URL against the desktop custom protocol.
-function runtimeCandidates(win, remotes) {
+function runtimeCandidates(win, remotes, discoveredFallbackUrl = null) {
+  const list = [...remotes];
   const location = win?.location;
   const web = location?.protocol === "http:" || location?.protocol === "https:";
   let origin = location?.origin;
@@ -339,13 +384,20 @@ function runtimeCandidates(win, remotes) {
       const primary = Array.isArray(entries) && entries.find(entry => entry?.id === "primary");
       origin = httpOrigin(primary?.httpBaseUrl);
     } catch {
-      return remotes;
+      origin = null;
     }
-    if (!origin) return remotes;
   }
-  if (remotes.some(remote => remote.url === origin + RUNTIME_VERSIONS_PATH)) return remotes;
-  const url = web ? RUNTIME_VERSIONS_PATH : origin + RUNTIME_VERSIONS_PATH;
-  return [...remotes, { url, environments: [], fallback: true }];
+  if (web || origin) {
+    const fullUrl = origin ? origin + RUNTIME_VERSIONS_PATH : RUNTIME_VERSIONS_PATH;
+    const url = web ? RUNTIME_VERSIONS_PATH : fullUrl;
+    if (!list.some(remote => remote.url === fullUrl || remote.url === url)) {
+      list.push({ url, environments: [], fallback: true });
+    }
+  }
+  if (discoveredFallbackUrl && !list.some(remote => remote.url === discoveredFallbackUrl)) {
+    list.push({ url: discoveredFallbackUrl, environments: [], fallback: true });
+  }
+  return list;
 }
 
 export function resolveRuntimeVersionsUrl(win = globalThis.window, origins = []) {
@@ -1015,21 +1067,52 @@ function hasTelemetry(entry) {
   return entry.resources?.cpuPercent != null || entry.resources?.memoryPercent != null;
 }
 
+function mergeKnownEnvironments(remotes, knownEnvironments = []) {
+  const byId = new Map();
+  for (const { environments } of remotes) {
+    for (const env of environments) {
+      if (!env?.id) continue;
+      let entry = byId.get(env.id);
+      if (!entry) {
+        entry = { id: env.id, nodes: [] };
+        byId.set(env.id, entry);
+      }
+      for (const node of Array.isArray(env.nodes) ? env.nodes : []) {
+        const lower = nonEmptyString(node)?.toLowerCase();
+        if (lower && !entry.nodes.includes(lower)) entry.nodes.push(lower);
+      }
+    }
+  }
+  for (const env of Array.isArray(knownEnvironments) ? knownEnvironments : []) {
+    if (!env?.id) continue;
+    let entry = byId.get(env.id);
+    if (!entry) {
+      entry = { id: env.id, nodes: [] };
+      byId.set(env.id, entry);
+    }
+    for (const node of Array.isArray(env.nodes) ? env.nodes : []) {
+      const lower = nonEmptyString(node)?.toLowerCase();
+      if (lower && !entry.nodes.includes(lower)) entry.nodes.push(lower);
+    }
+  }
+  return [...byId.values()];
+}
+
 // The live API can report every machine's threads with only a node name.
 // Only associate a node with a single, unambiguous catalogue environment.
-function catalogueNodes(remotes) {
+function catalogueNodes(environments) {
   const owners = new Map();
-  for (const { environments } of remotes) {
-    for (const { id, nodes } of environments) {
-      for (const node of nodes) {
-        owners.set(node, owners.has(node) && owners.get(node) !== id ? null : id);
-      }
+  for (const { id, nodes } of environments) {
+    for (const node of nodes) {
+      const key = nonEmptyString(node)?.toLowerCase();
+      if (!key) continue;
+      owners.set(key, owners.has(key) && owners.get(key) !== id ? null : id);
     }
   }
   return owners;
 }
 
-function combineSources(sources, remotes) {
+function combineSources(sources, remotes, knownEnvironments = []) {
   if (!sources.length) return null;
   const threads = Object.create(null);
   const nodes = Object.create(null);
@@ -1041,14 +1124,15 @@ function combineSources(sources, remotes) {
       nodes[id] ??= entry;
     }
   }
+  const allEnvironments = mergeKnownEnvironments(remotes, knownEnvironments);
   return {
     latest: sources[0].payload.latest,
     receivedAtMs: sources[0].receivedAtMs,
     threads,
     nodes,
     sources,
-    nodeOwners: catalogueNodes(remotes),
-    environmentIds: remotes.flatMap(remote => remote.environments.map(env => env.id)),
+    nodeOwners: catalogueNodes(allEnvironments),
+    environmentIds: allEnvironments.map(env => env.id),
   };
 }
 
@@ -1075,13 +1159,17 @@ function resolveThreadEntry(snapshot, threadId, environmentId) {
       if (!Object.hasOwn(payload.threads, key)) continue;
       const thread = payload.threads[key];
       if (target) {
-        const owner = thread.environmentId ?? snapshot.nodeOwners?.get(thread.node?.toLowerCase());
+        const nodeLower = thread.node?.toLowerCase();
+        const hasNodeOwner = Boolean(nodeLower && snapshot.nodeOwners?.has(nodeLower));
+        const owner = thread.environmentId ?? (hasNodeOwner ? snapshot.nodeOwners.get(nodeLower) : undefined);
         if (owner && owner !== target) continue;
         if (!owner && key === bare && snapshot.environmentIds?.length) {
-          if (!own || environments.length > 1) continue;
-          // A cluster-wide response can include a different node even on
-          // the target's own origin. Do not infer ownership from its URL.
-          if (thread.node && Object.keys(payload.nodes ?? {}).length > 1) continue;
+          const ambiguousNodeOwner = hasNodeOwner && owner === null;
+          if (ambiguousNodeOwner) continue;
+          // For threads without a node field, keep strict origin scoping.
+          // When thread.node is present and unowned by any other environment
+          // (e.g. worker nodes or cluster-wide fallback payloads), allow it.
+          if (!thread.node && (!own || environments.length > 1)) continue;
         }
       }
       // Prefer usable readings to version-only entries, and the target's
@@ -1149,12 +1237,28 @@ export function createRuntimeVersionsStore({
   let lastAttemptAt = 0;
   let consecutiveFailures = 0;
   let origins = [];
+  let knownEnvironments = [];
+  let discoveredPrimaryUrl = parseRuntimeVersionsFallbackUrl(win?.__T3_INFINITY_RUNTIME_VERSIONS_URL__) ?? null;
+  let discoveredPrimaryToken = nonEmptyString(win?.__T3_INFINITY_RUNTIME_VERSIONS_TOKEN__) ?? null;
+  let configLookupDone = Boolean(discoveredPrimaryUrl);
   let inFlight = null;
   let timer = null;
   let visibilityBound = false;
   const listeners = new Set();
 
   const explicitCandidates = [...new Set(candidateUrls)].map(url => ({ url, environments: [] }));
+
+  function abortRequest(request) {
+    if (!request?.controllers) return;
+    for (const controller of request.controllers) {
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort errors.
+      }
+    }
+    request.controllers.clear();
+  }
 
   function notify() {
     for (const listener of listeners) {
@@ -1194,22 +1298,67 @@ export function createRuntimeVersionsStore({
     }
   }
 
-  async function fetchCandidate(url, request) {
+  async function fetchCandidate(url, request, authToken = null) {
     const controller = typeof AbortController === "function" ? new AbortController() : null;
-    request.controller = controller;
+    if (controller) request.controllers.add(controller);
     let timeoutId = null;
     try {
       if (controller && fetchTimeoutMs > 0 && typeof setTimeoutImpl === "function") {
         timeoutId = setTimeoutImpl(() => controller.abort(), fetchTimeoutMs);
         timeoutId?.unref?.();
       }
-      const response = await fetchImpl(url, { signal: controller?.signal, credentials: "omit" });
+      const fetchOptions = { signal: controller?.signal, credentials: "omit" };
+      if (authToken) {
+        fetchOptions.headers = { Authorization: `Bearer ${authToken}` };
+      }
+      const response = await fetchImpl(url, fetchOptions);
       if (!response?.ok) return null;
       return normalizeRuntimeVersionsPayload(await response.json());
     } catch {
       // Offline, timed out, or a successful SPA fallback containing HTML.
       return null;
     } finally {
+      if (controller) request.controllers.delete(controller);
+      if (timeoutId !== null && typeof clearTimeoutImpl === "function") clearTimeoutImpl(timeoutId);
+    }
+  }
+
+  async function discoverRuntimeConfig(request) {
+    if (configLookupDone || explicitCandidates.length || !fetchImpl) {
+      return { url: discoveredPrimaryUrl, token: discoveredPrimaryToken };
+    }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    if (controller) request.controllers.add(controller);
+    let timeoutId = null;
+    try {
+      if (controller && fetchTimeoutMs > 0 && typeof setTimeoutImpl === "function") {
+        timeoutId = setTimeoutImpl(() => controller.abort(), Math.min(fetchTimeoutMs, 5_000));
+        timeoutId?.unref?.();
+      }
+      const response = await fetchImpl(RUNTIME_CONFIG_PATH, {
+        method: "GET",
+        mode: "same-origin",
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+        signal: controller?.signal,
+      });
+      if (response?.status === 404) {
+        configLookupDone = true;
+        return { url: null, token: null };
+      }
+      if (!response?.ok) return { url: null, token: null };
+      const cfg = await response.json();
+      configLookupDone = true;
+      const url = parseRuntimeVersionsFallbackUrl(cfg?.runtimeVersionsUrl);
+      const token = nonEmptyString(cfg?.runtimeVersionsToken);
+      if (url) discoveredPrimaryUrl = url;
+      if (token) discoveredPrimaryToken = token;
+      return { url: discoveredPrimaryUrl, token: discoveredPrimaryToken };
+    } catch {
+      return { url: null, token: null };
+    } finally {
+      if (controller) request.controllers.delete(controller);
       if (timeoutId !== null && typeof clearTimeoutImpl === "function") clearTimeoutImpl(timeoutId);
     }
   }
@@ -1217,33 +1366,83 @@ export function createRuntimeVersionsStore({
   async function refresh() {
     if (inFlight) return inFlight.promise;
     if (!fetchImpl) return snapshot;
-    const candidates = explicitCandidates.length ? explicitCandidates : runtimeCandidates(win, origins);
-    if (!candidates.length) {
-      if (snapshot) {
-        snapshot = null;
-        notify();
-      }
-      return null;
-    }
 
     lastAttemptAt = nowImpl();
-    const request = {};
+    const request = { controllers: new Set() };
     inFlight = request;
     request.promise = (async () => {
       const sources = [];
-      for (const candidate of candidates) {
-        // Node statistics and version-only records cannot satisfy the cards.
-        // Query every connected origin once, including after a partial result.
-        if (candidate.fallback && sources.some(({ payload }) =>
-          Object.values(payload.threads).some(hasTelemetry))) break;
-        const payload = await fetchCandidate(candidate.url, request);
-        if (request !== inFlight) return snapshot;
-        if (payload) sources.push({ ...candidate, payload, receivedAtMs: nowImpl() });
+      const hasAnyThreadTelemetry = () => sources.some(({ payload }) =>
+        Object.values(payload.threads).some(hasTelemetry));
+
+      // PRIMARY source on Desktop (t3code://app): single token-authenticated
+      // runtimeVersionsUrl from /t3-infinity-config.json (no URL-scraping).
+      if (!explicitCandidates.length) {
+        if (!configLookupDone && win?.location?.protocol === "t3code:") {
+          await discoverRuntimeConfig(request);
+          if (request !== inFlight) return snapshot;
+        }
+        if (discoveredPrimaryUrl) {
+          const payload = await fetchCandidate(discoveredPrimaryUrl, request, discoveredPrimaryToken);
+          if (request !== inFlight) return snapshot;
+          if (payload) {
+            sources.push({
+              url: discoveredPrimaryUrl,
+              environments: [],
+              primary: true,
+              payload,
+              receivedAtMs: nowImpl(),
+            });
+            consecutiveFailures = 0;
+            lastSuccessAt = nowImpl();
+            snapshot = combineSources(sources, origins, knownEnvironments);
+            notify();
+            return snapshot;
+          }
+        }
       }
+
+      const candidates = explicitCandidates.length
+        ? explicitCandidates
+        : runtimeCandidates(win, origins);
+      if (!candidates.length && !discoveredPrimaryUrl) {
+        if (snapshot) {
+          snapshot = null;
+          notify();
+        }
+        return null;
+      }
+
+      const primaryCandidates = candidates.filter(candidate => !candidate.fallback);
+      const fallbackCandidates = candidates.filter(candidate => candidate.fallback);
+
+      if (primaryCandidates.length > 0) {
+        const results = await Promise.allSettled(primaryCandidates.map(async (candidate) => {
+          const payload = await fetchCandidate(candidate.url, request);
+          if (request !== inFlight || !payload) return null;
+          return { ...candidate, payload, receivedAtMs: nowImpl() };
+        }));
+        if (request !== inFlight) return snapshot;
+        for (const result of results) {
+          if (result.status === "fulfilled" && result.value) {
+            sources.push(result.value);
+          }
+        }
+      }
+
+      if (!hasAnyThreadTelemetry()) {
+        for (const candidate of fallbackCandidates) {
+          if (hasAnyThreadTelemetry()) break;
+          const payload = await fetchCandidate(candidate.url, request);
+          if (request !== inFlight) return snapshot;
+          if (payload) sources.push({ ...candidate, payload, receivedAtMs: nowImpl() });
+        }
+      }
+
       if (sources.length) {
         consecutiveFailures = 0;
         lastSuccessAt = nowImpl();
-        snapshot = combineSources(sources, origins);
+        snapshot = combineSources(sources, origins, knownEnvironments);
         notify();
         return snapshot;
       }
@@ -1256,20 +1455,41 @@ export function createRuntimeVersionsStore({
     return request.promise;
   }
 
+  function setKnownEnvironments(values) {
+    const nextKnown = extractKnownEnvironments(values);
+    if (JSON.stringify(nextKnown) === JSON.stringify(knownEnvironments)) return;
+    knownEnvironments = nextKnown;
+    if (snapshot) {
+      snapshot = combineSources(snapshot.sources, origins, knownEnvironments);
+      notify();
+    }
+  }
+
   function setRemoteOrigins(values) {
     if (explicitCandidates.length) return;
     const next = remoteCandidates(values);
-    if (JSON.stringify(next) === JSON.stringify(origins)) return;
+    const nextKnown = extractKnownEnvironments(values);
+    const originsChanged = JSON.stringify(next) !== JSON.stringify(origins);
+    const knownChanged = JSON.stringify(nextKnown) !== JSON.stringify(knownEnvironments);
+    if (!originsChanged && !knownChanged) return;
     origins = next;
-    inFlight?.controller?.abort();
+    knownEnvironments = nextKnown;
+    if (!originsChanged) {
+      if (snapshot) {
+        snapshot = combineSources(snapshot.sources, origins, knownEnvironments);
+        notify();
+      }
+      return;
+    }
+    abortRequest(inFlight);
     inFlight = null;
     // Do not relabel cached bare keys if a URL is reassigned to a new
     // environment. Retain only sources with unchanged ownership.
     if (snapshot) {
-      const retained = snapshot.sources.filter(source => next.some(candidate =>
+      const retained = snapshot.sources.filter(source => source.primary || next.some(candidate =>
         candidate.url === source.url
         && JSON.stringify(candidate.environments) === JSON.stringify(source.environments)));
-      snapshot = combineSources(retained, origins);
+      snapshot = combineSources(retained, origins, knownEnvironments);
       notify();
     }
     lastSuccessAt = 0;
@@ -1312,7 +1532,7 @@ export function createRuntimeVersionsStore({
       doc.removeEventListener("visibilitychange", onVisibilityChange);
       visibilityBound = false;
     }
-    inFlight?.controller?.abort();
+    abortRequest(inFlight);
     inFlight = null;
   }
 
@@ -1342,6 +1562,7 @@ export function createRuntimeVersionsStore({
     getSnapshot,
     getThreadEntry,
     setRemoteOrigins,
+    setKnownEnvironments,
     refresh,
     stop: stopPolling,
   };
