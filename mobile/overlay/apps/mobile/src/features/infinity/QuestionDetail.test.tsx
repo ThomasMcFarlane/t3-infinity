@@ -9,6 +9,8 @@ const answerQuestion = vi.hoisted(() => vi.fn());
 vi.mock("./useMomento", () => ({ client: { getQuestion, answerQuestion } }));
 vi.mock("react-native", () => ({
   View: "div",
+  Platform: { OS: "android" },
+  StatusBar: { currentHeight: 0 },
   Pressable: ({
     children,
     disabled,
@@ -22,6 +24,9 @@ vi.mock("react-native", () => ({
       {children}
     </button>
   ),
+}));
+vi.mock("react-native-safe-area-context", () => ({
+  useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
 }));
 vi.mock("../../components/ui/AppText", () => ({
   AppText: ({ children }: { children: ReactNode }) => <span>{children}</span>,
