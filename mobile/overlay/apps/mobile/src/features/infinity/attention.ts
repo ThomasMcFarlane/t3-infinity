@@ -22,6 +22,16 @@ export function filterRows<T extends Row>(rows: T[], filters: Filters, seen: See
 
 export type Drawer = { tab: Tab; selected?: string; all?: boolean } | null;
 
+const DEFAULT_TAB_PRIORITY: readonly Tab[] = ["approval", "input", "own", "waiting"];
+
+export function selectDefaultTab(counts: Record<Tab, number>, currentTab?: Tab | null): Tab | null {
+  if (currentTab && counts[currentTab] > 0) return currentTab;
+  for (const tab of DEFAULT_TAB_PRIORITY) {
+    if (counts[tab] > 0) return tab;
+  }
+  return null;
+}
+
 export function selectTab(drawer: Drawer, tab: Tab): Drawer {
   if (drawer?.tab === tab && !drawer.all) return drawer.selected ? { tab } : null;
   return { tab };

@@ -107,6 +107,35 @@ function ActivityLabel({ compact, running, provider, activity, startedAt }: Acti
   );
 }
 
+function activeSegmentStyle(tab: Tab, dark: boolean, neutralHighlight: string) {
+  if (tab === "approval") {
+    return {
+      backgroundColor: dark ? "rgba(251, 191, 36, 0.2)" : "rgba(217, 119, 6, 0.14)",
+      borderColor: dark ? "rgba(251, 191, 36, 0.45)" : "rgba(217, 119, 6, 0.38)",
+      borderWidth: 1,
+    };
+  }
+  if (tab === "input") {
+    return {
+      backgroundColor: dark ? "rgba(123, 167, 255, 0.2)" : "rgba(37, 99, 235, 0.12)",
+      borderColor: dark ? "rgba(123, 167, 255, 0.45)" : "rgba(37, 99, 235, 0.35)",
+      borderWidth: 1,
+    };
+  }
+  if (tab === "own") {
+    return {
+      backgroundColor: dark ? "rgba(57, 198, 120, 0.18)" : "rgba(22, 128, 66, 0.12)",
+      borderColor: dark ? "rgba(57, 198, 120, 0.42)" : "rgba(22, 128, 66, 0.35)",
+      borderWidth: 1,
+    };
+  }
+  return {
+    backgroundColor: neutralHighlight,
+    borderColor: dark ? "rgba(255, 255, 255, 0.18)" : "rgba(0, 0, 0, 0.14)",
+    borderWidth: 1,
+  };
+}
+
 export function PillBar({
   counts,
   current,
@@ -134,20 +163,21 @@ export function PillBar({
   const dark = colorScheme === "dark";
   const highlight = colors["--color-thread-selected"];
   const compact = Boolean(voiceDock);
-  const button = compact ? "min-h-11 min-w-8" : "min-h-11 min-w-11";
+  const button = compact ? "min-h-9 min-w-8" : "min-h-9 min-w-10";
   const yellow = dark ? "#facc15" : "#855600";
+  const ownSelected = expanded && current === "own";
   return (
-    <View className="max-w-full min-w-0 shrink-0 self-center flex-row items-center justify-center overflow-hidden rounded-full border border-input-border bg-grouped-card px-1">
+    <View className="max-w-full min-w-0 shrink-0 self-center flex-row items-center justify-center gap-0.5 overflow-hidden rounded-full border border-input-border bg-grouped-card px-1.5 py-1">
       {counts.own > 0 && (
         <Pressable
           accessibilityRole="tab"
           accessibilityLabel={running ? activity || "Running" : "Fleet"}
-          accessibilityState={{ selected: current === "own" }}
+          accessibilityState={{ selected: ownSelected }}
           onPress={() => select("own")}
           className={compact
-            ? "min-h-11 min-w-0 shrink flex-row items-center rounded-full px-1"
-            : "min-h-11 min-w-0 shrink flex-row items-center gap-1.5 rounded-full px-2"}
-          style={{ backgroundColor: current === "own" ? highlight : undefined }}
+            ? "min-h-9 min-w-0 shrink flex-row items-center rounded-full px-1.5"
+            : "min-h-9 min-w-0 shrink flex-row items-center gap-1.5 rounded-full px-2.5"}
+          style={ownSelected ? activeSegmentStyle("own", dark, highlight) : undefined}
         >
           <ActivityLabel
             compact={compact}
@@ -158,23 +188,24 @@ export function PillBar({
           />
         </Pressable>
       )}
-      {segments.map(
-        (tab) =>
-          counts[tab] > 0 && (
-            <Pressable
-              key={tab}
-              accessibilityRole="tab"
-              accessibilityLabel={counts[tab] + " " + titles[tab]}
-              accessibilityState={{ selected: current === tab }}
-              onPress={() => select(tab)}
-              className={`${button} flex-row items-center justify-center rounded-full ${compact ? "gap-0.5 px-0.5" : "gap-1 px-1"}`}
-              style={{ backgroundColor: current === tab ? highlight : undefined }}
-            >
-              <SymbolIcon tab={tab} />
-              <Text className="font-t3-bold text-sm">{counts[tab]}</Text>
-            </Pressable>
-          ),
-      )}
+      {segments.map((tab) => {
+        if (counts[tab] <= 0) return null;
+        const selected = expanded && current === tab;
+        return (
+          <Pressable
+            key={tab}
+            accessibilityRole="tab"
+            accessibilityLabel={counts[tab] + " " + titles[tab]}
+            accessibilityState={{ selected }}
+            onPress={() => select(tab)}
+            className={`${button} flex-row items-center justify-center rounded-full ${compact ? "gap-0.5 px-1.5" : "gap-1 px-2.5"}`}
+            style={selected ? activeSegmentStyle(tab, dark, highlight) : undefined}
+          >
+            <SymbolIcon tab={tab} />
+            <Text className="font-t3-bold text-sm" style={selected && tab === "approval" ? { color: dark ? "#fbbf24" : "#a16207" } : selected && tab === "input" ? { color: dark ? "#7ba7ff" : "#2563eb" } : undefined}>{counts[tab]}</Text>
+          </Pressable>
+        );
+      })}
       {onPause && (
         <Pressable
           accessibilityRole="button"

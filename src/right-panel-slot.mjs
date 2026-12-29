@@ -25,6 +25,7 @@ import {
   getPinnedWidgetStore,
   getRuntimeConfigStore,
   getThemeStore,
+  markImmutableStringRecordForSignatureCache,
   parseAllowedWidgetUrl,
   readHostThemeCssVars,
   resolveWidgetId,
@@ -604,36 +605,95 @@ function isOpaqueOrMatchingIdTitle(key, title) {
 
 const RIGHT_PANEL_TITLES_CACHE = new WeakMap();
 const PRE_SANITISED_RIGHT_PANEL_TITLES = new WeakSet();
+const RIGHT_PANEL_TITLES_SIGNATURE_CACHE = new WeakMap();
+const RIGHT_PANEL_TITLE_ROW_CACHE = new WeakMap();
+let lastRightPanelTitlesState = null;
+
+function extractRightPanelTitleEntry(thread) {
+  if (!thread || typeof thread !== "object") return null;
+  if (RIGHT_PANEL_TITLE_ROW_CACHE.has(thread)) {
+    return RIGHT_PANEL_TITLE_ROW_CACHE.get(thread);
+  }
+  const rawId = thread.id ?? thread.threadId;
+  const threadId = typeof rawId === "string" ? rawId.trim() : "";
+  let entry = null;
+  if (threadId && threadId !== "__proto__" && threadId !== "constructor" && threadId !== "prototype") {
+    const rawTitle = typeof thread.title === "string" ? thread.title.trim() : "";
+    const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
+    const rawChatKey = envId ? `${envId}:${threadId}` : null;
+    const chatKey = rawChatKey && rawChatKey !== "__proto__" && rawChatKey !== "constructor" && rawChatKey !== "prototype"
+      ? rawChatKey
+      : null;
+    if (rawTitle && !isOpaqueOrMatchingIdTitle(chatKey ?? threadId, rawTitle)) {
+      entry = { threadId, chatKey, title: rawTitle };
+    }
+  }
+  RIGHT_PANEL_TITLE_ROW_CACHE.set(thread, entry);
+  return entry;
+}
+
+function sameRightPanelTitleEntries(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.threadId === b.threadId && a.chatKey === b.chatKey && a.title === b.title;
+}
+
+function getRightPanelTitlesSignature(record) {
+  if (!record || typeof record !== "object") return "";
+  if (PRE_SANITISED_RIGHT_PANEL_TITLES.has(record) && RIGHT_PANEL_TITLES_SIGNATURE_CACHE.has(record)) {
+    return RIGHT_PANEL_TITLES_SIGNATURE_CACHE.get(record);
+  }
+  const sig = serialiseStringRecordSignature(record);
+  if (PRE_SANITISED_RIGHT_PANEL_TITLES.has(record)) {
+    RIGHT_PANEL_TITLES_SIGNATURE_CACHE.set(record, sig);
+  }
+  return sig;
+}
 
 export function buildRightPanelThreadTitlesMap(threadShells) {
   if (!Array.isArray(threadShells) || threadShells.length === 0) return null;
   if (RIGHT_PANEL_TITLES_CACHE.has(threadShells)) {
     return RIGHT_PANEL_TITLES_CACHE.get(threadShells);
   }
+  // Fast incremental check: when shells update non-title fields (timestamps, run status),
+  // reuse the prior titles map and its cached signature without allocating/sorting 11k keys.
+  if (lastRightPanelTitlesState && lastRightPanelTitlesState.shells.length === threadShells.length) {
+    const prevShells = lastRightPanelTitlesState.shells;
+    let changed = false;
+    for (let i = 0; i < threadShells.length; i += 1) {
+      if (threadShells[i] === prevShells[i]) continue;
+      if (!sameRightPanelTitleEntries(extractRightPanelTitleEntry(threadShells[i]), extractRightPanelTitleEntry(prevShells[i]))) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) {
+      const reused = lastRightPanelTitlesState.result;
+      lastRightPanelTitlesState = { shells: threadShells, result: reused };
+      RIGHT_PANEL_TITLES_CACHE.set(threadShells, reused);
+      return reused;
+    }
+  }
   const titles = {};
   let count = 0;
-  for (const thread of threadShells) {
-    if (!thread || typeof thread !== "object") continue;
-    const rawId = thread.id ?? thread.threadId;
-    const threadId = typeof rawId === "string" ? rawId.trim() : "";
-    if (!threadId || threadId === "__proto__" || threadId === "constructor" || threadId === "prototype") continue;
-    const rawTitle = typeof thread.title === "string" ? thread.title.trim() : "";
-    const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
-    const chatKey = envId ? `${envId}:${threadId}` : null;
-    if (!rawTitle || isOpaqueOrMatchingIdTitle(chatKey ?? threadId, rawTitle)) continue;
-    if (chatKey && chatKey !== "__proto__" && chatKey !== "constructor" && chatKey !== "prototype") {
-      titles[chatKey] = rawTitle;
+  for (let i = 0; i < threadShells.length; i += 1) {
+    const entry = extractRightPanelTitleEntry(threadShells[i]);
+    if (!entry) continue;
+    if (entry.chatKey) {
+      titles[entry.chatKey] = entry.title;
       count += 1;
     }
-    if (!Object.prototype.hasOwnProperty.call(titles, threadId)) {
-      titles[threadId] = rawTitle;
+    if (!Object.prototype.hasOwnProperty.call(titles, entry.threadId)) {
+      titles[entry.threadId] = entry.title;
       count += 1;
     }
   }
   const result = count > 0 ? titles : null;
   if (result) {
     PRE_SANITISED_RIGHT_PANEL_TITLES.add(result);
+    markImmutableStringRecordForSignatureCache(result);
   }
+  lastRightPanelTitlesState = { shells: threadShells, result };
   RIGHT_PANEL_TITLES_CACHE.set(threadShells, result);
   return result;
 }
@@ -1366,7 +1426,7 @@ export function RightPanelSurfaceFrame({
     }
     return {
       resolvedThreadTitles: safe,
-      resolvedThreadTitlesSignature: serialiseStringRecordSignature(safe),
+      resolvedThreadTitlesSignature: getRightPanelTitlesSignature(safe),
     };
   }, [allowThreadTitles, explicitThreadTitles, liveThreadShells, chatKey, threadId, threadTitle]);
 
@@ -1544,6 +1604,9 @@ export function RightPanelSurfaceFrame({
     postToPanel(frame.contentWindow, resolvedPanel.origin, currentContext);
   }, [isDirectMode, visible, activePanel?.id, resolvedPanel?.origin, currentContext]);
 
+  const currentContextRef = React.useRef(currentContext);
+  currentContextRef.current = currentContext;
+
   React.useEffect(() => {
     if (isDirectMode) return;
     if (!activePanel || !resolvedPanel) return;
@@ -1555,7 +1618,7 @@ export function RightPanelSurfaceFrame({
         expectedOrigin: activeOriginRef.current,
         widgetId: activePanel.id,
         chatKey,
-        getContext: () => currentContext,
+        getContext: () => currentContextRef.current,
         onReady: () => {
           widgetReadyRef.current = true;
           // Give the embedded panel one settle window (~120ms) after t3:widget_ready
@@ -1578,7 +1641,7 @@ export function RightPanelSurfaceFrame({
     return () => {
       globalThis.window?.removeEventListener("message", onMessage);
     };
-  }, [isDirectMode, activePanel?.id, resolvedPanel?.origin, chatKey, currentContext, voiceDockStore, pinnedStore, scheduleFrameBootstrapClear, finishFrameBootstrap]);
+  }, [isDirectMode, activePanel?.id, resolvedPanel?.origin, chatKey, voiceDockStore, pinnedStore, scheduleFrameBootstrapClear, finishFrameBootstrap]);
 
   React.useEffect(() => () => {
     if (typeof directReloadArmCleanupRef.current === "function") {

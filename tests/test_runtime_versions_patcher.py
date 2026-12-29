@@ -21,12 +21,22 @@ class RuntimeVersionsPatcherTest(unittest.TestCase):
     def test_transform_chat_details(self):
         sample = (
             "function zF(e){return null}"
-            "var d={context:n.context&&e.usage.contextWindow?(0,$.jsx)(zF,{usage:e.usage.contextWindow}):null,"
-            "machineLoad:null};"
+            'function PP(e){'
+            'const a=(0,$.jsx)(`aside`,{...d,"data-workspace-focus-key":`details:${n.environmentId}:${n.threadId}`,'
+            'className:G(`absolute z-20`,g>0&&`transition-[top] duration-150 ease-out motion-reduce:transition-none`),'
+            'style:{right:m.right,top:m.y,width:m.width,maxHeight:O},"data-density":k,'
+            '"data-thread-details-panel":`inline`,children:K});'
+            'const b=(0,$.jsx)(`div`,{"data-density":k,"data-thread-details-panel":`popover`,children:K});'
+            'return [a,b];}'
         )
         out = PATCHER["transform_chat_details"](sample)
-        self.assertIn("createRuntimeDetailsComponent(Z,$.jsx,$.jsxs,_F)", out)
-        self.assertIn("(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:e.threadId,environmentId:e.environmentId})", out)
+        self.assertIn("createRuntimeDetailsComponent(Z,$.jsx,$.jsxs,null)", out)
+        self.assertIn("t3-rt-panel-stack absolute z-20 flex flex-col gap-2", out)
+        self.assertIn("t3-rt-panel-stack flex flex-col gap-2", out)
+        self.assertEqual(
+            out.count("(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:n.threadId,environmentId:n.environmentId})"),
+            2,
+        )
 
     def test_transform_main_tooltip_0_1_19(self):
         sample = (
@@ -39,14 +49,23 @@ class RuntimeVersionsPatcherTest(unittest.TestCase):
 
     def test_transform_chat_details_0_1_19(self):
         sample = (
-            "function KP(e){return null}"
             "function yF(e){return null}"
-            "var d={context:e.context&&t.usage.contextWindow?(0,$.jsx)(yF,{usage:t.usage.contextWindow}):null,"
-            "machineLoad:null};"
+            'function PP(e){'
+            'const a=(0,$.jsx)(`aside`,{...d,"data-workspace-focus-key":`details:${n.environmentId}:${n.threadId}`,'
+            'className:Ds(`absolute z-20`,g>0&&`transition-[top] duration-150 ease-out motion-reduce:transition-none`),'
+            'style:{right:m.right,top:m.y,width:m.width,maxHeight:O},"data-density":k,'
+            '"data-thread-details-panel":`inline`,children:G});'
+            'const b=(0,$.jsx)(`div`,{"data-density":k,"data-thread-details-panel":`popover`,children:G});'
+            'return [a,b];}'
         )
         out = PATCHER["transform_chat_details"](sample)
-        self.assertIn("createRuntimeDetailsComponent(Z,$.jsx,$.jsxs,KP)", out)
-        self.assertIn("(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:t.threadId,environmentId:t.environmentId})", out)
+        self.assertIn("createRuntimeDetailsComponent(Z,$.jsx,$.jsxs,null)", out)
+        self.assertIn("t3-rt-panel-stack absolute z-20 flex flex-col gap-2", out)
+        self.assertIn("t3-rt-panel-stack flex flex-col gap-2", out)
+        self.assertEqual(
+            out.count("(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:n.threadId,environmentId:n.environmentId})"),
+            2,
+        )
 
     def test_tooltip_memo_tracks_the_thread_when_the_title_is_unchanged(self):
         sample = (

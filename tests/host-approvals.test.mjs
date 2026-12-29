@@ -1974,3 +1974,186 @@ test("mo-ug8ly5 R5: extractProjectionApprovals & serialiseApprovalUserInput pres
   assert.equal(declineRes.ok, true);
   assert.equal(responderCalls, 1, "decline should still be allowed");
 });
+
+test("mo-z8x8s9: isApprovalUserInput matches SSH, host_ssh_approval, access_approval, and pod_raise prompts by id or header", () => {
+  const cases = [
+    {
+      requestId: "req-ssh-id",
+      responseCapability: "live",
+      questions: [{
+        id: "ssh_approval",
+        header: "Run uptime on hq0",
+        question: "Allow command?",
+        options: [
+          { label: "Approve once" },
+          { label: "Approve for this session" },
+          { label: "Refuse" },
+        ],
+      }],
+    },
+    {
+      requestId: "req-host-ssh-id",
+      responseCapability: "live",
+      questions: [{
+        id: "host_ssh_approval",
+        header: "Remote access",
+        question: "Connect to eu4?",
+        options: [
+          { label: "Approve once" },
+          { label: "Approve always" },
+          { label: "Deny" },
+        ],
+      }],
+    },
+    {
+      requestId: "req-access-header",
+      responseCapability: "live",
+      questions: [{
+        id: "grant",
+        header: "access_approval",
+        question: "Grant access to production?",
+        options: [
+          { label: "Allow once" },
+          { label: "Allow always" },
+          { label: "Deny" },
+        ],
+      }],
+    },
+    {
+      requestId: "req-pod-raise",
+      responseCapability: "live",
+      questions: [{
+        id: "pod_raise",
+        header: "Memory limit",
+        question: "Increase pod RAM to 16 GiB?",
+        options: [
+          { label: "Approve 16 GiB" },
+          { label: "Approve 24 GiB" },
+          { label: "Deny" },
+        ],
+      }],
+    },
+  ];
+
+  for (const prompt of cases) {
+    assert.equal(isApprovalUserInput(prompt), true, `Expected ${prompt.requestId} to route to Approvals`);
+  }
+});
+
+test("mo-z8x8s9 R1: ordinary questions mentioning Keywarden, pod raise, or SSH stay in Questions", () => {
+  const nonApprovals = [
+    {
+      requestId: "req-kw-thai",
+      responseCapability: "live",
+      questions: [{
+        id: "i18n",
+        header: "Localization",
+        question: "Should Keywarden support Thai?",
+        options: [
+          { label: "Yes" },
+          { label: "No" },
+        ],
+      }],
+    },
+    {
+      requestId: "req-pod-raise-redesign-ad",
+      responseCapability: "live",
+      questions: [{
+        id: "ui_redesign",
+        header: "UI question",
+        question: "Redesign the pod raise card?",
+        options: [
+          { label: "Approve" },
+          { label: "Deny" },
+        ],
+      }],
+    },
+    {
+      requestId: "req-pod-raise-redesign-yn",
+      responseCapability: "live",
+      questions: [{
+        id: "ui_redesign",
+        header: "UI question",
+        question: "Redesign the pod raise card?",
+        options: [
+          { label: "Yes" },
+          { label: "No" },
+        ],
+      }],
+    },
+    {
+      requestId: "req-which-ssh-lib",
+      responseCapability: "live",
+      questions: [{
+        id: "ssh_lib",
+        header: "Dependency",
+        question: "Which SSH library should we use?",
+        options: [
+          { label: "russh" },
+          { label: "libssh2" },
+        ],
+      }],
+    },
+  ];
+
+  for (const prompt of nonApprovals) {
+    assert.equal(isApprovalUserInput(prompt), false, `Expected ${prompt.requestId} to stay in Questions`);
+  }
+});
+
+test("mo-z8x8s9 R2: Keywarden v1 and Cloudwarden secret_request markers route to Approvals regardless of header", () => {
+  const kwQuestionText = "Keywarden T3 SSH approval v1\nTarget: hq0\nCommand: uptime";
+  const headers = ["Keywarden", "SSH access", "SSH to hq0", "Question 1", undefined];
+  for (const header of headers) {
+    const question = {
+      id: "decision",
+      ...(header !== undefined ? { header } : {}),
+      question: kwQuestionText,
+      options: [
+        { label: "Approve this exact SSH request" },
+        { label: "Deny" },
+      ],
+    };
+    const prompt = {
+      requestId: `req-kw-v1-${header ?? "missing"}`,
+      responseCapability: "live",
+      questions: [question],
+    };
+    assert.equal(
+      isApprovalUserInput(prompt),
+      true,
+      `Expected Keywarden v1 prompt with header ${JSON.stringify(header)} to route to Approvals`,
+    );
+  }
+
+  const cloudwardenSecretPrompt = {
+    requestId: "req-cw-secret-marker",
+    responseCapability: "live",
+    questions: [{
+      id: "decision",
+      header: "Question 1",
+      question: "Cloudwarden secret_request: read APP_SECRET from project demo",
+      options: [
+        { label: "Approve" },
+        { label: "Deny" },
+      ],
+    }],
+  };
+  assert.equal(isApprovalUserInput(cloudwardenSecretPrompt), true);
+
+  // Generic Yes/No on unstructured title signal must stay in Questions.
+  const genericYesNoHeader = {
+    requestId: "req-ssh-header-yesno",
+    responseCapability: "live",
+    questions: [{
+      id: "decision",
+      header: "SSH approval",
+      question: "Change icon?",
+      options: [
+        { label: "Yes" },
+        { label: "No" },
+      ],
+    }],
+  };
+  assert.equal(isApprovalUserInput(genericYesNoHeader), false);
+});

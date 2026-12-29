@@ -138,7 +138,8 @@ function isInboxCandidate(thread: ThreadAttentionCandidate): boolean {
 
 function isSettledOrArchivedCandidate(thread: ThreadAttentionCandidate): boolean {
   if ((thread.archivedAt ?? thread.source?.archivedAt ?? null) !== null) return true;
-  if ((thread.settledOverride ?? thread.source?.settledOverride) === "settled") return true;
+  const override = thread.settledOverride ?? thread.source?.settledOverride ?? null;
+  if (override !== null) return override === "settled";
   if (thread.settled === true || thread.source?.settled === true) return true;
   return Boolean(thread.settledAt ?? thread.source?.settledAt);
 }

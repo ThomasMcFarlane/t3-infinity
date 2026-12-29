@@ -299,3 +299,181 @@ test("mo-oi63dv: settled Cluster Orchestrator never receives project-level fallb
   assert.equal(map.has(`hq:${settledOld.id}`), false, "settled Cluster Orchestrator must not receive project question");
   assert.equal(map.get(`hq0:${liveOrch.id}`)?.kind, "input", "live .cluster Orchestrator receives project question");
 });
+
+test("mo-oi63dv: settledOverride active overrides stale settledAt and settled true on mobile", () => {
+  const now = Date.parse("2026-12-29T00:00:00Z");
+  const inbox = { environmentId: "hq", id: "inbox-hq", title: "Inbox" };
+
+  const activeWithSettledAt = {
+    environmentId: "hq0",
+    id: "orch-active-settled-at",
+    title: "Alpha Orchestrator",
+    projectName: "DynacomSolutions/alpha",
+    settledOverride: "active",
+    settledAt: "2026-12-06T10:42:02Z",
+  };
+  const mapA = buildThreadAttentionMap([
+    {
+      id: "q-alpha",
+      status: "open",
+      project: "DynacomSolutions/alpha",
+      host_context: { chat_key: "hq:inbox-hq" },
+      prompts: [{ id: "p1", prompt: "Proceed?" }],
+    },
+  ], [activeWithSettledAt, inbox], deps, now);
+  assert.equal(
+    mapA.get(`hq0:${activeWithSettledAt.id}`)?.kind,
+    "input",
+    "settledOverride: active must override stale settledAt",
+  );
+
+  const activeWithSettledTrue = {
+    environmentId: "hq0",
+    id: "orch-active-settled-true",
+    title: "Beta Orchestrator",
+    projectName: "DynacomSolutions/beta",
+    settledOverride: "active",
+    settled: true,
+  };
+  const mapB = buildThreadAttentionMap([
+    {
+      id: "q-beta",
+      status: "open",
+      project: "DynacomSolutions/beta",
+      host_context: { chat_key: "hq:inbox-hq" },
+      prompts: [{ id: "p1", prompt: "Proceed?" }],
+    },
+  ], [activeWithSettledTrue, inbox], deps, now);
+  assert.equal(
+    mapB.get(`hq0:${activeWithSettledTrue.id}`)?.kind,
+    "input",
+    "settledOverride: active must override stale settled: true",
+  );
+});
+
+test("mo-z8x8s9: Android routes SSH approval cards strictly to approval badge, never input (?)", () => {
+  const now = Date.parse("2026-12-29T00:00:00Z");
+  const threads = [
+    { environmentId: "hq0", id: "inbox-thread", title: "Inbox" },
+    { environmentId: "hq0", id: "t3-orch", title: "T3 Orchestrator", projectName: "ThomasMcFarlane/t3-infinity" },
+  ];
+  const binaryOpts = [{
+    id: "ssh_approval",
+    prompt: "Approve SSH to hq0?",
+    allow_free_text: false,
+    options: [
+      { id: "allow", label: "Approve this exact SSH request" },
+      { id: "deny", label: "Refuse this exact SSH request" },
+    ],
+  }];
+  const questions = [
+    {
+      id: "q-ssh-kind",
+      status: "open",
+      kind: "ssh_approval",
+      project: "ThomasMcFarlane/t3-infinity",
+      host_context: { environment_id: "hq0", thread_id: "t3-orch" },
+      title: "SSH to hq0",
+      prompts: binaryOpts,
+    },
+    {
+      id: "q-ssh-action",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      host_context: { environment_id: "hq0", thread_id: "t3-orch", action: "host_ssh" },
+      title: "Host SSH",
+      prompts: binaryOpts,
+    },
+    {
+      id: "q-ssh-signal",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      host_context: { environment_id: "hq0", thread_id: "t3-orch" },
+      title: "Keywarden T3 SSH approval v1",
+      prompts: binaryOpts,
+    },
+    {
+      id: "q-broker-product-decision",
+      status: "open",
+      kind: "product_decision",
+      asked_by: "agent-resource-broker",
+      project: "ThomasMcFarlane/t3-infinity",
+      host_context: { environment_id: "hq0", thread_id: "t3-orch" },
+      title: "SSH access to hq0",
+      prompts: [],
+      approval: {
+        action: "host_ssh",
+        subject: { environment_id: "hq0", host: "hq0" },
+        controls: [],
+      },
+    },
+  ];
+  for (const q of questions) {
+    assert.equal(isApprovalQuestion(q), true, `Expected ${q.id} to be classified as approval`);
+  }
+  const map = buildThreadAttentionMap(questions, threads, deps, now);
+  assert.equal(map.get("hq0:t3-orch")?.kind, "approval");
+  assert.equal(map.get("hq0:t3-orch")?.totalApproval, 4);
+  assert.equal(map.get("hq0:t3-orch")?.totalInput, 0);
+  assert.equal(map.get("hq0:inbox-thread")?.kind, "approval");
+  assert.equal(map.get("hq0:inbox-thread")?.totalApproval, 4);
+  assert.equal(map.get("hq0:inbox-thread")?.totalInput, 0);
+
+  // Ordinary product questions mentioning Keywarden, pod raise, or SSH stay in Questions (input).
+  const ordinaryQuestions = [
+    {
+      id: "q-kw-thai",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      host_context: { environment_id: "hq0", thread_id: "t3-orch" },
+      title: "Should Keywarden support Thai?",
+      prompts: [{
+        id: "i18n",
+        prompt: "Should Keywarden support Thai?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      }],
+    },
+    {
+      id: "q-pod-redesign",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      host_context: { environment_id: "hq0", thread_id: "t3-orch" },
+      title: "Redesign the pod raise card?",
+      prompts: [{
+        id: "ui_redesign",
+        prompt: "Redesign the pod raise card?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "deny", label: "Deny" },
+        ],
+      }],
+    },
+    {
+      id: "q-ssh-lib",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      host_context: { environment_id: "hq0", thread_id: "t3-orch" },
+      title: "Which SSH library should we use?",
+      prompts: [{
+        id: "ssh_lib",
+        prompt: "Which SSH library should we use?",
+        allow_free_text: false,
+        options: [
+          { id: "russh", label: "russh" },
+          { id: "libssh2", label: "libssh2" },
+        ],
+      }],
+    },
+  ];
+  for (const q of ordinaryQuestions) {
+    assert.equal(isApprovalQuestion(q), false, `Expected ${q.id} to stay in Questions`);
+  }
+  const mixedMap = buildThreadAttentionMap([...questions, ...ordinaryQuestions], threads, deps, now);
+  assert.equal(mixedMap.get("hq0:t3-orch")?.totalApproval, 4);
+  assert.equal(mixedMap.get("hq0:t3-orch")?.totalInput, 3);
+});

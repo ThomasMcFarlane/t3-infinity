@@ -3163,6 +3163,120 @@ test("mo-oi63dv: settled Cluster Orchestrator thread with zero own questions nev
   pendingAtom.dispose?.();
 });
 
+test("mo-oi63dv: settledOverride active overrides stale settledAt and settled true on desktop", () => {
+  const atoms = new Map();
+  const makeAtom = (initial) => (typeof initial === "function" ? { read: initial } : { value: initial });
+  const get = (atom) => (atom.read ? atom.read(get) : atoms.has(atom) ? atoms.get(atom) : atom.value);
+  const registry = { set(atom, value) { atoms.set(atom, value); } };
+
+  const projectAlpha = { id: "proj-alpha", environmentId: "hq0", slug: "DynacomSolutions/alpha", name: "alpha" };
+  const projectBeta = { id: "proj-beta", environmentId: "hq0", slug: "DynacomSolutions/beta", name: "beta" };
+  const activeWithSettledAt = {
+    environmentId: "hq0",
+    id: "orch-active-settled-at",
+    title: "Alpha Orchestrator",
+    projectId: "proj-alpha",
+    status: "idle",
+    settledOverride: "active",
+    settledAt: "2026-12-06T10:42:02Z",
+    archivedAt: null,
+    updatedAt: "2026-12-29T10:00:00Z",
+    source: { archivedAt: null, settledOverride: "active", settledAt: "2026-12-06T10:42:02Z" },
+  };
+  const activeWithSettledTrue = {
+    environmentId: "hq0",
+    id: "orch-active-settled-true",
+    title: "Beta Orchestrator",
+    projectId: "proj-beta",
+    status: "idle",
+    settledOverride: "active",
+    settled: true,
+    archivedAt: null,
+    updatedAt: "2026-12-29T10:00:00Z",
+    source: { archivedAt: null, settledOverride: "active", settled: true },
+  };
+  const inbox = {
+    environmentId: "hq0",
+    id: "inbox-hq0",
+    title: "Inbox",
+    projectId: null,
+    archivedAt: null,
+    updatedAt: "2026-12-29T10:06:00Z",
+    source: { archivedAt: null },
+  };
+
+  const shells = [activeWithSettledAt, activeWithSettledTrue, inbox];
+  const store = createWidgetAttentionStore({ storage: null });
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        environmentId: "hq0",
+        threadId: inbox.id,
+        project: "DynacomSolutions/alpha",
+        state: "needs_input",
+        count: 1,
+        label: "Alpha question",
+      },
+      {
+        environmentId: "hq0",
+        threadId: inbox.id,
+        project: "DynacomSolutions/beta",
+        state: "needs_input",
+        count: 1,
+        label: "Beta question",
+      },
+    ],
+  });
+
+  const pendingAtom = createTrialPendingAtom(
+    makeAtom,
+    registry,
+    makeAtom(shells),
+    makeAtom(new Set(["hq0"])),
+    () => makeAtom(null),
+    makeAtom(new Set(["hq0"])),
+    store,
+    makeAtom([projectAlpha, projectBeta]),
+  );
+
+  const pending = get(pendingAtom);
+  assert.equal(
+    pending.some((r) => r.threadKey === `hq0:${activeWithSettledAt.id}`),
+    true,
+    "settledOverride: active must override stale settledAt in isShellSettled",
+  );
+  assert.equal(
+    pending.some((r) => r.threadKey === `hq0:${activeWithSettledTrue.id}`),
+    true,
+    "settledOverride: active must override stale settled: true in isShellSettled",
+  );
+
+  const pendingKeys = new Set(pending.map((r) => r.threadKey));
+  const openQuestionKeys = new Set(
+    pending
+      .filter((r) => r.kind === "widget_attention" || r.kind === "widget_approval" || r.kind === "question")
+      .map((r) => r.threadKey),
+  );
+  const part = partitionSidebarThreads({
+    active: [activeWithSettledAt, activeWithSettledTrue],
+    settled: [],
+    allThreads: shells,
+    projects: [projectAlpha, projectBeta],
+    connectedEnvironmentIds: ["hq0"],
+    pendingKeys,
+    openQuestionKeys,
+    sectionOrder: ["pending", "everything", "working", "snoozed", "settled"],
+  });
+  assert.equal(part.pendingKeys.has(`hq0:${activeWithSettledAt.id}`), true, "active override with settledAt stays in Pending");
+  assert.equal(part.pendingKeys.has(`hq0:${activeWithSettledTrue.id}`), true, "active override with settled: true stays in Pending");
+  assert.equal(part.settled.length, 0, "neither active-overridden thread is classified as Settled");
+
+  pendingAtom.dispose?.();
+});
+
 test("mo-8dwwz6 R7 #2: attentionStore mixed-key cancellation evicts scoped and bare entries while sparing foreign environments", () => {
   const store = createWidgetAttentionStore({ storage: makeMemoryStorage() });
 

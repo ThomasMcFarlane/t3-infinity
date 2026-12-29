@@ -4,6 +4,7 @@ import { createRuntimeVersionsTelemetryAdapter, createEnvironmentTelemetryStore 
 
 import {
   RUNTIME_VERSIONS_PATH,
+  RUNTIME_VERSIONS_SAME_ORIGIN_PATH,
   createRuntimeDetailsComponent,
   createRuntimeTooltipComponent,
   createRuntimeVersionsStore,
@@ -354,7 +355,11 @@ describe("createRuntimeVersionsStore", () => {
     const p1 = store.refresh();
     const p2 = store.refresh();
     assert.equal(calls, 1);
-    assert.equal(lastArgs[0], RUNTIME_VERSIONS_PATH);
+    assert.equal(lastArgs[0], RUNTIME_VERSIONS_SAME_ORIGIN_PATH);
+    assert.equal(lastArgs[1]?.mode, "same-origin");
+    assert.equal(lastArgs[1]?.credentials, "omit");
+    assert.equal(lastArgs[1]?.cache, "no-store");
+    assert.equal(lastArgs[1]?.redirect, "error");
     assert.equal(lastArgs[1]?.headers, undefined);
 
     resolveFetch({
@@ -391,12 +396,17 @@ describe("createRuntimeVersionsStore", () => {
     let capturedSignal = null;
     let scheduledCb = null;
     const store = createRuntimeVersionsStore({
-      fetchImpl: (_url, opts) => new Promise((_resolve, reject) => {
-        capturedSignal = opts?.signal ?? null;
-        capturedSignal?.addEventListener("abort", () => {
-          reject(new Error("aborted"));
-        });
-      }),
+      fetchImpl: (url, opts) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return new Promise((_resolve, reject) => {
+            capturedSignal = opts?.signal ?? null;
+            capturedSignal?.addEventListener("abort", () => {
+              reject(new Error("aborted"));
+            });
+          });
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      },
       win: { location: { protocol: "https:" } },
       doc: { visibilityState: "visible", addEventListener() {}, removeEventListener() {} },
       pollIntervalMs: 0,
@@ -474,21 +484,22 @@ describe("createRuntimeVersionsStore", () => {
 
     const unsub1 = store.subscribe(() => {});
     await new Promise((r) => setImmediate(r));
-    assert.equal(calls, 1);
+    // First refresh probes same-origin runtime versions (404), config (404), then /api/runtime-versions (404).
+    assert.equal(calls, 3);
     unsub1();
 
     // Hover 5s later during 404 -> backed off, no fetch.
     now += 5_000;
     const unsub2 = store.subscribe(() => {});
     await new Promise((r) => setImmediate(r));
-    assert.equal(calls, 1);
+    assert.equal(calls, 3);
     unsub2();
 
-    // Hover 16s after failure -> retries.
+    // Hover 16s after failure -> retries only /api/runtime-versions (same-origin & config 404 cached).
     now += 11_000;
     const unsub3 = store.subscribe(() => {});
     await new Promise((r) => setImmediate(r));
-    assert.equal(calls, 2);
+    assert.equal(calls, 4);
     unsub3();
   });
 
@@ -671,14 +682,23 @@ describe("component factories", () => {
     const Tooltip = createRuntimeTooltipComponent(React, fakeJsx);
     const Details = createRuntimeDetailsComponent(React, fakeJsx, fakeJsx, null);
 
-    // Outdated thread with cli:codex
-    const outdatedDetails = Details({ threadId: "t-outdated" });
+    // Outdated thread with cli:codex: collapsed toggle carries status dot; expanded shows details
+    const outdatedCollapsed = Details({ threadId: "t-outdated" });
+    const collapsedBadges = collectNodes(outdatedCollapsed, (n) => n.props?.["data-t3-runtime-status"]);
+    assert.equal(collapsedBadges[0].props["data-t3-runtime-status"], "restart");
+    assert.equal(collectNodes(outdatedCollapsed, (n) => n.props?.["data-t3-runtime-toggle"] === "true").length, 1);
+    assert.equal(collectNodes(outdatedCollapsed, (n) => n.props?.["data-t3-runtime-expanded-body"] === "true").length, 0);
+
+    const outdatedDetails = Details({ threadId: "t-outdated", defaultExpanded: true });
     const outdatedBadges = collectNodes(outdatedDetails, (n) => n.props?.["data-t3-runtime-status"]);
     assert.equal(outdatedBadges[0].props["data-t3-runtime-status"], "restart");
     const outdatedSummaryNodes = collectNodes(outdatedDetails, (n) => n.props?.className === "t3-rt-outdated-summary");
     assert.equal(outdatedSummaryNodes[0].props.children, "Outdated: Pod image, codex CLI");
     const outdatedRows = collectNodes(outdatedDetails, (n) => String(n.props?.className ?? "").includes("t3-rt-row--outdated"));
     assert.equal(outdatedRows.length, 2);
+    // Duplicate Node row is intentionally removed (node is shown in native Thread Info header)
+    const rowLabels = collectNodes(outdatedDetails, (n) => n.props?.className === "t3-rt-row-label").map((n) => n.props.children);
+    assert.equal(rowLabels.includes("Node"), false);
 
     const outdatedTip = Tooltip({ threadId: "t-outdated" });
     const outdatedTipBadge = collectNodes(outdatedTip, (n) => n.props?.["data-t3-runtime-status"]);
@@ -1413,6 +1433,9 @@ describe("desktop runtime telemetry", () => {
   test("both cards prefer the owning origin over a replica and reject another origin's bare ID", async () => {
     let offline = false;
     const store = createRuntimeVersionsStore({ win, fetchImpl: async url => {
+      if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+        return new Response(null, { status: 404 });
+      }
       if (url.startsWith(b) && offline) throw new Error("offline");
       return Response.json({ threads: url.startsWith(a)
         ? { abc: { resources: usageA }, replica: { node: "node-b", resources: usageA } }
@@ -1437,13 +1460,17 @@ describe("desktop runtime telemetry", () => {
     ["versions only", () => Response.json({ threads: { abc: { agentGuard: "1" } } })],
   ]) {
     test("both cards use a cluster response by node after " + name, async () => {
-      const store = createRuntimeVersionsStore({ win, fetchImpl: async url => url.startsWith(a)
-        ? first()
-        : Response.json({
-          nodes: { "node-a": { cpuPercent: 22 }, "node-b": { memoryPercent: 33 } },
-          threads: { abc: { node: "node-a", resources }, def: { node: "node-b", resources: usageA } },
-        }),
-      });
+      const store = createRuntimeVersionsStore({ win, fetchImpl: async url => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+          return new Response(null, { status: 404 });
+        }
+        return url.startsWith(a)
+          ? first()
+          : Response.json({
+            nodes: { "node-a": { cpuPercent: 22 }, "node-b": { memoryPercent: 33 } },
+            threads: { abc: { node: "node-a", resources }, def: { node: "node-b", resources: usageA } },
+          });
+      } });
       createRuntimeVersionsTelemetryAdapter(store).setEnvironments([envA, envB]);
       await store.refresh();
       checkCards(store, "abc", "env-a", [25, 50]);
@@ -1475,7 +1502,10 @@ describe("desktop runtime telemetry", () => {
     for (const replacement of [[], [envB], [{ ...envB, displayUrl: a }]]) {
       let offline = false;
       const store = createRuntimeVersionsStore({ win: { location: { protocol: "t3code:" } },
-        pollIntervalMs: 0, fetchImpl: async () => {
+        pollIntervalMs: 0, fetchImpl: async url => {
+          if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+            return new Response(null, { status: 404 });
+          }
           if (offline) throw new Error("offline");
           return Response.json({ threads: { abc: { resources: usageA } } });
         },
@@ -1506,6 +1536,9 @@ describe("desktop runtime telemetry", () => {
       win,
       pollIntervalMs: 0,
       fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+          return new Response(null, { status: 404 });
+        }
         calls.push(url);
         const environmentId = url.includes("node-a") ? "env-a" : "env-b";
         const cpu = environmentId === "env-a" ? 170 : 250;
@@ -1604,14 +1637,19 @@ describe("desktop runtime telemetry", () => {
     const store = createRuntimeVersionsStore({
       win,
       pollIntervalMs: 0,
-      fetchImpl: async () => Response.json({
-        threads: {
-          abc: {
-            environmentId: "env-a",
-            resources: { cpuPercent: 17, memoryPercent: 31 },
+      fetchImpl: async url => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+          return new Response(null, { status: 404 });
+        }
+        return Response.json({
+          threads: {
+            abc: {
+              environmentId: "env-a",
+              resources: { cpuPercent: 17, memoryPercent: 31 },
+            },
           },
-        },
-      }),
+        });
+      },
     });
     store.setRemoteOrigins([{ origin: a, environmentId: "env-a" }]);
     await store.refresh();
@@ -1653,6 +1691,9 @@ describe("desktop runtime telemetry", () => {
     const store = createRuntimeVersionsStore({
       win, pollIntervalMs: 0,
       fetchImpl: async (url, options) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+          return new Response(null, { status: 404 });
+        }
         calls.push(url);
         assert.equal(options.credentials, "omit");
         return Response.json(payload);
@@ -1705,6 +1746,9 @@ describe("desktop runtime telemetry", () => {
       const calls = [];
       const store = createRuntimeVersionsStore({
         win, fetchImpl: async url => {
+          if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+            return new Response(null, { status: 404 });
+          }
           calls.push(url);
           return url.startsWith(a) ? fail() : Response.json(payload);
         },
@@ -1721,7 +1765,9 @@ describe("desktop runtime telemetry", () => {
     const store = createRuntimeVersionsStore({
       win, pollIntervalMs: 0,
       fetchImpl: (url, options) => {
-        if (url === "/t3-infinity-config.json") return new Response(null, { status: 404 });
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+          return new Response(null, { status: 404 });
+        }
         if (url === a + RUNTIME_VERSIONS_PATH) return Response.json(payload);
         signal = options.signal;
         return new Promise(resolve => { finish = resolve; });
@@ -1730,8 +1776,7 @@ describe("desktop runtime telemetry", () => {
     const unsubscribe = store.subscribe(() => {});
     try {
       const pending = store.refresh();
-      await Promise.resolve();
-      await Promise.resolve();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
       store.setRemoteOrigins([a]);
       assert.ok(signal.aborted);
       await store.refresh();
@@ -1748,6 +1793,9 @@ describe("desktop runtime telemetry", () => {
       const calls = [];
       const store = createRuntimeVersionsStore({
         win: client, fetchImpl: async url => {
+          if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+            return new Response(null, { status: 404 });
+          }
           calls.push(url);
           return url.startsWith(a) ? new Response(null, { status: 404 }) : Response.json(payload);
         },
@@ -1997,15 +2045,24 @@ describe("node disk usage, multi-disk array, and t3Version (mo-p9c4y9)", () => {
       assert.match(tipText, /180 GiB · 320 GiB free/);
       assert.match(tipText, /91 GiB · 9 GiB free/);
 
-      const details = Details({ threadId: "thread-disk" });
-      assert.ok(details);
-      const detText = collectAllText(details);
+      // Collapsed Thread Details shows compact version summary + resource/disk bars (no Resources heading)
+      const detailsCollapsed = Details({ threadId: "thread-disk" });
+      assert.ok(detailsCollapsed);
+      const collapsedText = collectAllText(detailsCollapsed);
+      assert.match(collapsedText, /T3 0\.1\.19/);
+      assert.match(collapsedText, /180 \/ 500 GiB · 320 GiB free/);
+      assert.match(collapsedText, /91 \/ 100 GiB · 9 GiB free/);
+      assert.match(collapsedText, /91%/);
+      assert.doesNotMatch(collapsedText, /\bResources\b/);
+
+      // Expanded Thread Details reveals T3 server, Pod image digest, and omits duplicate Node row
+      const detailsExpanded = Details({ threadId: "thread-disk", defaultExpanded: true });
+      assert.ok(detailsExpanded);
+      const detText = collectAllText(detailsExpanded);
       assert.match(detText, /T3 server/);
       assert.match(detText, /0\.1\.19/);
       assert.match(detText, /91b04a167bee/);
-      assert.match(detText, /180 \/ 500 GiB · 320 GiB free/);
-      assert.match(detText, /91 \/ 100 GiB · 9 GiB free/);
-      assert.match(detText, /91%/);
+      assert.doesNotMatch(detText, /\bNode\b/);
     } finally {
       globalThis.fetch = origFetch;
       store.stop();
@@ -2102,6 +2159,9 @@ describe("mo-kaj2gq schemeless origin resolution", () => {
       win,
       pollIntervalMs: 0,
       fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+          return new Response(null, { status: 404 });
+        }
         calls.push(url);
         if (url === "http://127.0.0.1:3773/api/runtime-versions") {
           return new Response(null, { status: 404 });
@@ -2194,6 +2254,448 @@ describe("mo-kaj2gq schemeless origin resolution", () => {
     assert.deepEqual(calls.filter(u => u !== "/t3-infinity-config.json"), ["https://t3.hq0.dynacom.dev/api/runtime-versions"]);
     assert.equal(store.getThreadEntry("thread-hq0", "env-hq0-top")?.thread.resources.cpuPercent, 25);
 
+    store.stop();
+  });
+});
+
+describe("mo-kaj2gq same-origin runtime-versions primary fetch", () => {
+  const samplePayload = {
+    nodes: { hq0: { cpuPercent: 18, memoryPercent: 42 } },
+    threads: {
+      "thread-1": {
+        node: "hq0",
+        resources: { cpuPercent: 10, memoryPercent: 20, cpuLimitMillicores: 1000, memoryLimitBytes: 1024 },
+      },
+    },
+  };
+
+  test("uses same-origin /t3-infinity-runtime-versions.json on t3code://app and http://127.0.0.1 with no Authorization header", async () => {
+    for (const protocol of ["t3code:", "http:"]) {
+      const seen = [];
+      const store = createRuntimeVersionsStore({
+        win: { location: { protocol, origin: protocol === "http:" ? "http://127.0.0.1:5173" : "t3code://app" } },
+        pollIntervalMs: 0,
+        fetchImpl: async (url, opts) => {
+          seen.push({ url, opts });
+          return Response.json(samplePayload);
+        },
+      });
+      await store.refresh();
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].url, RUNTIME_VERSIONS_SAME_ORIGIN_PATH);
+      assert.equal(seen[0].opts?.mode, "same-origin");
+      assert.equal(seen[0].opts?.credentials, "omit");
+      assert.equal(seen[0].opts?.cache, "no-store");
+      assert.equal(seen[0].opts?.redirect, "error");
+      assert.equal(seen[0].opts?.headers, undefined);
+      assert.equal(store.getSnapshot()?.nodes?.hq0?.cpuPercent, 18);
+      assert.equal(store.getThreadEntry("thread-1")?.thread?.node, "hq0");
+      store.stop();
+    }
+  });
+
+  test("falls back from same-origin 404 to /t3-infinity-config.json on non-t3code protocol and skips retrying same-origin", async () => {
+    const seen = [];
+    const store = createRuntimeVersionsStore({
+      win: { location: { protocol: "https:", origin: "https://t3-infinity.dynacom.dev" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url, opts) => {
+        seen.push({ url, auth: opts?.headers?.Authorization ?? null });
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) return new Response(null, { status: 404 });
+        if (url === "/t3-infinity-config.json") {
+          return Response.json({
+            runtimeVersionsUrl: "https://t3-infinity.dynacom.dev/@t3code/desktop-frontend-runtime-versions",
+            runtimeVersionsToken: "tok-123",
+          });
+        }
+        return Response.json(samplePayload);
+      },
+    });
+    await store.refresh();
+    assert.deepEqual(seen, [
+      { url: RUNTIME_VERSIONS_SAME_ORIGIN_PATH, auth: null },
+      { url: "/t3-infinity-config.json", auth: null },
+      { url: "https://t3-infinity.dynacom.dev/@t3code/desktop-frontend-runtime-versions", auth: "Bearer tok-123" },
+    ]);
+    assert.equal(store.getSnapshot()?.nodes?.hq0?.cpuPercent, 18);
+
+    // Second refresh does not retry 404'd same-origin endpoint or rediscover config.
+    seen.length = 0;
+    await store.refresh();
+    assert.deepEqual(seen, [
+      { url: "https://t3-infinity.dynacom.dev/@t3code/desktop-frontend-runtime-versions", auth: "Bearer tok-123" },
+    ]);
+    store.stop();
+  });
+
+  test("falls back to connectedOrigins() when both same-origin and config discovery return 404", async () => {
+    const seen = [];
+    const store = createRuntimeVersionsStore({
+      win: { location: { protocol: "t3code:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        seen.push(url);
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH || url === "/t3-infinity-config.json") {
+          return new Response(null, { status: 404 });
+        }
+        return Response.json(samplePayload);
+      },
+    });
+    store.setRemoteOrigins(["https://t3.hq0.dynacom.dev"]);
+    await store.refresh();
+    assert.deepEqual(seen, [
+      RUNTIME_VERSIONS_SAME_ORIGIN_PATH,
+      "/t3-infinity-config.json",
+      "https://t3.hq0.dynacom.dev/api/runtime-versions",
+    ]);
+    assert.equal(store.getSnapshot()?.nodes?.hq0?.cpuPercent, 18);
+    store.stop();
+  });
+
+  test("retries same-origin endpoint after 404 cooldown elapses", async () => {
+    let now = 10_000;
+    let sameOriginReady = false;
+    const seen = [];
+    const store = createRuntimeVersionsStore({
+      win: { location: { protocol: "t3code:" } },
+      pollIntervalMs: 0,
+      sameOriginRetryCooldownMs: 60_000,
+      nowImpl: () => now,
+      fetchImpl: async (url) => {
+        seen.push(url);
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return sameOriginReady ? Response.json(samplePayload) : new Response(null, { status: 404 });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+
+    await store.refresh();
+    assert.deepEqual(seen, [RUNTIME_VERSIONS_SAME_ORIGIN_PATH, "/t3-infinity-config.json"]);
+
+    // Within cooldown: does not re-probe same-origin 404.
+    seen.length = 0;
+    now += 30_000;
+    await store.refresh();
+    assert.deepEqual(seen, []);
+
+    // After cooldown elapses: retries same-origin and recovers automatically.
+    sameOriginReady = true;
+    now += 31_000;
+    await store.refresh();
+    assert.deepEqual(seen, [RUNTIME_VERSIONS_SAME_ORIGIN_PATH]);
+    assert.equal(store.getSnapshot()?.nodes?.hq0?.cpuPercent, 18);
+    store.stop();
+  });
+});
+
+describe("mo-kaj2gq live thread keys, cross-node K8s scheduling, stale retention, and collapsible card", () => {
+  const collectAllText = (n) => {
+    if (n === null || n === undefined || typeof n === "boolean") return "";
+    if (typeof n === "string" || typeof n === "number") return String(n);
+    if (Array.isArray(n)) return n.map(collectAllText).join(" ");
+    if (n.props && n.props.children !== undefined) return collectAllText(n.props.children);
+    return "";
+  };
+
+  test("resolves mcp:launch, URL-encoded/decoded thread:delegated-task, UUID, and cross-node K8s pods on primary proxy", async () => {
+    const livePayload = {
+      latest: {
+        t3Version: "0.1.19",
+        brokerVersion: "2.4.1",
+        agentGuard: "1.9.0",
+        ais: "0.8.2",
+        clis: { agy: "1.2.0" },
+      },
+      nodes: {
+        hq0: {
+          cpuPercent: 25,
+          cpuUsedMillicores: 31300,
+          cpuLimitMillicores: 128000,
+          memoryPercent: 37,
+          memoryUsedBytes: Math.round(93.8 * 1024 ** 3),
+          memoryLimitBytes: Math.round(251.5 * 1024 ** 3),
+          t3Version: "0.1.19",
+          brokerVersion: "2.4.1",
+        },
+        hq1: {
+          cpuPercent: 19,
+          memoryPercent: 30,
+          t3Version: "0.1.19",
+          brokerVersion: "2.4.1",
+        },
+      },
+      threads: {
+        "mcp:launch:123e282111002ebc": {
+          podName: "agent-run-hq1-pod",
+          node: "hq1",
+          cli: { name: "agy", version: "1.2.0" },
+          resources: {
+            cpuUsedMillicores: 500,
+            cpuLimitMillicores: 4000,
+            cpuPercent: 12.5,
+            memoryUsedBytes: 1024 ** 3,
+            memoryLimitBytes: 4 * 1024 ** 3,
+            memoryPercent: 25,
+          },
+        },
+        "thread:delegated-task:command%3Amcp%3Alaunch%3Aabc": {
+          podName: "agent-run-delegated",
+          node: "hq1",
+          resources: {
+            cpuUsedMillicores: 1000,
+            cpuLimitMillicores: 4000,
+            cpuPercent: 25,
+            memoryUsedBytes: 2 * 1024 ** 3,
+            memoryLimitBytes: 4 * 1024 ** 3,
+            memoryPercent: 50,
+          },
+        },
+        "3c0d9050-c729-42ca-909e-53dafd80dc7a": {
+          podName: "agent-run-uuid",
+          node: "hq0",
+          resources: {
+            cpuUsedMillicores: 200,
+            cpuLimitMillicores: 2000,
+            cpuPercent: 10,
+            memoryUsedBytes: 512 * 1024 ** 2,
+            memoryLimitBytes: 2 * 1024 ** 3,
+            memoryPercent: 25,
+          },
+        },
+        "mcp:direct-123": {
+          podName: "agent-run-mcp",
+          node: "hq0",
+          resources: {
+            cpuUsedMillicores: 400,
+            cpuLimitMillicores: 2000,
+            cpuPercent: 20,
+            memoryUsedBytes: 1024 ** 3,
+            memoryLimitBytes: 2 * 1024 ** 3,
+            memoryPercent: 50,
+          },
+        },
+      },
+    };
+
+    const store = createRuntimeVersionsStore({
+      win: { location: { protocol: "t3code:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) return Response.json(livePayload);
+        return new Response(null, { status: 404 });
+      },
+    });
+    store.setRemoteOrigins([
+      { origin: "https://t3.hq0.dynacom.dev", environmentId: "env-hq0", nodes: ["hq0"] },
+      { origin: "https://t3.hq1.dynacom.dev", environmentId: "env-hq1", nodes: ["hq1"] },
+    ]);
+    await store.refresh();
+
+    const React = {
+      useSyncExternalStore: () => store.getSnapshot(),
+      useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+      useEffect: () => {},
+    };
+    const Tooltip = createRuntimeTooltipComponent(React, fakeJsx);
+    const Details = createRuntimeDetailsComponent(React, fakeJsx, fakeJsx, null);
+
+    // Cross-node K8s scheduling: thread owned by env-hq0 running pod on hq1 MUST render CPU/RAM!
+    for (const [threadId, envId, expectedCpu, expectedMem] of [
+      ["mcp:launch:123e282111002ebc", "env-hq0", /0\.5 \/ 4 vCPU/, /1 \/ 4 GiB/],
+      ["thread:delegated-task:command:mcp:launch:abc", "env-hq0", /1 \/ 4 vCPU/, /2 \/ 4 GiB/],
+      ["thread:delegated-task:command%3Amcp%3Alaunch%3Aabc", "env-hq0", /1 \/ 4 vCPU/, /2 \/ 4 GiB/],
+      ["3c0d9050-c729-42ca-909e-53dafd80dc7a", "env-hq0", /0\.2 \/ 2 vCPU/, /512 MiB \/ 2 GiB/],
+      ["mcp:direct-123", "env-hq0", /0\.4 \/ 2 vCPU/, /1 \/ 2 GiB/],
+    ]) {
+      const tip = Tooltip({ threadId, environmentId: envId });
+      assert.ok(tip, `Expected tooltip for ${threadId}`);
+      const tipText = collectAllText(tip);
+      assert.match(tipText, expectedCpu);
+      assert.match(tipText, expectedMem);
+
+      const details = Details({ threadId, environmentId: envId });
+      assert.ok(details, `Expected Thread Details card for ${threadId}`);
+      assert.equal(details.props["data-t3-runtime-card"], threadId);
+      assert.match(details.props.className, /\bt3-rt-card\b/);
+      assert.match(details.props.className, /\brounded-2xl\b/);
+      const detText = collectAllText(details);
+      assert.match(detText, expectedCpu);
+      assert.match(detText, expectedMem);
+      assert.doesNotMatch(detText, /\bResources\b/);
+    }
+
+    // Restored T3 server + Broker versions appear in collapsed summary and expanded detail rows
+    const collapsed = Details({ threadId: "mcp:launch:123e282111002ebc", environmentId: "env-hq0" });
+    const collapsedText = collectAllText(collapsed);
+    assert.match(collapsedText, /T3 0\.1\.19/);
+    assert.match(collapsedText, /Broker 2\.4\.1/);
+
+    const expanded = Details({
+      threadId: "mcp:launch:123e282111002ebc",
+      environmentId: "env-hq0",
+      defaultExpanded: true,
+    });
+    const expandedText = collectAllText(expanded);
+    assert.match(expandedText, /T3 server/);
+    assert.match(expandedText, /Broker/);
+    assert.match(expandedText, /2\.4\.1/);
+    assert.doesNotMatch(expandedText, /\bNode\b/);
+
+    store.stop();
+  });
+
+  test("retains last-known-good snapshot across transient errors and displays stale badge without blanking", async () => {
+    let shouldFail = false;
+    let calls = 0;
+    const store = createRuntimeVersionsStore({
+      win: { location: { protocol: "t3code:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        calls += 1;
+        if (shouldFail) throw new Error("network timeout");
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return Response.json({
+            nodes: { hq0: { cpuPercent: 25, memoryPercent: 40, t3Version: "0.1.19" } },
+            threads: {
+              "mcp:launch:resilient": {
+                node: "hq0",
+                resources: {
+                  cpuUsedMillicores: 1000,
+                  cpuLimitMillicores: 4000,
+                  cpuPercent: 25,
+                  memoryUsedBytes: 2 * 1024 ** 3,
+                  memoryLimitBytes: 8 * 1024 ** 3,
+                  memoryPercent: 25,
+                },
+              },
+            },
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+
+    await store.refresh();
+    assert.equal(store.getStatus().stale, false);
+    assert.ok(store.getSnapshot());
+    assert.equal(calls, 1);
+
+    // 5 consecutive transient failures MUST NOT wipe snapshot!
+    shouldFail = true;
+    for (let i = 0; i < 5; i++) {
+      await store.refresh();
+    }
+    assert.ok(store.getSnapshot(), "Snapshot must be retained across transient errors");
+    assert.equal(store.getStatus().stale, true);
+    assert.equal(store.getStatus().consecutiveFailures, 5);
+    assert.equal(store.getSnapshot().stale, true);
+
+    const React = {
+      useSyncExternalStore: () => store.getSnapshot(),
+      useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+      useEffect: () => {},
+    };
+    const Tooltip = createRuntimeTooltipComponent(React, fakeJsx);
+    const Details = createRuntimeDetailsComponent(React, fakeJsx, fakeJsx, null);
+
+    const details = Details({ threadId: "mcp:launch:resilient" });
+    assert.ok(details);
+    assert.equal(details.props["data-t3-runtime-stale"], "true");
+    assert.ok(collectNodes(details, (n) => n.props?.["data-t3-runtime-stale-badge"] === "true").length >= 1);
+    assert.match(collectAllText(details), /1 \/ 4 vCPU/);
+
+    const tip = Tooltip({ threadId: "mcp:launch:resilient" });
+    assert.ok(tip);
+    assert.ok(collectNodes(tip, (n) => n.props?.["data-t3-runtime-stale-badge"] === "true").length >= 1);
+    assert.match(collectAllText(tip), /1 \/ 4 vCPU/);
+
+    // Recovers cleanly when upstream returns 200 again
+    shouldFail = false;
+    await store.refresh();
+    assert.equal(store.getStatus().stale, false);
+    assert.equal(store.getStatus().consecutiveFailures, 0);
+    assert.equal(store.getSnapshot().stale, false);
+    store.stop();
+  });
+
+  test("mo-kaj2gq R2: primary 502 with legacy 200 keeps primary snapshot stale instead of dropping cross-node telemetry", async () => {
+    let primaryFails = false;
+    const primaryPayload = {
+      nodes: {
+        hq0: { cpuPercent: 10, t3Version: "0.1.19-hq0", brokerVersion: "1.2.0-hq0" },
+        hq1: { cpuPercent: 20, t3Version: "0.1.18-hq1", brokerVersion: "1.1.0-hq1", diskUsedBytes: 50 * 1024 ** 3, diskTotalBytes: 100 * 1024 ** 3, diskPercent: 50 },
+      },
+      threads: {
+        "mcp:launch:cross-node": {
+          node: "hq1",
+          environmentId: null,
+          resources: {
+            cpuUsedMillicores: 500,
+            cpuLimitMillicores: 4000,
+            cpuPercent: 12.5,
+            memoryUsedBytes: 1024 ** 3,
+            memoryLimitBytes: 4 * 1024 ** 3,
+            memoryPercent: 25,
+          },
+        },
+      },
+    };
+    const legacyPayload = {
+      nodes: { hq0: { cpuPercent: 10, t3Version: "0.1.19-hq0" } },
+      threads: {
+        "mcp:launch:cross-node": {
+          node: "hq1",
+          environmentId: null,
+          resources: { cpuPercent: 12.5 },
+        },
+      },
+    };
+    const store = createRuntimeVersionsStore({
+      win: { location: { origin: "https://t3-infinity.dynacom.dev", protocol: "https:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return primaryFails ? new Response(null, { status: 502 }) : Response.json(primaryPayload);
+        }
+        if (url.startsWith("https://t3.hq0.dynacom.dev")) {
+          return Response.json(legacyPayload);
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    store.setRemoteOrigins([
+      { environmentId: "env0", origin: "https://t3.hq0.dynacom.dev", nodes: ["hq0"] },
+      { environmentId: "env1", origin: "https://t3.hq1.dynacom.dev", nodes: ["hq1"] },
+    ]);
+
+    await store.refresh();
+    const initial = store.getThreadEntry("mcp:launch:cross-node", "env0");
+    assert.ok(initial, "Cross-node thread must resolve from primary");
+    assert.equal(initial.stale, false);
+    assert.equal(initial.thread.resources.cpuPercent, 12.5);
+    // Owner node (env0 -> hq0) provides T3/Broker versions, pod node (hq1) provides disk.
+    assert.equal(initial.node?.t3Version, "0.1.18-hq1");
+    assert.equal(initial.ownerNode?.t3Version, "0.1.19-hq0");
+    assert.equal(initial.ownerNode?.brokerVersion, "1.2.0-hq0");
+
+    const React = {
+      useSyncExternalStore: () => store.getSnapshot(),
+      useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+      useEffect: () => {},
+    };
+    const Details = createRuntimeDetailsComponent(React, fakeJsx, fakeJsx, null);
+    const detailsText = collectAllText(Details({ threadId: "mcp:launch:cross-node", environmentId: "env0" }));
+    assert.match(detailsText, /0\.1\.19-hq0/, "T3 server version must come from owning environment");
+    assert.doesNotMatch(detailsText, /0\.1\.18-hq1/, "T3 server version must not come from pod worker node");
+
+    // Primary returns 502 while legacy returns 200: must keep primary snapshot marked stale!
+    primaryFails = true;
+    await store.refresh();
+    const after502 = store.getThreadEntry("mcp:launch:cross-node", "env0");
+    assert.ok(after502, "Cross-node thread must NOT disappear when primary returns 502 and legacy returns 200");
+    assert.equal(after502.stale, true);
+    assert.equal(after502.thread.resources.cpuPercent, 12.5);
     store.stop();
   });
 });
