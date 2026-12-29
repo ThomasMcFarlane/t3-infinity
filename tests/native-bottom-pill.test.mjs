@@ -22325,3 +22325,316 @@ test("mo-2lajwd: switching Inbox Projects popover language to Thai updates Quest
   assert.match(rftText, /พร้อมทดสอบ \(1\)/, `expected Thai Ready for test header, got: ${rftText}`);
   assert.doesNotMatch(rftText, /Ready for test \(1\)/);
 });
+
+test("mo-d4mbwz R2: Tab trap clears and bails out when question disappears or modal node disconnects", (t) => {
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  const keyListeners = [];
+  const fakeBody = { nodeName: "BODY" };
+  const fakeTarget = {
+    addEventListener(type, fn, capture) {
+      if (type === "keydown") keyListeners.push({ fn, capture });
+    },
+    removeEventListener(type, fn, capture) {
+      const idx = keyListeners.findIndex((l) => l.fn === fn && l.capture === capture);
+      if (idx >= 0) keyListeners.splice(idx, 1);
+    },
+  };
+  globalThis.document = {
+    body: fakeBody,
+    documentElement: { lang: "en-GB" },
+    activeElement: null,
+    addEventListener: fakeTarget.addEventListener,
+    removeEventListener: fakeTarget.removeEventListener,
+  };
+  globalThis.window = fakeTarget;
+  const host = makeStatefulReact();
+  t.after(() => {
+    host.cleanup();
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+  });
+
+  const portalCalls = [];
+  const createPortal = (node, container) => {
+    portalCalls.push({ node, container });
+    return { type: "__PORTAL__", props: { node, container } };
+  };
+  const q = {
+    id: "moq-mdr-r2-trap",
+    status: "open",
+    title: "Trap regression",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-r2-trap",
+    prompts: [{
+      id: "doc",
+      prompt: "Review doc",
+      options: [],
+      allow_free_text: true,
+      markdown_review: {
+        title: "Plan",
+        content: "Hello",
+        allow_edit: true,
+        allow_comments: true,
+      },
+    }],
+  };
+  let capturedOnEvent = null;
+  let serverQuestions = [q];
+  const fakeClient = {
+    listQuestions: async () => serverQuestions,
+    listIssues: async () => [],
+    saveQuestionDraft: async () => ({ status: "open" }),
+    answerQuestion: async () => ({ status: "answered" }),
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    startLiveUpdates({ onEvent }) {
+      capturedOnEvent = onEvent;
+      return () => {};
+    },
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+  const render = () => {
+    portalCalls.length = 0;
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      createPortal,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-r2-trap",
+      context: { chatKey: "hq0:t-mdr-r2-trap", threadId: "t-mdr-r2-trap", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [q],
+    });
+    host.flush();
+    return out;
+  };
+
+  let tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-r2-trap").props.onClick({
+    stopPropagation() {},
+    preventDefault() {},
+  });
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit").props.onClick({ currentTarget: { focus() {} } });
+  tree = render();
+  assert.equal(portalCalls.length, 1, "editor modal opened");
+  const modal = portalCalls[0].node;
+
+  const captureListener = keyListeners.find((l) => l.capture === true);
+  assert.ok(captureListener, "capture-phase keydown listener registered");
+
+  // 1. Disconnected modal node must never block Tab.
+  const disconnectedEl = {
+    isConnected: false,
+    querySelectorAll: () => [],
+    focus() { throw new Error("should not focus disconnected modal"); },
+  };
+  if (modal.props.ref) modal.props.ref.current = disconnectedEl;
+  let prevented = false;
+  let stopped = false;
+  captureListener.fn({
+    key: "Tab",
+    shiftKey: false,
+    preventDefault() { prevented = true; },
+    stopPropagation() { stopped = true; },
+  });
+  assert.equal(prevented, false, "Tab must not be prevented when modalEl.isConnected is false");
+  assert.equal(stopped, false, "Tab must not be stopped when modalEl.isConnected is false");
+
+  // 2. Null modalRef must never block Tab.
+  if (modal.props.ref) modal.props.ref.current = null;
+  prevented = false;
+  stopped = false;
+  captureListener.fn({
+    key: "Tab",
+    shiftKey: false,
+    preventDefault() { prevented = true; },
+    stopPropagation() { stopped = true; },
+  });
+  assert.equal(prevented, false, "Tab must not be prevented when modalEl is null");
+  assert.equal(stopped, false, "Tab must not be stopped when modalEl is null");
+
+  // 3. When question disappears elsewhere while modal is open, modal state clears and listener detaches.
+  assert.equal(typeof capturedOnEvent, "function", "SSE listener captured");
+  serverQuestions = [];
+  capturedOnEvent(
+    { type: "question.answered", question_id: "moq-mdr-r2-trap" },
+    "1",
+    "question.answered",
+  );
+  tree = render();
+  tree = render();
+  assert.equal(portalCalls.length, 0, "modal closed when owning question disappeared");
+  assert.equal(keyListeners.length, 0, "capture keydown listener detached after question disappeared");
+
+  // 4. Even if the question later reappears, the modal does NOT resurrect or re-trap Tab.
+  serverQuestions = [q];
+  capturedOnEvent(
+    { type: "question.created", question: q },
+    "2",
+    "question.created",
+  );
+  tree = render();
+  assert.equal(portalCalls.length, 0, "modal must stay closed if question reappears");
+  assert.equal(keyListeners.length, 0, "capture keydown listener stays detached");
+});
+
+test("mo-d4mbwz R2: Thai mode localises all markdown inline comment controls with no leftover English strings", (t) => {
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  globalThis.document = { documentElement: { lang: "th" }, body: { nodeName: "BODY" } };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  const host = makeStatefulReact();
+  t.after(() => {
+    host.cleanup();
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+  });
+
+  const fakeClient = {
+    listQuestions: async () => [],
+    saveQuestionDraft: async () => ({ status: "open" }),
+    answerQuestion: async () => ({ status: "answered" }),
+    dismissQuestion: async () => ({ status: "dismissed" }),
+    openStream: () => () => {},
+    getToken: async () => "tok",
+    resetBackoff: () => {},
+  };
+  const q = {
+    id: "moq-mdr-r2-th-comments",
+    status: "open",
+    title: "ตรวจสอบเอกสาร",
+    project: "ThomasMcFarlane/t3-infinity",
+    thread_id: "t-mdr-r2-th-comments",
+    prompts: [{
+      id: "doc",
+      prompt: "กรุณาตรวจสอบ",
+      options: [],
+      allow_free_text: true,
+      markdown_review: {
+        title: "แผนงาน",
+        content: "เนื้อหาทดสอบ",
+        allow_edit: true,
+        allow_comments: true,
+      },
+    }],
+  };
+
+  const render = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.example.test",
+      apiClient: fakeClient,
+      widgetId: "native-pill-mdr-r2-th-comments",
+      context: { chatKey: "hq0:t-mdr-r2-th-comments", threadId: "t-mdr-r2-th-comments", environmentId: "hq0", scope: "inbox" },
+      initialExpanded: true,
+      initialTab: "question",
+      initialQuestions: [q],
+      disableLiveUpdates: true,
+    });
+    host.flush();
+    return out;
+  };
+
+  const assertNoEnglishCommentControls = (mdrNode, phase) => {
+    const text = collectText(mdrNode);
+    const forbidden = [
+      "Add comment",
+      "Save comment",
+      "Quoted passage (optional)",
+      "Inline review comment",
+      "Write a comment on this passage...",
+      "Cancel",
+      "Save",
+      "Edit",
+      "Remove",
+      "Comment exceeds the",
+      "Shorten the comment before",
+    ];
+    for (const needle of forbidden) {
+      assert.equal(text.includes(needle), false, `[${phase}] unexpected English text "${needle}" in: ${text}`);
+    }
+    const allNodes = [];
+    const walk = (node) => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) { node.forEach(walk); return; }
+      allNodes.push(node);
+      if (node.props?.children) walk(node.props.children);
+    };
+    walk(mdrNode);
+    for (const node of allNodes) {
+      for (const attr of ["aria-label", "placeholder"]) {
+        const val = node.props?.[attr];
+        if (typeof val !== "string") continue;
+        for (const needle of forbidden) {
+          assert.equal(val.includes(needle), false, `[${phase}] unexpected English ${attr} "${val}"`);
+        }
+      }
+    }
+  };
+
+  let tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-r2-th-comments").props.onClick({
+    stopPropagation() {},
+    preventDefault() {},
+  });
+  tree = render();
+
+  // Initial review view
+  let mdr = findOne(tree, (n) => n.props?.["data-t3-pill-mdr"] === "true");
+  assertNoEnglishCommentControls(mdr, "review");
+  assert.match(collectText(mdr), /เพิ่มความคิดเห็น/);
+
+  // Open new comment composer + trigger over-length error
+  findOne(mdr, (n) => n.props?.["data-t3-pill-mdr-add-comment"] === "true").props.onClick();
+  tree = render();
+  mdr = findOne(tree, (n) => n.props?.["data-t3-pill-mdr"] === "true");
+  assertNoEnglishCommentControls(mdr, "composer");
+  const quoteInput = findOne(mdr, (n) => n.props?.["data-t3-pill-mdr-quote-input"] === "true");
+  const commentInput = findOne(mdr, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true");
+  assert.match(quoteInput.props.placeholder, /ข้อความที่อ้างอิง/);
+  assert.match(commentInput.props["aria-label"], /ความคิดเห็นประกอบเอกสาร/);
+  assert.match(commentInput.props.placeholder, /เขียนความคิดเห็น/);
+  assert.match(collectText(findOne(mdr, (n) => n.props?.["data-t3-pill-mdr-comment-cancel"] === "true")), /ยกเลิก/);
+  assert.match(collectText(findOne(mdr, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true")), /บันทึกความคิดเห็น/);
+
+  commentInput.props.onChange({ target: { value: "ก".repeat(4001) } });
+  tree = render();
+  mdr = findOne(tree, (n) => n.props?.["data-t3-pill-mdr"] === "true");
+  assertNoEnglishCommentControls(mdr, "composer-error");
+  assert.match(collectText(findOne(mdr, (n) => n.props?.["data-t3-pill-mdr-comment-error"] === "true")), /ความคิดเห็นเกินขีดจำกัด/);
+
+  // Save valid comment -> verify Edit/Remove actions
+  findOne(mdr, (n) => n.props?.["data-t3-pill-mdr-comment-input"] === "true").props.onChange({ target: { value: "ความคิดเห็นทดสอบ" } });
+  tree = render();
+  mdr = findOne(tree, (n) => n.props?.["data-t3-pill-mdr"] === "true");
+  findOne(mdr, (n) => n.props?.["data-t3-pill-mdr-comment-save"] === "true").props.onClick();
+  tree = render();
+  mdr = findOne(tree, (n) => n.props?.["data-t3-pill-mdr"] === "true");
+  assertNoEnglishCommentControls(mdr, "saved-comment");
+  const editBtn = findOne(mdr, (n) => Boolean(n.props?.["data-t3-pill-mdr-comment-edit"]));
+  const delBtn = findOne(mdr, (n) => Boolean(n.props?.["data-t3-pill-mdr-comment-delete"]));
+  assert.match(collectText(editBtn), /แก้ไข/);
+  assert.match(collectText(delBtn), /ลบ/);
+
+  // Open edit comment mode + trigger over-length error -> verify Save/Cancel/error
+  const commentId = editBtn.props["data-t3-pill-mdr-comment-edit"];
+  editBtn.props.onClick();
+  tree = render();
+  mdr = findOne(tree, (n) => n.props?.["data-t3-pill-mdr"] === "true");
+  assertNoEnglishCommentControls(mdr, "edit-comment");
+  const editInput = findOne(mdr, (n) => n.props?.["data-t3-pill-mdr-comment-edit-input"] === commentId);
+  assert.match(editInput.props["aria-label"], /ความคิดเห็นประกอบเอกสาร/);
+  editInput.props.onChange({ target: { value: "ข".repeat(4001) } });
+  tree = render();
+  mdr = findOne(tree, (n) => n.props?.["data-t3-pill-mdr"] === "true");
+  assertNoEnglishCommentControls(mdr, "edit-comment-error");
+  assert.match(collectText(findOne(mdr, (n) => n.props?.["data-t3-pill-mdr-comment-edit-error"] === commentId)), /ความคิดเห็นเกินขีดจำกัด/);
+  assert.match(collectText(findOne(mdr, (n) => n.props?.["data-t3-pill-mdr-comment-edit-save"] === commentId)), /บันทึก/);
+});
