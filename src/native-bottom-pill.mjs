@@ -127,6 +127,12 @@ import {
   writePersistedInboxFilterLocale,
   writePersistedInboxProjectFilter,
 } from "./inbox-project-filter.mjs";
+import {
+  buildPopupHeightCssVars,
+  measureAvailablePopupPanelHeightPx,
+  readPopupVisibleItemsConfig,
+  subscribePopupVisibleItemsConfig,
+} from "./popup-visible-items.mjs";
 
 export {
   DEFAULT_DURATION_STOPS_SECS,
@@ -8742,6 +8748,32 @@ export function NativeBottomPill({
   const lastOpenTabRef = useRef(null);
   const lastOpenIsWideRef = useRef(false);
   const lastOpenPanelHeightRef = useRef(0);
+  const [popupVisibleItemsConfig, setPopupVisibleItemsConfig] = useState(() => readPopupVisibleItemsConfig());
+  const [availablePopupPanelHeightPx, setAvailablePopupPanelHeightPx] = useState(null);
+  const isPopupListViewRef = useRef(false);
+
+  useEffect(() => {
+    setPopupVisibleItemsConfig(readPopupVisibleItemsConfig());
+    return subscribePopupVisibleItemsConfig((next) => {
+      setPopupVisibleItemsConfig(next);
+    });
+  }, []);
+
+  useLayoutEffectHook(() => {
+    const updateAvailableHeight = () => {
+      if (!isPopupListViewRef.current) return;
+      const shellEl = shellRef.current;
+      const barEl = shellEl?.querySelector?.(".ast-tabs-wrap") ?? null;
+      const measured = measureAvailablePopupPanelHeightPx({ shellEl, barEl });
+      setAvailablePopupPanelHeightPx((prev) => (prev === measured ? prev : measured));
+    };
+    updateAvailableHeight();
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return undefined;
+    window.addEventListener("resize", updateAvailableHeight);
+    return () => {
+      window.removeEventListener?.("resize", updateAvailableHeight);
+    };
+  }, []);
 
   const measureOpenPanelHeight = useCallback(() => {
     const shell = shellRef.current;
@@ -13326,6 +13358,14 @@ export function NativeBottomPill({
   const renderTab = effectiveExpanded ? effectiveTab : (holdOpen ? lastOpenTabRef.current : null);
   const renderIsWide = !effectiveExpanded && holdOpen ? lastOpenIsWideRef.current : isWideTab;
   const isWorkingList = !visuallyClosed && renderTab === "own" && !selectedTask;
+  const isPopupListView = !visuallyClosed && (
+    ((renderTab === "input" || renderTab === "ready_for_test") && !selectedInputQuestion)
+    || (renderTab === "approval" && !selectedApprovalEntry)
+  );
+  isPopupListViewRef.current = isPopupListView;
+  const popupListCssVars = isPopupListView
+    ? buildPopupHeightCssVars(popupVisibleItemsConfig, availablePopupPanelHeightPx)
+    : undefined;
   if (effectiveExpanded) {
     lastOpenTabRef.current = effectiveTab;
     lastOpenIsWideRef.current = isWideTab;
@@ -16406,12 +16446,13 @@ export function NativeBottomPill({
     children: [
       jsx("div", {
         ref: shellRef,
-        className: `ast-shell${isWorkingList ? " is-working-list" : ""}${visuallyClosed ? " is-closed" : ""}${effectiveExpanded && motionStage === "opening-x" ? " is-opening-x" : ""}${effectiveExpanded && motionStage === "opening-y" ? " is-opening-y" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-y" ? " is-closing-y" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-x" ? " is-closing-x" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
+        className: `ast-shell${isWorkingList ? " is-working-list" : ""}${isPopupListView ? " is-popup-list-shell" : ""}${visuallyClosed ? " is-closed" : ""}${effectiveExpanded && motionStage === "opening-x" ? " is-opening-x" : ""}${effectiveExpanded && motionStage === "opening-y" ? " is-opening-y" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-y" ? " is-closing-y" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-x" ? " is-closing-x" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
+        style: popupListCssVars,
         "data-pill-stage": visuallyClosed ? "closed" : (motionStage || (effectiveExpanded ? "open" : "closing-y")),
         children: [
           ...(!visuallyClosed
             ? [jsx("div", {
-              className: `ast-panel${renderIsWide ? " is-qview" : isWorkingList ? "" : " is-fixed-h"}${effectiveExpanded ? " is-fade" : ""}`,
+              className: `ast-panel${renderIsWide ? " is-qview" : isWorkingList ? "" : isPopupListView ? " is-popup-list" : " is-fixed-h"}${effectiveExpanded ? " is-fade" : ""}`,
               role: "region",
               "aria-label": panelAriaLabel,
               onScrollCapture: (event) => {

@@ -151,6 +151,16 @@
   max-height: min(72vh, calc(100dvh - 180px));
 }
 
+/* Pop-up list shell (Questions, Ready for test, Approvals): height follows the
+   configured visible item count up to the available viewport height (mo-6rfuzm). */
+.t3-native-bottom-pill .ast-shell:not(.is-closed).is-popup-list-shell {
+  --ast-expand-max-height: min(
+    var(--t3-pill-panel-configured-height, 484px),
+    var(--t3-pill-available-height, calc(100dvh - 180px))
+  );
+  max-height: var(--ast-expand-max-height);
+}
+
 /* Two-stage choreography (mo-3k8x96):
    Open  -> Stage 1: expand sideways outward from centre (is-opening-x, 120ms)
             Panel stays collapsed (max-height: 0) so the shell box does NOT cut into transcript above it.
@@ -321,6 +331,30 @@
 .t3-native-bottom-pill .ast-panel.is-fixed-h {
   --ast-expand-max-height: 208px;
   height: 208px;
+}
+
+.t3-native-bottom-pill .ast-panel.is-popup-list {
+  --ast-expand-max-height: min(
+    var(--t3-pill-panel-configured-height, 484px),
+    var(--t3-pill-available-height, calc(100dvh - 180px))
+  );
+  height: auto;
+  max-height: var(--ast-expand-max-height);
+  min-width: 0;
+  overflow-y: hidden;
+  overflow-x: clip;
+}
+
+.t3-native-bottom-pill .ast-panel.is-popup-list > .ast-list {
+  max-height: min(
+    var(--t3-pill-list-configured-height, 428px),
+    calc(var(--t3-pill-available-height, calc(100dvh - 180px)) - 56px)
+  );
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: clip;
+  overscroll-behavior: contain;
 }
 
 .t3-native-bottom-pill .ast-panel.is-qview {
